@@ -21,6 +21,22 @@ public sealed class MlKemRoundtripTests
     }
 
     [Fact]
+    public void PreDerivedKekIdentityDerivationMatchesPasswordDerivation()
+    {
+        byte[] salt = Enumerable.Range(0, MlKemIdentityKey.IdentitySaltSize).Select(i => (byte)i).ToArray();
+        var spec = KdfSpec.LegacyPbkdf2(1_000);
+        var direct = MlKemIdentityKey.DeriveKeyPair("alice", "test-key-password", salt, spec);
+        byte[] kek = KeyDerivation.DeriveKek("alice", "test-key-password", salt, spec, 32);
+        var fromKek = MlKemIdentityKey.DeriveKeyPairFromKek("alice", salt, kek);
+
+        Assert.Equal(direct.PublicKey, fromKek.PublicKey);
+        Assert.Equal(direct.PrivateSeed, fromKek.PrivateSeed);
+        CryptographicOperations.ZeroMemory(kek);
+        CryptographicOperations.ZeroMemory(direct.PrivateSeed);
+        CryptographicOperations.ZeroMemory(fromKek.PrivateSeed);
+    }
+
+    [Fact]
     public void V1MasterKeyMlKemWrapRoundTrips()
     {
         byte[] salt = RandomNumberGenerator.GetBytes(MlKemIdentityKey.IdentitySaltSize);

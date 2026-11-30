@@ -173,19 +173,28 @@ public sealed class E2eeInterop(IJSRuntime js) : IAsyncDisposable
         return await mod.InvokeAsync<string>("exportPublicKey", publicKeyHandle);
     }
 
-    // ---- ML-KEM-768 identity / wrapping (pure managed Shared implementation) ----
+    // ---- ML-KEM-768 identity / wrapping ----
 
-    public Task<(string PublicKeyBase64, string PrivateSeedBase64)> DeriveMlKemIdentityKeyPair(
+    public async Task<(string PublicKeyBase64, string PrivateSeedBase64)> DeriveMlKemIdentityKeyPair(
         string username, string password, string identitySaltBase64, E2eeKdfOptions kdf)
     {
-        var spec = new KdfSpec(kdf.Algorithm, kdf.Iterations, kdf.MemoryKiB, kdf.Parallelism, kdf.TimeCost);
-        var (publicKey, privateSeed) = MlKemIdentityKey.DeriveKeyPair(
-            username, password, Convert.FromBase64String(identitySaltBase64), spec);
+        // Reuse the browser's existing hash-wasm KDF path. Running the managed
+        // Argon2id implementation inside WASM can exceed the UI test timeout.
+        var mod = await GetModule();
+        string kekBase64 = await mod.InvokeAsync<string>(
+            "deriveRawKek", password, identitySaltBase64, kdf, username);
+        byte[] kek = Convert.FromBase64String(kekBase64);
         try
         {
-            return Task.FromResult((Convert.ToBase64String(publicKey), Convert.ToBase64String(privateSeed)));
+            var (publicKey, privateSeed) = MlKemIdentityKey.DeriveKeyPairFromKek(
+                username, Convert.FromBase64String(identitySaltBase64), kek);
+            try
+            {
+                return (Convert.ToBase64String(publicKey), Convert.ToBase64String(privateSeed));
+            }
+            finally { CryptographicOperations.ZeroMemory(privateSeed); }
         }
-        finally { CryptographicOperations.ZeroMemory(privateSeed); }
+        finally { CryptographicOperations.ZeroMemory(kek); }
     }
 
     public Task<string> MlKemUnwrap(string nonceBase64, string ciphertextBase64, string tagBase64,

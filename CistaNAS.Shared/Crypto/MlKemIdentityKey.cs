@@ -37,12 +37,38 @@ public static class MlKemIdentityKey
         byte[] ikm = KeyDerivation.DeriveKek(normalized, password.ToString(), identitySalt, spec, 32);
         try
         {
-            byte[] info = Encoding.UTF8.GetBytes(KdfDomainContext + normalized);
-            return E2eeCrypto.HkdfSha256(ikm, identitySalt, info, PrivateSeedSize);
+            return DeriveSeedFromKek(normalized, identitySalt, ikm);
         }
         finally
         {
             CryptographicOperations.ZeroMemory(ikm);
+        }
+    }
+
+    /// <summary>
+    /// Derives the identity seed from an already-derived 32-byte KEK.
+    /// Browser clients use this after running the existing JS KDF implementation,
+    /// avoiding a second, slower managed Argon2id implementation in WASM.
+    /// </summary>
+    public static byte[] DeriveSeedFromKek(string username, byte[] identitySalt, byte[] kek)
+    {
+        ArgumentException.ThrowIfNullOrEmpty(username);
+        ArgumentNullException.ThrowIfNull(identitySalt);
+        ArgumentNullException.ThrowIfNull(kek);
+        if (identitySalt.Length is < 8 or > 1024)
+            throw new ArgumentOutOfRangeException(nameof(identitySalt), "identity salt は 8〜1024 バイトである必要があります。");
+        if (kek.Length != 32)
+            throw new CryptographicException($"ML-KEM identity KEK の長さが不正です ({kek.Length}B)。");
+
+        string normalized = EcdhIdentityKey.NormalizeUsername(username);
+        byte[] info = Encoding.UTF8.GetBytes(KdfDomainContext + normalized);
+        try
+        {
+            return E2eeCrypto.HkdfSha256(kek, identitySalt, info, PrivateSeedSize);
+        }
+        finally
+        {
+            CryptographicOperations.ZeroMemory(info);
         }
     }
 
@@ -51,6 +77,22 @@ public static class MlKemIdentityKey
         string username, string password, byte[] identitySalt, KdfSpec spec)
     {
         byte[] seed = DeriveSeed(username, password.AsSpan(), identitySalt, spec);
+        try
+        {
+            var privateKey = MLKemPrivateKeyParameters.FromSeed(Parameters, seed);
+            return (privateKey.GetPublicKeyEncoded(), seed.ToArray());
+        }
+        finally
+        {
+            CryptographicOperations.ZeroMemory(seed);
+        }
+    }
+
+    /// <summary>Returns the identity key pair from a pre-derived 32-byte KEK.</summary>
+    public static (byte[] PublicKey, byte[] PrivateSeed) DeriveKeyPairFromKek(
+        string username, byte[] identitySalt, byte[] kek)
+    {
+        byte[] seed = DeriveSeedFromKek(username, identitySalt, kek);
         try
         {
             var privateKey = MLKemPrivateKeyParameters.FromSeed(Parameters, seed);
