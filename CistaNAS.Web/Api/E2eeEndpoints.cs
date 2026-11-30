@@ -504,9 +504,9 @@ public static class E2eeEndpoints
 
         // 公開鍵は暗号プロトコル上公開を前提とするため、認証済みユーザー間で相互参照を許可。
         // ECDH 鍵共有ワークフローで他ユーザーの公開鍵を取得する必要がある。
-        var pubKey = await accountService.GetPublicKeyAsync(username);
+        var pubKey = await accountService.GetPublicKeyInfoAsync(username);
         return pubKey is not null
-            ? Results.Ok(new { publicKey = pubKey })
+            ? Results.Ok(new { publicKey = pubKey.Value.PublicKey, algorithm = pubKey.Value.Algorithm })
             : Results.NotFound(new { error = "公開鍵が登録されていません。" });
     }
 
@@ -528,6 +528,7 @@ public static class E2eeEndpoints
                 identitySalt = Convert.ToBase64String(info.IdentitySalt),
                 derivationVersion = info.DerivationVersion,
                 publicKey = info.PublicKey,
+                algorithm = info.PublicKey is null ? MlKemIdentityKey.Algorithm : MlKemIdentityKey.DetectAlgorithm(Convert.FromBase64String(info.PublicKey)),
                 kdf = new
                 {
                     algorithm = KdfSpec.DefaultArgon2id.Algorithm,
@@ -591,7 +592,13 @@ public static class E2eeEndpoints
         try
         {
             var members = await vs.GetGroupMembersWithPublicKeysAsync(volumeName, username);
-            return Results.Ok(members.Select(m => new { m.Username, m.PublicKey }));
+            var result = members.Select(m => new
+            {
+                m.Username,
+                m.PublicKey,
+                algorithm = m.PublicKey is null ? null : MlKemIdentityKey.DetectAlgorithm(Convert.FromBase64String(m.PublicKey)),
+            });
+            return Results.Ok(result);
         }
         catch (VolumeException ex) { return Results.BadRequest(new { error = ex.Message }); }
     }

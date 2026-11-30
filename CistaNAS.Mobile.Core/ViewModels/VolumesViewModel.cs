@@ -179,7 +179,14 @@ public sealed partial class VolumesViewModel(AppServices app) : SessionViewModel
         {
             WrappedKeyInfo wk = await app.Session.Api.GetWrappedKeyAsync(volume.Name, username, ct);
             operation.EnsureCurrent();
-            byte[] privateKey = (await app.EcdhKeys.DeriveVerifiedAsync(app.Session.Api, username, e2eePassword)).PrivateKeySec1;
+            var setup = await app.Session.Api.GetIdentitySetupAsync()
+                ?? throw new InvalidOperationException("このアカウントでは共有機能が無効です。");
+            bool isMlKem = string.Equals(setup.Algorithm, MlKemIdentityKey.Algorithm, StringComparison.OrdinalIgnoreCase);
+            byte[] privateKey = isMlKem ? Array.Empty<byte>()
+                : (await app.EcdhKeys.DeriveVerifiedAsync(app.Session.Api, username, e2eePassword)).PrivateKeySec1;
+            byte[] privateSeed = isMlKem
+                ? (await app.EcdhKeys.DeriveMlKemVerifiedAsync(app.Session.Api, username, e2eePassword)).PrivateSeed
+                : Array.Empty<byte>();
             var groupKeys = new Dictionary<int, byte[]>();
             byte[]? masterKey = null;
             try
@@ -187,11 +194,20 @@ public sealed partial class VolumesViewModel(AppServices app) : SessionViewModel
                 operation.EnsureCurrent();
                 foreach (var wrap in gki.MyGroupKeys)
                 {
-                    if (wrap.EphemeralPublicKey is null) continue;
                     try
                     {
-                        groupKeys[wrap.Epoch] = E2eeV2.EcdhUnwrapGroupKey(wrap.Nonce, wrap.Ciphertext, wrap.Tag,
-                            wrap.EphemeralPublicKey, privateKey, gki.VolumeId, wrap.Epoch, username);
+                        if (string.Equals(wrap.WrapType, MlKemIdentityKey.Algorithm, StringComparison.OrdinalIgnoreCase))
+                        {
+                            if (wrap.KemCiphertext is null) continue;
+                            groupKeys[wrap.Epoch] = E2eeV2.MlKemUnwrapGroupKey(wrap.Nonce, wrap.Ciphertext, wrap.Tag,
+                                wrap.KemCiphertext, privateSeed, gki.VolumeId, wrap.Epoch, username);
+                        }
+                        else
+                        {
+                            if (wrap.EphemeralPublicKey is null) continue;
+                            groupKeys[wrap.Epoch] = E2eeV2.EcdhUnwrapGroupKey(wrap.Nonce, wrap.Ciphertext, wrap.Tag,
+                                wrap.EphemeralPublicKey, privateKey, gki.VolumeId, wrap.Epoch, username);
+                        }
                     }
                     catch (System.Security.Cryptography.CryptographicException)
                     {
@@ -220,6 +236,7 @@ public sealed partial class VolumesViewModel(AppServices app) : SessionViewModel
                 if (masterKey is not null) Array.Clear(masterKey);
                 foreach (byte[] groupKey in groupKeys.Values) Array.Clear(groupKey);
                 Array.Clear(privateKey);
+                Array.Clear(privateSeed);
             }
             return;
         }
@@ -229,7 +246,17 @@ public sealed partial class VolumesViewModel(AppServices app) : SessionViewModel
         operation.EnsureCurrent();
 
         byte[] masterKeyV1;
-        if (string.Equals(wkV1.WrapType, "ecdh", StringComparison.Ordinal))
+        if (string.Equals(wkV1.WrapType, MlKemIdentityKey.Algorithm, StringComparison.Ordinal))
+        {
+            byte[] privateSeed = (await app.EcdhKeys.DeriveMlKemVerifiedAsync(app.Session.Api, username, e2eePassword)).PrivateSeed;
+            try
+            {
+                operation.EnsureCurrent();
+                masterKeyV1 = app.E2ee.UnwrapMasterKey(username, null, wkV1, privateSeed);
+            }
+            finally { Array.Clear(privateSeed); }
+        }
+        else if (string.Equals(wkV1.WrapType, "ecdh", StringComparison.Ordinal))
         {
             // ECDH ラップキー: E2EE Key Password から決定論的に導出した identity 秘密鍵で
             // アンラップする（秘密鍵は RAM 上のみ。使用後すぐ破棄）。

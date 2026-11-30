@@ -1,4 +1,6 @@
 using System.Text.Json;
+using System.Security.Cryptography;
+using CistaNAS.Shared.Crypto;
 using Microsoft.JSInterop;
 
 namespace CistaNAS.Wasm.Services;
@@ -171,6 +173,66 @@ public sealed class E2eeInterop(IJSRuntime js) : IAsyncDisposable
         return await mod.InvokeAsync<string>("exportPublicKey", publicKeyHandle);
     }
 
+    // ---- ML-KEM-768 identity / wrapping ----
+
+    public async Task<(string PublicKeyBase64, string PrivateSeedBase64)> DeriveMlKemIdentityKeyPair(
+        string username, string password, string identitySaltBase64, E2eeKdfOptions kdf)
+    {
+        // Reuse the browser's existing hash-wasm KDF path. Running the managed
+        // Argon2id implementation inside WASM can exceed the UI test timeout.
+        var mod = await GetModule();
+        string kekBase64 = await mod.InvokeAsync<string>(
+            "deriveRawKek", password, identitySaltBase64, kdf, username);
+        byte[] kek = Convert.FromBase64String(kekBase64);
+        try
+        {
+            var (publicKey, privateSeed) = MlKemIdentityKey.DeriveKeyPairFromKek(
+                username, Convert.FromBase64String(identitySaltBase64), kek);
+            try
+            {
+                return (Convert.ToBase64String(publicKey), Convert.ToBase64String(privateSeed));
+            }
+            finally { CryptographicOperations.ZeroMemory(privateSeed); }
+        }
+        finally { CryptographicOperations.ZeroMemory(kek); }
+    }
+
+    public Task<string> MlKemUnwrap(string nonceBase64, string ciphertextBase64, string tagBase64,
+        string kemCiphertextBase64, string privateSeedBase64)
+    {
+        byte[] nonce = Convert.FromBase64String(nonceBase64);
+        byte[] ciphertext = Convert.FromBase64String(ciphertextBase64);
+        byte[] tag = Convert.FromBase64String(tagBase64);
+        byte[] kemCiphertext = Convert.FromBase64String(kemCiphertextBase64);
+        byte[] privateSeed = Convert.FromBase64String(privateSeedBase64);
+        try
+        {
+            byte[] masterKey = E2eeCrypto.MlKemUnwrap(nonce, ciphertext, tag, kemCiphertext, privateSeed);
+            try { return Task.FromResult(Convert.ToBase64String(masterKey)); }
+            finally { CryptographicOperations.ZeroMemory(masterKey); }
+        }
+        finally { CryptographicOperations.ZeroMemory(privateSeed); }
+    }
+
+    public Task<(string KemCiphertext, string Nonce, string Ciphertext, string Tag)> MlKemWrap(
+        string masterKeyHandle, string recipientPublicKeyBase64)
+        => MlKemWrapFromRawAsync(masterKeyHandle, recipientPublicKeyBase64);
+
+    private async Task<(string KemCiphertext, string Nonce, string Ciphertext, string Tag)> MlKemWrapFromRawAsync(
+        string masterKeyHandle, string recipientPublicKeyBase64)
+    {
+        var mod = await GetModule();
+        string rawBase64 = await mod.InvokeAsync<string>("exportRawKey", masterKeyHandle);
+        byte[] masterKey = Convert.FromBase64String(rawBase64);
+        try
+        {
+            var result = E2eeCrypto.MlKemWrap(masterKey, Convert.FromBase64String(recipientPublicKeyBase64));
+            return (Convert.ToBase64String(result.KemCiphertext), Convert.ToBase64String(result.Nonce),
+                Convert.ToBase64String(result.Ciphertext), Convert.ToBase64String(result.Tag));
+        }
+        finally { CryptographicOperations.ZeroMemory(masterKey); }
+    }
+
     // ---- ECIES wrap/unwrap ----
 
     public async Task<(string EphemeralPublicKey, string Nonce, string Ciphertext, string Tag)>
@@ -268,6 +330,32 @@ public sealed class E2eeInterop(IJSRuntime js) : IAsyncDisposable
             result.GetProperty("ciphertext").GetString()!,
             result.GetProperty("tag").GetString()!
         );
+    }
+
+    public Task<(string KemCiphertext, string Nonce, string Ciphertext, string Tag)> MlKemWrapGroupKey(
+        string groupKeyBase64, string recipientPublicKeyBase64, string volumeId, int keyEpoch, string username)
+    {
+        var result = E2eeV2.MlKemWrapGroupKey(
+            Convert.FromBase64String(groupKeyBase64), Convert.FromBase64String(recipientPublicKeyBase64),
+            volumeId, keyEpoch, username);
+        return Task.FromResult((Convert.ToBase64String(result.KemCiphertext), Convert.ToBase64String(result.Nonce),
+            Convert.ToBase64String(result.Ciphertext), Convert.ToBase64String(result.Tag)));
+    }
+
+    public Task<string> MlKemUnwrapGroupKey(string nonceBase64, string ciphertextBase64, string tagBase64,
+        string kemCiphertextBase64, string privateSeedBase64, string volumeId, int keyEpoch, string username)
+    {
+        byte[] privateSeed = Convert.FromBase64String(privateSeedBase64);
+        try
+        {
+            byte[] groupKey = E2eeV2.MlKemUnwrapGroupKey(
+                Convert.FromBase64String(nonceBase64), Convert.FromBase64String(ciphertextBase64),
+                Convert.FromBase64String(tagBase64), Convert.FromBase64String(kemCiphertextBase64),
+                privateSeed, volumeId, keyEpoch, username);
+            try { return Task.FromResult(Convert.ToBase64String(groupKey)); }
+            finally { CryptographicOperations.ZeroMemory(groupKey); }
+        }
+        finally { CryptographicOperations.ZeroMemory(privateSeed); }
     }
 
     /// <summary>v2: 自分の秘密鍵で ECIES-V2 アンラップして GroupKey (base64) を返す。</summary>

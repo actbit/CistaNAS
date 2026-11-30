@@ -68,12 +68,53 @@ public sealed class EcdhKeyManager
         }
     }
 
+    /// <summary>ML-KEM-768 identity を導出し、登録済み公開鍵と照合する。</summary>
+    public async Task<(byte[] PublicKey, byte[] PrivateSeed)> DeriveMlKemVerifiedAsync(
+        CistaNasApiClient api, string username, string e2eePassword)
+    {
+        if (string.IsNullOrEmpty(e2eePassword))
+            throw new InvalidOperationException("E2EE Key Password を入力してください。");
+        var setup = await api.GetIdentitySetupAsync()
+            ?? throw new InvalidOperationException("このアカウントでは共有機能が無効です。");
+        if (!string.Equals(setup.Algorithm, MlKemIdentityKey.Algorithm, StringComparison.OrdinalIgnoreCase))
+            throw new NotSupportedException($"サーバーの identity 方式 '{setup.Algorithm ?? "unknown"}' は ML-KEM-768 ではありません。");
+        if (setup.DerivationVersion != MlKemIdentityKey.CurrentDerivationVersion)
+            throw new NotSupportedException($"サーバーの ML-KEM identity 導出バージョン (v{setup.DerivationVersion}) は未対応です。");
+        var (publicKey, privateSeed) = MlKemIdentityKey.DeriveKeyPair(
+            username, e2eePassword, setup.IdentitySalt, ToKdfSpec(setup.Kdf));
+        try
+        {
+            if (setup.PublicKey is not null
+                && !string.Equals(setup.PublicKey, Convert.ToBase64String(publicKey), StringComparison.Ordinal))
+                throw new InvalidOperationException("E2EE 共有パスワードが正しくありません。");
+            return (publicKey, privateSeed);
+        }
+        catch
+        {
+            CryptographicOperations.ZeroMemory(privateSeed);
+            throw;
+        }
+    }
+
     /// <summary>
     /// identity 鍵を導出し、公開鍵が未登録ならサーバーに登録する（初回セットアップ）。
     /// 既存鍵の更新（rotation）は行わない — パスワード誤りで既存 identity を上書きしないため。
     /// </summary>
     public async Task<byte[]> SetupIdentityKeyAsync(CistaNasApiClient api, string username, string e2eePassword)
     {
+        var setup = await api.GetIdentitySetupAsync()
+            ?? throw new InvalidOperationException("このアカウントでは共有機能が無効です。");
+        if (string.Equals(setup.Algorithm, MlKemIdentityKey.Algorithm, StringComparison.OrdinalIgnoreCase))
+        {
+            var (pqPublicKey, pqPrivateSeed) = await DeriveMlKemVerifiedAsync(api, username, e2eePassword);
+            try
+            {
+                if (setup.PublicKey is null)
+                    await api.SetMyPublicKeyAsync(pqPublicKey);
+                return pqPublicKey;
+            }
+            finally { CryptographicOperations.ZeroMemory(pqPrivateSeed); }
+        }
         var (publicKey, privateKeySec1) = await DeriveVerifiedAsync(api, username, e2eePassword);
         try
         {

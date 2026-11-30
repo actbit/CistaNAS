@@ -39,6 +39,24 @@ public static class CistaNasApiClientE2eeExtensions
         res.EnsureSuccessStatusCode();
     }
 
+    public static async Task AddMlKemWrappedKeyAsync(this CistaNasApiClient client, string volumeName, string username,
+        byte[] wrappedNonce, byte[] wrappedCt, byte[] wrappedTag, byte[] kemCiphertext)
+    {
+        var req = new
+        {
+            username,
+            wrappedMasterKey = new
+            {
+                wrapType = "ml-kem-768",
+                kdf = new { algorithm = "none", iterations = 0, salt = Array.Empty<byte>() },
+                kemCiphertext,
+                wrappedMasterKey = new { algorithm = "aes-256-gcm", nonce = wrappedNonce, ciphertext = wrappedCt, tag = wrappedTag }
+            }
+        };
+        var res = await client._http.PostAsJsonAsync($"/api/v1/e2ee/{Uri.EscapeDataString(volumeName)}/add-wrapped-key", req, JsonOpts);
+        res.EnsureSuccessStatusCode();
+    }
+
     /// <summary>グループメンバーの公開鍵一覧を取得する（ECDH 共有用）。</summary>
     public static async Task<List<GroupMemberInfo>> GetGroupMembersAsync(this CistaNasApiClient client, string volumeName)
     {
@@ -53,6 +71,7 @@ public static class CistaNasApiClientE2eeExtensions
             {
                 Username = m.GetProperty("username").GetString()!,
                 PublicKey = m.TryGetProperty("publicKey", out var pk) ? pk.GetString() : null,
+                Algorithm = m.TryGetProperty("algorithm", out var alg) ? alg.GetString() : null,
             });
         }
         return result;
@@ -118,6 +137,17 @@ public static class CistaNasApiClientE2eeExtensions
         return json.TryGetProperty("publicKey", out var pk) ? pk.GetString() : null;
     }
 
+    public static async Task<PublicKeyInfo?> GetPublicKeyInfoAsync(this CistaNasApiClient client, string username)
+    {
+        var http = client._http;
+        var res = await http.GetAsync($"/api/v1/e2ee/public-key/{Uri.EscapeDataString(username)}");
+        if (!res.IsSuccessStatusCode) return null;
+        var json = await res.Content.ReadFromJsonAsync<JsonElement>();
+        return json.TryGetProperty("publicKey", out var pk) && pk.ValueKind == JsonValueKind.String
+            ? new PublicKeyInfo(pk.GetString()!, json.TryGetProperty("algorithm", out var a) ? a.GetString() : null)
+            : null;
+    }
+
     /// <summary>自分の公開鍵を設定する。既存鍵の更新（rotation）は rotate=true を必須とする
     /// （誤った E2EE パスワードからの導出結果で既存 identity を上書きしないため）。</summary>
     public static async Task SetMyPublicKeyAsync(this CistaNasApiClient client, byte[] publicKey, bool rotate = false)
@@ -147,6 +177,7 @@ public static class CistaNasApiClientE2eeExtensions
             DerivationVersion = json.GetProperty("derivationVersion").GetInt32(),
             PublicKey = json.TryGetProperty("publicKey", out var pk) && pk.ValueKind == JsonValueKind.String
                 ? pk.GetString() : null,
+            Algorithm = json.TryGetProperty("algorithm", out var alg) ? alg.GetString() : null,
             Kdf = new KdfInfo(
                 kdf.GetProperty("algorithm").GetString()!,
                 kdf.GetProperty("iterations").GetInt32(),
@@ -211,7 +242,10 @@ public class GroupMemberInfo
 {
     public required string Username { get; set; }
     public string? PublicKey { get; set; }
+    public string? Algorithm { get; set; }
 }
+
+public sealed record PublicKeyInfo(string PublicKey, string? Algorithm);
 
 /// <summary>決定論的 ECDH identity のセットアップ情報（サーバーから取得）。</summary>
 public class EcdhIdentitySetupInfo
@@ -221,6 +255,7 @@ public class EcdhIdentitySetupInfo
     public int DerivationVersion { get; set; }
     /// <summary>既に登録済みの公開鍵（Base64 raw 65B）。未登録なら null。</summary>
     public string? PublicKey { get; set; }
+    public string? Algorithm { get; set; }
     /// <summary>identity seed 導出に使う KDF スペック（サーバー設定由来）。</summary>
     public required KdfInfo Kdf { get; set; }
 }
@@ -255,6 +290,8 @@ public static class CistaNasApiClientE2eeV2Extensions
                     Tag = Convert.FromBase64String(k.GetProperty("tag").GetString()!),
                     EphemeralPublicKey = k.TryGetProperty("ephemeralPublicKey", out var eph) && eph.ValueKind == JsonValueKind.String
                         ? Convert.FromBase64String(eph.GetString()!) : null,
+                    KemCiphertext = k.TryGetProperty("kemCiphertext", out var kem) && kem.ValueKind == JsonValueKind.String
+                        ? Convert.FromBase64String(kem.GetString()!) : null,
                 });
             }
         }
@@ -303,6 +340,56 @@ public static class CistaNasApiClientE2eeV2Extensions
         return skipped;
     }
 
+    public static async Task<IReadOnlyList<string>> RotateGroupKeyMlKemAsync(this CistaNasApiClient client, string volumeName,
+        int newEpoch, Dictionary<string, (byte[] nonce, byte[] ct, byte[] tag, byte[] kemCiphertext)> newGroupKeys,
+        string? removedUsername = null)
+    {
+        var wrapped = new Dictionary<string, object>();
+        foreach (var (username, (nonce, ct, tag, kemCiphertext)) in newGroupKeys)
+        {
+            wrapped[username] = new
+            {
+                wrapType = "ml-kem-768",
+                kdf = new { algorithm = "none", iterations = 0, salt = Array.Empty<byte>() },
+                kemCiphertext,
+                wrappedMasterKey = new { algorithm = "aes-256-gcm", nonce, ciphertext = ct, tag }
+            };
+        }
+        var req = new { newEpoch, wrappedGroupKeys = wrapped, removedUsername };
+        var res = await client._http.PostAsJsonAsync($"/api/v1/e2ee/{Uri.EscapeDataString(volumeName)}/rotate-group-key", req, JsonOpts);
+        res.EnsureSuccessStatusCode();
+        var json = await res.Content.ReadFromJsonAsync<JsonElement>();
+        var skipped = new List<string>();
+        if (json.TryGetProperty("skippedUsers", out var su) && su.ValueKind == JsonValueKind.Array)
+            foreach (var u in su.EnumerateArray()) skipped.Add(u.GetString()!);
+        return skipped;
+    }
+
+    public static async Task<IReadOnlyList<string>> RotateGroupKeyMixedAsync(this CistaNasApiClient client, string volumeName,
+        int newEpoch, Dictionary<string, GroupKeyWrapPayload> newGroupKeys, string? removedUsername = null)
+    {
+        var wrapped = new Dictionary<string, object>();
+        foreach (var (username, value) in newGroupKeys)
+        {
+            wrapped[username] = new
+            {
+                wrapType = value.WrapType,
+                kdf = new { algorithm = "none", iterations = 0, salt = Array.Empty<byte>() },
+                ephemeralPublicKey = value.EphemeralPublicKey,
+                kemCiphertext = value.KemCiphertext,
+                wrappedMasterKey = new { algorithm = "aes-256-gcm", nonce = value.Nonce, ciphertext = value.Ciphertext, tag = value.Tag }
+            };
+        }
+        var req = new { newEpoch, wrappedGroupKeys = wrapped, removedUsername };
+        var res = await client._http.PostAsJsonAsync($"/api/v1/e2ee/{Uri.EscapeDataString(volumeName)}/rotate-group-key", req, JsonOpts);
+        res.EnsureSuccessStatusCode();
+        var json = await res.Content.ReadFromJsonAsync<JsonElement>();
+        var skipped = new List<string>();
+        if (json.TryGetProperty("skippedUsers", out var su) && su.ValueKind == JsonValueKind.Array)
+            foreach (var u in su.EnumerateArray()) skipped.Add(u.GetString()!);
+        return skipped;
+    }
+
     /// <summary>crypto format v2: remaining members の公開鍵一覧を取得する（owner 限定）。</summary>
     public static async Task<List<MemberPublicKeyInfo>> GetMemberPublicKeysAsync(this CistaNasApiClient client, string volumeName)
     {
@@ -317,6 +404,7 @@ public static class CistaNasApiClientE2eeV2Extensions
             {
                 Username = m.GetProperty("username").GetString()!,
                 PublicKeyBase64 = m.TryGetProperty("publicKeyBase64", out var pk) ? pk.GetString() : null,
+                Algorithm = m.TryGetProperty("algorithm", out var alg) ? alg.GetString() : null,
             });
         }
         return result;
@@ -346,3 +434,7 @@ public static class CistaNasApiClientE2eeV2Extensions
         res.EnsureSuccessStatusCode();
     }
 }
+
+public sealed record GroupKeyWrapPayload(
+    string WrapType, byte[] Nonce, byte[] Ciphertext, byte[] Tag,
+    byte[]? EphemeralPublicKey = null, byte[]? KemCiphertext = null);

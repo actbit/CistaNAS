@@ -78,7 +78,7 @@ public sealed class VolumeHeader
     public int RevocationEpoch { get; set; }
 
     /// <summary>
-    /// epoch ごとの GroupKey（remaining members の公開鍵で ECDH ラップ済み）。
+    /// epoch ごとの GroupKey（remaining members の ML-KEM / 旧 ECDH 公開鍵でラップ済み）。
     /// 旧 epoch は既存ファイル（その epoch の GroupKey でラップされた WrappedFileKey）を
     /// remaining members が引き続き読めるよう、revoke されていない限り保持する。
     /// </summary>
@@ -106,10 +106,12 @@ public sealed class VolumeHeader
 
     public sealed class UserWrappedKey
     {
-        public string WrapType { get; set; } = "password"; // "password" or "ecdh"
+        public string WrapType { get; set; } = "password"; // "password", "ecdh", or "ml-kem-768"
         public KdfParams Kdf { get; set; } = new();
         public WrappedKey WrappedMasterKey { get; set; } = new();
         public byte[]? EphemeralPublicKey { get; set; } // ECDH only: raw 65B uncompressed point
+        /// <summary>ML-KEM only: encapsulation ciphertext (1088B).</summary>
+        public byte[]? KemCiphertext { get; set; }
 
         /// <summary>
         /// 二相コミット用の旧ラップ。パスワード変更の BeginRewrapUser で旧エントリを退避し、
@@ -415,6 +417,7 @@ public sealed class VolumeHeader
                         Kdf = KdfParams.FromSpec(kdf, newSalt),
                         WrappedMasterKey = new WrappedKey { Nonce = nonce, Ciphertext = ct, Tag = tag },
                         EphemeralPublicKey = entry.EphemeralPublicKey,
+                        KemCiphertext = entry.KemCiphertext,
                         Extensions = entry.Extensions,
                         // 旧ラップを退避（二相コミットの第 2 相で除去）
                         PreviousKdf = entry.Kdf,

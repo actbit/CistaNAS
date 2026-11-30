@@ -114,7 +114,55 @@ public static class E2eeV2
         return aad;
     }
 
-    // ---- GroupKey の ECDH ラップ（AAD 付き ECIES） ----
+    // ---- GroupKey の ML-KEM / ECDH ラップ（AAD 付き AEAD） ----
+
+    /// <summary>GroupKey を ML-KEM-768 公開鍵でラップする。</summary>
+    public static (byte[] KemCiphertext, byte[] Nonce, byte[] Ciphertext, byte[] Tag) MlKemWrapGroupKey(
+        byte[] groupKey, byte[] recipientPublicKey, string volumeId, int keyEpoch, string username)
+    {
+        var (kemCiphertext, sharedSecret) = MlKemIdentityKey.Encapsulate(recipientPublicKey);
+        byte[] wrappingKey = E2eeCrypto.HkdfSha256(sharedSecret, Array.Empty<byte>(),
+            Encoding.UTF8.GetBytes("CistaNAS-ML-KEM-768-ECIES-V2"), 32);
+        CryptographicOperations.ZeroMemory(sharedSecret);
+        try
+        {
+            byte[] nonce = RandomNumberGenerator.GetBytes(NonceSize);
+            byte[] ct = new byte[groupKey.Length];
+            byte[] tag = new byte[TagSize];
+            byte[] aad = BuildGroupKeyAad(volumeId, keyEpoch, username);
+            using (var gcm = new AesGcm(wrappingKey, TagSize))
+                gcm.Encrypt(nonce, groupKey, ct, tag, aad);
+            return (kemCiphertext, nonce, ct, tag);
+        }
+        finally { CryptographicOperations.ZeroMemory(wrappingKey); }
+    }
+
+    /// <summary>自分の ML-KEM-768 private seed で GroupKey をアンラップする。</summary>
+    public static byte[] MlKemUnwrapGroupKey(
+        byte[] nonce, byte[] ciphertext, byte[] tag, byte[] kemCiphertext,
+        byte[] privateSeed, string volumeId, int keyEpoch, string username)
+    {
+        byte[] sharedSecret = MlKemIdentityKey.Decapsulate(kemCiphertext, privateSeed);
+        byte[] wrappingKey = E2eeCrypto.HkdfSha256(sharedSecret, Array.Empty<byte>(),
+            Encoding.UTF8.GetBytes("CistaNAS-ML-KEM-768-ECIES-V2"), 32);
+        CryptographicOperations.ZeroMemory(sharedSecret);
+        try
+        {
+            byte[] groupKey = new byte[ciphertext.Length];
+            byte[] aad = BuildGroupKeyAad(volumeId, keyEpoch, username);
+            try
+            {
+                using var gcm = new AesGcm(wrappingKey, TagSize);
+                gcm.Decrypt(nonce, ciphertext, tag, groupKey, aad);
+                return groupKey;
+            }
+            catch (AuthenticationTagMismatchException)
+            {
+                throw new CryptographicException("GroupKey の ML-KEM アンラップに失敗しました（AAD または鍵が一致しません）。");
+            }
+        }
+        finally { CryptographicOperations.ZeroMemory(wrappingKey); }
+    }
 
     /// <summary>
     /// GroupKey を受信者の公開鍵に対して ECDH + HKDF + AES-256-GCM でラップする。

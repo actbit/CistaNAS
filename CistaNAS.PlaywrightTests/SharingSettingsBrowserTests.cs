@@ -9,7 +9,7 @@ using Microsoft.Playwright;
 namespace CistaNAS.PlaywrightTests;
 
 /// <summary>
-/// 共有制御 (SharingEnabled) と ECDH identity セットアップのブラウザ UI E2E テスト。
+/// 共有制御 (SharingEnabled) と identity セットアップのブラウザ UI E2E テスト。
 /// - Settings UI のグローバル / ユーザー単位共有スイッチが永続化されること
 /// - Volumes UI の「共有」ボタンが共有無効時に非表示になること（UI 側の制御）
 /// - identity 鍵セットアップ UI が実際に公開鍵を登録し、誤パスワードでは公開鍵を上書きしないこと
@@ -292,9 +292,22 @@ public class SharingSettingsBrowserTests(PlaywrightWebAppFixture fixture)
             kdf.GetProperty("memoryKiB").GetInt32(),
             kdf.GetProperty("timeCost").GetInt32(),
             kdf.GetProperty("parallelism").GetInt32());
-        var (pub, priv) = EcdhIdentityKey.DeriveKeyPair(
-            user, keyPassword, Convert.FromBase64String(saltB64), spec);
-        CryptographicOperations.ZeroMemory(priv);
+        string algorithm = setup.GetProperty("algorithm").GetString()!;
+        byte[] pub;
+        if (string.Equals(algorithm, MlKemIdentityKey.Algorithm, StringComparison.OrdinalIgnoreCase))
+        {
+            var derived = MlKemIdentityKey.DeriveKeyPair(
+                user, keyPassword, Convert.FromBase64String(saltB64), spec);
+            pub = derived.PublicKey;
+            CryptographicOperations.ZeroMemory(derived.PrivateSeed);
+        }
+        else
+        {
+            var derived = EcdhIdentityKey.DeriveKeyPair(
+                user, keyPassword, Convert.FromBase64String(saltB64), spec);
+            pub = derived.PublicKeyRaw;
+            CryptographicOperations.ZeroMemory(derived.PrivateKeySec1);
+        }
 
         Assert.Equal(registered, Convert.ToBase64String(pub));
     }

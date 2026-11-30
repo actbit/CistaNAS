@@ -189,6 +189,14 @@ public sealed class AccountService(
         return user?.PublicKey;
     }
 
+    public async Task<(string PublicKey, string Algorithm)?> GetPublicKeyInfoAsync(string username)
+    {
+        var user = await userManager.FindByNameAsync(username);
+        if (user?.PublicKey is null) return null;
+        byte[] raw = Convert.FromBase64String(user.PublicKey);
+        return (user.PublicKey, MlKemIdentityKey.DetectAlgorithm(raw));
+    }
+
     /// <summary>ユーザー単位の共有有効フラグ。ユーザー不在時は false。</summary>
     public async Task<bool> IsSharingEnabledAsync(string username)
     {
@@ -208,7 +216,7 @@ public sealed class AccountService(
             throw new InvalidOperationException(string.Join(", ", result.Errors.Select(e => e.Description)));
     }
 
-    /// <summary>ECDH identity の状態（salt / 導出バージョン / 登録済み公開鍵）。</summary>
+    /// <summary>共有 identity の状態。新規 identity は ML-KEM-768、既存 ECDH は互換維持。</summary>
     public sealed record EcdhIdentityInfo(byte[] IdentitySalt, int DerivationVersion, string? PublicKey);
 
     /// <summary>
@@ -243,7 +251,7 @@ public sealed class AccountService(
     public async Task UpdatePublicKeyAsync(string username, string publicKeyBase64, bool allowRotation = false)
     {
         ArgumentException.ThrowIfNullOrEmpty(publicKeyBase64);
-        if (publicKeyBase64.Length > 256)
+        if (publicKeyBase64.Length > 2048)
             throw new InvalidOperationException("公開鍵が長すぎます。");
 
         byte[] publicKey;
@@ -256,11 +264,8 @@ public sealed class AccountService(
             throw new InvalidOperationException("公開鍵の形式が不正です。", ex);
         }
 
-        // E2eeCrypto の公開鍵表現は raw P-256 point (65 bytes) で固定。
-        // 点の妥当性は実際の ECDH 利用時にも検証されるが、保存時に巨大・異形の
-        // 値を受け付けると Identity DB と各種レスポンスを不必要に膨らませられる。
-        if (publicKey.Length != 65)
-            throw new InvalidOperationException("公開鍵は Base64 化された 65 バイト値である必要があります。");
+        if (publicKey.Length is not (65 or MlKemIdentityKey.PublicKeySize))
+            throw new InvalidOperationException("公開鍵は Base64 化された ECDH P-256 (65B) または ML-KEM-768 (1184B) である必要があります。");
 
         var user = await userManager.FindByNameAsync(username)
             ?? throw new InvalidOperationException($"ユーザー '{username}' が見つかりません。");

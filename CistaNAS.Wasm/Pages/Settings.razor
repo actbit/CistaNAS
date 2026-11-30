@@ -193,7 +193,7 @@ else
                     <label class="form-check-label" for="globalSharingSwitch">共有機能を有効にする</label>
                 </div>
                 <p class="form-text">
-                    無効にすると全ユーザーの共有・招待・ECDH identity セットアップが禁止されます
+                    無効にすると全ユーザーの共有・招待・ML-KEM identity セットアップが禁止されます
                     （revoke は常に可能。私用 E2EE ボリュームには影響しません）。
                 </p>
             </div>
@@ -378,7 +378,8 @@ else
         <div class="card-header">E2EE 共有鍵（identity）管理</div>
         <div class="card-body">
             <p class="form-text">
-                E2EE グループ共有で使用する ECDH identity 鍵を管理します。
+                E2EE グループ共有で使用する ML-KEM-768 identity 鍵（耐量子鍵交換）を管理します。
+                既存の ECDH identity は互換性のため維持されます。
                 秘密鍵はブラウザにもサーバーにも保存されません。E2EE Key Password から必要時に
                 決定論的に導出します（Argon2id KDF を実行するため導出に時間がかかることがあります）。
             </p>
@@ -757,6 +758,33 @@ else
 
             var kdf = new E2eeKdfOptions(setup.Kdf.Algorithm, setup.Kdf.Iterations,
                 setup.Kdf.MemoryKiB, setup.Kdf.TimeCost, setup.Kdf.Parallelism);
+            if (string.Equals(setup.Algorithm, CistaNAS.Shared.Crypto.MlKemIdentityKey.Algorithm, StringComparison.OrdinalIgnoreCase))
+            {
+                var (pqPublicKey, pqPrivateSeed) = await E2ee.DeriveMlKemIdentityKeyPair(
+                    Auth.CurrentUsername, _keyPassword, Convert.ToBase64String(setup.IdentitySalt), kdf);
+                try
+                {
+                    if (!string.IsNullOrEmpty(setup.PublicKey)
+                        && !string.Equals(setup.PublicKey, pqPublicKey, StringComparison.Ordinal))
+                    {
+                        _keyError = "E2EE Key Password が既存の ML-KEM identity と一致しません。";
+                        return;
+                    }
+                    if (string.IsNullOrEmpty(setup.PublicKey))
+                    {
+                        await E2eeApi.SetMyPublicKeyAsync(pqPublicKey);
+                        _keySetup = setup with { PublicKey = pqPublicKey };
+                        _keyHasPublicKey = true;
+                        _keySuccess = "ML-KEM-768 identity 鍵を登録しました。秘密鍵はブラウザに保存されません。";
+                    }
+                    else
+                    {
+                        _keySuccess = "導出した ML-KEM-768 identity 鍵は登録済み公開鍵と一致しました。";
+                    }
+                }
+                finally { pqPrivateSeed = ""; }
+                return;
+            }
             var (pubHandle, privHandle, pubKeyB64) = await E2ee.DeriveIdentityKeyPair(
                 Auth.CurrentUsername, _keyPassword, Convert.ToBase64String(setup.IdentitySalt), kdf);
             try

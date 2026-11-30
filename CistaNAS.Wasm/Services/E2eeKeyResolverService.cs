@@ -54,6 +54,17 @@ public sealed class E2eeKeyResolverService(E2eeInterop e2ee, VolumeApiClient vol
         var kdf = new E2eeKdfOptions(setup.Kdf.Algorithm, setup.Kdf.Iterations,
             setup.Kdf.MemoryKiB, setup.Kdf.TimeCost, setup.Kdf.Parallelism);
         ct.ThrowIfCancellationRequested();
+        if (string.Equals(setup.Algorithm, CistaNAS.Shared.Crypto.MlKemIdentityKey.Algorithm, StringComparison.OrdinalIgnoreCase))
+        {
+            var pq = await _e2ee.DeriveMlKemIdentityKeyPair(
+                username, password, Convert.ToBase64String(setup.IdentitySalt), kdf);
+            if (!string.IsNullOrEmpty(setup.PublicKey)
+                && !string.Equals(setup.PublicKey, pq.PublicKeyBase64, StringComparison.Ordinal))
+                throw new Exception(
+                    "E2EE 共有パスワードが正しくありません。ML-KEM identity セットアップ時のパスワードを入力してください。");
+            await RemoveLegacyPrivateKeyAsync(username);
+            return pq.PrivateSeedBase64;
+        }
         var derived = await _e2ee.DeriveIdentityKeyPair(
             username, password, Convert.ToBase64String(setup.IdentitySalt), kdf);
         try
@@ -116,6 +127,18 @@ public sealed class E2eeKeyResolverService(E2eeInterop e2ee, VolumeApiClient vol
     /// （ECDH wrap は E2EE 秘密鍵、password wrap は KEK 導出でアンラップ）。</summary>
     public async Task<string> UnwrapMyMasterKeyAsync(WrappedKeyResponse wrappedKeyResp, string username, string password, CancellationToken ct = default)
     {
+        if (string.Equals(wrappedKeyResp.WrapType, "ml-kem-768", StringComparison.OrdinalIgnoreCase))
+        {
+            if (string.IsNullOrEmpty(wrappedKeyResp.KemCiphertext))
+                throw new Exception("ML-KEM ラップキーに ciphertext が含まれていません。");
+            string privateSeed = await LoadPrivateKeyAsync(username, password, ct);
+            return await _e2ee.MlKemUnwrap(
+                wrappedKeyResp.WrappedMasterKey.Nonce,
+                wrappedKeyResp.WrappedMasterKey.Ciphertext,
+                wrappedKeyResp.WrappedMasterKey.Tag,
+                wrappedKeyResp.KemCiphertext,
+                privateSeed);
+        }
         if (string.Equals(wrappedKeyResp.WrapType, "ecdh", StringComparison.OrdinalIgnoreCase))
         {
             if (string.IsNullOrEmpty(wrappedKeyResp.EphemeralPublicKey))
@@ -190,6 +213,18 @@ public sealed class E2eeKeyResolverService(E2eeInterop e2ee, VolumeApiClient vol
     /// <summary>自分宛ての GroupKey wrap を E2EE 秘密鍵（password 復号）でアンラップして base64 を返す。</summary>
     public async Task<string> UnwrapGroupKeyAsync(GroupKeyWrapInfoJson wrap, string volumeId, string username, string password, CancellationToken ct = default)
     {
+        if (string.Equals(wrap.WrapType, "ml-kem-768", StringComparison.OrdinalIgnoreCase))
+        {
+            if (wrap.KemCiphertext is null)
+                throw new Exception($"ML-KEM GroupKey wrap（epoch {wrap.Epoch}）に ciphertext がありません。");
+            string privateSeed = await LoadPrivateKeyAsync(username, password, ct);
+            return await _e2ee.MlKemUnwrapGroupKey(
+                Convert.ToBase64String(wrap.Nonce),
+                Convert.ToBase64String(wrap.Ciphertext),
+                Convert.ToBase64String(wrap.Tag),
+                wrap.KemCiphertext,
+                privateSeed, volumeId, wrap.Epoch, username);
+        }
         if (!string.Equals(wrap.WrapType, "ecdh", StringComparison.OrdinalIgnoreCase) || wrap.EphemeralPublicKey is null)
             throw new Exception($"GroupKey wrap（epoch {wrap.Epoch}）の形式が不正です。");
         string privHandle = await LoadPrivateKeyAsync(username, password, ct);

@@ -123,6 +123,22 @@ export async function deriveKek(password, saltBase64, kdf, username) {
     return storeKey(kek);
 }
 
+// ML-KEM identity derivation needs the same KDF bytes as the .NET clients.
+// Return them only to the short-lived managed derivation path; the regular
+// deriveKek API continues to keep KEKs non-extractable in the key store.
+export async function deriveRawKek(password, saltBase64, kdf, username) {
+    const spec = normalizeKdf(kdf);
+    const salt = uint8FromBase64(saltBase64);
+    const combinedSalt = await combineUserSalt(username, salt);
+    const kekBits = await deriveKekBits(password, combinedSalt, spec);
+    combinedSalt.fill(0);
+    try {
+        return uint8ToBase64(kekBits);
+    } finally {
+        kekBits.fill(0);
+    }
+}
+
 export async function generateMasterKey() {
     const key = await crypto.subtle.generateKey(
         { name: "AES-GCM", length: 256 }, true, ["encrypt", "decrypt"]);
@@ -664,6 +680,14 @@ export async function deriveIdentityKeyPair(username, password, identitySaltBase
 }
 
 export async function exportPublicKey(handle) {
+    const key = getKey(handle);
+    const raw = await crypto.subtle.exportKey("raw", key);
+    return uint8ToBase64(new Uint8Array(raw));
+}
+
+// masterKey CryptoKey は extractable=true で生成されるため、ML-KEM の
+// pure managed 実装へ一時的に渡すためのエクスポートを提供する。
+export async function exportRawKey(handle) {
     const key = getKey(handle);
     const raw = await crypto.subtle.exportKey("raw", key);
     return uint8ToBase64(new Uint8Array(raw));

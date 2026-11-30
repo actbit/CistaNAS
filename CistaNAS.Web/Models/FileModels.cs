@@ -208,7 +208,8 @@ public sealed record GroupKeyWrapResponse(
     string Nonce,
     string Ciphertext,
     string Tag,
-    string? EphemeralPublicKey);
+    string? EphemeralPublicKey,
+    string? KemCiphertext);
 
 /// <summary>crypto format v2: 共有 v2 ボリュームの鍵状態（マウント時 / rotation 時に使用）。</summary>
 public sealed record E2eeGroupKeyInfoResponse(
@@ -219,7 +220,7 @@ public sealed record E2eeGroupKeyInfoResponse(
     bool HasLegacyFiles);
 
 /// <summary>crypto format v2: remaining members と公開鍵（owner が rotation 用に取得）。</summary>
-public sealed record E2eeMemberPublicKeyResponse(string Username, string? PublicKeyBase64);
+public sealed record E2eeMemberPublicKeyResponse(string Username, string? PublicKeyBase64, string? Algorithm = null);
 public sealed record E2eeFinalizeFileRequest(
     [Range(0, long.MaxValue)] long ActualEncryptedLength,
     int? ChunkCount = null);
@@ -252,7 +253,7 @@ public sealed class E2eeCatalog
 // ---- ECDH 鍵交換・招待関連 DTO ----
 
 public sealed record SetPublicKeyRequest(
-    [Required] [StringLength(256, MinimumLength = 1)] string PublicKey);
+    [Required] [StringLength(2048, MinimumLength = 1)] string PublicKey);
 public sealed record CreateGroupE2eeVolumeRequest(
     [Required] [StringLength(64, MinimumLength = 1)] string GroupName,
     [Required] VolumeHeader.UserWrappedKey OwnerWrappedKey,
