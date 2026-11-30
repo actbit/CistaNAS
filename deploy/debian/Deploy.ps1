@@ -142,6 +142,9 @@ $remoteKey = "/tmp/cistanas-origin-$deployId.key"
 try {
     Write-Host "Debian向けの自己完結.NET配布物をビルドしています..."
     if (Test-Path -LiteralPath $publishDirectory) { Remove-Item -LiteralPath $publishDirectory -Recurse -Force }
+    # Blazor の圧縮済み静的アセットは SDK の obj に残ることがあるため、
+    # publish 前に対象ランタイムの中間生成物を消してハッシュ不整合を防ぐ。
+    Invoke-Native "dotnet" @("clean", $projectFile, "--configuration", "Release", "--runtime", $RuntimeIdentifier)
     Invoke-Native "dotnet" @("publish", $projectFile, "--configuration", "Release", "--runtime", $RuntimeIdentifier, "--self-contained", "true", "--output", $publishDirectory, "-p:DebugType=None", "-p:DebugSymbols=false")
     Invoke-Native "tar" @("-czf", $localPackage, "-C", $publishDirectory, ".")
 
@@ -189,7 +192,7 @@ sudo install -o root -g cistanas -m 0640 '$remoteSettings' /etc/cistanas/appsett
 sudo systemctl daemon-reload
 sudo systemctl restart cistanas.service
 health_host=`$(sudo jq -r '(.AllowedHosts // "localhost") | split(";")[0] | if . == "*" or . == "" then "localhost" else . end' /etc/cistanas/appsettings.Production.json)
-if ! curl --fail --silent --show-error --retry 30 --retry-delay 1 --retry-connrefused -H "Host: `$health_host" http://127.0.0.1:8080/health >/dev/null; then
+if ! curl --fail --silent --show-error --retry 180 --retry-delay 1 --retry-max-time 180 --retry-connrefused -H "Host: `$health_host" http://127.0.0.1:8080/health >/dev/null; then
     sudo systemctl --no-pager --full status cistanas.service || true
     exit 1
 fi
