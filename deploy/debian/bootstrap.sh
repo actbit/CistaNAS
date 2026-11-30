@@ -109,9 +109,9 @@ fi
 cloudflare_ip_file="$(mktemp)"
 trap 'rm -f "${cloudflare_ip_file}"' EXIT
 curl --fail --silent --show-error --retry 3 https://www.cloudflare.com/ips-v4 \
-    | tr -d '\r' | sed '/^[[:space:]]*$/d' >> "${cloudflare_ip_file}"
+    | tr -d '\r' | awk 'NF { print }' >> "${cloudflare_ip_file}"
 curl --fail --silent --show-error --retry 3 https://www.cloudflare.com/ips-v6 \
-    | tr -d '\r' | sed '/^[[:space:]]*$/d' >> "${cloudflare_ip_file}"
+    | tr -d '\r' | awk 'NF { print }' >> "${cloudflare_ip_file}"
 sort -u -o "${cloudflare_ip_file}" "${cloudflare_ip_file}"
 [[ -s "${cloudflare_ip_file}" ]] || { echo "Cloudflare IP ranges are empty." >&2; exit 1; }
 

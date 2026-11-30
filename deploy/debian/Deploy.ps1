@@ -38,6 +38,19 @@ function Write-Utf8SecretFile {
     [IO.File]::WriteAllText($Path, $normalizedValue, [Text.UTF8Encoding]::new($false))
 }
 
+
+function Convert-ToLfTempFile {
+    param([Parameter(Mandatory = $true)] [string]$SourcePath, [Parameter(Mandatory = $true)] [string]$TempDirectory)
+    $source = Resolve-Path -LiteralPath $SourcePath
+    $bytes = [IO.File]::ReadAllBytes($source.Path)
+    if ($bytes.Length -gt 3 -and $bytes[0] -eq 0xEF -and $bytes[1] -eq 0xBB -and $bytes[2] -eq 0xBF) { $bytes = $bytes[3..($bytes.Length - 1)] }
+    $content = [Text.Encoding]::UTF8.GetString($bytes)
+    $content = $content -replace "`r`n", "`n" -replace "`r", "`n"
+    $tempPath = Join-Path $TempDirectory (Split-Path -Leaf $source.Path)
+    [IO.File]::WriteAllText($tempPath, $content, [Text.UTF8Encoding]::new($false))
+    return $tempPath
+}
+
 Test-Command "dotnet"
 Test-Command "ssh"
 Test-Command "scp"
@@ -90,6 +103,7 @@ $scpArguments = @()
 $sshCredentialDirectory = $null
 $sshPrivateKeyFile = $null
 $sshCertificateFile = $null
+$unixTempDirectory = $null
 if (-not [string]::IsNullOrWhiteSpace($SshKeyPath)) {
     if (-not (Test-Path -LiteralPath $SshKeyPath -PathType Leaf)) { throw "SSH秘密鍵が見つかりません: $SshKeyPath" }
     $sshArguments += @("-i", $SshKeyPath)
@@ -131,13 +145,15 @@ try {
     Invoke-Native "dotnet" @("publish", $projectFile, "--configuration", "Release", "--runtime", $RuntimeIdentifier, "--self-contained", "true", "--output", $publishDirectory, "-p:DebugType=None", "-p:DebugSymbols=false")
     Invoke-Native "tar" @("-czf", $localPackage, "-C", $publishDirectory, ".")
 
-    $bootstrapPath = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot "bootstrap.sh")).Path
-    $servicePath = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot "cistanas.service")).Path
-    $updaterPath = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot "cistanas-update.sh")).Path
-    $updateServicePath = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot "cistanas-update.service")).Path
-    $updateCheckServicePath = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot "cistanas-update-check.service")).Path
-    $updateCheckPath = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot "cistanas-update-check.path")).Path
-    $updateApplyPath = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot "cistanas-update-apply.path")).Path
+    $unixTempDirectory = Join-Path ([IO.Path]::GetTempPath()) "cistanas-unix-$deployId"
+    New-Item -ItemType Directory -Path $unixTempDirectory -Force | Out-Null
+    $bootstrapPath = Convert-ToLfTempFile -SourcePath (Join-Path $PSScriptRoot "bootstrap.sh") -TempDirectory $unixTempDirectory
+    $servicePath = Convert-ToLfTempFile -SourcePath (Join-Path $PSScriptRoot "cistanas.service") -TempDirectory $unixTempDirectory
+    $updaterPath = Convert-ToLfTempFile -SourcePath (Join-Path $PSScriptRoot "cistanas-update.sh") -TempDirectory $unixTempDirectory
+    $updateServicePath = Convert-ToLfTempFile -SourcePath (Join-Path $PSScriptRoot "cistanas-update.service") -TempDirectory $unixTempDirectory
+    $updateCheckServicePath = Convert-ToLfTempFile -SourcePath (Join-Path $PSScriptRoot "cistanas-update-check.service") -TempDirectory $unixTempDirectory
+    $updateCheckPath = Convert-ToLfTempFile -SourcePath (Join-Path $PSScriptRoot "cistanas-update-check.path") -TempDirectory $unixTempDirectory
+    $updateApplyPath = Convert-ToLfTempFile -SourcePath (Join-Path $PSScriptRoot "cistanas-update-apply.path") -TempDirectory $unixTempDirectory
     Invoke-Native "scp" ($scpArguments + @($bootstrapPath, "$target`:$remoteBootstrap"))
     Invoke-Native "scp" ($scpArguments + @($servicePath, "$target`:$remoteService"))
     Invoke-Native "scp" ($scpArguments + @($updaterPath, "$target`:$remoteUpdater"))
@@ -178,6 +194,7 @@ if ! curl --fail --silent --show-error --retry 30 --retry-delay 1 --retry-connre
     exit 1
 fi
 "@
+    $remoteInstallCommand = $remoteInstallCommand -replace "`r`n", "`n" -replace "`r", "`n"
     Invoke-Native "ssh" ($sshArguments + @($target, $remoteInstallCommand.Trim()))
     Write-Host "systemdデプロイが完了しました: $version ($RuntimeIdentifier)"
 }
@@ -190,5 +207,8 @@ finally {
     catch { Write-Warning "一時ファイルの自動削除に失敗しました。Debian側の /tmp/cistanas-* を確認してください。" }
     if ($null -ne $sshCredentialDirectory -and (Test-Path -LiteralPath $sshCredentialDirectory)) {
         Remove-Item -LiteralPath $sshCredentialDirectory -Recurse -Force
+    }
+    if ($null -ne $unixTempDirectory -and (Test-Path -LiteralPath $unixTempDirectory)) {
+        Remove-Item -LiteralPath $unixTempDirectory -Recurse -Force
     }
 }
