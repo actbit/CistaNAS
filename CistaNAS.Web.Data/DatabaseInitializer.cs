@@ -35,8 +35,19 @@ public static class DatabaseInitializer
             throw new InvalidOperationException(
                 $"未対応のデータベース プロバイダー: {providerName}. 対応: sqlite, postgresql");
 
-        // レガシー EnsureCreated 由来の DB をベースライン登録
         var history = db.GetService<IHistoryRepository>();
+
+        // CockroachDB は EF の履歴テーブル作成を含むトランザクションを完了させるため、
+        // Npgsql の通常の MigrateAsync 経路ではコミット時に "transaction has completed"
+        // になる。PostgreSQL互換プロバイダーでは冪等・トランザクションなしのスクリプトを
+        // 使い、DDLをCockroachDBの外側トランザクションに置かない。
+        if (providerName == "Npgsql.EntityFrameworkCore.PostgreSQL")
+        {
+            await InitializePostgreSqlDbAsync(db, history, logger, ct);
+            return;
+        }
+
+        // レガシー EnsureCreated 由来の DB をベースライン登録
         if (!await history.ExistsAsync(ct) && await HasApplicationTableAsync(db, providerName, ct))
         {
             logger.LogInformation(
@@ -50,6 +61,46 @@ public static class DatabaseInitializer
         }
 
         await db.Database.MigrateAsync(ct);
+    }
+
+    private static async Task InitializePostgreSqlDbAsync(
+        AppDbContext db, IHistoryRepository history, ILogger logger, CancellationToken ct)
+    {
+        // EnsureCreated 由来の既存DBはInitialCreateをベースライン登録する。
+        if (!await history.ExistsAsync(ct) && await HasApplicationTableAsync(
+                db, "Npgsql.EntityFrameworkCore.PostgreSQL", ct))
+        {
+            logger.LogInformation(
+                "PostgreSQL互換DB上の既存 DB を検出。InitialCreate を適用済みとして記録します。");
+            await db.Database.ExecuteSqlRawAsync(history.GetCreateScript(), ct);
+            string initial = db.Database.GetMigrations().FirstOrDefault()
+                ?? throw new InvalidOperationException(
+                    "マイグレーション アセンブリに InitialCreate が見つかりません。");
+            await db.Database.ExecuteSqlRawAsync(
+                history.GetInsertScript(new HistoryRow(initial, ProductVersion)), ct);
+        }
+
+        if (!await history.ExistsAsync(ct))
+        {
+            // GetAppliedMigrationsAsync は履歴テーブルを前提とするため、空のDBでも
+            // 先にDDLだけをトランザクション外で作成する。
+            await db.Database.ExecuteSqlRawAsync(history.GetCreateScript(), ct);
+        }
+
+        var migrator = db.GetService<IMigrator>();
+        var applied = (await db.Database.GetAppliedMigrationsAsync(ct)).ToList();
+        string? fromMigration = applied.LastOrDefault();
+        string? lastMigration = db.Database.GetMigrations().LastOrDefault();
+        if (lastMigration is null || lastMigration == fromMigration)
+        {
+            return;
+        }
+
+        // Idempotent=true はPostgreSQL向けにDOブロックを生成するが、CockroachDBは
+        // DOブロック内のDDLを未実装のため、適用済みの直後から通常スクリプトを生成する。
+        string script = migrator.GenerateScript(
+            fromMigration, toMigration: null, MigrationsSqlGenerationOptions.NoTransactions);
+        await db.Database.ExecuteSqlRawAsync(script, ct);
     }
 
     /// <summary>アプリケーション テーブル (Identity の Users) が既に存在するか。</summary>
