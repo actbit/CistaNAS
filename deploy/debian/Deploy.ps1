@@ -93,6 +93,8 @@ catch { throw "appsettings.json の検査に失敗しました: $($_.Exception.M
 
 $repositoryRoot = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot "..\..")).Path
 $projectFile = Join-Path $repositoryRoot "CistaNAS.Web\CistaNAS.Web.csproj"
+$wasmProjectFile = Join-Path $repositoryRoot "CistaNAS.Wasm\CistaNAS.Wasm.csproj"
+$wasmTempDirectory = Join-Path $repositoryRoot "CistaNAS.Web\publish-wasm-temp"
 $deployId = [Guid]::NewGuid().ToString("N")
 $version = "manual-$deployId"
 $publishDirectory = Join-Path ([IO.Path]::GetTempPath()) "cistanas-publish-$deployId"
@@ -144,6 +146,8 @@ try {
     if (Test-Path -LiteralPath $publishDirectory) { Remove-Item -LiteralPath $publishDirectory -Recurse -Force }
     # Blazor の圧縮済み静的アセットは SDK の obj に残ることがあるため、
     # publish 前に対象ランタイムの中間生成物を消してハッシュ不整合を防ぐ。
+    if (Test-Path -LiteralPath $wasmTempDirectory) { Remove-Item -LiteralPath $wasmTempDirectory -Recurse -Force }
+    Invoke-Native "dotnet" @("clean", $wasmProjectFile, "--configuration", "Release")
     Invoke-Native "dotnet" @("clean", $projectFile, "--configuration", "Release", "--runtime", $RuntimeIdentifier)
     Invoke-Native "dotnet" @("publish", $projectFile, "--configuration", "Release", "--runtime", $RuntimeIdentifier, "--self-contained", "true", "--output", $publishDirectory, "-p:DebugType=None", "-p:DebugSymbols=false")
     Invoke-Native "tar" @("-czf", $localPackage, "-C", $publishDirectory, ".")
