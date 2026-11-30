@@ -10,7 +10,7 @@
 <h2>主な機能</h2>
 <ul>
     <li><strong>ボリューム暗号化</strong>: AES-256-XTS (IEEE 1619) / ChaCha20 による透過的なボリューム暗号化</li>
-    <li><strong>エンドツーエンド暗号化 (E2EE)</strong>: クライアント側で鍵を保持し、サーバーも平文を閲覧できない完全 E2EE モード。ECDH 鍵交換で安全に他ユーザーへ共有可能。</li>
+    <li><strong>エンドツーエンド暗号化 (E2EE)</strong>: クライアント側で鍵を保持し、サーバーも平文を閲覧できない完全 E2EE モード。ML-KEM-768（耐量子暗号）で安全に他ユーザーへ共有可能。</li>
     <li><strong>ジャーナリング</strong>: クラッシュ復旧用の先行書き込みログ</li>
     <li><strong>WebDAV</strong>: rclone / Cyberduck / Windows エクスプローラーから直接マウント可能 (<code>/dav/{volumeName}</code>、Basic 認証対応)</li>
     <li><strong>Dokan マウントクライアント</strong>: Windows 用 Avalonia デスクトップアプリ (<code>CistaNAS.Client</code>) でボリュームをドライブ文字にマウント</li>

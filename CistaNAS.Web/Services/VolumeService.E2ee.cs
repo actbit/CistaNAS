@@ -1,4 +1,5 @@
 using CistaNAS.Web.Models;
+using CistaNAS.Shared.Crypto;
 using CistaNAS.Web.Storage;
 using CistaNAS.Web.Volume;
 using Microsoft.Extensions.DependencyInjection;
@@ -92,6 +93,7 @@ public sealed partial class VolumeService
                 Convert.ToBase64String(key.WrappedMasterKey.Ciphertext),
                 Convert.ToBase64String(key.WrappedMasterKey.Tag)),
             key.EphemeralPublicKey is not null ? Convert.ToBase64String(key.EphemeralPublicKey) : null,
+            key.KemCiphertext is not null ? Convert.ToBase64String(key.KemCiphertext) : null,
             header.ChunkSize);
     }
 
@@ -171,7 +173,7 @@ public sealed partial class VolumeService
         return result;
     }
 
-    /// <summary>グループメンバーの公開鍵一覧を取得（ECDH共有用）。</summary>
+    /// <summary>グループメンバーの公開鍵一覧を取得（ML-KEM / 旧 ECDH 共有用）。</summary>
     public async Task<IReadOnlyList<(string Username, string? PublicKey)>> GetGroupMembersWithPublicKeysAsync(
         string volumeName, string requesterUsername)
     {
@@ -198,7 +200,7 @@ public sealed partial class VolumeService
     }
 
     /// <summary>
-    /// E2EEボリュームにECDHラップ済み鍵を一括追加。v2 ボリュームでは現行 epoch の GroupKey wrap として登録。
+    /// E2EEボリュームに ML-KEM / ECDH ラップ済み鍵を一括追加。v2 ボリュームでは現行 epoch の GroupKey wrap として登録。
     /// SharingEnabled=false のユーザー宛ての wrap は生成せず skip し、skip された username 一覧を返す
     /// （呼び出し元へ「Shared with N users. M skipped」の形で通知するため。silent skip はしない）。
     /// </summary>
@@ -243,7 +245,7 @@ public sealed partial class VolumeService
 
     /// <summary>
     /// crypto format v2: GroupKey をローテーションする（revoke によるメンバー縮小時）。
-    /// クライアント（オーナー）が新 GroupKey K_n+1 を remaining members の公開鍵で ECDH ラップして送る。
+    /// クライアント（オーナー）が新 GroupKey K_n+1 を remaining members の公開鍵で ML-KEM / ECDH ラップして送る。
     /// サーバーは epoch の連続性（n+1 のみ許可）と、削除対象ユーザーへの wrap が含まれないことを検証し、
     /// epoch 登録 + 剥奪ユーザーの全 wraps / UserKeys 削除を原子的に適用する。
     /// 旧 epoch の wraps は remaining members が旧ファイルを読むために保持する。
@@ -351,7 +353,8 @@ public sealed partial class VolumeService
                     Convert.ToBase64String(wrap.WrappedMasterKey.Nonce),
                     Convert.ToBase64String(wrap.WrappedMasterKey.Ciphertext),
                     Convert.ToBase64String(wrap.WrappedMasterKey.Tag),
-                    wrap.EphemeralPublicKey is not null ? Convert.ToBase64String(wrap.EphemeralPublicKey) : null));
+                    wrap.EphemeralPublicKey is not null ? Convert.ToBase64String(wrap.EphemeralPublicKey) : null,
+                    wrap.KemCiphertext is not null ? Convert.ToBase64String(wrap.KemCiphertext) : null));
             }
 
             bool hasLegacyFiles = header.KeyEpoch >= 1 && await HasLegacyFilesAsync(volumeName, ct);
@@ -378,7 +381,9 @@ public sealed partial class VolumeService
         var results = new List<E2eeMemberPublicKeyResponse>();
         foreach (var username in header.UserKeys.Keys)
         {
-            results.Add(new E2eeMemberPublicKeyResponse(username, await GetAccountPublicKeyAsync(username)));
+            string? publicKey = await GetAccountPublicKeyAsync(username);
+            string? algorithm = publicKey is null ? null : MlKemIdentityKey.DetectAlgorithm(Convert.FromBase64String(publicKey));
+            results.Add(new E2eeMemberPublicKeyResponse(username, publicKey, algorithm));
         }
         return results;
     }

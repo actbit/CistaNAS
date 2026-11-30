@@ -6,7 +6,7 @@ public sealed class ApplicationUser : IdentityUser<string>
 {
     public ApplicationUser() { Id = Guid.NewGuid().ToString(); }
 
-    /// <summary>Base64(raw 65B) encoded ECDH P-256 public key. null = not generated.</summary>
+    /// <summary>Base64(raw) public key: legacy ECDH P-256 (65B) or ML-KEM-768 (1184B).</summary>
     public string? PublicKey { get; set; }
 
     /// <summary>ECDH identity 導出用 salt（非秘密、CSPRNG 32B）。null = 未セットアップ。</summary>

@@ -406,6 +406,51 @@ public static class E2eeCrypto
         return (ephemeralPubKey, nonce, ct, tag);
     }
 
+    /// <summary>ML-KEM-768 + HKDF-SHA256 + AES-256-GCM で v1 master key をラップする。</summary>
+    public static (byte[] KemCiphertext, byte[] Nonce, byte[] Ciphertext, byte[] Tag) MlKemWrap(
+        byte[] masterKey, byte[] recipientPublicKey)
+    {
+        var (kemCiphertext, sharedSecret) = MlKemIdentityKey.Encapsulate(recipientPublicKey);
+        byte[] wrappingKey = HkdfSha256(sharedSecret, Array.Empty<byte>(),
+            Encoding.UTF8.GetBytes("CistaNAS-ML-KEM-768-V1"), 32);
+        CryptographicOperations.ZeroMemory(sharedSecret);
+        try
+        {
+            byte[] nonce = RandomNumberGenerator.GetBytes(GcmNonceSize);
+            byte[] ct = new byte[masterKey.Length];
+            byte[] tag = new byte[GcmTagSize];
+            using (var gcm = new AesGcm(wrappingKey, GcmTagSize))
+                gcm.Encrypt(nonce, masterKey, ct, tag);
+            return (kemCiphertext, nonce, ct, tag);
+        }
+        finally { CryptographicOperations.ZeroMemory(wrappingKey); }
+    }
+
+    /// <summary>ML-KEM-768 で v1 master key をアンラップする。</summary>
+    public static byte[] MlKemUnwrap(byte[] nonce, byte[] ct, byte[] tag,
+        byte[] kemCiphertext, byte[] privateSeed)
+    {
+        byte[] sharedSecret = MlKemIdentityKey.Decapsulate(kemCiphertext, privateSeed);
+        byte[] wrappingKey = HkdfSha256(sharedSecret, Array.Empty<byte>(),
+            Encoding.UTF8.GetBytes("CistaNAS-ML-KEM-768-V1"), 32);
+        CryptographicOperations.ZeroMemory(sharedSecret);
+        try
+        {
+            byte[] masterKey = new byte[ct.Length];
+            try
+            {
+                using var gcm = new AesGcm(wrappingKey, GcmTagSize);
+                gcm.Decrypt(nonce, ct, tag, masterKey);
+                return masterKey;
+            }
+            catch (AuthenticationTagMismatchException)
+            {
+                throw new CryptographicException("ML-KEM ラップキーのアンラップに失敗しました。");
+            }
+        }
+        finally { CryptographicOperations.ZeroMemory(wrappingKey); }
+    }
+
     /// <summary>ECIES アンラップ: 自分の秘密鍵でマスターキーを復号する。
     /// WASM/Web の e2ee.js ecdhUnwrap とプロトコル互換。</summary>
     public static byte[] EcdhUnwrap(byte[] nonce, byte[] ct, byte[] tag,

@@ -107,6 +107,8 @@ public sealed class CistaNasApiClient
                 ? wt.GetString() : "password",
             EphemeralPublicKey = json.TryGetProperty("ephemeralPublicKey", out var eph) && eph.ValueKind == JsonValueKind.String
                 ? Convert.FromBase64String(eph.GetString()!) : null,
+            KemCiphertext = json.TryGetProperty("kemCiphertext", out var kem) && kem.ValueKind == JsonValueKind.String
+                ? Convert.FromBase64String(kem.GetString()!) : null,
             WrappedNonce = Convert.FromBase64String(wk.GetProperty("nonce").GetString()!),
             WrappedCiphertext = Convert.FromBase64String(wk.GetProperty("ciphertext").GetString()!),
             WrappedTag = Convert.FromBase64String(wk.GetProperty("tag").GetString()!),
@@ -363,6 +365,7 @@ public class GroupKeyWrapInfo
     public required byte[] Ciphertext { get; set; }
     public required byte[] Tag { get; set; }
     public byte[]? EphemeralPublicKey { get; set; }
+    public byte[]? KemCiphertext { get; set; }
 }
 
 /// <summary>crypto format v2: ボリュームの GroupKey 状態（group-key-info 応答）。</summary>
@@ -379,6 +382,7 @@ public class MemberPublicKeyInfo
 {
     public required string Username { get; set; }
     public string? PublicKeyBase64 { get; set; }
+    public string? Algorithm { get; set; }
 }
 
 internal static partial class E2eeJsonParsers
@@ -452,10 +456,12 @@ public class WrappedKeyInfo
     /// <summary>argon2id 前段の並列度。レガシー pbkdf2-sha256 では 0。</summary>
     public int KdfParallelism { get; set; }
     public required byte[] KdfSalt { get; set; }
-    /// <summary>"password" or "ecdh"。未指定時は password。</summary>
+    /// <summary>"password", "ecdh", or "ml-kem-768"。未指定時は password。</summary>
     public string? WrapType { get; set; }
     /// <summary>ECDH ラップキーの一時公開鍵（raw 65B）。password ラップ時は null。</summary>
     public byte[]? EphemeralPublicKey { get; set; }
+    /// <summary>ML-KEM encapsulation ciphertext. password/ECDH wraps are null.</summary>
+    public byte[]? KemCiphertext { get; set; }
     public required byte[] WrappedNonce { get; set; }
     public required byte[] WrappedCiphertext { get; set; }
     public required byte[] WrappedTag { get; set; }

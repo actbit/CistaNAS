@@ -49,6 +49,7 @@ public sealed record WrappedKeyResponse(
     KdfResponse Kdf,
     WrappedMasterKeyResponse WrappedMasterKey,
     string? EphemeralPublicKey,
+    string? KemCiphertext,
     int ChunkSize);
 
 /// <summary>ボリュームヘッダ KdfParams の API 表現。algorithm=="argon2id" は Argon2id+PBKDF2 合成。</summary>

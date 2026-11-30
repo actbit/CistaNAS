@@ -59,6 +59,7 @@ public sealed class UserWrappedKey
     public KdfParams Kdf { get; set; } = new();
     public WrappedKeyParams WrappedMasterKey { get; set; } = new();
     public byte[]? EphemeralPublicKey { get; set; }
+    public byte[]? KemCiphertext { get; set; }
 }
 
 public sealed class KdfParams
@@ -136,7 +137,8 @@ public sealed record GroupKeyWrapInfoJson(
     byte[] Nonce,
     byte[] Ciphertext,
     byte[] Tag,
-    string? EphemeralPublicKey);
+    string? EphemeralPublicKey,
+    string? KemCiphertext);
 
 /// <summary>group-key-info 応答。共有 v2 未移行ボリュームでは KeyEpoch == 0 / MyGroupKeys 空。</summary>
 public sealed record E2eeGroupKeyInfoResponse(
@@ -152,7 +154,7 @@ public sealed record E2eeRotateGroupKeyRequest(
     string? RemovedUsername = null);
 
 /// <summary>member-public-keys 応答: remaining members の公開鍵（base64）。</summary>
-public sealed record E2eeMemberPublicKeyResponse(string Username, string? PublicKeyBase64);
+public sealed record E2eeMemberPublicKeyResponse(string Username, string? PublicKeyBase64, string? Algorithm = null);
 
 /// <summary>rewrap-file-keys 要求エントリ: ファイル鍵を現行 epoch の GroupKey に再ラップ。</summary>
 public sealed record E2eeRewrapFileKeyEntry(string FileId, int KeyEpoch, WrappedAeadKeyParams WrappedFileKey);
@@ -177,6 +179,7 @@ public sealed record WrappedKeyResponse(
     WrappedKeyKdfJson Kdf,
     WrappedKeyParamsJson WrappedMasterKey,
     string? EphemeralPublicKey,
+    string? KemCiphertext,
     int ChunkSize);
 
 /// <summary>KDF パラメータ（JSON 用、Salt は Base64 文字列）。argon2id は Argon2id+PBKDF2 合成、argon2id-raw は Argon2id 単独。</summary>

@@ -199,7 +199,7 @@ public sealed class E2eeApiClient
     }
 
     public sealed record E2eeIdentitySetupInfo(
-        byte[] IdentitySalt, int DerivationVersion, string? PublicKey, E2eeKdfOptions Kdf);
+        byte[] IdentitySalt, int DerivationVersion, string? PublicKey, string? Algorithm, E2eeKdfOptions Kdf);
 
     private sealed record HashResponse(string Hash);
     private sealed record InvitationIdResponse(string InvitationId);

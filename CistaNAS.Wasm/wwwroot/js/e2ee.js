@@ -669,6 +669,14 @@ export async function exportPublicKey(handle) {
     return uint8ToBase64(new Uint8Array(raw));
 }
 
+// masterKey CryptoKey は extractable=true で生成されるため、ML-KEM の
+// pure managed 実装へ一時的に渡すためのエクスポートを提供する。
+export async function exportRawKey(handle) {
+    const key = getKey(handle);
+    const raw = await crypto.subtle.exportKey("raw", key);
+    return uint8ToBase64(new Uint8Array(raw));
+}
+
 // ---- ECIES wrap/unwrap (ECDH + HKDF + AES-256-GCM) ----
 
 export async function ecdhWrap(masterKeyHandle, recipientPublicKeyBase64) {

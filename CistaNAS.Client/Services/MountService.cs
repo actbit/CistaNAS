@@ -68,7 +68,20 @@ public sealed class MountService
         // v1 パス（従来方式）
         var wkV1 = await api.GetWrappedKeyAsync(volumeName, username);
         byte[] masterKeyV1;
-        if (string.Equals(wkV1.WrapType, "ecdh", StringComparison.OrdinalIgnoreCase))
+        if (string.Equals(wkV1.WrapType, MlKemIdentityKey.Algorithm, StringComparison.OrdinalIgnoreCase))
+        {
+            byte[] privateSeed = await DeriveMlKemPrivateSeedAsync(api, username, e2eePassword);
+            try
+            {
+                if (wkV1.KemCiphertext is null)
+                    throw new InvalidOperationException("ML-KEM ラップキーに ciphertext が含まれていません。");
+                masterKeyV1 = E2eeCrypto.MlKemUnwrap(
+                    wkV1.WrappedNonce, wkV1.WrappedCiphertext, wkV1.WrappedTag,
+                    wkV1.KemCiphertext, privateSeed);
+            }
+            finally { CryptographicOperations.ZeroMemory(privateSeed); }
+        }
+        else if (string.Equals(wkV1.WrapType, "ecdh", StringComparison.OrdinalIgnoreCase))
         {
             // ECDH ラップキー: E2EE 共有パスワードから決定論的に導出した ECDH 秘密鍵で
             // ECIES アンラップする（秘密鍵は RAM 上のみ。使用後すぐ破棄）。
@@ -101,17 +114,34 @@ public sealed class MountService
     private static async Task<E2eeV2VolumeState> UnwrapGroupKeysV2Async(
         CistaNasApiClient api, E2eeGroupKeyInfo gki, string username, string e2eePassword)
     {
-        byte[] privateKey = await DeriveEcdhPrivateKeyAsync(api, username, e2eePassword);
+        var setup = await EcdhIdentityUnlock.GetSetupAsync(api)
+            ?? throw new InvalidOperationException("このアカウントでは共有機能が無効です。");
+        bool isMlKem = string.Equals(setup.Algorithm, MlKemIdentityKey.Algorithm, StringComparison.OrdinalIgnoreCase);
+        byte[] privateKey = isMlKem
+            ? Array.Empty<byte>()
+            : EcdhIdentityUnlock.DeriveVerified(username, e2eePassword, setup).PrivateKeySec1;
+        byte[] privateSeed = isMlKem
+            ? MlKemIdentityUnlock.DeriveVerified(username, e2eePassword, setup).PrivateSeed
+            : Array.Empty<byte>();
         try
         {
             var groupKeys = new Dictionary<int, byte[]>();
             foreach (var wrap in gki.MyGroupKeys)
             {
-                if (wrap.EphemeralPublicKey is null) continue;
                 try
                 {
-                    groupKeys[wrap.Epoch] = E2eeV2.EcdhUnwrapGroupKey(wrap.Nonce, wrap.Ciphertext, wrap.Tag,
-                        wrap.EphemeralPublicKey, privateKey, gki.VolumeId, wrap.Epoch, username);
+                    if (string.Equals(wrap.WrapType, MlKemIdentityKey.Algorithm, StringComparison.OrdinalIgnoreCase))
+                    {
+                        if (wrap.KemCiphertext is null) continue;
+                        groupKeys[wrap.Epoch] = E2eeV2.MlKemUnwrapGroupKey(wrap.Nonce, wrap.Ciphertext, wrap.Tag,
+                            wrap.KemCiphertext, privateSeed, gki.VolumeId, wrap.Epoch, username);
+                    }
+                    else
+                    {
+                        if (wrap.EphemeralPublicKey is null) continue;
+                        groupKeys[wrap.Epoch] = E2eeV2.EcdhUnwrapGroupKey(wrap.Nonce, wrap.Ciphertext, wrap.Tag,
+                            wrap.EphemeralPublicKey, privateKey, gki.VolumeId, wrap.Epoch, username);
+                    }
                 }
                 catch (System.Security.Cryptography.CryptographicException)
                 {
@@ -126,6 +156,7 @@ public sealed class MountService
         finally
         {
             CryptographicOperations.ZeroMemory(privateKey);
+            CryptographicOperations.ZeroMemory(privateSeed);
         }
     }
 
@@ -143,6 +174,15 @@ public sealed class MountService
                 "このアカウントでは共有機能が無効です。E2EE 共有のセットアップはできません。");
         var (_, privateKey) = EcdhIdentityUnlock.DeriveVerified(username, e2eePassword, setup);
         return privateKey;
+    }
+
+    private static async Task<byte[]> DeriveMlKemPrivateSeedAsync(CistaNasApiClient api, string username, string e2eePassword)
+    {
+        if (string.IsNullOrEmpty(e2eePassword))
+            throw new InvalidOperationException("E2EE 共有パスワードを入力してください。");
+        var setup = await EcdhIdentityUnlock.GetSetupAsync(api)
+            ?? throw new InvalidOperationException("このアカウントでは共有機能が無効です。");
+        return MlKemIdentityUnlock.DeriveVerified(username, e2eePassword, setup).PrivateSeed;
     }
 
     /// <summary>password ラップキーをヘッダの KDF スペック（Argon2id 合成 / レガシー PBKDF2）でアンラップする。</summary>

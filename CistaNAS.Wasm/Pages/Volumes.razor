@@ -64,7 +64,7 @@ else
                                    checked="@(_createModel.EncryptionMode == "group-e2ee")"
                                    @onchange="@(() => _createModel.EncryptionMode = "group-e2ee")" />
                             <label class="form-check-label" for="encGroupE2ee">
-                                グループ E2EE（ECDH 共有対応）
+                                グループ E2EE（耐量子鍵共有対応）
                             </label>
                         </div>
                     </div>
@@ -83,8 +83,8 @@ else
                 else if (_createModel.Encrypted && _createModel.EncryptionMode == "group-e2ee")
                 {
                     <div class="alert alert-info">
-                        <strong>グループ E2EE ボリューム</strong>: ECDH 鍵交換でメンバー間共有が可能な E2EE ボリューム。
-                        マスターキーはパスワードでラップし、メンバー追加時に公開鍵で ECIES ラップします。
+                        <strong>グループ E2EE ボリューム</strong>: ML-KEM-768（耐量子暗号）でメンバー間共有が可能な E2EE ボリューム。
+                        マスターキーはパスワードでラップし、メンバー追加時に公開鍵でラップします（旧 ECDH 公開鍵も互換対応）。
                     </div>
                 }
                 else if (_createModel.Encrypted)
@@ -354,9 +354,9 @@ else
                         else
                         {
                             <hr />
-                            <h6>ECDH メンバー追加</h6>
+                            <h6>耐量子鍵共有メンバー追加</h6>
                             <p class="form-text small">
-                                相手ユーザーが公開鍵を登録している場合、ECDH で鍵を共有します。
+                                相手ユーザーが ML-KEM-768 公開鍵を登録している場合、耐量子鍵共有で共有します（旧 ECDH 公開鍵も互換対応）。
                                 初回のみ相手の公開鍵 fingerprint を記録し（TOFU）、以降は変更を検知して警告します。
                             </p>
                             @if (_shareKeyEpoch == 0)
@@ -379,7 +379,7 @@ else
                                     <input class="form-control form-control-sm" placeholder="ユーザー名" @bind="_ecdhUsername" />
                                 </div>
                                 <div class="col-auto">
-                                    <button class="btn btn-sm btn-outline-primary" @onclick="HandleEcdhGrant">ECDH 共有</button>
+                                    <button class="btn btn-sm btn-outline-primary" @onclick="HandleEcdhGrant">耐量子鍵共有</button>
                                 </div>
                             </div>
                         }
@@ -655,6 +655,24 @@ else
         };
     }
 
+    private static UserWrappedKey BuildMlKemWrappedKey(
+        string kemCiphertextB64, string nonceB64, string ctB64, string tagB64)
+    {
+        return new UserWrappedKey
+        {
+            WrapType = CistaNAS.Shared.Crypto.MlKemIdentityKey.Algorithm,
+            KemCiphertext = Convert.FromBase64String(kemCiphertextB64),
+            Kdf = new() { Algorithm = "none" },
+            WrappedMasterKey = new()
+            {
+                Algorithm = "aes-256-gcm",
+                Nonce = Convert.FromBase64String(nonceB64),
+                Ciphertext = Convert.FromBase64String(ctB64),
+                Tag = Convert.FromBase64String(tagB64),
+            },
+        };
+    }
+
     // ---- マウント ----
 
     private void ShowMountDialog(string name, bool encrypted, string encryptionMode)
@@ -910,7 +928,8 @@ else
             string username = _ecdhUsername.Trim();
 
             // 相手の公開鍵を取得
-            string? recipientPubKey = await AccountApi.GetPublicKeyAsync(username);
+            var recipientKeyInfo = await AccountApi.GetPublicKeyInfoAsync(username);
+            string? recipientPubKey = recipientKeyInfo?.PublicKey;
             if (recipientPubKey is null)
             {
                 _shareError = "相手ユーザーの公開鍵が登録されていません。先に設定ページで鍵ペアを生成してください。";
@@ -938,9 +957,18 @@ else
                 var myWrap = gki.MyGroupKeys.FirstOrDefault(k => k.Epoch == gki.KeyEpoch)
                     ?? throw new Exception("自分宛ての現行 epoch GroupKey がありません。");
                 string groupKeyB64 = await UnwrapGroupKeyWithPasswordAsync(myWrap, gki.VolumeId, _grantGranterPassword);
-                var (ephPubKey, nonce, ct, tag) = await E2ee.EcdhWrapGroupKey(
-                    groupKeyB64, recipientPubKey, gki.VolumeId, gki.KeyEpoch, username);
-                wrapped = BuildEcdhWrappedKey(ephPubKey, nonce, ct, tag);
+                if (string.Equals(recipientKeyInfo?.Algorithm, CistaNAS.Shared.Crypto.MlKemIdentityKey.Algorithm, StringComparison.OrdinalIgnoreCase))
+                {
+                    var (kem, nonce, ct, tag) = await E2ee.MlKemWrapGroupKey(
+                        groupKeyB64, recipientPubKey, gki.VolumeId, gki.KeyEpoch, username);
+                    wrapped = BuildMlKemWrappedKey(kem, nonce, ct, tag);
+                }
+                else
+                {
+                    var (ephPubKey, nonce, ct, tag) = await E2ee.EcdhWrapGroupKey(
+                        groupKeyB64, recipientPubKey, gki.VolumeId, gki.KeyEpoch, username);
+                    wrapped = BuildEcdhWrappedKey(ephPubKey, nonce, ct, tag);
+                }
             }
             else
             {
@@ -954,8 +982,16 @@ else
                 string mkHandle = await UnwrapMyMasterKeyAsync(wrappedKeyResp, _grantGranterPassword);
                 try
                 {
-                    var (ephPubKey, nonce, ct, tag) = await E2ee.EcdhWrap(mkHandle, recipientPubKey);
-                    wrapped = BuildEcdhWrappedKey(ephPubKey, nonce, ct, tag);
+                    if (string.Equals(recipientKeyInfo?.Algorithm, CistaNAS.Shared.Crypto.MlKemIdentityKey.Algorithm, StringComparison.OrdinalIgnoreCase))
+                    {
+                        var (kem, nonce, ct, tag) = await E2ee.MlKemWrap(mkHandle, recipientPubKey);
+                        wrapped = BuildMlKemWrappedKey(kem, nonce, ct, tag);
+                    }
+                    else
+                    {
+                        var (ephPubKey, nonce, ct, tag) = await E2ee.EcdhWrap(mkHandle, recipientPubKey);
+                        wrapped = BuildEcdhWrappedKey(ephPubKey, nonce, ct, tag);
+                    }
                 }
                 finally { await E2ee.ClearKey(mkHandle); }
             }
@@ -1082,9 +1118,18 @@ else
                 throw new Exception($"ユーザー '{m.Username}' の公開鍵が未登録のため GroupKey をローテーションできません。");
             if (!await VerifyOrCreatePinAsync(m.Username, m.PublicKeyBase64))
                 return RotateResult.Aborted; // pin 不一致 — 中断（鍵の削除も行わない）
-            var (ephPubKey, nonce, ct, tag) = await E2ee.EcdhWrapGroupKey(
-                newGroupKeyB64, m.PublicKeyBase64, volumeId, newEpoch, m.Username);
-            wraps[m.Username] = BuildEcdhWrappedKey(ephPubKey, nonce, ct, tag);
+            if (string.Equals(m.Algorithm, CistaNAS.Shared.Crypto.MlKemIdentityKey.Algorithm, StringComparison.OrdinalIgnoreCase))
+            {
+                var (kem, nonce, ct, tag) = await E2ee.MlKemWrapGroupKey(
+                    newGroupKeyB64, m.PublicKeyBase64, volumeId, newEpoch, m.Username);
+                wraps[m.Username] = BuildMlKemWrappedKey(kem, nonce, ct, tag);
+            }
+            else
+            {
+                var (ephPubKey, nonce, ct, tag) = await E2ee.EcdhWrapGroupKey(
+                    newGroupKeyB64, m.PublicKeyBase64, volumeId, newEpoch, m.Username);
+                wraps[m.Username] = BuildEcdhWrappedKey(ephPubKey, nonce, ct, tag);
+            }
         }
 
         if (targetUser is not null && wraps.ContainsKey(targetUser))

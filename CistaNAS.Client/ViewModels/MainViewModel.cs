@@ -560,12 +560,17 @@ public partial class MainViewModel : ObservableObject
         // アンラップ（旧 per-file DEK の再ラップ用）。秘密鍵は RAM 上のみ。
         var myWrap = gki.MyGroupKeys.FirstOrDefault(k => k.Epoch == currentEpoch)
             ?? throw new InvalidOperationException("自分宛ての現行 epoch GroupKey がありません。");
-        byte[] privateKey = await DeriveEcdhPrivateKeyAsync();
+        bool myMlKem = string.Equals(myWrap.WrapType, MlKemIdentityKey.Algorithm, StringComparison.OrdinalIgnoreCase);
+        byte[] privateKey = myMlKem ? Array.Empty<byte>() : await DeriveEcdhPrivateKeyAsync();
+        byte[] privateSeed = myMlKem ? await DeriveMlKemPrivateSeedAsync() : Array.Empty<byte>();
         try
         {
-            using var oldGroupKeyBuf = new SecureBuffer(E2eeV2.EcdhUnwrapGroupKey(
-                myWrap.Nonce, myWrap.Ciphertext, myWrap.Tag, myWrap.EphemeralPublicKey!,
-                privateKey, volumeId, currentEpoch, Username!));
+            byte[] oldGroupKey = myMlKem
+                ? E2eeV2.MlKemUnwrapGroupKey(myWrap.Nonce, myWrap.Ciphertext, myWrap.Tag,
+                    myWrap.KemCiphertext!, privateSeed, volumeId, currentEpoch, Username!)
+                : E2eeV2.EcdhUnwrapGroupKey(myWrap.Nonce, myWrap.Ciphertext, myWrap.Tag,
+                    myWrap.EphemeralPublicKey!, privateKey, volumeId, currentEpoch, Username!);
+            using var oldGroupKeyBuf = new SecureBuffer(oldGroupKey);
 
             // remaining members（削除対象を除く）の公開鍵を取得して pin 検証 → wrap 生成
             var members = (await _api!.GetMemberPublicKeysAsync(volumeName))
@@ -577,7 +582,7 @@ public partial class MainViewModel : ObservableObject
             byte[] newGroupKey = E2eeV2.GenerateGroupKey();
             try
             {
-                var wraps = new Dictionary<string, (byte[] nonce, byte[] ct, byte[] tag, byte[] ephemeralPublicKey)>();
+                var wraps = new Dictionary<string, GroupKeyWrapPayload>();
                 foreach (var m in members)
                 {
                     if (m.PublicKeyBase64 is null)
@@ -586,14 +591,25 @@ public partial class MainViewModel : ObservableObject
                     if (!VerifyOrCreatePin(m.Username, pubRaw))
                         throw new InvalidOperationException(
                             $"{m.Username} の暗号化公開鍵が以前確認したものから変更されています。サーバー侵害または鍵更新の可能性があります。操作を中断しました。");
-                    wraps[m.Username] = E2eeV2.EcdhWrapGroupKey(newGroupKey, pubRaw, volumeId, newEpoch, m.Username);
+                    if (string.Equals(m.Algorithm, MlKemIdentityKey.Algorithm, StringComparison.OrdinalIgnoreCase))
+                    {
+                        var w = E2eeV2.MlKemWrapGroupKey(newGroupKey, pubRaw, volumeId, newEpoch, m.Username);
+                        wraps[m.Username] = new GroupKeyWrapPayload(MlKemIdentityKey.Algorithm,
+                            w.Nonce, w.Ciphertext, w.Tag, KemCiphertext: w.KemCiphertext);
+                    }
+                    else
+                    {
+                        var w = E2eeV2.EcdhWrapGroupKey(newGroupKey, pubRaw, volumeId, newEpoch, m.Username);
+                        wraps[m.Username] = new GroupKeyWrapPayload("ecdh",
+                            w.Nonce, w.Ciphertext, w.Tag, EphemeralPublicKey: w.EphemeralPublicKey);
+                    }
                 }
                 if (wraps.ContainsKey(targetUser))
                     throw new InvalidOperationException("削除対象ユーザー宛ての wrap が含まれています。");
                 if (!wraps.ContainsKey(Username!))
                     throw new InvalidOperationException("自分宛ての wrap が含まれていません（オーナーは remaining members に含まれる必要があります）。");
 
-                await _api!.RotateGroupKeyAsync(volumeName, newEpoch, wraps, removedUsername: targetUser);
+                await _api!.RotateGroupKeyMixedAsync(volumeName, newEpoch, wraps, removedUsername: targetUser);
 
                 // 旧 epoch の per-file DEK を新 epoch GroupKey に再ラップしてサーバーに登録（チャンク本体は不変）。
                 // v1 形式ファイル（KeyEpoch == 0）は対象外（オーナーの masterKey でのみ読めるまま）。
@@ -626,6 +642,7 @@ public partial class MainViewModel : ObservableObject
         finally
         {
             CryptographicOperations.ZeroMemory(privateKey);
+            CryptographicOperations.ZeroMemory(privateSeed);
         }
     }
 
@@ -670,7 +687,8 @@ public partial class MainViewModel : ObservableObject
             string targetUser = EcdhUsername.Trim();
 
             // 相手の公開鍵を取得
-            string? recipientPubKeyB64 = await CistaNasApiClientE2eeExtensions.GetPublicKeyAsync(_api, targetUser);
+            var recipientKey = await CistaNasApiClientE2eeExtensions.GetPublicKeyInfoAsync(_api, targetUser);
+            string? recipientPubKeyB64 = recipientKey?.PublicKey;
             if (recipientPubKeyB64 is null)
             {
                 StatusMessage = "相手の公開鍵が登録されていません。";
@@ -691,22 +709,37 @@ public partial class MainViewModel : ObservableObject
             {
                 var myWrap = gki.MyGroupKeys.FirstOrDefault(k => k.Epoch == gki.KeyEpoch)
                     ?? throw new InvalidOperationException("自分宛ての現行 epoch GroupKey がありません。");
-                byte[] privateKey = await DeriveEcdhPrivateKeyAsync();
+                bool myMlKem = string.Equals(myWrap.WrapType, MlKemIdentityKey.Algorithm, StringComparison.OrdinalIgnoreCase);
+                byte[] privateKey = myMlKem ? Array.Empty<byte>() : await DeriveEcdhPrivateKeyAsync();
+                byte[] privateSeed = myMlKem ? await DeriveMlKemPrivateSeedAsync() : Array.Empty<byte>();
                 try
                 {
-                    using var groupKeyBuf = new SecureBuffer(E2eeV2.EcdhUnwrapGroupKey(
-                        myWrap.Nonce, myWrap.Ciphertext, myWrap.Tag, myWrap.EphemeralPublicKey!,
-                        privateKey, gki.VolumeId, gki.KeyEpoch, Username!));
-                    var (ephPubKey, nonce, ct, tag) = E2eeV2.EcdhWrapGroupKey(
-                        groupKeyBuf.Buffer, recipientPubKeyRaw, gki.VolumeId, gki.KeyEpoch, targetUser);
-                    await CistaNasApiClientE2eeExtensions.AddWrappedKeyAsync(_api, SelectedVolume.Name, targetUser, nonce, ct, tag, ephPubKey);
+                    byte[] groupKey = myMlKem
+                        ? E2eeV2.MlKemUnwrapGroupKey(myWrap.Nonce, myWrap.Ciphertext, myWrap.Tag,
+                            myWrap.KemCiphertext!, privateSeed, gki.VolumeId, gki.KeyEpoch, Username!)
+                        : E2eeV2.EcdhUnwrapGroupKey(myWrap.Nonce, myWrap.Ciphertext, myWrap.Tag,
+                            myWrap.EphemeralPublicKey!, privateKey, gki.VolumeId, gki.KeyEpoch, Username!);
+                    using var groupKeyBuf = new SecureBuffer(groupKey);
+                    if (string.Equals(recipientKey?.Algorithm, MlKemIdentityKey.Algorithm, StringComparison.OrdinalIgnoreCase))
+                    {
+                        var (kem, nonce, ct, tag) = E2eeV2.MlKemWrapGroupKey(
+                            groupKeyBuf.Buffer, recipientPubKeyRaw, gki.VolumeId, gki.KeyEpoch, targetUser);
+                        await CistaNasApiClientE2eeExtensions.AddMlKemWrappedKeyAsync(_api, SelectedVolume.Name, targetUser, nonce, ct, tag, kem);
+                    }
+                    else
+                    {
+                        var (ephPubKey, nonce, ct, tag) = E2eeV2.EcdhWrapGroupKey(
+                            groupKeyBuf.Buffer, recipientPubKeyRaw, gki.VolumeId, gki.KeyEpoch, targetUser);
+                        await CistaNasApiClientE2eeExtensions.AddWrappedKeyAsync(_api, SelectedVolume.Name, targetUser, nonce, ct, tag, ephPubKey);
+                    }
                 }
                 finally
                 {
                     CryptographicOperations.ZeroMemory(privateKey);
+                    CryptographicOperations.ZeroMemory(privateSeed);
                 }
 
-                StatusMessage = $"{targetUser} に ECDH 共有しました（共有 v2）。";
+                StatusMessage = $"{targetUser} に耐量子鍵交換で共有しました（共有 v2）。";
                 EcdhUsername = "";
                 await RefreshVolumesAsync();
                 return;
@@ -718,11 +751,18 @@ public partial class MainViewModel : ObservableObject
                 wkInfo.KdfAlgorithm, wkInfo.KdfIterations, wkInfo.KdfMemoryKiB, wkInfo.KdfParallelism, wkInfo.KdfTimeCost)));
             using var mkBuf = new SecureBuffer(E2eeCrypto.UnwrapMasterKey(wkInfo.WrappedNonce, wkInfo.WrappedCiphertext, wkInfo.WrappedTag, kekBuf.Buffer));
 
-            // ECIES ラップ (E2eeCrypto を使用) - 相手公開鍵は raw 非圧縮点 65B
-            var (ephPubKeyV1, nonceV1, ctV1, tagV1) = E2eeCrypto.EcdhWrap(mkBuf.Buffer, recipientPubKeyRaw);
-
-            await CistaNasApiClientE2eeExtensions.AddWrappedKeyAsync(_api, SelectedVolume.Name, targetUser, nonceV1, ctV1, tagV1, ephPubKeyV1);
-            StatusMessage = $"{targetUser} に ECDH 共有しました。";
+            if (string.Equals(recipientKey?.Algorithm, MlKemIdentityKey.Algorithm, StringComparison.OrdinalIgnoreCase))
+            {
+                var (kem, nonce, ct, tag) = E2eeCrypto.MlKemWrap(mkBuf.Buffer, recipientPubKeyRaw);
+                await CistaNasApiClientE2eeExtensions.AddMlKemWrappedKeyAsync(_api, SelectedVolume.Name, targetUser, nonce, ct, tag, kem);
+                StatusMessage = $"{targetUser} に耐量子鍵交換で共有しました。";
+            }
+            else
+            {
+                var (ephPubKeyV1, nonceV1, ctV1, tagV1) = E2eeCrypto.EcdhWrap(mkBuf.Buffer, recipientPubKeyRaw);
+                await CistaNasApiClientE2eeExtensions.AddWrappedKeyAsync(_api, SelectedVolume.Name, targetUser, nonceV1, ctV1, tagV1, ephPubKeyV1);
+                StatusMessage = $"{targetUser} に ECDH 共有しました。";
+            }
             EcdhUsername = "";
             GrantGranterPassword = "";
             await RefreshVolumesAsync();
@@ -992,21 +1032,32 @@ public partial class MainViewModel : ObservableObject
                 return;
             }
 
-            // E2EE 共有パスワードから決定論的に ECDH identity 鍵ペアを導出。
-            // 秘密鍵は永続化ストレージへ保存せず、RAM 上で使用後に破棄する。
             if (string.IsNullOrEmpty(E2eePassword))
             {
                 StatusMessage = "E2EE 共有パスワードを入力してください。";
                 return;
             }
-            var (publicKey, privateKey) = EcdhIdentityUnlock.DeriveVerified(Username!, E2eePassword, setup);
-            CryptographicOperations.ZeroMemory(privateKey);
+            byte[] publicKey;
+            if (string.Equals(setup.Algorithm, MlKemIdentityKey.Algorithm, StringComparison.OrdinalIgnoreCase))
+            {
+                var pq = MlKemIdentityUnlock.DeriveVerified(Username!, E2eePassword, setup);
+                publicKey = pq.PublicKey;
+                CryptographicOperations.ZeroMemory(pq.PrivateSeed);
+            }
+            else
+            {
+                var ecdh = EcdhIdentityUnlock.DeriveVerified(Username!, E2eePassword, setup);
+                publicKey = ecdh.PublicKey;
+                CryptographicOperations.ZeroMemory(ecdh.PrivateKeySec1);
+            }
 
             if (setup.PublicKey is null)
             {
                 // 初回セットアップ: 公開鍵のみサーバーに登録（private key は送らない）
                 await CistaNasApiClientE2eeExtensions.SetMyPublicKeyAsync(_api, publicKey);
-                StatusMessage = "E2EE 共有をセットアップしました。";
+                StatusMessage = string.Equals(setup.Algorithm, MlKemIdentityKey.Algorithm, StringComparison.OrdinalIgnoreCase)
+                    ? "ML-KEM-768 による E2EE 共有をセットアップしました。"
+                    : "E2EE 共有をセットアップしました。";
             }
             else
             {
@@ -1058,6 +1109,16 @@ public partial class MainViewModel : ObservableObject
             ?? throw new InvalidOperationException("このアカウントでは共有機能が無効です。");
         var (_, privateKey) = EcdhIdentityUnlock.DeriveVerified(Username!, E2eePassword, setup);
         return privateKey;
+    }
+
+    private async Task<byte[]> DeriveMlKemPrivateSeedAsync()
+    {
+        if (_api is null) throw new InvalidOperationException("ログインしてください。");
+        if (string.IsNullOrEmpty(E2eePassword))
+            throw new InvalidOperationException("E2EE 共有パスワードを入力してください。");
+        var setup = await _api.GetIdentitySetupAsync()
+            ?? throw new InvalidOperationException("このアカウントでは共有機能が無効です。");
+        return MlKemIdentityUnlock.DeriveVerified(Username!, E2eePassword, setup).PrivateSeed;
     }
 
     [RelayCommand]

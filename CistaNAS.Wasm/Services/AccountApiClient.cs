@@ -46,6 +46,14 @@ public sealed class AccountApiClient
         return result?.PublicKey;
     }
 
+    public async Task<PublicKeyInfo?> GetPublicKeyInfoAsync(string username)
+    {
+        var response = await _http.GetAsync($"/api/v1/e2ee/public-key/{Uri.EscapeDataString(username)}");
+        if (response.StatusCode == System.Net.HttpStatusCode.NotFound) return null;
+        response.EnsureSuccessStatusCode();
+        return await response.Content.ReadFromJsonAsync<PublicKeyInfo>();
+    }
+
     /// <summary>自分の公開鍵を登録。</summary>
     public async Task UpdatePublicKeyAsync(string publicKey)
     {
@@ -64,5 +72,6 @@ public sealed class AccountApiClient
     }
 
     public sealed record UserWithRoles(string UserName, IList<string> Roles, bool SharingEnabled = true);
-    private sealed record PublicKeyResponse(string PublicKey);
+    public sealed record PublicKeyInfo(string PublicKey, string? Algorithm = null);
+    private sealed record PublicKeyResponse(string PublicKey, string? Algorithm = null);
 }
