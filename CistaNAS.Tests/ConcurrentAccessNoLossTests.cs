@@ -744,7 +744,7 @@ public class ConcurrentAccessNoLossTests : IAsyncDisposable
         byte[] fileSalt = firstEnc.AsSpan(0, 16).ToArray();
         byte[] fileKey = E2eeCrypto.DeriveFileKey(masterKey, fileSalt);
 
-        byte[] plain = new byte[entry.EncryptedLength - 16 - chunkCount * 16];
+        byte[] plain = new byte[entry.EncryptedLength - E2eeCrypto.SaltSize - chunkCount * E2eeCrypto.ChunkOverhead];
         var revisions = new int[chunkCount];
         int offset = 0;
         for (int i = 0; i < chunkCount; i++)

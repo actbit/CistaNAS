@@ -36,14 +36,14 @@ public sealed class E2eeFileTransferService(CistaNasApiClient api, E2eeSession e
 
         // チャンク 0 から fileSalt を取得して fileKey を導出
         (byte[] data0, int revision0, _) = await api.DownloadChunkAsync(volumeName, entry.FileId, 0, ct);
-        if (data0.Length < E2eeCrypto.SaltSize + E2eeCrypto.GcmTagSize)
+        if (data0.Length < E2eeCrypto.SaltSize + E2eeCrypto.ChunkOverhead)
             throw new InvalidOperationException("チャンク 0 が不正です。");
         byte[] fileSalt = new byte[E2eeCrypto.SaltSize];
         Buffer.BlockCopy(data0, 0, fileSalt, 0, E2eeCrypto.SaltSize);
         byte[] fileKey = E2eeCrypto.DeriveFileKey(masterKey, fileSalt);
         try
         {
-            // nonce 導出にはチャンクごとの revision が必須（Dokan 差分保存で revision >= 1 に上がる）。
+            // revision はチャンクの AAD 検証に必要（Dokan 差分保存で revision >= 1 に上がる）。
             byte[] plain0 = E2eeCrypto.DecryptChunk(data0, fileKey, 0, fileSalt, revision0);
             remaining = await WritePlainAsync(output, plain0, remaining, ct);
             progress?.Report(100.0 / entry.ChunkCount);
@@ -79,7 +79,7 @@ public sealed class E2eeFileTransferService(CistaNasApiClient api, E2eeSession e
         {
             // チャンク 0 の先頭 16B (fileSalt) を取得
             (byte[] data0, int revision0, int epoch0) = await api.DownloadChunkAsync(volumeName, entry.FileId, 0, ct);
-            if (data0.Length < E2eeCrypto.SaltSize + E2eeCrypto.GcmTagSize)
+            if (data0.Length < E2eeCrypto.SaltSize + E2eeCrypto.ChunkOverhead)
                 throw new InvalidOperationException("チャンク 0 が不正です。");
             byte[] fileSalt = new byte[E2eeCrypto.SaltSize];
             Buffer.BlockCopy(data0, 0, fileSalt, 0, E2eeCrypto.SaltSize);
@@ -266,7 +266,7 @@ public sealed class E2eeFileTransferService(CistaNasApiClient api, E2eeSession e
 
     /// <summary>暗号化長から平文長を計算する (chunk 0 の salt 分 + チャンクごとの GCM tag 分を除く)。</summary>
     public static long ComputePlainLength(E2eeFileEntry entry) =>
-        entry.EncryptedLength - E2eeCrypto.SaltSize - (long)E2eeCrypto.GcmTagSize * entry.ChunkCount;
+        entry.EncryptedLength - E2eeCrypto.SaltSize - (long)E2eeCrypto.ChunkOverhead * entry.ChunkCount;
 
     /// <summary>
     /// 表示名を復号する。鍵は v1 では masterKey、v2 では GroupKey を渡す。
@@ -293,7 +293,7 @@ public sealed class E2eeFileTransferService(CistaNasApiClient api, E2eeSession e
     private static long ValidatePlainLength(E2eeFileEntry entry)
     {
         if (entry.ChunkCount is <= 0 or > 100000
-            || entry.EncryptedLength < E2eeCrypto.SaltSize + (long)entry.ChunkCount * E2eeCrypto.GcmTagSize)
+            || entry.EncryptedLength < E2eeCrypto.SaltSize + (long)entry.ChunkCount * E2eeCrypto.ChunkOverhead)
             throw new InvalidDataException("ファイルのサイズまたはチャンク数が不正です。");
         return ComputePlainLength(entry);
     }

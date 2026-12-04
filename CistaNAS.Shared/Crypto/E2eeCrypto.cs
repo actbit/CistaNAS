@@ -15,6 +15,12 @@ public static class E2eeCrypto
     /// <summary>認証タグサイズ（バイト）。</summary>
     public const int GcmTagSize = 16;
 
+    /// <summary>チャンクごとに保存する nonce のサイズ（バイト）。</summary>
+    public const int ChunkNonceSize = GcmNonceSize;
+
+    /// <summary>チャンクごとの暗号化オーバーヘッド（nonce + 認証タグ）。</summary>
+    public const int ChunkOverhead = ChunkNonceSize + GcmTagSize;
+
     /// <summary>ファイル Salt サイズ（バイト）。</summary>
     public const int SaltSize = 16;
 
@@ -43,8 +49,8 @@ public static class E2eeCrypto
 
     /// <summary>
     /// E2EE 暗号化後のサイズを計算する canonical な pure 関数。
-    /// 構造: [salt(16)] + [平文] + [チャンクごと tag(16)]。
-    /// 空ファイルでも salt + tag のみで構成される（暗号化時にタグが生成されるため）。
+    /// 構造: [salt(16)] + [チャンクごと nonce(12) + 平文 + tag(16)]。
+    /// 空ファイルでも salt + nonce + tag のみで構成される。
     /// 全クライアント（Web / Wasm / Mobile / Dokan）の CreateFile / FinalizeFile は
     /// この関数に統一すること（計算式の分岐はプロトコル不整合の原因になる）。
     /// </summary>
@@ -54,7 +60,7 @@ public static class E2eeCrypto
         if (plainSize > MaxPlainSize)
             throw new ArgumentOutOfRangeException(nameof(plainSize), plainSize, "ファイルサイズは1PB以下である必要があります。");
         long chunks = ComputeChunkCount(plainSize, chunkSize);
-        return SaltSize + plainSize + chunks * GcmTagSize;
+        return SaltSize + plainSize + chunks * ChunkOverhead;
     }
 
     /// <summary>
@@ -166,16 +172,15 @@ public static class E2eeCrypto
     /// <summary>AES-256-GCM でチャンクを暗号化。</summary>
     private static byte[] EncryptChunkAesGcm(byte[] plaintext, byte[] fileKey, int chunkIndex, byte[] fileSalt, bool isFirstChunk, int revision)
     {
-        byte[] nonce = DeriveChunkNonce(fileKey, fileSalt, chunkIndex, revision);
-        byte[] aad = new byte[4];
-        BinaryPrimitives.WriteInt32LittleEndian(aad, chunkIndex);
+        byte[] nonce = RandomNumberGenerator.GetBytes(ChunkNonceSize);
+        byte[] aad = BuildChunkAad(chunkIndex, revision);
         byte[] ct = new byte[plaintext.Length];
         byte[] tag = new byte[GcmTagSize];
         using var gcm = new AesGcm(fileKey, GcmTagSize);
         gcm.Encrypt(nonce, plaintext, ct, tag, aad);
 
-        // フォーマット: [fileSalt (first chunk)] || [ciphertext] || [tag]
-        int totalLen = (isFirstChunk ? SaltSize : 0) + ct.Length + tag.Length;
+        // フォーマット: [fileSalt (first chunk)] || [nonce] || [ciphertext] || [tag]
+        int totalLen = (isFirstChunk ? SaltSize : 0) + nonce.Length + ct.Length + tag.Length;
         byte[] result = new byte[totalLen];
         int offset = 0;
         if (isFirstChunk)
@@ -183,22 +188,24 @@ public static class E2eeCrypto
             Buffer.BlockCopy(fileSalt, 0, result, 0, SaltSize);
             offset = SaltSize;
         }
+        Buffer.BlockCopy(nonce, 0, result, offset, nonce.Length);
+        offset += nonce.Length;
         Buffer.BlockCopy(ct, 0, result, offset, ct.Length);
         Buffer.BlockCopy(tag, 0, result, offset + ct.Length, tag.Length);
+        CryptographicOperations.ZeroMemory(nonce);
         return result;
     }
 
     /// <summary>ChaCha20-Poly1305 でチャンクを暗号化 (RFC 8439 AEAD、BCL 実装を優先使用)。</summary>
     private static byte[] EncryptChunkChaCha20(byte[] plaintext, byte[] fileKey, int chunkIndex, byte[] fileSalt, bool isFirstChunk, int revision)
     {
-        byte[] nonce = DeriveChunkNonce(fileKey, fileSalt, chunkIndex, revision);
-        byte[] aad = new byte[4];
-        BinaryPrimitives.WriteInt32LittleEndian(aad, chunkIndex);
+        byte[] nonce = RandomNumberGenerator.GetBytes(ChunkNonceSize);
+        byte[] aad = BuildChunkAad(chunkIndex, revision);
 
         var (_, ciphertext, tag) = ChaCha20Poly1305.Encrypt(plaintext, fileKey, nonce, aad);
 
-        // フォーマット: [fileSalt (first chunk)] || [ciphertext] || [tag]
-        int totalLen = (isFirstChunk ? SaltSize : 0) + ciphertext.Length + tag.Length;
+        // フォーマット: [fileSalt (first chunk)] || [nonce] || [ciphertext] || [tag]
+        int totalLen = (isFirstChunk ? SaltSize : 0) + nonce.Length + ciphertext.Length + tag.Length;
         byte[] result = new byte[totalLen];
         int offset = 0;
         if (isFirstChunk)
@@ -206,8 +213,11 @@ public static class E2eeCrypto
             Buffer.BlockCopy(fileSalt, 0, result, 0, SaltSize);
             offset = SaltSize;
         }
+        Buffer.BlockCopy(nonce, 0, result, offset, nonce.Length);
+        offset += nonce.Length;
         Buffer.BlockCopy(ciphertext, 0, result, offset, ciphertext.Length);
         Buffer.BlockCopy(tag, 0, result, offset + ciphertext.Length, tag.Length);
+        CryptographicOperations.ZeroMemory(nonce);
         return result;
     }
 
@@ -235,7 +245,7 @@ public static class E2eeCrypto
         fileSalt = [];
         int offset = 0;
 
-        if (chunkIndex == 0 && encData.Length > SaltSize + GcmTagSize)
+        if (chunkIndex == 0 && encData.Length >= SaltSize + ChunkOverhead)
         {
             fileSalt = new byte[SaltSize];
             Buffer.BlockCopy(encData, 0, fileSalt, 0, SaltSize);
@@ -258,40 +268,47 @@ public static class E2eeCrypto
     /// <summary>AES-256-GCM でチャンクを復号。</summary>
     private static byte[] DecryptChunkAesGcm(byte[] encData, byte[] fileKey, int chunkIndex, byte[] fileSalt, int offset, int revision)
     {
-        if (encData.Length < offset + GcmTagSize)
+        if (encData.Length < offset + ChunkOverhead)
             throw new CryptographicException("暗号化データが短すぎます。");
+        byte[] nonce = new byte[ChunkNonceSize];
+        Buffer.BlockCopy(encData, offset, nonce, 0, ChunkNonceSize);
+        offset += ChunkNonceSize;
         int ctLen = encData.Length - offset - GcmTagSize;
         byte[] ct = new byte[ctLen];
         byte[] tag = new byte[GcmTagSize];
         Buffer.BlockCopy(encData, offset, ct, 0, ctLen);
         Buffer.BlockCopy(encData, offset + ctLen, tag, 0, GcmTagSize);
 
-        byte[] nonce = DeriveChunkNonce(fileKey, fileSalt, chunkIndex, revision);
-        byte[] aad = new byte[4];
-        BinaryPrimitives.WriteInt32LittleEndian(aad, chunkIndex);
+        byte[] aad = BuildChunkAad(chunkIndex, revision);
         byte[] plain = new byte[ctLen];
-        using var gcm = new AesGcm(fileKey, GcmTagSize);
-        gcm.Decrypt(nonce, ct, tag, plain, aad);
-        return plain;
+        try
+        {
+            using var gcm = new AesGcm(fileKey, GcmTagSize);
+            gcm.Decrypt(nonce, ct, tag, plain, aad);
+            return plain;
+        }
+        finally { CryptographicOperations.ZeroMemory(nonce); }
     }
 
     /// <summary>ChaCha20-Poly1305 でチャンクを復号 (RFC 8439 AEAD、BCL 実装を優先使用)。</summary>
     private static byte[] DecryptChunkChaCha20(byte[] encData, byte[] fileKey, int chunkIndex, byte[] fileSalt, int offset, int revision)
     {
-        if (encData.Length < offset + GcmTagSize)
+        if (encData.Length < offset + ChunkOverhead)
             throw new CryptographicException("暗号化データが短すぎます。");
+        byte[] nonce = new byte[ChunkNonceSize];
+        Buffer.BlockCopy(encData, offset, nonce, 0, ChunkNonceSize);
+        offset += ChunkNonceSize;
         int ctLen = encData.Length - offset - GcmTagSize;
         byte[] ct = new byte[ctLen];
         byte[] tag = new byte[GcmTagSize];
         Buffer.BlockCopy(encData, offset, ct, 0, ctLen);
         Buffer.BlockCopy(encData, offset + ctLen, tag, 0, GcmTagSize);
 
-        byte[] nonce = DeriveChunkNonce(fileKey, fileSalt, chunkIndex, revision);
-        byte[] aad = new byte[4];
-        BinaryPrimitives.WriteInt32LittleEndian(aad, chunkIndex);
+        byte[] aad = BuildChunkAad(chunkIndex, revision);
 
         // タグ検証 + 復号を AEAD として一括実行
-        return ChaCha20Poly1305.Decrypt(ct, tag, nonce, fileKey, aad);
+        try { return ChaCha20Poly1305.Decrypt(ct, tag, nonce, fileKey, aad); }
+        finally { CryptographicOperations.ZeroMemory(nonce); }
     }
 
     // ---- ファイル名暗号化 ----
@@ -519,34 +536,12 @@ public static class E2eeCrypto
     // ---- 内部ヘルパー ----
 
     /// <summary>
-    /// チャンクノンスを導出する。
-    /// fileKey || fileSalt || chunkIndex で HMAC-SHA256 を計算し、先頭12バイトをノンスとして使用。
-    /// fileSalt を含めることで、FileKey 漏洩時の Nonce 予測可能性を低減し、
-    /// ファイルごとに一意な Nonce 空間を保証する。
-    /// </summary>
-    private static byte[] DeriveChunkNonce(byte[] fileKey, byte[] fileSalt, int chunkIndex, int revision = 0)
+    private static byte[] BuildChunkAad(int chunkIndex, int revision)
     {
-        using var hmac = new HMACSHA256(fileKey);
-        // 入力 = fileSalt || chunkIndex [|| revision]
-        // fileKey は鍵として HMACSHA256 に渡済み。
-        // revision == 0 のときは従来フォーマット（入力に revision を含めない）→ 既存ファイルと後方互換。
-        // revision > 0 のときだけ le32 revision を追加し、同じ chunkIndex の安全な再暗号化（差分上書き）を可能にする。
-        hmac.TransformBlock(fileSalt, 0, fileSalt.Length, null, 0);
-
-        byte[] indexBytes = new byte[4];
-        BinaryPrimitives.WriteInt32LittleEndian(indexBytes, chunkIndex);
-        hmac.TransformBlock(indexBytes, 0, indexBytes.Length, null, 0);
-
-        if (revision > 0)
-        {
-            byte[] revBytes = new byte[4];
-            BinaryPrimitives.WriteInt32LittleEndian(revBytes, revision);
-            hmac.TransformBlock(revBytes, 0, revBytes.Length, null, 0);
-        }
-
-        hmac.TransformFinalBlock(Array.Empty<byte>(), 0, 0);
-
-        return hmac.Hash![..GcmNonceSize];
+        byte[] aad = new byte[8];
+        BinaryPrimitives.WriteInt32LittleEndian(aad, chunkIndex);
+        BinaryPrimitives.WriteInt32LittleEndian(aad.AsSpan(4), revision);
+        return aad;
     }
 
     internal static byte[] HkdfSha256(byte[] ikm, byte[] salt, byte[] info, int outputLength)

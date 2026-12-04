@@ -138,7 +138,7 @@ public class E2eeDataNoLossTests : IAsyncDisposable
         byte[] fileKey = E2eeCrypto.DeriveFileKey(masterKey, fileSalt);
 
         // 復号結果: 暗号化長から salt(16) とチャンク毎のタグ(16) を除いた長さ
-        byte[] plain = new byte[entry.EncryptedLength - 16 - chunkCount * 16];
+        byte[] plain = new byte[entry.EncryptedLength - E2eeCrypto.SaltSize - chunkCount * E2eeCrypto.ChunkOverhead];
         int offset = 0;
         for (int i = 0; i < chunkCount; i++)
         {

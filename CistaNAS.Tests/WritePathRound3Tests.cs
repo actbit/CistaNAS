@@ -207,7 +207,7 @@ public class WritePathRound3Tests
 
             if (op == "files" && request.Method == HttpMethod.Get && segments.Length == 5)
             {
-                long encLength = E2eeCrypto.SaltSize + plain.Length + (long)E2eeCrypto.GcmTagSize * Chunks.Count;
+                long encLength = E2eeCrypto.SaltSize + plain.Length + (long)E2eeCrypto.ChunkOverhead * Chunks.Count;
                 var payload = new
                 {
                     files = new[]

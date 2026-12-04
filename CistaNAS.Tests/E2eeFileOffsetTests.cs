@@ -21,12 +21,12 @@ public class E2eeFileOffsetTests
     public void ComputeEncryptedLength_FormatsCorrectly(long plainSize)
     {
         // Test that EncryptedLength calculation matches the expected format:
-        // encrypted = salt + plainSize + chunkCount * tag
+        // encrypted = salt + plainSize + chunkCount * (nonce + tag)
         const int chunkSize = 1024;
         long encrypted = E2eeCrypto.ComputeEncryptedLength(plainSize, chunkSize);
         long chunks = plainSize == 0 ? 1 : (plainSize + chunkSize - 1) / chunkSize;
         
-        long expected = E2eeFileService.SaltSize + plainSize + chunks * E2eeFileService.TagSize;
+        long expected = E2eeFileService.SaltSize + plainSize + chunks * E2eeCrypto.ChunkOverhead;
         Assert.Equal(expected, encrypted);
     }
 
@@ -35,17 +35,17 @@ public class E2eeFileOffsetTests
     {
         const int chunkSize = 4096;
         
-        // Empty file: salt + tag
+        // Empty file: salt + nonce + tag
         long empty = E2eeCrypto.ComputeEncryptedLength(0, chunkSize);
-        Assert.Equal(E2eeFileService.SaltSize + E2eeFileService.TagSize, empty);
+        Assert.Equal(E2eeFileService.SaltSize + E2eeCrypto.ChunkOverhead, empty);
         
         // Exactly chunk size
         long exact = E2eeCrypto.ComputeEncryptedLength(chunkSize, chunkSize);
-        Assert.Equal(E2eeFileService.SaltSize + chunkSize + E2eeFileService.TagSize, exact);
+        Assert.Equal(E2eeFileService.SaltSize + chunkSize + E2eeCrypto.ChunkOverhead, exact);
         
         // One byte over chunk size (2 chunks)
         long over = E2eeCrypto.ComputeEncryptedLength(chunkSize + 1, chunkSize);
-        Assert.Equal(E2eeFileService.SaltSize + chunkSize + 1 + 2 * E2eeFileService.TagSize, over);
+        Assert.Equal(E2eeFileService.SaltSize + chunkSize + 1 + 2 * E2eeCrypto.ChunkOverhead, over);
     }
 
     [Fact]

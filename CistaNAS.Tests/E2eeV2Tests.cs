@@ -173,7 +173,7 @@ public class E2eeV2Tests
             E2eeV2.UnwrapFileKey(nonce, ct, tag, E2eeV2.GenerateGroupKey(), VolumeId, fileId, 1));
     }
 
-    // ---- チャンク暗号化（v2: DEK + 強化 AAD + 決定的 nonce） ----
+    // ---- チャンク暗号化（v2: DEK + 強化 AAD + ランダム nonce） ----
 
     [Fact]
     public void EncryptChunk_Roundtrip_WithFirstChunkSalt()
@@ -185,8 +185,8 @@ public class E2eeV2Tests
         var ctx = new E2eeChunkContext(VolumeId, fileId, 0, 0, 1);
 
         byte[] enc = E2eeV2.EncryptChunk(plain, dek, ctx, isFirstChunk: true, salt);
-        // ワイヤ形式: [salt (16B)] || ct || tag
-        Assert.Equal(E2eeCrypto.SaltSize + plain.Length + E2eeCrypto.GcmTagSize, enc.Length);
+        // ワイヤ形式: [salt (16B)] || nonce(12B) || ct || tag
+        Assert.Equal(E2eeCrypto.SaltSize + plain.Length + E2eeCrypto.ChunkOverhead, enc.Length);
 
         byte[] dec = E2eeV2.DecryptChunk(enc, dek, ctx, salt);
         Assert.Equal(plain, dec);
@@ -202,7 +202,7 @@ public class E2eeV2Tests
         var ctx = new E2eeChunkContext(VolumeId, fileId, 3, 0, 1);
 
         byte[] enc = E2eeV2.EncryptChunk(plain, dek, ctx, isFirstChunk: false, salt);
-        Assert.Equal(plain.Length + E2eeCrypto.GcmTagSize, enc.Length);
+        Assert.Equal(plain.Length + E2eeCrypto.ChunkOverhead, enc.Length);
 
         Assert.Equal(plain, E2eeV2.DecryptChunk(enc, dek, ctx, salt));
     }
@@ -236,7 +236,7 @@ public class E2eeV2Tests
     }
 
     [Fact]
-    public void ChunkNonce_IsDeterministicPerContext_AndSeparatesBySalt()
+    public void ChunkNonce_IsRandomPerEncryption()
     {
         byte[] dek = E2eeV2.GenerateFileKey();
         byte[] salt = E2eeV2.GenerateFileSalt();
@@ -247,8 +247,8 @@ public class E2eeV2Tests
         byte[] enc1 = E2eeV2.EncryptChunk(plain, dek, ctx, isFirstChunk: true, salt);
         byte[] enc2 = E2eeV2.EncryptChunk(plain, dek, ctx, isFirstChunk: true, salt);
 
-        // nonce はコンテキスト（DEK + salt + index + revision + epoch）から決定的に導出される
-        Assert.Equal(enc1, enc2);
+        // 同じ平文・鍵・文脈でも、保存 nonce は毎回変わる
+        Assert.NotEqual(enc1, enc2);
 
         // salt が違えば同じ DEK + 同一平文でも暗号文は変わる（チャンク間 nonce 再利用の回避）
         byte[] encOtherSalt = E2eeV2.EncryptChunk(plain, dek, ctx, isFirstChunk: true, E2eeV2.GenerateFileSalt());

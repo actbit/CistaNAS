@@ -46,7 +46,7 @@ public class E2eeDiffAppendTests
             {
                 int chunkCount = (plain.Length + ChunkSize - 1) / ChunkSize;
                 string encName = E2eeCrypto.EncryptFilename(PlainName, masterKey);
-                long encLength = E2eeCrypto.SaltSize + plain.Length + (long)E2eeCrypto.GcmTagSize * chunkCount;
+                long encLength = E2eeCrypto.SaltSize + plain.Length + (long)E2eeCrypto.ChunkOverhead * chunkCount;
                 var payload = new
                 {
                     files = new[]
@@ -153,7 +153,7 @@ public class E2eeDiffAppendTests
         byte[] decrypted = E2eeCrypto.DecryptChunk(uploaded!, fileKey, 1, fileSalt, revision: 1);
         Assert.Equal(expected, decrypted);
 
-        // nonce に revision が効いていることの確認（revision 0 では復号失敗）
+        // AAD に revision が含まれることの確認（revision 0 では復号失敗）
         Assert.ThrowsAny<CryptographicException>(
             () => E2eeCrypto.DecryptChunk(uploaded!, fileKey, 1, fileSalt, revision: 0));
     }
@@ -296,7 +296,7 @@ public class E2eeDiffAppendTests
             if (op == "files" && request.Method == HttpMethod.Get && segments.Length == 5)
             {
                 string encName = E2eeCrypto.EncryptFilename(PlainName, masterKey);
-                long encLength = E2eeCrypto.SaltSize + plain.Length + (long)E2eeCrypto.GcmTagSize * Chunks.Count;
+                long encLength = E2eeCrypto.SaltSize + plain.Length + (long)E2eeCrypto.ChunkOverhead * Chunks.Count;
                 var payload = new
                 {
                     files = new[]
@@ -403,7 +403,7 @@ public class E2eeDiffAppendTests
         //   同一ハンドル内で追記アップロードしたチャンクが「未存在」扱いになって全ゼロで
         //   再アップロードされ、永続化データがサイレントに破壊される。
         // 回帰 2: 追記チャンクの 2 回目以降の置換が rev 0 で暗号化され、サーバー記録の
-        //   revision（rev+1）と食い違って復号不能になる（ノンス再利用にもなる）。
+        //   revision（rev+1）と食い違って復号不能になる。
         byte[] masterKey = RandomNumberGenerator.GetBytes(32);
         byte[] plain = new byte[3000];
         for (int i = 0; i < plain.Length; i++) plain[i] = (byte)(i % 251);

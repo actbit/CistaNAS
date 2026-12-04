@@ -13,8 +13,8 @@ public class E2eeLengthCalcTests
     public void ComputeEncryptedLength_EmptyFile()
     {
         long len = E2eeCrypto.ComputeEncryptedLength(0, 1048576);
-        // salt(16) + tag(16) = 32
-        Assert.Equal(32L, len);
+        // salt(16) + nonce(12) + tag(16) = 44
+        Assert.Equal(E2eeCrypto.SaltSize + E2eeCrypto.ChunkOverhead, len);
     }
 
     [Fact]
@@ -22,7 +22,7 @@ public class E2eeLengthCalcTests
     {
         // 1 byte ファイル: salt + 1 chunk 分の tag + 1 byte 平文
         long len = E2eeCrypto.ComputeEncryptedLength(1, 1048576);
-        Assert.Equal(E2eeFileService.SaltSize + 1L + E2eeFileService.TagSize, len);
+        Assert.Equal(E2eeFileService.SaltSize + 1L + E2eeCrypto.ChunkOverhead, len);
     }
 
     [Fact]
@@ -31,7 +31,7 @@ public class E2eeLengthCalcTests
         const int chunkSize = 1048576;
         long len = E2eeCrypto.ComputeEncryptedLength(chunkSize, chunkSize);
         // salt + chunkSize + 1*tag
-        Assert.Equal(E2eeFileService.SaltSize + chunkSize + E2eeFileService.TagSize, len);
+        Assert.Equal(E2eeFileService.SaltSize + chunkSize + E2eeCrypto.ChunkOverhead, len);
     }
 
     [Fact]
@@ -41,7 +41,7 @@ public class E2eeLengthCalcTests
         long plainSize = chunkSize * 3 + 100; // 4 チャンク
         long len = E2eeCrypto.ComputeEncryptedLength(plainSize, chunkSize);
         // salt + plainSize + chunks * tag
-        long expected = E2eeFileService.SaltSize + plainSize + 4L * E2eeFileService.TagSize;
+        long expected = E2eeFileService.SaltSize + plainSize + 4L * E2eeCrypto.ChunkOverhead;
         Assert.Equal(expected, len);
     }
 

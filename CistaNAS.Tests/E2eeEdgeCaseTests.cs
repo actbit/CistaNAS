@@ -134,7 +134,7 @@ public class E2eeEdgeCaseTests(AspireFixture fixture)
 
     // ---- 差分更新 (replace) ----
 
-    /// <summary>replace=false で revision=0、replace=true で revision が +1 される（AES-GCM nonce 再利用回避）。
+    /// <summary>replace=false で revision=0、replace=true で revision が +1 される（暗号文世代を AAD に bind）。
     /// 上書き後の暗号文を revision=1 で正しく復元できることも検証する。
     /// チャンクモードの replace は未確定チャンクに staging されるため、確定（finalize）後に
     /// 初めて新リビジョンがダウンロード可能になることも併せて検証する。</summary>

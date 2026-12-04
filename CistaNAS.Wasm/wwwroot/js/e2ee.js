@@ -5,6 +5,7 @@
 const FILE_SALT_SIZE = 16;
 const GCM_NONCE_SIZE = 12;
 const GCM_TAG_SIZE = 16;
+const CHUNK_OVERHEAD = GCM_NONCE_SIZE + GCM_TAG_SIZE;
 
 // 鍵ハンドルマネージャー
 const _keys = new Map();
@@ -193,31 +194,12 @@ export function clearAllKeys() {
 async function deriveFileKey(masterKey, fileSalt) {
     const rawKey = await crypto.subtle.exportKey("raw", masterKey);
     const keyMaterial = await crypto.subtle.importKey("raw", rawKey, "HKDF", false, ["deriveKey"]);
-    // extractable=true: encryptChunk/decryptChunk が nonce 導出のために fileKey の raw を exportKey する。
-    // (CistaNAS.Web の E2eeCrypto.DeriveFileKey は byte[] を直接使うが、JS 側は CryptoKey から export する必要がある)
+    // extractable=true: the raw key is used only for the v2 key API and is never
+    // used to derive a chunk nonce. Chunk nonces are generated randomly per call.
     return await crypto.subtle.deriveKey(
         { name: "HKDF", hash: "SHA-256", salt: fileSalt, info: new TextEncoder().encode("cista-file-key") },
         keyMaterial,
         { name: "AES-GCM", length: 256 }, true, ["encrypt", "decrypt"]);
-}
-
-async function deriveChunkNonce(fileKeyRaw, chunkIndex, fileSalt, revision) {
-    const chunkIndexBuf = new ArrayBuffer(4);
-    new DataView(chunkIndexBuf).setUint32(0, chunkIndex, true);
-    // Cross-platform compatibility: HMAC-SHA256(fileKey, fileSalt || chunkIndex [|| revision])
-    // (matching E2eeCrypto.DeriveChunkNonce)
-    // revision == 0 では入力に revision を含めない（既存ファイルと後方互換）。
-    // revision > 0 では le32 revision を追加し、同じ chunkIndex の安全な再暗号化を可能にする。
-    const bufs = [fileSalt, new Uint8Array(chunkIndexBuf)];
-    if (revision > 0) {
-        const revBuf = new ArrayBuffer(4);
-        new DataView(revBuf).setUint32(0, revision, true);
-        bufs.push(new Uint8Array(revBuf));
-    }
-    const data = concatBufs(...bufs);
-    const key = await crypto.subtle.importKey("raw", fileKeyRaw, { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
-    const mac = await crypto.subtle.sign("HMAC", key, data);
-    return new Uint8Array(mac).slice(0, GCM_NONCE_SIZE);
 }
 
 export async function encryptChunk(plainBase64, masterKeyHandle, chunkIndex, fileSaltBase64, isFirstChunk, revision = 0) {
@@ -225,18 +207,18 @@ export async function encryptChunk(plainBase64, masterKeyHandle, chunkIndex, fil
     const plainBytes = uint8FromBase64(plainBase64);
     const fileSalt = uint8FromBase64(fileSaltBase64);
     const fileKey = await deriveFileKey(masterKey, fileSalt);
-    const fileKeyRaw = new Uint8Array(await crypto.subtle.exportKey("raw", fileKey));
-    const nonce = await deriveChunkNonce(fileKeyRaw, chunkIndex, fileSalt, revision);
+    const nonce = crypto.getRandomValues(new Uint8Array(GCM_NONCE_SIZE));
 
-    const aad = new ArrayBuffer(4);
+    const aad = new ArrayBuffer(8);
     new DataView(aad).setUint32(0, chunkIndex, true);
+    new DataView(aad).setUint32(4, revision, true);
 
     const ct = await crypto.subtle.encrypt(
         { name: "AES-GCM", iv: nonce, additionalData: aad, tagLength: 128 },
         fileKey, plainBytes);
 
     const ctBuf = new Uint8Array(ct);
-    const result = isFirstChunk ? concatBufs(fileSalt, ctBuf) : ctBuf;
+    const result = isFirstChunk ? concatBufs(fileSalt, nonce, ctBuf) : concatBufs(nonce, ctBuf);
     return uint8ToBase64(result);
 }
 
@@ -245,18 +227,16 @@ export async function decryptChunk(encBase64, masterKeyHandle, chunkIndex, fileS
     let encBytes = uint8FromBase64(encBase64);
     const fileSalt = uint8FromBase64(fileSaltBase64);
     const fileKey = await deriveFileKey(masterKey, fileSalt);
-    const fileKeyRaw = new Uint8Array(await crypto.subtle.exportKey("raw", fileKey));
-    const nonce = await deriveChunkNonce(fileKeyRaw, chunkIndex, fileSalt, revision);
-
-    const aad = new ArrayBuffer(4);
+    const aad = new ArrayBuffer(8);
     new DataView(aad).setUint32(0, chunkIndex, true);
+    new DataView(aad).setUint32(4, revision, true);
 
-    // チャンク 0 は salt(16) + ciphertext + tag(16) の形式で保存されている。
+    // チャンク 0 は salt(16) + nonce(12) + ciphertext + tag(16) の形式で保存されている。
     // salt は fileSaltBase64 として別途渡されているため、ここでは ciphertext + tag のみを復号対象とする。
-    let ciphertext = encBytes;
-    if (chunkIndex === 0 && encBytes.length > FILE_SALT_SIZE + GCM_TAG_SIZE) {
-        ciphertext = encBytes.slice(FILE_SALT_SIZE);
-    }
+    let offset = chunkIndex === 0 ? FILE_SALT_SIZE : 0;
+    if (encBytes.length < offset + CHUNK_OVERHEAD) throw new Error("暗号化チャンクが短すぎます。");
+    const nonce = encBytes.slice(offset, offset + GCM_NONCE_SIZE);
+    const ciphertext = encBytes.slice(offset + GCM_NONCE_SIZE);
 
     const plain = await crypto.subtle.decrypt(
         { name: "AES-GCM", iv: nonce, additionalData: aad, tagLength: 128 },
@@ -424,14 +404,6 @@ export async function unwrapFileKey(nonceBase64, ciphertextBase64, tagBase64,
     return uint8ToBase64(new Uint8Array(plain));
 }
 
-// v2 ノンス導出: HMAC-SHA256(dek, fileSalt || le32(chunkIndex) || le32(revision) || le32(keyEpoch))
-async function deriveChunkNonceV2(fileKeyRaw, chunkIndex, fileSalt, revision, keyEpoch) {
-    const data = concatBufs(fileSalt, le32(chunkIndex), le32(revision), le32(keyEpoch));
-    const key = await crypto.subtle.importKey("raw", fileKeyRaw, { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
-    const mac = await crypto.subtle.sign("HMAC", key, data);
-    return new Uint8Array(mac).slice(0, GCM_NONCE_SIZE);
-}
-
 async function importAesKeyFromB64(base64) {
     return await crypto.subtle.importKey(
         "raw", uint8FromBase64(base64), { name: "AES-GCM", length: 256 }, false, ["encrypt", "decrypt"]);
@@ -449,13 +421,13 @@ export async function encryptChunkV2(plainBase64, fileKeyBase64, chunkIndex, rev
     const fileKey = await crypto.subtle.importKey(
         "raw", fileKeyRaw, { name: "AES-GCM", length: 256 }, false, ["encrypt", "decrypt"]);
     const fileSalt = uint8FromBase64(fileSaltBase64);
-    const nonce = await deriveChunkNonceV2(fileKeyRaw, chunkIndex, fileSalt, revision, keyEpoch);
+    const nonce = crypto.getRandomValues(new Uint8Array(GCM_NONCE_SIZE));
     const aad = buildAadV2(AAD_PREFIX_CHUNK, [volumeId, fileId], [chunkIndex, revision, keyEpoch]);
     const ct = await crypto.subtle.encrypt(
         { name: "AES-GCM", iv: nonce, additionalData: aad, tagLength: 128 },
         fileKey, uint8FromBase64(plainBase64));
     const ctBuf = new Uint8Array(ct);
-    return uint8ToBase64(isFirstChunk ? concatBufs(fileSalt, ctBuf) : ctBuf);
+    return uint8ToBase64(isFirstChunk ? concatBufs(fileSalt, nonce, ctBuf) : concatBufs(nonce, ctBuf));
 }
 
 export async function decryptChunkV2(encBase64, fileKeyBase64, chunkIndex, revision, keyEpoch,
@@ -464,14 +436,13 @@ export async function decryptChunkV2(encBase64, fileKeyBase64, chunkIndex, revis
     const fileKey = await crypto.subtle.importKey(
         "raw", fileKeyRaw, { name: "AES-GCM", length: 256 }, false, ["encrypt", "decrypt"]);
     const fileSalt = uint8FromBase64(fileSaltBase64);
-    const nonce = await deriveChunkNonceV2(fileKeyRaw, chunkIndex, fileSalt, revision, keyEpoch);
     const aad = buildAadV2(AAD_PREFIX_CHUNK, [volumeId, fileId], [chunkIndex, revision, keyEpoch]);
 
     let encBytes = uint8FromBase64(encBase64);
-    let ciphertext = encBytes;
-    if (chunkIndex === 0 && encBytes.length > FILE_SALT_SIZE + GCM_TAG_SIZE) {
-        ciphertext = encBytes.slice(FILE_SALT_SIZE);
-    }
+    let offset = chunkIndex === 0 ? FILE_SALT_SIZE : 0;
+    if (encBytes.length < offset + CHUNK_OVERHEAD) throw new Error("暗号化チャンクが短すぎます。");
+    const nonce = encBytes.slice(offset, offset + GCM_NONCE_SIZE);
+    const ciphertext = encBytes.slice(offset + GCM_NONCE_SIZE);
     const plain = await crypto.subtle.decrypt(
         { name: "AES-GCM", iv: nonce, additionalData: aad, tagLength: 128 },
         fileKey, ciphertext);

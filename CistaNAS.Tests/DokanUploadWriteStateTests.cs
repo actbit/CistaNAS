@@ -4,6 +4,7 @@ using System.Security.Cryptography;
 using System.Text;
 using CistaNAS.Client;
 using CistaNAS.Client.Api;
+using CistaNAS.Shared.Crypto;
 
 namespace CistaNAS.Tests;
 
@@ -224,7 +225,7 @@ public class DokanUploadWriteStateTests
             }
             if (ShowCommitted && request.Method == HttpMethod.Get && uri.EndsWith("/files"))
                 return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(
-                    $"{{\"files\":[{{\"fileId\":\"{CreatedFileId}\",\"encryptedName\":\"name\",\"encryptedLength\":35,\"chunkCount\":1,\"createdAt\":\"2026-01-01T00:00:00Z\",\"modifiedAt\":\"2026-01-01T00:00:00Z\"}}]}}", Encoding.UTF8, "application/json") });
+                    $"{{\"files\":[{{\"fileId\":\"{CreatedFileId}\",\"encryptedName\":\"name\",\"encryptedLength\":{E2eeCrypto.ComputeEncryptedLength(3, 1024)},\"chunkCount\":1,\"createdAt\":\"2026-01-01T00:00:00Z\",\"modifiedAt\":\"2026-01-01T00:00:00Z\"}}]}}", Encoding.UTF8, "application/json") });
             if (uri.Contains("finalize-file") && FailFinalize)
                 throw new HttpRequestException("Response lost after commit");
             if (uri.Contains("upload-chunk") && !FailFinalize)
@@ -290,7 +291,8 @@ public class DokanUploadWriteStateTests
     {
         var handler = new FailUploadChunkHandler { FailFinalize = true, ShowCommitted = true };
         var api = new CistaNasApiClient(new HttpClient(handler) { BaseAddress = new Uri("http://test/") });
-        await api.FinalizeNewFileAsync("vol", FailUploadChunkHandler.CreatedFileId, 35, "lease", 1);
+        await api.FinalizeNewFileAsync("vol", FailUploadChunkHandler.CreatedFileId,
+            E2eeCrypto.ComputeEncryptedLength(3, 1024), "lease", 1);
     }
 
     [Fact]

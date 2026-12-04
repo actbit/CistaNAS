@@ -4,7 +4,7 @@ using System.Text;
 
 namespace CistaNAS.Shared.Crypto;
 
-/// <summary>チャンク暗号化の v2 コンテキスト。AAD / nonce 導出に全項目が bind される。</summary>
+/// <summary>チャンク暗号化の v2 コンテキスト。AAD に全項目が bind される。</summary>
 public readonly record struct E2eeChunkContext(
     string VolumeId,
     string FileId,
@@ -22,7 +22,7 @@ public readonly record struct E2eeChunkContext(
 /// - 強化 AAD: volumeId / fileId / chunkIndex / revision / keyEpoch を AEAD の認証対象に含め、
 ///   別ファイル・別 epoch 間での正規暗号文の差し替えを防ぐ。
 ///
-/// チャンクのワイヤ形式は v1 と同型（[fileSalt (先頭チャンクのみ)] || ciphertext || tag）。
+/// チャンクのワイヤ形式は v1 と同型（[fileSalt (先頭チャンクのみ)] || nonce || ciphertext || tag）。
 /// CryptoFormatVersion はカタログ側のファイル KeyEpoch（0 = v1、≥1 = v2）で判別する。
 /// </summary>
 public static class E2eeV2
@@ -51,7 +51,7 @@ public static class E2eeV2
     /// <summary>per-file DEK を生成する（CSPRNG 32 バイト）。</summary>
     public static byte[] GenerateFileKey() => RandomNumberGenerator.GetBytes(FileKeySize);
 
-    /// <summary>per-file salt を生成する（nonce 空間の分離用。ワイヤ形式では先頭チャンクに平文で付加）。</summary>
+    /// <summary>per-file salt を生成する（ファイル鍵導出用。ワイヤ形式では先頭チャンクに平文で付加）。</summary>
     public static byte[] GenerateFileSalt() => RandomNumberGenerator.GetBytes(SaltSize);
 
     /// <summary>
@@ -270,15 +270,14 @@ public static class E2eeV2
     public static byte[] EncryptChunk(
         byte[] plaintext, byte[] fileKey, in E2eeChunkContext ctx, bool isFirstChunk, byte[] fileSalt)
     {
-        byte[] nonce = DeriveChunkNonce(fileKey, fileSalt, ctx);
+        byte[] nonce = RandomNumberGenerator.GetBytes(NonceSize);
         byte[] aad = BuildChunkAad(ctx);
         byte[] ct = new byte[plaintext.Length];
         byte[] tag = new byte[TagSize];
         using (var gcm = new AesGcm(fileKey, TagSize))
             gcm.Encrypt(nonce, plaintext, ct, tag, aad);
-        CryptographicOperations.ZeroMemory(nonce);
 
-        int totalLen = (isFirstChunk ? SaltSize : 0) + ct.Length + tag.Length;
+        int totalLen = (isFirstChunk ? SaltSize : 0) + nonce.Length + ct.Length + tag.Length;
         byte[] result = new byte[totalLen];
         int offset = 0;
         if (isFirstChunk)
@@ -286,8 +285,11 @@ public static class E2eeV2
             Buffer.BlockCopy(fileSalt, 0, result, 0, SaltSize);
             offset = SaltSize;
         }
+        Buffer.BlockCopy(nonce, 0, result, offset, nonce.Length);
+        offset += nonce.Length;
         Buffer.BlockCopy(ct, 0, result, offset, ct.Length);
         Buffer.BlockCopy(tag, 0, result, offset + ct.Length, tag.Length);
+        CryptographicOperations.ZeroMemory(nonce);
         return result;
     }
 
@@ -295,16 +297,18 @@ public static class E2eeV2
     public static byte[] DecryptChunk(
         byte[] encData, byte[] fileKey, in E2eeChunkContext ctx, byte[] fileSalt)
     {
-        int offset = ctx.ChunkIndex == 0 && encData.Length >= SaltSize + TagSize ? SaltSize : 0;
-        if (encData.Length < offset + TagSize)
+        int offset = ctx.ChunkIndex == 0 && encData.Length >= SaltSize + NonceSize + TagSize ? SaltSize : 0;
+        if (encData.Length < offset + NonceSize + TagSize)
             throw new CryptographicException("暗号化データが短すぎます。");
+        byte[] nonce = new byte[NonceSize];
+        Buffer.BlockCopy(encData, offset, nonce, 0, NonceSize);
+        offset += NonceSize;
         int ctLen = encData.Length - offset - TagSize;
         byte[] ct = new byte[ctLen];
         byte[] tag = new byte[TagSize];
         Buffer.BlockCopy(encData, offset, ct, 0, ctLen);
         Buffer.BlockCopy(encData, offset + ctLen, tag, 0, TagSize);
 
-        byte[] nonce = DeriveChunkNonce(fileKey, fileSalt, ctx);
         byte[] aad = BuildChunkAad(ctx);
         byte[] plain = new byte[ctLen];
         try
@@ -324,24 +328,4 @@ public static class E2eeV2
         }
     }
 
-    /// <summary>
-    /// v2 チャンクノンス導出: HMAC-SHA256(dek, fileSalt || le32(chunkIndex) || le32(revision) || le32(keyEpoch))。
-    /// v1 と異なり keyEpoch を常に入力に含める（v2 は epoch ≥ 1 で固定のため後方互換問題なし）。
-    /// </summary>
-    private static byte[] DeriveChunkNonce(byte[] fileKey, byte[] fileSalt, in E2eeChunkContext ctx)
-    {
-        using var hmac = new HMACSHA256(fileKey);
-        hmac.TransformBlock(fileSalt, 0, fileSalt.Length, null, 0);
-        byte[] indexBytes = new byte[4];
-        BinaryPrimitives.WriteInt32LittleEndian(indexBytes, ctx.ChunkIndex);
-        hmac.TransformBlock(indexBytes, 0, indexBytes.Length, null, 0);
-        byte[] revBytes = new byte[4];
-        BinaryPrimitives.WriteInt32LittleEndian(revBytes, ctx.Revision);
-        hmac.TransformBlock(revBytes, 0, revBytes.Length, null, 0);
-        byte[] epochBytes = new byte[4];
-        BinaryPrimitives.WriteInt32LittleEndian(epochBytes, ctx.KeyEpoch);
-        hmac.TransformBlock(epochBytes, 0, epochBytes.Length, null, 0);
-        hmac.TransformFinalBlock(Array.Empty<byte>(), 0, 0);
-        return hmac.Hash![..NonceSize];
-    }
 }

@@ -293,15 +293,15 @@ User password
 Per file:
   HKDF-SHA256(masterKey, fileSalt, "cista-file-key") → FileKey (32B)
     └ Per chunk:
-        Nonce = HMAC-SHA256(FileKey, fileSalt || chunkIndex)[0:12]
-        AES-256-GCM(plaintext, nonce, AAD=chunkIndex) → Ciphertext + Tag
+        Nonce = 12 random bytes generated independently for each chunk encryption
+        AES-256-GCM(plaintext, nonce, AAD=chunkIndex || revision) → Ciphertext + Tag
 ```
 
 #### Chunk format
 
 ```
-Chunk 0: [FileSalt (16B)] [Ciphertext] [Tag (16B)]
-Chunk N: [Ciphertext] [Tag (16B)]
+Chunk 0: [FileSalt (16B)] [Nonce (12B)] [Ciphertext] [Tag (16B)]
+Chunk N: [Nonce (12B)] [Ciphertext] [Tag (16B)]
 ```
 
 - Chunk size: 1 MiB (configurable)
@@ -311,7 +311,7 @@ Chunk N: [Ciphertext] [Tag (16B)]
 #### E2EE security properties
 
 - **Master key is generated only on the client** and never sent to the server
-- **fileSalt is included in nonce derivation** — reduces predictability if FileKey leaks
+- **Each chunk stores an independent random nonce** — prevents nonce reuse across rewrites
 - **Authenticated encryption** — integrity guaranteed via AES-256-GCM / ChaCha20-Poly1305
 - **Safe even on server compromise** — only encrypted data and wrapped keys can leak
 - **Unrecoverable if password is lost** — keys exist only on the client
@@ -330,7 +330,7 @@ GroupKey (32B, one per epoch, generated on the client)
           DEK (32B, CSPRNG, one per file)
             └ AES-256-GCM wrap by the GroupKey of the file's epoch (WrappedFileKey)
                 └ Per chunk:
-                    Nonce = HMAC-SHA256(DEK, fileSalt || chunkIndex || revision || keyEpoch)[0:12]
+                    Nonce = 12 random bytes generated independently for each chunk encryption
                     AES-256-GCM(plaintext, nonce,
                         AAD = "CISTAV2\x01" || volumeId || fileId || chunkIndex || revision || keyEpoch)
 ```

@@ -288,15 +288,15 @@ Download → S3 GET → ChunkedReadStream（Seekable + Range 対応）
 ファイルごと:
   HKDF-SHA256(masterKey, fileSalt, "cista-file-key") → FileKey (32B)
     └ チャンクごと:
-        Nonce = HMAC-SHA256(FileKey, fileSalt || chunkIndex)[0:12]
-        AES-256-GCM(plaintext, nonce, AAD=chunkIndex) → Ciphertext + Tag
+        Nonce = CSPRNG でチャンクごとに生成した 12 バイト
+        AES-256-GCM(plaintext, nonce, AAD=chunkIndex || revision) → Ciphertext + Tag
 ```
 
 #### チャンク形式
 
 ```
-チャンク 0: [FileSalt (16B)] [Ciphertext] [Tag (16B)]
-チャンク N: [Ciphertext] [Tag (16B)]
+チャンク 0: [FileSalt (16B)] [Nonce (12B)] [Ciphertext] [Tag (16B)]
+チャンク N: [Nonce (12B)] [Ciphertext] [Tag (16B)]
 ```
 
 - チャンクサイズ: 1 MiB（設定可能）
@@ -306,7 +306,7 @@ Download → S3 GET → ChunkedReadStream（Seekable + Range 対応）
 #### E2EE のセキュリティ特性
 
 - **マスターキーはクライアントでのみ生成**され、サーバーには送信されない
-- **Nonce 導出に fileSalt を含める** — FileKey 漏洩時の予測可能性を低減
+- **チャンクごとにランダム nonce を保存** — 再暗号化・差分更新でも nonce 再利用を防止
 - **認証タグ付き暗号化** — AES-256-GCM / ChaCha20-Poly1305 で完全性保証
 - **サーバー侵害でも安全** — 暗号化済みデータとラップ済み鍵しか漏洩しない
 - **パスワード紛失時は復旧不可能** — クライアント側でのみ鍵を保持
