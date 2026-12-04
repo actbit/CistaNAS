@@ -40,7 +40,7 @@ public class ComputeChunkCountTests
         // 手書き式（empty=0 チャンク / ceil の揺れ）の再発防止。
         for (long p = 0; p <= ChunkSize * 2 + 7; p++)
         {
-            long expected = E2eeCrypto.SaltSize + p + (long)E2eeCrypto.GcmTagSize * E2eeCrypto.ComputeChunkCount(p, ChunkSize);
+            long expected = E2eeCrypto.SaltSize + p + (long)E2eeCrypto.ChunkOverhead * E2eeCrypto.ComputeChunkCount(p, ChunkSize);
             Assert.Equal(expected, E2eeCrypto.ComputeEncryptedLength(p, ChunkSize));
         }
     }

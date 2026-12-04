@@ -69,7 +69,7 @@ public sealed class E2eeApiClient
         response.EnsureSuccessStatusCode();
     }
 
-    /// <summary>チャンクダウンロード。nonce 導出に必要な X-Chunk-Revision と、v2 復号に必要な
+    /// <summary>チャンクダウンロード。AAD 検証に必要な X-Chunk-Revision と、v2 復号に必要な
     /// X-Chunk-KeyEpoch（チャンク暗号化時の keyEpoch、旧サーバーでは欠如 → 0）も返す。</summary>
     public async Task<(byte[] Data, int Revision, int KeyEpoch)> DownloadChunkAsync(string volumeName, string fileId, int chunkIndex, CancellationToken ct = default)
     {

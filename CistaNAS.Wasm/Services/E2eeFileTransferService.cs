@@ -201,9 +201,9 @@ public sealed class E2eeFileTransferService(E2eeApiClient api, E2eeInterop e2ee)
     private static long GetPlainLength(E2eeFileEntry entry)
     {
         if (entry.ChunkCount is <= 0 or > 100000
-            || entry.EncryptedLength < E2eeCrypto.SaltSize + (long)entry.ChunkCount * E2eeCrypto.GcmTagSize)
+            || entry.EncryptedLength < E2eeCrypto.SaltSize + (long)entry.ChunkCount * E2eeCrypto.ChunkOverhead)
             throw new InvalidDataException("ファイルのサイズまたはチャンク数が不正です。");
-        return entry.EncryptedLength - E2eeCrypto.SaltSize - (long)entry.ChunkCount * E2eeCrypto.GcmTagSize;
+        return entry.EncryptedLength - E2eeCrypto.SaltSize - (long)entry.ChunkCount * E2eeCrypto.ChunkOverhead;
     }
 
     private async Task<byte[]> DownloadChunksAsync(string volumeName, string fileId, int chunkCount,
@@ -224,7 +224,7 @@ public sealed class E2eeFileTransferService(E2eeApiClient api, E2eeInterop e2ee)
                 ct.ThrowIfCancellationRequested();
                 if (i == 0)
                 {
-                    if (data.Length < E2eeCrypto.SaltSize + E2eeCrypto.GcmTagSize)
+                    if (data.Length < E2eeCrypto.SaltSize + E2eeCrypto.ChunkOverhead)
                         throw new InvalidDataException("チャンク 0 が不正です（fileSalt を含みません）。");
                     salt = Convert.ToBase64String(data, 0, E2eeCrypto.SaltSize);
                 }

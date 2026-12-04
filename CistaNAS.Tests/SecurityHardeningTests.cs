@@ -1,4 +1,5 @@
 using System.Text;
+using CistaNAS.Shared.Crypto;
 using CistaNAS.Web.Models;
 using CistaNAS.Web.Services;
 using CistaNAS.Web.Storage;
@@ -53,7 +54,7 @@ public sealed class SecurityHardeningTests : IAsyncDisposable
 
         await Assert.ThrowsAsync<FileServiceException>(() => files.CreateFileAsync(
             "name-limit",
-            new E2eeCreateFileRequest(new string('A', 4097), E2eeFileService.SaltSize + E2eeFileService.TagSize, 1),
+            new E2eeCreateFileRequest(new string('A', 4097), E2eeFileService.SaltSize + E2eeCrypto.ChunkOverhead, 1),
             "alice"));
 
         var catalog = _services.GetRequiredService<IStorageProvider>();

@@ -31,7 +31,7 @@ public partial class E2eeFileTests
         byte[] salt = E2eeV2.GenerateFileSalt();
         string fileId = Guid.NewGuid().ToString("N");
         var entry = await service.CreateFileAsync(volume,
-            new E2eeCreateFileRequest(E2eeCrypto.EncryptFilename("file.txt", group1), 35, 1, 1,
+            new E2eeCreateFileRequest(E2eeCrypto.EncryptFilename("file.txt", group1), E2eeCrypto.ComputeEncryptedLength(3, 1024), 1, 1,
                 WrapForEpoch(fileKey, group1, volumeId, fileId, 1)), "testuser", preallocatedFileId: fileId);
         byte[] initial = E2eeV2.EncryptChunk([1, 2, 3], fileKey,
             new E2eeChunkContext(volumeId, fileId, 0, 0, 1), true, salt);
@@ -139,7 +139,7 @@ public partial class E2eeFileTests
         header.AddGroupEpoch(2, []);
         var service = GetE2eeFileService();
         await Assert.ThrowsAsync<FileServiceException>(() => service.CreateFileAsync(volume,
-            new E2eeCreateFileRequest("enc", 35, 1, epoch, epoch == 0 ? null : ShapeOnlyWrappedKey()), "testuser"));
+            new E2eeCreateFileRequest("enc", E2eeCrypto.ComputeEncryptedLength(3, 1024), 1, epoch, epoch == 0 ? null : ShapeOnlyWrappedKey()), "testuser"));
         Assert.Empty((await service.ListFilesAsync(volume)).Files);
     }
 
@@ -189,7 +189,7 @@ public partial class E2eeFileTests
         byte[] salt = E2eeV2.GenerateFileSalt();
         string fileId = Guid.NewGuid().ToString("N");
         var entry = await service.CreateFileAsync(volume,
-            new E2eeCreateFileRequest("enc", 35, 1, 1, WrapForEpoch(fileKey, group1, volumeId, fileId, 1)),
+            new E2eeCreateFileRequest("enc", E2eeCrypto.ComputeEncryptedLength(3, 1024), 1, 1, WrapForEpoch(fileKey, group1, volumeId, fileId, 1)),
             "testuser", preallocatedFileId: fileId);
         byte[] initial = E2eeV2.EncryptChunk([1, 2, 3], fileKey,
             new E2eeChunkContext(volumeId, fileId, 0, 0, 1), true, salt);
@@ -252,12 +252,13 @@ public partial class E2eeFileTests
         header.EnsureVolumeId();
         header.AddGroupEpoch(1, []);
         var service = GetE2eeFileService();
-        var entry = await service.CreateFileAsync(volume, new E2eeCreateFileRequest("enc", 35, 1, 1, ShapeOnlyWrappedKey()), "testuser");
-        byte[] original = Enumerable.Repeat((byte)42, 35).ToArray();
+        int encryptedLength = checked((int)E2eeCrypto.ComputeEncryptedLength(3, 1024));
+        var entry = await service.CreateFileAsync(volume, new E2eeCreateFileRequest("enc", encryptedLength, 1, 1, ShapeOnlyWrappedKey()), "testuser");
+        byte[] original = Enumerable.Repeat((byte)42, encryptedLength).ToArray();
         using (var source = new MemoryStream(original))
             await service.UploadChunkAsync(volume, entry.FileId, 0, source, original.Length);
         Assert.Equal(StatusCodes.Status400BadRequest,
-            await UploadThroughEpochApiAsync(service, volume, entry.FileId, new byte[35], epoch));
+            await UploadThroughEpochApiAsync(service, volume, entry.FileId, new byte[encryptedLength], epoch));
         var (stream, length, _, _) = await service.DownloadChunkAsync(volume, entry.FileId, 0);
         using (stream)
         {

@@ -42,7 +42,8 @@ public sealed class CatalogCorruptionRegressionTests : IAsyncDisposable
                 Kdf = new() { Algorithm = "pbkdf2-sha256", Iterations = 1000, Salt = salt },
                 WrappedMasterKey = new() { Algorithm = "aes-256-gcm", Nonce = nonce, Ciphertext = ciphertext, Tag = tag }
             });
-            await encryptedFiles.CreateFileAsync(volume, new E2eeCreateFileRequest("original", 33, 1), "owner");
+            await encryptedFiles.CreateFileAsync(volume,
+                new E2eeCreateFileRequest("original", E2eeCrypto.ComputeEncryptedLength(3, 1024), 1), "owner");
         }
         else
         {
@@ -59,7 +60,7 @@ public sealed class CatalogCorruptionRegressionTests : IAsyncDisposable
         {
             await Assert.ThrowsAsync<InvalidDataException>(() => encryptedFiles.ListFilesAsync(volume));
             await Assert.ThrowsAsync<InvalidDataException>(() => encryptedFiles.CreateFileAsync(
-                volume, new E2eeCreateFileRequest("new", 33, 1), "owner"));
+                volume, new E2eeCreateFileRequest("new", E2eeCrypto.ComputeEncryptedLength(3, 1024), 1), "owner"));
         }
         else
         {

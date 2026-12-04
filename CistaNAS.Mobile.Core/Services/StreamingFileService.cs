@@ -40,8 +40,8 @@ public sealed class StreamingFileService(CistaNasApiClient api, E2eeSession sess
             try
             {
                 (first, revision, epoch) = await api.DownloadChunkAsync(volume, entry.FileId, 0, ct,
-                    checked(chunkSize + E2eeCrypto.SaltSize + E2eeCrypto.GcmTagSize)).ConfigureAwait(false);
-                if (first.Length < E2eeCrypto.SaltSize + E2eeCrypto.GcmTagSize)
+                    checked(chunkSize + E2eeCrypto.SaltSize + E2eeCrypto.ChunkOverhead)).ConfigureAwait(false);
+                if (first.Length < E2eeCrypto.SaltSize + E2eeCrypto.ChunkOverhead)
                     throw new InvalidDataException("先頭チャンクが不正です。");
                 if (master is not null) key = E2eeCrypto.DeriveFileKey(master, first[..E2eeCrypto.SaltSize]);
             }
@@ -103,7 +103,7 @@ public sealed class StreamingFileService(CistaNasApiClient api, E2eeSession sess
                     _plain = [];
                     _index = -1;
                     var (bytes, revision, epoch) = await api.DownloadChunkAsync(volume, fileId, index, ct,
-                        checked(chunkSize + E2eeCrypto.SaltSize + E2eeCrypto.GcmTagSize)).ConfigureAwait(false);
+                        checked(chunkSize + E2eeCrypto.SaltSize + E2eeCrypto.ChunkOverhead)).ConfigureAwait(false);
                     if (index == 0 && !bytes.AsSpan(0, Math.Min(bytes.Length, E2eeCrypto.SaltSize)).SequenceEqual(salt))
                         throw new InvalidDataException("表示中にファイルが置き換えられました。");
                     byte[] plain = volumeId is null

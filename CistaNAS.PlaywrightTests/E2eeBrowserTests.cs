@@ -127,8 +127,8 @@ public partial class E2eeBrowserTests(PlaywrightWebAppFixture fixture)
     }
 
     /// <summary>
-    /// e2ee.js のチャンク nonce 導出が C# E2eeCrypto と revision 込みで相互運用できることを検証する。
-    /// Dokan 差分保存で再暗号化されたチャンク（revision >= 1）は nonce に le32 revision が混入する。
+    /// e2ee.js のチャンク nonce 保存形式と C# E2eeCrypto が revision 込みで相互運用できることを検証する。
+    /// Dokan 差分保存で再暗号化されたチャンク（revision >= 1）は AAD に revision が bind される。
     /// ブラウザ側が X-Chunk-Revision を読めないとそのようなチャンクは復号に失敗する（回帰防止）。
     /// 双方向を検証: C# 暗号化 (rev=1) → JS 復号、JS 暗号化 (rev=2) → C# 復号。
     /// </summary>
@@ -313,7 +313,7 @@ public partial class E2eeBrowserTests(PlaywrightWebAppFixture fixture)
     /// <summary>
     /// 共有 E2EE crypto format v2 のブラウザ (e2ee.js / Web Crypto) ↔ C# (E2eeV2) 相互運用を検証する:
     /// TOFU fingerprint、GroupKey の ECDH wrap 双方向、per-file DEK wrap、
-    /// v2 チャンク暗号化双方向（AAD / nonce 導出の完全一致）（回帰防止）。
+    /// v2 チャンク暗号化双方向（AAD / nonce 保存形式の完全一致）（回帰防止）。
     /// </summary>
     [Fact]
     public async Task E2ee_V2SharedCrypto_BrowserMatchesCsharp()

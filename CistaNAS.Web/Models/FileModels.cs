@@ -92,7 +92,7 @@ public sealed class E2eeFileEntry
     public List<string> ChunkHashes { get; set; } = [];
 
     /// <summary>各チャンクの暗号化リビジョン。差分上書きで AES-GCM の nonce を一意に保つために使用。
-    /// 0=初回（従来フォーマットと後方互換）。要素不足/空は 0 扱い。クライアントは復号時にこの revision を nonce 導出に使う。</summary>
+    /// 0=初回。要素不足/空は 0 扱い。クライアントは復号時にこの revision を AAD 検証に使う。</summary>
     public List<int> ChunkRevisions { get; set; } = [];
 
     /// <summary>

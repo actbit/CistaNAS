@@ -78,7 +78,8 @@ public partial class E2eeFileTests : IAsyncDisposable
         const int chunkSize = 4096;
 
         var e2eeFs = GetE2eeFileService();
-        var entry = await e2eeFs.CreateFileAsync(vol, new E2eeCreateFileRequest("enc-file", chunkSize * 2 + 16 * 2 + 16, 2), "testuser");
+        var entry = await e2eeFs.CreateFileAsync(vol,
+            new E2eeCreateFileRequest("enc-file", chunkSize * 2 + E2eeCrypto.SaltSize + E2eeCrypto.ChunkOverhead * 2, 2), "testuser");
 
         byte[] fileSalt = E2eeCrypto.GenerateFileSalt();
         byte[] fileKey = E2eeCrypto.DeriveFileKey(_masterKey, fileSalt);
@@ -112,7 +113,7 @@ public partial class E2eeFileTests : IAsyncDisposable
         Assert.Equal(plain1, dec1);
     }
 
-    /// <summary>replace モードで同じ chunkIndex を上書きするたびに revision が +1 される（nonce 再利用回避）。
+    /// <summary>replace モードで同じ chunkIndex を上書きするたびに revision が +1 される（暗号文世代を AAD に bind）。
     /// チャンクモードの replace はファイル単位の可視化（staged visibility）で、確定前は可視カタログが
     /// 不変（旧世代のObjectId のまま）であり、FinalizeFileAsync の一括昇格で初めて ObjectId が
     /// 入れ替わり旧世代が削除されることを検証する。</summary>
@@ -122,7 +123,8 @@ public partial class E2eeFileTests : IAsyncDisposable
         string vol = await MountE2eeAsync("test-replace");
         const int chunkSize = 4096;
         var e2eeFs = GetE2eeFileService();
-        var entry = await e2eeFs.CreateFileAsync(vol, new E2eeCreateFileRequest("enc-replace", chunkSize + 16 * 2, 1), "testuser");
+        var entry = await e2eeFs.CreateFileAsync(vol,
+            new E2eeCreateFileRequest("enc-replace", chunkSize + E2eeCrypto.SaltSize + E2eeCrypto.ChunkOverhead, 1), "testuser");
 
         byte[] fileSalt = E2eeCrypto.GenerateFileSalt();
         byte[] fileKey = E2eeCrypto.DeriveFileKey(_masterKey, fileSalt);

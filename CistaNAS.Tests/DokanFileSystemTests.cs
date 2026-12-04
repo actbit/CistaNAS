@@ -1,5 +1,6 @@
 using System.Collections.Concurrent;
 using CistaNAS.Client;
+using CistaNAS.Shared.Crypto;
 using DokanNet;
 
 namespace CistaNAS.Tests;
@@ -222,10 +223,10 @@ public class DokanFileSystemTests
     [Fact]
     public void PlainLengthCalculation_CorrectForSingleChunk()
     {
-        // 空ファイル: encLength = 16 (salt) + 0 (plain) + 16 (tag) = 32
-        long encLength = 32;
+        // 空ファイル: salt + nonce + tag
+        long encLength = E2eeCrypto.SaltSize + E2eeCrypto.ChunkOverhead;
         int chunkCount = 1;
-        long plainLength = Math.Max(0, encLength - 16L - chunkCount * 16);
+        long plainLength = Math.Max(0, encLength - E2eeCrypto.SaltSize - chunkCount * E2eeCrypto.ChunkOverhead);
         Assert.Equal(0, plainLength);
     }
 
@@ -236,19 +237,19 @@ public class DokanFileSystemTests
         const int chunkSize = 1048576;
         long plainTotal = chunkSize * 2 + 500000;
         int chunkCount = 3;
-        long encLength = 16 + plainTotal + chunkCount * 16;
+        long encLength = E2eeCrypto.SaltSize + plainTotal + chunkCount * E2eeCrypto.ChunkOverhead;
 
-        long plainLength = Math.Max(0, encLength - 16L - chunkCount * 16);
+        long plainLength = Math.Max(0, encLength - E2eeCrypto.SaltSize - chunkCount * E2eeCrypto.ChunkOverhead);
         Assert.Equal(plainTotal, plainLength);
     }
 
     [Fact]
     public void PlainLengthCalculation_NegativeClampedToZero()
     {
-        // 破損データ: encLength < 16 + chunkCount * 16
+        // 破損データ: encLength < salt + chunkCount * (nonce + tag)
         long encLength = 10;
         int chunkCount = 1;
-        long plainLength = Math.Max(0, encLength - 16L - chunkCount * 16);
+        long plainLength = Math.Max(0, encLength - E2eeCrypto.SaltSize - chunkCount * E2eeCrypto.ChunkOverhead);
         Assert.Equal(0, plainLength);
     }
 
@@ -261,8 +262,8 @@ public class DokanFileSystemTests
     {
         int plainLength = 500;
         int chunkCount = 1;
-        long encLength = 16L + plainLength + chunkCount * 16;
-        Assert.Equal(532, encLength);
+        long encLength = E2eeCrypto.SaltSize + plainLength + chunkCount * E2eeCrypto.ChunkOverhead;
+        Assert.Equal(544, encLength);
     }
 
     [Fact]
@@ -273,8 +274,8 @@ public class DokanFileSystemTests
         int chunkCount = (int)((plainLength + chunkSize - 1) / chunkSize);
         Assert.Equal(3, chunkCount);
 
-        long encLength = 16L + plainLength + chunkCount * 16;
-        Assert.Equal(16 + 2500000 + 48, encLength);
+        long encLength = E2eeCrypto.SaltSize + plainLength + chunkCount * E2eeCrypto.ChunkOverhead;
+        Assert.Equal(E2eeCrypto.SaltSize + 2500000 + 3 * E2eeCrypto.ChunkOverhead, encLength);
     }
 
     // ====================================================================

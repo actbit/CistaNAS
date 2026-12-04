@@ -124,7 +124,7 @@ public class E2eeTransferServiceTests
         {
             FileId = fileId,
             EncryptedName = "enc",
-            EncryptedLength = plain.Length + E2eeCrypto.SaltSize + E2eeCrypto.GcmTagSize * chunkCount,
+            EncryptedLength = plain.Length + E2eeCrypto.SaltSize + E2eeCrypto.ChunkOverhead * chunkCount,
             ChunkCount = chunkCount,
         };
 
@@ -173,12 +173,12 @@ public class E2eeTransferServiceTests
     [Fact]
     public void 平文長計算()
     {
-        var entry = new E2eeFileEntry { FileId = "f", EncryptedName = "e", EncryptedLength = 100 + 16 + 16 * 2, ChunkCount = 2 };
+        var entry = new E2eeFileEntry { FileId = "f", EncryptedName = "e", EncryptedLength = 100 + 16 + E2eeCrypto.ChunkOverhead * 2, ChunkCount = 2 };
         Assert.Equal(100, E2eeFileTransferService.ComputePlainLength(entry));
     }
 
     /// <summary>
-    /// 回帰: Dokan 差分保存で再暗号化されたチャンク（revision >= 1）は nonce 導出に revision が混入する。
+    /// 回帰: Dokan 差分保存で再暗号化されたチャンク（revision >= 1）は AAD に revision が bind される。
     /// DownloadAsync が revision を無視して revision=0 で復号すると CryptographicException で開けなくなる。
     /// </summary>
     [Fact]
@@ -194,7 +194,7 @@ public class E2eeTransferServiceTests
         byte[] enc0 = E2eeCrypto.EncryptChunk(plain0, fileKey, 0, fileSalt, isFirstChunk: true, revision: 0);
         byte[] enc1 = E2eeCrypto.EncryptChunk(plain1, fileKey, 1, fileSalt, isFirstChunk: false, revision: 1);
 
-        // nonce に revision が効いていることの確認（revision 0 ではチャンク 1 は復号失敗）
+        // AAD に revision が含まれることの確認（revision 0 ではチャンク 1 は復号失敗）
         Assert.ThrowsAny<System.Security.Cryptography.CryptographicException>(
             () => E2eeCrypto.DecryptChunk(enc1, fileKey, 1, fileSalt, revision: 0));
 
@@ -203,7 +203,7 @@ public class E2eeTransferServiceTests
         {
             FileId = fileId,
             EncryptedName = "enc",
-            EncryptedLength = plain0.Length + plain1.Length + E2eeCrypto.SaltSize + E2eeCrypto.GcmTagSize * 2,
+            EncryptedLength = plain0.Length + plain1.Length + E2eeCrypto.SaltSize + E2eeCrypto.ChunkOverhead * 2,
             ChunkCount = 2,
         };
 

@@ -7,7 +7,7 @@ namespace CistaNAS.Tests;
 /// E2EE チャンク暗号化の fileSalt 一貫性テスト。
 /// Critical-1（Dokan ReadFile の chunk>0 復号不能）の修正を検証:
 /// fileSalt 引数版 DecryptChunk は chunk>0 でも共通 fileSalt で復元できること、
-/// 旧 out 版は chunk>0 で fileSalt=[] を使うため失敗すること（バグの再現）。
+/// チャンク内に nonce を保存するため、out 版でも chunk>0 を復号できることを検証する。
 /// </summary>
 public class E2eeChunkRoundtripTests
 {
@@ -34,9 +34,9 @@ public class E2eeChunkRoundtripTests
         }
     }
 
-    /// <summary>旧 out 版は chunk>0 で fileSalt=[] を使うため nonce 不一致で復号に失敗すること（バグ再現）。</summary>
+    /// <summary>チャンク内保存 nonce により、salt を持たない out 版でも復号できる。</summary>
     [Fact]
-    public void DecryptChunk_OutOverload_ChunkGreaterThanZero_FailsWithEmptySalt()
+    public void DecryptChunk_OutOverload_ChunkGreaterThanZero_Roundtrip()
     {
         byte[] masterKey = RandomNumberGenerator.GetBytes(32);
         byte[] fileSalt = E2eeCrypto.GenerateFileSalt();
@@ -45,8 +45,7 @@ public class E2eeChunkRoundtripTests
         byte[] plain1 = RandomNumberGenerator.GetBytes(200);
         byte[] enc1 = E2eeCrypto.EncryptChunk(plain1, fileKey, 1, fileSalt, isFirstChunk: false);
 
-        // out 版は chunkIndex>0 のとき fileSalt=[] となり nonce が暗号化時と不一致 → タグ検証失敗
-        Assert.ThrowsAny<CryptographicException>(() =>
-            E2eeCrypto.DecryptChunk(enc1, fileKey, 1, out _));
+        byte[] dec = E2eeCrypto.DecryptChunk(enc1, fileKey, 1, out _);
+        Assert.Equal(plain1, dec);
     }
 }

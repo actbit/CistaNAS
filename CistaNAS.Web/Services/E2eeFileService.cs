@@ -24,6 +24,7 @@ public sealed class E2eeFileService
 
     /// <summary>AES-GCM 認証タグのサイズ（バイト）。</summary>
     public const int TagSize = E2eeCrypto.GcmTagSize;
+    public const int NonceSize = E2eeCrypto.ChunkNonceSize;
 
     /// <summary>最大プレーンテキストサイズ（1PB）。整数オーバーフロー防止。</summary>
     public const long MaxPlainSize = 1L << 50; // 1PB = 1,125,899,906,842,624 bytes
@@ -82,7 +83,7 @@ public sealed class E2eeFileService
             ValidateWrappedFileKeyShape(request.WrappedFileKey);
         }
 
-        long minimumEncryptedLength = checked((long)SaltSize + (long)request.ChunkCount * TagSize);
+        long minimumEncryptedLength = checked((long)SaltSize + (long)request.ChunkCount * (NonceSize + TagSize));
         long maximumEncryptedLength = checked(minimumEncryptedLength
             + (long)request.ChunkCount * header.ChunkSize);
         if (request.EncryptedLength < minimumEncryptedLength
@@ -193,7 +194,8 @@ public sealed class E2eeFileService
 
                 // 差分上書き（replace）か新規順次アップロードかで範囲チェックを切替。
                 // replace=true: 既存チャンクの上書き、または末尾追記（可視 + 未確定の effective 数まで）を許可。
-                //   既存チャンク上書きは nonce の revision を +1 して AES-GCM の nonce 再利用を防ぐ。
+                //   既存チャンク上書きは revision を +1 して、旧バージョンの暗号文との
+                //   混同を防ぐ（revision は AAD に bind される）。
                 // replace=false: 従来の順次アップロード強制（新規ファイル作成用）。
                 //
                 // ファイル単位の可視化（staged visibility）: チャンクモードの replace は
@@ -231,8 +233,8 @@ public sealed class E2eeFileService
                 }
 
                 // Content-Length（クライアント設定で信頼できない）による巨大バッファ割り当て DoS を防ぐ。
-                // E2EE チャンクの暗号文 = 平文チャンク + salt(16, 先頭のみ) + tag(16) + 余裕。
-                long maxEncChunkBytes = (long)header.ChunkSize + TagSize
+                // E2EE チャンクの暗号文 = 平文チャンク + nonce(12) + tag(16) + salt(16, 先頭のみ)。
+                long maxEncChunkBytes = (long)header.ChunkSize + NonceSize + TagSize
                     + (chunkIndex == 0 ? SaltSize : 0);
                 if (dataLength < 0 || dataLength > maxEncChunkBytes)
                     throw new FileServiceException($"チャンクデータ長 ({dataLength}) が上限 ({maxEncChunkBytes} バイト) を超えています。");
@@ -272,14 +274,14 @@ public sealed class E2eeFileService
                     }
                 }
 
-                // revision: 「実際にアップロード済みのチャンク」の差分上書きは nonce を一意にする
-                // ため +1。未アップロード（宣言のみ・hash 未記録）のチャンクへの初回書き込みは
+                // revision: 「実際にアップロード済みのチャンク」の差分上書きは AAD の世代を
+                // 進めるため +1。未アップロード（宣言のみ・hash 未記録）のチャンクへの初回書き込みは
                 // revision=0 のまま — クライアントは GetChunkHash の hash が null のとき
                 // revision=0 で暗号化するため、サーバーの記録と一致させる（旧実装は
                 // 「chunkIndex < ChunkCount」で判定していたため、sparse 書き込みで宣言済み
                 // 未アップロード・チャンクに replace=true した場合にサーバーだけ +1 して
                 // 復号不能になる潜在バグがあった）。同一未確定チャンクの再上書きでも
-                // pending 側の revision から連続して増えるため nonce 再利用は起こらない。
+                // pending 側の revision から連続して増える。
                 bool previouslyUploaded = (entry.PendingChunks is not null && entry.PendingChunks.ContainsKey(chunkIndex))
                     || (chunkIndex < entry.ChunkHashes.Count && !string.IsNullOrEmpty(entry.ChunkHashes[chunkIndex]));
                 int newRevision;
@@ -922,10 +924,10 @@ public sealed class E2eeFileService
     /// <summary>平文サイズを計算する（E2EE 暗号化フォーマット対応）。</summary>
     public static long ComputePlainSize(long encryptedLength, int chunkCount)
     {
-        // フォーマット: salt(16) + [chunk0: ciphertext + tag(16) | ... | chunkN-1: ciphertext + tag(16)]
+        // フォーマット: salt(16) + [chunk0: nonce(12) + ciphertext + tag(16) | ...]
         // ciphertext = チャンクサイズ（最後のチャンクは実際のサイズ）
-        // 平文 = encrypted - salt - chunkCount * tag
-        long plain = encryptedLength - (long)SaltSize - (long)chunkCount * (long)TagSize;
+        // 平文 = encrypted - salt - chunkCount * (nonce + tag)
+        long plain = encryptedLength - (long)SaltSize - (long)chunkCount * E2eeCrypto.ChunkOverhead;
         return Math.Max(0, plain);
     }
 

@@ -36,7 +36,7 @@ public sealed class WasmUploadIntegrityTests
         var transfer = new CistaNAS.Wasm.Services.E2eeFileTransferService(new E2eeApiClient(http), crypto);
         var entry = new CistaNAS.Wasm.Models.E2eeFileEntry
         {
-            FileId = "file", EncryptedName = "name", ChunkCount = 1, EncryptedLength = 35 + difference, KeyEpoch = v2 ? 1 : 0,
+            FileId = "file", EncryptedName = "name", ChunkCount = 1, EncryptedLength = E2eeCrypto.ComputeEncryptedLength(3, 1024) + difference, KeyEpoch = v2 ? 1 : 0,
             WrappedFileKey = new CistaNAS.Wasm.Models.WrappedAeadKeyParams
             { Nonce = new byte[12], Ciphertext = new byte[32], Tag = new byte[16] }
         };
@@ -57,7 +57,7 @@ public sealed class WasmUploadIntegrityTests
         using var stop = new CancellationTokenSource();
         var entry = new CistaNAS.Wasm.Models.E2eeFileEntry
         {
-            FileId = "file", EncryptedName = "name", ChunkCount = 1, EncryptedLength = 35, KeyEpoch = 1,
+            FileId = "file", EncryptedName = "name", ChunkCount = 1, EncryptedLength = E2eeCrypto.ComputeEncryptedLength(3, 1024), KeyEpoch = 1,
             WrappedFileKey = new CistaNAS.Wasm.Models.WrappedAeadKeyParams
             { Nonce = new byte[12], Ciphertext = new byte[32], Tag = new byte[16] }
         };
@@ -69,7 +69,7 @@ public sealed class WasmUploadIntegrityTests
     private sealed class DownloadServer : HttpMessageHandler
     {
         protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
-            => Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK) { Content = new ByteArrayContent(new byte[35]) });
+            => Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK) { Content = new ByteArrayContent(new byte[(int)E2eeCrypto.ComputeEncryptedLength(3, 1024)]) });
     }
     [Theory]
     [InlineData(false)]
@@ -168,7 +168,7 @@ public sealed class WasmUploadIntegrityTests
         using var server = new UploadServer { LoseFinalizeResponse = true, ShowCommitted = true };
         using var http = new HttpClient(server) { BaseAddress = new Uri("http://test/") };
         var api = new E2eeApiClient(http);
-        await api.FinalizeNewFileAsync("vol", "file", 35, "lease", 1);
+        await api.FinalizeNewFileAsync("vol", "file", E2eeCrypto.ComputeEncryptedLength(3, 1024), "lease", 1);
         Assert.Equal(1, server.Finalized);
     }
 
@@ -208,7 +208,7 @@ public sealed class WasmUploadIntegrityTests
             }
             if (ShowCommitted && request.Method == HttpMethod.Get && path.EndsWith("/files"))
                 return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
-                { Content = new StringContent("{\"files\":[{\"fileId\":\"file\",\"encryptedName\":\"name\",\"encryptedLength\":35,\"chunkCount\":1}]}", System.Text.Encoding.UTF8, "application/json") });
+                { Content = new StringContent($"{{\"files\":[{{\"fileId\":\"file\",\"encryptedName\":\"name\",\"encryptedLength\":{E2eeCrypto.ComputeEncryptedLength(3, 1024)},\"chunkCount\":1}}]}}", System.Text.Encoding.UTF8, "application/json") });
             if (request.Method == HttpMethod.Delete)
             { if (path.EndsWith("write-lease")) Released++; else Deleted++; }
             return Task.FromResult(new HttpResponseMessage(HttpStatusCode.NoContent));
@@ -230,7 +230,7 @@ public sealed class WasmUploadIntegrityTests
                 "decryptChunk" or "decryptChunkV2" => Convert.ToBase64String(new byte[] { 7, 8, 9 }),
                 "wrapFileKey" => JsonSerializer.SerializeToElement(new
                 { nonce = Convert.ToBase64String(new byte[12]), ciphertext = Convert.ToBase64String(new byte[32]), tag = Convert.ToBase64String(new byte[16]) }),
-                "encryptChunk" or "encryptChunkV2" => Convert.ToBase64String(new byte[Convert.FromBase64String((string)args![0]!).Length + E2eeCrypto.GcmTagSize]),
+                "encryptChunk" or "encryptChunkV2" => Convert.ToBase64String(new byte[Convert.FromBase64String((string)args![0]!).Length + E2eeCrypto.ChunkOverhead]),
                 "clearKey" => default(T),
                 _ => throw new InvalidOperationException(identifier)
             };

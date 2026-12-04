@@ -106,12 +106,12 @@ public class ServerSecurityRound6Tests : IAsyncDisposable
         try
         {
             // chunk 1 個・平文 1000 バイト相当 → 上限内で成功
-            long okEncrypted = E2eeFileService.SaltSize + 1000 + E2eeFileService.TagSize;
+            long okEncrypted = E2eeFileService.SaltSize + 1000 + E2eeCrypto.ChunkOverhead;
             var entry = await e2eeFs.CreateFileAsync(vol, new E2eeCreateFileRequest("ok", okEncrypted, 1), "testuser");
             Assert.False(string.IsNullOrEmpty(entry.FileId));
 
             // 平文 2000 バイト相当（chunk 2 個）→ 上限超過で拒否
-            long overEncrypted = E2eeFileService.SaltSize + 2000 + 2 * E2eeFileService.TagSize;
+            long overEncrypted = E2eeFileService.SaltSize + 2000 + 2 * E2eeCrypto.ChunkOverhead;
             await Assert.ThrowsAsync<FileServiceException>(
                 () => e2eeFs.CreateFileAsync(vol, new E2eeCreateFileRequest("over", overEncrypted, 2), "testuser"));
         }
@@ -131,7 +131,7 @@ public class ServerSecurityRound6Tests : IAsyncDisposable
         try
         {
             // 平文 1000 バイト（chunk 1 個）→ 上限 1500 内で作成
-            long encLen = E2eeFileService.SaltSize + 1000 + E2eeFileService.TagSize;
+            long encLen = E2eeFileService.SaltSize + 1000 + E2eeCrypto.ChunkOverhead;
             var entry = await e2eeFs.CreateFileAsync(vol, new E2eeCreateFileRequest("cap-file", encLen, 1), "testuser");
 
             byte[] fileSalt = E2eeCrypto.GenerateFileSalt();

@@ -119,11 +119,11 @@ public class E2eeCryptoTests
         encrypted[1] = E2eeCrypto.EncryptChunk(plains[1], fileKey, 1, fileSalt, isFirstChunk: false);
         encrypted[2] = E2eeCrypto.EncryptChunk(plains[2], fileKey, 2, fileSalt, isFirstChunk: false);
 
-        // チャンク0は salt プレフィクス付き（16B + plain + tag 16B）
-        Assert.Equal(16 + chunkSize + 16, encrypted[0].Length);
-        // チャンクNは plain + tag 16B
-        Assert.Equal(chunkSize + 16, encrypted[1].Length);
-        Assert.Equal(500 + 16, encrypted[2].Length);
+        // チャンク0は salt + nonce プレフィクス付き
+        Assert.Equal(E2eeCrypto.SaltSize + chunkSize + E2eeCrypto.ChunkOverhead, encrypted[0].Length);
+        // チャンクNは nonce + plain + tag
+        Assert.Equal(chunkSize + E2eeCrypto.ChunkOverhead, encrypted[1].Length);
+        Assert.Equal(500 + E2eeCrypto.ChunkOverhead, encrypted[2].Length);
 
         // チャンク0からfileSaltを取得
         byte[] dec0 = E2eeCrypto.DecryptChunk(encrypted[0], fileKey, 0, out var salt0);

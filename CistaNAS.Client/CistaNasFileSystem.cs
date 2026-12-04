@@ -1266,7 +1266,7 @@ public sealed class CistaNasFileSystem : IDokanOperations, IDisposable
                 if (cache is null) return (DokanResult.FileNotFound, 0);
 
                 // チャンク 0 から salt を抽出して fileKey を確定。
-                // salt は全チャンクの nonce 導出（DeriveChunkNonce）で共通して使うため保持する。
+                // salt はファイル鍵の導出に使うため保持する。
                 // v2 ファイル（KeyEpoch ≥ 1）は WrappedFileKey を GroupKey でアンラップした DEK を使う。
                 cache.TryGetFileKey(out var fileKey, out var fileSalt);
                 byte[]? fileKeyToUse = fileKey;
@@ -1626,7 +1626,7 @@ public sealed class CistaNasFileSystem : IDokanOperations, IDisposable
                 // v2 は entry.KeyEpoch の GroupKey（他 epoch にフォールバック）、v1 は masterKey で復号
                 string plainName = TryDecryptNameForEntry(entry) ?? $"<{entry.FileId[..8]}...>";
 
-                long plainLength = Math.Max(0, entry.EncryptedLength - E2eeCrypto.SaltSize - (long)entry.ChunkCount * E2eeCrypto.GcmTagSize);
+                long plainLength = Math.Max(0, entry.EncryptedLength - E2eeCrypto.SaltSize - (long)entry.ChunkCount * E2eeCrypto.ChunkOverhead);
 
                 var fi = new FileInformation
                 {
@@ -2227,11 +2227,11 @@ public sealed class CistaNasFileSystem : IDokanOperations, IDisposable
                 int chunkLen = (int)Math.Min(_chunkSize, newPlainLength - (long)ci * _chunkSize);
                 byte[] toEncrypt = chunk.Length == chunkLen ? chunk : ResizeChunk(chunk, chunkLen);
 
-                // 現在 revision を取得し +1 で暗号化（AES-GCM の nonce 再利用回避）。
+                // 現在 revision を取得し +1 で暗号化（暗号文世代を AAD に bind）。
                 // 存在判定はサーバーの応答（404 → hash null）で行う。handle-open 時点の
                 // ExistingChunkCount で判定すると、同一ハンドル内で作成・アップロードした
                 // 追記チャンクの 2 回目以降の置換が rev 0 で暗号化され、サーバー記録の
-                // revision と食い違って復号不能になる（同一 nonce で 2 平文 = ノンス再利用にもなる）。
+                // revision と食い違って復号不能になる。
                 var (currentHash, currentRev) = _api.GetChunkHashAsync(_volumeName, fileId, ci).GetAwaiter().GetResult();
                 int nextRevision = currentHash is null ? 0 : currentRev + 1;
 
@@ -2467,7 +2467,7 @@ public sealed class CistaNasFileSystem : IDokanOperations, IDisposable
 
             // 名前が復号できない（他ユーザーの鍵の v1 ファイル等）場合はプレースホルダ表示
             string plainName = TryDecryptNameForEntry(entry) ?? $"<{fileId[..Math.Min(8, fileId.Length)]}...>";
-            long plainLength = Math.Max(0, entry.EncryptedLength - E2eeCrypto.SaltSize - (long)entry.ChunkCount * E2eeCrypto.GcmTagSize);
+            long plainLength = Math.Max(0, entry.EncryptedLength - E2eeCrypto.SaltSize - (long)entry.ChunkCount * E2eeCrypto.ChunkOverhead);
             var cache = new FileCache
             {
                 PlainName = plainName,
