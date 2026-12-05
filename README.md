@@ -17,6 +17,7 @@ Volume-level encryption (server-side AES-XTS / E2EE AES-256-GCM), multi-user key
 - **Clients** — Browser (Blazor + Web Crypto API), Windows (Dokan.NET virtual filesystem), Android, WebDAV (rclone / RCX)
 - **Built-in viewers** — Windows previews mounted images and text in RAM. Android displays images, text, video, audio and PDF (Android 8+ for PDF), reading encrypted chunks or HTTP ranges on demand without decrypted file caches or external app sharing
 - **Journaling** — Crash recovery for write operations
+- **CistaNAS v3 crypto format** — New-volume-only password-based E2EE plus independent server-side encryption, disabled by default until security review is complete
 - **WebDAV** — Direct access from external clients
 - **REST API** — `/api/v1` provides volume, file, auth, E2EE, and streaming endpoints
 - **Setup wizard** — Creates the admin user on first launch
@@ -245,6 +246,11 @@ Configure under the `CistaNas` section of `appsettings.json`.
 | `Database:SyncFailureAlertThreshold` | Consecutive cloud-SQLite failures before a warning log (default 3) |
 | `Database:SyncAlertWebhookUrl` | Optional HTTP(S) endpoint for cloud-SQLite failure/recovery notifications |
 | `Database:SyncAlertWebhookTimeoutSeconds` | Webhook request timeout (default 10 seconds) |
+| `V3:Enabled` | Enable the v3 crypto API (default `false`; new volumes only) |
+| `V3:InstanceId` | Stable instance identifier included in v3 key derivation and authenticated context |
+| `V3:CamelliaCcmValidated` | Explicit review gate for the v3 server-side Camellia-256-CCM layer (default `false`) |
+| `V3:HybridKemValidated` | Explicit review gate for the v3 shared-mode hybrid KEM (default `false`) |
+| `V3:UnlockSessionMinutes` | Lifetime of a v3 server-key unlock session (default 60 minutes) |
 
 ## How Encryption Works
 
@@ -394,6 +400,47 @@ The server stores only: public keys, wrapped GroupKeys / wrapped per-file DEKs, 
 (ciphertext) data. It never holds plaintext GroupKeys, DEKs, private keys, filenames, or
 content. E2EE volumes stay mounted with `masterKey: null` server-side.
 
+### CistaNAS v3 (crypto format v3)
+
+CistaNAS v3 is a separate, new-volume-only format. It is not a compatibility layer for
+older volumes: migration, legacy crypto compatibility, and automatic fallback are not
+implemented. The v3 API is disabled by default and must remain disabled until the external
+security review and platform interoperability testing are complete.
+
+v3 uses a password only to unlock independently separated purposes. The client does not
+persist a client secret, and authentication is separate from encryption unlock:
+
+```
+Password
+  └ Argon2id v1.3 → HKDF-SHA512
+      ├ AuthenticationKey       → login credential verifier
+      ├ ClientUnlockKey         → E2EE VolumeKey → per-file ClientFileDEK
+      │                            └ ChaCha20-Poly1305 (inner layer)
+      └ ServerUnlockKey         → server-only ServerUserSecret → ServerVolumeKey
+                                   └ ServerFileDEK → Camellia-256-CCM (outer layer)
+```
+
+- E2EE and server-side volume keys are independent CSPRNG-generated 256-bit keys
+- File keys are independent per-file keys; every layer uses random 96-bit nonces and 128-bit tags
+- Chunk and key-wrap AAD binds the instance, volume, user/file, chunk, revision, key epoch,
+  generation, cipher suite, payload length, and encryption layer
+- Server-side decryption removes only the outer layer; the client removes only the inner layer
+- Shared v3 mode uses the gated `sntrup761 + FrodoKEM-1344-SHAKE` candidate and has no automatic
+  single-KEM downgrade
+
+#### v3 data-loss prevention
+
+v3 never publishes a partially written chunk. Each upload is written to a new immutable
+`{FileId}/v3/{GUID}` object, read back, and checked against its SHA-256 hash. Only after that
+verification does the server atomically replace the file manifest. If the upload or manifest
+commit fails, the previous manifest and its chunk remain current; an uncommitted object is
+not readable through the file. Missing, truncated, or hash-mismatched chunks fail closed
+instead of being returned as zero-filled or partial plaintext.
+
+This protects against interrupted writes and metadata/data ordering failures. It does not
+replace storage redundancy, snapshots, backups, or restore testing for disk failure,
+provider-wide outage, accidental deletion, or other physical data loss.
+
 ## Media Streaming
 
 Supports preview of video, audio, and images in the browser.
@@ -470,6 +517,14 @@ data. New files must use the volume's current epoch. Existing v1 files remain
 readable and editable, but converting them to v2 requires re-encrypting their
 contents; `rewrap-file-keys` accepts existing v2 files only.
 
+### v3 API (new-format only)
+
+The v3 endpoints are under `/api/v1/v3` and require the v3 feature gate. The main operations
+are password-derived login, crypto initialization/password change, volume unlock/lock, file
+creation, chunk upload/download, Identity Key registration, shared-member changes, and key
+rotation. v3 data must not be sent to the legacy `/api/v1/e2ee` endpoints, and legacy data
+must not be opened through v3.
+
 ## WebDAV Access
 
 WebDAV clients access `https://<host>/dav/<volume-name>/`.
@@ -492,6 +547,8 @@ encryption tools such as rclone crypt can be used with regular server-side encry
 - **Error messages** — No credential information leakage (details only in security logs)
 - **Kestrel** — Request body limit 10 GiB, header timeout 30s
 - **Key zeroing** — In-memory keys (master key, KEK) are wiped with `CryptographicOperations.ZeroMemory`
+- **v3 fail-closed storage commits** — Immutable chunk objects, atomic manifests, read-back SHA-256 verification, and no zero-filled recovery for missing data
+- **v3 feature gates** — v3, Camellia-CCM, and hybrid KEM remain disabled until explicit validation
 
 ## Docker
 
@@ -689,7 +746,10 @@ each checkout because the Web build publishes WASM into a shared output director
 dotnet test
 ```
 
-Includes encryption round-trip, E2EE chunk encrypt/decrypt, file operations, auth, WebDAV, volume lifecycle, path sanitization, streaming tokens, etc.
+Includes encryption round-trip, E2EE chunk encrypt/decrypt, v3 key derivation and key separation,
+v3 double encryption, random nonce/tag/AAD tampering, missing/truncated chunk rejection,
+atomic chunk-write preservation, file operations, auth, WebDAV, volume lifecycle, path
+sanitization, streaming tokens, etc.
 
 ## License
 
