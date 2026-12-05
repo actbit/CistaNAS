@@ -20,13 +20,13 @@ public sealed class InMemoryChunkStore : IChunkStore
     public Task<byte[]?> ReadChunkAsync(string volumeName, string objectId, int chunkIndex, CancellationToken ct = default)
     {
         _chunks.TryGetValue((volumeName, objectId, chunkIndex), out var data);
-        return Task.FromResult(data);
+        return Task.FromResult<byte[]?>(data?.ToArray());
     }
 
     public byte[]? ReadChunk(string volumeName, string objectId, int chunkIndex)
     {
         _chunks.TryGetValue((volumeName, objectId, chunkIndex), out var data);
-        return data;
+        return data?.ToArray();
     }
 
     public Task<IReadOnlyList<int>> ListChunksAsync(string volumeName, string objectId, CancellationToken ct = default)
