@@ -364,6 +364,9 @@ public static class ApiEndpoints
         // ---- E2EE ----
         api.MapE2eeApi();
 
+        // ---- CistaNAS v3 (旧形式とは別の暗号プロトコル) ----
+        api.MapV3Api();
+
         // ---- メディアストリーミング ----
         // ストリーミングトークン発行（認証必須 + ボリュームアクセス権チェック）
         api.MapPost("/stream/token", async (StreamTokenRequest req, HttpContext ctx, StreamingTokenService sts, VolumeService vs) =>

@@ -27,6 +27,9 @@ public sealed class AccountService(
     public async Task<ApplicationUser?> FindAsync(string username)
         => await userManager.FindByNameAsync(username);
 
+    public async Task<ApplicationUser?> FindByIdAsync(string userId)
+        => await userManager.FindByIdAsync(userId);
+
     public async Task<IReadOnlyList<ApplicationUser>> ListAsync()
         => await userManager.Users.ToListAsync();
 

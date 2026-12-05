@@ -102,6 +102,31 @@ public static class ChaCha20Poly1305
         return result;
     }
 
+    /// <summary>
+    /// RFC 8439 のタグ形式だけを受け付ける厳格な復号。
+    /// 既存データ互換の簡略タグフォールバックを持つ Decrypt とは分離する。
+    /// v3 の暗号形式はこの API を使用する。
+    /// </summary>
+    public static byte[] DecryptStrict(byte[] ciphertext, byte[] tag, byte[] nonce, byte[] key, ReadOnlySpan<byte> aad)
+    {
+        ValidateArgs(key, nonce, ciphertext, tag);
+
+        if (UseBcl)
+        {
+            using var aead = new BclAead(key);
+            byte[] plaintext = new byte[ciphertext.Length];
+            aead.Decrypt(nonce, ciphertext, tag, plaintext, aad);
+            return plaintext;
+        }
+
+        if (!Poly1305VerifyTag(key, nonce, BuildMacData(aad, ciphertext), tag))
+            throw new CryptographicException("ChaCha20-Poly1305 タグ検証失敗。");
+
+        byte[] result = new byte[ciphertext.Length];
+        ChaCha20Decrypt(key, nonce, 1, ciphertext, result);
+        return result;
+    }
+
     /// <summary>マネージ実装による AEAD 暗号化 (RFC 8439 タグ形式)。</summary>
     internal static (byte[] Nonce, byte[] Ciphertext, byte[] Tag) EncryptManaged(
         byte[] plaintext, byte[] key, byte[] nonce, ReadOnlySpan<byte> aad = default)

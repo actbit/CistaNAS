@@ -20,6 +20,9 @@ public sealed class CistaNasOptions
     public VolumeOptions Volume { get; set; } = new();
     public SharingOptions Sharing { get; set; } = new();
 
+    /// <summary>CistaNAS v3 暗号形式の設定。既存ボリュームの形式は変更しない。</summary>
+    public V3Options V3 { get; set; } = new();
+
     public NetworkOptions Network { get; set; } = new();
 
     /// <summary>CORS で許可するオリジンリスト。空なら CORS ポリシーは適用されない（same-origin のみ）。</summary>
@@ -237,6 +240,30 @@ public sealed class SharingOptions
     /// false でも revoke 等のセキュリティ操作は常に許可され、private E2EE は影響を受けない。
     /// </summary>
     public bool Enabled { get; set; } = true;
+}
+
+public sealed class V3Options
+{
+    /// <summary>
+    /// v3 API の有効化。Camellia/KEM の検証完了前は false のままにする。
+    /// </summary>
+    public bool Enabled { get; set; }
+
+    /// <summary>v3 の導出コンテキストに固定して含めるインスタンス識別子。</summary>
+    public string InstanceId { get; set; } = "cistanas-instance";
+
+    /// <summary>安全性・性能・相互運用性レビュー済みとして Camellia-CCM を有効化する明示フラグ。</summary>
+    public bool CamelliaCcmValidated { get; set; }
+
+    /// <summary>複合 KEM と combiner のレビュー済みとして Shared モードを有効化する明示フラグ。</summary>
+    public bool HybridKemValidated { get; set; }
+
+    /// <summary>サーバー側解錠セッションの最大保持時間。</summary>
+    [Range(1, 1440)]
+    public int UnlockSessionMinutes { get; set; } = 60;
+
+    /// <summary>ServerUserSecret の Data Protection protector 名。</summary>
+    public string SecretProtectorPurpose { get; set; } = "CistaNAS/v3/server-user-secret";
 }
 
 public sealed class VolumeOptions

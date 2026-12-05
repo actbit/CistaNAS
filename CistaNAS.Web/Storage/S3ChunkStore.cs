@@ -20,7 +20,10 @@ public sealed class S3ChunkStore : IChunkStore
         => $"{volumeName}/chunks/{objectId}/{chunkIndex.ToString("D5", CultureInfo.InvariantCulture)}";
 
     public Task WriteChunkAsync(string volumeName, string objectId, int chunkIndex, Stream data, CancellationToken ct = default)
-        => _storage.WriteAsync(ChunkKey(volumeName, objectId, chunkIndex), data, ct);
+        // チャンクは現行オブジェクトを部分書き込みで上書きしない。
+        // LocalStorage では一時ファイルからの置換、オブジェクトストレージでは単一 PUT を使い、
+        // 書き込み途中のプロセス終了で既存チャンクが切断状態になることを防ぐ。
+        => _storage.WriteAtomicAsync(ChunkKey(volumeName, objectId, chunkIndex), data, ct);
 
     public Task<byte[]?> ReadChunkAsync(string volumeName, string objectId, int chunkIndex, CancellationToken ct = default)
         => _storage.ReadAsync(ChunkKey(volumeName, objectId, chunkIndex), ct);
