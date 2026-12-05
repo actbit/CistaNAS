@@ -17,7 +17,7 @@
 - **クライアント対応** — ブラウザ (Blazor + Web Crypto API)、Windows (Dokan.NET 仮想ファイルシステム)、Android、WebDAV (rclone / RCX)
 - **組み込みViewer** — Windowsはマウント済みボリュームの画像・テキストをRAMで表示。Androidは画像・テキスト・動画・音声・PDF（PDFはAndroid 8以降）に対応し、暗号化チャンクまたはHTTP Rangeを必要な範囲だけ読み込む。復号ファイルのキャッシュや外部アプリへの共有は行わない
 - **ジャーナリング** — 書き込み操作のクラッシュリカバリ
-- **CistaNAS v3 暗号形式** — 新規ボリューム専用のパスワードベースE2EE＋独立サーバー暗号化。基底設定で有効、既存 v1/v2 ボリュームは変更しない
+- **CistaNAS v3 暗号形式** — 新しく作るボリュームでは v3 を標準使用。既存の v1/v2 ボリュームは従来の形式を維持
 - **WebDAV** — 外部クライアントから直接アクセス可能
 - **REST API** — `/api/v1` にボリューム・ファイル・認証・E2EE・ストリーミングエンドポイントを提供
 - **セットアップウィザード** — 初回起動時に管理者ユーザーを作成
@@ -231,7 +231,7 @@ dotnet run --project CistaNAS.Client -- https://localhost:5001 admin mypassword 
 | `Auth:Argon2TimeCost` | ログインハッシュの Argon2id パス数（デフォルト 4） |
 | `Auth:Argon2Parallelism` | ログインハッシュの Argon2id 並列度（デフォルト 4） |
 | `Auth:Pbkdf2Iterations` | （レガシー）旧パスワードハッシュの PBKDF2 反復回数。新規ハッシュは Argon2id |
-| `V3:Enabled` | v3 API と基底の v3 暗号形式を有効化（デフォルト `true`）。既存 v1/v2 ボリュームは変更しない |
+| `V3:Enabled` | 新規ボリュームで v3 を使用し、v3 API を有効化（デフォルト `true`）。既存 v1/v2 は従来形式を維持 |
 | `V3:InstanceId` | v3 の鍵導出・関連データに結合するインスタンス識別子 |
 | `V3:CamelliaCcmValidated` | v3 のサーバー側 Camellia-CCM を有効化（デフォルト `true`） |
 | `V3:HybridKemValidated` | v3 Shared の複合 KEM を有効化（デフォルト `true`） |
@@ -254,11 +254,6 @@ dotnet run --project CistaNAS.Client -- https://localhost:5001 admin mypassword 
 | `Database:SyncFailureAlertThreshold` | クラウドSQLite同期の連続失敗を警告する回数（デフォルト3回） |
 | `Database:SyncAlertWebhookUrl` | クラウドSQLiteの失敗・復旧を通知するHTTP(S)エンドポイント（任意） |
 | `Database:SyncAlertWebhookTimeoutSeconds` | 通知Webhookのタイムアウト（秒、デフォルト10秒） |
-| `V3:Enabled` | v3暗号APIを有効化（デフォルト`false`、新規ボリューム専用） |
-| `V3:InstanceId` | v3鍵導出と認証コンテキストに含める安定したインスタンス識別子 |
-| `V3:CamelliaCcmValidated` | v3サーバー側Camellia-256-CCMの明示的なレビューゲート（デフォルト`false`） |
-| `V3:HybridKemValidated` | v3共有モード複合KEMの明示的なレビューゲート（デフォルト`false`） |
-| `V3:UnlockSessionMinutes` | v3サーバー鍵解錠セッションの有効時間（デフォルト60分） |
 
 ## 暗号化の仕組み
 
@@ -346,10 +341,11 @@ epochやAADの変更だけでは、このアクセスを防げません。過去
 
 ### CistaNAS v3（暗号形式 v3）
 
-CistaNAS v3は、旧形式とは別の新規ボリューム専用暗号形式です。旧形式のマイグレーション、
-旧暗号形式との互換処理、自動フォールバックは実装しません。v3 APIと2つの暗号方式は
-新規暗号形式の基底設定としてデフォルトで有効です。v3を無効にする必要がある環境では、
-`V3:Enabled`、`V3:CamelliaCcmValidated`、`V3:HybridKemValidated` を `false` にしてください。
+CistaNAS v3は、新しく作るボリューム用の独立した暗号形式です。**デフォルトでは新規
+ボリュームに v3 を使用し、既存の v1/v2 ボリュームは従来形式のまま扱います。**
+旧形式のマイグレーションや形式間の自動フォールバックは行いません。新規ボリュームで
+v3を無効にする場合は、作成前に `V3:Enabled`、`V3:CamelliaCcmValidated`、
+`V3:HybridKemValidated` を `false` にしてください。
 
 v3はパスワードだけを起点に、用途別に分離した鍵を導出します。クライアント固有のSecretを
 永続保存せず、ログイン認証と暗号解錠を分離します。
@@ -488,7 +484,7 @@ v3データを旧`/api/v1/e2ee`へ送信してはならず、旧データをv3�
 - **Kestrel** — リクエストボディ上限 10 GiB、ヘッダタイムアウト 30 秒
 - **鍵消去** — メモリ内の鍵（マスターキー・KEK）を `CryptographicOperations.ZeroMemory` で消去
 - **v3のfail-closed保存コミット** — 不変チャンク、原子的マニフェスト、保存後SHA-256検証、欠損時のゼロ埋め禁止
-- **v3機能ゲート** — v3、Camellia-CCM、複合KEMはデフォルトで有効。必要な環境では明示的に無効化でき、自動フォールバックは行わない
+- **v3機能ゲート** — v3、Camellia-CCM、複合KEMは新規ボリュームでデフォルト有効。必要な環境では明示的に無効化でき、自動フォールバックは行わない
 
 ## Docker
 

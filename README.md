@@ -17,7 +17,7 @@ Volume-level encryption (server-side AES-XTS / E2EE AES-256-GCM), multi-user key
 - **Clients** — Browser (Blazor + Web Crypto API), Windows (Dokan.NET virtual filesystem), Android, WebDAV (rclone / RCX)
 - **Built-in viewers** — Windows previews mounted images and text in RAM. Android displays images, text, video, audio and PDF (Android 8+ for PDF), reading encrypted chunks or HTTP ranges on demand without decrypted file caches or external app sharing
 - **Journaling** — Crash recovery for write operations
-- **CistaNAS v3 crypto format** — New-volume-only password-based E2EE plus independent server-side encryption, enabled by default as the base format; existing v1/v2 volumes remain unchanged
+- **CistaNAS v3 crypto format** — New volumes use v3 by default for password-based E2EE and independent server-side encryption; existing v1/v2 volumes keep their current format
 - **WebDAV** — Direct access from external clients
 - **REST API** — `/api/v1` provides volume, file, auth, E2EE, and streaming endpoints
 - **Setup wizard** — Creates the admin user on first launch
@@ -236,10 +236,10 @@ Configure under the `CistaNas` section of `appsettings.json`.
 | `Auth:Argon2TimeCost` | Login hash Argon2id passes (default 4) |
 | `Auth:Argon2Parallelism` | Login hash Argon2id parallelism (default 4) |
 | `Auth:Pbkdf2Iterations` | (Legacy) PBKDF2 iterations for old password hashes; new hashes use Argon2id |
-| `V3:Enabled` | Enable the v3 API and base v3 crypto format (default `true`); existing v1/v2 volumes are unchanged |
+| `V3:Enabled` | Use v3 for new volumes and enable the v3 API (default `true`); existing v1/v2 volumes keep their current format |
 | `V3:InstanceId` | Instance identifier bound into v3 key derivation and associated data |
-| `V3:CamelliaCcmValidated` | Enable the v3 server-side Camellia-CCM suite (default `true`) |
-| `V3:HybridKemValidated` | Enable v3 Shared mode with the hybrid KEM (default `true`) |
+| `V3:CamelliaCcmValidated` | Enable server-side Camellia-CCM for v3 (default `true`) |
+| `V3:HybridKemValidated` | Enable the hybrid KEM for v3 Shared mode (default `true`) |
 | `V3:UnlockSessionMinutes` | Maximum lifetime of a v3 server unlock session (default 60 minutes) |
 | `Volume:SectorSize` | AES-XTS sector size (multiple of 16) |
 | `Volume:KdfAlgorithm` | KEK derivation algorithm: `argon2id` (Argon2id+PBKDF2 composite, default) or `argon2id-raw` (Argon2id only, RFC 9106 standard composition) |
@@ -259,11 +259,6 @@ Configure under the `CistaNas` section of `appsettings.json`.
 | `Database:SyncFailureAlertThreshold` | Consecutive cloud-SQLite failures before a warning log (default 3) |
 | `Database:SyncAlertWebhookUrl` | Optional HTTP(S) endpoint for cloud-SQLite failure/recovery notifications |
 | `Database:SyncAlertWebhookTimeoutSeconds` | Webhook request timeout (default 10 seconds) |
-| `V3:Enabled` | Enable the v3 crypto API and base v3 crypto format (default `true`; existing v1/v2 volumes are unchanged) |
-| `V3:InstanceId` | Stable instance identifier included in v3 key derivation and authenticated context |
-| `V3:CamelliaCcmValidated` | Enable the v3 server-side Camellia-256-CCM layer (default `true`) |
-| `V3:HybridKemValidated` | Enable the v3 shared-mode hybrid KEM (default `true`) |
-| `V3:UnlockSessionMinutes` | Lifetime of a v3 server-key unlock session (default 60 minutes) |
 
 ## How Encryption Works
 
@@ -415,11 +410,11 @@ content. E2EE volumes stay mounted with `masterKey: null` server-side.
 
 ### CistaNAS v3 (crypto format v3)
 
-CistaNAS v3 is a separate, new-volume-only format. It is not a compatibility layer for
-older volumes: migration, legacy crypto compatibility, and automatic fallback are not
-implemented. The v3 API and its two crypto suites are enabled by default as the base
-configuration; set `V3:Enabled`, `V3:CamelliaCcmValidated`, and `V3:HybridKemValidated`
-to `false` when an environment must keep v3 disabled.
+CistaNAS v3 is a separate format for newly created volumes. **By default, new volumes use
+v3; existing v1/v2 volumes keep their current format.** CistaNAS does not migrate old
+volumes or automatically switch between formats. To keep v3 disabled for new volumes,
+set `V3:Enabled`, `V3:CamelliaCcmValidated`, and `V3:HybridKemValidated` to `false`
+before creating them.
 
 v3 uses a password only to unlock independently separated purposes. The client does not
 persist a client secret, and authentication is separate from encryption unlock:
@@ -562,7 +557,7 @@ encryption tools such as rclone crypt can be used with regular server-side encry
 - **Kestrel** — Request body limit 10 GiB, header timeout 30s
 - **Key zeroing** — In-memory keys (master key, KEK) are wiped with `CryptographicOperations.ZeroMemory`
 - **v3 fail-closed storage commits** — Immutable chunk objects, atomic manifests, read-back SHA-256 verification, and no zero-filled recovery for missing data
-- **v3 feature gates** — v3, Camellia-CCM, and hybrid KEM are enabled by default and can be explicitly disabled without fallback
+- **v3 feature gates** — v3, Camellia-CCM, and hybrid KEM are enabled by default for new volumes and can be explicitly disabled; there is no automatic fallback
 
 ## Docker
 
