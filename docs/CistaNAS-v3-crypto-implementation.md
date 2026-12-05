@@ -22,7 +22,7 @@
 - 鍵: 32 bytes、Nonce: 12 bytes、タグ: 16 bytes
 - 標準チャンク: 1 MiB
 
-Camellia-CCM と複合 KEM は、`V3Options` の検証フラグが両方有効になるまで使用しない。未検証方式への自動フォールバックはない。既定では v3 自体が無効である。
+Camellia-CCM と複合 KEM は、`V3Options` の設定で明示的に無効化できます。無効な方式への自動フォールバックはありません。基底設定では v3 API と両方式が有効で、v3 が新規暗号形式の標準です。既存の v1/v2 形式は変更しません。
 
 ## 実装位置
 
@@ -91,4 +91,4 @@ Shared モードの追加は複合 KEM ラップを必須とし、通常のパ�
 
 また、悪意のあるサーバー、完全なクライアント侵害、パスワードの特定、既に取得された平文・旧暗号文・DEK、解錠中にサーバーが保存した ServerUnlockKey は、この構成だけでは回収・防御できない。Web クライアントは配信元が侵害された場合に秘密情報を窃取され得る。
 
-`CistaNasOptions:V3:Enabled`、`CamelliaCcmValidated`、`HybridKemValidated` は、レビュー完了後に明示的に有効化する。
+`CistaNasOptions:V3:Enabled`、`CamelliaCcmValidated`、`HybridKemValidated` は基底設定で有効です。運用環境で無効化する場合は、3項目を明示的に `false` にしてください。既存の v1/v2 ボリュームは引き続きその形式で扱われます。

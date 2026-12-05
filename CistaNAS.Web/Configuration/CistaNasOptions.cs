@@ -245,18 +245,19 @@ public sealed class SharingOptions
 public sealed class V3Options
 {
     /// <summary>
-    /// v3 API の有効化。Camellia/KEM の検証完了前は false のままにする。
+    /// v3 API の有効化。既定では v3 を基底の新規暗号形式として使用する。
+    /// 既存の v1/v2 ボリュームの形式は変更しない。
     /// </summary>
-    public bool Enabled { get; set; }
+    public bool Enabled { get; set; } = true;
 
     /// <summary>v3 の導出コンテキストに固定して含めるインスタンス識別子。</summary>
     public string InstanceId { get; set; } = "cistanas-instance";
 
-    /// <summary>安全性・性能・相互運用性レビュー済みとして Camellia-CCM を有効化する明示フラグ。</summary>
-    public bool CamelliaCcmValidated { get; set; }
+    /// <summary>v3 の基底サーバー暗号方式として Camellia-CCM を有効化する。</summary>
+    public bool CamelliaCcmValidated { get; set; } = true;
 
-    /// <summary>複合 KEM と combiner のレビュー済みとして Shared モードを有効化する明示フラグ。</summary>
-    public bool HybridKemValidated { get; set; }
+    /// <summary>v3 Shared の基底鍵配送方式として複合 KEM を有効化する。</summary>
+    public bool HybridKemValidated { get; set; } = true;
 
     /// <summary>サーバー側解錠セッションの最大保持時間。</summary>
     [Range(1, 1440)]
