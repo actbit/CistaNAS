@@ -124,7 +124,8 @@ public sealed class CistaNasApiClient
     /// <summary>E2EE ファイルを作成する（crypto format v2: KeyEpoch ≥ 1 の場合はラップ済み DEK が必須）。</summary>
     public async Task<(string FileId, string WriteLeaseToken)> CreateFileAsync(
         string volumeName, string encryptedName, long encryptedLength, int chunkCount,
-        int keyEpoch, WrappedAeadKey? wrappedFileKey, string? fileId = null)
+        int keyEpoch, WrappedAeadKey? wrappedFileKey, string? fileId = null,
+        string? parentDirectoryId = null)
     {
         var req = new
         {
@@ -136,7 +137,8 @@ public sealed class CistaNasApiClient
                 ? null
                 : new { algorithm = wrappedFileKey.Algorithm, nonce = wrappedFileKey.Nonce, ciphertext = wrappedFileKey.Ciphertext, tag = wrappedFileKey.Tag },
             fileId,
-            stagedUpload = true
+            stagedUpload = true,
+            parentDirectoryId
         };
         var res = await _http.PostAsJsonAsync($"/api/v1/e2ee/{volumeName}/create-file", req, JsonOpts);
         res.EnsureSuccessStatusCode();
@@ -281,6 +283,8 @@ public sealed class CistaNasApiClient
             {
                 FileId = f.GetProperty("fileId").GetString()!,
                 EncryptedName = f.GetProperty("encryptedName").GetString()!,
+                ParentDirectoryId = f.TryGetProperty("parentDirectoryId", out var parent)
+                    && parent.ValueKind == JsonValueKind.String ? parent.GetString() : null,
                 EncryptedLength = f.GetProperty("encryptedLength").GetInt64(),
                 ChunkCount = f.GetProperty("chunkCount").GetInt32(),
                 KeyEpoch = f.TryGetProperty("keyEpoch", out var ke) && ke.ValueKind == JsonValueKind.Number ? ke.GetInt32() : 0,
@@ -337,6 +341,7 @@ public class E2eeFileEntry
 {
     public required string FileId { get; set; }
     public required string EncryptedName { get; set; }
+    public string? ParentDirectoryId { get; set; }
     public long EncryptedLength { get; set; }
     public int ChunkCount { get; set; }
     /// <summary>crypto format v2: このファイルの鍵 epoch。0 = v1 形式（masterKey 派生 fileKey）。</summary>
@@ -346,6 +351,37 @@ public class E2eeFileEntry
     public DateTimeOffset CreatedAt { get; set; }
     public DateTimeOffset ModifiedAt { get; set; }
 }
+
+/// <summary>暗号化されたE2EEフォルダのカタログエントリ。</summary>
+public class E2eeDirectoryEntry
+{
+    public required string DirectoryId { get; set; }
+    public required string EncryptedName { get; set; }
+    public string? ParentDirectoryId { get; set; }
+    public DateTimeOffset CreatedAt { get; set; }
+    public DateTimeOffset ModifiedAt { get; set; }
+}
+
+/// <summary>ファイルとフォルダを含む暗号化カタログの応答。</summary>
+public class E2eeListEntriesResponse
+{
+    public List<E2eeFileEntry> Files { get; set; } = [];
+    public List<E2eeDirectoryEntry> Directories { get; set; } = [];
+    public long Revision { get; set; }
+}
+
+public sealed record E2eeCreateDirectoryRequest(
+    string EncryptedName,
+    string? DirectoryId = null,
+    string? ParentDirectoryId = null,
+    long ExpectedRevision = 0);
+
+public sealed record E2eeMoveEntryRequest(
+    string EntryType,
+    string EntryId,
+    string EncryptedName,
+    string? ParentDirectoryId = null,
+    long ExpectedRevision = 0);
 
 /// <summary>crypto format v2: AEAD ラップされた鍵（algorithm / nonce / ciphertext / tag、base64）。</summary>
 public class WrappedAeadKey

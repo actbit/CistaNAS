@@ -47,6 +47,14 @@ public static class E2eeEndpoints
             .RequireAuthorization(CistaAuthorities.VolumeAccess);
         e2ee.MapGet("/{volumeName}/files", ListFiles)
             .RequireAuthorization(CistaAuthorities.VolumeAccess);
+        e2ee.MapGet("/{volumeName}/entries", ListEntries)
+            .RequireAuthorization(CistaAuthorities.VolumeAccess);
+        e2ee.MapPost("/{volumeName}/directories", CreateDirectory)
+            .RequireAuthorization(CistaAuthorities.VolumeAccess);
+        e2ee.MapDelete("/{volumeName}/directories/{directoryId}", DeleteDirectory)
+            .RequireAuthorization(CistaAuthorities.VolumeAccess);
+        e2ee.MapPost("/{volumeName}/move", MoveEntry)
+            .RequireAuthorization(CistaAuthorities.VolumeAccess);
         e2ee.MapGet("/{volumeName}/integrity", VerifyIntegrity)
             .RequireAuthorization(CistaAuthorities.VolumeOwner);
         e2ee.MapPost("/{volumeName}/repair/{fileId}", RepairFile)
@@ -432,6 +440,76 @@ public static class E2eeEndpoints
         try
         {
             return Results.Ok(await e2eeFs.ListFilesAsync(volumeName, ctx.RequestAborted));
+        }
+        catch (FileServiceException ex)
+        {
+            return Results.BadRequest(new { error = ex.Message });
+        }
+    }
+
+    private static async Task<IResult> ListEntries(string volumeName, HttpContext ctx, E2eeFileService e2eeFs)
+    {
+        try
+        {
+            return Results.Ok(await e2eeFs.ListEntriesAsync(volumeName, ctx.RequestAborted));
+        }
+        catch (FileServiceException ex)
+        {
+            return Results.BadRequest(new { error = ex.Message });
+        }
+    }
+
+    private static async Task<IResult> CreateDirectory(
+        string volumeName, E2eeCreateDirectoryRequest req, HttpContext ctx,
+        E2eeFileService e2eeFs)
+    {
+        string username = ctx.User.Identity?.Name ?? "";
+        if (string.IsNullOrEmpty(username)) return Results.Unauthorized();
+        try
+        {
+            var entry = await e2eeFs.CreateDirectoryAsync(volumeName, req, username, ctx.RequestAborted);
+            return Results.Created($"/api/v1/e2ee/{Uri.EscapeDataString(volumeName)}/entries", entry);
+        }
+        catch (E2eeCatalogConflictException ex)
+        {
+            return Results.Conflict(new { error = ex.Message });
+        }
+        catch (FileServiceException ex)
+        {
+            return Results.BadRequest(new { error = ex.Message });
+        }
+    }
+
+    private static async Task<IResult> DeleteDirectory(
+        string volumeName, string directoryId, long? expectedRevision,
+        HttpContext ctx, E2eeFileService e2eeFs)
+    {
+        try
+        {
+            await e2eeFs.DeleteDirectoryAsync(volumeName, directoryId, expectedRevision ?? 0, ctx.RequestAborted);
+            return Results.NoContent();
+        }
+        catch (E2eeCatalogConflictException ex)
+        {
+            return Results.Conflict(new { error = ex.Message });
+        }
+        catch (FileServiceException ex)
+        {
+            return Results.BadRequest(new { error = ex.Message });
+        }
+    }
+
+    private static async Task<IResult> MoveEntry(
+        string volumeName, E2eeMoveEntryRequest req, HttpContext ctx, E2eeFileService e2eeFs)
+    {
+        try
+        {
+            await e2eeFs.MoveEntryAsync(volumeName, req, ctx.RequestAborted);
+            return Results.NoContent();
+        }
+        catch (E2eeCatalogConflictException ex)
+        {
+            return Results.Conflict(new { error = ex.Message });
         }
         catch (FileServiceException ex)
         {
