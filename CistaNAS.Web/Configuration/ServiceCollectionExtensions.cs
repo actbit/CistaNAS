@@ -1,6 +1,8 @@
 using CistaNAS.Web.Components.Auth;
 using CistaNAS.Shared.Crypto.V3;
+using CistaNAS.Shared.Crypto.V4;
 using CistaNAS.Web.Crypto.V3;
+using CistaNAS.Web.Crypto.V4;
 using Microsoft.AspNetCore.DataProtection;
 using CistaNAS.Web.Identity;
 using CistaNAS.Web.Services;
@@ -23,12 +25,19 @@ public static class ServiceCollectionExtensions
         services.AddDataProtection()
             .SetApplicationName("CistaNAS");
 
-        services.AddSingleton(new CryptoSuiteRegistry(
+        services.AddSingleton(new CistaNAS.Shared.Crypto.V3.CryptoSuiteRegistry(
             cista.V3.CamelliaCcmValidated,
             cista.V3.HybridKemValidated));
         services.AddSingleton<V3KeyStore>();
         services.AddSingleton<V3ServerUnlockService>();
         services.AddScoped<V3CryptoService>();
+
+        services.AddSingleton(new CistaNAS.Shared.Crypto.V4.CryptoSuiteRegistry(
+            cista.V4.CamelliaCcmValidated,
+            cista.V4.HybridKemValidated));
+        services.AddSingleton<V4KeyStore>();
+        services.AddSingleton<V4ServerUnlockService>();
+        services.AddScoped<V4CryptoService>();
 
         // AccountService からも利用されるため、Program.cs 経由でないテスト/ホストでも
         // SecurityStamp キャッシュを必ず解決できるよう、サービス登録の責務をここに集約する。

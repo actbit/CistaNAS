@@ -17,7 +17,8 @@
 - **クライアント対応** — ブラウザ (Blazor + Web Crypto API)、Windows (Dokan.NET 仮想ファイルシステム)、Android、WebDAV (rclone / RCX)
 - **組み込みViewer** — Windowsはマウント済みボリュームの画像・テキストをRAMで表示。Androidは画像・テキスト・動画・音声・PDF（PDFはAndroid 8以降）に対応し、暗号化チャンクまたはHTTP Rangeを必要な範囲だけ読み込む。復号ファイルのキャッシュや外部アプリへの共有は行わない
 - **ジャーナリング** — 書き込み操作のクラッシュリカバリ
-- **CistaNAS v3 暗号形式** — 新しく作るボリュームでは v3 を標準使用。既存の v1/v2 ボリュームは従来の形式を維持
+- **CistaNAS v3 暗号形式** — 既存v3データの互換用API。保存領域とプロトコルは分離して維持
+- **CistaNAS v4 暗号形式** — 新規v4 APIで使用する現行形式。サーバー側外側層にCamellia-256-CCMを採用し、v3以前とは分離
 - **WebDAV** — 外部クライアントから直接アクセス可能
 - **REST API** — `/api/v1` にボリューム・ファイル・認証・E2EE・ストリーミングエンドポイントを提供
 - **セットアップウィザード** — 初回起動時に管理者ユーザーを作成
@@ -190,6 +191,14 @@ dotnet run --project CistaNAS.Client -- https://localhost:5001 admin mypassword 
       "UnlockSessionMinutes": 60,
       "SecretProtectorPurpose": "CistaNAS/v3/server-user-secret"
     },
+    "V4": {
+      "Enabled": true,
+      "InstanceId": "cistanas-instance",
+      "CamelliaCcmValidated": true,
+      "HybridKemValidated": true,
+      "UnlockSessionMinutes": 60,
+      "SecretProtectorPurpose": "CistaNAS/v4/server-user-secret"
+    },
     "Volume": {
       "SectorSize": 4096,
       "KdfAlgorithm": "argon2id",
@@ -229,11 +238,16 @@ dotnet run --project CistaNAS.Client -- https://localhost:5001 admin mypassword 
 | `Auth:Argon2TimeCost` | ログインハッシュの Argon2id パス数（デフォルト 4） |
 | `Auth:Argon2Parallelism` | ログインハッシュの Argon2id 並列度（デフォルト 4） |
 | `Auth:Pbkdf2Iterations` | （レガシー）旧パスワードハッシュの PBKDF2 反復回数。新規ハッシュは Argon2id |
-| `V3:Enabled` | 新規ボリュームで v3 を使用し、v3 API を有効化（デフォルト `true`）。既存 v1/v2 は従来形式を維持 |
+| `V3:Enabled` | v3互換APIを有効化（デフォルト `true`）。既存v3ボリュームは従来形式を維持 |
 | `V3:InstanceId` | v3 の鍵導出・関連データに結合するインスタンス識別子 |
 | `V3:CamelliaCcmValidated` | v3 のサーバー側 Camellia-CCM を有効化（デフォルト `true`） |
 | `V3:HybridKemValidated` | v3 Shared の複合 KEM を有効化（デフォルト `true`） |
 | `V3:UnlockSessionMinutes` | v3 サーバー解錠セッションの最大保持時間（デフォルト60分） |
+| `V4:Enabled` | 独立した v4 API と Camellia-CCM 形式を有効化（デフォルト `true`） |
+| `V4:InstanceId` | v4 の鍵導出・関連データに結合するインスタンス識別子 |
+| `V4:CamelliaCcmValidated` | v4 のサーバー側 Camellia-256-CCM を有効化（デフォルト `true`） |
+| `V4:HybridKemValidated` | v4 Shared の複合 KEM を有効化（デフォルト `true`） |
+| `V4:UnlockSessionMinutes` | v4 サーバー解錠セッションの最大保持時間（デフォルト60分） |
 | `Volume:SectorSize` | 旧AES-XTS互換用のセクタサイズ（16 の倍数）。新規サーバー暗号化は認証付きチャンク方式 |
 | `Volume:KdfAlgorithm` | KEK 導出アルゴリズム: `argon2id`（Argon2id+PBKDF2 合成、デフォルト）or `argon2id-raw`（Argon2id 単独、RFC 9106 標準構成） |
 | `Volume:KdfMemoryKiB` | KEK 導出の Argon2id メモリ量 KiB（デフォルト 65,536 = 64 MiB） |
@@ -339,11 +353,9 @@ epochやAADの変更だけでは、このアクセスを防げません。過去
 
 ### CistaNAS v3（暗号形式 v3）
 
-CistaNAS v3は、新しく作るボリューム用の独立した暗号形式です。**デフォルトでは新規
-ボリュームに v3 を使用し、既存の v1/v2 ボリュームは従来形式のまま扱います。**
-旧形式のマイグレーションや形式間の自動フォールバックは行いません。新規ボリュームで
-v3を無効にする場合は、作成前に `V3:Enabled`、`V3:CamelliaCcmValidated`、
-`V3:HybridKemValidated` を `false` にしてください。
+CistaNAS v3は既存v3データの互換用形式として保持します。新規v4 APIを利用する場合は
+CistaNAS v4を使用してください。v3とv4は保存領域・プロトコル識別子を分離しており、
+旧形式のマイグレーションや形式間の自動フォールバックは行いません。
 
 v3はパスワードだけを起点に、用途別に分離した鍵を導出します。クライアント固有のSecretを
 永続保存せず、ログイン認証と暗号解錠を分離します。
@@ -378,6 +390,15 @@ fail-closedでエラーにします。
 これは途中書き込みやメタデータとデータの順序不整合を防ぐ仕組みです。ディスク故障、ストレージ
 事業者全体の障害、誤削除などの物理的消失には、別途ストレージ冗長化、スナップショット、バックアップ、
 復元テストが必要です。
+
+### CistaNAS v4（暗号形式 v4）
+
+CistaNAS v4 は `/api/v1/v4` で提供する独立した暗号形式です。v3 の保存領域・
+プロトコルとは分離し、サーバー側の外側AEADを Camellia-256-CCM に変更しています。
+v4のスイート識別子とチャンクマジックを使用するため、v3のエンベロープをv4として
+受け付けません。形式と運用上限は
+[`docs/CistaNAS-v4-crypto-implementation.md`](docs/CistaNAS-v4-crypto-implementation.md)
+を参照してください。
 
 ## メディアストリーミング
 
@@ -467,6 +488,12 @@ v3エンドポイントは`/api/v1/v3`配下にあり、v3機能ゲートが必�
 ダウンロード、Identity Key登録、共有メンバー変更、鍵ローテーションを提供します。
 v3データを旧`/api/v1/e2ee`へ送信してはならず、旧データをv3で開いてはなりません。
 
+### v4 API（新形式専用）
+
+v4エンドポイントは`/api/v1/v4`配下にあり、v4機能ゲートが必要です。v3 APIと同じ
+パスワード導出・解錠・ファイル・チャンク・Identity Key・共有・鍵ローテーションを、
+Camellia-256-CCMの外側層で提供します。v4データをv3または旧E2EE APIへ送信してはなりません。
+
 ## セキュリティ対策
 
 - **認証タイミング攻撃対策** — ユーザー存在の有無に関わらず応答時間を均一化（ダミー Argon2id 計算）
@@ -483,6 +510,8 @@ v3データを旧`/api/v1/e2ee`へ送信してはならず、旧データをv3�
 - **鍵消去** — メモリ内の鍵（マスターキー・KEK）を `CryptographicOperations.ZeroMemory` で消去
 - **v3のfail-closed保存コミット** — 不変チャンク、原子的マニフェスト、保存後SHA-256検証、欠損時のゼロ埋め禁止
 - **v3機能ゲート** — v3、Camellia-CCM、複合KEMは新規ボリュームでデフォルト有効。必要な環境では明示的に無効化でき、自動フォールバックは行わない
+- **v4のfail-closed保存コミット** — 独立した`v4/`メタデータ、不変チャンク、原子的マニフェスト、保存後SHA-256検証、欠損時のゼロ埋め禁止
+- **v4機能ゲート** — v4、Camellia-256-CCM、複合KEMを独立して制御し、v3やGCMへの自動フォールバックは行わない
 
 ## Docker
 

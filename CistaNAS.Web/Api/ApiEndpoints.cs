@@ -367,6 +367,9 @@ public static class ApiEndpoints
         // ---- CistaNAS v3 (旧形式とは別の暗号プロトコル) ----
         api.MapV3Api();
 
+        // ---- CistaNAS v4 (Camellia-256-CCM を採用した独立暗号プロトコル) ----
+        api.MapV4Api();
+
         // ---- メディアストリーミング ----
         // ストリーミングトークン発行（認証必須 + ボリュームアクセス権チェック）
         api.MapPost("/stream/token", async (StreamTokenRequest req, HttpContext ctx, StreamingTokenService sts, VolumeService vs) =>

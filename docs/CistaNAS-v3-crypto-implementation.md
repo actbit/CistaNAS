@@ -91,4 +91,4 @@ v3 はデフォルトで有効ですが、本実装は外部暗号レビュー�
 
 また、悪意のあるサーバー、完全なクライアント侵害、パスワードの特定、既に取得された平文・旧暗号文・DEK、解錠中にサーバーが保存した ServerUnlockKey は、この構成だけでは回収・防御できない。Web クライアントは配信元が侵害された場合に秘密情報を窃取され得る。
 
-`CistaNasOptions:V3:Enabled`、`CamelliaCcmValidated`、`HybridKemValidated` は、新規ボリューム向けにデフォルトで有効です。運用環境で無効化する場合は、3項目を明示的に `false` にしてください。既存の v1/v2 ボリュームは引き続きその形式で扱われます。
+`CistaNasOptions:V3:Enabled`、`CamelliaCcmValidated`、`HybridKemValidated` は、既存v3互換API向けにデフォルトで有効です。運用環境で無効化する場合は、3項目を明示的に `false` にしてください。既存の v1/v2/v3 ボリュームは引き続きその形式で扱われます。新規v4 API利用には`CistaNasOptions:V4`を使用してください。
