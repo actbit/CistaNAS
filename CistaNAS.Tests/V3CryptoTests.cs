@@ -5,6 +5,7 @@ using CistaNAS.Shared.Crypto.V3;
 
 namespace CistaNAS.Tests;
 
+[Collection("PQC crypto")]
 public sealed class V3CryptoTests
 {
     [Fact]
