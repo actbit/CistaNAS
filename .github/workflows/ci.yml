@@ -31,7 +31,7 @@ jobs:
       - name: Service and client regressions
         run: >-
           dotnet test CistaNAS.Tests/CistaNAS.Tests.csproj
-          --filter "Category!=RequiresDokan&FullyQualifiedName!~MinIOStorageE2ETests&FullyQualifiedName!~PostgreSqlMigrationTests"
+          --filter "Category!=RequiresDokan&FullyQualifiedName!~RustFsStorageE2ETests&FullyQualifiedName!~PostgreSqlMigrationTests"
           --logger "trx;LogFileName=windows.trx" --results-directory artifacts/test-results
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         if: always()
@@ -65,8 +65,6 @@ jobs:
   object-storage-and-postgres:
     runs-on: ubuntu-latest
     timeout-minutes: 30
-    env:
-      MINIO_IMAGE: cistanas-minio:integration-test
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -75,9 +73,9 @@ jobs:
         with:
           global-json-file: global.json
       - run: docker info
-      - name: Build MinIO from pinned official source and pull PostgreSQL
+      - name: Pull RustFS and PostgreSQL images
         run: |
-          docker build --tag "$MINIO_IMAGE" deploy/minio
+          docker pull rustfs/rustfs:1.0.7
           docker pull postgres:17-alpine
       - run: >-
           dotnet test CistaNAS.StorageTests/CistaNAS.StorageTests.csproj

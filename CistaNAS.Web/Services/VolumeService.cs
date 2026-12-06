@@ -150,7 +150,8 @@ public sealed partial class VolumeService : IAsyncDisposable
     {
         var legacy = await _metaStore.ListVolumeNamesAsync(ct);
         var v3 = await _metaStore.ListV3VolumeNamesAsync(ct);
-        return legacy.Concat(v3)
+        var v4 = await _metaStore.ListV4VolumeNamesAsync(ct);
+        return legacy.Concat(v3).Concat(v4)
             .Distinct(StringComparer.Ordinal)
             .OrderBy(name => name, StringComparer.Ordinal)
             .ToArray();

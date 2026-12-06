@@ -20,8 +20,11 @@ public sealed class CistaNasOptions
     public VolumeOptions Volume { get; set; } = new();
     public SharingOptions Sharing { get; set; } = new();
 
-    /// <summary>CistaNAS v3 暗号形式の設定。既存ボリュームの形式は変更しない。</summary>
+    /// <summary>CistaNAS v3 互換暗号形式の設定。既存V3ボリュームの形式は変更しない。</summary>
     public V3Options V3 { get; set; } = new();
+
+    /// <summary>CistaNAS v4 現行暗号形式の設定。V3とは別の保存領域・API・暗号形式を使用する。</summary>
+    public V4Options V4 { get; set; } = new();
 
     public NetworkOptions Network { get; set; } = new();
 
@@ -245,8 +248,7 @@ public sealed class SharingOptions
 public sealed class V3Options
 {
     /// <summary>
-    /// v3 API の有効化。既定では v3 を基底の新規暗号形式として使用する。
-    /// 既存の v1/v2 ボリュームの形式は変更しない。
+    /// v3 API の互換性維持用設定。既存のv3ボリュームの形式は変更しない。
     /// </summary>
     public bool Enabled { get; set; } = true;
 
@@ -265,6 +267,28 @@ public sealed class V3Options
 
     /// <summary>ServerUserSecret の Data Protection protector 名。</summary>
     public string SecretProtectorPurpose { get; set; } = "CistaNAS/v3/server-user-secret";
+}
+
+public sealed class V4Options
+{
+    /// <summary>v4 API の有効化。現行の新規暗号形式として使用し、既存のv1/v2/v3形式は変更しない。</summary>
+    public bool Enabled { get; set; } = true;
+
+    /// <summary>v4 の導出コンテキストに固定して含めるインスタンス識別子。</summary>
+    public string InstanceId { get; set; } = "cistanas-instance";
+
+    /// <summary>v4 のサーバー暗号方式として Camellia-256-CCM を有効化する。</summary>
+    public bool CamelliaCcmValidated { get; set; } = true;
+
+    /// <summary>v4 Shared の鍵配送方式として複合KEMを有効化する。</summary>
+    public bool HybridKemValidated { get; set; } = true;
+
+    /// <summary>サーバー側解錠セッションの最大保持時間。</summary>
+    [Range(1, 1440)]
+    public int UnlockSessionMinutes { get; set; } = 60;
+
+    /// <summary>ServerUserSecret の Data Protection protector 名。</summary>
+    public string SecretProtectorPurpose { get; set; } = "CistaNAS/v4/server-user-secret";
 }
 
 public sealed class VolumeOptions

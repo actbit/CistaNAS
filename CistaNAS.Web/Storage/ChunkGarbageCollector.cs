@@ -2,6 +2,7 @@ using System.Text.Json;
 using System.Security.Cryptography;
 using System.Text;
 using CistaNAS.Shared.Crypto.V3;
+using CistaNAS.Shared.Crypto.V4;
 using CistaNAS.Web.Configuration;
 using CistaNAS.Web.Models;
 using CistaNAS.Web.Services;
@@ -44,6 +45,8 @@ public sealed class ChunkGarbageCollector
     {
         if (IsV3VolumeName(volumeName))
             return await CollectV3Async(volumeName, dryRun, ct);
+        if (IsV4VolumeName(volumeName))
+            return await CollectV4Async(volumeName, dryRun, ct);
 
         // GCはカタログ・ジャーナル・チャンクストアだけを扱うため、
         // パスワードを要求するサーバー暗号化Volumeも、マウントせずに安全に実行できる。
@@ -193,9 +196,84 @@ public sealed class ChunkGarbageCollector
         return new ChunkGcReport(false, candidates.Count, deleted, candidates, failed);
     }
 
+    private async Task<ChunkGcReport> CollectV4Async(
+        string volumeName, bool dryRun, CancellationToken ct)
+    {
+        string hash = volumeName[3..];
+        if (hash.Length != 64 || hash.Any(ch => !Uri.IsHexDigit(ch)))
+            throw new FileServiceException("v4 ボリューム名が不正です。");
+
+        byte[] data = await _storage.ReadAsync($"v4/volumes/{hash}.json", ct)
+            ?? throw new FileServiceException("v4 ボリューム暗号レコードが見つかりません。");
+        var volume = JsonSerializer.Deserialize<V4VolumeCryptoRecord>(data, JsonOptions)
+            ?? throw new InvalidDataException("v4 ボリューム暗号レコードが不正です。");
+        string expectedHash = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(volume.VolumeId)));
+        if (volume.CryptoFormatVersion != V4Constants.CryptoFormatVersion
+            || !string.Equals(expectedHash, hash, StringComparison.OrdinalIgnoreCase))
+            throw new InvalidDataException("v4 ボリューム識別子と保存先が一致しません。");
+
+        using var volumeLock = await _storage.AcquireLockAsync(
+            $"v4/mutations/volume/{hash}", ct);
+        HashSet<string> referenced = await LoadReferencedV4ObjectsAsync(hash, volume.VolumeId, ct);
+        var objectIds = await ListObjectIdsAsync(volumeName, ct);
+        var now = DateTimeOffset.UtcNow;
+        const string ledgerName = "v4-chunk-gc-candidates.json";
+        var ledger = await LoadLedgerAsync(volumeName, ledgerName, ct);
+
+        foreach (string objectId in objectIds)
+        {
+            if (referenced.Contains(objectId))
+                ledger.Remove(objectId);
+            else
+                ledger.TryAdd(objectId, now);
+        }
+        foreach (string objectId in ledger.Keys
+            .Where(id => !objectIds.Contains(id, StringComparer.Ordinal)).ToList())
+            ledger.Remove(objectId);
+
+        var allCandidates = ledger
+            .Where(pair => !referenced.Contains(pair.Key))
+            .Select(pair => pair.Key)
+            .OrderBy(id => id, StringComparer.Ordinal)
+            .ToList();
+        var candidates = allCandidates
+            .Where(id => now - ledger[id] >= _holdPeriod)
+            .ToList();
+        if (dryRun)
+            return new ChunkGcReport(true, allCandidates.Count, 0, allCandidates, []);
+
+        referenced = await LoadReferencedV4ObjectsAsync(hash, volume.VolumeId, ct);
+        var failed = new List<string>();
+        int deleted = 0;
+        foreach (string objectId in candidates)
+        {
+            if (referenced.Contains(objectId))
+            {
+                ledger.Remove(objectId);
+                continue;
+            }
+            try
+            {
+                await DeleteWithRetryAsync(volumeName, objectId, ct);
+                ledger.Remove(objectId);
+                deleted++;
+            }
+            catch (OperationCanceledException) { throw; }
+            catch { failed.Add(objectId); }
+        }
+
+        await SaveLedgerAsync(volumeName, ledger, ledgerName, ct);
+        return new ChunkGcReport(false, candidates.Count, deleted, candidates, failed);
+    }
+
     private static bool IsV3VolumeName(string volumeName)
         => volumeName.Length == 67
             && volumeName.StartsWith("v3-", StringComparison.Ordinal)
+            && volumeName[3..].All(Uri.IsHexDigit);
+
+    private static bool IsV4VolumeName(string volumeName)
+        => volumeName.Length == 67
+            && volumeName.StartsWith("v4-", StringComparison.Ordinal)
             && volumeName[3..].All(Uri.IsHexDigit);
 
     private async Task<HashSet<string>> LoadReferencedV3ObjectsAsync(
@@ -217,6 +295,31 @@ public sealed class ChunkGarbageCollector
             {
                 if (string.IsNullOrWhiteSpace(entry.StorageObjectId))
                     throw new InvalidDataException("v3 ファイルマニフェストに空のストレージオブジェクトがあります。");
+                result.Add(entry.StorageObjectId);
+            }
+        }
+        return result;
+    }
+
+    private async Task<HashSet<string>> LoadReferencedV4ObjectsAsync(
+        string volumeHash, string volumeId, CancellationToken ct)
+    {
+        var result = new HashSet<string>(StringComparer.Ordinal);
+        foreach (string path in await _storage.ListAsync($"v4/files/{volumeHash}/", ct))
+        {
+            if (!path.EndsWith(".json", StringComparison.Ordinal)) continue;
+            byte[] data = await _storage.ReadAsync(path, ct)
+                ?? throw new InvalidDataException("v4 ファイル暗号レコードが読み込めません。");
+            var file = JsonSerializer.Deserialize<V4FileCryptoRecord>(data, JsonOptions)
+                ?? throw new InvalidDataException("v4 ファイル暗号レコードが不正です。");
+            if (file.CryptoFormatVersion != V4Constants.CryptoFormatVersion
+                || !string.Equals(file.VolumeId, volumeId, StringComparison.Ordinal)
+                || file.ChunkManifest is null)
+                throw new InvalidDataException("v4 ファイル暗号レコードのボリューム識別子が一致しません。");
+            foreach (V4ChunkManifestEntry entry in file.ChunkManifest.Values)
+            {
+                if (string.IsNullOrWhiteSpace(entry.StorageObjectId))
+                    throw new InvalidDataException("v4 ファイルマニフェストに空のストレージオブジェクトがあります。");
                 result.Add(entry.StorageObjectId);
             }
         }
