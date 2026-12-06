@@ -51,7 +51,7 @@ With `ChunkStorage: "auto"`, the system automatically switches to chunk mode whe
 | Provider | Setting | Metadata backend |
 |---|---|---|
 | `local` (default) | `local` | Local filesystem (`DataRoot`) |
-| S3 / MinIO | `s3` | AWS S3 or S3-compatible (MinIO / LocalStack) |
+| S3 / RustFS | `s3` | AWS S3 or S3-compatible (RustFS / LocalStack) |
 | Azure Blob | `azureblob` | Azure Blob Storage |
 | GCS | `gcs` | Google Cloud Storage (ADC auth) |
 
@@ -101,30 +101,29 @@ dotnet run --project CistaNAS.AppHost
 
 On first launch you will be redirected to `/setup` to create the admin user.
 
-### Launch with MinIO (S3-compatible storage)
+### Launch with RustFS (S3-compatible storage)
 
-Setting the `ENABLE_MINIO=true` environment variable makes Aspire start a MinIO container and automatically switch the webfrontend to the S3 backend. The default (unset) uses local storage with no production impact.
+Setting the `ENABLE_RUSTFS=true` environment variable makes Aspire start a RustFS container and automatically switch the webfrontend to the S3 backend. The default (unset) uses local storage with no production impact.
 
-Docker is required. The first launch builds the development/test image from the fixed official
-MinIO release commit in `deploy/minio/Dockerfile` and can take several minutes. The [community
-distribution is source-only](https://github.com/minio/minio); `minio/minio:latest` is no longer used.
-To build before running container tests, run `docker build -t cistanas-minio:integration-test deploy/minio`
-and set `MINIO_IMAGE=cistanas-minio:integration-test` for the test process (PowerShell:
-`$env:MINIO_IMAGE = 'cistanas-minio:integration-test'`). CI performs this build explicitly.
+Docker is required. Aspire pulls the official community image
+[`rustfs/rustfs:1.0.7`](https://github.com/rustfs/rustfs) on first use. To use another pinned or
+private image, set `RUSTFS_IMAGE` before starting the AppHost or the integration tests.
 
 ```bash
 # Via environment variable
-ENABLE_MINIO=true dotnet run --project CistaNAS.AppHost
+ENABLE_RUSTFS=true dotnet run --project CistaNAS.AppHost
 
 # Or via command-line argument
-dotnet run --project CistaNAS.AppHost -- --ENABLE_MINIO true
+dotnet run --project CistaNAS.AppHost -- --ENABLE_RUSTFS true
 ```
 
-Open the MinIO console endpoint shown in the Aspire dashboard (credentials: `minioadmin` / `minioadmin`).
+Open the RustFS console endpoint shown in the Aspire dashboard (credentials: `cistanas-dev-admin` / `cistanas-dev-secret-2026`). Set `RUSTFS_ACCESS_KEY` and `RUSTFS_SECRET_KEY` to replace these development credentials before exposing the service outside a trusted development environment.
 
-Normal AppHost launches retain the `minio-data` Docker volume. Integration tests remove this mount
+Normal AppHost launches retain the `rustfs-data` Docker volume. Integration tests remove this mount
 and use a disposable container layer, checking that their bucket starts empty. Historical test data
-already in `minio-data` is retained; upgrading does not delete that volume or its objects.
+already in `rustfs-data` is retained; upgrading does not delete that volume or its objects. A legacy
+S3-compatible service's on-disk volume is not automatically converted; migrate objects through the
+S3 API before switching if existing data must be preserved.
 Each fixture labels its own containers with a random identifier and removes those containers and
 their anonymous volumes on teardown, including when Aspire leaves a session container running.
 
@@ -219,12 +218,12 @@ Configure under the `CistaNas` section of `appsettings.json`.
 | `Database:ConnectionString` | PostgreSQL: connection string. SQLite: file path (null → `DataRoot/cista.db`) |
 | `Database:BucketOrContainer` | S3/Blob/GCS: bucket/container name |
 | `Database:RegionOrConnectionString` | S3: region, Azure: connection string |
-| `Database:EndpointOverride` | S3: endpoint override (for MinIO) |
+| `Database:EndpointOverride` | S3: endpoint override (for RustFS or another S3-compatible service) |
 | `Database:BlobKey` | DB file path within object storage (default `cista.db`) |
 | `Storage:Provider` | `"local"` / `"s3"` / `"azureblob"` / `"gcs"` |
 | `Storage:BucketOrContainer` | S3: bucket name, Azure: container name, GCS: bucket name |
 | `Storage:RegionOrConnectionString` | S3: region, Azure: connection string |
-| `Storage:EndpointOverride` | S3: endpoint override (for MinIO / LocalStack) |
+| `Storage:EndpointOverride` | S3: endpoint override (for RustFS / LocalStack) |
 | `Storage:PathPrefix` | Path prefix within the bucket/container |
 | `Storage:S3ConditionalRequests:PutIfNoneMatch` | `PUT If-None-Match: *` when acquiring an S3 lock. Default `true` |
 | `Storage:S3ConditionalRequests:PutIfMatch` | `PUT If-Match: ETag` when renewing an S3 lock. Default `true` |
@@ -573,7 +572,7 @@ docker build -t cistanas .
 # Launch in local mode
 docker compose up
 
-# Launch in S3 (MinIO) mode
+# Launch in S3 (RustFS) mode
 docker compose --profile s3 -f docker-compose.yml -f docker-compose.s3.yml up
 ```
 
@@ -648,7 +647,7 @@ sudo chmod 600 /etc/cistanas/update.env
 | `CistaNas__Storage__Provider` | Storage provider (`local` / `s3` / `azureblob` / `gcs`) |
 | `CistaNas__Storage__BucketOrContainer` | Bucket/container name |
 | `CistaNas__Storage__RegionOrConnectionString` | S3: region, Azure: connection string |
-| `CistaNas__Storage__EndpointOverride` | S3: endpoint URL for MinIO etc. |
+| `CistaNas__Storage__EndpointOverride` | S3: endpoint URL for RustFS etc. |
 | `CistaNas__Storage__VolumeDataPath` | Local path for volume.dat |
 | `CistaNas__Volume__ChunkStorage` | `local` or `auto` (auto-chunk on S3) |
 | `CistaNas__Volume__ServerChunkSize` | Server-side chunk size (bytes) |
@@ -750,7 +749,7 @@ revalidation.
 ## Tests
 
 The GitHub Actions workflow runs on PRs and master/release pushes: Windows service/client tests, Chromium
-browser tests, Linux MinIO/PostgreSQL integration tests, and Android Debug x64/Release arm64 builds.
+browser tests, Linux S3/PostgreSQL integration tests, and Android Debug x64/Release arm64 builds.
 Test results are retained as TRX artifacts. Actual Dokan driver tests require a Windows host with
 the driver installed and are excluded from hosted CI; native Android viewer tests require a device
 or emulator (see `CistaNAS.Mobile/Testing/README.md`). CI builds test projects sequentially within

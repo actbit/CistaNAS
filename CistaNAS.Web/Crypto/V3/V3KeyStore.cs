@@ -46,8 +46,16 @@ public sealed class V3KeyStore
             ?? throw new InvalidDataException("v3 ユーザー暗号レコードを読み込めません。");
         ValidateUserRecord(envelope.Record, userId);
         byte[] secret = _secretProtector.Unprotect(Convert.FromBase64String(envelope.ProtectedServerUserSecret));
-        V3Constants.ValidateKey(secret, "ServerUserSecret");
-        return new V3UserCryptoState { Record = envelope.Record, ServerUserSecret = secret };
+        try
+        {
+            V3Constants.ValidateKey(secret, "ServerUserSecret");
+            return new V3UserCryptoState { Record = envelope.Record, ServerUserSecret = secret };
+        }
+        catch
+        {
+            CryptographicOperations.ZeroMemory(secret);
+            throw;
+        }
     }
 
     public async Task<V3UserCryptoState> InitializeUserAsync(
@@ -60,6 +68,8 @@ public sealed class V3KeyStore
         ArgumentNullException.ThrowIfNull(kdf);
         kdf.Validate();
 
+        // 初期化は check-then-write なので、同一ユーザーの並行初期化を直列化する。
+        using IDisposable mutationLock = await AcquireUserLockAsync(userId, ct);
         V3UserCryptoState? existing = await LoadUserAsync(userId, ct);
         if (existing is not null)
         {
@@ -138,6 +148,9 @@ public sealed class V3KeyStore
             var record = JsonSerializer.Deserialize<V3VolumeCryptoRecord>(data, JsonOptions)
                 ?? throw new InvalidDataException("v3 ボリューム暗号レコードを読み込めません。");
             ValidateVolumeRecord(record, record.VolumeId);
+            string fileName = path[(path.LastIndexOf('/') + 1)..];
+            if (!string.Equals(fileName, HashId(record.VolumeId) + ".json", StringComparison.Ordinal))
+                throw new InvalidDataException("v3 ボリューム暗号レコードの保存先が識別子と一致しません。");
             result.Add(record);
         }
         return result;
@@ -167,12 +180,33 @@ public sealed class V3KeyStore
         return record;
     }
 
+    public async Task<IReadOnlyList<V3FileCryptoRecord>> ListFilesAsync(
+        string volumeId, CancellationToken ct = default)
+    {
+        var result = new List<V3FileCryptoRecord>();
+        foreach (string path in await _storage.ListAsync($"v3/files/{HashId(volumeId)}/", ct))
+        {
+            byte[]? data = await _storage.ReadAsync(path, ct);
+            if (data is null) continue;
+            var record = JsonSerializer.Deserialize<V3FileCryptoRecord>(data, JsonOptions)
+                ?? throw new InvalidDataException("v3 ファイル暗号レコードを読み込めません。");
+            ValidateFileRecord(record, volumeId, record.FileId);
+            if (!string.Equals(path, FilePath(volumeId, record.FileId), StringComparison.Ordinal))
+                throw new InvalidDataException("v3 ファイル暗号レコードの保存先が識別子と一致しません。");
+            result.Add(record);
+        }
+        return result;
+    }
+
     public Task SaveFileAsync(V3FileCryptoRecord record, CancellationToken ct = default)
     {
         ArgumentNullException.ThrowIfNull(record);
         ValidateFileRecord(record, record.VolumeId, record.FileId);
         return WriteJsonAtomicAsync(FilePath(record.VolumeId, record.FileId), record, ct);
     }
+
+    public Task DeleteFileAsync(string volumeId, string fileId, CancellationToken ct = default)
+        => _storage.DeleteAsync(FilePath(volumeId, fileId), ct);
 
     public Task DeleteUserAsync(string userId, CancellationToken ct = default)
         => _storage.DeleteAsync(UserPath(userId), ct);
@@ -199,14 +233,25 @@ public sealed class V3KeyStore
         if (record.CryptoFormatVersion != V3Constants.CryptoFormatVersion
             || !string.Equals(record.UserId, expectedUserId, StringComparison.Ordinal)
             || string.IsNullOrWhiteSpace(record.InstanceId)
+            || record.PasswordSalt is null
             || record.PasswordSalt.Length != V3Constants.PasswordSaltSize
+            || record.KdfVersion != V3Constants.Argon2Version
             || record.OutputLength != V3Constants.KeySize
             || record.DerivationVersion != V3Constants.DerivationVersion
             || !string.Equals(record.KdfAlgorithm, V3Constants.PasswordKdfAlgorithm, StringComparison.Ordinal)
             || !Argon2idKdf.IsWithinVerifyLimits(record.TimeCost, record.MemoryCostKiB, record.Parallelism)
             || string.IsNullOrWhiteSpace(record.AuthenticationVerifier)
             || record.IdentityPublicKeys is null
-            || record.EncryptedIdentityPrivateKeys is null)
+            || record.EncryptedIdentityPrivateKeys is null
+            || record.IdentityPublicKeys.Any(key => key is null || string.IsNullOrWhiteSpace(key.KeyId))
+            || record.EncryptedIdentityPrivateKeys.Any(key => key is null || string.IsNullOrWhiteSpace(key.KeyId))
+            || record.IdentityPublicKeys.Select(key => key.KeyId).Distinct(StringComparer.Ordinal).Count()
+                != record.IdentityPublicKeys.Count
+            || record.EncryptedIdentityPrivateKeys.Select(key => key.KeyId).Distinct(StringComparer.Ordinal).Count()
+                != record.EncryptedIdentityPrivateKeys.Count
+            || !record.IdentityPublicKeys.Select(key => key.KeyId)
+                .ToHashSet(StringComparer.Ordinal)
+                .SetEquals(record.EncryptedIdentityPrivateKeys.Select(key => key.KeyId)))
             throw new InvalidDataException("v3 ユーザー暗号レコードの形式が不正です。");
     }
 

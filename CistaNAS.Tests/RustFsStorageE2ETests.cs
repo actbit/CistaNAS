@@ -12,11 +12,11 @@ using Xunit.Abstractions;
 namespace CistaNAS.Tests;
 
 /// <summary>
-/// MinIO コンテナ（S3 互換ストレージ）を Aspire に載せた E2E テスト。
+/// RustFS コンテナ（S3 互換ストレージ）を Aspire で検証する E2E テスト。
 /// S3 バックエンドでのボリューム・ファイル・E2EE・ストリーミングを検証する。
 /// </summary>
-[Collection("MinIO")]
-public partial class MinIOStorageE2ETests(MinIOFixture fixture, ITestOutputHelper output)
+[Collection("RustFS")]
+public partial class RustFsStorageE2ETests(RustFsFixture fixture, ITestOutputHelper output)
 {
     private HttpClient Http => fixture.Http;
     private CistaNasApiClient Api => fixture.Api;
@@ -30,20 +30,20 @@ public partial class MinIOStorageE2ETests(MinIOFixture fixture, ITestOutputHelpe
     }
 
     [Fact]
-    public async Task S3_01_MinIO_Reachable()
+    public async Task S3_01_RustFs_Reachable()
     {
-        // MinIO のヘルスエンドポイントに直接アクセスして起動を確認
-        using var s3 = new AmazonS3Client("minioadmin", "minioadmin", new AmazonS3Config
+        // RustFS のS3 APIにアクセスして起動を確認
+        using var s3 = new AmazonS3Client(RustFsFixture.AccessKey, RustFsFixture.SecretKey, new AmazonS3Config
         {
             RegionEndpoint = Amazon.RegionEndpoint.USEast1,
-            ServiceURL = fixture.MinIOEndpoint,
+            ServiceURL = fixture.RustFsEndpoint,
             ForcePathStyle = true,
         });
 
         var buckets = await s3.ListBucketsAsync();
-        Assert.Contains(buckets.Buckets, b => b.BucketName == MinIOFixture.Bucket);
+        Assert.Contains(buckets.Buckets, b => b.BucketName == RustFsFixture.Bucket);
 
-        output.WriteLine($"MinIO 到達確認成功: Endpoint={fixture.MinIOEndpoint}, Bucket={MinIOFixture.Bucket}");
+        output.WriteLine($"RustFS 到達確認成功: Endpoint={fixture.RustFsEndpoint}, Bucket={RustFsFixture.Bucket}");
     }
 
     [Fact]
@@ -58,7 +58,7 @@ public partial class MinIOStorageE2ETests(MinIOFixture fixture, ITestOutputHelpe
         var createResp = await authClient.PostAsJsonAsync("/api/v1/volumes/", new
         {
             name = volName,
-            username = MinIOFixture.Username,
+            username = RustFsFixture.Username,
             password = "s3-vol-pw",
             encrypted = true,
         });
@@ -76,7 +76,7 @@ public partial class MinIOStorageE2ETests(MinIOFixture fixture, ITestOutputHelpe
         // ボリューム作成（作成時に自動マウントされる）
         await authClient.PostAsJsonAsync("/api/v1/volumes/", new
         {
-            name = volName, username = MinIOFixture.Username, password = "f", encrypted = false,
+            name = volName, username = RustFsFixture.Username, password = "f", encrypted = false,
         });
 
         // ファイルアップロード
@@ -107,7 +107,7 @@ public partial class MinIOStorageE2ETests(MinIOFixture fixture, ITestOutputHelpe
         // ボリューム作成（作成時に自動マウントされる）
         await authClient.PostAsJsonAsync("/api/v1/volumes/", new
         {
-            name = volName, username = MinIOFixture.Username, password = "f", encrypted = false,
+            name = volName, username = RustFsFixture.Username, password = "f", encrypted = false,
         });
 
         // 2ファイルアップロード
@@ -136,7 +136,7 @@ public partial class MinIOStorageE2ETests(MinIOFixture fixture, ITestOutputHelpe
 
         byte[] masterKey = E2eeCrypto.GenerateMasterKey();
         byte[] salt = RandomNumberGenerator.GetBytes(16);
-        byte[] kek = E2eeCrypto.DeriveKek(MinIOFixture.Username, MinIOFixture.Password, salt, 1000);
+        byte[] kek = E2eeCrypto.DeriveKek(RustFsFixture.Username, RustFsFixture.Password, salt, 1000);
         var (nonce, ct, tag) = E2eeCrypto.WrapMasterKey(masterKey, kek);
         CryptographicOperations.ZeroMemory(kek);
 
@@ -146,7 +146,7 @@ public partial class MinIOStorageE2ETests(MinIOFixture fixture, ITestOutputHelpe
         var createResp = await authClient.PostAsJsonAsync("/api/v1/e2ee/create-volume", new
         {
             volumeName = volName,
-            username = MinIOFixture.Username,
+            username = RustFsFixture.Username,
             wrappedMasterKey = new
             {
                 kdf = new { algorithm = "pbkdf2-sha256", iterations = 1000, salt },
@@ -157,7 +157,7 @@ public partial class MinIOStorageE2ETests(MinIOFixture fixture, ITestOutputHelpe
         Assert.Equal(HttpStatusCode.Created, createResp.StatusCode);
 
         // wrapped key 取得 → アンラップ検証
-        var wkResp = await authClient.GetAsync($"/api/v1/e2ee/{volName}/wrapped-key/{MinIOFixture.Username}");
+        var wkResp = await authClient.GetAsync($"/api/v1/e2ee/{volName}/wrapped-key/{RustFsFixture.Username}");
         Assert.Equal(HttpStatusCode.OK, wkResp.StatusCode);
         var wkJson = await wkResp.Content.ReadFromJsonAsync<System.Text.Json.JsonElement>();
 
@@ -167,7 +167,7 @@ public partial class MinIOStorageE2ETests(MinIOFixture fixture, ITestOutputHelpe
         byte[] rCt = Convert.FromBase64String(wkJson.GetProperty("wrappedMasterKey").GetProperty("ciphertext").GetString()!);
         byte[] rTag = Convert.FromBase64String(wkJson.GetProperty("wrappedMasterKey").GetProperty("tag").GetString()!);
 
-        byte[] clientKek = E2eeCrypto.DeriveKek(MinIOFixture.Username, MinIOFixture.Password, rSalt, rIter);
+        byte[] clientKek = E2eeCrypto.DeriveKek(RustFsFixture.Username, RustFsFixture.Password, rSalt, rIter);
         byte[] clientMasterKey = E2eeCrypto.UnwrapMasterKey(rNonce, rCt, rTag, clientKek);
         CryptographicOperations.ZeroMemory(clientKek);
         Assert.Equal(masterKey, clientMasterKey);
@@ -209,15 +209,15 @@ public partial class MinIOStorageE2ETests(MinIOFixture fixture, ITestOutputHelpe
 
         byte[] masterKey = E2eeCrypto.GenerateMasterKey();
         byte[] salt = RandomNumberGenerator.GetBytes(16);
-        byte[] kek = E2eeCrypto.DeriveKek(MinIOFixture.Username, MinIOFixture.Password, salt, 1000);
+        byte[] kek = E2eeCrypto.DeriveKek(RustFsFixture.Username, RustFsFixture.Password, salt, 1000);
         var (nonce, ct, tag) = E2eeCrypto.WrapMasterKey(masterKey, kek);
         CryptographicOperations.ZeroMemory(kek);
 
         using var authClient = CreateAuthClient();
-        await Api.CreateVolumeAsync(volName, MinIOFixture.Username, nonce, ct, tag, salt, 1000);
+        await Api.CreateVolumeAsync(volName, RustFsFixture.Username, nonce, ct, tag, salt, 1000);
 
-        var wkInfo = await Api.GetWrappedKeyAsync(volName, MinIOFixture.Username);
-        byte[] clientKek = E2eeCrypto.DeriveKek(MinIOFixture.Username, MinIOFixture.Password, wkInfo.KdfSalt, wkInfo.KdfIterations);
+        var wkInfo = await Api.GetWrappedKeyAsync(volName, RustFsFixture.Username);
+        byte[] clientKek = E2eeCrypto.DeriveKek(RustFsFixture.Username, RustFsFixture.Password, wkInfo.KdfSalt, wkInfo.KdfIterations);
         byte[] clientMasterKey = E2eeCrypto.UnwrapMasterKey(
             wkInfo.WrappedNonce, wkInfo.WrappedCiphertext, wkInfo.WrappedTag, clientKek);
         CryptographicOperations.ZeroMemory(clientKek);
@@ -272,7 +272,7 @@ public partial class MinIOStorageE2ETests(MinIOFixture fixture, ITestOutputHelpe
         // ボリューム作成（作成時に自動マウントされる）
         await authClient.PostAsJsonAsync("/api/v1/volumes/", new
         {
-            name = volName, username = MinIOFixture.Username, password = "f", encrypted = false,
+            name = volName, username = RustFsFixture.Username, password = "f", encrypted = false,
         });
 
         // 小さなメディアファイルをアップロード
@@ -299,20 +299,20 @@ public partial class MinIOStorageE2ETests(MinIOFixture fixture, ITestOutputHelpe
         using var auth = CreateAuthClient();
         using var created = await auth.PostAsJsonAsync("/api/v1/volumes/", new
         {
-            name = volume, username = MinIOFixture.Username, password = "f", encrypted = false,
+            name = volume, username = RustFsFixture.Username, password = "f", encrypted = false,
         });
         created.EnsureSuccessStatusCode();
-        using var s3 = new AmazonS3Client("minioadmin", "minioadmin", new AmazonS3Config
+        using var s3 = new AmazonS3Client(RustFsFixture.AccessKey, RustFsFixture.SecretKey, new AmazonS3Config
         {
             RegionEndpoint = Amazon.RegionEndpoint.USEast1,
-            ServiceURL = fixture.MinIOEndpoint,
+            ServiceURL = fixture.RustFsEndpoint,
             ForcePathStyle = true,
         });
 
         // バケット内のオブジェクト一覧を取得
         var listResp = await s3.ListObjectsV2Async(new ListObjectsV2Request
         {
-            BucketName = MinIOFixture.Bucket,
+            BucketName = RustFsFixture.Bucket,
             Prefix = volume + "/",
             MaxKeys = 10,
         });

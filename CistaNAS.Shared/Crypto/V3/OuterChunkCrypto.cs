@@ -43,17 +43,43 @@ public static class OuterChunkCrypto
         V3Constants.ValidateKey(clientFileDek, nameof(clientFileDek));
         V3Constants.ValidateKey(serverFileDek, nameof(serverFileDek));
 
-        usageLedger?.Reserve($"client:{context.VolumeId}:{context.FileId}:{context.E2eeKeyEpoch}:{context.FileKeyGeneration}", plaintext.Length);
-        usageLedger?.Reserve($"server:{context.VolumeId}:{context.FileId}:{context.ServerKeyEpoch}:{context.FileKeyGeneration}", plaintext.Length);
-
-        byte[] inner = EncryptInner(context, clientFileDek, plaintext);
+        string clientUsageKey = $"client:{context.VolumeId}:{context.FileId}:{context.E2eeKeyEpoch}:{context.FileKeyGeneration}";
+        string serverUsageKey = $"server:{context.VolumeId}:{context.FileId}:{context.ServerKeyEpoch}:{context.FileKeyGeneration}";
+        bool clientReserved = false;
+        bool serverReserved = false;
+        bool committed = false;
         try
         {
-            return EncryptOuter(context, serverFileDek, inner);
+            if (usageLedger is not null)
+            {
+                usageLedger.Reserve(clientUsageKey, plaintext.Length);
+                clientReserved = true;
+                usageLedger.Reserve(serverUsageKey, plaintext.Length);
+                serverReserved = true;
+            }
+        }
+        catch
+        {
+            if (clientReserved) usageLedger?.Release(clientUsageKey, plaintext.Length);
+            throw;
+        }
+
+        byte[]? inner = null;
+        try
+        {
+            inner = EncryptInner(context, clientFileDek, plaintext);
+            byte[] outer = EncryptOuter(context, serverFileDek, inner);
+            committed = true;
+            return outer;
         }
         finally
         {
-            CryptographicOperations.ZeroMemory(inner);
+            if (inner is not null) CryptographicOperations.ZeroMemory(inner);
+            if (!committed && usageLedger is not null)
+            {
+                if (serverReserved) usageLedger.Release(serverUsageKey, plaintext.Length);
+                if (clientReserved) usageLedger.Release(clientUsageKey, plaintext.Length);
+            }
         }
     }
 

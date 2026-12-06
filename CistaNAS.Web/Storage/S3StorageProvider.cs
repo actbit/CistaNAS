@@ -7,7 +7,7 @@ using System.Globalization;
 namespace CistaNAS.Web.Storage;
 
 /// <summary>
-/// AWS S3 互換ストレージプロバイダ（MinIO / LocalStack 対応）。
+/// AWS S3 互換ストレージプロバイダ（RustFS / LocalStack 対応）。
 /// メタデータを S3 バケットに保存し、volume.dat はローカルに保持。
 /// </summary>
 public sealed class S3StorageProvider : IStorageProvider, IAsyncDisposable

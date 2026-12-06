@@ -296,7 +296,9 @@ public static class CistaNasApiClientV3
     {
         ArgumentNullException.ThrowIfNull(targetPublicKey);
         PinCheckStatus pinStatus = CheckV3IdentityPublicKeyTrust(targetUserId, targetPublicKey, trustedPin);
-        _ = pinStatus; // FirstUse は呼び出し側が外部確認後に pin を保存する。
+        if (pinStatus == PinCheckStatus.FirstUse)
+            throw new InvalidOperationException(
+                "対象ユーザーのIdentity Public Keyは未確認です。外部確認後にTOFU pinを保存して再試行してください。");
         byte[] unlockKey = targetServerUnlockKey.ToArray();
         try
         {
@@ -420,6 +422,30 @@ public static class CistaNasApiClientV3
         }
     }
 
+    public static async Task<IReadOnlyList<V3FileInfoResponse>> ListV3FilesAsync(
+        this CistaNasApiClient client, V3ClientVolumeState volume, string sessionId,
+        CancellationToken ct = default)
+    {
+        using var request = new HttpRequestMessage(HttpMethod.Get,
+            $"/api/v1/v3/volumes/{Uri.EscapeDataString(volume.VolumeId)}/files");
+        request.Headers.Add("X-CistaNAS-V3-Session", sessionId);
+        using var response = await client._http.SendAsync(request, ct);
+        response.EnsureSuccessStatusCode();
+        return await response.Content.ReadFromJsonAsync<List<V3FileInfoResponse>>(JsonOpts, ct)
+            ?? throw new InvalidDataException("v3 ファイル一覧応答が空です。");
+    }
+
+    public static async Task DeleteV3FileAsync(
+        this CistaNasApiClient client, V3ClientFileState file, string sessionId,
+        CancellationToken ct = default)
+    {
+        using var request = new HttpRequestMessage(HttpMethod.Delete,
+            $"/api/v1/v3/volumes/{Uri.EscapeDataString(file.Volume.VolumeId)}/files/{Uri.EscapeDataString(file.FileId)}");
+        request.Headers.Add("X-CistaNAS-V3-Session", sessionId);
+        using var response = await client._http.SendAsync(request, ct);
+        response.EnsureSuccessStatusCode();
+    }
+
     public static byte[] EncryptV3InnerChunk(
         this V3ClientFileState file, int chunkIndex, int revision, ReadOnlySpan<byte> plaintext)
     {
@@ -466,8 +492,20 @@ public static class CistaNasApiClientV3
         try
         {
             var inner = OuterChunkCrypto.ParseInner(innerBytes);
+            // Verify the response against the requested file/chunk context below.
             try
             {
+                if (!response.Headers.TryGetValues("X-CistaNAS-V3-Revision", out var revisionValues)
+                    || !int.TryParse(revisionValues.FirstOrDefault(), out int revision)
+                    || revision < 0)
+                    throw new InvalidDataException("v3 チャンクの認証世代ヘッダーがありません。");
+                V3ChunkContext expectedContext = new(
+                    file.Volume.InstanceId, file.Volume.VolumeId, file.FileId,
+                    file.FileName, file.FileLength, chunkIndex, revision,
+                    file.Volume.E2eeKeyEpoch, file.Volume.ServerKeyEpoch,
+                    file.FileKeyGeneration, ExpectedPayloadLength(file.FileLength, chunkIndex));
+                if (!inner.Context.Equals(expectedContext))
+                    throw new InvalidDataException("v3 チャンクの認証コンテキストが要求と一致しません。");
                 return OuterChunkCrypto.DecryptClient(inner, file.ClientFileDek, inner.Context);
             }
             finally
@@ -487,6 +525,15 @@ public static class CistaNasApiClientV3
     {
         if (!Guid.TryParseExact(value, "N", out _))
             throw new ArgumentException("識別子は GUID の N 形式である必要があります。", name);
+    }
+
+    private static int ExpectedPayloadLength(long fileLength, int chunkIndex)
+    {
+        if (chunkIndex < 0) throw new ArgumentOutOfRangeException(nameof(chunkIndex));
+        if (fileLength == 0 || (long)chunkIndex * V3Constants.StandardChunkSize >= fileLength)
+            throw new ArgumentOutOfRangeException(nameof(chunkIndex), "v3 チャンク番号がファイル範囲外です。");
+        long remaining = fileLength - (long)chunkIndex * V3Constants.StandardChunkSize;
+        return (int)Math.Min(V3Constants.StandardChunkSize, remaining);
     }
 }
 

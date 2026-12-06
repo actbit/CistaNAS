@@ -1,4 +1,4 @@
-# S3 (MinIO) ストレージプロバイダ用オーバーレイ
+# S3 (RustFS) ストレージプロバイダ用オーバーレイ
 # 使い方: docker compose --profile s3 -f docker-compose.yml -f docker-compose.s3.yml up
 services:
   cistanas:
@@ -6,8 +6,31 @@ services:
       - CistaNas__Storage__Provider=s3
       - CistaNas__Storage__BucketOrContainer=cistanas
       - CistaNas__Storage__RegionOrConnectionString=us-east-1
-      - CistaNas__Storage__EndpointOverride=http://minio:9000
+      - CistaNas__Storage__EndpointOverride=http://rustfs:9000
       - CistaNas__Storage__VolumeDataPath=/app/data
+      - AWS_ACCESS_KEY_ID=${RUSTFS_ACCESS_KEY:-cistanas-dev-admin}
+      - AWS_SECRET_ACCESS_KEY=${RUSTFS_SECRET_KEY:-cistanas-dev-secret-2026}
     depends_on:
-      minio:
+      rustfs:
         condition: service_healthy
+      rustfs-init:
+        condition: service_completed_successfully
+
+  # The application expects the configured bucket to exist. Create it once
+  # through the S3 API so this stack is usable on a fresh named volume.
+  rustfs-init:
+    image: amazon/aws-cli:2
+    profiles:
+      - s3
+    depends_on:
+      rustfs:
+        condition: service_healthy
+    environment:
+      AWS_ACCESS_KEY_ID: ${RUSTFS_ACCESS_KEY:-cistanas-dev-admin}
+      AWS_SECRET_ACCESS_KEY: ${RUSTFS_SECRET_KEY:-cistanas-dev-secret-2026}
+      AWS_DEFAULT_REGION: us-east-1
+    entrypoint: ["/bin/sh", "-ec"]
+    command:
+      - >-
+        aws --endpoint-url http://rustfs:9000 s3api head-bucket --bucket cistanas
+        || aws --endpoint-url http://rustfs:9000 s3api create-bucket --bucket cistanas

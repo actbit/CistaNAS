@@ -59,6 +59,9 @@ public static class KeyRotationService
         ArgumentException.ThrowIfNullOrEmpty(revokedUserId);
         if (string.Equals(current.OwnerUserId, revokedUserId, StringComparison.Ordinal))
             throw new InvalidOperationException("ボリューム所有者は共有解除できません。");
+        if (current.UserWrappedHybridE2eeKeys.Count > 0)
+            throw new InvalidOperationException(
+                "複合KEMメンバーを含む共有解除は、各メンバー向けの新E2EE鍵ラップを受け取る経路で実行してください。");
 
         var members = current.UserWrappedE2eeKeys.Keys
             .Union(current.UserWrappedServerKeys.Keys, StringComparer.Ordinal)
@@ -137,6 +140,7 @@ public static class KeyRotationService
             ChunkSize = source.ChunkSize,
             SharedMode = source.SharedMode,
             UserWrappedE2eeKeys = new(source.UserWrappedE2eeKeys, StringComparer.Ordinal),
+            UserWrappedHybridE2eeKeys = new(source.UserWrappedHybridE2eeKeys, StringComparer.Ordinal),
             UserWrappedServerKeys = new(source.UserWrappedServerKeys, StringComparer.Ordinal),
         };
 }

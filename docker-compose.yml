@@ -13,28 +13,33 @@ services:
       - CistaNas__Network__SchemeMode=${CISTANAS_SCHEME_MODE:-http}
       - ASPNETCORE_ENVIRONMENT=Production
 
-  # S3 互換ストレージ（MinIO）。ローカルで S3 プロバイダをテストする場合:
+  # S3 互換ストレージ（RustFS）。ローカルで S3 プロバイダをテストする場合:
   #   docker compose --profile s3 up
   # CistaNAS 側の環境変数で S3 を有効化するには docker-compose.s3.yml も参照。
-  minio:
-    image: minio/minio:latest
+  rustfs:
+    image: rustfs/rustfs:1.0.7
     profiles:
       - s3
     ports:
       - "9000:9000"
       - "9001:9001"
     environment:
-      MINIO_ROOT_USER: minioadmin
-      MINIO_ROOT_PASSWORD: minioadmin
+      RUSTFS_ACCESS_KEY: ${RUSTFS_ACCESS_KEY:-cistanas-dev-admin}
+      RUSTFS_SECRET_KEY: ${RUSTFS_SECRET_KEY:-cistanas-dev-secret-2026}
+      RUSTFS_ADDRESS: ":9000"
+      RUSTFS_CONSOLE_ADDRESS: ":9001"
+      RUSTFS_CONSOLE_ENABLE: "true"
+      RUSTFS_OBS_LOGGER_LEVEL: error
     volumes:
-      - minio-data:/data
-    command: server /data --console-address ":9001"
+      - rustfs-data:/data
+    command: /data
     healthcheck:
-      test: ["CMD", "mc", "ready", "local"]
+      test: ["CMD", "curl", "--fail", "--silent", "http://127.0.0.1:9000/health"]
       interval: 5s
       timeout: 3s
-      retries: 5
+      retries: 12
+      start_period: 10s
 
 volumes:
   cista-data:
-  minio-data:
+  rustfs-data:

@@ -51,7 +51,7 @@
 | プロバイダ | 設定値 | メタデータ保存先 |
 |---|---|---|
 | `local`（デフォルト） | `local` | ローカルファイルシステム（`DataRoot`） |
-| S3 / MinIO | `s3` | AWS S3 または S3 互換（MinIO / LocalStack） |
+| S3 / RustFS | `s3` | AWS S3 または S3 互換（RustFS / LocalStack） |
 | Azure Blob | `azureblob` | Azure Blob Storage |
 | GCS | `gcs` | Google Cloud Storage（ADC 認証） |
 
@@ -101,30 +101,28 @@ dotnet run --project CistaNAS.AppHost
 
 初回起動時は `/setup` にリダイレクトされ、管理者ユーザーの作成を求められる。
 
-### MinIO（S3 互換ストレージ）付きで起動
+### RustFS（S3 互換ストレージ）付きで起動
 
-環境変数 `ENABLE_MINIO=true` で Aspire が MinIO コンテナを起動し、webfrontend を S3 バックエンドに自動切替します。デフォルト（未設定）は local ストレージで本番影響なし。
+環境変数 `ENABLE_RUSTFS=true` で Aspire が RustFS コンテナを起動し、webfrontend を S3 バックエンドに自動切替します。デフォルト（未設定）は local ストレージで本番影響なし。
 
-Dockerが必要です。初回は `deploy/minio/Dockerfile` に固定した公式MinIOリリースのコミットから
-開発・テスト用イメージをビルドするため、数分かかる場合があります。[コミュニティ版はソース配布](https://github.com/minio/minio)
-に移行しており、`minio/minio:latest` は使用しません。コンテナテストの前にビルドする場合は
-`docker build -t cistanas-minio:integration-test deploy/minio` を実行し、テストプロセスに
-`MINIO_IMAGE=cistanas-minio:integration-test` を設定します（PowerShellでは
-`$env:MINIO_IMAGE = 'cistanas-minio:integration-test'`）。CIでも先にビルドします。
+Dockerが必要です。初回は公式コミュニティイメージ
+[`rustfs/rustfs:1.0.7`](https://github.com/rustfs/rustfs) を Aspire が取得します。別の固定タグや
+プライベートイメージを使う場合は、AppHost または統合テストの起動前に `RUSTFS_IMAGE` を設定します。
 
 ```bash
 # 環境変数で指定
-ENABLE_MINIO=true dotnet run --project CistaNAS.AppHost
+ENABLE_RUSTFS=true dotnet run --project CistaNAS.AppHost
 
 # またはコマンドライン引数で
-dotnet run --project CistaNAS.AppHost -- --ENABLE_MINIO true
+dotnet run --project CistaNAS.AppHost -- --ENABLE_RUSTFS true
 ```
 
-MinIOコンソールはAspireダッシュボードに表示されるエンドポイントから開きます（認証: `minioadmin` / `minioadmin`）。
+RustFSコンソールはAspireダッシュボードに表示されるエンドポイントから開きます（認証: `cistanas-dev-admin` / `cistanas-dev-secret-2026`）。信頼できないネットワークへ公開する前に、`RUSTFS_ACCESS_KEY` と `RUSTFS_SECRET_KEY` で開発用認証情報を変更してください。
 
-通常のAppHost起動ではDockerボリューム `minio-data` を保持します。統合テストではこのマウントを外し、
-使い捨てのコンテナ領域を利用して、開始時にバケットが空であることを確認します。すでに `minio-data` に
-残っている過去のテストデータは保持します。更新によって既存ボリュームやオブジェクトは削除しません。
+通常のAppHost起動ではDockerボリューム `rustfs-data` を保持します。統合テストではこのマウントを外し、
+使い捨てのコンテナ領域を利用して、開始時にバケットが空であることを確認します。すでに `rustfs-data` に
+残っている過去のテストデータは自動変換されません。既存データを引き継ぐ場合は、切替前にS3 API経由で
+オブジェクトを移行してください。`rustfs-data` 内のデータは更新によって削除しません。
 テストごとのランダムな識別子でコンテナにラベルを付け、終了時にそのテストのコンテナと匿名ボリュームを
 回収します。Aspireがセッション用コンテナを残す場合も、このラベルに一致するものだけを削除します。
 
@@ -212,12 +210,12 @@ dotnet run --project CistaNAS.Client -- https://localhost:5001 admin mypassword 
 | `Database:ConnectionString` | PostgreSQL: 接続文字列。SQLite: ファイルパス（null なら `DataRoot/cista.db`） |
 | `Database:BucketOrContainer` | S3/Blob/GCS: バケット/コンテナ名 |
 | `Database:RegionOrConnectionString` | S3: リージョン、Azure: 接続文字列 |
-| `Database:EndpointOverride` | S3: エンドポイント上書き（MinIO 用） |
+| `Database:EndpointOverride` | S3: エンドポイント上書き（RustFS 等のS3互換サービス用） |
 | `Database:BlobKey` | オブジェクトストレージ内の DB ファイルパス（デフォルト `cista.db`） |
 | `Storage:Provider` | `"local"` / `"s3"` / `"azureblob"` / `"gcs"` |
 | `Storage:BucketOrContainer` | S3: バケット名、Azure: コンテナ名、GCS: バケット名 |
 | `Storage:RegionOrConnectionString` | S3: リージョン、Azure: 接続文字列 |
-| `Storage:EndpointOverride` | S3: エンドポイント上書き（MinIO / LocalStack 用） |
+| `Storage:EndpointOverride` | S3: エンドポイント上書き（RustFS / LocalStack 用） |
 | `Storage:PathPrefix` | バケット/コンテナ内のパスプレフィックス |
 | `Storage:S3ConditionalRequests:PutIfNoneMatch` | S3 ロック取得時の `PUT If-None-Match: *`。デフォルト `true` |
 | `Storage:S3ConditionalRequests:PutIfMatch` | S3 ロック更新時の `PUT If-Match: ETag`。デフォルト `true` |
@@ -499,7 +497,7 @@ docker build -t cistanas .
 # ローカルモードで起動
 docker compose up
 
-# S3 (MinIO) モードで起動
+# S3 (RustFS) モードで起動
 docker compose --profile s3 -f docker-compose.yml -f docker-compose.s3.yml up
 ```
 
@@ -701,7 +699,7 @@ sudo chmod 600 /etc/cistanas/update.env
 | `CistaNas__Storage__Provider` | ストレージプロバイダ（`local` / `s3` / `azureblob` / `gcs`） |
 | `CistaNas__Storage__BucketOrContainer` | バケット/コンテナ名 |
 | `CistaNas__Storage__RegionOrConnectionString` | S3: リージョン、Azure: 接続文字列 |
-| `CistaNas__Storage__EndpointOverride` | S3: MinIO 等のエンドポイント URL |
+| `CistaNas__Storage__EndpointOverride` | S3: RustFS 等のエンドポイント URL |
 | `CistaNas__Storage__VolumeDataPath` | volume.dat / クラウドSQLiteの永続ローカルパス（クラウドDBでは必須） |
 | `CistaNas__Volume__ChunkStorage` | `local` または `auto`（S3 使用時に自動チャンク） |
 | `CistaNas__Volume__ServerChunkSize` | サーバー側チャンクサイズ（バイト） |
@@ -817,7 +815,7 @@ E2EEチャンクボリュームは暗号文の長さとSHA-256だけで検査で
 ## テスト
 
 GitHub ActionsでPR・master・releaseへのpush時に、Windowsのサーバー／クライアントテスト、Chromiumのブラウザー
-テスト、LinuxのMinIO／PostgreSQL統合テスト、Android Debug x64／Release arm64ビルドを実行します。
+テスト、LinuxのS3／PostgreSQL統合テスト、Android Debug x64／Release arm64ビルドを実行します。
 TRX結果を成果物として保存します。実DokanドライバテストはドライバのあるWindows環境で実行するため、
 ホスト型CIから除外します。AndroidのネイティブViewerには端末・エミュレーターが必要です
 （`CistaNAS.Mobile/Testing/README.md` を参照）。同一checkoutではWebビルドがWASM出力を共有するため、
@@ -825,7 +823,7 @@ TRX結果を成果物として保存します。実Dokanドライバテストは
 
 耐久性回帰テストでは、サービスインスタンスを破棄して再生成した後のチャンクデータ復旧、
 起動後の段階的整合性監査、保留期間を経過した孤児チャンクの自動GCを検証します。実ストレージの
-MinIO／PostgreSQL統合テストは `CistaNAS.StorageTests` で別途実行します。
+S3／PostgreSQL統合テストは `CistaNAS.StorageTests` で別途実行します。
 
 ```bash
 dotnet test

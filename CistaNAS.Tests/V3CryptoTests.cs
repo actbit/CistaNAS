@@ -1,4 +1,5 @@
 using System.Security.Cryptography;
+using CistaNAS.Client.Api;
 using CistaNAS.Shared.Crypto;
 using CistaNAS.Shared.Crypto.V3;
 
@@ -193,6 +194,64 @@ public sealed class V3CryptoTests
             CryptographicOperations.ZeroMemory(volumeKey);
             CryptographicOperations.ZeroMemory(keyPair.PrivateKey.Sntrup761);
             CryptographicOperations.ZeroMemory(keyPair.PrivateKey.FrodoKem1344Shake);
+        }
+    }
+
+    [Fact]
+    public void KeyUsageLedger_ReleaseRestoresReservedBudget()
+    {
+        var ledger = new V3KeyUsageLedger();
+        ledger.Reserve("key", 123);
+        Assert.Equal((1, 123), ledger.GetUsage("key"));
+
+        ledger.Release("key", 123);
+
+        Assert.Equal((0, 0), ledger.GetUsage("key"));
+    }
+
+    [Fact]
+    public async Task DownloadV3Chunk_RejectsAResponseForAnotherChunk()
+    {
+        byte[] clientFileDek = RandomNumberGenerator.GetBytes(V3Constants.KeySize);
+        byte[] e2eeVolumeKey = RandomNumberGenerator.GetBytes(V3Constants.KeySize);
+        byte[] serverUnlockKey = RandomNumberGenerator.GetBytes(V3Constants.KeySize);
+        using var volume = new V3ClientVolumeState(
+            "instance", "user", "volume", 1, 1, e2eeVolumeKey, serverUnlockKey);
+        using var file = new V3ClientFileState(
+            volume, "file", "data.bin", V3Constants.StandardChunkSize + 2L, 1, clientFileDek);
+        byte[] plaintext = [0x41, 0x42];
+        byte[] inner = OuterChunkCrypto.EncryptInner(
+            new V3ChunkContext("instance", "volume", "file", "data.bin", V3Constants.StandardChunkSize + 2L,
+                1, 1, 1, 1, 1, 2), clientFileDek, plaintext);
+        try
+        {
+            using var http = new HttpClient(new StaticResponseHandler(inner))
+            {
+                BaseAddress = new Uri("https://localhost")
+            };
+            var client = new CistaNasApiClient(http);
+
+            await Assert.ThrowsAsync<InvalidDataException>(() =>
+                client.DownloadV3ChunkAsync(file, "session", 0));
+        }
+        finally
+        {
+            CryptographicOperations.ZeroMemory(inner);
+            CryptographicOperations.ZeroMemory(plaintext);
+        }
+    }
+
+    private sealed class StaticResponseHandler(byte[] body) : HttpMessageHandler
+    {
+        protected override Task<HttpResponseMessage> SendAsync(
+            HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            var response = new HttpResponseMessage(System.Net.HttpStatusCode.OK)
+            {
+                Content = new ByteArrayContent(body),
+            };
+            response.Headers.Add("X-CistaNAS-V3-Revision", "1");
+            return Task.FromResult(response);
         }
     }
 }

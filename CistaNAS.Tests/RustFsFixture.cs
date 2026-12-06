@@ -10,11 +10,11 @@ using Microsoft.Extensions.Logging;
 namespace CistaNAS.Tests;
 
 /// <summary>
-/// MinIO コンテナを Aspire に載せて起動するテスト Fixture。
-/// AppHost の ENABLE_MINIO 設定で MinIO を起動し、S3 バックエンドで検証する。
-/// AspireTestFixture.cs の local ストレージ版を S3 版に差し替えた構成。
+/// RustFS コンテナを Aspire に載せて起動するテスト Fixture。
+/// AppHost の ENABLE_RUSTFS 設定で RustFS を起動し、S3 バックエンドで検証する。
+/// local ストレージ版のテストをS3互換ストレージで検証する構成。
 /// </summary>
-public class MinIOFixture : IAsyncLifetime
+public class RustFsFixture : IAsyncLifetime
 {
     private DistributedApplication? _app;
     private string _tempDataRoot = "";
@@ -23,8 +23,16 @@ public class MinIOFixture : IAsyncLifetime
     public HttpClient Http { get; private set; } = null!;
     public CistaNasApiClient Api { get; private set; } = null!;
     public string Token { get; private set; } = "";
-    public string MinIOEndpoint { get; private set; } = "";
+    public string RustFsEndpoint { get; private set; } = "";
 
+    public const string DefaultAccessKey = "cistanas-dev-admin";
+    public const string DefaultSecretKey = "cistanas-dev-secret-2026";
+    public static string AccessKey => Environment.GetEnvironmentVariable("RUSTFS_ACCESS_KEY") is { Length: > 0 } value
+        ? value
+        : DefaultAccessKey;
+    public static string SecretKey => Environment.GetEnvironmentVariable("RUSTFS_SECRET_KEY") is { Length: > 0 } value
+        ? value
+        : DefaultSecretKey;
     public const string Username = "admin";
     public const string Password = "initial-pw-1234";
     public const string Bucket = "cista-e2e-test";
@@ -32,18 +40,18 @@ public class MinIOFixture : IAsyncLifetime
     public async Task InitializeAsync()
     {
         // テスト専用の一時ディレクトリを作成
-        _tempDataRoot = Path.Combine(Path.GetTempPath(), $"cista-minio-{Guid.NewGuid():N}");
+        _tempDataRoot = Path.Combine(Path.GetTempPath(), $"cista-rustfs-{Guid.NewGuid():N}");
 
-        // ENABLE_MINIO=true を渡して AppHost を起動 → AppHost 側で MinIO コンテナが立ち上がる
+        // ENABLE_RUSTFS=true を渡して AppHost を起動 → AppHost 側で RustFS コンテナが立ち上がる
         var builder = await DistributedApplicationTestingBuilder
-            .CreateAsync<Projects.CistaNAS_AppHost>(args: ["--ENABLE_MINIO", "true"]);
-        // Development keeps minio-data across launches. Integration tests must
+            .CreateAsync<Projects.CistaNAS_AppHost>(args: ["--ENABLE_RUSTFS", "true"]);
+        // Development keeps rustfs-data across launches. Integration tests must
         // use the disposable container layer instead of sharing that volume.
-        var minio = builder.Resources.OfType<ContainerResource>().Single(r => r.Name == "minio");
-        foreach (var mount in minio.Annotations.OfType<ContainerMountAnnotation>()
+        var rustfs = builder.Resources.OfType<ContainerResource>().Single(r => r.Name == "rustfs");
+        foreach (var mount in rustfs.Annotations.OfType<ContainerMountAnnotation>()
             .Where(m => m.Target == "/data").ToArray())
-            minio.Annotations.Remove(mount);
-        builder.CreateResourceBuilder(minio).WithContainerRuntimeArgs("--label", _containerLabel);
+            rustfs.Annotations.Remove(mount);
+        builder.CreateResourceBuilder(rustfs).WithContainerRuntimeArgs("--label", _containerLabel);
         builder.Services.AddLogging(logging => logging.AddConsole().SetMinimumLevel(LogLevel.Information));
 
         // webfrontend の DataRoot とバケット名をテスト用に上書き
@@ -61,17 +69,17 @@ public class MinIOFixture : IAsyncLifetime
 
         _app = await builder.BuildAsync();
         // A cold source build takes longer than starting CI's prebuilt image.
-        var startupTimeout = string.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable("MINIO_IMAGE"))
+        var startupTimeout = string.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable("RUSTFS_IMAGE"))
             ? TimeSpan.FromMinutes(10)
             : TimeSpan.FromMinutes(2);
         using var startup = new CancellationTokenSource(startupTimeout);
         await _app.StartAsync(startup.Token);
         await _app.Services.GetRequiredService<ResourceNotificationService>()
-            .WaitForResourceHealthyAsync("minio", startup.Token);
+            .WaitForResourceHealthyAsync("rustfs", startup.Token);
 
-        // MinIO の動的エンドポイントを取得してバケット作成
-        MinIOEndpoint = _app.GetEndpoint("minio", "s3").ToString();
-        await EnsureBucketAsync(MinIOEndpoint);
+        // RustFS の動的エンドポイントを取得してバケット作成
+        RustFsEndpoint = _app.GetEndpoint("rustfs", "s3").ToString();
+        await EnsureBucketAsync(RustFsEndpoint);
 
         // HTTPS エンドポイントを取得（HTTP は HTTPS へリダイレクトされ Auth ヘッダーが剥がれる）
         var endpoint = _app.GetEndpoint("webfrontend", "https");
@@ -100,7 +108,7 @@ public class MinIOFixture : IAsyncLifetime
         Api.SetToken(Token);
     }
 
-    /// <summary>MinIO にテスト用バケットを作成（既存なら何もしない）。</summary>
+    /// <summary>RustFS にテスト用バケットを作成（既存なら何もしない）。</summary>
     private static async Task EnsureBucketAsync(string endpoint)
     {
         var config = new AmazonS3Config
@@ -109,7 +117,7 @@ public class MinIOFixture : IAsyncLifetime
             ServiceURL = endpoint,
             ForcePathStyle = true,
         };
-        using var s3 = new AmazonS3Client("minioadmin", "minioadmin", config);
+        using var s3 = new AmazonS3Client(AccessKey, SecretKey, config);
         try
         {
             await s3.PutBucketAsync(Bucket);
@@ -189,9 +197,9 @@ public class MinIOFixture : IAsyncLifetime
 }
 
 /// <summary>
-/// MinIO テストコレクション定義。MinIOFixture を1回だけ生成し、
+/// RustFS テストコレクション定義。RustFsFixture を1回だけ生成し、
 /// コレクション内の全テストクラスで共有する。
 /// </summary>
 // 複数の Aspire AppHost を並行起動すると DCP のプロキシが切断される場合がある。
-[CollectionDefinition("MinIO", DisableParallelization = true)]
-public class MinIOTestCollection : ICollectionFixture<MinIOFixture>;
+[CollectionDefinition("RustFS", DisableParallelization = true)]
+public class RustFsTestCollection : ICollectionFixture<RustFsFixture>;
