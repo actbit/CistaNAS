@@ -60,6 +60,38 @@ public static class ApiEndpoints
         .RequireAuthorization(CistaAuthorities.AdminOnly)
         .WithName("GetCloudSqliteSyncStatus");
 
+        // ---- 自動バックアップ ----
+        api.MapGet("/admin/backup", (AutoBackupService backupService) =>
+        {
+            return Results.Ok(backupService.GetStatus());
+        })
+        .RequireAuthorization(CistaAuthorities.AdminOnly)
+        .WithName("GetAutoBackupStatus");
+
+        api.MapPost("/admin/backup/run", async (AutoBackupService backupService, HttpContext ctx) =>
+        {
+            try
+            {
+                return Results.Ok(await backupService.RunOnceAsync(ctx.RequestAborted));
+            }
+            catch (InvalidOperationException ex)
+            {
+                return Results.BadRequest(new { error = ex.Message });
+            }
+            catch (OperationCanceledException) when (ctx.RequestAborted.IsCancellationRequested)
+            {
+                return Results.StatusCode(StatusCodes.Status499ClientClosedRequest);
+            }
+            catch (Exception ex)
+            {
+                return Results.Problem(
+                    detail: $"自動バックアップに失敗しました: {ex.Message}",
+                    statusCode: StatusCodes.Status503ServiceUnavailable);
+            }
+        })
+        .RequireAuthorization(CistaAuthorities.AdminOnly)
+        .WithName("RunAutoBackup");
+
         // ---- アプリケーション更新 ----
         api.MapGet("/admin/update", (ApplicationUpdateService updateService) =>
         {

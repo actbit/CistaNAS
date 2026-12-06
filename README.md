@@ -206,6 +206,14 @@ Configure under the `CistaNas` section of `appsettings.json`.
       "E2eeChunkSize": 1048576,
       "ChunkStorage": "local",
       "ServerChunkSize": 4194304
+    },
+    "Backup": {
+      "Enabled": false,
+      "DestinationPath": "/mnt/cistanas-backup",
+      "IntervalHours": 24,
+      "RetentionCount": 7,
+      "IncludeDatabase": true,
+      "VerifyAfterWrite": true
     }
   }
 }
@@ -255,9 +263,31 @@ Configure under the `CistaNas` section of `appsettings.json`.
 | `Volume:ChunkGcEnabled` | Enable automatic orphan-chunk GC (default true) |
 | `Volume:IntegrityAuditIntervalMinutes` | Background integrity-audit interval (default 15 minutes) |
 | `Volume:IntegrityAuditBatchSize` | Files checked per background-audit cycle (default 32) |
+| `Backup:Enabled` | Enable generation-managed automatic backups (default false) |
+| `Backup:DestinationPath` | Backup destination; relative paths are resolved from `DataRoot`. A separate disk/mount is recommended |
+| `Backup:IntervalHours` | Automatic-backup interval in hours (default 24) |
+| `Backup:RetentionCount` | Number of completed generations to keep (default 7) |
+| `Backup:IncludeDatabase` | Include a consistent SQLite snapshot (default true); PostgreSQL still requires a separate `pg_dump` |
+| `Backup:VerifyAfterWrite` | Read back and verify files with SHA-256 after writing (default true) |
 | `Database:SyncFailureAlertThreshold` | Consecutive cloud-SQLite failures before a warning log (default 3) |
 | `Database:SyncAlertWebhookUrl` | Optional HTTP(S) endpoint for cloud-SQLite failure/recovery notifications |
 | `Database:SyncAlertWebhookTimeoutSeconds` | Webhook request timeout (default 10 seconds) |
+
+### Automatic backups
+
+Set `Backup:Enabled=true` and `Backup:DestinationPath` to start scheduled backups after
+server startup. Administrators can inspect the status and run a backup immediately from the
+Settings page. Each generation is written to a staging directory and atomically published;
+the generation contains a manifest with SHA-256 hashes for every stored object. SQLite is
+snapshotted with the SQLite backup API, including WAL state, instead of copying a live DB file.
+
+Keeping the destination under `DataRoot` is supported, but it does not protect against a
+failure of the same disk. Production deployments should use a separate disk, mount, or host.
+PostgreSQL is not dumped by the application; schedule `pg_dump` separately.
+
+The automatic backup currently performs hash verification but does not enable capacity-heavy
+parity/Reed–Solomon error-correction data. If error correction is added, it will be an optional
+per-backup-generation feature with a configurable storage overhead.
 
 ## How Encryption Works
 
@@ -644,6 +674,11 @@ sudo chmod 600 /etc/cistanas/update.env
 | `CistaNas__Storage__RegionOrConnectionString` | S3: region, Azure: connection string |
 | `CistaNas__Storage__EndpointOverride` | S3: endpoint URL for RustFS etc. |
 | `CistaNas__Storage__VolumeDataPath` | Local path for volume.dat |
+| `CistaNas__Backup__Enabled` | Enable generation-managed automatic backups |
+| `CistaNas__Backup__DestinationPath` | Backup destination (relative paths use DataRoot as the base) |
+| `CistaNas__Backup__IntervalHours` | Automatic-backup interval in hours |
+| `CistaNas__Backup__RetentionCount` | Number of generations to keep |
+| `CistaNas__Backup__IncludeDatabase` | Include the SQLite snapshot |
 | `CistaNas__Volume__ChunkStorage` | `local` or `auto` (auto-chunk on S3) |
 | `CistaNas__Volume__ServerChunkSize` | Server-side chunk size (bytes) |
 | `CistaNas__Jwt__SigningKey` | JWT signing key (Base64) |

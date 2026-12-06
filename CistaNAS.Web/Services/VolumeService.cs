@@ -29,6 +29,9 @@ public sealed partial class VolumeService : IAsyncDisposable
 
     private readonly ConcurrentDictionary<string, MountedVolume> _mounted = new();
     private readonly SemaphoreSlim _mountGate = new(1, 1);
+    // 自動バックアップがローカル volume.dat を読み取る間、新規I/Oと
+    // mount/lock の状態変更を止めて、書き込み途中のコピーを作らない。
+    private readonly SemaphoreSlim _backupGate = new(1, 1);
 
     private VolumeOptions VolOpts => _options.Value.Volume;
     private string StorageProvider => _options.Value.Storage.Provider.ToLowerInvariant();
@@ -106,10 +109,50 @@ public sealed partial class VolumeService : IAsyncDisposable
     /// </summary>
     public async Task<(IDisposable IoGuard, Stream Stream, VolumeHeader Header)> GetMountedForIoAsync(string name, CancellationToken ct = default)
     {
-        if (!_mounted.TryGetValue(name, out var mv))
-            throw new VolumeException($"ボリューム '{name}' はマウントされていません。");
-        var guard = await mv.IoTracker.EnterAsync(ct);
-        return (guard, mv.Stream, mv.Header);
+        // バックアップが mount/lock と競合しないよう、IoTracker への登録まで
+        // backupGate の内側で行う。登録後は gate を解放して通常I/Oを継続する。
+        await _backupGate.WaitAsync(ct);
+        try
+        {
+            if (!_mounted.TryGetValue(name, out var mv))
+                throw new VolumeException($"ボリューム '{name}' はマウントされていません。");
+            var guard = await mv.IoTracker.EnterAsync(ct);
+            return (guard, mv.Stream, mv.Header);
+        }
+        finally
+        {
+            _backupGate.Release();
+        }
+    }
+
+    /// <summary>
+    /// ローカル volume.dat のバックアップ用に、新規I/Oと mount/lock を停止し、
+    /// 既存I/Oがすべて完了した状態を作る。返却されたハンドルを破棄すると再開する。
+    /// </summary>
+    public async Task<IDisposable> AcquireBackupLockAsync(CancellationToken ct = default)
+    {
+        await _mountGate.WaitAsync(ct);
+        try
+        {
+            await _backupGate.WaitAsync(ct);
+        }
+        catch
+        {
+            _mountGate.Release();
+            throw;
+        }
+
+        try
+        {
+            await Task.WhenAll(_mounted.Values.Select(volume => volume.IoTracker.WaitForZeroAsync()));
+            return new BackupLockReleaser(_backupGate, _mountGate);
+        }
+        catch
+        {
+            _backupGate.Release();
+            _mountGate.Release();
+            throw;
+        }
     }
 
     /// <summary>マウント済みボリュームの Header のみ取得（Stream 不要・I/O 追跡なし）。</summary>
@@ -177,8 +220,10 @@ public sealed partial class VolumeService : IAsyncDisposable
         if (header.Encrypted && header.EffectiveCipherAlgorithm == CipherAlgorithm.Aes256Xts)
             throw new VolumeException(
                 $"ボリューム '{name}' は完全性検証のない旧AES-XTS形式です。バックアップ後に新形式で再作成してください。");
-        // E2EEはサーバー側で暗号化しないため、FileStream を排他保持しない
-        var share = header.IsE2ee ? FileShare.ReadWrite : FileShare.None;
+        // E2EEはサーバー側で暗号化しないため、FileStream を排他保持しない。
+        // サーバー暗号化の volume.dat も読み取り共有を許可する。バックアップは
+        // backupGate で既存I/O完了後に入るため、読み取り専用のコピーだけが可能になる。
+        var share = header.IsE2ee ? FileShare.ReadWrite : FileShare.Read;
         var fs = new FileStream(GetDataPath(name), FileMode.Open, FileAccess.ReadWrite, share, 4096, FileOptions.Asynchronous);
         Stream stream = (header.Encrypted && masterKey is not null)
             ? new AesXtsStream(fs, masterKey, header.SectorSize, fs.Length, writable: true)
@@ -352,6 +397,7 @@ public sealed partial class VolumeService : IAsyncDisposable
         await Task.WhenAll(tasks);
 
         _mounted.Clear();
+        _backupGate.Dispose();
         _mountGate.Dispose();
     }
 
@@ -363,6 +409,18 @@ public sealed partial class VolumeService : IAsyncDisposable
         public Stream Stream { get; } = stream;
         public ActiveIoTracker IoTracker { get; } = new();
         public void UpdateHeader(VolumeHeader h) => Header = h;
+    }
+
+    private sealed class BackupLockReleaser(SemaphoreSlim backupGate, SemaphoreSlim mountGate) : IDisposable
+    {
+        private int _released;
+
+        public void Dispose()
+        {
+            if (Interlocked.Exchange(ref _released, 1) != 0) return;
+            backupGate.Release();
+            mountGate.Release();
+        }
     }
 
     /// <summary>

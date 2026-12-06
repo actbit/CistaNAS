@@ -198,6 +198,14 @@ dotnet run --project CistaNAS.Client -- https://localhost:5001 admin mypassword 
       "E2eeChunkSize": 1048576,
       "ChunkStorage": "local",
       "ServerChunkSize": 4194304
+    },
+    "Backup": {
+      "Enabled": false,
+      "DestinationPath": "/mnt/cistanas-backup",
+      "IntervalHours": 24,
+      "RetentionCount": 7,
+      "IncludeDatabase": true,
+      "VerifyAfterWrite": true
     }
   }
 }
@@ -249,9 +257,31 @@ dotnet run --project CistaNAS.Client -- https://localhost:5001 admin mypassword 
 | `Volume:ChunkGcEnabled` | 自動孤児チャンクGC（デフォルト有効）。無効時も所有者APIから手動実行可能 |
 | `Volume:IntegrityAuditIntervalMinutes` | バックグラウンド整合性監査の間隔（分、デフォルト15分） |
 | `Volume:IntegrityAuditBatchSize` | 1周期あたりに検査するファイル数（デフォルト32） |
+| `Backup:Enabled` | 世代管理付き自動バックアップ（デフォルト無効） |
+| `Backup:DestinationPath` | バックアップ先。相対パスは `DataRoot` 基準。別ディスク／別マウントを推奨 |
+| `Backup:IntervalHours` | 自動バックアップの間隔（時間、デフォルト24） |
+| `Backup:RetentionCount` | 保持する完成済み世代数（デフォルト7） |
+| `Backup:IncludeDatabase` | SQLiteの整合スナップショットを含める（デフォルトtrue）。PostgreSQLは別途 `pg_dump` が必要 |
+| `Backup:VerifyAfterWrite` | 保存後にSHA-256で読み返し検証する（デフォルトtrue） |
 | `Database:SyncFailureAlertThreshold` | クラウドSQLite同期の連続失敗を警告する回数（デフォルト3回） |
 | `Database:SyncAlertWebhookUrl` | クラウドSQLiteの失敗・復旧を通知するHTTP(S)エンドポイント（任意） |
 | `Database:SyncAlertWebhookTimeoutSeconds` | 通知Webhookのタイムアウト（秒、デフォルト10秒） |
+
+### 自動バックアップ
+
+`Backup:Enabled=true` と `Backup:DestinationPath` を設定すると、サーバー起動後に
+定期的なバックアップを開始します。管理者の設定画面から状態確認と手動実行もできます。
+各世代は一時ディレクトリへ作成してから原子的に公開され、保存オブジェクトのSHA-256と
+manifestを含みます。SQLiteは実行中にファイルを直接コピーせず、WALを含むSQLite backup API
+で整合スナップショットを作成します。
+
+バックアップ先を `DataRoot` 配下に置くこともできますが、同じディスクの故障には耐えません。
+本番では別ディスク、別マウント、または別ホストへ保存してください。PostgreSQLのデータベース
+本体はアプリのバックアップに含まれないため、`pg_dump` 等を別途定期実行してください。
+
+現在の自動バックアップはハッシュ検証を行いますが、パリティ／Reed–Solomon等の容量を消費する
+誤り訂正符号は有効化していません。誤り訂正を追加する場合は、容量オーバーヘッドを選べる
+オプション機能としてバックアップ世代単位に導入する方針です。
 
 ## 暗号化の仕組み
 
@@ -697,6 +727,11 @@ sudo chmod 600 /etc/cistanas/update.env
 | `CistaNas__Storage__RegionOrConnectionString` | S3: リージョン、Azure: 接続文字列 |
 | `CistaNas__Storage__EndpointOverride` | S3: RustFS 等のエンドポイント URL |
 | `CistaNas__Storage__VolumeDataPath` | volume.dat / クラウドSQLiteの永続ローカルパス（クラウドDBでは必須） |
+| `CistaNas__Backup__Enabled` | 世代管理付き自動バックアップを有効化 |
+| `CistaNas__Backup__DestinationPath` | バックアップ先（相対パスは DataRoot 基準） |
+| `CistaNas__Backup__IntervalHours` | 自動バックアップ間隔（時間） |
+| `CistaNas__Backup__RetentionCount` | 保持世代数 |
+| `CistaNas__Backup__IncludeDatabase` | SQLiteスナップショットを含めるか |
 | `CistaNas__Volume__ChunkStorage` | `local` または `auto`（S3 使用時に自動チャンク） |
 | `CistaNas__Volume__ServerChunkSize` | サーバー側チャンクサイズ（バイト） |
 | `CistaNas__Jwt__SigningKey` | JWT 署名鍵（Base64） |

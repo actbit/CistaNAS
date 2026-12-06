@@ -18,6 +18,7 @@ public sealed class CistaNasOptions
     public JwtOptions Jwt { get; set; } = new();
     public AuthOptions Auth { get; set; } = new();
     public VolumeOptions Volume { get; set; } = new();
+    public BackupOptions Backup { get; set; } = new();
     public SharingOptions Sharing { get; set; } = new();
 
     /// <summary>CistaNAS v3 暗号形式の設定。既存ボリュームの形式は変更しない。</summary>
@@ -348,4 +349,31 @@ public sealed class VolumeOptions
     /// </summary>
     [Range(1, 1L << 50)]
     public long MaxFileSizeBytes { get; set; } = 1L << 40;
+}
+
+/// <summary>保存オブジェクトの世代管理付き自動バックアップ設定。</summary>
+public sealed class BackupOptions
+{
+    /// <summary>バックグラウンド自動バックアップを有効にする。</summary>
+    public bool Enabled { get; set; }
+
+    /// <summary>
+    /// バックアップ先。相対パスは DataRoot 基準、絶対パスはそのまま使用する。
+    /// 実運用では別ディスク・別マウントを指定する。
+    /// </summary>
+    public string? DestinationPath { get; set; }
+
+    /// <summary>自動バックアップの実行間隔（時間）。</summary>
+    [Range(1, 8760)]
+    public int IntervalHours { get; set; } = 24;
+
+    /// <summary>保持する完成済みバックアップ世代数。</summary>
+    [Range(1, 1000)]
+    public int RetentionCount { get; set; } = 7;
+
+    /// <summary>SQLite の整合スナップショットをバックアップへ含める。</summary>
+    public bool IncludeDatabase { get; set; } = true;
+
+    /// <summary>書き込み後に各ファイルをSHA-256で読み返して検証する。</summary>
+    public bool VerifyAfterWrite { get; set; } = true;
 }
