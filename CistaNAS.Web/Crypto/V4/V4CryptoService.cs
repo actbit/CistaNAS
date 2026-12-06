@@ -1183,7 +1183,9 @@ public sealed class V4CryptoService
             if (read == 0) throw new InvalidDataException("リクエスト本文が Content-Length より短いです。");
             offset += read;
         }
-        if (input.ReadByte() != -1) throw new InvalidDataException("v4 チャンクに余分なデータがあります。");
+        byte[] extra = new byte[1];
+        if (await input.ReadAsync(extra.AsMemory(), ct) != 0)
+            throw new InvalidDataException("v4 チャンクに余分なデータがあります。");
         return data;
     }
 
