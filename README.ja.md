@@ -153,6 +153,7 @@ dotnet run --project CistaNAS.Client -- https://localhost:5001 admin mypassword 
     "Database": {
       "Provider": "sqlite",
       "ConnectionString": null,
+      "KeepAliveIntervalSeconds": 300,
       "BucketOrContainer": null,
       "RegionOrConnectionString": null,
       "EndpointOverride": null,
@@ -217,6 +218,7 @@ dotnet run --project CistaNAS.Client -- https://localhost:5001 admin mypassword 
 | `DataRoot` | ローカルモード時のデータ保存先 |
 | `Database:Provider` | `"sqlite"` / `"postgresql"` / `"s3"` / `"azureblob"` / `"gcs"` |
 | `Database:ConnectionString` | PostgreSQL: 接続文字列。SQLite: ファイルパス（null なら `DataRoot/cista.db`） |
+| `Database:KeepAliveIntervalSeconds` | CockroachDB など PostgreSQL 互換DBへ `SELECT 1` を送る間隔（秒、デフォルト300秒）。`0` で無効 |
 | `Database:BucketOrContainer` | S3/Blob/GCS: バケット/コンテナ名 |
 | `Database:RegionOrConnectionString` | S3: リージョン、Azure: 接続文字列 |
 | `Database:EndpointOverride` | S3: エンドポイント上書き（RustFS 等のS3互換サービス用） |
@@ -721,6 +723,7 @@ sudo chmod 600 /etc/cistanas/update.env
 |---|---|
 | `CistaNas__Database__Provider` | DB プロバイダ（`sqlite` / `postgresql` / `s3` / `azureblob` / `gcs`） |
 | `CistaNas__Database__ConnectionString` | PostgreSQL: 接続文字列 |
+| `CistaNas__Database__KeepAliveIntervalSeconds` | PostgreSQL 互換DBへのキープアライブ間隔（秒、`0` で無効） |
 | `CistaNas__Storage__Provider` | ストレージプロバイダ（`local` / `s3` / `azureblob` / `gcs`） |
 | `CistaNas__Storage__BucketOrContainer` | バケット/コンテナ名 |
 | `CistaNas__Storage__RegionOrConnectionString` | S3: リージョン、Azure: 接続文字列 |

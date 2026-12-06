@@ -63,6 +63,13 @@ public sealed class DatabaseOptions
     /// <summary>PostgreSQL: 接続文字列。SQLite: ファイルパス（null なら DataRoot/cista.db）。</summary>
     public string? ConnectionString { get; set; }
 
+    /// <summary>
+    /// PostgreSQL互換DB（CockroachDB等）へ接続を維持するためのクエリ間隔（秒）。
+    /// 0 にすると無効。SQLite / オブジェクトストレージDBでは使用しない。
+    /// </summary>
+    [Range(0, 86400)]
+    public int KeepAliveIntervalSeconds { get; set; } = 300;
+
     /// <summary>s3/azureblob/gcs: バケット/コンテナ名。Storage.BucketOrContainer と同じ。</summary>
     public string? BucketOrContainer { get; set; }
 

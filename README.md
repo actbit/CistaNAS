@@ -165,6 +165,7 @@ Configure under the `CistaNas` section of `appsettings.json`.
     "Database": {
       "Provider": "sqlite",
       "ConnectionString": null,
+      "KeepAliveIntervalSeconds": 300,
       "BucketOrContainer": null,
       "RegionOrConnectionString": null,
       "EndpointOverride": null,
@@ -225,6 +226,7 @@ Configure under the `CistaNas` section of `appsettings.json`.
 | `DataRoot` | Data location in local mode |
 | `Database:Provider` | `"sqlite"` / `"postgresql"` / `"s3"` / `"azureblob"` / `"gcs"` |
 | `Database:ConnectionString` | PostgreSQL: connection string. SQLite: file path (null → `DataRoot/cista.db`) |
+| `Database:KeepAliveIntervalSeconds` | Interval for `SELECT 1` against PostgreSQL-compatible databases such as CockroachDB (default 300; `0` disables) |
 | `Database:BucketOrContainer` | S3/Blob/GCS: bucket/container name |
 | `Database:RegionOrConnectionString` | S3: region, Azure: connection string |
 | `Database:EndpointOverride` | S3: endpoint override (for RustFS or another S3-compatible service) |
@@ -669,6 +671,7 @@ sudo chmod 600 /etc/cistanas/update.env
 |---|---|
 | `CistaNas__Database__Provider` | DB provider (`sqlite` / `postgresql` / `s3` / `azureblob` / `gcs`) |
 | `CistaNas__Database__ConnectionString` | PostgreSQL: connection string |
+| `CistaNas__Database__KeepAliveIntervalSeconds` | PostgreSQL-compatible DB keep-alive interval in seconds (`0` disables) |
 | `CistaNas__Storage__Provider` | Storage provider (`local` / `s3` / `azureblob` / `gcs`) |
 | `CistaNas__Storage__BucketOrContainer` | Bucket/container name |
 | `CistaNas__Storage__RegionOrConnectionString` | S3: region, Azure: connection string |
