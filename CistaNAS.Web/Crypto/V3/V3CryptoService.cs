@@ -38,13 +38,13 @@ public sealed class V3CryptoService
         _chunkStore = chunkStore;
     }
 
-    public async Task<V3CryptoParametersResponse?> GetParametersAsync(string username, CancellationToken ct = default)
+    public async Task<V3CryptoParametersResponse> GetParametersAsync(string username, CancellationToken ct = default)
     {
         EnsurePrivateEnabled();
         ApplicationUser? user = await _accounts.FindAsync(username);
-        if (user is null) return null;
+        if (user is null) return CreateDummyParameters(username);
         using V3UserCryptoState? state = await _keyStore.LoadUserAsync(user.Id, ct);
-        return state is null ? null : ToParameters(state.Record);
+        return state is null ? CreateDummyParameters(username) : ToParameters(state.Record);
     }
 
     public async Task<V3BootstrapResponse?> GetBootstrapAsync(string username, CancellationToken ct = default)
@@ -101,18 +101,20 @@ public sealed class V3CryptoService
     {
         EnsurePrivateEnabled();
         ApplicationUser? user = await _accounts.FindAsync(username);
-        if (user is null)
+        if (user is null || await _accounts.IsLockedOutAsync(user))
         {
-            CryptographicOperations.ZeroMemory(authenticationKey);
-            return null;
-        }
-        if (await _accounts.IsLockedOutAsync(user))
-        {
+            RunDummyAuthentication(authenticationKey);
             CryptographicOperations.ZeroMemory(authenticationKey);
             return null;
         }
 
         using V3UserCryptoState? state = await _keyStore.LoadUserAsync(user.Id, ct);
+        if (state is null)
+        {
+            RunDummyAuthentication(authenticationKey);
+            CryptographicOperations.ZeroMemory(authenticationKey);
+            return null;
+        }
         bool valid = state is not null && V3AuthenticationVerifier.Verify(authenticationKey, state.Record.AuthenticationVerifier);
         CryptographicOperations.ZeroMemory(authenticationKey);
         if (!valid)
@@ -132,6 +134,9 @@ public sealed class V3CryptoService
         ValidateGuidId(request.VolumeId, nameof(request.VolumeId));
         V3Constants.ValidateKey(request.ServerUnlockKey, nameof(request.ServerUnlockKey));
         ValidateVolumeKeyEnvelope(request.WrappedE2eeVolumeKey, 1);
+        // ユーザー単位の鍵更新と同じ順序（user -> volume）でロックを取得する。
+        // これにより、ボリューム作成とパスワード変更の間で新規ボリュームが取りこぼされない。
+        using IDisposable userMutationLock = await _keyStore.AcquireUserLockAsync(ownerUserId, ct);
         using IDisposable mutationLock = await _keyStore.AcquireVolumeLockAsync(request.VolumeId, ct);
 
         using V3UserCryptoState? owner = await _keyStore.LoadUserAsync(ownerUserId, ct);
@@ -209,56 +214,65 @@ public sealed class V3CryptoService
             using IDisposable mutationLock = await _keyStore.AcquireUserLockAsync(userId, ct);
             using V3UserCryptoState? state = await _keyStore.LoadUserAsync(userId, ct);
             if (state is null) throw new InvalidOperationException("v3 ユーザー暗号レコードが見つかりません。");
-            IReadOnlyList<V3VolumeCryptoRecord> volumes = (await _keyStore.ListVolumesAsync(ct))
+            IReadOnlyList<string> volumeIds = (await _keyStore.ListVolumesAsync(ct))
                 .Where(v => v.UserWrappedServerKeys.ContainsKey(userId))
+                .Select(v => v.VolumeId)
+                .OrderBy(id => id, StringComparer.Ordinal)
                 .ToArray();
-            foreach (V3VolumeCryptoRecord volume in volumes)
-                EnsureVolumeEnabled(volume);
-            if (volumes.Any(v => !HasE2eeWrap(v, userId)))
-                throw new InvalidDataException("v3 ボリュームのE2EE鍵ラップが不足しています。");
-            IReadOnlyList<V3VolumeCryptoRecord> normalWrappedVolumes = volumes
-                .Where(v => v.UserWrappedE2eeKeys.ContainsKey(userId)).ToArray();
-            var requestedWraps = request.NewWrappedE2eeKeys
-                ?? new Dictionary<string, V3KeyEnvelope>(StringComparer.Ordinal);
-            if (requestedWraps.Count != normalWrappedVolumes.Count
-                || normalWrappedVolumes.Any(v => !requestedWraps.ContainsKey(v.VolumeId)))
-                throw new InvalidDataException("パスワード変更時のE2EE鍵ラップ集合が一致しません。");
-
-            foreach (V3VolumeCryptoRecord volume in volumes)
-            {
-                if (volume.UserWrappedE2eeKeys.ContainsKey(userId))
-                    ValidateVolumeKeyEnvelope(requestedWraps[volume.VolumeId], volume.E2eeKeyEpoch);
-                if (!string.Equals(volume.InstanceId, state.Record.InstanceId, StringComparison.Ordinal))
-                    throw new InvalidDataException("v3 InstanceId が一致しません。");
-            }
-
-            if (state.Record.EncryptedIdentityPrivateKeys.Count > 0
-                && request.EncryptedIdentityPrivateKeys is null)
-                throw new InvalidDataException("ClientUnlockKey変更時はIdentity Keyの再ラップが必要です。");
-            var requestedIdentityKeys = request.EncryptedIdentityPrivateKeys
-                ?? new List<V3EncryptedIdentityPrivateKeyRecord>();
-            var existingIdentityIds = state.Record.EncryptedIdentityPrivateKeys
-                .Select(item => item.KeyId).ToHashSet(StringComparer.Ordinal);
-            var requestedIdentityIds = requestedIdentityKeys
-                .Where(item => item is not null)
-                .Select(item => item.KeyId).ToHashSet(StringComparer.Ordinal);
-            if (existingIdentityIds.Count != requestedIdentityKeys.Count
-                || !existingIdentityIds.SetEquals(requestedIdentityIds))
-                throw new InvalidDataException("パスワード変更時のIdentity Key集合が一致しません。");
-            foreach (V3EncryptedIdentityPrivateKeyRecord identityKey in requestedIdentityKeys)
-            {
-                ValidateIdentityEnvelope(identityKey.Envelope);
-                V3IdentityPublicKeyRecord? publicKey = state.Record.IdentityPublicKeys
-                    .SingleOrDefault(key => string.Equals(key.KeyId, identityKey.KeyId, StringComparison.Ordinal));
-                if (publicKey is null || publicKey.KeyGeneration != identityKey.Envelope.KeyGeneration)
-                    throw new InvalidDataException("Identity Keyの世代または公開鍵が一致しません。");
-            }
-
-            var updatedVolumes = new List<(V3VolumeCryptoRecord Old, V3VolumeCryptoRecord Updated)>();
-            string verifier = V3AuthenticationVerifier.Hash(request.NewAuthenticationKey,
-                request.MemoryCostKiB, request.TimeCost, request.Parallelism);
+            List<IDisposable> volumeLocks = await AcquireVolumeLocksAsync(volumeIds, ct);
             try
             {
+                // ロック取得後に再読込する。Add/Revoke/Create は同じ順序でロックを
+                // 取得するため、この時点の全ラップ集合を一貫して更新できる。
+                IReadOnlyList<V3VolumeCryptoRecord> volumes = (await _keyStore.ListVolumesAsync(ct))
+                    .Where(v => v.UserWrappedServerKeys.ContainsKey(userId))
+                    .OrderBy(v => v.VolumeId, StringComparer.Ordinal)
+                    .ToArray();
+                foreach (V3VolumeCryptoRecord volume in volumes)
+                    EnsureVolumeEnabled(volume);
+                if (volumes.Any(v => !HasE2eeWrap(v, userId)))
+                    throw new InvalidDataException("v3 ボリュームのE2EE鍵ラップが不足しています。");
+                IReadOnlyList<V3VolumeCryptoRecord> normalWrappedVolumes = volumes
+                    .Where(v => v.UserWrappedE2eeKeys.ContainsKey(userId)).ToArray();
+                var requestedWraps = request.NewWrappedE2eeKeys
+                    ?? new Dictionary<string, V3KeyEnvelope>(StringComparer.Ordinal);
+                if (requestedWraps.Count != normalWrappedVolumes.Count
+                    || normalWrappedVolumes.Any(v => !requestedWraps.ContainsKey(v.VolumeId)))
+                    throw new InvalidDataException("パスワード変更時のE2EE鍵ラップ集合が一致しません。");
+
+                foreach (V3VolumeCryptoRecord volume in volumes)
+                {
+                    if (volume.UserWrappedE2eeKeys.ContainsKey(userId))
+                        ValidateVolumeKeyEnvelope(requestedWraps[volume.VolumeId], volume.E2eeKeyEpoch);
+                    if (!string.Equals(volume.InstanceId, state.Record.InstanceId, StringComparison.Ordinal))
+                        throw new InvalidDataException("v3 InstanceId が一致しません。");
+                }
+
+                if (state.Record.EncryptedIdentityPrivateKeys.Count > 0
+                    && request.EncryptedIdentityPrivateKeys is null)
+                    throw new InvalidDataException("ClientUnlockKey変更時はIdentity Keyの再ラップが必要です。");
+                var requestedIdentityKeys = request.EncryptedIdentityPrivateKeys
+                    ?? new List<V3EncryptedIdentityPrivateKeyRecord>();
+                var existingIdentityIds = state.Record.EncryptedIdentityPrivateKeys
+                    .Select(item => item.KeyId).ToHashSet(StringComparer.Ordinal);
+                var requestedIdentityIds = requestedIdentityKeys
+                    .Where(item => item is not null)
+                    .Select(item => item.KeyId).ToHashSet(StringComparer.Ordinal);
+                if (existingIdentityIds.Count != requestedIdentityKeys.Count
+                    || !existingIdentityIds.SetEquals(requestedIdentityIds))
+                    throw new InvalidDataException("パスワード変更時のIdentity Key集合が一致しません。");
+                foreach (V3EncryptedIdentityPrivateKeyRecord identityKey in requestedIdentityKeys)
+                {
+                    ValidateIdentityEnvelope(identityKey.Envelope);
+                    V3IdentityPublicKeyRecord? publicKey = state.Record.IdentityPublicKeys
+                        .SingleOrDefault(key => string.Equals(key.KeyId, identityKey.KeyId, StringComparison.Ordinal));
+                    if (publicKey is null || publicKey.KeyGeneration != identityKey.Envelope.KeyGeneration)
+                        throw new InvalidDataException("Identity Keyの世代または公開鍵が一致しません。");
+                }
+
+                var updatedVolumes = new List<(V3VolumeCryptoRecord Old, V3VolumeCryptoRecord Updated)>();
+                string verifier = V3AuthenticationVerifier.Hash(request.NewAuthenticationKey,
+                    request.MemoryCostKiB, request.TimeCost, request.Parallelism);
                 foreach (V3VolumeCryptoRecord volume in volumes)
                 {
                     byte[] serverVolumeKey = ServerKeyEnvelope.UnwrapServerVolumeKey(
@@ -307,11 +321,12 @@ public sealed class V3CryptoService
             }
             finally
             {
-                CryptographicOperations.ZeroMemory(request.NewAuthenticationKey);
+                DisposeLocks(volumeLocks);
             }
         }
         finally
         {
+            CryptographicOperations.ZeroMemory(request.NewAuthenticationKey);
             CryptographicOperations.ZeroMemory(request.OldServerUnlockKey);
             CryptographicOperations.ZeroMemory(request.NewServerUnlockKey);
             CryptographicOperations.ZeroMemory(request.NewPasswordSalt);
@@ -347,38 +362,46 @@ public sealed class V3CryptoService
         using IDisposable mutationLock = await _keyStore.AcquireUserLockAsync(userId, ct);
         using V3UserCryptoState? state = await _keyStore.LoadUserAsync(userId, ct);
         if (state is null) throw new InvalidOperationException("v3 ユーザー暗号レコードが見つかりません。");
-        var publicKeys = new List<V3IdentityPublicKeyRecord>();
-        var privateKeys = new List<V3EncryptedIdentityPrivateKeyRecord>();
+        var incomingPublicKeys = new Dictionary<string, V3IdentityPublicKeyRecord>(StringComparer.Ordinal);
+        var incomingPrivateKeys = new Dictionary<string, V3EncryptedIdentityPrivateKeyRecord>(StringComparer.Ordinal);
         foreach (V3IdentityPublicKeyRecord publicKey in request.PublicKeys)
         {
             ValidateIdentityPublicKey(publicKey);
-            if (publicKeys.Any(existing => string.Equals(existing.KeyId, publicKey.KeyId, StringComparison.Ordinal)))
+            if (!incomingPublicKeys.TryAdd(publicKey.KeyId, CloneIdentityPublicKey(publicKey)))
                 throw new InvalidDataException("v3 Identity Key ID が重複しています。");
-            publicKeys.Add(CloneIdentityPublicKey(publicKey));
         }
         foreach (V3EncryptedIdentityPrivateKeyRecord privateKey in request.EncryptedPrivateKeys)
         {
             if (privateKey is null || privateKey.Envelope is null
                 || string.IsNullOrWhiteSpace(privateKey.KeyId)
-                || !publicKeys.Any(publicKey => string.Equals(publicKey.KeyId, privateKey.KeyId, StringComparison.Ordinal)))
+                || !incomingPublicKeys.ContainsKey(privateKey.KeyId))
                 throw new InvalidDataException("v3 Identity Key の秘密鍵ラップが公開鍵と一致しません。");
             ValidateIdentityEnvelope(privateKey.Envelope);
-            privateKeys.Add(new V3EncryptedIdentityPrivateKeyRecord
-            {
-                KeyId = privateKey.KeyId,
-                Envelope = new V3KeyEnvelope
-                {
-                    Algorithm = privateKey.Envelope.Algorithm,
-                    Nonce = privateKey.Envelope.Nonce.ToArray(),
-                    Ciphertext = privateKey.Envelope.Ciphertext.ToArray(),
-                    Tag = privateKey.Envelope.Tag.ToArray(),
-                    KeyEpoch = privateKey.Envelope.KeyEpoch,
-                    KeyGeneration = privateKey.Envelope.KeyGeneration,
-                },
-            });
+            if (incomingPublicKeys[privateKey.KeyId].KeyGeneration != privateKey.Envelope.KeyGeneration)
+                throw new InvalidDataException("v3 Identity Key の世代が公開鍵と一致しません。");
+            if (!incomingPrivateKeys.TryAdd(privateKey.KeyId, CloneEncryptedIdentityKey(privateKey)))
+                throw new InvalidDataException("v3 Identity Key の秘密鍵ラップが重複しています。");
         }
-        state.Record.IdentityPublicKeys = publicKeys;
-        state.Record.EncryptedIdentityPrivateKeys = privateKeys;
+
+        var existingPublicKeys = state.Record.IdentityPublicKeys
+            .ToDictionary(key => key.KeyId, CloneIdentityPublicKey, StringComparer.Ordinal);
+        var existingPrivateKeys = state.Record.EncryptedIdentityPrivateKeys
+            .ToDictionary(key => key.KeyId, CloneEncryptedIdentityKey, StringComparer.Ordinal);
+        foreach (var pair in incomingPublicKeys)
+        {
+            if (existingPublicKeys.TryGetValue(pair.Key, out V3IdentityPublicKeyRecord? existing)
+                && !IdentityPublicKeyMaterialEquals(existing, pair.Value))
+                throw new InvalidDataException(
+                    "既存のIdentity Keyを同じKey IDで置き換えることはできません。新しいKey IDを使用してください。");
+            existingPublicKeys.TryAdd(pair.Key, pair.Value);
+        }
+        foreach (var pair in incomingPrivateKeys)
+            existingPrivateKeys[pair.Key] = pair.Value;
+
+        // 登録APIは1台分の鍵だけを送るクライアントもあるため、既存鍵を保持して追加・更新する。
+        // 削除は意図せず共有ボリュームを壊さないよう、このAPIでは行わない。
+        state.Record.IdentityPublicKeys = existingPublicKeys.Values.ToList();
+        state.Record.EncryptedIdentityPrivateKeys = existingPrivateKeys.Values.ToList();
         await _keyStore.SaveUserAsync(state.Record, state.ServerUserSecret, ct);
     }
 
@@ -392,60 +415,75 @@ public sealed class V3CryptoService
             using IDisposable mutationLock = await _keyStore.AcquireUserLockAsync(userId, ct);
             using V3UserCryptoState? state = await _keyStore.LoadUserAsync(userId, ct);
             if (state is null) throw new InvalidOperationException("v3 ユーザー暗号レコードが見つかりません。");
-            IReadOnlyList<V3VolumeCryptoRecord> volumes = (await _keyStore.ListVolumesAsync(ct))
-                .Where(volume => volume.UserWrappedServerKeys.ContainsKey(userId)).ToArray();
-            foreach (V3VolumeCryptoRecord volume in volumes)
-                EnsureVolumeEnabled(volume);
-            byte[] newSecret = ServerKeyEnvelope.GenerateServerUserSecret();
-            var updatedVolumes = new List<(V3VolumeCryptoRecord Old, V3VolumeCryptoRecord Updated)>();
+            IReadOnlyList<string> volumeIds = (await _keyStore.ListVolumesAsync(ct))
+                .Where(volume => volume.UserWrappedServerKeys.ContainsKey(userId))
+                .Select(volume => volume.VolumeId)
+                .OrderBy(id => id, StringComparer.Ordinal)
+                .ToArray();
+            List<IDisposable> volumeLocks = await AcquireVolumeLocksAsync(volumeIds, ct);
             try
             {
+                IReadOnlyList<V3VolumeCryptoRecord> volumes = (await _keyStore.ListVolumesAsync(ct))
+                    .Where(volume => volume.UserWrappedServerKeys.ContainsKey(userId))
+                    .OrderBy(volume => volume.VolumeId, StringComparer.Ordinal)
+                    .ToArray();
                 foreach (V3VolumeCryptoRecord volume in volumes)
-                {
-                    byte[] serverVolumeKey = ServerKeyEnvelope.UnwrapServerVolumeKey(
-                        volume.UserWrappedServerKeys[userId], request.ServerUnlockKey,
-                        state.ServerUserSecret, volume.InstanceId, userId,
-                        volume.VolumeId, volume.ServerKeyEpoch);
-                    try
-                    {
-                        V3VolumeCryptoRecord updated = CloneVolume(volume);
-                        updated.UserWrappedServerKeys[userId] = ServerKeyEnvelope.WrapServerVolumeKey(
-                            serverVolumeKey, request.ServerUnlockKey, newSecret,
-                            volume.InstanceId, userId, volume.VolumeId, volume.ServerKeyEpoch);
-                        updatedVolumes.Add((volume, updated));
-                    }
-                    finally
-                    {
-                        CryptographicOperations.ZeroMemory(serverVolumeKey);
-                    }
-                }
-
-                var saved = new List<(V3VolumeCryptoRecord Old, V3VolumeCryptoRecord Updated)>();
+                    EnsureVolumeEnabled(volume);
+                byte[] newSecret = ServerKeyEnvelope.GenerateServerUserSecret();
+                var updatedVolumes = new List<(V3VolumeCryptoRecord Old, V3VolumeCryptoRecord Updated)>();
                 try
                 {
-                    foreach (var pair in updatedVolumes)
+                    foreach (V3VolumeCryptoRecord volume in volumes)
                     {
-                        await _keyStore.SaveVolumeAsync(pair.Updated, ct);
-                        saved.Add(pair);
+                        byte[] serverVolumeKey = ServerKeyEnvelope.UnwrapServerVolumeKey(
+                            volume.UserWrappedServerKeys[userId], request.ServerUnlockKey,
+                            state.ServerUserSecret, volume.InstanceId, userId,
+                            volume.VolumeId, volume.ServerKeyEpoch);
+                        try
+                        {
+                            V3VolumeCryptoRecord updated = CloneVolume(volume);
+                            updated.UserWrappedServerKeys[userId] = ServerKeyEnvelope.WrapServerVolumeKey(
+                                serverVolumeKey, request.ServerUnlockKey, newSecret,
+                                volume.InstanceId, userId, volume.VolumeId, volume.ServerKeyEpoch);
+                            updatedVolumes.Add((volume, updated));
+                        }
+                        finally
+                        {
+                            CryptographicOperations.ZeroMemory(serverVolumeKey);
+                        }
                     }
-                    await _keyStore.SaveUserAsync(state.Record, newSecret, ct);
-                    _unlock.LockAllForUser(userId);
+
+                    var saved = new List<(V3VolumeCryptoRecord Old, V3VolumeCryptoRecord Updated)>();
+                    try
+                    {
+                        foreach (var pair in updatedVolumes)
+                        {
+                            await _keyStore.SaveVolumeAsync(pair.Updated, ct);
+                            saved.Add(pair);
+                        }
+                        await _keyStore.SaveUserAsync(state.Record, newSecret, ct);
+                        _unlock.LockAllForUser(userId);
+                    }
+                    catch
+                    {
+                        foreach (var pair in saved)
+                        {
+                            try { await _keyStore.SaveVolumeAsync(pair.Old, ct); }
+                            catch { /* 復旧失敗は監視対象とし、元の例外を優先する。 */ }
+                        }
+                        try { await _keyStore.SaveUserAsync(state.Record, state.ServerUserSecret, ct); }
+                        catch { /* 同上。 */ }
+                        throw;
+                    }
                 }
-                catch
+                finally
                 {
-                    foreach (var pair in saved)
-                    {
-                        try { await _keyStore.SaveVolumeAsync(pair.Old, ct); }
-                        catch { /* 復旧失敗は監視対象とし、元の例外を優先する。 */ }
-                    }
-                    try { await _keyStore.SaveUserAsync(state.Record, state.ServerUserSecret, ct); }
-                    catch { /* 同上。 */ }
-                    throw;
+                    CryptographicOperations.ZeroMemory(newSecret);
                 }
             }
             finally
             {
-                CryptographicOperations.ZeroMemory(newSecret);
+                DisposeLocks(volumeLocks);
             }
         }
         finally
@@ -524,12 +562,59 @@ public sealed class V3CryptoService
             || !volume.UserWrappedServerKeys.ContainsKey(userId)
             || !_unlock.IsUnlocked(sessionId, userId, volumeId))
             throw new UnauthorizedAccessException("v3 データアクセスにはサーバー鍵の解錠が必要です。");
-        return new V3FileInfoResponse(
-            file.CryptoFormatVersion, file.InstanceId, file.VolumeId, file.FileId,
-            file.FileName, file.FileLength, file.ClientFileKeyGeneration,
-            file.ServerFileKeyGeneration, file.WrappedClientFileDEK,
-            file.ChunkCount, file.ChunkManifest.Count,
-            file.ChunkManifest.Count == file.ChunkCount);
+        return ToFileInfo(file);
+    }
+
+    public async Task<IReadOnlyList<V3FileInfoResponse>> ListFilesAsync(
+        string userId, string volumeId, string sessionId, CancellationToken ct = default)
+    {
+        EnsurePrivateEnabled();
+        ValidateGuidId(volumeId, nameof(volumeId));
+        V3VolumeCryptoRecord volume = await _keyStore.LoadVolumeAsync(volumeId, ct)
+            ?? throw new InvalidOperationException("v3 ボリュームが見つかりません。");
+        EnsureVolumeEnabled(volume);
+        if (!HasE2eeWrap(volume, userId)
+            || !volume.UserWrappedServerKeys.ContainsKey(userId)
+            || !_unlock.IsUnlocked(sessionId, userId, volumeId))
+            throw new UnauthorizedAccessException("v3 データアクセスにはサーバー鍵の解錠が必要です。");
+
+        return (await _keyStore.ListFilesAsync(volumeId, ct))
+            .Select(file => ToFileInfo(file))
+            .ToArray();
+    }
+
+    public async Task DeleteFileAsync(
+        string userId, string volumeId, string fileId, string sessionId,
+        CancellationToken ct = default)
+    {
+        EnsurePrivateEnabled();
+        ValidateGuidId(volumeId, nameof(volumeId));
+        ValidateGuidId(fileId, nameof(fileId));
+        using IDisposable mutationLock = await _keyStore.AcquireVolumeLockAsync(volumeId, ct);
+        V3VolumeCryptoRecord volume = await _keyStore.LoadVolumeAsync(volumeId, ct)
+            ?? throw new InvalidOperationException("v3 ボリュームが見つかりません。");
+        EnsureVolumeEnabled(volume);
+        V3FileCryptoRecord file = await _keyStore.LoadFileAsync(volumeId, fileId, ct)
+            ?? throw new InvalidOperationException("v3 ファイルが見つかりません。");
+        if (!HasE2eeWrap(volume, userId)
+            || !volume.UserWrappedServerKeys.ContainsKey(userId)
+            || !_unlock.IsUnlocked(sessionId, userId, volumeId))
+            throw new UnauthorizedAccessException("v3 データアクセスにはサーバー鍵の解錠が必要です。");
+
+        // マニフェストを先に消す。物理削除が一部失敗しても、残ったオブジェクトは
+        // v3 GC が未参照オブジェクトとして安全に回収できる。
+        await _keyStore.DeleteFileAsync(volumeId, fileId, ct);
+        List<Exception> failures = [];
+        foreach (string objectId in file.ChunkManifest.Values
+            .Select(entry => entry.StorageObjectId)
+            .Distinct(StringComparer.Ordinal))
+        {
+            try { await _chunkStore.DeleteChunksAsync(StorageVolumeName(volumeId), objectId, ct); }
+            catch (OperationCanceledException) { throw; }
+            catch (Exception ex) { failures.Add(ex); }
+        }
+        if (failures.Count > 0)
+            throw new IOException("v3 ファイルのチャンクを完全に削除できませんでした。", new AggregateException(failures));
     }
 
     public async Task UploadInnerChunkAsync(
@@ -693,34 +778,43 @@ public sealed class V3CryptoService
         CancellationToken ct = default)
     {
         EnsureSharedEnabled();
-        using IDisposable mutationLock = await _keyStore.AcquireVolumeLockAsync(volumeId, ct);
-        V3VolumeCryptoRecord current = await _keyStore.LoadVolumeAsync(volumeId, ct)
-            ?? throw new InvalidOperationException("v3 ボリュームが見つかりません。");
-        if (!current.SharedMode || !current.UserWrappedServerKeys.ContainsKey(requesterUserId))
-            throw new UnauthorizedAccessException("共有ボリュームの認可済みユーザーだけが追加できます。");
-        if (current.UserWrappedServerKeys.ContainsKey(request.TargetUserId))
-            throw new InvalidOperationException("対象ユーザーは既に共有メンバーです。");
         ApplicationUser? targetAccount = await _accounts.FindByIdAsync(request.TargetUserId);
         if (targetAccount is null) throw new InvalidOperationException("対象ユーザーが見つかりません。");
+        List<IDisposable> userLocks = await AcquireUserLocksAsync(
+            [requesterUserId, request.TargetUserId], ct);
+        try
+        {
+            using IDisposable mutationLock = await _keyStore.AcquireVolumeLockAsync(volumeId, ct);
+            V3VolumeCryptoRecord current = await _keyStore.LoadVolumeAsync(volumeId, ct)
+                ?? throw new InvalidOperationException("v3 ボリュームが見つかりません。");
+            if (!current.SharedMode || !current.UserWrappedServerKeys.ContainsKey(requesterUserId))
+                throw new UnauthorizedAccessException("共有ボリュームの認可済みユーザーだけが追加できます。");
+            if (current.UserWrappedServerKeys.ContainsKey(request.TargetUserId))
+                throw new InvalidOperationException("対象ユーザーは既に共有メンバーです。");
 
-        if (request.WrappedHybridE2eeVolumeKey is null)
-            throw new CryptoSuiteDisabledException("Shared モードの鍵配送には複合KEMラップが必要です。");
-        ValidateHybridVolumeKeyEnvelope(request.WrappedHybridE2eeVolumeKey,
-            request.TargetUserId, volumeId, current.E2eeKeyEpoch, targetAccount.Id);
-        using V3UserCryptoState? targetCrypto = await _keyStore.LoadUserAsync(request.TargetUserId, ct);
-        if (targetCrypto is null
-            || !targetCrypto.Record.IdentityPublicKeys.Any(key =>
-                string.Equals(key.KeyId, request.WrappedHybridE2eeVolumeKey.IdentityKeyId, StringComparison.Ordinal)))
-            throw new InvalidDataException("対象ユーザーのIdentity Public Keyが登録されていません。");
+            if (request.WrappedHybridE2eeVolumeKey is null)
+                throw new CryptoSuiteDisabledException("Shared モードの鍵配送には複合KEMラップが必要です。");
+            ValidateHybridVolumeKeyEnvelope(request.WrappedHybridE2eeVolumeKey,
+                request.TargetUserId, volumeId, current.E2eeKeyEpoch, targetAccount.Id);
+            using V3UserCryptoState? targetCrypto = await _keyStore.LoadUserAsync(request.TargetUserId, ct);
+            if (targetCrypto is null
+                || !targetCrypto.Record.IdentityPublicKeys.Any(key =>
+                    string.Equals(key.KeyId, request.WrappedHybridE2eeVolumeKey.IdentityKeyId, StringComparison.Ordinal)))
+                throw new InvalidDataException("対象ユーザーのIdentity Public Keyが登録されていません。");
 
-        V3KeyEnvelope serverWrap = await _unlock.WrapServerVolumeKeyForUserAsync(
-            request.SessionId, requesterUserId, volumeId, request.TargetUserId,
-            request.TargetServerUnlockKey, ct);
-        var updated = CloneVolume(current);
-        updated.UserWrappedHybridE2eeKeys[request.TargetUserId] = request.WrappedHybridE2eeVolumeKey;
-        updated.UserWrappedServerKeys[request.TargetUserId] = serverWrap;
-        await _keyStore.SaveVolumeAsync(updated, ct);
-        return updated;
+            V3KeyEnvelope serverWrap = await _unlock.WrapServerVolumeKeyForUserAsync(
+                request.SessionId, requesterUserId, volumeId, request.TargetUserId,
+                request.TargetServerUnlockKey, ct);
+            var updated = CloneVolume(current);
+            updated.UserWrappedHybridE2eeKeys[request.TargetUserId] = request.WrappedHybridE2eeVolumeKey;
+            updated.UserWrappedServerKeys[request.TargetUserId] = serverWrap;
+            await _keyStore.SaveVolumeAsync(updated, ct);
+            return updated;
+        }
+        finally
+        {
+            DisposeLocks(userLocks);
+        }
     }
 
     public async Task<V3VolumeCryptoRecord> RevokeMemberAsync(
@@ -728,70 +822,139 @@ public sealed class V3CryptoService
         CancellationToken ct = default)
     {
         EnsureSharedEnabled();
-        using IDisposable mutationLock = await _keyStore.AcquireVolumeLockAsync(volumeId, ct);
-        V3VolumeCryptoRecord current = await _keyStore.LoadVolumeAsync(volumeId, ct)
+        V3VolumeCryptoRecord initial = await _keyStore.LoadVolumeAsync(volumeId, ct)
             ?? throw new InvalidOperationException("v3 ボリュームが見つかりません。");
-        if (!current.SharedMode || !current.UserWrappedServerKeys.ContainsKey(requesterUserId))
-            throw new UnauthorizedAccessException("共有ボリュームの認可済みユーザーだけが解除できます。");
-        if (string.Equals(current.OwnerUserId, request.TargetUserId, StringComparison.Ordinal))
-            throw new InvalidOperationException("オーナーは共有解除できません。");
-        if (!current.UserWrappedServerKeys.ContainsKey(request.TargetUserId))
-            throw new InvalidOperationException("対象ユーザーは共有メンバーではありません。");
-        if (await _keyStore.HasFilesAsync(volumeId, ct))
-            throw new InvalidOperationException(
-                "既存ファイルを安全に再暗号化できないため共有解除を拒否しました。全チャンクを新鍵で再暗号化してから再試行してください。");
-
-        int newE2eeEpoch = checked(current.E2eeKeyEpoch + 1);
-        int newServerEpoch = checked(current.ServerKeyEpoch + 1);
-        var remaining = current.UserWrappedServerKeys.Keys
-            .Where(id => !string.Equals(id, request.TargetUserId, StringComparison.Ordinal))
+        var lockedUserIds = initial.UserWrappedServerKeys.Keys
+            .Concat([requesterUserId, request.TargetUserId])
             .ToHashSet(StringComparer.Ordinal);
-        var newNormalWraps = request.UserWrappedE2eeKeys
-            ?? new Dictionary<string, V3KeyEnvelope>(StringComparer.Ordinal);
-        var newHybridWraps = request.UserWrappedHybridE2eeKeys
-            ?? new Dictionary<string, V3HybridE2eeVolumeKeyEnvelope>(StringComparer.Ordinal);
-        if (!remaining.SetEquals(newNormalWraps.Keys.Concat(newHybridWraps.Keys))
-            || newNormalWraps.Keys.Intersect(newHybridWraps.Keys, StringComparer.Ordinal).Any()
-            || !remaining.SetEquals(request.RemainingServerUnlockKeys.Keys))
-            throw new InvalidDataException("共有解除時の残存ユーザー鍵集合が一致しません。");
-        foreach (string userId in remaining)
-        {
-            if (newNormalWraps.TryGetValue(userId, out V3KeyEnvelope? normal))
-                ValidateEnvelopeKeyEpoch(normal, newE2eeEpoch);
-            else
-                ValidateHybridVolumeKeyEnvelope(newHybridWraps[userId], userId, volumeId, newE2eeEpoch, userId);
-        }
-
-        byte[] newServerVolumeKey = ServerKeyEnvelope.GenerateServerVolumeKey();
-        var updated = CloneVolume(current);
-        updated.E2eeKeyEpoch = newE2eeEpoch;
-        updated.ServerKeyEpoch = newServerEpoch;
-        updated.UserWrappedE2eeKeys = new(newNormalWraps, StringComparer.Ordinal);
-        updated.UserWrappedHybridE2eeKeys = new(newHybridWraps, StringComparer.Ordinal);
-        updated.UserWrappedServerKeys = new(StringComparer.Ordinal);
+        List<IDisposable> userLocks = await AcquireUserLocksAsync(lockedUserIds, ct);
         try
         {
+            using IDisposable mutationLock = await _keyStore.AcquireVolumeLockAsync(volumeId, ct);
+            V3VolumeCryptoRecord current = await _keyStore.LoadVolumeAsync(volumeId, ct)
+                ?? throw new InvalidOperationException("v3 ボリュームが見つかりません。");
+            if (current.UserWrappedServerKeys.Keys.Any(id => !lockedUserIds.Contains(id)))
+                throw new InvalidOperationException("共有メンバーが変更されました。もう一度実行してください。");
+            if (!current.SharedMode || !current.UserWrappedServerKeys.ContainsKey(requesterUserId))
+                throw new UnauthorizedAccessException("共有ボリュームの認可済みユーザーだけが解除できます。");
+            if (!_unlock.IsUnlocked(request.SessionId, requesterUserId, volumeId))
+                throw new UnauthorizedAccessException("共有解除にはサーバー鍵の解錠が必要です。");
+            if (string.Equals(current.OwnerUserId, request.TargetUserId, StringComparison.Ordinal))
+                throw new InvalidOperationException("オーナーは共有解除できません。");
+            if (!current.UserWrappedServerKeys.ContainsKey(request.TargetUserId))
+                throw new InvalidOperationException("対象ユーザーは共有メンバーではありません。");
+            if (await _keyStore.HasFilesAsync(volumeId, ct))
+                throw new InvalidOperationException(
+                    "既存ファイルを安全に再暗号化できないため共有解除を拒否しました。全チャンクを新鍵で再暗号化してから再試行してください。");
+
+            int newE2eeEpoch = checked(current.E2eeKeyEpoch + 1);
+            int newServerEpoch = checked(current.ServerKeyEpoch + 1);
+            var remaining = current.UserWrappedServerKeys.Keys
+                .Where(id => !string.Equals(id, request.TargetUserId, StringComparison.Ordinal))
+                .ToHashSet(StringComparer.Ordinal);
+            var newNormalWraps = request.UserWrappedE2eeKeys
+                ?? new Dictionary<string, V3KeyEnvelope>(StringComparer.Ordinal);
+            var newHybridWraps = request.UserWrappedHybridE2eeKeys
+                ?? new Dictionary<string, V3HybridE2eeVolumeKeyEnvelope>(StringComparer.Ordinal);
+            if (!remaining.SetEquals(newNormalWraps.Keys.Concat(newHybridWraps.Keys))
+                || newNormalWraps.Keys.Intersect(newHybridWraps.Keys, StringComparer.Ordinal).Any()
+                || !remaining.SetEquals(request.RemainingServerUnlockKeys.Keys))
+                throw new InvalidDataException("共有解除時の残存ユーザー鍵集合が一致しません。");
             foreach (string userId in remaining)
             {
-                using V3UserCryptoState? state = await _keyStore.LoadUserAsync(userId, ct);
-                if (state is null) throw new InvalidOperationException($"ユーザー '{userId}' の v3 レコードがありません。");
-                byte[] unlockKey = request.RemainingServerUnlockKeys[userId];
-                V3Constants.ValidateKey(unlockKey, nameof(request.RemainingServerUnlockKeys));
-                updated.UserWrappedServerKeys[userId] = ServerKeyEnvelope.WrapServerVolumeKey(
-                    newServerVolumeKey, unlockKey, state.ServerUserSecret,
-                    current.InstanceId, userId, volumeId, newServerEpoch);
-                CryptographicOperations.ZeroMemory(unlockKey);
+                if (newNormalWraps.TryGetValue(userId, out V3KeyEnvelope? normal))
+                    ValidateEnvelopeKeyEpoch(normal, newE2eeEpoch);
+                else
+                    ValidateHybridVolumeKeyEnvelope(newHybridWraps[userId], userId, volumeId, newE2eeEpoch, userId);
             }
-            await _keyStore.SaveVolumeAsync(updated, ct);
-            _unlock.LockAllForVolume(volumeId);
-            return updated;
+
+            byte[] newServerVolumeKey = ServerKeyEnvelope.GenerateServerVolumeKey();
+            var updated = CloneVolume(current);
+            updated.E2eeKeyEpoch = newE2eeEpoch;
+            updated.ServerKeyEpoch = newServerEpoch;
+            updated.UserWrappedE2eeKeys = new(newNormalWraps, StringComparer.Ordinal);
+            updated.UserWrappedHybridE2eeKeys = new(newHybridWraps, StringComparer.Ordinal);
+            updated.UserWrappedServerKeys = new(StringComparer.Ordinal);
+            try
+            {
+                foreach (string userId in remaining)
+                {
+                    using V3UserCryptoState? state = await _keyStore.LoadUserAsync(userId, ct);
+                    if (state is null) throw new InvalidOperationException($"ユーザー '{userId}' の v3 レコードがありません。");
+                    byte[] unlockKey = request.RemainingServerUnlockKeys[userId];
+                    V3Constants.ValidateKey(unlockKey, nameof(request.RemainingServerUnlockKeys));
+                    updated.UserWrappedServerKeys[userId] = ServerKeyEnvelope.WrapServerVolumeKey(
+                        newServerVolumeKey, unlockKey, state.ServerUserSecret,
+                        current.InstanceId, userId, volumeId, newServerEpoch);
+                    CryptographicOperations.ZeroMemory(unlockKey);
+                }
+                await _keyStore.SaveVolumeAsync(updated, ct);
+                _unlock.LockAllForVolume(volumeId);
+                return updated;
+            }
+            finally
+            {
+                CryptographicOperations.ZeroMemory(newServerVolumeKey);
+                foreach (byte[] unlockKey in request.RemainingServerUnlockKeys.Values)
+                    CryptographicOperations.ZeroMemory(unlockKey);
+            }
         }
         finally
         {
-            CryptographicOperations.ZeroMemory(newServerVolumeKey);
-            foreach (byte[] unlockKey in request.RemainingServerUnlockKeys.Values)
-                CryptographicOperations.ZeroMemory(unlockKey);
+            DisposeLocks(userLocks);
         }
+    }
+
+    private async Task<List<IDisposable>> AcquireUserLocksAsync(
+        IEnumerable<string> userIds, CancellationToken ct)
+    {
+        var locks = new List<IDisposable>();
+        try
+        {
+            foreach (string userId in userIds
+                .Distinct(StringComparer.Ordinal)
+                .OrderBy(id => id, StringComparer.Ordinal))
+            {
+                if (string.IsNullOrWhiteSpace(userId))
+                    throw new ArgumentException("ユーザーIDが空です。", nameof(userIds));
+                locks.Add(await _keyStore.AcquireUserLockAsync(userId, ct));
+            }
+            return locks;
+        }
+        catch
+        {
+            DisposeLocks(locks);
+            throw;
+        }
+    }
+
+    private async Task<List<IDisposable>> AcquireVolumeLocksAsync(
+        IEnumerable<string> volumeIds, CancellationToken ct)
+    {
+        var locks = new List<IDisposable>();
+        try
+        {
+            foreach (string volumeId in volumeIds
+                .Distinct(StringComparer.Ordinal)
+                .OrderBy(id => id, StringComparer.Ordinal))
+            {
+                if (string.IsNullOrWhiteSpace(volumeId))
+                    throw new ArgumentException("ボリュームIDが空です。", nameof(volumeIds));
+                locks.Add(await _keyStore.AcquireVolumeLockAsync(volumeId, ct));
+            }
+            return locks;
+        }
+        catch
+        {
+            DisposeLocks(locks);
+            throw;
+        }
+    }
+
+    private static void DisposeLocks(List<IDisposable> locks)
+    {
+        for (int index = locks.Count - 1; index >= 0; index--)
+            locks[index].Dispose();
     }
 
     private void EnsurePrivateEnabled(bool shared = false)
@@ -861,6 +1024,35 @@ public sealed class V3CryptoService
             record.PasswordSalt.ToArray(), record.KdfAlgorithm, record.KdfVersion,
             record.MemoryCostKiB, record.TimeCost, record.Parallelism,
             record.OutputLength, record.DerivationVersion);
+
+    private static V3FileInfoResponse ToFileInfo(V3FileCryptoRecord file)
+        => new(file.CryptoFormatVersion, file.InstanceId, file.VolumeId, file.FileId,
+            file.FileName, file.FileLength, file.ClientFileKeyGeneration,
+            file.ServerFileKeyGeneration, file.WrappedClientFileDEK,
+            file.ChunkCount, file.ChunkManifest.Count,
+            file.ChunkManifest.Count == file.ChunkCount);
+
+    private V3CryptoParametersResponse CreateDummyParameters(string username)
+    {
+        string instanceId = _options.CurrentValue.V3.InstanceId;
+        byte[] digest = SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(
+            $"CistaNAS/v3/dummy-parameters/{instanceId}/{username}"));
+        string dummyUserId = new Guid(digest.AsSpan(0, 16)).ToString();
+        return new(
+            V3Constants.CryptoFormatVersion,
+            instanceId,
+            dummyUserId,
+            digest,
+            V3Constants.PasswordKdfAlgorithm,
+            V3Constants.Argon2Version,
+            65536, 4, 4, V3Constants.KeySize, V3Constants.DerivationVersion);
+    }
+
+    private static void RunDummyAuthentication(ReadOnlySpan<byte> authenticationKey)
+    {
+        if (authenticationKey.Length != V3Constants.KeySize) return;
+        _ = V3AuthenticationVerifier.Hash(authenticationKey, 65536, 4, 4);
+    }
 
     private static V3VolumeCryptoRecord CloneVolume(V3VolumeCryptoRecord source)
         => new()
@@ -933,6 +1125,14 @@ public sealed class V3CryptoService
             KeyGeneration = source.KeyGeneration,
             IsTofuConfirmed = source.IsTofuConfirmed,
         };
+
+    private static bool IdentityPublicKeyMaterialEquals(
+        V3IdentityPublicKeyRecord left, V3IdentityPublicKeyRecord right)
+        => string.Equals(left.Algorithm, right.Algorithm, StringComparison.Ordinal)
+            && left.KeyGeneration == right.KeyGeneration
+            && left.PublicKey.AsSpan().SequenceEqual(right.PublicKey)
+            && string.Equals(left.FingerprintSha256, right.FingerprintSha256,
+                StringComparison.OrdinalIgnoreCase);
 
     private static V3EncryptedIdentityPrivateKeyRecord CloneEncryptedIdentityKey(
         V3EncryptedIdentityPrivateKeyRecord source)

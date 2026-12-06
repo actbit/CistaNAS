@@ -35,10 +35,25 @@ public sealed class V3KeyUsageLedger
 
     public (long Encryptions, long Bytes) GetUsage(string keyId)
     {
-        return _usage.TryGetValue(keyId, out var usage)
-            ? (usage.Encryptions, usage.Bytes)
-            : (0, 0);
+        if (!_usage.TryGetValue(keyId, out var usage)) return (0, 0);
+        lock (usage.Gate)
+            return (usage.Encryptions, usage.Bytes);
     }
 
     public void Clear(string keyId) => _usage.TryRemove(keyId, out _);
+
+    /// <summary>暗号化処理が失敗したときに、予約済み使用量を戻す。</summary>
+    public void Release(string keyId, int plaintextLength)
+    {
+        ArgumentException.ThrowIfNullOrEmpty(keyId);
+        ArgumentOutOfRangeException.ThrowIfNegative(plaintextLength);
+        if (!_usage.TryGetValue(keyId, out Usage? usage)) return;
+        lock (usage.Gate)
+        {
+            usage.Encryptions = Math.Max(0, usage.Encryptions - 1);
+            usage.Bytes = Math.Max(0, usage.Bytes - plaintextLength);
+            if (usage.Encryptions == 0 && usage.Bytes == 0)
+                _usage.TryRemove(new KeyValuePair<string, Usage>(keyId, usage));
+        }
+    }
 }

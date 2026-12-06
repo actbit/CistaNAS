@@ -1,4 +1,7 @@
 using System.Text.Json;
+using System.Security.Cryptography;
+using System.Text;
+using CistaNAS.Shared.Crypto.V3;
 using CistaNAS.Web.Configuration;
 using CistaNAS.Web.Models;
 using CistaNAS.Web.Services;
@@ -39,6 +42,9 @@ public sealed class ChunkGarbageCollector
     public async Task<ChunkGcReport> CollectAsync(
         string volumeName, bool dryRun = true, CancellationToken ct = default)
     {
+        if (IsV3VolumeName(volumeName))
+            return await CollectV3Async(volumeName, dryRun, ct);
+
         // GCはカタログ・ジャーナル・チャンクストアだけを扱うため、
         // パスワードを要求するサーバー暗号化Volumeも、マウントせずに安全に実行できる。
         // ヘッダは保存先から取得し、存在しない／壊れている場合は削除を行わない。
@@ -113,6 +119,108 @@ public sealed class ChunkGarbageCollector
 
         await SaveLedgerAsync(volumeName, ledger, ct);
         return new ChunkGcReport(false, candidates.Count, deleted, candidates, failed);
+    }
+
+    private async Task<ChunkGcReport> CollectV3Async(
+        string volumeName, bool dryRun, CancellationToken ct)
+    {
+        string hash = volumeName[3..];
+        if (hash.Length != 64 || hash.Any(ch => !Uri.IsHexDigit(ch)))
+            throw new FileServiceException("v3 ボリューム名が不正です。");
+
+        byte[] data = await _storage.ReadAsync($"v3/volumes/{hash}.json", ct)
+            ?? throw new FileServiceException("v3 ボリューム暗号レコードが見つかりません。");
+        var volume = JsonSerializer.Deserialize<V3VolumeCryptoRecord>(data, JsonOptions)
+            ?? throw new InvalidDataException("v3 ボリューム暗号レコードが不正です。");
+        string expectedHash = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(volume.VolumeId)));
+        if (volume.CryptoFormatVersion != V3Constants.CryptoFormatVersion
+            || !string.Equals(expectedHash, hash, StringComparison.OrdinalIgnoreCase))
+            throw new InvalidDataException("v3 ボリューム識別子と保存先が一致しません。");
+
+        // UploadInnerChunkAsync と同じロックを保持し、マニフェスト更新中の
+        // 新規オブジェクトを孤児として確定しないようにする。
+        using var volumeLock = await _storage.AcquireLockAsync(
+            $"v3/mutations/volume/{hash}", ct);
+        HashSet<string> referenced = await LoadReferencedV3ObjectsAsync(hash, volume.VolumeId, ct);
+        var objectIds = await ListObjectIdsAsync(volumeName, ct);
+        var now = DateTimeOffset.UtcNow;
+        const string ledgerName = "v3-chunk-gc-candidates.json";
+        var ledger = await LoadLedgerAsync(volumeName, ledgerName, ct);
+
+        foreach (string objectId in objectIds)
+        {
+            if (referenced.Contains(objectId))
+                ledger.Remove(objectId);
+            else
+                ledger.TryAdd(objectId, now);
+        }
+        foreach (string objectId in ledger.Keys
+            .Where(id => !objectIds.Contains(id, StringComparer.Ordinal)).ToList())
+            ledger.Remove(objectId);
+
+        var allCandidates = ledger
+            .Where(pair => !referenced.Contains(pair.Key))
+            .Select(pair => pair.Key)
+            .OrderBy(id => id, StringComparer.Ordinal)
+            .ToList();
+        var candidates = allCandidates
+            .Where(id => now - ledger[id] >= _holdPeriod)
+            .ToList();
+        if (dryRun)
+            return new ChunkGcReport(true, allCandidates.Count, 0, allCandidates, []);
+
+        referenced = await LoadReferencedV3ObjectsAsync(hash, volume.VolumeId, ct);
+        var failed = new List<string>();
+        int deleted = 0;
+        foreach (string objectId in candidates)
+        {
+            if (referenced.Contains(objectId))
+            {
+                ledger.Remove(objectId);
+                continue;
+            }
+            try
+            {
+                await DeleteWithRetryAsync(volumeName, objectId, ct);
+                ledger.Remove(objectId);
+                deleted++;
+            }
+            catch (OperationCanceledException) { throw; }
+            catch { failed.Add(objectId); }
+        }
+
+        await SaveLedgerAsync(volumeName, ledger, ledgerName, ct);
+        return new ChunkGcReport(false, candidates.Count, deleted, candidates, failed);
+    }
+
+    private static bool IsV3VolumeName(string volumeName)
+        => volumeName.Length == 67
+            && volumeName.StartsWith("v3-", StringComparison.Ordinal)
+            && volumeName[3..].All(Uri.IsHexDigit);
+
+    private async Task<HashSet<string>> LoadReferencedV3ObjectsAsync(
+        string volumeHash, string volumeId, CancellationToken ct)
+    {
+        var result = new HashSet<string>(StringComparer.Ordinal);
+        foreach (string path in await _storage.ListAsync($"v3/files/{volumeHash}/", ct))
+        {
+            if (!path.EndsWith(".json", StringComparison.Ordinal)) continue;
+            byte[] data = await _storage.ReadAsync(path, ct)
+                ?? throw new InvalidDataException("v3 ファイル暗号レコードが読み込めません。");
+            var file = JsonSerializer.Deserialize<V3FileCryptoRecord>(data, JsonOptions)
+                ?? throw new InvalidDataException("v3 ファイル暗号レコードが不正です。");
+            if (file.CryptoFormatVersion != V3Constants.CryptoFormatVersion
+                || !string.Equals(file.VolumeId, volumeId, StringComparison.Ordinal)
+                || file.ChunkManifest is null)
+                throw new InvalidDataException("v3 ファイル暗号レコードのボリューム識別子が一致しません。");
+            foreach (V3ChunkManifestEntry entry in file.ChunkManifest.Values)
+            {
+                if (string.IsNullOrWhiteSpace(entry.StorageObjectId))
+                    throw new InvalidDataException("v3 ファイルマニフェストに空のストレージオブジェクトがあります。");
+                result.Add(entry.StorageObjectId);
+            }
+        }
+        return result;
     }
 
     private async Task DeleteWithRetryAsync(string volumeName, string objectId, CancellationToken ct)
@@ -190,8 +298,12 @@ public sealed class ChunkGarbageCollector
 
     private async Task<Dictionary<string, DateTimeOffset>> LoadLedgerAsync(
         string volumeName, CancellationToken ct)
+        => await LoadLedgerAsync(volumeName, CandidateFileName, ct);
+
+    private async Task<Dictionary<string, DateTimeOffset>> LoadLedgerAsync(
+        string volumeName, string candidateFileName, CancellationToken ct)
     {
-        byte[]? data = await _storage.ReadAsync($"{volumeName}/{CandidateFileName}", ct);
+        byte[]? data = await _storage.ReadAsync($"{volumeName}/{candidateFileName}", ct);
         if (data is null) return new(StringComparer.Ordinal);
         return JsonSerializer.Deserialize<Dictionary<string, DateTimeOffset>>(data, JsonOptions)
             ?? throw new InvalidDataException("GC候補台帳が不正なため、GCを中止しました。");
@@ -199,11 +311,16 @@ public sealed class ChunkGarbageCollector
 
     private async Task SaveLedgerAsync(
         string volumeName, Dictionary<string, DateTimeOffset> ledger, CancellationToken ct)
+        => await SaveLedgerAsync(volumeName, ledger, CandidateFileName, ct);
+
+    private async Task SaveLedgerAsync(
+        string volumeName, Dictionary<string, DateTimeOffset> ledger,
+        string candidateFileName, CancellationToken ct)
     {
         using var ms = new MemoryStream();
         JsonSerializer.Serialize(ms, ledger, JsonOptions);
         ms.Position = 0;
-        await _storage.WriteAtomicAsync($"{volumeName}/{CandidateFileName}", ms, ct);
+        await _storage.WriteAtomicAsync($"{volumeName}/{candidateFileName}", ms, ct);
     }
 
     private sealed class PlainCatalog

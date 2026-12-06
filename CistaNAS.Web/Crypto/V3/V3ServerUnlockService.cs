@@ -183,6 +183,23 @@ public sealed class V3ServerUnlockService : IDisposable
         return count;
     }
 
+    public int LockAllForUserAndVolume(string userId, string volumeId)
+    {
+        int count = 0;
+        foreach (var pair in _sessions)
+        {
+            if (!string.Equals(pair.Value.UserId, userId, StringComparison.Ordinal)
+                || !string.Equals(pair.Value.VolumeId, volumeId, StringComparison.Ordinal))
+                continue;
+            if (_sessions.TryRemove(pair.Key, out UnlockSession? removed))
+            {
+                removed.Dispose();
+                count++;
+            }
+        }
+        return count;
+    }
+
     public async Task<V3KeyEnvelope> WrapServerVolumeKeyForUserAsync(
         string sessionId, string requesterUserId, string volumeId,
         string targetUserId, byte[] targetServerUnlockKey, CancellationToken ct = default)
@@ -208,6 +225,8 @@ public sealed class V3ServerUnlockService : IDisposable
 
             lock (session.Gate)
             {
+                if (session.Revoked || session.ExpiresAt <= DateTimeOffset.UtcNow)
+                    throw new UnauthorizedAccessException("サーバー解錠セッションが無効です。");
                 return ServerKeyEnvelope.WrapServerVolumeKey(
                     session.ServerVolumeKey, targetServerUnlockKey, target.ServerUserSecret,
                     volume.InstanceId, targetUserId, volumeId, volume.ServerKeyEpoch);

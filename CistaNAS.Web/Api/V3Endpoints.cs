@@ -19,7 +19,7 @@ public static class V3Endpoints
             try
             {
                 var result = await crypto.GetParametersAsync(username, ctx.RequestAborted);
-                return result is null ? Results.NotFound() : Results.Ok(result);
+                return Results.Ok(result);
             }
             catch (CryptoSuiteDisabledException ex) { return Results.Json(new { error = ex.Message }, statusCode: 503); }
         }).AllowAnonymous().RequireRateLimiting("auth");
@@ -146,6 +146,27 @@ public static class V3Endpoints
             catch (InvalidOperationException ex) { return Results.BadRequest(new { error = ex.Message }); }
         });
 
+        secured.MapGet("/volumes/{volumeId}/files", async (
+            string volumeId, V3CryptoService crypto, AccountService accounts, HttpContext ctx) =>
+            await Run(ctx, async () =>
+            {
+                var user = await accounts.FindAsync(CurrentUsername(ctx))
+                    ?? throw new UnauthorizedAccessException();
+                return await crypto.ListFilesAsync(user.Id, volumeId,
+                    SessionHeader(ctx), ctx.RequestAborted);
+            }));
+
+        secured.MapDelete("/volumes/{volumeId}/files/{fileId}", async (
+            string volumeId, string fileId, V3CryptoService crypto,
+            AccountService accounts, HttpContext ctx) =>
+            await Run(ctx, async () =>
+            {
+                var user = await accounts.FindAsync(CurrentUsername(ctx))
+                    ?? throw new UnauthorizedAccessException();
+                await crypto.DeleteFileAsync(user.Id, volumeId, fileId,
+                    SessionHeader(ctx), ctx.RequestAborted);
+            }));
+
         secured.MapPut("/volumes/{volumeId}/files/{fileId}/chunks/{chunkIndex}", async (
             string volumeId, string fileId, int chunkIndex, V3CryptoService crypto,
             AccountService accounts, HttpContext ctx) =>
@@ -177,6 +198,20 @@ public static class V3Endpoints
                     ?? throw new UnauthorizedAccessException();
                 byte[] inner = await crypto.DownloadInnerChunkAsync(user.Id, volumeId, fileId,
                     SessionHeader(ctx), chunkIndex, ctx.RequestAborted);
+                // クライアントがレスポンスを要求チャンクに結び付けられるよう、
+                // サーバーが検証したコミット済みrevisionを返す。
+                // DownloadInnerChunkAsync がマニフェスト照合済みの本文を返すため、
+                // その検証済みコンテキストからrevisionだけを専用ヘッダーで返す。
+                V3InnerChunkEnvelope parsed = OuterChunkCrypto.ParseInner(inner);
+                try
+                {
+                    ctx.Response.Headers["X-CistaNAS-V3-Revision"] =
+                        parsed.Context.Revision.ToString(System.Globalization.CultureInfo.InvariantCulture);
+                }
+                finally
+                {
+                    OuterChunkCrypto.Clear(parsed);
+                }
                 return Results.File(inner, "application/octet-stream");
             }
             catch (CryptoSuiteDisabledException ex) { return Results.Json(new { error = ex.Message }, statusCode: 503); }
@@ -209,10 +244,9 @@ public static class V3Endpoints
         secured.MapPost("/volumes/{volumeId}/sessions/lock-all", async (
             string volumeId, V3ServerUnlockService unlock, AccountService accounts, HttpContext ctx) =>
         {
-            _ = volumeId;
             var user = await accounts.FindAsync(CurrentUsername(ctx));
             if (user is null) return Results.Unauthorized();
-            return Results.Ok(new { lockedSessions = unlock.LockAllForUser(user.Id) });
+            return Results.Ok(new { lockedSessions = unlock.LockAllForUserAndVolume(user.Id, volumeId) });
         });
 
         return v3;

@@ -6,7 +6,8 @@ using CistaNAS.Web.Storage;
 
 namespace CistaNAS.Tests;
 
-public partial class MinIOStorageE2ETests
+// RustFS object-version cleanup regressions.
+public partial class RustFsStorageE2ETests
 {
     [Fact]
     public async Task S3_12_ChunkListing_ExcludesOtherGenerationsAndNonCanonicalKeys()
@@ -16,11 +17,11 @@ public partial class MinIOStorageE2ETests
     }
 
     private S3StorageProvider CreateStorage(string? prefix = null) => new(
-        MinIOFixture.Bucket, "us-east-1", fixture.MinIOEndpoint, prefix,
-        new AmazonS3Client("minioadmin", "minioadmin", new AmazonS3Config
+        RustFsFixture.Bucket, "us-east-1", fixture.RustFsEndpoint, prefix,
+        new AmazonS3Client(RustFsFixture.AccessKey, RustFsFixture.SecretKey, new AmazonS3Config
         {
             RegionEndpoint = Amazon.RegionEndpoint.USEast1,
-            ServiceURL = fixture.MinIOEndpoint,
+            ServiceURL = fixture.RustFsEndpoint,
             ForcePathStyle = true,
         }));
 
@@ -30,10 +31,10 @@ public partial class MinIOStorageE2ETests
         string volume = "s3-cleanup-" + Guid.NewGuid().ToString("N");
         byte[] masterKey = RandomNumberGenerator.GetBytes(32);
         byte[] salt = RandomNumberGenerator.GetBytes(16);
-        byte[] kek = E2eeCrypto.DeriveKek(MinIOFixture.Username, MinIOFixture.Password, salt, 1000);
+        byte[] kek = E2eeCrypto.DeriveKek(RustFsFixture.Username, RustFsFixture.Password, salt, 1000);
         var (nonce, ciphertext, tag) = E2eeCrypto.WrapMasterKey(masterKey, kek);
         CryptographicOperations.ZeroMemory(kek);
-        await Api.CreateVolumeAsync(volume, MinIOFixture.Username, nonce, ciphertext, tag, salt, 1000);
+        await Api.CreateVolumeAsync(volume, RustFsFixture.Username, nonce, ciphertext, tag, salt, 1000);
         byte[] fileSalt = E2eeCrypto.GenerateFileSalt();
         byte[] fileKey = E2eeCrypto.DeriveFileKey(masterKey, fileSalt);
         byte[] original = E2eeCrypto.EncryptChunk(new byte[64], fileKey, 0, fileSalt, isFirstChunk: true);
@@ -69,7 +70,7 @@ public partial class MinIOStorageE2ETests
         using var auth = CreateAuthClient();
         using var created = await auth.PostAsJsonAsync("/api/v1/volumes/", new
         {
-            name = volume, username = MinIOFixture.Username, password = "f", encrypted = true,
+            name = volume, username = RustFsFixture.Username, password = "f", encrypted = true,
         });
         created.EnsureSuccessStatusCode();
         await using var storage = CreateStorage();

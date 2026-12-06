@@ -44,6 +44,22 @@ public sealed class VolumeMetadataStore(IStorageProvider storage)
         return volumes.ToList();
     }
 
+    public async Task<IReadOnlyList<string>> ListV3VolumeNamesAsync(CancellationToken ct = default)
+    {
+        const string prefix = "v3/volumes/";
+        var volumes = new HashSet<string>(StringComparer.Ordinal);
+        foreach (string blob in await storage.ListAsync(prefix, ct))
+        {
+            if (!blob.StartsWith(prefix, StringComparison.Ordinal)
+                || !blob.EndsWith(".json", StringComparison.Ordinal))
+                continue;
+            string hash = blob[prefix.Length..^5];
+            if (hash.Length == 64 && hash.All(Uri.IsHexDigit))
+                volumes.Add("v3-" + hash);
+        }
+        return volumes.OrderBy(name => name, StringComparer.Ordinal).ToArray();
+    }
+
     public async Task DeleteAsync(string volumeName, CancellationToken ct = default)
         => await storage.DeleteAsync($"{volumeName}/{VolumeHeader.FileName}", ct);
 

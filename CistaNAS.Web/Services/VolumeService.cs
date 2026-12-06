@@ -146,8 +146,15 @@ public sealed partial class VolumeService : IAsyncDisposable
     /// バックグラウンド監査・GCは、暗号化ボリュームを勝手にマウントせずに
     /// 保存済みメタデータを調べる必要があるため、マウント状態とは分離する。
     /// </summary>
-    public Task<IReadOnlyList<string>> ListStoredVolumeNamesAsync(CancellationToken ct = default)
-        => _metaStore.ListVolumeNamesAsync(ct);
+    public async Task<IReadOnlyList<string>> ListStoredVolumeNamesAsync(CancellationToken ct = default)
+    {
+        var legacy = await _metaStore.ListVolumeNamesAsync(ct);
+        var v3 = await _metaStore.ListV3VolumeNamesAsync(ct);
+        return legacy.Concat(v3)
+            .Distinct(StringComparer.Ordinal)
+            .OrderBy(name => name, StringComparer.Ordinal)
+            .ToArray();
+    }
 
     /// <summary>保存済みVolumeHeaderを取得する。存在しない場合は例外。</summary>
     public async Task<VolumeHeader> GetStoredHeaderAsync(string name, CancellationToken ct = default)

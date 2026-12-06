@@ -66,7 +66,7 @@ public sealed class DatabaseOptions
     /// <summary>s3: リージョン。azureblob: 接続文字列。gcs: 未使用。</summary>
     public string? RegionOrConnectionString { get; set; }
 
-    /// <summary>s3: エンドポイント上書き（MinIO 等）。</summary>
+    /// <summary>s3: エンドポイント上書き（RustFS 等）。</summary>
     public string? EndpointOverride { get; set; }
 
     /// <summary>オブジェクトストレージ内の DB ファイルパス（デフォルト "cista.db"）。</summary>
@@ -104,7 +104,7 @@ public sealed class StorageOptions
     /// <summary>S3: リージョン。Azure: 接続文字列。GCS: 未使用（ADC 使用）。</summary>
     public string? RegionOrConnectionString { get; set; }
 
-    /// <summary>S3: エンドポイント上書き（MinIO, LocalStack 等）。</summary>
+    /// <summary>S3: エンドポイント上書き（RustFS, LocalStack 等）。</summary>
     public string? EndpointOverride { get; set; }
 
     /// <summary>バケット/コンテナ内のプレフィックス（例: "instance-1/"）。</summary>
