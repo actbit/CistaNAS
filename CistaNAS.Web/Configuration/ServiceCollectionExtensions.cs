@@ -77,6 +77,8 @@ public static class ServiceCollectionExtensions
         services.AddScoped<ChunkGarbageCollector>();
         services.AddSingleton<VolumeIntegrityAuditService>();
         services.AddHostedService(sp => sp.GetRequiredService<VolumeIntegrityAuditService>());
+        services.AddSingleton<AutoBackupService>();
+        services.AddHostedService(sp => sp.GetRequiredService<AutoBackupService>());
         services.AddSingleton<ChunkGarbageCollectionService>();
         services.AddHostedService(sp => sp.GetRequiredService<ChunkGarbageCollectionService>());
         services.AddSingleton<E2eeWriteLeaseService>();

@@ -11,6 +11,7 @@
 @inject E2eeKeyResolverService KeyResolver
 @inject EncryptionSettingsClient EncSettingsApi
 @inject ApplicationUpdateApiClient UpdateApi
+@inject AutoBackupApiClient BackupApi
 @inject IJSRuntime JS
 @inject NavigationManager Nav
 
@@ -178,6 +179,47 @@ else
                     }
                     <button class="btn btn-outline-secondary btn-sm ms-2" disabled="@_updateLoading" @onclick="HandleCheckApplicationUpdate">
                         @(_updateLoading ? "確認中..." : "更新を確認")
+                    </button>
+                }
+            </div>
+        </div>
+
+        <!-- 自動バックアップ (admin) -->
+        <div class="card mb-4">
+            <div class="card-header">自動バックアップ</div>
+            <div class="card-body">
+                @if (_backupStatus is null)
+                {
+                    <p class="text-muted">バックアップ状態を取得できませんでした。</p>
+                }
+                else
+                {
+                    <dl class="row mb-3">
+                        <dt class="col-sm-4">状態</dt>
+                        <dd class="col-sm-8">@(_backupStatus.Enabled ? "有効" : "無効（設定が必要）")</dd>
+                        <dt class="col-sm-4">バックアップ先</dt>
+                        <dd class="col-sm-8"><code>@(_backupStatus.DestinationPath ?? "未設定")</code></dd>
+                        <dt class="col-sm-4">実行間隔 / 保持世代</dt>
+                        <dd class="col-sm-8">@_backupStatus.IntervalHours 時間 / @_backupStatus.RetentionCount 世代</dd>
+                        <dt class="col-sm-4">最後の成功</dt>
+                        <dd class="col-sm-8">@FormatBackupTime(_backupStatus.LastSuccessfulBackupAt)</dd>
+                        <dt class="col-sm-4">保存済み世代</dt>
+                        <dd class="col-sm-8">@_backupStatus.SnapshotCount</dd>
+                    </dl>
+                    @if (_backupError is not null)
+                    {
+                        <div class="alert alert-danger">@_backupError</div>
+                    }
+                    @if (!_backupStatus.Enabled)
+                    {
+                        <p class="form-text">
+                            <code>CistaNas:Backup:Enabled=true</code> と
+                            <code>CistaNas:Backup:DestinationPath</code> を設定してください。
+                            バックアップ先はデータ本体とは別ディスクを推奨します。
+                        </p>
+                    }
+                    <button class="btn btn-outline-primary" disabled="@_backupLoading" @onclick="HandleRunBackup">
+                        @(_backupLoading ? "バックアップ中..." : "今すぐバックアップ")
                     </button>
                 }
             </div>
@@ -482,6 +524,11 @@ else
     private bool _updateLoading;
     private string? _updateError;
 
+    // 自動バックアップ
+    private AutoBackupStatus? _backupStatus;
+    private bool _backupLoading;
+    private string? _backupError;
+
     protected override async Task OnInitializedAsync()
     {
         Auth.StateChanged += OnAuthStateChanged;
@@ -497,6 +544,7 @@ else
             try { _users = await AccountApi.ListWithRolesAsync(); } catch { }
             try { _globalSharingEnabled = await EncSettingsApi.GetSharingEnabledAsync(); } catch { }
             await LoadApplicationUpdate();
+            await LoadAutoBackup();
         }
 
         try { _groups = await GroupApi.ListGroupsAsync(); } catch { }
@@ -572,6 +620,42 @@ else
             _updateLoading = false;
         }
     }
+
+    private async Task LoadAutoBackup()
+    {
+        _backupError = null;
+        try
+        {
+            _backupStatus = await BackupApi.GetStatusAsync();
+        }
+        catch (Exception ex)
+        {
+            _backupError = $"バックアップ状態の取得に失敗しました: {ex.Message}";
+        }
+    }
+
+    private async Task HandleRunBackup()
+    {
+        if (_backupLoading) return;
+        _backupLoading = true;
+        _backupError = null;
+        try
+        {
+            _backupStatus = await BackupApi.RunOnceAsync();
+        }
+        catch (Exception ex)
+        {
+            _backupError = $"バックアップに失敗しました: {ex.Message}";
+            try { _backupStatus = await BackupApi.GetStatusAsync(); } catch { }
+        }
+        finally
+        {
+            _backupLoading = false;
+        }
+    }
+
+    private static string FormatBackupTime(DateTimeOffset? timestamp)
+        => timestamp is null ? "未実行" : timestamp.Value.ToLocalTime().ToString("g");
 
     // ---- パスワード変更 ----
 
