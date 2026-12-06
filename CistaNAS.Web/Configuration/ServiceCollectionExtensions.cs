@@ -105,6 +105,10 @@ public static class ServiceCollectionExtensions
                 services.AddDbContext<AppDbContext>(o =>
                     o.UseNpgsql(db.ConnectionString,
                         b => b.MigrationsAssembly(PostgreSqlMigrationsAssembly)));
+                // CockroachDB などの PostgreSQL 互換サービスがアイドル状態で
+                // リソースを停止・削除する構成でも、定期的な SELECT 1 で接続先を維持する。
+                services.AddSingleton<PostgreSqlKeepAliveService>();
+                services.AddHostedService(sp => sp.GetRequiredService<PostgreSqlKeepAliveService>());
                 break;
 
             case "s3":
