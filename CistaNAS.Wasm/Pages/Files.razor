@@ -124,7 +124,7 @@ else
                                     {
                                         <button class="btn btn-sm btn-outline-success me-1"
                                                 disabled="@f.Downloading"
-                                                @onclick="() => PreviewMedia(f.PlainName)">プレビュー</button>
+                                                @onclick="() => SelectPreviewAsync(f.PlainName, f.Entry.FileId)">プレビュー</button>
                                     }
                                     <button class="btn btn-sm btn-outline-primary me-1"
                                             disabled="@f.Downloading"
@@ -236,6 +236,8 @@ else
 
     // メディアプレビュー
     private string? _selectedFile;
+    private string? _selectedFileId;
+    private CancellationTokenSource? _previewCancellation;
     private string _previewElementId = "";
     private long _previewGeneration;
     private bool _previewSetupPending;
@@ -461,7 +463,8 @@ else
                 // 共有 v2: GroupKey（保持する最新 epoch）で per-file DEK をラップしてアップロード
                 int currentEpoch = _groupKeysByEpoch.Keys.Max();
                 await Transfer.UploadV2Async(VolumeName, file.Name, stream, file.Size, _e2eeChunkSize,
-                    new E2eeV2KeyContext(_volumeId, currentEpoch, _groupKeysByEpoch[currentEpoch]), ct: _operations.Token);
+                    new E2eeV2KeyContext(_volumeId, currentEpoch, _groupKeysByEpoch[currentEpoch]), ct: _operations.Token,
+                    groupKeysByEpoch: _groupKeysByEpoch, masterKeyHandle: _masterKeyHandle);
             }
             else
             {
@@ -564,7 +567,9 @@ else
 
     // ---- メディアプレビュー ----
 
-    private async Task PreviewMedia(string fileName)
+    private Task PreviewMedia(string fileName) => SelectPreviewAsync(fileName, null);
+
+    private async Task SelectPreviewAsync(string fileName, string? fileId)
     {
         long version = Auth.AuthenticationVersion;
         Task closing = ClosePreview();
@@ -573,6 +578,8 @@ else
         if (_disposed || !Auth.IsLoggedIn || version != Auth.AuthenticationVersion
             || generation != _previewGeneration) return;
         _selectedFile = fileName;
+        _selectedFileId = fileId;
+        _previewCancellation = CancellationTokenSource.CreateLinkedTokenSource(_operations.Token);
         _previewElementId = $"media-{Guid.NewGuid():N}";
         _previewSetupPending = true;
     }
@@ -607,17 +614,57 @@ else
     private async Task SetupE2eePlayer(string fileName, string volume, string elementId, long version)
     {
         var mimeType = MediaHelper.GetMimeType(fileName);
-        var e2eeItem = _e2eeFiles.FirstOrDefault(f => f.PlainName == fileName);
+        var e2eeItem = _e2eeFiles.FirstOrDefault(f => f.Entry.FileId == _selectedFileId);
         if (e2eeItem is null)
             throw new InvalidOperationException("ファイル情報が見つかりません。");
 
-        // 共有 v2 のチャンクは per-file DEK + v2 AAD のため、masterKey ストリーミングでは再生できない
-        if (e2eeItem.Entry.KeyEpoch >= 1)
+        var masterKeyHandle = _masterKeyHandle ?? VolumeMountService.GetE2eeKeyHandle(volume);
+        if (e2eeItem.Entry.KeyEpoch == 0 && string.IsNullOrEmpty(masterKeyHandle))
+            throw new InvalidOperationException("ボリュームをロック解除してください。");
+
+        // Keep decryption on the client and request only one v5 chunk at a time.
+        if (volume.StartsWith("group__", StringComparison.Ordinal) || e2eeItem.Entry.KeyEpoch >= 1)
         {
-            throw new NotSupportedException("共有 v2 のファイルはブラウザ内プレビューに対応していません。");
+            var entry = e2eeItem.Entry;
+            var ct = _previewCancellation!.Token;
+            var volumeId = _volumeId;
+            long expected = E2eeFileTransferService.GetPlainLength(entry);
+            string? fileKey = entry.KeyEpoch == 0 ? null : await Transfer.UnwrapFileKeyAsync(
+                volumeId ?? throw new InvalidOperationException("共有鍵がありません。"), entry, _groupKeysByEpoch);
+            EnsureActivePreview(elementId, version);
+            int index = 0;
+            long remaining = expected;
+            string salt = "";
+            async Task<string?> NextChunk()
+            {
+                ct.ThrowIfCancellationRequested();
+                EnsureActivePreview(elementId, version);
+                if (index == entry.ChunkCount) return null;
+                var (data, revision, epoch) = await E2eeApi.DownloadChunkAsync(volume, entry.FileId, index, ct);
+                EnsureActivePreview(elementId, version);
+                if (index == 0) salt = Convert.ToBase64String(data, 0, 16);
+                var encoded = Convert.ToBase64String(data);
+                byte[] bytes = fileKey is null
+                    ? await E2ee.DecryptChunk(encoded, masterKeyHandle!, index, salt, revision)
+                    : await E2ee.DecryptChunkV2(encoded, fileKey, index, revision,
+                        epoch > 0 ? epoch : entry.KeyEpoch, volumeId!, entry.FileId, salt);
+                try
+                {
+                    ct.ThrowIfCancellationRequested();
+                    EnsureActivePreview(elementId, version);
+                    remaining -= bytes.Length;
+                    if (remaining < 0 || (++index == entry.ChunkCount && remaining != 0))
+                        throw new InvalidDataException("プレビューのファイルサイズが一致しません。");
+                    return Convert.ToBase64String(bytes);
+                }
+                finally { CryptographicOperations.ZeroMemory(bytes); }
+            }
+
+            using var reader = DotNetObjectReference.Create(new PreviewReader(NextChunk));
+            await JS.InvokeVoidAsync("cistaMedia.streamClient", elementId, mimeType, reader, expected);
+            return;
         }
 
-        var masterKeyHandle = _masterKeyHandle ?? VolumeMountService.GetE2eeKeyHandle(volume);
         if (string.IsNullOrEmpty(masterKeyHandle))
             throw new InvalidOperationException("ボリュームをロック解除してください。");
         var (chunk0Data, _, _) = await E2eeApi.DownloadChunkAsync(volume, e2eeItem.Entry.FileId, 0);
@@ -639,6 +686,12 @@ else
         });
     }
 
+    private sealed class PreviewReader(Func<Task<string?>> next)
+    {
+        [JSInvokable]
+        public Task<string?> ReadNext() => next();
+    }
+
     private void EnsureActivePreview(string elementId, long version)
     {
         EnsureActiveSession(version);
@@ -651,6 +704,10 @@ else
         string elementId = _previewElementId;
         _previewElementId = "";
         _selectedFile = null;
+        _selectedFileId = null;
+        _previewCancellation?.Cancel();
+        _previewCancellation?.Dispose();
+        _previewCancellation = null;
         _previewSetupPending = false;
         if (elementId.Length > 0) _previewStop = StopPreviewAsync(elementId);
         return _previewStop;

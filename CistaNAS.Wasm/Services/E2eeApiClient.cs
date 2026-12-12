@@ -1,4 +1,6 @@
 using System.Net.Http.Json;
+using System.Security.Cryptography;
+using CistaNAS.Shared.Crypto.V5;
 using CistaNAS.Wasm.Models;
 
 namespace CistaNAS.Wasm.Services;
@@ -21,7 +23,7 @@ public sealed class E2eeApiClient
         int keyEpoch, WrappedAeadKeyParams? wrappedFileKey, string? fileId, CancellationToken ct = default)
     {
         using var response = await _http.PostAsJsonAsync(
-            $"/api/v1/e2ee/{Uri.EscapeDataString(volumeName)}/create-file",
+            FileRoute(volumeName, "files", legacyOperation: "create-file"),
             new E2eeCreateFileRequest(encryptedName, encryptedLength, chunkCount, keyEpoch, wrappedFileKey, fileId, true), ct);
         response.EnsureSuccessStatusCode();
         var entry = (await response.Content.ReadFromJsonAsync<E2eeFileEntry>(ct))!;
@@ -40,7 +42,7 @@ public sealed class E2eeApiClient
     public async Task<string> AcquireWriteLeaseAsync(string volumeName, string fileId, CancellationToken ct = default)
     {
         using var response = await _http.PostAsync(
-            $"/api/v1/e2ee/{Uri.EscapeDataString(volumeName)}/files/{Uri.EscapeDataString(fileId)}/write-lease", null, ct);
+            FileRoute(volumeName, $"files/{Uri.EscapeDataString(fileId)}/write-lease", legacyOperation: $"files/{Uri.EscapeDataString(fileId)}/write-lease"), null, ct);
         response.EnsureSuccessStatusCode();
         var lease = await response.Content.ReadFromJsonAsync<WriteLeaseResponse>(ct);
         return lease?.Token ?? throw new InvalidDataException("書き込みリースtokenがありません。");
@@ -49,7 +51,7 @@ public sealed class E2eeApiClient
     public async Task ReleaseWriteLeaseAsync(string volumeName, string fileId, string token)
     {
         using var request = new HttpRequestMessage(HttpMethod.Delete,
-            $"/api/v1/e2ee/{Uri.EscapeDataString(volumeName)}/files/{Uri.EscapeDataString(fileId)}/write-lease");
+            FileRoute(volumeName, $"files/{Uri.EscapeDataString(fileId)}/write-lease", legacyOperation: $"files/{Uri.EscapeDataString(fileId)}/write-lease"));
         request.Headers.Add("X-CistaNAS-Write-Lease", token);
         using var response = await _http.SendAsync(request);
         response.EnsureSuccessStatusCode();
@@ -59,6 +61,12 @@ public sealed class E2eeApiClient
     public async Task UploadChunkAsync(string volumeName, string fileId, int chunkIndex, byte[] data, string writeLeaseToken,
         CancellationToken ct = default, int keyEpoch = 0)
     {
+        if (IsV5GroupVolume(volumeName))
+        {
+            await UploadV5ChunkAsync(volumeName, fileId, chunkIndex, data, writeLeaseToken, keyEpoch, ct);
+            return;
+        }
+
         using var content = new ByteArrayContent(data);
         using var request = new HttpRequestMessage(HttpMethod.Post,
             $"/api/v1/e2ee/{Uri.EscapeDataString(volumeName)}/upload-chunk/{Uri.EscapeDataString(fileId)}/{chunkIndex}")
@@ -73,6 +81,9 @@ public sealed class E2eeApiClient
     /// X-Chunk-KeyEpoch（チャンク暗号化時の keyEpoch、旧サーバーでは欠如 → 0）も返す。</summary>
     public async Task<(byte[] Data, int Revision, int KeyEpoch)> DownloadChunkAsync(string volumeName, string fileId, int chunkIndex, CancellationToken ct = default)
     {
+        if (IsV5GroupVolume(volumeName))
+            return await DownloadV5ChunkAsync(volumeName, fileId, chunkIndex, ct);
+
         using var response = await _http.GetAsync(
             $"/api/v1/e2ee/{Uri.EscapeDataString(volumeName)}/download-chunk/{Uri.EscapeDataString(fileId)}/{chunkIndex}", ct);
         response.EnsureSuccessStatusCode();
@@ -96,7 +107,8 @@ public sealed class E2eeApiClient
     public async Task<string?> GetChunkHashAsync(string volumeName, string fileId, int chunkIndex)
     {
         var response = await _http.GetAsync(
-            $"/api/v1/e2ee/{Uri.EscapeDataString(volumeName)}/chunk-hash/{Uri.EscapeDataString(fileId)}/{chunkIndex}");
+            FileRoute(volumeName, $"files/{Uri.EscapeDataString(fileId)}/chunk-hash/{chunkIndex}",
+                legacyOperation: $"chunk-hash/{Uri.EscapeDataString(fileId)}/{chunkIndex}"));
         if (response.StatusCode == System.Net.HttpStatusCode.NotFound) return null;
         response.EnsureSuccessStatusCode();
         var result = await response.Content.ReadFromJsonAsync<HashResponse>();
@@ -104,21 +116,22 @@ public sealed class E2eeApiClient
     }
 
     /// <summary>ファイルファイナライズ。</summary>
-    public async Task FinalizeFileAsync(string volumeName, string fileId, long actualEncryptedLength, string writeLeaseToken, int? chunkCount = null, CancellationToken ct = default)
+    public async Task FinalizeFileAsync(string volumeName, string fileId, long actualEncryptedLength, string writeLeaseToken, int? chunkCount = null, CancellationToken ct = default, long? expectedRevision = null)
     {
         using var request = new HttpRequestMessage(HttpMethod.Patch,
-            $"/api/v1/e2ee/{Uri.EscapeDataString(volumeName)}/finalize-file/{Uri.EscapeDataString(fileId)}")
-        { Content = JsonContent.Create(new E2eeFinalizeFileRequest(actualEncryptedLength, chunkCount)) };
+            FileRoute(volumeName, $"files/{Uri.EscapeDataString(fileId)}/finalize",
+                legacyOperation: $"finalize-file/{Uri.EscapeDataString(fileId)}"))
+        { Content = JsonContent.Create(new E2eeFinalizeFileRequest(actualEncryptedLength, chunkCount, expectedRevision)) };
         request.Headers.Add("X-CistaNAS-Write-Lease", writeLeaseToken);
         using var response = await _http.SendAsync(request, ct);
         response.EnsureSuccessStatusCode();
     }
 
     // Only for newly staged files: visibility in the listing proves the server committed it.
-    public async Task FinalizeNewFileAsync(string volumeName, string fileId, long length, string lease, int chunkCount, CancellationToken ct = default)
+    public async Task FinalizeNewFileAsync(string volumeName, string fileId, long length, string lease, int chunkCount, CancellationToken ct = default, long? expectedRevision = null)
     {
-        try { await FinalizeFileAsync(volumeName, fileId, length, lease, chunkCount, ct); }
-        catch (HttpRequestException)
+        try { await FinalizeFileAsync(volumeName, fileId, length, lease, chunkCount, ct, expectedRevision); }
+        catch (Exception ex) when (ex is HttpRequestException || ex is OperationCanceledException && !ct.IsCancellationRequested)
         {
             bool committed = false;
             try
@@ -135,7 +148,7 @@ public sealed class E2eeApiClient
     public async Task<E2eeListFilesResponse> ListFilesAsync(string volumeName, CancellationToken ct = default)
     {
         var result = await _http.GetFromJsonAsync<E2eeListFilesResponse>(
-            $"/api/v1/e2ee/{Uri.EscapeDataString(volumeName)}/files", ct);
+            FileRoute(volumeName, "files", legacyOperation: "files"), ct);
         return result ?? new E2eeListFilesResponse([]);
     }
 
@@ -143,7 +156,8 @@ public sealed class E2eeApiClient
     public async Task DeleteFileAsync(string volumeName, string fileId, string writeLeaseToken, CancellationToken ct = default)
     {
         using var request = new HttpRequestMessage(HttpMethod.Delete,
-            $"/api/v1/e2ee/{Uri.EscapeDataString(volumeName)}/files/{Uri.EscapeDataString(fileId)}");
+            FileRoute(volumeName, $"files/{Uri.EscapeDataString(fileId)}",
+                legacyOperation: $"files/{Uri.EscapeDataString(fileId)}"));
         request.Headers.Add("X-CistaNAS-Write-Lease", writeLeaseToken);
         using var response = await _http.SendAsync(request, ct);
         response.EnsureSuccessStatusCode();
@@ -153,7 +167,7 @@ public sealed class E2eeApiClient
     public async Task<E2eeVolumeStats> GetStatsAsync(string volumeName)
     {
         var result = await _http.GetFromJsonAsync<E2eeVolumeStats>(
-            $"/api/v1/e2ee/{Uri.EscapeDataString(volumeName)}/stats");
+            FileRoute(volumeName, "stats", legacyOperation: "stats"));
         return result!;
     }
 
@@ -161,10 +175,116 @@ public sealed class E2eeApiClient
     public async Task SetQuotaAsync(string volumeName, string username, long maxBytes)
     {
         var response = await _http.PutAsync(
-            $"/api/v1/e2ee/{Uri.EscapeDataString(volumeName)}/quota/{Uri.EscapeDataString(username)}",
+            FileRoute(volumeName, $"quota/{Uri.EscapeDataString(username)}",
+                legacyOperation: $"quota/{Uri.EscapeDataString(username)}"),
             JsonContent.Create(new E2eeSetQuotaRequest(maxBytes)));
         response.EnsureSuccessStatusCode();
     }
+
+    private async Task UploadV5ChunkAsync(
+        string volumeName, string fileId, int chunkIndex, byte[] innerChunk,
+        string writeLeaseToken, int e2eeKeyEpoch, CancellationToken ct)
+    {
+        V5ClientTransport transport = await GetV5TransportAsync(volumeName, ct);
+        byte[] envelope = V5TransportChunkCrypto.Encrypt(
+            new V5TransportChunkContext(
+                transport.GroupName, transport.VolumeId, fileId, chunkIndex, Revision: 0,
+                e2eeKeyEpoch, transport.KeyEpoch, innerChunk.Length),
+            transport.Key, innerChunk);
+        try
+        {
+            using var content = new ByteArrayContent(envelope);
+            using var request = new HttpRequestMessage(
+                HttpMethod.Put,
+                FileRoute(volumeName, $"files/{Uri.EscapeDataString(fileId)}/chunks/{chunkIndex}",
+                    legacyOperation: $"upload-chunk/{Uri.EscapeDataString(fileId)}/{chunkIndex}"))
+            {
+                Content = content,
+            };
+            request.Headers.Add("X-CistaNAS-Write-Lease", writeLeaseToken);
+            using var response = await _http.SendAsync(request, ct);
+            response.EnsureSuccessStatusCode();
+        }
+        finally
+        {
+            CryptographicOperations.ZeroMemory(envelope);
+            transport.Dispose();
+        }
+    }
+
+    private async Task<(byte[] Data, int Revision, int KeyEpoch)> DownloadV5ChunkAsync(
+        string volumeName, string fileId, int chunkIndex, CancellationToken ct)
+    {
+        V5ClientTransport transport = await GetV5TransportAsync(volumeName, ct);
+        using var response = await _http.GetAsync(
+            FileRoute(volumeName, $"files/{Uri.EscapeDataString(fileId)}/chunks/{chunkIndex}",
+                legacyOperation: $"download-chunk/{Uri.EscapeDataString(fileId)}/{chunkIndex}"), ct);
+        response.EnsureSuccessStatusCode();
+        byte[] envelope = await response.Content.ReadAsByteArrayAsync(ct);
+        try
+        {
+            byte[] inner = V5TransportChunkCrypto.Decrypt(envelope, transport.Key, out var context);
+            if (!string.Equals(context.GroupName, transport.GroupName, StringComparison.Ordinal)
+                || !string.Equals(context.VolumeId, transport.VolumeId, StringComparison.Ordinal)
+                || !string.Equals(context.FileId, fileId, StringComparison.Ordinal)
+                || context.ChunkIndex != chunkIndex
+                || context.GroupKeyEpoch != transport.KeyEpoch)
+            {
+                CryptographicOperations.ZeroMemory(inner);
+                throw new InvalidDataException("v5 transport の認証コンテキストが要求と一致しません。");
+            }
+            return (inner, context.Revision, context.E2eeKeyEpoch);
+        }
+        finally
+        {
+            CryptographicOperations.ZeroMemory(envelope);
+            transport.Dispose();
+        }
+    }
+
+    private async Task<V5ClientTransport> GetV5TransportAsync(
+        string volumeName, CancellationToken ct)
+    {
+        string groupName = GetV5GroupName(volumeName);
+        using var keyResponse = await _http.GetAsync(
+            $"/api/v5/groups/{Uri.EscapeDataString(groupName)}/transport-key", ct);
+        keyResponse.EnsureSuccessStatusCode();
+        var keyModel = (await keyResponse.Content.ReadFromJsonAsync<V5TransportKeyResponse>(ct))
+            ?? throw new InvalidDataException("v5 グループ通信鍵応答が空です。");
+        if (keyModel.CryptoFormatVersion != V5Constants.CryptoFormatVersion
+            || !string.Equals(keyModel.GroupName, groupName, StringComparison.Ordinal)
+            || !string.Equals(keyModel.CipherSuiteId, V5Constants.TransportCipherSuiteId, StringComparison.Ordinal))
+            throw new InvalidDataException("v5 グループ通信鍵の形式が不正です。");
+        V5Constants.ValidateKey(keyModel.Key, nameof(keyModel.Key));
+
+        using var volumeResponse = await _http.GetAsync(
+            $"/api/v5/groups/{Uri.EscapeDataString(groupName)}/group-key-info", ct);
+        volumeResponse.EnsureSuccessStatusCode();
+        var volumeModel = (await volumeResponse.Content.ReadFromJsonAsync<V5GroupKeyInfoResponse>(ct))
+            ?? throw new InvalidDataException("v5 グループE2EE鍵状態が空です。");
+        if (string.IsNullOrWhiteSpace(volumeModel.VolumeId))
+            throw new InvalidDataException("v5 グループE2EEボリュームのVolumeIdが空です。");
+
+        return new V5ClientTransport(groupName, volumeModel.VolumeId, keyModel.KeyEpoch, keyModel.Key);
+    }
+
+    private static string FileRoute(string volumeName, string v5Operation, string legacyOperation)
+        => IsV5GroupVolume(volumeName)
+            ? $"/api/v5/groups/{Uri.EscapeDataString(GetV5GroupName(volumeName))}/{v5Operation}"
+            : $"/api/v1/e2ee/{Uri.EscapeDataString(volumeName)}/{legacyOperation}";
+
+    internal async Task<E2eeListEntriesResponse> ListEntriesAsync(string volumeName, CancellationToken ct)
+        => await _http.GetFromJsonAsync<E2eeListEntriesResponse>(FileRoute(volumeName, "entries", "entries"), ct)
+            ?? throw new InvalidDataException("E2EE カタログの応答が空です。");
+
+    internal static bool IsV5GroupVolume(string volumeName)
+        => volumeName.StartsWith("group__", StringComparison.Ordinal)
+            && volumeName.Length > "group__".Length;
+
+    private static string GetV5GroupName(string volumeName)
+        => IsV5GroupVolume(volumeName)
+            ? volumeName["group__".Length..]
+            : throw new ArgumentException("v5 グループボリューム名が必要です。", nameof(volumeName));
 
     /// <summary>招待を作成する。</summary>
     public async Task<string> CreateInvitationAsync(string targetUsername)
@@ -201,7 +321,21 @@ public sealed class E2eeApiClient
     public sealed record E2eeIdentitySetupInfo(
         byte[] IdentitySalt, int DerivationVersion, string? PublicKey, string? Algorithm, E2eeKdfOptions Kdf);
 
-    private sealed record HashResponse(string Hash);
+    private sealed record HashResponse(string? Hash);
     private sealed record InvitationIdResponse(string InvitationId);
     private sealed record WriteLeaseResponse(string Token, DateTimeOffset ExpiresAt);
+    private sealed record V5TransportKeyResponse(
+        int CryptoFormatVersion, string GroupName, int KeyEpoch, byte[] Key, string CipherSuiteId);
+    private sealed record V5GroupKeyInfoResponse(string VolumeId);
+
+    private sealed class V5ClientTransport(
+        string groupName, string volumeId, int keyEpoch, byte[] key) : IDisposable
+    {
+        public string GroupName { get; } = groupName;
+        public string VolumeId { get; } = volumeId;
+        public int KeyEpoch { get; } = keyEpoch;
+        public byte[] Key { get; } = key;
+
+        public void Dispose() => CryptographicOperations.ZeroMemory(Key);
+    }
 }

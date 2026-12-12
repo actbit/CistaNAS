@@ -1,6 +1,7 @@
 using System.Net.Http.Headers;
 using System.Net.Http.Json;
 using System.Text.Json;
+using CistaNAS.Shared.Crypto.V5;
 
 namespace CistaNAS.Client.Api;
 
@@ -9,6 +10,7 @@ namespace CistaNAS.Client.Api;
 /// </summary>
 public sealed class CistaNasApiClient
 {
+    public static bool IsV5GroupVolume(string volumeName) => CistaNasApiClientGroupRoutes.IsV5GroupVolume(volumeName);
     internal readonly HttpClient _http;
     private static readonly JsonSerializerOptions JsonOpts = new() { PropertyNamingPolicy = JsonNamingPolicy.CamelCase };
 
@@ -82,13 +84,19 @@ public sealed class CistaNasApiClient
 
     public async Task MountAsync(string volumeName, CancellationToken ct = default)
     {
-        using var res = await _http.PostAsJsonAsync($"/api/v1/e2ee/{volumeName}/mount", new { }, ct);
+        string path = CistaNasApiClientGroupRoutes.IsV5GroupVolume(volumeName)
+            ? $"/api/v5/groups/{Uri.EscapeDataString(CistaNasApiClientGroupRoutes.GetGroupName(volumeName))}/mount"
+            : $"/api/v1/e2ee/{Uri.EscapeDataString(volumeName)}/mount";
+        using var res = await _http.PostAsJsonAsync(path, new { }, ct);
         res.EnsureSuccessStatusCode();
     }
 
     public async Task<WrappedKeyInfo> GetWrappedKeyAsync(string volumeName, string username, CancellationToken ct = default)
     {
-        using var res = await _http.GetAsync($"/api/v1/e2ee/{volumeName}/wrapped-key/{username}", ct);
+        string path = CistaNasApiClientGroupRoutes.IsV5GroupVolume(volumeName)
+            ? $"/api/v5/groups/{Uri.EscapeDataString(CistaNasApiClientGroupRoutes.GetGroupName(volumeName))}/e2ee-key"
+            : $"/api/v1/e2ee/{Uri.EscapeDataString(volumeName)}/wrapped-key/{Uri.EscapeDataString(username)}";
+        using var res = await _http.GetAsync(path, ct);
         res.EnsureSuccessStatusCode();
         var json = await res.Content.ReadFromJsonAsync<JsonElement>(ct);
 
@@ -127,6 +135,14 @@ public sealed class CistaNasApiClient
         int keyEpoch, WrappedAeadKey? wrappedFileKey, string? fileId = null,
         string? parentDirectoryId = null)
     {
+        if (CistaNasApiClientGroupRoutes.IsV5GroupVolume(volumeName))
+        {
+            return await this.CreateV5FileAsync(
+                CistaNasApiClientGroupRoutes.GetGroupName(volumeName), encryptedName,
+                encryptedLength, chunkCount, keyEpoch, wrappedFileKey, fileId,
+                parentDirectoryId: parentDirectoryId);
+        }
+
         var req = new
         {
             encryptedName,
@@ -156,7 +172,11 @@ public sealed class CistaNasApiClient
 
     public async Task<string> AcquireWriteLeaseAsync(string volumeName, string fileId)
     {
-        var res = await _http.PostAsync($"/api/v1/e2ee/{volumeName}/files/{fileId}/write-lease", null);
+        string path = CistaNasApiClientGroupRoutes.FileRoute(
+            volumeName,
+            $"files/{Uri.EscapeDataString(fileId)}/write-lease",
+            $"files/{Uri.EscapeDataString(fileId)}/write-lease");
+        var res = await _http.PostAsync(path, null);
         res.EnsureSuccessStatusCode();
         var json = await res.Content.ReadFromJsonAsync<JsonElement>();
         return json.GetProperty("token").GetString()!;
@@ -164,8 +184,12 @@ public sealed class CistaNasApiClient
 
     public async Task RenewWriteLeaseAsync(string volumeName, string fileId, string token)
     {
+        string path = CistaNasApiClientGroupRoutes.FileRoute(
+            volumeName,
+            $"files/{Uri.EscapeDataString(fileId)}/write-lease/renew",
+            $"files/{Uri.EscapeDataString(fileId)}/write-lease/renew");
         using var request = new HttpRequestMessage(HttpMethod.Post,
-            $"/api/v1/e2ee/{volumeName}/files/{fileId}/write-lease/renew");
+            path);
         request.Headers.Add("X-CistaNAS-Write-Lease", token);
         var res = await _http.SendAsync(request);
         res.EnsureSuccessStatusCode();
@@ -173,16 +197,40 @@ public sealed class CistaNasApiClient
 
     public async Task ReleaseWriteLeaseAsync(string volumeName, string fileId, string token)
     {
+        string path = CistaNasApiClientGroupRoutes.FileRoute(
+            volumeName,
+            $"files/{Uri.EscapeDataString(fileId)}/write-lease",
+            $"files/{Uri.EscapeDataString(fileId)}/write-lease");
         using var request = new HttpRequestMessage(HttpMethod.Delete,
-            $"/api/v1/e2ee/{volumeName}/files/{fileId}/write-lease");
+            path);
         request.Headers.Add("X-CistaNAS-Write-Lease", token);
         var res = await _http.SendAsync(request);
         res.EnsureSuccessStatusCode();
     }
 
     public async Task UploadChunkAsync(string volumeName, string fileId, int chunkIndex, byte[] data, string writeLeaseToken,
-        bool replace = false, int keyEpoch = 0)
+        bool replace = false, int keyEpoch = 0, int revision = 0)
     {
+        if (CistaNasApiClientGroupRoutes.IsV5GroupVolume(volumeName))
+        {
+            var keyInfo = await this.GetGroupKeyInfoAsync(volumeName)
+                ?? throw new InvalidOperationException("v5 グループE2EE鍵の状態を取得できません。");
+            using var groupKey = await this.GetV5GroupTransportKeyAsync(
+                CistaNasApiClientGroupRoutes.GetGroupName(volumeName));
+            await this.UploadV5ChunkAsync(
+                groupKey,
+                CistaNasApiClientGroupRoutes.GetGroupName(volumeName),
+                keyInfo.VolumeId,
+                fileId,
+                chunkIndex,
+                revision: revision,
+                e2eeKeyEpoch: keyEpoch,
+                innerE2eeChunk: data,
+                writeLeaseToken: writeLeaseToken,
+                replace: replace);
+            return;
+        }
+
         var content = new ByteArrayContent(data);
         content.Headers.ContentType = new MediaTypeHeaderValue("application/octet-stream");
         var query = replace ? "?replace=true" : "";
@@ -201,6 +249,24 @@ public sealed class CistaNasApiClient
     /// </summary>
     public async Task<(byte[] Data, int Revision, int KeyEpoch)> DownloadChunkAsync(string volumeName, string fileId, int chunkIndex, CancellationToken ct = default, int? maxBytes = null)
     {
+        if (CistaNasApiClientGroupRoutes.IsV5GroupVolume(volumeName))
+        {
+            var keyInfo = await this.GetGroupKeyInfoAsync(volumeName, ct)
+                ?? throw new InvalidOperationException("v5 グループE2EE鍵の状態を取得できません。");
+            string groupName = CistaNasApiClientGroupRoutes.GetGroupName(volumeName);
+            using var groupKey = await this.GetV5GroupTransportKeyAsync(groupName, ct);
+            int? envelopeMaxBytes = maxBytes is int innerLimit
+                ? checked(innerLimit + V5Constants.MaxTransportEnvelopeOverhead)
+                : null;
+            using var downloaded = await this.DownloadV5ChunkAsync(
+                groupKey, groupName, keyInfo.VolumeId, fileId, chunkIndex, ct,
+                envelopeMaxBytes);
+            return (
+                downloaded.InnerE2eeChunk.ToArray(),
+                downloaded.Context.Revision,
+                downloaded.Context.E2eeKeyEpoch);
+        }
+
         using var res = await _http.GetAsync($"/api/v1/e2ee/{volumeName}/download-chunk/{fileId}/{chunkIndex}",
             HttpCompletionOption.ResponseHeadersRead, ct).ConfigureAwait(false);
         res.EnsureSuccessStatusCode();
@@ -223,9 +289,15 @@ public sealed class CistaNasApiClient
     }
 
     /// <summary>チャンクの事前計算ハッシュと revision を取得する（軽量エンドポイント）。ハッシュなしの場合は (null, 0)。</summary>
-    public async Task<(string? Hash, int Revision)> GetChunkHashAsync(string volumeName, string fileId, int chunkIndex)
+    public async Task<(string? Hash, int Revision)> GetChunkHashAsync(string volumeName, string fileId, int chunkIndex, string? writeLease = null)
     {
-        var res = await _http.GetAsync($"/api/v1/e2ee/{volumeName}/chunk-hash/{fileId}/{chunkIndex}");
+        string path = CistaNasApiClientGroupRoutes.FileRoute(
+            volumeName,
+            $"files/{Uri.EscapeDataString(fileId)}/chunk-hash/{chunkIndex}",
+            $"chunk-hash/{Uri.EscapeDataString(fileId)}/{chunkIndex}");
+        using var request = new HttpRequestMessage(HttpMethod.Get, path);
+        if (writeLease is not null) request.Headers.Add("X-CistaNAS-Write-Lease", writeLease);
+        using var res = await _http.SendAsync(request);
         if (res.StatusCode == System.Net.HttpStatusCode.NotFound)
             return (null, 0);
         res.EnsureSuccessStatusCode();
@@ -235,21 +307,25 @@ public sealed class CistaNasApiClient
         return (hash, revision);
     }
 
-    public async Task FinalizeFileAsync(string volumeName, string fileId, long actualLength, string writeLeaseToken, int? chunkCount = null)
+    public async Task FinalizeFileAsync(string volumeName, string fileId, long actualLength, string writeLeaseToken, int? chunkCount = null, long? expectedRevision = null)
     {
-        var req = new { actualEncryptedLength = actualLength, chunkCount };
+        var req = new { actualEncryptedLength = actualLength, chunkCount, expectedRevision };
+        string path = CistaNasApiClientGroupRoutes.FileRoute(
+            volumeName,
+            $"files/{Uri.EscapeDataString(fileId)}/finalize",
+            $"finalize-file/{Uri.EscapeDataString(fileId)}");
         using var request = new HttpRequestMessage(HttpMethod.Patch,
-            $"/api/v1/e2ee/{volumeName}/finalize-file/{fileId}") { Content = JsonContent.Create(req, options: JsonOpts) };
+            path) { Content = JsonContent.Create(req, options: JsonOpts) };
         request.Headers.Add("X-CistaNAS-Write-Lease", writeLeaseToken);
         var res = await _http.SendAsync(request);
         res.EnsureSuccessStatusCode();
     }
 
     // Only for newly staged files: visibility in the listing proves the server committed it.
-    public async Task FinalizeNewFileAsync(string volumeName, string fileId, long actualLength, string writeLeaseToken, int chunkCount)
+    public async Task FinalizeNewFileAsync(string volumeName, string fileId, long actualLength, string writeLeaseToken, int chunkCount, long? expectedRevision = null)
     {
-        try { await FinalizeFileAsync(volumeName, fileId, actualLength, writeLeaseToken, chunkCount); }
-        catch (HttpRequestException)
+        try { await FinalizeFileAsync(volumeName, fileId, actualLength, writeLeaseToken, chunkCount, expectedRevision); }
+        catch (Exception ex) when (ex is HttpRequestException or OperationCanceledException)
         {
             bool committed = false;
             try
@@ -262,9 +338,14 @@ public sealed class CistaNasApiClient
         }
     }
 
-    public async Task DeleteFileAsync(string volumeName, string fileId, string writeLeaseToken)
+    public async Task DeleteFileAsync(string volumeName, string fileId, string writeLeaseToken, long? expectedRevision = null)
     {
-        using var request = new HttpRequestMessage(HttpMethod.Delete, $"/api/v1/e2ee/{volumeName}/files/{fileId}");
+        string path = CistaNasApiClientGroupRoutes.FileRoute(
+            volumeName,
+            $"files/{Uri.EscapeDataString(fileId)}",
+            $"files/{Uri.EscapeDataString(fileId)}");
+        if (expectedRevision.HasValue) path += $"?expectedRevision={expectedRevision.Value}";
+        using var request = new HttpRequestMessage(HttpMethod.Delete, path);
         request.Headers.Add("X-CistaNAS-Write-Lease", writeLeaseToken);
         var res = await _http.SendAsync(request);
         res.EnsureSuccessStatusCode();
@@ -272,7 +353,10 @@ public sealed class CistaNasApiClient
 
     public async Task<List<E2eeFileEntry>> ListFilesAsync(string volumeName, CancellationToken ct = default)
     {
-        using var res = await _http.GetAsync($"/api/v1/e2ee/{volumeName}/files", ct);
+        string path = CistaNasApiClientGroupRoutes.IsV5GroupVolume(volumeName)
+            ? CistaNasApiClientGroupRoutes.FileRoute(volumeName, "files", "files")
+            : $"/api/v1/e2ee/{Uri.EscapeDataString(volumeName)}/files";
+        using var res = await _http.GetAsync(path, ct);
         res.EnsureSuccessStatusCode();
         var json = await res.Content.ReadFromJsonAsync<JsonElement>(ct);
         var files = json.GetProperty("files");
@@ -305,25 +389,18 @@ public sealed class CistaNasApiClient
         if (json.ValueKind == JsonValueKind.Array)
         {
             foreach (var v in json.EnumerateArray())
-            {
-                result.Add(new VolumeListItem
-                {
-                    Name = v.GetProperty("name").GetString()!,
-                    Encrypted = v.TryGetProperty("encrypted", out var enc) && enc.GetBoolean(),
-                    EncryptionMode = v.TryGetProperty("encryptionMode", out var mode) ? mode.GetString() ?? "server" : "server",
-                    CipherAlgorithm = v.TryGetProperty("cipherAlgorithm", out var cipher) ? cipher.GetString() ?? "aes-256-xts" : "aes-256-xts",
-                    KeySize = v.TryGetProperty("keySize", out var keySize) ? keySize.GetInt32() : 256,
-                    IsMounted = v.TryGetProperty("isMounted", out var mnt) && mnt.GetBoolean(),
-                    OwnerUser = v.TryGetProperty("ownerUser", out var owner) ? owner.GetString() ?? "" : "",
-                });
-            }
+                result.Add(ParseVolumeListItem(v));
         }
+        await AppendV5GroupVolumesAsync(result, ct);
         return result;
     }
 
     public async Task<VolumeStats> GetVolumeStatsAsync(string volumeName)
     {
-        var res = await _http.GetAsync($"/api/v1/e2ee/{volumeName}/stats");
+        string path = CistaNasApiClientGroupRoutes.IsV5GroupVolume(volumeName)
+            ? $"/api/v5/groups/{Uri.EscapeDataString(CistaNasApiClientGroupRoutes.GetGroupName(volumeName))}/stats"
+            : $"/api/v1/e2ee/{Uri.EscapeDataString(volumeName)}/stats";
+        var res = await _http.GetAsync(path);
         res.EnsureSuccessStatusCode();
         var json = await res.Content.ReadFromJsonAsync<JsonElement>();
         return new VolumeStats
@@ -335,6 +412,42 @@ public sealed class CistaNasApiClient
             UserFiles = json.GetProperty("userFiles").GetInt32(),
         };
     }
+
+    private async Task AppendV5GroupVolumesAsync(List<VolumeListItem> result, CancellationToken ct)
+    {
+        try
+        {
+            using var response = await _http.GetAsync("/api/v5/group-volumes", ct);
+            if (!response.IsSuccessStatusCode) return;
+            var json = await response.Content.ReadFromJsonAsync<JsonElement>(ct);
+            if (json.ValueKind != JsonValueKind.Array) return;
+
+            foreach (var volume in json.EnumerateArray())
+            {
+                var item = ParseVolumeListItem(volume);
+                if (!result.Any(existing => string.Equals(existing.Name, item.Name, StringComparison.Ordinal)))
+                    result.Add(item);
+            }
+        }
+        catch (HttpRequestException) { /* v5未対応サーバーではv1一覧を維持 */ }
+        catch (JsonException) { /* 旧サーバーの非v5応答ではv1一覧を維持 */ }
+    }
+
+    private static VolumeListItem ParseVolumeListItem(JsonElement volume)
+        => new()
+        {
+            Name = volume.GetProperty("name").GetString()!,
+            Encrypted = volume.TryGetProperty("encrypted", out var enc) && enc.GetBoolean(),
+            EncryptionMode = volume.TryGetProperty("encryptionMode", out var mode)
+                ? mode.GetString() ?? "server" : "server",
+            CipherAlgorithm = volume.TryGetProperty("cipherAlgorithm", out var cipher)
+                ? cipher.GetString() ?? "aes-256-xts" : "aes-256-xts",
+            KeySize = volume.TryGetProperty("keySize", out var keySize) ? keySize.GetInt32() : 256,
+            IsMounted = volume.TryGetProperty("isMounted", out var mnt) && mnt.GetBoolean(),
+            OwnerUser = volume.TryGetProperty("ownerUser", out var owner) ? owner.GetString() ?? "" : "",
+            RequiresV5GroupTransport = volume.TryGetProperty("requiresV5GroupTransport", out var v5)
+                && v5.GetBoolean(),
+        };
 }
 
 public class E2eeFileEntry
@@ -374,7 +487,7 @@ public sealed record E2eeCreateDirectoryRequest(
     string EncryptedName,
     string? DirectoryId = null,
     string? ParentDirectoryId = null,
-    long ExpectedRevision = 0);
+    long? ExpectedRevision = null);
 
 public sealed record E2eeMoveEntryRequest(
     string EntryType,
@@ -470,6 +583,7 @@ public class VolumeListItem
     public int KeySize { get; set; } = 256;
     public bool IsMounted { get; set; }
     public string OwnerUser { get; set; } = "";
+    public bool RequiresV5GroupTransport { get; set; }
 }
 
 public class VolumeStats

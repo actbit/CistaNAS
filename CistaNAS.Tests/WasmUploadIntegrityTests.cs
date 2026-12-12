@@ -1,4 +1,6 @@
 using System.Text.Json;
+using System.Net.Http.Json;
+using CistaNAS.Shared.Crypto.V5;
 using CistaNAS.Shared.Crypto;
 using CistaNAS.Wasm.Services;
 using Microsoft.JSInterop;
@@ -162,10 +164,12 @@ public sealed class WasmUploadIntegrityTests
         Assert.Equal(1, server.Released);
     }
 
-    [Fact]
-    public async Task LostFinalizeResponse_VisibleFileIsReportedAsSuccess()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task LostFinalizeResponse_VisibleFileIsReportedAsSuccess(bool timeout)
     {
-        using var server = new UploadServer { LoseFinalizeResponse = true, ShowCommitted = true };
+        using var server = new UploadServer { LoseFinalizeResponse = true, ShowCommitted = true, Timeout = timeout };
         using var http = new HttpClient(server) { BaseAddress = new Uri("http://test/") };
         var api = new E2eeApiClient(http);
         await api.FinalizeNewFileAsync("vol", "file", E2eeCrypto.ComputeEncryptedLength(3, 1024), "lease", 1);
@@ -186,24 +190,72 @@ public sealed class WasmUploadIntegrityTests
         Assert.Equal(1, server.Released);
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task V5UploadChecksRootNamesAndForwardsCatalogRevision(bool v2)
+    {
+        using var server = new UploadServer();
+        using var http = new HttpClient(server) { BaseAddress = new Uri("http://test/") };
+        await using var crypto = new E2eeInterop(new FakeCrypto());
+        var transfer = new CistaNAS.Wasm.Services.E2eeFileTransferService(new E2eeApiClient(http), crypto);
+        async Task Upload(string name)
+        {
+            using var stream = new MemoryStream(new byte[3]);
+            if (v2) await transfer.UploadV2Async("group__review", name, stream, 3, 1024,
+                new E2eeV2KeyContext("volume", 1, Convert.ToBase64String(new byte[32])));
+            else await transfer.UploadAsync("group__review", name, stream, 3, 1024, "master");
+        }
+
+        await Assert.ThrowsAsync<IOException>(() => Upload("EXISTING.bin"));
+        Assert.Equal(0, server.Finalized);
+        Assert.Equal(1, server.Deleted);
+        await Upload("new.bin");
+        Assert.Equal(1, server.Finalized);
+        Assert.Equal(42L, server.FinalizeRevision);
+    }
+
     private sealed class UploadServer : HttpMessageHandler
     {
+        public long? FinalizeRevision;
+        public bool Timeout;
         public bool LoseFinalizeResponse;
         public bool LegacyServer;
         public bool ShowCommitted;
         public List<string?> UploadEpochHeaders { get; } = [];
         public int Finalized, Deleted, Released;
+        private async Task<HttpResponseMessage> RecordRevisionAsync(HttpRequestMessage request, CancellationToken ct)
+        {
+            var body = await request.Content!.ReadFromJsonAsync<JsonElement>(ct);
+            FinalizeRevision = body.GetProperty("expectedRevision").GetInt64();
+            return new HttpResponseMessage(HttpStatusCode.NoContent);
+        }
         protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
         {
             string path = request.RequestUri!.AbsolutePath;
+            static Task<HttpResponseMessage> Json(object value) => Task.FromResult(
+                new HttpResponseMessage(HttpStatusCode.OK) { Content = JsonContent.Create(value) });
+            if (path.EndsWith("/transport-key"))
+                return Json(new { CryptoFormatVersion = V5Constants.CryptoFormatVersion, GroupName = "review",
+                    KeyEpoch = 1, Key = new byte[32], CipherSuiteId = V5Constants.TransportCipherSuiteId });
+            if (path.EndsWith("/group-key-info")) return Json(new { VolumeId = "volume" });
+            if (path.EndsWith("/entries"))
+                return Json(new { Revision = 42, Directories = Array.Empty<object>(),
+                    Files = new[] { new { FileId = "previous", EncryptedName = "encrypted", KeyEpoch = 1 } } });
+            if (path.EndsWith("/finalize"))
+            {
+                Finalized++;
+                return RecordRevisionAsync(request, ct);
+            }
             if (path.Contains("upload-chunk"))
                 UploadEpochHeaders.Add(request.Headers.TryGetValues("X-Chunk-KeyEpoch", out var epochs) ? epochs.Single() : null);
-            if (path.EndsWith("create-file"))
+            if (path.EndsWith("create-file") || path.EndsWith("/files") && request.Method == HttpMethod.Post)
                 return Task.FromResult(new HttpResponseMessage(HttpStatusCode.Created)
                 { Content = new StringContent(LegacyServer ? "{\"fileId\":\"file\",\"encryptedName\":\"name\",\"writeLeaseToken\":\"lease\"}" : "{\"fileId\":\"file\",\"encryptedName\":\"name\",\"writeLeaseToken\":\"lease\",\"uploadPending\":true}", System.Text.Encoding.UTF8, "application/json") });
             if (path.Contains("finalize-file"))
             {
                 Finalized++;
+                if (Timeout) throw new TaskCanceledException("Response timed out");
                 if (LoseFinalizeResponse) throw new HttpRequestException("Response lost after commit");
             }
             if (ShowCommitted && request.Method == HttpMethod.Get && path.EndsWith("/files"))
@@ -223,6 +275,7 @@ public sealed class WasmUploadIntegrityTests
             object? result = identifier switch
             {
                 "import" => this,
+                "decryptFilename" => "existing.bin",
                 "encryptFilename" or "importKeyHandleFromB64" => "key",
                 "generateFileSalt" => Convert.ToBase64String(new byte[16]),
                 "generateFileKeyV2" => Convert.ToBase64String(new byte[32]),

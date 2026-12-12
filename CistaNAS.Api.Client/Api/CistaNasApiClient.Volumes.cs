@@ -24,7 +24,12 @@ public static class CistaNasApiClientVolumes
     {
         var http = client._http;
         var req = new { password };
-        using var res = await http.PostAsJsonAsync($"/api/v1/volumes/{Uri.EscapeDataString(name)}/mount", req, JsonOpts, ct);
+        string path = CistaNasApiClientGroupRoutes.IsV5GroupVolume(name)
+            ? $"/api/v5/groups/{Uri.EscapeDataString(CistaNasApiClientGroupRoutes.GetGroupName(name))}/mount"
+            : $"/api/v1/volumes/{Uri.EscapeDataString(name)}/mount";
+        using var res = CistaNasApiClientGroupRoutes.IsV5GroupVolume(name)
+            ? await http.PostAsJsonAsync(path, new { }, JsonOpts, ct)
+            : await http.PostAsJsonAsync(path, req, JsonOpts, ct);
         res.EnsureSuccessStatusCode();
         var json = await res.Content.ReadFromJsonAsync<JsonElement>(ct);
         return ParseVolumeInfo(json);
@@ -34,52 +39,80 @@ public static class CistaNasApiClientVolumes
     public static async Task LockVolumeAsync(this CistaNasApiClient client, string name)
     {
         var http = client._http;
-        var res = await http.PostAsync($"/api/v1/volumes/{Uri.EscapeDataString(name)}/lock", null);
+        string path = CistaNasApiClientGroupRoutes.IsV5GroupVolume(name)
+            ? $"/api/v5/groups/{Uri.EscapeDataString(CistaNasApiClientGroupRoutes.GetGroupName(name))}/volume/lock"
+            : $"/api/v1/volumes/{Uri.EscapeDataString(name)}/lock";
+        var res = await http.PostAsync(path, null);
         res.EnsureSuccessStatusCode();
     }
 
     /// <summary>ボリューム一覧（詳細情報付き）を取得する。</summary>
-    public static async Task<List<VolumeDetail>> ListVolumesDetailAsync(this CistaNasApiClient client)
+    public static async Task<List<VolumeDetail>> ListVolumesDetailAsync(
+        this CistaNasApiClient client, CancellationToken ct = default)
     {
         var http = client._http;
-        var res = await http.GetAsync("/api/v1/volumes");
+        using var res = await http.GetAsync("/api/v1/volumes", ct);
         res.EnsureSuccessStatusCode();
-        var json = await res.Content.ReadFromJsonAsync<JsonElement>();
-        var result = new List<VolumeDetail>();
-        if (json.ValueKind == JsonValueKind.Array)
+        var result = ParseVolumeDetails(
+            await res.Content.ReadFromJsonAsync<JsonElement>(ct));
+
+        try
         {
-            foreach (var v in json.EnumerateArray())
+            using var groupResponse = await http.GetAsync("/api/v5/group-volumes", ct);
+            if (groupResponse.IsSuccessStatusCode)
             {
-                var authorizedUsers = new List<string>();
-                if (v.TryGetProperty("authorizedUsers", out var usersEl))
+                var groupVolumes = ParseVolumeDetails(
+                    await groupResponse.Content.ReadFromJsonAsync<JsonElement>(ct));
+                foreach (var volume in groupVolumes)
                 {
-                    foreach (var u in usersEl.EnumerateArray())
-                        authorizedUsers.Add(u.GetString() ?? "");
+                    if (!result.Any(existing => string.Equals(existing.Name, volume.Name, StringComparison.Ordinal)))
+                        result.Add(volume);
                 }
-
-                var authorizedGroups = new List<string>();
-                if (v.TryGetProperty("authorizedGroups", out var groupsEl))
-                {
-                    foreach (var g in groupsEl.EnumerateArray())
-                        authorizedGroups.Add(g.GetString() ?? "");
-                }
-
-                result.Add(new VolumeDetail
-                {
-                    Name = v.GetProperty("name").GetString()!,
-                    Encrypted = v.TryGetProperty("encrypted", out var enc) && enc.GetBoolean(),
-                    EncryptionMode = v.TryGetProperty("encryptionMode", out var mode) ? mode.GetString() ?? "server" : "server",
-                    CipherAlgorithm = v.TryGetProperty("cipherAlgorithm", out var cipher) ? cipher.GetString() ?? "aes-256-xts" : "aes-256-xts",
-                    KeySize = v.TryGetProperty("keySize", out var keySize) ? keySize.GetInt32() : 256,
-                    IsMounted = v.TryGetProperty("isMounted", out var mnt) && mnt.GetBoolean(),
-                    OwnerUser = v.TryGetProperty("ownerUser", out var owner) ? owner.GetString() ?? "" : "",
-                    CreatedAt = v.TryGetProperty("createdAt", out var cat) ? cat.GetDateTimeOffset() : DateTimeOffset.MinValue,
-                    AuthorizedUsers = authorizedUsers,
-                    AuthorizedGroups = authorizedGroups,
-                    IsHome = v.TryGetProperty("isHome", out var home) && home.GetBoolean(),
-                });
             }
         }
+        catch (HttpRequestException) { /* v5未対応サーバーではv1一覧を維持 */ }
+        catch (JsonException) { /* 旧サーバーの非v5応答ではv1一覧を維持 */ }
+        return result;
+    }
+
+    private static List<VolumeDetail> ParseVolumeDetails(JsonElement json)
+    {
+        var result = new List<VolumeDetail>();
+        if (json.ValueKind != JsonValueKind.Array) return result;
+
+        foreach (var volume in json.EnumerateArray())
+        {
+            result.Add(new VolumeDetail
+            {
+                Name = volume.GetProperty("name").GetString()!,
+                Encrypted = volume.TryGetProperty("encrypted", out var enc) && enc.GetBoolean(),
+                EncryptionMode = volume.TryGetProperty("encryptionMode", out var mode)
+                    ? mode.GetString() ?? "server" : "server",
+                CipherAlgorithm = volume.TryGetProperty("cipherAlgorithm", out var cipher)
+                    ? cipher.GetString() ?? "aes-256-xts" : "aes-256-xts",
+                KeySize = volume.TryGetProperty("keySize", out var keySize) ? keySize.GetInt32() : 256,
+                IsMounted = volume.TryGetProperty("isMounted", out var mnt) && mnt.GetBoolean(),
+                OwnerUser = volume.TryGetProperty("ownerUser", out var owner) ? owner.GetString() ?? "" : "",
+                CreatedAt = volume.TryGetProperty("createdAt", out var created)
+                    ? created.GetDateTimeOffset() : DateTimeOffset.MinValue,
+                AuthorizedUsers = ReadStringList(volume, "authorizedUsers"),
+                AuthorizedGroups = ReadStringList(volume, "authorizedGroups"),
+                IsHome = volume.TryGetProperty("isHome", out var home) && home.GetBoolean(),
+                RequiresV5GroupTransport = volume.TryGetProperty("requiresV5GroupTransport", out var v5)
+                    && v5.GetBoolean(),
+            });
+        }
+        return result;
+    }
+
+    private static List<string> ReadStringList(JsonElement value, string propertyName)
+    {
+        var result = new List<string>();
+        if (!value.TryGetProperty(propertyName, out var items) || items.ValueKind != JsonValueKind.Array)
+            return result;
+        foreach (var item in items.EnumerateArray())
+            if (item.ValueKind == JsonValueKind.String)
+                result.Add(item.GetString() ?? "");
         return result;
     }
 
@@ -87,7 +120,10 @@ public static class CistaNasApiClientVolumes
     public static async Task DeleteVolumeAsync(this CistaNasApiClient client, string name)
     {
         var http = client._http;
-        var res = await http.DeleteAsync($"/api/v1/volumes/{Uri.EscapeDataString(name)}");
+        string path = CistaNasApiClientGroupRoutes.IsV5GroupVolume(name)
+            ? $"/api/v5/groups/{Uri.EscapeDataString(CistaNasApiClientGroupRoutes.GetGroupName(name))}/volume"
+            : $"/api/v1/volumes/{Uri.EscapeDataString(name)}";
+        var res = await http.DeleteAsync(path);
         res.EnsureSuccessStatusCode();
     }
 
@@ -110,7 +146,10 @@ public static class CistaNasApiClientVolumes
     {
         var http = client._http;
         var req = new { targetUsername };
-        var res = await http.PostAsJsonAsync($"/api/v1/volumes/{Uri.EscapeDataString(name)}/revoke", req, JsonOpts);
+        string path = CistaNasApiClientGroupRoutes.IsV5GroupVolume(name)
+            ? CistaNasApiClientGroupRoutes.VolumeRoute(name, "revoke")
+            : $"/api/v1/volumes/{Uri.EscapeDataString(name)}/revoke";
+        using var res = await http.PostAsJsonAsync(path, req, JsonOpts);
         res.EnsureSuccessStatusCode();
     }
 
@@ -143,6 +182,8 @@ public static class CistaNasApiClientVolumes
             KeySize = json.TryGetProperty("keySize", out var keySize) ? keySize.GetInt32() : 256,
             IsMounted = json.TryGetProperty("isMounted", out var mnt) && mnt.GetBoolean(),
             OwnerUser = json.TryGetProperty("ownerUser", out var owner) ? owner.GetString() ?? "" : "",
+            RequiresV5GroupTransport = json.TryGetProperty("requiresV5GroupTransport", out var v5)
+                && v5.GetBoolean(),
         };
     }
 }
@@ -157,6 +198,7 @@ public class VolumeInfo
     public int KeySize { get; set; } = 256;
     public bool IsMounted { get; set; }
     public string OwnerUser { get; set; } = "";
+    public bool RequiresV5GroupTransport { get; set; }
 }
 
 /// <summary>ボリューム詳細情報（一覧表示用）。</summary>

@@ -51,16 +51,25 @@ public sealed class CistaAuthorizationHandler(
         switch (requirement.Authority)
         {
             case CistaAuthorities.VolumeAccess:
-                if (await volumeService.HasAccessAsync(volumeName, username))
+                // VolumeAccess は旧 v1 のデータ面用。group__ ボリュームは
+                // Camellia v5 のグループ transport を通った経路だけを許可する。
+                if (!await volumeService.RequiresV5GroupTransportAsync(volumeName)
+                    && await volumeService.HasAccessAsync(volumeName, username))
                     context.Succeed(requirement);
                 break;
 
             case CistaAuthorities.VolumeOwner:
-                await HandleVolumeOwnerAsync(context, requirement, volumeName, username);
-                break;
-
             case CistaAuthorities.VolumeOwnerOrAdmin:
-                await HandleVolumeOwnerOrAdminAsync(context, requirement, volumeName, username);
+                // v5 グループボリュームのライフサイクル・共有管理も /api/v5 に集約する。
+                // ここで止めることで、admin の VolumeOwnerOrAdmin バイパスを含めて
+                // 旧 v1 のボリューム単位 API へ迂回できないようにする。
+                if (await volumeService.RequiresV5GroupTransportAsync(volumeName))
+                    break;
+
+                if (requirement.Authority == CistaAuthorities.VolumeOwner)
+                    await HandleVolumeOwnerAsync(context, requirement, volumeName, username);
+                else
+                    await HandleVolumeOwnerOrAdminAsync(context, requirement, volumeName, username);
                 break;
 
             default:

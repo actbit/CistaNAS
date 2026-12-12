@@ -24,15 +24,13 @@ public sealed class CistaNasE2eeDokanFileSystem : IDokanOperations, IDisposable
         info.Context = null;
         try
         {
-            if (context.Handle is not null)
-            {
-                if (context.Handle.CanWrite)
-                    context.Handle.FlushAsync().GetAwaiter().GetResult();
-                context.Handle.Dispose();
-            }
+            context.Handle?.Dispose();
+            if (info.DeletePending && (context.Handle?.FileId ?? context.DirectoryId) is string id)
+                _core.DeleteIfUnchangedAsync(ToCorePath(fileName), id).GetAwaiter().GetResult();
         }
-        catch
+        catch (Exception ex)
         {
+            System.Diagnostics.Trace.TraceError("E2EE close failed: {0}", ex.Message);
             // Dokan Cleanup has no return value. FlushFileBuffers reports the error
             // synchronously; Cleanup still releases all local key material and locks.
         }
@@ -74,13 +72,14 @@ public sealed class CistaNasE2eeDokanFileSystem : IDokanOperations, IDisposable
                     if (mode is not (FileMode.Create or FileMode.CreateNew or FileMode.OpenOrCreate))
                         return DokanResult.PathNotFound;
                     _core.CreateDirectoryAsync(path).GetAwaiter().GetResult();
+                    existing = _core.GetEntryAsync(path).GetAwaiter().GetResult();
                 }
                 else if (mode == FileMode.CreateNew)
                 {
                     return DokanResult.FileExists;
                 }
                 info.IsDirectory = true;
-                info.Context = new OpenContext(null, true);
+                info.Context = new OpenContext(null, true) { DirectoryId = existing?.Id };
                 return DokanResult.Success;
             }
 
@@ -202,27 +201,28 @@ public sealed class CistaNasE2eeDokanFileSystem : IDokanOperations, IDisposable
         return DokanResult.Success;
     }
 
+    // Dokan may revoke a pending deletion. Only Cleanup commits it.
     public NtStatus DeleteFile(string fileName, IDokanFileInfo info)
-    {
-        try
-        {
-            var entry = _core.GetEntryAsync(ToCorePath(fileName)).GetAwaiter().GetResult();
-            if (entry is null) return DokanResult.FileNotFound;
-            if (entry.IsDirectory) return DokanResult.AccessDenied;
-            _core.DeleteAsync(entry.Path).GetAwaiter().GetResult();
-            return DokanResult.Success;
-        }
-        catch (Exception ex) { return ToStatus(ex); }
-    }
+        => CheckDelete(fileName, info, directory: false);
 
     public NtStatus DeleteDirectory(string fileName, IDokanFileInfo info)
+        => CheckDelete(fileName, info, directory: true);
+
+    private NtStatus CheckDelete(string fileName, IDokanFileInfo info, bool directory)
     {
+        if (!info.DeletePending) return DokanResult.Success;
         try
         {
-            var entry = _core.GetEntryAsync(ToCorePath(fileName)).GetAwaiter().GetResult();
+            string path = ToCorePath(fileName);
+            if (path.Length == 0 || info.Context is not OpenContext context || context.IsDirectory != directory)
+                return DokanResult.AccessDenied;
+            if (context.Handle is { FileId: null }) return DokanResult.Success;
+            var entry = _core.GetEntryAsync(path).GetAwaiter().GetResult();
             if (entry is null) return DokanResult.FileNotFound;
-            if (!entry.IsDirectory) return DokanResult.NotADirectory;
-            _core.DeleteAsync(entry.Path).GetAwaiter().GetResult();
+            if (entry.IsDirectory != directory || entry.Id != (context.Handle?.FileId ?? context.DirectoryId))
+                return DokanResult.AccessDenied;
+            if (directory && _core.ListDirectoryAsync(path).GetAwaiter().GetResult().Count != 0)
+                return NtStatus.DirectoryNotEmpty;
             return DokanResult.Success;
         }
         catch (Exception ex) { return ToStatus(ex); }
@@ -232,7 +232,13 @@ public sealed class CistaNasE2eeDokanFileSystem : IDokanOperations, IDisposable
     {
         try
         {
-            _core.MoveAsync(ToCorePath(oldName), ToCorePath(newName), replace).GetAwaiter().GetResult();
+            if (info.Context is not OpenContext context) return DokanResult.AccessDenied;
+            if (context.Handle is { FileId: null } pending)
+                pending.FlushAsync().GetAwaiter().GetResult();
+            string? id = context.Handle?.FileId ?? context.DirectoryId;
+            if (id is null) return DokanResult.AccessDenied;
+            _core.MoveAsync(ToCorePath(oldName), ToCorePath(newName), replace, expectedSourceId: id)
+                .GetAwaiter().GetResult();
             return DokanResult.Success;
         }
         catch (Exception ex) { return ToStatus(ex); }
@@ -394,6 +400,7 @@ public sealed class CistaNasE2eeDokanFileSystem : IDokanOperations, IDisposable
     {
         public E2eeFileHandle? Handle { get; set; } = handle;
         public bool IsDirectory { get; } = isDirectory;
+        public string? DirectoryId { get; init; }
         public Dictionary<(long Offset, long Length), IE2eeFileLock> Locks { get; } = [];
 
         public void DisposeLocks()

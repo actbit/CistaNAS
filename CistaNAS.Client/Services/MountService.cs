@@ -58,6 +58,7 @@ public sealed class MountService
                 var fsMember = CreateE2eeFileSystem(api, masterKey: null, volumeName,
                     chunkSize: wkInfo.ChunkSize > 0 ? wkInfo.ChunkSize : 1048576, v2);
                 await MountDokanAsync(volumeName, driveLetter, fsMember);
+                return;
             }
             finally
             {

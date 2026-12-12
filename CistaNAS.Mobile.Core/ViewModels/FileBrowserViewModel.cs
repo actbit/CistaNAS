@@ -10,6 +10,7 @@ namespace CistaNAS.Mobile.Core.ViewModels;
 public sealed class FileItem
 {
     public required string Name { get; init; }
+    public string? DirectoryId { get; init; }
     public required string FullPath { get; init; }
     public required bool IsFolder { get; init; }
     public string Icon { get; init; } = FileCategoryService.FolderIcon;
@@ -22,11 +23,13 @@ public sealed class FileItem
 /// <summary>
 /// ファイルブラウザ。
 /// server モード: 全ファイル一覧から FileTreeBuilder でフォルダツリーを構築。
-/// e2ee モード: フラットな一覧を masterKey で名前復号して表示 (サーバーにディレクトリ概念なし)。
+/// e2ee モード: 親ディレクトリ ID に従って復号済みの名前を表示。
 /// </summary>
 public sealed partial class FileBrowserViewModel(AppServices app, VolumeListItem volume) : SessionViewModelBase
 {
     private List<FileMetadata>? _serverFiles;
+    private List<(string Name, E2eeDirectoryEntry Entry)> _directories = [];
+    private readonly Stack<string> _directoryIds = new();
     private List<(string Name, E2eeFileEntry Entry)>? _e2eeFiles;
 
     public ObservableCollection<FileItem> Items { get; } = [];
@@ -57,6 +60,7 @@ public sealed partial class FileBrowserViewModel(AppServices app, VolumeListItem
         _serverFiles = null;
         _e2eeFiles?.Clear();
         _e2eeFiles = null;
+        _directories.Clear();
         Items.Clear();
     }
 
@@ -68,10 +72,27 @@ public sealed partial class FileBrowserViewModel(AppServices app, VolumeListItem
         using var operation = BeginOperation(app, ct);
         if (IsE2ee)
         {
-            var entries = await app.Session.Api.ListFilesAsync(volume.Name, operation.Cancellation);
+            E2eeListEntriesResponse catalog;
+            try { catalog = await app.Session.Api.ListEntriesAsync(volume.Name, operation.Cancellation); }
+            catch (HttpRequestException ex) when (ex.StatusCode == System.Net.HttpStatusCode.NotFound
+                && !volume.Name.StartsWith("group__", StringComparison.Ordinal))
+            {
+                catalog = new() { Files = await app.Session.Api.ListFilesAsync(volume.Name, operation.Cancellation) };
+            }
             operation.Commit(() =>
             {
-                _e2eeFiles = BuildE2eeFiles(entries);
+                _e2eeFiles = BuildE2eeFiles(catalog.Files);
+                _directories = [];
+                foreach (var dir in catalog.Directories)
+                {
+                    string? name = app.E2ee.HasKey(volume.Name)
+                        ? E2eeFileTransferService.TryDecryptName(dir.EncryptedName, app.E2ee.GetMasterKey(volume.Name))
+                        : null;
+                    if (name is null && app.E2ee.TryGetV2State(volume.Name, out var keys))
+                        name = TryDecryptNameV2(keys!, dir.EncryptedName, 0);
+                    if (!string.IsNullOrEmpty(name) && name is not "." and not ".." && !name.Contains('/'))
+                        _directories.Add((name, dir));
+                }
                 RefreshChildren();
             });
         }
@@ -95,7 +116,7 @@ public sealed partial class FileBrowserViewModel(AppServices app, VolumeListItem
             string? name;
             if (e.KeyEpoch >= 1 && hasV2)
             {
-                name = TryDecryptNameV2(v2!, e);
+                name = TryDecryptNameV2(v2!, e.EncryptedName, e.KeyEpoch);
             }
             else if (masterKey is not null)
             {
@@ -117,17 +138,17 @@ public sealed partial class FileBrowserViewModel(AppServices app, VolumeListItem
     /// v2 のファイル名復号。名前はアップロード時点の epoch の GroupKey で暗号化され、
     /// rotation + rewrap でも再暗号化されないため、entry.KeyEpoch を優先して保持する全 epoch を試す。
     /// </summary>
-    private static string? TryDecryptNameV2(E2eeV2VolumeState v2, E2eeFileEntry e)
+    private static string? TryDecryptNameV2(E2eeV2VolumeState v2, string encryptedName, int keyEpoch)
     {
-        if (v2.HasEpoch(e.KeyEpoch))
+        if (v2.HasEpoch(keyEpoch))
         {
-            string? name = E2eeFileTransferService.TryDecryptName(e.EncryptedName, v2.GetGroupKey(e.KeyEpoch));
+            string? name = E2eeFileTransferService.TryDecryptName(encryptedName, v2.GetGroupKey(keyEpoch));
             if (name is not null) return name;
         }
         for (int epoch = v2.CurrentEpoch; epoch >= 1; epoch--)
         {
-            if (epoch == e.KeyEpoch || !v2.HasEpoch(epoch)) continue;
-            string? name = E2eeFileTransferService.TryDecryptName(e.EncryptedName, v2.GetGroupKey(epoch));
+            if (epoch == keyEpoch || !v2.HasEpoch(epoch)) continue;
+            string? name = E2eeFileTransferService.TryDecryptName(encryptedName, v2.GetGroupKey(epoch));
             if (name is not null) return name;
         }
         return null;
@@ -138,13 +159,24 @@ public sealed partial class FileBrowserViewModel(AppServices app, VolumeListItem
         Items.Clear();
         if (IsE2ee)
         {
+            string? parent = _directoryIds.TryPeek(out var id) ? id : null;
+            string prefix = CurrentPath.Length == 0 ? "" : CurrentPath + "/";
+            foreach (var (name, directory) in _directories.OrderBy(d => d.Name, StringComparer.OrdinalIgnoreCase))
+            {
+                if (directory.ParentDirectoryId != parent || _directoryIds.Contains(directory.DirectoryId)) continue;
+                Items.Add(new FileItem
+                {
+                    Name = name, FullPath = prefix + name, IsFolder = true, DirectoryId = directory.DirectoryId
+                });
+            }
             foreach (var (name, entry) in _e2eeFiles ?? [])
             {
+                if (entry.ParentDirectoryId != parent) continue;
                 var category = FileCategoryService.Categorize(name);
                 Items.Add(new FileItem
                 {
                     Name = name,
-                    FullPath = name,
+                    FullPath = prefix + name,
                     IsFolder = false,
                     Icon = FileCategoryService.GetIcon(category),
                     Category = category,
@@ -174,7 +206,7 @@ public sealed partial class FileBrowserViewModel(AppServices app, VolumeListItem
                 });
             }
         }
-        CanGoUp = !IsE2ee && FileTreeBuilder.GetParentPath(CurrentPath) is not null;
+        CanGoUp = FileTreeBuilder.GetParentPath(CurrentPath) is not null;
     }
 
     [RelayCommand]
@@ -182,6 +214,7 @@ public sealed partial class FileBrowserViewModel(AppServices app, VolumeListItem
     {
         if (item.IsFolder)
         {
+            if (item.DirectoryId is not null) _directoryIds.Push(item.DirectoryId);
             CurrentPath = item.FullPath;
             RefreshChildren();
             return;
@@ -205,6 +238,7 @@ public sealed partial class FileBrowserViewModel(AppServices app, VolumeListItem
     private void GoUp()
     {
         if (FileTreeBuilder.GetParentPath(CurrentPath) is not { } parent) return;
+        if (IsE2ee) _directoryIds.TryPop(out _);
         CurrentPath = parent;
         RefreshChildren();
     }

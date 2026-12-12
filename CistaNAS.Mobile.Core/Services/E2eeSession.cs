@@ -34,6 +34,7 @@ public sealed class E2eeV2VolumeState : IDisposable
     /// <summary>自分が保持する最新の epoch（新規アップロードに使う）。鍵が無ければ 0。</summary>
     public int CurrentEpoch => _groupKeys.Count == 0 ? 0 : _groupKeys.Keys.Max();
 
+    internal IEnumerable<int> Epochs => _groupKeys.Keys;
     public bool HasEpoch(int epoch) => _groupKeys.ContainsKey(epoch);
 
     /// <summary>指定 epoch の GroupKey を取得する (返り値の配列は変更しないこと。セッションが所有する)。</summary>

@@ -53,6 +53,8 @@ public static class E2eeEndpoints
             .RequireAuthorization(CistaAuthorities.VolumeAccess);
         e2ee.MapDelete("/{volumeName}/directories/{directoryId}", DeleteDirectory)
             .RequireAuthorization(CistaAuthorities.VolumeAccess);
+        e2ee.MapPost("/{volumeName}/replace/{targetId}", ReplaceFile)
+            .RequireAuthorization(CistaAuthorities.VolumeAccess);
         e2ee.MapPost("/{volumeName}/move", MoveEntry)
             .RequireAuthorization(CistaAuthorities.VolumeAccess);
         e2ee.MapGet("/{volumeName}/integrity", VerifyIntegrity)
@@ -88,7 +90,11 @@ public static class E2eeEndpoints
         e2ee.MapGet("/identity-setup", GetIdentitySetup);
 
         // ---- Group E2EE volume ----
-        e2ee.MapPost("/create-group-volume", CreateGroupVolume);
+        // v5 は管理面を含めて /api/v5 に分離する。旧作成エンドポイントを
+        // 残すと、v1 経由で v5 ボリュームを作れるため境界が曖昧になる。
+        e2ee.MapPost("/create-group-volume", () => Results.Json(
+            new { error = "グループE2EEボリュームの作成は /api/v5/groups/{groupName}/volume を使用してください。" },
+            statusCode: StatusCodes.Status410Gone));
 
         // ---- Invitation ----
         e2ee.MapPost("/invitations", CreateInvitation);
@@ -294,7 +300,7 @@ public static class E2eeEndpoints
         {
             await leases.RunWithLeaseAsync(volumeName, fileId,
                 request.Headers[E2eeWriteLeaseService.HeaderName],
-                ct => e2eeFs.UploadChunkAsync(volumeName, fileId, chunkIndex, request.Body, len, replace, ct, epoch),
+                ct => e2eeFs.UploadChunkAsync(volumeName, fileId, chunkIndex, request.Body, len, replace, ct, epoch, request.Headers[E2eeWriteLeaseService.HeaderName]),
                 request.HttpContext.RequestAborted);
             return Results.Ok();
         }
@@ -327,7 +333,8 @@ public static class E2eeEndpoints
 
     private static async Task<IResult> GetChunkHash(string volumeName, string fileId, int chunkIndex, HttpContext ctx, E2eeFileService e2eeFs)
     {
-        var (hash, revision) = await e2eeFs.GetChunkHashAsync(volumeName, fileId, chunkIndex, ctx.RequestAborted);
+        string? token = ctx.Request.Headers[E2eeWriteLeaseService.HeaderName];
+        var (hash, revision) = await e2eeFs.GetChunkHashAsync(volumeName, fileId, chunkIndex, ctx.RequestAborted, token, string.IsNullOrEmpty(token));
         return hash is not null
             ? Results.Ok(new { hash, revision })
             : Results.NotFound(new { error = "チャンクハッシュが見つかりません。" });
@@ -339,9 +346,10 @@ public static class E2eeEndpoints
         {
             await leases.RunWithLeaseAsync(volumeName, fileId,
                 ctx.Request.Headers[E2eeWriteLeaseService.HeaderName],
-                ct => e2eeFs.FinalizeFileAsync(volumeName, fileId, req, ct), ctx.RequestAborted);
+                ct => e2eeFs.FinalizeFileAsync(volumeName, fileId, req, ct, ctx.Request.Headers[E2eeWriteLeaseService.HeaderName]), ctx.RequestAborted);
             return Results.Ok();
         }
+        catch (E2eeCatalogConflictException ex) { return Results.Conflict(new { error = ex.Message }); }
         catch (FileServiceException ex)
         {
             return Results.BadRequest(new { error = ex.Message });
@@ -352,15 +360,16 @@ public static class E2eeEndpoints
         }
     }
 
-    private static async Task<IResult> DeleteFile(string volumeName, string fileId, HttpContext ctx, VolumeService vs, E2eeFileService e2eeFs, E2eeWriteLeaseService leases)
+    private static async Task<IResult> DeleteFile(string volumeName, string fileId, HttpContext ctx, VolumeService vs, E2eeFileService e2eeFs, E2eeWriteLeaseService leases, long? expectedRevision = null)
     {
         try
         {
             await leases.RunWithLeaseAsync(volumeName, fileId,
                 ctx.Request.Headers[E2eeWriteLeaseService.HeaderName],
-                ct => e2eeFs.DeleteFileAsync(volumeName, fileId, ct), ctx.RequestAborted);
+                ct => e2eeFs.DeleteFileAsync(volumeName, fileId, ct, expectedRevision), ctx.RequestAborted);
             return Results.NoContent();
         }
+        catch (E2eeCatalogConflictException ex) { return Results.Conflict(new { error = ex.Message }); }
         catch (FileServiceException ex)
         {
             return Results.NotFound(new { error = ex.Message });
@@ -497,6 +506,19 @@ public static class E2eeEndpoints
         {
             return Results.BadRequest(new { error = ex.Message });
         }
+    }
+
+    private static async Task<IResult> ReplaceFile(string volumeName, string targetId,
+        E2eeMoveEntryRequest req, HttpContext ctx, E2eeFileService files, E2eeWriteLeaseService leases)
+    {
+        try
+        {
+            await files.ReplaceFileAsync(volumeName, req, targetId, leases, ctx.RequestAborted);
+            return Results.NoContent();
+        }
+        catch (E2eeWriteLeaseException ex) { return Results.Json(new { error = ex.Message }, statusCode: ex.StatusCode); }
+        catch (E2eeCatalogConflictException ex) { return Results.Conflict(new { error = ex.Message }); }
+        catch (FileServiceException ex) { return Results.BadRequest(new { error = ex.Message }); }
     }
 
     private static async Task<IResult> MoveEntry(
@@ -658,7 +680,7 @@ public static class E2eeEndpoints
         try
         {
             var info = await vs.CreateGroupE2eeAsync(req.GroupName, username, req.OwnerWrappedKey, req.ChunkSize);
-            return Results.Created($"/api/v1/e2ee/{info.Name}/mount", info);
+            return Results.Created($"/api/v5/groups/{Uri.EscapeDataString(req.GroupName)}/mount", info);
         }
         catch (VolumeException ex) { return Results.BadRequest(new { error = ex.Message }); }
     }

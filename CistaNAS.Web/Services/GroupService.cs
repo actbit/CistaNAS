@@ -1,5 +1,8 @@
+using CistaNAS.Web.Crypto.V5;
 using CistaNAS.Web.Identity;
 using CistaNAS.Web.Models;
+using CistaNAS.Web.Storage;
+using CistaNAS.Web.Volume;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
 
@@ -10,7 +13,9 @@ namespace CistaNAS.Web.Services;
 /// </summary>
 public sealed class GroupService(
     AppDbContext db,
-    IServiceScopeFactory scopeFactory)
+    IServiceScopeFactory scopeFactory,
+    V5GroupTransportKeyStore v5TransportKeys,
+    VolumeMetadataStore metadata)
 {
     public static void ValidateGroupName(string groupName)
     {
@@ -54,6 +59,9 @@ public sealed class GroupService(
         ValidateGroupName(groupName);
         ArgumentException.ThrowIfNullOrEmpty(ownerUser);
 
+        using var guard = await v5TransportKeys.EnterAsync(groupName);
+        if (await metadata.ExistsAsync(VolumeHeader.GroupPrefix + groupName))
+            throw new InvalidOperationException("同名の専用ボリュームが残っています。");
         if (await db.Groups.AnyAsync(g => g.GroupName == groupName))
             throw new InvalidOperationException($"グループ '{groupName}' は既に存在します。");
 
@@ -69,6 +77,7 @@ public sealed class GroupService(
 
     public async Task DeleteGroupAsync(string groupName, string requester)
     {
+        using var guard = await v5TransportKeys.EnterAsync(groupName);
         var group = await db.Groups.Include(g => g.Members)
             .FirstOrDefaultAsync(g => g.GroupName == groupName)
             ?? throw new InvalidOperationException($"グループ '{groupName}' が見つかりません。");
@@ -83,9 +92,14 @@ public sealed class GroupService(
         await using (var scope = scopeFactory.CreateAsyncScope())
         {
             var volumeService = scope.ServiceProvider.GetRequiredService<VolumeService>();
+            if (await metadata.ExistsAsync(VolumeHeader.GroupPrefix + groupName))
+                throw new InvalidOperationException("専用ボリュームが残っているグループは削除できません。");
             await volumeService.RemoveGroupFromAllVolumesAsync(groupName);
         }
 
+        // v5 の通信鍵を残したまま同名グループを再作成すると、旧グループの
+        // Camellia 通信鍵が再利用されるため、DB削除より先に破棄する。
+        await v5TransportKeys.DeleteLockedAsync(groupName);
         db.Groups.Remove(group);
         await db.SaveChangesAsync();
     }
@@ -94,6 +108,7 @@ public sealed class GroupService(
     {
         ArgumentException.ThrowIfNullOrEmpty(username);
 
+        using var guard = await v5TransportKeys.EnterAsync(groupName);
         var group = await FindAsync(groupName)
             ?? throw new InvalidOperationException($"グループ '{groupName}' が見つかりません。");
 
@@ -103,12 +118,14 @@ public sealed class GroupService(
         if (group.Members.Any(m => m.Username == username))
             throw new InvalidOperationException($"ユーザー '{username}' は既にメンバーです。");
 
+        await v5TransportKeys.RotateLockedAsync(groupName);
         group.Members.Add(new GroupMemberEntity { Username = username });
         await db.SaveChangesAsync();
     }
 
     public async Task RemoveMemberAsync(string groupName, string requester, string username)
     {
+        using var guard = await v5TransportKeys.EnterAsync(groupName);
         var group = await FindAsync(groupName)
             ?? throw new InvalidOperationException($"グループ '{groupName}' が見つかりません。");
 
@@ -120,6 +137,7 @@ public sealed class GroupService(
         var member = group.Members.FirstOrDefault(m => m.Username == username)
             ?? throw new InvalidOperationException($"ユーザー '{username}' はメンバーではありません。");
 
+        await v5TransportKeys.RotateLockedAsync(groupName);
         db.GroupMembers.Remove(member);
         await db.SaveChangesAsync();
     }
@@ -127,13 +145,33 @@ public sealed class GroupService(
     public async Task RemoveUserFromAllGroupsAsync(string username)
     {
         var memberships = await db.GroupMembers
+            .Include(m => m.Group)
             .Where(m => m.Username == username)
             .ToListAsync();
 
         if (memberships.Count > 0)
         {
-            db.GroupMembers.RemoveRange(memberships);
-            await db.SaveChangesAsync();
+            string[] groups = memberships
+                .Select(m => m.Group.GroupName)
+                .Distinct(StringComparer.Ordinal)
+                .ToArray();
+            // Key distribution takes the same locks. A storage failure must not
+            // commit membership changes. A DB failure only causes an extra rekey.
+            var guards = new Stack<IDisposable>();
+            try
+            {
+                foreach (string groupName in groups.Order(StringComparer.Ordinal))
+                {
+                    guards.Push(await v5TransportKeys.EnterAsync(groupName));
+                    await v5TransportKeys.RotateLockedAsync(groupName);
+                }
+                db.GroupMembers.RemoveRange(memberships);
+                await db.SaveChangesAsync();
+            }
+            finally
+            {
+                while (guards.TryPop(out var guard)) guard.Dispose();
+            }
         }
     }
 }

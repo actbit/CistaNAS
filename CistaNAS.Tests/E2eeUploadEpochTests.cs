@@ -89,7 +89,7 @@ public partial class E2eeFileTests
             if (path.Contains("/finalize-file/"))
             {
                 var finalize = await request.Content!.ReadFromJsonAsync<E2eeFinalizeFileRequest>();
-                await service.FinalizeFileAsync(volume, fileId, finalize!);
+                await service.FinalizeFileAsync(volume, fileId, finalize!, leaseToken: request.Headers.GetValues(E2eeWriteLeaseService.HeaderName).Single());
                 return new(HttpStatusCode.OK);
             }
             throw new InvalidOperationException(path);
@@ -224,8 +224,7 @@ public partial class E2eeFileTests
             Assert.Equal(new byte[] { 1, 2, 3 }, E2eeV2.DecryptChunk(original, fileKey,
                 new E2eeChunkContext(volumeId, fileId, 0, oldRevision, oldEpoch), salt));
         }
-        Assert.Equal(StatusCodes.Status200OK, await UploadThroughEpochApiAsync(service, volume, fileId, replacement, "1"));
-        await service.FinalizeFileAsync(volume, fileId, new E2eeFinalizeFileRequest(replacement.Length, 1));
+        Assert.Equal(StatusCodes.Status200OK, await UploadThroughEpochApiAsync(service, volume, fileId, replacement, "1", finalize: true));
         var (stream, length, revision, epoch) = await service.DownloadChunkAsync(volume, fileId, 0);
         using (stream)
         {
@@ -269,7 +268,7 @@ public partial class E2eeFileTests
     }
 
     private async Task<int?> UploadThroughEpochApiAsync(E2eeFileService service, string volume, string fileId,
-        byte[] bytes, string? epoch)
+        byte[] bytes, string? epoch, bool finalize = false)
     {
         var leases = new E2eeWriteLeaseService(_sp.GetRequiredService<IStorageProvider>());
         var lease = await leases.AcquireAsync(volume, fileId);
@@ -282,6 +281,8 @@ public partial class E2eeFileTests
             ctx.Request.Headers[E2eeWriteLeaseService.HeaderName] = lease.Token;
             if (epoch is not null) ctx.Request.Headers["X-Chunk-KeyEpoch"] = epoch;
             var result = await InvokeEpochUploadEndpointAsync(service, volume, fileId, leases, ctx.Request);
+            if (finalize)
+                await service.FinalizeFileAsync(volume, fileId, new E2eeFinalizeFileRequest(bytes.Length, 1), leaseToken: lease.Token);
             return ((IStatusCodeHttpResult)result).StatusCode;
         }
         finally { await leases.ReleaseAsync(volume, fileId, lease.Token); }

@@ -117,6 +117,11 @@ public sealed partial class VolumeService
                 throw new VolumeException($"ボリューム '{name}' は既にマウントされています。");
 
             var header = await LoadHeaderOrThrowAsync(name);
+            if (header.RequiresV5GroupTransport
+                || (header.IsE2ee
+                    && name.StartsWith(VolumeHeader.GroupPrefix, StringComparison.Ordinal)))
+                throw new VolumeException(
+                    $"グループ E2EE ボリューム '{name}' は v5 グループ transport 経由でのみマウントできます。");
             if (header.IsE2ee && !string.Equals(header.StorageMode, "chunk", StringComparison.Ordinal))
                 throw new VolumeException(
                     $"E2EE ボリューム '{name}' は旧ストレージ形式です。新しいチャンク形式で再作成してください。");

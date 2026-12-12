@@ -1092,6 +1092,7 @@ else
         if (gki is null) return RotateResult.NotV2;
         string volumeId = gki.VolumeId;
         int currentEpoch = gki.KeyEpoch;
+        if (currentEpoch == 0 && targetUser is not null) return RotateResult.NotV2;
         int newEpoch = currentEpoch + 1;
 
         // 現行 epoch の GroupKey を取得（旧 per-file DEK の再ラップ用）

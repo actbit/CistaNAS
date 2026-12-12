@@ -210,6 +210,18 @@ builder.Services.AddRateLimiter(options =>
                 QueueProcessingOrder = QueueProcessingOrder.OldestFirst,
                 QueueLimit = 0,
             }));
+    // Backpressure on sustained v5 transfers without exhausting the management API budget.
+    options.AddPolicy("v5-transfer", ctx => RateLimitPartition.GetTokenBucketLimiter(
+        ctx.Connection.RemoteIpAddress?.ToString() ?? "unknown",
+        _ => new TokenBucketRateLimiterOptions
+        {
+            TokenLimit = 128,
+            TokensPerPeriod = 32,
+            ReplenishmentPeriod = TimeSpan.FromMilliseconds(250),
+            AutoReplenishment = true,
+            QueueLimit = 128,
+            QueueProcessingOrder = QueueProcessingOrder.OldestFirst,
+        }));
     // WebDAV: 1 IP あたり 600req/min。WebDAV は PROPFIND / GET / PUT 等を 1 操作で
     // 大量に発行するため、認証エンドポイント並みの厳しい制限では通常のブラウズでも
     // 429 になる（回帰: 全メソッドに "auth" ポリシー 10req/min を適用していた）。
@@ -436,6 +448,9 @@ app.MapFallbackToFile("index.html");
 // ---- /api/v1 : REST API ----
 var api = app.MapGroup("/api/v1");
 app.MapCistaNasApi(api);
+
+// ---- /api/v5 : グループ通信API（v1とは独立した暗号形式） ----
+app.MapGroup("/api").MapV5Api();
 
 // ---- /dav : WebDAV ----
 var dav = app.MapGroup("/dav/{volumeName}")

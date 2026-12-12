@@ -59,13 +59,19 @@ public sealed class E2eeFileTransferService(E2eeApiClient api, E2eeInterop e2ee)
 
             // chunkCount も確定させる（Mobile.Core と同じプロトコル。縮小確定に必要）。
             ct.ThrowIfCancellationRequested();
+            long? revision = await CheckRootNameAsync(volumeName, fileName, masterKeyHandle,
+                null, ct);
             finalizeStarted = true;
             await api.FinalizeNewFileAsync(volumeName, entry.FileId,
-                E2eeCrypto.ComputeEncryptedLength(totalSize - bytesRemaining, chunkSize), writeLease, totalChunks, ct);
+                E2eeCrypto.ComputeEncryptedLength(totalSize - bytesRemaining, chunkSize), writeLease, totalChunks, ct, revision);
         }
-        catch
+        catch (Exception ex)
         {
-            try { if (!finalizeStarted) await api.DeleteFileAsync(volumeName, entry.FileId, writeLease); }
+            try
+            {
+                if (!finalizeStarted || ex is HttpRequestException { StatusCode: System.Net.HttpStatusCode.Conflict })
+                    await api.DeleteFileAsync(volumeName, entry.FileId, writeLease);
+            }
             catch { }
             throw;
         }
@@ -103,7 +109,8 @@ public sealed class E2eeFileTransferService(E2eeApiClient api, E2eeInterop e2ee)
     /// </summary>
     public async Task<E2eeFileEntry> UploadV2Async(string volumeName, string fileName, Stream content,
         long totalSize, int chunkSize, E2eeV2KeyContext keyContext,
-        IProgress<double>? progress = null, CancellationToken ct = default)
+        IProgress<double>? progress = null, CancellationToken ct = default,
+        IReadOnlyDictionary<int, string>? groupKeysByEpoch = null, string? masterKeyHandle = null)
     {
         string fileKeyB64 = await e2ee.GenerateFileKeyV2();
         string groupKeyHandle = await e2ee.ImportKeyHandleFromB64(keyContext.GroupKeyB64);
@@ -163,14 +170,20 @@ public sealed class E2eeFileTransferService(E2eeApiClient api, E2eeInterop e2ee)
 
             // chunkCount も確定させる（Mobile.Core と同じプロトコル。縮小確定に必要）。
             ct.ThrowIfCancellationRequested();
+            long? revision = await CheckRootNameAsync(volumeName, fileName, masterKeyHandle,
+                groupKeysByEpoch ?? new Dictionary<int, string> { [keyContext.KeyEpoch] = keyContext.GroupKeyB64 }, ct);
             finalizeStarted = true;
             await api.FinalizeNewFileAsync(volumeName, entry.FileId,
-                E2eeCrypto.ComputeEncryptedLength(totalSize - bytesRemaining, chunkSize), writeLease, totalChunks, ct);
+                E2eeCrypto.ComputeEncryptedLength(totalSize - bytesRemaining, chunkSize), writeLease, totalChunks, ct, revision);
             return entry;
         }
-        catch
+        catch (Exception ex)
         {
-            try { if (!finalizeStarted) await api.DeleteFileAsync(volumeName, entry.FileId, writeLease); }
+            try
+            {
+                if (!finalizeStarted || ex is HttpRequestException { StatusCode: System.Net.HttpStatusCode.Conflict })
+                    await api.DeleteFileAsync(volumeName, entry.FileId, writeLease);
+            }
             catch { }
             throw;
         }
@@ -198,7 +211,7 @@ public sealed class E2eeFileTransferService(E2eeApiClient api, E2eeInterop e2ee)
             expectedLength, progress, ct);
     }
 
-    private static long GetPlainLength(E2eeFileEntry entry)
+    internal static long GetPlainLength(E2eeFileEntry entry)
     {
         if (entry.ChunkCount is <= 0 or > 100000
             || entry.EncryptedLength < E2eeCrypto.SaltSize + (long)entry.ChunkCount * E2eeCrypto.ChunkOverhead)
@@ -269,13 +282,43 @@ public sealed class E2eeFileTransferService(E2eeApiClient api, E2eeInterop e2ee)
     /// </summary>
     public async Task<string> DecryptFilenameV2Async(E2eeFileEntry entry, string volumeId,
         IReadOnlyDictionary<int, string> groupKeysByEpoch)
+        => await DecryptNameAsync(entry.EncryptedName, entry.KeyEpoch, groupKeysByEpoch);
+
+    private async Task<long?> CheckRootNameAsync(string volumeName, string name, string? masterKeyHandle,
+        IReadOnlyDictionary<int, string>? keys, CancellationToken ct)
     {
-        if (groupKeysByEpoch.TryGetValue(entry.KeyEpoch, out string? groupKeyB64))
+        if (!E2eeApiClient.IsV5GroupVolume(volumeName)) return null;
+        var catalog = await api.ListEntriesAsync(volumeName, ct);
+        async Task Check(string encrypted, int epoch)
+        {
+            ct.ThrowIfCancellationRequested();
+            string? plain = null;
+            if (masterKeyHandle is not null && (epoch == 0 || keys is null))
+            {
+                try { plain = await e2ee.DecryptFilename(encrypted, masterKeyHandle); }
+                catch (JSException) when (keys is not null) { }
+            }
+            if (plain is null && keys is not null) plain = await DecryptNameAsync(encrypted, epoch, keys);
+            if (plain is null) throw new InvalidDataException("暗号化された名前を確認できません。");
+            if (StringComparer.OrdinalIgnoreCase.Equals(plain, name))
+                throw new IOException("同名のファイルまたはフォルダが既に存在します。");
+        }
+        foreach (var file in catalog.Files)
+            if (file.ParentDirectoryId is null) await Check(file.EncryptedName, file.KeyEpoch);
+        foreach (var directory in catalog.Directories)
+            if (directory.ParentDirectoryId is null) await Check(directory.EncryptedName, 0);
+        return catalog.Revision;
+    }
+
+    private async Task<string> DecryptNameAsync(string encryptedName, int preferredEpoch,
+        IReadOnlyDictionary<int, string> groupKeysByEpoch)
+    {
+        if (groupKeysByEpoch.TryGetValue(preferredEpoch, out string? groupKeyB64))
         {
             string handle = await e2ee.ImportKeyHandleFromB64(groupKeyB64);
             try
             {
-                return await e2ee.DecryptFilename(entry.EncryptedName, handle);
+                return await e2ee.DecryptFilename(encryptedName, handle);
             }
             catch (JSException) { /* 旧 epoch の鍵で暗号化された可能性 → フォールバック */ }
             finally
@@ -286,11 +329,11 @@ public sealed class E2eeFileTransferService(E2eeApiClient api, E2eeInterop e2ee)
 
         foreach (var (epoch, keyB64) in groupKeysByEpoch.OrderByDescending(kv => kv.Key))
         {
-            if (epoch == entry.KeyEpoch) continue;
+            if (epoch == preferredEpoch) continue;
             string handle = await e2ee.ImportKeyHandleFromB64(keyB64);
             try
             {
-                return await e2ee.DecryptFilename(entry.EncryptedName, handle);
+                return await e2ee.DecryptFilename(encryptedName, handle);
             }
             catch (JSException) { /* 次の epoch を試す */ }
             finally
@@ -299,7 +342,7 @@ public sealed class E2eeFileTransferService(E2eeApiClient api, E2eeInterop e2ee)
             }
         }
         throw new InvalidOperationException(
-            $"ファイル名を復号できる GroupKey がありません（epoch {entry.KeyEpoch}。このファイルを読む権限がない可能性があります）。");
+            $"ファイル名を復号できる GroupKey がありません（epoch {preferredEpoch}。このファイルを読む権限がない可能性があります）。");
     }
 
     private static byte[] CombineChunks(List<byte[]> decryptedChunks)
