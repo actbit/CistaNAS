@@ -2,6 +2,7 @@ using System.Collections.Concurrent;
 using System.Security.Cryptography;
 using CistaNAS.Client.Api;
 using CistaNAS.Client.Security;
+using CistaNAS.FileSystem;
 using CistaNAS.Shared.Crypto;
 using DokanNet;
 
@@ -44,8 +45,7 @@ public sealed class MountService
                     byte[] masterKey = UnwrapPasswordWrappedKey(wkInfo, username, password);
                     try
                     {
-                        var fs = new CistaNasFileSystem(api, masterKey, volumeName, wkInfo.ChunkSize, v2);
-                        v2 = null; // 所有権をファイルシステムに移す
+                        var fs = CreateE2eeFileSystem(api, masterKey, volumeName, wkInfo.ChunkSize, v2);
                         await MountDokanAsync(volumeName, driveLetter, fs);
                         return;
                     }
@@ -55,8 +55,8 @@ public sealed class MountService
                     }
                 }
 
-                var fsMember = new CistaNasFileSystem(api, masterKey: null, volumeName, chunkSize: 1048576, v2);
-                v2 = null; // 所有権をファイルシステムに移す
+                var fsMember = CreateE2eeFileSystem(api, masterKey: null, volumeName,
+                    chunkSize: wkInfo.ChunkSize > 0 ? wkInfo.ChunkSize : 1048576, v2);
                 await MountDokanAsync(volumeName, driveLetter, fsMember);
             }
             finally
@@ -105,8 +105,15 @@ public sealed class MountService
             masterKeyV1 = UnwrapPasswordWrappedKey(wkV1, username, password);
         }
 
-        var fsV1 = new CistaNasFileSystem(api, masterKeyV1, volumeName, wkV1.ChunkSize);
-        await MountDokanAsync(volumeName, driveLetter, fsV1);
+        try
+        {
+            var fsV1 = CreateE2eeFileSystem(api, masterKeyV1, volumeName, wkV1.ChunkSize, v2: null);
+            await MountDokanAsync(volumeName, driveLetter, fsV1);
+        }
+        finally
+        {
+            CryptographicOperations.ZeroMemory(masterKeyV1);
+        }
     }
 
     /// <summary>共有 v2: 自分宛ての全 epoch GroupKey wraps を ECDH identity 秘密鍵でアンラップする。
@@ -233,11 +240,40 @@ public sealed class MountService
         await MountDokanAsync(volumeName, driveLetter, fs);
     }
 
-    private async Task MountDokanAsync(string volumeName, string driveLetter, CistaNasFileSystem fs)
+    private static CistaNasE2eeDokanFileSystem CreateE2eeFileSystem(CistaNasApiClient api, byte[]? masterKey,
+        string volumeName, int chunkSize, E2eeV2VolumeState? v2)
+    {
+        if (chunkSize <= 0) chunkSize = 1048576;
+        Dictionary<int, byte[]>? exported = null;
+        try
+        {
+            E2eeKeyRing keyRing;
+            if (v2 is null)
+            {
+                if (masterKey is null) throw new InvalidOperationException("E2EE master key is unavailable.");
+                keyRing = new E2eeKeyRing(masterKey);
+            }
+            else
+            {
+                exported = v2.ExportGroupKeys().ToDictionary(pair => pair.Key, pair => pair.Value);
+                keyRing = new E2eeKeyRing(masterKey, v2.VolumeIdString, exported);
+            }
+            return new CistaNasE2eeDokanFileSystem(new E2eeFileSystem(api, volumeName, chunkSize, keyRing));
+        }
+        finally
+        {
+            if (exported is not null)
+                foreach (byte[] key in exported.Values) CryptographicOperations.ZeroMemory(key);
+        }
+    }
+
+    private async Task MountDokanAsync<T>(string volumeName, string driveLetter, T fs)
+        where T : class, IDokanOperations, IDisposable
     {
         var cts = new CancellationTokenSource();
         var task = Task.Run(() =>
         {
+            bool registered = false;
             try
             {
                 var dokan = new DokanNet.Dokan(logger: null!);
@@ -252,11 +288,14 @@ public sealed class MountService
 
                 using var instance = builder.Build(fs);
                 _mounted[volumeName] = new MountedVolume(driveLetter, instance, cts, fs);
+                registered = true;
                 instance.WaitForFileSystemClosed(uint.MaxValue);
             }
             finally
             {
-                _mounted.TryRemove(volumeName, out _);
+                bool removed = _mounted.TryRemove(volumeName, out _);
+                if (removed || !registered)
+                    fs.Dispose();
             }
         }, cts.Token);
 
@@ -283,11 +322,11 @@ public sealed class MountService
     public string? GetMountPoint(string volumeName)
         => _mounted.TryGetValue(volumeName, out var mv) ? mv.DriveLetter : null;
 
-    private sealed class MountedVolume(string driveLetter, DokanInstance instance, CancellationTokenSource cts, CistaNasFileSystem fs)
+    private sealed class MountedVolume(string driveLetter, DokanInstance instance, CancellationTokenSource cts, IDisposable fs)
     {
         public string DriveLetter { get; } = driveLetter;
         public DokanInstance Instance { get; } = instance;
         public CancellationTokenSource Cts { get; } = cts;
-        public CistaNasFileSystem Fs { get; } = fs;
+        public IDisposable Fs { get; } = fs;
     }
 }

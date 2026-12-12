@@ -235,6 +235,50 @@ public static class CistaNasApiClientE2eeExtensions
             OwnerUser = json.TryGetProperty("ownerUser", out var owner) ? owner.GetString() ?? "" : "",
         };
     }
+
+    /// <summary>ファイルとフォルダの暗号化カタログを取得する。</summary>
+    public static async Task<E2eeListEntriesResponse> ListEntriesAsync(
+        this CistaNasApiClient client, string volumeName, CancellationToken ct = default)
+    {
+        using var response = await client._http.GetAsync(
+            $"/api/v1/e2ee/{Uri.EscapeDataString(volumeName)}/entries", ct);
+        response.EnsureSuccessStatusCode();
+        var result = await response.Content.ReadFromJsonAsync<E2eeListEntriesResponse>(JsonOpts, ct);
+        return result ?? throw new InvalidDataException("E2EE カタログの応答が空です。");
+    }
+
+    /// <summary>暗号化された空フォルダを作成する。</summary>
+    public static async Task<E2eeDirectoryEntry> CreateDirectoryAsync(
+        this CistaNasApiClient client, string volumeName, E2eeCreateDirectoryRequest request,
+        CancellationToken ct = default)
+    {
+        using var response = await client._http.PostAsJsonAsync(
+            $"/api/v1/e2ee/{Uri.EscapeDataString(volumeName)}/directories", request, JsonOpts, ct);
+        response.EnsureSuccessStatusCode();
+        var result = await response.Content.ReadFromJsonAsync<E2eeDirectoryEntry>(JsonOpts, ct);
+        return result ?? throw new InvalidDataException("フォルダ作成応答が空です。");
+    }
+
+    /// <summary>空フォルダを削除する。expectedRevision は任意の楽観的競合検出値。</summary>
+    public static async Task DeleteDirectoryAsync(
+        this CistaNasApiClient client, string volumeName, string directoryId,
+        long expectedRevision = 0, CancellationToken ct = default)
+    {
+        string query = expectedRevision > 0 ? $"?expectedRevision={expectedRevision}" : "";
+        using var response = await client._http.DeleteAsync(
+            $"/api/v1/e2ee/{Uri.EscapeDataString(volumeName)}/directories/{Uri.EscapeDataString(directoryId)}{query}", ct);
+        response.EnsureSuccessStatusCode();
+    }
+
+    /// <summary>暗号化名と親フォルダを原子的に更新する。</summary>
+    public static async Task MoveEntryAsync(
+        this CistaNasApiClient client, string volumeName, E2eeMoveEntryRequest request,
+        CancellationToken ct = default)
+    {
+        using var response = await client._http.PostAsJsonAsync(
+            $"/api/v1/e2ee/{Uri.EscapeDataString(volumeName)}/move", request, JsonOpts, ct);
+        response.EnsureSuccessStatusCode();
+    }
 }
 
 /// <summary>グループメンバー情報。</summary>

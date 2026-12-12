@@ -67,6 +67,9 @@ public sealed record ChunkGcReport(
 /// <summary>ファイル操作の業務エラー。</summary>
 public sealed class FileServiceException(string message) : Exception(message);
 
+/// <summary>クライアントが古いカタログリビジョンを使って更新した場合の競合。</summary>
+public sealed class E2eeCatalogConflictException(string message) : Exception(message);
+
 // ---- E2EE 関連モデル ----
 
 /// <summary>E2EE ボリューム作成リクエスト（クライアントからラップ済み鍵を受け取る）。</summary>
@@ -83,6 +86,11 @@ public sealed class E2eeFileEntry
     public bool UploadPending { get; set; }
     public required string FileId { get; set; }
     public required string EncryptedName { get; set; }
+    /// <summary>
+    /// クライアント側で管理する親ディレクトリの不透明な ID。
+    /// null はボリューム直下を表し、サーバーはこの値からフォルダ名や平文パスを復元できない。
+    /// </summary>
+    public string? ParentDirectoryId { get; set; }
     public long Offset { get; set; }
     public long EncryptedLength { get; set; }
     public int ChunkCount { get; set; }
@@ -167,6 +175,20 @@ public sealed class E2eePendingChunk
     public required int KeyEpoch { get; set; }
 }
 
+/// <summary>E2EE カタログに保存される空フォルダのメタデータ。</summary>
+public sealed class E2eeDirectoryEntry
+{
+    /// <summary>クライアントが生成する不透明な GUID (N形式)。</summary>
+    public required string DirectoryId { get; set; }
+    /// <summary>クライアント側の鍵で暗号化されたフォルダ名。</summary>
+    public required string EncryptedName { get; set; }
+    /// <summary>null はボリューム直下。それ以外は別の不透明な DirectoryId。</summary>
+    public string? ParentDirectoryId { get; set; }
+    public DateTimeOffset CreatedAt { get; set; }
+    public DateTimeOffset ModifiedAt { get; set; }
+    public string OwnerUsername { get; set; } = "";
+}
+
 public sealed record E2eeCreateFileRequest(
     [Required] [StringLength(4096, MinimumLength = 1)] string EncryptedName,
     [Range(0, long.MaxValue)] long EncryptedLength,
@@ -181,7 +203,24 @@ public sealed record E2eeCreateFileRequest(
     /// クライアント側で fileId を決めて 1 リクエストで作成できる。未指定時はサーバー生成。
     /// </summary>
     string? FileId = null,
-    bool StagedUpload = false);
+    bool StagedUpload = false,
+    /// <summary>親ディレクトリの不透明な ID。null はボリューム直下。</summary>
+    string? ParentDirectoryId = null);
+
+/// <summary>暗号化されたフォルダを作成するリクエスト。</summary>
+public sealed record E2eeCreateDirectoryRequest(
+    [Required] [StringLength(4096, MinimumLength = 1)] string EncryptedName,
+    [StringLength(64)] string? DirectoryId = null,
+    [StringLength(64)] string? ParentDirectoryId = null,
+    long ExpectedRevision = 0);
+
+/// <summary>ファイルまたはフォルダの名前変更・移動リクエスト。</summary>
+public sealed record E2eeMoveEntryRequest(
+    [Required] [RegularExpression("file|directory")] string EntryType,
+    [Required] [StringLength(64, MinimumLength = 1)] string EntryId,
+    [Required] [StringLength(4096, MinimumLength = 1)] string EncryptedName,
+    [StringLength(64)] string? ParentDirectoryId = null,
+    long ExpectedRevision = 0);
 
 /// <summary>crypto format v2: ファイル鍵の再ラップ（GroupKey ローテーション / epoch migration）。</summary>
 public sealed record E2eeRewrapFileKeyEntry(
@@ -224,7 +263,11 @@ public sealed record E2eeMemberPublicKeyResponse(string Username, string? Public
 public sealed record E2eeFinalizeFileRequest(
     [Range(0, long.MaxValue)] long ActualEncryptedLength,
     int? ChunkCount = null);
-public sealed record E2eeListFilesResponse(IReadOnlyList<E2eeFileEntry> Files);
+public sealed record E2eeListFilesResponse(IReadOnlyList<E2eeFileEntry> Files, long Revision = 0);
+public sealed record E2eeListEntriesResponse(
+    IReadOnlyList<E2eeFileEntry> Files,
+    IReadOnlyList<E2eeDirectoryEntry> Directories,
+    long Revision);
 public sealed record E2eeMountResponse(int ChunkSize, string EncryptionMode);
 
 /// <summary>E2EE ボリュームの使用量統計。</summary>
@@ -248,6 +291,14 @@ public sealed class E2eeCatalog
 {
     [JsonRequired]
     public Dictionary<string, E2eeFileEntry> Files { get; set; } = new(StringComparer.Ordinal);
+
+    /// <summary>
+    /// フォルダメタデータ。旧カタログには存在しないため、デシリアライズ時は空として扱う。
+    /// </summary>
+    public Dictionary<string, E2eeDirectoryEntry> Directories { get; set; } = new(StringComparer.Ordinal);
+
+    /// <summary>カタログの単調増加リビジョン。クライアント側の競合検出に使う。</summary>
+    public long Revision { get; set; }
 }
 
 // ---- ECDH 鍵交換・招待関連 DTO ----

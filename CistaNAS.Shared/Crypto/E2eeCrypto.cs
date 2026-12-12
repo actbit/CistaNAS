@@ -77,6 +77,17 @@ public static class E2eeCrypto
         return plainSize == 0 ? 1 : checked((int)((plainSize + chunkSize - 1) / chunkSize));
     }
 
+    /// <summary>
+    /// 暗号化後の長さとチャンク数から平文長を求める canonical な逆関数。
+    /// 不正な負値は fail-closed のため 0 に丸める。
+    /// </summary>
+    public static long ComputePlainSize(long encryptedLength, int chunkCount)
+    {
+        if (encryptedLength < 0 || chunkCount < 0) return 0;
+        long plain = encryptedLength - SaltSize - (long)chunkCount * ChunkOverhead;
+        return Math.Max(0, plain);
+    }
+
     // ---- マスターキー Wrap/Unwrap ----
 
     /// <summary>マスターキーをラップする。</summary>

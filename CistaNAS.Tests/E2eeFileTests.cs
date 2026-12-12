@@ -72,6 +72,47 @@ public partial class E2eeFileTests : IAsyncDisposable
     }
 
     [Fact]
+    public async Task DirectoryCatalog_SupportsEmptyFoldersMoveAndRevisionConflicts()
+    {
+        string vol = await MountE2eeAsync("directory-catalog");
+        var service = GetE2eeFileService();
+        var root = await service.ListEntriesAsync(vol);
+        string parentId = Guid.NewGuid().ToString("N");
+        var parent = await service.CreateDirectoryAsync(vol,
+            new E2eeCreateDirectoryRequest(
+                E2eeCrypto.EncryptFilename("親フォルダ", _masterKey), parentId, null, root.Revision),
+            "testuser");
+        Assert.Equal(parentId, parent.DirectoryId);
+
+        var withParent = await service.ListEntriesAsync(vol);
+        string childId = Guid.NewGuid().ToString("N");
+        var child = await service.CreateDirectoryAsync(vol,
+            new E2eeCreateDirectoryRequest(
+                E2eeCrypto.EncryptFilename("子フォルダ", _masterKey), childId, parentId, withParent.Revision),
+            "testuser");
+        Assert.Equal(parentId, child.ParentDirectoryId);
+
+        var nonEmpty = await service.ListEntriesAsync(vol);
+        await Assert.ThrowsAsync<FileServiceException>(() => service.DeleteDirectoryAsync(
+            vol, parentId, expectedRevision: nonEmpty.Revision));
+        await Assert.ThrowsAsync<E2eeCatalogConflictException>(() => service.CreateDirectoryAsync(vol,
+            new E2eeCreateDirectoryRequest(E2eeCrypto.EncryptFilename("stale", _masterKey),
+                Guid.NewGuid().ToString("N"), null, withParent.Revision), "testuser"));
+
+        var beforeMove = await service.ListEntriesAsync(vol);
+        await service.MoveEntryAsync(vol, new E2eeMoveEntryRequest(
+            "directory", childId, E2eeCrypto.EncryptFilename("移動済み", _masterKey), null, beforeMove.Revision));
+
+        var afterMove = await service.ListEntriesAsync(vol);
+        Assert.Equal(2, afterMove.Directories.Count);
+        Assert.Null(afterMove.Directories.Single(x => x.DirectoryId == childId).ParentDirectoryId);
+        await service.DeleteDirectoryAsync(vol, parentId, afterMove.Revision);
+        var beforeChildDelete = await service.ListEntriesAsync(vol);
+        await service.DeleteDirectoryAsync(vol, childId, beforeChildDelete.Revision);
+        Assert.Empty((await service.ListEntriesAsync(vol)).Directories);
+    }
+
+    [Fact]
     public async Task UploadAndDownloadChunk_Roundtrip()
     {
         string vol = await MountE2eeAsync("test-io");

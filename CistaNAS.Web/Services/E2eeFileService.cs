@@ -69,6 +69,8 @@ public sealed class E2eeFileService
         if (request.EncryptedLength < 0 || request.ChunkCount is <= 0 or > 100_000)
             throw new FileServiceException("ファイルサイズまたはチャンク数が不正です。");
 
+        ValidateDirectoryId(request.ParentDirectoryId, allowNull: true);
+
         // crypto format v2: KeyEpoch ≥ 1 は共有 v2 形式。ラップ済み DEK が必須で、
         // epoch はボリュームの現行 epoch と一致する（旧 epoch の GroupKey で新規ファイルを作成させない）。
         // KeyEpoch == 0 は v1 形式（単独 E2EE、masterKey 派生 fileKey）。
@@ -104,6 +106,10 @@ public sealed class E2eeFileService
             using var distributedCatalogLock = await AcquireCatalogLockAsync(volumeName, ct);
             var catalog = await LoadCatalogAsync(volumeName, ct);
 
+            if (request.ParentDirectoryId is not null
+                && !catalog.Directories.ContainsKey(request.ParentDirectoryId))
+                throw new FileServiceException("親フォルダが見つかりません。");
+
             string fileId = preallocatedFileId ?? Guid.NewGuid().ToString("N");
             if (!Guid.TryParseExact(fileId, "N", out var parsedFileId)
                 || !string.Equals(fileId, parsedFileId.ToString("N"), StringComparison.Ordinal))
@@ -115,6 +121,7 @@ public sealed class E2eeFileService
             {
                 FileId = fileId,
                 EncryptedName = request.EncryptedName,
+                ParentDirectoryId = request.ParentDirectoryId,
                 Offset = 0,
                 EncryptedLength = request.EncryptedLength,
                 ChunkCount = request.ChunkCount,
@@ -660,7 +667,157 @@ public sealed class E2eeFileService
         // Catalog absence does not mean a gate is idle: deletion and queued
         // downloads may still own it. Retain gates until volume cleanup so a
         // recreated file ID and older requests continue sharing the same gate.
-        return new E2eeListFilesResponse(catalog.Files.Values.Where(f => !f.UploadPending).OrderBy(f => f.CreatedAt).ToList());
+        return new E2eeListFilesResponse(
+            catalog.Files.Values.Where(f => !f.UploadPending).OrderBy(f => f.CreatedAt).ToList(),
+            catalog.Revision);
+    }
+
+    /// <summary>
+    /// ファイルとフォルダの暗号化カタログをまとめて返す。
+    /// 平文名は含めず、フォルダ名・ファイル名の復号はクライアントだけが行う。
+    /// </summary>
+    public async Task<E2eeListEntriesResponse> ListEntriesAsync(string volumeName, CancellationToken ct = default)
+    {
+        GetE2eeHeader(volumeName);
+        var catalog = await LoadCatalogAsync(volumeName, ct);
+        return new E2eeListEntriesResponse(
+            catalog.Files.Values.Where(f => !f.UploadPending).OrderBy(f => f.CreatedAt).ToArray(),
+            catalog.Directories.Values.OrderBy(d => d.CreatedAt).ToArray(),
+            catalog.Revision);
+    }
+
+    /// <summary>空フォルダを暗号化カタログへ追加する。</summary>
+    public async Task<E2eeDirectoryEntry> CreateDirectoryAsync(
+        string volumeName, E2eeCreateDirectoryRequest request, string ownerUsername,
+        CancellationToken ct = default)
+    {
+        GetE2eeHeader(volumeName);
+        if (string.IsNullOrWhiteSpace(request.EncryptedName) || request.EncryptedName.Length > 4096)
+            throw new FileServiceException("暗号化フォルダ名が不正です。");
+        ValidateDirectoryId(request.DirectoryId, allowNull: true);
+        ValidateDirectoryId(request.ParentDirectoryId, allowNull: true);
+
+        var volGate = _volumeGates.GetOrAdd(volumeName, _ => new SemaphoreSlim(1, 1));
+        await volGate.WaitAsync(ct);
+        try
+        {
+            using var distributedCatalogLock = await AcquireCatalogLockAsync(volumeName, ct);
+            var catalog = await LoadCatalogAsync(volumeName, ct);
+            EnsureExpectedRevision(catalog, request.ExpectedRevision);
+            if (request.ParentDirectoryId is not null
+                && !catalog.Directories.ContainsKey(request.ParentDirectoryId))
+                throw new FileServiceException("親フォルダが見つかりません。");
+
+            string directoryId = request.DirectoryId ?? Guid.NewGuid().ToString("N");
+            ValidateDirectoryId(directoryId, allowNull: false);
+            if (catalog.Directories.ContainsKey(directoryId) || catalog.Files.ContainsKey(directoryId))
+                throw new FileServiceException("フォルダIDが重複しています。");
+
+            var entry = new E2eeDirectoryEntry
+            {
+                DirectoryId = directoryId,
+                EncryptedName = request.EncryptedName,
+                ParentDirectoryId = request.ParentDirectoryId,
+                CreatedAt = DateTimeOffset.UtcNow,
+                ModifiedAt = DateTimeOffset.UtcNow,
+                OwnerUsername = ownerUsername,
+            };
+            catalog.Directories[directoryId] = entry;
+            await SaveCatalogAsync(volumeName, catalog, ct);
+            return entry;
+        }
+        finally
+        {
+            volGate.Release();
+        }
+    }
+
+    /// <summary>空フォルダを削除する。子が残っている場合は削除しない。</summary>
+    public async Task DeleteDirectoryAsync(
+        string volumeName, string directoryId, long expectedRevision = 0,
+        CancellationToken ct = default)
+    {
+        GetE2eeHeader(volumeName);
+        ValidateDirectoryId(directoryId, allowNull: false);
+
+        var volGate = _volumeGates.GetOrAdd(volumeName, _ => new SemaphoreSlim(1, 1));
+        await volGate.WaitAsync(ct);
+        try
+        {
+            using var distributedCatalogLock = await AcquireCatalogLockAsync(volumeName, ct);
+            var catalog = await LoadCatalogAsync(volumeName, ct);
+            EnsureExpectedRevision(catalog, expectedRevision);
+            if (!catalog.Directories.ContainsKey(directoryId))
+                throw new FileServiceException("フォルダが見つかりません。");
+            if (catalog.Directories.Values.Any(d => d.ParentDirectoryId == directoryId)
+                || catalog.Files.Values.Any(f => f.ParentDirectoryId == directoryId))
+                throw new FileServiceException("フォルダが空ではありません。");
+
+            catalog.Directories.Remove(directoryId);
+            await SaveCatalogAsync(volumeName, catalog, ct);
+        }
+        finally
+        {
+            volGate.Release();
+        }
+    }
+
+    /// <summary>
+    /// 暗号化名と不透明な親IDを一つのカタログ更新で変更する。
+    /// サーバーは平文パスを受け取らず、期待リビジョンが古い場合は競合として拒否する。
+    /// </summary>
+    public async Task MoveEntryAsync(
+        string volumeName, E2eeMoveEntryRequest request, CancellationToken ct = default)
+    {
+        var header = GetE2eeHeader(volumeName);
+        if (string.IsNullOrWhiteSpace(request.EncryptedName) || request.EncryptedName.Length > 4096)
+            throw new FileServiceException("暗号化エントリ名が不正です。");
+        ValidateDirectoryId(request.EntryId, allowNull: false);
+        ValidateDirectoryId(request.ParentDirectoryId, allowNull: true);
+
+        var volGate = _volumeGates.GetOrAdd(volumeName, _ => new SemaphoreSlim(1, 1));
+        await volGate.WaitAsync(ct);
+        try
+        {
+            using var distributedCatalogLock = await AcquireCatalogLockAsync(volumeName, ct);
+            var catalog = await LoadCatalogAsync(volumeName, ct);
+            EnsureExpectedRevision(catalog, request.ExpectedRevision);
+            if (request.ParentDirectoryId is not null
+                && !catalog.Directories.ContainsKey(request.ParentDirectoryId))
+                throw new FileServiceException("移動先フォルダが見つかりません。");
+
+            if (string.Equals(request.EntryType, "file", StringComparison.Ordinal))
+            {
+                if (!catalog.Files.TryGetValue(request.EntryId, out var file))
+                    throw new FileServiceException("ファイルが見つかりません。");
+                EnsureFileCanBeUpdated(header, file);
+                file.EncryptedName = request.EncryptedName;
+                file.ParentDirectoryId = request.ParentDirectoryId;
+                file.ModifiedAt = DateTimeOffset.UtcNow;
+            }
+            else if (string.Equals(request.EntryType, "directory", StringComparison.Ordinal))
+            {
+                if (!catalog.Directories.TryGetValue(request.EntryId, out var directory))
+                    throw new FileServiceException("フォルダが見つかりません。");
+                if (string.Equals(request.ParentDirectoryId, request.EntryId, StringComparison.Ordinal))
+                    throw new FileServiceException("フォルダを自分自身へ移動できません。");
+                if (IsDescendant(catalog.Directories, request.ParentDirectoryId, request.EntryId))
+                    throw new FileServiceException("子フォルダへ移動できません。");
+                directory.EncryptedName = request.EncryptedName;
+                directory.ParentDirectoryId = request.ParentDirectoryId;
+                directory.ModifiedAt = DateTimeOffset.UtcNow;
+            }
+            else
+            {
+                throw new FileServiceException("エントリ種別が不正です。");
+            }
+
+            await SaveCatalogAsync(volumeName, catalog, ct);
+        }
+        finally
+        {
+            volGate.Release();
+        }
     }
 
     /// <summary>
@@ -963,6 +1120,7 @@ public sealed class E2eeFileService
             var catalog = JsonSerializer.Deserialize<E2eeCatalog>(data, JsonOptions);
             if (catalog?.Files is null || catalog.Files.Values.Any(file => file is null))
                 throw new InvalidDataException("E2EE ファイルカタログが不正です。保存データを確認してください。");
+            catalog.Directories ??= new Dictionary<string, E2eeDirectoryEntry>(StringComparer.Ordinal);
             return catalog;
         }
         catch (JsonException ex)
@@ -973,10 +1131,46 @@ public sealed class E2eeFileService
 
     private async Task SaveCatalogAsync(string volumeName, E2eeCatalog catalog, CancellationToken ct)
     {
+        catalog.Revision = checked(catalog.Revision + 1);
         using var ms = new MemoryStream();
         JsonSerializer.Serialize(ms, catalog, JsonOptions);
         ms.Position = 0;
         await _storage.WriteAtomicAsync($"{volumeName}/catalog-e2ee.json", ms, ct);
+    }
+
+    private static void ValidateDirectoryId(string? id, bool allowNull)
+    {
+        if (id is null)
+        {
+            if (allowNull) return;
+            throw new FileServiceException("フォルダIDが必要です。");
+        }
+
+        if (!Guid.TryParseExact(id, "N", out var parsed)
+            || !string.Equals(id, parsed.ToString("N"), StringComparison.Ordinal))
+            throw new FileServiceException("フォルダIDが不正です。");
+    }
+
+    private static void EnsureExpectedRevision(E2eeCatalog catalog, long expectedRevision)
+    {
+        if (expectedRevision > 0 && expectedRevision != catalog.Revision)
+            throw new E2eeCatalogConflictException("E2EE カタログが別のクライアントによって更新されています。再読込してから再試行してください。");
+    }
+
+    private static bool IsDescendant(
+        IReadOnlyDictionary<string, E2eeDirectoryEntry> directories,
+        string? candidateParentId,
+        string ancestorId)
+    {
+        var seen = new HashSet<string>(StringComparer.Ordinal);
+        string? current = candidateParentId;
+        while (current is not null && seen.Add(current))
+        {
+            if (string.Equals(current, ancestorId, StringComparison.Ordinal)) return true;
+            if (!directories.TryGetValue(current, out var parent)) return false;
+            current = parent.ParentDirectoryId;
+        }
+        return false;
     }
 
     private async Task<E2eeIntegrityScan> VerifyChunkEntriesAsync(

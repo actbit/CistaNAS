@@ -35,6 +35,13 @@ public sealed class E2eeV2VolumeState : IDisposable
         _groupKeys.TryGetValue(epoch, out var buf) ? buf.Buffer
             : throw new InvalidOperationException($"GroupKey epoch {epoch} がありません（このデータを読む権限がない可能性があります）。");
 
+    /// <summary>
+    /// 共通ファイルシステム層へ渡すためのコピーを返す。
+    /// 呼び出し側は使用後にゼロ化し、共通層は自身の所有コピーを保持する。
+    /// </summary>
+    public IReadOnlyDictionary<int, byte[]> ExportGroupKeys()
+        => _groupKeys.ToDictionary(pair => pair.Key, pair => (byte[])pair.Value.Buffer.Clone());
+
     public void Dispose()
     {
         VolumeId.Dispose();
