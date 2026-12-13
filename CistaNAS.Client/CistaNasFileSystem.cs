@@ -1307,7 +1307,8 @@ public sealed class CistaNasFileSystem : IDokanOperations, IDisposable
                                 new E2eeChunkContext(_v2!.VolumeIdString, fileId, 0, rev0,
                                     chunkEpoch0 > 0 ? chunkEpoch0 : keyEpoch), fileSalt)
                             : E2eeCrypto.DecryptChunk(encData, derivedKey, 0, fileSalt, rev0);
-                        PutChunkToPool(fileId, 0, chunk, ComputeHashHex(encData));
+                        try { PutChunkToPool(fileId, 0, chunk, ComputeHashHex(encData)); }
+                        finally { CryptographicOperations.ZeroMemory(chunk); }
 
                         cache.SetFileKey(derivedKey, fileSalt);
                         fileKey = derivedKey;
@@ -1350,7 +1351,8 @@ public sealed class CistaNasFileSystem : IDokanOperations, IDisposable
                                     var chunk0 = E2eeV2.DecryptChunk(chunk0Data, fileKeyToUse!,
                                         new E2eeChunkContext(readFileVolumeId!, fileId, 0, chunk0Rev,
                                             chunk0Epoch > 0 ? chunk0Epoch : readFileKeyEpoch), newSalt);
-                                    PutChunkToPool(fileId, 0, chunk0, ComputeHashHex(chunk0Data));
+                                    try { PutChunkToPool(fileId, 0, chunk0, ComputeHashHex(chunk0Data)); }
+                                    finally { CryptographicOperations.ZeroMemory(chunk0); }
                                 }
                                 else
                                 {
@@ -1368,7 +1370,8 @@ public sealed class CistaNasFileSystem : IDokanOperations, IDisposable
 
                                         // チャンク0を復号してキャッシュ
                                         var chunk0 = E2eeCrypto.DecryptChunk(chunk0Data, newKey, 0, newSalt, chunk0Rev);
-                                        PutChunkToPool(fileId, 0, chunk0, ComputeHashHex(chunk0Data));
+                                        try { PutChunkToPool(fileId, 0, chunk0, ComputeHashHex(chunk0Data)); }
+                                        finally { CryptographicOperations.ZeroMemory(chunk0); }
                                     }
                                     else CryptographicOperations.ZeroMemory(newKey);
                                 }
@@ -1387,32 +1390,50 @@ public sealed class CistaNasFileSystem : IDokanOperations, IDisposable
                         if (offset + localBytesRead >= cache.PlainLength)
                             break;
 
-                        byte[] chunk;
-
-                        // キャッシュヒット: ハッシュ検証で鮮度確認
-                        var cached = TryGetChunkFromPool(fileId, i);
-                        if (cached.HasValue)
+                        byte[]? chunk = null;
+                        bool clearChunk = false;
+                        try
                         {
-                            string? serverHash = null;
-                            try
+                            // キャッシュヒット: ハッシュ検証で鮮度確認
+                            var cached = TryGetChunkFromPool(fileId, i);
+                            if (cached.HasValue)
                             {
-                                var (hi, _) = await _api.GetChunkHashAsync(_volumeName, fileId, i,
-                                    contentGeneration: contentGeneration);
-                                serverHash = hi;
-                            }
-                            catch
-                            {
-                                // ハッシュ検証の通信失敗時はキャッシュを信頼せず再ダウンロード
-                            }
+                                string? serverHash = null;
+                                try
+                                {
+                                    var (hi, _) = await _api.GetChunkHashAsync(_volumeName, fileId, i,
+                                        contentGeneration: contentGeneration);
+                                    serverHash = hi;
+                                }
+                                catch
+                                {
+                                    // ハッシュ検証の通信失敗時はキャッシュを信頼せず再ダウンロード
+                                }
 
-                            if (serverHash is not null && serverHash == cached.Value.EncryptedHash)
-                            {
-                                // ハッシュ一致 → キャッシュ利用
-                                chunk = cached.Value.Data;
+                                if (serverHash is not null && serverHash == cached.Value.EncryptedHash)
+                                {
+                                    // ハッシュ一致 → クローンを利用
+                                    chunk = cached.Value.Data;
+                                    clearChunk = true;
+                                }
+                                else
+                                {
+                                    CryptographicOperations.ZeroMemory(cached.Value.Data);
+                                    // ハッシュ不一致 or ハッシュなし or 通信失敗 → 再ダウンロード
+                                    var (encData, rev, chunkEpoch) = await _api.DownloadChunkAsync(_volumeName, fileId, i,
+                                        contentGeneration: contentGeneration);
+                                    chunk = readFileKeyEpoch >= 1
+                                        ? E2eeV2.DecryptChunk(encData, fileKeyToUse!,
+                                            new E2eeChunkContext(readFileVolumeId!, fileId, i, rev,
+                                                chunkEpoch > 0 ? chunkEpoch : readFileKeyEpoch), fileSalt!)
+                                        : E2eeCrypto.DecryptChunk(encData, fileKeyToUse!, i, fileSalt!, rev);
+                                    clearChunk = true;
+                                    PutChunkToPool(fileId, i, chunk, ComputeHashHex(encData));
+                                }
                             }
                             else
                             {
-                                // ハッシュ不一致 or ハッシュなし or 通信失敗 → 再ダウンロード
+                                // キャッシュミス: ダウンロード + 復号 + キャッシュ保存
                                 var (encData, rev, chunkEpoch) = await _api.DownloadChunkAsync(_volumeName, fileId, i,
                                     contentGeneration: contentGeneration);
                                 chunk = readFileKeyEpoch >= 1
@@ -1420,39 +1441,33 @@ public sealed class CistaNasFileSystem : IDokanOperations, IDisposable
                                         new E2eeChunkContext(readFileVolumeId!, fileId, i, rev,
                                             chunkEpoch > 0 ? chunkEpoch : readFileKeyEpoch), fileSalt!)
                                     : E2eeCrypto.DecryptChunk(encData, fileKeyToUse!, i, fileSalt!, rev);
+                                clearChunk = true;
                                 PutChunkToPool(fileId, i, chunk, ComputeHashHex(encData));
                             }
-                        }
-                        else
-                        {
-                            // キャッシュミス: ダウンロード + 復号 + キャッシュ保存
-                            var (encData, rev, chunkEpoch) = await _api.DownloadChunkAsync(_volumeName, fileId, i,
-                                contentGeneration: contentGeneration);
-                            chunk = readFileKeyEpoch >= 1
-                                ? E2eeV2.DecryptChunk(encData, fileKeyToUse!,
-                                    new E2eeChunkContext(readFileVolumeId!, fileId, i, rev,
-                                        chunkEpoch > 0 ? chunkEpoch : readFileKeyEpoch), fileSalt!)
-                                : E2eeCrypto.DecryptChunk(encData, fileKeyToUse!, i, fileSalt!, rev);
-                            PutChunkToPool(fileId, i, chunk, ComputeHashHex(encData));
-                        }
 
-                        long chunkStart = fileOffset;
-                        long chunkEnd = chunkStart + chunk.Length;
+                            long chunkStart = fileOffset;
+                            long chunkEnd = chunkStart + chunk.Length;
 
-                        if (offset < chunkEnd)
-                        {
-                            int copyOffset = (int)Math.Max(0, offset - chunkStart);
-                            int maxCopy = Math.Min(chunk.Length - copyOffset, buffer.Length - localBytesRead);
-                            if (offset + localBytesRead + maxCopy > cache.PlainLength)
-                                maxCopy = (int)Math.Max(0, cache.PlainLength - offset - localBytesRead);
-                            if (maxCopy > 0)
+                            if (offset < chunkEnd)
                             {
-                                Buffer.BlockCopy(chunk, copyOffset, buffer, localBytesRead, maxCopy);
-                                localBytesRead += maxCopy;
+                                int copyOffset = (int)Math.Max(0, offset - chunkStart);
+                                int maxCopy = Math.Min(chunk.Length - copyOffset, buffer.Length - localBytesRead);
+                                if (offset + localBytesRead + maxCopy > cache.PlainLength)
+                                    maxCopy = (int)Math.Max(0, cache.PlainLength - offset - localBytesRead);
+                                if (maxCopy > 0)
+                                {
+                                    Buffer.BlockCopy(chunk, copyOffset, buffer, localBytesRead, maxCopy);
+                                    localBytesRead += maxCopy;
+                                }
                             }
-                        }
 
-                        fileOffset += chunk.Length;
+                            fileOffset += chunk.Length;
+                        }
+                        finally
+                        {
+                            if (clearChunk && chunk is not null)
+                                CryptographicOperations.ZeroMemory(chunk);
+                        }
                     }
 
                     return (DokanResult.Success, localBytesRead);
@@ -2160,7 +2175,7 @@ public sealed class CistaNasFileSystem : IDokanOperations, IDisposable
                 try
                 {
                     if (!finalizeStarted && fileId is not null && writeLease is not null)
-                        _api.DeleteFileAsync(_volumeName, fileId, writeLease).GetAwaiter().GetResult();
+                        _api.AbortUploadAsync(_volumeName, fileId, writeLease).GetAwaiter().GetResult();
                 }
                 catch { /* ベストエフォート */ }
                 ws.Gate.Wait();
@@ -2364,7 +2379,7 @@ public sealed class CistaNasFileSystem : IDokanOperations, IDisposable
             {
                 _chunkLru.Remove(key);
                 _chunkLru.AddFirst(key);
-                return (entry.Data.Buffer, entry.EncryptedHash);
+                return ((byte[])entry.Data.Buffer.Clone(), entry.EncryptedHash);
             }
             return null;
         }

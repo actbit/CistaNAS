@@ -266,6 +266,7 @@ dotnet run --project CistaNAS.Client -- https://localhost:5001 admin mypassword 
 | `V4:UnlockSessionMinutes` | v4 サーバー解錠セッションの最大保持時間（デフォルト60分） |
 | `V5:Enabled` | v5 グループ通信APIを有効化（デフォルト `true`） |
 | `V5:MaxConcurrentTransfers` | サーバープロセスあたりの同時チャンク転送数（既定 2） |
+| `V5:MaxTransferMemoryMiB` | サーバー側v5転送メモリ予算（MiB、既定 512、最小 256） |
 | `V5:TransferWaitSeconds` | 転送枠の待機上限（既定 5 秒） |
 | `V5:TransferTimeoutSeconds` | 本文の送受信を含む転送期限（既定 120 秒） |
 | `V5:RestoreId` | 復元時に全ノードで共有する外部管理の GUID |
@@ -604,7 +605,7 @@ Windows/Dokanのハンドル、WASMのダウンロード、Android/iOSのプレ�
 容量で制御します。利用者が明示的に指定したダウンロード先への保存はこの保証の対象外です。
 
 OSのスワップ・休止状態ファイル・クラッシュダンプや、外部アプリが管理するキャッシュは完全には制御できません。
-必要に応じて暗号化または無効化してください。運用上は`2 × 同時転送数 × 最大チャンクサイズ`にOS・アプリ・
+必要に応じて暗号化または無効化してください。運用上は`3 × 同時転送数 × 最大チャンクサイズ`にOS・アプリ・
 HTTP・ストレージの余裕を加え、66 MiBチャンク2並列ではサーバー・デスクトップに1 GiB以上を推奨します。
 
 ベンチマークは変更前後で`4 MiB × 1`、`16 MiB × 2`、`66 MiB × 2`、`66 MiB × 2 × 5`、

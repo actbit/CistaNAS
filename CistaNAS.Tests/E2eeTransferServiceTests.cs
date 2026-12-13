@@ -1,4 +1,5 @@
 using System.Net;
+using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using CistaNAS.Client.Api;
@@ -251,6 +252,22 @@ public class E2eeTransferServiceTests
         await Assert.ThrowsAsync<IOException>(() => svc.DownloadAsync(Volume, server.LastCreated!, output));
         Assert.NotNull(output.WrittenBuffer);
         Assert.All(output.WrittenBuffer!, b => Assert.Equal(0, b));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task CorruptedLaterChunk_IsRejectedBeforeOutputWrite(bool v2)
+    {
+        (var svc, var server) = CreateService(1024, v2);
+        using var input = new MemoryStream(new byte[2500]);
+        await svc.UploadAsync(Volume, "corrupt.bin", input, input.Length);
+        server.CorruptChunk(server.LastCreated!.FileId, 1);
+        using var output = new MemoryStream();
+
+        await Assert.ThrowsAnyAsync<CryptographicException>(() =>
+            svc.DownloadAsync(Volume, server.LastCreated!, output));
+        Assert.Empty(output.ToArray());
     }
 
     private sealed class FailingOutput : MemoryStream
