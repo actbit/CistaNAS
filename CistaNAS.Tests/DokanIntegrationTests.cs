@@ -21,6 +21,54 @@ namespace CistaNAS.Tests;
 [Trait("Category", "RequiresDokan")]
 public class DokanIntegrationTests
 {
+    [Fact]
+    public async Task V5MountPersistsRenamesAndDeletesViaDriver()
+    {
+        const string user = "alice", name = "review";
+        (var provider, _) = TestHelper.BuildTestServices();
+        await using var lifetime = (IAsyncDisposable)provider;
+        using var scope = provider.CreateScope();
+        var sp = scope.ServiceProvider;
+        var group = sp.GetRequiredService<CistaNAS.Web.Services.GroupService>();
+        var srv = sp.GetRequiredService<CistaNAS.Web.Crypto.V5.V5TransportService>();
+        await sp.GetRequiredService<CistaNAS.Web.Services.AccountService>().CreateUserAsync(user, Guid.NewGuid().ToString("N"), "user");
+        await group.CreateGroupAsync(name, user);
+        var vol = await srv.CreateGroupVolumeAsync(name, user, new CistaNAS.Web.Models.CreateGroupE2eeVolumeRequest(name, new CistaNAS.Web.Volume.VolumeHeader.UserWrappedKey(), 4096));
+        byte[] mk = RandomNumberGenerator.GetBytes(32);
+        byte[] plain = Enumerable.Repeat((byte)65, 12288).ToArray();
+        using var adapter = new V5FilePersistenceTests.ServiceAdapter(srv);
+        using var http = new HttpClient(adapter) { BaseAddress = new Uri("https://local.invalid/") };
+        var api = new CistaNasApiClient(http);
+        using var core = new CistaNAS.FileSystem.E2eeFileSystem(api, vol.Name, 4096,
+            new CistaNAS.FileSystem.E2eeKeyRing(mk));
+        using var fs = new CistaNasE2eeDokanFileSystem(core);
+        string mountPoint = $"{FindFreeDrive()}:\\";
+        var (dokan, instance, loop) = Mount(fs, mountPoint);
+        try
+        {
+            await WaitForMountAsync(mountPoint);
+            string path = Path.Combine(mountPoint, "original.bin");
+            string renamed = Path.Combine(mountPoint, "renamed.bin");
+            using (var stream = new FileStream(path, FileMode.CreateNew, FileAccess.Write))
+            {
+                stream.Write(plain);
+                stream.Flush(true);
+            }
+            Assert.Equal(plain, File.ReadAllBytes(path));
+            File.Move(path, renamed);
+            Assert.Equal(plain, File.ReadAllBytes(renamed));
+            File.Delete(renamed);
+            Assert.Empty(await api.ListFilesAsync(vol.Name));
+        }
+        finally
+        {
+            dokan.RemoveMountPoint(mountPoint);
+            await loop;
+            instance.Dispose();
+            dokan.Dispose();
+        }
+    }
+
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
@@ -236,7 +284,7 @@ public class DokanIntegrationTests
         throw new TimeoutException($"Dokan マウントがタイムアウト: {mountPoint}");
     }
 
-    private static (DokanNet.Dokan dokan, DokanInstance instance, Task loop) Mount(CistaNasFileSystem fs, string mountPoint)
+    private static (DokanNet.Dokan dokan, DokanInstance instance, Task loop) Mount(IDokanOperations fs, string mountPoint)
     {
         var dokan = new DokanNet.Dokan(logger: null!);
         var builder = new DokanInstanceBuilder(dokan)

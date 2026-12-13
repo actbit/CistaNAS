@@ -22,6 +22,11 @@ public sealed class VolumeHeader
     public const string HomePrefix = "home__";
     /// <summary>グループボリューム名のプレフィックス。例: "group__engineering"。</summary>
     public const string GroupPrefix = "group__";
+    /// <summary>
+    /// グループ E2EE ボリュームが必ず v5 のグループ transport を通ることを示す値。
+    /// 旧ヘッダでは値が無くても、予約済みの <see cref="GroupPrefix"/> で v5 専用と判定する。
+    /// </summary>
+    public const string V5GroupTransportProtocol = "v5-group-camellia";
 
     private static readonly JsonSerializerOptions JsonOptions = new() { WriteIndented = true };
 
@@ -103,6 +108,12 @@ public sealed class VolumeHeader
 
     /// <summary>ユーザーごとのクオータ（バイト）。0 = 無制限。キー = ユーザー名。</summary>
     public Dictionary<string, long> UserQuotas { get; set; } = new(StringComparer.Ordinal);
+
+    /// <summary>
+    /// このボリュームのユーザーデータ面を通す transport protocol。
+    /// 空文字は旧ヘッダとの後方互換用。
+    /// </summary>
+    public string TransportProtocol { get; set; } = "";
 
     public sealed class UserWrappedKey
     {
@@ -252,6 +263,14 @@ public sealed class VolumeHeader
     }
 
     public bool IsE2ee => EncryptionMode == "e2ee";
+
+    /// <summary>
+    /// v5 のグループ transport を必須とするボリュームか。
+    /// 予約済み group__ 名を旧ヘッダにも適用し、旧データが v1 API へ迂回できないようにする。
+    /// </summary>
+    public bool RequiresV5GroupTransport =>
+        string.Equals(TransportProtocol, V5GroupTransportProtocol, StringComparison.Ordinal)
+        || (IsE2ee && Name.StartsWith(GroupPrefix, StringComparison.Ordinal));
 
     /// <summary>CipherAlgorithm 文字列をパースした実効値。旧未設定ヘッダは AES-256-XTS。</summary>
     public CistaNAS.Shared.Crypto.CipherAlgorithm EffectiveCipherAlgorithm =>

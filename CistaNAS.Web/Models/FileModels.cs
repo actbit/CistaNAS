@@ -124,6 +124,9 @@ public sealed class E2eeFileEntry
     /// </summary>
     public Dictionary<int, E2eePendingChunk>? PendingChunks { get; set; }
 
+    // Store a one-way identifier only, never the bearer token.
+    public string? PendingLeaseHash { get; set; }
+
     /// <summary>
     /// このファイルの鍵 epoch。0 = v1 形式（masterKey 派生 fileKey、単独 E2EE）。
     /// ≥1 = crypto format v2（per-file DEK、強化 AAD）。共有 E2EE で新規作成されるファイルは
@@ -212,7 +215,7 @@ public sealed record E2eeCreateDirectoryRequest(
     [Required] [StringLength(4096, MinimumLength = 1)] string EncryptedName,
     [StringLength(64)] string? DirectoryId = null,
     [StringLength(64)] string? ParentDirectoryId = null,
-    long ExpectedRevision = 0);
+    long? ExpectedRevision = null);
 
 /// <summary>ファイルまたはフォルダの名前変更・移動リクエスト。</summary>
 public sealed record E2eeMoveEntryRequest(
@@ -220,7 +223,7 @@ public sealed record E2eeMoveEntryRequest(
     [Required] [StringLength(64, MinimumLength = 1)] string EntryId,
     [Required] [StringLength(4096, MinimumLength = 1)] string EncryptedName,
     [StringLength(64)] string? ParentDirectoryId = null,
-    long ExpectedRevision = 0);
+    long? ExpectedRevision = null);
 
 /// <summary>crypto format v2: ファイル鍵の再ラップ（GroupKey ローテーション / epoch migration）。</summary>
 public sealed record E2eeRewrapFileKeyEntry(
@@ -229,7 +232,7 @@ public sealed record E2eeRewrapFileKeyEntry(
     [Required] VolumeHeader.WrappedKey WrappedFileKey);
 
 public sealed record E2eeRewrapFileKeysRequest(
-    [Required] [MaxLength(1024)] IReadOnlyList<E2eeRewrapFileKeyEntry> Rewraps);
+    [Required] [MaxLength(1024)] IReadOnlyList<E2eeRewrapFileKeyEntry> Rewraps, long? ExpectedRevision = null);
 
 /// <summary>crypto format v2: GroupKey ローテーション（revoke によるメンバー縮小）。</summary>
 public sealed record E2eeRotateGroupKeyRequest(
@@ -262,7 +265,8 @@ public sealed record E2eeGroupKeyInfoResponse(
 public sealed record E2eeMemberPublicKeyResponse(string Username, string? PublicKeyBase64, string? Algorithm = null);
 public sealed record E2eeFinalizeFileRequest(
     [Range(0, long.MaxValue)] long ActualEncryptedLength,
-    int? ChunkCount = null);
+    int? ChunkCount = null,
+    long? ExpectedRevision = null);
 public sealed record E2eeListFilesResponse(IReadOnlyList<E2eeFileEntry> Files, long Revision = 0);
 public sealed record E2eeListEntriesResponse(
     IReadOnlyList<E2eeFileEntry> Files,

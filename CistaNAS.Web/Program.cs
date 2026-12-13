@@ -210,6 +210,18 @@ builder.Services.AddRateLimiter(options =>
                 QueueProcessingOrder = QueueProcessingOrder.OldestFirst,
                 QueueLimit = 0,
             }));
+    // Backpressure on sustained v5 transfers without exhausting the management API budget.
+    options.AddPolicy("v5-transfer", ctx => RateLimitPartition.GetTokenBucketLimiter(
+        ctx.Connection.RemoteIpAddress?.ToString() ?? "unknown",
+        _ => new TokenBucketRateLimiterOptions
+        {
+            TokenLimit = 128,
+            TokensPerPeriod = 32,
+            ReplenishmentPeriod = TimeSpan.FromMilliseconds(250),
+            AutoReplenishment = true,
+            QueueLimit = 128,
+            QueueProcessingOrder = QueueProcessingOrder.OldestFirst,
+        }));
     // WebDAV: 1 IP あたり 600req/min。WebDAV は PROPFIND / GET / PUT 等を 1 操作で
     // 大量に発行するため、認証エンドポイント並みの厳しい制限では通常のブラウズでも
     // 429 になる（回帰: 全メソッドに "auth" ポリシー 10req/min を適用していた）。
@@ -291,6 +303,19 @@ builder.Services.AddCors(options =>
 });
 
 var app = builder.Build();
+
+// An explicit external restore ID prevents an old completion marker from authorizing a restored snapshot.
+if (builder.Configuration.GetValue<bool>("v5-restore-keys"))
+{
+    if (!Guid.TryParse(cista.V5.RestoreId, out var id) || id == Guid.Empty)
+        throw new InvalidOperationException("CistaNas:V5:RestoreId に新しい復元 GUID を指定してください。");
+    await app.Services.GetRequiredService<CistaNAS.Web.Crypto.V5.V5GroupTransportKeyStore>()
+        .RotateRestoredKeysAsync(id, app.Logger);
+    return;
+}
+if (cista.V5.Enabled)
+    await app.Services.GetRequiredService<CistaNAS.Web.Crypto.V5.V5GroupTransportKeyStore>()
+        .RequireRestoreCompleteAsync(cista.V5.RestoreId);
 
 if (string.IsNullOrWhiteSpace(cista.Jwt.SigningKey))
 {
@@ -421,6 +446,23 @@ app.Use(async (ctx, next) =>
 app.UseCors();
 app.UseRateLimiter();
 app.UseAuthentication();
+app.Use(async (context, next) =>
+{
+    // The reserved prefix is public. Never look up a volume or disclose its existence here.
+    if (context.User.Identity?.IsAuthenticated == true
+        && (context.Request.Path.StartsWithSegments("/api/v1/e2ee")
+            || context.Request.Path.StartsWithSegments("/api/v1/files")
+            || context.Request.Path.StartsWithSegments("/api/v1/volumes")
+            || context.Request.Path.StartsWithSegments("/api/v1/stream"))
+        && context.Request.RouteValues["volumeName"] is string name
+        && name.StartsWith(CistaNAS.Web.Volume.VolumeHeader.GroupPrefix, StringComparison.Ordinal))
+    {
+        context.Response.StatusCode = StatusCodes.Status410Gone;
+        await context.Response.WriteAsJsonAsync(new { error = "グループボリュームには v5 対応クライアントが必要です。", code = "v5_client_required" });
+        return;
+    }
+    await next();
+});
 app.UseAuthorization();
 
 app.UseStaticFiles(new StaticFileOptions
@@ -436,6 +478,9 @@ app.MapFallbackToFile("index.html");
 // ---- /api/v1 : REST API ----
 var api = app.MapGroup("/api/v1");
 app.MapCistaNasApi(api);
+
+// ---- /api/v5 : グループ通信API（v1とは独立した暗号形式） ----
+app.MapGroup("/api").MapV5Api();
 
 // ---- /dav : WebDAV ----
 var dav = app.MapGroup("/dav/{volumeName}")

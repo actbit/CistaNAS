@@ -1,5 +1,6 @@
 using System.Security.Cryptography;
 using CistaNAS.Web.Configuration;
+using CistaNAS.Web.Crypto.V5;
 using CistaNAS.Web.Services;
 using CistaNAS.Web.Storage;
 using CistaNAS.Web.Identity;
@@ -93,6 +94,8 @@ public class FileServiceChunkModeTests : IAsyncDisposable
             return new S3ChunkStore(storage);
         });
         services.AddSingleton(io);
+        services.AddDataProtection();
+        services.AddSingleton<V5GroupTransportKeyStore>();
 
         services.AddScoped<AccountService>();
         services.AddScoped<AuthService>();

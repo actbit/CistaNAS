@@ -27,6 +27,12 @@ public sealed class CistaNasOptions
     /// <summary>CistaNAS v4 現行暗号形式の設定。V3とは別の保存領域・API・暗号形式を使用する。</summary>
     public V4Options V4 { get; set; } = new();
 
+    /// <summary>
+    /// CistaNAS v5 グループ通信暗号の設定。v5 は Camellia をワイヤ上だけで使い、
+    /// S3 には内側の E2EE チャンクをそのまま保存する。
+    /// </summary>
+    public V5Options V5 { get; set; } = new();
+
     public NetworkOptions Network { get; set; } = new();
 
     /// <summary>CORS で許可するオリジンリスト。空なら CORS ポリシーは適用されない（same-origin のみ）。</summary>
@@ -297,6 +303,23 @@ public sealed class V4Options
 
     /// <summary>ServerUserSecret の Data Protection protector 名。</summary>
     public string SecretProtectorPurpose { get; set; } = "CistaNAS/v4/server-user-secret";
+}
+
+public sealed class V5Options
+{
+    public int MaxConcurrentTransfers { get; set; } = 2;
+    public int TransferWaitSeconds { get; set; } = 5;
+    public int TransferTimeoutSeconds { get; set; } = 120;
+    public string? RestoreId { get; set; }
+
+    /// <summary>v5 グループ通信暗号 API の有効化。</summary>
+    public bool Enabled { get; set; } = true;
+
+    /// <summary>v5 のグループ通信ラッパーとして Camellia-256-CCM を有効化する。</summary>
+    public bool CamelliaCcmValidated { get; set; } = true;
+
+    /// <summary>グループ通信鍵をサーバー側で保護して保存する Data Protection purpose。</summary>
+    public string SecretProtectorPurpose { get; set; } = "CistaNAS/v5/group-transport-key";
 }
 
 public sealed class VolumeOptions

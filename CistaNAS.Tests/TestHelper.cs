@@ -1,4 +1,5 @@
 using CistaNAS.Web.Configuration;
+using CistaNAS.Web.Crypto.V5;
 using CistaNAS.Web.Identity;
 using CistaNAS.Web.Services;
 using CistaNAS.Web.Storage;
@@ -19,7 +20,7 @@ public static class TestHelper
     public static (IServiceProvider sp, string dataRoot) BuildTestServices(
         VolumeOptions? volOpts = null, StorageOptions? storageOpts = null,
         Func<string, IStorageProvider>? storageFactory = null,
-        string? existingDataRoot = null)
+        string? existingDataRoot = null, TimeProvider? clock = null)
     {
         var dataRoot = existingDataRoot
             ?? Path.Combine(Path.GetTempPath(), "cista-test-" + Guid.NewGuid().ToString("N"));
@@ -68,11 +69,15 @@ public static class TestHelper
             return new S3ChunkStore(storage);
         });
         services.AddSingleton(io);
+        services.AddDataProtection();
+        if (clock is not null) services.AddSingleton(clock);
+        services.AddSingleton<V5GroupTransportKeyStore>();
 
         // Services
         services.AddScoped<AccountService>();
         services.AddScoped<AuthService>();
         services.AddScoped<GroupService>();
+        services.AddScoped<ISharingPolicy, SharingPolicy>();
         services.AddSingleton<InvitationService>();
         services.AddSingleton(new JwtSigningKey(new byte[32]));
         services.AddSingleton<VolumeMetadataStore>();
@@ -81,6 +86,8 @@ public static class TestHelper
         services.AddScoped<FileService>();
         services.AddScoped<E2eeFileService>();
         services.AddScoped<ChunkGarbageCollector>();
+        services.AddSingleton<E2eeWriteLeaseService>();
+        services.AddScoped<V5TransportService>();
         services.AddMemoryCache();
         services.AddSingleton<JwtSecurityStampCache>();
         services.AddLogging();

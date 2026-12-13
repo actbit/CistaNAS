@@ -46,6 +46,16 @@ public sealed partial class VolumeService
 
     /// <summary>E2EE ボリュームをマウント（アクセス権チェックのみ、鍵アンラップなし）。</summary>
     public Task<VolumeInfo> MountE2eeAsync(string name, string username)
+        => MountE2eeCoreAsync(name, username, allowV5GroupTransport: false);
+
+    /// <summary>
+    /// v5 transport の内部経路からグループ E2EE ボリュームをマウントする。
+    /// HTTP の旧 E2EE API からは呼び出せないよう、internal に限定する。
+    /// </summary>
+    internal Task<VolumeInfo> MountGroupE2eeForV5Async(string name, string username)
+        => MountE2eeCoreAsync(name, username, allowV5GroupTransport: true);
+
+    private Task<VolumeInfo> MountE2eeCoreAsync(string name, string username, bool allowV5GroupTransport)
     {
         ValidateStorageName(name);
         return UnderMountGateAsync(async () =>
@@ -56,6 +66,12 @@ public sealed partial class VolumeService
             var header = await LoadHeaderOrThrowAsync(name);
             if (!header.IsE2ee)
                 throw new VolumeException($"ボリューム '{name}' は E2EE ボリュームではありません。");
+            if ((header.RequiresV5GroupTransport
+                    || (header.IsE2ee
+                        && name.StartsWith(VolumeHeader.GroupPrefix, StringComparison.Ordinal)))
+                && !allowV5GroupTransport)
+                throw new VolumeException(
+                    $"グループ E2EE ボリューム '{name}' は v5 グループ transport 経由でのみ利用できます。");
             if (!string.Equals(header.StorageMode, "chunk", StringComparison.Ordinal))
                 throw new VolumeException(
                     $"E2EE ボリューム '{name}' は旧ストレージ形式です。新しいチャンク形式で再作成してください。");
@@ -144,6 +160,7 @@ public sealed partial class VolumeService
                 throw new VolumeException($"グループボリューム '{volName}' は既に存在します。");
 
             var header = VolumeHeader.CreateE2ee(volName, ownerUsername, ownerWrappedKey, chunkSize);
+            header.TransportProtocol = VolumeHeader.V5GroupTransportProtocol;
             header.CatalogInitialized = true;
 
             Directory.CreateDirectory(VolumeDir(volName));
@@ -400,8 +417,7 @@ public sealed partial class VolumeService
     {
         await using var scope = _scopeFactory.CreateAsyncScope();
         var fileService = scope.ServiceProvider.GetRequiredService<E2eeFileService>();
-        var files = await fileService.ListFilesAsync(volumeName, ct);
-        return files.Files.Any(f => f.KeyEpoch == 0);
+        return await fileService.HasLegacyFilesAsync(volumeName, ct);
     }
 
     private async Task<string?> GetAccountPublicKeyAsync(string username)

@@ -173,8 +173,12 @@ public class E2eeEdgeCaseTests(AspireFixture fixture)
             var r1 = await c.SendAsync(request1);
             Assert.True(r1.IsSuccessStatusCode, $"replace upload failed: {r1.StatusCode}");
         }
-        var (hash1, rev1) = await GetChunkHashAsync(c, vol, fileId, 0);
-        Assert.Equal(1, rev1);
+        Assert.Equal((hash0, rev0), await GetChunkHashAsync(c, vol, fileId, 0));
+        using var hashRequest = new HttpRequestMessage(HttpMethod.Get, $"/api/v1/e2ee/{vol}/chunk-hash/{fileId}/0");
+        hashRequest.Headers.Add("X-CistaNAS-Write-Lease", writeLease);
+        using var hashResponse = await c.SendAsync(hashRequest);
+        var staged = await hashResponse.Content.ReadFromJsonAsync<JsonElement>();
+        Assert.Equal(1, staged.GetProperty("revision").GetInt32());
 
         // 確定前のダウンロードは旧リビジョン（revision=0）のまま（ファイル単位の可視化）
         var dl0 = await c.GetAsync($"/api/v1/e2ee/{vol}/download-chunk/{fileId}/0");

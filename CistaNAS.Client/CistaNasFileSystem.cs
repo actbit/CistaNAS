@@ -2232,7 +2232,7 @@ public sealed class CistaNasFileSystem : IDokanOperations, IDisposable
                 // ExistingChunkCount で判定すると、同一ハンドル内で作成・アップロードした
                 // 追記チャンクの 2 回目以降の置換が rev 0 で暗号化され、サーバー記録の
                 // revision と食い違って復号不能になる。
-                var (currentHash, currentRev) = _api.GetChunkHashAsync(_volumeName, fileId, ci).GetAwaiter().GetResult();
+                var (currentHash, currentRev) = _api.GetChunkHashAsync(_volumeName, fileId, ci, writeLease).GetAwaiter().GetResult();
                 int nextRevision = currentHash is null ? 0 : currentRev + 1;
 
                 byte[] encChunk = keyEpoch >= 1
@@ -2241,7 +2241,7 @@ public sealed class CistaNasFileSystem : IDokanOperations, IDisposable
                         isFirstChunk: ci == 0, fileSalt)
                     : E2eeCrypto.EncryptChunk(toEncrypt, fileKey, ci, fileSalt,
                         isFirstChunk: ci == 0, revision: nextRevision);
-                _api.UploadChunkAsync(_volumeName, fileId, ci, encChunk, writeLease, replace: true, keyEpoch: keyEpoch).GetAwaiter().GetResult();
+                _api.UploadChunkAsync(_volumeName, fileId, ci, encChunk, writeLease, replace: true, keyEpoch: keyEpoch, revision: nextRevision).GetAwaiter().GetResult();
 
                 // チャンクプールのキャッシュを更新（新しい暗号文ハッシュで）
                 PutChunkToPool(fileId, ci, toEncrypt, ComputeHashHex(encChunk));

@@ -15,12 +15,14 @@ public static class LegacyEcdhKeyCleanup
         Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "CistaNAS");
 
     /// <summary>残留している旧 ECDH 秘密鍵ファイルの一覧。無ければ空配列。</summary>
-    public static string[] DetectLegacyKeyFiles()
+    public static string[] DetectLegacyKeyFiles() => DetectLegacyKeyFiles(AppDir);
+
+    internal static string[] DetectLegacyKeyFiles(string directory)
     {
         try
         {
-            return Directory.Exists(AppDir)
-                ? Directory.GetFiles(AppDir, "ecdh_private_*.bin")
+            return Directory.Exists(directory)
+                ? Directory.GetFiles(directory, "ecdh_private_*.bin")
                 : [];
         }
         catch
@@ -30,10 +32,12 @@ public static class LegacyEcdhKeyCleanup
     }
 
     /// <summary>旧 ECDH 秘密鍵ファイルを削除する（ユーザーへの警告後 / 新方式セットアップ後に呼ぶこと）。</summary>
-    public static int DeleteLegacyKeyFiles()
+    public static int DeleteLegacyKeyFiles() => DeleteLegacyKeyFiles(AppDir);
+
+    internal static int DeleteLegacyKeyFiles(string directory)
     {
         int deleted = 0;
-        foreach (string path in DetectLegacyKeyFiles())
+        foreach (string path in DetectLegacyKeyFiles(directory))
         {
             try
             {

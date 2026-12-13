@@ -14,6 +14,15 @@ public sealed partial class VolumeService
         var header = await LoadHeaderIfExistsAsync(volumeName);
         if (header is null) return false;
 
+        // このメソッドは旧 v1 のボリュームデータ面向け。v5 グループボリュームは
+        // グループ membership と Camellia transport の両方を検証する V5TransportService
+        // からのみ利用する。ここで false にして、将来追加される手動 HasAccess 呼び出しも
+        // 旧 API への迂回を許さない。
+        if (header.RequiresV5GroupTransport
+            || (header.IsE2ee
+                && volumeName.StartsWith(VolumeHeader.GroupPrefix, StringComparison.Ordinal)))
+            return false;
+
         // グループ共有が設定されていないボリュームでは、グループ判定は常に false になるため
         // membership の DB クエリを省略する (E2EE ボリュームは GrantGroupAccessAsync で
         // グループ共有が禁止されているため、常に AuthorizedGroups が空 → 毎リクエストの
@@ -22,6 +31,18 @@ public sealed partial class VolumeService
             ? await GetGroupsForUserAsync(username)
             : [];
         return HasAccessInternal(header, username, userGroups);
+    }
+
+    /// <summary>
+    /// 旧 v1 のボリュームデータ面を拒否し、v5 専用境界を明示するための判定。
+    /// </summary>
+    public async Task<bool> RequiresV5GroupTransportAsync(string volumeName)
+    {
+        var header = await LoadHeaderIfExistsAsync(volumeName);
+        return header is not null
+            && (header.RequiresV5GroupTransport
+                || (header.IsE2ee
+                    && volumeName.StartsWith(VolumeHeader.GroupPrefix, StringComparison.Ordinal)));
     }
 
     private static bool HasAccessInternal(VolumeHeader header, string username, HashSet<string> userGroups)
@@ -82,6 +103,8 @@ public sealed partial class VolumeService
             if (targetUsername == header.OwnerUser)
                 throw new VolumeException("オーナーのアクセス権は剥奪できません。");
 
+            if (header.RequiresV5GroupTransport && header.KeyEpoch > 0)
+                throw new VolumeException("共有 v2 のアクセス剥奪には GroupKey の更新が必要です。");
             header.RemoveUserWrap(targetUsername);
             await _metaStore.SaveAsync(volumeName, header);
             RefreshMountedHeader(volumeName, header);

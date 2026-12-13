@@ -19,6 +19,7 @@
 - **ジャーナリング** — 書き込み操作のクラッシュリカバリ
 - **CistaNAS v3 暗号形式** — 既存v3データの互換用API。保存領域とプロトコルは分離して維持
 - **CistaNAS v4 暗号形式** — 新規v4 APIで使用する現行形式。サーバー側外側層にCamellia-256-CCMを採用し、v3以前とは分離
+- **CistaNAS v5 グループ通信形式** — Camellia-256-CCMをクライアント–サーバー間のグループ通信ラッパーとして使用し、S3には内側のE2EEチャンクをそのまま保存
 - **WebDAV** — 外部クライアントから直接アクセス可能
 - **REST API** — `/api/v1` にボリューム・ファイル・認証・E2EE・ストリーミングエンドポイントを提供
 - **セットアップウィザード** — 初回起動時に管理者ユーザーを作成
@@ -200,6 +201,11 @@ dotnet run --project CistaNAS.Client -- https://localhost:5001 admin mypassword 
       "UnlockSessionMinutes": 60,
       "SecretProtectorPurpose": "CistaNAS/v4/server-user-secret"
     },
+    "V5": {
+      "Enabled": true,
+      "CamelliaCcmValidated": true,
+      "SecretProtectorPurpose": "CistaNAS/v5/group-transport-key"
+    },
     "Volume": {
       "SectorSize": 4096,
       "KdfAlgorithm": "argon2id",
@@ -258,6 +264,13 @@ dotnet run --project CistaNAS.Client -- https://localhost:5001 admin mypassword 
 | `V4:CamelliaCcmValidated` | v4 のサーバー側 Camellia-256-CCM を有効化（デフォルト `true`） |
 | `V4:HybridKemValidated` | v4 Shared の複合 KEM を有効化（デフォルト `true`） |
 | `V4:UnlockSessionMinutes` | v4 サーバー解錠セッションの最大保持時間（デフォルト60分） |
+| `V5:Enabled` | v5 グループ通信APIを有効化（デフォルト `true`） |
+| `V5:MaxConcurrentTransfers` | サーバープロセスあたりの同時チャンク転送数（既定 2） |
+| `V5:TransferWaitSeconds` | 転送枠の待機上限（既定 5 秒） |
+| `V5:TransferTimeoutSeconds` | 本文の送受信を含む転送期限（既定 120 秒） |
+| `V5:RestoreId` | 復元時に全ノードで共有する外部管理の GUID |
+| `V5:CamelliaCcmValidated` | v5 クライアント–サーバー間 Camellia-256-CCM を有効化（デフォルト `true`） |
+| `V5:SecretProtectorPurpose` | v5 グループ通信鍵をサーバー側で保護するData Protection purpose |
 | `Volume:SectorSize` | 旧AES-XTS互換用のセクタサイズ（16 の倍数）。新規サーバー暗号化は認証付きチャンク方式 |
 | `Volume:KdfAlgorithm` | KEK 導出アルゴリズム: `argon2id`（Argon2id+PBKDF2 合成、デフォルト）or `argon2id-raw`（Argon2id 単独、RFC 9106 標準構成） |
 | `Volume:KdfMemoryKiB` | KEK 導出の Argon2id メモリ量 KiB（デフォルト 65,536 = 64 MiB） |
@@ -432,6 +445,43 @@ v4のスイート識別子とチャンクマジックを使用するため、v3�
 [`docs/CistaNAS-v4-crypto-implementation.md`](docs/CistaNAS-v4-crypto-implementation.md)
 を参照してください。
 
+### CistaNAS v5（グループ通信）
+
+グループ E2EE ボリューム（`group__{groupName}`）の読み書きには `/api/v5` を使います。ファイルの暗号化と復号はクライアントが行います。サーバーはグループへの所属を確認し、転送するチャンクを Camellia-256-CCM で保護します。
+
+```mermaid
+sequenceDiagram
+    participant C as クライアント
+    participant S as v5 サーバー
+    participant B as S3 / チャンクストア
+    C->>S: 書き込み（E2EE チャンクを通信鍵で暗号化）
+    S->>S: 鍵の世代と認証タグを検証して通信層を復号
+    S->>B: E2EE チャンクをそのまま保存
+    C->>S: 読み取り要求
+    S->>B: チャンク取得
+    B-->>S: 保存済みの E2EE チャンク
+    S-->>C: 現在の通信鍵で暗号化して返送
+    C->>C: 通信層を検証し、E2EE を復号
+```
+
+メンバーの追加・削除時にグループ通信鍵とその世代を更新します。旧世代で暗号化した送信チャンクは拒否されます。通信鍵の更新だけで S3 のデータを書き換えたり、配布済みの E2EE 鍵や取得済みのファイルを失効させたりすることはありません。
+
+**更新時の注意**　サーバーと全クライアントを一緒に更新してください。旧ヘッダーのグループボリュームにも v5 の制限が適用されます。通常の v1 ボリュームと v3・v4 の保存形式は引き続き利用できます。
+
+新規保存ではクライアントが復号した名前を照合し、サーバーが確定時にカタログの版を確認します。競合（HTTP 409）が発生したら一覧を更新して保存先を確認してください。既存の重複項目はマウント時に `conflict-…` または `conflict-dir-…` の別名で表示します。
+
+#### v5 の保護範囲
+
+TLS はログイン情報と鍵配布を含む接続全体を保護します。通信暗号は HKDF で送受信と世代を分け、鍵を持たない中継者によるチャンクの改変や転用を検出します。グループ通信鍵は共有され、個人の署名にはなりません。漏洩するとその世代の通信層を復号・偽造できます。サーバー侵害時も独立した E2EE 鍵は保護の前提です。サーバーによる削除、巻き戻し、配布するブラウザコードの改変は防げません。
+
+v5 の確定・移動・削除などには `expectedRevision` が必須です。未指定は HTTP 400、競合は HTTP 409 です。通信鍵の更新は配布済みの E2EE 鍵に影響しません。
+
+クライアントは操作対象を確認した時点の版を送ります。HTTP 409 の `v5_transport_epoch_changed` を受けた場合だけ、所属を再確認して鍵を取得し直し、1 回まで再試行します。送信時はリースを使い、保存済みチャンクの版とハッシュも照合します。
+
+復元前に全ノードを停止し、バックアップの外で新しい GUID を発行して各ノードの `CistaNas__V5__RestoreId` に設定します。復元後に `dotnet CistaNAS.Web.dll --v5-restore-keys=true` を 1 台で実行します。成功を確認してから、同じ ID を設定したままサービスを再開してください。
+
+[グループ通信鍵と保存処理の詳細](docs/CistaNAS-v5-group-transport.md)
+
 ## メディアストリーミング
 
 ブラウザでの動画・音声・画像のプレビューに対応。
@@ -525,6 +575,20 @@ v3データを旧`/api/v1/e2ee`へ送信してはならず、旧データをv3�
 v4エンドポイントは`/api/v1/v4`配下にあり、v4機能ゲートが必要です。v3 APIと同じ
 パスワード導出・解錠・ファイル・チャンク・Identity Key・共有・鍵ローテーションを、
 Camellia-256-CCMの外側層で提供します。v4データをv3または旧E2EE APIへ送信してはなりません。
+
+### v5 API（グループ通信専用）
+
+グループボリュームの一覧は `GET /api/v5/group-volumes` で取得します。以下は `/api/v5/groups/{groupName}` 配下の主な操作です。
+
+| メソッド | パス | 操作 |
+|---|---|---|
+| POST | `volume` | ボリュームを作成 |
+| GET | `transport-key` | 現在の通信鍵と世代を取得 |
+| GET | `entries` | ファイル・フォルダとカタログの版を取得 |
+| PUT / GET | `files/{fileId}/chunks/{chunkIndex}` | チャンクを書き込み・読み取り |
+| PATCH | `files/{fileId}/finalize` | 書き込みを確定 |
+
+メンバー管理には引き続き `/api/v1/groups` を使います。グループボリュームへの旧 E2EE・ファイル API、旧ボリューム管理、通常マウント、旧ストリーミング経路からのアクセスは拒否されます。旧グループボリューム作成 API は `410 Gone` を返します。
 
 ## セキュリティ対策
 

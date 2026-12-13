@@ -30,6 +30,60 @@ public partial class RustFsStorageE2ETests(RustFsFixture fixture, ITestOutputHel
     }
 
     [Fact]
+    public async Task V5TransportPersistsOnlyTheInnerChunkAndRejectsStaleCommits()
+    {
+        string group = $"v5-{Guid.NewGuid():N}";
+        await Api.CreateGroupAsync(group);
+        byte[] master = E2eeCrypto.GenerateMasterKey();
+        byte[] salt = RandomNumberGenerator.GetBytes(16);
+        byte[] kek = E2eeCrypto.DeriveKek(RustFsFixture.Username, RustFsFixture.Password, salt, 1000);
+        var (nonce, encrypted, tag) = E2eeCrypto.WrapMasterKey(master, kek);
+        CryptographicOperations.ZeroMemory(kek);
+        var volume = await Api.CreateGroupVolumeAsync(group, nonce, encrypted, tag, salt, 1000, 4096);
+        await Api.MountV5GroupAsync(group);
+        var (id, lease) = await Api.CreateFileAsync(volume.Name, E2eeCrypto.EncryptFilename("sample", master), 44, 1);
+        try
+        {
+            var before = await Api.ListEntriesAsync(volume.Name);
+            var fileSalt = E2eeCrypto.GenerateFileSalt();
+            var fileKey = E2eeCrypto.DeriveFileKey(master, fileSalt);
+            byte[] inner = E2eeCrypto.EncryptChunk(new byte[12], fileKey, 0, fileSalt, isFirstChunk: true);
+            CryptographicOperations.ZeroMemory(fileKey);
+            await Api.UploadChunkAsync(volume.Name, id, 0, inner, lease);
+            var conflict = await Assert.ThrowsAsync<HttpRequestException>(() =>
+                Api.FinalizeV5FileAsync(group, id, inner.Length, lease, before.Revision, 1));
+            Assert.Equal(HttpStatusCode.Conflict, conflict.StatusCode);
+            var current = await Api.ListEntriesAsync(volume.Name);
+            Assert.Empty(current.Files);
+            await Api.FinalizeV5FileAsync(group, id, inner.Length, lease, current.Revision, 1);
+
+            using var s3 = new AmazonS3Client(RustFsFixture.AccessKey, RustFsFixture.SecretKey,
+                new AmazonS3Config { ServiceURL = fixture.RustFsEndpoint, ForcePathStyle = true });
+            var list = await s3.ListObjectsV2Async(new ListObjectsV2Request
+            {
+                BucketName = RustFsFixture.Bucket, Prefix = $"{volume.Name}/chunks/{id}/"
+            });
+            var chunk = Assert.Single(list.S3Objects);
+            using var obj = await s3.GetObjectAsync(RustFsFixture.Bucket, chunk.Key);
+            using var stored = new MemoryStream();
+            await obj.ResponseStream.CopyToAsync(stored);
+            Assert.Equal(inner, stored.ToArray());
+            Assert.Equal(inner, (await Api.DownloadChunkAsync(volume.Name, id, 0)).Data);
+            using var auth = CreateAuthClient();
+            using var legacy = await auth.GetAsync($"/api/v1/e2ee/{volume.Name}/files");
+            Assert.Equal(HttpStatusCode.Gone, legacy.StatusCode);
+            var published = await Api.ListEntriesAsync(volume.Name);
+            await Api.DeleteV5FileAsync(group, id, lease, published.Revision);
+            Assert.Empty((await Api.ListEntriesAsync(volume.Name)).Files);
+        }
+        finally
+        {
+            CryptographicOperations.ZeroMemory(master);
+            await Api.ReleaseWriteLeaseAsync(volume.Name, id, lease);
+        }
+    }
+
+    [Fact]
     public async Task S3_01_RustFs_Reachable()
     {
         // RustFS のS3 APIにアクセスして起動を確認

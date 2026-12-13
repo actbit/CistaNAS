@@ -19,6 +19,7 @@ Volume-level encryption (server-side AES-XTS / E2EE AES-256-GCM), multi-user key
 - **Journaling** — Crash recovery for write operations
 - **CistaNAS v3 crypto format** — Compatibility API for existing v3 data; its storage and protocol remain isolated
 - **CistaNAS v4 crypto format** — Current format for new v4 API usage, using Camellia-256-CCM for the server-side outer layer; v3 and older formats remain isolated
+- **CistaNAS v5 group transport format** — Uses Camellia-256-CCM as a group-authorized client–server transport wrapper and stores the inner E2EE chunks unchanged in S3
 - **WebDAV** — Direct access from external clients
 - **REST API** — `/api/v1` provides volume, file, auth, E2EE, and streaming endpoints
 - **Setup wizard** — Creates the admin user on first launch
@@ -209,6 +210,11 @@ Configure under the `CistaNas` section of `appsettings.json`.
       "UnlockSessionMinutes": 60,
       "SecretProtectorPurpose": "CistaNAS/v4/server-user-secret"
     },
+    "V5": {
+      "Enabled": true,
+      "CamelliaCcmValidated": true,
+      "SecretProtectorPurpose": "CistaNAS/v5/group-transport-key"
+    },
     "Volume": {
       "SectorSize": 4096,
       "KdfIterations": 600000,
@@ -264,6 +270,13 @@ Configure under the `CistaNas` section of `appsettings.json`.
 | `V4:CamelliaCcmValidated` | Enable server-side Camellia-256-CCM for v4 (default `true`) |
 | `V4:HybridKemValidated` | Enable the hybrid KEM for v4 Shared mode (default `true`) |
 | `V4:UnlockSessionMinutes` | Maximum lifetime of a v4 server unlock session (default 60 minutes) |
+| `V5:Enabled` | Enable the v5 group transport API (default `true`) |
+| `V5:MaxConcurrentTransfers` | Concurrent chunk transfers per server process (default 2) |
+| `V5:TransferWaitSeconds` | Maximum time to acquire a slot (default 5 seconds) |
+| `V5:TransferTimeoutSeconds` | Transfer deadline including body I/O (default 120 seconds) |
+| `V5:RestoreId` | External recovery GUID shared by all nodes after a restore |
+| `V5:CamelliaCcmValidated` | Enable client–server Camellia-256-CCM for v5 (default `true`) |
+| `V5:SecretProtectorPurpose` | ASP.NET Data Protection purpose for server-protected v5 group transport keys |
 | `Volume:SectorSize` | AES-XTS sector size (multiple of 16) |
 | `Volume:KdfAlgorithm` | KEK derivation algorithm: `argon2id` (Argon2id+PBKDF2 composite, default) or `argon2id-raw` (Argon2id only, RFC 9106 standard composition) |
 | `Volume:KdfMemoryKiB` | KEK derivation Argon2id memory in KiB (default 65,536 = 64 MiB) |
@@ -502,6 +515,43 @@ magic, so a v3 envelope cannot be accepted as v4. See
 [`docs/CistaNAS-v4-crypto-implementation.md`](docs/CistaNAS-v4-crypto-implementation.md)
 for the format and operational limits.
 
+### CistaNAS v5 (group transport)
+
+Clients use `/api/v5` to read and write group E2EE volumes named `group__{groupName}`. Clients encrypt and decrypt files locally. The server checks group membership and uses Camellia-256-CCM to protect chunks in transit.
+
+```mermaid
+sequenceDiagram
+    participant C as Client
+    participant S as v5 server
+    participant B as S3 / chunk store
+    C->>S: Write an E2EE chunk wrapped with the transport key
+    S->>S: Verify the epoch and authentication tag, then unwrap
+    S->>B: Store the unchanged E2EE chunk
+    C->>S: Request a chunk
+    S->>B: Read the chunk
+    B-->>S: Stored E2EE chunk
+    S-->>C: Wrap with the current transport key and return
+    C->>C: Verify the transport layer and decrypt the E2EE chunk
+```
+
+Adding or removing a member rotates the group transport key and advances its epoch. The server rejects uploads wrapped under an old epoch. Transport key rotation leaves stored chunks unchanged. It cannot revoke previously distributed E2EE keys or copies of downloaded files.
+
+**Upgrading** — Update the server and all clients together. The v5 restrictions also apply to group volumes with older headers. Regular v1 volumes and the v3 and v4 storage formats remain available.
+
+For new uploads, clients compare decrypted names and the server checks the catalog revision at commit time. On HTTP 409, refresh the listing and check the destination before retrying. Mounted volumes show existing duplicates under aliases beginning with `conflict-` or `conflict-dir-`.
+
+#### v5 protection boundaries
+
+TLS protects the connection, including login credentials and key distribution. HKDF separates directions and epochs so the transport layer detects chunk modification and substitution by intermediaries without the key. The shared key cannot authenticate an individual. Its disclosure allows decryption and forgery of the transport layer for that epoch. E2EE relies on independently protected client keys. A compromised server can delete or roll back data and modify the browser code it serves.
+
+v5 requires `expectedRevision` for commits, moves, deletions and other catalog changes. Missing revisions return HTTP 400 and conflicts return HTTP 409. Transport key rotation leaves previously distributed E2EE keys intact.
+
+Clients retain the revision they reviewed. Only a server response with HTTP 409 and `v5_transport_epoch_changed` permits one retry after a membership check and key refresh. Uploads also check the stored revision and hash under the write lease.
+
+Before restoring a backup, stop all nodes. Set a fresh `CistaNas__V5__RestoreId` GUID outside the backup on every node. After restoring, run `dotnet CistaNAS.Web.dll --v5-restore-keys=true` once against the restored store. Keep the ID configured and resume service only after successful completion.
+
+[Group transport keys and storage details](docs/CistaNAS-v5-group-transport.md)
+
 ## Media Streaming
 
 Supports preview of video, audio, and images in the browser.
@@ -592,6 +642,20 @@ The v4 endpoints are under `/api/v1/v4` and require the v4 feature gate. The v4 
 mirrors password-derived login, unlock, file, chunk, Identity Key, sharing, and key-rotation
 operations while using Camellia-256-CCM for the outer server layer. v4 data must not be sent
 to v3 or legacy E2EE endpoints.
+
+### v5 API (group transport only)
+
+Use `GET /api/v5/group-volumes` to list group volumes. The following paths are relative to `/api/v5/groups/{groupName}`.
+
+| Method | Path | Operation |
+|---|---|---|
+| POST | `volume` | Create a volume |
+| GET | `transport-key` | Fetch the current transport key and epoch |
+| GET | `entries` | List files and directories with the catalog revision |
+| PUT / GET | `files/{fileId}/chunks/{chunkIndex}` | Write or read a chunk |
+| PATCH | `files/{fileId}/finalize` | Commit a write |
+
+Membership management stays under `/api/v1/groups`. Legacy E2EE, file, volume management, standard mount and streaming routes reject group volumes. The legacy group-volume creation endpoint returns `410 Gone`.
 
 ## WebDAV Access
 

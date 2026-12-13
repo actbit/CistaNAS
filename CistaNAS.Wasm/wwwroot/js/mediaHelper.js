@@ -188,6 +188,17 @@
         async streamE2ee(element, mimeType, getNextChunk, onProgress) {
             return await stream(begin(element), mimeType, getNextChunk, onProgress);
         },
+        async streamClient(elementId, mimeType, reader, length) {
+            const element = document.getElementById(elementId);
+            if (!element) throw abortError();
+            const operation = begin(element);
+            const next = () => reader.invokeMethodAsync("ReadNext");
+            try {
+                if (length <= maxFallbackBytes)
+                    return await fallbackBlob(operation, mimeType, next);
+                return await stream(operation, mimeType, next);
+            } catch (error) { stop(operation); throw error; }
+        },
         async streamE2eeDirect(options) {
             const element = document.getElementById(options.elementId);
             if (!element) throw abortError();

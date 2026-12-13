@@ -85,24 +85,21 @@ public class ClientDerivationVersionTests
     [Fact]
     public void Desktop_LegacyEcdhKeyCleanup_DetectsAndDeletesLegacyKeyFile()
     {
-        // %APPDATA%/CistaNAS/ecdh_private_{username}.bin（旧バージョンの残留物）を
-        // 実際の検出パスに作って検出 → 削除まで検証する（テスト用の孤立ファイルのみ）
-        string appDir = Path.Combine(
-            Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "CistaNAS");
-        Directory.CreateDirectory(appDir);
+        string appDir = Directory.CreateTempSubdirectory("CistaNAS-legacy-key-test-").FullName;
         string testFile = Path.Combine(appDir, $"ecdh_private_dv-test-{Guid.NewGuid():N}.bin");
         File.WriteAllBytes(testFile, new byte[] { 1, 2, 3 });
         try
         {
-            Assert.Contains(testFile, LegacyEcdhKeyCleanup.DetectLegacyKeyFiles());
+            Assert.Contains(testFile, LegacyEcdhKeyCleanup.DetectLegacyKeyFiles(appDir));
 
-            Assert.Equal(1, LegacyEcdhKeyCleanup.DeleteLegacyKeyFiles());
-            Assert.DoesNotContain(testFile, LegacyEcdhKeyCleanup.DetectLegacyKeyFiles());
+            Assert.Equal(1, LegacyEcdhKeyCleanup.DeleteLegacyKeyFiles(appDir));
+            Assert.DoesNotContain(testFile, LegacyEcdhKeyCleanup.DetectLegacyKeyFiles(appDir));
             Assert.False(File.Exists(testFile));
         }
         finally
         {
             if (File.Exists(testFile)) File.Delete(testFile);
+            Directory.Delete(appDir);
         }
     }
 

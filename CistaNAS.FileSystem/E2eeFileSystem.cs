@@ -75,7 +75,7 @@ public sealed class E2eeFileSystem : IDisposable, IAsyncDisposable
 
         string parentPath = ParentPath(normalized, _options);
         string name = NameOf(normalized);
-        var catalog = await GetCatalogAsync(force: false, ct);
+        var catalog = await GetCatalogAsync(force: access == E2eeFileAccess.ReadWrite || disposition != E2eeOpenDisposition.Open, ct);
         E2eeFileSystemEntry? existing = catalog.Entries.TryGetValue(normalized, out var found) ? found : null;
         bool writable = access == E2eeFileAccess.ReadWrite;
 
@@ -97,9 +97,6 @@ public sealed class E2eeFileSystem : IDisposable, IAsyncDisposable
         E2eeFileEntry? remote = existing is null ? null : catalog.FilesById[existing.Id];
         var handle = new E2eeFileHandle(this, normalized, name, parentId, remote, writable,
             disposition is E2eeOpenDisposition.CreateAlways or E2eeOpenDisposition.Truncate);
-        if (existing is null || disposition is E2eeOpenDisposition.CreateAlways or E2eeOpenDisposition.Truncate)
-            handle.MarkTruncatedAtOpen();
-
         if (writable && remote is not null)
         {
             try
@@ -108,10 +105,13 @@ public sealed class E2eeFileSystem : IDisposable, IAsyncDisposable
             }
             catch
             {
-                await handle.DisposeAsync();
+                await handle.CloseAsync(flush: false);
                 throw;
             }
         }
+
+        if (existing is null || disposition is E2eeOpenDisposition.CreateAlways or E2eeOpenDisposition.Truncate)
+            handle.MarkTruncatedAtOpen();
 
         _handles[handle.HandleId] = handle;
         return handle;
@@ -122,7 +122,7 @@ public sealed class E2eeFileSystem : IDisposable, IAsyncDisposable
         ThrowIfDisposed();
         string normalized = NormalizePath(path, _options);
         if (normalized.Length == 0) throw new IOException("ルートは作成できません。");
-        var catalog = await GetCatalogAsync(force: false, ct);
+        var catalog = await GetCatalogAsync(force: true, ct);
         if (catalog.Entries.ContainsKey(normalized)) throw new IOException("同名のエントリが既に存在します。");
 
         string parentPath = ParentPath(normalized, _options);
@@ -134,49 +134,93 @@ public sealed class E2eeFileSystem : IDisposable, IAsyncDisposable
         InvalidateCatalog();
     }
 
-    public async Task DeleteAsync(string path, CancellationToken ct = default)
+    public Task DeleteAsync(string path, CancellationToken ct = default)
+        => DeleteCoreAsync(path, null, null, ct);
+
+    public Task DeleteIfUnchangedAsync(string path, string expectedId, CancellationToken ct = default, long? confirmedRevision = null)
+        => DeleteCoreAsync(path, expectedId, confirmedRevision, ct);
+
+    private async Task DeleteCoreAsync(string path, string? expectedId, long? confirmedRevision, CancellationToken ct)
     {
         ThrowIfDisposed();
         string normalized = NormalizePath(path, _options);
         if (normalized.Length == 0) throw new IOException("ルートは削除できません。");
-        var catalog = await GetCatalogAsync(force: false, ct);
+        lock (_catalogLock)
+        {
+            if (expectedId is null && _catalog is not null && _catalog.Entries.TryGetValue(normalized, out var cached))
+            {
+                expectedId = cached.Id;
+                confirmedRevision = cached.CatalogRevision;
+            }
+        }
+        var catalog = await GetCatalogAsync(force: true, ct);
         if (!catalog.Entries.TryGetValue(normalized, out var entry))
             throw new FileNotFoundException("エントリが見つかりません。", normalized);
+        if (CistaNasApiClient.IsV5GroupVolume(_volumeName) && confirmedRevision.HasValue && confirmedRevision != catalog.Revision)
+            throw new IOException("削除確認後にカタログが変更されました。");
+        if (expectedId is not null && entry.Id != expectedId)
+            throw new IOException("削除対象が変更されました。");
 
-        if (entry.IsDirectory)
+        try
         {
-            await _api.DeleteDirectoryAsync(_volumeName, entry.Id, catalog.Revision, ct);
-        }
-        else
-        {
+            if (entry.IsDirectory)
+            {
+                await _api.DeleteDirectoryAsync(_volumeName, entry.Id, catalog.Revision, ct);
+                return;
+            }
+
             string lease = await _api.AcquireWriteLeaseAsync(_volumeName, entry.Id);
-            try { await _api.DeleteFileAsync(_volumeName, entry.Id, lease); }
+            try
+            {
+                var current = await GetCatalogAsync(force: true, ct);
+                if (current.Revision != catalog.Revision || !current.Entries.TryGetValue(normalized, out var file) || file.Id != entry.Id || file.IsDirectory)
+                    throw new IOException("削除対象が変更されました。");
+                await _api.DeleteFileAsync(_volumeName, entry.Id, lease, current.Revision);
+                _chunkCache.RemoveFile(entry.Id);
+            }
             finally
             {
                 try { await _api.ReleaseWriteLeaseAsync(_volumeName, entry.Id, lease); }
                 catch { }
             }
-            _chunkCache.RemoveFile(entry.Id);
         }
-        InvalidateCatalog();
+        finally { InvalidateCatalog(); }
+    }
+
+    internal async Task<long> CheckNewPathAsync(string path, string? parentId, CancellationToken ct)
+    {
+        var catalog = await GetCatalogAsync(force: true, ct);
+        string parent = ParentPath(path, _options);
+        if (catalog.Entries.ContainsKey(path) || FindDirectoryId(catalog, parent) != parentId ||
+            (parent.Length > 0 && parentId is null))
+            throw new IOException("保存先の名前または親フォルダが変更されました。");
+        return catalog.Revision;
     }
 
     public async Task MoveAsync(string sourcePath, string destinationPath, bool replace = false,
-        CancellationToken ct = default)
+        CancellationToken ct = default, string? expectedSourceId = null)
     {
         ThrowIfDisposed();
         string source = NormalizePath(sourcePath, _options);
         string destination = NormalizePath(destinationPath, _options);
         if (source.Length == 0 || destination.Length == 0) throw new IOException("ルートは移動できません。");
-        var catalog = await GetCatalogAsync(force: false, ct);
-        if (!catalog.Entries.TryGetValue(source, out var entry)) throw new FileNotFoundException("移動元が見つかりません。", source);
-        if (catalog.Entries.ContainsKey(destination))
+        var catalog = await GetCatalogAsync(force: true, ct);
+        if (!catalog.Entries.TryGetValue(source, out var entry))
+            throw new FileNotFoundException("移動元が見つかりません。", source);
+        if (expectedSourceId is not null && entry.Id != expectedSourceId)
+            throw new IOException("移動元が変更されました。");
+        if (entry.Path == destination) return;
+
+        string? replaceId = null;
+        if (catalog.Entries.TryGetValue(destination, out var target) && target.Id != entry.Id)
         {
             if (!replace) throw new IOException("移動先に同名のエントリがあります。");
-            await DeleteAsync(destination, ct);
-            catalog = await GetCatalogAsync(force: true, ct);
+            if (entry.IsDirectory || target.IsDirectory)
+                throw new IOException("フォルダの上書き移動には対応していません。");
+            replaceId = target.Id;
         }
-        if (entry.IsDirectory && IsSameOrDescendant(destination, source, _options))
+        if (entry.IsDirectory && !Comparer(_options).Equals(source, destination)
+            && IsSameOrDescendant(destination, source, _options))
             throw new IOException("フォルダを自分自身または子フォルダへ移動できません。");
 
         string parentPath = ParentPath(destination, _options);
@@ -184,23 +228,24 @@ public sealed class E2eeFileSystem : IDisposable, IAsyncDisposable
         if (parentPath.Length > 0 && parentId is null) throw new DirectoryNotFoundException("移動先フォルダが見つかりません。");
 
         string lease = "";
-        if (!entry.IsDirectory)
+        if (!entry.IsDirectory && replaceId is null)
             lease = await _api.AcquireWriteLeaseAsync(_volumeName, entry.Id);
         try
         {
             await _api.MoveEntryAsync(_volumeName,
                 new E2eeMoveEntryRequest(entry.IsDirectory ? "directory" : "file", entry.Id,
-                    _keys.EncryptName(NameOf(destination)), parentId, catalog.Revision), ct);
+                    _keys.EncryptName(NameOf(destination)), parentId, catalog.Revision), ct, replaceId);
         }
         finally
         {
+            InvalidateCatalog();
             if (lease.Length > 0)
             {
                 try { await _api.ReleaseWriteLeaseAsync(_volumeName, entry.Id, lease); }
                 catch { }
             }
         }
-        InvalidateCatalog();
+        if (replaceId is not null) _chunkCache.RemoveFile(replaceId);
     }
 
     public async Task<IE2eeFileLock> LockAsync(E2eeFileHandle handle, long offset, long length,
@@ -237,19 +282,24 @@ public sealed class E2eeFileSystem : IDisposable, IAsyncDisposable
                 ? ""
                 : BuildDirectoryPath(directory.ParentDirectoryId, stack);
             string path = Combine(parent, plainName);
-            if (entries.ContainsKey(path)) throw new IOException("暗号化カタログ内でパスが衝突しています。");
+            if (entries.ContainsKey(path))
+            {
+                string key = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(id)))[..16];
+                path = Combine(parent, $"conflict-dir-{key}");
+                for (int suffix = 1; entries.ContainsKey(path); suffix++)
+                    path = Combine(parent, $"conflict-dir-{key}-{suffix}");
+            }
+            entries.Add(path, new E2eeFileSystemEntry(NameOf(path), path, id, true, 0,
+                directory.CreatedAt, directory.ModifiedAt, response.Revision));
             directoryPaths[id] = path;
             stack.Remove(id);
             return path;
         }
 
-        foreach (var directory in response.Directories)
-        {
-            string path = BuildDirectoryPath(directory.DirectoryId, new HashSet<string>(StringComparer.Ordinal));
-            entries.Add(path, new E2eeFileSystemEntry(NameOf(path), path, directory.DirectoryId, true, 0,
-                directory.CreatedAt, directory.ModifiedAt));
-        }
-        foreach (var file in response.Files)
+        foreach (var directory in response.Directories.OrderBy(d => d.CreatedAt).ThenBy(d => d.DirectoryId, StringComparer.Ordinal))
+            BuildDirectoryPath(directory.DirectoryId, new HashSet<string>(StringComparer.Ordinal));
+        var conflicts = new List<(string Parent, E2eeFileEntry File)>();
+        foreach (var file in response.Files.OrderBy(f => f.CreatedAt).ThenBy(f => f.FileId, StringComparer.Ordinal))
         {
             if (!_keys.TryDecryptName(file.EncryptedName, file.KeyEpoch, out var plainName) || plainName is null)
                 throw new E2eeIntegrityException("ファイル名の認証に失敗しました。");
@@ -260,9 +310,28 @@ public sealed class E2eeFileSystem : IDisposable, IAsyncDisposable
                     ? p
                     : BuildDirectoryPath(file.ParentDirectoryId, new HashSet<string>(StringComparer.Ordinal));
             string path = Combine(parent, plainName);
-            if (entries.ContainsKey(path)) throw new IOException("暗号化カタログ内でパスが衝突しています。");
+            if (entries.ContainsKey(path))
+            {
+                conflicts.Add((parent, file));
+                continue;
+            }
+            AddFile(path, file);
+        }
+
+        // Reserve real names first. Expose older duplicate uploads without changing remote metadata.
+        foreach (var (parent, file) in conflicts)
+        {
+            string key = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(file.FileId)))[..16];
+            string path = Combine(parent, $"conflict-{key}");
+            for (int suffix = 1; entries.ContainsKey(path); suffix++)
+                path = Combine(parent, $"conflict-{key}-{suffix}");
+            AddFile(path, file);
+        }
+
+        void AddFile(string path, E2eeFileEntry file)
+        {
             entries.Add(path, new E2eeFileSystemEntry(NameOf(path), path, file.FileId, false,
-                ComputeValidatedPlainSize(file), file.CreatedAt, file.ModifiedAt));
+                ComputeValidatedPlainSize(file), file.CreatedAt, file.ModifiedAt, response.Revision));
         }
 
         var snapshot = new FileSystemCatalog(entries, filesById, response.Revision, DateTimeOffset.UtcNow);
@@ -399,14 +468,16 @@ public sealed class E2eeFileSystem : IDisposable, IAsyncDisposable
     public void Dispose()
     {
         if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
+        List<Exception> errors = [];
         foreach (var handle in _handles.Values)
         {
             try { handle.DisposeAsync().AsTask().GetAwaiter().GetResult(); }
-            catch { }
+            catch (Exception ex) { errors.Add(ex); }
         }
         _handles.Clear();
         _chunkCache.Dispose();
         _keys.Dispose();
+        if (errors.Count > 0) throw new AggregateException("E2EE ファイルの保存に失敗しました。", errors);
     }
 
     public ValueTask DisposeAsync()

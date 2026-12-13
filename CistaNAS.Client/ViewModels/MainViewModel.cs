@@ -613,7 +613,9 @@ public partial class MainViewModel : ObservableObject
 
                 // 旧 epoch の per-file DEK を新 epoch GroupKey に再ラップしてサーバーに登録（チャンク本体は不変）。
                 // v1 形式ファイル（KeyEpoch == 0）は対象外（オーナーの masterKey でのみ読めるまま）。
-                var files = await _api!.ListFilesAsync(volumeName);
+                var snapshot = CistaNasApiClient.IsV5GroupVolume(volumeName)
+                    ? await _api!.ListEntriesAsync(volumeName) : null;
+                var files = snapshot?.Files ?? await _api!.ListFilesAsync(volumeName);
                 var rewraps = new List<(string fileId, int keyEpoch, WrappedAeadKey wrappedFileKey)>();
                 foreach (var f in files)
                 {
@@ -632,7 +634,7 @@ public partial class MainViewModel : ObservableObject
                     }
                 }
                 if (rewraps.Count > 0)
-                    await _api.RewrapFileKeysAsync(volumeName, rewraps);
+                    await _api.RewrapFileKeysAsync(volumeName, rewraps, snapshot?.Revision);
             }
             finally
             {

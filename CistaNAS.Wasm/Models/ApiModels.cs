@@ -21,7 +21,8 @@ public sealed record VolumeInfo(
     int KeySize = 256,
     IReadOnlyList<string> AuthorizedGroups = null!,
     bool IsHome = false,
-    Dictionary<string, string>? UserWrapTypes = null);
+    Dictionary<string, string>? UserWrapTypes = null,
+    bool RequiresV5GroupTransport = false);
 
 /// <summary>ボリューム作成要求。</summary>
 public sealed record CreateVolumeRequest(string Name, string? Username = null, string? Password = null, bool Encrypted = true);
@@ -89,12 +90,15 @@ public sealed record E2eeCreateVolumeRequest(string VolumeName, string? Username
 public sealed record E2eeCreateFileRequest(
     string EncryptedName, long EncryptedLength, int ChunkCount,
     int KeyEpoch = 0, WrappedAeadKeyParams? WrappedFileKey = null, string? FileId = null, bool StagedUpload = false);
-public sealed record E2eeFinalizeFileRequest(long ActualEncryptedLength, int? ChunkCount = null);
-public sealed record E2eeListFilesResponse(IReadOnlyList<E2eeFileEntry> Files);
+public sealed record E2eeFinalizeFileRequest(long ActualEncryptedLength, int? ChunkCount = null, long? ExpectedRevision = null);
+public sealed record E2eeDirectoryName(string EncryptedName, string? ParentDirectoryId);
+public sealed record E2eeListEntriesResponse(IReadOnlyList<E2eeFileEntry> Files, IReadOnlyList<E2eeDirectoryName> Directories, long Revision);
+public sealed record E2eeListFilesResponse(IReadOnlyList<E2eeFileEntry> Files, long? Revision = null);
 public sealed record E2eeMountResponse(int ChunkSize, string EncryptionMode);
 
 public sealed class E2eeFileEntry
 {
+    public string? ParentDirectoryId { get; set; }
     public bool UploadPending { get; set; }
     public required string FileId { get; set; }
     public required string EncryptedName { get; set; }
@@ -158,7 +162,7 @@ public sealed record E2eeMemberPublicKeyResponse(string Username, string? Public
 
 /// <summary>rewrap-file-keys 要求エントリ: ファイル鍵を現行 epoch の GroupKey に再ラップ。</summary>
 public sealed record E2eeRewrapFileKeyEntry(string FileId, int KeyEpoch, WrappedAeadKeyParams WrappedFileKey);
-public sealed record E2eeRewrapFileKeysRequest(IReadOnlyList<E2eeRewrapFileKeyEntry> Rewraps);
+public sealed record E2eeRewrapFileKeysRequest(IReadOnlyList<E2eeRewrapFileKeyEntry> Rewraps, long? ExpectedRevision = null);
 
 // ---- グループ ----
 

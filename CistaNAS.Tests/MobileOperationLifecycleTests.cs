@@ -8,6 +8,36 @@ namespace CistaNAS.Tests;
 public sealed class MobileOperationLifecycleTests
 {
     [Fact]
+    public async Task GroupBrowserUsesDirectoryIdsForSameNamedFiles()
+    {
+        var master = System.Security.Cryptography.RandomNumberGenerator.GetBytes(32);
+        string Encrypt(string name) => CistaNAS.Shared.Crypto.E2eeCrypto.EncryptFilename(name, master);
+        var response = new
+        {
+            directories = new[] { new { directoryId = "dir", encryptedName = Encrypt("folder") } },
+            files = new[]
+            {
+                new { fileId = "root", encryptedName = Encrypt("a.txt"), parentDirectoryId = (string?)null, chunkCount = 1, encryptedLength = 45 },
+                new { fileId = "child", encryptedName = Encrypt("a.txt"), parentDirectoryId = (string?)"dir", chunkCount = 1, encryptedLength = 45 }
+            }
+        };
+        using var app = CreateApp(new Handler(request =>
+        {
+            Assert.Equal("/api/v5/groups/team/entries", request.RequestUri!.AbsolutePath);
+            return Task.FromResult(Json(response));
+        }));
+        app.E2ee.StoreKey("group__team", master, 4096);
+        var vm = new FileBrowserViewModel(app, new VolumeListItem { Name = "group__team", EncryptionMode = "e2ee" });
+        app.Navigation.NavigateToRoot(vm);
+        await vm.RefreshCommand.ExecuteAsync(null);
+        Assert.Equal("root", Assert.Single(vm.Items, f => !f.IsFolder).E2eeEntry!.FileId);
+        vm.OpenItemCommand.Execute(Assert.Single(vm.Items, f => f.IsFolder));
+        Assert.Equal("child", Assert.Single(vm.Items).E2eeEntry!.FileId);
+        vm.GoUpCommand.Execute(null);
+        Assert.Equal("", vm.CurrentPath);
+    }
+
+    [Fact]
     public async Task ReturningToBrowser_StartsAFreshLoadWithoutWaitingForAnAbandonedRequest()
     {
         var pending = new TaskCompletionSource<HttpResponseMessage>(TaskCreationOptions.RunContinuationsAsynchronously);

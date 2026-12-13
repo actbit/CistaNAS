@@ -121,6 +121,22 @@ public sealed class E2eeWriteLeaseService
             await _storage.DeleteAsync(LeasePath(volumeName, fileId), ct);
     }
 
+    internal async Task RunReplacementAsync(string volume, string source, string target,
+        Func<Task> commit, CancellationToken ct)
+    {
+        source = NormalizeFileId(source);
+        target = NormalizeFileId(target);
+        if (source == target) throw E2eeWriteLeaseException.Invalid();
+        // Hold both guards in a stable order through the single catalog commit.
+        if (string.CompareOrdinal(source, target) > 0) (source, target) = (target, source);
+        await using var first = await AcquireGuardAsync(volume, source, ct);
+        await using var second = await AcquireGuardAsync(volume, target, ct);
+        if ((await ReadAsync(volume, source, ct))?.ExpiresAt > DateTimeOffset.UtcNow ||
+            (await ReadAsync(volume, target, ct))?.ExpiresAt > DateTimeOffset.UtcNow)
+            throw E2eeWriteLeaseException.Conflict();
+        await commit();
+    }
+
     private async Task RenewUntilCancelledAsync(string volumeName, string fileId, string token,
         CancellationTokenSource operationCts, CancellationToken ct)
     {

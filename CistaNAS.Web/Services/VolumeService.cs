@@ -337,7 +337,9 @@ public sealed partial class VolumeService : IAsyncDisposable
             cipherAlgorithm, h.KeySize,
             h.AuthorizedGroups.ToList(),
             name.StartsWith(VolumeHeader.HomePrefix, StringComparison.Ordinal),
-            wrapTypes);
+            wrapTypes,
+            h.RequiresV5GroupTransport
+                || (h.IsE2ee && name.StartsWith(VolumeHeader.GroupPrefix, StringComparison.Ordinal)));
     }
 
     private string VolumeDir(string name) => Path.Combine(_volumeDataPath, name);

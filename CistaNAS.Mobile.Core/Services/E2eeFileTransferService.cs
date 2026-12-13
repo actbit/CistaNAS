@@ -177,13 +177,15 @@ public sealed class E2eeFileTransferService(CistaNasApiClient api, E2eeSession e
                     progress?.Report((double)(i + 1) / chunkCount * 100);
                 }
                 ct.ThrowIfCancellationRequested();
+                long? revision = await CheckRootNameAsync(volumeName, fileName, masterKey, null, ct);
                 finalizeStarted = true;
-                await api.FinalizeNewFileAsync(volumeName, fileId, encryptedLength, lease, chunkCount);
+                await api.FinalizeNewFileAsync(volumeName, fileId, encryptedLength, lease, chunkCount, revision);
                 return (fileId, chunkCount);
             }
-            catch
+            catch (Exception ex)
             {
-                if (!finalizeStarted) await CleanupFailedUploadAsync(api, volumeName, fileId, lease);
+                if (!finalizeStarted || ex is HttpRequestException { StatusCode: System.Net.HttpStatusCode.Conflict })
+                    await CleanupFailedUploadAsync(api, volumeName, fileId, lease);
                 throw;
             }
             finally
@@ -244,13 +246,15 @@ public sealed class E2eeFileTransferService(CistaNasApiClient api, E2eeSession e
                     progress?.Report((double)(i + 1) / chunkCount * 100);
                 }
                 ct.ThrowIfCancellationRequested();
+                long? revision = await CheckRootNameAsync(volumeName, fileName, null, v2, ct);
                 finalizeStarted = true;
-                await api.FinalizeNewFileAsync(volumeName, fileId, encryptedLength, lease, chunkCount);
+                await api.FinalizeNewFileAsync(volumeName, fileId, encryptedLength, lease, chunkCount, revision);
                 return (fileId, chunkCount);
             }
-            catch
+            catch (Exception ex)
             {
-                if (!finalizeStarted) await CleanupFailedUploadAsync(api, volumeName, fileId, lease);
+                if (!finalizeStarted || ex is HttpRequestException { StatusCode: System.Net.HttpStatusCode.Conflict })
+                    await CleanupFailedUploadAsync(api, volumeName, fileId, lease);
                 throw;
             }
             finally
@@ -284,9 +288,38 @@ public sealed class E2eeFileTransferService(CistaNasApiClient api, E2eeSession e
         }
     }
 
+    private async Task<long?> CheckRootNameAsync(string volumeName, string name, byte[]? masterKey,
+        E2eeV2VolumeState? state, CancellationToken ct)
+    {
+        if (!CistaNasApiClient.IsV5GroupVolume(volumeName)) return null;
+        var catalog = await api.ListEntriesAsync(volumeName, ct);
+        void Check(string encrypted, int epoch)
+        {
+            ct.ThrowIfCancellationRequested();
+            if (epoch == 0 && masterKey is null && e2eeSession.HasKey(volumeName))
+                masterKey = e2eeSession.GetMasterKey(volumeName);
+            string? plain = masterKey is null || epoch != 0 ? null : TryDecryptName(encrypted, masterKey);
+            if (state is not null && plain is null)
+            {
+                if (state.HasEpoch(epoch)) plain = TryDecryptName(encrypted, state.GetGroupKey(epoch));
+                if (plain is null)
+                    foreach (int other in state.Epochs)
+                        if (other != epoch && (plain = TryDecryptName(encrypted, state.GetGroupKey(other))) is not null) break;
+            }
+            if (plain is null) throw new InvalidDataException("暗号化された名前を確認できません。");
+            if (StringComparer.OrdinalIgnoreCase.Equals(plain, name))
+                throw new IOException("同名のファイルまたはフォルダが既に存在します。");
+        }
+        foreach (var file in catalog.Files)
+            if (file.ParentDirectoryId is null) Check(file.EncryptedName, file.KeyEpoch);
+        foreach (var directory in catalog.Directories)
+            if (directory.ParentDirectoryId is null) Check(directory.EncryptedName, 0);
+        return catalog.Revision;
+    }
+
     private static async Task CleanupFailedUploadAsync(CistaNasApiClient api, string volumeName, string fileId, string lease)
     {
-        try { await api.DeleteFileAsync(volumeName, fileId, lease); }
+        try { await api.AbortUploadAsync(volumeName, fileId, lease); }
         catch { /* 削除できなかった未確定ファイルは非公開のまま残る。 */ }
     }
 

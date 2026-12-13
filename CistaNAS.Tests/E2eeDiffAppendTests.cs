@@ -511,7 +511,7 @@ public class E2eeDiffAppendTests
 
     /// <summary>Dokan コールバック（Cleanup / SetEndOfFile / FlushFileBuffers）を
     /// 実 Dokan なしで呼ぶための <see cref="IDokanFileInfo"/> スタブ。</summary>
-    private sealed class StubFileInfo(object? context = null) : IDokanFileInfo
+    internal sealed class StubFileInfo(object? context = null) : IDokanFileInfo
     {
         public object? Context { get; set; } = context;
         public bool DeletePending { get; set; }

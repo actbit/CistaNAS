@@ -34,7 +34,8 @@ public sealed record VolumeInfo(
     int KeySize = 256,
     IReadOnlyList<string> AuthorizedGroups = null!,
     bool IsHome = false,
-    Dictionary<string, string>? UserWrapTypes = null);
+    Dictionary<string, string>? UserWrapTypes = null,
+    bool RequiresV5GroupTransport = false);
 
 /// <summary>ボリューム操作の業務エラー。</summary>
 public sealed class VolumeException : Exception

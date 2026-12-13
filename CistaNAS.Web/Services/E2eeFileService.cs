@@ -148,9 +148,13 @@ public sealed class E2eeFileService
         }
     }
 
+    private static string? LeaseHash(string? token) => string.IsNullOrEmpty(token) ? null :
+        Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(token)));
+
     /// <summary>チャンクをアップロードしてチャンクストアに書き込む。</summary>
     public async Task UploadChunkAsync(string volumeName, string fileId, int chunkIndex, Stream data, long dataLength,
-        bool replace = false, CancellationToken ct = default, int? encryptionKeyEpoch = null)
+        bool replace = false, CancellationToken ct = default, int? encryptionKeyEpoch = null,
+        string? leaseToken = null, int? expectedRevision = null)
     {
         var header = GetE2eeHeader(volumeName);
 
@@ -172,15 +176,41 @@ public sealed class E2eeFileService
 
                 EnsureFileCanBeUpdated(header, entry);
 
+                if (chunkIndex < 0)
+                    throw new FileServiceException($"チャンクインデックス {chunkIndex} は範囲外です。");
+                string? leaseHash = LeaseHash(leaseToken);
+                // A different writer never inherits abandoned staged objects. GC reclaims
+                // the unreferenced versions after the catalog update commits.
+                if (entry.PendingLeaseHash != leaseHash)
+                {
+                    entry.PendingChunks = null;
+                    entry.PendingLeaseHash = null;
+                }
+
+                bool previouslyUploaded = (entry.PendingChunks is not null && entry.PendingChunks.ContainsKey(chunkIndex))
+                    || (chunkIndex < entry.ChunkHashes.Count && !string.IsNullOrEmpty(entry.ChunkHashes[chunkIndex]));
+                int newRevision;
+                if (replace && previouslyUploaded)
+                {
+                    int baseRevision = entry.PendingChunks is not null && entry.PendingChunks.TryGetValue(chunkIndex, out var existingPending)
+                        ? existingPending.Revision
+                        : chunkIndex < entry.ChunkRevisions.Count ? entry.ChunkRevisions[chunkIndex] : 0;
+                    newRevision = checked(baseRevision + 1);
+                }
+                else
+                {
+                    newRevision = 0; // 新規 / 末尾追記 / 未アップロード・チャンクへの初回書き込み
+                }
+
+                if (expectedRevision.HasValue && expectedRevision != newRevision)
+                    throw new FileServiceException("チャンクの revision が一致しません。");
+
                 // Rewrapping changes the DEK's wrap epoch, but an in-flight
                 // ciphertext still binds the epoch used when it was encrypted.
                 int chunkKeyEpoch = encryptionKeyEpoch ?? entry.KeyEpoch;
                 if (entry.KeyEpoch == 0 ? chunkKeyEpoch != 0
                     : chunkKeyEpoch <= 0 || chunkKeyEpoch > header.KeyEpoch || header.GetGroupEpoch(chunkKeyEpoch) is null)
                     throw new FileServiceException("チャンクの暗号化 KeyEpoch が不正です。v2 アップロードには X-Chunk-KeyEpoch が必要です。");
-
-                if (chunkIndex < 0)
-                    throw new FileServiceException($"チャンクインデックス {chunkIndex} は範囲外です。");
 
                 // ファイルサイズ上限（Volume:MaxFileSizeBytes）。round 5 ではこの上限が
                 // plain 側（FileService）にしかなく、E2EE upload-chunk の replace=true による
@@ -189,7 +219,6 @@ public sealed class E2eeFileService
                 long storedSoFar = 0;
                 for (int i = 0; i < entry.ChunkSizes.Count; i++)
                     storedSoFar = checked(storedSoFar + entry.ChunkSizes[i]);
-                // 未確定チャンク（staged visibility の退避分）もストレージを占有するため合算する
                 // （二重カウント気味になるが、DoS 防護としては過大評価側に倒すのが安全）。
                 if (entry.PendingChunks is not null)
                 {
@@ -281,29 +310,6 @@ public sealed class E2eeFileService
                     }
                 }
 
-                // revision: 「実際にアップロード済みのチャンク」の差分上書きは AAD の世代を
-                // 進めるため +1。未アップロード（宣言のみ・hash 未記録）のチャンクへの初回書き込みは
-                // revision=0 のまま — クライアントは GetChunkHash の hash が null のとき
-                // revision=0 で暗号化するため、サーバーの記録と一致させる（旧実装は
-                // 「chunkIndex < ChunkCount」で判定していたため、sparse 書き込みで宣言済み
-                // 未アップロード・チャンクに replace=true した場合にサーバーだけ +1 して
-                // 復号不能になる潜在バグがあった）。同一未確定チャンクの再上書きでも
-                // pending 側の revision から連続して増える。
-                bool previouslyUploaded = (entry.PendingChunks is not null && entry.PendingChunks.ContainsKey(chunkIndex))
-                    || (chunkIndex < entry.ChunkHashes.Count && !string.IsNullOrEmpty(entry.ChunkHashes[chunkIndex]));
-                int newRevision;
-                if (replace && previouslyUploaded)
-                {
-                    int baseRevision = entry.PendingChunks is not null && entry.PendingChunks.TryGetValue(chunkIndex, out var existingPending)
-                        ? existingPending.Revision
-                        : chunkIndex < entry.ChunkRevisions.Count ? entry.ChunkRevisions[chunkIndex] : 0;
-                    newRevision = baseRevision + 1;
-                }
-                else
-                {
-                    newRevision = 0; // 新規 / 末尾追記 / 未アップロード・チャンクへの初回書き込み
-                }
-
                 if (replace)
                 {
                     // チャンクモードの差分上書き: ファイル単位の可視化（staged visibility）。
@@ -315,6 +321,7 @@ public sealed class E2eeFileService
                     // 新規順次アップロード（replace=false）は従来通り即時反映する
                     //（半完成の新ファイルは確定まで読めない方が自然だが、既存クライアントの
                     // アップロード途中リスト取得・レジューム動作を変えないため）。
+                    entry.PendingLeaseHash = leaseHash;
                     entry.PendingChunks ??= [];
                     entry.PendingChunks[chunkIndex] = new E2eePendingChunk
                     {
@@ -423,7 +430,7 @@ public sealed class E2eeFileService
     }
 
     /// <summary>チャンクの事前計算ハッシュと revision を返す（カタログ参照のみ、データ読み取りなし）。</summary>
-    public async Task<(string? Hash, int Revision)> GetChunkHashAsync(string volumeName, string fileId, int chunkIndex, CancellationToken ct = default)
+    public async Task<(string? Hash, int Revision)> GetChunkHashAsync(string volumeName, string fileId, int chunkIndex, CancellationToken ct = default, string? leaseToken = null, bool committedOnly = false)
     {
         GetE2eeHeader(volumeName);
 
@@ -440,10 +447,9 @@ public sealed class E2eeFileService
             if (chunkIndex < 0)
                 return (null, 0);
 
-            // 未確定チャンク（staged visibility の退避分）は確定前の検証（GetChunkHash → 暗号化 →
-            // UploadChunk → Finalize）で参照されるため、effective ビュー（pending 優先）で返す。
-            // DownloadChunkAsync は可視チャンクのみを返すため、確定前のデータが読めることはない。
-            if (entry.PendingChunks is not null && entry.PendingChunks.TryGetValue(chunkIndex, out var pending))
+            // Only the active writer needs pending revisions for retries.
+            if (!committedOnly && entry.PendingLeaseHash == LeaseHash(leaseToken)
+                && entry.PendingChunks is not null && entry.PendingChunks.TryGetValue(chunkIndex, out var pending))
                 return (pending.Hash, pending.Revision);
 
             if (chunkIndex >= entry.ChunkHashes.Count)
@@ -460,7 +466,7 @@ public sealed class E2eeFileService
     }
 
     /// <summary>アップロード完了を確定。</summary>
-    public async Task FinalizeFileAsync(string volumeName, string fileId, E2eeFinalizeFileRequest request, CancellationToken ct = default)
+    public async Task FinalizeFileAsync(string volumeName, string fileId, E2eeFinalizeFileRequest request, CancellationToken ct = default, string? leaseToken = null)
     {
         var header = GetE2eeHeader(volumeName);
         // ボリュームゲートでカタログ R-M-W を直列化 (H-9)
@@ -473,6 +479,8 @@ public sealed class E2eeFileService
             using (await gate.EnterWriteAsync(ct))
             {
                 var catalog = await LoadCatalogAsync(volumeName, ct);
+                if (request.ExpectedRevision is long expected && expected != catalog.Revision)
+                    throw new E2eeCatalogConflictException("カタログが変更されました。再読込してください。");
                 if (!catalog.Files.TryGetValue(fileId, out var entry))
                     throw new FileServiceException($"ファイル '{fileId}' が見つかりません。");
 
@@ -487,6 +495,9 @@ public sealed class E2eeFileService
                 List<string> removedObjectIds = [];
                 if (entry.PendingChunks is { Count: > 0 })
                 {
+                    if (entry.PendingLeaseHash != LeaseHash(leaseToken))
+                        throw new FileServiceException("未確定チャンクの書き込みリースが一致しません。");
+                    entry.PendingLeaseHash = null;
                     foreach (var (pendingIndex, pending) in entry.PendingChunks)
                     {
                         string? oldObjectId = pendingIndex < entry.ChunkObjectIds.Count ? entry.ChunkObjectIds[pendingIndex] : null;
@@ -541,6 +552,7 @@ public sealed class E2eeFileService
                     if (entry.ChunkSizes.Count > newCc) entry.ChunkSizes.RemoveRange(newCc, entry.ChunkSizes.Count - newCc);
                     if (entry.ChunkHashes.Count > newCc) entry.ChunkHashes.RemoveRange(newCc, entry.ChunkHashes.Count - newCc);
                     if (entry.ChunkRevisions.Count > newCc) entry.ChunkRevisions.RemoveRange(newCc, entry.ChunkRevisions.Count - newCc);
+                    if (entry.ChunkKeyEpochs.Count > newCc) entry.ChunkKeyEpochs.RemoveRange(newCc, entry.ChunkKeyEpochs.Count - newCc);
                     if (entry.ChunkObjectIds.Count > newCc) entry.ChunkObjectIds.RemoveRange(newCc, entry.ChunkObjectIds.Count - newCc);
                 }
 
@@ -580,6 +592,8 @@ public sealed class E2eeFileService
         {
             using var distributedCatalogLock = await AcquireCatalogLockAsync(volumeName, ct);
             var catalog = await LoadCatalogAsync(volumeName, ct);
+            if (request.ExpectedRevision is long expected && expected != catalog.Revision)
+                throw new E2eeCatalogConflictException("カタログが更新されました。");
             foreach (var rewrap in request.Rewraps)
             {
                 if (!catalog.Files.TryGetValue(rewrap.FileId, out var entry))
@@ -703,7 +717,8 @@ public sealed class E2eeFileService
         {
             using var distributedCatalogLock = await AcquireCatalogLockAsync(volumeName, ct);
             var catalog = await LoadCatalogAsync(volumeName, ct);
-            EnsureExpectedRevision(catalog, request.ExpectedRevision);
+            if (request.ExpectedRevision is long expected && expected != catalog.Revision)
+                throw new E2eeCatalogConflictException("カタログが変更されました。再読込してください。");
             if (request.ParentDirectoryId is not null
                 && !catalog.Directories.ContainsKey(request.ParentDirectoryId))
                 throw new FileServiceException("親フォルダが見つかりません。");
@@ -746,7 +761,7 @@ public sealed class E2eeFileService
         {
             using var distributedCatalogLock = await AcquireCatalogLockAsync(volumeName, ct);
             var catalog = await LoadCatalogAsync(volumeName, ct);
-            EnsureExpectedRevision(catalog, expectedRevision);
+            EnsureExpectedRevision(catalog, expectedRevision, volumeName);
             if (!catalog.Directories.ContainsKey(directoryId))
                 throw new FileServiceException("フォルダが見つかりません。");
             if (catalog.Directories.Values.Any(d => d.ParentDirectoryId == directoryId)
@@ -766,8 +781,16 @@ public sealed class E2eeFileService
     /// 暗号化名と不透明な親IDを一つのカタログ更新で変更する。
     /// サーバーは平文パスを受け取らず、期待リビジョンが古い場合は競合として拒否する。
     /// </summary>
-    public async Task MoveEntryAsync(
-        string volumeName, E2eeMoveEntryRequest request, CancellationToken ct = default)
+    public Task MoveEntryAsync(string volumeName, E2eeMoveEntryRequest request, CancellationToken ct = default)
+        => MoveCoreAsync(volumeName, request, null, ct);
+
+    internal Task ReplaceFileAsync(string volumeName, E2eeMoveEntryRequest request,
+        string targetId, E2eeWriteLeaseService leases, CancellationToken ct)
+        => leases.RunReplacementAsync(volumeName, request.EntryId, targetId,
+            () => MoveCoreAsync(volumeName, request, targetId, ct), ct);
+
+    private async Task MoveCoreAsync(string volumeName, E2eeMoveEntryRequest request,
+        string? targetId, CancellationToken ct)
     {
         var header = GetE2eeHeader(volumeName);
         if (string.IsNullOrWhiteSpace(request.EncryptedName) || request.EncryptedName.Length > 4096)
@@ -780,15 +803,30 @@ public sealed class E2eeFileService
         try
         {
             using var distributedCatalogLock = await AcquireCatalogLockAsync(volumeName, ct);
+            using var targetGate = targetId is null ? null :
+                await _fileGates.GetOrAdd((volumeName, targetId), _ => new AsyncFileGate()).EnterWriteAsync(ct);
             var catalog = await LoadCatalogAsync(volumeName, ct);
-            EnsureExpectedRevision(catalog, request.ExpectedRevision);
+            EnsureExpectedRevision(catalog, request.ExpectedRevision ?? 0, volumeName);
             if (request.ParentDirectoryId is not null
                 && !catalog.Directories.ContainsKey(request.ParentDirectoryId))
                 throw new FileServiceException("移動先フォルダが見つかりません。");
 
+            if (targetId is not null)
+            {
+                if (request.ExpectedRevision != catalog.Revision)
+                    throw new E2eeCatalogConflictException("移動先が変更されました。");
+                if (request.EntryType != "file" || targetId == request.EntryId ||
+                    !catalog.Files.TryGetValue(targetId, out var target) || target.UploadPending ||
+                    target.ParentDirectoryId != request.ParentDirectoryId)
+                    throw new FileServiceException("置換先のファイルが不正です。");
+                EnsureFileCanBeUpdated(header, target);
+                // Only mutate this unpublished snapshot until both entries validate.
+                catalog.Files.Remove(targetId);
+            }
+
             if (string.Equals(request.EntryType, "file", StringComparison.Ordinal))
             {
-                if (!catalog.Files.TryGetValue(request.EntryId, out var file))
+                if (!catalog.Files.TryGetValue(request.EntryId, out var file) || file.UploadPending)
                     throw new FileServiceException("ファイルが見つかりません。");
                 EnsureFileCanBeUpdated(header, file);
                 file.EncryptedName = request.EncryptedName;
@@ -813,6 +851,13 @@ public sealed class E2eeFileService
             }
 
             await SaveCatalogAsync(volumeName, catalog, ct);
+            if (targetId is not null)
+            {
+                // The replacement is visible. Keep the catalog and file locks
+                // until cleanup finishes so reuse of this ID cannot race it.
+                try { await _chunkStore.DeleteChunksWithRetryAsync(volumeName, targetId, CancellationToken.None); }
+                catch (Exception ex) { System.Diagnostics.Trace.TraceWarning("Replaced file cleanup failed: {0}", ex.Message); }
+            }
         }
         finally
         {
@@ -921,7 +966,7 @@ public sealed class E2eeFileService
     /// E2EE ファイルの全暗号文チャンクが検査に合格した場合だけ NeedsRepair を解除する。
     /// </summary>
     public async Task<FileIntegrityReport> RepairAsync(
-        string volumeName, string fileId, CancellationToken ct = default)
+        string volumeName, string fileId, CancellationToken ct = default, long? expectedRevision = null)
     {
         ArgumentException.ThrowIfNullOrEmpty(fileId);
         GetE2eeHeader(volumeName);
@@ -934,6 +979,8 @@ public sealed class E2eeFileService
             using (await gate.EnterWriteAsync(ct))
             {
                 var catalog = await LoadCatalogAsync(volumeName, ct);
+                if (expectedRevision is long expected && expected != catalog.Revision)
+                    throw new E2eeCatalogConflictException("カタログが更新されました。");
                 if (!catalog.Files.TryGetValue(fileId, out var entry))
                     throw new FileServiceException($"ファイル '{fileId}' が見つかりません。");
 
@@ -1029,7 +1076,14 @@ public sealed class E2eeFileService
     }
 
     /// <summary>ファイルを削除。</summary>
-    public async Task DeleteFileAsync(string volumeName, string fileId, CancellationToken ct = default)
+    public Task DeleteFileAsync(string volumeName, string fileId, CancellationToken ct = default, long? expectedRevision = null)
+        => DeleteCoreAsync(volumeName, fileId, ct, expectedRevision, pendingOnly: false);
+
+    internal Task AbortUploadAsync(string volumeName, string fileId, CancellationToken ct)
+        => DeleteCoreAsync(volumeName, fileId, ct, null, pendingOnly: true);
+
+    private async Task DeleteCoreAsync(string volumeName, string fileId, CancellationToken ct,
+        long? expectedRevision, bool pendingOnly)
     {
         GetE2eeHeader(volumeName);
         // ボリュームゲートでカタログ R-M-W を直列化 (H-9)
@@ -1042,6 +1096,11 @@ public sealed class E2eeFileService
             using (await gate.EnterWriteAsync(ct))
             {
                 var catalog = await LoadCatalogAsync(volumeName, ct);
+                if (expectedRevision is long expected && expected != catalog.Revision)
+                    throw new E2eeCatalogConflictException("カタログが変更されました。再読込してください。");
+                if (pendingOnly && (!catalog.Files.TryGetValue(fileId, out var staged)
+                    || staged.FileId != fileId || !staged.UploadPending))
+                    throw new E2eeCatalogConflictException("未確定のアップロードだけを破棄できます。");
                 if (!catalog.Files.Remove(fileId))
                     throw new FileServiceException($"ファイル '{fileId}' が見つかりません。");
                 await SaveCatalogAsync(volumeName, catalog, ct);
@@ -1109,6 +1168,10 @@ public sealed class E2eeFileService
 
     // ---- 内部ヘルパー ----
 
+    // Called after VolumeService has authorized the user and checked the E2EE header.
+    internal async Task<bool> HasLegacyFilesAsync(string volumeName, CancellationToken ct)
+        => (await LoadCatalogAsync(volumeName, ct)).Files.Values.Any(f => !f.UploadPending && f.KeyEpoch == 0);
+
     private async Task<E2eeCatalog> LoadCatalogAsync(string volumeName, CancellationToken ct)
     {
         byte[]? data = await _storage.ReadAsync($"{volumeName}/catalog-e2ee.json", ct);
@@ -1151,9 +1214,10 @@ public sealed class E2eeFileService
             throw new FileServiceException("フォルダIDが不正です。");
     }
 
-    private static void EnsureExpectedRevision(E2eeCatalog catalog, long expectedRevision)
+    private static void EnsureExpectedRevision(E2eeCatalog catalog, long expectedRevision, string volumeName)
     {
-        if (expectedRevision > 0 && expectedRevision != catalog.Revision)
+        if ((expectedRevision > 0 || volumeName.StartsWith(VolumeHeader.GroupPrefix, StringComparison.Ordinal))
+            && expectedRevision != catalog.Revision)
             throw new E2eeCatalogConflictException("E2EE カタログが別のクライアントによって更新されています。再読込してから再試行してください。");
     }
 
