@@ -358,8 +358,16 @@ public sealed class E2eeFileSystem : IDisposable, IAsyncDisposable
                 throw new E2eeIntegrityException("暗号文チャンクのハッシュ検証に失敗しました。");
             int decryptEpoch = epoch > 0 ? epoch : handle.KeyEpoch;
             byte[] plain = _keys.DecryptChunk(encrypted, fileKey, fileId, index, revision, decryptEpoch, fileSalt);
-            _chunkCache.Put(fileId, index, plain, hash);
-            return plain;
+            try
+            {
+                _chunkCache.Put(fileId, index, plain, hash);
+                return plain;
+            }
+            catch
+            {
+                CryptographicOperations.ZeroMemory(plain);
+                throw;
+            }
         }
         finally { CryptographicOperations.ZeroMemory(encrypted); }
     }
