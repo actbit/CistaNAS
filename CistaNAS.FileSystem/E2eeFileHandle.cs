@@ -57,6 +57,18 @@ public sealed class E2eeFileHandle : IAsyncDisposable, IDisposable
     public long Length => Interlocked.Read(ref _length);
     public bool CanWrite => _writable;
 
+    /// <summary>
+    /// 現在の書き込みリース。既存の書き込みハンドルからrenameする場合にだけ、
+    /// ファイルシステム層が同じリースを再利用する。
+    /// </summary>
+    internal string? WriteLeaseToken
+    {
+        get
+        {
+            lock (_leaseSync) return _leaseToken;
+        }
+    }
+
     internal void MarkTruncatedAtOpen()
     {
         if (!_writable) throw new UnauthorizedAccessException("書き込み権限がありません。");
@@ -236,11 +248,16 @@ public sealed class E2eeFileHandle : IAsyncDisposable, IDisposable
         try
         {
             ThrowIfClosed();
-            await EnsureCryptoAsync(ct);
-            if (_entry is null) await PersistNewAsync(ct);
-            else await PersistExistingAsync(ct);
+            await FlushUnderGateAsync(ct);
         }
         finally { _gate.Release(); }
+    }
+
+    private async Task FlushUnderGateAsync(CancellationToken ct)
+    {
+        await EnsureCryptoAsync(ct);
+        if (_entry is null) await PersistNewAsync(ct);
+        else await PersistExistingAsync(ct);
     }
 
     internal async Task<IE2eeFileLock> AcquireRangeLockAsync(long offset, long length, bool exclusive,
@@ -279,6 +296,14 @@ public sealed class E2eeFileHandle : IAsyncDisposable, IDisposable
                 chunkEpoch > 0 ? chunkEpoch : _keyEpoch, _fileSalt);
             try { _fs.ChunkCache.Put(_entry.FileId, 0, first, hash); }
             finally { CryptographicOperations.ZeroMemory(first); }
+        }
+        catch
+        {
+            // A retry must authenticate chunk zero again before using the derived key.
+            if (_fileKey is not null) CryptographicOperations.ZeroMemory(_fileKey);
+            if (_fileSalt is not null) CryptographicOperations.ZeroMemory(_fileSalt);
+            _fileKey = _fileSalt = null;
+            throw;
         }
         finally { CryptographicOperations.ZeroMemory(encrypted); }
     }
@@ -353,9 +378,10 @@ public sealed class E2eeFileHandle : IAsyncDisposable, IDisposable
             // then condition publication on the exact catalog snapshot.
             long revision = await _fs.CheckNewPathAsync(_path, _parentDirectoryId, ct);
             _commitUnconfirmed = true;
+            long? generation;
             try
             {
-                await _fs.Api.FinalizeNewFileAsync(_fs.VolumeNameValue, fileId, encryptedLength, lease!, chunkCount, revision);
+                generation = await _fs.Api.FinalizeNewFileAsync(_fs.VolumeNameValue, fileId, encryptedLength, lease!, chunkCount, revision);
             }
             catch (HttpRequestException ex) when (ex.StatusCode == System.Net.HttpStatusCode.Conflict)
             {
@@ -371,7 +397,7 @@ public sealed class E2eeFileHandle : IAsyncDisposable, IDisposable
                 EncryptedLength = encryptedLength,
                 ChunkCount = chunkCount,
                 ContentGeneration = _fs.Api.IsGroupTransportVolume(_fs.VolumeNameValue)
-                    ? checked(revision + 1) : 1,
+                    ? checked(revision + 1) : generation ?? 0,
                 KeyEpoch = _keyEpoch,
                 WrappedFileKey = wrapped,
                 CreatedAt = DateTimeOffset.UtcNow,
@@ -449,11 +475,10 @@ public sealed class E2eeFileHandle : IAsyncDisposable, IDisposable
             expectedRevision = snapshot.Revision;
             committedGeneration = checked(snapshot.Revision + 1);
         }
-        await _fs.Api.FinalizeFileAsync(_fs.VolumeNameValue, fileId, encryptedLength, lease, chunkCount, expectedRevision);
+        long? generation = await _fs.Api.FinalizeFileAsync(_fs.VolumeNameValue, fileId, encryptedLength, lease, chunkCount, expectedRevision);
         _entry.EncryptedLength = encryptedLength;
         _entry.ChunkCount = chunkCount;
-        _entry.ContentGeneration = committedGeneration
-            ?? checked(Math.Max(1, (remote?.ContentGeneration ?? 0) + 1));
+        _entry.ContentGeneration = committedGeneration ?? generation ?? _entry.ContentGeneration;
         _entry.ModifiedAt = DateTimeOffset.UtcNow;
         _initialLength = _length;
         _initialChunkCount = _retainedChunkCount = chunkCount;
@@ -507,14 +532,20 @@ public sealed class E2eeFileHandle : IAsyncDisposable, IDisposable
 
     internal async ValueTask CloseAsync(bool flush)
     {
-        if (_closed) return;
         Exception? failure = null;
-        if (flush && _writable)
+        await _gate.WaitAsync();
+        try
         {
-            try { await FlushAsync(); }
-            catch (Exception ex) { failure = ex; }
+            if (_closed) return;
+            if (flush && _writable)
+            {
+                try { await FlushUnderGateAsync(default); }
+                catch (Exception ex) { failure = ex; }
+            }
+            _closed = true;
         }
-        _closed = true;
+        // Queued operations must wake up and observe _closed before touching buffers.
+        finally { _gate.Release(); }
         _leaseTimer?.Dispose();
         string? token;
         string? fileId;
@@ -535,7 +566,6 @@ public sealed class E2eeFileHandle : IAsyncDisposable, IDisposable
         _fileKey = null;
         _fileSalt = null;
         _fs.Unregister(this);
-        _gate.Dispose();
         if (failure is not null) System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(failure).Throw();
     }
 
