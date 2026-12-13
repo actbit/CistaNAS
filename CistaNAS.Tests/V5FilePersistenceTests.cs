@@ -272,7 +272,14 @@ public sealed class V5FilePersistenceTests
         using var fs = new E2eeFileSystem(api, vol.Name, 4096, new E2eeKeyRing(masterKey.ToArray()));
         await using var handle = await fs.OpenFileAsync("same-handle.bin", E2eeFileAccess.ReadWrite);
         await handle.WriteAsync(new byte[] { 7 }, 0);
+        E2eeFileHandle? concurrent = null;
+        adapter.BeforeNextTransfer = async () =>
+            concurrent = await fs.OpenFileAsync("same-handle.bin", E2eeFileAccess.Read);
+        long oldGeneration = handle.ContentGeneration;
         await handle.FlushAsync();
+        await using var pinned = Assert.IsType<E2eeFileHandle>(concurrent);
+        Assert.Equal(oldGeneration, pinned.ContentGeneration);
+        await Assert.ThrowsAsync<V5ReadIntegrityChangedException>(() => pinned.ReadAsync(new byte[1], 0).AsTask());
         byte[] result = new byte[1];
         await handle.ReadAsync(result, 0);
         Assert.Equal(7, result[0]);
@@ -307,6 +314,7 @@ public sealed class V5FilePersistenceTests
         {
             writeState.Write(new byte[] { 9 }, 0, 1, 0);
             fs.UploadWriteState(writeState);
+            Assert.Equal(Assert.Single(await api.ListFilesAsync(vol.Name)).ContentGeneration, writeState.ExistingContentGeneration);
         }
         finally { writeState.Dispose(); }
 
@@ -318,6 +326,8 @@ public sealed class V5FilePersistenceTests
         {
             newState.Write(new byte[] { 4, 5, 6 }, 0, 3, 0);
             fs.UploadWriteState(newState);
+            var created = (await api.ListFilesAsync(vol.Name)).Single(f => f.FileId == newState.ExistingFileId);
+            Assert.Equal(created.ContentGeneration, newState.ExistingContentGeneration);
         }
         finally { newState.Dispose(); }
         Assert.Equal(2, (await api.ListFilesAsync(vol.Name)).Count);

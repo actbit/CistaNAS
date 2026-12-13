@@ -37,7 +37,7 @@ public sealed class E2eeFileHandle : IAsyncDisposable, IDisposable
         _path = path;
         _name = name;
         _parentDirectoryId = parentDirectoryId;
-        _entry = entry;
+        _entry = entry?.CopyForHandle();
         _writable = writable;
         _length = entry is null ? 0 : E2eeCrypto.ComputePlainSize(entry.EncryptedLength, entry.ChunkCount);
         _initialLength = _length;
@@ -73,7 +73,7 @@ public sealed class E2eeFileHandle : IAsyncDisposable, IDisposable
         var current = await _fs.GetCatalogAsync(force: true, ct);
         if (!current.Entries.TryGetValue(_path, out var file) || file.IsDirectory || file.Id != _entry.FileId)
             throw new IOException("書き込み開始前にファイルが変更されました。");
-        _entry = current.FilesById[file.Id];
+        _entry = current.FilesById[file.Id].CopyForHandle();
         _length = _initialLength = file.Length;
         _initialChunkCount = _retainedChunkCount = _entry.ChunkCount;
         _keyEpoch = _entry.KeyEpoch;
@@ -406,7 +406,9 @@ public sealed class E2eeFileHandle : IAsyncDisposable, IDisposable
         var remote = await _fs.FindRemoteFileAsync(fileId, ct);
         if (remote is not null)
         {
-            _entry = remote;
+            if (_fs.Api.IsGroupTransportVolume(_fs.VolumeNameValue) && remote.ContentGeneration != _entry.ContentGeneration)
+                throw new IOException("書き込み対象の確定内容が変更されました。");
+            _entry = remote.CopyForHandle();
             if (remote.KeyEpoch >= 1) _keyEpoch = remote.KeyEpoch;
         }
         int chunkCount = E2eeCrypto.ComputeChunkCount(_length, _fs.ChunkSizeValue);
@@ -436,6 +438,7 @@ public sealed class E2eeFileHandle : IAsyncDisposable, IDisposable
             // Our own staged writes advance the catalog. Revalidate the original identity before commit.
             var snapshot = await _fs.GetCatalogAsync(force: true, ct);
             if (remote is null || !snapshot.FilesById.TryGetValue(fileId, out var checkedFile)
+                || checkedFile.ContentGeneration != remote.ContentGeneration
                 || checkedFile.EncryptedName != remote.EncryptedName
                 || checkedFile.ParentDirectoryId != remote.ParentDirectoryId
                 || checkedFile.KeyEpoch != remote.KeyEpoch

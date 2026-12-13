@@ -354,7 +354,12 @@ public sealed class CistaNasApiClient
         using var res = await _http.SendAsync(request);
         if (res.StatusCode == System.Net.HttpStatusCode.NotFound)
             return (null, 0);
-        res.EnsureSuccessStatusCode();
+        if (IsV6GroupVolume(volumeName))
+            await V6TransferProtocol.CheckResponseAsync(res, default);
+        else if (IsV5TransportVolume(volumeName))
+            await V5TransferProtocol.CheckResponseAsync(res, default);
+        else
+            res.EnsureSuccessStatusCode();
         var json = await res.Content.ReadFromJsonAsync<JsonElement>();
         string? hash = json.TryGetProperty("hash", out var h) ? h.GetString() : null;
         int revision = json.TryGetProperty("revision", out var r) ? r.GetInt32() : 0;
@@ -556,6 +561,9 @@ public sealed class CistaNasApiClient
 
 public class E2eeFileEntry
 {
+    // Handles update scalar metadata only. Hash lists and key wraps remain read-only.
+    internal E2eeFileEntry CopyForHandle() => (E2eeFileEntry)MemberwiseClone();
+
     public required string FileId { get; set; }
     public required string EncryptedName { get; set; }
     public string? ParentDirectoryId { get; set; }
