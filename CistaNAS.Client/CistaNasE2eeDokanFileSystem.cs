@@ -26,9 +26,12 @@ public sealed class CistaNasE2eeDokanFileSystem : IDokanOperations, IDisposable
         info.Context = null;
         try
         {
+            string? objectId = context.Handle?.FileId ?? context.DirectoryId;
+            long? deleteRevision = context.DeleteRevision;
             context.Handle?.Dispose();
-            if (info.DeletePending && (context.Handle?.FileId ?? context.DirectoryId) is string id)
-                _core.DeleteIfUnchangedAsync(ToCorePath(fileName), id, confirmedRevision: context.DeleteRevision).GetAwaiter().GetResult();
+            context.Handle = null;
+            if (info.DeletePending && objectId is string id)
+                _core.DeleteIfUnchangedAsync(ToCorePath(fileName), id, confirmedRevision: deleteRevision).GetAwaiter().GetResult();
         }
         catch (Exception ex)
         {
@@ -39,7 +42,6 @@ public sealed class CistaNasE2eeDokanFileSystem : IDokanOperations, IDisposable
         finally
         {
             context.DisposeLocks();
-            context.Handle = null;
         }
     }
 
