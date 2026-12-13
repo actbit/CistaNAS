@@ -69,7 +69,7 @@ public sealed class MountService
         // v1 パス（従来方式）
         var wkV1 = await api.GetWrappedKeyAsync(volumeName, username);
         byte[] masterKeyV1;
-        if (string.Equals(wkV1.WrapType, MlKemIdentityKey.Algorithm, StringComparison.OrdinalIgnoreCase))
+        if (CistaNAS.Shared.Crypto.V7IdentityKey.IsKem(wkV1.WrapType))
         {
             byte[] privateSeed = await DeriveMlKemPrivateSeedAsync(api, username, e2eePassword);
             try
@@ -124,7 +124,7 @@ public sealed class MountService
     {
         var setup = await EcdhIdentityUnlock.GetSetupAsync(api)
             ?? throw new InvalidOperationException("このアカウントでは共有機能が無効です。");
-        bool isMlKem = string.Equals(setup.Algorithm, MlKemIdentityKey.Algorithm, StringComparison.OrdinalIgnoreCase);
+        bool isMlKem = CistaNAS.Shared.Crypto.V7IdentityKey.IsKem(setup.Algorithm);
         byte[] privateKey = isMlKem
             ? Array.Empty<byte>()
             : EcdhIdentityUnlock.DeriveVerified(username, e2eePassword, setup).PrivateKeySec1;
@@ -138,7 +138,7 @@ public sealed class MountService
             {
                 try
                 {
-                    if (string.Equals(wrap.WrapType, MlKemIdentityKey.Algorithm, StringComparison.OrdinalIgnoreCase))
+                    if (CistaNAS.Shared.Crypto.V7IdentityKey.IsKem(wrap.WrapType))
                     {
                         if (wrap.KemCiphertext is null) continue;
                         groupKeys[wrap.Epoch] = E2eeV2.MlKemUnwrapGroupKey(wrap.Nonce, wrap.Ciphertext, wrap.Tag,

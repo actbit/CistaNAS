@@ -1,71 +1,71 @@
 using System.Security.Cryptography;
-using CistaNAS.Shared.Crypto.V6;
-using CistaNAS.Web.Crypto.V6;
+using CistaNAS.Shared.Crypto.V7;
+using CistaNAS.Web.Crypto.V7;
 using CistaNAS.Web.Models;
 using CistaNAS.Web.Services;
 
 namespace CistaNAS.Web.Api;
 
 /// <summary>
-/// v6 グループE2EEの通信ラッパーAPI。
+/// v7 グループE2EEの通信ラッパーAPI。
 /// Camellia envelope はHTTP本文だけに存在し、S3へは内側E2EE本文を渡す。
 /// </summary>
-public static class V6Endpoints
+public static class V7Endpoints
 {
-    public static IEndpointRouteBuilder MapV6Api(this IEndpointRouteBuilder api)
+    public static IEndpointRouteBuilder MapV7Api(this IEndpointRouteBuilder api)
     {
-        var transfer = api.MapGroup("/v6")
+        var transfer = api.MapGroup("/v7")
             .RequireAuthorization()
-            .RequireRateLimiting("v6-transfer");
-        var v6 = api.MapGroup("/v6")
+            .RequireRateLimiting("v7-transfer");
+        var v7 = api.MapGroup("/v7")
             .RequireAuthorization()
             .RequireRateLimiting("api");
 
-        v6.MapGet("/group-volumes", async (
-            V6TransportService service, HttpContext ctx) =>
+        v7.MapGet("/group-volumes", async (
+            V7TransportService service, HttpContext ctx) =>
             await Run(ctx, () => service.ListVolumesAsync(
                 CurrentUsername(ctx), ctx.RequestAborted)));
 
-        // グループE2EEボリュームの管理面も v6 に集約する。
-        v6.MapPost("/groups/{groupName}/volume", async (
+        // グループE2EEボリュームの管理面も v7 に集約する。
+        v7.MapPost("/groups/{groupName}/volume", async (
             string groupName, CreateGroupE2eeVolumeRequest request,
-            V6TransportService service, HttpContext ctx) =>
+            V7TransportService service, HttpContext ctx) =>
             await Run(ctx, () => service.CreateGroupVolumeAsync(
                 groupName, CurrentUsername(ctx), request, ctx.RequestAborted)));
 
-        v6.MapGet("/groups/{groupName}/volume", async (
-            string groupName, V6TransportService service, HttpContext ctx) =>
+        v7.MapGet("/groups/{groupName}/volume", async (
+            string groupName, V7TransportService service, HttpContext ctx) =>
             await Run(ctx, () => service.GetVolumeAsync(
                 groupName, CurrentUsername(ctx), ctx.RequestAborted)));
 
-        v6.MapDelete("/groups/{groupName}/volume", async (
-            string groupName, V6TransportService service, HttpContext ctx) =>
+        v7.MapDelete("/groups/{groupName}/volume", async (
+            string groupName, V7TransportService service, HttpContext ctx) =>
             await Run(ctx, () => service.DeleteVolumeAsync(
                 groupName, CurrentUsername(ctx), ctx.RequestAborted)));
 
-        v6.MapPost("/groups/{groupName}/volume/lock", async (
-            string groupName, V6TransportService service, HttpContext ctx) =>
+        v7.MapPost("/groups/{groupName}/volume/lock", async (
+            string groupName, V7TransportService service, HttpContext ctx) =>
             await Run(ctx, () => service.LockVolumeAsync(
                 groupName, CurrentUsername(ctx), ctx.RequestAborted)));
 
         transfer.MapPost("/groups/{groupName}/transport-key", async (
-            string groupName, V6TransportKeyRequest request,
-            V6TransportService service, HttpContext ctx) =>
+            string groupName, V7TransportKeyRequest request,
+            V7TransportService service, HttpContext ctx) =>
             await Run(ctx, () => service.GetTransportKeyAsync(
                 groupName, CurrentUsername(ctx), request, ctx.RequestAborted)));
 
-        v6.MapGet("/groups/{groupName}/e2ee-key", async (
-            string groupName, V6TransportService service, HttpContext ctx) =>
+        v7.MapGet("/groups/{groupName}/e2ee-key", async (
+            string groupName, V7TransportService service, HttpContext ctx) =>
             await Run(ctx, () => service.GetE2eeWrappedKeyAsync(
                 groupName, CurrentUsername(ctx), ctx.RequestAborted)));
 
         transfer.MapGet("/groups/{groupName}/group-key-info", async (
-            string groupName, V6TransportService service, HttpContext ctx) =>
+            string groupName, V7TransportService service, HttpContext ctx) =>
             await Run(ctx, () => service.GetGroupKeyInfoAsync(
                 groupName, CurrentUsername(ctx), ctx.RequestAborted)));
 
-        v6.MapGet("/groups/{groupName}/group-members", async (
-            string groupName, V6TransportService service, HttpContext ctx) =>
+        v7.MapGet("/groups/{groupName}/group-members", async (
+            string groupName, V7TransportService service, HttpContext ctx) =>
             await Run(ctx, async () =>
             {
                 var members = await service.GetGroupMembersWithPublicKeysAsync(
@@ -81,32 +81,32 @@ public static class V6Endpoints
                 });
             }));
 
-        v6.MapGet("/groups/{groupName}/member-public-keys", async (
-            string groupName, V6TransportService service, HttpContext ctx) =>
+        v7.MapGet("/groups/{groupName}/member-public-keys", async (
+            string groupName, V7TransportService service, HttpContext ctx) =>
             await Run(ctx, () => service.GetMemberPublicKeysAsync(
                 groupName, CurrentUsername(ctx), ctx.RequestAborted)));
 
-        v6.MapPost("/groups/{groupName}/add-wrapped-key", async (
+        v7.MapPost("/groups/{groupName}/add-wrapped-key", async (
             string groupName, E2eeAddWrappedKeyRequest request,
-            V6TransportService service, HttpContext ctx) =>
+            V7TransportService service, HttpContext ctx) =>
             await Run(ctx, async () =>
             {
                 await service.AddWrappedKeyAsync(
                     groupName, CurrentUsername(ctx), request, ctx.RequestAborted);
             }));
 
-        v6.MapPost("/groups/{groupName}/add-wrapped-keys-batch", async (
+        v7.MapPost("/groups/{groupName}/add-wrapped-keys-batch", async (
             string groupName, AddE2eeWrappedKeysBatchRequest request,
-            V6TransportService service, HttpContext ctx) =>
+            V7TransportService service, HttpContext ctx) =>
             await Run(ctx, async () => new
             {
                 skippedUsers = await service.AddWrappedKeysBatchAsync(
                     groupName, CurrentUsername(ctx), request, ctx.RequestAborted),
             }));
 
-        v6.MapPut("/groups/{groupName}/quota/{username}", async (
+        v7.MapPut("/groups/{groupName}/quota/{username}", async (
             string groupName, string username, E2eeSetQuotaRequest request,
-            V6TransportService service, HttpContext ctx) =>
+            V7TransportService service, HttpContext ctx) =>
             await Run(ctx, async () =>
             {
                 await service.SetQuotaAsync(
@@ -114,14 +114,14 @@ public static class V6Endpoints
                 return new { maxBytes = request.MaxBytes };
             }));
 
-        v6.MapPost("/groups/{groupName}/revoke", async (
-            string groupName, RevokeAccessRequest request, V6TransportService service, HttpContext ctx) =>
+        v7.MapPost("/groups/{groupName}/revoke", async (
+            string groupName, RevokeAccessRequest request, V7TransportService service, HttpContext ctx) =>
             await Run(ctx, () => service.RevokeAccessAsync(
                 groupName, CurrentUsername(ctx), request.TargetUsername, ctx.RequestAborted)));
 
-        v6.MapPost("/groups/{groupName}/rotate-group-key", async (
+        v7.MapPost("/groups/{groupName}/rotate-group-key", async (
             string groupName, E2eeRotateGroupKeyRequest request,
-            V6TransportService service, HttpContext ctx) =>
+            V7TransportService service, HttpContext ctx) =>
             await Run(ctx, async () => new
             {
                 keyEpoch = request.NewEpoch,
@@ -129,9 +129,9 @@ public static class V6Endpoints
                     groupName, CurrentUsername(ctx), request, ctx.RequestAborted),
             }));
 
-        v6.MapPost("/groups/{groupName}/rewrap-file-keys", async (
+        v7.MapPost("/groups/{groupName}/rewrap-file-keys", async (
             string groupName, E2eeRewrapFileKeysRequest request,
-            V6TransportService service, HttpContext ctx) =>
+            V7TransportService service, HttpContext ctx) =>
             await Run(ctx, async () =>
             {
                 await service.RewrapFileKeysAsync(
@@ -139,92 +139,92 @@ public static class V6Endpoints
                 return new { rewrapped = request.Rewraps.Count };
             }));
 
-        v6.MapGet("/groups/{groupName}/integrity", async (
-            string groupName, V6TransportService service, HttpContext ctx) =>
+        v7.MapGet("/groups/{groupName}/integrity", async (
+            string groupName, V7TransportService service, HttpContext ctx) =>
             await Run(ctx, () => service.VerifyIntegrityAsync(
                 groupName, CurrentUsername(ctx), ctx.RequestAborted)));
 
-        v6.MapPost("/groups/{groupName}/repair/{fileId}", async (
-            string groupName, string fileId, long? expectedRevision, V6TransportService service, HttpContext ctx) =>
+        v7.MapPost("/groups/{groupName}/repair/{fileId}", async (
+            string groupName, string fileId, long? expectedRevision, V7TransportService service, HttpContext ctx) =>
             await Run(ctx, () => service.RepairAsync(
                 groupName, CurrentUsername(ctx), fileId, expectedRevision, ctx.RequestAborted)));
 
-        v6.MapPost("/groups/{groupName}/gc", async (
-            string groupName, bool? dryRun, V6TransportService service, HttpContext ctx) =>
+        v7.MapPost("/groups/{groupName}/gc", async (
+            string groupName, bool? dryRun, V7TransportService service, HttpContext ctx) =>
             await Run(ctx, () => service.CollectGarbageAsync(
                 groupName, CurrentUsername(ctx), dryRun ?? true, ctx.RequestAborted)));
 
-        v6.MapGet("/groups/{groupName}/stats", async (
-            string groupName, V6TransportService service, HttpContext ctx) =>
+        v7.MapGet("/groups/{groupName}/stats", async (
+            string groupName, V7TransportService service, HttpContext ctx) =>
             await Run(ctx, () => service.GetStatsAsync(
                 groupName, CurrentUsername(ctx), ctx.RequestAborted)));
 
-        v6.MapPost("/groups/{groupName}/mount", async (
-            string groupName, V6TransportService service, HttpContext ctx) =>
+        v7.MapPost("/groups/{groupName}/mount", async (
+            string groupName, V7TransportService service, HttpContext ctx) =>
             await Run(ctx, () => service.MountAsync(
                 groupName, CurrentUsername(ctx), ctx.RequestAborted)));
 
-        v6.MapPost("/groups/{groupName}/files", async (
+        v7.MapPost("/groups/{groupName}/files", async (
             string groupName, E2eeCreateFileRequest request,
-            V6TransportService service, HttpContext ctx) =>
+            V7TransportService service, HttpContext ctx) =>
             await Run(ctx, () => service.CreateFileAsync(
                 groupName, CurrentUsername(ctx), request, ctx.RequestAborted)));
 
-        v6.MapGet("/groups/{groupName}/files", async (
-            string groupName, V6TransportService service, HttpContext ctx) =>
+        v7.MapGet("/groups/{groupName}/files", async (
+            string groupName, V7TransportService service, HttpContext ctx) =>
             await Run(ctx, () => service.ListFilesAsync(
                 groupName, CurrentUsername(ctx), ctx.RequestAborted)));
 
-        v6.MapGet("/groups/{groupName}/entries", async (
-            string groupName, V6TransportService service, HttpContext ctx) =>
+        v7.MapGet("/groups/{groupName}/entries", async (
+            string groupName, V7TransportService service, HttpContext ctx) =>
             await Run(ctx, () => service.ListEntriesAsync(
                 groupName, CurrentUsername(ctx), ctx.RequestAborted)));
 
-        v6.MapPost("/groups/{groupName}/directories", async (
+        v7.MapPost("/groups/{groupName}/directories", async (
             string groupName, E2eeCreateDirectoryRequest request,
-            V6TransportService service, HttpContext ctx) =>
+            V7TransportService service, HttpContext ctx) =>
             await Run(ctx, () => service.CreateDirectoryAsync(
                 groupName, CurrentUsername(ctx), request, ctx.RequestAborted)));
 
-        v6.MapDelete("/groups/{groupName}/directories/{directoryId}", async (
+        v7.MapDelete("/groups/{groupName}/directories/{directoryId}", async (
             string groupName, string directoryId, long? expectedRevision,
-            V6TransportService service, HttpContext ctx) =>
+            V7TransportService service, HttpContext ctx) =>
             await Run(ctx, () => service.DeleteDirectoryAsync(
                 groupName, CurrentUsername(ctx), directoryId, expectedRevision,
                 ctx.RequestAborted)));
 
-        v6.MapPost("/groups/{groupName}/replace/{targetId}", async (
+        v7.MapPost("/groups/{groupName}/replace/{targetId}", async (
             string groupName, string targetId, E2eeMoveEntryRequest request,
-            V6TransportService service, HttpContext ctx) =>
+            V7TransportService service, HttpContext ctx) =>
             await Run(ctx, () => service.ReplaceFileAsync(groupName, CurrentUsername(ctx),
                 targetId, request, ctx.RequestAborted)));
 
-        v6.MapPost("/groups/{groupName}/move", async (
+        v7.MapPost("/groups/{groupName}/move", async (
             string groupName, E2eeMoveEntryRequest request,
-            V6TransportService service, HttpContext ctx) =>
+            V7TransportService service, HttpContext ctx) =>
             await Run(ctx, () => service.MoveEntryAsync(
                 groupName, CurrentUsername(ctx), request, ctx.RequestAborted)));
 
-        v6.MapPost("/groups/{groupName}/files/{fileId}/write-lease", async (
-            string groupName, string fileId, V6TransportService service, HttpContext ctx) =>
+        v7.MapPost("/groups/{groupName}/files/{fileId}/write-lease", async (
+            string groupName, string fileId, V7TransportService service, HttpContext ctx) =>
             await Run(ctx, () => service.AcquireWriteLeaseAsync(
                 groupName, CurrentUsername(ctx), fileId, ctx.RequestAborted)));
 
-        v6.MapPost("/groups/{groupName}/files/{fileId}/write-lease/renew", async (
-            string groupName, string fileId, V6TransportService service, HttpContext ctx) =>
+        v7.MapPost("/groups/{groupName}/files/{fileId}/write-lease/renew", async (
+            string groupName, string fileId, V7TransportService service, HttpContext ctx) =>
             await Run(ctx, () => service.RenewWriteLeaseAsync(
                 groupName, CurrentUsername(ctx), fileId,
                 ctx.Request.Headers[E2eeWriteLeaseService.HeaderName], ctx.RequestAborted)));
 
-        v6.MapDelete("/groups/{groupName}/files/{fileId}/write-lease", async (
-            string groupName, string fileId, V6TransportService service, HttpContext ctx) =>
+        v7.MapDelete("/groups/{groupName}/files/{fileId}/write-lease", async (
+            string groupName, string fileId, V7TransportService service, HttpContext ctx) =>
             await Run(ctx, () => service.ReleaseWriteLeaseAsync(
                 groupName, CurrentUsername(ctx), fileId,
                 ctx.Request.Headers[E2eeWriteLeaseService.HeaderName], ctx.RequestAborted)));
 
         transfer.MapGet("/groups/{groupName}/files/{fileId}/chunk-hash/{chunkIndex}", async (
             string groupName, string fileId, int chunkIndex,
-            V6TransportService service, HttpContext ctx) =>
+            V7TransportService service, HttpContext ctx) =>
             await Run(ctx, async () =>
             {
                 var result = await service.GetChunkHashAsync(
@@ -233,13 +233,13 @@ public static class V6Endpoints
                 return new { hash = result.Hash, revision = result.Revision };
             }));
 
-        v6.MapDelete("/groups/{groupName}/files/{fileId}/pending", async (
-            string groupName, string fileId, V6TransportService service, HttpContext ctx) =>
+        v7.MapDelete("/groups/{groupName}/files/{fileId}/pending", async (
+            string groupName, string fileId, V7TransportService service, HttpContext ctx) =>
             await Run(ctx, () => service.AbortUploadAsync(groupName, CurrentUsername(ctx), fileId,
                 ctx.Request.Headers[E2eeWriteLeaseService.HeaderName], ctx.RequestAborted)));
 
-        v6.MapDelete("/groups/{groupName}/files/{fileId}", async (
-            string groupName, string fileId, long? expectedRevision, V6TransportService service, HttpContext ctx) =>
+        v7.MapDelete("/groups/{groupName}/files/{fileId}", async (
+            string groupName, string fileId, long? expectedRevision, V7TransportService service, HttpContext ctx) =>
             await Run(ctx, async () =>
             {
                 await service.DeleteFileAsync(
@@ -247,9 +247,9 @@ public static class V6Endpoints
                     ctx.Request.Headers[E2eeWriteLeaseService.HeaderName], ctx.RequestAborted, expectedRevision);
             }));
 
-        v6.MapPatch("/groups/{groupName}/files/{fileId}/finalize", async (
+        v7.MapPatch("/groups/{groupName}/files/{fileId}/finalize", async (
             string groupName, string fileId, E2eeFinalizeFileRequest request,
-            V6TransportService service, HttpContext ctx) =>
+            V7TransportService service, HttpContext ctx) =>
             await Run(ctx, async () =>
             {
                 await service.FinalizeFileAsync(
@@ -259,12 +259,12 @@ public static class V6Endpoints
 
         transfer.MapPut("/groups/{groupName}/files/{fileId}/chunks/{chunkIndex}", async (
             string groupName, string fileId, int chunkIndex,
-            V6TransportService service, HttpContext ctx) =>
+            V7TransportService service, HttpContext ctx) =>
         {
-            var admission = ctx.RequestServices.GetRequiredService<V6TransferAdmission>();
+            var admission = ctx.RequestServices.GetRequiredService<V7TransferAdmission>();
             long bodyLength = ctx.Request.ContentLength ?? 0;
             using var slot = await admission.EnterAsync(CurrentUsername(ctx),
-                V6TransferAdmission.EstimateUploadMemory(bodyLength), ctx.RequestAborted);
+                V7TransferAdmission.EstimateUploadMemory(bodyLength), ctx.RequestAborted);
             if (slot is null) return Results.StatusCode(StatusCodes.Status429TooManyRequests);
             using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ctx.RequestAborted);
             timeout.CancelAfter(admission.Timeout);
@@ -281,13 +281,13 @@ public static class V6Endpoints
                     ctx.Request.Headers[E2eeWriteLeaseService.HeaderName], timeout.Token, ReadEpoch(ctx));
                 return Results.NoContent();
             }
-            catch (V6EpochChangedException) { return Results.Conflict(new { code = V6TransferProtocol.EpochChanged }); }
-            catch (V6CryptoSuiteDisabledException ex) { return Results.Json(new { error = ex.Message }, statusCode: 503); }
+            catch (V7EpochChangedException) { return Results.Conflict(new { code = V7TransferProtocol.EpochChanged }); }
+            catch (V7CryptoSuiteDisabledException ex) { return Results.Json(new { error = ex.Message }, statusCode: 503); }
             catch (E2eeWriteLeaseException ex) { return Results.Json(new { error = ex.Message }, statusCode: ex.StatusCode); }
             catch (UnauthorizedAccessException ex) { return Results.Json(new { error = ex.Message }, statusCode: 403); }
             catch (Exception ex) when (ex is ArgumentException or InvalidDataException
                 or InvalidOperationException or CryptographicException or FileServiceException or VolumeException)
-            { return Results.BadRequest(new { error = ex is CryptographicException ? "v6 暗号検証に失敗しました。" : ex.Message }); }
+            { return Results.BadRequest(new { error = ex is CryptographicException ? "v7 暗号検証に失敗しました。" : ex.Message }); }
             catch (OperationCanceledException) when (timeout.IsCancellationRequested && !ctx.RequestAborted.IsCancellationRequested)
             {
                 if (ctx.Response.HasStarted) { ctx.Abort(); return Results.Empty; }
@@ -298,11 +298,11 @@ public static class V6Endpoints
 
         transfer.MapGet("/groups/{groupName}/files/{fileId}/chunks/{chunkIndex}", async (
             string groupName, string fileId, int chunkIndex,
-            V6TransportService service, HttpContext ctx) =>
+            V7TransportService service, HttpContext ctx) =>
         {
-            var admission = ctx.RequestServices.GetRequiredService<V6TransferAdmission>();
+            var admission = ctx.RequestServices.GetRequiredService<V7TransferAdmission>();
             using var slot = await admission.EnterAsync(CurrentUsername(ctx),
-                V6TransferAdmission.MaxTransferMemoryBytes, ctx.RequestAborted);
+                V7TransferAdmission.MaxTransferMemoryBytes, ctx.RequestAborted);
             if (slot is null) return Results.StatusCode(StatusCodes.Status429TooManyRequests);
             using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ctx.RequestAborted);
             timeout.CancelAfter(admission.Timeout);
@@ -311,9 +311,9 @@ public static class V6Endpoints
                 var result = await service.DownloadChunkAsync(
                     groupName, CurrentUsername(ctx), fileId, chunkIndex, timeout.Token, ReadEpoch(ctx),
                     ReadContentGeneration(ctx));
-                ctx.Response.Headers["X-CistaNAS-V6-Group-Key-Epoch"] =
+                ctx.Response.Headers["X-CistaNAS-V7-Group-Key-Epoch"] =
                     result.Context.GroupKeyEpoch.ToString(System.Globalization.CultureInfo.InvariantCulture);
-                ctx.Response.Headers["X-CistaNAS-V6-Revision"] =
+                ctx.Response.Headers["X-CistaNAS-V7-Revision"] =
                     result.Context.Revision.ToString(System.Globalization.CultureInfo.InvariantCulture);
                 ctx.Response.ContentType = "application/octet-stream";
                 ctx.Response.ContentLength = result.Envelope.Length;
@@ -321,15 +321,15 @@ public static class V6Endpoints
                 await ctx.Response.Body.WriteAsync(result.Envelope, timeout.Token);
                 return Results.Empty;
             }
-            catch (V6EpochChangedException) { return Results.Conflict(new { code = V6TransferProtocol.EpochChanged }); }
+            catch (V7EpochChangedException) { return Results.Conflict(new { code = V7TransferProtocol.EpochChanged }); }
             catch (E2eeReadIntegrityException ex)
-            { return Results.Conflict(new { code = V6TransferProtocol.ReadIntegrityChanged, error = ex.Message }); }
-            catch (V6CryptoSuiteDisabledException ex) { return Results.Json(new { error = ex.Message }, statusCode: 503); }
+            { return Results.Conflict(new { code = V7TransferProtocol.ReadIntegrityChanged, error = ex.Message }); }
+            catch (V7CryptoSuiteDisabledException ex) { return Results.Json(new { error = ex.Message }, statusCode: 503); }
             catch (UnauthorizedAccessException ex) { return Results.Json(new { error = ex.Message }, statusCode: 403); }
             catch (FileNotFoundException ex) { return Results.NotFound(new { error = ex.Message }); }
             catch (Exception ex) when (ex is ArgumentException or InvalidDataException
                 or InvalidOperationException or CryptographicException or FileServiceException or VolumeException)
-            { return Results.BadRequest(new { error = ex is CryptographicException ? "v6 暗号検証に失敗しました。" : ex.Message }); }
+            { return Results.BadRequest(new { error = ex is CryptographicException ? "v7 暗号検証に失敗しました。" : ex.Message }); }
             catch (OperationCanceledException) when (timeout.IsCancellationRequested && !ctx.RequestAborted.IsCancellationRequested)
             {
                 if (ctx.Response.HasStarted) { ctx.Abort(); return Results.Empty; }
@@ -338,19 +338,19 @@ public static class V6Endpoints
             }
         });
 
-        return v6;
+        return v7;
     }
 
     private static int? ReadEpoch(HttpContext context)
     {
-        if (!context.Request.Headers.TryGetValue(V6TransferProtocol.EpochHeader, out var header)) return null;
+        if (!context.Request.Headers.TryGetValue(V7TransferProtocol.EpochHeader, out var header)) return null;
         if (int.TryParse(header, out int epoch) && epoch > 0) return epoch;
         throw new ArgumentException("通信鍵の世代が不正です。");
     }
 
     private static long? ReadContentGeneration(HttpContext context)
     {
-        if (!context.Request.Headers.TryGetValue(V6TransferProtocol.ContentGenerationHeader, out var header))
+        if (!context.Request.Headers.TryGetValue(V7TransferProtocol.ContentGenerationHeader, out var header))
             return null;
         if (long.TryParse(header, System.Globalization.NumberStyles.None,
             System.Globalization.CultureInfo.InvariantCulture, out long generation) && generation >= 0)
@@ -368,16 +368,16 @@ public static class V6Endpoints
             ctx.Response.Headers.CacheControl = "no-store";
             return Results.Ok(await action());
         }
-        catch (V6CryptoSuiteDisabledException ex) { return Results.Json(new { error = ex.Message }, statusCode: 503); }
+        catch (V7CryptoSuiteDisabledException ex) { return Results.Json(new { error = ex.Message }, statusCode: 503); }
         catch (E2eeWriteLeaseException ex) { return Results.Json(new { error = ex.Message }, statusCode: ex.StatusCode); }
         catch (E2eeReadIntegrityException ex)
-        { return Results.Conflict(new { code = V6TransferProtocol.ReadIntegrityChanged, error = ex.Message }); }
+        { return Results.Conflict(new { code = V7TransferProtocol.ReadIntegrityChanged, error = ex.Message }); }
         catch (E2eeCatalogConflictException ex) { return Results.Conflict(new { error = ex.Message }); }
         catch (UnauthorizedAccessException ex) { return Results.Json(new { error = ex.Message }, statusCode: 403); }
         catch (FileNotFoundException ex) { return Results.NotFound(new { error = ex.Message }); }
         catch (Exception ex) when (ex is ArgumentException or InvalidDataException
             or InvalidOperationException or CryptographicException or FileServiceException or VolumeException)
-        { return Results.BadRequest(new { error = ex is CryptographicException ? "v6 暗号検証に失敗しました。" : ex.Message }); }
+        { return Results.BadRequest(new { error = ex is CryptographicException ? "v7 暗号検証に失敗しました。" : ex.Message }); }
     }
 
     private static async Task<IResult> Run(HttpContext ctx, Func<Task> action)
@@ -387,15 +387,15 @@ public static class V6Endpoints
             await action();
             return Results.NoContent();
         }
-        catch (V6CryptoSuiteDisabledException ex) { return Results.Json(new { error = ex.Message }, statusCode: 503); }
+        catch (V7CryptoSuiteDisabledException ex) { return Results.Json(new { error = ex.Message }, statusCode: 503); }
         catch (E2eeWriteLeaseException ex) { return Results.Json(new { error = ex.Message }, statusCode: ex.StatusCode); }
         catch (E2eeReadIntegrityException ex)
-        { return Results.Conflict(new { code = V6TransferProtocol.ReadIntegrityChanged, error = ex.Message }); }
+        { return Results.Conflict(new { code = V7TransferProtocol.ReadIntegrityChanged, error = ex.Message }); }
         catch (E2eeCatalogConflictException ex) { return Results.Conflict(new { error = ex.Message }); }
         catch (UnauthorizedAccessException ex) { return Results.Json(new { error = ex.Message }, statusCode: 403); }
         catch (FileNotFoundException ex) { return Results.NotFound(new { error = ex.Message }); }
         catch (Exception ex) when (ex is ArgumentException or InvalidDataException
             or InvalidOperationException or CryptographicException or FileServiceException or VolumeException)
-        { return Results.BadRequest(new { error = ex is CryptographicException ? "v6 暗号検証に失敗しました。" : ex.Message }); }
+        { return Results.BadRequest(new { error = ex is CryptographicException ? "v7 暗号検証に失敗しました。" : ex.Message }); }
     }
 }

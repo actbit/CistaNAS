@@ -18,8 +18,8 @@ public sealed class AppDbContext : IdentityDbContext<ApplicationUser, Applicatio
         builder.Entity<ApplicationUser>(e =>
         {
             e.ToTable("Users");
-            // Base64 ML-KEM-768 public keys are 1,580 characters.
-            e.Property(u => u.PublicKey).HasMaxLength(2048);
+            // Base64 V7 public keys are 30,240 characters.
+            e.Property(u => u.PublicKey).HasMaxLength(32768);
             e.Property(u => u.EcdhIdentitySalt).HasMaxLength(64);
         });
         builder.Entity<ApplicationRole>(e => e.ToTable("Roles"));

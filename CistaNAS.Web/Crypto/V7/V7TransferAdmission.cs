@@ -1,11 +1,11 @@
 using CistaNAS.Web.Configuration;
 using CistaNAS.Shared.Crypto;
-using CistaNAS.Shared.Crypto.V6;
+using CistaNAS.Shared.Crypto.V7;
 using Microsoft.Extensions.Options;
 
-namespace CistaNAS.Web.Crypto.V6;
+namespace CistaNAS.Web.Crypto.V7;
 
-public sealed class V6TransferAdmission
+public sealed class V7TransferAdmission
 {
     private readonly SemaphoreSlim _slots;
     private readonly TransferMemoryBudget _memory;
@@ -16,15 +16,15 @@ public sealed class V6TransferAdmission
     public TimeSpan Timeout { get; }
 
     // Reserve for the wire envelope, decrypted inner chunk, and storage copy.
-    public static int MaxTransferMemoryBytes => checked(V6Constants.MaxEnvelopeLength * 3);
+    public static int MaxTransferMemoryBytes => checked(V7Constants.MaxEnvelopeLength * 3);
 
-    public V6TransferAdmission(IOptions<CistaNasOptions> options)
+    public V7TransferAdmission(IOptions<CistaNasOptions> options)
     {
-        var config = options.Value.V6;
+        var config = options.Value.V7;
         if (config.MaxConcurrentTransfers is < 1 or > 64 || config.MaxTransferMemoryMiB is < 256 or > 16384
             || config.TransferWaitSeconds is < 1 or > 300
             || config.TransferTimeoutSeconds is < 1 or > 3600)
-            throw new InvalidOperationException("v6 の同時転送数、メモリ予算、またはタイムアウトが不正です。");
+            throw new InvalidOperationException("v7 の同時転送数、メモリ予算、またはタイムアウトが不正です。");
         _slots = new(config.MaxConcurrentTransfers, config.MaxConcurrentTransfers);
         _memoryCapacityUnits = checked(config.MaxTransferMemoryMiB);
         _memory = new(_memoryCapacityUnits);
@@ -89,7 +89,7 @@ public sealed class V6TransferAdmission
             if (--_users[user] == 0) _users.Remove(user);
     }
 
-    private sealed class Slot(V6TransferAdmission owner, string user, IDisposable reservation) : IDisposable
+    private sealed class Slot(V7TransferAdmission owner, string user, IDisposable reservation) : IDisposable
     {
         private int _released;
         public void Dispose()

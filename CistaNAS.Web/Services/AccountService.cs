@@ -219,7 +219,7 @@ public sealed class AccountService(
             throw new InvalidOperationException(string.Join(", ", result.Errors.Select(e => e.Description)));
     }
 
-    /// <summary>共有 identity の状態。新規 identity は ML-KEM-768、既存 ECDH は互換維持。</summary>
+    /// <summary>共有 identity の状態。新規 identity は V7、既存 ECDH は互換維持。</summary>
     public sealed record EcdhIdentityInfo(byte[] IdentitySalt, int DerivationVersion, string? PublicKey);
 
     /// <summary>
@@ -254,7 +254,7 @@ public sealed class AccountService(
     public async Task UpdatePublicKeyAsync(string username, string publicKeyBase64, bool allowRotation = false)
     {
         ArgumentException.ThrowIfNullOrEmpty(publicKeyBase64);
-        if (publicKeyBase64.Length > 2048)
+        if (publicKeyBase64.Length > 32768)
             throw new InvalidOperationException("公開鍵が長すぎます。");
 
         byte[] publicKey;
@@ -267,8 +267,8 @@ public sealed class AccountService(
             throw new InvalidOperationException("公開鍵の形式が不正です。", ex);
         }
 
-        if (publicKey.Length is not (65 or MlKemIdentityKey.PublicKeySize))
-            throw new InvalidOperationException("公開鍵は Base64 化された ECDH P-256 (65B) または ML-KEM-768 (1184B) である必要があります。");
+        if (publicKey.Length is not (65 or MlKemIdentityKey.PublicKeySize or V7IdentityKey.PublicKeySize))
+            throw new InvalidOperationException("公開鍵は Base64 化された 対応形式（V7、ML-KEM-768、ECDH P-256） である必要があります。");
 
         var user = await userManager.FindByNameAsync(username)
             ?? throw new InvalidOperationException($"ユーザー '{username}' が見つかりません。");

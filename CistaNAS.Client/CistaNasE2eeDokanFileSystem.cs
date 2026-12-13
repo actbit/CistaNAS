@@ -3,7 +3,7 @@ using System.Security.AccessControl;
 using CistaNAS.FileSystem;
 using CistaNAS.Shared.Crypto;
 using CistaNAS.Shared.Crypto.V5;
-using CistaNAS.Shared.Crypto.V6;
+using CistaNAS.Shared.Crypto.V7;
 using DokanNet;
 using DokanFileAccess = DokanNet.FileAccess;
 
@@ -557,7 +557,7 @@ public sealed class CistaNasE2eeDokanFileSystem : IDokanOperations, IDisposable
             E2eeIntegrityException => DokanResult.Unsuccessful,
             E2eeReadIntegrityChangedException => DokanResult.Unsuccessful,
             V5ReadIntegrityChangedException => DokanResult.Unsuccessful,
-            V6ReadIntegrityChangedException => DokanResult.Unsuccessful,
+            V7ReadIntegrityChangedException => DokanResult.Unsuccessful,
             E2eeConflictException => DokanResult.SharingViolation,
             OperationCanceledException => DokanResult.NotReady,
             _ => DokanResult.InternalError,

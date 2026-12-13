@@ -54,14 +54,14 @@ public sealed class E2eeKeyResolverService(E2eeInterop e2ee, VolumeApiClient vol
         var kdf = new E2eeKdfOptions(setup.Kdf.Algorithm, setup.Kdf.Iterations,
             setup.Kdf.MemoryKiB, setup.Kdf.TimeCost, setup.Kdf.Parallelism);
         ct.ThrowIfCancellationRequested();
-        if (string.Equals(setup.Algorithm, CistaNAS.Shared.Crypto.MlKemIdentityKey.Algorithm, StringComparison.OrdinalIgnoreCase))
+        if (CistaNAS.Shared.Crypto.V7IdentityKey.IsKem(setup.Algorithm))
         {
             var pq = await _e2ee.DeriveMlKemIdentityKeyPair(
-                username, password, Convert.ToBase64String(setup.IdentitySalt), kdf);
+                username, password, Convert.ToBase64String(setup.IdentitySalt), kdf, setup.Algorithm);
             if (!string.IsNullOrEmpty(setup.PublicKey)
                 && !string.Equals(setup.PublicKey, pq.PublicKeyBase64, StringComparison.Ordinal))
                 throw new Exception(
-                    "E2EE 共有パスワードが正しくありません。ML-KEM identity セットアップ時のパスワードを入力してください。");
+                    "E2EE 共有パスワードが正しくありません。KEM identity セットアップ時のパスワードを入力してください。");
             await RemoveLegacyPrivateKeyAsync(username);
             return pq.PrivateSeedBase64;
         }
@@ -127,7 +127,7 @@ public sealed class E2eeKeyResolverService(E2eeInterop e2ee, VolumeApiClient vol
     /// （ECDH wrap は E2EE 秘密鍵、password wrap は KEK 導出でアンラップ）。</summary>
     public async Task<string> UnwrapMyMasterKeyAsync(WrappedKeyResponse wrappedKeyResp, string username, string password, CancellationToken ct = default)
     {
-        if (string.Equals(wrappedKeyResp.WrapType, "ml-kem-768", StringComparison.OrdinalIgnoreCase))
+        if (CistaNAS.Shared.Crypto.V7IdentityKey.IsKem(wrappedKeyResp.WrapType))
         {
             if (string.IsNullOrEmpty(wrappedKeyResp.KemCiphertext))
                 throw new Exception("ML-KEM ラップキーに ciphertext が含まれていません。");
@@ -213,7 +213,7 @@ public sealed class E2eeKeyResolverService(E2eeInterop e2ee, VolumeApiClient vol
     /// <summary>自分宛ての GroupKey wrap を E2EE 秘密鍵（password 復号）でアンラップして base64 を返す。</summary>
     public async Task<string> UnwrapGroupKeyAsync(GroupKeyWrapInfoJson wrap, string volumeId, string username, string password, CancellationToken ct = default)
     {
-        if (string.Equals(wrap.WrapType, "ml-kem-768", StringComparison.OrdinalIgnoreCase))
+        if (CistaNAS.Shared.Crypto.V7IdentityKey.IsKem(wrap.WrapType))
         {
             if (wrap.KemCiphertext is null)
                 throw new Exception($"ML-KEM GroupKey wrap（epoch {wrap.Epoch}）に ciphertext がありません。");

@@ -65,7 +65,7 @@ public class EcdhTests : IAsyncDisposable
         var gs = scope.ServiceProvider.GetRequiredService<GroupService>();
         await gs.CreateGroupAsync("team-a", "alice");
         var wrappedKey = CreatePasswordWrappedKey("alice", "pw", out _);
-        var info = await _vs.CreateGroupE2eeAsync("team-a", "alice", wrappedKey);
+        var info = await _vs.CreateGroupE2eeAsync("team-a", "alice", wrappedKey, transportProtocol: VolumeHeader.V5GroupTransportProtocol);
 
         Assert.Equal("group__team-a", info.Name);
         Assert.True(info.Encrypted);
@@ -80,8 +80,8 @@ public class EcdhTests : IAsyncDisposable
         var gs = scope.ServiceProvider.GetRequiredService<GroupService>();
         await gs.CreateGroupAsync("dup-vol", "alice");
         var wk = CreatePasswordWrappedKey("alice", "pw", out _);
-        await _vs.CreateGroupE2eeAsync("dup-vol", "alice", wk);
-        await Assert.ThrowsAsync<VolumeException>(() => _vs.CreateGroupE2eeAsync("dup-vol", "alice", wk));
+        await _vs.CreateGroupE2eeAsync("dup-vol", "alice", wk, transportProtocol: VolumeHeader.V5GroupTransportProtocol);
+        await Assert.ThrowsAsync<VolumeException>(() => _vs.CreateGroupE2eeAsync("dup-vol", "alice", wk, transportProtocol: VolumeHeader.V5GroupTransportProtocol));
     }
 
     // ---- AddE2eeWrappedKey (ECDH) ----
@@ -93,7 +93,7 @@ public class EcdhTests : IAsyncDisposable
         var gs = scope.ServiceProvider.GetRequiredService<GroupService>();
         await gs.CreateGroupAsync("share-vol", "alice");
         var wk = CreatePasswordWrappedKey("alice", "pw", out _);
-        var info = await _vs.CreateGroupE2eeAsync("share-vol", "alice", wk);
+        var info = await _vs.CreateGroupE2eeAsync("share-vol", "alice", wk, transportProtocol: VolumeHeader.V5GroupTransportProtocol);
 
         var ecdhKey = CreateEcdhWrappedKey();
         await _vs.AddE2eeWrappedKeyAsync(info.Name, "alice", "bob", ecdhKey);
@@ -112,7 +112,7 @@ public class EcdhTests : IAsyncDisposable
         var gs = scope.ServiceProvider.GetRequiredService<GroupService>();
         await gs.CreateGroupAsync("wrap-vol", "alice");
         var wk = CreatePasswordWrappedKey("alice", "pw", out _);
-        var info = await _vs.CreateGroupE2eeAsync("wrap-vol", "alice", wk);
+        var info = await _vs.CreateGroupE2eeAsync("wrap-vol", "alice", wk, transportProtocol: VolumeHeader.V5GroupTransportProtocol);
 
         var ecdhKey = CreateEcdhWrappedKey();
         await _vs.AddE2eeWrappedKeyAsync(info.Name, "alice", "bob", ecdhKey);
@@ -157,7 +157,7 @@ public class EcdhTests : IAsyncDisposable
         var gs = scope.ServiceProvider.GetRequiredService<GroupService>();
         await gs.CreateGroupAsync("revoke-vol", "alice");
         var wk = CreatePasswordWrappedKey("alice", "pw", out _);
-        var info = await _vs.CreateGroupE2eeAsync("revoke-vol", "alice", wk);
+        var info = await _vs.CreateGroupE2eeAsync("revoke-vol", "alice", wk, transportProtocol: VolumeHeader.V5GroupTransportProtocol);
 
         var ecdhKey = CreateEcdhWrappedKey();
         await _vs.AddE2eeWrappedKeyAsync(info.Name, "alice", "bob", ecdhKey);

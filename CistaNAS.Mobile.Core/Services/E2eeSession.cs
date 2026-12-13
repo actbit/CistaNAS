@@ -77,10 +77,11 @@ public sealed class E2eeSession : IDisposable
                     throw new InvalidOperationException("ECDH 鍵ペアが未登録のため、このボリュームを復号できません。");
                 return E2eeCrypto.EcdhUnwrap(wk.WrappedNonce, wk.WrappedCiphertext, wk.WrappedTag, wk.EphemeralPublicKey, ecdhPrivateKey);
             }
+            case CistaNAS.Shared.Crypto.V7IdentityKey.Algorithm:
             case "ml-kem-768":
             {
                 if (ecdhPrivateKey is null || wk.KemCiphertext is null)
-                    throw new InvalidOperationException("ML-KEM identity 鍵が未登録のため、このボリュームを復号できません。");
+                    throw new InvalidOperationException("KEM identity 鍵が未登録のため、このボリュームを復号できません。");
                 return E2eeCrypto.MlKemUnwrap(wk.WrappedNonce, wk.WrappedCiphertext, wk.WrappedTag,
                     wk.KemCiphertext, ecdhPrivateKey);
             }

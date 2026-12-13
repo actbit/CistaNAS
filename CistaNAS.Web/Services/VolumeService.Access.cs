@@ -39,7 +39,7 @@ public sealed partial class VolumeService
     public async Task<bool> RequiresV5GroupTransportAsync(string volumeName)
         => await RequiresGroupTransportAsync(volumeName);
 
-    /// <summary>旧 v1 データ面を拒否する、v5/v6 グループ transport の判定。</summary>
+    /// <summary>旧 v1 データ面を拒否する、v5/v7 グループ transport の判定。</summary>
     public async Task<bool> RequiresGroupTransportAsync(string volumeName)
     {
         var header = await LoadHeaderIfExistsAsync(volumeName);

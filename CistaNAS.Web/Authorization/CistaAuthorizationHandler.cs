@@ -60,7 +60,7 @@ public sealed class CistaAuthorizationHandler(
 
             case CistaAuthorities.VolumeOwner:
             case CistaAuthorities.VolumeOwnerOrAdmin:
-                // v5 グループボリュームのライフサイクル・共有管理も /api/v5 に集約する。
+                // V7 グループボリュームのライフサイクル・共有管理も /api/v7 に集約する。
                 // ここで止めることで、admin の VolumeOwnerOrAdmin バイパスを含めて
                 // 旧 v1 のボリューム単位 API へ迂回できないようにする。
                 if (await volumeService.RequiresGroupTransportAsync(volumeName))

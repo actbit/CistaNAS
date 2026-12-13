@@ -1,10 +1,8 @@
 using System.Net.Http.Headers;
 using System.Net.Http.Json;
 using System.Text.Json;
-using System.Collections.Concurrent;
 using CistaNAS.Shared.Crypto;
-using CistaNAS.Shared.Crypto.V5;
-using CistaNAS.Shared.Crypto.V6;
+using CistaNAS.Shared.Crypto.V7;
 
 namespace CistaNAS.Client.Api;
 
@@ -13,10 +11,8 @@ namespace CistaNAS.Client.Api;
 /// </summary>
 public sealed class CistaNasApiClient
 {
-    public static bool IsV5GroupVolume(string volumeName) => CistaNasApiClientGroupRoutes.IsV5GroupVolume(volumeName);
     public static bool IsGroupVolume(string volumeName) => CistaNasApiClientGroupRoutes.IsGroupVolume(volumeName);
     internal readonly HttpClient _http;
-    private readonly ConcurrentDictionary<string, bool> _groupTransportVersions = new(StringComparer.Ordinal);
     private static readonly JsonSerializerOptions JsonOpts = new() { PropertyNamingPolicy = JsonNamingPolicy.CamelCase };
 
     public CistaNasApiClient(HttpClient http)
@@ -24,28 +20,11 @@ public sealed class CistaNasApiClient
         _http = http;
     }
 
-    /// <summary>一覧・作成・マウント応答からグループ通信方式を記憶する。</summary>
-    internal void RegisterGroupTransport(string volumeName, bool isV6)
-    {
-        if (CistaNasApiClientGroupRoutes.IsGroupVolume(volumeName))
-            _groupTransportVersions[volumeName] = isV6;
-    }
-
-    internal void RegisterGroupTransport(VolumeInfo volume)
-        => RegisterGroupTransport(volume.Name, volume.RequiresV6GroupTransport);
-
-    internal void RegisterGroupTransport(VolumeListItem volume)
-        => RegisterGroupTransport(volume.Name, volume.RequiresV6GroupTransport);
-
     public bool IsGroupTransportVolume(string volumeName)
         => CistaNasApiClientGroupRoutes.IsGroupVolume(volumeName);
 
-    public bool IsV6GroupVolume(string volumeName)
-        => IsGroupTransportVolume(volumeName)
-            && _groupTransportVersions.TryGetValue(volumeName, out bool isV6) && isV6;
-
-    internal bool IsV5TransportVolume(string volumeName)
-        => IsGroupTransportVolume(volumeName) && !IsV6GroupVolume(volumeName);
+    public bool IsV7GroupVolume(string volumeName)
+        => IsGroupTransportVolume(volumeName);
 
     public void SetToken(string token)
     {
@@ -165,15 +144,10 @@ public sealed class CistaNasApiClient
     {
         if (IsGroupTransportVolume(volumeName))
         {
-            return IsV6GroupVolume(volumeName)
-                ? await this.CreateV6FileAsync(
+            return await this.CreateV7FileAsync(
                     CistaNasApiClientGroupRoutes.GetGroupName(volumeName), encryptedName,
                     encryptedLength, chunkCount, keyEpoch, wrappedFileKey, fileId,
-                    parentDirectoryId: parentDirectoryId)
-                : await this.CreateV5FileAsync(
-                CistaNasApiClientGroupRoutes.GetGroupName(volumeName), encryptedName,
-                encryptedLength, chunkCount, keyEpoch, wrappedFileKey, fileId,
-                parentDirectoryId: parentDirectoryId);
+                    parentDirectoryId: parentDirectoryId);
         }
 
         var req = new
@@ -249,18 +223,9 @@ public sealed class CistaNasApiClient
             var keyInfo = await this.GetGroupKeyInfoAsync(volumeName)
                 ?? throw new InvalidOperationException("グループE2EE鍵の状態を取得できません。");
             string groupName = CistaNasApiClientGroupRoutes.GetGroupName(volumeName);
-            if (IsV6GroupVolume(volumeName))
-            {
-                using var groupKey = await this.GetV6GroupTransportKeyAsync(groupName);
-                await this.UploadV6ChunkAsync(groupKey, groupName, keyInfo.VolumeId, fileId, chunkIndex,
-                    revision, keyEpoch, data, writeLeaseToken, replace);
-            }
-            else
-            {
-                using var groupKey = await this.GetV5GroupTransportKeyAsync(groupName);
-                await this.UploadV5ChunkAsync(groupKey, groupName, keyInfo.VolumeId, fileId, chunkIndex,
-                    revision, keyEpoch, data, writeLeaseToken, replace);
-            }
+            using var groupKey = await this.GetV7GroupTransportKeyAsync(groupName);
+            await this.UploadV7ChunkAsync(groupKey, groupName, keyInfo.VolumeId, fileId, chunkIndex,
+                revision, keyEpoch, data, writeLeaseToken, replace);
             return;
         }
 
@@ -287,32 +252,16 @@ public sealed class CistaNasApiClient
             var keyInfo = await this.GetGroupKeyInfoAsync(volumeName, ct)
                 ?? throw new InvalidOperationException("グループE2EE鍵の状態を取得できません。");
             string groupName = CistaNasApiClientGroupRoutes.GetGroupName(volumeName);
-            if (IsV6GroupVolume(volumeName))
-            {
-                using var groupKey = await this.GetV6GroupTransportKeyAsync(groupName, ct);
-                int? envelopeMaxBytes = maxBytes is int innerLimit
-                    ? checked(innerLimit + V6Constants.MaxTransportEnvelopeOverhead)
-                    : null;
-                using var downloaded = await this.DownloadV6ChunkAsync(
-                    groupKey, groupName, keyInfo.VolumeId, fileId, chunkIndex, ct,
-                    envelopeMaxBytes, contentGeneration);
-                if (maxBytes is int maximum && downloaded.InnerE2eeChunk.Length > maximum)
-                    throw new InvalidDataException("チャンク長が上限を超えています。");
-                return (downloaded.TakeChunk(), downloaded.Context.Revision, downloaded.Context.E2eeKeyEpoch);
-            }
-            else
-            {
-                using var groupKey = await this.GetV5GroupTransportKeyAsync(groupName, ct);
-                int? envelopeMaxBytes = maxBytes is int innerLimit
-                    ? checked(innerLimit + V5Constants.MaxTransportEnvelopeOverhead)
-                    : null;
-                using var downloaded = await this.DownloadV5ChunkAsync(
-                    groupKey, groupName, keyInfo.VolumeId, fileId, chunkIndex, ct,
-                    envelopeMaxBytes, contentGeneration);
-                if (maxBytes is int maximum && downloaded.InnerE2eeChunk.Length > maximum)
-                    throw new InvalidDataException("チャンク長が上限を超えています。");
-                return (downloaded.TakeChunk(), downloaded.Context.Revision, downloaded.Context.E2eeKeyEpoch);
-            }
+            using var groupKey = await this.GetV7GroupTransportKeyAsync(groupName, ct);
+            int? envelopeMaxBytes = maxBytes is int innerLimit
+                ? checked(innerLimit + V7Constants.MaxTransportEnvelopeOverhead)
+                : null;
+            using var downloaded = await this.DownloadV7ChunkAsync(
+                groupKey, groupName, keyInfo.VolumeId, fileId, chunkIndex, ct,
+                envelopeMaxBytes, contentGeneration);
+            if (maxBytes is int maximum && downloaded.InnerE2eeChunk.Length > maximum)
+                throw new InvalidDataException("チャンク長が上限を超えています。");
+            return (downloaded.TakeChunk(), downloaded.Context.Revision, downloaded.Context.E2eeKeyEpoch);
         }
 
         using var request = new HttpRequestMessage(HttpMethod.Get,
@@ -351,20 +300,16 @@ public sealed class CistaNasApiClient
         if (writeLease is not null) request.Headers.Add("X-CistaNAS-Write-Lease", writeLease);
         if (contentGeneration.HasValue)
         {
-            if (IsV6GroupVolume(volumeName))
-                V6TransferProtocol.SetContentGeneration(request, contentGeneration.Value);
-            else if (IsGroupTransportVolume(volumeName))
-                V5TransferProtocol.SetContentGeneration(request, contentGeneration.Value);
+            if (IsV7GroupVolume(volumeName))
+                V7TransferProtocol.SetContentGeneration(request, contentGeneration.Value);
             else
                 E2eeTransferProtocol.SetContentGeneration(request, contentGeneration.Value);
         }
         using var res = await _http.SendAsync(request);
         if (res.StatusCode == System.Net.HttpStatusCode.NotFound)
             return (null, 0);
-        if (IsV6GroupVolume(volumeName))
-            await V6TransferProtocol.CheckResponseAsync(res, default);
-        else if (IsV5TransportVolume(volumeName))
-            await V5TransferProtocol.CheckResponseAsync(res, default);
+        if (IsV7GroupVolume(volumeName))
+            await V7TransferProtocol.CheckResponseAsync(res, default);
         else
             await E2eeTransferProtocol.CheckResponseAsync(res, default);
         var json = await res.Content.ReadFromJsonAsync<JsonElement>();
@@ -483,11 +428,9 @@ public sealed class CistaNasApiClient
             {
                 var item = ParseVolumeListItem(v);
                 result.Add(item);
-                RegisterGroupTransport(item);
             }
         }
-        await AppendV5GroupVolumesAsync(result, ct);
-        await AppendV6GroupVolumesAsync(result, ct);
+        await AppendV7GroupVolumesAsync(result, ct);
         return result;
     }
 
@@ -509,11 +452,11 @@ public sealed class CistaNasApiClient
         };
     }
 
-    private async Task AppendV5GroupVolumesAsync(List<VolumeListItem> result, CancellationToken ct)
+    private async Task AppendV7GroupVolumesAsync(List<VolumeListItem> result, CancellationToken ct)
     {
         try
         {
-            using var response = await _http.GetAsync("/api/v5/group-volumes", ct);
+            using var response = await _http.GetAsync("/api/v7/group-volumes", ct);
             if (!response.IsSuccessStatusCode) return;
             var json = await response.Content.ReadFromJsonAsync<JsonElement>(ct);
             if (json.ValueKind != JsonValueKind.Array) return;
@@ -521,34 +464,12 @@ public sealed class CistaNasApiClient
             foreach (var volume in json.EnumerateArray())
             {
                 var item = ParseVolumeListItem(volume);
-                RegisterGroupTransport(item);
                 if (!result.Any(existing => string.Equals(existing.Name, item.Name, StringComparison.Ordinal)))
                     result.Add(item);
             }
         }
-        catch (HttpRequestException) { /* v5未対応サーバーではv1一覧を維持 */ }
-        catch (JsonException) { /* 旧サーバーの非v5応答ではv1一覧を維持 */ }
-    }
-
-    private async Task AppendV6GroupVolumesAsync(List<VolumeListItem> result, CancellationToken ct)
-    {
-        try
-        {
-            using var response = await _http.GetAsync("/api/v6/group-volumes", ct);
-            if (!response.IsSuccessStatusCode) return;
-            var json = await response.Content.ReadFromJsonAsync<JsonElement>(ct);
-            if (json.ValueKind != JsonValueKind.Array) return;
-
-            foreach (var volume in json.EnumerateArray())
-            {
-                var item = ParseVolumeListItem(volume);
-                RegisterGroupTransport(item);
-                if (!result.Any(existing => string.Equals(existing.Name, item.Name, StringComparison.Ordinal)))
-                    result.Add(item);
-            }
-        }
-        catch (HttpRequestException) { /* v6未対応サーバーでは既存一覧を維持 */ }
-        catch (JsonException) { /* 旧サーバーの非v6応答では既存一覧を維持 */ }
+        catch (HttpRequestException) { /* v7未対応サーバーでは既存一覧を維持 */ }
+        catch (JsonException) { /* 旧サーバーの非v7応答では既存一覧を維持 */ }
     }
 
     private static VolumeListItem ParseVolumeListItem(JsonElement volume)
@@ -565,8 +486,8 @@ public sealed class CistaNasApiClient
             OwnerUser = volume.TryGetProperty("ownerUser", out var owner) ? owner.GetString() ?? "" : "",
             RequiresV5GroupTransport = volume.TryGetProperty("requiresV5GroupTransport", out var v5)
                 && v5.GetBoolean(),
-            RequiresV6GroupTransport = volume.TryGetProperty("requiresV6GroupTransport", out var v6)
-                && v6.GetBoolean(),
+            RequiresV7GroupTransport = volume.TryGetProperty("requiresV7GroupTransport", out var v7)
+                && v7.GetBoolean(),
         };
 }
 
@@ -710,7 +631,7 @@ public class VolumeListItem
     public bool IsMounted { get; set; }
     public string OwnerUser { get; set; } = "";
     public bool RequiresV5GroupTransport { get; set; }
-    public bool RequiresV6GroupTransport { get; set; }
+    public bool RequiresV7GroupTransport { get; set; }
 }
 
 public class VolumeStats

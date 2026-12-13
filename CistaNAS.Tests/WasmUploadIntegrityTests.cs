@@ -1,6 +1,6 @@
 using System.Text.Json;
 using System.Net.Http.Json;
-using CistaNAS.Shared.Crypto.V5;
+using CistaNAS.Shared.Crypto.V7;
 using CistaNAS.Shared.Crypto;
 using CistaNAS.Wasm.Services;
 using Microsoft.JSInterop;
@@ -193,7 +193,7 @@ public sealed class WasmUploadIntegrityTests
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
-    public async Task V5UploadChecksRootNamesAndForwardsCatalogRevision(bool v2)
+    public async Task V7UploadChecksRootNamesAndForwardsCatalogRevision(bool v2)
     {
         using var server = new UploadServer();
         using var http = new HttpClient(server) { BaseAddress = new Uri("http://test/") };
@@ -236,8 +236,18 @@ public sealed class WasmUploadIntegrityTests
             static Task<HttpResponseMessage> Json(object value) => Task.FromResult(
                 new HttpResponseMessage(HttpStatusCode.OK) { Content = JsonContent.Create(value) });
             if (path.EndsWith("/transport-key"))
-                return Json(new { CryptoFormatVersion = V5Constants.CryptoFormatVersion, GroupName = "review",
-                    KeyEpoch = 1, Key = new byte[32], CipherSuiteId = V5Constants.TransportCipherSuiteId });
+                return ExchangeAsync();
+
+            async Task<HttpResponseMessage> ExchangeAsync()
+            {
+                Assert.Equal(HttpMethod.Post, request.Method);
+                var body = await request.Content!.ReadFromJsonAsync<JsonElement>(ct);
+                var publicKey = V7HybridKemProvider.DeserializePublicKey(body.GetProperty("publicKey").GetBytesFromBase64());
+                var w = V7TransportKeyExchange.Encapsulate(publicKey, "review", 1, new byte[32]);
+                return await Json(new { V7Constants.CryptoFormatVersion, GroupName = "review",
+                    KeyEpoch = 1, CipherSuiteId = V7Constants.TransportCipherSuiteId, V7Constants.KeyExchangeSuiteId,
+                    w.Sntrup761Ciphertext, w.FrodoKem1344ShakeCiphertext, w.Nonce, w.Ciphertext, w.Tag });
+            }
             if (path.EndsWith("/group-key-info")) return Json(new { VolumeId = "volume" });
             if (path.EndsWith("/entries"))
                 return Json(new { Revision = 42, Directories = Array.Empty<object>(),

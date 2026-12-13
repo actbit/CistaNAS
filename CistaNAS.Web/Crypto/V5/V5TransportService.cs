@@ -60,7 +60,7 @@ public sealed class V5TransportService
 
         ct.ThrowIfCancellationRequested();
         return await _volumes.CreateGroupE2eeAsync(
-            groupName, username, request.OwnerWrappedKey, request.ChunkSize);
+            groupName, username, request.OwnerWrappedKey, request.ChunkSize, VolumeHeader.V5GroupTransportProtocol);
     }
 
     public async Task<VolumeInfo> GetVolumeAsync(
@@ -90,7 +90,7 @@ public sealed class V5TransportService
             }
             catch (VolumeException) { /* グループボリューム未作成／破損は一覧から除外 */ }
             catch (UnauthorizedAccessException) { /* 鍵未配布のメンバーは除外 */ }
-            catch (InvalidOperationException) { /* v6 transport のボリュームは v5 一覧から除外 */ }
+            catch (InvalidOperationException) { /* v7 transport のボリュームは v5 一覧から除外 */ }
         }
         return result;
     }
@@ -601,8 +601,8 @@ public sealed class V5TransportService
 
         string volumeName = $"{VolumeHeader.GroupPrefix}{groupName}";
         var header = await _volumes.GetVolumeHeaderAsync(volumeName);
-        if (header.RequiresV6GroupTransport)
-            throw new InvalidOperationException("このグループボリュームは v6 transport 専用です。");
+        if (header.RequiresV7GroupTransport)
+            throw new InvalidOperationException("このグループボリュームは v7 transport 専用です。");
         WrappedKeyResponse? wrapped = await _volumes.GetWrappedKeyAsync(volumeName, username, ct);
         if (wrapped is null)
             throw new UnauthorizedAccessException("グループE2EE鍵がこのユーザーへ配布されていません。");

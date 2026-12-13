@@ -7,7 +7,7 @@ using CistaNAS.Client.Api;
 using CistaNAS.Client.Security;
 using CistaNAS.Shared.Crypto;
 using CistaNAS.Shared.Crypto.V5;
-using CistaNAS.Shared.Crypto.V6;
+using CistaNAS.Shared.Crypto.V7;
 using DokanNet;
 
 namespace CistaNAS.Client;
@@ -1496,7 +1496,7 @@ public sealed class CistaNasFileSystem : IDokanOperations, IDisposable
             bytesRead = result.Item2;
             return result.Item1;
         }
-        catch (Exception exception) when (exception is V5ReadIntegrityChangedException or V6ReadIntegrityChangedException)
+        catch (Exception exception) when (exception is V5ReadIntegrityChangedException or V7ReadIntegrityChangedException)
         {
             RemoveFileChunksFromPool(fileId);
             _cache.TryRemove(fileId, out _);

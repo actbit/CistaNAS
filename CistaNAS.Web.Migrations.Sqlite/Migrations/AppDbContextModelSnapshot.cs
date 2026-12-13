@@ -101,7 +101,7 @@ namespace CistaNAS.Web.Migrations.Sqlite.Migrations
                         .HasColumnType("INTEGER");
 
                     b.Property<string>("PublicKey")
-                        .HasMaxLength(2048)
+                        .HasMaxLength(32768)
                         .HasColumnType("TEXT");
 
                     b.Property<string>("SecurityStamp")

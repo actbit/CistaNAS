@@ -231,8 +231,8 @@ public static class ApiEndpoints
             string? username = ctx.User.Identity?.Name;
             if (string.IsNullOrEmpty(username)) return Results.Unauthorized();
             var list = await vs.ListForUserAsync(username);
-            // v5 グループボリュームは /api/v5/group-volumes でのみ一覧化する。
-            return Results.Ok(list.Where(volume => !volume.RequiresV5GroupTransport && !volume.RequiresV6GroupTransport));
+            // V7 グループボリュームは /api/v7/group-volumes でのみ一覧化する。
+            return Results.Ok(list.Where(volume => !volume.RequiresV5GroupTransport && !volume.RequiresV7GroupTransport));
         })
         .WithName("ListVolumes");
 
@@ -396,12 +396,6 @@ public static class ApiEndpoints
 
         // ---- E2EE ----
         api.MapE2eeApi();
-
-        // ---- CistaNAS v3 (旧形式とは別の暗号プロトコル) ----
-        api.MapV3Api();
-
-        // ---- CistaNAS v4 (Camellia-256-CCM を採用した独立暗号プロトコル) ----
-        api.MapV4Api();
 
         // ---- メディアストリーミング ----
         // ストリーミングトークン発行（認証必須 + ボリュームアクセス権チェック）

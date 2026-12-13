@@ -23,7 +23,7 @@ public sealed class MobileOperationLifecycleTests
         };
         using var app = CreateApp(new Handler(request =>
         {
-            Assert.Equal("/api/v5/groups/team/entries", request.RequestUri!.AbsolutePath);
+            Assert.Equal("/api/v7/groups/team/entries", request.RequestUri!.AbsolutePath);
             return Task.FromResult(Json(response));
         }));
         app.E2ee.StoreKey("group__team", master, 4096);

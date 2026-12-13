@@ -1,4 +1,4 @@
-using CistaNAS.Shared.Crypto.V5;
+using CistaNAS.Shared.Crypto.V7;
 using System;
 using System.IO;
 using System.Security.Cryptography;
@@ -7,7 +7,7 @@ using System.Linq;
 using System.Threading.Tasks;
 using CistaNAS.Shared.Crypto;
 using CistaNAS.Web.Models;
-using CistaNAS.Web.Crypto.V5;
+using CistaNAS.Web.Crypto.V7;
 using CistaNAS.Web.Volume;
 using CistaNAS.Web.Services;
 using Microsoft.Extensions.DependencyInjection;
@@ -22,10 +22,10 @@ using CistaNAS.Client;
 
 namespace CistaNAS.Tests;
 
-public sealed class V5FilePersistenceTests
+public sealed class V7FilePersistenceTests
 {
     const string user = "alice", name = "review";
-    internal sealed class ServiceAdapter(V5TransportService srv) : HttpMessageHandler
+    internal sealed class ServiceAdapter(V7TransportService srv) : HttpMessageHandler
     {
         public bool Interrupt;
         public bool LoseFinalizeResponse;
@@ -33,23 +33,23 @@ public sealed class V5FilePersistenceTests
         public int Transfers, HashChecks;
         public Func<Task>? BeforeNextTransfer;
         private static long? ContentGeneration(HttpRequestMessage request)
-            => request.Headers.TryGetValues(V5TransferProtocol.ContentGenerationHeader, out var values)
+            => request.Headers.TryGetValues(V7TransferProtocol.ContentGenerationHeader, out var values)
                 && long.TryParse(values.Single(), NumberStyles.None, CultureInfo.InvariantCulture, out long generation)
                 ? generation : null;
         static HttpResponseMessage Json(object value) => new HttpResponseMessage(HttpStatusCode.OK) { Content = JsonContent.Create(value) };
         protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage req, CancellationToken ct)
         {
             try { return await DispatchAsync(req, ct); }
-            catch (V5EpochChangedException)
+            catch (V7EpochChangedException)
             {
                 return new HttpResponseMessage(HttpStatusCode.Conflict)
-                    { Content = JsonContent.Create(new { code = V5TransferProtocol.EpochChanged }) };
+                    { Content = JsonContent.Create(new { code = V7TransferProtocol.EpochChanged }) };
             }
             catch (E2eeReadIntegrityException ex)
             {
                 return new HttpResponseMessage(HttpStatusCode.Conflict)
                 {
-                    Content = JsonContent.Create(new { code = V5TransferProtocol.ReadIntegrityChanged, error = ex.Message }),
+                    Content = JsonContent.Create(new { code = V7TransferProtocol.ReadIntegrityChanged, error = ex.Message }),
                 };
             }
         }
@@ -57,10 +57,10 @@ public sealed class V5FilePersistenceTests
         private async Task<HttpResponseMessage> DispatchAsync(HttpRequestMessage req, CancellationToken ct)
         {
             var p = req.RequestUri!.AbsolutePath;
-            Assert.StartsWith("/api/v5/groups/review/", p);
+            Assert.StartsWith("/api/v7/groups/review/", p);
             string? token = req.Headers.TryGetValues("X-CistaNAS-Write-Lease", out var leases) ? leases.Single() : null;
             if (p.EndsWith("/entries")) return Json(await srv.ListEntriesAsync(name, user));
-            if (p.EndsWith("/transport-key")) return Json(await srv.GetTransportKeyAsync(name, user));
+            if (p.EndsWith("/transport-key")) return Json(await srv.GetTransportKeyAsync(name, user, (await req.Content!.ReadFromJsonAsync<V7TransportKeyRequest>(ct))!, ct));
             if (p.EndsWith("/group-key-info")) return Json(await srv.GetGroupKeyInfoAsync(name, user));
             if (p.EndsWith("/files") && req.Method == HttpMethod.Post)
             {
@@ -107,7 +107,7 @@ public sealed class V5FilePersistenceTests
                 var t = await srv.GetChunkHashAsync(name, user, id, i, ct, token, ContentGeneration(req));
                 return Json(new { hash = t.Hash, revision = t.Revision });
             }
-            int epoch = int.Parse(req.Headers.GetValues(V5TransferProtocol.EpochHeader).Single());
+            int epoch = int.Parse(req.Headers.GetValues(V7TransferProtocol.EpochHeader).Single());
             Transfers++;
             var hook = BeforeNextTransfer;
             BeforeNextTransfer = null;
@@ -148,7 +148,7 @@ public sealed class V5FilePersistenceTests
         using var scope = provider.CreateScope();
         var sp = scope.ServiceProvider;
         var group = sp.GetRequiredService<GroupService>();
-        var srv = sp.GetRequiredService<V5TransportService>();
+        var srv = sp.GetRequiredService<V7TransportService>();
         await sp.GetRequiredService<AccountService>().CreateUserAsync(user, Guid.NewGuid().ToString("N"), "user");
         await group.CreateGroupAsync(name, user);
         var vol = await srv.CreateGroupVolumeAsync(name, user, new CreateGroupE2eeVolumeRequest(name, new VolumeHeader.UserWrappedKey(), 4096));
@@ -156,13 +156,13 @@ public sealed class V5FilePersistenceTests
         using var adapter = new ServiceAdapter(srv);
         using var http = new HttpClient(adapter) { BaseAddress = new Uri("https://local.invalid/") };
         var api = new CistaNasApiClient(http);
-        var keys = sp.GetRequiredService<V5GroupTransportKeyStore>();
+        var keys = sp.GetRequiredService<V7GroupTransportKeyStore>();
         var wasm = new CistaNAS.Wasm.Services.E2eeApiClient(http);
         var (fileId, lease) = await api.CreateFileAsync(vol.Name, "encrypted", 44, 1);
         var initial = await srv.ListEntriesAsync(name, user);
         adapter.BeforeNextTransfer = () =>
         {
-            clock.Now += V5Constants.MaxKeyAge;
+            clock.Now += V7Constants.MaxKeyAge;
             return Task.CompletedTask;
         };
         async Task Upload()
@@ -207,7 +207,7 @@ public sealed class V5FilePersistenceTests
         using var scope = provider.CreateScope();
         var sp = scope.ServiceProvider;
         var group = sp.GetRequiredService<GroupService>();
-        var srv = sp.GetRequiredService<V5TransportService>();
+        var srv = sp.GetRequiredService<V7TransportService>();
         await sp.GetRequiredService<AccountService>().CreateUserAsync(user, Guid.NewGuid().ToString("N"), "user");
         await group.CreateGroupAsync(name, user);
         var vol = await srv.CreateGroupVolumeAsync(name, user,
@@ -233,7 +233,7 @@ public sealed class V5FilePersistenceTests
             await writeHandle.WriteAsync(replacement, 0);
         }
 
-        await Assert.ThrowsAsync<V5ReadIntegrityChangedException>(() => readHandle.ReadAsync(new byte[1], 0).AsTask());
+        await Assert.ThrowsAsync<V7ReadIntegrityChangedException>(() => readHandle.ReadAsync(new byte[1], 0).AsTask());
         var after = Assert.Single(await api.ListFilesAsync(vol.Name));
         Assert.True(after.ContentGeneration > before.ContentGeneration);
         var current = await api.DownloadChunkAsync(vol.Name, after.FileId, 0,
@@ -255,7 +255,7 @@ public sealed class V5FilePersistenceTests
         using var scope = provider.CreateScope();
         var sp = scope.ServiceProvider;
         var group = sp.GetRequiredService<GroupService>();
-        var srv = sp.GetRequiredService<V5TransportService>();
+        var srv = sp.GetRequiredService<V7TransportService>();
         await sp.GetRequiredService<AccountService>().CreateUserAsync(user, Guid.NewGuid().ToString("N"), "user");
         await group.CreateGroupAsync(name, user);
         var vol = await srv.CreateGroupVolumeAsync(name, user,
@@ -279,21 +279,21 @@ public sealed class V5FilePersistenceTests
         await handle.FlushAsync();
         await using var pinned = Assert.IsType<E2eeFileHandle>(concurrent);
         Assert.Equal(oldGeneration, pinned.ContentGeneration);
-        await Assert.ThrowsAsync<V5ReadIntegrityChangedException>(() => pinned.ReadAsync(new byte[1], 0).AsTask());
+        await Assert.ThrowsAsync<V7ReadIntegrityChangedException>(() => pinned.ReadAsync(new byte[1], 0).AsTask());
         byte[] result = new byte[1];
         await handle.ReadAsync(result, 0);
         Assert.Equal(7, result[0]);
     }
 
     [Fact]
-    public async Task LegacyDokanV5WriterFinalizesWithCatalogRevision()
+    public async Task LegacyDokanV7WriterFinalizesWithCatalogRevision()
     {
         (var provider, _) = TestHelper.BuildTestServices();
         await using var lifetime = (IAsyncDisposable)provider;
         using var scope = provider.CreateScope();
         var sp = scope.ServiceProvider;
         var group = sp.GetRequiredService<GroupService>();
-        var srv = sp.GetRequiredService<V5TransportService>();
+        var srv = sp.GetRequiredService<V7TransportService>();
         await sp.GetRequiredService<AccountService>().CreateUserAsync(user, Guid.NewGuid().ToString("N"), "user");
         await group.CreateGroupAsync(name, user);
         var vol = await srv.CreateGroupVolumeAsync(name, user,
@@ -341,7 +341,7 @@ public sealed class V5FilePersistenceTests
         using var scope = provider.CreateScope();
         var sp = scope.ServiceProvider;
         var group = sp.GetRequiredService<GroupService>();
-        var srv = sp.GetRequiredService<V5TransportService>();
+        var srv = sp.GetRequiredService<V7TransportService>();
         await sp.GetRequiredService<AccountService>().CreateUserAsync(user, Guid.NewGuid().ToString("N"), "user");
         await group.CreateGroupAsync(name, user);
         var vol = await srv.CreateGroupVolumeAsync(name, user, new CreateGroupE2eeVolumeRequest(name, new VolumeHeader.UserWrappedKey(), 4096));
@@ -377,7 +377,7 @@ public sealed class V5FilePersistenceTests
         using var scope = provider.CreateScope();
         var sp = scope.ServiceProvider;
         var group = sp.GetRequiredService<GroupService>();
-        var srv = sp.GetRequiredService<V5TransportService>();
+        var srv = sp.GetRequiredService<V7TransportService>();
         await sp.GetRequiredService<AccountService>().CreateUserAsync(user, Guid.NewGuid().ToString("N"), "user");
         await group.CreateGroupAsync(name, user);
         var vol = await srv.CreateGroupVolumeAsync(name, user, new CreateGroupE2eeVolumeRequest(name, new VolumeHeader.UserWrappedKey(), 4096));
@@ -412,7 +412,7 @@ public sealed class V5FilePersistenceTests
         using var scope = provider.CreateScope();
         var sp = scope.ServiceProvider;
         var group = sp.GetRequiredService<GroupService>();
-        var srv = sp.GetRequiredService<V5TransportService>();
+        var srv = sp.GetRequiredService<V7TransportService>();
         await sp.GetRequiredService<AccountService>().CreateUserAsync(user, Guid.NewGuid().ToString("N"), "user");
         await group.CreateGroupAsync(name, user);
         var vol = await srv.CreateGroupVolumeAsync(name, user, new CreateGroupE2eeVolumeRequest(name, new VolumeHeader.UserWrappedKey(), 4096));
@@ -488,7 +488,7 @@ public sealed class V5FilePersistenceTests
         using var scope = provider.CreateScope();
         var sp = scope.ServiceProvider;
         var group = sp.GetRequiredService<GroupService>();
-        var srv = sp.GetRequiredService<V5TransportService>();
+        var srv = sp.GetRequiredService<V7TransportService>();
         await sp.GetRequiredService<AccountService>().CreateUserAsync(user, Guid.NewGuid().ToString("N"), "user");
         await group.CreateGroupAsync(name, user);
         var vol = await srv.CreateGroupVolumeAsync(name, user,
@@ -522,7 +522,7 @@ public sealed class V5FilePersistenceTests
         using var scope = provider.CreateScope();
         var sp = scope.ServiceProvider;
         var group = sp.GetRequiredService<GroupService>();
-        var srv = sp.GetRequiredService<V5TransportService>();
+        var srv = sp.GetRequiredService<V7TransportService>();
         await sp.GetRequiredService<AccountService>().CreateUserAsync(user, Guid.NewGuid().ToString("N"), "user");
         await group.CreateGroupAsync(name, user);
         var vol = await srv.CreateGroupVolumeAsync(name, user,
@@ -560,7 +560,7 @@ public sealed class V5FilePersistenceTests
         using var scope = provider.CreateScope();
         var sp = scope.ServiceProvider;
         var group = sp.GetRequiredService<GroupService>();
-        var srv = sp.GetRequiredService<V5TransportService>();
+        var srv = sp.GetRequiredService<V7TransportService>();
         await sp.GetRequiredService<AccountService>().CreateUserAsync(user, Guid.NewGuid().ToString("N"), "user");
         await group.CreateGroupAsync(name, user);
         var vol = await srv.CreateGroupVolumeAsync(name,
@@ -613,7 +613,7 @@ public sealed class V5FilePersistenceTests
         using var scope = provider.CreateScope();
         var sp = scope.ServiceProvider;
         var group = sp.GetRequiredService<GroupService>();
-        var srv = sp.GetRequiredService<V5TransportService>();
+        var srv = sp.GetRequiredService<V7TransportService>();
         await sp.GetRequiredService<AccountService>().CreateUserAsync(user, Guid.NewGuid().ToString("N"), "user");
         await group.CreateGroupAsync(name, user);
         var vol = await srv.CreateGroupVolumeAsync(name, user,
@@ -646,7 +646,7 @@ public sealed class V5FilePersistenceTests
         using var scope = provider.CreateScope();
         var sp = scope.ServiceProvider;
         var group = sp.GetRequiredService<GroupService>();
-        var srv = sp.GetRequiredService<V5TransportService>();
+        var srv = sp.GetRequiredService<V7TransportService>();
         await sp.GetRequiredService<AccountService>().CreateUserAsync(user, Guid.NewGuid().ToString("N"), "user");
         await group.CreateGroupAsync(name, user);
         var vol = await srv.CreateGroupVolumeAsync(name, user, new CreateGroupE2eeVolumeRequest(name, new VolumeHeader.UserWrappedKey(), 4096));
@@ -679,7 +679,7 @@ public sealed class V5FilePersistenceTests
         using var scope = provider.CreateScope();
         var sp = scope.ServiceProvider;
         var group = sp.GetRequiredService<GroupService>();
-        var srv = sp.GetRequiredService<V5TransportService>();
+        var srv = sp.GetRequiredService<V7TransportService>();
         await sp.GetRequiredService<AccountService>().CreateUserAsync(user, Guid.NewGuid().ToString("N"), "user");
         await group.CreateGroupAsync(name, user);
         var vol = await srv.CreateGroupVolumeAsync(name, user, new CreateGroupE2eeVolumeRequest(name, new VolumeHeader.UserWrappedKey(), 4096));
@@ -738,7 +738,7 @@ public sealed class V5FilePersistenceTests
         using var scope = provider.CreateScope();
         var sp = scope.ServiceProvider;
         var group = sp.GetRequiredService<GroupService>();
-        var srv = sp.GetRequiredService<V5TransportService>();
+        var srv = sp.GetRequiredService<V7TransportService>();
         await sp.GetRequiredService<AccountService>().CreateUserAsync(user, Guid.NewGuid().ToString("N"), "user");
         await group.CreateGroupAsync(name, user);
         var vol = await srv.CreateGroupVolumeAsync(name, user, new CreateGroupE2eeVolumeRequest(name, new VolumeHeader.UserWrappedKey(), 4096));

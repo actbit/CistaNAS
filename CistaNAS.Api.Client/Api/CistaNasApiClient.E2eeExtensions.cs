@@ -48,10 +48,10 @@ public static class CistaNasApiClientE2eeExtensions
             username,
             wrappedMasterKey = new
             {
-                wrapType = "ml-kem-768",
+                wrapType = CistaNAS.Shared.Crypto.V7IdentityKey.WrapAlgorithm(kemCiphertext.Length),
                 kdf = new { algorithm = "none", iterations = 0, salt = Array.Empty<byte>() },
                 kemCiphertext,
-                wrappedMasterKey = new { algorithm = "aes-256-gcm", nonce = wrappedNonce, ciphertext = wrappedCt, tag = wrappedTag }
+                wrappedMasterKey = new { algorithm = kemCiphertext.Length == CistaNAS.Shared.Crypto.V7IdentityKey.CiphertextSize ? "camellia-256-ccm" : "aes-256-gcm", nonce = wrappedNonce, ciphertext = wrappedCt, tag = wrappedTag }
             }
         };
         var res = await client._http.PostAsJsonAsync(
@@ -228,7 +228,7 @@ public static class CistaNasApiClientE2eeExtensions
             chunkSize
         };
         var res = await http.PostAsJsonAsync(
-            $"/api/v5/groups/{Uri.EscapeDataString(groupName)}/volume", req, JsonOpts);
+            $"/api/v7/groups/{Uri.EscapeDataString(groupName)}/volume", req, JsonOpts);
         res.EnsureSuccessStatusCode();
         var json = await res.Content.ReadFromJsonAsync<JsonElement>();
         var result = new VolumeInfo
@@ -240,10 +240,9 @@ public static class CistaNasApiClientE2eeExtensions
             OwnerUser = json.TryGetProperty("ownerUser", out var owner) ? owner.GetString() ?? "" : "",
             RequiresV5GroupTransport = json.TryGetProperty("requiresV5GroupTransport", out var v5)
                 && v5.GetBoolean(),
-            RequiresV6GroupTransport = json.TryGetProperty("requiresV6GroupTransport", out var v6)
-                && v6.GetBoolean(),
+            RequiresV7GroupTransport = json.TryGetProperty("requiresV7GroupTransport", out var v7)
+                && v7.GetBoolean(),
         };
-        client.RegisterGroupTransport(result);
         return result;
     }
 
@@ -415,10 +414,10 @@ public static class CistaNasApiClientE2eeV2Extensions
         {
             wrapped[username] = new
             {
-                wrapType = "ml-kem-768",
+                wrapType = CistaNAS.Shared.Crypto.V7IdentityKey.WrapAlgorithm(kemCiphertext.Length),
                 kdf = new { algorithm = "none", iterations = 0, salt = Array.Empty<byte>() },
                 kemCiphertext,
-                wrappedMasterKey = new { algorithm = "aes-256-gcm", nonce, ciphertext = ct, tag }
+                wrappedMasterKey = new { algorithm = kemCiphertext.Length == CistaNAS.Shared.Crypto.V7IdentityKey.CiphertextSize ? "camellia-256-ccm" : "aes-256-gcm", nonce, ciphertext = ct, tag }
             };
         }
         var req = new { newEpoch, wrappedGroupKeys = wrapped, removedUsername };
@@ -444,7 +443,7 @@ public static class CistaNasApiClientE2eeV2Extensions
                 kdf = new { algorithm = "none", iterations = 0, salt = Array.Empty<byte>() },
                 ephemeralPublicKey = value.EphemeralPublicKey,
                 kemCiphertext = value.KemCiphertext,
-                wrappedMasterKey = new { algorithm = "aes-256-gcm", nonce = value.Nonce, ciphertext = value.Ciphertext, tag = value.Tag }
+                wrappedMasterKey = new { algorithm = value.KemCiphertext?.Length == CistaNAS.Shared.Crypto.V7IdentityKey.CiphertextSize ? "camellia-256-ccm" : "aes-256-gcm", nonce = value.Nonce, ciphertext = value.Ciphertext, tag = value.Tag }
             };
         }
         var req = new { newEpoch, wrappedGroupKeys = wrapped, removedUsername };
@@ -519,9 +518,6 @@ internal static class CistaNasApiClientGroupRoutes
         => volumeName.StartsWith(GroupPrefix, StringComparison.Ordinal)
             && volumeName.Length > GroupPrefix.Length;
 
-    public static bool IsV5GroupVolume(string volumeName)
-        => IsGroupVolume(volumeName);
-
     public static string GetGroupName(string volumeName)
         => IsGroupVolume(volumeName)
             ? volumeName[GroupPrefix.Length..]
@@ -534,15 +530,14 @@ internal static class CistaNasApiClientGroupRoutes
     {
         if (!IsGroupVolume(volumeName))
             return $"/api/v1/e2ee/{Uri.EscapeDataString(volumeName)}/{legacyOperation}";
-        string version = client.IsV6GroupVolume(volumeName) ? "v6" : "v5";
-        return $"/api/{version}/groups/{Uri.EscapeDataString(GetGroupName(volumeName))}/{groupOperation}";
+        return $"/api/v7/groups/{Uri.EscapeDataString(GetGroupName(volumeName))}/{groupOperation}";
     }
 
     public static string VolumeRoute(string volumeName, string operation)
         => FileRoute(volumeName, operation, operation);
 
-    public static string FileRoute(string volumeName, string v5Operation, string legacyOperation)
+    public static string FileRoute(string volumeName, string groupOperation, string legacyOperation)
         => IsGroupVolume(volumeName)
-            ? $"/api/v5/groups/{Uri.EscapeDataString(GetGroupName(volumeName))}/{v5Operation}"
+            ? $"/api/v7/groups/{Uri.EscapeDataString(GetGroupName(volumeName))}/{groupOperation}"
             : $"/api/v1/e2ee/{Uri.EscapeDataString(volumeName)}/{legacyOperation}";
 }

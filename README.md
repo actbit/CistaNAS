@@ -17,9 +17,7 @@ Volume-level encryption (server-side AES-XTS / E2EE AES-256-GCM), multi-user key
 - **Clients** — Browser (Blazor + Web Crypto API), Windows (Dokan.NET virtual filesystem), Android, WebDAV (rclone / RCX)
 - **Built-in viewers** — Windows previews mounted images and text in RAM. Android displays images, text, video, audio and PDF (Android 8+ for PDF), reading encrypted chunks or HTTP ranges on demand without decrypted file caches or external app sharing
 - **Journaling** — Crash recovery for write operations
-- **CistaNAS v3 crypto format** — Compatibility API for existing v3 data; its storage and protocol remain isolated
-- **CistaNAS v4 crypto format** — Current format for new v4 API usage, using Camellia-256-CCM for the server-side outer layer; v3 and older formats remain isolated
-- **CistaNAS v5 group transport format** — Uses Camellia-256-CCM as a group-authorized client–server transport wrapper and stores the inner E2EE chunks unchanged in S3
+- **CistaNAS v7 group transport format** — Uses Camellia-256-CCM as a group-authorized client–server transport wrapper and stores the inner E2EE chunks unchanged in S3
 - **WebDAV** — Direct access from external clients
 - **REST API** — `/api/v1` provides volume, file, auth, E2EE, and streaming endpoints
 - **Setup wizard** — Creates the admin user on first launch
@@ -194,26 +192,10 @@ Configure under the `CistaNas` section of `appsettings.json`.
     "Auth": {
       "Pbkdf2Iterations": 210000
     },
-    "V3": {
-      "Enabled": true,
-      "InstanceId": "cistanas-instance",
-      "CamelliaCcmValidated": true,
-      "HybridKemValidated": true,
-      "UnlockSessionMinutes": 60,
-      "SecretProtectorPurpose": "CistaNAS/v3/server-user-secret"
-    },
-    "V4": {
-      "Enabled": true,
-      "InstanceId": "cistanas-instance",
-      "CamelliaCcmValidated": true,
-      "HybridKemValidated": true,
-      "UnlockSessionMinutes": 60,
-      "SecretProtectorPurpose": "CistaNAS/v4/server-user-secret"
-    },
-    "V5": {
+    "V7": {
       "Enabled": true,
       "CamelliaCcmValidated": true,
-      "SecretProtectorPurpose": "CistaNAS/v5/group-transport-key"
+      "SecretProtectorPurpose": "CistaNAS/v7/group-transport-key"
     },
     "Volume": {
       "SectorSize": 4096,
@@ -260,32 +242,14 @@ Configure under the `CistaNas` section of `appsettings.json`.
 | `Auth:Argon2TimeCost` | Login hash Argon2id passes (default 4) |
 | `Auth:Argon2Parallelism` | Login hash Argon2id parallelism (default 4) |
 | `Auth:Pbkdf2Iterations` | (Legacy) PBKDF2 iterations for old password hashes; new hashes use Argon2id |
-| `V3:Enabled` | Enable the v3 compatibility API (default `true`); existing v3 volumes keep their current format |
-| `V3:InstanceId` | Instance identifier bound into v3 key derivation and associated data |
-| `V3:CamelliaCcmValidated` | Enable server-side Camellia-CCM for v3 (default `true`) |
-| `V3:HybridKemValidated` | Enable the hybrid KEM for v3 Shared mode (default `true`) |
-| `V3:UnlockSessionMinutes` | Maximum lifetime of a v3 server unlock session (default 60 minutes) |
-| `V4:Enabled` | Enable the independent v4 API and Camellia-CCM format (default `true`) |
-| `V4:InstanceId` | Instance identifier bound into v4 key derivation and associated data |
-| `V4:CamelliaCcmValidated` | Enable server-side Camellia-256-CCM for v4 (default `true`) |
-| `V4:HybridKemValidated` | Enable the hybrid KEM for v4 Shared mode (default `true`) |
-| `V4:UnlockSessionMinutes` | Maximum lifetime of a v4 server unlock session (default 60 minutes) |
-| `V5:Enabled` | Enable the v5 group transport API (default `true`) |
-| `V5:MaxConcurrentTransfers` | Concurrent chunk transfers per server process (default 2) |
-| `V5:MaxTransferMemoryMiB` | Server-side v5 transfer memory budget in MiB (default 512; minimum 256) |
-| `V5:TransferWaitSeconds` | Maximum time to acquire a slot (default 5 seconds) |
-| `V5:TransferTimeoutSeconds` | Transfer deadline including body I/O (default 120 seconds) |
-| `V5:RestoreId` | External recovery GUID shared by all nodes after a restore |
-| `V5:CamelliaCcmValidated` | Enable client–server Camellia-256-CCM for v5 (default `true`) |
-| `V5:SecretProtectorPurpose` | ASP.NET Data Protection purpose for server-protected v5 group transport keys |
-| `V6:Enabled` | Enable the v6 hybrid-KEM group transport API (default `true`) |
-| `V6:MaxConcurrentTransfers` | Concurrent v6 chunk transfers per server process (default 2) |
-| `V6:MaxTransferMemoryMiB` | Server-side v6 transfer memory budget in MiB (default 512; minimum 256) |
-| `V6:TransferWaitSeconds` | Maximum time to acquire a v6 transfer slot (default 5 seconds) |
-| `V6:TransferTimeoutSeconds` | v6 transfer deadline including body I/O (default 120 seconds) |
-| `V6:RestoreId` | External recovery GUID shared by all nodes after a v6 restore |
-| `V6:CamelliaCcmValidated` | Enable client–server Camellia-256-CCM for v6 (default `true`) |
-| `V6:SecretProtectorPurpose` | ASP.NET Data Protection purpose for server-protected v6 group transport keys |
+| `V7:Enabled` | Enable the v7 hybrid-KEM group transport API (default `true`) |
+| `V7:MaxConcurrentTransfers` | Concurrent v7 chunk transfers per server process (default 2) |
+| `V7:MaxTransferMemoryMiB` | Server-side v7 transfer memory budget in MiB (default 512; minimum 256) |
+| `V7:TransferWaitSeconds` | Maximum time to acquire a v7 transfer slot (default 5 seconds) |
+| `V7:TransferTimeoutSeconds` | v7 transfer deadline including body I/O (default 120 seconds) |
+| `V7:RestoreId` | External recovery GUID shared by all nodes after a v7 restore |
+| `V7:CamelliaCcmValidated` | Enable client–server Camellia-256-CCM for v7 (default `true`) |
+| `V7:SecretProtectorPurpose` | ASP.NET Data Protection purpose for server-protected v7 group transport keys |
 | `Volume:SectorSize` | AES-XTS sector size (multiple of 16) |
 | `Volume:KdfAlgorithm` | KEK derivation algorithm: `argon2id` (Argon2id+PBKDF2 composite, default) or `argon2id-raw` (Argon2id only, RFC 9106 standard composition) |
 | `Volume:KdfMemoryKiB` | KEK derivation Argon2id memory in KiB (default 65,536 = 64 MiB) |
@@ -475,120 +439,20 @@ The server stores only: public keys, wrapped GroupKeys / wrapped per-file DEKs, 
 (ciphertext) data. It never holds plaintext GroupKeys, DEKs, private keys, filenames, or
 content. E2EE volumes stay mounted with `masterKey: null` server-side.
 
-### CistaNAS v3 (crypto format v3)
+### CistaNAS V7 group sharing
 
-CistaNAS v3 is retained as a compatibility format for existing v3 data. New v4 API
-usage should use CistaNAS v4; v3 and v4 use separate storage and protocol identifiers.
-CistaNAS does not migrate old volumes or automatically switch between formats.
+V7 uses both sntrup761 and FrodoKEM-1344-SHAKE for transport keys and E2EE GroupKeys.
+The separate V3 and V4 crypto APIs and the V5 and V6 group APIs are retired. Export existing data before upgrading. There is no automatic
+conversion. Register V7 recipient keys and import into a new group volume.
+See the [migration notes](docs/CistaNAS-v7-hybrid-kem.md).
 
-v3 uses a password only to unlock independently separated purposes. The client does not
-persist a client secret, and authentication is separate from encryption unlock:
+v7 requires `expectedRevision` for commits, moves, deletions and other catalog changes. Missing revisions return HTTP 400 and conflicts return HTTP 409. Transport key rotation leaves previously distributed E2EE keys intact.
 
-```
-Password
-  └ Argon2id v1.3 → HKDF-SHA512
-      ├ AuthenticationKey       → login credential verifier
-      ├ ClientUnlockKey         → E2EE VolumeKey → per-file ClientFileDEK
-      │                            └ ChaCha20-Poly1305 (inner layer)
-      └ ServerUnlockKey         → server-only ServerUserSecret → ServerVolumeKey
-                                   └ ServerFileDEK → Camellia-256-CCM (outer layer)
-```
+Clients retain the revision they reviewed. Only a server response with HTTP 409 and `v7_transport_epoch_changed` permits one retry after a membership check and key refresh. Uploads also check the stored revision and hash under the write lease.
 
-- E2EE and server-side volume keys are independent CSPRNG-generated 256-bit keys
-- File keys are independent per-file keys; every layer uses random 96-bit nonces and 128-bit tags
-- Chunk and key-wrap AAD binds the instance, volume, user/file, chunk, revision, key epoch,
-  generation, cipher suite, payload length, and encryption layer
-- Server-side decryption removes only the outer layer; the client removes only the inner layer
-- Shared v3 mode uses the gated `sntrup761 + FrodoKEM-1344-SHAKE` candidate and has no automatic
-  single-KEM downgrade
+Before restoring a backup, stop all nodes. Set a fresh `CistaNas__V7__RestoreId` GUID outside the backup on every node. After restoring, run `dotnet CistaNAS.Web.dll --v7-restore-keys=true` once against the restored store. Keep the ID configured and resume service only after successful completion.
 
-#### v3 data-loss prevention
-
-v3 never publishes a partially written chunk. Each upload is written to a new immutable
-`{FileId}/v3/{GUID}` object, read back, and checked against its SHA-256 hash. Only after that
-verification does the server atomically replace the file manifest. If the upload or manifest
-commit fails, the previous manifest and its chunk remain current; an uncommitted object is
-not readable through the file. Missing, truncated, or hash-mismatched chunks fail closed
-instead of being returned as zero-filled or partial plaintext.
-
-This protects against interrupted writes and metadata/data ordering failures. It does not
-replace storage redundancy, snapshots, backups, or restore testing for disk failure,
-provider-wide outage, accidental deletion, or other physical data loss.
-
-### CistaNAS v4 (crypto format v4)
-
-CistaNAS v4 is an independent format exposed under `/api/v1/v4`. It keeps the v3
-storage and protocol isolated, and changes the server-side outer AEAD suite to
-Camellia-256-CCM. The v4 client and server use the v4 suite identifier and v4 chunk
-magic, so a v3 envelope cannot be accepted as v4. See
-[`docs/CistaNAS-v4-crypto-implementation.md`](docs/CistaNAS-v4-crypto-implementation.md)
-for the format and operational limits.
-
-### CistaNAS v5 (group transport)
-
-Clients use `/api/v5` to read and write group E2EE volumes named `group__{groupName}`. Clients encrypt and decrypt files locally. The server checks group membership and uses Camellia-256-CCM to protect chunks in transit.
-
-```mermaid
-sequenceDiagram
-    participant C as Client
-    participant S as v5 server
-    participant B as S3 / chunk store
-    C->>S: Write an E2EE chunk wrapped with the transport key
-    S->>S: Verify the epoch and authentication tag, then unwrap
-    S->>B: Store the unchanged E2EE chunk
-    C->>S: Request a chunk
-    S->>B: Read the chunk
-    B-->>S: Stored E2EE chunk
-    S-->>C: Wrap with the current transport key and return
-    C->>C: Verify the transport layer and decrypt the E2EE chunk
-```
-
-Adding or removing a member rotates the group transport key and advances its epoch. The server rejects uploads wrapped under an old epoch. Transport key rotation leaves stored chunks unchanged. It cannot revoke previously distributed E2EE keys or copies of downloaded files.
-
-**Upgrading** — Update the server and all clients together. The v5 restrictions also apply to group volumes with older headers. Regular v1 volumes and the v3 and v4 storage formats remain available.
-
-For new uploads, clients compare decrypted names and the server checks the catalog revision at commit time. On HTTP 409, refresh the listing and check the destination before retrying. Mounted volumes show existing duplicates under aliases beginning with `conflict-` or `conflict-dir-`.
-
-#### v5 protection boundaries
-
-TLS protects the connection, including login credentials and key distribution. HKDF separates directions and epochs so the transport layer detects chunk modification and substitution by intermediaries without the key. The shared key cannot authenticate an individual. Its disclosure allows decryption and forgery of the transport layer for that epoch. E2EE relies on independently protected client keys. A compromised server can delete or roll back data and modify the browser code it serves.
-
-v5 requires `expectedRevision` for commits, moves, deletions and other catalog changes. Missing revisions return HTTP 400 and conflicts return HTTP 409. Transport key rotation leaves previously distributed E2EE keys intact.
-
-Clients retain the revision they reviewed. Only a server response with HTTP 409 and `v5_transport_epoch_changed` permits one retry after a membership check and key refresh. Uploads also check the stored revision and hash under the write lease.
-
-#### v5 read consistency and plaintext memory
-
-Each v5 file has a `contentGeneration` in addition to per-chunk revisions and the catalog revision.
-Windows/Dokan handles, WASM downloads, and Android/iOS preview or streaming requests pin the generation
-seen when the read starts. If the file is replaced, deleted, resized, or any committed chunk is changed,
-the server returns HTTP 409 (`v5_read_content_generation_changed`). Clients fail closed and never expose
-a mixture of old and new generations. Unrelated file changes and transport-key rotation alone do not
-interrupt a read; membership authorization is still checked for every request.
-
-Plaintext is processed in RAM, chunk by chunk. CistaNAS does not create decrypted temporary files,
-persistent plaintext caches, or plaintext spill files under memory pressure. Sensitive buffers are cleared
-when released, and v5 transfer reservations are capacity-based rather than count-only. An explicitly
-selected download destination is user-controlled and is not covered by this guarantee.
-
-OS swap/hibernation, crash dumps, and caches owned by external applications cannot be completely controlled
-by CistaNAS. Encrypt or disable those facilities where required. As a conservative operating guideline,
-reserve at least `3 × concurrent transfers × maximum chunk size`, plus OS, application, HTTP, and storage
-headroom. For 66 MiB chunks at two concurrent transfers, 1 GiB or more of RAM is recommended for a server
-or desktop.
-
-The benchmark matrix uses identical conditions before and after a change: 4 MiB × 1, 16 MiB × 2,
-66 MiB × 2, 66 MiB × 2 × 5, 66 MiB × 2 × 100, and continuous transfers under a memory limit.
-See the PR body and `V5TransferBenchmark` output for measured allocation, resident memory, GC, CPU,
-throughput, latency, and post-transfer memory. Environments not actually exercised are reported as unverified.
-The current same-machine crypto-only run did not reduce cumulative allocation (56.0, 448.1,
-1848.0, 9240.1, and 184802.0 MiB for those five cases); the packet-mode Camellia-CCM library remains
-the limiting factor. Capacity-based transfer budgeting and buffer clearing are included, while a pooled
-or replacement CCM implementation is deferred to a separate performance PR.
-
-Before restoring a backup, stop all nodes. Set a fresh `CistaNas__V5__RestoreId` GUID outside the backup on every node. After restoring, run `dotnet CistaNAS.Web.dll --v5-restore-keys=true` once against the restored store. Keep the ID configured and resume service only after successful completion.
-
-[Group transport keys and storage details](docs/CistaNAS-v5-group-transport.md)
+[Group transport keys and storage details](docs/CistaNAS-v7-hybrid-kem.md)
 
 ## Media Streaming
 
@@ -666,29 +530,14 @@ data. New files must use the volume's current epoch. Existing v1 files remain
 readable and editable, but converting them to v2 requires re-encrypting their
 contents; `rewrap-file-keys` accepts existing v2 files only.
 
-### v3 API (new-format only)
+### v7 API (group transport only)
 
-The v3 endpoints are under `/api/v1/v3` and require the v3 feature gate. The main operations
-are password-derived login, crypto initialization/password change, volume unlock/lock, file
-creation, chunk upload/download, Identity Key registration, shared-member changes, and key
-rotation. v3 data must not be sent to the legacy `/api/v1/e2ee` endpoints, and legacy data
-must not be opened through v3.
-
-### v4 API (new-format only)
-
-The v4 endpoints are under `/api/v1/v4` and require the v4 feature gate. The v4 client API
-mirrors password-derived login, unlock, file, chunk, Identity Key, sharing, and key-rotation
-operations while using Camellia-256-CCM for the outer server layer. v4 data must not be sent
-to v3 or legacy E2EE endpoints.
-
-### v5 API (group transport only)
-
-Use `GET /api/v5/group-volumes` to list group volumes. The following paths are relative to `/api/v5/groups/{groupName}`.
+Use `GET /api/v7/group-volumes` to list group volumes. The following paths are relative to `/api/v7/groups/{groupName}`.
 
 | Method | Path | Operation |
 |---|---|---|
 | POST | `volume` | Create a volume |
-| GET | `transport-key` | Fetch the current transport key and epoch |
+| POST | `transport-key` | Exchange a hybrid public key for a wrapped transport key and epoch |
 | GET | `entries` | List files and directories with the catalog revision |
 | PUT / GET | `files/{fileId}/chunks/{chunkIndex}` | Write or read a chunk |
 | PATCH | `files/{fileId}/finalize` | Commit a write |
@@ -717,10 +566,6 @@ encryption tools such as rclone crypt can be used with regular server-side encry
 - **Error messages** — No credential information leakage (details only in security logs)
 - **Kestrel** — Request body limit 10 GiB, header timeout 30s
 - **Key zeroing** — In-memory keys (master key, KEK) are wiped with `CryptographicOperations.ZeroMemory`
-- **v3 fail-closed storage commits** — Immutable chunk objects, atomic manifests, read-back SHA-256 verification, and no zero-filled recovery for missing data
-- **v3 feature gates** — v3, Camellia-CCM, and hybrid KEM are enabled by default for new volumes and can be explicitly disabled; there is no automatic fallback
-- **v4 fail-closed storage commits** — Independent `v4/` metadata, immutable chunk objects, atomic manifests, read-back SHA-256 verification, and no zero-filled recovery for missing data
-- **v4 feature gates** — v4, Camellia-256-CCM, and hybrid KEM are independently gated; there is no automatic fallback to v3 or GCM
 
 ## Docker
 

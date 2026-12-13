@@ -181,7 +181,7 @@ public sealed partial class VolumesViewModel(AppServices app) : SessionViewModel
             operation.EnsureCurrent();
             var setup = await app.Session.Api.GetIdentitySetupAsync()
                 ?? throw new InvalidOperationException("このアカウントでは共有機能が無効です。");
-            bool isMlKem = string.Equals(setup.Algorithm, MlKemIdentityKey.Algorithm, StringComparison.OrdinalIgnoreCase);
+            bool isMlKem = CistaNAS.Shared.Crypto.V7IdentityKey.IsKem(setup.Algorithm);
             byte[] privateKey = isMlKem ? Array.Empty<byte>()
                 : (await app.EcdhKeys.DeriveVerifiedAsync(app.Session.Api, username, e2eePassword)).PrivateKeySec1;
             byte[] privateSeed = isMlKem
@@ -196,7 +196,7 @@ public sealed partial class VolumesViewModel(AppServices app) : SessionViewModel
                 {
                     try
                     {
-                        if (string.Equals(wrap.WrapType, MlKemIdentityKey.Algorithm, StringComparison.OrdinalIgnoreCase))
+                        if (CistaNAS.Shared.Crypto.V7IdentityKey.IsKem(wrap.WrapType))
                         {
                             if (wrap.KemCiphertext is null) continue;
                             groupKeys[wrap.Epoch] = E2eeV2.MlKemUnwrapGroupKey(wrap.Nonce, wrap.Ciphertext, wrap.Tag,
@@ -246,7 +246,7 @@ public sealed partial class VolumesViewModel(AppServices app) : SessionViewModel
         operation.EnsureCurrent();
 
         byte[] masterKeyV1;
-        if (string.Equals(wkV1.WrapType, MlKemIdentityKey.Algorithm, StringComparison.Ordinal))
+        if (CistaNAS.Shared.Crypto.V7IdentityKey.IsKem(wkV1.WrapType))
         {
             byte[] privateSeed = (await app.EcdhKeys.DeriveMlKemVerifiedAsync(app.Session.Api, username, e2eePassword)).PrivateSeed;
             try

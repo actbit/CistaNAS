@@ -27,7 +27,7 @@ public sealed class VolumeHeader
     /// 旧ヘッダでは値が無くても、予約済みの <see cref="GroupPrefix"/> で v5 専用と判定する。
     /// </summary>
     public const string V5GroupTransportProtocol = "v5-group-camellia";
-    public const string V6GroupTransportProtocol = "v6-group-hybrid-kem-camellia";
+    public const string V7GroupTransportProtocol = "v7-group-hybrid-kem-camellia";
 
     private static readonly JsonSerializerOptions JsonOptions = new() { WriteIndented = true };
 
@@ -118,11 +118,11 @@ public sealed class VolumeHeader
 
     public sealed class UserWrappedKey
     {
-        public string WrapType { get; set; } = "password"; // "password", "ecdh", or "ml-kem-768"
+        public string WrapType { get; set; } = "password"; // "password", "ecdh", "ml-kem-768", or V7IdentityKey.Algorithm
         public KdfParams Kdf { get; set; } = new();
         public WrappedKey WrappedMasterKey { get; set; } = new();
         public byte[]? EphemeralPublicKey { get; set; } // ECDH only: raw 65B uncompressed point
-        /// <summary>ML-KEM only: encapsulation ciphertext (1088B).</summary>
+        /// <summary>V7 hybrid or legacy ML-KEM encapsulation ciphertext.</summary>
         public byte[]? KemCiphertext { get; set; }
 
         /// <summary>
@@ -271,15 +271,15 @@ public sealed class VolumeHeader
     /// </summary>
     public bool RequiresV5GroupTransport =>
         string.Equals(TransportProtocol, V5GroupTransportProtocol, StringComparison.Ordinal)
-        || (IsE2ee && !RequiresV6GroupTransport
+        || (IsE2ee && !RequiresV7GroupTransport
             && Name.StartsWith(GroupPrefix, StringComparison.Ordinal));
 
-    /// <summary>v6 のハイブリッドKEMグループ transport を必須とするボリュームか。</summary>
-    public bool RequiresV6GroupTransport =>
-        string.Equals(TransportProtocol, V6GroupTransportProtocol, StringComparison.Ordinal);
+    /// <summary>v7 のハイブリッドKEMグループ transport を必須とするボリュームか。</summary>
+    public bool RequiresV7GroupTransport =>
+        string.Equals(TransportProtocol, V7GroupTransportProtocol, StringComparison.Ordinal);
 
-    /// <summary>旧データ面へ迂回できない、v5/v6いずれかのグループ transport を必須とするか。</summary>
-    public bool RequiresGroupTransport => RequiresV5GroupTransport || RequiresV6GroupTransport;
+    /// <summary>旧データ面へ迂回できない、v5/v7いずれかのグループ transport を必須とするか。</summary>
+    public bool RequiresGroupTransport => RequiresV5GroupTransport || RequiresV7GroupTransport;
 
     /// <summary>CipherAlgorithm 文字列をパースした実効値。旧未設定ヘッダは AES-256-XTS。</summary>
     public CistaNAS.Shared.Crypto.CipherAlgorithm EffectiveCipherAlgorithm =>

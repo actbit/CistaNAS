@@ -68,7 +68,7 @@ public sealed class EcdhKeyManager
         }
     }
 
-    /// <summary>ML-KEM-768 identity を導出し、登録済み公開鍵と照合する。</summary>
+    /// <summary>耐量子 KEM identity を導出し、登録済み公開鍵と照合する。</summary>
     public async Task<(byte[] PublicKey, byte[] PrivateSeed)> DeriveMlKemVerifiedAsync(
         CistaNasApiClient api, string username, string e2eePassword)
     {
@@ -76,12 +76,13 @@ public sealed class EcdhKeyManager
             throw new InvalidOperationException("E2EE Key Password を入力してください。");
         var setup = await api.GetIdentitySetupAsync()
             ?? throw new InvalidOperationException("このアカウントでは共有機能が無効です。");
-        if (!string.Equals(setup.Algorithm, MlKemIdentityKey.Algorithm, StringComparison.OrdinalIgnoreCase))
-            throw new NotSupportedException($"サーバーの identity 方式 '{setup.Algorithm ?? "unknown"}' は ML-KEM-768 ではありません。");
+        if (!CistaNAS.Shared.Crypto.V7IdentityKey.IsKem(setup.Algorithm))
+            throw new NotSupportedException($"サーバーの identity 方式 '{setup.Algorithm ?? "unknown"}' は 耐量子 KEM ではありません。");
         if (setup.DerivationVersion != MlKemIdentityKey.CurrentDerivationVersion)
-            throw new NotSupportedException($"サーバーの ML-KEM identity 導出バージョン (v{setup.DerivationVersion}) は未対応です。");
-        var (publicKey, privateSeed) = MlKemIdentityKey.DeriveKeyPair(
-            username, e2eePassword, setup.IdentitySalt, ToKdfSpec(setup.Kdf));
+            throw new NotSupportedException($"サーバーの KEM identity 導出バージョン (v{setup.DerivationVersion}) は未対応です。");
+        var (publicKey, privateSeed) = setup.Algorithm == V7IdentityKey.Algorithm
+            ? V7IdentityKey.DeriveKeyPair(username, e2eePassword, setup.IdentitySalt, ToKdfSpec(setup.Kdf))
+            : MlKemIdentityKey.DeriveKeyPair(username, e2eePassword, setup.IdentitySalt, ToKdfSpec(setup.Kdf));
         try
         {
             if (setup.PublicKey is not null
@@ -104,7 +105,7 @@ public sealed class EcdhKeyManager
     {
         var setup = await api.GetIdentitySetupAsync()
             ?? throw new InvalidOperationException("このアカウントでは共有機能が無効です。");
-        if (string.Equals(setup.Algorithm, MlKemIdentityKey.Algorithm, StringComparison.OrdinalIgnoreCase))
+        if (CistaNAS.Shared.Crypto.V7IdentityKey.IsKem(setup.Algorithm))
         {
             var (pqPublicKey, pqPrivateSeed) = await DeriveMlKemVerifiedAsync(api, username, e2eePassword);
             try

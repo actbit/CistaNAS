@@ -106,8 +106,8 @@ namespace CistaNAS.Web.Migrations.PostgreSql.Migrations
                         .HasColumnType("boolean");
 
                     b.Property<string>("PublicKey")
-                        .HasMaxLength(2048)
-                        .HasColumnType("character varying(2048)");
+                        .HasMaxLength(32768)
+                        .HasColumnType("character varying(32768)");
 
                     b.Property<string>("SecurityStamp")
                         .HasColumnType("text");

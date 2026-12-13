@@ -120,6 +120,8 @@ public static class E2eeV2
     public static (byte[] KemCiphertext, byte[] Nonce, byte[] Ciphertext, byte[] Tag) MlKemWrapGroupKey(
         byte[] groupKey, byte[] recipientPublicKey, string volumeId, int keyEpoch, string username)
     {
+        if (recipientPublicKey.Length == V7IdentityKey.PublicKeySize)
+            return V7IdentityKey.Wrap(groupKey, recipientPublicKey, volumeId, keyEpoch, username);
         var (kemCiphertext, sharedSecret) = MlKemIdentityKey.Encapsulate(recipientPublicKey);
         byte[] wrappingKey = E2eeCrypto.HkdfSha256(sharedSecret, Array.Empty<byte>(),
             Encoding.UTF8.GetBytes("CistaNAS-ML-KEM-768-ECIES-V2"), 32);
@@ -142,6 +144,8 @@ public static class E2eeV2
         byte[] nonce, byte[] ciphertext, byte[] tag, byte[] kemCiphertext,
         byte[] privateSeed, string volumeId, int keyEpoch, string username)
     {
+        if (privateSeed.Length == 32)
+            return V7IdentityKey.Unwrap(nonce, ciphertext, tag, kemCiphertext, privateSeed, volumeId, keyEpoch, username);
         byte[] sharedSecret = MlKemIdentityKey.Decapsulate(kemCiphertext, privateSeed);
         byte[] wrappingKey = E2eeCrypto.HkdfSha256(sharedSecret, Array.Empty<byte>(),
             Encoding.UTF8.GetBytes("CistaNAS-ML-KEM-768-ECIES-V2"), 32);

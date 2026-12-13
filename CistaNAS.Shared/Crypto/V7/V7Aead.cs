@@ -4,9 +4,9 @@ using Org.BouncyCastle.Crypto.Engines;
 using Org.BouncyCastle.Crypto.Modes;
 using Org.BouncyCastle.Crypto.Parameters;
 
-namespace CistaNAS.Shared.Crypto.V6;
+namespace CistaNAS.Shared.Crypto.V7;
 
-public static class V6Aead
+public static class V7Aead
 {
     internal static void Process(
         bool encrypt, ReadOnlySpan<byte> key, ReadOnlySpan<byte> nonce,
@@ -20,7 +20,7 @@ public static class V6Aead
         try
         {
             var parameters = new AeadParameters(
-                new KeyParameter(keyCopy), V6Constants.TagSize * 8,
+                new KeyParameter(keyCopy), V7Constants.TagSize * 8,
                 nonceCopy, aadCopy);
             cipher.Init(encrypt, parameters);
             if (cipher.ProcessPacket(input, output) != output.Length)
@@ -30,7 +30,7 @@ public static class V6Aead
         {
             CryptographicOperations.ZeroMemory(output);
             if (ex is InvalidCipherTextException)
-                throw new CryptographicException("v6 Camellia-CCM のタグ検証に失敗しました。", ex);
+                throw new CryptographicException("v7 Camellia-CCM のタグ検証に失敗しました。", ex);
             throw;
         }
         finally

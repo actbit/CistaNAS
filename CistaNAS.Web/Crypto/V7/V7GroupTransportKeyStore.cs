@@ -3,15 +3,15 @@ using System.Diagnostics.Metrics;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
-using CistaNAS.Shared.Crypto.V6;
+using CistaNAS.Shared.Crypto.V7;
 using CistaNAS.Web.Configuration;
 using CistaNAS.Web.Storage;
 using Microsoft.AspNetCore.DataProtection;
 using Microsoft.Extensions.Options;
 
-namespace CistaNAS.Web.Crypto.V6;
+namespace CistaNAS.Web.Crypto.V7;
 
-public sealed class V6GroupTransportKey : IDisposable
+public sealed class V7GroupTransportKey : IDisposable
 {
     public string GroupName { get; }
     public int Epoch { get; }
@@ -20,7 +20,7 @@ public sealed class V6GroupTransportKey : IDisposable
     internal int Messages { get; init; }
     internal long Bytes { get; init; }
 
-    public V6GroupTransportKey(string groupName, int epoch, byte[] key)
+    public V7GroupTransportKey(string groupName, int epoch, byte[] key)
     {
         GroupName = groupName;
         Epoch = epoch;
@@ -30,12 +30,12 @@ public sealed class V6GroupTransportKey : IDisposable
     public void Dispose() => CryptographicOperations.ZeroMemory(Key);
 }
 /// <summary>
-/// v6 の現在グループ通信鍵を保存する。S3上のE2EEデータやその鍵を変更するストアではない。
+/// v7 の現在グループ通信鍵を保存する。S3上のE2EEデータやその鍵を変更するストアではない。
 /// サーバーがHTTP上のCamelliaラッパーを外すための鍵だけをData Protectionで保護して保持する。
 /// </summary>
-public sealed class V6GroupTransportKeyStore
+public sealed class V7GroupTransportKeyStore
 {
-    private static readonly Meter Meter = new("CistaNAS.V6");
+    private static readonly Meter Meter = new("CistaNAS.V7");
     private static readonly JsonSerializerOptions JsonOptions = new() { WriteIndented = true };
     private readonly IStorageProvider _storage;
     private readonly System.Collections.Concurrent.ConcurrentDictionary<string, Credit> _credits = new();
@@ -47,17 +47,17 @@ public sealed class V6GroupTransportKeyStore
     private readonly IDataProtector _protector;
     private readonly TimeProvider _clock;
 
-    public V6GroupTransportKeyStore(
+    public V7GroupTransportKeyStore(
         IStorageProvider storage,
         IDataProtectionProvider dataProtectionProvider,
         IOptions<CistaNasOptions> options, TimeProvider? clock = null)
     {
         _clock = clock ?? TimeProvider.System;
         _storage = storage;
-        _protector = dataProtectionProvider.CreateProtector(options.Value.V6.SecretProtectorPurpose);
+        _protector = dataProtectionProvider.CreateProtector(options.Value.V7.SecretProtectorPurpose);
     }
 
-    public async Task<V6GroupTransportKey?> LoadAsync(string groupName, CancellationToken ct = default)
+    public async Task<V7GroupTransportKey?> LoadAsync(string groupName, CancellationToken ct = default)
     {
         ValidateGroupName(groupName);
         Reads.Add(1);
@@ -65,22 +65,22 @@ public sealed class V6GroupTransportKeyStore
         if (data is null) return null;
 
         var record = JsonSerializer.Deserialize<ProtectedGroupTransportKeyRecord>(data, JsonOptions)
-            ?? throw new InvalidDataException("v6 グループ通信鍵レコードを読み込めません。");
-        if (record.CryptoFormatVersion != V6Constants.CryptoFormatVersion
+            ?? throw new InvalidDataException("v7 グループ通信鍵レコードを読み込めません。");
+        if (record.CryptoFormatVersion != V7Constants.CryptoFormatVersion
             || !string.Equals(record.GroupName, groupName, StringComparison.Ordinal)
             || record.Epoch < 1
             || string.IsNullOrWhiteSpace(record.ProtectedKey))
-            throw new InvalidDataException("v6 グループ通信鍵レコードの形式が不正です。");
+            throw new InvalidDataException("v7 グループ通信鍵レコードの形式が不正です。");
 
-        if (record.Messages is < 0 or > V6Constants.MaxMessagesPerEpoch ||
-            record.Bytes is < 0 or > V6Constants.MaxBytesPerEpoch || record.Created < 0)
-            throw new InvalidDataException("Invalid v6 key counters.");
+        if (record.Messages is < 0 or > V7Constants.MaxMessagesPerEpoch ||
+            record.Bytes is < 0 or > V7Constants.MaxBytesPerEpoch || record.Created < 0)
+            throw new InvalidDataException("Invalid v7 key counters.");
         var protector = record.Created == 0 ? _protector : RecordProtector(record);
         byte[] key = protector.Unprotect(Convert.FromBase64String(record.ProtectedKey));
         try
         {
-            V6Constants.ValidateKey(key, "group transport key");
-            return new V6GroupTransportKey(groupName, record.Epoch, key)
+            V7Constants.ValidateKey(key, "group transport key");
+            return new V7GroupTransportKey(groupName, record.Epoch, key)
             { Created = record.Created, Messages = record.Messages, Bytes = record.Bytes };
         }
         catch
@@ -112,16 +112,16 @@ public sealed class V6GroupTransportKeyStore
         return new Guard(handle, acquired);
     }
 
-    public async Task<V6GroupTransportKey> EnsureAsync(string groupName, CancellationToken ct = default)
+    public async Task<V7GroupTransportKey> EnsureAsync(string groupName, CancellationToken ct = default)
     {
         ValidateGroupName(groupName);
         using IDisposable mutationLock = await EnterAsync(groupName, ct);
         return await EnsureLockedAsync(groupName, ct);
     }
 
-    internal async Task<V6GroupTransportKey> EnsureLockedAsync(string groupName, CancellationToken ct)
+    internal async Task<V7GroupTransportKey> EnsureLockedAsync(string groupName, CancellationToken ct)
     {
-        V6GroupTransportKey? existing = await LoadAsync(groupName, ct);
+        V7GroupTransportKey? existing = await LoadAsync(groupName, ct);
         if (existing is not null)
         {
             if (CanReserve(existing, _clock.GetUtcNow())) return existing;
@@ -131,18 +131,18 @@ public sealed class V6GroupTransportKeyStore
         return await CreateLockedAsync(groupName, 1, ct);
     }
 
-    internal static bool CanReserve(V6GroupTransportKey key, DateTimeOffset now)
+    internal static bool CanReserve(V7GroupTransportKey key, DateTimeOffset now)
     {
         long age = now.ToUnixTimeSeconds() - key.Created;
-        return key.Created > 0 && age >= 0 && age < V6Constants.MaxKeyAge.TotalSeconds
-            && key.Messages < V6Constants.MaxMessagesPerEpoch - 1
-            && key.Bytes < V6Constants.MaxBytesPerEpoch - V6Constants.MaxEnvelopeLength;
+        return key.Created > 0 && age >= 0 && age < V7Constants.MaxKeyAge.TotalSeconds
+            && key.Messages < V7Constants.MaxMessagesPerEpoch - 1
+            && key.Bytes < V7Constants.MaxBytesPerEpoch - V7Constants.MaxEnvelopeLength;
     }
 
     // Persist the debit before using the epoch. Cancellation never refunds a reservation.
-    internal async Task<V6GroupTransportKey> ReserveLockedAsync(string groupName, int bytes, CancellationToken ct)
+    internal async Task<V7GroupTransportKey> ReserveLockedAsync(string groupName, int bytes, CancellationToken ct)
     {
-        if (bytes is < 1 or > V6Constants.MaxEnvelopeLength) throw new ArgumentOutOfRangeException(nameof(bytes));
+        if (bytes is < 1 or > V7Constants.MaxEnvelopeLength) throw new ArgumentOutOfRangeException(nameof(bytes));
         var key = await EnsureLockedAsync(groupName, ct);
         try
         {
@@ -152,8 +152,8 @@ public sealed class V6GroupTransportKeyStore
             if (!_credits.TryGetValue(groupName, out var credit) || credit.Epoch != key.Epoch
                 || credit.Fingerprint != fingerprint || credit.Messages < 1 || credit.Bytes < bytes)
             {
-                int count = Math.Min(16, V6Constants.MaxMessagesPerEpoch - 1 - key.Messages);
-                long amount = Math.Min(Math.Max(16L * bytes, 1024 * 1024), V6Constants.MaxBytesPerEpoch - 1 - key.Bytes);
+                int count = Math.Min(16, V7Constants.MaxMessagesPerEpoch - 1 - key.Messages);
+                long amount = Math.Min(Math.Max(16L * bytes, 1024 * 1024), V7Constants.MaxBytesPerEpoch - 1 - key.Bytes);
                 await SaveAsync(groupName, key.Epoch, key.Key, ct, key.Created, key.Messages + count, key.Bytes + amount);
                 credit = new Credit(key.Epoch, fingerprint, count, amount);
                 Reservations.Add(1);
@@ -164,13 +164,13 @@ public sealed class V6GroupTransportKeyStore
         catch { key.Dispose(); throw; }
     }
 
-    private async Task<V6GroupTransportKey> CreateLockedAsync(string groupName, int epoch, CancellationToken ct)
+    private async Task<V7GroupTransportKey> CreateLockedAsync(string groupName, int epoch, CancellationToken ct)
     {
 
-        byte[] key = RandomNumberGenerator.GetBytes(V6Constants.KeySize);
+        byte[] key = RandomNumberGenerator.GetBytes(V7Constants.KeySize);
         try
         {
-            var created = new V6GroupTransportKey(groupName, epoch, key) { Created = _clock.GetUtcNow().ToUnixTimeSeconds() };
+            var created = new V7GroupTransportKey(groupName, epoch, key) { Created = _clock.GetUtcNow().ToUnixTimeSeconds() };
             await SaveAsync(groupName, epoch, key, ct, created.Created);
             return created;
         }
@@ -182,7 +182,7 @@ public sealed class V6GroupTransportKeyStore
     }
 
     /// <summary>
-    /// 既にv6を使用しているグループだけをローテーションする。
+    /// 既にv7を使用しているグループだけをローテーションする。
     /// 未使用グループに対しては鍵レコードを作らず、既存機能への副作用を避ける。
     /// </summary>
     public async Task<bool> RotateIfInitializedAsync(string groupName, CancellationToken ct = default)
@@ -213,8 +213,8 @@ public sealed class V6GroupTransportKeyStore
         return _storage.DeleteAsync(GroupPath(groupName), ct);
     }
 
-    private const string RestoreMarker = "v6/recovery/state";
-    private IDataProtector RecoveryProtector => _protector.CreateProtector("v6-restore-state");
+    private const string RestoreMarker = "v7/recovery/state";
+    private IDataProtector RecoveryProtector => _protector.CreateProtector("v7-restore-state");
 
     public async Task RequireRestoreCompleteAsync(string? restoreId, CancellationToken ct = default)
     {
@@ -222,56 +222,56 @@ public sealed class V6GroupTransportKeyStore
         if (marker is null && string.IsNullOrWhiteSpace(restoreId)) return;
         if (marker is null || !Guid.TryParse(restoreId, out var id) || id == Guid.Empty ||
             Encoding.UTF8.GetString(RecoveryProtector.Unprotect(marker)) != $"complete:{id:N}")
-            throw new InvalidOperationException("v6 復元後の通信鍵更新が未完了です。");
+            throw new InvalidOperationException("v7 復元後の通信鍵更新が未完了です。");
     }
 
     // Offline only. All servers sharing this store must be stopped during restoration.
     public async Task RotateRestoredKeysAsync(Guid restoreId, ILogger logger, CancellationToken ct = default)
     {
         if (restoreId == Guid.Empty) throw new ArgumentException("復元 ID が必要です。");
-        using var restoreLock = await _storage.AcquireLockAsync("v6/mutations/restore", ct);
+        using var restoreLock = await _storage.AcquireLockAsync("v7/mutations/restore", ct);
         async Task Mark(string state)
         {
             using var body = new MemoryStream(RecoveryProtector.Protect(Encoding.UTF8.GetBytes($"{state}:{restoreId:N}")));
             await _storage.WriteAtomicAsync(RestoreMarker, body, ct);
         }
         int count = 0;
-        logger.LogInformation("V6Restore {RestoreId} started", restoreId);
+        logger.LogInformation("V7Restore {RestoreId} started", restoreId);
         try
         {
             await Mark("pending");
-            foreach (string path in (await _storage.ListAsync("v6/groups/", ct)).Order(StringComparer.Ordinal))
+            foreach (string path in (await _storage.ListAsync("v7/groups/", ct)).Order(StringComparer.Ordinal))
             {
                 if (!path.EndsWith(".json", StringComparison.Ordinal)) continue;
-                var bytes = await _storage.ReadAsync(path, ct) ?? throw new InvalidDataException("Missing v6 key.");
+                var bytes = await _storage.ReadAsync(path, ct) ?? throw new InvalidDataException("Missing v7 key.");
                 var record = JsonSerializer.Deserialize<ProtectedGroupTransportKeyRecord>(bytes, JsonOptions);
                 if (record is null || GroupPath(record.GroupName) != path ||
                     !await RotateIfInitializedAsync(record.GroupName, ct))
-                    throw new InvalidDataException("Invalid restored v6 key.");
+                    throw new InvalidDataException("Invalid restored v7 key.");
                 count++;
-                logger.LogInformation("V6Restore {RestoreId} rotated {GroupHash}", restoreId, HashId(record.GroupName));
+                logger.LogInformation("V7Restore {RestoreId} rotated {GroupHash}", restoreId, HashId(record.GroupName));
             }
             await Mark("complete");
-            logger.LogInformation("V6Restore {RestoreId} completed, {Count} groups", restoreId, count);
+            logger.LogInformation("V7Restore {RestoreId} completed, {Count} groups", restoreId, count);
         }
         catch (Exception error)
         {
-            logger.LogError(error, "V6Restore {RestoreId} failed after {Count} groups", restoreId, count);
+            logger.LogError(error, "V7Restore {RestoreId} failed after {Count} groups", restoreId, count);
             throw;
         }
     }
 
     private IDataProtector RecordProtector(ProtectedGroupTransportKeyRecord record)
         => _protector.CreateProtector(FormattableString.Invariant(
-            $"v6/{HashId(record.GroupName)}/{record.Epoch}/{record.Created}/{record.Messages}/{record.Bytes}"));
+            $"v7/{HashId(record.GroupName)}/{record.Epoch}/{record.Created}/{record.Messages}/{record.Bytes}"));
 
     private async Task SaveAsync(string groupName, int epoch, byte[] key, CancellationToken ct,
         long created, int messages = 0, long bytes = 0)
     {
-        V6Constants.ValidateKey(key, nameof(key));
+        V7Constants.ValidateKey(key, nameof(key));
         var record = new ProtectedGroupTransportKeyRecord
         {
-            CryptoFormatVersion = V6Constants.CryptoFormatVersion,
+            CryptoFormatVersion = V7Constants.CryptoFormatVersion,
             GroupName = groupName, Epoch = epoch, Created = created, Messages = messages, Bytes = bytes
         };
         byte[] protectedKey = RecordProtector(record).Protect(key);
@@ -295,7 +295,7 @@ public sealed class V6GroupTransportKeyStore
     private static void ValidateGroupName(string groupName)
     {
         ArgumentException.ThrowIfNullOrEmpty(groupName);
-        if (groupName.Length > V6Constants.MaxGroupNameLength
+        if (groupName.Length > V7Constants.MaxGroupNameLength
             || groupName is "." or ".."
             || groupName.Any(char.IsControl)
             || groupName.Contains('/', StringComparison.Ordinal)
@@ -303,8 +303,8 @@ public sealed class V6GroupTransportKeyStore
             throw new ArgumentException("グループ名が不正です。", nameof(groupName));
     }
 
-    private static string GroupPath(string groupName) => $"v6/groups/{HashId(groupName)}.json";
-    private static string LockPath(string groupName) => $"v6/mutations/group/{HashId(groupName)}";
+    private static string GroupPath(string groupName) => $"v7/groups/{HashId(groupName)}.json";
+    private static string LockPath(string groupName) => $"v7/mutations/group/{HashId(groupName)}";
     private static string HashId(string value)
         => Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(value)));
 

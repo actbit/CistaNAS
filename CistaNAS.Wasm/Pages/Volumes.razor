@@ -60,19 +60,11 @@ else
                             </label>
                         </div>
                         <div class="form-check">
-                            <input type="radio" class="form-check-input" name="encMode" id="encGroupE2ee"
-                                   checked="@(_createModel.EncryptionMode == "group-e2ee")"
-                                   @onchange="@(() => _createModel.EncryptionMode = "group-e2ee")" />
-                            <label class="form-check-label" for="encGroupE2ee">
-                                グループ E2EE（V5互換）
-                            </label>
-                        </div>
-                        <div class="form-check">
-                            <input type="radio" class="form-check-input" name="encMode" id="encGroupE2eeV6"
-                                   checked="@(_createModel.EncryptionMode == "group-e2ee-v6")"
-                                   @onchange="@(() => _createModel.EncryptionMode = "group-e2ee-v6")" />
-                            <label class="form-check-label" for="encGroupE2eeV6">
-                                グループ E2EE（V6: sntrup761 + FrodoKEM-1344-SHAKE）
+                            <input type="radio" class="form-check-input" name="encMode" id="encGroupE2eeV7"
+                                   checked="@(_createModel.EncryptionMode == "group-e2ee-v7")"
+                                   @onchange="@(() => _createModel.EncryptionMode = "group-e2ee-v7")" />
+                            <label class="form-check-label" for="encGroupE2eeV7">
+                                グループ E2EE（V7: sntrup761 + FrodoKEM-1344-SHAKE）
                             </label>
                         </div>
                     </div>
@@ -88,13 +80,11 @@ else
                         パスワードを紛失するとデータを復旧できません。
                     </div>
                 }
-                else if (_createModel.Encrypted && _createModel.EncryptionMode is "group-e2ee" or "group-e2ee-v6")
+                else if (_createModel.Encrypted && _createModel.EncryptionMode == "group-e2ee-v7")
                 {
                     <div class="alert alert-info">
                         <strong>グループ E2EE ボリューム</strong>:
-                        @(_createModel.EncryptionMode == "group-e2ee-v6"
-                            ? "V6（sntrup761 + FrodoKEM-1344-SHAKE）で通信鍵を交換します。"
-                            : "V5互換の通信鍵交換を使用します。")
+                        V7（sntrup761 + FrodoKEM-1344-SHAKE）で通信鍵と GroupKey を共有します。
                         マスターキーはパスワードでラップし、メンバー追加時に公開鍵でラップします。
                     </div>
                 }
@@ -367,7 +357,7 @@ else
                             <hr />
                             <h6>耐量子鍵共有メンバー追加</h6>
                             <p class="form-text small">
-                                相手ユーザーが ML-KEM-768 公開鍵を登録している場合、耐量子鍵共有で共有します（旧 ECDH 公開鍵も互換対応）。
+                                グループ共有には相手の V7 公開鍵が必要です。
                                 初回のみ相手の公開鍵 fingerprint を記録し（TOFU）、以降は変更を検知して警告します。
                             </p>
                             @if (_shareKeyEpoch == 0)
@@ -565,9 +555,9 @@ else
             {
                 await HandleCreateE2ee();
             }
-            else if (_createModel.Encrypted && _createModel.EncryptionMode is "group-e2ee" or "group-e2ee-v6")
+            else if (_createModel.Encrypted && _createModel.EncryptionMode == "group-e2ee-v7")
             {
-                await HandleCreateGroupE2ee(_createModel.EncryptionMode == "group-e2ee-v6");
+                await HandleCreateGroupE2ee();
             }
             else
             {
@@ -590,13 +580,10 @@ else
         await VolumeApi.CreateE2eeAsync(_createModel.Name.Trim(), Auth.CurrentUsername, wrappedKey);
     }
 
-    private async Task HandleCreateGroupE2ee(bool useV6 = false)
+    private async Task HandleCreateGroupE2ee()
     {
         var ownerWrappedKey = await CreatePasswordWrappedKeyAsync(_createModel.Password, wrapType: "password");
-        if (useV6)
-            await VolumeApi.CreateV6GroupE2eeAsync(_createModel.Name.Trim(), ownerWrappedKey);
-        else
-            await VolumeApi.CreateGroupE2eeAsync(_createModel.Name.Trim(), ownerWrappedKey);
+        await VolumeApi.CreateV7GroupE2eeAsync(_createModel.Name.Trim(), ownerWrappedKey);
     }
 
     /// <summary>暗号化設定のキャッシュ（鍵導出スペック取得用）。取得失敗時はクライアント既定値。</summary>
@@ -672,14 +659,15 @@ else
     private static UserWrappedKey BuildMlKemWrappedKey(
         string kemCiphertextB64, string nonceB64, string ctB64, string tagB64)
     {
+        byte[] kem = Convert.FromBase64String(kemCiphertextB64);
         return new UserWrappedKey
         {
-            WrapType = CistaNAS.Shared.Crypto.MlKemIdentityKey.Algorithm,
-            KemCiphertext = Convert.FromBase64String(kemCiphertextB64),
+            WrapType = CistaNAS.Shared.Crypto.V7IdentityKey.WrapAlgorithm(kem.Length),
+            KemCiphertext = kem,
             Kdf = new() { Algorithm = "none" },
             WrappedMasterKey = new()
             {
-                Algorithm = "aes-256-gcm",
+                Algorithm = kem.Length == CistaNAS.Shared.Crypto.V7IdentityKey.CiphertextSize ? "camellia-256-ccm" : "aes-256-gcm",
                 Nonce = Convert.FromBase64String(nonceB64),
                 Ciphertext = Convert.FromBase64String(ctB64),
                 Tag = Convert.FromBase64String(tagB64),
@@ -952,6 +940,8 @@ else
 
             // TOFU pin 検証: 初回は fingerprint を記録、2 回目以降は一致検証。
             // 不一致時は中断し警告ダイアログを表示（自動的には新しい鍵を信頼しない）。
+            if (GroupTransportRegistry.IsGroupVolume(_shareTarget!))
+                CistaNAS.Shared.Crypto.V7IdentityKey.RequireRecipient(recipientKeyInfo?.Algorithm, Convert.FromBase64String(recipientPubKey));
             if (!await VerifyOrCreatePinAsync(username, recipientPubKey))
                 return;
 
@@ -971,7 +961,7 @@ else
                 var myWrap = gki.MyGroupKeys.FirstOrDefault(k => k.Epoch == gki.KeyEpoch)
                     ?? throw new Exception("自分宛ての現行 epoch GroupKey がありません。");
                 string groupKeyB64 = await UnwrapGroupKeyWithPasswordAsync(myWrap, gki.VolumeId, _grantGranterPassword);
-                if (string.Equals(recipientKeyInfo?.Algorithm, CistaNAS.Shared.Crypto.MlKemIdentityKey.Algorithm, StringComparison.OrdinalIgnoreCase))
+                if (CistaNAS.Shared.Crypto.V7IdentityKey.IsKem(recipientKeyInfo?.Algorithm))
                 {
                     var (kem, nonce, ct, tag) = await E2ee.MlKemWrapGroupKey(
                         groupKeyB64, recipientPubKey, gki.VolumeId, gki.KeyEpoch, username);
@@ -996,7 +986,7 @@ else
                 string mkHandle = await UnwrapMyMasterKeyAsync(wrappedKeyResp, _grantGranterPassword);
                 try
                 {
-                    if (string.Equals(recipientKeyInfo?.Algorithm, CistaNAS.Shared.Crypto.MlKemIdentityKey.Algorithm, StringComparison.OrdinalIgnoreCase))
+                    if (CistaNAS.Shared.Crypto.V7IdentityKey.IsKem(recipientKeyInfo?.Algorithm))
                     {
                         var (kem, nonce, ct, tag) = await E2ee.MlKemWrap(mkHandle, recipientPubKey);
                         wrapped = BuildMlKemWrappedKey(kem, nonce, ct, tag);
@@ -1131,9 +1121,11 @@ else
         {
             if (m.PublicKeyBase64 is null)
                 throw new Exception($"ユーザー '{m.Username}' の公開鍵が未登録のため GroupKey をローテーションできません。");
+            if (GroupTransportRegistry.IsGroupVolume(volumeName))
+                CistaNAS.Shared.Crypto.V7IdentityKey.RequireRecipient(m.Algorithm, Convert.FromBase64String(m.PublicKeyBase64));
             if (!await VerifyOrCreatePinAsync(m.Username, m.PublicKeyBase64))
                 return RotateResult.Aborted; // pin 不一致 — 中断（鍵の削除も行わない）
-            if (string.Equals(m.Algorithm, CistaNAS.Shared.Crypto.MlKemIdentityKey.Algorithm, StringComparison.OrdinalIgnoreCase))
+            if (CistaNAS.Shared.Crypto.V7IdentityKey.IsKem(m.Algorithm))
             {
                 var (kem, nonce, ct, tag) = await E2ee.MlKemWrapGroupKey(
                     newGroupKeyB64, m.PublicKeyBase64, volumeId, newEpoch, m.Username);

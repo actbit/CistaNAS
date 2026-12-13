@@ -1,16 +1,16 @@
 using System.Net;
 using System.Net.Http.Json;
 using CistaNAS.Client.Api;
-using CistaNAS.Shared.Crypto.V6;
+using CistaNAS.Shared.Crypto.V7;
 using CistaNAS.Wasm.Services;
 
 namespace CistaNAS.Tests;
 
-/// <summary>デスクトップ/モバイル共有クライアントとWASMのV6経路契約。</summary>
-public sealed class ClientV6RoutingTests
+/// <summary>デスクトップ/モバイル共有クライアントとWASMのV7経路契約。</summary>
+public sealed class ClientV7RoutingTests
 {
     [Fact]
-    public async Task CommonAndBrowserClientsUseV6ForV6GroupVolumes()
+    public async Task CommonAndBrowserClientsUseV7ForV7GroupVolumes()
     {
         using var handler = new RecordingHandler();
         using var http = new HttpClient(handler) { BaseAddress = new Uri("https://client.test/") };
@@ -22,26 +22,26 @@ public sealed class ClientV6RoutingTests
         _ = await common.ListVolumesDetailAsync();
         _ = await browserVolumes.ListAsync();
 
-        await common.MountAsync("group__team-v6");
-        await CistaNasApiClientVolumes.MountVolumeAsync(common, "group__team-v6", "ignored");
-        await browserVolumes.MountAsync("group__team-v6", "alice", null);
-        await common.RevokeAccessAsync("group__team-v6", "bob");
-        await browserVolumes.RevokeAccessAsync("group__team-v6", "bob");
-        await common.ListFilesAsync("group__team-v6");
-        await common.ListEntriesAsync("group__team-v6");
-        await Assert.ThrowsAsync<V6ReadIntegrityChangedException>(() =>
-            common.GetChunkHashAsync("group__team-v6", "file", 0, contentGeneration: 7));
-        await browserE2ee.ListFilesAsync("group__team-v6");
+        await common.MountAsync("group__team-v7");
+        await CistaNasApiClientVolumes.MountVolumeAsync(common, "group__team-v7", "ignored");
+        await browserVolumes.MountAsync("group__team-v7", "alice", null);
+        await common.RevokeAccessAsync("group__team-v7", "bob");
+        await browserVolumes.RevokeAccessAsync("group__team-v7", "bob");
+        await common.ListFilesAsync("group__team-v7");
+        await common.ListEntriesAsync("group__team-v7");
+        await Assert.ThrowsAsync<V7ReadIntegrityChangedException>(() =>
+            common.GetChunkHashAsync("group__team-v7", "file", 0, contentGeneration: 7));
+        await browserE2ee.ListFilesAsync("group__team-v7");
 
-        Assert.Equal(2, handler.Paths.Count(path => path == "POST /api/v6/groups/team-v6/revoke"));
-        Assert.Contains("POST /api/v6/groups/team-v6/mount", handler.Paths);
-        Assert.Contains("GET /api/v6/groups/team-v6/files", handler.Paths);
-        Assert.Contains("GET /api/v6/groups/team-v6/entries", handler.Paths);
+        Assert.Equal(2, handler.Paths.Count(path => path == "POST /api/v7/groups/team-v7/revoke"));
+        Assert.Contains("POST /api/v7/groups/team-v7/mount", handler.Paths);
+        Assert.Contains("GET /api/v7/groups/team-v7/files", handler.Paths);
+        Assert.Contains("GET /api/v7/groups/team-v7/entries", handler.Paths);
         Assert.Contains("7", handler.ContentGenerations);
         Assert.DoesNotContain(handler.Paths,
-            path => path.Contains("/api/v5/groups/team-v6", StringComparison.Ordinal));
+            path => path.Contains("/api/v5/groups/team-v7", StringComparison.Ordinal));
         Assert.DoesNotContain(handler.Paths,
-            path => path.Contains("/api/v1/e2ee/group__team-v6", StringComparison.Ordinal));
+            path => path.Contains("/api/v1/e2ee/group__team-v7", StringComparison.Ordinal));
     }
 
     private sealed class RecordingHandler : HttpMessageHandler
@@ -54,17 +54,17 @@ public sealed class ClientV6RoutingTests
         {
             string path = request.RequestUri!.AbsolutePath;
             Paths.Add($"{request.Method.Method} {path}");
-            if (request.Headers.TryGetValues(V6TransferProtocol.ContentGenerationHeader, out var generations))
+            if (request.Headers.TryGetValues(V7TransferProtocol.ContentGenerationHeader, out var generations))
                 ContentGenerations.Add(generations.Single());
             if (path.EndsWith("/chunk-hash/0", StringComparison.Ordinal))
                 return Task.FromResult(new HttpResponseMessage(HttpStatusCode.Conflict)
-                    { Content = JsonContent.Create(new { code = V6TransferProtocol.ReadIntegrityChanged }) });
+                    { Content = JsonContent.Create(new { code = V7TransferProtocol.ReadIntegrityChanged }) });
 
             if (request.Method == HttpMethod.Get && path == "/api/v1/volumes")
                 return Task.FromResult(Json(Array.Empty<object>()));
             if (request.Method == HttpMethod.Get && path == "/api/v5/group-volumes")
                 return Task.FromResult(new HttpResponseMessage(HttpStatusCode.NotFound));
-            if (request.Method == HttpMethod.Get && path == "/api/v6/group-volumes")
+            if (request.Method == HttpMethod.Get && path == "/api/v7/group-volumes")
                 return Task.FromResult(Json(new[] { GroupVolume() }));
             if (request.Method == HttpMethod.Post && path.EndsWith("/mount", StringComparison.Ordinal))
                 return Task.FromResult(Json(GroupVolume()));
@@ -80,12 +80,12 @@ public sealed class ClientV6RoutingTests
 
         private static object GroupVolume() => new
         {
-            name = "group__team-v6",
+            name = "group__team-v7",
             encrypted = true,
             encryptionMode = "group-e2ee",
             ownerUser = "alice",
             isMounted = true,
-            requiresV6GroupTransport = true,
+            requiresV7GroupTransport = true,
         };
 
         private static HttpResponseMessage Json(object value) =>
