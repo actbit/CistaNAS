@@ -156,7 +156,7 @@ public sealed class E2eeFileSystem : IDisposable, IAsyncDisposable
         var catalog = await GetCatalogAsync(force: true, ct);
         if (!catalog.Entries.TryGetValue(normalized, out var entry))
             throw new FileNotFoundException("エントリが見つかりません。", normalized);
-        if (CistaNasApiClient.IsV5GroupVolume(_volumeName) && confirmedRevision.HasValue && confirmedRevision != catalog.Revision)
+        if (_api.IsGroupTransportVolume(_volumeName) && confirmedRevision.HasValue && confirmedRevision != catalog.Revision)
             throw new IOException("削除確認後にカタログが変更されました。");
         if (expectedId is not null && entry.Id != expectedId)
             throw new IOException("削除対象が変更されました。");
@@ -343,20 +343,25 @@ public sealed class E2eeFileSystem : IDisposable, IAsyncDisposable
         byte[] fileKey, byte[] fileSalt, CancellationToken ct)
     {
         string fileId = handle.FileId ?? throw new IOException("ファイルIDが未確定です。");
-        var cached = _chunkCache.TryGet(fileId, index);
         var (hash, _) = await _api.GetChunkHashAsync(_volumeName, fileId, index,
             contentGeneration: handle.ContentGeneration);
+        var cached = _chunkCache.TryGet(fileId, index);
         if (cached is not null && hash is not null && string.Equals(cached.Value.Hash, hash, StringComparison.OrdinalIgnoreCase))
             return cached.Value.Data;
+        if (cached is not null) CryptographicOperations.ZeroMemory(cached.Value.Data);
 
         var (encrypted, revision, epoch) = await _api.DownloadChunkAsync(_volumeName, fileId, index, ct,
             contentGeneration: handle.ContentGeneration);
-        if (hash is null || !string.Equals(Convert.ToHexString(SHA256.HashData(encrypted)), hash, StringComparison.OrdinalIgnoreCase))
-            throw new E2eeIntegrityException("暗号文チャンクのハッシュ検証に失敗しました。");
-        int decryptEpoch = epoch > 0 ? epoch : handle.KeyEpoch;
-        byte[] plain = _keys.DecryptChunk(encrypted, fileKey, fileId, index, revision, decryptEpoch, fileSalt);
-        _chunkCache.Put(fileId, index, plain, hash);
-        return plain;
+        try
+        {
+            if (hash is null || !string.Equals(Convert.ToHexString(SHA256.HashData(encrypted)), hash, StringComparison.OrdinalIgnoreCase))
+                throw new E2eeIntegrityException("暗号文チャンクのハッシュ検証に失敗しました。");
+            int decryptEpoch = epoch > 0 ? epoch : handle.KeyEpoch;
+            byte[] plain = _keys.DecryptChunk(encrypted, fileKey, fileId, index, revision, decryptEpoch, fileSalt);
+            _chunkCache.Put(fileId, index, plain, hash);
+            return plain;
+        }
+        finally { CryptographicOperations.ZeroMemory(encrypted); }
     }
 
     internal void InvalidateCatalog()
