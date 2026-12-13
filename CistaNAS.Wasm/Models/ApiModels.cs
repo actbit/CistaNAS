@@ -22,7 +22,8 @@ public sealed record VolumeInfo(
     IReadOnlyList<string> AuthorizedGroups = null!,
     bool IsHome = false,
     Dictionary<string, string>? UserWrapTypes = null,
-    bool RequiresV5GroupTransport = false);
+    bool RequiresV5GroupTransport = false,
+    bool RequiresV6GroupTransport = false);
 
 /// <summary>ボリューム作成要求。</summary>
 public sealed record CreateVolumeRequest(string Name, string? Username = null, string? Password = null, bool Encrypted = true);

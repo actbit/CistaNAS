@@ -16,7 +16,9 @@ public static class CistaNasApiClientVolumes
         using var res = await http.PostAsJsonAsync("/api/v1/volumes", req, JsonOpts, ct);
         res.EnsureSuccessStatusCode();
         var json = await res.Content.ReadFromJsonAsync<JsonElement>(ct);
-        return ParseVolumeInfo(json);
+        var result = ParseVolumeInfo(json);
+        client.RegisterGroupTransport(result);
+        return result;
     }
 
     /// <summary>ボリュームをマウントする。</summary>
@@ -24,23 +26,25 @@ public static class CistaNasApiClientVolumes
     {
         var http = client._http;
         var req = new { password };
-        string path = CistaNasApiClientGroupRoutes.IsV5GroupVolume(name)
-            ? $"/api/v5/groups/{Uri.EscapeDataString(CistaNasApiClientGroupRoutes.GetGroupName(name))}/mount"
+        string path = client.IsGroupTransportVolume(name)
+            ? CistaNasApiClientGroupRoutes.VolumeRoute(client, name, "mount")
             : $"/api/v1/volumes/{Uri.EscapeDataString(name)}/mount";
-        using var res = CistaNasApiClientGroupRoutes.IsV5GroupVolume(name)
+        using var res = client.IsGroupTransportVolume(name)
             ? await http.PostAsJsonAsync(path, new { }, JsonOpts, ct)
             : await http.PostAsJsonAsync(path, req, JsonOpts, ct);
         res.EnsureSuccessStatusCode();
         var json = await res.Content.ReadFromJsonAsync<JsonElement>(ct);
-        return ParseVolumeInfo(json);
+        var result = ParseVolumeInfo(json);
+        client.RegisterGroupTransport(result);
+        return result;
     }
 
     /// <summary>ボリュームをロック（アンマウント）する。</summary>
     public static async Task LockVolumeAsync(this CistaNasApiClient client, string name)
     {
         var http = client._http;
-        string path = CistaNasApiClientGroupRoutes.IsV5GroupVolume(name)
-            ? $"/api/v5/groups/{Uri.EscapeDataString(CistaNasApiClientGroupRoutes.GetGroupName(name))}/volume/lock"
+        string path = client.IsGroupTransportVolume(name)
+            ? CistaNasApiClientGroupRoutes.VolumeRoute(client, name, "volume/lock")
             : $"/api/v1/volumes/{Uri.EscapeDataString(name)}/lock";
         var res = await http.PostAsync(path, null);
         res.EnsureSuccessStatusCode();
@@ -65,6 +69,7 @@ public static class CistaNasApiClientVolumes
                     await groupResponse.Content.ReadFromJsonAsync<JsonElement>(ct));
                 foreach (var volume in groupVolumes)
                 {
+                    client.RegisterGroupTransport(volume);
                     if (!result.Any(existing => string.Equals(existing.Name, volume.Name, StringComparison.Ordinal)))
                         result.Add(volume);
                 }
@@ -72,6 +77,24 @@ public static class CistaNasApiClientVolumes
         }
         catch (HttpRequestException) { /* v5未対応サーバーではv1一覧を維持 */ }
         catch (JsonException) { /* 旧サーバーの非v5応答ではv1一覧を維持 */ }
+
+        try
+        {
+            using var groupResponse = await http.GetAsync("/api/v6/group-volumes", ct);
+            if (groupResponse.IsSuccessStatusCode)
+            {
+                var groupVolumes = ParseVolumeDetails(
+                    await groupResponse.Content.ReadFromJsonAsync<JsonElement>(ct));
+                foreach (var volume in groupVolumes)
+                {
+                    client.RegisterGroupTransport(volume);
+                    if (!result.Any(existing => string.Equals(existing.Name, volume.Name, StringComparison.Ordinal)))
+                        result.Add(volume);
+                }
+            }
+        }
+        catch (HttpRequestException) { /* v6未対応サーバーでは既存一覧を維持 */ }
+        catch (JsonException) { /* 旧サーバーの非v6応答では既存一覧を維持 */ }
         return result;
     }
 
@@ -100,6 +123,8 @@ public static class CistaNasApiClientVolumes
                 IsHome = volume.TryGetProperty("isHome", out var home) && home.GetBoolean(),
                 RequiresV5GroupTransport = volume.TryGetProperty("requiresV5GroupTransport", out var v5)
                     && v5.GetBoolean(),
+                RequiresV6GroupTransport = volume.TryGetProperty("requiresV6GroupTransport", out var v6)
+                    && v6.GetBoolean(),
             });
         }
         return result;
@@ -120,8 +145,8 @@ public static class CistaNasApiClientVolumes
     public static async Task DeleteVolumeAsync(this CistaNasApiClient client, string name)
     {
         var http = client._http;
-        string path = CistaNasApiClientGroupRoutes.IsV5GroupVolume(name)
-            ? $"/api/v5/groups/{Uri.EscapeDataString(CistaNasApiClientGroupRoutes.GetGroupName(name))}/volume"
+        string path = client.IsGroupTransportVolume(name)
+            ? CistaNasApiClientGroupRoutes.VolumeRoute(client, name, "volume")
             : $"/api/v1/volumes/{Uri.EscapeDataString(name)}";
         var res = await http.DeleteAsync(path);
         res.EnsureSuccessStatusCode();
@@ -146,8 +171,8 @@ public static class CistaNasApiClientVolumes
     {
         var http = client._http;
         var req = new { targetUsername };
-        string path = CistaNasApiClientGroupRoutes.IsV5GroupVolume(name)
-            ? CistaNasApiClientGroupRoutes.VolumeRoute(name, "revoke")
+        string path = client.IsGroupTransportVolume(name)
+            ? CistaNasApiClientGroupRoutes.VolumeRoute(client, name, "revoke")
             : $"/api/v1/volumes/{Uri.EscapeDataString(name)}/revoke";
         using var res = await http.PostAsJsonAsync(path, req, JsonOpts);
         res.EnsureSuccessStatusCode();
@@ -184,6 +209,8 @@ public static class CistaNasApiClientVolumes
             OwnerUser = json.TryGetProperty("ownerUser", out var owner) ? owner.GetString() ?? "" : "",
             RequiresV5GroupTransport = json.TryGetProperty("requiresV5GroupTransport", out var v5)
                 && v5.GetBoolean(),
+            RequiresV6GroupTransport = json.TryGetProperty("requiresV6GroupTransport", out var v6)
+                && v6.GetBoolean(),
         };
     }
 }
@@ -199,6 +226,7 @@ public class VolumeInfo
     public bool IsMounted { get; set; }
     public string OwnerUser { get; set; } = "";
     public bool RequiresV5GroupTransport { get; set; }
+    public bool RequiresV6GroupTransport { get; set; }
 }
 
 /// <summary>ボリューム詳細情報（一覧表示用）。</summary>

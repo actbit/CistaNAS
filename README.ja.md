@@ -272,6 +272,14 @@ dotnet run --project CistaNAS.Client -- https://localhost:5001 admin mypassword 
 | `V5:RestoreId` | 復元時に全ノードで共有する外部管理の GUID |
 | `V5:CamelliaCcmValidated` | v5 クライアント–サーバー間 Camellia-256-CCM を有効化（デフォルト `true`） |
 | `V5:SecretProtectorPurpose` | v5 グループ通信鍵をサーバー側で保護するData Protection purpose |
+| `V6:Enabled` | v6 ハイブリッドKEMグループ通信APIを有効化（デフォルト `true`） |
+| `V6:MaxConcurrentTransfers` | サーバープロセスあたりのv6同時チャンク転送数（既定 2） |
+| `V6:MaxTransferMemoryMiB` | サーバー側v6転送メモリ予算（MiB、既定 512、最小 256） |
+| `V6:TransferWaitSeconds` | v6転送枠の待機上限（既定 5 秒） |
+| `V6:TransferTimeoutSeconds` | 本文の読み書きを含むv6転送期限（既定 120 秒） |
+| `V6:RestoreId` | v6復元時に全ノードで共有する外部管理のGUID |
+| `V6:CamelliaCcmValidated` | v6クライアント–サーバー間 Camellia-256-CCM を有効化（デフォルト `true`） |
+| `V6:SecretProtectorPurpose` | v6グループ通信鍵をサーバー側で保護するData Protection purpose |
 | `Volume:SectorSize` | 旧AES-XTS互換用のセクタサイズ（16 の倍数）。新規サーバー暗号化は認証付きチャンク方式 |
 | `Volume:KdfAlgorithm` | KEK 導出アルゴリズム: `argon2id`（Argon2id+PBKDF2 合成、デフォルト）or `argon2id-raw`（Argon2id 単独、RFC 9106 標準構成） |
 | `Volume:KdfMemoryKiB` | KEK 導出の Argon2id メモリ量 KiB（デフォルト 65,536 = 64 MiB） |

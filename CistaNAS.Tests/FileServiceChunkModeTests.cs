@@ -96,6 +96,7 @@ public class FileServiceChunkModeTests : IAsyncDisposable
         services.AddSingleton(io);
         services.AddDataProtection();
         services.AddSingleton<V5GroupTransportKeyStore>();
+        services.AddSingleton<CistaNAS.Web.Crypto.V6.V6GroupTransportKeyStore>();
 
         services.AddScoped<AccountService>();
         services.AddScoped<AuthService>();

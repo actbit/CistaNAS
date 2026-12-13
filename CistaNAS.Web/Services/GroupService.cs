@@ -1,4 +1,5 @@
 using CistaNAS.Web.Crypto.V5;
+using CistaNAS.Web.Crypto.V6;
 using CistaNAS.Web.Identity;
 using CistaNAS.Web.Models;
 using CistaNAS.Web.Storage;
@@ -15,6 +16,7 @@ public sealed class GroupService(
     AppDbContext db,
     IServiceScopeFactory scopeFactory,
     V5GroupTransportKeyStore v5TransportKeys,
+    V6GroupTransportKeyStore v6TransportKeys,
     VolumeMetadataStore metadata)
 {
     public static void ValidateGroupName(string groupName)
@@ -100,6 +102,7 @@ public sealed class GroupService(
         // v5 の通信鍵を残したまま同名グループを再作成すると、旧グループの
         // Camellia 通信鍵が再利用されるため、DB削除より先に破棄する。
         await v5TransportKeys.DeleteLockedAsync(groupName);
+        await v6TransportKeys.DeleteAsync(groupName);
         db.Groups.Remove(group);
         await db.SaveChangesAsync();
     }
@@ -119,6 +122,7 @@ public sealed class GroupService(
             throw new InvalidOperationException($"ユーザー '{username}' は既にメンバーです。");
 
         await v5TransportKeys.RotateLockedAsync(groupName);
+        await v6TransportKeys.RotateIfInitializedAsync(groupName);
         group.Members.Add(new GroupMemberEntity { Username = username });
         await db.SaveChangesAsync();
     }
@@ -138,6 +142,7 @@ public sealed class GroupService(
             ?? throw new InvalidOperationException($"ユーザー '{username}' はメンバーではありません。");
 
         await v5TransportKeys.RotateLockedAsync(groupName);
+        await v6TransportKeys.RotateIfInitializedAsync(groupName);
         db.GroupMembers.Remove(member);
         await db.SaveChangesAsync();
     }
@@ -164,6 +169,7 @@ public sealed class GroupService(
                 {
                     guards.Push(await v5TransportKeys.EnterAsync(groupName));
                     await v5TransportKeys.RotateLockedAsync(groupName);
+                    await v6TransportKeys.RotateIfInitializedAsync(groupName);
                 }
                 db.GroupMembers.RemoveRange(memberships);
                 await db.SaveChangesAsync();

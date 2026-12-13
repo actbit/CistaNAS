@@ -7,6 +7,7 @@ using CistaNAS.Client.Api;
 using CistaNAS.Client.Security;
 using CistaNAS.Shared.Crypto;
 using CistaNAS.Shared.Crypto.V5;
+using CistaNAS.Shared.Crypto.V6;
 using DokanNet;
 
 namespace CistaNAS.Client;
@@ -1482,7 +1483,7 @@ public sealed class CistaNasFileSystem : IDokanOperations, IDisposable
             bytesRead = result.Item2;
             return result.Item1;
         }
-        catch (V5ReadIntegrityChangedException)
+        catch (Exception exception) when (exception is V5ReadIntegrityChangedException or V6ReadIntegrityChangedException)
         {
             RemoveFileChunksFromPool(fileId);
             _cache.TryRemove(fileId, out _);
@@ -1932,7 +1933,7 @@ public sealed class CistaNasFileSystem : IDokanOperations, IDisposable
 
     private long? GetE2eeFinalizeExpectedRevision()
     {
-        if (!CistaNasApiClient.IsV5GroupVolume(_volumeName)) return null;
+        if (!_api.IsGroupTransportVolume(_volumeName)) return null;
         return _api.ListEntriesAsync(_volumeName).GetAwaiter().GetResult().Revision;
     }
 
@@ -2201,7 +2202,7 @@ public sealed class CistaNasFileSystem : IDokanOperations, IDisposable
                     FileId = fileId!,
                     ChunkCount = chunkCount,
                     PlainLength = plainLength,
-                    ContentGeneration = CistaNasApiClient.IsV5GroupVolume(_volumeName) ? 1 : 0,
+                    ContentGeneration = _api.IsGroupTransportVolume(_volumeName) ? 1 : 0,
                     KeyEpoch = keyEpoch,
                     WrappedFileKey = localWrappedFileKey, // v2: 自分で wrap した DEK ラップ（差分保存時に再利用）
                 };
@@ -2217,7 +2218,7 @@ public sealed class CistaNasFileSystem : IDokanOperations, IDisposable
                     // ゼロ化されるため昇格側で複製される。初期リースは上の finally で解放済みのため、
                     // 次回 persist の EnsureWriteLease で改めて取得する。
                     ws.PromoteToExisting(fileId!, dek!, fileSalt, keyEpoch, VolumeIdString, chunkCount, plainLength,
-                        CistaNasApiClient.IsV5GroupVolume(_volumeName) ? 1 : 0);
+                        _api.IsGroupTransportVolume(_volumeName) ? 1 : 0);
                 }
                 finally { ws.Gate.Release(); }
             }
@@ -2321,7 +2322,7 @@ public sealed class CistaNasFileSystem : IDokanOperations, IDisposable
             {
                 cache.ChunkCount = finalizeChunkCount;
                 cache.PlainLength = newPlainLength;
-                if (CistaNasApiClient.IsV5GroupVolume(_volumeName))
+                if (_api.IsGroupTransportVolume(_volumeName))
                     cache.ContentGeneration = checked(Math.Max(1, cache.ContentGeneration + 1));
             }
             ws.AdvanceContentGeneration();

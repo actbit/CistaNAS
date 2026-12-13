@@ -338,8 +338,8 @@ public sealed partial class VolumeService : IAsyncDisposable
             h.AuthorizedGroups.ToList(),
             name.StartsWith(VolumeHeader.HomePrefix, StringComparison.Ordinal),
             wrapTypes,
-            h.RequiresV5GroupTransport
-                || (h.IsE2ee && name.StartsWith(VolumeHeader.GroupPrefix, StringComparison.Ordinal)));
+            h.RequiresV5GroupTransport,
+            h.RequiresV6GroupTransport);
     }
 
     private string VolumeDir(string name) => Path.Combine(_volumeDataPath, name);

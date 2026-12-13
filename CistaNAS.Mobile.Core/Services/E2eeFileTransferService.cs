@@ -358,7 +358,7 @@ public sealed class E2eeFileTransferService(CistaNasApiClient api, E2eeSession e
     private async Task<long?> CheckRootNameAsync(string volumeName, string name, byte[]? masterKey,
         E2eeV2VolumeState? state, CancellationToken ct)
     {
-        if (!CistaNasApiClient.IsV5GroupVolume(volumeName)) return null;
+        if (!api.IsGroupTransportVolume(volumeName)) return null;
         var catalog = await api.ListEntriesAsync(volumeName, ct);
         void Check(string encrypted, int epoch)
         {
