@@ -22,7 +22,7 @@ namespace CistaNAS.Tests;
 public sealed class V5FilePersistenceTests
 {
     const string user = "alice", name = "review";
-    sealed class ServiceAdapter(V5TransportService srv) : HttpMessageHandler
+    internal sealed class ServiceAdapter(V5TransportService srv) : HttpMessageHandler
     {
         public bool Interrupt;
         public bool LoseFinalizeResponse;
