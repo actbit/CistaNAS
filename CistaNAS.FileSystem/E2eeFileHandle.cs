@@ -136,17 +136,23 @@ public sealed class E2eeFileHandle : IAsyncDisposable, IDisposable
 
                 int segmentLength = Math.Min(buffer.Length - copied,
                     checked((int)Math.Min(_fs.ChunkSizeValue - chunkOffset, _length - absolute)));
-                int available = chunkOffset < chunk.Length
-                    ? Math.Min(segmentLength, chunk.Length - chunkOffset)
-                    : 0;
-                if (available > 0)
+                try
                 {
-                    chunk.AsMemory(chunkOffset, available).CopyTo(buffer[copied..]);
+                    int available = chunkOffset < chunk.Length
+                        ? Math.Min(segmentLength, chunk.Length - chunkOffset)
+                        : 0;
+                    if (available > 0)
+                    {
+                        chunk.AsMemory(chunkOffset, available).CopyTo(buffer[copied..]);
+                    }
+                    if (available < segmentLength)
+                        buffer.Span.Slice(copied + available, segmentLength - available).Clear();
+                    copied += segmentLength;
                 }
-                if (available < segmentLength)
-                    buffer.Span.Slice(copied + available, segmentLength - available).Clear();
-                copied += segmentLength;
-                if (temporary is not null) CryptographicOperations.ZeroMemory(temporary);
+                finally
+                {
+                    if (temporary is not null) CryptographicOperations.ZeroMemory(temporary);
+                }
             }
             return copied;
         }
