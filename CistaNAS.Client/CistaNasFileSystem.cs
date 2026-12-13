@@ -400,6 +400,7 @@ public sealed class CistaNasFileSystem : IDokanOperations, IDisposable
         private byte[]? _existingFileKey;
         private int _existingChunkCount;
         private long _existingPlainLength;
+        private long _existingContentGeneration;
         private long _preservedLength;
         private long _truncateVersion, _uploadTruncateVersion;
         // crypto format v2: 既存チャンク復号に使う鍵 epoch（0 = v1）と volumeId（AAD bind 用）
@@ -421,6 +422,7 @@ public sealed class CistaNasFileSystem : IDokanOperations, IDisposable
 
                     _existingChunkCount = cache.ChunkCount;
                     _existingPlainLength = cache.PlainLength;
+                    _existingContentGeneration = cache.ContentGeneration;
                     _preservedLength = cache.PlainLength;
                     _existingFileKeyEpoch = cache.KeyEpoch;
                     _existingVolumeId = fs.VolumeIdString;
@@ -437,7 +439,8 @@ public sealed class CistaNasFileSystem : IDokanOperations, IDisposable
                         _existingFileKey = fs.UnwrapFileKeyV2(cache);
                         if (_existingChunkCount > 0)
                         {
-                            var (enc0, _, _) = fs._api.DownloadChunkAsync(fs._volumeName, existingFileId, 0).GetAwaiter().GetResult();
+                            var (enc0, _, _) = fs._api.DownloadChunkAsync(fs._volumeName, existingFileId, 0,
+                                contentGeneration: _existingContentGeneration).GetAwaiter().GetResult();
                             if (enc0.Length <= E2eeCrypto.SaltSize)
                                 throw new InvalidDataException("既存E2EEファイルの先頭チャンクが不正です。");
                             var salt0 = new byte[E2eeCrypto.SaltSize];
@@ -456,7 +459,8 @@ public sealed class CistaNasFileSystem : IDokanOperations, IDisposable
                     {
                         // 部分更新のRMWには既存鍵が必須。取得失敗を新規チャンク扱いすると
                         // 未変更部分をゼロで上書きするため、書き込み開始自体を失敗させる。
-                        var (enc0, _, _) = fs._api.DownloadChunkAsync(fs._volumeName, existingFileId, 0).GetAwaiter().GetResult();
+                        var (enc0, _, _) = fs._api.DownloadChunkAsync(fs._volumeName, existingFileId, 0,
+                            contentGeneration: _existingContentGeneration).GetAwaiter().GetResult();
                         if (enc0.Length <= E2eeCrypto.SaltSize)
                             throw new InvalidDataException("既存E2EEファイルの先頭チャンクが不正です。");
 
@@ -494,6 +498,7 @@ public sealed class CistaNasFileSystem : IDokanOperations, IDisposable
         public byte[]? ExistingFileKey => _existingFileKey;
         public int ExistingChunkCount => _existingChunkCount;
         public long ExistingPlainLength => _existingPlainLength;
+        internal long ExistingContentGeneration => _existingContentGeneration;
         internal long PreservedLength => _preservedLength;
         /// <summary>crypto format v2: 既存チャンク復号に使う鍵 epoch（0 = v1）。RMW 用。</summary>
         public int ExistingFileKeyEpoch => _existingFileKeyEpoch;
@@ -548,11 +553,12 @@ public sealed class CistaNasFileSystem : IDokanOperations, IDisposable
         /// 実質全ゼロ上書き）しないよう「既存ファイル」状態へ昇格する。
         /// </summary>
         internal void PromoteToExisting(string fileId, byte[] fileKey, byte[] fileSalt, int keyEpoch,
-            string? volumeId, int chunkCount, long plainLength)
+            string? volumeId, int chunkCount, long plainLength, long contentGeneration)
         {
             ExistingFileId = fileId;
             _existingChunkCount = chunkCount;
             _existingPlainLength = plainLength;
+            _existingContentGeneration = contentGeneration;
             // 呼び出し元の finally で fileKey（dek）がゼロ化されるため複製する。
             // fileSalt は所有権ごと渡す（Dispose でゼロクリアされる）。
             _existingFileKey = (byte[])fileKey.Clone();
@@ -560,6 +566,9 @@ public sealed class CistaNasFileSystem : IDokanOperations, IDisposable
             _existingFileKeyEpoch = keyEpoch;
             _existingVolumeId = volumeId;
         }
+
+        internal void AdvanceContentGeneration()
+            => _existingContentGeneration = checked(Math.Max(1, _existingContentGeneration + 1));
 
         public override long CurrentSize
         {
@@ -738,7 +747,7 @@ public sealed class CistaNasFileSystem : IDokanOperations, IDisposable
                 && _existingFileKey is not null && _existingFileSalt is not null)
             {
                 byte[] chunk = Fs.LoadPlainChunkForWrite(ExistingFileId, ci, _existingFileKey, _existingFileSalt,
-                    _existingFileKeyEpoch, _existingVolumeId);
+                    _existingFileKeyEpoch, _existingVolumeId, _existingContentGeneration);
                 // SetEndOfFile で切り詰め宣言中の場合、宣言サイズ以降の旧サーバー内容を
                 // バッファへ取り込まない。取り込むと切り詰め後の拡張書き込み（RMW）で
                 // 切り詰め点〜書き込み位置の隙間に旧内容が復活する
@@ -1182,7 +1191,8 @@ public sealed class CistaNasFileSystem : IDokanOperations, IDisposable
                          && e2ee.ExistingFileKey is not null && e2ee.ExistingFileSalt is not null)
                 {
                     chunk = LoadPlainChunkForWrite(e2ee.ExistingFileId, ci, e2ee.ExistingFileKey,
-                        e2ee.ExistingFileSalt, e2ee.ExistingFileKeyEpoch, e2ee.ExistingVolumeId);
+                        e2ee.ExistingFileSalt, e2ee.ExistingFileKeyEpoch, e2ee.ExistingVolumeId,
+                        e2ee.ExistingContentGeneration);
                     // GetOrLoadChunk（RMW 書き込み側）と同じ規約: 切り詰め宣言中は
                     // 宣言サイズ以降の旧サーバー内容をバッファへ取り込まない（round 5 H4）。
                     if (e2ee.PreservedLength < e2ee.ExistingPlainLength)
@@ -1905,6 +1915,12 @@ public sealed class CistaNasFileSystem : IDokanOperations, IDisposable
         lock (_statsLock) { _cachedStats = null; }
     }
 
+    private long? GetE2eeFinalizeExpectedRevision()
+    {
+        if (!CistaNasApiClient.IsV5GroupVolume(_volumeName)) return null;
+        return _api.ListEntriesAsync(_volumeName).GetAwaiter().GetResult().Revision;
+    }
+
     // 非E2EE: 汚れた範囲を PATCH（差分保存）。Critical-3 と同様、DELETE は呼ばない。
     // 切り詰め（SetEndOfFile での縮小）が入った場合は PATCH では長さを縮められないため、
     // サーバー内容 + ダーティレンジを合成した全体 PUT で確定する。
@@ -2132,7 +2148,9 @@ public sealed class CistaNasFileSystem : IDokanOperations, IDisposable
                 // FinalizeFile で長さ確定。新規ファイルでも切り詰め宣言（SetEndOfFile）が
                 // ある場合は ChunkCount を渡してサーバー側も確実に論理切り詰めさせる。
                 finalizeStarted = true;
-                _api.FinalizeNewFileAsync(_volumeName, fileId!, encLength, writeLease!, chunkCount).GetAwaiter().GetResult();
+                long? expectedRevision = GetE2eeFinalizeExpectedRevision();
+                _api.FinalizeNewFileAsync(_volumeName, fileId!, encLength, writeLease!, chunkCount,
+                    expectedRevision).GetAwaiter().GetResult();
                 finalized = true;
             }
             catch
@@ -2168,6 +2186,7 @@ public sealed class CistaNasFileSystem : IDokanOperations, IDisposable
                     FileId = fileId!,
                     ChunkCount = chunkCount,
                     PlainLength = plainLength,
+                    ContentGeneration = CistaNasApiClient.IsV5GroupVolume(_volumeName) ? 1 : 0,
                     KeyEpoch = keyEpoch,
                     WrappedFileKey = localWrappedFileKey, // v2: 自分で wrap した DEK ラップ（差分保存時に再利用）
                 };
@@ -2182,7 +2201,8 @@ public sealed class CistaNasFileSystem : IDokanOperations, IDisposable
                     // 「既存ファイル」へ昇格し、次回から差分保存させる。fileKey は外側の finally で
                     // ゼロ化されるため昇格側で複製される。初期リースは上の finally で解放済みのため、
                     // 次回 persist の EnsureWriteLease で改めて取得する。
-                    ws.PromoteToExisting(fileId!, dek!, fileSalt, keyEpoch, VolumeIdString, chunkCount, plainLength);
+                    ws.PromoteToExisting(fileId!, dek!, fileSalt, keyEpoch, VolumeIdString, chunkCount, plainLength,
+                        CistaNasApiClient.IsV5GroupVolume(_volumeName) ? 1 : 0);
                 }
                 finally { ws.Gate.Release(); }
             }
@@ -2258,7 +2278,8 @@ public sealed class CistaNasFileSystem : IDokanOperations, IDisposable
                 // ExistingChunkCount で判定すると、同一ハンドル内で作成・アップロードした
                 // 追記チャンクの 2 回目以降の置換が rev 0 で暗号化され、サーバー記録の
                 // revision と食い違って復号不能になる。
-                var (currentHash, currentRev) = _api.GetChunkHashAsync(_volumeName, fileId, ci, writeLease).GetAwaiter().GetResult();
+                var (currentHash, currentRev) = _api.GetChunkHashAsync(_volumeName, fileId, ci, writeLease,
+                    ws.ExistingContentGeneration).GetAwaiter().GetResult();
                 int nextRevision = currentHash is null ? 0 : currentRev + 1;
 
                 byte[] encChunk = keyEpoch >= 1
@@ -2276,14 +2297,19 @@ public sealed class CistaNasFileSystem : IDokanOperations, IDisposable
             // FinalizeFile で長さ確定（縮小時は ChunkCount 指定で論理切り詰め）
             int finalizeChunkCount = newChunkCount;
             long encLength = E2eeCrypto.ComputeEncryptedLength(newPlainLength, _chunkSize);
-            _api.FinalizeFileAsync(_volumeName, fileId, encLength, writeLease, finalizeChunkCount).GetAwaiter().GetResult();
+            long? expectedRevision = GetE2eeFinalizeExpectedRevision();
+            _api.FinalizeFileAsync(_volumeName, fileId, encLength, writeLease, finalizeChunkCount,
+                expectedRevision).GetAwaiter().GetResult();
 
             // キャッシュ更新
             if (_cache.TryGetValue(fileId, out var cache))
             {
                 cache.ChunkCount = finalizeChunkCount;
                 cache.PlainLength = newPlainLength;
+                if (CistaNasApiClient.IsV5GroupVolume(_volumeName))
+                    cache.ContentGeneration = checked(Math.Max(1, cache.ContentGeneration + 1));
             }
+            ws.AdvanceContentGeneration();
 
             // 全チャンク + FinalizeFile が成功した時点でサーバーに永続化済み。
             // オリジナルを解放し、アップロード中に追い越しされていないクローンを除去して
@@ -2314,9 +2340,10 @@ public sealed class CistaNasFileSystem : IDokanOperations, IDisposable
     /// v2 ファイル（keyEpoch ≥ 1）はチャンク固有 epoch（ヘッダ欠如時は keyEpoch）で AAD / nonce を組む。
     /// </summary>
     internal byte[] LoadPlainChunkForWrite(string fileId, int chunkIndex, byte[] fileKey, byte[] fileSalt,
-        int keyEpoch = 0, string? volumeId = null)
+        int keyEpoch = 0, string? volumeId = null, long? contentGeneration = null)
     {
-        var (data, revision, chunkEpoch) = _api.DownloadChunkAsync(_volumeName, fileId, chunkIndex).GetAwaiter().GetResult();
+        var (data, revision, chunkEpoch) = _api.DownloadChunkAsync(_volumeName, fileId, chunkIndex,
+            contentGeneration: contentGeneration).GetAwaiter().GetResult();
         byte[] chunk = keyEpoch >= 1
             ? E2eeV2.DecryptChunk(data, fileKey,
                 new E2eeChunkContext(volumeId!, fileId, chunkIndex, revision, chunkEpoch > 0 ? chunkEpoch : keyEpoch), fileSalt)

@@ -106,7 +106,7 @@ public static class CistaNasApiClientV5
                 groupName, volumeId, fileId, chunkIndex, revision,
                 e2eeKeyEpoch, groupKey.KeyEpoch, innerE2eeChunk.Length);
             byte[] envelope = V5TransportChunkCrypto.Encrypt(
-                context, groupKey.Key, innerE2eeChunk.Span);
+                context, groupKey.Key, innerE2eeChunk);
             try
             {
                 using var request = new HttpRequestMessage(

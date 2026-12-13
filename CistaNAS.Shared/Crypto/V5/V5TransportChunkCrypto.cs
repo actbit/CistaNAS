@@ -58,12 +58,18 @@ public static class V5TransportChunkCrypto
         {
             DeriveKey(groupTransportKey, aad, direction, key);
             byte[] nonce = RandomNumberGenerator.GetBytes(V5Constants.NonceSizeFor(inputLength));
+            byte[]? wire = null;
             try
             {
-                byte[] wire = AllocateEnvelope(context, nonce, out int offset);
+                wire = AllocateEnvelope(context, nonce, out int offset);
                 V5Aead.Process(true, key, nonce, innerE2eeChunk, inputOffset, inputLength,
                     aad, wire, offset, inputLength + V5Constants.TagSize);
                 return wire;
+            }
+            catch
+            {
+                if (wire is not null) CryptographicOperations.ZeroMemory(wire);
+                throw;
             }
             finally
             {

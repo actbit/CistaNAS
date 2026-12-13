@@ -18,6 +18,7 @@ using System.Threading;
 using CistaNAS.FileSystem;
 using CistaNasApiClient = CistaNAS.Client.Api.CistaNasApiClient;
 using CistaNAS.Mobile.Core.Services;
+using CistaNAS.Client;
 
 namespace CistaNAS.Tests;
 
@@ -244,6 +245,82 @@ public sealed class V5FilePersistenceTests
         var unaffected = await api.DownloadChunkAsync(vol.Name, after.FileId, 0,
             contentGeneration: after.ContentGeneration);
         Assert.Equal(current.Data, unaffected.Data);
+    }
+
+    [Fact]
+    public async Task SameReadWriteHandleUsesCommittedGenerationAfterFlush()
+    {
+        (var provider, _) = TestHelper.BuildTestServices();
+        await using var lifetime = (IAsyncDisposable)provider;
+        using var scope = provider.CreateScope();
+        var sp = scope.ServiceProvider;
+        var group = sp.GetRequiredService<GroupService>();
+        var srv = sp.GetRequiredService<V5TransportService>();
+        await sp.GetRequiredService<AccountService>().CreateUserAsync(user, Guid.NewGuid().ToString("N"), "user");
+        await group.CreateGroupAsync(name, user);
+        var vol = await srv.CreateGroupVolumeAsync(name, user,
+            new CreateGroupE2eeVolumeRequest(name, new VolumeHeader.UserWrappedKey(), 4096));
+        byte[] masterKey = RandomNumberGenerator.GetBytes(32);
+        using var adapter = new ServiceAdapter(srv);
+        using var http = new HttpClient(adapter) { BaseAddress = new Uri("https://local.invalid/") };
+        var api = new CistaNasApiClient(http);
+        using var state = new E2eeSession();
+        state.StoreKey(vol.Name, masterKey.ToArray(), 4096);
+        var mobile = new E2eeFileTransferService(api, state);
+        await mobile.UploadAsync(vol.Name, "same-handle.bin", new MemoryStream(new byte[4096]), 4096);
+
+        using var fs = new E2eeFileSystem(api, vol.Name, 4096, new E2eeKeyRing(masterKey.ToArray()));
+        await using var handle = await fs.OpenFileAsync("same-handle.bin", E2eeFileAccess.ReadWrite);
+        await handle.WriteAsync(new byte[] { 7 }, 0);
+        await handle.FlushAsync();
+        byte[] result = new byte[1];
+        await handle.ReadAsync(result, 0);
+        Assert.Equal(7, result[0]);
+    }
+
+    [Fact]
+    public async Task LegacyDokanV5WriterFinalizesWithCatalogRevision()
+    {
+        (var provider, _) = TestHelper.BuildTestServices();
+        await using var lifetime = (IAsyncDisposable)provider;
+        using var scope = provider.CreateScope();
+        var sp = scope.ServiceProvider;
+        var group = sp.GetRequiredService<GroupService>();
+        var srv = sp.GetRequiredService<V5TransportService>();
+        await sp.GetRequiredService<AccountService>().CreateUserAsync(user, Guid.NewGuid().ToString("N"), "user");
+        await group.CreateGroupAsync(name, user);
+        var vol = await srv.CreateGroupVolumeAsync(name, user,
+            new CreateGroupE2eeVolumeRequest(name, new VolumeHeader.UserWrappedKey(), 4096));
+        byte[] masterKey = RandomNumberGenerator.GetBytes(32);
+        using var adapter = new ServiceAdapter(srv);
+        using var http = new HttpClient(adapter) { BaseAddress = new Uri("https://local.invalid/") };
+        var api = new CistaNasApiClient(http);
+        using var state = new E2eeSession();
+        state.StoreKey(vol.Name, masterKey.ToArray(), 4096);
+        var mobile = new E2eeFileTransferService(api, state);
+        await mobile.UploadAsync(vol.Name, "dokan.bin", new MemoryStream(new byte[4096]), 4096);
+        var before = Assert.Single(await api.ListFilesAsync(vol.Name));
+
+        using var fs = new CistaNasFileSystem(api, masterKey.ToArray(), vol.Name, chunkSize: 4096);
+        var writeState = new CistaNasFileSystem.E2eeChunkWriteState(fs, "dokan.bin", before.FileId);
+        try
+        {
+            writeState.Write(new byte[] { 9 }, 0, 1, 0);
+            fs.UploadWriteState(writeState);
+        }
+        finally { writeState.Dispose(); }
+
+        var after = Assert.Single(await api.ListFilesAsync(vol.Name));
+        Assert.True(after.ContentGeneration > before.ContentGeneration);
+
+        var newState = new CistaNasFileSystem.E2eeChunkWriteState(fs, "dokan-new.bin", null);
+        try
+        {
+            newState.Write(new byte[] { 4, 5, 6 }, 0, 3, 0);
+            fs.UploadWriteState(newState);
+        }
+        finally { newState.Dispose(); }
+        Assert.Equal(2, (await api.ListFilesAsync(vol.Name)).Count);
     }
 
     [Fact]

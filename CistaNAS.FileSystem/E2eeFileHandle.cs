@@ -360,6 +360,7 @@ public sealed class E2eeFileHandle : IAsyncDisposable, IDisposable
                 ParentDirectoryId = _parentDirectoryId,
                 EncryptedLength = encryptedLength,
                 ChunkCount = chunkCount,
+                ContentGeneration = 1,
                 KeyEpoch = _keyEpoch,
                 WrappedFileKey = wrapped,
                 CreatedAt = DateTimeOffset.UtcNow,
@@ -435,6 +436,7 @@ public sealed class E2eeFileHandle : IAsyncDisposable, IDisposable
         await _fs.Api.FinalizeFileAsync(_fs.VolumeNameValue, fileId, encryptedLength, lease, chunkCount, expectedRevision);
         _entry.EncryptedLength = encryptedLength;
         _entry.ChunkCount = chunkCount;
+        _entry.ContentGeneration = checked(Math.Max(1, (remote?.ContentGeneration ?? 0) + 1));
         _entry.ModifiedAt = DateTimeOffset.UtcNow;
         _initialLength = _length;
         _initialChunkCount = _retainedChunkCount = chunkCount;
