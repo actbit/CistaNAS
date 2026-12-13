@@ -208,7 +208,8 @@ public sealed class VolumeApiClient
     {
         var response = await _http.PostAsJsonAsync(
             GroupRoute(volumeName, "rewrap-file-keys", "rewrap-file-keys"),
-            new E2eeRewrapFileKeysRequest(rewraps));
+            new E2eeRewrapFileKeysRequest(rewraps, IsV5GroupVolume(volumeName)
+                ? (await new E2eeApiClient(_http).ListEntriesAsync(volumeName, default)).Revision : null));
         response.EnsureSuccessStatusCode();
     }
 

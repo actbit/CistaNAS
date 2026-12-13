@@ -261,8 +261,10 @@ public sealed class CistaNasApiClient
             using var downloaded = await this.DownloadV5ChunkAsync(
                 groupKey, groupName, keyInfo.VolumeId, fileId, chunkIndex, ct,
                 envelopeMaxBytes);
+            if (maxBytes is int maximum && downloaded.InnerE2eeChunk.Length > maximum)
+                throw new InvalidDataException("チャンク長が上限を超えています。");
             return (
-                downloaded.InnerE2eeChunk.ToArray(),
+                downloaded.TakeChunk(),
                 downloaded.Context.Revision,
                 downloaded.Context.E2eeKeyEpoch);
         }
@@ -309,6 +311,8 @@ public sealed class CistaNasApiClient
 
     public async Task FinalizeFileAsync(string volumeName, string fileId, long actualLength, string writeLeaseToken, int? chunkCount = null, long? expectedRevision = null)
     {
+        if (expectedRevision is null && IsV5GroupVolume(volumeName))
+            expectedRevision = (await this.ListEntriesAsync(volumeName)).Revision;
         var req = new { actualEncryptedLength = actualLength, chunkCount, expectedRevision };
         string path = CistaNasApiClientGroupRoutes.FileRoute(
             volumeName,
@@ -344,6 +348,8 @@ public sealed class CistaNasApiClient
             volumeName,
             $"files/{Uri.EscapeDataString(fileId)}",
             $"files/{Uri.EscapeDataString(fileId)}");
+        if (expectedRevision is null && IsV5GroupVolume(volumeName))
+            expectedRevision = (await this.ListEntriesAsync(volumeName)).Revision;
         if (expectedRevision.HasValue) path += $"?expectedRevision={expectedRevision.Value}";
         using var request = new HttpRequestMessage(HttpMethod.Delete, path);
         request.Headers.Add("X-CistaNAS-Write-Lease", writeLeaseToken);

@@ -94,6 +94,7 @@ public static class CistaNasApiClientV5
         ReadOnlyMemory<byte> innerE2eeChunk, string writeLeaseToken,
         bool replace = false, CancellationToken ct = default)
     {
+        using var slot = await V5TransferBuffer.EnterAsync(ct);
         var context = new V5TransportChunkContext(
             groupName, volumeId, fileId, chunkIndex, revision,
             e2eeKeyEpoch, groupKey.KeyEpoch, innerE2eeChunk.Length);
@@ -124,17 +125,16 @@ public static class CistaNasApiClientV5
         string groupName, string volumeId, string fileId, int chunkIndex,
         CancellationToken ct = default, int? maxBytes = null)
     {
+        using var slot = await V5TransferBuffer.EnterAsync(ct);
         using var response = await client._http.GetAsync(
             $"/api/v5/groups/{Uri.EscapeDataString(groupName)}/files/{Uri.EscapeDataString(fileId)}/chunks/{chunkIndex}",
             HttpCompletionOption.ResponseHeadersRead, ct);
         response.EnsureSuccessStatusCode();
-        byte[] envelope = maxBytes is int limit
-            ? await BoundedResponseReader.ReadAsync(response.Content, limit, ct)
-            : await response.Content.ReadAsByteArrayAsync(ct);
+        byte[] envelope = await V5TransferBuffer.ReadAsync(response.Content, maxBytes, ct);
         try
         {
             byte[] inner = V5TransportChunkCrypto.Decrypt(
-                envelope, groupKey.Key, out V5TransportChunkContext context);
+                envelope, groupKey.Key, out V5TransportChunkContext context, V5Direction.Download);
             if (!string.Equals(context.GroupName, groupName, StringComparison.Ordinal)
                 || !string.Equals(context.VolumeId, volumeId, StringComparison.Ordinal)
                 || !string.Equals(context.FileId, fileId, StringComparison.Ordinal)
@@ -154,10 +154,10 @@ public static class CistaNasApiClientV5
 
     public static async Task FinalizeV5FileAsync(
         this CistaNasApiClient client, string groupName, string fileId,
-        long actualEncryptedLength, string writeLeaseToken, int? chunkCount = null,
+        long actualEncryptedLength, string writeLeaseToken, long expectedRevision, int? chunkCount = null,
         CancellationToken ct = default)
     {
-        var requestBody = new { actualEncryptedLength, chunkCount };
+        var requestBody = new { actualEncryptedLength, chunkCount, expectedRevision };
         using var request = new HttpRequestMessage(
             HttpMethod.Patch,
             $"/api/v5/groups/{Uri.EscapeDataString(groupName)}/files/{Uri.EscapeDataString(fileId)}/finalize")
@@ -171,11 +171,11 @@ public static class CistaNasApiClientV5
 
     public static async Task DeleteV5FileAsync(
         this CistaNasApiClient client, string groupName, string fileId,
-        string writeLeaseToken, CancellationToken ct = default)
+        string writeLeaseToken, long expectedRevision, CancellationToken ct = default)
     {
         using var request = new HttpRequestMessage(
             HttpMethod.Delete,
-            $"/api/v5/groups/{Uri.EscapeDataString(groupName)}/files/{Uri.EscapeDataString(fileId)}");
+            $"/api/v5/groups/{Uri.EscapeDataString(groupName)}/files/{Uri.EscapeDataString(fileId)}?expectedRevision={expectedRevision}");
         request.Headers.Add("X-CistaNAS-Write-Lease", writeLeaseToken);
         using var response = await client._http.SendAsync(request, ct);
         response.EnsureSuccessStatusCode();
@@ -233,13 +233,20 @@ public sealed class V5ClientGroupTransportKey : IDisposable
 
 public sealed class V5DownloadedChunk : IDisposable
 {
-    public byte[] InnerE2eeChunk { get; }
+    public byte[] InnerE2eeChunk { get; private set; }
     public V5TransportChunkContext Context { get; }
 
     public V5DownloadedChunk(byte[] innerE2eeChunk, V5TransportChunkContext context)
     {
         InnerE2eeChunk = innerE2eeChunk;
         Context = context;
+    }
+
+    internal byte[] TakeChunk()
+    {
+        var result = InnerE2eeChunk;
+        InnerE2eeChunk = [];
+        return result;
     }
 
     public void Dispose() => CryptographicOperations.ZeroMemory(InnerE2eeChunk);

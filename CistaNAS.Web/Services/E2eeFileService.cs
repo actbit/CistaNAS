@@ -592,6 +592,8 @@ public sealed class E2eeFileService
         {
             using var distributedCatalogLock = await AcquireCatalogLockAsync(volumeName, ct);
             var catalog = await LoadCatalogAsync(volumeName, ct);
+            if (request.ExpectedRevision is long expected && expected != catalog.Revision)
+                throw new E2eeCatalogConflictException("カタログが更新されました。");
             foreach (var rewrap in request.Rewraps)
             {
                 if (!catalog.Files.TryGetValue(rewrap.FileId, out var entry))
@@ -759,7 +761,7 @@ public sealed class E2eeFileService
         {
             using var distributedCatalogLock = await AcquireCatalogLockAsync(volumeName, ct);
             var catalog = await LoadCatalogAsync(volumeName, ct);
-            EnsureExpectedRevision(catalog, expectedRevision);
+            EnsureExpectedRevision(catalog, expectedRevision, volumeName);
             if (!catalog.Directories.ContainsKey(directoryId))
                 throw new FileServiceException("フォルダが見つかりません。");
             if (catalog.Directories.Values.Any(d => d.ParentDirectoryId == directoryId)
@@ -804,7 +806,7 @@ public sealed class E2eeFileService
             using var targetGate = targetId is null ? null :
                 await _fileGates.GetOrAdd((volumeName, targetId), _ => new AsyncFileGate()).EnterWriteAsync(ct);
             var catalog = await LoadCatalogAsync(volumeName, ct);
-            EnsureExpectedRevision(catalog, request.ExpectedRevision);
+            EnsureExpectedRevision(catalog, request.ExpectedRevision ?? 0, volumeName);
             if (request.ParentDirectoryId is not null
                 && !catalog.Directories.ContainsKey(request.ParentDirectoryId))
                 throw new FileServiceException("移動先フォルダが見つかりません。");
@@ -964,7 +966,7 @@ public sealed class E2eeFileService
     /// E2EE ファイルの全暗号文チャンクが検査に合格した場合だけ NeedsRepair を解除する。
     /// </summary>
     public async Task<FileIntegrityReport> RepairAsync(
-        string volumeName, string fileId, CancellationToken ct = default)
+        string volumeName, string fileId, CancellationToken ct = default, long? expectedRevision = null)
     {
         ArgumentException.ThrowIfNullOrEmpty(fileId);
         GetE2eeHeader(volumeName);
@@ -977,6 +979,8 @@ public sealed class E2eeFileService
             using (await gate.EnterWriteAsync(ct))
             {
                 var catalog = await LoadCatalogAsync(volumeName, ct);
+                if (expectedRevision is long expected && expected != catalog.Revision)
+                    throw new E2eeCatalogConflictException("カタログが更新されました。");
                 if (!catalog.Files.TryGetValue(fileId, out var entry))
                     throw new FileServiceException($"ファイル '{fileId}' が見つかりません。");
 
@@ -1200,9 +1204,10 @@ public sealed class E2eeFileService
             throw new FileServiceException("フォルダIDが不正です。");
     }
 
-    private static void EnsureExpectedRevision(E2eeCatalog catalog, long expectedRevision)
+    private static void EnsureExpectedRevision(E2eeCatalog catalog, long expectedRevision, string volumeName)
     {
-        if (expectedRevision > 0 && expectedRevision != catalog.Revision)
+        if ((expectedRevision > 0 || volumeName.StartsWith(VolumeHeader.GroupPrefix, StringComparison.Ordinal))
+            && expectedRevision != catalog.Revision)
             throw new E2eeCatalogConflictException("E2EE カタログが別のクライアントによって更新されています。再読込してから再試行してください。");
     }
 

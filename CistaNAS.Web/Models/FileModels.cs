@@ -223,7 +223,7 @@ public sealed record E2eeMoveEntryRequest(
     [Required] [StringLength(64, MinimumLength = 1)] string EntryId,
     [Required] [StringLength(4096, MinimumLength = 1)] string EncryptedName,
     [StringLength(64)] string? ParentDirectoryId = null,
-    long ExpectedRevision = 0);
+    long? ExpectedRevision = null);
 
 /// <summary>crypto format v2: ファイル鍵の再ラップ（GroupKey ローテーション / epoch migration）。</summary>
 public sealed record E2eeRewrapFileKeyEntry(
@@ -232,7 +232,7 @@ public sealed record E2eeRewrapFileKeyEntry(
     [Required] VolumeHeader.WrappedKey WrappedFileKey);
 
 public sealed record E2eeRewrapFileKeysRequest(
-    [Required] [MaxLength(1024)] IReadOnlyList<E2eeRewrapFileKeyEntry> Rewraps);
+    [Required] [MaxLength(1024)] IReadOnlyList<E2eeRewrapFileKeyEntry> Rewraps, long? ExpectedRevision = null);
 
 /// <summary>crypto format v2: GroupKey ローテーション（revoke によるメンバー縮小）。</summary>
 public sealed record E2eeRotateGroupKeyRequest(

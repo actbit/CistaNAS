@@ -5,6 +5,27 @@ namespace CistaNAS.Tests;
 
 public sealed class V5TransportCryptoTests
 {
+    [Theory]
+    [InlineData(V5Direction.Upload, V5Direction.Download)]
+    [InlineData(V5Direction.Download, V5Direction.Upload)]
+    public void DirectionIsBoundToTheDerivedKey(V5Direction send, V5Direction receive)
+    {
+        var key = RandomNumberGenerator.GetBytes(32);
+        var context = new V5TransportChunkContext("group", "volume", "file", 0, 0, 0, 1, 64);
+        var wire = V5TransportChunkCrypto.Encrypt(context, key, new byte[64], send);
+        Assert.Throws<CryptographicException>(() => V5TransportChunkCrypto.Decrypt(wire, key, out _, receive));
+        Assert.Equal(new byte[64], V5TransportChunkCrypto.Decrypt(wire, key, out _, send));
+    }
+
+    [Fact]
+    public async Task ReceiveLimitAppliesEvenIfTheCallerDoesNotSupplyOne()
+    {
+        using var content = new System.Net.Http.ByteArrayContent([1]);
+        content.Headers.ContentLength = V5Constants.MaxEnvelopeLength + 1;
+        await Assert.ThrowsAsync<InvalidDataException>(() => V5TransferBuffer.ReadAsync(content, null, default));
+        await Assert.ThrowsAsync<InvalidDataException>(() => V5TransferBuffer.ReadAsync(content, int.MaxValue, default));
+    }
+
     [Fact]
     public void CamelliaEnvelope_RoundTripsTheExactInnerE2eeChunk()
     {

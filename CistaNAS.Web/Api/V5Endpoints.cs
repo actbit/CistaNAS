@@ -12,6 +12,9 @@ namespace CistaNAS.Web.Api;
 /// </summary>
 public static class V5Endpoints
 {
+    // Includes response transmission so slow readers cannot retain unlimited envelopes.
+    private static readonly SemaphoreSlim TransferSlots = new(2, 2);
+
     public static IEndpointRouteBuilder MapV5Api(this IEndpointRouteBuilder api)
     {
         var transfer = api.MapGroup("/v5")
@@ -144,9 +147,9 @@ public static class V5Endpoints
                 groupName, CurrentUsername(ctx), ctx.RequestAborted)));
 
         v5.MapPost("/groups/{groupName}/repair/{fileId}", async (
-            string groupName, string fileId, V5TransportService service, HttpContext ctx) =>
+            string groupName, string fileId, long? expectedRevision, V5TransportService service, HttpContext ctx) =>
             await Run(ctx, () => service.RepairAsync(
-                groupName, CurrentUsername(ctx), fileId, ctx.RequestAborted)));
+                groupName, CurrentUsername(ctx), fileId, expectedRevision, ctx.RequestAborted)));
 
         v5.MapPost("/groups/{groupName}/gc", async (
             string groupName, bool? dryRun, V5TransportService service, HttpContext ctx) =>
@@ -189,7 +192,7 @@ public static class V5Endpoints
             string groupName, string directoryId, long? expectedRevision,
             V5TransportService service, HttpContext ctx) =>
             await Run(ctx, () => service.DeleteDirectoryAsync(
-                groupName, CurrentUsername(ctx), directoryId, expectedRevision ?? 0,
+                groupName, CurrentUsername(ctx), directoryId, expectedRevision,
                 ctx.RequestAborted)));
 
         v5.MapPost("/groups/{groupName}/replace/{targetId}", async (
@@ -254,6 +257,7 @@ public static class V5Endpoints
             string groupName, string fileId, int chunkIndex,
             V5TransportService service, HttpContext ctx) =>
         {
+            await TransferSlots.WaitAsync(ctx.RequestAborted);
             try
             {
                 if (ctx.Request.ContentLength is not long length)
@@ -273,12 +277,14 @@ public static class V5Endpoints
             catch (Exception ex) when (ex is ArgumentException or InvalidDataException
                 or InvalidOperationException or CryptographicException or FileServiceException or VolumeException)
             { return Results.BadRequest(new { error = ex is CryptographicException ? "v5 暗号検証に失敗しました。" : ex.Message }); }
+            finally { TransferSlots.Release(); }
         });
 
         transfer.MapGet("/groups/{groupName}/files/{fileId}/chunks/{chunkIndex}", async (
             string groupName, string fileId, int chunkIndex,
             V5TransportService service, HttpContext ctx) =>
         {
+            await TransferSlots.WaitAsync(ctx.RequestAborted);
             try
             {
                 var result = await service.DownloadChunkAsync(
@@ -287,7 +293,11 @@ public static class V5Endpoints
                     result.Context.GroupKeyEpoch.ToString(System.Globalization.CultureInfo.InvariantCulture);
                 ctx.Response.Headers["X-CistaNAS-V5-Revision"] =
                     result.Context.Revision.ToString(System.Globalization.CultureInfo.InvariantCulture);
-                return Results.File(result.Envelope, "application/octet-stream");
+                ctx.Response.ContentType = "application/octet-stream";
+                ctx.Response.ContentLength = result.Envelope.Length;
+                ctx.Response.Headers.CacheControl = "no-store";
+                await ctx.Response.Body.WriteAsync(result.Envelope, ctx.RequestAborted);
+                return Results.Empty;
             }
             catch (V5CryptoSuiteDisabledException ex) { return Results.Json(new { error = ex.Message }, statusCode: 503); }
             catch (UnauthorizedAccessException ex) { return Results.Json(new { error = ex.Message }, statusCode: 403); }
@@ -295,6 +305,7 @@ public static class V5Endpoints
             catch (Exception ex) when (ex is ArgumentException or InvalidDataException
                 or InvalidOperationException or CryptographicException or FileServiceException or VolumeException)
             { return Results.BadRequest(new { error = ex is CryptographicException ? "v5 暗号検証に失敗しました。" : ex.Message }); }
+            finally { TransferSlots.Release(); }
         });
 
         return v5;

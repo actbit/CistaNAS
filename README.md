@@ -536,6 +536,12 @@ Adding or removing a member rotates the group transport key and advances its epo
 
 For new uploads, clients compare decrypted names and the server checks the catalog revision at commit time. On HTTP 409, refresh the listing and check the destination before retrying. Mounted volumes show existing duplicates under aliases beginning with `conflict-` or `conflict-dir-`.
 
+#### v5 protection boundaries
+
+TLS protects the connection, including login credentials and key distribution. HKDF separates directions and epochs so the transport layer detects chunk modification and substitution by intermediaries without the key. The shared key cannot authenticate an individual. Its disclosure allows decryption and forgery of the transport layer for that epoch. E2EE relies on independently protected client keys. A compromised server can delete or roll back data and modify the browser code it serves.
+
+v5 requires `expectedRevision` for commits, moves, deletions and other catalog changes. Missing revisions return HTTP 400 and conflicts return HTTP 409. Transport key rotation leaves previously distributed E2EE keys intact.
+
 [Group transport keys and storage details](docs/CistaNAS-v5-group-transport.md)
 
 ## Media Streaming

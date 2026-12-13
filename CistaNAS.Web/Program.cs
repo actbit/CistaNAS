@@ -433,6 +433,23 @@ app.Use(async (ctx, next) =>
 app.UseCors();
 app.UseRateLimiter();
 app.UseAuthentication();
+app.Use(async (context, next) =>
+{
+    // The reserved prefix is public. Never look up a volume or disclose its existence here.
+    if (context.User.Identity?.IsAuthenticated == true
+        && (context.Request.Path.StartsWithSegments("/api/v1/e2ee")
+            || context.Request.Path.StartsWithSegments("/api/v1/files")
+            || context.Request.Path.StartsWithSegments("/api/v1/volumes")
+            || context.Request.Path.StartsWithSegments("/api/v1/stream"))
+        && context.Request.RouteValues["volumeName"] is string name
+        && name.StartsWith(CistaNAS.Web.Volume.VolumeHeader.GroupPrefix, StringComparison.Ordinal))
+    {
+        context.Response.StatusCode = StatusCodes.Status410Gone;
+        await context.Response.WriteAsJsonAsync(new { error = "グループボリュームには v5 対応クライアントが必要です。", code = "v5_client_required" });
+        return;
+    }
+    await next();
+});
 app.UseAuthorization();
 
 app.UseStaticFiles(new StaticFileOptions

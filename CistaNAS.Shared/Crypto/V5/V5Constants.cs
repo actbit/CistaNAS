@@ -13,12 +13,16 @@ public static class V5Constants
     public const int NonceSize = 12;
     public const int TagSize = 16;
 
-    public const string TransportCipherSuiteId = "camellia-256-ccm";
+    public const string TransportCipherSuiteId = "camellia-256-ccm-hkdf-sha256-v1";
     public const string ProtocolId = "v5-group-camellia-transport";
 
     // E2EE チャンク本体の既存上限（64 MiB）にワイヤ形式の余白を加えた上限。
     public const int MaxTransportMessageLength = (64 * 1024 * 1024) + (2 * 1024 * 1024);
     public const int MaxTransportEnvelopeOverhead = 4096;
+    public const int MaxEnvelopeLength = MaxTransportMessageLength + MaxTransportEnvelopeOverhead;
+    public const int MaxMessagesPerEpoch = 1 << 16;
+    public const long MaxBytesPerEpoch = 1L << 36;
+    public static readonly TimeSpan MaxKeyAge = TimeSpan.FromDays(1);
     public const int MaxGroupNameLength = 64;
     public const int MaxIdentifierLength = 256;
 

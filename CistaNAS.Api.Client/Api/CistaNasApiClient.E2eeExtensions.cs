@@ -272,7 +272,7 @@ public static class CistaNasApiClientE2eeExtensions
         this CistaNasApiClient client, string volumeName, string directoryId,
         long expectedRevision = 0, CancellationToken ct = default)
     {
-        string query = expectedRevision > 0 ? $"?expectedRevision={expectedRevision}" : "";
+        string query = expectedRevision > 0 || CistaNasApiClientGroupRoutes.IsV5GroupVolume(volumeName) ? $"?expectedRevision={expectedRevision}" : "";
         using var response = await client._http.DeleteAsync(
             CistaNasApiClientGroupRoutes.FileRoute(
                 volumeName,
@@ -479,6 +479,8 @@ public static class CistaNasApiClientE2eeV2Extensions
         var http = client._http;
         var req = new
         {
+            expectedRevision = CistaNasApiClientGroupRoutes.IsV5GroupVolume(volumeName)
+                ? (long?)(await client.ListEntriesAsync(volumeName)).Revision : null,
             rewraps = rewraps.Select(r => new
             {
                 fileId = r.fileId,

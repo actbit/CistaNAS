@@ -1,3 +1,8 @@
+using CistaNAS.Shared.Crypto.V5;
+using CistaNAS.Web.Storage;
+using CistaNAS.Web.Configuration;
+using Microsoft.AspNetCore.DataProtection;
+using Microsoft.Extensions.Options;
 using System.Security.Cryptography;
 using CistaNAS.Web.Crypto.V5;
 using CistaNAS.Web.Services;
@@ -60,6 +65,55 @@ public sealed class V5GroupKeyRotationTests : IAsyncDisposable
         await Assert.ThrowsAsync<InvalidDataException>(() => groups.RemoveMemberAsync("rotation", "alice", "bob"));
         using var check = _services.CreateScope();
         Assert.True(await check.ServiceProvider.GetRequiredService<GroupService>().IsMemberAsync("rotation", "bob"));
+    }
+
+    [Fact]
+    public async Task BackupRestoresProtectedCountersAndRotationRejectsOldWire()
+    {
+        string data = Path.Combine(_dataRoot, "store");
+        string backup = Path.Combine(_dataRoot, "backup");
+        V5GroupTransportKeyStore Store(string path, string ring) => new(new LocalStorageProvider(path),
+            DataProtectionProvider.Create(Directory.CreateDirectory(ring)), Options.Create(new CistaNasOptions()));
+        var original = Store(data, Path.Combine(data, "ring"));
+        using var first = await original.EnsureAsync("team");
+        using (await original.EnterAsync("team"))
+        using (await original.ReserveLockedAsync("team", 4096, default)) { }
+        foreach (var file in Directory.EnumerateFiles(data, "*", SearchOption.AllDirectories))
+        {
+            string destination = Path.Combine(backup, Path.GetRelativePath(data, file));
+            Directory.CreateDirectory(Path.GetDirectoryName(destination)!);
+            File.Copy(file, destination);
+        }
+
+        var wrongRing = Store(backup, Path.Combine(_dataRoot, "other-ring"));
+        await Assert.ThrowsAsync<CryptographicException>(() => wrongRing.LoadAsync("team"));
+        var restored = Store(backup, Path.Combine(backup, "ring"));
+        using var loaded = await restored.LoadAsync("team");
+        Assert.NotNull(loaded);
+        Assert.Equal(first.Key, loaded.Key);
+        Assert.Equal(1, loaded.Messages);
+        Assert.Equal(4096, loaded.Bytes);
+        var context = new V5TransportChunkContext("team", "volume", "file", 0, 0, 0, loaded.Epoch, 32);
+        var old = V5TransportChunkCrypto.Encrypt(context, loaded.Key, new byte[32]);
+        Assert.True(await restored.RotateIfInitializedAsync("team"));
+        using var fresh = await restored.EnsureAsync("team");
+        Assert.Throws<CryptographicException>(() => V5TransportChunkCrypto.Decrypt(old, fresh.Key, out _));
+        Assert.Equal(0, fresh.Messages);
+        Assert.Equal(loaded.Epoch + 1, fresh.Epoch);
+    }
+
+    [Fact]
+    public void LifetimeLimitsReserveHeadroomAndRejectClockRollback()
+    {
+        var now = DateTimeOffset.UtcNow;
+        using var normal = new V5GroupTransportKey("team", 1, new byte[32]) { Created = now.ToUnixTimeSeconds() };
+        using var count = new V5GroupTransportKey("team", 1, new byte[32]) { Messages = V5Constants.MaxMessagesPerEpoch - 1 };
+        using var bytes = new V5GroupTransportKey("team", 1, new byte[32]) { Bytes = V5Constants.MaxBytesPerEpoch - V5Constants.MaxEnvelopeLength };
+        Assert.True(V5GroupTransportKeyStore.CanReserve(normal, now));
+        Assert.False(V5GroupTransportKeyStore.CanReserve(normal, now + V5Constants.MaxKeyAge));
+        Assert.False(V5GroupTransportKeyStore.CanReserve(normal, now.AddSeconds(-1)));
+        Assert.False(V5GroupTransportKeyStore.CanReserve(count, now));
+        Assert.False(V5GroupTransportKeyStore.CanReserve(bytes, now));
     }
 
     public async ValueTask DisposeAsync()

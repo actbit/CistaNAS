@@ -162,7 +162,7 @@ public sealed record E2eeMemberPublicKeyResponse(string Username, string? Public
 
 /// <summary>rewrap-file-keys 要求エントリ: ファイル鍵を現行 epoch の GroupKey に再ラップ。</summary>
 public sealed record E2eeRewrapFileKeyEntry(string FileId, int KeyEpoch, WrappedAeadKeyParams WrappedFileKey);
-public sealed record E2eeRewrapFileKeysRequest(IReadOnlyList<E2eeRewrapFileKeyEntry> Rewraps);
+public sealed record E2eeRewrapFileKeysRequest(IReadOnlyList<E2eeRewrapFileKeyEntry> Rewraps, long? ExpectedRevision = null);
 
 // ---- グループ ----
 

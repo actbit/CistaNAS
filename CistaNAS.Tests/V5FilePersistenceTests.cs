@@ -119,9 +119,10 @@ public sealed class V5FilePersistenceTests
         await Assert.ThrowsAsync<E2eeCatalogConflictException>(() => srv.CreateDirectoryAsync(name, user,
             request with { EncryptedName = E2eeCrypto.EncryptFilename("docs", mk) }));
         await Assert.ThrowsAsync<IOException>(() => mobile.UploadAsync(vol.Name, "DOCS", new MemoryStream(plain), plain.Length));
-        var legacy = await srv.CreateDirectoryAsync(name, user, request with { ExpectedRevision = null });
+        await Assert.ThrowsAsync<ArgumentException>(() => srv.CreateDirectoryAsync(name, user, request with { ExpectedRevision = null }));
+        var legacy = await sp.GetRequiredService<E2eeFileService>().CreateDirectoryAsync(vol.Name, request with { ExpectedRevision = null }, user);
         await srv.CreateDirectoryAsync(name, user, new E2eeCreateDirectoryRequest(
-            E2eeCrypto.EncryptFilename("child", mk), ParentDirectoryId: legacy.DirectoryId));
+            E2eeCrypto.EncryptFilename("child", mk), ParentDirectoryId: legacy.DirectoryId, ExpectedRevision: (await srv.ListEntriesAsync(name, user)).Revision));
         using var fs = new E2eeFileSystem(api, vol.Name, 4096, new E2eeKeyRing(mk.ToArray()));
         var entries = await fs.ListDirectoryAsync("");
         Assert.Equal(2, entries.Count);
@@ -230,7 +231,7 @@ public sealed class V5FilePersistenceTests
         // Simulate duplicate names already persisted by an older client.
         var duplicate = await mobile.UploadAsync(vol.Name, "old.bin", new MemoryStream(plain), plain.Length);
         await srv.MoveEntryAsync(name, user, new E2eeMoveEntryRequest("file", duplicate.FileId,
-            E2eeCrypto.EncryptFilename("new.bin", mk)));
+            E2eeCrypto.EncryptFilename("new.bin", mk), ExpectedRevision: (await srv.ListEntriesAsync(name, user)).Revision));
         using var recovered = new E2eeFileSystem(api, vol.Name, 4096, new E2eeKeyRing(mk.ToArray()));
         var entries = await recovered.ListDirectoryAsync("");
         Assert.Equal(2, entries.Count);

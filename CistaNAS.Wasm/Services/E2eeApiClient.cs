@@ -1,3 +1,4 @@
+using Microsoft.AspNetCore.Components.WebAssembly.Http;
 using System.Net.Http.Json;
 using System.Security.Cryptography;
 using CistaNAS.Shared.Crypto.V5;
@@ -118,6 +119,8 @@ public sealed class E2eeApiClient
     /// <summary>ファイルファイナライズ。</summary>
     public async Task FinalizeFileAsync(string volumeName, string fileId, long actualEncryptedLength, string writeLeaseToken, int? chunkCount = null, CancellationToken ct = default, long? expectedRevision = null)
     {
+        if (expectedRevision is null && IsV5GroupVolume(volumeName))
+            expectedRevision = (await ListEntriesAsync(volumeName, ct)).Revision;
         using var request = new HttpRequestMessage(HttpMethod.Patch,
             FileRoute(volumeName, $"files/{Uri.EscapeDataString(fileId)}/finalize",
                 legacyOperation: $"finalize-file/{Uri.EscapeDataString(fileId)}"))
@@ -155,9 +158,11 @@ public sealed class E2eeApiClient
     /// <summary>ファイル削除。</summary>
     public async Task DeleteFileAsync(string volumeName, string fileId, string writeLeaseToken, CancellationToken ct = default)
     {
-        using var request = new HttpRequestMessage(HttpMethod.Delete,
-            FileRoute(volumeName, $"files/{Uri.EscapeDataString(fileId)}",
-                legacyOperation: $"files/{Uri.EscapeDataString(fileId)}"));
+        string path = FileRoute(volumeName, $"files/{Uri.EscapeDataString(fileId)}",
+            legacyOperation: $"files/{Uri.EscapeDataString(fileId)}");
+        if (IsV5GroupVolume(volumeName))
+            path += $"?expectedRevision={(await ListEntriesAsync(volumeName, ct)).Revision}";
+        using var request = new HttpRequestMessage(HttpMethod.Delete, path);
         request.Headers.Add("X-CistaNAS-Write-Lease", writeLeaseToken);
         using var response = await _http.SendAsync(request, ct);
         response.EnsureSuccessStatusCode();
@@ -185,7 +190,8 @@ public sealed class E2eeApiClient
         string volumeName, string fileId, int chunkIndex, byte[] innerChunk,
         string writeLeaseToken, int e2eeKeyEpoch, CancellationToken ct)
     {
-        V5ClientTransport transport = await GetV5TransportAsync(volumeName, ct);
+        using var slot = await V5TransferBuffer.EnterAsync(ct);
+        using V5ClientTransport transport = await GetV5TransportAsync(volumeName, ct);
         byte[] envelope = V5TransportChunkCrypto.Encrypt(
             new V5TransportChunkContext(
                 transport.GroupName, transport.VolumeId, fileId, chunkIndex, Revision: 0,
@@ -208,22 +214,24 @@ public sealed class E2eeApiClient
         finally
         {
             CryptographicOperations.ZeroMemory(envelope);
-            transport.Dispose();
         }
     }
 
     private async Task<(byte[] Data, int Revision, int KeyEpoch)> DownloadV5ChunkAsync(
         string volumeName, string fileId, int chunkIndex, CancellationToken ct)
     {
-        V5ClientTransport transport = await GetV5TransportAsync(volumeName, ct);
-        using var response = await _http.GetAsync(
+        using var slot = await V5TransferBuffer.EnterAsync(ct);
+        using V5ClientTransport transport = await GetV5TransportAsync(volumeName, ct);
+        using var request = new HttpRequestMessage(HttpMethod.Get,
             FileRoute(volumeName, $"files/{Uri.EscapeDataString(fileId)}/chunks/{chunkIndex}",
-                legacyOperation: $"download-chunk/{Uri.EscapeDataString(fileId)}/{chunkIndex}"), ct);
+                legacyOperation: $"download-chunk/{Uri.EscapeDataString(fileId)}/{chunkIndex}"));
+        request.SetBrowserResponseStreamingEnabled(true);
+        using var response = await _http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, ct);
         response.EnsureSuccessStatusCode();
-        byte[] envelope = await response.Content.ReadAsByteArrayAsync(ct);
+        byte[] envelope = await V5TransferBuffer.ReadAsync(response.Content, null, ct);
         try
         {
-            byte[] inner = V5TransportChunkCrypto.Decrypt(envelope, transport.Key, out var context);
+            byte[] inner = V5TransportChunkCrypto.Decrypt(envelope, transport.Key, out var context, V5Direction.Download);
             if (!string.Equals(context.GroupName, transport.GroupName, StringComparison.Ordinal)
                 || !string.Equals(context.VolumeId, transport.VolumeId, StringComparison.Ordinal)
                 || !string.Equals(context.FileId, fileId, StringComparison.Ordinal)
@@ -238,7 +246,6 @@ public sealed class E2eeApiClient
         finally
         {
             CryptographicOperations.ZeroMemory(envelope);
-            transport.Dispose();
         }
     }
 

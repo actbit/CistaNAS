@@ -67,6 +67,7 @@ public sealed class V5TransportService
         string groupName, string username, CancellationToken ct = default)
     {
         EnsureEnabled();
+        using var guard = await _keys.EnterAsync(groupName, ct);
         string volumeName = await EnsureMemberVolumeKeyAsync(groupName, username, ct);
         return await _volumes.GetVolumeInfoAsync(volumeName)
             ?? throw new VolumeException($"グループボリューム '{volumeName}' が見つかりません。");
@@ -82,6 +83,7 @@ public sealed class V5TransportService
             ct.ThrowIfCancellationRequested();
             try
             {
+                using var guard = await _keys.EnterAsync(group.GroupName, ct);
                 string volumeName = await EnsureMemberVolumeKeyAsync(group.GroupName, username, ct);
                 var info = await _volumes.GetVolumeInfoAsync(volumeName);
                 if (info is not null) result.Add(info);
@@ -96,6 +98,7 @@ public sealed class V5TransportService
         string groupName, string username, CancellationToken ct = default)
     {
         EnsureEnabled();
+        using var guard = await _keys.EnterAsync(groupName, ct);
         string volumeName = await EnsureOwnerVolumeKeyAsync(groupName, username, ct);
         ct.ThrowIfCancellationRequested();
         await _volumes.DeleteVolumeAsync(volumeName, username, isAdmin: false);
@@ -105,6 +108,7 @@ public sealed class V5TransportService
         string groupName, string username, CancellationToken ct = default)
     {
         EnsureEnabled();
+        using var guard = await _keys.EnterAsync(groupName, ct);
         string volumeName = await EnsureOwnerVolumeKeyAsync(groupName, username, ct);
         ct.ThrowIfCancellationRequested();
         await _volumes.LockAsync(volumeName, username);
@@ -125,6 +129,7 @@ public sealed class V5TransportService
         string groupName, string username, CancellationToken ct = default)
     {
         EnsureEnabled();
+        using var guard = await _keys.EnterAsync(groupName, ct);
         string volumeName = await EnsureMemberVolumeKeyAsync(groupName, username, ct);
         if (_volumes.IsMounted(volumeName))
             return await _volumes.GetVolumeInfoAsync(volumeName)
@@ -136,6 +141,7 @@ public sealed class V5TransportService
         string groupName, string username, CancellationToken ct = default)
     {
         EnsureEnabled();
+        using var guard = await _keys.EnterAsync(groupName, ct);
         string volumeName = await EnsureMemberVolumeKeyAsync(groupName, username, ct);
         return await _volumes.GetWrappedKeyAsync(volumeName, username, ct)
             ?? throw new UnauthorizedAccessException("グループE2EE鍵がこのユーザーへ配布されていません。");
@@ -145,6 +151,7 @@ public sealed class V5TransportService
         string groupName, string username, CancellationToken ct = default)
     {
         EnsureEnabled();
+        using var guard = await _keys.EnterAsync(groupName, ct);
         string volumeName = await EnsureMemberVolumeKeyAsync(groupName, username, ct);
         return await _volumes.GetGroupKeyInfoAsync(volumeName, username, ct)
             ?? throw new VolumeException("グループE2EE鍵の状態を取得できません。");
@@ -154,6 +161,7 @@ public sealed class V5TransportService
         string groupName, string username, CancellationToken ct = default)
     {
         EnsureEnabled();
+        using var guard = await _keys.EnterAsync(groupName, ct);
         string volumeName = await EnsureOwnerVolumeKeyAsync(groupName, username, ct);
         return await _volumes.GetGroupMembersWithPublicKeysAsync(volumeName, username);
     }
@@ -162,6 +170,7 @@ public sealed class V5TransportService
         string groupName, string username, CancellationToken ct = default)
     {
         EnsureEnabled();
+        using var guard = await _keys.EnterAsync(groupName, ct);
         string volumeName = await EnsureOwnerVolumeKeyAsync(groupName, username, ct);
         return await _volumes.GetMemberPublicKeysAsync(volumeName, username, ct);
     }
@@ -171,6 +180,7 @@ public sealed class V5TransportService
         CancellationToken ct = default)
     {
         EnsureEnabled();
+        using var guard = await _keys.EnterAsync(groupName, ct);
         if (!await _sharingPolicy.IsAllowedAsync(SharingAction.Send, username))
             throw new UnauthorizedAccessException("共有が無効なユーザーです。");
         if (!await _sharingPolicy.IsAllowedAsync(SharingAction.Receive, request.Username))
@@ -186,6 +196,7 @@ public sealed class V5TransportService
         CancellationToken ct = default)
     {
         EnsureEnabled();
+        using var guard = await _keys.EnterAsync(groupName, ct);
         if (!await _sharingPolicy.IsAllowedAsync(SharingAction.Send, username))
             throw new UnauthorizedAccessException("共有が無効なユーザーです。");
 
@@ -199,6 +210,7 @@ public sealed class V5TransportService
         E2eeSetQuotaRequest request, CancellationToken ct = default)
     {
         EnsureEnabled();
+        using var guard = await _keys.EnterAsync(groupName, ct);
         string volumeName = await EnsureOwnerVolumeKeyAsync(groupName, username, ct);
         await _volumes.SetUserQuotaAsync(volumeName, username, targetUsername, request.MaxBytes);
     }
@@ -230,6 +242,8 @@ public sealed class V5TransportService
         CancellationToken ct = default)
     {
         EnsureEnabled();
+        RequireRevision(request.ExpectedRevision);
+        using var guard = await _keys.EnterAsync(groupName, ct);
         string volumeName = await EnsureMemberVolumeAsync(groupName, username, ct);
         await _files.RewrapFileKeysAsync(volumeName, request, username, ct);
     }
@@ -238,6 +252,7 @@ public sealed class V5TransportService
         string groupName, string username, CancellationToken ct = default)
     {
         EnsureEnabled();
+        using var guard = await _keys.EnterAsync(groupName, ct);
         string volumeName = await EnsureMemberVolumeAsync(groupName, username, ct);
         return await _files.GetStatsAsync(volumeName, username, ct);
     }
@@ -246,22 +261,26 @@ public sealed class V5TransportService
         string groupName, string username, CancellationToken ct = default)
     {
         EnsureEnabled();
+        using var guard = await _keys.EnterAsync(groupName, ct);
         string volumeName = await EnsureOwnerVolumeAsync(groupName, username, ct);
         return await _files.VerifyIntegrityAsync(volumeName, ct: ct);
     }
 
     public async Task<FileIntegrityReport> RepairAsync(
-        string groupName, string username, string fileId, CancellationToken ct = default)
+        string groupName, string username, string fileId, long? expectedRevision, CancellationToken ct = default)
     {
         EnsureEnabled();
+        RequireRevision(expectedRevision);
+        using var guard = await _keys.EnterAsync(groupName, ct);
         string volumeName = await EnsureOwnerVolumeAsync(groupName, username, ct);
-        return await _files.RepairAsync(volumeName, fileId, ct);
+        return await _files.RepairAsync(volumeName, fileId, ct, expectedRevision);
     }
 
     public async Task<ChunkGcReport> CollectGarbageAsync(
         string groupName, string username, bool dryRun, CancellationToken ct = default)
     {
         EnsureEnabled();
+        using var guard = await _keys.EnterAsync(groupName, ct);
         string volumeName = await EnsureOwnerVolumeKeyAsync(groupName, username, ct);
         return await _gc.CollectAsync(volumeName, dryRun, ct);
     }
@@ -270,6 +289,8 @@ public sealed class V5TransportService
         string groupName, string username, E2eeCreateFileRequest request, CancellationToken ct = default)
     {
         EnsureEnabled();
+        if (!request.StagedUpload) throw new ArgumentException("v5 では stagedUpload が必要です。");
+        using var guard = await _keys.EnterAsync(groupName, ct);
         string volumeName = await EnsureMemberVolumeAsync(groupName, username, ct);
         string fileId = string.IsNullOrWhiteSpace(request.FileId)
             ? Guid.NewGuid().ToString("N")
@@ -298,6 +319,7 @@ public sealed class V5TransportService
         string groupName, string username, CancellationToken ct = default)
     {
         EnsureEnabled();
+        using var guard = await _keys.EnterAsync(groupName, ct);
         string volumeName = await EnsureMemberVolumeAsync(groupName, username, ct);
         return await _files.ListFilesAsync(volumeName, ct);
     }
@@ -306,6 +328,7 @@ public sealed class V5TransportService
         string groupName, string username, CancellationToken ct = default)
     {
         EnsureEnabled();
+        using var guard = await _keys.EnterAsync(groupName, ct);
         string volumeName = await EnsureMemberVolumeAsync(groupName, username, ct);
         return await _files.ListEntriesAsync(volumeName, ct);
     }
@@ -315,17 +338,21 @@ public sealed class V5TransportService
         CancellationToken ct = default)
     {
         EnsureEnabled();
+        RequireRevision(request.ExpectedRevision);
+        using var guard = await _keys.EnterAsync(groupName, ct);
         string volumeName = await EnsureMemberVolumeAsync(groupName, username, ct);
         return await _files.CreateDirectoryAsync(volumeName, request, username, ct);
     }
 
     public async Task DeleteDirectoryAsync(
-        string groupName, string username, string directoryId, long expectedRevision = 0,
+        string groupName, string username, string directoryId, long? expectedRevision = null,
         CancellationToken ct = default)
     {
         EnsureEnabled();
+        RequireRevision(expectedRevision);
+        using var guard = await _keys.EnterAsync(groupName, ct);
         string volumeName = await EnsureMemberVolumeAsync(groupName, username, ct);
-        await _files.DeleteDirectoryAsync(volumeName, directoryId, expectedRevision, ct);
+        await _files.DeleteDirectoryAsync(volumeName, directoryId, expectedRevision.GetValueOrDefault(), ct);
     }
 
     public async Task MoveEntryAsync(
@@ -333,6 +360,8 @@ public sealed class V5TransportService
         CancellationToken ct = default)
     {
         EnsureEnabled();
+        RequireRevision(request.ExpectedRevision);
+        using var guard = await _keys.EnterAsync(groupName, ct);
         string volumeName = await EnsureMemberVolumeAsync(groupName, username, ct);
         await _files.MoveEntryAsync(volumeName, request, ct);
     }
@@ -341,6 +370,7 @@ public sealed class V5TransportService
         E2eeMoveEntryRequest request, CancellationToken ct = default)
     {
         EnsureEnabled();
+        RequireRevision(request.ExpectedRevision);
         using var guard = await _keys.EnterAsync(groupName, ct);
         string volume = await EnsureMemberVolumeAsync(groupName, username, ct);
         await _files.ReplaceFileAsync(volume, request, targetId, _leases, ct);
@@ -351,6 +381,8 @@ public sealed class V5TransportService
         CancellationToken ct = default, long? expectedRevision = null)
     {
         EnsureEnabled();
+        RequireRevision(expectedRevision);
+        using var guard = await _keys.EnterAsync(groupName, ct);
         string volumeName = await EnsureMemberVolumeAsync(groupName, username, ct);
         await _leases.RunWithLeaseAsync(
             volumeName, fileId, writeLeaseToken,
@@ -361,6 +393,7 @@ public sealed class V5TransportService
         string groupName, string username, string fileId, CancellationToken ct = default)
     {
         EnsureEnabled();
+        using var guard = await _keys.EnterAsync(groupName, ct);
         string volumeName = await EnsureMemberVolumeKeyAsync(groupName, username, ct);
         return await _leases.AcquireAsync(volumeName, fileId, ct);
     }
@@ -370,6 +403,7 @@ public sealed class V5TransportService
         CancellationToken ct = default)
     {
         EnsureEnabled();
+        using var guard = await _keys.EnterAsync(groupName, ct);
         string volumeName = await EnsureMemberVolumeKeyAsync(groupName, username, ct);
         await _leases.ValidateAndRenewAsync(volumeName, fileId, leaseToken, ct);
     }
@@ -379,6 +413,7 @@ public sealed class V5TransportService
         CancellationToken ct = default)
     {
         EnsureEnabled();
+        using var guard = await _keys.EnterAsync(groupName, ct);
         string volumeName = await EnsureMemberVolumeKeyAsync(groupName, username, ct);
         await _leases.ReleaseAsync(volumeName, fileId, leaseToken, ct);
     }
@@ -388,6 +423,7 @@ public sealed class V5TransportService
         CancellationToken ct = default, string? leaseToken = null)
     {
         EnsureEnabled();
+        using var guard = await _keys.EnterAsync(groupName, ct);
         string volumeName = await EnsureMemberVolumeAsync(groupName, username, ct);
         return await _files.GetChunkHashAsync(volumeName, fileId, chunkIndex, ct, leaseToken, string.IsNullOrEmpty(leaseToken));
     }
@@ -398,6 +434,7 @@ public sealed class V5TransportService
         CancellationToken ct = default)
     {
         EnsureEnabled();
+        RequireRevision(request.ExpectedRevision);
         using var guard = await _keys.EnterAsync(groupName, ct);
         string volumeName = await EnsureMemberVolumeAsync(groupName, username, ct);
         await _leases.RunWithLeaseAsync(
@@ -411,17 +448,22 @@ public sealed class V5TransportService
         CancellationToken ct = default)
     {
         EnsureEnabled();
-        string volumeName = await EnsureMemberVolumeAsync(groupName, username, ct);
+        string volumeName;
+        using (await _keys.EnterAsync(groupName, ct))
+            volumeName = await EnsureMemberVolumeAsync(groupName, username, ct);
         byte[] wire = await ReadBoundedAsync(transportEnvelope, transportLength, ct);
         try
         {
-            using var guard = await _keys.EnterAsync(groupName, ct);
-            await EnsureMemberVolumeKeyAsync(groupName, username, ct);
-            using V5GroupTransportKey key = await _keys.LoadAsync(groupName, ct)
-                ?? throw new InvalidOperationException("v5 グループ通信鍵が初期化されていません。");
+            using var key = await ReserveTransferAsync(groupName, username, wire.Length, ct);
             byte[] inner = V5TransportChunkCrypto.Decrypt(wire, key.Key, out V5TransportChunkContext context);
             try
             {
+                // Never retain the group lock during request reads or CCM verification.
+                using var guard = await _keys.EnterAsync(groupName, ct);
+                await EnsureMemberVolumeAsync(groupName, username, ct);
+                using var current = await _keys.LoadAsync(groupName, ct);
+                if (current is null || current.Epoch != key.Epoch || !CryptographicOperations.FixedTimeEquals(current.Key, key.Key))
+                    throw new CryptographicException("通信鍵が更新されました。");
                 string volumeId = await GetVolumeIdAsync(volumeName);
                 ValidateContext(context, groupName, volumeId, fileId, chunkIndex, key.Epoch);
                 await _leases.RunWithLeaseAsync(
@@ -451,30 +493,52 @@ public sealed class V5TransportService
         string groupName, string username, string fileId, int chunkIndex, CancellationToken ct = default)
     {
         EnsureEnabled();
-        using var guard = await _keys.EnterAsync(groupName, ct);
-        string volumeName = await EnsureMemberVolumeAsync(groupName, username, ct);
-        using V5GroupTransportKey key = await _keys.LoadAsync(groupName, ct)
-            ?? throw new InvalidOperationException("v5 グループ通信鍵が初期化されていません。");
-        string volumeId = await GetVolumeIdAsync(volumeName);
-        var downloaded = await _files.DownloadChunkAsync(volumeName, fileId, chunkIndex, ct);
-        await using (downloaded.Stream)
-        using (var inner = new MemoryStream())
+        string volumeName, volumeId;
+        using (await _keys.EnterAsync(groupName, ct))
         {
-            await downloaded.Stream.CopyToAsync(inner, ct);
-            byte[] innerBytes = inner.ToArray();
-            try
-            {
-                var context = new V5TransportChunkContext(
-                    groupName, volumeId, fileId, chunkIndex, downloaded.Revision,
-                    downloaded.KeyEpoch, key.Epoch, innerBytes.Length);
-                byte[] envelope = V5TransportChunkCrypto.Encrypt(context, key.Key, innerBytes);
-                return (envelope, context);
-            }
-            finally
-            {
-                CryptographicOperations.ZeroMemory(innerBytes);
-            }
+            volumeName = await EnsureMemberVolumeAsync(groupName, username, ct);
+            volumeId = await GetVolumeIdAsync(volumeName);
         }
+
+        // Release the file read gate before reacquiring the group guard.
+        var downloaded = await _files.DownloadChunkAsync(volumeName, fileId, chunkIndex, ct);
+        byte[]? inner = null;
+        try
+        {
+            await using (downloaded.Stream)
+            {
+                if (downloaded.Length is < 1 or > V5Constants.MaxTransportMessageLength)
+                    throw new InvalidDataException("Invalid v5 chunk size.");
+                inner = new byte[(int)downloaded.Length];
+                await downloaded.Stream.ReadExactlyAsync(inner, ct);
+            }
+            using var key = await ReserveTransferAsync(groupName, username, inner.Length, ct, volumeId);
+            var context = new V5TransportChunkContext(
+                groupName, volumeId, fileId, chunkIndex, downloaded.Revision,
+                downloaded.KeyEpoch, key.Epoch, inner.Length);
+            byte[] envelope = V5TransportChunkCrypto.Encrypt(context, key.Key, inner, V5Direction.Download);
+            using var guard = await _keys.EnterAsync(groupName, ct);
+            await EnsureMemberVolumeKeyAsync(groupName, username, ct);
+            using var current = await _keys.LoadAsync(groupName, ct);
+            if (current is null || current.Epoch != key.Epoch || volumeId != await GetVolumeIdAsync(volumeName)
+                || !CryptographicOperations.FixedTimeEquals(current.Key, key.Key))
+                throw new CryptographicException("通信鍵が更新されました。");
+            return (envelope, context);
+        }
+        finally
+        {
+            if (inner is not null) CryptographicOperations.ZeroMemory(inner);
+        }
+    }
+
+    private async Task<V5GroupTransportKey> ReserveTransferAsync(string groupName, string username,
+        int bytes, CancellationToken ct, string? expectedVolumeId = null)
+    {
+        using var guard = await _keys.EnterAsync(groupName, ct);
+        string volume = await EnsureMemberVolumeKeyAsync(groupName, username, ct);
+        if (expectedVolumeId is not null && expectedVolumeId != await GetVolumeIdAsync(volume))
+            throw new InvalidOperationException("ボリュームが変更されました。");
+        return await _keys.ReserveLockedAsync(groupName, bytes, ct);
     }
 
     private async Task<string> EnsureMemberVolumeAsync(
@@ -535,6 +599,12 @@ public sealed class V5TransportService
             || context.ChunkIndex != chunkIndex
             || context.GroupKeyEpoch != currentEpoch)
             throw new CryptographicException("v5 transport の認証コンテキストが要求と一致しません。");
+    }
+
+    private static void RequireRevision(long? revision)
+    {
+        if (revision is null or < 0)
+            throw new ArgumentException("v5 では 0 以上の expectedRevision が必要です。");
     }
 
     private void EnsureEnabled()

@@ -15,7 +15,7 @@ public static class V5TransportChunkCrypto
     public static byte[] Encrypt(
         in V5TransportChunkContext context,
         ReadOnlySpan<byte> groupTransportKey,
-        ReadOnlySpan<byte> innerE2eeChunk)
+        ReadOnlySpan<byte> innerE2eeChunk, V5Direction direction = V5Direction.Upload)
     {
         context.Validate();
         V5Constants.ValidateKey(groupTransportKey, nameof(groupTransportKey));
@@ -23,19 +23,18 @@ public static class V5TransportChunkCrypto
             throw new ArgumentException("PayloadLength と内側 E2EE チャンク長が一致しません。", nameof(innerE2eeChunk));
 
         byte[] aad = V5AssociatedData.BuildTransportAad(context);
+        Span<byte> key = stackalloc byte[V5Constants.KeySize];
         try
         {
-            var encrypted = V5Aead.EncryptCamelliaCcm(groupTransportKey, innerE2eeChunk, aad);
-            return Serialize(new V5TransportEnvelope
-            {
-                Context = context,
-                Nonce = encrypted.Nonce,
-                Ciphertext = encrypted.Ciphertext,
-                Tag = encrypted.Tag,
-            });
+            DeriveKey(groupTransportKey, aad, direction, key);
+            byte[] nonce = RandomNumberGenerator.GetBytes(V5Constants.NonceSizeFor(innerE2eeChunk.Length));
+            byte[] wire = AllocateEnvelope(context, nonce, out int offset);
+            V5Aead.Process(true, key, nonce, innerE2eeChunk, aad, wire.AsSpan(offset));
+            return wire;
         }
         finally
         {
+            CryptographicOperations.ZeroMemory(key);
             CryptographicOperations.ZeroMemory(aad);
         }
     }
@@ -43,27 +42,41 @@ public static class V5TransportChunkCrypto
     public static byte[] Decrypt(
         ReadOnlySpan<byte> serialized,
         ReadOnlySpan<byte> groupTransportKey,
-        out V5TransportChunkContext context)
+        out V5TransportChunkContext context, V5Direction direction = V5Direction.Upload)
     {
-        V5TransportEnvelope envelope = Parse(serialized);
-        context = envelope.Context;
+        context = ReadHeader(serialized, out int offset);
         V5Constants.ValidateKey(groupTransportKey, nameof(groupTransportKey));
-        byte[] aad = V5AssociatedData.BuildTransportAad(envelope.Context);
+        byte[] aad = V5AssociatedData.BuildTransportAad(context);
+        Span<byte> key = stackalloc byte[V5Constants.KeySize];
         try
         {
-            return V5Aead.DecryptCamelliaCcm(
-                groupTransportKey, envelope.Nonce, envelope.Ciphertext, envelope.Tag, aad);
+            DeriveKey(groupTransportKey, aad, direction, key);
+            var nonce = serialized.Slice(offset, V5Constants.NonceSizeFor(context.PayloadLength));
+            byte[] inner = new byte[context.PayloadLength];
+            V5Aead.Process(false, key, nonce, serialized[(offset + nonce.Length + 4)..], aad, inner);
+            return inner;
         }
         finally
         {
+            CryptographicOperations.ZeroMemory(key);
             CryptographicOperations.ZeroMemory(aad);
-            Clear(envelope);
         }
     }
 
-    public static V5TransportEnvelope Parse(ReadOnlySpan<byte> bytes)
+    private static void DeriveKey(ReadOnlySpan<byte> root, byte[] aad, V5Direction direction, Span<byte> key)
     {
-        int offset = 0;
+        if (direction is not (V5Direction.Upload or V5Direction.Download))
+            throw new ArgumentOutOfRangeException(nameof(direction));
+        // Canonical AAD includes the protocol, suite, group, epoch and chunk identity.
+        byte[] info = new byte[aad.Length + 1];
+        aad.CopyTo(info, 0);
+        info[^1] = (byte)direction;
+        HKDF.DeriveKey(HashAlgorithmName.SHA256, root, key, "CistaNAS/v5/transport-key/v1"u8, info);
+    }
+
+    private static V5TransportChunkContext ReadHeader(ReadOnlySpan<byte> bytes, out int offset)
+    {
+        offset = 0;
         RequireMagic(bytes, ref offset);
         string groupName = ReadString(bytes, ref offset, V5Constants.MaxGroupNameLength);
         string volumeId = ReadString(bytes, ref offset, V5Constants.MaxIdentifierLength);
@@ -79,6 +92,18 @@ public static class V5TransportChunkCrypto
             e2eeKeyEpoch, groupKeyEpoch, payloadLength, cipherSuiteId);
         context.Validate();
 
+        int nonceLength = V5Constants.NonceSizeFor(payloadLength);
+        int lengthOffset = offset + nonceLength;
+        if (bytes.Length - offset != nonceLength + 4 + payloadLength + V5Constants.TagSize
+            || ReadInt32(bytes, ref lengthOffset) != payloadLength)
+            throw new InvalidDataException("v5 transport の暗号文長が不正です。");
+        return context;
+    }
+
+    public static V5TransportEnvelope Parse(ReadOnlySpan<byte> bytes)
+    {
+        var context = ReadHeader(bytes, out int offset);
+        int payloadLength = context.PayloadLength;
         byte[] nonce = ReadFixed(bytes, ref offset, V5Constants.NonceSizeFor(payloadLength));
         int ciphertextLength = ReadInt32(bytes, ref offset);
         if (ciphertextLength != payloadLength)
@@ -107,33 +132,38 @@ public static class V5TransportChunkCrypto
             || envelope.Ciphertext.Length != envelope.Context.PayloadLength)
             throw new ArgumentException("v5 transport の暗号文長が不正です。", nameof(envelope));
 
-        byte[] groupName = Encoding.UTF8.GetBytes(envelope.Context.GroupName);
-        byte[] volumeId = Encoding.UTF8.GetBytes(envelope.Context.VolumeId);
-        byte[] fileId = Encoding.UTF8.GetBytes(envelope.Context.FileId);
-        byte[] suite = Encoding.UTF8.GetBytes(envelope.Context.CipherSuiteId);
+        byte[] result = AllocateEnvelope(envelope.Context, envelope.Nonce, out int offset);
+        envelope.Ciphertext.CopyTo(result, offset);
+        envelope.Tag.CopyTo(result, offset + envelope.Ciphertext.Length);
+        return result;
+    }
+
+    private static byte[] AllocateEnvelope(in V5TransportChunkContext context, byte[] nonce, out int offset)
+    {
+        byte[] groupName = Encoding.UTF8.GetBytes(context.GroupName);
+        byte[] volumeId = Encoding.UTF8.GetBytes(context.VolumeId);
+        byte[] fileId = Encoding.UTF8.GetBytes(context.FileId);
+        byte[] suite = Encoding.UTF8.GetBytes(context.CipherSuiteId);
         int size = checked(Magic.Length
             + StringSize(groupName) + StringSize(volumeId) + StringSize(fileId)
             + (4 * 5) + StringSize(suite)
-            + envelope.Nonce.Length + 4 + envelope.Ciphertext.Length + V5Constants.TagSize);
+            + nonce.Length + 4 + context.PayloadLength + V5Constants.TagSize);
         byte[] result = new byte[size];
-        int offset = 0;
+        offset = 0;
         Magic.CopyTo(result);
         offset += Magic.Length;
         WriteString(result, ref offset, groupName);
         WriteString(result, ref offset, volumeId);
         WriteString(result, ref offset, fileId);
-        WriteInt32(result, ref offset, envelope.Context.ChunkIndex);
-        WriteInt32(result, ref offset, envelope.Context.Revision);
-        WriteInt32(result, ref offset, envelope.Context.E2eeKeyEpoch);
-        WriteInt32(result, ref offset, envelope.Context.GroupKeyEpoch);
-        WriteInt32(result, ref offset, envelope.Context.PayloadLength);
+        WriteInt32(result, ref offset, context.ChunkIndex);
+        WriteInt32(result, ref offset, context.Revision);
+        WriteInt32(result, ref offset, context.E2eeKeyEpoch);
+        WriteInt32(result, ref offset, context.GroupKeyEpoch);
+        WriteInt32(result, ref offset, context.PayloadLength);
         WriteString(result, ref offset, suite);
-        envelope.Nonce.CopyTo(result, offset);
-        offset += envelope.Nonce.Length;
-        WriteInt32(result, ref offset, envelope.Ciphertext.Length);
-        envelope.Ciphertext.CopyTo(result, offset);
-        offset += envelope.Ciphertext.Length;
-        envelope.Tag.CopyTo(result, offset);
+        nonce.CopyTo(result, offset);
+        offset += nonce.Length;
+        WriteInt32(result, ref offset, context.PayloadLength);
         return result;
     }
 
@@ -212,3 +242,5 @@ public static class V5TransportChunkCrypto
         offset += Magic.Length;
     }
 }
+
+public enum V5Direction : byte { Upload = 1, Download = 2 }

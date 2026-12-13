@@ -1,3 +1,7 @@
+using Microsoft.AspNetCore.Http;
+using System.Security.Claims;
+using CistaNAS.Web.Services;
+using CistaNAS.Web.Volume;
 using CistaNAS.Web.Api;
 using CistaNAS.Web.Crypto.V5;
 using Microsoft.AspNetCore.Builder;
@@ -9,6 +13,44 @@ namespace CistaNAS.Tests;
 
 public sealed class V5WiringTests
 {
+    [Fact]
+    public async Task DeleteEndpointDistinguishesMissingStaleAndCurrentRevision()
+    {
+        var (provider, _) = TestHelper.BuildTestServices();
+        await using var lifetime = (IAsyncDisposable)provider;
+        using var scope = provider.CreateScope();
+        var services = scope.ServiceProvider;
+        var service = services.GetRequiredService<V5TransportService>();
+        await services.GetRequiredService<GroupService>().CreateGroupAsync("http", "alice");
+        await services.GetRequiredService<VolumeService>().CreateGroupE2eeAsync("http", "alice",
+            new VolumeHeader.UserWrappedKey(), 4096);
+        var file = await service.CreateFileAsync("http", "alice", new("name", 44, 1, StagedUpload: true));
+        var builder = WebApplication.CreateBuilder();
+        builder.Services.AddSingleton(service);
+        await using var app = builder.Build();
+        app.MapGroup("/api").MapV5Api();
+        var endpoint = ((IEndpointRouteBuilder)app).DataSources.SelectMany(d => d.Endpoints)
+            .OfType<RouteEndpoint>().Single(e => e.RoutePattern.RawText == "/api/v5/groups/{groupName}/files/{fileId}"
+                && e.Metadata.GetMetadata<HttpMethodMetadata>()!.HttpMethods.Contains("DELETE"));
+        async Task<int> Delete(string query)
+        {
+            var ctx = new DefaultHttpContext { RequestServices = app.Services,
+                User = new ClaimsPrincipal(new ClaimsIdentity([new Claim(ClaimTypes.Name, "alice")], "test")) };
+            ctx.Request.Method = "DELETE";
+            ctx.Request.RouteValues["groupName"] = "http";
+            ctx.Request.RouteValues["fileId"] = file.FileId;
+            ctx.Request.Headers[E2eeWriteLeaseService.HeaderName] = file.WriteLeaseToken;
+            ctx.Request.QueryString = new QueryString(query);
+            await endpoint.RequestDelegate!(ctx);
+            return ctx.Response.StatusCode;
+        }
+        Assert.Equal(400, await Delete(""));
+        Assert.Equal(400, await Delete("?expectedRevision=-1"));
+        Assert.Equal(409, await Delete("?expectedRevision=0"));
+        long current = (await service.ListEntriesAsync("http", "alice")).Revision;
+        Assert.Equal(204, await Delete($"?expectedRevision={current}"));
+    }
+
     [Fact]
     public void MapV5Api_IsMountedAsAnIndependentApiVersion()
     {
