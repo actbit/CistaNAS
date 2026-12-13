@@ -69,6 +69,7 @@
                                         <ComboBoxItem Content="server" />
                                         <ComboBoxItem Content="e2ee" />
                                         <ComboBoxItem Content="group-e2ee" />
+                                        <ComboBoxItem Content="group-e2ee-v6" />
                                     </ComboBox>
                                     <TextBox Text="{Binding CreateVolPassword}" PlaceholderText="パスワード" PasswordChar="*" />
                                 </StackPanel>

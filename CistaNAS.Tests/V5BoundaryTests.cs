@@ -2,6 +2,7 @@ using System.Security.Cryptography;
 using CistaNAS.Web.Models;
 using CistaNAS.Shared.Crypto.V5;
 using CistaNAS.Web.Crypto.V5;
+using CistaNAS.Web.Crypto.V6;
 using CistaNAS.Web.Services;
 using CistaNAS.Web.Volume;
 using Microsoft.Extensions.DependencyInjection;
@@ -52,6 +53,30 @@ public sealed class V5BoundaryTests : IAsyncDisposable
             _volumes.MountE2eeAsync(info.Name, "alice"));
         await Assert.ThrowsAsync<VolumeException>(() =>
             _volumes.MountAsync(info.Name, "alice", null));
+    }
+
+    [Fact]
+    public async Task V6GroupVolumeDoesNotAdvertiseOrAcceptV5TransportKeyExchange()
+    {
+        using var scope = _services.CreateScope();
+        var accounts = scope.ServiceProvider.GetRequiredService<AccountService>();
+        await accounts.CreateUserAsync("alice", "password123", "user");
+        var groups = scope.ServiceProvider.GetRequiredService<GroupService>();
+        await groups.CreateGroupAsync("v6-no-v5", "alice");
+        var v6 = scope.ServiceProvider.GetRequiredService<V6TransportService>();
+        var v5 = scope.ServiceProvider.GetRequiredService<V5TransportService>();
+
+        var info = await v6.CreateGroupVolumeAsync(
+            "v6-no-v5", "alice",
+            new CreateGroupE2eeVolumeRequest("v6-no-v5", new VolumeHeader.UserWrappedKey(), 4096));
+        var header = await _volumes.GetVolumeHeaderAsync(info.Name);
+
+        Assert.False(header.RequiresV5GroupTransport);
+        Assert.True(header.RequiresV6GroupTransport);
+        Assert.False(info.RequiresV5GroupTransport);
+        Assert.True(info.RequiresV6GroupTransport);
+        await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            v5.GetTransportKeyAsync("v6-no-v5", "alice"));
     }
 
     [Fact]

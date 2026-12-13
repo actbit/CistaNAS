@@ -232,7 +232,7 @@ public static class ApiEndpoints
             if (string.IsNullOrEmpty(username)) return Results.Unauthorized();
             var list = await vs.ListForUserAsync(username);
             // v5 グループボリュームは /api/v5/group-volumes でのみ一覧化する。
-            return Results.Ok(list.Where(volume => !volume.RequiresV5GroupTransport));
+            return Results.Ok(list.Where(volume => !volume.RequiresV5GroupTransport && !volume.RequiresV6GroupTransport));
         })
         .WithName("ListVolumes");
 
@@ -409,7 +409,7 @@ public static class ApiEndpoints
         {
             string? username = ctx.User.Identity?.Name;
             if (string.IsNullOrEmpty(username)) return Results.Unauthorized();
-            if (await vs.RequiresV5GroupTransportAsync(req.VolumeName)) return Results.Forbid();
+            if (await vs.RequiresGroupTransportAsync(req.VolumeName)) return Results.Forbid();
             if (!await vs.HasAccessAsync(req.VolumeName, username)) return Results.Forbid();
             string token = sts.Issue(username, req.VolumeName, req.FileName);
             ctx.Response.Headers.CacheControl = "no-store";
@@ -433,7 +433,7 @@ public static class ApiEndpoints
             if (validated is null) return Results.Unauthorized();
             var (user, vol, file) = validated.Value;
             if (!string.Equals(vol, volumeName, StringComparison.Ordinal)) return Results.Forbid();
-            if (await vs.RequiresV5GroupTransportAsync(volumeName)) return Results.Forbid();
+            if (await vs.RequiresGroupTransportAsync(volumeName)) return Results.Forbid();
             if (!await vs.HasAccessAsync(volumeName, user)) return Results.Forbid();
 
             try

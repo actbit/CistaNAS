@@ -13,6 +13,6 @@ public class VolumeItem
     public List<string> AuthorizedGroups { get; init; } = [];
 
     public string StatusText => IsMounted ? $"マウント済み ({MountPoint})" : "未マウント";
-    public string EncryptionText => EncryptionMode is "e2ee" or "group-e2ee" ? "E2EE" : EncryptionMode == "server" ? "サーバー" : "なし";
-    public bool IsE2ee => EncryptionMode is "e2ee" or "group-e2ee";
+    public string EncryptionText => EncryptionMode is "e2ee" or "group-e2ee" or "group-e2ee-v6" ? "E2EE" : EncryptionMode == "server" ? "サーバー" : "なし";
+    public bool IsE2ee => EncryptionMode is "e2ee" or "group-e2ee" or "group-e2ee-v6";
 }
