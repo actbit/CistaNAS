@@ -24,16 +24,24 @@ public static class V6TransportChunkCrypto
 
         byte[] aad = V6AssociatedData.BuildTransportAad(context);
         Span<byte> key = stackalloc byte[V6Constants.KeySize];
+        byte[]? nonce = null;
+        byte[]? wire = null;
         try
         {
             DeriveKey(groupTransportKey, aad, direction, key);
-            byte[] nonce = RandomNumberGenerator.GetBytes(V6Constants.NonceSizeFor(innerE2eeChunk.Length));
-            byte[] wire = AllocateEnvelope(context, nonce, out int offset);
+            nonce = RandomNumberGenerator.GetBytes(V6Constants.NonceSizeFor(innerE2eeChunk.Length));
+            wire = AllocateEnvelope(context, nonce, out int offset);
             V6Aead.Process(true, key, nonce, innerE2eeChunk, aad, wire.AsSpan(offset));
             return wire;
         }
+        catch
+        {
+            if (wire is not null) CryptographicOperations.ZeroMemory(wire);
+            throw;
+        }
         finally
         {
+            if (nonce is not null) CryptographicOperations.ZeroMemory(nonce);
             CryptographicOperations.ZeroMemory(key);
             CryptographicOperations.ZeroMemory(aad);
         }
@@ -69,9 +77,16 @@ public static class V6TransportChunkCrypto
             throw new ArgumentOutOfRangeException(nameof(direction));
         // Canonical AAD includes the protocol, suite, group, epoch and chunk identity.
         byte[] info = new byte[aad.Length + 1];
-        aad.CopyTo(info, 0);
-        info[^1] = (byte)direction;
-        HKDF.DeriveKey(HashAlgorithmName.SHA256, root, key, "CistaNAS/v6/transport-key/v1"u8, info);
+        try
+        {
+            aad.CopyTo(info, 0);
+            info[^1] = (byte)direction;
+            HKDF.DeriveKey(HashAlgorithmName.SHA256, root, key, "CistaNAS/v6/transport-key/v1"u8, info);
+        }
+        finally
+        {
+            CryptographicOperations.ZeroMemory(info);
+        }
     }
 
     public static int ReadUnverifiedEpoch(ReadOnlySpan<byte> bytes) => ReadHeader(bytes, out _).GroupKeyEpoch;

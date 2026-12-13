@@ -50,7 +50,11 @@ public sealed class E2eeFileTransferService(E2eeApiClient api, E2eeInterop e2ee)
                     await content.ReadExactlyAsync(buffer, ct);
                     string encB64 = await e2ee.EncryptChunk(buffer, masterKeyHandle, i, fileSaltB64, isFirstChunk: i == 0);
                     byte[] encBytes = Convert.FromBase64String(encB64);
-                    await api.UploadChunkAsync(volumeName, entry.FileId, i, encBytes, writeLease, ct);
+                    try
+                    {
+                        await api.UploadChunkAsync(volumeName, entry.FileId, i, encBytes, writeLease, ct);
+                    }
+                    finally { CryptographicOperations.ZeroMemory(encBytes); }
                 }
                 finally { CryptographicOperations.ZeroMemory(buffer); }
                 bytesRemaining -= readLen;
@@ -162,7 +166,11 @@ public sealed class E2eeFileTransferService(E2eeApiClient api, E2eeInterop e2ee)
                         revision: 0, keyContext.KeyEpoch, keyContext.VolumeId, entry.FileId,
                         fileSaltB64, isFirstChunk: i == 0);
                     byte[] encBytes = Convert.FromBase64String(encB64);
-                    await api.UploadChunkAsync(volumeName, entry.FileId, i, encBytes, writeLease, ct, keyContext.KeyEpoch);
+                    try
+                    {
+                        await api.UploadChunkAsync(volumeName, entry.FileId, i, encBytes, writeLease, ct, keyContext.KeyEpoch);
+                    }
+                    finally { CryptographicOperations.ZeroMemory(encBytes); }
                 }
                 finally { CryptographicOperations.ZeroMemory(buffer); }
                 bytesRemaining -= readLen;
@@ -237,14 +245,22 @@ public sealed class E2eeFileTransferService(E2eeApiClient api, E2eeInterop e2ee)
                 ct.ThrowIfCancellationRequested();
                 var (data, revision, epoch) = await api.DownloadChunkAsync(
                     volumeName, fileId, i, ct, contentGeneration);
-                ct.ThrowIfCancellationRequested();
-                if (i == 0)
+                byte[] plain;
+                try
                 {
-                    if (data.Length < E2eeCrypto.SaltSize + E2eeCrypto.ChunkOverhead)
-                        throw new InvalidDataException("チャンク 0 が不正です（fileSalt を含みません）。");
-                    salt = Convert.ToBase64String(data, 0, E2eeCrypto.SaltSize);
+                    ct.ThrowIfCancellationRequested();
+                    if (i == 0)
+                    {
+                        if (data.Length < E2eeCrypto.SaltSize + E2eeCrypto.ChunkOverhead)
+                            throw new InvalidDataException("チャンク 0 が不正です（fileSalt を含みません）。");
+                        salt = Convert.ToBase64String(data, 0, E2eeCrypto.SaltSize);
+                    }
+                    plain = await decrypt(data, i, revision, epoch, salt);
                 }
-                byte[] plain = await decrypt(data, i, revision, epoch, salt);
+                finally
+                {
+                    CryptographicOperations.ZeroMemory(data);
+                }
                 chunks.Add(plain);
                 ct.ThrowIfCancellationRequested();
                 total += plain.Length;

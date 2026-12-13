@@ -126,9 +126,16 @@ public static class V5TransportChunkCrypto
             throw new ArgumentOutOfRangeException(nameof(direction));
         // Canonical AAD includes the protocol, suite, group, epoch and chunk identity.
         byte[] info = new byte[aad.Length + 1];
-        aad.CopyTo(info, 0);
-        info[^1] = (byte)direction;
-        HKDF.DeriveKey(HashAlgorithmName.SHA256, root, key, "CistaNAS/v5/transport-key/v1"u8, info);
+        try
+        {
+            aad.CopyTo(info, 0);
+            info[^1] = (byte)direction;
+            HKDF.DeriveKey(HashAlgorithmName.SHA256, root, key, "CistaNAS/v5/transport-key/v1"u8, info);
+        }
+        finally
+        {
+            CryptographicOperations.ZeroMemory(info);
+        }
     }
 
     public static int ReadUnverifiedEpoch(ReadOnlySpan<byte> bytes) => ReadHeader(bytes, out _).GroupKeyEpoch;

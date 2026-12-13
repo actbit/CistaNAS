@@ -1,5 +1,6 @@
 using System.Net;
 using System.Net.Http.Headers;
+using System.Net.Http.Json;
 using System.Text;
 using System.Text.Json;
 using CistaNAS.Client;
@@ -81,6 +82,37 @@ public sealed class ClientReadIntegrityRegressionTests
             new HttpResponseMessage(HttpStatusCode.RequestedRangeNotSatisfiable)))) { BaseAddress = new Uri("http://test/") };
         await Assert.ThrowsAsync<EndOfStreamException>(() => new CistaNasApiClient(http)
             .DownloadFileRangeAsync("vol", "file.txt", 0, 5, requireExactRange: true));
+    }
+
+    [Fact]
+    public async Task LegacyE2eeChunkReadsCarryTheContentGenerationAndRejectConflicts()
+    {
+        HttpRequestMessage? observedDownload = null;
+        HttpRequestMessage? observedHash = null;
+        using var http = new HttpClient(new Handler((request, _) =>
+        {
+            if (request.RequestUri!.AbsolutePath.Contains("download-chunk", StringComparison.Ordinal))
+            {
+                observedDownload = request;
+            }
+            else
+            {
+                observedHash = request;
+            }
+            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.Conflict)
+            {
+                Content = JsonContent.Create(new { code = E2eeTransferProtocol.ReadIntegrityChanged }),
+            });
+        })) { BaseAddress = new Uri("http://test/") };
+        var api = new CistaNasApiClient(http);
+
+        await Assert.ThrowsAsync<E2eeReadIntegrityChangedException>(() =>
+            api.DownloadChunkAsync("vol", "file", 0, contentGeneration: 7));
+        await Assert.ThrowsAsync<E2eeReadIntegrityChangedException>(() =>
+            api.GetChunkHashAsync("vol", "file", 0, contentGeneration: 7));
+
+        Assert.Equal("7", observedDownload!.Headers.GetValues(E2eeTransferProtocol.ContentGenerationHeader).Single());
+        Assert.Equal("7", observedHash!.Headers.GetValues(E2eeTransferProtocol.ContentGenerationHeader).Single());
     }
 
     [Theory]

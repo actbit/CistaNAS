@@ -2,6 +2,7 @@ using System.Net.Http.Headers;
 using System.Net.Http.Json;
 using System.Text.Json;
 using System.Collections.Concurrent;
+using CistaNAS.Shared.Crypto;
 using CistaNAS.Shared.Crypto.V5;
 using CistaNAS.Shared.Crypto.V6;
 
@@ -314,9 +315,13 @@ public sealed class CistaNasApiClient
             }
         }
 
-        using var res = await _http.GetAsync($"/api/v1/e2ee/{volumeName}/download-chunk/{fileId}/{chunkIndex}",
-            HttpCompletionOption.ResponseHeadersRead, ct).ConfigureAwait(false);
-        res.EnsureSuccessStatusCode();
+        using var request = new HttpRequestMessage(HttpMethod.Get,
+            $"/api/v1/e2ee/{Uri.EscapeDataString(volumeName)}/download-chunk/{Uri.EscapeDataString(fileId)}/{chunkIndex}");
+        if (contentGeneration.HasValue)
+            E2eeTransferProtocol.SetContentGeneration(request, contentGeneration.Value);
+        using var res = await _http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, ct)
+            .ConfigureAwait(false);
+        await E2eeTransferProtocol.CheckResponseAsync(res, ct).ConfigureAwait(false);
         byte[] data = maxBytes is int limit
             ? await BoundedResponseReader.ReadAsync(res.Content, limit, ct).ConfigureAwait(false)
             : await res.Content.ReadAsByteArrayAsync(ct).ConfigureAwait(false);
@@ -350,6 +355,8 @@ public sealed class CistaNasApiClient
                 V6TransferProtocol.SetContentGeneration(request, contentGeneration.Value);
             else if (IsGroupTransportVolume(volumeName))
                 V5TransferProtocol.SetContentGeneration(request, contentGeneration.Value);
+            else
+                E2eeTransferProtocol.SetContentGeneration(request, contentGeneration.Value);
         }
         using var res = await _http.SendAsync(request);
         if (res.StatusCode == System.Net.HttpStatusCode.NotFound)
@@ -359,14 +366,14 @@ public sealed class CistaNasApiClient
         else if (IsV5TransportVolume(volumeName))
             await V5TransferProtocol.CheckResponseAsync(res, default);
         else
-            res.EnsureSuccessStatusCode();
+            await E2eeTransferProtocol.CheckResponseAsync(res, default);
         var json = await res.Content.ReadFromJsonAsync<JsonElement>();
         string? hash = json.TryGetProperty("hash", out var h) ? h.GetString() : null;
         int revision = json.TryGetProperty("revision", out var r) ? r.GetInt32() : 0;
         return (hash, revision);
     }
 
-    public async Task FinalizeFileAsync(string volumeName, string fileId, long actualLength, string writeLeaseToken, int? chunkCount = null, long? expectedRevision = null)
+    public async Task<long?> FinalizeFileAsync(string volumeName, string fileId, long actualLength, string writeLeaseToken, int? chunkCount = null, long? expectedRevision = null)
     {
         if (expectedRevision is null && IsGroupTransportVolume(volumeName))
             throw new ArgumentException("操作対象を確認した時点の expectedRevision が必要です。", nameof(expectedRevision));
@@ -378,24 +385,28 @@ public sealed class CistaNasApiClient
         using var request = new HttpRequestMessage(HttpMethod.Patch,
             path) { Content = JsonContent.Create(req, options: JsonOpts) };
         request.Headers.Add("X-CistaNAS-Write-Lease", writeLeaseToken);
-        var res = await _http.SendAsync(request);
+        using var res = await _http.SendAsync(request);
         res.EnsureSuccessStatusCode();
+        return res.Headers.TryGetValues(E2eeTransferProtocol.ContentGenerationHeader, out var values)
+            && long.TryParse(values.SingleOrDefault(), out long generation) && generation >= 0
+            ? generation : null;
     }
 
     // Only for newly staged files: visibility in the listing proves the server committed it.
-    public async Task FinalizeNewFileAsync(string volumeName, string fileId, long actualLength, string writeLeaseToken, int chunkCount, long? expectedRevision = null)
+    public async Task<long?> FinalizeNewFileAsync(string volumeName, string fileId, long actualLength, string writeLeaseToken, int chunkCount, long? expectedRevision = null)
     {
-        try { await FinalizeFileAsync(volumeName, fileId, actualLength, writeLeaseToken, chunkCount, expectedRevision); }
+        try { return await FinalizeFileAsync(volumeName, fileId, actualLength, writeLeaseToken, chunkCount, expectedRevision); }
         catch (Exception ex) when (ex is HttpRequestException or OperationCanceledException)
         {
-            bool committed = false;
+            E2eeFileEntry? committed = null;
             try
             {
-                committed = (await ListFilesAsync(volumeName)).Any(f => f.FileId == fileId
+                committed = (await ListFilesAsync(volumeName)).FirstOrDefault(f => f.FileId == fileId
                     && f.EncryptedLength == actualLength && f.ChunkCount == chunkCount);
             }
             catch { /* Preserve the original error when the outcome cannot be verified. */ }
-            if (!committed) throw;
+            if (committed is null) throw;
+            return committed.ContentGeneration;
         }
     }
 

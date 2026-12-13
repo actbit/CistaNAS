@@ -27,6 +27,7 @@ public sealed class CistaNasFileSystem : IDokanOperations, IDisposable
 
     // Level 1: plainName → fileId（E2EEのみ）
     private readonly ConcurrentDictionary<string, string> _fileIdCache = new(StringComparer.OrdinalIgnoreCase);
+    private readonly object _fileIdCacheSync = new();
 
     // Level 2: fileId → FileCache（E2EEのみ、メタデータ + fileKey）
     private readonly ConcurrentDictionary<string, FileCache> _cache = new(StringComparer.Ordinal);
@@ -442,11 +443,15 @@ public sealed class CistaNasFileSystem : IDokanOperations, IDisposable
                         {
                             var (enc0, _, _) = fs._api.DownloadChunkAsync(fs._volumeName, existingFileId, 0,
                                 contentGeneration: _existingContentGeneration).GetAwaiter().GetResult();
-                            if (enc0.Length <= E2eeCrypto.SaltSize)
-                                throw new InvalidDataException("既存E2EEファイルの先頭チャンクが不正です。");
-                            var salt0 = new byte[E2eeCrypto.SaltSize];
-                            Buffer.BlockCopy(enc0, 0, salt0, 0, E2eeCrypto.SaltSize);
-                            _existingFileSalt = salt0;
+                            try
+                            {
+                                if (enc0.Length <= E2eeCrypto.SaltSize)
+                                    throw new InvalidDataException("既存E2EEファイルの先頭チャンクが不正です。");
+                                var salt0 = new byte[E2eeCrypto.SaltSize];
+                                Buffer.BlockCopy(enc0, 0, salt0, 0, E2eeCrypto.SaltSize);
+                                _existingFileSalt = salt0;
+                            }
+                            finally { CryptographicOperations.ZeroMemory(enc0); }
                         }
                         else
                         {
@@ -462,13 +467,17 @@ public sealed class CistaNasFileSystem : IDokanOperations, IDisposable
                         // 未変更部分をゼロで上書きするため、書き込み開始自体を失敗させる。
                         var (enc0, _, _) = fs._api.DownloadChunkAsync(fs._volumeName, existingFileId, 0,
                             contentGeneration: _existingContentGeneration).GetAwaiter().GetResult();
-                        if (enc0.Length <= E2eeCrypto.SaltSize)
-                            throw new InvalidDataException("既存E2EEファイルの先頭チャンクが不正です。");
+                        try
+                        {
+                            if (enc0.Length <= E2eeCrypto.SaltSize)
+                                throw new InvalidDataException("既存E2EEファイルの先頭チャンクが不正です。");
 
-                        var salt0 = new byte[E2eeCrypto.SaltSize];
-                        Buffer.BlockCopy(enc0, 0, salt0, 0, E2eeCrypto.SaltSize);
-                        _existingFileKey = E2eeCrypto.DeriveFileKey(fs._masterKey!.Buffer, salt0);
-                        _existingFileSalt = salt0;
+                            var salt0 = new byte[E2eeCrypto.SaltSize];
+                            Buffer.BlockCopy(enc0, 0, salt0, 0, E2eeCrypto.SaltSize);
+                            _existingFileKey = E2eeCrypto.DeriveFileKey(fs._masterKey!.Buffer, salt0);
+                            _existingFileSalt = salt0;
+                        }
+                        finally { CryptographicOperations.ZeroMemory(enc0); }
                         cache.SetFileKey(_existingFileKey, _existingFileSalt);
                     }
                     else
@@ -600,7 +609,11 @@ public sealed class CistaNasFileSystem : IDokanOperations, IDisposable
                 // 追記データが PrepareForPersist のゼロ埋めで消失する。
                 long relEnd = Math.Min(chunkSize, endOffset - chunkStart);
                 if (relEnd > chunk.Length)
-                    chunk = ResizeChunk(chunk, (int)relEnd);
+                {
+                    byte[] expanded = ResizeChunk(chunk, (int)relEnd);
+                    CryptographicOperations.ZeroMemory(chunk);
+                    chunk = expanded;
+                }
                 int copyLen = (int)(relEnd - relStart);
                 long srcStart = Math.Max(0, chunkStart - fileOffset);
                 Buffer.BlockCopy(data, dataOffset + (int)srcStart, chunk, (int)relStart, copyLen);
@@ -1683,8 +1696,7 @@ public sealed class CistaNasFileSystem : IDokanOperations, IDisposable
                 e2eeListingEntries.Add((entry.FileId, plainName, fi));
                 files.Add(fi);
 
-                // 名前キャッシュとファイルキャッシュも更新
-                _fileIdCache.TryAdd(plainName, entry.FileId);
+                // ファイルキャッシュはID単位で更新し、名前キャッシュは一覧確定後に置き換える。
                 if (!_cache.ContainsKey(entry.FileId))
                 {
                     _cache.TryAdd(entry.FileId, new FileCache
@@ -1708,6 +1720,12 @@ public sealed class CistaNasFileSystem : IDokanOperations, IDisposable
                 }
             }
 
+            lock (_fileIdCacheSync)
+            {
+                _fileIdCache.Clear();
+                foreach (var (fileId, plainName, _) in e2eeListingEntries)
+                    _fileIdCache[plainName] = fileId;
+            }
             _listingCache.Set(e2eeListingEntries);
             return DokanResult.Success;
         }
@@ -1740,7 +1758,7 @@ public sealed class CistaNasFileSystem : IDokanOperations, IDisposable
             try { CistaNasApiClientFiles.DeleteFileAsync(_api, _volumeName, plainName).GetAwaiter().GetResult(); }
             catch (Exception) { return DokanResult.InternalError; }
 
-            _listingCache.Invalidate();
+            InvalidateListingCaches();
             lock (_statsLock) { _cachedStats = null; }
             return DokanResult.Success;
         }
@@ -1782,8 +1800,7 @@ public sealed class CistaNasFileSystem : IDokanOperations, IDisposable
         // 全レベルのキャッシュを無効化
         _cache.TryRemove(fileId, out _);
         RemoveFileChunksFromPool(fileId);
-        _fileIdCache.TryRemove(plainName, out _);
-        _listingCache.Invalidate();
+        InvalidateListingCaches();
         lock (_statsLock) { _cachedStats = null; }
 
         return DokanResult.Success;
@@ -1927,7 +1944,7 @@ public sealed class CistaNasFileSystem : IDokanOperations, IDisposable
             ws.PersistGate.Release();
         }
 
-        _listingCache.Invalidate();
+        InvalidateListingCaches();
         lock (_statsLock) { _cachedStats = null; }
     }
 
@@ -2160,15 +2177,19 @@ public sealed class CistaNasFileSystem : IDokanOperations, IDisposable
                             new E2eeChunkContext(_v2!.VolumeIdString, fileId!, i, Revision: 0, keyEpoch),
                             isFirstChunk: i == 0, fileSalt)
                         : E2eeCrypto.EncryptChunk(chunk, fileKey, i, fileSalt, isFirstChunk: i == 0);
-                    _api.UploadChunkAsync(_volumeName, fileId!, i, encChunk, writeLease, keyEpoch: keyEpoch).GetAwaiter().GetResult();
+                    try
+                    {
+                        _api.UploadChunkAsync(_volumeName, fileId!, i, encChunk, writeLease, keyEpoch: keyEpoch).GetAwaiter().GetResult();
+                    }
+                    finally { CryptographicOperations.ZeroMemory(encChunk); }
                 }
                 // FinalizeFile で長さ確定。新規ファイルでも切り詰め宣言（SetEndOfFile）が
                 // ある場合は ChunkCount を渡してサーバー側も確実に論理切り詰めさせる。
                 finalizeStarted = true;
                 long? expectedRevision = GetE2eeFinalizeExpectedRevision();
-                _api.FinalizeNewFileAsync(_volumeName, fileId!, encLength, writeLease!, chunkCount,
+                long? generation = _api.FinalizeNewFileAsync(_volumeName, fileId!, encLength, writeLease!, chunkCount,
                     expectedRevision).GetAwaiter().GetResult();
-                committedGeneration = checked(expectedRevision + 1) ?? 0;
+                committedGeneration = checked(expectedRevision + 1) ?? generation ?? 0;
                 finalized = true;
             }
             catch
@@ -2197,7 +2218,7 @@ public sealed class CistaNasFileSystem : IDokanOperations, IDisposable
 
             if (finalized)
             {
-                _fileIdCache[ws.PlainName] = fileId!;
+                lock (_fileIdCacheSync) _fileIdCache[ws.PlainName] = fileId!;
                 _cache[fileId!] = new FileCache
                 {
                     PlainName = ws.PlainName,
@@ -2306,29 +2327,34 @@ public sealed class CistaNasFileSystem : IDokanOperations, IDisposable
                         isFirstChunk: ci == 0, fileSalt)
                     : E2eeCrypto.EncryptChunk(toEncrypt, fileKey, ci, fileSalt,
                         isFirstChunk: ci == 0, revision: nextRevision);
-                _api.UploadChunkAsync(_volumeName, fileId, ci, encChunk, writeLease, replace: true, keyEpoch: keyEpoch, revision: nextRevision).GetAwaiter().GetResult();
+                try
+                {
+                    _api.UploadChunkAsync(_volumeName, fileId, ci, encChunk, writeLease, replace: true, keyEpoch: keyEpoch, revision: nextRevision).GetAwaiter().GetResult();
 
-                // チャンクプールのキャッシュを更新（新しい暗号文ハッシュで）
-                PutChunkToPool(fileId, ci, toEncrypt, ComputeHashHex(encChunk));
+                    // チャンクプールのキャッシュを更新（新しい暗号文ハッシュで）
+                    PutChunkToPool(fileId, ci, toEncrypt, ComputeHashHex(encChunk));
+                }
+                finally { CryptographicOperations.ZeroMemory(encChunk); }
             }
 
             // FinalizeFile で長さ確定（縮小時は ChunkCount 指定で論理切り詰め）
             int finalizeChunkCount = newChunkCount;
             long encLength = E2eeCrypto.ComputeEncryptedLength(newPlainLength, _chunkSize);
             long? expectedRevision = GetE2eeFinalizeExpectedRevision();
-            _api.FinalizeFileAsync(_volumeName, fileId, encLength, writeLease, finalizeChunkCount,
+            long? generation = _api.FinalizeFileAsync(_volumeName, fileId, encLength, writeLease, finalizeChunkCount,
                 expectedRevision).GetAwaiter().GetResult();
+            long? committedGeneration = checked(expectedRevision + 1) ?? generation;
 
             // キャッシュ更新
             if (_cache.TryGetValue(fileId, out var cache))
             {
                 cache.ChunkCount = finalizeChunkCount;
                 cache.PlainLength = newPlainLength;
-                if (expectedRevision.HasValue)
-                    cache.ContentGeneration = checked(expectedRevision.Value + 1);
+                if (committedGeneration.HasValue)
+                    cache.ContentGeneration = committedGeneration.Value;
             }
-            if (expectedRevision.HasValue)
-                ws.SetContentGeneration(checked(expectedRevision.Value + 1));
+            if (committedGeneration.HasValue)
+                ws.SetContentGeneration(committedGeneration.Value);
 
             // 全チャンク + FinalizeFile が成功した時点でサーバーに永続化済み。
             // オリジナルを解放し、アップロード中に追い越しされていないクローンを除去して
@@ -2363,12 +2389,24 @@ public sealed class CistaNasFileSystem : IDokanOperations, IDisposable
     {
         var (data, revision, chunkEpoch) = _api.DownloadChunkAsync(_volumeName, fileId, chunkIndex,
             contentGeneration: contentGeneration).GetAwaiter().GetResult();
-        byte[] chunk = keyEpoch >= 1
-            ? E2eeV2.DecryptChunk(data, fileKey,
-                new E2eeChunkContext(volumeId!, fileId, chunkIndex, revision, chunkEpoch > 0 ? chunkEpoch : keyEpoch), fileSalt)
-            : E2eeCrypto.DecryptChunk(data, fileKey, chunkIndex, fileSalt, revision);
-        PutChunkToPool(fileId, chunkIndex, chunk, ComputeHashHex(data));
-        return chunk;
+        try
+        {
+            byte[] chunk = keyEpoch >= 1
+                ? E2eeV2.DecryptChunk(data, fileKey,
+                    new E2eeChunkContext(volumeId!, fileId, chunkIndex, revision, chunkEpoch > 0 ? chunkEpoch : keyEpoch), fileSalt)
+                : E2eeCrypto.DecryptChunk(data, fileKey, chunkIndex, fileSalt, revision);
+            try
+            {
+                PutChunkToPool(fileId, chunkIndex, chunk, ComputeHashHex(data));
+                return chunk;
+            }
+            catch
+            {
+                CryptographicOperations.ZeroMemory(chunk);
+                throw;
+            }
+        }
+        finally { CryptographicOperations.ZeroMemory(data); }
     }
 
     // ---- チャンクプール操作（グローバル20チャンク上限、ハッシュ検証付き） ----
@@ -2491,19 +2529,29 @@ public sealed class CistaNasFileSystem : IDokanOperations, IDisposable
     /// </summary>
     private string? FindFileId(string plainName)
     {
-        if (_fileIdCache.TryGetValue(plainName, out var fileId))
-            return fileId;
+        lock (_fileIdCacheSync)
+        {
+            if (_fileIdCache.TryGetValue(plainName, out var fileId))
+                return fileId;
+        }
 
         // キャッシュミス: 一覧を取得して名前インデックスを構築
         var entries = _api.ListFilesAsync(_volumeName).GetAwaiter().GetResult();
+        var fresh = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         foreach (var entry in entries)
         {
             // 復号できないエントリ（他ユーザーの鍵の v1 ファイル等）は名前索引から外れる
             string? decrypted = TryDecryptNameForEntry(entry);
             if (decrypted is not null)
-                _fileIdCache.TryAdd(decrypted, entry.FileId);
+                fresh[decrypted] = entry.FileId;
         }
-        return _fileIdCache.TryGetValue(plainName, out var found) ? found : null;
+        lock (_fileIdCacheSync)
+        {
+            _fileIdCache.Clear();
+            foreach (var (name, id) in fresh)
+                _fileIdCache[name] = id;
+            return _fileIdCache.TryGetValue(plainName, out var found) ? found : null;
+        }
     }
 
     /// <summary>アンマウント時: マスターキー（VirtualUnlock 含む）・GroupKey・ファイルキー・平文チャンクをゼロクリア。</summary>
@@ -2550,7 +2598,7 @@ public sealed class CistaNasFileSystem : IDokanOperations, IDisposable
                 KeyEpoch = entry.KeyEpoch,
                 WrappedFileKey = entry.WrappedFileKey,
             };
-            _fileIdCache[plainName] = fileId;
+            lock (_fileIdCacheSync) _fileIdCache[plainName] = fileId;
             _cache.TryAdd(fileId, cache);
             return cache;
         }
@@ -2558,6 +2606,13 @@ public sealed class CistaNasFileSystem : IDokanOperations, IDisposable
         {
             return null;
         }
+    }
+
+    private void InvalidateListingCaches()
+    {
+        _listingCache.Invalidate();
+        if (!_isE2ee) return;
+        lock (_fileIdCacheSync) _fileIdCache.Clear();
     }
 
     private static bool IsMatch(string name, string pattern)

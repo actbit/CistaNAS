@@ -21,6 +21,7 @@ public sealed class E2eeFileSystem : IDisposable, IAsyncDisposable
     private readonly ConcurrentDictionary<Guid, E2eeFileHandle> _handles = new();
     private readonly object _catalogLock = new();
     private FileSystemCatalog? _catalog;
+    private long _catalogInvalidationVersion;
     private int _disposed;
 
     public E2eeFileSystem(CistaNasApiClient api, string volumeName, int chunkSize,
@@ -198,7 +199,8 @@ public sealed class E2eeFileSystem : IDisposable, IAsyncDisposable
     }
 
     public async Task MoveAsync(string sourcePath, string destinationPath, bool replace = false,
-        CancellationToken ct = default, string? expectedSourceId = null)
+        CancellationToken ct = default, string? expectedSourceId = null,
+        string? existingWriteLeaseToken = null)
     {
         ThrowIfDisposed();
         string source = NormalizePath(sourcePath, _options);
@@ -228,8 +230,13 @@ public sealed class E2eeFileSystem : IDisposable, IAsyncDisposable
         if (parentPath.Length > 0 && parentId is null) throw new DirectoryNotFoundException("移動先フォルダが見つかりません。");
 
         string lease = "";
+        bool ownsLease = false;
         if (!entry.IsDirectory && replaceId is null)
-            lease = await _api.AcquireWriteLeaseAsync(_volumeName, entry.Id);
+        {
+            lease = existingWriteLeaseToken
+                ?? await _api.AcquireWriteLeaseAsync(_volumeName, entry.Id);
+            ownsLease = existingWriteLeaseToken is null;
+        }
         try
         {
             await _api.MoveEntryAsync(_volumeName,
@@ -239,7 +246,7 @@ public sealed class E2eeFileSystem : IDisposable, IAsyncDisposable
         finally
         {
             InvalidateCatalog();
-            if (lease.Length > 0)
+            if (ownsLease && lease.Length > 0)
             {
                 try { await _api.ReleaseWriteLeaseAsync(_volumeName, entry.Id, lease); }
                 catch { }
@@ -258,10 +265,12 @@ public sealed class E2eeFileSystem : IDisposable, IAsyncDisposable
 
     internal async Task<FileSystemCatalog> GetCatalogAsync(bool force, CancellationToken ct)
     {
+        long requestInvalidationVersion;
         lock (_catalogLock)
         {
             if (!force && _catalog is not null && DateTimeOffset.UtcNow - _catalog.LoadedAt < _options.CatalogCacheDuration)
                 return _catalog;
+            requestInvalidationVersion = _catalogInvalidationVersion;
         }
 
         E2eeListEntriesResponse response = await _api.ListEntriesAsync(_volumeName, ct);
@@ -335,7 +344,16 @@ public sealed class E2eeFileSystem : IDisposable, IAsyncDisposable
         }
 
         var snapshot = new FileSystemCatalog(entries, filesById, response.Revision, DateTimeOffset.UtcNow);
-        lock (_catalogLock) _catalog = snapshot;
+        lock (_catalogLock)
+        {
+            // A slower request must not replace a newer response. An invalidation
+            // that happened while this request was in flight also prevents stale
+            // data from being repopulated into the cache.
+            if (_catalog is not null && _catalog.Revision > snapshot.Revision)
+                return _catalog;
+            if (_catalogInvalidationVersion == requestInvalidationVersion)
+                _catalog = snapshot;
+        }
         return snapshot;
     }
 
@@ -374,7 +392,11 @@ public sealed class E2eeFileSystem : IDisposable, IAsyncDisposable
 
     internal void InvalidateCatalog()
     {
-        lock (_catalogLock) _catalog = null;
+        lock (_catalogLock)
+        {
+            _catalog = null;
+            _catalogInvalidationVersion++;
+        }
     }
 
     internal async Task<E2eeFileEntry?> FindRemoteFileAsync(string fileId, CancellationToken ct)

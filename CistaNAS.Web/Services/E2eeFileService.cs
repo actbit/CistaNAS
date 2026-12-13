@@ -479,7 +479,7 @@ public sealed class E2eeFileService
     }
 
     /// <summary>アップロード完了を確定。</summary>
-    public async Task FinalizeFileAsync(string volumeName, string fileId, E2eeFinalizeFileRequest request, CancellationToken ct = default, string? leaseToken = null)
+    public async Task<long> FinalizeFileAsync(string volumeName, string fileId, E2eeFinalizeFileRequest request, CancellationToken ct = default, string? leaseToken = null)
     {
         var header = GetE2eeHeader(volumeName);
         // ボリュームゲートでカタログ R-M-W を直列化 (H-9)
@@ -583,6 +583,7 @@ public sealed class E2eeFileService
                     try { await _chunkStore.DeleteChunksWithRetryAsync(volumeName, objectId, CancellationToken.None); }
                     catch { /* 切り詰めは公開済み。旧世代の削除はベストエフォート。 */ }
                 }
+                return entry.ContentGeneration;
             }
         }
         finally

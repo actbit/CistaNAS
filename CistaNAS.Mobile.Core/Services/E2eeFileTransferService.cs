@@ -236,11 +236,16 @@ public sealed class E2eeFileTransferService(CistaNasApiClient api, E2eeSession e
                     int read = await ReadBlockAsync(input, buffer.AsMemory(0, expected), ct);
                     if (read != expected) throw new EndOfStreamException("アップロード元のファイルが途中で終了しました。");
                     // isFirstChunk: true で chunk 0 の先頭に fileSalt が平文埋め込みされる
-                    byte[] block = buffer[..read];
+                    byte[] block = read == buffer.Length ? buffer : buffer[..read];
                     byte[] enc;
                     try { enc = E2eeCrypto.EncryptChunk(block, fileKey, i, fileSalt, isFirstChunk: i == 0); }
-                    finally { CryptographicOperations.ZeroMemory(block); }
-                    await api.UploadChunkAsync(volumeName, fileId, i, enc, lease);
+                    finally
+                    {
+                        CryptographicOperations.ZeroMemory(block);
+                        if (!ReferenceEquals(block, buffer)) CryptographicOperations.ZeroMemory(buffer.AsSpan(0, read));
+                    }
+                    try { await api.UploadChunkAsync(volumeName, fileId, i, enc, lease); }
+                    finally { CryptographicOperations.ZeroMemory(enc); }
                     progress?.Report((double)(i + 1) / chunkCount * 100);
                 }
                 ct.ThrowIfCancellationRequested();
@@ -305,11 +310,16 @@ public sealed class E2eeFileTransferService(CistaNasApiClient api, E2eeSession e
                     int read = await ReadBlockAsync(input, buffer.AsMemory(0, expected), ct);
                     if (read != expected) throw new EndOfStreamException("アップロード元のファイルが途中で終了しました。");
                     var chunkCtx = new E2eeChunkContext(volumeId, fileId, i, Revision: 0, keyEpoch);
-                    byte[] block = buffer[..read];
+                    byte[] block = read == buffer.Length ? buffer : buffer[..read];
                     byte[] enc;
                     try { enc = E2eeV2.EncryptChunk(block, fileKey, chunkCtx, isFirstChunk: i == 0, fileSalt); }
-                    finally { CryptographicOperations.ZeroMemory(block); }
-                    await api.UploadChunkAsync(volumeName, fileId, i, enc, lease, keyEpoch: keyEpoch);
+                    finally
+                    {
+                        CryptographicOperations.ZeroMemory(block);
+                        if (!ReferenceEquals(block, buffer)) CryptographicOperations.ZeroMemory(buffer.AsSpan(0, read));
+                    }
+                    try { await api.UploadChunkAsync(volumeName, fileId, i, enc, lease, keyEpoch: keyEpoch); }
+                    finally { CryptographicOperations.ZeroMemory(enc); }
                     progress?.Report((double)(i + 1) / chunkCount * 100);
                 }
                 ct.ThrowIfCancellationRequested();
