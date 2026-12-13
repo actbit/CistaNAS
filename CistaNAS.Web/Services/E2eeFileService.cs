@@ -126,7 +126,10 @@ public sealed class E2eeFileService
                 EncryptedLength = request.EncryptedLength,
                 ChunkCount = request.ChunkCount,
                 UploadPending = request.StagedUpload,
-                ContentGeneration = request.StagedUpload ? 0 : 1,
+                // Use the catalog revision that this entry will receive as a
+                // unique generation token. This also prevents an old handle
+                // from accepting a file recreated with the same FileId.
+                ContentGeneration = request.StagedUpload ? 0 : checked(catalog.Revision + 1),
                 KeyEpoch = request.KeyEpoch,
                 CreatedKeyEpoch = request.KeyEpoch,
                 WrappedFileKey = request.KeyEpoch >= 1 ? request.WrappedFileKey : null,
@@ -553,7 +556,7 @@ public sealed class E2eeFileService
                 entry.UploadPending = false;
                 entry.ModifiedAt = DateTimeOffset.UtcNow;
                 if (contentChanged)
-                    entry.ContentGeneration = checked(Math.Max(1, entry.ContentGeneration + 1));
+                    entry.ContentGeneration = checked(catalog.Revision + 1);
 
                 // ファイル長変更（縮小）時のチャンク数調整（論理切り詰め）。
                 // チャンクモードの物理チャンク削除はベストエフォート（カタログ整合性を優先）。
