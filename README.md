@@ -17,8 +17,8 @@ Volume-level encryption (server-side AES-XTS / E2EE AES-256-GCM), multi-user key
 - **Clients** — Browser (Blazor + Web Crypto API), Windows (Dokan.NET virtual filesystem), Android, WebDAV (rclone / RCX)
 - **Built-in viewers** — Windows previews mounted images and text in RAM. Android displays images, text, video, audio and PDF (Android 8+ for PDF), reading encrypted chunks or HTTP ranges on demand without decrypted file caches or external app sharing
 - **Journaling** — Crash recovery for write operations
-- **CistaNAS v3 crypto format** — Compatibility API for existing v3 data; its storage and protocol remain isolated
-- **CistaNAS v4 crypto format** — Current format for new v4 API usage, using Camellia-256-CCM for the server-side outer layer; v3 and older formats remain isolated
+- **CistaNAS v3 crypto format (deprecated)** — Compatibility API for existing v3 data; no new v3 features are planned
+- **CistaNAS v4 crypto format (deprecated)** — Compatibility API for existing v4 data, using Camellia-256-CCM for the server-side outer layer; no new v4 features are planned
 - **CistaNAS v5 group transport format** — Uses Camellia-256-CCM as a group-authorized client–server transport wrapper and stores the inner E2EE chunks unchanged in S3
 - **WebDAV** — Direct access from external clients
 - **REST API** — `/api/v1` provides volume, file, auth, E2EE, and streaming endpoints
@@ -260,12 +260,12 @@ Configure under the `CistaNas` section of `appsettings.json`.
 | `Auth:Argon2TimeCost` | Login hash Argon2id passes (default 4) |
 | `Auth:Argon2Parallelism` | Login hash Argon2id parallelism (default 4) |
 | `Auth:Pbkdf2Iterations` | (Legacy) PBKDF2 iterations for old password hashes; new hashes use Argon2id |
-| `V3:Enabled` | Enable the v3 compatibility API (default `true`); existing v3 volumes keep their current format |
+| `V3:Enabled` | Enable the deprecated v3 compatibility API (default `true`); existing v3 volumes keep their current format |
 | `V3:InstanceId` | Instance identifier bound into v3 key derivation and associated data |
 | `V3:CamelliaCcmValidated` | Enable server-side Camellia-CCM for v3 (default `true`) |
 | `V3:HybridKemValidated` | Enable the hybrid KEM for v3 Shared mode (default `true`) |
 | `V3:UnlockSessionMinutes` | Maximum lifetime of a v3 server unlock session (default 60 minutes) |
-| `V4:Enabled` | Enable the independent v4 API and Camellia-CCM format (default `true`) |
+| `V4:Enabled` | Enable the deprecated v4 compatibility API and Camellia-CCM format (default `true`) |
 | `V4:InstanceId` | Instance identifier bound into v4 key derivation and associated data |
 | `V4:CamelliaCcmValidated` | Enable server-side Camellia-256-CCM for v4 (default `true`) |
 | `V4:HybridKemValidated` | Enable the hybrid KEM for v4 Shared mode (default `true`) |
@@ -477,9 +477,10 @@ content. E2EE volumes stay mounted with `masterKey: null` server-side.
 
 ### CistaNAS v3 (crypto format v3)
 
-CistaNAS v3 is retained as a compatibility format for existing v3 data. New v4 API
-usage should use CistaNAS v4; v3 and v4 use separate storage and protocol identifiers.
-CistaNAS does not migrate old volumes or automatically switch between formats.
+CistaNAS v3 is deprecated and retained only as a compatibility format for existing v3 data.
+Do not create new v3 volumes. Use v1 for regular volumes or v5/v6 for new group volumes.
+The v3 and v4 storage and protocol identifiers remain separate; CistaNAS does not migrate
+old volumes or automatically switch between formats.
 
 v3 uses a password only to unlock independently separated purposes. The client does not
 persist a client secret, and authentication is separate from encryption unlock:
@@ -517,10 +518,10 @@ provider-wide outage, accidental deletion, or other physical data loss.
 
 ### CistaNAS v4 (crypto format v4)
 
-CistaNAS v4 is an independent format exposed under `/api/v1/v4`. It keeps the v3
-storage and protocol isolated, and changes the server-side outer AEAD suite to
-Camellia-256-CCM. The v4 client and server use the v4 suite identifier and v4 chunk
-magic, so a v3 envelope cannot be accepted as v4. See
+CistaNAS v4 is deprecated and retained only for existing volumes exposed under
+`/api/v1/v4`. It keeps the v3 storage and protocol isolated, and uses Camellia-256-CCM
+for the server-side outer AEAD suite. The v4 client and server use the v4 suite identifier
+and v4 chunk magic, so a v3 envelope cannot be accepted as v4. See
 [`docs/CistaNAS-v4-crypto-implementation.md`](docs/CistaNAS-v4-crypto-implementation.md)
 for the format and operational limits.
 
@@ -545,7 +546,7 @@ sequenceDiagram
 
 Adding or removing a member rotates the group transport key and advances its epoch. The server rejects uploads wrapped under an old epoch. Transport key rotation leaves stored chunks unchanged. It cannot revoke previously distributed E2EE keys or copies of downloaded files.
 
-**Upgrading** — Update the server and all clients together. The v5 restrictions also apply to group volumes with older headers. Regular v1 volumes and the v3 and v4 storage formats remain available.
+**Upgrading** — Update the server and all clients together. The v5/v6 restrictions also apply to group volumes with older headers. Regular v1 volumes remain supported; v3 and v4 remain available only for compatibility and are deprecated.
 
 For new uploads, clients compare decrypted names and the server checks the catalog revision at commit time. On HTTP 409, refresh the listing and check the destination before retrying. Mounted volumes show existing duplicates under aliases beginning with `conflict-` or `conflict-dir-`.
 
@@ -588,7 +589,8 @@ or replacement CCM implementation is deferred to a separate performance PR.
 
 Before restoring a backup, stop all nodes. Set a fresh `CistaNas__V5__RestoreId` GUID outside the backup on every node. After restoring, run `dotnet CistaNAS.Web.dll --v5-restore-keys=true` once against the restored store. Keep the ID configured and resume service only after successful completion.
 
-[Group transport keys and storage details](docs/CistaNAS-v5-group-transport.md)
+[Group transport keys and storage details](docs/CistaNAS-v5-group-transport.md). See
+[`docs/CistaNAS-v6-hybrid-kem.md`](docs/CistaNAS-v6-hybrid-kem.md) for v6 hybrid-KEM and read consistency.
 
 ## Media Streaming
 
@@ -666,7 +668,7 @@ data. New files must use the volume's current epoch. Existing v1 files remain
 readable and editable, but converting them to v2 requires re-encrypting their
 contents; `rewrap-file-keys` accepts existing v2 files only.
 
-### v3 API (new-format only)
+### v3 API (deprecated, new-format only)
 
 The v3 endpoints are under `/api/v1/v3` and require the v3 feature gate. The main operations
 are password-derived login, crypto initialization/password change, volume unlock/lock, file
@@ -674,7 +676,7 @@ creation, chunk upload/download, Identity Key registration, shared-member change
 rotation. v3 data must not be sent to the legacy `/api/v1/e2ee` endpoints, and legacy data
 must not be opened through v3.
 
-### v4 API (new-format only)
+### v4 API (deprecated, new-format only)
 
 The v4 endpoints are under `/api/v1/v4` and require the v4 feature gate. The v4 client API
 mirrors password-derived login, unlock, file, chunk, Identity Key, sharing, and key-rotation
@@ -718,9 +720,9 @@ encryption tools such as rclone crypt can be used with regular server-side encry
 - **Kestrel** — Request body limit 10 GiB, header timeout 30s
 - **Key zeroing** — In-memory keys (master key, KEK) are wiped with `CryptographicOperations.ZeroMemory`
 - **v3 fail-closed storage commits** — Immutable chunk objects, atomic manifests, read-back SHA-256 verification, and no zero-filled recovery for missing data
-- **v3 feature gates** — v3, Camellia-CCM, and hybrid KEM are enabled by default for new volumes and can be explicitly disabled; there is no automatic fallback
+- **v3 feature gates** — The deprecated v3, Camellia-CCM, and hybrid KEM gates remain enabled by default for existing-volume compatibility and can be explicitly disabled; there is no automatic fallback
 - **v4 fail-closed storage commits** — Independent `v4/` metadata, immutable chunk objects, atomic manifests, read-back SHA-256 verification, and no zero-filled recovery for missing data
-- **v4 feature gates** — v4, Camellia-256-CCM, and hybrid KEM are independently gated; there is no automatic fallback to v3 or GCM
+- **v4 feature gates** — The deprecated v4, Camellia-256-CCM, and hybrid KEM gates remain independently controlled; there is no automatic fallback to v3 or GCM
 
 ## Docker
 

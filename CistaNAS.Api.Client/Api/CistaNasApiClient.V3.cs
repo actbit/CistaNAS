@@ -7,6 +7,7 @@ using CistaNAS.Shared.Crypto.V3;
 namespace CistaNAS.Client.Api;
 
 /// <summary>v3 の password-only 導出・解錠 API。Password は HTTP に渡さない。</summary>
+[Obsolete("CistaNAS v3 は非推奨です。既存データの互換読み書きにのみ使用し、新規利用には v5/v6 または v1 を使用してください。", false)]
 public static class CistaNasApiClientV3
 {
     private static readonly JsonSerializerOptions JsonOpts = new(JsonSerializerDefaults.Web);
