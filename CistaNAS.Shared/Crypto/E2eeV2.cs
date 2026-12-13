@@ -319,12 +319,21 @@ public static class E2eeV2
         }
         catch (AuthenticationTagMismatchException)
         {
+            CryptographicOperations.ZeroMemory(plain);
             throw new CryptographicException(
                 $"チャンク {ctx.ChunkIndex} の復号に失敗しました（改ざん、または volumeId/fileId/revision/keyEpoch が暗号化時と一致しません）。");
+        }
+        catch
+        {
+            CryptographicOperations.ZeroMemory(plain);
+            throw;
         }
         finally
         {
             CryptographicOperations.ZeroMemory(nonce);
+            CryptographicOperations.ZeroMemory(ct);
+            CryptographicOperations.ZeroMemory(tag);
+            CryptographicOperations.ZeroMemory(aad);
         }
     }
 

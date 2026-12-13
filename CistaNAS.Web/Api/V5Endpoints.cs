@@ -261,7 +261,9 @@ public static class V5Endpoints
             V5TransportService service, HttpContext ctx) =>
         {
             var admission = ctx.RequestServices.GetRequiredService<V5TransferAdmission>();
-            using var slot = await admission.EnterAsync(CurrentUsername(ctx), ctx.RequestAborted);
+            long bodyLength = ctx.Request.ContentLength ?? 0;
+            using var slot = await admission.EnterAsync(CurrentUsername(ctx),
+                V5TransferAdmission.EstimateUploadMemory(bodyLength), ctx.RequestAborted);
             if (slot is null) return Results.StatusCode(StatusCodes.Status429TooManyRequests);
             using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ctx.RequestAborted);
             timeout.CancelAfter(admission.Timeout);
@@ -298,7 +300,8 @@ public static class V5Endpoints
             V5TransportService service, HttpContext ctx) =>
         {
             var admission = ctx.RequestServices.GetRequiredService<V5TransferAdmission>();
-            using var slot = await admission.EnterAsync(CurrentUsername(ctx), ctx.RequestAborted);
+            using var slot = await admission.EnterAsync(CurrentUsername(ctx),
+                V5TransferAdmission.MaxTransferMemoryBytes, ctx.RequestAborted);
             if (slot is null) return Results.StatusCode(StatusCodes.Status429TooManyRequests);
             using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ctx.RequestAborted);
             timeout.CancelAfter(admission.Timeout);

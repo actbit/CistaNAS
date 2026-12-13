@@ -308,6 +308,8 @@ public sealed class V4Options
 public sealed class V5Options
 {
     public int MaxConcurrentTransfers { get; set; } = 2;
+    /// <summary>v5 転送が使用できるサーバー側の総メモリ予算（MiB）。</summary>
+    public int MaxTransferMemoryMiB { get; set; } = 512;
     public int TransferWaitSeconds { get; set; } = 5;
     public int TransferTimeoutSeconds { get; set; } = 120;
     public string? RestoreId { get; set; }

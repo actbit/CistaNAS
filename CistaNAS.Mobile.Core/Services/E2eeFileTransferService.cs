@@ -24,44 +24,89 @@ public sealed class E2eeFileTransferService(CistaNasApiClient api, E2eeSession e
         IProgress<double>? progress = null, CancellationToken ct = default)
     {
         ct.ThrowIfCancellationRequested();
-        long remaining = ValidatePlainLength(entry);
-
-        if (entry.KeyEpoch >= 1)
+        long originalPosition = output.CanSeek ? output.Position : -1;
+        long originalLength = output.CanSeek ? output.Length : -1;
+        try
         {
-            await DownloadV2Async(volumeName, entry, output, progress, ct);
-            return;
-        }
+            // 先に全チャンクを復号・認証する。出力先へ書き始める前に失敗を確定させ、
+            // 後続チャンクの認証失敗で部分的な保存結果を成功扱いにしない。
+            if (entry.KeyEpoch >= 1)
+                await DownloadV2Async(volumeName, entry, Stream.Null, progress: null, ct);
+            else
+                await DownloadV1Async(volumeName, entry, Stream.Null, progress: null, ct);
 
+            if (entry.KeyEpoch >= 1)
+                await DownloadV2Async(volumeName, entry, output, progress, ct);
+            else
+                await DownloadV1Async(volumeName, entry, output, progress, ct);
+        }
+        catch
+        {
+            if (output.CanSeek)
+            {
+                try
+                {
+                    output.Position = originalPosition;
+                    output.SetLength(originalLength);
+                }
+                catch { /* 非対応の出力先では呼び出し元が破棄する。 */ }
+            }
+            throw;
+        }
+    }
+
+    private async Task DownloadV1Async(string volumeName, E2eeFileEntry entry, Stream output,
+        IProgress<double>? progress, CancellationToken ct)
+    {
+        long remaining = ValidatePlainLength(entry);
+        long totalLength = remaining;
+        int chunkSize = e2eeSession.GetChunkSize(volumeName);
         byte[] masterKey = e2eeSession.GetMasterKey(volumeName);
 
         // チャンク 0 から fileSalt を取得して fileKey を導出
-        (byte[] data0, int revision0, _) = await api.DownloadChunkAsync(
-            volumeName, entry.FileId, 0, ct, contentGeneration: entry.ContentGeneration);
-        if (data0.Length < E2eeCrypto.SaltSize + E2eeCrypto.ChunkOverhead)
-            throw new InvalidOperationException("チャンク 0 が不正です。");
         byte[] fileSalt = new byte[E2eeCrypto.SaltSize];
-        Buffer.BlockCopy(data0, 0, fileSalt, 0, E2eeCrypto.SaltSize);
-        byte[] fileKey = E2eeCrypto.DeriveFileKey(masterKey, fileSalt);
+        byte[]? fileKey = null;
         try
         {
+            (byte[] data0, int revision0, _) = await api.DownloadChunkAsync(
+                volumeName, entry.FileId, 0, ct, contentGeneration: entry.ContentGeneration);
+            try
+            {
+                if (data0.Length < E2eeCrypto.SaltSize + E2eeCrypto.ChunkOverhead)
+                    throw new InvalidOperationException("チャンク 0 が不正です。");
+                Buffer.BlockCopy(data0, 0, fileSalt, 0, E2eeCrypto.SaltSize);
+                fileKey = E2eeCrypto.DeriveFileKey(masterKey, fileSalt);
+
             // revision はチャンクの AAD 検証に必要（Dokan 差分保存で revision >= 1 に上がる）。
-            byte[] plain0 = E2eeCrypto.DecryptChunk(data0, fileKey, 0, fileSalt, revision0);
-            remaining = await WritePlainAsync(output, plain0, remaining, ct);
-            progress?.Report(100.0 / entry.ChunkCount);
+                byte[] plain0 = E2eeCrypto.DecryptChunk(data0, fileKey, 0, fileSalt, revision0);
+                ValidatePlainChunkLength(plain0, 0, totalLength, chunkSize);
+                remaining = await WritePlainAsync(output, plain0, remaining, ct);
+                progress?.Report(100.0 / entry.ChunkCount);
+            }
+            finally { CryptographicOperations.ZeroMemory(data0); }
 
             for (int i = 1; i < entry.ChunkCount; i++)
             {
                 ct.ThrowIfCancellationRequested();
                 (byte[] enc, int revision, _) = await api.DownloadChunkAsync(
                     volumeName, entry.FileId, i, ct, contentGeneration: entry.ContentGeneration);
-                byte[] plain = E2eeCrypto.DecryptChunk(enc, fileKey, i, fileSalt, revision);
-                remaining = await WritePlainAsync(output, plain, remaining, ct);
-                progress?.Report((double)(i + 1) / entry.ChunkCount * 100);
+                try
+                {
+                    byte[] plain = E2eeCrypto.DecryptChunk(enc, fileKey, i, fileSalt, revision);
+                    ValidatePlainChunkLength(plain, i, totalLength, chunkSize);
+                    remaining = await WritePlainAsync(output, plain, remaining, ct);
+                    progress?.Report((double)(i + 1) / entry.ChunkCount * 100);
+                }
+                finally { CryptographicOperations.ZeroMemory(enc); }
             }
             ct.ThrowIfCancellationRequested();
             if (remaining != 0) throw new InvalidDataException("復号後のサイズがファイル情報と一致しません。");
         }
-        finally { CryptographicOperations.ZeroMemory(fileKey); }
+        finally
+        {
+            if (fileKey is not null) CryptographicOperations.ZeroMemory(fileKey);
+            CryptographicOperations.ZeroMemory(fileSalt);
+        }
     }
 
     /// <summary>crypto format v2 のダウンロード。チャンク復号にはチャンク固有 keyEpoch（アップロード時に刻印）を使う。</summary>
@@ -69,47 +114,65 @@ public sealed class E2eeFileTransferService(CistaNasApiClient api, E2eeSession e
         IProgress<double>? progress, CancellationToken ct)
     {
         long remaining = ValidatePlainLength(entry);
+        long totalLength = remaining;
         var v2 = e2eeSession.GetV2State(volumeName);
         string volumeId = v2.VolumeIdString;
         byte[] groupKey = v2.GetGroupKey(entry.KeyEpoch);
+        // StoreKey が存在する v2 セッションでは、サーバーの wrapped-key 情報に
+        // 依存せず、ログイン時に確定したボリュームのチャンクサイズを使う。
+        // （テスト用／旧クライアントでは v2 state と StoreKey の登録順が異なる場合がある。）
+        int chunkSize = e2eeSession.GetChunkSize(volumeName);
 
         if (entry.WrappedFileKey is null)
             throw new InvalidOperationException("v2 ファイルの WrappedFileKey がカタログにありません。");
-        byte[] fileKey = E2eeV2.UnwrapFileKey(entry.WrappedFileKey.Nonce, entry.WrappedFileKey.Ciphertext,
-            entry.WrappedFileKey.Tag, groupKey, volumeId, entry.FileId, entry.KeyEpoch);
+        byte[]? fileKey = null;
+        byte[] fileSalt = [];
         try
         {
+            fileKey = E2eeV2.UnwrapFileKey(entry.WrappedFileKey.Nonce, entry.WrappedFileKey.Ciphertext,
+                entry.WrappedFileKey.Tag, groupKey, volumeId, entry.FileId, entry.KeyEpoch);
             // チャンク 0 の先頭 16B (fileSalt) を取得
             (byte[] data0, int revision0, int epoch0) = await api.DownloadChunkAsync(
                 volumeName, entry.FileId, 0, ct, contentGeneration: entry.ContentGeneration);
-            if (data0.Length < E2eeCrypto.SaltSize + E2eeCrypto.ChunkOverhead)
-                throw new InvalidOperationException("チャンク 0 が不正です。");
-            byte[] fileSalt = new byte[E2eeCrypto.SaltSize];
-            Buffer.BlockCopy(data0, 0, fileSalt, 0, E2eeCrypto.SaltSize);
+            try
+            {
+                if (data0.Length < E2eeCrypto.SaltSize + E2eeCrypto.ChunkOverhead)
+                    throw new InvalidOperationException("チャンク 0 が不正です。");
+                fileSalt = new byte[E2eeCrypto.SaltSize];
+                Buffer.BlockCopy(data0, 0, fileSalt, 0, E2eeCrypto.SaltSize);
 
-            var ctx0 = new E2eeChunkContext(volumeId, entry.FileId, 0, revision0,
-                epoch0 > 0 ? epoch0 : entry.KeyEpoch);
-            byte[] plain0 = E2eeV2.DecryptChunk(data0, fileKey, ctx0, fileSalt);
-            remaining = await WritePlainAsync(output, plain0, remaining, ct);
-            progress?.Report(100.0 / entry.ChunkCount);
+                var ctx0 = new E2eeChunkContext(volumeId, entry.FileId, 0, revision0,
+                    epoch0 > 0 ? epoch0 : entry.KeyEpoch);
+                byte[] plain0 = E2eeV2.DecryptChunk(data0, fileKey, ctx0, fileSalt);
+                ValidatePlainChunkLength(plain0, 0, totalLength, chunkSize);
+                remaining = await WritePlainAsync(output, plain0, remaining, ct);
+                progress?.Report(100.0 / entry.ChunkCount);
+            }
+            finally { CryptographicOperations.ZeroMemory(data0); }
 
             for (int i = 1; i < entry.ChunkCount; i++)
             {
                 ct.ThrowIfCancellationRequested();
                 (byte[] enc, int revision, int chunkEpoch) = await api.DownloadChunkAsync(
                     volumeName, entry.FileId, i, ct, contentGeneration: entry.ContentGeneration);
-                var ctx = new E2eeChunkContext(volumeId, entry.FileId, i, revision,
-                    chunkEpoch > 0 ? chunkEpoch : entry.KeyEpoch);
-                byte[] plain = E2eeV2.DecryptChunk(enc, fileKey, ctx, fileSalt);
-                remaining = await WritePlainAsync(output, plain, remaining, ct);
-                progress?.Report((double)(i + 1) / entry.ChunkCount * 100);
+                try
+                {
+                    var ctx = new E2eeChunkContext(volumeId, entry.FileId, i, revision,
+                        chunkEpoch > 0 ? chunkEpoch : entry.KeyEpoch);
+                    byte[] plain = E2eeV2.DecryptChunk(enc, fileKey, ctx, fileSalt);
+                    ValidatePlainChunkLength(plain, i, totalLength, chunkSize);
+                    remaining = await WritePlainAsync(output, plain, remaining, ct);
+                    progress?.Report((double)(i + 1) / entry.ChunkCount * 100);
+                }
+                finally { CryptographicOperations.ZeroMemory(enc); }
             }
             ct.ThrowIfCancellationRequested();
             if (remaining != 0) throw new InvalidDataException("復号後のサイズがファイル情報と一致しません。");
         }
         finally
         {
-            CryptographicOperations.ZeroMemory(fileKey);
+            if (fileKey is not null) CryptographicOperations.ZeroMemory(fileKey);
+            CryptographicOperations.ZeroMemory(fileSalt);
         }
     }
 
@@ -333,6 +396,21 @@ public sealed class E2eeFileTransferService(CistaNasApiClient api, E2eeSession e
             || entry.EncryptedLength < E2eeCrypto.SaltSize + (long)entry.ChunkCount * E2eeCrypto.ChunkOverhead)
             throw new InvalidDataException("ファイルのサイズまたはチャンク数が不正です。");
         return ComputePlainLength(entry);
+    }
+
+    private static void ValidatePlainChunkLength(byte[] plain, int index, long totalLength, int chunkSize)
+    {
+        try
+        {
+            int expected = checked((int)Math.Min(chunkSize, totalLength - (long)index * chunkSize));
+            if (expected < 0 || plain.Length != expected)
+                throw new InvalidDataException($"チャンク {index} の復号後サイズが不正です。");
+        }
+        catch
+        {
+            CryptographicOperations.ZeroMemory(plain);
+            throw;
+        }
     }
 
     private static async Task<long> WritePlainAsync(Stream output, byte[] plain, long remaining, CancellationToken ct)

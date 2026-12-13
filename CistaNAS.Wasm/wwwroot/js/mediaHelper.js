@@ -204,6 +204,8 @@
             if (!element) throw abortError();
             const operation = begin(element);
             let index = 0;
+            let remaining = Number(options.expectedLength);
+            const chunkSize = Number(options.chunkSize);
             const getNextChunk = async () => {
                 ensureCurrent(operation);
                 if (options.jwtToken && options.jwtToken !== operation.token) throw abortError();
@@ -225,10 +227,27 @@
                 const plaintext = await window.cistaE2ee.decryptChunk(btoa(binary), options.masterKeyHandle,
                     index, options.fileSaltBase64, revision);
                 ensureCurrent(operation);
+                const padding = plaintext.endsWith("==") ? 2 : plaintext.endsWith("=") ? 1 : 0;
+                const plainLength = (plaintext.length * 3) / 4 - padding;
+                const expectedChunkLength = Math.min(chunkSize,
+                    Number(options.expectedLength) - index * chunkSize);
+                if (expectedChunkLength < 0 || plainLength !== expectedChunkLength)
+                    throw new Error("preview chunk length mismatch");
+                remaining -= plainLength;
+                if (remaining < 0 || (index === options.chunkCount - 1 && remaining !== 0))
+                    throw new Error("preview file length mismatch");
                 index++;
                 try { options.dotNetRef?.invokeMethod("OnProgress", index); } catch { }
                 return plaintext;
             };
+            // Validate every chunk before attaching a MediaSource or Blob to the element.
+            for (let i = 0; i < options.chunkCount; i++) {
+                const chunk = await getNextChunk();
+                if (chunk === null) throw new Error("preview ended before all chunks were verified");
+            }
+            if (await getNextChunk() !== null) throw new Error("preview returned too many chunks");
+            index = 0;
+            remaining = Number(options.expectedLength);
             return await stream(operation, options.mimeType, getNextChunk);
         }
     };

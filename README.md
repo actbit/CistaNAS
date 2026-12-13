@@ -272,6 +272,7 @@ Configure under the `CistaNas` section of `appsettings.json`.
 | `V4:UnlockSessionMinutes` | Maximum lifetime of a v4 server unlock session (default 60 minutes) |
 | `V5:Enabled` | Enable the v5 group transport API (default `true`) |
 | `V5:MaxConcurrentTransfers` | Concurrent chunk transfers per server process (default 2) |
+| `V5:MaxTransferMemoryMiB` | Server-side v5 transfer memory budget in MiB (default 512; minimum 256) |
 | `V5:TransferWaitSeconds` | Maximum time to acquire a slot (default 5 seconds) |
 | `V5:TransferTimeoutSeconds` | Transfer deadline including body I/O (default 120 seconds) |
 | `V5:RestoreId` | External recovery GUID shared by all nodes after a restore |
@@ -564,7 +565,7 @@ selected download destination is user-controlled and is not covered by this guar
 
 OS swap/hibernation, crash dumps, and caches owned by external applications cannot be completely controlled
 by CistaNAS. Encrypt or disable those facilities where required. As a conservative operating guideline,
-reserve at least `2 × concurrent transfers × maximum chunk size`, plus OS, application, HTTP, and storage
+reserve at least `3 × concurrent transfers × maximum chunk size`, plus OS, application, HTTP, and storage
 headroom. For 66 MiB chunks at two concurrent transfers, 1 GiB or more of RAM is recommended for a server
 or desktop.
 

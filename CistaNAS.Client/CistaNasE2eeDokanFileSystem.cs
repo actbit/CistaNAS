@@ -392,6 +392,7 @@ public sealed class CistaNasE2eeDokanFileSystem : IDokanOperations, IDisposable
             DirectoryNotFoundException => DokanResult.PathNotFound,
             UnauthorizedAccessException => DokanResult.AccessDenied,
             ArgumentException => DokanResult.InvalidParameter,
+            E2eeIntegrityException => DokanResult.Unsuccessful,
             V5ReadIntegrityChangedException => DokanResult.Unsuccessful,
             E2eeConflictException => DokanResult.SharingViolation,
             OperationCanceledException => DokanResult.NotReady,

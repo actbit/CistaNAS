@@ -520,6 +520,7 @@ public sealed class V5TransportService
         var downloaded = await _files.DownloadChunkAsync(volumeName, fileId, chunkIndex, ct,
             expectedContentGeneration);
         byte[]? inner = null;
+        byte[]? envelope = null;
         try
         {
             await using (downloaded.Stream)
@@ -534,18 +535,21 @@ public sealed class V5TransportService
             var context = new V5TransportChunkContext(
                 groupName, volumeId, fileId, chunkIndex, downloaded.Revision,
                 downloaded.KeyEpoch, key.Epoch, inner.Length);
-            byte[] envelope = V5TransportChunkCrypto.Encrypt(context, key.Key, inner, V5Direction.Download);
+            envelope = V5TransportChunkCrypto.Encrypt(context, key.Key, inner, V5Direction.Download);
             using var guard = await _keys.EnterAsync(groupName, ct);
             await EnsureMemberVolumeKeyAsync(groupName, username, ct);
             using var current = await _keys.LoadAsync(groupName, ct);
             if (current is null || current.Epoch != key.Epoch || volumeId != await GetVolumeIdAsync(volumeName)
                 || !CryptographicOperations.FixedTimeEquals(current.Key, key.Key))
                 throw new V5EpochChangedException();
-            return (envelope, context);
+            byte[] result = envelope;
+            envelope = null;
+            return (result, context);
         }
         finally
         {
             if (inner is not null) CryptographicOperations.ZeroMemory(inner);
+            if (envelope is not null) CryptographicOperations.ZeroMemory(envelope);
         }
     }
 
