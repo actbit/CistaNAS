@@ -1,3 +1,4 @@
+using CistaNAS.Shared.Crypto.V5;
 using System;
 using System.IO;
 using System.Security.Cryptography;
@@ -27,8 +28,20 @@ public sealed class V5FilePersistenceTests
         public bool Interrupt;
         public bool LoseFinalizeResponse;
         public int Creates;
+        public int Transfers, HashChecks;
+        public Func<Task>? BeforeNextTransfer;
         static HttpResponseMessage Json(object value) => new HttpResponseMessage(HttpStatusCode.OK) { Content = JsonContent.Create(value) };
         protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage req, CancellationToken ct)
+        {
+            try { return await DispatchAsync(req, ct); }
+            catch (V5EpochChangedException)
+            {
+                return new HttpResponseMessage(HttpStatusCode.Conflict)
+                    { Content = JsonContent.Create(new { code = V5TransferProtocol.EpochChanged }) };
+            }
+        }
+
+        private async Task<HttpResponseMessage> DispatchAsync(HttpRequestMessage req, CancellationToken ct)
         {
             var p = req.RequestUri!.AbsolutePath;
             Assert.StartsWith("/api/v5/groups/review/", p);
@@ -58,6 +71,11 @@ public sealed class V5FilePersistenceTests
             }
             if (req.Method == HttpMethod.Delete)
             {
+                if (p.EndsWith("/pending"))
+                {
+                    await srv.AbortUploadAsync(name, user, id, token, ct);
+                    return Json(new { });
+                }
                 var query = Microsoft.AspNetCore.WebUtilities.QueryHelpers.ParseQuery(req.RequestUri.Query);
                 await srv.DeleteFileAsync(name, user, id, token, ct,
                     long.TryParse(query["expectedRevision"], out long rev) ? rev : null);
@@ -72,12 +90,18 @@ public sealed class V5FilePersistenceTests
             int i = int.Parse(p.Split('/').Last());
             if (p.Contains("chunk-hash"))
             {
+                HashChecks++;
                 var t = await srv.GetChunkHashAsync(name, user, id, i, ct, token);
                 return Json(new { hash = t.Hash, revision = t.Revision });
             }
+            int epoch = int.Parse(req.Headers.GetValues(V5TransferProtocol.EpochHeader).Single());
+            Transfers++;
+            var hook = BeforeNextTransfer;
+            BeforeNextTransfer = null;
+            if (hook is not null) await hook();
             if (p.Contains("chunks/") && req.Method == HttpMethod.Get)
             {
-                var t = await srv.DownloadChunkAsync(name, user, id, i);
+                var t = await srv.DownloadChunkAsync(name, user, id, i, ct, epoch);
                 return new HttpResponseMessage(HttpStatusCode.OK) { Content = new ByteArrayContent(t.Envelope) };
             }
             if (p.Contains("chunks/") && req.Method == HttpMethod.Put)
@@ -87,11 +111,79 @@ public sealed class V5FilePersistenceTests
                     return new HttpResponseMessage(HttpStatusCode.ServiceUnavailable);
                 }
                 var body = await req.Content!.ReadAsByteArrayAsync();
-                await srv.UploadChunkAsync(name, user, id, i, new MemoryStream(body), body.Length, req.RequestUri.Query == "?replace=true", token);
+                await srv.UploadChunkAsync(name, user, id, i, new MemoryStream(body), body.Length, req.RequestUri.Query == "?replace=true", token, ct, epoch);
                 return Json(new { });
             }
             throw new InvalidOperationException(p);
         }
+    }
+
+    private sealed class EpochClock : TimeProvider
+    {
+        public DateTimeOffset Now { get; set; } = DateTimeOffset.UtcNow;
+        public override DateTimeOffset GetUtcNow() => Now;
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task RefreshOnceAfterEpochChangePreservesChunkAndConfirmedSnapshot(bool browser)
+    {
+        var clock = new EpochClock();
+        (var provider, _) = TestHelper.BuildTestServices(clock: clock);
+        await using var lifetime = (IAsyncDisposable)provider;
+        using var scope = provider.CreateScope();
+        var sp = scope.ServiceProvider;
+        var group = sp.GetRequiredService<GroupService>();
+        var srv = sp.GetRequiredService<V5TransportService>();
+        await sp.GetRequiredService<AccountService>().CreateUserAsync(user, Guid.NewGuid().ToString("N"), "user");
+        await group.CreateGroupAsync(name, user);
+        var vol = await srv.CreateGroupVolumeAsync(name, user, new CreateGroupE2eeVolumeRequest(name, new VolumeHeader.UserWrappedKey(), 4096));
+        byte[] plain = Enumerable.Repeat((byte)65, 44).ToArray();
+        using var adapter = new ServiceAdapter(srv);
+        using var http = new HttpClient(adapter) { BaseAddress = new Uri("https://local.invalid/") };
+        var api = new CistaNasApiClient(http);
+        var keys = sp.GetRequiredService<V5GroupTransportKeyStore>();
+        var wasm = new CistaNAS.Wasm.Services.E2eeApiClient(http);
+        var (fileId, lease) = await api.CreateFileAsync(vol.Name, "encrypted", 44, 1);
+        var initial = await srv.ListEntriesAsync(name, user);
+        adapter.BeforeNextTransfer = () =>
+        {
+            clock.Now += V5Constants.MaxKeyAge;
+            return Task.CompletedTask;
+        };
+        async Task Upload()
+        {
+            if (browser) await wasm.UploadChunkAsync(vol.Name, fileId, 0, plain, lease);
+            else await api.UploadChunkAsync(vol.Name, fileId, 0, plain, lease);
+        }
+        await Upload();
+        Assert.Equal(2, adapter.Transfers);
+        Assert.Equal(1, adapter.HashChecks);
+        await Assert.ThrowsAsync<ArgumentException>(() => api.FinalizeFileAsync(vol.Name, fileId, 44, lease, 1));
+        await Assert.ThrowsAsync<E2eeCatalogConflictException>(() =>
+            api.FinalizeFileAsync(vol.Name, fileId, 44, lease, 1, initial.Revision));
+        // A second attempt with an already persisted hash must not write twice.
+        adapter.BeforeNextTransfer = () => keys.RotateIfInitializedAsync(name);
+        await Upload();
+        Assert.Equal(3, adapter.Transfers);
+        Assert.Equal(2, adapter.HashChecks);
+        var staged = await srv.ListEntriesAsync(name, user);
+        await api.FinalizeFileAsync(vol.Name, fileId, 44, lease, 1, staged.Revision);
+        var confirmed = await srv.ListEntriesAsync(name, user);
+        await Assert.ThrowsAsync<E2eeCatalogConflictException>(() => api.AbortUploadAsync(vol.Name, fileId, lease));
+        adapter.BeforeNextTransfer = () => keys.RotateIfInitializedAsync(name);
+        var chunk = browser ? await wasm.DownloadChunkAsync(vol.Name, fileId, 0) : await api.DownloadChunkAsync(vol.Name, fileId, 0);
+        Assert.Equal(5, adapter.Transfers);
+        Assert.Equal(plain, chunk.Data);
+
+        await srv.MoveEntryAsync(name, user, new("file", fileId, "renamed", ExpectedRevision: confirmed.Revision));
+        await Assert.ThrowsAsync<E2eeCatalogConflictException>(() => api.DeleteFileAsync(vol.Name, fileId, lease, confirmed.Revision));
+        await Assert.ThrowsAsync<E2eeCatalogConflictException>(() => wasm.DeleteFileAsync(vol.Name, fileId, lease, expectedRevision: confirmed.Revision));
+        Assert.Equal("renamed", Assert.Single(await api.ListFilesAsync(vol.Name)).EncryptedName);
+        await Assert.ThrowsAsync<E2eeCatalogConflictException>(() => srv.RewrapFileKeysAsync(name, user,
+            new E2eeRewrapFileKeysRequest([], confirmed.Revision)));
+        await api.ReleaseWriteLeaseAsync(vol.Name, fileId, lease);
     }
 
     [Fact]

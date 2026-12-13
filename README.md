@@ -271,6 +271,10 @@ Configure under the `CistaNas` section of `appsettings.json`.
 | `V4:HybridKemValidated` | Enable the hybrid KEM for v4 Shared mode (default `true`) |
 | `V4:UnlockSessionMinutes` | Maximum lifetime of a v4 server unlock session (default 60 minutes) |
 | `V5:Enabled` | Enable the v5 group transport API (default `true`) |
+| `V5:MaxConcurrentTransfers` | Concurrent chunk transfers per server process (default 2) |
+| `V5:TransferWaitSeconds` | Maximum time to acquire a slot (default 5 seconds) |
+| `V5:TransferTimeoutSeconds` | Transfer deadline including body I/O (default 120 seconds) |
+| `V5:RestoreId` | External recovery GUID shared by all nodes after a restore |
 | `V5:CamelliaCcmValidated` | Enable client–server Camellia-256-CCM for v5 (default `true`) |
 | `V5:SecretProtectorPurpose` | ASP.NET Data Protection purpose for server-protected v5 group transport keys |
 | `Volume:SectorSize` | AES-XTS sector size (multiple of 16) |
@@ -541,6 +545,10 @@ For new uploads, clients compare decrypted names and the server checks the catal
 TLS protects the connection, including login credentials and key distribution. HKDF separates directions and epochs so the transport layer detects chunk modification and substitution by intermediaries without the key. The shared key cannot authenticate an individual. Its disclosure allows decryption and forgery of the transport layer for that epoch. E2EE relies on independently protected client keys. A compromised server can delete or roll back data and modify the browser code it serves.
 
 v5 requires `expectedRevision` for commits, moves, deletions and other catalog changes. Missing revisions return HTTP 400 and conflicts return HTTP 409. Transport key rotation leaves previously distributed E2EE keys intact.
+
+Clients retain the revision they reviewed. Only a server response with HTTP 409 and `v5_transport_epoch_changed` permits one retry after a membership check and key refresh. Uploads also check the stored revision and hash under the write lease.
+
+Before restoring a backup, stop all nodes. Set a fresh `CistaNas__V5__RestoreId` GUID outside the backup on every node. After restoring, run `dotnet CistaNAS.Web.dll --v5-restore-keys=true` once against the restored store. Keep the ID configured and resume service only after successful completion.
 
 [Group transport keys and storage details](docs/CistaNAS-v5-group-transport.md)
 

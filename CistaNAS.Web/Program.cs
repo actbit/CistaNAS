@@ -304,6 +304,19 @@ builder.Services.AddCors(options =>
 
 var app = builder.Build();
 
+// An explicit external restore ID prevents an old completion marker from authorizing a restored snapshot.
+if (builder.Configuration.GetValue<bool>("v5-restore-keys"))
+{
+    if (!Guid.TryParse(cista.V5.RestoreId, out var id) || id == Guid.Empty)
+        throw new InvalidOperationException("CistaNas:V5:RestoreId に新しい復元 GUID を指定してください。");
+    await app.Services.GetRequiredService<CistaNAS.Web.Crypto.V5.V5GroupTransportKeyStore>()
+        .RotateRestoredKeysAsync(id, app.Logger);
+    return;
+}
+if (cista.V5.Enabled)
+    await app.Services.GetRequiredService<CistaNAS.Web.Crypto.V5.V5GroupTransportKeyStore>()
+        .RequireRestoreCompleteAsync(cista.V5.RestoreId);
+
 if (string.IsNullOrWhiteSpace(cista.Jwt.SigningKey))
 {
     var logger = app.Services.GetRequiredService<ILoggerFactory>().CreateLogger("Startup");

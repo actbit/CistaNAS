@@ -1171,7 +1171,7 @@ else
             }));
         }
         if (rewraps.Count > 0)
-            await VolumeApi.RewrapFileKeysAsync(volumeName, rewraps);
+            await VolumeApi.RewrapFileKeysAsync(volumeName, rewraps, files.Revision);
     }
 
     private async void OnAuthStateChanged()

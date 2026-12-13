@@ -41,6 +41,7 @@ public static class ServiceCollectionExtensions
         services.AddScoped<V4CryptoService>();
 
         services.AddSingleton<V5GroupTransportKeyStore>();
+        services.AddSingleton<V5TransferAdmission>();
         services.AddScoped<V5TransportService>();
 
         // AccountService からも利用されるため、Program.cs 経由でないテスト/ホストでも

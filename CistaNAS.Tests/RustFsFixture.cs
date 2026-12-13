@@ -79,7 +79,7 @@ public class RustFsFixture : IAsyncLifetime
 
         // RustFS の動的エンドポイントを取得してバケット作成
         RustFsEndpoint = _app.GetEndpoint("rustfs", "s3").ToString();
-        await EnsureBucketAsync(RustFsEndpoint);
+        await EnsureBucketAsync(RustFsEndpoint, startup.Token);
 
         // HTTPS エンドポイントを取得（HTTP は HTTPS へリダイレクトされ Auth ヘッダーが剥がれる）
         var endpoint = _app.GetEndpoint("webfrontend", "https");
@@ -109,7 +109,7 @@ public class RustFsFixture : IAsyncLifetime
     }
 
     /// <summary>RustFS にテスト用バケットを作成（既存なら何もしない）。</summary>
-    private static async Task EnsureBucketAsync(string endpoint)
+    private static async Task EnsureBucketAsync(string endpoint, CancellationToken ct)
     {
         var config = new AmazonS3Config
         {
@@ -118,14 +118,23 @@ public class RustFsFixture : IAsyncLifetime
             ForcePathStyle = true,
         };
         using var s3 = new AmazonS3Client(AccessKey, SecretKey, config);
-        try
+        // The health endpoint can turn green before the S3 API accepts writes.
+        for (int attempt = 0; ; attempt++)
         {
-            await s3.PutBucketAsync(Bucket);
-        }
-        catch (AmazonS3Exception ex) when (ex.StatusCode == HttpStatusCode.Conflict
-                                         || ex.ErrorCode == "BucketAlreadyOwnedByYou")
-        {
-            // 既に存在する場合は無視
+            try
+            {
+                await s3.PutBucketAsync(Bucket, ct);
+                break;
+            }
+            catch (AmazonS3Exception ex) when (ex.StatusCode == HttpStatusCode.Conflict
+                                             || ex.ErrorCode == "BucketAlreadyOwnedByYou")
+            {
+                break;
+            }
+            catch (AmazonS3Exception ex) when (attempt < 3 && ex.StatusCode == HttpStatusCode.ServiceUnavailable)
+            {
+                await Task.Delay(TimeSpan.FromSeconds(1 << attempt), ct);
+            }
         }
         Assert.Equal(0, (await s3.ListObjectsV2Async(new ListObjectsV2Request
         {

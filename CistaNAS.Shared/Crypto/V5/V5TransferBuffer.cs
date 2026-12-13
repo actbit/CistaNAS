@@ -13,7 +13,8 @@ public static class V5TransferBuffer
 
     public static async Task<IDisposable> EnterAsync(CancellationToken ct)
     {
-        await Slots.WaitAsync(ct);
+        if (!await Slots.WaitAsync(TimeSpan.FromSeconds(15), ct))
+            throw new TimeoutException("v5 転送枠の取得がタイムアウトしました。");
         return new Slot();
     }
 

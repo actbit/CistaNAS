@@ -374,7 +374,7 @@ public sealed class E2eeFileHandle : IAsyncDisposable, IDisposable
             {
                 if (!_commitUnconfirmed)
                 {
-                    try { await _fs.Api.DeleteFileAsync(_fs.VolumeNameValue, fileId, lease); }
+                    try { await _fs.Api.AbortUploadAsync(_fs.VolumeNameValue, fileId, lease); }
                     catch { }
                 }
                 _fs.InvalidateCatalog();
@@ -413,7 +413,22 @@ public sealed class E2eeFileHandle : IAsyncDisposable, IDisposable
         }
 
         long encryptedLength = E2eeCrypto.ComputeEncryptedLength(_length, _fs.ChunkSizeValue);
-        await _fs.Api.FinalizeFileAsync(_fs.VolumeNameValue, fileId, encryptedLength, lease, chunkCount);
+        long? expectedRevision = null;
+        if (CistaNasApiClient.IsV5GroupVolume(_fs.VolumeNameValue))
+        {
+            // Our own staged writes advance the catalog. Revalidate the original identity before commit.
+            var snapshot = await _fs.GetCatalogAsync(force: true, ct);
+            if (remote is null || !snapshot.FilesById.TryGetValue(fileId, out var checkedFile)
+                || checkedFile.EncryptedName != remote.EncryptedName
+                || checkedFile.ParentDirectoryId != remote.ParentDirectoryId
+                || checkedFile.KeyEpoch != remote.KeyEpoch
+                || checkedFile.EncryptedLength != remote.EncryptedLength
+                || checkedFile.ChunkCount != remote.ChunkCount
+                || !checkedFile.ChunkHashes.SequenceEqual(remote.ChunkHashes))
+                throw new IOException("書き込み対象が変更されました。");
+            expectedRevision = snapshot.Revision;
+        }
+        await _fs.Api.FinalizeFileAsync(_fs.VolumeNameValue, fileId, encryptedLength, lease, chunkCount, expectedRevision);
         _entry.EncryptedLength = encryptedLength;
         _entry.ChunkCount = chunkCount;
         _entry.ModifiedAt = DateTimeOffset.UtcNow;

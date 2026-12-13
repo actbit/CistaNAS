@@ -258,7 +258,7 @@ public sealed class V5BoundaryTests : IAsyncDisposable
             new MemoryStream(body), wire.Length, false, file.WriteLeaseToken);
         await Assert.ThrowsAsync<InvalidDataException>(() => Upload(wire[..^1]));
         await groups.AddMemberAsync(group, "alice", "bob");
-        await Assert.ThrowsAsync<CryptographicException>(() => Upload(wire));
+        await Assert.ThrowsAsync<V5EpochChangedException>(() => Upload(wire));
         Assert.Empty((await service.ListEntriesAsync(group, "alice")).Files);
         var fresh = await service.GetTransportKeyAsync(group, "alice");
         await Upload(V5TransportChunkCrypto.Encrypt(context with { GroupKeyEpoch = fresh.KeyEpoch }, fresh.Key, data));

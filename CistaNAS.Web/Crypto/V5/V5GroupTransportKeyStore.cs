@@ -36,15 +36,24 @@ public sealed class V5GroupTransportKey : IDisposable
 /// </summary>
 public sealed class V5GroupTransportKeyStore
 {
+    private static readonly Meter Meter = new("CistaNAS.V5");
     private static readonly JsonSerializerOptions JsonOptions = new() { WriteIndented = true };
     private readonly IStorageProvider _storage;
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<string, Credit> _credits = new();
+    private sealed record Credit(int Epoch, string Fingerprint, int Messages, long Bytes);
+    private static readonly Counter<long> Reads = Meter.CreateCounter<long>("transport.key.reads");
+    private static readonly Counter<long> Writes = Meter.CreateCounter<long>("transport.key.writes");
+    private static readonly Counter<long> Reservations = Meter.CreateCounter<long>("transport.key.reservations");
+    private static readonly Histogram<double> WriteMs = Meter.CreateHistogram<double>("transport.key.write", "ms");
     private readonly IDataProtector _protector;
+    private readonly TimeProvider _clock;
 
     public V5GroupTransportKeyStore(
         IStorageProvider storage,
         IDataProtectionProvider dataProtectionProvider,
-        IOptions<CistaNasOptions> options)
+        IOptions<CistaNasOptions> options, TimeProvider? clock = null)
     {
+        _clock = clock ?? TimeProvider.System;
         _storage = storage;
         _protector = dataProtectionProvider.CreateProtector(options.Value.V5.SecretProtectorPurpose);
     }
@@ -52,6 +61,7 @@ public sealed class V5GroupTransportKeyStore
     public async Task<V5GroupTransportKey?> LoadAsync(string groupName, CancellationToken ct = default)
     {
         ValidateGroupName(groupName);
+        Reads.Add(1);
         byte[]? data = await _storage.ReadAsync(GroupPath(groupName), ct);
         if (data is null) return null;
 
@@ -81,7 +91,6 @@ public sealed class V5GroupTransportKeyStore
         }
     }
 
-    private static readonly Meter Meter = new("CistaNAS.V5");
     private static readonly Histogram<double> Wait = Meter.CreateHistogram<double>("group.lock.wait", "ms");
     private static readonly Histogram<double> Held = Meter.CreateHistogram<double>("group.lock.held", "ms");
 
@@ -116,7 +125,7 @@ public sealed class V5GroupTransportKeyStore
         V5GroupTransportKey? existing = await LoadAsync(groupName, ct);
         if (existing is not null)
         {
-            if (CanReserve(existing, DateTimeOffset.UtcNow)) return existing;
+            if (CanReserve(existing, _clock.GetUtcNow())) return existing;
             existing.Dispose();
             return await CreateLockedAsync(groupName, checked(existing.Epoch + 1), ct);
         }
@@ -138,7 +147,19 @@ public sealed class V5GroupTransportKeyStore
         var key = await EnsureLockedAsync(groupName, ct);
         try
         {
-            await SaveAsync(groupName, key.Epoch, key.Key, ct, key.Created, key.Messages + 1, key.Bytes + bytes);
+            // The durable counters include unused credit on ALL nodes. Losing a process
+            // discards its credit. Never reconstruct a credit from a stored counter.
+            string fingerprint = Convert.ToHexString(SHA256.HashData(key.Key));
+            if (!_credits.TryGetValue(groupName, out var credit) || credit.Epoch != key.Epoch
+                || credit.Fingerprint != fingerprint || credit.Messages < 1 || credit.Bytes < bytes)
+            {
+                int count = Math.Min(16, V5Constants.MaxMessagesPerEpoch - 1 - key.Messages);
+                long amount = Math.Min(Math.Max(16L * bytes, 1024 * 1024), V5Constants.MaxBytesPerEpoch - 1 - key.Bytes);
+                await SaveAsync(groupName, key.Epoch, key.Key, ct, key.Created, key.Messages + count, key.Bytes + amount);
+                credit = new Credit(key.Epoch, fingerprint, count, amount);
+                Reservations.Add(1);
+            }
+            _credits[groupName] = credit with { Messages = credit.Messages - 1, Bytes = credit.Bytes - bytes };
             return key;
         }
         catch { key.Dispose(); throw; }
@@ -150,7 +171,7 @@ public sealed class V5GroupTransportKeyStore
         byte[] key = RandomNumberGenerator.GetBytes(V5Constants.KeySize);
         try
         {
-            var created = new V5GroupTransportKey(groupName, epoch, key);
+            var created = new V5GroupTransportKey(groupName, epoch, key) { Created = _clock.GetUtcNow().ToUnixTimeSeconds() };
             await SaveAsync(groupName, epoch, key, ct, created.Created);
             return created;
         }
@@ -188,7 +209,58 @@ public sealed class V5GroupTransportKeyStore
     }
 
     internal Task DeleteLockedAsync(string groupName, CancellationToken ct = default)
-        => _storage.DeleteAsync(GroupPath(groupName), ct);
+    {
+        _credits.TryRemove(groupName, out _);
+        return _storage.DeleteAsync(GroupPath(groupName), ct);
+    }
+
+    private const string RestoreMarker = "v5/recovery/state";
+    private IDataProtector RecoveryProtector => _protector.CreateProtector("v5-restore-state");
+
+    public async Task RequireRestoreCompleteAsync(string? restoreId, CancellationToken ct = default)
+    {
+        var marker = await _storage.ReadAsync(RestoreMarker, ct);
+        if (marker is null && string.IsNullOrWhiteSpace(restoreId)) return;
+        if (marker is null || !Guid.TryParse(restoreId, out var id) || id == Guid.Empty ||
+            Encoding.UTF8.GetString(RecoveryProtector.Unprotect(marker)) != $"complete:{id:N}")
+            throw new InvalidOperationException("v5 復元後の通信鍵更新が未完了です。");
+    }
+
+    // Offline only. All servers sharing this store must be stopped during restoration.
+    public async Task RotateRestoredKeysAsync(Guid restoreId, ILogger logger, CancellationToken ct = default)
+    {
+        if (restoreId == Guid.Empty) throw new ArgumentException("復元 ID が必要です。");
+        using var restoreLock = await _storage.AcquireLockAsync("v5/mutations/restore", ct);
+        async Task Mark(string state)
+        {
+            using var body = new MemoryStream(RecoveryProtector.Protect(Encoding.UTF8.GetBytes($"{state}:{restoreId:N}")));
+            await _storage.WriteAtomicAsync(RestoreMarker, body, ct);
+        }
+        int count = 0;
+        logger.LogInformation("V5Restore {RestoreId} started", restoreId);
+        try
+        {
+            await Mark("pending");
+            foreach (string path in (await _storage.ListAsync("v5/groups/", ct)).Order(StringComparer.Ordinal))
+            {
+                if (!path.EndsWith(".json", StringComparison.Ordinal)) continue;
+                var bytes = await _storage.ReadAsync(path, ct) ?? throw new InvalidDataException("Missing v5 key.");
+                var record = JsonSerializer.Deserialize<ProtectedGroupTransportKeyRecord>(bytes, JsonOptions);
+                if (record is null || GroupPath(record.GroupName) != path ||
+                    !await RotateIfInitializedAsync(record.GroupName, ct))
+                    throw new InvalidDataException("Invalid restored v5 key.");
+                count++;
+                logger.LogInformation("V5Restore {RestoreId} rotated {GroupHash}", restoreId, HashId(record.GroupName));
+            }
+            await Mark("complete");
+            logger.LogInformation("V5Restore {RestoreId} completed, {Count} groups", restoreId, count);
+        }
+        catch (Exception error)
+        {
+            logger.LogError(error, "V5Restore {RestoreId} failed after {Count} groups", restoreId, count);
+            throw;
+        }
+    }
 
     private IDataProtector RecordProtector(ProtectedGroupTransportKeyRecord record)
         => _protector.CreateProtector(FormattableString.Invariant(
@@ -210,7 +282,10 @@ public sealed class V5GroupTransportKeyStore
             using var ms = new MemoryStream();
             await JsonSerializer.SerializeAsync(ms, record, JsonOptions, ct);
             ms.Position = 0;
+            long started = Stopwatch.GetTimestamp();
             await _storage.WriteAtomicAsync(GroupPath(groupName), ms, ct);
+            Writes.Add(1);
+            WriteMs.Record(Stopwatch.GetElapsedTime(started).TotalMilliseconds);
         }
         finally
         {

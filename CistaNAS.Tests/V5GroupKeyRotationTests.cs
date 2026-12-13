@@ -91,11 +91,15 @@ public sealed class V5GroupKeyRotationTests : IAsyncDisposable
         using var loaded = await restored.LoadAsync("team");
         Assert.NotNull(loaded);
         Assert.Equal(first.Key, loaded.Key);
-        Assert.Equal(1, loaded.Messages);
-        Assert.Equal(4096, loaded.Bytes);
+        Assert.Equal(16, loaded.Messages);
+        Assert.Equal(1024 * 1024, loaded.Bytes);
         var context = new V5TransportChunkContext("team", "volume", "file", 0, 0, 0, loaded.Epoch, 32);
         var old = V5TransportChunkCrypto.Encrypt(context, loaded.Key, new byte[32]);
-        Assert.True(await restored.RotateIfInitializedAsync("team"));
+        Guid restoreId = Guid.NewGuid();
+        await Assert.ThrowsAsync<InvalidOperationException>(() => restored.RequireRestoreCompleteAsync(restoreId.ToString()));
+        await restored.RotateRestoredKeysAsync(restoreId, Microsoft.Extensions.Logging.Abstractions.NullLogger.Instance);
+        await restored.RequireRestoreCompleteAsync(restoreId.ToString());
+        await Assert.ThrowsAsync<InvalidOperationException>(() => restored.RequireRestoreCompleteAsync(Guid.NewGuid().ToString()));
         using var fresh = await restored.EnsureAsync("team");
         Assert.Throws<CryptographicException>(() => V5TransportChunkCrypto.Decrypt(old, fresh.Key, out _));
         Assert.Equal(0, fresh.Messages);
@@ -114,6 +118,87 @@ public sealed class V5GroupKeyRotationTests : IAsyncDisposable
         Assert.False(V5GroupTransportKeyStore.CanReserve(normal, now.AddSeconds(-1)));
         Assert.False(V5GroupTransportKeyStore.CanReserve(count, now));
         Assert.False(V5GroupTransportKeyStore.CanReserve(bytes, now));
+    }
+
+    [Fact]
+    public async Task TwoStoresReserveDisjointCreditsAndCrashDiscardsUnusedCapacity()
+    {
+        var ring = DataProtectionProvider.Create(Directory.CreateDirectory(Path.Combine(_dataRoot, "shared-ring")));
+        V5GroupTransportKeyStore Server() => new(new LocalStorageProvider(_dataRoot), ring, Options.Create(new CistaNasOptions()));
+        var first = Server();
+        var second = Server();
+        async Task Transfer(V5GroupTransportKeyStore store)
+        {
+            using var guard = await store.EnterAsync("cluster");
+            using var key = await store.ReserveLockedAsync("cluster", 1024, default);
+        }
+        await Task.WhenAll(Transfer(first), Transfer(second));
+        using var debit = await first.LoadAsync("cluster");
+        Assert.Equal(32, debit!.Messages);
+        for (int i = 0; i < 15; i++) await Transfer(first);
+        using var after = await second.LoadAsync("cluster");
+        Assert.Equal(debit.Messages, after!.Messages);
+        await Transfer(Server());
+        using var restarted = await first.LoadAsync("cluster");
+        Assert.Equal(48, restarted!.Messages);
+        await Task.WhenAll(first.RotateIfInitializedAsync("cluster"), second.RotateIfInitializedAsync("cluster"));
+        await Transfer(first);
+        using var rotated = await second.LoadAsync("cluster");
+        Assert.Equal(3, rotated!.Epoch);
+        Assert.Equal(16, rotated.Messages);
+    }
+
+    [Fact]
+    public async Task FailedRestoreBlocksStartupEvenWithoutConfiguredId()
+    {
+        var store = _services.GetRequiredService<V5GroupTransportKeyStore>();
+        using var key = await store.EnsureAsync("broken");
+        string record = Directory.GetFiles(Path.Combine(_dataRoot, "v5", "groups"), "*.json").Single();
+        await File.WriteAllTextAsync(record, "{}");
+        var id = Guid.NewGuid();
+        await Assert.ThrowsAsync<InvalidDataException>(() =>
+            store.RotateRestoredKeysAsync(id, Microsoft.Extensions.Logging.Abstractions.NullLogger.Instance));
+        await Assert.ThrowsAsync<InvalidOperationException>(() => store.RequireRestoreCompleteAsync(null));
+        await Assert.ThrowsAsync<InvalidOperationException>(() => store.RequireRestoreCompleteAsync(id.ToString()));
+    }
+
+    [Fact]
+    public async Task BusyTransfersLeaveRoomForOtherUsersAndReleaseOnCancellation()
+    {
+        var admission = new V5TransferAdmission(Options.Create(new CistaNasOptions
+            { V5 = new() { TransferWaitSeconds = 1, TransferTimeoutSeconds = 1 } }));
+        using var slow = await admission.EnterAsync("slow", default);
+        Assert.NotNull(slow);
+        Assert.Null(await admission.EnterAsync("slow", default));
+        using var other = await admission.EnterAsync("other", default);
+        Assert.NotNull(other);
+        using var stop = new CancellationTokenSource();
+        var waiting = admission.EnterAsync("third", stop.Token);
+        stop.Cancel();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => waiting);
+        Assert.Null(await admission.EnterAsync("third", default));
+        slow.Dispose();
+        using var resumed = await admission.EnterAsync("third", default);
+        Assert.NotNull(resumed);
+    }
+
+    [Fact]
+    public async Task ByteCapRotatesOnceAcrossSimultaneousConsumers()
+    {
+        var ring = DataProtectionProvider.Create(Directory.CreateDirectory(Path.Combine(_dataRoot, "ring")));
+        V5GroupTransportKeyStore Node() => new(new LocalStorageProvider(_dataRoot), ring, Options.Create(new CistaNasOptions()));
+        var one = Node();
+        var two = Node();
+        async Task<int> Reserve(V5GroupTransportKeyStore store)
+        {
+            using var guard = await store.EnterAsync("cap");
+            using var key = await store.ReserveLockedAsync("cap", V5Constants.MaxEnvelopeLength, default);
+            return key.Epoch;
+        }
+        // One fresh node per batch simulates a restart that loses its remaining credit.
+        for (int i = 0; i < V5Constants.MaxBytesPerEpoch / (16L * V5Constants.MaxEnvelopeLength); i++) Assert.Equal(1, await Reserve(Node()));
+        var epochs = await Task.WhenAll(Reserve(one), Reserve(two));
+        Assert.All(epochs, e => Assert.Equal(2, e));
     }
 
     public async ValueTask DisposeAsync()

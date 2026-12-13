@@ -376,6 +376,16 @@ public sealed class V5TransportService
         await _files.ReplaceFileAsync(volume, request, targetId, _leases, ct);
     }
 
+    public async Task AbortUploadAsync(string groupName, string username, string fileId,
+        string? writeLeaseToken, CancellationToken ct = default)
+    {
+        EnsureEnabled();
+        using var guard = await _keys.EnterAsync(groupName, ct);
+        string volume = await EnsureMemberVolumeAsync(groupName, username, ct);
+        await _leases.RunWithLeaseAsync(volume, fileId, writeLeaseToken,
+            leaseCt => _files.AbortUploadAsync(volume, fileId, leaseCt), ct);
+    }
+
     public async Task DeleteFileAsync(
         string groupName, string username, string fileId, string? writeLeaseToken,
         CancellationToken ct = default, long? expectedRevision = null)
@@ -445,7 +455,7 @@ public sealed class V5TransportService
     public async Task UploadChunkAsync(
         string groupName, string username, string fileId, int chunkIndex,
         Stream transportEnvelope, long transportLength, bool replace, string? writeLeaseToken,
-        CancellationToken ct = default)
+        CancellationToken ct = default, int? clientEpoch = null)
     {
         EnsureEnabled();
         string volumeName;
@@ -455,6 +465,10 @@ public sealed class V5TransportService
         try
         {
             using var key = await ReserveTransferAsync(groupName, username, wire.Length, ct);
+            int wireEpoch = V5TransportChunkCrypto.ReadUnverifiedEpoch(wire);
+            if (clientEpoch.HasValue && clientEpoch != wireEpoch)
+                throw new CryptographicException("通信鍵ヘッダーと本文が一致しません。");
+            if (key.Epoch != wireEpoch) throw new V5EpochChangedException();
             byte[] inner = V5TransportChunkCrypto.Decrypt(wire, key.Key, out V5TransportChunkContext context);
             try
             {
@@ -463,7 +477,7 @@ public sealed class V5TransportService
                 await EnsureMemberVolumeAsync(groupName, username, ct);
                 using var current = await _keys.LoadAsync(groupName, ct);
                 if (current is null || current.Epoch != key.Epoch || !CryptographicOperations.FixedTimeEquals(current.Key, key.Key))
-                    throw new CryptographicException("通信鍵が更新されました。");
+                    throw new V5EpochChangedException();
                 string volumeId = await GetVolumeIdAsync(volumeName);
                 ValidateContext(context, groupName, volumeId, fileId, chunkIndex, key.Epoch);
                 await _leases.RunWithLeaseAsync(
@@ -490,7 +504,7 @@ public sealed class V5TransportService
     }
 
     public async Task<(byte[] Envelope, V5TransportChunkContext Context)> DownloadChunkAsync(
-        string groupName, string username, string fileId, int chunkIndex, CancellationToken ct = default)
+        string groupName, string username, string fileId, int chunkIndex, CancellationToken ct = default, int? clientEpoch = null)
     {
         EnsureEnabled();
         string volumeName, volumeId;
@@ -513,6 +527,7 @@ public sealed class V5TransportService
                 await downloaded.Stream.ReadExactlyAsync(inner, ct);
             }
             using var key = await ReserveTransferAsync(groupName, username, inner.Length, ct, volumeId);
+            if (clientEpoch.HasValue && clientEpoch != key.Epoch) throw new V5EpochChangedException();
             var context = new V5TransportChunkContext(
                 groupName, volumeId, fileId, chunkIndex, downloaded.Revision,
                 downloaded.KeyEpoch, key.Epoch, inner.Length);
@@ -522,7 +537,7 @@ public sealed class V5TransportService
             using var current = await _keys.LoadAsync(groupName, ct);
             if (current is null || current.Epoch != key.Epoch || volumeId != await GetVolumeIdAsync(volumeName)
                 || !CryptographicOperations.FixedTimeEquals(current.Key, key.Key))
-                throw new CryptographicException("通信鍵が更新されました。");
+                throw new V5EpochChangedException();
             return (envelope, context);
         }
         finally

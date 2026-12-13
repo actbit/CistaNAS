@@ -259,6 +259,7 @@ public static class CistaNasApiClientE2eeExtensions
         this CistaNasApiClient client, string volumeName, E2eeCreateDirectoryRequest request,
         CancellationToken ct = default)
     {
+        if (CistaNasApiClient.IsV5GroupVolume(volumeName)) ArgumentNullException.ThrowIfNull(request.ExpectedRevision);
         using var response = await client._http.PostAsJsonAsync(
             CistaNasApiClientGroupRoutes.FileRoute(volumeName, "directories", "directories"),
             request, JsonOpts, ct);
@@ -270,8 +271,9 @@ public static class CistaNasApiClientE2eeExtensions
     /// <summary>空フォルダを削除する。expectedRevision は任意の楽観的競合検出値。</summary>
     public static async Task DeleteDirectoryAsync(
         this CistaNasApiClient client, string volumeName, string directoryId,
-        long expectedRevision = 0, CancellationToken ct = default)
+        long? expectedRevision = null, CancellationToken ct = default)
     {
+        if (CistaNasApiClient.IsV5GroupVolume(volumeName)) ArgumentNullException.ThrowIfNull(expectedRevision);
         string query = expectedRevision > 0 || CistaNasApiClientGroupRoutes.IsV5GroupVolume(volumeName) ? $"?expectedRevision={expectedRevision}" : "";
         using var response = await client._http.DeleteAsync(
             CistaNasApiClientGroupRoutes.FileRoute(
@@ -286,6 +288,7 @@ public static class CistaNasApiClientE2eeExtensions
         this CistaNasApiClient client, string volumeName, E2eeMoveEntryRequest request,
         CancellationToken ct = default, string? replaceId = null)
     {
+        if (CistaNasApiClient.IsV5GroupVolume(volumeName)) ArgumentNullException.ThrowIfNull(request.ExpectedRevision);
         // A dedicated route makes older servers reject replacement safely.
         string operation = replaceId is null ? "move" : $"replace/{Uri.EscapeDataString(replaceId)}";
         using var response = await client._http.PostAsJsonAsync(
@@ -474,13 +477,13 @@ public static class CistaNasApiClientE2eeV2Extensions
 
     /// <summary>crypto format v2: ファイル鍵を現行 epoch の GroupKey に再ラップする（チャンク本体は不変）。</summary>
     public static async Task RewrapFileKeysAsync(this CistaNasApiClient client, string volumeName,
-        IReadOnlyList<(string fileId, int keyEpoch, WrappedAeadKey wrappedFileKey)> rewraps)
+        IReadOnlyList<(string fileId, int keyEpoch, WrappedAeadKey wrappedFileKey)> rewraps, long? expectedRevision = null)
     {
+        if (CistaNasApiClient.IsV5GroupVolume(volumeName)) ArgumentNullException.ThrowIfNull(expectedRevision);
         var http = client._http;
         var req = new
         {
-            expectedRevision = CistaNasApiClientGroupRoutes.IsV5GroupVolume(volumeName)
-                ? (long?)(await client.ListEntriesAsync(volumeName)).Revision : null,
+            expectedRevision,
             rewraps = rewraps.Select(r => new
             {
                 fileId = r.fileId,

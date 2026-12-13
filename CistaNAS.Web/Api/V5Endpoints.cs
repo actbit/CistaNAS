@@ -12,9 +12,6 @@ namespace CistaNAS.Web.Api;
 /// </summary>
 public static class V5Endpoints
 {
-    // Includes response transmission so slow readers cannot retain unlimited envelopes.
-    private static readonly SemaphoreSlim TransferSlots = new(2, 2);
-
     public static IEndpointRouteBuilder MapV5Api(this IEndpointRouteBuilder api)
     {
         var transfer = api.MapGroup("/v5")
@@ -234,6 +231,11 @@ public static class V5Endpoints
                 return new { hash = result.Hash, revision = result.Revision };
             }));
 
+        v5.MapDelete("/groups/{groupName}/files/{fileId}/pending", async (
+            string groupName, string fileId, V5TransportService service, HttpContext ctx) =>
+            await Run(ctx, () => service.AbortUploadAsync(groupName, CurrentUsername(ctx), fileId,
+                ctx.Request.Headers[E2eeWriteLeaseService.HeaderName], ctx.RequestAborted)));
+
         v5.MapDelete("/groups/{groupName}/files/{fileId}", async (
             string groupName, string fileId, long? expectedRevision, V5TransportService service, HttpContext ctx) =>
             await Run(ctx, async () =>
@@ -257,7 +259,11 @@ public static class V5Endpoints
             string groupName, string fileId, int chunkIndex,
             V5TransportService service, HttpContext ctx) =>
         {
-            await TransferSlots.WaitAsync(ctx.RequestAborted);
+            var admission = ctx.RequestServices.GetRequiredService<V5TransferAdmission>();
+            using var slot = await admission.EnterAsync(CurrentUsername(ctx), ctx.RequestAborted);
+            if (slot is null) return Results.StatusCode(StatusCodes.Status429TooManyRequests);
+            using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ctx.RequestAborted);
+            timeout.CancelAfter(admission.Timeout);
             try
             {
                 if (ctx.Request.ContentLength is not long length)
@@ -268,27 +274,37 @@ public static class V5Endpoints
                 await service.UploadChunkAsync(
                     groupName, CurrentUsername(ctx), fileId, chunkIndex,
                     ctx.Request.Body, length, replace,
-                    ctx.Request.Headers[E2eeWriteLeaseService.HeaderName], ctx.RequestAborted);
+                    ctx.Request.Headers[E2eeWriteLeaseService.HeaderName], timeout.Token, ReadEpoch(ctx));
                 return Results.NoContent();
             }
+            catch (V5EpochChangedException) { return Results.Conflict(new { code = V5TransferProtocol.EpochChanged }); }
             catch (V5CryptoSuiteDisabledException ex) { return Results.Json(new { error = ex.Message }, statusCode: 503); }
             catch (E2eeWriteLeaseException ex) { return Results.Json(new { error = ex.Message }, statusCode: ex.StatusCode); }
             catch (UnauthorizedAccessException ex) { return Results.Json(new { error = ex.Message }, statusCode: 403); }
             catch (Exception ex) when (ex is ArgumentException or InvalidDataException
                 or InvalidOperationException or CryptographicException or FileServiceException or VolumeException)
             { return Results.BadRequest(new { error = ex is CryptographicException ? "v5 暗号検証に失敗しました。" : ex.Message }); }
-            finally { TransferSlots.Release(); }
+            catch (OperationCanceledException) when (timeout.IsCancellationRequested && !ctx.RequestAborted.IsCancellationRequested)
+            {
+                if (ctx.Response.HasStarted) { ctx.Abort(); return Results.Empty; }
+                ctx.Response.Clear();
+                return Results.StatusCode(StatusCodes.Status503ServiceUnavailable);
+            }
         });
 
         transfer.MapGet("/groups/{groupName}/files/{fileId}/chunks/{chunkIndex}", async (
             string groupName, string fileId, int chunkIndex,
             V5TransportService service, HttpContext ctx) =>
         {
-            await TransferSlots.WaitAsync(ctx.RequestAborted);
+            var admission = ctx.RequestServices.GetRequiredService<V5TransferAdmission>();
+            using var slot = await admission.EnterAsync(CurrentUsername(ctx), ctx.RequestAborted);
+            if (slot is null) return Results.StatusCode(StatusCodes.Status429TooManyRequests);
+            using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ctx.RequestAborted);
+            timeout.CancelAfter(admission.Timeout);
             try
             {
                 var result = await service.DownloadChunkAsync(
-                    groupName, CurrentUsername(ctx), fileId, chunkIndex, ctx.RequestAborted);
+                    groupName, CurrentUsername(ctx), fileId, chunkIndex, timeout.Token, ReadEpoch(ctx));
                 ctx.Response.Headers["X-CistaNAS-V5-Group-Key-Epoch"] =
                     result.Context.GroupKeyEpoch.ToString(System.Globalization.CultureInfo.InvariantCulture);
                 ctx.Response.Headers["X-CistaNAS-V5-Revision"] =
@@ -296,19 +312,32 @@ public static class V5Endpoints
                 ctx.Response.ContentType = "application/octet-stream";
                 ctx.Response.ContentLength = result.Envelope.Length;
                 ctx.Response.Headers.CacheControl = "no-store";
-                await ctx.Response.Body.WriteAsync(result.Envelope, ctx.RequestAborted);
+                await ctx.Response.Body.WriteAsync(result.Envelope, timeout.Token);
                 return Results.Empty;
             }
+            catch (V5EpochChangedException) { return Results.Conflict(new { code = V5TransferProtocol.EpochChanged }); }
             catch (V5CryptoSuiteDisabledException ex) { return Results.Json(new { error = ex.Message }, statusCode: 503); }
             catch (UnauthorizedAccessException ex) { return Results.Json(new { error = ex.Message }, statusCode: 403); }
             catch (FileNotFoundException ex) { return Results.NotFound(new { error = ex.Message }); }
             catch (Exception ex) when (ex is ArgumentException or InvalidDataException
                 or InvalidOperationException or CryptographicException or FileServiceException or VolumeException)
             { return Results.BadRequest(new { error = ex is CryptographicException ? "v5 暗号検証に失敗しました。" : ex.Message }); }
-            finally { TransferSlots.Release(); }
+            catch (OperationCanceledException) when (timeout.IsCancellationRequested && !ctx.RequestAborted.IsCancellationRequested)
+            {
+                if (ctx.Response.HasStarted) { ctx.Abort(); return Results.Empty; }
+                ctx.Response.Clear();
+                return Results.StatusCode(StatusCodes.Status503ServiceUnavailable);
+            }
         });
 
         return v5;
+    }
+
+    private static int? ReadEpoch(HttpContext context)
+    {
+        if (!context.Request.Headers.TryGetValue(V5TransferProtocol.EpochHeader, out var header)) return null;
+        if (int.TryParse(header, out int epoch) && epoch > 0) return epoch;
+        throw new ArgumentException("通信鍵の世代が不正です。");
     }
 
     private static string CurrentUsername(HttpContext ctx)

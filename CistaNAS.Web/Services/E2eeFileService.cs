@@ -1076,7 +1076,14 @@ public sealed class E2eeFileService
     }
 
     /// <summary>ファイルを削除。</summary>
-    public async Task DeleteFileAsync(string volumeName, string fileId, CancellationToken ct = default, long? expectedRevision = null)
+    public Task DeleteFileAsync(string volumeName, string fileId, CancellationToken ct = default, long? expectedRevision = null)
+        => DeleteCoreAsync(volumeName, fileId, ct, expectedRevision, pendingOnly: false);
+
+    internal Task AbortUploadAsync(string volumeName, string fileId, CancellationToken ct)
+        => DeleteCoreAsync(volumeName, fileId, ct, null, pendingOnly: true);
+
+    private async Task DeleteCoreAsync(string volumeName, string fileId, CancellationToken ct,
+        long? expectedRevision, bool pendingOnly)
     {
         GetE2eeHeader(volumeName);
         // ボリュームゲートでカタログ R-M-W を直列化 (H-9)
@@ -1091,6 +1098,9 @@ public sealed class E2eeFileService
                 var catalog = await LoadCatalogAsync(volumeName, ct);
                 if (expectedRevision is long expected && expected != catalog.Revision)
                     throw new E2eeCatalogConflictException("カタログが変更されました。再読込してください。");
+                if (pendingOnly && (!catalog.Files.TryGetValue(fileId, out var staged)
+                    || staged.FileId != fileId || !staged.UploadPending))
+                    throw new E2eeCatalogConflictException("未確定のアップロードだけを破棄できます。");
                 if (!catalog.Files.Remove(fileId))
                     throw new FileServiceException($"ファイル '{fileId}' が見つかりません。");
                 await SaveCatalogAsync(volumeName, catalog, ct);

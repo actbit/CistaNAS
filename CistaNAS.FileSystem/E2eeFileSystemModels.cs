@@ -36,7 +36,8 @@ public sealed record E2eeFileSystemEntry(
     bool IsDirectory,
     long Length,
     DateTimeOffset CreatedAt,
-    DateTimeOffset ModifiedAt);
+    DateTimeOffset ModifiedAt,
+    long? CatalogRevision = null);
 
 /// <summary>アダプターへ返す範囲ロックの解放ハンドル。</summary>
 public interface IE2eeFileLock : IAsyncDisposable

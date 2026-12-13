@@ -265,6 +265,10 @@ dotnet run --project CistaNAS.Client -- https://localhost:5001 admin mypassword 
 | `V4:HybridKemValidated` | v4 Shared の複合 KEM を有効化（デフォルト `true`） |
 | `V4:UnlockSessionMinutes` | v4 サーバー解錠セッションの最大保持時間（デフォルト60分） |
 | `V5:Enabled` | v5 グループ通信APIを有効化（デフォルト `true`） |
+| `V5:MaxConcurrentTransfers` | サーバープロセスあたりの同時チャンク転送数（既定 2） |
+| `V5:TransferWaitSeconds` | 転送枠の待機上限（既定 5 秒） |
+| `V5:TransferTimeoutSeconds` | 本文の送受信を含む転送期限（既定 120 秒） |
+| `V5:RestoreId` | 復元時に全ノードで共有する外部管理の GUID |
 | `V5:CamelliaCcmValidated` | v5 クライアント–サーバー間 Camellia-256-CCM を有効化（デフォルト `true`） |
 | `V5:SecretProtectorPurpose` | v5 グループ通信鍵をサーバー側で保護するData Protection purpose |
 | `Volume:SectorSize` | 旧AES-XTS互換用のセクタサイズ（16 の倍数）。新規サーバー暗号化は認証付きチャンク方式 |
@@ -471,6 +475,10 @@ sequenceDiagram
 TLS はログイン情報と鍵配布を含む接続全体を保護します。通信暗号は HKDF で送受信と世代を分け、鍵を持たない中継者によるチャンクの改変や転用を検出します。グループ通信鍵は共有され、個人の署名にはなりません。漏洩するとその世代の通信層を復号・偽造できます。サーバー侵害時も独立した E2EE 鍵は保護の前提です。サーバーによる削除、巻き戻し、配布するブラウザコードの改変は防げません。
 
 v5 の確定・移動・削除などには `expectedRevision` が必須です。未指定は HTTP 400、競合は HTTP 409 です。通信鍵の更新は配布済みの E2EE 鍵に影響しません。
+
+クライアントは操作対象を確認した時点の版を送ります。HTTP 409 の `v5_transport_epoch_changed` を受けた場合だけ、所属を再確認して鍵を取得し直し、1 回まで再試行します。送信時はリースを使い、保存済みチャンクの版とハッシュも照合します。
+
+復元前に全ノードを停止し、バックアップの外で新しい GUID を発行して各ノードの `CistaNas__V5__RestoreId` に設定します。復元後に `dotnet CistaNAS.Web.dll --v5-restore-keys=true` を 1 台で実行します。成功を確認してから、同じ ID を設定したままサービスを再開してください。
 
 [グループ通信鍵と保存処理の詳細](docs/CistaNAS-v5-group-transport.md)
 

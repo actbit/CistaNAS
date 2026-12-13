@@ -307,6 +307,11 @@ public sealed class V4Options
 
 public sealed class V5Options
 {
+    public int MaxConcurrentTransfers { get; set; } = 2;
+    public int TransferWaitSeconds { get; set; } = 5;
+    public int TransferTimeoutSeconds { get; set; } = 120;
+    public string? RestoreId { get; set; }
+
     /// <summary>v5 グループ通信暗号 API の有効化。</summary>
     public bool Enabled { get; set; } = true;
 

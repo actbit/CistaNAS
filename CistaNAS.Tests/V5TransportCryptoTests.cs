@@ -18,6 +18,33 @@ public sealed class V5TransportCryptoTests
     }
 
     [Fact]
+    public async Task RetryRequiresEpochSignalAndCurrentMembershipAndStopsAfterOneRefresh()
+    {
+        using var key = new CistaNAS.Web.Crypto.V5.V5GroupTransportKey("team", 1, new byte[32]);
+        int sends = 0, refreshes = 0;
+        Task<CistaNAS.Web.Crypto.V5.V5GroupTransportKey> Refresh()
+        {
+            refreshes++;
+            return Task.FromResult(new CistaNAS.Web.Crypto.V5.V5GroupTransportKey("team", 2, new byte[32]));
+        }
+        Task<bool> Rejected(CistaNAS.Web.Crypto.V5.V5GroupTransportKey _)
+        {
+            sends++;
+            throw new V5EpochChangedException();
+        }
+        await Assert.ThrowsAsync<CryptographicException>(() => V5TransferProtocol.OnceWithRefreshAsync(key,
+            k => k.Epoch, Refresh, _ => Task.FromException<bool>(new CryptographicException())));
+        Assert.Equal(0, refreshes);
+        await Assert.ThrowsAsync<UnauthorizedAccessException>(() => V5TransferProtocol.OnceWithRefreshAsync(key,
+            k => k.Epoch, () => throw new UnauthorizedAccessException(), Rejected));
+        Assert.Equal(1, sends);
+        await Assert.ThrowsAsync<V5EpochChangedException>(() => V5TransferProtocol.OnceWithRefreshAsync(key,
+            k => k.Epoch, Refresh, Rejected));
+        Assert.Equal(3, sends);
+        Assert.Equal(1, refreshes);
+    }
+
+    [Fact]
     public async Task ReceiveLimitAppliesEvenIfTheCallerDoesNotSupplyOne()
     {
         using var content = new System.Net.Http.ByteArrayContent([1]);

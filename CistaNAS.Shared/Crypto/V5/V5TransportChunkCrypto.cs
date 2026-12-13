@@ -74,6 +74,8 @@ public static class V5TransportChunkCrypto
         HKDF.DeriveKey(HashAlgorithmName.SHA256, root, key, "CistaNAS/v5/transport-key/v1"u8, info);
     }
 
+    public static int ReadUnverifiedEpoch(ReadOnlySpan<byte> bytes) => ReadHeader(bytes, out _).GroupKeyEpoch;
+
     private static V5TransportChunkContext ReadHeader(ReadOnlySpan<byte> bytes, out int offset)
     {
         offset = 0;

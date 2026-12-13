@@ -132,7 +132,7 @@ else
                                         @(f.Downloading ? "DL中..." : "DL")
                                     </button>
                                     <button class="btn btn-sm btn-outline-danger"
-                                            @onclick="() => HandleE2eeDelete(f.Entry.FileId)">削除</button>
+                                            @onclick="() => HandleE2eeDelete(f.Entry.FileId, f.CatalogRevision)">削除</button>
                                 </td>
                             </tr>
                         }
@@ -406,7 +406,7 @@ else
                 }
                 catch { plainName = $"<{entry.FileId[..Math.Min(8, entry.FileId.Length)]}...>"; }
                 EnsureActiveSession(version);
-                files.Add(new() { Entry = entry, PlainName = plainName });
+                files.Add(new() { Entry = entry, PlainName = plainName, CatalogRevision = response.Revision });
             }
             _e2eeFiles = files;
         }
@@ -516,7 +516,7 @@ else
 
     // ---- E2EE 削除 ----
 
-    private async Task HandleE2eeDelete(string fileId)
+    private async Task HandleE2eeDelete(string fileId, long? revision)
     {
         long version = Auth.AuthenticationVersion;
         _operationError = null;
@@ -524,7 +524,7 @@ else
         {
             // リース取得・削除・解放はサービス層に委譲
             EnsureActiveSession(version);
-            await Transfer.DeleteAsync(VolumeName, fileId, _operations.Token);
+            await Transfer.DeleteAsync(VolumeName, fileId, _operations.Token, revision);
             EnsureActiveSession(version);
             await RefreshE2eeList();
         }
@@ -732,6 +732,7 @@ else
 
     private class E2eeFileViewItem
     {
+        public long? CatalogRevision { get; init; }
         public E2eeFileEntry Entry { get; set; } = null!;
         public string PlainName { get; set; } = "";
         public bool Downloading { get; set; }

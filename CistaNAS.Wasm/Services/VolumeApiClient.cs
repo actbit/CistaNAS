@@ -204,12 +204,12 @@ public sealed class VolumeApiClient
     }
 
     /// <summary>v2: ファイル鍵を現行 epoch の GroupKey に再ラップ（チャンク本体は不変）。</summary>
-    public async Task RewrapFileKeysAsync(string volumeName, IReadOnlyList<E2eeRewrapFileKeyEntry> rewraps)
+    public async Task RewrapFileKeysAsync(string volumeName, IReadOnlyList<E2eeRewrapFileKeyEntry> rewraps, long? expectedRevision = null)
     {
+        if (IsV5GroupVolume(volumeName)) ArgumentNullException.ThrowIfNull(expectedRevision);
         var response = await _http.PostAsJsonAsync(
             GroupRoute(volumeName, "rewrap-file-keys", "rewrap-file-keys"),
-            new E2eeRewrapFileKeysRequest(rewraps, IsV5GroupVolume(volumeName)
-                ? (await new E2eeApiClient(_http).ListEntriesAsync(volumeName, default)).Revision : null));
+            new E2eeRewrapFileKeysRequest(rewraps, expectedRevision));
         response.EnsureSuccessStatusCode();
     }
 

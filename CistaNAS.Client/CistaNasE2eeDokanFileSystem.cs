@@ -26,7 +26,7 @@ public sealed class CistaNasE2eeDokanFileSystem : IDokanOperations, IDisposable
         {
             context.Handle?.Dispose();
             if (info.DeletePending && (context.Handle?.FileId ?? context.DirectoryId) is string id)
-                _core.DeleteIfUnchangedAsync(ToCorePath(fileName), id).GetAwaiter().GetResult();
+                _core.DeleteIfUnchangedAsync(ToCorePath(fileName), id, confirmedRevision: context.DeleteRevision).GetAwaiter().GetResult();
         }
         catch (Exception ex)
         {
@@ -223,6 +223,7 @@ public sealed class CistaNasE2eeDokanFileSystem : IDokanOperations, IDisposable
                 return DokanResult.AccessDenied;
             if (directory && _core.ListDirectoryAsync(path).GetAwaiter().GetResult().Count != 0)
                 return NtStatus.DirectoryNotEmpty;
+            context.DeleteRevision = entry.CatalogRevision;
             return DokanResult.Success;
         }
         catch (Exception ex) { return ToStatus(ex); }
@@ -401,6 +402,7 @@ public sealed class CistaNasE2eeDokanFileSystem : IDokanOperations, IDisposable
         public E2eeFileHandle? Handle { get; set; } = handle;
         public bool IsDirectory { get; } = isDirectory;
         public string? DirectoryId { get; init; }
+        public long? DeleteRevision { get; set; }
         public Dictionary<(long Offset, long Length), IE2eeFileLock> Locks { get; } = [];
 
         public void DisposeLocks()

@@ -319,7 +319,7 @@ public sealed class E2eeFileTransferService(CistaNasApiClient api, E2eeSession e
 
     private static async Task CleanupFailedUploadAsync(CistaNasApiClient api, string volumeName, string fileId, string lease)
     {
-        try { await api.DeleteFileAsync(volumeName, fileId, lease); }
+        try { await api.AbortUploadAsync(volumeName, fileId, lease); }
         catch { /* 削除できなかった未確定ファイルは非公開のまま残る。 */ }
     }
 

@@ -312,7 +312,7 @@ public sealed class CistaNasApiClient
     public async Task FinalizeFileAsync(string volumeName, string fileId, long actualLength, string writeLeaseToken, int? chunkCount = null, long? expectedRevision = null)
     {
         if (expectedRevision is null && IsV5GroupVolume(volumeName))
-            expectedRevision = (await this.ListEntriesAsync(volumeName)).Revision;
+            throw new ArgumentException("操作対象を確認した時点の expectedRevision が必要です。", nameof(expectedRevision));
         var req = new { actualEncryptedLength = actualLength, chunkCount, expectedRevision };
         string path = CistaNasApiClientGroupRoutes.FileRoute(
             volumeName,
@@ -342,6 +342,21 @@ public sealed class CistaNasApiClient
         }
     }
 
+    public async Task AbortUploadAsync(string volumeName, string fileId, string writeLeaseToken)
+    {
+        if (!IsV5GroupVolume(volumeName))
+        {
+            await DeleteFileAsync(volumeName, fileId, writeLeaseToken);
+            return;
+        }
+        string path = CistaNasApiClientGroupRoutes.FileRoute(volumeName,
+            $"files/{Uri.EscapeDataString(fileId)}/pending", "unused");
+        using var request = new HttpRequestMessage(HttpMethod.Delete, path);
+        request.Headers.Add("X-CistaNAS-Write-Lease", writeLeaseToken);
+        using var response = await _http.SendAsync(request);
+        response.EnsureSuccessStatusCode();
+    }
+
     public async Task DeleteFileAsync(string volumeName, string fileId, string writeLeaseToken, long? expectedRevision = null)
     {
         string path = CistaNasApiClientGroupRoutes.FileRoute(
@@ -349,7 +364,7 @@ public sealed class CistaNasApiClient
             $"files/{Uri.EscapeDataString(fileId)}",
             $"files/{Uri.EscapeDataString(fileId)}");
         if (expectedRevision is null && IsV5GroupVolume(volumeName))
-            expectedRevision = (await this.ListEntriesAsync(volumeName)).Revision;
+            throw new ArgumentException("操作対象を確認した時点の expectedRevision が必要です。", nameof(expectedRevision));
         if (expectedRevision.HasValue) path += $"?expectedRevision={expectedRevision.Value}";
         using var request = new HttpRequestMessage(HttpMethod.Delete, path);
         request.Headers.Add("X-CistaNAS-Write-Lease", writeLeaseToken);
@@ -463,6 +478,7 @@ public class E2eeFileEntry
     public string? ParentDirectoryId { get; set; }
     public long EncryptedLength { get; set; }
     public int ChunkCount { get; set; }
+    public List<string> ChunkHashes { get; set; } = [];
     /// <summary>crypto format v2: このファイルの鍵 epoch。0 = v1 形式（masterKey 派生 fileKey）。</summary>
     public int KeyEpoch { get; set; }
     /// <summary>crypto format v2: per-file DEK を GroupKey[KeyEpoch] でラップしたもの。KeyEpoch == 0 では null。</summary>
@@ -500,7 +516,7 @@ public sealed record E2eeMoveEntryRequest(
     string EntryId,
     string EncryptedName,
     string? ParentDirectoryId = null,
-    long ExpectedRevision = 0);
+    long? ExpectedRevision = null);
 
 /// <summary>crypto format v2: AEAD ラップされた鍵（algorithm / nonce / ciphertext / tag、base64）。</summary>
 public class WrappedAeadKey

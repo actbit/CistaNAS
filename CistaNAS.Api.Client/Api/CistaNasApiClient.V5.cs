@@ -94,28 +94,37 @@ public static class CistaNasApiClientV5
         ReadOnlyMemory<byte> innerE2eeChunk, string writeLeaseToken,
         bool replace = false, CancellationToken ct = default)
     {
-        using var slot = await V5TransferBuffer.EnterAsync(ct);
-        var context = new V5TransportChunkContext(
-            groupName, volumeId, fileId, chunkIndex, revision,
-            e2eeKeyEpoch, groupKey.KeyEpoch, innerE2eeChunk.Length);
-        byte[] envelope = V5TransportChunkCrypto.Encrypt(
-            context, groupKey.Key, innerE2eeChunk.Span);
-        try
+        await V5TransferProtocol.OnceWithRefreshAsync(groupKey, k => k.KeyEpoch,
+            () => client.GetV5GroupTransportKeyAsync(groupName, ct), SendAsync,
+            () => V5TransferProtocol.CheckUploadAsync(client._http, groupName, fileId, chunkIndex, writeLeaseToken, revision, innerE2eeChunk, ct));
+
+        async Task<bool> SendAsync(V5ClientGroupTransportKey groupKey)
         {
-            using var request = new HttpRequestMessage(
-                HttpMethod.Put,
-                $"/api/v5/groups/{Uri.EscapeDataString(groupName)}/files/{Uri.EscapeDataString(fileId)}/chunks/{chunkIndex}{(replace ? "?replace=true" : "")}")
+            using var slot = await V5TransferBuffer.EnterAsync(ct);
+            var context = new V5TransportChunkContext(
+                groupName, volumeId, fileId, chunkIndex, revision,
+                e2eeKeyEpoch, groupKey.KeyEpoch, innerE2eeChunk.Length);
+            byte[] envelope = V5TransportChunkCrypto.Encrypt(
+                context, groupKey.Key, innerE2eeChunk.Span);
+            try
             {
-                Content = new ByteArrayContent(envelope),
-            };
-            request.Content.Headers.ContentType = new MediaTypeHeaderValue("application/octet-stream");
-            request.Headers.Add("X-CistaNAS-Write-Lease", writeLeaseToken);
-            using var response = await client._http.SendAsync(request, ct);
-            response.EnsureSuccessStatusCode();
-        }
-        finally
-        {
-            CryptographicOperations.ZeroMemory(envelope);
+                using var request = new HttpRequestMessage(
+                    HttpMethod.Put,
+                    $"/api/v5/groups/{Uri.EscapeDataString(groupName)}/files/{Uri.EscapeDataString(fileId)}/chunks/{chunkIndex}{(replace ? "?replace=true" : "")}")
+                {
+                    Content = new ByteArrayContent(envelope),
+                };
+                request.Content.Headers.ContentType = new MediaTypeHeaderValue("application/octet-stream");
+                request.Headers.Add("X-CistaNAS-Write-Lease", writeLeaseToken);
+                V5TransferProtocol.SetEpoch(request, groupKey.KeyEpoch);
+                using var response = await client._http.SendAsync(request, ct);
+                await V5TransferProtocol.CheckResponseAsync(response, ct);
+                return true;
+            }
+            finally
+            {
+                CryptographicOperations.ZeroMemory(envelope);
+            }
         }
     }
 
@@ -125,30 +134,37 @@ public static class CistaNasApiClientV5
         string groupName, string volumeId, string fileId, int chunkIndex,
         CancellationToken ct = default, int? maxBytes = null)
     {
-        using var slot = await V5TransferBuffer.EnterAsync(ct);
-        using var response = await client._http.GetAsync(
-            $"/api/v5/groups/{Uri.EscapeDataString(groupName)}/files/{Uri.EscapeDataString(fileId)}/chunks/{chunkIndex}",
-            HttpCompletionOption.ResponseHeadersRead, ct);
-        response.EnsureSuccessStatusCode();
-        byte[] envelope = await V5TransferBuffer.ReadAsync(response.Content, maxBytes, ct);
-        try
+        return await V5TransferProtocol.OnceWithRefreshAsync(groupKey, k => k.KeyEpoch,
+            () => client.GetV5GroupTransportKeyAsync(groupName, ct), SendAsync);
+
+        async Task<V5DownloadedChunk> SendAsync(V5ClientGroupTransportKey groupKey)
         {
-            byte[] inner = V5TransportChunkCrypto.Decrypt(
-                envelope, groupKey.Key, out V5TransportChunkContext context, V5Direction.Download);
-            if (!string.Equals(context.GroupName, groupName, StringComparison.Ordinal)
-                || !string.Equals(context.VolumeId, volumeId, StringComparison.Ordinal)
-                || !string.Equals(context.FileId, fileId, StringComparison.Ordinal)
-                || context.ChunkIndex != chunkIndex
-                || context.GroupKeyEpoch != groupKey.KeyEpoch)
+            using var slot = await V5TransferBuffer.EnterAsync(ct);
+            using var request = new HttpRequestMessage(HttpMethod.Get,
+                $"/api/v5/groups/{Uri.EscapeDataString(groupName)}/files/{Uri.EscapeDataString(fileId)}/chunks/{chunkIndex}");
+            V5TransferProtocol.SetEpoch(request, groupKey.KeyEpoch);
+            using var response = await client._http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, ct);
+            await V5TransferProtocol.CheckResponseAsync(response, ct);
+            byte[] envelope = await V5TransferBuffer.ReadAsync(response.Content, maxBytes, ct);
+            try
             {
-                CryptographicOperations.ZeroMemory(inner);
-                throw new InvalidDataException("v5 チャンクの認証コンテキストが要求と一致しません。");
+                byte[] inner = V5TransportChunkCrypto.Decrypt(
+                    envelope, groupKey.Key, out V5TransportChunkContext context, V5Direction.Download);
+                if (!string.Equals(context.GroupName, groupName, StringComparison.Ordinal)
+                    || !string.Equals(context.VolumeId, volumeId, StringComparison.Ordinal)
+                    || !string.Equals(context.FileId, fileId, StringComparison.Ordinal)
+                    || context.ChunkIndex != chunkIndex
+                    || context.GroupKeyEpoch != groupKey.KeyEpoch)
+                {
+                    CryptographicOperations.ZeroMemory(inner);
+                    throw new InvalidDataException("v5 チャンクの認証コンテキストが要求と一致しません。");
+                }
+                return new V5DownloadedChunk(inner, context);
             }
-            return new V5DownloadedChunk(inner, context);
-        }
-        finally
-        {
-            CryptographicOperations.ZeroMemory(envelope);
+            finally
+            {
+                CryptographicOperations.ZeroMemory(envelope);
+            }
         }
     }
 

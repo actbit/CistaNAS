@@ -93,7 +93,7 @@ public sealed record E2eeCreateFileRequest(
 public sealed record E2eeFinalizeFileRequest(long ActualEncryptedLength, int? ChunkCount = null, long? ExpectedRevision = null);
 public sealed record E2eeDirectoryName(string EncryptedName, string? ParentDirectoryId);
 public sealed record E2eeListEntriesResponse(IReadOnlyList<E2eeFileEntry> Files, IReadOnlyList<E2eeDirectoryName> Directories, long Revision);
-public sealed record E2eeListFilesResponse(IReadOnlyList<E2eeFileEntry> Files);
+public sealed record E2eeListFilesResponse(IReadOnlyList<E2eeFileEntry> Files, long? Revision = null);
 public sealed record E2eeMountResponse(int ChunkSize, string EncryptionMode);
 
 public sealed class E2eeFileEntry

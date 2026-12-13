@@ -20,7 +20,7 @@ public static class TestHelper
     public static (IServiceProvider sp, string dataRoot) BuildTestServices(
         VolumeOptions? volOpts = null, StorageOptions? storageOpts = null,
         Func<string, IStorageProvider>? storageFactory = null,
-        string? existingDataRoot = null)
+        string? existingDataRoot = null, TimeProvider? clock = null)
     {
         var dataRoot = existingDataRoot
             ?? Path.Combine(Path.GetTempPath(), "cista-test-" + Guid.NewGuid().ToString("N"));
@@ -70,6 +70,7 @@ public static class TestHelper
         });
         services.AddSingleton(io);
         services.AddDataProtection();
+        if (clock is not null) services.AddSingleton(clock);
         services.AddSingleton<V5GroupTransportKeyStore>();
 
         // Services

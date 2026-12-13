@@ -32,7 +32,7 @@ public sealed class E2eeApiClient
         {
             if (entry.WriteLeaseToken is { } token)
             {
-                try { await DeleteFileAsync(volumeName, entry.FileId, token); } catch { }
+                try { await AbortUploadAsync(volumeName, entry.FileId, token); } catch { }
                 try { await ReleaseWriteLeaseAsync(volumeName, entry.FileId, token); } catch { }
             }
             throw new InvalidOperationException("Server does not support private staged uploads.");
@@ -120,7 +120,7 @@ public sealed class E2eeApiClient
     public async Task FinalizeFileAsync(string volumeName, string fileId, long actualEncryptedLength, string writeLeaseToken, int? chunkCount = null, CancellationToken ct = default, long? expectedRevision = null)
     {
         if (expectedRevision is null && IsV5GroupVolume(volumeName))
-            expectedRevision = (await ListEntriesAsync(volumeName, ct)).Revision;
+            throw new ArgumentException("操作対象を確認した時点の expectedRevision が必要です。", nameof(expectedRevision));
         using var request = new HttpRequestMessage(HttpMethod.Patch,
             FileRoute(volumeName, $"files/{Uri.EscapeDataString(fileId)}/finalize",
                 legacyOperation: $"finalize-file/{Uri.EscapeDataString(fileId)}"))
@@ -156,12 +156,30 @@ public sealed class E2eeApiClient
     }
 
     /// <summary>ファイル削除。</summary>
-    public async Task DeleteFileAsync(string volumeName, string fileId, string writeLeaseToken, CancellationToken ct = default)
+    public async Task AbortUploadAsync(string volumeName, string fileId, string writeLeaseToken)
+    {
+        if (!IsV5GroupVolume(volumeName))
+        {
+            await DeleteFileAsync(volumeName, fileId, writeLeaseToken);
+            return;
+        }
+        string path = FileRoute(volumeName,
+            $"files/{Uri.EscapeDataString(fileId)}/pending", "unused");
+        using var request = new HttpRequestMessage(HttpMethod.Delete, path);
+        request.Headers.Add("X-CistaNAS-Write-Lease", writeLeaseToken);
+        using var response = await _http.SendAsync(request);
+        response.EnsureSuccessStatusCode();
+    }
+
+    public async Task DeleteFileAsync(string volumeName, string fileId, string writeLeaseToken, CancellationToken ct = default, long? expectedRevision = null)
     {
         string path = FileRoute(volumeName, $"files/{Uri.EscapeDataString(fileId)}",
             legacyOperation: $"files/{Uri.EscapeDataString(fileId)}");
         if (IsV5GroupVolume(volumeName))
-            path += $"?expectedRevision={(await ListEntriesAsync(volumeName, ct)).Revision}";
+        {
+            ArgumentNullException.ThrowIfNull(expectedRevision);
+            path += $"?expectedRevision={expectedRevision.Value}";
+        }
         using var request = new HttpRequestMessage(HttpMethod.Delete, path);
         request.Headers.Add("X-CistaNAS-Write-Lease", writeLeaseToken);
         using var response = await _http.SendAsync(request, ct);
@@ -190,62 +208,82 @@ public sealed class E2eeApiClient
         string volumeName, string fileId, int chunkIndex, byte[] innerChunk,
         string writeLeaseToken, int e2eeKeyEpoch, CancellationToken ct)
     {
-        using var slot = await V5TransferBuffer.EnterAsync(ct);
-        using V5ClientTransport transport = await GetV5TransportAsync(volumeName, ct);
-        byte[] envelope = V5TransportChunkCrypto.Encrypt(
-            new V5TransportChunkContext(
-                transport.GroupName, transport.VolumeId, fileId, chunkIndex, Revision: 0,
-                e2eeKeyEpoch, transport.KeyEpoch, innerChunk.Length),
-            transport.Key, innerChunk);
-        try
+        using V5ClientTransport initial = await GetV5TransportAsync(volumeName, ct);
+        await V5TransferProtocol.OnceWithRefreshAsync(initial, k => k.KeyEpoch,
+            () => GetV5TransportAsync(volumeName, ct), SendAsync,
+            () => V5TransferProtocol.CheckUploadAsync(_http, initial.GroupName, fileId, chunkIndex, writeLeaseToken, 0, innerChunk, ct));
+
+        async Task<bool> SendAsync(V5ClientTransport transport)
         {
-            using var content = new ByteArrayContent(envelope);
-            using var request = new HttpRequestMessage(
-                HttpMethod.Put,
-                FileRoute(volumeName, $"files/{Uri.EscapeDataString(fileId)}/chunks/{chunkIndex}",
-                    legacyOperation: $"upload-chunk/{Uri.EscapeDataString(fileId)}/{chunkIndex}"))
+            if (transport.VolumeId != initial.VolumeId)
+                throw new InvalidDataException("転送中にボリュームが変更されました。");
+            using var slot = await V5TransferBuffer.EnterAsync(ct);
+            byte[] envelope = V5TransportChunkCrypto.Encrypt(
+                new V5TransportChunkContext(
+                    transport.GroupName, transport.VolumeId, fileId, chunkIndex, Revision: 0,
+                    e2eeKeyEpoch, transport.KeyEpoch, innerChunk.Length),
+                transport.Key, innerChunk);
+            try
             {
-                Content = content,
-            };
-            request.Headers.Add("X-CistaNAS-Write-Lease", writeLeaseToken);
-            using var response = await _http.SendAsync(request, ct);
-            response.EnsureSuccessStatusCode();
-        }
-        finally
-        {
-            CryptographicOperations.ZeroMemory(envelope);
+                using var content = new ByteArrayContent(envelope);
+                using var request = new HttpRequestMessage(
+                    HttpMethod.Put,
+                    FileRoute(volumeName, $"files/{Uri.EscapeDataString(fileId)}/chunks/{chunkIndex}",
+                        legacyOperation: $"upload-chunk/{Uri.EscapeDataString(fileId)}/{chunkIndex}"))
+                {
+                    Content = content,
+                };
+                request.Headers.Add("X-CistaNAS-Write-Lease", writeLeaseToken);
+                V5TransferProtocol.SetEpoch(request, transport.KeyEpoch);
+                using var response = await _http.SendAsync(request, ct);
+                await V5TransferProtocol.CheckResponseAsync(response, ct);
+                return true;
+            }
+            finally
+            {
+                CryptographicOperations.ZeroMemory(envelope);
+            }
         }
     }
 
     private async Task<(byte[] Data, int Revision, int KeyEpoch)> DownloadV5ChunkAsync(
         string volumeName, string fileId, int chunkIndex, CancellationToken ct)
     {
-        using var slot = await V5TransferBuffer.EnterAsync(ct);
-        using V5ClientTransport transport = await GetV5TransportAsync(volumeName, ct);
-        using var request = new HttpRequestMessage(HttpMethod.Get,
-            FileRoute(volumeName, $"files/{Uri.EscapeDataString(fileId)}/chunks/{chunkIndex}",
-                legacyOperation: $"download-chunk/{Uri.EscapeDataString(fileId)}/{chunkIndex}"));
-        request.SetBrowserResponseStreamingEnabled(true);
-        using var response = await _http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, ct);
-        response.EnsureSuccessStatusCode();
-        byte[] envelope = await V5TransferBuffer.ReadAsync(response.Content, null, ct);
-        try
+        using V5ClientTransport initial = await GetV5TransportAsync(volumeName, ct);
+        return await V5TransferProtocol.OnceWithRefreshAsync(initial, k => k.KeyEpoch,
+            () => GetV5TransportAsync(volumeName, ct), SendAsync);
+
+        async Task<(byte[] Data, int Revision, int KeyEpoch)> SendAsync(V5ClientTransport transport)
         {
-            byte[] inner = V5TransportChunkCrypto.Decrypt(envelope, transport.Key, out var context, V5Direction.Download);
-            if (!string.Equals(context.GroupName, transport.GroupName, StringComparison.Ordinal)
-                || !string.Equals(context.VolumeId, transport.VolumeId, StringComparison.Ordinal)
-                || !string.Equals(context.FileId, fileId, StringComparison.Ordinal)
-                || context.ChunkIndex != chunkIndex
-                || context.GroupKeyEpoch != transport.KeyEpoch)
+            if (transport.VolumeId != initial.VolumeId)
+                throw new InvalidDataException("転送中にボリュームが変更されました。");
+            using var slot = await V5TransferBuffer.EnterAsync(ct);
+            using var request = new HttpRequestMessage(HttpMethod.Get,
+                FileRoute(volumeName, $"files/{Uri.EscapeDataString(fileId)}/chunks/{chunkIndex}",
+                    legacyOperation: $"download-chunk/{Uri.EscapeDataString(fileId)}/{chunkIndex}"));
+            V5TransferProtocol.SetEpoch(request, transport.KeyEpoch);
+            request.SetBrowserResponseStreamingEnabled(true);
+            using var response = await _http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, ct);
+            await V5TransferProtocol.CheckResponseAsync(response, ct);
+            byte[] envelope = await V5TransferBuffer.ReadAsync(response.Content, null, ct);
+            try
             {
-                CryptographicOperations.ZeroMemory(inner);
-                throw new InvalidDataException("v5 transport の認証コンテキストが要求と一致しません。");
+                byte[] inner = V5TransportChunkCrypto.Decrypt(envelope, transport.Key, out var context, V5Direction.Download);
+                if (!string.Equals(context.GroupName, transport.GroupName, StringComparison.Ordinal)
+                    || !string.Equals(context.VolumeId, transport.VolumeId, StringComparison.Ordinal)
+                    || !string.Equals(context.FileId, fileId, StringComparison.Ordinal)
+                    || context.ChunkIndex != chunkIndex
+                    || context.GroupKeyEpoch != transport.KeyEpoch)
+                {
+                    CryptographicOperations.ZeroMemory(inner);
+                    throw new InvalidDataException("v5 transport の認証コンテキストが要求と一致しません。");
+                }
+                return (inner, context.Revision, context.E2eeKeyEpoch);
             }
-            return (inner, context.Revision, context.E2eeKeyEpoch);
-        }
-        finally
-        {
-            CryptographicOperations.ZeroMemory(envelope);
+            finally
+            {
+                CryptographicOperations.ZeroMemory(envelope);
+            }
         }
     }
 

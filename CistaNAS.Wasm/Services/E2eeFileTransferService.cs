@@ -70,7 +70,7 @@ public sealed class E2eeFileTransferService(E2eeApiClient api, E2eeInterop e2ee)
             try
             {
                 if (!finalizeStarted || ex is HttpRequestException { StatusCode: System.Net.HttpStatusCode.Conflict })
-                    await api.DeleteFileAsync(volumeName, entry.FileId, writeLease);
+                    await api.AbortUploadAsync(volumeName, entry.FileId, writeLease);
             }
             catch { }
             throw;
@@ -182,7 +182,7 @@ public sealed class E2eeFileTransferService(E2eeApiClient api, E2eeInterop e2ee)
             try
             {
                 if (!finalizeStarted || ex is HttpRequestException { StatusCode: System.Net.HttpStatusCode.Conflict })
-                    await api.DeleteFileAsync(volumeName, entry.FileId, writeLease);
+                    await api.AbortUploadAsync(volumeName, entry.FileId, writeLease);
             }
             catch { }
             throw;
@@ -361,12 +361,12 @@ public sealed class E2eeFileTransferService(E2eeApiClient api, E2eeInterop e2ee)
     }
 
     /// <summary>E2EE ファイルを削除する（書き込みリース取得 → 削除 → リース解放）。</summary>
-    public async Task DeleteAsync(string volumeName, string fileId, CancellationToken ct = default)
+    public async Task DeleteAsync(string volumeName, string fileId, CancellationToken ct = default, long? expectedRevision = null)
     {
         string writeLease = await api.AcquireWriteLeaseAsync(volumeName, fileId, ct);
         try
         {
-            await api.DeleteFileAsync(volumeName, fileId, writeLease, ct);
+            await api.DeleteFileAsync(volumeName, fileId, writeLease, ct, expectedRevision);
         }
         finally
         {

@@ -135,12 +135,12 @@ public sealed class E2eeFileSystem : IDisposable, IAsyncDisposable
     }
 
     public Task DeleteAsync(string path, CancellationToken ct = default)
-        => DeleteCoreAsync(path, null, ct);
+        => DeleteCoreAsync(path, null, null, ct);
 
-    public Task DeleteIfUnchangedAsync(string path, string expectedId, CancellationToken ct = default)
-        => DeleteCoreAsync(path, expectedId, ct);
+    public Task DeleteIfUnchangedAsync(string path, string expectedId, CancellationToken ct = default, long? confirmedRevision = null)
+        => DeleteCoreAsync(path, expectedId, confirmedRevision, ct);
 
-    private async Task DeleteCoreAsync(string path, string? expectedId, CancellationToken ct)
+    private async Task DeleteCoreAsync(string path, string? expectedId, long? confirmedRevision, CancellationToken ct)
     {
         ThrowIfDisposed();
         string normalized = NormalizePath(path, _options);
@@ -148,11 +148,16 @@ public sealed class E2eeFileSystem : IDisposable, IAsyncDisposable
         lock (_catalogLock)
         {
             if (expectedId is null && _catalog is not null && _catalog.Entries.TryGetValue(normalized, out var cached))
+            {
                 expectedId = cached.Id;
+                confirmedRevision = cached.CatalogRevision;
+            }
         }
         var catalog = await GetCatalogAsync(force: true, ct);
         if (!catalog.Entries.TryGetValue(normalized, out var entry))
             throw new FileNotFoundException("エントリが見つかりません。", normalized);
+        if (CistaNasApiClient.IsV5GroupVolume(_volumeName) && confirmedRevision.HasValue && confirmedRevision != catalog.Revision)
+            throw new IOException("削除確認後にカタログが変更されました。");
         if (expectedId is not null && entry.Id != expectedId)
             throw new IOException("削除対象が変更されました。");
 
@@ -168,7 +173,7 @@ public sealed class E2eeFileSystem : IDisposable, IAsyncDisposable
             try
             {
                 var current = await GetCatalogAsync(force: true, ct);
-                if (!current.Entries.TryGetValue(normalized, out var file) || file.Id != entry.Id || file.IsDirectory)
+                if (current.Revision != catalog.Revision || !current.Entries.TryGetValue(normalized, out var file) || file.Id != entry.Id || file.IsDirectory)
                     throw new IOException("削除対象が変更されました。");
                 await _api.DeleteFileAsync(_volumeName, entry.Id, lease, current.Revision);
                 _chunkCache.RemoveFile(entry.Id);
@@ -285,7 +290,7 @@ public sealed class E2eeFileSystem : IDisposable, IAsyncDisposable
                     path = Combine(parent, $"conflict-dir-{key}-{suffix}");
             }
             entries.Add(path, new E2eeFileSystemEntry(NameOf(path), path, id, true, 0,
-                directory.CreatedAt, directory.ModifiedAt));
+                directory.CreatedAt, directory.ModifiedAt, response.Revision));
             directoryPaths[id] = path;
             stack.Remove(id);
             return path;
@@ -326,7 +331,7 @@ public sealed class E2eeFileSystem : IDisposable, IAsyncDisposable
         void AddFile(string path, E2eeFileEntry file)
         {
             entries.Add(path, new E2eeFileSystemEntry(NameOf(path), path, file.FileId, false,
-                ComputeValidatedPlainSize(file), file.CreatedAt, file.ModifiedAt));
+                ComputeValidatedPlainSize(file), file.CreatedAt, file.ModifiedAt, response.Revision));
         }
 
         var snapshot = new FileSystemCatalog(entries, filesById, response.Revision, DateTimeOffset.UtcNow);
