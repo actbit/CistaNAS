@@ -292,24 +292,17 @@ public class SharingSettingsBrowserTests(PlaywrightWebAppFixture fixture)
             kdf.GetProperty("memoryKiB").GetInt32(),
             kdf.GetProperty("timeCost").GetInt32(),
             kdf.GetProperty("parallelism").GetInt32());
-        string algorithm = setup.GetProperty("algorithm").GetString()!;
-        byte[] pub;
-        if (string.Equals(algorithm, MlKemIdentityKey.Algorithm, StringComparison.OrdinalIgnoreCase))
+        Assert.Equal(V7IdentityKey.Algorithm, setup.GetProperty("algorithm").GetString());
+        var derived = V7IdentityKey.DeriveKeyPair(
+            user, keyPassword, Convert.FromBase64String(saltB64), spec);
+        try
         {
-            var derived = MlKemIdentityKey.DeriveKeyPair(
-                user, keyPassword, Convert.FromBase64String(saltB64), spec);
-            pub = derived.PublicKey;
+            Assert.Equal(registered, Convert.ToBase64String(derived.PublicKey));
+        }
+        finally
+        {
             CryptographicOperations.ZeroMemory(derived.PrivateSeed);
         }
-        else
-        {
-            var derived = EcdhIdentityKey.DeriveKeyPair(
-                user, keyPassword, Convert.FromBase64String(saltB64), spec);
-            pub = derived.PublicKeyRaw;
-            CryptographicOperations.ZeroMemory(derived.PrivateKeySec1);
-        }
-
-        Assert.Equal(registered, Convert.ToBase64String(pub));
     }
 
     /// <summary>admin 所有の E2EE ボリュームを API で作成する（Volumes UI の「共有」ボタン表示用）。</summary>
