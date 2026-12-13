@@ -56,12 +56,14 @@ public sealed class GroupService(
             .Where(g => g.GroupName == groupName && g.Members.Any(m => m.Username == username))
             .AnyAsync();
 
+    // グループ名の昇順、同名では必ず v5 → v6 の順に取得し、DB 保存完了まで両方を保持する。
     public async Task CreateGroupAsync(string groupName, string ownerUser)
     {
         ValidateGroupName(groupName);
         ArgumentException.ThrowIfNullOrEmpty(ownerUser);
 
-        using var guard = await v5TransportKeys.EnterAsync(groupName);
+        using var v5Guard = await v5TransportKeys.EnterAsync(groupName);
+        using var v6Guard = await v6TransportKeys.EnterAsync(groupName);
         if (await metadata.ExistsAsync(VolumeHeader.GroupPrefix + groupName))
             throw new InvalidOperationException("同名の専用ボリュームが残っています。");
         if (await db.Groups.AnyAsync(g => g.GroupName == groupName))
@@ -79,7 +81,8 @@ public sealed class GroupService(
 
     public async Task DeleteGroupAsync(string groupName, string requester)
     {
-        using var guard = await v5TransportKeys.EnterAsync(groupName);
+        using var v5Guard = await v5TransportKeys.EnterAsync(groupName);
+        using var v6Guard = await v6TransportKeys.EnterAsync(groupName);
         var group = await db.Groups.Include(g => g.Members)
             .FirstOrDefaultAsync(g => g.GroupName == groupName)
             ?? throw new InvalidOperationException($"グループ '{groupName}' が見つかりません。");
@@ -99,10 +102,10 @@ public sealed class GroupService(
             await volumeService.RemoveGroupFromAllVolumesAsync(groupName);
         }
 
-        // v5 の通信鍵を残したまま同名グループを再作成すると、旧グループの
+        // v5/v6 の通信鍵を残したまま同名グループを再作成すると、旧グループの
         // Camellia 通信鍵が再利用されるため、DB削除より先に破棄する。
         await v5TransportKeys.DeleteLockedAsync(groupName);
-        await v6TransportKeys.DeleteAsync(groupName);
+        await v6TransportKeys.DeleteLockedAsync(groupName);
         db.Groups.Remove(group);
         await db.SaveChangesAsync();
     }
@@ -111,7 +114,8 @@ public sealed class GroupService(
     {
         ArgumentException.ThrowIfNullOrEmpty(username);
 
-        using var guard = await v5TransportKeys.EnterAsync(groupName);
+        using var v5Guard = await v5TransportKeys.EnterAsync(groupName);
+        using var v6Guard = await v6TransportKeys.EnterAsync(groupName);
         var group = await FindAsync(groupName)
             ?? throw new InvalidOperationException($"グループ '{groupName}' が見つかりません。");
 
@@ -122,14 +126,15 @@ public sealed class GroupService(
             throw new InvalidOperationException($"ユーザー '{username}' は既にメンバーです。");
 
         await v5TransportKeys.RotateLockedAsync(groupName);
-        await v6TransportKeys.RotateIfInitializedAsync(groupName);
+        await v6TransportKeys.RotateLockedAsync(groupName);
         group.Members.Add(new GroupMemberEntity { Username = username });
         await db.SaveChangesAsync();
     }
 
     public async Task RemoveMemberAsync(string groupName, string requester, string username)
     {
-        using var guard = await v5TransportKeys.EnterAsync(groupName);
+        using var v5Guard = await v5TransportKeys.EnterAsync(groupName);
+        using var v6Guard = await v6TransportKeys.EnterAsync(groupName);
         var group = await FindAsync(groupName)
             ?? throw new InvalidOperationException($"グループ '{groupName}' が見つかりません。");
 
@@ -142,7 +147,7 @@ public sealed class GroupService(
             ?? throw new InvalidOperationException($"ユーザー '{username}' はメンバーではありません。");
 
         await v5TransportKeys.RotateLockedAsync(groupName);
-        await v6TransportKeys.RotateIfInitializedAsync(groupName);
+        await v6TransportKeys.RotateLockedAsync(groupName);
         db.GroupMembers.Remove(member);
         await db.SaveChangesAsync();
     }
@@ -168,8 +173,9 @@ public sealed class GroupService(
                 foreach (string groupName in groups.Order(StringComparer.Ordinal))
                 {
                     guards.Push(await v5TransportKeys.EnterAsync(groupName));
+                    guards.Push(await v6TransportKeys.EnterAsync(groupName));
                     await v5TransportKeys.RotateLockedAsync(groupName);
-                    await v6TransportKeys.RotateIfInitializedAsync(groupName);
+                    await v6TransportKeys.RotateLockedAsync(groupName);
                 }
                 db.GroupMembers.RemoveRange(memberships);
                 await db.SaveChangesAsync();

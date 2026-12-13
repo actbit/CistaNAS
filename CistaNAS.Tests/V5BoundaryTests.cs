@@ -1,6 +1,7 @@
 using System.Security.Cryptography;
 using CistaNAS.Web.Models;
 using CistaNAS.Shared.Crypto.V5;
+using CistaNAS.Shared.Crypto.V6;
 using CistaNAS.Web.Crypto.V5;
 using CistaNAS.Web.Crypto.V6;
 using CistaNAS.Web.Services;
@@ -44,6 +45,7 @@ public sealed class V5BoundaryTests : IAsyncDisposable
         var header = await _volumes.GetVolumeHeaderAsync(info.Name);
 
         Assert.True(info.RequiresV5GroupTransport);
+        Assert.False(info.UsesChaCha20Chunks);
         Assert.Equal(VolumeHeader.V5GroupTransportProtocol, header.TransportProtocol);
         Assert.True(await _volumes.RequiresV5GroupTransportAsync(info.Name));
         Assert.False(await _volumes.HasAccessAsync(info.Name, "alice"));
@@ -75,6 +77,23 @@ public sealed class V5BoundaryTests : IAsyncDisposable
         Assert.True(header.RequiresV6GroupTransport);
         Assert.False(info.RequiresV5GroupTransport);
         Assert.True(info.RequiresV6GroupTransport);
+        Assert.True(info.UsesChaCha20Chunks);
+        await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            v6.GetTransportKeyAsync("v6-no-v5", "alice", new V6TransportKeyRequest([])));
+        var pair = V6HybridKemProvider.GenerateKeyPair();
+        try
+        {
+            var exchange = await v6.GetTransportKeyAsync("v6-no-v5", "alice",
+                new V6TransportKeyRequest(V6HybridKemProvider.SerializePublicKey(pair.PublicKey), true));
+            Assert.Equal("v6-no-v5", exchange.GroupName);
+        }
+        finally
+        {
+            CryptographicOperations.ZeroMemory(pair.PrivateKey.Sntrup761);
+            CryptographicOperations.ZeroMemory(pair.PrivateKey.FrodoKem1344Shake);
+        }
+        Assert.True(header.UsesChaCha20Chunks);
+        Assert.True((await v6.MountAsync("v6-no-v5", "alice")).UsesChaCha20Chunks);
         await Assert.ThrowsAsync<InvalidOperationException>(() =>
             v5.GetTransportKeyAsync("v6-no-v5", "alice"));
     }

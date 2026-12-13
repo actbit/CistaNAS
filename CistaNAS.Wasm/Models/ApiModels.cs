@@ -23,7 +23,8 @@ public sealed record VolumeInfo(
     bool IsHome = false,
     Dictionary<string, string>? UserWrapTypes = null,
     bool RequiresV5GroupTransport = false,
-    bool RequiresV6GroupTransport = false);
+    bool RequiresV6GroupTransport = false,
+    bool UsesChaCha20Chunks = false);
 
 /// <summary>ボリューム作成要求。</summary>
 public sealed record CreateVolumeRequest(string Name, string? Username = null, string? Password = null, bool Encrypted = true);

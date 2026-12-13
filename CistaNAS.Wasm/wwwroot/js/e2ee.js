@@ -202,6 +202,12 @@ async function deriveFileKey(masterKey, fileSalt) {
         { name: "AES-GCM", length: 256 }, true, ["encrypt", "decrypt"]);
 }
 
+// WebCrypto derives the file key. Only the per-file key crosses into WASM.
+export async function deriveChaChaFileKey(masterKeyHandle, fileSaltBase64) {
+    const key = await deriveFileKey(getKey(masterKeyHandle), uint8FromBase64(fileSaltBase64));
+    return new Uint8Array(await crypto.subtle.exportKey("raw", key));
+}
+
 export async function encryptChunk(plainBase64, masterKeyHandle, chunkIndex, fileSaltBase64, isFirstChunk, revision = 0) {
     const masterKey = getKey(masterKeyHandle);
     const plainBytes = uint8FromBase64(plainBase64);

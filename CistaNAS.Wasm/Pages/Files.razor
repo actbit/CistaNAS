@@ -656,9 +656,9 @@ else
                     string validationEncoded = Convert.ToBase64String(validationData);
                     byte[] validationPlain = fileKey is null
                         ? await E2ee.DecryptChunk(validationEncoded, masterKeyHandle!, validationIndex,
-                            validationSalt, validationRevision)
+                            validationSalt, validationRevision, GroupTransportRegistry.UsesChaCha20(volume))
                         : await E2ee.DecryptChunkV2(validationEncoded, fileKey, validationIndex, validationRevision,
-                            validationEpoch > 0 ? validationEpoch : entry.KeyEpoch, volumeId!, entry.FileId, validationSalt);
+                            validationEpoch > 0 ? validationEpoch : entry.KeyEpoch, volumeId!, entry.FileId, validationSalt, GroupTransportRegistry.UsesChaCha20(volume));
                     try
                     {
                         validationRemaining -= validationPlain.Length;
@@ -693,9 +693,9 @@ else
                         throw new InvalidDataException("プレビューの先頭チャンクが不正です。");
                     var encoded = Convert.ToBase64String(data);
                     byte[] bytes = fileKey is null
-                        ? await E2ee.DecryptChunk(encoded, masterKeyHandle!, index, salt, revision)
+                        ? await E2ee.DecryptChunk(encoded, masterKeyHandle!, index, salt, revision, GroupTransportRegistry.UsesChaCha20(volume))
                         : await E2ee.DecryptChunkV2(encoded, fileKey, index, revision,
-                            epoch > 0 ? epoch : entry.KeyEpoch, volumeId!, entry.FileId, salt);
+                            epoch > 0 ? epoch : entry.KeyEpoch, volumeId!, entry.FileId, salt, GroupTransportRegistry.UsesChaCha20(volume));
                     try
                     {
                         ct.ThrowIfCancellationRequested();

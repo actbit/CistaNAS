@@ -339,7 +339,8 @@ public sealed partial class VolumeService : IAsyncDisposable
             name.StartsWith(VolumeHeader.HomePrefix, StringComparison.Ordinal),
             wrapTypes,
             h.RequiresV5GroupTransport,
-            h.RequiresV6GroupTransport);
+            h.RequiresV6GroupTransport,
+            h.UsesChaCha20Chunks);
     }
 
     private string VolumeDir(string name) => Path.Combine(_volumeDataPath, name);

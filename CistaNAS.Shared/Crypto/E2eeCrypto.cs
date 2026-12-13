@@ -9,6 +9,9 @@ namespace CistaNAS.Shared.Crypto;
 /// </summary>
 public static class E2eeCrypto
 {
+    public static string ChunkAlgorithm(bool useChaCha20)
+        => useChaCha20 ? "chacha20-poly1305" : "aes-256-gcm";
+
     /// <summary>AES-GCM ノンスサイズ（バイト）。</summary>
     public const int GcmNonceSize = 12;
 

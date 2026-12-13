@@ -122,7 +122,7 @@ public sealed class V6TransportService
     {
         EnsureEnabled();
         using var guard = await _keys.EnterAsync(groupName, ct);
-        _ = await EnsureMemberVolumeAsync(groupName, username, ct);
+        _ = await EnsureMemberVolumeAsync(groupName, username, ct, request.UsesChaCha20Chunks);
         using V6GroupTransportKey key = await _keys.EnsureLockedAsync(groupName, ct);
         V6HybridKemPublicKey publicKey = V6HybridKemProvider.DeserializePublicKey(request.PublicKey);
         try
@@ -582,9 +582,9 @@ public sealed class V6TransportService
     }
 
     private async Task<string> EnsureMemberVolumeAsync(
-        string groupName, string username, CancellationToken ct)
+        string groupName, string username, CancellationToken ct, bool? expectedChaCha20 = null)
     {
-        string volumeName = await EnsureMemberVolumeKeyAsync(groupName, username, ct);
+        string volumeName = await EnsureMemberVolumeKeyAsync(groupName, username, ct, expectedChaCha20);
         if (!_volumes.IsMounted(volumeName))
             await _volumes.MountGroupE2eeForV6Async(volumeName, username);
         return volumeName;
@@ -610,7 +610,7 @@ public sealed class V6TransportService
     }
 
     private async Task<string> EnsureMemberVolumeKeyAsync(
-        string groupName, string username, CancellationToken ct)
+        string groupName, string username, CancellationToken ct, bool? expectedChaCha20 = null)
     {
         GroupService.ValidateGroupName(groupName);
         if (!await _groups.IsMemberAsync(groupName, username))
@@ -620,6 +620,9 @@ public sealed class V6TransportService
         var header = await _volumes.GetVolumeHeaderAsync(volumeName);
         if (!header.RequiresV6GroupTransport)
             throw new InvalidOperationException("このグループボリュームは v6 transport 専用ではありません。");
+        if (expectedChaCha20.HasValue && expectedChaCha20.Value != header.UsesChaCha20Chunks)
+            throw new InvalidOperationException("チャンク暗号方式が一致しません。対応クライアントで再マウントしてください。");
+
         WrappedKeyResponse? wrapped = await _volumes.GetWrappedKeyAsync(volumeName, username, ct);
         if (wrapped is null)
             throw new UnauthorizedAccessException("グループE2EE鍵がこのユーザーへ配布されていません。");

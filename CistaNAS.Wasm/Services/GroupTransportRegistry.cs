@@ -6,7 +6,7 @@ namespace CistaNAS.Wasm.Services;
 internal static class GroupTransportRegistry
 {
     private const string Prefix = "group__";
-    private static readonly ConcurrentDictionary<string, bool> Versions = new(StringComparer.Ordinal);
+    private static readonly ConcurrentDictionary<string, (bool V6, bool ChaCha)> Versions = new(StringComparer.Ordinal);
 
     public static bool IsGroupVolume(string volumeName)
         => volumeName.StartsWith(Prefix, StringComparison.Ordinal)
@@ -14,21 +14,22 @@ internal static class GroupTransportRegistry
 
     public static bool IsV6(string volumeName)
         => IsGroupVolume(volumeName)
-            && Versions.TryGetValue(volumeName, out bool isV6) && isV6;
+            && Versions.TryGetValue(volumeName, out var mode) && mode.V6;
+
+    public static bool UsesChaCha20(string volumeName)
+        => Versions.TryGetValue(volumeName, out var mode) && mode.ChaCha;
 
     public static bool IsV5(string volumeName)
         => IsGroupVolume(volumeName) && !IsV6(volumeName);
-
-    public static void Clear() => Versions.Clear();
 
     public static string GetGroupName(string volumeName)
         => IsGroupVolume(volumeName)
             ? volumeName[Prefix.Length..]
             : throw new ArgumentException("グループボリューム名が必要です。", nameof(volumeName));
 
-    public static void Register(string volumeName, bool isV6)
+    public static void Register(string volumeName, bool isV6, bool chaCha = false)
     {
-        if (IsGroupVolume(volumeName)) Versions[volumeName] = isV6;
+        if (IsGroupVolume(volumeName)) Versions[volumeName] = (isV6, isV6 && chaCha);
     }
 
     public static string GroupRoute(string volumeName, string groupOperation, string legacyOperation)
