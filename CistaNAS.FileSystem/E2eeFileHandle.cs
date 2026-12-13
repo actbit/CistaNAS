@@ -364,7 +364,8 @@ public sealed class E2eeFileHandle : IAsyncDisposable, IDisposable
                 ParentDirectoryId = _parentDirectoryId,
                 EncryptedLength = encryptedLength,
                 ChunkCount = chunkCount,
-                ContentGeneration = 1,
+                ContentGeneration = _fs.Api.IsGroupTransportVolume(_fs.VolumeNameValue)
+                    ? checked(revision + 1) : 1,
                 KeyEpoch = _keyEpoch,
                 WrappedFileKey = wrapped,
                 CreatedAt = DateTimeOffset.UtcNow,
@@ -423,6 +424,7 @@ public sealed class E2eeFileHandle : IAsyncDisposable, IDisposable
 
         long encryptedLength = E2eeCrypto.ComputeEncryptedLength(_length, _fs.ChunkSizeValue);
         long? expectedRevision = null;
+        long? committedGeneration = null;
         if (_fs.Api.IsGroupTransportVolume(_fs.VolumeNameValue))
         {
             // Our own staged writes advance the catalog. Revalidate the original identity before commit.
@@ -436,11 +438,13 @@ public sealed class E2eeFileHandle : IAsyncDisposable, IDisposable
                 || !checkedFile.ChunkHashes.SequenceEqual(remote.ChunkHashes))
                 throw new IOException("書き込み対象が変更されました。");
             expectedRevision = snapshot.Revision;
+            committedGeneration = checked(snapshot.Revision + 1);
         }
         await _fs.Api.FinalizeFileAsync(_fs.VolumeNameValue, fileId, encryptedLength, lease, chunkCount, expectedRevision);
         _entry.EncryptedLength = encryptedLength;
         _entry.ChunkCount = chunkCount;
-        _entry.ContentGeneration = checked(Math.Max(1, (remote?.ContentGeneration ?? 0) + 1));
+        _entry.ContentGeneration = committedGeneration
+            ?? checked(Math.Max(1, (remote?.ContentGeneration ?? 0) + 1));
         _entry.ModifiedAt = DateTimeOffset.UtcNow;
         _initialLength = _length;
         _initialChunkCount = _retainedChunkCount = chunkCount;
