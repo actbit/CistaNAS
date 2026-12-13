@@ -413,7 +413,7 @@ public sealed class E2eeApiClient
         {
             using var keyResponse = await _http.PostAsJsonAsync(
                 $"/api/v6/groups/{Uri.EscapeDataString(groupName)}/transport-key",
-                new { publicKey }, ct);
+                new { publicKey, usesChaCha20Chunks = GroupTransportRegistry.UsesChaCha20(volumeName) }, ct);
             keyResponse.EnsureSuccessStatusCode();
             var keyModel = await keyResponse.Content.ReadFromJsonAsync<V6TransportKeyResponse>(ct)
                 ?? throw new InvalidDataException("v6 グループ通信鍵応答が空です。");

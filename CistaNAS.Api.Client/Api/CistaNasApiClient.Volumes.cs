@@ -123,6 +123,7 @@ public static class CistaNasApiClientVolumes
                 IsHome = volume.TryGetProperty("isHome", out var home) && home.GetBoolean(),
                 RequiresV5GroupTransport = volume.TryGetProperty("requiresV5GroupTransport", out var v5)
                     && v5.GetBoolean(),
+                UsesChaCha20Chunks = volume.TryGetProperty("usesChaCha20Chunks", out var chaCha) && chaCha.GetBoolean(),
                 RequiresV6GroupTransport = volume.TryGetProperty("requiresV6GroupTransport", out var v6)
                     && v6.GetBoolean(),
             });
@@ -209,6 +210,7 @@ public static class CistaNasApiClientVolumes
             OwnerUser = json.TryGetProperty("ownerUser", out var owner) ? owner.GetString() ?? "" : "",
             RequiresV5GroupTransport = json.TryGetProperty("requiresV5GroupTransport", out var v5)
                 && v5.GetBoolean(),
+            UsesChaCha20Chunks = json.TryGetProperty("usesChaCha20Chunks", out var chaCha) && chaCha.GetBoolean(),
             RequiresV6GroupTransport = json.TryGetProperty("requiresV6GroupTransport", out var v6)
                 && v6.GetBoolean(),
         };
@@ -227,6 +229,7 @@ public class VolumeInfo
     public string OwnerUser { get; set; } = "";
     public bool RequiresV5GroupTransport { get; set; }
     public bool RequiresV6GroupTransport { get; set; }
+    public bool UsesChaCha20Chunks { get; set; }
 }
 
 /// <summary>ボリューム詳細情報（一覧表示用）。</summary>

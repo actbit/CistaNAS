@@ -252,12 +252,12 @@ public sealed class MountService
             if (v2 is null)
             {
                 if (masterKey is null) throw new InvalidOperationException("E2EE master key is unavailable.");
-                keyRing = new E2eeKeyRing(masterKey);
+                keyRing = new E2eeKeyRing(masterKey) { UseChaCha20 = api.UsesChaCha20(volumeName) };
             }
             else
             {
                 exported = v2.ExportGroupKeys().ToDictionary(pair => pair.Key, pair => pair.Value);
-                keyRing = new E2eeKeyRing(masterKey, v2.VolumeIdString, exported);
+                keyRing = new E2eeKeyRing(masterKey, v2.VolumeIdString, exported) { UseChaCha20 = api.UsesChaCha20(volumeName) };
             }
             return new CistaNasE2eeDokanFileSystem(new E2eeFileSystem(api, volumeName, chunkSize, keyRing));
         }

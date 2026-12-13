@@ -5,6 +5,8 @@ using Microsoft.AspNetCore.DataProtection;
 using Microsoft.Extensions.Options;
 using System.Security.Cryptography;
 using CistaNAS.Web.Crypto.V5;
+using CistaNAS.Web.Crypto.V6;
+using CistaNAS.Web.Identity;
 using CistaNAS.Web.Services;
 using Microsoft.Extensions.DependencyInjection;
 
@@ -48,6 +50,54 @@ public sealed class V5GroupKeyRotationTests : IAsyncDisposable
         finally
         {
             CryptographicOperations.ZeroMemory(firstKey);
+        }
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task V6KeyDistributionWaitsForMembershipRemovalToCommit(bool removeFromAll)
+    {
+        await using var scope = _services.CreateAsyncScope();
+        var groups = scope.ServiceProvider.GetRequiredService<GroupService>();
+        var keys = scope.ServiceProvider.GetRequiredService<V6GroupTransportKeyStore>();
+        var db = scope.ServiceProvider.GetRequiredService<AppDbContext>();
+        string[] names = removeFromAll ? ["team-b", "team-a"] : ["team-a"];
+        foreach (string name in names)
+        {
+            await groups.CreateGroupAsync(name, "alice");
+            await groups.AddMemberAsync(name, "alice", "bob");
+            using var initial = await keys.EnsureAsync(name);
+            Assert.Equal(1, initial.Epoch);
+        }
+
+        // Local storage attempts the lock synchronously before waiting on contention.
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        var readers = new List<Task<IDisposable>>();
+        bool enteredBeforeCommit = false;
+        db.SavingChanges += (_, _) =>
+        {
+            foreach (string name in names)
+            {
+                var reader = keys.EnterAsync(name, timeout.Token);
+                enteredBeforeCommit |= reader.IsCompletedSuccessfully;
+                readers.Add(reader);
+            }
+        };
+        if (removeFromAll)
+            await groups.RemoveUserFromAllGroupsAsync("bob");
+        else
+            await groups.RemoveMemberAsync(names[0], "alice", "bob");
+
+        foreach (var reader in readers)
+            (await reader).Dispose();
+        Assert.Equal(names.Length, readers.Count);
+        Assert.False(enteredBeforeCommit);
+        foreach (string name in names)
+        {
+            Assert.False(await groups.IsMemberAsync(name, "bob"));
+            using var current = await keys.LoadAsync(name);
+            Assert.Equal(2, current?.Epoch);
         }
     }
 

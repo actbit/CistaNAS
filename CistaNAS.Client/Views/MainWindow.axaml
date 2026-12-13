@@ -65,12 +65,7 @@
                                 <TextBox Text="{Binding CreateVolName}" PlaceholderText="ボリューム名" />
                                 <CheckBox Content="暗号化する" IsChecked="{Binding CreateVolEncrypted}" />
                                 <StackPanel IsVisible="{Binding CreateVolEncrypted}" Spacing="4">
-                                    <ComboBox SelectedIndex="0" SelectedItem="{Binding CreateVolEncMode}">
-                                        <ComboBoxItem Content="server" />
-                                        <ComboBoxItem Content="e2ee" />
-                                        <ComboBoxItem Content="group-e2ee" />
-                                        <ComboBoxItem Content="group-e2ee-v6" />
-                                    </ComboBox>
+                                    <ComboBox ItemsSource="{Binding EncryptionModes}" SelectedItem="{Binding CreateVolEncMode}" />
                                     <TextBox Text="{Binding CreateVolPassword}" PlaceholderText="パスワード" PasswordChar="*" />
                                 </StackPanel>
                                 <StackPanel Orientation="Horizontal" Spacing="8">

@@ -25,6 +25,9 @@ public sealed class ClientV6RoutingTests
         await common.MountAsync("group__team-v6");
         await CistaNasApiClientVolumes.MountVolumeAsync(common, "group__team-v6", "ignored");
         await browserVolumes.MountAsync("group__team-v6", "alice", null);
+        Assert.True(common.UsesChaCha20("group__team-v6"));
+        handler.FailV6List = true;
+        _ = await browserVolumes.ListAsync();
         await common.RevokeAccessAsync("group__team-v6", "bob");
         await browserVolumes.RevokeAccessAsync("group__team-v6", "bob");
         await common.ListFilesAsync("group__team-v6");
@@ -46,6 +49,7 @@ public sealed class ClientV6RoutingTests
 
     private sealed class RecordingHandler : HttpMessageHandler
     {
+        public bool FailV6List { get; set; }
         public List<string> Paths { get; } = [];
         public List<string> ContentGenerations { get; } = [];
 
@@ -65,7 +69,9 @@ public sealed class ClientV6RoutingTests
             if (request.Method == HttpMethod.Get && path == "/api/v5/group-volumes")
                 return Task.FromResult(new HttpResponseMessage(HttpStatusCode.NotFound));
             if (request.Method == HttpMethod.Get && path == "/api/v6/group-volumes")
-                return Task.FromResult(Json(new[] { GroupVolume() }));
+                return Task.FromResult(FailV6List
+                    ? new HttpResponseMessage(HttpStatusCode.ServiceUnavailable)
+                    : Json(new[] { GroupVolume() }));
             if (request.Method == HttpMethod.Post && path.EndsWith("/mount", StringComparison.Ordinal))
                 return Task.FromResult(Json(GroupVolume()));
             if (request.Method == HttpMethod.Post && path.EndsWith("/revoke", StringComparison.Ordinal))
@@ -86,6 +92,7 @@ public sealed class ClientV6RoutingTests
             ownerUser = "alice",
             isMounted = true,
             requiresV6GroupTransport = true,
+            usesChaCha20Chunks = true,
         };
 
         private static HttpResponseMessage Json(object value) =>

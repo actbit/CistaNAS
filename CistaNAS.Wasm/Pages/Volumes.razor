@@ -93,7 +93,7 @@ else
                     <div class="alert alert-info">
                         <strong>グループ E2EE ボリューム</strong>:
                         @(_createModel.EncryptionMode == "group-e2ee-v6"
-                            ? "V6（sntrup761 + FrodoKEM-1344-SHAKE）で通信鍵を交換します。"
+                            ? "ファイル本体は ChaCha20-Poly1305 で暗号化し、V6（sntrup761 + FrodoKEM-1344-SHAKE）で通信鍵を交換します。"
                             : "V5互換の通信鍵交換を使用します。")
                         マスターキーはパスワードでラップし、メンバー追加時に公開鍵でラップします。
                     </div>
