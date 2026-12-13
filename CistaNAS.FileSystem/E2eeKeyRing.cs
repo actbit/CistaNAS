@@ -49,6 +49,7 @@ public sealed class E2eeKeyRing : IDisposable
     {
     }
 
+    public bool UseChaCha20 { get; init; }
     public string? VolumeId { get; }
     public bool IsV2 => _groupKeys.Count > 0;
     public int CurrentEpoch => _groupKeys.Count == 0 ? 0 : _groupKeys.Keys.Max();
@@ -140,8 +141,8 @@ public sealed class E2eeKeyRing : IDisposable
         ThrowIfDisposed();
         return keyEpoch >= 1
             ? E2eeV2.EncryptChunk(plain, fileKey,
-                new E2eeChunkContext(VolumeId!, fileId, index, revision, keyEpoch), first, salt)
-            : E2eeCrypto.EncryptChunk(plain, fileKey, index, salt, first, revision);
+                new E2eeChunkContext(VolumeId!, fileId, index, revision, keyEpoch), first, salt, UseChaCha20)
+            : E2eeCrypto.EncryptChunk(plain, fileKey, index, salt, first, revision, E2eeCrypto.ChunkAlgorithm(UseChaCha20));
     }
 
     public byte[] DecryptChunk(byte[] encrypted, byte[] fileKey, string fileId, int index, int revision,
@@ -152,8 +153,8 @@ public sealed class E2eeKeyRing : IDisposable
         {
             return keyEpoch >= 1
                 ? E2eeV2.DecryptChunk(encrypted, fileKey,
-                    new E2eeChunkContext(VolumeId!, fileId, index, revision, keyEpoch), salt)
-                : E2eeCrypto.DecryptChunk(encrypted, fileKey, index, salt, revision);
+                    new E2eeChunkContext(VolumeId!, fileId, index, revision, keyEpoch), salt, UseChaCha20)
+                : E2eeCrypto.DecryptChunk(encrypted, fileKey, index, salt, revision, E2eeCrypto.ChunkAlgorithm(UseChaCha20));
         }
         catch (CryptographicException ex)
         {

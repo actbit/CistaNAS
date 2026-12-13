@@ -178,6 +178,7 @@ public sealed partial class VolumeService
                 && !string.Equals(transportProtocol, VolumeHeader.V7GroupTransportProtocol, StringComparison.Ordinal))
                 throw new ArgumentException("未知のグループ transport protocol です。", nameof(transportProtocol));
             header.TransportProtocol = transportProtocol;
+            header.UsesChaCha20Chunks = header.RequiresV7GroupTransport;
             header.CatalogInitialized = true;
 
             Directory.CreateDirectory(VolumeDir(volName));

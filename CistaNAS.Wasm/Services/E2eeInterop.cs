@@ -113,15 +113,35 @@ public sealed class E2eeInterop(IJSRuntime js) : IAsyncDisposable
 
     // ---- チャンク操作 ----
 
-    public async Task<string> EncryptChunk(byte[] plainBytes, string masterKeyHandle, int chunkIndex, string fileSaltBase64, bool isFirstChunk, int revision = 0)
+    public async Task<string> EncryptChunk(byte[] plainBytes, string masterKeyHandle, int chunkIndex, string fileSaltBase64, bool isFirstChunk, int revision = 0, bool useChaCha20 = false)
     {
+        if (useChaCha20)
+        {
+            byte[] salt = Convert.FromBase64String(fileSaltBase64);
+            byte[] key = await (await GetModule()).InvokeAsync<byte[]>("deriveChaChaFileKey", masterKeyHandle, fileSaltBase64);
+            try
+            {
+                return Convert.ToBase64String(E2eeCrypto.EncryptChunk(plainBytes, key, chunkIndex, salt, isFirstChunk, revision, "chacha20-poly1305"));
+            }
+            finally { CryptographicOperations.ZeroMemory(key); }
+        }
         var mod = await GetModule();
         string plainBase64 = Convert.ToBase64String(plainBytes);
         return await mod.InvokeAsync<string>("encryptChunk", plainBase64, masterKeyHandle, chunkIndex, fileSaltBase64, isFirstChunk, revision);
     }
 
-    public async Task<byte[]> DecryptChunk(string encBase64, string masterKeyHandle, int chunkIndex, string fileSaltBase64, int revision = 0)
+    public async Task<byte[]> DecryptChunk(string encBase64, string masterKeyHandle, int chunkIndex, string fileSaltBase64, int revision = 0, bool useChaCha20 = false)
     {
+        if (useChaCha20)
+        {
+            byte[] salt = Convert.FromBase64String(fileSaltBase64);
+            byte[] key = await (await GetModule()).InvokeAsync<byte[]>("deriveChaChaFileKey", masterKeyHandle, fileSaltBase64);
+            try
+            {
+                return E2eeCrypto.DecryptChunk(Convert.FromBase64String(encBase64), key, chunkIndex, salt, revision, "chacha20-poly1305");
+            }
+            finally { CryptographicOperations.ZeroMemory(key); }
+        }
         var mod = await GetModule();
         string plainBase64 = await mod.InvokeAsync<string>("decryptChunk", encBase64, masterKeyHandle, chunkIndex, fileSaltBase64, revision);
         return Convert.FromBase64String(plainBase64);
@@ -398,8 +418,19 @@ public sealed class E2eeInterop(IJSRuntime js) : IAsyncDisposable
     /// <summary>v2: per-file DEK でチャンクを暗号化（AAD に volumeId/fileId/chunkIndex/revision/keyEpoch を bind）。</summary>
     public async Task<string> EncryptChunkV2(
         byte[] plainBytes, string fileKeyBase64, int chunkIndex, int revision, int keyEpoch,
-        string volumeId, string fileId, string fileSaltBase64, bool isFirstChunk)
+        string volumeId, string fileId, string fileSaltBase64, bool isFirstChunk, bool useChaCha20 = false)
     {
+        if (useChaCha20)
+        {
+            byte[] salt = Convert.FromBase64String(fileSaltBase64);
+            byte[] key = Convert.FromBase64String(fileKeyBase64);
+            try
+            {
+                return Convert.ToBase64String(E2eeV2.EncryptChunk(plainBytes, key, new E2eeChunkContext(volumeId, fileId, chunkIndex, revision, keyEpoch),
+                    isFirstChunk, salt, useChaCha20: true));
+            }
+            finally { CryptographicOperations.ZeroMemory(key); }
+        }
         var mod = await GetModule();
         string plainBase64 = Convert.ToBase64String(plainBytes);
         return await mod.InvokeAsync<string>(
@@ -410,8 +441,19 @@ public sealed class E2eeInterop(IJSRuntime js) : IAsyncDisposable
     /// <summary>v2: per-file DEK でチャンクを復号。</summary>
     public async Task<byte[]> DecryptChunkV2(
         string encBase64, string fileKeyBase64, int chunkIndex, int revision, int keyEpoch,
-        string volumeId, string fileId, string fileSaltBase64)
+        string volumeId, string fileId, string fileSaltBase64, bool useChaCha20 = false)
     {
+        if (useChaCha20)
+        {
+            byte[] salt = Convert.FromBase64String(fileSaltBase64);
+            byte[] key = Convert.FromBase64String(fileKeyBase64);
+            try
+            {
+                return E2eeV2.DecryptChunk(Convert.FromBase64String(encBase64), key, new E2eeChunkContext(volumeId, fileId, chunkIndex, revision, keyEpoch),
+                    salt, useChaCha20: true);
+            }
+            finally { CryptographicOperations.ZeroMemory(key); }
+        }
         var mod = await GetModule();
         string plainBase64 = await mod.InvokeAsync<string>(
             "decryptChunkV2", encBase64, fileKeyBase64, chunkIndex, revision, keyEpoch,

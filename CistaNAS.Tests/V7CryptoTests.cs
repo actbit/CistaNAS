@@ -1,12 +1,44 @@
-using CistaNAS.Shared.Crypto;
 using System.Security.Cryptography;
 using CistaNAS.Shared.Crypto.V7;
+using CistaNAS.Shared.Crypto;
+using CistaNAS.FileSystem;
+using CistaNAS.Wasm.Services;
 
 namespace CistaNAS.Tests;
 
 [Collection("PQC crypto")]
 public sealed class V7CryptoTests
 {
+    [Theory]
+    [InlineData(0)]
+    [InlineData(1)]
+    public async Task V7ChaChaChunksInteroperateWithDesktopAndRejectWrongCipher(int index)
+    {
+        var key = E2eeV2.GenerateFileKey();
+        var salt = E2eeV2.GenerateFileSalt();
+        var plain = RandomNumberGenerator.GetBytes(257);
+        using var ring = new E2eeKeyRing("vol", new Dictionary<int, byte[]> { [1] = key })
+            { UseChaCha20 = true };
+        await using var wasm = new E2eeInterop(null!); // ChaCha v2 runs entirely in managed code.
+        string key64 = Convert.ToBase64String(key), salt64 = Convert.ToBase64String(salt);
+        byte[] encrypted = ring.EncryptChunk(plain, key, "id", index, 4, 1, salt, index == 0);
+        Assert.Equal(plain, await wasm.DecryptChunkV2(Convert.ToBase64String(encrypted),
+            key64, index, 4, 1, "vol", "id", salt64, useChaCha20: true));
+        var ctx = new E2eeChunkContext("vol", "id", index, 4, 1);
+        Assert.ThrowsAny<CryptographicException>(() => E2eeV2.DecryptChunk(encrypted, key, ctx, salt));
+        byte[] fromBrowser = Convert.FromBase64String(await wasm.EncryptChunkV2(
+            plain, key64, index, 4, 1, "vol", "id", salt64, index == 0, useChaCha20: true));
+        Assert.Equal(plain, ring.DecryptChunk(fromBrowser, key, "id", index, 4, 1, salt));
+        Assert.ThrowsAny<CryptographicException>(() =>
+            E2eeV2.DecryptChunk(fromBrowser, key, ctx with { Revision = 5 }, salt, true));
+        byte[] legacy = E2eeV2.EncryptChunk(plain, key, ctx, index == 0, salt);
+        Assert.Equal(plain, E2eeV2.DecryptChunk(legacy, key, ctx, salt));
+        Assert.ThrowsAny<CryptographicException>(() => E2eeV2.DecryptChunk(legacy, key, ctx, salt, true));
+
+        byte[] ownerChunk = ring.EncryptChunk(plain, key, "id", index, 4, 0, salt, index == 0);
+        Assert.Equal(plain, E2eeCrypto.DecryptChunk(ownerChunk, key, index, salt, 4, "chacha20-poly1305"));
+    }
+
     [Fact]
     public void GroupKeyBindsBothKemCiphertextsRecipientVolumeAndEpoch()
     {

@@ -60,9 +60,9 @@ public sealed class StreamingFileService(CistaNasApiClient api, E2eeSession sess
             try
             {
                 firstPlain = volumeId is null
-                    ? E2eeCrypto.DecryptChunk(first, key!, 0, salt, revision)
+                    ? E2eeCrypto.DecryptChunk(first, key!, 0, salt, revision, algorithm: E2eeCrypto.ChunkAlgorithm(api.UsesChaCha20(volume)))
                     : E2eeV2.DecryptChunk(first, key!, new E2eeChunkContext(volumeId, entry.FileId, 0,
-                        revision, epoch > 0 ? epoch : entry.KeyEpoch), salt);
+                        revision, epoch > 0 ? epoch : entry.KeyEpoch), salt, api.UsesChaCha20(volume));
                 ValidatePlainChunkLength(firstPlain, 0, length, chunkSize);
             }
             finally { CryptographicOperations.ZeroMemory(first); }
@@ -79,9 +79,9 @@ public sealed class StreamingFileService(CistaNasApiClient api, E2eeSession sess
                 try
                 {
                     byte[] plain = volumeId is null
-                        ? E2eeCrypto.DecryptChunk(bytes, key!, index, salt!, chunkRevision)
+                        ? E2eeCrypto.DecryptChunk(bytes, key!, index, salt!, chunkRevision, algorithm: E2eeCrypto.ChunkAlgorithm(api.UsesChaCha20(volume)))
                         : E2eeV2.DecryptChunk(bytes, key!, new E2eeChunkContext(volumeId, entry.FileId, index,
-                            chunkRevision, chunkEpoch > 0 ? chunkEpoch : entry.KeyEpoch), salt!);
+                            chunkRevision, chunkEpoch > 0 ? chunkEpoch : entry.KeyEpoch), salt!, api.UsesChaCha20(volume));
                     try
                     {
                         ValidatePlainChunkLength(plain, index, length, chunkSize);
@@ -168,9 +168,9 @@ public sealed class StreamingFileService(CistaNasApiClient api, E2eeSession sess
                         if (index == 0 && !bytes.AsSpan(0, Math.Min(bytes.Length, E2eeCrypto.SaltSize)).SequenceEqual(salt))
                             throw new InvalidDataException("表示中にファイルが置き換えられました。");
                         byte[] plain = volumeId is null
-                            ? E2eeCrypto.DecryptChunk(bytes, key, index, salt, revision)
+                            ? E2eeCrypto.DecryptChunk(bytes, key, index, salt, revision, algorithm: E2eeCrypto.ChunkAlgorithm(api.UsesChaCha20(volume)))
                             : E2eeV2.DecryptChunk(bytes, key, new E2eeChunkContext(volumeId, fileId, index,
-                                revision, epoch > 0 ? epoch : keyEpoch), salt);
+                                revision, epoch > 0 ? epoch : keyEpoch), salt, api.UsesChaCha20(volume));
                         ValidatePlainChunkLength(plain, index, Length, chunkSize);
                         _plain = plain;
                         _index = index;

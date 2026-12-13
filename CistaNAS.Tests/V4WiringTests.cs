@@ -245,58 +245,15 @@ public sealed class V4WiringTests
 public sealed class V4HttpWiringTests(AspireFixture fixture)
 {
     [Fact]
-    public async Task V4Client_RoundTripsThroughTheRealApiWiring()
+    public async Task V4Client_CannotInitializeRetiredCrypto()
     {
         using var http = CistaNAS.Testing.LocalTestHttpClient.Create(fixture.Http.BaseAddress!);
         var client = new CistaNasApiClient(http);
         client.SetToken(fixture.Token);
 
-        await client.InitializeV4CryptoAsync(
-            AspireFixture.Username, AspireFixture.Password,
-            memoryCostKiB: 8192, timeCost: 1, parallelism: 1);
-        using var login = await client.LoginV4Async(AspireFixture.Username, AspireFixture.Password);
-
-        string volumeId = Guid.NewGuid().ToString("N");
-        string fileId = Guid.NewGuid().ToString("N");
-        const string sessionId = "v4-http-wiring-session";
-        byte[] plaintext = "v4 real api wiring"u8.ToArray();
-
-        using var createdVolume = await client.CreateV4VolumeAsync(login, volumeId);
-        using var volume = await client.OpenV4VolumeAsync(login, volumeId);
-        Assert.Equal(V4Constants.CryptoFormatVersion, login.Parameters.CryptoFormatVersion);
-        Assert.Equal(volumeId, volume.VolumeId);
-
-        var unlock = await client.UnlockV4VolumeAsync(volume, sessionId);
-        Assert.Equal(sessionId, unlock.SessionId);
-        Assert.Equal(volumeId, unlock.VolumeId);
-
-        using var file = await client.CreateV4FileAsync(
-            volume, sessionId, fileId, "wired-real.bin", plaintext.Length);
-        await client.UploadV4ChunkAsync(file, sessionId, 0, 1, plaintext);
-
-        byte[] downloaded = await client.DownloadV4ChunkAsync(file, sessionId, 0);
-        try
-        {
-            Assert.Equal(plaintext, downloaded);
-        }
-        finally
-        {
-            CryptographicOperations.ZeroMemory(downloaded);
-        }
-
-        var files = await client.ListV4FilesAsync(volume, sessionId);
-        Assert.Contains(files, item => item.FileId == fileId && item.IsComplete);
-
-        await client.DeleteV4FileAsync(file, sessionId);
-        Assert.DoesNotContain(await client.ListV4FilesAsync(volume, sessionId),
-            item => item.FileId == fileId);
-
-        using var lockRequest = new HttpRequestMessage(
-            HttpMethod.Post, $"/api/v1/v4/volumes/{volumeId}/lock")
-        {
-            Content = JsonContent.Create(new { sessionId }),
-        };
-        using var lockResponse = await http.SendAsync(lockRequest);
-        Assert.Equal(HttpStatusCode.NoContent, lockResponse.StatusCode);
+        var failure = await Assert.ThrowsAsync<HttpRequestException>(() =>
+            client.InitializeV4CryptoAsync(AspireFixture.Username, AspireFixture.Password,
+                memoryCostKiB: 8192, timeCost: 1, parallelism: 1));
+        Assert.Equal(HttpStatusCode.Gone, failure.StatusCode);
     }
 }

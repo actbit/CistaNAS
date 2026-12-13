@@ -240,9 +240,11 @@ public static class CistaNasApiClientE2eeExtensions
             OwnerUser = json.TryGetProperty("ownerUser", out var owner) ? owner.GetString() ?? "" : "",
             RequiresV5GroupTransport = json.TryGetProperty("requiresV5GroupTransport", out var v5)
                 && v5.GetBoolean(),
+            UsesChaCha20Chunks = json.TryGetProperty("usesChaCha20Chunks", out var chaCha) && chaCha.GetBoolean(),
             RequiresV7GroupTransport = json.TryGetProperty("requiresV7GroupTransport", out var v7)
                 && v7.GetBoolean(),
         };
+        client.RegisterGroupTransport(result);
         return result;
     }
 

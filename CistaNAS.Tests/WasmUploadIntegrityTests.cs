@@ -287,6 +287,7 @@ public sealed class WasmUploadIntegrityTests
                 "import" => this,
                 "decryptFilename" => "existing.bin",
                 "encryptFilename" or "importKeyHandleFromB64" => "key",
+                "deriveChaChaFileKey" => new byte[32],
                 "generateFileSalt" => Convert.ToBase64String(new byte[16]),
                 "generateFileKeyV2" => Convert.ToBase64String(new byte[32]),
                 "unwrapFileKey" => Convert.ToBase64String(new byte[32]),

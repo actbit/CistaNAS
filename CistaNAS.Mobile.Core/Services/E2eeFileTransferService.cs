@@ -78,7 +78,7 @@ public sealed class E2eeFileTransferService(CistaNasApiClient api, E2eeSession e
                 fileKey = E2eeCrypto.DeriveFileKey(masterKey, fileSalt);
 
             // revision はチャンクの AAD 検証に必要（Dokan 差分保存で revision >= 1 に上がる）。
-                byte[] plain0 = E2eeCrypto.DecryptChunk(data0, fileKey, 0, fileSalt, revision0);
+                byte[] plain0 = E2eeCrypto.DecryptChunk(data0, fileKey, 0, fileSalt, revision0, algorithm: E2eeCrypto.ChunkAlgorithm(api.UsesChaCha20(volumeName)));
                 ValidatePlainChunkLength(plain0, 0, totalLength, chunkSize);
                 remaining = await WritePlainAsync(output, plain0, remaining, ct);
                 progress?.Report(100.0 / entry.ChunkCount);
@@ -92,7 +92,7 @@ public sealed class E2eeFileTransferService(CistaNasApiClient api, E2eeSession e
                     volumeName, entry.FileId, i, ct, contentGeneration: entry.ContentGeneration);
                 try
                 {
-                    byte[] plain = E2eeCrypto.DecryptChunk(enc, fileKey, i, fileSalt, revision);
+                    byte[] plain = E2eeCrypto.DecryptChunk(enc, fileKey, i, fileSalt, revision, algorithm: E2eeCrypto.ChunkAlgorithm(api.UsesChaCha20(volumeName)));
                     ValidatePlainChunkLength(plain, i, totalLength, chunkSize);
                     remaining = await WritePlainAsync(output, plain, remaining, ct);
                     progress?.Report((double)(i + 1) / entry.ChunkCount * 100);
@@ -143,7 +143,7 @@ public sealed class E2eeFileTransferService(CistaNasApiClient api, E2eeSession e
 
                 var ctx0 = new E2eeChunkContext(volumeId, entry.FileId, 0, revision0,
                     epoch0 > 0 ? epoch0 : entry.KeyEpoch);
-                byte[] plain0 = E2eeV2.DecryptChunk(data0, fileKey, ctx0, fileSalt);
+                byte[] plain0 = E2eeV2.DecryptChunk(data0, fileKey, ctx0, fileSalt, api.UsesChaCha20(volumeName));
                 ValidatePlainChunkLength(plain0, 0, totalLength, chunkSize);
                 remaining = await WritePlainAsync(output, plain0, remaining, ct);
                 progress?.Report(100.0 / entry.ChunkCount);
@@ -159,7 +159,7 @@ public sealed class E2eeFileTransferService(CistaNasApiClient api, E2eeSession e
                 {
                     var ctx = new E2eeChunkContext(volumeId, entry.FileId, i, revision,
                         chunkEpoch > 0 ? chunkEpoch : entry.KeyEpoch);
-                    byte[] plain = E2eeV2.DecryptChunk(enc, fileKey, ctx, fileSalt);
+                    byte[] plain = E2eeV2.DecryptChunk(enc, fileKey, ctx, fileSalt, api.UsesChaCha20(volumeName));
                     ValidatePlainChunkLength(plain, i, totalLength, chunkSize);
                     remaining = await WritePlainAsync(output, plain, remaining, ct);
                     progress?.Report((double)(i + 1) / entry.ChunkCount * 100);
@@ -238,7 +238,7 @@ public sealed class E2eeFileTransferService(CistaNasApiClient api, E2eeSession e
                     // isFirstChunk: true で chunk 0 の先頭に fileSalt が平文埋め込みされる
                     byte[] block = read == buffer.Length ? buffer : buffer[..read];
                     byte[] enc;
-                    try { enc = E2eeCrypto.EncryptChunk(block, fileKey, i, fileSalt, isFirstChunk: i == 0); }
+                    try { enc = E2eeCrypto.EncryptChunk(block, fileKey, i, fileSalt, isFirstChunk: i == 0, algorithm: E2eeCrypto.ChunkAlgorithm(api.UsesChaCha20(volumeName))); }
                     finally
                     {
                         CryptographicOperations.ZeroMemory(block);
@@ -312,7 +312,7 @@ public sealed class E2eeFileTransferService(CistaNasApiClient api, E2eeSession e
                     var chunkCtx = new E2eeChunkContext(volumeId, fileId, i, Revision: 0, keyEpoch);
                     byte[] block = read == buffer.Length ? buffer : buffer[..read];
                     byte[] enc;
-                    try { enc = E2eeV2.EncryptChunk(block, fileKey, chunkCtx, isFirstChunk: i == 0, fileSalt); }
+                    try { enc = E2eeV2.EncryptChunk(block, fileKey, chunkCtx, isFirstChunk: i == 0, fileSalt, api.UsesChaCha20(volumeName)); }
                     finally
                     {
                         CryptographicOperations.ZeroMemory(block);

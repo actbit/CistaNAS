@@ -48,7 +48,7 @@ public sealed class E2eeFileTransferService(E2eeApiClient api, E2eeInterop e2ee)
                 try
                 {
                     await content.ReadExactlyAsync(buffer, ct);
-                    string encB64 = await e2ee.EncryptChunk(buffer, masterKeyHandle, i, fileSaltB64, isFirstChunk: i == 0);
+                    string encB64 = await e2ee.EncryptChunk(buffer, masterKeyHandle, i, fileSaltB64, isFirstChunk: i == 0, useChaCha20: GroupTransportRegistry.UsesChaCha20(volumeName));
                     byte[] encBytes = Convert.FromBase64String(encB64);
                     try
                     {
@@ -94,14 +94,14 @@ public sealed class E2eeFileTransferService(E2eeApiClient api, E2eeInterop e2ee)
         long? contentGeneration = null)
         => DownloadChunksAsync(volumeName, fileId, chunkCount,
             (data, index, revision, epoch, salt) => e2ee.DecryptChunk(
-                Convert.ToBase64String(data), masterKeyHandle, index, salt, revision),
+                Convert.ToBase64String(data), masterKeyHandle, index, salt, revision, useChaCha20: GroupTransportRegistry.UsesChaCha20(volumeName)),
             null, progress, ct, contentGeneration);
 
     public Task<byte[]> DownloadAsync(string volumeName, E2eeFileEntry entry, string masterKeyHandle,
         IProgress<double>? progress = null, CancellationToken ct = default)
         => DownloadChunksAsync(volumeName, entry.FileId, entry.ChunkCount,
             (data, index, revision, epoch, salt) => e2ee.DecryptChunk(
-                Convert.ToBase64String(data), masterKeyHandle, index, salt, revision),
+                Convert.ToBase64String(data), masterKeyHandle, index, salt, revision, useChaCha20: GroupTransportRegistry.UsesChaCha20(volumeName)),
             GetPlainLength(entry), progress, ct, entry.ContentGeneration);
 
     // ---- crypto format v2（共有 GroupKey epoch / per-file DEK）----
@@ -164,7 +164,7 @@ public sealed class E2eeFileTransferService(E2eeApiClient api, E2eeInterop e2ee)
                     await content.ReadExactlyAsync(buffer, ct);
                     string encB64 = await e2ee.EncryptChunkV2(buffer, fileKeyB64, i,
                         revision: 0, keyContext.KeyEpoch, keyContext.VolumeId, entry.FileId,
-                        fileSaltB64, isFirstChunk: i == 0);
+                        fileSaltB64, isFirstChunk: i == 0, useChaCha20: GroupTransportRegistry.UsesChaCha20(volumeName));
                     byte[] encBytes = Convert.FromBase64String(encB64);
                     try
                     {
@@ -216,7 +216,7 @@ public sealed class E2eeFileTransferService(E2eeApiClient api, E2eeInterop e2ee)
         return await DownloadChunksAsync(volumeName, entry.FileId, entry.ChunkCount,
             (data, index, revision, epoch, salt) => e2ee.DecryptChunkV2(
                 Convert.ToBase64String(data), fileKeyB64, index, revision,
-                epoch > 0 ? epoch : entry.KeyEpoch, volumeId, entry.FileId, salt),
+                epoch > 0 ? epoch : entry.KeyEpoch, volumeId, entry.FileId, salt, useChaCha20: GroupTransportRegistry.UsesChaCha20(volumeName)),
             expectedLength, progress, ct, entry.ContentGeneration);
     }
 

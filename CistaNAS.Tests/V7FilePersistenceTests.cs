@@ -223,11 +223,11 @@ public sealed class V7FilePersistenceTests
         var mobile = new E2eeFileTransferService(api, state);
         await mobile.UploadAsync(vol.Name, "integrity.bin", new MemoryStream(original), original.Length);
 
-        using var reader = new E2eeFileSystem(api, vol.Name, 4096, new E2eeKeyRing(masterKey.ToArray()));
+        using var reader = new E2eeFileSystem(api, vol.Name, 4096, new E2eeKeyRing(masterKey.ToArray()) { UseChaCha20 = vol.UsesChaCha20Chunks });
         await using var readHandle = await reader.OpenFileAsync("integrity.bin", E2eeFileAccess.Read);
         var before = Assert.Single(await api.ListFilesAsync(vol.Name));
 
-        using (var writer = new E2eeFileSystem(api, vol.Name, 4096, new E2eeKeyRing(masterKey.ToArray())))
+        using (var writer = new E2eeFileSystem(api, vol.Name, 4096, new E2eeKeyRing(masterKey.ToArray()) { UseChaCha20 = vol.UsesChaCha20Chunks }))
         {
             await using var writeHandle = await writer.OpenFileAsync("integrity.bin", E2eeFileAccess.ReadWrite);
             await writeHandle.WriteAsync(replacement, 0);
@@ -269,7 +269,7 @@ public sealed class V7FilePersistenceTests
         var mobile = new E2eeFileTransferService(api, state);
         await mobile.UploadAsync(vol.Name, "same-handle.bin", new MemoryStream(new byte[4096]), 4096);
 
-        using var fs = new E2eeFileSystem(api, vol.Name, 4096, new E2eeKeyRing(masterKey.ToArray()));
+        using var fs = new E2eeFileSystem(api, vol.Name, 4096, new E2eeKeyRing(masterKey.ToArray()) { UseChaCha20 = vol.UsesChaCha20Chunks });
         await using var handle = await fs.OpenFileAsync("same-handle.bin", E2eeFileAccess.ReadWrite);
         await handle.WriteAsync(new byte[] { 7 }, 0);
         E2eeFileHandle? concurrent = null;
@@ -362,7 +362,7 @@ public sealed class V7FilePersistenceTests
         var legacy = await sp.GetRequiredService<E2eeFileService>().CreateDirectoryAsync(vol.Name, request with { ExpectedRevision = null }, user);
         await srv.CreateDirectoryAsync(name, user, new E2eeCreateDirectoryRequest(
             E2eeCrypto.EncryptFilename("child", mk), ParentDirectoryId: legacy.DirectoryId, ExpectedRevision: (await srv.ListEntriesAsync(name, user)).Revision));
-        using var fs = new E2eeFileSystem(api, vol.Name, 4096, new E2eeKeyRing(mk.ToArray()));
+        using var fs = new E2eeFileSystem(api, vol.Name, 4096, new E2eeKeyRing(mk.ToArray()) { UseChaCha20 = vol.UsesChaCha20Chunks });
         var entries = await fs.ListDirectoryAsync("");
         Assert.Equal(2, entries.Count);
         var parent = Assert.Single(entries, e => e.Id == legacy.DirectoryId);
@@ -390,8 +390,8 @@ public sealed class V7FilePersistenceTests
         state.StoreKey(vol.Name, mk.ToArray(), 4096);
         var mobile = new E2eeFileTransferService(api, state);
         await mobile.UploadAsync(vol.Name, "test.bin", new MemoryStream(plain), plain.Length);
-        using var fs = new E2eeFileSystem(api, vol.Name, 4096, new E2eeKeyRing(mk.ToArray()));
-        using var other = new E2eeFileSystem(api, vol.Name, 4096, new E2eeKeyRing(mk.ToArray()));
+        using var fs = new E2eeFileSystem(api, vol.Name, 4096, new E2eeKeyRing(mk.ToArray()) { UseChaCha20 = vol.UsesChaCha20Chunks });
+        using var other = new E2eeFileSystem(api, vol.Name, 4096, new E2eeKeyRing(mk.ToArray()) { UseChaCha20 = vol.UsesChaCha20Chunks });
         using var dokan = new CistaNAS.Client.CistaNasE2eeDokanFileSystem(fs);
         var info = new E2eeDiffAppendTests.StubFileInfo();
         Assert.Equal(DokanNet.DokanResult.Success, dokan.CreateFile("test.bin", DokanNet.FileAccess.ReadData,
@@ -425,8 +425,8 @@ public sealed class V7FilePersistenceTests
         state.StoreKey(vol.Name, mk.ToArray(), 4096);
         var mobile = new E2eeFileTransferService(api, state);
         var saved = await mobile.UploadAsync(vol.Name, "test.bin", new MemoryStream(plain), plain.Length);
-        using var fs = new E2eeFileSystem(api, vol.Name, 4096, new E2eeKeyRing(mk.ToArray()));
-        using var other = new E2eeFileSystem(api, vol.Name, 4096, new E2eeKeyRing(mk.ToArray()));
+        using var fs = new E2eeFileSystem(api, vol.Name, 4096, new E2eeKeyRing(mk.ToArray()) { UseChaCha20 = vol.UsesChaCha20Chunks });
+        using var other = new E2eeFileSystem(api, vol.Name, 4096, new E2eeKeyRing(mk.ToArray()) { UseChaCha20 = vol.UsesChaCha20Chunks });
         await fs.GetEntryAsync("test.bin");
         await other.MoveAsync("test.bin", "keep.bin");
         await Assert.ThrowsAsync<FileNotFoundException>(() => fs.DeleteAsync("test.bin"));
@@ -471,7 +471,7 @@ public sealed class V7FilePersistenceTests
         var duplicate = await mobile.UploadAsync(vol.Name, "old.bin", new MemoryStream(plain), plain.Length);
         await srv.MoveEntryAsync(name, user, new E2eeMoveEntryRequest("file", duplicate.FileId,
             E2eeCrypto.EncryptFilename("new.bin", mk), ExpectedRevision: (await srv.ListEntriesAsync(name, user)).Revision));
-        using var recovered = new E2eeFileSystem(api, vol.Name, 4096, new E2eeKeyRing(mk.ToArray()));
+        using var recovered = new E2eeFileSystem(api, vol.Name, 4096, new E2eeKeyRing(mk.ToArray()) { UseChaCha20 = vol.UsesChaCha20Chunks });
         var entries = await recovered.ListDirectoryAsync("");
         Assert.Equal(2, entries.Count);
         Assert.Contains(entries, e => e.Name == "new.bin");
@@ -497,7 +497,7 @@ public sealed class V7FilePersistenceTests
         using var adapter = new ServiceAdapter(srv);
         using var http = new HttpClient(adapter) { BaseAddress = new Uri("https://local.invalid/") };
         var api = new CistaNasApiClient(http);
-        using var fs = new E2eeFileSystem(api, vol.Name, 4096, new E2eeKeyRing(mk));
+        using var fs = new E2eeFileSystem(api, vol.Name, 4096, new E2eeKeyRing(mk) { UseChaCha20 = vol.UsesChaCha20Chunks });
         using var dokan = new CistaNAS.Client.CistaNasE2eeDokanFileSystem(fs);
         var info = new E2eeDiffAppendTests.StubFileInfo { DeletePending = true };
         var access = DokanNet.FileAccess.WriteData | DokanNet.FileAccess.GenericWrite;
@@ -536,7 +536,7 @@ public sealed class V7FilePersistenceTests
         state.StoreKey(vol.Name, mk.ToArray(), 4096);
         var mobile = new E2eeFileTransferService(api, state);
         await mobile.UploadAsync(vol.Name, "source.bin", new MemoryStream(plain), plain.Length);
-        using var fs = new E2eeFileSystem(api, vol.Name, 4096, new E2eeKeyRing(mk));
+        using var fs = new E2eeFileSystem(api, vol.Name, 4096, new E2eeKeyRing(mk) { UseChaCha20 = vol.UsesChaCha20Chunks });
         using var dokan = new CistaNAS.Client.CistaNasE2eeDokanFileSystem(fs);
         var info = new E2eeDiffAppendTests.StubFileInfo();
         var access = DokanNet.FileAccess.WriteData | DokanNet.FileAccess.GenericWrite;
@@ -573,7 +573,7 @@ public sealed class V7FilePersistenceTests
         state.StoreKey(vol.Name, mk.ToArray(), 4096);
         await new E2eeFileTransferService(api, state).UploadAsync(
             vol.Name, "shared.bin", new MemoryStream([1]), 1);
-        using var fs = new E2eeFileSystem(api, vol.Name, 4096, new E2eeKeyRing(mk));
+        using var fs = new E2eeFileSystem(api, vol.Name, 4096, new E2eeKeyRing(mk) { UseChaCha20 = vol.UsesChaCha20Chunks });
         using var dokan = new CistaNAS.Client.CistaNasE2eeDokanFileSystem(fs);
         var first = new E2eeDiffAppendTests.StubFileInfo();
         var second = new E2eeDiffAppendTests.StubFileInfo();
@@ -622,7 +622,7 @@ public sealed class V7FilePersistenceTests
         using var adapter = new ServiceAdapter(srv);
         using var http = new HttpClient(adapter) { BaseAddress = new Uri("https://local.invalid/") };
         var api = new CistaNasApiClient(http);
-        using var fs = new E2eeFileSystem(api, vol.Name, 4096, new E2eeKeyRing(mk));
+        using var fs = new E2eeFileSystem(api, vol.Name, 4096, new E2eeKeyRing(mk) { UseChaCha20 = vol.UsesChaCha20Chunks });
         using var dokan = new CistaNAS.Client.CistaNasE2eeDokanFileSystem(fs);
         var info = new E2eeDiffAppendTests.StubFileInfo();
 
@@ -659,7 +659,7 @@ public sealed class V7FilePersistenceTests
         state.StoreKey(vol.Name, mk.ToArray(), 4096);
         var mobile = new E2eeFileTransferService(api, state);
         await mobile.UploadAsync(vol.Name, "delete.bin", new MemoryStream(plain), plain.Length);
-        using var fs = new E2eeFileSystem(api, vol.Name, 4096, new E2eeKeyRing(mk.ToArray()));
+        using var fs = new E2eeFileSystem(api, vol.Name, 4096, new E2eeKeyRing(mk.ToArray()) { UseChaCha20 = vol.UsesChaCha20Chunks });
         using var dokan = new CistaNAS.Client.CistaNasE2eeDokanFileSystem(fs);
         var info = new E2eeDiffAppendTests.StubFileInfo { DeletePending = true };
 
@@ -692,8 +692,8 @@ public sealed class V7FilePersistenceTests
         state.StoreKey(vol.Name, mk.ToArray(), 4096);
         var mobile = new E2eeFileTransferService(api, state);
         var saved = await mobile.UploadAsync(vol.Name, "test.bin", new MemoryStream(plain), plain.Length);
-        using var fs = new E2eeFileSystem(api, vol.Name, 4096, new E2eeKeyRing(mk.ToArray()));
-        using var other = new E2eeFileSystem(api, vol.Name, 4096, new E2eeKeyRing(mk.ToArray()));
+        using var fs = new E2eeFileSystem(api, vol.Name, 4096, new E2eeKeyRing(mk.ToArray()) { UseChaCha20 = vol.UsesChaCha20Chunks });
+        using var other = new E2eeFileSystem(api, vol.Name, 4096, new E2eeKeyRing(mk.ToArray()) { UseChaCha20 = vol.UsesChaCha20Chunks });
         Assert.Equal(plain.Length, (await fs.GetEntryAsync("test.bin"))!.Length);
         await using (var append = await other.OpenFileAsync("test.bin", E2eeFileAccess.ReadWrite))
             await append.WriteAsync(new byte[] { 98, 99, 100 }, plain.Length);
@@ -755,11 +755,11 @@ public sealed class V7FilePersistenceTests
         var browserChunk = await web.DownloadChunkAsync(vol.Name, saved.FileId, 0);
         var salt = browserChunk.Data[..E2eeCrypto.SaltSize];
         var key = E2eeCrypto.DeriveFileKey(mk, salt);
-        bool before = E2eeCrypto.DecryptChunk(browserChunk.Data, key, 0, salt, browserChunk.Revision).SequenceEqual(plain[..4096]);
+        bool before = E2eeCrypto.DecryptChunk(browserChunk.Data, key, 0, salt, browserChunk.Revision, E2eeCrypto.ChunkAlgorithm(vol.UsesChaCha20Chunks)).SequenceEqual(plain[..4096]);
         Assert.True(before);
         if (size >= 0)
         {
-            using (var fs = new E2eeFileSystem(api, vol.Name, 4096, new E2eeKeyRing(mk.ToArray())))
+            using (var fs = new E2eeFileSystem(api, vol.Name, 4096, new E2eeKeyRing(mk.ToArray()) { UseChaCha20 = vol.UsesChaCha20Chunks }))
             {
                 await using var h = await fs.OpenFileAsync("test.bin", E2eeFileAccess.ReadWrite);
                 await h.SetLengthAsync(size);
@@ -771,7 +771,7 @@ public sealed class V7FilePersistenceTests
             Assert.Equal(size == 0 ? new byte[9000] : plain[..size], await ReadBack());
             return;
         }
-        using (var fs = new E2eeFileSystem(api, vol.Name, 4096, new E2eeKeyRing(mk.ToArray())))
+        using (var fs = new E2eeFileSystem(api, vol.Name, 4096, new E2eeKeyRing(mk.ToArray()) { UseChaCha20 = vol.UsesChaCha20Chunks }))
         {
             var h1 = await fs.OpenFileAsync("test.bin", E2eeFileAccess.ReadWrite);
             await h1.WriteAsync(new byte[] { 66 }, 4096);
@@ -792,7 +792,7 @@ public sealed class V7FilePersistenceTests
         }
         var before2 = await ReadBack();
         Assert.Equal(plain, before2);
-        using (var fs = new E2eeFileSystem(api, vol.Name, 4096, new E2eeKeyRing(mk.ToArray())))
+        using (var fs = new E2eeFileSystem(api, vol.Name, 4096, new E2eeKeyRing(mk.ToArray()) { UseChaCha20 = vol.UsesChaCha20Chunks }))
         {
             await using var h2 = await fs.OpenFileAsync("test.bin", E2eeFileAccess.ReadWrite);
             await h2.WriteAsync(new byte[] { 68 }, 0);

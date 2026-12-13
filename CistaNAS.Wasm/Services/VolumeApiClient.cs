@@ -15,11 +15,15 @@ public sealed class VolumeApiClient
     {
         var list = await _http.GetFromJsonAsync<List<VolumeInfo>>("/api/v1/volumes", ct);
         var result = list ?? [];
+        foreach (var volume in result)
+            GroupTransportRegistry.Register(volume.Name, volume.RequiresV7GroupTransport, volume.UsesChaCha20Chunks);
         try
         {
             var groupVolumes = await _http.GetFromJsonAsync<List<VolumeInfo>>("/api/v7/group-volumes", ct);
             if (groupVolumes is not null)
             {
+                foreach (var volume in groupVolumes)
+                    GroupTransportRegistry.Register(volume.Name, isV7: true, volume.UsesChaCha20Chunks);
                 result = result.Concat(groupVolumes)
                     .GroupBy(v => v.Name, StringComparer.Ordinal)
                     .Select(g => g.First())
@@ -38,6 +42,7 @@ public sealed class VolumeApiClient
             new CreateVolumeRequest(name, username, password, encrypted), ct);
         response.EnsureSuccessStatusCode();
         var result = (await response.Content.ReadFromJsonAsync<VolumeInfo>(ct))!;
+        GroupTransportRegistry.Register(result.Name, result.RequiresV7GroupTransport, result.UsesChaCha20Chunks);
         return result;
     }
 
@@ -60,6 +65,7 @@ public sealed class VolumeApiClient
             new MountRequest(name, username, password), ct);
         response.EnsureSuccessStatusCode();
         var result = (await response.Content.ReadFromJsonAsync<VolumeInfo>(ct))!;
+        GroupTransportRegistry.Register(result.Name, result.RequiresV7GroupTransport, result.UsesChaCha20Chunks);
         return result;
     }
 
@@ -71,6 +77,7 @@ public sealed class VolumeApiClient
             new { }, ct);
         response.EnsureSuccessStatusCode();
         var result = (await response.Content.ReadFromJsonAsync<VolumeInfo>(ct))!;
+        GroupTransportRegistry.Register(result.Name, result.RequiresV7GroupTransport, result.UsesChaCha20Chunks);
         return result;
     }
 
@@ -164,6 +171,7 @@ public sealed class VolumeApiClient
             new CreateGroupE2eeVolumeRequest(groupName, ownerWrappedKey, chunkSize));
         response.EnsureSuccessStatusCode();
         var result = (await response.Content.ReadFromJsonAsync<VolumeInfo>())!;
+        GroupTransportRegistry.Register(result.Name, isV7: true, result.UsesChaCha20Chunks);
         return result;
     }
 

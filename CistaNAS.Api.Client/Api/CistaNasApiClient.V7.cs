@@ -23,7 +23,7 @@ public static class CistaNasApiClientV7
         {
             using var response = await client._http.PostAsJsonAsync(
                 $"/api/v7/groups/{Uri.EscapeDataString(groupName)}/transport-key",
-                new { publicKey }, JsonOpts, ct);
+                new { publicKey, usesChaCha20Chunks = client.UsesChaCha20($"group__{groupName}") }, JsonOpts, ct);
             response.EnsureSuccessStatusCode();
             V7TransportKeyResponse responseModel =
                 await response.Content.ReadFromJsonAsync<V7TransportKeyResponse>(JsonOpts, ct)
@@ -98,9 +98,11 @@ public static class CistaNasApiClientV7
             OwnerUser = json.TryGetProperty("ownerUser", out var owner) ? owner.GetString() ?? "" : "",
             RequiresV5GroupTransport = json.TryGetProperty("requiresV5GroupTransport", out var v5)
                 && v5.GetBoolean(),
+            UsesChaCha20Chunks = json.TryGetProperty("usesChaCha20Chunks", out var chaCha) && chaCha.GetBoolean(),
             RequiresV7GroupTransport = json.TryGetProperty("requiresV7GroupTransport", out var v7)
                 && v7.GetBoolean(),
         };
+        client.RegisterGroupTransport(result.Name, true, result.UsesChaCha20Chunks);
         return result;
     }
 
@@ -121,6 +123,7 @@ public static class CistaNasApiClientV7
         using var response = await client._http.PostAsync(
             $"/api/v7/groups/{Uri.EscapeDataString(groupName)}/mount", null, ct);
         response.EnsureSuccessStatusCode();
+        await client.RegisterV7MountAsync($"group__{groupName}", response, ct);
     }
 
     public static async Task<(string FileId, string WriteLeaseToken)> CreateV7FileAsync(

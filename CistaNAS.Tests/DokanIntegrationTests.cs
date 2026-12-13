@@ -40,7 +40,7 @@ public class DokanIntegrationTests
         using var http = new HttpClient(adapter) { BaseAddress = new Uri("https://local.invalid/") };
         var api = new CistaNasApiClient(http);
         using var core = new CistaNAS.FileSystem.E2eeFileSystem(api, vol.Name, 4096,
-            new CistaNAS.FileSystem.E2eeKeyRing(mk));
+            new CistaNAS.FileSystem.E2eeKeyRing(mk) { UseChaCha20 = vol.UsesChaCha20Chunks });
         using var fs = new CistaNasE2eeDokanFileSystem(core);
         string mountPoint = $"{FindFreeDrive()}:\\";
         var (dokan, instance, loop) = Mount(fs, mountPoint);

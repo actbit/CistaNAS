@@ -22,6 +22,7 @@ public sealed class CistaNasFileSystem : IDokanOperations, IDisposable
     private readonly SecureBuffer? _masterKey;  // v1 互換 + v2 オーナーの残置 v1 ファイル読み取り用（VirtualLock + ゼロクリア保護）
     private readonly E2eeV2VolumeState? _v2;    // 共有 v2: VolumeId + epoch ごとの GroupKey（Dispose でゼロクリア）
     private readonly string _volumeName;
+    private bool UseChaCha20 => _api.UsesChaCha20(_volumeName);
     private readonly int _chunkSize;
     private readonly bool _isE2ee;  // E2EE モードフラグ
 
@@ -1319,8 +1320,8 @@ public sealed class CistaNasFileSystem : IDokanOperations, IDisposable
                         var chunk = keyEpoch >= 1
                             ? E2eeV2.DecryptChunk(encData, derivedKey,
                                 new E2eeChunkContext(_v2!.VolumeIdString, fileId, 0, rev0,
-                                    chunkEpoch0 > 0 ? chunkEpoch0 : keyEpoch), fileSalt)
-                            : E2eeCrypto.DecryptChunk(encData, derivedKey, 0, fileSalt, rev0);
+                                    chunkEpoch0 > 0 ? chunkEpoch0 : keyEpoch), fileSalt, useChaCha20: UseChaCha20)
+                            : E2eeCrypto.DecryptChunk(encData, derivedKey, 0, fileSalt, rev0, algorithm: E2eeCrypto.ChunkAlgorithm(UseChaCha20));
                         try { PutChunkToPool(fileId, 0, chunk, ComputeHashHex(encData)); }
                         finally { CryptographicOperations.ZeroMemory(chunk); }
 
@@ -1383,7 +1384,7 @@ public sealed class CistaNasFileSystem : IDokanOperations, IDisposable
                                         RemoveFileChunksFromPool(fileId);
 
                                         // チャンク0を復号してキャッシュ
-                                        var chunk0 = E2eeCrypto.DecryptChunk(chunk0Data, newKey, 0, newSalt, chunk0Rev);
+                                        var chunk0 = E2eeCrypto.DecryptChunk(chunk0Data, newKey, 0, newSalt, chunk0Rev, algorithm: E2eeCrypto.ChunkAlgorithm(UseChaCha20));
                                         try { PutChunkToPool(fileId, 0, chunk0, ComputeHashHex(chunk0Data)); }
                                         finally { CryptographicOperations.ZeroMemory(chunk0); }
                                     }
@@ -1439,8 +1440,8 @@ public sealed class CistaNasFileSystem : IDokanOperations, IDisposable
                                     chunk = readFileKeyEpoch >= 1
                                         ? E2eeV2.DecryptChunk(encData, fileKeyToUse!,
                                             new E2eeChunkContext(readFileVolumeId!, fileId, i, rev,
-                                                chunkEpoch > 0 ? chunkEpoch : readFileKeyEpoch), fileSalt!)
-                                        : E2eeCrypto.DecryptChunk(encData, fileKeyToUse!, i, fileSalt!, rev);
+                                                chunkEpoch > 0 ? chunkEpoch : readFileKeyEpoch), fileSalt!, useChaCha20: UseChaCha20)
+                                        : E2eeCrypto.DecryptChunk(encData, fileKeyToUse!, i, fileSalt!, rev, algorithm: E2eeCrypto.ChunkAlgorithm(UseChaCha20));
                                     clearChunk = true;
                                     PutChunkToPool(fileId, i, chunk, ComputeHashHex(encData));
                                 }
@@ -1453,8 +1454,8 @@ public sealed class CistaNasFileSystem : IDokanOperations, IDisposable
                                 chunk = readFileKeyEpoch >= 1
                                     ? E2eeV2.DecryptChunk(encData, fileKeyToUse!,
                                         new E2eeChunkContext(readFileVolumeId!, fileId, i, rev,
-                                            chunkEpoch > 0 ? chunkEpoch : readFileKeyEpoch), fileSalt!)
-                                    : E2eeCrypto.DecryptChunk(encData, fileKeyToUse!, i, fileSalt!, rev);
+                                            chunkEpoch > 0 ? chunkEpoch : readFileKeyEpoch), fileSalt!, useChaCha20: UseChaCha20)
+                                    : E2eeCrypto.DecryptChunk(encData, fileKeyToUse!, i, fileSalt!, rev, algorithm: E2eeCrypto.ChunkAlgorithm(UseChaCha20));
                                 clearChunk = true;
                                 PutChunkToPool(fileId, i, chunk, ComputeHashHex(encData));
                             }
@@ -2175,8 +2176,8 @@ public sealed class CistaNasFileSystem : IDokanOperations, IDisposable
                     byte[] encChunk = isV2
                         ? E2eeV2.EncryptChunk(chunk, fileKey,
                             new E2eeChunkContext(_v2!.VolumeIdString, fileId!, i, Revision: 0, keyEpoch),
-                            isFirstChunk: i == 0, fileSalt)
-                        : E2eeCrypto.EncryptChunk(chunk, fileKey, i, fileSalt, isFirstChunk: i == 0);
+                            isFirstChunk: i == 0, fileSalt, useChaCha20: UseChaCha20)
+                        : E2eeCrypto.EncryptChunk(chunk, fileKey, i, fileSalt, isFirstChunk: i == 0, algorithm: E2eeCrypto.ChunkAlgorithm(UseChaCha20));
                     try
                     {
                         _api.UploadChunkAsync(_volumeName, fileId!, i, encChunk, writeLease, keyEpoch: keyEpoch).GetAwaiter().GetResult();
@@ -2324,9 +2325,9 @@ public sealed class CistaNasFileSystem : IDokanOperations, IDisposable
                 byte[] encChunk = keyEpoch >= 1
                     ? E2eeV2.EncryptChunk(toEncrypt, fileKey,
                         new E2eeChunkContext(volumeId!, fileId, ci, nextRevision, keyEpoch),
-                        isFirstChunk: ci == 0, fileSalt)
+                        isFirstChunk: ci == 0, fileSalt, useChaCha20: UseChaCha20)
                     : E2eeCrypto.EncryptChunk(toEncrypt, fileKey, ci, fileSalt,
-                        isFirstChunk: ci == 0, revision: nextRevision);
+                        isFirstChunk: ci == 0, revision: nextRevision, algorithm: E2eeCrypto.ChunkAlgorithm(UseChaCha20));
                 try
                 {
                     _api.UploadChunkAsync(_volumeName, fileId, ci, encChunk, writeLease, replace: true, keyEpoch: keyEpoch, revision: nextRevision).GetAwaiter().GetResult();
@@ -2393,8 +2394,8 @@ public sealed class CistaNasFileSystem : IDokanOperations, IDisposable
         {
             byte[] chunk = keyEpoch >= 1
                 ? E2eeV2.DecryptChunk(data, fileKey,
-                    new E2eeChunkContext(volumeId!, fileId, chunkIndex, revision, chunkEpoch > 0 ? chunkEpoch : keyEpoch), fileSalt)
-                : E2eeCrypto.DecryptChunk(data, fileKey, chunkIndex, fileSalt, revision);
+                    new E2eeChunkContext(volumeId!, fileId, chunkIndex, revision, chunkEpoch > 0 ? chunkEpoch : keyEpoch), fileSalt, useChaCha20: UseChaCha20)
+                : E2eeCrypto.DecryptChunk(data, fileKey, chunkIndex, fileSalt, revision, algorithm: E2eeCrypto.ChunkAlgorithm(UseChaCha20));
             try
             {
                 PutChunkToPool(fileId, chunkIndex, chunk, ComputeHashHex(data));

@@ -36,6 +36,7 @@ public partial class MainViewModel : ObservableObject
     [ObservableProperty] private string _createVolName = "";
     [ObservableProperty] private string _createVolPassword = "";
     [ObservableProperty] private bool _createVolEncrypted = true;
+    public IReadOnlyList<string> EncryptionModes { get; } = ["server", "e2ee", "group-e2ee-v7"];
     [ObservableProperty] private string _createVolEncMode = "server";
 
     // マウント

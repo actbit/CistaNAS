@@ -1,6 +1,7 @@
 using System.Security.Cryptography;
 using CistaNAS.Web.Models;
 using CistaNAS.Shared.Crypto.V5;
+using CistaNAS.Shared.Crypto.V7;
 using CistaNAS.Web.Crypto.V5;
 using CistaNAS.Web.Crypto.V7;
 using CistaNAS.Web.Services;
@@ -44,6 +45,7 @@ public sealed class V5BoundaryTests : IAsyncDisposable
         var header = await _volumes.GetVolumeHeaderAsync(info.Name);
 
         Assert.True(info.RequiresV5GroupTransport);
+        Assert.False(info.UsesChaCha20Chunks);
         Assert.Equal(VolumeHeader.V5GroupTransportProtocol, header.TransportProtocol);
         Assert.True(await _volumes.RequiresV5GroupTransportAsync(info.Name));
         Assert.False(await _volumes.HasAccessAsync(info.Name, "alice"));
@@ -79,6 +81,23 @@ public sealed class V5BoundaryTests : IAsyncDisposable
             info.Name, "alice", "bob", new VolumeHeader.UserWrappedKey { WrapType = "ml-kem-768" }));
         await Assert.ThrowsAsync<VolumeException>(() => v7.RotateGroupKeyAsync("v7-no-v5", "alice",
             new E2eeRotateGroupKeyRequest(1, new() { ["alice"] = new() { WrapType = "ecdh" } })));
+        Assert.True(info.UsesChaCha20Chunks);
+        await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            v7.GetTransportKeyAsync("v7-no-v5", "alice", new V7TransportKeyRequest([])));
+        var pair = V7HybridKemProvider.GenerateKeyPair();
+        try
+        {
+            var exchange = await v7.GetTransportKeyAsync("v7-no-v5", "alice",
+                new V7TransportKeyRequest(V7HybridKemProvider.SerializePublicKey(pair.PublicKey), true));
+            Assert.Equal("v7-no-v5", exchange.GroupName);
+        }
+        finally
+        {
+            CryptographicOperations.ZeroMemory(pair.PrivateKey.Sntrup761);
+            CryptographicOperations.ZeroMemory(pair.PrivateKey.FrodoKem1344Shake);
+        }
+        Assert.True(header.UsesChaCha20Chunks);
+        Assert.True((await v7.MountAsync("v7-no-v5", "alice")).UsesChaCha20Chunks);
         await Assert.ThrowsAsync<InvalidOperationException>(() =>
             v5.GetTransportKeyAsync("v7-no-v5", "alice"));
     }

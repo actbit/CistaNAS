@@ -272,14 +272,20 @@ public static class E2eeV2
     /// revision / keyEpoch を bind。ワイヤ形式は v1 同型（先頭チャンクに fileSalt を付加）。
     /// </summary>
     public static byte[] EncryptChunk(
-        byte[] plaintext, byte[] fileKey, in E2eeChunkContext ctx, bool isFirstChunk, byte[] fileSalt)
+        byte[] plaintext, byte[] fileKey, in E2eeChunkContext ctx, bool isFirstChunk, byte[] fileSalt, bool useChaCha20 = false)
     {
         byte[] nonce = RandomNumberGenerator.GetBytes(NonceSize);
         byte[] aad = BuildChunkAad(ctx);
-        byte[] ct = new byte[plaintext.Length];
-        byte[] tag = new byte[TagSize];
-        using (var gcm = new AesGcm(fileKey, TagSize))
+        byte[] ct, tag;
+        if (useChaCha20)
+            (_, ct, tag) = ChaCha20Poly1305.Encrypt(plaintext, fileKey, nonce, aad);
+        else
+        {
+            ct = new byte[plaintext.Length];
+            tag = new byte[TagSize];
+            using var gcm = new AesGcm(fileKey, TagSize);
             gcm.Encrypt(nonce, plaintext, ct, tag, aad);
+        }
 
         int totalLen = (isFirstChunk ? SaltSize : 0) + nonce.Length + ct.Length + tag.Length;
         byte[] result = new byte[totalLen];
@@ -299,7 +305,7 @@ public static class E2eeV2
 
     /// <summary>v2 チャンクを復号する（fileSalt はカタログ/チャンク 0 から取得したもの）。</summary>
     public static byte[] DecryptChunk(
-        byte[] encData, byte[] fileKey, in E2eeChunkContext ctx, byte[] fileSalt)
+        byte[] encData, byte[] fileKey, in E2eeChunkContext ctx, byte[] fileSalt, bool useChaCha20 = false)
     {
         int offset = ctx.ChunkIndex == 0 && encData.Length >= SaltSize + NonceSize + TagSize ? SaltSize : 0;
         if (encData.Length < offset + NonceSize + TagSize)
@@ -314,9 +320,11 @@ public static class E2eeV2
         Buffer.BlockCopy(encData, offset + ctLen, tag, 0, TagSize);
 
         byte[] aad = BuildChunkAad(ctx);
-        byte[] plain = new byte[ctLen];
+        byte[] plain = useChaCha20 ? [] : new byte[ctLen];
         try
         {
+            if (useChaCha20)
+                return ChaCha20Poly1305.Decrypt(ct, tag, nonce, fileKey, aad);
             using var gcm = new AesGcm(fileKey, TagSize);
             gcm.Decrypt(nonce, ct, tag, plain, aad);
             return plain;

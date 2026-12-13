@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Net.Http.Headers;
 using System.Net.Http.Json;
 using System.Text.Json;
@@ -13,6 +14,7 @@ public sealed class CistaNasApiClient
 {
     public static bool IsGroupVolume(string volumeName) => CistaNasApiClientGroupRoutes.IsGroupVolume(volumeName);
     internal readonly HttpClient _http;
+    private readonly ConcurrentDictionary<string, bool> _groupTransportVersions = new(StringComparer.Ordinal);
     private static readonly JsonSerializerOptions JsonOpts = new() { PropertyNamingPolicy = JsonNamingPolicy.CamelCase };
 
     public CistaNasApiClient(HttpClient http)
@@ -20,11 +22,27 @@ public sealed class CistaNasApiClient
         _http = http;
     }
 
+    /// <summary>一覧・作成・マウント応答からグループ通信方式を記憶する。</summary>
+    internal void RegisterGroupTransport(string volumeName, bool isV7, bool chaCha = false)
+    {
+        if (CistaNasApiClientGroupRoutes.IsGroupVolume(volumeName))
+            _groupTransportVersions[volumeName] = isV7 && chaCha;
+    }
+
+    internal void RegisterGroupTransport(VolumeInfo volume)
+        => RegisterGroupTransport(volume.Name, volume.RequiresV7GroupTransport, volume.UsesChaCha20Chunks);
+
+    internal void RegisterGroupTransport(VolumeListItem volume)
+        => RegisterGroupTransport(volume.Name, volume.RequiresV7GroupTransport, volume.UsesChaCha20Chunks);
+
     public bool IsGroupTransportVolume(string volumeName)
         => CistaNasApiClientGroupRoutes.IsGroupVolume(volumeName);
 
     public bool IsV7GroupVolume(string volumeName)
         => IsGroupTransportVolume(volumeName);
+
+    public bool UsesChaCha20(string volumeName)
+        => IsGroupVolume(volumeName) && (!_groupTransportVersions.TryGetValue(volumeName, out bool chaCha) || chaCha);
 
     public void SetToken(string token)
     {
@@ -96,6 +114,15 @@ public sealed class CistaNasApiClient
             : $"/api/v1/e2ee/{Uri.EscapeDataString(volumeName)}/mount";
         using var res = await _http.PostAsJsonAsync(path, new { }, ct);
         res.EnsureSuccessStatusCode();
+        if (IsV7GroupVolume(volumeName))
+            await RegisterV7MountAsync(volumeName, res, ct);
+    }
+
+    internal async Task RegisterV7MountAsync(string volumeName, HttpResponseMessage response, CancellationToken ct)
+    {
+        var info = await response.Content.ReadFromJsonAsync<JsonElement>(ct);
+        RegisterGroupTransport(volumeName, true,
+            info.TryGetProperty("usesChaCha20Chunks", out var flag) && flag.GetBoolean());
     }
 
     public async Task<WrappedKeyInfo> GetWrappedKeyAsync(string volumeName, string username, CancellationToken ct = default)
@@ -464,6 +491,7 @@ public sealed class CistaNasApiClient
             foreach (var volume in json.EnumerateArray())
             {
                 var item = ParseVolumeListItem(volume);
+                RegisterGroupTransport(item);
                 if (!result.Any(existing => string.Equals(existing.Name, item.Name, StringComparison.Ordinal)))
                     result.Add(item);
             }
@@ -486,6 +514,7 @@ public sealed class CistaNasApiClient
             OwnerUser = volume.TryGetProperty("ownerUser", out var owner) ? owner.GetString() ?? "" : "",
             RequiresV5GroupTransport = volume.TryGetProperty("requiresV5GroupTransport", out var v5)
                 && v5.GetBoolean(),
+            UsesChaCha20Chunks = volume.TryGetProperty("usesChaCha20Chunks", out var chaCha) && chaCha.GetBoolean(),
             RequiresV7GroupTransport = volume.TryGetProperty("requiresV7GroupTransport", out var v7)
                 && v7.GetBoolean(),
         };
@@ -632,6 +661,7 @@ public class VolumeListItem
     public string OwnerUser { get; set; } = "";
     public bool RequiresV5GroupTransport { get; set; }
     public bool RequiresV7GroupTransport { get; set; }
+    public bool UsesChaCha20Chunks { get; set; }
 }
 
 public class VolumeStats

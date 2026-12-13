@@ -42,6 +42,9 @@ public sealed class VolumeHeader
     /// <summary>暗号化アルゴリズム。新規サーバー暗号化は認証付き chacha20。</summary>
     public string CipherAlgorithm { get; set; } = "chacha20";
 
+    // Missing on existing volumes, including AES-GCM V7 volumes.
+    public bool UsesChaCha20Chunks { get; set; }
+
     /// <summary>鍵長（ビット）</summary>
     public int KeySize { get; set; } = 256;
 
