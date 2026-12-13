@@ -42,4 +42,3 @@ public static class V6AssociatedData
         return result;
     }
 }
-

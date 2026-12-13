@@ -21,6 +21,7 @@ public sealed class E2eeFileSystem : IDisposable, IAsyncDisposable
     private readonly ConcurrentDictionary<Guid, E2eeFileHandle> _handles = new();
     private readonly object _catalogLock = new();
     private FileSystemCatalog? _catalog;
+    private long _catalogInvalidationVersion;
     private int _disposed;
 
     public E2eeFileSystem(CistaNasApiClient api, string volumeName, int chunkSize,
@@ -156,7 +157,7 @@ public sealed class E2eeFileSystem : IDisposable, IAsyncDisposable
         var catalog = await GetCatalogAsync(force: true, ct);
         if (!catalog.Entries.TryGetValue(normalized, out var entry))
             throw new FileNotFoundException("エントリが見つかりません。", normalized);
-        if (CistaNasApiClient.IsV5GroupVolume(_volumeName) && confirmedRevision.HasValue && confirmedRevision != catalog.Revision)
+        if (_api.IsGroupTransportVolume(_volumeName) && confirmedRevision.HasValue && confirmedRevision != catalog.Revision)
             throw new IOException("削除確認後にカタログが変更されました。");
         if (expectedId is not null && entry.Id != expectedId)
             throw new IOException("削除対象が変更されました。");
@@ -198,7 +199,8 @@ public sealed class E2eeFileSystem : IDisposable, IAsyncDisposable
     }
 
     public async Task MoveAsync(string sourcePath, string destinationPath, bool replace = false,
-        CancellationToken ct = default, string? expectedSourceId = null)
+        CancellationToken ct = default, string? expectedSourceId = null,
+        string? existingWriteLeaseToken = null)
     {
         ThrowIfDisposed();
         string source = NormalizePath(sourcePath, _options);
@@ -228,8 +230,13 @@ public sealed class E2eeFileSystem : IDisposable, IAsyncDisposable
         if (parentPath.Length > 0 && parentId is null) throw new DirectoryNotFoundException("移動先フォルダが見つかりません。");
 
         string lease = "";
+        bool ownsLease = false;
         if (!entry.IsDirectory && replaceId is null)
-            lease = await _api.AcquireWriteLeaseAsync(_volumeName, entry.Id);
+        {
+            lease = existingWriteLeaseToken
+                ?? await _api.AcquireWriteLeaseAsync(_volumeName, entry.Id);
+            ownsLease = existingWriteLeaseToken is null;
+        }
         try
         {
             await _api.MoveEntryAsync(_volumeName,
@@ -239,7 +246,7 @@ public sealed class E2eeFileSystem : IDisposable, IAsyncDisposable
         finally
         {
             InvalidateCatalog();
-            if (lease.Length > 0)
+            if (ownsLease && lease.Length > 0)
             {
                 try { await _api.ReleaseWriteLeaseAsync(_volumeName, entry.Id, lease); }
                 catch { }
@@ -258,10 +265,12 @@ public sealed class E2eeFileSystem : IDisposable, IAsyncDisposable
 
     internal async Task<FileSystemCatalog> GetCatalogAsync(bool force, CancellationToken ct)
     {
+        long requestInvalidationVersion;
         lock (_catalogLock)
         {
             if (!force && _catalog is not null && DateTimeOffset.UtcNow - _catalog.LoadedAt < _options.CatalogCacheDuration)
                 return _catalog;
+            requestInvalidationVersion = _catalogInvalidationVersion;
         }
 
         E2eeListEntriesResponse response = await _api.ListEntriesAsync(_volumeName, ct);
@@ -335,7 +344,16 @@ public sealed class E2eeFileSystem : IDisposable, IAsyncDisposable
         }
 
         var snapshot = new FileSystemCatalog(entries, filesById, response.Revision, DateTimeOffset.UtcNow);
-        lock (_catalogLock) _catalog = snapshot;
+        lock (_catalogLock)
+        {
+            // A slower request must not replace a newer response. An invalidation
+            // that happened while this request was in flight also prevents stale
+            // data from being repopulated into the cache.
+            if (_catalog is not null && _catalog.Revision > snapshot.Revision)
+                return _catalog;
+            if (_catalogInvalidationVersion == requestInvalidationVersion)
+                _catalog = snapshot;
+        }
         return snapshot;
     }
 
@@ -343,23 +361,42 @@ public sealed class E2eeFileSystem : IDisposable, IAsyncDisposable
         byte[] fileKey, byte[] fileSalt, CancellationToken ct)
     {
         string fileId = handle.FileId ?? throw new IOException("ファイルIDが未確定です。");
+        var (hash, _) = await _api.GetChunkHashAsync(_volumeName, fileId, index,
+            contentGeneration: handle.ContentGeneration);
         var cached = _chunkCache.TryGet(fileId, index);
-        var (hash, _) = await _api.GetChunkHashAsync(_volumeName, fileId, index);
         if (cached is not null && hash is not null && string.Equals(cached.Value.Hash, hash, StringComparison.OrdinalIgnoreCase))
             return cached.Value.Data;
+        if (cached is not null) CryptographicOperations.ZeroMemory(cached.Value.Data);
 
-        var (encrypted, revision, epoch) = await _api.DownloadChunkAsync(_volumeName, fileId, index, ct);
-        if (hash is null || !string.Equals(Convert.ToHexString(SHA256.HashData(encrypted)), hash, StringComparison.OrdinalIgnoreCase))
-            throw new E2eeIntegrityException("暗号文チャンクのハッシュ検証に失敗しました。");
-        int decryptEpoch = epoch > 0 ? epoch : handle.KeyEpoch;
-        byte[] plain = _keys.DecryptChunk(encrypted, fileKey, fileId, index, revision, decryptEpoch, fileSalt);
-        _chunkCache.Put(fileId, index, plain, hash);
-        return plain;
+        var (encrypted, revision, epoch) = await _api.DownloadChunkAsync(_volumeName, fileId, index, ct,
+            contentGeneration: handle.ContentGeneration);
+        try
+        {
+            if (hash is null || !string.Equals(Convert.ToHexString(SHA256.HashData(encrypted)), hash, StringComparison.OrdinalIgnoreCase))
+                throw new E2eeIntegrityException("暗号文チャンクのハッシュ検証に失敗しました。");
+            int decryptEpoch = epoch > 0 ? epoch : handle.KeyEpoch;
+            byte[] plain = _keys.DecryptChunk(encrypted, fileKey, fileId, index, revision, decryptEpoch, fileSalt);
+            try
+            {
+                _chunkCache.Put(fileId, index, plain, hash);
+                return plain;
+            }
+            catch
+            {
+                CryptographicOperations.ZeroMemory(plain);
+                throw;
+            }
+        }
+        finally { CryptographicOperations.ZeroMemory(encrypted); }
     }
 
     internal void InvalidateCatalog()
     {
-        lock (_catalogLock) _catalog = null;
+        lock (_catalogLock)
+        {
+            _catalog = null;
+            _catalogInvalidationVersion++;
+        }
     }
 
     internal async Task<E2eeFileEntry?> FindRemoteFileAsync(string fileId, CancellationToken ct)
@@ -368,8 +405,10 @@ public sealed class E2eeFileSystem : IDisposable, IAsyncDisposable
         return catalog.FilesById.TryGetValue(fileId, out var entry) ? entry : null;
     }
 
-    internal async Task<(string? Hash, int Revision)> GetChunkHashAsync(string fileId, int index, CancellationToken ct)
-        => await _api.GetChunkHashAsync(_volumeName, fileId, index);
+    internal async Task<(string? Hash, int Revision)> GetChunkHashAsync(string fileId, int index,
+        CancellationToken ct, long? contentGeneration = null)
+        => await _api.GetChunkHashAsync(_volumeName, fileId, index,
+            contentGeneration: contentGeneration);
 
     internal E2eeKeyRing Keys => _keys;
     internal CistaNasApiClient Api => _api;

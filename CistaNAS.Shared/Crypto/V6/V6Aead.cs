@@ -13,13 +13,16 @@ public static class V6Aead
         ReadOnlySpan<byte> input, ReadOnlySpan<byte> aad, Span<byte> output)
     {
         var cipher = new CcmBlockCipher(new CamelliaEngine());
-        var parameters = new AeadParameters(
-            new KeyParameter(key), V6Constants.TagSize * 8,
-            nonce.ToArray(), aad.ToArray());
-        cipher.Init(encrypt, parameters);
+        byte[] keyCopy = key.ToArray();
+        byte[] nonceCopy = nonce.ToArray();
+        byte[] aadCopy = aad.ToArray();
 
         try
         {
+            var parameters = new AeadParameters(
+                new KeyParameter(keyCopy), V6Constants.TagSize * 8,
+                nonceCopy, aadCopy);
+            cipher.Init(encrypt, parameters);
             if (cipher.ProcessPacket(input, output) != output.Length)
                 throw new CryptographicException("Unexpected CCM output size.");
         }
@@ -30,6 +33,11 @@ public static class V6Aead
                 throw new CryptographicException("v6 Camellia-CCM のタグ検証に失敗しました。", ex);
             throw;
         }
+        finally
+        {
+            CryptographicOperations.ZeroMemory(keyCopy);
+            CryptographicOperations.ZeroMemory(nonceCopy);
+            CryptographicOperations.ZeroMemory(aadCopy);
+        }
     }
 }
-

@@ -126,6 +126,10 @@ public sealed class E2eeFileService
                 EncryptedLength = request.EncryptedLength,
                 ChunkCount = request.ChunkCount,
                 UploadPending = request.StagedUpload,
+                // Use the catalog revision that this entry will receive as a
+                // unique generation token. This also prevents an old handle
+                // from accepting a file recreated with the same FileId.
+                ContentGeneration = request.StagedUpload ? 0 : checked(catalog.Revision + 1),
                 KeyEpoch = request.KeyEpoch,
                 CreatedKeyEpoch = request.KeyEpoch,
                 WrappedFileKey = request.KeyEpoch >= 1 ? request.WrappedFileKey : null,
@@ -391,7 +395,9 @@ public sealed class E2eeFileService
     }
 
     /// <summary>チャンクをダウンロード。revision と（v2 の場合）暗号化時の keyEpoch を返す。</summary>
-    public async Task<(Stream Stream, long Length, int Revision, int KeyEpoch)> DownloadChunkAsync(string volumeName, string fileId, int chunkIndex, CancellationToken ct = default)
+    public async Task<(Stream Stream, long Length, int Revision, int KeyEpoch)> DownloadChunkAsync(
+        string volumeName, string fileId, int chunkIndex, CancellationToken ct = default,
+        long? expectedContentGeneration = null)
     {
         GetE2eeHeader(volumeName);
 
@@ -407,6 +413,8 @@ public sealed class E2eeFileService
 
             if (entry.UploadPending)
                 throw new FileServiceException("アップロードはまだ確定していません。");
+            if (expectedContentGeneration is long expected && entry.ContentGeneration != expected)
+                throw new E2eeReadIntegrityException("ファイルの確定内容が変更されました。読み取りをやり直してください。");
 
             if (chunkIndex < 0 || chunkIndex >= entry.ChunkCount)
                 throw new FileServiceException($"チャンクインデックス {chunkIndex} は範囲外です。");
@@ -430,7 +438,9 @@ public sealed class E2eeFileService
     }
 
     /// <summary>チャンクの事前計算ハッシュと revision を返す（カタログ参照のみ、データ読み取りなし）。</summary>
-    public async Task<(string? Hash, int Revision)> GetChunkHashAsync(string volumeName, string fileId, int chunkIndex, CancellationToken ct = default, string? leaseToken = null, bool committedOnly = false)
+    public async Task<(string? Hash, int Revision)> GetChunkHashAsync(
+        string volumeName, string fileId, int chunkIndex, CancellationToken ct = default,
+        string? leaseToken = null, bool committedOnly = false, long? expectedContentGeneration = null)
     {
         GetE2eeHeader(volumeName);
 
@@ -443,6 +453,9 @@ public sealed class E2eeFileService
 
             if (!catalog.Files.TryGetValue(fileId, out var entry))
                 return (null, 0);
+
+            if (expectedContentGeneration is long expected && entry.ContentGeneration != expected)
+                throw new E2eeReadIntegrityException("ファイルの確定内容が変更されました。読み取りをやり直してください。");
 
             if (chunkIndex < 0)
                 return (null, 0);
@@ -466,7 +479,7 @@ public sealed class E2eeFileService
     }
 
     /// <summary>アップロード完了を確定。</summary>
-    public async Task FinalizeFileAsync(string volumeName, string fileId, E2eeFinalizeFileRequest request, CancellationToken ct = default, string? leaseToken = null)
+    public async Task<long> FinalizeFileAsync(string volumeName, string fileId, E2eeFinalizeFileRequest request, CancellationToken ct = default, string? leaseToken = null)
     {
         var header = GetE2eeHeader(volumeName);
         // ボリュームゲートでカタログ R-M-W を直列化 (H-9)
@@ -485,6 +498,11 @@ public sealed class E2eeFileService
                     throw new FileServiceException($"ファイル '{fileId}' が見つかりません。");
 
                 EnsureFileCanBeUpdated(header, entry);
+
+                bool contentChanged = entry.UploadPending
+                    || entry.PendingChunks is { Count: > 0 }
+                    || (request.ChunkCount is int requestedCount && requestedCount != entry.ChunkCount)
+                    || request.ActualEncryptedLength != entry.EncryptedLength;
 
                 // ファイル単位の可視化: 未確定チャンク（replace 分）をここで一括昇格する。
                 // 昇格はカタログ R-M-W 1 回で完了するため、読み手は常に完全な旧版か完全な新版の
@@ -537,6 +555,8 @@ public sealed class E2eeFileService
                 entry.EncryptedLength = actualStoredLength;
                 entry.UploadPending = false;
                 entry.ModifiedAt = DateTimeOffset.UtcNow;
+                if (contentChanged)
+                    entry.ContentGeneration = checked(catalog.Revision + 1);
 
                 // ファイル長変更（縮小）時のチャンク数調整（論理切り詰め）。
                 // チャンクモードの物理チャンク削除はベストエフォート（カタログ整合性を優先）。
@@ -563,6 +583,7 @@ public sealed class E2eeFileService
                     try { await _chunkStore.DeleteChunksWithRetryAsync(volumeName, objectId, CancellationToken.None); }
                     catch { /* 切り詰めは公開済み。旧世代の削除はベストエフォート。 */ }
                 }
+                return entry.ContentGeneration;
             }
         }
         finally

@@ -298,7 +298,18 @@ public static class E2eeCrypto
             gcm.Decrypt(nonce, ct, tag, plain, aad);
             return plain;
         }
-        finally { CryptographicOperations.ZeroMemory(nonce); }
+        catch
+        {
+            CryptographicOperations.ZeroMemory(plain);
+            throw;
+        }
+        finally
+        {
+            CryptographicOperations.ZeroMemory(nonce);
+            CryptographicOperations.ZeroMemory(ct);
+            CryptographicOperations.ZeroMemory(tag);
+            CryptographicOperations.ZeroMemory(aad);
+        }
     }
 
     /// <summary>ChaCha20-Poly1305 でチャンクを復号 (RFC 8439 AEAD、BCL 実装を優先使用)。</summary>
@@ -319,7 +330,13 @@ public static class E2eeCrypto
 
         // タグ検証 + 復号を AEAD として一括実行
         try { return ChaCha20Poly1305.Decrypt(ct, tag, nonce, fileKey, aad); }
-        finally { CryptographicOperations.ZeroMemory(nonce); }
+        finally
+        {
+            CryptographicOperations.ZeroMemory(nonce);
+            CryptographicOperations.ZeroMemory(ct);
+            CryptographicOperations.ZeroMemory(tag);
+            CryptographicOperations.ZeroMemory(aad);
+        }
     }
 
     // ---- ファイル名暗号化 ----

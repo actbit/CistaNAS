@@ -8,13 +8,21 @@ namespace CistaNAS.Shared.Crypto.V5;
 
 public sealed class V5EpochChangedException() : Exception("グループ通信鍵が更新されました。");
 
+public sealed class V5ReadIntegrityChangedException()
+    : IOException("読み取り中にファイルの確定内容が変更されました。再読み込みしてください。");
+
 public static class V5TransferProtocol
 {
     public const string EpochHeader = "X-CistaNAS-V5-Group-Key-Epoch";
     public const string EpochChanged = "v5_transport_epoch_changed";
+    public const string ContentGenerationHeader = "X-CistaNAS-V5-Content-Generation";
+    public const string ReadIntegrityChanged = "v5_read_content_generation_changed";
 
     public static void SetEpoch(HttpRequestMessage request, int epoch)
         => request.Headers.Add(EpochHeader, epoch.ToString(CultureInfo.InvariantCulture));
+
+    public static void SetContentGeneration(HttpRequestMessage request, long generation)
+        => request.Headers.Add(ContentGenerationHeader, generation.ToString(CultureInfo.InvariantCulture));
 
     public static async Task CheckResponseAsync(HttpResponseMessage response, CancellationToken ct)
     {
@@ -23,11 +31,21 @@ public static class V5TransferProtocol
             try
             {
                 byte[] error = await V5TransferBuffer.ReadAsync(response.Content, 4096, ct);
-                using var json = JsonDocument.Parse(error);
-                if (json.RootElement.ValueKind == JsonValueKind.Object &&
-                    json.RootElement.TryGetProperty("code", out var code) &&
-                    code.ValueKind == JsonValueKind.String && code.GetString() == EpochChanged)
-                    throw new V5EpochChangedException();
+                try
+                {
+                    using var json = JsonDocument.Parse(error);
+                    if (json.RootElement.ValueKind == JsonValueKind.Object &&
+                        json.RootElement.TryGetProperty("code", out var code) &&
+                        code.ValueKind == JsonValueKind.String)
+                    {
+                        if (code.GetString() == EpochChanged) throw new V5EpochChangedException();
+                        if (code.GetString() == ReadIntegrityChanged) throw new V5ReadIntegrityChangedException();
+                    }
+                }
+                finally
+                {
+                    CryptographicOperations.ZeroMemory(error);
+                }
             }
             catch (Exception e) when (e is JsonException or InvalidDataException) { }
         }

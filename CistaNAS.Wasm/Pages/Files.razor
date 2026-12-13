@@ -632,32 +632,84 @@ else
             string? fileKey = entry.KeyEpoch == 0 ? null : await Transfer.UnwrapFileKeyAsync(
                 volumeId ?? throw new InvalidOperationException("共有鍵がありません。"), entry, _groupKeysByEpoch);
             EnsureActivePreview(elementId, version);
+
+            // MediaSource は先頭チャンク到着時点で要素へ公開されるため、先に全チャンクの
+            // 認証・サイズ・content generation を検証する。平文は1チャンクずつ消去し、
+            // 検証済みデータをディスクへ退避しない。
+            int chunkSize = _e2eeChunkSize;
+            long validationRemaining = expected;
+            string validationSalt = "";
+            for (int validationIndex = 0; validationIndex < entry.ChunkCount; validationIndex++)
+            {
+                ct.ThrowIfCancellationRequested();
+                EnsureActivePreview(elementId, version);
+                var (validationData, validationRevision, validationEpoch) = await E2eeApi.DownloadChunkAsync(
+                    volume, entry.FileId, validationIndex, ct, entry.ContentGeneration);
+                try
+                {
+                    if (validationIndex == 0)
+                    {
+                        if (validationData.Length < 16)
+                            throw new InvalidDataException("プレビューの先頭チャンクが不正です。");
+                        validationSalt = Convert.ToBase64String(validationData, 0, 16);
+                    }
+                    string validationEncoded = Convert.ToBase64String(validationData);
+                    byte[] validationPlain = fileKey is null
+                        ? await E2ee.DecryptChunk(validationEncoded, masterKeyHandle!, validationIndex,
+                            validationSalt, validationRevision)
+                        : await E2ee.DecryptChunkV2(validationEncoded, fileKey, validationIndex, validationRevision,
+                            validationEpoch > 0 ? validationEpoch : entry.KeyEpoch, volumeId!, entry.FileId, validationSalt);
+                    try
+                    {
+                        validationRemaining -= validationPlain.Length;
+                        int expectedChunkLength = checked((int)Math.Min(chunkSize,
+                            expected - (long)validationIndex * chunkSize));
+                        if (expectedChunkLength < 0 || validationPlain.Length != expectedChunkLength
+                            || validationRemaining < 0
+                            || (validationIndex == entry.ChunkCount - 1 && validationRemaining != 0))
+                            throw new InvalidDataException($"プレビューのチャンク {validationIndex} の長さが不正です。");
+                    }
+                    finally { CryptographicOperations.ZeroMemory(validationPlain); }
+                }
+                finally { CryptographicOperations.ZeroMemory(validationData); }
+            }
+            if (validationRemaining != 0)
+                throw new InvalidDataException("プレビューのファイルサイズが一致しません。");
+
             int index = 0;
             long remaining = expected;
-            string salt = "";
+            string salt = validationSalt;
             async Task<string?> NextChunk()
             {
                 ct.ThrowIfCancellationRequested();
                 EnsureActivePreview(elementId, version);
                 if (index == entry.ChunkCount) return null;
-                var (data, revision, epoch) = await E2eeApi.DownloadChunkAsync(volume, entry.FileId, index, ct);
-                EnsureActivePreview(elementId, version);
-                if (index == 0) salt = Convert.ToBase64String(data, 0, 16);
-                var encoded = Convert.ToBase64String(data);
-                byte[] bytes = fileKey is null
-                    ? await E2ee.DecryptChunk(encoded, masterKeyHandle!, index, salt, revision)
-                    : await E2ee.DecryptChunkV2(encoded, fileKey, index, revision,
-                        epoch > 0 ? epoch : entry.KeyEpoch, volumeId!, entry.FileId, salt);
+                var (data, revision, epoch) = await E2eeApi.DownloadChunkAsync(
+                    volume, entry.FileId, index, ct, entry.ContentGeneration);
                 try
                 {
-                    ct.ThrowIfCancellationRequested();
                     EnsureActivePreview(elementId, version);
-                    remaining -= bytes.Length;
-                    if (remaining < 0 || (++index == entry.ChunkCount && remaining != 0))
-                        throw new InvalidDataException("プレビューのファイルサイズが一致しません。");
-                    return Convert.ToBase64String(bytes);
+                    if (index == 0 && data.Length < 16)
+                        throw new InvalidDataException("プレビューの先頭チャンクが不正です。");
+                    var encoded = Convert.ToBase64String(data);
+                    byte[] bytes = fileKey is null
+                        ? await E2ee.DecryptChunk(encoded, masterKeyHandle!, index, salt, revision)
+                        : await E2ee.DecryptChunkV2(encoded, fileKey, index, revision,
+                            epoch > 0 ? epoch : entry.KeyEpoch, volumeId!, entry.FileId, salt);
+                    try
+                    {
+                        ct.ThrowIfCancellationRequested();
+                        remaining -= bytes.Length;
+                        int expectedChunkLength = checked((int)Math.Min(chunkSize,
+                            expected - (long)index * chunkSize));
+                        if (expectedChunkLength < 0 || bytes.Length != expectedChunkLength
+                            || remaining < 0 || (++index == entry.ChunkCount && remaining != 0))
+                            throw new InvalidDataException($"プレビューのチャンク {index} の長さが不正です。");
+                        return Convert.ToBase64String(bytes);
+                    }
+                    finally { CryptographicOperations.ZeroMemory(bytes); }
                 }
-                finally { CryptographicOperations.ZeroMemory(bytes); }
+                finally { CryptographicOperations.ZeroMemory(data); }
             }
 
             using var reader = DotNetObjectReference.Create(new PreviewReader(NextChunk));
@@ -667,10 +719,16 @@ else
 
         if (string.IsNullOrEmpty(masterKeyHandle))
             throw new InvalidOperationException("ボリュームをロック解除してください。");
-        var (chunk0Data, _, _) = await E2eeApi.DownloadChunkAsync(volume, e2eeItem.Entry.FileId, 0);
-        EnsureActivePreview(elementId, version);
-        if (chunk0Data.Length < 16) throw new InvalidDataException("ファイルの暗号化情報が不完全です。");
-        var fileSaltBase64 = Convert.ToBase64String(chunk0Data, 0, 16);
+        var (chunk0Data, _, _) = await E2eeApi.DownloadChunkAsync(
+            volume, e2eeItem.Entry.FileId, 0, contentGeneration: e2eeItem.Entry.ContentGeneration);
+        string fileSaltBase64;
+        try
+        {
+            EnsureActivePreview(elementId, version);
+            if (chunk0Data.Length < 16) throw new InvalidDataException("ファイルの暗号化情報が不完全です。");
+            fileSaltBase64 = Convert.ToBase64String(chunk0Data, 0, 16);
+        }
+        finally { CryptographicOperations.ZeroMemory(chunk0Data); }
         var apiBase = Http.BaseAddress!.AbsoluteUri.TrimEnd('/');
         await JS.InvokeVoidAsync("cistaMedia.streamE2eeDirect", new
         {
@@ -681,6 +739,8 @@ else
             volumeName = volume,
             fileId = e2eeItem.Entry.FileId,
             chunkCount = e2eeItem.Entry.ChunkCount,
+            expectedLength = E2eeFileTransferService.GetPlainLength(e2eeItem.Entry),
+            chunkSize = _e2eeChunkSize,
             masterKeyHandle,
             fileSaltBase64,
         });

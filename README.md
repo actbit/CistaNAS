@@ -272,11 +272,20 @@ Configure under the `CistaNas` section of `appsettings.json`.
 | `V4:UnlockSessionMinutes` | Maximum lifetime of a v4 server unlock session (default 60 minutes) |
 | `V5:Enabled` | Enable the v5 group transport API (default `true`) |
 | `V5:MaxConcurrentTransfers` | Concurrent chunk transfers per server process (default 2) |
+| `V5:MaxTransferMemoryMiB` | Server-side v5 transfer memory budget in MiB (default 512; minimum 256) |
 | `V5:TransferWaitSeconds` | Maximum time to acquire a slot (default 5 seconds) |
 | `V5:TransferTimeoutSeconds` | Transfer deadline including body I/O (default 120 seconds) |
 | `V5:RestoreId` | External recovery GUID shared by all nodes after a restore |
 | `V5:CamelliaCcmValidated` | Enable client–server Camellia-256-CCM for v5 (default `true`) |
 | `V5:SecretProtectorPurpose` | ASP.NET Data Protection purpose for server-protected v5 group transport keys |
+| `V6:Enabled` | Enable the v6 hybrid-KEM group transport API (default `true`) |
+| `V6:MaxConcurrentTransfers` | Concurrent v6 chunk transfers per server process (default 2) |
+| `V6:MaxTransferMemoryMiB` | Server-side v6 transfer memory budget in MiB (default 512; minimum 256) |
+| `V6:TransferWaitSeconds` | Maximum time to acquire a v6 transfer slot (default 5 seconds) |
+| `V6:TransferTimeoutSeconds` | v6 transfer deadline including body I/O (default 120 seconds) |
+| `V6:RestoreId` | External recovery GUID shared by all nodes after a v6 restore |
+| `V6:CamelliaCcmValidated` | Enable client–server Camellia-256-CCM for v6 (default `true`) |
+| `V6:SecretProtectorPurpose` | ASP.NET Data Protection purpose for server-protected v6 group transport keys |
 | `Volume:SectorSize` | AES-XTS sector size (multiple of 16) |
 | `Volume:KdfAlgorithm` | KEK derivation algorithm: `argon2id` (Argon2id+PBKDF2 composite, default) or `argon2id-raw` (Argon2id only, RFC 9106 standard composition) |
 | `Volume:KdfMemoryKiB` | KEK derivation Argon2id memory in KiB (default 65,536 = 64 MiB) |
@@ -547,6 +556,35 @@ TLS protects the connection, including login credentials and key distribution. H
 v5 requires `expectedRevision` for commits, moves, deletions and other catalog changes. Missing revisions return HTTP 400 and conflicts return HTTP 409. Transport key rotation leaves previously distributed E2EE keys intact.
 
 Clients retain the revision they reviewed. Only a server response with HTTP 409 and `v5_transport_epoch_changed` permits one retry after a membership check and key refresh. Uploads also check the stored revision and hash under the write lease.
+
+#### v5 read consistency and plaintext memory
+
+Each v5 file has a `contentGeneration` in addition to per-chunk revisions and the catalog revision.
+Windows/Dokan handles, WASM downloads, and Android/iOS preview or streaming requests pin the generation
+seen when the read starts. If the file is replaced, deleted, resized, or any committed chunk is changed,
+the server returns HTTP 409 (`v5_read_content_generation_changed`). Clients fail closed and never expose
+a mixture of old and new generations. Unrelated file changes and transport-key rotation alone do not
+interrupt a read; membership authorization is still checked for every request.
+
+Plaintext is processed in RAM, chunk by chunk. CistaNAS does not create decrypted temporary files,
+persistent plaintext caches, or plaintext spill files under memory pressure. Sensitive buffers are cleared
+when released, and v5 transfer reservations are capacity-based rather than count-only. An explicitly
+selected download destination is user-controlled and is not covered by this guarantee.
+
+OS swap/hibernation, crash dumps, and caches owned by external applications cannot be completely controlled
+by CistaNAS. Encrypt or disable those facilities where required. As a conservative operating guideline,
+reserve at least `3 × concurrent transfers × maximum chunk size`, plus OS, application, HTTP, and storage
+headroom. For 66 MiB chunks at two concurrent transfers, 1 GiB or more of RAM is recommended for a server
+or desktop.
+
+The benchmark matrix uses identical conditions before and after a change: 4 MiB × 1, 16 MiB × 2,
+66 MiB × 2, 66 MiB × 2 × 5, 66 MiB × 2 × 100, and continuous transfers under a memory limit.
+See the PR body and `V5TransferBenchmark` output for measured allocation, resident memory, GC, CPU,
+throughput, latency, and post-transfer memory. Environments not actually exercised are reported as unverified.
+The current same-machine crypto-only run did not reduce cumulative allocation (56.0, 448.1,
+1848.0, 9240.1, and 184802.0 MiB for those five cases); the packet-mode Camellia-CCM library remains
+the limiting factor. Capacity-based transfer budgeting and buffer clearing are included, while a pooled
+or replacement CCM implementation is deferred to a separate performance PR.
 
 Before restoring a backup, stop all nodes. Set a fresh `CistaNas__V5__RestoreId` GUID outside the backup on every node. After restoring, run `dotnet CistaNAS.Web.dll --v5-restore-keys=true` once against the restored store. Keep the ID configured and resume service only after successful completion.
 

@@ -266,11 +266,20 @@ dotnet run --project CistaNAS.Client -- https://localhost:5001 admin mypassword 
 | `V4:UnlockSessionMinutes` | v4 サーバー解錠セッションの最大保持時間（デフォルト60分） |
 | `V5:Enabled` | v5 グループ通信APIを有効化（デフォルト `true`） |
 | `V5:MaxConcurrentTransfers` | サーバープロセスあたりの同時チャンク転送数（既定 2） |
+| `V5:MaxTransferMemoryMiB` | サーバー側v5転送メモリ予算（MiB、既定 512、最小 256） |
 | `V5:TransferWaitSeconds` | 転送枠の待機上限（既定 5 秒） |
 | `V5:TransferTimeoutSeconds` | 本文の送受信を含む転送期限（既定 120 秒） |
 | `V5:RestoreId` | 復元時に全ノードで共有する外部管理の GUID |
 | `V5:CamelliaCcmValidated` | v5 クライアント–サーバー間 Camellia-256-CCM を有効化（デフォルト `true`） |
 | `V5:SecretProtectorPurpose` | v5 グループ通信鍵をサーバー側で保護するData Protection purpose |
+| `V6:Enabled` | v6 ハイブリッドKEMグループ通信APIを有効化（デフォルト `true`） |
+| `V6:MaxConcurrentTransfers` | サーバープロセスあたりのv6同時チャンク転送数（既定 2） |
+| `V6:MaxTransferMemoryMiB` | サーバー側v6転送メモリ予算（MiB、既定 512、最小 256） |
+| `V6:TransferWaitSeconds` | v6転送枠の待機上限（既定 5 秒） |
+| `V6:TransferTimeoutSeconds` | 本文の読み書きを含むv6転送期限（既定 120 秒） |
+| `V6:RestoreId` | v6復元時に全ノードで共有する外部管理のGUID |
+| `V6:CamelliaCcmValidated` | v6クライアント–サーバー間 Camellia-256-CCM を有効化（デフォルト `true`） |
+| `V6:SecretProtectorPurpose` | v6グループ通信鍵をサーバー側で保護するData Protection purpose |
 | `Volume:SectorSize` | 旧AES-XTS互換用のセクタサイズ（16 の倍数）。新規サーバー暗号化は認証付きチャンク方式 |
 | `Volume:KdfAlgorithm` | KEK 導出アルゴリズム: `argon2id`（Argon2id+PBKDF2 合成、デフォルト）or `argon2id-raw`（Argon2id 単独、RFC 9106 標準構成） |
 | `Volume:KdfMemoryKiB` | KEK 導出の Argon2id メモリ量 KiB（デフォルト 65,536 = 64 MiB） |
@@ -589,6 +598,32 @@ Camellia-256-CCMの外側層で提供します。v4データをv3または旧E2E
 | PATCH | `files/{fileId}/finalize` | 書き込みを確定 |
 
 メンバー管理には引き続き `/api/v1/groups` を使います。グループボリュームへの旧 E2EE・ファイル API、旧ボリューム管理、通常マウント、旧ストリーミング経路からのアクセスは拒否されます。旧グループボリューム作成 API は `410 Gone` を返します。
+
+#### v5の読み取り整合性と平文メモリ
+
+v5の各ファイルは、チャンクごとのrevisionやカタログ全体の版とは別に`contentGeneration`を持ちます。
+Windows/Dokanのハンドル、WASMのダウンロード、Android/iOSのプレビュー・ストリームは、読み取り開始時の
+世代を各チャンク要求へ引き継ぎます。ファイルの置換・削除・縮小・拡張、または確定済みチャンクの変更を
+検出すると、サーバーはHTTP 409（`v5_read_content_generation_changed`）を返します。クライアントは旧世代と
+新世代を混在させず、検証が完了する前に結果を公開しません。無関係なファイルの変更や通信鍵のローテーション
+だけでは対象ファイルの読み取りを中断しませんが、各要求のメンバー認可は継続します。
+
+平文はチャンク単位でRAM上だけに展開します。CistaNASは復号済み一時ファイル、平文の永続キャッシュ、
+メモリ不足時の平文ディスク退避を作成しません。不要になった機密バッファは消去し、v5転送枠は件数だけでなく
+容量で制御します。利用者が明示的に指定したダウンロード先への保存はこの保証の対象外です。
+
+OSのスワップ・休止状態ファイル・クラッシュダンプや、外部アプリが管理するキャッシュは完全には制御できません。
+必要に応じて暗号化または無効化してください。運用上は`3 × 同時転送数 × 最大チャンクサイズ`にOS・アプリ・
+HTTP・ストレージの余裕を加え、66 MiBチャンク2並列ではサーバー・デスクトップに1 GiB以上を推奨します。
+
+ベンチマークは変更前後で`4 MiB × 1`、`16 MiB × 2`、`66 MiB × 2`、`66 MiB × 2 × 5`、
+`66 MiB × 2 × 100`およびメモリ制限下の連続転送を同一条件で測定します。割り当て量、常駐メモリ、GC、
+CPU、スループット、レイテンシ、転送後のメモリ使用量はPR本文と`V5TransferBenchmark`のログに記載します。
+実施していないWindows/Dokan実機、RustFS/S3、WASM/Playwright、Android/iOS、メモリ制限サーバーは未検証と明記します。
+今回の同一マシンでの暗号処理測定では、累積割り当て量は5条件でそれぞれ56.0、448.1、1848.0、9240.1、
+184802.0 MiBとなり、50%削減目標は未達でした。BouncyCastleのpacket型Camellia-CCM内部領域が制約であり、
+本PRでは容量ベースの転送予算とバッファ消去までを実施します。CCMのプール対応やライブラリ変更は、暗号形式を
+変えない別PRで検討します。ネットワークレイテンシ・グループロック待機時間はこの暗号ベンチマークでは未測定です。
 
 ## セキュリティ対策
 

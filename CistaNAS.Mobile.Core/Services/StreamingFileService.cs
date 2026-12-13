@@ -19,6 +19,7 @@ public sealed class StreamingFileService(CistaNasApiClient api, E2eeSession sess
         if (length < 0 || entry.ChunkCount != E2eeCrypto.ComputeChunkCount(length, chunkSize))
             throw new InvalidDataException("暗号化ファイルのサイズ情報が不正です。");
         byte[]? key = null;
+        byte[]? salt = null;
         byte[]? firstPlain = null;
         try
         {
@@ -34,36 +35,92 @@ public sealed class StreamingFileService(CistaNasApiClient api, E2eeSession sess
                     state.GetGroupKey(entry.KeyEpoch), volumeId, entry.FileId, entry.KeyEpoch);
             }
             else master = (byte[])session.GetMasterKey(volume).Clone();
-            byte[] first;
+            byte[]? first = null;
             int revision;
             int epoch;
             try
             {
                 (first, revision, epoch) = await api.DownloadChunkAsync(volume, entry.FileId, 0, ct,
-                    checked(chunkSize + E2eeCrypto.SaltSize + E2eeCrypto.ChunkOverhead)).ConfigureAwait(false);
+                    checked(chunkSize + E2eeCrypto.SaltSize + E2eeCrypto.ChunkOverhead),
+                    entry.ContentGeneration).ConfigureAwait(false);
                 if (first.Length < E2eeCrypto.SaltSize + E2eeCrypto.ChunkOverhead)
                     throw new InvalidDataException("先頭チャンクが不正です。");
                 if (master is not null) key = E2eeCrypto.DeriveFileKey(master, first[..E2eeCrypto.SaltSize]);
             }
-            finally { if (master is not null) CryptographicOperations.ZeroMemory(master); }
-            byte[] salt = first[..E2eeCrypto.SaltSize];
-            firstPlain = volumeId is null
-                ? E2eeCrypto.DecryptChunk(first, key!, 0, salt, revision)
-                : E2eeV2.DecryptChunk(first, key!, new E2eeChunkContext(volumeId, entry.FileId, 0,
-                    revision, epoch > 0 ? epoch : entry.KeyEpoch), salt);
-            if (firstPlain.Length != Math.Min(length, chunkSize))
-                throw new InvalidDataException("先頭チャンクの長さが不正です。");
+            catch
+            {
+                if (first is not null) CryptographicOperations.ZeroMemory(first);
+                throw;
+            }
+            finally
+            {
+                if (master is not null) CryptographicOperations.ZeroMemory(master);
+            }
+            salt = first![..E2eeCrypto.SaltSize];
+            try
+            {
+                firstPlain = volumeId is null
+                    ? E2eeCrypto.DecryptChunk(first, key!, 0, salt, revision)
+                    : E2eeV2.DecryptChunk(first, key!, new E2eeChunkContext(volumeId, entry.FileId, 0,
+                        revision, epoch > 0 ? epoch : entry.KeyEpoch), salt);
+                ValidatePlainChunkLength(firstPlain, 0, length, chunkSize);
+            }
+            finally { CryptographicOperations.ZeroMemory(first); }
+
+            // Viewerへ渡す前に全チャンクを認証する。後続チャンクの認証失敗を
+            // Viewerへ公開後に初めて検出することを防ぐ（平文は1チャンクずつ破棄）。
+            long remaining = length - firstPlain.Length;
+            for (int index = 1; index < entry.ChunkCount; index++)
+            {
+                ct.ThrowIfCancellationRequested();
+                var (bytes, chunkRevision, chunkEpoch) = await api.DownloadChunkAsync(volume, entry.FileId, index, ct,
+                    checked(chunkSize + E2eeCrypto.SaltSize + E2eeCrypto.ChunkOverhead),
+                    entry.ContentGeneration).ConfigureAwait(false);
+                try
+                {
+                    byte[] plain = volumeId is null
+                        ? E2eeCrypto.DecryptChunk(bytes, key!, index, salt!, chunkRevision)
+                        : E2eeV2.DecryptChunk(bytes, key!, new E2eeChunkContext(volumeId, entry.FileId, index,
+                            chunkRevision, chunkEpoch > 0 ? chunkEpoch : entry.KeyEpoch), salt!);
+                    try
+                    {
+                        ValidatePlainChunkLength(plain, index, length, chunkSize);
+                    }
+                    finally { CryptographicOperations.ZeroMemory(plain); }
+                    remaining -= plain.Length;
+                }
+                finally { CryptographicOperations.ZeroMemory(bytes); }
+            }
+            if (remaining != 0)
+                throw new InvalidDataException("復号後のサイズがファイル情報と一致しません。");
             ct.ThrowIfCancellationRequested();
             var content = new E2eeContent(api, volume, name, length, entry.FileId, chunkSize,
-                entry.KeyEpoch, volumeId, key!, salt, firstPlain, ct);
+                entry.KeyEpoch, volumeId, key!, salt!, firstPlain, entry.ContentGeneration, ct);
             key = null;
+            salt = null;
             firstPlain = null; // contentが所有し、閉じる時に消去する。
             return content;
         }
         finally
         {
             if (key is not null) CryptographicOperations.ZeroMemory(key);
+            if (salt is not null) CryptographicOperations.ZeroMemory(salt);
             if (firstPlain is not null) CryptographicOperations.ZeroMemory(firstPlain);
+        }
+    }
+
+    private static void ValidatePlainChunkLength(byte[] plain, int index, long totalLength, int chunkSize)
+    {
+        try
+        {
+            int expected = checked((int)Math.Min(chunkSize, totalLength - (long)index * chunkSize));
+            if (expected < 0 || plain.Length != expected)
+                throw new InvalidDataException($"チャンク {index} の長さが不正です。");
+        }
+        catch
+        {
+            CryptographicOperations.ZeroMemory(plain);
+            throw;
         }
     }
 
@@ -84,7 +141,8 @@ public sealed class StreamingFileService(CistaNasApiClient api, E2eeSession sess
     }
 
     private sealed class E2eeContent(CistaNasApiClient api, string volume, string name, long length, string fileId,
-        int chunkSize, int keyEpoch, string? volumeId, byte[] key, byte[] salt, byte[] first, CancellationToken ct)
+        int chunkSize, int keyEpoch, string? volumeId, byte[] key, byte[] salt, byte[] first,
+        long contentGeneration, CancellationToken ct)
         : ReadOnlyFileContent(name, length, ct)
     {
         private int _index;
@@ -103,20 +161,21 @@ public sealed class StreamingFileService(CistaNasApiClient api, E2eeSession sess
                     _plain = [];
                     _index = -1;
                     var (bytes, revision, epoch) = await api.DownloadChunkAsync(volume, fileId, index, ct,
-                        checked(chunkSize + E2eeCrypto.SaltSize + E2eeCrypto.ChunkOverhead)).ConfigureAwait(false);
-                    if (index == 0 && !bytes.AsSpan(0, Math.Min(bytes.Length, E2eeCrypto.SaltSize)).SequenceEqual(salt))
-                        throw new InvalidDataException("表示中にファイルが置き換えられました。");
-                    byte[] plain = volumeId is null
-                        ? E2eeCrypto.DecryptChunk(bytes, key, index, salt, revision)
-                        : E2eeV2.DecryptChunk(bytes, key, new E2eeChunkContext(volumeId, fileId, index,
-                            revision, epoch > 0 ? epoch : keyEpoch), salt);
-                    if (plain.Length != Math.Min(chunkSize, Length - (long)index * chunkSize))
+                        checked(chunkSize + E2eeCrypto.SaltSize + E2eeCrypto.ChunkOverhead),
+                        contentGeneration).ConfigureAwait(false);
+                    try
                     {
-                        CryptographicOperations.ZeroMemory(plain);
-                        throw new InvalidDataException("チャンクの長さが不正です。");
+                        if (index == 0 && !bytes.AsSpan(0, Math.Min(bytes.Length, E2eeCrypto.SaltSize)).SequenceEqual(salt))
+                            throw new InvalidDataException("表示中にファイルが置き換えられました。");
+                        byte[] plain = volumeId is null
+                            ? E2eeCrypto.DecryptChunk(bytes, key, index, salt, revision)
+                            : E2eeV2.DecryptChunk(bytes, key, new E2eeChunkContext(volumeId, fileId, index,
+                                revision, epoch > 0 ? epoch : keyEpoch), salt);
+                        ValidatePlainChunkLength(plain, index, Length, chunkSize);
+                        _plain = plain;
+                        _index = index;
                     }
-                    _plain = plain;
-                    _index = index;
+                    finally { CryptographicOperations.ZeroMemory(bytes); }
                 }
                 int start = (int)(position % chunkSize);
                 int count = Math.Min(_plain.Length - start, destination.Length - copied);

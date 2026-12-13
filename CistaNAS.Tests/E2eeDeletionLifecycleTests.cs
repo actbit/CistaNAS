@@ -89,6 +89,28 @@ public partial class E2eeFileTests
         }
     }
 
+    [Fact]
+    public async Task RecreatingFileIdRejectsAnOldContentGeneration()
+    {
+        string volume = await MountE2eeAsync("generation-recreate-" + Guid.NewGuid().ToString("N"));
+        var service = GetE2eeFileService();
+        string fileId = Guid.NewGuid().ToString("N");
+        var old = await service.CreateFileAsync(volume,
+            new E2eeCreateFileRequest("old", 100, 1), "testuser", preallocatedFileId: fileId);
+        await service.UploadChunkAsync(volume, fileId, 0, new MemoryStream(new byte[100]), 100);
+        long oldGeneration = old.ContentGeneration;
+
+        await service.DeleteFileAsync(volume, fileId);
+        var current = await service.CreateFileAsync(volume,
+            new E2eeCreateFileRequest("new", 100, 1), "testuser", preallocatedFileId: fileId);
+        Assert.NotEqual(oldGeneration, current.ContentGeneration);
+        await service.UploadChunkAsync(volume, fileId, 0,
+            new MemoryStream(Enumerable.Repeat((byte)42, 100).ToArray()), 100);
+
+        await Assert.ThrowsAsync<E2eeReadIntegrityException>(() =>
+            service.DownloadChunkAsync(volume, fileId, 0, expectedContentGeneration: oldGeneration));
+    }
+
     private sealed class PausedCatalogStorage(IStorageProvider inner) : IStorageProvider
     {
         public bool Pause { get; set; }

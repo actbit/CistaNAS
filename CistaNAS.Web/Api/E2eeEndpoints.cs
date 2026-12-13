@@ -318,7 +318,8 @@ public static class E2eeEndpoints
     {
         try
         {
-            var (stream, length, revision, keyEpoch) = await e2eeFs.DownloadChunkAsync(volumeName, fileId, chunkIndex, ctx.RequestAborted);
+            var (stream, length, revision, keyEpoch) = await e2eeFs.DownloadChunkAsync(
+                volumeName, fileId, chunkIndex, ctx.RequestAborted, ReadContentGeneration(ctx));
             ctx.Response.Headers["X-Chunk-Revision"] = revision.ToString();
             // crypto format v2: このチャンクが暗号化されたときの keyEpoch（v1 では 0）。
             // v2 チャンクの nonce / AAD は keyEpoch を bind するため復号に必須。
@@ -329,15 +330,46 @@ public static class E2eeEndpoints
         {
             return Results.NotFound(new { error = ex.Message });
         }
+        catch (E2eeReadIntegrityException ex)
+        {
+            return Results.Conflict(new { code = E2eeTransferProtocol.ReadIntegrityChanged, error = ex.Message });
+        }
+        catch (ArgumentException ex)
+        {
+            return Results.BadRequest(new { error = ex.Message });
+        }
     }
 
     private static async Task<IResult> GetChunkHash(string volumeName, string fileId, int chunkIndex, HttpContext ctx, E2eeFileService e2eeFs)
     {
-        string? token = ctx.Request.Headers[E2eeWriteLeaseService.HeaderName];
-        var (hash, revision) = await e2eeFs.GetChunkHashAsync(volumeName, fileId, chunkIndex, ctx.RequestAborted, token, string.IsNullOrEmpty(token));
-        return hash is not null
-            ? Results.Ok(new { hash, revision })
-            : Results.NotFound(new { error = "チャンクハッシュが見つかりません。" });
+        try
+        {
+            string? token = ctx.Request.Headers[E2eeWriteLeaseService.HeaderName];
+            var (hash, revision) = await e2eeFs.GetChunkHashAsync(
+                volumeName, fileId, chunkIndex, ctx.RequestAborted, token,
+                string.IsNullOrEmpty(token), ReadContentGeneration(ctx));
+            return hash is not null
+                ? Results.Ok(new { hash, revision })
+                : Results.NotFound(new { error = "チャンクハッシュが見つかりません。" });
+        }
+        catch (E2eeReadIntegrityException ex)
+        {
+            return Results.Conflict(new { code = E2eeTransferProtocol.ReadIntegrityChanged, error = ex.Message });
+        }
+        catch (ArgumentException ex)
+        {
+            return Results.BadRequest(new { error = ex.Message });
+        }
+    }
+
+    private static long? ReadContentGeneration(HttpContext context)
+    {
+        if (!context.Request.Headers.TryGetValue(E2eeTransferProtocol.ContentGenerationHeader, out var header))
+            return null;
+        if (long.TryParse(header, System.Globalization.NumberStyles.None,
+            System.Globalization.CultureInfo.InvariantCulture, out long generation) && generation >= 0)
+            return generation;
+        throw new ArgumentException("ファイル内容の世代が不正です。");
     }
 
     private static async Task<IResult> FinalizeFile(string volumeName, string fileId, E2eeFinalizeFileRequest req, HttpContext ctx, VolumeService vs, E2eeFileService e2eeFs, E2eeWriteLeaseService leases)
@@ -346,7 +378,13 @@ public static class E2eeEndpoints
         {
             await leases.RunWithLeaseAsync(volumeName, fileId,
                 ctx.Request.Headers[E2eeWriteLeaseService.HeaderName],
-                ct => e2eeFs.FinalizeFileAsync(volumeName, fileId, req, ct, ctx.Request.Headers[E2eeWriteLeaseService.HeaderName]), ctx.RequestAborted);
+                async ct =>
+                {
+                    long generation = await e2eeFs.FinalizeFileAsync(volumeName, fileId, req, ct,
+                        ctx.Request.Headers[E2eeWriteLeaseService.HeaderName]);
+                    ctx.Response.Headers[E2eeTransferProtocol.ContentGenerationHeader] =
+                        generation.ToString(System.Globalization.CultureInfo.InvariantCulture);
+                }, ctx.RequestAborted);
             return Results.Ok();
         }
         catch (E2eeCatalogConflictException ex) { return Results.Conflict(new { error = ex.Message }); }

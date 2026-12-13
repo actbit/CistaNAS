@@ -29,7 +29,6 @@ public sealed class V6GroupTransportKey : IDisposable
 
     public void Dispose() => CryptographicOperations.ZeroMemory(Key);
 }
-
 /// <summary>
 /// v6 の現在グループ通信鍵を保存する。S3上のE2EEデータやその鍵を変更するストアではない。
 /// サーバーがHTTP上のCamelliaラッパーを外すための鍵だけをData Protectionで保護して保持する。
@@ -320,4 +319,3 @@ public sealed class V6GroupTransportKeyStore
         public string ProtectedKey { get; set; } = "";
     }
 }
-

@@ -7,14 +7,20 @@ using System.Text.Json;
 namespace CistaNAS.Shared.Crypto.V6;
 
 public sealed class V6EpochChangedException() : Exception("グループ通信鍵が更新されました。");
+public sealed class V6ReadIntegrityChangedException() : IOException("ファイルの確定内容が変更されました。読み取りをやり直してください。");
 
 public static class V6TransferProtocol
 {
     public const string EpochHeader = "X-CistaNAS-V6-Group-Key-Epoch";
+    public const string ContentGenerationHeader = "X-CistaNAS-V6-Content-Generation";
     public const string EpochChanged = "v6_transport_epoch_changed";
+    public const string ReadIntegrityChanged = "v6_read_integrity_changed";
 
     public static void SetEpoch(HttpRequestMessage request, int epoch)
         => request.Headers.Add(EpochHeader, epoch.ToString(CultureInfo.InvariantCulture));
+
+    public static void SetContentGeneration(HttpRequestMessage request, long generation)
+        => request.Headers.Add(ContentGenerationHeader, generation.ToString(CultureInfo.InvariantCulture));
 
     public static async Task CheckResponseAsync(HttpResponseMessage response, CancellationToken ct)
     {
@@ -26,8 +32,11 @@ public static class V6TransferProtocol
                 using var json = JsonDocument.Parse(error);
                 if (json.RootElement.ValueKind == JsonValueKind.Object &&
                     json.RootElement.TryGetProperty("code", out var code) &&
-                    code.ValueKind == JsonValueKind.String && code.GetString() == EpochChanged)
-                    throw new V6EpochChangedException();
+                    code.ValueKind == JsonValueKind.String)
+                {
+                    if (code.GetString() == EpochChanged) throw new V6EpochChangedException();
+                    if (code.GetString() == ReadIntegrityChanged) throw new V6ReadIntegrityChangedException();
+                }
             }
             catch (Exception e) when (e is JsonException or InvalidDataException) { }
         }
@@ -67,4 +76,3 @@ public static class V6TransferProtocol
         throw new HttpRequestException("チャンクが変更されました。", null, HttpStatusCode.Conflict);
     }
 }
-

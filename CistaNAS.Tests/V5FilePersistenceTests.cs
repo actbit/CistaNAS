@@ -2,6 +2,7 @@ using CistaNAS.Shared.Crypto.V5;
 using System;
 using System.IO;
 using System.Security.Cryptography;
+using System.Globalization;
 using System.Linq;
 using System.Threading.Tasks;
 using CistaNAS.Shared.Crypto;
@@ -17,6 +18,7 @@ using System.Threading;
 using CistaNAS.FileSystem;
 using CistaNasApiClient = CistaNAS.Client.Api.CistaNasApiClient;
 using CistaNAS.Mobile.Core.Services;
+using CistaNAS.Client;
 
 namespace CistaNAS.Tests;
 
@@ -30,6 +32,10 @@ public sealed class V5FilePersistenceTests
         public int Creates;
         public int Transfers, HashChecks;
         public Func<Task>? BeforeNextTransfer;
+        private static long? ContentGeneration(HttpRequestMessage request)
+            => request.Headers.TryGetValues(V5TransferProtocol.ContentGenerationHeader, out var values)
+                && long.TryParse(values.Single(), NumberStyles.None, CultureInfo.InvariantCulture, out long generation)
+                ? generation : null;
         static HttpResponseMessage Json(object value) => new HttpResponseMessage(HttpStatusCode.OK) { Content = JsonContent.Create(value) };
         protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage req, CancellationToken ct)
         {
@@ -38,6 +44,13 @@ public sealed class V5FilePersistenceTests
             {
                 return new HttpResponseMessage(HttpStatusCode.Conflict)
                     { Content = JsonContent.Create(new { code = V5TransferProtocol.EpochChanged }) };
+            }
+            catch (E2eeReadIntegrityException ex)
+            {
+                return new HttpResponseMessage(HttpStatusCode.Conflict)
+                {
+                    Content = JsonContent.Create(new { code = V5TransferProtocol.ReadIntegrityChanged, error = ex.Message }),
+                };
             }
         }
 
@@ -91,7 +104,7 @@ public sealed class V5FilePersistenceTests
             if (p.Contains("chunk-hash"))
             {
                 HashChecks++;
-                var t = await srv.GetChunkHashAsync(name, user, id, i, ct, token);
+                var t = await srv.GetChunkHashAsync(name, user, id, i, ct, token, ContentGeneration(req));
                 return Json(new { hash = t.Hash, revision = t.Revision });
             }
             int epoch = int.Parse(req.Headers.GetValues(V5TransferProtocol.EpochHeader).Single());
@@ -101,7 +114,7 @@ public sealed class V5FilePersistenceTests
             if (hook is not null) await hook();
             if (p.Contains("chunks/") && req.Method == HttpMethod.Get)
             {
-                var t = await srv.DownloadChunkAsync(name, user, id, i, ct, epoch);
+                var t = await srv.DownloadChunkAsync(name, user, id, i, ct, epoch, ContentGeneration(req));
                 return new HttpResponseMessage(HttpStatusCode.OK) { Content = new ByteArrayContent(t.Envelope) };
             }
             if (p.Contains("chunks/") && req.Method == HttpMethod.Put)
@@ -184,6 +197,140 @@ public sealed class V5FilePersistenceTests
         await Assert.ThrowsAsync<E2eeCatalogConflictException>(() => srv.RewrapFileKeysAsync(name, user,
             new E2eeRewrapFileKeysRequest([], confirmed.Revision)));
         await api.ReleaseWriteLeaseAsync(vol.Name, fileId, lease);
+    }
+
+    [Fact]
+    public async Task ReadHandleRejectsACommittedReplacementButIgnoresUnrelatedFiles()
+    {
+        (var provider, _) = TestHelper.BuildTestServices();
+        await using var lifetime = (IAsyncDisposable)provider;
+        using var scope = provider.CreateScope();
+        var sp = scope.ServiceProvider;
+        var group = sp.GetRequiredService<GroupService>();
+        var srv = sp.GetRequiredService<V5TransportService>();
+        await sp.GetRequiredService<AccountService>().CreateUserAsync(user, Guid.NewGuid().ToString("N"), "user");
+        await group.CreateGroupAsync(name, user);
+        var vol = await srv.CreateGroupVolumeAsync(name, user,
+            new CreateGroupE2eeVolumeRequest(name, new VolumeHeader.UserWrappedKey(), 4096));
+        byte[] masterKey = RandomNumberGenerator.GetBytes(32);
+        byte[] original = Enumerable.Repeat((byte)65, 8192).ToArray();
+        byte[] replacement = Enumerable.Repeat((byte)66, 8192).ToArray();
+        using var adapter = new ServiceAdapter(srv);
+        using var http = new HttpClient(adapter) { BaseAddress = new Uri("https://local.invalid/") };
+        var api = new CistaNasApiClient(http);
+        using var state = new E2eeSession();
+        state.StoreKey(vol.Name, masterKey.ToArray(), 4096);
+        var mobile = new E2eeFileTransferService(api, state);
+        await mobile.UploadAsync(vol.Name, "integrity.bin", new MemoryStream(original), original.Length);
+
+        using var reader = new E2eeFileSystem(api, vol.Name, 4096, new E2eeKeyRing(masterKey.ToArray()));
+        await using var readHandle = await reader.OpenFileAsync("integrity.bin", E2eeFileAccess.Read);
+        var before = Assert.Single(await api.ListFilesAsync(vol.Name));
+
+        using (var writer = new E2eeFileSystem(api, vol.Name, 4096, new E2eeKeyRing(masterKey.ToArray())))
+        {
+            await using var writeHandle = await writer.OpenFileAsync("integrity.bin", E2eeFileAccess.ReadWrite);
+            await writeHandle.WriteAsync(replacement, 0);
+        }
+
+        await Assert.ThrowsAsync<V5ReadIntegrityChangedException>(() => readHandle.ReadAsync(new byte[1], 0).AsTask());
+        var after = Assert.Single(await api.ListFilesAsync(vol.Name));
+        Assert.True(after.ContentGeneration > before.ContentGeneration);
+        var current = await api.DownloadChunkAsync(vol.Name, after.FileId, 0,
+            contentGeneration: after.ContentGeneration);
+        Assert.NotEmpty(current.Data);
+
+        // A catalog revision caused by an unrelated file must not invalidate this file's snapshot.
+        await mobile.UploadAsync(vol.Name, "unrelated.bin", new MemoryStream(new byte[] { 7 }), 1);
+        var unaffected = await api.DownloadChunkAsync(vol.Name, after.FileId, 0,
+            contentGeneration: after.ContentGeneration);
+        Assert.Equal(current.Data, unaffected.Data);
+    }
+
+    [Fact]
+    public async Task SameReadWriteHandleUsesCommittedGenerationAfterFlush()
+    {
+        (var provider, _) = TestHelper.BuildTestServices();
+        await using var lifetime = (IAsyncDisposable)provider;
+        using var scope = provider.CreateScope();
+        var sp = scope.ServiceProvider;
+        var group = sp.GetRequiredService<GroupService>();
+        var srv = sp.GetRequiredService<V5TransportService>();
+        await sp.GetRequiredService<AccountService>().CreateUserAsync(user, Guid.NewGuid().ToString("N"), "user");
+        await group.CreateGroupAsync(name, user);
+        var vol = await srv.CreateGroupVolumeAsync(name, user,
+            new CreateGroupE2eeVolumeRequest(name, new VolumeHeader.UserWrappedKey(), 4096));
+        byte[] masterKey = RandomNumberGenerator.GetBytes(32);
+        using var adapter = new ServiceAdapter(srv);
+        using var http = new HttpClient(adapter) { BaseAddress = new Uri("https://local.invalid/") };
+        var api = new CistaNasApiClient(http);
+        using var state = new E2eeSession();
+        state.StoreKey(vol.Name, masterKey.ToArray(), 4096);
+        var mobile = new E2eeFileTransferService(api, state);
+        await mobile.UploadAsync(vol.Name, "same-handle.bin", new MemoryStream(new byte[4096]), 4096);
+
+        using var fs = new E2eeFileSystem(api, vol.Name, 4096, new E2eeKeyRing(masterKey.ToArray()));
+        await using var handle = await fs.OpenFileAsync("same-handle.bin", E2eeFileAccess.ReadWrite);
+        await handle.WriteAsync(new byte[] { 7 }, 0);
+        E2eeFileHandle? concurrent = null;
+        adapter.BeforeNextTransfer = async () =>
+            concurrent = await fs.OpenFileAsync("same-handle.bin", E2eeFileAccess.Read);
+        long oldGeneration = handle.ContentGeneration;
+        await handle.FlushAsync();
+        await using var pinned = Assert.IsType<E2eeFileHandle>(concurrent);
+        Assert.Equal(oldGeneration, pinned.ContentGeneration);
+        await Assert.ThrowsAsync<V5ReadIntegrityChangedException>(() => pinned.ReadAsync(new byte[1], 0).AsTask());
+        byte[] result = new byte[1];
+        await handle.ReadAsync(result, 0);
+        Assert.Equal(7, result[0]);
+    }
+
+    [Fact]
+    public async Task LegacyDokanV5WriterFinalizesWithCatalogRevision()
+    {
+        (var provider, _) = TestHelper.BuildTestServices();
+        await using var lifetime = (IAsyncDisposable)provider;
+        using var scope = provider.CreateScope();
+        var sp = scope.ServiceProvider;
+        var group = sp.GetRequiredService<GroupService>();
+        var srv = sp.GetRequiredService<V5TransportService>();
+        await sp.GetRequiredService<AccountService>().CreateUserAsync(user, Guid.NewGuid().ToString("N"), "user");
+        await group.CreateGroupAsync(name, user);
+        var vol = await srv.CreateGroupVolumeAsync(name, user,
+            new CreateGroupE2eeVolumeRequest(name, new VolumeHeader.UserWrappedKey(), 4096));
+        byte[] masterKey = RandomNumberGenerator.GetBytes(32);
+        using var adapter = new ServiceAdapter(srv);
+        using var http = new HttpClient(adapter) { BaseAddress = new Uri("https://local.invalid/") };
+        var api = new CistaNasApiClient(http);
+        using var state = new E2eeSession();
+        state.StoreKey(vol.Name, masterKey.ToArray(), 4096);
+        var mobile = new E2eeFileTransferService(api, state);
+        await mobile.UploadAsync(vol.Name, "dokan.bin", new MemoryStream(new byte[4096]), 4096);
+        var before = Assert.Single(await api.ListFilesAsync(vol.Name));
+
+        using var fs = new CistaNasFileSystem(api, masterKey.ToArray(), vol.Name, chunkSize: 4096);
+        var writeState = new CistaNasFileSystem.E2eeChunkWriteState(fs, "dokan.bin", before.FileId);
+        try
+        {
+            writeState.Write(new byte[] { 9 }, 0, 1, 0);
+            fs.UploadWriteState(writeState);
+            Assert.Equal(Assert.Single(await api.ListFilesAsync(vol.Name)).ContentGeneration, writeState.ExistingContentGeneration);
+        }
+        finally { writeState.Dispose(); }
+
+        var after = Assert.Single(await api.ListFilesAsync(vol.Name));
+        Assert.True(after.ContentGeneration > before.ContentGeneration);
+
+        var newState = new CistaNasFileSystem.E2eeChunkWriteState(fs, "dokan-new.bin", null);
+        try
+        {
+            newState.Write(new byte[] { 4, 5, 6 }, 0, 3, 0);
+            fs.UploadWriteState(newState);
+            var created = (await api.ListFilesAsync(vol.Name)).Single(f => f.FileId == newState.ExistingFileId);
+            Assert.Equal(created.ContentGeneration, newState.ExistingContentGeneration);
+        }
+        finally { newState.Dispose(); }
+        Assert.Equal(2, (await api.ListFilesAsync(vol.Name)).Count);
     }
 
     [Fact]
@@ -331,6 +478,197 @@ public sealed class V5FilePersistenceTests
         Assert.Contains(entries, e => e.Name.StartsWith("conflict-", StringComparison.Ordinal));
         Assert.Contains(entries, e => e.Id == duplicate.FileId);
         Assert.Contains(entries, e => e.Id == survivor.FileId);
+    }
+
+    [Fact]
+    public async Task DokanCleanupDeletesAFileCreatedByTheSamePendingHandle()
+    {
+        (var provider, _) = TestHelper.BuildTestServices();
+        await using var lifetime = (IAsyncDisposable)provider;
+        using var scope = provider.CreateScope();
+        var sp = scope.ServiceProvider;
+        var group = sp.GetRequiredService<GroupService>();
+        var srv = sp.GetRequiredService<V5TransportService>();
+        await sp.GetRequiredService<AccountService>().CreateUserAsync(user, Guid.NewGuid().ToString("N"), "user");
+        await group.CreateGroupAsync(name, user);
+        var vol = await srv.CreateGroupVolumeAsync(name, user,
+            new CreateGroupE2eeVolumeRequest(name, new VolumeHeader.UserWrappedKey(), 4096));
+        byte[] mk = RandomNumberGenerator.GetBytes(32);
+        using var adapter = new ServiceAdapter(srv);
+        using var http = new HttpClient(adapter) { BaseAddress = new Uri("https://local.invalid/") };
+        var api = new CistaNasApiClient(http);
+        using var fs = new E2eeFileSystem(api, vol.Name, 4096, new E2eeKeyRing(mk));
+        using var dokan = new CistaNAS.Client.CistaNasE2eeDokanFileSystem(fs);
+        var info = new E2eeDiffAppendTests.StubFileInfo { DeletePending = true };
+        var access = DokanNet.FileAccess.WriteData | DokanNet.FileAccess.GenericWrite;
+
+        Assert.Equal(DokanNet.DokanResult.Success, dokan.CreateFile("pending.bin", access,
+            FileShare.ReadWrite | FileShare.Delete, FileMode.CreateNew, FileOptions.None,
+            FileAttributes.Normal, info));
+        Assert.Equal(DokanNet.DokanResult.Success,
+            dokan.WriteFile("pending.bin", [7, 8, 9], out int written, 0, info));
+        Assert.Equal(3, written);
+        Assert.Equal(DokanNet.DokanResult.Success, dokan.DeleteFile("pending.bin", info));
+        dokan.Cleanup("pending.bin", info);
+
+        Assert.Empty(await api.ListFilesAsync(vol.Name));
+    }
+
+    [Fact]
+    public async Task DokanRenameReusesTheLeaseOfAnOpenWriter()
+    {
+        (var provider, _) = TestHelper.BuildTestServices();
+        await using var lifetime = (IAsyncDisposable)provider;
+        using var scope = provider.CreateScope();
+        var sp = scope.ServiceProvider;
+        var group = sp.GetRequiredService<GroupService>();
+        var srv = sp.GetRequiredService<V5TransportService>();
+        await sp.GetRequiredService<AccountService>().CreateUserAsync(user, Guid.NewGuid().ToString("N"), "user");
+        await group.CreateGroupAsync(name, user);
+        var vol = await srv.CreateGroupVolumeAsync(name, user,
+            new CreateGroupE2eeVolumeRequest(name, new VolumeHeader.UserWrappedKey(), 4096));
+        byte[] mk = RandomNumberGenerator.GetBytes(32);
+        byte[] plain = [1, 2, 3];
+        using var adapter = new ServiceAdapter(srv);
+        using var http = new HttpClient(adapter) { BaseAddress = new Uri("https://local.invalid/") };
+        var api = new CistaNasApiClient(http);
+        using var state = new E2eeSession();
+        state.StoreKey(vol.Name, mk.ToArray(), 4096);
+        var mobile = new E2eeFileTransferService(api, state);
+        await mobile.UploadAsync(vol.Name, "source.bin", new MemoryStream(plain), plain.Length);
+        using var fs = new E2eeFileSystem(api, vol.Name, 4096, new E2eeKeyRing(mk));
+        using var dokan = new CistaNAS.Client.CistaNasE2eeDokanFileSystem(fs);
+        var info = new E2eeDiffAppendTests.StubFileInfo();
+        var access = DokanNet.FileAccess.WriteData | DokanNet.FileAccess.GenericWrite;
+
+        Assert.Equal(DokanNet.DokanResult.Success, dokan.CreateFile("source.bin", access,
+            FileShare.ReadWrite | FileShare.Delete, FileMode.Open, FileOptions.None,
+            FileAttributes.Normal, info));
+        Assert.Equal(DokanNet.DokanResult.Success,
+            dokan.MoveFile("source.bin", "renamed.bin", false, info));
+        dokan.Cleanup("renamed.bin", info);
+
+        Assert.Null(await fs.GetEntryAsync("source.bin"));
+        Assert.NotNull(await fs.GetEntryAsync("renamed.bin"));
+    }
+
+    [Fact]
+    public async Task DokanShareModePreventsConflictingOpenUntilCleanup()
+    {
+        (var provider, _) = TestHelper.BuildTestServices();
+        await using var lifetime = (IAsyncDisposable)provider;
+        using var scope = provider.CreateScope();
+        var sp = scope.ServiceProvider;
+        var group = sp.GetRequiredService<GroupService>();
+        var srv = sp.GetRequiredService<V5TransportService>();
+        await sp.GetRequiredService<AccountService>().CreateUserAsync(user, Guid.NewGuid().ToString("N"), "user");
+        await group.CreateGroupAsync(name, user);
+        var vol = await srv.CreateGroupVolumeAsync(name,
+            user, new CreateGroupE2eeVolumeRequest(name, new VolumeHeader.UserWrappedKey(), 4096));
+        byte[] mk = RandomNumberGenerator.GetBytes(32);
+        using var adapter = new ServiceAdapter(srv);
+        using var http = new HttpClient(adapter) { BaseAddress = new Uri("https://local.invalid/") };
+        var api = new CistaNasApiClient(http);
+        using var state = new E2eeSession();
+        state.StoreKey(vol.Name, mk.ToArray(), 4096);
+        await new E2eeFileTransferService(api, state).UploadAsync(
+            vol.Name, "shared.bin", new MemoryStream([1]), 1);
+        using var fs = new E2eeFileSystem(api, vol.Name, 4096, new E2eeKeyRing(mk));
+        using var dokan = new CistaNAS.Client.CistaNasE2eeDokanFileSystem(fs);
+        var first = new E2eeDiffAppendTests.StubFileInfo();
+        var second = new E2eeDiffAppendTests.StubFileInfo();
+
+        Assert.Equal(DokanNet.DokanResult.Success, dokan.CreateFile("shared.bin",
+            DokanNet.FileAccess.ReadData, FileShare.None, FileMode.Open, FileOptions.None,
+            FileAttributes.Normal, first));
+        Assert.Equal(DokanNet.DokanResult.SharingViolation, dokan.CreateFile("shared.bin",
+            DokanNet.FileAccess.ReadData, FileShare.Read, FileMode.Open, FileOptions.None,
+            FileAttributes.Normal, second));
+        dokan.Cleanup("shared.bin", first);
+        Assert.Equal(DokanNet.DokanResult.Success, dokan.CreateFile("shared.bin",
+            DokanNet.FileAccess.ReadData, FileShare.Read, FileMode.Open, FileOptions.None,
+            FileAttributes.Normal, second));
+        dokan.Cleanup("shared.bin", second);
+
+        foreach (var open in new[] { first, second })
+            Assert.Equal(DokanNet.DokanResult.Success, dokan.CreateFile("shared.bin",
+                DokanNet.FileAccess.ReadData, FileShare.Read | FileShare.Delete, FileMode.Open,
+                FileOptions.None, FileAttributes.Normal, open));
+        Assert.Equal(DokanNet.DokanResult.Success, dokan.MoveFile("shared.bin", "moved.bin", false, first));
+        dokan.Cleanup("shared.bin", first);
+        Assert.Equal(DokanNet.DokanResult.SharingViolation, dokan.CreateFile("moved.bin",
+            DokanNet.FileAccess.WriteData, FileShare.ReadWrite, FileMode.Open, FileOptions.None,
+            FileAttributes.Normal, first));
+        second.DeletePending = true;
+        Assert.Equal(DokanNet.DokanResult.Success, dokan.DeleteFile("shared.bin", second));
+        dokan.Cleanup("shared.bin", second);
+        Assert.Empty(await api.ListFilesAsync(vol.Name));
+    }
+
+    [Fact]
+    public async Task DokanReadOnlyOpenOrCreateCreatesAnEmptyFile()
+    {
+        (var provider, _) = TestHelper.BuildTestServices();
+        await using var lifetime = (IAsyncDisposable)provider;
+        using var scope = provider.CreateScope();
+        var sp = scope.ServiceProvider;
+        var group = sp.GetRequiredService<GroupService>();
+        var srv = sp.GetRequiredService<V5TransportService>();
+        await sp.GetRequiredService<AccountService>().CreateUserAsync(user, Guid.NewGuid().ToString("N"), "user");
+        await group.CreateGroupAsync(name, user);
+        var vol = await srv.CreateGroupVolumeAsync(name, user,
+            new CreateGroupE2eeVolumeRequest(name, new VolumeHeader.UserWrappedKey(), 4096));
+        byte[] mk = RandomNumberGenerator.GetBytes(32);
+        using var adapter = new ServiceAdapter(srv);
+        using var http = new HttpClient(adapter) { BaseAddress = new Uri("https://local.invalid/") };
+        var api = new CistaNasApiClient(http);
+        using var fs = new E2eeFileSystem(api, vol.Name, 4096, new E2eeKeyRing(mk));
+        using var dokan = new CistaNAS.Client.CistaNasE2eeDokanFileSystem(fs);
+        var info = new E2eeDiffAppendTests.StubFileInfo();
+
+        Assert.Equal(DokanNet.DokanResult.Success, dokan.CreateFile("empty.bin",
+            DokanNet.FileAccess.ReadData, FileShare.Read, FileMode.OpenOrCreate,
+            FileOptions.None, FileAttributes.Normal, info));
+        Assert.Equal(DokanNet.DokanResult.Success,
+            dokan.ReadFile("empty.bin", new byte[1], out int bytesRead, 0, info));
+        Assert.Equal(0, bytesRead);
+        dokan.Cleanup("empty.bin", info);
+
+        var saved = Assert.Single(await api.ListFilesAsync(vol.Name));
+        Assert.Equal(0, saved.EncryptedLength - E2eeCrypto.SaltSize - saved.ChunkCount * E2eeCrypto.ChunkOverhead);
+    }
+
+    [Fact]
+    public async Task DokanCleanupCommitsPendingDeleteForAnOpenFile()
+    {
+        (var provider, _) = TestHelper.BuildTestServices();
+        await using var lifetime = (IAsyncDisposable)provider;
+        using var scope = provider.CreateScope();
+        var sp = scope.ServiceProvider;
+        var group = sp.GetRequiredService<GroupService>();
+        var srv = sp.GetRequiredService<V5TransportService>();
+        await sp.GetRequiredService<AccountService>().CreateUserAsync(user, Guid.NewGuid().ToString("N"), "user");
+        await group.CreateGroupAsync(name, user);
+        var vol = await srv.CreateGroupVolumeAsync(name, user, new CreateGroupE2eeVolumeRequest(name, new VolumeHeader.UserWrappedKey(), 4096));
+        byte[] mk = RandomNumberGenerator.GetBytes(32);
+        byte[] plain = Enumerable.Repeat((byte)65, 4096).ToArray();
+        using var adapter = new ServiceAdapter(srv);
+        using var http = new HttpClient(adapter) { BaseAddress = new Uri("https://local.invalid/") };
+        var api = new CistaNasApiClient(http);
+        using var state = new E2eeSession();
+        state.StoreKey(vol.Name, mk.ToArray(), 4096);
+        var mobile = new E2eeFileTransferService(api, state);
+        await mobile.UploadAsync(vol.Name, "delete.bin", new MemoryStream(plain), plain.Length);
+        using var fs = new E2eeFileSystem(api, vol.Name, 4096, new E2eeKeyRing(mk.ToArray()));
+        using var dokan = new CistaNAS.Client.CistaNasE2eeDokanFileSystem(fs);
+        var info = new E2eeDiffAppendTests.StubFileInfo { DeletePending = true };
+
+        Assert.Equal(DokanNet.DokanResult.Success, dokan.CreateFile("delete.bin", DokanNet.FileAccess.ReadData,
+            FileShare.ReadWrite | FileShare.Delete, FileMode.Open, FileOptions.None, FileAttributes.Normal, info));
+        Assert.Equal(DokanNet.DokanResult.Success, dokan.DeleteFile("delete.bin", info));
+        dokan.Cleanup("delete.bin", info);
+
+        Assert.Empty(await api.ListFilesAsync(vol.Name));
     }
 
     [Fact]

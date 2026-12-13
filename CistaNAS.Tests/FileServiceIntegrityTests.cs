@@ -15,7 +15,7 @@ public sealed class FileServiceIntegrityTests(ITestOutputHelper output)
     [InlineData(true)]
     public async Task RepeatedLocalPatches_ReuseFreeExtents_AndBoundPhysicalSize(bool encrypted)
     {
-        await using var fixture = await Fixture.CreateAsync(false, encrypted);
+        await using var fixture = await Fixture.CreateAsync(false, encrypted, PatchChunkSize(32 * 1024));
         byte[] expected = Enumerable.Repeat((byte)0xA5, 512 * 1024).ToArray();
         await fixture.UploadAsync("large.bin", expected);
         for (int i = 0; i < 8; i++)
@@ -91,7 +91,7 @@ public sealed class FileServiceIntegrityTests(ITestOutputHelper output)
     [InlineData(true)]
     public async Task LargeLocalPartialUpdates_ReportCost_AndKeepStorageBounded(bool encrypted)
     {
-        await using var fixture = await Fixture.CreateAsync(false, encrypted);
+        await using var fixture = await Fixture.CreateAsync(false, encrypted, PatchChunkSize(256 * 1024));
         byte[] expected = Enumerable.Repeat((byte)0xA5, 16 * 1024 * 1024).ToArray();
         await fixture.UploadAsync("large.bin", expected);
         var timer = System.Diagnostics.Stopwatch.StartNew();
@@ -483,6 +483,10 @@ public sealed class FileServiceIntegrityTests(ITestOutputHelper output)
         public void RemoveLock(string path) => inner.RemoveLock(path);
     }
 
+    // PRs still patch multi-chunk files. Keep the 4 KiB stress profile on push and locally.
+    private static int PatchChunkSize(int prSize) =>
+        Environment.GetEnvironmentVariable("CISTANAS_PR_PATCH_TESTS") == "1" ? prSize : 4096;
+
     private sealed class Fixture : IAsyncDisposable
     {
         private readonly IServiceProvider _services;
@@ -498,11 +502,11 @@ public sealed class FileServiceIntegrityTests(ITestOutputHelper output)
         public bool IsChunked => _volumes.IsChunkMode(Volume);
         public long PhysicalLength => new FileInfo(Path.Combine(_root, Volume, "volume.dat")).Length;
 
-        private Fixture(bool chunked)
+        private Fixture(bool chunked, int chunkSize)
         {
             (_services, _root) = TestHelper.BuildTestServices(new VolumeOptions
             {
-                ChunkStorage = chunked ? "auto" : "local", ServerChunkSize = 4096, SectorSize = 512,
+                ChunkStorage = chunked ? "auto" : "local", ServerChunkSize = chunkSize, SectorSize = 512,
                 KdfIterations = 10000, KdfMemoryKiB = 8192, KdfTimeCost = 1, KdfParallelism = 1,
             }, new StorageOptions { Provider = chunked ? "s3" : "local" });
             _volumes = _services.GetRequiredService<VolumeService>();
@@ -510,9 +514,9 @@ public sealed class FileServiceIntegrityTests(ITestOutputHelper output)
             Files = new FileService(_volumes, new JournalService(Storage), Storage, new S3ChunkStore(Storage));
         }
 
-        public static async Task<Fixture> CreateAsync(bool chunked, bool encrypted)
+        public static async Task<Fixture> CreateAsync(bool chunked, bool encrypted, int chunkSize = 4096)
         {
-            var fixture = new Fixture(chunked);
+            var fixture = new Fixture(chunked, chunkSize);
             await fixture._volumes.CreateAsync(fixture.Volume, "testuser", "testpw", encrypted);
             return fixture;
         }

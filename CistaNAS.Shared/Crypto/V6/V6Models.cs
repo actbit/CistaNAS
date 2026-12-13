@@ -30,7 +30,6 @@ public sealed record V6TransportChunkContext(
             throw new InvalidDataException($"未知の v6 transport cipher suite です: {CipherSuiteId}");
     }
 }
-
 public sealed class V6TransportEnvelope
 {
     public required V6TransportChunkContext Context { get; init; }
@@ -38,4 +37,3 @@ public sealed class V6TransportEnvelope
     public required byte[] Ciphertext { get; init; }
     public required byte[] Tag { get; init; }
 }
-

@@ -17,4 +17,3 @@ public sealed record V6TransportKeyResponse(
     byte[] Nonce,
     byte[] Ciphertext,
     byte[] Tag);
-

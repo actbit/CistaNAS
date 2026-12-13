@@ -87,7 +87,7 @@ public sealed class StreamingFileServiceTests
         await new E2eeFileTransferService(api, session).UploadAsync("vol", "clip.mp4", input, length);
         using var content = await new StreamingFileService(api, session).OpenE2eeFileAsync("vol", "clip.mp4", server.LastCreated!);
         Assert.Equal(length, content.Length);
-        Assert.Equal(new[] { 0 }, server.DownloadRequests);
+        Assert.Equal(Enumerable.Range(0, server.LastCreated!.ChunkCount), server.DownloadRequests);
         var plainField = content.GetType().GetField("_plain", BindingFlags.NonPublic | BindingFlags.Instance)!;
         var first = (byte[])plainField.GetValue(content)!;
         foreach (long offset in new long[] { 50000, 1020, 0, Math.Max(0, length - 3), length, length + 1 })
@@ -148,6 +148,26 @@ public sealed class StreamingFileServiceTests
         byte[] result = Enumerable.Repeat((byte)42, 100).ToArray();
         await Assert.ThrowsAnyAsync<CryptographicException>(() => content.ReadAsync(1000, result).AsTask());
         Assert.All(result, b => Assert.Equal(0, b));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task TamperedLaterChunk_IsRejectedBeforeViewerOpen(bool v2)
+    {
+        using var server = new FakeE2eeServer();
+        using var http = new HttpClient(server) { BaseAddress = new Uri("http://test/") };
+        using var session = new E2eeSession();
+        session.StoreKey("vol", E2eeCrypto.GenerateMasterKey(), 1024);
+        if (v2) session.StoreV2State("vol", Guid.NewGuid().ToString("N"),
+            new Dictionary<int, byte[]> { [1] = E2eeV2.GenerateGroupKey() });
+        var api = new CistaNasApiClient(http);
+        using var input = new MemoryStream(RandomNumberGenerator.GetBytes(3000));
+        await new E2eeFileTransferService(api, session).UploadAsync("vol", "clip.mp4", input, input.Length);
+        server.CorruptChunk(server.LastCreated!.FileId, 1);
+
+        await Assert.ThrowsAnyAsync<CryptographicException>(() =>
+            new StreamingFileService(api, session).OpenE2eeFileAsync("vol", "clip.mp4", server.LastCreated!));
     }
 
     [Fact]

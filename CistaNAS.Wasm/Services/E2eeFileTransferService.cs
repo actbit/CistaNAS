@@ -50,7 +50,11 @@ public sealed class E2eeFileTransferService(E2eeApiClient api, E2eeInterop e2ee)
                     await content.ReadExactlyAsync(buffer, ct);
                     string encB64 = await e2ee.EncryptChunk(buffer, masterKeyHandle, i, fileSaltB64, isFirstChunk: i == 0);
                     byte[] encBytes = Convert.FromBase64String(encB64);
-                    await api.UploadChunkAsync(volumeName, entry.FileId, i, encBytes, writeLease, ct);
+                    try
+                    {
+                        await api.UploadChunkAsync(volumeName, entry.FileId, i, encBytes, writeLease, ct);
+                    }
+                    finally { CryptographicOperations.ZeroMemory(encBytes); }
                 }
                 finally { CryptographicOperations.ZeroMemory(buffer); }
                 bytesRemaining -= readLen;
@@ -86,18 +90,19 @@ public sealed class E2eeFileTransferService(E2eeApiClient api, E2eeInterop e2ee)
     /// Dokan 差分保存で再暗号化されたチャンク (revision >= 1) にも対応。</summary>
     public Task<byte[]> DownloadAsync(string volumeName, string fileId,
         int chunkCount, string masterKeyHandle,
-        IProgress<double>? progress = null, CancellationToken ct = default)
+        IProgress<double>? progress = null, CancellationToken ct = default,
+        long? contentGeneration = null)
         => DownloadChunksAsync(volumeName, fileId, chunkCount,
             (data, index, revision, epoch, salt) => e2ee.DecryptChunk(
                 Convert.ToBase64String(data), masterKeyHandle, index, salt, revision),
-            null, progress, ct);
+            null, progress, ct, contentGeneration);
 
     public Task<byte[]> DownloadAsync(string volumeName, E2eeFileEntry entry, string masterKeyHandle,
         IProgress<double>? progress = null, CancellationToken ct = default)
         => DownloadChunksAsync(volumeName, entry.FileId, entry.ChunkCount,
             (data, index, revision, epoch, salt) => e2ee.DecryptChunk(
                 Convert.ToBase64String(data), masterKeyHandle, index, salt, revision),
-            GetPlainLength(entry), progress, ct);
+            GetPlainLength(entry), progress, ct, entry.ContentGeneration);
 
     // ---- crypto format v2（共有 GroupKey epoch / per-file DEK）----
 
@@ -161,7 +166,11 @@ public sealed class E2eeFileTransferService(E2eeApiClient api, E2eeInterop e2ee)
                         revision: 0, keyContext.KeyEpoch, keyContext.VolumeId, entry.FileId,
                         fileSaltB64, isFirstChunk: i == 0);
                     byte[] encBytes = Convert.FromBase64String(encB64);
-                    await api.UploadChunkAsync(volumeName, entry.FileId, i, encBytes, writeLease, ct, keyContext.KeyEpoch);
+                    try
+                    {
+                        await api.UploadChunkAsync(volumeName, entry.FileId, i, encBytes, writeLease, ct, keyContext.KeyEpoch);
+                    }
+                    finally { CryptographicOperations.ZeroMemory(encBytes); }
                 }
                 finally { CryptographicOperations.ZeroMemory(buffer); }
                 bytesRemaining -= readLen;
@@ -208,7 +217,7 @@ public sealed class E2eeFileTransferService(E2eeApiClient api, E2eeInterop e2ee)
             (data, index, revision, epoch, salt) => e2ee.DecryptChunkV2(
                 Convert.ToBase64String(data), fileKeyB64, index, revision,
                 epoch > 0 ? epoch : entry.KeyEpoch, volumeId, entry.FileId, salt),
-            expectedLength, progress, ct);
+            expectedLength, progress, ct, entry.ContentGeneration);
     }
 
     internal static long GetPlainLength(E2eeFileEntry entry)
@@ -221,7 +230,8 @@ public sealed class E2eeFileTransferService(E2eeApiClient api, E2eeInterop e2ee)
 
     private async Task<byte[]> DownloadChunksAsync(string volumeName, string fileId, int chunkCount,
         Func<byte[], int, int, int, string, Task<byte[]>> decrypt,
-        long? expectedLength, IProgress<double>? progress, CancellationToken ct)
+        long? expectedLength, IProgress<double>? progress, CancellationToken ct,
+        long? contentGeneration = null)
     {
         ct.ThrowIfCancellationRequested();
         if (chunkCount is <= 0 or > 100000) throw new InvalidDataException("チャンク数が不正です。");
@@ -233,15 +243,24 @@ public sealed class E2eeFileTransferService(E2eeApiClient api, E2eeInterop e2ee)
             for (int i = 0; i < chunkCount; i++)
             {
                 ct.ThrowIfCancellationRequested();
-                var (data, revision, epoch) = await api.DownloadChunkAsync(volumeName, fileId, i, ct);
-                ct.ThrowIfCancellationRequested();
-                if (i == 0)
+                var (data, revision, epoch) = await api.DownloadChunkAsync(
+                    volumeName, fileId, i, ct, contentGeneration);
+                byte[] plain;
+                try
                 {
-                    if (data.Length < E2eeCrypto.SaltSize + E2eeCrypto.ChunkOverhead)
-                        throw new InvalidDataException("チャンク 0 が不正です（fileSalt を含みません）。");
-                    salt = Convert.ToBase64String(data, 0, E2eeCrypto.SaltSize);
+                    ct.ThrowIfCancellationRequested();
+                    if (i == 0)
+                    {
+                        if (data.Length < E2eeCrypto.SaltSize + E2eeCrypto.ChunkOverhead)
+                            throw new InvalidDataException("チャンク 0 が不正です（fileSalt を含みません）。");
+                        salt = Convert.ToBase64String(data, 0, E2eeCrypto.SaltSize);
+                    }
+                    plain = await decrypt(data, i, revision, epoch, salt);
                 }
-                byte[] plain = await decrypt(data, i, revision, epoch, salt);
+                finally
+                {
+                    CryptographicOperations.ZeroMemory(data);
+                }
                 chunks.Add(plain);
                 ct.ThrowIfCancellationRequested();
                 total += plain.Length;

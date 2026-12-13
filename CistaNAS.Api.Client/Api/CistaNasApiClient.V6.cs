@@ -175,7 +175,8 @@ public static class CistaNasApiClientV6
 
         async Task<bool> SendAsync(V6ClientGroupTransportKey groupKey)
         {
-            using var slot = await V6TransferBuffer.EnterAsync(ct);
+            using var slot = await V6TransferBuffer.EnterAsync(
+                checked(innerE2eeChunk.Length * 2 + V6Constants.MaxTransportEnvelopeOverhead), ct);
             var context = new V6TransportChunkContext(
                 groupName, volumeId, fileId, chunkIndex, revision,
                 e2eeKeyEpoch, groupKey.KeyEpoch, innerE2eeChunk.Length);
@@ -207,17 +208,21 @@ public static class CistaNasApiClientV6
         this CistaNasApiClient client,
         V6ClientGroupTransportKey groupKey,
         string groupName, string volumeId, string fileId, int chunkIndex,
-        CancellationToken ct = default, int? maxBytes = null)
+        CancellationToken ct = default, int? maxBytes = null, long? contentGeneration = null)
     {
         return await V6TransferProtocol.OnceWithRefreshAsync(groupKey, k => k.KeyEpoch,
             () => client.GetV6GroupTransportKeyAsync(groupName, ct), SendAsync);
 
         async Task<V6DownloadedChunk> SendAsync(V6ClientGroupTransportKey groupKey)
         {
-            using var slot = await V6TransferBuffer.EnterAsync(ct);
+            int envelopeBudget = Math.Min(maxBytes ?? V6Constants.MaxEnvelopeLength,
+                V6Constants.MaxEnvelopeLength);
+            using var slot = await V6TransferBuffer.EnterAsync(checked(envelopeBudget * 2), ct);
             using var request = new HttpRequestMessage(HttpMethod.Get,
                 $"/api/v6/groups/{Uri.EscapeDataString(groupName)}/files/{Uri.EscapeDataString(fileId)}/chunks/{chunkIndex}");
             V6TransferProtocol.SetEpoch(request, groupKey.KeyEpoch);
+            if (contentGeneration.HasValue)
+                V6TransferProtocol.SetContentGeneration(request, contentGeneration.Value);
             using var response = await client._http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, ct);
             await V6TransferProtocol.CheckResponseAsync(response, ct);
             byte[] envelope = await V6TransferBuffer.ReadAsync(response.Content, maxBytes, ct);
@@ -310,7 +315,6 @@ public static class CistaNasApiClientV6
         byte[] Ciphertext,
         byte[] Tag);
 }
-
 public sealed class V6ClientGroupTransportKey : IDisposable
 {
     public string GroupName { get; }
@@ -347,4 +351,3 @@ public sealed class V6DownloadedChunk : IDisposable
 
     public void Dispose() => CryptographicOperations.ZeroMemory(InnerE2eeChunk);
 }
-

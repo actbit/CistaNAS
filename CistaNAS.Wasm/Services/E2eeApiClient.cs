@@ -1,6 +1,7 @@
 using Microsoft.AspNetCore.Components.WebAssembly.Http;
 using System.Net.Http.Json;
 using System.Security.Cryptography;
+using CistaNAS.Shared.Crypto;
 using CistaNAS.Shared.Crypto.V5;
 using CistaNAS.Shared.Crypto.V6;
 using CistaNAS.Wasm.Models;
@@ -84,16 +85,21 @@ public sealed class E2eeApiClient
 
     /// <summary>チャンクダウンロード。AAD 検証に必要な X-Chunk-Revision と、v2 復号に必要な
     /// X-Chunk-KeyEpoch（チャンク暗号化時の keyEpoch、旧サーバーでは欠如 → 0）も返す。</summary>
-    public async Task<(byte[] Data, int Revision, int KeyEpoch)> DownloadChunkAsync(string volumeName, string fileId, int chunkIndex, CancellationToken ct = default)
+    public async Task<(byte[] Data, int Revision, int KeyEpoch)> DownloadChunkAsync(
+        string volumeName, string fileId, int chunkIndex, CancellationToken ct = default,
+        long? contentGeneration = null)
     {
         if (GroupTransportRegistry.IsV6(volumeName))
-            return await DownloadV6ChunkAsync(volumeName, fileId, chunkIndex, ct);
+            return await DownloadV6ChunkAsync(volumeName, fileId, chunkIndex, ct, contentGeneration);
         if (GroupTransportRegistry.IsV5(volumeName))
-            return await DownloadV5ChunkAsync(volumeName, fileId, chunkIndex, ct);
+            return await DownloadV5ChunkAsync(volumeName, fileId, chunkIndex, ct, contentGeneration);
 
-        using var response = await _http.GetAsync(
-            $"/api/v1/e2ee/{Uri.EscapeDataString(volumeName)}/download-chunk/{Uri.EscapeDataString(fileId)}/{chunkIndex}", ct);
-        response.EnsureSuccessStatusCode();
+        using var request = new HttpRequestMessage(HttpMethod.Get,
+            $"/api/v1/e2ee/{Uri.EscapeDataString(volumeName)}/download-chunk/{Uri.EscapeDataString(fileId)}/{chunkIndex}");
+        if (contentGeneration.HasValue)
+            E2eeTransferProtocol.SetContentGeneration(request, contentGeneration.Value);
+        using var response = await _http.SendAsync(request, ct);
+        await E2eeTransferProtocol.CheckResponseAsync(response, ct);
         byte[] data = await response.Content.ReadAsByteArrayAsync(ct);
         int revision = 0;
         if (response.Headers.TryGetValues("X-Chunk-Revision", out var vals))
@@ -111,13 +117,25 @@ public sealed class E2eeApiClient
     }
 
     /// <summary>チャンクハッシュ取得。</summary>
-    public async Task<string?> GetChunkHashAsync(string volumeName, string fileId, int chunkIndex)
+    public async Task<string?> GetChunkHashAsync(string volumeName, string fileId, int chunkIndex,
+        long? contentGeneration = null, CancellationToken ct = default)
     {
-        var response = await _http.GetAsync(
+        using var request = new HttpRequestMessage(HttpMethod.Get,
             FileRoute(volumeName, $"files/{Uri.EscapeDataString(fileId)}/chunk-hash/{chunkIndex}",
                 legacyOperation: $"chunk-hash/{Uri.EscapeDataString(fileId)}/{chunkIndex}"));
+        bool v6 = GroupTransportRegistry.IsV6(volumeName);
+        bool group = GroupTransportRegistry.IsGroupVolume(volumeName);
+        if (contentGeneration is long generation)
+        {
+            if (v6) V6TransferProtocol.SetContentGeneration(request, generation);
+            else if (group) V5TransferProtocol.SetContentGeneration(request, generation);
+            else E2eeTransferProtocol.SetContentGeneration(request, generation);
+        }
+        using var response = await _http.SendAsync(request, ct);
         if (response.StatusCode == System.Net.HttpStatusCode.NotFound) return null;
-        response.EnsureSuccessStatusCode();
+        if (v6) await V6TransferProtocol.CheckResponseAsync(response, ct);
+        else if (group) await V5TransferProtocol.CheckResponseAsync(response, ct);
+        else await E2eeTransferProtocol.CheckResponseAsync(response, ct);
         var result = await response.Content.ReadFromJsonAsync<HashResponse>();
         return result?.Hash;
     }
@@ -223,7 +241,8 @@ public sealed class E2eeApiClient
         {
             if (transport.VolumeId != initial.VolumeId)
                 throw new InvalidDataException("転送中にボリュームが変更されました。");
-            using var slot = await V5TransferBuffer.EnterAsync(ct);
+            using var slot = await V5TransferBuffer.EnterAsync(
+                checked(innerChunk.Length * 2 + V5Constants.MaxTransportEnvelopeOverhead), ct);
             byte[] envelope = V5TransportChunkCrypto.Encrypt(
                 new V5TransportChunkContext(
                     transport.GroupName, transport.VolumeId, fileId, chunkIndex, Revision: 0,
@@ -253,7 +272,7 @@ public sealed class E2eeApiClient
     }
 
     private async Task<(byte[] Data, int Revision, int KeyEpoch)> DownloadV5ChunkAsync(
-        string volumeName, string fileId, int chunkIndex, CancellationToken ct)
+        string volumeName, string fileId, int chunkIndex, CancellationToken ct, long? contentGeneration)
     {
         using V5ClientTransport initial = await GetV5TransportAsync(volumeName, ct);
         return await V5TransferProtocol.OnceWithRefreshAsync(initial, k => k.KeyEpoch,
@@ -263,11 +282,14 @@ public sealed class E2eeApiClient
         {
             if (transport.VolumeId != initial.VolumeId)
                 throw new InvalidDataException("転送中にボリュームが変更されました。");
-            using var slot = await V5TransferBuffer.EnterAsync(ct);
+            using var slot = await V5TransferBuffer.EnterAsync(
+                checked(V5Constants.MaxEnvelopeLength * 2), ct);
             using var request = new HttpRequestMessage(HttpMethod.Get,
                 FileRoute(volumeName, $"files/{Uri.EscapeDataString(fileId)}/chunks/{chunkIndex}",
                     legacyOperation: $"download-chunk/{Uri.EscapeDataString(fileId)}/{chunkIndex}"));
             V5TransferProtocol.SetEpoch(request, transport.KeyEpoch);
+            if (contentGeneration.HasValue)
+                V5TransferProtocol.SetContentGeneration(request, contentGeneration.Value);
             request.SetBrowserResponseStreamingEnabled(true);
             using var response = await _http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, ct);
             await V5TransferProtocol.CheckResponseAsync(response, ct);
@@ -307,7 +329,8 @@ public sealed class E2eeApiClient
         {
             if (transport.VolumeId != initial.VolumeId)
                 throw new InvalidDataException("転送中にボリュームが変更されました。");
-            using var slot = await V6TransferBuffer.EnterAsync(ct);
+            using var slot = await V6TransferBuffer.EnterAsync(
+                checked(innerChunk.Length * 2 + V6Constants.MaxTransportEnvelopeOverhead), ct);
             byte[] envelope = V6TransportChunkCrypto.Encrypt(
                 new V6TransportChunkContext(
                     transport.GroupName, transport.VolumeId, fileId, chunkIndex, Revision: 0,
@@ -337,7 +360,7 @@ public sealed class E2eeApiClient
     }
 
     private async Task<(byte[] Data, int Revision, int KeyEpoch)> DownloadV6ChunkAsync(
-        string volumeName, string fileId, int chunkIndex, CancellationToken ct)
+        string volumeName, string fileId, int chunkIndex, CancellationToken ct, long? contentGeneration)
     {
         using V6ClientTransport initial = await GetV6TransportAsync(volumeName, ct);
         return await V6TransferProtocol.OnceWithRefreshAsync(initial, k => k.KeyEpoch,
@@ -347,11 +370,14 @@ public sealed class E2eeApiClient
         {
             if (transport.VolumeId != initial.VolumeId)
                 throw new InvalidDataException("転送中にボリュームが変更されました。");
-            using var slot = await V6TransferBuffer.EnterAsync(ct);
+            using var slot = await V6TransferBuffer.EnterAsync(
+                checked(V6Constants.MaxEnvelopeLength * 2), ct);
             using var request = new HttpRequestMessage(HttpMethod.Get,
                 FileRoute(volumeName, $"files/{Uri.EscapeDataString(fileId)}/chunks/{chunkIndex}",
                     legacyOperation: $"download-chunk/{Uri.EscapeDataString(fileId)}/{chunkIndex}"));
             V6TransferProtocol.SetEpoch(request, transport.KeyEpoch);
+            if (contentGeneration.HasValue)
+                V6TransferProtocol.SetContentGeneration(request, contentGeneration.Value);
             request.SetBrowserResponseStreamingEnabled(true);
             using var response = await _http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, ct);
             await V6TransferProtocol.CheckResponseAsync(response, ct);

@@ -28,7 +28,13 @@ jobs:
       - uses: actions/setup-dotnet@a98b56852c35b8e3190ac28c8c2271da59106c68 # v6
         with:
           global-json-file: global.json
+          cache: true
+          cache-dependency-path: |
+            **/*.csproj
+            global.json
       - name: Service and client regressions
+        env:
+          CISTANAS_PR_PATCH_TESTS: ${{ github.event_name == 'pull_request' && '1' || '0' }}
         run: >-
           dotnet test CistaNAS.Tests/CistaNAS.Tests.csproj
           --filter "Category!=RequiresDokan&FullyQualifiedName!~RustFsStorageE2ETests&FullyQualifiedName!~PostgreSqlMigrationTests"

@@ -1,6 +1,9 @@
 using System.Net;
 using System.Security.AccessControl;
 using CistaNAS.FileSystem;
+using CistaNAS.Shared.Crypto;
+using CistaNAS.Shared.Crypto.V5;
+using CistaNAS.Shared.Crypto.V6;
 using DokanNet;
 using DokanFileAccess = DokanNet.FileAccess;
 
@@ -13,6 +16,9 @@ namespace CistaNAS.Client;
 public sealed class CistaNasE2eeDokanFileSystem : IDokanOperations, IDisposable
 {
     private readonly E2eeFileSystem _core;
+    private readonly object _shareSync = new();
+    private readonly Dictionary<string, List<ShareRegistration>> _openShares =
+        new(StringComparer.OrdinalIgnoreCase);
     private int _disposed;
 
     public CistaNasE2eeDokanFileSystem(E2eeFileSystem core)
@@ -24,9 +30,15 @@ public sealed class CistaNasE2eeDokanFileSystem : IDokanOperations, IDisposable
         info.Context = null;
         try
         {
+            string? objectId = context.Handle?.FileId ?? context.DirectoryId;
+            long? deleteRevision = context.DeleteRevision;
+            string deletePath = context.CurrentPath.Length == 0
+                ? ToCorePath(fileName) : context.CurrentPath;
             context.Handle?.Dispose();
-            if (info.DeletePending && (context.Handle?.FileId ?? context.DirectoryId) is string id)
-                _core.DeleteIfUnchangedAsync(ToCorePath(fileName), id, confirmedRevision: context.DeleteRevision).GetAwaiter().GetResult();
+            objectId ??= context.Handle?.FileId;
+            context.Handle = null;
+            if (info.DeletePending && objectId is string id)
+                _core.DeleteIfUnchangedAsync(deletePath, id, confirmedRevision: deleteRevision).GetAwaiter().GetResult();
         }
         catch (Exception ex)
         {
@@ -36,8 +48,8 @@ public sealed class CistaNasE2eeDokanFileSystem : IDokanOperations, IDisposable
         }
         finally
         {
+            ReleaseShare(context);
             context.DisposeLocks();
-            context.Handle = null;
         }
     }
 
@@ -63,27 +75,41 @@ public sealed class CistaNasE2eeDokanFileSystem : IDokanOperations, IDisposable
             var existing = _core.GetEntryAsync(path).GetAwaiter().GetResult();
             bool requestsDirectory = (attributes & FileAttributes.Directory) != 0;
 
-            if (existing?.IsDirectory == true || requestsDirectory && existing is null)
+            if (existing?.IsDirectory == true || requestsDirectory)
             {
                 if (existing is not null && !existing.IsDirectory)
                     return DokanResult.NotADirectory;
-                if (existing is null)
-                {
-                    if (mode is not (FileMode.Create or FileMode.CreateNew or FileMode.OpenOrCreate))
-                        return DokanResult.PathNotFound;
-                    _core.CreateDirectoryAsync(path).GetAwaiter().GetResult();
-                    existing = _core.GetEntryAsync(path).GetAwaiter().GetResult();
-                }
-                else if (mode == FileMode.CreateNew)
+                if (existing is null && mode is not (FileMode.Create or FileMode.CreateNew or FileMode.OpenOrCreate))
+                    return DokanResult.PathNotFound;
+                if (existing is not null && mode is FileMode.Create or FileMode.Truncate)
+                    return DokanResult.AccessDenied;
+                if (existing is not null && mode == FileMode.CreateNew)
                 {
                     return DokanResult.FileExists;
                 }
-                info.IsDirectory = true;
-                info.Context = new OpenContext(null, true) { DirectoryId = existing?.Id };
-                return DokanResult.Success;
+                var directoryContext = new OpenContext(null, true) { DirectoryId = existing?.Id };
+                if (!TryRegisterShare(path, access, share, directoryContext))
+                    return DokanResult.SharingViolation;
+                try
+                {
+                    if (existing is null)
+                    {
+                        _core.CreateDirectoryAsync(path).GetAwaiter().GetResult();
+                        existing = _core.GetEntryAsync(path).GetAwaiter().GetResult();
+                        directoryContext.DirectoryId = existing?.Id;
+                    }
+                    info.IsDirectory = true;
+                    directoryContext.CurrentPath = path;
+                    info.Context = directoryContext;
+                    return DokanResult.Success;
+                }
+                catch
+                {
+                    ReleaseShare(directoryContext);
+                    throw;
+                }
             }
 
-            if (existing?.IsDirectory == true) return DokanResult.AccessDenied;
             E2eeOpenDisposition disposition = mode switch
             {
                 FileMode.Open => E2eeOpenDisposition.Open,
@@ -94,11 +120,37 @@ public sealed class CistaNasE2eeDokanFileSystem : IDokanOperations, IDisposable
                 _ => E2eeOpenDisposition.Open,
             };
             E2eeFileAccess fileAccess = wantsWrite ? E2eeFileAccess.ReadWrite : E2eeFileAccess.Read;
-            E2eeFileHandle handle = _core.OpenFileAsync(path, fileAccess, disposition)
-                .GetAwaiter().GetResult();
-            info.IsDirectory = false;
-            info.Context = new OpenContext(handle, false);
-            return DokanResult.Success;
+            var fileContext = new OpenContext(null, false);
+            if (!TryRegisterShare(path, access, share, fileContext))
+                return DokanResult.SharingViolation;
+            try
+            {
+                E2eeFileHandle handle;
+                if (existing is null && disposition == E2eeOpenDisposition.OpenOrCreate && !wantsWrite)
+                {
+                    // Windows OPEN_ALWAYS creates the file even when the desired access is read-only.
+                    // Materialize an empty E2EE file with a private writer, then expose a read-only handle.
+                    CreateEmptyFile(path);
+                    handle = _core.OpenFileAsync(path, E2eeFileAccess.Read, E2eeOpenDisposition.Open)
+                        .GetAwaiter().GetResult();
+                }
+                else
+                {
+                    handle = _core.OpenFileAsync(path, fileAccess, disposition)
+                        .GetAwaiter().GetResult();
+                }
+                fileContext.Handle = handle;
+                fileContext.CurrentPath = path;
+                info.IsDirectory = false;
+                info.Context = fileContext;
+                return DokanResult.Success;
+            }
+            catch
+            {
+                ReleaseShare(fileContext);
+                throw;
+            }
+
         }
         catch (Exception ex)
         {
@@ -213,9 +265,12 @@ public sealed class CistaNasE2eeDokanFileSystem : IDokanOperations, IDisposable
         if (!info.DeletePending) return DokanResult.Success;
         try
         {
-            string path = ToCorePath(fileName);
-            if (path.Length == 0 || info.Context is not OpenContext context || context.IsDirectory != directory)
+            if (info.Context is not OpenContext context || context.IsDirectory != directory)
                 return DokanResult.AccessDenied;
+            string path = context.CurrentPath;
+            if (path.Length == 0)
+                return DokanResult.AccessDenied;
+            if (!CanDeleteShare(path, context)) return DokanResult.SharingViolation;
             if (context.Handle is { FileId: null }) return DokanResult.Success;
             var entry = _core.GetEntryAsync(path).GetAwaiter().GetResult();
             if (entry is null) return DokanResult.FileNotFound;
@@ -234,12 +289,19 @@ public sealed class CistaNasE2eeDokanFileSystem : IDokanOperations, IDisposable
         try
         {
             if (info.Context is not OpenContext context) return DokanResult.AccessDenied;
+            string source = context.CurrentPath;
+            string destination = ToCorePath(newName);
+            if (!CanDeleteShare(source, context)
+                || replace && !CanDeleteShare(destination, context))
+                return DokanResult.SharingViolation;
             if (context.Handle is { FileId: null } pending)
                 pending.FlushAsync().GetAwaiter().GetResult();
             string? id = context.Handle?.FileId ?? context.DirectoryId;
             if (id is null) return DokanResult.AccessDenied;
-            _core.MoveAsync(ToCorePath(oldName), ToCorePath(newName), replace, expectedSourceId: id)
+            _core.MoveAsync(source, destination, replace,
+                expectedSourceId: id, existingWriteLeaseToken: context.Handle?.WriteLeaseToken)
                 .GetAwaiter().GetResult();
+            MoveShareRegistration(source, destination, context);
             return DokanResult.Success;
         }
         catch (Exception ex) { return ToStatus(ex); }
@@ -335,13 +397,114 @@ public sealed class CistaNasE2eeDokanFileSystem : IDokanOperations, IDisposable
     {
         if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
         _core.Dispose();
+        lock (_shareSync) _openShares.Clear();
     }
 
     private static bool IsWriteAccess(DokanFileAccess access)
-        => (access & (DokanFileAccess.WriteData | DokanFileAccess.GenericWrite | DokanFileAccess.AppendData)) != 0;
+        => (access & (DokanFileAccess.WriteData | DokanFileAccess.GenericWrite |
+                      DokanFileAccess.AppendData | DokanFileAccess.GenericAll)) != 0;
+
+    private static bool WantsRead(DokanFileAccess access)
+        => (access & (DokanFileAccess.ReadData | DokanFileAccess.GenericRead |
+                      DokanFileAccess.GenericAll)) != 0;
+
+    private static bool WantsDelete(DokanFileAccess access)
+        => (access & (DokanFileAccess.Delete | DokanFileAccess.DeleteChild |
+                      DokanFileAccess.GenericAll)) != 0;
+
+    private static bool Allows(FileShare share, DokanFileAccess access)
+    {
+        if (WantsRead(access) && !share.HasFlag(FileShare.Read)) return false;
+        if (IsWriteAccess(access) && !share.HasFlag(FileShare.Write)) return false;
+        if (WantsDelete(access) && !share.HasFlag(FileShare.Delete)) return false;
+        return true;
+    }
+
+    private void CreateEmptyFile(string path)
+    {
+        E2eeFileHandle creator = _core.OpenFileAsync(
+            path, E2eeFileAccess.ReadWrite, E2eeOpenDisposition.OpenOrCreate)
+            .GetAwaiter().GetResult();
+        try
+        {
+            creator.FlushAsync().GetAwaiter().GetResult();
+        }
+        finally
+        {
+            creator.Dispose();
+        }
+    }
+
+    private bool TryRegisterShare(string path, DokanFileAccess access, FileShare share, OpenContext context)
+    {
+        lock (_shareSync)
+        {
+            if (_openShares.TryGetValue(path, out var current))
+            {
+                foreach (var open in current)
+                {
+                    if (!Allows(open.Share, access) || !Allows(share, open.Access))
+                        return false;
+                }
+            }
+
+            current ??= [];
+            current.Add(context.ShareRegistration = new ShareRegistration(path, context, access, share));
+            _openShares[path] = current;
+            return true;
+        }
+    }
+
+    private bool CanDeleteShare(string path, OpenContext current)
+    {
+        lock (_shareSync)
+        {
+            if (!_openShares.TryGetValue(path, out var open)) return true;
+            return open.All(item => ReferenceEquals(item.Context, current)
+                || item.Share.HasFlag(FileShare.Delete));
+        }
+    }
+
+    private void ReleaseShare(OpenContext context)
+    {
+        ShareRegistration? registration = context.ShareRegistration;
+        if (registration is null) return;
+        lock (_shareSync)
+        {
+            if (_openShares.TryGetValue(registration.Path, out var open))
+            {
+                open.Remove(registration);
+                if (open.Count == 0) _openShares.Remove(registration.Path);
+            }
+            context.ShareRegistration = null;
+        }
+    }
+
+    private void MoveShareRegistration(string oldPath, string newPath, OpenContext context)
+    {
+        lock (_shareSync)
+        {
+            var paths = _openShares.Keys.Where(path =>
+                path.Equals(oldPath, StringComparison.OrdinalIgnoreCase) ||
+                context.IsDirectory && path.StartsWith(oldPath + "/", StringComparison.OrdinalIgnoreCase)).ToArray();
+            foreach (string path in paths)
+            {
+                var registrations = _openShares[path];
+                _openShares.Remove(path);
+                string moved = newPath + path[oldPath.Length..];
+                foreach (var item in registrations)
+                {
+                    item.Path = moved;
+                    item.Context.CurrentPath = moved;
+                }
+                // Handles to a replaced target no longer own the destination name.
+                _openShares[moved] = registrations;
+            }
+        }
+    }
 
     private static string ToCorePath(string fileName)
-        => fileName == "\\" ? string.Empty : fileName.TrimStart('\\', '/');
+        => fileName.Replace('\\', '/').Trim('/');
 
     private static string Leaf(string fileName)
     {
@@ -391,6 +554,10 @@ public sealed class CistaNasE2eeDokanFileSystem : IDokanOperations, IDisposable
             DirectoryNotFoundException => DokanResult.PathNotFound,
             UnauthorizedAccessException => DokanResult.AccessDenied,
             ArgumentException => DokanResult.InvalidParameter,
+            E2eeIntegrityException => DokanResult.Unsuccessful,
+            E2eeReadIntegrityChangedException => DokanResult.Unsuccessful,
+            V5ReadIntegrityChangedException => DokanResult.Unsuccessful,
+            V6ReadIntegrityChangedException => DokanResult.Unsuccessful,
             E2eeConflictException => DokanResult.SharingViolation,
             OperationCanceledException => DokanResult.NotReady,
             _ => DokanResult.InternalError,
@@ -401,8 +568,10 @@ public sealed class CistaNasE2eeDokanFileSystem : IDokanOperations, IDisposable
     {
         public E2eeFileHandle? Handle { get; set; } = handle;
         public bool IsDirectory { get; } = isDirectory;
-        public string? DirectoryId { get; init; }
+        public string CurrentPath { get; set; } = "";
+        public string? DirectoryId { get; set; }
         public long? DeleteRevision { get; set; }
+        public ShareRegistration? ShareRegistration { get; set; }
         public Dictionary<(long Offset, long Length), IE2eeFileLock> Locks { get; } = [];
 
         public void DisposeLocks()
@@ -416,5 +585,14 @@ public sealed class CistaNasE2eeDokanFileSystem : IDokanOperations, IDisposable
         }
 
         public void Dispose() => DisposeLocks();
+    }
+
+    private sealed class ShareRegistration(
+        string path, OpenContext context, DokanFileAccess access, FileShare share)
+    {
+        public string Path { get; set; } = path;
+        public OpenContext Context { get; } = context;
+        public DokanFileAccess Access { get; } = access;
+        public FileShare Share { get; } = share;
     }
 }

@@ -1,6 +1,7 @@
 using System.Net;
 using System.Net.Http.Json;
 using CistaNAS.Client.Api;
+using CistaNAS.Shared.Crypto.V6;
 using CistaNAS.Wasm.Services;
 
 namespace CistaNAS.Tests;
@@ -28,12 +29,15 @@ public sealed class ClientV6RoutingTests
         await browserVolumes.RevokeAccessAsync("group__team-v6", "bob");
         await common.ListFilesAsync("group__team-v6");
         await common.ListEntriesAsync("group__team-v6");
+        await Assert.ThrowsAsync<V6ReadIntegrityChangedException>(() =>
+            common.GetChunkHashAsync("group__team-v6", "file", 0, contentGeneration: 7));
         await browserE2ee.ListFilesAsync("group__team-v6");
 
         Assert.Equal(2, handler.Paths.Count(path => path == "POST /api/v6/groups/team-v6/revoke"));
         Assert.Contains("POST /api/v6/groups/team-v6/mount", handler.Paths);
         Assert.Contains("GET /api/v6/groups/team-v6/files", handler.Paths);
         Assert.Contains("GET /api/v6/groups/team-v6/entries", handler.Paths);
+        Assert.Contains("7", handler.ContentGenerations);
         Assert.DoesNotContain(handler.Paths,
             path => path.Contains("/api/v5/groups/team-v6", StringComparison.Ordinal));
         Assert.DoesNotContain(handler.Paths,
@@ -43,12 +47,18 @@ public sealed class ClientV6RoutingTests
     private sealed class RecordingHandler : HttpMessageHandler
     {
         public List<string> Paths { get; } = [];
+        public List<string> ContentGenerations { get; } = [];
 
         protected override Task<HttpResponseMessage> SendAsync(
             HttpRequestMessage request, CancellationToken cancellationToken)
         {
             string path = request.RequestUri!.AbsolutePath;
             Paths.Add($"{request.Method.Method} {path}");
+            if (request.Headers.TryGetValues(V6TransferProtocol.ContentGenerationHeader, out var generations))
+                ContentGenerations.Add(generations.Single());
+            if (path.EndsWith("/chunk-hash/0", StringComparison.Ordinal))
+                return Task.FromResult(new HttpResponseMessage(HttpStatusCode.Conflict)
+                    { Content = JsonContent.Create(new { code = V6TransferProtocol.ReadIntegrityChanged }) });
 
             if (request.Method == HttpMethod.Get && path == "/api/v1/volumes")
                 return Task.FromResult(Json(Array.Empty<object>()));

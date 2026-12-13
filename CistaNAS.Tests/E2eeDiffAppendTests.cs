@@ -384,7 +384,9 @@ public class E2eeDiffAppendTests
                     for (int i = n; i < ChunkCount; i++) Chunks.Remove(i);
                     ChunkCount = n;
                 }
-                return Task.FromResult(new HttpResponseMessage(HttpStatusCode.NoContent));
+                var response = new HttpResponseMessage(HttpStatusCode.NoContent);
+                response.Headers.Add(E2eeTransferProtocol.ContentGenerationHeader, (40 + FinalizeRequests.Count * 3).ToString());
+                return Task.FromResult(response);
             }
 
             return Task.FromResult(new HttpResponseMessage(HttpStatusCode.NotFound));
@@ -426,10 +428,12 @@ public class E2eeDiffAppendTests
 
             Assert.Equal(2, server.ChunkCount);
             Assert.Equal(0, server.Chunks[1].Revision);
+            Assert.Equal(43, ws.ExistingContentGeneration);
 
             // 永続化済みチャンク解放後の 2 回目の書き込み: 追記済みチャンク 1 内を部分更新
             ws.Write(patch, 0, patch.Length, 4500);
             fs.UploadWriteState(ws);
+            Assert.Equal(46, ws.ExistingContentGeneration);
         }
         finally { ws.Dispose(); }
 

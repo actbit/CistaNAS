@@ -5,18 +5,31 @@ namespace CistaNAS.Shared.Crypto.V6;
 
 public static class V6TransferBuffer
 {
-    private static readonly SemaphoreSlim Slots = new(2, 2);
-    private sealed class Slot : IDisposable
+    private const int BudgetUnitBytes = 1024 * 1024;
+    private const int MaxTransferReservationBytes = checked(V6Constants.MaxEnvelopeLength * 2);
+    private static readonly TransferMemoryBudget MemoryBudget = new(
+        checked(((MaxTransferReservationBytes + BudgetUnitBytes - 1) / BudgetUnitBytes) * 2));
+
+    public static async Task<IDisposable> EnterAsync(int bytes, CancellationToken ct)
     {
-        public void Dispose() => Slots.Release();
+        if (bytes < 1 || bytes > MaxTransferReservationBytes)
+            throw new ArgumentOutOfRangeException(nameof(bytes));
+
+        int units = (bytes + BudgetUnitBytes - 1) / BudgetUnitBytes;
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        timeout.CancelAfter(TimeSpan.FromSeconds(15));
+        try
+        {
+            return await MemoryBudget.ReserveAsync(units, timeout.Token).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+        {
+            throw new TimeoutException("v6 転送メモリ予算の取得がタイムアウトしました。");
+        }
     }
 
-    public static async Task<IDisposable> EnterAsync(CancellationToken ct)
-    {
-        if (!await Slots.WaitAsync(TimeSpan.FromSeconds(15), ct))
-            throw new TimeoutException("v6 転送枠の取得がタイムアウトしました。");
-        return new Slot();
-    }
+    public static Task<IDisposable> EnterAsync(CancellationToken ct)
+        => EnterAsync(MaxTransferReservationBytes, ct);
 
     public static async Task<byte[]> ReadAsync(HttpContent content, int? limit, CancellationToken ct)
     {
@@ -58,4 +71,3 @@ public static class V6TransferBuffer
         catch { CryptographicOperations.ZeroMemory(bytes); throw; }
     }
 }
-

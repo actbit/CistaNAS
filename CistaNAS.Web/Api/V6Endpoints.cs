@@ -228,7 +228,8 @@ public static class V6Endpoints
             await Run(ctx, async () =>
             {
                 var result = await service.GetChunkHashAsync(
-                    groupName, CurrentUsername(ctx), fileId, chunkIndex, ctx.RequestAborted, ctx.Request.Headers[E2eeWriteLeaseService.HeaderName]);
+                    groupName, CurrentUsername(ctx), fileId, chunkIndex, ctx.RequestAborted,
+                    ctx.Request.Headers[E2eeWriteLeaseService.HeaderName], ReadContentGeneration(ctx));
                 return new { hash = result.Hash, revision = result.Revision };
             }));
 
@@ -261,7 +262,9 @@ public static class V6Endpoints
             V6TransportService service, HttpContext ctx) =>
         {
             var admission = ctx.RequestServices.GetRequiredService<V6TransferAdmission>();
-            using var slot = await admission.EnterAsync(CurrentUsername(ctx), ctx.RequestAborted);
+            long bodyLength = ctx.Request.ContentLength ?? 0;
+            using var slot = await admission.EnterAsync(CurrentUsername(ctx),
+                V6TransferAdmission.EstimateUploadMemory(bodyLength), ctx.RequestAborted);
             if (slot is null) return Results.StatusCode(StatusCodes.Status429TooManyRequests);
             using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ctx.RequestAborted);
             timeout.CancelAfter(admission.Timeout);
@@ -298,14 +301,16 @@ public static class V6Endpoints
             V6TransportService service, HttpContext ctx) =>
         {
             var admission = ctx.RequestServices.GetRequiredService<V6TransferAdmission>();
-            using var slot = await admission.EnterAsync(CurrentUsername(ctx), ctx.RequestAborted);
+            using var slot = await admission.EnterAsync(CurrentUsername(ctx),
+                V6TransferAdmission.MaxTransferMemoryBytes, ctx.RequestAborted);
             if (slot is null) return Results.StatusCode(StatusCodes.Status429TooManyRequests);
             using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ctx.RequestAborted);
             timeout.CancelAfter(admission.Timeout);
             try
             {
                 var result = await service.DownloadChunkAsync(
-                    groupName, CurrentUsername(ctx), fileId, chunkIndex, timeout.Token, ReadEpoch(ctx));
+                    groupName, CurrentUsername(ctx), fileId, chunkIndex, timeout.Token, ReadEpoch(ctx),
+                    ReadContentGeneration(ctx));
                 ctx.Response.Headers["X-CistaNAS-V6-Group-Key-Epoch"] =
                     result.Context.GroupKeyEpoch.ToString(System.Globalization.CultureInfo.InvariantCulture);
                 ctx.Response.Headers["X-CistaNAS-V6-Revision"] =
@@ -317,6 +322,8 @@ public static class V6Endpoints
                 return Results.Empty;
             }
             catch (V6EpochChangedException) { return Results.Conflict(new { code = V6TransferProtocol.EpochChanged }); }
+            catch (E2eeReadIntegrityException ex)
+            { return Results.Conflict(new { code = V6TransferProtocol.ReadIntegrityChanged, error = ex.Message }); }
             catch (V6CryptoSuiteDisabledException ex) { return Results.Json(new { error = ex.Message }, statusCode: 503); }
             catch (UnauthorizedAccessException ex) { return Results.Json(new { error = ex.Message }, statusCode: 403); }
             catch (FileNotFoundException ex) { return Results.NotFound(new { error = ex.Message }); }
@@ -341,6 +348,16 @@ public static class V6Endpoints
         throw new ArgumentException("通信鍵の世代が不正です。");
     }
 
+    private static long? ReadContentGeneration(HttpContext context)
+    {
+        if (!context.Request.Headers.TryGetValue(V6TransferProtocol.ContentGenerationHeader, out var header))
+            return null;
+        if (long.TryParse(header, System.Globalization.NumberStyles.None,
+            System.Globalization.CultureInfo.InvariantCulture, out long generation) && generation >= 0)
+            return generation;
+        throw new ArgumentException("ファイル内容世代が不正です。");
+    }
+
     private static string CurrentUsername(HttpContext ctx)
         => ctx.User.Identity?.Name ?? throw new UnauthorizedAccessException();
 
@@ -353,6 +370,8 @@ public static class V6Endpoints
         }
         catch (V6CryptoSuiteDisabledException ex) { return Results.Json(new { error = ex.Message }, statusCode: 503); }
         catch (E2eeWriteLeaseException ex) { return Results.Json(new { error = ex.Message }, statusCode: ex.StatusCode); }
+        catch (E2eeReadIntegrityException ex)
+        { return Results.Conflict(new { code = V6TransferProtocol.ReadIntegrityChanged, error = ex.Message }); }
         catch (E2eeCatalogConflictException ex) { return Results.Conflict(new { error = ex.Message }); }
         catch (UnauthorizedAccessException ex) { return Results.Json(new { error = ex.Message }, statusCode: 403); }
         catch (FileNotFoundException ex) { return Results.NotFound(new { error = ex.Message }); }
@@ -370,6 +389,8 @@ public static class V6Endpoints
         }
         catch (V6CryptoSuiteDisabledException ex) { return Results.Json(new { error = ex.Message }, statusCode: 503); }
         catch (E2eeWriteLeaseException ex) { return Results.Json(new { error = ex.Message }, statusCode: ex.StatusCode); }
+        catch (E2eeReadIntegrityException ex)
+        { return Results.Conflict(new { code = V6TransferProtocol.ReadIntegrityChanged, error = ex.Message }); }
         catch (E2eeCatalogConflictException ex) { return Results.Conflict(new { error = ex.Message }); }
         catch (UnauthorizedAccessException ex) { return Results.Json(new { error = ex.Message }, statusCode: 403); }
         catch (FileNotFoundException ex) { return Results.NotFound(new { error = ex.Message }); }
@@ -378,4 +399,3 @@ public static class V6Endpoints
         { return Results.BadRequest(new { error = ex is CryptographicException ? "v6 暗号検証に失敗しました。" : ex.Message }); }
     }
 }
-

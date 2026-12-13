@@ -19,6 +19,7 @@
 
   <ItemGroup>
     <InternalsVisibleTo Include="CistaNAS.Tests" />
+    <InternalsVisibleTo Include="CistaNAS.Web" />
   </ItemGroup>
 
 </Project>

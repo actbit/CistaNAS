@@ -56,4 +56,3 @@ public static class V6Constants
             throw new ArgumentException($"{name} が長すぎるか制御文字を含んでいます。", name);
     }
 }
-

@@ -1,4 +1,5 @@
 using System.Buffers.Binary;
+using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text;
 
@@ -17,9 +18,38 @@ public static class V5TransportChunkCrypto
         ReadOnlySpan<byte> groupTransportKey,
         ReadOnlySpan<byte> innerE2eeChunk, V5Direction direction = V5Direction.Upload)
     {
+        byte[] input = innerE2eeChunk.ToArray();
+        try { return Encrypt(context, groupTransportKey, input, direction); }
+        finally { CryptographicOperations.ZeroMemory(input); }
+    }
+
+    public static byte[] Encrypt(
+        in V5TransportChunkContext context,
+        ReadOnlySpan<byte> groupTransportKey,
+        byte[] innerE2eeChunk, V5Direction direction = V5Direction.Upload)
+        => Encrypt(context, groupTransportKey, innerE2eeChunk, 0, innerE2eeChunk.Length, direction);
+
+    public static byte[] Encrypt(
+        in V5TransportChunkContext context,
+        ReadOnlySpan<byte> groupTransportKey,
+        ReadOnlyMemory<byte> innerE2eeChunk, V5Direction direction = V5Direction.Upload)
+    {
+        if (MemoryMarshal.TryGetArray(innerE2eeChunk, out ArraySegment<byte> segment)
+            && segment.Array is not null)
+            return Encrypt(context, groupTransportKey, segment.Array, segment.Offset, segment.Count, direction);
+        byte[] copy = innerE2eeChunk.ToArray();
+        try { return Encrypt(context, groupTransportKey, copy, direction); }
+        finally { CryptographicOperations.ZeroMemory(copy); }
+    }
+
+    private static byte[] Encrypt(
+        in V5TransportChunkContext context,
+        ReadOnlySpan<byte> groupTransportKey,
+        byte[] innerE2eeChunk, int inputOffset, int inputLength, V5Direction direction)
+    {
         context.Validate();
         V5Constants.ValidateKey(groupTransportKey, nameof(groupTransportKey));
-        if (innerE2eeChunk.Length != context.PayloadLength)
+        if (inputLength != context.PayloadLength)
             throw new ArgumentException("PayloadLength と内側 E2EE チャンク長が一致しません。", nameof(innerE2eeChunk));
 
         byte[] aad = V5AssociatedData.BuildTransportAad(context);
@@ -27,10 +57,24 @@ public static class V5TransportChunkCrypto
         try
         {
             DeriveKey(groupTransportKey, aad, direction, key);
-            byte[] nonce = RandomNumberGenerator.GetBytes(V5Constants.NonceSizeFor(innerE2eeChunk.Length));
-            byte[] wire = AllocateEnvelope(context, nonce, out int offset);
-            V5Aead.Process(true, key, nonce, innerE2eeChunk, aad, wire.AsSpan(offset));
-            return wire;
+            byte[] nonce = RandomNumberGenerator.GetBytes(V5Constants.NonceSizeFor(inputLength));
+            byte[]? wire = null;
+            try
+            {
+                wire = AllocateEnvelope(context, nonce, out int offset);
+                V5Aead.Process(true, key, nonce, innerE2eeChunk, inputOffset, inputLength,
+                    aad, wire, offset, inputLength + V5Constants.TagSize);
+                return wire;
+            }
+            catch
+            {
+                if (wire is not null) CryptographicOperations.ZeroMemory(wire);
+                throw;
+            }
+            finally
+            {
+                CryptographicOperations.ZeroMemory(nonce);
+            }
         }
         finally
         {
@@ -44,20 +88,33 @@ public static class V5TransportChunkCrypto
         ReadOnlySpan<byte> groupTransportKey,
         out V5TransportChunkContext context, V5Direction direction = V5Direction.Upload)
     {
+        byte[] input = serialized.ToArray();
+        try { return Decrypt(input, groupTransportKey, out context, direction); }
+        finally { CryptographicOperations.ZeroMemory(input); }
+    }
+
+    public static byte[] Decrypt(
+        byte[] serialized,
+        ReadOnlySpan<byte> groupTransportKey,
+        out V5TransportChunkContext context, V5Direction direction = V5Direction.Upload)
+    {
         context = ReadHeader(serialized, out int offset);
         V5Constants.ValidateKey(groupTransportKey, nameof(groupTransportKey));
         byte[] aad = V5AssociatedData.BuildTransportAad(context);
         Span<byte> key = stackalloc byte[V5Constants.KeySize];
+        int nonceLength = V5Constants.NonceSizeFor(context.PayloadLength);
+        byte[] nonce = serialized.AsSpan(offset, nonceLength).ToArray();
         try
         {
             DeriveKey(groupTransportKey, aad, direction, key);
-            var nonce = serialized.Slice(offset, V5Constants.NonceSizeFor(context.PayloadLength));
             byte[] inner = new byte[context.PayloadLength];
-            V5Aead.Process(false, key, nonce, serialized[(offset + nonce.Length + 4)..], aad, inner);
+            V5Aead.Process(false, key, nonce, serialized, offset + nonceLength + 4,
+                context.PayloadLength + V5Constants.TagSize, aad, inner, 0, inner.Length);
             return inner;
         }
         finally
         {
+            CryptographicOperations.ZeroMemory(nonce);
             CryptographicOperations.ZeroMemory(key);
             CryptographicOperations.ZeroMemory(aad);
         }
@@ -69,9 +126,16 @@ public static class V5TransportChunkCrypto
             throw new ArgumentOutOfRangeException(nameof(direction));
         // Canonical AAD includes the protocol, suite, group, epoch and chunk identity.
         byte[] info = new byte[aad.Length + 1];
-        aad.CopyTo(info, 0);
-        info[^1] = (byte)direction;
-        HKDF.DeriveKey(HashAlgorithmName.SHA256, root, key, "CistaNAS/v5/transport-key/v1"u8, info);
+        try
+        {
+            aad.CopyTo(info, 0);
+            info[^1] = (byte)direction;
+            HKDF.DeriveKey(HashAlgorithmName.SHA256, root, key, "CistaNAS/v5/transport-key/v1"u8, info);
+        }
+        finally
+        {
+            CryptographicOperations.ZeroMemory(info);
+        }
     }
 
     public static int ReadUnverifiedEpoch(ReadOnlySpan<byte> bytes) => ReadHeader(bytes, out _).GroupKeyEpoch;
