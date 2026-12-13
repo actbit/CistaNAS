@@ -346,10 +346,10 @@ public sealed class CistaNasApiClient
         if (writeLease is not null) request.Headers.Add("X-CistaNAS-Write-Lease", writeLease);
         if (contentGeneration.HasValue)
         {
-            if (IsV5GroupVolume(volumeName))
-                V5TransferProtocol.SetContentGeneration(request, contentGeneration.Value);
-            else if (IsV6GroupVolume(volumeName))
+            if (IsV6GroupVolume(volumeName))
                 V6TransferProtocol.SetContentGeneration(request, contentGeneration.Value);
+            else if (IsGroupTransportVolume(volumeName))
+                V5TransferProtocol.SetContentGeneration(request, contentGeneration.Value);
         }
         using var res = await _http.SendAsync(request);
         if (res.StatusCode == System.Net.HttpStatusCode.NotFound)

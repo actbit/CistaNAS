@@ -259,18 +259,22 @@ public sealed class E2eeFileHandle : IAsyncDisposable, IDisposable
             throw new E2eeIntegrityException("ファイルのチャンク数が不正です。");
         var (encrypted, revision, chunkEpoch) = await _fs.Api.DownloadChunkAsync(_fs.VolumeNameValue, _entry.FileId, 0, ct,
             contentGeneration: _entry.ContentGeneration);
-        if (encrypted.Length < E2eeCrypto.SaltSize + E2eeCrypto.ChunkOverhead)
-            throw new E2eeIntegrityException("先頭チャンクが短すぎます。");
-        var (hash, _) = await _fs.GetChunkHashAsync(_entry.FileId, 0, ct, _entry.ContentGeneration);
-        if (hash is null || !string.Equals(Convert.ToHexString(SHA256.HashData(encrypted)), hash, StringComparison.OrdinalIgnoreCase))
-            throw new E2eeIntegrityException("先頭チャンクのハッシュ検証に失敗しました。");
-        _fileSalt = encrypted.AsSpan(0, E2eeCrypto.SaltSize).ToArray();
-        _keyEpoch = _entry.KeyEpoch;
-        _fileKey = _entry.KeyEpoch >= 1 ? _fs.Keys.UnwrapFileKey(_entry) : _fs.Keys.DeriveFileKey(_fileSalt);
-        byte[] first = _fs.Keys.DecryptChunk(encrypted, _fileKey, _entry.FileId, 0, revision,
-            chunkEpoch > 0 ? chunkEpoch : _keyEpoch, _fileSalt);
-        _fs.ChunkCache.Put(_entry.FileId, 0, first, hash);
-        CryptographicOperations.ZeroMemory(first);
+        try
+        {
+            if (encrypted.Length < E2eeCrypto.SaltSize + E2eeCrypto.ChunkOverhead)
+                throw new E2eeIntegrityException("先頭チャンクが短すぎます。");
+            var (hash, _) = await _fs.GetChunkHashAsync(_entry.FileId, 0, ct, _entry.ContentGeneration);
+            if (hash is null || !string.Equals(Convert.ToHexString(SHA256.HashData(encrypted)), hash, StringComparison.OrdinalIgnoreCase))
+                throw new E2eeIntegrityException("先頭チャンクのハッシュ検証に失敗しました。");
+            _fileSalt = encrypted.AsSpan(0, E2eeCrypto.SaltSize).ToArray();
+            _keyEpoch = _entry.KeyEpoch;
+            _fileKey = _entry.KeyEpoch >= 1 ? _fs.Keys.UnwrapFileKey(_entry) : _fs.Keys.DeriveFileKey(_fileSalt);
+            byte[] first = _fs.Keys.DecryptChunk(encrypted, _fileKey, _entry.FileId, 0, revision,
+                chunkEpoch > 0 ? chunkEpoch : _keyEpoch, _fileSalt);
+            try { _fs.ChunkCache.Put(_entry.FileId, 0, first, hash); }
+            finally { CryptographicOperations.ZeroMemory(first); }
+        }
+        finally { CryptographicOperations.ZeroMemory(encrypted); }
     }
 
     private async Task<byte[]> GetMutableChunkAsync(int index, CancellationToken ct)
@@ -419,7 +423,7 @@ public sealed class E2eeFileHandle : IAsyncDisposable, IDisposable
 
         long encryptedLength = E2eeCrypto.ComputeEncryptedLength(_length, _fs.ChunkSizeValue);
         long? expectedRevision = null;
-        if (CistaNasApiClient.IsV5GroupVolume(_fs.VolumeNameValue))
+        if (_fs.Api.IsGroupTransportVolume(_fs.VolumeNameValue))
         {
             // Our own staged writes advance the catalog. Revalidate the original identity before commit.
             var snapshot = await _fs.GetCatalogAsync(force: true, ct);

@@ -7,8 +7,10 @@ namespace CistaNAS.Web.Crypto.V6;
 public sealed class V6TransferAdmission
 {
     private readonly SemaphoreSlim _slots;
-    private readonly SemaphoreSlim _memory;
+    private readonly object _memorySync = new();
     private readonly int _memoryCapacityUnits;
+    private int _availableMemoryUnits;
+    private TaskCompletionSource<bool> _memoryChanged = NewMemorySignal();
     private readonly Dictionary<string, int> _users = new(StringComparer.Ordinal);
     private readonly int _perUser;
     private readonly TimeSpan _wait;
@@ -26,7 +28,7 @@ public sealed class V6TransferAdmission
             throw new InvalidOperationException("v6 の同時転送数、メモリ予算、またはタイムアウトが不正です。");
         _slots = new(config.MaxConcurrentTransfers, config.MaxConcurrentTransfers);
         _memoryCapacityUnits = checked(config.MaxTransferMemoryMiB);
-        _memory = new(_memoryCapacityUnits, _memoryCapacityUnits);
+        _availableMemoryUnits = _memoryCapacityUnits;
         _perUser = Math.Max(1, config.MaxConcurrentTransfers - 1);
         _wait = TimeSpan.FromSeconds(config.TransferWaitSeconds);
         Timeout = TimeSpan.FromSeconds(config.TransferTimeoutSeconds);
@@ -51,24 +53,21 @@ public sealed class V6TransferAdmission
         }
         bool entered = false;
         bool transferred = false;
-        int acquired = 0;
+        bool memoryAcquired = false;
         try
         {
             entered = await _slots.WaitAsync(_wait, ct);
             if (!entered) return null;
-            while (acquired < units)
-            {
-                if (!await _memory.WaitAsync(_wait, ct)) return null;
-                acquired++;
-            }
+            if (!await AcquireMemoryAsync(units, ct)) return null;
+            memoryAcquired = true;
             transferred = true;
-            return new Slot(this, user, acquired);
+            return new Slot(this, user, units);
         }
         finally
         {
             if (!transferred)
             {
-                if (acquired > 0) _memory.Release(acquired);
+                if (memoryAcquired) ReleaseMemory(units);
                 if (entered) _slots.Release();
                 Remove(user);
             }
@@ -88,6 +87,41 @@ public sealed class V6TransferAdmission
             if (--_users[user] == 0) _users.Remove(user);
     }
 
+    private async Task<bool> AcquireMemoryAsync(int units, CancellationToken ct)
+    {
+        while (true)
+        {
+            Task waitTask;
+            lock (_memorySync)
+            {
+                if (_availableMemoryUnits >= units)
+                {
+                    _availableMemoryUnits -= units;
+                    return true;
+                }
+                waitTask = _memoryChanged.Task;
+            }
+
+            try { await waitTask.WaitAsync(_wait, ct).ConfigureAwait(false); }
+            catch (TimeoutException) { return false; }
+        }
+    }
+
+    private void ReleaseMemory(int units)
+    {
+        TaskCompletionSource<bool> signal;
+        lock (_memorySync)
+        {
+            _availableMemoryUnits = checked(_availableMemoryUnits + units);
+            signal = _memoryChanged;
+            _memoryChanged = NewMemorySignal();
+        }
+        signal.TrySetResult(true);
+    }
+
+    private static TaskCompletionSource<bool> NewMemorySignal()
+        => new(TaskCreationOptions.RunContinuationsAsynchronously);
+
     private sealed class Slot(V6TransferAdmission owner, string user, int units) : IDisposable
     {
         private int _released;
@@ -95,7 +129,7 @@ public sealed class V6TransferAdmission
         {
             if (Interlocked.Exchange(ref _released, 1) != 0) return;
             owner.Remove(user);
-            owner._memory.Release(units);
+            owner.ReleaseMemory(units);
             owner._slots.Release();
         }
     }

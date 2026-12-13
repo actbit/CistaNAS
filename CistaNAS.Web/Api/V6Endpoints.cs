@@ -353,7 +353,7 @@ public static class V6Endpoints
         if (!context.Request.Headers.TryGetValue(V6TransferProtocol.ContentGenerationHeader, out var header))
             return null;
         if (long.TryParse(header, System.Globalization.NumberStyles.None,
-            System.Globalization.CultureInfo.InvariantCulture, out long generation) && generation > 0)
+            System.Globalization.CultureInfo.InvariantCulture, out long generation) && generation >= 0)
             return generation;
         throw new ArgumentException("ファイル内容世代が不正です。");
     }
@@ -370,6 +370,8 @@ public static class V6Endpoints
         }
         catch (V6CryptoSuiteDisabledException ex) { return Results.Json(new { error = ex.Message }, statusCode: 503); }
         catch (E2eeWriteLeaseException ex) { return Results.Json(new { error = ex.Message }, statusCode: ex.StatusCode); }
+        catch (E2eeReadIntegrityException ex)
+        { return Results.Conflict(new { code = V6TransferProtocol.ReadIntegrityChanged, error = ex.Message }); }
         catch (E2eeCatalogConflictException ex) { return Results.Conflict(new { error = ex.Message }); }
         catch (UnauthorizedAccessException ex) { return Results.Json(new { error = ex.Message }, statusCode: 403); }
         catch (FileNotFoundException ex) { return Results.NotFound(new { error = ex.Message }); }
@@ -387,6 +389,8 @@ public static class V6Endpoints
         }
         catch (V6CryptoSuiteDisabledException ex) { return Results.Json(new { error = ex.Message }, statusCode: 503); }
         catch (E2eeWriteLeaseException ex) { return Results.Json(new { error = ex.Message }, statusCode: ex.StatusCode); }
+        catch (E2eeReadIntegrityException ex)
+        { return Results.Conflict(new { code = V6TransferProtocol.ReadIntegrityChanged, error = ex.Message }); }
         catch (E2eeCatalogConflictException ex) { return Results.Conflict(new { error = ex.Message }); }
         catch (UnauthorizedAccessException ex) { return Results.Json(new { error = ex.Message }, statusCode: 403); }
         catch (FileNotFoundException ex) { return Results.NotFound(new { error = ex.Message }); }
