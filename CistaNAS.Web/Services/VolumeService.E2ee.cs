@@ -46,16 +46,19 @@ public sealed partial class VolumeService
 
     /// <summary>E2EE ボリュームをマウント（アクセス権チェックのみ、鍵アンラップなし）。</summary>
     public Task<VolumeInfo> MountE2eeAsync(string name, string username)
-        => MountE2eeCoreAsync(name, username, allowV5GroupTransport: false);
+        => MountE2eeCoreAsync(name, username, allowGroupTransport: false);
 
     /// <summary>
     /// v5 transport の内部経路からグループ E2EE ボリュームをマウントする。
     /// HTTP の旧 E2EE API からは呼び出せないよう、internal に限定する。
     /// </summary>
     internal Task<VolumeInfo> MountGroupE2eeForV5Async(string name, string username)
-        => MountE2eeCoreAsync(name, username, allowV5GroupTransport: true);
+        => MountE2eeCoreAsync(name, username, allowGroupTransport: true);
 
-    private Task<VolumeInfo> MountE2eeCoreAsync(string name, string username, bool allowV5GroupTransport)
+    internal Task<VolumeInfo> MountGroupE2eeForV6Async(string name, string username)
+        => MountE2eeCoreAsync(name, username, allowGroupTransport: true);
+
+    private Task<VolumeInfo> MountE2eeCoreAsync(string name, string username, bool allowGroupTransport)
     {
         ValidateStorageName(name);
         return UnderMountGateAsync(async () =>
@@ -66,10 +69,10 @@ public sealed partial class VolumeService
             var header = await LoadHeaderOrThrowAsync(name);
             if (!header.IsE2ee)
                 throw new VolumeException($"ボリューム '{name}' は E2EE ボリュームではありません。");
-            if ((header.RequiresV5GroupTransport
+            if ((header.RequiresGroupTransport
                     || (header.IsE2ee
                         && name.StartsWith(VolumeHeader.GroupPrefix, StringComparison.Ordinal)))
-                && !allowV5GroupTransport)
+                && !allowGroupTransport)
                 throw new VolumeException(
                     $"グループ E2EE ボリューム '{name}' は v5 グループ transport 経由でのみ利用できます。");
             if (!string.Equals(header.StorageMode, "chunk", StringComparison.Ordinal))
@@ -140,7 +143,8 @@ public sealed partial class VolumeService
 
     /// <summary>グループ専用E2EEボリュームを作成（group__ プレフィックス付き）。</summary>
     public Task<VolumeInfo> CreateGroupE2eeAsync(string groupName, string ownerUsername,
-        VolumeHeader.UserWrappedKey ownerWrappedKey, int chunkSize = 1048576)
+        VolumeHeader.UserWrappedKey ownerWrappedKey, int chunkSize = 1048576,
+        string transportProtocol = VolumeHeader.V5GroupTransportProtocol)
     {
         GroupService.ValidateGroupName(groupName);
         ArgumentException.ThrowIfNullOrEmpty(ownerUsername);
@@ -160,7 +164,10 @@ public sealed partial class VolumeService
                 throw new VolumeException($"グループボリューム '{volName}' は既に存在します。");
 
             var header = VolumeHeader.CreateE2ee(volName, ownerUsername, ownerWrappedKey, chunkSize);
-            header.TransportProtocol = VolumeHeader.V5GroupTransportProtocol;
+            if (!string.Equals(transportProtocol, VolumeHeader.V5GroupTransportProtocol, StringComparison.Ordinal)
+                && !string.Equals(transportProtocol, VolumeHeader.V6GroupTransportProtocol, StringComparison.Ordinal))
+                throw new ArgumentException("未知のグループ transport protocol です。", nameof(transportProtocol));
+            header.TransportProtocol = transportProtocol;
             header.CatalogInitialized = true;
 
             Directory.CreateDirectory(VolumeDir(volName));

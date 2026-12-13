@@ -222,6 +222,17 @@ builder.Services.AddRateLimiter(options =>
             QueueLimit = 128,
             QueueProcessingOrder = QueueProcessingOrder.OldestFirst,
         }));
+    options.AddPolicy("v6-transfer", ctx => RateLimitPartition.GetTokenBucketLimiter(
+        ctx.Connection.RemoteIpAddress?.ToString() ?? "unknown",
+        _ => new TokenBucketRateLimiterOptions
+        {
+            TokenLimit = 128,
+            TokensPerPeriod = 32,
+            ReplenishmentPeriod = TimeSpan.FromMilliseconds(250),
+            AutoReplenishment = true,
+            QueueLimit = 128,
+            QueueProcessingOrder = QueueProcessingOrder.OldestFirst,
+        }));
     // WebDAV: 1 IP あたり 600req/min。WebDAV は PROPFIND / GET / PUT 等を 1 操作で
     // 大量に発行するため、認証エンドポイント並みの厳しい制限では通常のブラウズでも
     // 429 になる（回帰: 全メソッドに "auth" ポリシー 10req/min を適用していた）。
@@ -316,6 +327,18 @@ if (builder.Configuration.GetValue<bool>("v5-restore-keys"))
 if (cista.V5.Enabled)
     await app.Services.GetRequiredService<CistaNAS.Web.Crypto.V5.V5GroupTransportKeyStore>()
         .RequireRestoreCompleteAsync(cista.V5.RestoreId);
+
+if (builder.Configuration.GetValue<bool>("v6-restore-keys"))
+{
+    if (!Guid.TryParse(cista.V6.RestoreId, out var id) || id == Guid.Empty)
+        throw new InvalidOperationException("CistaNas:V6:RestoreId に新しい復元 GUID を指定してください。");
+    await app.Services.GetRequiredService<CistaNAS.Web.Crypto.V6.V6GroupTransportKeyStore>()
+        .RotateRestoredKeysAsync(id, app.Logger);
+    return;
+}
+if (cista.V6.Enabled)
+    await app.Services.GetRequiredService<CistaNAS.Web.Crypto.V6.V6GroupTransportKeyStore>()
+        .RequireRestoreCompleteAsync(cista.V6.RestoreId);
 
 if (string.IsNullOrWhiteSpace(cista.Jwt.SigningKey))
 {
@@ -481,6 +504,7 @@ app.MapCistaNasApi(api);
 
 // ---- /api/v5 : グループ通信API（v1とは独立した暗号形式） ----
 app.MapGroup("/api").MapV5Api();
+app.MapGroup("/api").MapV6Api();
 
 // ---- /dav : WebDAV ----
 var dav = app.MapGroup("/dav/{volumeName}")

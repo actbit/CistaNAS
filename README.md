@@ -278,6 +278,14 @@ Configure under the `CistaNas` section of `appsettings.json`.
 | `V5:RestoreId` | External recovery GUID shared by all nodes after a restore |
 | `V5:CamelliaCcmValidated` | Enable client–server Camellia-256-CCM for v5 (default `true`) |
 | `V5:SecretProtectorPurpose` | ASP.NET Data Protection purpose for server-protected v5 group transport keys |
+| `V6:Enabled` | Enable the v6 hybrid-KEM group transport API (default `true`) |
+| `V6:MaxConcurrentTransfers` | Concurrent v6 chunk transfers per server process (default 2) |
+| `V6:MaxTransferMemoryMiB` | Server-side v6 transfer memory budget in MiB (default 512; minimum 256) |
+| `V6:TransferWaitSeconds` | Maximum time to acquire a v6 transfer slot (default 5 seconds) |
+| `V6:TransferTimeoutSeconds` | v6 transfer deadline including body I/O (default 120 seconds) |
+| `V6:RestoreId` | External recovery GUID shared by all nodes after a v6 restore |
+| `V6:CamelliaCcmValidated` | Enable client–server Camellia-256-CCM for v6 (default `true`) |
+| `V6:SecretProtectorPurpose` | ASP.NET Data Protection purpose for server-protected v6 group transport keys |
 | `Volume:SectorSize` | AES-XTS sector size (multiple of 16) |
 | `Volume:KdfAlgorithm` | KEK derivation algorithm: `argon2id` (Argon2id+PBKDF2 composite, default) or `argon2id-raw` (Argon2id only, RFC 9106 standard composition) |
 | `Volume:KdfMemoryKiB` | KEK derivation Argon2id memory in KiB (default 65,536 = 64 MiB) |

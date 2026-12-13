@@ -64,7 +64,15 @@ else
                                    checked="@(_createModel.EncryptionMode == "group-e2ee")"
                                    @onchange="@(() => _createModel.EncryptionMode = "group-e2ee")" />
                             <label class="form-check-label" for="encGroupE2ee">
-                                グループ E2EE（耐量子鍵共有対応）
+                                グループ E2EE（V5互換）
+                            </label>
+                        </div>
+                        <div class="form-check">
+                            <input type="radio" class="form-check-input" name="encMode" id="encGroupE2eeV6"
+                                   checked="@(_createModel.EncryptionMode == "group-e2ee-v6")"
+                                   @onchange="@(() => _createModel.EncryptionMode = "group-e2ee-v6")" />
+                            <label class="form-check-label" for="encGroupE2eeV6">
+                                グループ E2EE（V6: sntrup761 + FrodoKEM-1344-SHAKE）
                             </label>
                         </div>
                     </div>
@@ -80,11 +88,14 @@ else
                         パスワードを紛失するとデータを復旧できません。
                     </div>
                 }
-                else if (_createModel.Encrypted && _createModel.EncryptionMode == "group-e2ee")
+                else if (_createModel.Encrypted && _createModel.EncryptionMode is "group-e2ee" or "group-e2ee-v6")
                 {
                     <div class="alert alert-info">
-                        <strong>グループ E2EE ボリューム</strong>: ML-KEM-768（耐量子暗号）でメンバー間共有が可能な E2EE ボリューム。
-                        マスターキーはパスワードでラップし、メンバー追加時に公開鍵でラップします（旧 ECDH 公開鍵も互換対応）。
+                        <strong>グループ E2EE ボリューム</strong>:
+                        @(_createModel.EncryptionMode == "group-e2ee-v6"
+                            ? "V6（sntrup761 + FrodoKEM-1344-SHAKE）で通信鍵を交換します。"
+                            : "V5互換の通信鍵交換を使用します。")
+                        マスターキーはパスワードでラップし、メンバー追加時に公開鍵でラップします。
                     </div>
                 }
                 else if (_createModel.Encrypted)
@@ -554,9 +565,9 @@ else
             {
                 await HandleCreateE2ee();
             }
-            else if (_createModel.Encrypted && _createModel.EncryptionMode == "group-e2ee")
+            else if (_createModel.Encrypted && _createModel.EncryptionMode is "group-e2ee" or "group-e2ee-v6")
             {
-                await HandleCreateGroupE2ee();
+                await HandleCreateGroupE2ee(_createModel.EncryptionMode == "group-e2ee-v6");
             }
             else
             {
@@ -579,10 +590,13 @@ else
         await VolumeApi.CreateE2eeAsync(_createModel.Name.Trim(), Auth.CurrentUsername, wrappedKey);
     }
 
-    private async Task HandleCreateGroupE2ee()
+    private async Task HandleCreateGroupE2ee(bool useV6 = false)
     {
         var ownerWrappedKey = await CreatePasswordWrappedKeyAsync(_createModel.Password, wrapType: "password");
-        await VolumeApi.CreateGroupE2eeAsync(_createModel.Name.Trim(), ownerWrappedKey);
+        if (useV6)
+            await VolumeApi.CreateV6GroupE2eeAsync(_createModel.Name.Trim(), ownerWrappedKey);
+        else
+            await VolumeApi.CreateGroupE2eeAsync(_createModel.Name.Trim(), ownerWrappedKey);
     }
 
     /// <summary>暗号化設定のキャッシュ（鍵導出スペック取得用）。取得失敗時はクライアント既定値。</summary>

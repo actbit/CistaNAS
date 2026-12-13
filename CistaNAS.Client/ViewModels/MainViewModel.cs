@@ -315,9 +315,9 @@ public partial class MainViewModel : ObservableObject
             {
                 await CreateE2eeVolumeAsync();
             }
-            else if (CreateVolEncrypted && CreateVolEncMode == "group-e2ee")
+            else if (CreateVolEncrypted && CreateVolEncMode is "group-e2ee" or "group-e2ee-v6")
             {
-                await CreateGroupE2eeVolumeAsync();
+                await CreateGroupE2eeVolumeAsync(CreateVolEncMode == "group-e2ee-v6");
             }
             else
             {
@@ -375,7 +375,7 @@ public partial class MainViewModel : ObservableObject
         await _api!.CreateVolumeAsync(CreateVolName, Username!, nonce, ct, tag, salt, ToKdfInfo(spec));
     }
 
-    private async Task CreateGroupE2eeVolumeAsync()
+    private async Task CreateGroupE2eeVolumeAsync(bool useV6 = false)
     {
         // サーバー設定の KDF 種別に従う（既定: Argon2id+PBKDF2 合成）
         KdfSpec spec = await GetCreationKdfAsync();
@@ -386,7 +386,10 @@ public partial class MainViewModel : ObservableObject
         using var mkBuf = new SecureBuffer(masterKey);
         var (nonce, ct, tag) = E2eeCrypto.WrapMasterKey(mkBuf.Buffer, kekBuf.Buffer);
 
-        await CistaNasApiClientE2eeExtensions.CreateGroupVolumeAsync(_api!, CreateVolName, nonce, ct, tag, salt, ToKdfInfo(spec));
+        if (useV6)
+            await _api!.CreateV6GroupVolumeAsync(CreateVolName, nonce, ct, tag, salt, ToKdfInfo(spec));
+        else
+            await CistaNasApiClientE2eeExtensions.CreateGroupVolumeAsync(_api!, CreateVolName, nonce, ct, tag, salt, ToKdfInfo(spec));
     }
 
     [RelayCommand]
@@ -613,7 +616,7 @@ public partial class MainViewModel : ObservableObject
 
                 // 旧 epoch の per-file DEK を新 epoch GroupKey に再ラップしてサーバーに登録（チャンク本体は不変）。
                 // v1 形式ファイル（KeyEpoch == 0）は対象外（オーナーの masterKey でのみ読めるまま）。
-                var snapshot = CistaNasApiClient.IsV5GroupVolume(volumeName)
+                var snapshot = _api.IsGroupTransportVolume(volumeName)
                     ? await _api!.ListEntriesAsync(volumeName) : null;
                 var files = snapshot?.Files ?? await _api!.ListFilesAsync(volumeName);
                 var rewraps = new List<(string fileId, int keyEpoch, WrappedAeadKey wrappedFileKey)>();
