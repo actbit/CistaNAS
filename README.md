@@ -478,7 +478,7 @@ content. E2EE volumes stay mounted with `masterKey: null` server-side.
 ### CistaNAS v3 (crypto format v3)
 
 CistaNAS v3 is deprecated and retained only as a compatibility format for existing v3 data.
-Do not create new v3 volumes. Use v1 for regular volumes or v5 for new group volumes.
+Do not create new v3 volumes. Use v1 for regular volumes or v5/v6 for new group volumes.
 The v3 and v4 storage and protocol identifiers remain separate; CistaNAS does not migrate
 old volumes or automatically switch between formats.
 
@@ -546,7 +546,7 @@ sequenceDiagram
 
 Adding or removing a member rotates the group transport key and advances its epoch. The server rejects uploads wrapped under an old epoch. Transport key rotation leaves stored chunks unchanged. It cannot revoke previously distributed E2EE keys or copies of downloaded files.
 
-**Upgrading** — Update the server and all clients together. The v5 restrictions also apply to group volumes with older headers. Regular v1 volumes remain supported; v3 and v4 remain available only for compatibility and are deprecated.
+**Upgrading** — Update the server and all clients together. The v5/v6 restrictions also apply to group volumes with older headers. Regular v1 volumes remain supported; v3 and v4 remain available only for compatibility and are deprecated.
 
 For new uploads, clients compare decrypted names and the server checks the catalog revision at commit time. On HTTP 409, refresh the listing and check the destination before retrying. Mounted volumes show existing duplicates under aliases beginning with `conflict-` or `conflict-dir-`.
 
@@ -589,7 +589,8 @@ or replacement CCM implementation is deferred to a separate performance PR.
 
 Before restoring a backup, stop all nodes. Set a fresh `CistaNas__V5__RestoreId` GUID outside the backup on every node. After restoring, run `dotnet CistaNAS.Web.dll --v5-restore-keys=true` once against the restored store. Keep the ID configured and resume service only after successful completion.
 
-[Group transport keys and storage details](docs/CistaNAS-v5-group-transport.md)
+[Group transport keys and storage details](docs/CistaNAS-v5-group-transport.md). See
+[`docs/CistaNAS-v6-hybrid-kem.md`](docs/CistaNAS-v6-hybrid-kem.md) for v6 hybrid-KEM and read consistency.
 
 ## Media Streaming
 
