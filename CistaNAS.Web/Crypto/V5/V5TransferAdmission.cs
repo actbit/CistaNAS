@@ -1,4 +1,5 @@
 using CistaNAS.Web.Configuration;
+using CistaNAS.Shared.Crypto;
 using CistaNAS.Shared.Crypto.V5;
 using Microsoft.Extensions.Options;
 
@@ -7,10 +8,8 @@ namespace CistaNAS.Web.Crypto.V5;
 public sealed class V5TransferAdmission
 {
     private readonly SemaphoreSlim _slots;
-    private readonly object _memorySync = new();
+    private readonly TransferMemoryBudget _memory;
     private readonly int _memoryCapacityUnits;
-    private int _availableMemoryUnits;
-    private TaskCompletionSource<bool> _memoryChanged = NewMemorySignal();
     private readonly Dictionary<string, int> _users = new(StringComparer.Ordinal);
     private readonly int _perUser;
     private readonly TimeSpan _wait;
@@ -29,7 +28,7 @@ public sealed class V5TransferAdmission
             throw new InvalidOperationException("v5 の同時転送数、メモリ予算、またはタイムアウトが不正です。");
         _slots = new(config.MaxConcurrentTransfers, config.MaxConcurrentTransfers);
         _memoryCapacityUnits = checked(config.MaxTransferMemoryMiB);
-        _availableMemoryUnits = _memoryCapacityUnits;
+        _memory = new(_memoryCapacityUnits);
         _perUser = Math.Max(1, config.MaxConcurrentTransfers - 1);
         _wait = TimeSpan.FromSeconds(config.TransferWaitSeconds);
         Timeout = TimeSpan.FromSeconds(config.TransferTimeoutSeconds);
@@ -53,22 +52,25 @@ public sealed class V5TransferAdmission
             _users[user] = active + 1;
         }
         bool entered = false;
+        IDisposable? reservation = null;
         bool transferred = false;
-        bool memoryAcquired = false;
         try
         {
-            entered = await _slots.WaitAsync(_wait, ct);
-            if (!entered) return null;
-            if (!await AcquireMemoryAsync(units, ct)) return null;
-            memoryAcquired = true;
+            using var deadline = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            deadline.CancelAfter(_wait);
+            await _slots.WaitAsync(deadline.Token).ConfigureAwait(false);
+            entered = true;
+            reservation = await _memory.ReserveAsync(units, deadline.Token).ConfigureAwait(false);
+            var slot = new Slot(this, user, reservation);
             transferred = true;
-            return new Slot(this, user, units);
+            return slot;
         }
+        catch (OperationCanceledException) when (!ct.IsCancellationRequested) { return null; }
         finally
         {
             if (!transferred)
             {
-                if (memoryAcquired) ReleaseMemory(units);
+                reservation?.Dispose();
                 if (entered) _slots.Release();
                 Remove(user);
             }
@@ -88,49 +90,14 @@ public sealed class V5TransferAdmission
             if (--_users[user] == 0) _users.Remove(user);
     }
 
-    private async Task<bool> AcquireMemoryAsync(int units, CancellationToken ct)
-    {
-        while (true)
-        {
-            Task waitTask;
-            lock (_memorySync)
-            {
-                if (_availableMemoryUnits >= units)
-                {
-                    _availableMemoryUnits -= units;
-                    return true;
-                }
-                waitTask = _memoryChanged.Task;
-            }
-
-            try { await waitTask.WaitAsync(_wait, ct).ConfigureAwait(false); }
-            catch (TimeoutException) { return false; }
-        }
-    }
-
-    private void ReleaseMemory(int units)
-    {
-        TaskCompletionSource<bool> signal;
-        lock (_memorySync)
-        {
-            _availableMemoryUnits = checked(_availableMemoryUnits + units);
-            signal = _memoryChanged;
-            _memoryChanged = NewMemorySignal();
-        }
-        signal.TrySetResult(true);
-    }
-
-    private static TaskCompletionSource<bool> NewMemorySignal()
-        => new(TaskCreationOptions.RunContinuationsAsynchronously);
-
-    private sealed class Slot(V5TransferAdmission owner, string user, int units) : IDisposable
+    private sealed class Slot(V5TransferAdmission owner, string user, IDisposable reservation) : IDisposable
     {
         private int _released;
         public void Dispose()
         {
             if (Interlocked.Exchange(ref _released, 1) != 0) return;
             owner.Remove(user);
-            owner.ReleaseMemory(units);
+            reservation.Dispose();
             owner._slots.Release();
         }
     }

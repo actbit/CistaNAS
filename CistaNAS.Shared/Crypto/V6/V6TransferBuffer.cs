@@ -7,23 +7,8 @@ public static class V6TransferBuffer
 {
     private const int BudgetUnitBytes = 1024 * 1024;
     private const int MaxTransferReservationBytes = checked(V6Constants.MaxEnvelopeLength * 2);
-    private static readonly SemaphoreSlim MemoryBudget = new(
-        checked(((MaxTransferReservationBytes + BudgetUnitBytes - 1) / BudgetUnitBytes) * 2),
+    private static readonly TransferMemoryBudget MemoryBudget = new(
         checked(((MaxTransferReservationBytes + BudgetUnitBytes - 1) / BudgetUnitBytes) * 2));
-
-    private sealed class Slot : IDisposable
-    {
-        private readonly int _units;
-        private int _disposed;
-
-        public Slot(int units) => _units = units;
-
-        public void Dispose()
-        {
-            if (Interlocked.Exchange(ref _disposed, 1) == 0)
-                MemoryBudget.Release(_units);
-        }
-    }
 
     public static async Task<IDisposable> EnterAsync(int bytes, CancellationToken ct)
     {
@@ -31,27 +16,15 @@ public static class V6TransferBuffer
             throw new ArgumentOutOfRangeException(nameof(bytes));
 
         int units = (bytes + BudgetUnitBytes - 1) / BudgetUnitBytes;
-        int acquired = 0;
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
         timeout.CancelAfter(TimeSpan.FromSeconds(15));
         try
         {
-            while (acquired < units)
-            {
-                await MemoryBudget.WaitAsync(timeout.Token).ConfigureAwait(false);
-                acquired++;
-            }
-            return new Slot(units);
+            return await MemoryBudget.ReserveAsync(units, timeout.Token).ConfigureAwait(false);
         }
         catch (OperationCanceledException) when (!ct.IsCancellationRequested)
         {
-            if (acquired > 0) MemoryBudget.Release(acquired);
             throw new TimeoutException("v6 転送メモリ予算の取得がタイムアウトしました。");
-        }
-        catch
-        {
-            if (acquired > 0) MemoryBudget.Release(acquired);
-            throw;
         }
     }
 

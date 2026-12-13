@@ -568,8 +568,8 @@ public sealed class CistaNasFileSystem : IDokanOperations, IDisposable
             _existingVolumeId = volumeId;
         }
 
-        internal void AdvanceContentGeneration()
-            => _existingContentGeneration = checked(Math.Max(1, _existingContentGeneration + 1));
+        internal void SetContentGeneration(long generation)
+            => _existingContentGeneration = generation;
 
         public override long CurrentSize
         {
@@ -2124,6 +2124,7 @@ public sealed class CistaNasFileSystem : IDokanOperations, IDisposable
             string? writeLease = null;
             WrappedAeadKey? localWrappedFileKey = null;
             bool finalized = false;
+            long committedGeneration = 0;
             bool finalizeStarted = false;
             try
             {
@@ -2167,6 +2168,7 @@ public sealed class CistaNasFileSystem : IDokanOperations, IDisposable
                 long? expectedRevision = GetE2eeFinalizeExpectedRevision();
                 _api.FinalizeNewFileAsync(_volumeName, fileId!, encLength, writeLease!, chunkCount,
                     expectedRevision).GetAwaiter().GetResult();
+                committedGeneration = checked(expectedRevision + 1) ?? 0;
                 finalized = true;
             }
             catch
@@ -2202,7 +2204,7 @@ public sealed class CistaNasFileSystem : IDokanOperations, IDisposable
                     FileId = fileId!,
                     ChunkCount = chunkCount,
                     PlainLength = plainLength,
-                    ContentGeneration = _api.IsGroupTransportVolume(_volumeName) ? 1 : 0,
+                    ContentGeneration = committedGeneration,
                     KeyEpoch = keyEpoch,
                     WrappedFileKey = localWrappedFileKey, // v2: 自分で wrap した DEK ラップ（差分保存時に再利用）
                 };
@@ -2218,7 +2220,7 @@ public sealed class CistaNasFileSystem : IDokanOperations, IDisposable
                     // ゼロ化されるため昇格側で複製される。初期リースは上の finally で解放済みのため、
                     // 次回 persist の EnsureWriteLease で改めて取得する。
                     ws.PromoteToExisting(fileId!, dek!, fileSalt, keyEpoch, VolumeIdString, chunkCount, plainLength,
-                        _api.IsGroupTransportVolume(_volumeName) ? 1 : 0);
+                        committedGeneration);
                 }
                 finally { ws.Gate.Release(); }
             }
@@ -2322,10 +2324,11 @@ public sealed class CistaNasFileSystem : IDokanOperations, IDisposable
             {
                 cache.ChunkCount = finalizeChunkCount;
                 cache.PlainLength = newPlainLength;
-                if (_api.IsGroupTransportVolume(_volumeName))
-                    cache.ContentGeneration = checked(Math.Max(1, cache.ContentGeneration + 1));
+                if (expectedRevision.HasValue)
+                    cache.ContentGeneration = checked(expectedRevision.Value + 1);
             }
-            ws.AdvanceContentGeneration();
+            if (expectedRevision.HasValue)
+                ws.SetContentGeneration(checked(expectedRevision.Value + 1));
 
             // 全チャンク + FinalizeFile が成功した時点でサーバーに永続化済み。
             // オリジナルを解放し、アップロード中に追い越しされていないクローンを除去して
