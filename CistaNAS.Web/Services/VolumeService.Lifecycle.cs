@@ -117,7 +117,7 @@ public sealed partial class VolumeService
                 throw new VolumeException($"ボリューム '{name}' は既にマウントされています。");
 
             var header = await LoadHeaderOrThrowAsync(name);
-            if (header.RequiresV5GroupTransport
+            if (header.RequiresGroupTransport
                 || (header.IsE2ee
                     && name.StartsWith(VolumeHeader.GroupPrefix, StringComparison.Ordinal)))
                 throw new VolumeException(

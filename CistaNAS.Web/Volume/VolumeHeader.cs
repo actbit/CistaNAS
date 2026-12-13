@@ -27,6 +27,7 @@ public sealed class VolumeHeader
     /// 旧ヘッダでは値が無くても、予約済みの <see cref="GroupPrefix"/> で v5 専用と判定する。
     /// </summary>
     public const string V5GroupTransportProtocol = "v5-group-camellia";
+    public const string V6GroupTransportProtocol = "v6-group-hybrid-kem-camellia";
 
     private static readonly JsonSerializerOptions JsonOptions = new() { WriteIndented = true };
 
@@ -270,7 +271,15 @@ public sealed class VolumeHeader
     /// </summary>
     public bool RequiresV5GroupTransport =>
         string.Equals(TransportProtocol, V5GroupTransportProtocol, StringComparison.Ordinal)
-        || (IsE2ee && Name.StartsWith(GroupPrefix, StringComparison.Ordinal));
+        || (IsE2ee && !RequiresV6GroupTransport
+            && Name.StartsWith(GroupPrefix, StringComparison.Ordinal));
+
+    /// <summary>v6 のハイブリッドKEMグループ transport を必須とするボリュームか。</summary>
+    public bool RequiresV6GroupTransport =>
+        string.Equals(TransportProtocol, V6GroupTransportProtocol, StringComparison.Ordinal);
+
+    /// <summary>旧データ面へ迂回できない、v5/v6いずれかのグループ transport を必須とするか。</summary>
+    public bool RequiresGroupTransport => RequiresV5GroupTransport || RequiresV6GroupTransport;
 
     /// <summary>CipherAlgorithm 文字列をパースした実効値。旧未設定ヘッダは AES-256-XTS。</summary>
     public CistaNAS.Shared.Crypto.CipherAlgorithm EffectiveCipherAlgorithm =>

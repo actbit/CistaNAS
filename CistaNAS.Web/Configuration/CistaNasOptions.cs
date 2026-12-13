@@ -33,6 +33,11 @@ public sealed class CistaNasOptions
     /// </summary>
     public V5Options V5 { get; set; } = new();
 
+    /// <summary>
+    /// CistaNAS v6 グループ通信暗号の設定。v5 を維持したまま、通信鍵交換に複合KEMを使う。
+    /// </summary>
+    public V6Options V6 { get; set; } = new();
+
     public NetworkOptions Network { get; set; } = new();
 
     /// <summary>CORS で許可するオリジンリスト。空なら CORS ポリシーは適用されない（same-origin のみ）。</summary>
@@ -320,6 +325,23 @@ public sealed class V5Options
 
     /// <summary>グループ通信鍵をサーバー側で保護して保存する Data Protection purpose。</summary>
     public string SecretProtectorPurpose { get; set; } = "CistaNAS/v5/group-transport-key";
+}
+
+public sealed class V6Options
+{
+    public int MaxConcurrentTransfers { get; set; } = 2;
+    public int TransferWaitSeconds { get; set; } = 5;
+    public int TransferTimeoutSeconds { get; set; } = 120;
+    public string? RestoreId { get; set; }
+
+    /// <summary>v6 グループ通信暗号 API の有効化。</summary>
+    public bool Enabled { get; set; } = true;
+
+    /// <summary>v6 のワイヤ暗号として Camellia-256-CCM を有効化する。</summary>
+    public bool CamelliaCcmValidated { get; set; } = true;
+
+    /// <summary>グループ通信鍵をサーバー側で保護して保存する Data Protection purpose。</summary>
+    public string SecretProtectorPurpose { get; set; } = "CistaNAS/v6/group-transport-key";
 }
 
 public sealed class VolumeOptions

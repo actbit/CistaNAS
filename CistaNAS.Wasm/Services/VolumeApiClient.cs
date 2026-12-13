@@ -13,19 +13,41 @@ public sealed class VolumeApiClient
     /// <summary>ユーザーがアクセス可能なボリューム一覧。</summary>
     public async Task<IReadOnlyList<VolumeInfo>> ListAsync(CancellationToken ct = default)
     {
+        GroupTransportRegistry.Clear();
         var list = await _http.GetFromJsonAsync<List<VolumeInfo>>("/api/v1/volumes", ct);
         var result = list ?? [];
+        foreach (var volume in result)
+            GroupTransportRegistry.Register(volume.Name, volume.RequiresV6GroupTransport);
         try
         {
             var groupVolumes = await _http.GetFromJsonAsync<List<VolumeInfo>>("/api/v5/group-volumes", ct);
             if (groupVolumes is not null)
+            {
+                foreach (var volume in groupVolumes)
+                    GroupTransportRegistry.Register(volume.Name, isV6: false);
                 result = result.Concat(groupVolumes)
                     .GroupBy(v => v.Name, StringComparer.Ordinal)
                     .Select(g => g.First())
                     .ToList();
+            }
         }
         catch (HttpRequestException) { /* v5未有効のサーバーではv1一覧だけを使う */ }
         catch (System.Text.Json.JsonException) { /* 旧サーバーの非v5応答ではv1一覧だけを使う */ }
+        try
+        {
+            var groupVolumes = await _http.GetFromJsonAsync<List<VolumeInfo>>("/api/v6/group-volumes", ct);
+            if (groupVolumes is not null)
+            {
+                foreach (var volume in groupVolumes)
+                    GroupTransportRegistry.Register(volume.Name, isV6: true);
+                result = result.Concat(groupVolumes)
+                    .GroupBy(v => v.Name, StringComparer.Ordinal)
+                    .Select(g => g.First())
+                    .ToList();
+            }
+        }
+        catch (HttpRequestException) { /* v6未有効のサーバーでは既存一覧を使う */ }
+        catch (System.Text.Json.JsonException) { /* 旧サーバーの非v6応答では既存一覧を使う */ }
         return result;
     }
 
@@ -35,7 +57,9 @@ public sealed class VolumeApiClient
         using var response = await _http.PostAsJsonAsync("/api/v1/volumes",
             new CreateVolumeRequest(name, username, password, encrypted), ct);
         response.EnsureSuccessStatusCode();
-        return (await response.Content.ReadFromJsonAsync<VolumeInfo>(ct))!;
+        var result = (await response.Content.ReadFromJsonAsync<VolumeInfo>(ct))!;
+        GroupTransportRegistry.Register(result.Name, result.RequiresV6GroupTransport);
+        return result;
     }
 
     /// <summary>E2EE ボリューム作成。</summary>
@@ -50,13 +74,15 @@ public sealed class VolumeApiClient
     /// <summary>ボリュームマウント。</summary>
     public async Task<VolumeInfo> MountAsync(string name, string username, string? password, CancellationToken ct = default)
     {
-        if (IsV5GroupVolume(name))
+        if (GroupTransportRegistry.IsGroupVolume(name))
             return await MountE2eeAsync(name, username, ct);
 
         using var response = await _http.PostAsJsonAsync($"/api/v1/volumes/{Uri.EscapeDataString(name)}/mount",
             new MountRequest(name, username, password), ct);
         response.EnsureSuccessStatusCode();
-        return (await response.Content.ReadFromJsonAsync<VolumeInfo>(ct))!;
+        var result = (await response.Content.ReadFromJsonAsync<VolumeInfo>(ct))!;
+        GroupTransportRegistry.Register(result.Name, result.RequiresV6GroupTransport);
+        return result;
     }
 
     /// <summary>E2EE ボリュームマウント（アクセス権チェックのみ）。</summary>
@@ -66,14 +92,16 @@ public sealed class VolumeApiClient
             GroupRoute(name, "mount", "mount"),
             new { }, ct);
         response.EnsureSuccessStatusCode();
-        return (await response.Content.ReadFromJsonAsync<VolumeInfo>(ct))!;
+        var result = (await response.Content.ReadFromJsonAsync<VolumeInfo>(ct))!;
+        GroupTransportRegistry.Register(result.Name, result.RequiresV6GroupTransport);
+        return result;
     }
 
     /// <summary>ボリュームロック。</summary>
     public async Task LockAsync(string name)
     {
-        string path = IsV5GroupVolume(name)
-            ? $"/api/v5/groups/{Uri.EscapeDataString(GetGroupName(name))}/volume/lock"
+        string path = GroupTransportRegistry.IsGroupVolume(name)
+            ? GroupRoute(name, "volume/lock", "volume/lock")
             : $"/api/v1/volumes/{Uri.EscapeDataString(name)}/lock";
         var response = await _http.PostAsync(path, null);
         response.EnsureSuccessStatusCode();
@@ -82,8 +110,8 @@ public sealed class VolumeApiClient
     /// <summary>ボリューム削除。</summary>
     public async Task DeleteAsync(string name)
     {
-        string path = IsV5GroupVolume(name)
-            ? $"/api/v5/groups/{Uri.EscapeDataString(GetGroupName(name))}/volume"
+        string path = GroupTransportRegistry.IsGroupVolume(name)
+            ? GroupRoute(name, "volume", "volume")
             : $"/api/v1/volumes/{Uri.EscapeDataString(name)}";
         var response = await _http.DeleteAsync(path);
         response.EnsureSuccessStatusCode();
@@ -100,7 +128,7 @@ public sealed class VolumeApiClient
     /// <summary>アクセス権剥奪。</summary>
     public async Task RevokeAccessAsync(string volumeName, string targetUsername)
     {
-        var path = IsV5GroupVolume(volumeName)
+        var path = GroupTransportRegistry.IsGroupVolume(volumeName)
             ? GroupRoute(volumeName, "revoke", "revoke")
             : $"/api/v1/volumes/{Uri.EscapeDataString(volumeName)}/revoke";
         using var response = await _http.PostAsJsonAsync(path,
@@ -158,7 +186,20 @@ public sealed class VolumeApiClient
         var response = await _http.PostAsJsonAsync($"/api/v5/groups/{Uri.EscapeDataString(groupName)}/volume",
             new CreateGroupE2eeVolumeRequest(groupName, ownerWrappedKey, chunkSize));
         response.EnsureSuccessStatusCode();
-        return (await response.Content.ReadFromJsonAsync<VolumeInfo>())!;
+        var result = (await response.Content.ReadFromJsonAsync<VolumeInfo>())!;
+        GroupTransportRegistry.Register(result.Name, isV6: false);
+        return result;
+    }
+
+    /// <summary>sntrup761 + FrodoKEM-1344-SHAKE の v6 グループ E2EE ボリュームを作成する。</summary>
+    public async Task<VolumeInfo> CreateV6GroupE2eeAsync(string groupName, UserWrappedKey ownerWrappedKey, int chunkSize = 1048576)
+    {
+        var response = await _http.PostAsJsonAsync($"/api/v6/groups/{Uri.EscapeDataString(groupName)}/volume",
+            new CreateGroupE2eeVolumeRequest(groupName, ownerWrappedKey, chunkSize));
+        response.EnsureSuccessStatusCode();
+        var result = (await response.Content.ReadFromJsonAsync<VolumeInfo>())!;
+        GroupTransportRegistry.Register(result.Name, isV6: true);
+        return result;
     }
 
     /// <summary>グループメンバーの公開鍵一覧を取得。</summary>
@@ -206,7 +247,7 @@ public sealed class VolumeApiClient
     /// <summary>v2: ファイル鍵を現行 epoch の GroupKey に再ラップ（チャンク本体は不変）。</summary>
     public async Task RewrapFileKeysAsync(string volumeName, IReadOnlyList<E2eeRewrapFileKeyEntry> rewraps, long? expectedRevision = null)
     {
-        if (IsV5GroupVolume(volumeName)) ArgumentNullException.ThrowIfNull(expectedRevision);
+        if (GroupTransportRegistry.IsGroupVolume(volumeName)) ArgumentNullException.ThrowIfNull(expectedRevision);
         var response = await _http.PostAsJsonAsync(
             GroupRoute(volumeName, "rewrap-file-keys", "rewrap-file-keys"),
             new E2eeRewrapFileKeysRequest(rewraps, expectedRevision));
@@ -226,17 +267,6 @@ public sealed class VolumeApiClient
     private sealed record MemberPublicKey(string Username, string? PublicKey);
     private sealed record UserPublicKeyResponse(string PublicKey);
 
-    private static string GroupRoute(string volumeName, string v5Operation, string legacyOperation)
-        => IsV5GroupVolume(volumeName)
-            ? $"/api/v5/groups/{Uri.EscapeDataString(GetGroupName(volumeName))}/{v5Operation}"
-            : $"/api/v1/e2ee/{Uri.EscapeDataString(volumeName)}/{legacyOperation}";
-
-    private static bool IsV5GroupVolume(string volumeName)
-        => volumeName.StartsWith("group__", StringComparison.Ordinal)
-            && volumeName.Length > "group__".Length;
-
-    private static string GetGroupName(string volumeName)
-        => IsV5GroupVolume(volumeName)
-            ? volumeName["group__".Length..]
-            : throw new ArgumentException("v5 グループボリューム名が必要です。", nameof(volumeName));
+    private static string GroupRoute(string volumeName, string groupOperation, string legacyOperation)
+        => GroupTransportRegistry.GroupRoute(volumeName, groupOperation, legacyOperation);
 }

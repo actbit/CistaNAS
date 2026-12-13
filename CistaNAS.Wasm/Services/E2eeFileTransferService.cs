@@ -287,7 +287,7 @@ public sealed class E2eeFileTransferService(E2eeApiClient api, E2eeInterop e2ee)
     private async Task<long?> CheckRootNameAsync(string volumeName, string name, string? masterKeyHandle,
         IReadOnlyDictionary<int, string>? keys, CancellationToken ct)
     {
-        if (!E2eeApiClient.IsV5GroupVolume(volumeName)) return null;
+        if (!E2eeApiClient.IsGroupVolume(volumeName)) return null;
         var catalog = await api.ListEntriesAsync(volumeName, ct);
         async Task Check(string encrypted, int epoch)
         {

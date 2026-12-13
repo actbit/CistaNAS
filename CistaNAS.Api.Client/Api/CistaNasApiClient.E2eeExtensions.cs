@@ -36,7 +36,7 @@ public static class CistaNasApiClientE2eeExtensions
             }
         };
         var res = await http.PostAsJsonAsync(
-            CistaNasApiClientGroupRoutes.VolumeRoute(volumeName, "add-wrapped-key"), req, JsonOpts);
+            CistaNasApiClientGroupRoutes.VolumeRoute(client, volumeName, "add-wrapped-key"), req, JsonOpts);
         res.EnsureSuccessStatusCode();
     }
 
@@ -55,7 +55,7 @@ public static class CistaNasApiClientE2eeExtensions
             }
         };
         var res = await client._http.PostAsJsonAsync(
-            CistaNasApiClientGroupRoutes.VolumeRoute(volumeName, "add-wrapped-key"), req, JsonOpts);
+            CistaNasApiClientGroupRoutes.VolumeRoute(client, volumeName, "add-wrapped-key"), req, JsonOpts);
         res.EnsureSuccessStatusCode();
     }
 
@@ -63,7 +63,7 @@ public static class CistaNasApiClientE2eeExtensions
     public static async Task<List<GroupMemberInfo>> GetGroupMembersAsync(this CistaNasApiClient client, string volumeName)
     {
         var http = client._http;
-        var res = await http.GetAsync(CistaNasApiClientGroupRoutes.VolumeRoute(volumeName, "group-members"));
+        var res = await http.GetAsync(CistaNasApiClientGroupRoutes.VolumeRoute(client, volumeName, "group-members"));
         res.EnsureSuccessStatusCode();
         var json = await res.Content.ReadFromJsonAsync<JsonElement>();
         var result = new List<GroupMemberInfo>();
@@ -109,7 +109,7 @@ public static class CistaNasApiClientE2eeExtensions
         }
         var req = new { wrappedKeys = keys };
         var res = await http.PostAsJsonAsync(
-            CistaNasApiClientGroupRoutes.VolumeRoute(volumeName, "add-wrapped-keys-batch"), req, JsonOpts);
+            CistaNasApiClientGroupRoutes.VolumeRoute(client, volumeName, "add-wrapped-keys-batch"), req, JsonOpts);
         res.EnsureSuccessStatusCode();
         var json = await res.Content.ReadFromJsonAsync<JsonElement>();
         var skipped = new List<string>();
@@ -127,7 +127,7 @@ public static class CistaNasApiClientE2eeExtensions
         var http = client._http;
         var req = new { maxBytes };
         var res = await http.PutAsJsonAsync(
-            CistaNasApiClientGroupRoutes.VolumeRoute(volumeName, $"quota/{Uri.EscapeDataString(username)}"), req, JsonOpts);
+            CistaNasApiClientGroupRoutes.VolumeRoute(client, volumeName, $"quota/{Uri.EscapeDataString(username)}"), req, JsonOpts);
         res.EnsureSuccessStatusCode();
     }
 
@@ -231,7 +231,7 @@ public static class CistaNasApiClientE2eeExtensions
             $"/api/v5/groups/{Uri.EscapeDataString(groupName)}/volume", req, JsonOpts);
         res.EnsureSuccessStatusCode();
         var json = await res.Content.ReadFromJsonAsync<JsonElement>();
-        return new VolumeInfo
+        var result = new VolumeInfo
         {
             Name = json.GetProperty("name").GetString()!,
             Encrypted = json.TryGetProperty("encrypted", out var enc) && enc.GetBoolean(),
@@ -240,7 +240,11 @@ public static class CistaNasApiClientE2eeExtensions
             OwnerUser = json.TryGetProperty("ownerUser", out var owner) ? owner.GetString() ?? "" : "",
             RequiresV5GroupTransport = json.TryGetProperty("requiresV5GroupTransport", out var v5)
                 && v5.GetBoolean(),
+            RequiresV6GroupTransport = json.TryGetProperty("requiresV6GroupTransport", out var v6)
+                && v6.GetBoolean(),
         };
+        client.RegisterGroupTransport(result);
+        return result;
     }
 
     /// <summary>ファイルとフォルダの暗号化カタログを取得する。</summary>
@@ -248,7 +252,7 @@ public static class CistaNasApiClientE2eeExtensions
         this CistaNasApiClient client, string volumeName, CancellationToken ct = default)
     {
         using var response = await client._http.GetAsync(
-            CistaNasApiClientGroupRoutes.FileRoute(volumeName, "entries", "entries"), ct);
+            CistaNasApiClientGroupRoutes.FileRoute(client, volumeName, "entries", "entries"), ct);
         response.EnsureSuccessStatusCode();
         var result = await response.Content.ReadFromJsonAsync<E2eeListEntriesResponse>(JsonOpts, ct);
         return result ?? throw new InvalidDataException("E2EE カタログの応答が空です。");
@@ -259,9 +263,9 @@ public static class CistaNasApiClientE2eeExtensions
         this CistaNasApiClient client, string volumeName, E2eeCreateDirectoryRequest request,
         CancellationToken ct = default)
     {
-        if (CistaNasApiClient.IsV5GroupVolume(volumeName)) ArgumentNullException.ThrowIfNull(request.ExpectedRevision);
+        if (client.IsGroupTransportVolume(volumeName)) ArgumentNullException.ThrowIfNull(request.ExpectedRevision);
         using var response = await client._http.PostAsJsonAsync(
-            CistaNasApiClientGroupRoutes.FileRoute(volumeName, "directories", "directories"),
+            CistaNasApiClientGroupRoutes.FileRoute(client, volumeName, "directories", "directories"),
             request, JsonOpts, ct);
         response.EnsureSuccessStatusCode();
         var result = await response.Content.ReadFromJsonAsync<E2eeDirectoryEntry>(JsonOpts, ct);
@@ -273,10 +277,10 @@ public static class CistaNasApiClientE2eeExtensions
         this CistaNasApiClient client, string volumeName, string directoryId,
         long? expectedRevision = null, CancellationToken ct = default)
     {
-        if (CistaNasApiClient.IsV5GroupVolume(volumeName)) ArgumentNullException.ThrowIfNull(expectedRevision);
-        string query = expectedRevision > 0 || CistaNasApiClientGroupRoutes.IsV5GroupVolume(volumeName) ? $"?expectedRevision={expectedRevision}" : "";
+        if (client.IsGroupTransportVolume(volumeName)) ArgumentNullException.ThrowIfNull(expectedRevision);
+        string query = expectedRevision > 0 || client.IsGroupTransportVolume(volumeName) ? $"?expectedRevision={expectedRevision}" : "";
         using var response = await client._http.DeleteAsync(
-            CistaNasApiClientGroupRoutes.FileRoute(
+            CistaNasApiClientGroupRoutes.FileRoute(client,
                 volumeName,
                 $"directories/{Uri.EscapeDataString(directoryId)}{query}",
                 $"directories/{Uri.EscapeDataString(directoryId)}{query}"), ct);
@@ -288,11 +292,11 @@ public static class CistaNasApiClientE2eeExtensions
         this CistaNasApiClient client, string volumeName, E2eeMoveEntryRequest request,
         CancellationToken ct = default, string? replaceId = null)
     {
-        if (CistaNasApiClient.IsV5GroupVolume(volumeName)) ArgumentNullException.ThrowIfNull(request.ExpectedRevision);
+        if (client.IsGroupTransportVolume(volumeName)) ArgumentNullException.ThrowIfNull(request.ExpectedRevision);
         // A dedicated route makes older servers reject replacement safely.
         string operation = replaceId is null ? "move" : $"replace/{Uri.EscapeDataString(replaceId)}";
         using var response = await client._http.PostAsJsonAsync(
-            CistaNasApiClientGroupRoutes.FileRoute(volumeName, operation, operation), request, JsonOpts, ct);
+            CistaNasApiClientGroupRoutes.FileRoute(client, volumeName, operation, operation), request, JsonOpts, ct);
         response.EnsureSuccessStatusCode();
     }
 }
@@ -332,7 +336,7 @@ public static class CistaNasApiClientE2eeV2Extensions
     {
         var http = client._http;
         using var res = await http.GetAsync(
-            CistaNasApiClientGroupRoutes.VolumeRoute(volumeName, "group-key-info"), ct);
+            CistaNasApiClientGroupRoutes.VolumeRoute(client, volumeName, "group-key-info"), ct);
         if (res.StatusCode == System.Net.HttpStatusCode.NotFound) return null;
         res.EnsureSuccessStatusCode();
         var json = await res.Content.ReadFromJsonAsync<JsonElement>(ct);
@@ -390,7 +394,7 @@ public static class CistaNasApiClientE2eeV2Extensions
         }
         var req = new { newEpoch, wrappedGroupKeys = wrapped, removedUsername };
         var res = await http.PostAsJsonAsync(
-            CistaNasApiClientGroupRoutes.VolumeRoute(volumeName, "rotate-group-key"), req, JsonOpts);
+            CistaNasApiClientGroupRoutes.VolumeRoute(client, volumeName, "rotate-group-key"), req, JsonOpts);
         res.EnsureSuccessStatusCode();
         var json = await res.Content.ReadFromJsonAsync<JsonElement>();
         var skipped = new List<string>();
@@ -419,7 +423,7 @@ public static class CistaNasApiClientE2eeV2Extensions
         }
         var req = new { newEpoch, wrappedGroupKeys = wrapped, removedUsername };
         var res = await client._http.PostAsJsonAsync(
-            CistaNasApiClientGroupRoutes.VolumeRoute(volumeName, "rotate-group-key"), req, JsonOpts);
+            CistaNasApiClientGroupRoutes.VolumeRoute(client, volumeName, "rotate-group-key"), req, JsonOpts);
         res.EnsureSuccessStatusCode();
         var json = await res.Content.ReadFromJsonAsync<JsonElement>();
         var skipped = new List<string>();
@@ -445,7 +449,7 @@ public static class CistaNasApiClientE2eeV2Extensions
         }
         var req = new { newEpoch, wrappedGroupKeys = wrapped, removedUsername };
         var res = await client._http.PostAsJsonAsync(
-            CistaNasApiClientGroupRoutes.VolumeRoute(volumeName, "rotate-group-key"), req, JsonOpts);
+            CistaNasApiClientGroupRoutes.VolumeRoute(client, volumeName, "rotate-group-key"), req, JsonOpts);
         res.EnsureSuccessStatusCode();
         var json = await res.Content.ReadFromJsonAsync<JsonElement>();
         var skipped = new List<string>();
@@ -459,7 +463,7 @@ public static class CistaNasApiClientE2eeV2Extensions
     {
         var http = client._http;
         var res = await http.GetAsync(
-            CistaNasApiClientGroupRoutes.VolumeRoute(volumeName, "member-public-keys"));
+            CistaNasApiClientGroupRoutes.VolumeRoute(client, volumeName, "member-public-keys"));
         res.EnsureSuccessStatusCode();
         var json = await res.Content.ReadFromJsonAsync<JsonElement>();
         var result = new List<MemberPublicKeyInfo>();
@@ -479,7 +483,7 @@ public static class CistaNasApiClientE2eeV2Extensions
     public static async Task RewrapFileKeysAsync(this CistaNasApiClient client, string volumeName,
         IReadOnlyList<(string fileId, int keyEpoch, WrappedAeadKey wrappedFileKey)> rewraps, long? expectedRevision = null)
     {
-        if (CistaNasApiClient.IsV5GroupVolume(volumeName)) ArgumentNullException.ThrowIfNull(expectedRevision);
+        if (client.IsGroupTransportVolume(volumeName)) ArgumentNullException.ThrowIfNull(expectedRevision);
         var http = client._http;
         var req = new
         {
@@ -498,7 +502,7 @@ public static class CistaNasApiClientE2eeV2Extensions
             }).ToList()
         };
         var res = await http.PostAsJsonAsync(
-            CistaNasApiClientGroupRoutes.VolumeRoute(volumeName, "rewrap-file-keys"), req, JsonOpts);
+            CistaNasApiClientGroupRoutes.VolumeRoute(client, volumeName, "rewrap-file-keys"), req, JsonOpts);
         res.EnsureSuccessStatusCode();
     }
 }
@@ -511,20 +515,34 @@ internal static class CistaNasApiClientGroupRoutes
 {
     private const string GroupPrefix = "group__";
 
-    public static bool IsV5GroupVolume(string volumeName)
+    public static bool IsGroupVolume(string volumeName)
         => volumeName.StartsWith(GroupPrefix, StringComparison.Ordinal)
             && volumeName.Length > GroupPrefix.Length;
 
+    public static bool IsV5GroupVolume(string volumeName)
+        => IsGroupVolume(volumeName);
+
     public static string GetGroupName(string volumeName)
-        => IsV5GroupVolume(volumeName)
+        => IsGroupVolume(volumeName)
             ? volumeName[GroupPrefix.Length..]
-            : throw new ArgumentException("v5 グループボリューム名が必要です。", nameof(volumeName));
+            : throw new ArgumentException("グループボリューム名が必要です。", nameof(volumeName));
+
+    public static string VolumeRoute(CistaNasApiClient client, string volumeName, string operation)
+        => FileRoute(client, volumeName, operation, operation);
+
+    public static string FileRoute(CistaNasApiClient client, string volumeName, string groupOperation, string legacyOperation)
+    {
+        if (!IsGroupVolume(volumeName))
+            return $"/api/v1/e2ee/{Uri.EscapeDataString(volumeName)}/{legacyOperation}";
+        string version = client.IsV6GroupVolume(volumeName) ? "v6" : "v5";
+        return $"/api/{version}/groups/{Uri.EscapeDataString(GetGroupName(volumeName))}/{groupOperation}";
+    }
 
     public static string VolumeRoute(string volumeName, string operation)
         => FileRoute(volumeName, operation, operation);
 
     public static string FileRoute(string volumeName, string v5Operation, string legacyOperation)
-        => IsV5GroupVolume(volumeName)
+        => IsGroupVolume(volumeName)
             ? $"/api/v5/groups/{Uri.EscapeDataString(GetGroupName(volumeName))}/{v5Operation}"
             : $"/api/v1/e2ee/{Uri.EscapeDataString(volumeName)}/{legacyOperation}";
 }
