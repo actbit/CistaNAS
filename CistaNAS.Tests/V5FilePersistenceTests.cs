@@ -481,6 +481,39 @@ public sealed class V5FilePersistenceTests
     }
 
     [Fact]
+    public async Task DokanCleanupCommitsPendingDeleteForAnOpenFile()
+    {
+        (var provider, _) = TestHelper.BuildTestServices();
+        await using var lifetime = (IAsyncDisposable)provider;
+        using var scope = provider.CreateScope();
+        var sp = scope.ServiceProvider;
+        var group = sp.GetRequiredService<GroupService>();
+        var srv = sp.GetRequiredService<V5TransportService>();
+        await sp.GetRequiredService<AccountService>().CreateUserAsync(user, Guid.NewGuid().ToString("N"), "user");
+        await group.CreateGroupAsync(name, user);
+        var vol = await srv.CreateGroupVolumeAsync(name, user, new CreateGroupE2eeVolumeRequest(name, new VolumeHeader.UserWrappedKey(), 4096));
+        byte[] mk = RandomNumberGenerator.GetBytes(32);
+        byte[] plain = Enumerable.Repeat((byte)65, 4096).ToArray();
+        using var adapter = new ServiceAdapter(srv);
+        using var http = new HttpClient(adapter) { BaseAddress = new Uri("https://local.invalid/") };
+        var api = new CistaNasApiClient(http);
+        using var state = new E2eeSession();
+        state.StoreKey(vol.Name, mk.ToArray(), 4096);
+        var mobile = new E2eeFileTransferService(api, state);
+        await mobile.UploadAsync(vol.Name, "delete.bin", new MemoryStream(plain), plain.Length);
+        using var fs = new E2eeFileSystem(api, vol.Name, 4096, new E2eeKeyRing(mk.ToArray()));
+        using var dokan = new CistaNAS.Client.CistaNasE2eeDokanFileSystem(fs);
+        var info = new E2eeDiffAppendTests.StubFileInfo { DeletePending = true };
+
+        Assert.Equal(DokanNet.DokanResult.Success, dokan.CreateFile("delete.bin", DokanNet.FileAccess.ReadData,
+            FileShare.ReadWrite | FileShare.Delete, FileMode.Open, FileOptions.None, FileAttributes.Normal, info));
+        Assert.Equal(DokanNet.DokanResult.Success, dokan.DeleteFile("delete.bin", info));
+        dokan.Cleanup("delete.bin", info);
+
+        Assert.Empty(await api.ListFilesAsync(vol.Name));
+    }
+
+    [Fact]
     public async Task AppendSurvivesCachedOpenAndReplacementIsAtomic()
     {
         (var provider, _) = TestHelper.BuildTestServices();
