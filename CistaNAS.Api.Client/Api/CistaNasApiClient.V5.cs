@@ -100,7 +100,8 @@ public static class CistaNasApiClientV5
 
         async Task<bool> SendAsync(V5ClientGroupTransportKey groupKey)
         {
-            using var slot = await V5TransferBuffer.EnterAsync(ct);
+            using var slot = await V5TransferBuffer.EnterAsync(
+                checked(innerE2eeChunk.Length * 2 + V5Constants.MaxTransportEnvelopeOverhead), ct);
             var context = new V5TransportChunkContext(
                 groupName, volumeId, fileId, chunkIndex, revision,
                 e2eeKeyEpoch, groupKey.KeyEpoch, innerE2eeChunk.Length);
@@ -132,17 +133,21 @@ public static class CistaNasApiClientV5
         this CistaNasApiClient client,
         V5ClientGroupTransportKey groupKey,
         string groupName, string volumeId, string fileId, int chunkIndex,
-        CancellationToken ct = default, int? maxBytes = null)
+        CancellationToken ct = default, int? maxBytes = null, long? contentGeneration = null)
     {
         return await V5TransferProtocol.OnceWithRefreshAsync(groupKey, k => k.KeyEpoch,
             () => client.GetV5GroupTransportKeyAsync(groupName, ct), SendAsync);
 
         async Task<V5DownloadedChunk> SendAsync(V5ClientGroupTransportKey groupKey)
         {
-            using var slot = await V5TransferBuffer.EnterAsync(ct);
+            int envelopeBudget = Math.Min(maxBytes ?? V5Constants.MaxEnvelopeLength,
+                V5Constants.MaxEnvelopeLength);
+            using var slot = await V5TransferBuffer.EnterAsync(checked(envelopeBudget * 2), ct);
             using var request = new HttpRequestMessage(HttpMethod.Get,
                 $"/api/v5/groups/{Uri.EscapeDataString(groupName)}/files/{Uri.EscapeDataString(fileId)}/chunks/{chunkIndex}");
             V5TransferProtocol.SetEpoch(request, groupKey.KeyEpoch);
+            if (contentGeneration.HasValue)
+                V5TransferProtocol.SetContentGeneration(request, contentGeneration.Value);
             using var response = await client._http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, ct);
             await V5TransferProtocol.CheckResponseAsync(response, ct);
             byte[] envelope = await V5TransferBuffer.ReadAsync(response.Content, maxBytes, ct);

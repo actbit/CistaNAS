@@ -640,7 +640,8 @@ else
                 ct.ThrowIfCancellationRequested();
                 EnsureActivePreview(elementId, version);
                 if (index == entry.ChunkCount) return null;
-                var (data, revision, epoch) = await E2eeApi.DownloadChunkAsync(volume, entry.FileId, index, ct);
+                var (data, revision, epoch) = await E2eeApi.DownloadChunkAsync(
+                    volume, entry.FileId, index, ct, entry.ContentGeneration);
                 EnsureActivePreview(elementId, version);
                 if (index == 0) salt = Convert.ToBase64String(data, 0, 16);
                 var encoded = Convert.ToBase64String(data);
@@ -667,7 +668,8 @@ else
 
         if (string.IsNullOrEmpty(masterKeyHandle))
             throw new InvalidOperationException("ボリュームをロック解除してください。");
-        var (chunk0Data, _, _) = await E2eeApi.DownloadChunkAsync(volume, e2eeItem.Entry.FileId, 0);
+        var (chunk0Data, _, _) = await E2eeApi.DownloadChunkAsync(
+            volume, e2eeItem.Entry.FileId, 0, contentGeneration: e2eeItem.Entry.ContentGeneration);
         EnsureActivePreview(elementId, version);
         if (chunk0Data.Length < 16) throw new InvalidDataException("ファイルの暗号化情報が不完全です。");
         var fileSaltBase64 = Convert.ToBase64String(chunk0Data, 0, 16);

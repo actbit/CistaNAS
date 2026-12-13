@@ -51,6 +51,8 @@ public sealed class E2eeFileHandle : IAsyncDisposable, IDisposable
     public string Path => _path;
     public string Name => _name;
     public string? FileId => _entry?.FileId;
+    /// <summary>読み取りハンドルが開いた時点の確定ファイル内容の世代。</summary>
+    public long ContentGeneration => _entry?.ContentGeneration ?? 0;
     public int KeyEpoch => _keyEpoch;
     public long Length => Interlocked.Read(ref _length);
     public bool CanWrite => _writable;
@@ -255,10 +257,11 @@ public sealed class E2eeFileHandle : IAsyncDisposable, IDisposable
 
         if (_entry.ChunkCount <= 0)
             throw new E2eeIntegrityException("ファイルのチャンク数が不正です。");
-        var (encrypted, revision, chunkEpoch) = await _fs.Api.DownloadChunkAsync(_fs.VolumeNameValue, _entry.FileId, 0, ct);
+        var (encrypted, revision, chunkEpoch) = await _fs.Api.DownloadChunkAsync(_fs.VolumeNameValue, _entry.FileId, 0, ct,
+            contentGeneration: _entry.ContentGeneration);
         if (encrypted.Length < E2eeCrypto.SaltSize + E2eeCrypto.ChunkOverhead)
             throw new E2eeIntegrityException("先頭チャンクが短すぎます。");
-        var (hash, _) = await _fs.GetChunkHashAsync(_entry.FileId, 0, ct);
+        var (hash, _) = await _fs.GetChunkHashAsync(_entry.FileId, 0, ct, _entry.ContentGeneration);
         if (hash is null || !string.Equals(Convert.ToHexString(SHA256.HashData(encrypted)), hash, StringComparison.OrdinalIgnoreCase))
             throw new E2eeIntegrityException("先頭チャンクのハッシュ検証に失敗しました。");
         _fileSalt = encrypted.AsSpan(0, E2eeCrypto.SaltSize).ToArray();
@@ -404,7 +407,8 @@ public sealed class E2eeFileHandle : IAsyncDisposable, IDisposable
         {
             if (index >= chunkCount) continue;
             byte[] chunk = _dirtyChunks[index];
-            var (hash, revision) = await _fs.Api.GetChunkHashAsync(_fs.VolumeNameValue, fileId, index, lease);
+            var (hash, revision) = await _fs.Api.GetChunkHashAsync(_fs.VolumeNameValue, fileId, index, lease,
+                remote?.ContentGeneration ?? _entry.ContentGeneration);
             int nextRevision = hash is null ? 0 : checked(revision + 1);
             byte[] encrypted = _fs.Keys.EncryptChunk(chunk, _fileKey!, fileId, index, nextRevision,
                 _keyEpoch, _fileSalt!, index == 0);

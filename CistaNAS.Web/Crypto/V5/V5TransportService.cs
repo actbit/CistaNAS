@@ -430,12 +430,13 @@ public sealed class V5TransportService
 
     public async Task<(string? Hash, int Revision)> GetChunkHashAsync(
         string groupName, string username, string fileId, int chunkIndex,
-        CancellationToken ct = default, string? leaseToken = null)
+        CancellationToken ct = default, string? leaseToken = null, long? expectedContentGeneration = null)
     {
         EnsureEnabled();
         using var guard = await _keys.EnterAsync(groupName, ct);
         string volumeName = await EnsureMemberVolumeAsync(groupName, username, ct);
-        return await _files.GetChunkHashAsync(volumeName, fileId, chunkIndex, ct, leaseToken, string.IsNullOrEmpty(leaseToken));
+        return await _files.GetChunkHashAsync(volumeName, fileId, chunkIndex, ct, leaseToken,
+            string.IsNullOrEmpty(leaseToken), expectedContentGeneration);
     }
 
     public async Task FinalizeFileAsync(
@@ -504,7 +505,8 @@ public sealed class V5TransportService
     }
 
     public async Task<(byte[] Envelope, V5TransportChunkContext Context)> DownloadChunkAsync(
-        string groupName, string username, string fileId, int chunkIndex, CancellationToken ct = default, int? clientEpoch = null)
+        string groupName, string username, string fileId, int chunkIndex, CancellationToken ct = default,
+        int? clientEpoch = null, long? expectedContentGeneration = null)
     {
         EnsureEnabled();
         string volumeName, volumeId;
@@ -515,7 +517,8 @@ public sealed class V5TransportService
         }
 
         // Release the file read gate before reacquiring the group guard.
-        var downloaded = await _files.DownloadChunkAsync(volumeName, fileId, chunkIndex, ct);
+        var downloaded = await _files.DownloadChunkAsync(volumeName, fileId, chunkIndex, ct,
+            expectedContentGeneration);
         byte[]? inner = null;
         try
         {

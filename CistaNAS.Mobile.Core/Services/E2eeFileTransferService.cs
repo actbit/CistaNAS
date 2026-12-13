@@ -35,7 +35,8 @@ public sealed class E2eeFileTransferService(CistaNasApiClient api, E2eeSession e
         byte[] masterKey = e2eeSession.GetMasterKey(volumeName);
 
         // チャンク 0 から fileSalt を取得して fileKey を導出
-        (byte[] data0, int revision0, _) = await api.DownloadChunkAsync(volumeName, entry.FileId, 0, ct);
+        (byte[] data0, int revision0, _) = await api.DownloadChunkAsync(
+            volumeName, entry.FileId, 0, ct, contentGeneration: entry.ContentGeneration);
         if (data0.Length < E2eeCrypto.SaltSize + E2eeCrypto.ChunkOverhead)
             throw new InvalidOperationException("チャンク 0 が不正です。");
         byte[] fileSalt = new byte[E2eeCrypto.SaltSize];
@@ -51,7 +52,8 @@ public sealed class E2eeFileTransferService(CistaNasApiClient api, E2eeSession e
             for (int i = 1; i < entry.ChunkCount; i++)
             {
                 ct.ThrowIfCancellationRequested();
-                (byte[] enc, int revision, _) = await api.DownloadChunkAsync(volumeName, entry.FileId, i, ct);
+                (byte[] enc, int revision, _) = await api.DownloadChunkAsync(
+                    volumeName, entry.FileId, i, ct, contentGeneration: entry.ContentGeneration);
                 byte[] plain = E2eeCrypto.DecryptChunk(enc, fileKey, i, fileSalt, revision);
                 remaining = await WritePlainAsync(output, plain, remaining, ct);
                 progress?.Report((double)(i + 1) / entry.ChunkCount * 100);
@@ -78,7 +80,8 @@ public sealed class E2eeFileTransferService(CistaNasApiClient api, E2eeSession e
         try
         {
             // チャンク 0 の先頭 16B (fileSalt) を取得
-            (byte[] data0, int revision0, int epoch0) = await api.DownloadChunkAsync(volumeName, entry.FileId, 0, ct);
+            (byte[] data0, int revision0, int epoch0) = await api.DownloadChunkAsync(
+                volumeName, entry.FileId, 0, ct, contentGeneration: entry.ContentGeneration);
             if (data0.Length < E2eeCrypto.SaltSize + E2eeCrypto.ChunkOverhead)
                 throw new InvalidOperationException("チャンク 0 が不正です。");
             byte[] fileSalt = new byte[E2eeCrypto.SaltSize];
@@ -93,7 +96,8 @@ public sealed class E2eeFileTransferService(CistaNasApiClient api, E2eeSession e
             for (int i = 1; i < entry.ChunkCount; i++)
             {
                 ct.ThrowIfCancellationRequested();
-                (byte[] enc, int revision, int chunkEpoch) = await api.DownloadChunkAsync(volumeName, entry.FileId, i, ct);
+                (byte[] enc, int revision, int chunkEpoch) = await api.DownloadChunkAsync(
+                    volumeName, entry.FileId, i, ct, contentGeneration: entry.ContentGeneration);
                 var ctx = new E2eeChunkContext(volumeId, entry.FileId, i, revision,
                     chunkEpoch > 0 ? chunkEpoch : entry.KeyEpoch);
                 byte[] plain = E2eeV2.DecryptChunk(enc, fileKey, ctx, fileSalt);

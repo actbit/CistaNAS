@@ -2,6 +2,7 @@ using CistaNAS.Shared.Crypto.V5;
 using System;
 using System.IO;
 using System.Security.Cryptography;
+using System.Globalization;
 using System.Linq;
 using System.Threading.Tasks;
 using CistaNAS.Shared.Crypto;
@@ -30,6 +31,10 @@ public sealed class V5FilePersistenceTests
         public int Creates;
         public int Transfers, HashChecks;
         public Func<Task>? BeforeNextTransfer;
+        private static long? ContentGeneration(HttpRequestMessage request)
+            => request.Headers.TryGetValues(V5TransferProtocol.ContentGenerationHeader, out var values)
+                && long.TryParse(values.Single(), NumberStyles.None, CultureInfo.InvariantCulture, out long generation)
+                ? generation : null;
         static HttpResponseMessage Json(object value) => new HttpResponseMessage(HttpStatusCode.OK) { Content = JsonContent.Create(value) };
         protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage req, CancellationToken ct)
         {
@@ -38,6 +43,13 @@ public sealed class V5FilePersistenceTests
             {
                 return new HttpResponseMessage(HttpStatusCode.Conflict)
                     { Content = JsonContent.Create(new { code = V5TransferProtocol.EpochChanged }) };
+            }
+            catch (E2eeReadIntegrityException ex)
+            {
+                return new HttpResponseMessage(HttpStatusCode.Conflict)
+                {
+                    Content = JsonContent.Create(new { code = V5TransferProtocol.ReadIntegrityChanged, error = ex.Message }),
+                };
             }
         }
 
@@ -91,7 +103,7 @@ public sealed class V5FilePersistenceTests
             if (p.Contains("chunk-hash"))
             {
                 HashChecks++;
-                var t = await srv.GetChunkHashAsync(name, user, id, i, ct, token);
+                var t = await srv.GetChunkHashAsync(name, user, id, i, ct, token, ContentGeneration(req));
                 return Json(new { hash = t.Hash, revision = t.Revision });
             }
             int epoch = int.Parse(req.Headers.GetValues(V5TransferProtocol.EpochHeader).Single());
@@ -101,7 +113,7 @@ public sealed class V5FilePersistenceTests
             if (hook is not null) await hook();
             if (p.Contains("chunks/") && req.Method == HttpMethod.Get)
             {
-                var t = await srv.DownloadChunkAsync(name, user, id, i, ct, epoch);
+                var t = await srv.DownloadChunkAsync(name, user, id, i, ct, epoch, ContentGeneration(req));
                 return new HttpResponseMessage(HttpStatusCode.OK) { Content = new ByteArrayContent(t.Envelope) };
             }
             if (p.Contains("chunks/") && req.Method == HttpMethod.Put)
@@ -184,6 +196,54 @@ public sealed class V5FilePersistenceTests
         await Assert.ThrowsAsync<E2eeCatalogConflictException>(() => srv.RewrapFileKeysAsync(name, user,
             new E2eeRewrapFileKeysRequest([], confirmed.Revision)));
         await api.ReleaseWriteLeaseAsync(vol.Name, fileId, lease);
+    }
+
+    [Fact]
+    public async Task ReadHandleRejectsACommittedReplacementButIgnoresUnrelatedFiles()
+    {
+        (var provider, _) = TestHelper.BuildTestServices();
+        await using var lifetime = (IAsyncDisposable)provider;
+        using var scope = provider.CreateScope();
+        var sp = scope.ServiceProvider;
+        var group = sp.GetRequiredService<GroupService>();
+        var srv = sp.GetRequiredService<V5TransportService>();
+        await sp.GetRequiredService<AccountService>().CreateUserAsync(user, Guid.NewGuid().ToString("N"), "user");
+        await group.CreateGroupAsync(name, user);
+        var vol = await srv.CreateGroupVolumeAsync(name, user,
+            new CreateGroupE2eeVolumeRequest(name, new VolumeHeader.UserWrappedKey(), 4096));
+        byte[] masterKey = RandomNumberGenerator.GetBytes(32);
+        byte[] original = Enumerable.Repeat((byte)65, 8192).ToArray();
+        byte[] replacement = Enumerable.Repeat((byte)66, 8192).ToArray();
+        using var adapter = new ServiceAdapter(srv);
+        using var http = new HttpClient(adapter) { BaseAddress = new Uri("https://local.invalid/") };
+        var api = new CistaNasApiClient(http);
+        using var state = new E2eeSession();
+        state.StoreKey(vol.Name, masterKey.ToArray(), 4096);
+        var mobile = new E2eeFileTransferService(api, state);
+        await mobile.UploadAsync(vol.Name, "integrity.bin", new MemoryStream(original), original.Length);
+
+        using var reader = new E2eeFileSystem(api, vol.Name, 4096, new E2eeKeyRing(masterKey.ToArray()));
+        await using var readHandle = await reader.OpenFileAsync("integrity.bin", E2eeFileAccess.Read);
+        var before = Assert.Single(await api.ListFilesAsync(vol.Name));
+
+        using (var writer = new E2eeFileSystem(api, vol.Name, 4096, new E2eeKeyRing(masterKey.ToArray())))
+        {
+            await using var writeHandle = await writer.OpenFileAsync("integrity.bin", E2eeFileAccess.ReadWrite);
+            await writeHandle.WriteAsync(replacement, 0);
+        }
+
+        await Assert.ThrowsAsync<V5ReadIntegrityChangedException>(() => readHandle.ReadAsync(new byte[1], 0).AsTask());
+        var after = Assert.Single(await api.ListFilesAsync(vol.Name));
+        Assert.True(after.ContentGeneration > before.ContentGeneration);
+        var current = await api.DownloadChunkAsync(vol.Name, after.FileId, 0,
+            contentGeneration: after.ContentGeneration);
+        Assert.NotEmpty(current.Data);
+
+        // A catalog revision caused by an unrelated file must not invalidate this file's snapshot.
+        await mobile.UploadAsync(vol.Name, "unrelated.bin", new MemoryStream(new byte[] { 7 }), 1);
+        var unaffected = await api.DownloadChunkAsync(vol.Name, after.FileId, 0,
+            contentGeneration: after.ContentGeneration);
+        Assert.Equal(current.Data, unaffected.Data);
     }
 
     [Fact]

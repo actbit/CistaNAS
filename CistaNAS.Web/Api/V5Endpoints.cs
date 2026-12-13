@@ -227,7 +227,8 @@ public static class V5Endpoints
             await Run(ctx, async () =>
             {
                 var result = await service.GetChunkHashAsync(
-                    groupName, CurrentUsername(ctx), fileId, chunkIndex, ctx.RequestAborted, ctx.Request.Headers[E2eeWriteLeaseService.HeaderName]);
+                    groupName, CurrentUsername(ctx), fileId, chunkIndex, ctx.RequestAborted,
+                    ctx.Request.Headers[E2eeWriteLeaseService.HeaderName], ReadContentGeneration(ctx));
                 return new { hash = result.Hash, revision = result.Revision };
             }));
 
@@ -304,7 +305,8 @@ public static class V5Endpoints
             try
             {
                 var result = await service.DownloadChunkAsync(
-                    groupName, CurrentUsername(ctx), fileId, chunkIndex, timeout.Token, ReadEpoch(ctx));
+                    groupName, CurrentUsername(ctx), fileId, chunkIndex, timeout.Token, ReadEpoch(ctx),
+                    ReadContentGeneration(ctx));
                 ctx.Response.Headers["X-CistaNAS-V5-Group-Key-Epoch"] =
                     result.Context.GroupKeyEpoch.ToString(System.Globalization.CultureInfo.InvariantCulture);
                 ctx.Response.Headers["X-CistaNAS-V5-Revision"] =
@@ -316,6 +318,8 @@ public static class V5Endpoints
                 return Results.Empty;
             }
             catch (V5EpochChangedException) { return Results.Conflict(new { code = V5TransferProtocol.EpochChanged }); }
+            catch (E2eeReadIntegrityException ex)
+            { return Results.Conflict(new { code = V5TransferProtocol.ReadIntegrityChanged, error = ex.Message }); }
             catch (V5CryptoSuiteDisabledException ex) { return Results.Json(new { error = ex.Message }, statusCode: 503); }
             catch (UnauthorizedAccessException ex) { return Results.Json(new { error = ex.Message }, statusCode: 403); }
             catch (FileNotFoundException ex) { return Results.NotFound(new { error = ex.Message }); }
@@ -340,6 +344,16 @@ public static class V5Endpoints
         throw new ArgumentException("通信鍵の世代が不正です。");
     }
 
+    private static long? ReadContentGeneration(HttpContext context)
+    {
+        if (!context.Request.Headers.TryGetValue(V5TransferProtocol.ContentGenerationHeader, out var header))
+            return null;
+        if (long.TryParse(header, System.Globalization.NumberStyles.None,
+            System.Globalization.CultureInfo.InvariantCulture, out long generation) && generation >= 0)
+            return generation;
+        throw new ArgumentException("ファイル内容の世代が不正です。");
+    }
+
     private static string CurrentUsername(HttpContext ctx)
         => ctx.User.Identity?.Name ?? throw new UnauthorizedAccessException();
 
@@ -352,6 +366,8 @@ public static class V5Endpoints
         }
         catch (V5CryptoSuiteDisabledException ex) { return Results.Json(new { error = ex.Message }, statusCode: 503); }
         catch (E2eeWriteLeaseException ex) { return Results.Json(new { error = ex.Message }, statusCode: ex.StatusCode); }
+        catch (E2eeReadIntegrityException ex)
+        { return Results.Conflict(new { code = V5TransferProtocol.ReadIntegrityChanged, error = ex.Message }); }
         catch (E2eeCatalogConflictException ex) { return Results.Conflict(new { error = ex.Message }); }
         catch (UnauthorizedAccessException ex) { return Results.Json(new { error = ex.Message }, statusCode: 403); }
         catch (FileNotFoundException ex) { return Results.NotFound(new { error = ex.Message }); }
@@ -369,6 +385,8 @@ public static class V5Endpoints
         }
         catch (V5CryptoSuiteDisabledException ex) { return Results.Json(new { error = ex.Message }, statusCode: 503); }
         catch (E2eeWriteLeaseException ex) { return Results.Json(new { error = ex.Message }, statusCode: ex.StatusCode); }
+        catch (E2eeReadIntegrityException ex)
+        { return Results.Conflict(new { code = V5TransferProtocol.ReadIntegrityChanged, error = ex.Message }); }
         catch (E2eeCatalogConflictException ex) { return Results.Conflict(new { error = ex.Message }); }
         catch (UnauthorizedAccessException ex) { return Results.Json(new { error = ex.Message }, statusCode: 403); }
         catch (FileNotFoundException ex) { return Results.NotFound(new { error = ex.Message }); }

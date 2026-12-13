@@ -13,6 +13,9 @@
     <AndroidManifest>AndroidManifest.xml</AndroidManifest>
     <!-- 開発中は apk。配布時は aab に変更する。 -->
     <AndroidPackageFormat>apk</AndroidPackageFormat>
+    <!-- The Android SDK creates both inner Release ABI builds when the
+         solution is built; keep both runtime graphs available at restore. -->
+    <RuntimeIdentifiers>android-arm64;android-x64</RuntimeIdentifiers>
     <RuntimeIdentifier Condition="'$(Configuration)' == 'Debug'">android-arm64</RuntimeIdentifier>
     <!-- Android packaging can reuse removed assets from a previous incremental
          APK. Keep opt-in test assemblies and assets in independent outputs. -->

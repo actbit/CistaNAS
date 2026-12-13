@@ -247,7 +247,7 @@ public sealed class CistaNasApiClient
     /// このチャンクの暗号化時 keyEpoch（v1 では 0、旧サーバーではヘッダ欠如で 0）。
     /// v2 チャンクの nonce / AAD は (chunkIndex, revision, keyEpoch) を bind するため復号に必須。
     /// </summary>
-    public async Task<(byte[] Data, int Revision, int KeyEpoch)> DownloadChunkAsync(string volumeName, string fileId, int chunkIndex, CancellationToken ct = default, int? maxBytes = null)
+    public async Task<(byte[] Data, int Revision, int KeyEpoch)> DownloadChunkAsync(string volumeName, string fileId, int chunkIndex, CancellationToken ct = default, int? maxBytes = null, long? contentGeneration = null)
     {
         if (CistaNasApiClientGroupRoutes.IsV5GroupVolume(volumeName))
         {
@@ -260,7 +260,7 @@ public sealed class CistaNasApiClient
                 : null;
             using var downloaded = await this.DownloadV5ChunkAsync(
                 groupKey, groupName, keyInfo.VolumeId, fileId, chunkIndex, ct,
-                envelopeMaxBytes);
+                envelopeMaxBytes, contentGeneration);
             if (maxBytes is int maximum && downloaded.InnerE2eeChunk.Length > maximum)
                 throw new InvalidDataException("チャンク長が上限を超えています。");
             return (
@@ -291,7 +291,7 @@ public sealed class CistaNasApiClient
     }
 
     /// <summary>チャンクの事前計算ハッシュと revision を取得する（軽量エンドポイント）。ハッシュなしの場合は (null, 0)。</summary>
-    public async Task<(string? Hash, int Revision)> GetChunkHashAsync(string volumeName, string fileId, int chunkIndex, string? writeLease = null)
+    public async Task<(string? Hash, int Revision)> GetChunkHashAsync(string volumeName, string fileId, int chunkIndex, string? writeLease = null, long? contentGeneration = null)
     {
         string path = CistaNasApiClientGroupRoutes.FileRoute(
             volumeName,
@@ -299,6 +299,8 @@ public sealed class CistaNasApiClient
             $"chunk-hash/{Uri.EscapeDataString(fileId)}/{chunkIndex}");
         using var request = new HttpRequestMessage(HttpMethod.Get, path);
         if (writeLease is not null) request.Headers.Add("X-CistaNAS-Write-Lease", writeLease);
+        if (contentGeneration.HasValue && IsV5GroupVolume(volumeName))
+            V5TransferProtocol.SetContentGeneration(request, contentGeneration.Value);
         using var res = await _http.SendAsync(request);
         if (res.StatusCode == System.Net.HttpStatusCode.NotFound)
             return (null, 0);
@@ -393,6 +395,8 @@ public sealed class CistaNasApiClient
                 EncryptedLength = f.GetProperty("encryptedLength").GetInt64(),
                 ChunkCount = f.GetProperty("chunkCount").GetInt32(),
                 KeyEpoch = f.TryGetProperty("keyEpoch", out var ke) && ke.ValueKind == JsonValueKind.Number ? ke.GetInt32() : 0,
+                ContentGeneration = f.TryGetProperty("contentGeneration", out var cg)
+                    && cg.ValueKind == JsonValueKind.Number ? cg.GetInt64() : 0,
                 WrappedFileKey = E2eeJsonParsers.ParseWrappedAeadKey(f, "wrappedFileKey"),
                 CreatedAt = f.GetProperty("createdAt").GetDateTimeOffset(),
                 ModifiedAt = f.GetProperty("modifiedAt").GetDateTimeOffset(),
@@ -481,6 +485,8 @@ public class E2eeFileEntry
     public List<string> ChunkHashes { get; set; } = [];
     /// <summary>crypto format v2: このファイルの鍵 epoch。0 = v1 形式（masterKey 派生 fileKey）。</summary>
     public int KeyEpoch { get; set; }
+    /// <summary>ファイル内容の確定世代。v5 の読み取りスナップショットに使う。</summary>
+    public long ContentGeneration { get; set; }
     /// <summary>crypto format v2: per-file DEK を GroupKey[KeyEpoch] でラップしたもの。KeyEpoch == 0 では null。</summary>
     public WrappedAeadKey? WrappedFileKey { get; set; }
     public DateTimeOffset CreatedAt { get; set; }

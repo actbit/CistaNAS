@@ -113,6 +113,8 @@ public sealed class E2eeFileEntry
     public string? WriteLeaseToken { get; set; }
     /// <summary>crypto format v2: このファイルの鍵 epoch。0 = v1 形式（masterKey 派生 fileKey）。</summary>
     public int KeyEpoch { get; set; }
+    /// <summary>ファイル内容の確定世代。v5 の読み取りスナップショットに使う。</summary>
+    public long ContentGeneration { get; set; }
     /// <summary>crypto format v2: per-file DEK を GroupKey[KeyEpoch] でラップしたもの。KeyEpoch == 0 では null。</summary>
     public WrappedAeadKeyParams? WrappedFileKey { get; set; }
 }

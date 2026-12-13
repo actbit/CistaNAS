@@ -9,26 +9,32 @@ namespace CistaNAS.Shared.Crypto.V5;
 public static class V5Aead
 {
     internal static void Process(
-        bool encrypt, ReadOnlySpan<byte> key, ReadOnlySpan<byte> nonce,
-        ReadOnlySpan<byte> input, ReadOnlySpan<byte> aad, Span<byte> output)
+        bool encrypt, ReadOnlySpan<byte> key, byte[] nonce,
+        byte[] input, int inputOffset, int inputLength, byte[] aad,
+        byte[] output, int outputOffset, int outputLength)
     {
         var cipher = new CcmBlockCipher(new CamelliaEngine());
-        var parameters = new AeadParameters(
-            new KeyParameter(key), V5Constants.TagSize * 8,
-            nonce.ToArray(), aad.ToArray());
-        cipher.Init(encrypt, parameters);
+        byte[] keyCopy = key.ToArray();
 
         try
         {
-            if (cipher.ProcessPacket(input, output) != output.Length)
+            var parameters = new AeadParameters(
+                new KeyParameter(keyCopy), V5Constants.TagSize * 8,
+                nonce, aad);
+            cipher.Init(encrypt, parameters);
+            if (cipher.ProcessPacket(input, inputOffset, inputLength, output, outputOffset) != outputLength)
                 throw new CryptographicException("Unexpected CCM output size.");
         }
         catch (Exception ex)
         {
-            CryptographicOperations.ZeroMemory(output);
+            CryptographicOperations.ZeroMemory(output.AsSpan(outputOffset, outputLength));
             if (ex is InvalidCipherTextException)
                 throw new CryptographicException("v5 Camellia-CCM のタグ検証に失敗しました。", ex);
             throw;
+        }
+        finally
+        {
+            CryptographicOperations.ZeroMemory(keyCopy);
         }
     }
 }

@@ -1,6 +1,7 @@
 using System.Net;
 using System.Security.AccessControl;
 using CistaNAS.FileSystem;
+using CistaNAS.Shared.Crypto.V5;
 using DokanNet;
 using DokanFileAccess = DokanNet.FileAccess;
 
@@ -391,6 +392,7 @@ public sealed class CistaNasE2eeDokanFileSystem : IDokanOperations, IDisposable
             DirectoryNotFoundException => DokanResult.PathNotFound,
             UnauthorizedAccessException => DokanResult.AccessDenied,
             ArgumentException => DokanResult.InvalidParameter,
+            V5ReadIntegrityChangedException => DokanResult.Unsuccessful,
             E2eeConflictException => DokanResult.SharingViolation,
             OperationCanceledException => DokanResult.NotReady,
             _ => DokanResult.InternalError,

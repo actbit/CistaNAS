@@ -40,7 +40,8 @@ public sealed class StreamingFileService(CistaNasApiClient api, E2eeSession sess
             try
             {
                 (first, revision, epoch) = await api.DownloadChunkAsync(volume, entry.FileId, 0, ct,
-                    checked(chunkSize + E2eeCrypto.SaltSize + E2eeCrypto.ChunkOverhead)).ConfigureAwait(false);
+                    checked(chunkSize + E2eeCrypto.SaltSize + E2eeCrypto.ChunkOverhead),
+                    entry.ContentGeneration).ConfigureAwait(false);
                 if (first.Length < E2eeCrypto.SaltSize + E2eeCrypto.ChunkOverhead)
                     throw new InvalidDataException("先頭チャンクが不正です。");
                 if (master is not null) key = E2eeCrypto.DeriveFileKey(master, first[..E2eeCrypto.SaltSize]);
@@ -55,7 +56,7 @@ public sealed class StreamingFileService(CistaNasApiClient api, E2eeSession sess
                 throw new InvalidDataException("先頭チャンクの長さが不正です。");
             ct.ThrowIfCancellationRequested();
             var content = new E2eeContent(api, volume, name, length, entry.FileId, chunkSize,
-                entry.KeyEpoch, volumeId, key!, salt, firstPlain, ct);
+                entry.KeyEpoch, volumeId, key!, salt, firstPlain, entry.ContentGeneration, ct);
             key = null;
             firstPlain = null; // contentが所有し、閉じる時に消去する。
             return content;
@@ -84,7 +85,8 @@ public sealed class StreamingFileService(CistaNasApiClient api, E2eeSession sess
     }
 
     private sealed class E2eeContent(CistaNasApiClient api, string volume, string name, long length, string fileId,
-        int chunkSize, int keyEpoch, string? volumeId, byte[] key, byte[] salt, byte[] first, CancellationToken ct)
+        int chunkSize, int keyEpoch, string? volumeId, byte[] key, byte[] salt, byte[] first,
+        long contentGeneration, CancellationToken ct)
         : ReadOnlyFileContent(name, length, ct)
     {
         private int _index;
@@ -103,7 +105,8 @@ public sealed class StreamingFileService(CistaNasApiClient api, E2eeSession sess
                     _plain = [];
                     _index = -1;
                     var (bytes, revision, epoch) = await api.DownloadChunkAsync(volume, fileId, index, ct,
-                        checked(chunkSize + E2eeCrypto.SaltSize + E2eeCrypto.ChunkOverhead)).ConfigureAwait(false);
+                        checked(chunkSize + E2eeCrypto.SaltSize + E2eeCrypto.ChunkOverhead),
+                        contentGeneration).ConfigureAwait(false);
                     if (index == 0 && !bytes.AsSpan(0, Math.Min(bytes.Length, E2eeCrypto.SaltSize)).SequenceEqual(salt))
                         throw new InvalidDataException("表示中にファイルが置き換えられました。");
                     byte[] plain = volumeId is null

@@ -548,6 +548,35 @@ v5 requires `expectedRevision` for commits, moves, deletions and other catalog c
 
 Clients retain the revision they reviewed. Only a server response with HTTP 409 and `v5_transport_epoch_changed` permits one retry after a membership check and key refresh. Uploads also check the stored revision and hash under the write lease.
 
+#### v5 read consistency and plaintext memory
+
+Each v5 file has a `contentGeneration` in addition to per-chunk revisions and the catalog revision.
+Windows/Dokan handles, WASM downloads, and Android/iOS preview or streaming requests pin the generation
+seen when the read starts. If the file is replaced, deleted, resized, or any committed chunk is changed,
+the server returns HTTP 409 (`v5_read_content_generation_changed`). Clients fail closed and never expose
+a mixture of old and new generations. Unrelated file changes and transport-key rotation alone do not
+interrupt a read; membership authorization is still checked for every request.
+
+Plaintext is processed in RAM, chunk by chunk. CistaNAS does not create decrypted temporary files,
+persistent plaintext caches, or plaintext spill files under memory pressure. Sensitive buffers are cleared
+when released, and v5 transfer reservations are capacity-based rather than count-only. An explicitly
+selected download destination is user-controlled and is not covered by this guarantee.
+
+OS swap/hibernation, crash dumps, and caches owned by external applications cannot be completely controlled
+by CistaNAS. Encrypt or disable those facilities where required. As a conservative operating guideline,
+reserve at least `2 × concurrent transfers × maximum chunk size`, plus OS, application, HTTP, and storage
+headroom. For 66 MiB chunks at two concurrent transfers, 1 GiB or more of RAM is recommended for a server
+or desktop.
+
+The benchmark matrix uses identical conditions before and after a change: 4 MiB × 1, 16 MiB × 2,
+66 MiB × 2, 66 MiB × 2 × 5, 66 MiB × 2 × 100, and continuous transfers under a memory limit.
+See the PR body and `V5TransferBenchmark` output for measured allocation, resident memory, GC, CPU,
+throughput, latency, and post-transfer memory. Environments not actually exercised are reported as unverified.
+The current same-machine crypto-only run did not reduce cumulative allocation (56.0, 448.1,
+1848.0, 9240.1, and 184802.0 MiB for those five cases); the packet-mode Camellia-CCM library remains
+the limiting factor. Capacity-based transfer budgeting and buffer clearing are included, while a pooled
+or replacement CCM implementation is deferred to a separate performance PR.
+
 Before restoring a backup, stop all nodes. Set a fresh `CistaNas__V5__RestoreId` GUID outside the backup on every node. After restoring, run `dotnet CistaNAS.Web.dll --v5-restore-keys=true` once against the restored store. Keep the ID configured and resume service only after successful completion.
 
 [Group transport keys and storage details](docs/CistaNAS-v5-group-transport.md)

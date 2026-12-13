@@ -67,6 +67,9 @@ public sealed record ChunkGcReport(
 /// <summary>ファイル操作の業務エラー。</summary>
 public sealed class FileServiceException(string message) : Exception(message);
 
+/// <summary>読み取り開始後に対象ファイルの確定世代が変わった場合の競合。</summary>
+public sealed class E2eeReadIntegrityException(string message) : IOException(message);
+
 /// <summary>クライアントが古いカタログリビジョンを使って更新した場合の競合。</summary>
 public sealed class E2eeCatalogConflictException(string message) : Exception(message);
 
@@ -133,6 +136,12 @@ public sealed class E2eeFileEntry
     /// ボリュームの現行 KeyEpoch で作成される。
     /// </summary>
     public int KeyEpoch { get; set; }
+
+    /// <summary>
+    /// ファイル内容の確定世代。チャンクの revision やカタログ全体の revision とは異なり、
+    /// このファイルの内容が Finalize で公開されたときだけ増加する。旧カタログでは 0。
+    /// </summary>
+    public long ContentGeneration { get; set; }
 
     /// <summary>
     /// このファイルの鍵を最初に作成した GroupKey epoch。共有解除でこの値より新しい

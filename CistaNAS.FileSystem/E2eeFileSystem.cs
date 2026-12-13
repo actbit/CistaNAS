@@ -344,11 +344,13 @@ public sealed class E2eeFileSystem : IDisposable, IAsyncDisposable
     {
         string fileId = handle.FileId ?? throw new IOException("ファイルIDが未確定です。");
         var cached = _chunkCache.TryGet(fileId, index);
-        var (hash, _) = await _api.GetChunkHashAsync(_volumeName, fileId, index);
+        var (hash, _) = await _api.GetChunkHashAsync(_volumeName, fileId, index,
+            contentGeneration: handle.ContentGeneration);
         if (cached is not null && hash is not null && string.Equals(cached.Value.Hash, hash, StringComparison.OrdinalIgnoreCase))
             return cached.Value.Data;
 
-        var (encrypted, revision, epoch) = await _api.DownloadChunkAsync(_volumeName, fileId, index, ct);
+        var (encrypted, revision, epoch) = await _api.DownloadChunkAsync(_volumeName, fileId, index, ct,
+            contentGeneration: handle.ContentGeneration);
         if (hash is null || !string.Equals(Convert.ToHexString(SHA256.HashData(encrypted)), hash, StringComparison.OrdinalIgnoreCase))
             throw new E2eeIntegrityException("暗号文チャンクのハッシュ検証に失敗しました。");
         int decryptEpoch = epoch > 0 ? epoch : handle.KeyEpoch;
@@ -368,8 +370,10 @@ public sealed class E2eeFileSystem : IDisposable, IAsyncDisposable
         return catalog.FilesById.TryGetValue(fileId, out var entry) ? entry : null;
     }
 
-    internal async Task<(string? Hash, int Revision)> GetChunkHashAsync(string fileId, int index, CancellationToken ct)
-        => await _api.GetChunkHashAsync(_volumeName, fileId, index);
+    internal async Task<(string? Hash, int Revision)> GetChunkHashAsync(string fileId, int index,
+        CancellationToken ct, long? contentGeneration = null)
+        => await _api.GetChunkHashAsync(_volumeName, fileId, index,
+            contentGeneration: contentGeneration);
 
     internal E2eeKeyRing Keys => _keys;
     internal CistaNasApiClient Api => _api;
