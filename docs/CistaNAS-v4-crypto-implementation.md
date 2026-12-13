@@ -22,7 +22,7 @@
 - 鍵: 32 bytes、Nonce: 12 bytes、タグ: 16 bytes
 - 標準チャンク: 1 MiB
 
-v4 API と両方式は既存データの互換性のために維持されます。新規ボリュームには v1 または v5 を使用してください。既存の v1/v2/v3 ボリュームは従来形式のままで、形式間の自動フォールバックはありません。`V4:Enabled`、`V4:CamelliaCcmValidated`、`V4:HybridKemValidated` を `false` にすれば、v4 を無効化できます。
+v4 API と両方式は既存データの互換性のために維持されます。新規の通常ボリュームには v1、グループボリュームには v5 または v6 を使用してください。既存の v1/v2/v3 ボリュームは従来形式のままで、形式間の自動フォールバックはありません。`V4:Enabled`、`V4:CamelliaCcmValidated`、`V4:HybridKemValidated` を `false` にすれば、v4 を無効化できます。
 
 ## 実装位置
 
