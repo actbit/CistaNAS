@@ -32,6 +32,24 @@ jobs:
           cache-dependency-path: |
             **/*.csproj
             global.json
+      - name: Exercise the Windows viewer window and playback controls
+        shell: pwsh
+        timeout-minutes: 5
+        run: |
+          if (-not (Get-Command ffmpeg -ErrorAction SilentlyContinue)) {
+            choco install ffmpeg --yes --no-progress
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+          $clip = Join-Path $env:RUNNER_TEMP 'viewer-smoke.mp4'
+          ffmpeg -hide_banner -loglevel error -y -f lavfi -i 'testsrc2=size=192x108:rate=15' -f lavfi -i 'sine=frequency=440:sample_rate=44100' -t 30 -c:v libx264 -pix_fmt yuv420p -g 15 -c:a aac -movflags +faststart $clip
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          dotnet run --project CistaNAS.Viewer.SmokeTests -c Release -- $clip
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $app = Resolve-Path 'CistaNAS.Client/bin/Release/net10.0-windows/win-x64/CistaNAS.Client.exe'
+          $image = [Text.Encoding]::UTF8.GetString([IO.File]::ReadAllBytes($app.Path))
+          if (-not $image.Contains('8e0f7a12-bfb3-4fe8-b9a5-48fd50a15a9a')) {
+            throw 'CistaNAS.Client.exe is missing the Windows 10/11 compatibility manifest.'
+          }
       - name: Windows viewer media smoke tests
         run: >-
           dotnet test CistaNAS.Tests/CistaNAS.Tests.csproj

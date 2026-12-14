@@ -1,5 +1,11 @@
 <Project Sdk="Microsoft.NET.Sdk">
   <Import Project="Client.Shared.props" />
+  <PropertyGroup>
+    <ApplicationManifest>app.manifest</ApplicationManifest>
+  </PropertyGroup>
+  <ItemGroup>
+    <InternalsVisibleTo Include="CistaNAS.Viewer.SmokeTests" />
+  </ItemGroup>
   <ItemGroup>
     <Compile Remove="Services/MountService.Viewer.cs" Condition="'$(CistaNasViewerOnly)' != 'true'" />
     <Compile Remove="CistaNasE2eeDokanFileSystem.cs;CistaNasFileSystem.cs;Services/MountService.Windows.cs" Condition="'$(CistaNasViewerOnly)' == 'true'" />
