@@ -24,8 +24,11 @@ internal static class DesktopVideoRuntime
         {
             if (!File.Exists(Path.Combine(MacLibraryDirectory, "libvlc.dylib")))
                 throw new InvalidOperationException("動画の再生には /Applications に VLC 3 が必要です。");
-            if (string.IsNullOrEmpty(Environment.GetEnvironmentVariable("VLC_PLUGIN_PATH")))
-                Environment.SetEnvironmentVariable("VLC_PLUGIN_PATH", MacPluginDirectory);
+            if (!Directory.Exists(MacPluginDirectory))
+                throw new InvalidOperationException("VLC のプラグインがありません。VLC 3 を入れ直してください。");
+            // LibVLC reads the native environment with getenv(), not the CLR's copy.
+            if (SetMacEnvironment("VLC_PLUGIN_PATH", MacPluginDirectory, 0) != 0)
+                throw new InvalidOperationException("VLC のプラグインの場所を設定できませんでした。");
             Core.Initialize(MacLibraryDirectory);
         }
         else if (OperatingSystem.IsLinux())
@@ -38,7 +41,7 @@ internal static class DesktopVideoRuntime
         }
         else Core.Initialize();
 
-        string[] options = ["--no-video-title-show", "--no-spu", "--no-plugins-cache",
+        string[] options = ["--ignore-config", "--no-video-title-show", "--no-spu", "--no-plugins-cache",
             "--input-repeat=0", "--no-metadata-network-access", ..extraOptions];
         return new LibVLC(options);
     }
@@ -52,6 +55,10 @@ internal static class DesktopVideoRuntime
         else
             throw new PlatformNotSupportedException("Linux の動画表示には X11 または XWayland が必要です。");
     }
+
+    [DllImport("/usr/lib/libSystem.B.dylib", EntryPoint = "setenv")]
+    private static extern int SetMacEnvironment(
+        [MarshalAs(UnmanagedType.LPUTF8Str)] string name, [MarshalAs(UnmanagedType.LPUTF8Str)] string value, int overwrite);
 
     // Keep the native view alive if the Avalonia host detaches while LibVLC unwinds.
     [DllImport("/usr/lib/libobjc.A.dylib", EntryPoint = "objc_retain")]

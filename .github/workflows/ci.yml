@@ -74,7 +74,7 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y libvlc-dev vlc-plugin-base vlc-plugin-video-output
+          sudo apt-get install -y libvlc-dev vlc-plugin-base vlc-plugin-video-output xvfb xdotool
       - name: Install macOS playback dependencies
         if: runner.os == 'macOS'
         run: brew install --cask --appdir=/Applications vlc
@@ -87,6 +87,18 @@ jobs:
           dotnet publish CistaNAS.Client/CistaNAS.Client.csproj -c Release -r ${{ matrix.rid }} \
             -p:CistaNasViewerOnly=true --self-contained false -o artifacts/viewer
           tar -czf "artifacts/cistanas-viewer-${{ matrix.rid }}.tar.gz" -C artifacts/viewer .
+      - name: Open the published Linux viewer window
+        if: runner.os == 'Linux'
+        run: |
+          xvfb-run -a bash -euc '
+            artifacts/viewer/CistaNAS.Client >artifacts/viewer-launch.log 2>&1 &
+            app=$!
+            trap "kill $app 2>/dev/null || true" EXIT
+            if ! timeout 15s xdotool search --sync --onlyvisible --name "^CistaNAS Client$"; then
+              cat artifacts/viewer-launch.log
+              exit 1
+            fi
+          '
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: cistanas-viewer-${{ matrix.rid }}
