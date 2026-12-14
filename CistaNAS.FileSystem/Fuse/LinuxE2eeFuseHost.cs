@@ -422,7 +422,7 @@ public sealed class LinuxE2eeFuseMountHost : IE2eeFuseMountHost, IDisposable
     private int _disposed;
 
     /// <summary>Runs a private, read-only mount until libfuse exits or another process unmounts it.</summary>
-    public static void RunReadOnlyForeground(E2eeFuseAdapter adapter)
+    public static void RunReadOnlyForeground(E2eeFuseAdapter adapter, bool directIo = false)
     {
         ArgumentNullException.ThrowIfNull(adapter);
         if (!OperatingSystem.IsLinux())
@@ -433,7 +433,9 @@ public sealed class LinuxE2eeFuseMountHost : IE2eeFuseMountHost, IDisposable
 
         // FuseService.TryUnmount calls umount(2) directly, which can fail for ordinary users.
         // The foreground loop instead supports libfuse signals and the unprivileged fusermount3 helper.
-        using var operations = new LinuxE2eeFuseOperations(adapter, directIo: true);
+        // The default page cache supports shared mmap. Applications that need to opt out
+        // of kernel file caching can explicitly request direct I/O.
+        using var operations = new LinuxE2eeFuseOperations(adapter, directIo);
         operations.Mount(["cistanas-e2ee", "-f", "-s", "-o",
             "ro,nodev,nosuid,noexec", options.MountPoint]);
     }

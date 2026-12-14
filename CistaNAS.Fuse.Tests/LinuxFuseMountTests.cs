@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.IO.MemoryMappedFiles;
 using System.Net;
 using System.Net.Http.Json;
 using System.Security.Cryptography;
@@ -88,9 +89,21 @@ public sealed class LinuxFuseMountTests
                 Assert.Equal(2L, opened.Seek(2, SeekOrigin.Begin));
                 Assert.Equal(Fixture.Payload[2], opened.ReadByte());
             }
+            using (var mapped = MemoryMappedFile.CreateFromFile(file, FileMode.Open, null, 0, MemoryMappedFileAccess.Read))
+            using (var view = mapped.CreateViewAccessor(0, Fixture.Payload.Length, MemoryMappedFileAccess.Read))
+            {
+                var bytes = new byte[Fixture.Payload.Length];
+                Assert.Equal(bytes.Length, view.ReadArray(0, bytes, 0, bytes.Length));
+                Assert.Equal(Fixture.Payload, bytes);
+            }
             Assert.False(File.Exists(Path.Combine(mountPoint.FullName, "missing.txt")));
             var error = await Record.ExceptionAsync(() => File.WriteAllTextAsync(Path.Combine(mountPoint.FullName, "new.txt"), "no"));
             Assert.True(error is IOException or UnauthorizedAccessException, $"Write error: {error}");
+            fixture.RejectSession();
+            Assert.Throws<UnauthorizedAccessException>(() => Directory.GetFiles(mountPoint.FullName));
+            Assert.Throws<UnauthorizedAccessException>(() => Directory.GetFiles(mountPoint.FullName));
+            Assert.Equal([MountAuthorizationHandler.SessionRejected], fixture.Diagnostics);
+
             Assert.Equal(0, await RunCommandAsync("fusermount3", "-u", mountPoint.FullName));
             await mountLoop.WaitAsync(TimeSpan.FromSeconds(10));
             Assert.Empty(mountPoint.EnumerateFileSystemInfos());
@@ -121,6 +134,7 @@ public sealed class LinuxFuseMountTests
         private readonly HttpClient _http;
         private readonly SampleHandler _handler;
         private readonly E2eeFileSystem _fileSystem;
+        public List<string> Diagnostics { get; } = [];
 
         public Fixture()
         {
@@ -137,11 +151,15 @@ public sealed class LinuxFuseMountTests
                 ChunkCount = 1, CreatedAt = DateTimeOffset.UnixEpoch, ModifiedAt = DateTimeOffset.UnixEpoch,
             };
             _handler = new SampleHandler(entry, encrypted);
-            _http = new HttpClient(_handler) { BaseAddress = new Uri("https://unit.test"), Timeout = TimeSpan.FromSeconds(3) };
-            _fileSystem = new E2eeFileSystem(new CistaNasApiClient(_http), "docs", 4096, keys);
+            var authorization = new MountAuthorizationHandler(_handler, Diagnostics.Add);
+            authorization.BeginMountedRequests();
+            _http = new HttpClient(authorization) { BaseAddress = new Uri("https://unit.test"), Timeout = TimeSpan.FromSeconds(3) };
+            _fileSystem = new E2eeFileSystem(new CistaNasApiClient(_http), "docs", 4096, keys,
+                new E2eeFileSystemOptions { CatalogCacheDuration = TimeSpan.Zero });
         }
 
         public int RequestCount => _handler.RequestCount;
+        public void RejectSession() => _handler.RejectSession = true;
 
         public E2eeFuseAdapter CreateAdapter(string path)
             => new(_fileSystem, new E2eeFuseMountOptions { MountPoint = path, ReadOnly = true });
@@ -156,10 +174,13 @@ public sealed class LinuxFuseMountTests
     private sealed class SampleHandler(E2eeFileEntry entry, byte[] chunk) : HttpMessageHandler
     {
         public int RequestCount;
+        public volatile bool RejectSession;
 
         protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
         {
             Interlocked.Increment(ref RequestCount);
+            if (RejectSession)
+                return Task.FromResult(new HttpResponseMessage(HttpStatusCode.Unauthorized));
             if (request.Method != HttpMethod.Get)
                 throw new InvalidOperationException("The read-only mount must not mutate remote data.");
 

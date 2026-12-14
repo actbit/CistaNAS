@@ -66,11 +66,16 @@ write them to disk. Use a trusted HTTPS endpoint; cleartext HTTP is only
 accepted for a loopback server. The process runs in the foreground: press
 Ctrl+C or run `fusermount3 -u "$HOME/cistanas-mount"` in another terminal.
 Close any file manager or media player holding the mount open before
-unmounting.
+unmounting. If the server rejects the session (for example when the token
+expires), the mount reports a permission error and the terminal tells you
+to unmount and sign in again. It does not save credentials for automatic login.
 
 The command decrypts reads locally and does not create a plaintext transfer
-file. The shared E2EE layer keeps a bounded RAM cache; this is not a guarantee
-against swap or against other applications writing their own copies. The
+file. The shared E2EE layer keeps a bounded RAM cache. By default Linux can
+also use its page cache so applications that read with shared `mmap` work.
+Pass `--direct-io` before the server URL to bypass Linux's file page cache;
+some apps that need shared `mmap` will not work in that mode. Neither mode
+prevents swap or another application from writing its own copy. The
 Linux x64 CI artifact `cistanas-fuse-linux-x64` contains a framework-dependent
 build (requires the .NET 10 runtime); run its `cistanas-fuse` executable with
 the same four arguments.
