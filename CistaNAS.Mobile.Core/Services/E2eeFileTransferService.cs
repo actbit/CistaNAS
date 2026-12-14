@@ -205,12 +205,14 @@ public sealed class E2eeFileTransferService(CistaNasApiClient api, E2eeSession e
     /// </summary>
     /// <returns>作成されたファイルのエントリ情報 (fileId / chunkCount)。</returns>
     public async Task<(string FileId, int ChunkCount)> UploadAsync(string volumeName, string fileName,
-        Stream input, long plainLength, IProgress<double>? progress = null, CancellationToken ct = default)
+        Stream input, long plainLength, IProgress<double>? progress = null, CancellationToken ct = default,
+        bool requireUniqueName = false, string? parentDirectoryId = null)
     {
         ct.ThrowIfCancellationRequested();
+        requireUniqueName |= parentDirectoryId is not null;
         if (e2eeSession.TryGetV2State(volumeName, out var v2))
         {
-            return await UploadV2Async(volumeName, v2!, fileName, input, plainLength, progress, ct);
+            return await UploadV2Async(volumeName, v2!, fileName, input, plainLength, progress, ct, requireUniqueName, parentDirectoryId);
         }
 
         byte[] masterKey = e2eeSession.GetMasterKey(volumeName);
@@ -223,7 +225,10 @@ public sealed class E2eeFileTransferService(CistaNasApiClient api, E2eeSession e
         byte[] fileKey = E2eeCrypto.DeriveFileKey(masterKey, fileSalt);
         try
         {
-            (string fileId, string lease) = await api.CreateFileAsync(volumeName, encryptedName, encryptedLength, chunkCount);
+            if (requireUniqueName)
+                await CheckUploadDestinationAsync(volumeName, fileName, masterKey, null, parentDirectoryId, ct);
+            (string fileId, string lease) = await api.CreateFileAsync(volumeName, encryptedName, encryptedLength, chunkCount,
+                keyEpoch: 0, wrappedFileKey: null, parentDirectoryId: parentDirectoryId);
             bool finalizeStarted = false;
             try
             {
@@ -248,8 +253,11 @@ public sealed class E2eeFileTransferService(CistaNasApiClient api, E2eeSession e
                     finally { CryptographicOperations.ZeroMemory(enc); }
                     progress?.Report((double)(i + 1) / chunkCount * 100);
                 }
+                if (requireUniqueName) await EnsureEndOfStreamAsync(input, buffer, ct);
+                long? revision = requireUniqueName || api.IsGroupTransportVolume(volumeName)
+                    ? await CheckUploadDestinationAsync(volumeName, fileName, masterKey, null, parentDirectoryId, ct)
+                    : null;
                 ct.ThrowIfCancellationRequested();
-                long? revision = await CheckRootNameAsync(volumeName, fileName, masterKey, null, ct);
                 finalizeStarted = true;
                 await api.FinalizeNewFileAsync(volumeName, fileId, encryptedLength, lease, chunkCount, revision);
                 return (fileId, chunkCount);
@@ -270,7 +278,8 @@ public sealed class E2eeFileTransferService(CistaNasApiClient api, E2eeSession e
 
     /// <summary>crypto format v2 のアップロード。per-file DEK を生成して現行 epoch の GroupKey でラップする。</summary>
     private async Task<(string FileId, int ChunkCount)> UploadV2Async(string volumeName, E2eeV2VolumeState v2,
-        string fileName, Stream input, long plainLength, IProgress<double>? progress, CancellationToken ct)
+        string fileName, Stream input, long plainLength, IProgress<double>? progress, CancellationToken ct,
+        bool requireUniqueName, string? parentDirectoryId)
     {
         string volumeId = v2.VolumeIdString;
         int keyEpoch = v2.CurrentEpoch;
@@ -286,6 +295,8 @@ public sealed class E2eeFileTransferService(CistaNasApiClient api, E2eeSession e
         // v2 のファイル名は GroupKey で暗号化する（v1 = masterKey）
         try
         {
+            if (requireUniqueName)
+                await CheckUploadDestinationAsync(volumeName, fileName, null, v2, parentDirectoryId, ct);
             string encryptedName = E2eeCrypto.EncryptFilename(fileName, groupKey);
             // fileId をクライアント側で先に決定する（WrappedFileKey の AAD に bind するため）。
             string fileId = Guid.NewGuid().ToString("N");
@@ -297,7 +308,7 @@ public sealed class E2eeFileTransferService(CistaNasApiClient api, E2eeSession e
                     Nonce = nonce,
                     Ciphertext = ctBytes,
                     Tag = tag,
-                }, fileId);
+                }, fileId, parentDirectoryId);
             bool finalizeStarted = false;
             try
             {
@@ -322,8 +333,11 @@ public sealed class E2eeFileTransferService(CistaNasApiClient api, E2eeSession e
                     finally { CryptographicOperations.ZeroMemory(enc); }
                     progress?.Report((double)(i + 1) / chunkCount * 100);
                 }
+                if (requireUniqueName) await EnsureEndOfStreamAsync(input, buffer, ct);
+                long? revision = requireUniqueName || api.IsGroupTransportVolume(volumeName)
+                    ? await CheckUploadDestinationAsync(volumeName, fileName, null, v2, parentDirectoryId, ct)
+                    : null;
                 ct.ThrowIfCancellationRequested();
-                long? revision = await CheckRootNameAsync(volumeName, fileName, null, v2, ct);
                 finalizeStarted = true;
                 await api.FinalizeNewFileAsync(volumeName, fileId, encryptedLength, lease, chunkCount, revision);
                 return (fileId, chunkCount);
@@ -365,11 +379,29 @@ public sealed class E2eeFileTransferService(CistaNasApiClient api, E2eeSession e
         }
     }
 
-    private async Task<long?> CheckRootNameAsync(string volumeName, string name, byte[]? masterKey,
-        E2eeV2VolumeState? state, CancellationToken ct)
+    private static async Task EnsureEndOfStreamAsync(Stream input, byte[] buffer, CancellationToken ct)
     {
-        if (!api.IsGroupTransportVolume(volumeName)) return null;
-        var catalog = await api.ListEntriesAsync(volumeName, ct);
+        ct.ThrowIfCancellationRequested();
+        try
+        {
+            if (await input.ReadAsync(buffer.AsMemory(0, 1), ct) != 0)
+                throw new InvalidDataException("アップロード元のファイルが申告サイズより大きくなっています。");
+        }
+        finally { buffer[0] = 0; }
+        ct.ThrowIfCancellationRequested();
+    }
+
+    private async Task<long> CheckUploadDestinationAsync(string volumeName, string name, byte[]? masterKey,
+        E2eeV2VolumeState? state, string? parentDirectoryId, CancellationToken ct)
+    {
+        E2eeListEntriesResponse catalog;
+        try { catalog = await api.ListEntriesAsync(volumeName, ct); }
+        catch (HttpRequestException ex) when (ex.StatusCode == System.Net.HttpStatusCode.NotFound)
+        {
+            throw new InvalidOperationException("このサーバーでは上書きしないアップロードを利用できません。", ex);
+        }
+        if (parentDirectoryId is not null && !catalog.Directories.Any(d => d.DirectoryId == parentDirectoryId))
+            throw new IOException("アップロード先のフォルダが見つかりません。");
         void Check(string encrypted, int epoch)
         {
             ct.ThrowIfCancellationRequested();
@@ -388,9 +420,9 @@ public sealed class E2eeFileTransferService(CistaNasApiClient api, E2eeSession e
                 throw new IOException("同名のファイルまたはフォルダが既に存在します。");
         }
         foreach (var file in catalog.Files)
-            if (file.ParentDirectoryId is null) Check(file.EncryptedName, file.KeyEpoch);
+            if (file.ParentDirectoryId == parentDirectoryId) Check(file.EncryptedName, file.KeyEpoch);
         foreach (var directory in catalog.Directories)
-            if (directory.ParentDirectoryId is null) Check(directory.EncryptedName, 0);
+            if (directory.ParentDirectoryId == parentDirectoryId) Check(directory.EncryptedName, 0);
         return catalog.Revision;
     }
 

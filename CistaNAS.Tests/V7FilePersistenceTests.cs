@@ -200,6 +200,44 @@ public sealed class V7FilePersistenceTests
     }
 
     [Fact]
+    public async Task MobilePickerUploadsToV7FolderWithoutReplacingSameName()
+    {
+        (var provider, _) = TestHelper.BuildTestServices();
+        await using var lifetime = (IAsyncDisposable)provider;
+        using var scope = provider.CreateScope();
+        var sp = scope.ServiceProvider;
+        var groups = sp.GetRequiredService<GroupService>();
+        var server = sp.GetRequiredService<V7TransportService>();
+        await sp.GetRequiredService<AccountService>().CreateUserAsync(user, Guid.NewGuid().ToString("N"), "user");
+        await groups.CreateGroupAsync(name, user);
+        var volume = await server.CreateGroupVolumeAsync(name, user,
+            new CreateGroupE2eeVolumeRequest(name, new VolumeHeader.UserWrappedKey(), 4096));
+        byte[] key = RandomNumberGenerator.GetBytes(32);
+        using var adapter = new ServiceAdapter(server);
+        using var http = new HttpClient(adapter) { BaseAddress = new Uri("https://local.invalid/") };
+        var api = new CistaNasApiClient(http);
+        var directoryId = Guid.NewGuid().ToString("N");
+        var catalog = await api.ListEntriesAsync(volume.Name);
+        await server.CreateDirectoryAsync(name, user, new E2eeCreateDirectoryRequest(
+            E2eeCrypto.EncryptFilename("target-folder", key), directoryId, ExpectedRevision: catalog.Revision));
+        using var state = new E2eeSession();
+        state.StoreKey(volume.Name, key, 4096);
+        var transfer = new E2eeFileTransferService(api, state);
+        byte[] original = RandomNumberGenerator.GetBytes(4097);
+        using var source = new MemoryStream(original);
+        await transfer.UploadAsync(volume.Name, "Picked.bin", source, original.Length,
+            requireUniqueName: true, parentDirectoryId: directoryId);
+
+        using var duplicate = new MemoryStream([99]);
+        await Assert.ThrowsAsync<IOException>(() => transfer.UploadAsync(volume.Name, "picked.bin", duplicate, 1,
+            requireUniqueName: true, parentDirectoryId: directoryId));
+        var saved = Assert.Single((await api.ListEntriesAsync(volume.Name)).Files);
+        Assert.Equal(directoryId, saved.ParentDirectoryId);
+        using var output = await transfer.OpenDecryptedAsync(volume.Name, saved);
+        Assert.Equal(SHA256.HashData(original), SHA256.HashData(output.ToArray()));
+    }
+
+    [Fact]
     public async Task ReadHandleRejectsACommittedReplacementButIgnoresUnrelatedFiles()
     {
         (var provider, _) = TestHelper.BuildTestServices();

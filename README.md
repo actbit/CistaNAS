@@ -16,6 +16,18 @@ Volume-level encryption (server-side AES-XTS; personal E2EE AES-256-GCM; new V7 
 - **No native disk cache for file contents.** During normal built-in viewing, the desktop and Android clients read file content on demand and buffer it in memory. Neither downloaded ciphertext nor decrypted file contents are cached on disk by the viewer. This applies to file contents, not saved app settings or protected key material.
 - **Explicit saves and system limits.** A user can explicitly download or export a plaintext copy. After mounting, other apps can save their own copies or thumbnails. OS swap, hibernation, and crash dumps are outside CistaNAS's control. For sensitive viewing, use the [built-in desktop viewer without mounting](docs/desktop-viewer.md) or the Android app.
 
+### Uploading from Android
+
+Open a personal E2EE or V7 group folder, then tap **アップロード** and choose one file in the
+Android document picker. CistaNAS streams the selected file, encrypts individual chunks in memory,
+and adds it to the folder only after the server commits the entire upload. It neither creates a
+plaintext staging file nor caches ciphertext on disk. The Android document provider manages
+the original file and may use its own storage.
+
+Upload does not overwrite existing files or folders. It requires a provider that reports a file size
+and a server that supports staged E2EE uploads with catalog revision checks. Upload is not available
+for server-encrypted volumes in this app: the existing server upload API can replace files.
+
 ## Features
 
 - **Volume encryption** — Transparent sector-level encryption with AES-XTS (IEEE 1619). Unencrypted volumes can also be created
@@ -42,7 +54,7 @@ Volume-level encryption (server-side AES-XTS; personal E2EE AES-256-GCM; new V7 
 | `CistaNAS.Web` | Blazor WebUI + REST API + WebDAV (single process) |
 | `CistaNAS.Client` | Dokan.NET Windows virtual filesystem client |
 | `CistaNAS.Mobile.Core` | Platform-independent Android logic and streaming readers |
-| `CistaNAS.Mobile` | Android client with built-in viewers |
+| `CistaNAS.Mobile` | Android client with built-in viewers and create-only E2EE upload |
 | `CistaNAS.ServiceDefaults` | Aspire shared settings (telemetry, health checks) |
 | `CistaNAS.Tests` | xUnit tests |
 
@@ -447,7 +459,7 @@ GroupKey (32B, one per epoch, generated on the client)
   Changing the epoch/AAD or wrapping the same DEK again does not prevent this.
 - To isolate later content, remaining members must create a **new file ID, random DEK and salt**,
   re-encrypt the entire file, and only remove the original after the new file is finalized and
-  verified. Re-upload through the built-in browser/Android upload creates a new file identity;
+  verified. Re-upload through the browser creates a new file identity;
   editing an existing file through Dokan does not replace its DEK. Legacy v1 volumes reuse the
   shared master key to derive file keys from public salts, so a fresh v1 upload is also readable with a cached
   master key: promote to shared v2 before uploading the replacement. Automatic atomic rekeying
