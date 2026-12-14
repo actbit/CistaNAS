@@ -1,3 +1,9 @@
+using System.Net.Http;
+using System.Net.Http.Headers;
+using CistaNAS.Web.Api;
+using Microsoft.AspNetCore.Builder;
+using Microsoft.AspNetCore.Hosting;
+using CistaNAS.Shared;
 using CistaNAS.Web.Configuration;
 using CistaNAS.Web.Journal;
 using CistaNAS.Web.Models;
@@ -10,6 +16,71 @@ namespace CistaNAS.Tests;
 
 public sealed class FileServiceIntegrityTests(ITestOutputHelper output)
 {
+    [Fact]
+    public async Task AtomicBatch_ActualHttpHandlerAcceptsValidAndRejectsPartialAndKeepsLegacyPatch()
+    {
+        await using var fixture = await Fixture.CreateAsync(chunked: false, encrypted: false);
+        const string name = "wire.bin";
+        await fixture.UploadAsync(name, new byte[] { 7, 7, 7, 7, 7 });
+        var builder = WebApplication.CreateBuilder();
+        builder.WebHost.UseUrls("http://127.0.0.1:0");
+        builder.Services.AddSingleton(fixture.Files);
+        await using var app = builder.Build();
+        // Only the production handler is exposed here, on an ephemeral local
+        // test listener and disposable data. Production keeps volume authorization.
+        app.MapPatch("/api/v1/files/{volumeName}/{*filePath}", ApiEndpoints.ApplyFilePatchAsync);
+        await app.StartAsync();
+        using var http = new HttpClient { BaseAddress = new Uri(app.Urls.Single()) };
+        var client = new CistaNAS.Client.Api.CistaNasApiClient(http);
+
+        byte[] incomplete = FilePatchBatch.EncodeHeader([new(0, 1), new(3, 1)]).Concat(new byte[] { 1 }).ToArray();
+        using var malformed = new ByteArrayContent(incomplete);
+        malformed.Headers.ContentType = new MediaTypeHeaderValue(FilePatchBatch.MediaType);
+        using var response = await http.PatchAsync($"/api/v1/files/{fixture.Volume}/{name}", malformed);
+        Assert.Equal(HttpStatusCode.BadRequest, response.StatusCode);
+        Assert.Equal(new byte[] { 7, 7, 7, 7, 7 }, await fixture.ReadAsync(name));
+
+        await CistaNAS.Client.Api.CistaNasApiClientFiles.PatchFileBatchAsync(client, fixture.Volume, name,
+            [(0, new byte[] { 1 }), (3, new byte[] { 2 })]);
+        Assert.Equal(new byte[] { 1, 7, 7, 2, 7 }, await fixture.ReadAsync(name));
+        await CistaNAS.Client.Api.CistaNasApiClientFiles.PatchFileRangeAsync(client, fixture.Volume, name, 4,
+            new byte[] { 3 });
+        Assert.Equal(new byte[] { 1, 7, 7, 2, 3 }, await fixture.ReadAsync(name));
+    }
+
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(false, true)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public async Task AtomicBatch_TruncatedSecondRangePreservesOriginal_AcrossRemount(bool chunked, bool encrypted)
+    {
+        await using var fixture = await Fixture.CreateAsync(chunked, encrypted);
+        const string name = "batch.bin";
+        byte[] original = Enumerable.Range(0, 8300).Select(i => (byte)(i % 251)).ToArray();
+        await fixture.UploadAsync(name, original);
+        FilePatchRange[] ranges = [new(4094, 5), new(8310, 3)];
+        byte[] payload = [1, 2, 3, 4, 5, 26, 27, 28];
+        var prior = Assert.Single((await fixture.Files.ListAsync(fixture.Volume)).Files);
+
+        // The first update crosses a chunk boundary; EOF occurs only after it
+        // and part of the second update reached the server's staging path.
+        await Assert.ThrowsAsync<FileServiceException>(() => fixture.Files.PatchBatchAsync(
+            fixture.Volume, name, ranges, new MemoryStream(payload[..^1]), payload.Length, default));
+        Assert.Equal(prior.ContentId, Assert.Single((await fixture.Files.ListAsync(fixture.Volume)).Files).ContentId);
+        Assert.Equal(original, await fixture.ReadAsync(name));
+        await fixture.RemountAsync();
+        Assert.Equal(original, await fixture.ReadAsync(name));
+
+        await fixture.Files.PatchBatchAsync(fixture.Volume, name, ranges, new MemoryStream(payload), payload.Length, default);
+        var expected = new byte[8313];
+        original.CopyTo(expected, 0);
+        payload[..5].CopyTo(expected, 4094);
+        payload[5..].CopyTo(expected, 8310);
+        await fixture.RemountAsync();
+        Assert.Equal(expected, await fixture.ReadAsync(name));
+    }
+
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
