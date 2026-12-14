@@ -1,5 +1,6 @@
 using System.Collections.ObjectModel;
 using System.Text;
+using CistaNAS.Client.Security;
 using Avalonia.Media.Imaging;
 using CistaNAS.Client.Services;
 using CommunityToolkit.Mvvm.ComponentModel;
@@ -14,12 +15,18 @@ public sealed partial class FilePreviewViewModel(IMountedFilePreviewService file
     private long _listingVersion;
     private string _folder = "";
     private bool _disposed;
+    private SecureBuffer? _pdf;
     [ObservableProperty] private ObservableCollection<PreviewEntry> _items = [];
     [ObservableProperty] private PreviewEntry? _selectedItem;
     [ObservableProperty] private string _location = "/";
-    [ObservableProperty] private string _status = "画像・テキストを選択してください。";
+    [ObservableProperty] private string _status = "写真・動画・PDF・テキストを選択してください。";
     [ObservableProperty] private string _text = "";
     [ObservableProperty] private Bitmap? _image;
+    [ObservableProperty] private Stream? _video;
+    [ObservableProperty] private string _pageLabel = "";
+    private int _page, _pageCount;
+
+    internal void ReportVideoError(string message) { if (!_disposed && Video is not null) Status = message; }
 
     public async Task RefreshAsync()
     {
@@ -33,7 +40,7 @@ public sealed partial class FilePreviewViewModel(IMountedFilePreviewService file
         ClearPreview();
         SelectedItem = null;
         Items.Clear();
-        Status = "画像・テキストを選択してください。";
+        Status = "写真・動画・PDF・テキストを選択してください。";
         try
         {
             var entries = await files.ListAsync(folder, ct);
@@ -62,6 +69,24 @@ public sealed partial class FilePreviewViewModel(IMountedFilePreviewService file
         Status = "読み込み中...";
         try
         {
+            if (files is RemoteFilePreviewService remote && RemoteFilePreviewService.IsVideo(item.Name))
+            {
+                var video = await remote.OpenStreamAsync(item.RelativePath, ct);
+                if (_disposed || ct.IsCancellationRequested) { video.Dispose(); return; }
+                Status = item.Name;
+                Video = video;
+                return;
+            }
+            if (files is RemoteFilePreviewService && RemoteFilePreviewService.IsPdf(item.Name))
+            {
+                using var pdf = await files.ReadAsync(item.RelativePath, ct);
+                var first = await Task.Run(() => PdfPreviewDecoder.Render(pdf.Buffer, 0), ct);
+                if (_disposed || ct.IsCancellationRequested) { first.Image.Dispose(); return; }
+                _pdf = new SecureBuffer(pdf.Buffer.ToArray());
+                ApplyPage(0, first);
+                Status = item.Name;
+                return;
+            }
             using var bytes = await files.ReadAsync(item.RelativePath, ct);
             Bitmap? image = null;
             string text = "";
@@ -87,11 +112,47 @@ public sealed partial class FilePreviewViewModel(IMountedFilePreviewService file
         catch (Exception ex) { if (!ct.IsCancellationRequested && !_disposed) Status = ex.Message; }
     }
 
+    [RelayCommand] private Task NextPageAsync() => ShowPageAsync(_page + 1);
+    [RelayCommand] private Task PreviousPageAsync() => ShowPageAsync(_page - 1);
+
+    private async Task ShowPageAsync(int page)
+    {
+        if (_pdf is null || _read is null || page < 0 || page >= _pageCount) return;
+        var ct = _read.Token;
+        // Closing the viewer can clear its original bytes while the PDF decoder is running.
+        using var input = new SecureBuffer(_pdf.Buffer.ToArray());
+        try
+        {
+            var rendered = await Task.Run(() => PdfPreviewDecoder.Render(input.Buffer, page), ct);
+            if (_disposed || ct.IsCancellationRequested) { rendered.Image.Dispose(); return; }
+            ApplyPage(page, rendered);
+        }
+        catch (OperationCanceledException) { }
+        catch (Exception ex) { if (!_disposed && !ct.IsCancellationRequested) Status = ex.Message; }
+    }
+
+    private void ApplyPage(int page, (Bitmap Image, int Count) rendered)
+    {
+        var previous = Image;
+        Image = rendered.Image;
+        previous?.Dispose();
+        _page = page;
+        _pageCount = rendered.Count;
+        PageLabel = $"{page + 1} / {_pageCount}";
+    }
+
     private void ClearPreview()
     {
         _read?.Cancel();
         _read?.Dispose();
         _read = null;
+        var video = Video;
+        Video = null;
+        video?.Dispose();
+        _pdf?.Dispose();
+        _pdf = null;
+        _page = _pageCount = 0;
+        PageLabel = "";
         Image?.Dispose();
         Image = null;
         Text = "";
@@ -103,6 +164,7 @@ public sealed partial class FilePreviewViewModel(IMountedFilePreviewService file
         _listing?.Dispose();
         _listing = null;
         ClearPreview();
+        (files as IDisposable)?.Dispose();
         Items.Clear();
     }
 }
