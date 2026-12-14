@@ -1,6 +1,6 @@
 using CistaNAS.Web.Configuration;
 using CistaNAS.Web.Crypto.V5;
-using CistaNAS.Web.Crypto.V6;
+using CistaNAS.Web.Crypto.V7;
 using CistaNAS.Web.Identity;
 using CistaNAS.Web.Services;
 using CistaNAS.Web.Storage;
@@ -73,7 +73,7 @@ public static class TestHelper
         services.AddDataProtection();
         if (clock is not null) services.AddSingleton(clock);
         services.AddSingleton<V5GroupTransportKeyStore>();
-        services.AddSingleton<V6GroupTransportKeyStore>();
+        services.AddSingleton<V7GroupTransportKeyStore>();
 
         // Services
         services.AddScoped<AccountService>();
@@ -90,7 +90,7 @@ public static class TestHelper
         services.AddScoped<ChunkGarbageCollector>();
         services.AddSingleton<E2eeWriteLeaseService>();
         services.AddScoped<V5TransportService>();
-        services.AddScoped<V6TransportService>();
+        services.AddScoped<V7TransportService>();
         services.AddMemoryCache();
         services.AddSingleton<JwtSecurityStampCache>();
         services.AddLogging();

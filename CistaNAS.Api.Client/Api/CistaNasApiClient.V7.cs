@@ -2,45 +2,45 @@ using System.Net.Http.Headers;
 using System.Net.Http.Json;
 using System.Security.Cryptography;
 using System.Text.Json;
-using CistaNAS.Shared.Crypto.V6;
+using CistaNAS.Shared.Crypto.V7;
 
 namespace CistaNAS.Client.Api;
 
 /// <summary>
-/// v6 グループ通信ラッパー API。
+/// v7 グループ通信ラッパー API。
 /// caller が渡す innerE2eeChunk は、そのままS3へ保存されるE2EE本文である。
 /// </summary>
-public static class CistaNasApiClientV6
+public static class CistaNasApiClientV7
 {
     private static readonly JsonSerializerOptions JsonOpts = new(JsonSerializerDefaults.Web);
 
-    public static async Task<V6ClientGroupTransportKey> GetV6GroupTransportKeyAsync(
+    public static async Task<V7ClientGroupTransportKey> GetV7GroupTransportKeyAsync(
         this CistaNasApiClient client, string groupName, CancellationToken ct = default)
     {
-        V6HybridKemKeyPair keyPair = V6HybridKemProvider.GenerateKeyPair();
-        byte[] publicKey = V6HybridKemProvider.SerializePublicKey(keyPair.PublicKey);
+        V7HybridKemKeyPair keyPair = V7HybridKemProvider.GenerateKeyPair();
+        byte[] publicKey = V7HybridKemProvider.SerializePublicKey(keyPair.PublicKey);
         try
         {
             using var response = await client._http.PostAsJsonAsync(
-                $"/api/v6/groups/{Uri.EscapeDataString(groupName)}/transport-key",
+                $"/api/v7/groups/{Uri.EscapeDataString(groupName)}/transport-key",
                 new { publicKey, usesChaCha20Chunks = client.UsesChaCha20($"group__{groupName}") }, JsonOpts, ct);
             response.EnsureSuccessStatusCode();
-            V6TransportKeyResponse responseModel =
-                await response.Content.ReadFromJsonAsync<V6TransportKeyResponse>(JsonOpts, ct)
-                ?? throw new InvalidDataException("v6 グループ通信鍵応答が空です。");
-            if (responseModel.CryptoFormatVersion != V6Constants.CryptoFormatVersion
+            V7TransportKeyResponse responseModel =
+                await response.Content.ReadFromJsonAsync<V7TransportKeyResponse>(JsonOpts, ct)
+                ?? throw new InvalidDataException("v7 グループ通信鍵応答が空です。");
+            if (responseModel.CryptoFormatVersion != V7Constants.CryptoFormatVersion
                 || !string.Equals(responseModel.GroupName, groupName, StringComparison.Ordinal)
-                || !string.Equals(responseModel.CipherSuiteId, V6Constants.TransportCipherSuiteId, StringComparison.Ordinal)
-                || !string.Equals(responseModel.KeyExchangeSuiteId, V6Constants.KeyExchangeSuiteId, StringComparison.Ordinal))
-                throw new InvalidDataException("v6 グループ通信鍵の形式が不正です。");
-            byte[] key = V6TransportKeyExchange.Decapsulate(
+                || !string.Equals(responseModel.CipherSuiteId, V7Constants.TransportCipherSuiteId, StringComparison.Ordinal)
+                || !string.Equals(responseModel.KeyExchangeSuiteId, V7Constants.KeyExchangeSuiteId, StringComparison.Ordinal))
+                throw new InvalidDataException("v7 グループ通信鍵の形式が不正です。");
+            byte[] key = V7TransportKeyExchange.Decapsulate(
                 keyPair.PrivateKey, keyPair.PublicKey,
-                new V6TransportKeyExchangeEnvelope(
+                new V7TransportKeyExchangeEnvelope(
                     responseModel.Sntrup761Ciphertext,
                     responseModel.FrodoKem1344ShakeCiphertext,
                     responseModel.Nonce, responseModel.Ciphertext, responseModel.Tag),
                 groupName, responseModel.KeyEpoch);
-            return new V6ClientGroupTransportKey(groupName, responseModel.KeyEpoch, key);
+            return new V7ClientGroupTransportKey(groupName, responseModel.KeyEpoch, key);
         }
         finally
         {
@@ -52,8 +52,8 @@ public static class CistaNasApiClientV6
         }
     }
 
-    /// <summary>ハイブリッドKEMのv6グループ専用E2EEボリュームを作成する。</summary>
-    public static async Task<VolumeInfo> CreateV6GroupVolumeAsync(
+    /// <summary>ハイブリッドKEMのv7グループ専用E2EEボリュームを作成する。</summary>
+    public static async Task<VolumeInfo> CreateV7GroupVolumeAsync(
         this CistaNasApiClient client, string groupName,
         byte[] wrappedNonce, byte[] wrappedCt, byte[] wrappedTag,
         byte[] kdfSalt, KdfInfo kdf, int chunkSize = 1048576,
@@ -85,7 +85,7 @@ public static class CistaNasApiClientV6
             chunkSize,
         };
         using var response = await client._http.PostAsJsonAsync(
-            $"/api/v6/groups/{Uri.EscapeDataString(groupName)}/volume", request, JsonOpts, ct);
+            $"/api/v7/groups/{Uri.EscapeDataString(groupName)}/volume", request, JsonOpts, ct);
         response.EnsureSuccessStatusCode();
         JsonElement json = await response.Content.ReadFromJsonAsync<JsonElement>(JsonOpts, ct);
         var result = new VolumeInfo
@@ -99,34 +99,34 @@ public static class CistaNasApiClientV6
             RequiresV5GroupTransport = json.TryGetProperty("requiresV5GroupTransport", out var v5)
                 && v5.GetBoolean(),
             UsesChaCha20Chunks = json.TryGetProperty("usesChaCha20Chunks", out var chaCha) && chaCha.GetBoolean(),
-            RequiresV6GroupTransport = json.TryGetProperty("requiresV6GroupTransport", out var v6)
-                && v6.GetBoolean(),
+            RequiresV7GroupTransport = json.TryGetProperty("requiresV7GroupTransport", out var v7)
+                && v7.GetBoolean(),
         };
         client.RegisterGroupTransport(result.Name, true, result.UsesChaCha20Chunks);
         return result;
     }
 
-    /// <summary>v6 のグループ認可経路で、内側 E2EE のユーザー鍵を取得する。</summary>
-    public static async Task<WrappedKeyInfo> GetV6GroupE2eeKeyAsync(
+    /// <summary>v7 のグループ認可経路で、内側 E2EE のユーザー鍵を取得する。</summary>
+    public static async Task<WrappedKeyInfo> GetV7GroupE2eeKeyAsync(
         this CistaNasApiClient client, string groupName, CancellationToken ct = default)
     {
         using var response = await client._http.GetAsync(
-            $"/api/v6/groups/{Uri.EscapeDataString(groupName)}/e2ee-key", ct);
+            $"/api/v7/groups/{Uri.EscapeDataString(groupName)}/e2ee-key", ct);
         response.EnsureSuccessStatusCode();
         JsonElement json = await response.Content.ReadFromJsonAsync<JsonElement>(JsonOpts, ct);
         return ParseWrappedKeyInfo(json);
     }
 
-    public static async Task MountV6GroupAsync(
+    public static async Task MountV7GroupAsync(
         this CistaNasApiClient client, string groupName, CancellationToken ct = default)
     {
         using var response = await client._http.PostAsync(
-            $"/api/v6/groups/{Uri.EscapeDataString(groupName)}/mount", null, ct);
+            $"/api/v7/groups/{Uri.EscapeDataString(groupName)}/mount", null, ct);
         response.EnsureSuccessStatusCode();
-        await client.RegisterV6MountAsync($"group__{groupName}", response, ct);
+        await client.RegisterV7MountAsync($"group__{groupName}", response, ct);
     }
 
-    public static async Task<(string FileId, string WriteLeaseToken)> CreateV6FileAsync(
+    public static async Task<(string FileId, string WriteLeaseToken)> CreateV7FileAsync(
         this CistaNasApiClient client, string groupName, string encryptedName,
         long encryptedLength, int chunkCount, int keyEpoch = 0,
         WrappedAeadKey? wrappedFileKey = null, string? fileId = null,
@@ -152,50 +152,50 @@ public static class CistaNasApiClientV6
             parentDirectoryId,
         };
         using var response = await client._http.PostAsJsonAsync(
-            $"/api/v6/groups/{Uri.EscapeDataString(groupName)}/files", request, JsonOpts, ct);
+            $"/api/v7/groups/{Uri.EscapeDataString(groupName)}/files", request, JsonOpts, ct);
         response.EnsureSuccessStatusCode();
         JsonElement json = await response.Content.ReadFromJsonAsync<JsonElement>(JsonOpts, ct);
         return (
             json.GetProperty("fileId").GetString()
-                ?? throw new InvalidDataException("v6 fileId が空です。"),
+                ?? throw new InvalidDataException("v7 fileId が空です。"),
             json.GetProperty("writeLeaseToken").GetString()
-                ?? throw new InvalidDataException("v6 write lease token が空です。"));
+                ?? throw new InvalidDataException("v7 write lease token が空です。"));
     }
 
-    public static async Task UploadV6ChunkAsync(
+    public static async Task UploadV7ChunkAsync(
         this CistaNasApiClient client,
-        V6ClientGroupTransportKey groupKey,
+        V7ClientGroupTransportKey groupKey,
         string groupName, string volumeId, string fileId,
         int chunkIndex, int revision, int e2eeKeyEpoch,
         ReadOnlyMemory<byte> innerE2eeChunk, string writeLeaseToken,
         bool replace = false, CancellationToken ct = default)
     {
-        await V6TransferProtocol.OnceWithRefreshAsync(groupKey, k => k.KeyEpoch,
-            () => client.GetV6GroupTransportKeyAsync(groupName, ct), SendAsync,
-            () => V6TransferProtocol.CheckUploadAsync(client._http, groupName, fileId, chunkIndex, writeLeaseToken, revision, innerE2eeChunk, ct));
+        await V7TransferProtocol.OnceWithRefreshAsync(groupKey, k => k.KeyEpoch,
+            () => client.GetV7GroupTransportKeyAsync(groupName, ct), SendAsync,
+            () => V7TransferProtocol.CheckUploadAsync(client._http, groupName, fileId, chunkIndex, writeLeaseToken, revision, innerE2eeChunk, ct));
 
-        async Task<bool> SendAsync(V6ClientGroupTransportKey groupKey)
+        async Task<bool> SendAsync(V7ClientGroupTransportKey groupKey)
         {
-            using var slot = await V6TransferBuffer.EnterAsync(
-                checked(innerE2eeChunk.Length * 2 + V6Constants.MaxTransportEnvelopeOverhead), ct);
-            var context = new V6TransportChunkContext(
+            using var slot = await V7TransferBuffer.EnterAsync(
+                checked(innerE2eeChunk.Length * 2 + V7Constants.MaxTransportEnvelopeOverhead), ct);
+            var context = new V7TransportChunkContext(
                 groupName, volumeId, fileId, chunkIndex, revision,
                 e2eeKeyEpoch, groupKey.KeyEpoch, innerE2eeChunk.Length);
-            byte[] envelope = V6TransportChunkCrypto.Encrypt(
+            byte[] envelope = V7TransportChunkCrypto.Encrypt(
                 context, groupKey.Key, innerE2eeChunk.Span);
             try
             {
                 using var request = new HttpRequestMessage(
                     HttpMethod.Put,
-                    $"/api/v6/groups/{Uri.EscapeDataString(groupName)}/files/{Uri.EscapeDataString(fileId)}/chunks/{chunkIndex}{(replace ? "?replace=true" : "")}")
+                    $"/api/v7/groups/{Uri.EscapeDataString(groupName)}/files/{Uri.EscapeDataString(fileId)}/chunks/{chunkIndex}{(replace ? "?replace=true" : "")}")
                 {
                     Content = new ByteArrayContent(envelope),
                 };
                 request.Content.Headers.ContentType = new MediaTypeHeaderValue("application/octet-stream");
                 request.Headers.Add("X-CistaNAS-Write-Lease", writeLeaseToken);
-                V6TransferProtocol.SetEpoch(request, groupKey.KeyEpoch);
+                V7TransferProtocol.SetEpoch(request, groupKey.KeyEpoch);
                 using var response = await client._http.SendAsync(request, ct);
-                await V6TransferProtocol.CheckResponseAsync(response, ct);
+                await V7TransferProtocol.CheckResponseAsync(response, ct);
                 return true;
             }
             finally
@@ -205,32 +205,32 @@ public static class CistaNasApiClientV6
         }
     }
 
-    public static async Task<V6DownloadedChunk> DownloadV6ChunkAsync(
+    public static async Task<V7DownloadedChunk> DownloadV7ChunkAsync(
         this CistaNasApiClient client,
-        V6ClientGroupTransportKey groupKey,
+        V7ClientGroupTransportKey groupKey,
         string groupName, string volumeId, string fileId, int chunkIndex,
         CancellationToken ct = default, int? maxBytes = null, long? contentGeneration = null)
     {
-        return await V6TransferProtocol.OnceWithRefreshAsync(groupKey, k => k.KeyEpoch,
-            () => client.GetV6GroupTransportKeyAsync(groupName, ct), SendAsync);
+        return await V7TransferProtocol.OnceWithRefreshAsync(groupKey, k => k.KeyEpoch,
+            () => client.GetV7GroupTransportKeyAsync(groupName, ct), SendAsync);
 
-        async Task<V6DownloadedChunk> SendAsync(V6ClientGroupTransportKey groupKey)
+        async Task<V7DownloadedChunk> SendAsync(V7ClientGroupTransportKey groupKey)
         {
-            int envelopeBudget = Math.Min(maxBytes ?? V6Constants.MaxEnvelopeLength,
-                V6Constants.MaxEnvelopeLength);
-            using var slot = await V6TransferBuffer.EnterAsync(checked(envelopeBudget * 2), ct);
+            int envelopeBudget = Math.Min(maxBytes ?? V7Constants.MaxEnvelopeLength,
+                V7Constants.MaxEnvelopeLength);
+            using var slot = await V7TransferBuffer.EnterAsync(checked(envelopeBudget * 2), ct);
             using var request = new HttpRequestMessage(HttpMethod.Get,
-                $"/api/v6/groups/{Uri.EscapeDataString(groupName)}/files/{Uri.EscapeDataString(fileId)}/chunks/{chunkIndex}");
-            V6TransferProtocol.SetEpoch(request, groupKey.KeyEpoch);
+                $"/api/v7/groups/{Uri.EscapeDataString(groupName)}/files/{Uri.EscapeDataString(fileId)}/chunks/{chunkIndex}");
+            V7TransferProtocol.SetEpoch(request, groupKey.KeyEpoch);
             if (contentGeneration.HasValue)
-                V6TransferProtocol.SetContentGeneration(request, contentGeneration.Value);
+                V7TransferProtocol.SetContentGeneration(request, contentGeneration.Value);
             using var response = await client._http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, ct);
-            await V6TransferProtocol.CheckResponseAsync(response, ct);
-            byte[] envelope = await V6TransferBuffer.ReadAsync(response.Content, maxBytes, ct);
+            await V7TransferProtocol.CheckResponseAsync(response, ct);
+            byte[] envelope = await V7TransferBuffer.ReadAsync(response.Content, maxBytes, ct);
             try
             {
-                byte[] inner = V6TransportChunkCrypto.Decrypt(
-                    envelope, groupKey.Key, out V6TransportChunkContext context, V6Direction.Download);
+                byte[] inner = V7TransportChunkCrypto.Decrypt(
+                    envelope, groupKey.Key, out V7TransportChunkContext context, V7Direction.Download);
                 if (!string.Equals(context.GroupName, groupName, StringComparison.Ordinal)
                     || !string.Equals(context.VolumeId, volumeId, StringComparison.Ordinal)
                     || !string.Equals(context.FileId, fileId, StringComparison.Ordinal)
@@ -238,9 +238,9 @@ public static class CistaNasApiClientV6
                     || context.GroupKeyEpoch != groupKey.KeyEpoch)
                 {
                     CryptographicOperations.ZeroMemory(inner);
-                    throw new InvalidDataException("v6 チャンクの認証コンテキストが要求と一致しません。");
+                    throw new InvalidDataException("v7 チャンクの認証コンテキストが要求と一致しません。");
                 }
-                return new V6DownloadedChunk(inner, context);
+                return new V7DownloadedChunk(inner, context);
             }
             finally
             {
@@ -249,7 +249,7 @@ public static class CistaNasApiClientV6
         }
     }
 
-    public static async Task FinalizeV6FileAsync(
+    public static async Task FinalizeV7FileAsync(
         this CistaNasApiClient client, string groupName, string fileId,
         long actualEncryptedLength, string writeLeaseToken, long expectedRevision, int? chunkCount = null,
         CancellationToken ct = default)
@@ -257,7 +257,7 @@ public static class CistaNasApiClientV6
         var requestBody = new { actualEncryptedLength, chunkCount, expectedRevision };
         using var request = new HttpRequestMessage(
             HttpMethod.Patch,
-            $"/api/v6/groups/{Uri.EscapeDataString(groupName)}/files/{Uri.EscapeDataString(fileId)}/finalize")
+            $"/api/v7/groups/{Uri.EscapeDataString(groupName)}/files/{Uri.EscapeDataString(fileId)}/finalize")
         {
             Content = JsonContent.Create(requestBody, options: JsonOpts),
         };
@@ -266,13 +266,13 @@ public static class CistaNasApiClientV6
         response.EnsureSuccessStatusCode();
     }
 
-    public static async Task DeleteV6FileAsync(
+    public static async Task DeleteV7FileAsync(
         this CistaNasApiClient client, string groupName, string fileId,
         string writeLeaseToken, long expectedRevision, CancellationToken ct = default)
     {
         using var request = new HttpRequestMessage(
             HttpMethod.Delete,
-            $"/api/v6/groups/{Uri.EscapeDataString(groupName)}/files/{Uri.EscapeDataString(fileId)}?expectedRevision={expectedRevision}");
+            $"/api/v7/groups/{Uri.EscapeDataString(groupName)}/files/{Uri.EscapeDataString(fileId)}?expectedRevision={expectedRevision}");
         request.Headers.Add("X-CistaNAS-Write-Lease", writeLeaseToken);
         using var response = await client._http.SendAsync(request, ct);
         response.EnsureSuccessStatusCode();
@@ -304,7 +304,7 @@ public static class CistaNasApiClientV6
         };
     }
 
-    private sealed record V6TransportKeyResponse(
+    private sealed record V7TransportKeyResponse(
         int CryptoFormatVersion,
         string GroupName,
         int KeyEpoch,
@@ -316,13 +316,13 @@ public static class CistaNasApiClientV6
         byte[] Ciphertext,
         byte[] Tag);
 }
-public sealed class V6ClientGroupTransportKey : IDisposable
+public sealed class V7ClientGroupTransportKey : IDisposable
 {
     public string GroupName { get; }
     public int KeyEpoch { get; }
     public byte[] Key { get; }
 
-    public V6ClientGroupTransportKey(string groupName, int keyEpoch, byte[] key)
+    public V7ClientGroupTransportKey(string groupName, int keyEpoch, byte[] key)
     {
         GroupName = groupName;
         KeyEpoch = keyEpoch;
@@ -332,12 +332,12 @@ public sealed class V6ClientGroupTransportKey : IDisposable
     public void Dispose() => CryptographicOperations.ZeroMemory(Key);
 }
 
-public sealed class V6DownloadedChunk : IDisposable
+public sealed class V7DownloadedChunk : IDisposable
 {
     public byte[] InnerE2eeChunk { get; private set; }
-    public V6TransportChunkContext Context { get; }
+    public V7TransportChunkContext Context { get; }
 
-    public V6DownloadedChunk(byte[] innerE2eeChunk, V6TransportChunkContext context)
+    public V7DownloadedChunk(byte[] innerE2eeChunk, V7TransportChunkContext context)
     {
         InnerE2eeChunk = innerE2eeChunk;
         Context = context;

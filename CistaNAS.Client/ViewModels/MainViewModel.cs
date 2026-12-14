@@ -36,7 +36,7 @@ public partial class MainViewModel : ObservableObject
     [ObservableProperty] private string _createVolName = "";
     [ObservableProperty] private string _createVolPassword = "";
     [ObservableProperty] private bool _createVolEncrypted = true;
-    public IReadOnlyList<string> EncryptionModes { get; } = ["server", "e2ee", "group-e2ee", "group-e2ee-v6"];
+    public IReadOnlyList<string> EncryptionModes { get; } = ["server", "e2ee", "group-e2ee-v7"];
     [ObservableProperty] private string _createVolEncMode = "server";
 
     // マウント
@@ -316,9 +316,9 @@ public partial class MainViewModel : ObservableObject
             {
                 await CreateE2eeVolumeAsync();
             }
-            else if (CreateVolEncrypted && CreateVolEncMode is "group-e2ee" or "group-e2ee-v6")
+            else if (CreateVolEncrypted && CreateVolEncMode == "group-e2ee-v7")
             {
-                await CreateGroupE2eeVolumeAsync(CreateVolEncMode == "group-e2ee-v6");
+                await CreateGroupE2eeVolumeAsync();
             }
             else
             {
@@ -376,7 +376,7 @@ public partial class MainViewModel : ObservableObject
         await _api!.CreateVolumeAsync(CreateVolName, Username!, nonce, ct, tag, salt, ToKdfInfo(spec));
     }
 
-    private async Task CreateGroupE2eeVolumeAsync(bool useV6 = false)
+    private async Task CreateGroupE2eeVolumeAsync()
     {
         // サーバー設定の KDF 種別に従う（既定: Argon2id+PBKDF2 合成）
         KdfSpec spec = await GetCreationKdfAsync();
@@ -387,10 +387,7 @@ public partial class MainViewModel : ObservableObject
         using var mkBuf = new SecureBuffer(masterKey);
         var (nonce, ct, tag) = E2eeCrypto.WrapMasterKey(mkBuf.Buffer, kekBuf.Buffer);
 
-        if (useV6)
-            await _api!.CreateV6GroupVolumeAsync(CreateVolName, nonce, ct, tag, salt, ToKdfInfo(spec));
-        else
-            await CistaNasApiClientE2eeExtensions.CreateGroupVolumeAsync(_api!, CreateVolName, nonce, ct, tag, salt, ToKdfInfo(spec));
+        await _api!.CreateV7GroupVolumeAsync(CreateVolName, nonce, ct, tag, salt, ToKdfInfo(spec));
     }
 
     [RelayCommand]
@@ -564,7 +561,7 @@ public partial class MainViewModel : ObservableObject
         // アンラップ（旧 per-file DEK の再ラップ用）。秘密鍵は RAM 上のみ。
         var myWrap = gki.MyGroupKeys.FirstOrDefault(k => k.Epoch == currentEpoch)
             ?? throw new InvalidOperationException("自分宛ての現行 epoch GroupKey がありません。");
-        bool myMlKem = string.Equals(myWrap.WrapType, MlKemIdentityKey.Algorithm, StringComparison.OrdinalIgnoreCase);
+        bool myMlKem = CistaNAS.Shared.Crypto.V7IdentityKey.IsKem(myWrap.WrapType);
         byte[] privateKey = myMlKem ? Array.Empty<byte>() : await DeriveEcdhPrivateKeyAsync();
         byte[] privateSeed = myMlKem ? await DeriveMlKemPrivateSeedAsync() : Array.Empty<byte>();
         try
@@ -592,13 +589,15 @@ public partial class MainViewModel : ObservableObject
                     if (m.PublicKeyBase64 is null)
                         throw new InvalidOperationException($"ユーザー '{m.Username}' の公開鍵が未登録のため GroupKey をローテーションできません。");
                     byte[] pubRaw = Convert.FromBase64String(m.PublicKeyBase64);
+                    if (CistaNasApiClient.IsGroupVolume(volumeName))
+                        V7IdentityKey.RequireRecipient(m.Algorithm, pubRaw);
                     if (!VerifyOrCreatePin(m.Username, pubRaw))
                         throw new InvalidOperationException(
                             $"{m.Username} の暗号化公開鍵が以前確認したものから変更されています。サーバー侵害または鍵更新の可能性があります。操作を中断しました。");
-                    if (string.Equals(m.Algorithm, MlKemIdentityKey.Algorithm, StringComparison.OrdinalIgnoreCase))
+                    if (CistaNAS.Shared.Crypto.V7IdentityKey.IsKem(m.Algorithm))
                     {
                         var w = E2eeV2.MlKemWrapGroupKey(newGroupKey, pubRaw, volumeId, newEpoch, m.Username);
-                        wraps[m.Username] = new GroupKeyWrapPayload(MlKemIdentityKey.Algorithm,
+                        wraps[m.Username] = new GroupKeyWrapPayload(m.Algorithm!,
                             w.Nonce, w.Ciphertext, w.Tag, KemCiphertext: w.KemCiphertext);
                     }
                     else
@@ -701,6 +700,8 @@ public partial class MainViewModel : ObservableObject
                 return;
             }
             byte[] recipientPubKeyRaw = Convert.FromBase64String(recipientPubKeyB64);
+            if (CistaNasApiClient.IsGroupVolume(SelectedVolume.Name))
+                V7IdentityKey.RequireRecipient(recipientKey?.Algorithm, recipientPubKeyRaw);
 
             // TOFU pin 検証: pin 未登録なら記録、不一致なら中断（自動的には新しい鍵を信頼しない）。
             if (!VerifyOrCreatePin(targetUser, recipientPubKeyRaw))
@@ -715,7 +716,7 @@ public partial class MainViewModel : ObservableObject
             {
                 var myWrap = gki.MyGroupKeys.FirstOrDefault(k => k.Epoch == gki.KeyEpoch)
                     ?? throw new InvalidOperationException("自分宛ての現行 epoch GroupKey がありません。");
-                bool myMlKem = string.Equals(myWrap.WrapType, MlKemIdentityKey.Algorithm, StringComparison.OrdinalIgnoreCase);
+                bool myMlKem = CistaNAS.Shared.Crypto.V7IdentityKey.IsKem(myWrap.WrapType);
                 byte[] privateKey = myMlKem ? Array.Empty<byte>() : await DeriveEcdhPrivateKeyAsync();
                 byte[] privateSeed = myMlKem ? await DeriveMlKemPrivateSeedAsync() : Array.Empty<byte>();
                 try
@@ -726,7 +727,7 @@ public partial class MainViewModel : ObservableObject
                         : E2eeV2.EcdhUnwrapGroupKey(myWrap.Nonce, myWrap.Ciphertext, myWrap.Tag,
                             myWrap.EphemeralPublicKey!, privateKey, gki.VolumeId, gki.KeyEpoch, Username!);
                     using var groupKeyBuf = new SecureBuffer(groupKey);
-                    if (string.Equals(recipientKey?.Algorithm, MlKemIdentityKey.Algorithm, StringComparison.OrdinalIgnoreCase))
+                    if (CistaNAS.Shared.Crypto.V7IdentityKey.IsKem(recipientKey?.Algorithm))
                     {
                         var (kem, nonce, ct, tag) = E2eeV2.MlKemWrapGroupKey(
                             groupKeyBuf.Buffer, recipientPubKeyRaw, gki.VolumeId, gki.KeyEpoch, targetUser);
@@ -757,7 +758,7 @@ public partial class MainViewModel : ObservableObject
                 wkInfo.KdfAlgorithm, wkInfo.KdfIterations, wkInfo.KdfMemoryKiB, wkInfo.KdfParallelism, wkInfo.KdfTimeCost)));
             using var mkBuf = new SecureBuffer(E2eeCrypto.UnwrapMasterKey(wkInfo.WrappedNonce, wkInfo.WrappedCiphertext, wkInfo.WrappedTag, kekBuf.Buffer));
 
-            if (string.Equals(recipientKey?.Algorithm, MlKemIdentityKey.Algorithm, StringComparison.OrdinalIgnoreCase))
+            if (CistaNAS.Shared.Crypto.V7IdentityKey.IsKem(recipientKey?.Algorithm))
             {
                 var (kem, nonce, ct, tag) = E2eeCrypto.MlKemWrap(mkBuf.Buffer, recipientPubKeyRaw);
                 await CistaNasApiClientE2eeExtensions.AddMlKemWrappedKeyAsync(_api, SelectedVolume.Name, targetUser, nonce, ct, tag, kem);
@@ -1044,7 +1045,7 @@ public partial class MainViewModel : ObservableObject
                 return;
             }
             byte[] publicKey;
-            if (string.Equals(setup.Algorithm, MlKemIdentityKey.Algorithm, StringComparison.OrdinalIgnoreCase))
+            if (CistaNAS.Shared.Crypto.V7IdentityKey.IsKem(setup.Algorithm))
             {
                 var pq = MlKemIdentityUnlock.DeriveVerified(Username!, E2eePassword, setup);
                 publicKey = pq.PublicKey;
@@ -1061,8 +1062,8 @@ public partial class MainViewModel : ObservableObject
             {
                 // 初回セットアップ: 公開鍵のみサーバーに登録（private key は送らない）
                 await CistaNasApiClientE2eeExtensions.SetMyPublicKeyAsync(_api, publicKey);
-                StatusMessage = string.Equals(setup.Algorithm, MlKemIdentityKey.Algorithm, StringComparison.OrdinalIgnoreCase)
-                    ? "ML-KEM-768 による E2EE 共有をセットアップしました。"
+                StatusMessage = CistaNAS.Shared.Crypto.V7IdentityKey.IsKem(setup.Algorithm)
+                    ? "耐量子 KEM による E2EE 共有をセットアップしました。"
                     : "E2EE 共有をセットアップしました。";
             }
             else

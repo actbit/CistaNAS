@@ -210,19 +210,7 @@ builder.Services.AddRateLimiter(options =>
                 QueueProcessingOrder = QueueProcessingOrder.OldestFirst,
                 QueueLimit = 0,
             }));
-    // Backpressure on sustained v5 transfers without exhausting the management API budget.
-    options.AddPolicy("v5-transfer", ctx => RateLimitPartition.GetTokenBucketLimiter(
-        ctx.Connection.RemoteIpAddress?.ToString() ?? "unknown",
-        _ => new TokenBucketRateLimiterOptions
-        {
-            TokenLimit = 128,
-            TokensPerPeriod = 32,
-            ReplenishmentPeriod = TimeSpan.FromMilliseconds(250),
-            AutoReplenishment = true,
-            QueueLimit = 128,
-            QueueProcessingOrder = QueueProcessingOrder.OldestFirst,
-        }));
-    options.AddPolicy("v6-transfer", ctx => RateLimitPartition.GetTokenBucketLimiter(
+    options.AddPolicy("v7-transfer", ctx => RateLimitPartition.GetTokenBucketLimiter(
         ctx.Connection.RemoteIpAddress?.ToString() ?? "unknown",
         _ => new TokenBucketRateLimiterOptions
         {
@@ -316,29 +304,17 @@ builder.Services.AddCors(options =>
 var app = builder.Build();
 
 // An explicit external restore ID prevents an old completion marker from authorizing a restored snapshot.
-if (builder.Configuration.GetValue<bool>("v5-restore-keys"))
+if (builder.Configuration.GetValue<bool>("v7-restore-keys"))
 {
-    if (!Guid.TryParse(cista.V5.RestoreId, out var id) || id == Guid.Empty)
-        throw new InvalidOperationException("CistaNas:V5:RestoreId に新しい復元 GUID を指定してください。");
-    await app.Services.GetRequiredService<CistaNAS.Web.Crypto.V5.V5GroupTransportKeyStore>()
+    if (!Guid.TryParse(cista.V7.RestoreId, out var id) || id == Guid.Empty)
+        throw new InvalidOperationException("CistaNas:V7:RestoreId に新しい復元 GUID を指定してください。");
+    await app.Services.GetRequiredService<CistaNAS.Web.Crypto.V7.V7GroupTransportKeyStore>()
         .RotateRestoredKeysAsync(id, app.Logger);
     return;
 }
-if (cista.V5.Enabled)
-    await app.Services.GetRequiredService<CistaNAS.Web.Crypto.V5.V5GroupTransportKeyStore>()
-        .RequireRestoreCompleteAsync(cista.V5.RestoreId);
-
-if (builder.Configuration.GetValue<bool>("v6-restore-keys"))
-{
-    if (!Guid.TryParse(cista.V6.RestoreId, out var id) || id == Guid.Empty)
-        throw new InvalidOperationException("CistaNas:V6:RestoreId に新しい復元 GUID を指定してください。");
-    await app.Services.GetRequiredService<CistaNAS.Web.Crypto.V6.V6GroupTransportKeyStore>()
-        .RotateRestoredKeysAsync(id, app.Logger);
-    return;
-}
-if (cista.V6.Enabled)
-    await app.Services.GetRequiredService<CistaNAS.Web.Crypto.V6.V6GroupTransportKeyStore>()
-        .RequireRestoreCompleteAsync(cista.V6.RestoreId);
+if (cista.V7.Enabled)
+    await app.Services.GetRequiredService<CistaNAS.Web.Crypto.V7.V7GroupTransportKeyStore>()
+        .RequireRestoreCompleteAsync(cista.V7.RestoreId);
 
 if (string.IsNullOrWhiteSpace(cista.Jwt.SigningKey))
 {
@@ -471,6 +447,15 @@ app.UseRateLimiter();
 app.UseAuthentication();
 app.Use(async (context, next) =>
 {
+    if (context.Request.Path.StartsWithSegments("/api/v1/v3")
+        || context.Request.Path.StartsWithSegments("/api/v1/v4")
+        || context.Request.Path.StartsWithSegments("/api/v5")
+        || context.Request.Path.StartsWithSegments("/api/v6"))
+    {
+        context.Response.StatusCode = StatusCodes.Status410Gone;
+        await context.Response.WriteAsJsonAsync(new { code = "v7_client_required" });
+        return;
+    }
     // The reserved prefix is public. Never look up a volume or disclose its existence here.
     if (context.User.Identity?.IsAuthenticated == true
         && (context.Request.Path.StartsWithSegments("/api/v1/e2ee")
@@ -481,7 +466,7 @@ app.Use(async (context, next) =>
         && name.StartsWith(CistaNAS.Web.Volume.VolumeHeader.GroupPrefix, StringComparison.Ordinal))
     {
         context.Response.StatusCode = StatusCodes.Status410Gone;
-        await context.Response.WriteAsJsonAsync(new { error = "グループボリュームには v5 対応クライアントが必要です。", code = "v5_client_required" });
+        await context.Response.WriteAsJsonAsync(new { error = "グループボリュームには v7 対応クライアントが必要です。", code = "v7_client_required" });
         return;
     }
     await next();
@@ -502,9 +487,9 @@ app.MapFallbackToFile("index.html");
 var api = app.MapGroup("/api/v1");
 app.MapCistaNasApi(api);
 
-// ---- /api/v5 : グループ通信API（v1とは独立した暗号形式） ----
-app.MapGroup("/api").MapV5Api();
-app.MapGroup("/api").MapV6Api();
+// ---- /api/v7 : グループ通信API（v1とは独立した暗号形式） ----
+
+app.MapGroup("/api").MapV7Api();
 
 // ---- /dav : WebDAV ----
 var dav = app.MapGroup("/dav/{volumeName}")

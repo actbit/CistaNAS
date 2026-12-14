@@ -5,7 +5,7 @@ using Microsoft.AspNetCore.DataProtection;
 using Microsoft.Extensions.Options;
 using System.Security.Cryptography;
 using CistaNAS.Web.Crypto.V5;
-using CistaNAS.Web.Crypto.V6;
+using CistaNAS.Web.Crypto.V7;
 using CistaNAS.Web.Identity;
 using CistaNAS.Web.Services;
 using Microsoft.Extensions.DependencyInjection;
@@ -56,11 +56,11 @@ public sealed class V5GroupKeyRotationTests : IAsyncDisposable
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
-    public async Task V6KeyDistributionWaitsForMembershipRemovalToCommit(bool removeFromAll)
+    public async Task V7KeyDistributionWaitsForMembershipRemovalToCommit(bool removeFromAll)
     {
         await using var scope = _services.CreateAsyncScope();
         var groups = scope.ServiceProvider.GetRequiredService<GroupService>();
-        var keys = scope.ServiceProvider.GetRequiredService<V6GroupTransportKeyStore>();
+        var keys = scope.ServiceProvider.GetRequiredService<V7GroupTransportKeyStore>();
         var db = scope.ServiceProvider.GetRequiredService<AppDbContext>();
         string[] names = removeFromAll ? ["team-b", "team-a"] : ["team-a"];
         foreach (string name in names)

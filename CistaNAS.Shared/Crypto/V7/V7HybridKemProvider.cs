@@ -5,56 +5,59 @@ using Org.BouncyCastle.Pqc.Crypto.Frodo;
 using Org.BouncyCastle.Pqc.Crypto.NtruPrime;
 using Org.BouncyCastle.Security;
 
-namespace CistaNAS.Shared.Crypto.V6;
+namespace CistaNAS.Shared.Crypto.V7;
 
-public sealed record V6HybridKemPublicKey(byte[] Sntrup761, byte[] FrodoKem1344Shake);
-public sealed record V6HybridKemPrivateKey(byte[] Sntrup761, byte[] FrodoKem1344Shake);
-public sealed record V6HybridKemKeyPair(V6HybridKemPublicKey PublicKey, V6HybridKemPrivateKey PrivateKey);
-public sealed record V6HybridKemCiphertext(byte[] Sntrup761, byte[] FrodoKem1344Shake);
-public sealed record V6HybridKemEncapsulation(V6HybridKemCiphertext Ciphertext, byte[] SharedSecret);
+public sealed record V7HybridKemPublicKey(byte[] Sntrup761, byte[] FrodoKem1344Shake);
+public sealed record V7HybridKemPrivateKey(byte[] Sntrup761, byte[] FrodoKem1344Shake);
+public sealed record V7HybridKemKeyPair(V7HybridKemPublicKey PublicKey, V7HybridKemPrivateKey PrivateKey);
+public sealed record V7HybridKemCiphertext(byte[] Sntrup761, byte[] FrodoKem1344Shake);
+public sealed record V7HybridKemEncapsulation(V7HybridKemCiphertext Ciphertext, byte[] SharedSecret);
 
-/// <summary>v6 の sntrup761 + FrodoKEM-1344-SHAKE combiner。</summary>
-public static class V6HybridKemProvider
+/// <summary>v7 の sntrup761 + FrodoKEM-1344-SHAKE combiner。</summary>
+public static class V7HybridKemProvider
 {
     private static readonly SNtruPrimeParameters SntrupParameters = SNtruPrimeParameters.sntrup761;
     private static readonly FrodoParameters FrodoParameters = FrodoParameters.frodokem1344shake;
 
     public static bool IsAvailable => true;
 
-    public static byte[] SerializePublicKey(V6HybridKemPublicKey key)
+    public static byte[] SerializePublicKey(V7HybridKemPublicKey key)
         => SerializePair(key.Sntrup761, key.FrodoKem1344Shake, "public");
 
-    public static V6HybridKemPublicKey DeserializePublicKey(ReadOnlySpan<byte> encoded)
+    public static V7HybridKemPublicKey DeserializePublicKey(ReadOnlySpan<byte> encoded)
     {
         (byte[] first, byte[] second) = DeserializePair(encoded, "public");
-        return new V6HybridKemPublicKey(first, second);
+        return new V7HybridKemPublicKey(first, second);
     }
 
-    public static byte[] GeneratePublicKey(V6HybridKemPublicKey key) => SerializePublicKey(key);
+    public static byte[] GeneratePublicKey(V7HybridKemPublicKey key) => SerializePublicKey(key);
 
-    public static V6HybridKemKeyPair GenerateKeyPair()
+    public static V7HybridKemKeyPair GenerateKeyPair()
+    => GenerateKeyPair(new SecureRandom());
+
+    internal static V7HybridKemKeyPair GenerateKeyPair(SecureRandom random)
     {
-        var random = new SecureRandom();
         var sntrupGenerator = new SNtruPrimeKeyPairGenerator();
         sntrupGenerator.Init(new SNtruPrimeKeyGenerationParameters(random, SntrupParameters));
         AsymmetricCipherKeyPair sntrupPair = sntrupGenerator.GenerateKeyPair();
         var frodoGenerator = new FrodoKeyPairGenerator();
         frodoGenerator.Init(new FrodoKeyGenerationParameters(random, FrodoParameters));
         AsymmetricCipherKeyPair frodoPair = frodoGenerator.GenerateKeyPair();
-        return new V6HybridKemKeyPair(
-            new V6HybridKemPublicKey(
+        return new V7HybridKemKeyPair(
+            new V7HybridKemPublicKey(
                 ((SNtruPrimePublicKeyParameters)sntrupPair.Public).GetEncoded(),
                 ((FrodoPublicKeyParameters)frodoPair.Public).GetEncoded()),
-            new V6HybridKemPrivateKey(
+            new V7HybridKemPrivateKey(
                 ((SNtruPrimePrivateKeyParameters)sntrupPair.Private).GetEncoded(),
                 ((FrodoPrivateKeyParameters)frodoPair.Private).GetEncoded()));
     }
 
-    public static V6HybridKemEncapsulation Encapsulate(
-        V6HybridKemPublicKey publicKey, string recipientId, string volumeId, int keyEpoch)
+    public static V7HybridKemEncapsulation Encapsulate(
+        V7HybridKemPublicKey publicKey, string recipientId, string volumeId, int keyEpoch)
     {
         ArgumentNullException.ThrowIfNull(publicKey);
         var random = new SecureRandom();
+        ValidatePublicKey(publicKey);
         var sntrupPublic = new SNtruPrimePublicKeyParameters(SntrupParameters, publicKey.Sntrup761);
         var frodoPublic = new FrodoPublicKeyParameters(FrodoParameters, publicKey.FrodoKem1344Shake);
         ISecretWithEncapsulation sntrup = new SNtruPrimeKemGenerator(random).GenerateEncapsulated(sntrupPublic);
@@ -63,8 +66,8 @@ public static class V6HybridKemProvider
         byte[] secretB = frodo.GetSecret();
         try
         {
-            var ciphertext = new V6HybridKemCiphertext(sntrup.GetEncapsulation(), frodo.GetEncapsulation());
-            return new V6HybridKemEncapsulation(ciphertext,
+            var ciphertext = new V7HybridKemCiphertext(sntrup.GetEncapsulation(), frodo.GetEncapsulation());
+            return new V7HybridKemEncapsulation(ciphertext,
                 CombineSecrets(secretA, secretB, publicKey, ciphertext, recipientId, volumeId, keyEpoch));
         }
         finally
@@ -75,12 +78,15 @@ public static class V6HybridKemProvider
     }
 
     public static byte[] Decapsulate(
-        V6HybridKemPrivateKey privateKey, V6HybridKemPublicKey publicKey,
-        V6HybridKemCiphertext ciphertext, string recipientId, string volumeId, int keyEpoch)
+        V7HybridKemPrivateKey privateKey, V7HybridKemPublicKey publicKey,
+        V7HybridKemCiphertext ciphertext, string recipientId, string volumeId, int keyEpoch)
     {
         ArgumentNullException.ThrowIfNull(privateKey);
         ArgumentNullException.ThrowIfNull(publicKey);
         ArgumentNullException.ThrowIfNull(ciphertext);
+        ValidatePublicKey(publicKey);
+        if (ciphertext.Sntrup761.Length != 1039 || ciphertext.FrodoKem1344Shake.Length != 21632)
+            throw new CryptographicException("Invalid V7 KEM ciphertext length.");
         var sntrupPrivate = new SNtruPrimePrivateKeyParameters(SntrupParameters, privateKey.Sntrup761);
         var frodoPrivate = new FrodoPrivateKeyParameters(FrodoParameters, privateKey.FrodoKem1344Shake);
         byte[] secretA = new SNtruPrimeKemExtractor(sntrupPrivate).ExtractSecret(ciphertext.Sntrup761);
@@ -93,20 +99,26 @@ public static class V6HybridKemProvider
         }
     }
 
+    private static void ValidatePublicKey(V7HybridKemPublicKey key)
+    {
+        if (key.Sntrup761.Length != 1158 || key.FrodoKem1344Shake.Length != 21520)
+            throw new CryptographicException("Invalid V7 KEM public key length.");
+    }
+
     private static byte[] CombineSecrets(ReadOnlySpan<byte> secretA, ReadOnlySpan<byte> secretB,
-        V6HybridKemPublicKey publicKey, V6HybridKemCiphertext ciphertext,
+        V7HybridKemPublicKey publicKey, V7HybridKemCiphertext ciphertext,
         string recipientId, string volumeId, int keyEpoch)
     {
-        byte[] context = V6BinaryEncoding.EncodeDomain("CistaNAS/v6/hybrid-kem-combiner",
-            V6ContextField.String("kemA", "sntrup761"),
-            V6ContextField.String("kemB", "frodokem-1344-shake"),
-            V6ContextField.String("recipientId", recipientId),
-            V6ContextField.String("volumeId", volumeId),
-            V6ContextField.Int32("keyEpoch", keyEpoch),
-            V6ContextField.Bytes("publicA", publicKey.Sntrup761),
-            V6ContextField.Bytes("publicB", publicKey.FrodoKem1344Shake),
-            V6ContextField.Bytes("ciphertextA", ciphertext.Sntrup761),
-            V6ContextField.Bytes("ciphertextB", ciphertext.FrodoKem1344Shake));
+        byte[] context = V7BinaryEncoding.EncodeDomain("CistaNAS/v7/hybrid-kem-combiner",
+            V7ContextField.String("kemA", "sntrup761"),
+            V7ContextField.String("kemB", "frodokem-1344-shake"),
+            V7ContextField.String("recipientId", recipientId),
+            V7ContextField.String("volumeId", volumeId),
+            V7ContextField.Int32("keyEpoch", keyEpoch),
+            V7ContextField.Bytes("publicA", publicKey.Sntrup761),
+            V7ContextField.Bytes("publicB", publicKey.FrodoKem1344Shake),
+            V7ContextField.Bytes("ciphertextA", ciphertext.Sntrup761),
+            V7ContextField.Bytes("ciphertextB", ciphertext.FrodoKem1344Shake));
         byte[] ikm = new byte[checked(4 + secretA.Length + 4 + secretB.Length)];
         int offset = 0;
         BinaryPrimitives.WriteInt32LittleEndian(ikm.AsSpan(offset, 4), secretA.Length);
@@ -117,12 +129,12 @@ public static class V6HybridKemProvider
         offset += 4;
         secretB.CopyTo(ikm.AsSpan(offset));
         byte[] salt = SHA512.HashData(context);
-        byte[] prk = V6Kdf.HkdfExtractSha512(salt, ikm);
+        byte[] prk = V7Kdf.HkdfExtractSha512(salt, ikm);
         try
         {
-            return V6Kdf.HkdfExpandSha512(prk,
-                V6BinaryEncoding.EncodeDomain("CistaNAS/v6/hybrid-kem-shared-secret",
-                    V6ContextField.Bytes("contextHash", salt)), V6Constants.KeySize);
+            return V7Kdf.HkdfExpandSha512(prk,
+                V7BinaryEncoding.EncodeDomain("CistaNAS/v7/hybrid-kem-shared-secret",
+                    V7ContextField.Bytes("contextHash", salt)), V7Constants.KeySize);
         }
         finally
         {
@@ -160,27 +172,27 @@ public static class V6HybridKemProvider
         int kindLength = ReadLength(encoded, ref offset, 32);
         string kind = System.Text.Encoding.ASCII.GetString(ReadFixed(encoded, ref offset, kindLength));
         if (!string.Equals(kind, expectedKind, StringComparison.Ordinal))
-            throw new InvalidDataException("v6 Identity Key の種別が一致しません。");
+            throw new InvalidDataException("v7 Identity Key の種別が一致しません。");
         int firstLength = ReadLength(encoded, ref offset, 1_000_000);
         byte[] first = ReadFixed(encoded, ref offset, firstLength);
         int secondLength = ReadLength(encoded, ref offset, 1_000_000);
         byte[] second = ReadFixed(encoded, ref offset, secondLength);
-        if (offset != encoded.Length) throw new InvalidDataException("v6 Identity Key に余分なデータがあります。");
+        if (offset != encoded.Length) throw new InvalidDataException("v7 Identity Key に余分なデータがあります。");
         return (first, second);
     }
 
     private static int ReadLength(ReadOnlySpan<byte> encoded, ref int offset, int max)
     {
-        if (encoded.Length - offset < 4) throw new InvalidDataException("v6 Identity Key が短すぎます。");
+        if (encoded.Length - offset < 4) throw new InvalidDataException("v7 Identity Key が短すぎます。");
         int length = BinaryPrimitives.ReadInt32LittleEndian(encoded.Slice(offset, 4));
         offset += 4;
-        if (length < 0 || length > max) throw new InvalidDataException("v6 Identity Key の長さが不正です。");
+        if (length < 0 || length > max) throw new InvalidDataException("v7 Identity Key の長さが不正です。");
         return length;
     }
 
     private static byte[] ReadFixed(ReadOnlySpan<byte> encoded, ref int offset, int length)
     {
-        if (length > encoded.Length - offset) throw new InvalidDataException("v6 Identity Key が短すぎます。");
+        if (length > encoded.Length - offset) throw new InvalidDataException("v7 Identity Key が短すぎます。");
         byte[] result = encoded.Slice(offset, length).ToArray();
         offset += length;
         return result;

@@ -30,9 +30,9 @@ public partial class RustFsStorageE2ETests(RustFsFixture fixture, ITestOutputHel
     }
 
     [Fact]
-    public async Task V5TransportPersistsOnlyTheInnerChunkAndRejectsStaleCommits()
+    public async Task V7TransportPersistsOnlyTheInnerChunkAndRejectsStaleCommits()
     {
-        string group = $"v5-{Guid.NewGuid():N}";
+        string group = $"v7-{Guid.NewGuid():N}";
         await Api.CreateGroupAsync(group);
         byte[] master = E2eeCrypto.GenerateMasterKey();
         byte[] salt = RandomNumberGenerator.GetBytes(16);
@@ -40,7 +40,7 @@ public partial class RustFsStorageE2ETests(RustFsFixture fixture, ITestOutputHel
         var (nonce, encrypted, tag) = E2eeCrypto.WrapMasterKey(master, kek);
         CryptographicOperations.ZeroMemory(kek);
         var volume = await Api.CreateGroupVolumeAsync(group, nonce, encrypted, tag, salt, 1000, 4096);
-        await Api.MountV5GroupAsync(group);
+        await Api.MountV7GroupAsync(group);
         var (id, lease) = await Api.CreateFileAsync(volume.Name, E2eeCrypto.EncryptFilename("sample", master), 44, 1);
         try
         {
@@ -51,11 +51,11 @@ public partial class RustFsStorageE2ETests(RustFsFixture fixture, ITestOutputHel
             CryptographicOperations.ZeroMemory(fileKey);
             await Api.UploadChunkAsync(volume.Name, id, 0, inner, lease);
             var conflict = await Assert.ThrowsAsync<HttpRequestException>(() =>
-                Api.FinalizeV5FileAsync(group, id, inner.Length, lease, before.Revision, 1));
+                Api.FinalizeV7FileAsync(group, id, inner.Length, lease, before.Revision, 1));
             Assert.Equal(HttpStatusCode.Conflict, conflict.StatusCode);
             var current = await Api.ListEntriesAsync(volume.Name);
             Assert.Empty(current.Files);
-            await Api.FinalizeV5FileAsync(group, id, inner.Length, lease, current.Revision, 1);
+            await Api.FinalizeV7FileAsync(group, id, inner.Length, lease, current.Revision, 1);
 
             using var s3 = new AmazonS3Client(RustFsFixture.AccessKey, RustFsFixture.SecretKey,
                 new AmazonS3Config { ServiceURL = fixture.RustFsEndpoint, ForcePathStyle = true });
@@ -73,7 +73,7 @@ public partial class RustFsStorageE2ETests(RustFsFixture fixture, ITestOutputHel
             using var legacy = await auth.GetAsync($"/api/v1/e2ee/{volume.Name}/files");
             Assert.Equal(HttpStatusCode.Gone, legacy.StatusCode);
             var published = await Api.ListEntriesAsync(volume.Name);
-            await Api.DeleteV5FileAsync(group, id, lease, published.Revision);
+            await Api.DeleteV7FileAsync(group, id, lease, published.Revision);
             Assert.Empty((await Api.ListEntriesAsync(volume.Name)).Files);
         }
         finally

@@ -145,6 +145,7 @@ public static class MlKemIdentityKey
         {
             65 => "ecdh-p256",
             PublicKeySize => Algorithm,
+            V7IdentityKey.PublicKeySize => V7IdentityKey.Algorithm,
             _ => throw new CryptographicException("サポートされていない公開鍵形式です。"),
         };
 }

@@ -1,5 +1,5 @@
 using CistaNAS.Web.Crypto.V5;
-using CistaNAS.Web.Crypto.V6;
+using CistaNAS.Web.Crypto.V7;
 using CistaNAS.Web.Identity;
 using CistaNAS.Web.Models;
 using CistaNAS.Web.Storage;
@@ -16,7 +16,7 @@ public sealed class GroupService(
     AppDbContext db,
     IServiceScopeFactory scopeFactory,
     V5GroupTransportKeyStore v5TransportKeys,
-    V6GroupTransportKeyStore v6TransportKeys,
+    V7GroupTransportKeyStore v7TransportKeys,
     VolumeMetadataStore metadata)
 {
     public static void ValidateGroupName(string groupName)
@@ -56,14 +56,14 @@ public sealed class GroupService(
             .Where(g => g.GroupName == groupName && g.Members.Any(m => m.Username == username))
             .AnyAsync();
 
-    // グループ名の昇順、同名では必ず v5 → v6 の順に取得し、DB 保存完了まで両方を保持する。
+    // グループ名の昇順、同名では必ず v5 → v7 の順に取得し、DB 保存完了まで両方を保持する。
     public async Task CreateGroupAsync(string groupName, string ownerUser)
     {
         ValidateGroupName(groupName);
         ArgumentException.ThrowIfNullOrEmpty(ownerUser);
 
         using var v5Guard = await v5TransportKeys.EnterAsync(groupName);
-        using var v6Guard = await v6TransportKeys.EnterAsync(groupName);
+        using var v7Guard = await v7TransportKeys.EnterAsync(groupName);
         if (await metadata.ExistsAsync(VolumeHeader.GroupPrefix + groupName))
             throw new InvalidOperationException("同名の専用ボリュームが残っています。");
         if (await db.Groups.AnyAsync(g => g.GroupName == groupName))
@@ -82,7 +82,7 @@ public sealed class GroupService(
     public async Task DeleteGroupAsync(string groupName, string requester)
     {
         using var v5Guard = await v5TransportKeys.EnterAsync(groupName);
-        using var v6Guard = await v6TransportKeys.EnterAsync(groupName);
+        using var v7Guard = await v7TransportKeys.EnterAsync(groupName);
         var group = await db.Groups.Include(g => g.Members)
             .FirstOrDefaultAsync(g => g.GroupName == groupName)
             ?? throw new InvalidOperationException($"グループ '{groupName}' が見つかりません。");
@@ -102,10 +102,10 @@ public sealed class GroupService(
             await volumeService.RemoveGroupFromAllVolumesAsync(groupName);
         }
 
-        // v5/v6 の通信鍵を残したまま同名グループを再作成すると、旧グループの
+        // v5/v7 の通信鍵を残したまま同名グループを再作成すると、旧グループの
         // Camellia 通信鍵が再利用されるため、DB削除より先に破棄する。
         await v5TransportKeys.DeleteLockedAsync(groupName);
-        await v6TransportKeys.DeleteLockedAsync(groupName);
+        await v7TransportKeys.DeleteLockedAsync(groupName);
         db.Groups.Remove(group);
         await db.SaveChangesAsync();
     }
@@ -115,7 +115,7 @@ public sealed class GroupService(
         ArgumentException.ThrowIfNullOrEmpty(username);
 
         using var v5Guard = await v5TransportKeys.EnterAsync(groupName);
-        using var v6Guard = await v6TransportKeys.EnterAsync(groupName);
+        using var v7Guard = await v7TransportKeys.EnterAsync(groupName);
         var group = await FindAsync(groupName)
             ?? throw new InvalidOperationException($"グループ '{groupName}' が見つかりません。");
 
@@ -126,7 +126,7 @@ public sealed class GroupService(
             throw new InvalidOperationException($"ユーザー '{username}' は既にメンバーです。");
 
         await v5TransportKeys.RotateLockedAsync(groupName);
-        await v6TransportKeys.RotateLockedAsync(groupName);
+        await v7TransportKeys.RotateLockedAsync(groupName);
         group.Members.Add(new GroupMemberEntity { Username = username });
         await db.SaveChangesAsync();
     }
@@ -134,7 +134,7 @@ public sealed class GroupService(
     public async Task RemoveMemberAsync(string groupName, string requester, string username)
     {
         using var v5Guard = await v5TransportKeys.EnterAsync(groupName);
-        using var v6Guard = await v6TransportKeys.EnterAsync(groupName);
+        using var v7Guard = await v7TransportKeys.EnterAsync(groupName);
         var group = await FindAsync(groupName)
             ?? throw new InvalidOperationException($"グループ '{groupName}' が見つかりません。");
 
@@ -147,7 +147,7 @@ public sealed class GroupService(
             ?? throw new InvalidOperationException($"ユーザー '{username}' はメンバーではありません。");
 
         await v5TransportKeys.RotateLockedAsync(groupName);
-        await v6TransportKeys.RotateLockedAsync(groupName);
+        await v7TransportKeys.RotateLockedAsync(groupName);
         db.GroupMembers.Remove(member);
         await db.SaveChangesAsync();
     }
@@ -173,9 +173,9 @@ public sealed class GroupService(
                 foreach (string groupName in groups.Order(StringComparer.Ordinal))
                 {
                     guards.Push(await v5TransportKeys.EnterAsync(groupName));
-                    guards.Push(await v6TransportKeys.EnterAsync(groupName));
+                    guards.Push(await v7TransportKeys.EnterAsync(groupName));
                     await v5TransportKeys.RotateLockedAsync(groupName);
-                    await v6TransportKeys.RotateLockedAsync(groupName);
+                    await v7TransportKeys.RotateLockedAsync(groupName);
                 }
                 db.GroupMembers.RemoveRange(memberships);
                 await db.SaveChangesAsync();

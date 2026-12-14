@@ -317,7 +317,7 @@ public sealed class E2eeCatalog
 // ---- ECDH 鍵交換・招待関連 DTO ----
 
 public sealed record SetPublicKeyRequest(
-    [Required] [StringLength(2048, MinimumLength = 1)] string PublicKey);
+    [Required] [StringLength(32768, MinimumLength = 1)] string PublicKey);
 public sealed record CreateGroupE2eeVolumeRequest(
     [Required] [StringLength(64, MinimumLength = 1)] string GroupName,
     [Required] VolumeHeader.UserWrappedKey OwnerWrappedKey,

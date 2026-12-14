@@ -1,4 +1,4 @@
-using CistaNAS.Shared.Crypto.V5;
+using CistaNAS.Shared.Crypto.V7;
 using System;
 using System.IO;
 using System.Security.Cryptography;
@@ -7,7 +7,7 @@ using System.Linq;
 using System.Threading.Tasks;
 using CistaNAS.Shared.Crypto;
 using CistaNAS.Web.Models;
-using CistaNAS.Web.Crypto.V5;
+using CistaNAS.Web.Crypto.V7;
 using CistaNAS.Web.Volume;
 using CistaNAS.Web.Services;
 using Microsoft.Extensions.DependencyInjection;
@@ -22,10 +22,10 @@ using CistaNAS.Client;
 
 namespace CistaNAS.Tests;
 
-public sealed class V5FilePersistenceTests
+public sealed class V7FilePersistenceTests
 {
     const string user = "alice", name = "review";
-    internal sealed class ServiceAdapter(V5TransportService srv) : HttpMessageHandler
+    internal sealed class ServiceAdapter(V7TransportService srv) : HttpMessageHandler
     {
         public bool Interrupt;
         public bool LoseFinalizeResponse;
@@ -33,23 +33,23 @@ public sealed class V5FilePersistenceTests
         public int Transfers, HashChecks;
         public Func<Task>? BeforeNextTransfer;
         private static long? ContentGeneration(HttpRequestMessage request)
-            => request.Headers.TryGetValues(V5TransferProtocol.ContentGenerationHeader, out var values)
+            => request.Headers.TryGetValues(V7TransferProtocol.ContentGenerationHeader, out var values)
                 && long.TryParse(values.Single(), NumberStyles.None, CultureInfo.InvariantCulture, out long generation)
                 ? generation : null;
         static HttpResponseMessage Json(object value) => new HttpResponseMessage(HttpStatusCode.OK) { Content = JsonContent.Create(value) };
         protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage req, CancellationToken ct)
         {
             try { return await DispatchAsync(req, ct); }
-            catch (V5EpochChangedException)
+            catch (V7EpochChangedException)
             {
                 return new HttpResponseMessage(HttpStatusCode.Conflict)
-                    { Content = JsonContent.Create(new { code = V5TransferProtocol.EpochChanged }) };
+                    { Content = JsonContent.Create(new { code = V7TransferProtocol.EpochChanged }) };
             }
             catch (E2eeReadIntegrityException ex)
             {
                 return new HttpResponseMessage(HttpStatusCode.Conflict)
                 {
-                    Content = JsonContent.Create(new { code = V5TransferProtocol.ReadIntegrityChanged, error = ex.Message }),
+                    Content = JsonContent.Create(new { code = V7TransferProtocol.ReadIntegrityChanged, error = ex.Message }),
                 };
             }
         }
@@ -57,10 +57,10 @@ public sealed class V5FilePersistenceTests
         private async Task<HttpResponseMessage> DispatchAsync(HttpRequestMessage req, CancellationToken ct)
         {
             var p = req.RequestUri!.AbsolutePath;
-            Assert.StartsWith("/api/v5/groups/review/", p);
+            Assert.StartsWith("/api/v7/groups/review/", p);
             string? token = req.Headers.TryGetValues("X-CistaNAS-Write-Lease", out var leases) ? leases.Single() : null;
             if (p.EndsWith("/entries")) return Json(await srv.ListEntriesAsync(name, user));
-            if (p.EndsWith("/transport-key")) return Json(await srv.GetTransportKeyAsync(name, user));
+            if (p.EndsWith("/transport-key")) return Json(await srv.GetTransportKeyAsync(name, user, (await req.Content!.ReadFromJsonAsync<V7TransportKeyRequest>(ct))!, ct));
             if (p.EndsWith("/group-key-info")) return Json(await srv.GetGroupKeyInfoAsync(name, user));
             if (p.EndsWith("/files") && req.Method == HttpMethod.Post)
             {
@@ -107,7 +107,7 @@ public sealed class V5FilePersistenceTests
                 var t = await srv.GetChunkHashAsync(name, user, id, i, ct, token, ContentGeneration(req));
                 return Json(new { hash = t.Hash, revision = t.Revision });
             }
-            int epoch = int.Parse(req.Headers.GetValues(V5TransferProtocol.EpochHeader).Single());
+            int epoch = int.Parse(req.Headers.GetValues(V7TransferProtocol.EpochHeader).Single());
             Transfers++;
             var hook = BeforeNextTransfer;
             BeforeNextTransfer = null;
@@ -148,7 +148,7 @@ public sealed class V5FilePersistenceTests
         using var scope = provider.CreateScope();
         var sp = scope.ServiceProvider;
         var group = sp.GetRequiredService<GroupService>();
-        var srv = sp.GetRequiredService<V5TransportService>();
+        var srv = sp.GetRequiredService<V7TransportService>();
         await sp.GetRequiredService<AccountService>().CreateUserAsync(user, Guid.NewGuid().ToString("N"), "user");
         await group.CreateGroupAsync(name, user);
         var vol = await srv.CreateGroupVolumeAsync(name, user, new CreateGroupE2eeVolumeRequest(name, new VolumeHeader.UserWrappedKey(), 4096));
@@ -156,13 +156,13 @@ public sealed class V5FilePersistenceTests
         using var adapter = new ServiceAdapter(srv);
         using var http = new HttpClient(adapter) { BaseAddress = new Uri("https://local.invalid/") };
         var api = new CistaNasApiClient(http);
-        var keys = sp.GetRequiredService<V5GroupTransportKeyStore>();
+        var keys = sp.GetRequiredService<V7GroupTransportKeyStore>();
         var wasm = new CistaNAS.Wasm.Services.E2eeApiClient(http);
         var (fileId, lease) = await api.CreateFileAsync(vol.Name, "encrypted", 44, 1);
         var initial = await srv.ListEntriesAsync(name, user);
         adapter.BeforeNextTransfer = () =>
         {
-            clock.Now += V5Constants.MaxKeyAge;
+            clock.Now += V7Constants.MaxKeyAge;
             return Task.CompletedTask;
         };
         async Task Upload()
@@ -207,7 +207,7 @@ public sealed class V5FilePersistenceTests
         using var scope = provider.CreateScope();
         var sp = scope.ServiceProvider;
         var group = sp.GetRequiredService<GroupService>();
-        var srv = sp.GetRequiredService<V5TransportService>();
+        var srv = sp.GetRequiredService<V7TransportService>();
         await sp.GetRequiredService<AccountService>().CreateUserAsync(user, Guid.NewGuid().ToString("N"), "user");
         await group.CreateGroupAsync(name, user);
         var vol = await srv.CreateGroupVolumeAsync(name, user,
@@ -223,17 +223,17 @@ public sealed class V5FilePersistenceTests
         var mobile = new E2eeFileTransferService(api, state);
         await mobile.UploadAsync(vol.Name, "integrity.bin", new MemoryStream(original), original.Length);
 
-        using var reader = new E2eeFileSystem(api, vol.Name, 4096, new E2eeKeyRing(masterKey.ToArray()));
+        using var reader = new E2eeFileSystem(api, vol.Name, 4096, new E2eeKeyRing(masterKey.ToArray()) { UseChaCha20 = vol.UsesChaCha20Chunks });
         await using var readHandle = await reader.OpenFileAsync("integrity.bin", E2eeFileAccess.Read);
         var before = Assert.Single(await api.ListFilesAsync(vol.Name));
 
-        using (var writer = new E2eeFileSystem(api, vol.Name, 4096, new E2eeKeyRing(masterKey.ToArray())))
+        using (var writer = new E2eeFileSystem(api, vol.Name, 4096, new E2eeKeyRing(masterKey.ToArray()) { UseChaCha20 = vol.UsesChaCha20Chunks }))
         {
             await using var writeHandle = await writer.OpenFileAsync("integrity.bin", E2eeFileAccess.ReadWrite);
             await writeHandle.WriteAsync(replacement, 0);
         }
 
-        await Assert.ThrowsAsync<V5ReadIntegrityChangedException>(() => readHandle.ReadAsync(new byte[1], 0).AsTask());
+        await Assert.ThrowsAsync<V7ReadIntegrityChangedException>(() => readHandle.ReadAsync(new byte[1], 0).AsTask());
         var after = Assert.Single(await api.ListFilesAsync(vol.Name));
         Assert.True(after.ContentGeneration > before.ContentGeneration);
         var current = await api.DownloadChunkAsync(vol.Name, after.FileId, 0,
@@ -255,7 +255,7 @@ public sealed class V5FilePersistenceTests
         using var scope = provider.CreateScope();
         var sp = scope.ServiceProvider;
         var group = sp.GetRequiredService<GroupService>();
-        var srv = sp.GetRequiredService<V5TransportService>();
+        var srv = sp.GetRequiredService<V7TransportService>();
         await sp.GetRequiredService<AccountService>().CreateUserAsync(user, Guid.NewGuid().ToString("N"), "user");
         await group.CreateGroupAsync(name, user);
         var vol = await srv.CreateGroupVolumeAsync(name, user,
@@ -269,7 +269,7 @@ public sealed class V5FilePersistenceTests
         var mobile = new E2eeFileTransferService(api, state);
         await mobile.UploadAsync(vol.Name, "same-handle.bin", new MemoryStream(new byte[4096]), 4096);
 
-        using var fs = new E2eeFileSystem(api, vol.Name, 4096, new E2eeKeyRing(masterKey.ToArray()));
+        using var fs = new E2eeFileSystem(api, vol.Name, 4096, new E2eeKeyRing(masterKey.ToArray()) { UseChaCha20 = vol.UsesChaCha20Chunks });
         await using var handle = await fs.OpenFileAsync("same-handle.bin", E2eeFileAccess.ReadWrite);
         await handle.WriteAsync(new byte[] { 7 }, 0);
         E2eeFileHandle? concurrent = null;
@@ -279,21 +279,21 @@ public sealed class V5FilePersistenceTests
         await handle.FlushAsync();
         await using var pinned = Assert.IsType<E2eeFileHandle>(concurrent);
         Assert.Equal(oldGeneration, pinned.ContentGeneration);
-        await Assert.ThrowsAsync<V5ReadIntegrityChangedException>(() => pinned.ReadAsync(new byte[1], 0).AsTask());
+        await Assert.ThrowsAsync<V7ReadIntegrityChangedException>(() => pinned.ReadAsync(new byte[1], 0).AsTask());
         byte[] result = new byte[1];
         await handle.ReadAsync(result, 0);
         Assert.Equal(7, result[0]);
     }
 
     [Fact]
-    public async Task LegacyDokanV5WriterFinalizesWithCatalogRevision()
+    public async Task LegacyDokanV7WriterFinalizesWithCatalogRevision()
     {
         (var provider, _) = TestHelper.BuildTestServices();
         await using var lifetime = (IAsyncDisposable)provider;
         using var scope = provider.CreateScope();
         var sp = scope.ServiceProvider;
         var group = sp.GetRequiredService<GroupService>();
-        var srv = sp.GetRequiredService<V5TransportService>();
+        var srv = sp.GetRequiredService<V7TransportService>();
         await sp.GetRequiredService<AccountService>().CreateUserAsync(user, Guid.NewGuid().ToString("N"), "user");
         await group.CreateGroupAsync(name, user);
         var vol = await srv.CreateGroupVolumeAsync(name, user,
@@ -341,7 +341,7 @@ public sealed class V5FilePersistenceTests
         using var scope = provider.CreateScope();
         var sp = scope.ServiceProvider;
         var group = sp.GetRequiredService<GroupService>();
-        var srv = sp.GetRequiredService<V5TransportService>();
+        var srv = sp.GetRequiredService<V7TransportService>();
         await sp.GetRequiredService<AccountService>().CreateUserAsync(user, Guid.NewGuid().ToString("N"), "user");
         await group.CreateGroupAsync(name, user);
         var vol = await srv.CreateGroupVolumeAsync(name, user, new CreateGroupE2eeVolumeRequest(name, new VolumeHeader.UserWrappedKey(), 4096));
@@ -362,7 +362,7 @@ public sealed class V5FilePersistenceTests
         var legacy = await sp.GetRequiredService<E2eeFileService>().CreateDirectoryAsync(vol.Name, request with { ExpectedRevision = null }, user);
         await srv.CreateDirectoryAsync(name, user, new E2eeCreateDirectoryRequest(
             E2eeCrypto.EncryptFilename("child", mk), ParentDirectoryId: legacy.DirectoryId, ExpectedRevision: (await srv.ListEntriesAsync(name, user)).Revision));
-        using var fs = new E2eeFileSystem(api, vol.Name, 4096, new E2eeKeyRing(mk.ToArray()));
+        using var fs = new E2eeFileSystem(api, vol.Name, 4096, new E2eeKeyRing(mk.ToArray()) { UseChaCha20 = vol.UsesChaCha20Chunks });
         var entries = await fs.ListDirectoryAsync("");
         Assert.Equal(2, entries.Count);
         var parent = Assert.Single(entries, e => e.Id == legacy.DirectoryId);
@@ -377,7 +377,7 @@ public sealed class V5FilePersistenceTests
         using var scope = provider.CreateScope();
         var sp = scope.ServiceProvider;
         var group = sp.GetRequiredService<GroupService>();
-        var srv = sp.GetRequiredService<V5TransportService>();
+        var srv = sp.GetRequiredService<V7TransportService>();
         await sp.GetRequiredService<AccountService>().CreateUserAsync(user, Guid.NewGuid().ToString("N"), "user");
         await group.CreateGroupAsync(name, user);
         var vol = await srv.CreateGroupVolumeAsync(name, user, new CreateGroupE2eeVolumeRequest(name, new VolumeHeader.UserWrappedKey(), 4096));
@@ -390,8 +390,8 @@ public sealed class V5FilePersistenceTests
         state.StoreKey(vol.Name, mk.ToArray(), 4096);
         var mobile = new E2eeFileTransferService(api, state);
         await mobile.UploadAsync(vol.Name, "test.bin", new MemoryStream(plain), plain.Length);
-        using var fs = new E2eeFileSystem(api, vol.Name, 4096, new E2eeKeyRing(mk.ToArray()));
-        using var other = new E2eeFileSystem(api, vol.Name, 4096, new E2eeKeyRing(mk.ToArray()));
+        using var fs = new E2eeFileSystem(api, vol.Name, 4096, new E2eeKeyRing(mk.ToArray()) { UseChaCha20 = vol.UsesChaCha20Chunks });
+        using var other = new E2eeFileSystem(api, vol.Name, 4096, new E2eeKeyRing(mk.ToArray()) { UseChaCha20 = vol.UsesChaCha20Chunks });
         using var dokan = new CistaNAS.Client.CistaNasE2eeDokanFileSystem(fs);
         var info = new E2eeDiffAppendTests.StubFileInfo();
         Assert.Equal(DokanNet.DokanResult.Success, dokan.CreateFile("test.bin", DokanNet.FileAccess.ReadData,
@@ -412,7 +412,7 @@ public sealed class V5FilePersistenceTests
         using var scope = provider.CreateScope();
         var sp = scope.ServiceProvider;
         var group = sp.GetRequiredService<GroupService>();
-        var srv = sp.GetRequiredService<V5TransportService>();
+        var srv = sp.GetRequiredService<V7TransportService>();
         await sp.GetRequiredService<AccountService>().CreateUserAsync(user, Guid.NewGuid().ToString("N"), "user");
         await group.CreateGroupAsync(name, user);
         var vol = await srv.CreateGroupVolumeAsync(name, user, new CreateGroupE2eeVolumeRequest(name, new VolumeHeader.UserWrappedKey(), 4096));
@@ -425,8 +425,8 @@ public sealed class V5FilePersistenceTests
         state.StoreKey(vol.Name, mk.ToArray(), 4096);
         var mobile = new E2eeFileTransferService(api, state);
         var saved = await mobile.UploadAsync(vol.Name, "test.bin", new MemoryStream(plain), plain.Length);
-        using var fs = new E2eeFileSystem(api, vol.Name, 4096, new E2eeKeyRing(mk.ToArray()));
-        using var other = new E2eeFileSystem(api, vol.Name, 4096, new E2eeKeyRing(mk.ToArray()));
+        using var fs = new E2eeFileSystem(api, vol.Name, 4096, new E2eeKeyRing(mk.ToArray()) { UseChaCha20 = vol.UsesChaCha20Chunks });
+        using var other = new E2eeFileSystem(api, vol.Name, 4096, new E2eeKeyRing(mk.ToArray()) { UseChaCha20 = vol.UsesChaCha20Chunks });
         await fs.GetEntryAsync("test.bin");
         await other.MoveAsync("test.bin", "keep.bin");
         await Assert.ThrowsAsync<FileNotFoundException>(() => fs.DeleteAsync("test.bin"));
@@ -471,7 +471,7 @@ public sealed class V5FilePersistenceTests
         var duplicate = await mobile.UploadAsync(vol.Name, "old.bin", new MemoryStream(plain), plain.Length);
         await srv.MoveEntryAsync(name, user, new E2eeMoveEntryRequest("file", duplicate.FileId,
             E2eeCrypto.EncryptFilename("new.bin", mk), ExpectedRevision: (await srv.ListEntriesAsync(name, user)).Revision));
-        using var recovered = new E2eeFileSystem(api, vol.Name, 4096, new E2eeKeyRing(mk.ToArray()));
+        using var recovered = new E2eeFileSystem(api, vol.Name, 4096, new E2eeKeyRing(mk.ToArray()) { UseChaCha20 = vol.UsesChaCha20Chunks });
         var entries = await recovered.ListDirectoryAsync("");
         Assert.Equal(2, entries.Count);
         Assert.Contains(entries, e => e.Name == "new.bin");
@@ -488,7 +488,7 @@ public sealed class V5FilePersistenceTests
         using var scope = provider.CreateScope();
         var sp = scope.ServiceProvider;
         var group = sp.GetRequiredService<GroupService>();
-        var srv = sp.GetRequiredService<V5TransportService>();
+        var srv = sp.GetRequiredService<V7TransportService>();
         await sp.GetRequiredService<AccountService>().CreateUserAsync(user, Guid.NewGuid().ToString("N"), "user");
         await group.CreateGroupAsync(name, user);
         var vol = await srv.CreateGroupVolumeAsync(name, user,
@@ -497,7 +497,7 @@ public sealed class V5FilePersistenceTests
         using var adapter = new ServiceAdapter(srv);
         using var http = new HttpClient(adapter) { BaseAddress = new Uri("https://local.invalid/") };
         var api = new CistaNasApiClient(http);
-        using var fs = new E2eeFileSystem(api, vol.Name, 4096, new E2eeKeyRing(mk));
+        using var fs = new E2eeFileSystem(api, vol.Name, 4096, new E2eeKeyRing(mk) { UseChaCha20 = vol.UsesChaCha20Chunks });
         using var dokan = new CistaNAS.Client.CistaNasE2eeDokanFileSystem(fs);
         var info = new E2eeDiffAppendTests.StubFileInfo { DeletePending = true };
         var access = DokanNet.FileAccess.WriteData | DokanNet.FileAccess.GenericWrite;
@@ -522,7 +522,7 @@ public sealed class V5FilePersistenceTests
         using var scope = provider.CreateScope();
         var sp = scope.ServiceProvider;
         var group = sp.GetRequiredService<GroupService>();
-        var srv = sp.GetRequiredService<V5TransportService>();
+        var srv = sp.GetRequiredService<V7TransportService>();
         await sp.GetRequiredService<AccountService>().CreateUserAsync(user, Guid.NewGuid().ToString("N"), "user");
         await group.CreateGroupAsync(name, user);
         var vol = await srv.CreateGroupVolumeAsync(name, user,
@@ -536,7 +536,7 @@ public sealed class V5FilePersistenceTests
         state.StoreKey(vol.Name, mk.ToArray(), 4096);
         var mobile = new E2eeFileTransferService(api, state);
         await mobile.UploadAsync(vol.Name, "source.bin", new MemoryStream(plain), plain.Length);
-        using var fs = new E2eeFileSystem(api, vol.Name, 4096, new E2eeKeyRing(mk));
+        using var fs = new E2eeFileSystem(api, vol.Name, 4096, new E2eeKeyRing(mk) { UseChaCha20 = vol.UsesChaCha20Chunks });
         using var dokan = new CistaNAS.Client.CistaNasE2eeDokanFileSystem(fs);
         var info = new E2eeDiffAppendTests.StubFileInfo();
         var access = DokanNet.FileAccess.WriteData | DokanNet.FileAccess.GenericWrite;
@@ -560,7 +560,7 @@ public sealed class V5FilePersistenceTests
         using var scope = provider.CreateScope();
         var sp = scope.ServiceProvider;
         var group = sp.GetRequiredService<GroupService>();
-        var srv = sp.GetRequiredService<V5TransportService>();
+        var srv = sp.GetRequiredService<V7TransportService>();
         await sp.GetRequiredService<AccountService>().CreateUserAsync(user, Guid.NewGuid().ToString("N"), "user");
         await group.CreateGroupAsync(name, user);
         var vol = await srv.CreateGroupVolumeAsync(name,
@@ -573,7 +573,7 @@ public sealed class V5FilePersistenceTests
         state.StoreKey(vol.Name, mk.ToArray(), 4096);
         await new E2eeFileTransferService(api, state).UploadAsync(
             vol.Name, "shared.bin", new MemoryStream([1]), 1);
-        using var fs = new E2eeFileSystem(api, vol.Name, 4096, new E2eeKeyRing(mk));
+        using var fs = new E2eeFileSystem(api, vol.Name, 4096, new E2eeKeyRing(mk) { UseChaCha20 = vol.UsesChaCha20Chunks });
         using var dokan = new CistaNAS.Client.CistaNasE2eeDokanFileSystem(fs);
         var first = new E2eeDiffAppendTests.StubFileInfo();
         var second = new E2eeDiffAppendTests.StubFileInfo();
@@ -613,7 +613,7 @@ public sealed class V5FilePersistenceTests
         using var scope = provider.CreateScope();
         var sp = scope.ServiceProvider;
         var group = sp.GetRequiredService<GroupService>();
-        var srv = sp.GetRequiredService<V5TransportService>();
+        var srv = sp.GetRequiredService<V7TransportService>();
         await sp.GetRequiredService<AccountService>().CreateUserAsync(user, Guid.NewGuid().ToString("N"), "user");
         await group.CreateGroupAsync(name, user);
         var vol = await srv.CreateGroupVolumeAsync(name, user,
@@ -622,7 +622,7 @@ public sealed class V5FilePersistenceTests
         using var adapter = new ServiceAdapter(srv);
         using var http = new HttpClient(adapter) { BaseAddress = new Uri("https://local.invalid/") };
         var api = new CistaNasApiClient(http);
-        using var fs = new E2eeFileSystem(api, vol.Name, 4096, new E2eeKeyRing(mk));
+        using var fs = new E2eeFileSystem(api, vol.Name, 4096, new E2eeKeyRing(mk) { UseChaCha20 = vol.UsesChaCha20Chunks });
         using var dokan = new CistaNAS.Client.CistaNasE2eeDokanFileSystem(fs);
         var info = new E2eeDiffAppendTests.StubFileInfo();
 
@@ -646,7 +646,7 @@ public sealed class V5FilePersistenceTests
         using var scope = provider.CreateScope();
         var sp = scope.ServiceProvider;
         var group = sp.GetRequiredService<GroupService>();
-        var srv = sp.GetRequiredService<V5TransportService>();
+        var srv = sp.GetRequiredService<V7TransportService>();
         await sp.GetRequiredService<AccountService>().CreateUserAsync(user, Guid.NewGuid().ToString("N"), "user");
         await group.CreateGroupAsync(name, user);
         var vol = await srv.CreateGroupVolumeAsync(name, user, new CreateGroupE2eeVolumeRequest(name, new VolumeHeader.UserWrappedKey(), 4096));
@@ -659,7 +659,7 @@ public sealed class V5FilePersistenceTests
         state.StoreKey(vol.Name, mk.ToArray(), 4096);
         var mobile = new E2eeFileTransferService(api, state);
         await mobile.UploadAsync(vol.Name, "delete.bin", new MemoryStream(plain), plain.Length);
-        using var fs = new E2eeFileSystem(api, vol.Name, 4096, new E2eeKeyRing(mk.ToArray()));
+        using var fs = new E2eeFileSystem(api, vol.Name, 4096, new E2eeKeyRing(mk.ToArray()) { UseChaCha20 = vol.UsesChaCha20Chunks });
         using var dokan = new CistaNAS.Client.CistaNasE2eeDokanFileSystem(fs);
         var info = new E2eeDiffAppendTests.StubFileInfo { DeletePending = true };
 
@@ -679,7 +679,7 @@ public sealed class V5FilePersistenceTests
         using var scope = provider.CreateScope();
         var sp = scope.ServiceProvider;
         var group = sp.GetRequiredService<GroupService>();
-        var srv = sp.GetRequiredService<V5TransportService>();
+        var srv = sp.GetRequiredService<V7TransportService>();
         await sp.GetRequiredService<AccountService>().CreateUserAsync(user, Guid.NewGuid().ToString("N"), "user");
         await group.CreateGroupAsync(name, user);
         var vol = await srv.CreateGroupVolumeAsync(name, user, new CreateGroupE2eeVolumeRequest(name, new VolumeHeader.UserWrappedKey(), 4096));
@@ -692,8 +692,8 @@ public sealed class V5FilePersistenceTests
         state.StoreKey(vol.Name, mk.ToArray(), 4096);
         var mobile = new E2eeFileTransferService(api, state);
         var saved = await mobile.UploadAsync(vol.Name, "test.bin", new MemoryStream(plain), plain.Length);
-        using var fs = new E2eeFileSystem(api, vol.Name, 4096, new E2eeKeyRing(mk.ToArray()));
-        using var other = new E2eeFileSystem(api, vol.Name, 4096, new E2eeKeyRing(mk.ToArray()));
+        using var fs = new E2eeFileSystem(api, vol.Name, 4096, new E2eeKeyRing(mk.ToArray()) { UseChaCha20 = vol.UsesChaCha20Chunks });
+        using var other = new E2eeFileSystem(api, vol.Name, 4096, new E2eeKeyRing(mk.ToArray()) { UseChaCha20 = vol.UsesChaCha20Chunks });
         Assert.Equal(plain.Length, (await fs.GetEntryAsync("test.bin"))!.Length);
         await using (var append = await other.OpenFileAsync("test.bin", E2eeFileAccess.ReadWrite))
             await append.WriteAsync(new byte[] { 98, 99, 100 }, plain.Length);
@@ -738,7 +738,7 @@ public sealed class V5FilePersistenceTests
         using var scope = provider.CreateScope();
         var sp = scope.ServiceProvider;
         var group = sp.GetRequiredService<GroupService>();
-        var srv = sp.GetRequiredService<V5TransportService>();
+        var srv = sp.GetRequiredService<V7TransportService>();
         await sp.GetRequiredService<AccountService>().CreateUserAsync(user, Guid.NewGuid().ToString("N"), "user");
         await group.CreateGroupAsync(name, user);
         var vol = await srv.CreateGroupVolumeAsync(name, user, new CreateGroupE2eeVolumeRequest(name, new VolumeHeader.UserWrappedKey(), 4096));
@@ -755,11 +755,11 @@ public sealed class V5FilePersistenceTests
         var browserChunk = await web.DownloadChunkAsync(vol.Name, saved.FileId, 0);
         var salt = browserChunk.Data[..E2eeCrypto.SaltSize];
         var key = E2eeCrypto.DeriveFileKey(mk, salt);
-        bool before = E2eeCrypto.DecryptChunk(browserChunk.Data, key, 0, salt, browserChunk.Revision).SequenceEqual(plain[..4096]);
+        bool before = E2eeCrypto.DecryptChunk(browserChunk.Data, key, 0, salt, browserChunk.Revision, E2eeCrypto.ChunkAlgorithm(vol.UsesChaCha20Chunks)).SequenceEqual(plain[..4096]);
         Assert.True(before);
         if (size >= 0)
         {
-            using (var fs = new E2eeFileSystem(api, vol.Name, 4096, new E2eeKeyRing(mk.ToArray())))
+            using (var fs = new E2eeFileSystem(api, vol.Name, 4096, new E2eeKeyRing(mk.ToArray()) { UseChaCha20 = vol.UsesChaCha20Chunks }))
             {
                 await using var h = await fs.OpenFileAsync("test.bin", E2eeFileAccess.ReadWrite);
                 await h.SetLengthAsync(size);
@@ -771,7 +771,7 @@ public sealed class V5FilePersistenceTests
             Assert.Equal(size == 0 ? new byte[9000] : plain[..size], await ReadBack());
             return;
         }
-        using (var fs = new E2eeFileSystem(api, vol.Name, 4096, new E2eeKeyRing(mk.ToArray())))
+        using (var fs = new E2eeFileSystem(api, vol.Name, 4096, new E2eeKeyRing(mk.ToArray()) { UseChaCha20 = vol.UsesChaCha20Chunks }))
         {
             var h1 = await fs.OpenFileAsync("test.bin", E2eeFileAccess.ReadWrite);
             await h1.WriteAsync(new byte[] { 66 }, 4096);
@@ -792,7 +792,7 @@ public sealed class V5FilePersistenceTests
         }
         var before2 = await ReadBack();
         Assert.Equal(plain, before2);
-        using (var fs = new E2eeFileSystem(api, vol.Name, 4096, new E2eeKeyRing(mk.ToArray())))
+        using (var fs = new E2eeFileSystem(api, vol.Name, 4096, new E2eeKeyRing(mk.ToArray()) { UseChaCha20 = vol.UsesChaCha20Chunks }))
         {
             await using var h2 = await fs.OpenFileAsync("test.bin", E2eeFileAccess.ReadWrite);
             await h2.WriteAsync(new byte[] { 68 }, 0);

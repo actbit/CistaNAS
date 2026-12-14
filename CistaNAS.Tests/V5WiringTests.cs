@@ -23,7 +23,7 @@ public sealed class V5WiringTests
         var service = services.GetRequiredService<V5TransportService>();
         await services.GetRequiredService<GroupService>().CreateGroupAsync("http", "alice");
         await services.GetRequiredService<VolumeService>().CreateGroupE2eeAsync("http", "alice",
-            new VolumeHeader.UserWrappedKey(), 4096);
+            new VolumeHeader.UserWrappedKey(), 4096, transportProtocol: VolumeHeader.V5GroupTransportProtocol);
         var file = await service.CreateFileAsync("http", "alice", new("name", 44, 1, StagedUpload: true));
         var builder = WebApplication.CreateBuilder();
         builder.Services.AddSingleton(service);

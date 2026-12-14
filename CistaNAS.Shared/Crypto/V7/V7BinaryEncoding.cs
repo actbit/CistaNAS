@@ -1,18 +1,18 @@
 using System.Buffers.Binary;
 using System.Text;
 
-namespace CistaNAS.Shared.Crypto.V6;
+namespace CistaNAS.Shared.Crypto.V7;
 
-/// <summary>v6 の domain separation に使う、型・名前・長さ付き形式。</summary>
-public readonly record struct V6ContextField(string Name, byte Type, ReadOnlyMemory<byte> Value)
+/// <summary>v7 の domain separation に使う、型・名前・長さ付き形式。</summary>
+public readonly record struct V7ContextField(string Name, byte Type, ReadOnlyMemory<byte> Value)
 {
-    public static V6ContextField String(string name, string value)
+    public static V7ContextField String(string name, string value)
         => new(name, 1, Encoding.UTF8.GetBytes(value ?? throw new ArgumentNullException(nameof(value))));
 
-    public static V6ContextField Bytes(string name, ReadOnlyMemory<byte> value)
+    public static V7ContextField Bytes(string name, ReadOnlyMemory<byte> value)
         => new(name, 2, value);
 
-    public static V6ContextField Int32(string name, int value)
+    public static V7ContextField Int32(string name, int value)
     {
         byte[] bytes = new byte[4];
         BinaryPrimitives.WriteInt32LittleEndian(bytes, value);
@@ -20,16 +20,16 @@ public readonly record struct V6ContextField(string Name, byte Type, ReadOnlyMem
     }
 }
 
-public static class V6BinaryEncoding
+public static class V7BinaryEncoding
 {
-    private static ReadOnlySpan<byte> Magic => "CistaNAS/v6/canonical-encoding\x01"u8;
+    private static ReadOnlySpan<byte> Magic => "CistaNAS/v7/canonical-encoding\x01"u8;
 
-    public static byte[] EncodeDomain(string domain, params V6ContextField[] fields)
+    public static byte[] EncodeDomain(string domain, params V7ContextField[] fields)
     {
         ArgumentException.ThrowIfNullOrEmpty(domain);
         ArgumentNullException.ThrowIfNull(fields);
-        var all = new V6ContextField[fields.Length + 1];
-        all[0] = V6ContextField.String("domain", domain);
+        var all = new V7ContextField[fields.Length + 1];
+        all[0] = V7ContextField.String("domain", domain);
         fields.CopyTo(all, 1);
         if (all.Length > ushort.MaxValue) throw new ArgumentOutOfRangeException(nameof(fields));
 

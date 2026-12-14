@@ -1,9 +1,9 @@
 using System.Security.Cryptography;
 using CistaNAS.Web.Models;
 using CistaNAS.Shared.Crypto.V5;
-using CistaNAS.Shared.Crypto.V6;
+using CistaNAS.Shared.Crypto.V7;
 using CistaNAS.Web.Crypto.V5;
-using CistaNAS.Web.Crypto.V6;
+using CistaNAS.Web.Crypto.V7;
 using CistaNAS.Web.Services;
 using CistaNAS.Web.Volume;
 using Microsoft.Extensions.DependencyInjection;
@@ -41,7 +41,7 @@ public sealed class V5BoundaryTests : IAsyncDisposable
         await groups.CreateGroupAsync("v5-boundary", "alice");
 
         var info = await _volumes.CreateGroupE2eeAsync(
-            "v5-boundary", "alice", new VolumeHeader.UserWrappedKey(), 4096);
+            "v5-boundary", "alice", new VolumeHeader.UserWrappedKey(), 4096, transportProtocol: VolumeHeader.V5GroupTransportProtocol);
         var header = await _volumes.GetVolumeHeaderAsync(info.Name);
 
         Assert.True(info.RequiresV5GroupTransport);
@@ -58,34 +58,38 @@ public sealed class V5BoundaryTests : IAsyncDisposable
     }
 
     [Fact]
-    public async Task V6GroupVolumeDoesNotAdvertiseOrAcceptV5TransportKeyExchange()
+    public async Task V7GroupVolumeDoesNotAdvertiseOrAcceptV5TransportKeyExchange()
     {
         using var scope = _services.CreateScope();
         var accounts = scope.ServiceProvider.GetRequiredService<AccountService>();
         await accounts.CreateUserAsync("alice", "password123", "user");
         var groups = scope.ServiceProvider.GetRequiredService<GroupService>();
-        await groups.CreateGroupAsync("v6-no-v5", "alice");
-        var v6 = scope.ServiceProvider.GetRequiredService<V6TransportService>();
+        await groups.CreateGroupAsync("v7-no-v5", "alice");
+        var v7 = scope.ServiceProvider.GetRequiredService<V7TransportService>();
         var v5 = scope.ServiceProvider.GetRequiredService<V5TransportService>();
 
-        var info = await v6.CreateGroupVolumeAsync(
-            "v6-no-v5", "alice",
-            new CreateGroupE2eeVolumeRequest("v6-no-v5", new VolumeHeader.UserWrappedKey(), 4096));
+        var info = await v7.CreateGroupVolumeAsync(
+            "v7-no-v5", "alice",
+            new CreateGroupE2eeVolumeRequest("v7-no-v5", new VolumeHeader.UserWrappedKey(), 4096));
         var header = await _volumes.GetVolumeHeaderAsync(info.Name);
 
         Assert.False(header.RequiresV5GroupTransport);
-        Assert.True(header.RequiresV6GroupTransport);
+        Assert.True(header.RequiresV7GroupTransport);
         Assert.False(info.RequiresV5GroupTransport);
-        Assert.True(info.RequiresV6GroupTransport);
+        Assert.True(info.RequiresV7GroupTransport);
+        await Assert.ThrowsAsync<VolumeException>(() => _volumes.AddE2eeWrappedKeyAsync(
+            info.Name, "alice", "bob", new VolumeHeader.UserWrappedKey { WrapType = "ml-kem-768" }));
+        await Assert.ThrowsAsync<VolumeException>(() => v7.RotateGroupKeyAsync("v7-no-v5", "alice",
+            new E2eeRotateGroupKeyRequest(1, new() { ["alice"] = new() { WrapType = "ecdh" } })));
         Assert.True(info.UsesChaCha20Chunks);
         await Assert.ThrowsAsync<InvalidOperationException>(() =>
-            v6.GetTransportKeyAsync("v6-no-v5", "alice", new V6TransportKeyRequest([])));
-        var pair = V6HybridKemProvider.GenerateKeyPair();
+            v7.GetTransportKeyAsync("v7-no-v5", "alice", new V7TransportKeyRequest([])));
+        var pair = V7HybridKemProvider.GenerateKeyPair();
         try
         {
-            var exchange = await v6.GetTransportKeyAsync("v6-no-v5", "alice",
-                new V6TransportKeyRequest(V6HybridKemProvider.SerializePublicKey(pair.PublicKey), true));
-            Assert.Equal("v6-no-v5", exchange.GroupName);
+            var exchange = await v7.GetTransportKeyAsync("v7-no-v5", "alice",
+                new V7TransportKeyRequest(V7HybridKemProvider.SerializePublicKey(pair.PublicKey), true));
+            Assert.Equal("v7-no-v5", exchange.GroupName);
         }
         finally
         {
@@ -93,9 +97,9 @@ public sealed class V5BoundaryTests : IAsyncDisposable
             CryptographicOperations.ZeroMemory(pair.PrivateKey.FrodoKem1344Shake);
         }
         Assert.True(header.UsesChaCha20Chunks);
-        Assert.True((await v6.MountAsync("v6-no-v5", "alice")).UsesChaCha20Chunks);
+        Assert.True((await v7.MountAsync("v7-no-v5", "alice")).UsesChaCha20Chunks);
         await Assert.ThrowsAsync<InvalidOperationException>(() =>
-            v5.GetTransportKeyAsync("v6-no-v5", "alice"));
+            v5.GetTransportKeyAsync("v7-no-v5", "alice"));
     }
 
     [Fact]
@@ -155,7 +159,7 @@ public sealed class V5BoundaryTests : IAsyncDisposable
         var groups = scope.ServiceProvider.GetRequiredService<GroupService>();
         var service = scope.ServiceProvider.GetRequiredService<V5TransportService>();
         await groups.CreateGroupAsync("locked", "alice");
-        var volume = await _volumes.CreateGroupE2eeAsync("locked", "alice", new VolumeHeader.UserWrappedKey(), 4096);
+        var volume = await _volumes.CreateGroupE2eeAsync("locked", "alice", new VolumeHeader.UserWrappedKey(), 4096, transportProtocol: VolumeHeader.V5GroupTransportProtocol);
         await service.RotateGroupKeyAsync("locked", "alice", new E2eeRotateGroupKeyRequest(1,
             new() { ["alice"] = new VolumeHeader.UserWrappedKey() }));
         await service.LockVolumeAsync("locked", "alice");
@@ -174,7 +178,7 @@ public sealed class V5BoundaryTests : IAsyncDisposable
         var groups = scope.ServiceProvider.GetRequiredService<GroupService>();
         var service = scope.ServiceProvider.GetRequiredService<V5TransportService>();
         await groups.CreateGroupAsync("revision", "alice");
-        await _volumes.CreateGroupE2eeAsync("revision", "alice", new VolumeHeader.UserWrappedKey(), 4096);
+        await _volumes.CreateGroupE2eeAsync("revision", "alice", new VolumeHeader.UserWrappedKey(), 4096, transportProtocol: VolumeHeader.V5GroupTransportProtocol);
         var info = await service.GetGroupKeyInfoAsync("revision", "alice");
         var key = await service.GetTransportKeyAsync("revision", "alice");
         var entry = await service.CreateFileAsync("revision", "alice", new E2eeCreateFileRequest("file", 44, 1, StagedUpload: true));
@@ -197,7 +201,7 @@ public sealed class V5BoundaryTests : IAsyncDisposable
         var groups = scope.ServiceProvider.GetRequiredService<GroupService>();
         await groups.CreateGroupAsync(group, "alice");
         await groups.AddMemberAsync(group, "alice", "bob");
-        var volume = await _volumes.CreateGroupE2eeAsync(group, "alice", new VolumeHeader.UserWrappedKey(), 4096);
+        var volume = await _volumes.CreateGroupE2eeAsync(group, "alice", new VolumeHeader.UserWrappedKey(), 4096, transportProtocol: VolumeHeader.V5GroupTransportProtocol);
         await _volumes.AddE2eeWrappedKeyAsync(volume.Name, "alice", "bob", new VolumeHeader.UserWrappedKey());
         var service = scope.ServiceProvider.GetRequiredService<V5TransportService>();
         var other = second.ServiceProvider.GetRequiredService<V5TransportService>();
@@ -232,7 +236,7 @@ public sealed class V5BoundaryTests : IAsyncDisposable
         var keys = scope.ServiceProvider.GetRequiredService<V5GroupTransportKeyStore>();
         await groups.CreateGroupAsync(group, "alice");
         await groups.AddMemberAsync(group, "alice", "bob");
-        var volume = await _volumes.CreateGroupE2eeAsync(group, "alice", new VolumeHeader.UserWrappedKey(), 4096);
+        var volume = await _volumes.CreateGroupE2eeAsync(group, "alice", new VolumeHeader.UserWrappedKey(), 4096, transportProtocol: VolumeHeader.V5GroupTransportProtocol);
         await _volumes.AddE2eeWrappedKeyAsync(volume.Name, "alice", "bob", new VolumeHeader.UserWrappedKey());
         var service = scope.ServiceProvider.GetRequiredService<V5TransportService>();
         var transport = await service.GetTransportKeyAsync(group, "bob");
@@ -284,7 +288,7 @@ public sealed class V5BoundaryTests : IAsyncDisposable
         var service = sp.GetRequiredService<V5TransportService>();
         var metadata = sp.GetRequiredService<CistaNAS.Web.Storage.VolumeMetadataStore>();
         await groups.CreateGroupAsync(group, "alice");
-        var volume = await _volumes.CreateGroupE2eeAsync(group, "alice", new VolumeHeader.UserWrappedKey(), 4096);
+        var volume = await _volumes.CreateGroupE2eeAsync(group, "alice", new VolumeHeader.UserWrappedKey(), 4096, transportProtocol: VolumeHeader.V5GroupTransportProtocol);
         await _volumes.LockAsync(volume.Name, "alice");
         var header = await metadata.LoadAsync(volume.Name);
         Assert.NotNull(header);

@@ -90,10 +90,10 @@ public static class E2eeEndpoints
         e2ee.MapGet("/identity-setup", GetIdentitySetup);
 
         // ---- Group E2EE volume ----
-        // v5 は管理面を含めて /api/v5 に分離する。旧作成エンドポイントを
-        // 残すと、v1 経由で v5 ボリュームを作れるため境界が曖昧になる。
+        // v7 は管理面を含めて /api/v7 に分離する。旧作成エンドポイントを
+        // 残すと、v1 経由で v7 ボリュームを作れるため境界が曖昧になる。
         e2ee.MapPost("/create-group-volume", () => Results.Json(
-            new { error = "グループE2EEボリュームの作成は /api/v5/groups/{groupName}/volume を使用してください。" },
+            new { error = "グループE2EEボリュームの作成は /api/v7/groups/{groupName}/volume を使用してください。" },
             statusCode: StatusCodes.Status410Gone));
 
         // ---- Invitation ----
@@ -666,7 +666,7 @@ public static class E2eeEndpoints
                 identitySalt = Convert.ToBase64String(info.IdentitySalt),
                 derivationVersion = info.DerivationVersion,
                 publicKey = info.PublicKey,
-                algorithm = info.PublicKey is null ? MlKemIdentityKey.Algorithm : MlKemIdentityKey.DetectAlgorithm(Convert.FromBase64String(info.PublicKey)),
+                algorithm = info.PublicKey is null ? V7IdentityKey.Algorithm : MlKemIdentityKey.DetectAlgorithm(Convert.FromBase64String(info.PublicKey)),
                 kdf = new
                 {
                     algorithm = KdfSpec.DefaultArgon2id.Algorithm,
@@ -718,7 +718,7 @@ public static class E2eeEndpoints
         try
         {
             var info = await vs.CreateGroupE2eeAsync(req.GroupName, username, req.OwnerWrappedKey, req.ChunkSize);
-            return Results.Created($"/api/v5/groups/{Uri.EscapeDataString(req.GroupName)}/mount", info);
+            return Results.Created($"/api/v7/groups/{Uri.EscapeDataString(req.GroupName)}/mount", info);
         }
         catch (VolumeException ex) { return Results.BadRequest(new { error = ex.Message }); }
     }

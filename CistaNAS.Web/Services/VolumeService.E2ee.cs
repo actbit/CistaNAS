@@ -8,6 +8,15 @@ namespace CistaNAS.Web.Services;
 
 public sealed partial class VolumeService
 {
+    internal static void ValidateGroupWrap(VolumeHeader header, VolumeHeader.UserWrappedKey? wrap)
+    {
+        if (!header.RequiresV7GroupTransport) return;
+        if (wrap is not { WrapType: V7IdentityKey.Algorithm, EphemeralPublicKey: null,
+                KemCiphertext.Length: V7IdentityKey.CiphertextSize,
+                WrappedMasterKey: { Algorithm: "camellia-256-ccm", Nonce.Length: 12, Ciphertext.Length: 32, Tag.Length: 16 } })
+            throw new VolumeException("V7 では sntrup761 + FrodoKEM-1344-SHAKE で鍵をラップしてください。");
+    }
+
     private const int MinE2eeChunkSize = 4096;
     private const int MaxE2eeChunkSize = 67_108_864;
 
@@ -55,7 +64,7 @@ public sealed partial class VolumeService
     internal Task<VolumeInfo> MountGroupE2eeForV5Async(string name, string username)
         => MountE2eeCoreAsync(name, username, allowGroupTransport: true);
 
-    internal Task<VolumeInfo> MountGroupE2eeForV6Async(string name, string username)
+    internal Task<VolumeInfo> MountGroupE2eeForV7Async(string name, string username)
         => MountE2eeCoreAsync(name, username, allowGroupTransport: true);
 
     private Task<VolumeInfo> MountE2eeCoreAsync(string name, string username, bool allowGroupTransport)
@@ -74,7 +83,7 @@ public sealed partial class VolumeService
                         && name.StartsWith(VolumeHeader.GroupPrefix, StringComparison.Ordinal)))
                 && !allowGroupTransport)
                 throw new VolumeException(
-                    $"グループ E2EE ボリューム '{name}' は v5 グループ transport 経由でのみ利用できます。");
+                    $"グループ E2EE ボリューム '{name}' は v7 グループ transport 経由でのみ利用できます。");
             if (!string.Equals(header.StorageMode, "chunk", StringComparison.Ordinal))
                 throw new VolumeException(
                     $"E2EE ボリューム '{name}' は旧ストレージ形式です。新しいチャンク形式で再作成してください。");
@@ -130,6 +139,7 @@ public sealed partial class VolumeService
                 throw new VolumeException($"ボリューム '{volumeName}' は E2EE ボリュームではありません。");
             if (header.OwnerUser != granterUsername)
                 throw new VolumeException("オーナーのみがアクセス権を付与できます。");
+            ValidateGroupWrap(header, wrappedKey);
             if (!header.HasUserAccess(targetUsername))
                 header.AddWrappedKey(targetUsername, wrappedKey);
             if (header.KeyEpoch >= 1)
@@ -144,7 +154,7 @@ public sealed partial class VolumeService
     /// <summary>グループ専用E2EEボリュームを作成（group__ プレフィックス付き）。</summary>
     public Task<VolumeInfo> CreateGroupE2eeAsync(string groupName, string ownerUsername,
         VolumeHeader.UserWrappedKey ownerWrappedKey, int chunkSize = 1048576,
-        string transportProtocol = VolumeHeader.V5GroupTransportProtocol)
+        string transportProtocol = VolumeHeader.V7GroupTransportProtocol)
     {
         GroupService.ValidateGroupName(groupName);
         ArgumentException.ThrowIfNullOrEmpty(ownerUsername);
@@ -165,10 +175,10 @@ public sealed partial class VolumeService
 
             var header = VolumeHeader.CreateE2ee(volName, ownerUsername, ownerWrappedKey, chunkSize);
             if (!string.Equals(transportProtocol, VolumeHeader.V5GroupTransportProtocol, StringComparison.Ordinal)
-                && !string.Equals(transportProtocol, VolumeHeader.V6GroupTransportProtocol, StringComparison.Ordinal))
+                && !string.Equals(transportProtocol, VolumeHeader.V7GroupTransportProtocol, StringComparison.Ordinal))
                 throw new ArgumentException("未知のグループ transport protocol です。", nameof(transportProtocol));
             header.TransportProtocol = transportProtocol;
-            header.UsesChaCha20Chunks = header.RequiresV6GroupTransport;
+            header.UsesChaCha20Chunks = header.RequiresV7GroupTransport;
             header.CatalogInitialized = true;
 
             Directory.CreateDirectory(VolumeDir(volName));
@@ -255,6 +265,7 @@ public sealed partial class VolumeService
                     skipped.Add(username);
                     continue;
                 }
+                ValidateGroupWrap(header, wrappedKey);
                 if (!header.HasUserAccess(username))
                     header.AddWrappedKey(username, wrappedKey);
                 if (header.KeyEpoch >= 1)
@@ -311,6 +322,15 @@ public sealed partial class VolumeService
                     throw new VolumeException($"削除対象ユーザー '{username}' に新しい GroupKey をラップすることはできません。");
                 if (!header.HasUserAccess(username))
                     throw new VolumeException($"ユーザー '{username}' はこのボリュームのメンバーではありません（先に add-wrapped-key で鍵を登録してください）。");
+            }
+
+            if (header.RequiresV7GroupTransport)
+            {
+                foreach (var wrap in request.WrappedGroupKeys.Values)
+                    ValidateGroupWrap(header, wrap);
+                if (header.UserKeys.Keys.Any(user => user != request.RemovedUsername
+                    && !request.WrappedGroupKeys.ContainsKey(user)))
+                    throw new VolumeException("V7 では残るメンバー全員の GroupKey ラップが必要です。");
             }
 
             // 剥奪対象はオーナー以外のメンバーであること

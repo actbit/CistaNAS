@@ -1,8 +1,8 @@
 using System.Security.Cryptography;
 
-namespace CistaNAS.Shared.Crypto.V6;
+namespace CistaNAS.Shared.Crypto.V7;
 
-internal static class V6Kdf
+internal static class V7Kdf
 {
     public static byte[] HkdfExtractSha512(ReadOnlySpan<byte> salt, ReadOnlySpan<byte> inputKeyMaterial)
     {

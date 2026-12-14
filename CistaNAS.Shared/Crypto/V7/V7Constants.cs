@@ -1,21 +1,21 @@
 using System.Security.Cryptography;
 
-namespace CistaNAS.Shared.Crypto.V6;
+namespace CistaNAS.Shared.Crypto.V7;
 
 /// <summary>
-/// CistaNAS v6 の通信ラッパーに使う固定値。
-/// v6 の永続データは内側の E2EE チャンクであり、Camellia はワイヤ上だけに存在する。
+/// CistaNAS v7 の通信ラッパーに使う固定値。
+/// v7 の永続データは内側の E2EE チャンクであり、Camellia はワイヤ上だけに存在する。
 /// </summary>
-public static class V6Constants
+public static class V7Constants
 {
-    public const int CryptoFormatVersion = 6;
+    public const int CryptoFormatVersion = 7;
     public const int KeySize = 32;
     public const int NonceSize = 12;
     public const int TagSize = 16;
 
     public const string TransportCipherSuiteId = "camellia-256-ccm-hkdf-sha256-v1";
-    public const string KeyExchangeSuiteId = "sntrup761+frodokem-1344-shake-hkdf-sha512-v1";
-    public const string ProtocolId = "v6-group-camellia-transport";
+    public const string KeyExchangeSuiteId = "sntrup761+frodokem-1344-shake-hkdf-sha512-camellia-ccm-v7";
+    public const string ProtocolId = "v7-group-camellia-transport";
 
     // E2EE チャンク本体の既存上限（64 MiB）にワイヤ形式の余白を加えた上限。
     public const int MaxTransportMessageLength = (64 * 1024 * 1024) + (2 * 1024 * 1024);

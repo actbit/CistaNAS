@@ -7,12 +7,12 @@ namespace CistaNAS.Tests;
 
 /// <summary>
 /// Desktop / Mobile が共有する API クライアントと、ブラウザ WASM クライアントの
-/// v5 グループボリューム境界を確認する契約テスト。
+/// v7 グループボリューム境界を確認する契約テスト。
 /// </summary>
-public sealed class ClientV5RoutingTests
+public sealed class ClientGroupRoutingTests
 {
     [Fact]
-    public async Task CommonAndBrowserClientsUseV5ForGroupVolumesAndKeepV1ForLegacyVolumes()
+    public async Task CommonAndBrowserClientsUseV7ForGroupVolumesAndKeepV1ForLegacyVolumes()
     {
         using var handler = new RecordingHandler();
         using var http = new HttpClient(handler) { BaseAddress = new Uri("https://client.test/") };
@@ -25,18 +25,18 @@ public sealed class ClientV5RoutingTests
         IReadOnlyList<CistaNAS.Wasm.Models.VolumeInfo> browserVolumeList = await browserVolumes.ListAsync();
 
         Assert.Contains(commonVolumes, volume => volume.Name == "group__team"
-            && volume.RequiresV5GroupTransport);
+            && volume.RequiresV7GroupTransport);
         Assert.Contains(commonDetails, volume => volume.Name == "group__team"
-            && volume.RequiresV5GroupTransport);
+            && volume.RequiresV7GroupTransport);
         Assert.Contains(browserVolumeList, volume => volume.Name == "group__team"
-            && volume.RequiresV5GroupTransport);
+            && volume.RequiresV7GroupTransport);
 
         await common.MountAsync("group__team");
         await CistaNasApiClientVolumes.MountVolumeAsync(common, "group__team", "ignored");
         await browserVolumes.MountAsync("group__team", "alice", "ignored");
         await common.RevokeAccessAsync("group__team", "bob");
         await browserVolumes.RevokeAccessAsync("group__team", "bob");
-        Assert.Equal(2, handler.Paths.Count(path => path == "POST /api/v5/groups/team/revoke"));
+        Assert.Equal(2, handler.Paths.Count(path => path == "POST /api/v7/groups/team/revoke"));
         await common.ListFilesAsync("group__team");
         await common.ListEntriesAsync("group__team");
         await browserE2ee.ListFilesAsync("group__team");
@@ -44,9 +44,9 @@ public sealed class ClientV5RoutingTests
         await CistaNasApiClientFiles.ListFilesAsync(common, "legacy");
         await browserE2ee.ListFilesAsync("legacy");
 
-        Assert.Contains("POST /api/v5/groups/team/mount", handler.Paths);
-        Assert.Contains("GET /api/v5/groups/team/files", handler.Paths);
-        Assert.Contains("GET /api/v5/groups/team/entries", handler.Paths);
+        Assert.Contains("POST /api/v7/groups/team/mount", handler.Paths);
+        Assert.Contains("GET /api/v7/groups/team/files", handler.Paths);
+        Assert.Contains("GET /api/v7/groups/team/entries", handler.Paths);
         Assert.Contains("GET /api/v1/files/legacy/", handler.Paths);
         Assert.Contains("GET /api/v1/e2ee/legacy/files", handler.Paths);
         Assert.DoesNotContain(handler.Paths,
@@ -73,19 +73,19 @@ public sealed class ClientV5RoutingTests
                         ownerUser = "alice", isMounted = true },
                 }));
 
-            if (method == "GET" && path == "/api/v5/group-volumes")
+            if (method == "GET" && path == "/api/v7/group-volumes")
                 return Task.FromResult(Json(new[] { GroupVolume() }));
 
-            if (method == "POST" && path == "/api/v5/groups/team/revoke")
+            if (method == "POST" && path == "/api/v7/groups/team/revoke")
                 return Task.FromResult(new HttpResponseMessage(HttpStatusCode.NoContent));
 
-            if (method == "POST" && path == "/api/v5/groups/team/mount")
+            if (method == "POST" && path == "/api/v7/groups/team/mount")
                 return Task.FromResult(Json(GroupVolume()));
 
-            if (method == "GET" && path == "/api/v5/groups/team/files")
+            if (method == "GET" && path == "/api/v7/groups/team/files")
                 return Task.FromResult(Json(new { files = Array.Empty<object>() }));
 
-            if (method == "GET" && path == "/api/v5/groups/team/entries")
+            if (method == "GET" && path == "/api/v7/groups/team/entries")
                 return Task.FromResult(Json(new
                 {
                     files = Array.Empty<object>(),
@@ -114,7 +114,7 @@ public sealed class ClientV5RoutingTests
             createdAt = DateTimeOffset.UtcNow,
             authorizedUsers = new[] { "alice" },
             authorizedGroups = new[] { "team" },
-            requiresV5GroupTransport = true,
+            requiresV7GroupTransport = true,
         };
 
         private static HttpResponseMessage Json(object value) =>

@@ -4,17 +4,17 @@ using System.Net.Http;
 using System.Security.Cryptography;
 using System.Text.Json;
 
-namespace CistaNAS.Shared.Crypto.V6;
+namespace CistaNAS.Shared.Crypto.V7;
 
-public sealed class V6EpochChangedException() : Exception("グループ通信鍵が更新されました。");
-public sealed class V6ReadIntegrityChangedException() : IOException("ファイルの確定内容が変更されました。読み取りをやり直してください。");
+public sealed class V7EpochChangedException() : Exception("グループ通信鍵が更新されました。");
+public sealed class V7ReadIntegrityChangedException() : IOException("ファイルの確定内容が変更されました。読み取りをやり直してください。");
 
-public static class V6TransferProtocol
+public static class V7TransferProtocol
 {
-    public const string EpochHeader = "X-CistaNAS-V6-Group-Key-Epoch";
-    public const string ContentGenerationHeader = "X-CistaNAS-V6-Content-Generation";
-    public const string EpochChanged = "v6_transport_epoch_changed";
-    public const string ReadIntegrityChanged = "v6_read_integrity_changed";
+    public const string EpochHeader = "X-CistaNAS-V7-Group-Key-Epoch";
+    public const string ContentGenerationHeader = "X-CistaNAS-V7-Content-Generation";
+    public const string EpochChanged = "v7_transport_epoch_changed";
+    public const string ReadIntegrityChanged = "v7_read_integrity_changed";
 
     public static void SetEpoch(HttpRequestMessage request, int epoch)
         => request.Headers.Add(EpochHeader, epoch.ToString(CultureInfo.InvariantCulture));
@@ -28,14 +28,14 @@ public static class V6TransferProtocol
         {
             try
             {
-                byte[] error = await V6TransferBuffer.ReadAsync(response.Content, 4096, ct);
+                byte[] error = await V7TransferBuffer.ReadAsync(response.Content, 4096, ct);
                 using var json = JsonDocument.Parse(error);
                 if (json.RootElement.ValueKind == JsonValueKind.Object &&
                     json.RootElement.TryGetProperty("code", out var code) &&
                     code.ValueKind == JsonValueKind.String)
                 {
-                    if (code.GetString() == EpochChanged) throw new V6EpochChangedException();
-                    if (code.GetString() == ReadIntegrityChanged) throw new V6ReadIntegrityChangedException();
+                    if (code.GetString() == EpochChanged) throw new V7EpochChangedException();
+                    if (code.GetString() == ReadIntegrityChanged) throw new V7ReadIntegrityChangedException();
                 }
             }
             catch (Exception e) when (e is JsonException or InvalidDataException) { }
@@ -49,7 +49,7 @@ public static class V6TransferProtocol
         Func<Task<bool>>? alreadyWritten = null) where TKey : IDisposable
     {
         try { return await transfer(first); }
-        catch (V6EpochChangedException)
+        catch (V7EpochChangedException)
         {
             using var next = await refresh();
             if (epoch(first) == epoch(next)) throw;
@@ -62,11 +62,11 @@ public static class V6TransferProtocol
         int index, string lease, int revision, ReadOnlyMemory<byte> inner, CancellationToken ct)
     {
         using var request = new HttpRequestMessage(HttpMethod.Get,
-            $"/api/v6/groups/{Uri.EscapeDataString(group)}/files/{Uri.EscapeDataString(fileId)}/chunk-hash/{index}");
+            $"/api/v7/groups/{Uri.EscapeDataString(group)}/files/{Uri.EscapeDataString(fileId)}/chunk-hash/{index}");
         request.Headers.Add("X-CistaNAS-Write-Lease", lease);
         using var response = await http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, ct);
         response.EnsureSuccessStatusCode();
-        using var doc = JsonDocument.Parse(await V6TransferBuffer.ReadAsync(response.Content, 4096, ct));
+        using var doc = JsonDocument.Parse(await V7TransferBuffer.ReadAsync(response.Content, 4096, ct));
         int stored = doc.RootElement.GetProperty("revision").GetInt32();
         string? hash = doc.RootElement.GetProperty("hash").GetString();
         if (hash is null && stored == 0 && revision == 0) return false;

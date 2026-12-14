@@ -22,7 +22,7 @@ namespace CistaNAS.Tests;
 public class DokanIntegrationTests
 {
     [Fact]
-    public async Task V5MountPersistsRenamesAndDeletesViaDriver()
+    public async Task V7MountPersistsRenamesAndDeletesViaDriver()
     {
         const string user = "alice", name = "review";
         (var provider, _) = TestHelper.BuildTestServices();
@@ -30,17 +30,17 @@ public class DokanIntegrationTests
         using var scope = provider.CreateScope();
         var sp = scope.ServiceProvider;
         var group = sp.GetRequiredService<CistaNAS.Web.Services.GroupService>();
-        var srv = sp.GetRequiredService<CistaNAS.Web.Crypto.V5.V5TransportService>();
+        var srv = sp.GetRequiredService<CistaNAS.Web.Crypto.V7.V7TransportService>();
         await sp.GetRequiredService<CistaNAS.Web.Services.AccountService>().CreateUserAsync(user, Guid.NewGuid().ToString("N"), "user");
         await group.CreateGroupAsync(name, user);
         var vol = await srv.CreateGroupVolumeAsync(name, user, new CistaNAS.Web.Models.CreateGroupE2eeVolumeRequest(name, new CistaNAS.Web.Volume.VolumeHeader.UserWrappedKey(), 4096));
         byte[] mk = RandomNumberGenerator.GetBytes(32);
         byte[] plain = Enumerable.Repeat((byte)65, 12288).ToArray();
-        using var adapter = new V5FilePersistenceTests.ServiceAdapter(srv);
+        using var adapter = new V7FilePersistenceTests.ServiceAdapter(srv);
         using var http = new HttpClient(adapter) { BaseAddress = new Uri("https://local.invalid/") };
         var api = new CistaNasApiClient(http);
         using var core = new CistaNAS.FileSystem.E2eeFileSystem(api, vol.Name, 4096,
-            new CistaNAS.FileSystem.E2eeKeyRing(mk));
+            new CistaNAS.FileSystem.E2eeKeyRing(mk) { UseChaCha20 = vol.UsesChaCha20Chunks });
         using var fs = new CistaNasE2eeDokanFileSystem(core);
         string mountPoint = $"{FindFreeDrive()}:\\";
         var (dokan, instance, loop) = Mount(fs, mountPoint);

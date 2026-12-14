@@ -62,39 +62,21 @@ public static class CistaNasApiClientVolumes
 
         try
         {
-            using var groupResponse = await http.GetAsync("/api/v5/group-volumes", ct);
+            using var groupResponse = await http.GetAsync("/api/v7/group-volumes", ct);
             if (groupResponse.IsSuccessStatusCode)
             {
                 var groupVolumes = ParseVolumeDetails(
                     await groupResponse.Content.ReadFromJsonAsync<JsonElement>(ct));
                 foreach (var volume in groupVolumes)
                 {
-                    client.RegisterGroupTransport(volume);
+                    client.RegisterGroupTransport(volume.Name, volume.RequiresV7GroupTransport, volume.UsesChaCha20Chunks);
                     if (!result.Any(existing => string.Equals(existing.Name, volume.Name, StringComparison.Ordinal)))
                         result.Add(volume);
                 }
             }
         }
-        catch (HttpRequestException) { /* v5未対応サーバーではv1一覧を維持 */ }
-        catch (JsonException) { /* 旧サーバーの非v5応答ではv1一覧を維持 */ }
-
-        try
-        {
-            using var groupResponse = await http.GetAsync("/api/v6/group-volumes", ct);
-            if (groupResponse.IsSuccessStatusCode)
-            {
-                var groupVolumes = ParseVolumeDetails(
-                    await groupResponse.Content.ReadFromJsonAsync<JsonElement>(ct));
-                foreach (var volume in groupVolumes)
-                {
-                    client.RegisterGroupTransport(volume);
-                    if (!result.Any(existing => string.Equals(existing.Name, volume.Name, StringComparison.Ordinal)))
-                        result.Add(volume);
-                }
-            }
-        }
-        catch (HttpRequestException) { /* v6未対応サーバーでは既存一覧を維持 */ }
-        catch (JsonException) { /* 旧サーバーの非v6応答では既存一覧を維持 */ }
+        catch (HttpRequestException) { /* v7未対応サーバーでは既存一覧を維持 */ }
+        catch (JsonException) { /* 旧サーバーの非v7応答では既存一覧を維持 */ }
         return result;
     }
 
@@ -124,8 +106,8 @@ public static class CistaNasApiClientVolumes
                 RequiresV5GroupTransport = volume.TryGetProperty("requiresV5GroupTransport", out var v5)
                     && v5.GetBoolean(),
                 UsesChaCha20Chunks = volume.TryGetProperty("usesChaCha20Chunks", out var chaCha) && chaCha.GetBoolean(),
-                RequiresV6GroupTransport = volume.TryGetProperty("requiresV6GroupTransport", out var v6)
-                    && v6.GetBoolean(),
+                RequiresV7GroupTransport = volume.TryGetProperty("requiresV7GroupTransport", out var v7)
+                    && v7.GetBoolean(),
             });
         }
         return result;
@@ -211,8 +193,8 @@ public static class CistaNasApiClientVolumes
             RequiresV5GroupTransport = json.TryGetProperty("requiresV5GroupTransport", out var v5)
                 && v5.GetBoolean(),
             UsesChaCha20Chunks = json.TryGetProperty("usesChaCha20Chunks", out var chaCha) && chaCha.GetBoolean(),
-            RequiresV6GroupTransport = json.TryGetProperty("requiresV6GroupTransport", out var v6)
-                && v6.GetBoolean(),
+            RequiresV7GroupTransport = json.TryGetProperty("requiresV7GroupTransport", out var v7)
+                && v7.GetBoolean(),
         };
     }
 }
@@ -228,7 +210,7 @@ public class VolumeInfo
     public bool IsMounted { get; set; }
     public string OwnerUser { get; set; } = "";
     public bool RequiresV5GroupTransport { get; set; }
-    public bool RequiresV6GroupTransport { get; set; }
+    public bool RequiresV7GroupTransport { get; set; }
     public bool UsesChaCha20Chunks { get; set; }
 }
 

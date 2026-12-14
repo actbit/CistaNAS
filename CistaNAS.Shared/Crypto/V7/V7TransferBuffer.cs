@@ -1,12 +1,12 @@
 using System.Net.Http;
 using System.Security.Cryptography;
 
-namespace CistaNAS.Shared.Crypto.V6;
+namespace CistaNAS.Shared.Crypto.V7;
 
-public static class V6TransferBuffer
+public static class V7TransferBuffer
 {
     private const int BudgetUnitBytes = 1024 * 1024;
-    private const int MaxTransferReservationBytes = checked(V6Constants.MaxEnvelopeLength * 2);
+    private const int MaxTransferReservationBytes = checked(V7Constants.MaxEnvelopeLength * 2);
     private static readonly TransferMemoryBudget MemoryBudget = new(
         checked(((MaxTransferReservationBytes + BudgetUnitBytes - 1) / BudgetUnitBytes) * 2));
 
@@ -24,7 +24,7 @@ public static class V6TransferBuffer
         }
         catch (OperationCanceledException) when (!ct.IsCancellationRequested)
         {
-            throw new TimeoutException("v6 転送メモリ予算の取得がタイムアウトしました。");
+            throw new TimeoutException("v7 転送メモリ予算の取得がタイムアウトしました。");
         }
     }
 
@@ -33,10 +33,10 @@ public static class V6TransferBuffer
 
     public static async Task<byte[]> ReadAsync(HttpContent content, int? limit, CancellationToken ct)
     {
-        int max = Math.Min(limit ?? V6Constants.MaxEnvelopeLength, V6Constants.MaxEnvelopeLength);
+        int max = Math.Min(limit ?? V7Constants.MaxEnvelopeLength, V7Constants.MaxEnvelopeLength);
         long? length = content.Headers.ContentLength;
         if (max < 1 || length is < 1 || length > max)
-            throw new InvalidDataException("Invalid v6 response length.");
+            throw new InvalidDataException("Invalid v7 response length.");
         using var stream = await content.ReadAsStreamAsync(ct);
         byte[] bytes = new byte[length is long size ? (int)size : Math.Min(max, 65536)];
         int used = 0;
@@ -49,7 +49,7 @@ public static class V6TransferBuffer
                     if (length.HasValue || used == max)
                     {
                         if (await stream.ReadAsync(new byte[1], ct) != 0)
-                            throw new InvalidDataException("Oversized v6 response.");
+                            throw new InvalidDataException("Oversized v7 response.");
                         return bytes;
                     }
                     byte[] more = new byte[Math.Min(max, used * 2)];
@@ -60,7 +60,7 @@ public static class V6TransferBuffer
                 int count = await stream.ReadAsync(bytes.AsMemory(used), ct);
                 if (count == 0)
                 {
-                    if (length.HasValue || used == 0) throw new InvalidDataException("Incomplete v6 response.");
+                    if (length.HasValue || used == 0) throw new InvalidDataException("Incomplete v7 response.");
                     byte[] trimmed = bytes[..used];
                     CryptographicOperations.ZeroMemory(bytes);
                     return trimmed;

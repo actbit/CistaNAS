@@ -2,8 +2,7 @@ using Microsoft.AspNetCore.Components.WebAssembly.Http;
 using System.Net.Http.Json;
 using System.Security.Cryptography;
 using CistaNAS.Shared.Crypto;
-using CistaNAS.Shared.Crypto.V5;
-using CistaNAS.Shared.Crypto.V6;
+using CistaNAS.Shared.Crypto.V7;
 using CistaNAS.Wasm.Models;
 
 namespace CistaNAS.Wasm.Services;
@@ -66,10 +65,7 @@ public sealed class E2eeApiClient
     {
         if (GroupTransportRegistry.IsGroupVolume(volumeName))
         {
-            if (GroupTransportRegistry.IsV6(volumeName))
-                await UploadV6ChunkAsync(volumeName, fileId, chunkIndex, data, writeLeaseToken, keyEpoch, ct);
-            else
-                await UploadV5ChunkAsync(volumeName, fileId, chunkIndex, data, writeLeaseToken, keyEpoch, ct);
+            await UploadV7ChunkAsync(volumeName, fileId, chunkIndex, data, writeLeaseToken, keyEpoch, ct);
             return;
         }
 
@@ -89,10 +85,8 @@ public sealed class E2eeApiClient
         string volumeName, string fileId, int chunkIndex, CancellationToken ct = default,
         long? contentGeneration = null)
     {
-        if (GroupTransportRegistry.IsV6(volumeName))
-            return await DownloadV6ChunkAsync(volumeName, fileId, chunkIndex, ct, contentGeneration);
-        if (GroupTransportRegistry.IsV5(volumeName))
-            return await DownloadV5ChunkAsync(volumeName, fileId, chunkIndex, ct, contentGeneration);
+        if (GroupTransportRegistry.IsV7(volumeName))
+            return await DownloadV7ChunkAsync(volumeName, fileId, chunkIndex, ct, contentGeneration);
 
         using var request = new HttpRequestMessage(HttpMethod.Get,
             $"/api/v1/e2ee/{Uri.EscapeDataString(volumeName)}/download-chunk/{Uri.EscapeDataString(fileId)}/{chunkIndex}");
@@ -123,18 +117,15 @@ public sealed class E2eeApiClient
         using var request = new HttpRequestMessage(HttpMethod.Get,
             FileRoute(volumeName, $"files/{Uri.EscapeDataString(fileId)}/chunk-hash/{chunkIndex}",
                 legacyOperation: $"chunk-hash/{Uri.EscapeDataString(fileId)}/{chunkIndex}"));
-        bool v6 = GroupTransportRegistry.IsV6(volumeName);
-        bool group = GroupTransportRegistry.IsGroupVolume(volumeName);
+        bool v7 = GroupTransportRegistry.IsV7(volumeName);
         if (contentGeneration is long generation)
         {
-            if (v6) V6TransferProtocol.SetContentGeneration(request, generation);
-            else if (group) V5TransferProtocol.SetContentGeneration(request, generation);
+            if (v7) V7TransferProtocol.SetContentGeneration(request, generation);
             else E2eeTransferProtocol.SetContentGeneration(request, generation);
         }
         using var response = await _http.SendAsync(request, ct);
         if (response.StatusCode == System.Net.HttpStatusCode.NotFound) return null;
-        if (v6) await V6TransferProtocol.CheckResponseAsync(response, ct);
-        else if (group) await V5TransferProtocol.CheckResponseAsync(response, ct);
+        if (v7) await V7TransferProtocol.CheckResponseAsync(response, ct);
         else await E2eeTransferProtocol.CheckResponseAsync(response, ct);
         var result = await response.Content.ReadFromJsonAsync<HashResponse>();
         return result?.Hash;
@@ -228,111 +219,24 @@ public sealed class E2eeApiClient
         response.EnsureSuccessStatusCode();
     }
 
-    private async Task UploadV5ChunkAsync(
+    private async Task UploadV7ChunkAsync(
         string volumeName, string fileId, int chunkIndex, byte[] innerChunk,
         string writeLeaseToken, int e2eeKeyEpoch, CancellationToken ct)
     {
-        using V5ClientTransport initial = await GetV5TransportAsync(volumeName, ct);
-        await V5TransferProtocol.OnceWithRefreshAsync(initial, k => k.KeyEpoch,
-            () => GetV5TransportAsync(volumeName, ct), SendAsync,
-            () => V5TransferProtocol.CheckUploadAsync(_http, initial.GroupName, fileId, chunkIndex, writeLeaseToken, 0, innerChunk, ct));
-
-        async Task<bool> SendAsync(V5ClientTransport transport)
-        {
-            if (transport.VolumeId != initial.VolumeId)
-                throw new InvalidDataException("転送中にボリュームが変更されました。");
-            using var slot = await V5TransferBuffer.EnterAsync(
-                checked(innerChunk.Length * 2 + V5Constants.MaxTransportEnvelopeOverhead), ct);
-            byte[] envelope = V5TransportChunkCrypto.Encrypt(
-                new V5TransportChunkContext(
-                    transport.GroupName, transport.VolumeId, fileId, chunkIndex, Revision: 0,
-                    e2eeKeyEpoch, transport.KeyEpoch, innerChunk.Length),
-                transport.Key, innerChunk);
-            try
-            {
-                using var content = new ByteArrayContent(envelope);
-                using var request = new HttpRequestMessage(
-                    HttpMethod.Put,
-                    FileRoute(volumeName, $"files/{Uri.EscapeDataString(fileId)}/chunks/{chunkIndex}",
-                        legacyOperation: $"upload-chunk/{Uri.EscapeDataString(fileId)}/{chunkIndex}"))
-                {
-                    Content = content,
-                };
-                request.Headers.Add("X-CistaNAS-Write-Lease", writeLeaseToken);
-                V5TransferProtocol.SetEpoch(request, transport.KeyEpoch);
-                using var response = await _http.SendAsync(request, ct);
-                await V5TransferProtocol.CheckResponseAsync(response, ct);
-                return true;
-            }
-            finally
-            {
-                CryptographicOperations.ZeroMemory(envelope);
-            }
-        }
-    }
-
-    private async Task<(byte[] Data, int Revision, int KeyEpoch)> DownloadV5ChunkAsync(
-        string volumeName, string fileId, int chunkIndex, CancellationToken ct, long? contentGeneration)
-    {
-        using V5ClientTransport initial = await GetV5TransportAsync(volumeName, ct);
-        return await V5TransferProtocol.OnceWithRefreshAsync(initial, k => k.KeyEpoch,
-            () => GetV5TransportAsync(volumeName, ct), SendAsync);
-
-        async Task<(byte[] Data, int Revision, int KeyEpoch)> SendAsync(V5ClientTransport transport)
-        {
-            if (transport.VolumeId != initial.VolumeId)
-                throw new InvalidDataException("転送中にボリュームが変更されました。");
-            using var slot = await V5TransferBuffer.EnterAsync(
-                checked(V5Constants.MaxEnvelopeLength * 2), ct);
-            using var request = new HttpRequestMessage(HttpMethod.Get,
-                FileRoute(volumeName, $"files/{Uri.EscapeDataString(fileId)}/chunks/{chunkIndex}",
-                    legacyOperation: $"download-chunk/{Uri.EscapeDataString(fileId)}/{chunkIndex}"));
-            V5TransferProtocol.SetEpoch(request, transport.KeyEpoch);
-            if (contentGeneration.HasValue)
-                V5TransferProtocol.SetContentGeneration(request, contentGeneration.Value);
-            request.SetBrowserResponseStreamingEnabled(true);
-            using var response = await _http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, ct);
-            await V5TransferProtocol.CheckResponseAsync(response, ct);
-            byte[] envelope = await V5TransferBuffer.ReadAsync(response.Content, null, ct);
-            try
-            {
-                byte[] inner = V5TransportChunkCrypto.Decrypt(envelope, transport.Key, out var context, V5Direction.Download);
-                if (!string.Equals(context.GroupName, transport.GroupName, StringComparison.Ordinal)
-                    || !string.Equals(context.VolumeId, transport.VolumeId, StringComparison.Ordinal)
-                    || !string.Equals(context.FileId, fileId, StringComparison.Ordinal)
-                    || context.ChunkIndex != chunkIndex
-                    || context.GroupKeyEpoch != transport.KeyEpoch)
-                {
-                    CryptographicOperations.ZeroMemory(inner);
-                    throw new InvalidDataException("v5 transport の認証コンテキストが要求と一致しません。");
-                }
-                return (inner, context.Revision, context.E2eeKeyEpoch);
-            }
-            finally
-            {
-                CryptographicOperations.ZeroMemory(envelope);
-            }
-        }
-    }
-
-    private async Task UploadV6ChunkAsync(
-        string volumeName, string fileId, int chunkIndex, byte[] innerChunk,
-        string writeLeaseToken, int e2eeKeyEpoch, CancellationToken ct)
-    {
-        using V6ClientTransport initial = await GetV6TransportAsync(volumeName, ct);
-        await V6TransferProtocol.OnceWithRefreshAsync(initial, k => k.KeyEpoch,
-            () => GetV6TransportAsync(volumeName, ct), SendAsync,
-            () => V6TransferProtocol.CheckUploadAsync(_http, initial.GroupName, fileId, chunkIndex,
+        using V7ClientTransport initial = await GetV7TransportAsync(volumeName, ct);
+        await V7TransferProtocol.OnceWithRefreshAsync(initial, k => k.KeyEpoch,
+            () => GetV7TransportAsync(volumeName, ct), SendAsync,
+            () => V7TransferProtocol.CheckUploadAsync(_http, initial.GroupName, fileId, chunkIndex,
                 writeLeaseToken, 0, innerChunk, ct));
 
-        async Task<bool> SendAsync(V6ClientTransport transport)
+        async Task<bool> SendAsync(V7ClientTransport transport)
         {
             if (transport.VolumeId != initial.VolumeId)
                 throw new InvalidDataException("転送中にボリュームが変更されました。");
-            using var slot = await V6TransferBuffer.EnterAsync(
-                checked(innerChunk.Length * 2 + V6Constants.MaxTransportEnvelopeOverhead), ct);
-            byte[] envelope = V6TransportChunkCrypto.Encrypt(
-                new V6TransportChunkContext(
+            using var slot = await V7TransferBuffer.EnterAsync(
+                checked(innerChunk.Length * 2 + V7Constants.MaxTransportEnvelopeOverhead), ct);
+            byte[] envelope = V7TransportChunkCrypto.Encrypt(
+                new V7TransportChunkContext(
                     transport.GroupName, transport.VolumeId, fileId, chunkIndex, Revision: 0,
                     e2eeKeyEpoch, transport.KeyEpoch, innerChunk.Length),
                 transport.Key, innerChunk);
@@ -347,9 +251,9 @@ public sealed class E2eeApiClient
                     Content = content,
                 };
                 request.Headers.Add("X-CistaNAS-Write-Lease", writeLeaseToken);
-                V6TransferProtocol.SetEpoch(request, transport.KeyEpoch);
+                V7TransferProtocol.SetEpoch(request, transport.KeyEpoch);
                 using var response = await _http.SendAsync(request, ct);
-                await V6TransferProtocol.CheckResponseAsync(response, ct);
+                await V7TransferProtocol.CheckResponseAsync(response, ct);
                 return true;
             }
             finally
@@ -359,32 +263,32 @@ public sealed class E2eeApiClient
         }
     }
 
-    private async Task<(byte[] Data, int Revision, int KeyEpoch)> DownloadV6ChunkAsync(
+    private async Task<(byte[] Data, int Revision, int KeyEpoch)> DownloadV7ChunkAsync(
         string volumeName, string fileId, int chunkIndex, CancellationToken ct, long? contentGeneration)
     {
-        using V6ClientTransport initial = await GetV6TransportAsync(volumeName, ct);
-        return await V6TransferProtocol.OnceWithRefreshAsync(initial, k => k.KeyEpoch,
-            () => GetV6TransportAsync(volumeName, ct), SendAsync);
+        using V7ClientTransport initial = await GetV7TransportAsync(volumeName, ct);
+        return await V7TransferProtocol.OnceWithRefreshAsync(initial, k => k.KeyEpoch,
+            () => GetV7TransportAsync(volumeName, ct), SendAsync);
 
-        async Task<(byte[] Data, int Revision, int KeyEpoch)> SendAsync(V6ClientTransport transport)
+        async Task<(byte[] Data, int Revision, int KeyEpoch)> SendAsync(V7ClientTransport transport)
         {
             if (transport.VolumeId != initial.VolumeId)
                 throw new InvalidDataException("転送中にボリュームが変更されました。");
-            using var slot = await V6TransferBuffer.EnterAsync(
-                checked(V6Constants.MaxEnvelopeLength * 2), ct);
+            using var slot = await V7TransferBuffer.EnterAsync(
+                checked(V7Constants.MaxEnvelopeLength * 2), ct);
             using var request = new HttpRequestMessage(HttpMethod.Get,
                 FileRoute(volumeName, $"files/{Uri.EscapeDataString(fileId)}/chunks/{chunkIndex}",
                     legacyOperation: $"download-chunk/{Uri.EscapeDataString(fileId)}/{chunkIndex}"));
-            V6TransferProtocol.SetEpoch(request, transport.KeyEpoch);
+            V7TransferProtocol.SetEpoch(request, transport.KeyEpoch);
             if (contentGeneration.HasValue)
-                V6TransferProtocol.SetContentGeneration(request, contentGeneration.Value);
+                V7TransferProtocol.SetContentGeneration(request, contentGeneration.Value);
             request.SetBrowserResponseStreamingEnabled(true);
             using var response = await _http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, ct);
-            await V6TransferProtocol.CheckResponseAsync(response, ct);
-            byte[] envelope = await V6TransferBuffer.ReadAsync(response.Content, null, ct);
+            await V7TransferProtocol.CheckResponseAsync(response, ct);
+            byte[] envelope = await V7TransferBuffer.ReadAsync(response.Content, null, ct);
             try
             {
-                byte[] inner = V6TransportChunkCrypto.Decrypt(envelope, transport.Key, out var context, V6Direction.Download);
+                byte[] inner = V7TransportChunkCrypto.Decrypt(envelope, transport.Key, out var context, V7Direction.Download);
                 if (!string.Equals(context.GroupName, transport.GroupName, StringComparison.Ordinal)
                     || !string.Equals(context.VolumeId, transport.VolumeId, StringComparison.Ordinal)
                     || !string.Equals(context.FileId, fileId, StringComparison.Ordinal)
@@ -392,7 +296,7 @@ public sealed class E2eeApiClient
                     || context.GroupKeyEpoch != transport.KeyEpoch)
                 {
                     CryptographicOperations.ZeroMemory(inner);
-                    throw new InvalidDataException("v6 transport の認証コンテキストが要求と一致しません。");
+                    throw new InvalidDataException("v7 transport の認証コンテキストが要求と一致しません。");
                 }
                 return (inner, context.Revision, context.E2eeKeyEpoch);
             }
@@ -403,43 +307,43 @@ public sealed class E2eeApiClient
         }
     }
 
-    private async Task<V6ClientTransport> GetV6TransportAsync(string volumeName, CancellationToken ct)
+    private async Task<V7ClientTransport> GetV7TransportAsync(string volumeName, CancellationToken ct)
     {
         string groupName = GroupTransportRegistry.GetGroupName(volumeName);
-        V6HybridKemKeyPair keyPair = V6HybridKemProvider.GenerateKeyPair();
-        byte[] publicKey = V6HybridKemProvider.SerializePublicKey(keyPair.PublicKey);
+        V7HybridKemKeyPair keyPair = V7HybridKemProvider.GenerateKeyPair();
+        byte[] publicKey = V7HybridKemProvider.SerializePublicKey(keyPair.PublicKey);
         byte[]? key = null;
         try
         {
             using var keyResponse = await _http.PostAsJsonAsync(
-                $"/api/v6/groups/{Uri.EscapeDataString(groupName)}/transport-key",
+                $"/api/v7/groups/{Uri.EscapeDataString(groupName)}/transport-key",
                 new { publicKey, usesChaCha20Chunks = GroupTransportRegistry.UsesChaCha20(volumeName) }, ct);
             keyResponse.EnsureSuccessStatusCode();
-            var keyModel = await keyResponse.Content.ReadFromJsonAsync<V6TransportKeyResponse>(ct)
-                ?? throw new InvalidDataException("v6 グループ通信鍵応答が空です。");
-            if (keyModel.CryptoFormatVersion != V6Constants.CryptoFormatVersion
+            var keyModel = await keyResponse.Content.ReadFromJsonAsync<V7TransportKeyResponse>(ct)
+                ?? throw new InvalidDataException("v7 グループ通信鍵応答が空です。");
+            if (keyModel.CryptoFormatVersion != V7Constants.CryptoFormatVersion
                 || !string.Equals(keyModel.GroupName, groupName, StringComparison.Ordinal)
-                || !string.Equals(keyModel.CipherSuiteId, V6Constants.TransportCipherSuiteId, StringComparison.Ordinal)
-                || !string.Equals(keyModel.KeyExchangeSuiteId, V6Constants.KeyExchangeSuiteId, StringComparison.Ordinal))
-                throw new InvalidDataException("v6 グループ通信鍵の形式が不正です。");
-            key = V6TransportKeyExchange.Decapsulate(
+                || !string.Equals(keyModel.CipherSuiteId, V7Constants.TransportCipherSuiteId, StringComparison.Ordinal)
+                || !string.Equals(keyModel.KeyExchangeSuiteId, V7Constants.KeyExchangeSuiteId, StringComparison.Ordinal))
+                throw new InvalidDataException("v7 グループ通信鍵の形式が不正です。");
+            key = V7TransportKeyExchange.Decapsulate(
                 keyPair.PrivateKey, keyPair.PublicKey,
-                new V6TransportKeyExchangeEnvelope(
+                new V7TransportKeyExchangeEnvelope(
                     keyModel.Sntrup761Ciphertext, keyModel.FrodoKem1344ShakeCiphertext,
                     keyModel.Nonce, keyModel.Ciphertext, keyModel.Tag),
                 groupName, keyModel.KeyEpoch);
 
             using var volumeResponse = await _http.GetAsync(
-                $"/api/v6/groups/{Uri.EscapeDataString(groupName)}/group-key-info", ct);
+                $"/api/v7/groups/{Uri.EscapeDataString(groupName)}/group-key-info", ct);
             volumeResponse.EnsureSuccessStatusCode();
-            var volumeModel = await volumeResponse.Content.ReadFromJsonAsync<V6GroupKeyInfoResponse>(ct)
-                ?? throw new InvalidDataException("v6 グループE2EE鍵状態が空です。");
+            var volumeModel = await volumeResponse.Content.ReadFromJsonAsync<V7GroupKeyInfoResponse>(ct)
+                ?? throw new InvalidDataException("v7 グループE2EE鍵状態が空です。");
             if (string.IsNullOrWhiteSpace(volumeModel.VolumeId))
             {
                 CryptographicOperations.ZeroMemory(key);
-                throw new InvalidDataException("v6 グループE2EEボリュームのVolumeIdが空です。");
+                throw new InvalidDataException("v7 グループE2EEボリュームのVolumeIdが空です。");
             }
-            return new V6ClientTransport(groupName, volumeModel.VolumeId, keyModel.KeyEpoch, key);
+            return new V7ClientTransport(groupName, volumeModel.VolumeId, keyModel.KeyEpoch, key);
         }
         catch
         {
@@ -456,32 +360,6 @@ public sealed class E2eeApiClient
         }
     }
 
-    private async Task<V5ClientTransport> GetV5TransportAsync(
-        string volumeName, CancellationToken ct)
-    {
-        string groupName = GetV5GroupName(volumeName);
-        using var keyResponse = await _http.GetAsync(
-            $"/api/v5/groups/{Uri.EscapeDataString(groupName)}/transport-key", ct);
-        keyResponse.EnsureSuccessStatusCode();
-        var keyModel = (await keyResponse.Content.ReadFromJsonAsync<V5TransportKeyResponse>(ct))
-            ?? throw new InvalidDataException("v5 グループ通信鍵応答が空です。");
-        if (keyModel.CryptoFormatVersion != V5Constants.CryptoFormatVersion
-            || !string.Equals(keyModel.GroupName, groupName, StringComparison.Ordinal)
-            || !string.Equals(keyModel.CipherSuiteId, V5Constants.TransportCipherSuiteId, StringComparison.Ordinal))
-            throw new InvalidDataException("v5 グループ通信鍵の形式が不正です。");
-        V5Constants.ValidateKey(keyModel.Key, nameof(keyModel.Key));
-
-        using var volumeResponse = await _http.GetAsync(
-            $"/api/v5/groups/{Uri.EscapeDataString(groupName)}/group-key-info", ct);
-        volumeResponse.EnsureSuccessStatusCode();
-        var volumeModel = (await volumeResponse.Content.ReadFromJsonAsync<V5GroupKeyInfoResponse>(ct))
-            ?? throw new InvalidDataException("v5 グループE2EE鍵状態が空です。");
-        if (string.IsNullOrWhiteSpace(volumeModel.VolumeId))
-            throw new InvalidDataException("v5 グループE2EEボリュームのVolumeIdが空です。");
-
-        return new V5ClientTransport(groupName, volumeModel.VolumeId, keyModel.KeyEpoch, keyModel.Key);
-    }
-
     private static string FileRoute(string volumeName, string groupOperation, string legacyOperation)
         => GroupTransportRegistry.GroupRoute(volumeName, groupOperation, legacyOperation);
 
@@ -491,12 +369,6 @@ public sealed class E2eeApiClient
 
     internal static bool IsGroupVolume(string volumeName)
         => GroupTransportRegistry.IsGroupVolume(volumeName);
-
-    internal static bool IsV5GroupVolume(string volumeName)
-        => GroupTransportRegistry.IsV5(volumeName);
-
-    private static string GetV5GroupName(string volumeName)
-        => GroupTransportRegistry.GetGroupName(volumeName);
 
     /// <summary>招待を作成する。</summary>
     public async Task<string> CreateInvitationAsync(string targetUsername)
@@ -536,11 +408,7 @@ public sealed class E2eeApiClient
     private sealed record HashResponse(string? Hash);
     private sealed record InvitationIdResponse(string InvitationId);
     private sealed record WriteLeaseResponse(string Token, DateTimeOffset ExpiresAt);
-    private sealed record V5TransportKeyResponse(
-        int CryptoFormatVersion, string GroupName, int KeyEpoch, byte[] Key, string CipherSuiteId);
-    private sealed record V5GroupKeyInfoResponse(string VolumeId);
-
-    private sealed record V6TransportKeyResponse(
+    private sealed record V7TransportKeyResponse(
         int CryptoFormatVersion,
         string GroupName,
         int KeyEpoch,
@@ -551,20 +419,9 @@ public sealed class E2eeApiClient
         byte[] Nonce,
         byte[] Ciphertext,
         byte[] Tag);
-    private sealed record V6GroupKeyInfoResponse(string VolumeId);
+    private sealed record V7GroupKeyInfoResponse(string VolumeId);
 
-    private sealed class V5ClientTransport(
-        string groupName, string volumeId, int keyEpoch, byte[] key) : IDisposable
-    {
-        public string GroupName { get; } = groupName;
-        public string VolumeId { get; } = volumeId;
-        public int KeyEpoch { get; } = keyEpoch;
-        public byte[] Key { get; } = key;
-
-        public void Dispose() => CryptographicOperations.ZeroMemory(Key);
-    }
-
-    private sealed class V6ClientTransport(
+    private sealed class V7ClientTransport(
         string groupName, string volumeId, int keyEpoch, byte[] key) : IDisposable
     {
         public string GroupName { get; } = groupName;

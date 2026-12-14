@@ -1,14 +1,14 @@
 using System.Buffers.Binary;
 using System.Text;
 
-namespace CistaNAS.Shared.Crypto.V6;
+namespace CistaNAS.Shared.Crypto.V7;
 
-public static class V6AssociatedData
+public static class V7AssociatedData
 {
-    public static byte[] BuildTransportAad(in V6TransportChunkContext context)
+    public static byte[] BuildTransportAad(in V7TransportChunkContext context)
     {
         context.Validate();
-        byte[] prefix = "CistaNAS/v6/group-camellia-transport\x01"u8.ToArray();
+        byte[] prefix = "CistaNAS/v7/group-camellia-transport\x01"u8.ToArray();
         byte[][] strings =
         [
             Encoding.UTF8.GetBytes(context.GroupName),

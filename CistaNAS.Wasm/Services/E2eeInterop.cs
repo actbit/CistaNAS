@@ -193,10 +193,10 @@ public sealed class E2eeInterop(IJSRuntime js) : IAsyncDisposable
         return await mod.InvokeAsync<string>("exportPublicKey", publicKeyHandle);
     }
 
-    // ---- ML-KEM-768 identity / wrapping ----
+    // ---- 耐量子 KEM identity / wrapping ----
 
     public async Task<(string PublicKeyBase64, string PrivateSeedBase64)> DeriveMlKemIdentityKeyPair(
-        string username, string password, string identitySaltBase64, E2eeKdfOptions kdf)
+        string username, string password, string identitySaltBase64, E2eeKdfOptions kdf, string? algorithm)
     {
         // Reuse the browser's existing hash-wasm KDF path. Running the managed
         // Argon2id implementation inside WASM can exceed the UI test timeout.
@@ -206,8 +206,9 @@ public sealed class E2eeInterop(IJSRuntime js) : IAsyncDisposable
         byte[] kek = Convert.FromBase64String(kekBase64);
         try
         {
-            var (publicKey, privateSeed) = MlKemIdentityKey.DeriveKeyPairFromKek(
-                username, Convert.FromBase64String(identitySaltBase64), kek);
+            var (publicKey, privateSeed) = algorithm == V7IdentityKey.Algorithm
+                ? V7IdentityKey.DeriveKeyPairFromKek(username, Convert.FromBase64String(identitySaltBase64), kek)
+                : MlKemIdentityKey.DeriveKeyPairFromKek(username, Convert.FromBase64String(identitySaltBase64), kek);
             try
             {
                 return (Convert.ToBase64String(publicKey), Convert.ToBase64String(privateSeed));
