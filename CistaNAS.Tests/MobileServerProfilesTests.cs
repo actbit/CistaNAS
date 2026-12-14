@@ -44,6 +44,16 @@ public sealed class MobileServerProfilesTests
     }
 
     [Fact]
+    public void RejectedLegacyOrigin_PersistsEmptyMigrationWithoutUserInfo()
+    {
+        var settings = new MemoryAppSettings { ServerUrl = "https://dummy:unused@nas.example" };
+        Assert.Empty(new ServerProfiles(settings).Items);
+        Assert.NotNull(settings.ServerProfilesJson);
+        Assert.DoesNotContain("unused", settings.ServerProfilesJson);
+        Assert.Empty(new ServerProfiles(settings).Items);
+    }
+
+    [Fact]
     public void AddRenameDelete_RejectsNormalizedDuplicatesAndKeepsSelectionAcrossReload()
     {
         var settings = new MemoryAppSettings();

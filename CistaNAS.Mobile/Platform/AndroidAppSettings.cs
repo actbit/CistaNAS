@@ -14,6 +14,9 @@ public sealed class AndroidAppSettings : IAppSettings
     public AndroidAppSettings()
     {
         if (Prefs.Contains("username")) Apply("username", null);
+        // An already migrated installation no longer needs the legacy value.
+        if (Prefs.Contains("server_profiles_v1") && Prefs.Contains("server_url"))
+            Apply("server_url", null);
     }
 
     public string? ServerUrl => Prefs.GetString("server_url", null);
@@ -21,7 +24,19 @@ public sealed class AndroidAppSettings : IAppSettings
     public string? ServerProfilesJson
     {
         get => Prefs.GetString("server_profiles_v1", null);
-        set => Apply("server_profiles_v1", value);
+        set
+        {
+            if (value is null)
+            {
+                Apply("server_profiles_v1", null);
+                return;
+            }
+
+            using ISharedPreferencesEditor editor = Prefs.Edit()!;
+            editor.PutString("server_profiles_v1", value);
+            editor.Remove("server_url");
+            editor.Apply();
+        }
     }
 
     public string? Username { get; set; }

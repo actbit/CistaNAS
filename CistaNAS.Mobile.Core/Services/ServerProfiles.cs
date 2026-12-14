@@ -24,12 +24,16 @@ internal sealed partial class ServerProfiles
         _profiles = [];
         if (settings.ServerProfilesJson is not { } json)
         {
-            if (TryNormalize(settings.ServerUrl, out var legacyUrl))
+            var legacy = settings.ServerUrl;
+            if (TryNormalize(legacy, out var legacyUrl))
             {
                 _profiles.Add(new("以前の接続先", legacyUrl));
                 SelectedUrl = legacyUrl;
-                Save();
             }
+            // Consume the legacy slot even when it contains an unsupported URL.
+            // Only sanitized profiles (or an empty list) may survive migration.
+            if (legacy is not null)
+                Save();
 
             return;
         }
