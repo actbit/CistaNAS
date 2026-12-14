@@ -48,6 +48,20 @@ public static class CistaNasApiClientFiles
         };
     }
 
+    /// <summary>Replace the same generation returned by a prior range read.</summary>
+    public static async Task ReplaceFileIfUnchangedAsync(this CistaNasApiClient client, string volumeName, string filePath,
+        byte[] data, FileRangeVersion version, CancellationToken ct = default)
+    {
+        var tag = version.EntityTag ?? throw new InvalidOperationException("A prior range read must supply a file version.");
+        using var request = new HttpRequestMessage(HttpMethod.Put,
+            $"/api/v1/files/{Uri.EscapeDataString(volumeName)}/{Uri.EscapeDataString(filePath)}");
+        request.Headers.IfMatch.Add(tag);
+        request.Content = new ByteArrayContent(data);
+        request.Content.Headers.ContentType = new System.Net.Http.Headers.MediaTypeHeaderValue("application/octet-stream");
+        using var response = await client._http.SendAsync(request, ct).ConfigureAwait(false);
+        response.EnsureSuccessStatusCode();
+    }
+
     /// <summary>ファイルをアップロードする（Stream 版）。</summary>
     public static async Task<FileMetadata> UploadFileAsync(this CistaNasApiClient client, string volumeName, string filePath, Stream dataStream)
     {

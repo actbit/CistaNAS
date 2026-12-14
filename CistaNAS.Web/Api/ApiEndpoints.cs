@@ -349,6 +349,29 @@ public static class ApiEndpoints
         })
         .WithName("UploadFile");
 
+        // Use a separate method so older servers reject the request instead
+        // of ignoring the precondition and applying an unconditional upload.
+        files.MapPut("/{*filePath}", async (string volumeName, string filePath, HttpContext ctx, FileService fs) =>
+        {
+            var matches = ctx.Request.GetTypedHeaders().IfMatch;
+            if (matches.Count != 1 || matches[0].IsWeak
+                || matches[0].Equals(Microsoft.Net.Http.Headers.EntityTagHeaderValue.Any))
+                return Results.StatusCode(StatusCodes.Status428PreconditionRequired);
+            try
+            {
+                string fileName = PathSanitizer.SanitizeFileName(filePath);
+                if (ctx.Request.ContentLength is not long len || len < 0)
+                    return Results.StatusCode(StatusCodes.Status411LengthRequired);
+                var meta = await fs.ReplaceIfUnchangedAsync(volumeName, fileName, ctx.Request.Body,
+                    len, matches[0].ToString(), ctx.RequestAborted);
+                return Results.Ok(meta);
+            }
+            catch (FileVersionConflictException) { return Results.StatusCode(StatusCodes.Status412PreconditionFailed); }
+            catch (Exception ex) when (ex is VolumeException or FileServiceException)
+            { return Results.BadRequest(new { error = ex.Message }); }
+        })
+        .WithName("ReplaceFileIfUnchanged");
+
         // 部分書き込み（差分保存）。?offset=N でバイトオフセット指定、body が部分データ。
         // 既存 POST（全体上書き）とは明確に分離。サーバーは AesXtsStream のセクタ RMW で安全に部分上書き。
         files.MapPatch("/{*filePath}", async (string volumeName, string filePath, long offset, HttpContext ctx, FileService fs) =>

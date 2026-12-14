@@ -281,6 +281,9 @@ public sealed class CistaNasFileSystem : IDokanOperations, IDisposable
         /// <summary>直近の persist で確認済みのサーバー上のファイル長（Gate 保護で更新）。</summary>
         internal long PersistedLength { get; set; }
         internal long PreservedLength => _preservedLength;
+        // Protected by PersistGate. A retry/close on the same stale handle
+        // must not acquire a fresh generation and silently override a conflict.
+        internal bool ReplacementConflicted { get; set; }
 
         public override long CurrentSize
         {
@@ -1969,6 +1972,8 @@ public sealed class CistaNasFileSystem : IDokanOperations, IDisposable
     // サーバー内容 + ダーティレンジを合成した全体 PUT で確定する。
     private void UploadPlain(PlainRangeWriteState ws)
     {
+        if (ws.ReplacementConflicted)
+            throw new IOException("保存中に別の変更が確定しました。ファイルを開き直してください。");
         bool isNew = ws.ExistingFileId is null;
         List<(long Offset, byte[] Data)> taken;
         long serverLength;
@@ -2039,6 +2044,7 @@ public sealed class CistaNasFileSystem : IDokanOperations, IDisposable
                 // サーバー内容 + ダーティ + 指定長で全体 PUT する。
                 using var fullBuffer = new SecureBuffer(new byte[Math.Max(0, snapshotSize)]);
                 byte[] full = fullBuffer.Buffer;
+                FileRangeVersion? version = null;
                 if (!isNew)
                 {
                     // 切り詰め後も保持する先頭部分だけ Range 取得する。丸ごと DownloadFileAsync
@@ -2051,8 +2057,9 @@ public sealed class CistaNasFileSystem : IDokanOperations, IDisposable
                     preserve = Math.Min(preserve, serverLength);
                     if (preserve > 0)
                     {
+                        version = new FileRangeVersion();
                         byte[] existing = CistaNasApiClientFiles.DownloadFileRangeAsync(_api, _volumeName, ws.PlainName, 0,
-                            (int)preserve, requireExactRange: true).GetAwaiter().GetResult();
+                            (int)preserve, requireExactRange: true, version: version).GetAwaiter().GetResult();
                         try { Buffer.BlockCopy(existing, 0, full, 0, (int)preserve); }
                         finally { CryptographicOperations.ZeroMemory(existing); }
                     }
@@ -2062,7 +2069,10 @@ public sealed class CistaNasFileSystem : IDokanOperations, IDisposable
                     if (off < 0 || off >= full.Length) continue;
                     Buffer.BlockCopy(data, 0, full, (int)off, (int)Math.Min(data.Length, full.Length - off));
                 }
-                CistaNasApiClientFiles.UploadFileAsync(_api, _volumeName, ws.PlainName, full).GetAwaiter().GetResult();
+                if (version is not null)
+                    CistaNasApiClientFiles.ReplaceFileIfUnchangedAsync(_api, _volumeName, ws.PlainName, full, version).GetAwaiter().GetResult();
+                else
+                    CistaNasApiClientFiles.UploadFileAsync(_api, _volumeName, ws.PlainName, full).GetAwaiter().GetResult();
                 CommitPlainLength(ws, snapshotSize, taken);
                 return;
             }
@@ -2076,8 +2086,10 @@ public sealed class CistaNasFileSystem : IDokanOperations, IDisposable
             }
             CommitPlainLength(ws, persisted, taken);
         }
-        catch
+        catch (Exception ex)
         {
+            if (ex is HttpRequestException { StatusCode: HttpStatusCode.PreconditionFailed })
+                ws.ReplacementConflicted = true;
             // 失敗: 引き抜いたレンジを未永続化としてバッファへ戻す（Cleanup までに再試行される）
             ws.Gate.Wait();
             try { ws.RollbackRangeUpload(taken); }
