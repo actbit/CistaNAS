@@ -4,13 +4,13 @@
 
 暗号化 NAS アプリケーション。.NET 10 + ASP.NET Core + Blazor Interactive Server rendering で構築。
 
-ボリューム単位の暗号化（サーバー暗号化 AES-XTS / E2EE AES-256-GCM）、マルチユーザー鍵管理、ジャーナリング、メディアストリーミング、WebDAV、Dokan.NET クライアント対応。
+ボリューム単位の暗号化（サーバー暗号化は AES-XTS、個人 E2EE は AES-256-GCM、新規 V7 グループの E2EE は ChaCha20-Poly1305）、マルチユーザー鍵管理、ジャーナリング、メディアストリーミング、WebDAV、Dokan.NET クライアント対応。
 
 ## 機能
 
 - **ボリューム暗号化** — AES-XTS (IEEE 1619) によるセクタ単位の透過暗号化。暗号化なしのボリュームも作成可能
 - **チャンクベースストレージ** — volume.dat を S3/R2 等にチャンク分割保存。VPS のローカルディスクを不要に。サーバー暗号化・E2EE 両対応
-- **E2EE（エンドツーエンド暗号化）** — クライアント側 AES-256-GCM チャンク暗号化。サーバーは暗号化済みデータのみを保持し、平文にアクセス不可
+- **E2EE（エンドツーエンド暗号化）** — ファイル本体をクライアント側で暗号化（個人 E2EE は AES-256-GCM、新規 V7 グループは ChaCha20-Poly1305）。サーバーに保存するファイル本体は暗号化済み
 - **マルチユーザー鍵管理** — ユーザーごとに独立した Argon2id+PBKDF2 → KEK でマスターキーをラップ。パスワード変更時は対象ユーザーのエントリのみ再ラップ
 - **共有ボリューム** — オーナーが他ユーザーにアクセス権を付与・取り消し可能。グループ単位のアクセス制御にも対応
 - **メディアストリーミング** — ブラウザでの動画再生・写真プレビュー。通常ボリュームは HTTP Range 要求でシーク対応、E2EE ボリュームはチャンク単位の Blob URL プレビュー
@@ -76,7 +76,7 @@ Crypto / Volume / Journal
       AesXtsStream           AES-XTS seekable ストリーム（ローカル volume.dat 用）
       AesXtsTransform        AES-XTS バッファ単位変換（チャンク暗号化用）
       ChunkEncryptor         チャンク単位 AES-XTS 暗号化/復号ヘルパー
-      E2eeCrypto             AES-256-GCM チャンク暗号化 (Client)
+      E2eeCrypto             AES-256-GCM / ChaCha20-Poly1305 チャンク暗号化 (Client)
       PasswordHasher         ASP.NET Identity パスワードハッシュ（旧 PBKDF2 互換）
       KeyDerivation          Argon2id + PBKDF2 合成 KEK 導出 (RFC 9106)
 Storage
@@ -328,6 +328,8 @@ Download → S3 GET → ChunkedReadStream（Seekable + Range 対応）
 
 ### E2EE（エンドツーエンド暗号化）
 
+以下の AES-256-GCM の例は個人 E2EE のものです。新規 V7 グループのファイル本体には ChaCha20-Poly1305 を使います（[V7 グループ共有](#cistanas-v7-グループ共有)）。
+
 ```
 ユーザーパスワード
   └ Argon2id(password, SHA256(username) || salt, t=4, m=64MiB, p=4)   [RFC 9106]
@@ -377,6 +379,8 @@ epochやAADの変更だけでは、このアクセスを防げません。過去
 
 ### CistaNAS V7 グループ共有
 
+新規 V7 グループでは、クライアントがファイル本体を **ChaCha20-Poly1305** で暗号化します。**Camellia-256-CCM** はクライアント・サーバー間の外側の通信層です。サーバーは外側だけを外し、内側の E2EE チャンクをそのまま保存します。既存ボリュームはその場では再暗号化されません。
+
 通信鍵と E2EE GroupKey の共有には sntrup761 と FrodoKEM-1344-SHAKE の両方を使います。
 V3・V4 の独立暗号 API と V5・V6 のグループ API は廃止されます。既存ボリュームは自動変換されないため、更新前に
 [移行手順](docs/CistaNAS-v7-hybrid-kem.md)を確認してください。
@@ -384,6 +388,8 @@ V3・V4 の独立暗号 API と V5・V6 のグループ API は廃止されま�
 v7 の確定・移動・削除などには `expectedRevision` が必須です。未指定は HTTP 400、競合は HTTP 409 です。通信鍵の更新は配布済みの E2EE 鍵に影響しません。
 
 クライアントは操作対象を確認した時点の版を送ります。HTTP 409 の `v7_transport_epoch_changed` を受けた場合だけ、所属を再確認して鍵を取得し直し、1 回まで再試行します。送信時はリースを使い、保存済みチャンクの版とハッシュも照合します。
+
+通常のコンテナ再作成では、[キーリングを含む同じ DB](#data-protection-の鍵の永続化)を保持します。新しい `RestoreId` は不要です。バックアップからの復元では、保護済みの V7 レコードと同じ時点の、元のキーリングを含む DB を復元します。
 
 復元前に全ノードを停止し、バックアップの外で新しい GUID を発行して各ノードの `CistaNas__V7__RestoreId` に設定します。復元後に `dotnet CistaNAS.Web.dll --v7-restore-keys=true` を 1 台で実行します。成功を確認してから、同じ ID を設定したままサービスを再開してください。
 
