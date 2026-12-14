@@ -2087,14 +2087,16 @@ public sealed class CistaNasFileSystem : IDokanOperations, IDisposable
                 return;
             }
 
-            // 各範囲を PATCH（サーバー AesXtsStream がセクタ RMW で安全に部分上書き）。
-            long persisted = serverLength;
-            foreach (var (off, data) in taken)
+            // A flush is one publication. Separate PATCH calls could publish
+            // the first range and fail on a later range.
+            if (taken.Count > 1)
+                CistaNasApiClientFiles.PatchFileBatchAsync(_api, _volumeName, ws.PlainName, taken).GetAwaiter().GetResult();
+            else
             {
+                var (off, data) = taken[0];
                 CistaNasApiClientFiles.PatchFileRangeAsync(_api, _volumeName, ws.PlainName, off, data).GetAwaiter().GetResult();
-                persisted = Math.Max(persisted, off + data.Length);
             }
-            CommitPlainLength(ws, persisted, taken);
+            CommitPlainLength(ws, Math.Max(serverLength, writtenEnd), taken);
         }
         catch (Exception ex)
         {

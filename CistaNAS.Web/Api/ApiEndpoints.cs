@@ -1,3 +1,4 @@
+using CistaNAS.Shared;
 using CistaNAS.Shared.Crypto;
 using CistaNAS.Web.Authorization;
 using CistaNAS.Web.Configuration;
@@ -46,6 +47,29 @@ internal static class PathSanitizer
 /// </summary>
 public static class ApiEndpoints
 {
+    internal static async Task<IResult> ApplyFilePatchAsync(string volumeName, string filePath, long? offset,
+        HttpContext ctx, FileService fs)
+    {
+        try
+        {
+            string fileName = PathSanitizer.SanitizeFileName(filePath);
+            if (ctx.Request.ContentLength is not long len || len < 0)
+                return Results.StatusCode(StatusCodes.Status411LengthRequired);
+            var stream = ctx.Request.Body;
+            bool batch = string.Equals(ctx.Request.ContentType, FilePatchBatch.MediaType, StringComparison.OrdinalIgnoreCase);
+            if (batch)
+            {
+                if (offset.HasValue) return Results.BadRequest();
+                var (ranges, dataLength) = await FilePatchBatch.ReadHeaderAsync(stream, len, ctx.RequestAborted);
+                return Results.Ok(await fs.PatchBatchAsync(volumeName, fileName, ranges, stream, dataLength, ctx.RequestAborted));
+            }
+            if (offset is not long singleOffset) return Results.BadRequest();
+            return Results.Ok(await fs.PatchRangeAsync(volumeName, fileName, singleOffset, stream, len, ctx.RequestAborted));
+        }
+        catch (Exception ex) when (ex is VolumeException or FileServiceException or InvalidDataException or EndOfStreamException)
+        { return Results.BadRequest(new { error = ex.Message }); }
+    }
+
     public static IEndpointRouteBuilder MapCistaNasApi(this WebApplication app, IEndpointRouteBuilder api)
     {
         // クラウドSQLite利用時だけ同期状態を公開する。ローカルSQLiteでは404を返し、
@@ -374,21 +398,8 @@ public static class ApiEndpoints
 
         // 部分書き込み（差分保存）。?offset=N でバイトオフセット指定、body が部分データ。
         // 既存 POST（全体上書き）とは明確に分離。サーバーは AesXtsStream のセクタ RMW で安全に部分上書き。
-        files.MapPatch("/{*filePath}", async (string volumeName, string filePath, long offset, HttpContext ctx, FileService fs) =>
-        {
-            try
-            {
-                string fileName = PathSanitizer.SanitizeFileName(filePath);
-                if (ctx.Request.ContentLength is not long len || len < 0)
-                    return Results.StatusCode(StatusCodes.Status411LengthRequired);
-                var stream = ctx.Request.Body;
-                var meta = await fs.PatchRangeAsync(volumeName, fileName, offset, stream, len, ctx.RequestAborted);
-                return Results.Ok(meta);
-            }
-            catch (Exception ex) when (ex is VolumeException or FileServiceException)
-            { return Results.BadRequest(new { error = ex.Message }); }
-        })
-        .WithName("PatchFileRange");
+        files.MapPatch("/{*filePath}", ApplyFilePatchAsync)
+            .WithName("PatchFileRange");
 
         files.MapGet("/{*filePath}", async (string volumeName, string filePath, FileService fs, HttpContext ctx, CancellationToken ct) =>
         {

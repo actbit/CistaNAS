@@ -1,6 +1,7 @@
 using System.Collections.Concurrent;
 using System.Security.Cryptography;
 using System.Text.Json;
+using CistaNAS.Shared;
 using CistaNAS.Shared.Crypto;
 using CistaNAS.Web.Journal;
 using CistaNAS.Web.Models;
@@ -133,7 +134,11 @@ public sealed class FileService
         ValidateSizeBound(endPosition);
 
         if (_volumeService.IsChunkMode(volumeName))
-            return await PatchChunkedAsync(volumeName, fileName, offset, content, contentLength, ct);
+        {
+            if (contentLength > int.MaxValue)
+                throw new FileServiceException("差分書き込みは2GiB以下である必要があります。");
+            return await PatchChunkedAsync(volumeName, fileName, [new(offset, contentLength)], content, contentLength, ct);
+        }
 
         // ロック順序: fileGate → catLock → streamLock（デッドロック防止）
         var gate = _fileGates.GetOrAdd((volumeName, fileName), _ => new AsyncFileGate());
@@ -141,6 +146,35 @@ public sealed class FileService
         {
             return await PatchInternalAsync(volumeName, fileName, offset, content, contentLength, ct);
         }
+    }
+
+    internal async Task<FileMetadata> PatchBatchAsync(string volumeName, string fileName,
+        IReadOnlyList<FilePatchRange> ranges, Stream content, long contentLength, CancellationToken ct)
+    {
+        ArgumentException.ThrowIfNullOrEmpty(fileName);
+        long end = 0;
+        long remaining = contentLength;
+        if (ranges.Count is < 1 or > FilePatchBatch.MaxRanges || remaining <= 0)
+            throw new FileServiceException("差分保存の範囲が不正です。");
+        foreach (var range in ranges)
+        {
+            if (range.Offset < end || range.Length <= 0 || range.Length > remaining
+                || range.Offset > long.MaxValue - range.Length)
+                throw new FileServiceException("差分保存の範囲が不正です。");
+            end = range.Offset + range.Length;
+            remaining -= range.Length;
+        }
+        if (remaining != 0)
+            throw new FileServiceException("差分保存の本文サイズが一致しません。");
+        ValidateSizeBound(end);
+
+        if (_volumeService.IsChunkMode(volumeName))
+            return await PatchChunkedAsync(volumeName, fileName, ranges, content, contentLength, ct);
+
+        var gate = _fileGates.GetOrAdd((volumeName, fileName), _ => new AsyncFileGate());
+        using (await gate.EnterWriteAsync(ct))
+            return await WriteLocalAsync(volumeName, fileName, 0, content, contentLength,
+                patch: true, ct, batch: ranges);
     }
 
     /// <summary>非チャンクモードの部分書き込み本体。</summary>
@@ -153,7 +187,8 @@ public sealed class FileService
     /// PATCH の拡張が隣接ファイルを上書きしたり、その内容を隙間として公開することも防ぐ。
     /// </summary>
     private async Task<FileMetadata> WriteLocalAsync(string volumeName, string fileName, long offset,
-        Stream content, long contentLength, bool patch, CancellationToken ct, string? expectedEntityTag = null)
+        Stream content, long contentLength, bool patch, CancellationToken ct, string? expectedEntityTag = null,
+        IReadOnlyList<FilePatchRange>? batch = null)
     {
         var (ioGuard, stream, _) = await _volumeService.GetMountedForIoAsync(volumeName, ct);
         using (ioGuard)
@@ -187,7 +222,8 @@ public sealed class FileService
                 try
                 {
                     long oldLength = patch ? existing?.Length ?? 0 : 0;
-                    long newLength = contentLength == 0 ? 0 : Math.Max(oldLength, checked(offset + contentLength));
+                    long writeEnd = batch is null ? checked(offset + contentLength) : batch[^1].Offset + batch[^1].Length;
+                    long newLength = contentLength == 0 ? 0 : Math.Max(oldLength, writeEnd);
                     // 現行カタログの全領域（置換対象も含む）を避け、空き領域に新世代を作る。
                     // 旧世代はカタログ公開まで保持するため、失敗時にも既存データを壊さない。
                     long newOffset = FindFreeLocalExtent(catalog, newLength);
@@ -204,19 +240,24 @@ public sealed class FileService
                     }
                     if (contentLength > 0)
                     {
-                        // sparse 拡張の穴には必ず平文ゼロを書き、旧データを露出させない。
-                        if (offset > oldLength)
-                            await ClearLocalRangeAsync(stream, newOffset + oldLength, offset - oldLength, buffer, ct);
-                        stream.Position = newOffset + offset;
-                        long remaining = contentLength;
-                        while (remaining > 0)
+                        long initialized = oldLength;
+                        foreach (var range in batch ?? [new FilePatchRange(offset, contentLength)])
                         {
-                            int count = (int)Math.Min(buffer.Length, remaining);
-                            int read = await content.ReadAsync(buffer.AsMemory(0, count), ct);
-                            if (read == 0)
-                                throw new FileServiceException("リクエスト本文がContent-Lengthより短いです。");
-                            await stream.WriteAsync(buffer.AsMemory(0, read), ct);
-                            remaining -= read;
+                            if (range.Offset > initialized)
+                                await ClearLocalRangeAsync(stream, newOffset + initialized, range.Offset - initialized, buffer, ct);
+
+                            stream.Position = newOffset + range.Offset;
+                            long remaining = range.Length;
+                            while (remaining > 0)
+                            {
+                                int count = (int)Math.Min(buffer.Length, remaining);
+                                int read = await content.ReadAsync(buffer.AsMemory(0, count), ct);
+                                if (read == 0)
+                                    throw new FileServiceException("リクエスト本文がContent-Lengthより短いです。");
+                                await stream.WriteAsync(buffer.AsMemory(0, read), ct);
+                                remaining -= read;
+                            }
+                            initialized = Math.Max(initialized, range.Offset + range.Length);
                         }
                     }
                     await stream.FlushAsync(ct);
@@ -312,11 +353,9 @@ public sealed class FileService
     }
 
     /// <summary>チャンクモードの部分書き込み本体。該当チャンクを RMW（復号→部分更新→再暗号化）して S3 に上書き。</summary>
-    private async Task<FileMetadata> PatchChunkedAsync(string volumeName, string fileName, long offset, Stream content, long contentLength, CancellationToken ct)
+    private async Task<FileMetadata> PatchChunkedAsync(string volumeName, string fileName,
+        IReadOnlyList<FilePatchRange> ranges, Stream content, long contentLength, CancellationToken ct)
     {
-        if (contentLength > int.MaxValue)
-            throw new FileServiceException("差分書き込みは2GiB以下である必要があります。");
-
         var (header, masterKey) = _volumeService.GetMountedKeys(volumeName);
         int chunkSize = header.EffectiveServerChunkSize;
         int sectorSize = header.EffectiveSectorSize;
@@ -391,27 +430,11 @@ public sealed class FileService
                     ? DecodeKeySalt(existing.KeySalt)
                     : encrypted ? RandomNumberGenerator.GetBytes(16) : null;
                 long existingLength = existing?.Length ?? 0;
-                long writeEnd = checked(offset + contentLength);
+                long writeEnd = ranges[^1].Offset + ranges[^1].Length;
                 long newLength = Math.Max(existingLength, writeEnd);
-                int firstChunk = checked((int)(offset / chunkSize));
-                int lastChunk = checked((int)((writeEnd - 1) / chunkSize));
                 int lastNeeded = checked((int)((newLength - 1) / chunkSize));
+                int nextRange = 0;
 
-                // 書き込みデータを一時バッファへ（差分編集なので通常小さい）
-                byte[] contentData = new byte[checked((int)contentLength)];
-                int totalRead = 0;
-                while (totalRead < contentLength)
-                {
-                    int n = await content.ReadAsync(contentData.AsMemory(totalRead, (int)contentLength - totalRead), ct);
-                    if (n == 0) break;
-                    totalRead += n;
-                }
-                if (totalRead != contentLength)
-                    throw new FileServiceException("リクエスト本文がContent-Lengthより短いです。");
-
-                // ファイルスコープ鍵はループの前に一度だけ導出する（チャンクごとの HKDF 再導出を避ける）。
-                // 導出は totalRead 検証などの throw 経路より後（try の直前）に行う。
-                // try の前に導出すると、その間の例外で finally のゼロクリアが走らず生鍵がメモリに残留する。
                 byte[]? patchScopedKey = patchFileSalt is null
                     ? null
                     : ChunkEncryptor.DeriveFileScopedKey(masterKey!, patchFileSalt, algorithm);
@@ -421,7 +444,10 @@ public sealed class FileService
                     // 例外パスでも scoped key をゼロクリアする（ループ脱出の全経路をカバー）。
                     for (int ci = 0; ci <= lastNeeded; ci++)
                     {
-                        bool inWriteRange = ci >= firstChunk && ci <= lastChunk;
+                        long chunkStart = (long)ci * chunkSize;
+                        int curPlainSize = (int)Math.Min(chunkSize, newLength - chunkStart);
+                        long chunkEnd = chunkStart + curPlainSize;
+                        bool inWriteRange = nextRange < ranges.Count && ranges[nextRange].Offset < chunkEnd;
                         bool isExisting = ci < chunkSizes.Count;
                         byte[]? oldStored = isExisting
                             ? await _chunkStore.ReadChunkAsync(volumeName, oldObjectId, ci, ct)
@@ -431,7 +457,6 @@ public sealed class FileService
 
                         // 新しいオブジェクトへ全チャンクをコピーしてからカタログを切り替える。
                         // 範囲外チャンクは暗号文のままコピーできる。
-                        int curPlainSize = (int)Math.Min(chunkSize, newLength - (long)ci * chunkSize);
                         if (!inWriteRange && oldStored is not null && chunkSizes[ci] == curPlainSize)
                         {
                             using var copyStream = new MemoryStream(oldStored, writable: false);
@@ -442,31 +467,42 @@ public sealed class FileService
                         if (curPlainSize <= 0) break;
 
                         byte[] plain = new byte[curPlainSize];
-                        if (oldStored is not null && chunkSizes[ci] > 0)
+                        try
                         {
-                            int origLen = Math.Min(chunkSizes[ci], curPlainSize);
-                            byte[] previous = encrypted
-                                ? ChunkEncryptor.DecryptChunkWithScopedKey(masterKey!, patchScopedKey, algorithm, ci, sectorSize, chunkSize, oldStored, origLen)
-                                : oldStored;
-                            Array.Copy(previous, plain, Math.Min(previous.Length, plain.Length));
-                        }
+                            if (oldStored is not null && chunkSizes[ci] > 0)
+                            {
+                                int origLen = Math.Min(chunkSizes[ci], curPlainSize);
+                                byte[] previous = encrypted
+                                    ? ChunkEncryptor.DecryptChunkWithScopedKey(masterKey!, patchScopedKey, algorithm, ci, sectorSize, chunkSize, oldStored, origLen)
+                                    : oldStored;
+                                try { Array.Copy(previous, plain, Math.Min(previous.Length, plain.Length)); }
+                                finally { if (encrypted) CryptographicOperations.ZeroMemory(previous); }
+                            }
 
-                        if (inWriteRange)
-                        {
-                            long chunkStart = (long)ci * chunkSize;
-                            long relStart = Math.Max(0, offset - chunkStart);
-                            long relEnd = Math.Min(curPlainSize, offset + totalRead - chunkStart);
-                            long srcStart = Math.Max(0, chunkStart - offset);
-                            int copyLen = (int)(relEnd - relStart);
-                            if (copyLen > 0)
-                                Array.Copy(contentData, (int)srcStart, plain, (int)relStart, copyLen);
-                        }
+                            // Sorted non-overlapping ranges consume the wire payload
+                            // once, even when a range crosses several chunks.
+                            while (nextRange < ranges.Count && ranges[nextRange].Offset < chunkEnd)
+                            {
+                                var range = ranges[nextRange];
+                                long end = range.Offset + range.Length;
+                                int startInChunk = (int)(Math.Max(chunkStart, range.Offset) - chunkStart);
+                                int length = (int)(Math.Min(chunkEnd, end) - chunkStart) - startInChunk;
+                                try { await content.ReadExactlyAsync(plain.AsMemory(startInChunk, length), ct); }
+                                catch (EndOfStreamException)
+                                {
+                                    throw new FileServiceException("リクエスト本文がContent-Lengthより短いです。");
+                                }
+                                if (end > chunkEnd) break;
+                                nextRange++;
+                            }
 
-                        byte[] stored = encrypted
-                            ? ChunkEncryptor.EncryptChunkWithScopedKey(masterKey!, patchScopedKey, algorithm, ci, sectorSize, chunkSize, plain)
-                            : plain;
-                        using var ms = new MemoryStream(stored);
-                        await _chunkStore.WriteChunkAsync(volumeName, newObjectId, ci, ms, ct);
+                            byte[] stored = encrypted
+                                ? ChunkEncryptor.EncryptChunkWithScopedKey(masterKey!, patchScopedKey, algorithm, ci, sectorSize, chunkSize, plain)
+                                : plain;
+                            using var ms = new MemoryStream(stored);
+                            await _chunkStore.WriteChunkAsync(volumeName, newObjectId, ci, ms, ct);
+                        }
+                        finally { CryptographicOperations.ZeroMemory(plain); }
 
                         while (chunkSizes.Count <= ci) chunkSizes.Add(0);
                         chunkSizes[ci] = curPlainSize;

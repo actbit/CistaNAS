@@ -147,6 +147,20 @@ public static class CistaNasApiClientFiles
         return bytes;
     }
 
+    /// <summary>Save every dirty range in one server commit. Never fall back to separate PATCH calls.</summary>
+    public static async Task PatchFileBatchAsync(this CistaNasApiClient client, string volumeName, string filePath,
+        IReadOnlyList<(long Offset, byte[] Data)> writes, CancellationToken ct = default)
+    {
+        var segments = FilePatchBatchContent.Normalize(writes);
+        using var content = new FilePatchBatchContent(segments);
+        // The old endpoint requires an offset. Omitting it means old servers
+        // reject the whole request instead of treating this as a normal write.
+        using var response = await client._http.PatchAsync(
+            $"/api/v1/files/{Uri.EscapeDataString(volumeName)}/{Uri.EscapeDataString(filePath)}", content, ct)
+            .ConfigureAwait(false);
+        response.EnsureSuccessStatusCode();
+    }
+
     /// <summary>ファイルの一部を書き込む（差分保存）。PATCH /files/{volume}/{path}?offset=N。</summary>
     public static async Task<FileMetadata> PatchFileRangeAsync(this CistaNasApiClient client, string volumeName, string filePath, long offset, byte[] data)
     {
