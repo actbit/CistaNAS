@@ -80,6 +80,18 @@ jobs:
         run: brew install --cask --appdir=/Applications vlc
       - name: Verify streamed H.264 and VP9 playback without Dokan
         run: dotnet test CistaNAS.Viewer.Tests/CistaNAS.Viewer.Tests.csproj
+      - name: Exercise the macOS viewer window and playback controls
+        if: runner.os == 'macOS'
+        timeout-minutes: 4
+        shell: bash
+        run: |
+          command -v ffmpeg >/dev/null || brew install ffmpeg
+          ffmpeg -hide_banner -loglevel error -y \
+            -f lavfi -i testsrc2=size=192x108:rate=15 \
+            -f lavfi -i sine=frequency=440:sample_rate=44100 \
+            -t 30 -c:v libx264 -pix_fmt yuv420p -g 15 -c:a aac \
+            -movflags +faststart "$RUNNER_TEMP/viewer-smoke.mp4"
+          dotnet run --project CistaNAS.Viewer.SmokeTests -c Release -- "$RUNNER_TEMP/viewer-smoke.mp4"
       - name: Package framework-dependent viewer
         run: |
           dotnet publish CistaNAS.Client.Viewer/CistaNAS.Client.Viewer.csproj -c Release -r ${{ matrix.rid }} \

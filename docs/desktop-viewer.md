@@ -38,8 +38,11 @@ Video uses the same seekable preview stream and RAM buffers as Windows. The
 viewer does not create a decrypted media file or disk cache. The
 [preview formats and limits](windows-preview.md) apply, subject to the installed
 LibVLC decoders. CI checks that actual frames decode from FFmpeg-generated MP4
-and WebM samples without mounting a volume; this test does not drive the
-graphical playback controls.
+and WebM samples without mounting a volume. The Apple Silicon job also
+opens the actual preview window, serves a synthetic H.264/AAC clip through
+in-memory HTTP ranges, and checks the native surface, visible frame count,
+audio decoding, pause, seek, resume, and closing. This does not test physical
+speaker output or a real server.
 
 Run the viewer regression tests (with VLC installed as above) using
 `dotnet test CistaNAS.Viewer.Tests/CistaNAS.Viewer.Tests.csproj`.
