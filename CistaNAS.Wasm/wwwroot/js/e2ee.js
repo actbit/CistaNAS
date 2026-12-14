@@ -140,6 +140,17 @@ export async function deriveRawKek(password, saltBase64, kdf, username) {
     }
 }
 
+// File-key derivation exports the master key inside WebCrypto. Only the handle
+// is retained by the mount service, just as for password-unwrapped keys.
+export async function importMasterKey(raw) {
+    try {
+        return storeKey(await crypto.subtle.importKey(
+            "raw", raw, { name: "AES-GCM" }, true, ["encrypt", "decrypt"]));
+    } finally {
+        raw.fill(0);
+    }
+}
+
 export async function generateMasterKey() {
     const key = await crypto.subtle.generateKey(
         { name: "AES-GCM", length: 256 }, true, ["encrypt", "decrypt"]);
@@ -750,10 +761,11 @@ export async function ecdhUnwrap(nonceBase64, ciphertextBase64, tagBase64,
 export async function deriveInvitationKey(secretBase64) {
     const secret = uint8FromBase64(secretBase64);
     const keyMaterial = await crypto.subtle.importKey("raw", secret, "HKDF", false, ["deriveKey"]);
-    return await crypto.subtle.deriveKey(
+    const key = await crypto.subtle.deriveKey(
         { name: "HKDF", hash: "SHA-256", salt: new Uint8Array(0),
           info: new TextEncoder().encode("CistaNAS-Invite") },
-        keyMaterial, { name: "AES-GCM", length: 256 }, false, ["wrapKey", "unwrapKey"]);
+        keyMaterial, { name: "AES-GCM", length: 256 }, false, ["encrypt", "decrypt"]);
+    return storeKey(key);
 }
 
 export async function encryptForInvitation(dataBase64, invitationKeyHandle) {

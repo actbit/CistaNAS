@@ -147,20 +147,20 @@ public sealed class VolumeApiClient
     }
 
     /// <summary>E2EE ラップ鍵を追加。</summary>
-    public async Task AddE2eeWrappedKeyAsync(string volumeName, string targetUsername, UserWrappedKey wrappedKey)
+    public async Task AddE2eeWrappedKeyAsync(string volumeName, string targetUsername, UserWrappedKey wrappedKey, int? expectedKeyEpoch = null)
     {
         var response = await _http.PostAsJsonAsync(
             GroupRoute(volumeName, "add-wrapped-key", "add-wrapped-key"),
-            new E2eeAddWrappedKeyRequest(targetUsername, wrappedKey));
+            new E2eeAddWrappedKeyRequest(targetUsername, wrappedKey, expectedKeyEpoch));
         response.EnsureSuccessStatusCode();
     }
 
     /// <summary>E2EE ラップ鍵を一括追加。</summary>
-    public async Task AddE2eeWrappedKeysBatchAsync(string volumeName, Dictionary<string, UserWrappedKey> wrappedKeys)
+    public async Task AddE2eeWrappedKeysBatchAsync(string volumeName, Dictionary<string, UserWrappedKey> wrappedKeys, int? expectedKeyEpoch = null)
     {
         var response = await _http.PostAsJsonAsync(
             GroupRoute(volumeName, "add-wrapped-keys-batch", "add-wrapped-keys-batch"),
-            new AddE2eeWrappedKeysBatchRequest(wrappedKeys));
+            new AddE2eeWrappedKeysBatchRequest(wrappedKeys, expectedKeyEpoch));
         response.EnsureSuccessStatusCode();
     }
 

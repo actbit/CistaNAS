@@ -9,6 +9,21 @@ namespace CistaNAS.Tests;
 [Collection("PQC crypto")]
 public sealed class V7CryptoTests
 {
+    [Fact]
+    public async Task ConcurrentExchangesAcrossGroupsAgreeOnTheSameSecret()
+    {
+        // Use independent recipients. Different groups do not share a transport lock.
+        var recipients = Enumerable.Range(0, 4).Select(_ => V7HybridKemProvider.GenerateKeyPair()).ToArray();
+        await Task.WhenAll(recipients.Select((pair, i) => Task.Run(() =>
+        {
+            var group = $"team-{i}";
+            var wrapped = V7HybridKemProvider.Encapsulate(pair.PublicKey, group, "volume", 1);
+            var recovered = V7HybridKemProvider.Decapsulate(pair.PrivateKey, pair.PublicKey,
+                wrapped.Ciphertext, group, "volume", 1);
+            Assert.Equal(wrapped.SharedSecret, recovered);
+        })));
+    }
+
     [Theory]
     [InlineData(0)]
     [InlineData(1)]

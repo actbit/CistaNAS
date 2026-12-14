@@ -1,6 +1,7 @@
 using System.Collections.Concurrent;
 using System.Security.Cryptography;
 using CistaNAS.Web.Volume;
+using CistaNAS.Shared.Crypto;
 
 namespace CistaNAS.Web.Services;
 
@@ -12,7 +13,22 @@ namespace CistaNAS.Web.Services;
 public sealed class InvitationService : BackgroundService
 {
     private const int MaxUsernameLength = 128;
-    private const int MaxAcceptedDataLength = 512;
+    private const int LegacyFieldLimit = 512;
+    private const int TagSize = 16;
+    internal const int MaxEncryptedPublicKeyLength = ((V7IdentityKey.PublicKeySize + TagSize + 2) / 3) * 4;
+
+    private static bool IsSupportedKeySize(string value)
+    {
+        // Preserve legacy invitation data. Larger envelopes must match a supported KEM key.
+        if (value.Length <= LegacyFieldLimit) return true;
+        if (value.Length > MaxEncryptedPublicKeyLength) return false;
+        int size = value.Length == MaxEncryptedPublicKeyLength
+            ? V7IdentityKey.PublicKeySize : MlKemIdentityKey.PublicKeySize;
+        int bytes = size + TagSize;
+        return value.Length == ((bytes + 2) / 3) * 4
+            && Convert.TryFromBase64String(value, new byte[bytes], out int written)
+            && written == bytes;
+    }
     private readonly ConcurrentDictionary<string, InvitationRecord> _invitations = new();
 
     /// <summary>招待の有効期限。デフォルト 24 時間。</summary>
@@ -65,8 +81,7 @@ public sealed class InvitationService : BackgroundService
         ArgumentException.ThrowIfNullOrEmpty(invitationId);
         ArgumentException.ThrowIfNullOrEmpty(encryptedPublicKey);
         ArgumentException.ThrowIfNullOrEmpty(nonce);
-        if (encryptedPublicKey.Length > MaxAcceptedDataLength
-            || nonce.Length > MaxAcceptedDataLength)
+        if (!IsSupportedKeySize(encryptedPublicKey) || nonce.Length > LegacyFieldLimit)
             throw new InvalidOperationException("招待の受諾データが大きすぎます。");
         if (!_invitations.TryGetValue(invitationId.ToLowerInvariant(), out var record))
             throw new InvalidOperationException("招待が見つかりません。");

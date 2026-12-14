@@ -1000,7 +1000,7 @@ else
                 finally { await E2ee.ClearKey(mkHandle); }
             }
 
-            await VolumeApi.AddE2eeWrappedKeyAsync(_shareTarget!, username, wrapped);
+            await VolumeApi.AddE2eeWrappedKeyAsync(_shareTarget!, username, wrapped, gki?.KeyEpoch ?? 0);
 
             await LoadVolumesAsync();
             var vol = _volumes?.FirstOrDefault(v => v.Name == _shareTarget);
@@ -1026,7 +1026,6 @@ else
             }
             var result = await RotateGroupKeyAsync(_shareTarget, targetUser: null, _grantGranterPassword);
             if (result == RotateResult.Aborted) return;
-            _shareKeyEpoch += 1;
             _grantGranterPassword = "";
         }
         catch (Exception ex) { _shareError = ex.Message; }
@@ -1087,7 +1086,7 @@ else
     /// 共有 v2: 新 GroupKey を生成して remaining members（targetUser を除く全メンバー）の公開鍵で
     /// ECIES ラップし、rotate-group-key で epoch を進める。targetUser 指定時はそのユーザーの
     /// 鍵エントリも全削除される（revoke）。targetUser == null は v2 昇格（epoch 1 開始）。
-    /// ローテーション後、旧 epoch の per-file DEK を新 epoch GroupKey に再ラップする（チャンク本体は不変）。
+    /// 共有解除前のファイルは旧 epoch のまま読み取り専用で保持する。
     /// v2 未移行ボリューム（昇格以外の呼び出し）では NotV2 を返し何もしない。
     /// </summary>
     private async Task<RotateResult> RotateGroupKeyAsync(string volumeName, string? targetUser, string password)
@@ -1099,13 +1098,12 @@ else
         if (currentEpoch == 0 && targetUser is not null) return RotateResult.NotV2;
         int newEpoch = currentEpoch + 1;
 
-        // 現行 epoch の GroupKey を取得（旧 per-file DEK の再ラップ用）
-        string oldGroupKeyB64 = "";
+        // 変更前に共有パスワードと現行鍵を確認する。
         if (currentEpoch >= 1)
         {
             var myWrap = gki.MyGroupKeys.FirstOrDefault(k => k.Epoch == currentEpoch)
                 ?? throw new Exception("自分宛ての現行 epoch GroupKey がありません。");
-            oldGroupKeyB64 = await UnwrapGroupKeyWithPasswordAsync(myWrap, volumeId, password);
+            _ = await UnwrapGroupKeyWithPasswordAsync(myWrap, volumeId, password);
         }
 
         // remaining members（削除対象を除く）の公開鍵を取得して pin 検証 → wrap 生成
@@ -1146,38 +1144,9 @@ else
 
         await VolumeApi.RotateGroupKeyAsync(volumeName, newEpoch, wraps, removedUsername: targetUser);
 
-        if (currentEpoch >= 1)
-            await RewrapAllFileKeysAsync(volumeName, volumeId, currentEpoch, oldGroupKeyB64, newGroupKeyB64, newEpoch);
-
+        _shareKeyEpoch = newEpoch;
+        MountService.Lock(volumeName);
         return RotateResult.Completed;
-    }
-
-    /// <summary>旧 epoch の per-file DEK を新 epoch GroupKey に再ラップしてサーバーに登録する（チャンク本体は不変）。
-    /// v1 形式ファイル（KeyEpoch == 0）は再ラップ対象外（オーナーの masterKey でのみ読めるまま）。</summary>
-    private async Task RewrapAllFileKeysAsync(string volumeName, string volumeId,
-        int oldEpoch, string oldGroupKeyB64, string newGroupKeyB64, int newEpoch)
-    {
-        var files = await E2eeApi.ListFilesAsync(volumeName);
-        var rewraps = new List<E2eeRewrapFileKeyEntry>();
-        foreach (var f in files.Files)
-        {
-            if (f.KeyEpoch != oldEpoch || f.WrappedFileKey is null) continue;
-            string fileKeyB64 = await E2ee.UnwrapFileKey(
-                Convert.ToBase64String(f.WrappedFileKey.Nonce),
-                Convert.ToBase64String(f.WrappedFileKey.Ciphertext),
-                Convert.ToBase64String(f.WrappedFileKey.Tag),
-                oldGroupKeyB64, volumeId, f.FileId, f.KeyEpoch);
-            var (nonce, ct, tag) = await E2ee.WrapFileKey(fileKeyB64, newGroupKeyB64, volumeId, f.FileId, newEpoch);
-            rewraps.Add(new E2eeRewrapFileKeyEntry(f.FileId, newEpoch, new WrappedAeadKeyParams
-            {
-                Algorithm = "aes-256-gcm",
-                Nonce = Convert.FromBase64String(nonce),
-                Ciphertext = Convert.FromBase64String(ct),
-                Tag = Convert.FromBase64String(tag),
-            }));
-        }
-        if (rewraps.Count > 0)
-            await VolumeApi.RewrapFileKeysAsync(volumeName, rewraps, files.Revision);
     }
 
     private async void OnAuthStateChanged()

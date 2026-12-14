@@ -48,6 +48,61 @@ public sealed class V7WiringTests
     }
 
     [Fact]
+    public async Task GrantRacingWithRotationRejectsStaleSingleAndBatchBeforeModifyingAccess()
+    {
+        var (provider, _) = TestHelper.BuildTestServices();
+        await using var lifetime = (IAsyncDisposable)provider;
+        using var scope = provider.CreateScope();
+        var sp = scope.ServiceProvider;
+        var accounts = sp.GetRequiredService<AccountService>();
+        var groups = sp.GetRequiredService<GroupService>();
+        var service = sp.GetRequiredService<V7TransportService>();
+        var keys = new Dictionary<string, (byte[] PublicKey, byte[] PrivateSeed)>();
+        foreach (var user in new[] { "alice", "bob", "carol" })
+        {
+            await accounts.CreateUserAsync(user, Guid.NewGuid().ToString("N"), "user");
+            var identity = await accounts.GetOrCreateEcdhIdentityAsync(user);
+            keys[user] = V7IdentityKey.DeriveKeyPair(user, "pw", identity.IdentitySalt, KdfSpec.LegacyPbkdf2(1000));
+            await accounts.UpdatePublicKeyAsync(user, Convert.ToBase64String(keys[user].PublicKey));
+        }
+        await groups.CreateGroupAsync("team", "alice");
+        await groups.AddMemberAsync("team", "alice", "bob");
+        await groups.AddMemberAsync("team", "alice", "carol");
+        await service.CreateGroupVolumeAsync("team", "alice", new("team", new VolumeHeader.UserWrappedKey(), 4096));
+        string id = (await service.GetGroupKeyInfoAsync("team", "alice")).VolumeId;
+        VolumeHeader.UserWrappedKey Wrap(string user, int epoch, byte[] key)
+        {
+            var w = V7IdentityKey.Wrap(key, keys[user].PublicKey, id, epoch, user);
+            return new()
+            {
+                WrapType = V7IdentityKey.Algorithm, KemCiphertext = w.KemCiphertext,
+                WrappedMasterKey = new() { Algorithm = "camellia-256-ccm", Nonce = w.Nonce, Ciphertext = w.Ciphertext, Tag = w.Tag }
+            };
+        }
+
+        var first = E2eeV2.GenerateGroupKey();
+        await service.RotateGroupKeyAsync("team", "alice", new(1, new() { ["alice"] = Wrap("alice", 1, first) }));
+        await service.AddWrappedKeyAsync("team", "alice", new("bob", Wrap("bob", 1, first), 1));
+        var stale = Wrap("carol", 1, first);
+        var second = E2eeV2.GenerateGroupKey();
+        await service.RotateGroupKeyAsync("team", "alice", new(2, new() { ["alice"] = Wrap("alice", 2, second) }, "bob"));
+        await Assert.ThrowsAsync<E2eeCatalogConflictException>(() =>
+            service.AddWrappedKeyAsync("team", "alice", new("carol", stale, 1)));
+        await Assert.ThrowsAsync<E2eeCatalogConflictException>(() =>
+            service.AddWrappedKeyAsync("team", "alice", new("carol", stale)));
+        await Assert.ThrowsAsync<E2eeCatalogConflictException>(() =>
+            service.AddWrappedKeysBatchAsync("team", "alice", new(new() { ["carol"] = stale }, 1)));
+        Assert.Equal("alice", Assert.Single(await service.GetMemberPublicKeysAsync("team", "alice")).Username);
+        Assert.Equal(2, (await service.GetGroupKeyInfoAsync("team", "alice")).MyGroupKeys.Count);
+
+        await service.AddWrappedKeyAsync("team", "alice", new("carol", Wrap("carol", 2, second), 2));
+        var saved = Assert.Single((await service.GetGroupKeyInfoAsync("team", "carol")).MyGroupKeys);
+        Assert.Equal(second, V7IdentityKey.Unwrap(Convert.FromBase64String(saved.Nonce),
+            Convert.FromBase64String(saved.Ciphertext), Convert.FromBase64String(saved.Tag),
+            Convert.FromBase64String(saved.KemCiphertext!), keys["carol"].PrivateSeed, id, saved.Epoch, "carol"));
+    }
+
+    [Fact]
     public void MapV7ApiUsesPostKeyExchangeAndIndependentRoutes()
     {
         var builder = WebApplication.CreateBuilder();

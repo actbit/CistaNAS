@@ -35,6 +35,12 @@ public sealed class CistaNasE2eeDokanFileSystem : IDokanOperations, IDisposable
             string deletePath = context.CurrentPath.Length == 0
                 ? ToCorePath(fileName) : context.CurrentPath;
             context.Handle?.Dispose();
+            // A dirty writer can finalize between DeleteFile and Cleanup. For group
+            // volumes the new content generation is the exact revision of that commit.
+            // Never advance to an arbitrary later revision read after releasing the lease.
+            if (deleteRevision is long confirmed && context.Handle is { CanWrite: true } writer
+                && writer.ContentGeneration > confirmed)
+                deleteRevision = writer.ContentGeneration;
             objectId ??= context.Handle?.FileId;
             context.Handle = null;
             if (info.DeletePending && objectId is string id)

@@ -42,7 +42,9 @@ public static class V7HybridKemProvider
         AsymmetricCipherKeyPair sntrupPair = sntrupGenerator.GenerateKeyPair();
         var frodoGenerator = new FrodoKeyPairGenerator();
         frodoGenerator.Init(new FrodoKeyGenerationParameters(random, FrodoParameters));
-        AsymmetricCipherKeyPair frodoPair = frodoGenerator.GenerateKeyPair();
+        AsymmetricCipherKeyPair frodoPair;
+        lock (FrodoKemGate.Sync)
+            frodoPair = frodoGenerator.GenerateKeyPair();
         return new V7HybridKemKeyPair(
             new V7HybridKemPublicKey(
                 ((SNtruPrimePublicKeyParameters)sntrupPair.Public).GetEncoded(),
@@ -61,7 +63,9 @@ public static class V7HybridKemProvider
         var sntrupPublic = new SNtruPrimePublicKeyParameters(SntrupParameters, publicKey.Sntrup761);
         var frodoPublic = new FrodoPublicKeyParameters(FrodoParameters, publicKey.FrodoKem1344Shake);
         ISecretWithEncapsulation sntrup = new SNtruPrimeKemGenerator(random).GenerateEncapsulated(sntrupPublic);
-        ISecretWithEncapsulation frodo = new FrodoKEMGenerator(random).GenerateEncapsulated(frodoPublic);
+        ISecretWithEncapsulation frodo;
+        lock (FrodoKemGate.Sync)
+            frodo = new FrodoKEMGenerator(random).GenerateEncapsulated(frodoPublic);
         byte[] secretA = sntrup.GetSecret();
         byte[] secretB = frodo.GetSecret();
         try
@@ -90,7 +94,9 @@ public static class V7HybridKemProvider
         var sntrupPrivate = new SNtruPrimePrivateKeyParameters(SntrupParameters, privateKey.Sntrup761);
         var frodoPrivate = new FrodoPrivateKeyParameters(FrodoParameters, privateKey.FrodoKem1344Shake);
         byte[] secretA = new SNtruPrimeKemExtractor(sntrupPrivate).ExtractSecret(ciphertext.Sntrup761);
-        byte[] secretB = new FrodoKEMExtractor(frodoPrivate).ExtractSecret(ciphertext.FrodoKem1344Shake);
+        byte[] secretB;
+        lock (FrodoKemGate.Sync)
+            secretB = new FrodoKEMExtractor(frodoPrivate).ExtractSecret(ciphertext.FrodoKem1344Shake);
         try { return CombineSecrets(secretA, secretB, publicKey, ciphertext, recipientId, volumeId, keyEpoch); }
         finally
         {

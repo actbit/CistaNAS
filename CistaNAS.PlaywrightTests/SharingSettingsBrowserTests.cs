@@ -269,6 +269,45 @@ public class SharingSettingsBrowserTests(PlaywrightWebAppFixture fixture)
         await AssertRegisteredKeyMatchesCsharpAsync(user, keyPassword);
     }
 
+    [Fact]
+    public async Task InvitePageAcceptsV7PublicKeyAndReturnsDecryptableEnvelope()
+    {
+        string user = $"invite-{Guid.NewGuid():N}";
+        const string password = "password1234567";
+        await SetGlobalSharingAsync(true);
+        await SetUserSharingAsync(PlaywrightWebAppFixture.Username, true);
+        await CreateUserAsync(user, password);
+        await SetUserSharingAsync(user, true);
+        using var admin = AdminHttp();
+        using var login = await fixture.Http.PostAsJsonAsync("/api/v1/auth/login", new { username = user, password });
+        using var recipient = CistaNAS.Testing.LocalTestHttpClient.Create(fixture.Http.BaseAddress!);
+        recipient.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer",
+            (await login.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("accessToken").GetString());
+        var pair = V7IdentityKey.DeriveKeyPair(user, password, RandomNumberGenerator.GetBytes(16), KdfSpec.LegacyPbkdf2(1000));
+        CryptographicOperations.ZeroMemory(pair.PrivateSeed);
+        using var registration = await recipient.PutAsJsonAsync("/api/v1/e2ee/my-public-key",
+            new { publicKey = Convert.ToBase64String(pair.PublicKey) });
+        registration.EnsureSuccessStatusCode();
+        using var invite = await admin.PostAsJsonAsync("/api/v1/e2ee/invitations", new { targetUsername = user });
+        invite.EnsureSuccessStatusCode();
+        string id = (await invite.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("invitationId").GetString()!;
+        await using var context = await fixture.CreateAnonymousContextAsync();
+        var page = await context.NewPageAsync();
+        await LoginViaUiAsync(page, user, password);
+        await page.GotoAsync(fixture.BaseUrl + "/invite/" + id);
+        await page.GetByRole(AriaRole.Button, new() { Name = "招待を受諾する" }).ClickAsync();
+        await Assertions.Expect(page.GetByText("招待を受諾しました。")).ToBeVisibleAsync();
+
+        var accepted = await admin.GetFromJsonAsync<JsonElement>("/api/v1/e2ee/invitations/" + id);
+        var envelope = accepted.GetProperty("encryptedPublicKey").GetBytesFromBase64();
+        var key = HKDF.DeriveKey(HashAlgorithmName.SHA256, Convert.FromHexString(id), 32,
+            info: System.Text.Encoding.UTF8.GetBytes("CistaNAS-Invite"));
+        using var aes = new AesGcm(key, 16);
+        var actual = new byte[pair.PublicKey.Length];
+        aes.Decrypt(accepted.GetProperty("nonce").GetBytesFromBase64(), envelope[..^16], envelope[^16..], actual);
+        Assert.Equal(pair.PublicKey, actual);
+    }
+
     private async Task AssertRegisteredKeyMatchesCsharpAsync(string user, string keyPassword)
     {
         // ユーザーで API ログイン → identity-setup から salt / kdf / publicKey を取得

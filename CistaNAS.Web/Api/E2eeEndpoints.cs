@@ -624,9 +624,10 @@ public static class E2eeEndpoints
 
         try
         {
-            await volumeService.AddE2eeWrappedKeyAsync(volumeName, granter, req.Username, req.WrappedMasterKey);
+            await volumeService.AddE2eeWrappedKeyAsync(volumeName, granter, req.Username, req.WrappedMasterKey, req.ExpectedKeyEpoch);
             return Results.Ok();
         }
+        catch (E2eeCatalogConflictException ex) { return Results.Conflict(new { error = ex.Message }); }
         catch (VolumeException ex)
         {
             return Results.BadRequest(new { error = ex.Message });
@@ -752,9 +753,10 @@ public static class E2eeEndpoints
         try
         {
             // SharingEnabled=false（または global 無効）の受取先は skip され、呼び出し元へ返される（silent skip はしない）
-            var skipped = await vs.AddE2eeWrappedKeysBatchAsync(volumeName, username, req.WrappedKeys);
+            var skipped = await vs.AddE2eeWrappedKeysBatchAsync(volumeName, username, req.WrappedKeys, req.ExpectedKeyEpoch);
             return Results.Ok(new { skippedUsers = skipped });
         }
+        catch (E2eeCatalogConflictException ex) { return Results.Conflict(new { error = ex.Message }); }
         catch (VolumeException ex) { return Results.BadRequest(new { error = ex.Message }); }
     }
 

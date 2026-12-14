@@ -123,8 +123,8 @@ public sealed class E2eeFileEntry
 
 public sealed record E2eeVolumeStats(long TotalUsedBytes, long UserUsedBytes, long UserQuotaBytes, int TotalFiles, int UserFiles);
 public sealed record E2eeSetQuotaRequest(long MaxBytes);
-public sealed record E2eeAddWrappedKeyRequest(string Username, UserWrappedKey WrappedMasterKey);
-public sealed record AddE2eeWrappedKeysBatchRequest(Dictionary<string, UserWrappedKey> WrappedKeys);
+public sealed record E2eeAddWrappedKeyRequest(string Username, UserWrappedKey WrappedMasterKey, int? ExpectedKeyEpoch = null);
+public sealed record AddE2eeWrappedKeysBatchRequest(Dictionary<string, UserWrappedKey> WrappedKeys, int? ExpectedKeyEpoch = null);
 
 // ---- 共有 E2EE v2（GroupKey epoch / per-file DEK / pinning）----
 
