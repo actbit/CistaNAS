@@ -84,6 +84,7 @@ public sealed class CloudSqliteSync : BackgroundService
     }
 
     public string LocalDbPath => _localPath;
+    internal string DatabaseBlobKey => _blobKey;
 
     /// <summary>
     /// クラウドSQLiteの同期状態。最終成功時刻が無い、dirty、または同期間隔を
