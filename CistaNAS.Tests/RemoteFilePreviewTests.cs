@@ -54,8 +54,7 @@ public sealed class RemoteFilePreviewTests
     [InlineData(true)]
     public async Task LibVlcDecodesFfmpegVideoFromTheSeekablePreviewStream(bool webm)
     {
-        Core.Initialize();
-        using var vlc = new LibVLC("--no-plugins-cache", "--avcodec-hw=none", "--no-audio");
+        using var vlc = DesktopVideoRuntime.Create("--avcodec-hw=none", "--no-audio");
         byte[] sample = Convert.FromBase64String(webm ? WebmClip : Mp4Clip);
         using var stream = new RemoteFilePreviewService.PreviewRangeStream(sample.Length, (buffer, offset, _) =>
         {

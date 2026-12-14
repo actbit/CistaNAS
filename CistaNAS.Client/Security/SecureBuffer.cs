@@ -5,15 +5,15 @@ namespace CistaNAS.Client.Security;
 
 /// <summary>
 /// 機密データ（暗号鍵等）の byte[] をページング退避から保護し、確実にゼロクリアする。
-/// <para>GCHandle.Pinned で GC 移動を防ぎつつ VirtualLock で RAM にロック（スワップファイルへの漏洩防止）。
-/// Dispose で VirtualUnlock + ZeroMemory + ハンドル解放。</para>
-/// <para>CistaNAS.Client は net10.0-windows 専用のため OS 分岐不要。</para>
+/// <para>GCHandle.Pinned と OS のメモリロックでページングをベストエフォートで防止する。
+/// Dispose ではロック中にゼロクリアしてから解放する。</para>
 /// </summary>
 public sealed class SecureBuffer : IDisposable
 {
     private byte[] _buffer;
     private GCHandle _handle;
     private bool _disposed;
+    private readonly bool _locked;
 
     public SecureBuffer(byte[] data)
     {
@@ -21,7 +21,17 @@ public sealed class SecureBuffer : IDisposable
         _buffer = data;
         _handle = GCHandle.Alloc(_buffer, GCHandleType.Pinned);
         // ページング退避防止。権限不足/上限で失敗しうるがベストエフォート（ゼロクリアは Dispose で確実）。
-        VirtualLock(_handle.AddrOfPinnedObject(), (UIntPtr)_buffer.Length);
+        if (_buffer.Length == 0) return;
+        nint address = _handle.AddrOfPinnedObject();
+        nuint size = (nuint)_buffer.Length;
+        try
+        {
+            _locked = OperatingSystem.IsWindows() ? VirtualLock(address, size)
+                : OperatingSystem.IsMacOS() ? MacMlock(address, size) == 0
+                : OperatingSystem.IsLinux() && Mlock(address, size) == 0;
+        }
+        catch (DllNotFoundException) { }
+        catch (EntryPointNotFoundException) { }
     }
 
     /// <summary>E2eeCrypto 等の byte[] 引数へ渡すための配列。ピン固定済みでアドレスは不変。</summary>
@@ -48,11 +58,28 @@ public sealed class SecureBuffer : IDisposable
     public void Dispose()
     {
         if (_disposed) return;
-        VirtualUnlock(_handle.AddrOfPinnedObject(), (UIntPtr)_buffer.Length);
         CryptographicOperations.ZeroMemory(_buffer);
+        if (_locked)
+        {
+            if (OperatingSystem.IsWindows()) VirtualUnlock(_handle.AddrOfPinnedObject(), (nuint)_buffer.Length);
+            else if (OperatingSystem.IsMacOS()) MacMunlock(_handle.AddrOfPinnedObject(), (nuint)_buffer.Length);
+            else Munlock(_handle.AddrOfPinnedObject(), (nuint)_buffer.Length);
+        }
         _handle.Free();
         _disposed = true;
     }
+
+    [DllImport("/usr/lib/libSystem.B.dylib", EntryPoint = "mlock")]
+    private static extern int MacMlock(nint address, nuint size);
+
+    [DllImport("/usr/lib/libSystem.B.dylib", EntryPoint = "munlock")]
+    private static extern int MacMunlock(nint address, nuint size);
+
+    [DllImport("libc", EntryPoint = "mlock")]
+    private static extern int Mlock(nint address, nuint size);
+
+    [DllImport("libc", EntryPoint = "munlock")]
+    private static extern int Munlock(nint address, nuint size);
 
     [DllImport("kernel32.dll", SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]

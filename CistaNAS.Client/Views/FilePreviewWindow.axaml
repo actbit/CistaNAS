@@ -14,7 +14,7 @@
     </DockPanel>
     <Grid Grid.Row="1" Grid.Column="1" RowDefinitions="*,Auto">
       <Image Source="{Binding Image}" Stretch="Uniform" />
-      <local:WindowsVideoPreview x:Name="VideoSurface" Input="{Binding Video}"
+      <local:VideoPreview x:Name="VideoSurface" Input="{Binding Video}"
                 IsVisible="{Binding Video, Converter={x:Static ObjectConverters.IsNotNull}}" />
       <TextBox Text="{Binding Text, Mode=OneWay}" IsReadOnly="True" AcceptsReturn="True"
                IsVisible="{Binding Text, Converter={x:Static StringConverters.IsNotNullOrEmpty}}" />

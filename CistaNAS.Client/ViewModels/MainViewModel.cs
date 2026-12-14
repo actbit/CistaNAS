@@ -49,6 +49,7 @@ public partial class MainViewModel : ObservableObject
     [NotifyPropertyChangedFor(nameof(VolumeOpenLabel))]
     private bool _openingViewer;
 
+    public bool CanMountDrives => MountService.SupportsDriveMount;
     public string VolumeOpenLabel => OpeningViewer ? "閲覧" : "マウント";
 
     // 共有
@@ -415,7 +416,7 @@ public partial class MainViewModel : ObservableObject
     [RelayCommand]
     private void ShowMount()
     {
-        if (SelectedVolume is null) return;
+        if (!CanMountDrives || SelectedVolume is null) return;
         OpeningViewer = false;
         VolumePassword = "";
         ShowMountDialog = true;
@@ -456,7 +457,7 @@ public partial class MainViewModel : ObservableObject
     [RelayCommand]
     private async Task MountAsync()
     {
-        if (_api is null || SelectedVolume is null) return;
+        if (_api is null || SelectedVolume is null || (!OpeningViewer && !CanMountDrives)) return;
         IsBusy = true;
         bool preview = OpeningViewer;
         StatusMessage = preview ? "閲覧の準備中..." : "マウント中...";
@@ -492,7 +493,7 @@ public partial class MainViewModel : ObservableObject
     [RelayCommand]
     private async Task UnmountAsync()
     {
-        if (SelectedVolume is null) return;
+        if (!CanMountDrives || SelectedVolume is null) return;
         ViewerClosing?.Invoke(SelectedVolume.Name);
         IsBusy = true;
         StatusMessage = "アンマウント中...";

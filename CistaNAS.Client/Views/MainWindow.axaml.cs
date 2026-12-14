@@ -51,7 +51,9 @@ public partial class MainWindow : Window
     {
         if (DataContext is MainViewModel vm && vm.SelectedVolume is not null)
         {
-            if (vm.SelectedVolume.IsMounted)
+            if (!vm.CanMountDrives)
+                vm.ShowViewer();
+            else if (vm.SelectedVolume.IsMounted)
                 vm.UnmountCommand.Execute(null);
             else
                 vm.ShowMountCommand.Execute(null);

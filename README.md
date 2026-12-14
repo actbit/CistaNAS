@@ -35,6 +35,8 @@ Volume-level encryption (server-side AES-XTS / E2EE AES-256-GCM), multi-user key
 | `CistaNAS.ServiceDefaults` | Aspire shared settings (telemetry, health checks) |
 | `CistaNAS.Tests` | xUnit tests |
 
+Linux and macOS: [mount-free desktop viewer](docs/desktop-viewer.md). Windows drive mounting still uses Dokan.
+
 ## Storage Providers
 
 The storage backend for metadata (volume headers, catalogs, journals) is swappable. User and group information is stored in a DB (SQLite / PostgreSQL).

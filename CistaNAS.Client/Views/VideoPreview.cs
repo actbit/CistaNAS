@@ -2,36 +2,40 @@ using Avalonia;
 using Avalonia.Controls;
 using Avalonia.Platform;
 using Avalonia.Threading;
+using CistaNAS.Client.Services;
 using LibVLCSharp.Shared;
 
 namespace CistaNAS.Client.Views;
 
-/// <summary>Windows child window for in-app LibVLC playback from a seekable read-only stream.</summary>
-public sealed class WindowsVideoPreview : NativeControlHost
+/// <summary>Native child view for in-app LibVLC playback from a seekable read-only stream.</summary>
+public sealed class VideoPreview : NativeControlHost
 {
     public static readonly StyledProperty<Stream?> InputProperty =
-        AvaloniaProperty.Register<WindowsVideoPreview, Stream?>(nameof(Input));
+        AvaloniaProperty.Register<VideoPreview, Stream?>(nameof(Input));
 
     public Stream? Input { get => GetValue(InputProperty); set => SetValue(InputProperty, value); }
     internal event Action<string>? PlaybackError;
-    private nint _window;
+    private IPlatformHandle? _surface;
     private LibVLC? _vlc;
     private MediaPlayer? _player;
     private Media? _media;
     private StreamMediaInput? _mediaInput;
     private Stream? _playingStream;
+    private Stream? _failedInput;
+    private nint _retainedMacView;
+    private Task _stopping = Task.CompletedTask;
 
     protected override IPlatformHandle CreateNativeControlCore(IPlatformHandle parent)
     {
         var handle = base.CreateNativeControlCore(parent);
-        _window = handle.Handle;
+        _surface = handle;
         Dispatcher.UIThread.Post(StartPlayback);
         return handle;
     }
 
     protected override void DestroyNativeControlCore(IPlatformHandle control)
     {
-        _window = 0;
+        _surface = null;
         StopPlayback();
         base.DestroyNativeControlCore(control);
     }
@@ -40,19 +44,21 @@ public sealed class WindowsVideoPreview : NativeControlHost
     {
         base.OnPropertyChanged(change);
         if (change.Property != InputProperty) return;
+        _failedInput = null;
         StopPlayback();
         StartPlayback();
     }
 
     private void StartPlayback()
     {
-        if (_window == 0 || Input is not Stream source || _player is not null) return;
+        if (!_stopping.IsCompleted) return;
+        if (_surface is not { Handle: not 0 } surface || Input is not Stream source || ReferenceEquals(source, _failedInput) || _player is not null) return;
         try
         {
-            Core.Initialize();
-            _vlc = new LibVLC("--no-video-title-show", "--no-spu", "--no-plugins-cache",
-                "--input-repeat=0", "--no-metadata-network-access");
-            _player = new MediaPlayer(_vlc) { Hwnd = _window };
+            _vlc = DesktopVideoRuntime.Create();
+            _player = new MediaPlayer(_vlc);
+            if (OperatingSystem.IsMacOS()) _retainedMacView = DesktopVideoRuntime.RetainMacView(surface.Handle);
+            DesktopVideoRuntime.AttachSurface(_player, surface);
             _player.EncounteredError += OnPlaybackError;
             _playingStream = source;
             _mediaInput = new StreamMediaInput(source);
@@ -61,6 +67,7 @@ public sealed class WindowsVideoPreview : NativeControlHost
         }
         catch (Exception ex)
         {
+            _failedInput = source;
             StopPlayback();
             PlaybackError?.Invoke($"動画を再生できません: {ex.Message}");
         }
@@ -87,21 +94,47 @@ public sealed class WindowsVideoPreview : NativeControlHost
 
     private void StopPlayback()
     {
-        // Cancel network/decrypt reads before the synchronous native stop.
-        _playingStream?.Dispose();
+        _playingStream?.Dispose(); // Cancel network/decrypt reads before native stop.
         _playingStream = null;
-        if (_player is not null)
-        {
-            _player.EncounteredError -= OnPlaybackError;
-            _player.Stop();
-            _player.Dispose();
-            _player = null;
-        }
-        _media?.Dispose();
+        var player = _player;
+        var media = _media;
+        var mediaInput = _mediaInput;
+        var vlc = _vlc;
+        var macView = _retainedMacView;
+        _retainedMacView = 0;
+        _player = null;
         _media = null;
-        _mediaInput?.Dispose();
         _mediaInput = null;
-        _vlc?.Dispose();
         _vlc = null;
+        if (player is not null) player.EncounteredError -= OnPlaybackError;
+
+        void Release()
+        {
+            try { player?.Stop(); }
+            finally
+            {
+                player?.Dispose();
+                media?.Dispose();
+                mediaInput?.Dispose();
+                vlc?.Dispose();
+            }
+        }
+
+        if (OperatingSystem.IsMacOS() && player is not null)
+        {
+            _stopping = Task.Run(Release);
+            _ = _stopping.ContinueWith(task => Dispatcher.UIThread.Post(() =>
+            {
+                if (macView != 0) DesktopVideoRuntime.ReleaseMacView(macView);
+                if (task.Exception is not null)
+                    PlaybackError?.Invoke("前の動画の停止に失敗しました。");
+                StartPlayback();
+            }), TaskScheduler.Default);
+        }
+        else
+        {
+            try { Release(); }
+            finally { if (macView != 0) DesktopVideoRuntime.ReleaseMacView(macView); }
+        }
     }
 }
