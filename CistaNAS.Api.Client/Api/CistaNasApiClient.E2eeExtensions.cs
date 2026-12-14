@@ -10,12 +10,13 @@ public static class CistaNasApiClientE2eeExtensions
 
     /// <summary>E2EE ボリュームにユーザーの ECDH ラップキーを追加する。</summary>
     public static async Task AddWrappedKeyAsync(this CistaNasApiClient client, string volumeName, string username,
-        byte[] wrappedNonce, byte[] wrappedCt, byte[] wrappedTag, byte[] ephemeralPublicKey)
+        byte[] wrappedNonce, byte[] wrappedCt, byte[] wrappedTag, byte[] ephemeralPublicKey, int? expectedKeyEpoch = null)
     {
         var http = client._http;
         var req = new
         {
             username,
+            expectedKeyEpoch,
             wrappedMasterKey = new
             {
                 wrapType = "ecdh",
@@ -41,11 +42,12 @@ public static class CistaNasApiClientE2eeExtensions
     }
 
     public static async Task AddMlKemWrappedKeyAsync(this CistaNasApiClient client, string volumeName, string username,
-        byte[] wrappedNonce, byte[] wrappedCt, byte[] wrappedTag, byte[] kemCiphertext)
+        byte[] wrappedNonce, byte[] wrappedCt, byte[] wrappedTag, byte[] kemCiphertext, int? expectedKeyEpoch = null)
     {
         var req = new
         {
             username,
+            expectedKeyEpoch,
             wrappedMasterKey = new
             {
                 wrapType = CistaNAS.Shared.Crypto.V7IdentityKey.WrapAlgorithm(kemCiphertext.Length),
@@ -82,7 +84,7 @@ public static class CistaNasApiClientE2eeExtensions
     /// <summary>E2EE ボリュームに複数ユーザーの ECDH ラップキーを一括追加する。
     /// SharingEnabled=false の受取先はサーバー側で skip され、skip された username 一覧を返す。</summary>
     public static async Task<IReadOnlyList<string>> AddWrappedKeysBatchAsync(this CistaNasApiClient client, string volumeName,
-        Dictionary<string, (byte[] nonce, byte[] ct, byte[] tag, byte[] ephemeralPublicKey)> wrappedKeys)
+        Dictionary<string, (byte[] nonce, byte[] ct, byte[] tag, byte[] ephemeralPublicKey)> wrappedKeys, int? expectedKeyEpoch = null)
     {
         var http = client._http;
         var keys = new Dictionary<string, object>();
@@ -107,7 +109,7 @@ public static class CistaNasApiClientE2eeExtensions
                 }
             };
         }
-        var req = new { wrappedKeys = keys };
+        var req = new { wrappedKeys = keys, expectedKeyEpoch };
         var res = await http.PostAsJsonAsync(
             CistaNasApiClientGroupRoutes.VolumeRoute(client, volumeName, "add-wrapped-keys-batch"), req, JsonOpts);
         res.EnsureSuccessStatusCode();

@@ -520,6 +520,7 @@ public partial class MainViewModel : ObservableObject
             // 新 epoch の GroupKey は remaining members（削除対象を除く）宛てのみ生成され、
             // 削除対象の鍵はサーバーからも除去される（rotate-group-key が ACL 剥奪込みで処理）。
             // revoke 前のデータを削除対象が回収済みの可能性は防げない点に注意。
+            string volumeName = SelectedVolume.Name;
             bool revokedByRotation = false;
             if (SelectedVolume.IsE2ee
                 && string.Equals(SelectedVolume.OwnerUser, Username, StringComparison.Ordinal))
@@ -539,8 +540,9 @@ public partial class MainViewModel : ObservableObject
                 StatusMessage = $"{targetUser} のアクセス権を剥奪しました。";
             }
             await RefreshVolumesAsync();
-            if (SelectedVolume is not null)
-                AuthorizedUsers = new ObservableCollection<string>(SelectedVolume.AuthorizedUsers);
+            var refreshed = Volumes.FirstOrDefault(v => v.Name == volumeName);
+            if (refreshed is not null)
+                AuthorizedUsers = new ObservableCollection<string>(refreshed.AuthorizedUsers);
         }
         catch (Exception ex) { StatusMessage = $"アクセス権剥奪失敗: {ex.Message}"; }
     }
@@ -548,8 +550,8 @@ public partial class MainViewModel : ObservableObject
     /// <summary>
     /// 共有 v2: 新 GroupKey を生成して remaining members（targetUser を除く全メンバー）の公開鍵で
     /// ECIES ラップし、rotate-group-key で epoch を進める（targetUser の鍵エントリと ACL はサーバー側で
-    /// 全削除される）。ローテーション後、旧 epoch の per-file DEK を新 epoch GroupKey に再ラップする
-    /// （チャンク本体は不変）。pin 不一致時は例外で中断（鍵の削除も行わない）。
+    /// 全削除される）。共有解除前のファイルは旧 epoch のまま読み取り専用で保持する。
+    /// pin 不一致時は例外で中断（鍵の削除も行わない）。
     /// </summary>
     private async Task RotateGroupKeyV2Async(string volumeName, E2eeGroupKeyInfo gki, string targetUser)
     {
@@ -558,7 +560,7 @@ public partial class MainViewModel : ObservableObject
         string volumeId = gki.VolumeId;
 
         // 現行 epoch の GroupKey を ECDH identity 秘密鍵（E2EE 共有パスワードから導出）で
-        // アンラップ（旧 per-file DEK の再ラップ用）。秘密鍵は RAM 上のみ。
+        // アンラップして共有パスワードを確認する。秘密鍵は RAM 上のみ。
         var myWrap = gki.MyGroupKeys.FirstOrDefault(k => k.Epoch == currentEpoch)
             ?? throw new InvalidOperationException("自分宛ての現行 epoch GroupKey がありません。");
         bool myMlKem = CistaNAS.Shared.Crypto.V7IdentityKey.IsKem(myWrap.WrapType);
@@ -613,31 +615,6 @@ public partial class MainViewModel : ObservableObject
                     throw new InvalidOperationException("自分宛ての wrap が含まれていません（オーナーは remaining members に含まれる必要があります）。");
 
                 await _api!.RotateGroupKeyMixedAsync(volumeName, newEpoch, wraps, removedUsername: targetUser);
-
-                // 旧 epoch の per-file DEK を新 epoch GroupKey に再ラップしてサーバーに登録（チャンク本体は不変）。
-                // v1 形式ファイル（KeyEpoch == 0）は対象外（オーナーの masterKey でのみ読めるまま）。
-                var snapshot = _api.IsGroupTransportVolume(volumeName)
-                    ? await _api!.ListEntriesAsync(volumeName) : null;
-                var files = snapshot?.Files ?? await _api!.ListFilesAsync(volumeName);
-                var rewraps = new List<(string fileId, int keyEpoch, WrappedAeadKey wrappedFileKey)>();
-                foreach (var f in files)
-                {
-                    if (f.KeyEpoch != currentEpoch || f.WrappedFileKey is null) continue;
-                    byte[] dek = E2eeV2.UnwrapFileKey(f.WrappedFileKey.Nonce, f.WrappedFileKey.Ciphertext, f.WrappedFileKey.Tag,
-                        oldGroupKeyBuf.Buffer, volumeId, f.FileId, f.KeyEpoch);
-                    try
-                    {
-                        var (wNonce, wCt, wTag) = E2eeV2.WrapFileKey(dek, newGroupKey, volumeId, f.FileId, newEpoch);
-                        rewraps.Add((f.FileId, newEpoch, new WrappedAeadKey
-                        { Algorithm = "aes-256-gcm", Nonce = wNonce, Ciphertext = wCt, Tag = wTag }));
-                    }
-                    finally
-                    {
-                        CryptographicOperations.ZeroMemory(dek);
-                    }
-                }
-                if (rewraps.Count > 0)
-                    await _api.RewrapFileKeysAsync(volumeName, rewraps, snapshot?.Revision);
             }
             finally
             {
@@ -731,13 +708,13 @@ public partial class MainViewModel : ObservableObject
                     {
                         var (kem, nonce, ct, tag) = E2eeV2.MlKemWrapGroupKey(
                             groupKeyBuf.Buffer, recipientPubKeyRaw, gki.VolumeId, gki.KeyEpoch, targetUser);
-                        await CistaNasApiClientE2eeExtensions.AddMlKemWrappedKeyAsync(_api, SelectedVolume.Name, targetUser, nonce, ct, tag, kem);
+                        await CistaNasApiClientE2eeExtensions.AddMlKemWrappedKeyAsync(_api, SelectedVolume.Name, targetUser, nonce, ct, tag, kem, gki?.KeyEpoch ?? 0);
                     }
                     else
                     {
                         var (ephPubKey, nonce, ct, tag) = E2eeV2.EcdhWrapGroupKey(
                             groupKeyBuf.Buffer, recipientPubKeyRaw, gki.VolumeId, gki.KeyEpoch, targetUser);
-                        await CistaNasApiClientE2eeExtensions.AddWrappedKeyAsync(_api, SelectedVolume.Name, targetUser, nonce, ct, tag, ephPubKey);
+                        await CistaNasApiClientE2eeExtensions.AddWrappedKeyAsync(_api, SelectedVolume.Name, targetUser, nonce, ct, tag, ephPubKey, gki?.KeyEpoch ?? 0);
                     }
                 }
                 finally
@@ -761,13 +738,13 @@ public partial class MainViewModel : ObservableObject
             if (CistaNAS.Shared.Crypto.V7IdentityKey.IsKem(recipientKey?.Algorithm))
             {
                 var (kem, nonce, ct, tag) = E2eeCrypto.MlKemWrap(mkBuf.Buffer, recipientPubKeyRaw);
-                await CistaNasApiClientE2eeExtensions.AddMlKemWrappedKeyAsync(_api, SelectedVolume.Name, targetUser, nonce, ct, tag, kem);
+                await CistaNasApiClientE2eeExtensions.AddMlKemWrappedKeyAsync(_api, SelectedVolume.Name, targetUser, nonce, ct, tag, kem, gki?.KeyEpoch ?? 0);
                 StatusMessage = $"{targetUser} に耐量子鍵交換で共有しました。";
             }
             else
             {
                 var (ephPubKeyV1, nonceV1, ctV1, tagV1) = E2eeCrypto.EcdhWrap(mkBuf.Buffer, recipientPubKeyRaw);
-                await CistaNasApiClientE2eeExtensions.AddWrappedKeyAsync(_api, SelectedVolume.Name, targetUser, nonceV1, ctV1, tagV1, ephPubKeyV1);
+                await CistaNasApiClientE2eeExtensions.AddWrappedKeyAsync(_api, SelectedVolume.Name, targetUser, nonceV1, ctV1, tagV1, ephPubKeyV1, gki?.KeyEpoch ?? 0);
                 StatusMessage = $"{targetUser} に ECDH 共有しました。";
             }
             EcdhUsername = "";

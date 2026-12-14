@@ -92,6 +92,19 @@ public sealed class SecurityHardeningTests : IAsyncDisposable
             account.UpdatePublicKeyAsync("key-bound", Convert.ToBase64String(new byte[32])));
     }
 
+    [Theory]
+    [InlineData(65)]
+    [InlineData(MlKemIdentityKey.PublicKeySize)]
+    [InlineData(V7IdentityKey.PublicKeySize)]
+    public void InvitationAcceptedData_AllowsSupportedEnvelopes(int keySize)
+    {
+        using var invitations = new InvitationService();
+        var invitation = invitations.Create("alice", "bob");
+        var encrypted = Convert.ToBase64String(new byte[keySize + 16]);
+        invitations.SetAcceptedData(invitation.InvitationId, encrypted, Convert.ToBase64String(new byte[12]));
+        Assert.Equal(encrypted, invitations.Find(invitation.InvitationId)!.EncryptedPublicKey);
+    }
+
     [Fact]
     public void InvitationAcceptedData_RejectsOversizedPayloads()
     {

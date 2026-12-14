@@ -297,7 +297,7 @@ public sealed record E2eeSetQuotaRequest([Range(0, long.MaxValue)] long MaxBytes
 /// <summary>E2EE 共有時の鍵追加リクエスト。</summary>
 public sealed record E2eeAddWrappedKeyRequest(
     [Required] [StringLength(128)] string Username,
-    [Required] VolumeHeader.UserWrappedKey WrappedMasterKey);
+    [Required] VolumeHeader.UserWrappedKey WrappedMasterKey, int? ExpectedKeyEpoch = null);
 
 /// <summary>E2EE カタログ（永続化用）。</summary>
 public sealed class E2eeCatalog
@@ -323,10 +323,10 @@ public sealed record CreateGroupE2eeVolumeRequest(
     [Required] VolumeHeader.UserWrappedKey OwnerWrappedKey,
     [Range(4096, 67108864)] int ChunkSize = 1048576);
 public sealed record AddE2eeWrappedKeysBatchRequest(
-    [Required] [MaxLength(1024)] Dictionary<string, VolumeHeader.UserWrappedKey> WrappedKeys);
+    [Required] [MaxLength(1024)] Dictionary<string, VolumeHeader.UserWrappedKey> WrappedKeys, int? ExpectedKeyEpoch = null);
 public sealed record CreateInvitationRequest([Required] [StringLength(128)] string TargetUsername);
 public sealed record AcceptInvitationRequest(
-    [Required] [StringLength(512, MinimumLength = 1)] string EncryptedPublicKey,
+    [Required] [StringLength(Services.InvitationService.MaxEncryptedPublicKeyLength, MinimumLength = 1)] string EncryptedPublicKey,
     [Required] [StringLength(512, MinimumLength = 1)] string Nonce);
 public sealed record InvitationResponse(string InvitationId, string InviterUsername, DateTimeOffset CreatedAt);
 

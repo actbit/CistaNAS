@@ -638,8 +638,10 @@ public sealed class V7FilePersistenceTests
         Assert.Equal(0, saved.EncryptedLength - E2eeCrypto.SaltSize - saved.ChunkCount * E2eeCrypto.ChunkOverhead);
     }
 
-    [Fact]
-    public async Task DokanCleanupCommitsPendingDeleteForAnOpenFile()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task DokanCleanupCommitsPendingDeleteForAnOpenFile(bool dirty)
     {
         (var provider, _) = TestHelper.BuildTestServices();
         await using var lifetime = (IAsyncDisposable)provider;
@@ -663,8 +665,14 @@ public sealed class V7FilePersistenceTests
         using var dokan = new CistaNAS.Client.CistaNasE2eeDokanFileSystem(fs);
         var info = new E2eeDiffAppendTests.StubFileInfo { DeletePending = true };
 
-        Assert.Equal(DokanNet.DokanResult.Success, dokan.CreateFile("delete.bin", DokanNet.FileAccess.ReadData,
+        var access = dirty ? DokanNet.FileAccess.GenericWrite | DokanNet.FileAccess.Delete : DokanNet.FileAccess.ReadData;
+        Assert.Equal(DokanNet.DokanResult.Success, dokan.CreateFile("delete.bin", access,
             FileShare.ReadWrite | FileShare.Delete, FileMode.Open, FileOptions.None, FileAttributes.Normal, info));
+        if (dirty)
+        {
+            Assert.Equal(DokanNet.DokanResult.Success, dokan.WriteFile("delete.bin", [42], out int written, 0, info));
+            Assert.Equal(1, written);
+        }
         Assert.Equal(DokanNet.DokanResult.Success, dokan.DeleteFile("delete.bin", info));
         dokan.Cleanup("delete.bin", info);
 

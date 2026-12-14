@@ -17,6 +17,14 @@ public sealed partial class VolumeService
             throw new VolumeException("V7 では sntrup761 + FrodoKEM-1344-SHAKE で鍵をラップしてください。");
     }
 
+    // Compare under the same mount gate as the header write. Older V7 requests
+    // without an epoch are only safe before the first GroupKey is installed.
+    private static void CheckGrantEpoch(VolumeHeader header, int? expected)
+    {
+        if ((header.RequiresV7GroupTransport || expected.HasValue) && header.KeyEpoch != (expected ?? 0))
+            throw new E2eeCatalogConflictException("共有鍵が更新されました。鍵を再取得して共有をやり直してください。");
+    }
+
     private const int MinE2eeChunkSize = 4096;
     private const int MaxE2eeChunkSize = 67_108_864;
 
@@ -130,7 +138,8 @@ public sealed partial class VolumeService
     /// crypto format v2 ボリューム（KeyEpoch ≥ 1）では、この wrap は現行 epoch の GroupKey
     /// wrap として登録される（追加メンバーは現行 epoch 以降のデータのみ読める）。
     /// </summary>
-    public Task AddE2eeWrappedKeyAsync(string volumeName, string granterUsername, string targetUsername, VolumeHeader.UserWrappedKey wrappedKey)
+    public Task AddE2eeWrappedKeyAsync(string volumeName, string granterUsername, string targetUsername, VolumeHeader.UserWrappedKey wrappedKey,
+        int? expectedKeyEpoch = null)
     {
         return UnderMountGateAsync(async () =>
         {
@@ -139,6 +148,7 @@ public sealed partial class VolumeService
                 throw new VolumeException($"ボリューム '{volumeName}' は E2EE ボリュームではありません。");
             if (header.OwnerUser != granterUsername)
                 throw new VolumeException("オーナーのみがアクセス権を付与できます。");
+            CheckGrantEpoch(header, expectedKeyEpoch);
             ValidateGroupWrap(header, wrappedKey);
             if (!header.HasUserAccess(targetUsername))
                 header.AddWrappedKey(targetUsername, wrappedKey);
@@ -240,7 +250,7 @@ public sealed partial class VolumeService
     /// （呼び出し元へ「Shared with N users. M skipped」の形で通知するため。silent skip はしない）。
     /// </summary>
     public async Task<IReadOnlyList<string>> AddE2eeWrappedKeysBatchAsync(string volumeName, string requesterUsername,
-        Dictionary<string, VolumeHeader.UserWrappedKey> wrappedKeys)
+        Dictionary<string, VolumeHeader.UserWrappedKey> wrappedKeys, int? expectedKeyEpoch = null)
     {
         var skipped = new List<string>();
         await UnderMountGateAsync(async () =>
@@ -248,6 +258,7 @@ public sealed partial class VolumeService
             var header = await LoadHeaderOrThrowAsync(volumeName);
             if (header.OwnerUser != requesterUsername)
                 throw new VolumeException("オーナーのみが鍵を追加できます。");
+            CheckGrantEpoch(header, expectedKeyEpoch);
             if (wrappedKeys.Count > 1024)
                 throw new VolumeException("一度に追加できる鍵の数が多すぎます。");
 

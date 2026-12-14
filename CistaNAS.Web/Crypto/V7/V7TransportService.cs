@@ -206,7 +206,7 @@ public sealed class V7TransportService
 
         string volumeName = await EnsureOwnerVolumeKeyAsync(groupName, username, ct);
         await _volumes.AddE2eeWrappedKeyAsync(
-            volumeName, username, request.Username, request.WrappedMasterKey);
+            volumeName, username, request.Username, request.WrappedMasterKey, request.ExpectedKeyEpoch);
     }
 
     public async Task<IReadOnlyList<string>> AddWrappedKeysBatchAsync(
@@ -220,7 +220,7 @@ public sealed class V7TransportService
 
         string volumeName = await EnsureOwnerVolumeKeyAsync(groupName, username, ct);
         return await _volumes.AddE2eeWrappedKeysBatchAsync(
-            volumeName, username, request.WrappedKeys);
+            volumeName, username, request.WrappedKeys, request.ExpectedKeyEpoch);
     }
 
     public async Task SetQuotaAsync(

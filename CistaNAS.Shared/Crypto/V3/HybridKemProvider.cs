@@ -52,7 +52,9 @@ public static class HybridKemProvider
 
         var frodoGenerator = new FrodoKeyPairGenerator();
         frodoGenerator.Init(new FrodoKeyGenerationParameters(random, FrodoParameters));
-        AsymmetricCipherKeyPair frodoPair = frodoGenerator.GenerateKeyPair();
+        AsymmetricCipherKeyPair frodoPair;
+        lock (FrodoKemGate.Sync)
+            frodoPair = frodoGenerator.GenerateKeyPair();
 
         return new V3HybridKemKeyPair(
             new V3HybridKemPublicKey(
@@ -73,7 +75,9 @@ public static class HybridKemProvider
         var frodoPublic = new FrodoPublicKeyParameters(FrodoParameters, publicKey.FrodoKem1344Shake);
 
         ISecretWithEncapsulation sntrup = new SNtruPrimeKemGenerator(random).GenerateEncapsulated(sntrupPublic);
-        ISecretWithEncapsulation frodo = new FrodoKEMGenerator(random).GenerateEncapsulated(frodoPublic);
+        ISecretWithEncapsulation frodo;
+        lock (FrodoKemGate.Sync)
+            frodo = new FrodoKEMGenerator(random).GenerateEncapsulated(frodoPublic);
         byte[] secretA = sntrup.GetSecret();
         byte[] secretB = frodo.GetSecret();
         byte[] ctA = sntrup.GetEncapsulation();
@@ -106,7 +110,9 @@ public static class HybridKemProvider
         var frodoPrivate = new FrodoPrivateKeyParameters(FrodoParameters, privateKey.FrodoKem1344Shake);
 
         byte[] secretA = new SNtruPrimeKemExtractor(sntrupPrivate).ExtractSecret(ciphertext.Sntrup761);
-        byte[] secretB = new FrodoKEMExtractor(frodoPrivate).ExtractSecret(ciphertext.FrodoKem1344Shake);
+        byte[] secretB;
+        lock (FrodoKemGate.Sync)
+            secretB = new FrodoKEMExtractor(frodoPrivate).ExtractSecret(ciphertext.FrodoKem1344Shake);
         try
         {
             return CombineSecrets(secretA, secretB, publicKey, ciphertext,

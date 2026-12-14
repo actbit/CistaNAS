@@ -218,7 +218,7 @@ public sealed class E2eeInterop(IJSRuntime js) : IAsyncDisposable
         finally { CryptographicOperations.ZeroMemory(kek); }
     }
 
-    public Task<string> MlKemUnwrap(string nonceBase64, string ciphertextBase64, string tagBase64,
+    public async Task<string> MlKemUnwrap(string nonceBase64, string ciphertextBase64, string tagBase64,
         string kemCiphertextBase64, string privateSeedBase64)
     {
         byte[] nonce = Convert.FromBase64String(nonceBase64);
@@ -229,7 +229,7 @@ public sealed class E2eeInterop(IJSRuntime js) : IAsyncDisposable
         try
         {
             byte[] masterKey = E2eeCrypto.MlKemUnwrap(nonce, ciphertext, tag, kemCiphertext, privateSeed);
-            try { return Task.FromResult(Convert.ToBase64String(masterKey)); }
+            try { return await (await GetModule()).InvokeAsync<string>("importMasterKey", masterKey); }
             finally { CryptographicOperations.ZeroMemory(masterKey); }
         }
         finally { CryptographicOperations.ZeroMemory(privateSeed); }

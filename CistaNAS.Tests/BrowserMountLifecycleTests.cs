@@ -1,3 +1,4 @@
+using CistaNAS.Shared.Crypto;
 using CistaNAS.Wasm.Auth;
 using CistaNAS.Wasm.Services;
 using Microsoft.JSInterop;
@@ -6,6 +7,26 @@ namespace CistaNAS.Tests;
 
 public sealed class BrowserMountLifecycleTests
 {
+    [Fact]
+    public async Task V7SharedMasterKeyIsImportedAndReleasedByHandle()
+    {
+        var js = new FakeJs();
+        await using var crypto = new E2eeInterop(js);
+        var pair = V7IdentityKey.DeriveKeyPair("alice", "pw", new byte[16], KdfSpec.LegacyPbkdf2(1000));
+        var master = E2eeCrypto.GenerateMasterKey();
+        var wrap = E2eeCrypto.MlKemWrap(master, pair.PublicKey);
+        string handle = await crypto.MlKemUnwrap(
+            Convert.ToBase64String(wrap.Nonce), Convert.ToBase64String(wrap.Ciphertext),
+            Convert.ToBase64String(wrap.Tag), Convert.ToBase64String(wrap.KemCiphertext),
+            Convert.ToBase64String(pair.PrivateSeed));
+
+        Assert.Equal("imported-handle", handle);
+        Assert.Equal(master, js.ImportedKey);
+        Assert.All(js.ImportBuffer!, b => Assert.Equal(0, b));
+        await crypto.ClearKey(handle);
+        Assert.Contains(handle, js.Cleared);
+    }
+
     [Theory]
     [InlineData(true)]
     [InlineData(false)]
@@ -97,12 +118,19 @@ public sealed class BrowserMountLifecycleTests
     private sealed class FakeJs : IJSRuntime, IJSObjectReference
     {
         public List<string> Cleared { get; } = [];
+        public byte[]? ImportBuffer, ImportedKey;
         public bool PauseRemoval;
         public TaskCompletionSource Removal { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public ValueTask<T> InvokeAsync<T>(string identifier, object?[]? args) => InvokeAsync<T>(identifier, default, args);
         public async ValueTask<T> InvokeAsync<T>(string identifier, CancellationToken ct, object?[]? args)
         {
             if (identifier == "import") return (T)(object)this;
+            if (identifier == "importMasterKey")
+            {
+                ImportBuffer = (byte[])args![0]!;
+                ImportedKey = ImportBuffer.ToArray();
+                return (T)(object)"imported-handle";
+            }
             if (identifier == "clearKey") Cleared.Add((string)args![0]!);
             if (PauseRemoval && identifier == "sessionStorage.removeItem") await Removal.Task.WaitAsync(ct);
             return default!;
