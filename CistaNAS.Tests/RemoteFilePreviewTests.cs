@@ -1,8 +1,11 @@
 using System.Runtime.InteropServices;
 using System.Net;
 using System.Net.Http.Json;
+using System.Security.Cryptography;
 using CistaNAS.Client.Api;
 using CistaNAS.Client.Services;
+using CistaNAS.FileSystem;
+using CistaNAS.Shared.Crypto;
 using LibVLCSharp.Shared;
 
 namespace CistaNAS.Tests;
@@ -47,6 +50,85 @@ public sealed class RemoteFilePreviewTests
         await Assert.ThrowsAnyAsync<OperationCanceledException>(async () => { await stream.ReadAsync(destination); });
         stream.Dispose();
         Assert.Equal(1, disposeCount);
+    }
+
+    [Theory]
+    [InlineData(1)] // Authenticate the first chunk before deriving the file key.
+    [InlineData(2)] // Validate the chunk being read (including a cached chunk).
+    public async Task ClosingE2eePreviewCancelsPendingChunkHash(int delayedRequest)
+    {
+        const int chunkSize = 4096;
+        const string name = "clip.mp4";
+        using var keys = new E2eeKeyRing(RandomNumberGenerator.GetBytes(E2eeCrypto.MasterKeySize));
+        byte[] salt = E2eeCrypto.GenerateFileSalt();
+        byte[] fileKey = keys.DeriveFileKey(salt);
+        byte[] encrypted;
+        try { encrypted = keys.EncryptChunk([1, 2, 3], fileKey, "file", 0, 0, 0, salt, true); }
+        finally { CryptographicOperations.ZeroMemory(fileKey); }
+        var entry = new E2eeFileEntry
+        {
+            FileId = "file", EncryptedName = keys.EncryptName(name), EncryptedLength = encrypted.Length,
+            ChunkCount = 1, CreatedAt = DateTimeOffset.UnixEpoch, ModifiedAt = DateTimeOffset.UnixEpoch,
+        };
+
+        using var handler = new DelayedHashHandler(entry, encrypted, delayedRequest);
+        using var http = new HttpClient(handler) { BaseAddress = new Uri("https://unit.test"), Timeout = Timeout.InfiniteTimeSpan };
+        var api = new CistaNasApiClient(http);
+        using var preview = new RemoteFilePreviewService(api, "docs", new E2eeFileSystem(api, "docs", chunkSize, keys));
+        using Stream stream = await preview.OpenStreamAsync(name, default);
+        // LibVLC reads on a worker. Disposing the stream models closing the preview on the UI thread.
+        Task<int> read = Task.Run(() => stream.Read(new byte[3], 0, 3));
+        Task? close = null;
+        TimeSpan bound = TimeSpan.FromSeconds(5);
+        try
+        {
+            await handler.Waiting.Task.WaitAsync(bound);
+            close = Task.Run(stream.Dispose);
+            await close.WaitAsync(bound);
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(async () => { await read.WaitAsync(bound); });
+        }
+        finally
+        {
+            // Let the fake response finish if the regression reappears, so the test never hangs.
+            handler.Release.TrySetResult();
+            if (close is not null) await close.WaitAsync(bound);
+            try { await read.WaitAsync(bound); }
+            catch (OperationCanceledException) { }
+        }
+    }
+
+    private sealed class DelayedHashHandler(E2eeFileEntry entry, byte[] chunk, int delayedRequest) : HttpMessageHandler
+    {
+        private int _hashRequests;
+        public TaskCompletionSource Waiting { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public TaskCompletionSource Release { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
+        {
+            string path = request.RequestUri!.AbsolutePath;
+            switch (path)
+            {
+                case "/api/v1/e2ee/docs/entries":
+                    return new HttpResponseMessage(HttpStatusCode.OK)
+                    {
+                        Content = JsonContent.Create(new E2eeListEntriesResponse { Files = [entry] })
+                    };
+                case "/api/v1/e2ee/docs/download-chunk/file/0":
+                    return new HttpResponseMessage(HttpStatusCode.OK) { Content = new ByteArrayContent(chunk) };
+                case "/api/v1/e2ee/docs/chunk-hash/file/0":
+                    if (Interlocked.Increment(ref _hashRequests) == delayedRequest)
+                    {
+                        Waiting.TrySetResult();
+                        await Release.Task.WaitAsync(ct);
+                    }
+                    return new HttpResponseMessage(HttpStatusCode.OK)
+                    {
+                        Content = JsonContent.Create(new { hash = Convert.ToHexString(SHA256.HashData(chunk)), revision = 0 })
+                    };
+                default:
+                    throw new InvalidOperationException($"Unexpected preview request: {path}");
+            }
+        }
     }
 
     [Theory]

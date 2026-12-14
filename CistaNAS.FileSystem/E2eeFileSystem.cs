@@ -361,8 +361,7 @@ public sealed class E2eeFileSystem : IDisposable, IAsyncDisposable
         byte[] fileKey, byte[] fileSalt, CancellationToken ct)
     {
         string fileId = handle.FileId ?? throw new IOException("ファイルIDが未確定です。");
-        var (hash, _) = await _api.GetChunkHashAsync(_volumeName, fileId, index,
-            contentGeneration: handle.ContentGeneration);
+        var (hash, _) = await GetChunkHashAsync(fileId, index, ct, handle.ContentGeneration);
         var cached = _chunkCache.TryGet(fileId, index);
         if (cached is not null && hash is not null && string.Equals(cached.Value.Hash, hash, StringComparison.OrdinalIgnoreCase))
             return cached.Value.Data;
@@ -408,7 +407,7 @@ public sealed class E2eeFileSystem : IDisposable, IAsyncDisposable
     internal async Task<(string? Hash, int Revision)> GetChunkHashAsync(string fileId, int index,
         CancellationToken ct, long? contentGeneration = null)
         => await _api.GetChunkHashAsync(_volumeName, fileId, index,
-            contentGeneration: contentGeneration);
+            contentGeneration: contentGeneration, ct: ct);
 
     internal E2eeKeyRing Keys => _keys;
     internal CistaNasApiClient Api => _api;

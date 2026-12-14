@@ -79,13 +79,11 @@ jobs:
         if: runner.os == 'macOS'
         run: brew install --cask --appdir=/Applications vlc
       - name: Verify streamed H.264 and VP9 playback without Dokan
-        run: >-
-          dotnet test CistaNAS.Viewer.Tests/CistaNAS.Viewer.Tests.csproj
-          -p:CistaNasViewerOnly=true
+        run: dotnet test CistaNAS.Viewer.Tests/CistaNAS.Viewer.Tests.csproj
       - name: Package framework-dependent viewer
         run: |
-          dotnet publish CistaNAS.Client/CistaNAS.Client.csproj -c Release -r ${{ matrix.rid }} \
-            -p:CistaNasViewerOnly=true --self-contained false -o artifacts/viewer
+          dotnet publish CistaNAS.Client.Viewer/CistaNAS.Client.Viewer.csproj -c Release -r ${{ matrix.rid }} \
+            --self-contained false -o artifacts/viewer
           tar -czf "artifacts/cistanas-viewer-${{ matrix.rid }}.tar.gz" -C artifacts/viewer .
       - name: Open the published Linux viewer window
         if: runner.os == 'Linux'
