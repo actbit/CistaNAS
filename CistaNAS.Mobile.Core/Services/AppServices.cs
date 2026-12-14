@@ -78,6 +78,7 @@ public sealed class AppServices : IDisposable
             _sessionCancellation = new CancellationTokenSource();
             E2ee.ClearKeys();
             Session.ClearToken();
+            Settings.Username = null;
         }
         previous.Cancel();
         previous.Dispose();

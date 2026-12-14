@@ -6,9 +6,11 @@
   <ScrollViewer Padding="24,32">
     <StackPanel Spacing="16" MaxWidth="480">
       <TextBlock Text="ログイン" FontSize="22" FontWeight="SemiBold" />
+      <TextBlock Text="{Binding ServerAddress}" Foreground="Gray" TextWrapping="Wrap" />
       <TextBox Text="{Binding Username}" PlaceholderText="ユーザー名" />
       <TextBox Text="{Binding Password}" PlaceholderText="パスワード" PasswordChar="●" />
       <Button Content="ログイン" Command="{Binding LoginCommand}" HorizontalAlignment="Left" Padding="24,10" />
+      <Button Content="接続先を選び直す" Command="{Binding ChooseServerCommand}" />
       <ProgressBar IsIndeterminate="True" IsVisible="{Binding IsBusy}" Height="4" />
       <TextBlock Text="{Binding Error}" IsVisible="{Binding Error, Converter={x:Static ObjectConverters.IsNotNull}}"
                  Foreground="Crimson" TextWrapping="Wrap" />

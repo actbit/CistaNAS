@@ -34,6 +34,8 @@ Volume-level encryption (server-side AES-XTS; personal E2EE AES-256-GCM; new V7 
 - **Setup wizard** — Creates the admin user on first launch
 - **Cloud-ready** — Containerized (Docker) + cloud storage (S3 / Azure Blob / GCS) + Kubernetes manifests
 
+On Android, save several named server addresses on the connection screen. Use **Log out and change server** from the volume list to switch. Only the profile name and server origin are saved (HTTPS is recommended; URL paths are unsupported). Each connection requires a fresh sign-in, and switching clears local session keys. When unlocking a volume, enter any required volume or E2EE key password separately. On upgrade, the previously saved server address is imported as the first profile.
+
 ## Solution Structure
 
 | Project | Role |

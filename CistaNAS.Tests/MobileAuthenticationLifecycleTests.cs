@@ -52,7 +52,7 @@ public sealed class MobileAuthenticationLifecycleTests
         await operation.WaitAsync(TimeSpan.FromSeconds(5));
         await app.Session.Api.HasUsersAsync();
         Assert.Equal(change == "new_login" ? "new-token" : null, sentToken);
-        Assert.Equal("initial", app.Settings.Username);
+        Assert.Equal(change is "logout" or "server" ? null : "initial", app.Settings.Username);
         Assert.Equal(0, ((MemoryAppSettings)app.Settings).SaveCount);
         Assert.Same(current, app.Navigation.Current);
     }
@@ -79,7 +79,7 @@ public sealed class MobileAuthenticationLifecycleTests
     [InlineData("server")]
     [InlineData("navigation")]
     [InlineData("cancel")]
-    public async Task SetupCannotSendItsFollowupPasswordAfterTheOperationEnds(string change)
+    public async Task AbandonedSetupCannotNavigateToLogin(string change)
     {
         var pending = new TaskCompletionSource<HttpResponseMessage>(TaskCreationOptions.RunContinuationsAsynchronously);
         int loginRequests = 0;
@@ -105,15 +105,15 @@ public sealed class MobileAuthenticationLifecycleTests
     }
 
     [Fact]
-    public async Task SetupFollowupLogin_UsesTheCredentialsActuallyCreated()
+    public async Task SetupUsesSubmittedCredentials_ThenRequiresFreshLogin()
     {
         var pending = new TaskCompletionSource<HttpResponseMessage>(TaskCreationOptions.RunContinuationsAsynchronously);
         JsonElement submitted = default;
         using var app = CreateApp(new Handler(async (request, ct) =>
         {
-            if (request.RequestUri!.AbsolutePath.EndsWith("/setup")) return await pending.Task;
-            if (request.RequestUri.AbsolutePath.EndsWith("/login")) submitted = await request.Content!.ReadFromJsonAsync<JsonElement>(ct);
-            return Json(new { accessToken = "alice-token", volumes = Array.Empty<object>() });
+            Assert.EndsWith("/setup", request.RequestUri!.AbsolutePath);
+            submitted = await request.Content!.ReadFromJsonAsync<JsonElement>(ct);
+            return await pending.Task;
         }));
         var setup = new SetupViewModel(app) { Username = "alice", Password = "private-password", PasswordConfirm = "private-password" };
         app.Navigation.NavigateToRoot(setup);
@@ -123,7 +123,9 @@ public sealed class MobileAuthenticationLifecycleTests
         await operation.WaitAsync(TimeSpan.FromSeconds(5));
         Assert.Equal("alice", submitted.GetProperty("username").GetString());
         Assert.Equal("private-password", submitted.GetProperty("password").GetString());
-        Assert.Equal("alice", app.Settings.Username);
+        var login = Assert.IsType<LoginViewModel>(app.Navigation.Current);
+        Assert.Empty(login.Username);
+        Assert.Empty(login.Password);
         Assert.Equal("", setup.Password);
         Assert.Equal("", setup.PasswordConfirm);
     }
@@ -150,7 +152,8 @@ public sealed class MobileAuthenticationLifecycleTests
         }
         else
         {
-            Assert.Equal("http://first", app.Settings.ServerUrl);
+            Assert.Equal("http://first", Assert.Single(connect.Profiles).Url);
+            Assert.Equal("http://first", Assert.Single(new ConnectViewModel(app).Profiles).Url);
             Assert.IsType<LoginViewModel>(app.Navigation.Current);
         }
     }

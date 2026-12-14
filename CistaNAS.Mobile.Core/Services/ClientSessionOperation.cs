@@ -30,7 +30,6 @@ internal sealed class ClientSessionOperation : IDisposable
     {
         if (!_app.Session.TrySetToken(token, _version)) throw new OperationCanceledException();
         _app.Settings.Username = username;
-        _app.Settings.Save();
         // The next screen starts requests under the newly committed token.
         _requestBinding.Dispose();
         navigate();

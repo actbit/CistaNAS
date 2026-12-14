@@ -6,11 +6,12 @@
              x:DataType="vm:VolumesViewModel">
   <Panel>
     <Grid RowDefinitions="Auto,*,Auto" Margin="12">
-      <StackPanel Grid.Row="0" Orientation="Horizontal" Spacing="8" Margin="0,0,0,8">
-        <Button Content="更新" Command="{Binding RefreshCommand}" />
-        <Button Content="作成..." Command="{Binding CreateVolumeCommand}" />
-        <Button Content="ログアウト" Command="{Binding LogoutCommand}" />
-      </StackPanel>
+      <WrapPanel Grid.Row="0" Margin="0,0,0,8">
+        <Button Content="更新" Command="{Binding RefreshCommand}" Margin="0,0,8,8" />
+        <Button Content="作成..." Command="{Binding CreateVolumeCommand}" Margin="0,0,8,8" />
+        <Button Content="ログアウト" Command="{Binding LogoutCommand}" Margin="0,0,8,8" />
+        <Button Content="ログアウトして接続先を変更" Command="{Binding ChooseServerCommand}" />
+      </WrapPanel>
 
       <ListBox Grid.Row="1" ItemsSource="{Binding Volumes}" x:Name="VolumesList">
         <ListBox.ItemTemplate>

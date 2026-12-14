@@ -61,7 +61,7 @@ public sealed partial class VolumesViewModel(AppServices app) : SessionViewModel
     private void CheckLegacySecureStoreKey()
     {
         string? username = app.Settings.Username;
-        LegacyKeyWarning = username is not null
+        LegacyKeyWarning = username is not null && IsLegacyServer()
             && EcdhKeyManager.HasLegacySecureStoreKey(app.KeyStore, username)
                 ? "旧バージョンが保存した ECDH 秘密鍵が端末に残留しています。新方式では秘密鍵を保存しないため削除できます。"
                 : null;
@@ -72,10 +72,14 @@ public sealed partial class VolumesViewModel(AppServices app) : SessionViewModel
     private void CleanupLegacyKey()
     {
         string? username = app.Settings.Username;
-        if (username is null) return;
+        if (username is null || !IsLegacyServer()) return;
         EcdhKeyManager.DeleteLegacySecureStoreKey(app.KeyStore, username);
         CheckLegacySecureStoreKey();
     }
+
+    // Old key names included the username, but no origin. Do not expose or delete them from a new profile.
+    private bool IsLegacyServer() => ServerProfiles.TryNormalize(app.Settings.ServerUrl, out string url)
+        && app.Session.BaseAddress == new Uri(url);
 
     [RelayCommand]
     private Task RefreshAsync(CancellationToken ct) => RunSessionBusyAsync(() => LoadCoreAsync(ct));
@@ -298,6 +302,13 @@ public sealed partial class VolumesViewModel(AppServices app) : SessionViewModel
     {
         app.ClearSession();
         app.Navigation.NavigateToRoot(new LoginViewModel(app));
+    }
+
+    [RelayCommand]
+    private void ChooseServer()
+    {
+        app.ClearSession();
+        app.Navigation.NavigateToRoot(new ConnectViewModel(app));
     }
 
     private static bool IsE2ee(VolumeListItem v) =>

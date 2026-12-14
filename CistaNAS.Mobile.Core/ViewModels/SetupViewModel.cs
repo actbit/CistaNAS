@@ -5,7 +5,7 @@ using CistaNAS.Mobile.Core.Services;
 
 namespace CistaNAS.Mobile.Core.ViewModels;
 
-/// <summary>初回オンボーディング: 管理者ユーザー作成 → ログイン。</summary>
+/// <summary>初回オンボーディング: 管理者ユーザーを作成し、認証情報を再入力するログイン画面へ。</summary>
 public sealed partial class SetupViewModel(AppServices app) : SessionViewModelBase
 {
     [ObservableProperty]
@@ -16,6 +16,8 @@ public sealed partial class SetupViewModel(AppServices app) : SessionViewModelBa
 
     [ObservableProperty]
     private string _passwordConfirm = "";
+
+    public string ServerAddress => app.Session.BaseAddress?.GetLeftPart(UriPartial.Authority) ?? "";
 
     public override string Title => "初期セットアップ";
 
@@ -29,10 +31,11 @@ public sealed partial class SetupViewModel(AppServices app) : SessionViewModelBa
         string username = Username, password = Password;
         using var operation = BeginOperation(app, ct);
         await app.Session.Api.RunInitialSetupAsync(username, password, operation.Cancellation);
-        operation.EnsureCurrent();
-        string token = await app.Session.Api.LoginAsync(username, password, operation.Cancellation);
-        operation.CompleteLogin(token, username, () => app.Navigation.NavigateToRoot(new VolumesViewModel(app)));
+        operation.Commit(() => app.Navigation.NavigateToRoot(new LoginViewModel(app)));
     });
+
+    [RelayCommand]
+    private void ChooseServer() => app.Navigation.NavigateToRoot(new ConnectViewModel(app));
 
     public override void OnNavigatedFrom()
     {
