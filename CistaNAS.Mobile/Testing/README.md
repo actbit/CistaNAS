@@ -24,6 +24,9 @@ launcher while a viewer is active. Test fixtures stay in RAM.
 The smoke test synthesizes PCM audio and a two-page PDF in RAM. ffmpeg writes video through stdout;
 the generator persists only AES-GCM ciphertext under ignored TestResults. These fixtures are served
 as encrypted E2EE chunks to the production StreamingFileService, MediaDataSource and proxy PDF descriptor.
+The ordinary image fixture sends a strong ETag and honors If-Match, matching the real range API.
+The test compares decrypted lengths and whole-file SHA-256 against the generated input, including
+an empty file, chunk boundaries, and end-of-file reads.
 The test checks actual Android preparation, seek, playback completion, reverse page rendering,
 read rejection after close and unchanged application cache files.
 It also starts the production viewer, fails an encrypted audio read after preparation,
