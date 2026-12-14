@@ -18,8 +18,23 @@ public sealed class MediaPreviewLifecycleTests(PlaywrightWebAppFixture fixture)
         await page.WaitForFunctionAsync("() => !!window.cistaMedia");
         bool safe = await page.EvaluateAsync<bool>("""
             async action => {
-                window.MediaSource = { isTypeSupported: () => false };
-                const element = document.createElement('img');
+                window.MediaSource = class extends EventTarget {
+                    static isTypeSupported() { return true; }
+                    constructor() {
+                        super();
+                        this.readyState = 'open';
+                        setTimeout(() => this.dispatchEvent(new Event('sourceopen')), 0);
+                    }
+                    addSourceBuffer() { return { mode: '' }; }
+                    endOfStream() { this.readyState = 'ended'; }
+                };
+                const element = document.createElement('video');
+                element.load = () => {};
+                const create = URL.createObjectURL;
+                URL.createObjectURL = source => {
+                    if (!(source instanceof MediaSource)) throw new Error('unexpected Blob');
+                    return 'blob:replacement-media';
+                };
                 element.id = 'lifecycle-media';
                 document.body.appendChild(element);
                 const originalFetch = window.fetch;
@@ -36,7 +51,7 @@ public sealed class MediaPreviewLifecycleTests(PlaywrightWebAppFixture fixture)
                 };
                 window.cistaE2ee.decryptChunk = async () => { decryptions++; return btoa('old'); };
                 const stream = window.cistaMedia.streamE2eeDirect({
-                    elementId: element.id, mimeType: 'image/png', apiUrl: location.origin,
+                    elementId: element.id, mimeType: 'video/mp4', apiUrl: location.origin,
                     jwtToken: sessionStorage.getItem('cista_jwt'), volumeName: 'v', fileId: 'f',
                     chunkCount: 2, masterKeyHandle: 'key', fileSaltBase64: btoa('salt')
                 }).then(() => null, error => error.name);
@@ -53,24 +68,21 @@ public sealed class MediaPreviewLifecycleTests(PlaywrightWebAppFixture fixture)
                     }
                     if (action === 'logout') sessionStorage.setItem('cista_jwt', 'different-session');
                     if (action === 'replace') {
-                        let first = true;
-                        await window.cistaMedia.streamE2ee(element, 'image/png', async () => {
-                            if (!first) return null;
-                            first = false;
-                            return btoa('new');
-                        });
+                        await window.cistaMedia.streamE2ee(element, 'video/mp4', async () => null);
                         replacementUrl = element.getAttribute('src');
                     }
                     release();
                     await stream;
                     return fetches === 1 && decryptions === 0
-                        && (action === 'replace' ? element.getAttribute('src') === replacementUrl
+                        && (action === 'replace' ? replacementUrl === 'blob:replacement-media'
+                            && element.getAttribute('src') === replacementUrl
                             : !element.hasAttribute('src'));
                 } finally {
                     release();
                     await stream;
                     window.cistaMedia.stop?.(element.id);
                     element.remove();
+                    URL.createObjectURL = create;
                     window.fetch = originalFetch;
                     window.cistaE2ee.decryptChunk = originalDecrypt;
                 }
@@ -79,44 +91,49 @@ public sealed class MediaPreviewLifecycleTests(PlaywrightWebAppFixture fixture)
         Assert.True(safe, $"The {action} action allowed stale media reads or publication.");
     }
 
-    [Fact]
-    public async Task ReplacingAndClosingFallbackPreview_ReleasesEveryBlobUrl()
+    [Theory]
+    [InlineData("image/png", "available")]
+    [InlineData("video/mp4", "unsupported")]
+    [InlineData("video/mp4", "absent")]
+    public async Task UnsupportedE2eePreview_DoesNotReadOrCreateObjectUrl(string mimeType, string support)
     {
         await using var context = await fixture.CreateAuthenticatedContextAsync();
         var page = await context.NewPageAsync();
         await page.GotoAsync(fixture.BaseUrl + "/volumes");
         await page.WaitForFunctionAsync("() => !!window.cistaMedia");
-        bool released = await page.EvaluateAsync<bool>("""
-            async () => {
-                window.MediaSource = { isTypeSupported: () => false };
-                const element = document.createElement('img');
-                element.id = 'blob-media';
+        bool rejected = await page.EvaluateAsync<bool>("""
+            async ({ mimeType, support }) => {
+                window.MediaSource = support === 'absent'
+                    ? undefined : { isTypeSupported: () => support === 'available' };
+                const element = document.createElement('video');
+                element.id = 'no-blob-media';
                 document.body.appendChild(element);
-                const created = [], revoked = [];
-                const create = URL.createObjectURL, revoke = URL.revokeObjectURL;
-                URL.createObjectURL = blob => { const url = create(blob); created.push(url); return url; };
-                URL.revokeObjectURL = url => { revoked.push(url); revoke(url); };
+                const create = URL.createObjectURL, fetchOriginal = window.fetch;
+                let urls = 0, reads = 0;
+                URL.createObjectURL = () => { urls++; throw new Error('unexpected URL'); };
+                window.fetch = async () => { reads++; throw new Error('unexpected fetch'); };
+                const read = async () => { reads++; return null; };
+                const reject = task => task.then(() => false,
+                    error => error.message.includes('クライアントアプリ'));
                 try {
-                    for (let i = 0; i < 3; i++) {
-                        let first = true;
-                        await window.cistaMedia.streamE2ee(element, 'image/png', async () => {
-                            if (!first) return null;
-                            first = false;
-                            return btoa('secret');
-                        });
-                    }
-                    window.cistaMedia.stop?.(element.id);
-                    return created.length === 3 && created.every(url => revoked.includes(url))
-                        && !element.hasAttribute('src');
+                    const media = window.cistaMedia;
+                    const client = await reject(media.streamClient(element.id, mimeType,
+                        { invokeMethodAsync: read }));
+                    const direct = await reject(media.streamE2eeDirect({
+                        elementId: element.id, mimeType, chunkCount: 1
+                    }));
+                    const generic = await reject(media.streamE2ee(element, mimeType, read));
+                    return !media.supportsE2eePreview(mimeType) && client && direct && generic
+                        && urls === 0 && reads === 0 && !element.hasAttribute('src');
                 } finally {
-                    created.forEach(revoke);
+                    window.cistaMedia.stop(element.id);
                     URL.createObjectURL = create;
-                    URL.revokeObjectURL = revoke;
+                    window.fetch = fetchOriginal;
                     element.remove();
                 }
             }
-            """).WaitAsync(TimeSpan.FromSeconds(15));
-        Assert.True(released, "Decrypted Blob URLs remained registered after replacement/close.");
+            """, new { mimeType, support }).WaitAsync(TimeSpan.FromSeconds(15));
+        Assert.True(rejected, "An unsupported preview attempted to read or create a plaintext preview.");
     }
 
     [Fact]
@@ -239,10 +256,8 @@ public sealed class MediaPreviewLifecycleTests(PlaywrightWebAppFixture fixture)
 
 public partial class E2eeBrowserTests
 {
-    [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public async Task EncryptedImagePreview_CloseOrLogoutReleasesDecodedContent(bool logout)
+    [Fact]
+    public async Task EncryptedImagePreview_RecommendsClientWithoutFetchingContent()
     {
         string volume = await CreateE2eeVolumeAsync();
         await using var context = await fixture.CreateAuthenticatedContextAsync();
@@ -258,21 +273,16 @@ public partial class E2eeBrowserTests
             Buffer = Convert.FromBase64String("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII=")
         });
         await page.GetByRole(AriaRole.Button, new() { Name = "プレビュー", Exact = true }).WaitForAsync();
-        await page.EvaluateAsync("""
-            () => {
-                window.revokedMedia = [];
-                const revoke = URL.revokeObjectURL;
-                URL.revokeObjectURL = url => { window.revokedMedia.push(url); revoke(url); };
-            }
-            """);
+        int reads = 0;
+        page.Request += (_, request) =>
+        {
+            if (request.Url.Contains("/download-chunk/", StringComparison.Ordinal))
+                Interlocked.Increment(ref reads);
+        };
         await page.GetByRole(AriaRole.Button, new() { Name = "プレビュー", Exact = true }).ClickAsync();
-        await page.WaitForFunctionAsync("() => { const img = document.querySelector('.media-preview img'); return img?.complete && img.naturalWidth === 1; }");
-        string url = await page.Locator(".media-preview img").GetAttributeAsync("src") ?? "";
-        Assert.StartsWith("blob:", url);
-        // The preview covers the header's pointer target; keyboard activation
-        // exercises logout without first closing and releasing the preview.
-        if (logout) await page.GetByRole(AriaRole.Button, new() { Name = "ログアウト", Exact = true }).PressAsync("Enter");
-        else await page.Locator(".preview-header button").ClickAsync();
-        await page.WaitForFunctionAsync("url => window.revokedMedia.includes(url) && !document.querySelector('.media-preview')", url);
+        await page.GetByText("この形式はWeb版でE2EEプレビューできません。クライアントアプリで開いてください。",
+            new() { Exact = false }).WaitForAsync();
+        Assert.Equal(0, Volatile.Read(ref reads));
+        Assert.Equal(0, await page.Locator(".media-preview").CountAsync());
     }
 }

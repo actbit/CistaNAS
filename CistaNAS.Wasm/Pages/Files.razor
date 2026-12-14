@@ -622,6 +622,12 @@ else
     private async Task SetupE2eePlayer(string fileName, string volume, string elementId, long version)
     {
         var mimeType = MediaHelper.GetMimeType(fileName);
+        var previewToken = _previewCancellation!.Token;
+        bool supported = await JS.InvokeAsync<bool>("cistaMedia.supportsE2eePreview", previewToken, mimeType);
+        EnsureActivePreview(elementId, version);
+        if (!supported)
+            throw new NotSupportedException("この形式はWeb版でE2EEプレビューできません。クライアントアプリで開いてください。");
+
         var e2eeItem = _e2eeFiles.FirstOrDefault(f => f.Entry.FileId == _selectedFileId);
         if (e2eeItem is null)
             throw new InvalidOperationException("ファイル情報が見つかりません。");
@@ -721,7 +727,7 @@ else
             }
 
             using var reader = DotNetObjectReference.Create(new PreviewReader(NextChunk));
-            await JS.InvokeVoidAsync("cistaMedia.streamClient", elementId, mimeType, reader, expected);
+            await JS.InvokeVoidAsync("cistaMedia.streamClient", elementId, mimeType, reader);
             return;
         }
 
