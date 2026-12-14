@@ -21,6 +21,7 @@ Volume-level encryption (server-side AES-XTS; personal E2EE AES-256-GCM; new V7 
 - **Volume encryption** — Transparent sector-level encryption with AES-XTS (IEEE 1619). Unencrypted volumes can also be created
 - **Chunk-based storage** — `volume.dat` is split into chunks and stored on S3/R2 etc., removing the need for local disk on the VPS. Supports both server-side encryption and E2EE
 - **E2EE (End-to-End Encryption)** — Client-side chunk encryption: AES-256-GCM for personal E2EE, ChaCha20-Poly1305 for file contents in new V7 groups. The server stores encrypted file contents
+- **Random master keys** — Each new encrypted volume gets a fresh master key from a cryptographically secure random number generator. The password derives a separate key-encryption key (KEK) to wrap the master key; reusing a password does not reuse a master key. Server-encrypted volumes generate it on the server; personal E2EE and V7 group owner keys are generated on the client. [Key generation details](docs/master-key-generation.md)
 - **Multi-user key management** — Each user wraps the master key with an independent Argon2id+PBKDF2 → KEK. Password changes re-wrap only the target user's entry
 - **Shared volumes** — Owners can grant/revoke access to other users, with group-level access control
 - **Media streaming** — In-app media playback. Regular volumes support HTTP Range; browser E2EE previews are limited to audio and video supported by MediaSource
