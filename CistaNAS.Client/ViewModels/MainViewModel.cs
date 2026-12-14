@@ -433,9 +433,7 @@ public partial class MainViewModel : ObservableObject
         EnsureCurrentSession(api);
         byte[] salt = RandomNumberGenerator.GetBytes(16);
         using var kekBuf = new SecureBuffer(E2eeCrypto.DeriveKek(Username!, CreateVolPassword, salt, spec));
-        byte[] masterKey = new byte[32];
-        RandomNumberGenerator.Fill(masterKey);
-        using var mkBuf = new SecureBuffer(masterKey);
+        using var mkBuf = new SecureBuffer(E2eeCrypto.GenerateMasterKey());
         var (nonce, ct, tag) = E2eeCrypto.WrapMasterKey(mkBuf.Buffer, kekBuf.Buffer);
 
         await api.CreateVolumeAsync(CreateVolName, Username!, nonce, ct, tag, salt, ToKdfInfo(spec));
@@ -448,9 +446,7 @@ public partial class MainViewModel : ObservableObject
         EnsureCurrentSession(api);
         byte[] salt = RandomNumberGenerator.GetBytes(16);
         using var kekBuf = new SecureBuffer(E2eeCrypto.DeriveKek(Username!, CreateVolPassword, salt, spec));
-        byte[] masterKey = new byte[32];
-        RandomNumberGenerator.Fill(masterKey);
-        using var mkBuf = new SecureBuffer(masterKey);
+        using var mkBuf = new SecureBuffer(E2eeCrypto.GenerateMasterKey());
         var (nonce, ct, tag) = E2eeCrypto.WrapMasterKey(mkBuf.Buffer, kekBuf.Buffer);
 
         await api.CreateV7GroupVolumeAsync(CreateVolName, nonce, ct, tag, salt, ToKdfInfo(spec));
