@@ -91,7 +91,7 @@ jobs:
             -f lavfi -i sine=frequency=440:sample_rate=44100 \
             -t 30 -c:v libx264 -pix_fmt yuv420p -g 15 -c:a aac \
             -movflags +faststart "$RUNNER_TEMP/viewer-smoke.mp4"
-          dotnet run --project CistaNAS.Viewer.SmokeTests -c Release -- "$RUNNER_TEMP/viewer-smoke.mp4"
+          dotnet run --project CistaNAS.Viewer.SmokeTests -c Release -- --software-video "$RUNNER_TEMP/viewer-smoke.mp4"
       - name: Package framework-dependent viewer
         run: |
           dotnet publish CistaNAS.Client.Viewer/CistaNAS.Client.Viewer.csproj -c Release -r ${{ matrix.rid }} \

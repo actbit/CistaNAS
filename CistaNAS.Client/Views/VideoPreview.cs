@@ -38,6 +38,7 @@ public sealed class VideoPreview : NativeControlHost
     }
 
     internal Task NativePlaybackStopped => _stopping;
+    internal Action<MediaPlayer>? ConfigureSmokePlayback { get; set; }
 
     protected override IPlatformHandle CreateNativeControlCore(IPlatformHandle parent)
     {
@@ -73,6 +74,7 @@ public sealed class VideoPreview : NativeControlHost
             _player = new MediaPlayer(_vlc);
             if (OperatingSystem.IsMacOS()) _retainedMacView = DesktopVideoRuntime.RetainMacView(surface.Handle);
             DesktopVideoRuntime.AttachSurface(_player, surface);
+            ConfigureSmokePlayback?.Invoke(_player);
             _player.EncounteredError += OnPlaybackError;
             _playingStream = source;
             _mediaInput = new StreamMediaInput(source);

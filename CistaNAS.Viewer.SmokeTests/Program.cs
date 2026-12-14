@@ -1,6 +1,7 @@
 using System.Net;
 using System.Net.Http.Headers;
 using System.Net.Http.Json;
+using System.Runtime.InteropServices;
 using Avalonia;
 using Avalonia.Automation.Peers;
 using Avalonia.Controls;
@@ -19,16 +20,18 @@ public sealed class NativeViewerSmokeApp : Application
 {
     private const string ClipName = "smoke.mp4";
     private static byte[] _clip = [];
+    private static bool _software;
 
     [STAThread]
     public static int Main(string[] args)
     {
-        if (args.Length != 1)
+        _software = args is ["--software-video", _];
+        if (!_software && args.Length != 1)
         {
-            Console.Error.WriteLine("Usage: CistaNAS.Viewer.SmokeTests <synthetic-mp4>");
+            Console.Error.WriteLine("Usage: CistaNAS.Viewer.SmokeTests [--software-video] <synthetic-mp4>");
             return 2;
         }
-        _clip = File.ReadAllBytes(args[0]);
+        _clip = File.ReadAllBytes(args[^1]);
         DesktopVideoRuntime.PrepareWindowing();
         return AppBuilder.Configure<NativeViewerSmokeApp>()
             .UsePlatformDetect().StartWithClassicDesktopLifetime([]);
@@ -45,6 +48,10 @@ public sealed class NativeViewerSmokeApp : Application
         var model = new FilePreviewViewModel(new RemoteFilePreviewService(new CistaNasApiClient(http), "smoke", null));
         var window = new FilePreviewWindow { DataContext = model };
         var surface = window.FindControl<VideoPreview>("VideoSurface")!;
+        // The hosted Mac cannot create VLC's OpenGL context. Only CI overrides the video
+        // output; a manual run without this flag requires the normal, visible NSView output.
+        SoftwareFrames? frames = _software ? new SoftwareFrames() : null;
+        if (frames is not null) surface.ConfigureSmokePlayback = frames.Attach;
         string? error = null;
         surface.PlaybackError += message => error ??= message;
         desktop.MainWindow = window;
@@ -61,12 +68,14 @@ public sealed class NativeViewerSmokeApp : Application
 
                 await WaitAsync(() => surface.ObservePlayback() is
                     { State: VLCState.Playing, HasNativeSurface: true, IsSeekable: true,
-                      DisplayedPictures: > 0, DecodedAudio: > 0 },
-                    "display video on the native surface and decode audio", ct, () => error);
+                      DecodedAudio: > 0 } playback && (frames?.Count ?? playback.DisplayedPictures) > 0,
+                    "receive decoded video frames and audio", ct, () => error);
                 var initial = surface.ObservePlayback()!.Value;
                 if (handler.RangeRequests == 0 || model.Video is not { } stream)
                     throw new InvalidOperationException("The viewer did not stream the clip through HTTP ranges.");
-                Console.WriteLine($"Native surface displayed {initial.DisplayedPictures} frames and decoded {initial.DecodedAudio} audio blocks.");
+                Console.WriteLine(frames is null
+                    ? $"Native output displayed {initial.DisplayedPictures} frames; decoded {initial.DecodedAudio} audio blocks."
+                    : $"Attached native view; software output received {frames.Count} frames; decoded {initial.DecodedAudio} audio blocks (no OpenGL display).");
 
                 Click(window, "再生 / 一時停止");
                 await WaitAsync(() => surface.ObservePlayback()?.State == VLCState.Paused, "pause via the preview button", ct, () => error);
@@ -90,7 +99,18 @@ public sealed class NativeViewerSmokeApp : Application
             }
             finally
             {
-                if (window.IsVisible) window.Close();
+                try
+                {
+                    if (window.IsVisible) window.Close();
+                    await surface.NativePlaybackStopped.WaitAsync(TimeSpan.FromSeconds(5));
+                    frames?.Dispose();
+                }
+                catch (Exception ex)
+                {
+                    // If stop failed or hung, don't free buffers still owned by the decoder.
+                    Console.Error.WriteLine($"Playback shutdown failed: {ex}");
+                    status = 1;
+                }
                 http.Dispose();
                 desktop.Shutdown(status);
             }
@@ -121,6 +141,39 @@ public sealed class NativeViewerSmokeApp : Application
         catch (OperationCanceledException ex)
         {
             throw new TimeoutException($"Timed out while trying to {operation}.", ex);
+        }
+    }
+
+    private sealed class SoftwareFrames : IDisposable
+    {
+        private const int Side = 32, Pitch = Side * 4, FrameBytes = Pitch * Side, Slots = 8;
+        private readonly nint _buffer = Marshal.AllocHGlobal(FrameBytes * Slots + 31);
+        private MediaPlayer.LibVLCVideoLockCb? _lock;
+        private MediaPlayer.LibVLCVideoDisplayCb? _display;
+        private int _next = -1;
+        private int _count;
+
+        public int Count => Volatile.Read(ref _count);
+
+        public void Attach(MediaPlayer player)
+        {
+            nint aligned = (nint)((_buffer.ToInt64() + 31) & ~31L);
+            _lock = (_, planes) =>
+            {
+                nint frame = aligned + (Interlocked.Increment(ref _next) % Slots) * FrameBytes;
+                Marshal.WriteIntPtr(planes, frame);
+                return frame;
+            };
+            _display = (_, _) => Interlocked.Increment(ref _count);
+            player.SetVideoFormat("RV32", Side, Side, Pitch);
+            player.SetVideoCallbacks(_lock, null, _display);
+        }
+
+        public void Dispose()
+        {
+            GC.KeepAlive(_lock);
+            GC.KeepAlive(_display);
+            Marshal.FreeHGlobal(_buffer);
         }
     }
 
