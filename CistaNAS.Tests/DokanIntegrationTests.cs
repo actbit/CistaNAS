@@ -216,6 +216,18 @@ public class DokanIntegrationTests
                 return Ok($"{{\"files\":[{filesJson}]}}");
             }
 
+            if (method == "PUT")
+            {
+                if (!Files.TryGetValue(path, out var current)) return NotFound();
+                if (request.Headers.IfMatch.Count != 1 ||
+                    !request.Headers.IfMatch.Single().Equals(Generation(current)))
+                    return Task.FromResult(new HttpResponseMessage(HttpStatusCode.PreconditionFailed));
+
+                byte[] data = request.Content!.ReadAsByteArrayAsync(ct).GetAwaiter().GetResult();
+                Files[path] = data;
+                return Ok(FileMetaJson(path, data.Length));
+            }
+
             if (method == "POST")
             {
                 PostCount++;
@@ -242,7 +254,7 @@ public class DokanIntegrationTests
                     Array.Copy(data, (int)start, result, 0, len);
                     var response = new HttpResponseMessage(HttpStatusCode.PartialContent)
                     { Content = new ByteArrayContent(result) };
-                    response.Headers.ETag = new System.Net.Http.Headers.EntityTagHeaderValue("\"fixture-v1\"");
+                    response.Headers.ETag = Generation(data);
                     response.Content.Headers.ContentRange = new System.Net.Http.Headers.ContentRangeHeaderValue(start, end, data.Length);
                     return Task.FromResult(response);
                 }
@@ -276,6 +288,9 @@ public class DokanIntegrationTests
 
             return NotFound();
         }
+
+        private static System.Net.Http.Headers.EntityTagHeaderValue Generation(byte[] data)
+            => new($"\"fixture-{Convert.ToHexString(SHA256.HashData(data))}\"");
 
         private static long ParseOffset(string uri)
         {
