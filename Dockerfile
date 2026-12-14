@@ -11,7 +11,7 @@ WORKDIR /app
 COPY --from=build /app/publish .
 
 # 非 root ユーザーで実行（セキュリティ向上）
-RUN apt-get update && apt-get install -y --no-install-recommends curl && \
+RUN apt-get update && apt-get install -y --no-install-recommends adduser curl && \
     rm -rf /var/lib/apt/lists/* && \
     adduser --disabled-password --gecos "" --home /nonexistent appuser && \
     mkdir -p /app/data && \
