@@ -102,7 +102,7 @@ public class DokanUploadWriteStateTests
 
         protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
         {
-            if (request.Method == HttpMethod.Post)
+            if (request.Method == HttpMethod.Post || request.Method == HttpMethod.Put)
             {
                 Content = request.Content!.ReadAsByteArrayAsync(cancellationToken).GetAwaiter().GetResult();
                 PutCount++;
@@ -129,6 +129,7 @@ public class DokanUploadWriteStateTests
                     var response = new HttpResponseMessage(HttpStatusCode.PartialContent)
                     { Content = new ByteArrayContent(Content[start..(end + 1)]) };
                     response.Content.Headers.ContentRange = new System.Net.Http.Headers.ContentRangeHeaderValue(start, end, Content.Length);
+                    response.Headers.ETag = new("\"test-generation\"");
                     return Task.FromResult(response);
                 }
                 return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK) { Content = new ByteArrayContent(Content) });

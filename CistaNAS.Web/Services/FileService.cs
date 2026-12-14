@@ -72,20 +72,31 @@ public sealed class FileService
     }
 
     /// <summary>ファイルをアップロード（新規 or 上書き）。</summary>
-    public async Task<FileMetadata> UploadAsync(string volumeName, string fileName, Stream content, long contentLength, CancellationToken ct = default)
+    public Task<FileMetadata> UploadAsync(string volumeName, string fileName, Stream content, long contentLength, CancellationToken ct = default)
+        => UploadCoreAsync(volumeName, fileName, content, contentLength, null, ct);
+
+    internal Task<FileMetadata> ReplaceIfUnchangedAsync(string volumeName, string fileName, Stream content,
+        long contentLength, string expectedEntityTag, CancellationToken ct = default)
+    {
+        ArgumentException.ThrowIfNullOrEmpty(expectedEntityTag);
+        return UploadCoreAsync(volumeName, fileName, content, contentLength, expectedEntityTag, ct);
+    }
+
+    private async Task<FileMetadata> UploadCoreAsync(string volumeName, string fileName, Stream content, long contentLength,
+        string? expectedEntityTag, CancellationToken ct)
     {
         ArgumentException.ThrowIfNullOrEmpty(fileName);
         if (contentLength < 0) throw new ArgumentOutOfRangeException(nameof(contentLength));
         ValidateSizeBound(contentLength);
 
         if (_volumeService.IsChunkMode(volumeName))
-            return await UploadChunkedAsync(volumeName, fileName, content, contentLength, ct);
+            return await UploadChunkedAsync(volumeName, fileName, content, contentLength, expectedEntityTag, ct);
 
         // ロック順序: fileGate → catLock → streamLock（デッドロック防止）
         var gate = _fileGates.GetOrAdd((volumeName, fileName), _ => new AsyncFileGate());
         using (await gate.EnterWriteAsync(ct))
         {
-            return await UploadInternalAsync(volumeName, fileName, content, contentLength, ct);
+            return await WriteLocalAsync(volumeName, fileName, 0, content, contentLength, patch: false, ct, expectedEntityTag);
         }
     }
 
@@ -107,10 +118,6 @@ public sealed class FileService
             throw new FileServiceException(
                 $"ファイルサイズが上限 ({max:N0} バイト) を超えています。末端位置: {endPosition:N0} バイト。");
     }
-
-    /// <summary>非チャンクモードのアップロード本体。</summary>
-    private Task<FileMetadata> UploadInternalAsync(string volumeName, string fileName, Stream content, long contentLength, CancellationToken ct)
-        => WriteLocalAsync(volumeName, fileName, 0, content, contentLength, patch: false, ct);
 
     /// <summary>ファイルの一部を書き込む（差分保存）。未変更の内容を保持し、必要に応じて拡張。</summary>
     public async Task<FileMetadata> PatchRangeAsync(string volumeName, string fileName, long offset, Stream content, long contentLength, CancellationToken ct = default)
@@ -146,7 +153,7 @@ public sealed class FileService
     /// PATCH の拡張が隣接ファイルを上書きしたり、その内容を隙間として公開することも防ぐ。
     /// </summary>
     private async Task<FileMetadata> WriteLocalAsync(string volumeName, string fileName, long offset,
-        Stream content, long contentLength, bool patch, CancellationToken ct)
+        Stream content, long contentLength, bool patch, CancellationToken ct, string? expectedEntityTag = null)
     {
         var (ioGuard, stream, _) = await _volumeService.GetMountedForIoAsync(volumeName, ct);
         using (ioGuard)
@@ -165,6 +172,7 @@ public sealed class FileService
                 using var distributedCatalogLock = await AcquireCatalogLockAsync(volumeName, ct);
                 var catalog = await LoadCatalogAsync(volumeName, ct);
                 catalog.Files.TryGetValue(fileName, out var existing);
+                await VerifyExpectedGenerationAsync(volumeName, opId, expectedEntityTag, existing, ct);
                 if (patch && contentLength == 0 && existing is not null)
                 {
                     await _journalService.CommitAsync(volumeName, opId, ct);
@@ -519,18 +527,20 @@ public sealed class FileService
     }
 
     /// <summary>チャンクモード: ファイルをチャンク分割して暗号化し S3 に保存。</summary>
-    private async Task<FileMetadata> UploadChunkedAsync(string volumeName, string fileName, Stream content, long contentLength, CancellationToken ct = default)
+    private async Task<FileMetadata> UploadChunkedAsync(string volumeName, string fileName, Stream content, long contentLength,
+        string? expectedEntityTag, CancellationToken ct)
     {
         // ロック順序: fileGate → catLock（デッドロック防止）
         var gate = _fileGates.GetOrAdd((volumeName, fileName), _ => new AsyncFileGate());
         using (await gate.EnterWriteAsync(ct))
         {
-            return await UploadChunkedInternalAsync(volumeName, fileName, content, contentLength, ct);
+            return await UploadChunkedInternalAsync(volumeName, fileName, content, contentLength, expectedEntityTag, ct);
         }
     }
 
     /// <summary>チャンクモードのアップロード本体。</summary>
-    private async Task<FileMetadata> UploadChunkedInternalAsync(string volumeName, string fileName, Stream content, long contentLength, CancellationToken ct)
+    private async Task<FileMetadata> UploadChunkedInternalAsync(string volumeName, string fileName, Stream content, long contentLength,
+        string? expectedEntityTag, CancellationToken ct)
     {
         var (header, masterKey) = _volumeService.GetMountedKeys(volumeName);
         int chunkSize = header.EffectiveServerChunkSize;
@@ -552,6 +562,7 @@ public sealed class FileService
             using var distributedCatalogLock = await AcquireCatalogLockAsync(volumeName, ct);
             var catalog = await LoadCatalogAsync(volumeName, ct);
             catalog.Files.TryGetValue(fileName, out var existing);
+            await VerifyExpectedGenerationAsync(volumeName, opId, expectedEntityTag, existing, ct);
             if (existing?.NeedsRepair == true)
                 throw new FileServiceException($"ファイル '{fileName}' は要修復状態です。自動上書きを拒否しました。");
             // 新規アップロードは別オブジェクトへ書き込み、カタログ切り替えを
@@ -699,6 +710,18 @@ public sealed class FileService
             readLock.Dispose();
             throw;
         }
+    }
+
+    // The callers already hold the write and catalog locks. Reject before
+    // reading the replacement body or changing storage.
+    private async Task VerifyExpectedGenerationAsync(string volumeName, string opId, string? expectedEntityTag,
+        FileMetadata? existing, CancellationToken ct)
+    {
+        if (expectedEntityTag is null || (existing is not null
+            && string.Equals(DownloadEntityTag(existing), expectedEntityTag, StringComparison.Ordinal)))
+            return;
+        await _journalService.CommitAsync(volumeName, opId, ct);
+        throw new FileVersionConflictException();
     }
 
     private static string DownloadEntityTag(FileMetadata meta)

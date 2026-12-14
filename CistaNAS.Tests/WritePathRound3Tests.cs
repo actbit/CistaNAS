@@ -328,13 +328,13 @@ public class WritePathRound3Tests
             // /api/v1/files/{vol}/{name}
             string name = segments[^1];
 
-            if ((request.Method == HttpMethod.Post || request.Method == HttpMethod.Patch) && FailNextWrites > 0)
+            if ((request.Method == HttpMethod.Post || request.Method == HttpMethod.Put || request.Method == HttpMethod.Patch) && FailNextWrites > 0)
             {
                 FailNextWrites--;
                 return Task.FromResult(new HttpResponseMessage(HttpStatusCode.InternalServerError));
             }
 
-            if (request.Method == HttpMethod.Post)
+            if (request.Method == HttpMethod.Post || request.Method == HttpMethod.Put)
             {
                 if (BlockNames.Contains(name))
                 {
@@ -382,6 +382,7 @@ public class WritePathRound3Tests
                     var response = new HttpResponseMessage(HttpStatusCode.PartialContent)
                     { Content = new ByteArrayContent(content[from..(to + 1)]) };
                     response.Content.Headers.ContentRange = new System.Net.Http.Headers.ContentRangeHeaderValue(from, to, content.Length);
+                    response.Headers.ETag = new("\"test-generation\"");
                     return Task.FromResult(response);
                 }
                 return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK) { Content = new ByteArrayContent(content) });

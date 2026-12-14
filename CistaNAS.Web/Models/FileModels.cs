@@ -68,6 +68,8 @@ public sealed record ChunkGcReport(
 /// <summary>ファイル操作の業務エラー。</summary>
 public sealed class FileServiceException(string message) : Exception(message);
 
+internal sealed class FileVersionConflictException() : IOException("The file changed before the replacement was committed.");
+
 /// <summary>読み取り開始後に対象ファイルの確定世代が変わった場合の競合。</summary>
 public sealed class E2eeReadIntegrityException(string message) : IOException(message);
 

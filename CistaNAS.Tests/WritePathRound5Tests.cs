@@ -77,7 +77,7 @@ public class WritePathRound5Tests
             // /api/v1/files/{vol}/{name}
             string name = segments[^1];
 
-            if (request.Method == HttpMethod.Post)
+            if (request.Method == HttpMethod.Post || request.Method == HttpMethod.Put)
             {
                 Files[name] = request.Content!.ReadAsByteArrayAsync(ct).GetAwaiter().GetResult();
                 return Meta(name);
@@ -112,6 +112,7 @@ public class WritePathRound5Tests
                         Content = new ByteArrayContent(content[(int)from..((int)from + len)]),
                     };
                     response.Content.Headers.ContentRange = new System.Net.Http.Headers.ContentRangeHeaderValue(from, from + len - 1, content.Length);
+                    response.Headers.ETag = new("\"test-generation\"");
                     return Task.FromResult(response);
                 }
                 return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK) { Content = new ByteArrayContent(content) });
