@@ -3,6 +3,7 @@ using System.Net.Http.Headers;
 using CistaNAS.Web.Api;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Hosting;
+using Microsoft.AspNetCore.Http;
 using CistaNAS.Shared;
 using CistaNAS.Web.Configuration;
 using CistaNAS.Web.Journal;
@@ -23,14 +24,17 @@ public sealed class FileServiceIntegrityTests(ITestOutputHelper output)
         const string name = "wire.bin";
         await fixture.UploadAsync(name, new byte[] { 7, 7, 7, 7, 7 });
         var builder = WebApplication.CreateBuilder();
+        builder.Configuration["AllowedHosts"] = "127.0.0.1";
         builder.WebHost.UseUrls("http://127.0.0.1:0");
         builder.Services.AddSingleton(fixture.Files);
         await using var app = builder.Build();
         // Only the production handler is exposed here, on an ephemeral local
         // test listener and disposable data. Production keeps volume authorization.
-        app.MapPatch("/api/v1/files/{volumeName}/{*filePath}", ApiEndpoints.ApplyFilePatchAsync);
+        app.MapPatch("/api/v1/files/{volumeName}/{*filePath}",
+            (string volumeName, string filePath, long? offset, HttpContext ctx, FileService fs) =>
+                ApiEndpoints.ApplyFilePatchAsync(volumeName, filePath, offset, ctx, fs));
         await app.StartAsync();
-        using var http = new HttpClient { BaseAddress = new Uri(app.Urls.Single()) };
+        using var http = new HttpClient(new SocketsHttpHandler { UseProxy = false }) { BaseAddress = new Uri(app.Urls.Single()) };
         var client = new CistaNAS.Client.Api.CistaNasApiClient(http);
 
         byte[] incomplete = FilePatchBatch.EncodeHeader([new(0, 1), new(3, 1)]).Concat(new byte[] { 1 }).ToArray();
@@ -38,6 +42,7 @@ public sealed class FileServiceIntegrityTests(ITestOutputHelper output)
         malformed.Headers.ContentType = new MediaTypeHeaderValue(FilePatchBatch.MediaType);
         using var response = await http.PatchAsync($"/api/v1/files/{fixture.Volume}/{name}", malformed);
         Assert.Equal(HttpStatusCode.BadRequest, response.StatusCode);
+        Assert.Contains("patch batch", await response.Content.ReadAsStringAsync(), StringComparison.OrdinalIgnoreCase);
         Assert.Equal(new byte[] { 7, 7, 7, 7, 7 }, await fixture.ReadAsync(name));
 
         await CistaNAS.Client.Api.CistaNasApiClientFiles.PatchFileBatchAsync(client, fixture.Volume, name,
