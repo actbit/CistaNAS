@@ -74,8 +74,22 @@ public sealed class LocalStorageProvider : IStorageProvider
             await gate.WaitAsync(ct);
             try
             {
-                ct.ThrowIfCancellationRequested();
-                File.Move(tmpPath, fullPath, overwrite: true);
+                // Windows の一時的なファイルハンドル競合で置換に失敗することがある。
+                // 旧版を消さず、同じ一時ファイルのアトミックな置換だけを再試行する。
+                const int maxRetries = 5;
+                for (int attempt = 0; ; attempt++)
+                {
+                    ct.ThrowIfCancellationRequested();
+                    try
+                    {
+                        File.Move(tmpPath, fullPath, overwrite: true);
+                        break;
+                    }
+                    catch (Exception ex) when (attempt < maxRetries && IsRetryableWindowsMoveFailure(ex))
+                    {
+                        await Task.Delay(25 << attempt, ct);
+                    }
+                }
             }
             finally { gate.Release(); }
         }
@@ -84,6 +98,16 @@ public sealed class LocalStorageProvider : IStorageProvider
             // 失敗した書き込みの平文メタデータを残さない。
             if (File.Exists(tmpPath)) File.Delete(tmpPath);
         }
+    }
+
+    private static bool IsRetryableWindowsMoveFailure(Exception error)
+    {
+        // Exact Win32 HRESULTs: ACCESS_DENIED, SHARING_VIOLATION, LOCK_VIOLATION.
+        // Windows can return ACCESS_DENIED for a replacement even on writable paths.
+        return OperatingSystem.IsWindows() && error is (IOException or UnauthorizedAccessException)
+            && (error.HResult == unchecked((int)0x80070005)
+                || error.HResult == unchecked((int)0x80070020)
+                || error.HResult == unchecked((int)0x80070021));
     }
 
     public Task DeleteAsync(string blobPath, CancellationToken ct = default)
