@@ -232,6 +232,10 @@ else
                                 <label class="form-label">パスワード</label>
                                 <input type="password" class="form-control" @bind="_mountPassword" />
                             </div>
+                            <div class="mb-3">
+                                <label class="form-label" for="mount-share-key-password">共有鍵のパスワード（別に設定した場合）</label>
+                                <input id="mount-share-key-password" type="password" class="form-control" @bind="_mountShareKeyPassword" />
+                            </div>
                         }
                         else if (_mountNeedsPassword)
                         {
@@ -455,6 +459,7 @@ else
     private bool _mountIsE2ee;
     private bool _isMounting;
     private string _mountPassword = "";
+    private string _mountShareKeyPassword = "";
     private string? _mountError;
 
     // 共有ダイアログ
@@ -685,6 +690,7 @@ else
         _mountNeedsPassword = encrypted;
         _mountIsE2ee = encryptionMode == "e2ee" || encryptionMode == "group-e2ee";
         _mountPassword = "";
+        _mountShareKeyPassword = "";
         _mountError = null;
         _isMounting = false;
     }
@@ -698,6 +704,7 @@ else
         _mountTarget = null;
         _mountError = null;
         _mountPassword = "";
+        _mountShareKeyPassword = "";
         _isMounting = false;
     }
 
@@ -714,6 +721,8 @@ else
         var cancellation = _mountCancellation?.Token ?? CancellationToken.None;
         bool e2ee = _mountIsE2ee, needsPassword = _mountNeedsPassword;
         string target = _mountTarget!, username = Auth.CurrentUsername, password = _mountPassword;
+
+        string shareKeyPassword = string.IsNullOrEmpty(_mountShareKeyPassword) ? password : _mountShareKeyPassword;
 
         void EnsureCurrentMount()
         {
@@ -733,7 +742,7 @@ else
 
                 // 共有 v2: 自分宛ての全 epoch GroupKey をアンラップして保持
                 // （v2 形式ファイル/ファイル名の読取には GroupKey、v1 形式残置ファイルの読取には masterKey を使う）
-                var (groupKeys, volumeId) = await KeyResolver.LoadGroupKeysAsync(target, username, password, cancellation);
+                var (groupKeys, volumeId) = await KeyResolver.LoadGroupKeysAsync(target, username, shareKeyPassword, cancellation);
                 EnsureCurrentMount();
 
                 // wrapped key を取得してアンラップ
@@ -1170,6 +1179,7 @@ else
         _volumeStats.Clear();
         CloseMountDialog();
         _mountPassword = "";
+        _mountShareKeyPassword = "";
         _isMounting = false;
         _isLoading = false;
     }

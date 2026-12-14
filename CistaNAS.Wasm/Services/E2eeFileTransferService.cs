@@ -323,7 +323,13 @@ public sealed class E2eeFileTransferService(E2eeApiClient api, E2eeInterop e2ee)
                 throw new IOException("同名のファイルまたはフォルダが既に存在します。");
         }
         foreach (var file in catalog.Files)
-            if (file.ParentDirectoryId is null) await Check(file.EncryptedName, file.KeyEpoch);
+        {
+            if (file.ParentDirectoryId is not null) continue;
+            // Members cannot read pre-migration v1 names without a master key.
+            // Check all readable names and retain the catalog revision guard.
+            if (file.KeyEpoch == 0 && masterKeyHandle is null && keys is not null) continue;
+            await Check(file.EncryptedName, file.KeyEpoch);
+        }
         foreach (var directory in catalog.Directories)
             if (directory.ParentDirectoryId is null) await Check(directory.EncryptedName, 0);
         return catalog.Revision;

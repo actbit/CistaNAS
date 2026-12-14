@@ -105,6 +105,29 @@ jobs:
           path: artifacts/test-results/*.trx
           retention-days: 14
 
+  app-image:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Build and start the app image
+        run: |
+          docker build --tag cistanas:ci .
+          trap 'docker logs cistanas-ci || true; docker rm -f cistanas-ci || true' EXIT
+          docker run --detach --name cistanas-ci \
+            --env CistaNas__DataRoot=/app/data \
+            --env CistaNas__Network__SchemeMode=http \
+            --env CistaNas__Jwt__SigningKey="$(openssl rand -hex 32)" cistanas:ci
+          for attempt in {1..30}; do
+            if docker exec cistanas-ci curl --fail --silent http://localhost:8080/health; then
+              exit 0
+            fi
+            sleep 2
+          done
+          exit 1
+
   android-build:
     runs-on: ubuntu-latest
     timeout-minutes: 40

@@ -48,8 +48,12 @@ else if (_isE2ee && !_e2eeUnlocked)
                 他のユーザーから E2EE 共有されたボリュームでは、ご自身の E2EE Key Password（共有鍵セットアップ時に設定したパスワード）を入力してください。
             </div>
             <div class="mb-3">
-                <label class="form-label">パスワード</label>
-                <input type="password" class="form-control" @bind="_e2eePassword" />
+                <label class="form-label" for="file-volume-password">パスワード</label>
+                <input id="file-volume-password" type="password" class="form-control" @bind="_e2eePassword" />
+            </div>
+            <div class="mb-3">
+                <label class="form-label" for="file-share-key-password">共有鍵のパスワード（別に設定した場合）</label>
+                <input id="file-share-key-password" type="password" class="form-control" @bind="_e2eeShareKeyPassword" />
             </div>
             @if (_e2eeError is not null)
             {
@@ -225,6 +229,7 @@ else
     private bool _e2eeUnlocked;
     private bool _e2eeUnlocking;
     private string _e2eePassword = "";
+    private string _e2eeShareKeyPassword = "";
     private string? _e2eeError;
     private string? _masterKeyHandle;
     private int _e2eeChunkSize = 1048576;
@@ -317,13 +322,15 @@ else
         _e2eeError = null;
         long version = Auth.AuthenticationVersion;
         string username = Auth.CurrentUsername, password = _e2eePassword, volume = VolumeName;
+        string shareKeyPassword = string.IsNullOrEmpty(_e2eeShareKeyPassword) ? password : _e2eeShareKeyPassword;
+
         string? pendingHandle = null;
 
         try
         {
             // 共有 v2: 自分宛ての全 epoch GroupKey をアンラップ（v2 未移行ボリュームでは空 / volumeId null）
             EnsureActiveSession(version);
-            var (groupKeys, volumeId) = await KeyResolver.LoadGroupKeysAsync(volume, username, password, _operations.Token);
+            var (groupKeys, volumeId) = await KeyResolver.LoadGroupKeysAsync(volume, username, shareKeyPassword, _operations.Token);
             EnsureActiveSession(version);
 
             // wrapped key を取得。v1 では masterKey、v2 owner（password wrap）では残置 v1 ファイル用の
@@ -363,6 +370,7 @@ else
             _groupKeysByEpoch = new Dictionary<int, string>(groupKeys);
             _e2eeUnlocked = true;
             _e2eePassword = "";
+            _e2eeShareKeyPassword = "";
 
             await RefreshE2eeList();
         }
@@ -815,6 +823,7 @@ else
         _groupKeysByEpoch.Clear();
         _masterKeyHandle = _volumeId = null;
         _e2eePassword = "";
+        _e2eeShareKeyPassword = "";
         _e2eeUnlocked = _e2eeUnlocking = false;
         _ = ClosePreview();
     }

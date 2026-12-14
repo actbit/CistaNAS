@@ -77,8 +77,8 @@ public partial class E2eeBrowserTests
     }
     private static async Task UnlockPageAsync(IPage page)
     {
-        await page.Locator("input[type=password]").FillAsync(PlaywrightWebAppFixture.Password);
-        await page.Locator("input[type=password]").PressAsync("Tab");
+        await page.Locator("#file-volume-password").FillAsync(PlaywrightWebAppFixture.Password);
+        await page.Locator("#file-volume-password").PressAsync("Tab");
         await page.GetByRole(AriaRole.Button, new() { Name = "ロック解除", Exact = true }).ClickAsync();
         await page.WaitForFunctionAsync("() => document.body.textContent.includes('クライアント側暗号化有効')");
     }
