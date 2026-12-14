@@ -70,6 +70,41 @@ public class DokanIntegrationTests
     }
 
     [Theory]
+    [InlineData(FileMode.CreateNew, true)]
+    [InlineData(FileMode.OpenOrCreate, false)]
+    public async Task NonE2ee_EmptyNewFilePersistsWithoutAnyDataWrite(FileMode mode, bool flush)
+    {
+        using var storage = new InMemoryStorageHandler();
+        using var http = new HttpClient(storage) { BaseAddress = new Uri("http://test/") };
+        using var fs = new CistaNasFileSystem(new CistaNasApiClient(http), "vol");
+        string mountPoint = $"{FindFreeDrive()}:\\";
+        var (dokan, instance, loop) = Mount(fs, mountPoint);
+        try
+        {
+            await WaitForMountAsync(mountPoint);
+            string path = Path.Combine(mountPoint, "empty.bin");
+            using (var file = new FileStream(path, mode, FileAccess.Write))
+            {
+                if (flush)
+                {
+                    file.Flush(flushToDisk: true);
+                    Assert.Empty(storage.Files["empty.bin"]);
+                }
+            }
+            Assert.Empty(storage.Files["empty.bin"]);
+            Assert.Empty(File.ReadAllBytes(path));
+            Assert.Equal(1, storage.PostCount);
+        }
+        finally
+        {
+            dokan.RemoveMountPoint(mountPoint);
+            await loop;
+            instance.Dispose();
+            dokan.Dispose();
+        }
+    }
+
+    [Theory]
     [InlineData(false)]
     [InlineData(true)]
     public async Task NewFileFlush_PersistsWhileTheHandleIsStillOpenAndCanRetryFailure(bool fail)
