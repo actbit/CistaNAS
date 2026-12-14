@@ -9,6 +9,7 @@
 
   <ItemGroup>
     <InternalsVisibleTo Include="CistaNAS.Client" />
+    <InternalsVisibleTo Include="CistaNAS.Fuse.Tests" />
     <ProjectReference Include="..\CistaNAS.Api.Client\CistaNAS.Api.Client.csproj" />
     <ProjectReference Include="..\CistaNAS.Shared\CistaNAS.Shared.csproj" />
   </ItemGroup>

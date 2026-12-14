@@ -81,7 +81,7 @@ public sealed class E2eeFileSystem : IDisposable, IAsyncDisposable
         bool writable = access == E2eeFileAccess.ReadWrite;
 
         if (existing?.IsDirectory == true)
-            throw new IOException("フォルダはファイルとして開けません。");
+            throw new E2eePathIsDirectoryException();
         if (existing is not null && disposition == E2eeOpenDisposition.CreateNew)
             throw new IOException("ファイルが既に存在します。");
         if (existing is null && disposition is E2eeOpenDisposition.Open or E2eeOpenDisposition.Truncate)
@@ -436,7 +436,7 @@ public sealed class E2eeFileSystem : IDisposable, IAsyncDisposable
         return plain;
     }
 
-    private static string NormalizePath(string path, E2eeFileSystemOptions options)
+    internal static string NormalizePath(string path, E2eeFileSystemOptions options)
     {
         ArgumentNullException.ThrowIfNull(path);
         path = path.Replace('\\', '/').Trim('/');

@@ -55,6 +55,8 @@ public sealed class E2eeIntegrityException(string message, Exception? inner = nu
 public sealed class E2eeConflictException(string message, Exception? inner = null)
     : IOException(message, inner);
 
+internal sealed class E2eePathIsDirectoryException() : IOException("フォルダはファイルとして開けません。");
+
 internal sealed record FileSystemCatalog(
     IReadOnlyDictionary<string, E2eeFileSystemEntry> Entries,
     IReadOnlyDictionary<string, E2eeFileEntry> FilesById,
