@@ -401,6 +401,7 @@ internal sealed class LinuxE2eeFuseOperations : IFuseOperations, IFuseRenameWith
         => exception switch
         {
             FileNotFoundException or DirectoryNotFoundException => PosixResult.ENOENT,
+        E2eePathIsDirectoryException => PosixResult.EISDIR,
             UnauthorizedAccessException => PosixResult.EACCES,
             ArgumentException or ArgumentOutOfRangeException => PosixResult.EINVAL,
             E2eeIntegrityException => PosixResult.EIO,

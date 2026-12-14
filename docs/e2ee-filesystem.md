@@ -72,9 +72,10 @@ expires), the mount reports a permission error and the terminal tells you
 to unmount and sign in again. It does not save credentials for automatic login.
 
 The command decrypts reads locally and does not create a plaintext transfer
-file. While a path is open, its attributes retain that version. If another
-client replaces the file, reopening the new version returns a busy error
-until the last old handle closes. The server may still expire old data, so
+file. While a path is open, both its directory listing and attributes show
+that version. If another client deletes it or replaces it with a file or
+directory, reopening that path returns a busy error until the last old handle
+closes. The listing then reflects the server catalog. The server may still expire old data, so
 an already-open handle is not a guarantee of indefinite access.
 The shared E2EE layer keeps a bounded RAM cache. By default Linux can
 also use its page cache so applications that read with shared `mmap` work.

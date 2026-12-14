@@ -60,7 +60,7 @@ public sealed class E2eeFuseAdapter : IAsyncDisposable
     public async Task<E2eeFuseStat> GetAttrAsync(string path, CancellationToken ct = default)
     {
         ThrowIfDisposed();
-        string? key = _options.PinOpenFileVersions ? E2eeFileSystem.NormalizePath(path, _fileSystem.Options) : null;
+        string? key = GetPinnedKey(path);
         if (FindPinnedStat(key) is { } pinned) return pinned;
 
         E2eeFileSystemEntry? entry = await _fileSystem.GetEntryAsync(path, ct);
@@ -79,10 +79,25 @@ public sealed class E2eeFuseAdapter : IAsyncDisposable
         string path, CancellationToken ct = default)
     {
         ThrowIfDisposed();
-        return (await _fileSystem.ListDirectoryAsync(path, ct))
-            .Select(entry => new E2eeFuseDirectoryEntry(entry.Name, entry.IsDirectory, entry.Length,
-                entry.CreatedAt, entry.ModifiedAt))
-            .ToArray();
+        IReadOnlyList<E2eeFileSystemEntry> entries = await _fileSystem.ListDirectoryAsync(path, ct);
+        if (GetPinnedKey(path) is { } directory)
+        {
+            var byPath = entries.ToDictionary(e => e.Path, _snapshots.Comparer);
+            lock (_snapshotLock)
+            {
+                foreach (var (pinnedPath, version) in _snapshots)
+                {
+                    string parent = pinnedPath[..Math.Max(0, pinnedPath.LastIndexOf('/'))];
+                    if (_snapshots.Comparer.Equals(directory, parent))
+                        byPath[pinnedPath] = version.Entry;
+                }
+            }
+            entries = byPath.Values.OrderBy(e => e.IsDirectory ? 0 : 1)
+                .ThenBy(e => e.Name, StringComparer.OrdinalIgnoreCase).ToArray();
+        }
+
+        return entries.Select(entry => new E2eeFuseDirectoryEntry(entry.Name, entry.IsDirectory, entry.Length,
+            entry.CreatedAt, entry.ModifiedAt)).ToArray();
     }
 
     public async Task<ulong> OpenAsync(string path, bool write, bool create, bool truncate,
@@ -93,8 +108,17 @@ public sealed class E2eeFuseAdapter : IAsyncDisposable
         E2eeOpenDisposition disposition = create
             ? (truncate ? E2eeOpenDisposition.CreateAlways : E2eeOpenDisposition.OpenOrCreate)
             : (truncate ? E2eeOpenDisposition.Truncate : E2eeOpenDisposition.Open);
-        E2eeFileHandle handle = await _fileSystem.OpenFileAsync(path,
-            write ? E2eeFileAccess.ReadWrite : E2eeFileAccess.Read, disposition, ct);
+        E2eeFileHandle handle;
+        try
+        {
+            handle = await _fileSystem.OpenFileAsync(path,
+                write ? E2eeFileAccess.ReadWrite : E2eeFileAccess.Read, disposition, ct);
+        }
+        catch (Exception ex) when (ex is FileNotFoundException or DirectoryNotFoundException or E2eePathIsDirectoryException
+            && FindPinnedStat(GetPinnedKey(path)) is not null)
+        {
+            throw OpenVersionConflict(ex);
+        }
         string? pinnedPath = null;
         if (_options.PinOpenFileVersions)
         {
@@ -102,7 +126,7 @@ public sealed class E2eeFuseAdapter : IAsyncDisposable
             if (!TryPin(snapshot, handle.ContentGeneration))
             {
                 await handle.DisposeAsync();
-                throw new E2eeConflictException("This file changed on the server. Close existing handles before reopening.");
+                throw OpenVersionConflict();
             }
             pinnedPath = snapshot.Path;
         }
@@ -196,6 +220,12 @@ public sealed class E2eeFuseAdapter : IAsyncDisposable
         if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
         foreach (ulong handle in _handles.Keys.ToArray()) await ReleaseAsync(handle);
     }
+
+    private string? GetPinnedKey(string path)
+        => _options.PinOpenFileVersions ? E2eeFileSystem.NormalizePath(path, _fileSystem.Options) : null;
+
+    private static E2eeConflictException OpenVersionConflict(Exception? inner = null)
+        => new("This file changed on the server. Close existing handles before reopening.", inner);
 
     private E2eeFuseStat? FindPinnedStat(string? path)
     {

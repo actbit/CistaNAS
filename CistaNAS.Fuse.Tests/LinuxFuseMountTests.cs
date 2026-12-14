@@ -88,31 +88,75 @@ public sealed class LinuxFuseMountTests
         Assert.Equal(Fixture.ReplacementPayload.Length, (await adapter.GetAttrAsync(Fixture.Name)).Length);
     }
 
-    [KernelFuseFact]
-    [Trait("Category", "RequiresKernelFuse")]
-    public async Task NativeMountListsAndReadsEncryptedFileAndRejectsWrites()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task DeleteOrDirectoryReplacementUsesTheSameViewForEveryOperation(bool directoryReplacement)
     {
-        Assert.True(OperatingSystem.IsLinux() && File.Exists("/dev/fuse"),
-            "This native test requires a Linux runner with /dev/fuse.");
+        if (!OperatingSystem.IsLinux()) return;
         using var fixture = new Fixture();
-        var temp = Directory.CreateTempSubdirectory("cistanas-fuse-");
-        var mountPoint = temp.CreateSubdirectory("mnt");
-        await using var adapter = fixture.CreateAdapter(mountPoint.FullName);
-        Task mountLoop = Task.Factory.StartNew(() => LinuxE2eeFuseMountHost.RunReadOnlyForeground(adapter),
-            CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default);
+        await using var adapter = fixture.CreateAdapter("/");
+        ulong handle = await adapter.OpenAsync(Fixture.Name, write: false, create: false, truncate: false);
         try
         {
-            using var wait = new CancellationTokenSource(TimeSpan.FromSeconds(15));
-            while (await RunCommandAsync("mountpoint", "-q", mountPoint.FullName) != 0)
-            {
-                if (mountLoop.IsCompleted)
-                {
-                    await mountLoop;
-                    throw new InvalidOperationException("FUSE exited before the mount became available.");
-                }
-                await Task.Delay(50, wait.Token);
-            }
+            fixture.RemoveCatalogFile(directoryReplacement);
+            var entry = Assert.Single(await adapter.ReadDirAsync("/"));
+            Assert.Equal(Fixture.Name, entry.Name);
+            Assert.False(entry.IsDirectory);
+            Assert.Equal(Fixture.Payload.Length, entry.Length);
+            Assert.False((await adapter.GetAttrAsync(Fixture.Name)).IsDirectory);
+            await Assert.ThrowsAsync<E2eeConflictException>(() =>
+                adapter.OpenAsync(Fixture.Name, write: false, create: false, truncate: false));
+        }
+        finally { await adapter.ReleaseAsync(handle); }
 
+        var listed = await adapter.ReadDirAsync("/");
+        if (directoryReplacement)
+        {
+            Assert.True(Assert.Single(listed).IsDirectory);
+            Assert.True((await adapter.GetAttrAsync(Fixture.Name)).IsDirectory);
+        }
+        else
+        {
+            Assert.Empty(listed);
+            await Assert.ThrowsAsync<FileNotFoundException>(() => adapter.GetAttrAsync(Fixture.Name));
+        }
+    }
+
+    [KernelFuseFact]
+    [Trait("Category", "RequiresKernelFuse")]
+    public async Task NativeMountShowsPinnedFilesUntilCloseEvenAfterDeleteOrDirectoryReplacement()
+    {
+        foreach (bool directoryReplacement in new[] { false, true })
+        {
+            await RunMountedAsync(async (fixture, mountPoint) =>
+            {
+                string file = Path.Combine(mountPoint.FullName, Fixture.Name);
+                using (var opened = File.OpenRead(file))
+                {
+                    fixture.RemoveCatalogFile(directoryReplacement);
+                    Assert.Equal([Fixture.Name], Directory.GetFiles(mountPoint.FullName).Select(Path.GetFileName));
+                    Assert.Empty(Directory.GetDirectories(mountPoint.FullName));
+                    Assert.Equal(Fixture.Payload.Length, new FileInfo(file).Length);
+                    Assert.Equal(Fixture.Payload.Length, opened.Length);
+                    Assert.Throws<IOException>(() => { using var conflicting = File.OpenRead(file); });
+                }
+
+                // Release is asynchronous and name/type changes require a new kernel lookup.
+                using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+                while (File.Exists(file) || (directoryReplacement && !Directory.Exists(file)))
+                    await Task.Delay(20, deadline.Token);
+                Assert.Empty(Directory.GetFiles(mountPoint.FullName));
+                Assert.Equal(directoryReplacement ? 1 : 0, Directory.GetDirectories(mountPoint.FullName).Length);
+            });
+        }
+    }
+
+    [KernelFuseFact]
+    [Trait("Category", "RequiresKernelFuse")]
+    public Task NativeMountListsAndReadsEncryptedFileAndRejectsWrites()
+        => RunMountedAsync(async (fixture, mountPoint) =>
+        {
             Assert.Equal([Fixture.Name], Directory.GetFiles(mountPoint.FullName).Select(Path.GetFileName));
             string file = Path.Combine(mountPoint.FullName, Fixture.Name);
             // Hold a chunk response open: listing the directory must finish before it is released.
@@ -171,6 +215,32 @@ public sealed class LinuxFuseMountTests
             Assert.Throws<UnauthorizedAccessException>(() => Directory.GetFiles(mountPoint.FullName));
             Assert.Equal([MountAuthorizationHandler.SessionRejected], fixture.Diagnostics);
 
+        });
+
+    private static async Task RunMountedAsync(Func<Fixture, DirectoryInfo, Task> test)
+    {
+        Assert.True(OperatingSystem.IsLinux() && File.Exists("/dev/fuse"),
+            "This native test requires a Linux runner with /dev/fuse.");
+        using var fixture = new Fixture();
+        var temp = Directory.CreateTempSubdirectory("cistanas-fuse-");
+        var mountPoint = temp.CreateSubdirectory("mnt");
+        await using var adapter = fixture.CreateAdapter(mountPoint.FullName);
+        Task mountLoop = Task.Factory.StartNew(() => LinuxE2eeFuseMountHost.RunReadOnlyForeground(adapter),
+            CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default);
+        try
+        {
+            using var wait = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+            while (await RunCommandAsync("mountpoint", "-q", mountPoint.FullName) != 0)
+            {
+                if (mountLoop.IsCompleted)
+                {
+                    await mountLoop;
+                    throw new InvalidOperationException("FUSE exited before the mount became available.");
+                }
+                await Task.Delay(50, wait.Token);
+            }
+
+            await test(fixture, mountPoint);
             Assert.Equal(0, await RunCommandAsync("fusermount3", "-u", mountPoint.FullName));
             await mountLoop.WaitAsync(TimeSpan.FromSeconds(10));
             Assert.Empty(mountPoint.EnumerateFileSystemInfos());
@@ -235,6 +305,7 @@ public sealed class LinuxFuseMountTests
         public TaskCompletionSource ReleaseChunk => _handler.ReleaseChunk;
         public void RejectSession() => _handler.RejectSession = true;
         public void ReplaceCatalogFile() => _handler.ReplaceCatalogFile();
+        public void RemoveCatalogFile(bool directoryReplacement) => _handler.RemoveCatalogFile(directoryReplacement);
 
         public E2eeFuseAdapter CreateAdapter(string path)
             => new(_fileSystem, new E2eeFuseMountOptions
@@ -259,6 +330,7 @@ public sealed class LinuxFuseMountTests
         private readonly byte[] _chunk;
         private readonly byte[] _replacementChunk;
         private volatile E2eeFileEntry _currentEntry;
+        private volatile int _removeFile;
 
         public SampleHandler(E2eeFileEntry entry, byte[] chunk, byte[] replacementChunk)
             => (_originalEntry, _currentEntry, _chunk, _replacementChunk) = (entry, entry, chunk, replacementChunk);
@@ -268,6 +340,19 @@ public sealed class LinuxFuseMountTests
             FileId = "replacement", EncryptedName = _originalEntry.EncryptedName,
             EncryptedLength = _replacementChunk.Length, ChunkCount = _originalEntry.ChunkCount,
             CreatedAt = _originalEntry.CreatedAt, ModifiedAt = _originalEntry.ModifiedAt.AddSeconds(1),
+        };
+
+        public void RemoveCatalogFile(bool directoryReplacement) => _removeFile = directoryReplacement ? 2 : 1;
+
+        private E2eeListEntriesResponse CurrentCatalog() => _removeFile switch
+        {
+            1 => new(),
+            2 => new()
+            {
+                Directories = [new E2eeDirectoryEntry { DirectoryId = "dir", EncryptedName = _originalEntry.EncryptedName,
+                    CreatedAt = _originalEntry.CreatedAt, ModifiedAt = _originalEntry.ModifiedAt }],
+            },
+            _ => new() { Files = [_currentEntry] },
         };
 
         protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
@@ -287,7 +372,7 @@ public sealed class LinuxFuseMountTests
 
             HttpContent content = path switch
             {
-                "/api/v1/e2ee/docs/entries" => JsonContent.Create(new E2eeListEntriesResponse { Files = [_currentEntry] }),
+                "/api/v1/e2ee/docs/entries" => JsonContent.Create(CurrentCatalog()),
                 "/api/v1/e2ee/docs/download-chunk/file/0" => new ByteArrayContent(_chunk),
                 "/api/v1/e2ee/docs/chunk-hash/file/0" => JsonContent.Create(new { hash = Convert.ToHexString(SHA256.HashData(_chunk)), revision = 0 }),
                 "/api/v1/e2ee/docs/download-chunk/replacement/0" => new ByteArrayContent(_replacementChunk),
