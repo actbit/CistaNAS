@@ -115,8 +115,11 @@ jobs:
           global-json-file: global.json
       - name: Install FUSE3
         run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y fuse3 libfuse3-dev
+          # These packages are from Ubuntu; do not depend on preinstalled third-party APT feeds.
+          apt_options=(-o Dir::Etc::sourcelist=/etc/apt/sources.list.d/ubuntu.sources
+                       -o Dir::Etc::sourceparts=- -o Acquire::Retries=3)
+          sudo apt-get "${apt_options[@]}" update -qq
+          sudo apt-get "${apt_options[@]}" install -y fuse3 libfuse3-dev
           if [ ! -c /dev/fuse ]; then sudo modprobe fuse; fi
           test -c /dev/fuse
       - name: Test real non-root mount, encrypted reads and unmount
