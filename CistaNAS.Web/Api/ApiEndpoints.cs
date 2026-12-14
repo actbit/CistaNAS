@@ -374,11 +374,13 @@ public static class ApiEndpoints
                 string fileName = PathSanitizer.SanitizeFileName(filePath);
                 var dl = await fs.DownloadAsync(volumeName, fileName, ct);
                 return Results.Stream(dl.Stream, "application/octet-stream", dl.FileName,
+                    entityTag: Microsoft.Net.Http.Headers.EntityTagHeaderValue.Parse(dl.EntityTag!),
                     enableRangeProcessing: true);
             }
             catch (FileServiceException ex) { return Results.NotFound(new { error = ex.Message }); }
             catch (VolumeException ex) { return Results.BadRequest(new { error = ex.Message }); }
         })
+        .RequireRateLimiting("file-read")
         .WithName("DownloadFile");
 
         files.MapDelete("/{*filePath}", async (string volumeName, string filePath, FileService fs, HttpContext ctx) =>
@@ -435,6 +437,11 @@ public static class ApiEndpoints
                 string fileName = PathSanitizer.SanitizeFileName(filePath);
                 if (!string.Equals(file, fileName, StringComparison.Ordinal)) return Results.Forbid();
                 var dl = await fs.DownloadAsync(volumeName, fileName, ctx.RequestAborted);
+                if (dl.EntityTag is null || !sts.TryPinContent(token, dl.EntityTag))
+                {
+                    await dl.Stream.DisposeAsync();
+                    return Results.StatusCode(StatusCodes.Status412PreconditionFailed);
+                }
                 ctx.Response.Headers.CacheControl = "no-store";
                 ctx.Response.Headers["Referrer-Policy"] = "no-referrer";
                 return Results.Stream(dl.Stream, "application/octet-stream", dl.FileName,
@@ -444,6 +451,7 @@ public static class ApiEndpoints
             catch (VolumeException) { return Results.BadRequest(); }
         })
         .AllowAnonymous()
+        .RequireRateLimiting("file-read")
         .WithName("StreamFile");
 
         // ---- グループ ----

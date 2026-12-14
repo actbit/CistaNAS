@@ -217,19 +217,16 @@ public sealed class AutoBackupService : BackgroundService
                 if (ShouldSkipBlob(normalized, localDatabaseRelativePath))
                     continue;
 
-                byte[]? data = await _storage.ReadAsync(normalized, ct);
-                if (data is null)
-                {
-                    throw new IOException($"バックアップ中に保存オブジェクトが見つかりません: {normalized}");
-                }
-
                 string storedPath = Path.Combine("objects", normalized.Replace('/', Path.DirectorySeparatorChar));
                 string absolute = ResolveUnderRoot(staging, storedPath);
-                await WriteFileAsync(absolute, data, ct);
-                entries.Add(new BackupFileEntry("storage", normalized, storedPath.Replace('\\', '/'),
-                    data.LongLength, Convert.ToHexString(SHA256.HashData(data))));
+                var (length, hash) = await WriteSnapshotFileAsync(absolute, async (destination, token) =>
+                {
+                    if (!await _storage.CopyToAsync(normalized, destination, token))
+                        throw new IOException($"バックアップ中に保存オブジェクトが見つかりません: {normalized}");
+                }, ct);
+                entries.Add(new BackupFileEntry("storage", normalized, storedPath.Replace('\\', '/'), length, hash));
                 objectCount++;
-                totalBytes = checked(totalBytes + data.LongLength);
+                totalBytes = checked(totalBytes + length);
             }
 
             IReadOnlyList<BackupFileEntry> volumeDataEntries =
@@ -310,10 +307,8 @@ public sealed class AutoBackupService : BackgroundService
         try
         {
             await Task.Run(() => CreateSqliteSnapshot(source, temporary, ct), ct);
-            byte[] data = await File.ReadAllBytesAsync(temporary, ct);
-            await WriteFileAsync(destination, data, ct);
-            return new BackupFileEntry("database", sourceLabel, storedPath,
-                data.LongLength, Convert.ToHexString(SHA256.HashData(data)));
+            var (length, hash) = await CopySnapshotFileAsync(temporary, destination, ct);
+            return new BackupFileEntry("database", sourceLabel, storedPath, length, hash);
         }
         finally
         {
@@ -339,23 +334,21 @@ public sealed class AutoBackupService : BackgroundService
                 .Replace(Path.AltDirectorySeparatorChar, '/');
             string storedPath = Path.Combine("volume-data", relative.Replace('/', Path.DirectorySeparatorChar));
             string destination = ResolveUnderRoot(staging, storedPath);
-            byte[] data = await ReadFileBytesAsync(source, ct);
-            await WriteFileAsync(destination, data, ct);
+            var (length, hash) = await CopySnapshotFileAsync(source, destination, ct);
             entries.Add(new BackupFileEntry("volume-data", relative,
-                storedPath.Replace('\\', '/'), data.LongLength,
-                Convert.ToHexString(SHA256.HashData(data))));
+                storedPath.Replace('\\', '/'), length, hash));
         }
         return entries;
     }
 
-    private static async Task<byte[]> ReadFileBytesAsync(string path, CancellationToken ct)
-    {
-        await using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read,
-            81920, FileOptions.Asynchronous | FileOptions.SequentialScan);
-        using var output = new MemoryStream();
-        await stream.CopyToAsync(output, ct);
-        return output.ToArray();
-    }
+    private static Task<(long Length, string Hash)> CopySnapshotFileAsync(
+        string sourcePath, string destinationPath, CancellationToken ct)
+        => WriteSnapshotFileAsync(destinationPath, async (destination, token) =>
+        {
+            await using var source = new FileStream(sourcePath, FileMode.Open, FileAccess.Read, FileShare.Read,
+                81920, FileOptions.Asynchronous | FileOptions.SequentialScan);
+            await source.CopyToAsync(destination, token);
+        }, ct);
 
     private static void CreateSqliteSnapshot(string sourcePath, string destinationPath, CancellationToken ct)
     {
@@ -395,14 +388,21 @@ public sealed class AutoBackupService : BackgroundService
         }
     }
 
-    private static async Task WriteFileAsync(string path, byte[] data, CancellationToken ct)
+    private static async Task<(long Length, string Hash)> WriteSnapshotFileAsync(
+        string path, Func<Stream, CancellationToken, Task> copy, CancellationToken ct)
     {
         Directory.CreateDirectory(Path.GetDirectoryName(path)!);
-        await using var stream = new FileStream(path, FileMode.CreateNew, FileAccess.Write,
+        await using var destination = new FileStream(path, FileMode.CreateNew, FileAccess.Write,
             FileShare.None, 81920, FileOptions.Asynchronous | FileOptions.WriteThrough);
-        await stream.WriteAsync(data, ct);
-        await stream.FlushAsync(ct);
-        stream.Flush(flushToDisk: true);
+        using var hash = SHA256.Create();
+        await using (var hashingStream = new CryptoStream(destination, hash, CryptoStreamMode.Write, leaveOpen: true))
+        {
+            await copy(hashingStream, ct);
+            await hashingStream.FlushFinalBlockAsync(ct);
+        }
+        await destination.FlushAsync(ct);
+        destination.Flush(flushToDisk: true);
+        return (destination.Length, Convert.ToHexString(hash.Hash!));
     }
 
     private static async Task WriteManifestAsync(string path, BackupManifest manifest, CancellationToken ct)

@@ -8,6 +8,9 @@ public sealed partial class MountService
 {
     public static bool SupportsDriveMount => true;
 
+    // DokanInit/DokanShutdown are process-wide. Do not shut down the library
+    // when closing one volume while another remains mounted.
+    private static readonly Lazy<DokanNet.Dokan> Library = new(() => new DokanNet.Dokan(logger: null!));
     private readonly ConcurrentDictionary<string, MountedVolume> _mounted = new(StringComparer.Ordinal);
 
     /// <summary>
@@ -62,63 +65,90 @@ public sealed partial class MountService
     private async Task MountDokanAsync<T>(string volumeName, string driveLetter, T fs)
         where T : class, IDokanOperations, IDisposable
     {
-        var cts = new CancellationTokenSource();
-        var task = Task.Run(() =>
+        // Do not report a mounted volume (or a timeout) until native creation
+        // actually finishes. Logout waits for this operation before teardown.
+        MountedVolume mount = await Task.Run(() =>
         {
-            bool registered = false;
             try
             {
-                var dokan = new DokanNet.Dokan(logger: null!);
-                var builder = new DokanInstanceBuilder(dokan)
-                    .ConfigureOptions(options =>
-                    {
-                        options.MountPoint = driveLetter;
-                        options.Options = DokanOptions.FixedDrive | DokanOptions.MountManager;
-                        options.TimeOut = TimeSpan.FromMilliseconds(10000);
-                        options.Version = DokanInstanceBuilder.DOKAN_VERSION;
-                    });
-
-                using var instance = builder.Build(fs);
-                _mounted[volumeName] = new MountedVolume(driveLetter, instance, cts, fs);
-                registered = true;
-                instance.WaitForFileSystemClosed(uint.MaxValue);
+                var instance = new DokanInstanceBuilder(Library.Value).ConfigureOptions(options =>
+                {
+                    options.MountPoint = driveLetter;
+                    options.Options = DokanOptions.FixedDrive | DokanOptions.MountManager;
+                    options.TimeOut = TimeSpan.FromMilliseconds(10000);
+                    options.Version = DokanInstanceBuilder.DOKAN_VERSION;
+                }).Build(fs);
+                return new MountedVolume(driveLetter, instance, fs);
             }
-            finally
+            catch
             {
-                bool removed = _mounted.TryRemove(volumeName, out _);
-                if (removed || !registered)
-                    fs.Dispose();
+                fs.Dispose();
+                throw;
             }
-        }, cts.Token);
+        });
 
-        await Task.Delay(1000);
-
-        if (!_mounted.ContainsKey(volumeName))
-            throw new InvalidOperationException("マウントに失敗しました。");
+        if (!_mounted.TryAdd(volumeName, mount))
+        {
+            await Task.Run(mount.Dispose);
+            throw new InvalidOperationException($"ボリューム '{volumeName}' は既にマウントされています。");
+        }
+        _ = WatchUnmountAsync(volumeName, mount);
     }
 
-    public async Task UnmountAsync(string volumeName)
+    private async Task WatchUnmountAsync(string name, MountedVolume mount)
     {
-        if (!_mounted.TryRemove(volumeName, out var mv))
-            throw new InvalidOperationException($"ボリューム '{volumeName}' はマウントされていません。");
-
-        new DokanNet.Dokan(logger: null!).RemoveMountPoint(mv.DriveLetter);
-        mv.Cts.Cancel();
-        mv.Fs.Dispose(); // マスターキー（VirtualUnlock 含む）・ファイルキー・平文チャンクをゼロクリア
-
-        await Task.CompletedTask;
+        try
+        {
+            if (await mount.Instance.WaitForFileSystemClosedAsync(uint.MaxValue).ConfigureAwait(false))
+                await CloseMountAsync(name, mount).ConfigureAwait(false);
+        }
+        catch (Exception ex)
+        {
+            System.Diagnostics.Trace.TraceError($"Dokan のマウント監視に失敗しました: {ex}");
+        }
     }
+
+    private async Task CloseMountAsync(string name, MountedVolume mount)
+    {
+        try { await Task.Run(mount.Dispose).ConfigureAwait(false); }
+        finally
+        {
+            // A late native callback must not remove a newer instance of the same volume.
+            _mounted.TryRemove(new KeyValuePair<string, MountedVolume>(name, mount));
+        }
+    }
+
+    public Task UnmountAsync(string volumeName)
+        => _mounted.TryGetValue(volumeName, out var mount) ? CloseMountAsync(volumeName, mount)
+            : Task.FromException(new InvalidOperationException($"ボリューム '{volumeName}' はマウントされていません。"));
+
+    public Task UnmountAllAsync()
+        => Task.WhenAll(_mounted.ToArray().Select(item => CloseMountAsync(item.Key, item.Value)));
 
     public bool IsMounted(string volumeName) => _mounted.ContainsKey(volumeName);
 
     public string? GetMountPoint(string volumeName)
         => _mounted.TryGetValue(volumeName, out var mv) ? mv.DriveLetter : null;
 
-    private sealed class MountedVolume(string driveLetter, DokanInstance instance, CancellationTokenSource cts, IDisposable fs)
+    private sealed class MountedVolume(string driveLetter, DokanInstance instance, IDisposable fs)
+        : IDisposable
     {
+        private readonly object _closeGate = new();
+        private bool _closed;
         public string DriveLetter { get; } = driveLetter;
         public DokanInstance Instance { get; } = instance;
-        public CancellationTokenSource Cts { get; } = cts;
-        public IDisposable Fs { get; } = fs;
+
+        public void Dispose()
+        {
+            lock (_closeGate)
+            {
+                if (_closed) return;
+                _closed = true;
+                // DokanCloseHandle detaches this exact instance and waits for native
+                // callbacks before the managed filesystem and its keys are released.
+                try { Instance.Dispose(); }
+                finally { fs.Dispose(); }
+            }
+        }
     }
 }

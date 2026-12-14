@@ -84,10 +84,8 @@ builder.Services.AddAuthentication(JwtBearerDefaults.AuthenticationScheme)
         // パスワード変更・ロール変更・ユーザー削除で stamp が更新 / ユーザーが不在になるため、
         // 既発行 JWT が即座に拒否される（それ以前に発行された secst 無しのトークンも拒否）。
         //
-        // 検証結果は Auth:JwtSecurityStampCacheSeconds（既定 300 秒）だけキャッシュする。
-        // 毎リクエスト FindByNameAsync（DB 往復）を行うと Dokan / rclone の高頻度アクセスで
-        // DB 負荷が比例増加し、一時的な DB 障害で全認証リクエストが一斉に失敗するため。
-        // SecurityStamp 更新時は AccountService がキャッシュを明示的に削除する。
+        // 既定では毎回 DB を検証する。単一プロセスのローカル SQLite のみキャッシュを
+        // 明示的に有効化できる。共有 DB では、別プロセスの失効通知を受けられないため無効。
         options.Events = new JwtBearerEvents
         {
             OnTokenValidated = async ctx =>
@@ -112,7 +110,7 @@ builder.Services.AddAuthentication(JwtBearerDefaults.AuthenticationScheme)
                 var userManager = ctx.HttpContext.RequestServices
                     .GetRequiredService<UserManager<ApplicationUser>>();
                 var stampCache = ctx.HttpContext.RequestServices.GetRequiredService<JwtSecurityStampCache>();
-                int cacheSeconds = cista.Auth.JwtSecurityStampCacheSeconds;
+                int cacheSeconds = JwtSecurityStampCache.GetEffectiveLifetimeSeconds(cista);
 
                 if (cacheSeconds > 0
                     && stampCache.Matches(username, stamp))
@@ -210,6 +208,19 @@ builder.Services.AddRateLimiter(options =>
                 QueueProcessingOrder = QueueProcessingOrder.OldestFirst,
                 QueueLimit = 0,
             }));
+    // Short ranged reads and authenticated chunk transfers must not exhaust
+    // the small rate budget reserved for ordinary API calls.
+    options.AddPolicy("file-read", ctx => RateLimitPartition.GetTokenBucketLimiter(
+        ctx.Connection.RemoteIpAddress?.ToString() ?? "unknown",
+        _ => new TokenBucketRateLimiterOptions
+        {
+            TokenLimit = 256,
+            TokensPerPeriod = 64,
+            ReplenishmentPeriod = TimeSpan.FromMilliseconds(250),
+            AutoReplenishment = true,
+            QueueLimit = 128,
+            QueueProcessingOrder = QueueProcessingOrder.OldestFirst,
+        }));
     options.AddPolicy("v7-transfer", ctx => RateLimitPartition.GetTokenBucketLimiter(
         ctx.Connection.RemoteIpAddress?.ToString() ?? "unknown",
         _ => new TokenBucketRateLimiterOptions

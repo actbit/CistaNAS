@@ -13,6 +13,7 @@ public sealed partial class MountService
         string username, string password) => Unsupported();
     public Task MountPlainAsync(string volumeName, string driveLetter, CistaNasApiClient api) => Unsupported();
     public Task UnmountAsync(string volumeName) => Unsupported();
+    public Task UnmountAllAsync() => Task.CompletedTask;
     public bool IsMounted(string volumeName) => false;
     public string? GetMountPoint(string volumeName) => null;
 

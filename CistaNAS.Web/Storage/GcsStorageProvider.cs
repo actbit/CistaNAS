@@ -52,6 +52,20 @@ public sealed class GcsStorageProvider : IStorageProvider, IAsyncDisposable
         }
     }
 
+    public async Task<bool> CopyToAsync(string blobPath, Stream destination, CancellationToken ct = default)
+    {
+        try
+        {
+            await _client.DownloadObjectAsync(_bucket, FullPath(blobPath), destination,
+                cancellationToken: ct);
+            return true;
+        }
+        catch (Exception ex) when (IsGcsNotFound(ex))
+        {
+            return false;
+        }
+    }
+
     public async Task WriteAsync(string blobPath, Stream content, CancellationToken ct = default)
     {
         await _client.UploadObjectAsync(_bucket, FullPath(blobPath), null, content,

@@ -1,3 +1,5 @@
+using System.Security.Cryptography;
+using System.Text.Json;
 using CistaNAS.Web.Configuration;
 using CistaNAS.Web.Services;
 using CistaNAS.Web.Storage;
@@ -124,6 +126,90 @@ public sealed class AutoBackupServiceTests
         {
             DeleteDirectory(root);
         }
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task RunOnce_StreamsStorageAndDoesNotPublishCancelledSnapshots(bool cancelMidCopy)
+    {
+        string root = CreateTempDirectory();
+        try
+        {
+            string backupRoot = Path.Combine(root, "backups");
+            using var cancel = new CancellationTokenSource();
+            var storage = new StreamingBackupStorage(cancelMidCopy ? cancel : null);
+            var options = new CistaNasOptions
+            {
+                DataRoot = Path.Combine(root, "data"),
+                Database = new DatabaseOptions { Provider = "postgresql" },
+                Backup = new BackupOptions
+                {
+                    Enabled = true, DestinationPath = backupRoot, IncludeDatabase = false,
+                    VerifyAfterWrite = true,
+                },
+            };
+            using var provider = new ServiceCollection().BuildServiceProvider();
+            var service = new AutoBackupService(
+                storage, Options.Create(options), provider, NullLogger<AutoBackupService>.Instance);
+
+            if (cancelMidCopy)
+            {
+                await Assert.ThrowsAnyAsync<OperationCanceledException>(() => service.RunOnceAsync(cancel.Token));
+                Assert.Empty(Directory.EnumerateDirectories(backupRoot));
+                Assert.Null(service.GetStatus().LastSuccessfulBackupAt);
+                return;
+            }
+
+            var status = await service.RunOnceAsync(cancel.Token);
+            Assert.Equal(StreamingBackupStorage.TotalBytes, status.LastBytes);
+            string snapshot = Assert.Single(Directory.GetDirectories(backupRoot));
+            string path = Path.Combine(snapshot, "objects", "catalog.bin");
+            await using var file = File.OpenRead(path);
+            using var manifest = JsonDocument.Parse(await File.ReadAllTextAsync(Path.Combine(snapshot, "manifest.json")));
+            var entry = Assert.Single(manifest.RootElement.GetProperty("Files").EnumerateArray());
+            Assert.Equal(file.Length, entry.GetProperty("Length").GetInt64());
+            Assert.Equal(Convert.ToHexString(await SHA256.HashDataAsync(file)), entry.GetProperty("Sha256").GetString());
+        }
+        finally { DeleteDirectory(root); }
+    }
+
+    private sealed class StreamingBackupStorage(CancellationTokenSource? cancel) : IStorageProvider
+    {
+        private const int BufferSize = 64 * 1024;
+        public const long TotalBytes = BufferSize * 16L + 17;
+        public string RecoveryIdentity => "streaming-backup-fixture";
+
+        public Task<byte[]?> ReadAsync(string blobPath, CancellationToken ct = default)
+            => throw new InvalidOperationException("Backup must not buffer an object via ReadAsync.");
+
+        public async Task<bool> CopyToAsync(string blobPath, Stream destination, CancellationToken ct = default)
+        {
+            Assert.Equal("catalog.bin", blobPath);
+            var bytes = new byte[BufferSize];
+            Array.Fill(bytes, (byte)37);
+            for (long remaining = TotalBytes; remaining > 0; remaining -= BufferSize)
+            {
+                await destination.WriteAsync(bytes.AsMemory(0, (int)Math.Min(remaining, BufferSize)), ct);
+                cancel?.Cancel();
+                ct.ThrowIfCancellationRequested();
+            }
+            return true;
+        }
+
+        public Task<IReadOnlyList<string>> ListAsync(string? prefix = null, CancellationToken ct = default)
+            => Task.FromResult<IReadOnlyList<string>>(["catalog.bin"]);
+        public Task<IDisposable> AcquireLockAsync(string lockPath, CancellationToken ct = default)
+            => Task.FromResult<IDisposable>(new MemoryStream());
+        public void RemoveLock(string lockPath) { }
+        public Task WriteAsync(string blobPath, Stream content, CancellationToken ct = default)
+            => throw new NotSupportedException();
+        public Task WriteAtomicAsync(string blobPath, Stream content, CancellationToken ct = default)
+            => throw new NotSupportedException();
+        public Task DeleteAsync(string blobPath, CancellationToken ct = default)
+            => throw new NotSupportedException();
+        public Task<bool> ExistsAsync(string blobPath, CancellationToken ct = default)
+            => throw new NotSupportedException();
     }
 
     private static string CreateTempDirectory()

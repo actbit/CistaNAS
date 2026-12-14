@@ -241,12 +241,12 @@ public sealed class AuthOptions
     public int WebDavFailedAuthLimitPerMinute { get; set; } = 10;
 
     /// <summary>
-    /// JWT の SecurityStamp 検証結果のキャッシュ秒数。検証はリクエスト毎の DB 往復を伴うため、
-    /// (username, stamp) をキーにこの TTL 内の再検証を省略する。stamp はパスワード / ロール変更・
-    /// ユーザー削除で更新されるため、失効遅延はこの TTL が上限。0 でキャッシュ無効（毎回検証）。
+    /// JWT の SecurityStamp 検証結果のキャッシュ秒数。既定の 0 では毎回 DB を検証する。
+    /// キャッシュは単一プロセスでローカル SQLite を使う場合のオプトイン。PostgreSQL や
+    /// クラウド DB では設定値にかかわらずキャッシュを利用しない。
     /// </summary>
     [Range(0, 86400)]
-    public int JwtSecurityStampCacheSeconds { get; set; } = 300;
+    public int JwtSecurityStampCacheSeconds { get; set; }
 
     /// <summary>
     /// 認証エンドポイント（ログイン等）のレート制限（1 IP あたり 1 分間の許容リクエスト数）。

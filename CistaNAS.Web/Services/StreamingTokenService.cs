@@ -47,6 +47,16 @@ public sealed class StreamingTokenService : BackgroundService
         return (t.Username, t.VolumeName, t.FileName);
     }
 
+    // HTML media cannot reliably send If-Match on every successive range.
+    // Bind the token to the actual first response's content instead.
+    internal bool TryPinContent(string token, string entityTag)
+    {
+        if (!_tokens.TryGetValue(token, out var current) || current.ExpiresAt + ClockSkew < DateTimeOffset.UtcNow)
+            return false;
+        var bound = Interlocked.CompareExchange(ref current.EntityTag, entityTag, null);
+        return bound is null || string.Equals(bound, entityTag, StringComparison.Ordinal);
+    }
+
     /// <summary>期限切れトークンを定期的に削除するバックグラウンド処理。</summary>
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
@@ -67,5 +77,8 @@ public sealed class StreamingTokenService : BackgroundService
         }
     }
 
-    private sealed record StreamingToken(string Username, string VolumeName, string FileName, DateTimeOffset ExpiresAt);
+    private sealed record StreamingToken(string Username, string VolumeName, string FileName, DateTimeOffset ExpiresAt)
+    {
+        public string? EntityTag;
+    }
 }

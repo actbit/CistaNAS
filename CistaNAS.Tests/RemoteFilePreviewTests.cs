@@ -195,7 +195,9 @@ public sealed class RemoteFilePreviewTests
             Range = req.Headers.Range?.ToString();
             var content = new ByteArrayContent([5, 6, 7]);
             content.Headers.ContentRange = new System.Net.Http.Headers.ContentRangeHeaderValue(5, 7, 8);
-            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.PartialContent) { Content = content });
+            var response = new HttpResponseMessage(HttpStatusCode.PartialContent) { Content = content };
+            response.Headers.ETag = new System.Net.Http.Headers.EntityTagHeaderValue("\"preview-v1\"");
+            return Task.FromResult(response);
         }
     }
 

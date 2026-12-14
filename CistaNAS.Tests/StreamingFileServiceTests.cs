@@ -43,6 +43,7 @@ public sealed class StreamingFileServiceTests
         using var http = new HttpClient(new ResponseHandler(request =>
         {
             var response = new HttpResponseMessage((HttpStatusCode)status) { Content = new ByteArrayContent(new byte[length]) };
+            response.Headers.ETag = new System.Net.Http.Headers.EntityTagHeaderValue("\"fixture-v1\"");
             response.Content.Headers.ContentRange = new System.Net.Http.Headers.ContentRangeHeaderValue(start, start + 1, 10);
             return response;
         })) { BaseAddress = new Uri("http://test/") };
@@ -87,7 +88,7 @@ public sealed class StreamingFileServiceTests
         await new E2eeFileTransferService(api, session).UploadAsync("vol", "clip.mp4", input, length);
         using var content = await new StreamingFileService(api, session).OpenE2eeFileAsync("vol", "clip.mp4", server.LastCreated!);
         Assert.Equal(length, content.Length);
-        Assert.Equal(Enumerable.Range(0, server.LastCreated!.ChunkCount), server.DownloadRequests);
+        Assert.Equal(new[] { 0 }, server.DownloadRequests);
         var plainField = content.GetType().GetField("_plain", BindingFlags.NonPublic | BindingFlags.Instance)!;
         var first = (byte[])plainField.GetValue(content)!;
         foreach (long offset in new long[] { 50000, 1020, 0, Math.Max(0, length - 3), length, length + 1 })
@@ -153,7 +154,7 @@ public sealed class StreamingFileServiceTests
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
-    public async Task TamperedLaterChunk_IsRejectedBeforeViewerOpen(bool v2)
+    public async Task TamperedLaterChunk_BlocksOnlyWhenRequested(bool v2)
     {
         using var server = new FakeE2eeServer();
         using var http = new HttpClient(server) { BaseAddress = new Uri("http://test/") };
@@ -166,8 +167,53 @@ public sealed class StreamingFileServiceTests
         await new E2eeFileTransferService(api, session).UploadAsync("vol", "clip.mp4", input, input.Length);
         server.CorruptChunk(server.LastCreated!.FileId, 1);
 
-        await Assert.ThrowsAnyAsync<CryptographicException>(() =>
-            new StreamingFileService(api, session).OpenE2eeFileAsync("vol", "clip.mp4", server.LastCreated!));
+        using var content = await new StreamingFileService(api, session)
+            .OpenE2eeFileAsync("vol", "clip.mp4", server.LastCreated!);
+        Assert.Equal(new[] { 0 }, server.DownloadRequests);
+
+        // Repeated reads within the already authenticated chunk do not issue another request.
+        Assert.Equal(16, await content.ReadAsync(0, new byte[16]));
+        Assert.Equal(16, await content.ReadAsync(128, new byte[16]));
+        Assert.Equal(new[] { 0 }, server.DownloadRequests);
+
+        byte[] result = Enumerable.Repeat((byte)42, 100).ToArray();
+        await Assert.ThrowsAnyAsync<CryptographicException>(() => content.ReadAsync(1000, result).AsTask());
+        Assert.All(result, b => Assert.Equal(0, b));
+        Assert.Equal(new[] { 0, 1 }, server.DownloadRequests);
+    }
+
+    [Fact]
+    public async Task LaterReadsKeepTheGenerationPinnedAtOpen()
+    {
+        using var session = new E2eeSession();
+        byte[] master = E2eeCrypto.GenerateMasterKey();
+        session.StoreKey("vol", master, 1024);
+        byte[] salt = E2eeCrypto.GenerateFileSalt();
+        byte[] key = E2eeCrypto.DeriveFileKey(master, salt);
+        byte[] first;
+        byte[] later;
+        try
+        {
+            first = E2eeCrypto.EncryptChunk(new byte[1024], key, 0, salt, isFirstChunk: true);
+            later = E2eeCrypto.EncryptChunk(new byte[] { 42 }, key, 1, salt, isFirstChunk: false);
+        }
+        finally { CryptographicOperations.ZeroMemory(key); }
+
+        using var http = new HttpClient(new ResponseHandler(request =>
+        {
+            Assert.Equal("7", Assert.Single(request.Headers.GetValues(E2eeTransferProtocol.ContentGenerationHeader)));
+            byte[] ciphertext = request.RequestUri!.AbsolutePath.EndsWith("/0", StringComparison.Ordinal) ? first : later;
+            return new HttpResponseMessage(HttpStatusCode.OK) { Content = new ByteArrayContent(ciphertext) };
+        })) { BaseAddress = new Uri("http://test/") };
+        var entry = new E2eeFileEntry { FileId = "file", EncryptedName = "", ContentGeneration = 7, ChunkCount = 2,
+            EncryptedLength = E2eeCrypto.ComputeEncryptedLength(1025, 1024) };
+        using var content = await new StreamingFileService(new CistaNasApiClient(http), session)
+            .OpenE2eeFileAsync("vol", "clip.mp4", entry);
+
+        entry.ContentGeneration = 8;
+        byte[] output = new byte[1];
+        Assert.Equal(1, await content.ReadAsync(1024, output));
+        Assert.Equal(new byte[] { 42 }, output);
     }
 
     [Fact]

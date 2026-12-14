@@ -93,15 +93,19 @@ public static class CistaNasApiClientFiles
     }
 
     /// <summary>ファイルの一部をダウンロードする（Range リクエスト対応）。</summary>
-    public static async Task<byte[]> DownloadFileRangeAsync(this CistaNasApiClient client, string volumeName, string filePath, long offset, int count, CancellationToken ct = default, bool requireExactRange = false)
+    public static async Task<byte[]> DownloadFileRangeAsync(this CistaNasApiClient client, string volumeName, string filePath, long offset, int count, CancellationToken ct = default, bool requireExactRange = false, FileRangeVersion? version = null)
     {
         ArgumentOutOfRangeException.ThrowIfNegative(offset);
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(count);
         var http = client._http;
         using var request = new System.Net.Http.HttpRequestMessage(System.Net.Http.HttpMethod.Get,
             $"/api/v1/files/{Uri.EscapeDataString(volumeName)}/{Uri.EscapeDataString(filePath)}");
-        request.Headers.Range = new System.Net.Http.Headers.RangeHeaderValue(offset, offset + count - 1);
+        request.Headers.Range = new System.Net.Http.Headers.RangeHeaderValue(offset, checked(offset + count - 1L));
+        if (version?.EntityTag is { } known)
+            request.Headers.IfMatch.Add(known);
         using var res = await http.SendAsync(request, System.Net.Http.HttpCompletionOption.ResponseHeadersRead, ct).ConfigureAwait(false);
+        if (version is not null && res.StatusCode == System.Net.HttpStatusCode.PreconditionFailed)
+            throw new IOException("表示中にファイルが置き換えられました。開き直してください。");
         if (res.StatusCode == System.Net.HttpStatusCode.RequestedRangeNotSatisfiable)
         {
             if (requireExactRange) throw new EndOfStreamException("要求した読み取り範囲が存在しません。");
@@ -109,13 +113,19 @@ public static class CistaNasApiClientFiles
         }
         res.EnsureSuccessStatusCode();
         // Existing Dokan write paths also handle servers returning full content.
-        if (!requireExactRange) return await res.Content.ReadAsByteArrayAsync(ct).ConfigureAwait(false);
+        if (!requireExactRange && version is null) return await res.Content.ReadAsByteArrayAsync(ct).ConfigureAwait(false);
         var range = res.Content.Headers.ContentRange;
+        long expectedEnd = checked(offset + count - 1L);
+        if (!requireExactRange && range?.Length is long totalLength && totalLength > offset)
+            expectedEnd = Math.Min(expectedEnd, totalLength - 1);
         if (res.StatusCode != System.Net.HttpStatusCode.PartialContent || range is null ||
-            range.From != offset || range.To != offset + count - 1)
+            range.From != offset || range.To != expectedEnd)
             throw new InvalidDataException("サーバーが要求した読み取り範囲を返しませんでした。");
-        byte[] bytes = await BoundedResponseReader.ReadAsync(res.Content, count, ct).ConfigureAwait(false);
-        if (bytes.Length != count)
+        if (version is not null)
+            version.Verify(res.Headers.ETag);
+        int expected = checked((int)(expectedEnd - offset + 1));
+        byte[] bytes = await BoundedResponseReader.ReadAsync(res.Content, expected, ct).ConfigureAwait(false);
+        if (bytes.Length != expected)
         {
             System.Security.Cryptography.CryptographicOperations.ZeroMemory(bytes);
             throw new EndOfStreamException("サーバーが読み取り範囲の全データを返しませんでした。");

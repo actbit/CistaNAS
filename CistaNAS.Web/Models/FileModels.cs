@@ -12,6 +12,7 @@ public sealed class FileMetadata
     public long Length { get; set; }
     public DateTimeOffset CreatedAt { get; set; }
     public DateTimeOffset ModifiedAt { get; set; }
+    public Guid? ContentId { get; set; }
 
     /// <summary>チャンクモード時のチャンク数。0 なら従来のシーケンシャル配置。</summary>
     public int ChunkCount { get; set; }
@@ -42,7 +43,7 @@ public sealed class FileMetadata
 
 public sealed record ListFilesResponse(IReadOnlyList<FileMetadata> Files);
 public sealed record FileUploadRequest(string VolumeName, string FileName, Stream Content, long ContentLength);
-public sealed record FileDownloadResponse(Stream Stream, string FileName, long Length, string? ContentType = null);
+public sealed record FileDownloadResponse(Stream Stream, string FileName, long Length, string? ContentType = null, string? EntityTag = null);
 
 /// <summary>カタログとチャンクの整合性検査で検出した1ファイル分の異常。</summary>
 public sealed record FileIntegrityIssue(

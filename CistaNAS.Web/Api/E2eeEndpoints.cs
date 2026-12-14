@@ -34,13 +34,15 @@ public static class E2eeEndpoints
         e2ee.MapPost("/{volumeName}/upload-chunk/{fileId}/{chunkIndex}", UploadChunk)
             .RequireAuthorization(CistaAuthorities.VolumeAccess);
         e2ee.MapGet("/{volumeName}/download-chunk/{fileId}/{chunkIndex}", DownloadChunk)
-            .RequireAuthorization(CistaAuthorities.VolumeAccess);
+            .RequireAuthorization(CistaAuthorities.VolumeAccess)
+            .RequireRateLimiting("file-read");
         e2ee.MapGet("/{volumeName}/group-key-info", GetGroupKeyInfo)
             .RequireAuthorization(CistaAuthorities.VolumeAccess);
         e2ee.MapPost("/{volumeName}/rewrap-file-keys", RewrapFileKeys)
             .RequireAuthorization(CistaAuthorities.VolumeAccess);
         e2ee.MapGet("/{volumeName}/chunk-hash/{fileId}/{chunkIndex}", GetChunkHash)
-            .RequireAuthorization(CistaAuthorities.VolumeAccess);
+            .RequireAuthorization(CistaAuthorities.VolumeAccess)
+            .RequireRateLimiting("file-read");
         e2ee.MapPatch("/{volumeName}/finalize-file/{fileId}", FinalizeFile)
             .RequireAuthorization(CistaAuthorities.VolumeAccess);
         e2ee.MapDelete("/{volumeName}/files/{fileId}", DeleteFile)

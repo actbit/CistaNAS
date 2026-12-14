@@ -225,6 +225,7 @@ public sealed class FileService
                         Length = newLength,
                         CreatedAt = existing?.CreatedAt ?? DateTimeOffset.UtcNow,
                         ModifiedAt = DateTimeOffset.UtcNow,
+                        ContentId = Guid.NewGuid(),
                     };
                     catalog.Files[fileName] = meta;
                     publicationStarted = true;
@@ -358,6 +359,7 @@ public sealed class FileService
                         KeySalt = encrypted ? Convert.ToBase64String(RandomNumberGenerator.GetBytes(16)) : null,
                         CreatedAt = DateTimeOffset.UtcNow,
                         ModifiedAt = DateTimeOffset.UtcNow,
+                        ContentId = Guid.NewGuid(),
                     };
                     catalog.Files[fileName] = empty;
                     await SaveCatalogAsync(volumeName, catalog, ct);
@@ -479,6 +481,7 @@ public sealed class FileService
                     KeySalt = patchFileSalt is null ? null : Convert.ToBase64String(patchFileSalt),
                     CreatedAt = existing?.CreatedAt ?? DateTimeOffset.UtcNow,
                     ModifiedAt = DateTimeOffset.UtcNow,
+                    ContentId = Guid.NewGuid(),
                 };
                 catalog.Files[fileName] = meta;
                 await SaveCatalogAsync(volumeName, catalog, ct);
@@ -620,6 +623,7 @@ public sealed class FileService
                 KeySalt = uploadFileSalt is null ? null : Convert.ToBase64String(uploadFileSalt),
                 CreatedAt = existing?.CreatedAt ?? DateTimeOffset.UtcNow,
                 ModifiedAt = DateTimeOffset.UtcNow,
+                ContentId = Guid.NewGuid(),
             };
             catalog.Files[fileName] = meta;
             await SaveCatalogAsync(volumeName, catalog, ct);
@@ -682,7 +686,7 @@ public sealed class FileService
                 string name = meta.Name;
                 var streamLock = _streamLocks.GetOrAdd(volumeName, _ => new SemaphoreSlim(1, 1));
                 var inner = new FileSubStream(stream, offset, length, streamLock);
-                return new FileDownloadResponse(new IoGuardReadStream(new GateReadStream(inner, readLock), ioGuard), name, length);
+                return new FileDownloadResponse(new IoGuardReadStream(new GateReadStream(inner, readLock), ioGuard), name, length, EntityTag: DownloadEntityTag(meta));
             }
             finally
             {
@@ -695,6 +699,16 @@ public sealed class FileService
             readLock.Dispose();
             throw;
         }
+    }
+
+    private static string DownloadEntityTag(FileMetadata meta)
+    {
+        if (meta.ContentId is { } id) return $"\"{id:N}\"";
+        // Legacy metadata can be served without a migration. The next committed
+        // update records a fresh random content identifier, even at the same size.
+        var text = FormattableString.Invariant(
+            $"{meta.CreatedAt.UtcTicks}:{meta.ModifiedAt.UtcTicks}:{meta.Offset}:{meta.Length}:{meta.ChunkObjectId}");
+        return $"\"legacy-{Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(text)))}\"";
     }
 
     /// <summary>チャンクモード: チャンクを遅延取得して Seekable なストリームで返す。</summary>
@@ -718,7 +732,7 @@ public sealed class FileService
             chunkedStream = new MemoryChunkedStream(_chunkStore, volumeName, meta.ChunkObjectId ?? fileName, meta.ChunkSizes);
         }
 
-        return new FileDownloadResponse(new GateReadStream(chunkedStream, readLock), meta.Name, meta.Length);
+        return new FileDownloadResponse(new GateReadStream(chunkedStream, readLock), meta.Name, meta.Length, EntityTag: DownloadEntityTag(meta));
     }
 
     /// <summary>

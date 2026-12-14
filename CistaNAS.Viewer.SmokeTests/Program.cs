@@ -204,7 +204,9 @@ public sealed class NativeViewerSmokeApp : Application
             Interlocked.Increment(ref _rangeRequests);
             var content = new ByteArrayContent(clip, (int)from, (int)(to - from + 1));
             content.Headers.ContentRange = new ContentRangeHeaderValue(from, to, clip.Length);
-            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.PartialContent) { Content = content });
+            var response = new HttpResponseMessage(HttpStatusCode.PartialContent) { Content = content };
+            response.Headers.ETag = new EntityTagHeaderValue("\"viewer-fixture\"");
+            return Task.FromResult(response);
         }
     }
 }

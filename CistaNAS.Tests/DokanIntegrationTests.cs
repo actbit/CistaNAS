@@ -207,6 +207,7 @@ public class DokanIntegrationTests
                     Array.Copy(data, (int)start, result, 0, len);
                     var response = new HttpResponseMessage(HttpStatusCode.PartialContent)
                     { Content = new ByteArrayContent(result) };
+                    response.Headers.ETag = new System.Net.Http.Headers.EntityTagHeaderValue("\"fixture-v1\"");
                     response.Content.Headers.ContentRange = new System.Net.Http.Headers.ContentRangeHeaderValue(start, end, data.Length);
                     return Task.FromResult(response);
                 }

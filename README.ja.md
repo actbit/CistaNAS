@@ -263,6 +263,7 @@ dotnet run --project CistaNAS.Client -- https://localhost:5001 admin mypassword 
 | `Volume:ChunkGcEnabled` | 自動孤児チャンクGC（デフォルト有効）。無効時も所有者APIから手動実行可能 |
 | `Volume:IntegrityAuditIntervalMinutes` | バックグラウンド整合性監査の間隔（分、デフォルト15分） |
 | `Volume:IntegrityAuditBatchSize` | 1周期あたりに検査するファイル数（デフォルト32） |
+| `Auth:JwtSecurityStampCacheSeconds` | JWTの失効確認は既定値0で毎リクエストDBを照会。正の値は単一プロセスのローカルSQLiteのみ。共有DBでは無視されます。 |
 | `Backup:Enabled` | 世代管理付き自動バックアップ（デフォルト無効） |
 | `Backup:DestinationPath` | バックアップ先。相対パスは `DataRoot` 基準。別ディスク／別マウントを推奨 |
 | `Backup:IntervalHours` | 自動バックアップの間隔（時間、デフォルト24） |
