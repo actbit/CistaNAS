@@ -24,7 +24,7 @@
       <ItemsControl ItemsSource="{Binding Items}">
         <ItemsControl.ItemTemplate>
           <DataTemplate DataType="vm:FileItem">
-            <Button Content="{Binding}" HorizontalAlignment="Stretch" HorizontalContentAlignment="Stretch"
+            <Button Content="{Binding}" AutomationProperties.Name="{Binding Name}" HorizontalAlignment="Stretch" HorizontalContentAlignment="Stretch"
                     Background="Transparent" Padding="8,6"
                     Command="{Binding $parent[ItemsControl].DataContext.OpenItemCommand}" CommandParameter="{Binding}">
               <Grid ColumnDefinitions="Auto,*,Auto,Auto">

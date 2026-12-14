@@ -16,7 +16,7 @@
       <ListBox Grid.Row="1" ItemsSource="{Binding Volumes}" x:Name="VolumesList">
         <ListBox.ItemTemplate>
           <DataTemplate DataType="api:VolumeListItem">
-            <Button Content="{Binding}" HorizontalAlignment="Stretch" HorizontalContentAlignment="Stretch"
+            <Button Content="{Binding}" AutomationProperties.Name="{Binding Name}" HorizontalAlignment="Stretch" HorizontalContentAlignment="Stretch"
                     Background="Transparent" Padding="8"
                     Command="{Binding $parent[ListBox].DataContext.OpenVolumeCommand}" CommandParameter="{Binding}">
               <Grid ColumnDefinitions="*,Auto,Auto">
