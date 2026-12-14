@@ -37,6 +37,8 @@ Volume-level encryption (server-side AES-XTS; personal E2EE AES-256-GCM; new V7 
 
 Linux and macOS: [mount-free desktop viewer](docs/desktop-viewer.md). Windows drive mounting still uses Dokan.
 
+Optional: [read-only Linux FUSE mount](docs/e2ee-filesystem.md#read-only-linux-command) for E2EE volumes. The desktop viewer works without mounting.
+
 ## Storage Providers
 
 The storage backend for metadata (volume headers, catalogs, journals) is swappable. User and group information is stored in a DB (SQLite / PostgreSQL).

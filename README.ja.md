@@ -37,6 +37,8 @@
 
 Linux・macOS: [マウント不要のデスクトップ閲覧](docs/desktop-viewer.md)。Windows のドライブマウントは引き続き Dokan を使います。
 
+E2EEボリュームを他のアプリから開く場合は、[Linuxの読み取り専用FUSEマウント](docs/e2ee-filesystem.md#read-only-linux-command)を使えます。ビューアの利用にマウントは不要です。
+
 ## ストレージプロバイダ
 
 メタデータ（ボリュームヘッダ、カタログ、ジャーナル）の保存先を切り替え可能。ユーザー・グループ情報は DB（SQLite / PostgreSQL）に保存。

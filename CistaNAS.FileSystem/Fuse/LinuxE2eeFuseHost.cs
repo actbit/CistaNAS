@@ -12,11 +12,13 @@ namespace CistaNAS.FileSystem.Fuse;
 /// The callbacks deliberately contain no cryptographic or catalog logic; all
 /// filesystem state is owned by <see cref="E2eeFuseAdapter"/>.
 /// </summary>
-internal sealed class LinuxE2eeFuseOperations : IFuseOperations, IFuseRenameWithFlags
+internal sealed class LinuxE2eeFuseOperations : IFuseOperations, IFuseRenameWithFlags, IFuseInitWithConfig
 {
     private readonly E2eeFuseAdapter _adapter;
+    private readonly bool _directIo;
 
-    public LinuxE2eeFuseOperations(E2eeFuseAdapter adapter) => _adapter = adapter;
+    public LinuxE2eeFuseOperations(E2eeFuseAdapter adapter, bool directIo = false)
+        => (_adapter, _directIo) = (adapter, directIo);
 
     public PosixResult OpenDir(ReadOnlyNativeMemory<byte> path, ref FuseFileInfo info)
         => Run(() =>
@@ -100,8 +102,9 @@ internal sealed class LinuxE2eeFuseOperations : IFuseOperations, IFuseRenameWith
         {
             PosixOpenFlags flags = currentInfo.flags;
             bool write = flags.HasFlag(PosixOpenFlags.Write) || flags.HasFlag(PosixOpenFlags.ReadWrite);
-            ulong handle = Wait(_adapter.OpenAsync(PathOf(path), write, create: false,
-                truncate: flags.HasFlag(PosixOpenFlags.Truncate)));
+            bool truncate = flags.HasFlag(PosixOpenFlags.Truncate);
+            if (_adapter.Options.ReadOnly && (write || truncate)) return PosixResult.EROFS;
+            ulong handle = Wait(_adapter.OpenAsync(PathOf(path), write, create: false, truncate));
             currentInfo.Context = handle;
             return PosixResult.Success;
         });
@@ -109,11 +112,11 @@ internal sealed class LinuxE2eeFuseOperations : IFuseOperations, IFuseRenameWith
         return result;
     }
 
-    public void Init(ref FuseConnInfo connInfo)
+    public void Init(ref FuseConnInfo connInfo) { }
+
+    public void Init(ref FuseConnInfo connInfo, ref FuseConfig config)
     {
-        // The common layer does its own bounded caching, so FUSE's page cache
-        // is kept conservative. The default connection settings are otherwise
-        // suitable for encrypted range reads.
+        if (_directIo) config.direct_io = 1;
     }
 
     public PosixResult Access(ReadOnlyNativeMemory<byte> path, PosixAccessMode mode)
@@ -417,6 +420,23 @@ public sealed class LinuxE2eeFuseMountHost : IE2eeFuseMountHost, IDisposable
     private FuseService? _service;
     private string? _mountPoint;
     private int _disposed;
+
+    /// <summary>Runs a private, read-only mount until libfuse exits or another process unmounts it.</summary>
+    public static void RunReadOnlyForeground(E2eeFuseAdapter adapter)
+    {
+        ArgumentNullException.ThrowIfNull(adapter);
+        if (!OperatingSystem.IsLinux())
+            throw new PlatformNotSupportedException("Linux FUSE3 requires Linux.");
+        var options = adapter.Options;
+        if (options.Platform != E2eeFusePlatform.LinuxFuse3 || !options.ReadOnly || options.AllowOther)
+            throw new ArgumentException("A private, read-only Linux FUSE3 adapter is required.", nameof(adapter));
+
+        // FuseService.TryUnmount calls umount(2) directly, which can fail for ordinary users.
+        // The foreground loop instead supports libfuse signals and the unprivileged fusermount3 helper.
+        using var operations = new LinuxE2eeFuseOperations(adapter, directIo: true);
+        operations.Mount(["cistanas-e2ee", "-f", "-s", "-o",
+            "ro,nodev,nosuid,noexec", options.MountPoint]);
+    }
 
     public Task MountAsync(E2eeFuseAdapter adapter, E2eeFuseMountOptions options,
         CancellationToken ct)

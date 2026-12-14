@@ -102,6 +102,38 @@ jobs:
           name: cistanas-viewer-${{ matrix.rid }}
           path: artifacts/cistanas-viewer-${{ matrix.rid }}.tar.gz
 
+  linux-fuse:
+    name: Linux FUSE mount
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-dotnet@a98b56852c35b8e3190ac28c8c2271da59106c68 # v6
+        with:
+          global-json-file: global.json
+      - name: Install FUSE3
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y fuse3 libfuse3-dev
+          if [ ! -c /dev/fuse ]; then sudo modprobe fuse; fi
+          test -c /dev/fuse
+      - name: Test real non-root mount, encrypted reads and unmount
+        env:
+          CISTANAS_TEST_KERNEL_FUSE: "1"
+        run: dotnet test CistaNAS.Fuse.Tests/CistaNAS.Fuse.Tests.csproj
+      - name: Package the standalone command
+        run: |
+          dotnet publish CistaNAS.Fuse/CistaNAS.Fuse.csproj -c Release -r linux-x64 \
+            --self-contained false -o artifacts/fuse
+          artifacts/fuse/cistanas-fuse --help
+          tar -czf artifacts/cistanas-fuse-linux-x64.tar.gz -C artifacts/fuse .
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: cistanas-fuse-linux-x64
+          path: artifacts/cistanas-fuse-linux-x64.tar.gz
+
   browser-tests:
     runs-on: ubuntu-latest
     timeout-minutes: 30

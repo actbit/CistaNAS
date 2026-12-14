@@ -41,6 +41,40 @@ The target machine must provide a compatible FUSE3 runtime, kernel FUSE
 support, and a permitted absolute mount point. FUSE itself is not bundled by
 the .NET application.
 
+### Read-only Linux command
+
+`cistanas-fuse` is separate from the desktop viewer, which does not require
+FUSE. The command mounts one personal or group E2EE volume as a normal Linux
+directory. It does not support non-E2EE volumes or writes. Other local users
+are not granted access, and the mount is configured `noexec`, `nodev` and
+`nosuid`.
+
+On Debian/Ubuntu, install `fuse3` and `libfuse3-dev`. The host must expose
+`/dev/fuse` to your user. Run the command as your regular user, not with
+`sudo`, and use an empty directory you own:
+
+```sh
+mkdir -p "$HOME/cistanas-mount"
+dotnet run --project CistaNAS.Fuse -- \
+  https://nas.example.com alice my-volume "$HOME/cistanas-mount"
+```
+
+Enter the account, volume and (when required) E2EE sharing passwords at the
+hidden prompts. The volume prompt defaults to the account password if left
+empty. Passwords are not command-line arguments and the command does not
+write them to disk. Use a trusted HTTPS endpoint; cleartext HTTP is only
+accepted for a loopback server. The process runs in the foreground: press
+Ctrl+C or run `fusermount3 -u "$HOME/cistanas-mount"` in another terminal.
+Close any file manager or media player holding the mount open before
+unmounting.
+
+The command decrypts reads locally and does not create a plaintext transfer
+file. The shared E2EE layer keeps a bounded RAM cache; this is not a guarantee
+against swap or against other applications writing their own copies. The
+Linux x64 CI artifact `cistanas-fuse-linux-x64` contains a framework-dependent
+build (requires the .NET 10 runtime); run its `cistanas-fuse` executable with
+the same four arguments.
+
 ## macFUSE
 
 macFUSE uses the same `E2eeFuseAdapter` and `IE2eeFuseMountHost` boundary.

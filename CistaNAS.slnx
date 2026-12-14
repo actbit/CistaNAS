@@ -3,6 +3,8 @@
   <Project Path="CistaNAS.AppHost/CistaNAS.AppHost.csproj" />
   <Project Path="CistaNAS.Client/CistaNAS.Client.csproj" />
   <Project Path="CistaNAS.FileSystem/CistaNAS.FileSystem.csproj" />
+  <Project Path="CistaNAS.Fuse/CistaNAS.Fuse.csproj" />
+  <Project Path="CistaNAS.Fuse.Tests/CistaNAS.Fuse.Tests.csproj" />
   <Project Path="CistaNAS.Mobile.Core/CistaNAS.Mobile.Core.csproj" />
   <Project Path="CistaNAS.Mobile/CistaNAS.Mobile.csproj" />
   <Project Path="CistaNAS.ServiceDefaults/CistaNAS.ServiceDefaults.csproj" />

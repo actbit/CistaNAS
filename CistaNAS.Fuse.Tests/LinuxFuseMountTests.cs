@@ -1,0 +1,185 @@
+using System.Diagnostics;
+using System.Net;
+using System.Net.Http.Json;
+using System.Security.Cryptography;
+using CistaNAS.Client.Api;
+using CistaNAS.FileSystem;
+using CistaNAS.FileSystem.Fuse;
+using CistaNAS.Shared.Crypto;
+
+namespace CistaNAS.Fuse.Tests;
+
+public sealed class LinuxFuseMountTests
+{
+    [Theory]
+    [InlineData("http://nas.example")]
+    [InlineData("https://user:password@nas.example")]
+    [InlineData("https://nas.example/subpath")]
+    [InlineData("https://nas.example/?token=test")]
+    [InlineData("https://nas.example/#fragment")]
+    public void RejectsInsecureOrAmbiguousServerUrls(string server)
+        => Assert.Throws<ArgumentException>(() => MountArguments.Parse([server, "user", "volume", "."]));
+
+    [Fact]
+    public void RequiresEmptyRealDirectory()
+    {
+        var temp = Directory.CreateTempSubdirectory("cistanas-fuse-");
+        try
+        {
+            var real = temp.CreateSubdirectory("real");
+            Assert.Equal(real.FullName, MountArguments.Parse(["https://nas.example", "user", "volume", real.FullName]).MountPoint);
+            if (OperatingSystem.IsLinux())
+            {
+                string symlink = Path.Combine(temp.FullName, "link");
+                Directory.CreateSymbolicLink(symlink, real.FullName);
+                Assert.Throws<ArgumentException>(() => MountArguments.Parse(["https://nas.example", "user", "volume", symlink + "/"]));
+            }
+
+            File.WriteAllText(Path.Combine(real.FullName, "existing"), "untouched");
+            Assert.Throws<ArgumentException>(() => MountArguments.Parse(["http://127.0.0.1:5000", "user", "volume", real.FullName]));
+        }
+        finally { temp.Delete(recursive: true); }
+    }
+
+    [Theory]
+    [InlineData(true, false, false)]
+    [InlineData(false, true, false)]
+    [InlineData(false, false, true)]
+    public async Task ReadOnlyAdapterNeverOpensWithMutationFlags(bool write, bool create, bool truncate)
+    {
+        if (!OperatingSystem.IsLinux()) return;
+        using var fixture = new Fixture();
+        await using var adapter = fixture.CreateAdapter("/");
+        await Assert.ThrowsAsync<UnauthorizedAccessException>(() =>
+            adapter.OpenAsync(Fixture.Name, write, create, truncate));
+        Assert.Equal(0, fixture.RequestCount);
+    }
+
+    [KernelFuseFact]
+    [Trait("Category", "RequiresKernelFuse")]
+    public async Task NativeMountListsAndReadsEncryptedFileAndRejectsWrites()
+    {
+        Assert.True(OperatingSystem.IsLinux() && File.Exists("/dev/fuse"),
+            "This native test requires a Linux runner with /dev/fuse.");
+        using var fixture = new Fixture();
+        var temp = Directory.CreateTempSubdirectory("cistanas-fuse-");
+        var mountPoint = temp.CreateSubdirectory("mnt");
+        await using var adapter = fixture.CreateAdapter(mountPoint.FullName);
+        Task mountLoop = Task.Factory.StartNew(() => LinuxE2eeFuseMountHost.RunReadOnlyForeground(adapter),
+            CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default);
+        try
+        {
+            using var wait = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+            while (await RunCommandAsync("mountpoint", "-q", mountPoint.FullName) != 0)
+            {
+                if (mountLoop.IsCompleted)
+                {
+                    await mountLoop;
+                    throw new InvalidOperationException("FUSE exited before the mount became available.");
+                }
+                await Task.Delay(50, wait.Token);
+            }
+
+            Assert.Equal([Fixture.Name], Directory.GetFiles(mountPoint.FullName).Select(Path.GetFileName));
+            string file = Path.Combine(mountPoint.FullName, Fixture.Name);
+            Assert.Equal(Fixture.Payload, await File.ReadAllBytesAsync(file));
+            using (var opened = new FileStream(file, FileMode.Open, FileAccess.Read, FileShare.Read, bufferSize: 1))
+            {
+                Assert.Equal(2L, opened.Seek(2, SeekOrigin.Begin));
+                Assert.Equal(Fixture.Payload[2], opened.ReadByte());
+            }
+            Assert.False(File.Exists(Path.Combine(mountPoint.FullName, "missing.txt")));
+            var error = await Record.ExceptionAsync(() => File.WriteAllTextAsync(Path.Combine(mountPoint.FullName, "new.txt"), "no"));
+            Assert.True(error is IOException or UnauthorizedAccessException, $"Write error: {error}");
+            Assert.Equal(0, await RunCommandAsync("fusermount3", "-u", mountPoint.FullName));
+            await mountLoop.WaitAsync(TimeSpan.FromSeconds(10));
+            Assert.Empty(mountPoint.EnumerateFileSystemInfos());
+        }
+        finally
+        {
+            if (!mountLoop.IsCompleted)
+                await RunCommandAsync("fusermount3", "-uz", mountPoint.FullName);
+            // Never recursively delete a directory while it may still be mounted.
+            if (await RunCommandAsync("mountpoint", "-q", mountPoint.FullName) == 32)
+                temp.Delete(recursive: true);
+        }
+    }
+
+    private static async Task<int> RunCommandAsync(string name, params string[] args)
+    {
+        var start = new ProcessStartInfo(name) { UseShellExecute = false };
+        foreach (string arg in args) start.ArgumentList.Add(arg);
+        using var process = Process.Start(start) ?? throw new InvalidOperationException($"Could not start {name}.");
+        await process.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(5));
+        return process.ExitCode;
+    }
+
+    private sealed class Fixture : IDisposable
+    {
+        public const string Name = "写真.txt";
+        public static readonly byte[] Payload = [10, 20, 30, 40, 50];
+        private readonly HttpClient _http;
+        private readonly SampleHandler _handler;
+        private readonly E2eeFileSystem _fileSystem;
+
+        public Fixture()
+        {
+            var keys = new E2eeKeyRing(RandomNumberGenerator.GetBytes(E2eeCrypto.MasterKeySize));
+            byte[] salt = E2eeCrypto.GenerateFileSalt();
+            byte[] key = keys.DeriveFileKey(salt);
+            byte[] encrypted;
+            try { encrypted = keys.EncryptChunk(Payload, key, "file", 0, 0, 0, salt, true); }
+            finally { CryptographicOperations.ZeroMemory(key); }
+
+            var entry = new E2eeFileEntry
+            {
+                FileId = "file", EncryptedName = keys.EncryptName(Name), EncryptedLength = encrypted.Length,
+                ChunkCount = 1, CreatedAt = DateTimeOffset.UnixEpoch, ModifiedAt = DateTimeOffset.UnixEpoch,
+            };
+            _handler = new SampleHandler(entry, encrypted);
+            _http = new HttpClient(_handler) { BaseAddress = new Uri("https://unit.test"), Timeout = TimeSpan.FromSeconds(3) };
+            _fileSystem = new E2eeFileSystem(new CistaNasApiClient(_http), "docs", 4096, keys);
+        }
+
+        public int RequestCount => _handler.RequestCount;
+
+        public E2eeFuseAdapter CreateAdapter(string path)
+            => new(_fileSystem, new E2eeFuseMountOptions { MountPoint = path, ReadOnly = true });
+
+        public void Dispose()
+        {
+            _fileSystem.Dispose();
+            _http.Dispose();
+        }
+    }
+
+    private sealed class SampleHandler(E2eeFileEntry entry, byte[] chunk) : HttpMessageHandler
+    {
+        public int RequestCount;
+
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
+        {
+            Interlocked.Increment(ref RequestCount);
+            if (request.Method != HttpMethod.Get)
+                throw new InvalidOperationException("The read-only mount must not mutate remote data.");
+
+            HttpContent content = request.RequestUri!.AbsolutePath switch
+            {
+                "/api/v1/e2ee/docs/entries" => JsonContent.Create(new E2eeListEntriesResponse { Files = [entry] }),
+                "/api/v1/e2ee/docs/download-chunk/file/0" => new ByteArrayContent(chunk),
+                "/api/v1/e2ee/docs/chunk-hash/file/0" => JsonContent.Create(new { hash = Convert.ToHexString(SHA256.HashData(chunk)), revision = 0 }),
+                _ => throw new InvalidOperationException($"Unexpected endpoint: {request.RequestUri.AbsolutePath}"),
+            };
+            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK) { Content = content });
+        }
+    }
+}
+
+internal sealed class KernelFuseFactAttribute : FactAttribute
+{
+    public KernelFuseFactAttribute()
+    {
+        if (Environment.GetEnvironmentVariable("CISTANAS_TEST_KERNEL_FUSE") != "1")
+            Skip = "Set CISTANAS_TEST_KERNEL_FUSE=1 on a Linux host with FUSE3 and /dev/fuse.";
+    }
+}

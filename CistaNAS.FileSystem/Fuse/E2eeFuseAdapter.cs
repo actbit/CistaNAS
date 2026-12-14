@@ -73,7 +73,7 @@ public sealed class E2eeFuseAdapter : IAsyncDisposable
         CancellationToken ct = default)
     {
         ThrowIfDisposed();
-        if (_options.ReadOnly && write) throw new UnauthorizedAccessException("FUSEマウントは読み取り専用です。");
+        if (_options.ReadOnly && (write || create || truncate)) throw new UnauthorizedAccessException("FUSEマウントは読み取り専用です。");
         E2eeOpenDisposition disposition = create
             ? (truncate ? E2eeOpenDisposition.CreateAlways : E2eeOpenDisposition.OpenOrCreate)
             : (truncate ? E2eeOpenDisposition.Truncate : E2eeOpenDisposition.Open);
