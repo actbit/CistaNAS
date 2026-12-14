@@ -15,6 +15,10 @@ public sealed class StreamingFileService(CistaNasApiClient api, E2eeSession sess
     {
         ct.ThrowIfCancellationRequested();
         int chunkSize = session.GetChunkSize(volume);
+        string fileId = entry.FileId;
+        long contentGeneration = entry.ContentGeneration;
+        int keyEpoch = entry.KeyEpoch;
+        bool usesChaCha20 = api.UsesChaCha20(volume);
         long length = E2eeFileTransferService.ComputePlainLength(entry);
         if (length < 0 || entry.ChunkCount != E2eeCrypto.ComputeChunkCount(length, chunkSize))
             throw new InvalidDataException("暗号化ファイルのサイズ情報が不正です。");
@@ -26,13 +30,13 @@ public sealed class StreamingFileService(CistaNasApiClient api, E2eeSession sess
             // v2の鍵状態はAPI待機前にスナップショットし、セッション終了のゼロ消去と競合させない。
             string? volumeId = null;
             byte[]? master = null;
-            if (entry.KeyEpoch > 0)
+            if (keyEpoch > 0)
             {
                 var state = session.GetV2State(volume);
                 volumeId = state.VolumeIdString;
                 var wrapped = entry.WrappedFileKey ?? throw new InvalidDataException("ファイルの復号鍵がありません。");
                 key = E2eeV2.UnwrapFileKey(wrapped.Nonce, wrapped.Ciphertext, wrapped.Tag,
-                    state.GetGroupKey(entry.KeyEpoch), volumeId, entry.FileId, entry.KeyEpoch);
+                    state.GetGroupKey(keyEpoch), volumeId, fileId, keyEpoch);
             }
             else master = (byte[])session.GetMasterKey(volume).Clone();
             byte[]? first = null;
@@ -40,9 +44,9 @@ public sealed class StreamingFileService(CistaNasApiClient api, E2eeSession sess
             int epoch;
             try
             {
-                (first, revision, epoch) = await api.DownloadChunkAsync(volume, entry.FileId, 0, ct,
+                (first, revision, epoch) = await api.DownloadChunkAsync(volume, fileId, 0, ct,
                     checked(chunkSize + E2eeCrypto.SaltSize + E2eeCrypto.ChunkOverhead),
-                    entry.ContentGeneration).ConfigureAwait(false);
+                    contentGeneration).ConfigureAwait(false);
                 if (first.Length < E2eeCrypto.SaltSize + E2eeCrypto.ChunkOverhead)
                     throw new InvalidDataException("先頭チャンクが不正です。");
                 if (master is not null) key = E2eeCrypto.DeriveFileKey(master, first[..E2eeCrypto.SaltSize]);
@@ -60,42 +64,18 @@ public sealed class StreamingFileService(CistaNasApiClient api, E2eeSession sess
             try
             {
                 firstPlain = volumeId is null
-                    ? E2eeCrypto.DecryptChunk(first, key!, 0, salt, revision, algorithm: E2eeCrypto.ChunkAlgorithm(api.UsesChaCha20(volume)))
-                    : E2eeV2.DecryptChunk(first, key!, new E2eeChunkContext(volumeId, entry.FileId, 0,
-                        revision, epoch > 0 ? epoch : entry.KeyEpoch), salt, api.UsesChaCha20(volume));
+                    ? E2eeCrypto.DecryptChunk(first, key!, 0, salt, revision, algorithm: E2eeCrypto.ChunkAlgorithm(usesChaCha20))
+                    : E2eeV2.DecryptChunk(first, key!, new E2eeChunkContext(volumeId, fileId, 0,
+                        revision, epoch > 0 ? epoch : keyEpoch), salt, usesChaCha20);
                 ValidatePlainChunkLength(firstPlain, 0, length, chunkSize);
             }
             finally { CryptographicOperations.ZeroMemory(first); }
 
-            // Viewerへ渡す前に全チャンクを認証する。後続チャンクの認証失敗を
-            // Viewerへ公開後に初めて検出することを防ぐ（平文は1チャンクずつ破棄）。
-            long remaining = length - firstPlain.Length;
-            for (int index = 1; index < entry.ChunkCount; index++)
-            {
-                ct.ThrowIfCancellationRequested();
-                var (bytes, chunkRevision, chunkEpoch) = await api.DownloadChunkAsync(volume, entry.FileId, index, ct,
-                    checked(chunkSize + E2eeCrypto.SaltSize + E2eeCrypto.ChunkOverhead),
-                    entry.ContentGeneration).ConfigureAwait(false);
-                try
-                {
-                    byte[] plain = volumeId is null
-                        ? E2eeCrypto.DecryptChunk(bytes, key!, index, salt!, chunkRevision, algorithm: E2eeCrypto.ChunkAlgorithm(api.UsesChaCha20(volume)))
-                        : E2eeV2.DecryptChunk(bytes, key!, new E2eeChunkContext(volumeId, entry.FileId, index,
-                            chunkRevision, chunkEpoch > 0 ? chunkEpoch : entry.KeyEpoch), salt!, api.UsesChaCha20(volume));
-                    try
-                    {
-                        ValidatePlainChunkLength(plain, index, length, chunkSize);
-                    }
-                    finally { CryptographicOperations.ZeroMemory(plain); }
-                    remaining -= plain.Length;
-                }
-                finally { CryptographicOperations.ZeroMemory(bytes); }
-            }
-            if (remaining != 0)
-                throw new InvalidDataException("復号後のサイズがファイル情報と一致しません。");
+            // Open only authenticates chunk zero (needed for the file salt). Later chunks
+            // are authenticated on demand, before any bytes from them reach the viewer.
             ct.ThrowIfCancellationRequested();
-            var content = new E2eeContent(api, volume, name, length, entry.FileId, chunkSize,
-                entry.KeyEpoch, volumeId, key!, salt!, firstPlain, entry.ContentGeneration, ct);
+            var content = new E2eeContent(api, volume, name, length, fileId, chunkSize,
+                keyEpoch, volumeId, key!, salt!, firstPlain, contentGeneration, usesChaCha20, ct);
             key = null;
             salt = null;
             firstPlain = null; // contentが所有し、閉じる時に消去する。
@@ -127,9 +107,11 @@ public sealed class StreamingFileService(CistaNasApiClient api, E2eeSession sess
     private sealed class ServerContent(CistaNasApiClient api, string volume, string path, long length, CancellationToken ct)
         : ReadOnlyFileContent(Path.GetFileName(path), length, ct)
     {
+        private readonly FileRangeVersion _version = new();
+
         protected override async ValueTask<int> ReadCoreAsync(long offset, Memory<byte> destination, CancellationToken ct)
         {
-            byte[] bytes = await api.DownloadFileRangeAsync(volume, path, offset, destination.Length, ct, requireExactRange: true).ConfigureAwait(false);
+            byte[] bytes = await api.DownloadFileRangeAsync(volume, path, offset, destination.Length, ct, requireExactRange: true, version: _version).ConfigureAwait(false);
             try
             {
                 if (bytes.Length != destination.Length) throw new EndOfStreamException("読み取り範囲の長さが一致しません。");
@@ -142,7 +124,7 @@ public sealed class StreamingFileService(CistaNasApiClient api, E2eeSession sess
 
     private sealed class E2eeContent(CistaNasApiClient api, string volume, string name, long length, string fileId,
         int chunkSize, int keyEpoch, string? volumeId, byte[] key, byte[] salt, byte[] first,
-        long contentGeneration, CancellationToken ct)
+        long contentGeneration, bool usesChaCha20, CancellationToken ct)
         : ReadOnlyFileContent(name, length, ct)
     {
         private int _index;
@@ -168,9 +150,9 @@ public sealed class StreamingFileService(CistaNasApiClient api, E2eeSession sess
                         if (index == 0 && !bytes.AsSpan(0, Math.Min(bytes.Length, E2eeCrypto.SaltSize)).SequenceEqual(salt))
                             throw new InvalidDataException("表示中にファイルが置き換えられました。");
                         byte[] plain = volumeId is null
-                            ? E2eeCrypto.DecryptChunk(bytes, key, index, salt, revision, algorithm: E2eeCrypto.ChunkAlgorithm(api.UsesChaCha20(volume)))
+                            ? E2eeCrypto.DecryptChunk(bytes, key, index, salt, revision, algorithm: E2eeCrypto.ChunkAlgorithm(usesChaCha20))
                             : E2eeV2.DecryptChunk(bytes, key, new E2eeChunkContext(volumeId, fileId, index,
-                                revision, epoch > 0 ? epoch : keyEpoch), salt, api.UsesChaCha20(volume));
+                                revision, epoch > 0 ? epoch : keyEpoch), salt, usesChaCha20);
                         ValidatePlainChunkLength(plain, index, Length, chunkSize);
                         _plain = plain;
                         _index = index;

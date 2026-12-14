@@ -232,6 +232,7 @@ public sealed class ClientReadIntegrityRegressionTests
     private static HttpResponseMessage Response(HttpRequestMessage request, byte[] bytes)
     {
         var response = new HttpResponseMessage(HttpStatusCode.PartialContent) { Content = new ByteArrayContent(bytes) };
+        response.Headers.ETag = new EntityTagHeaderValue("\"fixture-v1\"");
         var range = request.Headers.Range?.Ranges.Single();
         response.Content.Headers.ContentRange = new ContentRangeHeaderValue(range?.From ?? 0, range?.To ?? bytes.Length - 1, Math.Max(bytes.Length, (range?.To ?? 0) + 1));
         return response;

@@ -4,7 +4,9 @@ The desktop app can be built in viewer-only mode. Sign in, select a volume, and
 choose **アプリ内で閲覧** (“View in app”). This mode has no local drive-mount
 controls or Dokan dependency. Encrypted volumes still require the normal server
 access check and unlock. Files are read through the API, not through a filesystem
-mount. New local mounts on Linux and macOS are out of scope; the Windows
+mount. Versioned range reads require a server build that supplies a strong
+ETag; if a file changes while it is open, reopen it to read the new version.
+New local mounts on Linux and macOS are out of scope; the Windows
 Dokan build is unchanged.
 
 ## Install the video runtime

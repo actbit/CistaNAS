@@ -53,6 +53,23 @@ public sealed class AzureBlobStorageProvider : IStorageProvider
         }
     }
 
+    public async Task<bool> CopyToAsync(string blobPath, Stream destination, CancellationToken ct = default)
+    {
+        await _init.WaitAsync(ct);
+        try
+        {
+            var client = _container.GetBlobClient(FullPath(blobPath));
+            var response = await client.DownloadStreamingAsync(cancellationToken: ct);
+            await using var source = response.Value.Content;
+            await source.CopyToAsync(destination, ct);
+            return true;
+        }
+        catch (RequestFailedException ex) when (ex.Status == 404)
+        {
+            return false;
+        }
+    }
+
     public async Task WriteAsync(string blobPath, Stream content, CancellationToken ct = default)
     {
         await _init;

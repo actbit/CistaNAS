@@ -73,6 +73,7 @@ public sealed class MobileSecurityRegressionTests
             requests++;
             Assert.Equal("bytes=1-2", request.Headers.Range!.ToString());
             var response = new HttpResponseMessage(HttpStatusCode.PartialContent) { Content = new ByteArrayContent([2, 3]) };
+            response.Headers.ETag = new System.Net.Http.Headers.EntityTagHeaderValue("\"fixture-v1\"");
             response.Content.Headers.ContentRange = new System.Net.Http.Headers.ContentRangeHeaderValue(1, 2, 3);
             return Task.FromResult(response);
         }));

@@ -141,12 +141,39 @@ public partial class MainViewModel : ObservableObject
     private CistaNasApiClient? _api;
     private HttpClient? _http;
     private readonly MountService _mountService = new();
-    private string? _jwtToken;
+    private readonly SemaphoreSlim _driveOperations = new(1, 1);
+    private readonly Func<Uri, HttpClient> _connect;
+    private readonly Func<Task> _unmountAll;
+    private bool _signingOut;
 
-    public MainViewModel()
+    public MainViewModel() : this(uri => new HttpClient { BaseAddress = uri, Timeout = TimeSpan.FromSeconds(10) }) { }
+
+    internal MainViewModel(Func<Uri, HttpClient> connect, Func<Task>? unmountAll = null)
     {
+        _connect = connect;
+        _unmountAll = unmountAll ?? _mountService.UnmountAllAsync;
         for (char c = 'D'; c <= 'Z'; c++)
             AvailableDrives.Add($"{c}:");
+    }
+
+    private CistaNasApiClient ConnectSession()
+    {
+        var client = _connect(new Uri(ServerUrl.TrimEnd('/')));
+        CloseTransport(_http);
+        _http = client;
+        return _api = new CistaNasApiClient(client);
+    }
+
+    private void EnsureCurrentSession(CistaNasApiClient api)
+    {
+        if (!ReferenceEquals(_api, api)) throw new OperationCanceledException("ログインセッションが終了しました。");
+    }
+
+    private static void CloseTransport(HttpClient? http)
+    {
+        if (http is null) return;
+        http.Dispose(); // Cancel outstanding I/O; no previous session may reuse this transport.
+        http.DefaultRequestHeaders.Authorization = null;
     }
 
     // ================================================================
@@ -156,17 +183,18 @@ public partial class MainViewModel : ObservableObject
     [RelayCommand]
     private async Task InitializeAsync()
     {
+        if (_signingOut || IsLoggedIn || IsBusy) return;
+        CistaNasApiClient? api = null;
         try
         {
-            var baseUrl = new Uri(ServerUrl.TrimEnd('/'));
-            _http?.Dispose();
-            _http = new HttpClient { BaseAddress = baseUrl, Timeout = TimeSpan.FromSeconds(10) };
-            _api = new CistaNasApiClient(_http);
-            HasUsers = await _api.HasAnyUsersAsync();
+            api = ConnectSession();
+            bool hasUsers = await api.HasAnyUsersAsync();
+            if (ReferenceEquals(_api, api)) HasUsers = hasUsers;
         }
         catch
         {
-            HasUsers = true; // エラー時はセットアップ済みとみなす
+            if (ReferenceEquals(_api, api))
+                HasUsers = true; // エラー時はセットアップ済みとみなす
         }
     }
 
@@ -177,6 +205,7 @@ public partial class MainViewModel : ObservableObject
     [RelayCommand]
     private async Task SetupAsync()
     {
+        if (_signingOut || IsLoggedIn || IsBusy) return;
         if (string.IsNullOrWhiteSpace(SetupUsername) || string.IsNullOrWhiteSpace(SetupPassword))
         {
             StatusMessage = "ユーザー名とパスワードは必須です。";
@@ -190,14 +219,12 @@ public partial class MainViewModel : ObservableObject
 
         IsBusy = true;
         StatusMessage = "セットアップ中...";
+        CistaNasApiClient? api = null;
         try
         {
-            var baseUrl = new Uri(ServerUrl.TrimEnd('/'));
-            _http?.Dispose();
-            _http = new HttpClient { BaseAddress = baseUrl, Timeout = TimeSpan.FromSeconds(10) };
-            _api = new CistaNasApiClient(_http);
-
-            var ok = await _api.SetupAsync(SetupUsername, SetupPassword);
+            api = ConnectSession();
+            var ok = await api.SetupAsync(SetupUsername, SetupPassword);
+            if (!ReferenceEquals(_api, api)) return;
             if (!ok)
             {
                 StatusMessage = "既にセットアップ済みです。";
@@ -205,9 +232,9 @@ public partial class MainViewModel : ObservableObject
             }
 
             // 自動ログイン
-            var token = await _api.LoginAsync(SetupUsername, SetupPassword);
-            _api.SetToken(token);
-            _jwtToken = token;
+            var token = await api.LoginAsync(SetupUsername, SetupPassword);
+            if (!ReferenceEquals(_api, api)) return;
+            api.SetToken(token);
             Username = SetupUsername;
             IsLoggedIn = true;
             IsAdmin = true;
@@ -217,9 +244,10 @@ public partial class MainViewModel : ObservableObject
         }
         catch (Exception ex)
         {
-            StatusMessage = $"セットアップ失敗: {ex.Message}";
+            if (ReferenceEquals(_api, api) || (api is null && !_signingOut))
+                StatusMessage = $"セットアップ失敗: {ex.Message}";
         }
-        finally { IsBusy = false; }
+        finally { if (ReferenceEquals(_api, api) || (api is null && !_signingOut)) IsBusy = false; }
     }
 
     // ================================================================
@@ -229,20 +257,16 @@ public partial class MainViewModel : ObservableObject
     [RelayCommand]
     private async Task LoginAsync()
     {
+        if (_signingOut || IsLoggedIn || IsBusy) return;
         IsBusy = true;
         StatusMessage = "ログイン中...";
+        CistaNasApiClient? api = null;
         try
         {
-            var baseUrl = new Uri(ServerUrl.TrimEnd('/'));
-            if (_http is null || _http.BaseAddress!.GetLeftPart(UriPartial.Authority) != baseUrl.GetLeftPart(UriPartial.Authority))
-            {
-                _http?.Dispose();
-                _http = new HttpClient { BaseAddress = baseUrl, Timeout = TimeSpan.FromSeconds(10) };
-            }
-            _api = new CistaNasApiClient(_http);
-            string token = await _api.LoginAsync(Username, Password);
-            _api.SetToken(token);
-            _jwtToken = token;
+            api = ConnectSession();
+            string token = await api.LoginAsync(Username, Password);
+            if (!ReferenceEquals(_api, api)) return;
+            api.SetToken(token);
             IsLoggedIn = true;
             StatusMessage = $"{Username} としてログインしました。";
 
@@ -261,24 +285,53 @@ public partial class MainViewModel : ObservableObject
         }
         catch (Exception ex)
         {
-            StatusMessage = $"ログイン失敗: {ex.Message}";
+            if (ReferenceEquals(_api, api) || (api is null && !_signingOut))
+                StatusMessage = $"ログイン失敗: {ex.Message}";
         }
-        finally { IsBusy = false; }
+        finally { if (ReferenceEquals(_api, api) || (api is null && !_signingOut)) IsBusy = false; }
     }
 
     [RelayCommand]
-    private void Logout()
+    private async Task LogoutAsync()
     {
-        ViewerClosing?.Invoke(null);
-        // E2EE セッション破棄: E2EE 共有パスワードは RAM 上のみで保持しており、
-        // ログアウト時に破棄する（永続化ストレージには一切書き込まない）。
-        E2eePassword = "";
-        KeyPairPassword = "";
+        if (_signingOut) return;
+        _signingOut = true;
+        IsBusy = true;
+        var http = _http;
+        _http = null;
+        _api = null;
         IsLoggedIn = false;
         IsAdmin = false;
-        _api = null;
-        _jwtToken = null;
-        StatusMessage = "ログアウトしました。";
+        StatusMessage = "ログアウト中...";
+        CloseTransport(http);
+
+        Password = SetupPassword = SetupConfirmPassword = VolumePassword = CreateVolPassword = "";
+        E2eePassword = KeyPairPassword = GrantPassword = GrantGranterPassword = NewUserPassword = "";
+        CurrentPw = NewPw = ConfirmPw = "";
+        ShowMountDialog = ShowShareDialog = OpeningViewer = false;
+        SelectedVolume = null;
+        Volumes.Clear();
+
+        var failures = new List<Exception>();
+        foreach (Delegate handler in ViewerClosing?.GetInvocationList() ?? [])
+        {
+            try { ((Action<string?>)handler)(null); }
+            catch (Exception ex) { failures.Add(ex); }
+        }
+
+        // A native mount might already be starting. It cannot be registered after
+        // cleanup because mounting and unmounting use the same gate.
+        await _driveOperations.WaitAsync();
+        try { await _unmountAll(); }
+        catch (Exception ex) { failures.Add(ex); }
+        finally
+        {
+            _driveOperations.Release();
+            _signingOut = false;
+            IsBusy = false;
+        }
+        StatusMessage = failures.Count == 0 ? "ログアウトしました。"
+            : $"ログアウトしましたが、閲覧またはドライブの終了処理でエラーが発生しました: {failures[0].Message}";
     }
 
     // ================================================================
@@ -288,10 +341,12 @@ public partial class MainViewModel : ObservableObject
     [RelayCommand]
     private async Task RefreshVolumesAsync()
     {
-        if (_api is null) return;
+        var api = _api;
+        if (api is null) return;
         try
         {
-            var vols = await _api.ListVolumesDetailAsync();
+            var vols = await api.ListVolumesDetailAsync();
+            if (!ReferenceEquals(_api, api)) return;
             Volumes = new ObservableCollection<VolumeItem>(
                 vols.Select(v => new VolumeItem
                 {
@@ -308,29 +363,30 @@ public partial class MainViewModel : ObservableObject
         }
         catch (Exception ex)
         {
-            StatusMessage = $"一覧取得失敗: {ex.Message}";
+            if (ReferenceEquals(_api, api)) StatusMessage = $"一覧取得失敗: {ex.Message}";
         }
     }
 
     [RelayCommand]
     private async Task CreateVolumeAsync()
     {
-        if (_api is null || string.IsNullOrWhiteSpace(CreateVolName)) return;
+        var api = _api;
+        if (api is null || string.IsNullOrWhiteSpace(CreateVolName)) return;
         IsBusy = true;
         StatusMessage = "ボリューム作成中...";
         try
         {
             if (CreateVolEncrypted && CreateVolEncMode == "e2ee")
             {
-                await CreateE2eeVolumeAsync();
+                await CreateE2eeVolumeAsync(api);
             }
             else if (CreateVolEncrypted && CreateVolEncMode == "group-e2ee-v7")
             {
-                await CreateGroupE2eeVolumeAsync();
+                await CreateGroupE2eeVolumeAsync(api);
             }
             else
             {
-                await CistaNasApiClientVolumes.CreateVolumeAsync(_api,
+                await CistaNasApiClientVolumes.CreateVolumeAsync(api,
                     CreateVolName, Username,
                     CreateVolEncrypted ? CreateVolPassword : null,
                     CreateVolEncrypted);
@@ -341,19 +397,19 @@ public partial class MainViewModel : ObservableObject
             StatusMessage = "ボリュームを作成しました。";
             await RefreshVolumesAsync();
         }
-        catch (Exception ex) { StatusMessage = $"作成失敗: {ex.Message}"; }
-        finally { IsBusy = false; }
+        catch (Exception ex) { if (ReferenceEquals(_api, api)) StatusMessage = $"作成失敗: {ex.Message}"; }
+        finally { if (ReferenceEquals(_api, api)) IsBusy = false; }
     }
 
     /// <summary>
     /// 新規 E2EE ボリュームの KEK 導出に使う KDF スペックをサーバー設定から取得する
     /// （Argon2id+PBKDF2 合成 or Argon2id 単独）。取得失敗時は現行標準にフォールバック。
     /// </summary>
-    private async Task<KdfSpec> GetCreationKdfAsync()
+    private async Task<KdfSpec> GetCreationKdfAsync(CistaNasApiClient api)
     {
         try
         {
-            var settings = await CistaNasApiClientSettings.GetEncryptionSettingsAsync(_api!);
+            var settings = await CistaNasApiClientSettings.GetEncryptionSettingsAsync(api);
             return ToKdfSpec(settings);
         }
         catch
@@ -370,10 +426,11 @@ public partial class MainViewModel : ObservableObject
     private static KdfInfo ToKdfInfo(KdfSpec spec) =>
         new(spec.Algorithm, spec.Iterations, spec.MemoryKiB, spec.TimeCost, spec.Parallelism);
 
-    private async Task CreateE2eeVolumeAsync()
+    private async Task CreateE2eeVolumeAsync(CistaNasApiClient api)
     {
         // サーバー設定の KDF 種別に従う（既定: Argon2id+PBKDF2 合成）
-        KdfSpec spec = await GetCreationKdfAsync();
+        KdfSpec spec = await GetCreationKdfAsync(api);
+        EnsureCurrentSession(api);
         byte[] salt = RandomNumberGenerator.GetBytes(16);
         using var kekBuf = new SecureBuffer(E2eeCrypto.DeriveKek(Username!, CreateVolPassword, salt, spec));
         byte[] masterKey = new byte[32];
@@ -381,13 +438,14 @@ public partial class MainViewModel : ObservableObject
         using var mkBuf = new SecureBuffer(masterKey);
         var (nonce, ct, tag) = E2eeCrypto.WrapMasterKey(mkBuf.Buffer, kekBuf.Buffer);
 
-        await _api!.CreateVolumeAsync(CreateVolName, Username!, nonce, ct, tag, salt, ToKdfInfo(spec));
+        await api.CreateVolumeAsync(CreateVolName, Username!, nonce, ct, tag, salt, ToKdfInfo(spec));
     }
 
-    private async Task CreateGroupE2eeVolumeAsync()
+    private async Task CreateGroupE2eeVolumeAsync(CistaNasApiClient api)
     {
         // サーバー設定の KDF 種別に従う（既定: Argon2id+PBKDF2 合成）
-        KdfSpec spec = await GetCreationKdfAsync();
+        KdfSpec spec = await GetCreationKdfAsync(api);
+        EnsureCurrentSession(api);
         byte[] salt = RandomNumberGenerator.GetBytes(16);
         using var kekBuf = new SecureBuffer(E2eeCrypto.DeriveKek(Username!, CreateVolPassword, salt, spec));
         byte[] masterKey = new byte[32];
@@ -395,22 +453,23 @@ public partial class MainViewModel : ObservableObject
         using var mkBuf = new SecureBuffer(masterKey);
         var (nonce, ct, tag) = E2eeCrypto.WrapMasterKey(mkBuf.Buffer, kekBuf.Buffer);
 
-        await _api!.CreateV7GroupVolumeAsync(CreateVolName, nonce, ct, tag, salt, ToKdfInfo(spec));
+        await api.CreateV7GroupVolumeAsync(CreateVolName, nonce, ct, tag, salt, ToKdfInfo(spec));
     }
 
     [RelayCommand]
     private async Task DeleteVolumeAsync()
     {
-        if (_api is null || SelectedVolume is null) return;
+        var api = _api;
+        if (api is null || SelectedVolume is null) return;
         IsBusy = true;
         try
         {
-            await CistaNasApiClientVolumes.DeleteVolumeAsync(_api, SelectedVolume.Name);
+            await CistaNasApiClientVolumes.DeleteVolumeAsync(api, SelectedVolume.Name);
             StatusMessage = $"{SelectedVolume.Name} を削除しました。";
             await RefreshVolumesAsync();
         }
-        catch (Exception ex) { StatusMessage = $"削除失敗: {ex.Message}"; }
-        finally { IsBusy = false; }
+        catch (Exception ex) { if (ReferenceEquals(_api, api)) StatusMessage = $"削除失敗: {ex.Message}"; }
+        finally { if (ReferenceEquals(_api, api)) IsBusy = false; }
     }
 
     [RelayCommand]
@@ -457,59 +516,75 @@ public partial class MainViewModel : ObservableObject
     [RelayCommand]
     private async Task MountAsync()
     {
-        if (_api is null || SelectedVolume is null || (!OpeningViewer && !CanMountDrives)) return;
+        var api = _api;
+        var volume = SelectedVolume;
+        if (_signingOut || !IsLoggedIn || api is null || volume is null || (!OpeningViewer && !CanMountDrives)) return;
         IsBusy = true;
         bool preview = OpeningViewer;
+        string drive = SelectedDriveLetter;
         StatusMessage = preview ? "閲覧の準備中..." : "マウント中...";
+        await _driveOperations.WaitAsync();
         try
         {
+            if (!ReferenceEquals(_api, api)) return;
             if (preview)
             {
-                await OpenViewerAsync(SelectedVolume, _api);
-                if (IsLoggedIn) StatusMessage = "アプリ内の閲覧を開きました。";
+                await OpenViewerAsync(volume, api);
+                if (ReferenceEquals(_api, api)) StatusMessage = "アプリ内の閲覧を開きました。";
                 return;
             }
-            if (SelectedVolume.IsE2ee)
-            {
-                await _mountService.MountE2eeAsync(SelectedVolume.Name, SelectedDriveLetter, _api, Username, VolumePassword, E2eePassword);
-            }
-            else if (SelectedVolume.EncryptionMode == "server")
-            {
-                await _mountService.MountServerAsync(SelectedVolume.Name, SelectedDriveLetter, _api, Username, VolumePassword);
-            }
+            if (volume.IsE2ee)
+                await _mountService.MountE2eeAsync(volume.Name, drive, api, Username, VolumePassword, E2eePassword);
+            else if (volume.EncryptionMode == "server")
+                await _mountService.MountServerAsync(volume.Name, drive, api, Username, VolumePassword);
             else
-            {
-                await _mountService.MountPlainAsync(SelectedVolume.Name, SelectedDriveLetter, _api);
-            }
+                await _mountService.MountPlainAsync(volume.Name, drive, api);
 
-            StatusMessage = $"{SelectedVolume.Name} を {SelectedDriveLetter} にマウントしました。";
+            if (!ReferenceEquals(_api, api)) return;
+            StatusMessage = $"{volume.Name} を {drive} にマウントしました。";
             ShowMountDialog = false;
             await RefreshVolumesAsync();
         }
-        catch (Exception ex) { StatusMessage = $"{(preview ? "閲覧" : "マウント")}失敗: {ex.Message}"; }
-        finally { IsBusy = false; }
+        catch (Exception ex)
+        {
+            if (ReferenceEquals(_api, api)) StatusMessage = $"{(preview ? "閲覧" : "マウント")}失敗: {ex.Message}";
+        }
+        finally
+        {
+            _driveOperations.Release();
+            if (ReferenceEquals(_api, api)) IsBusy = false;
+        }
     }
 
     [RelayCommand]
     private async Task UnmountAsync()
     {
-        if (!CanMountDrives || SelectedVolume is null) return;
-        ViewerClosing?.Invoke(SelectedVolume.Name);
+        var api = _api;
+        var volume = SelectedVolume;
+        if (_signingOut || api is null || !CanMountDrives || volume is null) return;
+        ViewerClosing?.Invoke(volume.Name);
         IsBusy = true;
         StatusMessage = "アンマウント中...";
+        await _driveOperations.WaitAsync();
         try
         {
-            await _mountService.UnmountAsync(SelectedVolume.Name);
-            // サーバー側もロック
-            if (_api is not null)
-            {
-                try { await CistaNasApiClientVolumes.LockVolumeAsync(_api, SelectedVolume.Name); } catch { }
-            }
-            StatusMessage = $"{SelectedVolume.Name} をアンマウントしました。";
+            if (!ReferenceEquals(_api, api)) return;
+            await _mountService.UnmountAsync(volume.Name);
+            if (!ReferenceEquals(_api, api)) return;
+            try { await CistaNasApiClientVolumes.LockVolumeAsync(api, volume.Name); } catch { }
+            if (!ReferenceEquals(_api, api)) return;
+            StatusMessage = $"{volume.Name} をアンマウントしました。";
             await RefreshVolumesAsync();
         }
-        catch (Exception ex) { StatusMessage = $"アンマウント失敗: {ex.Message}"; }
-        finally { IsBusy = false; }
+        catch (Exception ex)
+        {
+            if (ReferenceEquals(_api, api)) StatusMessage = $"アンマウント失敗: {ex.Message}";
+        }
+        finally
+        {
+            _driveOperations.Release();
+            if (ReferenceEquals(_api, api)) IsBusy = false;
+        }
     }
 
     // ---- 共有 ----
@@ -517,7 +592,8 @@ public partial class MainViewModel : ObservableObject
     [RelayCommand]
     private async Task ShowShare()
     {
-        if (SelectedVolume is null || _api is null) return;
+        var api = _api;
+        if (SelectedVolume is null || api is null) return;
         AuthorizedUsers = new ObservableCollection<string>(SelectedVolume.AuthorizedUsers);
         AuthorizedGroups = new ObservableCollection<string>(SelectedVolume.AuthorizedGroups);
         GrantUsername = "";
@@ -530,7 +606,7 @@ public partial class MainViewModel : ObservableObject
         AvailableGroups.Clear();
         try
         {
-            var groups = await CistaNasApiClientGroups.ListGroupsAsync(_api);
+            var groups = await CistaNasApiClientGroups.ListGroupsAsync(api);
             foreach (var g in groups)
                 AvailableGroups.Add(g);
         }
@@ -542,10 +618,11 @@ public partial class MainViewModel : ObservableObject
     [RelayCommand]
     private async Task GrantAccess()
     {
-        if (_api is null || SelectedVolume is null || string.IsNullOrWhiteSpace(GrantUsername)) return;
+        var api = _api;
+        if (api is null || SelectedVolume is null || string.IsNullOrWhiteSpace(GrantUsername)) return;
         try
         {
-            await CistaNasApiClientVolumes.GrantAccessAsync(_api, SelectedVolume.Name, GrantGranterPassword, GrantUsername.Trim(), GrantPassword);
+            await CistaNasApiClientVolumes.GrantAccessAsync(api, SelectedVolume.Name, GrantGranterPassword, GrantUsername.Trim(), GrantPassword);
             StatusMessage = $"{GrantUsername} にアクセス権を付与しました。";
             GrantUsername = "";
             GrantPassword = "";
@@ -555,13 +632,14 @@ public partial class MainViewModel : ObservableObject
             if (SelectedVolume is not null)
                 AuthorizedUsers = new ObservableCollection<string>(SelectedVolume.AuthorizedUsers);
         }
-        catch (Exception ex) { StatusMessage = $"アクセス権付与失敗: {ex.Message}"; }
+        catch (Exception ex) { if (ReferenceEquals(_api, api)) StatusMessage = $"アクセス権付与失敗: {ex.Message}"; }
     }
 
     [RelayCommand]
     private async Task RevokeAccess(string targetUser)
     {
-        if (_api is null || SelectedVolume is null) return;
+        var api = _api;
+        if (api is null || SelectedVolume is null) return;
         try
         {
             // 共有 v2 の E2EE オーナーによる剥奪は GroupKey ローテーションで行う:
@@ -573,10 +651,11 @@ public partial class MainViewModel : ObservableObject
             if (SelectedVolume.IsE2ee
                 && string.Equals(SelectedVolume.OwnerUser, Username, StringComparison.Ordinal))
             {
-                var gki = await _api.GetGroupKeyInfoAsync(SelectedVolume.Name);
+                var gki = await api.GetGroupKeyInfoAsync(SelectedVolume.Name);
+                if (!ReferenceEquals(_api, api)) return;
                 if (gki is not null && gki.KeyEpoch >= 1)
                 {
-                    await RotateGroupKeyV2Async(SelectedVolume.Name, gki, targetUser);
+                    await RotateGroupKeyV2Async(api, SelectedVolume.Name, gki, targetUser);
                     revokedByRotation = true;
                     StatusMessage = $"{targetUser} のアクセス権を剥奪し、GroupKey をローテーションしました（epoch {gki.KeyEpoch + 1}）。";
                 }
@@ -584,7 +663,7 @@ public partial class MainViewModel : ObservableObject
 
             if (!revokedByRotation)
             {
-                await CistaNasApiClientVolumes.RevokeAccessAsync(_api, SelectedVolume.Name, targetUser);
+                await CistaNasApiClientVolumes.RevokeAccessAsync(api, SelectedVolume.Name, targetUser);
                 StatusMessage = $"{targetUser} のアクセス権を剥奪しました。";
             }
             await RefreshVolumesAsync();
@@ -592,7 +671,7 @@ public partial class MainViewModel : ObservableObject
             if (refreshed is not null)
                 AuthorizedUsers = new ObservableCollection<string>(refreshed.AuthorizedUsers);
         }
-        catch (Exception ex) { StatusMessage = $"アクセス権剥奪失敗: {ex.Message}"; }
+        catch (Exception ex) { if (ReferenceEquals(_api, api)) StatusMessage = $"アクセス権剥奪失敗: {ex.Message}"; }
     }
 
     /// <summary>
@@ -601,7 +680,7 @@ public partial class MainViewModel : ObservableObject
     /// 全削除される）。共有解除前のファイルは旧 epoch のまま読み取り専用で保持する。
     /// pin 不一致時は例外で中断（鍵の削除も行わない）。
     /// </summary>
-    private async Task RotateGroupKeyV2Async(string volumeName, E2eeGroupKeyInfo gki, string targetUser)
+    private async Task RotateGroupKeyV2Async(CistaNasApiClient api, string volumeName, E2eeGroupKeyInfo gki, string targetUser)
     {
         int currentEpoch = gki.KeyEpoch;
         int newEpoch = currentEpoch + 1;
@@ -612,8 +691,8 @@ public partial class MainViewModel : ObservableObject
         var myWrap = gki.MyGroupKeys.FirstOrDefault(k => k.Epoch == currentEpoch)
             ?? throw new InvalidOperationException("自分宛ての現行 epoch GroupKey がありません。");
         bool myMlKem = CistaNAS.Shared.Crypto.V7IdentityKey.IsKem(myWrap.WrapType);
-        byte[] privateKey = myMlKem ? Array.Empty<byte>() : await DeriveEcdhPrivateKeyAsync();
-        byte[] privateSeed = myMlKem ? await DeriveMlKemPrivateSeedAsync() : Array.Empty<byte>();
+        byte[] privateKey = myMlKem ? Array.Empty<byte>() : await DeriveEcdhPrivateKeyAsync(api);
+        byte[] privateSeed = myMlKem ? await DeriveMlKemPrivateSeedAsync(api) : Array.Empty<byte>();
         try
         {
             byte[] oldGroupKey = myMlKem
@@ -624,7 +703,7 @@ public partial class MainViewModel : ObservableObject
             using var oldGroupKeyBuf = new SecureBuffer(oldGroupKey);
 
             // remaining members（削除対象を除く）の公開鍵を取得して pin 検証 → wrap 生成
-            var members = (await _api!.GetMemberPublicKeysAsync(volumeName))
+            var members = (await api.GetMemberPublicKeysAsync(volumeName))
                 .Where(m => !string.Equals(m.Username, targetUser, StringComparison.Ordinal))
                 .ToList();
             if (members.Count == 0)
@@ -662,7 +741,7 @@ public partial class MainViewModel : ObservableObject
                 if (!wraps.ContainsKey(Username!))
                     throw new InvalidOperationException("自分宛ての wrap が含まれていません（オーナーは remaining members に含まれる必要があります）。");
 
-                await _api!.RotateGroupKeyMixedAsync(volumeName, newEpoch, wraps, removedUsername: targetUser);
+                await api.RotateGroupKeyMixedAsync(volumeName, newEpoch, wraps, removedUsername: targetUser);
             }
             finally
             {
@@ -679,45 +758,49 @@ public partial class MainViewModel : ObservableObject
     [RelayCommand]
     private async Task GrantGroup()
     {
-        if (_api is null || SelectedVolume is null || string.IsNullOrWhiteSpace(GrantGroupName)) return;
+        var api = _api;
+        if (api is null || SelectedVolume is null || string.IsNullOrWhiteSpace(GrantGroupName)) return;
         try
         {
-            await CistaNasApiClientVolumes.GrantGroupAccessAsync(_api, SelectedVolume.Name, GrantGroupName);
+            await CistaNasApiClientVolumes.GrantGroupAccessAsync(api, SelectedVolume.Name, GrantGroupName);
             StatusMessage = $"グループ {GrantGroupName} にアクセス権を付与しました。";
             GrantGroupName = "";
             await RefreshVolumesAsync();
             if (SelectedVolume is not null)
                 AuthorizedGroups = new ObservableCollection<string>(SelectedVolume.AuthorizedGroups);
         }
-        catch (Exception ex) { StatusMessage = $"グループアクセス付与失敗: {ex.Message}"; }
+        catch (Exception ex) { if (ReferenceEquals(_api, api)) StatusMessage = $"グループアクセス付与失敗: {ex.Message}"; }
     }
 
     [RelayCommand]
     private async Task RevokeGroup(string groupName)
     {
-        if (_api is null || SelectedVolume is null) return;
+        var api = _api;
+        if (api is null || SelectedVolume is null) return;
         try
         {
-            await CistaNasApiClientVolumes.RevokeGroupAccessAsync(_api, SelectedVolume.Name, groupName);
+            await CistaNasApiClientVolumes.RevokeGroupAccessAsync(api, SelectedVolume.Name, groupName);
             StatusMessage = $"グループ {groupName} のアクセス権を剥奪しました。";
             await RefreshVolumesAsync();
             if (SelectedVolume is not null)
                 AuthorizedGroups = new ObservableCollection<string>(SelectedVolume.AuthorizedGroups);
         }
-        catch (Exception ex) { StatusMessage = $"グループアクセス剥奪失敗: {ex.Message}"; }
+        catch (Exception ex) { if (ReferenceEquals(_api, api)) StatusMessage = $"グループアクセス剥奪失敗: {ex.Message}"; }
     }
 
     [RelayCommand]
     private async Task EcdhGrant()
     {
-        if (_api is null || SelectedVolume is null || string.IsNullOrWhiteSpace(EcdhUsername)) return;
+        var api = _api;
+        if (api is null || SelectedVolume is null || string.IsNullOrWhiteSpace(EcdhUsername)) return;
         IsBusy = true;
         try
         {
             string targetUser = EcdhUsername.Trim();
 
             // 相手の公開鍵を取得
-            var recipientKey = await CistaNasApiClientE2eeExtensions.GetPublicKeyInfoAsync(_api, targetUser);
+            var recipientKey = await CistaNasApiClientE2eeExtensions.GetPublicKeyInfoAsync(api, targetUser);
+            if (!ReferenceEquals(_api, api)) return;
             string? recipientPubKeyB64 = recipientKey?.PublicKey;
             if (recipientPubKeyB64 is null)
             {
@@ -736,14 +819,15 @@ public partial class MainViewModel : ObservableObject
             // 新メンバーの公開鍵でラップする（rotation はしない — 追加メンバーは現行 epoch
             // 以降のデータのみ読める）。GroupKey の復号は ECDH 秘密鍵（DPAPI 保護）で行うため
             // パスワード不要。
-            var gki = await _api.GetGroupKeyInfoAsync(SelectedVolume.Name);
+            var gki = await api.GetGroupKeyInfoAsync(SelectedVolume.Name);
+            if (!ReferenceEquals(_api, api)) return;
             if (gki is not null && gki.KeyEpoch >= 1)
             {
                 var myWrap = gki.MyGroupKeys.FirstOrDefault(k => k.Epoch == gki.KeyEpoch)
                     ?? throw new InvalidOperationException("自分宛ての現行 epoch GroupKey がありません。");
                 bool myMlKem = CistaNAS.Shared.Crypto.V7IdentityKey.IsKem(myWrap.WrapType);
-                byte[] privateKey = myMlKem ? Array.Empty<byte>() : await DeriveEcdhPrivateKeyAsync();
-                byte[] privateSeed = myMlKem ? await DeriveMlKemPrivateSeedAsync() : Array.Empty<byte>();
+                byte[] privateKey = myMlKem ? Array.Empty<byte>() : await DeriveEcdhPrivateKeyAsync(api);
+                byte[] privateSeed = myMlKem ? await DeriveMlKemPrivateSeedAsync(api) : Array.Empty<byte>();
                 try
                 {
                     byte[] groupKey = myMlKem
@@ -756,13 +840,13 @@ public partial class MainViewModel : ObservableObject
                     {
                         var (kem, nonce, ct, tag) = E2eeV2.MlKemWrapGroupKey(
                             groupKeyBuf.Buffer, recipientPubKeyRaw, gki.VolumeId, gki.KeyEpoch, targetUser);
-                        await CistaNasApiClientE2eeExtensions.AddMlKemWrappedKeyAsync(_api, SelectedVolume.Name, targetUser, nonce, ct, tag, kem, gki?.KeyEpoch ?? 0);
+                        await CistaNasApiClientE2eeExtensions.AddMlKemWrappedKeyAsync(api, SelectedVolume.Name, targetUser, nonce, ct, tag, kem, gki?.KeyEpoch ?? 0);
                     }
                     else
                     {
                         var (ephPubKey, nonce, ct, tag) = E2eeV2.EcdhWrapGroupKey(
                             groupKeyBuf.Buffer, recipientPubKeyRaw, gki.VolumeId, gki.KeyEpoch, targetUser);
-                        await CistaNasApiClientE2eeExtensions.AddWrappedKeyAsync(_api, SelectedVolume.Name, targetUser, nonce, ct, tag, ephPubKey, gki?.KeyEpoch ?? 0);
+                        await CistaNasApiClientE2eeExtensions.AddWrappedKeyAsync(api, SelectedVolume.Name, targetUser, nonce, ct, tag, ephPubKey, gki?.KeyEpoch ?? 0);
                     }
                 }
                 finally
@@ -778,7 +862,8 @@ public partial class MainViewModel : ObservableObject
             }
 
             // v1: 自分の wrapped key を取得してアンラップ（従来フロー）
-            var wkInfo = await _api.GetWrappedKeyAsync(SelectedVolume.Name, Username!);
+            var wkInfo = await api.GetWrappedKeyAsync(SelectedVolume.Name, Username!);
+            if (!ReferenceEquals(_api, api)) return;
             using var kekBuf = new SecureBuffer(E2eeCrypto.DeriveKek(Username!, GrantGranterPassword, wkInfo.KdfSalt, new KdfSpec(
                 wkInfo.KdfAlgorithm, wkInfo.KdfIterations, wkInfo.KdfMemoryKiB, wkInfo.KdfParallelism, wkInfo.KdfTimeCost)));
             using var mkBuf = new SecureBuffer(E2eeCrypto.UnwrapMasterKey(wkInfo.WrappedNonce, wkInfo.WrappedCiphertext, wkInfo.WrappedTag, kekBuf.Buffer));
@@ -786,21 +871,21 @@ public partial class MainViewModel : ObservableObject
             if (CistaNAS.Shared.Crypto.V7IdentityKey.IsKem(recipientKey?.Algorithm))
             {
                 var (kem, nonce, ct, tag) = E2eeCrypto.MlKemWrap(mkBuf.Buffer, recipientPubKeyRaw);
-                await CistaNasApiClientE2eeExtensions.AddMlKemWrappedKeyAsync(_api, SelectedVolume.Name, targetUser, nonce, ct, tag, kem, gki?.KeyEpoch ?? 0);
+                await CistaNasApiClientE2eeExtensions.AddMlKemWrappedKeyAsync(api, SelectedVolume.Name, targetUser, nonce, ct, tag, kem, gki?.KeyEpoch ?? 0);
                 StatusMessage = $"{targetUser} に耐量子鍵交換で共有しました。";
             }
             else
             {
                 var (ephPubKeyV1, nonceV1, ctV1, tagV1) = E2eeCrypto.EcdhWrap(mkBuf.Buffer, recipientPubKeyRaw);
-                await CistaNasApiClientE2eeExtensions.AddWrappedKeyAsync(_api, SelectedVolume.Name, targetUser, nonceV1, ctV1, tagV1, ephPubKeyV1, gki?.KeyEpoch ?? 0);
+                await CistaNasApiClientE2eeExtensions.AddWrappedKeyAsync(api, SelectedVolume.Name, targetUser, nonceV1, ctV1, tagV1, ephPubKeyV1, gki?.KeyEpoch ?? 0);
                 StatusMessage = $"{targetUser} に ECDH 共有しました。";
             }
             EcdhUsername = "";
             GrantGranterPassword = "";
             await RefreshVolumesAsync();
         }
-        catch (Exception ex) { StatusMessage = $"ECDH 共有失敗: {ex.Message}"; }
-        finally { IsBusy = false; }
+        catch (Exception ex) { if (ReferenceEquals(_api, api)) StatusMessage = $"ECDH 共有失敗: {ex.Message}"; }
+        finally { if (ReferenceEquals(_api, api)) IsBusy = false; }
     }
 
     /// <summary>
@@ -833,11 +918,12 @@ public partial class MainViewModel : ObservableObject
     [RelayCommand]
     private async Task TrustNewKey()
     {
-        if (_api is null || string.IsNullOrWhiteSpace(PinUsername)) return;
+        var api = _api;
+        if (api is null || string.IsNullOrWhiteSpace(PinUsername)) return;
         try
         {
             string targetUser = PinUsername.Trim();
-            string? pubKeyB64 = await CistaNasApiClientE2eeExtensions.GetPublicKeyAsync(_api, targetUser);
+            string? pubKeyB64 = await CistaNasApiClientE2eeExtensions.GetPublicKeyAsync(api, targetUser);
             if (pubKeyB64 is null)
             {
                 StatusMessage = $"{targetUser} の公開鍵が登録されていません。";
@@ -848,7 +934,7 @@ public partial class MainViewModel : ObservableObject
             StatusMessage = $"{targetUser} の公開鍵を再信頼しました（pin 更新）。";
             PinUsername = "";
         }
-        catch (Exception ex) { StatusMessage = $"pin 更新失敗: {ex.Message}"; }
+        catch (Exception ex) { if (ReferenceEquals(_api, api)) StatusMessage = $"pin 更新失敗: {ex.Message}"; }
     }
 
     // ================================================================
@@ -876,59 +962,63 @@ public partial class MainViewModel : ObservableObject
     [RelayCommand]
     private async Task CreateGroup()
     {
-        if (_api is null || string.IsNullOrWhiteSpace(NewGroupName)) return;
+        var api = _api;
+        if (api is null || string.IsNullOrWhiteSpace(NewGroupName)) return;
         try
         {
-            await CistaNasApiClientGroups.CreateGroupAsync(_api, NewGroupName.Trim());
+            await CistaNasApiClientGroups.CreateGroupAsync(api, NewGroupName.Trim());
             NewGroupName = "";
             StatusMessage = "グループを作成しました。";
             await RefreshGroupsAsync();
         }
-        catch (Exception ex) { StatusMessage = $"グループ作成失敗: {ex.Message}"; }
+        catch (Exception ex) { if (ReferenceEquals(_api, api)) StatusMessage = $"グループ作成失敗: {ex.Message}"; }
     }
 
     [RelayCommand]
     private async Task DeleteGroup(string groupName)
     {
-        if (_api is null) return;
+        var api = _api;
+        if (api is null) return;
         try
         {
-            await CistaNasApiClientGroups.DeleteGroupAsync(_api, groupName);
+            await CistaNasApiClientGroups.DeleteGroupAsync(api, groupName);
             StatusMessage = $"グループ {groupName} を削除しました。";
             if (SelectedGroup?.GroupName == groupName) SelectedGroup = null;
             await RefreshGroupsAsync();
         }
-        catch (Exception ex) { StatusMessage = $"グループ削除失敗: {ex.Message}"; }
+        catch (Exception ex) { if (ReferenceEquals(_api, api)) StatusMessage = $"グループ削除失敗: {ex.Message}"; }
     }
 
     [RelayCommand]
     private async Task AddMember()
     {
-        if (_api is null || SelectedGroup is null || string.IsNullOrWhiteSpace(AddMemberName)) return;
+        var api = _api;
+        if (api is null || SelectedGroup is null || string.IsNullOrWhiteSpace(AddMemberName)) return;
         try
         {
-            await CistaNasApiClientGroups.AddGroupMemberAsync(_api, SelectedGroup.GroupName, AddMemberName.Trim());
+            await CistaNasApiClientGroups.AddGroupMemberAsync(api, SelectedGroup.GroupName, AddMemberName.Trim());
             AddMemberName = "";
             await RefreshGroupsAsync();
             // 再選択
             var g = Groups.FirstOrDefault(g => g.GroupName == SelectedGroup.GroupName);
             if (g is not null) SelectedGroup = g;
         }
-        catch (Exception ex) { StatusMessage = $"メンバー追加失敗: {ex.Message}"; }
+        catch (Exception ex) { if (ReferenceEquals(_api, api)) StatusMessage = $"メンバー追加失敗: {ex.Message}"; }
     }
 
     [RelayCommand]
     private async Task RemoveMember(string username)
     {
-        if (_api is null || SelectedGroup is null) return;
+        var api = _api;
+        if (api is null || SelectedGroup is null) return;
         try
         {
-            await CistaNasApiClientGroups.RemoveGroupMemberAsync(_api, SelectedGroup.GroupName, username);
+            await CistaNasApiClientGroups.RemoveGroupMemberAsync(api, SelectedGroup.GroupName, username);
             await RefreshGroupsAsync();
             var g = Groups.FirstOrDefault(g => g.GroupName == SelectedGroup?.GroupName);
             if (g is not null) SelectedGroup = g;
         }
-        catch (Exception ex) { StatusMessage = $"メンバー削除失敗: {ex.Message}"; }
+        catch (Exception ex) { if (ReferenceEquals(_api, api)) StatusMessage = $"メンバー削除失敗: {ex.Message}"; }
     }
 
     // ================================================================
@@ -955,30 +1045,32 @@ public partial class MainViewModel : ObservableObject
     [RelayCommand]
     private async Task CreateUser()
     {
-        if (_api is null) return;
+        var api = _api;
+        if (api is null) return;
         try
         {
-            await CistaNasApiClientAccount.CreateUserAsync(_api, NewUserUsername.Trim(), NewUserPassword, NewUserRole);
+            await CistaNasApiClientAccount.CreateUserAsync(api, NewUserUsername.Trim(), NewUserPassword, NewUserRole);
             NewUserUsername = "";
             NewUserPassword = "";
             NewUserRole = "user";
             StatusMessage = "ユーザーを作成しました。";
             await RefreshUsersAsync();
         }
-        catch (Exception ex) { StatusMessage = $"ユーザー作成失敗: {ex.Message}"; }
+        catch (Exception ex) { if (ReferenceEquals(_api, api)) StatusMessage = $"ユーザー作成失敗: {ex.Message}"; }
     }
 
     [RelayCommand]
     private async Task DeleteUser(string username)
     {
-        if (_api is null) return;
+        var api = _api;
+        if (api is null) return;
         try
         {
-            await CistaNasApiClientAccount.DeleteUserAsync(_api, username);
+            await CistaNasApiClientAccount.DeleteUserAsync(api, username);
             StatusMessage = $"ユーザー {username} を削除しました。";
             await RefreshUsersAsync();
         }
-        catch (Exception ex) { StatusMessage = $"ユーザー削除失敗: {ex.Message}"; }
+        catch (Exception ex) { if (ReferenceEquals(_api, api)) StatusMessage = $"ユーザー削除失敗: {ex.Message}"; }
     }
 
     // ================================================================
@@ -988,7 +1080,8 @@ public partial class MainViewModel : ObservableObject
     [RelayCommand]
     private async Task ChangePassword()
     {
-        if (_api is null) return;
+        var api = _api;
+        if (api is null) return;
         if (NewPw != ConfirmPw)
         {
             StatusMessage = "新しいパスワードが一致しません。";
@@ -996,13 +1089,13 @@ public partial class MainViewModel : ObservableObject
         }
         try
         {
-            await CistaNasApiClientAuth.ChangePasswordAsync(_api, CurrentPw, NewPw);
+            await CistaNasApiClientAuth.ChangePasswordAsync(api, CurrentPw, NewPw);
             StatusMessage = "パスワードを変更しました。";
             CurrentPw = "";
             NewPw = "";
             ConfirmPw = "";
         }
-        catch (Exception ex) { StatusMessage = $"パスワード変更失敗: {ex.Message}"; }
+        catch (Exception ex) { if (ReferenceEquals(_api, api)) StatusMessage = $"パスワード変更失敗: {ex.Message}"; }
     }
 
     [RelayCommand]
@@ -1027,7 +1120,8 @@ public partial class MainViewModel : ObservableObject
     [RelayCommand]
     private async Task SaveEncryptionSettings()
     {
-        if (_api is null) return;
+        var api = _api;
+        if (api is null) return;
         try
         {
             var settings = new EncryptionSettingsInfo
@@ -1041,22 +1135,24 @@ public partial class MainViewModel : ObservableObject
                 KdfParallelism = EncKdfParallelism,
                 SectorSize = EncSectorSize,
             };
-            await CistaNasApiClientSettings.SaveEncryptionSettingsAsync(_api, settings);
+            await CistaNasApiClientSettings.SaveEncryptionSettingsAsync(api, settings);
             StatusMessage = "暗号化設定を保存しました。";
         }
-        catch (Exception ex) { StatusMessage = $"設定保存失敗: {ex.Message}"; }
+        catch (Exception ex) { if (ReferenceEquals(_api, api)) StatusMessage = $"設定保存失敗: {ex.Message}"; }
     }
 
     [RelayCommand]
     private async Task GenerateKeyPair()
     {
-        if (_api is null || string.IsNullOrWhiteSpace(Username)) return;
+        var api = _api;
+        if (api is null || string.IsNullOrWhiteSpace(Username)) return;
         IsBusy = true;
         try
         {
             // identity salt / KDF スペックをサーバーから取得（salt は非秘密）。
             // 共有機能が無効なアカウントでは ECDH セットアップ自体が不要。
-            var setup = await _api.GetIdentitySetupAsync();
+            var setup = await api.GetIdentitySetupAsync();
+            if (!ReferenceEquals(_api, api)) return;
             if (setup is null)
             {
                 StatusMessage = "このアカウントでは共有機能が無効です。E2EE 共有のセットアップは不要です。";
@@ -1086,7 +1182,7 @@ public partial class MainViewModel : ObservableObject
             if (setup.PublicKey is null)
             {
                 // 初回セットアップ: 公開鍵のみサーバーに登録（private key は送らない）
-                await CistaNasApiClientE2eeExtensions.SetMyPublicKeyAsync(_api, publicKey);
+                await CistaNasApiClientE2eeExtensions.SetMyPublicKeyAsync(api, publicKey);
                 StatusMessage = CistaNAS.Shared.Crypto.V7IdentityKey.IsKem(setup.Algorithm)
                     ? "耐量子 KEM による E2EE 共有をセットアップしました。"
                     : "E2EE 共有をセットアップしました。";
@@ -1100,8 +1196,8 @@ public partial class MainViewModel : ObservableObject
             HasPublicKey = true;
             CheckLegacyKeyFiles();
         }
-        catch (Exception ex) { StatusMessage = $"E2EE 共有セットアップ失敗: {ex.Message}"; }
-        finally { IsBusy = false; }
+        catch (Exception ex) { if (ReferenceEquals(_api, api)) StatusMessage = $"E2EE 共有セットアップ失敗: {ex.Message}"; }
+        finally { if (ReferenceEquals(_api, api)) IsBusy = false; }
     }
 
     /// <summary>旧バージョンが残した ECDH 秘密鍵ファイル（DPAPI 保護）を検出して警告を立てる。</summary>
@@ -1132,24 +1228,26 @@ public partial class MainViewModel : ObservableObject
     /// サーバー登録済み公開鍵と照合し、不一致（パスワード誤り）時は例外で中止する。
     /// 戻り値は秘密情報のため、呼び出し側は使用後に zeroize すること（永続化しない）。
     /// </summary>
-    private async Task<byte[]> DeriveEcdhPrivateKeyAsync()
+    private async Task<byte[]> DeriveEcdhPrivateKeyAsync(CistaNasApiClient api)
     {
-        if (_api is null) throw new InvalidOperationException("ログインしてください。");
+        EnsureCurrentSession(api);
         if (string.IsNullOrEmpty(E2eePassword))
             throw new InvalidOperationException("E2EE 共有パスワードを入力してください（設定タブで入力できます）。");
-        var setup = await _api.GetIdentitySetupAsync()
+        var setup = await api.GetIdentitySetupAsync()
             ?? throw new InvalidOperationException("このアカウントでは共有機能が無効です。");
+        EnsureCurrentSession(api);
         var (_, privateKey) = EcdhIdentityUnlock.DeriveVerified(Username!, E2eePassword, setup);
         return privateKey;
     }
 
-    private async Task<byte[]> DeriveMlKemPrivateSeedAsync()
+    private async Task<byte[]> DeriveMlKemPrivateSeedAsync(CistaNasApiClient api)
     {
-        if (_api is null) throw new InvalidOperationException("ログインしてください。");
+        EnsureCurrentSession(api);
         if (string.IsNullOrEmpty(E2eePassword))
             throw new InvalidOperationException("E2EE 共有パスワードを入力してください。");
-        var setup = await _api.GetIdentitySetupAsync()
+        var setup = await api.GetIdentitySetupAsync()
             ?? throw new InvalidOperationException("このアカウントでは共有機能が無効です。");
+        EnsureCurrentSession(api);
         return MlKemIdentityUnlock.DeriveVerified(Username!, E2eePassword, setup).PrivateSeed;
     }
 
@@ -1172,15 +1270,16 @@ public partial class MainViewModel : ObservableObject
     [RelayCommand]
     private async Task CreateInvitation()
     {
-        if (_api is null || string.IsNullOrWhiteSpace(InviteTargetUsername)) return;
+        var api = _api;
+        if (api is null || string.IsNullOrWhiteSpace(InviteTargetUsername)) return;
         try
         {
-            var invitationId = await CistaNasApiClientInvitations.CreateInvitationAsync(_api, InviteTargetUsername.Trim());
+            var invitationId = await CistaNasApiClientInvitations.CreateInvitationAsync(api, InviteTargetUsername.Trim());
             InvitationResult = $"招待 ID: {invitationId}";
             StatusMessage = "招待を作成しました。";
             InviteTargetUsername = "";
         }
-        catch (Exception ex) { StatusMessage = $"招待作成失敗: {ex.Message}"; }
+        catch (Exception ex) { if (ReferenceEquals(_api, api)) StatusMessage = $"招待作成失敗: {ex.Message}"; }
     }
 
     // ================================================================

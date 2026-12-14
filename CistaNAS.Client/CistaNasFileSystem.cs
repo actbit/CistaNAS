@@ -875,7 +875,7 @@ public sealed class CistaNasFileSystem : IDokanOperations, IDisposable
 
     public void CloseFile(string fileName, IDokanFileInfo info)
     {
-        if (info.Context is WriteState)
+        if (info.Context is WriteState or PlainReadHandle)
             info.Context = null;
     }
 
@@ -932,7 +932,7 @@ public sealed class CistaNasFileSystem : IDokanOperations, IDisposable
                 }
                 else
                 {
-                    info.Context = plainName;
+                    info.Context = new PlainReadHandle(plainName);
                 }
                 return DokanResult.Success;
             }
@@ -1246,6 +1246,11 @@ public sealed class CistaNasFileSystem : IDokanOperations, IDisposable
         return filled;
     }
 
+    private sealed record PlainReadHandle(string Path)
+    {
+        public FileRangeVersion Version { get; } = new();
+    }
+
     public NtStatus ReadFile(string fileName, byte[] buffer, out int bytesRead, long offset, IDokanFileInfo info)
     {
         bytesRead = 0;
@@ -1258,8 +1263,9 @@ public sealed class CistaNasFileSystem : IDokanOperations, IDisposable
         // 非E2EE モード: Range リクエストで必要な部分のみダウンロード
         if (!_isE2ee)
         {
-            if (info.Context is not string filePath)
+            if (info.Context is not PlainReadHandle read)
                 return DokanResult.InvalidParameter;
+            if (buffer.Length == 0) return DokanResult.Success;
 
             try
             {
@@ -1267,7 +1273,7 @@ public sealed class CistaNasFileSystem : IDokanOperations, IDisposable
                 var data = Task.Run(async () =>
                 {
                     return await CistaNasApiClientFiles.DownloadFileRangeAsync(
-                        _api, _volumeName, filePath, offset, buffer.Length);
+                        _api, _volumeName, read.Path, offset, buffer.Length, version: read.Version);
                 }).GetAwaiter().GetResult();
 
                 Array.Copy(data, 0, buffer, 0, data.Length);
@@ -1596,7 +1602,7 @@ public sealed class CistaNasFileSystem : IDokanOperations, IDisposable
         // 非E2EE モード: ファイルパスから取得
         if (!_isE2ee)
         {
-            var filePath = info.Context as string ?? fileName.TrimStart('\\');
+            var filePath = (info.Context as PlainReadHandle)?.Path ?? fileName.TrimStart('\\');
             try
             {
                 var entries = CistaNasApiClientFiles.ListFilesAsync(_api, _volumeName).GetAwaiter().GetResult();

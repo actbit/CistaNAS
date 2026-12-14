@@ -76,6 +76,20 @@ public sealed class S3StorageProvider : IStorageProvider, IAsyncDisposable
         }
     }
 
+    public async Task<bool> CopyToAsync(string blobPath, Stream destination, CancellationToken ct = default)
+    {
+        try
+        {
+            using var response = await _client.GetObjectAsync(_bucket, FullPath(blobPath), ct);
+            await response.ResponseStream.CopyToAsync(destination, ct);
+            return true;
+        }
+        catch (AmazonS3Exception ex) when (ex.StatusCode == System.Net.HttpStatusCode.NotFound)
+        {
+            return false;
+        }
+    }
+
     public async Task WriteAsync(string blobPath, Stream content, CancellationToken ct = default)
     {
         // 呼び出し側が正しい Position を設定済みの前提。

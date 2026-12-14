@@ -47,6 +47,29 @@ public sealed class LocalStorageProvider : IStorageProvider
         finally { gate.Release(); }
     }
 
+    public async Task<bool> CopyToAsync(string blobPath, Stream destination, CancellationToken ct = default)
+    {
+        string fullPath = ToFullPath(blobPath);
+        var gate = GetBlobGate(fullPath);
+        await gate.WaitAsync(ct);
+        try
+        {
+            FileStream source;
+            try
+            {
+                source = new FileStream(fullPath, FileMode.Open, FileAccess.Read,
+                    FileShare.ReadWrite | FileShare.Delete, 81920, FileOptions.Asynchronous | FileOptions.SequentialScan);
+            }
+            catch (FileNotFoundException) { return false; }
+            catch (DirectoryNotFoundException) { return false; }
+
+            await using (source)
+                await source.CopyToAsync(destination, ct);
+            return true;
+        }
+        finally { gate.Release(); }
+    }
+
     public async Task WriteAsync(string blobPath, Stream content, CancellationToken ct = default)
     {
         string fullPath = ToFullPath(blobPath);

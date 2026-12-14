@@ -269,6 +269,7 @@ Configure under the `CistaNas` section of `appsettings.json`.
 | `Volume:ChunkGcEnabled` | Enable automatic orphan-chunk GC (default true) |
 | `Volume:IntegrityAuditIntervalMinutes` | Background integrity-audit interval (default 15 minutes) |
 | `Volume:IntegrityAuditBatchSize` | Files checked per background-audit cycle (default 32) |
+| `Auth:JwtSecurityStampCacheSeconds` | JWT revocation checks the database on each request by default (0). A positive value is only used for single-process local SQLite; shared database providers ignore it. |
 | `Backup:Enabled` | Enable generation-managed automatic backups (default false) |
 | `Backup:DestinationPath` | Backup destination; relative paths are resolved from `DataRoot`. A separate disk/mount is recommended |
 | `Backup:IntervalHours` | Automatic-backup interval in hours (default 24) |

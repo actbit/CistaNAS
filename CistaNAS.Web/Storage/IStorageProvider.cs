@@ -10,6 +10,17 @@ public interface IStorageProvider
     string RecoveryIdentity => throw new NotSupportedException("This provider must identify its SQLite recovery destination.");
 
     Task<byte[]?> ReadAsync(string blobPath, CancellationToken ct = default);
+
+    /// <summary>Copy an object to the caller-owned stream; return false if its source did not exist.</summary>
+    async Task<bool> CopyToAsync(string blobPath, Stream destination, CancellationToken ct = default)
+    {
+        // Compatibility for custom providers. Built-in providers stream directly.
+        byte[]? data = await ReadAsync(blobPath, ct);
+        if (data is null) return false;
+        await destination.WriteAsync(data, ct);
+        return true;
+    }
+
     Task WriteAsync(string blobPath, Stream content, CancellationToken ct = default);
     Task WriteAtomicAsync(string blobPath, Stream content, CancellationToken ct = default);
     Task DeleteAsync(string blobPath, CancellationToken ct = default);
