@@ -32,10 +32,11 @@ zeroizes temporary exported key material after the adapter is created.
 `CistaNAS.FileSystem/Fuse/LinuxE2eeFuseMountHost` uses `LTRData.FuseDotNet`
 and libfuse3. SMB-like filesystem operations are translated by
 `LinuxE2eeFuseOperations` into `E2eeFuseAdapter`; crypto and catalog code is
-not duplicated in the callback layer. The host uses foreground and
-single-threaded mode by default, does not pass `allow_other` unless explicitly
-requested, and returns `ENOTSUP` for links and client-side ownership/permission
-changes.
+not duplicated in the callback layer. The Linux command runs in the
+foreground and uses independent libfuse workers for unrelated operations.
+The existing generic host uses single-threaded mode; it does not pass
+`allow_other` unless explicitly requested. Links and client-side
+ownership/permission changes are not supported.
 
 The target machine must provide a compatible FUSE3 runtime, kernel FUSE
 support, and a permitted absolute mount point. FUSE itself is not bundled by
@@ -71,7 +72,9 @@ expires), the mount reports a permission error and the terminal tells you
 to unmount and sign in again. It does not save credentials for automatic login.
 
 The command decrypts reads locally and does not create a plaintext transfer
-file. The shared E2EE layer keeps a bounded RAM cache. By default Linux can
+file. Open-file attributes and reads use the same catalog snapshot. That
+does not guarantee that the server retains an old generation indefinitely.
+The shared E2EE layer keeps a bounded RAM cache. By default Linux can
 also use its page cache so applications that read with shared `mmap` work.
 Pass `--direct-io` before the server URL to bypass Linux's file page cache;
 some apps that need shared `mmap` will not work in that mode. Neither mode

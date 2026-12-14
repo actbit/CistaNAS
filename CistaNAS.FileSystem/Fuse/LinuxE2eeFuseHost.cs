@@ -1,3 +1,4 @@
+using System.Runtime.CompilerServices;
 using System.Security.Cryptography;
 using System.Text;
 using FuseDotNet;
@@ -31,9 +32,15 @@ internal sealed class LinuxE2eeFuseOperations : IFuseOperations, IFuseRenameWith
         ref FuseFileInfo info)
     {
         FuseFileStat value = default;
+        // libfuse passes a null file-info pointer for path-based stat.
+        ulong handle = 0;
+        bool useOpenSnapshot = _adapter.Options.ReadOnly && !Unsafe.IsNullRef(ref info)
+            && TryGetHandle(info, out handle);
         PosixResult result = Run(() =>
         {
-            value = ToFuseStat(Wait(_adapter.GetAttrAsync(PathOf(path))));
+            value = ToFuseStat(useOpenSnapshot
+                ? _adapter.GetOpenFileAttr(handle)
+                : Wait(_adapter.GetAttrAsync(PathOf(path))));
             return PosixResult.Success;
         });
         stat = value;
@@ -436,8 +443,10 @@ public sealed class LinuxE2eeFuseMountHost : IE2eeFuseMountHost, IDisposable
         // The default page cache supports shared mmap. Applications that need to opt out
         // of kernel file caching can explicitly request direct I/O.
         using var operations = new LinuxE2eeFuseOperations(adapter, directIo);
-        operations.Mount(["cistanas-e2ee", "-f", "-s", "-o",
-            "ro,nodev,nosuid,noexec", options.MountPoint]);
+        // Use libfuse's worker pool; a slow data request must not block unrelated callbacks.
+        // Do not reuse inode attributes for fstat vs. stat: the former has a handle snapshot.
+        operations.Mount(["cistanas-e2ee", "-f", "-o",
+            "ro,nodev,nosuid,noexec,attr_timeout=0", options.MountPoint]);
     }
 
     public Task MountAsync(E2eeFuseAdapter adapter, E2eeFuseMountOptions options,

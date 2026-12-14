@@ -56,6 +56,31 @@ public sealed class LinuxFuseMountTests
         Assert.Equal(0, fixture.RequestCount);
     }
 
+    [Fact]
+    public async Task OpenFileAttributesUseTheOpenSnapshotWithoutAnotherCatalogRequest()
+    {
+        if (!OperatingSystem.IsLinux()) return;
+        using var fixture = new Fixture();
+        await using var adapter = fixture.CreateAdapter("/");
+        ulong handle = await adapter.OpenAsync(Fixture.Name, write: false, create: false, truncate: false);
+        try
+        {
+            fixture.ReplaceCatalogFile();
+            fixture.ReleaseChunk.TrySetResult();
+            Assert.Equal(Fixture.Payload.Length + 2, (await adapter.GetAttrAsync(Fixture.Name)).Length);
+            int requests = fixture.RequestCount;
+            Assert.Equal(Fixture.Payload.Length, adapter.GetOpenFileAttr(handle).Length);
+            Assert.Equal(requests, fixture.RequestCount);
+            var bytes = new byte[Fixture.Payload.Length];
+            Assert.Equal(bytes.Length, await adapter.ReadAsync(handle, bytes, 0));
+            Assert.Equal(Fixture.Payload, bytes);
+        }
+        finally
+        {
+            await adapter.ReleaseAsync(handle);
+        }
+    }
+
     [KernelFuseFact]
     [Trait("Category", "RequiresKernelFuse")]
     public async Task NativeMountListsAndReadsEncryptedFileAndRejectsWrites()
@@ -83,7 +108,21 @@ public sealed class LinuxFuseMountTests
 
             Assert.Equal([Fixture.Name], Directory.GetFiles(mountPoint.FullName).Select(Path.GetFileName));
             string file = Path.Combine(mountPoint.FullName, Fixture.Name);
-            Assert.Equal(Fixture.Payload, await File.ReadAllBytesAsync(file));
+            // Hold a chunk response open: listing the directory must finish before it is released.
+            var delayedRead = File.ReadAllBytesAsync(file);
+            try
+            {
+                await fixture.FirstChunkRequested.Task.WaitAsync(TimeSpan.FromSeconds(5));
+                var names = await Task.Run(() => Directory.GetFiles(mountPoint.FullName))
+                    .WaitAsync(TimeSpan.FromSeconds(4));
+                Assert.Equal([Fixture.Name], names.Select(Path.GetFileName));
+                Assert.False(delayedRead.IsCompleted);
+            }
+            finally
+            {
+                fixture.ReleaseChunk.TrySetResult();
+                Assert.Equal(Fixture.Payload, await delayedRead.WaitAsync(TimeSpan.FromSeconds(5)));
+            }
             using (var opened = new FileStream(file, FileMode.Open, FileAccess.Read, FileShare.Read, bufferSize: 1))
             {
                 Assert.Equal(2L, opened.Seek(2, SeekOrigin.Begin));
@@ -95,6 +134,15 @@ public sealed class LinuxFuseMountTests
                 var bytes = new byte[Fixture.Payload.Length];
                 Assert.Equal(bytes.Length, view.ReadArray(0, bytes, 0, bytes.Length));
                 Assert.Equal(Fixture.Payload, bytes);
+            }
+            using (var opened = new FileStream(file, FileMode.Open, FileAccess.Read, FileShare.Read, bufferSize: 1))
+            {
+                fixture.ReplaceCatalogFile();
+                Assert.Equal(Fixture.Payload.Length + 2, new FileInfo(file).Length);
+                Assert.Equal(Fixture.Payload.Length, opened.Length);
+                var oldBytes = new byte[Fixture.Payload.Length];
+                opened.ReadExactly(oldBytes);
+                Assert.Equal(Fixture.Payload, oldBytes);
             }
             Assert.False(File.Exists(Path.Combine(mountPoint.FullName, "missing.txt")));
             var error = await Record.ExceptionAsync(() => File.WriteAllTextAsync(Path.Combine(mountPoint.FullName, "new.txt"), "no"));
@@ -153,13 +201,16 @@ public sealed class LinuxFuseMountTests
             _handler = new SampleHandler(entry, encrypted);
             var authorization = new MountAuthorizationHandler(_handler, Diagnostics.Add);
             authorization.BeginMountedRequests();
-            _http = new HttpClient(authorization) { BaseAddress = new Uri("https://unit.test"), Timeout = TimeSpan.FromSeconds(3) };
+            _http = new HttpClient(authorization) { BaseAddress = new Uri("https://unit.test"), Timeout = TimeSpan.FromSeconds(15) };
             _fileSystem = new E2eeFileSystem(new CistaNasApiClient(_http), "docs", 4096, keys,
                 new E2eeFileSystemOptions { CatalogCacheDuration = TimeSpan.Zero });
         }
 
         public int RequestCount => _handler.RequestCount;
+        public TaskCompletionSource FirstChunkRequested => _handler.FirstChunkRequested;
+        public TaskCompletionSource ReleaseChunk => _handler.ReleaseChunk;
         public void RejectSession() => _handler.RejectSession = true;
+        public void ReplaceCatalogFile() => _handler.ReplaceCatalogFile();
 
         public E2eeFuseAdapter CreateAdapter(string path)
             => new(_fileSystem, new E2eeFuseMountOptions { MountPoint = path, ReadOnly = true });
@@ -171,27 +222,49 @@ public sealed class LinuxFuseMountTests
         }
     }
 
-    private sealed class SampleHandler(E2eeFileEntry entry, byte[] chunk) : HttpMessageHandler
+    private sealed class SampleHandler : HttpMessageHandler
     {
         public int RequestCount;
         public volatile bool RejectSession;
+        public TaskCompletionSource FirstChunkRequested { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public TaskCompletionSource ReleaseChunk { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private readonly E2eeFileEntry _originalEntry;
+        private readonly byte[] _chunk;
+        private volatile E2eeFileEntry _currentEntry;
 
-        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
+        public SampleHandler(E2eeFileEntry entry, byte[] chunk)
+            => (_originalEntry, _currentEntry, _chunk) = (entry, entry, chunk);
+
+        public void ReplaceCatalogFile() => _currentEntry = new E2eeFileEntry
+        {
+            FileId = "replacement", EncryptedName = _originalEntry.EncryptedName,
+            EncryptedLength = _originalEntry.EncryptedLength + 2, ChunkCount = _originalEntry.ChunkCount,
+            CreatedAt = _originalEntry.CreatedAt, ModifiedAt = _originalEntry.ModifiedAt.AddSeconds(1),
+        };
+
+        protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
         {
             Interlocked.Increment(ref RequestCount);
             if (RejectSession)
-                return Task.FromResult(new HttpResponseMessage(HttpStatusCode.Unauthorized));
+                return new HttpResponseMessage(HttpStatusCode.Unauthorized);
             if (request.Method != HttpMethod.Get)
                 throw new InvalidOperationException("The read-only mount must not mutate remote data.");
 
-            HttpContent content = request.RequestUri!.AbsolutePath switch
+            string path = request.RequestUri!.AbsolutePath;
+            if (path == "/api/v1/e2ee/docs/download-chunk/file/0")
             {
-                "/api/v1/e2ee/docs/entries" => JsonContent.Create(new E2eeListEntriesResponse { Files = [entry] }),
-                "/api/v1/e2ee/docs/download-chunk/file/0" => new ByteArrayContent(chunk),
-                "/api/v1/e2ee/docs/chunk-hash/file/0" => JsonContent.Create(new { hash = Convert.ToHexString(SHA256.HashData(chunk)), revision = 0 }),
+                FirstChunkRequested.TrySetResult();
+                await ReleaseChunk.Task.WaitAsync(ct);
+            }
+
+            HttpContent content = path switch
+            {
+                "/api/v1/e2ee/docs/entries" => JsonContent.Create(new E2eeListEntriesResponse { Files = [_currentEntry] }),
+                "/api/v1/e2ee/docs/download-chunk/file/0" => new ByteArrayContent(_chunk),
+                "/api/v1/e2ee/docs/chunk-hash/file/0" => JsonContent.Create(new { hash = Convert.ToHexString(SHA256.HashData(_chunk)), revision = 0 }),
                 _ => throw new InvalidOperationException($"Unexpected endpoint: {request.RequestUri.AbsolutePath}"),
             };
-            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK) { Content = content });
+            return new HttpResponseMessage(HttpStatusCode.OK) { Content = content };
         }
     }
 }

@@ -59,6 +59,12 @@ public sealed class E2eeFuseAdapter : IAsyncDisposable
         return ToStat(entry);
     }
 
+    internal E2eeFuseStat GetOpenFileAttr(ulong handle)
+    {
+        ThrowIfDisposed();
+        return ToStat(GetHandle(handle).File.GetReadSnapshot());
+    }
+
     public async Task<IReadOnlyList<E2eeFuseDirectoryEntry>> ReadDirAsync(
         string path, CancellationToken ct = default)
     {

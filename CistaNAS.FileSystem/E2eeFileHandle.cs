@@ -69,6 +69,17 @@ public sealed class E2eeFileHandle : IAsyncDisposable, IDisposable
         }
     }
 
+    internal E2eeFileSystemEntry GetReadSnapshot()
+    {
+        // Read-only handles keep the cloned catalog entry for their entire lifetime.
+        // Do not resolve the current path here: it may now refer to a different file.
+        var entry = !_writable ? _entry : null;
+        if (entry is null)
+            throw new InvalidOperationException("A read-only file snapshot is required.");
+        return new E2eeFileSystemEntry(_name, _path, entry.FileId, false, Length,
+            entry.CreatedAt, entry.ModifiedAt);
+    }
+
     internal void MarkTruncatedAtOpen()
     {
         if (!_writable) throw new UnauthorizedAccessException("書き込み権限がありません。");
