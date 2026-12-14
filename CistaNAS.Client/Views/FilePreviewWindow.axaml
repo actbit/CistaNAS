@@ -1,5 +1,5 @@
 <Window xmlns="https://github.com/avaloniaui" xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
-        xmlns:vm="using:CistaNAS.Client.ViewModels" x:Class="CistaNAS.Client.Views.FilePreviewWindow"
+        xmlns:vm="using:CistaNAS.Client.ViewModels" xmlns:local="using:CistaNAS.Client.Views" x:Class="CistaNAS.Client.Views.FilePreviewWindow"
         x:DataType="vm:FilePreviewViewModel" Title="CistaNAS Viewer" Width="960" Height="700">
   <Grid Margin="16" RowDefinitions="Auto,*,Auto" ColumnDefinitions="260,*">
     <StackPanel Grid.ColumnSpan="2" Orientation="Horizontal" Spacing="12" Margin="0,0,0,12">
@@ -12,10 +12,24 @@
         <ListBox.ItemTemplate><DataTemplate><TextBlock Text="{Binding Label}" /></DataTemplate></ListBox.ItemTemplate>
       </ListBox>
     </DockPanel>
-    <Grid Grid.Row="1" Grid.Column="1">
+    <Grid Grid.Row="1" Grid.Column="1" RowDefinitions="*,Auto">
       <Image Source="{Binding Image}" Stretch="Uniform" />
+      <local:WindowsVideoPreview x:Name="VideoSurface" Input="{Binding Video}"
+                IsVisible="{Binding Video, Converter={x:Static ObjectConverters.IsNotNull}}" />
       <TextBox Text="{Binding Text, Mode=OneWay}" IsReadOnly="True" AcceptsReturn="True"
                IsVisible="{Binding Text, Converter={x:Static StringConverters.IsNotNullOrEmpty}}" />
+      <StackPanel Grid.Row="1" Orientation="Horizontal" Spacing="8" HorizontalAlignment="Center"
+                  IsVisible="{Binding PageLabel, Converter={x:Static StringConverters.IsNotNullOrEmpty}}">
+        <Button Content="前のページ" Command="{Binding PreviousPageCommand}" />
+        <TextBlock Text="{Binding PageLabel}" VerticalAlignment="Center" />
+        <Button Content="次のページ" Command="{Binding NextPageCommand}" />
+      </StackPanel>
+      <StackPanel Grid.Row="1" Orientation="Horizontal" Spacing="8" HorizontalAlignment="Center"
+                  IsVisible="{Binding Video, Converter={x:Static ObjectConverters.IsNotNull}}">
+        <Button Content="−10秒" Click="VideoBack" />
+        <Button Content="再生 / 一時停止" Click="ToggleVideo" />
+        <Button Content="+10秒" Click="VideoForward" />
+      </StackPanel>
     </Grid>
     <TextBlock Grid.Row="2" Grid.ColumnSpan="2" Text="{Binding Status}" TextWrapping="Wrap" Margin="0,12,0,0" />
   </Grid>

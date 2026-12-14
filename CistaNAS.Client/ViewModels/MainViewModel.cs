@@ -1,3 +1,4 @@
+using CistaNAS.FileSystem;
 using System.Collections.ObjectModel;
 using System.Net.Http;
 using System.Security.Cryptography;
@@ -14,6 +15,7 @@ namespace CistaNAS.Client.ViewModels;
 public partial class MainViewModel : ObservableObject
 {
     public event Action<string?>? ViewerClosing;
+    internal event Action<string, RemoteFilePreviewService>? ViewerOpened;
     // ---- ログイン ----
     [ObservableProperty] private string _serverUrl = "https://localhost:5001";
     [ObservableProperty] private string _username = "";
@@ -43,6 +45,11 @@ public partial class MainViewModel : ObservableObject
     [ObservableProperty] private string _selectedDriveLetter = "Z:";
     [ObservableProperty] private string _volumePassword = "";
     [ObservableProperty] private bool _showMountDialog;
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(VolumeOpenLabel))]
+    private bool _openingViewer;
+
+    public string VolumeOpenLabel => OpeningViewer ? "閲覧" : "マウント";
 
     // 共有
     [ObservableProperty] private bool _showShareDialog;
@@ -409,8 +416,41 @@ public partial class MainViewModel : ObservableObject
     private void ShowMount()
     {
         if (SelectedVolume is null) return;
+        OpeningViewer = false;
         VolumePassword = "";
         ShowMountDialog = true;
+    }
+
+    internal void ShowViewer()
+    {
+        if (SelectedVolume is null || !IsLoggedIn) return;
+        OpeningViewer = true;
+        VolumePassword = "";
+        ShowMountDialog = true;
+    }
+
+    private async Task OpenViewerAsync(VolumeItem volume, CistaNasApiClient api)
+    {
+        E2eeFileSystem? fs = null;
+        if (volume.IsE2ee)
+            fs = await MountService.OpenE2eeFileSystemAsync(volume.Name, api, Username, VolumePassword, E2eePassword);
+        else if (!volume.IsMounted)
+            await CistaNasApiClientVolumes.MountVolumeAsync(api, volume.Name, VolumePassword);
+
+        var source = new RemoteFilePreviewService(api, volume.Name, fs);
+        var open = ViewerOpened;
+        if (!IsLoggedIn || _api != api || !ShowMountDialog || open is null)
+        {
+            source.Dispose();
+            return;
+        }
+        try
+        {
+            VolumePassword = "";
+            ShowMountDialog = false;
+            open(volume.Name, source);
+        }
+        catch { source.Dispose(); throw; }
     }
 
     [RelayCommand]
@@ -418,9 +458,16 @@ public partial class MainViewModel : ObservableObject
     {
         if (_api is null || SelectedVolume is null) return;
         IsBusy = true;
-        StatusMessage = "マウント中...";
+        bool preview = OpeningViewer;
+        StatusMessage = preview ? "閲覧の準備中..." : "マウント中...";
         try
         {
+            if (preview)
+            {
+                await OpenViewerAsync(SelectedVolume, _api);
+                if (IsLoggedIn) StatusMessage = "アプリ内の閲覧を開きました。";
+                return;
+            }
             if (SelectedVolume.IsE2ee)
             {
                 await _mountService.MountE2eeAsync(SelectedVolume.Name, SelectedDriveLetter, _api, Username, VolumePassword, E2eePassword);
@@ -438,7 +485,7 @@ public partial class MainViewModel : ObservableObject
             ShowMountDialog = false;
             await RefreshVolumesAsync();
         }
-        catch (Exception ex) { StatusMessage = $"マウント失敗: {ex.Message}"; }
+        catch (Exception ex) { StatusMessage = $"{(preview ? "閲覧" : "マウント")}失敗: {ex.Message}"; }
         finally { IsBusy = false; }
     }
 

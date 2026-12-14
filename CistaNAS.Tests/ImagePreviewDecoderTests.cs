@@ -40,4 +40,23 @@ public sealed class ImagePreviewDecoderTests
         var error = Assert.Throws<InvalidDataException>(() => ImagePreviewDecoder.Decode(png));
         Assert.Contains("画素数", error.Message);
     }
+
+    [Fact]
+    public void PdfPreviewRendersTheRequestedPageWithBoundedDimensions()
+    {
+        using var pdf = new MemoryStream();
+        using (var document = SKDocument.CreatePdf(pdf))
+        {
+            document.BeginPage(400, 600).Clear(SKColors.White);
+            document.EndPage();
+            document.BeginPage(600, 400).Clear(SKColors.Blue);
+            document.EndPage();
+            document.Close();
+        }
+
+        var rendered = PdfPreviewDecoder.Render(pdf.ToArray(), 1);
+        using var image = rendered.Image;
+        Assert.Equal(2, rendered.Count);
+        Assert.Equal(new PixelSize(1600, 1066), image.PixelSize);
+    }
 }

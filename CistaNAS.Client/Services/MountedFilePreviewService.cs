@@ -38,7 +38,7 @@ public sealed class MountedFilePreviewService : IMountedFilePreviewService
     }
 
     public static bool IsImage(string name) => Path.GetExtension(name).ToLowerInvariant() is
-        ".png" or ".jpg" or ".jpeg" or ".gif" or ".bmp" or ".webp";
+        ".png" or ".jpg" or ".jpeg" or ".gif" or ".bmp" or ".webp" or ".ico" or ".avif";
     public static bool IsText(string name) => Path.GetExtension(name).ToLowerInvariant() is
         ".txt" or ".md" or ".json" or ".csv" or ".log" or ".xml" or ".yaml" or ".yml" or ".cs";
 

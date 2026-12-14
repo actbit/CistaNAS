@@ -26,7 +26,14 @@ public sealed class MountService
         if (_mounted.ContainsKey(volumeName))
             throw new InvalidOperationException($"ボリューム '{volumeName}' は既にマウントされています。");
 
-        // E2EE ボリュームのサーバー側マウント（アクセス権チェック）
+        var fileSystem = await OpenE2eeFileSystemAsync(volumeName, api, username, password, e2eePassword);
+        await MountDokanAsync(volumeName, driveLetter, new CistaNasE2eeDokanFileSystem(fileSystem));
+    }
+
+    internal static async Task<E2eeFileSystem> OpenE2eeFileSystemAsync(string volumeName,
+        CistaNasApiClient api, string username, string password, string e2eePassword)
+    {
+        // Verify access and negotiate the protocol, without invoking the OS driver.
         await api.MountAsync(volumeName);
 
         // 共有 v2: GroupKey wraps を取得してアンラップ（KeyEpoch ≥ 1 が v2 ボリューム）
@@ -45,9 +52,7 @@ public sealed class MountService
                     byte[] masterKey = UnwrapPasswordWrappedKey(wkInfo, username, password);
                     try
                     {
-                        var fs = CreateE2eeFileSystem(api, masterKey, volumeName, wkInfo.ChunkSize, v2);
-                        await MountDokanAsync(volumeName, driveLetter, fs);
-                        return;
+                        return CreateE2eeFileSystem(api, masterKey, volumeName, wkInfo.ChunkSize, v2);
                     }
                     finally
                     {
@@ -55,10 +60,7 @@ public sealed class MountService
                     }
                 }
 
-                var fsMember = CreateE2eeFileSystem(api, masterKey: null, volumeName,
-                    chunkSize: wkInfo.ChunkSize > 0 ? wkInfo.ChunkSize : 1048576, v2);
-                await MountDokanAsync(volumeName, driveLetter, fsMember);
-                return;
+                return CreateE2eeFileSystem(api, masterKey: null, volumeName, wkInfo.ChunkSize, v2);
             }
             finally
             {
@@ -108,8 +110,7 @@ public sealed class MountService
 
         try
         {
-            var fsV1 = CreateE2eeFileSystem(api, masterKeyV1, volumeName, wkV1.ChunkSize, v2: null);
-            await MountDokanAsync(volumeName, driveLetter, fsV1);
+            return CreateE2eeFileSystem(api, masterKeyV1, volumeName, wkV1.ChunkSize, v2: null);
         }
         finally
         {
@@ -241,7 +242,7 @@ public sealed class MountService
         await MountDokanAsync(volumeName, driveLetter, fs);
     }
 
-    private static CistaNasE2eeDokanFileSystem CreateE2eeFileSystem(CistaNasApiClient api, byte[]? masterKey,
+    private static E2eeFileSystem CreateE2eeFileSystem(CistaNasApiClient api, byte[]? masterKey,
         string volumeName, int chunkSize, E2eeV2VolumeState? v2)
     {
         if (chunkSize <= 0) chunkSize = 1048576;
@@ -259,7 +260,7 @@ public sealed class MountService
                 exported = v2.ExportGroupKeys().ToDictionary(pair => pair.Key, pair => pair.Value);
                 keyRing = new E2eeKeyRing(masterKey, v2.VolumeIdString, exported) { UseChaCha20 = api.UsesChaCha20(volumeName) };
             }
-            return new CistaNasE2eeDokanFileSystem(new E2eeFileSystem(api, volumeName, chunkSize, keyRing));
+            return new E2eeFileSystem(api, volumeName, chunkSize, keyRing);
         }
         finally
         {

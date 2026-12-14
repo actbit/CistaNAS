@@ -29,7 +29,7 @@ public sealed class ViewerLifecycleRegressionTests
         await old;
         Assert.Equal("/", vm.Location);
         Assert.Equal("current.txt", Assert.Single(vm.Items).Name);
-        Assert.Equal("画像・テキストを選択してください。", vm.Status);
+        Assert.Equal("写真・動画・PDF・テキストを選択してください。", vm.Status);
     }
 
     [Fact]

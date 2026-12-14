@@ -13,15 +13,33 @@ public partial class MainWindow : Window
         InitializeComponent();
     }
 
-    private void OpenViewer(object? sender, RoutedEventArgs e)
+    private MainViewModel? _viewerModel;
+
+    protected override void OnDataContextChanged(EventArgs e)
     {
-        if (DataContext is not MainViewModel vm || vm.SelectedVolume is not { IsMounted: true } volume) return;
+        if (_viewerModel is not null) _viewerModel.ViewerOpened -= ShowFilePreview;
+        _viewerModel = DataContext as MainViewModel;
+        if (_viewerModel is not null) _viewerModel.ViewerOpened += ShowFilePreview;
+        base.OnDataContextChanged(e);
+    }
+
+    protected override void OnClosed(EventArgs e)
+    {
+        if (_viewerModel is not null) _viewerModel.ViewerOpened -= ShowFilePreview;
+        base.OnClosed(e);
+    }
+
+    private void OpenViewer(object? sender, RoutedEventArgs e) => _viewerModel?.ShowViewer();
+
+    private void ShowFilePreview(string volume, RemoteFilePreviewService source)
+    {
+        if (_viewerModel is not MainViewModel vm) { source.Dispose(); return; }
         var viewer = new FilePreviewWindow
         {
-            Title = $"CistaNAS Viewer — {volume.Name}",
-            DataContext = new FilePreviewViewModel(new MountedFilePreviewService(volume.MountPoint))
+            Title = $"CistaNAS Viewer — {volume}",
+            DataContext = new FilePreviewViewModel(source)
         };
-        void CloseViewer(string? name) { if (name is null || name == volume.Name) viewer.Close(); }
+        void CloseViewer(string? name) { if (name is null || name == volume) viewer.Close(); }
         void CloseWithOwner(object? _, EventArgs __) => viewer.Close();
         vm.ViewerClosing += CloseViewer;
         Closed += CloseWithOwner;
