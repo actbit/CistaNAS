@@ -114,6 +114,69 @@ public class MobileAppE2ETests(AspireFixture fixture)
     }
 
     [Fact]
+    public async Task PersonalE2ee_UnmountedRetryAfterWrongPasswordReadsOriginalFile()
+    {
+        using var first = CreateApp();
+        var volumes = await LoginAsync(first);
+        string name = $"m-remount-{Guid.NewGuid():N}";
+        volumes.CreateVolumeCommand.Execute(null);
+        var create = Assert.IsAssignableFrom<CreateVolumeViewModel>(first.Navigation.Current);
+        create.VolumeName = name;
+        create.Password = VolumePassword;
+        create.PasswordConfirm = VolumePassword;
+        create.IsE2ee = true;
+        await create.CreateCommand.ExecuteAsync(null);
+        Assert.Null(create.Error);
+        await WaitIdleAsync(volumes, "created-personal-volume");
+
+        var created = Assert.Single(volumes.Volumes, item => item.Name == name);
+        volumes.OpenVolumeCommand.Execute(created);
+        volumes.MountPassword = VolumePassword;
+        await volumes.ConfirmMountCommand.ExecuteAsync(null);
+        Assert.Null(volumes.Error);
+        await WaitIdleAsync(Assert.IsType<FileBrowserViewModel>(first.Navigation.Current), "initial-files");
+        string expected = new('x', 4097);
+        byte[] bytes = Encoding.UTF8.GetBytes(expected);
+        using (var input = new MemoryStream(bytes))
+            await first.Transfer.UploadAsync(name, "remount.txt", input, bytes.Length);
+
+        // An explicit server lock gives the same unmounted state (without
+        // restarting the shared test host for all test classes).
+        await first.Session.Api.LockVolumeAsync(name);
+        var existingView = await GoBackAsync<VolumesViewModel>(first, "reload-unmounted-volume");
+        var cachedKeyVolume = Assert.Single(existingView.Volumes, item => item.Name == name);
+        Assert.False(cachedKeyVolume.IsMounted);
+        Assert.True(first.E2ee.HasKey(name));
+        existingView.OpenVolumeCommand.Execute(cachedKeyVolume);
+        Assert.True(existingView.IsMountPromptVisible);
+        existingView.CancelMountCommand.Execute(null);
+
+        using var second = CreateApp();
+        var fresh = await LoginAsync(second);
+        var unmounted = Assert.Single(fresh.Volumes, item => item.Name == name);
+        Assert.False(unmounted.IsMounted);
+        fresh.OpenVolumeCommand.Execute(unmounted);
+        fresh.MountPassword = "deliberately-wrong-test-password";
+        await fresh.ConfirmMountCommand.ExecuteAsync(null);
+        Assert.NotNull(fresh.Error);
+        Assert.False(second.E2ee.HasKey(name));
+        Assert.True(fresh.IsMountPromptVisible);
+        Assert.Same(fresh, second.Navigation.Current);
+
+        fresh.MountPassword = VolumePassword;
+        await fresh.ConfirmMountCommand.ExecuteAsync(null);
+        Assert.Null(fresh.Error);
+        Assert.True(second.E2ee.HasKey(name));
+        var browser = Assert.IsAssignableFrom<FileBrowserViewModel>(second.Navigation.Current);
+        await WaitIdleAsync(browser, "remounted-files");
+        var file = Assert.Single(browser.Items, item => item.Name == "remount.txt");
+        browser.OpenItemCommand.Execute(file);
+        var reader = Assert.IsAssignableFrom<TextViewerViewModel>(second.Navigation.Current);
+        await WaitIdleAsync(reader, "decrypt-after-remount");
+        Assert.Equal(expected, reader.Content);
+    }
+
+    [Fact]
     public async Task Onboarding_E2eeVolume_FullFlow()
     {
         using AppServices app = CreateApp();

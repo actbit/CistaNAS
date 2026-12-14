@@ -102,7 +102,8 @@ public sealed partial class VolumesViewModel(AppServices app) : SessionViewModel
     {
         CancelMount();
         bool needsKey = IsE2ee(volume)
-            ? !app.E2ee.HasKey(volume.Name) && !app.E2ee.HasV2State(volume.Name)
+            ? (!volume.IsMounted && !CistaNasApiClient.IsGroupVolume(volume.Name))
+              || (!app.E2ee.HasKey(volume.Name) && !app.E2ee.HasV2State(volume.Name))
             : !volume.IsMounted;
         if (needsKey)
         {
@@ -246,6 +247,14 @@ public sealed partial class VolumesViewModel(AppServices app) : SessionViewModel
         }
 
         // v1 パス (従来方式)
+        // The personal wrapped-key endpoint requires the server's ciphertext-only volume
+        // to be mounted. Do this before fetching the key, never before authorizing the session.
+        bool mountPersonalFirst = !CistaNasApiClient.IsGroupVolume(volume.Name) && !volume.IsMounted;
+        if (mountPersonalFirst)
+        {
+            await EnsurePersonalE2eeTransportMountedAsync(volume.Name, operation);
+            operation.EnsureCurrent();
+        }
         WrappedKeyInfo wkV1 = await app.Session.Api.GetWrappedKeyAsync(volume.Name, username, ct);
         operation.EnsureCurrent();
 
@@ -282,7 +291,7 @@ public sealed partial class VolumesViewModel(AppServices app) : SessionViewModel
 
         try
         {
-            if (!volume.IsMounted)
+            if (!volume.IsMounted && !mountPersonalFirst)
                 await app.Session.Api.MountAsync(volume.Name, ct);
             operation.Commit(() =>
             {
@@ -291,6 +300,31 @@ public sealed partial class VolumesViewModel(AppServices app) : SessionViewModel
             });
         }
         finally { Array.Clear(masterKeyV1); }
+    }
+
+    private async Task EnsurePersonalE2eeTransportMountedAsync(string volumeName, ClientSessionOperation operation)
+    {
+        var ct = operation.Cancellation;
+        var api = app.Session.Api;
+        async Task<bool> IsMountedAsync()
+        {
+            var volumes = await api.ListVolumesAsync(ct);
+            operation.EnsureCurrent();
+            return volumes.Any(v => v.Name == volumeName && v.IsMounted);
+        }
+
+        // A previous wrong local password or another client can have mounted it
+        // after this screen's volume snapshot was loaded.
+        if (await IsMountedAsync()) return;
+        try
+        {
+            await api.MountAsync(volumeName, ct);
+        }
+        catch (HttpRequestException ex) when (ex.StatusCode == System.Net.HttpStatusCode.BadRequest)
+        {
+            // Concurrent mount is only success if the same volume is now mounted.
+            if (!await IsMountedAsync()) throw;
+        }
     }
 
     [RelayCommand]
