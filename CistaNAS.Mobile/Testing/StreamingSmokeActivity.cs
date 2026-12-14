@@ -43,6 +43,8 @@ public sealed class StreamingSmokeActivity : Activity
             }
             string cache = Application.Context.CacheDir!.AbsolutePath;
             var before = Directory.GetFiles(cache, "*", SearchOption.AllDirectories).ToHashSet();
+            await TestEncryptedReadIntegrityAsync();
+            await TestServerReplacementReadIntegrityAsync();
             await TestImageLifecycleAsync();
             await TestMediaAsync("tone.wav", MakeWave());
             await TestMediaAsync("clip.mp4", await LoadVideoAsync());
@@ -116,16 +118,121 @@ public sealed class StreamingSmokeActivity : Activity
 
     private sealed class ImageHandler(byte[] bytes) : HttpMessageHandler
     {
+        private System.Net.Http.Headers.EntityTagHeaderValue _tag = new("\"portrait-fixture\"");
+        public bool RejectedPreviousVersion { get; private set; }
+
+        public void Replace(byte[] updated)
+        {
+            bytes = updated;
+            _tag = new("\"edited-fixture\"");
+        }
+
         protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
         {
             ct.ThrowIfCancellationRequested();
+            if (request.Headers.IfMatch.Count > 0 && !request.Headers.IfMatch.Contains(_tag))
+            {
+                RejectedPreviousVersion = true;
+                return Task.FromResult(new HttpResponseMessage(HttpStatusCode.PreconditionFailed));
+            }
+
             var range = request.Headers.Range!.Ranges.Single();
             long from = range.From!.Value, to = range.To!.Value;
             var response = new HttpResponseMessage(HttpStatusCode.PartialContent)
             { Content = new ByteArrayContent(bytes[(int)from..((int)to + 1)]) };
             response.Content.Headers.ContentRange = new System.Net.Http.Headers.ContentRangeHeaderValue(from, to, bytes.Length);
+            response.Headers.ETag = _tag;
             return Task.FromResult(response);
         }
+    }
+
+    private static async Task TestEncryptedReadIntegrityAsync()
+    {
+        byte[] buffer = new byte[4099];
+        try
+        {
+            foreach (int size in new[] { 0, 1, 1023, 1024, 1025, ReadOnlyFileContent.MaxReadBytes + 1 })
+            {
+                byte[] input = new byte[size];
+                for (int i = 0; i < input.Length; i++)
+                    input[i] = (byte)(i % 251);
+                byte[] expected = SHA256.HashData(input);
+
+                using var fixture = await Fixture.CreateAsync("integrity.bin", input);
+                if (fixture.Content.Length != size)
+                    throw new IOException($"Encrypted fixture length differs at {size} bytes");
+
+                using var actual = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+                long offset = 0;
+                while (offset < size)
+                {
+                    int read = await fixture.Content.ReadAsync(offset, buffer);
+                    if (read <= 0)
+                        throw new EndOfStreamException($"Encrypted fixture ended early at {offset}/{size}");
+                    actual.AppendData(buffer, 0, read);
+                    offset += read;
+                }
+
+                if (offset != size || !CryptographicOperations.FixedTimeEquals(expected, actual.GetHashAndReset()))
+                    throw new IOException($"Encrypted fixture SHA-256 differs at {size} bytes");
+                if (await fixture.Content.ReadAsync(size, buffer) != 0)
+                    throw new IOException($"Encrypted fixture read returned bytes past EOF at {size}");
+
+                if (size > 1024)
+                {
+                    int read = await fixture.Content.ReadAsync(1023, buffer.AsMemory(0, 3));
+                    if (read != Math.Min(size - 1023, 3))
+                        throw new IOException($"Encrypted fixture boundary read has the wrong length at {size}");
+                    for (int i = 0; i < read; i++)
+                        if (buffer[i] != (byte)((1023 + i) % 251))
+                            throw new IOException($"Encrypted fixture boundary read differs at {1023 + i}");
+                }
+            }
+        }
+        finally { CryptographicOperations.ZeroMemory(buffer); }
+
+        Log.Info("CistaNASSmoke", "PASS encrypted SHA-256, zero-byte file, chunk boundaries and EOF");
+    }
+
+    private static async Task TestServerReplacementReadIntegrityAsync()
+    {
+        byte[] original = Enumerable.Repeat((byte)23, 65537).ToArray();
+        byte[] edited = Enumerable.Repeat((byte)51, original.Length).ToArray();
+        edited[1024] = 87;
+        using var handler = new ImageHandler(original);
+        using var http = new HttpClient(handler, disposeHandler: false) { BaseAddress = new Uri("http://test/") };
+        using var session = new E2eeSession();
+        var service = new StreamingFileService(new CistaNasApiClient(http), session);
+        var metadata = new FileMetadata { Name = "edited.bin", Length = original.Length };
+
+        using var pinned = service.OpenServerFile("vol", metadata.Name, metadata, default);
+        byte[] probe = new byte[4099];
+        try
+        {
+            int read = await pinned.ReadAsync(0, probe);
+            if (read != probe.Length || !probe.SequenceEqual(original.AsSpan(0, read).ToArray()))
+                throw new IOException("Original fixture bytes differ");
+
+            handler.Replace(edited);
+            bool rejected = false;
+            try { await pinned.ReadAsync(1024, probe); }
+            catch (IOException) { rejected = true; }
+            if (!rejected || !handler.RejectedPreviousVersion || probe.Any(value => value != 0))
+                throw new IOException("An open Android preview accepted bytes from a different file version");
+
+            using var reopened = service.OpenServerFile("vol", metadata.Name, metadata, default);
+            using var sha = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+            long offset = 0;
+            while ((read = await reopened.ReadAsync(offset, probe)) > 0)
+            {
+                sha.AppendData(probe, 0, read);
+                offset += read;
+            }
+            if (offset != edited.Length || !CryptographicOperations.FixedTimeEquals(SHA256.HashData(edited), sha.GetHashAndReset()))
+                throw new IOException("Reopened Android preview does not match the edited fixture");
+        }
+        finally { CryptographicOperations.ZeroMemory(probe); }
+        Log.Info("CistaNASSmoke", "PASS same-size server replacement, old preview rejected, reopened SHA-256 matches");
     }
 
     private async Task TestMediaAsync(string name, byte[] bytes)
