@@ -196,7 +196,9 @@ public sealed class AutoBackupService : BackgroundService
 
             // Cloud SQLite はローカルの dirty DB を先に cloud object へ反映してから
             // 一覧を取得する。反映できない場合はバックアップ全体を失敗扱いにする。
-            if (_cloudSqliteSync is not null)
+            string? cloudDatabaseBlob = _cloudSqliteSync is null
+                ? null : NormalizeBlobPath(_cloudSqliteSync.DatabaseBlobKey);
+            if (_cloudSqliteSync is not null && _options.Backup.IncludeDatabase)
                 await _cloudSqliteSync.UploadIfDirtyAsync(ct);
 
             // ローカル volume.dat をコピーする間は、VolumeService のI/O追跡を使って
@@ -214,7 +216,9 @@ public sealed class AutoBackupService : BackgroundService
             {
                 ct.ThrowIfCancellationRequested();
                 string normalized = NormalizeBlobPath(blob);
-                if (ShouldSkipBlob(normalized, localDatabaseRelativePath))
+                bool isCloudDatabase = string.Equals(normalized, cloudDatabaseBlob, StringComparison.Ordinal);
+                if ((isCloudDatabase && !_options.Backup.IncludeDatabase)
+                    || ShouldSkipBlob(normalized, localDatabaseRelativePath))
                     continue;
 
                 string storedPath = Path.Combine("objects", normalized.Replace('/', Path.DirectorySeparatorChar));
@@ -227,6 +231,7 @@ public sealed class AutoBackupService : BackgroundService
                 entries.Add(new BackupFileEntry("storage", normalized, storedPath.Replace('\\', '/'), length, hash));
                 objectCount++;
                 totalBytes = checked(totalBytes + length);
+                databaseIncluded |= isCloudDatabase;
             }
 
             IReadOnlyList<BackupFileEntry> volumeDataEntries =
@@ -249,14 +254,12 @@ public sealed class AutoBackupService : BackgroundService
                     totalBytes = checked(totalBytes + dbEntry.Length);
                 }
             }
-            else if (_cloudSqliteSync is not null && _options.Backup.IncludeDatabase)
+            else if (cloudDatabaseBlob is not null && _options.Backup.IncludeDatabase && !databaseIncluded)
             {
-                // CloudSqliteSync は上の UploadIfDirtyAsync が成功しており、DB blob は
-                // 通常の storage entry として manifest に含まれる。
-                databaseIncluded = true;
+                _logger.LogWarning("クラウド SQLite の DB オブジェクトがスナップショットに含まれませんでした。");
             }
             else if (_options.Backup.IncludeDatabase
-                && !string.Equals(_options.Database.Provider, "sqlite", StringComparison.OrdinalIgnoreCase))
+                && string.Equals(_options.Database.Provider, "postgresql", StringComparison.OrdinalIgnoreCase))
             {
                 // PostgreSQL はアプリから pg_dump を実行せず、ボリュームのバックアップ
                 // と外部DBバックアップを混同しないよう manifest/status で明示する。
@@ -500,6 +503,9 @@ public sealed class AutoBackupService : BackgroundService
 
     private string? GetLocalDatabaseRelativePath()
     {
+        // Remote object storage does not include files from the local data directory.
+        if (!string.Equals(_options.Storage.Provider, "local", StringComparison.OrdinalIgnoreCase))
+            return null;
         string? fullPath = GetLocalDatabasePath();
         if (fullPath is null)
             return null;
@@ -513,8 +519,7 @@ public sealed class AutoBackupService : BackgroundService
 
     private string? GetLocalDatabasePath()
     {
-        if (!string.Equals(_options.Storage.Provider, "local", StringComparison.OrdinalIgnoreCase)
-            || !string.Equals(_options.Database.Provider, "sqlite", StringComparison.OrdinalIgnoreCase))
+        if (!string.Equals(_options.Database.Provider, "sqlite", StringComparison.OrdinalIgnoreCase))
             return null;
 
         string path = _options.Database.ConnectionString
