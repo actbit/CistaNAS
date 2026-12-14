@@ -8,6 +8,12 @@ Volume-level encryption (server-side AES-XTS; personal E2EE AES-256-GCM; new V7 
 
 > **Use the web UI for initial setup, initial administrator registration, and sign-in.** Existing web features remain available, but use the [desktop viewer](docs/desktop-viewer.md) or Android app for routine file operations and previews, especially for sensitive files.
 
+## E2EE design principle: no local plaintext files by default
+
+E2EE protects files on the server and in transit. On the client, the app decrypts only for use and passes plaintext to the built-in viewer or decoder in memory. Opening or previewing a file must not silently create a decrypted file, temporary copy, or disk cache. If a preview cannot work without that fallback, the app should decline it rather than write plaintext to disk.
+
+This is a rule for what CistaNAS writes, not an operating-system guarantee. An explicit download or export saves plaintext. When using a mount, another application can write its own copies or thumbnails; CistaNAS cannot control OS swap, hibernation, or crash dumps either. For sensitive viewing, prefer the [built-in desktop viewer without mounting](docs/desktop-viewer.md) or the Android app.
+
 ## Features
 
 - **Volume encryption** — Transparent sector-level encryption with AES-XTS (IEEE 1619). Unencrypted volumes can also be created
