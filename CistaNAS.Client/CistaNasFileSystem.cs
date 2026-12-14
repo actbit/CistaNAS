@@ -268,6 +268,9 @@ public sealed class CistaNasFileSystem : IDokanOperations, IDisposable
             _existingLength = existingLength;
             PersistedLength = existingLength;
             _preservedLength = existingLength;
+            // Creating the file is pending work even when no bytes are written.
+            if (existingFileId is null)
+                MarkPending();
         }
 
         public IReadOnlyList<(long Offset, byte[] Data)> Ranges => _ranges;
