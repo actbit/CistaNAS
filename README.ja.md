@@ -269,6 +269,12 @@ dotnet run --project CistaNAS.Client -- https://localhost:5001 admin mypassword 
 | `Database:SyncAlertWebhookUrl` | クラウドSQLiteの失敗・復旧を通知するHTTP(S)エンドポイント（任意） |
 | `Database:SyncAlertWebhookTimeoutSeconds` | 通知Webhookのタイムアウト（秒、デフォルト10秒） |
 
+### Data Protection の鍵の永続化
+
+サーバーは ASP.NET Core Data Protection のキーリングを設定済みの DB に保存します。コンテナを作り直す場合も同じ DB を維持してください。新規キーの XML にアプリ独自の暗号化は行わないので、DB・バックアップへのアクセスを制限し、DB またはファイルシステム側で暗号化してください。
+
+更新時に DB の鍵テーブルが空なら、読み取り可能な ASP.NET Core 既定のファイル保存先から鍵を取り込みます。別の場所を使っていた場合は、元の鍵 XML のディレクトリを `CistaNas:Database:LegacyDataProtectionKeysPath` で指定してから起動します（Docker では読み取り専用でマウント）。XML の復号に必要だった証明書や OS の資格情報は引き続き必要です。確認後は取り込み設定を外してください。すでに終了したプロセスのメモリにしかなかった鍵は、暗号化済みレコードからは復元できません。
+
 ### 自動バックアップ
 
 `Backup:Enabled=true` と `Backup:DestinationPath` を設定すると、サーバー起動後に

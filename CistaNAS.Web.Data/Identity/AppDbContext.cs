@@ -10,10 +10,19 @@ public sealed class AppDbContext : IdentityDbContext<ApplicationUser, Applicatio
 
     public DbSet<GroupEntity> Groups { get; set; } = null!;
     public DbSet<GroupMemberEntity> GroupMembers { get; set; } = null!;
+    public DbSet<DataProtectionKeyRecord> DataProtectionKeys { get; set; } = null!;
 
     protected override void OnModelCreating(ModelBuilder builder)
     {
         base.OnModelCreating(builder);
+
+        builder.Entity<DataProtectionKeyRecord>(entity =>
+        {
+            entity.ToTable("DataProtectionKeys");
+            entity.HasKey(key => key.Id);
+            entity.Property(key => key.Id).HasMaxLength(64);
+            entity.Property(key => key.Xml).IsRequired();
+        });
 
         builder.Entity<ApplicationUser>(e =>
         {

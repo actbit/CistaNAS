@@ -275,6 +275,12 @@ Configure under the `CistaNas` section of `appsettings.json`.
 | `Database:SyncAlertWebhookUrl` | Optional HTTP(S) endpoint for cloud-SQLite failure/recovery notifications |
 | `Database:SyncAlertWebhookTimeoutSeconds` | Webhook request timeout (default 10 seconds) |
 
+### Data Protection key storage
+
+The server stores its ASP.NET Core Data Protection key ring in the configured database. Keep that database across container replacement, and protect its contents and backups as secret material. The application does not encrypt newly stored key-ring XML itself; use database or filesystem encryption and restrict database access.
+
+For upgrades, a readable key ring in ASP.NET Core's default filesystem location is imported when the table is empty. If the old deployment used a different directory, set `CistaNas:Database:LegacyDataProtectionKeysPath` to a directory containing the original key XML before starting the update (mount it read-only in Docker). Keep any original certificate or OS credentials needed to decrypt those XML files and remove the import setting after successful verification. Keys that only existed in a past process's memory cannot be recovered from encrypted records.
+
 ### Automatic backups
 
 Set `Backup:Enabled=true` and `Backup:DestinationPath` to start scheduled backups after

@@ -112,21 +112,45 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
-      - name: Build and start the app image
+      - name: Build the app image and verify the key ring after container replacement
         run: |
           docker build --tag cistanas:ci .
-          trap 'docker logs cistanas-ci || true; docker rm -f cistanas-ci || true' EXIT
-          docker run --detach --name cistanas-ci \
-            --env CistaNas__DataRoot=/app/data \
-            --env CistaNas__Network__SchemeMode=http \
-            --env CistaNas__Jwt__SigningKey="$(openssl rand -hex 32)" cistanas:ci
-          for attempt in {1..30}; do
-            if docker exec cistanas-ci curl --fail --silent http://localhost:8080/health; then
-              exit 0
-            fi
-            sleep 2
-          done
-          exit 1
+          scratch="$(mktemp -d)"
+          docker volume create cistanas-ci-data
+          trap 'docker logs cistanas-ci || true; docker rm -f cistanas-ci || true; docker volume rm cistanas-ci-data || true; rm -rf "$scratch"' EXIT
+          signing_key="$(openssl rand -hex 32)"
+          start() {
+            docker run --detach --name cistanas-ci \
+              --mount source=cistanas-ci-data,target=/app/data \
+              --env CistaNas__DataRoot=/app/data \
+              --env CistaNas__Network__SchemeMode=http \
+              --env CistaNas__Jwt__SigningKey="$signing_key" cistanas:ci
+            for attempt in {1..30}; do
+              if docker exec cistanas-ci curl --fail --silent http://localhost:8080/health; then
+                return 0
+              fi
+              sleep 2
+            done
+            return 1
+          }
+          start
+          docker stop cistanas-ci
+          docker cp cistanas-ci:/app/data/cista.db "$scratch/before.db"
+          docker rm cistanas-ci
+          start
+          docker stop cistanas-ci
+          docker cp cistanas-ci:/app/data/cista.db "$scratch/after.db"
+          python3 - "$scratch" <<'PYTHON'
+          import pathlib, sqlite3, sys
+
+          def key_ids(db):
+              with sqlite3.connect(db) as connection:
+                  return {row[0] for row in connection.execute('SELECT Id FROM DataProtectionKeys')}
+
+          root = pathlib.Path(sys.argv[1])
+          before, after = key_ids(root / 'before.db'), key_ids(root / 'after.db')
+          assert before and before <= after, 'The original Data Protection key ring did not survive container replacement'
+          PYTHON
 
   android-build:
     runs-on: ubuntu-latest
