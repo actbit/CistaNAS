@@ -53,6 +53,7 @@ internal static class Program
             {
                 MountPoint = options.MountPoint,
                 ReadOnly = true,
+                PinOpenFileVersions = true,
             });
             MountArguments.ValidateMountPoint(options.MountPoint);
             Console.Error.WriteLine("Starting the read-only mount. Press Ctrl+C or run fusermount3 -u from another terminal to stop.");

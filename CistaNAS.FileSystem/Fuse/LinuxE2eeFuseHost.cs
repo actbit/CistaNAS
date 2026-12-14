@@ -444,7 +444,7 @@ public sealed class LinuxE2eeFuseMountHost : IE2eeFuseMountHost, IDisposable
         // of kernel file caching can explicitly request direct I/O.
         using var operations = new LinuxE2eeFuseOperations(adapter, directIo);
         // Use libfuse's worker pool; a slow data request must not block unrelated callbacks.
-        // Do not reuse inode attributes for fstat vs. stat: the former has a handle snapshot.
+        // Refresh path attributes after the last open handle releases its catalog version.
         operations.Mount(["cistanas-e2ee", "-f", "-o",
             "ro,nodev,nosuid,noexec,attr_timeout=0", options.MountPoint]);
     }

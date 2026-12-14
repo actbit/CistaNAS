@@ -72,8 +72,10 @@ expires), the mount reports a permission error and the terminal tells you
 to unmount and sign in again. It does not save credentials for automatic login.
 
 The command decrypts reads locally and does not create a plaintext transfer
-file. Open-file attributes and reads use the same catalog snapshot. That
-does not guarantee that the server retains an old generation indefinitely.
+file. While a path is open, its attributes retain that version. If another
+client replaces the file, reopening the new version returns a busy error
+until the last old handle closes. The server may still expire old data, so
+an already-open handle is not a guarantee of indefinite access.
 The shared E2EE layer keeps a bounded RAM cache. By default Linux can
 also use its page cache so applications that read with shared `mmap` work.
 Pass `--direct-io` before the server URL to bypass Linux's file page cache;

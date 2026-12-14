@@ -57,28 +57,35 @@ public sealed class LinuxFuseMountTests
     }
 
     [Fact]
-    public async Task OpenFileAttributesUseTheOpenSnapshotWithoutAnotherCatalogRequest()
+    public async Task OldVersionRemainsVisibleUntilItsLastOpenHandleCloses()
     {
         if (!OperatingSystem.IsLinux()) return;
         using var fixture = new Fixture();
         await using var adapter = fixture.CreateAdapter("/");
-        ulong handle = await adapter.OpenAsync(Fixture.Name, write: false, create: false, truncate: false);
+        ulong first = await adapter.OpenAsync(Fixture.Name, write: false, create: false, truncate: false);
+        ulong last = await adapter.OpenAsync(Fixture.Name, write: false, create: false, truncate: false);
         try
         {
             fixture.ReplaceCatalogFile();
             fixture.ReleaseChunk.TrySetResult();
-            Assert.Equal(Fixture.Payload.Length + 2, (await adapter.GetAttrAsync(Fixture.Name)).Length);
+            await adapter.ReleaseAsync(first);
             int requests = fixture.RequestCount;
-            Assert.Equal(Fixture.Payload.Length, adapter.GetOpenFileAttr(handle).Length);
+            Assert.Equal(Fixture.Payload.Length, (await adapter.GetAttrAsync(Fixture.Name)).Length);
+            Assert.Equal(Fixture.Payload.Length, adapter.GetOpenFileAttr(last).Length);
             Assert.Equal(requests, fixture.RequestCount);
+            await Assert.ThrowsAsync<E2eeConflictException>(() =>
+                adapter.OpenAsync(Fixture.Name, write: false, create: false, truncate: false));
+
             var bytes = new byte[Fixture.Payload.Length];
-            Assert.Equal(bytes.Length, await adapter.ReadAsync(handle, bytes, 0));
+            Assert.Equal(bytes.Length, await adapter.ReadAsync(last, bytes, 0));
             Assert.Equal(Fixture.Payload, bytes);
         }
         finally
         {
-            await adapter.ReleaseAsync(handle);
+            await adapter.ReleaseAsync(first);
+            await adapter.ReleaseAsync(last);
         }
+        Assert.Equal(Fixture.ReplacementPayload.Length, (await adapter.GetAttrAsync(Fixture.Name)).Length);
     }
 
     [KernelFuseFact]
@@ -138,12 +145,24 @@ public sealed class LinuxFuseMountTests
             using (var opened = new FileStream(file, FileMode.Open, FileAccess.Read, FileShare.Read, bufferSize: 1))
             {
                 fixture.ReplaceCatalogFile();
-                Assert.Equal(Fixture.Payload.Length + 2, new FileInfo(file).Length);
+                Assert.Equal(Fixture.Payload.Length, new FileInfo(file).Length);
                 Assert.Equal(Fixture.Payload.Length, opened.Length);
                 var oldBytes = new byte[Fixture.Payload.Length];
                 opened.ReadExactly(oldBytes);
                 Assert.Equal(Fixture.Payload, oldBytes);
+                Assert.Throws<IOException>(() =>
+                {
+                    using var competingVersion = File.OpenRead(file);
+                });
             }
+
+            // Linux can deliver FUSE_RELEASE after the close call has returned.
+            using (var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(5)))
+            {
+                while (new FileInfo(file).Length != Fixture.ReplacementPayload.Length)
+                    await Task.Delay(20, deadline.Token);
+            }
+            Assert.Equal(Fixture.ReplacementPayload, await File.ReadAllBytesAsync(file));
             Assert.False(File.Exists(Path.Combine(mountPoint.FullName, "missing.txt")));
             var error = await Record.ExceptionAsync(() => File.WriteAllTextAsync(Path.Combine(mountPoint.FullName, "new.txt"), "no"));
             Assert.True(error is IOException or UnauthorizedAccessException, $"Write error: {error}");
@@ -179,6 +198,7 @@ public sealed class LinuxFuseMountTests
     {
         public const string Name = "写真.txt";
         public static readonly byte[] Payload = [10, 20, 30, 40, 50];
+        public static readonly byte[] ReplacementPayload = [11, 21, 31, 41, 51, 61, 71];
         private readonly HttpClient _http;
         private readonly SampleHandler _handler;
         private readonly E2eeFileSystem _fileSystem;
@@ -187,18 +207,22 @@ public sealed class LinuxFuseMountTests
         public Fixture()
         {
             var keys = new E2eeKeyRing(RandomNumberGenerator.GetBytes(E2eeCrypto.MasterKeySize));
-            byte[] salt = E2eeCrypto.GenerateFileSalt();
-            byte[] key = keys.DeriveFileKey(salt);
-            byte[] encrypted;
-            try { encrypted = keys.EncryptChunk(Payload, key, "file", 0, 0, 0, salt, true); }
-            finally { CryptographicOperations.ZeroMemory(key); }
+            static byte[] Encrypt(E2eeKeyRing keys, byte[] bytes, string id)
+            {
+                byte[] salt = E2eeCrypto.GenerateFileSalt();
+                byte[] key = keys.DeriveFileKey(salt);
+                try { return keys.EncryptChunk(bytes, key, id, 0, 0, 0, salt, true); }
+                finally { CryptographicOperations.ZeroMemory(key); }
+            }
 
+            byte[] original = Encrypt(keys, Payload, "file");
+            byte[] replacement = Encrypt(keys, ReplacementPayload, "replacement");
             var entry = new E2eeFileEntry
             {
-                FileId = "file", EncryptedName = keys.EncryptName(Name), EncryptedLength = encrypted.Length,
+                FileId = "file", EncryptedName = keys.EncryptName(Name), EncryptedLength = original.Length,
                 ChunkCount = 1, CreatedAt = DateTimeOffset.UnixEpoch, ModifiedAt = DateTimeOffset.UnixEpoch,
             };
-            _handler = new SampleHandler(entry, encrypted);
+            _handler = new SampleHandler(entry, original, replacement);
             var authorization = new MountAuthorizationHandler(_handler, Diagnostics.Add);
             authorization.BeginMountedRequests();
             _http = new HttpClient(authorization) { BaseAddress = new Uri("https://unit.test"), Timeout = TimeSpan.FromSeconds(15) };
@@ -213,7 +237,10 @@ public sealed class LinuxFuseMountTests
         public void ReplaceCatalogFile() => _handler.ReplaceCatalogFile();
 
         public E2eeFuseAdapter CreateAdapter(string path)
-            => new(_fileSystem, new E2eeFuseMountOptions { MountPoint = path, ReadOnly = true });
+            => new(_fileSystem, new E2eeFuseMountOptions
+            {
+                MountPoint = path, ReadOnly = true, PinOpenFileVersions = true,
+            });
 
         public void Dispose()
         {
@@ -230,15 +257,16 @@ public sealed class LinuxFuseMountTests
         public TaskCompletionSource ReleaseChunk { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
         private readonly E2eeFileEntry _originalEntry;
         private readonly byte[] _chunk;
+        private readonly byte[] _replacementChunk;
         private volatile E2eeFileEntry _currentEntry;
 
-        public SampleHandler(E2eeFileEntry entry, byte[] chunk)
-            => (_originalEntry, _currentEntry, _chunk) = (entry, entry, chunk);
+        public SampleHandler(E2eeFileEntry entry, byte[] chunk, byte[] replacementChunk)
+            => (_originalEntry, _currentEntry, _chunk, _replacementChunk) = (entry, entry, chunk, replacementChunk);
 
         public void ReplaceCatalogFile() => _currentEntry = new E2eeFileEntry
         {
             FileId = "replacement", EncryptedName = _originalEntry.EncryptedName,
-            EncryptedLength = _originalEntry.EncryptedLength + 2, ChunkCount = _originalEntry.ChunkCount,
+            EncryptedLength = _replacementChunk.Length, ChunkCount = _originalEntry.ChunkCount,
             CreatedAt = _originalEntry.CreatedAt, ModifiedAt = _originalEntry.ModifiedAt.AddSeconds(1),
         };
 
@@ -262,6 +290,8 @@ public sealed class LinuxFuseMountTests
                 "/api/v1/e2ee/docs/entries" => JsonContent.Create(new E2eeListEntriesResponse { Files = [_currentEntry] }),
                 "/api/v1/e2ee/docs/download-chunk/file/0" => new ByteArrayContent(_chunk),
                 "/api/v1/e2ee/docs/chunk-hash/file/0" => JsonContent.Create(new { hash = Convert.ToHexString(SHA256.HashData(_chunk)), revision = 0 }),
+                "/api/v1/e2ee/docs/download-chunk/replacement/0" => new ByteArrayContent(_replacementChunk),
+                "/api/v1/e2ee/docs/chunk-hash/replacement/0" => JsonContent.Create(new { hash = Convert.ToHexString(SHA256.HashData(_replacementChunk)), revision = 0 }),
                 _ => throw new InvalidOperationException($"Unexpected endpoint: {request.RequestUri.AbsolutePath}"),
             };
             return new HttpResponseMessage(HttpStatusCode.OK) { Content = content };

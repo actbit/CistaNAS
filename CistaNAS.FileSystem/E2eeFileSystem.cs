@@ -436,7 +436,7 @@ public sealed class E2eeFileSystem : IDisposable, IAsyncDisposable
         return plain;
     }
 
-    private static string NormalizePath(string path, E2eeFileSystemOptions options)
+    internal static string NormalizePath(string path, E2eeFileSystemOptions options)
     {
         ArgumentNullException.ThrowIfNull(path);
         path = path.Replace('\\', '/').Trim('/');
