@@ -1,0 +1,15 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <CistaNasViewerOnly>true</CistaNasViewerOnly>
+    <AssemblyName>CistaNAS.Client</AssemblyName>
+    <RootNamespace>CistaNAS.Client</RootNamespace>
+  </PropertyGroup>
+  <Import Project="../CistaNAS.Client/Client.Shared.props" />
+  <ItemGroup>
+    <Compile Include="../CistaNAS.Client/**/*.cs"
+             Exclude="../CistaNAS.Client/obj/**;../CistaNAS.Client/bin/**;../CistaNAS.Client/CistaNasE2eeDokanFileSystem.cs;../CistaNAS.Client/CistaNasFileSystem.cs;../CistaNAS.Client/Services/MountService.Windows.cs"
+             LinkBase="" />
+    <AvaloniaXaml Include="../CistaNAS.Client/**/*.axaml" LinkBase="" />
+    <AvaloniaXaml Update="../CistaNAS.Client/**/*.axaml" Link="%(RecursiveDir)%(Filename)%(Extension)" />
+  </ItemGroup>
+</Project>

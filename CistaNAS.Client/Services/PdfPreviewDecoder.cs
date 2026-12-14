@@ -10,6 +10,8 @@ internal static class PdfPreviewDecoder
 
     internal static (Bitmap Image, int Count) Render(byte[] data, int page)
     {
+        if (!OperatingSystem.IsWindows() && !OperatingSystem.IsLinux() && !OperatingSystem.IsMacOS())
+            throw new PlatformNotSupportedException("PDF プレビューは Windows・Linux・macOS に対応しています。");
         using var input = new MemoryStream(data, writable: false);
         int count = Conversion.GetPageCount(input, leaveOpen: true);
         if (page < 0 || page >= count) throw new InvalidDataException("PDF のページ番号が無効です。");

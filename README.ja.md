@@ -35,6 +35,8 @@
 | `CistaNAS.ServiceDefaults` | Aspire 共通設定（テレメトリ・ヘルスチェック） |
 | `CistaNAS.Tests` | xUnit テスト (181 tests) |
 
+Linux・macOS: [マウント不要のデスクトップ閲覧](docs/desktop-viewer.md)。Windows のドライブマウントは引き続き Dokan を使います。
+
 ## ストレージプロバイダ
 
 メタデータ（ボリュームヘッダ、カタログ、ジャーナル）の保存先を切り替え可能。ユーザー・グループ情報は DB（SQLite / PostgreSQL）に保存。

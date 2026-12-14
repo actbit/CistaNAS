@@ -317,7 +317,7 @@ public sealed class CistaNasApiClient
     }
 
     /// <summary>チャンクの事前計算ハッシュと revision を取得する（軽量エンドポイント）。ハッシュなしの場合は (null, 0)。</summary>
-    public async Task<(string? Hash, int Revision)> GetChunkHashAsync(string volumeName, string fileId, int chunkIndex, string? writeLease = null, long? contentGeneration = null)
+    public async Task<(string? Hash, int Revision)> GetChunkHashAsync(string volumeName, string fileId, int chunkIndex, string? writeLease = null, long? contentGeneration = null, CancellationToken ct = default)
     {
         string path = CistaNasApiClientGroupRoutes.FileRoute(this,
             volumeName,
@@ -332,14 +332,14 @@ public sealed class CistaNasApiClient
             else
                 E2eeTransferProtocol.SetContentGeneration(request, contentGeneration.Value);
         }
-        using var res = await _http.SendAsync(request);
+        using var res = await _http.SendAsync(request, ct).ConfigureAwait(false);
         if (res.StatusCode == System.Net.HttpStatusCode.NotFound)
             return (null, 0);
         if (IsV7GroupVolume(volumeName))
-            await V7TransferProtocol.CheckResponseAsync(res, default);
+            await V7TransferProtocol.CheckResponseAsync(res, ct).ConfigureAwait(false);
         else
-            await E2eeTransferProtocol.CheckResponseAsync(res, default);
-        var json = await res.Content.ReadFromJsonAsync<JsonElement>();
+            await E2eeTransferProtocol.CheckResponseAsync(res, ct).ConfigureAwait(false);
+        var json = await res.Content.ReadFromJsonAsync<JsonElement>(cancellationToken: ct).ConfigureAwait(false);
         string? hash = json.TryGetProperty("hash", out var h) ? h.GetString() : null;
         int revision = json.TryGetProperty("revision", out var r) ? r.GetInt32() : 0;
         return (hash, revision);
