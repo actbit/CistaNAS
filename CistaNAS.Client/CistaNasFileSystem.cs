@@ -1994,6 +1994,16 @@ public sealed class CistaNasFileSystem : IDokanOperations, IDisposable
 
         try
         {
+            // A new or explicitly truncated file with no dirty ranges is entirely
+            // zero-filled. Stream those zeros without allocating its logical size.
+            if (taken.Count == 0 && (isNew || ws.TruncatedAtOpen))
+            {
+                using var zeros = new ZeroFilledReadStream(Math.Max(0, snapshotSize));
+                CistaNasApiClientFiles.UploadFileAsync(_api, _volumeName, ws.PlainName, zeros).GetAwaiter().GetResult();
+                CommitPlainLength(ws, snapshotSize, taken);
+                return;
+            }
+
             // CREATE_ALWAYS / TRUNCATE_EXISTING で開いたハンドル: 旧サーバー内容はすべて無効。
             // 現在の論理長（snapshotSize）をゼロ + ダーティレンジで全体 PUT する。PATCH を使うと
             // 書き込み位置以前の旧内容（切り詰め済みのはず）が残り、SetEndOfFile で拡張した場合も
