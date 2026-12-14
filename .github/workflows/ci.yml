@@ -32,11 +32,16 @@ jobs:
           cache-dependency-path: |
             **/*.csproj
             global.json
+      - name: Windows viewer media smoke tests
+        run: >-
+          dotnet test CistaNAS.Tests/CistaNAS.Tests.csproj
+          --filter "FullyQualifiedName~RemoteFilePreviewTests|FullyQualifiedName~PdfPreviewRendersTheRequestedPageWithBoundedDimensions"
+          --logger "trx;LogFileName=windows-viewer.trx" --results-directory artifacts/test-results
       - name: Service and client regressions
         env:
           CISTANAS_PR_PATCH_TESTS: ${{ github.event_name == 'pull_request' && '1' || '0' }}
         run: >-
-          dotnet test CistaNAS.Tests/CistaNAS.Tests.csproj
+          dotnet test CistaNAS.Tests/CistaNAS.Tests.csproj --no-build
           --filter "Category!=RequiresDokan&FullyQualifiedName!~RustFsStorageE2ETests&FullyQualifiedName!~PostgreSqlMigrationTests"
           --logger "trx;LogFileName=windows.trx" --results-directory artifacts/test-results
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
