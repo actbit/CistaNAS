@@ -38,8 +38,14 @@ Video uses the same seekable preview stream and RAM buffers as Windows. The
 viewer does not create a decrypted media file or disk cache. The
 [preview formats and limits](windows-preview.md) apply, subject to the installed
 LibVLC decoders. CI checks that actual frames decode from FFmpeg-generated MP4
-and WebM samples without mounting a volume; this test does not drive the
-graphical playback controls.
+and WebM samples without mounting a volume. The Apple Silicon job also
+opens the actual preview window, serves a synthetic H.264/AAC clip through
+in-memory HTTP ranges, and checks native view attachment, decoded video
+frames, audio decoding, pause, seek, resume, and closing. Hosted macOS uses
+`--software-video` to receive the frames in memory rather than exercise VLC's
+OpenGL output. Run the smoke project with a fixture path and without that flag
+on a Mac desktop to check the normal video output. CI does not test the
+physical display, speakers, or a real server.
 
 Run the viewer regression tests (with VLC installed as above) using
 `dotnet test CistaNAS.Viewer.Tests/CistaNAS.Viewer.Tests.csproj`.

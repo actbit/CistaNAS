@@ -25,6 +25,21 @@ public sealed class VideoPreview : NativeControlHost
     private nint _retainedMacView;
     private Task _stopping = Task.CompletedTask;
 
+    // Read-only diagnostics used by the stand-alone native UI smoke test.
+    internal (VLCState State, long Position, bool HasNativeSurface, bool IsSeekable,
+        int DisplayedPictures, int DecodedAudio)? ObservePlayback()
+    {
+        if (_player is not { } player || _media is not { } media) return null;
+        bool attached = _surface is { Handle: not 0 } surface && (OperatingSystem.IsMacOS()
+            ? player.NsObject == surface.Handle : OperatingSystem.IsLinux()
+            ? player.XWindow == unchecked((uint)surface.Handle) : player.Hwnd == surface.Handle);
+        var stats = media.Statistics;
+        return (player.State, player.Time, attached, player.IsSeekable, stats.DisplayedPictures, stats.DecodedAudio);
+    }
+
+    internal Task NativePlaybackStopped => _stopping;
+    internal Action<MediaPlayer>? ConfigureSmokePlayback { get; set; }
+
     protected override IPlatformHandle CreateNativeControlCore(IPlatformHandle parent)
     {
         var handle = base.CreateNativeControlCore(parent);
@@ -59,6 +74,7 @@ public sealed class VideoPreview : NativeControlHost
             _player = new MediaPlayer(_vlc);
             if (OperatingSystem.IsMacOS()) _retainedMacView = DesktopVideoRuntime.RetainMacView(surface.Handle);
             DesktopVideoRuntime.AttachSurface(_player, surface);
+            ConfigureSmokePlayback?.Invoke(_player);
             _player.EncounteredError += OnPlaybackError;
             _playingStream = source;
             _mediaInput = new StreamMediaInput(source);
