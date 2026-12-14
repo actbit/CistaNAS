@@ -88,6 +88,79 @@ public class E2eeTransferServiceTests
         Assert.Equal(1, server.ReleasedCount);
     }
 
+    [Theory]
+    [InlineData(0)]
+    [InlineData(1024)]
+    [InlineData(1025)]
+    public async Task PickerUpload_StreamsAndPreservesHashAcrossChunkBoundaries(int length)
+    {
+        var (service, server) = CreateService(1024);
+        byte[] original = Enumerable.Range(0, length).Select(i => (byte)i).ToArray();
+        using var input = new NonSeekableInput(original);
+        await service.UploadAsync(Volume, "picked.bin", input, length, requireUniqueName: true);
+        using var output = await service.OpenDecryptedAsync(Volume, server.LastCreated!);
+        Assert.Equal(length, output.Length);
+        Assert.Equal(SHA256.HashData(original), SHA256.HashData(output.ToArray()));
+        Assert.Equal(1, server.FinalizedCount);
+        Assert.Equal(2, server.CatalogReads);
+    }
+
+    [Theory]
+    [InlineData(0, 1)]
+    [InlineData(1024, 1025)]
+    [InlineData(1025, 1024)]
+    public async Task PickerUpload_AbortsAndDoesNotCommitWhenProviderLiesAboutLength(int declared, int actual)
+    {
+        var (service, server) = CreateService(1024);
+        using var input = new NonSeekableInput(new byte[actual]);
+        Exception? error = await Record.ExceptionAsync(() => service.UploadAsync(Volume, "picked.bin", input, declared,
+            requireUniqueName: true));
+        if (declared > actual) Assert.IsType<EndOfStreamException>(error);
+        else Assert.IsType<InvalidDataException>(error);
+        Assert.Equal(0, server.FinalizedCount);
+        Assert.Equal(1, server.DeletedCount);
+        Assert.Equal(1, server.ReleasedCount);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task PickerUpload_DoesNotReplaceADuplicate(bool concurrent)
+    {
+        var (service, server) = CreateService(1024);
+        server.ExistingName = E2eeCrypto.EncryptFilename("picked.bin", MasterKey);
+        server.RevealDuplicateAfterCreate = concurrent;
+        using var input = new NonSeekableInput([1, 2, 3]);
+        await Assert.ThrowsAsync<IOException>(() =>
+            service.UploadAsync(Volume, "Picked.Bin", input, 3, requireUniqueName: true));
+        Assert.Equal(0, server.FinalizedCount);
+        Assert.Equal(concurrent, server.LastCreated is not null);
+        Assert.Equal(concurrent ? 1 : 0, server.DeletedCount);
+    }
+
+    [Fact]
+    public async Task PickerUpload_RefusesServerWithoutAnEntriesCatalog()
+    {
+        var (service, server) = CreateService();
+        server.SupportsCatalog = false;
+        using var input = new NonSeekableInput([1, 2, 3]);
+        await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            service.UploadAsync(Volume, "picked.bin", input, 3, requireUniqueName: true));
+        Assert.Null(server.LastCreated);
+    }
+
+    private sealed class NonSeekableInput(byte[] data) : MemoryStream(data)
+    {
+        public override bool CanSeek => false;
+        public override long Length => throw new NotSupportedException();
+        public override long Position
+        {
+            get => throw new NotSupportedException();
+            set => throw new NotSupportedException();
+        }
+        public override long Seek(long offset, SeekOrigin loc) => throw new NotSupportedException();
+    }
+
     private sealed class CancelProgress(CancellationTokenSource stop) : IProgress<double>
     { public void Report(double value) { if (value == 100) stop.Cancel(); } }
 
@@ -293,6 +366,10 @@ internal sealed class FakeE2eeServer : HttpMessageHandler
     public E2eeFileEntry? LastCreated { get; private set; }
     public List<int> DownloadRequests { get; } = [];
     public void CorruptChunk(string fileId, int index) => _chunks[(fileId, index)][^1] ^= 1;
+    public string? ExistingName { get; set; }
+    public bool RevealDuplicateAfterCreate { get; set; }
+    public bool SupportsCatalog { get; set; } = true;
+    public int CatalogReads { get; private set; }
     public bool LoseFinalizeResponse { get; set; }
     public int FinalizedCount { get; private set; }
     public int DeletedCount { get; private set; }
@@ -323,6 +400,14 @@ internal sealed class FakeE2eeServer : HttpMessageHandler
         if (segments.Length >= 4 && segments[2] == "e2ee")
         {
             string op = segments[4];
+
+            if (op == "entries" && request.Method == HttpMethod.Get && SupportsCatalog)
+            {
+                CatalogReads++;
+                object[] files = ExistingName is not null && (!RevealDuplicateAfterCreate || LastCreated is not null)
+                    ? [new { fileId = "existing", encryptedName = ExistingName }] : [];
+                return Task.FromResult(Json(HttpStatusCode.OK, JsonSerializer.Serialize(new { revision = 42, files })));
+            }
 
             if (op == "create-file" && request.Method == HttpMethod.Post)
             {
@@ -371,6 +456,11 @@ internal sealed class FakeE2eeServer : HttpMessageHandler
 
             if (op == "finalize-file" && request.Method == HttpMethod.Patch)
             {
+                if (CatalogReads > 0)
+                {
+                    using var body = JsonDocument.Parse(request.Content!.ReadAsStringAsync(ct).GetAwaiter().GetResult());
+                    Assert.Equal(42, body.RootElement.GetProperty("expectedRevision").GetInt64());
+                }
                 FinalizedCount++;
                 if (LoseFinalizeResponse) throw new HttpRequestException("Response lost after commit");
                 return Task.FromResult(new HttpResponseMessage(HttpStatusCode.NoContent));

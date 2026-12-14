@@ -55,6 +55,43 @@ public sealed class MobileOperationLifecycleTests
         Assert.Equal("current.txt", Assert.Single(vm.Items).Name);
     }
 
+    [Theory]
+    [InlineData("server", 123)]
+    [InlineData("e2ee", null)]
+    public async Task PickerUpload_RejectsUnsafeOrUnknownSizeBeforeOpeningSource(string mode, int? length)
+    {
+        using var app = CreateApp(new Handler(_ => throw new InvalidOperationException("No network expected.")));
+        var vm = new FileBrowserViewModel(app, new VolumeListItem { Name = "vol", EncryptionMode = mode });
+        var picked = false;
+        await vm.PickAndUploadAsync(() =>
+        {
+            picked = true;
+            return Task.FromResult<FileBrowserViewModel.UploadSource?>(
+                new("sample.bin", length, () => throw new InvalidOperationException("No stream expected.")));
+        });
+        Assert.Equal(mode == "e2ee", picked);
+        Assert.Contains(mode == "e2ee" ? "ファイルサイズ" : "上書きしないアップロード", vm.Error);
+    }
+
+    [Fact]
+    public async Task PickerUpload_AfterServerSwitchCannotOpenOrSendSelectedFile()
+    {
+        using var app = CreateApp(new Handler(_ => throw new InvalidOperationException("No network expected.")));
+        var vm = new FileBrowserViewModel(app, new VolumeListItem { Name = "vol", EncryptionMode = "e2ee" });
+        var opened = false;
+        var chosen = new TaskCompletionSource<FileBrowserViewModel.UploadSource?>();
+        var upload = vm.PickAndUploadAsync(() => chosen.Task);
+        app.Session.ConfigureServer("http://second/");
+        chosen.SetResult(new("sample.bin", 1, () =>
+        {
+            opened = true;
+            return new MemoryStream([0]);
+        }));
+        await upload;
+        Assert.False(opened);
+        Assert.Null(vm.Error);
+    }
+
     private static HttpResponseMessage FileList(string name) => Json(new { files = new[] { new { name,
         length = 1, createdAt = DateTimeOffset.UtcNow, modifiedAt = DateTimeOffset.UtcNow } } });
 

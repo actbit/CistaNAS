@@ -64,6 +64,39 @@ public sealed partial class FileBrowserViewModel(AppServices app, VolumeListItem
         Items.Clear();
     }
 
+    public sealed record UploadSource(string Name, long? Length, Func<Stream> OpenRead);
+
+    public Task PickAndUploadAsync(Func<Task<UploadSource?>> pickFile, CancellationToken ct = default)
+        => RunSessionBusyAsync(async () =>
+        {
+            using var operation = BeginOperation(app, ct);
+            if (!IsE2ee)
+                throw new InvalidOperationException("サーバー暗号化ボリュームでは上書きしないアップロードを利用できません。");
+
+            _directoryIds.TryPeek(out string? parentDirectory);
+            UploadSource? source = await pickFile();
+            operation.EnsureCurrent();
+            if (source is null) return;
+            if (string.IsNullOrWhiteSpace(source.Name) || source.Name is "." or ".."
+                || source.Name.Contains('/') || source.Name.Contains('\\') || source.Name.Any(char.IsControl))
+                throw new InvalidDataException("アップロードできないファイル名です。");
+            if (source.Length is not >= 0)
+                throw new InvalidOperationException("ファイルサイズを取得できないため、アップロードできません。");
+
+            await using (Stream input = source.OpenRead())
+            {
+                await app.Transfer.UploadAsync(volume.Name, source.Name, input, source.Length.Value,
+                    ct: operation.Cancellation, requireUniqueName: true, parentDirectoryId: parentDirectory);
+            }
+
+            operation.EnsureCurrent();
+            try { await LoadCoreAsync(operation.Cancellation); }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                throw new IOException("アップロードは完了しましたが、一覧を更新できませんでした。", ex);
+            }
+        });
+
     [RelayCommand]
     private Task RefreshAsync(CancellationToken ct) => RunSessionBusyAsync(() => LoadCoreAsync(ct));
 
@@ -212,6 +245,7 @@ public sealed partial class FileBrowserViewModel(AppServices app, VolumeListItem
     [RelayCommand]
     private void OpenItem(FileItem item)
     {
+        if (IsBusy) return;
         if (item.IsFolder)
         {
             if (item.DirectoryId is not null) _directoryIds.Push(item.DirectoryId);
@@ -237,6 +271,7 @@ public sealed partial class FileBrowserViewModel(AppServices app, VolumeListItem
     [RelayCommand]
     private void GoUp()
     {
+        if (IsBusy) return;
         if (FileTreeBuilder.GetParentPath(CurrentPath) is not { } parent) return;
         if (IsE2ee) _directoryIds.TryPop(out _);
         CurrentPath = parent;
