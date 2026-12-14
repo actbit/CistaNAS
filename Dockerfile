@@ -1,4 +1,5 @@
-FROM mcr.microsoft.com/dotnet/sdk:10.0 AS build
+# Keep this SDK tag aligned with the version pinned in global.json.
+FROM mcr.microsoft.com/dotnet/sdk:10.0.301 AS build
 WORKDIR /src
 # Include the entire project-reference graph and the WASM project published by Web.
 # Local build output is excluded by .dockerignore.
