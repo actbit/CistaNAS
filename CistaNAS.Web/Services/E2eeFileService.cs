@@ -34,6 +34,8 @@ public sealed class E2eeFileService
     private readonly VolumeService _volumeService;
     private readonly IStorageProvider _storage;
     private readonly IChunkStore _chunkStore;
+    private readonly E2eeWriteLeaseService _leases;
+    private static readonly TimeSpan AbandonedUploadGrace = TimeSpan.FromMinutes(2);
 
     /// <summary>ファイル単位の読み書きゲート。ダウンロード中の上書き・削除を防止。</summary>
     private static readonly ConcurrentDictionary<(string Volume, string FileId), AsyncFileGate> _fileGates = new();
@@ -44,6 +46,7 @@ public sealed class E2eeFileService
         _volumeService = volumeService;
         _storage = storage;
         _chunkStore = chunkStore;
+        _leases = new E2eeWriteLeaseService(storage);
         _ = options;
     }
 
@@ -98,6 +101,9 @@ public sealed class E2eeFileService
         if (plainSize > _volumeService.MaxFileSizeBytes)
             throw new FileServiceException(
                 $"ファイルサイズが上限 ({_volumeService.MaxFileSizeBytes:N0} バイト) を超えています。");
+
+        if (header.UserQuotas.TryGetValue(ownerUsername, out long quota) && quota > 0)
+            await ReclaimAbandonedUploadsAsync(volumeName, ownerUsername, preallocatedFileId, ct);
 
         var volGate = _volumeGates.GetOrAdd(volumeName, _ => new SemaphoreSlim(1, 1));
         await volGate.WaitAsync(ct);
@@ -672,6 +678,25 @@ public sealed class E2eeFileService
                 "共有解除後の既存ファイルは更新できません。新しいファイルIDで再暗号化して再アップロードしてください。");
     }
 
+    private async Task ReclaimAbandonedUploadsAsync(string volumeName, string username,
+        string? creatingFileId, CancellationToken ct)
+    {
+        var snapshot = await LoadCatalogAsync(volumeName, ct);
+        var cutoff = DateTimeOffset.UtcNow - AbandonedUploadGrace;
+        foreach (var entry in snapshot.Files.Values)
+        {
+            if (!entry.UploadPending || entry.FileId == creatingFileId || entry.CreatedAt > cutoff
+                || (!string.IsNullOrEmpty(entry.OwnerUsername) && entry.OwnerUsername != username)
+                || !Guid.TryParseExact(entry.FileId, "N", out var id) || id.ToString("N") != entry.FileId)
+                continue;
+
+            // Lease guard before catalog lock, just as for file replacement.
+            await _leases.RunIfInactiveAsync(volumeName, entry.FileId,
+                () => DeleteCoreAsync(volumeName, entry.FileId, ct, null,
+                    pendingOnly: true, abandonedBefore: cutoff), ct);
+        }
+    }
+
     private async Task EnsureQuotaAsync(string volumeName, string username, E2eeFileEntry current,
         long encryptedLength, int chunkCount, CancellationToken ct)
     {
@@ -1104,7 +1129,7 @@ public sealed class E2eeFileService
         => DeleteCoreAsync(volumeName, fileId, ct, null, pendingOnly: true);
 
     private async Task DeleteCoreAsync(string volumeName, string fileId, CancellationToken ct,
-        long? expectedRevision, bool pendingOnly)
+        long? expectedRevision, bool pendingOnly, DateTimeOffset? abandonedBefore = null)
     {
         GetE2eeHeader(volumeName);
         // ボリュームゲートでカタログ R-M-W を直列化 (H-9)
@@ -1119,6 +1144,10 @@ public sealed class E2eeFileService
                 var catalog = await LoadCatalogAsync(volumeName, ct);
                 if (expectedRevision is long expected && expected != catalog.Revision)
                     throw new E2eeCatalogConflictException("カタログが変更されました。再読込してください。");
+                if (abandonedBefore is DateTimeOffset cutoff
+                    && (!catalog.Files.TryGetValue(fileId, out var candidate)
+                        || candidate.FileId != fileId || !candidate.UploadPending || candidate.CreatedAt > cutoff))
+                    return;
                 if (pendingOnly && (!catalog.Files.TryGetValue(fileId, out var staged)
                     || staged.FileId != fileId || !staged.UploadPending))
                     throw new E2eeCatalogConflictException("未確定のアップロードだけを破棄できます。");

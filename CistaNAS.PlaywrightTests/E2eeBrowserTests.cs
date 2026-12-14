@@ -72,8 +72,8 @@ public partial class E2eeBrowserTests(PlaywrightWebAppFixture fixture)
             options: new PageWaitForFunctionOptions { Timeout = 60000 });
 
         // パスワード入力（@bind は onchange のため Tab で change 発火）→ ロック解除
-        await page.Locator("input[type=password]").FillAsync(PlaywrightWebAppFixture.Password);
-        await page.Locator("input[type=password]").PressAsync("Tab");
+        await page.Locator("#file-volume-password").FillAsync(PlaywrightWebAppFixture.Password);
+        await page.Locator("#file-volume-password").PressAsync("Tab");
         await page.GetByRole(AriaRole.Button, new PageGetByRoleOptions { Name = "ロック解除" }).ClickAsync();
 
         // ロック解除成功（「クライアント側暗号化有効」表示）を待つ

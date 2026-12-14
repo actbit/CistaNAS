@@ -59,6 +59,50 @@ public partial class E2eeFileTests : IAsyncDisposable
     }
 
     [Fact]
+    public async Task QuotaReclaimsExpiredStagingButKeepsLiveUploadsAndCommittedFiles()
+    {
+        const string username = "testuser";
+        string volume = await MountE2eeAsync("staged-quota");
+        var service = GetE2eeFileService();
+        var storage = _sp.GetRequiredService<IStorageProvider>();
+        var leases = new E2eeWriteLeaseService(storage);
+        _volumeService.GetMountedKeys(volume).Header.UserQuotas[username] = 1024;
+
+        byte[] committedCipher = RandomNumberGenerator.GetBytes(64);
+        var committed = await service.CreateFileAsync(volume, new("committed", committedCipher.Length, 1), username);
+        using (var source = new MemoryStream(committedCipher))
+            await service.UploadChunkAsync(volume, committed.FileId, 0, source, committedCipher.Length);
+
+        string pendingId = Guid.NewGuid().ToString("N");
+        var lease = await leases.AcquireAsync(volume, pendingId);
+        var interrupted = await service.CreateFileAsync(volume,
+            new("interrupted", E2eeCrypto.ComputeEncryptedLength(768, 1024), 1, StagedUpload: true),
+            username, preallocatedFileId: pendingId);
+
+        string path = $"{volume}/catalog-e2ee.json";
+        var persisted = JsonNode.Parse((await storage.ReadAsync(path))!)!;
+        persisted["Files"]![interrupted.FileId]!["CreatedAt"] = DateTimeOffset.UtcNow.AddHours(-1);
+        using (var aged = new MemoryStream(System.Text.Json.JsonSerializer.SerializeToUtf8Bytes(persisted)))
+            await storage.WriteAtomicAsync(path, aged);
+
+        var request = new E2eeCreateFileRequest("retry", E2eeCrypto.ComputeEncryptedLength(512, 1024), 1, StagedUpload: true);
+        await Assert.ThrowsAsync<FileServiceException>(() => GetE2eeFileService().CreateFileAsync(volume, request, username));
+        Assert.True(await service.ExistsAsync(volume, interrupted.FileId));
+
+        await leases.ReleaseAsync(volume, pendingId, lease.Token);
+        await GetE2eeFileService().CreateFileAsync(volume, request, username);
+        Assert.False(await service.ExistsAsync(volume, interrupted.FileId));
+        Assert.Equal(committed.FileId, Assert.Single((await service.ListFilesAsync(volume)).Files).FileId);
+        var (stream, length, _, _) = await service.DownloadChunkAsync(volume, committed.FileId, 0);
+        using (stream)
+        {
+            byte[] data = new byte[length];
+            await stream.ReadExactlyAsync(data);
+            Assert.Equal(committedCipher, data);
+        }
+    }
+
+    [Fact]
     public async Task CreateFile_ReturnsEntryWithFileId()
     {
         string vol = await MountE2eeAsync("test-create");

@@ -121,6 +121,17 @@ public sealed class E2eeWriteLeaseService
             await _storage.DeleteAsync(LeasePath(volumeName, fileId), ct);
     }
 
+    internal async Task RunIfInactiveAsync(string volume, string fileId, Func<Task> action, CancellationToken ct)
+    {
+        fileId = NormalizeFileId(fileId);
+        await using var guard = await AcquireGuardAsync(volume, fileId, ct);
+        if ((await ReadAsync(volume, fileId, ct))?.ExpiresAt > DateTimeOffset.UtcNow)
+            return;
+        // Hold the same guard used by AcquireAsync until the catalog and chunks
+        // are cleaned up, so a resumed upload cannot race removal.
+        await action();
+    }
+
     internal async Task RunReplacementAsync(string volume, string source, string target,
         Func<Task> commit, CancellationToken ct)
     {
