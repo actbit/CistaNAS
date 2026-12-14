@@ -303,19 +303,6 @@ builder.Services.AddCors(options =>
 
 var app = builder.Build();
 
-// An explicit external restore ID prevents an old completion marker from authorizing a restored snapshot.
-if (builder.Configuration.GetValue<bool>("v7-restore-keys"))
-{
-    if (!Guid.TryParse(cista.V7.RestoreId, out var id) || id == Guid.Empty)
-        throw new InvalidOperationException("CistaNas:V7:RestoreId に新しい復元 GUID を指定してください。");
-    await app.Services.GetRequiredService<CistaNAS.Web.Crypto.V7.V7GroupTransportKeyStore>()
-        .RotateRestoredKeysAsync(id, app.Logger);
-    return;
-}
-if (cista.V7.Enabled)
-    await app.Services.GetRequiredService<CistaNAS.Web.Crypto.V7.V7GroupTransportKeyStore>()
-        .RequireRestoreCompleteAsync(cista.V7.RestoreId);
-
 if (string.IsNullOrWhiteSpace(cista.Jwt.SigningKey))
 {
     var logger = app.Services.GetRequiredService<ILoggerFactory>().CreateLogger("Startup");
@@ -347,6 +334,24 @@ using (var initScope = app.Services.CreateAsyncScope())
     // EnsureCreated 由来のレガシー DB は InitialCreate をベースライン登録してから差分を適用
     var dbLogger = initScope.ServiceProvider.GetRequiredService<ILoggerFactory>().CreateLogger("DatabaseInitializer");
     await DatabaseInitializer.InitializeAsync(db, dbLogger);
+
+    // The restore command also uses Data Protection. Wait until the DB and
+    // legacy key import are ready before resolving the V7 key store.
+    app.Services.GetRequiredService<DatabaseDataProtectionRepository>()
+        .ImportLegacyKeys(dbOpts.Database.LegacyDataProtectionKeysPath);
+
+    // An explicit external restore ID prevents an old completion marker from authorizing a restored snapshot.
+    if (builder.Configuration.GetValue<bool>("v7-restore-keys"))
+    {
+        if (!Guid.TryParse(cista.V7.RestoreId, out var id) || id == Guid.Empty)
+            throw new InvalidOperationException("CistaNas:V7:RestoreId に新しい復元 GUID を指定してください。");
+        await app.Services.GetRequiredService<CistaNAS.Web.Crypto.V7.V7GroupTransportKeyStore>()
+            .RotateRestoredKeysAsync(id, app.Logger);
+        return;
+    }
+    if (cista.V7.Enabled)
+        await app.Services.GetRequiredService<CistaNAS.Web.Crypto.V7.V7GroupTransportKeyStore>()
+            .RequireRestoreCompleteAsync(cista.V7.RestoreId);
 
     // users.json / groups.json → DB 移行
     var storage = initScope.ServiceProvider.GetRequiredService<IStorageProvider>();

@@ -75,6 +75,9 @@ public sealed class DatabaseOptions
     /// <summary>PostgreSQL: 接続文字列。SQLite: ファイルパス（null なら DataRoot/cista.db）。</summary>
     public string? ConnectionString { get; set; }
 
+    /// <summary>旧サーバーの Data Protection キー XML を読み込むディレクトリ（任意）。</summary>
+    public string? LegacyDataProtectionKeysPath { get; set; }
+
     /// <summary>
     /// PostgreSQL互換DB（CockroachDB等）へ接続を維持するためのクエリ間隔（秒）。
     /// 0 にすると無効。SQLite / オブジェクトストレージDBでは使用しない。

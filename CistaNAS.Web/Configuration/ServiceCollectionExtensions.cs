@@ -6,6 +6,7 @@ using CistaNAS.Web.Crypto.V4;
 using CistaNAS.Web.Crypto.V5;
 using CistaNAS.Web.Crypto.V7;
 using Microsoft.AspNetCore.DataProtection;
+using Microsoft.AspNetCore.DataProtection.KeyManagement;
 using CistaNAS.Web.Identity;
 using CistaNAS.Web.Services;
 using CistaNAS.Web.Storage;
@@ -26,6 +27,9 @@ public static class ServiceCollectionExtensions
     {
         services.AddDataProtection()
             .SetApplicationName("CistaNAS");
+        services.AddSingleton<DatabaseDataProtectionRepository>();
+        services.AddOptions<KeyManagementOptions>().Configure<DatabaseDataProtectionRepository>(
+            (options, repository) => options.XmlRepository = repository);
 
         services.AddSingleton(new CistaNAS.Shared.Crypto.V3.CryptoSuiteRegistry(
             cista.V3.CamelliaCcmValidated,

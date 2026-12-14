@@ -21,6 +21,7 @@
     <Compile Include="..\CistaNAS.Tests\RustFsCleanupE2ETests.cs" Link="RustFsCleanupE2ETests.cs" />
     <Compile Include="..\CistaNAS.Tests\ChunkListingRegressionTests.cs" Link="ChunkListingRegressionTests.cs" />
     <Compile Include="..\CistaNAS.Tests\PostgreSqlMigrationTests.cs" Link="PostgreSqlMigrationTests.cs" />
+    <Compile Include="..\CistaNAS.Tests\DatabaseDataProtectionTests.cs" Link="DatabaseDataProtectionTests.cs" />
     <Compile Include="..\CistaNAS.Tests\CloudSqliteRecoveryTests.cs" Link="CloudSqliteRecoveryTests.cs" />
     <Compile Include="..\CistaNAS.Tests\CloudSqliteSyncTests.cs" Link="CloudSqliteSyncTests.cs" />
     <Compile Include="..\CistaNAS.Tests\CloudSqliteIsolationTests.cs" Link="CloudSqliteIsolationTests.cs" />
