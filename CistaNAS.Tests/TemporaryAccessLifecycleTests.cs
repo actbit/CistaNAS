@@ -1,4 +1,8 @@
 using CistaNAS.Web.Configuration;
+using CistaNAS.Web.Data;
+using CistaNAS.Web.Identity;
+using Microsoft.Data.Sqlite;
+using Microsoft.Extensions.Logging.Abstractions;
 using CistaNAS.Web.Services;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Options;
@@ -19,6 +23,8 @@ public sealed class TemporaryAccessLifecycleTests
                 services.AddSingleton(Options.Create(options));
                 services.AddCistaNasServices(options);
             }).Build();
+            using (var scope = host.Services.CreateScope())
+                await DatabaseInitializer.InitializeAsync(scope.ServiceProvider.GetRequiredService<AppDbContext>(), NullLogger.Instance);
             await host.StartAsync();
             try
             {
@@ -36,6 +42,10 @@ public sealed class TemporaryAccessLifecycleTests
         }
         finally
         {
+            // The hosted key ring opens SQLite through the app's pooled connection.
+            // Release only this fixture's pool before removing its temporary DB on Windows.
+            using var connection = new SqliteConnection($"Data Source={Path.Combine(root, "cista.db")};Mode=ReadWriteCreate;Cache=Shared");
+            SqliteConnection.ClearPool(connection);
             if (Directory.Exists(root)) Directory.Delete(root, recursive: true);
         }
     }
