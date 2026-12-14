@@ -4,13 +4,13 @@
 
 Encrypted NAS application built with .NET 10 + ASP.NET Core + Blazor Interactive Server rendering.
 
-Volume-level encryption (server-side AES-XTS / E2EE AES-256-GCM), multi-user key management, journaling, media streaming, WebDAV, and a Dokan.NET client.
+Volume-level encryption (server-side AES-XTS; personal E2EE AES-256-GCM; new V7 group E2EE ChaCha20-Poly1305), multi-user key management, journaling, media streaming, WebDAV, and a Dokan.NET client.
 
 ## Features
 
 - **Volume encryption** — Transparent sector-level encryption with AES-XTS (IEEE 1619). Unencrypted volumes can also be created
 - **Chunk-based storage** — `volume.dat` is split into chunks and stored on S3/R2 etc., removing the need for local disk on the VPS. Supports both server-side encryption and E2EE
-- **E2EE (End-to-End Encryption)** — Client-side AES-256-GCM chunk encryption. The server only ever holds encrypted data and cannot access plaintext
+- **E2EE (End-to-End Encryption)** — Client-side chunk encryption: AES-256-GCM for personal E2EE, ChaCha20-Poly1305 for file contents in new V7 groups. The server stores encrypted file contents
 - **Multi-user key management** — Each user wraps the master key with an independent Argon2id+PBKDF2 → KEK. Password changes re-wrap only the target user's entry
 - **Shared volumes** — Owners can grant/revoke access to other users, with group-level access control
 - **Media streaming** — Video playback and photo preview in the browser. Regular volumes support HTTP Range seeking; E2EE volumes use chunk-wise Blob URL previews
@@ -76,7 +76,7 @@ Crypto / Volume / Journal
       AesXtsStream           AES-XTS seekable stream (for local volume.dat)
       AesXtsTransform        AES-XTS buffer-level transform (for chunk encryption)
       ChunkEncryptor         Per-chunk AES-XTS encrypt/decrypt helper
-      E2eeCrypto             AES-256-GCM chunk encryption (Client)
+      E2eeCrypto             AES-256-GCM / ChaCha20-Poly1305 chunk encryption (Client)
       PasswordHasher         ASP.NET Identity password hashing (legacy PBKDF2 compat)
       KeyDerivation          Argon2id + PBKDF2 composite KEK derivation (RFC 9106)
 Storage
@@ -334,6 +334,8 @@ Download → S3 GET → ChunkedReadStream (Seekable + Range support)
 
 ### E2EE (End-to-End Encryption)
 
+The AES-256-GCM example below describes personal E2EE. Newly created V7 group volumes use ChaCha20-Poly1305 for file contents; see [V7 group sharing](#cistanas-v7-group-sharing).
+
 ```
 User password
   └ Argon2id(password, SHA256(username) || salt, t=4, m=64MiB, p=4)   [RFC 9106]
@@ -447,6 +449,8 @@ content. E2EE volumes stay mounted with `masterKey: null` server-side.
 
 ### CistaNAS V7 group sharing
 
+New V7 group volumes encrypt file contents with **ChaCha20-Poly1305** on the client. **Camellia-256-CCM** is the outer client–server transport layer; the server removes that layer before storing the inner E2EE chunks. Existing volumes are not re-encrypted in place.
+
 V7 uses both sntrup761 and FrodoKEM-1344-SHAKE for transport keys and E2EE GroupKeys.
 The separate V3 and V4 crypto APIs and the V5 and V6 group APIs are retired. Export existing data before upgrading. There is no automatic
 conversion. Register V7 recipient keys and import into a new group volume.
@@ -455,6 +459,8 @@ See the [migration notes](docs/CistaNAS-v7-hybrid-kem.md).
 v7 requires `expectedRevision` for commits, moves, deletions and other catalog changes. Missing revisions return HTTP 400 and conflicts return HTTP 409. Transport key rotation leaves previously distributed E2EE keys intact.
 
 Clients retain the revision they reviewed. Only a server response with HTTP 409 and `v7_transport_epoch_changed` permits one retry after a membership check and key refresh. Uploads also check the stored revision and hash under the write lease.
+
+Routine container replacement keeps the same [database and key ring](#data-protection-key-storage) and does not require a new `RestoreId`. For backup recovery, restore the database containing the original key ring at the same point in time as the protected V7 records.
 
 Before restoring a backup, stop all nodes. Set a fresh `CistaNas__V7__RestoreId` GUID outside the backup on every node. After restoring, run `dotnet CistaNAS.Web.dll --v7-restore-keys=true` once against the restored store. Keep the ID configured and resume service only after successful completion.
 
