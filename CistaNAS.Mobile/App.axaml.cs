@@ -34,8 +34,13 @@ public class App : Avalonia.Application
             // 401 検知 → ログイン画面へ戻す
             Services.SessionExpired += () =>
             {
+                long expiredVersion = Services.Session.AuthenticationVersion;
                 Avalonia.Threading.Dispatcher.UIThread.Post(() =>
-                    Services.Navigation.NavigateToRoot(new LoginViewModel(Services)));
+                {
+                    if (Services.Session.AuthenticationVersion == expiredVersion
+                        && Services.Navigation.Current is not (ConnectViewModel or LoginViewModel or SetupViewModel))
+                        Services.Navigation.NavigateToRoot(new LoginViewModel(Services));
+                });
             };
 
             // 初期画面: サーバー URL 入力 (設定済みならプリフィル)

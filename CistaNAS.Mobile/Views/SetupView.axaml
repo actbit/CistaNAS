@@ -6,12 +6,14 @@
   <ScrollViewer Padding="24,32">
     <StackPanel Spacing="16" MaxWidth="480">
       <TextBlock Text="初期セットアップ" FontSize="22" FontWeight="SemiBold" />
+      <TextBlock Text="{Binding ServerAddress}" Foreground="Gray" TextWrapping="Wrap" />
       <TextBlock Text="このサーバーにはまだユーザーがいません。管理者アカウントを作成してください。"
                  TextWrapping="Wrap" Foreground="Gray" />
       <TextBox Text="{Binding Username}" PlaceholderText="ユーザー名" />
       <TextBox Text="{Binding Password}" PlaceholderText="パスワード (8 文字以上)" PasswordChar="●" />
       <TextBox Text="{Binding PasswordConfirm}" PlaceholderText="パスワード (確認)" PasswordChar="●" />
-      <Button Content="管理者を作成してログイン" Command="{Binding SetupCommand}" HorizontalAlignment="Left" Padding="24,10" />
+      <Button Content="管理者を作成" Command="{Binding SetupCommand}" HorizontalAlignment="Left" Padding="24,10" />
+      <Button Content="接続先を選び直す" Command="{Binding ChooseServerCommand}" />
       <ProgressBar IsIndeterminate="True" IsVisible="{Binding IsBusy}" Height="4" />
       <TextBlock Text="{Binding Error}" IsVisible="{Binding Error, Converter={x:Static ObjectConverters.IsNotNull}}"
                  Foreground="Crimson" TextWrapping="Wrap" />

@@ -1,18 +1,36 @@
 <UserControl xmlns="https://github.com/avaloniaui"
              xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
              xmlns:vm="using:CistaNAS.Mobile.Core.ViewModels"
+             xmlns:profiles="using:CistaNAS.Mobile.Core.Services"
              x:Class="CistaNAS.Mobile.Views.ConnectView"
              x:DataType="vm:ConnectViewModel">
   <ScrollViewer Padding="24,32">
     <StackPanel Spacing="16" MaxWidth="480" HorizontalAlignment="Stretch">
       <TextBlock Text="CistaNAS サーバーに接続" FontSize="22" FontWeight="SemiBold" />
-      <TextBlock Text="NAS のアドレスを入力してください (例: http://192.168.1.10:5000)"
-                 TextWrapping="Wrap" Foreground="Gray" />
-      <TextBox Text="{Binding ServerUrl}" PlaceholderText="http://192.168.1.10:5000" />
-
-      <Button Content="接続" Command="{Binding ConnectCommand}" HorizontalAlignment="Left"
-              Padding="24,10" />
-
+      <StackPanel Spacing="12" IsEnabled="{Binding !IsBusy}">
+        <TextBlock Text="保存済みの接続先" />
+        <ComboBox ItemsSource="{Binding Profiles}" SelectedItem="{Binding SelectedProfile}"
+                  PlaceholderText="接続先を選択" HorizontalAlignment="Stretch">
+          <ComboBox.ItemTemplate>
+            <DataTemplate DataType="profiles:ServerProfile">
+              <StackPanel>
+                <TextBlock Text="{Binding Name}" />
+                <TextBlock Text="{Binding Url}" TextTrimming="CharacterEllipsis" FontSize="12" />
+              </StackPanel>
+            </DataTemplate>
+          </ComboBox.ItemTemplate>
+        </ComboBox>
+        <Button Content="新しい接続先" Command="{Binding NewProfileCommand}" />
+        <TextBox Text="{Binding ProfileName}" PlaceholderText="接続先の名前（任意）" MaxLength="80" />
+        <TextBox Text="{Binding ServerUrl}" PlaceholderText="https://nas.example.com" />
+        <TextBlock Text="認証情報は保存されません。接続のたびにログインしてください。HTTPS を推奨します。"
+                   TextWrapping="Wrap" Foreground="Gray" />
+        <WrapPanel>
+          <Button Content="接続" Command="{Binding ConnectCommand}" Margin="0,0,8,8" />
+          <Button Content="保存" Command="{Binding SaveProfileCommand}" Margin="0,0,8,8" />
+          <Button Content="削除" Command="{Binding RemoveProfileCommand}" IsVisible="{Binding HasSelectedProfile}" />
+        </WrapPanel>
+      </StackPanel>
       <ProgressBar IsIndeterminate="True" IsVisible="{Binding IsBusy}" Height="4" />
       <TextBlock Text="{Binding Error}" IsVisible="{Binding Error, Converter={x:Static ObjectConverters.IsNotNull}}"
                  Foreground="Crimson" TextWrapping="Wrap" />

@@ -31,7 +31,7 @@ public sealed class ApiSession : IDisposable
                 return operation?.Version;
             });
         // リダイレクト先へログイン情報やアップロード本文を転送しない。
-        _authHandler.InnerHandler = httpHandler ?? new HttpClientHandler { AllowAutoRedirect = false };
+        _authHandler.InnerHandler = httpHandler ?? new HttpClientHandler { AllowAutoRedirect = false, UseCookies = false };
         // 接続失敗後もサーバーを変更できるよう、送信時に接続先を解決する。
         _http = new HttpClient(_authHandler)
         {
@@ -50,9 +50,9 @@ public sealed class ApiSession : IDisposable
     /// <summary>サーバー URL を設定する (例: "http://192.168.1.10:5000")。</summary>
     public void ConfigureServer(string serverUrl)
     {
-        if (!Uri.TryCreate(serverUrl.TrimEnd('/'), UriKind.Absolute, out var uri)
-            || (uri.Scheme != "http" && uri.Scheme != "https"))
+        if (!ServerProfiles.TryNormalize(serverUrl, out string url))
             throw new ArgumentException("サーバー URL が不正です。", nameof(serverUrl));
+        var uri = new Uri(url);
         UpdateAuthorization(state => state.Server == uri ? state : new(uri, null, state.Version + 1));
     }
 

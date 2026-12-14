@@ -1,12 +1,14 @@
 namespace CistaNAS.Mobile.Core.Abstractions;
 
 /// <summary>
-/// 非機密のアプリ設定 (サーバー URL・ユーザー名等) の永続化。
-/// JWT やパスワードはここに置かない (JWT はメモリのみ、パスワードは ISecureKeyStore)。
+/// 接続先設定と実行中のログイン名。JWT やパスワードはここに置かない。
 /// </summary>
 public interface IAppSettings
 {
-    string? ServerUrl { get; set; }
+    /// <summary>旧版の単一接続先。移行のための読み取り専用値。</summary>
+    string? ServerUrl { get; }
+    string? ServerProfilesJson { get; set; }
+    /// <summary>現在のログイン名。Android では永続化しない。</summary>
     string? Username { get; set; }
 
     /// <summary>設定を永続化する。</summary>

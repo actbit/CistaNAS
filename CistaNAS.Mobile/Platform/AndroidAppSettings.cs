@@ -3,7 +3,7 @@ using CistaNAS.Mobile.Core.Abstractions;
 
 namespace CistaNAS.Mobile.Platform;
 
-/// <summary>非機密設定 (サーバー URL・ユーザー名) を SharedPreferences に保存する。</summary>
+/// <summary>SharedPreferences には接続先の名前とURLだけを保存する。</summary>
 public sealed class AndroidAppSettings : IAppSettings
 {
     private const string PrefsName = "cistanas_settings";
@@ -11,17 +11,20 @@ public sealed class AndroidAppSettings : IAppSettings
     private static ISharedPreferences Prefs =>
         Application.Context.GetSharedPreferences(PrefsName, FileCreationMode.Private)!;
 
-    public string? ServerUrl
+    public AndroidAppSettings()
     {
-        get => Prefs.GetString("server_url", null);
-        set => Apply("server_url", value);
+        if (Prefs.Contains("username")) Apply("username", null);
     }
 
-    public string? Username
+    public string? ServerUrl => Prefs.GetString("server_url", null);
+
+    public string? ServerProfilesJson
     {
-        get => Prefs.GetString("username", null);
-        set => Apply("username", value);
+        get => Prefs.GetString("server_profiles_v1", null);
+        set => Apply("server_profiles_v1", value);
     }
+
+    public string? Username { get; set; }
 
     private static void Apply(string key, string? value)
     {
