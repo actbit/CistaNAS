@@ -17,6 +17,7 @@ using System.Net.Http.Json;
 using System.Threading;
 using CistaNAS.FileSystem;
 using CistaNasApiClient = CistaNAS.Client.Api.CistaNasApiClient;
+using E2eeApi = CistaNAS.Client.Api.CistaNasApiClientE2eeExtensions;
 using CistaNAS.Mobile.Core.Services;
 using CistaNAS.Client;
 
@@ -217,7 +218,7 @@ public sealed class V7FilePersistenceTests
         using var http = new HttpClient(adapter) { BaseAddress = new Uri("https://local.invalid/") };
         var api = new CistaNasApiClient(http);
         var directoryId = Guid.NewGuid().ToString("N");
-        var catalog = await api.ListEntriesAsync(volume.Name);
+        var catalog = await E2eeApi.ListEntriesAsync(api, volume.Name);
         await server.CreateDirectoryAsync(name, user, new E2eeCreateDirectoryRequest(
             E2eeCrypto.EncryptFilename("target-folder", key), directoryId, ExpectedRevision: catalog.Revision));
         using var state = new E2eeSession();
@@ -231,7 +232,7 @@ public sealed class V7FilePersistenceTests
         using var duplicate = new MemoryStream([99]);
         await Assert.ThrowsAsync<IOException>(() => transfer.UploadAsync(volume.Name, "picked.bin", duplicate, 1,
             requireUniqueName: true, parentDirectoryId: directoryId));
-        var saved = Assert.Single((await api.ListEntriesAsync(volume.Name)).Files);
+        var saved = Assert.Single((await E2eeApi.ListEntriesAsync(api, volume.Name)).Files);
         Assert.Equal(directoryId, saved.ParentDirectoryId);
         using var output = await transfer.OpenDecryptedAsync(volume.Name, saved);
         Assert.Equal(SHA256.HashData(original), SHA256.HashData(output.ToArray()));
