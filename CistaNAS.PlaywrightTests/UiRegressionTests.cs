@@ -153,7 +153,7 @@ public class UiRegressionTests(PlaywrightWebAppFixture fixture)
                 ['cista.openUrl',              () => window.cista?.openUrl],
                 ['cista.closeNavbar',          () => window.cista?.closeNavbar],
                 ['cistaDownload',              () => window.cistaDownload],
-                ['cistaCreateMediaBlobUrl',    () => window.cistaCreateMediaBlobUrl],
+                ['cistaMedia.supportsE2eePreview', () => window.cistaMedia?.supportsE2eePreview],
                 ['cistaMedia.setStreamUrl',    () => window.cistaMedia?.setStreamUrl],
                 ['cistaMedia.streamE2eeDirect',() => window.cistaMedia?.streamE2eeDirect],
                 ['cistaE2ee.decryptChunk',     () => window.cistaE2ee?.decryptChunk],

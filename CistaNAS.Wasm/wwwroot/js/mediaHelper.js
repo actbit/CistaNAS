@@ -1,9 +1,8 @@
 // Media previews own their requests, decoder buffers and object URLs until
-// replaced or closed. Plaintext is never written to a client file cache.
+// replaced or closed. E2EE preview uses MediaSource, never a plaintext Blob.
 (() => {
     const previews = new WeakMap();
     const active = new Set();
-    const maxFallbackBytes = 64 * 1024 * 1024;
 
     function abortError() { return new DOMException("Preview cancelled", "AbortError"); }
     function clearElement(element) {
@@ -72,47 +71,28 @@
         for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
         return bytes;
     }
-    async function fallbackBlob(operation, mimeType, getNextChunk, onProgress) {
-        const chunks = [];
-        let index = 0, size = 0;
-        try {
-            while (true) {
-                ensureCurrent(operation);
-                const chunk = await getNextChunk();
-                ensureCurrent(operation);
-                if (chunk === null) break;
-                const bytes = base64ToUint8(chunk);
-                chunks.push(bytes);
-                size += bytes.length;
-                if (size > maxFallbackBytes)
-                    throw new Error("この形式のプレビューは64 MiB以下のファイルに対応しています。");
-                if (onProgress) onProgress(++index, -1);
-            }
-            setObjectSource(operation, new Blob(chunks, { type: mimeType }));
-            if (operation.element.tagName === "VIDEO" || operation.element.tagName === "AUDIO") {
-                operation.element.load();
-                // Playback may wait for data/metadata. It must not hold up the
-                // producer or cancellation of this preview.
-                try { operation.element.play().catch(() => {}); } catch { }
-                ensureCurrent(operation);
-            }
-        } finally {
-            for (const bytes of chunks) bytes.fill(0);
-        }
+    function streamingMimeType(mimeType) {
+        if (!/^(audio|video)\//.test(mimeType) || typeof window.MediaSource?.isTypeSupported !== "function")
+            return null;
+        const codecsMap = {
+            "video/mp4": ['video/mp4; codecs="avc1.42E01E,mp4a.40.2"', 'video/mp4; codecs="avc1.42E01E"', 'video/mp4; codecs="mp4a.40.2"', "video/mp4"],
+            "video/webm": ['video/webm; codecs="vp8,vorbis"', 'video/webm; codecs="vp9,opus"', "video/webm"],
+            "audio/webm": ['audio/webm; codecs="opus"', "audio/webm"]
+        };
+        return (codecsMap[mimeType] || [mimeType]).find(type => MediaSource.isTypeSupported(type)) ?? null;
     }
+
+    function requireStreamingMimeType(mimeType) {
+        const supported = streamingMimeType(mimeType);
+        if (!supported)
+            throw new Error("この形式はWeb版でE2EEプレビューできません。クライアントアプリで開いてください。");
+        return supported;
+    }
+
     async function stream(operation, mimeType, getNextChunk, onProgress) {
         try {
             ensureCurrent(operation);
-            if (!("MediaSource" in window))
-                throw new Error("このブラウザは MediaSource Extensions に対応していません。");
-            const codecsMap = {
-                "video/mp4": ['video/mp4; codecs="avc1.42E01E,mp4a.40.2"', 'video/mp4; codecs="avc1.42E01E"', 'video/mp4; codecs="mp4a.40.2"', "video/mp4"],
-                "video/webm": ['video/webm; codecs="vp8,vorbis"', 'video/webm; codecs="vp9,opus"', "video/webm"],
-                "audio/webm": ['audio/webm; codecs="opus"', "audio/webm"]
-            };
-            const mseMime = (codecsMap[mimeType] || [mimeType]).find(type => MediaSource.isTypeSupported(type));
-            if (!mseMime) return await fallbackBlob(operation, mimeType, getNextChunk, onProgress);
-
+            const mseMime = requireStreamingMimeType(mimeType);
             const source = new MediaSource();
             await waitForEvent(source, "sourceopen", "error", operation.controller.signal,
                 () => setObjectSource(operation, source), 5000);
@@ -155,6 +135,7 @@
     }).observe(document.documentElement, { childList: true, subtree: true });
 
     window.cistaMedia = {
+        supportsE2eePreview(mimeType) { return streamingMimeType(mimeType) !== null; },
         revokeBlobUrl(url) { if (url?.startsWith("blob:")) URL.revokeObjectURL(url); },
         stop(elementId) {
             for (const operation of active)
@@ -188,16 +169,10 @@
         async streamE2ee(element, mimeType, getNextChunk, onProgress) {
             return await stream(begin(element), mimeType, getNextChunk, onProgress);
         },
-        async streamClient(elementId, mimeType, reader, length) {
+        async streamClient(elementId, mimeType, reader) {
             const element = document.getElementById(elementId);
             if (!element) throw abortError();
-            const operation = begin(element);
-            const next = () => reader.invokeMethodAsync("ReadNext");
-            try {
-                if (length <= maxFallbackBytes)
-                    return await fallbackBlob(operation, mimeType, next);
-                return await stream(operation, mimeType, next);
-            } catch (error) { stop(operation); throw error; }
+            return await stream(begin(element), mimeType, () => reader.invokeMethodAsync("ReadNext"));
         },
         async streamE2eeDirect(options) {
             const element = document.getElementById(options.elementId);
@@ -240,15 +215,21 @@
                 try { options.dotNetRef?.invokeMethod("OnProgress", index); } catch { }
                 return plaintext;
             };
-            // Validate every chunk before attaching a MediaSource or Blob to the element.
-            for (let i = 0; i < options.chunkCount; i++) {
-                const chunk = await getNextChunk();
-                if (chunk === null) throw new Error("preview ended before all chunks were verified");
+            try {
+                requireStreamingMimeType(options.mimeType);
+                // Validate every chunk before attaching a MediaSource to the element.
+                for (let i = 0; i < options.chunkCount; i++) {
+                    const chunk = await getNextChunk();
+                    if (chunk === null) throw new Error("preview ended before all chunks were verified");
+                }
+                if (await getNextChunk() !== null) throw new Error("preview returned too many chunks");
+                index = 0;
+                remaining = Number(options.expectedLength);
+                return await stream(operation, options.mimeType, getNextChunk);
+            } catch (error) {
+                stop(operation);
+                throw error;
             }
-            if (await getNextChunk() !== null) throw new Error("preview returned too many chunks");
-            index = 0;
-            remaining = Number(options.expectedLength);
-            return await stream(operation, options.mimeType, getNextChunk);
         }
     };
 })();

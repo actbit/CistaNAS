@@ -6,6 +6,8 @@ Encrypted NAS application built with .NET 10 + ASP.NET Core + Blazor Interactive
 
 Volume-level encryption (server-side AES-XTS; personal E2EE AES-256-GCM; new V7 group E2EE ChaCha20-Poly1305), multi-user key management, journaling, media streaming, WebDAV, and a Dokan.NET client.
 
+> **Use the web UI for initial setup, initial administrator registration, and sign-in.** Existing web features remain available, but use the [desktop viewer](docs/desktop-viewer.md) or Android app for routine file operations and previews, especially for sensitive files.
+
 ## Features
 
 - **Volume encryption** — Transparent sector-level encryption with AES-XTS (IEEE 1619). Unencrypted volumes can also be created
@@ -13,7 +15,7 @@ Volume-level encryption (server-side AES-XTS; personal E2EE AES-256-GCM; new V7 
 - **E2EE (End-to-End Encryption)** — Client-side chunk encryption: AES-256-GCM for personal E2EE, ChaCha20-Poly1305 for file contents in new V7 groups. The server stores encrypted file contents
 - **Multi-user key management** — Each user wraps the master key with an independent Argon2id+PBKDF2 → KEK. Password changes re-wrap only the target user's entry
 - **Shared volumes** — Owners can grant/revoke access to other users, with group-level access control
-- **Media streaming** — Video playback and photo preview in the browser. Regular volumes support HTTP Range seeking; E2EE volumes use chunk-wise Blob URL previews
+- **Media streaming** — In-app media playback. Regular volumes support HTTP Range; browser E2EE previews are limited to audio and video supported by MediaSource
 - **Clients** — Browser (Blazor + Web Crypto API), Windows (Dokan.NET virtual filesystem), Android, WebDAV (rclone / RCX)
 - **Built-in viewers** — Windows previews mounted images and text in RAM. Android displays images, text, video, audio and PDF (Android 8+ for PDF), reading encrypted chunks or HTTP ranges on demand without decrypted file caches or external app sharing
 - **Journaling** — Crash recovery for write operations
@@ -472,7 +474,7 @@ Before restoring a backup, stop all nodes. Set a fresh `CistaNas__V7__RestoreId`
 
 ## Media Streaming
 
-Supports preview of video, audio, and images in the browser.
+Use the native clients for routine previews. The following describes the existing web preview.
 
 ### Regular volumes
 
@@ -482,10 +484,7 @@ Supports preview of video, audio, and images in the browser.
 
 ### E2EE volumes
 
-1. Chunks are downloaded and decrypted sequentially
-2. A Blob URL is generated and set as the `src` of `video`/`audio`/`img`
-
-Supported formats: jpg, png, gif, webp, bmp, svg, avif, tiff, mp4, webm, mkv, mov, mp3, wav, ogg, aac, flac, opus, etc.
+The web preview passes authenticated, decrypted chunks to MediaSource for supported video and audio. Images and unsupported formats direct users to a native client rather than falling back to a plaintext preview Blob. An explicit download still saves a plaintext file.
 
 ## API Endpoints
 
@@ -567,7 +566,7 @@ WebDAV clients access `https://<host>/dav/<volume-name>/`.
 Both Basic auth and JWT are supported.
 
 E2EE volumes are not available through WebDAV because the server cannot decrypt their
-filenames or content. Use the Web UI, browser client, or native client instead. External
+filenames or content. Use a native client for E2EE file operations. External
 encryption tools such as rclone crypt can be used with regular server-side encrypted volumes.
 
 ## Security Measures
