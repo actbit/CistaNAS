@@ -2,17 +2,19 @@
 
 > 🌐 English | [日本語](./README.ja.md)
 
+> **E2EE requirement: viewing must not write plaintext files to local storage.** The built-in desktop and Android viewers also do not cache encrypted file contents on disk during normal viewing.
+
 Encrypted NAS application built with .NET 10 + ASP.NET Core + Blazor Interactive Server rendering.
 
 Volume-level encryption (server-side AES-XTS; personal E2EE AES-256-GCM; new V7 group E2EE ChaCha20-Poly1305), multi-user key management, journaling, media streaming, WebDAV, and a Dokan.NET client.
 
-> **Use the web UI for initial setup, initial administrator registration, and sign-in.** Existing web features remain available, but use the [desktop viewer](docs/desktop-viewer.md) or Android app for routine file operations and previews, especially for sensitive files.
+> **The web UI is not recommended beyond initial setup, initial administrator registration, and sign-in.** Existing web features remain available, but use the [desktop viewer](docs/desktop-viewer.md) or Android app for routine file operations and previews, especially for sensitive files.
 
-## E2EE design principle: no local plaintext files by default
+## E2EE: local storage rules
 
-E2EE protects files on the server and in transit. On the client, the app decrypts only for use and passes plaintext to the built-in viewer or decoder in memory. Opening or previewing a file must not silently create a decrypted file, temporary copy, or disk cache. If a preview cannot work without that fallback, the app should decline it rather than write plaintext to disk.
-
-This is a rule for what CistaNAS writes, not an operating-system guarantee. An explicit download or export saves plaintext. When using a mount, another application can write its own copies or thumbnails; CistaNAS cannot control OS swap, hibernation, or crash dumps either. For sensitive viewing, prefer the [built-in desktop viewer without mounting](docs/desktop-viewer.md) or the Android app.
+- **No implicit plaintext writes.** Opening or previewing an E2EE file in CistaNAS must not persist decrypted content to a local file, temporary directory, or disk cache. Performance and compatibility are not exceptions: if a viewer needs a plaintext file, that preview is unsupported.
+- **No native disk cache for file contents.** During normal built-in viewing, the desktop and Android clients read file content on demand and buffer it in memory. Neither downloaded ciphertext nor decrypted file contents are cached on disk by the viewer. This applies to file contents, not saved app settings or protected key material.
+- **Explicit saves and system limits.** A user can explicitly download or export a plaintext copy. After mounting, other apps can save their own copies or thumbnails. OS swap, hibernation, and crash dumps are outside CistaNAS's control. For sensitive viewing, use the [built-in desktop viewer without mounting](docs/desktop-viewer.md) or the Android app.
 
 ## Features
 
