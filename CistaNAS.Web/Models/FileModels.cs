@@ -14,6 +14,16 @@ public sealed class FileMetadata
     public DateTimeOffset ModifiedAt { get; set; }
     public Guid? ContentId { get; set; }
 
+    // Unlike the ETag, this identity survives ordinary edits to the same
+    // file. Rename transfers the source identity, not the old target ID.
+    private Guid? _entryId;
+    public Guid EntryId
+    {
+        get => _entryId ?? ContentId ?? new Guid(System.Security.Cryptography.SHA256.HashData(
+            System.Text.Encoding.UTF8.GetBytes(FormattableString.Invariant($"{CreatedAt.UtcTicks}:{Offset}:{Length}:{Name}"))).AsSpan(0, 16));
+        set => _entryId = value;
+    }
+
     /// <summary>チャンクモード時のチャンク数。0 なら従来のシーケンシャル配置。</summary>
     public int ChunkCount { get; set; }
 
@@ -68,6 +78,9 @@ public sealed record ChunkGcReport(
 /// <summary>ファイル操作の業務エラー。</summary>
 public sealed class FileServiceException(string message) : Exception(message);
 
+public sealed record MoveOrdinaryFileRequest(string Source, string Destination, bool Replace,
+    Guid SourceEntryId, Guid DestinationEntryId);
+internal sealed class FileMoveCollisionException() : IOException("The destination already exists.");
 internal sealed class FileVersionConflictException() : IOException("The file changed before the replacement was committed.");
 
 /// <summary>読み取り開始後に対象ファイルの確定世代が変わった場合の競合。</summary>
