@@ -411,7 +411,17 @@ if (app.Environment.IsDevelopment())
 }
 else
 {
-    app.UseExceptionHandler("/Error", createScopeForErrors: true);
+    // An API error must not be re-executed against the browser error page with the
+    // original HTTP method. A failing POST can otherwise appear to be a 405.
+    app.UseWhen(context => context.Request.Path.StartsWithSegments("/api"), api =>
+        api.UseExceptionHandler(new ExceptionHandlerOptions
+        {
+            CreateScopeForErrors = true,
+            ExceptionHandler = context =>
+                Results.Problem(statusCode: StatusCodes.Status500InternalServerError).ExecuteAsync(context)
+        }));
+    app.UseWhen(context => !context.Request.Path.StartsWithSegments("/api"), browser =>
+        browser.UseExceptionHandler("/Error", createScopeForErrors: true));
     if (schemeMode != "http")
         app.UseHsts();
 }
