@@ -13,7 +13,9 @@ internal sealed class RemoteFilePreviewService(CistaNasApiClient api, string vol
     private bool _disposed;
     private const int RangeSize = 512 * 1024;
     public const int PdfLimit = 32 * 1024 * 1024;
-    private const string VideoReadAheadTtlSetting = "CISTANAS_VIDEO_READ_AHEAD_TTL_MS";
+    private const int PreviewReadAheadBytes = 128 * 1024;
+    private const string PreviewReadAheadTtlSetting = "CISTANAS_PREVIEW_READ_AHEAD_TTL_MS";
+    private const string LegacyVideoReadAheadTtlSetting = "CISTANAS_VIDEO_READ_AHEAD_TTL_MS";
 
     // Read per new preview session. A short ceiling limits how long already fetched
     // plaintext can be served before the next authenticated/ generation-checked read.
@@ -48,13 +50,14 @@ internal sealed class RemoteFilePreviewService(CistaNasApiClient api, string vol
     public async Task<Stream> OpenStreamAsync(string path, CancellationToken ct)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
-        int readAhead = IsVideo(path) ? 128 * 1024 : 0;
-        TimeSpan freshness = VideoReadAheadLifetime(Environment.GetEnvironmentVariable(VideoReadAheadTtlSetting));
+        // Cache policy depends on the read pattern, not the file extension.
+        TimeSpan freshness = VideoReadAheadLifetime(Environment.GetEnvironmentVariable(PreviewReadAheadTtlSetting)
+            ?? Environment.GetEnvironmentVariable(LegacyVideoReadAheadTtlSetting));
         if (e2ee is not null)
         {
             var handle = await e2ee.OpenFileAsync(path, ct: ct);
             return new PreviewRangeStream(handle.Length, handle.ReadAsync, handle.Dispose, ct,
-                readAheadBytes: readAhead, readAheadLifetime: freshness);
+                readAheadBytes: PreviewReadAheadBytes, readAheadLifetime: freshness);
         }
         var files = await CistaNasApiClientFiles.ListFilesAsync(api, volume, ct);
         var file = files.FirstOrDefault(f => string.Equals(f.Name, path, StringComparison.Ordinal))
@@ -66,7 +69,7 @@ internal sealed class RemoteFilePreviewService(CistaNasApiClient api, string vol
                 token, requireExactRange: true, version: version).ConfigureAwait(false);
             try { data.AsSpan().CopyTo(buffer.Span); return data.Length; }
             finally { CryptographicOperations.ZeroMemory(data); }
-        }, null, ct, readAheadBytes: readAhead, readAheadLifetime: freshness);
+        }, null, ct, readAheadBytes: PreviewReadAheadBytes, readAheadLifetime: freshness);
     }
 
     public async Task<SecureBuffer> ReadAsync(string relative, CancellationToken ct)
