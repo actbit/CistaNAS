@@ -8,13 +8,17 @@ namespace CistaNAS.Tests;
 
 public sealed class PreviewReadAheadTests
 {
-    [Fact]
-    public async Task StandardPlaybackGroupsSmallRangesAndKeepsIfMatchAfterSeeking()
+    [Theory]
+    [InlineData("clip.mp4")]
+    [InlineData("paper.pdf")]
+    [InlineData("picture.png")]
+    [InlineData("notes.txt")]
+    public async Task PreviewGroupsSmallRangesAndKeepsIfMatchAfterSeeking(string fileName)
     {
-        using var handler = new StandardVideoHandler();
+        using var handler = new StandardRangeHandler(fileName);
         using var http = new HttpClient(handler) { BaseAddress = new Uri("https://unit.test") };
         using var preview = new RemoteFilePreviewService(new CistaNasApiClient(http), "docs", null);
-        using var stream = await preview.OpenStreamAsync("clip.mp4", default);
+        using var stream = await preview.OpenStreamAsync(fileName, default);
         var bytes = new byte[4096];
         await stream.ReadExactlyAsync(bytes);
         Assert.Equal(0, bytes[0]);
@@ -28,7 +32,7 @@ public sealed class PreviewReadAheadTests
         Assert.Equal(400_000, stream.Position);
     }
 
-    private sealed class StandardVideoHandler : HttpMessageHandler
+    private sealed class StandardRangeHandler(string fileName) : HttpMessageHandler
     {
         private const int Length = 500_000;
         public int RangeRequests { get; private set; }
@@ -39,7 +43,7 @@ public sealed class PreviewReadAheadTests
                 return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
                 {
                     Content = JsonContent.Create(new { files = new[] {
-                        new { name = "clip.mp4", length = Length, createdAt = DateTimeOffset.UnixEpoch, modifiedAt = DateTimeOffset.UnixEpoch } } })
+                        new { name = fileName, length = Length, createdAt = DateTimeOffset.UnixEpoch, modifiedAt = DateTimeOffset.UnixEpoch } } })
                 });
             RangeRequests++;
             var range = Assert.Single(request.Headers.Range!.Ranges);
