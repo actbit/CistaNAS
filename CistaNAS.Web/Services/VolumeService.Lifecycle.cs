@@ -141,14 +141,14 @@ public sealed partial class VolumeService
             {
                 ArgumentException.ThrowIfNullOrEmpty(username);
                 ArgumentException.ThrowIfNullOrEmpty(password);
-                masterKey = header.UnwrapMasterKey(username, password)
+                masterKey = header.UnwrapMasterKey(username, password, out bool usedPreviousWrap)
                     ?? throw new VolumeException("認証情報が正しくありません。");
 
                 // 二相コミット再ラップの第 2 相完了前にプロセスが死んだ場合、Previous* ラップ
                 // （旧パスワード）がヘッダに永続化したまま残る。現行ラップでのアンラップに成功
                 // した今、このユーザーの Previous* は確実に中断物なので撤去して保存する
                 // （撤去しないと侵害後のパスワード変更でも旧資格情報がボリュームに対して有効なまま）。
-                if (header.ClearStalePreviousWrap(username))
+                if (!usedPreviousWrap && header.ClearStalePreviousWrap(username))
                 {
                     await _metaStore.SaveAsync(name, header);
                     _logger.LogInformation(
