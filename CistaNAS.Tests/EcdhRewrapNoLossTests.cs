@@ -427,6 +427,43 @@ public class EcdhRewrapNoLossTests : IAsyncDisposable
         }
     }
 
+    [Fact]
+    public async Task AccountPasswordChange_LeavesIndependentPersonalE2eeWrapUnchanged()
+    {
+        const string user = "personal-owner";
+        const string accountOld = "old-account-pw";
+        const string accountNew = "new-account-pw";
+        const string volumePassword = "independent-volume-pw";
+        const string volume = "personal-independent";
+        await using var scope = _sp.CreateAsyncScope();
+        var account = scope.ServiceProvider.GetRequiredService<AccountService>();
+        await account.CreateUserAsync(user, accountOld, "user");
+
+        byte[] key = E2eeCrypto.GenerateMasterKey();
+        byte[]? unwrapped = null;
+        try
+        {
+            var original = CreatePasswordWrappedKey(user, volumePassword, key);
+            await _vs.CreateE2eeAsync(volume, user, original);
+            Assert.True(await account.ChangePasswordAsync(user, accountOld, accountNew));
+            var header = await _vs.GetVolumeHeaderAsync(volume);
+            var wrap = header.UserKeys[user];
+            Assert.Equal(original.Kdf.Salt, wrap.Kdf.Salt);
+            Assert.Equal(original.WrappedMasterKey.Nonce, wrap.WrappedMasterKey.Nonce);
+            Assert.Equal(original.WrappedMasterKey.Ciphertext, wrap.WrappedMasterKey.Ciphertext);
+            Assert.Equal(original.WrappedMasterKey.Tag, wrap.WrappedMasterKey.Tag);
+            Assert.Null(wrap.PreviousWrappedMasterKey);
+            unwrapped = header.UnwrapMasterKey(user, volumePassword);
+            Assert.Equal(key, unwrapped);
+            Assert.Null(header.UnwrapMasterKey(user, accountNew));
+        }
+        finally
+        {
+            CryptographicOperations.ZeroMemory(key);
+            if (unwrapped is not null) CryptographicOperations.ZeroMemory(unwrapped);
+        }
+    }
+
     // ---- セットアップ ----
 
     private sealed record Setup(
@@ -458,10 +495,11 @@ public class EcdhRewrapNoLossTests : IAsyncDisposable
             string sharedVol = $"rw-shared-{Guid.NewGuid():N}";
             byte[] masterKeyB = await CreateVolumeWithEcdhMemberAsync(sharedVol);
 
-            // (2) bob 自身の password wrap E2EE ボリューム
+            // (2) bob 自身のサーバー暗号化ボリューム（アカウントパスワードで再ラップ）
             string privateVol = $"rw-private-{Guid.NewGuid():N}";
-            byte[] masterKeyPrivate = E2eeCrypto.GenerateMasterKey();
-            await _vs.CreateE2eeAsync(privateVol, "bob", CreatePasswordWrappedKey("bob", "bob-old-pw", masterKeyPrivate));
+            await _vs.CreateAsync(privateVol, "bob", "bob-old-pw", encrypted: true);
+            var privateHeader = await _vs.GetVolumeHeaderAsync(privateVol);
+            byte[] masterKeyPrivate = privateHeader.UnwrapMasterKey("bob", "bob-old-pw")!;
 
             return new Setup(masterKeyB, priv, masterKeyPrivate, sharedVol, privateVol);
         }

@@ -116,7 +116,7 @@ public sealed partial class VolumeService
     }
 
     /// <summary>
-    /// ユーザーのパスワード変更時に全ボリュームの鍵を再ラップする（二相コミット）。
+    /// アカウントのパスワード変更時に、サーバー暗号化ボリュームの鍵だけを再ラップする（二相コミット）。
     /// 第 1 相: 全ボリュームのラップを新パスワードへ張り替え、旧ラップを Previous* に退避して保存。
     /// 第 2 相: 全ボリュームの準備完了後に旧ラップを除去して確定。
     /// 途中で失敗した場合は処理済みボリュームを旧エントリへ復元するため、
@@ -147,7 +147,8 @@ public sealed partial class VolumeService
                 foreach (var name in volumeNames)
                 {
                     var header = await LoadHeaderIfExistsAsync(name);
-                    if (header is null || !header.HasUserAccess(username)) continue;
+                    // E2EE wraps belong to client-held volume credentials, not the login password.
+                    if (header is null || header.IsE2ee || !header.HasUserAccess(username)) continue;
                     // ECDH wrap は identity 公開鍵でラップされており login パスワードと無関係。
                     // サーバーでは再ラップできないため対象外（BeginRewrapUser 参照）。
                     if (!string.Equals(header.UserKeys[username].WrapType, "password", StringComparison.Ordinal))
