@@ -80,9 +80,6 @@ public sealed partial class VolumeService
         ValidateStorageName(name);
         return UnderMountGateAsync(async () =>
         {
-            if (_mounted.ContainsKey(name))
-                throw new VolumeException($"ボリューム '{name}' は既にマウントされています。");
-
             var header = await LoadHeaderOrThrowAsync(name);
             if (!header.IsE2ee)
                 throw new VolumeException($"ボリューム '{name}' は E2EE ボリュームではありません。");
@@ -97,6 +94,11 @@ public sealed partial class VolumeService
                     $"E2EE ボリューム '{name}' は旧ストレージ形式です。新しいチャンク形式で再作成してください。");
             if (!header.HasUserAccess(username))
                 throw new VolumeException($"ユーザー '{username}' はこのボリュームにアクセス権がありません。");
+
+            // Creation or another client may have mounted the opaque storage already.
+            // Only report that after validating the route and current caller's access.
+            if (_mounted.ContainsKey(name))
+                return ToInfo(name, header, true);
 
             MountInternalChunked(name, header, masterKey: null);
 

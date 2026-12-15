@@ -42,6 +42,19 @@ public class E2eeDataNoLossTests : IAsyncDisposable
         _masterKey = RandomNumberGenerator.GetBytes(32);
     }
 
+    [Fact]
+    public async Task MountAlreadyOpenPersonalVolumeStillChecksAccess()
+    {
+        const string volume = "personal-repeat-mount";
+        await CreateOwnedVolumeAsync(volume);
+
+        var first = await _vs.MountE2eeAsync(volume, Owner);
+        var second = await _vs.MountE2eeAsync(volume, Owner);
+        Assert.Equal(volume, first.Name);
+        Assert.Equal(volume, second.Name);
+        await Assert.ThrowsAsync<VolumeException>(() => _vs.MountE2eeAsync(volume, Member));
+    }
+
     private E2eeFileService GetE2eeFileService()
     {
         using var scope = _sp.CreateAsyncScope();
