@@ -8,6 +8,25 @@ public static class CistaNasApiClientFiles
 {
     private static readonly JsonSerializerOptions JsonOpts = new() { PropertyNamingPolicy = JsonNamingPolicy.CamelCase };
 
+    private const string EntryConditionHeader = "X-Cista-Entry-Id";
+
+    private static void WithEntryCondition(HttpRequestMessage request, Guid? expected)
+    {
+        if (expected is Guid id) request.Headers.Add(EntryConditionHeader, id.ToString("D"));
+    }
+
+    private static Guid? ReadEntryId(JsonElement json)
+        => json.TryGetProperty("entryId", out var id) && id.ValueKind == JsonValueKind.String
+            && id.TryGetGuid(out var value) ? value : null;
+
+    public static async Task MoveOrdinaryFileAsync(this CistaNasApiClient client, string volumeName,
+        string source, string destination, bool replace, Guid sourceEntryId, Guid destinationEntryId, CancellationToken ct = default)
+    {
+        using var response = await client._http.PostAsJsonAsync($"/api/v1/file-operations/{Uri.EscapeDataString(volumeName)}/move",
+            new { source, destination, replace, sourceEntryId, destinationEntryId }, ct).ConfigureAwait(false);
+        response.EnsureSuccessStatusCode();
+    }
+
     /// <summary>ボリューム内のファイル一覧を取得する。</summary>
     public static async Task<List<FileMetadata>> ListFilesAsync(this CistaNasApiClient client, string volumeName, CancellationToken ct = default)
     {
@@ -21,6 +40,7 @@ public static class CistaNasApiClientFiles
         {
             result.Add(new FileMetadata
             {
+                EntryId = ReadEntryId(f),
                 Name = f.GetProperty("name").GetString()!,
                 Length = f.GetProperty("length").GetInt64(),
                 CreatedAt = f.GetProperty("createdAt").GetDateTimeOffset(),
@@ -31,16 +51,20 @@ public static class CistaNasApiClientFiles
     }
 
     /// <summary>ファイルをアップロードする。</summary>
-    public static async Task<FileMetadata> UploadFileAsync(this CistaNasApiClient client, string volumeName, string filePath, byte[] data)
+    public static async Task<FileMetadata> UploadFileAsync(this CistaNasApiClient client, string volumeName, string filePath, byte[] data, Guid? expectedEntryId = null)
     {
         var http = client._http;
         var content = new ByteArrayContent(data);
         content.Headers.ContentType = new System.Net.Http.Headers.MediaTypeHeaderValue("application/octet-stream");
-        var res = await http.PostAsync($"/api/v1/files/{Uri.EscapeDataString(volumeName)}/{Uri.EscapeDataString(filePath)}", content);
+        using var request = new HttpRequestMessage(HttpMethod.Post,
+            $"/api/v1/files/{Uri.EscapeDataString(volumeName)}/{Uri.EscapeDataString(filePath)}") { Content = content };
+        WithEntryCondition(request, expectedEntryId);
+        using var res = await http.SendAsync(request).ConfigureAwait(false);
         res.EnsureSuccessStatusCode();
         var json = await res.Content.ReadFromJsonAsync<JsonElement>();
         return new FileMetadata
         {
+            EntryId = ReadEntryId(json),
             Name = json.GetProperty("name").GetString()!,
             Length = json.GetProperty("length").GetInt64(),
             CreatedAt = json.GetProperty("createdAt").GetDateTimeOffset(),
@@ -50,12 +74,13 @@ public static class CistaNasApiClientFiles
 
     /// <summary>Replace the same generation returned by a prior range read.</summary>
     public static async Task ReplaceFileIfUnchangedAsync(this CistaNasApiClient client, string volumeName, string filePath,
-        byte[] data, FileRangeVersion version, CancellationToken ct = default)
+        byte[] data, FileRangeVersion version, CancellationToken ct = default, Guid? expectedEntryId = null)
     {
         var tag = version.EntityTag ?? throw new InvalidOperationException("A prior range read must supply a file version.");
         using var request = new HttpRequestMessage(HttpMethod.Put,
             $"/api/v1/files/{Uri.EscapeDataString(volumeName)}/{Uri.EscapeDataString(filePath)}");
         request.Headers.IfMatch.Add(tag);
+        WithEntryCondition(request, expectedEntryId);
         request.Content = new ByteArrayContent(data);
         request.Content.Headers.ContentType = new System.Net.Http.Headers.MediaTypeHeaderValue("application/octet-stream");
         using var response = await client._http.SendAsync(request, ct).ConfigureAwait(false);
@@ -63,16 +88,20 @@ public static class CistaNasApiClientFiles
     }
 
     /// <summary>ファイルをアップロードする（Stream 版）。</summary>
-    public static async Task<FileMetadata> UploadFileAsync(this CistaNasApiClient client, string volumeName, string filePath, Stream dataStream)
+    public static async Task<FileMetadata> UploadFileAsync(this CistaNasApiClient client, string volumeName, string filePath, Stream dataStream, Guid? expectedEntryId = null)
     {
         var http = client._http;
         var content = new StreamContent(dataStream);
         content.Headers.ContentType = new System.Net.Http.Headers.MediaTypeHeaderValue("application/octet-stream");
-        var res = await http.PostAsync($"/api/v1/files/{Uri.EscapeDataString(volumeName)}/{Uri.EscapeDataString(filePath)}", content);
+        using var request = new HttpRequestMessage(HttpMethod.Post,
+            $"/api/v1/files/{Uri.EscapeDataString(volumeName)}/{Uri.EscapeDataString(filePath)}") { Content = content };
+        WithEntryCondition(request, expectedEntryId);
+        using var res = await http.SendAsync(request).ConfigureAwait(false);
         res.EnsureSuccessStatusCode();
         var json = await res.Content.ReadFromJsonAsync<JsonElement>();
         return new FileMetadata
         {
+            EntryId = ReadEntryId(json),
             Name = json.GetProperty("name").GetString()!,
             Length = json.GetProperty("length").GetInt64(),
             CreatedAt = json.GetProperty("createdAt").GetDateTimeOffset(),
@@ -148,31 +177,37 @@ public static class CistaNasApiClientFiles
     }
 
     /// <summary>Save every dirty range in one server commit. Never fall back to separate PATCH calls.</summary>
-    public static async Task PatchFileBatchAsync(this CistaNasApiClient client, string volumeName, string filePath,
-        IReadOnlyList<(long Offset, byte[] Data)> writes, CancellationToken ct = default)
+    public static async Task<Guid?> PatchFileBatchAsync(this CistaNasApiClient client, string volumeName, string filePath,
+        IReadOnlyList<(long Offset, byte[] Data)> writes, CancellationToken ct = default, Guid? expectedEntryId = null)
     {
         var segments = FilePatchBatchContent.Normalize(writes);
         using var content = new FilePatchBatchContent(segments);
         // The old endpoint requires an offset. Omitting it means old servers
         // reject the whole request instead of treating this as a normal write.
-        using var response = await client._http.PatchAsync(
-            $"/api/v1/files/{Uri.EscapeDataString(volumeName)}/{Uri.EscapeDataString(filePath)}", content, ct)
-            .ConfigureAwait(false);
+        using var request = new HttpRequestMessage(HttpMethod.Patch,
+            $"/api/v1/files/{Uri.EscapeDataString(volumeName)}/{Uri.EscapeDataString(filePath)}") { Content = content };
+        WithEntryCondition(request, expectedEntryId);
+        using var response = await client._http.SendAsync(request, ct).ConfigureAwait(false);
         response.EnsureSuccessStatusCode();
+        return response.Headers.TryGetValues(EntryConditionHeader, out var values)
+            && Guid.TryParseExact(values.Single(), "D", out var id) ? id : null;
     }
 
     /// <summary>ファイルの一部を書き込む（差分保存）。PATCH /files/{volume}/{path}?offset=N。</summary>
-    public static async Task<FileMetadata> PatchFileRangeAsync(this CistaNasApiClient client, string volumeName, string filePath, long offset, byte[] data)
+    public static async Task<FileMetadata> PatchFileRangeAsync(this CistaNasApiClient client, string volumeName, string filePath, long offset, byte[] data, Guid? expectedEntryId = null)
     {
         var http = client._http;
         var content = new ByteArrayContent(data);
         content.Headers.ContentType = new System.Net.Http.Headers.MediaTypeHeaderValue("application/octet-stream");
-        var res = await http.PatchAsync(
-            $"/api/v1/files/{Uri.EscapeDataString(volumeName)}/{Uri.EscapeDataString(filePath)}?offset={offset}", content);
+        using var request = new HttpRequestMessage(HttpMethod.Patch,
+            $"/api/v1/files/{Uri.EscapeDataString(volumeName)}/{Uri.EscapeDataString(filePath)}?offset={offset}") { Content = content };
+        WithEntryCondition(request, expectedEntryId);
+        using var res = await http.SendAsync(request).ConfigureAwait(false);
         res.EnsureSuccessStatusCode();
         var json = await res.Content.ReadFromJsonAsync<JsonElement>();
         return new FileMetadata
         {
+            EntryId = ReadEntryId(json),
             Name = json.GetProperty("name").GetString()!,
             Length = json.GetProperty("length").GetInt64(),
             CreatedAt = json.GetProperty("createdAt").GetDateTimeOffset(),
@@ -184,6 +219,7 @@ public static class CistaNasApiClientFiles
 /// <summary>ファイルメタデータ。</summary>
 public class FileMetadata
 {
+    public Guid? EntryId { get; set; }
     public required string Name { get; set; }
     public long Length { get; set; }
     public DateTimeOffset CreatedAt { get; set; }
