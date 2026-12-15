@@ -140,42 +140,16 @@ public sealed class E2eeFileHandle : IAsyncDisposable, IDisposable
                 long absolute = offset + copied;
                 int chunkIndex = checked((int)(absolute / _fs.ChunkSizeValue));
                 int chunkOffset = (int)(absolute % _fs.ChunkSizeValue);
-                byte[]? temporary = null;
-                byte[] chunk;
-                if (_dirtyChunks.TryGetValue(chunkIndex, out var dirty)) chunk = dirty;
-                else if (_entry is not null && chunkIndex < _retainedChunkCount)
-                {
-                    chunk = temporary = await _fs.LoadPlainChunkAsync(this, chunkIndex, _fileKey!, _fileSalt!, ct);
-                }
-                else
-                {
-                    // Sparse gaps (for example, a write after SetLength) are defined as zeroes.
-                    int gapAvailable = Math.Min(buffer.Length - copied,
-                        checked((int)Math.Min(_fs.ChunkSizeValue - chunkOffset, _length - absolute)));
-                    buffer.Span.Slice(copied, gapAvailable).Clear();
-                    copied += gapAvailable;
-                    continue;
-                }
-
                 int segmentLength = Math.Min(buffer.Length - copied,
                     checked((int)Math.Min(_fs.ChunkSizeValue - chunkOffset, _length - absolute)));
-                try
-                {
-                    int available = chunkOffset < chunk.Length
-                        ? Math.Min(segmentLength, chunk.Length - chunkOffset)
-                        : 0;
-                    if (available > 0)
-                    {
-                        chunk.AsMemory(chunkOffset, available).CopyTo(buffer[copied..]);
-                    }
-                    if (available < segmentLength)
-                        buffer.Span.Slice(copied + available, segmentLength - available).Clear();
-                    copied += segmentLength;
-                }
-                finally
-                {
-                    if (temporary is not null) CryptographicOperations.ZeroMemory(temporary);
-                }
+                Memory<byte> destination = buffer.Slice(copied, segmentLength);
+                if (_dirtyChunks.TryGetValue(chunkIndex, out var dirty))
+                    E2eeFileSystem.CopyChunkSlice(dirty, chunkOffset, destination.Span);
+                else if (_entry is not null && chunkIndex < _retainedChunkCount)
+                    await _fs.ReadPlainChunkSliceAsync(this, chunkIndex, chunkOffset, destination, _fileKey!, _fileSalt!, ct);
+                else
+                    destination.Span.Clear(); // Sparse gaps are defined as zeroes.
+                copied += segmentLength;
             }
             return copied;
         }

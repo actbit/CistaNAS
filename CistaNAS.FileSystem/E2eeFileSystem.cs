@@ -360,33 +360,69 @@ public sealed class E2eeFileSystem : IDisposable, IAsyncDisposable
     internal async Task<byte[]> LoadPlainChunkAsync(E2eeFileHandle handle, int index,
         byte[] fileKey, byte[] fileSalt, CancellationToken ct)
     {
-        string fileId = handle.FileId ?? throw new IOException("ファイルIDが未確定です。");
+        string fileId = handle.FileId ?? throw new IOException("The file ID is not available.");
         var (hash, _) = await GetChunkHashAsync(fileId, index, ct, handle.ContentGeneration);
-        var cached = _chunkCache.TryGet(fileId, index);
-        if (cached is not null && hash is not null && string.Equals(cached.Value.Hash, hash, StringComparison.OrdinalIgnoreCase))
-            return cached.Value.Data;
-        if (cached is not null) CryptographicOperations.ZeroMemory(cached.Value.Data);
+        byte[]? cached = hash is null ? null : _chunkCache.TryGetVerifiedCopy(fileId, index, hash);
+        if (cached is not null) return cached;
 
+        // A writer needs a private, mutable copy.
+        byte[] plain = await DownloadVerifiedPlainChunkAsync(handle, fileId, index, fileKey, fileSalt, hash, ct);
+        try
+        {
+            _chunkCache.Put(fileId, index, plain, hash!);
+            return plain;
+        }
+        catch
+        {
+            CryptographicOperations.ZeroMemory(plain);
+            throw;
+        }
+    }
+
+    internal async Task ReadPlainChunkSliceAsync(E2eeFileHandle handle, int index, int chunkOffset,
+        Memory<byte> destination, byte[] fileKey, byte[] fileSalt, CancellationToken ct)
+    {
+        string fileId = handle.FileId ?? throw new IOException("The file ID is not available.");
+        var (hash, _) = await GetChunkHashAsync(fileId, index, ct, handle.ContentGeneration);
+        ct.ThrowIfCancellationRequested();
+        if (hash is not null && _chunkCache.TryCopyVerifiedSlice(fileId, index, hash, chunkOffset, destination.Span))
+            return;
+
+        byte[] plain = await DownloadVerifiedPlainChunkAsync(handle, fileId, index, fileKey, fileSalt, hash, ct);
+        bool transferred = false;
+        try
+        {
+            ct.ThrowIfCancellationRequested();
+            CopyChunkSlice(plain, chunkOffset, destination.Span);
+            // The cache exclusively owns this array after the copy; reading needs no cloned chunk.
+            transferred = _chunkCache.TryTakeOwnership(fileId, index, plain, hash!);
+        }
+        finally
+        {
+            if (!transferred) CryptographicOperations.ZeroMemory(plain);
+        }
+    }
+
+    private async Task<byte[]> DownloadVerifiedPlainChunkAsync(E2eeFileHandle handle, string fileId,
+        int index, byte[] fileKey, byte[] fileSalt, string? hash, CancellationToken ct)
+    {
         var (encrypted, revision, epoch) = await _api.DownloadChunkAsync(_volumeName, fileId, index, ct,
             contentGeneration: handle.ContentGeneration);
         try
         {
             if (hash is null || !string.Equals(Convert.ToHexString(SHA256.HashData(encrypted)), hash, StringComparison.OrdinalIgnoreCase))
-                throw new E2eeIntegrityException("暗号文チャンクのハッシュ検証に失敗しました。");
+                throw new E2eeIntegrityException("Encrypted chunk hash verification failed.");
             int decryptEpoch = epoch > 0 ? epoch : handle.KeyEpoch;
-            byte[] plain = _keys.DecryptChunk(encrypted, fileKey, fileId, index, revision, decryptEpoch, fileSalt);
-            try
-            {
-                _chunkCache.Put(fileId, index, plain, hash);
-                return plain;
-            }
-            catch
-            {
-                CryptographicOperations.ZeroMemory(plain);
-                throw;
-            }
+            return _keys.DecryptChunk(encrypted, fileKey, fileId, index, revision, decryptEpoch, fileSalt);
         }
         finally { CryptographicOperations.ZeroMemory(encrypted); }
+    }
+
+    internal static void CopyChunkSlice(ReadOnlySpan<byte> chunk, int offset, Span<byte> destination)
+    {
+        int length = Math.Min(destination.Length, Math.Max(0, chunk.Length - offset));
+        if (length > 0) chunk.Slice(offset, length).CopyTo(destination);
+        destination[length..].Clear();
     }
 
     internal void InvalidateCatalog()
@@ -530,38 +566,80 @@ public sealed class E2eeFileSystem : IDisposable, IAsyncDisposable
         private readonly Dictionary<(string FileId, int Index), CacheEntry> _entries = new();
         private readonly LinkedList<(string FileId, int Index)> _lru = new();
         private readonly object _sync = new();
-        private int _bytes;
+        private long _bytes;
 
         public PlainChunkCache(int maxBytes) => _maxBytes = maxBytes;
 
-        public (byte[] Data, string Hash)? TryGet(string fileId, int index)
+        private bool _disposed;
+
+        public byte[]? TryGetVerifiedCopy(string fileId, int index, string hash)
         {
             lock (_sync)
             {
-                if (!_entries.TryGetValue((fileId, index), out var entry)) return null;
-                _lru.Remove(entry.Node);
-                _lru.AddFirst(entry.Node);
-                return ((byte[])entry.Data.Clone(), entry.Hash);
+                var entry = GetVerifiedEntry(fileId, index, hash);
+                return entry is null ? null : (byte[])entry.Data.Clone();
             }
+        }
+
+        public bool TryCopyVerifiedSlice(string fileId, int index, string hash, int offset, Span<byte> destination)
+        {
+            lock (_sync)
+            {
+                var entry = GetVerifiedEntry(fileId, index, hash);
+                if (entry is null) return false;
+                // Keep the lock through the bounded copy so eviction cannot wipe the source.
+                CopyChunkSlice(entry.Data, offset, destination);
+                return true;
+            }
+        }
+
+        private CacheEntry? GetVerifiedEntry(string fileId, int index, string hash)
+        {
+            if (!_entries.TryGetValue((fileId, index), out var entry)
+                || !string.Equals(entry.Hash, hash, StringComparison.OrdinalIgnoreCase)) return null;
+            _lru.Remove(entry.Node);
+            _lru.AddFirst(entry.Node);
+            return entry;
         }
 
         public void Put(string fileId, int index, byte[] data, string hash)
         {
+            if (data.Length > _maxBytes) return;
+            byte[] copy = (byte[])data.Clone();
+            bool transferred = false;
+            try { transferred = TryTakeOwnership(fileId, index, copy, hash); }
+            finally
+            {
+                if (!transferred) CryptographicOperations.ZeroMemory(copy);
+            }
+        }
+
+        // True means the caller must no longer read or wipe the array.
+        public bool TryTakeOwnership(string fileId, int index, byte[] data, string hash)
+        {
             lock (_sync)
             {
+                if (_disposed || data.Length > _maxBytes) return false;
                 var key = (fileId, index);
+                if (_entries.TryGetValue(key, out var current)
+                    && string.Equals(current.Hash, hash, StringComparison.OrdinalIgnoreCase))
+                {
+                    _lru.Remove(current.Node);
+                    _lru.AddFirst(current.Node);
+                    return false;
+                }
                 if (_entries.Remove(key, out var old))
                 {
                     _bytes -= old.Data.Length;
                     _lru.Remove(old.Node);
                     CryptographicOperations.ZeroMemory(old.Data);
                 }
-                if (data.Length > _maxBytes) return;
                 var node = new LinkedListNode<(string FileId, int Index)>(key);
                 _lru.AddFirst(node);
-                _entries[key] = new CacheEntry((byte[])data.Clone(), hash, node);
+                _entries[key] = new CacheEntry(data, hash, node);
                 _bytes += data.Length;
                 Evict();
+                return true;
             }
         }
 
@@ -598,6 +676,7 @@ public sealed class E2eeFileSystem : IDisposable, IAsyncDisposable
         {
             lock (_sync)
             {
+                _disposed = true;
                 foreach (var entry in _entries.Values) CryptographicOperations.ZeroMemory(entry.Data);
                 _entries.Clear();
                 _lru.Clear();
