@@ -97,6 +97,60 @@ public sealed class RemoteFilePreviewTests
         }
     }
 
+    [Fact]
+    public async Task E2eeHandleCloseDoesNotPostBackToBlockedViewerContext()
+    {
+        const int chunkSize = 4096;
+        const string name = "clip.mp4";
+        using var keys = new E2eeKeyRing(RandomNumberGenerator.GetBytes(E2eeCrypto.MasterKeySize));
+        byte[] salt = E2eeCrypto.GenerateFileSalt();
+        byte[] fileKey = keys.DeriveFileKey(salt);
+        byte[] encrypted;
+        try { encrypted = keys.EncryptChunk([1, 2, 3], fileKey, "file", 0, 0, 0, salt, true); }
+        finally { CryptographicOperations.ZeroMemory(fileKey); }
+        var entry = new E2eeFileEntry
+        {
+            FileId = "file", EncryptedName = keys.EncryptName(name), EncryptedLength = encrypted.Length,
+            ChunkCount = 1, CreatedAt = DateTimeOffset.UnixEpoch, ModifiedAt = DateTimeOffset.UnixEpoch,
+        };
+
+        using var handler = new DelayedHashHandler(entry, encrypted, 1);
+        using var http = new HttpClient(handler) { BaseAddress = new Uri("https://unit.test") };
+        using var fs = new E2eeFileSystem(new CistaNasApiClient(http), "docs", chunkSize, keys);
+        await using var handle = await fs.OpenFileAsync(name);
+        TimeSpan bound = TimeSpan.FromSeconds(5);
+        Task<int> read = Task.Run(async () => await handle.ReadAsync(new byte[3], 0));
+        var context = new RecordingContext();
+        Task? close = null;
+        try
+        {
+            await handler.Waiting.Task.WaitAsync(bound);
+            var original = SynchronizationContext.Current;
+            SynchronizationContext.SetSynchronizationContext(context);
+            try { close = handle.DisposeAsync().AsTask(); }
+            finally { SynchronizationContext.SetSynchronizationContext(original); }
+            Assert.False(close.IsCompleted);
+        }
+        finally { handler.Release.TrySetResult(); }
+
+        Assert.Equal(3, await read.WaitAsync(bound));
+        await close!.WaitAsync(bound);
+        Assert.Equal(0, context.PostCount);
+    }
+
+    private sealed class RecordingContext : SynchronizationContext
+    {
+        private int _postCount;
+        public int PostCount => Volatile.Read(ref _postCount);
+
+        public override void Post(SendOrPostCallback callback, object? state)
+        {
+            Interlocked.Increment(ref _postCount);
+            // Let the callback run so the regression fails promptly instead of hanging the test.
+            ThreadPool.QueueUserWorkItem(_ => callback(state));
+        }
+    }
+
     private sealed class DelayedHashHandler(E2eeFileEntry entry, byte[] chunk, int delayedRequest) : HttpMessageHandler
     {
         private int _hashRequests;

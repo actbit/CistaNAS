@@ -544,13 +544,14 @@ public sealed class E2eeFileHandle : IAsyncDisposable, IDisposable
     internal async ValueTask CloseAsync(bool flush)
     {
         Exception? failure = null;
-        await _gate.WaitAsync();
+        // Synchronous Dispose can be called by the viewer UI while a decoder read holds this gate.
+        await _gate.WaitAsync().ConfigureAwait(false);
         try
         {
             if (_closed) return;
             if (flush && _writable)
             {
-                try { await FlushUnderGateAsync(default); }
+                try { await FlushUnderGateAsync(default).ConfigureAwait(false); }
                 catch (Exception ex) { failure = ex; }
             }
             _closed = true;
@@ -568,7 +569,7 @@ public sealed class E2eeFileHandle : IAsyncDisposable, IDisposable
         }
         if (token is not null && fileId is not null)
         {
-            try { await _fs.Api.ReleaseWriteLeaseAsync(_fs.VolumeNameValue, fileId, token); }
+            try { await _fs.Api.ReleaseWriteLeaseAsync(_fs.VolumeNameValue, fileId, token).ConfigureAwait(false); }
             catch { }
         }
         if (_fileKey is not null) CryptographicOperations.ZeroMemory(_fileKey);
