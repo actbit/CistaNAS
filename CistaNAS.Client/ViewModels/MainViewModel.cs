@@ -491,7 +491,23 @@ public partial class MainViewModel : ObservableObject
         if (volume.IsE2ee)
             fs = await MountService.OpenE2eeFileSystemAsync(volume.Name, api, Username, VolumePassword, E2eePassword);
         else if (!volume.IsMounted)
-            await CistaNasApiClientVolumes.MountVolumeAsync(api, volume.Name, VolumePassword);
+        {
+            try
+            {
+                await CistaNasApiClientVolumes.MountVolumeAsync(api, volume.Name, VolumePassword);
+            }
+            catch (HttpRequestException ex) when (!volume.Encrypted && ex.StatusCode == System.Net.HttpStatusCode.BadRequest)
+            {
+                // IsMounted on VolumeItem is local drive state. Another client can already
+                // have mounted an ordinary unencrypted volume on the server. Confirm via
+                // the authorized list; never suppress key/password or authorization failures.
+                var current = (await api.ListVolumesDetailAsync()).FirstOrDefault(v =>
+                    string.Equals(v.Name, volume.Name, StringComparison.Ordinal));
+                if (current is not { IsMounted: true, Encrypted: false, RequiresV5GroupTransport: false, RequiresV7GroupTransport: false }
+                    || current.EncryptionMode is "e2ee" or "group-e2ee" or "group-e2ee-v7")
+                    throw;
+            }
+        }
 
         var source = new RemoteFilePreviewService(api, volume.Name, fs);
         var open = ViewerOpened;
