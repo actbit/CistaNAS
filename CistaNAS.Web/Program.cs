@@ -349,6 +349,23 @@ using (var initScope = app.Services.CreateAsyncScope())
     var dbLogger = initScope.ServiceProvider.GetRequiredService<ILoggerFactory>().CreateLogger("DatabaseInitializer");
     await DatabaseInitializer.InitializeAsync(db, dbLogger);
 
+    if (builder.Configuration["e2ee-catalog-verify-db-restore"] is { } restoredVolume)
+    {
+        var rehearsal = app.Services.GetRequiredService<E2eeCatalogDbRehearsal>();
+        if (!rehearsal.Targets(restoredVolume)
+            || !Guid.TryParseExact(cista.Database.E2eeRehearsalVolumeId, "N", out var expectedVolumeId))
+            throw new InvalidOperationException("DB restore verification requires the explicitly configured isolated rehearsal volume.");
+        string sourceIdentity = builder.Configuration["e2ee-catalog-restore-source-identity"]
+            ?? throw new InvalidOperationException("The backup source storage identity is required.");
+        var restoreStorage = initScope.ServiceProvider.GetRequiredService<IStorageProvider>();
+        var restoreChunks = initScope.ServiceProvider.GetRequiredService<IChunkStore>();
+        var result = await E2eeCatalogDbRestoreVerifier.VerifyAsync(db, restoreStorage, restoreChunks,
+            restoredVolume, expectedVolumeId, sourceIdentity);
+        app.Logger.LogInformation("E2EE database restore verified at catalog revision {Revision}: {Files} files, {Chunks} ciphertext chunks.",
+            result.CatalogRevision, result.Files, result.Chunks);
+        return;
+    }
+
     // Explicit maintenance command: never selects the shadow database for serving files.
     if (builder.Configuration["e2ee-catalog-shadow-import"] is { } shadowVolume)
     {

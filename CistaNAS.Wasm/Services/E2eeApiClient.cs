@@ -11,6 +11,7 @@ namespace CistaNAS.Wasm.Services;
 public sealed class E2eeApiClient
 {
     private readonly HttpClient _http;
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<string, byte> _saveReceiptVolumes = new(StringComparer.Ordinal);
 
     public E2eeApiClient(HttpClient http) => _http = http;
 
@@ -28,6 +29,10 @@ public sealed class E2eeApiClient
             FileRoute(volumeName, "files", legacyOperation: "create-file"),
             new E2eeCreateFileRequest(encryptedName, encryptedLength, chunkCount, keyEpoch, wrappedFileKey, fileId, true), ct);
         response.EnsureSuccessStatusCode();
+        if (response.Headers.TryGetValues(E2eeTransferProtocol.SaveReceiptVersionHeader, out var version)
+            && version.FirstOrDefault() == "1")
+            _saveReceiptVolumes.TryAdd(volumeName, 0);
+        else _saveReceiptVolumes.TryRemove(volumeName, out _);
         var entry = (await response.Content.ReadFromJsonAsync<E2eeFileEntry>(ct))!;
         if (!entry.UploadPending)
         {
@@ -132,23 +137,37 @@ public sealed class E2eeApiClient
     }
 
     /// <summary>ファイルファイナライズ。</summary>
-    public async Task FinalizeFileAsync(string volumeName, string fileId, long actualEncryptedLength, string writeLeaseToken, int? chunkCount = null, CancellationToken ct = default, long? expectedRevision = null)
+    public async Task FinalizeFileAsync(string volumeName, string fileId, long actualEncryptedLength, string writeLeaseToken, int? chunkCount = null, CancellationToken ct = default, long? expectedRevision = null, Guid? operationId = null)
     {
         if (expectedRevision is null && GroupTransportRegistry.IsGroupVolume(volumeName))
             throw new ArgumentException("操作対象を確認した時点の expectedRevision が必要です。", nameof(expectedRevision));
         using var request = new HttpRequestMessage(HttpMethod.Patch,
             FileRoute(volumeName, $"files/{Uri.EscapeDataString(fileId)}/finalize",
                 legacyOperation: $"finalize-file/{Uri.EscapeDataString(fileId)}"))
-        { Content = JsonContent.Create(new E2eeFinalizeFileRequest(actualEncryptedLength, chunkCount, expectedRevision)) };
+        { Content = JsonContent.Create(new E2eeFinalizeFileRequest(actualEncryptedLength, chunkCount, expectedRevision,
+            operationId, operationId.HasValue ? 0 : null)) };
         request.Headers.Add("X-CistaNAS-Write-Lease", writeLeaseToken);
         using var response = await _http.SendAsync(request, ct);
         response.EnsureSuccessStatusCode();
+        if (operationId is Guid sent &&
+            (!response.Headers.TryGetValues(E2eeTransferProtocol.CommittedSaveIdHeader, out var receipt)
+             || !string.Equals(receipt.FirstOrDefault(), sent.ToString("N"), StringComparison.Ordinal)))
+            throw new IOException("The server did not confirm the expected E2EE save ID.");
     }
 
     // Only for newly staged files: visibility in the listing proves the server committed it.
     public async Task FinalizeNewFileAsync(string volumeName, string fileId, long length, string lease, int chunkCount, CancellationToken ct = default, long? expectedRevision = null)
     {
-        try { await FinalizeFileAsync(volumeName, fileId, length, lease, chunkCount, ct, expectedRevision); }
+        Guid? operationId = _saveReceiptVolumes.ContainsKey(volumeName) ? Guid.NewGuid() : null;
+        Task SendAsync() => FinalizeFileAsync(volumeName, fileId, length, lease, chunkCount, ct, expectedRevision, operationId);
+        try
+        {
+            try { await SendAsync(); }
+            catch (Exception ex) when (operationId.HasValue && !ct.IsCancellationRequested &&
+                (ex is OperationCanceledException ||
+                 ex is HttpRequestException http && (http.StatusCode is null || (int)http.StatusCode.Value >= 500)))
+            { await SendAsync(); }
+        }
         catch (Exception ex) when (ex is HttpRequestException || ex is OperationCanceledException && !ct.IsCancellationRequested)
         {
             bool committed = false;

@@ -265,6 +265,8 @@ public static class E2eeEndpoints
             var entry = await e2eeFs.CreateFileAsync(volumeName, req, username,
                 ctx.RequestAborted, fileId);
             entry.WriteLeaseToken = lease.Token;
+            if (e2eeFs.UsesSaveReceipts(volumeName))
+                ctx.Response.Headers[E2eeTransferProtocol.SaveReceiptVersionHeader] = "1";
             return Results.Created($"/api/v1/e2ee/{volumeName}/upload-chunk/{entry.FileId}/0", entry);
         }
         catch (FileServiceException ex)

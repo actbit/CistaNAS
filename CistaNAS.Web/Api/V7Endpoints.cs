@@ -167,18 +167,33 @@ public static class V7Endpoints
         v7.MapPost("/groups/{groupName}/files", async (
             string groupName, E2eeCreateFileRequest request,
             V7TransportService service, HttpContext ctx) =>
-            await Run(ctx, () => service.CreateFileAsync(
-                groupName, CurrentUsername(ctx), request, ctx.RequestAborted)));
+            await Run(ctx, async () =>
+            {
+                var result = await service.CreateFileAsync(groupName, CurrentUsername(ctx), request, ctx.RequestAborted);
+                if (service.UsesSaveReceipts(groupName))
+                    ctx.Response.Headers[CistaNAS.Shared.Crypto.E2eeTransferProtocol.SaveReceiptVersionHeader] = "1";
+                return result;
+            }));
 
         v7.MapGet("/groups/{groupName}/files", async (
             string groupName, V7TransportService service, HttpContext ctx) =>
-            await Run(ctx, () => service.ListFilesAsync(
-                groupName, CurrentUsername(ctx), ctx.RequestAborted)));
+            await Run(ctx, async () =>
+            {
+                var result = await service.ListFilesAsync(groupName, CurrentUsername(ctx), ctx.RequestAborted);
+                if (service.UsesSaveReceipts(groupName))
+                    ctx.Response.Headers[CistaNAS.Shared.Crypto.E2eeTransferProtocol.SaveReceiptVersionHeader] = "1";
+                return result;
+            }));
 
         v7.MapGet("/groups/{groupName}/entries", async (
             string groupName, V7TransportService service, HttpContext ctx) =>
-            await Run(ctx, () => service.ListEntriesAsync(
-                groupName, CurrentUsername(ctx), ctx.RequestAborted)));
+            await Run(ctx, async () =>
+            {
+                var result = await service.ListEntriesAsync(groupName, CurrentUsername(ctx), ctx.RequestAborted);
+                if (service.UsesSaveReceipts(groupName))
+                    ctx.Response.Headers[CistaNAS.Shared.Crypto.E2eeTransferProtocol.SaveReceiptVersionHeader] = "1";
+                return result;
+            }));
 
         v7.MapPost("/groups/{groupName}/directories", async (
             string groupName, E2eeCreateDirectoryRequest request,
@@ -255,6 +270,8 @@ public static class V7Endpoints
                 long generation = await service.FinalizeFileAsync(
                     groupName, CurrentUsername(ctx), fileId, request,
                     ctx.Request.Headers[E2eeWriteLeaseService.HeaderName], ctx.RequestAborted);
+                if (request.OperationId is Guid saved && service.UsesSaveReceipts(groupName))
+                    ctx.Response.Headers[CistaNAS.Shared.Crypto.E2eeTransferProtocol.CommittedSaveIdHeader] = saved.ToString("N");
                 ctx.Response.Headers[CistaNAS.Shared.Crypto.E2eeTransferProtocol.ContentGenerationHeader] =
                     generation.ToString(System.Globalization.CultureInfo.InvariantCulture);
             }));

@@ -92,7 +92,8 @@ public sealed record E2eeCreateVolumeRequest(string VolumeName, string? Username
 public sealed record E2eeCreateFileRequest(
     string EncryptedName, long EncryptedLength, int ChunkCount,
     int KeyEpoch = 0, WrappedAeadKeyParams? WrappedFileKey = null, string? FileId = null, bool StagedUpload = false);
-public sealed record E2eeFinalizeFileRequest(long ActualEncryptedLength, int? ChunkCount = null, long? ExpectedRevision = null);
+public sealed record E2eeFinalizeFileRequest(long ActualEncryptedLength, int? ChunkCount = null, long? ExpectedRevision = null,
+    Guid? OperationId = null, long? ExpectedContentGeneration = null);
 public sealed record E2eeDirectoryName(string EncryptedName, string? ParentDirectoryId);
 public sealed record E2eeListEntriesResponse(IReadOnlyList<E2eeFileEntry> Files, IReadOnlyList<E2eeDirectoryName> Directories, long Revision);
 public sealed record E2eeListFilesResponse(IReadOnlyList<E2eeFileEntry> Files, long? Revision = null);

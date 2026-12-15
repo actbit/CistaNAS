@@ -134,10 +134,13 @@ internal static class E2eeCatalogShadowImport
     }
 
     internal static string GetCatalogId(IStorageProvider storage, Guid volumeId)
+        => GetCatalogId(storage.RecoveryIdentity, volumeId);
+
+    internal static string GetCatalogId(string sourceStorageIdentity, Guid volumeId)
     {
         if (volumeId == Guid.Empty) throw new ArgumentException("An immutable volume ID is required.", nameof(volumeId));
         return Convert.ToHexString(SHA256.HashData(
-            JsonSerializer.SerializeToUtf8Bytes(new[] { storage.RecoveryIdentity, volumeId.ToString("N") })));
+            JsonSerializer.SerializeToUtf8Bytes(new[] { sourceStorageIdentity, volumeId.ToString("N") })));
     }
 
     private static bool IsId(string? id) => Guid.TryParseExact(id, "N", out var parsed) && parsed != Guid.Empty;
@@ -163,7 +166,7 @@ internal static class E2eeCatalogShadowImport
     private static (int, string, string, int, int, int) ChunkValue(E2eeCatalogImportedChunk c)
         => (c.Index, c.ObjectId, c.CiphertextSha256, c.EncryptedLength, c.Revision, c.KeyEpoch);
 
-    private static async Task<byte[]> ReadAsync(IStorageProvider storage, string path, int limit, CancellationToken ct)
+    internal static async Task<byte[]> ReadAsync(IStorageProvider storage, string path, int limit, CancellationToken ct)
     {
         using var destination = new BoundedMemoryStream(limit);
         if (!await storage.CopyToAsync(path, destination, ct))

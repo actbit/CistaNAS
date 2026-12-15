@@ -154,6 +154,7 @@ public static class CistaNasApiClientV7
         using var response = await client._http.PostAsJsonAsync(
             $"/api/v7/groups/{Uri.EscapeDataString(groupName)}/files", request, JsonOpts, ct);
         response.EnsureSuccessStatusCode();
+        client.ObserveSaveReceipts(CistaNasApiClientGroupRoutes.GetVolumeName(groupName), response);
         JsonElement json = await response.Content.ReadFromJsonAsync<JsonElement>(JsonOpts, ct);
         return (
             json.GetProperty("fileId").GetString()

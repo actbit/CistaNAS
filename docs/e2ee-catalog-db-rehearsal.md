@@ -24,3 +24,24 @@ E2EE, the shared native file handle negotiates the capability from the catalog r
 an unknown finalize response, it retains the original request in memory, retries it on the next
 flush or before further writes, and checks that the response echoes the save ID. Ordinary JSON
 volumes are unaffected. V7 and other client paths still need separate end-to-end coverage.
+
+
+## Verify an isolated restored pair
+
+Restore the database and the ciphertext objects into separate disposable destinations. The
+restored volume header must preserve the original immutable volume ID. Configure the same
+rehearsal volume, and give the verifier the original provider recovery identity from the backup
+manifest (not the identity of the replacement bucket). Run the executable with:
+
+    --e2ee-catalog-verify-db-restore=<volume-name> --e2ee-catalog-restore-source-identity=<source-identity>
+
+The process exits without starting HTTP. It resolves the committed chunk references from the
+restored database instead of the old JSON. Missing objects, unexpected ciphertext lengths,
+wrong SHA-256, or a different immutable volume ID cause failure. The verifier does not activate
+the database on a production volume or change object contents. It rejects a catalog with
+unfinished staging; take a quiesced snapshot for this rehearsal.
+
+This was exercised with a PostgreSQL dump restored into a separate database and referenced
+ciphertext copied into a separate RustFS bucket with no legacy JSON. Verification failed with a
+deliberately missing chunk and passed after supplying the last referenced ciphertext object.
+V7 native Dokan retry was also exercised through the real server before making that snapshot.

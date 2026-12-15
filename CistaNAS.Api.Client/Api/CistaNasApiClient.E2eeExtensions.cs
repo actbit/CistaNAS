@@ -518,6 +518,7 @@ public sealed record GroupKeyWrapPayload(
 internal static class CistaNasApiClientGroupRoutes
 {
     private const string GroupPrefix = "group__";
+    internal static string GetVolumeName(string groupName) => GroupPrefix + groupName;
 
     public static bool IsGroupVolume(string volumeName)
         => volumeName.StartsWith(GroupPrefix, StringComparison.Ordinal)

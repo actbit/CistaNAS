@@ -203,6 +203,7 @@ public sealed class CistaNasApiClient
         };
         var res = await _http.PostAsJsonAsync($"/api/v1/e2ee/{volumeName}/create-file", req, JsonOpts);
         res.EnsureSuccessStatusCode();
+        ObserveSaveReceipts(volumeName, res);
         var json = await res.Content.ReadFromJsonAsync<JsonElement>();
         string createdId = json.GetProperty("fileId").GetString()!;
         string token = json.GetProperty("writeLeaseToken").GetString()!;
@@ -404,8 +405,21 @@ public sealed class CistaNasApiClient
     public async Task<long?> FinalizeNewFileAsync(string volumeName, string fileId, long actualLength, string writeLeaseToken, int chunkCount, long? expectedRevision = null,
         Guid? operationId = null)
     {
-        try { return await FinalizeFileAsync(volumeName, fileId, actualLength, writeLeaseToken,
-            chunkCount, expectedRevision, operationId, operationId.HasValue ? 0 : null); }
+        if (operationId is null && SupportsSaveReceipts(volumeName)) operationId = Guid.NewGuid();
+        Task<long?> SendAsync() => FinalizeFileAsync(volumeName, fileId, actualLength, writeLeaseToken,
+            chunkCount, expectedRevision, operationId, operationId.HasValue ? 0 : null);
+        try
+        {
+            try { return await SendAsync(); }
+            catch (Exception ex) when (operationId.HasValue &&
+                (ex is OperationCanceledException ||
+                 ex is HttpRequestException http && (http.StatusCode is null || (int)http.StatusCode.Value >= 500)))
+            {
+                // No payload is resent. A new file stays invisible until the same
+                // logical finalization is acknowledged or confirmed by listing.
+                return await SendAsync();
+            }
+        }
         catch (Exception ex) when (ex is HttpRequestException or OperationCanceledException)
         {
             E2eeFileEntry? committed = null;

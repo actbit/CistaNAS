@@ -87,13 +87,14 @@ public sealed class E2eeCatalogShadowImportTests
         {
             const string vol = "test-shadow";
             string fileId = Guid.NewGuid().ToString("N");
+            Guid volumeId = Guid.NewGuid();
             string objectId = $"{fileId}/versions/{Guid.NewGuid():N}";
             byte[] first = Enumerable.Repeat((byte)6, 23).ToArray();
             byte[] second = Enumerable.Repeat((byte)7, 17).ToArray();
             var store = new LocalStorageProvider(root.FullName);
             await Write("volume.json", new VolumeHeader
             {
-                VolumeId = Guid.NewGuid().ToString("N"), EncryptionMode = "e2ee", StorageMode = "chunk"
+                VolumeId = volumeId.ToString("N"), EncryptionMode = "e2ee", StorageMode = "chunk"
             });
             var catalog = new E2eeCatalog { Revision = 17 };
             catalog.Files.Add(fileId, new E2eeFileEntry
@@ -124,6 +125,16 @@ public sealed class E2eeCatalogShadowImportTests
             await chunksStore.WriteChunkAsync(vol, fileId, 1, secondObject);
             Assert.Equal((1, 2, false), await E2eeCatalogShadowImport.RunAsync(db, store, vol, chunksStore));
             Assert.Equal((1, 2, true), await E2eeCatalogShadowImport.RunAsync(db, store, vol));
+            string sourceId = store.RecoveryIdentity;
+            Assert.Equal((17, 1, 2), await E2eeCatalogDbRestoreVerifier.VerifyAsync(db, store, chunksStore, vol, volumeId, sourceId));
+            await Assert.ThrowsAsync<InvalidDataException>(() =>
+                E2eeCatalogDbRestoreVerifier.VerifyAsync(db, store, chunksStore, vol, Guid.NewGuid(), sourceId));
+            using var invalidObject = new MemoryStream(new byte[second.Length]);
+            await chunksStore.WriteChunkAsync(vol, fileId, 1, invalidObject);
+            await Assert.ThrowsAsync<InvalidDataException>(() =>
+                E2eeCatalogDbRestoreVerifier.VerifyAsync(db, store, chunksStore, vol, volumeId, sourceId));
+            using var repairedObject = new MemoryStream(second);
+            await chunksStore.WriteChunkAsync(vol, fileId, 1, repairedObject);
             Assert.Equal(original, await store.ReadAsync(vol + "/catalog-e2ee.json"));
             var entry = await db.Set<E2eeCatalogImportedEntry>().AsNoTracking().SingleAsync();
             Assert.DoesNotContain("test-raw-token-must-not-import", Encoding.UTF8.GetString(entry.Metadata));
