@@ -67,7 +67,7 @@ public sealed class E2eeCatalogDbRehearsal
             return;
         string id = E2eeCatalogShadowImport.GetCatalogId(_storage, volumeId);
         if (await UseScopeAsync(db => db.Set<E2eeCatalogImport>()
-                .AnyAsync(x => x.Id == id && x.AuthorityEpoch.HasValue, ct)))
+                .AnyAsync(x => x.Id == id && (x.AuthorityEpoch.HasValue || x.AuthorityBaselineRevision.HasValue), ct)))
             throw new E2eeCatalogConflictException("The volume changed catalog authority. Reopen using the DB catalog.");
     }
 
@@ -95,13 +95,14 @@ public sealed class E2eeCatalogDbRehearsal
                 return null;
             }
             string id = RequireCatalogId(header.VolumeId);
-            return await E2eeCatalogDbSnapshot.LoadAsync(db, id, ct, includeStaging: true);
+            return await E2eeCatalogDbSnapshot.LoadAsync(db, id, ct, includeStaging: true,
+                new E2eeCatalogDbFence(witness?.Epoch, witness?.BaselineRevision));
         });
     }
 
     internal async Task RequireLegacyBackupAsync(CancellationToken ct)
     {
-        if (await UseScopeAsync(db => db.Set<E2eeCatalogImport>().AnyAsync(x => x.AuthorityEpoch != null, ct)))
+        if (await UseScopeAsync(db => db.Set<E2eeCatalogImport>().AnyAsync(x => x.AuthorityEpoch.HasValue || x.AuthorityBaselineRevision.HasValue, ct)))
             throw new InvalidOperationException("A DB E2EE catalog requires a verified database/object backup pair.");
     }
 
@@ -112,22 +113,16 @@ public sealed class E2eeCatalogDbRehearsal
         return E2eeCatalogShadowImport.GetCatalogId(_storage, _volumeId);
     }
 
-    internal string RecoveryScope()
-        => _storage.RecoveryIdentity + "#" + Volatile.Read(ref _mountedWitness)?.Epoch.ToString("N");
+    internal string RecoveryScope(E2eeCatalogDbFence fence)
+        => _storage.RecoveryIdentity + "#" + fence.Epoch?.ToString("N");
 
-    internal Task<T> UseAsync<T>(Func<AppDbContext, Task<T>> action)
-        => UseScopeAsync(async db =>
-        {
-            string id = E2eeCatalogShadowImport.GetCatalogId(_storage, _volumeId);
-            var expected = Volatile.Read(ref _mountedWitness);
-            var current = await db.Set<E2eeCatalogImport>().AsNoTracking().Where(x => x.Id == id)
-                .Select(x => new { x.AuthorityEpoch, x.AuthorityBaselineRevision, x.CatalogRevision }).SingleOrDefaultAsync();
-            if (current is null || current.AuthorityEpoch != expected?.Epoch
-                || (expected is not null && (current.AuthorityBaselineRevision != expected.BaselineRevision
-                    || current.CatalogRevision < expected.BaselineRevision)))
-                throw new VolumeException("The DB catalog epoch changed after mount. Refusing to read or save.");
-            return await action(db);
-        });
+    internal E2eeCatalogDbFence MountedFence()
+    {
+        var witness = Volatile.Read(ref _mountedWitness);
+        return new(witness?.Epoch, witness?.BaselineRevision);
+    }
+
+    internal Task<T> UseAsync<T>(Func<AppDbContext, Task<T>> action) => UseScopeAsync(action);
 
     private async Task<T> UseScopeAsync<T>(Func<AppDbContext, Task<T>> action)
     {

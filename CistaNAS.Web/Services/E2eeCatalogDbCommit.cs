@@ -11,7 +11,7 @@ internal static class E2eeCatalogDbCommit
 {
     internal static async Task<long> PublishAsync(
         AppDbContext db, string catalogId, string fileId, Guid operationId,
-        long expectedGeneration, string requestSha256, E2eeCatalogImportedEntry replacement, CancellationToken ct = default)
+        long expectedGeneration, string requestSha256, E2eeCatalogImportedEntry replacement, CancellationToken ct = default, E2eeCatalogDbFence? fence = null)
     {
         if (operationId == Guid.Empty || expectedGeneration < 0 || replacement.IsDirectory
             || replacement.ImportId != catalogId || replacement.EntryId != fileId)
@@ -21,11 +21,12 @@ internal static class E2eeCatalogDbCommit
         if (db.ChangeTracker.Entries().Any())
             throw new InvalidOperationException("Publication requires a fresh database context.");
 
-        var prior = await FindAsync(db, catalogId, fileId, operationId, expectedGeneration, requestSha256, ct);
+        var prior = await FindAsync(db, catalogId, fileId, operationId, expectedGeneration, requestSha256, ct, fence);
         if (prior.HasValue) return prior.Value;
         string key = operationId.ToString("N");
 
         var snapshot = await db.Set<E2eeCatalogImport>().SingleAsync(x => x.Id == catalogId, ct);
+        fence?.RequireMatch(snapshot);
         var current = await db.Set<E2eeCatalogImportedEntry>().Include(x => x.Chunks)
             .SingleAsync(x => x.ImportId == catalogId && !x.IsDirectory && x.EntryId == fileId, ct);
         if (current.ContentGeneration != expectedGeneration)
@@ -61,14 +62,24 @@ internal static class E2eeCatalogDbCommit
     // Call on a fresh, authoritative primary connection before uploading again.
     // The caller obtains the actor and lease from authorization, not client input.
     internal static async Task<long?> FindAsync(AppDbContext db, string catalogId, string fileId,
-        Guid operationId, long expectedGeneration, string requestSha256, CancellationToken ct = default)
+        Guid operationId, long expectedGeneration, string requestSha256, CancellationToken ct = default,
+        E2eeCatalogDbFence? fence = null)
     {
         if (operationId == Guid.Empty || expectedGeneration < 0
             || requestSha256 is not { Length: 64 } || !requestSha256.All(Uri.IsHexDigit))
             throw new ArgumentException("Invalid E2EE save operation identity.");
         string key = operationId.ToString("N");
-        var receipt = await db.Set<E2eeCatalogSaveReceipt>().AsNoTracking()
-            .SingleOrDefaultAsync(x => x.ImportId == catalogId && x.OperationId == key, ct);
+        var query =
+            from root in db.Set<E2eeCatalogImport>().AsNoTracking()
+            where root.Id == catalogId
+            join candidate in db.Set<E2eeCatalogSaveReceipt>().AsNoTracking().Where(x => x.OperationId == key)
+                on root.Id equals candidate.ImportId into receipts
+            from saved in receipts.DefaultIfEmpty()
+            select new { root.AuthorityEpoch, root.AuthorityBaselineRevision, root.CatalogRevision, Saved = saved };
+        var matched = await query.SingleOrDefaultAsync(ct)
+            ?? throw new InvalidDataException("The requested E2EE database catalog does not exist.");
+        fence?.RequireMatch(matched.AuthorityEpoch, matched.AuthorityBaselineRevision, matched.CatalogRevision);
+        var receipt = matched.Saved;
         if (receipt is null)
             return null;
         if (receipt.EntryId != fileId || receipt.ExpectedGeneration != expectedGeneration

@@ -506,6 +506,7 @@ public sealed class E2eeFileService
             {
                 bool dbMode = _dbCatalog?.Targets(volumeName) == true;
                 string? catalogId = null, requestSha = null;
+                E2eeCatalogDbFence? fence = null;
                 if (dbMode)
                 {
                     if (request.OperationId is not Guid operation || operation == Guid.Empty
@@ -513,11 +514,12 @@ public sealed class E2eeFileService
                         || string.IsNullOrEmpty(actor) || string.IsNullOrEmpty(leaseToken))
                         throw new FileServiceException("DB rehearsal requires a save ID, the expected file generation and an authenticated lease.");
                     catalogId = _dbCatalog!.RequireCatalogId(header.VolumeId);
-                    requestSha = E2eeCatalogDbCommit.RequestFingerprint(_dbCatalog.RecoveryScope(), catalogId,
+                    fence = _dbCatalog.MountedFence();
+                    requestSha = E2eeCatalogDbCommit.RequestFingerprint(_dbCatalog.RecoveryScope(fence.Value), catalogId,
                         fileId, actor, LeaseHash(leaseToken)!, generation, request.ActualEncryptedLength,
                         request.ChunkCount, request.ExpectedRevision);
                     long? recorded = await _dbCatalog.UseAsync(db => E2eeCatalogDbCommit.FindAsync(db,
-                        catalogId, fileId, operation, generation, requestSha, ct));
+                        catalogId, fileId, operation, generation, requestSha, ct, fence));
                     if (recorded.HasValue) return recorded.Value;
                 }
 
@@ -613,7 +615,7 @@ public sealed class E2eeFileService
                     var replacement = E2eeCatalogDbSnapshot.EncodeFile(catalogId!, entry);
                     return await _dbCatalog!.UseAsync(db => E2eeCatalogDbCommit.PublishAsync(db,
                         catalogId!, fileId, request.OperationId!.Value, request.ExpectedContentGeneration!.Value,
-                        requestSha!, replacement, ct));
+                        requestSha!, replacement, ct, fence));
                 }
                 await SaveCatalogAsync(volumeName, catalog, ct);
 
@@ -1294,7 +1296,8 @@ public sealed class E2eeFileService
         if (_dbCatalog?.Targets(volumeName) == true)
         {
             string id = _dbCatalog.RequireCatalogId(GetE2eeHeader(volumeName).VolumeId);
-            return await _dbCatalog.UseAsync(db => E2eeCatalogDbSnapshot.LoadAsync(db, id, ct, includeStaging: true));
+            return await _dbCatalog.UseAsync(db => E2eeCatalogDbSnapshot.LoadAsync(db, id, ct,
+                includeStaging: true, fence: _dbCatalog.MountedFence()));
         }
         return ParseCatalog(await ReadCatalogBytesAsync(volumeName, ct));
     }
@@ -1331,7 +1334,7 @@ public sealed class E2eeFileService
             string id = _dbCatalog.RequireCatalogId(GetE2eeHeader(volumeName).VolumeId);
             await _dbCatalog.UseAsync(async db =>
             {
-                await E2eeCatalogDbStore.SaveAsync(db, id, catalog, ct);
+                await E2eeCatalogDbStore.SaveAsync(db, id, catalog, ct, _dbCatalog.MountedFence());
                 return true;
             });
             return;

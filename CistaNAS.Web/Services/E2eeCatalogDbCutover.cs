@@ -31,7 +31,7 @@ internal static class E2eeCatalogDbCutover
         string catalogId = E2eeCatalogShadowImport.GetCatalogId(storage, volumeId);
         var row = await db.Set<E2eeCatalogImport>().AsNoTracking().SingleOrDefaultAsync(x => x.Id == catalogId, ct);
         var marker = await ReadMarkerAsync(storage, volume, ct);
-        if (marker is null && row?.AuthorityEpoch is null) return null;
+        if (marker is null && row?.AuthorityEpoch is null && row?.AuthorityBaselineRevision is null) return null;
         if (marker is null || row?.AuthorityEpoch is null || !Matches(marker, row, catalogId, volumeId))
             throw new InvalidDataException("The E2EE authority witness and database epoch disagree. Refusing legacy fallback.");
         return marker;

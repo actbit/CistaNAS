@@ -6,12 +6,25 @@ using Microsoft.EntityFrameworkCore;
 
 namespace CistaNAS.Web.Services;
 
+internal readonly record struct E2eeCatalogDbFence(Guid? Epoch, long? BaselineRevision)
+{
+    internal void RequireMatch(Guid? actualEpoch, long? actualBaseline, long actualRevision)
+    {
+        if (actualEpoch != Epoch || actualBaseline != BaselineRevision ||
+            (BaselineRevision is long baseline && actualRevision < baseline))
+            throw new InvalidDataException("The DB catalog authority changed after mount.");
+    }
+
+    internal void RequireMatch(E2eeCatalogImport row)
+        => RequireMatch(row.AuthorityEpoch, row.AuthorityBaselineRevision, row.CatalogRevision);
+}
+
 // Only for committed snapshots. A missing/inconsistent DB row is an error, not
 // permission to reconstruct from the retired JSON or return an empty catalog.
 internal static class E2eeCatalogDbSnapshot
 {
     internal static async Task<E2eeCatalog> LoadAsync(AppDbContext db, string catalogId,
-        CancellationToken ct = default, bool includeStaging = false)
+        CancellationToken ct = default, bool includeStaging = false, E2eeCatalogDbFence? fence = null)
     {
         // A split query avoids repeating each large metadata field per chunk.
         // Keep the catalog revision, entries and chunks in one read snapshot,
@@ -22,6 +35,7 @@ internal static class E2eeCatalogDbSnapshot
             .Include(x => x.Entries).ThenInclude(x => x.Chunks).AsSplitQuery()
             .SingleOrDefaultAsync(x => x.Id == catalogId, ct)
             ?? throw new InvalidDataException("The requested E2EE database catalog does not exist.");
+        fence?.RequireMatch(rows);
         var catalog = Read(rows, includeStaging);
         await snapshot.CommitAsync(ct);
         return catalog;

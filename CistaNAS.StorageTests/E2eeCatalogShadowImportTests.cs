@@ -246,7 +246,13 @@ public sealed class E2eeCatalogShadowImportTests
             Assert.Equal(18, await E2eeCatalogDbCommit.PublishAsync(initial, publication.Id, fileId, op, 11, hash, replacement));
             await using var retry = NewContext();
             Assert.Equal(18, await E2eeCatalogDbCommit.PublishAsync(retry, publication.Id, fileId, op, 11, hash, replacement));
-            Assert.Equal(18, await E2eeCatalogDbCommit.FindAsync(retry, publication.Id, fileId, op, 11, hash));
+            var validFence = new E2eeCatalogDbFence(epoch, 17);
+            Assert.Equal(18, await E2eeCatalogDbCommit.FindAsync(retry, publication.Id, fileId, op, 11, hash, fence: validFence));
+            var staleFence = new E2eeCatalogDbFence(Guid.NewGuid(), 17);
+            await Assert.ThrowsAsync<InvalidDataException>(() => E2eeCatalogDbCommit.FindAsync(retry,
+                publication.Id, fileId, op, 11, hash, fence: staleFence));
+            await Assert.ThrowsAsync<InvalidDataException>(() => E2eeCatalogDbSnapshot.LoadAsync(retry,
+                publication.Id, fence: staleFence));
             string changedHash = E2eeCatalogDbCommit.RequestFingerprint("fixture-recovery", publication.Id, fileId,
                 "fixture-actor", "fixture-lease-hash", 11, 41, 2, 17);
             await Assert.ThrowsAsync<E2eeCatalogConflictException>(() =>

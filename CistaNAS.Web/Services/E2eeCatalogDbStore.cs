@@ -11,7 +11,7 @@ internal static class E2eeCatalogDbStore
     // encrypted metadata changes). Final publication with a save receipt uses
     // E2eeCatalogDbCommit instead, so it cannot commit without its receipt.
     internal static async Task SaveAsync(AppDbContext db, string catalogId,
-        E2eeCatalog catalog, CancellationToken ct = default)
+        E2eeCatalog catalog, CancellationToken ct = default, E2eeCatalogDbFence? fence = null)
     {
         if (db.ChangeTracker.Entries().Any())
             throw new InvalidOperationException("Saving requires a fresh database context.");
@@ -20,6 +20,7 @@ internal static class E2eeCatalogDbStore
             .Include(x => x.Entries).ThenInclude(x => x.Chunks).AsSplitQuery()
             .SingleOrDefaultAsync(x => x.Id == catalogId, ct)
             ?? throw new InvalidDataException("The requested E2EE database catalog does not exist.");
+        fence?.RequireMatch(persisted);
         if (persisted.CatalogRevision != catalog.Revision)
             throw new E2eeCatalogConflictException("The catalog changed before it could be saved.");
 
