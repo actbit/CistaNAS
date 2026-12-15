@@ -39,12 +39,14 @@ public sealed class StreamingFileService(CistaNasApiClient api, E2eeSession sess
                     state.GetGroupKey(keyEpoch), volumeId, fileId, keyEpoch);
             }
             else master = (byte[])session.GetMasterKey(volume).Clone();
+            string? transportVolumeId;
             byte[]? first = null;
             int revision;
             int epoch;
             try
             {
-                (first, revision, epoch) = await api.DownloadChunkAsync(volume, fileId, 0, ct,
+                transportVolumeId = await api.ResolveChunkVolumeIdentityAsync(volume, volumeId, ct).ConfigureAwait(false);
+                (first, revision, epoch) = await api.DownloadChunkForUnlockedVolumeAsync(volume, transportVolumeId, fileId, 0, ct,
                     checked(chunkSize + E2eeCrypto.SaltSize + E2eeCrypto.ChunkOverhead),
                     contentGeneration).ConfigureAwait(false);
                 if (first.Length < E2eeCrypto.SaltSize + E2eeCrypto.ChunkOverhead)
@@ -75,7 +77,7 @@ public sealed class StreamingFileService(CistaNasApiClient api, E2eeSession sess
             // are authenticated on demand, before any bytes from them reach the viewer.
             ct.ThrowIfCancellationRequested();
             var content = new E2eeContent(api, volume, name, length, fileId, chunkSize,
-                keyEpoch, volumeId, key!, salt!, firstPlain, contentGeneration, usesChaCha20, ct);
+                keyEpoch, volumeId, transportVolumeId, key!, salt!, firstPlain, contentGeneration, usesChaCha20, ct);
             key = null;
             salt = null;
             firstPlain = null; // contentが所有し、閉じる時に消去する。
@@ -141,7 +143,7 @@ public sealed class StreamingFileService(CistaNasApiClient api, E2eeSession sess
     }
 
     private sealed class E2eeContent(CistaNasApiClient api, string volume, string name, long length, string fileId,
-        int chunkSize, int keyEpoch, string? volumeId, byte[] key, byte[] salt, byte[] first,
+        int chunkSize, int keyEpoch, string? volumeId, string? transportVolumeId, byte[] key, byte[] salt, byte[] first,
         long contentGeneration, bool usesChaCha20, CancellationToken ct)
         : ReadOnlyFileContent(name, length, ct)
     {
@@ -160,7 +162,7 @@ public sealed class StreamingFileService(CistaNasApiClient api, E2eeSession sess
                     CryptographicOperations.ZeroMemory(_plain);
                     _plain = [];
                     _index = -1;
-                    var (bytes, revision, epoch) = await api.DownloadChunkAsync(volume, fileId, index, ct,
+                    var (bytes, revision, epoch) = await api.DownloadChunkForUnlockedVolumeAsync(volume, transportVolumeId, fileId, index, ct,
                         checked(chunkSize + E2eeCrypto.SaltSize + E2eeCrypto.ChunkOverhead),
                         contentGeneration).ConfigureAwait(false);
                     try
