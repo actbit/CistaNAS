@@ -250,6 +250,11 @@ namespace CistaNAS.Web.Migrations.Sqlite.Migrations
                     b.Property<long>("ExpectedGeneration")
                         .HasColumnType("INTEGER");
 
+                    b.Property<string>("RequestSha256")
+                        .IsRequired()
+                        .HasMaxLength(64)
+                        .HasColumnType("TEXT");
+
                     b.HasKey("ImportId", "OperationId");
 
                     b.ToTable("E2eeCatalogSaveReceipts", (string)null);

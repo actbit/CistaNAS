@@ -1,3 +1,5 @@
+using System.Security.Cryptography;
+using System.Text.Json;
 using CistaNAS.Web.Identity;
 using Microsoft.EntityFrameworkCore;
 
@@ -9,7 +11,7 @@ internal static class E2eeCatalogDbCommit
 {
     internal static async Task<long> PublishAsync(
         AppDbContext db, string catalogId, string fileId, Guid operationId,
-        long expectedGeneration, E2eeCatalogImportedEntry replacement, CancellationToken ct = default)
+        long expectedGeneration, string requestSha256, E2eeCatalogImportedEntry replacement, CancellationToken ct = default)
     {
         if (operationId == Guid.Empty || expectedGeneration < 0 || replacement.IsDirectory
             || replacement.ImportId != catalogId || replacement.EntryId != fileId)
@@ -19,15 +21,9 @@ internal static class E2eeCatalogDbCommit
         if (db.ChangeTracker.Entries().Any())
             throw new InvalidOperationException("Publication requires a fresh database context.");
 
+        var prior = await FindAsync(db, catalogId, fileId, operationId, expectedGeneration, requestSha256, ct);
+        if (prior.HasValue) return prior.Value;
         string key = operationId.ToString("N");
-        var receipt = await db.Set<E2eeCatalogSaveReceipt>().AsNoTracking()
-            .SingleOrDefaultAsync(x => x.ImportId == catalogId && x.OperationId == key, ct);
-        if (receipt is not null)
-        {
-            if (receipt.EntryId != fileId || receipt.ExpectedGeneration != expectedGeneration)
-                throw new Models.E2eeCatalogConflictException("The save operation ID is already in use.");
-            return receipt.CommittedGeneration;
-        }
 
         var snapshot = await db.Set<E2eeCatalogImport>().SingleAsync(x => x.Id == catalogId, ct);
         var current = await db.Set<E2eeCatalogImportedEntry>().Include(x => x.Chunks)
@@ -36,7 +32,11 @@ internal static class E2eeCatalogDbCommit
             throw new Models.E2eeCatalogConflictException("The file generation changed before publication.");
 
         long next = checked(snapshot.CatalogRevision + 1);
-        if (replacement.ContentGeneration != next)
+        bool wasPending = JsonSerializer.Deserialize<Models.E2eeFileEntry>(current.Metadata)!.UploadPending;
+        bool changed = wasPending || !current.Chunks.OrderBy(x => x.Index).Select(E2eeCatalogDbStore.ChunkIdentity)
+            .SequenceEqual(replacement.Chunks.OrderBy(x => x.Index).Select(E2eeCatalogDbStore.ChunkIdentity));
+        long publishedGeneration = changed ? next : current.ContentGeneration;
+        if (replacement.ContentGeneration != publishedGeneration)
             throw new Models.E2eeCatalogConflictException("The catalog revision changed before publication.");
         var probe = new E2eeCatalogImport
         {
@@ -44,33 +44,45 @@ internal static class E2eeCatalogDbCommit
         };
         _ = E2eeCatalogDbSnapshot.Read(probe);
 
-        // Update only this file, not the entire catalog. Keep unchanged chunk rows.
-        var oldChunks = current.Chunks.ToDictionary(x => x.Index);
-        foreach (var chunk in replacement.Chunks)
-        {
-            if (oldChunks.Remove(chunk.Index, out var old))
-            {
-                old.ObjectId = chunk.ObjectId;
-                old.CiphertextSha256 = chunk.CiphertextSha256;
-                old.EncryptedLength = chunk.EncryptedLength;
-                old.Revision = chunk.Revision;
-                old.KeyEpoch = chunk.KeyEpoch;
-            }
-            else current.Chunks.Add(chunk);
-        }
-        db.RemoveRange(oldChunks.Values);
-        current.ContentGeneration = next;
-        current.Metadata = replacement.Metadata;
+        E2eeCatalogDbStore.ApplyEntry(db, current, replacement);
         snapshot.CatalogRevision = next;
         db.Add(new E2eeCatalogSaveReceipt
         {
-            ImportId = catalogId, OperationId = key, EntryId = fileId,
-            ExpectedGeneration = expectedGeneration, CommittedGeneration = next
+            ImportId = catalogId, OperationId = key, EntryId = fileId, RequestSha256 = requestSha256,
+            ExpectedGeneration = expectedGeneration, CommittedGeneration = publishedGeneration
         });
 
         // EF uses one transaction for the CAS, metadata, chunk changes and receipt.
         // A failure or unknown response must be reconciled using a new context.
         await db.SaveChangesAsync(ct);
-        return next;
+        return publishedGeneration;
     }
+
+    // Call on a fresh, authoritative primary connection before uploading again.
+    // The caller obtains the actor and lease from authorization, not client input.
+    internal static async Task<long?> FindAsync(AppDbContext db, string catalogId, string fileId,
+        Guid operationId, long expectedGeneration, string requestSha256, CancellationToken ct = default)
+    {
+        if (operationId == Guid.Empty || expectedGeneration < 0
+            || requestSha256 is not { Length: 64 } || !requestSha256.All(Uri.IsHexDigit))
+            throw new ArgumentException("Invalid E2EE save operation identity.");
+        string key = operationId.ToString("N");
+        var receipt = await db.Set<E2eeCatalogSaveReceipt>().AsNoTracking()
+            .SingleOrDefaultAsync(x => x.ImportId == catalogId && x.OperationId == key, ct);
+        if (receipt is null)
+            return null;
+        if (receipt.EntryId != fileId || receipt.ExpectedGeneration != expectedGeneration
+            || !string.Equals(receipt.RequestSha256, requestSha256, StringComparison.Ordinal))
+            throw new Models.E2eeCatalogConflictException("The save operation ID is already in use.");
+        return receipt.CommittedGeneration;
+    }
+
+    internal static string RequestFingerprint(string recoveryNamespace, string catalogId,
+        string fileId, string actorId, string leaseHash, long expectedGeneration,
+        long actualEncryptedLength, int? chunkCount, long? expectedRevision)
+        => Convert.ToHexString(SHA256.HashData(JsonSerializer.SerializeToUtf8Bytes(new
+        {
+            Domain = "cistanas-e2ee-save-v1", recoveryNamespace, catalogId, fileId, actorId, leaseHash,
+            expectedGeneration, actualEncryptedLength, chunkCount, expectedRevision
+        })));
 }

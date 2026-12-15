@@ -484,7 +484,7 @@ public sealed class E2eeFileHandle : IAsyncDisposable, IDisposable
         long? generation = await _fs.Api.FinalizeFileAsync(_fs.VolumeNameValue, fileId, encryptedLength, lease, chunkCount, expectedRevision);
         _entry.EncryptedLength = encryptedLength;
         _entry.ChunkCount = chunkCount;
-        _entry.ContentGeneration = committedGeneration ?? generation ?? _entry.ContentGeneration;
+        _entry.ContentGeneration = generation ?? committedGeneration ?? _entry.ContentGeneration;
         _entry.ModifiedAt = DateTimeOffset.UtcNow;
         _initialLength = _length;
         _initialChunkCount = _retainedChunkCount = chunkCount;

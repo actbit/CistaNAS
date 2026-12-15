@@ -33,8 +33,7 @@ internal static class E2eeCatalogShadowImport
             throw new InvalidDataException("Invalid E2EE catalog revision or file set.");
 
         string hash = Convert.ToHexString(SHA256.HashData(bytes));
-        string id = Convert.ToHexString(SHA256.HashData(
-            JsonSerializer.SerializeToUtf8Bytes(new[] { storage.RecoveryIdentity, volumeId.ToString("N") })));
+        string id = GetCatalogId(storage, volumeId);
         var old = await db.Set<E2eeCatalogImport>().AsNoTracking().SingleOrDefaultAsync(x => x.Id == id, ct);
         if (old is not null && (old.CatalogRevision != catalog.Revision || old.SourceSha256 != hash))
             throw new InvalidOperationException("A different revision is already shadow-imported; no rows were changed.");
@@ -132,6 +131,13 @@ internal static class E2eeCatalogShadowImport
                 throw new InvalidDataException("Existing shadow rows differ from the authoritative catalog.");
         }
         return (import.Entries.Count, chunkTotal, old is not null);
+    }
+
+    internal static string GetCatalogId(IStorageProvider storage, Guid volumeId)
+    {
+        if (volumeId == Guid.Empty) throw new ArgumentException("An immutable volume ID is required.", nameof(volumeId));
+        return Convert.ToHexString(SHA256.HashData(
+            JsonSerializer.SerializeToUtf8Bytes(new[] { storage.RecoveryIdentity, volumeId.ToString("N") })));
     }
 
     private static bool IsId(string? id) => Guid.TryParseExact(id, "N", out var parsed) && parsed != Guid.Empty;

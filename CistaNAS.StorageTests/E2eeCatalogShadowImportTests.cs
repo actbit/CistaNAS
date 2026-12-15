@@ -46,6 +46,36 @@ public sealed class E2eeCatalogShadowImportTests
         finally { await fixture.DisposeAsync(); }
     }
 
+    [Fact]
+    public void PendingRowsAreKeptSeparateFromTheCommittedGeneration()
+    {
+        const string catalogId = "fixture";
+        string fileId = Guid.NewGuid().ToString("N");
+        string committed = $"{fileId}/versions/{Guid.NewGuid():N}";
+        string pending = $"{fileId}/versions/{Guid.NewGuid():N}";
+        string sha256 = new('A', 64);
+        var file = new E2eeFileEntry
+        {
+            FileId = fileId, EncryptedName = "opaque", EncryptedLength = 23, ChunkCount = 1,
+            ContentGeneration = 5, ChunkSizes = [23], ChunkHashes = [sha256], ChunkObjectIds = [committed],
+            PendingLeaseHash = sha256, WriteLeaseToken = "must-not-persist",
+            PendingChunks = new() { [0] = new() { ObjectId = pending, Size = 17, Hash = sha256, Revision = 1, KeyEpoch = 0 } }
+        };
+        var row = E2eeCatalogDbSnapshot.EncodeFile(catalogId, file);
+        var snapshot = new E2eeCatalogImport
+        {
+            Id = catalogId, SourceSha256 = sha256, CatalogRevision = 6, Entries = [row]
+        };
+        Assert.Equal(23, file.ChunkSizes[0]);
+        Assert.Equal("must-not-persist", file.WriteLeaseToken);
+        Assert.Throws<InvalidDataException>(() => E2eeCatalogDbSnapshot.Read(snapshot));
+        var stored = E2eeCatalogDbSnapshot.Read(snapshot, includeStaging: true).Files[fileId];
+        Assert.Equal(5, stored.ContentGeneration);
+        Assert.Equal(committed, stored.ChunkObjectIds[0]);
+        Assert.Equal(pending, stored.PendingChunks![0].ObjectId);
+        Assert.Null(stored.WriteLeaseToken);
+    }
+
     private static Task CheckPostgresAsync(string connectionString)
         => CheckAsync(new DbContextOptionsBuilder<AppDbContext>().UseNpgsql(connectionString,
             o => o.MigrationsAssembly("CistaNAS.Web.Migrations.PostgreSql")).Options, postgres: true);
@@ -131,6 +161,8 @@ public sealed class E2eeCatalogShadowImportTests
             metadata.ContentGeneration = replacement.ContentGeneration = 18;
             replacement.Metadata = JsonSerializer.SerializeToUtf8Bytes(metadata);
             var op = Guid.NewGuid();
+            string hash = E2eeCatalogDbCommit.RequestFingerprint("fixture-recovery", publication.Id, fileId,
+                "fixture-actor", "fixture-lease-hash", 11, 40, 2, 17);
 
             string nextObjectId = $"{fileId}/versions/{Guid.NewGuid():N}";
             replacement.Chunks.Single(x => x.Index == 0).ObjectId = nextObjectId;
@@ -144,7 +176,7 @@ public sealed class E2eeCatalogShadowImportTests
                 else await fault.Database.ExecuteSqlRawAsync(
                     "CREATE TRIGGER fail_receipt BEFORE INSERT ON E2eeCatalogSaveReceipts BEGIN SELECT RAISE(ABORT, 'fixture failure'); END;");
                 await Assert.ThrowsAsync<DbUpdateException>(() =>
-                    E2eeCatalogDbCommit.PublishAsync(fault, publication.Id, fileId, op, 11, replacement));
+                    E2eeCatalogDbCommit.PublishAsync(fault, publication.Id, fileId, op, 11, hash, replacement));
             }
             await using (var beforeRetry = NewContext())
             {
@@ -156,17 +188,67 @@ public sealed class E2eeCatalogShadowImportTests
                 else await beforeRetry.Database.ExecuteSqlRawAsync("DROP TRIGGER fail_receipt;");
             }
             // A lost response retries with a new context and must return the same result.
-            Assert.Equal(18, await E2eeCatalogDbCommit.PublishAsync(initial, publication.Id, fileId, op, 11, replacement));
+            Assert.Equal(18, await E2eeCatalogDbCommit.PublishAsync(initial, publication.Id, fileId, op, 11, hash, replacement));
             await using var retry = NewContext();
-            Assert.Equal(18, await E2eeCatalogDbCommit.PublishAsync(retry, publication.Id, fileId, op, 11, replacement));
+            Assert.Equal(18, await E2eeCatalogDbCommit.PublishAsync(retry, publication.Id, fileId, op, 11, hash, replacement));
+            Assert.Equal(18, await E2eeCatalogDbCommit.FindAsync(retry, publication.Id, fileId, op, 11, hash));
+            string changedHash = E2eeCatalogDbCommit.RequestFingerprint("fixture-recovery", publication.Id, fileId,
+                "fixture-actor", "fixture-lease-hash", 11, 41, 2, 17);
+            await Assert.ThrowsAsync<E2eeCatalogConflictException>(() =>
+                E2eeCatalogDbCommit.FindAsync(retry, publication.Id, fileId, op, 11, changedHash));
+            Assert.Null(await E2eeCatalogDbCommit.FindAsync(retry, publication.Id, fileId, Guid.NewGuid(), 11, hash));
             await using var conflict = NewContext();
             await Assert.ThrowsAsync<E2eeCatalogConflictException>(() =>
-                E2eeCatalogDbCommit.PublishAsync(conflict, publication.Id, fileId, Guid.NewGuid(), 11, replacement));
+                E2eeCatalogDbCommit.PublishAsync(conflict, publication.Id, fileId, Guid.NewGuid(), 11, hash, replacement));
             await using var verify = NewContext();
             Assert.Equal(18, (await verify.Set<E2eeCatalogImport>().AsNoTracking().SingleAsync()).CatalogRevision);
             Assert.Equal(18, (await verify.Set<E2eeCatalogImportedEntry>().AsNoTracking().SingleAsync()).ContentGeneration);
             Assert.Equal(1, await verify.Set<E2eeCatalogSaveReceipt>().CountAsync());
             Assert.Equal(nextObjectId, (await verify.Set<E2eeCatalogImportedChunk>().AsNoTracking().SingleAsync(x => x.Index == 0)).ObjectId);
+            var confirmed = await E2eeCatalogDbSnapshot.LoadAsync(verify, publication.Id);
+            Assert.Equal(18, confirmed.Revision);
+            Assert.Equal(18, confirmed.Files[fileId].ContentGeneration);
+            Assert.Equal(nextObjectId, confirmed.Files[fileId].ChunkObjectIds[0]);
+            await Assert.ThrowsAsync<InvalidDataException>(() =>
+                E2eeCatalogDbSnapshot.LoadAsync(verify, new string('0', 64)));
+            await using var noChange = NewContext();
+            var unchanged = E2eeCatalogDbSnapshot.EncodeFile(publication.Id, confirmed.Files[fileId]);
+            Assert.Equal(18, await E2eeCatalogDbCommit.PublishAsync(noChange, publication.Id, fileId,
+                Guid.NewGuid(), 18,
+                E2eeCatalogDbCommit.RequestFingerprint("fixture-recovery", publication.Id, fileId,
+                    "fixture-actor", "fixture-lease-hash", 18, 40, 2, 18), unchanged));
+            await using var refresh = NewContext();
+            confirmed = await E2eeCatalogDbSnapshot.LoadAsync(refresh, publication.Id);
+            Assert.Equal(19, confirmed.Revision);
+            Assert.Equal(18, confirmed.Files[fileId].ContentGeneration);
+
+            string stagedObject = $"{fileId}/versions/{Guid.NewGuid():N}";
+            confirmed.Files[fileId].PendingLeaseHash = new string('B', 64);
+            confirmed.Files[fileId].PendingChunks = new()
+            {
+                [0] = new() { ObjectId = stagedObject, Size = 23, Hash = new string('A', 64), Revision = 5, KeyEpoch = 2 }
+            };
+            await using var stage = NewContext();
+            await E2eeCatalogDbStore.SaveAsync(stage, publication.Id, confirmed);
+            Assert.Equal(20, confirmed.Revision);
+            await using var readAfterStage = NewContext();
+            var staged = await E2eeCatalogDbSnapshot.LoadAsync(readAfterStage, publication.Id, includeStaging: true);
+            Assert.Equal(18, staged.Files[fileId].ContentGeneration);
+            Assert.Equal(nextObjectId, staged.Files[fileId].ChunkObjectIds[0]);
+            Assert.Equal(stagedObject, staged.Files[fileId].PendingChunks![0].ObjectId);
+            var protectedObjects = ChunkGarbageCollector.E2eeReferencedObjects(staged);
+            Assert.Contains(nextObjectId, protectedObjects);
+            Assert.Contains(stagedObject, protectedObjects);
+            Assert.Contains(fileId, protectedObjects);
+            staged.Files[fileId].ChunkObjectIds[0] = stagedObject;
+            await using var wrong = NewContext();
+            await Assert.ThrowsAsync<E2eeCatalogConflictException>(() =>
+                E2eeCatalogDbStore.SaveAsync(wrong, publication.Id, staged));
+            staged.Files[fileId].ChunkObjectIds[0] = nextObjectId;
+            staged.Files[fileId].UploadPending = true;
+            await using var unpublish = NewContext();
+            await Assert.ThrowsAsync<E2eeCatalogConflictException>(() =>
+                E2eeCatalogDbStore.SaveAsync(unpublish, publication.Id, staged));
             Assert.Equal(changedSource, await store.ReadAsync(vol + "/catalog-e2ee.json"));
 
             AppDbContext NewContext() => new(options);

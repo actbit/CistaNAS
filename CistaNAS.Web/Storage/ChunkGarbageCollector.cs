@@ -357,15 +357,7 @@ public sealed class ChunkGarbageCollector
                 ?? throw new InvalidDataException("E2EE カタログが見つからないため、GCを中止しました。");
             var catalog = JsonSerializer.Deserialize<E2eeCatalog>(data, JsonOptions)
                 ?? throw new InvalidDataException("E2EE カタログが不正なため、GCを中止しました。");
-            foreach (var entry in catalog.Files.Values)
-            {
-                for (int i = 0; i < entry.ChunkCount; i++)
-                    result.Add(i < entry.ChunkObjectIds.Count && !string.IsNullOrWhiteSpace(entry.ChunkObjectIds[i])
-                        ? entry.ChunkObjectIds[i] : entry.FileId);
-                if (entry.PendingChunks is not null)
-                    foreach (var pending in entry.PendingChunks.Values)
-                        result.Add(pending.ObjectId);
-            }
+            return E2eeReferencedObjects(catalog);
         }
         else
         {
@@ -378,6 +370,21 @@ public sealed class ChunkGarbageCollector
                 if (entry.ChunkCount > 0)
                     result.Add(entry.ChunkObjectId ?? entry.Name);
             }
+        }
+        return result;
+    }
+
+    internal static HashSet<string> E2eeReferencedObjects(E2eeCatalog catalog)
+    {
+        var result = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var entry in catalog.Files.Values)
+        {
+            for (int i = 0; i < entry.ChunkCount; i++)
+                result.Add(i < entry.ChunkObjectIds.Count && !string.IsNullOrWhiteSpace(entry.ChunkObjectIds[i])
+                    ? entry.ChunkObjectIds[i] : entry.FileId);
+            if (entry.PendingChunks is not null)
+                foreach (var pending in entry.PendingChunks.Values)
+                    result.Add(pending.ObjectId);
         }
         return result;
     }

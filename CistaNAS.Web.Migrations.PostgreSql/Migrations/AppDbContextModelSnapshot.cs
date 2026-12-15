@@ -255,6 +255,11 @@ namespace CistaNAS.Web.Migrations.PostgreSql.Migrations
                     b.Property<long>("ExpectedGeneration")
                         .HasColumnType("bigint");
 
+                    b.Property<string>("RequestSha256")
+                        .IsRequired()
+                        .HasMaxLength(64)
+                        .HasColumnType("character varying(64)");
+
                     b.HasKey("ImportId", "OperationId");
 
                     b.ToTable("E2eeCatalogSaveReceipts", (string)null);

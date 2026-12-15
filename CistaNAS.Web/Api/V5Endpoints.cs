@@ -251,9 +251,11 @@ public static class V5Endpoints
             V5TransportService service, HttpContext ctx) =>
             await Run(ctx, async () =>
             {
-                await service.FinalizeFileAsync(
+                long generation = await service.FinalizeFileAsync(
                     groupName, CurrentUsername(ctx), fileId, request,
                     ctx.Request.Headers[E2eeWriteLeaseService.HeaderName], ctx.RequestAborted);
+                ctx.Response.Headers[CistaNAS.Shared.Crypto.E2eeTransferProtocol.ContentGenerationHeader] =
+                    generation.ToString(System.Globalization.CultureInfo.InvariantCulture);
             }));
 
         transfer.MapPut("/groups/{groupName}/files/{fileId}/chunks/{chunkIndex}", async (

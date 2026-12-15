@@ -30,6 +30,7 @@ public sealed class E2eeCatalogImport
             e.HasKey(x => new { x.ImportId, x.OperationId });
             e.Property(x => x.ImportId).HasMaxLength(64);
             e.Property(x => x.OperationId).HasMaxLength(32);
+            e.Property(x => x.RequestSha256).HasMaxLength(64);
             e.Property(x => x.EntryId).HasMaxLength(128);
             e.HasOne<E2eeCatalogImport>().WithMany().HasForeignKey(x => x.ImportId)
                 .OnDelete(DeleteBehavior.Cascade);
@@ -85,6 +86,7 @@ public sealed class E2eeCatalogSaveReceipt
 {
     public required string ImportId { get; set; }
     public required string OperationId { get; set; }
+    public required string RequestSha256 { get; set; }
     public required string EntryId { get; set; }
     public long ExpectedGeneration { get; set; }
     public long CommittedGeneration { get; set; }
