@@ -105,6 +105,7 @@ public sealed class VideoPreview : NativeControlHost
     internal void Seek(long milliseconds)
     {
         if (_player is not { IsSeekable: true } player) return;
+        (_playingStream as CistaNAS.Client.Services.RemoteFilePreviewService.PreviewRangeStream)?.DiscardReadAhead();
         player.Time = Math.Clamp(player.Time + milliseconds, 0L, Math.Max(0L, player.Length));
     }
 

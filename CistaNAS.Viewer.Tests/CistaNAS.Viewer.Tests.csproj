@@ -12,6 +12,7 @@
     <PackageReference Include="xunit.runner.visualstudio" Version="3.1.5" />
     <ProjectReference Include="../CistaNAS.Client.Viewer/CistaNAS.Client.Viewer.csproj" />
     <Compile Include="../CistaNAS.Tests/RemoteFilePreviewTests.cs" Link="RemoteFilePreviewTests.cs" />
+    <Compile Include="../CistaNAS.Tests/PreviewReadAheadTests.cs" Link="PreviewReadAheadTests.cs" />
     <Compile Include="../CistaNAS.Tests/DesktopLogoutRegressionTests.cs" Link="DesktopLogoutRegressionTests.cs" />
     <Using Include="Xunit" />
   </ItemGroup>
