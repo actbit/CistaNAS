@@ -129,11 +129,16 @@ public sealed class E2eeFileHandle : IAsyncDisposable, IDisposable
     {
         if (offset < 0) throw new ArgumentOutOfRangeException(nameof(offset));
         await _gate.WaitAsync(ct);
+        byte[]? authenticatedFirstChunk = null;
         try
         {
             ThrowIfClosed();
             if (buffer.Length == 0 || offset >= _length) return 0;
-            await EnsureCryptoAsync(ct);
+            // Reuse chunk zero only within this read of a committed generation.
+            // Later reads still validate cached plaintext with the server.
+            bool readsFirstChunk = offset < _fs.ChunkSizeValue && _entry is { ContentGeneration: > 0 }
+                && _retainedChunkCount > 0 && !_dirtyChunks.ContainsKey(0);
+            authenticatedFirstChunk = await EnsureCryptoAsync(ct, readsFirstChunk);
             int copied = 0;
             while (copied < buffer.Length && offset + copied < _length)
             {
@@ -145,6 +150,11 @@ public sealed class E2eeFileHandle : IAsyncDisposable, IDisposable
                 Memory<byte> destination = buffer.Slice(copied, segmentLength);
                 if (_dirtyChunks.TryGetValue(chunkIndex, out var dirty))
                     E2eeFileSystem.CopyChunkSlice(dirty, chunkOffset, destination.Span);
+                else if (chunkIndex == 0 && authenticatedFirstChunk is not null)
+                {
+                    ct.ThrowIfCancellationRequested();
+                    E2eeFileSystem.CopyChunkSlice(authenticatedFirstChunk, chunkOffset, destination.Span);
+                }
                 else if (_entry is not null && chunkIndex < _retainedChunkCount)
                     await _fs.ReadPlainChunkSliceAsync(this, chunkIndex, chunkOffset, destination, _fileKey!, _fileSalt!, ct);
                 else
@@ -153,7 +163,11 @@ public sealed class E2eeFileHandle : IAsyncDisposable, IDisposable
             }
             return copied;
         }
-        finally { _gate.Release(); }
+        finally
+        {
+            if (authenticatedFirstChunk is not null) CryptographicOperations.ZeroMemory(authenticatedFirstChunk);
+            _gate.Release();
+        }
     }
 
     public async ValueTask WriteAsync(ReadOnlyMemory<byte> buffer, long offset, CancellationToken ct = default)
@@ -252,15 +266,15 @@ public sealed class E2eeFileHandle : IAsyncDisposable, IDisposable
         return await RangeLocks.AcquireAsync(id, offset, length, exclusive, ct);
     }
 
-    private async Task EnsureCryptoAsync(CancellationToken ct)
+    private async Task<byte[]?> EnsureCryptoAsync(CancellationToken ct, bool returnFirstChunk = false)
     {
-        if (_fileKey is not null && _fileSalt is not null) return;
+        if (_fileKey is not null && _fileSalt is not null) return null;
         if (_entry is null)
         {
             _fileSalt = E2eeCrypto.GenerateFileSalt();
             _fileKey = _fs.Keys.IsV2 ? E2eeV2.GenerateFileKey() : _fs.Keys.DeriveFileKey(_fileSalt);
             _keyEpoch = _fs.Keys.IsV2 ? _fs.Keys.CurrentEpoch : 0;
-            return;
+            return null;
         }
 
         if (_entry.ChunkCount <= 0)
@@ -279,7 +293,14 @@ public sealed class E2eeFileHandle : IAsyncDisposable, IDisposable
             _fileKey = _entry.KeyEpoch >= 1 ? _fs.Keys.UnwrapFileKey(_entry) : _fs.Keys.DeriveFileKey(_fileSalt);
             byte[] first = _fs.Keys.DecryptChunk(encrypted, _fileKey, _entry.FileId, 0, revision,
                 chunkEpoch > 0 ? chunkEpoch : _keyEpoch, _fileSalt);
-            try { _fs.ChunkCache.Put(_entry.FileId, 0, first, hash); }
+            try
+            {
+                _fs.ChunkCache.Put(_entry.FileId, 0, first, hash);
+                if (!returnFirstChunk) return null;
+                byte[] result = first;
+                first = [];
+                return result;
+            }
             finally { CryptographicOperations.ZeroMemory(first); }
         }
         catch
