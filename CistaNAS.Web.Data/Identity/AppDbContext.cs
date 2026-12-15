@@ -15,6 +15,7 @@ public sealed class AppDbContext : IdentityDbContext<ApplicationUser, Applicatio
     protected override void OnModelCreating(ModelBuilder builder)
     {
         base.OnModelCreating(builder);
+        E2eeCatalogImport.Configure(builder);
 
         builder.Entity<DataProtectionKeyRecord>(entity =>
         {

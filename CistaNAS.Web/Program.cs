@@ -346,6 +346,16 @@ using (var initScope = app.Services.CreateAsyncScope())
     var dbLogger = initScope.ServiceProvider.GetRequiredService<ILoggerFactory>().CreateLogger("DatabaseInitializer");
     await DatabaseInitializer.InitializeAsync(db, dbLogger);
 
+    // Explicit maintenance command: never selects the shadow database for serving files.
+    if (builder.Configuration["e2ee-catalog-shadow-import"] is { } shadowVolume)
+    {
+        var importStorage = initScope.ServiceProvider.GetRequiredService<IStorageProvider>();
+        var result = await E2eeCatalogShadowImport.RunAsync(db, importStorage, shadowVolume);
+        app.Logger.LogInformation("E2EE catalog shadow import: {Entries} entries, {Chunks} chunks, already present: {AlreadyImported}. JSON remains authoritative.",
+            result.Entries, result.Chunks, result.AlreadyImported);
+        return;
+    }
+
     // The restore command also uses Data Protection. Wait until the DB and
     // legacy key import are ready before resolving the V7 key store.
     app.Services.GetRequiredService<DatabaseDataProtectionRepository>()

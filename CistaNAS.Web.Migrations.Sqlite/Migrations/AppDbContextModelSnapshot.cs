@@ -15,22 +15,7 @@ namespace CistaNAS.Web.Migrations.Sqlite.Migrations
         protected override void BuildModel(ModelBuilder modelBuilder)
         {
 #pragma warning disable 612, 618
-            modelBuilder.HasAnnotation("ProductVersion", "10.0.8");
-
-            modelBuilder.Entity("CistaNAS.Web.Identity.DataProtectionKeyRecord", b =>
-                {
-                    b.Property<string>("Id")
-                        .HasMaxLength(64)
-                        .HasColumnType("TEXT");
-
-                    b.Property<string>("Xml")
-                        .IsRequired()
-                        .HasColumnType("TEXT");
-
-                    b.HasKey("Id");
-
-                    b.ToTable("DataProtectionKeys");
-                });
+            modelBuilder.HasAnnotation("ProductVersion", "10.0.16");
 
             modelBuilder.Entity("CistaNAS.Web.Identity.ApplicationRole", b =>
                 {
@@ -142,6 +127,105 @@ namespace CistaNAS.Web.Migrations.Sqlite.Migrations
                         .HasDatabaseName("UserNameIndex");
 
                     b.ToTable("Users", (string)null);
+                });
+
+            modelBuilder.Entity("CistaNAS.Web.Identity.DataProtectionKeyRecord", b =>
+                {
+                    b.Property<string>("Id")
+                        .HasMaxLength(64)
+                        .HasColumnType("TEXT");
+
+                    b.Property<string>("Xml")
+                        .IsRequired()
+                        .HasColumnType("TEXT");
+
+                    b.HasKey("Id");
+
+                    b.ToTable("DataProtectionKeys", (string)null);
+                });
+
+            modelBuilder.Entity("CistaNAS.Web.Identity.E2eeCatalogImport", b =>
+                {
+                    b.Property<string>("Id")
+                        .HasMaxLength(64)
+                        .HasColumnType("TEXT");
+
+                    b.Property<long>("CatalogRevision")
+                        .HasColumnType("INTEGER");
+
+                    b.Property<string>("SourceSha256")
+                        .IsRequired()
+                        .HasMaxLength(64)
+                        .HasColumnType("TEXT");
+
+                    b.HasKey("Id");
+
+                    b.ToTable("E2eeCatalogImports", (string)null);
+                });
+
+            modelBuilder.Entity("CistaNAS.Web.Identity.E2eeCatalogImportedChunk", b =>
+                {
+                    b.Property<string>("ImportId")
+                        .HasMaxLength(64)
+                        .HasColumnType("TEXT");
+
+                    b.Property<bool>("IsDirectory")
+                        .HasColumnType("INTEGER");
+
+                    b.Property<string>("EntryId")
+                        .HasMaxLength(128)
+                        .HasColumnType("TEXT");
+
+                    b.Property<int>("Index")
+                        .HasColumnType("INTEGER");
+
+                    b.Property<string>("CiphertextSha256")
+                        .IsRequired()
+                        .HasMaxLength(64)
+                        .HasColumnType("TEXT");
+
+                    b.Property<int>("EncryptedLength")
+                        .HasColumnType("INTEGER");
+
+                    b.Property<int>("KeyEpoch")
+                        .HasColumnType("INTEGER");
+
+                    b.Property<string>("ObjectId")
+                        .IsRequired()
+                        .HasMaxLength(128)
+                        .HasColumnType("TEXT");
+
+                    b.Property<int>("Revision")
+                        .HasColumnType("INTEGER");
+
+                    b.HasKey("ImportId", "IsDirectory", "EntryId", "Index");
+
+                    b.ToTable("E2eeCatalogImportedChunks", (string)null);
+                });
+
+            modelBuilder.Entity("CistaNAS.Web.Identity.E2eeCatalogImportedEntry", b =>
+                {
+                    b.Property<string>("ImportId")
+                        .HasMaxLength(64)
+                        .HasColumnType("TEXT");
+
+                    b.Property<bool>("IsDirectory")
+                        .HasColumnType("INTEGER");
+
+                    b.Property<string>("EntryId")
+                        .HasMaxLength(128)
+                        .HasColumnType("TEXT");
+
+                    b.Property<long>("ContentGeneration")
+                        .HasColumnType("INTEGER");
+
+                    b.Property<byte[]>("Metadata")
+                        .IsRequired()
+                        .HasColumnType("BLOB");
+
+                    b.HasKey("ImportId", "IsDirectory", "EntryId");
+
+                    b.ToTable("E2eeCatalogImportedEntries", (string)null);
                 });
 
             modelBuilder.Entity("CistaNAS.Web.Identity.GroupEntity", b =>
@@ -295,6 +379,24 @@ namespace CistaNAS.Web.Migrations.Sqlite.Migrations
                     b.ToTable("UserTokens", (string)null);
                 });
 
+            modelBuilder.Entity("CistaNAS.Web.Identity.E2eeCatalogImportedChunk", b =>
+                {
+                    b.HasOne("CistaNAS.Web.Identity.E2eeCatalogImportedEntry", null)
+                        .WithMany("Chunks")
+                        .HasForeignKey("ImportId", "IsDirectory", "EntryId")
+                        .OnDelete(DeleteBehavior.Cascade)
+                        .IsRequired();
+                });
+
+            modelBuilder.Entity("CistaNAS.Web.Identity.E2eeCatalogImportedEntry", b =>
+                {
+                    b.HasOne("CistaNAS.Web.Identity.E2eeCatalogImport", null)
+                        .WithMany("Entries")
+                        .HasForeignKey("ImportId")
+                        .OnDelete(DeleteBehavior.Cascade)
+                        .IsRequired();
+                });
+
             modelBuilder.Entity("CistaNAS.Web.Identity.GroupMemberEntity", b =>
                 {
                     b.HasOne("CistaNAS.Web.Identity.GroupEntity", "Group")
@@ -355,6 +457,16 @@ namespace CistaNAS.Web.Migrations.Sqlite.Migrations
                         .HasForeignKey("UserId")
                         .OnDelete(DeleteBehavior.Cascade)
                         .IsRequired();
+                });
+
+            modelBuilder.Entity("CistaNAS.Web.Identity.E2eeCatalogImport", b =>
+                {
+                    b.Navigation("Entries");
+                });
+
+            modelBuilder.Entity("CistaNAS.Web.Identity.E2eeCatalogImportedEntry", b =>
+                {
+                    b.Navigation("Chunks");
                 });
 
             modelBuilder.Entity("CistaNAS.Web.Identity.GroupEntity", b =>
