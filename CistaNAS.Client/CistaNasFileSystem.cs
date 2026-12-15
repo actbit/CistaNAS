@@ -1962,11 +1962,12 @@ public sealed class CistaNasFileSystem : IDokanOperations, IDisposable
     {
         const string marker = "~RF";
         const string extension = ".TMP";
-        if (destination.Length != source.Length + marker.Length + 8 + extension.Length
+        int digits = destination.Length - source.Length - marker.Length - extension.Length;
+        if (digits is < 1 or > 8
             || !destination.StartsWith(source + marker, StringComparison.OrdinalIgnoreCase)
             || !destination.EndsWith(extension, StringComparison.OrdinalIgnoreCase))
             return false;
-        foreach (char digit in destination.AsSpan(source.Length + marker.Length, 8))
+        foreach (char digit in destination.AsSpan(source.Length + marker.Length, digits))
             if (!Uri.IsHexDigit(digit)) return false;
         return true;
     }
