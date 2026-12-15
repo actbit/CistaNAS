@@ -272,19 +272,39 @@ public sealed class CistaNasApiClient
     /// このチャンクの暗号化時 keyEpoch（v1 では 0、旧サーバーではヘッダ欠如で 0）。
     /// v2 チャンクの nonce / AAD は (chunkIndex, revision, keyEpoch) を bind するため復号に必須。
     /// </summary>
-    public async Task<(byte[] Data, int Revision, int KeyEpoch)> DownloadChunkAsync(string volumeName, string fileId, int chunkIndex, CancellationToken ct = default, int? maxBytes = null, long? contentGeneration = null)
+    public Task<(byte[] Data, int Revision, int KeyEpoch)> DownloadChunkAsync(string volumeName, string fileId, int chunkIndex, CancellationToken ct = default, int? maxBytes = null, long? contentGeneration = null)
+        => DownloadChunkForUnlockedVolumeAsync(volumeName, null, fileId, chunkIndex, ct, maxBytes, contentGeneration);
+
+    /// <summary>Resolve and pin V7 volume identity for one file operation, never across sessions.</summary>
+    public async Task<string?> ResolveChunkVolumeIdentityAsync(
+        string volumeName, string? unlockedVolumeId, CancellationToken ct = default)
+    {
+        ct.ThrowIfCancellationRequested();
+        if (!IsGroupTransportVolume(volumeName)) return null;
+        return unlockedVolumeId ?? (await this.GetGroupKeyInfoAsync(volumeName, ct).ConfigureAwait(false))?.VolumeId
+            ?? throw new InvalidOperationException("グループE2EE鍵の状態を取得できません。");
+    }
+
+    /// <summary>
+    /// Read a chunk using the volume identity authenticated during the current unlock.
+    /// V7 verifies that identity in every authenticated transport envelope. Transport keys
+    /// are still freshly exchanged, and the requested content generation is still enforced.
+    /// A null identity retains the authenticated lookup for callers without unlock state.
+    /// </summary>
+    public async Task<(byte[] Data, int Revision, int KeyEpoch)> DownloadChunkForUnlockedVolumeAsync(
+        string volumeName, string? unlockedVolumeId, string fileId, int chunkIndex,
+        CancellationToken ct = default, int? maxBytes = null, long? contentGeneration = null)
     {
         if (IsGroupTransportVolume(volumeName))
         {
-            var keyInfo = await this.GetGroupKeyInfoAsync(volumeName, ct)
-                ?? throw new InvalidOperationException("グループE2EE鍵の状態を取得できません。");
+            string volumeId = (await ResolveChunkVolumeIdentityAsync(volumeName, unlockedVolumeId, ct).ConfigureAwait(false))!;
             string groupName = CistaNasApiClientGroupRoutes.GetGroupName(volumeName);
             using var groupKey = await this.GetV7GroupTransportKeyAsync(groupName, ct);
             int? envelopeMaxBytes = maxBytes is int innerLimit
                 ? checked(innerLimit + V7Constants.MaxTransportEnvelopeOverhead)
                 : null;
             using var downloaded = await this.DownloadV7ChunkAsync(
-                groupKey, groupName, keyInfo.VolumeId, fileId, chunkIndex, ct,
+                groupKey, groupName, volumeId, fileId, chunkIndex, ct,
                 envelopeMaxBytes, contentGeneration);
             if (maxBytes is int maximum && downloaded.InnerE2eeChunk.Length > maximum)
                 throw new InvalidDataException("チャンク長が上限を超えています。");
