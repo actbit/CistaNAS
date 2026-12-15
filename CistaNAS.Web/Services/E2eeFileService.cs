@@ -57,6 +57,7 @@ public sealed class E2eeFileService
 
     /// <summary>E2EE ボリュームのヘッダを取得。E2EE でなければ例外。</summary>
     public bool UsesSaveReceipts(string volumeName) => _dbCatalog?.Targets(volumeName) == true;
+    internal Guid? SaveAuthorityEpoch(string volumeName) => UsesSaveReceipts(volumeName) ? _dbCatalog!.MountedFence().Epoch : null;
 
     private VolumeHeader GetE2eeHeader(string volumeName)
     {
@@ -515,6 +516,8 @@ public sealed class E2eeFileService
                         throw new FileServiceException("DB rehearsal requires a save ID, the expected file generation and an authenticated lease.");
                     catalogId = _dbCatalog!.RequireCatalogId(header.VolumeId);
                     fence = _dbCatalog.MountedFence();
+                    if (request.ExpectedAuthorityEpoch != fence.Value.Epoch)
+                        throw new E2eeSaveAuthorityChangedException();
                     requestSha = E2eeCatalogDbCommit.RequestFingerprint(_dbCatalog.RecoveryScope(fence.Value), catalogId,
                         fileId, actor, LeaseHash(leaseToken)!, generation, request.ActualEncryptedLength,
                         request.ChunkCount, request.ExpectedRevision);

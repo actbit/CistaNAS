@@ -293,7 +293,7 @@ public sealed record E2eeFinalizeFileRequest(
     int? ChunkCount = null,
     long? ExpectedRevision = null,
     Guid? OperationId = null,
-    long? ExpectedContentGeneration = null);
+    long? ExpectedContentGeneration = null, Guid? ExpectedAuthorityEpoch = null);
 public sealed record E2eeListFilesResponse(IReadOnlyList<E2eeFileEntry> Files, long Revision = 0);
 public sealed record E2eeListEntriesResponse(
     IReadOnlyList<E2eeFileEntry> Files,

@@ -15,17 +15,26 @@ public sealed class CistaNasApiClient
     public static bool IsGroupVolume(string volumeName) => CistaNasApiClientGroupRoutes.IsGroupVolume(volumeName);
     internal readonly HttpClient _http;
     private readonly ConcurrentDictionary<string, bool> _groupTransportVersions = new(StringComparer.Ordinal);
-    private readonly ConcurrentDictionary<string, byte> _saveReceiptVolumes = new(StringComparer.Ordinal);
+    private readonly ConcurrentDictionary<string, Guid> _saveReceiptVolumes = new(StringComparer.Ordinal);
 
     public bool SupportsSaveReceipts(string volumeName) => _saveReceiptVolumes.ContainsKey(volumeName);
+    public Guid? GetSaveAuthorityEpoch(string volumeName)
+        => _saveReceiptVolumes.TryGetValue(volumeName, out var epoch) && epoch != Guid.Empty ? epoch : null;
 
     internal void ObserveSaveReceipts(string volumeName, HttpResponseMessage response)
     {
-        if (response.Headers.TryGetValues(E2eeTransferProtocol.SaveReceiptVersionHeader, out var values)
-            && values.FirstOrDefault() == "1")
-            _saveReceiptVolumes.TryAdd(volumeName, 0);
+        if (response.Headers.TryGetValues(E2eeTransferProtocol.SaveReceiptVersionHeader, out var versions)
+            && versions.FirstOrDefault() == "1")
+        {
+            Guid epoch = Guid.Empty;
+            if (response.Headers.TryGetValues(E2eeTransferProtocol.SaveAuthorityEpochHeader, out var epochs)
+                && (!Guid.TryParseExact(epochs.FirstOrDefault(), "N", out epoch) || epoch == Guid.Empty))
+                throw new InvalidDataException("Invalid E2EE save authority epoch.");
+            _saveReceiptVolumes[volumeName] = epoch;
+        }
         else _saveReceiptVolumes.TryRemove(volumeName, out _);
     }
+
     private static readonly JsonSerializerOptions JsonOpts = new() { PropertyNamingPolicy = JsonNamingPolicy.CamelCase };
 
     public CistaNasApiClient(HttpClient http)
@@ -378,11 +387,11 @@ public sealed class CistaNasApiClient
     }
 
     public async Task<long?> FinalizeFileAsync(string volumeName, string fileId, long actualLength, string writeLeaseToken, int? chunkCount = null, long? expectedRevision = null,
-        Guid? operationId = null, long? expectedContentGeneration = null)
+        Guid? operationId = null, long? expectedContentGeneration = null, Guid? expectedAuthorityEpoch = null)
     {
         if (expectedRevision is null && IsGroupTransportVolume(volumeName))
             throw new ArgumentException("操作対象を確認した時点の expectedRevision が必要です。", nameof(expectedRevision));
-        var req = new { actualEncryptedLength = actualLength, chunkCount, expectedRevision, operationId, expectedContentGeneration };
+        var req = new { actualEncryptedLength = actualLength, chunkCount, expectedRevision, operationId, expectedContentGeneration, expectedAuthorityEpoch };
         string path = CistaNasApiClientGroupRoutes.FileRoute(this,
             volumeName,
             $"files/{Uri.EscapeDataString(fileId)}/finalize",
@@ -391,7 +400,7 @@ public sealed class CistaNasApiClient
             path) { Content = JsonContent.Create(req, options: JsonOpts) };
         request.Headers.Add("X-CistaNAS-Write-Lease", writeLeaseToken);
         using var res = await _http.SendAsync(request);
-        res.EnsureSuccessStatusCode();
+        await E2eeTransferProtocol.CheckResponseAsync(res, CancellationToken.None);
         if (operationId is Guid sent &&
             (!res.Headers.TryGetValues(E2eeTransferProtocol.CommittedSaveIdHeader, out var receipt)
              || !string.Equals(receipt.FirstOrDefault(), sent.ToString("N"), StringComparison.Ordinal)))
@@ -403,11 +412,12 @@ public sealed class CistaNasApiClient
 
     // Only for newly staged files: visibility in the listing proves the server committed it.
     public async Task<long?> FinalizeNewFileAsync(string volumeName, string fileId, long actualLength, string writeLeaseToken, int chunkCount, long? expectedRevision = null,
-        Guid? operationId = null)
+        Guid? operationId = null, Guid? expectedAuthorityEpoch = null)
     {
-        if (operationId is null && SupportsSaveReceipts(volumeName)) operationId = Guid.NewGuid();
+        if (operationId is null && (expectedAuthorityEpoch.HasValue || SupportsSaveReceipts(volumeName))) operationId = Guid.NewGuid();
+        Guid? saveEpoch = operationId.HasValue ? expectedAuthorityEpoch ?? GetSaveAuthorityEpoch(volumeName) : null;
         Task<long?> SendAsync() => FinalizeFileAsync(volumeName, fileId, actualLength, writeLeaseToken,
-            chunkCount, expectedRevision, operationId, operationId.HasValue ? 0 : null);
+            chunkCount, expectedRevision, operationId, operationId.HasValue ? 0 : null, saveEpoch);
         try
         {
             try { return await SendAsync(); }

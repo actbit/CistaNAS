@@ -31,8 +31,9 @@ public sealed class E2eeFileHandle : IAsyncDisposable, IDisposable
     private bool _commitUnconfirmed;
     private PendingSave? _pendingSave;
     private bool _saveConflict;
+    private Guid? _openedSaveEpoch;
     private sealed record PendingSave(Guid Id, string FileId, string Lease, long Length, int Count,
-        long ExpectedGeneration, long? ExpectedRevision);
+        long ExpectedGeneration, long? ExpectedRevision, Guid? AuthorityEpoch);
 
     internal E2eeFileHandle(E2eeFileSystem fs, string path, string name, string? parentDirectoryId,
         E2eeFileEntry? entry, bool writable, bool truncateAtOpen)
@@ -43,6 +44,7 @@ public sealed class E2eeFileHandle : IAsyncDisposable, IDisposable
         _parentDirectoryId = parentDirectoryId;
         _entry = entry?.CopyForHandle();
         _writable = writable;
+        _openedSaveEpoch = fs.Api.GetSaveAuthorityEpoch(fs.VolumeNameValue);
         _length = entry is null ? 0 : E2eeCrypto.ComputePlainSize(entry.EncryptedLength, entry.ChunkCount);
         _initialLength = _length;
         _initialChunkCount = entry?.ChunkCount ?? 0;
@@ -380,6 +382,7 @@ public sealed class E2eeFileHandle : IAsyncDisposable, IDisposable
                     encryptedName, encryptedLength, chunkCount, 0, null, null, _parentDirectoryId);
             }
 
+            Guid? createSaveEpoch = _fs.Api.GetSaveAuthorityEpoch(_fs.VolumeNameValue);
             for (int index = 0; index < chunkCount; index++)
             {
                 byte[] chunk = _dirtyChunks[index];
@@ -395,7 +398,7 @@ public sealed class E2eeFileHandle : IAsyncDisposable, IDisposable
             try
             {
                 generation = await _fs.Api.FinalizeNewFileAsync(_fs.VolumeNameValue, fileId, encryptedLength, lease!, chunkCount, revision,
-                    _fs.Api.SupportsSaveReceipts(_fs.VolumeNameValue) ? Guid.NewGuid() : null);
+                    _fs.Api.SupportsSaveReceipts(_fs.VolumeNameValue) ? Guid.NewGuid() : null, createSaveEpoch);
             }
             catch (HttpRequestException ex) when (ex.StatusCode == System.Net.HttpStatusCode.Conflict)
             {
@@ -403,6 +406,7 @@ public sealed class E2eeFileHandle : IAsyncDisposable, IDisposable
                 throw;
             }
             _commitUnconfirmed = false;
+            _openedSaveEpoch = createSaveEpoch;
             _entry = new E2eeFileEntry
             {
                 FileId = fileId,
@@ -445,6 +449,9 @@ public sealed class E2eeFileHandle : IAsyncDisposable, IDisposable
         string fileId = _entry!.FileId;
         var remote = await _fs.FindRemoteFileAsync(fileId, ct);
         bool usesReceipts = _fs.Api.SupportsSaveReceipts(_fs.VolumeNameValue);
+        Guid? currentSaveEpoch = _fs.Api.GetSaveAuthorityEpoch(_fs.VolumeNameValue);
+        if (_openedSaveEpoch != currentSaveEpoch)
+            throw new IOException("Catalog authority changed after this file was opened. Reopen it before writing.");
         if (usesReceipts && (remote is null || remote.ContentGeneration != _entry.ContentGeneration))
             throw new IOException("The file changed after this handle was opened.");
         if (remote is not null)
@@ -495,7 +502,7 @@ public sealed class E2eeFileHandle : IAsyncDisposable, IDisposable
         if (usesReceipts)
         {
             _pendingSave = new(Guid.NewGuid(), fileId, lease, encryptedLength, chunkCount,
-                _entry.ContentGeneration, expectedRevision);
+                _entry.ContentGeneration, expectedRevision, currentSaveEpoch);
             await ReconcilePendingSaveAsync();
             return;
         }
@@ -521,7 +528,12 @@ public sealed class E2eeFileHandle : IAsyncDisposable, IDisposable
         try
         {
             generation = await _fs.Api.FinalizeFileAsync(_fs.VolumeNameValue, pending.FileId, pending.Length,
-                pending.Lease, pending.Count, pending.ExpectedRevision, pending.Id, pending.ExpectedGeneration);
+                pending.Lease, pending.Count, pending.ExpectedRevision, pending.Id, pending.ExpectedGeneration, pending.AuthorityEpoch);
+        }
+        catch (E2eeSaveAuthorityChangedException)
+        {
+            _saveConflict = true;
+            throw;
         }
         catch (HttpRequestException ex) when (ex.StatusCode == System.Net.HttpStatusCode.Conflict)
         {

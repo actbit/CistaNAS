@@ -458,6 +458,7 @@ public sealed class V7TransportService
     }
 
     internal bool UsesSaveReceipts(string groupName) => _files.UsesSaveReceipts(VolumeHeader.GroupPrefix + groupName);
+    internal Guid? SaveAuthorityEpoch(string groupName) => _files.SaveAuthorityEpoch(VolumeHeader.GroupPrefix + groupName);
 
     public async Task<long> FinalizeFileAsync(
         string groupName, string username, string fileId,

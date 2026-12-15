@@ -170,7 +170,11 @@ public static class V5Endpoints
             {
                 var result = await service.CreateFileAsync(groupName, CurrentUsername(ctx), request, ctx.RequestAborted);
                 if (service.UsesSaveReceipts(groupName))
+                {
                     ctx.Response.Headers[CistaNAS.Shared.Crypto.E2eeTransferProtocol.SaveReceiptVersionHeader] = "1";
+                    if (service.SaveAuthorityEpoch(groupName) is Guid epoch)
+                        ctx.Response.Headers[CistaNAS.Shared.Crypto.E2eeTransferProtocol.SaveAuthorityEpochHeader] = epoch.ToString("N");
+                }
                 return result;
             }));
 
@@ -180,7 +184,11 @@ public static class V5Endpoints
             {
                 var result = await service.ListFilesAsync(groupName, CurrentUsername(ctx), ctx.RequestAborted);
                 if (service.UsesSaveReceipts(groupName))
+                {
                     ctx.Response.Headers[CistaNAS.Shared.Crypto.E2eeTransferProtocol.SaveReceiptVersionHeader] = "1";
+                    if (service.SaveAuthorityEpoch(groupName) is Guid epoch)
+                        ctx.Response.Headers[CistaNAS.Shared.Crypto.E2eeTransferProtocol.SaveAuthorityEpochHeader] = epoch.ToString("N");
+                }
                 return result;
             }));
 
@@ -190,7 +198,11 @@ public static class V5Endpoints
             {
                 var result = await service.ListEntriesAsync(groupName, CurrentUsername(ctx), ctx.RequestAborted);
                 if (service.UsesSaveReceipts(groupName))
+                {
                     ctx.Response.Headers[CistaNAS.Shared.Crypto.E2eeTransferProtocol.SaveReceiptVersionHeader] = "1";
+                    if (service.SaveAuthorityEpoch(groupName) is Guid epoch)
+                        ctx.Response.Headers[CistaNAS.Shared.Crypto.E2eeTransferProtocol.SaveAuthorityEpochHeader] = epoch.ToString("N");
+                }
                 return result;
             }));
 
@@ -390,6 +402,8 @@ public static class V5Endpoints
         catch (E2eeWriteLeaseException ex) { return Results.Json(new { error = ex.Message }, statusCode: ex.StatusCode); }
         catch (E2eeReadIntegrityException ex)
         { return Results.Conflict(new { code = V5TransferProtocol.ReadIntegrityChanged, error = ex.Message }); }
+        catch (CistaNAS.Shared.Crypto.E2eeSaveAuthorityChangedException ex)
+        { return Results.Conflict(new { code = CistaNAS.Shared.Crypto.E2eeTransferProtocol.SaveAuthorityChanged, error = ex.Message }); }
         catch (E2eeCatalogConflictException ex) { return Results.Conflict(new { error = ex.Message }); }
         catch (UnauthorizedAccessException ex) { return Results.Json(new { error = ex.Message }, statusCode: 403); }
         catch (FileNotFoundException ex) { return Results.NotFound(new { error = ex.Message }); }
@@ -409,6 +423,8 @@ public static class V5Endpoints
         catch (E2eeWriteLeaseException ex) { return Results.Json(new { error = ex.Message }, statusCode: ex.StatusCode); }
         catch (E2eeReadIntegrityException ex)
         { return Results.Conflict(new { code = V5TransferProtocol.ReadIntegrityChanged, error = ex.Message }); }
+        catch (CistaNAS.Shared.Crypto.E2eeSaveAuthorityChangedException ex)
+        { return Results.Conflict(new { code = CistaNAS.Shared.Crypto.E2eeTransferProtocol.SaveAuthorityChanged, error = ex.Message }); }
         catch (E2eeCatalogConflictException ex) { return Results.Conflict(new { error = ex.Message }); }
         catch (UnauthorizedAccessException ex) { return Results.Json(new { error = ex.Message }, statusCode: 403); }
         catch (FileNotFoundException ex) { return Results.NotFound(new { error = ex.Message }); }

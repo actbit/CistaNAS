@@ -32,10 +32,38 @@ public sealed class E2eeNewUploadReceiptTests
         Assert.Equal(0, handler.Unexpected);
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task StaleAuthorityRefusalIsNotRetriedOrTreatedAsSuccess(bool browser)
+    {
+        using var handler = new SaveReceiptFixture { RejectEpoch = true };
+        using var http = new HttpClient(handler) { BaseAddress = new Uri("http://test/") };
+        if (browser)
+        {
+            var api = new CistaNAS.Wasm.Services.E2eeApiClient(http);
+            var entry = await api.CreateFileAsync("vol", "name", 64, 1);
+            await Assert.ThrowsAsync<E2eeSaveAuthorityChangedException>(() =>
+                api.FinalizeNewFileAsync("vol", entry.FileId, 64, entry.WriteLeaseToken!, 1));
+        }
+        else
+        {
+            var api = new CistaNAS.Client.Api.CistaNasApiClient(http);
+            var (id, token) = await api.CreateFileAsync("vol", "name", 64, 1);
+            await Assert.ThrowsAsync<E2eeSaveAuthorityChangedException>(() =>
+                api.FinalizeNewFileAsync("vol", id, 64, token, 1));
+        }
+        Assert.Equal(1, handler.FinalizeRequests);
+        Assert.Equal(0, handler.Published);
+        Assert.Equal(0, handler.Unexpected);
+    }
+
     private sealed class SaveReceiptFixture : HttpMessageHandler
     {
         private string? _firstBody;
+        private static readonly Guid Epoch = Guid.Parse("40b56893b32a4025bfc09b197e9d143b");
         internal int FinalizeRequests, Published, Unexpected;
+        internal bool RejectEpoch { get; init; }
         protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
         {
             string path = request.RequestUri!.AbsolutePath;
@@ -47,6 +75,7 @@ public sealed class E2eeNewUploadReceiptTests
                         writeLeaseToken = "fixture-lease", uploadPending = true }),
                 };
                 response.Headers.Add(E2eeTransferProtocol.SaveReceiptVersionHeader, "1");
+                response.Headers.Add(E2eeTransferProtocol.SaveAuthorityEpochHeader, Epoch.ToString("N"));
                 return response;
             }
             if (request.Method == HttpMethod.Patch && path.Contains("/finalize-file/", StringComparison.Ordinal))
@@ -56,7 +85,13 @@ public sealed class E2eeNewUploadReceiptTests
                 Guid id = payload.RootElement.GetProperty("operationId").GetGuid();
                 Assert.NotEqual(Guid.Empty, id);
                 Assert.Equal(0, payload.RootElement.GetProperty("expectedContentGeneration").GetInt64());
+                Assert.Equal(Epoch, payload.RootElement.GetProperty("expectedAuthorityEpoch").GetGuid());
                 FinalizeRequests++;
+                if (RejectEpoch)
+                    return new HttpResponseMessage(HttpStatusCode.Conflict)
+                    {
+                        Content = JsonContent.Create(new { code = E2eeTransferProtocol.SaveAuthorityChanged }),
+                    };
                 if (_firstBody is null)
                 {
                     _firstBody = body;

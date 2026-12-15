@@ -64,6 +64,12 @@ the original epoch and exact baseline, not a new epoch or a modified legacy cata
 rerun sees the same existing witness and leaves it unchanged. Do not manually remove either
 record: a mismatch is an error on mount.
 
+When the rehearsal advertises an authority epoch, the client includes it as
+`expectedAuthorityEpoch` in finalize and retains it unchanged across retries. A request from a
+different epoch receives `409 e2ee_save_authority_changed` without applying a new save. Clients
+must not retry it with a newer epoch or delete the staged file in response; reopen the volume
+and reconcile the edit first.
+
 On a rehearsal mount, the approved epoch is pinned; a DB connection that returns a different
 epoch cannot serve or save files. Dry-run collection includes both the legacy baseline and
 visible/pending DB references. Actual object deletion and old-format backups remain blocked.

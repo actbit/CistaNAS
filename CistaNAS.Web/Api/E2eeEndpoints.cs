@@ -266,7 +266,11 @@ public static class E2eeEndpoints
                 ctx.RequestAborted, fileId);
             entry.WriteLeaseToken = lease.Token;
             if (e2eeFs.UsesSaveReceipts(volumeName))
+            {
                 ctx.Response.Headers[E2eeTransferProtocol.SaveReceiptVersionHeader] = "1";
+                if (e2eeFs.SaveAuthorityEpoch(volumeName) is Guid epoch)
+                    ctx.Response.Headers[E2eeTransferProtocol.SaveAuthorityEpochHeader] = epoch.ToString("N");
+            }
             return Results.Created($"/api/v1/e2ee/{volumeName}/upload-chunk/{entry.FileId}/0", entry);
         }
         catch (FileServiceException ex)
@@ -403,6 +407,8 @@ public static class E2eeEndpoints
                 }, ctx.RequestAborted);
             return Results.Ok();
         }
+        catch (CistaNAS.Shared.Crypto.E2eeSaveAuthorityChangedException ex)
+        { return Results.Conflict(new { code = CistaNAS.Shared.Crypto.E2eeTransferProtocol.SaveAuthorityChanged, error = ex.Message }); }
         catch (E2eeCatalogConflictException ex) { return Results.Conflict(new { error = ex.Message }); }
         catch (FileServiceException ex)
         {
@@ -503,7 +509,11 @@ public static class E2eeEndpoints
         try
         {
             if (e2eeFs.UsesSaveReceipts(volumeName))
+            {
                 ctx.Response.Headers[E2eeTransferProtocol.SaveReceiptVersionHeader] = "1";
+                if (e2eeFs.SaveAuthorityEpoch(volumeName) is Guid epoch)
+                    ctx.Response.Headers[E2eeTransferProtocol.SaveAuthorityEpochHeader] = epoch.ToString("N");
+            }
             return Results.Ok(await e2eeFs.ListFilesAsync(volumeName, ctx.RequestAborted));
         }
         catch (FileServiceException ex)
@@ -517,7 +527,11 @@ public static class E2eeEndpoints
         try
         {
             if (e2eeFs.UsesSaveReceipts(volumeName))
+            {
                 ctx.Response.Headers[E2eeTransferProtocol.SaveReceiptVersionHeader] = "1";
+                if (e2eeFs.SaveAuthorityEpoch(volumeName) is Guid epoch)
+                    ctx.Response.Headers[E2eeTransferProtocol.SaveAuthorityEpochHeader] = epoch.ToString("N");
+            }
             return Results.Ok(await e2eeFs.ListEntriesAsync(volumeName, ctx.RequestAborted));
         }
         catch (FileServiceException ex)

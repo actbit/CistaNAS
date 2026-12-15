@@ -67,7 +67,7 @@ public sealed class E2eeFileTransferService(E2eeApiClient api, E2eeInterop e2ee)
                 null, ct);
             finalizeStarted = true;
             await api.FinalizeNewFileAsync(volumeName, entry.FileId,
-                E2eeCrypto.ComputeEncryptedLength(totalSize - bytesRemaining, chunkSize), writeLease, totalChunks, ct, revision);
+                E2eeCrypto.ComputeEncryptedLength(totalSize - bytesRemaining, chunkSize), writeLease, totalChunks, ct, revision, entry.SaveAuthorityEpoch);
         }
         catch (Exception ex)
         {
@@ -183,7 +183,7 @@ public sealed class E2eeFileTransferService(E2eeApiClient api, E2eeInterop e2ee)
                 groupKeysByEpoch ?? new Dictionary<int, string> { [keyContext.KeyEpoch] = keyContext.GroupKeyB64 }, ct);
             finalizeStarted = true;
             await api.FinalizeNewFileAsync(volumeName, entry.FileId,
-                E2eeCrypto.ComputeEncryptedLength(totalSize - bytesRemaining, chunkSize), writeLease, totalChunks, ct, revision);
+                E2eeCrypto.ComputeEncryptedLength(totalSize - bytesRemaining, chunkSize), writeLease, totalChunks, ct, revision, entry.SaveAuthorityEpoch);
             return entry;
         }
         catch (Exception ex)
