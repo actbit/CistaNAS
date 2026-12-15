@@ -328,6 +328,8 @@ using (var initScope = app.Services.CreateAsyncScope())
 
     // オブジェクトストレージ上の SQLite: 起動時にダウンロード（マイグレーションの前）
     var cloudSync = initScope.ServiceProvider.GetService<CloudSqliteSync>();
+    if (cloudSync is not null && builder.Configuration["e2ee-catalog-shadow-import"] is not null)
+        throw new InvalidOperationException("E2EE shadow import requires a disposable local SQLite or PostgreSQL database.");
     if (cloudSync is not null)
     {
         await cloudSync.DownloadAsync();
@@ -345,6 +347,18 @@ using (var initScope = app.Services.CreateAsyncScope())
     // EnsureCreated 由来のレガシー DB は InitialCreate をベースライン登録してから差分を適用
     var dbLogger = initScope.ServiceProvider.GetRequiredService<ILoggerFactory>().CreateLogger("DatabaseInitializer");
     await DatabaseInitializer.InitializeAsync(db, dbLogger);
+
+    // Explicit maintenance command: never selects the shadow database for serving files.
+    if (builder.Configuration["e2ee-catalog-shadow-import"] is { } shadowVolume)
+    {
+        var importStorage = initScope.ServiceProvider.GetRequiredService<IStorageProvider>();
+        var verifyChunks = builder.Configuration.GetValue<bool>("e2ee-catalog-shadow-verify-objects")
+            ? initScope.ServiceProvider.GetRequiredService<IChunkStore>() : null;
+        var result = await E2eeCatalogShadowImport.RunAsync(db, importStorage, shadowVolume, verifyChunks);
+        app.Logger.LogInformation("E2EE catalog shadow import: {Entries} entries, {Chunks} chunks, already present: {AlreadyImported}. JSON remains authoritative.",
+            result.Entries, result.Chunks, result.AlreadyImported);
+        return;
+    }
 
     // The restore command also uses Data Protection. Wait until the DB and
     // legacy key import are ready before resolving the V7 key store.
