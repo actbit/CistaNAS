@@ -2089,12 +2089,13 @@ public sealed class CistaNasFileSystem : IDokanOperations, IDisposable
 
             // A flush is one publication. Separate PATCH calls could publish
             // the first range and fail on a later range.
+            long? guard = isNew ? null : serverLength;
             if (taken.Count > 1)
-                CistaNasApiClientFiles.PatchFileBatchAsync(_api, _volumeName, ws.PlainName, taken).GetAwaiter().GetResult();
+                CistaNasApiClientFiles.PatchFileBatchAsync(_api, _volumeName, ws.PlainName, taken, minimumExistingLength: guard).GetAwaiter().GetResult();
             else
             {
                 var (off, data) = taken[0];
-                CistaNasApiClientFiles.PatchFileRangeAsync(_api, _volumeName, ws.PlainName, off, data).GetAwaiter().GetResult();
+                CistaNasApiClientFiles.PatchFileRangeAsync(_api, _volumeName, ws.PlainName, off, data, minimumExistingLength: guard).GetAwaiter().GetResult();
             }
             CommitPlainLength(ws, Math.Max(serverLength, writtenEnd), taken);
         }

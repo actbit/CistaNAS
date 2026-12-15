@@ -147,28 +147,38 @@ public static class CistaNasApiClientFiles
         return bytes;
     }
 
+    private static void SetPatchLengthGuard(HttpRequestMessage request, long? minimumExistingLength)
+    {
+        if (minimumExistingLength is long minimum)
+            request.Headers.Add("X-CistaNAS-Minimum-Existing-Length",
+                minimum.ToString(System.Globalization.CultureInfo.InvariantCulture));
+    }
+
     /// <summary>Save every dirty range in one server commit. Never fall back to separate PATCH calls.</summary>
     public static async Task PatchFileBatchAsync(this CistaNasApiClient client, string volumeName, string filePath,
-        IReadOnlyList<(long Offset, byte[] Data)> writes, CancellationToken ct = default)
+        IReadOnlyList<(long Offset, byte[] Data)> writes, CancellationToken ct = default, long? minimumExistingLength = null)
     {
         var segments = FilePatchBatchContent.Normalize(writes);
         using var content = new FilePatchBatchContent(segments);
         // The old endpoint requires an offset. Omitting it means old servers
         // reject the whole request instead of treating this as a normal write.
-        using var response = await client._http.PatchAsync(
-            $"/api/v1/files/{Uri.EscapeDataString(volumeName)}/{Uri.EscapeDataString(filePath)}", content, ct)
-            .ConfigureAwait(false);
+        using var request = new HttpRequestMessage(HttpMethod.Patch,
+            $"/api/v1/files/{Uri.EscapeDataString(volumeName)}/{Uri.EscapeDataString(filePath)}") { Content = content };
+        SetPatchLengthGuard(request, minimumExistingLength);
+        using var response = await client._http.SendAsync(request, ct).ConfigureAwait(false);
         response.EnsureSuccessStatusCode();
     }
 
     /// <summary>ファイルの一部を書き込む（差分保存）。PATCH /files/{volume}/{path}?offset=N。</summary>
-    public static async Task<FileMetadata> PatchFileRangeAsync(this CistaNasApiClient client, string volumeName, string filePath, long offset, byte[] data)
+    public static async Task<FileMetadata> PatchFileRangeAsync(this CistaNasApiClient client, string volumeName, string filePath, long offset, byte[] data, long? minimumExistingLength = null)
     {
         var http = client._http;
         var content = new ByteArrayContent(data);
         content.Headers.ContentType = new System.Net.Http.Headers.MediaTypeHeaderValue("application/octet-stream");
-        var res = await http.PatchAsync(
-            $"/api/v1/files/{Uri.EscapeDataString(volumeName)}/{Uri.EscapeDataString(filePath)}?offset={offset}", content);
+        using var request = new HttpRequestMessage(HttpMethod.Patch,
+            $"/api/v1/files/{Uri.EscapeDataString(volumeName)}/{Uri.EscapeDataString(filePath)}?offset={offset}") { Content = content };
+        SetPatchLengthGuard(request, minimumExistingLength);
+        using var res = await http.SendAsync(request);
         res.EnsureSuccessStatusCode();
         var json = await res.Content.ReadFromJsonAsync<JsonElement>();
         return new FileMetadata

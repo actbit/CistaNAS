@@ -55,17 +55,26 @@ public static class ApiEndpoints
             string fileName = PathSanitizer.SanitizeFileName(filePath);
             if (ctx.Request.ContentLength is not long len || len < 0)
                 return Results.StatusCode(StatusCodes.Status411LengthRequired);
+            long? minimumExistingLength = null;
+            if (ctx.Request.Headers.TryGetValue("X-CistaNAS-Minimum-Existing-Length", out var lengths))
+            {
+                if (lengths.Count != 1 || !long.TryParse(lengths[0], System.Globalization.NumberStyles.None,
+                    System.Globalization.CultureInfo.InvariantCulture, out long parsed))
+                    return Results.BadRequest();
+                minimumExistingLength = parsed;
+            }
             var stream = ctx.Request.Body;
             bool batch = string.Equals(ctx.Request.ContentType, FilePatchBatch.MediaType, StringComparison.OrdinalIgnoreCase);
             if (batch)
             {
                 if (offset.HasValue) return Results.BadRequest();
                 var (ranges, dataLength) = await FilePatchBatch.ReadHeaderAsync(stream, len, ctx.RequestAborted);
-                return Results.Ok(await fs.PatchBatchAsync(volumeName, fileName, ranges, stream, dataLength, ctx.RequestAborted));
+                return Results.Ok(await fs.PatchBatchAsync(volumeName, fileName, ranges, stream, dataLength, ctx.RequestAborted, minimumExistingLength));
             }
             if (offset is not long singleOffset) return Results.BadRequest();
-            return Results.Ok(await fs.PatchRangeAsync(volumeName, fileName, singleOffset, stream, len, ctx.RequestAborted));
+            return Results.Ok(await fs.PatchRangeAsync(volumeName, fileName, singleOffset, stream, len, ctx.RequestAborted, minimumExistingLength));
         }
+        catch (FileVersionConflictException) { return Results.StatusCode(StatusCodes.Status412PreconditionFailed); }
         catch (Exception ex) when (ex is VolumeException or FileServiceException or InvalidDataException or EndOfStreamException)
         { return Results.BadRequest(new { error = ex.Message }); }
     }
