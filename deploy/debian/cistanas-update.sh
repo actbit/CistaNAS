@@ -185,24 +185,36 @@ apply_release() {
     fi
     write_status "restarting" "${current_version}" "${latest_version}" true "サービスを再起動しています。" "${requested_version}"
     ln -sfnT "${RELEASE_ROOT}/${latest_version}" "${CURRENT_LINK}"
-    systemctl restart "${SERVICE_NAME}"
 
     healthy=false
-    for attempt in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30; do
-        if curl --fail --silent --max-time 5 -H "Host: ${health_host}" "${HEALTH_URL}" >/dev/null; then
-            healthy=true
-            break
-        fi
-        sleep 1
-    done
+    failure_reason="ヘルスチェックに失敗しました。"
+    if systemctl restart "${SERVICE_NAME}"; then
+        for attempt in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30; do
+            if curl --fail --silent --max-time 5 -H "Host: ${health_host}" "${HEALTH_URL}" >/dev/null; then
+                healthy=true
+                break
+            fi
+            sleep 1
+        done
+    else
+        failure_reason="更新後のサービスを起動できませんでした。"
+    fi
 
     if [[ "${healthy}" != true ]]; then
-        echo "The new release failed its health check: ${latest_version}" >&2
+        echo "The new release failed to start or pass its health check: ${latest_version}" >&2
+        rollback_message="直前の配布物がないため、自動復旧できませんでした。"
         if [[ -n "${previous_target}" && -d "${previous_target}" ]]; then
-            ln -sfnT "${previous_target}" "${CURRENT_LINK}"
-            systemctl restart "${SERVICE_NAME}" || true
+            if ln -sfnT "${previous_target}" "${CURRENT_LINK}"; then
+                if systemctl restart "${SERVICE_NAME}"; then
+                    rollback_message="直前の配布物へ戻し、再起動を要求しました。"
+                else
+                    rollback_message="直前の配布物へ戻しましたが、サービスの再起動に失敗しました。"
+                fi
+            else
+                rollback_message="直前の配布物への切り戻しに失敗しました。"
+            fi
         fi
-        write_status "apply_failed" "${current_version}" "${latest_version}" false "ヘルスチェックに失敗したため、直前の配布物へ戻しました。" "${requested_version}"
+        write_status "apply_failed" "${current_version}" "${latest_version}" false "${failure_reason}${rollback_message}" "${requested_version}"
         return 1
     fi
 
