@@ -122,6 +122,65 @@ public sealed class DesktopLogoutRegressionTests
         Assert.Equal(1, unmounted);
     }
 
+    [Theory]
+    [InlineData(false, true, 400, true, 2)]
+    [InlineData(false, false, 400, false, 2)]
+    [InlineData(true, true, 400, false, 1)]
+    [InlineData(false, true, 403, false, 1)]
+    public async Task PreviewRecoversOnlyFromAnOrdinaryAlreadyMountedVolume(
+        bool encrypted, bool serverMounted, int mountStatus, bool expectedOpened, int expectedLists)
+    {
+        using var handler = new MountedVolumeBackend(encrypted, serverMounted, (HttpStatusCode)mountStatus);
+        var vm = new MainViewModel(uri => new HttpClient(handler) { BaseAddress = uri })
+        {
+            Username = "viewer",
+            Password = "fixture",
+        };
+        bool opened = false;
+        vm.ViewerOpened += (_, source) => { opened = true; source.Dispose(); };
+        await vm.LoginCommand.ExecuteAsync(null);
+        Assert.True(vm.IsLoggedIn);
+        vm.SelectedVolume = Assert.Single(vm.Volumes);
+        Assert.False(vm.SelectedVolume.IsMounted); // No local drive.
+        vm.ShowViewer();
+        await vm.MountCommand.ExecuteAsync(null);
+        Assert.Equal(expectedOpened, opened);
+        Assert.Equal(expectedLists, handler.ListCalls);
+        Assert.Equal(1, handler.MountCalls);
+        await vm.LogoutCommand.ExecuteAsync(null);
+    }
+
+    private sealed class MountedVolumeBackend(bool encrypted, bool mounted, HttpStatusCode mountStatus) : HttpMessageHandler
+    {
+        public int ListCalls { get; private set; }
+        public int MountCalls { get; private set; }
+
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            string path = request.RequestUri!.AbsolutePath.TrimEnd('/');
+            HttpResponseMessage response;
+            if (path == "/api/v1/auth/login")
+                response = new(HttpStatusCode.OK) { Content = JsonContent.Create(new { accessToken = "fixture-token" }) };
+            else if (path == "/api/v1/volumes")
+            {
+                Assert.Equal("fixture-token", request.Headers.Authorization?.Parameter);
+                ListCalls++;
+                response = new(HttpStatusCode.OK) { Content = JsonContent.Create(new[]
+                {
+                    new { name = "sample", encryptionMode = "server", encrypted, isMounted = mounted },
+                }) };
+            }
+            else if (path == "/api/v1/volumes/sample/mount")
+            {
+                Assert.Equal("fixture-token", request.Headers.Authorization?.Parameter);
+                MountCalls++;
+                response = new(mountStatus);
+            }
+            else response = new(HttpStatusCode.NotFound);
+            return Task.FromResult(response);
+        }
+    }
+
     private sealed class DesktopBackend(string token, bool delayLogin = false, bool delayMount = false) : HttpMessageHandler
     {
         public TaskCompletionSource LoginStarted { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
