@@ -92,12 +92,27 @@ public sealed class CistaNasFileSystem : IDokanOperations, IDisposable
         private SecureBuffer? _fileKey;
         private byte[]? _fileSalt;
         private readonly object _fileKeyLock = new();
+        private bool _fileKeyDisposed;
+
+        internal FileCache CreateReadSnapshot()
+        {
+            // Copy metadata, not key buffers. A directory refresh or another
+            // writer may move the shared entry to a newer committed version.
+            lock (this)
+                return new FileCache
+                {
+                    FileId = FileId, PlainName = PlainName, PlainLength = PlainLength,
+                    ChunkCount = ChunkCount, ContentGeneration = ContentGeneration,
+                    KeyEpoch = KeyEpoch, WrappedFileKey = WrappedFileKey
+                };
+        }
 
         /// <summary>FileKey と fileSalt をスレッドセーフに設定。上書き可能（他クライアントの上書きで salt が変わった場合に再導出が必要）。</summary>
         public void SetFileKey(byte[] key, byte[] salt)
         {
             lock (_fileKeyLock)
             {
+                if (_fileKeyDisposed) return;
                 var replacement = new SecureBuffer((byte[])key.Clone());
                 _fileKey?.Dispose(); // 古いキーを VirtualUnlock + ゼロクリア
                 _fileKey = replacement; // 呼び出し側とは所有権を分離する。
@@ -124,6 +139,7 @@ public sealed class CistaNasFileSystem : IDokanOperations, IDisposable
         {
             lock (_fileKeyLock)
             {
+                _fileKeyDisposed = true;
                 _fileKey?.Dispose();
                 if (_fileSalt is not null) CryptographicOperations.ZeroMemory(_fileSalt);
                 _fileKey = null;
@@ -888,7 +904,15 @@ public sealed class CistaNasFileSystem : IDokanOperations, IDisposable
     public void Cleanup(string fileName, IDokanFileInfo info)
     {
         var context = info.Context;
-        try { CleanupCore(info); }
+        try
+        {
+            if (context is E2eeReadHandle encrypted)
+            {
+                info.Context = null;
+                encrypted.Dispose();
+            }
+            else CleanupCore(info);
+        }
         finally { if (!_isE2ee) ReleasePlainShare(context); }
     }
 
@@ -946,7 +970,8 @@ public sealed class CistaNasFileSystem : IDokanOperations, IDisposable
     public void CloseFile(string fileName, IDokanFileInfo info)
     {
         if (!_isE2ee) ReleasePlainShare(info.Context);
-        if (info.Context is WriteState or PlainReadHandle)
+        if (info.Context is E2eeReadHandle encrypted) encrypted.Dispose();
+        if (info.Context is WriteState or PlainReadHandle or E2eeReadHandle)
             info.Context = null;
     }
 
@@ -1026,7 +1051,9 @@ public sealed class CistaNasFileSystem : IDokanOperations, IDisposable
                 {
                     return OpenE2eeWriteHandle(plainName, fileId, info);
                 }
-                info.Context = fileId;
+                var metadata = GetOrCreateCache(fileId);
+                if (metadata is null) return DokanResult.FileNotFound;
+                info.Context = new E2eeReadHandle(metadata.CreateReadSnapshot());
                 return DokanResult.Success;
             }
 
@@ -1333,6 +1360,14 @@ public sealed class CistaNasFileSystem : IDokanOperations, IDisposable
         return filled;
     }
 
+    private sealed record E2eeReadHandle(FileCache Snapshot) : IDisposable
+    {
+        public void Dispose() => Snapshot.Dispose();
+    }
+
+    private static bool IsReadGenerationChanged(Exception exception)
+        => exception is E2eeReadIntegrityChangedException or V5ReadIntegrityChangedException or V7ReadIntegrityChangedException;
+
     private sealed record PlainReadHandle(string Path, Guid? EntryId = null)
     {
         public FileRangeVersion Version { get; } = new();
@@ -1374,8 +1409,9 @@ public sealed class CistaNasFileSystem : IDokanOperations, IDisposable
         }
 
         // E2EE モード: チャンクダウンロード + 復号化（ハッシュ検証付きキャッシュ）
-        if (info.Context is not string fileId)
+        if (info.Context is not E2eeReadHandle readHandle)
             return DokanResult.InvalidParameter;
+        string fileId = readHandle.Snapshot.FileId;
 
         try
         {
@@ -1383,8 +1419,7 @@ public sealed class CistaNasFileSystem : IDokanOperations, IDisposable
             var result = Task.Run(async () =>
             {
                 int localBytesRead = 0;
-                var cache = GetOrCreateCache(fileId);
-                if (cache is null) return (DokanResult.FileNotFound, 0);
+                var cache = readHandle.Snapshot;
                 long contentGeneration = cache.ContentGeneration;
 
                 // チャンク 0 から salt を抽出して fileKey を確定。
@@ -1513,7 +1548,7 @@ public sealed class CistaNasFileSystem : IDokanOperations, IDisposable
                                         contentGeneration: contentGeneration);
                                     serverHash = hi;
                                 }
-                                catch
+                                catch (Exception exception) when (!IsReadGenerationChanged(exception))
                                 {
                                     // ハッシュ検証の通信失敗時はキャッシュを信頼せず再ダウンロード
                                 }
@@ -1590,10 +1625,12 @@ public sealed class CistaNasFileSystem : IDokanOperations, IDisposable
             bytesRead = result.Item2;
             return result.Item1;
         }
-        catch (Exception exception) when (exception is V5ReadIntegrityChangedException or V7ReadIntegrityChangedException)
+        catch (Exception exception) when (IsReadGenerationChanged(exception))
         {
             RemoveFileChunksFromPool(fileId);
-            _cache.TryRemove(fileId, out _);
+            if (_cache.TryRemove(fileId, out var stale)) stale.Dispose();
+            InvalidateListingCaches();
+            Array.Clear(buffer);
             bytesRead = 0;
             return DokanResult.Unsuccessful;
         }
@@ -1706,10 +1743,16 @@ public sealed class CistaNasFileSystem : IDokanOperations, IDisposable
         }
 
         // E2EE モード: fileId から取得
+        if (info.Context is E2eeReadHandle pinned)
+        {
+            fileInfo.Length = pinned.Snapshot.PlainLength;
+            fileInfo.FileName = pinned.Snapshot.PlainName;
+            return DokanResult.Success;
+        }
         string? fileId;
         try
         {
-            fileId = info.Context as string ?? FindFileId(fileName.TrimStart('\\'));
+            fileId = FindFileId(fileName.TrimStart('\\'));
         }
         catch
         {
@@ -1806,11 +1849,18 @@ public sealed class CistaNasFileSystem : IDokanOperations, IDisposable
                 }
                 else if (_cache.TryGetValue(entry.FileId, out var cachedEntry))
                 {
-                    cachedEntry.ChunkCount = entry.ChunkCount;
-                    cachedEntry.PlainLength = plainLength;
-                    cachedEntry.ContentGeneration = entry.ContentGeneration;
-                    cachedEntry.KeyEpoch = entry.KeyEpoch;
-                    cachedEntry.WrappedFileKey = entry.WrappedFileKey;
+                    lock (cachedEntry)
+                    {
+                        // Concurrent listings must not roll the shared metadata backwards.
+                        if (entry.ContentGeneration >= cachedEntry.ContentGeneration)
+                        {
+                            cachedEntry.ChunkCount = entry.ChunkCount;
+                            cachedEntry.PlainLength = plainLength;
+                            cachedEntry.ContentGeneration = entry.ContentGeneration;
+                            cachedEntry.KeyEpoch = entry.KeyEpoch;
+                            cachedEntry.WrappedFileKey = entry.WrappedFileKey;
+                        }
+                    }
                 }
             }
 
@@ -1996,7 +2046,7 @@ public sealed class CistaNasFileSystem : IDokanOperations, IDisposable
         }
         else if (info.Context is PlainReadHandle read)
         {
-            var moved = new PlainReadHandle(target, sourceId);
+            var moved = read with { Path = target, EntryId = sourceId };
             info.Context = moved;
             MovePlainShare(read, moved, target);
         }
@@ -2568,7 +2618,7 @@ public sealed class CistaNasFileSystem : IDokanOperations, IDisposable
                 cache.ChunkCount = finalizeChunkCount;
                 cache.PlainLength = newPlainLength;
                 if (committedGeneration.HasValue)
-                    cache.ContentGeneration = committedGeneration.Value;
+                    lock (cache) cache.ContentGeneration = committedGeneration.Value;
             }
             if (committedGeneration.HasValue)
                 ws.SetContentGeneration(committedGeneration.Value);
