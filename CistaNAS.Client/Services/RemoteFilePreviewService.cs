@@ -49,7 +49,7 @@ internal sealed class RemoteFilePreviewService(CistaNasApiClient api, string vol
         var files = await CistaNasApiClientFiles.ListFilesAsync(api, volume, ct);
         var file = files.FirstOrDefault(f => string.Equals(f.Name, path, StringComparison.Ordinal))
             ?? throw new FileNotFoundException("ファイルが見つかりません。", path);
-        var version = new FileRangeVersion();
+        var version = new FileRangeVersion(file.Length);
         return new PreviewRangeStream(file.Length, async (buffer, offset, token) =>
         {
             byte[] data = await api.DownloadFileRangeAsync(volume, path, offset, buffer.Length,

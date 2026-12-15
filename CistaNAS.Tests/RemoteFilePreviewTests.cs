@@ -32,6 +32,24 @@ public sealed class RemoteFilePreviewTests
         Assert.Equal("bytes=5-7", handler.Range);
     }
 
+    [Theory]
+    [InlineData(16L)]
+    [InlineData(null)]
+    public async Task UnmountedPlainPreviewRejectsAnUnverifiableTotalLengthOnFirstRead(long? totalLength)
+    {
+        using var handler = new PreviewHandler(totalLength);
+        using var http = new HttpClient(handler) { BaseAddress = new Uri("https://unit.test") };
+        using var preview = new RemoteFilePreviewService(new CistaNasApiClient(http), "docs", null);
+        using var stream = await preview.OpenStreamAsync("movies/clip.mp4", default);
+        Assert.Equal(8, stream.Length);
+        stream.Seek(5, SeekOrigin.Begin);
+        byte[] bytes = [42, 42, 42];
+        await Assert.ThrowsAsync<IOException>(async () => { await stream.ReadAsync(bytes); });
+        Assert.Equal(new byte[] { 42, 42, 42 }, bytes);
+        Assert.Equal(5, stream.Position);
+        Assert.Equal("bytes=5-7", handler.Range);
+    }
+
     [Fact]
     public async Task PreviewRangeStreamBoundsReadsAndHonorsCancellation()
     {
@@ -231,7 +249,7 @@ public sealed class RemoteFilePreviewTests
         }
     }
 
-    private sealed class PreviewHandler : HttpMessageHandler
+    private sealed class PreviewHandler(long? totalLength = 8) : HttpMessageHandler
     {
         public string? Range { get; private set; }
         protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage req, CancellationToken ct)
@@ -248,7 +266,9 @@ public sealed class RemoteFilePreviewTests
             Assert.Equal("/api/v1/files/docs/movies/clip.mp4", Uri.UnescapeDataString(req.RequestUri.AbsolutePath));
             Range = req.Headers.Range?.ToString();
             var content = new ByteArrayContent([5, 6, 7]);
-            content.Headers.ContentRange = new System.Net.Http.Headers.ContentRangeHeaderValue(5, 7, 8);
+            content.Headers.ContentRange = totalLength is long length
+                ? new System.Net.Http.Headers.ContentRangeHeaderValue(5, 7, length)
+                : new System.Net.Http.Headers.ContentRangeHeaderValue(5, 7);
             var response = new HttpResponseMessage(HttpStatusCode.PartialContent) { Content = content };
             response.Headers.ETag = new System.Net.Http.Headers.EntityTagHeaderValue("\"preview-v1\"");
             return Task.FromResult(response);

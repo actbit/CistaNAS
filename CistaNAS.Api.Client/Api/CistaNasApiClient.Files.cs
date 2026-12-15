@@ -165,7 +165,7 @@ public static class CistaNasApiClientFiles
             range.From != offset || range.To != expectedEnd)
             throw new InvalidDataException("サーバーが要求した読み取り範囲を返しませんでした。");
         if (version is not null)
-            version.Verify(res.Headers.ETag);
+            version.Verify(res.Headers.ETag, range.Length);
         int expected = checked((int)(expectedEnd - offset + 1));
         byte[] bytes = await BoundedResponseReader.ReadAsync(res.Content, expected, ct).ConfigureAwait(false);
         if (bytes.Length != expected)
