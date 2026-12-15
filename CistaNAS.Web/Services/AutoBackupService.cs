@@ -474,6 +474,8 @@ public sealed class AutoBackupService : BackgroundService
             && (blob.Equals(_excludedSourcePrefix, StringComparison.Ordinal)
                 || blob.StartsWith(_excludedSourcePrefix + "/", StringComparison.Ordinal)))
             return true;
+        if (IsLocalCatalogLock(blob))
+            return true;
         if (IsVolumeDataBlob(blob))
             return true;
         if (blob.Contains(".tmp-", StringComparison.Ordinal)
@@ -491,6 +493,27 @@ public sealed class AutoBackupService : BackgroundService
                 return true;
         }
         return false;
+    }
+
+    private bool IsLocalCatalogLock(string blob)
+    {
+        if (_storage is not LocalStorageProvider)
+            return false;
+
+        // Legacy local catalog lock keys are empty files at catalog[-e2ee]/<volume>.
+        // Do not change lock paths: older processes must still coordinate with this one.
+        int slash = blob.IndexOf('/');
+        if (slash <= 0 || slash != blob.LastIndexOf('/') || slash == blob.Length - 1)
+            return false;
+        if (blob[..slash] is not ("catalog" or "catalog-e2ee"))
+            return false;
+
+        // These names can also be actual volume metadata under a volume named catalog.
+        if (blob[(slash + 1)..] is "volume.dat" or "volume.json" or "catalog.json" or "catalog-e2ee.json")
+            return false;
+
+        var file = new FileInfo(ResolveUnderRoot(_dataRoot, blob));
+        return file.Exists && file.Length == 0;
     }
 
     private bool IsVolumeDataBlob(string blob)
