@@ -24,6 +24,8 @@ public sealed class E2eeFileTransferService(CistaNasApiClient api, E2eeSession e
         IProgress<double>? progress = null, CancellationToken ct = default)
     {
         ct.ThrowIfCancellationRequested();
+        string? transportVolumeId = await api.ResolveChunkVolumeIdentityAsync(volumeName,
+            entry.KeyEpoch >= 1 ? e2eeSession.GetV2State(volumeName).VolumeIdString : null, ct);
         long originalPosition = output.CanSeek ? output.Position : -1;
         long originalLength = output.CanSeek ? output.Length : -1;
         try
@@ -31,14 +33,14 @@ public sealed class E2eeFileTransferService(CistaNasApiClient api, E2eeSession e
             // 先に全チャンクを復号・認証する。出力先へ書き始める前に失敗を確定させ、
             // 後続チャンクの認証失敗で部分的な保存結果を成功扱いにしない。
             if (entry.KeyEpoch >= 1)
-                await DownloadV2Async(volumeName, entry, Stream.Null, progress: null, ct);
+                await DownloadV2Async(volumeName, transportVolumeId, entry, Stream.Null, progress: null, ct);
             else
-                await DownloadV1Async(volumeName, entry, Stream.Null, progress: null, ct);
+                await DownloadV1Async(volumeName, transportVolumeId, entry, Stream.Null, progress: null, ct);
 
             if (entry.KeyEpoch >= 1)
-                await DownloadV2Async(volumeName, entry, output, progress, ct);
+                await DownloadV2Async(volumeName, transportVolumeId, entry, output, progress, ct);
             else
-                await DownloadV1Async(volumeName, entry, output, progress, ct);
+                await DownloadV1Async(volumeName, transportVolumeId, entry, output, progress, ct);
         }
         catch
         {
@@ -55,7 +57,7 @@ public sealed class E2eeFileTransferService(CistaNasApiClient api, E2eeSession e
         }
     }
 
-    private async Task DownloadV1Async(string volumeName, E2eeFileEntry entry, Stream output,
+    private async Task DownloadV1Async(string volumeName, string? transportVolumeId, E2eeFileEntry entry, Stream output,
         IProgress<double>? progress, CancellationToken ct)
     {
         long remaining = ValidatePlainLength(entry);
@@ -68,8 +70,8 @@ public sealed class E2eeFileTransferService(CistaNasApiClient api, E2eeSession e
         byte[]? fileKey = null;
         try
         {
-            (byte[] data0, int revision0, _) = await api.DownloadChunkAsync(
-                volumeName, entry.FileId, 0, ct, contentGeneration: entry.ContentGeneration);
+            (byte[] data0, int revision0, _) = await api.DownloadChunkForUnlockedVolumeAsync(
+                volumeName, transportVolumeId, entry.FileId, 0, ct, contentGeneration: entry.ContentGeneration);
             try
             {
                 if (data0.Length < E2eeCrypto.SaltSize + E2eeCrypto.ChunkOverhead)
@@ -88,8 +90,8 @@ public sealed class E2eeFileTransferService(CistaNasApiClient api, E2eeSession e
             for (int i = 1; i < entry.ChunkCount; i++)
             {
                 ct.ThrowIfCancellationRequested();
-                (byte[] enc, int revision, _) = await api.DownloadChunkAsync(
-                    volumeName, entry.FileId, i, ct, contentGeneration: entry.ContentGeneration);
+                (byte[] enc, int revision, _) = await api.DownloadChunkForUnlockedVolumeAsync(
+                    volumeName, transportVolumeId, entry.FileId, i, ct, contentGeneration: entry.ContentGeneration);
                 try
                 {
                     byte[] plain = E2eeCrypto.DecryptChunk(enc, fileKey, i, fileSalt, revision, algorithm: E2eeCrypto.ChunkAlgorithm(api.UsesChaCha20(volumeName)));
@@ -110,7 +112,7 @@ public sealed class E2eeFileTransferService(CistaNasApiClient api, E2eeSession e
     }
 
     /// <summary>crypto format v2 のダウンロード。チャンク復号にはチャンク固有 keyEpoch（アップロード時に刻印）を使う。</summary>
-    private async Task DownloadV2Async(string volumeName, E2eeFileEntry entry, Stream output,
+    private async Task DownloadV2Async(string volumeName, string? transportVolumeId, E2eeFileEntry entry, Stream output,
         IProgress<double>? progress, CancellationToken ct)
     {
         long remaining = ValidatePlainLength(entry);
@@ -132,8 +134,8 @@ public sealed class E2eeFileTransferService(CistaNasApiClient api, E2eeSession e
             fileKey = E2eeV2.UnwrapFileKey(entry.WrappedFileKey.Nonce, entry.WrappedFileKey.Ciphertext,
                 entry.WrappedFileKey.Tag, groupKey, volumeId, entry.FileId, entry.KeyEpoch);
             // チャンク 0 の先頭 16B (fileSalt) を取得
-            (byte[] data0, int revision0, int epoch0) = await api.DownloadChunkAsync(
-                volumeName, entry.FileId, 0, ct, contentGeneration: entry.ContentGeneration);
+            (byte[] data0, int revision0, int epoch0) = await api.DownloadChunkForUnlockedVolumeAsync(
+                volumeName, transportVolumeId, entry.FileId, 0, ct, contentGeneration: entry.ContentGeneration);
             try
             {
                 if (data0.Length < E2eeCrypto.SaltSize + E2eeCrypto.ChunkOverhead)
@@ -153,8 +155,8 @@ public sealed class E2eeFileTransferService(CistaNasApiClient api, E2eeSession e
             for (int i = 1; i < entry.ChunkCount; i++)
             {
                 ct.ThrowIfCancellationRequested();
-                (byte[] enc, int revision, int chunkEpoch) = await api.DownloadChunkAsync(
-                    volumeName, entry.FileId, i, ct, contentGeneration: entry.ContentGeneration);
+                (byte[] enc, int revision, int chunkEpoch) = await api.DownloadChunkForUnlockedVolumeAsync(
+                    volumeName, transportVolumeId, entry.FileId, i, ct, contentGeneration: entry.ContentGeneration);
                 try
                 {
                     var ctx = new E2eeChunkContext(volumeId, entry.FileId, i, revision,
