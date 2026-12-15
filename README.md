@@ -818,3 +818,9 @@ sanitization, streaming tokens, etc.
 ## License
 
 MIT
+
+### Optional E2EE listing metadata cache
+
+`CistaNas__E2eeCatalogCache__Mode` selects exactly one mode: `memory` (default), `redis`, or `none`. Redis requires `CistaNas__E2eeCatalogCache__RedisConnectionString`; use a private deployment-specific Redis and namespace. Set `CistaNas__E2eeCatalogCache__TtlMilliseconds` for the absolute listing freshness bound (default 1000, capped at 5000). RAM defaults to 1000 entries/32 MiB. Redis uses per-entry TTL and defaults to a 1 MiB entry limit; configure the Redis instance memory limit independently.
+
+This is for personal E2EE file/directory listings only. The shared storage catalog is authoritative; writes, authorization and generation-sensitive reads do not use cached listings. A write publishes its new revision and hash only after durable commit. Redis failure does not enable RAM mode; listings read shared storage instead. A cache SHA-256 detects corrupted snapshot bytes, not freshness or authorization. No file contents or unwrapped keys are cached here.

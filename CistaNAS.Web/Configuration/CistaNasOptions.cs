@@ -19,6 +19,7 @@ public sealed class CistaNasOptions
     public AuthOptions Auth { get; set; } = new();
     public VolumeOptions Volume { get; set; } = new();
     public BackupOptions Backup { get; set; } = new();
+    public E2eeCatalogCacheOptions E2eeCatalogCache { get; set; } = new();
     public SharingOptions Sharing { get; set; } = new();
 
     /// <summary>CistaNAS v3 互換暗号形式の設定。既存V3ボリュームの形式は変更しない。</summary>
@@ -56,7 +57,18 @@ public sealed class CistaNasOptions
     public int StreamingTokenTtlSeconds { get; set; } = 30;
 }
 
-/// <summary>HTTP/TLS終端の配置。Cloudflare等の前段プロキシ構成を明示する。</summary>
+/// <summary>Optional cache for personal E2EE catalog listings.</summary>
+public sealed class E2eeCatalogCacheOptions
+{
+    public string Mode { get; set; } = "memory";
+    public int TtlMilliseconds { get; set; } = 1000;
+    public int MaxEntries { get; set; } = 1000;
+    public int MaxBytes { get; set; } = 32 * 1024 * 1024;
+    public int MaxEntryBytes { get; set; } = 1024 * 1024;
+    public string? RedisConnectionString { get; set; }
+    public string RedisKeyPrefix { get; set; } = "cistanas:e2ee-catalog:v1";
+}
+
 public sealed class NetworkOptions
 {
     /// <summary>

@@ -35,19 +35,22 @@ public sealed class E2eeFileService
     private readonly IStorageProvider _storage;
     private readonly IChunkStore _chunkStore;
     private readonly E2eeWriteLeaseService _leases;
+    private readonly E2eeCatalogSnapshots? _snapshots;
     private static readonly TimeSpan AbandonedUploadGrace = TimeSpan.FromMinutes(2);
 
     /// <summary>ファイル単位の読み書きゲート。ダウンロード中の上書き・削除を防止。</summary>
     private static readonly ConcurrentDictionary<(string Volume, string FileId), AsyncFileGate> _fileGates = new();
     private static readonly ConcurrentDictionary<string, SemaphoreSlim> _volumeGates = new(StringComparer.Ordinal);
 
-    public E2eeFileService(VolumeService volumeService, IStorageProvider storage, IChunkStore chunkStore, IOptions<CistaNasOptions> options)
+    public E2eeFileService(VolumeService volumeService, IStorageProvider storage, IChunkStore chunkStore, IOptions<CistaNasOptions> options,
+        E2eeCatalogSnapshots? snapshots = null)
     {
         _volumeService = volumeService;
         _storage = storage;
         _chunkStore = chunkStore;
         _leases = new E2eeWriteLeaseService(storage);
         _ = options;
+        _snapshots = snapshots;
     }
 
     /// <summary>E2EE ボリュームのヘッダを取得。E2EE でなければ例外。</summary>
@@ -721,8 +724,8 @@ public sealed class E2eeFileService
     /// <summary>ファイル一覧を返す。</summary>
     public async Task<E2eeListFilesResponse> ListFilesAsync(string volumeName, CancellationToken ct = default)
     {
-        GetE2eeHeader(volumeName);
-        var catalog = await LoadCatalogAsync(volumeName, ct);
+        var header = GetE2eeHeader(volumeName);
+        var catalog = await LoadCatalogForListingAsync(volumeName, header, ct);
 
         // Catalog absence does not mean a gate is idle: deletion and queued
         // downloads may still own it. Retain gates until volume cleanup so a
@@ -738,8 +741,8 @@ public sealed class E2eeFileService
     /// </summary>
     public async Task<E2eeListEntriesResponse> ListEntriesAsync(string volumeName, CancellationToken ct = default)
     {
-        GetE2eeHeader(volumeName);
-        var catalog = await LoadCatalogAsync(volumeName, ct);
+        var header = GetE2eeHeader(volumeName);
+        var catalog = await LoadCatalogForListingAsync(volumeName, header, ct);
         return new E2eeListEntriesResponse(
             catalog.Files.Values.Where(f => !f.UploadPending).OrderBy(f => f.CreatedAt).ToArray(),
             catalog.Directories.Values.OrderBy(d => d.CreatedAt).ToArray(),
@@ -1222,12 +1225,53 @@ public sealed class E2eeFileService
     internal async Task<bool> HasLegacyFilesAsync(string volumeName, CancellationToken ct)
         => (await LoadCatalogAsync(volumeName, ct)).Files.Values.Any(f => !f.UploadPending && f.KeyEpoch == 0);
 
+    private string? SnapshotKey(string volumeName, VolumeHeader header)
+    {
+        if (_snapshots is null || header.IsGroupE2ee || header.RequiresGroupTransport
+            || volumeName.StartsWith(VolumeHeader.GroupPrefix, StringComparison.Ordinal)
+            || string.IsNullOrEmpty(header.VolumeId)) return null;
+        try { return E2eeCatalogSnapshots.CacheKey(_storage.RecoveryIdentity, volumeName, header.VolumeId); }
+        catch (NotSupportedException) { return null; }
+    }
+
+    private async Task<E2eeCatalog> LoadCatalogForListingAsync(string volumeName, VolumeHeader header, CancellationToken ct)
+    {
+        string? key = SnapshotKey(volumeName, header);
+        if (key is null) return await LoadCatalogAsync(volumeName, ct);
+
+        E2eeCatalog? verified = null;
+        var snapshot = await _snapshots!.ReadAsync(key, async deadline =>
+        {
+            byte[] json = await ReadCatalogBytesAsync(volumeName, deadline);
+            return E2eeCatalogSnapshot.Create(ParseCatalog(json).Revision, json);
+        }, candidate =>
+        {
+            try
+            {
+                var catalog = ParseCatalog(candidate.Json);
+                if (catalog.Revision != candidate.Revision) return false;
+                verified = catalog;
+                return true;
+            }
+            catch (InvalidDataException) { return false; }
+        }, ct);
+        return verified ?? ParseCatalog(snapshot.Json);
+    }
+
     private async Task<E2eeCatalog> LoadCatalogAsync(string volumeName, CancellationToken ct)
+        => ParseCatalog(await ReadCatalogBytesAsync(volumeName, ct));
+
+    private async Task<byte[]> ReadCatalogBytesAsync(string volumeName, CancellationToken ct)
     {
         byte[]? data = await _storage.ReadAsync($"{volumeName}/catalog-e2ee.json", ct);
         if (data is null)
             throw new InvalidDataException(
                 $"E2EE ボリューム '{volumeName}' のカタログが見つかりません。空カタログとして扱わず、バックアップから復元してください。");
+        return data;
+    }
+
+    private static E2eeCatalog ParseCatalog(byte[] data)
+    {
         try
         {
             var catalog = JsonSerializer.Deserialize<E2eeCatalog>(data, JsonOptions);
@@ -1247,8 +1291,23 @@ public sealed class E2eeFileService
         catalog.Revision = checked(catalog.Revision + 1);
         using var ms = new MemoryStream();
         JsonSerializer.Serialize(ms, catalog, JsonOptions);
+        // Object-storage SDKs may close an uploaded stream. Capture the owned bytes first.
+        ReadOnlyMemory<byte> serialized = _snapshots is null
+            ? ReadOnlyMemory<byte>.Empty
+            : ms.GetBuffer().AsMemory(0, checked((int)ms.Length));
         ms.Position = 0;
         await _storage.WriteAtomicAsync($"{volumeName}/catalog-e2ee.json", ms, ct);
+
+        // Cache work is post-commit. A cache outage must not fail a durable write.
+        if (_snapshots is not null)
+        {
+            string? key = null;
+            try { key = SnapshotKey(volumeName, GetE2eeHeader(volumeName)); }
+            catch (VolumeException) { /* Volume locked after the durable catalog commit. */ }
+            catch (FileServiceException) { /* Volume no longer supports this cache. */ }
+            if (key is not null)
+                await _snapshots.CommittedAsync(key, catalog.Revision, serialized);
+        }
     }
 
     private static void ValidateDirectoryId(string? id, bool allowNull)

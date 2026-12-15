@@ -885,3 +885,9 @@ nonce・タグ・AAD改ざん、欠損・途中切断チャンクの拒否、原
 ## ライセンス
 
 MIT
+
+### E2EE一覧メタデータのキャッシュ
+
+`CistaNas__E2eeCatalogCache__Mode` は `memory`（既定）、`redis`、`none` の排他設定です。Redisには `CistaNas__E2eeCatalogCache__RedisConnectionString` が必要です。専用の非公開Redisと名前空間を使用してください。`CistaNas__E2eeCatalogCache__TtlMilliseconds` は一覧キャッシュの絶対有効期間（既定1000、上限5000）です。RAMの既定上限は1000件・32 MiB、Redisは1件1 MiBとTTLが既定です。Redis全体のメモリ上限はRedis側で設定してください。
+
+対象は個人E2EEのファイル・フォルダ一覧だけです。共有ストレージ上の台帳が正本で、書き込み・認可・世代付きチャンク読み出しにキャッシュを使いません。保存確定後に世代とハッシュを通知します。Redis障害時はRAMに切り替えず正本を読みます。SHA-256はキャッシュ内容の破損検知用で、最新性や認可を保証しません。ファイル本体や復号鍵はキャッシュしません。
