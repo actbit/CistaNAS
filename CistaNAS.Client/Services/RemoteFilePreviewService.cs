@@ -99,7 +99,7 @@ internal sealed class RemoteFilePreviewService(CistaNasApiClient api, string vol
     {
         private readonly CancellationTokenSource _stop = CancellationTokenSource.CreateLinkedTokenSource(lifetime);
         private readonly TimeSpan _maxAge = readAheadLifetime ?? TimeSpan.FromSeconds(1);
-        private readonly TimeProvider _clock = timeProvider ?? TimeProvider.System;
+        private readonly ReadAheadWindow _ahead = new(readAheadLifetime ?? TimeSpan.FromSeconds(1), timeProvider);
         private readonly object _state = new();
         private readonly SemaphoreSlim _reads = new(1, 1);
         private long _position;
@@ -107,10 +107,6 @@ internal sealed class RemoteFilePreviewService(CistaNasApiClient api, string vol
         private long _windowVersion;
         private volatile bool _disposed;
         private CancellationTokenSource? _activeRead;
-        private byte[]? _ahead;
-        private long _aheadStart;
-        private int _aheadLength;
-        private long _fetchedAt;
         public override bool CanRead => !_disposed;
         public override bool CanSeek => !_disposed;
         public override bool CanWrite => false;
@@ -160,14 +156,10 @@ internal sealed class RemoteFilePreviewService(CistaNasApiClient api, string vol
                         windowVersion = _windowVersion;
                         count = (int)Math.Min(Math.Min(buffer.Length, RangeSize), Math.Max(0L, length - offset));
                         if (count == 0) return 0;
-                        if (_ahead is not null && _clock.GetElapsedTime(_fetchedAt) >= _maxAge) ClearAhead();
-                        if (_ahead is not null && offset >= _aheadStart && offset - _aheadStart < _aheadLength)
+                        int cached = _ahead.CopyAvailable(offset, buffer.Span[..count], clearWhenConsumed: true);
+                        if (cached > 0)
                         {
-                            int start = (int)(offset - _aheadStart);
-                            int cached = Math.Min(count, _aheadLength - start);
-                            _ahead.AsMemory(start, cached).CopyTo(buffer);
                             _position += cached;
-                            if (start + cached == _aheadLength) ClearAhead();
                             return cached;
                         }
                         int windowSize = _maxAge > TimeSpan.Zero ? Math.Min(readAheadBytes, RangeSize) : 0;
@@ -190,10 +182,7 @@ internal sealed class RemoteFilePreviewService(CistaNasApiClient api, string vol
                             target[..count].CopyTo(buffer);
                             if (windowVersion == _windowVersion)
                             {
-                                _ahead = pending;
-                                _aheadStart = offset;
-                                _aheadLength = bytes;
-                                _fetchedAt = _clock.GetTimestamp();
+                                _ahead.Replace(pending, offset, bytes, pooled: true);
                                 pending = null;
                             }
                         }
@@ -255,12 +244,7 @@ internal sealed class RemoteFilePreviewService(CistaNasApiClient api, string vol
             catch (ObjectDisposedException) { /* The previous read already completed. */ }
         }
 
-        private void ClearAhead()
-        {
-            if (_ahead is not null) ArrayPool<byte>.Shared.Return(_ahead, clearArray: true);
-            _ahead = null;
-            _aheadLength = 0;
-        }
+        private void ClearAhead() => _ahead.Clear();
 
         public override void Flush() { }
         public override void SetLength(long value) => throw new NotSupportedException();
