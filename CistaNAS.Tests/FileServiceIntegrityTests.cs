@@ -18,6 +18,43 @@ namespace CistaNAS.Tests;
 public sealed class FileServiceIntegrityTests(ITestOutputHelper output)
 {
     [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task GuardedPatch_RejectsShortenedFile_ButAllowsConcurrentGrowth(bool chunked)
+    {
+        await using var fixture = await Fixture.CreateAsync(chunked, encrypted: false);
+        const string name = "tail.bin";
+        await fixture.UploadAsync(name, [1, 2, 3, 4]);
+        var builder = WebApplication.CreateBuilder();
+        builder.Configuration["AllowedHosts"] = "127.0.0.1";
+        builder.WebHost.UseUrls("http://127.0.0.1:0");
+        builder.Services.AddSingleton(fixture.Files);
+        await using var app = builder.Build();
+        app.MapPatch("/api/v1/files/{volumeName}/{*filePath}",
+            (string volumeName, string filePath, long? offset, HttpContext ctx, FileService fs) =>
+                ApiEndpoints.ApplyFilePatchAsync(volumeName, filePath, offset, ctx, fs));
+        await app.StartAsync();
+        using var http = new HttpClient(new SocketsHttpHandler { UseProxy = false }) { BaseAddress = new Uri(app.Urls.Single()) };
+        var client = new CistaNAS.Client.Api.CistaNasApiClient(http);
+
+        await fixture.UploadAsync(name, [1, 2]);
+        var single = await Assert.ThrowsAsync<HttpRequestException>(() =>
+            CistaNAS.Client.Api.CistaNasApiClientFiles.PatchFileRangeAsync(client, fixture.Volume, name, 3, [99], minimumExistingLength: 4));
+        Assert.Equal(HttpStatusCode.PreconditionFailed, single.StatusCode);
+        var batch = await Assert.ThrowsAsync<HttpRequestException>(() =>
+            CistaNAS.Client.Api.CistaNasApiClientFiles.PatchFileBatchAsync(client, fixture.Volume, name,
+                [(0, new byte[] { 97 }), (3, new byte[] { 99 })], minimumExistingLength: 4));
+        Assert.Equal(HttpStatusCode.PreconditionFailed, batch.StatusCode);
+        Assert.Equal(new byte[] { 1, 2 }, await fixture.ReadAsync(name));
+
+        await CistaNAS.Client.Api.CistaNasApiClientFiles.PatchFileRangeAsync(client, fixture.Volume, name, 2, [3, 4, 5], minimumExistingLength: 2);
+        await CistaNAS.Client.Api.CistaNasApiClientFiles.PatchFileBatchAsync(client, fixture.Volume, name,
+            [(0, new byte[] { 8 }), (2, new byte[] { 9 })], minimumExistingLength: 2);
+        await fixture.RemountAsync();
+        Assert.Equal(new byte[] { 8, 2, 9, 4, 5 }, await fixture.ReadAsync(name));
+    }
+
+    [Theory]
     [InlineData(false, false)]
     [InlineData(false, true)]
     [InlineData(true, false)]
