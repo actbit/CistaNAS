@@ -318,7 +318,7 @@ public sealed class AccountService(
     public async Task ResetAccessFailedCountAsync(ApplicationUser user)
         => await userManager.ResetAccessFailedCountAsync(user);
 
-    /// <summary>パスワードを変更し、全ボリュームの KEK を再ラップ。</summary>
+    /// <summary>パスワードを変更し、サーバー暗号化ボリュームの KEK を再ラップ。E2EE の鍵は変更しない。</summary>
     public async Task<bool> ChangePasswordAsync(string username, string oldPassword, string newPassword)
     {
         var user = await userManager.FindByNameAsync(username);
