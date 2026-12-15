@@ -54,6 +54,9 @@ public sealed class AutoBackupServiceTests
                 provider,
                 NullLogger<AutoBackupService>.Instance);
 
+            // Match VolumeService: a mounted volume keeps an open writer while the snapshot copies.
+            using var mounted = new FileStream(Path.Combine(dataRoot, "volumes", "demo", "volume.dat"),
+                FileMode.Open, FileAccess.ReadWrite, FileShare.Read);
             AutoBackupStatus status = await service.RunOnceAsync();
 
             Assert.True(status.Enabled);

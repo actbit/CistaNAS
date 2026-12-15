@@ -348,7 +348,8 @@ public sealed class AutoBackupService : BackgroundService
         string sourcePath, string destinationPath, CancellationToken ct)
         => WriteSnapshotFileAsync(destinationPath, async (destination, token) =>
         {
-            await using var source = new FileStream(sourcePath, FileMode.Open, FileAccess.Read, FileShare.Read,
+            // The mounted writer stays open; backup already holds the volume I/O gate.
+            await using var source = new FileStream(sourcePath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite,
                 81920, FileOptions.Asynchronous | FileOptions.SequentialScan);
             await source.CopyToAsync(destination, token);
         }, ct);
