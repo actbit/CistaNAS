@@ -494,7 +494,11 @@ public sealed class VolumeHeader
 
     /// <summary>指定ユーザーでマスター鍵をアンラップ。失敗時 null。</summary>
     public byte[]? UnwrapMasterKey(string username, string password)
+        => UnwrapMasterKey(username, password, out _);
+
+    internal byte[]? UnwrapMasterKey(string username, string password, out bool usedPreviousWrap)
     {
+        usedPreviousWrap = false;
         if (!Encrypted) return null;
         if (!UserKeys.TryGetValue(username, out var entry)) return null;
 
@@ -505,7 +509,11 @@ public sealed class VolumeHeader
         // 全ボリュームの CommitRewrapUser 完了前・完了失敗後に旧パスワードで
         // マウントできることを保証する（KEK 分裂の防止）。
         if (entry.PreviousKdf is not null && entry.PreviousWrappedMasterKey is not null)
-            return TryUnwrapWith(username, password, entry.PreviousKdf, entry.PreviousWrappedMasterKey);
+        {
+            unwrapped = TryUnwrapWith(username, password, entry.PreviousKdf, entry.PreviousWrappedMasterKey);
+            usedPreviousWrap = unwrapped is not null;
+            return unwrapped;
+        }
 
         return null;
     }

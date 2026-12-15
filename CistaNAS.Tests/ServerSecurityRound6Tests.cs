@@ -192,6 +192,31 @@ public class ServerSecurityRound6Tests : IAsyncDisposable
         Assert.NotNull(reloaded.UnwrapMasterKey("testuser", "new-pw"));
     }
 
+    [Fact]
+    public async Task PreviousPasswordMountPreservesRecoveryWrapUntilCurrentPasswordIsProven()
+    {
+        const string vol = "previous-wrap-fallback";
+        await _volumeService.CreateAsync(vol, "testuser", "old-pw", encrypted: true);
+        await _volumeService.LockAsync(vol, "testuser");
+        var metadata = _sp.GetRequiredService<VolumeMetadataStore>();
+        var header = await metadata.LoadAsync(vol);
+        Assert.NotNull(header);
+        header.BeginRewrapUser("testuser", "old-pw", "new-pw", new KdfSpec(KdfSpec.Argon2id, 10_000, 8192, 1, 1));
+        await metadata.SaveAsync(vol, header);
+
+        await _volumeService.MountAsync(vol, "testuser", "old-pw");
+        await _volumeService.LockAsync(vol, "testuser");
+        var afterFallback = await metadata.LoadAsync(vol);
+        Assert.NotNull(afterFallback?.UserKeys["testuser"].PreviousWrappedMasterKey);
+        await _volumeService.MountAsync(vol, "testuser", "old-pw");
+        await _volumeService.LockAsync(vol, "testuser");
+
+        await _volumeService.MountAsync(vol, "testuser", "new-pw");
+        var afterCurrent = await metadata.LoadAsync(vol);
+        Assert.NotNull(afterCurrent);
+        Assert.Null(afterCurrent.UserKeys["testuser"].PreviousWrappedMasterKey);
+    }
+
     public async ValueTask DisposeAsync()
     {
         foreach (var v in await _volumeService.ListAllAsync())
