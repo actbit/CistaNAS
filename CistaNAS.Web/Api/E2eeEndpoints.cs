@@ -332,6 +332,10 @@ public static class E2eeEndpoints
         {
             return Results.NotFound(new { error = ex.Message });
         }
+        catch (VolumeException ex)
+        {
+            return Results.Json(new { error = ex.Message }, statusCode: StatusCodes.Status423Locked);
+        }
         catch (E2eeReadIntegrityException ex)
         {
             return Results.Conflict(new { code = E2eeTransferProtocol.ReadIntegrityChanged, error = ex.Message });
@@ -353,6 +357,10 @@ public static class E2eeEndpoints
             return hash is not null
                 ? Results.Ok(new { hash, revision })
                 : Results.NotFound(new { error = "チャンクハッシュが見つかりません。" });
+        }
+        catch (VolumeException ex)
+        {
+            return Results.Json(new { error = ex.Message }, statusCode: StatusCodes.Status423Locked);
         }
         catch (E2eeReadIntegrityException ex)
         {
