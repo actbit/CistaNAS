@@ -1,3 +1,6 @@
+using System.Net.Http.Headers;
+using System.Net.Http.Json;
+using CistaNAS.Client.Api;
 using System.Net;
 using CistaNAS.Client.Services;
 
@@ -5,6 +8,59 @@ namespace CistaNAS.Tests;
 
 public sealed class PreviewReadAheadTests
 {
+    [Fact]
+    public async Task StandardPlaybackGroupsSmallRangesAndKeepsIfMatchAfterSeeking()
+    {
+        using var handler = new StandardVideoHandler();
+        using var http = new HttpClient(handler) { BaseAddress = new Uri("https://unit.test") };
+        using var preview = new RemoteFilePreviewService(new CistaNasApiClient(http), "docs", null);
+        using var stream = await preview.OpenStreamAsync("clip.mp4", default);
+        var bytes = new byte[4096];
+        await stream.ReadExactlyAsync(bytes);
+        Assert.Equal(0, bytes[0]);
+        await stream.ReadExactlyAsync(bytes);
+        Assert.Equal(4096 % 251, bytes[0]);
+        Assert.Equal(1, handler.RangeRequests);
+
+        stream.Seek(400_000, SeekOrigin.Begin);
+        await Assert.ThrowsAsync<IOException>(async () => await stream.ReadExactlyAsync(bytes));
+        Assert.Equal(2, handler.RangeRequests);
+        Assert.Equal(400_000, stream.Position);
+    }
+
+    private sealed class StandardVideoHandler : HttpMessageHandler
+    {
+        private const int Length = 500_000;
+        public int RangeRequests { get; private set; }
+
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
+        {
+            if (request.RequestUri!.AbsolutePath == "/api/v1/files/docs/")
+                return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = JsonContent.Create(new { files = new[] {
+                        new { name = "clip.mp4", length = Length, createdAt = DateTimeOffset.UnixEpoch, modifiedAt = DateTimeOffset.UnixEpoch } } })
+                });
+            RangeRequests++;
+            var range = Assert.Single(request.Headers.Range!.Ranges);
+            if (RangeRequests == 2)
+            {
+                Assert.Equal(400_000, range.From);
+                Assert.Equal(((char)34 + "generation-one" + (char)34), Assert.Single(request.Headers.IfMatch).Tag);
+                return Task.FromResult(new HttpResponseMessage(HttpStatusCode.PreconditionFailed));
+            }
+            Assert.Empty(request.Headers.IfMatch);
+            Assert.Equal(0, range.From);
+            Assert.Equal(128 * 1024 - 1, range.To);
+            byte[] bytes = Enumerable.Range(0, 128 * 1024).Select(i => (byte)(i % 251)).ToArray();
+            var content = new ByteArrayContent(bytes);
+            content.Headers.ContentRange = new ContentRangeHeaderValue(0, bytes.Length - 1, Length);
+            var response = new HttpResponseMessage(HttpStatusCode.PartialContent) { Content = content };
+            response.Headers.ETag = new EntityTagHeaderValue(((char)34 + "generation-one" + (char)34));
+            return Task.FromResult(response);
+        }
+    }
+
     [Fact]
     public async Task VideoReadAheadRevalidatesAfterAbsoluteTtlEvenWhenRecentlyRead()
     {

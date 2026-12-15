@@ -48,12 +48,13 @@ internal sealed class RemoteFilePreviewService(CistaNasApiClient api, string vol
     public async Task<Stream> OpenStreamAsync(string path, CancellationToken ct)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
+        int readAhead = IsVideo(path) ? 128 * 1024 : 0;
+        TimeSpan freshness = VideoReadAheadLifetime(Environment.GetEnvironmentVariable(VideoReadAheadTtlSetting));
         if (e2ee is not null)
         {
             var handle = await e2ee.OpenFileAsync(path, ct: ct);
             return new PreviewRangeStream(handle.Length, handle.ReadAsync, handle.Dispose, ct,
-                readAheadBytes: IsVideo(path) ? 128 * 1024 : 0,
-                readAheadLifetime: VideoReadAheadLifetime(Environment.GetEnvironmentVariable(VideoReadAheadTtlSetting)));
+                readAheadBytes: readAhead, readAheadLifetime: freshness);
         }
         var files = await CistaNasApiClientFiles.ListFilesAsync(api, volume, ct);
         var file = files.FirstOrDefault(f => string.Equals(f.Name, path, StringComparison.Ordinal))
@@ -65,7 +66,7 @@ internal sealed class RemoteFilePreviewService(CistaNasApiClient api, string vol
                 token, requireExactRange: true, version: version).ConfigureAwait(false);
             try { data.AsSpan().CopyTo(buffer.Span); return data.Length; }
             finally { CryptographicOperations.ZeroMemory(data); }
-        }, null, ct);
+        }, null, ct, readAheadBytes: readAhead, readAheadLifetime: freshness);
     }
 
     public async Task<SecureBuffer> ReadAsync(string relative, CancellationToken ct)
