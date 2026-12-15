@@ -51,8 +51,10 @@ jobs:
             throw 'CistaNAS.Client.exe is missing the Windows 10/11 compatibility manifest.'
           }
       - name: Windows viewer media smoke tests
+        # The Web build also publishes WASM. Keep the outer project graph serial
+        # so the direct WASM reference does not write the same obj files at once.
         run: >-
-          dotnet test CistaNAS.Tests/CistaNAS.Tests.csproj
+          dotnet test CistaNAS.Tests/CistaNAS.Tests.csproj -m:1 -p:BuildInParallel=false
           --filter "FullyQualifiedName~RemoteFilePreviewTests|FullyQualifiedName~PdfPreviewRendersTheRequestedPageWithBoundedDimensions"
           --logger "trx;LogFileName=windows-viewer.trx" --results-directory artifacts/test-results
       - name: Service and client regressions
