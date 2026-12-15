@@ -1,6 +1,7 @@
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
+using CistaNAS.Tests;
 using CistaNAS.Web.Identity;
 using CistaNAS.Web.Models;
 using CistaNAS.Web.Services;
@@ -8,6 +9,7 @@ using CistaNAS.Web.Storage;
 using CistaNAS.Web.Volume;
 using Microsoft.Data.Sqlite;
 using Microsoft.EntityFrameworkCore;
+using Npgsql;
 
 namespace CistaNAS.StorageTests;
 
@@ -15,6 +17,40 @@ public sealed class E2eeCatalogShadowImportTests
 {
     [Fact]
     public async Task ImportsLegacyChunkReferencesAndRejectsChangedSourceWithoutReplacingIt()
+    {
+        await using var connection = new SqliteConnection("Data Source=:memory:");
+        await connection.OpenAsync();
+        await CheckAsync(new DbContextOptionsBuilder<AppDbContext>().UseSqlite(connection).Options);
+    }
+
+    [SkippableFact]
+    public async Task PostgreSqlPublishesAtomicallyAndReplaysTheCommittedGeneration()
+    {
+        string? cs = Environment.GetEnvironmentVariable("CISTANAS_QA_RECEIPTS_POSTGRES");
+        if (!string.IsNullOrEmpty(cs))
+        {
+            var endpoint = new NpgsqlConnectionStringBuilder(cs);
+            Assert.Equal("127.0.0.1", endpoint.Host);
+            Assert.StartsWith("cista_receipts_qa_", endpoint.Database);
+            await CheckPostgresAsync(cs);
+            return;
+        }
+
+        var fixture = new PostgresContainerFixture();
+        try
+        {
+            await fixture.InitializeAsync();
+            Skip.IfNot(fixture.Available, fixture.LastError);
+            await CheckPostgresAsync(await fixture.CreateTestDatabaseAsync());
+        }
+        finally { await fixture.DisposeAsync(); }
+    }
+
+    private static Task CheckPostgresAsync(string connectionString)
+        => CheckAsync(new DbContextOptionsBuilder<AppDbContext>().UseNpgsql(connectionString,
+            o => o.MigrationsAssembly("CistaNAS.Web.Migrations.PostgreSql")).Options, postgres: true);
+
+    private static async Task CheckAsync(DbContextOptions<AppDbContext> options, bool postgres = false)
     {
         var root = Directory.CreateTempSubdirectory("cistanas-shadow-import-");
         try
@@ -40,11 +76,13 @@ public sealed class E2eeCatalogShadowImportTests
             await Write("catalog-e2ee.json", catalog);
             byte[] original = (await store.ReadAsync(vol + "/catalog-e2ee.json"))!;
 
-            await using var connection = new SqliteConnection("Data Source=:memory:");
-            await connection.OpenAsync();
-            await using var db = new AppDbContext(
-                new DbContextOptionsBuilder<AppDbContext>().UseSqlite(connection).Options);
-            await db.Database.EnsureCreatedAsync();
+            await using var db = new AppDbContext(options);
+            if (postgres)
+            {
+                Assert.Empty(await db.Database.GetAppliedMigrationsAsync());
+                await db.Database.MigrateAsync();
+            }
+            else await db.Database.EnsureCreatedAsync();
 
             var chunksStore = new S3ChunkStore(store);
             using var firstObject = new MemoryStream(first);
@@ -98,7 +136,12 @@ public sealed class E2eeCatalogShadowImportTests
             replacement.Chunks.Single(x => x.Index == 0).ObjectId = nextObjectId;
             await using (var fault = NewContext())
             {
-                await fault.Database.ExecuteSqlRawAsync(
+                if (postgres)
+                {
+                    await fault.Database.ExecuteSqlRawAsync("""CREATE FUNCTION fixture_fail_receipt() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'fixture failure'; END; $$;""");
+                    await fault.Database.ExecuteSqlRawAsync("""CREATE TRIGGER fail_receipt BEFORE INSERT ON "E2eeCatalogSaveReceipts" FOR EACH ROW EXECUTE FUNCTION fixture_fail_receipt();""");
+                }
+                else await fault.Database.ExecuteSqlRawAsync(
                     "CREATE TRIGGER fail_receipt BEFORE INSERT ON E2eeCatalogSaveReceipts BEGIN SELECT RAISE(ABORT, 'fixture failure'); END;");
                 await Assert.ThrowsAsync<DbUpdateException>(() =>
                     E2eeCatalogDbCommit.PublishAsync(fault, publication.Id, fileId, op, 11, replacement));
@@ -109,7 +152,8 @@ public sealed class E2eeCatalogShadowImportTests
                 Assert.Equal(11, (await beforeRetry.Set<E2eeCatalogImportedEntry>().AsNoTracking().SingleAsync()).ContentGeneration);
                 Assert.Equal(objectId, (await beforeRetry.Set<E2eeCatalogImportedChunk>().AsNoTracking().SingleAsync(x => x.Index == 0)).ObjectId);
                 Assert.Equal(0, await beforeRetry.Set<E2eeCatalogSaveReceipt>().CountAsync());
-                await beforeRetry.Database.ExecuteSqlRawAsync("DROP TRIGGER fail_receipt;");
+                if (postgres) await beforeRetry.Database.ExecuteSqlRawAsync("""DROP TRIGGER fail_receipt ON "E2eeCatalogSaveReceipts";""");
+                else await beforeRetry.Database.ExecuteSqlRawAsync("DROP TRIGGER fail_receipt;");
             }
             // A lost response retries with a new context and must return the same result.
             Assert.Equal(18, await E2eeCatalogDbCommit.PublishAsync(initial, publication.Id, fileId, op, 11, replacement));
@@ -125,8 +169,7 @@ public sealed class E2eeCatalogShadowImportTests
             Assert.Equal(nextObjectId, (await verify.Set<E2eeCatalogImportedChunk>().AsNoTracking().SingleAsync(x => x.Index == 0)).ObjectId);
             Assert.Equal(changedSource, await store.ReadAsync(vol + "/catalog-e2ee.json"));
 
-            AppDbContext NewContext() => new(
-                new DbContextOptionsBuilder<AppDbContext>().UseSqlite(connection).Options);
+            AppDbContext NewContext() => new(options);
 
             async Task Write<T>(string path, T data)
             {
