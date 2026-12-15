@@ -19,5 +19,8 @@ A rehearsal finalize requires an authenticated lease, a stable `operationId`, an
 request with the same ID and do not resubmit the chunks. The atomic DB record binds the operation
 to identity, volume, file and request parameters. The same ID with a conflicting request returns
 a conflict; a successful replay returns the previously committed file generation. Normal
-prepublication staging cannot modify the visible content or silently complete the save. This
-mode does not yet wire native clients to generate and retain that stable ID automatically.
+Prepublication staging cannot modify visible content or silently complete the save. For personal
+E2EE, the shared native file handle negotiates the capability from the catalog response. After
+an unknown finalize response, it retains the original request in memory, retries it on the next
+flush or before further writes, and checks that the response echoes the save ID. Ordinary JSON
+volumes are unaffected. V7 and other client paths still need separate end-to-end coverage.

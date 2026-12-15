@@ -56,6 +56,8 @@ public sealed class E2eeFileService
     }
 
     /// <summary>E2EE ボリュームのヘッダを取得。E2EE でなければ例外。</summary>
+    public bool UsesSaveReceipts(string volumeName) => _dbCatalog?.Targets(volumeName) == true;
+
     private VolumeHeader GetE2eeHeader(string volumeName)
     {
         var (header, _) = _volumeService.GetMountedKeys(volumeName);

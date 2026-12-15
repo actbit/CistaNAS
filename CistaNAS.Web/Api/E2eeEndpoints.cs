@@ -386,12 +386,16 @@ public static class E2eeEndpoints
     {
         try
         {
+            if (req.OperationId.HasValue && !e2eeFs.UsesSaveReceipts(volumeName))
+                return Results.Conflict(new { error = "E2EE save receipts are not available for this volume." });
             await leases.RunWithLeaseAsync(volumeName, fileId,
                 ctx.Request.Headers[E2eeWriteLeaseService.HeaderName],
                 async ct =>
                 {
                     long generation = await e2eeFs.FinalizeFileAsync(volumeName, fileId, req, ct,
                         ctx.Request.Headers[E2eeWriteLeaseService.HeaderName], ctx.User.Identity?.Name);
+                    if (req.OperationId is Guid saved && e2eeFs.UsesSaveReceipts(volumeName))
+                        ctx.Response.Headers[E2eeTransferProtocol.CommittedSaveIdHeader] = saved.ToString("N");
                     ctx.Response.Headers[E2eeTransferProtocol.ContentGenerationHeader] =
                         generation.ToString(System.Globalization.CultureInfo.InvariantCulture);
                 }, ctx.RequestAborted);
@@ -496,6 +500,8 @@ public static class E2eeEndpoints
     {
         try
         {
+            if (e2eeFs.UsesSaveReceipts(volumeName))
+                ctx.Response.Headers[E2eeTransferProtocol.SaveReceiptVersionHeader] = "1";
             return Results.Ok(await e2eeFs.ListFilesAsync(volumeName, ctx.RequestAborted));
         }
         catch (FileServiceException ex)
@@ -508,6 +514,8 @@ public static class E2eeEndpoints
     {
         try
         {
+            if (e2eeFs.UsesSaveReceipts(volumeName))
+                ctx.Response.Headers[E2eeTransferProtocol.SaveReceiptVersionHeader] = "1";
             return Results.Ok(await e2eeFs.ListEntriesAsync(volumeName, ctx.RequestAborted));
         }
         catch (FileServiceException ex)

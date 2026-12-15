@@ -5,6 +5,7 @@ using System.Text.Json;
 using CistaNAS.Client;
 using CistaNAS.Client.Api;
 using CistaNAS.Shared.Crypto;
+using CistaNAS.FileSystem;
 using DokanNet;
 
 namespace CistaNAS.Tests;
@@ -246,6 +247,10 @@ public class E2eeDiffAppendTests
     private sealed class FakeStatefulE2eeServer(byte[] masterKey, byte[] plain, byte[] fileKey, byte[] fileSalt) : HttpMessageHandler
     {
         public const string FileId = "f1";
+        public bool AdvertiseSaveReceipts { get; set; }
+        public bool DropFinalizeResponse { get; set; }
+        private (string Body, Guid Id, long Generation)? _receipt;
+        public List<string> SaveBodies { get; } = [];
 
         /// <summary>サーバーに保存済みのチャンク（暗号文, revision）。</summary>
         public Dictionary<int, (byte[] Cipher, int Revision)> Chunks { get; } = new();
@@ -293,12 +298,13 @@ public class E2eeDiffAppendTests
             var segments = path.Split('/', StringSplitOptions.RemoveEmptyEntries);
             string op = segments.Length >= 5 ? segments[4] : "";
 
-            if (op == "files" && request.Method == HttpMethod.Get && segments.Length == 5)
+            if ((op == "files" || op == "entries") && request.Method == HttpMethod.Get && segments.Length == 5)
             {
                 string encName = E2eeCrypto.EncryptFilename(PlainName, masterKey);
                 long encLength = E2eeCrypto.SaltSize + plain.Length + (long)E2eeCrypto.ChunkOverhead * Chunks.Count;
                 var payload = new
                 {
+                    directories = Array.Empty<object>(),
                     files = new[]
                     {
                         new
@@ -307,12 +313,18 @@ public class E2eeDiffAppendTests
                             encryptedName = encName,
                             encryptedLength = encLength,
                             chunkCount = ChunkCount,
+                            contentGeneration = _receipt?.Generation ?? 0,
                             createdAt = "2026-01-01T00:00:00Z",
                             modifiedAt = "2026-01-01T00:00:00Z",
                         },
                     },
                 };
-                return JsonR(HttpStatusCode.OK, JsonSerializer.Serialize(payload));
+                var response = new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent(JsonSerializer.Serialize(payload), System.Text.Encoding.UTF8, "application/json"),
+                };
+                if (AdvertiseSaveReceipts) response.Headers.Add(E2eeTransferProtocol.SaveReceiptVersionHeader, "1");
+                return Task.FromResult(response);
             }
 
             // .../files/{id}/write-lease/renew
@@ -335,7 +347,11 @@ public class E2eeDiffAppendTests
                 if (index >= ChunkCount || !Chunks.ContainsKey(index))
                     return Task.FromResult(new HttpResponseMessage(HttpStatusCode.NotFound));
                 return JsonR(HttpStatusCode.OK,
-                    $$"""{"hash":"fake-hash","revision":{{Chunks[index].Revision}}}""");
+                    JsonSerializer.Serialize(new
+                    {
+                        hash = AdvertiseSaveReceipts ? Convert.ToHexString(SHA256.HashData(Chunks[index].Cipher)) : "fake-hash",
+                        revision = Chunks[index].Revision
+                    }));
             }
 
             if (op == "download-chunk" && request.Method == HttpMethod.Get)
@@ -374,6 +390,20 @@ public class E2eeDiffAppendTests
             {
                 string body = request.Content!.ReadAsStringAsync(ct).GetAwaiter().GetResult();
                 using var doc = JsonDocument.Parse(body);
+                if (AdvertiseSaveReceipts)
+                {
+                    SaveBodies.Add(body);
+                    var id = doc.RootElement.GetProperty("operationId").GetGuid();
+                    if (_receipt is { } receipt)
+                    {
+                        Assert.Equal((receipt.Body, receipt.Id), (body, id));
+                        var replay = new HttpResponseMessage(HttpStatusCode.OK);
+                        replay.Headers.Add(E2eeTransferProtocol.ContentGenerationHeader, receipt.Generation.ToString());
+                        replay.Headers.Add(E2eeTransferProtocol.CommittedSaveIdHeader, id.ToString("N"));
+                        return Task.FromResult(replay);
+                    }
+                    _receipt = (body, id, 43);
+                }
                 long encLen = doc.RootElement.GetProperty("actualEncryptedLength").GetInt64();
                 int? chunkCount = doc.RootElement.TryGetProperty("chunkCount", out var cc)
                     && cc.ValueKind == JsonValueKind.Number ? cc.GetInt32() : null;
@@ -383,6 +413,11 @@ public class E2eeDiffAppendTests
                 {
                     for (int i = n; i < ChunkCount; i++) Chunks.Remove(i);
                     ChunkCount = n;
+                }
+                if (DropFinalizeResponse)
+                {
+                    DropFinalizeResponse = false;
+                    throw new HttpRequestException("fixture lost the response after commit");
                 }
                 var response = new HttpResponseMessage(HttpStatusCode.NoContent);
                 response.Headers.Add(E2eeTransferProtocol.ContentGenerationHeader, (40 + FinalizeRequests.Count * 3).ToString());
@@ -729,5 +764,35 @@ public class E2eeDiffAppendTests
         byte[] expected = plain[..ChunkSize];
         data.CopyTo(expected, 0);
         Assert.Equal(expected, decrypted);
+    }
+
+    [Fact]
+    public async Task ReceiptBackedFlushDoesNotReuploadAfterLostResponse()
+    {
+        byte[] master = RandomNumberGenerator.GetBytes(32);
+        byte[] salt = RandomNumberGenerator.GetBytes(E2eeCrypto.SaltSize);
+        byte[] key = E2eeCrypto.DeriveFileKey(master, salt);
+        byte[] plaintext = new byte[ChunkSize];
+        using var server = new FakeStatefulE2eeServer(master, plaintext, key, salt).Init();
+        server.AdvertiseSaveReceipts = true;
+        server.DropFinalizeResponse = true;
+        using var http = new HttpClient(server) { BaseAddress = new Uri("http://test/") };
+        var api = new CistaNasApiClient(http);
+        using var fs = new E2eeFileSystem(api, Volume, ChunkSize, new E2eeKeyRing(master));
+        await using var handle = await fs.OpenFileAsync(PlainName, E2eeFileAccess.ReadWrite);
+        await handle.WriteAsync(new byte[] { 0x42 }, 17);
+
+        await Assert.ThrowsAsync<HttpRequestException>(() => handle.FlushAsync());
+        Assert.Single(server.UploadOrder);
+        Assert.Single(server.FinalizeRequests);
+        await handle.FlushAsync();
+
+        Assert.Single(server.UploadOrder);
+        Assert.Single(server.FinalizeRequests);
+        Assert.Equal(2, server.SaveBodies.Count);
+        Assert.Equal(server.SaveBodies[0], server.SaveBodies[1]);
+        Assert.Equal(43, handle.ContentGeneration);
+        plaintext[17] = 0x42;
+        Assert.Equal(plaintext, E2eeCrypto.DecryptChunk(server.Chunks[0].Cipher, key, 0, salt, revision: 1));
     }
 }

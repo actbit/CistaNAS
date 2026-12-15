@@ -8,6 +8,8 @@ namespace CistaNAS.Shared.Crypto;
 public static class E2eeTransferProtocol
 {
     public const string ContentGenerationHeader = "X-CistaNAS-Content-Generation";
+    public const string SaveReceiptVersionHeader = "X-CistaNAS-Save-Receipt-Version";
+    public const string CommittedSaveIdHeader = "X-CistaNAS-Committed-Save-Id";
     public const string ReadIntegrityChanged = "e2ee_read_content_generation_changed";
 
     public static void SetContentGeneration(HttpRequestMessage request, long generation)

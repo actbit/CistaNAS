@@ -257,6 +257,7 @@ public static class CistaNasApiClientE2eeExtensions
         using var response = await client._http.GetAsync(
             CistaNasApiClientGroupRoutes.FileRoute(client, volumeName, "entries", "entries"), ct);
         response.EnsureSuccessStatusCode();
+        client.ObserveSaveReceipts(volumeName, response);
         var result = await response.Content.ReadFromJsonAsync<E2eeListEntriesResponse>(JsonOpts, ct);
         return result ?? throw new InvalidDataException("E2EE カタログの応答が空です。");
     }

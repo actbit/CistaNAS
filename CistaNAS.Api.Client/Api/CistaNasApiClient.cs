@@ -15,6 +15,17 @@ public sealed class CistaNasApiClient
     public static bool IsGroupVolume(string volumeName) => CistaNasApiClientGroupRoutes.IsGroupVolume(volumeName);
     internal readonly HttpClient _http;
     private readonly ConcurrentDictionary<string, bool> _groupTransportVersions = new(StringComparer.Ordinal);
+    private readonly ConcurrentDictionary<string, byte> _saveReceiptVolumes = new(StringComparer.Ordinal);
+
+    public bool SupportsSaveReceipts(string volumeName) => _saveReceiptVolumes.ContainsKey(volumeName);
+
+    internal void ObserveSaveReceipts(string volumeName, HttpResponseMessage response)
+    {
+        if (response.Headers.TryGetValues(E2eeTransferProtocol.SaveReceiptVersionHeader, out var values)
+            && values.FirstOrDefault() == "1")
+            _saveReceiptVolumes.TryAdd(volumeName, 0);
+        else _saveReceiptVolumes.TryRemove(volumeName, out _);
+    }
     private static readonly JsonSerializerOptions JsonOpts = new() { PropertyNamingPolicy = JsonNamingPolicy.CamelCase };
 
     public CistaNasApiClient(HttpClient http)
@@ -380,15 +391,21 @@ public sealed class CistaNasApiClient
         request.Headers.Add("X-CistaNAS-Write-Lease", writeLeaseToken);
         using var res = await _http.SendAsync(request);
         res.EnsureSuccessStatusCode();
+        if (operationId is Guid sent &&
+            (!res.Headers.TryGetValues(E2eeTransferProtocol.CommittedSaveIdHeader, out var receipt)
+             || !string.Equals(receipt.FirstOrDefault(), sent.ToString("N"), StringComparison.Ordinal)))
+            throw new IOException("The server did not confirm the expected E2EE save ID.");
         return res.Headers.TryGetValues(E2eeTransferProtocol.ContentGenerationHeader, out var values)
             && long.TryParse(values.SingleOrDefault(), out long generation) && generation >= 0
             ? generation : null;
     }
 
     // Only for newly staged files: visibility in the listing proves the server committed it.
-    public async Task<long?> FinalizeNewFileAsync(string volumeName, string fileId, long actualLength, string writeLeaseToken, int chunkCount, long? expectedRevision = null)
+    public async Task<long?> FinalizeNewFileAsync(string volumeName, string fileId, long actualLength, string writeLeaseToken, int chunkCount, long? expectedRevision = null,
+        Guid? operationId = null)
     {
-        try { return await FinalizeFileAsync(volumeName, fileId, actualLength, writeLeaseToken, chunkCount, expectedRevision); }
+        try { return await FinalizeFileAsync(volumeName, fileId, actualLength, writeLeaseToken,
+            chunkCount, expectedRevision, operationId, operationId.HasValue ? 0 : null); }
         catch (Exception ex) when (ex is HttpRequestException or OperationCanceledException)
         {
             E2eeFileEntry? committed = null;
@@ -440,6 +457,7 @@ public sealed class CistaNasApiClient
             : $"/api/v1/e2ee/{Uri.EscapeDataString(volumeName)}/files";
         using var res = await _http.GetAsync(path, ct);
         res.EnsureSuccessStatusCode();
+        ObserveSaveReceipts(volumeName, res);
         var json = await res.Content.ReadFromJsonAsync<JsonElement>(ct);
         var files = json.GetProperty("files");
         var result = new List<E2eeFileEntry>();
