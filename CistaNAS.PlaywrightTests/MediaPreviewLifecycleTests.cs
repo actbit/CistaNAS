@@ -42,9 +42,10 @@ public sealed class MediaPreviewLifecycleTests(PlaywrightWebAppFixture fixture)
                 let release, started;
                 const pending = new Promise(resolve => release = resolve);
                 const entered = new Promise(resolve => started = resolve);
-                let fetches = 0, decryptions = 0;
-                window.fetch = async () => {
+                let fetches = 0, decryptions = 0, requestedGeneration;
+                window.fetch = async (_url, options) => {
                     fetches++;
+                    requestedGeneration = options.headers["X-CistaNAS-Content-Generation"];
                     started();
                     await pending; // Deliberately ignore AbortSignal.
                     return new Response(new Uint8Array(33), { status: 200 });
@@ -53,7 +54,7 @@ public sealed class MediaPreviewLifecycleTests(PlaywrightWebAppFixture fixture)
                 const stream = window.cistaMedia.streamE2eeDirect({
                     elementId: element.id, mimeType: 'video/mp4', apiUrl: location.origin,
                     jwtToken: sessionStorage.getItem('cista_jwt'), volumeName: 'v', fileId: 'f',
-                    chunkCount: 2, masterKeyHandle: 'key', fileSaltBase64: btoa('salt')
+                    chunkCount: 2, expectedLength: 6, chunkSize: 3, contentGeneration: '9007199254740993', masterKeyHandle: 'key', fileSaltBase64: btoa('salt')
                 }).then(() => null, error => error.name);
                 let replacementUrl = null;
                 try {
@@ -73,7 +74,7 @@ public sealed class MediaPreviewLifecycleTests(PlaywrightWebAppFixture fixture)
                     }
                     release();
                     await stream;
-                    return fetches === 1 && decryptions === 0
+                    return fetches === 1 && decryptions === 0 && requestedGeneration === "9007199254740993"
                         && (action === 'replace' ? replacementUrl === 'blob:replacement-media'
                             && element.getAttribute('src') === replacementUrl
                             : !element.hasAttribute('src'));
@@ -120,7 +121,7 @@ public sealed class MediaPreviewLifecycleTests(PlaywrightWebAppFixture fixture)
                     const client = await reject(media.streamClient(element.id, mimeType,
                         { invokeMethodAsync: read }));
                     const direct = await reject(media.streamE2eeDirect({
-                        elementId: element.id, mimeType, chunkCount: 1
+                        elementId: element.id, mimeType, chunkCount: 1, contentGeneration: '7'
                     }));
                     const generic = await reject(media.streamE2ee(element, mimeType, read));
                     return !media.supportsE2eePreview(mimeType) && client && direct && generic
