@@ -636,7 +636,7 @@ else
         if (e2eeItem.Entry.KeyEpoch == 0 && string.IsNullOrEmpty(masterKeyHandle))
             throw new InvalidOperationException("ボリュームをロック解除してください。");
 
-        // Keep decryption on the client and request only one v5 chunk at a time.
+        // Keep decryption on the client and route group previews through V7.
         if (volume.StartsWith("group__", StringComparison.Ordinal) || e2eeItem.Entry.KeyEpoch >= 1)
         {
             var entry = e2eeItem.Entry;
@@ -757,6 +757,7 @@ else
             chunkSize = _e2eeChunkSize,
             masterKeyHandle,
             fileSaltBase64,
+            contentGeneration = e2eeItem.Entry.ContentGeneration.ToString(System.Globalization.CultureInfo.InvariantCulture),
         });
     }
 

@@ -179,6 +179,7 @@ jobs:
       - uses: actions/setup-dotnet@a98b56852c35b8e3190ac28c8c2271da59106c68 # v6
         with:
           global-json-file: global.json
+      - run: node --test CistaNAS.PlaywrightTests/media-version.test.cjs
       - run: dotnet build CistaNAS.PlaywrightTests/CistaNAS.PlaywrightTests.csproj
       - run: pwsh CistaNAS.PlaywrightTests/bin/Debug/net10.0/playwright.ps1 install --with-deps chromium
       - run: >-
