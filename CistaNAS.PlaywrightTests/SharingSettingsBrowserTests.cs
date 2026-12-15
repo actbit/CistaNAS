@@ -150,7 +150,12 @@ public class SharingSettingsBrowserTests(PlaywrightWebAppFixture fixture)
             Assert.True(await checkbox.IsCheckedAsync());
 
             // チェックを外す（共有無効化）
+            var saveTask = page.WaitForResponseAsync(r =>
+                r.Request.Method == "PUT" &&
+                new Uri(r.Url).AbsolutePath == $"/api/v1/account/users/{Uri.EscapeDataString(user)}/sharing");
             await checkbox.ClickAsync();
+            var saveResponse = await saveTask;
+            Assert.True(saveResponse.Ok, $"user sharing PUT failed: {saveResponse.Status}");
             await page.WaitForFunctionAsync(
                 $"() => {{ const tr = [...document.querySelectorAll('tr')].find(r => r.textContent.includes('{user}')); return tr?.querySelector('input.form-check-input')?.checked === false; }}",
                 options: new PageWaitForFunctionOptions { Timeout = 15000 });
