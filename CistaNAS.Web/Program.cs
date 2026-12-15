@@ -328,6 +328,8 @@ using (var initScope = app.Services.CreateAsyncScope())
 
     // オブジェクトストレージ上の SQLite: 起動時にダウンロード（マイグレーションの前）
     var cloudSync = initScope.ServiceProvider.GetService<CloudSqliteSync>();
+    if (cloudSync is not null && builder.Configuration["e2ee-catalog-shadow-import"] is not null)
+        throw new InvalidOperationException("E2EE shadow import requires a disposable local SQLite or PostgreSQL database.");
     if (cloudSync is not null)
     {
         await cloudSync.DownloadAsync();
@@ -350,7 +352,9 @@ using (var initScope = app.Services.CreateAsyncScope())
     if (builder.Configuration["e2ee-catalog-shadow-import"] is { } shadowVolume)
     {
         var importStorage = initScope.ServiceProvider.GetRequiredService<IStorageProvider>();
-        var result = await E2eeCatalogShadowImport.RunAsync(db, importStorage, shadowVolume);
+        var verifyChunks = builder.Configuration.GetValue<bool>("e2ee-catalog-shadow-verify-objects")
+            ? initScope.ServiceProvider.GetRequiredService<IChunkStore>() : null;
+        var result = await E2eeCatalogShadowImport.RunAsync(db, importStorage, shadowVolume, verifyChunks);
         app.Logger.LogInformation("E2EE catalog shadow import: {Entries} entries, {Chunks} chunks, already present: {AlreadyImported}. JSON remains authoritative.",
             result.Entries, result.Chunks, result.AlreadyImported);
         return;

@@ -11,7 +11,7 @@ namespace CistaNAS.Web.Services;
 internal static class E2eeCatalogShadowImport
 {
     internal static async Task<(int Entries, int Chunks, bool AlreadyImported)> RunAsync(
-        AppDbContext db, IStorageProvider storage, string volume, CancellationToken ct = default)
+        AppDbContext db, IStorageProvider storage, string volume, IChunkStore? verifyChunks = null, CancellationToken ct = default)
     {
         if (volume.Length is 0 or > 128 || volume is "." or ".."
             || volume.Any(c => !char.IsAsciiLetterOrDigit(c) && c is not ('-' or '_' or '.')))
@@ -68,7 +68,7 @@ internal static class E2eeCatalogShadowImport
                 int size = file.ChunkSizes[i];
                 int rev = i < file.ChunkRevisions.Count ? file.ChunkRevisions[i] : 0;
                 int epoch = i < file.ChunkKeyEpochs.Count ? file.ChunkKeyEpochs[i] : file.KeyEpoch;
-                if (!IsId(objectId) || sha is not { Length: 64 } || !sha.All(Uri.IsHexDigit)
+                if (!IsObjectId(key, objectId) || sha is not { Length: 64 } || !sha.All(Uri.IsHexDigit)
                     || size <= 0 || rev < 0 || epoch < 0)
                     throw new InvalidDataException("Invalid ciphertext reference, hash, length or revision.");
                 encryptedLength = checked(encryptedLength + size);
@@ -103,6 +103,21 @@ internal static class E2eeCatalogShadowImport
             });
         }
 
+        if (verifyChunks is not null)
+        {
+            foreach (var chunk in import.Entries.SelectMany(x => x.Chunks))
+            {
+                byte[]? ciphertext = await verifyChunks.ReadChunkAsync(volume, chunk.ObjectId, chunk.Index, ct);
+                if (ciphertext?.Length != chunk.EncryptedLength
+                    || !string.Equals(Convert.ToHexString(SHA256.HashData(ciphertext)), chunk.CiphertextSha256,
+                        StringComparison.OrdinalIgnoreCase))
+                    throw new InvalidDataException("A committed ciphertext object is missing or does not match its recorded length and SHA-256.");
+            }
+            byte[] current = await ReadAsync(storage, $"{volume}/catalog-e2ee.json", 16 * 1024 * 1024, ct);
+            if (!string.Equals(hash, Convert.ToHexString(SHA256.HashData(current)), StringComparison.Ordinal))
+                throw new InvalidOperationException("The authoritative catalog changed during verification.");
+        }
+
         if (old is null)
         {
             // One EF SaveChanges transaction for the snapshot and all dependent rows.
@@ -120,6 +135,14 @@ internal static class E2eeCatalogShadowImport
     }
 
     private static bool IsId(string? id) => Guid.TryParseExact(id, "N", out var parsed) && parsed != Guid.Empty;
+
+    private static bool IsObjectId(string fileId, string objectId)
+    {
+        if (string.Equals(fileId, objectId, StringComparison.Ordinal)) return true;
+        string prefix = fileId + "/versions/";
+        return objectId.StartsWith(prefix, StringComparison.Ordinal)
+            && IsId(objectId[prefix.Length..]);
+    }
 
     private static bool SameEntries(List<E2eeCatalogImportedEntry> expected, List<E2eeCatalogImportedEntry> stored)
     {
