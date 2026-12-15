@@ -84,6 +84,31 @@ public static class ServiceCollectionExtensions
         // ファイル・ジャーナル
         services.AddScoped<JournalService>();
         services.AddScoped<FileService>();
+        var catalogCache = cista.E2eeCatalogCache;
+        string cacheMode = catalogCache.Mode.Trim().ToLowerInvariant();
+        if (cacheMode is not ("none" or "memory" or "redis"))
+            throw new InvalidOperationException("CistaNas:E2eeCatalogCache:Mode must be none, memory, or redis.");
+        if (cacheMode == "redis" && string.IsNullOrWhiteSpace(catalogCache.RedisConnectionString))
+            throw new InvalidOperationException("Redis catalog cache mode requires a connection string.");
+        if (cacheMode != "none")
+        {
+            services.AddSingleton<IE2eeCatalogSnapshotCache>(sp =>
+            {
+                var ttl = TimeSpan.FromMilliseconds(Math.Clamp(catalogCache.TtlMilliseconds, 1, 5000));
+                return cacheMode == "redis"
+                    ? new RedisE2eeCatalogSnapshotCache(catalogCache.RedisConnectionString!, catalogCache.RedisKeyPrefix,
+                        ttl, Math.Clamp(catalogCache.MaxEntryBytes, 1024, 16 * 1024 * 1024),
+                        sp.GetRequiredService<ILogger<RedisE2eeCatalogSnapshotCache>>())
+                    : new MemoryE2eeCatalogSnapshotCache(Math.Clamp(catalogCache.MaxEntries, 1, 10000),
+                        Math.Clamp(catalogCache.MaxBytes, 1024, 256 * 1024 * 1024), ttl, TimeProvider.System);
+            });
+            services.AddSingleton(sp => new E2eeCatalogSnapshots(
+                sp.GetRequiredService<IE2eeCatalogSnapshotCache>(),
+                TimeSpan.FromMilliseconds(Math.Clamp(catalogCache.TtlMilliseconds, 1, 5000)),
+                Math.Clamp(catalogCache.MaxEntries, 1, 10000), TimeProvider.System,
+                sp.GetRequiredService<ILogger<E2eeCatalogSnapshots>>(),
+                Math.Clamp(catalogCache.MaxEntryBytes, 1024, 16 * 1024 * 1024)));
+        }
         services.AddScoped<E2eeFileService>();
         services.AddScoped<ChunkGarbageCollector>();
         services.AddSingleton<VolumeIntegrityAuditService>();
