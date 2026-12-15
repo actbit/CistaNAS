@@ -96,18 +96,18 @@ native mount returns, and uses the system unmount path during cleanup. The
 Linux `LTRData.FuseDotNet` host is not selected on macOS. Both hosts pass
 `allow_other` only after explicit user policy approval.
 
-## Local SMB3 gateway
+## Local SMB3 gateway (unavailable)
 
-`E2eeSmb3Gateway` publishes the same shared layer through SMBLibrary inside the
-client process. It binds to loopback by default, requires a password resolver,
-rejects SMB1/SMB2 protocol modes, and requires an explicit remote-client policy
-before LAN exposure is enabled. The server-side WebDAV/SMB paths continue to
-reject E2EE volumes, so this gateway is the only SMB publication path for
-E2EE data.
+The local SMB adapter and its tests are retained, but the current gateway does
+not open a listener. SMBLibrary 1.5.8.1 rejects starting with SMB3 enabled and
+SMB2 disabled. Enabling SMB2 to work around this would not meet CistaNAS's
+SMB3-only transport policy.
 
-Signing and encryption cannot be disabled in the gateway options; clients and
-deployment policy must still reject a negotiation that does not provide those
-SMB3 protections. The gateway never forwards E2EE keys to the CistaNAS server.
+Use the supported native E2EE file-system or viewer routes instead of expecting
+this gateway to publish E2EE volumes. Server-side WebDAV/SMB paths still reject
+E2EE volumes. A replacement gateway must independently enforce the SMB3 dialect,
+session signing and encryption, and pass a real client-to-gateway smoke test
+before SMB3 can be documented as available.
 
 ## Verification
 
