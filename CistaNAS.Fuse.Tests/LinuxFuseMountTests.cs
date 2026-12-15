@@ -264,6 +264,36 @@ public sealed class LinuxFuseMountTests
         return process.ExitCode;
     }
 
+    [Theory]
+    [InlineData(0, 3)]
+    [InlineData(7, 2)]
+    public async Task FirstReadUsesOnlyOneValidationForCommittedGeneration(long generation, int firstCount)
+    {
+        using var fixture = new Fixture(generation);
+        await using var adapter = fixture.CreateAdapter(Path.GetTempPath());
+        ulong handle = await adapter.OpenAsync(Fixture.Name, write: false, create: false, truncate: false);
+        try
+        {
+            fixture.ReleaseChunk.TrySetResult();
+            byte[] buffer = new byte[2];
+            int requests = fixture.RequestCount;
+            Assert.Equal(2, await adapter.ReadAsync(handle, buffer, 2));
+            Assert.Equal(Fixture.Payload[2..4], buffer);
+            Assert.Equal(firstCount, fixture.RequestCount - requests);
+
+            requests = fixture.RequestCount;
+            Assert.Equal(2, await adapter.ReadAsync(handle, buffer, 3));
+            Assert.Equal(Fixture.Payload[3..5], buffer);
+            Assert.Equal(1, fixture.RequestCount - requests);
+
+            fixture.RejectSession();
+            requests = fixture.RequestCount;
+            await Assert.ThrowsAsync<UnauthorizedAccessException>(() => adapter.ReadAsync(handle, buffer, 0));
+            Assert.Equal(1, fixture.RequestCount - requests);
+        }
+        finally { await adapter.ReleaseAsync(handle); }
+    }
+
     private sealed class Fixture : IDisposable
     {
         public const string Name = "写真.txt";
@@ -274,7 +304,7 @@ public sealed class LinuxFuseMountTests
         private readonly E2eeFileSystem _fileSystem;
         public List<string> Diagnostics { get; } = [];
 
-        public Fixture()
+        public Fixture(long generation = 0)
         {
             var keys = new E2eeKeyRing(RandomNumberGenerator.GetBytes(E2eeCrypto.MasterKeySize));
             static byte[] Encrypt(E2eeKeyRing keys, byte[] bytes, string id)
@@ -290,7 +320,7 @@ public sealed class LinuxFuseMountTests
             var entry = new E2eeFileEntry
             {
                 FileId = "file", EncryptedName = keys.EncryptName(Name), EncryptedLength = original.Length,
-                ChunkCount = 1, CreatedAt = DateTimeOffset.UnixEpoch, ModifiedAt = DateTimeOffset.UnixEpoch,
+                ChunkCount = 1, ContentGeneration = generation, CreatedAt = DateTimeOffset.UnixEpoch, ModifiedAt = DateTimeOffset.UnixEpoch,
             };
             _handler = new SampleHandler(entry, original, replacement);
             var authorization = new MountAuthorizationHandler(_handler, Diagnostics.Add);
