@@ -181,6 +181,7 @@
             let index = 0;
             let remaining = Number(options.expectedLength);
             const chunkSize = Number(options.chunkSize);
+            const generation = options.contentGeneration;
             const getNextChunk = async () => {
                 ensureCurrent(operation);
                 if (options.jwtToken && options.jwtToken !== operation.token) throw abortError();
@@ -189,9 +190,11 @@
                 const response = await fetch(options.apiUrl + "/api/v1/e2ee/" + encodeURIComponent(options.volumeName)
                     + "/download-chunk/" + encodeURIComponent(options.fileId) + "/" + index, {
                     signal: operation.controller.signal, cache: "no-store",
-                    headers: { "Authorization": "Bearer " + operation.token }
+                    headers: { "Authorization": "Bearer " + operation.token,
+                         "X-CistaNAS-Content-Generation": generation }
                 });
                 ensureCurrent(operation);
+                if (response.status === 409) throw new Error("File changed during preview. Reopen it to continue.");
                 if (!response.ok) throw new Error("chunk download failed: " + response.status + " idx=" + index);
                 const encrypted = new Uint8Array(await response.arrayBuffer());
                 ensureCurrent(operation);
@@ -216,6 +219,8 @@
                 return plaintext;
             };
             try {
+                if (typeof generation !== "string" || !/^(0|[1-9][0-9]*)$/.test(generation))
+                    throw new Error("Missing file version for preview.");
                 requireStreamingMimeType(options.mimeType);
                 // Validate every chunk before attaching a MediaSource to the element.
                 for (let i = 0; i < options.chunkCount; i++) {
