@@ -26,6 +26,7 @@ public sealed class FileServiceIntegrityTests(ITestOutputHelper output)
         const string name = "tail.bin";
         await fixture.UploadAsync(name, [1, 2, 3, 4]);
         var builder = WebApplication.CreateBuilder();
+        builder.Configuration["AllowedHosts"] = "127.0.0.1";
         builder.WebHost.UseUrls("http://127.0.0.1:0");
         builder.Services.AddSingleton(fixture.Files);
         await using var app = builder.Build();
