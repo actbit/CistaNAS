@@ -20,7 +20,18 @@ public sealed class E2eeCatalogImport
             e.HasKey(x => x.Id);
             e.Property(x => x.Id).HasMaxLength(64);
             e.Property(x => x.SourceSha256).HasMaxLength(64);
+            e.Property(x => x.CatalogRevision).IsConcurrencyToken();
             e.HasMany(x => x.Entries).WithOne().HasForeignKey(x => x.ImportId)
+                .OnDelete(DeleteBehavior.Cascade);
+        });
+        builder.Entity<E2eeCatalogSaveReceipt>(e =>
+        {
+            e.ToTable("E2eeCatalogSaveReceipts");
+            e.HasKey(x => new { x.ImportId, x.OperationId });
+            e.Property(x => x.ImportId).HasMaxLength(64);
+            e.Property(x => x.OperationId).HasMaxLength(32);
+            e.Property(x => x.EntryId).HasMaxLength(128);
+            e.HasOne<E2eeCatalogImport>().WithMany().HasForeignKey(x => x.ImportId)
                 .OnDelete(DeleteBehavior.Cascade);
         });
         builder.Entity<E2eeCatalogImportedEntry>(e =>
@@ -67,4 +78,14 @@ public sealed class E2eeCatalogImportedChunk
     public int EncryptedLength { get; set; }
     public int Revision { get; set; }
     public int KeyEpoch { get; set; }
+}
+
+
+public sealed class E2eeCatalogSaveReceipt
+{
+    public required string ImportId { get; set; }
+    public required string OperationId { get; set; }
+    public required string EntryId { get; set; }
+    public long ExpectedGeneration { get; set; }
+    public long CommittedGeneration { get; set; }
 }

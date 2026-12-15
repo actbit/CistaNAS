@@ -65,10 +65,68 @@ public sealed class E2eeCatalogShadowImportTests
             Assert.Equal(new[] { 4, 0 }, chunks.Select(x => x.Revision));
             Assert.Equal(new[] { 2, 1 }, chunks.Select(x => x.KeyEpoch));
 
+            var rows = await db.Set<E2eeCatalogImport>().AsNoTracking()
+                .Include(x => x.Entries).ThenInclude(x => x.Chunks).SingleAsync();
+            rows.Entries.Single().Chunks.Reverse();
+            var reconstructed = E2eeCatalogDbSnapshot.Read(rows);
+            Assert.Equal(17, reconstructed.Revision);
+            var file = reconstructed.Files[fileId];
+            Assert.Equal(11, file.ContentGeneration);
+            Assert.Equal(40, file.EncryptedLength);
+            Assert.Equal(new[] { objectId, fileId }, file.ChunkObjectIds);
+            Assert.Equal(new[] { 23, 17 }, file.ChunkSizes);
+            Assert.Equal(new[] { 4, 0 }, file.ChunkRevisions);
+            Assert.Equal(new[] { 2, 1 }, file.ChunkKeyEpochs);
+            rows.Entries.Single().Chunks.RemoveAt(0);
+            Assert.Throws<InvalidDataException>(() => E2eeCatalogDbSnapshot.Read(rows));
             catalog.Revision++;
             await Write("catalog-e2ee.json", catalog);
             await Assert.ThrowsAsync<InvalidOperationException>(() => E2eeCatalogShadowImport.RunAsync(db, store, vol));
             Assert.Equal(17, (await db.Set<E2eeCatalogImport>().AsNoTracking().SingleAsync()).CatalogRevision);
+
+            var changedSource = (await store.ReadAsync(vol + "/catalog-e2ee.json"))!;
+            await using var initial = NewContext();
+            var publication = await initial.Set<E2eeCatalogImport>().AsNoTracking()
+                .Include(x => x.Entries).ThenInclude(x => x.Chunks).SingleAsync();
+            var replacement = publication.Entries.Single();
+            var metadata = JsonSerializer.Deserialize<E2eeFileEntry>(replacement.Metadata)!;
+            metadata.ContentGeneration = replacement.ContentGeneration = 18;
+            replacement.Metadata = JsonSerializer.SerializeToUtf8Bytes(metadata);
+            var op = Guid.NewGuid();
+
+            string nextObjectId = $"{fileId}/versions/{Guid.NewGuid():N}";
+            replacement.Chunks.Single(x => x.Index == 0).ObjectId = nextObjectId;
+            await using (var fault = NewContext())
+            {
+                await fault.Database.ExecuteSqlRawAsync(
+                    "CREATE TRIGGER fail_receipt BEFORE INSERT ON E2eeCatalogSaveReceipts BEGIN SELECT RAISE(ABORT, 'fixture failure'); END;");
+                await Assert.ThrowsAsync<DbUpdateException>(() =>
+                    E2eeCatalogDbCommit.PublishAsync(fault, publication.Id, fileId, op, 11, replacement));
+            }
+            await using (var beforeRetry = NewContext())
+            {
+                Assert.Equal(17, (await beforeRetry.Set<E2eeCatalogImport>().AsNoTracking().SingleAsync()).CatalogRevision);
+                Assert.Equal(11, (await beforeRetry.Set<E2eeCatalogImportedEntry>().AsNoTracking().SingleAsync()).ContentGeneration);
+                Assert.Equal(objectId, (await beforeRetry.Set<E2eeCatalogImportedChunk>().AsNoTracking().SingleAsync(x => x.Index == 0)).ObjectId);
+                Assert.Equal(0, await beforeRetry.Set<E2eeCatalogSaveReceipt>().CountAsync());
+                await beforeRetry.Database.ExecuteSqlRawAsync("DROP TRIGGER fail_receipt;");
+            }
+            // A lost response retries with a new context and must return the same result.
+            Assert.Equal(18, await E2eeCatalogDbCommit.PublishAsync(initial, publication.Id, fileId, op, 11, replacement));
+            await using var retry = NewContext();
+            Assert.Equal(18, await E2eeCatalogDbCommit.PublishAsync(retry, publication.Id, fileId, op, 11, replacement));
+            await using var conflict = NewContext();
+            await Assert.ThrowsAsync<E2eeCatalogConflictException>(() =>
+                E2eeCatalogDbCommit.PublishAsync(conflict, publication.Id, fileId, Guid.NewGuid(), 11, replacement));
+            await using var verify = NewContext();
+            Assert.Equal(18, (await verify.Set<E2eeCatalogImport>().AsNoTracking().SingleAsync()).CatalogRevision);
+            Assert.Equal(18, (await verify.Set<E2eeCatalogImportedEntry>().AsNoTracking().SingleAsync()).ContentGeneration);
+            Assert.Equal(1, await verify.Set<E2eeCatalogSaveReceipt>().CountAsync());
+            Assert.Equal(nextObjectId, (await verify.Set<E2eeCatalogImportedChunk>().AsNoTracking().SingleAsync(x => x.Index == 0)).ObjectId);
+            Assert.Equal(changedSource, await store.ReadAsync(vol + "/catalog-e2ee.json"));
+
+            AppDbContext NewContext() => new(
+                new DbContextOptionsBuilder<AppDbContext>().UseSqlite(connection).Options);
 
             async Task Write<T>(string path, T data)
             {

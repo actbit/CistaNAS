@@ -136,11 +136,11 @@ internal static class E2eeCatalogShadowImport
 
     private static bool IsId(string? id) => Guid.TryParseExact(id, "N", out var parsed) && parsed != Guid.Empty;
 
-    private static bool IsObjectId(string fileId, string objectId)
+    internal static bool IsObjectId(string fileId, string? objectId)
     {
         if (string.Equals(fileId, objectId, StringComparison.Ordinal)) return true;
         string prefix = fileId + "/versions/";
-        return objectId.StartsWith(prefix, StringComparison.Ordinal)
+        return objectId is not null && objectId.StartsWith(prefix, StringComparison.Ordinal)
             && IsId(objectId[prefix.Length..]);
     }
 
