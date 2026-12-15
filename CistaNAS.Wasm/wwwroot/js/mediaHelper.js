@@ -182,6 +182,7 @@
             let remaining = Number(options.expectedLength);
             const chunkSize = Number(options.chunkSize);
             const generation = options.contentGeneration;
+            let fileSaltBase64;
             const getNextChunk = async () => {
                 ensureCurrent(operation);
                 if (options.jwtToken && options.jwtToken !== operation.token) throw abortError();
@@ -201,9 +202,19 @@
                 const revision = Number(response.headers.get("X-Chunk-Revision") || "0");
                 if (!Number.isSafeInteger(revision) || revision < 0) throw new Error("Invalid chunk revision");
                 let binary = "";
-                for (const byte of encrypted) binary += String.fromCharCode(byte);
+                try {
+                    for (const byte of encrypted) binary += String.fromCharCode(byte);
+                    if (index === 0) {
+                        // The first 16 bytes of v1 chunk 0 are the file salt.
+                        if (encrypted.length < 16) throw new Error("Missing file salt.");
+                        const salt = btoa(binary.slice(0, 16));
+                        if (fileSaltBase64 !== undefined && fileSaltBase64 !== salt)
+                            throw new Error("File changed during preview. Reopen it to continue.");
+                        fileSaltBase64 = salt;
+                    }
+                } finally { encrypted.fill(0); }
                 const plaintext = await window.cistaE2ee.decryptChunk(btoa(binary), options.masterKeyHandle,
-                    index, options.fileSaltBase64, revision);
+                    index, fileSaltBase64, revision);
                 ensureCurrent(operation);
                 const padding = plaintext.endsWith("==") ? 2 : plaintext.endsWith("=") ? 1 : 0;
                 const plainLength = (plaintext.length * 3) / 4 - padding;
