@@ -84,6 +84,43 @@ public sealed class AutoBackupServiceTests
     }
 
     [Fact]
+    public async Task RunOnce_SkipsHeldLocalCatalogLocksButKeepsCatalogData()
+    {
+        string root = CreateTempDirectory();
+        try
+        {
+            string data = Path.Combine(root, "data");
+            string backups = Path.Combine(root, "backups");
+            var storage = new LocalStorageProvider(data);
+            byte[] catalog = """{"revision":7}"""u8.ToArray();
+            await storage.WriteAtomicAsync("vault/catalog-e2ee.json", new MemoryStream(catalog));
+            await storage.WriteAtomicAsync("catalog/volume.json", new MemoryStream(catalog));
+            await storage.WriteAtomicAsync("catalog-e2ee/retained", new MemoryStream(catalog));
+            using var ordinaryLock = await storage.AcquireLockAsync("catalog/other");
+            using var encryptedLock = await storage.AcquireLockAsync("catalog-e2ee/vault");
+            using var provider = new ServiceCollection().BuildServiceProvider();
+            var backup = new AutoBackupService(storage, Options.Create(new CistaNasOptions
+            {
+                DataRoot = data,
+                Storage = new StorageOptions { Provider = "local" },
+                Backup = new BackupOptions { Enabled = true, DestinationPath = backups, IncludeDatabase = false, VerifyAfterWrite = true },
+            }), provider, NullLogger<AutoBackupService>.Instance);
+
+            await backup.RunOnceAsync();
+
+            string objects = Path.Combine(Assert.Single(Directory.GetDirectories(backups)), "objects");
+            Assert.False(File.Exists(Path.Combine(objects, "catalog", "other")));
+            Assert.False(File.Exists(Path.Combine(objects, "catalog-e2ee", "vault")));
+            foreach (var relative in new[] { "vault/catalog-e2ee.json", "catalog/volume.json", "catalog-e2ee/retained" })
+                Assert.Equal(catalog, await File.ReadAllBytesAsync(Path.Combine(objects, relative)));
+        }
+        finally
+        {
+            DeleteDirectory(root);
+        }
+    }
+
+    [Fact]
     public async Task RunOnce_PrunesOldSnapshotsAccordingToRetention()
     {
         string root = CreateTempDirectory();
