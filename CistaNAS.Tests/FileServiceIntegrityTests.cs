@@ -54,6 +54,123 @@ public sealed class FileServiceIntegrityTests(ITestOutputHelper output)
         Assert.Equal(new byte[] { 8, 2, 9, 4, 5 }, await fixture.ReadAsync(name));
     }
 
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(false, true)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public async Task AtomicMoveTransfersSourceIdentityAndRejectsStaleWriters(bool chunked, bool encrypted)
+    {
+        await using var fixture = await Fixture.CreateAsync(chunked, encrypted);
+        byte[] old = Enumerable.Repeat((byte)0x77, 8300).ToArray();
+        byte[] replacement = Enumerable.Range(0, 4097).Select(i => (byte)(i % 251)).ToArray();
+        await fixture.UploadAsync("report.tmp", replacement);
+        await fixture.UploadAsync("report.bin", old);
+        var before = (await fixture.Files.ListAsync(fixture.Volume)).Files.ToDictionary(f => f.Name);
+        var staged = before["report.tmp"];
+        var prior = before["report.bin"];
+
+        await Assert.ThrowsAsync<FileMoveCollisionException>(() => fixture.Files.MoveFileAsync(
+            fixture.Volume, staged.Name, prior.Name, false, staged.EntryId, prior.EntryId, default));
+        await Assert.ThrowsAsync<FileVersionConflictException>(() => fixture.Files.MoveFileAsync(
+            fixture.Volume, staged.Name, prior.Name, true, staged.EntryId, Guid.Empty, default));
+        Assert.Equal(old, await fixture.ReadAsync(prior.Name));
+        Assert.Equal(replacement, await fixture.ReadAsync(staged.Name));
+
+        using var canceled = new CancellationTokenSource();
+        canceled.Cancel();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => fixture.Files.MoveFileAsync(
+            fixture.Volume, staged.Name, prior.Name, true, staged.EntryId, prior.EntryId, canceled.Token));
+        Assert.Equal(old, await fixture.ReadAsync(prior.Name));
+
+        await fixture.Files.MoveFileAsync(fixture.Volume, staged.Name, prior.Name, true,
+            staged.EntryId, prior.EntryId, default);
+        await fixture.RemountAsync();
+        var moved = Assert.Single((await fixture.Files.ListAsync(fixture.Volume)).Files);
+        Assert.Equal(prior.Name, moved.Name);
+        Assert.Equal(staged.EntryId, moved.EntryId);
+        Assert.Equal(staged.ContentId, moved.ContentId);
+        Assert.Equal(replacement, await fixture.ReadAsync(prior.Name));
+
+        await Assert.ThrowsAsync<FileVersionConflictException>(() => fixture.Files.PatchRangeAsync(
+            fixture.Volume, prior.Name, 0, new MemoryStream(new byte[] { 99 }), 1, expectedEntryId: prior.EntryId));
+        await Assert.ThrowsAsync<FileVersionConflictException>(() => fixture.Files.UploadAsync(
+            fixture.Volume, prior.Name, new MemoryStream(old), old.Length, expectedEntryId: prior.EntryId));
+        await Assert.ThrowsAsync<FileVersionConflictException>(() => fixture.Files.PatchBatchAsync(
+            fixture.Volume, staged.Name, [new(0, 1), new(2, 1)], new MemoryStream(new byte[] { 99, 99 }),
+            2, default, staged.EntryId));
+        Assert.Equal(replacement, await fixture.ReadAsync(prior.Name));
+        Assert.Single((await fixture.Files.ListAsync(fixture.Volume)).Files);
+
+        await fixture.Files.PatchRangeAsync(fixture.Volume, prior.Name, 1,
+            new MemoryStream(new byte[] { 10 }), 1, expectedEntryId: staged.EntryId);
+        await fixture.Files.PatchRangeAsync(fixture.Volume, prior.Name, 3,
+            new MemoryStream(new byte[] { 20 }), 1, expectedEntryId: staged.EntryId);
+        replacement[1] = 10; replacement[3] = 20;
+        Assert.Equal(staged.EntryId, Assert.Single((await fixture.Files.ListAsync(fixture.Volume)).Files).EntryId);
+        Assert.Equal(replacement, await fixture.ReadAsync(prior.Name));
+
+        await fixture.UploadAsync(staged.Name, old);
+        Assert.Equal(old, await fixture.ReadAsync(staged.Name));
+        Assert.Equal(replacement, await fixture.ReadAsync(prior.Name));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task AtomicMoveOfEmptyFileAndDistinctDirectoryPrefix(bool chunked)
+    {
+        await using var fixture = await Fixture.CreateAsync(chunked, false);
+        await fixture.UploadAsync("empty.tmp", []);
+        await fixture.UploadAsync("target.bin", [1, 2, 3]);
+        await fixture.UploadAsync("folder/child.bin", [4]);
+        var entries = (await fixture.Files.ListAsync(fixture.Volume)).Files.ToDictionary(f => f.Name);
+        await Assert.ThrowsAsync<FileMoveCollisionException>(() => fixture.Files.MoveFileAsync(
+            fixture.Volume, "empty.tmp", "folder", false, entries["empty.tmp"].EntryId, Guid.Empty, default));
+        await fixture.Files.MoveFileAsync(fixture.Volume, "empty.tmp", "target.bin", true,
+            entries["empty.tmp"].EntryId, entries["target.bin"].EntryId, default);
+        await fixture.RemountAsync();
+        Assert.Empty(await fixture.ReadAsync("target.bin"));
+        Assert.Equal(new byte[] { 4 }, await fixture.ReadAsync("folder/child.bin"));
+    }
+
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(false, true)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public async Task AtomicMoveKeepsOneCompleteVersionWhenPublicationFails(bool chunked, bool failAfterPublish)
+    {
+        await using var fixture = await Fixture.CreateAsync(chunked, false);
+        byte[] old = [1, 2, 3, 4, 5];
+        byte[] next = [6, 7];
+        await fixture.UploadAsync("stage.tmp", next);
+        await fixture.UploadAsync("original.bin", old);
+        var entries = (await fixture.Files.ListAsync(fixture.Volume)).Files.ToDictionary(f => f.Name);
+
+        fixture.Storage.FailCatalogWrites = !failAfterPublish;
+        fixture.Storage.AfterCatalogWrite = failAfterPublish
+            ? () => Task.FromException(new IOException("Simulated lost response after catalog publication"))
+            : null;
+        try
+        {
+            await Assert.ThrowsAsync<IOException>(() => fixture.Files.MoveFileAsync(fixture.Volume,
+                "stage.tmp", "original.bin", true, entries["stage.tmp"].EntryId, entries["original.bin"].EntryId, default));
+        }
+        finally
+        {
+            fixture.Storage.FailCatalogWrites = false;
+            fixture.Storage.AfterCatalogWrite = null;
+        }
+
+        await fixture.RemountAsync();
+        Assert.Equal(failAfterPublish ? next : old, await fixture.ReadAsync("original.bin"));
+        if (failAfterPublish)
+            Assert.Single((await fixture.Files.ListAsync(fixture.Volume)).Files);
+        else
+            Assert.Equal(next, await fixture.ReadAsync("stage.tmp"));
+    }
+
     [Fact]
     public async Task AtomicBatch_ActualHttpHandlerAcceptsValidAndRejectsPartialAndKeepsLegacyPatch()
     {

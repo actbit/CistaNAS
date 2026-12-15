@@ -179,7 +179,7 @@ public sealed class CistaNasFileSystem : IDokanOperations, IDisposable
 
     internal abstract class WriteState
     {
-        public readonly string PlainName;
+        public string PlainName { get; protected set; }
         // 上書き時の旧ファイルID（E2EE は fileId、非E2EE は plainName または null）。
         // setter を公開しているのは新規 E2EE ファイルの persist 成功後に派生クラスが
         // 「既存ファイル」へ昇格できるようにするため（E2eeChunkWriteState.PromoteToExisting）。
@@ -284,6 +284,15 @@ public sealed class CistaNasFileSystem : IDokanOperations, IDisposable
         // Protected by PersistGate. A retry/close on the same stale handle
         // must not acquire a fresh generation and silently override a conflict.
         internal bool ReplacementConflicted { get; set; }
+        internal Guid? EntryId { get; set; }
+
+        // Caller owns PersistGate and Gate. No old name can be uploaded on
+        // this handle once the server has published the move.
+        internal void RebindAfterMove(string path, Guid entryId)
+        {
+            PlainName = ExistingFileId = path;
+            EntryId = entryId;
+        }
 
         public override long CurrentSize
         {
@@ -828,7 +837,62 @@ public sealed class CistaNasFileSystem : IDokanOperations, IDisposable
     // IDokanOperations 実装
     // ====================================================================
 
+    private readonly object _plainShareSync = new();
+    private readonly Dictionary<object, (string Path, FileShare Share)> _plainShares = new(ReferenceEqualityComparer.Instance);
+    private readonly HashSet<string> _plainMoving = new(StringComparer.OrdinalIgnoreCase);
+
+    private bool RegisterPlainShare(object context, string name, FileShare share)
+    {
+        var path = OrdinaryPath(name);
+        lock (_plainShareSync)
+        {
+            if (_plainMoving.Contains(path)) return false;
+            _plainShares.Add(context, (path, share));
+            return true;
+        }
+    }
+
+    private bool ReservePlainMove(string source, string destination, object? owner)
+    {
+        lock (_plainShareSync)
+        {
+            if (_plainMoving.Contains(source) || _plainMoving.Contains(destination)
+                || _plainShares.Any(e => !ReferenceEquals(e.Key, owner)
+                    && (StringComparer.OrdinalIgnoreCase.Equals(e.Value.Path, source)
+                        || StringComparer.OrdinalIgnoreCase.Equals(e.Value.Path, destination))
+                    && (e.Value.Share & FileShare.Delete) == 0))
+                return false;
+            _plainMoving.Add(source);
+            _plainMoving.Add(destination);
+            return true;
+        }
+    }
+
+    private void ReleasePlainMove(string source, string destination)
+    {
+        lock (_plainShareSync) { _plainMoving.Remove(source); _plainMoving.Remove(destination); }
+    }
+
+    private void MovePlainShare(object original, object moved, string path)
+    {
+        lock (_plainShareSync)
+            if (_plainShares.Remove(original, out var prior)) _plainShares[moved] = (path, prior.Share);
+    }
+
+    private void ReleasePlainShare(object? context)
+    {
+        if (context is not null)
+            lock (_plainShareSync) _plainShares.Remove(context);
+    }
+
     public void Cleanup(string fileName, IDokanFileInfo info)
+    {
+        var context = info.Context;
+        try { CleanupCore(info); }
+        finally { if (!_isE2ee) ReleasePlainShare(context); }
+    }
+
+    private void CleanupCore(IDokanFileInfo info)
     {
         if (info.Context is WriteState ws)
         {
@@ -881,6 +945,7 @@ public sealed class CistaNasFileSystem : IDokanOperations, IDisposable
 
     public void CloseFile(string fileName, IDokanFileInfo info)
     {
+        if (!_isE2ee) ReleasePlainShare(info.Context);
         if (info.Context is WriteState or PlainReadHandle)
             info.Context = null;
     }
@@ -893,7 +958,14 @@ public sealed class CistaNasFileSystem : IDokanOperations, IDisposable
         // FileNotFound を返す。フェイルクローズ（InternalError）でアプリにリトライさせる。
         try
         {
-            return CreateFileCore(fileName, access, share, mode, options, attributes, info);
+            var status = CreateFileCore(fileName, access, share, mode, options, attributes, info);
+            if (!_isE2ee && status == DokanResult.Success && info.Context is { } context
+                && !RegisterPlainShare(context, fileName, share))
+            {
+                info.Context = null;
+                return DokanResult.SharingViolation;
+            }
+            return status;
         }
         catch (HttpRequestException ex) when (ex.StatusCode == HttpStatusCode.Locked)
         {
@@ -923,8 +995,8 @@ public sealed class CistaNasFileSystem : IDokanOperations, IDisposable
             {
                 if ((access & (DokanNet.FileAccess.WriteData | DokanNet.FileAccess.GenericWrite)) != 0)
                 {
-                    long? existingLength = GetExistingPlainLengthOrNull(plainName);
-                    if (existingLength is null && mode == FileMode.OpenOrCreate)
+                    var existingPlain = GetExistingPlainEntry(plainName);
+                    if (existingPlain is null && mode == FileMode.OpenOrCreate)
                     {
                         // 存在しない → 新規作成。ExistingFileId を plainName のままにすると
                         // UploadPlain が「既存・書込なし・長さ一致」で persist をスキップし、
@@ -933,12 +1005,14 @@ public sealed class CistaNasFileSystem : IDokanOperations, IDisposable
                     }
                     else
                     {
-                        info.Context = new PlainRangeWriteState(this, plainName, plainName, existingLength ?? 0);
+                        info.Context = new PlainRangeWriteState(this, existingPlain?.Name ?? plainName, plainName, existingPlain?.Length ?? 0) { EntryId = existingPlain?.EntryId };
                     }
                 }
                 else
                 {
-                    info.Context = new PlainReadHandle(plainName);
+                    var entry = (access & (DokanNet.FileAccess.Delete | DokanNet.FileAccess.GenericAll)) != 0
+                        ? GetExistingPlainEntry(plainName) : null;
+                    info.Context = new PlainReadHandle(entry?.Name ?? plainName, entry?.EntryId);
                 }
                 return DokanResult.Success;
             }
@@ -995,8 +1069,8 @@ public sealed class CistaNasFileSystem : IDokanOperations, IDisposable
             // 以降の SetEndOfFile(N) でも旧内容が復活しない（round 6）。
             if (!_isE2ee)
             {
-                long? existingLength = GetExistingPlainLengthOrNull(plainName);
-                if (existingLength is null)
+                var existingPlain = GetExistingPlainEntry(plainName);
+                if (existingPlain is null)
                 {
                     // 新規ファイル: ExistingFileId=null で persist が新規作成 PUT を行う
                     var newState = new PlainRangeWriteState(this, plainName, null);
@@ -1005,9 +1079,10 @@ public sealed class CistaNasFileSystem : IDokanOperations, IDisposable
                 }
                 else
                 {
-                    var created = new PlainRangeWriteState(this, plainName, plainName, existingLength.Value)
+                    var created = new PlainRangeWriteState(this, existingPlain.Name, existingPlain.Name, existingPlain.Length)
                     {
                         TruncatedAtOpen = true,
+                        EntryId = existingPlain.EntryId,
                     };
                     created.SetDeclaredSize(0);
                     info.Context = created;
@@ -1035,11 +1110,12 @@ public sealed class CistaNasFileSystem : IDokanOperations, IDisposable
             // ハンドル経由の書き込みが以降すべて AccessDenied になっていた。
             if (!_isE2ee)
             {
-                long? existingLength = GetExistingPlainLengthOrNull(plainName);
-                if (existingLength is null) return DokanResult.FileNotFound;
-                var truncated = new PlainRangeWriteState(this, plainName, plainName, existingLength.Value)
+                var existingPlain = GetExistingPlainEntry(plainName);
+                if (existingPlain is null) return DokanResult.FileNotFound;
+                var truncated = new PlainRangeWriteState(this, existingPlain.Name, existingPlain.Name, existingPlain.Length)
                 {
                     TruncatedAtOpen = true,
+                    EntryId = existingPlain.EntryId,
                 };
                 truncated.SetDeclaredSize(0);
                 info.Context = truncated;
@@ -1083,12 +1159,17 @@ public sealed class CistaNasFileSystem : IDokanOperations, IDisposable
     /// 既存ファイルの黙って上書き（データロス）や偽 FileNotFound を引き起こす（round 6）。
     /// CreateFile 呼び出し元で InternalError へ変換される。
     /// </summary>
-    private long? GetExistingPlainLengthOrNull(string plainName)
+    private static string OrdinaryPath(string path) => path.TrimStart('\\', '/').Replace('\\', '/');
+
+    private FileMetadata? GetExistingPlainEntry(string plainName)
     {
         var entries = CistaNasApiClientFiles.ListFilesAsync(_api, _volumeName).GetAwaiter().GetResult();
-        var e = entries.FirstOrDefault(x => string.Equals(x.Name, plainName, StringComparison.OrdinalIgnoreCase));
-        return e?.Length;
+        var path = OrdinaryPath(plainName);
+        return entries.FirstOrDefault(x => string.Equals(x.Name, path, StringComparison.Ordinal))
+            ?? entries.FirstOrDefault(x => string.Equals(x.Name, path, StringComparison.OrdinalIgnoreCase));
     }
+
+    private long? GetExistingPlainLengthOrNull(string plainName) => GetExistingPlainEntry(plainName)?.Length;
 
     /// <summary>書き込み中のハンドル（WriteState）からの読み込み: 書き込みバッファ（dirty）+ 既存をマージして返す。</summary>
     private NtStatus ReadFromWriteState(WriteState ws, byte[] buffer, out int bytesRead, long offset)
@@ -1252,7 +1333,7 @@ public sealed class CistaNasFileSystem : IDokanOperations, IDisposable
         return filled;
     }
 
-    private sealed record PlainReadHandle(string Path)
+    private sealed record PlainReadHandle(string Path, Guid? EntryId = null)
     {
         public FileRangeVersion Version { get; } = new();
     }
@@ -1822,7 +1903,107 @@ public sealed class CistaNasFileSystem : IDokanOperations, IDisposable
     public NtStatus DeleteDirectory(string fileName, IDokanFileInfo info) => DokanResult.Success;
 
     public NtStatus MoveFile(string oldName, string newName, bool replace, IDokanFileInfo info)
-        => DokanResult.NotImplemented;
+    {
+        if (_isE2ee || info.IsDirectory) return DokanResult.NotImplemented;
+
+        try
+        {
+            var source = OrdinaryPath((info.Context as PlainReadHandle)?.Path
+                ?? (info.Context as PlainRangeWriteState)?.PlainName ?? oldName);
+            var destination = OrdinaryPath(newName);
+            if (source.Length == 0 || destination.Length == 0) return DokanResult.AccessDenied;
+            // ReplaceFileW on Windows can move the original to a generated
+            // backup before moving the replacement into place. A filesystem
+            // callback cannot group these independent requests. Reject that
+            // first move rather than ever leaving the original path missing.
+            if (IsWindowsReplaceBackup(source, destination))
+                return DokanResult.NotImplemented;
+
+            var owner = info.Context;
+            if (!ReservePlainMove(source, destination, owner)) return DokanResult.SharingViolation;
+            try
+            {
+                if (owner is not PlainRangeWriteState writer)
+                    return MovePlainCore(source, destination, replace, info, (owner as PlainReadHandle)?.EntryId);
+
+                // Publish any pending source data first, then block new
+                // callbacks on this handle while moving and rebinding it.
+                UploadWriteState(writer);
+                writer.PersistGate.Wait();
+                try
+                {
+                    writer.Gate.Wait();
+                    try
+                    {
+                        if (writer.HasPending || writer.ReplacementConflicted) return DokanResult.SharingViolation;
+                        return MovePlainCore(source, destination, replace, info, writer.EntryId);
+                    }
+                    finally { writer.Gate.Release(); }
+                }
+                finally { writer.PersistGate.Release(); }
+            }
+            finally { ReleasePlainMove(source, destination); }
+        }
+        catch (HttpRequestException ex)
+        {
+            return ex.StatusCode switch
+            {
+                HttpStatusCode.Conflict => DokanResult.FileExists,
+                HttpStatusCode.PreconditionFailed or HttpStatusCode.Locked => DokanResult.SharingViolation,
+                HttpStatusCode.Forbidden or HttpStatusCode.Unauthorized => DokanResult.AccessDenied,
+                HttpStatusCode.NotFound => DokanResult.FileNotFound,
+                _ => DokanResult.InternalError,
+            };
+        }
+        catch { return DokanResult.InternalError; }
+    }
+
+    internal static bool IsWindowsReplaceBackup(string source, string destination)
+    {
+        const string marker = "~RF";
+        const string extension = ".TMP";
+        int digits = destination.Length - source.Length - marker.Length - extension.Length;
+        if (digits is < 1 or > 8
+            || !destination.StartsWith(source + marker, StringComparison.OrdinalIgnoreCase)
+            || !destination.EndsWith(extension, StringComparison.OrdinalIgnoreCase))
+            return false;
+        foreach (char digit in destination.AsSpan(source.Length + marker.Length, digits))
+            if (!Uri.IsHexDigit(digit)) return false;
+        return true;
+    }
+
+    private NtStatus MovePlainCore(string source, string destination, bool replace, IDokanFileInfo info, Guid? openedEntryId)
+    {
+        var entries = CistaNasApiClientFiles.ListFilesAsync(_api, _volumeName).GetAwaiter().GetResult();
+        var from = entries.FirstOrDefault(e => string.Equals(e.Name, source, StringComparison.Ordinal))
+            ?? entries.FirstOrDefault(e => string.Equals(e.Name, source, StringComparison.OrdinalIgnoreCase));
+        if (from is null) return DokanResult.FileNotFound;
+        if (from.EntryId is not Guid sourceId || sourceId == Guid.Empty) return DokanResult.NotImplemented;
+        if (openedEntryId is Guid opened && opened != sourceId) return DokanResult.SharingViolation;
+        var to = entries.FirstOrDefault(e => string.Equals(e.Name, destination, StringComparison.Ordinal))
+            ?? entries.FirstOrDefault(e => e.EntryId != sourceId && string.Equals(e.Name, destination, StringComparison.OrdinalIgnoreCase));
+        if (to is not null && to.EntryId != sourceId && !replace) return DokanResult.FileExists;
+        if (to is not null && to.EntryId is null) return DokanResult.NotImplemented;
+
+        var target = to?.Name ?? destination;
+        CistaNasApiClientFiles.MoveOrdinaryFileAsync(_api, _volumeName, from.Name, target,
+            replace, sourceId, to?.EntryId ?? Guid.Empty).GetAwaiter().GetResult();
+
+        if (info.Context is PlainRangeWriteState writer)
+        {
+            writer.RebindAfterMove(target, sourceId);
+            MovePlainShare(writer, writer, target);
+        }
+        else if (info.Context is PlainReadHandle read)
+        {
+            var moved = new PlainReadHandle(target, sourceId);
+            info.Context = moved;
+            MovePlainShare(read, moved, target);
+        }
+        InvalidateListingCaches();
+        lock (_statsLock) _cachedStats = null;
+        return DokanResult.Success;
+    }
 
     public NtStatus SetEndOfFile(string fileName, long length, IDokanFileInfo info)
     {
@@ -1975,6 +2156,7 @@ public sealed class CistaNasFileSystem : IDokanOperations, IDisposable
         if (ws.ReplacementConflicted)
             throw new IOException("保存中に別の変更が確定しました。ファイルを開き直してください。");
         bool isNew = ws.ExistingFileId is null;
+        Guid? expected = isNew ? Guid.Empty : ws.EntryId;
         List<(long Offset, byte[] Data)> taken;
         long serverLength;
         long snapshotSize;
@@ -1999,7 +2181,7 @@ public sealed class CistaNasFileSystem : IDokanOperations, IDisposable
             if (taken.Count == 0 && (isNew || ws.TruncatedAtOpen))
             {
                 using var zeros = new ZeroFilledReadStream(Math.Max(0, snapshotSize));
-                CistaNasApiClientFiles.UploadFileAsync(_api, _volumeName, ws.PlainName, zeros).GetAwaiter().GetResult();
+                ws.EntryId = CistaNasApiClientFiles.UploadFileAsync(_api, _volumeName, ws.PlainName, zeros, expected).GetAwaiter().GetResult().EntryId ?? ws.EntryId;
                 CommitPlainLength(ws, snapshotSize, taken);
                 return;
             }
@@ -2017,7 +2199,7 @@ public sealed class CistaNasFileSystem : IDokanOperations, IDisposable
                     if (off >= 0 && off + data.Length <= full.Length)
                         Buffer.BlockCopy(data, 0, full, (int)off, data.Length);
                 }
-                CistaNasApiClientFiles.UploadFileAsync(_api, _volumeName, ws.PlainName, full).GetAwaiter().GetResult();
+                ws.EntryId = CistaNasApiClientFiles.UploadFileAsync(_api, _volumeName, ws.PlainName, full, expected).GetAwaiter().GetResult().EntryId ?? ws.EntryId;
                 CommitPlainLength(ws, snapshotSize, taken);
                 return;
             }
@@ -2034,7 +2216,7 @@ public sealed class CistaNasFileSystem : IDokanOperations, IDisposable
                     if (off >= 0 && off + data.Length <= full.Length)
                         Buffer.BlockCopy(data, 0, full, (int)off, data.Length);
                 }
-                CistaNasApiClientFiles.UploadFileAsync(_api, _volumeName, ws.PlainName, full).GetAwaiter().GetResult();
+                ws.EntryId = CistaNasApiClientFiles.UploadFileAsync(_api, _volumeName, ws.PlainName, full, expected).GetAwaiter().GetResult().EntryId ?? ws.EntryId;
                 CommitPlainLength(ws, snapshotSize, taken);
                 return;
             }
@@ -2080,9 +2262,9 @@ public sealed class CistaNasFileSystem : IDokanOperations, IDisposable
                     Buffer.BlockCopy(data, 0, full, (int)off, (int)Math.Min(data.Length, full.Length - off));
                 }
                 if (version is not null)
-                    CistaNasApiClientFiles.ReplaceFileIfUnchangedAsync(_api, _volumeName, ws.PlainName, full, version).GetAwaiter().GetResult();
+                    CistaNasApiClientFiles.ReplaceFileIfUnchangedAsync(_api, _volumeName, ws.PlainName, full, version, expectedEntryId: expected).GetAwaiter().GetResult();
                 else
-                    CistaNasApiClientFiles.UploadFileAsync(_api, _volumeName, ws.PlainName, full).GetAwaiter().GetResult();
+                    ws.EntryId = CistaNasApiClientFiles.UploadFileAsync(_api, _volumeName, ws.PlainName, full, expected).GetAwaiter().GetResult().EntryId ?? ws.EntryId;
                 CommitPlainLength(ws, snapshotSize, taken);
                 return;
             }
@@ -2091,11 +2273,11 @@ public sealed class CistaNasFileSystem : IDokanOperations, IDisposable
             // the first range and fail on a later range.
             long? guard = isNew ? null : serverLength;
             if (taken.Count > 1)
-                CistaNasApiClientFiles.PatchFileBatchAsync(_api, _volumeName, ws.PlainName, taken, minimumExistingLength: guard).GetAwaiter().GetResult();
+                ws.EntryId = CistaNasApiClientFiles.PatchFileBatchAsync(_api, _volumeName, ws.PlainName, taken, expectedEntryId: expected, minimumExistingLength: guard).GetAwaiter().GetResult() ?? ws.EntryId;
             else
             {
                 var (off, data) = taken[0];
-                CistaNasApiClientFiles.PatchFileRangeAsync(_api, _volumeName, ws.PlainName, off, data, minimumExistingLength: guard).GetAwaiter().GetResult();
+                ws.EntryId = CistaNasApiClientFiles.PatchFileRangeAsync(_api, _volumeName, ws.PlainName, off, data, expected, minimumExistingLength: guard).GetAwaiter().GetResult().EntryId ?? ws.EntryId;
             }
             CommitPlainLength(ws, Math.Max(serverLength, writtenEnd), taken);
         }

@@ -15,6 +15,17 @@ public class DokanFileSystemTests
     // PlainRangeWriteState テスト（非E2EE 差分保存）
     // ====================================================================
 
+    [Theory]
+    [InlineData("report.bin", "report.bin~RF25216ca.TMP", true)]
+    [InlineData("dir/report.bin", "dir/report.bin~rf1234ABCD.tmp", true)]
+    [InlineData("report.bin", "report.bin~RFa.TMP", true)]
+    [InlineData("report.bin", "report.bin~RF123456789.TMP", false)]
+    [InlineData("report.bin", "report.bin~RF25216cG.TMP", false)]
+    [InlineData("report.bin", "other.bin~RF25216ca.TMP", false)]
+    [InlineData("report.bin", "report.bin.tmp", false)]
+    public void PlainMoveDistinguishesGeneratedReplaceBackup(string source, string destination, bool expected)
+        => Assert.Equal(expected, CistaNasFileSystem.IsWindowsReplaceBackup(source, destination));
+
     [Fact]
     public void PlainRangeWriteState_WriteAtOffset0_RecordsRange()
     {

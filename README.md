@@ -164,6 +164,8 @@ dotnet run --project CistaNAS.Web
 
 ### Dokan.NET client
 
+For Windows editor compatibility, see [atomic overwrite saves and limitations](docs/windows-dokan-save.md).
+
 ```bash
 dotnet run --project CistaNAS.Client -- <serverUrl> <username> <password> <mountPoint> [volumeName]
 

@@ -47,6 +47,23 @@ internal static class PathSanitizer
 /// </summary>
 public static class ApiEndpoints
 {
+    private const string EntryConditionHeader = "X-Cista-Entry-Id";
+
+    private static bool ParseEntryCondition(HttpContext ctx, out Guid? expected)
+    {
+        expected = null;
+        if (!ctx.Request.Headers.TryGetValue(EntryConditionHeader, out var header)) return true;
+        if (header.Count != 1 || !Guid.TryParseExact(header[0], "D", out var id)) return false;
+        expected = id;
+        return true;
+    }
+
+    private static IResult FileWriteResult(HttpContext ctx, FileMetadata meta)
+    {
+        ctx.Response.Headers[EntryConditionHeader] = meta.EntryId.ToString("D");
+        return Results.Ok(meta);
+    }
+
     internal static async Task<IResult> ApplyFilePatchAsync(string volumeName, string filePath, long? offset,
         HttpContext ctx, FileService fs)
     {
@@ -64,15 +81,16 @@ public static class ApiEndpoints
                 minimumExistingLength = parsed;
             }
             var stream = ctx.Request.Body;
+            if (!ParseEntryCondition(ctx, out var expected)) return Results.BadRequest();
             bool batch = string.Equals(ctx.Request.ContentType, FilePatchBatch.MediaType, StringComparison.OrdinalIgnoreCase);
             if (batch)
             {
                 if (offset.HasValue) return Results.BadRequest();
                 var (ranges, dataLength) = await FilePatchBatch.ReadHeaderAsync(stream, len, ctx.RequestAborted);
-                return Results.Ok(await fs.PatchBatchAsync(volumeName, fileName, ranges, stream, dataLength, ctx.RequestAborted, minimumExistingLength));
+                return FileWriteResult(ctx, await fs.PatchBatchAsync(volumeName, fileName, ranges, stream, dataLength, ctx.RequestAborted, expected, minimumExistingLength));
             }
             if (offset is not long singleOffset) return Results.BadRequest();
-            return Results.Ok(await fs.PatchRangeAsync(volumeName, fileName, singleOffset, stream, len, ctx.RequestAborted, minimumExistingLength));
+            return FileWriteResult(ctx, await fs.PatchRangeAsync(volumeName, fileName, singleOffset, stream, len, ctx.RequestAborted, expected, minimumExistingLength));
         }
         catch (FileVersionConflictException) { return Results.StatusCode(StatusCodes.Status412PreconditionFailed); }
         catch (Exception ex) when (ex is VolumeException or FileServiceException or InvalidDataException or EndOfStreamException)
@@ -317,6 +335,34 @@ public static class ApiEndpoints
             .RequireAuthorization(CistaAuthorities.VolumeAccess)
             .RequireRateLimiting("api");
 
+        // Separate from the catch-all upload route. An older server must fail
+        // this request without interpreting the JSON body as file content.
+        api.MapPost("/file-operations/{volumeName}/move", async (string volumeName, MoveOrdinaryFileRequest request,
+            FileService fs, HttpContext ctx) =>
+        {
+            if (string.IsNullOrEmpty(request.Source) || request.Source.Length > 4096
+                || string.IsNullOrEmpty(request.Destination) || request.Destination.Length > 4096
+                || request.SourceEntryId == Guid.Empty)
+                return Results.BadRequest();
+            try
+            {
+                var source = PathSanitizer.SanitizeFileName(Uri.EscapeDataString(request.Source));
+                var destination = PathSanitizer.SanitizeFileName(Uri.EscapeDataString(request.Destination));
+                if (source != request.Source || destination != request.Destination) return Results.BadRequest();
+                await fs.MoveFileAsync(volumeName, source, destination, request.Replace,
+                    request.SourceEntryId, request.DestinationEntryId, ctx.RequestAborted);
+                return Results.NoContent();
+            }
+            catch (FileNotFoundException) { return Results.NotFound(); }
+            catch (FileMoveCollisionException) { return Results.Conflict(); }
+            catch (FileVersionConflictException) { return Results.StatusCode(StatusCodes.Status412PreconditionFailed); }
+            catch (Exception ex) when (ex is VolumeException or FileServiceException)
+            { return Results.BadRequest(new { error = ex.Message }); }
+        })
+        .RequireAuthorization(CistaAuthorities.VolumeAccess)
+        .RequireRateLimiting("api")
+        .WithName("MoveOrdinaryFile");
+
         files.MapGet("/", async (string volumeName, FileService fs, HttpContext ctx) =>
         {
             try
@@ -373,10 +419,12 @@ public static class ApiEndpoints
                 string fileName = PathSanitizer.SanitizeFileName(filePath);
                 if (ctx.Request.ContentLength is not long len || len < 0)
                     return Results.StatusCode(StatusCodes.Status411LengthRequired);
+                if (!ParseEntryCondition(ctx, out var expected)) return Results.BadRequest();
                 var stream = ctx.Request.Body;
-                var meta = await fs.UploadAsync(volumeName, fileName, stream, len, ctx.RequestAborted);
-                return Results.Ok(meta);
+                var meta = await fs.UploadAsync(volumeName, fileName, stream, len, ctx.RequestAborted, expected);
+                return FileWriteResult(ctx, meta);
             }
+            catch (FileVersionConflictException) { return Results.StatusCode(StatusCodes.Status412PreconditionFailed); }
             catch (Exception ex) when (ex is VolumeException or FileServiceException)
             { return Results.BadRequest(new { error = ex.Message }); }
         })
@@ -395,9 +443,10 @@ public static class ApiEndpoints
                 string fileName = PathSanitizer.SanitizeFileName(filePath);
                 if (ctx.Request.ContentLength is not long len || len < 0)
                     return Results.StatusCode(StatusCodes.Status411LengthRequired);
+                if (!ParseEntryCondition(ctx, out var expected)) return Results.BadRequest();
                 var meta = await fs.ReplaceIfUnchangedAsync(volumeName, fileName, ctx.Request.Body,
-                    len, matches[0].ToString(), ctx.RequestAborted);
-                return Results.Ok(meta);
+                    len, matches[0].ToString(), ctx.RequestAborted, expected);
+                return FileWriteResult(ctx, meta);
             }
             catch (FileVersionConflictException) { return Results.StatusCode(StatusCodes.Status412PreconditionFailed); }
             catch (Exception ex) when (ex is VolumeException or FileServiceException)
