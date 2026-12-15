@@ -37,7 +37,6 @@ internal sealed class E2eeSmbFileStore : INTFileStore, IDisposable
                         or CreateDisposition.FILE_OVERWRITE_IF or CreateDisposition.FILE_SUPERSEDE))
                         return NTStatus.STATUS_OBJECT_PATH_NOT_FOUND;
                     _fileSystem.CreateDirectoryAsync(path).GetAwaiter().GetResult();
-                    existing = _fileSystem.GetEntryAsync(path).GetAwaiter().GetResult();
                     fileStatus = FileStatus.FILE_CREATED;
                 }
                 else
