@@ -54,7 +54,7 @@ public sealed class MediaPreviewLifecycleTests(PlaywrightWebAppFixture fixture)
                 const stream = window.cistaMedia.streamE2eeDirect({
                     elementId: element.id, mimeType: 'video/mp4', apiUrl: location.origin,
                     jwtToken: sessionStorage.getItem('cista_jwt'), volumeName: 'v', fileId: 'f',
-                    chunkCount: 2, expectedLength: 6, chunkSize: 3, contentGeneration: '9007199254740993', masterKeyHandle: 'key', fileSaltBase64: btoa('salt')
+                    chunkCount: 2, expectedLength: 6, chunkSize: 3, contentGeneration: '9007199254740993', masterKeyHandle: 'key'
                 }).then(() => null, error => error.name);
                 let replacementUrl = null;
                 try {
