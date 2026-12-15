@@ -454,7 +454,7 @@ public sealed class V5TransportService
             volumeName, fileId, writeLeaseToken,
             async leaseCt =>
             {
-                generation = await _files.FinalizeFileAsync(volumeName, fileId, request, leaseCt, writeLeaseToken);
+                generation = await _files.FinalizeFileAsync(volumeName, fileId, request, leaseCt, writeLeaseToken, username);
             }, ct);
         return generation;
     }

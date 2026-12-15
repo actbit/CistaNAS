@@ -391,7 +391,7 @@ public static class E2eeEndpoints
                 async ct =>
                 {
                     long generation = await e2eeFs.FinalizeFileAsync(volumeName, fileId, req, ct,
-                        ctx.Request.Headers[E2eeWriteLeaseService.HeaderName]);
+                        ctx.Request.Headers[E2eeWriteLeaseService.HeaderName], ctx.User.Identity?.Name);
                     ctx.Response.Headers[E2eeTransferProtocol.ContentGenerationHeader] =
                         generation.ToString(System.Globalization.CultureInfo.InvariantCulture);
                 }, ctx.RequestAborted);

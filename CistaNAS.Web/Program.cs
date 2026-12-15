@@ -313,6 +313,7 @@ builder.Services.AddCors(options =>
 });
 
 var app = builder.Build();
+_ = app.Services.GetRequiredService<E2eeCatalogDbRehearsal>();
 
 if (string.IsNullOrWhiteSpace(cista.Jwt.SigningKey))
 {

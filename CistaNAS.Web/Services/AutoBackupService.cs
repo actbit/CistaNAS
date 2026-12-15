@@ -77,7 +77,8 @@ public sealed class AutoBackupService : BackgroundService
     }
 
     /// <summary>自動バックアップが設定上有効か。</summary>
-    public bool IsEnabled => _options.Backup.Enabled && _destination is not null;
+    public bool IsEnabled => !E2eeCatalogDbRehearsal.Configured(_options.Database)
+        && _options.Backup.Enabled && _destination is not null;
 
     /// <summary>管理画面/API向けの現在状態。</summary>
     public AutoBackupStatus GetStatus()

@@ -365,11 +365,12 @@ public sealed class CistaNasApiClient
         return (hash, revision);
     }
 
-    public async Task<long?> FinalizeFileAsync(string volumeName, string fileId, long actualLength, string writeLeaseToken, int? chunkCount = null, long? expectedRevision = null)
+    public async Task<long?> FinalizeFileAsync(string volumeName, string fileId, long actualLength, string writeLeaseToken, int? chunkCount = null, long? expectedRevision = null,
+        Guid? operationId = null, long? expectedContentGeneration = null)
     {
         if (expectedRevision is null && IsGroupTransportVolume(volumeName))
             throw new ArgumentException("操作対象を確認した時点の expectedRevision が必要です。", nameof(expectedRevision));
-        var req = new { actualEncryptedLength = actualLength, chunkCount, expectedRevision };
+        var req = new { actualEncryptedLength = actualLength, chunkCount, expectedRevision, operationId, expectedContentGeneration };
         string path = CistaNasApiClientGroupRoutes.FileRoute(this,
             volumeName,
             $"files/{Uri.EscapeDataString(fileId)}/finalize",

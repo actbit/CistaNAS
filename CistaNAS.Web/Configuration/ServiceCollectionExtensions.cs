@@ -109,6 +109,7 @@ public static class ServiceCollectionExtensions
                 sp.GetRequiredService<ILogger<E2eeCatalogSnapshots>>(),
                 Math.Clamp(catalogCache.MaxEntryBytes, 1024, 16 * 1024 * 1024)));
         }
+        services.AddSingleton<E2eeCatalogDbRehearsal>();
         services.AddScoped<E2eeFileService>();
         services.AddScoped<ChunkGarbageCollector>();
         services.AddSingleton<VolumeIntegrityAuditService>();

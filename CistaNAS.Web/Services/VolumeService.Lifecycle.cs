@@ -241,6 +241,8 @@ public sealed partial class VolumeService
     /// <summary>ボリュームを削除する。username が非 null の場合はオーナーまたは admin のみ実行可能。</summary>
     public Task DeleteVolumeAsync(string name, string? username = null, bool isAdmin = false)
     {
+        if (string.Equals(_options.Value.Database.E2eeRehearsalVolume, name, StringComparison.Ordinal))
+            throw new VolumeException("The E2EE database rehearsal volume cannot be deleted.");
         ValidateStorageName(name);
         return UnderMountGateAsync(async () =>
         {

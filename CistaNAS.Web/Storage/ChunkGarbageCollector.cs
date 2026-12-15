@@ -25,6 +25,7 @@ public sealed class ChunkGarbageCollector
     private readonly IStorageProvider _storage;
     private readonly IChunkStore _chunkStore;
     private readonly TimeSpan _holdPeriod;
+    private readonly string? _dbRehearsalVolume;
 
     public ChunkGarbageCollector(
         VolumeService volumeService,
@@ -38,11 +39,14 @@ public sealed class ChunkGarbageCollector
         _storage = storage;
         _chunkStore = chunkStore;
         _holdPeriod = TimeSpan.FromHours(options.Value.Volume.ChunkGcHoldHours);
+        _dbRehearsalVolume = options.Value.Database.E2eeRehearsalVolume;
     }
 
     public async Task<ChunkGcReport> CollectAsync(
         string volumeName, bool dryRun = true, CancellationToken ct = default)
     {
+        if (string.Equals(_dbRehearsalVolume, volumeName, StringComparison.Ordinal))
+            throw new FileServiceException("Chunk collection is unavailable during E2EE DB rehearsal.");
         if (IsV3VolumeName(volumeName))
             return await CollectV3Async(volumeName, dryRun, ct);
         if (IsV4VolumeName(volumeName))

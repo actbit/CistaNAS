@@ -81,6 +81,9 @@ public sealed class NetworkOptions
 /// <summary>ユーザー/グループDBのプロバイダ設定。</summary>
 public sealed class DatabaseOptions
 {
+    public string? E2eeRehearsalVolume { get; set; }
+    public string? E2eeRehearsalVolumeId { get; set; }
+
     /// <summary>"sqlite" | "postgresql" | "s3" | "azureblob" | "gcs"。</summary>
     public string Provider { get; set; } = "sqlite";
 

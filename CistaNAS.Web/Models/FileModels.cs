@@ -291,7 +291,9 @@ public sealed record E2eeMemberPublicKeyResponse(string Username, string? Public
 public sealed record E2eeFinalizeFileRequest(
     [Range(0, long.MaxValue)] long ActualEncryptedLength,
     int? ChunkCount = null,
-    long? ExpectedRevision = null);
+    long? ExpectedRevision = null,
+    Guid? OperationId = null,
+    long? ExpectedContentGeneration = null);
 public sealed record E2eeListFilesResponse(IReadOnlyList<E2eeFileEntry> Files, long Revision = 0);
 public sealed record E2eeListEntriesResponse(
     IReadOnlyList<E2eeFileEntry> Files,
