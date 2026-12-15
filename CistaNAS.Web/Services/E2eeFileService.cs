@@ -513,7 +513,7 @@ public sealed class E2eeFileService
                         || string.IsNullOrEmpty(actor) || string.IsNullOrEmpty(leaseToken))
                         throw new FileServiceException("DB rehearsal requires a save ID, the expected file generation and an authenticated lease.");
                     catalogId = _dbCatalog!.RequireCatalogId(header.VolumeId);
-                    requestSha = E2eeCatalogDbCommit.RequestFingerprint(_storage.RecoveryIdentity, catalogId,
+                    requestSha = E2eeCatalogDbCommit.RequestFingerprint(_dbCatalog.RecoveryScope(), catalogId,
                         fileId, actor, LeaseHash(leaseToken)!, generation, request.ActualEncryptedLength,
                         request.ChunkCount, request.ExpectedRevision);
                     long? recorded = await _dbCatalog.UseAsync(db => E2eeCatalogDbCommit.FindAsync(db,
@@ -1501,7 +1501,20 @@ public sealed class E2eeFileService
         }
     }
 
-    private Task<IDisposable> AcquireCatalogLockAsync(string volumeName, CancellationToken ct)
-        => _storage.AcquireLockAsync($"catalog-e2ee/{Uri.EscapeDataString(volumeName)}", ct);
+    private async Task<IDisposable> AcquireCatalogLockAsync(string volumeName, CancellationToken ct)
+    {
+        var guard = await _storage.AcquireLockAsync($"catalog-e2ee/{Uri.EscapeDataString(volumeName)}", ct);
+        try
+        {
+            if (_dbCatalog is not null)
+                await _dbCatalog.RequireLegacyWriteUnderLockAsync(volumeName, GetE2eeHeader(volumeName), ct);
+            return guard;
+        }
+        catch
+        {
+            guard.Dispose();
+            throw;
+        }
+    }
 
 }

@@ -38,6 +38,7 @@ public sealed class AutoBackupService : BackgroundService
     private readonly string? _excludedSourcePrefix;
     private readonly string? _volumeDataSourcePrefix;
     private readonly TimeSpan _interval;
+    private readonly E2eeCatalogDbRehearsal? _dbCatalog;
 
     private DateTimeOffset? _lastAttemptAt;
     private DateTimeOffset? _lastSuccessfulBackupAt;
@@ -59,6 +60,7 @@ public sealed class AutoBackupService : BackgroundService
         _options = options.Value;
         _cloudSqliteSync = services.GetService(typeof(CloudSqliteSync)) as CloudSqliteSync;
         _volumeService = services.GetService(typeof(VolumeService)) as VolumeService;
+        _dbCatalog = services.GetService(typeof(E2eeCatalogDbRehearsal)) as E2eeCatalogDbRehearsal;
         _logger = logger;
 
         _dataRoot = Path.GetFullPath(_options.DataRoot);
@@ -210,6 +212,10 @@ public sealed class AutoBackupService : BackgroundService
                 : await _volumeService.AcquireBackupLockAsync(ct);
             using var backupLock = await _storage.AcquireLockAsync(BackupLockName, ct);
             IReadOnlyList<string> blobs = await _storage.ListAsync(ct: ct);
+            if (blobs.Any(path => NormalizeBlobPath(path).EndsWith("/" + E2eeCatalogDbCutover.MarkerName,
+                    StringComparison.Ordinal)))
+                throw new InvalidOperationException("A DB E2EE catalog requires a verified database/object backup pair.");
+            if (_dbCatalog is not null) await _dbCatalog.RequireLegacyBackupAsync(ct);
             string? localDatabasePath = GetLocalDatabasePath();
             string? localDatabaseRelativePath = GetLocalDatabaseRelativePath();
 

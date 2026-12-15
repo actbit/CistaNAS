@@ -167,11 +167,13 @@ internal static class E2eeCatalogShadowImport
         => (c.Index, c.ObjectId, c.CiphertextSha256, c.EncryptedLength, c.Revision, c.KeyEpoch);
 
     internal static async Task<byte[]> ReadAsync(IStorageProvider storage, string path, int limit, CancellationToken ct)
+        => await TryReadAsync(storage, path, limit, ct)
+            ?? throw new InvalidDataException("Required E2EE shadow-import metadata object is missing.");
+
+    internal static async Task<byte[]?> TryReadAsync(IStorageProvider storage, string path, int limit, CancellationToken ct)
     {
         using var destination = new BoundedMemoryStream(limit);
-        if (!await storage.CopyToAsync(path, destination, ct))
-            throw new InvalidDataException("Required E2EE shadow-import metadata object is missing.");
-        return destination.ToArray();
+        return await storage.CopyToAsync(path, destination, ct) ? destination.ToArray() : null;
     }
 
     private sealed class BoundedMemoryStream(int limit) : MemoryStream

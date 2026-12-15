@@ -9,6 +9,8 @@ public sealed class E2eeCatalogImport
     // Scoped to the storage namespace and the immutable volume ID, not its display name.
     public required string Id { get; set; }
     public long CatalogRevision { get; set; }
+    public Guid? AuthorityEpoch { get; set; }
+    public long? AuthorityBaselineRevision { get; set; }
     public required string SourceSha256 { get; set; }
     public List<E2eeCatalogImportedEntry> Entries { get; set; } = [];
 
@@ -21,6 +23,7 @@ public sealed class E2eeCatalogImport
             e.Property(x => x.Id).HasMaxLength(64);
             e.Property(x => x.SourceSha256).HasMaxLength(64);
             e.Property(x => x.CatalogRevision).IsConcurrencyToken();
+            e.Property(x => x.AuthorityEpoch).IsConcurrencyToken();
             e.HasMany(x => x.Entries).WithOne().HasForeignKey(x => x.ImportId)
                 .OnDelete(DeleteBehavior.Cascade);
         });

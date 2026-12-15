@@ -45,3 +45,28 @@ This was exercised with a PostgreSQL dump restored into a separate database and 
 ciphertext copied into a separate RustFS bucket with no legacy JSON. Verification failed with a
 deliberately missing chunk and passed after supplying the last referenced ciphertext object.
 V7 native Dokan retry was also exercised through the real server before making that snapshot.
+
+
+## Record a cutover on a stopped rehearsal host
+
+Do not run this while another process can write the test volume. Verify the snapshot first, then
+stop the test server and record the cutover with a new, randomly generated epoch. Set the explicit
+rehearsal volume and immutable ID, and supply these startup options:
+
+    --e2ee-catalog-record-rehearsal-cutover=<volume>
+    --e2ee-catalog-cutover-epoch=<guid-without-dashes>
+    --e2ee-catalog-cutover-baseline-revision=<verified-revision>
+    --e2ee-catalog-cutover-baseline-sha256=<verified-legacy-catalog-sha256>
+
+This does not start HTTP. The record in the DB is written before the object-store witness. If the
+second write fails, the mount fails closed instead of choosing the retained JSON. Resume with
+the original epoch and exact baseline, not a new epoch or a modified legacy catalog. A successful
+rerun sees the same existing witness and leaves it unchanged. Do not manually remove either
+record: a mismatch is an error on mount.
+
+On a rehearsal mount, the approved epoch is pinned; a DB connection that returns a different
+epoch cannot serve or save files. Dry-run collection includes both the legacy baseline and
+visible/pending DB references. Actual object deletion and old-format backups remain blocked.
+An old DB restore must not be pointed at a serving node without first reconciling and fencing
+the restored authority epoch. Runtime production activation and coordinated backup retention
+are not enabled by this procedure.

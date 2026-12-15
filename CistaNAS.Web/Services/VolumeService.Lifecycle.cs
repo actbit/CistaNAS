@@ -261,6 +261,9 @@ public sealed partial class VolumeService
                 existingHeader = await LoadHeaderIfExistsAsync(name);
             }
             // 新規 I/O の受付を停止してから TryRemove（レースによる use-after-dispose 防止）
+            if (existingHeader is { IsE2ee: true } && _dbCatalog is not null)
+                await _dbCatalog.RequireLegacyCatalogForDeletionAsync(name, existingHeader);
+
             if (_mounted.TryGetValue(name, out var closing))
                 closing.IoTracker.Close();
 

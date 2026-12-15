@@ -158,6 +158,50 @@ public sealed class E2eeCatalogShadowImportTests
             Assert.Equal(new[] { 2, 1 }, file.ChunkKeyEpochs);
             rows.Entries.Single().Chunks.RemoveAt(0);
             Assert.Throws<InvalidDataException>(() => E2eeCatalogDbSnapshot.Read(rows));
+            string importId = E2eeCatalogShadowImport.GetCatalogId(store, volumeId);
+            string originalDigest = Convert.ToHexString(SHA256.HashData(original));
+            var epoch = Guid.NewGuid();
+            await using var probe = NewContext();
+            Assert.Null(await E2eeCatalogDbCutover.InspectAsync(probe, store, vol, volumeId));
+            // A crash after the DB commit but before the object-store write must
+            // never choose the still-present JSON as authoritative.
+            await using (var half = NewContext())
+            {
+                var rootRow = await half.Set<E2eeCatalogImport>().SingleAsync();
+                rootRow.AuthorityEpoch = epoch;
+                rootRow.AuthorityBaselineRevision = 17;
+                await half.SaveChangesAsync();
+            }
+            await Assert.ThrowsAsync<InvalidDataException>(() =>
+                E2eeCatalogDbCutover.InspectAsync(probe, store, vol, volumeId));
+            await using var wrongEpoch = NewContext();
+            await Assert.ThrowsAsync<InvalidDataException>(() =>
+                E2eeCatalogDbCutover.RecordPreparedAsync(wrongEpoch, store, vol, volumeId, Guid.NewGuid(), 17, originalDigest));
+            await using var resume = NewContext();
+            var activated = await E2eeCatalogDbCutover.RecordPreparedAsync(resume, store, vol, volumeId, epoch, 17, originalDigest);
+            Assert.Equal(importId, activated.CatalogId);
+            Assert.Equal(epoch, activated.Epoch);
+            Assert.Equal(activated, await E2eeCatalogDbCutover.InspectAsync(probe, store, vol, volumeId));
+            await using var repeated = NewContext();
+            Assert.Equal(activated, await E2eeCatalogDbCutover.RecordPreparedAsync(repeated, store, vol, volumeId, epoch, 17, originalDigest));
+            await using (var wrongRestore = NewContext())
+            {
+                var restored = await wrongRestore.Set<E2eeCatalogImport>().SingleAsync();
+                restored.AuthorityEpoch = Guid.NewGuid();
+                await wrongRestore.SaveChangesAsync();
+                await Assert.ThrowsAsync<InvalidDataException>(() =>
+                    E2eeCatalogDbCutover.InspectAsync(probe, store, vol, volumeId));
+                restored.AuthorityEpoch = epoch;
+                await wrongRestore.SaveChangesAsync();
+            }
+            using (var malformed = new MemoryStream("not a witness"u8.ToArray()))
+                await store.WriteAtomicAsync(vol + "/" + E2eeCatalogDbCutover.MarkerName, malformed);
+            await Assert.ThrowsAsync<InvalidDataException>(() =>
+                E2eeCatalogDbCutover.InspectAsync(probe, store, vol, volumeId));
+            await Write(E2eeCatalogDbCutover.MarkerName, activated);
+            Assert.Equal(activated, await E2eeCatalogDbCutover.InspectAsync(probe, store, vol, volumeId));
+            Assert.Equal(original, await store.ReadAsync(vol + "/catalog-e2ee.json"));
+
             catalog.Revision++;
             await Write("catalog-e2ee.json", catalog);
             await Assert.ThrowsAsync<InvalidOperationException>(() => E2eeCatalogShadowImport.RunAsync(db, store, vol));

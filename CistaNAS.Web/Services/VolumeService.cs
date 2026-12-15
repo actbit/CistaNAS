@@ -26,6 +26,7 @@ public sealed partial class VolumeService : IAsyncDisposable
     private readonly VolumeMetadataStore _metaStore;
     private readonly IChunkStore _chunkStore;
     private readonly ILogger<VolumeService> _logger;
+    private readonly E2eeCatalogDbRehearsal? _dbCatalog;
 
     private readonly ConcurrentDictionary<string, MountedVolume> _mounted = new();
     private readonly SemaphoreSlim _mountGate = new(1, 1);
@@ -71,7 +72,7 @@ public sealed partial class VolumeService : IAsyncDisposable
         IServiceScopeFactory scopeFactory,
         VolumeMetadataStore metaStore,
         IChunkStore chunkStore,
-        ILogger<VolumeService> logger)
+        ILogger<VolumeService> logger, E2eeCatalogDbRehearsal? dbCatalog = null)
     {
         _options = options;
         _volumeDataPath = options.Value.Storage.VolumeDataPath ?? options.Value.DataRoot;
@@ -79,6 +80,7 @@ public sealed partial class VolumeService : IAsyncDisposable
         _metaStore = metaStore;
         _chunkStore = chunkStore;
         _logger = logger;
+        _dbCatalog = dbCatalog;
         Directory.CreateDirectory(_volumeDataPath);
     }
 

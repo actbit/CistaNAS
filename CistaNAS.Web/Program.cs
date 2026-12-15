@@ -349,6 +349,30 @@ using (var initScope = app.Services.CreateAsyncScope())
     var dbLogger = initScope.ServiceProvider.GetRequiredService<ILoggerFactory>().CreateLogger("DatabaseInitializer");
     await DatabaseInitializer.InitializeAsync(db, dbLogger);
 
+    if (builder.Configuration["e2ee-catalog-record-rehearsal-cutover"] is { } cutoverVolume)
+    {
+        var rehearsal = app.Services.GetRequiredService<E2eeCatalogDbRehearsal>();
+        if (!rehearsal.Targets(cutoverVolume)
+            || !Guid.TryParseExact(cista.Database.E2eeRehearsalVolumeId, "N", out var immutableId)
+            || !Guid.TryParseExact(builder.Configuration["e2ee-catalog-cutover-epoch"], "N", out var cutoverEpoch)
+            || cutoverEpoch == Guid.Empty)
+            throw new InvalidOperationException("Recording a cutover requires the isolated rehearsal volume and an explicit cutover epoch.");
+        if (!long.TryParse(builder.Configuration["e2ee-catalog-cutover-baseline-revision"], out long baselineRevision)
+            || builder.Configuration["e2ee-catalog-cutover-baseline-sha256"] is not string baselineSha)
+            throw new InvalidOperationException("The verified legacy baseline revision and SHA-256 must be pinned.");
+        var cutoverStorage = initScope.ServiceProvider.GetRequiredService<IStorageProvider>();
+        var cutoverChunks = initScope.ServiceProvider.GetRequiredService<IChunkStore>();
+        var verified = await E2eeCatalogDbRestoreVerifier.VerifyAsync(db, cutoverStorage, cutoverChunks,
+            cutoverVolume, immutableId, cutoverStorage.RecoveryIdentity);
+        if (verified.CatalogRevision != baselineRevision)
+            throw new InvalidOperationException("The DB baseline revision differs from the cutover plan.");
+        var witness = await E2eeCatalogDbCutover.RecordPreparedAsync(db, cutoverStorage, cutoverVolume,
+            immutableId, cutoverEpoch, baselineRevision, baselineSha);
+        app.Logger.LogInformation("E2EE rehearsal authority recorded at revision {Revision}, epoch {Epoch}.",
+            witness.BaselineRevision, witness.Epoch);
+        return;
+    }
+
     if (builder.Configuration["e2ee-catalog-verify-db-restore"] is { } restoredVolume)
     {
         var rehearsal = app.Services.GetRequiredService<E2eeCatalogDbRehearsal>();

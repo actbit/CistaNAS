@@ -155,6 +155,13 @@ namespace CistaNAS.Web.Migrations.PostgreSql.Migrations
                         .HasMaxLength(64)
                         .HasColumnType("character varying(64)");
 
+                    b.Property<long?>("AuthorityBaselineRevision")
+                        .HasColumnType("bigint");
+
+                    b.Property<Guid?>("AuthorityEpoch")
+                        .IsConcurrencyToken()
+                        .HasColumnType("uuid");
+
                     b.Property<long>("CatalogRevision")
                         .IsConcurrencyToken()
                         .HasColumnType("bigint");

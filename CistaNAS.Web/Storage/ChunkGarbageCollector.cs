@@ -26,13 +26,14 @@ public sealed class ChunkGarbageCollector
     private readonly IChunkStore _chunkStore;
     private readonly TimeSpan _holdPeriod;
     private readonly string? _dbRehearsalVolume;
+    private readonly E2eeCatalogDbRehearsal? _dbCatalog;
 
     public ChunkGarbageCollector(
         VolumeService volumeService,
         JournalService journalService,
         IStorageProvider storage,
         IChunkStore chunkStore,
-        IOptions<CistaNasOptions> options)
+        IOptions<CistaNasOptions> options, E2eeCatalogDbRehearsal? dbCatalog = null)
     {
         _volumeService = volumeService;
         _journalService = journalService;
@@ -40,12 +41,13 @@ public sealed class ChunkGarbageCollector
         _chunkStore = chunkStore;
         _holdPeriod = TimeSpan.FromHours(options.Value.Volume.ChunkGcHoldHours);
         _dbRehearsalVolume = options.Value.Database.E2eeRehearsalVolume;
+        _dbCatalog = dbCatalog;
     }
 
     public async Task<ChunkGcReport> CollectAsync(
         string volumeName, bool dryRun = true, CancellationToken ct = default)
     {
-        if (string.Equals(_dbRehearsalVolume, volumeName, StringComparison.Ordinal))
+        if (!dryRun && string.Equals(_dbRehearsalVolume, volumeName, StringComparison.Ordinal))
             throw new FileServiceException("Chunk collection is unavailable during E2EE DB rehearsal.");
         if (IsV3VolumeName(volumeName))
             return await CollectV3Async(volumeName, dryRun, ct);
@@ -357,11 +359,16 @@ public sealed class ChunkGarbageCollector
         var result = new HashSet<string>(StringComparer.Ordinal);
         if (header.IsE2ee)
         {
+            E2eeCatalog? dbCatalog = _dbCatalog is null ? null
+                : await _dbCatalog.ReadDbGcCatalogUnderLockAsync(volumeName, header, ct);
             byte[]? data = await _storage.ReadAsync($"{volumeName}/catalog-e2ee.json", ct)
                 ?? throw new InvalidDataException("E2EE カタログが見つからないため、GCを中止しました。");
             var catalog = JsonSerializer.Deserialize<E2eeCatalog>(data, JsonOptions)
                 ?? throw new InvalidDataException("E2EE カタログが不正なため、GCを中止しました。");
-            return E2eeReferencedObjects(catalog);
+            // Retain the rollback baseline as well as the active DB version.
+            var referenced = E2eeReferencedObjects(catalog);
+            if (dbCatalog is not null) referenced.UnionWith(E2eeReferencedObjects(dbCatalog));
+            return referenced;
         }
         else
         {

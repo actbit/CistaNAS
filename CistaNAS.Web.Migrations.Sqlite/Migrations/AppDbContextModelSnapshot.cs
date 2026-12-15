@@ -150,6 +150,13 @@ namespace CistaNAS.Web.Migrations.Sqlite.Migrations
                         .HasMaxLength(64)
                         .HasColumnType("TEXT");
 
+                    b.Property<long?>("AuthorityBaselineRevision")
+                        .HasColumnType("INTEGER");
+
+                    b.Property<Guid?>("AuthorityEpoch")
+                        .IsConcurrencyToken()
+                        .HasColumnType("TEXT");
+
                     b.Property<long>("CatalogRevision")
                         .IsConcurrencyToken()
                         .HasColumnType("INTEGER");
