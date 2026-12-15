@@ -109,16 +109,34 @@ public sealed class StreamingFileService(CistaNasApiClient api, E2eeSession sess
     {
         private readonly FileRangeVersion _version = new();
 
+        // One RAM-only window serves consecutive player callbacks. An out-of-window
+        // seek wipes it before requesting a new authenticated range.
+        private const int ReadWindowBytes = 256 * 1024;
+        private byte[] _window = [];
+        private long _windowStart;
+        private long _windowFetchedAt;
+
         protected override async ValueTask<int> ReadCoreAsync(long offset, Memory<byte> destination, CancellationToken ct)
         {
-            byte[] bytes = await api.DownloadFileRangeAsync(volume, path, offset, destination.Length, ct, requireExactRange: true, version: _version).ConfigureAwait(false);
-            try
+            if (offset < _windowStart || offset - _windowStart > _window.Length - destination.Length
+                || System.Diagnostics.Stopwatch.GetElapsedTime(_windowFetchedAt) >= TimeSpan.FromSeconds(1))
             {
-                if (bytes.Length != destination.Length) throw new EndOfStreamException("読み取り範囲の長さが一致しません。");
-                bytes.CopyTo(destination);
-                return bytes.Length;
+                ClearBuffers();
+                int count = (int)Math.Min(ReadWindowBytes, Length - offset);
+                _window = await api.DownloadFileRangeAsync(volume, path, offset, count, ct,
+                    requireExactRange: true, version: _version).ConfigureAwait(false);
+                _windowStart = offset;
+                _windowFetchedAt = System.Diagnostics.Stopwatch.GetTimestamp();
             }
-            finally { CryptographicOperations.ZeroMemory(bytes); }
+
+            _window.AsMemory((int)(offset - _windowStart), destination.Length).CopyTo(destination);
+            return destination.Length;
+        }
+
+        protected override void ClearBuffers()
+        {
+            CryptographicOperations.ZeroMemory(_window);
+            _window = [];
         }
     }
 
