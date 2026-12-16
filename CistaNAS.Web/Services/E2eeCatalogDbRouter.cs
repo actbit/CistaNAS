@@ -10,14 +10,16 @@ using Microsoft.Extensions.Options;
 
 namespace CistaNAS.Web.Services;
 
-// JSON remains the default. Normal DB serving requires explicit per-volume
-// configuration and agreement of the storage witness and shared PostgreSQL.
+// Never infer authority from the presence or absence of legacy JSON. Shared
+// PostgreSQL and the object-storage witness must agree for DB serving.
 public sealed class E2eeCatalogDbRouter
 {
     public const string EnvironmentName = "E2eeCatalogRehearsal";
     private readonly IServiceScopeFactory _scopes;
     private readonly IStorageProvider _storage;
     private readonly Dictionary<string, Binding> _bindings = new(StringComparer.Ordinal);
+    private readonly bool _autoSelectPrepared;
+    private readonly ConcurrentDictionary<string, Binding> _discovered = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<string, E2eeCatalogDbFence> _mounted = new(StringComparer.Ordinal);
     private sealed record Binding(Guid VolumeId, Guid? ExpectedEpoch, bool Rehearsal);
 
@@ -43,9 +45,11 @@ public sealed class E2eeCatalogDbRouter
             _bindings.Add(db.E2eeRehearsalVolume, new(id, null, true));
             return;
         }
+        bool safeServing = string.Equals(db.Provider, "postgresql", StringComparison.OrdinalIgnoreCase)
+            && db.E2eeManualPairedBackups && !options.Value.Backup.Enabled;
+        _autoSelectPrepared = safeServing && db.E2eeAutoSelectPreparedCatalogs;
         if (db.E2eeAuthoritativeVolumes.Count == 0) return;
-        if (!string.Equals(db.Provider, "postgresql", StringComparison.OrdinalIgnoreCase)
-            || !db.E2eeManualPairedBackups || options.Value.Backup.Enabled)
+        if (!safeServing)
             throw new InvalidOperationException("Serving DB E2EE catalogs requires shared PostgreSQL, manual verified paired backups, and legacy automatic backup disabled.");
 
         var ids = new HashSet<Guid>();
@@ -60,7 +64,10 @@ public sealed class E2eeCatalogDbRouter
         }
     }
 
-    internal bool Targets(string name) => _bindings.ContainsKey(name);
+    internal bool Targets(string name) => TryGetBinding(name, out _);
+
+    private bool TryGetBinding(string name, out Binding binding)
+        => _bindings.TryGetValue(name, out binding!) || _discovered.TryGetValue(name, out binding!);
     internal bool IsRehearsalTarget(string name) => _bindings.TryGetValue(name, out var binding) && binding.Rehearsal;
 
     internal async Task ValidateServingConfigurationAsync(CancellationToken ct)
@@ -87,11 +94,15 @@ public sealed class E2eeCatalogDbRouter
             return;
         }
         var witness = await UseAsync(db => E2eeCatalogDbCutover.InspectAsync(db, _storage, volume, volumeId));
-        if (!_bindings.TryGetValue(volume, out var binding))
+        if (!TryGetBinding(volume, out var binding))
         {
-            if (witness is not null)
+            if (witness is null) return;
+            if (!_autoSelectPrepared)
                 throw new VolumeException("The volume catalog is DB-authoritative. Refusing to mount with the JSON catalog.");
-            return;
+
+            // Bind the first verified epoch for the process lifetime. A restore
+            // or namespace change cannot quietly rebind an already used name.
+            binding = _discovered.GetOrAdd(volume, new Binding(volumeId, witness.Epoch, false));
         }
         if (binding.VolumeId != volumeId || (!binding.Rehearsal &&
             (witness is null || witness.Epoch != binding.ExpectedEpoch)))
@@ -128,7 +139,7 @@ public sealed class E2eeCatalogDbRouter
         return await UseAsync(async db =>
         {
             var witness = await E2eeCatalogDbCutover.InspectUnderLockAsync(db, _storage, volume, volumeId, ct);
-            if (!_bindings.TryGetValue(volume, out var binding))
+            if (!TryGetBinding(volume, out var binding))
             {
                 if (witness is not null)
                     throw new FileServiceException("Refusing to collect DB-authoritative E2EE chunks using the legacy catalog.");
@@ -150,7 +161,7 @@ public sealed class E2eeCatalogDbRouter
 
     internal string RequireCatalogId(string volume, string? mountedVolumeId)
     {
-        if (!_bindings.TryGetValue(volume, out var binding) ||
+        if (!TryGetBinding(volume, out var binding) ||
             !Guid.TryParseExact(mountedVolumeId, "N", out var mounted) || mounted != binding.VolumeId)
             throw new InvalidDataException("The mounted E2EE volume does not match the configured database catalog.");
         return E2eeCatalogShadowImport.GetCatalogId(_storage, binding.VolumeId);
