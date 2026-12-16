@@ -243,7 +243,8 @@ public sealed class LinuxFuseMountTests
 
             var start = new ProcessStartInfo("sudo")
             {
-                UseShellExecute = false, RedirectStandardOutput = true, RedirectStandardError = true,
+                UseShellExecute = false, RedirectStandardInput = true,
+                RedirectStandardOutput = true, RedirectStandardError = true,
             };
             foreach (var arg in new[] { "-n", "timeout", "--kill-after=3s", "45s", "smbd",
                          "--foreground", "--no-process-group", "--debug-stdout", "--debuglevel=2", "--configfile", config })
@@ -295,7 +296,10 @@ public sealed class LinuxFuseMountTests
             {
                 if (!daemon.HasExited)
                 {
-                    await RunSambaCommandAsync("sudo", ["-n", "smbcontrol", "-s", config, "smbd", "shutdown"]);
+                    // Foreground smbd exits when its stdin closes. The test host's
+                    // stdin is already at EOF, so give the child its own pipe and
+                    // close it only once all client requests have completed.
+                    daemon.StandardInput.Close();
                     await daemon.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(48));
                 }
                 // Samba may create root-owned state. Never traverse the FUSE
