@@ -10,7 +10,7 @@ namespace CistaNAS.Fuse;
 
 internal static class Program
 {
-    private const string Usage = "Usage: cistanas-fuse [--direct-io | --read-write | --ordinary-read-write] <server-url> <username> <e2ee-volume> <empty-mount-directory>";
+    private const string Usage = "Usage: cistanas-fuse [--direct-io | --read-write | --ordinary-read-write] <server-url> <username> <volume> <empty-mount-directory>";
 
     public static async Task<int> Main(string[] args)
     {
@@ -62,7 +62,12 @@ internal static class Program
                 if (ordinary is null || ordinary.EncryptionMode is not ("server" or "none"))
                     throw new InvalidOperationException("This mode is for ordinary (server-encrypted or unencrypted) volumes.");
                 if (!ordinary.IsMounted)
-                    await api.MountVolumeAsync(options.Volume, ordinary.EncryptionMode == "server" ? password : "");
+                {
+                    string volumePassword = ordinary.Encrypted
+                        ? ReadPassword("Volume password (Enter to use account password): ") : "";
+                    await api.MountVolumeAsync(options.Volume,
+                        ordinary.Encrypted && volumePassword.Length == 0 ? password : volumePassword);
+                }
                 MountArguments.ValidateMountPoint(options.MountPoint);
                 await using var ordinaryFs = new OrdinaryFuseAdapter(api, options.Volume, options.MountPoint);
                 authorization.BeginMountedRequests();

@@ -64,6 +64,7 @@ On Android, save several named server addresses on the connection screen. Use **
 Linux and macOS: [mount-free desktop viewer](docs/desktop-viewer.md). Windows drive mounting still uses Dokan.
 
 Optional: [read-only Linux FUSE mount](docs/e2ee-filesystem.md#read-only-linux-command) for E2EE volumes. The desktop viewer works without mounting.
+Ordinary volumes can opt in to [bounded Linux FUSE writes](docs/e2ee-filesystem.md#ordinary-linux-writes-bounded-profile) for small files. Editors that save by renaming a temporary file are not supported by this profile.
 
 ## Storage Providers
 

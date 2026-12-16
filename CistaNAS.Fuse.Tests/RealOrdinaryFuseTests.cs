@@ -11,7 +11,14 @@ namespace CistaNAS.Fuse.Tests;
 public sealed class RealOrdinaryFuseTests
 {
     [DisposableFuseBackendFact]
-    public async Task NativeOrdinaryEmptyCreateConflictsAndGenerationCheckedWrites()
+    public Task NativeOrdinaryEmptyCreateConflictsAndGenerationCheckedWrites()
+        => CheckOrdinaryWritesAsync(encrypted: false);
+
+    [DisposableFuseBackendFact]
+    public Task NativeServerEncryptedEmptyCreateConflictsAndGenerationCheckedWrites()
+        => CheckOrdinaryWritesAsync(encrypted: true);
+
+    private static async Task CheckOrdinaryWritesAsync(bool encrypted)
     {
         var endpoint = new Uri(Environment.GetEnvironmentVariable("CISTANAS_FUSE_E2E_ENDPOINT")!);
         Assert.Equal("127.0.0.1", endpoint.Host);
@@ -31,8 +38,10 @@ public sealed class RealOrdinaryFuseTests
         independentApi.SetToken(await independentApi.LoginAsync("admin", password));
 
         string volume = $"fuse-ordinary-{Guid.NewGuid():N}";
-        var created = await api.CreateVolumeAsync(volume, "admin", encrypted: false);
-        if (!created.IsMounted) await api.MountVolumeAsync(volume, "");
+        string? volumePassword = encrypted ? Convert.ToHexString(RandomNumberGenerator.GetBytes(16)) : null;
+        var created = await api.CreateVolumeAsync(volume, "admin", volumePassword, encrypted: encrypted);
+        Assert.Equal(encrypted, created.Encrypted);
+        if (!created.IsMounted) await api.MountVolumeAsync(volume, volumePassword ?? "");
         var root = Directory.CreateTempSubdirectory("cistanas-fuse-ordinary-");
         var mount = root.CreateSubdirectory("mount");
         const string name = "file.bin";
