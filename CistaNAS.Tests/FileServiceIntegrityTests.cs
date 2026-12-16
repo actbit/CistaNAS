@@ -135,6 +135,38 @@ public sealed class FileServiceIntegrityTests(ITestOutputHelper output)
     }
 
     [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task AtomicFileMoveRejectsNonEmptyDirectoryMarkerWithoutChangingEitherPath(bool chunked)
+    {
+        await using var fixture = await Fixture.CreateAsync(chunked, false);
+        await fixture.UploadAsync("folder", []);
+        await fixture.UploadAsync("folder/nested/child.bin", [1, 2, 3]);
+        await fixture.UploadAsync("target", [4, 5]);
+        await fixture.UploadAsync("folder-sibling", [6]);
+
+        var before = (await fixture.Files.ListAsync(fixture.Volume)).Files.ToDictionary(f => f.Name);
+        await Assert.ThrowsAsync<FileServiceException>(() => fixture.Files.MoveFileAsync(
+            fixture.Volume, "folder", "target-new", false, before["folder"].EntryId, Guid.Empty, default));
+        await Assert.ThrowsAsync<FileServiceException>(() => fixture.Files.MoveFileAsync(
+            fixture.Volume, "folder", "target", true, before["folder"].EntryId, before["target"].EntryId, default));
+
+        await fixture.RemountAsync();
+        var after = (await fixture.Files.ListAsync(fixture.Volume)).Files.ToDictionary(f => f.Name);
+        Assert.Equal(before.Keys.Order(), after.Keys.Order());
+        foreach (var (name, original) in before)
+            Assert.Equal(original.EntryId, after[name].EntryId);
+        Assert.Empty(await fixture.ReadAsync("folder"));
+        Assert.Equal(new byte[] { 1, 2, 3 }, await fixture.ReadAsync("folder/nested/child.bin"));
+        Assert.Equal(new byte[] { 4, 5 }, await fixture.ReadAsync("target"));
+
+        // A similar prefix is not a descendant and does not block a file rename.
+        await fixture.Files.MoveFileAsync(fixture.Volume, "folder-sibling", "folder-sibling-renamed",
+            false, before["folder-sibling"].EntryId, Guid.Empty, default);
+        Assert.Equal(new byte[] { 6 }, await fixture.ReadAsync("folder-sibling-renamed"));
+    }
+
+    [Theory]
     [InlineData(false, false)]
     [InlineData(false, true)]
     [InlineData(true, false)]
