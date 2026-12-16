@@ -61,7 +61,6 @@ public static class ApiEndpoints
     private static IResult FileWriteResult(HttpContext ctx, FileMetadata meta)
     {
         ctx.Response.Headers[EntryConditionHeader] = meta.EntryId.ToString("D");
-        ctx.Response.Headers.ETag = FileService.DownloadEntityTag(meta);
         return Results.Ok(meta);
     }
 
@@ -455,6 +454,7 @@ public static class ApiEndpoints
                     ? await fs.UploadAsync(volumeName, fileName, ctx.Request.Body, len, ctx.RequestAborted, Guid.Empty)
                     : await fs.ReplaceIfUnchangedAsync(volumeName, fileName, ctx.Request.Body,
                         len, matches[0].ToString(), ctx.RequestAborted, expected);
+                ctx.Response.Headers.ETag = FileService.DownloadEntityTag(meta);
                 return FileWriteResult(ctx, meta);
             }
             catch (FileVersionConflictException) { return Results.StatusCode(StatusCodes.Status412PreconditionFailed); }

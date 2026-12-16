@@ -92,7 +92,7 @@ public sealed class OrdinaryFuseAdapter : ILinuxFuseBackend, IAsyncDisposable
         try
         {
             if (write) data = new byte[WritableBytes];
-            Memory<byte>? payload = write && !truncate && entry is not null ? data!.AsMemory(0, checked((int)entry.Length)) : null;
+            Memory<byte>? payload = write && !truncate && entry is not null ? data!.AsMemory(0, checked((int)entry.Length)) : (Memory<byte>?)null;
             FileRangeVersion? version = entry is null ? null : await _api.OpenOrdinaryVersionAsync(_volume, entry, payload, ct);
             if (write && entry is not null && (entry.EntryId is null || entry.EntryId == Guid.Empty))
                 throw new IOException("Ordinary file identity is missing.");
@@ -232,7 +232,7 @@ public sealed class OrdinaryFuseAdapter : ILinuxFuseBackend, IAsyncDisposable
     private static string Normalize(string path)
     {
         string[] parts = path.Trim('/').Split('/', StringSplitOptions.RemoveEmptyEntries);
-        if (parts.Any(part => part is "." or ".." || part.Contains('\\') || part.Contains('\0')))
+        if (parts.Any(part => part is "." or ".." || part.Contains('\\') || part.Contains('\0') || part.Contains('%')))
             throw new ArgumentException("Invalid path segment.", nameof(path));
         return string.Join('/', parts);
     }
