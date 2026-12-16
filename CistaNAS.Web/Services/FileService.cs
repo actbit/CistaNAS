@@ -397,7 +397,7 @@ public sealed partial class FileService
                         return existing;
                     }
 
-                    newObjectId = $"{fileName}.patch-{Guid.NewGuid():N}";
+                    newObjectId = $"patch-{Guid.NewGuid():N}";
                     var empty = new FileMetadata
                     {
                         Name = fileName,
@@ -422,7 +422,7 @@ public sealed partial class FileService
                 }
 
                 string oldObjectId = existing?.ChunkObjectId ?? fileName;
-                newObjectId = $"{fileName}.patch-{Guid.NewGuid():N}";
+                newObjectId = $"patch-{Guid.NewGuid():N}";
 
                 var chunkSizes = existing is null ? new List<int>() : new List<int>(existing.ChunkSizes);
                 // 既存ファイルのソルトをそのまま使う（範囲外チャンクは暗号文のまま
@@ -611,7 +611,8 @@ public sealed partial class FileService
                 throw new FileServiceException($"ファイル '{fileName}' は要修復状態です。自動上書きを拒否しました。");
             // 新規アップロードは別オブジェクトへ書き込み、カタログ切り替えを
             // 最後に行う。既存ファイルの旧オブジェクトは失敗時も保持する。
-            objectId = $"{fileName}.upload-{Guid.NewGuid():N}";
+            // Keep storage components independent of user-visible UTF-8 filenames.
+            objectId = $"upload-{Guid.NewGuid():N}";
 
             var chunkSizes = new List<int>();
             byte[] buffer = new byte[chunkSize];
