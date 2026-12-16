@@ -1671,6 +1671,10 @@ public sealed class CistaNasFileSystem : IDokanOperations, IDisposable
                 bytesWritten = buffer.Length;
                 return DokanResult.Success;
             }
+            catch (HttpRequestException ex) when (ex.StatusCode == HttpStatusCode.PreconditionFailed)
+            {
+                return DokanResult.SharingViolation;
+            }
             catch
             {
                 return DokanResult.InternalError;
@@ -1697,6 +1701,10 @@ public sealed class CistaNasFileSystem : IDokanOperations, IDisposable
             // （失敗時は UploadWriteState 内でロールバックされ、この呼び出しが再試行する）。
             UploadWriteState(ws);
             return DokanResult.Success;
+        }
+        catch (HttpRequestException ex) when (ex.StatusCode == HttpStatusCode.PreconditionFailed)
+        {
+            return DokanResult.SharingViolation;
         }
         catch
         {
@@ -2321,13 +2329,15 @@ public sealed class CistaNasFileSystem : IDokanOperations, IDisposable
 
             // A flush is one publication. Separate PATCH calls could publish
             // the first range and fail on a later range.
+            // An extending patch based on a stale EOF must not overwrite a concurrent append.
             long? guard = isNew ? null : serverLength;
+            long? exactLength = !isNew && writtenEnd > serverLength ? serverLength : null;
             if (taken.Count > 1)
-                ws.EntryId = CistaNasApiClientFiles.PatchFileBatchAsync(_api, _volumeName, ws.PlainName, taken, expectedEntryId: expected, minimumExistingLength: guard).GetAwaiter().GetResult() ?? ws.EntryId;
+                ws.EntryId = CistaNasApiClientFiles.PatchFileBatchAsync(_api, _volumeName, ws.PlainName, taken, expectedEntryId: expected, minimumExistingLength: guard, expectedExistingLength: exactLength).GetAwaiter().GetResult() ?? ws.EntryId;
             else
             {
                 var (off, data) = taken[0];
-                ws.EntryId = CistaNasApiClientFiles.PatchFileRangeAsync(_api, _volumeName, ws.PlainName, off, data, expected, minimumExistingLength: guard).GetAwaiter().GetResult().EntryId ?? ws.EntryId;
+                ws.EntryId = CistaNasApiClientFiles.PatchFileRangeAsync(_api, _volumeName, ws.PlainName, off, data, expected, minimumExistingLength: guard, expectedExistingLength: exactLength).GetAwaiter().GetResult().EntryId ?? ws.EntryId;
             }
             CommitPlainLength(ws, Math.Max(serverLength, writtenEnd), taken);
         }
