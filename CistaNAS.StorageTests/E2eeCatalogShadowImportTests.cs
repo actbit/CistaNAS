@@ -221,15 +221,20 @@ public sealed class E2eeCatalogShadowImportTests
                 restored.AuthorityEpoch = epoch;
                 await wrongRestore.SaveChangesAsync();
             }
-            E2eeCatalogDbRouter Router(bool auto = true, bool paired = true, bool legacyBackup = false)
+            E2eeCatalogDbRouter Router(bool? auto = null, bool paired = true, bool legacyBackup = false,
+                IStorageProvider? storage = null, Guid? explicitEpoch = null)
             {
                 var config = new CistaNasOptions();
                 config.Database.Provider = postgres ? "postgresql" : "sqlite";
                 config.Database.E2eeManualPairedBackups = paired;
-                config.Database.E2eeAutoSelectPreparedCatalogs = auto;
+                if (auto.HasValue) config.Database.E2eeAutoSelectPreparedCatalogs = auto.Value;
+                if (explicitEpoch.HasValue) config.Database.E2eeAuthoritativeVolumes.Add(new()
+                {
+                    Name = vol, VolumeId = volumeId.ToString("N"), Epoch = explicitEpoch.Value.ToString("N")
+                });
                 config.Backup.Enabled = legacyBackup;
                 return new E2eeCatalogDbRouter(routingServices.GetRequiredService<IServiceScopeFactory>(),
-                    store, host.Services.GetRequiredService<IHostEnvironment>(), Options.Create(config));
+                    storage ?? store, host.Services.GetRequiredService<IHostEnvironment>(), Options.Create(config));
             }
 
             using (var malformed = new MemoryStream("not a witness"u8.ToArray()))
@@ -391,6 +396,15 @@ public sealed class E2eeCatalogShadowImportTests
             await using var readRebound = NewContext();
             Assert.NotEqual(publication.Id, rebound.CatalogId);
             Assert.Equal(rebound, await E2eeCatalogDbCutover.InspectAsync(readRebound, destinationStore, vol, volumeId));
+            if (postgres)
+            {
+                var restoredRouter = Router(storage: destinationStore);
+                await restoredRouter.ValidateMountAsync(vol, headerForRouting);
+                Assert.Equal(rebound.CatalogId, restoredRouter.RequireCatalogId(vol, headerForRouting.VolumeId));
+                Assert.Equal(destinationEpoch, restoredRouter.MountedFence(vol).Epoch);
+                await Assert.ThrowsAsync<VolumeException>(() => Router(storage: destinationStore, explicitEpoch: epoch)
+                    .ValidateMountAsync(vol, headerForRouting));
+            }
             Assert.Equal(0, await readRebound.Set<E2eeCatalogSaveReceipt>().CountAsync(x => x.ImportId == rebound.CatalogId));
             var restoredCopy = await E2eeCatalogDbSnapshot.LoadAsync(readRebound, rebound.CatalogId,
                 fence: new E2eeCatalogDbFence(destinationEpoch, sourceCatalog.Revision));
