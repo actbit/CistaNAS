@@ -431,6 +431,12 @@ public sealed class LinuxE2eeFuseMountHost : IE2eeFuseMountHost, IDisposable
 
     /// <summary>Runs a private, read-only mount until libfuse exits or another process unmounts it.</summary>
     public static void RunReadOnlyForeground(E2eeFuseAdapter adapter, bool directIo = false)
+        => RunReadOnlyForegroundCore(adapter, directIo, allowRoot: false);
+
+    internal static void RunSambaFixtureReadOnlyForeground(E2eeFuseAdapter adapter)
+        => RunReadOnlyForegroundCore(adapter, directIo: false, allowRoot: true);
+
+    private static void RunReadOnlyForegroundCore(E2eeFuseAdapter adapter, bool directIo, bool allowRoot)
     {
         ArgumentNullException.ThrowIfNull(adapter);
         if (!OperatingSystem.IsLinux())
@@ -446,8 +452,11 @@ public sealed class LinuxE2eeFuseMountHost : IE2eeFuseMountHost, IDisposable
         using var operations = new LinuxE2eeFuseOperations(adapter, directIo);
         // Use libfuse's worker pool; a slow data request must not block unrelated callbacks.
         // Refresh path attributes after the last open handle releases its catalog version.
-        operations.Mount(["cistanas-e2ee", "-f", "-o",
-            "ro,nodev,nosuid,noexec,attr_timeout=0", options.MountPoint]);
+        // Samba's tree-connect code may inspect the share as root before
+        // switching to the authenticated mount owner. Never use allow_other.
+        string mountOptions = allowRoot ? "ro,nodev,nosuid,noexec,attr_timeout=0,allow_root"
+                                        : "ro,nodev,nosuid,noexec,attr_timeout=0";
+        operations.Mount(["cistanas-e2ee", "-f", "-o", mountOptions, options.MountPoint]);
     }
 
     public Task MountAsync(E2eeFuseAdapter adapter, E2eeFuseMountOptions options,

@@ -165,6 +165,11 @@ jobs:
           # Do not start the host services when their packages are installed.
           sudo systemctl mask --runtime smbd.service nmbd.service samba-ad-dc.service
           sudo apt-get "${apt_options[@]}" install -y --no-install-recommends samba smbclient
+          # libfuse only permits allow_root for an unprivileged mount with this
+          # administrator opt-in. This is a disposable GitHub runner.
+          if ! grep -qx user_allow_other /etc/fuse.conf; then
+            printf '%s\n' user_allow_other | sudo tee -a /etc/fuse.conf >/dev/null
+          fi
           sudo unshare --net -- bash -c '
             set -euo pipefail
             ip link set lo up

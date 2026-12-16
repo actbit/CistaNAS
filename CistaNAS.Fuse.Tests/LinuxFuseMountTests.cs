@@ -234,6 +234,8 @@ public sealed class LinuxFuseMountTests
             string config = Path.Combine(state, "smb.conf");
             string body = Smb3SambaProfile.Render(state, user, port, readOnly: true);
             await File.WriteAllTextAsync(config, body);
+            var canTraverse = await RunSambaCommandAsync("sudo", ["-n", "stat", "--", mountPoint.FullName]);
+            Assert.True(canTraverse.Code == 0, canTraverse.Output);
             string password = Convert.ToHexString(RandomNumberGenerator.GetBytes(24));
             var check = await RunSambaCommandAsync("testparm", ["-s", config]);
             Assert.True(check.Code == 0, check.Output);
@@ -287,10 +289,12 @@ public sealed class LinuxFuseMountTests
             catch (Exception ex)
             {
                 // Snapshot failure context before the temporary tree is removed.
-                var logPath = Path.Combine(state, "run", "smbd.log");
-                if (File.Exists(logPath))
-                    throw new InvalidOperationException(ex.Message + "\n" + await File.ReadAllTextAsync(logPath), ex);
-                throw;
+                if (!daemon.HasExited)
+                {
+                    daemon.StandardInput.Close();
+                    await daemon.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(48));
+                }
+                throw new InvalidOperationException(ex.Message + "\n" + await daemonOutput + await daemonErrors, ex);
             }
             finally
             {
@@ -316,7 +320,7 @@ public sealed class LinuxFuseMountTests
                     "-U", user, "--use-kerberos=off", $"--client-protection={protection}",
                     $"--option=client min protocol={min}", $"--option=client max protocol={max}",
                     "-c", command], password: credential);
-        });
+        }, sambaFixture: true);
 
     private static async Task<(int Code, string Output)> RunSambaCommandAsync(string name, string[] args,
         string? stdin = null, string? password = null)
@@ -347,7 +351,7 @@ public sealed class LinuxFuseMountTests
         return (command.ExitCode, (await output) + (await errors));
     }
 
-    private static async Task RunMountedAsync(Func<Fixture, DirectoryInfo, Task> test)
+    private static async Task RunMountedAsync(Func<Fixture, DirectoryInfo, Task> test, bool sambaFixture = false)
     {
         Assert.True(OperatingSystem.IsLinux() && File.Exists("/dev/fuse"),
             "This native test requires a Linux runner with /dev/fuse.");
@@ -355,8 +359,11 @@ public sealed class LinuxFuseMountTests
         var temp = Directory.CreateTempSubdirectory("cistanas-fuse-");
         var mountPoint = temp.CreateSubdirectory(Smb3SambaProfile.MountDirectory);
         await using var adapter = fixture.CreateAdapter(mountPoint.FullName);
-        Task mountLoop = Task.Factory.StartNew(() => LinuxE2eeFuseMountHost.RunReadOnlyForeground(adapter),
-            CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default);
+        Task mountLoop = Task.Factory.StartNew(() =>
+        {
+            if (sambaFixture) LinuxE2eeFuseMountHost.RunSambaFixtureReadOnlyForeground(adapter);
+            else LinuxE2eeFuseMountHost.RunReadOnlyForeground(adapter);
+        }, CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default);
         try
         {
             using var wait = new CancellationTokenSource(TimeSpan.FromSeconds(15));
