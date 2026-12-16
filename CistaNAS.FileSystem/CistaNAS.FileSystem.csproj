@@ -15,7 +15,6 @@
   </ItemGroup>
 
   <ItemGroup>
-    <PackageReference Include="SMBLibrary" Version="1.5.8.1" />
     <ProjectReference Include="../third_party/FuseDotNet/FuseDotNet/FuseDotNet.csproj" />
   </ItemGroup>
 

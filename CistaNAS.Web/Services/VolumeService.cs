@@ -171,7 +171,7 @@ public sealed partial class VolumeService : IAsyncDisposable
     public (VolumeHeader Header, byte[]? MasterKey) GetMountedKeys(string name)
     {
         if (!_mounted.TryGetValue(name, out var mv))
-            throw new VolumeException($"ボリューム '{name}' はマウントされていません。");
+            throw new VolumeException($"ボリューム '{name}' はマウントされていません。") { IsNotMounted = true };
         return (mv.Header, mv.MasterKey);
     }
 

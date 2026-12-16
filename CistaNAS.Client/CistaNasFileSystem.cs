@@ -41,6 +41,7 @@ public sealed class CistaNasFileSystem : IDokanOperations, IDisposable
 
     // Level 3: ファイル一覧キャッシュ（TTL ベース）
     private readonly ListingCache _listingCache = new();
+    private readonly OrdinaryInfoCache _ordinaryInfoCache = new();
 
     // クオータ統計キャッシュ（Write/Delete 後に無効化）
     private (long UserUsedBytes, long UserQuotaBytes)? _cachedStats;
@@ -149,6 +150,60 @@ public sealed class CistaNasFileSystem : IDokanOperations, IDisposable
     }
 
     // ---- 内部クラス: ファイル一覧 TTL キャッシュ ----
+
+
+    // A brief RAM-only cache for path attributes. Never use it to identify a
+    // write, a move, a delete, or to choose the version of data to read.
+    internal sealed class OrdinaryInfoCache(TimeProvider? time = null)
+    {
+        private static readonly TimeSpan Lifetime = TimeSpan.FromMilliseconds(500);
+        private const int Capacity = 128;
+        private readonly TimeProvider _time = time ?? TimeProvider.System;
+        private readonly object _sync = new();
+        private readonly Dictionary<string, (FileMetadata Metadata, long Started)> _entries = new(StringComparer.Ordinal);
+        private long _generation;
+
+        public bool TryGet(string path, out FileMetadata? metadata, out long generation, out long started)
+        {
+            lock (_sync)
+            {
+                generation = _generation;
+                started = _time.GetTimestamp();
+                if (_entries.TryGetValue(path, out var entry))
+                {
+                    if (_time.GetElapsedTime(entry.Started, started) < Lifetime)
+                    {
+                        metadata = entry.Metadata;
+                        return true;
+                    }
+                    _entries.Remove(path);
+                }
+
+                metadata = null;
+                return false;
+            }
+        }
+
+        public void Publish(string path, FileMetadata metadata, long generation, long started)
+        {
+            lock (_sync)
+            {
+                if (generation != _generation || _time.GetElapsedTime(started) >= Lifetime) return;
+                if (_entries.TryGetValue(path, out var previous) && previous.Started > started) return;
+                if (_entries.Count >= Capacity && !_entries.ContainsKey(path)) _entries.Clear();
+                _entries[path] = (metadata, started);
+            }
+        }
+
+        public void Invalidate()
+        {
+            lock (_sync)
+            {
+                _generation++;
+                _entries.Clear();
+            }
+        }
+    }
 
     internal sealed class ListingCache
     {
@@ -1035,9 +1090,11 @@ public sealed class CistaNasFileSystem : IDokanOperations, IDisposable
                 }
                 else
                 {
-                    var entry = (access & (DokanNet.FileAccess.Delete | DokanNet.FileAccess.GenericAll)) != 0
+                    var entry = (access & (DokanNet.FileAccess.ReadData | DokanNet.FileAccess.GenericRead |
+                        DokanNet.FileAccess.Delete | DokanNet.FileAccess.GenericAll)) != 0
                         ? GetExistingPlainEntry(plainName) : null;
-                    info.Context = new PlainReadHandle(entry?.Name ?? plainName, entry?.EntryId);
+                    info.Context = new PlainReadHandle(entry?.Name ?? plainName, entry?.EntryId,
+                        entry?.ReadEntityTag is { } tag ? new FileRangeVersion(tag) : null);
                 }
                 return DokanResult.Success;
             }
@@ -1368,10 +1425,7 @@ public sealed class CistaNasFileSystem : IDokanOperations, IDisposable
     private static bool IsReadGenerationChanged(Exception exception)
         => exception is E2eeReadIntegrityChangedException or V5ReadIntegrityChangedException or V7ReadIntegrityChangedException;
 
-    private sealed record PlainReadHandle(string Path, Guid? EntryId = null)
-    {
-        public FileRangeVersion Version { get; } = new();
-    }
+    private sealed record PlainReadHandle(string Path, Guid? EntryId, FileRangeVersion? Version);
 
     public NtStatus ReadFile(string fileName, byte[] buffer, out int bytesRead, long offset, IDokanFileInfo info)
     {
@@ -1385,7 +1439,7 @@ public sealed class CistaNasFileSystem : IDokanOperations, IDisposable
         // 非E2EE モード: Range リクエストで必要な部分のみダウンロード
         if (!_isE2ee)
         {
-            if (info.Context is not PlainReadHandle read)
+            if (info.Context is not PlainReadHandle { Version: not null } read)
                 return DokanResult.InvalidParameter;
             if (buffer.Length == 0) return DokanResult.Success;
 
@@ -1401,6 +1455,10 @@ public sealed class CistaNasFileSystem : IDokanOperations, IDisposable
                 Array.Copy(data, 0, buffer, 0, data.Length);
                 bytesRead = data.Length;
                 return DokanResult.Success;
+            }
+            catch (IOException ex) when (ex.HResult == FileRangeVersion.ConflictHResult)
+            {
+                return DokanResult.SharingViolation;
             }
             catch
             {
@@ -1671,6 +1729,10 @@ public sealed class CistaNasFileSystem : IDokanOperations, IDisposable
                 bytesWritten = buffer.Length;
                 return DokanResult.Success;
             }
+            catch (HttpRequestException ex) when (ex.StatusCode == HttpStatusCode.PreconditionFailed)
+            {
+                return DokanResult.SharingViolation;
+            }
             catch
             {
                 return DokanResult.InternalError;
@@ -1698,10 +1760,36 @@ public sealed class CistaNasFileSystem : IDokanOperations, IDisposable
             UploadWriteState(ws);
             return DokanResult.Success;
         }
+        catch (HttpRequestException ex) when (ex.StatusCode == HttpStatusCode.PreconditionFailed)
+        {
+            return DokanResult.SharingViolation;
+        }
         catch
         {
             return DokanResult.InternalError;
         }
+    }
+
+
+    internal static FileMetadata? FindOrdinaryAttributeEntry(
+        IReadOnlyList<FileMetadata> entries, string path, out bool ambiguous)
+    {
+        FileMetadata? folded = null;
+        ambiguous = false;
+        foreach (var entry in entries)
+        {
+            if (string.Equals(entry.Name, path, StringComparison.Ordinal))
+            {
+                ambiguous = false;
+                return entry;
+            }
+
+            if (!string.Equals(entry.Name, path, StringComparison.OrdinalIgnoreCase)) continue;
+            if (folded is null) folded = entry;
+            else ambiguous = true;
+        }
+
+        return ambiguous ? null : folded;
     }
 
     public NtStatus GetFileInformation(string fileName, out FileInformation fileInfo, IDokanFileInfo info)
@@ -1726,11 +1814,23 @@ public sealed class CistaNasFileSystem : IDokanOperations, IDisposable
         // 非E2EE モード: ファイルパスから取得
         if (!_isE2ee)
         {
-            var filePath = (info.Context as PlainReadHandle)?.Path ?? fileName.TrimStart('\\');
+            var opened = info.Context as PlainReadHandle;
+            var filePath = OrdinaryPath(opened?.Path ?? fileName);
             try
             {
-                var entries = CistaNasApiClientFiles.ListFilesAsync(_api, _volumeName).GetAwaiter().GetResult();
-                var entry = entries.FirstOrDefault(e => string.Equals(e.Name, filePath, StringComparison.OrdinalIgnoreCase));
+                // For an identified handle, reuse attributes only for the
+                // same entry. Do not cache a miss or use this for changes.
+                Guid? openedEntryId = opened?.EntryId;
+                if (!_ordinaryInfoCache.TryGet(filePath, out var entry, out long generation, out long started)
+                    || (openedEntryId is not null && entry?.EntryId != openedEntryId))
+                {
+                    var entries = CistaNasApiClientFiles.ListFilesAsync(_api, _volumeName).GetAwaiter().GetResult();
+                    entry = FindOrdinaryAttributeEntry(entries, filePath, out bool ambiguous);
+                    if (ambiguous) return DokanResult.FileExists;
+                    if (entry is not null && string.Equals(entry.Name, filePath, StringComparison.Ordinal)
+                        && (openedEntryId is null || entry.EntryId == openedEntryId))
+                        _ordinaryInfoCache.Publish(filePath, entry, generation, started);
+                }
                 if (entry is null) return DokanResult.FileNotFound;
 
                 fileInfo.Length = entry.Length;
@@ -2321,13 +2421,15 @@ public sealed class CistaNasFileSystem : IDokanOperations, IDisposable
 
             // A flush is one publication. Separate PATCH calls could publish
             // the first range and fail on a later range.
+            // An extending patch based on a stale EOF must not overwrite a concurrent append.
             long? guard = isNew ? null : serverLength;
+            long? exactLength = !isNew && writtenEnd > serverLength ? serverLength : null;
             if (taken.Count > 1)
-                ws.EntryId = CistaNasApiClientFiles.PatchFileBatchAsync(_api, _volumeName, ws.PlainName, taken, expectedEntryId: expected, minimumExistingLength: guard).GetAwaiter().GetResult() ?? ws.EntryId;
+                ws.EntryId = CistaNasApiClientFiles.PatchFileBatchAsync(_api, _volumeName, ws.PlainName, taken, expectedEntryId: expected, minimumExistingLength: guard, expectedExistingLength: exactLength).GetAwaiter().GetResult() ?? ws.EntryId;
             else
             {
                 var (off, data) = taken[0];
-                ws.EntryId = CistaNasApiClientFiles.PatchFileRangeAsync(_api, _volumeName, ws.PlainName, off, data, expected, minimumExistingLength: guard).GetAwaiter().GetResult().EntryId ?? ws.EntryId;
+                ws.EntryId = CistaNasApiClientFiles.PatchFileRangeAsync(_api, _volumeName, ws.PlainName, off, data, expected, minimumExistingLength: guard, expectedExistingLength: exactLength).GetAwaiter().GetResult().EntryId ?? ws.EntryId;
             }
             CommitPlainLength(ws, Math.Max(serverLength, writtenEnd), taken);
         }
@@ -2878,6 +2980,7 @@ public sealed class CistaNasFileSystem : IDokanOperations, IDisposable
     private void InvalidateListingCaches()
     {
         _listingCache.Invalidate();
+        _ordinaryInfoCache.Invalidate();
         if (!_isE2ee) return;
         lock (_fileIdCacheSync) _fileIdCache.Clear();
     }

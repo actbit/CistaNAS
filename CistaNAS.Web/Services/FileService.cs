@@ -121,7 +121,7 @@ public sealed partial class FileService
     }
 
     /// <summary>ファイルの一部を書き込む（差分保存）。未変更の内容を保持し、必要に応じて拡張。</summary>
-    public async Task<FileMetadata> PatchRangeAsync(string volumeName, string fileName, long offset, Stream content, long contentLength, CancellationToken ct = default, Guid? expectedEntryId = null, long? minimumExistingLength = null)
+    public async Task<FileMetadata> PatchRangeAsync(string volumeName, string fileName, long offset, Stream content, long contentLength, CancellationToken ct = default, Guid? expectedEntryId = null, long? minimumExistingLength = null, long? expectedExistingLength = null)
     {
         ArgumentException.ThrowIfNullOrEmpty(fileName);
         if (offset < 0) throw new ArgumentOutOfRangeException(nameof(offset));
@@ -137,19 +137,19 @@ public sealed partial class FileService
         {
             if (contentLength > int.MaxValue)
                 throw new FileServiceException("差分書き込みは2GiB以下である必要があります。");
-            return await PatchChunkedAsync(volumeName, fileName, [new(offset, contentLength)], content, contentLength, ct, expectedEntryId, minimumExistingLength);
+            return await PatchChunkedAsync(volumeName, fileName, [new(offset, contentLength)], content, contentLength, ct, expectedEntryId, minimumExistingLength, expectedExistingLength);
         }
 
         // ロック順序: fileGate → catLock → streamLock（デッドロック防止）
         var gate = _fileGates.GetOrAdd((volumeName, fileName), _ => new AsyncFileGate());
         using (await gate.EnterWriteAsync(ct))
         {
-            return await PatchInternalAsync(volumeName, fileName, offset, content, contentLength, ct, expectedEntryId, minimumExistingLength);
+            return await PatchInternalAsync(volumeName, fileName, offset, content, contentLength, ct, expectedEntryId, minimumExistingLength, expectedExistingLength);
         }
     }
 
     internal async Task<FileMetadata> PatchBatchAsync(string volumeName, string fileName,
-        IReadOnlyList<FilePatchRange> ranges, Stream content, long contentLength, CancellationToken ct, Guid? expectedEntryId = null, long? minimumExistingLength = null)
+        IReadOnlyList<FilePatchRange> ranges, Stream content, long contentLength, CancellationToken ct, Guid? expectedEntryId = null, long? minimumExistingLength = null, long? expectedExistingLength = null)
     {
         ArgumentException.ThrowIfNullOrEmpty(fileName);
         long end = 0;
@@ -169,17 +169,17 @@ public sealed partial class FileService
         ValidateSizeBound(end);
 
         if (_volumeService.IsChunkMode(volumeName))
-            return await PatchChunkedAsync(volumeName, fileName, ranges, content, contentLength, ct, expectedEntryId, minimumExistingLength);
+            return await PatchChunkedAsync(volumeName, fileName, ranges, content, contentLength, ct, expectedEntryId, minimumExistingLength, expectedExistingLength);
 
         var gate = _fileGates.GetOrAdd((volumeName, fileName), _ => new AsyncFileGate());
         using (await gate.EnterWriteAsync(ct))
             return await WriteLocalAsync(volumeName, fileName, 0, content, contentLength,
-                patch: true, ct, batch: ranges, expectedEntryId: expectedEntryId, minimumExistingLength: minimumExistingLength);
+                patch: true, ct, batch: ranges, expectedEntryId: expectedEntryId, minimumExistingLength: minimumExistingLength, expectedExistingLength: expectedExistingLength);
     }
 
     /// <summary>非チャンクモードの部分書き込み本体。</summary>
-    private Task<FileMetadata> PatchInternalAsync(string volumeName, string fileName, long offset, Stream content, long contentLength, CancellationToken ct, Guid? expectedEntryId, long? minimumExistingLength)
-        => WriteLocalAsync(volumeName, fileName, offset, content, contentLength, patch: true, ct, expectedEntryId: expectedEntryId, minimumExistingLength: minimumExistingLength);
+    private Task<FileMetadata> PatchInternalAsync(string volumeName, string fileName, long offset, Stream content, long contentLength, CancellationToken ct, Guid? expectedEntryId, long? minimumExistingLength, long? expectedExistingLength)
+        => WriteLocalAsync(volumeName, fileName, offset, content, contentLength, patch: true, ct, expectedEntryId: expectedEntryId, minimumExistingLength: minimumExistingLength, expectedExistingLength: expectedExistingLength);
 
     /// <summary>
     /// 新しい領域に完全な内容を構築し、フラッシュ後にカタログを切り替える。
@@ -188,7 +188,7 @@ public sealed partial class FileService
     /// </summary>
     private async Task<FileMetadata> WriteLocalAsync(string volumeName, string fileName, long offset,
         Stream content, long contentLength, bool patch, CancellationToken ct, string? expectedEntityTag = null,
-        IReadOnlyList<FilePatchRange>? batch = null, Guid? expectedEntryId = null, long? minimumExistingLength = null)
+        IReadOnlyList<FilePatchRange>? batch = null, Guid? expectedEntryId = null, long? minimumExistingLength = null, long? expectedExistingLength = null)
     {
         var (ioGuard, stream, _) = await _volumeService.GetMountedForIoAsync(volumeName, ct);
         using (ioGuard)
@@ -208,7 +208,7 @@ public sealed partial class FileService
                 var catalog = await LoadCatalogAsync(volumeName, ct);
                 catalog.Files.TryGetValue(fileName, out var existing);
                 await VerifyExpectedEntryAsync(volumeName, opId, existing, expectedEntryId, ct);
-                await VerifyPatchLengthAsync(volumeName, opId, minimumExistingLength, existing, ct);
+                await VerifyPatchLengthAsync(volumeName, opId, minimumExistingLength, expectedExistingLength, existing, ct);
                 await VerifyExpectedGenerationAsync(volumeName, opId, expectedEntityTag, existing, ct);
                 if (patch && contentLength == 0 && existing is not null)
                 {
@@ -357,7 +357,7 @@ public sealed partial class FileService
 
     /// <summary>チャンクモードの部分書き込み本体。該当チャンクを RMW（復号→部分更新→再暗号化）して S3 に上書き。</summary>
     private async Task<FileMetadata> PatchChunkedAsync(string volumeName, string fileName,
-        IReadOnlyList<FilePatchRange> ranges, Stream content, long contentLength, CancellationToken ct, Guid? expectedEntryId = null, long? minimumExistingLength = null)
+        IReadOnlyList<FilePatchRange> ranges, Stream content, long contentLength, CancellationToken ct, Guid? expectedEntryId = null, long? minimumExistingLength = null, long? expectedExistingLength = null)
     {
         var (header, masterKey) = _volumeService.GetMountedKeys(volumeName);
         int chunkSize = header.EffectiveServerChunkSize;
@@ -385,7 +385,7 @@ public sealed partial class FileService
                 var catalog = await LoadCatalogAsync(volumeName, ct);
                 catalog.Files.TryGetValue(fileName, out var existing);
                 await VerifyExpectedEntryAsync(volumeName, opId, existing, expectedEntryId, ct);
-                await VerifyPatchLengthAsync(volumeName, opId, minimumExistingLength, existing, ct);
+                await VerifyPatchLengthAsync(volumeName, opId, minimumExistingLength, expectedExistingLength, existing, ct);
                 if (existing?.NeedsRepair == true)
                     throw new FileServiceException($"ファイル '{fileName}' は要修復状態です。自動上書きを拒否しました。");
 
@@ -770,25 +770,20 @@ public sealed partial class FileService
     }
 
     // Check under the same catalog locks as publication. Equal-length edits
-    // and concurrent growth can still compose.
-    private async Task VerifyPatchLengthAsync(string volumeName, string opId, long? minimumExistingLength,
+    // can compose; writes based on the prior EOF require an exact match.
+    private async Task VerifyPatchLengthAsync(string volumeName, string opId, long? minimumExistingLength, long? expectedExistingLength,
         FileMetadata? existing, CancellationToken ct)
     {
-        if (minimumExistingLength is not long minimum || (existing is not null && existing.Length >= minimum))
+        if ((expectedExistingLength is not long expected || existing?.Length == expected)
+            && (minimumExistingLength is not long minimum || (existing is not null && existing.Length >= minimum)))
             return;
         await _journalService.CommitAsync(volumeName, opId, ct);
         throw new FileVersionConflictException();
     }
 
     internal static string DownloadEntityTag(FileMetadata meta)
-    {
-        if (meta.ContentId is { } id) return $"\"{id:N}\"";
-        // Legacy metadata can be served without a migration. The next committed
-        // update records a fresh random content identifier, even at the same size.
-        var text = FormattableString.Invariant(
-            $"{meta.CreatedAt.UtcTicks}:{meta.ModifiedAt.UtcTicks}:{meta.Offset}:{meta.Length}:{meta.ChunkObjectId}");
-        return $"\"legacy-{Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(text)))}\"";
-    }
+        => CistaNAS.Shared.Crypto.OrdinaryFileEntityTag.Format(meta.ContentId, meta.CreatedAt, meta.ModifiedAt,
+            meta.Offset, meta.Length, meta.ChunkObjectId);
 
     /// <summary>チャンクモード: チャンクを遅延取得して Seekable なストリームで返す。</summary>
     private FileDownloadResponse DownloadChunkedResponse(string volumeName, string fileName, FileMetadata meta, IDisposable readLock)

@@ -140,17 +140,23 @@ public partial class MainViewModel : ObservableObject
 
     private CistaNasApiClient? _api;
     private HttpClient? _http;
+    private HttpClient? _e2eeWriteHttp;
     private readonly MountService _mountService = new();
     private readonly SemaphoreSlim _driveOperations = new(1, 1);
     private readonly Func<Uri, HttpClient> _connect;
+    private readonly Func<Uri, HttpClient>? _connectE2eeWrites;
     private readonly Func<Task> _unmountAll;
     private bool _signingOut;
 
-    public MainViewModel() : this(uri => new HttpClient { BaseAddress = uri, Timeout = TimeSpan.FromSeconds(10) }) { }
+    public MainViewModel() : this(
+        uri => new HttpClient { BaseAddress = uri, Timeout = TimeSpan.FromSeconds(10) },
+        connectE2eeWrites: uri => new HttpClient { BaseAddress = uri, Timeout = TimeSpan.FromSeconds(30) }) { }
 
-    internal MainViewModel(Func<Uri, HttpClient> connect, Func<Task>? unmountAll = null)
+    internal MainViewModel(Func<Uri, HttpClient> connect, Func<Task>? unmountAll = null,
+        Func<Uri, HttpClient>? connectE2eeWrites = null)
     {
         _connect = connect;
+        _connectE2eeWrites = connectE2eeWrites;
         _unmountAll = unmountAll ?? _mountService.UnmountAllAsync;
         for (char c = 'D'; c <= 'Z'; c++)
             AvailableDrives.Add($"{c}:");
@@ -158,10 +164,27 @@ public partial class MainViewModel : ObservableObject
 
     private CistaNasApiClient ConnectSession()
     {
-        var client = _connect(new Uri(ServerUrl.TrimEnd('/')));
+        var server = new Uri(ServerUrl.TrimEnd('/'));
+        var client = _connect(server);
+        HttpClient? writes = null;
+        CistaNasApiClient api;
+        try
+        {
+            writes = _connectE2eeWrites?.Invoke(server);
+            api = new CistaNasApiClient(client, writes);
+        }
+        catch
+        {
+            CloseTransport(client);
+            if (!ReferenceEquals(client, writes)) CloseTransport(writes);
+            throw;
+        }
+
         CloseTransport(_http);
+        if (!ReferenceEquals(_http, _e2eeWriteHttp)) CloseTransport(_e2eeWriteHttp);
         _http = client;
-        return _api = new CistaNasApiClient(client);
+        _e2eeWriteHttp = writes;
+        return _api = api;
     }
 
     private void EnsureCurrentSession(CistaNasApiClient api)
@@ -298,12 +321,15 @@ public partial class MainViewModel : ObservableObject
         _signingOut = true;
         IsBusy = true;
         var http = _http;
+        var writes = _e2eeWriteHttp;
+        _e2eeWriteHttp = null;
         _http = null;
         _api = null;
         IsLoggedIn = false;
         IsAdmin = false;
         StatusMessage = "ログアウト中...";
         CloseTransport(http);
+        if (!ReferenceEquals(http, writes)) CloseTransport(writes);
 
         Password = SetupPassword = SetupConfirmPassword = VolumePassword = CreateVolPassword = "";
         E2eePassword = KeyPairPassword = GrantPassword = GrantGranterPassword = NewUserPassword = "";

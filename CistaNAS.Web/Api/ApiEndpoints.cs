@@ -1,3 +1,5 @@
+using Microsoft.AspNetCore.Http.Features;
+using Microsoft.AspNetCore.Routing;
 using CistaNAS.Shared;
 using CistaNAS.Shared.Crypto;
 using CistaNAS.Web.Authorization;
@@ -12,6 +14,54 @@ namespace CistaNAS.Web.Api;
 
 internal static class PathSanitizer
 {
+    // Kestrel already decodes the route value, except for encoded path
+    // separators. Decode the original catch-all once, rather than decoding
+    // a route value that has already lost the distinction between %25 and %.
+    public static string SanitizeRouteFileName(HttpContext context, string routeValue)
+    {
+        string? target = context.Features.Get<IHttpRequestFeature>()?.RawTarget;
+        if (string.IsNullOrEmpty(target) || context.GetEndpoint() is not RouteEndpoint endpoint)
+            return SanitizeFileName(routeValue);
+
+        int queryAt = target.IndexOf('?');
+        ReadOnlySpan<char> path = queryAt < 0 ? target.AsSpan() : target.AsSpan(0, queryAt);
+        if (path.StartsWith("http://", StringComparison.OrdinalIgnoreCase)
+            || path.StartsWith("https://", StringComparison.OrdinalIgnoreCase))
+        {
+            int schemeAt = path.IndexOf("://");
+            path = path[(schemeAt + 3)..];
+            int slashAt = path.IndexOf('/');
+            if (slashAt < 0) throw InvalidFilePath();
+            path = path[slashAt..];
+        }
+        if (path.IsEmpty || path[0] != '/') throw InvalidFilePath();
+
+        // Require the original path to agree with the route the server
+        // actually selected. Kestrel leaves encoded forward slashes intact.
+        // If middleware or normalization changed the path, do not act on a
+        // different file from the one that was routed.
+        string routingPath = Uri.UnescapeDataString(System.Text.RegularExpressions.Regex.Replace(
+            path.ToString(), "%2[fF]", match => "%25" + match.Value[1..]));
+        if (!string.Equals(routingPath, context.Request.PathBase.Value + context.Request.Path.Value,
+                StringComparison.Ordinal))
+            throw InvalidFilePath();
+
+        // The ordinary file and stream routes put filePath last. Count path
+        // separators in the fixed prefix without decoding encoded separators.
+        int prefixSegments = endpoint.RoutePattern.PathSegments.Count - 1
+            + (context.Request.PathBase.Value ?? "").Split('/', StringSplitOptions.RemoveEmptyEntries).Length;
+        path = path[1..];
+        for (int i = 0; i < prefixSegments; i++)
+        {
+            int separator = path.IndexOf('/');
+            if (separator <= 0) throw InvalidFilePath();
+            path = path[(separator + 1)..];
+        }
+        return SanitizeFileName(path.ToString());
+
+        static FileServiceException InvalidFilePath() => new("Invalid file request path.");
+    }
+
     /// <summary>
     /// ユーザー入力のファイルパスをサニタイズし、ディレクトリトラバーサルを防止する。
     /// </summary>
@@ -69,16 +119,21 @@ public static class ApiEndpoints
     {
         try
         {
-            string fileName = PathSanitizer.SanitizeFileName(filePath);
+            string fileName = PathSanitizer.SanitizeRouteFileName(ctx, filePath);
             if (ctx.Request.ContentLength is not long len || len < 0)
                 return Results.StatusCode(StatusCodes.Status411LengthRequired);
             long? minimumExistingLength = null;
+            long? expectedExistingLength = null;
             if (ctx.Request.Headers.TryGetValue("X-CistaNAS-Minimum-Existing-Length", out var lengths))
             {
-                if (lengths.Count != 1 || !long.TryParse(lengths[0], System.Globalization.NumberStyles.None,
+                if (lengths.Count != 1 || lengths[0] is not string guard)
+                    return Results.BadRequest();
+                bool exact = guard.StartsWith("exact:", StringComparison.Ordinal);
+                if (!long.TryParse(exact ? guard.AsSpan(6) : guard.AsSpan(), System.Globalization.NumberStyles.None,
                     System.Globalization.CultureInfo.InvariantCulture, out long parsed))
                     return Results.BadRequest();
-                minimumExistingLength = parsed;
+                if (exact) expectedExistingLength = parsed;
+                else minimumExistingLength = parsed;
             }
             var stream = ctx.Request.Body;
             if (!ParseEntryCondition(ctx, out var expected)) return Results.BadRequest();
@@ -87,10 +142,10 @@ public static class ApiEndpoints
             {
                 if (offset.HasValue) return Results.BadRequest();
                 var (ranges, dataLength) = await FilePatchBatch.ReadHeaderAsync(stream, len, ctx.RequestAborted);
-                return FileWriteResult(ctx, await fs.PatchBatchAsync(volumeName, fileName, ranges, stream, dataLength, ctx.RequestAborted, expected, minimumExistingLength));
+                return FileWriteResult(ctx, await fs.PatchBatchAsync(volumeName, fileName, ranges, stream, dataLength, ctx.RequestAborted, expected, minimumExistingLength, expectedExistingLength));
             }
             if (offset is not long singleOffset) return Results.BadRequest();
-            return FileWriteResult(ctx, await fs.PatchRangeAsync(volumeName, fileName, singleOffset, stream, len, ctx.RequestAborted, expected, minimumExistingLength));
+            return FileWriteResult(ctx, await fs.PatchRangeAsync(volumeName, fileName, singleOffset, stream, len, ctx.RequestAborted, expected, minimumExistingLength, expectedExistingLength));
         }
         catch (FileVersionConflictException) { return Results.StatusCode(StatusCodes.Status412PreconditionFailed); }
         catch (Exception ex) when (ex is VolumeException or FileServiceException or InvalidDataException or EndOfStreamException)
@@ -391,7 +446,7 @@ public static class ApiEndpoints
         {
             try
             {
-                string fileName = PathSanitizer.SanitizeFileName(filePath);
+                string fileName = PathSanitizer.SanitizeRouteFileName(ctx, filePath);
                 return Results.Ok(await fs.RepairAsync(volumeName, fileName, ctx.RequestAborted));
             }
             catch (FileServiceException ex) { return Results.BadRequest(new { error = ex.Message }); }
@@ -416,7 +471,7 @@ public static class ApiEndpoints
         {
             try
             {
-                string fileName = PathSanitizer.SanitizeFileName(filePath);
+                string fileName = PathSanitizer.SanitizeRouteFileName(ctx, filePath);
                 if (ctx.Request.ContentLength is not long len || len < 0)
                     return Results.StatusCode(StatusCodes.Status411LengthRequired);
                 if (!ParseEntryCondition(ctx, out var expected)) return Results.BadRequest();
@@ -445,7 +500,7 @@ public static class ApiEndpoints
                 return Results.StatusCode(StatusCodes.Status428PreconditionRequired);
             try
             {
-                string fileName = PathSanitizer.SanitizeFileName(filePath);
+                string fileName = PathSanitizer.SanitizeRouteFileName(ctx, filePath);
                 if (ctx.Request.ContentLength is not long len || len < 0)
                     return Results.StatusCode(StatusCodes.Status411LengthRequired);
                 if (!ParseEntryCondition(ctx, out var expected)) return Results.BadRequest();
@@ -472,7 +527,7 @@ public static class ApiEndpoints
         {
             try
             {
-                string fileName = PathSanitizer.SanitizeFileName(filePath);
+                string fileName = PathSanitizer.SanitizeRouteFileName(ctx, filePath);
                 var dl = await fs.DownloadAsync(volumeName, fileName, ct);
                 return Results.Stream(dl.Stream, "application/octet-stream", dl.FileName,
                     entityTag: Microsoft.Net.Http.Headers.EntityTagHeaderValue.Parse(dl.EntityTag!),
@@ -488,7 +543,7 @@ public static class ApiEndpoints
         {
             try
             {
-                string fileName = PathSanitizer.SanitizeFileName(filePath);
+                string fileName = PathSanitizer.SanitizeRouteFileName(ctx, filePath);
                 await fs.DeleteAsync(volumeName, fileName);
                 return Results.NoContent();
             }
@@ -535,7 +590,7 @@ public static class ApiEndpoints
 
             try
             {
-                string fileName = PathSanitizer.SanitizeFileName(filePath);
+                string fileName = PathSanitizer.SanitizeRouteFileName(ctx, filePath);
                 if (!string.Equals(file, fileName, StringComparison.Ordinal)) return Results.Forbid();
                 var dl = await fs.DownloadAsync(volumeName, fileName, ctx.RequestAborted);
                 if (dl.EntityTag is null || !sts.TryPinContent(token, dl.EntityTag))

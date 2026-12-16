@@ -19,6 +19,20 @@ public static class CistaNasApiClientFiles
         => json.TryGetProperty("entryId", out var id) && id.ValueKind == JsonValueKind.String
             && id.TryGetGuid(out var value) ? value : null;
 
+    private static string? ReadMetadataEntityTag(JsonElement file)
+    {
+        Guid? contentId = file.TryGetProperty("contentId", out var content) &&
+            content.ValueKind == JsonValueKind.String && content.TryGetGuid(out var id) ? id : null;
+        long location = 0;
+        if (contentId is null && (!file.TryGetProperty("offset", out var offset) ||
+            offset.ValueKind != JsonValueKind.Number || !offset.TryGetInt64(out location)))
+            return null;
+        return CistaNAS.Shared.Crypto.OrdinaryFileEntityTag.Format(contentId,
+            file.GetProperty("createdAt").GetDateTimeOffset(), file.GetProperty("modifiedAt").GetDateTimeOffset(),
+            location, file.GetProperty("length").GetInt64(),
+            file.TryGetProperty("chunkObjectId", out var key) ? key.GetString() : null);
+    }
+
     public static async Task MoveOrdinaryFileAsync(this CistaNasApiClient client, string volumeName,
         string source, string destination, bool replace, Guid sourceEntryId, Guid destinationEntryId, CancellationToken ct = default)
     {
@@ -41,6 +55,7 @@ public static class CistaNasApiClientFiles
             result.Add(new FileMetadata
             {
                 EntryId = ReadEntryId(f),
+                ReadEntityTag = ReadMetadataEntityTag(f),
                 Name = f.GetProperty("name").GetString()!,
                 Length = f.GetProperty("length").GetInt64(),
                 CreatedAt = f.GetProperty("createdAt").GetDateTimeOffset(),
@@ -148,7 +163,7 @@ public static class CistaNasApiClientFiles
             request.Headers.IfMatch.Add(known);
         using var res = await http.SendAsync(request, System.Net.Http.HttpCompletionOption.ResponseHeadersRead, ct).ConfigureAwait(false);
         if (version is not null && res.StatusCode == System.Net.HttpStatusCode.PreconditionFailed)
-            throw new IOException("表示中にファイルが置き換えられました。開き直してください。");
+            throw new IOException("表示中にファイルが置き換えられました。開き直してください。", FileRangeVersion.ConflictHResult);
         if (res.StatusCode == System.Net.HttpStatusCode.RequestedRangeNotSatisfiable)
         {
             if (requireExactRange) throw new EndOfStreamException("要求した読み取り範囲が存在しません。");
@@ -229,16 +244,20 @@ public static class CistaNasApiClientFiles
         return (metadata, version);
     }
 
-    private static void SetPatchLengthGuard(HttpRequestMessage request, long? minimumExistingLength)
+    private static void SetPatchLengthGuard(HttpRequestMessage request, long? minimumExistingLength, long? expectedExistingLength)
     {
-        if (minimumExistingLength is long minimum)
+        if (expectedExistingLength is long expected)
+            // An old server rejects this non-numeric value rather than silently ignoring the guard.
+            request.Headers.Add("X-CistaNAS-Minimum-Existing-Length",
+                "exact:" + expected.ToString(System.Globalization.CultureInfo.InvariantCulture));
+        else if (minimumExistingLength is long minimum)
             request.Headers.Add("X-CistaNAS-Minimum-Existing-Length",
                 minimum.ToString(System.Globalization.CultureInfo.InvariantCulture));
     }
 
     /// <summary>Save every dirty range in one server commit. Never fall back to separate PATCH calls.</summary>
     public static async Task<Guid?> PatchFileBatchAsync(this CistaNasApiClient client, string volumeName, string filePath,
-        IReadOnlyList<(long Offset, byte[] Data)> writes, CancellationToken ct = default, Guid? expectedEntryId = null, long? minimumExistingLength = null)
+        IReadOnlyList<(long Offset, byte[] Data)> writes, CancellationToken ct = default, Guid? expectedEntryId = null, long? minimumExistingLength = null, long? expectedExistingLength = null)
     {
         var segments = FilePatchBatchContent.Normalize(writes);
         using var content = new FilePatchBatchContent(segments);
@@ -246,7 +265,7 @@ public static class CistaNasApiClientFiles
         // reject the whole request instead of treating this as a normal write.
         using var request = new HttpRequestMessage(HttpMethod.Patch,
             $"/api/v1/files/{Uri.EscapeDataString(volumeName)}/{Uri.EscapeDataString(filePath)}") { Content = content };
-        SetPatchLengthGuard(request, minimumExistingLength);
+        SetPatchLengthGuard(request, minimumExistingLength, expectedExistingLength);
         WithEntryCondition(request, expectedEntryId);
         using var response = await client._http.SendAsync(request, ct).ConfigureAwait(false);
         response.EnsureSuccessStatusCode();
@@ -255,14 +274,14 @@ public static class CistaNasApiClientFiles
     }
 
     /// <summary>ファイルの一部を書き込む（差分保存）。PATCH /files/{volume}/{path}?offset=N。</summary>
-    public static async Task<FileMetadata> PatchFileRangeAsync(this CistaNasApiClient client, string volumeName, string filePath, long offset, byte[] data, Guid? expectedEntryId = null, long? minimumExistingLength = null)
+    public static async Task<FileMetadata> PatchFileRangeAsync(this CistaNasApiClient client, string volumeName, string filePath, long offset, byte[] data, Guid? expectedEntryId = null, long? minimumExistingLength = null, long? expectedExistingLength = null)
     {
         var http = client._http;
         var content = new ByteArrayContent(data);
         content.Headers.ContentType = new System.Net.Http.Headers.MediaTypeHeaderValue("application/octet-stream");
         using var request = new HttpRequestMessage(HttpMethod.Patch,
             $"/api/v1/files/{Uri.EscapeDataString(volumeName)}/{Uri.EscapeDataString(filePath)}?offset={offset}") { Content = content };
-        SetPatchLengthGuard(request, minimumExistingLength);
+        SetPatchLengthGuard(request, minimumExistingLength, expectedExistingLength);
         WithEntryCondition(request, expectedEntryId);
         using var res = await http.SendAsync(request).ConfigureAwait(false);
         res.EnsureSuccessStatusCode();
@@ -282,6 +301,7 @@ public static class CistaNasApiClientFiles
 public class FileMetadata
 {
     public Guid? EntryId { get; set; }
+    public string? ReadEntityTag { get; init; }
     public required string Name { get; set; }
     public long Length { get; set; }
     public DateTimeOffset CreatedAt { get; set; }

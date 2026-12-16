@@ -1,6 +1,4 @@
 using System.Security.Cryptography;
-using System.Net;
-using CistaNAS.Client.Api;
 using CistaNAS.FileSystem;
 using CistaNAS.Shared.Crypto;
 
@@ -29,38 +27,5 @@ public sealed class E2eeFileSystemLayerTests
             E2eeCrypto.ComputeEncryptedLength(0, 4096));
         Assert.Equal(123, E2eeCrypto.ComputePlainSize(
             E2eeCrypto.ComputeEncryptedLength(123, 4096), E2eeCrypto.ComputeChunkCount(123, 4096)));
-    }
-
-    [Fact]
-    public void SmbPolicy_RejectsLanBindingWithoutExplicitClientPolicy()
-    {
-        using var api = new HttpClient { BaseAddress = new Uri("http://localhost/") };
-        using var keys = new E2eeKeyRing(RandomNumberGenerator.GetBytes(E2eeCrypto.MasterKeySize));
-        using var fileSystem = new E2eeFileSystem(new CistaNasApiClient(api), "volume", 4096, keys);
-        using var gateway = new CistaNAS.FileSystem.Smb.E2eeSmb3Gateway(fileSystem,
-            new CistaNAS.FileSystem.Smb.E2eeSmb3GatewayOptions
-            {
-                ListenAddress = IPAddress.Any,
-                AllowLan = true,
-                PasswordResolver = _ => "test",
-            });
-
-        Assert.Throws<InvalidOperationException>(() => gateway.StartAsync().GetAwaiter().GetResult());
-    }
-
-    [Fact]
-    public void SmbPolicy_DoesNotAllowDisablingSigningOrEncryption()
-    {
-        using var api = new HttpClient { BaseAddress = new Uri("http://localhost/") };
-        using var keys = new E2eeKeyRing(RandomNumberGenerator.GetBytes(E2eeCrypto.MasterKeySize));
-        using var fileSystem = new E2eeFileSystem(new CistaNasApiClient(api), "volume", 4096, keys);
-        using var gateway = new CistaNAS.FileSystem.Smb.E2eeSmb3Gateway(fileSystem,
-            new CistaNAS.FileSystem.Smb.E2eeSmb3GatewayOptions
-            {
-                RequireSigning = false,
-                PasswordResolver = _ => "test",
-            });
-
-        Assert.Throws<InvalidOperationException>(() => gateway.StartAsync().GetAwaiter().GetResult());
     }
 }
