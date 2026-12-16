@@ -15,7 +15,6 @@ internal static class WindowsSmb3BridgeMapper
     private const string Script = """
         $ErrorActionPreference = 'Stop'
         $r = [Console]::In.ReadToEnd() | ConvertFrom-Json
-        $scope = '127.0.0.1'
         $remote = $r.RemotePath
         $owned = $false
         try {
@@ -34,8 +33,8 @@ internal static class WindowsSmb3BridgeMapper
                     (Get-SmbMapping -LocalPath $r.Drive -ErrorAction SilentlyContinue)) {
                     throw 'Drive letter is already used.'
                 }
-                if (Get-SmbConnection -ErrorAction Stop | Where-Object { $_.ServerName -eq $scope }) {
-                    throw 'A loopback SMB connection already exists.'
+                if (Get-SmbMapping -RemotePath $remote -ErrorAction SilentlyContinue) {
+                    throw 'This session share is already mapped.'
                 }
                 $mapping = @{
                     LocalPath = $r.Drive; RemotePath = $remote; TcpPort = $r.Port; UserName = $r.User
@@ -43,12 +42,9 @@ internal static class WindowsSmb3BridgeMapper
                 }
                 New-SmbMapping @mapping | Out-Null
                 $owned = $true
-                $sessions = @(Get-SmbConnection -ErrorAction Stop |
-                    Where-Object { $_.ServerName -eq $scope -and $_.ShareName -eq $r.Share })
-                if ($sessions.Count -ne 1 -or $sessions[0].Dialect -notin ('3.0', '3.0.2', '3.1.1') -or
-                    -not $sessions[0].Encrypted -or -not $sessions[0].Signed) {
-                    throw 'Windows did not confirm a protected SMB3 session.'
-                }
+                $same = @(Get-SmbMapping -LocalPath $r.Drive -ErrorAction Stop |
+                          Where-Object { $_.RemotePath -eq $remote })
+                if ($same.Count -ne 1) { throw 'Windows did not confirm the session drive mapping.' }
             }
             exit 0
         } catch {
@@ -79,19 +75,47 @@ internal static class WindowsSmb3BridgeMapper
             user is "root" or "guest" or "nobody")
             throw new ArgumentException("A dedicated local SMB identity is required.", nameof(user));
         // A random share name belongs to exactly one controlled bridge session.
-        return new(drive.ToUpperInvariant(), Smb3SambaProfile.SessionShare(bridgeSessionId), port, user);
+        return new(volumeId, bridgeSessionId, drive.ToUpperInvariant(),
+            Smb3SambaProfile.SessionShare(bridgeSessionId), port, user);
     }
 
-    internal sealed record MappingRequest(string Drive, string Share, int Port, string User)
+    internal sealed record MappingRequest(Guid VolumeId, Guid SessionId, string Drive, string Share, int Port, string User)
     {
         public string RemotePath => $@"\\{Host}\{Share}";
     }
 
-    internal static Task MapAsync(MappingRequest request, string sessionPassword)
+    internal sealed record BridgeAttestation(Guid VolumeId, Guid SessionId, string Share, string ClientAddress,
+        string Dialect, bool Encrypted, bool Signed);
+
+    // Query only the trusted, locally launched companion on its authenticated
+    // control pipe. Get-SmbConnection is not available to all non-admin users.
+    internal static async Task MapAsync(MappingRequest request, string sessionPassword,
+        Func<MappingRequest, Task<BridgeAttestation>> verifyLocalCompanion)
     {
         ArgumentNullException.ThrowIfNull(request);
         ArgumentException.ThrowIfNullOrWhiteSpace(sessionPassword);
-        return RunAsync(request, sessionPassword, remove: false);
+        ArgumentNullException.ThrowIfNull(verifyLocalCompanion);
+        await RunAsync(request, sessionPassword, remove: false);
+        try
+        {
+            Verify(request, await verifyLocalCompanion(request));
+        }
+        catch
+        {
+            await RemoveAsync(request);
+            throw;
+        }
+    }
+
+    internal static void Verify(MappingRequest request, BridgeAttestation observed)
+    {
+        ArgumentNullException.ThrowIfNull(observed);
+        if (observed.VolumeId != request.VolumeId || observed.SessionId != request.SessionId ||
+            !string.Equals(observed.Share, request.Share, StringComparison.Ordinal) ||
+            observed.ClientAddress is not ("127.0.0.1" or "::1" or "::ffff:127.0.0.1") ||
+            observed.Dialect is not ("SMB3_00" or "SMB3_02" or "SMB3_11") ||
+            !observed.Encrypted || !observed.Signed)
+            throw new IOException("The trusted local bridge did not attest to the requested protected SMB3 session.");
     }
 
     internal static Task RemoveAsync(MappingRequest request) => RunAsync(request, null, remove: true);
@@ -104,7 +128,8 @@ internal static class WindowsSmb3BridgeMapper
             throw new ArgumentException("The local SMB session identity is invalid.", nameof(request));
         // Revalidate even if another in-process caller constructed a request
         // directly, rather than obtaining it from the verified handshake.
-        if (Plan(session, session, session, request.Drive, request.Port, request.User) != request)
+        if (session != request.SessionId ||
+            Plan(request.VolumeId, request.VolumeId, session, request.Drive, request.Port, request.User) != request)
             throw new ArgumentException("The local mapping request is not canonical.", nameof(request));
         if (!OperatingSystem.IsWindows())
             throw new PlatformNotSupportedException("Windows SMB mapping requires Windows.");

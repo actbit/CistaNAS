@@ -24,6 +24,27 @@ public sealed class WindowsSmb3BridgeMapperTests
             WindowsSmb3BridgeMapper.Plan(volume, volume, Guid.Empty, "Z:", 1445, "cistauser"));
     }
 
+    [Fact]
+    public void AnAttestationMustMatchTheExactLocalProtectedVolumeSession()
+    {
+        Guid volume = Guid.NewGuid(), session = Guid.NewGuid();
+        var plan = WindowsSmb3BridgeMapper.Plan(volume, volume, session, "Z:", 1445, "cistauser");
+        var good = new WindowsSmb3BridgeMapper.BridgeAttestation(volume, session, plan.Share,
+            "127.0.0.1", "SMB3_11", Encrypted: true, Signed: true);
+        WindowsSmb3BridgeMapper.Verify(plan, good);
+        foreach (var invalid in new[]
+        {
+            good with { VolumeId = Guid.NewGuid() },
+            good with { SessionId = Guid.NewGuid() },
+            good with { Share = "other" },
+            good with { ClientAddress = "192.0.2.1" },
+            good with { Dialect = "SMB2_10" },
+            good with { Encrypted = false },
+            good with { Signed = false },
+        })
+            Assert.Throws<IOException>(() => WindowsSmb3BridgeMapper.Verify(plan, invalid));
+    }
+
     [Theory]
     [InlineData("Z:\\other", 1445, "cistauser")]
     [InlineData("Z:", 445, "cistauser")]
