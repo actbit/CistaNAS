@@ -9,20 +9,22 @@ namespace CistaNAS.Fuse;
 
 internal static class Program
 {
-    private const string Usage = "Usage: cistanas-fuse [--direct-io] <server-url> <username> <e2ee-volume> <empty-mount-directory>";
+    private const string Usage = "Usage: cistanas-fuse [--direct-io | --read-write] <server-url> <username> <e2ee-volume> <empty-mount-directory>";
 
     public static async Task<int> Main(string[] args)
     {
         if (args is ["--help"] or ["-h"])
         {
             Console.WriteLine(Usage);
-            Console.WriteLine("Linux FUSE3; read-only and foreground. Passwords are prompted without echo.");
+            Console.WriteLine("Linux FUSE3; read-only by default. Passwords are prompted without echo.");
             Console.WriteLine("--direct-io bypasses the Linux page cache but may prevent shared mmap.");
+            Console.WriteLine("--read-write enables private E2EE file writes with direct I/O.");
             return 0;
         }
 
         bool directIo = args is ["--direct-io", _, _, _, _];
-        if (!directIo && args.Length != 4)
+        bool readWrite = args is ["--read-write", _, _, _, _];
+        if (!directIo && !readWrite && args.Length != 4)
         {
             Console.Error.WriteLine(Usage);
             return 2;
@@ -32,7 +34,7 @@ internal static class Program
         {
             if (!OperatingSystem.IsLinux())
                 throw new PlatformNotSupportedException("This command requires Linux and FUSE3.");
-            var options = MountArguments.Parse(directIo ? args[1..] : args);
+            var options = MountArguments.Parse(directIo || readWrite ? args[1..] : args);
             if (!File.Exists("/dev/fuse"))
                 throw new IOException("Linux FUSE device /dev/fuse is unavailable.");
             if (Console.IsInputRedirected)
@@ -52,13 +54,19 @@ internal static class Program
             await using var adapter = new E2eeFuseAdapter(fileSystem, new E2eeFuseMountOptions
             {
                 MountPoint = options.MountPoint,
-                ReadOnly = true,
-                PinOpenFileVersions = true,
+                ReadOnly = !readWrite,
+                PinOpenFileVersions = !readWrite,
+                CommitOnRelease = !readWrite,
             });
             MountArguments.ValidateMountPoint(options.MountPoint);
-            Console.Error.WriteLine("Starting the read-only mount. Press Ctrl+C or run fusermount3 -u from another terminal to stop.");
+            Console.Error.WriteLine(readWrite
+                ? "Starting the writable mount. Close files before running fusermount3 -u."
+                : "Starting the read-only mount. Press Ctrl+C or run fusermount3 -u from another terminal to stop.");
             authorization.BeginMountedRequests();
-            LinuxE2eeFuseMountHost.RunReadOnlyForeground(adapter, directIo);
+            if (readWrite)
+                LinuxE2eeFuseMountHost.RunWritableForeground(adapter);
+            else
+                LinuxE2eeFuseMountHost.RunReadOnlyForeground(adapter, directIo);
             return 0;
         }
         catch (Exception ex)

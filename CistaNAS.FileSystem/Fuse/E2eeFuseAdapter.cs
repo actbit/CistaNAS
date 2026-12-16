@@ -18,6 +18,7 @@ public sealed record E2eeFuseMountOptions
     public bool Foreground { get; init; } = true;
     /// <summary>Hold one catalog version per path while read-only handles are open.</summary>
     public bool PinOpenFileVersions { get; init; }
+    public bool CommitOnRelease { get; init; } = true;
 }
 
 public sealed record E2eeFuseStat(
@@ -72,7 +73,7 @@ public sealed class E2eeFuseAdapter : IAsyncDisposable
     internal E2eeFuseStat GetOpenFileAttr(ulong handle)
     {
         ThrowIfDisposed();
-        return ToStat(GetHandle(handle).File.GetReadSnapshot());
+        return ToStat(GetHandle(handle).File.GetHandleStat());
     }
 
     public async Task<IReadOnlyList<E2eeFuseDirectoryEntry>> ReadDirAsync(
@@ -143,11 +144,11 @@ public sealed class E2eeFuseAdapter : IAsyncDisposable
         CancellationToken ct = default)
     {
         if (_options.ReadOnly) throw new UnauthorizedAccessException("FUSEマウントは読み取り専用です。");
-        await GetHandle(handle).File.WriteAsync(buffer, offset, ct);
+        await RunMutationAsync(handle, file => file.WriteAsync(buffer, offset, ct).AsTask(), ct);
     }
 
     public async Task FlushAsync(ulong handle, CancellationToken ct = default)
-        => await GetHandle(handle).File.FlushAsync(ct);
+        => await RunMutationAsync(handle, file => file.FlushAsync(ct), ct);
 
     public Task FsyncAsync(ulong handle, CancellationToken ct = default)
         => FlushAsync(handle, ct);
@@ -155,13 +156,13 @@ public sealed class E2eeFuseAdapter : IAsyncDisposable
     public async Task TruncateAsync(ulong handle, long length, CancellationToken ct = default)
     {
         if (_options.ReadOnly) throw new UnauthorizedAccessException("FUSEマウントは読み取り専用です。");
-        await GetHandle(handle).File.SetLengthAsync(length, ct);
+        await RunMutationAsync(handle, file => file.SetLengthAsync(length, ct).AsTask(), ct);
     }
 
     public async Task ReleaseAsync(ulong handle)
     {
         if (!_handles.TryRemove(handle, out FuseHandle? open)) return;
-        try { await open.File.DisposeAsync(); }
+        try { await open.File.CloseAsync(flush: _options.CommitOnRelease); }
         finally
         {
             if (open.PinnedPath is { } path)
@@ -281,7 +282,30 @@ public sealed class E2eeFuseAdapter : IAsyncDisposable
         // 明示的に渡す。既定値falseのままでは他ユーザーへ平文を公開しない。
     }
 
-    private sealed record FuseHandle(E2eeFileHandle File, string? PinnedPath);
+    private async Task RunMutationAsync(ulong id, Func<E2eeFileHandle, Task> operation, CancellationToken ct)
+    {
+        var handle = GetHandle(id);
+        if (_options.CommitOnRelease)
+        {
+            await operation(handle.File);
+            return;
+        }
+        await handle.Mutations.WaitAsync(ct);
+        try
+        {
+            if (handle.Failed)
+                throw new IOException("Previous FUSE write or flush failed. Close and reopen the file before retrying.");
+            try { await operation(handle.File); }
+            catch { handle.Failed = true; throw; }
+        }
+        finally { handle.Mutations.Release(); }
+    }
+
+    private sealed record FuseHandle(E2eeFileHandle File, string? PinnedPath)
+    {
+        public SemaphoreSlim Mutations { get; } = new(1, 1);
+        public bool Failed { get; set; }
+    }
 
     private sealed class PinnedVersion(E2eeFileSystemEntry entry, long generation)
     {
