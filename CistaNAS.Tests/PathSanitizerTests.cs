@@ -1,3 +1,7 @@
+using Microsoft.AspNetCore.Http;
+using Microsoft.AspNetCore.Http.Features;
+using Microsoft.AspNetCore.Routing;
+using Microsoft.AspNetCore.Routing.Patterns;
 using CistaNAS.Web.Api;
 using CistaNAS.Web.Models;
 
@@ -99,5 +103,33 @@ public class PathSanitizerTests
         string result = PathSanitizer.SanitizeFileName("a/b/../../c/../d/../../safe.txt");
         Assert.DoesNotContain("..", result);
         Assert.EndsWith("safe.txt", result);
+    }
+
+    [Theory]
+    [InlineData("/api/v1/files/test/50%25%20100%2525%20report.txt", "", "/api/v1/files/test/50% 100%25 report.txt", "50% 100%25 report.txt")]
+    [InlineData("/api/v1/files/test/dir%2F50%2525.txt?offset=17", "", "/api/v1/files/test/dir%2F50%25.txt", "dir/50%25.txt")]
+    [InlineData("/proxy/api/v1/files/test/dir/50%2525.txt", "/proxy", "/api/v1/files/test/dir/50%25.txt", "dir/50%25.txt")]
+    [InlineData("http://localhost/api/v1/files/test/50%2525.txt", "", "/api/v1/files/test/50%25.txt", "50%25.txt")]
+    public void RouteFileName_UsesRawCatchAllExactlyOnce(string rawTarget, string pathBase, string routedPath, string expected)
+    {
+        var http = new DefaultHttpContext();
+        http.Request.PathBase = pathBase;
+        http.Request.Path = routedPath;
+        http.Features.Get<IHttpRequestFeature>()!.RawTarget = rawTarget;
+        http.SetEndpoint(new RouteEndpoint(_ => Task.CompletedTask,
+            RoutePatternFactory.Parse("/api/v1/files/{volumeName}/{*filePath}"), 0, EndpointMetadataCollection.Empty, null));
+        Assert.Equal(expected, PathSanitizer.SanitizeRouteFileName(http, "already decoded route value"));
+    }
+
+
+    [Fact]
+    public void RouteFileName_RejectsDifferentRoutedPath()
+    {
+        var http = new DefaultHttpContext();
+        http.Request.Path = "/api/v1/files/test/renamed.txt";
+        http.Features.Get<IHttpRequestFeature>()!.RawTarget = "/api/v1/files/test/original.txt";
+        http.SetEndpoint(new RouteEndpoint(_ => Task.CompletedTask,
+            RoutePatternFactory.Parse("/api/v1/files/{volumeName}/{*filePath}"), 0, EndpointMetadataCollection.Empty, null));
+        Assert.Throws<FileServiceException>(() => PathSanitizer.SanitizeRouteFileName(http, "renamed.txt"));
     }
 }
