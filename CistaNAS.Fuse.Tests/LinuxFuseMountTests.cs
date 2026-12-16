@@ -281,8 +281,11 @@ public sealed class LinuxFuseMountTests
                 var smb2 = await Client("sign", "SMB2_10", "SMB2_10", "ls", password);
                 Assert.NotEqual(0, smb2.Code);
                 Assert.Matches(@"(?i)protocol negotiation[^\r\n]*failed", smb2.Output);
-                var clear = await Client("off", "SMB3_11", "SMB3_11", "ls", password);
-                Assert.NotEqual(0, clear.Code);
+                // --client-protection=off alone does not reliably prohibit
+                // SMB3 encryption negotiation in all smbclient versions.
+                // Keep signing enabled to isolate the encryption requirement.
+                var clear = await Client("no-encryption", "SMB3_11", "SMB3_11", "ls", password);
+                Assert.True(clear.Code != 0, "A client with encryption explicitly disabled reached the share.\n" + clear.Output);
                 var wrongPassword = await Client("encrypt", "SMB3_11", "SMB3_11", "ls", password + "wrong");
                 Assert.NotEqual(0, wrongPassword.Code);
             }
@@ -316,10 +319,15 @@ public sealed class LinuxFuseMountTests
 
             Task<(int Code, string Output)> Client(string protection, string min, string max,
                 string command, string credential)
-                => RunSambaCommandAsync("smbclient", ["//127.0.0.1/cistanas", "-p", $"{port}",
-                    "-U", user, "--use-kerberos=off", $"--client-protection={protection}",
+            {
+                string[] protectionOptions = protection == "no-encryption"
+                    ? ["--option=client signing=mandatory", "--option=client smb encrypt=off"]
+                    : [$"--client-protection={protection}"];
+                return RunSambaCommandAsync("smbclient", ["//127.0.0.1/cistanas", "-p", $"{port}",
+                    "-U", user, "--use-kerberos=off", .. protectionOptions,
                     $"--option=client min protocol={min}", $"--option=client max protocol={max}",
                     "-c", command], password: credential);
+            }
         }, sambaFixture: true);
 
     private static async Task<(int Code, string Output)> RunSambaCommandAsync(string name, string[] args,
