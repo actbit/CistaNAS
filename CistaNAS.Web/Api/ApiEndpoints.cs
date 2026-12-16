@@ -73,12 +73,17 @@ public static class ApiEndpoints
             if (ctx.Request.ContentLength is not long len || len < 0)
                 return Results.StatusCode(StatusCodes.Status411LengthRequired);
             long? minimumExistingLength = null;
+            long? expectedExistingLength = null;
             if (ctx.Request.Headers.TryGetValue("X-CistaNAS-Minimum-Existing-Length", out var lengths))
             {
-                if (lengths.Count != 1 || !long.TryParse(lengths[0], System.Globalization.NumberStyles.None,
+                if (lengths.Count != 1 || lengths[0] is not string guard)
+                    return Results.BadRequest();
+                bool exact = guard.StartsWith("exact:", StringComparison.Ordinal);
+                if (!long.TryParse(exact ? guard.AsSpan(6) : guard.AsSpan(), System.Globalization.NumberStyles.None,
                     System.Globalization.CultureInfo.InvariantCulture, out long parsed))
                     return Results.BadRequest();
-                minimumExistingLength = parsed;
+                if (exact) expectedExistingLength = parsed;
+                else minimumExistingLength = parsed;
             }
             var stream = ctx.Request.Body;
             if (!ParseEntryCondition(ctx, out var expected)) return Results.BadRequest();
@@ -87,10 +92,10 @@ public static class ApiEndpoints
             {
                 if (offset.HasValue) return Results.BadRequest();
                 var (ranges, dataLength) = await FilePatchBatch.ReadHeaderAsync(stream, len, ctx.RequestAborted);
-                return FileWriteResult(ctx, await fs.PatchBatchAsync(volumeName, fileName, ranges, stream, dataLength, ctx.RequestAborted, expected, minimumExistingLength));
+                return FileWriteResult(ctx, await fs.PatchBatchAsync(volumeName, fileName, ranges, stream, dataLength, ctx.RequestAborted, expected, minimumExistingLength, expectedExistingLength));
             }
             if (offset is not long singleOffset) return Results.BadRequest();
-            return FileWriteResult(ctx, await fs.PatchRangeAsync(volumeName, fileName, singleOffset, stream, len, ctx.RequestAborted, expected, minimumExistingLength));
+            return FileWriteResult(ctx, await fs.PatchRangeAsync(volumeName, fileName, singleOffset, stream, len, ctx.RequestAborted, expected, minimumExistingLength, expectedExistingLength));
         }
         catch (FileVersionConflictException) { return Results.StatusCode(StatusCodes.Status412PreconditionFailed); }
         catch (Exception ex) when (ex is VolumeException or FileServiceException or InvalidDataException or EndOfStreamException)
