@@ -288,7 +288,7 @@ public sealed class E2eeFileHandle : IAsyncDisposable, IDisposable
 
         if (_entry.ChunkCount <= 0)
             throw new E2eeIntegrityException("ファイルのチャンク数が不正です。");
-        var (encrypted, revision, chunkEpoch) = await _fs.Api.DownloadChunkAsync(_fs.VolumeNameValue, _entry.FileId, 0, ct,
+        var (encrypted, revision, chunkEpoch) = await _fs.DownloadChunkAsync(_entry.FileId, 0, ct,
             contentGeneration: _entry.ContentGeneration);
         try
         {
@@ -387,7 +387,7 @@ public sealed class E2eeFileHandle : IAsyncDisposable, IDisposable
             {
                 byte[] chunk = _dirtyChunks[index];
                 byte[] encrypted = _fs.Keys.EncryptChunk(chunk, _fileKey!, fileId, index, 0, _keyEpoch, _fileSalt!, index == 0);
-                try { await _fs.Api.UploadChunkAsync(_fs.VolumeNameValue, fileId, index, encrypted, lease!, false, _keyEpoch); }
+                try { await _fs.UploadChunkAsync(fileId, index, encrypted, lease!, false, _keyEpoch); }
                 finally { CryptographicOperations.ZeroMemory(encrypted); }
             }
             // Names are randomized ciphertext. Compare decrypted names locally,
@@ -476,7 +476,7 @@ public sealed class E2eeFileHandle : IAsyncDisposable, IDisposable
             int nextRevision = hash is null ? 0 : checked(revision + 1);
             byte[] encrypted = _fs.Keys.EncryptChunk(chunk, _fileKey!, fileId, index, nextRevision,
                 _keyEpoch, _fileSalt!, index == 0);
-            try { await _fs.Api.UploadChunkAsync(_fs.VolumeNameValue, fileId, index, encrypted, lease, true, _keyEpoch, nextRevision); }
+            try { await _fs.UploadChunkAsync(fileId, index, encrypted, lease, true, _keyEpoch, nextRevision); }
             finally { CryptographicOperations.ZeroMemory(encrypted); }
         }
 

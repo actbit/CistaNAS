@@ -406,7 +406,7 @@ public sealed class E2eeFileSystem : IDisposable, IAsyncDisposable
     private async Task<byte[]> DownloadVerifiedPlainChunkAsync(E2eeFileHandle handle, string fileId,
         int index, byte[] fileKey, byte[] fileSalt, string? hash, CancellationToken ct)
     {
-        var (encrypted, revision, epoch) = await _api.DownloadChunkAsync(_volumeName, fileId, index, ct,
+        var (encrypted, revision, epoch) = await DownloadChunkAsync(fileId, index, ct,
             contentGeneration: handle.ContentGeneration);
         try
         {
@@ -448,6 +448,16 @@ public sealed class E2eeFileSystem : IDisposable, IAsyncDisposable
     internal E2eeKeyRing Keys => _keys;
     internal CistaNasApiClient Api => _api;
     internal int ChunkSizeValue => _chunkSize;
+    internal Task<(byte[] Data, int Revision, int KeyEpoch)> DownloadChunkAsync(
+        string fileId, int index, CancellationToken ct, long? contentGeneration)
+        => _api.DownloadChunkForUnlockedVolumeAsync(_volumeName, _options.UnlockedV7VolumeId,
+            fileId, index, ct, contentGeneration: contentGeneration);
+
+    internal Task UploadChunkAsync(string fileId, int index, byte[] data, string lease,
+        bool replace, int keyEpoch, int revision = 0)
+        => _api.UploadChunkForUnlockedVolumeAsync(_volumeName, _options.UnlockedV7VolumeId,
+            fileId, index, data, lease, replace, keyEpoch, revision);
+
     internal string VolumeNameValue => _volumeName;
     internal PlainChunkCache ChunkCache => _chunkCache;
 
