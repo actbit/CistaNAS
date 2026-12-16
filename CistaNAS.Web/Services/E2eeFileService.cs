@@ -57,6 +57,13 @@ public sealed class E2eeFileService
 
     /// <summary>E2EE ボリュームのヘッダを取得。E2EE でなければ例外。</summary>
     public bool UsesSaveReceipts(string volumeName) => _dbCatalog?.Targets(volumeName) == true;
+    public bool UsesPersonalApiSaveReceipts(string volumeName)
+        => UsesSaveReceipts(volumeName) || (IsLegacyPersonalVolume(volumeName)
+            && !string.IsNullOrEmpty(GetE2eeHeader(volumeName).VolumeId));
+
+    private static bool IsLegacyPersonalVolume(string volumeName)
+        => !volumeName.StartsWith(VolumeHeader.GroupPrefix, StringComparison.Ordinal);
+
     internal Guid? SaveAuthorityEpoch(string volumeName) => UsesSaveReceipts(volumeName) ? _dbCatalog!.MountedFence(volumeName).Epoch : null;
 
     private VolumeHeader GetE2eeHeader(string volumeName)
@@ -527,13 +534,35 @@ public sealed class E2eeFileService
                 }
 
                 var catalog = await LoadCatalogAsync(volumeName, ct);
+                bool legacyReceipt = !dbMode && IsLegacyPersonalVolume(volumeName) && request.OperationId.HasValue;
+                if (legacyReceipt)
+                {
+                    if (request.OperationId == Guid.Empty || request.ExpectedContentGeneration is not long originalGeneration
+                        || originalGeneration < 0 || string.IsNullOrEmpty(actor) || string.IsNullOrEmpty(leaseToken))
+                        throw new FileServiceException("A save ID, expected file generation and authenticated lease are required.");
+                    if (request.ExpectedAuthorityEpoch.HasValue || string.IsNullOrEmpty(header.VolumeId))
+                        throw new E2eeSaveAuthorityChangedException();
+                    requestSha = E2eeCatalogDbCommit.RequestFingerprint("legacy-personal", header.VolumeId,
+                        fileId, actor, LeaseHash(leaseToken)!, originalGeneration, request.ActualEncryptedLength,
+                        request.ChunkCount, request.ExpectedRevision);
+                    if (catalog.LatestSaveReceipts.TryGetValue(fileId, out var receipt) && receipt.Id == request.OperationId)
+                    {
+                        if (receipt.Fingerprint != requestSha
+                            || !catalog.Files.TryGetValue(fileId, out var current)
+                            || current.ContentGeneration != receipt.Generation
+                            || current.UploadPending || current.PendingChunks is { Count: > 0 })
+                            throw new E2eeCatalogConflictException("The recorded save no longer matches this file.");
+                        EnsureFileCanBeUpdated(header, current);
+                        return receipt.Generation;
+                    }
+                }
                 if (request.ExpectedRevision is long expected && expected != catalog.Revision)
                     throw new E2eeCatalogConflictException("カタログが変更されました。再読込してください。");
                 if (!catalog.Files.TryGetValue(fileId, out var entry))
                     throw new FileServiceException($"ファイル '{fileId}' が見つかりません。");
 
                 EnsureFileCanBeUpdated(header, entry);
-                if (dbMode && entry.ContentGeneration != request.ExpectedContentGeneration)
+                if ((dbMode || legacyReceipt) && entry.ContentGeneration != request.ExpectedContentGeneration)
                     throw new E2eeCatalogConflictException("The file generation changed before publication.");
 
                 bool contentChanged = entry.UploadPending
@@ -620,6 +649,10 @@ public sealed class E2eeFileService
                         catalogId!, fileId, request.OperationId!.Value, request.ExpectedContentGeneration!.Value,
                         requestSha!, replacement, ct, fence));
                 }
+                if (legacyReceipt)
+                    catalog.LatestSaveReceipts[fileId] = new(request.OperationId!.Value, requestSha!, entry.ContentGeneration);
+                else
+                    catalog.LatestSaveReceipts.Remove(fileId);
                 await SaveCatalogAsync(volumeName, catalog, ct);
 
                 foreach (string objectId in removedObjectIds.Distinct(StringComparer.Ordinal))
@@ -1349,6 +1382,8 @@ public sealed class E2eeFileService
             return;
         }
         catalog.Revision = checked(catalog.Revision + 1);
+        foreach (string fileId in catalog.LatestSaveReceipts.Keys.Where(id => !catalog.Files.ContainsKey(id)).ToArray())
+            catalog.LatestSaveReceipts.Remove(fileId);
         using var ms = new MemoryStream();
         JsonSerializer.Serialize(ms, catalog, JsonOptions);
         // Object-storage SDKs may close an uploaded stream. Capture the owned bytes first.
