@@ -63,6 +63,7 @@ Androidでは接続画面に名前付きの接続先を複数保存できます�
 Linux・macOS: [マウント不要のデスクトップ閲覧](docs/desktop-viewer.md)。Windows のドライブマウントは引き続き Dokan を使います。
 
 E2EEボリュームを他のアプリから開く場合は、[Linuxの読み取り専用FUSEマウント](docs/e2ee-filesystem.md#read-only-linux-command)を使えます。ビューアの利用にマウントは不要です。
+通常ボリュームでは、[Linux FUSEによる小容量ファイルの書き込み](docs/e2ee-filesystem.md#ordinary-linux-writes-bounded-profile)を明示的に有効化できます。一時ファイルをリネームして保存するエディタには未対応です。
 
 ## ストレージプロバイダ
 

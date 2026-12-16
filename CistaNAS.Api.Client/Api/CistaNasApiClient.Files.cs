@@ -191,6 +191,59 @@ public static class CistaNasApiClientFiles
         return bytes;
     }
 
+    /// <summary>Pin a complete response and optionally read its payload into preallocated memory.</summary>
+    public static async Task<FileRangeVersion> OpenOrdinaryVersionAsync(this CistaNasApiClient client,
+        string volume, FileMetadata entry, Memory<byte>? payload, CancellationToken ct = default)
+    {
+        using var response = await client._http.GetAsync(
+            $"/api/v1/files/{Uri.EscapeDataString(volume)}/{Uri.EscapeDataString(entry.Name)}",
+            HttpCompletionOption.ResponseHeadersRead, ct).ConfigureAwait(false);
+        response.EnsureSuccessStatusCode();
+        if (response.StatusCode != System.Net.HttpStatusCode.OK)
+            throw new IOException("Expected a complete, generation-tagged file response.");
+        var version = new FileRangeVersion(entry.Length);
+        version.Verify(response.Headers.ETag, response.Content.Headers.ContentLength);
+        if (payload is { } memory)
+        {
+            if (memory.Length != entry.Length) throw new ArgumentException("Payload length does not match metadata.", nameof(payload));
+            await using var body = await response.Content.ReadAsStreamAsync(ct).ConfigureAwait(false);
+            await body.ReadExactlyAsync(memory, ct).ConfigureAwait(false);
+        }
+        return version;
+    }
+
+    /// <summary>Publish a file once, without unconditionally replacing an existing name.</summary>
+    public static async Task<(FileMetadata Metadata, FileRangeVersion Version)> PutOrdinaryFileAsync(this CistaNasApiClient client,
+        string volume, string path, ReadOnlyMemory<byte> data, FileRangeVersion? basis, Guid? expectedEntry,
+        CancellationToken ct = default)
+    {
+        using var request = new HttpRequestMessage(HttpMethod.Put,
+            $"/api/v1/files/{Uri.EscapeDataString(volume)}/{Uri.EscapeDataString(path)}");
+        if (basis is null)
+            request.Headers.IfNoneMatch.Add(System.Net.Http.Headers.EntityTagHeaderValue.Any);
+        else
+        {
+            request.Headers.IfMatch.Add(basis.EntityTag ?? throw new InvalidOperationException("Missing file version."));
+            if (expectedEntry is null || expectedEntry == Guid.Empty)
+                throw new InvalidOperationException("Missing ordinary file identity.");
+            WithEntryCondition(request, expectedEntry);
+        }
+        request.Content = new ReadOnlyMemoryContent(data);
+        request.Content.Headers.ContentType = new System.Net.Http.Headers.MediaTypeHeaderValue("application/octet-stream");
+        using var response = await client._http.SendAsync(request, ct).ConfigureAwait(false);
+        response.EnsureSuccessStatusCode();
+        var json = await response.Content.ReadFromJsonAsync<JsonElement>(ct).ConfigureAwait(false);
+        var metadata = new FileMetadata
+        {
+            EntryId = ReadEntryId(json), Name = json.GetProperty("name").GetString()!,
+            Length = json.GetProperty("length").GetInt64(), CreatedAt = json.GetProperty("createdAt").GetDateTimeOffset(),
+            ModifiedAt = json.GetProperty("modifiedAt").GetDateTimeOffset(),
+        };
+        var version = new FileRangeVersion(data.Length);
+        version.Verify(response.Headers.ETag, metadata.Length);
+        return (metadata, version);
+    }
+
     private static void SetPatchLengthGuard(HttpRequestMessage request, long? minimumExistingLength, long? expectedExistingLength)
     {
         if (expectedExistingLength is long expected)

@@ -489,9 +489,14 @@ public static class ApiEndpoints
         // of ignoring the precondition and applying an unconditional upload.
         files.MapPut("/{*filePath}", async (string volumeName, string filePath, HttpContext ctx, FileService fs) =>
         {
-            var matches = ctx.Request.GetTypedHeaders().IfMatch;
-            if (matches.Count != 1 || matches[0].IsWeak
-                || matches[0].Equals(Microsoft.Net.Http.Headers.EntityTagHeaderValue.Any))
+            var headers = ctx.Request.GetTypedHeaders();
+            var matches = headers.IfMatch;
+            var excludes = headers.IfNoneMatch;
+            bool createOnly = matches.Count == 0 && excludes.Count == 1
+                && excludes[0].Equals(Microsoft.Net.Http.Headers.EntityTagHeaderValue.Any);
+            bool replaceOnly = excludes.Count == 0 && matches.Count == 1 && !matches[0].IsWeak
+                && !matches[0].Equals(Microsoft.Net.Http.Headers.EntityTagHeaderValue.Any);
+            if (!createOnly && !replaceOnly)
                 return Results.StatusCode(StatusCodes.Status428PreconditionRequired);
             try
             {
@@ -499,8 +504,12 @@ public static class ApiEndpoints
                 if (ctx.Request.ContentLength is not long len || len < 0)
                     return Results.StatusCode(StatusCodes.Status411LengthRequired);
                 if (!ParseEntryCondition(ctx, out var expected)) return Results.BadRequest();
-                var meta = await fs.ReplaceIfUnchangedAsync(volumeName, fileName, ctx.Request.Body,
-                    len, matches[0].ToString(), ctx.RequestAborted, expected);
+                if (createOnly && expected.HasValue && expected.Value != Guid.Empty) return Results.BadRequest();
+                var meta = createOnly
+                    ? await fs.UploadAsync(volumeName, fileName, ctx.Request.Body, len, ctx.RequestAborted, Guid.Empty)
+                    : await fs.ReplaceIfUnchangedAsync(volumeName, fileName, ctx.Request.Body,
+                        len, matches[0].ToString(), ctx.RequestAborted, expected);
+                ctx.Response.Headers.ETag = FileService.DownloadEntityTag(meta);
                 return FileWriteResult(ctx, meta);
             }
             catch (FileVersionConflictException) { return Results.StatusCode(StatusCodes.Status412PreconditionFailed); }

@@ -781,7 +781,7 @@ public sealed partial class FileService
         throw new FileVersionConflictException();
     }
 
-    private static string DownloadEntityTag(FileMetadata meta)
+    internal static string DownloadEntityTag(FileMetadata meta)
         => CistaNAS.Shared.Crypto.OrdinaryFileEntityTag.Format(meta.ContentId, meta.CreatedAt, meta.ModifiedAt,
             meta.Offset, meta.Length, meta.ChunkObjectId);
 

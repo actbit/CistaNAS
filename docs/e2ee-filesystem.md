@@ -112,6 +112,25 @@ closing. A failed write or flush invalidates that open handle; reopen the file
 and retry rather than treating a later close as a saved write. If a save result
 is uncertain after connection loss, first reread the committed file to
 determine what was accepted. Save and close files before unmounting.
+### Ordinary Linux writes (bounded profile)
+
+For a server-encrypted or unencrypted volume, the separate
+`cistanas-fuse --ordinary-read-write <server-url> <username> <volume> <mount-dir>`
+mode enables small atomic file saves. It requires a server that implements
+ordinary conditional PUT creation and returns the ETag of the exact committed
+version. Existing default Linux behavior is unchanged. The mode uses no local
+disk spool, and allows at most 8 MiB per writable handle and eight writable
+handles per mount. Changing a file larger than 8 MiB requires deliberately
+truncating it to start a replacement. Larger edits should use another client.
+
+Read-only handles pin a strong content generation. Writable handles publish
+once per dirty flush, with the original generation as a precondition, and
+fail on a conflicting writer. Reopen after a failure. Directory creation,
+removal, rename, shared mmap and names containing percent encoding are not
+supported by this profile. Editors that save exclusively through an atomic
+rename are therefore not supported. This ordinary mode is not E2EE; choose
+`--read-write` on a personal or group E2EE volume for client-side encryption.
+
 ## macFUSE
 
 macFUSE uses the same `E2eeFuseAdapter` and `IE2eeFuseMountHost` boundary.
