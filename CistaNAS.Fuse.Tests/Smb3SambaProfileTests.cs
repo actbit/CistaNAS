@@ -10,7 +10,10 @@ public sealed class Smb3SambaProfileTests
     public void LimitsTheShareAndRequiresModernProtectedTransport(bool readOnly)
     {
         string profile = Smb3SambaProfile.Render("/run/user/1000/cistanas-123", "cista_user", 1445, readOnly);
-        Assert.Contains("interfaces = 127.0.0.1/8", profile);
+        Assert.Contains("interfaces = lo", profile);
+        Assert.Contains("hosts allow = 127.0.0.1", profile);
+        Assert.Contains("hosts deny = ALL", profile);
+        Assert.Contains("ncalrpc dir = /run/user/1000/cistanas-123/run/ncalrpc", profile);
         Assert.Contains("bind interfaces only = yes", profile);
         Assert.Contains("disable netbios = yes", profile);
         Assert.Contains("smb ports = 1445", profile);

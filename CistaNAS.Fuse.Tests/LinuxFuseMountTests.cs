@@ -241,17 +241,24 @@ public sealed class LinuxFuseMountTests
                 stdin: password + "\n" + password + "\n");
             Assert.True(account.Code == 0, account.Output);
 
-            var start = new ProcessStartInfo("sudo") { UseShellExecute = false };
+            var start = new ProcessStartInfo("sudo")
+            {
+                UseShellExecute = false, RedirectStandardOutput = true, RedirectStandardError = true,
+            };
             foreach (var arg in new[] { "-n", "timeout", "--kill-after=3s", "45s", "smbd",
-                         "--foreground", "--no-process-group", "--configfile", config })
+                         "--foreground", "--no-process-group", "--debug-stdout", "--debuglevel=2", "--configfile", config })
                 start.ArgumentList.Add(arg);
             using var daemon = Process.Start(start) ?? throw new InvalidOperationException("Could not start Samba.");
+            var daemonOutput = daemon.StandardOutput.ReadToEndAsync();
+            var daemonErrors = daemon.StandardError.ReadToEndAsync();
             try
             {
                 using var ready = new CancellationTokenSource(TimeSpan.FromSeconds(15));
                 while (true)
                 {
-                    Assert.False(daemon.HasExited, "Samba exited before the private listener became ready.");
+                    if (daemon.HasExited)
+                        throw new InvalidOperationException($"Samba exited ({daemon.ExitCode}) before listening.\n"
+                            + await daemonOutput + await daemonErrors);
                     using var socket = new System.Net.Sockets.TcpClient();
                     try
                     {
@@ -275,6 +282,14 @@ public sealed class LinuxFuseMountTests
                 Assert.NotEqual(0, clear.Code);
                 var wrongPassword = await Client("encrypt", "SMB3_11", "SMB3_11", "ls", password + "wrong");
                 Assert.NotEqual(0, wrongPassword.Code);
+            }
+            catch (Exception ex)
+            {
+                // Snapshot failure context before the temporary tree is removed.
+                var logPath = Path.Combine(state, "run", "smbd.log");
+                if (File.Exists(logPath))
+                    throw new InvalidOperationException(ex.Message + "\n" + await File.ReadAllTextAsync(logPath), ex);
+                throw;
             }
             finally
             {

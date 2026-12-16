@@ -31,7 +31,9 @@ internal static class Smb3SambaProfile
             map to guest = Never
             restrict anonymous = 2
             ntlm auth = ntlmv2-only
-            interfaces = 127.0.0.1/8
+            interfaces = lo
+            hosts allow = 127.0.0.1
+            hosts deny = ALL
             bind interfaces only = yes
             smb ports = {port}
             disable netbios = yes
@@ -48,6 +50,8 @@ internal static class Smb3SambaProfile
             cache directory = {state}/cache
             lock directory = {state}/lock
             pid directory = {state}/run
+            ncalrpc dir = {state}/run/ncalrpc
+            netbios name = CISTANASQA
             log file = {state}/run/smbd.log
             max log size = 128
 
