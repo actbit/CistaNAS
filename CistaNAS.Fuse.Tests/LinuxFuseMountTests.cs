@@ -221,8 +221,36 @@ public sealed class LinuxFuseMountTests
     [KernelSmb3Fact]
     [Trait("Category", "RequiresIsolatedSamba")]
     public Task NativeSmb3ReadsThePrivateFuseShareAndRejectsWeakerClients()
-        => RunMountedAsync(async (fixture, mountPoint) =>
+        => RunMountedAsync((fixture, mountPoint) => RunWithSambaAsync(mountPoint, readOnly: true, async client =>
         {
+            fixture.ReleaseChunk.TrySetResult();
+            string state = mountPoint.Parent!.FullName;
+            var protectedRead = await client("encrypt", "SMB3_11", "SMB3_11",
+                $"get \"{Fixture.Name}\" {state}/download", false);
+            Assert.True(protectedRead.Code == 0, protectedRead.Output);
+            Assert.Equal(SHA256.HashData(Fixture.Payload),
+                SHA256.HashData(await File.ReadAllBytesAsync(Path.Combine(state, "download"))));
+            Assert.True(fixture.FirstChunkRequested.Task.IsCompletedSuccessfully);
+            var write = await client("encrypt", "SMB3_11", "SMB3_11",
+                $"put {state}/download forbidden.bin", false);
+            Assert.False(File.Exists(Path.Combine(mountPoint.FullName, "forbidden.bin")));
+            Assert.Matches("(?i)NT_STATUS_(ACCESS_DENIED|MEDIA_WRITE_PROTECTED)", write.Output);
+
+            var smb2 = await client("sign", "SMB2_10", "SMB2_10", "ls", false);
+            Assert.NotEqual(0, smb2.Code);
+            Assert.Matches(@"(?i)protocol negotiation[^\r\n]*failed", smb2.Output);
+            // Require signing here to isolate the encryption rejection.
+            var clear = await client("no-encryption", "SMB3_11", "SMB3_11", "ls", false);
+            Assert.True(clear.Code != 0, "A client with encryption explicitly disabled reached the share.\n" + clear.Output);
+            var wrongPassword = await client("encrypt", "SMB3_11", "SMB3_11", "ls", true);
+            Assert.NotEqual(0, wrongPassword.Code);
+        }), sambaFixture: true);
+
+    internal delegate Task<(int Code, string Output)> SmbClient(
+        string protection, string min, string max, string command, bool wrongPassword);
+
+    internal static async Task RunWithSambaAsync(DirectoryInfo mountPoint, bool readOnly, Func<SmbClient, Task> test)
+    {
             // The workflow enters a private network namespace with only lo.
             // Use a disposable synthetic SMB password, not the app or E2EE password.
             string state = mountPoint.Parent!.FullName;
@@ -234,7 +262,7 @@ public sealed class LinuxFuseMountTests
             string config = Path.Combine(state, "smb.conf");
             var session = Guid.NewGuid();
             string share = Smb3SambaProfile.SessionShare(session);
-            string body = Smb3SambaProfile.Render(state, user, port, readOnly: true, session);
+            string body = Smb3SambaProfile.Render(state, user, port, readOnly, session);
             await File.WriteAllTextAsync(config, body);
             var encryption = await RunSambaCommandAsync("testparm",
                 ["-s", $"--section-name={share}", "--parameter-name=server smb encrypt", config]);
@@ -254,7 +282,7 @@ public sealed class LinuxFuseMountTests
                 UseShellExecute = false, RedirectStandardInput = true,
                 RedirectStandardOutput = true, RedirectStandardError = true,
             };
-            foreach (var arg in new[] { "-n", "timeout", "--kill-after=3s", "45s", "smbd",
+            foreach (var arg in new[] { "-n", "timeout", "--kill-after=3s", readOnly ? "45s" : "180s", "smbd",
                          "--foreground", "--no-process-group", "--debug-stdout", "--debuglevel=2", "--configfile", config })
                 start.ArgumentList.Add(arg);
             using var daemon = Process.Start(start) ?? throw new InvalidOperationException("Could not start Samba.");
@@ -276,28 +304,7 @@ public sealed class LinuxFuseMountTests
                     }
                     catch (System.Net.Sockets.SocketException) { await Task.Delay(50, ready.Token); }
                 }
-                fixture.ReleaseChunk.TrySetResult();
-                var protectedRead = await Client("encrypt", "SMB3_11", "SMB3_11",
-                    $"get \"{Fixture.Name}\" {state}/download", password);
-                Assert.True(protectedRead.Code == 0, protectedRead.Output);
-                Assert.Equal(SHA256.HashData(Fixture.Payload),
-                    SHA256.HashData(await File.ReadAllBytesAsync(Path.Combine(state, "download"))));
-                Assert.True(fixture.FirstChunkRequested.Task.IsCompletedSuccessfully);
-                var write = await Client("encrypt", "SMB3_11", "SMB3_11",
-                    $"put {state}/download forbidden.bin", password);
-                Assert.False(File.Exists(Path.Combine(mountPoint.FullName, "forbidden.bin")));
-                Assert.Matches("(?i)NT_STATUS_(ACCESS_DENIED|MEDIA_WRITE_PROTECTED)", write.Output);
-
-                var smb2 = await Client("sign", "SMB2_10", "SMB2_10", "ls", password);
-                Assert.NotEqual(0, smb2.Code);
-                Assert.Matches(@"(?i)protocol negotiation[^\r\n]*failed", smb2.Output);
-                // --client-protection=off alone does not reliably prohibit
-                // SMB3 encryption negotiation in all smbclient versions.
-                // Keep signing enabled to isolate the encryption requirement.
-                var clear = await Client("no-encryption", "SMB3_11", "SMB3_11", "ls", password);
-                Assert.True(clear.Code != 0, "A client with encryption explicitly disabled reached the share.\n" + clear.Output);
-                var wrongPassword = await Client("encrypt", "SMB3_11", "SMB3_11", "ls", password + "wrong");
-                Assert.NotEqual(0, wrongPassword.Code);
+                await test(Client);
             }
             catch (Exception ex)
             {
@@ -305,7 +312,7 @@ public sealed class LinuxFuseMountTests
                 if (!daemon.HasExited)
                 {
                     daemon.StandardInput.Close();
-                    await daemon.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(48));
+                    await daemon.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(readOnly ? 48 : 183));
                 }
                 throw new InvalidOperationException(ex.Message + "\n" + await daemonOutput + await daemonErrors, ex);
             }
@@ -317,7 +324,7 @@ public sealed class LinuxFuseMountTests
                     // stdin is already at EOF, so give the child its own pipe and
                     // close it only once all client requests have completed.
                     daemon.StandardInput.Close();
-                    await daemon.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(48));
+                    await daemon.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(readOnly ? 48 : 183));
                 }
                 // Samba may create root-owned state. Never traverse the FUSE
                 // share while cleaning up its sibling state directories.
@@ -328,7 +335,7 @@ public sealed class LinuxFuseMountTests
             }
 
             Task<(int Code, string Output)> Client(string protection, string min, string max,
-                string command, string credential)
+                string command, bool wrongPassword)
             {
                 string[] protectionOptions = protection == "no-encryption"
                     ? ["--option=client signing=required", "--option=client smb encrypt=off",
@@ -336,13 +343,14 @@ public sealed class LinuxFuseMountTests
                     : [$"--client-protection={protection}"];
                 return RunSambaCommandAsync("smbclient", [$"//127.0.0.1/{share}", "-p", $"{port}",
                     "-U", user, "--use-kerberos=off", .. protectionOptions,
+                    .. (readOnly ? Array.Empty<string>() : new[] { "-t", "90" }),
                     $"--option=client min protocol={min}", $"--option=client max protocol={max}",
-                    "-c", command], password: credential);
+                    "-c", command], password: wrongPassword ? password + "wrong" : password, commandTimeoutSeconds: readOnly ? 12 : 105);
             }
-        }, sambaFixture: true);
+    }
 
     private static async Task<(int Code, string Output)> RunSambaCommandAsync(string name, string[] args,
-        string? stdin = null, string? password = null)
+        string? stdin = null, string? password = null, int commandTimeoutSeconds = 12)
     {
         var start = new ProcessStartInfo(name)
         {
@@ -361,7 +369,7 @@ public sealed class LinuxFuseMountTests
             await command.StandardInput.WriteAsync(stdin);
             command.StandardInput.Close();
         }
-        try { await command.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(12)); }
+        try { await command.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(commandTimeoutSeconds)); }
         catch (TimeoutException)
         {
             if (!command.HasExited) command.Kill(entireProcessTree: true);
@@ -411,7 +419,7 @@ public sealed class LinuxFuseMountTests
         }
     }
 
-    private static async Task<int> RunCommandAsync(string name, params string[] args)
+    internal static async Task<int> RunCommandAsync(string name, params string[] args)
     {
         var start = new ProcessStartInfo(name) { UseShellExecute = false };
         foreach (string arg in args) start.ArgumentList.Add(arg);

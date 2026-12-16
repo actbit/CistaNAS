@@ -106,6 +106,35 @@ public sealed class TransactionalFuseWriteTests
         });
     }
 
+    [Fact]
+    public async Task PendingCreateAttributesAreVisibleOnlyThroughItsHandle()
+    {
+        if (!OperatingSystem.IsLinux()) return;
+        byte[] master = RandomNumberGenerator.GetBytes(32);
+        byte[] salt = E2eeCrypto.GenerateFileSalt();
+        byte[] key = E2eeCrypto.DeriveFileKey(master, salt);
+        using var server = new FakeExistingE2eeFileServer(master, [1, 2, 3, 4], key, salt);
+        using var http = new HttpClient(server) { BaseAddress = new Uri("http://127.0.0.1/") };
+        await using var fs = new E2eeFileSystem(new CistaNasApiClient(http), Volume, ChunkSize, new E2eeKeyRing(master));
+        await using var adapter = new E2eeFuseAdapter(fs, new()
+        {
+            MountPoint = Path.GetTempPath(), CommitOnRelease = false,
+        });
+        const string pending = "new.txt";
+        ulong handle = await adapter.OpenAsync(pending, write: true, create: true, truncate: false);
+        try
+        {
+            Assert.Equal(0, adapter.GetOpenFileAttr(handle).Length);
+            await adapter.WriteAsync(handle, new byte[] { 4, 5, 6 }, 0);
+            Assert.Equal(3, adapter.GetOpenFileAttr(handle).Length);
+            await Assert.ThrowsAsync<FileNotFoundException>(() => adapter.GetAttrAsync(pending));
+            Assert.DoesNotContain(await adapter.ReadDirAsync(""), entry => entry.Name == pending);
+        }
+        finally { await adapter.ReleaseAsync(handle); }
+        Assert.Equal(0, server.FinalizeCount);
+        await Assert.ThrowsAsync<FileNotFoundException>(() => adapter.GetAttrAsync(pending));
+    }
+
     [Theory]
     [InlineData(false, false, 0)]
     [InlineData(true, false, 1)]

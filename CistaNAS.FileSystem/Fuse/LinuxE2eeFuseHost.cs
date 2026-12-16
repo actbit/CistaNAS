@@ -13,13 +13,29 @@ namespace CistaNAS.FileSystem.Fuse;
 /// The callbacks deliberately contain no cryptographic or catalog logic; all
 /// filesystem state is owned by <see cref="E2eeFuseAdapter"/>.
 /// </summary>
-internal sealed class LinuxE2eeFuseOperations : IFuseOperations, IFuseRenameWithFlags, IFuseInitWithConfig
+internal sealed class LinuxE2eeFuseOperations : IFuseOperations, IFuseRenameWithFlags, IFuseInitWithConfig, IFuseTruncateWithFileInfo
 {
     private readonly E2eeFuseAdapter _adapter;
     private readonly bool _directIo;
 
-    public LinuxE2eeFuseOperations(E2eeFuseAdapter adapter, bool directIo = false)
-        => (_adapter, _directIo) = (adapter, directIo);
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<(int Pid, string Path), ulong>? _fixtureCreateStats;
+
+    public LinuxE2eeFuseOperations(E2eeFuseAdapter adapter, bool directIo = false, bool fixtureSambaCreateStat = false)
+    {
+        (_adapter, _directIo) = (adapter, directIo);
+        if (fixtureSambaCreateStat) _fixtureCreateStats = new();
+    }
+
+    [System.Runtime.InteropServices.DllImport("libfuse3.so.3", EntryPoint = "fuse_get_context")]
+    private static extern IntPtr GetFuseContext();
+
+    // fuse_context starts with a pointer, uid_t, gid_t, then pid_t on Linux.
+    private static int GetFuseCallerPid()
+    {
+        var context = GetFuseContext();
+        return context == IntPtr.Zero ? 0
+            : System.Runtime.InteropServices.Marshal.ReadInt32(context, IntPtr.Size + sizeof(uint) * 2);
+    }
 
     public PosixResult OpenDir(ReadOnlyNativeMemory<byte> path, ref FuseFileInfo info)
         => Run(() =>
@@ -34,13 +50,27 @@ internal sealed class LinuxE2eeFuseOperations : IFuseOperations, IFuseRenameWith
         FuseFileStat value = default;
         // libfuse passes a null file-info pointer for path-based stat.
         ulong handle = 0;
-        bool useOpenSnapshot = _adapter.Options.ReadOnly && !Unsafe.IsNullRef(ref info)
+        bool useOpenSnapshot = (_adapter.Options.ReadOnly || !_adapter.Options.CommitOnRelease) && !Unsafe.IsNullRef(ref info)
             && TryGetHandle(info, out handle);
         PosixResult result = Run(() =>
         {
-            value = ToFuseStat(useOpenSnapshot
-                ? _adapter.GetOpenFileAttr(handle)
-                : Wait(_adapter.GetAttrAsync(PathOf(path))));
+            if (useOpenSnapshot)
+                value = ToFuseStat(_adapter.GetOpenFileAttr(handle));
+            else
+            {
+                string name = PathOf(path);
+                try { value = ToFuseStat(Wait(_adapter.GetAttrAsync(name))); }
+                catch (FileNotFoundException) when (_fixtureCreateStats is not null)
+                {
+                    // Samba performs a second stat after kernel CREATE without a
+                    // FUSE handle. Permit only its creator's initial metadata query;
+                    // this is not a catalog/list/open and exposes no staged bytes.
+                    int callerPid = GetFuseCallerPid();
+                    if (callerPid <= 0 || !_fixtureCreateStats.TryRemove((callerPid, name), out var created))
+                        throw;
+                    value = ToFuseStat(_adapter.GetOpenFileAttr(created));
+                }
+            }
             return PosixResult.Success;
         });
         stat = value;
@@ -183,7 +213,12 @@ internal sealed class LinuxE2eeFuseOperations : IFuseOperations, IFuseRenameWith
         PosixResult result = Run(() =>
         {
             if (TryGetHandle(currentInfo, out ulong handle))
+            {
+                if (_fixtureCreateStats is not null)
+                    foreach (var item in _fixtureCreateStats)
+                        if (item.Value == handle) _fixtureCreateStats.TryRemove(item);
                 Wait(_adapter.ReleaseAsync(handle));
+            }
             currentInfo.Context = null;
             return PosixResult.Success;
         });
@@ -278,6 +313,22 @@ internal sealed class LinuxE2eeFuseOperations : IFuseOperations, IFuseRenameWith
             return PosixResult.Success;
         });
 
+    public PosixResult Truncate(ReadOnlyNativeMemory<byte> path, long length, ref FuseFileInfo info)
+    {
+        if (Unsafe.IsNullRef(ref info))
+            return Truncate(path, length);
+        if (!TryGetHandle(info, out ulong handle))
+            return PosixResult.EBADF;
+        return Run(() =>
+        {
+            if (length < 0) return PosixResult.EINVAL;
+            // The open file already owns its write lease. Leave publication to
+            // the same handle's flush; do not acquire a separate lease or commit here.
+            Wait(_adapter.TruncateAsync(handle, length));
+            return PosixResult.Success;
+        });
+    }
+
     public PosixResult Truncate(ReadOnlyNativeMemory<byte> path, long length)
         => Run(() =>
         {
@@ -312,7 +363,10 @@ internal sealed class LinuxE2eeFuseOperations : IFuseOperations, IFuseRenameWith
         {
             PosixOpenFlags flags = currentInfo.flags;
             bool truncate = flags.HasFlag(PosixOpenFlags.Truncate);
-            ulong handle = Wait(_adapter.OpenAsync(PathOf(path), write: true, create: true, truncate));
+            string name = PathOf(path);
+            ulong handle = Wait(_adapter.OpenAsync(name, write: true, create: true, truncate));
+            if (_fixtureCreateStats is not null && GetFuseCallerPid() is int caller && caller > 0)
+                _fixtureCreateStats[(caller, name)] = handle;
             currentInfo.Context = handle;
             return PosixResult.Success;
         });
@@ -443,6 +497,27 @@ public sealed class LinuxE2eeFuseMountHost : IE2eeFuseMountHost, IDisposable
     /// </summary>
     public static void RunReadOnlySmbBridgeForeground(E2eeFuseAdapter adapter)
         => RunReadOnlyForegroundCore(adapter, directIo: true, allowRoot: true);
+
+    internal static void RunWritableSmbFixtureForeground(E2eeFuseAdapter adapter, bool withSamba)
+    {
+        ArgumentNullException.ThrowIfNull(adapter);
+        if (!OperatingSystem.IsLinux())
+            throw new PlatformNotSupportedException("Linux FUSE3 requires Linux.");
+        var options = adapter.Options;
+        if (options.Platform != E2eeFusePlatform.LinuxFuse3 || options.ReadOnly || options.AllowOther
+            || options.CommitOnRelease)
+            throw new ArgumentException("The private write fixture requires explicit commits.", nameof(adapter));
+
+        using var operations = new LinuxE2eeFuseOperations(adapter, directIo: true, fixtureSambaCreateStat: withSamba);
+        operations.Mount(["cistanas-e2ee-test", "-f", "-o",
+            FormattableString.Invariant($"rw,nodev,nosuid,noexec,attr_timeout=0,allow_root,uid={GetEffectiveUserId()},gid={GetEffectiveGroupId()}"), options.MountPoint]);
+    }
+
+    [System.Runtime.InteropServices.DllImport("libc", EntryPoint = "geteuid")]
+    private static extern uint GetEffectiveUserId();
+
+    [System.Runtime.InteropServices.DllImport("libc", EntryPoint = "getegid")]
+    private static extern uint GetEffectiveGroupId();
 
     private static void RunReadOnlyForegroundCore(E2eeFuseAdapter adapter, bool directIo, bool allowRoot)
     {
