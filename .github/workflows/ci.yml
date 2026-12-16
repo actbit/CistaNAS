@@ -158,6 +158,22 @@ jobs:
         env:
           CISTANAS_TEST_KERNEL_FUSE: "1"
         run: dotnet test CistaNAS.Fuse.Tests/CistaNAS.Fuse.Tests.csproj
+      - name: Test isolated SMB3 over the private FUSE mount
+        run: |
+          apt_options=(-o Dir::Etc::sourcelist=/etc/apt/sources.list.d/ubuntu.sources
+                       -o Dir::Etc::sourceparts=- -o Acquire::Retries=3)
+          # Do not start the host services when their packages are installed.
+          sudo systemctl mask --runtime smbd.service nmbd.service samba-ad-dc.service
+          sudo apt-get "${apt_options[@]}" install -y --no-install-recommends samba smbclient
+          sudo unshare --net -- bash -c '
+            set -euo pipefail
+            ip link set lo up
+            test "$(ip -o link show | cut -d: -f2 | tr -d " ")" = lo
+            test "$(stat -f -c %T /dev/shm)" = tmpfs
+            exec sudo -u "$1" env PATH="$2" DOTNET_ROOT="${3}" TMPDIR=/dev/shm \
+              CISTANAS_TEST_ISOLATED_SAMBA=1 dotnet test CistaNAS.Fuse.Tests/CistaNAS.Fuse.Tests.csproj \
+              --no-build --no-restore --filter Category=RequiresIsolatedSamba --logger "console;verbosity=normal"
+          ' isolated-smb3 "$(id -un)" "$PATH" "${DOTNET_ROOT:-}"
       - name: Package the standalone command
         run: |
           dotnet publish CistaNAS.Fuse/CistaNAS.Fuse.csproj -c Release -r linux-x64 \

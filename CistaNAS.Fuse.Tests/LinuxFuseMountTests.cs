@@ -6,6 +6,7 @@ using System.Security.Cryptography;
 using CistaNAS.Client.Api;
 using CistaNAS.FileSystem;
 using CistaNAS.FileSystem.Fuse;
+using CistaNAS.FileSystem.Smb;
 using CistaNAS.Shared.Crypto;
 
 namespace CistaNAS.Fuse.Tests;
@@ -217,13 +218,123 @@ public sealed class LinuxFuseMountTests
 
         });
 
+    [KernelSmb3Fact]
+    [Trait("Category", "RequiresIsolatedSamba")]
+    public Task NativeSmb3ReadsThePrivateFuseShareAndRejectsWeakerClients()
+        => RunMountedAsync(async (fixture, mountPoint) =>
+        {
+            // The workflow enters a private network namespace with only lo.
+            // Use a disposable synthetic SMB password, not the app or E2EE password.
+            string state = mountPoint.Parent!.FullName;
+            Assert.StartsWith("/dev/shm/", state, StringComparison.Ordinal);
+            const int port = 1445;
+            string user = Environment.UserName;
+            foreach (string directory in new[] { "private", "state", "cache", "lock", "run" })
+                Directory.CreateDirectory(Path.Combine(state, directory));
+            string config = Path.Combine(state, "smb.conf");
+            string body = Smb3SambaProfile.Render(state, user, port, readOnly: true);
+            await File.WriteAllTextAsync(config, body);
+            string password = Convert.ToHexString(RandomNumberGenerator.GetBytes(24));
+            var check = await RunSambaCommandAsync("testparm", ["-s", config]);
+            Assert.True(check.Code == 0, check.Output);
+            var account = await RunSambaCommandAsync("sudo", ["-n", "smbpasswd", "-c", config, "-s", "-a", user],
+                stdin: password + "\n" + password + "\n");
+            Assert.True(account.Code == 0, account.Output);
+
+            var start = new ProcessStartInfo("sudo") { UseShellExecute = false };
+            foreach (var arg in new[] { "-n", "timeout", "--kill-after=3s", "45s", "smbd",
+                         "--foreground", "--no-process-group", "--configfile", config })
+                start.ArgumentList.Add(arg);
+            using var daemon = Process.Start(start) ?? throw new InvalidOperationException("Could not start Samba.");
+            try
+            {
+                using var ready = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+                while (true)
+                {
+                    Assert.False(daemon.HasExited, "Samba exited before the private listener became ready.");
+                    using var socket = new System.Net.Sockets.TcpClient();
+                    try
+                    {
+                        await socket.ConnectAsync(IPAddress.Loopback, port, ready.Token);
+                        break;
+                    }
+                    catch (System.Net.Sockets.SocketException) { await Task.Delay(50, ready.Token); }
+                }
+                fixture.ReleaseChunk.TrySetResult();
+                var protectedRead = await Client("encrypt", "SMB3_11", "SMB3_11",
+                    $"get \"{Fixture.Name}\" {state}/download", password);
+                Assert.True(protectedRead.Code == 0, protectedRead.Output);
+                Assert.Equal(SHA256.HashData(Fixture.Payload),
+                    SHA256.HashData(await File.ReadAllBytesAsync(Path.Combine(state, "download"))));
+                Assert.True(fixture.FirstChunkRequested.Task.IsCompletedSuccessfully);
+
+                var smb2 = await Client("sign", "SMB2_10", "SMB2_10", "ls", password);
+                Assert.NotEqual(0, smb2.Code);
+                Assert.Contains("protocol negotiation failed", smb2.Output, StringComparison.OrdinalIgnoreCase);
+                var clear = await Client("off", "SMB3_11", "SMB3_11", "ls", password);
+                Assert.NotEqual(0, clear.Code);
+                var wrongPassword = await Client("encrypt", "SMB3_11", "SMB3_11", "ls", password + "wrong");
+                Assert.NotEqual(0, wrongPassword.Code);
+            }
+            finally
+            {
+                if (!daemon.HasExited)
+                {
+                    await RunSambaCommandAsync("sudo", ["-n", "smbcontrol", "-s", config, "smbd", "shutdown"]);
+                    await daemon.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(48));
+                }
+                // Samba may create root-owned state. Never traverse the FUSE
+                // share while cleaning up its sibling state directories.
+                string[] stateDirectories = ["private", "state", "cache", "lock", "run"];
+                var cleanup = await RunSambaCommandAsync("sudo", ["-n", "chown", "-hRP", "--", user,
+                    .. stateDirectories.Select(directory => Path.Combine(state, directory))]);
+                Assert.True(cleanup.Code == 0, cleanup.Output);
+            }
+
+            Task<(int Code, string Output)> Client(string protection, string min, string max,
+                string command, string credential)
+                => RunSambaCommandAsync("smbclient", ["//127.0.0.1/cistanas", "-p", $"{port}",
+                    "-U", user, "--use-kerberos=off", $"--client-protection={protection}",
+                    $"--option=client min protocol={min}", $"--option=client max protocol={max}",
+                    "-c", command], password: credential);
+        });
+
+    private static async Task<(int Code, string Output)> RunSambaCommandAsync(string name, string[] args,
+        string? stdin = null, string? password = null)
+    {
+        var start = new ProcessStartInfo(name)
+        {
+            UseShellExecute = false,
+            RedirectStandardInput = stdin is not null,
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+        };
+        foreach (var arg in args) start.ArgumentList.Add(arg);
+        if (password is not null) start.Environment["PASSWD"] = password;
+        using var command = Process.Start(start) ?? throw new InvalidOperationException($"Could not start {name}.");
+        var output = command.StandardOutput.ReadToEndAsync();
+        var errors = command.StandardError.ReadToEndAsync();
+        if (stdin is not null)
+        {
+            await command.StandardInput.WriteAsync(stdin);
+            command.StandardInput.Close();
+        }
+        try { await command.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(12)); }
+        catch (TimeoutException)
+        {
+            if (!command.HasExited) command.Kill(entireProcessTree: true);
+            throw;
+        }
+        return (command.ExitCode, (await output) + (await errors));
+    }
+
     private static async Task RunMountedAsync(Func<Fixture, DirectoryInfo, Task> test)
     {
         Assert.True(OperatingSystem.IsLinux() && File.Exists("/dev/fuse"),
             "This native test requires a Linux runner with /dev/fuse.");
         using var fixture = new Fixture();
         var temp = Directory.CreateTempSubdirectory("cistanas-fuse-");
-        var mountPoint = temp.CreateSubdirectory("mnt");
+        var mountPoint = temp.CreateSubdirectory(Smb3SambaProfile.MountDirectory);
         await using var adapter = fixture.CreateAdapter(mountPoint.FullName);
         Task mountLoop = Task.Factory.StartNew(() => LinuxE2eeFuseMountHost.RunReadOnlyForeground(adapter),
             CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default);
@@ -411,6 +522,15 @@ public sealed class LinuxFuseMountTests
             };
             return new HttpResponseMessage(HttpStatusCode.OK) { Content = content };
         }
+    }
+}
+
+internal sealed class KernelSmb3FactAttribute : FactAttribute
+{
+    public KernelSmb3FactAttribute()
+    {
+        if (Environment.GetEnvironmentVariable("CISTANAS_TEST_ISOLATED_SAMBA") != "1")
+            Skip = "Requires the isolated Samba wire-test runner with /dev/fuse.";
     }
 }
 
