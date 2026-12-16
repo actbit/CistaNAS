@@ -113,8 +113,8 @@ public class PathSanitizerTests
     public void RouteFileName_UsesRawCatchAllExactlyOnce(string rawTarget, string pathBase, string routedPath, string expected)
     {
         var http = new DefaultHttpContext();
-        http.Request.PathBase = pathBase;
-        http.Request.Path = routedPath;
+        http.Request.PathBase = new PathString(pathBase);
+        http.Request.Path = new PathString(routedPath);
         http.Features.Get<IHttpRequestFeature>()!.RawTarget = rawTarget;
         http.SetEndpoint(new RouteEndpoint(_ => Task.CompletedTask,
             RoutePatternFactory.Parse("/api/v1/files/{volumeName}/{*filePath}"), 0, EndpointMetadataCollection.Empty, null));
