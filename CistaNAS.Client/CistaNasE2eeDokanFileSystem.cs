@@ -79,7 +79,9 @@ public sealed class CistaNasE2eeDokanFileSystem : IDokanOperations, IDisposable
 
             bool wantsWrite = IsWriteAccess(access) || mode is FileMode.Create or FileMode.CreateNew or FileMode.Truncate;
             var existing = _core.GetEntryAsync(path).GetAwaiter().GetResult();
-            bool requestsDirectory = (attributes & FileAttributes.Directory) != 0;
+            // Dokan sets IsDirectory from the directory-only create request;
+            // Windows need not set the Directory file attribute as well.
+            bool requestsDirectory = info.IsDirectory || (attributes & FileAttributes.Directory) != 0;
 
             if (existing?.IsDirectory == true || requestsDirectory)
             {
@@ -102,7 +104,9 @@ public sealed class CistaNasE2eeDokanFileSystem : IDokanOperations, IDisposable
                     {
                         _core.CreateDirectoryAsync(path).GetAwaiter().GetResult();
                         existing = _core.GetEntryAsync(path).GetAwaiter().GetResult();
-                        directoryContext.DirectoryId = existing?.Id;
+                        if (existing?.IsDirectory != true)
+                            throw new IOException("The new directory could not be confirmed.");
+                        directoryContext.DirectoryId = existing.Id;
                     }
                     info.IsDirectory = true;
                     directoryContext.CurrentPath = path;
