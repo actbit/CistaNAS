@@ -19,3 +19,26 @@ CistaNAS サーバーと Windows クライアントの組み合わせが必要�
   分割書き込みは、一操作にまとめられません。
 - フォルダ、別ボリューム、E2EE マウントへの変更ではありません。
 - 操作成功後も旧版を取り出せる履歴・バックアップ機能ではありません。
+
+## 末尾がピリオドまたは空白の名前
+
+Windows の通常のパス処理では、ファイル名末尾のピリオドや空白が Dokan に届く前に
+取り除かれることがあります。通常ボリュームで `report.txt`、`report.txt.`、
+`report.txt ` が別々に存在する場合、エクスプローラーなどでは後の2つを指定しても
+`report.txt` が開く可能性があります。一覧に3つ表示されることは、安全に操作できる
+という意味ではありません。
+
+このような名前は **マウント経由で編集・改名・削除しないでください**。名前をそのまま
+扱えるマウント外のクライアントまたは API で対象を確認し、末尾のピリオド・空白がなく、
+同じフォルダーで重複しない名前に変更してからマウントで使ってください。
+CistaNAS は既存ファイルを自動で改名しません。
+
+### Trailing periods or spaces
+
+Ordinary Windows paths can remove trailing periods and spaces before Dokan
+receives the path. If `report.txt`, `report.txt.`, and `report.txt ` coexist,
+Explorer may show all three but open `report.txt` for any of them. Do not
+edit, rename, or delete such entries through the mount. Use a mount-free
+client or API that preserves the exact name, verify the target there, and
+rename it to a distinct name without a trailing period or space before
+using the mount. CistaNAS does not rename existing entries automatically.
