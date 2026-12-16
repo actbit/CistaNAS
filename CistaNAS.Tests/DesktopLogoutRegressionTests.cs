@@ -11,18 +11,21 @@ public sealed class DesktopLogoutRegressionTests
     {
         var backend = new DesktopBackend("first-token");
         HttpClient? transport = null;
+        var writeBackend = new DesktopBackend("write-transport-unused-login");
+        HttpClient? writeTransport = null;
         var unmountStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var finishUnmount = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var vm = new MainViewModel(uri => transport = new HttpClient(backend) { BaseAddress = uri }, async () =>
         {
             unmountStarted.TrySetResult();
             await finishUnmount.Task;
-        }) { Username = "first", Password = "test password", E2eePassword = "unlock" };
+        }, uri => writeTransport = new HttpClient(writeBackend) { BaseAddress = uri }) { Username = "first", Password = "test password", E2eePassword = "unlock" };
         int viewerCloses = 0;
         vm.ViewerClosing += volume => { Assert.Null(volume); viewerCloses++; };
         await vm.LoginCommand.ExecuteAsync(null);
         Assert.True(vm.IsLoggedIn);
         Assert.Equal("first-token", transport!.DefaultRequestHeaders.Authorization?.Parameter);
+        Assert.Equal("first-token", writeTransport!.DefaultRequestHeaders.Authorization?.Parameter);
 
         Task logout = vm.LogoutCommand.ExecuteAsync(null);
         try
@@ -30,6 +33,8 @@ public sealed class DesktopLogoutRegressionTests
             await unmountStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
             Assert.False(logout.IsCompleted);
             Assert.True(backend.Disposed);
+            Assert.True(writeBackend.Disposed);
+            Assert.Null(writeTransport!.DefaultRequestHeaders.Authorization);
             Assert.Null(transport.DefaultRequestHeaders.Authorization);
             Assert.False(vm.IsLoggedIn);
             Assert.Empty(vm.Password);
