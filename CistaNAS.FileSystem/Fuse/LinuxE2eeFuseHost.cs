@@ -433,8 +433,12 @@ public sealed class LinuxE2eeFuseMountHost : IE2eeFuseMountHost, IDisposable
     public static void RunReadOnlyForeground(E2eeFuseAdapter adapter, bool directIo = false)
         => RunReadOnlyForegroundCore(adapter, directIo, allowRoot: false);
 
-    internal static void RunSambaFixtureReadOnlyForeground(E2eeFuseAdapter adapter)
-        => RunReadOnlyForegroundCore(adapter, directIo: false, allowRoot: true);
+    /// <summary>
+    /// Run an opt-in mount for a separately provisioned local Samba service.
+    /// The mount is read-only and visible only to its owner and local root.
+    /// </summary>
+    public static void RunReadOnlySmbBridgeForeground(E2eeFuseAdapter adapter)
+        => RunReadOnlyForegroundCore(adapter, directIo: true, allowRoot: true);
 
     private static void RunReadOnlyForegroundCore(E2eeFuseAdapter adapter, bool directIo, bool allowRoot)
     {

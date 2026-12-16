@@ -234,6 +234,10 @@ public sealed class LinuxFuseMountTests
             string config = Path.Combine(state, "smb.conf");
             string body = Smb3SambaProfile.Render(state, user, port, readOnly: true);
             await File.WriteAllTextAsync(config, body);
+            var encryption = await RunSambaCommandAsync("testparm",
+                ["-s", "--section-name=cistanas", "--parameter-name=server smb encrypt", config]);
+            Assert.Equal(0, encryption.Code);
+            Assert.Contains("required", encryption.Output, StringComparison.OrdinalIgnoreCase);
             var canTraverse = await RunSambaCommandAsync("sudo", ["-n", "stat", "--", mountPoint.FullName]);
             Assert.True(canTraverse.Code == 0, canTraverse.Output);
             string password = Convert.ToHexString(RandomNumberGenerator.GetBytes(24));
@@ -321,7 +325,8 @@ public sealed class LinuxFuseMountTests
                 string command, string credential)
             {
                 string[] protectionOptions = protection == "no-encryption"
-                    ? ["--option=client signing=mandatory", "--option=client smb encrypt=off"]
+                    ? ["--option=client signing=required", "--option=client smb encrypt=off",
+                        "--option=client smb3 encryption algorithms=-AES-128-GCM -AES-128-CCM -AES-256-GCM -AES-256-CCM"]
                     : [$"--client-protection={protection}"];
                 return RunSambaCommandAsync("smbclient", ["//127.0.0.1/cistanas", "-p", $"{port}",
                     "-U", user, "--use-kerberos=off", .. protectionOptions,
@@ -369,7 +374,7 @@ public sealed class LinuxFuseMountTests
         await using var adapter = fixture.CreateAdapter(mountPoint.FullName);
         Task mountLoop = Task.Factory.StartNew(() =>
         {
-            if (sambaFixture) LinuxE2eeFuseMountHost.RunSambaFixtureReadOnlyForeground(adapter);
+            if (sambaFixture) LinuxE2eeFuseMountHost.RunReadOnlySmbBridgeForeground(adapter);
             else LinuxE2eeFuseMountHost.RunReadOnlyForeground(adapter);
         }, CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default);
         try

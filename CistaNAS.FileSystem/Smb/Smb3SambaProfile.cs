@@ -59,6 +59,7 @@ internal static class Smb3SambaProfile
             path = {state}/{MountDirectory}
             valid users = {unixUser}
             guest ok = no
+            server smb encrypt = required
             browseable = yes
             read only = {(readOnly ? "yes" : "no")}
             follow symlinks = no
