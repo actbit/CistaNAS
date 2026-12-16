@@ -36,20 +36,24 @@ public sealed class StorageReadFailureRegressionTests
         await Assert.ThrowsAsync<InvalidDataException>(() => stream.ReadAsync(new byte[8]).AsTask());
     }
 
-    [Fact]
-    public async Task DisposingGate_CancelsQueuedReaders_AndAllowsHeldWriterToExit()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task DisposingGate_CancelsQueuedAccess_AndAllowsHeldWriterToExit(bool queueWriter)
     {
         var gate = new AsyncFileGate();
-        var writer = await gate.EnterWriteAsync(default);
-        using var stop = new CancellationTokenSource(TimeSpan.FromSeconds(2));
-        Task<IDisposable> queued = gate.EnterReadAsync(stop.Token);
+        using var writer = await gate.EnterWriteAsync(CancellationToken.None);
+        Task<IDisposable> queued = queueWriter
+            ? gate.EnterWriteAsync(CancellationToken.None)
+            : gate.EnterReadAsync(CancellationToken.None);
+        Assert.False(queued.IsCompleted);
         gate.Dispose();
-        try
-        {
-            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => queued.WaitAsync(TimeSpan.FromSeconds(1)));
-            writer.Dispose();
-        }
-        finally { stop.Cancel(); }
+
+        // No caller cancellation can make this assertion pass. Keep the writer
+        // held until cancellation arrives; the timeout only detects a hang.
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+            queued.WaitAsync(TimeSpan.FromSeconds(15)));
+        Assert.True(queued.IsCanceled);
     }
 
     [Fact]
