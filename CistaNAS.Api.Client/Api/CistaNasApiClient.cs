@@ -14,6 +14,7 @@ public sealed class CistaNasApiClient
 {
     public static bool IsGroupVolume(string volumeName) => CistaNasApiClientGroupRoutes.IsGroupVolume(volumeName);
     internal readonly HttpClient _http;
+    internal HttpClient E2eeWriteTransport { get; }
     private readonly ConcurrentDictionary<string, bool> _groupTransportVersions = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<string, Guid> _saveReceiptVolumes = new(StringComparer.Ordinal);
 
@@ -37,9 +38,18 @@ public sealed class CistaNasApiClient
 
     private static readonly JsonSerializerOptions JsonOpts = new() { PropertyNamingPolicy = JsonNamingPolicy.CamelCase };
 
-    public CistaNasApiClient(HttpClient http)
+    public CistaNasApiClient(HttpClient http) : this(http, null) { }
+
+    public CistaNasApiClient(HttpClient http, HttpClient? e2eeWriteTransport)
     {
+        if (e2eeWriteTransport is not null
+            && (http.BaseAddress is null || !Equals(http.BaseAddress, e2eeWriteTransport.BaseAddress)))
+            throw new ArgumentException("The E2EE write transport must have the same base address.", nameof(e2eeWriteTransport));
+
         _http = http;
+        E2eeWriteTransport = e2eeWriteTransport ?? http;
+        if (!ReferenceEquals(_http, E2eeWriteTransport))
+            E2eeWriteTransport.DefaultRequestHeaders.Authorization = _http.DefaultRequestHeaders.Authorization;
     }
 
     /// <summary>一覧・作成・マウント応答からグループ通信方式を記憶する。</summary>
@@ -66,13 +76,18 @@ public sealed class CistaNasApiClient
 
     public void SetToken(string token)
     {
-        _http.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", token);
+        var authorization = new AuthenticationHeaderValue("Bearer", token);
+        _http.DefaultRequestHeaders.Authorization = authorization;
+        if (!ReferenceEquals(_http, E2eeWriteTransport))
+            E2eeWriteTransport.DefaultRequestHeaders.Authorization = authorization;
     }
 
     /// <summary>Authorization ヘッダーを除去する。</summary>
     public void ClearToken()
     {
         _http.DefaultRequestHeaders.Authorization = null;
+        if (!ReferenceEquals(_http, E2eeWriteTransport))
+            E2eeWriteTransport.DefaultRequestHeaders.Authorization = null;
     }
 
     // ---- 認証 ----
@@ -284,7 +299,7 @@ public sealed class CistaNasApiClient
             $"/api/v1/e2ee/{volumeName}/upload-chunk/{fileId}/{chunkIndex}{query}") { Content = content };
         request.Headers.Add("X-CistaNAS-Write-Lease", writeLeaseToken);
         request.Headers.Add("X-Chunk-KeyEpoch", keyEpoch.ToString(System.Globalization.CultureInfo.InvariantCulture));
-        var res = await _http.SendAsync(request);
+        var res = await E2eeWriteTransport.SendAsync(request);
         res.EnsureSuccessStatusCode();
     }
 
@@ -399,7 +414,7 @@ public sealed class CistaNasApiClient
         using var request = new HttpRequestMessage(HttpMethod.Patch,
             path) { Content = JsonContent.Create(req, options: JsonOpts) };
         request.Headers.Add("X-CistaNAS-Write-Lease", writeLeaseToken);
-        using var res = await _http.SendAsync(request);
+        using var res = await E2eeWriteTransport.SendAsync(request);
         await E2eeTransferProtocol.CheckResponseAsync(res, CancellationToken.None);
         if (operationId is Guid sent &&
             (!res.Headers.TryGetValues(E2eeTransferProtocol.CommittedSaveIdHeader, out var receipt)

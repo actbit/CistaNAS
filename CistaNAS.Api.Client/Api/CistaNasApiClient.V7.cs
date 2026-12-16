@@ -195,7 +195,7 @@ public static class CistaNasApiClientV7
                 request.Content.Headers.ContentType = new MediaTypeHeaderValue("application/octet-stream");
                 request.Headers.Add("X-CistaNAS-Write-Lease", writeLeaseToken);
                 V7TransferProtocol.SetEpoch(request, groupKey.KeyEpoch);
-                using var response = await client._http.SendAsync(request, ct);
+                using var response = await client.E2eeWriteTransport.SendAsync(request, ct);
                 await V7TransferProtocol.CheckResponseAsync(response, ct);
                 return true;
             }
