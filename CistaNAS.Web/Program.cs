@@ -479,6 +479,14 @@ using (var initScope = app.Services.CreateAsyncScope())
             }
         }
     }
+    catch (Amazon.S3.Model.NoSuchBucketException ex)
+    {
+        // Startup already lists the configured bucket above. A missing bucket
+        // is a configuration failure, not a recoverable journal error.
+        throw new InvalidOperationException(
+            "The configured S3 bucket does not exist. Create it or correct CistaNas:Storage:BucketOrContainer before starting CistaNAS.",
+            ex);
+    }
     catch (Exception ex)
     {
         journalLogger.LogError(ex, "ジャーナル復旧に失敗しました。");
