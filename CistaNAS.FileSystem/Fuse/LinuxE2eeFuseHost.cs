@@ -13,7 +13,7 @@ namespace CistaNAS.FileSystem.Fuse;
 /// The callbacks deliberately contain no cryptographic or catalog logic; all
 /// filesystem state is owned by <see cref="E2eeFuseAdapter"/>.
 /// </summary>
-internal sealed class LinuxE2eeFuseOperations : IFuseOperations, IFuseRenameWithFlags, IFuseInitWithConfig
+internal sealed class LinuxE2eeFuseOperations : IFuseOperations, IFuseRenameWithFlags, IFuseInitWithConfig, IFuseTruncateWithFileInfo
 {
     private readonly E2eeFuseAdapter _adapter;
     private readonly bool _directIo;
@@ -34,7 +34,7 @@ internal sealed class LinuxE2eeFuseOperations : IFuseOperations, IFuseRenameWith
         FuseFileStat value = default;
         // libfuse passes a null file-info pointer for path-based stat.
         ulong handle = 0;
-        bool useOpenSnapshot = _adapter.Options.ReadOnly && !Unsafe.IsNullRef(ref info)
+        bool useOpenSnapshot = (_adapter.Options.ReadOnly || !_adapter.Options.CommitOnRelease) && !Unsafe.IsNullRef(ref info)
             && TryGetHandle(info, out handle);
         PosixResult result = Run(() =>
         {
@@ -278,6 +278,13 @@ internal sealed class LinuxE2eeFuseOperations : IFuseOperations, IFuseRenameWith
             return PosixResult.Success;
         });
 
+    public PosixResult Truncate(ReadOnlyNativeMemory<byte> path, long length, ref FuseFileInfo info)
+    {
+        if (Unsafe.IsNullRef(ref info)) return Truncate(path, length);
+        if (!TryGetHandle(info, out ulong handle)) return PosixResult.EBADF;
+        return Run(() => { Wait(_adapter.TruncateAsync(handle, length)); return PosixResult.Success; });
+    }
+
     public PosixResult Truncate(ReadOnlyNativeMemory<byte> path, long length)
         => Run(() =>
         {
@@ -287,6 +294,9 @@ internal sealed class LinuxE2eeFuseOperations : IFuseOperations, IFuseRenameWith
             try
             {
                 Wait(_adapter.TruncateAsync(handle, length));
+                // truncate(path) has no open descriptor to receive a later
+                // FUSE FLUSH, so this syscall is its persistence boundary.
+                Wait(_adapter.FlushAsync(handle));
                 return PosixResult.Success;
             }
             finally
@@ -308,7 +318,8 @@ internal sealed class LinuxE2eeFuseOperations : IFuseOperations, IFuseRenameWith
         {
             PosixOpenFlags flags = currentInfo.flags;
             bool truncate = flags.HasFlag(PosixOpenFlags.Truncate);
-            ulong handle = Wait(_adapter.OpenAsync(PathOf(path), write: true, create: true, truncate));
+            ulong handle = Wait(_adapter.OpenAsync(PathOf(path), write: true, create: true, truncate,
+                exclusive: flags.HasFlag(PosixOpenFlags.CreateNew)));
             currentInfo.Context = handle;
             return PosixResult.Success;
         });
@@ -401,7 +412,8 @@ internal sealed class LinuxE2eeFuseOperations : IFuseOperations, IFuseRenameWith
         => exception switch
         {
             FileNotFoundException or DirectoryNotFoundException => PosixResult.ENOENT,
-        E2eePathIsDirectoryException => PosixResult.EISDIR,
+            E2eeFileExistsException => PosixResult.EEXIST,
+            E2eePathIsDirectoryException => PosixResult.EISDIR,
             UnauthorizedAccessException => PosixResult.EACCES,
             ArgumentException or ArgumentOutOfRangeException => PosixResult.EINVAL,
             E2eeIntegrityException => PosixResult.EIO,
@@ -448,6 +460,12 @@ public sealed class LinuxE2eeFuseMountHost : IE2eeFuseMountHost, IDisposable
         // Refresh path attributes after the last open handle releases its catalog version.
         operations.Mount(["cistanas-e2ee", "-f", "-o",
             "ro,nodev,nosuid,noexec,attr_timeout=0", options.MountPoint]);
+    }
+
+    public static void RunWritableForeground(E2eeFuseAdapter adapter)
+    {
+        using var operations = new LinuxE2eeFuseOperations(adapter, directIo: true);
+        operations.Mount(["cistanas-e2ee", "-f", "-o", "rw,nodev,nosuid,noexec,attr_timeout=0", adapter.Options.MountPoint]);
     }
 
     public Task MountAsync(E2eeFuseAdapter adapter, E2eeFuseMountOptions options,

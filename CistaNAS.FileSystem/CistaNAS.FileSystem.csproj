@@ -15,7 +15,7 @@
   </ItemGroup>
 
   <ItemGroup>
-    <PackageReference Include="LTRData.FuseDotNet" Version="2.0.1" />
+    <ProjectReference Include="../third_party/FuseDotNet/FuseDotNet/FuseDotNet.csproj" />
   </ItemGroup>
 
 </Project>

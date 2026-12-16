@@ -86,6 +86,17 @@ public sealed class E2eeFileHandle : IAsyncDisposable, IDisposable
             entry.CreatedAt, entry.ModifiedAt);
     }
 
+    internal E2eeFileSystemEntry GetHandleStat()
+    {
+        if (!_writable)
+            return GetReadSnapshot();
+        // Pending state is only available to the caller that already has the
+        // handle; it must never become a path lookup or catalog entry before commit.
+        var entry = _entry;
+        return new E2eeFileSystemEntry(_name, _path, entry?.FileId ?? string.Empty, false, Length,
+            entry?.CreatedAt ?? DateTimeOffset.MinValue, entry?.ModifiedAt ?? DateTimeOffset.MinValue);
+    }
+
     internal void MarkTruncatedAtOpen()
     {
         if (!_writable) throw new UnauthorizedAccessException("書き込み権限がありません。");

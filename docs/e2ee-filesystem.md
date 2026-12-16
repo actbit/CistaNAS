@@ -42,11 +42,11 @@ The target machine must provide a compatible FUSE3 runtime, kernel FUSE
 support, and a permitted absolute mount point. FUSE itself is not bundled by
 the .NET application.
 
-### Read-only Linux command
+### Linux command (read-only by default)
 
 `cistanas-fuse` is separate from the desktop viewer, which does not require
 FUSE. The command mounts one personal or group E2EE volume as a normal Linux
-directory. It does not support non-E2EE volumes or writes. Other local users
+directory. It does not support non-E2EE volumes. Other local users
 are not granted access, and the mount is configured `noexec`, `nodev` and
 `nosuid`.
 
@@ -86,6 +86,32 @@ Linux x64 CI artifact `cistanas-fuse-linux-x64` contains a framework-dependent
 build (requires the .NET 10 runtime); run its `cistanas-fuse` executable with
 the same four arguments.
 
+
+### Opt in to Linux writes
+
+Pass `--read-write` before the server URL to mount the same personal or group
+E2EE volume read-write. This uses standard Linux FUSE3 and does not require
+SMB, Samba or WSL. The mount remains private; `--read-write` always selects
+direct I/O and does not create a plaintext transfer file. As with read-only
+mounting, OS swap or another application's explicit copies are outside this
+guarantee. Shared writable memory maps are not supported.
+
+Individual HTTP requests on this writable mount time out after 60 seconds by
+default (read-only remains 15 seconds). Set
+`CISTANAS_FUSE_WRITE_TIMEOUT_SECONDS` to a whole number between 15 and 120
+if the backend needs a different limit. A save may involve multiple requests;
+a slow object store can still make a save take noticeably longer.
+
+Uncommitted writes are held in RAM, not on disk. A single large save can use
+memory comparable to its changed data; do not use the writable mount for
+multi-gigabyte saves on memory-constrained machines.
+
+File data stays staged until a successful `fsync` or FUSE flush (normally on
+close). Applications that must detect save errors should check `fsync` before
+closing. A failed write or flush invalidates that open handle; reopen the file
+and retry rather than treating a later close as a saved write. If a save result
+is uncertain after connection loss, first reread the committed file to
+determine what was accepted. Save and close files before unmounting.
 ## macFUSE
 
 macFUSE uses the same `E2eeFuseAdapter` and `IE2eeFuseMountHost` boundary.

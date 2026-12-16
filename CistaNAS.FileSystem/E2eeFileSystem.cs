@@ -80,10 +80,10 @@ public sealed class E2eeFileSystem : IDisposable, IAsyncDisposable
         E2eeFileSystemEntry? existing = catalog.Entries.TryGetValue(normalized, out var found) ? found : null;
         bool writable = access == E2eeFileAccess.ReadWrite;
 
+        if (existing is not null && disposition == E2eeOpenDisposition.CreateNew)
+            throw new E2eeFileExistsException();
         if (existing?.IsDirectory == true)
             throw new E2eePathIsDirectoryException();
-        if (existing is not null && disposition == E2eeOpenDisposition.CreateNew)
-            throw new IOException("ファイルが既に存在します。");
         if (existing is null && disposition is E2eeOpenDisposition.Open or E2eeOpenDisposition.Truncate)
             throw new FileNotFoundException("ファイルが見つかりません。", normalized);
         if (existing is not null && disposition == E2eeOpenDisposition.Truncate)

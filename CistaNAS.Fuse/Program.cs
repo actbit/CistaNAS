@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.Security.Cryptography;
 using System.Runtime.InteropServices;
 using CistaNAS.Client.Api;
@@ -9,20 +10,23 @@ namespace CistaNAS.Fuse;
 
 internal static class Program
 {
-    private const string Usage = "Usage: cistanas-fuse [--direct-io] <server-url> <username> <e2ee-volume> <empty-mount-directory>";
+    private const string Usage = "Usage: cistanas-fuse [--direct-io | --read-write] <server-url> <username> <e2ee-volume> <empty-mount-directory>";
 
     public static async Task<int> Main(string[] args)
     {
         if (args is ["--help"] or ["-h"])
         {
             Console.WriteLine(Usage);
-            Console.WriteLine("Linux FUSE3; read-only and foreground. Passwords are prompted without echo.");
+            Console.WriteLine("Linux FUSE3; read-only by default. Passwords are prompted without echo.");
             Console.WriteLine("--direct-io bypasses the Linux page cache but may prevent shared mmap.");
+            Console.WriteLine("--read-write enables private E2EE file writes with direct I/O.");
+            Console.WriteLine($"Writable request timeout: {FuseRequestTimeout.DefaultWritableSeconds}s; set {FuseRequestTimeout.WritableEnvironmentVariable} to 15–120 seconds to override.");
             return 0;
         }
 
         bool directIo = args is ["--direct-io", _, _, _, _];
-        if (!directIo && args.Length != 4)
+        bool readWrite = args is ["--read-write", _, _, _, _];
+        if (!directIo && !readWrite && args.Length != 4)
         {
             Console.Error.WriteLine(Usage);
             return 2;
@@ -32,7 +36,7 @@ internal static class Program
         {
             if (!OperatingSystem.IsLinux())
                 throw new PlatformNotSupportedException("This command requires Linux and FUSE3.");
-            var options = MountArguments.Parse(directIo ? args[1..] : args);
+            var options = MountArguments.Parse(directIo || readWrite ? args[1..] : args);
             if (!File.Exists("/dev/fuse"))
                 throw new IOException("Linux FUSE device /dev/fuse is unavailable.");
             if (Console.IsInputRedirected)
@@ -43,7 +47,8 @@ internal static class Program
             using var http = new HttpClient(authorization)
             {
                 BaseAddress = options.Server,
-                Timeout = TimeSpan.FromSeconds(15),
+                Timeout = FuseRequestTimeout.ForMount(readWrite,
+                    Environment.GetEnvironmentVariable(FuseRequestTimeout.WritableEnvironmentVariable)),
             };
             var api = new CistaNasApiClient(http);
             await using var fileSystem = await OpenVolumeAsync(api, options);
@@ -52,13 +57,19 @@ internal static class Program
             await using var adapter = new E2eeFuseAdapter(fileSystem, new E2eeFuseMountOptions
             {
                 MountPoint = options.MountPoint,
-                ReadOnly = true,
-                PinOpenFileVersions = true,
+                ReadOnly = !readWrite,
+                PinOpenFileVersions = !readWrite,
+                CommitOnRelease = !readWrite,
             });
             MountArguments.ValidateMountPoint(options.MountPoint);
-            Console.Error.WriteLine("Starting the read-only mount. Press Ctrl+C or run fusermount3 -u from another terminal to stop.");
+            Console.Error.WriteLine(readWrite
+                ? "Starting the writable mount. Close files before running fusermount3 -u."
+                : "Starting the read-only mount. Press Ctrl+C or run fusermount3 -u from another terminal to stop.");
             authorization.BeginMountedRequests();
-            LinuxE2eeFuseMountHost.RunReadOnlyForeground(adapter, directIo);
+            if (readWrite)
+                LinuxE2eeFuseMountHost.RunWritableForeground(adapter);
+            else
+                LinuxE2eeFuseMountHost.RunReadOnlyForeground(adapter, directIo);
             return 0;
         }
         catch (Exception ex)
@@ -117,6 +128,21 @@ internal static class Program
     }
 }
 
+internal static class FuseRequestTimeout
+{
+    internal const string WritableEnvironmentVariable = "CISTANAS_FUSE_WRITE_TIMEOUT_SECONDS";
+    internal const int DefaultWritableSeconds = 60;
+
+    internal static TimeSpan ForMount(bool writable, string? writableOverride)
+    {
+        if (!writable) return TimeSpan.FromSeconds(15);
+        if (string.IsNullOrEmpty(writableOverride)) return TimeSpan.FromSeconds(DefaultWritableSeconds);
+        if (!int.TryParse(writableOverride, NumberStyles.None, CultureInfo.InvariantCulture, out int seconds)
+            || seconds is < 15 or > 120)
+            throw new ArgumentException($"{WritableEnvironmentVariable} must be a whole number from 15 to 120.");
+        return TimeSpan.FromSeconds(seconds);
+    }
+}
 internal sealed record MountArguments(Uri Server, string Username, string Volume, string MountPoint)
 {
     internal static MountArguments Parse(string[] args)

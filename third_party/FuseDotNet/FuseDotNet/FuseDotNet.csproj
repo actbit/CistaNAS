@@ -1,0 +1,18 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <Nullable>enable</Nullable>
+    <IsPackable>false</IsPackable>
+    <AssemblyName>FuseDotNet</AssemblyName>
+    <Version>2.0.1</Version>
+    <Copyright>Copyright (c) Olof Lagerkvist, LTR Data</Copyright>
+  </PropertyGroup>
+  <ItemGroup>
+    <PackageReference Include="LTRData.Extensions.Native" Version="1.0.24" />
+    <PackageReference Include="Microsoft.Bcl.HashCode" Version="6.0.0" />
+    <PackageReference Include="System.Collections.Immutable" Version="11.0.1" />
+    <PackageReference Include="System.Memory" Version="4.6.3" />
+    <None Include="../LICENSE.txt" Link="FuseDotNet-LICENSE.txt" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
+  </ItemGroup>
+</Project>
