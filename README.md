@@ -323,6 +323,13 @@ Settings page. Each generation is written to a staging directory and atomically 
 the generation contains a manifest with SHA-256 hashes for every stored object. SQLite is
 snapshotted with the SQLite backup API, including WAL state, instead of copying a live DB file.
 
+An abrupt server stop can leave a `.in-progress-*` directory in the backup destination.
+It is not a completed generation: the backup list and retention policy ignore it. Do not
+restore from it, even if it contains a manifest. Rerun the backup and verify the new
+published generation. To reclaim space from an abandoned staging directory, first make
+sure no server or backup job can still write to that destination, including on other hosts.
+Only remove the confirmed abandoned staging directory, not any published generation.
+
 Keeping the destination under `DataRoot` is supported, but it does not protect against a
 failure of the same disk. Production deployments should use a separate disk, mount, or host.
 PostgreSQL is not dumped by the application; schedule `pg_dump` separately.
