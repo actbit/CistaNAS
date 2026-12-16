@@ -265,7 +265,7 @@ public static class E2eeEndpoints
             var entry = await e2eeFs.CreateFileAsync(volumeName, req, username,
                 ctx.RequestAborted, fileId);
             entry.WriteLeaseToken = lease.Token;
-            if (e2eeFs.UsesSaveReceipts(volumeName))
+            if (e2eeFs.UsesPersonalApiSaveReceipts(volumeName))
             {
                 ctx.Response.Headers[E2eeTransferProtocol.SaveReceiptVersionHeader] = "1";
                 if (e2eeFs.SaveAuthorityEpoch(volumeName) is Guid epoch)
@@ -392,7 +392,7 @@ public static class E2eeEndpoints
     {
         try
         {
-            if (req.OperationId.HasValue && !e2eeFs.UsesSaveReceipts(volumeName))
+            if (req.OperationId.HasValue && !e2eeFs.UsesPersonalApiSaveReceipts(volumeName))
                 return Results.Conflict(new { error = "E2EE save receipts are not available for this volume." });
             await leases.RunWithLeaseAsync(volumeName, fileId,
                 ctx.Request.Headers[E2eeWriteLeaseService.HeaderName],
@@ -400,7 +400,7 @@ public static class E2eeEndpoints
                 {
                     long generation = await e2eeFs.FinalizeFileAsync(volumeName, fileId, req, ct,
                         ctx.Request.Headers[E2eeWriteLeaseService.HeaderName], ctx.User.Identity?.Name);
-                    if (req.OperationId is Guid saved && e2eeFs.UsesSaveReceipts(volumeName))
+                    if (req.OperationId is Guid saved && e2eeFs.UsesPersonalApiSaveReceipts(volumeName))
                         ctx.Response.Headers[E2eeTransferProtocol.CommittedSaveIdHeader] = saved.ToString("N");
                     ctx.Response.Headers[E2eeTransferProtocol.ContentGenerationHeader] =
                         generation.ToString(System.Globalization.CultureInfo.InvariantCulture);
@@ -508,7 +508,7 @@ public static class E2eeEndpoints
     {
         try
         {
-            if (e2eeFs.UsesSaveReceipts(volumeName))
+            if (e2eeFs.UsesPersonalApiSaveReceipts(volumeName))
             {
                 ctx.Response.Headers[E2eeTransferProtocol.SaveReceiptVersionHeader] = "1";
                 if (e2eeFs.SaveAuthorityEpoch(volumeName) is Guid epoch)
@@ -530,7 +530,7 @@ public static class E2eeEndpoints
     {
         try
         {
-            if (e2eeFs.UsesSaveReceipts(volumeName))
+            if (e2eeFs.UsesPersonalApiSaveReceipts(volumeName))
             {
                 ctx.Response.Headers[E2eeTransferProtocol.SaveReceiptVersionHeader] = "1";
                 if (e2eeFs.SaveAuthorityEpoch(volumeName) is Guid epoch)
