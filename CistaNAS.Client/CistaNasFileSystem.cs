@@ -1035,9 +1035,11 @@ public sealed class CistaNasFileSystem : IDokanOperations, IDisposable
                 }
                 else
                 {
-                    var entry = (access & (DokanNet.FileAccess.Delete | DokanNet.FileAccess.GenericAll)) != 0
+                    var entry = (access & (DokanNet.FileAccess.ReadData | DokanNet.FileAccess.GenericRead |
+                        DokanNet.FileAccess.Delete | DokanNet.FileAccess.GenericAll)) != 0
                         ? GetExistingPlainEntry(plainName) : null;
-                    info.Context = new PlainReadHandle(entry?.Name ?? plainName, entry?.EntryId);
+                    info.Context = new PlainReadHandle(entry?.Name ?? plainName, entry?.EntryId,
+                        entry?.ReadEntityTag is { } tag ? new FileRangeVersion(tag) : null);
                 }
                 return DokanResult.Success;
             }
@@ -1368,10 +1370,7 @@ public sealed class CistaNasFileSystem : IDokanOperations, IDisposable
     private static bool IsReadGenerationChanged(Exception exception)
         => exception is E2eeReadIntegrityChangedException or V5ReadIntegrityChangedException or V7ReadIntegrityChangedException;
 
-    private sealed record PlainReadHandle(string Path, Guid? EntryId = null)
-    {
-        public FileRangeVersion Version { get; } = new();
-    }
+    private sealed record PlainReadHandle(string Path, Guid? EntryId, FileRangeVersion? Version);
 
     public NtStatus ReadFile(string fileName, byte[] buffer, out int bytesRead, long offset, IDokanFileInfo info)
     {
@@ -1385,7 +1384,7 @@ public sealed class CistaNasFileSystem : IDokanOperations, IDisposable
         // 非E2EE モード: Range リクエストで必要な部分のみダウンロード
         if (!_isE2ee)
         {
-            if (info.Context is not PlainReadHandle read)
+            if (info.Context is not PlainReadHandle { Version: not null } read)
                 return DokanResult.InvalidParameter;
             if (buffer.Length == 0) return DokanResult.Success;
 
@@ -1401,6 +1400,10 @@ public sealed class CistaNasFileSystem : IDokanOperations, IDisposable
                 Array.Copy(data, 0, buffer, 0, data.Length);
                 bytesRead = data.Length;
                 return DokanResult.Success;
+            }
+            catch (IOException ex) when (ex.HResult == FileRangeVersion.ConflictHResult)
+            {
+                return DokanResult.SharingViolation;
             }
             catch
             {
