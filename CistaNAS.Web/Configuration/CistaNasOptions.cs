@@ -90,6 +90,7 @@ public sealed class DatabaseOptions
 {
     public List<E2eeAuthorityVolumeOptions> E2eeAuthoritativeVolumes { get; set; } = [];
     public bool E2eeManualPairedBackups { get; set; }
+    public bool E2eeAutoSelectPreparedCatalogs { get; set; } = true;
     public string? E2eeRehearsalVolume { get; set; }
     public string? E2eeRehearsalVolumeId { get; set; }
 

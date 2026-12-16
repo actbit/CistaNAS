@@ -105,9 +105,17 @@ rather than treating every unlisted ciphertext object as removable.
 
 Once the DB catalog is active, chunk reads load only the selected file metadata and its chunk index, not the entire volume catalog. Each read still validates the pinned authority epoch.
 
-The default for unbound volumes is still JSON. A normal serving process may be configured to
-read a verified DB catalog only through an explicit per-volume binding. Every serving node
-must use the same PostgreSQL database, object-storage namespace, and exact `VolumeId` and
+Uncut volumes (including new volumes) still use JSON. When using shared PostgreSQL with
+`CistaNas:Database:E2eeManualPairedBackups=true` and legacy automatic backup disabled, the
+default after a recorded cutover is to select DB on mount only if the durable object-storage
+witness and the matching DB row agree. The presence or absence of a legacy JSON file does not
+choose authority. Startup EF schema migrations do not copy, cut over or remove legacy data.
+A mismatched or half-recorded cutover refuses to mount. To require an explicit per-volume
+binding even after a recorded cutover, set `CistaNas:Database:E2eeAutoSelectPreparedCatalogs=false`.
+Explicit bindings still take precedence and additionally pin the expected epoch across restarts.
+For automatic selection, every node must use the same PostgreSQL and storage namespace; stop all
+nodes and rotate the recovery epoch before serving a restored pair, as in the recovery procedure.
+Each explicitly bound serving node must use the exact `VolumeId` and
 `Epoch` for the volume.
 
 1. Stop every writer and serving process for the affected volume. Upgrade all nodes before
