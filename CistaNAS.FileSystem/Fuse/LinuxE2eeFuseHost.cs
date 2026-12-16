@@ -294,6 +294,9 @@ internal sealed class LinuxE2eeFuseOperations : IFuseOperations, IFuseRenameWith
             try
             {
                 Wait(_adapter.TruncateAsync(handle, length));
+                // truncate(path) has no open descriptor to receive a later
+                // FUSE FLUSH, so this syscall is its persistence boundary.
+                Wait(_adapter.FlushAsync(handle));
                 return PosixResult.Success;
             }
             finally

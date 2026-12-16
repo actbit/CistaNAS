@@ -8,6 +8,7 @@ using CistaNAS.Shared.Crypto;
 
 namespace CistaNAS.Fuse.Tests;
 
+[Collection("Linux kernel mounts")]
 public sealed class TransactionalFuseWriteTests
 {
     private const int ChunkSize = 4096;
@@ -108,12 +109,23 @@ public sealed class TransactionalFuseWriteTests
     }
 
     [KernelFuseFact]
-    public async Task KernelFtruncateUsesTheSameLeaseAndPreservesExplicitFlush()
+    public Task KernelFtruncateUsesTheSameLeaseAndPreservesExplicitFlush()
+        => CheckKernelTruncateAsync(pathOnly: false);
+
+    [KernelFuseFact]
+    public Task KernelPathTruncateCommitsWithoutAnOpenDescriptor()
+        => CheckKernelTruncateAsync(pathOnly: true);
+
+    [KernelFuseFact]
+    public Task KernelPathTruncateReturnsEioAndRetainsOriginalOnCommitFailure()
+        => CheckKernelTruncateAsync(pathOnly: true, rejectFinalize: true);
+
+    private static async Task CheckKernelTruncateAsync(bool pathOnly, bool rejectFinalize = false)
     {
         byte[] master = E2eeCrypto.GenerateMasterKey();
         byte[] salt = E2eeCrypto.GenerateFileSalt();
         byte[] key = E2eeCrypto.DeriveFileKey(master, salt);
-        using var server = new FakeExistingE2eeFileServer(master, [1, 2, 3, 4], key, salt);
+        using var server = new FakeExistingE2eeFileServer(master, [1, 2, 3, 4], key, salt) { RejectFinalize = rejectFinalize };
         using var http = new HttpClient(server) { BaseAddress = new Uri("http://127.0.0.1/") };
         await using var fs = new E2eeFileSystem(new CistaNasApiClient(http), Volume, ChunkSize, new E2eeKeyRing(master));
         var mount = Directory.CreateTempSubdirectory("cista-fd-");
@@ -128,7 +140,23 @@ public sealed class TransactionalFuseWriteTests
                 if (loop.IsCompleted) { await loop; throw new IOException("Mount failed."); }
                 await Task.Delay(40, deadline.Token);
             }
-            using var file = File.OpenHandle(Path.Combine(mount.FullName, PlainName), FileMode.Open,
+            string path = Path.Combine(mount.FullName, PlainName);
+            if (pathOnly)
+            {
+                int result = NativePathTruncate(path, 0);
+                int errno = System.Runtime.InteropServices.Marshal.GetLastPInvokeError();
+                Assert.Equal(rejectFinalize ? -1 : 0, result);
+                if (rejectFinalize)
+                {
+                    Assert.Equal(5, errno); // EIO from FUSE, not a successful truncation.
+                    Assert.Equal(new byte[] { 1, 2, 3, 4 }, await File.ReadAllBytesAsync(path));
+                }
+                Assert.Equal(1, server.FinalizeCount);
+                Assert.Equal(1, server.Leases);
+                return;
+            }
+
+            using var file = File.OpenHandle(path, FileMode.Open,
                 FileAccess.ReadWrite, FileShare.Read);
             Assert.Equal(0, NativeTruncate(file, 0));
             Assert.Equal(0, server.FinalizeCount);
@@ -173,6 +201,10 @@ public sealed class TransactionalFuseWriteTests
         Assert.Equal(0, server.UploadCount);
         Assert.Equal(0, server.FinalizeCount);
     }
+    [System.Runtime.InteropServices.DllImport("libc", EntryPoint = "truncate", SetLastError = true)]
+    private static extern int NativePathTruncate(
+        [System.Runtime.InteropServices.MarshalAs(System.Runtime.InteropServices.UnmanagedType.LPUTF8Str)] string path, long length);
+
     [System.Runtime.InteropServices.DllImport("libc", EntryPoint = "ftruncate", SetLastError = true)]
     private static extern int NativeTruncate(Microsoft.Win32.SafeHandles.SafeFileHandle fd, long length);
 

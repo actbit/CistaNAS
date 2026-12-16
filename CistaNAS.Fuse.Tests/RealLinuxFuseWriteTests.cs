@@ -10,6 +10,7 @@ using CistaNAS.Shared.Crypto;
 
 namespace CistaNAS.Fuse.Tests;
 
+[Collection("Linux kernel mounts")]
 public sealed class RealLinuxFuseWriteTests
 {
     [DisposableFuseBackendFact]
