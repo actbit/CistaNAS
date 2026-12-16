@@ -280,7 +280,7 @@ public sealed class LinuxFuseMountTests
 
                 var smb2 = await Client("sign", "SMB2_10", "SMB2_10", "ls", password);
                 Assert.NotEqual(0, smb2.Code);
-                Assert.Contains("protocol negotiation failed", smb2.Output, StringComparison.OrdinalIgnoreCase);
+                Assert.Matches(@"(?i)protocol negotiation[^\r\n]*failed", smb2.Output);
                 var clear = await Client("off", "SMB3_11", "SMB3_11", "ls", password);
                 Assert.NotEqual(0, clear.Code);
                 var wrongPassword = await Client("encrypt", "SMB3_11", "SMB3_11", "ls", password + "wrong");
