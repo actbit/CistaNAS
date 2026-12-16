@@ -30,7 +30,7 @@ zeroizes temporary exported key material after the adapter is created.
 ## Linux FUSE3
 
 `CistaNAS.FileSystem/Fuse/LinuxE2eeFuseMountHost` uses `LTRData.FuseDotNet`
-and libfuse3. SMB-like filesystem operations are translated by
+and libfuse3. Filesystem operations are translated by
 `LinuxE2eeFuseOperations` into `E2eeFuseAdapter`; crypto and catalog code is
 not duplicated in the callback layer. The Linux command runs in the
 foreground and uses independent libfuse workers for unrelated operations.
@@ -96,23 +96,10 @@ native mount returns, and uses the system unmount path during cleanup. The
 Linux `LTRData.FuseDotNet` host is not selected on macOS. Both hosts pass
 `allow_other` only after explicit user policy approval.
 
-## Local SMB3 gateway
-
-`E2eeSmb3Gateway` publishes the same shared layer through SMBLibrary inside the
-client process. It binds to loopback by default, requires a password resolver,
-rejects SMB1/SMB2 protocol modes, and requires an explicit remote-client policy
-before LAN exposure is enabled. The server-side WebDAV/SMB paths continue to
-reject E2EE volumes, so this gateway is the only SMB publication path for
-E2EE data.
-
-Signing and encryption cannot be disabled in the gateway options; clients and
-deployment policy must still reject a negotiation that does not provide those
-SMB3 protections. The gateway never forwards E2EE keys to the CistaNAS server.
-
 ## Verification
 
 The common layer has unit coverage for v1/v2 name handling, empty and sparse
-file lengths, directory revisions/conflicts, and SMB exposure policy. The
+file lengths, and directory revisions/conflicts. The
 Windows client and Playwright suites exercise the existing client workflow;
 Linux FUSE requires a Linux host with libfuse3 and an actual mount point for
 native mount testing.
