@@ -516,6 +516,10 @@ public static class E2eeEndpoints
             }
             return Results.Ok(await e2eeFs.ListFilesAsync(volumeName, ctx.RequestAborted));
         }
+        catch (VolumeException ex) when (ex.IsNotMounted)
+        {
+            return Results.Json(new { error = ex.Message }, statusCode: StatusCodes.Status423Locked);
+        }
         catch (FileServiceException ex)
         {
             return Results.BadRequest(new { error = ex.Message });
@@ -533,6 +537,10 @@ public static class E2eeEndpoints
                     ctx.Response.Headers[E2eeTransferProtocol.SaveAuthorityEpochHeader] = epoch.ToString("N");
             }
             return Results.Ok(await e2eeFs.ListEntriesAsync(volumeName, ctx.RequestAborted));
+        }
+        catch (VolumeException ex) when (ex.IsNotMounted)
+        {
+            return Results.Json(new { error = ex.Message }, statusCode: StatusCodes.Status423Locked);
         }
         catch (FileServiceException ex)
         {
