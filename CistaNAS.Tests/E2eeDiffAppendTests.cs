@@ -421,6 +421,8 @@ public class E2eeDiffAppendTests
                 }
                 var response = new HttpResponseMessage(HttpStatusCode.NoContent);
                 response.Headers.Add(E2eeTransferProtocol.ContentGenerationHeader, (40 + FinalizeRequests.Count * 3).ToString());
+                if (_receipt is { } committed)
+                    response.Headers.Add(E2eeTransferProtocol.CommittedSaveIdHeader, committed.Id.ToString("N"));
                 return Task.FromResult(response);
             }
 
@@ -561,7 +563,12 @@ public class E2eeDiffAppendTests
         public bool SynchronousIo { get; set; }
         public bool WriteToEndOfFile { get; set; }
         public System.Security.Principal.WindowsIdentity GetRequestor() => throw new NotSupportedException();
-        public bool TryResetTimeout(int milliseconds) => true;
+        public int LastResetTimeoutMilliseconds { get; private set; }
+        public bool TryResetTimeout(int milliseconds)
+        {
+            LastResetTimeoutMilliseconds = milliseconds;
+            return true;
+        }
     }
 
     [Fact]
@@ -794,5 +801,34 @@ public class E2eeDiffAppendTests
         Assert.Equal(43, handle.ContentGeneration);
         plaintext[17] = 0x42;
         Assert.Equal(plaintext, E2eeCrypto.DecryptChunk(server.Chunks[0].Cipher, key, 0, salt, revision: 1));
+    }
+
+    [Fact]
+    public void CurrentDokanFlushExtendsOnlyTheDriverBudgetBeforeCommit()
+    {
+        byte[] master = RandomNumberGenerator.GetBytes(32);
+        byte[] salt = RandomNumberGenerator.GetBytes(E2eeCrypto.SaltSize);
+        byte[] key = E2eeCrypto.DeriveFileKey(master, salt);
+        byte[] plaintext = new byte[ChunkSize];
+        using var server = new FakeStatefulE2eeServer(master, plaintext, key, salt).Init();
+        server.AdvertiseSaveReceipts = true;
+        using var http = new HttpClient(server) { BaseAddress = new Uri("http://test/") };
+        using var core = new E2eeFileSystem(new CistaNasApiClient(http), Volume, ChunkSize, new E2eeKeyRing(master));
+        using var adapter = new CistaNasE2eeDokanFileSystem(core);
+        string path = "\\" + PlainName;
+        var info = new StubFileInfo();
+        Assert.Equal(DokanResult.Success, adapter.CreateFile(path, DokanNet.FileAccess.GenericWrite,
+            FileShare.ReadWrite, FileMode.Open, FileOptions.None, FileAttributes.Normal, info));
+        Assert.Equal(0, info.LastResetTimeoutMilliseconds);
+        Assert.Equal(DokanResult.Success, adapter.WriteFile(path, [0x42], out int written, 17, info));
+        Assert.Equal(1, written);
+        Assert.Empty(server.FinalizeRequests);
+        Assert.Equal(DokanResult.Success, adapter.FlushFileBuffers(path, info));
+        Assert.Equal(60_000, info.LastResetTimeoutMilliseconds);
+        Assert.Single(server.FinalizeRequests);
+        plaintext[17] = 0x42;
+        Assert.Equal(plaintext, E2eeCrypto.DecryptChunk(server.Chunks[0].Cipher, key, 0, salt, revision: 1));
+        adapter.Cleanup(path, info);
+        Assert.Single(server.FinalizeRequests);
     }
 }

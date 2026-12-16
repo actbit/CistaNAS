@@ -201,6 +201,12 @@ public sealed class CistaNasE2eeDokanFileSystem : IDokanOperations, IDisposable
             return DokanResult.Success;
         try
         {
+            // A single filesystem flush can stage chunks and then commit the
+            // catalog. Those requests may each complete before their HTTP
+            // timeout but together exceed the normal Dokan callback budget.
+            // Extend only this callback; the HTTP limits and all commit checks
+            // still apply. Older drivers may reject the extension.
+            _ = info.TryResetTimeout(60_000);
             context.Handle.FlushAsync().GetAwaiter().GetResult();
             return DokanResult.Success;
         }
