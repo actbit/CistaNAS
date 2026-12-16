@@ -26,7 +26,7 @@ public sealed partial class VolumeService : IAsyncDisposable
     private readonly VolumeMetadataStore _metaStore;
     private readonly IChunkStore _chunkStore;
     private readonly ILogger<VolumeService> _logger;
-    private readonly E2eeCatalogDbRehearsal? _dbCatalog;
+    private readonly E2eeCatalogDbRouter? _dbCatalog;
 
     private readonly ConcurrentDictionary<string, MountedVolume> _mounted = new();
     private readonly SemaphoreSlim _mountGate = new(1, 1);
@@ -39,6 +39,8 @@ public sealed partial class VolumeService : IAsyncDisposable
 
     /// <summary>1 ファイルの最大サイズ（バイト）。FileService の Upload / Patch 上限検査用。</summary>
     internal long MaxFileSizeBytes => _options.Value.Volume.MaxFileSizeBytes;
+    internal VolumeHeader? TryGetMountedHeader(string volumeName)
+        => _mounted.TryGetValue(volumeName, out var mounted) ? mounted.Header : null;
 
     /// <summary>指定ユーザーがオーナーのボリューム名一覧（home__ プレフィックスを除く）。</summary>
     public async Task<List<string>> GetOwnedVolumeNamesAsync(string username)
@@ -72,7 +74,7 @@ public sealed partial class VolumeService : IAsyncDisposable
         IServiceScopeFactory scopeFactory,
         VolumeMetadataStore metaStore,
         IChunkStore chunkStore,
-        ILogger<VolumeService> logger, E2eeCatalogDbRehearsal? dbCatalog = null)
+        ILogger<VolumeService> logger, E2eeCatalogDbRouter? dbCatalog = null)
     {
         _options = options;
         _volumeDataPath = options.Value.Storage.VolumeDataPath ?? options.Value.DataRoot;

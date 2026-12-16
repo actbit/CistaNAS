@@ -38,7 +38,7 @@ public sealed class AutoBackupService : BackgroundService
     private readonly string? _excludedSourcePrefix;
     private readonly string? _volumeDataSourcePrefix;
     private readonly TimeSpan _interval;
-    private readonly E2eeCatalogDbRehearsal? _dbCatalog;
+    private readonly E2eeCatalogDbRouter? _dbCatalog;
 
     private DateTimeOffset? _lastAttemptAt;
     private DateTimeOffset? _lastSuccessfulBackupAt;
@@ -60,7 +60,7 @@ public sealed class AutoBackupService : BackgroundService
         _options = options.Value;
         _cloudSqliteSync = services.GetService(typeof(CloudSqliteSync)) as CloudSqliteSync;
         _volumeService = services.GetService(typeof(VolumeService)) as VolumeService;
-        _dbCatalog = services.GetService(typeof(E2eeCatalogDbRehearsal)) as E2eeCatalogDbRehearsal;
+        _dbCatalog = services.GetService(typeof(E2eeCatalogDbRouter)) as E2eeCatalogDbRouter;
         _logger = logger;
 
         _dataRoot = Path.GetFullPath(_options.DataRoot);
@@ -79,7 +79,7 @@ public sealed class AutoBackupService : BackgroundService
     }
 
     /// <summary>自動バックアップが設定上有効か。</summary>
-    public bool IsEnabled => !E2eeCatalogDbRehearsal.Configured(_options.Database)
+    public bool IsEnabled => !E2eeCatalogDbRouter.Configured(_options.Database)
         && _options.Backup.Enabled && _destination is not null;
 
     /// <summary>管理画面/API向けの現在状態。</summary>

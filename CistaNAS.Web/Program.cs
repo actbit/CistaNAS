@@ -313,7 +313,7 @@ builder.Services.AddCors(options =>
 });
 
 var app = builder.Build();
-_ = app.Services.GetRequiredService<E2eeCatalogDbRehearsal>();
+var catalogRouter = app.Services.GetRequiredService<E2eeCatalogDbRouter>();
 
 if (string.IsNullOrWhiteSpace(cista.Jwt.SigningKey))
 {
@@ -348,11 +348,12 @@ using (var initScope = app.Services.CreateAsyncScope())
     // EnsureCreated 由来のレガシー DB は InitialCreate をベースライン登録してから差分を適用
     var dbLogger = initScope.ServiceProvider.GetRequiredService<ILoggerFactory>().CreateLogger("DatabaseInitializer");
     await DatabaseInitializer.InitializeAsync(db, dbLogger);
+    await catalogRouter.ValidateServingConfigurationAsync(CancellationToken.None);
 
     if (builder.Configuration["e2ee-catalog-record-rehearsal-cutover"] is { } cutoverVolume)
     {
-        var rehearsal = app.Services.GetRequiredService<E2eeCatalogDbRehearsal>();
-        if (!rehearsal.Targets(cutoverVolume)
+        var rehearsal = app.Services.GetRequiredService<E2eeCatalogDbRouter>();
+        if (!rehearsal.IsRehearsalTarget(cutoverVolume)
             || !Guid.TryParseExact(cista.Database.E2eeRehearsalVolumeId, "N", out var immutableId)
             || !Guid.TryParseExact(builder.Configuration["e2ee-catalog-cutover-epoch"], "N", out var cutoverEpoch)
             || cutoverEpoch == Guid.Empty)
@@ -373,10 +374,36 @@ using (var initScope = app.Services.CreateAsyncScope())
         return;
     }
 
+    if (builder.Configuration["e2ee-catalog-rehearse-recovery-epoch"] is { } recoveringVolume)
+    {
+        var rehearsal = app.Services.GetRequiredService<E2eeCatalogDbRouter>();
+        if (!rehearsal.IsRehearsalTarget(recoveringVolume)
+            || !Guid.TryParseExact(cista.Database.E2eeRehearsalVolumeId, "N", out var immutableId)
+            || !Guid.TryParseExact(builder.Configuration["e2ee-catalog-recovery-previous-epoch"], "N", out var previousEpoch)
+            || !Guid.TryParseExact(builder.Configuration["e2ee-catalog-recovery-new-epoch"], "N", out var nextEpoch)
+            || !long.TryParse(builder.Configuration["e2ee-catalog-recovery-revision"], out long restoredRevision))
+            throw new InvalidOperationException("Rehearsal recovery requires the isolated volume and exact recovery epoch plan.");
+        var recoveryStorage = initScope.ServiceProvider.GetRequiredService<IStorageProvider>();
+        var recoveryChunks = initScope.ServiceProvider.GetRequiredService<IChunkStore>();
+        string sourceIdentity = builder.Configuration["e2ee-catalog-restore-source-identity"] ?? recoveryStorage.RecoveryIdentity;
+        var verified = await E2eeCatalogDbRestoreVerifier.VerifyAsync(db, recoveryStorage, recoveryChunks,
+            recoveringVolume, immutableId, sourceIdentity);
+        if (verified.CatalogRevision != restoredRevision)
+            throw new InvalidOperationException("The verified restore revision differs from the recovery plan.");
+        var witness = string.Equals(sourceIdentity, recoveryStorage.RecoveryIdentity, StringComparison.Ordinal)
+            ? await E2eeCatalogDbCutover.RotateRecoveryEpochAsync(db, recoveryStorage, recoveringVolume,
+                immutableId, previousEpoch, nextEpoch, restoredRevision)
+            : await E2eeCatalogDbCutover.BindRestoredCopyAsync(db, recoveryStorage, recoveringVolume,
+                immutableId, sourceIdentity, previousEpoch, nextEpoch, restoredRevision);
+        app.Logger.LogInformation("E2EE rehearsal recovery epoch recorded at revision {Revision}, epoch {Epoch}.",
+            witness.BaselineRevision, witness.Epoch);
+        return;
+    }
+
     if (builder.Configuration["e2ee-catalog-verify-db-restore"] is { } restoredVolume)
     {
-        var rehearsal = app.Services.GetRequiredService<E2eeCatalogDbRehearsal>();
-        if (!rehearsal.Targets(restoredVolume)
+        var rehearsal = app.Services.GetRequiredService<E2eeCatalogDbRouter>();
+        if (!rehearsal.IsRehearsalTarget(restoredVolume)
             || !Guid.TryParseExact(cista.Database.E2eeRehearsalVolumeId, "N", out var expectedVolumeId))
             throw new InvalidOperationException("DB restore verification requires the explicitly configured isolated rehearsal volume.");
         string sourceIdentity = builder.Configuration["e2ee-catalog-restore-source-identity"]

@@ -202,6 +202,22 @@ public sealed class E2eeCatalogShadowImportTests
             Assert.Equal(activated, await E2eeCatalogDbCutover.InspectAsync(probe, store, vol, volumeId));
             Assert.Equal(original, await store.ReadAsync(vol + "/catalog-e2ee.json"));
 
+            var freshEpoch = Guid.NewGuid();
+            await using (var rotate = NewContext())
+            {
+                var rotated = await E2eeCatalogDbCutover.RotateRecoveryEpochAsync(rotate, store, vol, volumeId, epoch, freshEpoch, 17);
+                Assert.Equal(freshEpoch, rotated.Epoch);
+                Assert.Equal(activated.BaselineRevision, rotated.BaselineRevision);
+                Assert.Equal(rotated, await E2eeCatalogDbCutover.InspectAsync(probe, store, vol, volumeId));
+                await using var again = NewContext();
+                Assert.Equal(rotated, await E2eeCatalogDbCutover.RotateRecoveryEpochAsync(again, store, vol, volumeId, epoch, freshEpoch, 17));
+                await using var conflictEpoch = NewContext();
+                await Assert.ThrowsAsync<InvalidDataException>(() =>
+                    E2eeCatalogDbCutover.RotateRecoveryEpochAsync(conflictEpoch, store, vol, volumeId, epoch, Guid.NewGuid(), 17));
+            }
+            epoch = freshEpoch;
+            Assert.Equal(original, await store.ReadAsync(vol + "/catalog-e2ee.json"));
+
             catalog.Revision++;
             await Write("catalog-e2ee.json", catalog);
             await Assert.ThrowsAsync<InvalidOperationException>(() => E2eeCatalogShadowImport.RunAsync(db, store, vol));
@@ -311,6 +327,47 @@ public sealed class E2eeCatalogShadowImportTests
             await Assert.ThrowsAsync<E2eeCatalogConflictException>(() =>
                 E2eeCatalogDbStore.SaveAsync(unpublish, publication.Id, staged));
             Assert.Equal(changedSource, await store.ReadAsync(vol + "/catalog-e2ee.json"));
+
+            await using var sourceRead = NewContext();
+            var sourceCatalog = await E2eeCatalogDbSnapshot.LoadAsync(sourceRead, publication.Id, includeStaging: true);
+            sourceCatalog.Files[fileId].PendingChunks = null;
+            sourceCatalog.Files[fileId].PendingLeaseHash = null;
+            await using (var clear = NewContext()) await E2eeCatalogDbStore.SaveAsync(clear, publication.Id, sourceCatalog);
+            var destinationStore = new LocalStorageProvider(Path.Combine(root.FullName, "secondary-store"));
+            using (var headerCopy = new MemoryStream((await store.ReadAsync(vol + "/volume.json"))!))
+                await destinationStore.WriteAtomicAsync(vol + "/volume.json", headerCopy);
+            var destinationChunks = new S3ChunkStore(destinationStore);
+            using (var firstCopy = new MemoryStream(first))
+                await destinationChunks.WriteChunkAsync(vol, nextObjectId, 0, firstCopy);
+            using (var secondCopy = new MemoryStream(second))
+                await destinationChunks.WriteChunkAsync(vol, fileId, 1, secondCopy);
+
+            Assert.Null(await destinationStore.ReadAsync(vol + "/catalog-e2ee.json"));
+            await using var verifyDestination = NewContext();
+            Assert.Equal((sourceCatalog.Revision, 1, 2), await E2eeCatalogDbRestoreVerifier.VerifyAsync(
+                verifyDestination, destinationStore, destinationChunks, vol, volumeId, store.RecoveryIdentity));
+            var destinationEpoch = Guid.NewGuid();
+            await using var rebind = NewContext();
+            var rebound = await E2eeCatalogDbCutover.BindRestoredCopyAsync(rebind, destinationStore, vol, volumeId,
+                store.RecoveryIdentity, epoch, destinationEpoch, sourceCatalog.Revision);
+            await using var readRebound = NewContext();
+            Assert.NotEqual(publication.Id, rebound.CatalogId);
+            Assert.Equal(rebound, await E2eeCatalogDbCutover.InspectAsync(readRebound, destinationStore, vol, volumeId));
+            Assert.Equal(0, await readRebound.Set<E2eeCatalogSaveReceipt>().CountAsync(x => x.ImportId == rebound.CatalogId));
+            var restoredCopy = await E2eeCatalogDbSnapshot.LoadAsync(readRebound, rebound.CatalogId,
+                fence: new E2eeCatalogDbFence(destinationEpoch, sourceCatalog.Revision));
+            Assert.Equal(sourceCatalog.Files[fileId].ContentGeneration, restoredCopy.Files[fileId].ContentGeneration);
+            Assert.Equal(sourceCatalog.Files[fileId].ChunkObjectIds, restoredCopy.Files[fileId].ChunkObjectIds);
+            var fileOnly = await E2eeCatalogDbSnapshot.LoadAsync(readRebound, rebound.CatalogId,
+                fence: new E2eeCatalogDbFence(destinationEpoch, sourceCatalog.Revision), fileId: fileId);
+            Assert.Equal(restoredCopy.Files[fileId].ChunkHashes, Assert.Single(fileOnly.Files).Value.ChunkHashes);
+            var absent = await E2eeCatalogDbSnapshot.LoadAsync(readRebound, rebound.CatalogId,
+                fence: new E2eeCatalogDbFence(destinationEpoch, sourceCatalog.Revision), fileId: Guid.NewGuid().ToString("N"));
+            Assert.Empty(absent.Files);
+            Assert.Equal(epoch, (await E2eeCatalogDbCutover.InspectAsync(readRebound, store, vol, volumeId))!.Epoch);
+            await using var againDestination = NewContext();
+            Assert.Equal(rebound, await E2eeCatalogDbCutover.BindRestoredCopyAsync(againDestination,
+                destinationStore, vol, volumeId, store.RecoveryIdentity, epoch, destinationEpoch, sourceCatalog.Revision));
 
             AppDbContext NewContext() => new(options);
 

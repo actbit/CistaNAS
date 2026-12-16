@@ -24,15 +24,19 @@ internal readonly record struct E2eeCatalogDbFence(Guid? Epoch, long? BaselineRe
 internal static class E2eeCatalogDbSnapshot
 {
     internal static async Task<E2eeCatalog> LoadAsync(AppDbContext db, string catalogId,
-        CancellationToken ct = default, bool includeStaging = false, E2eeCatalogDbFence? fence = null)
+        CancellationToken ct = default, bool includeStaging = false, E2eeCatalogDbFence? fence = null,
+        string? fileId = null)
     {
         // A split query avoids repeating each large metadata field per chunk.
         // Keep the catalog revision, entries and chunks in one read snapshot,
         // including on PostgreSQL's default read-committed configuration.
         var isolation = db.Database.IsNpgsql() ? IsolationLevel.RepeatableRead : IsolationLevel.Serializable;
         await using var snapshot = await db.Database.BeginTransactionAsync(isolation, ct);
-        var rows = await db.Set<E2eeCatalogImport>().AsNoTracking()
-            .Include(x => x.Entries).ThenInclude(x => x.Chunks).AsSplitQuery()
+        var roots = db.Set<E2eeCatalogImport>().AsNoTracking();
+        var graph = fileId is null
+            ? roots.Include(x => x.Entries).ThenInclude(x => x.Chunks)
+            : roots.Include(x => x.Entries.Where(x => !x.IsDirectory && x.EntryId == fileId)).ThenInclude(x => x.Chunks);
+        var rows = await graph.AsSplitQuery()
             .SingleOrDefaultAsync(x => x.Id == catalogId, ct)
             ?? throw new InvalidDataException("The requested E2EE database catalog does not exist.");
         fence?.RequireMatch(rows);

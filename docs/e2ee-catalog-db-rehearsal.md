@@ -76,3 +76,55 @@ visible/pending DB references. Actual object deletion and old-format backups rem
 An old DB restore must not be pointed at a serving node without first reconciling and fencing
 the restored authority epoch. Runtime production activation and coordinated backup retention
 are not enabled by this procedure.
+
+
+## Reopen a verified restore with a new epoch
+
+Stop the isolated service first. Use a fresh epoch never used for this volume and the exact
+verified catalog revision. Configure the rehearsal identity and run the app without serving HTTP:
+
+    --e2ee-catalog-rehearse-recovery-epoch=<volume>
+    --e2ee-catalog-recovery-previous-epoch=<epoch-before-restore>
+    --e2ee-catalog-recovery-new-epoch=<new-epoch>
+    --e2ee-catalog-recovery-revision=<verified-restored-revision>
+
+The command verifies the ciphertext and records the new epoch before the restored volume is
+served. A retry with the same plan is safe after either the DB update or the witness write.
+An incompatible witness, an epoch belonging to another volume, and a changed revision prevent
+activation. Existing file generations are not advanced as part of the recovery.
+
+When rehearsing a restore into a new storage namespace, additionally pass the original
+`--e2ee-catalog-restore-source-identity=<source-identity>`. This binds a separate DB catalog ID
+to the target namespace, preserves the source DB graph, and does not copy its old save receipts
+into the new catalog. A conflicting destination isn't overwritten. This serves only the explicitly
+isolated rehearsal; if a frozen legacy JSON baseline is absent in a copied restore, GC fails
+rather than treating every unlisted ciphertext object as removable.
+
+
+## Explicit shared-PostgreSQL serving configuration
+
+Once the DB catalog is active, chunk reads load only the selected file metadata and its chunk index, not the entire volume catalog. Each read still validates the pinned authority epoch.
+
+The default for unbound volumes is still JSON. A normal serving process may be configured to
+read a verified DB catalog only through an explicit per-volume binding. Every serving node
+must use the same PostgreSQL database, object-storage namespace, and exact `VolumeId` and
+`Epoch` for the volume.
+
+1. Stop every writer and serving process for the affected volume. Upgrade all nodes before
+   enabling the binding; earlier binaries do not understand the authority witness.
+2. Verify an independent matched DB/object backup. Record the authority witness and validate
+   the expected immutable volume ID and epoch in both PostgreSQL and object storage.
+3. Start the nodes with identical `CistaNas:Database:E2eeAuthoritativeVolumes` entries
+   (each contains `Name`, `VolumeId`, and `Epoch`). Enable
+   `CistaNas:Database:E2eeManualPairedBackups` only when an external paired backup procedure
+   is in use, and turn off legacy automatic backups. Serving bindings are PostgreSQL-only.
+4. Before accepting traffic, confirm every node advertises the expected epoch and agrees on
+   the catalog revision. An invalid configured epoch stops startup; an updated node without
+   a binding refuses to use marked volumes as legacy JSON.
+5. Keep the legacy catalog and its referenced objects in place. Physical GC on a bound
+   volume and legacy backups are deliberately blocked. Validated recovery is a cold operation:
+   verify the restored pair, record a fresh epoch, and update all node configurations.
+   Do not downgrade to an earlier binary or remove the marker to make a mount succeed.
+
+The commands and evidence in this document use disposable systems. Do not point them at
+existing production data while rehearsing these steps.

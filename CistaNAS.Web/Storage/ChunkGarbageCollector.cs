@@ -26,14 +26,14 @@ public sealed class ChunkGarbageCollector
     private readonly IChunkStore _chunkStore;
     private readonly TimeSpan _holdPeriod;
     private readonly string? _dbRehearsalVolume;
-    private readonly E2eeCatalogDbRehearsal? _dbCatalog;
+    private readonly E2eeCatalogDbRouter? _dbCatalog;
 
     public ChunkGarbageCollector(
         VolumeService volumeService,
         JournalService journalService,
         IStorageProvider storage,
         IChunkStore chunkStore,
-        IOptions<CistaNasOptions> options, E2eeCatalogDbRehearsal? dbCatalog = null)
+        IOptions<CistaNasOptions> options, E2eeCatalogDbRouter? dbCatalog = null)
     {
         _volumeService = volumeService;
         _journalService = journalService;
@@ -47,7 +47,8 @@ public sealed class ChunkGarbageCollector
     public async Task<ChunkGcReport> CollectAsync(
         string volumeName, bool dryRun = true, CancellationToken ct = default)
     {
-        if (!dryRun && string.Equals(_dbRehearsalVolume, volumeName, StringComparison.Ordinal))
+        if (!dryRun && (_dbCatalog?.Targets(volumeName) == true
+            || string.Equals(_dbRehearsalVolume, volumeName, StringComparison.Ordinal)))
             throw new FileServiceException("Chunk collection is unavailable during E2EE DB rehearsal.");
         if (IsV3VolumeName(volumeName))
             return await CollectV3Async(volumeName, dryRun, ct);
