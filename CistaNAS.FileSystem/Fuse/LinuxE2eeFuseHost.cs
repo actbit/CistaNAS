@@ -15,10 +15,10 @@ namespace CistaNAS.FileSystem.Fuse;
 /// </summary>
 internal sealed class LinuxE2eeFuseOperations : IFuseOperations, IFuseRenameWithFlags, IFuseInitWithConfig, IFuseTruncateWithFileInfo
 {
-    private readonly E2eeFuseAdapter _adapter;
+    private readonly ILinuxFuseBackend _adapter;
     private readonly bool _directIo;
 
-    public LinuxE2eeFuseOperations(E2eeFuseAdapter adapter, bool directIo = false)
+    public LinuxE2eeFuseOperations(ILinuxFuseBackend adapter, bool directIo = false)
         => (_adapter, _directIo) = (adapter, directIo);
 
     public PosixResult OpenDir(ReadOnlyNativeMemory<byte> path, ref FuseFileInfo info)
@@ -413,6 +413,9 @@ internal sealed class LinuxE2eeFuseOperations : IFuseOperations, IFuseRenameWith
         {
             FileNotFoundException or DirectoryNotFoundException => PosixResult.ENOENT,
             E2eeFileExistsException => PosixResult.EEXIST,
+            OrdinaryFuseLimitException => PosixResult.EFBIG,
+            NotSupportedException => PosixResult.ENOTSUP,
+            HttpRequestException { StatusCode: System.Net.HttpStatusCode.PreconditionFailed } => PosixResult.EBUSY,
             E2eePathIsDirectoryException => PosixResult.EISDIR,
             UnauthorizedAccessException => PosixResult.EACCES,
             ArgumentException or ArgumentOutOfRangeException => PosixResult.EINVAL,
@@ -462,7 +465,11 @@ public sealed class LinuxE2eeFuseMountHost : IE2eeFuseMountHost, IDisposable
             "ro,nodev,nosuid,noexec,attr_timeout=0", options.MountPoint]);
     }
 
-    public static void RunWritableForeground(E2eeFuseAdapter adapter)
+    public static void RunWritableForeground(E2eeFuseAdapter adapter) => RunWritable(adapter);
+
+    public static void RunWritableForeground(OrdinaryFuseAdapter adapter) => RunWritable(adapter);
+
+    private static void RunWritable(ILinuxFuseBackend adapter)
     {
         using var operations = new LinuxE2eeFuseOperations(adapter, directIo: true);
         operations.Mount(["cistanas-e2ee", "-f", "-o", "rw,nodev,nosuid,noexec,attr_timeout=0", adapter.Options.MountPoint]);

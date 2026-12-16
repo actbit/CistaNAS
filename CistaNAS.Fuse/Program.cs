@@ -10,7 +10,7 @@ namespace CistaNAS.Fuse;
 
 internal static class Program
 {
-    private const string Usage = "Usage: cistanas-fuse [--direct-io | --read-write] <server-url> <username> <e2ee-volume> <empty-mount-directory>";
+    private const string Usage = "Usage: cistanas-fuse [--direct-io | --read-write | --ordinary-read-write] <server-url> <username> <e2ee-volume> <empty-mount-directory>";
 
     public static async Task<int> Main(string[] args)
     {
@@ -20,13 +20,15 @@ internal static class Program
             Console.WriteLine("Linux FUSE3; read-only by default. Passwords are prompted without echo.");
             Console.WriteLine("--direct-io bypasses the Linux page cache but may prevent shared mmap.");
             Console.WriteLine("--read-write enables private E2EE file writes with direct I/O.");
+            Console.WriteLine("--ordinary-read-write enables bounded atomic writes on ordinary volumes.");
             Console.WriteLine($"Writable request timeout: {FuseRequestTimeout.DefaultWritableSeconds}s; set {FuseRequestTimeout.WritableEnvironmentVariable} to 15–120 seconds to override.");
             return 0;
         }
 
         bool directIo = args is ["--direct-io", _, _, _, _];
         bool readWrite = args is ["--read-write", _, _, _, _];
-        if (!directIo && !readWrite && args.Length != 4)
+        bool ordinaryWrite = args is ["--ordinary-read-write", _, _, _, _];
+        if (!directIo && !readWrite && !ordinaryWrite && args.Length != 4)
         {
             Console.Error.WriteLine(Usage);
             return 2;
@@ -36,7 +38,7 @@ internal static class Program
         {
             if (!OperatingSystem.IsLinux())
                 throw new PlatformNotSupportedException("This command requires Linux and FUSE3.");
-            var options = MountArguments.Parse(directIo || readWrite ? args[1..] : args);
+            var options = MountArguments.Parse(directIo || readWrite || ordinaryWrite ? args[1..] : args);
             if (!File.Exists("/dev/fuse"))
                 throw new IOException("Linux FUSE device /dev/fuse is unavailable.");
             if (Console.IsInputRedirected)
@@ -47,10 +49,27 @@ internal static class Program
             using var http = new HttpClient(authorization)
             {
                 BaseAddress = options.Server,
-                Timeout = FuseRequestTimeout.ForMount(readWrite,
+                Timeout = FuseRequestTimeout.ForMount(readWrite || ordinaryWrite,
                     Environment.GetEnvironmentVariable(FuseRequestTimeout.WritableEnvironmentVariable)),
             };
             var api = new CistaNasApiClient(http);
+            if (ordinaryWrite)
+            {
+                string password = ReadPassword("Account password: ");
+                api.SetToken(await api.LoginAsync(options.Username, password));
+                var volumes = await api.ListVolumesDetailAsync();
+                var ordinary = volumes.FirstOrDefault(v => StringComparer.Ordinal.Equals(v.Name, options.Volume));
+                if (ordinary is null || ordinary.EncryptionMode is not ("server" or "none"))
+                    throw new InvalidOperationException("This mode is for ordinary (server-encrypted or unencrypted) volumes.");
+                if (!ordinary.IsMounted)
+                    await api.MountVolumeAsync(options.Volume, ordinary.EncryptionMode == "server" ? password : "");
+                MountArguments.ValidateMountPoint(options.MountPoint);
+                await using var ordinaryFs = new OrdinaryFuseAdapter(api, options.Volume, options.MountPoint);
+                authorization.BeginMountedRequests();
+                Console.Error.WriteLine("Starting the bounded ordinary writable mount. Close files before unmounting.");
+                LinuxE2eeFuseMountHost.RunWritableForeground(ordinaryFs);
+                return 0;
+            }
             await using var fileSystem = await OpenVolumeAsync(api, options);
             // libfuse runs in the foreground and handles Ctrl+C. Return only after its callbacks
             // stop, then dispose open handles, API transport and in-memory volume keys.

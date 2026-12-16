@@ -780,7 +780,7 @@ public sealed partial class FileService
         throw new FileVersionConflictException();
     }
 
-    private static string DownloadEntityTag(FileMetadata meta)
+    internal static string DownloadEntityTag(FileMetadata meta)
     {
         if (meta.ContentId is { } id) return $"\"{id:N}\"";
         // Legacy metadata can be served without a migration. The next committed

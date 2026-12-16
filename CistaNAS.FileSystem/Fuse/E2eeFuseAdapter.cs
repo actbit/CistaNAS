@@ -37,7 +37,7 @@ public sealed record E2eeFuseDirectoryEntry(string Name, bool IsDirectory, long 
 /// ネイティブFUSEホストはこの型の各操作をコールバックへ結び付けるだけでよく、
 /// 暗号鍵・カタログ・チャンクの処理を複製しない。
 /// </summary>
-public sealed class E2eeFuseAdapter : IAsyncDisposable
+public sealed class E2eeFuseAdapter : ILinuxFuseBackend, IAsyncDisposable
 {
     private readonly E2eeFileSystem _fileSystem;
     private readonly E2eeFuseMountOptions _options;
@@ -69,6 +69,8 @@ public sealed class E2eeFuseAdapter : IAsyncDisposable
         return FindPinnedStat(key) ?? (entry is not null ? ToStat(entry)
             : throw new FileNotFoundException("エントリが見つかりません。", path));
     }
+
+    E2eeFuseStat ILinuxFuseBackend.GetOpenFileAttr(ulong handle) => GetOpenFileAttr(handle);
 
     internal E2eeFuseStat GetOpenFileAttr(ulong handle)
     {
