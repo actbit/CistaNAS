@@ -57,7 +57,9 @@ public sealed class E2eeCatalogSnapshotCacheTests
             return Make(1);
         }, _ => true, default);
 
-        var inflight = Enumerable.Range(0, 20).Select(_ => Task.Run(Start)).ToArray();
+        // The in-memory cache lookup is synchronous. Start returns after each
+        // reader joins the pending flight, so the commit cannot overtake setup.
+        var inflight = Enumerable.Range(0, 20).Select(_ => Start()).ToArray();
         try
         {
             await waiting.Task.WaitAsync(TimeSpan.FromSeconds(5));
@@ -100,6 +102,54 @@ public sealed class E2eeCatalogSnapshotCacheTests
         Assert.Null(await cache.GetAsync("a", default));
         await cache.StoreAsync("a", Make(1), false, default);
         Assert.Null(await cache.GetAsync("a", default));
+    }
+
+    [Fact]
+    public async Task CacheMissObservedBeforeCommitIsRecheckedBeforeLoadingStorage()
+    {
+        var clock = new FakeClock();
+        var inner = Cache(clock);
+        var delayed = new DelayFirstMiss(inner);
+        var snapshots = new E2eeCatalogSnapshots(delayed, Ttl, 3, clock,
+            NullLogger<E2eeCatalogSnapshots>.Instance);
+        int storageReads = 0;
+        var pending = snapshots.ReadAsync("a", _ =>
+        {
+            Interlocked.Increment(ref storageReads);
+            return Task.FromResult(Make(1));
+        }, _ => true, default);
+        try
+        {
+            await delayed.Observed.Task.WaitAsync(TimeSpan.FromSeconds(10));
+            await snapshots.CommittedAsync("a", Make(2));
+        }
+        finally { delayed.Release.TrySetResult(); }
+        Assert.Equal(2, (await pending.WaitAsync(TimeSpan.FromSeconds(10))).Revision);
+        Assert.Equal(0, Volatile.Read(ref storageReads));
+    }
+
+    private sealed class DelayFirstMiss(IE2eeCatalogSnapshotCache inner) : IE2eeCatalogSnapshotCache
+    {
+        private int _once;
+        public TaskCompletionSource Observed { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public TaskCompletionSource Release { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        public async ValueTask<E2eeCatalogSnapshot?> GetAsync(string key, CancellationToken ct)
+        {
+            var value = await inner.GetAsync(key, ct);
+            if (value is null && Interlocked.Exchange(ref _once, 1) == 0)
+            {
+                Observed.TrySetResult();
+                // Return a lookup result already captured, even if its budget
+                // expires before the delayed response is delivered.
+                await Release.Task;
+            }
+            return value;
+        }
+
+        public ValueTask StoreAsync(string key, E2eeCatalogSnapshot snapshot, bool committed, CancellationToken ct)
+            => inner.StoreAsync(key, snapshot, committed, ct);
+        public ValueTask RemoveAsync(string key, CancellationToken ct) => inner.RemoveAsync(key, ct);
     }
 
     private sealed class FakeClock : TimeProvider

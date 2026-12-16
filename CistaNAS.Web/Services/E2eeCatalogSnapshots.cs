@@ -116,6 +116,7 @@ public sealed class E2eeCatalogSnapshots
     private readonly ILogger<E2eeCatalogSnapshots> _logger;
     private readonly object _gate = new();
     private readonly Dictionary<string, Flight> _flights = new(StringComparer.Ordinal);
+    private long _publishSequence;
 
     private sealed class Flight
     {
@@ -139,17 +140,8 @@ public sealed class E2eeCatalogSnapshots
         CancellationToken ct)
     {
         ct.ThrowIfCancellationRequested();
-        E2eeCatalogSnapshot? cached = null;
-        using (var lookup = CancellationTokenSource.CreateLinkedTokenSource(ct))
-        {
-            lookup.CancelAfter(TimeSpan.FromMilliseconds(250));
-            try { cached = await _cache.GetAsync(key, lookup.Token); }
-            catch (Exception ex) when (!ct.IsCancellationRequested)
-            {
-                _logger.LogDebug("Catalog cache lookup failed ({ErrorType}); reading shared storage.", ex.GetType().Name);
-            }
-        }
-        ct.ThrowIfCancellationRequested();
+        long observed = Volatile.Read(ref _publishSequence);
+        E2eeCatalogSnapshot? cached = await LookupAsync(key, ct);
         if (cached is not null)
         {
             if (cached.HasValidHash() && validate(cached)) return cached;
@@ -170,17 +162,50 @@ public sealed class E2eeCatalogSnapshots
                 start = true;
             }
         }
-        if (flight is null) return await source(ct);
-        if (start) _ = FillAsync(key, source, flight);
+        if (flight is null)
+            return await LookupAfterLocalPublishAsync(key, observed, validate, ct) ?? await source(ct);
+        if (start) _ = FillAsync(key, observed, source, validate, flight);
         return await flight.Result.Task.WaitAsync(ct);
     }
 
-    private async Task FillAsync(string key, Func<CancellationToken, Task<E2eeCatalogSnapshot>> source, Flight flight)
+    private async ValueTask<E2eeCatalogSnapshot?> LookupAsync(string key, CancellationToken ct)
+    {
+        using var lookup = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        lookup.CancelAfter(TimeSpan.FromMilliseconds(250));
+        E2eeCatalogSnapshot? cached = null;
+        try { cached = await _cache.GetAsync(key, lookup.Token); }
+        catch (Exception ex) when (!ct.IsCancellationRequested)
+        {
+            _logger.LogDebug("Catalog cache lookup failed ({ErrorType}); reading shared storage.", ex.GetType().Name);
+        }
+        ct.ThrowIfCancellationRequested();
+        return cached;
+    }
+
+    private async ValueTask<E2eeCatalogSnapshot?> LookupAfterLocalPublishAsync(string key, long observed,
+        Func<E2eeCatalogSnapshot, bool> validate, CancellationToken ct)
+    {
+        // A cache miss may have been observed before a write published its
+        // snapshot, then delivered after the old flight was detached. Recheck
+        // only if a local publication actually overlapped the lookup.
+        if (observed == Volatile.Read(ref _publishSequence)) return null;
+        var cached = await LookupAsync(key, ct);
+        return cached is not null && cached.HasValidHash() && validate(cached) ? cached : null;
+    }
+
+    private async Task FillAsync(string key, long observed, Func<CancellationToken, Task<E2eeCatalogSnapshot>> source,
+        Func<E2eeCatalogSnapshot, bool> validate, Flight flight)
     {
         long started = _clock.GetTimestamp();
         try
         {
             using var readDeadline = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+            var committed = await LookupAfterLocalPublishAsync(key, observed, validate, readDeadline.Token);
+            if (committed is not null)
+            {
+                flight.Result.TrySetResult(committed);
+                return;
+            }
             E2eeCatalogSnapshot snapshot = await source(readDeadline.Token);
             await flight.PublishGate.WaitAsync();
             try
@@ -222,7 +247,11 @@ public sealed class E2eeCatalogSnapshots
         Flight? pending;
         lock (_gate) _flights.Remove(key, out pending);
         if (pending is not null) await pending.PublishGate.WaitAsync();
-        try { await StoreBestEffortAsync(key, snapshot, true); }
+        try
+        {
+            await StoreBestEffortAsync(key, snapshot, true);
+            Interlocked.Increment(ref _publishSequence);
+        }
         finally { pending?.PublishGate.Release(); }
     }
 
