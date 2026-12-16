@@ -16,6 +16,8 @@ public sealed partial class MountService
 
         // 共有 v2: GroupKey wraps を取得してアンラップ（KeyEpoch ≥ 1 が v2 ボリューム）
         var gki = await api.GetGroupKeyInfoAsync(volumeName);
+        string? unlockedV7VolumeId = api.IsGroupTransportVolume(volumeName) && !string.IsNullOrWhiteSpace(gki?.VolumeId)
+            ? gki.VolumeId : null;
         if (gki is not null && gki.KeyEpoch >= 1)
         {
             E2eeV2VolumeState? v2 = await UnwrapGroupKeysV2Async(api, gki, username, e2eePassword);
@@ -30,7 +32,7 @@ public sealed partial class MountService
                     byte[] masterKey = UnwrapPasswordWrappedKey(wkInfo, username, password);
                     try
                     {
-                        return CreateE2eeFileSystem(api, masterKey, volumeName, wkInfo.ChunkSize, v2);
+                        return CreateE2eeFileSystem(api, masterKey, volumeName, wkInfo.ChunkSize, v2, unlockedV7VolumeId);
                     }
                     finally
                     {
@@ -38,7 +40,7 @@ public sealed partial class MountService
                     }
                 }
 
-                return CreateE2eeFileSystem(api, masterKey: null, volumeName, wkInfo.ChunkSize, v2);
+                return CreateE2eeFileSystem(api, masterKey: null, volumeName, wkInfo.ChunkSize, v2, unlockedV7VolumeId);
             }
             finally
             {
@@ -88,7 +90,7 @@ public sealed partial class MountService
 
         try
         {
-            return CreateE2eeFileSystem(api, masterKeyV1, volumeName, wkV1.ChunkSize, v2: null);
+            return CreateE2eeFileSystem(api, masterKeyV1, volumeName, wkV1.ChunkSize, v2: null, unlockedV7VolumeId);
         }
         finally
         {
@@ -190,7 +192,7 @@ public sealed partial class MountService
     }
 
     private static E2eeFileSystem CreateE2eeFileSystem(CistaNasApiClient api, byte[]? masterKey,
-        string volumeName, int chunkSize, E2eeV2VolumeState? v2)
+        string volumeName, int chunkSize, E2eeV2VolumeState? v2, string? unlockedV7VolumeId)
     {
         if (chunkSize <= 0) chunkSize = 1048576;
         Dictionary<int, byte[]>? exported = null;
@@ -207,7 +209,9 @@ public sealed partial class MountService
                 exported = v2.ExportGroupKeys().ToDictionary(pair => pair.Key, pair => pair.Value);
                 keyRing = new E2eeKeyRing(masterKey, v2.VolumeIdString, exported) { UseChaCha20 = api.UsesChaCha20(volumeName) };
             }
-            return new E2eeFileSystem(api, volumeName, chunkSize, keyRing);
+            var options = unlockedV7VolumeId is null ? null
+                : new E2eeFileSystemOptions { UnlockedV7VolumeId = unlockedV7VolumeId };
+            return new E2eeFileSystem(api, volumeName, chunkSize, keyRing, options);
         }
         finally
         {

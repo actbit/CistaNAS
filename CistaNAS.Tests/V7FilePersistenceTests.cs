@@ -31,7 +31,7 @@ public sealed class V7FilePersistenceTests
         public bool Interrupt;
         public bool LoseFinalizeResponse;
         public int Creates;
-        public int Transfers, HashChecks;
+        public int Transfers, HashChecks, GroupKeyInfoRequests;
         public Func<Task>? BeforeNextTransfer;
         private static long? ContentGeneration(HttpRequestMessage request)
             => request.Headers.TryGetValues(V7TransferProtocol.ContentGenerationHeader, out var values)
@@ -62,7 +62,11 @@ public sealed class V7FilePersistenceTests
             string? token = req.Headers.TryGetValues("X-CistaNAS-Write-Lease", out var leases) ? leases.Single() : null;
             if (p.EndsWith("/entries")) return Json(await srv.ListEntriesAsync(name, user));
             if (p.EndsWith("/transport-key")) return Json(await srv.GetTransportKeyAsync(name, user, (await req.Content!.ReadFromJsonAsync<V7TransportKeyRequest>(ct))!, ct));
-            if (p.EndsWith("/group-key-info")) return Json(await srv.GetGroupKeyInfoAsync(name, user));
+            if (p.EndsWith("/group-key-info"))
+            {
+                Interlocked.Increment(ref GroupKeyInfoRequests);
+                return Json(await srv.GetGroupKeyInfoAsync(name, user));
+            }
             if (p.EndsWith("/files") && req.Method == HttpMethod.Post)
             {
                 Creates++;
@@ -287,6 +291,57 @@ public sealed class V7FilePersistenceTests
         var unaffected = await api.DownloadChunkAsync(vol.Name, after.FileId, 0,
             contentGeneration: after.ContentGeneration);
         Assert.Equal(current.Data, unaffected.Data);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task MountedVolumeIdentityAvoidsPerChunkLookupWithoutSkippingReadback(bool useUnlockIdentity)
+    {
+        (var provider, _) = TestHelper.BuildTestServices();
+        await using var lifetime = (IAsyncDisposable)provider;
+        using var scope = provider.CreateScope();
+        var sp = scope.ServiceProvider;
+        var group = sp.GetRequiredService<GroupService>();
+        var srv = sp.GetRequiredService<V7TransportService>();
+        await sp.GetRequiredService<AccountService>().CreateUserAsync(user, Guid.NewGuid().ToString("N"), "user");
+        await group.CreateGroupAsync(name, user);
+        var vol = await srv.CreateGroupVolumeAsync(name, user,
+            new CreateGroupE2eeVolumeRequest(name, new VolumeHeader.UserWrappedKey(), 4096));
+        byte[] masterKey = RandomNumberGenerator.GetBytes(32);
+        byte[] original = RandomNumberGenerator.GetBytes(4097);
+        using var adapter = new ServiceAdapter(srv);
+        using var http = new HttpClient(adapter) { BaseAddress = new Uri("https://local.invalid/") };
+        var api = new CistaNasApiClient(http);
+        var info = await CistaNAS.Client.Api.CistaNasApiClientE2eeV2Extensions.GetGroupKeyInfoAsync(api, vol.Name);
+        Assert.False(string.IsNullOrWhiteSpace(info?.VolumeId));
+        var options = new E2eeFileSystemOptions { UnlockedV7VolumeId = useUnlockIdentity ? info!.VolumeId : null };
+        try
+        {
+            int metadataBefore = adapter.GroupKeyInfoRequests;
+            using (var fs = new E2eeFileSystem(api, vol.Name, 4096,
+                new E2eeKeyRing(masterKey) { UseChaCha20 = vol.UsesChaCha20Chunks }, options))
+            {
+                await using var writer = await fs.OpenFileAsync("roundtrip.bin",
+                    E2eeFileAccess.ReadWrite, E2eeOpenDisposition.CreateNew);
+                await writer.WriteAsync(original, 0);
+                await writer.FlushAsync();
+            }
+            Assert.Equal(useUnlockIdentity ? 0 : 2, adapter.GroupKeyInfoRequests - metadataBefore);
+
+            metadataBefore = adapter.GroupKeyInfoRequests;
+            using var reader = new E2eeFileSystem(api, vol.Name, 4096,
+                new E2eeKeyRing(masterKey) { UseChaCha20 = vol.UsesChaCha20Chunks }, options);
+            await using var read = await reader.OpenFileAsync("roundtrip.bin");
+            byte[] output = new byte[original.Length];
+            Assert.Equal(original.Length, await read.ReadAsync(output, 0));
+            Assert.Equal(SHA256.HashData(original), SHA256.HashData(output));
+            Assert.Equal(useUnlockIdentity ? 0 : 2, adapter.GroupKeyInfoRequests - metadataBefore);
+        }
+        finally
+        {
+            CryptographicOperations.ZeroMemory(masterKey);
+        }
     }
 
     [Fact]

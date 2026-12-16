@@ -278,16 +278,21 @@ public sealed class CistaNasApiClient
         res.EnsureSuccessStatusCode();
     }
 
-    public async Task UploadChunkAsync(string volumeName, string fileId, int chunkIndex, byte[] data, string writeLeaseToken,
+    public Task UploadChunkAsync(string volumeName, string fileId, int chunkIndex, byte[] data, string writeLeaseToken,
         bool replace = false, int keyEpoch = 0, int revision = 0)
+        => UploadChunkForUnlockedVolumeAsync(volumeName, null, fileId, chunkIndex, data, writeLeaseToken, replace, keyEpoch, revision);
+
+    /// <summary>Use the identity of the current unlock, while still exchanging a fresh transport key
+    /// and requiring the server to validate its context, epoch, revision and write lease.</summary>
+    public async Task UploadChunkForUnlockedVolumeAsync(string volumeName, string? unlockedVolumeId, string fileId,
+        int chunkIndex, byte[] data, string writeLeaseToken, bool replace = false, int keyEpoch = 0, int revision = 0)
     {
         if (IsGroupTransportVolume(volumeName))
         {
-            var keyInfo = await this.GetGroupKeyInfoAsync(volumeName)
-                ?? throw new InvalidOperationException("グループE2EE鍵の状態を取得できません。");
+            string volumeId = (await ResolveChunkVolumeIdentityAsync(volumeName, unlockedVolumeId).ConfigureAwait(false))!;
             string groupName = CistaNasApiClientGroupRoutes.GetGroupName(volumeName);
             using var groupKey = await this.GetV7GroupTransportKeyAsync(groupName);
-            await this.UploadV7ChunkAsync(groupKey, groupName, keyInfo.VolumeId, fileId, chunkIndex,
+            await this.UploadV7ChunkAsync(groupKey, groupName, volumeId, fileId, chunkIndex,
                 revision, keyEpoch, data, writeLeaseToken, replace);
             return;
         }
