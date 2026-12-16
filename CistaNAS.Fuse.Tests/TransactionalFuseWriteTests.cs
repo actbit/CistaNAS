@@ -147,6 +147,31 @@ public sealed class TransactionalFuseWriteTests
         Assert.Equal(1, server.FinalizeCount);
     }
 
+    [LinuxOnlyTheory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ExclusiveCreateRefusesAnExistingFileWithoutTakingItsLease(bool truncate)
+    {
+        byte[] master = E2eeCrypto.GenerateMasterKey();
+        byte[] salt = E2eeCrypto.GenerateFileSalt();
+        byte[] key = E2eeCrypto.DeriveFileKey(master, salt);
+        using var server = new FakeExistingE2eeFileServer(master, [1, 2, 3, 4], key, salt);
+        using var http = new HttpClient(server) { BaseAddress = new Uri("http://127.0.0.1/") };
+        await using var fs = new E2eeFileSystem(new CistaNasApiClient(http), Volume, ChunkSize,
+            new E2eeKeyRing(master));
+        await using var adapter = new E2eeFuseAdapter(fs, new()
+        {
+            MountPoint = Path.GetTempPath(), CommitOnRelease = false,
+        });
+
+        var failure = await Assert.ThrowsAnyAsync<IOException>(
+            () => adapter.OpenAsync(PlainName, write: true, create: true, truncate, exclusive: true));
+
+        Assert.Equal("The file already exists.", failure.Message);
+        Assert.Equal(0, server.Leases);
+        Assert.Equal(0, server.UploadCount);
+        Assert.Equal(0, server.FinalizeCount);
+    }
     private static async Task<int> Exec(string name, params string[] args)
     {
         var info = new System.Diagnostics.ProcessStartInfo(name) { UseShellExecute = false };

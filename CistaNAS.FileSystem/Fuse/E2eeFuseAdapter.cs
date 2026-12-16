@@ -102,12 +102,12 @@ public sealed class E2eeFuseAdapter : IAsyncDisposable
     }
 
     public async Task<ulong> OpenAsync(string path, bool write, bool create, bool truncate,
-        CancellationToken ct = default)
+        CancellationToken ct = default, bool exclusive = false)
     {
         ThrowIfDisposed();
         if (_options.ReadOnly && (write || create || truncate)) throw new UnauthorizedAccessException("FUSEマウントは読み取り専用です。");
         E2eeOpenDisposition disposition = create
-            ? (truncate ? E2eeOpenDisposition.CreateAlways : E2eeOpenDisposition.OpenOrCreate)
+            ? (exclusive ? E2eeOpenDisposition.CreateNew : truncate ? E2eeOpenDisposition.CreateAlways : E2eeOpenDisposition.OpenOrCreate)
             : (truncate ? E2eeOpenDisposition.Truncate : E2eeOpenDisposition.Open);
         E2eeFileHandle handle;
         try

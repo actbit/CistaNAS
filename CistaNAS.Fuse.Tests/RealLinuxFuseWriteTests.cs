@@ -1,6 +1,7 @@
 using System.Net;
 using System.Net.Http.Json;
 using System.Security.Cryptography;
+using System.Runtime.InteropServices;
 using CistaNAS.Client.Api;
 using CistaNAS.Client.Services;
 using CistaNAS.FileSystem;
@@ -74,8 +75,21 @@ public sealed class RealLinuxFuseWriteTests
             await VerifyAsync(async (source, name, flush) =>
             {
                 var bytes = await File.ReadAllBytesAsync(source);
-                bool exists = File.Exists(Path.Combine(mount.FullName, name));
-                await using var stream = new FileStream(Path.Combine(mount.FullName, name),
+                string target = Path.Combine(mount.FullName, name);
+                if (!flush)
+                {
+                    using var handle = File.OpenHandle(target, FileMode.CreateNew, FileAccess.Write, FileShare.Read);
+                    await RandomAccess.WriteAsync(handle, bytes, 0);
+                    int fd = handle.DangerousGetHandle().ToInt32();
+                    // SafeFileHandle.Dispose ignores close(2) failures. Check the
+                    // actual POSIX result instead, including FUSE's FLUSH status.
+                    handle.SetHandleAsInvalid();
+                    if (NativeClose(fd) != 0)
+                        throw new IOException($"close(2) failed with errno {Marshal.GetLastPInvokeError()}.");
+                    return;
+                }
+                bool exists = File.Exists(target);
+                await using var stream = new FileStream(target,
                     exists ? FileMode.Open : FileMode.CreateNew, FileAccess.Write, FileShare.Read, bufferSize: 1);
                 if (exists) stream.SetLength(0);
                 await stream.WriteAsync(bytes);
@@ -145,6 +159,9 @@ public sealed class RealLinuxFuseWriteTests
                 state.Delete(recursive: true);
         }
     }
+    [DllImport("libc", EntryPoint = "close", SetLastError = true)]
+    private static extern int NativeClose(int fd);
+
     private static async Task<int> ExecAsync(string name, params string[] args)
     {
         var info = new System.Diagnostics.ProcessStartInfo(name) { UseShellExecute = false };

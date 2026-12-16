@@ -315,7 +315,8 @@ internal sealed class LinuxE2eeFuseOperations : IFuseOperations, IFuseRenameWith
         {
             PosixOpenFlags flags = currentInfo.flags;
             bool truncate = flags.HasFlag(PosixOpenFlags.Truncate);
-            ulong handle = Wait(_adapter.OpenAsync(PathOf(path), write: true, create: true, truncate));
+            ulong handle = Wait(_adapter.OpenAsync(PathOf(path), write: true, create: true, truncate,
+                exclusive: flags.HasFlag(PosixOpenFlags.CreateNew)));
             currentInfo.Context = handle;
             return PosixResult.Success;
         });
@@ -408,7 +409,8 @@ internal sealed class LinuxE2eeFuseOperations : IFuseOperations, IFuseRenameWith
         => exception switch
         {
             FileNotFoundException or DirectoryNotFoundException => PosixResult.ENOENT,
-        E2eePathIsDirectoryException => PosixResult.EISDIR,
+            E2eeFileExistsException => PosixResult.EEXIST,
+            E2eePathIsDirectoryException => PosixResult.EISDIR,
             UnauthorizedAccessException => PosixResult.EACCES,
             ArgumentException or ArgumentOutOfRangeException => PosixResult.EINVAL,
             E2eeIntegrityException => PosixResult.EIO,
