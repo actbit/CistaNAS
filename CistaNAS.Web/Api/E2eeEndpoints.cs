@@ -265,6 +265,12 @@ public static class E2eeEndpoints
             var entry = await e2eeFs.CreateFileAsync(volumeName, req, username,
                 ctx.RequestAborted, fileId);
             entry.WriteLeaseToken = lease.Token;
+            if (e2eeFs.UsesSaveReceipts(volumeName))
+            {
+                ctx.Response.Headers[E2eeTransferProtocol.SaveReceiptVersionHeader] = "1";
+                if (e2eeFs.SaveAuthorityEpoch(volumeName) is Guid epoch)
+                    ctx.Response.Headers[E2eeTransferProtocol.SaveAuthorityEpochHeader] = epoch.ToString("N");
+            }
             return Results.Created($"/api/v1/e2ee/{volumeName}/upload-chunk/{entry.FileId}/0", entry);
         }
         catch (FileServiceException ex)
@@ -386,17 +392,23 @@ public static class E2eeEndpoints
     {
         try
         {
+            if (req.OperationId.HasValue && !e2eeFs.UsesSaveReceipts(volumeName))
+                return Results.Conflict(new { error = "E2EE save receipts are not available for this volume." });
             await leases.RunWithLeaseAsync(volumeName, fileId,
                 ctx.Request.Headers[E2eeWriteLeaseService.HeaderName],
                 async ct =>
                 {
                     long generation = await e2eeFs.FinalizeFileAsync(volumeName, fileId, req, ct,
-                        ctx.Request.Headers[E2eeWriteLeaseService.HeaderName]);
+                        ctx.Request.Headers[E2eeWriteLeaseService.HeaderName], ctx.User.Identity?.Name);
+                    if (req.OperationId is Guid saved && e2eeFs.UsesSaveReceipts(volumeName))
+                        ctx.Response.Headers[E2eeTransferProtocol.CommittedSaveIdHeader] = saved.ToString("N");
                     ctx.Response.Headers[E2eeTransferProtocol.ContentGenerationHeader] =
                         generation.ToString(System.Globalization.CultureInfo.InvariantCulture);
                 }, ctx.RequestAborted);
             return Results.Ok();
         }
+        catch (CistaNAS.Shared.Crypto.E2eeSaveAuthorityChangedException ex)
+        { return Results.Conflict(new { code = CistaNAS.Shared.Crypto.E2eeTransferProtocol.SaveAuthorityChanged, error = ex.Message }); }
         catch (E2eeCatalogConflictException ex) { return Results.Conflict(new { error = ex.Message }); }
         catch (FileServiceException ex)
         {
@@ -496,6 +508,12 @@ public static class E2eeEndpoints
     {
         try
         {
+            if (e2eeFs.UsesSaveReceipts(volumeName))
+            {
+                ctx.Response.Headers[E2eeTransferProtocol.SaveReceiptVersionHeader] = "1";
+                if (e2eeFs.SaveAuthorityEpoch(volumeName) is Guid epoch)
+                    ctx.Response.Headers[E2eeTransferProtocol.SaveAuthorityEpochHeader] = epoch.ToString("N");
+            }
             return Results.Ok(await e2eeFs.ListFilesAsync(volumeName, ctx.RequestAborted));
         }
         catch (FileServiceException ex)
@@ -508,6 +526,12 @@ public static class E2eeEndpoints
     {
         try
         {
+            if (e2eeFs.UsesSaveReceipts(volumeName))
+            {
+                ctx.Response.Headers[E2eeTransferProtocol.SaveReceiptVersionHeader] = "1";
+                if (e2eeFs.SaveAuthorityEpoch(volumeName) is Guid epoch)
+                    ctx.Response.Headers[E2eeTransferProtocol.SaveAuthorityEpochHeader] = epoch.ToString("N");
+            }
             return Results.Ok(await e2eeFs.ListEntriesAsync(volumeName, ctx.RequestAborted));
         }
         catch (FileServiceException ex)

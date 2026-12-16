@@ -231,6 +231,7 @@ public sealed class E2eeFileTransferService(CistaNasApiClient api, E2eeSession e
                 await CheckUploadDestinationAsync(volumeName, fileName, masterKey, null, parentDirectoryId, ct);
             (string fileId, string lease) = await api.CreateFileAsync(volumeName, encryptedName, encryptedLength, chunkCount,
                 keyEpoch: 0, wrappedFileKey: null, parentDirectoryId: parentDirectoryId);
+            Guid? uploadAuthorityEpoch = api.GetSaveAuthorityEpoch(volumeName);
             bool finalizeStarted = false;
             try
             {
@@ -261,7 +262,8 @@ public sealed class E2eeFileTransferService(CistaNasApiClient api, E2eeSession e
                     : null;
                 ct.ThrowIfCancellationRequested();
                 finalizeStarted = true;
-                await api.FinalizeNewFileAsync(volumeName, fileId, encryptedLength, lease, chunkCount, revision);
+                await api.FinalizeNewFileAsync(volumeName, fileId, encryptedLength, lease, chunkCount, revision,
+                    expectedAuthorityEpoch: uploadAuthorityEpoch);
                 return (fileId, chunkCount);
             }
             catch (Exception ex)
@@ -311,6 +313,7 @@ public sealed class E2eeFileTransferService(CistaNasApiClient api, E2eeSession e
                     Ciphertext = ctBytes,
                     Tag = tag,
                 }, fileId, parentDirectoryId);
+            Guid? uploadAuthorityEpoch = api.GetSaveAuthorityEpoch(volumeName);
             bool finalizeStarted = false;
             try
             {
@@ -341,7 +344,8 @@ public sealed class E2eeFileTransferService(CistaNasApiClient api, E2eeSession e
                     : null;
                 ct.ThrowIfCancellationRequested();
                 finalizeStarted = true;
-                await api.FinalizeNewFileAsync(volumeName, fileId, encryptedLength, lease, chunkCount, revision);
+                await api.FinalizeNewFileAsync(volumeName, fileId, encryptedLength, lease, chunkCount, revision,
+                    expectedAuthorityEpoch: uploadAuthorityEpoch);
                 return (fileId, chunkCount);
             }
             catch (Exception ex)

@@ -33,8 +33,7 @@ internal static class E2eeCatalogShadowImport
             throw new InvalidDataException("Invalid E2EE catalog revision or file set.");
 
         string hash = Convert.ToHexString(SHA256.HashData(bytes));
-        string id = Convert.ToHexString(SHA256.HashData(
-            JsonSerializer.SerializeToUtf8Bytes(new[] { storage.RecoveryIdentity, volumeId.ToString("N") })));
+        string id = GetCatalogId(storage, volumeId);
         var old = await db.Set<E2eeCatalogImport>().AsNoTracking().SingleOrDefaultAsync(x => x.Id == id, ct);
         if (old is not null && (old.CatalogRevision != catalog.Revision || old.SourceSha256 != hash))
             throw new InvalidOperationException("A different revision is already shadow-imported; no rows were changed.");
@@ -134,13 +133,23 @@ internal static class E2eeCatalogShadowImport
         return (import.Entries.Count, chunkTotal, old is not null);
     }
 
+    internal static string GetCatalogId(IStorageProvider storage, Guid volumeId)
+        => GetCatalogId(storage.RecoveryIdentity, volumeId);
+
+    internal static string GetCatalogId(string sourceStorageIdentity, Guid volumeId)
+    {
+        if (volumeId == Guid.Empty) throw new ArgumentException("An immutable volume ID is required.", nameof(volumeId));
+        return Convert.ToHexString(SHA256.HashData(
+            JsonSerializer.SerializeToUtf8Bytes(new[] { sourceStorageIdentity, volumeId.ToString("N") })));
+    }
+
     private static bool IsId(string? id) => Guid.TryParseExact(id, "N", out var parsed) && parsed != Guid.Empty;
 
-    private static bool IsObjectId(string fileId, string objectId)
+    internal static bool IsObjectId(string fileId, string? objectId)
     {
         if (string.Equals(fileId, objectId, StringComparison.Ordinal)) return true;
         string prefix = fileId + "/versions/";
-        return objectId.StartsWith(prefix, StringComparison.Ordinal)
+        return objectId is not null && objectId.StartsWith(prefix, StringComparison.Ordinal)
             && IsId(objectId[prefix.Length..]);
     }
 
@@ -157,12 +166,14 @@ internal static class E2eeCatalogShadowImport
     private static (int, string, string, int, int, int) ChunkValue(E2eeCatalogImportedChunk c)
         => (c.Index, c.ObjectId, c.CiphertextSha256, c.EncryptedLength, c.Revision, c.KeyEpoch);
 
-    private static async Task<byte[]> ReadAsync(IStorageProvider storage, string path, int limit, CancellationToken ct)
+    internal static async Task<byte[]> ReadAsync(IStorageProvider storage, string path, int limit, CancellationToken ct)
+        => await TryReadAsync(storage, path, limit, ct)
+            ?? throw new InvalidDataException("Required E2EE shadow-import metadata object is missing.");
+
+    internal static async Task<byte[]?> TryReadAsync(IStorageProvider storage, string path, int limit, CancellationToken ct)
     {
         using var destination = new BoundedMemoryStream(limit);
-        if (!await storage.CopyToAsync(path, destination, ct))
-            throw new InvalidDataException("Required E2EE shadow-import metadata object is missing.");
-        return destination.ToArray();
+        return await storage.CopyToAsync(path, destination, ct) ? destination.ToArray() : null;
     }
 
     private sealed class BoundedMemoryStream(int limit) : MemoryStream

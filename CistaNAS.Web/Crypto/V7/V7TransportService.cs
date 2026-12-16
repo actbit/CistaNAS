@@ -457,7 +457,10 @@ public sealed class V7TransportService
             string.IsNullOrEmpty(leaseToken), expectedContentGeneration);
     }
 
-    public async Task FinalizeFileAsync(
+    internal bool UsesSaveReceipts(string groupName) => _files.UsesSaveReceipts(VolumeHeader.GroupPrefix + groupName);
+    internal Guid? SaveAuthorityEpoch(string groupName) => _files.SaveAuthorityEpoch(VolumeHeader.GroupPrefix + groupName);
+
+    public async Task<long> FinalizeFileAsync(
         string groupName, string username, string fileId,
         E2eeFinalizeFileRequest request, string? writeLeaseToken,
         CancellationToken ct = default)
@@ -466,9 +469,16 @@ public sealed class V7TransportService
         RequireRevision(request.ExpectedRevision);
         using var guard = await _keys.EnterAsync(groupName, ct);
         string volumeName = await EnsureMemberVolumeAsync(groupName, username, ct);
+        if (request.OperationId.HasValue && !_files.UsesSaveReceipts(volumeName))
+            throw new E2eeCatalogConflictException("E2EE save receipts are not available for this volume.");
+        long generation = -1;
         await _leases.RunWithLeaseAsync(
             volumeName, fileId, writeLeaseToken,
-            leaseCt => _files.FinalizeFileAsync(volumeName, fileId, request, leaseCt, writeLeaseToken), ct);
+            async leaseCt =>
+            {
+                generation = await _files.FinalizeFileAsync(volumeName, fileId, request, leaseCt, writeLeaseToken, username);
+            }, ct);
+        return generation;
     }
 
     public async Task UploadChunkAsync(

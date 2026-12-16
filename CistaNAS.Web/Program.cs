@@ -313,6 +313,7 @@ builder.Services.AddCors(options =>
 });
 
 var app = builder.Build();
+var catalogRouter = app.Services.GetRequiredService<E2eeCatalogDbRouter>();
 
 if (string.IsNullOrWhiteSpace(cista.Jwt.SigningKey))
 {
@@ -347,6 +348,74 @@ using (var initScope = app.Services.CreateAsyncScope())
     // EnsureCreated 由来のレガシー DB は InitialCreate をベースライン登録してから差分を適用
     var dbLogger = initScope.ServiceProvider.GetRequiredService<ILoggerFactory>().CreateLogger("DatabaseInitializer");
     await DatabaseInitializer.InitializeAsync(db, dbLogger);
+    await catalogRouter.ValidateServingConfigurationAsync(CancellationToken.None);
+
+    if (builder.Configuration["e2ee-catalog-record-rehearsal-cutover"] is { } cutoverVolume)
+    {
+        var rehearsal = app.Services.GetRequiredService<E2eeCatalogDbRouter>();
+        if (!rehearsal.IsRehearsalTarget(cutoverVolume)
+            || !Guid.TryParseExact(cista.Database.E2eeRehearsalVolumeId, "N", out var immutableId)
+            || !Guid.TryParseExact(builder.Configuration["e2ee-catalog-cutover-epoch"], "N", out var cutoverEpoch)
+            || cutoverEpoch == Guid.Empty)
+            throw new InvalidOperationException("Recording a cutover requires the isolated rehearsal volume and an explicit cutover epoch.");
+        if (!long.TryParse(builder.Configuration["e2ee-catalog-cutover-baseline-revision"], out long baselineRevision)
+            || builder.Configuration["e2ee-catalog-cutover-baseline-sha256"] is not string baselineSha)
+            throw new InvalidOperationException("The verified legacy baseline revision and SHA-256 must be pinned.");
+        var cutoverStorage = initScope.ServiceProvider.GetRequiredService<IStorageProvider>();
+        var cutoverChunks = initScope.ServiceProvider.GetRequiredService<IChunkStore>();
+        var verified = await E2eeCatalogDbRestoreVerifier.VerifyAsync(db, cutoverStorage, cutoverChunks,
+            cutoverVolume, immutableId, cutoverStorage.RecoveryIdentity);
+        if (verified.CatalogRevision != baselineRevision)
+            throw new InvalidOperationException("The DB baseline revision differs from the cutover plan.");
+        var witness = await E2eeCatalogDbCutover.RecordPreparedAsync(db, cutoverStorage, cutoverVolume,
+            immutableId, cutoverEpoch, baselineRevision, baselineSha);
+        app.Logger.LogInformation("E2EE rehearsal authority recorded at revision {Revision}, epoch {Epoch}.",
+            witness.BaselineRevision, witness.Epoch);
+        return;
+    }
+
+    if (builder.Configuration["e2ee-catalog-rehearse-recovery-epoch"] is { } recoveringVolume)
+    {
+        var rehearsal = app.Services.GetRequiredService<E2eeCatalogDbRouter>();
+        if (!rehearsal.IsRehearsalTarget(recoveringVolume)
+            || !Guid.TryParseExact(cista.Database.E2eeRehearsalVolumeId, "N", out var immutableId)
+            || !Guid.TryParseExact(builder.Configuration["e2ee-catalog-recovery-previous-epoch"], "N", out var previousEpoch)
+            || !Guid.TryParseExact(builder.Configuration["e2ee-catalog-recovery-new-epoch"], "N", out var nextEpoch)
+            || !long.TryParse(builder.Configuration["e2ee-catalog-recovery-revision"], out long restoredRevision))
+            throw new InvalidOperationException("Rehearsal recovery requires the isolated volume and exact recovery epoch plan.");
+        var recoveryStorage = initScope.ServiceProvider.GetRequiredService<IStorageProvider>();
+        var recoveryChunks = initScope.ServiceProvider.GetRequiredService<IChunkStore>();
+        string sourceIdentity = builder.Configuration["e2ee-catalog-restore-source-identity"] ?? recoveryStorage.RecoveryIdentity;
+        var verified = await E2eeCatalogDbRestoreVerifier.VerifyAsync(db, recoveryStorage, recoveryChunks,
+            recoveringVolume, immutableId, sourceIdentity);
+        if (verified.CatalogRevision != restoredRevision)
+            throw new InvalidOperationException("The verified restore revision differs from the recovery plan.");
+        var witness = string.Equals(sourceIdentity, recoveryStorage.RecoveryIdentity, StringComparison.Ordinal)
+            ? await E2eeCatalogDbCutover.RotateRecoveryEpochAsync(db, recoveryStorage, recoveringVolume,
+                immutableId, previousEpoch, nextEpoch, restoredRevision)
+            : await E2eeCatalogDbCutover.BindRestoredCopyAsync(db, recoveryStorage, recoveringVolume,
+                immutableId, sourceIdentity, previousEpoch, nextEpoch, restoredRevision);
+        app.Logger.LogInformation("E2EE rehearsal recovery epoch recorded at revision {Revision}, epoch {Epoch}.",
+            witness.BaselineRevision, witness.Epoch);
+        return;
+    }
+
+    if (builder.Configuration["e2ee-catalog-verify-db-restore"] is { } restoredVolume)
+    {
+        var rehearsal = app.Services.GetRequiredService<E2eeCatalogDbRouter>();
+        if (!rehearsal.IsRehearsalTarget(restoredVolume)
+            || !Guid.TryParseExact(cista.Database.E2eeRehearsalVolumeId, "N", out var expectedVolumeId))
+            throw new InvalidOperationException("DB restore verification requires the explicitly configured isolated rehearsal volume.");
+        string sourceIdentity = builder.Configuration["e2ee-catalog-restore-source-identity"]
+            ?? throw new InvalidOperationException("The backup source storage identity is required.");
+        var restoreStorage = initScope.ServiceProvider.GetRequiredService<IStorageProvider>();
+        var restoreChunks = initScope.ServiceProvider.GetRequiredService<IChunkStore>();
+        var result = await E2eeCatalogDbRestoreVerifier.VerifyAsync(db, restoreStorage, restoreChunks,
+            restoredVolume, expectedVolumeId, sourceIdentity);
+        app.Logger.LogInformation("E2EE database restore verified at catalog revision {Revision}: {Files} files, {Chunks} ciphertext chunks.",
+            result.CatalogRevision, result.Files, result.Chunks);
+        return;
+    }
 
     // Explicit maintenance command: never selects the shadow database for serving files.
     if (builder.Configuration["e2ee-catalog-shadow-import"] is { } shadowVolume)

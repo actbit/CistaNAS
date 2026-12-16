@@ -25,24 +25,31 @@ public sealed class ChunkGarbageCollector
     private readonly IStorageProvider _storage;
     private readonly IChunkStore _chunkStore;
     private readonly TimeSpan _holdPeriod;
+    private readonly string? _dbRehearsalVolume;
+    private readonly E2eeCatalogDbRouter? _dbCatalog;
 
     public ChunkGarbageCollector(
         VolumeService volumeService,
         JournalService journalService,
         IStorageProvider storage,
         IChunkStore chunkStore,
-        IOptions<CistaNasOptions> options)
+        IOptions<CistaNasOptions> options, E2eeCatalogDbRouter? dbCatalog = null)
     {
         _volumeService = volumeService;
         _journalService = journalService;
         _storage = storage;
         _chunkStore = chunkStore;
         _holdPeriod = TimeSpan.FromHours(options.Value.Volume.ChunkGcHoldHours);
+        _dbRehearsalVolume = options.Value.Database.E2eeRehearsalVolume;
+        _dbCatalog = dbCatalog;
     }
 
     public async Task<ChunkGcReport> CollectAsync(
         string volumeName, bool dryRun = true, CancellationToken ct = default)
     {
+        if (!dryRun && (_dbCatalog?.Targets(volumeName) == true
+            || string.Equals(_dbRehearsalVolume, volumeName, StringComparison.Ordinal)))
+            throw new FileServiceException("Chunk collection is unavailable during E2EE DB rehearsal.");
         if (IsV3VolumeName(volumeName))
             return await CollectV3Async(volumeName, dryRun, ct);
         if (IsV4VolumeName(volumeName))
@@ -353,19 +360,16 @@ public sealed class ChunkGarbageCollector
         var result = new HashSet<string>(StringComparer.Ordinal);
         if (header.IsE2ee)
         {
+            E2eeCatalog? dbCatalog = _dbCatalog is null ? null
+                : await _dbCatalog.ReadDbGcCatalogUnderLockAsync(volumeName, header, ct);
             byte[]? data = await _storage.ReadAsync($"{volumeName}/catalog-e2ee.json", ct)
                 ?? throw new InvalidDataException("E2EE カタログが見つからないため、GCを中止しました。");
             var catalog = JsonSerializer.Deserialize<E2eeCatalog>(data, JsonOptions)
                 ?? throw new InvalidDataException("E2EE カタログが不正なため、GCを中止しました。");
-            foreach (var entry in catalog.Files.Values)
-            {
-                for (int i = 0; i < entry.ChunkCount; i++)
-                    result.Add(i < entry.ChunkObjectIds.Count && !string.IsNullOrWhiteSpace(entry.ChunkObjectIds[i])
-                        ? entry.ChunkObjectIds[i] : entry.FileId);
-                if (entry.PendingChunks is not null)
-                    foreach (var pending in entry.PendingChunks.Values)
-                        result.Add(pending.ObjectId);
-            }
+            // Retain the rollback baseline as well as the active DB version.
+            var referenced = E2eeReferencedObjects(catalog);
+            if (dbCatalog is not null) referenced.UnionWith(E2eeReferencedObjects(dbCatalog));
+            return referenced;
         }
         else
         {
@@ -378,6 +382,21 @@ public sealed class ChunkGarbageCollector
                 if (entry.ChunkCount > 0)
                     result.Add(entry.ChunkObjectId ?? entry.Name);
             }
+        }
+        return result;
+    }
+
+    internal static HashSet<string> E2eeReferencedObjects(E2eeCatalog catalog)
+    {
+        var result = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var entry in catalog.Files.Values)
+        {
+            for (int i = 0; i < entry.ChunkCount; i++)
+                result.Add(i < entry.ChunkObjectIds.Count && !string.IsNullOrWhiteSpace(entry.ChunkObjectIds[i])
+                    ? entry.ChunkObjectIds[i] : entry.FileId);
+            if (entry.PendingChunks is not null)
+                foreach (var pending in entry.PendingChunks.Values)
+                    result.Add(pending.ObjectId);
         }
         return result;
     }

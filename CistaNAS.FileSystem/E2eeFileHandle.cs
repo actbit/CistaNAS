@@ -29,6 +29,11 @@ public sealed class E2eeFileHandle : IAsyncDisposable, IDisposable
     private int _retainedChunkCount;
     private bool _closed;
     private bool _commitUnconfirmed;
+    private PendingSave? _pendingSave;
+    private bool _saveConflict;
+    private Guid? _openedSaveEpoch;
+    private sealed record PendingSave(Guid Id, string FileId, string Lease, long Length, int Count,
+        long ExpectedGeneration, long? ExpectedRevision, Guid? AuthorityEpoch);
 
     internal E2eeFileHandle(E2eeFileSystem fs, string path, string name, string? parentDirectoryId,
         E2eeFileEntry? entry, bool writable, bool truncateAtOpen)
@@ -39,6 +44,7 @@ public sealed class E2eeFileHandle : IAsyncDisposable, IDisposable
         _parentDirectoryId = parentDirectoryId;
         _entry = entry?.CopyForHandle();
         _writable = writable;
+        _openedSaveEpoch = fs.Api.GetSaveAuthorityEpoch(fs.VolumeNameValue);
         _length = entry is null ? 0 : E2eeCrypto.ComputePlainSize(entry.EncryptedLength, entry.ChunkCount);
         _initialLength = _length;
         _initialChunkCount = entry?.ChunkCount ?? 0;
@@ -179,6 +185,7 @@ public sealed class E2eeFileHandle : IAsyncDisposable, IDisposable
         {
             ThrowIfClosed();
             if (buffer.Length == 0) return;
+            await ReconcilePendingSaveAsync();
             await EnsureCryptoAsync(ct);
             int sourceOffset = 0;
             while (sourceOffset < buffer.Length)
@@ -212,6 +219,7 @@ public sealed class E2eeFileHandle : IAsyncDisposable, IDisposable
         try
         {
             ThrowIfClosed();
+            await ReconcilePendingSaveAsync();
             await EnsureCryptoAsync(ct);
             long oldLength = _length;
             if (oldLength == length) return;
@@ -254,6 +262,7 @@ public sealed class E2eeFileHandle : IAsyncDisposable, IDisposable
 
     private async Task FlushUnderGateAsync(CancellationToken ct)
     {
+        if (await ReconcilePendingSaveAsync()) return;
         await EnsureCryptoAsync(ct);
         if (_entry is null) await PersistNewAsync(ct);
         else await PersistExistingAsync(ct);
@@ -373,6 +382,7 @@ public sealed class E2eeFileHandle : IAsyncDisposable, IDisposable
                     encryptedName, encryptedLength, chunkCount, 0, null, null, _parentDirectoryId);
             }
 
+            Guid? createSaveEpoch = _fs.Api.GetSaveAuthorityEpoch(_fs.VolumeNameValue);
             for (int index = 0; index < chunkCount; index++)
             {
                 byte[] chunk = _dirtyChunks[index];
@@ -387,7 +397,8 @@ public sealed class E2eeFileHandle : IAsyncDisposable, IDisposable
             long? generation;
             try
             {
-                generation = await _fs.Api.FinalizeNewFileAsync(_fs.VolumeNameValue, fileId, encryptedLength, lease!, chunkCount, revision);
+                generation = await _fs.Api.FinalizeNewFileAsync(_fs.VolumeNameValue, fileId, encryptedLength, lease!, chunkCount, revision,
+                    _fs.Api.SupportsSaveReceipts(_fs.VolumeNameValue) ? Guid.NewGuid() : null, createSaveEpoch);
             }
             catch (HttpRequestException ex) when (ex.StatusCode == System.Net.HttpStatusCode.Conflict)
             {
@@ -395,6 +406,7 @@ public sealed class E2eeFileHandle : IAsyncDisposable, IDisposable
                 throw;
             }
             _commitUnconfirmed = false;
+            _openedSaveEpoch = createSaveEpoch;
             _entry = new E2eeFileEntry
             {
                 FileId = fileId,
@@ -436,6 +448,12 @@ public sealed class E2eeFileHandle : IAsyncDisposable, IDisposable
     {
         string fileId = _entry!.FileId;
         var remote = await _fs.FindRemoteFileAsync(fileId, ct);
+        bool usesReceipts = _fs.Api.SupportsSaveReceipts(_fs.VolumeNameValue);
+        Guid? currentSaveEpoch = _fs.Api.GetSaveAuthorityEpoch(_fs.VolumeNameValue);
+        if (_openedSaveEpoch != currentSaveEpoch)
+            throw new IOException("Catalog authority changed after this file was opened. Reopen it before writing.");
+        if (usesReceipts && (remote is null || remote.ContentGeneration != _entry.ContentGeneration))
+            throw new IOException("The file changed after this handle was opened.");
         if (remote is not null)
         {
             if (_fs.Api.IsGroupTransportVolume(_fs.VolumeNameValue) && remote.ContentGeneration != _entry.ContentGeneration)
@@ -481,15 +499,59 @@ public sealed class E2eeFileHandle : IAsyncDisposable, IDisposable
             expectedRevision = snapshot.Revision;
             committedGeneration = checked(snapshot.Revision + 1);
         }
+        if (usesReceipts)
+        {
+            _pendingSave = new(Guid.NewGuid(), fileId, lease, encryptedLength, chunkCount,
+                _entry.ContentGeneration, expectedRevision, currentSaveEpoch);
+            await ReconcilePendingSaveAsync();
+            return;
+        }
         long? generation = await _fs.Api.FinalizeFileAsync(_fs.VolumeNameValue, fileId, encryptedLength, lease, chunkCount, expectedRevision);
         _entry.EncryptedLength = encryptedLength;
         _entry.ChunkCount = chunkCount;
-        _entry.ContentGeneration = committedGeneration ?? generation ?? _entry.ContentGeneration;
+        _entry.ContentGeneration = generation ?? committedGeneration ?? _entry.ContentGeneration;
         _entry.ModifiedAt = DateTimeOffset.UtcNow;
         _initialLength = _length;
         _initialChunkCount = _retainedChunkCount = chunkCount;
         ClearDirtyChunks();
         _fs.InvalidateCatalog();
+    }
+
+    // The flush gate serializes this with writes and truncation. A failed response
+    // keeps the same operation and all dirty bytes; no subsequent write can alter
+    // the retained save before the server confirms it.
+    private async Task<bool> ReconcilePendingSaveAsync()
+    {
+        if (_saveConflict) throw new IOException("The previous save conflicts with the current file. Reopen it before writing.");
+        if (_pendingSave is not { } pending) return false;
+        long? generation;
+        try
+        {
+            generation = await _fs.Api.FinalizeFileAsync(_fs.VolumeNameValue, pending.FileId, pending.Length,
+                pending.Lease, pending.Count, pending.ExpectedRevision, pending.Id, pending.ExpectedGeneration, pending.AuthorityEpoch);
+        }
+        catch (E2eeSaveAuthorityChangedException)
+        {
+            _saveConflict = true;
+            throw;
+        }
+        catch (HttpRequestException ex) when (ex.StatusCode == System.Net.HttpStatusCode.Conflict)
+        {
+            _saveConflict = true;
+            throw;
+        }
+        if (generation is null)
+            throw new IOException("The server did not confirm the file generation.");
+        _entry!.EncryptedLength = pending.Length;
+        _entry.ChunkCount = pending.Count;
+        _entry.ContentGeneration = generation.Value;
+        _entry.ModifiedAt = DateTimeOffset.UtcNow;
+        _initialLength = _length;
+        _initialChunkCount = _retainedChunkCount = pending.Count;
+        _pendingSave = null;
+        ClearDirtyChunks();
+        _fs.InvalidateCatalog();
+        return true;
     }
 
     private string RequireLease()

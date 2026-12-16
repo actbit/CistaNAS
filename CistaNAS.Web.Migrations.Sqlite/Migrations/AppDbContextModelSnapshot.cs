@@ -150,7 +150,15 @@ namespace CistaNAS.Web.Migrations.Sqlite.Migrations
                         .HasMaxLength(64)
                         .HasColumnType("TEXT");
 
+                    b.Property<long?>("AuthorityBaselineRevision")
+                        .HasColumnType("INTEGER");
+
+                    b.Property<Guid?>("AuthorityEpoch")
+                        .IsConcurrencyToken()
+                        .HasColumnType("TEXT");
+
                     b.Property<long>("CatalogRevision")
+                        .IsConcurrencyToken()
                         .HasColumnType("INTEGER");
 
                     b.Property<string>("SourceSha256")
@@ -226,6 +234,37 @@ namespace CistaNAS.Web.Migrations.Sqlite.Migrations
                     b.HasKey("ImportId", "IsDirectory", "EntryId");
 
                     b.ToTable("E2eeCatalogImportedEntries", (string)null);
+                });
+
+            modelBuilder.Entity("CistaNAS.Web.Identity.E2eeCatalogSaveReceipt", b =>
+                {
+                    b.Property<string>("ImportId")
+                        .HasMaxLength(64)
+                        .HasColumnType("TEXT");
+
+                    b.Property<string>("OperationId")
+                        .HasMaxLength(32)
+                        .HasColumnType("TEXT");
+
+                    b.Property<long>("CommittedGeneration")
+                        .HasColumnType("INTEGER");
+
+                    b.Property<string>("EntryId")
+                        .IsRequired()
+                        .HasMaxLength(128)
+                        .HasColumnType("TEXT");
+
+                    b.Property<long>("ExpectedGeneration")
+                        .HasColumnType("INTEGER");
+
+                    b.Property<string>("RequestSha256")
+                        .IsRequired()
+                        .HasMaxLength(64)
+                        .HasColumnType("TEXT");
+
+                    b.HasKey("ImportId", "OperationId");
+
+                    b.ToTable("E2eeCatalogSaveReceipts", (string)null);
                 });
 
             modelBuilder.Entity("CistaNAS.Web.Identity.GroupEntity", b =>
@@ -392,6 +431,15 @@ namespace CistaNAS.Web.Migrations.Sqlite.Migrations
                 {
                     b.HasOne("CistaNAS.Web.Identity.E2eeCatalogImport", null)
                         .WithMany("Entries")
+                        .HasForeignKey("ImportId")
+                        .OnDelete(DeleteBehavior.Cascade)
+                        .IsRequired();
+                });
+
+            modelBuilder.Entity("CistaNAS.Web.Identity.E2eeCatalogSaveReceipt", b =>
+                {
+                    b.HasOne("CistaNAS.Web.Identity.E2eeCatalogImport", null)
+                        .WithMany()
                         .HasForeignKey("ImportId")
                         .OnDelete(DeleteBehavior.Cascade)
                         .IsRequired();

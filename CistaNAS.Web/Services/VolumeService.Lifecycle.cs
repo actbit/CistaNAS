@@ -241,6 +241,8 @@ public sealed partial class VolumeService
     /// <summary>ボリュームを削除する。username が非 null の場合はオーナーまたは admin のみ実行可能。</summary>
     public Task DeleteVolumeAsync(string name, string? username = null, bool isAdmin = false)
     {
+        if (string.Equals(_options.Value.Database.E2eeRehearsalVolume, name, StringComparison.Ordinal))
+            throw new VolumeException("The E2EE database rehearsal volume cannot be deleted.");
         ValidateStorageName(name);
         return UnderMountGateAsync(async () =>
         {
@@ -259,6 +261,9 @@ public sealed partial class VolumeService
                 existingHeader = await LoadHeaderIfExistsAsync(name);
             }
             // 新規 I/O の受付を停止してから TryRemove（レースによる use-after-dispose 防止）
+            if (existingHeader is { IsE2ee: true } && _dbCatalog is not null)
+                await _dbCatalog.RequireLegacyCatalogForDeletionAsync(name, existingHeader);
+
             if (_mounted.TryGetValue(name, out var closing))
                 closing.IoTracker.Close();
 

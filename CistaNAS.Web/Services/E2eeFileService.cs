@@ -36,6 +36,7 @@ public sealed class E2eeFileService
     private readonly IChunkStore _chunkStore;
     private readonly E2eeWriteLeaseService _leases;
     private readonly E2eeCatalogSnapshots? _snapshots;
+    private readonly E2eeCatalogDbRouter? _dbCatalog;
     private static readonly TimeSpan AbandonedUploadGrace = TimeSpan.FromMinutes(2);
 
     /// <summary>ファイル単位の読み書きゲート。ダウンロード中の上書き・削除を防止。</summary>
@@ -43,7 +44,7 @@ public sealed class E2eeFileService
     private static readonly ConcurrentDictionary<string, SemaphoreSlim> _volumeGates = new(StringComparer.Ordinal);
 
     public E2eeFileService(VolumeService volumeService, IStorageProvider storage, IChunkStore chunkStore, IOptions<CistaNasOptions> options,
-        E2eeCatalogSnapshots? snapshots = null)
+        E2eeCatalogSnapshots? snapshots = null, E2eeCatalogDbRouter? dbCatalog = null)
     {
         _volumeService = volumeService;
         _storage = storage;
@@ -51,9 +52,13 @@ public sealed class E2eeFileService
         _leases = new E2eeWriteLeaseService(storage);
         _ = options;
         _snapshots = snapshots;
+        _dbCatalog = dbCatalog;
     }
 
     /// <summary>E2EE ボリュームのヘッダを取得。E2EE でなければ例外。</summary>
+    public bool UsesSaveReceipts(string volumeName) => _dbCatalog?.Targets(volumeName) == true;
+    internal Guid? SaveAuthorityEpoch(string volumeName) => UsesSaveReceipts(volumeName) ? _dbCatalog!.MountedFence(volumeName).Epoch : null;
+
     private VolumeHeader GetE2eeHeader(string volumeName)
     {
         var (header, _) = _volumeService.GetMountedKeys(volumeName);
@@ -317,7 +322,7 @@ public sealed class E2eeFileService
                     {
                         // A failed response can follow an accepted PUT. This generation
                         // has never been published, so attempt cleanup independently of ct.
-                        try { await _chunkStore.DeleteChunksWithRetryAsync(volumeName, newChunkObjectId, CancellationToken.None); }
+                        try { await DeleteChunkObjectsUnlessRehearsingAsync(volumeName, newChunkObjectId, CancellationToken.None); }
                         catch { }
                         throw;
                     }
@@ -392,7 +397,7 @@ public sealed class E2eeFileService
                     && !entry.ChunkObjectIds.Contains(supersededPendingId, StringComparer.Ordinal)
                     && !entry.PendingChunks!.Values.Any(p => p.ObjectId == supersededPendingId))
                 {
-                    try { await _chunkStore.DeleteChunksWithRetryAsync(volumeName, supersededPendingId, CancellationToken.None); }
+                    try { await DeleteChunkObjectsUnlessRehearsingAsync(volumeName, supersededPendingId, CancellationToken.None); }
                     catch { }
                 }
             }
@@ -415,7 +420,7 @@ public sealed class E2eeFileService
 
         try
         {
-            var catalog = await LoadCatalogAsync(volumeName, ct);
+            var catalog = await LoadCatalogAsync(volumeName, ct, fileId);
 
             if (!catalog.Files.TryGetValue(fileId, out var entry))
                 throw new FileServiceException($"ファイル '{fileId}' が見つかりません。");
@@ -458,7 +463,7 @@ public sealed class E2eeFileService
         await volGate.WaitAsync(ct);
         try
         {
-            var catalog = await LoadCatalogAsync(volumeName, ct);
+            var catalog = await LoadCatalogAsync(volumeName, ct, fileId);
 
             if (!catalog.Files.TryGetValue(fileId, out var entry))
                 return (null, 0);
@@ -488,7 +493,7 @@ public sealed class E2eeFileService
     }
 
     /// <summary>アップロード完了を確定。</summary>
-    public async Task<long> FinalizeFileAsync(string volumeName, string fileId, E2eeFinalizeFileRequest request, CancellationToken ct = default, string? leaseToken = null)
+    public async Task<long> FinalizeFileAsync(string volumeName, string fileId, E2eeFinalizeFileRequest request, CancellationToken ct = default, string? leaseToken = null, string? actor = null)
     {
         var header = GetE2eeHeader(volumeName);
         // ボリュームゲートでカタログ R-M-W を直列化 (H-9)
@@ -500,6 +505,27 @@ public sealed class E2eeFileService
             var gate = _fileGates.GetOrAdd((volumeName, fileId), _ => new AsyncFileGate());
             using (await gate.EnterWriteAsync(ct))
             {
+                bool dbMode = _dbCatalog?.Targets(volumeName) == true;
+                string? catalogId = null, requestSha = null;
+                E2eeCatalogDbFence? fence = null;
+                if (dbMode)
+                {
+                    if (request.OperationId is not Guid operation || operation == Guid.Empty
+                        || request.ExpectedContentGeneration is not long generation || generation < 0
+                        || string.IsNullOrEmpty(actor) || string.IsNullOrEmpty(leaseToken))
+                        throw new FileServiceException("DB rehearsal requires a save ID, the expected file generation and an authenticated lease.");
+                    catalogId = _dbCatalog!.RequireCatalogId(volumeName, header.VolumeId);
+                    fence = _dbCatalog.MountedFence(volumeName);
+                    if (request.ExpectedAuthorityEpoch != fence.Value.Epoch)
+                        throw new E2eeSaveAuthorityChangedException();
+                    requestSha = E2eeCatalogDbCommit.RequestFingerprint(_dbCatalog.RecoveryScope(fence.Value), catalogId,
+                        fileId, actor, LeaseHash(leaseToken)!, generation, request.ActualEncryptedLength,
+                        request.ChunkCount, request.ExpectedRevision);
+                    long? recorded = await _dbCatalog.UseAsync(db => E2eeCatalogDbCommit.FindAsync(db,
+                        catalogId, fileId, operation, generation, requestSha, ct, fence));
+                    if (recorded.HasValue) return recorded.Value;
+                }
+
                 var catalog = await LoadCatalogAsync(volumeName, ct);
                 if (request.ExpectedRevision is long expected && expected != catalog.Revision)
                     throw new E2eeCatalogConflictException("カタログが変更されました。再読込してください。");
@@ -507,6 +533,8 @@ public sealed class E2eeFileService
                     throw new FileServiceException($"ファイル '{fileId}' が見つかりません。");
 
                 EnsureFileCanBeUpdated(header, entry);
+                if (dbMode && entry.ContentGeneration != request.ExpectedContentGeneration)
+                    throw new E2eeCatalogConflictException("The file generation changed before publication.");
 
                 bool contentChanged = entry.UploadPending
                     || entry.PendingChunks is { Count: > 0 }
@@ -585,11 +613,18 @@ public sealed class E2eeFileService
                     if (entry.ChunkObjectIds.Count > newCc) entry.ChunkObjectIds.RemoveRange(newCc, entry.ChunkObjectIds.Count - newCc);
                 }
 
+                if (dbMode)
+                {
+                    var replacement = E2eeCatalogDbSnapshot.EncodeFile(catalogId!, entry);
+                    return await _dbCatalog!.UseAsync(db => E2eeCatalogDbCommit.PublishAsync(db,
+                        catalogId!, fileId, request.OperationId!.Value, request.ExpectedContentGeneration!.Value,
+                        requestSha!, replacement, ct, fence));
+                }
                 await SaveCatalogAsync(volumeName, catalog, ct);
 
                 foreach (string objectId in removedObjectIds.Distinct(StringComparer.Ordinal))
                 {
-                    try { await _chunkStore.DeleteChunksWithRetryAsync(volumeName, objectId, CancellationToken.None); }
+                    try { await DeleteChunkObjectsUnlessRehearsingAsync(volumeName, objectId, CancellationToken.None); }
                     catch { /* 切り詰めは公開済み。旧世代の削除はベストエフォート。 */ }
                 }
                 return entry.ContentGeneration;
@@ -904,7 +939,7 @@ public sealed class E2eeFileService
             {
                 // The replacement is visible. Keep the catalog and file locks
                 // until cleanup finishes so reuse of this ID cannot race it.
-                try { await _chunkStore.DeleteChunksWithRetryAsync(volumeName, targetId, CancellationToken.None); }
+                try { await DeleteChunkObjectsUnlessRehearsingAsync(volumeName, targetId, CancellationToken.None); }
                 catch (Exception ex) { System.Diagnostics.Trace.TraceWarning("Replaced file cleanup failed: {0}", ex.Message); }
             }
         }
@@ -1161,7 +1196,7 @@ public sealed class E2eeFileService
                 // Prefix deletion includes all chunk generations under this ID.
                 // Keep both locks until it finishes; otherwise a new creation
                 // can upload chunks that this older deletion then removes.
-                await _chunkStore.DeleteChunksWithRetryAsync(volumeName, fileId, ct);
+                await DeleteChunkObjectsUnlessRehearsingAsync(volumeName, fileId, ct);
             }
         }
         finally
@@ -1236,13 +1271,15 @@ public sealed class E2eeFileService
 
     private async Task<E2eeCatalog> LoadCatalogForListingAsync(string volumeName, VolumeHeader header, CancellationToken ct)
     {
+        if (_dbCatalog?.Targets(volumeName) == true) return await LoadCatalogAsync(volumeName, ct);
         string? key = SnapshotKey(volumeName, header);
         if (key is null) return await LoadCatalogAsync(volumeName, ct);
 
+        await ValidateLegacyReadAsync(volumeName, ct);
         E2eeCatalog? verified = null;
         var snapshot = await _snapshots!.ReadAsync(key, async deadline =>
         {
-            byte[] json = await ReadCatalogBytesAsync(volumeName, deadline);
+            byte[] json = await ReadCatalogBytesAsync(volumeName, deadline, authorityAlreadyChecked: true);
             return E2eeCatalogSnapshot.Create(ParseCatalog(json).Revision, json);
         }, candidate =>
         {
@@ -1258,17 +1295,30 @@ public sealed class E2eeFileService
         return verified ?? ParseCatalog(snapshot.Json);
     }
 
-    private async Task<E2eeCatalog> LoadCatalogAsync(string volumeName, CancellationToken ct)
-        => ParseCatalog(await ReadCatalogBytesAsync(volumeName, ct));
-
-    private async Task<byte[]> ReadCatalogBytesAsync(string volumeName, CancellationToken ct)
+    private async Task<E2eeCatalog> LoadCatalogAsync(string volumeName, CancellationToken ct, string? fileId = null)
     {
+        if (_dbCatalog?.Targets(volumeName) == true)
+        {
+            string id = _dbCatalog.RequireCatalogId(volumeName, GetE2eeHeader(volumeName).VolumeId);
+            return await _dbCatalog.UseAsync(db => E2eeCatalogDbSnapshot.LoadAsync(db, id, ct,
+                includeStaging: true, fence: _dbCatalog.MountedFence(volumeName), fileId: fileId));
+        }
+        return ParseCatalog(await ReadCatalogBytesAsync(volumeName, ct));
+    }
+
+    private async Task<byte[]> ReadCatalogBytesAsync(string volumeName, CancellationToken ct, bool authorityAlreadyChecked = false)
+    {
+        if (!authorityAlreadyChecked) await ValidateLegacyReadAsync(volumeName, ct);
         byte[]? data = await _storage.ReadAsync($"{volumeName}/catalog-e2ee.json", ct);
         if (data is null)
             throw new InvalidDataException(
                 $"E2EE ボリューム '{volumeName}' のカタログが見つかりません。空カタログとして扱わず、バックアップから復元してください。");
         return data;
     }
+
+    private Task ValidateLegacyReadAsync(string volumeName, CancellationToken ct)
+        => _dbCatalog is not null && _volumeService.TryGetMountedHeader(volumeName) is { } header
+            ? _dbCatalog.RequireLegacyAccessAsync(volumeName, header, ct) : Task.CompletedTask;
 
     private static E2eeCatalog ParseCatalog(byte[] data)
     {
@@ -1288,6 +1338,16 @@ public sealed class E2eeFileService
 
     private async Task SaveCatalogAsync(string volumeName, E2eeCatalog catalog, CancellationToken ct)
     {
+        if (_dbCatalog?.Targets(volumeName) == true)
+        {
+            string id = _dbCatalog.RequireCatalogId(volumeName, GetE2eeHeader(volumeName).VolumeId);
+            await _dbCatalog.UseAsync(async db =>
+            {
+                await E2eeCatalogDbStore.SaveAsync(db, id, catalog, ct, _dbCatalog.MountedFence(volumeName));
+                return true;
+            });
+            return;
+        }
         catalog.Revision = checked(catalog.Revision + 1);
         using var ms = new MemoryStream();
         JsonSerializer.Serialize(ms, catalog, JsonOptions);
@@ -1429,6 +1489,10 @@ public sealed class E2eeFileService
     /// E2EE カタログ保存の結果が不明な場合の安全側の回収。
     /// 可視チャンクだけでなく PendingChunks も参照として扱う。
     /// </summary>
+    private Task DeleteChunkObjectsUnlessRehearsingAsync(string volumeName, string objectId, CancellationToken ct)
+        => _dbCatalog?.Targets(volumeName) == true ? Task.CompletedTask
+            : _chunkStore.DeleteChunksWithRetryAsync(volumeName, objectId, ct);
+
     private async Task DeleteChunkObjectIfUnreferencedAsync(string volumeName, string objectId)
     {
         try
@@ -1440,7 +1504,7 @@ public sealed class E2eeFileService
                     string.Equals(p.ObjectId, objectId, StringComparison.Ordinal)) ?? false));
             if (referenced) return;
 
-            await _chunkStore.DeleteChunksWithRetryAsync(volumeName, objectId, CancellationToken.None);
+            await DeleteChunkObjectsUnlessRehearsingAsync(volumeName, objectId, CancellationToken.None);
         }
         catch
         {
@@ -1449,7 +1513,20 @@ public sealed class E2eeFileService
         }
     }
 
-    private Task<IDisposable> AcquireCatalogLockAsync(string volumeName, CancellationToken ct)
-        => _storage.AcquireLockAsync($"catalog-e2ee/{Uri.EscapeDataString(volumeName)}", ct);
+    private async Task<IDisposable> AcquireCatalogLockAsync(string volumeName, CancellationToken ct)
+    {
+        var guard = await _storage.AcquireLockAsync($"catalog-e2ee/{Uri.EscapeDataString(volumeName)}", ct);
+        try
+        {
+            if (_dbCatalog is not null)
+                await _dbCatalog.RequireLegacyAccessAsync(volumeName, GetE2eeHeader(volumeName), ct);
+            return guard;
+        }
+        catch
+        {
+            guard.Dispose();
+            throw;
+        }
+    }
 
 }

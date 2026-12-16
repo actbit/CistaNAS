@@ -100,10 +100,13 @@ public sealed partial class VolumeService
             if (_mounted.ContainsKey(name))
                 return ToInfo(name, header, true);
 
+            if (_dbCatalog is not null)
+                await _dbCatalog.ValidateMountAsync(name, header);
+
             MountInternalChunked(name, header, masterKey: null);
 
             // クラッシュ復旧: 未コミットジャーナルがあればカタログを修復してクリア
-            await RecoverMountedVolumeAsync(name);
+            if (_dbCatalog?.Targets(name) != true) await RecoverMountedVolumeAsync(name);
 
             return ToInfo(name, header, true);
         });

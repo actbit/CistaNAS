@@ -38,6 +38,7 @@ public sealed class AutoBackupService : BackgroundService
     private readonly string? _excludedSourcePrefix;
     private readonly string? _volumeDataSourcePrefix;
     private readonly TimeSpan _interval;
+    private readonly E2eeCatalogDbRouter? _dbCatalog;
 
     private DateTimeOffset? _lastAttemptAt;
     private DateTimeOffset? _lastSuccessfulBackupAt;
@@ -59,6 +60,7 @@ public sealed class AutoBackupService : BackgroundService
         _options = options.Value;
         _cloudSqliteSync = services.GetService(typeof(CloudSqliteSync)) as CloudSqliteSync;
         _volumeService = services.GetService(typeof(VolumeService)) as VolumeService;
+        _dbCatalog = services.GetService(typeof(E2eeCatalogDbRouter)) as E2eeCatalogDbRouter;
         _logger = logger;
 
         _dataRoot = Path.GetFullPath(_options.DataRoot);
@@ -77,7 +79,8 @@ public sealed class AutoBackupService : BackgroundService
     }
 
     /// <summary>自動バックアップが設定上有効か。</summary>
-    public bool IsEnabled => _options.Backup.Enabled && _destination is not null;
+    public bool IsEnabled => !E2eeCatalogDbRouter.Configured(_options.Database)
+        && _options.Backup.Enabled && _destination is not null;
 
     /// <summary>管理画面/API向けの現在状態。</summary>
     public AutoBackupStatus GetStatus()
@@ -209,6 +212,10 @@ public sealed class AutoBackupService : BackgroundService
                 : await _volumeService.AcquireBackupLockAsync(ct);
             using var backupLock = await _storage.AcquireLockAsync(BackupLockName, ct);
             IReadOnlyList<string> blobs = await _storage.ListAsync(ct: ct);
+            if (blobs.Any(path => NormalizeBlobPath(path).EndsWith("/" + E2eeCatalogDbCutover.MarkerName,
+                    StringComparison.Ordinal)))
+                throw new InvalidOperationException("A DB E2EE catalog requires a verified database/object backup pair.");
+            if (_dbCatalog is not null) await _dbCatalog.RequireLegacyBackupAsync(ct);
             string? localDatabasePath = GetLocalDatabasePath();
             string? localDatabaseRelativePath = GetLocalDatabaseRelativePath();
 

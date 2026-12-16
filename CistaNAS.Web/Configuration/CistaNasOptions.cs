@@ -79,8 +79,20 @@ public sealed class NetworkOptions
 }
 
 /// <summary>ユーザー/グループDBのプロバイダ設定。</summary>
+public sealed class E2eeAuthorityVolumeOptions
+{
+    public string Name { get; set; } = "";
+    public string VolumeId { get; set; } = "";
+    public string Epoch { get; set; } = "";
+}
+
 public sealed class DatabaseOptions
 {
+    public List<E2eeAuthorityVolumeOptions> E2eeAuthoritativeVolumes { get; set; } = [];
+    public bool E2eeManualPairedBackups { get; set; }
+    public string? E2eeRehearsalVolume { get; set; }
+    public string? E2eeRehearsalVolumeId { get; set; }
+
     /// <summary>"sqlite" | "postgresql" | "s3" | "azureblob" | "gcs"。</summary>
     public string Provider { get; set; } = "sqlite";
 

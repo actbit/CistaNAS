@@ -97,9 +97,11 @@ public sealed class V7FilePersistenceTests
             }
             if (p.EndsWith("/finalize"))
             {
-                await srv.FinalizeFileAsync(name, user, id, (await req.Content!.ReadFromJsonAsync<E2eeFinalizeFileRequest>())!, token);
+                long generation = await srv.FinalizeFileAsync(name, user, id, (await req.Content!.ReadFromJsonAsync<E2eeFinalizeFileRequest>())!, token);
                 if (LoseFinalizeResponse) throw new TaskCanceledException("Response timed out");
-                return Json(new { });
+                var response = Json(new { });
+                response.Headers.Add(E2eeTransferProtocol.ContentGenerationHeader, generation.ToString(CultureInfo.InvariantCulture));
+                return response;
             }
             int i = int.Parse(p.Split('/').Last());
             if (p.Contains("chunk-hash"))
@@ -183,8 +185,9 @@ public sealed class V7FilePersistenceTests
         Assert.Equal(3, adapter.Transfers);
         Assert.Equal(2, adapter.HashChecks);
         var staged = await srv.ListEntriesAsync(name, user);
-        await api.FinalizeFileAsync(vol.Name, fileId, 44, lease, 1, staged.Revision);
+        long? generation = await api.FinalizeFileAsync(vol.Name, fileId, 44, lease, 1, staged.Revision);
         var confirmed = await srv.ListEntriesAsync(name, user);
+        Assert.Equal(Assert.Single(confirmed.Files).ContentGeneration, generation);
         await Assert.ThrowsAsync<E2eeCatalogConflictException>(() => api.AbortUploadAsync(vol.Name, fileId, lease));
         adapter.BeforeNextTransfer = () => keys.RotateIfInitializedAsync(name);
         var chunk = browser ? await wasm.DownloadChunkAsync(vol.Name, fileId, 0) : await api.DownloadChunkAsync(vol.Name, fileId, 0);

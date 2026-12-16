@@ -155,7 +155,15 @@ namespace CistaNAS.Web.Migrations.PostgreSql.Migrations
                         .HasMaxLength(64)
                         .HasColumnType("character varying(64)");
 
+                    b.Property<long?>("AuthorityBaselineRevision")
+                        .HasColumnType("bigint");
+
+                    b.Property<Guid?>("AuthorityEpoch")
+                        .IsConcurrencyToken()
+                        .HasColumnType("uuid");
+
                     b.Property<long>("CatalogRevision")
+                        .IsConcurrencyToken()
                         .HasColumnType("bigint");
 
                     b.Property<string>("SourceSha256")
@@ -231,6 +239,37 @@ namespace CistaNAS.Web.Migrations.PostgreSql.Migrations
                     b.HasKey("ImportId", "IsDirectory", "EntryId");
 
                     b.ToTable("E2eeCatalogImportedEntries", (string)null);
+                });
+
+            modelBuilder.Entity("CistaNAS.Web.Identity.E2eeCatalogSaveReceipt", b =>
+                {
+                    b.Property<string>("ImportId")
+                        .HasMaxLength(64)
+                        .HasColumnType("character varying(64)");
+
+                    b.Property<string>("OperationId")
+                        .HasMaxLength(32)
+                        .HasColumnType("character varying(32)");
+
+                    b.Property<long>("CommittedGeneration")
+                        .HasColumnType("bigint");
+
+                    b.Property<string>("EntryId")
+                        .IsRequired()
+                        .HasMaxLength(128)
+                        .HasColumnType("character varying(128)");
+
+                    b.Property<long>("ExpectedGeneration")
+                        .HasColumnType("bigint");
+
+                    b.Property<string>("RequestSha256")
+                        .IsRequired()
+                        .HasMaxLength(64)
+                        .HasColumnType("character varying(64)");
+
+                    b.HasKey("ImportId", "OperationId");
+
+                    b.ToTable("E2eeCatalogSaveReceipts", (string)null);
                 });
 
             modelBuilder.Entity("CistaNAS.Web.Identity.GroupEntity", b =>
@@ -405,6 +444,15 @@ namespace CistaNAS.Web.Migrations.PostgreSql.Migrations
                 {
                     b.HasOne("CistaNAS.Web.Identity.E2eeCatalogImport", null)
                         .WithMany("Entries")
+                        .HasForeignKey("ImportId")
+                        .OnDelete(DeleteBehavior.Cascade)
+                        .IsRequired();
+                });
+
+            modelBuilder.Entity("CistaNAS.Web.Identity.E2eeCatalogSaveReceipt", b =>
+                {
+                    b.HasOne("CistaNAS.Web.Identity.E2eeCatalogImport", null)
+                        .WithMany()
                         .HasForeignKey("ImportId")
                         .OnDelete(DeleteBehavior.Cascade)
                         .IsRequired();
