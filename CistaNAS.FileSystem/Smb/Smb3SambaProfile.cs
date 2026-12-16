@@ -6,7 +6,11 @@ internal static class Smb3SambaProfile
     internal const string MountDirectory = "mount";
     internal const string ShareName = "cistanas";
 
-    internal static string Render(string sessionDirectory, string unixUser, int port, bool readOnly)
+    internal static string SessionShare(Guid sessionId)
+        => sessionId == Guid.Empty ? throw new ArgumentException("A session ID is required.", nameof(sessionId))
+            : $"cista-{sessionId:N}";
+
+    internal static string Render(string sessionDirectory, string unixUser, int port, bool readOnly, Guid? sessionId = null)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(sessionDirectory);
         ArgumentException.ThrowIfNullOrWhiteSpace(unixUser);
@@ -55,7 +59,7 @@ internal static class Smb3SambaProfile
             log file = {state}/run/smbd.log
             max log size = 128
 
-            [{ShareName}]
+            [{(sessionId is Guid id ? SessionShare(id) : ShareName)}]
             path = {state}/{MountDirectory}
             valid users = {unixUser}
             guest ok = no

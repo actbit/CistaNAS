@@ -232,10 +232,12 @@ public sealed class LinuxFuseMountTests
             foreach (string directory in new[] { "private", "state", "cache", "lock", "run" })
                 Directory.CreateDirectory(Path.Combine(state, directory));
             string config = Path.Combine(state, "smb.conf");
-            string body = Smb3SambaProfile.Render(state, user, port, readOnly: true);
+            var session = Guid.NewGuid();
+            string share = Smb3SambaProfile.SessionShare(session);
+            string body = Smb3SambaProfile.Render(state, user, port, readOnly: true, session);
             await File.WriteAllTextAsync(config, body);
             var encryption = await RunSambaCommandAsync("testparm",
-                ["-s", "--section-name=cistanas", "--parameter-name=server smb encrypt", config]);
+                ["-s", $"--section-name={share}", "--parameter-name=server smb encrypt", config]);
             Assert.Equal(0, encryption.Code);
             Assert.Contains("required", encryption.Output, StringComparison.OrdinalIgnoreCase);
             var canTraverse = await RunSambaCommandAsync("sudo", ["-n", "stat", "--", mountPoint.FullName]);
@@ -281,6 +283,10 @@ public sealed class LinuxFuseMountTests
                 Assert.Equal(SHA256.HashData(Fixture.Payload),
                     SHA256.HashData(await File.ReadAllBytesAsync(Path.Combine(state, "download"))));
                 Assert.True(fixture.FirstChunkRequested.Task.IsCompletedSuccessfully);
+                var write = await Client("encrypt", "SMB3_11", "SMB3_11",
+                    $"put {state}/download forbidden.bin", password);
+                Assert.False(File.Exists(Path.Combine(mountPoint.FullName, "forbidden.bin")));
+                Assert.Matches("(?i)NT_STATUS_(ACCESS_DENIED|MEDIA_WRITE_PROTECTED)", write.Output);
 
                 var smb2 = await Client("sign", "SMB2_10", "SMB2_10", "ls", password);
                 Assert.NotEqual(0, smb2.Code);
@@ -328,7 +334,7 @@ public sealed class LinuxFuseMountTests
                     ? ["--option=client signing=required", "--option=client smb encrypt=off",
                         "--option=client smb3 encryption algorithms=-AES-128-GCM -AES-128-CCM -AES-256-GCM -AES-256-CCM"]
                     : [$"--client-protection={protection}"];
-                return RunSambaCommandAsync("smbclient", ["//127.0.0.1/cistanas", "-p", $"{port}",
+                return RunSambaCommandAsync("smbclient", [$"//127.0.0.1/{share}", "-p", $"{port}",
                     "-U", user, "--use-kerberos=off", .. protectionOptions,
                     $"--option=client min protocol={min}", $"--option=client max protocol={max}",
                     "-c", command], password: credential);
