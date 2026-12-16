@@ -344,7 +344,8 @@ public sealed partial class VolumeService : IAsyncDisposable
             wrapTypes,
             h.RequiresV5GroupTransport,
             h.RequiresV7GroupTransport,
-            h.UsesChaCha20Chunks);
+            h.UsesChaCha20Chunks,
+            Guid.TryParseExact(h.VolumeId, "N", out var id) && id != Guid.Empty ? id.ToString("N") : null);
     }
 
     private string VolumeDir(string name) => Path.Combine(_volumeDataPath, name);

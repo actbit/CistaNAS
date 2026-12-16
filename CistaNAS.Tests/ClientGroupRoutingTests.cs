@@ -27,7 +27,9 @@ public sealed class ClientGroupRoutingTests
         Assert.Contains(commonVolumes, volume => volume.Name == "group__team"
             && volume.RequiresV7GroupTransport);
         Assert.Contains(commonDetails, volume => volume.Name == "group__team"
-            && volume.RequiresV7GroupTransport);
+            && volume.RequiresV7GroupTransport
+            && volume.VolumeId == Guid.Parse("567830fae9a74b1a84c62b85a09a1475"));
+        Assert.Null(Assert.Single(commonDetails, volume => volume.Name == "legacy").VolumeId);
         Assert.Contains(browserVolumeList, volume => volume.Name == "group__team"
             && volume.RequiresV7GroupTransport);
 
@@ -105,6 +107,7 @@ public sealed class ClientGroupRoutingTests
         private static object GroupVolume() => new
         {
             name = "group__team",
+            volumeId = "567830fae9a74b1a84c62b85a09a1475",
             encrypted = true,
             encryptionMode = "group-e2ee",
             cipherAlgorithm = "aes-256-gcm",

@@ -90,6 +90,7 @@ public static class CistaNasApiClientVolumes
             result.Add(new VolumeDetail
             {
                 Name = volume.GetProperty("name").GetString()!,
+                VolumeId = ParseVolumeId(volume),
                 Encrypted = volume.TryGetProperty("encrypted", out var enc) && enc.GetBoolean(),
                 EncryptionMode = volume.TryGetProperty("encryptionMode", out var mode)
                     ? mode.GetString() ?? "server" : "server",
@@ -179,11 +180,16 @@ public static class CistaNasApiClientVolumes
         res.EnsureSuccessStatusCode();
     }
 
+    private static Guid? ParseVolumeId(JsonElement json)
+        => json.TryGetProperty("volumeId", out var value) && value.ValueKind == JsonValueKind.String
+           && Guid.TryParseExact(value.GetString(), "N", out var id) && id != Guid.Empty ? id : null;
+
     private static VolumeInfo ParseVolumeInfo(JsonElement json)
     {
         return new VolumeInfo
         {
             Name = json.GetProperty("name").GetString()!,
+            VolumeId = ParseVolumeId(json),
             Encrypted = json.TryGetProperty("encrypted", out var enc) && enc.GetBoolean(),
             EncryptionMode = json.TryGetProperty("encryptionMode", out var mode) ? mode.GetString() ?? "server" : "server",
             CipherAlgorithm = json.TryGetProperty("cipherAlgorithm", out var cipher) ? cipher.GetString() ?? "aes-256-xts" : "aes-256-xts",
@@ -203,6 +209,7 @@ public static class CistaNasApiClientVolumes
 public class VolumeInfo
 {
     public required string Name { get; set; }
+    public Guid? VolumeId { get; set; }
     public bool Encrypted { get; set; }
     public string EncryptionMode { get; set; } = "server";
     public string CipherAlgorithm { get; set; } = "aes-256-xts";

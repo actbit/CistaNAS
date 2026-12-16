@@ -37,7 +37,8 @@ public sealed record VolumeInfo(
     Dictionary<string, string>? UserWrapTypes = null,
     bool RequiresV5GroupTransport = false,
     bool RequiresV7GroupTransport = false,
-    bool UsesChaCha20Chunks = false);
+    bool UsesChaCha20Chunks = false,
+    string? VolumeId = null);
 
 /// <summary>ボリューム操作の業務エラー。</summary>
 public sealed class VolumeException : Exception

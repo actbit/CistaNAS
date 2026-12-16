@@ -287,6 +287,10 @@ internal sealed class LinuxE2eeFuseOperations : IFuseOperations, IFuseRenameWith
             try
             {
                 Wait(_adapter.TruncateAsync(handle, length));
+                // This path has no persistent handle and therefore gets no
+                // subsequent kernel flush callback. Report a finalize error here.
+                if (!_adapter.Options.CommitOnRelease)
+                    Wait(_adapter.FlushAsync(handle));
                 return PosixResult.Success;
             }
             finally

@@ -18,6 +18,8 @@ public sealed record E2eeFuseMountOptions
     public bool Foreground { get; init; } = true;
     /// <summary>Hold one catalog version per path while read-only handles are open.</summary>
     public bool PinOpenFileVersions { get; init; }
+    /// <summary>Legacy behavior. Transactional mounts disable this; only observable flushes publish.</summary>
+    public bool CommitOnRelease { get; init; } = true;
 }
 
 public sealed record E2eeFuseStat(
@@ -125,7 +127,7 @@ public sealed class E2eeFuseAdapter : IAsyncDisposable
             E2eeFileSystemEntry snapshot = handle.GetReadSnapshot();
             if (!TryPin(snapshot, handle.ContentGeneration))
             {
-                await handle.DisposeAsync();
+                await handle.CloseAsync(flush: false);
                 throw OpenVersionConflict();
             }
             pinnedPath = snapshot.Path;
@@ -161,7 +163,7 @@ public sealed class E2eeFuseAdapter : IAsyncDisposable
     public async Task ReleaseAsync(ulong handle)
     {
         if (!_handles.TryRemove(handle, out FuseHandle? open)) return;
-        try { await open.File.DisposeAsync(); }
+        try { await open.File.CloseAsync(flush: _options.CommitOnRelease); }
         finally
         {
             if (open.PinnedPath is { } path)
