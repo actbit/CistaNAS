@@ -23,6 +23,42 @@ public sealed class FileRangeVersionTests
         Assert.Equal("\"first\"", handler.LastIfMatch);
     }
 
+    [Fact]
+    public async Task FirstRangeRequestsAndValidatesTheVersionCapturedAtOpen()
+    {
+        using var handler = new RangeFixture(null, HttpStatusCode.PreconditionFailed);
+        using var http = new HttpClient(handler) { BaseAddress = new Uri("https://unit.test") };
+        var api = new CistaNasApiClient(http);
+        await Assert.ThrowsAsync<IOException>(() =>
+            api.DownloadFileRangeAsync("v", "p", 0, 2, version: new FileRangeVersion("\"previous\"")));
+        Assert.Equal("\"previous\"", handler.LastIfMatch);
+    }
+
+    [Fact]
+    public async Task LegacyMetadataProducesTheExistingServerTag()
+    {
+        var date = new DateTimeOffset(2026, 1, 2, 3, 4, 5, TimeSpan.Zero);
+        string source = FormattableString.Invariant($"{date.UtcTicks}:{date.UtcTicks}:32:9:legacy-object");
+        string expected = "\"legacy-" + Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(
+            System.Text.Encoding.UTF8.GetBytes(source))) + "\"";
+        using var http = new HttpClient(new LegacyListing(date)) { BaseAddress = new Uri("https://unit.test") };
+        var metadata = Assert.Single(await CistaNasApiClientFiles.ListFilesAsync(new CistaNasApiClient(http), "v"));
+        Assert.Equal(expected, metadata.ReadEntityTag);
+    }
+
+    private sealed class LegacyListing(DateTimeOffset date) : HttpMessageHandler
+    {
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct) =>
+            Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = JsonContent.Create(new { files = new[]
+                {
+                    new { name = "a.bin", offset = 32L, length = 9L, createdAt = date, modifiedAt = date,
+                        chunkObjectId = "legacy-object" }
+                } })
+            });
+    }
+
     private sealed class RangeFixture(string? secondTag, HttpStatusCode secondStatus) : HttpMessageHandler
     {
         private int _requests;
@@ -78,6 +114,35 @@ public sealed class FileRangeVersionApiTests(AspireFixture fixture)
             Assert.Equal(HttpStatusCode.PreconditionFailed, rejected.StatusCode);
             Assert.Equal(new byte[] { 7, 8 },
                 await fixture.Api.DownloadFileRangeAsync(volume, "sample.bin", 2, 2, version: new FileRangeVersion()));
+        }
+        finally
+        {
+            using var _ = await fixture.Http.DeleteAsync($"/api/v1/volumes/{volume}");
+        }
+    }
+
+    [Fact]
+    public async Task ListingVersionMatchesActualRangeAndRejectsFirstReadAfterRenameOver()
+    {
+        string volume = $"range-{Guid.NewGuid():N}";
+        using var create = await fixture.Http.PostAsJsonAsync("/api/v1/volumes/",
+            new { name = volume, password = "", encrypted = false });
+        create.EnsureSuccessStatusCode();
+        try
+        {
+            await fixture.Api.UploadFileAsync(volume, "original.bin", new byte[] { 1, 2 });
+            await fixture.Api.UploadFileAsync(volume, "staged.tmp", new byte[] { 3, 4 });
+            var entries = (await CistaNasApiClientFiles.ListFilesAsync(fixture.Api, volume)).ToDictionary(entry => entry.Name);
+            var pinned = new FileRangeVersion(entries["original.bin"].ReadEntityTag!);
+            using (var original = await ReadRange($"/api/v1/files/{volume}/original.bin", 0, 1))
+                Assert.Equal(entries["original.bin"].ReadEntityTag, original.Headers.ETag?.ToString());
+
+            await fixture.Api.MoveOrdinaryFileAsync(volume, "staged.tmp", "original.bin", true,
+                entries["staged.tmp"].EntryId!.Value, entries["original.bin"].EntryId!.Value);
+            await Assert.ThrowsAsync<IOException>(() =>
+                fixture.Api.DownloadFileRangeAsync(volume, "original.bin", 0, 2, version: pinned));
+            Assert.Equal(new byte[] { 3, 4 }, await fixture.Api.DownloadFileRangeAsync(volume,
+                "original.bin", 0, 2, version: new FileRangeVersion(entries["staged.tmp"].ReadEntityTag!)));
         }
         finally
         {

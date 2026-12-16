@@ -782,14 +782,8 @@ public sealed partial class FileService
     }
 
     private static string DownloadEntityTag(FileMetadata meta)
-    {
-        if (meta.ContentId is { } id) return $"\"{id:N}\"";
-        // Legacy metadata can be served without a migration. The next committed
-        // update records a fresh random content identifier, even at the same size.
-        var text = FormattableString.Invariant(
-            $"{meta.CreatedAt.UtcTicks}:{meta.ModifiedAt.UtcTicks}:{meta.Offset}:{meta.Length}:{meta.ChunkObjectId}");
-        return $"\"legacy-{Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(text)))}\"";
-    }
+        => CistaNAS.Shared.Crypto.OrdinaryFileEntityTag.Format(meta.ContentId, meta.CreatedAt, meta.ModifiedAt,
+            meta.Offset, meta.Length, meta.ChunkObjectId);
 
     /// <summary>チャンクモード: チャンクを遅延取得して Seekable なストリームで返す。</summary>
     private FileDownloadResponse DownloadChunkedResponse(string volumeName, string fileName, FileMetadata meta, IDisposable readLock)

@@ -19,6 +19,20 @@ public static class CistaNasApiClientFiles
         => json.TryGetProperty("entryId", out var id) && id.ValueKind == JsonValueKind.String
             && id.TryGetGuid(out var value) ? value : null;
 
+    private static string? ReadMetadataEntityTag(JsonElement file)
+    {
+        Guid? contentId = file.TryGetProperty("contentId", out var content) &&
+            content.ValueKind == JsonValueKind.String && content.TryGetGuid(out var id) ? id : null;
+        long location = 0;
+        if (contentId is null && (!file.TryGetProperty("offset", out var offset) ||
+            offset.ValueKind != JsonValueKind.Number || !offset.TryGetInt64(out location)))
+            return null;
+        return CistaNAS.Shared.Crypto.OrdinaryFileEntityTag.Format(contentId,
+            file.GetProperty("createdAt").GetDateTimeOffset(), file.GetProperty("modifiedAt").GetDateTimeOffset(),
+            location, file.GetProperty("length").GetInt64(),
+            file.TryGetProperty("chunkObjectId", out var key) ? key.GetString() : null);
+    }
+
     public static async Task MoveOrdinaryFileAsync(this CistaNasApiClient client, string volumeName,
         string source, string destination, bool replace, Guid sourceEntryId, Guid destinationEntryId, CancellationToken ct = default)
     {
@@ -41,6 +55,7 @@ public static class CistaNasApiClientFiles
             result.Add(new FileMetadata
             {
                 EntryId = ReadEntryId(f),
+                ReadEntityTag = ReadMetadataEntityTag(f),
                 Name = f.GetProperty("name").GetString()!,
                 Length = f.GetProperty("length").GetInt64(),
                 CreatedAt = f.GetProperty("createdAt").GetDateTimeOffset(),
@@ -148,7 +163,7 @@ public static class CistaNasApiClientFiles
             request.Headers.IfMatch.Add(known);
         using var res = await http.SendAsync(request, System.Net.Http.HttpCompletionOption.ResponseHeadersRead, ct).ConfigureAwait(false);
         if (version is not null && res.StatusCode == System.Net.HttpStatusCode.PreconditionFailed)
-            throw new IOException("表示中にファイルが置き換えられました。開き直してください。");
+            throw new IOException("表示中にファイルが置き換えられました。開き直してください。", FileRangeVersion.ConflictHResult);
         if (res.StatusCode == System.Net.HttpStatusCode.RequestedRangeNotSatisfiable)
         {
             if (requireExactRange) throw new EndOfStreamException("要求した読み取り範囲が存在しません。");
@@ -233,6 +248,7 @@ public static class CistaNasApiClientFiles
 public class FileMetadata
 {
     public Guid? EntryId { get; set; }
+    public string? ReadEntityTag { get; init; }
     public required string Name { get; set; }
     public long Length { get; set; }
     public DateTimeOffset CreatedAt { get; set; }
