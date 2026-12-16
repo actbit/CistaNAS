@@ -128,13 +128,14 @@ public sealed class TransactionalFuseWriteTests
                 if (loop.IsCompleted) { await loop; throw new IOException("Mount failed."); }
                 await Task.Delay(40, deadline.Token);
             }
-            using var file = new FileStream(Path.Combine(mount.FullName, PlainName), FileMode.Open,
-                FileAccess.ReadWrite, FileShare.Read, 1);
-            file.SetLength(0);
+            using var file = File.OpenHandle(Path.Combine(mount.FullName, PlainName), FileMode.Open,
+                FileAccess.ReadWrite, FileShare.Read);
+            Assert.Equal(0, NativeTruncate(file, 0));
             Assert.Equal(0, server.FinalizeCount);
             Assert.Equal(1, server.Leases);
-            file.Write(new byte[] { 9, 8, 7 });
-            file.Flush(true);
+            RandomAccess.Write(file, new byte[] { 9, 8, 7 }, 0);
+            Assert.Equal(0, server.FinalizeCount);
+            Assert.Equal(0, NativeSync(file));
             Assert.Equal(1, server.FinalizeCount);
         }
         finally
@@ -172,6 +173,12 @@ public sealed class TransactionalFuseWriteTests
         Assert.Equal(0, server.UploadCount);
         Assert.Equal(0, server.FinalizeCount);
     }
+    [System.Runtime.InteropServices.DllImport("libc", EntryPoint = "ftruncate", SetLastError = true)]
+    private static extern int NativeTruncate(Microsoft.Win32.SafeHandles.SafeFileHandle fd, long length);
+
+    [System.Runtime.InteropServices.DllImport("libc", EntryPoint = "fsync", SetLastError = true)]
+    private static extern int NativeSync(Microsoft.Win32.SafeHandles.SafeFileHandle fd);
+
     private static async Task<int> Exec(string name, params string[] args)
     {
         var info = new System.Diagnostics.ProcessStartInfo(name) { UseShellExecute = false };

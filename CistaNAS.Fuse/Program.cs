@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.Security.Cryptography;
 using System.Runtime.InteropServices;
 using CistaNAS.Client.Api;
@@ -19,6 +20,7 @@ internal static class Program
             Console.WriteLine("Linux FUSE3; read-only by default. Passwords are prompted without echo.");
             Console.WriteLine("--direct-io bypasses the Linux page cache but may prevent shared mmap.");
             Console.WriteLine("--read-write enables private E2EE file writes with direct I/O.");
+            Console.WriteLine($"Writable request timeout: {FuseRequestTimeout.DefaultWritableSeconds}s; set {FuseRequestTimeout.WritableEnvironmentVariable} to 15–120 seconds to override.");
             return 0;
         }
 
@@ -45,7 +47,8 @@ internal static class Program
             using var http = new HttpClient(authorization)
             {
                 BaseAddress = options.Server,
-                Timeout = TimeSpan.FromSeconds(15),
+                Timeout = FuseRequestTimeout.ForMount(readWrite,
+                    Environment.GetEnvironmentVariable(FuseRequestTimeout.WritableEnvironmentVariable)),
             };
             var api = new CistaNasApiClient(http);
             await using var fileSystem = await OpenVolumeAsync(api, options);
@@ -125,6 +128,21 @@ internal static class Program
     }
 }
 
+internal static class FuseRequestTimeout
+{
+    internal const string WritableEnvironmentVariable = "CISTANAS_FUSE_WRITE_TIMEOUT_SECONDS";
+    internal const int DefaultWritableSeconds = 60;
+
+    internal static TimeSpan ForMount(bool writable, string? writableOverride)
+    {
+        if (!writable) return TimeSpan.FromSeconds(15);
+        if (string.IsNullOrEmpty(writableOverride)) return TimeSpan.FromSeconds(DefaultWritableSeconds);
+        if (!int.TryParse(writableOverride, NumberStyles.None, CultureInfo.InvariantCulture, out int seconds)
+            || seconds is < 15 or > 120)
+            throw new ArgumentException($"{WritableEnvironmentVariable} must be a whole number from 15 to 120.");
+        return TimeSpan.FromSeconds(seconds);
+    }
+}
 internal sealed record MountArguments(Uri Server, string Username, string Volume, string MountPoint)
 {
     internal static MountArguments Parse(string[] args)

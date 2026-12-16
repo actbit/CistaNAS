@@ -96,6 +96,16 @@ direct I/O and does not create a plaintext transfer file. As with read-only
 mounting, OS swap or another application's explicit copies are outside this
 guarantee. Shared writable memory maps are not supported.
 
+Individual HTTP requests on this writable mount time out after 60 seconds by
+default (read-only remains 15 seconds). Set
+`CISTANAS_FUSE_WRITE_TIMEOUT_SECONDS` to a whole number between 15 and 120
+if the backend needs a different limit. A save may involve multiple requests;
+a slow object store can still make a save take noticeably longer.
+
+Uncommitted writes are held in RAM, not on disk. A single large save can use
+memory comparable to its changed data; do not use the writable mount for
+multi-gigabyte saves on memory-constrained machines.
+
 File data stays staged until a successful `fsync` or FUSE flush (normally on
 close). Applications that must detect save errors should check `fsync` before
 closing. A failed write or flush invalidates that open handle; reopen the file

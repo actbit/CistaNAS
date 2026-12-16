@@ -30,7 +30,7 @@ public sealed class RealLinuxFuseWriteTests
         string password = Environment.GetEnvironmentVariable("CistaNas__Auth__DefaultAdminPassword")
             ?? throw new InvalidOperationException("A disposable admin password is required.");
         var transport = new TestTimingHandler();
-        using var http = new HttpClient(transport) { BaseAddress = uri, Timeout = TimeSpan.FromSeconds(15) };
+        using var http = new HttpClient(transport) { BaseAddress = uri, Timeout = FuseRequestTimeout.ForMount(writable: true, writableOverride: null) };
         using var setup = await http.PostAsJsonAsync("/api/v1/auth/setup", new { username = user, password });
         Assert.True(setup.IsSuccessStatusCode || setup.StatusCode == HttpStatusCode.Conflict, $"Setup HTTP {(int)setup.StatusCode}");
         var api = new CistaNasApiClient(http);
@@ -93,7 +93,10 @@ public sealed class RealLinuxFuseWriteTests
                     exists ? FileMode.Open : FileMode.CreateNew, FileAccess.Write, FileShare.Read, bufferSize: 1);
                 if (exists) stream.SetLength(0);
                 await stream.WriteAsync(bytes);
-                if (flush) stream.Flush(flushToDisk: true);
+                stream.Flush(flushToDisk: false);
+                // A .NET 10 Unix fsync bug can drop EIO (dotnet/runtime#135201).
+                if (NativeFsync(stream.SafeFileHandle) != 0)
+                    throw new IOException($"fsync(2) failed with errno {Marshal.GetLastPInvokeError()}.");
             });
 
             async Task VerifyAsync(Func<string, string, bool, Task> save)
@@ -120,6 +123,7 @@ public sealed class RealLinuxFuseWriteTests
                     {
                         Assert.True(transport.RejectedChunkUploads > 0, "The run did not reach its injected failure.");
                         Assert.NotNull(failure);
+                        Assert.Equal("fsync(2) failed with errno 5.", failure.InnerException?.Message);
                         Assert.Equal(previousGeneration, entry.ContentGeneration);
                         Assert.NotNull(committed);
                         expected = committed;
@@ -132,7 +136,7 @@ public sealed class RealLinuxFuseWriteTests
                     }
                     Console.WriteLine($"Save scenario returned after {elapsed.Elapsed.TotalSeconds:F2}s for {size} bytes (injected failure: {fail}).");
                     // Fresh HTTP client and filesystem so no FUSE handle or cache can satisfy the read.
-                    using var readHttp = new HttpClient(new TestTimingHandler()) { BaseAddress = uri, Timeout = TimeSpan.FromSeconds(15) };
+                    using var readHttp = new HttpClient(new TestTimingHandler()) { BaseAddress = uri, Timeout = FuseRequestTimeout.ForMount(writable: false, writableOverride: null) };
                     var reader = new CistaNasApiClient(readHttp);
                     reader.SetToken(await reader.LoginAsync(user, password));
                     await using var readFs = await MountService.OpenE2eeFileSystemAsync(volume, reader, user, password, password);
@@ -142,7 +146,9 @@ public sealed class RealLinuxFuseWriteTests
                         Assert.Equal(expected.Length, file.Length);
                         byte[] actual = new byte[expected.Length];
                         Assert.Equal(expected.Length, await file.ReadAsync(actual, 0));
-                        Assert.Equal(SHA256.HashData(expected), SHA256.HashData(actual));
+                        byte[] hash = SHA256.HashData(actual);
+                        Assert.Equal(SHA256.HashData(expected), hash);
+                        Console.WriteLine($"Independent readback: {actual.Length} bytes SHA-256 {Convert.ToHexString(hash)}.");
                     }
                     finally { await file.CloseAsync(flush: false); }
                 }
@@ -161,6 +167,9 @@ public sealed class RealLinuxFuseWriteTests
     }
     [DllImport("libc", EntryPoint = "close", SetLastError = true)]
     private static extern int NativeClose(int fd);
+
+    [DllImport("libc", EntryPoint = "fsync", SetLastError = true)]
+    private static extern int NativeFsync(Microsoft.Win32.SafeHandles.SafeFileHandle fd);
 
     private static async Task<int> ExecAsync(string name, params string[] args)
     {
