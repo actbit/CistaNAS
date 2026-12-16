@@ -1827,6 +1827,13 @@ public sealed class CistaNasFileSystem : IDokanOperations, IDisposable
                     var entries = CistaNasApiClientFiles.ListFilesAsync(_api, _volumeName).GetAwaiter().GetResult();
                     entry = FindOrdinaryAttributeEntry(entries, filePath, out bool ambiguous);
                     if (ambiguous) return DokanResult.FileExists;
+                    if (entry is null && opened is null &&
+                        entries.Any(e => e.Name.StartsWith(filePath.TrimEnd('/') + "/", StringComparison.Ordinal)))
+                    {
+                        fileInfo.FileName = filePath.TrimEnd('/').Split('/')[^1];
+                        fileInfo.Attributes = FileAttributes.Directory;
+                        return DokanResult.Success;
+                    }
                     if (entry is not null && string.Equals(entry.Name, filePath, StringComparison.Ordinal)
                         && (openedEntryId is null || entry.EntryId == openedEntryId))
                         _ordinaryInfoCache.Publish(filePath, entry, generation, started);
@@ -1878,6 +1885,8 @@ public sealed class CistaNasFileSystem : IDokanOperations, IDisposable
         // キャッシュヒットチェック
         if (_listingCache.TryGet(out var cached))
         {
+            if (!_isE2ee)
+                return ProjectOrdinaryDirectory(fileName, cached, out files);
             foreach (var (_, _, fi) in cached)
                 files.Add(fi);
             return DokanResult.Success;
@@ -1903,11 +1912,9 @@ public sealed class CistaNasFileSystem : IDokanOperations, IDisposable
                     };
 
                     listingEntries.Add((entry.Name, entry.Name, fi));
-                    files.Add(fi);
                 }
-
                 _listingCache.Set(listingEntries);
-                return DokanResult.Success;
+                return ProjectOrdinaryDirectory(fileName, listingEntries, out files);
             }
 
             // E2EE モード: ファイル名復号化
@@ -1977,6 +1984,42 @@ public sealed class CistaNasFileSystem : IDokanOperations, IDisposable
         {
             return DokanResult.InternalError;
         }
+    }
+
+    // The API lists canonical full paths; Win32 enumeration needs immediate
+    // children only, using names relative to the directory being enumerated.
+    private static NtStatus ProjectOrdinaryDirectory(string fileName,
+        IEnumerable<(string FileId, string PlainName, FileInformation Info)> catalog,
+        out IList<FileInformation> files)
+    {
+        string directory = OrdinaryPath(fileName).TrimEnd('/');
+        string prefix = directory.Length == 0 ? string.Empty : directory + "/";
+        var children = new Dictionary<string, FileInformation>(StringComparer.Ordinal);
+        foreach (var (_, path, info) in catalog)
+        {
+            if (!path.StartsWith(prefix, StringComparison.Ordinal) || path.Length == prefix.Length)
+                continue;
+            string child = path[prefix.Length..];
+            int separator = child.IndexOf('/');
+            if (separator < 0)
+            {
+                var file = info;
+                file.FileName = child;
+                children[child] = file;
+            }
+            else if (separator > 0)
+            {
+                string name = child[..separator];
+                children.TryAdd(name, new FileInformation
+                {
+                    FileName = name,
+                    Attributes = FileAttributes.Directory,
+                });
+            }
+        }
+        files = children.Values.ToList();
+        return directory.Length == 0 || children.Count != 0
+            ? DokanResult.Success : DokanResult.PathNotFound;
     }
 
     public NtStatus FindFilesWithPattern(string fileName, string searchPattern,
