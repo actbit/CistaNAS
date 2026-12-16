@@ -24,6 +24,8 @@ public sealed record E2eeFileSystemOptions
 {
     public int ChunkCacheBytes { get; init; } = 64 * 1024 * 1024;
     public TimeSpan CatalogCacheDuration { get; init; } = TimeSpan.FromSeconds(2);
+    /// <summary>The V7 volume identity from the current unlock. Never reuse across remounts.</summary>
+    public string? UnlockedV7VolumeId { get; init; }
     public bool CaseSensitive { get; init; }
     public bool RejectWindowsReservedNames { get; init; } = true;
 }
