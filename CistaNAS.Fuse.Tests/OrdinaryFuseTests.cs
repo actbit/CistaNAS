@@ -85,13 +85,56 @@ public sealed class OrdinaryFuseTests
         }
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task NewNamesUseTheAdvertisedUtf8ByteLimit(bool emoji)
+    {
+        string max = emoji ? string.Concat(Enumerable.Repeat("🚀", 63)) + "xyz" : new string('a', 255);
+        string tooLong = emoji ? string.Concat(Enumerable.Repeat("🚀", 64)) : max + "a";
+        using var server = new OrdinaryServer(null, max);
+        await using var fs = Create(server, out var http);
+        using (http)
+        {
+            await Assert.ThrowsAsync<PathTooLongException>(
+                () => fs.OpenAsync(tooLong, write: true, create: true, truncate: false, exclusive: true));
+            Assert.Null(server.Bytes);
+            Assert.False(server.CreateOnlySeen);
+
+            ulong fd = await fs.OpenAsync(max, write: true, create: true, truncate: false, exclusive: true);
+            await fs.WriteAsync(fd, new byte[] { 2, 3 }, 0);
+            await fs.FsyncAsync(fd);
+            await fs.ReleaseAsync(fd);
+            Assert.Equal(new byte[] { 2, 3 }, server.Bytes);
+            Assert.True(server.CreateOnlySeen);
+        }
+    }
+
+    [Fact]
+    public async Task ExistingLongNameCanStillBeOpenedAndSavedWithoutCreatingAnotherEntry()
+    {
+        string legacy = new('a', 256);
+        using var server = new OrdinaryServer([1, 2], legacy);
+        await using var fs = Create(server, out var http);
+        using (http)
+        {
+            ulong fd = await fs.OpenAsync(legacy, write: true, create: true, truncate: false);
+            await fs.WriteAsync(fd, new byte[] { 3 }, 0);
+            await fs.FsyncAsync(fd);
+            await fs.ReleaseAsync(fd);
+            Assert.Equal(new byte[] { 3, 2 }, server.Bytes);
+            Assert.False(server.CreateOnlySeen);
+            Assert.Single(server.Matches);
+        }
+    }
+
     private static OrdinaryFuseAdapter Create(OrdinaryServer server, out HttpClient http)
     {
         http = new HttpClient(server, disposeHandler: false) { BaseAddress = new Uri("http://127.0.0.1/") };
         return new(new CistaNasApiClient(http), "vol", Path.GetTempPath());
     }
 
-    private sealed class OrdinaryServer(byte[]? bytes) : HttpMessageHandler
+    private sealed class OrdinaryServer(byte[]? bytes, string name = "file") : HttpMessageHandler
     {
         private readonly Guid _id = Guid.NewGuid();
         private int _generation;
@@ -105,7 +148,7 @@ public sealed class OrdinaryFuseTests
         private EntityTagHeaderValue Etag => new($"\"gen-{_generation}\"");
         private object Metadata() => new
         {
-            entryId = _id, name = "file", length = Bytes!.Length,
+            entryId = _id, name, length = Bytes!.Length,
             createdAt = DateTimeOffset.UnixEpoch, modifiedAt = DateTimeOffset.UnixEpoch,
         };
         public void ReplaceExternally(byte[] replacement) { Bytes = replacement; _generation++; }

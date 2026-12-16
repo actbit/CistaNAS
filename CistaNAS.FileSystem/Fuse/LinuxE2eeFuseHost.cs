@@ -152,7 +152,7 @@ internal sealed class LinuxE2eeFuseOperations : IFuseOperations, IFuseRenameWith
             f_files = 1_000_000_000,
             f_ffree = 1_000_000_000,
             f_favail = 1_000_000_000,
-            f_namemax = 255
+            f_namemax = OrdinaryFuseAdapter.MaxNameUtf8Bytes
         };
         return PosixResult.Success;
     }
@@ -414,6 +414,7 @@ internal sealed class LinuxE2eeFuseOperations : IFuseOperations, IFuseRenameWith
             FileNotFoundException or DirectoryNotFoundException => PosixResult.ENOENT,
             E2eeFileExistsException => PosixResult.EEXIST,
             OrdinaryFuseLimitException => PosixResult.EFBIG,
+            PathTooLongException => PosixResult.ENAMETOOLONG,
             NotSupportedException => PosixResult.ENOTSUP,
             HttpRequestException { StatusCode: System.Net.HttpStatusCode.PreconditionFailed } => PosixResult.EBUSY,
             E2eePathIsDirectoryException => PosixResult.EISDIR,

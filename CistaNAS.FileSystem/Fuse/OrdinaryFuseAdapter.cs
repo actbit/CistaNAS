@@ -1,6 +1,7 @@
 using System.Collections.Concurrent;
 using System.Net;
 using System.Security.Cryptography;
+using System.Text;
 using CistaNAS.Client.Api;
 
 namespace CistaNAS.FileSystem.Fuse;
@@ -11,6 +12,7 @@ internal sealed class OrdinaryFuseLimitException() : IOException("The ordinary F
 public sealed class OrdinaryFuseAdapter : ILinuxFuseBackend, IAsyncDisposable
 {
     internal const int WritableBytes = 8 * 1024 * 1024;
+    internal const int MaxNameUtf8Bytes = 255;
     private const int WritableHandles = 8;
 
     private readonly CistaNasApiClient _api;
@@ -83,6 +85,10 @@ public sealed class OrdinaryFuseAdapter : ILinuxFuseBackend, IAsyncDisposable
             throw new E2eePathIsDirectoryException();
         if (entry is null && !create) throw new FileNotFoundException(path);
         int slash = path.LastIndexOf('/');
+        // Linux FUSE advertises a byte limit. Do not make existing legacy names
+        // inaccessible, but reject a new overlong component before allocating a handle.
+        if (entry is null && Encoding.UTF8.GetByteCount(path.AsSpan(slash + 1)) > MaxNameUtf8Bytes)
+            throw new PathTooLongException("A new FUSE filename cannot exceed 255 UTF-8 bytes.");
         if (entry is null && slash >= 0 && !entries.Any(f => f.Name.StartsWith(path[..(slash + 1)], StringComparison.Ordinal)))
             throw new DirectoryNotFoundException(path[..slash]);
         if (write && !truncate && entry?.Length > WritableBytes) throw new OrdinaryFuseLimitException();
