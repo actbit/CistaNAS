@@ -5,6 +5,7 @@ namespace CistaNAS.Client.Api;
 /// <summary>Pins successive reads of one opened stream to the first response's strong entity tag.</summary>
 public sealed class FileRangeVersion
 {
+    public const int ConflictHResult = unchecked((int)0x800703EE); // ERROR_FILE_INVALID
     private EntityTagHeaderValue? _entityTag;
     private readonly long? _expectedLength;
 
@@ -15,6 +16,14 @@ public sealed class FileRangeVersion
     {
         ArgumentOutOfRangeException.ThrowIfNegative(expectedLength);
         _expectedLength = expectedLength;
+    }
+
+    public FileRangeVersion(string initialEntityTag)
+    {
+        var tag = EntityTagHeaderValue.Parse(initialEntityTag);
+        if (tag.IsWeak || tag == EntityTagHeaderValue.Any)
+            throw new ArgumentException("A strong initial file version is required.", nameof(initialEntityTag));
+        _entityTag = tag;
     }
 
     internal EntityTagHeaderValue? EntityTag => Volatile.Read(ref _entityTag);

@@ -317,9 +317,12 @@ public sealed record E2eeAddWrappedKeyRequest(
     [Required] [StringLength(128)] string Username,
     [Required] VolumeHeader.UserWrappedKey WrappedMasterKey, int? ExpectedKeyEpoch = null);
 
+public sealed record E2eeLegacySaveReceipt(Guid Id, string Fingerprint, long Generation);
+
 /// <summary>E2EE カタログ（永続化用）。</summary>
 public sealed class E2eeCatalog
 {
+    public Dictionary<string, E2eeLegacySaveReceipt> LatestSaveReceipts { get; set; } = new(StringComparer.Ordinal);
     [JsonRequired]
     public Dictionary<string, E2eeFileEntry> Files { get; set; } = new(StringComparer.Ordinal);
 

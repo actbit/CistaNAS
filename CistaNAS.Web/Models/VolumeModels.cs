@@ -42,6 +42,7 @@ public sealed record VolumeInfo(
 /// <summary>ボリューム操作の業務エラー。</summary>
 public sealed class VolumeException : Exception
 {
+    internal bool IsNotMounted { get; init; }
     public VolumeException(string message) : base(message) { }
     public VolumeException(string message, Exception innerException) : base(message, innerException) { }
 }

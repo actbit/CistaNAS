@@ -190,12 +190,20 @@ public class AspireHttpTests(AspireFixture fixture)
         Assert.True(locked.IsSuccessStatusCode);
         using var deniedHash = await authClient.GetAsync($"/api/v1/e2ee/{volName}/chunk-hash/{fileId}/0");
         using var deniedChunk = await authClient.GetAsync($"/api/v1/e2ee/{volName}/download-chunk/{fileId}/0");
+        using var deniedFiles = await authClient.GetAsync($"/api/v1/e2ee/{volName}/files");
+        using var deniedEntries = await authClient.GetAsync($"/api/v1/e2ee/{volName}/entries");
+        Assert.Equal(HttpStatusCode.Locked, deniedFiles.StatusCode);
+        Assert.Equal(HttpStatusCode.Locked, deniedEntries.StatusCode);
         Assert.Equal(HttpStatusCode.Locked, deniedHash.StatusCode);
         Assert.Equal(HttpStatusCode.Locked, deniedChunk.StatusCode);
         Assert.Equal("application/json", deniedChunk.Content.Headers.ContentType?.MediaType);
 
         using var mounted = await authClient.PostAsync($"/api/v1/e2ee/{volName}/mount", null);
         Assert.Equal(HttpStatusCode.OK, mounted.StatusCode);
+        using var unlockedFiles = await authClient.GetAsync($"/api/v1/e2ee/{volName}/files");
+        using var unlockedEntries = await authClient.GetAsync($"/api/v1/e2ee/{volName}/entries");
+        Assert.Equal(HttpStatusCode.OK, unlockedFiles.StatusCode);
+        Assert.Equal(HttpStatusCode.OK, unlockedEntries.StatusCode);
         using var recovered = await authClient.GetAsync($"/api/v1/e2ee/{volName}/download-chunk/{fileId}/0");
         Assert.Equal(HttpStatusCode.OK, recovered.StatusCode);
         Assert.Equal(downloaded, await recovered.Content.ReadAsByteArrayAsync());

@@ -52,6 +52,33 @@ public sealed class FileServiceIntegrityTests(ITestOutputHelper output)
             [(0, new byte[] { 8 }), (2, new byte[] { 9 })], minimumExistingLength: 2);
         await fixture.RemountAsync();
         Assert.Equal(new byte[] { 8, 2, 9, 4, 5 }, await fixture.ReadAsync(name));
+        // Both handles observed EOF=5 before either save. At most one can
+        // publish; resetting the caller to current EOF makes retry safe.
+        var observed = Assert.Single((await fixture.Files.ListAsync(fixture.Volume)).Files);
+        async Task<bool> TryAppend(byte value, bool batch, long length)
+        {
+            try
+            {
+                if (batch)
+                    await CistaNAS.Client.Api.CistaNasApiClientFiles.PatchFileBatchAsync(client, fixture.Volume, name,
+                        [(length, new byte[] { value })], expectedEntryId: observed.EntryId, expectedExistingLength: length);
+                else
+                    await CistaNAS.Client.Api.CistaNasApiClientFiles.PatchFileRangeAsync(client, fixture.Volume, name,
+                        length, [value], expectedEntryId: observed.EntryId, expectedExistingLength: length);
+                return true;
+            }
+            catch (HttpRequestException ex) when (ex.StatusCode == HttpStatusCode.PreconditionFailed) { return false; }
+        }
+
+        bool[] accepted = await Task.WhenAll(TryAppend(11, false, 5), TryAppend(22, true, 5));
+        Assert.Single(accepted.Where(x => x));
+        byte winner = accepted[0] ? (byte)11 : (byte)22;
+        byte loser = accepted[0] ? (byte)22 : (byte)11;
+        Assert.Equal(new byte[] { 8, 2, 9, 4, 5, winner }, await fixture.ReadAsync(name));
+        Assert.False(await TryAppend(winner, !accepted[0], 5));
+        Assert.True(await TryAppend(loser, accepted[0], 6));
+        await fixture.RemountAsync();
+        Assert.Equal(new byte[] { 8, 2, 9, 4, 5, winner, loser }, await fixture.ReadAsync(name));
     }
 
     [Theory]
@@ -132,6 +159,38 @@ public sealed class FileServiceIntegrityTests(ITestOutputHelper output)
         await fixture.RemountAsync();
         Assert.Empty(await fixture.ReadAsync("target.bin"));
         Assert.Equal(new byte[] { 4 }, await fixture.ReadAsync("folder/child.bin"));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task AtomicFileMoveRejectsNonEmptyDirectoryMarkerWithoutChangingEitherPath(bool chunked)
+    {
+        await using var fixture = await Fixture.CreateAsync(chunked, false);
+        await fixture.UploadAsync("folder", []);
+        await fixture.UploadAsync("folder/nested/child.bin", [1, 2, 3]);
+        await fixture.UploadAsync("target", [4, 5]);
+        await fixture.UploadAsync("folder-sibling", [6]);
+
+        var before = (await fixture.Files.ListAsync(fixture.Volume)).Files.ToDictionary(f => f.Name);
+        await Assert.ThrowsAsync<FileServiceException>(() => fixture.Files.MoveFileAsync(
+            fixture.Volume, "folder", "target-new", false, before["folder"].EntryId, Guid.Empty, default));
+        await Assert.ThrowsAsync<FileServiceException>(() => fixture.Files.MoveFileAsync(
+            fixture.Volume, "folder", "target", true, before["folder"].EntryId, before["target"].EntryId, default));
+
+        await fixture.RemountAsync();
+        var after = (await fixture.Files.ListAsync(fixture.Volume)).Files.ToDictionary(f => f.Name);
+        Assert.Equal(before.Keys.Order(), after.Keys.Order());
+        foreach (var (name, original) in before)
+            Assert.Equal(original.EntryId, after[name].EntryId);
+        Assert.Empty(await fixture.ReadAsync("folder"));
+        Assert.Equal(new byte[] { 1, 2, 3 }, await fixture.ReadAsync("folder/nested/child.bin"));
+        Assert.Equal(new byte[] { 4, 5 }, await fixture.ReadAsync("target"));
+
+        // A similar prefix is not a descendant and does not block a file rename.
+        await fixture.Files.MoveFileAsync(fixture.Volume, "folder-sibling", "folder-sibling-renamed",
+            false, before["folder-sibling"].EntryId, Guid.Empty, default);
+        Assert.Equal(new byte[] { 6 }, await fixture.ReadAsync("folder-sibling-renamed"));
     }
 
     [Theory]

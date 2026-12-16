@@ -33,6 +33,12 @@ public sealed partial class FileService
             EnsureEntryIdentity(entry, sourceEntryId);
             if (samePath) return;
 
+            // Dokan can submit a directory marker to this file-only endpoint.
+            // Check the current catalog under its locks, before moving anything.
+            var sourcePrefix = source + "/";
+            if (catalog.Files.Keys.Any(path => path.StartsWith(sourcePrefix, StringComparison.Ordinal)))
+                throw new FileServiceException("Moving non-empty directories is not supported by the file move API.");
+
             catalog.Files.TryGetValue(destination, out var previous);
             if (previous is not null && !replace)
                 throw new FileMoveCollisionException();
