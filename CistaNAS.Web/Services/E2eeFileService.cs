@@ -463,11 +463,17 @@ public sealed class E2eeFileService
         string volumeName, string fileId, int chunkIndex, CancellationToken ct = default,
         string? leaseToken = null, bool committedOnly = false, long? expectedContentGeneration = null)
     {
-        GetE2eeHeader(volumeName);
+        var header = GetE2eeHeader(volumeName);
 
-        // ボリュームゲートでカタログ読み取りの整合性を保証
-        var volGate = _volumeGates.GetOrAdd(volumeName, _ => new SemaphoreSlim(1, 1));
-        await volGate.WaitAsync(ct);
+        // S3 replaces the legacy catalog as a single object. A generation-pinned
+        // reader can check a fresh committed snapshot without waiting behind an
+        // unrelated upload. Keep the gate for legacy unpinned and writer reads.
+        bool readSnapshot = committedOnly && string.IsNullOrEmpty(leaseToken)
+            && expectedContentGeneration is > 0 && _storage is S3StorageProvider
+            && IsLegacyPersonalVolume(volumeName) && !header.IsGroupE2ee && !header.RequiresGroupTransport
+            && !string.IsNullOrEmpty(header.VolumeId) && _dbCatalog?.Targets(volumeName) != true;
+        var volGate = readSnapshot ? null : _volumeGates.GetOrAdd(volumeName, _ => new SemaphoreSlim(1, 1));
+        if (volGate is not null) await volGate.WaitAsync(ct);
         try
         {
             var catalog = await LoadCatalogAsync(volumeName, ct, fileId);
@@ -495,7 +501,7 @@ public sealed class E2eeFileService
         }
         finally
         {
-            volGate.Release();
+            volGate?.Release();
         }
     }
 
