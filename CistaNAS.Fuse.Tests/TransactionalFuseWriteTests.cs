@@ -108,6 +108,34 @@ public sealed class TransactionalFuseWriteTests
         });
     }
 
+    [Theory]
+    [InlineData(false, false, 1)]
+    [InlineData(true, false, 1)]
+    [InlineData(true, true, 2)]
+    public async Task DokanCloseDoesNotRetryFailedExplicitFlush(bool failExplicit, bool retryExplicit, int expectedFinalizeCount)
+    {
+        byte[] master = E2eeCrypto.GenerateMasterKey();
+        byte[] salt = E2eeCrypto.GenerateFileSalt();
+        byte[] key = E2eeCrypto.DeriveFileKey(master, salt);
+        using var server = new FakeExistingE2eeFileServer(master, [1, 2, 3, 4], key, salt);
+        using var http = new HttpClient(server) { BaseAddress = new Uri("http://127.0.0.1/") };
+        await using var fs = new E2eeFileSystem(new CistaNasApiClient(http), Volume, ChunkSize, new E2eeKeyRing(master));
+        var handle = await fs.OpenFileAsync(PlainName, E2eeFileAccess.ReadWrite);
+        try
+        {
+            await handle.WriteAsync(new byte[] { 9 }, 1);
+            if (failExplicit)
+            {
+                server.RejectFinalize = true;
+                await Assert.ThrowsAnyAsync<HttpRequestException>(() => handle.FlushForDokanAsync());
+                server.RejectFinalize = false;
+                if (retryExplicit) await handle.FlushForDokanAsync();
+            }
+        }
+        finally { await handle.DisposeAsync(); }
+        Assert.Equal(expectedFinalizeCount, server.FinalizeCount);
+    }
+
     [KernelFuseFact]
     public Task KernelFtruncateUsesTheSameLeaseAndPreservesExplicitFlush()
         => CheckKernelTruncateAsync(pathOnly: false);

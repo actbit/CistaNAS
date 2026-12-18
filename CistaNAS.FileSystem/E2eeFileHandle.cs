@@ -259,14 +259,24 @@ public sealed class E2eeFileHandle : IAsyncDisposable, IDisposable
         finally { _gate.Release(); }
     }
 
-    public async Task FlushAsync(CancellationToken ct = default)
+    private bool _dokanFlushFailed;
+
+    public Task FlushAsync(CancellationToken ct = default) => FlushAsync(false, ct);
+
+    internal Task FlushForDokanAsync() => FlushAsync(true, default);
+
+    private async Task FlushAsync(bool forDokan, CancellationToken ct)
     {
         if (!_writable) return;
         await _gate.WaitAsync(ct);
         try
         {
             ThrowIfClosed();
+            // Cleanup cannot report save status. Do not let it retry an explicit
+            // Dokan Flush that failed. A later explicit Flush can still retry.
+            if (forDokan) _dokanFlushFailed = true;
             await FlushUnderGateAsync(ct);
+            if (forDokan) _dokanFlushFailed = false;
         }
         finally { _gate.Release(); }
     }
@@ -617,7 +627,7 @@ public sealed class E2eeFileHandle : IAsyncDisposable, IDisposable
         try
         {
             if (_closed) return;
-            if (flush && _writable)
+            if (flush && _writable && !_dokanFlushFailed)
             {
                 try { await FlushUnderGateAsync(default).ConfigureAwait(false); }
                 catch (Exception ex) { failure = ex; }

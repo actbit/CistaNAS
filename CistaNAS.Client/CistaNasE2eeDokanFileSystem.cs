@@ -207,7 +207,7 @@ public sealed class CistaNasE2eeDokanFileSystem : IDokanOperations, IDisposable
             // Extend only this callback; the HTTP limits and all commit checks
             // still apply. Older drivers may reject the extension.
             _ = info.TryResetTimeout(60_000);
-            context.Handle.FlushAsync().GetAwaiter().GetResult();
+            context.Handle.FlushForDokanAsync().GetAwaiter().GetResult();
             return DokanResult.Success;
         }
         catch (Exception ex) { return ToStatus(ex); }
