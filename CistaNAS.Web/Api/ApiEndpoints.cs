@@ -265,12 +265,19 @@ public static class ApiEndpoints
         .RequireRateLimiting("auth")
         .WithName("Setup");
 
-        api.MapPost("/auth/login", async (LoginRequest req, AuthService auth) =>
+        api.MapPost("/auth/login", async (LoginRequest req, AuthService auth, CancellationToken ct) =>
         {
-            var res = await auth.AuthenticateAsync(req.Username, req.Password);
-            return res is null
-                ? Results.Unauthorized()
-                : Results.Ok(res);
+            try
+            {
+                var res = await auth.AuthenticateAsync(req.Username, req.Password, ct);
+                return res is null
+                    ? Results.Unauthorized()
+                    : Results.Ok(res);
+            }
+            catch (LoginLookupUnavailableException)
+            {
+                return Results.StatusCode(StatusCodes.Status503ServiceUnavailable);
+            }
         })
         .AllowAnonymous()
         .RequireRateLimiting("auth")
