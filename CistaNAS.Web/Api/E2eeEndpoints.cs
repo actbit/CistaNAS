@@ -65,6 +65,9 @@ public static class E2eeEndpoints
             .RequireAuthorization(CistaAuthorities.VolumeOwner);
         e2ee.MapPost("/{volumeName}/gc", CollectOrphanChunks)
             .RequireAuthorization(CistaAuthorities.VolumeOwner);
+        e2ee.MapPost("/{volumeName}/gc/expired-uploads", ReclaimExpiredOwnerUploads)
+            .RequireAuthorization(CistaAuthorities.VolumeOwner);
+
         e2ee.MapGet("/{volumeName}/stats", GetStats)
             .RequireAuthorization(CistaAuthorities.VolumeAccess);
 
@@ -635,6 +638,21 @@ public static class E2eeEndpoints
             return Results.Ok(await e2eeFs.RepairAsync(volumeName, fileId, ctx.RequestAborted));
         }
         catch (FileServiceException ex) { return Results.BadRequest(new { error = ex.Message }); }
+    }
+
+    private static async Task<IResult> ReclaimExpiredOwnerUploads(
+        string volumeName, string? afterFileId, HttpContext ctx, E2eeFileService files)
+    {
+        string requester = ctx.User.Identity?.Name ?? "";
+        if (string.IsNullOrEmpty(requester)) return Results.Unauthorized();
+        try
+        {
+            var (examinedCount, removedCount, nextAfterFileId) = await files.ReclaimExpiredOwnerUploadsAsync(
+                volumeName, requester, afterFileId, ctx.RequestAborted);
+            return Results.Ok(new { examinedCount, removedCount, nextAfterFileId });
+        }
+        catch (FileServiceException ex) { return Results.BadRequest(new { error = ex.Message }); }
+        catch (VolumeException ex) { return Results.BadRequest(new { error = ex.Message }); }
     }
 
     private static async Task<IResult> CollectOrphanChunks(

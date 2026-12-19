@@ -8,7 +8,7 @@ internal static class ChunkStoreRetryExtensions
     /// （カタログ削除は完了しているため、データ不整合にはならない）。
     /// </summary>
     public static async Task DeleteChunksWithRetryAsync(
-        this IChunkStore store, string volumeName, string objectId, CancellationToken ct)
+        this IChunkStore store, string volumeName, string objectId, CancellationToken ct, bool throwOnFailure = false)
     {
         const int maxRetries = 3;
         for (int i = 0; i < maxRetries; i++)
@@ -26,6 +26,12 @@ internal static class ChunkStoreRetryExtensions
                 {
                     // 指数バックオフで待機
                     await Task.Delay(100 * (i + 1), ct);
+                }
+                else if (throwOnFailure)
+                {
+                    // Maintenance reports physical deletion success, not just
+                    // catalog detachment. Existing save/delete fallbacks differ.
+                    throw;
                 }
             }
         }
