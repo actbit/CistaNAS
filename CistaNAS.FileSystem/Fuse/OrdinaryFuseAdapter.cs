@@ -23,9 +23,9 @@ public sealed class OrdinaryFuseAdapter : ILinuxFuseBackend, IAsyncDisposable
     private readonly ConcurrentDictionary<ulong, Handle> _handles = new();
     private readonly SemaphoreSlim _writableSlots = new(WritableHandles);
     private readonly TimeProvider _clock;
-    private readonly SemaphoreSlim _browseFetch = new(1, 1);
     private readonly object _browseState = new();
     private BrowseSnapshot? _browseSnapshot;
+    private BrowseFetch? _browseInFlight;
     private long _browseEpoch;
     private long _next;
     private volatile bool _disposed;
@@ -86,34 +86,78 @@ public sealed class OrdinaryFuseAdapter : ILinuxFuseBackend, IAsyncDisposable
     // Only stat/readdir use this snapshot; Open must consult the server for entry identity.
     private async Task<IReadOnlyList<FileMetadata>> GetBrowseEntriesAsync(CancellationToken ct)
     {
-        await _browseFetch.WaitAsync(ct).ConfigureAwait(false);
-        try
+        while (true)
         {
-            long epoch;
-            long started;
+            ct.ThrowIfCancellationRequested();
+            BrowseFetch fetch;
+            bool start;
+            bool canShare;
             lock (_browseState)
             {
                 ObjectDisposedException.ThrowIf(_disposed, this);
-                started = _clock.GetTimestamp();
+                long now = _clock.GetTimestamp();
                 if (_browseSnapshot is { } snapshot
-                    && _clock.GetElapsedTime(snapshot.Started, started) < BrowseLifetime)
+                    && _clock.GetElapsedTime(snapshot.Started, now) < BrowseLifetime)
                     return snapshot.Entries;
                 _browseSnapshot = null;
-                epoch = _browseEpoch;
+                start = _browseInFlight is null;
+                fetch = _browseInFlight ??= new BrowseFetch(now, _browseEpoch);
+                canShare = fetch.Epoch == _browseEpoch
+                    && _clock.GetElapsedTime(fetch.Started, now) < BrowseLifetime;
             }
 
-            var entries = await CistaNasApiClientFiles.ListFilesAsync(_api, _volume, ct).ConfigureAwait(false);
+            if (start)
+                _ = FetchBrowseEntriesAsync(fetch);
+
+            if (canShare)
+                return await fetch.Completion.Task.WaitAsync(ct).ConfigureAwait(false);
+
+            // Don't use a response started before our write, but keep at most
+            // one listing request in flight even while writes invalidate it.
+            await ((Task)fetch.Completion.Task).WaitAsync(ct)
+                .ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+        }
+    }
+
+    private async Task FetchBrowseEntriesAsync(BrowseFetch fetch)
+    {
+        try
+        {
+            // The shared request uses the HttpClient timeout. Individual
+            // callers can cancel their wait without cancelling other readers.
+            var entries = await CistaNasApiClientFiles.ListFilesAsync(_api, _volume).ConfigureAwait(false);
             if (entries.Count <= BrowseEntryLimit && entries.Sum(entry => (long)entry.Name.Length) <= BrowseNameCharacterLimit)
             {
                 lock (_browseState)
                 {
-                    if (!_disposed && epoch == _browseEpoch && _clock.GetElapsedTime(started) < BrowseLifetime)
-                        _browseSnapshot = new(started, entries);
+                    if (!_disposed && fetch.Epoch == _browseEpoch && _clock.GetElapsedTime(fetch.Started) < BrowseLifetime)
+                        _browseSnapshot = new(fetch.Started, entries);
                 }
             }
-            return entries;
+            lock (_browseState)
+            {
+                _browseInFlight = null;
+                fetch.Completion.TrySetResult(entries);
+            }
         }
-        finally { _browseFetch.Release(); }
+        catch (Exception ex)
+        {
+            lock (_browseState)
+            {
+                _browseInFlight = null;
+                fetch.Completion.TrySetException(ex);
+                // All callers may have cancelled their waits.
+                _ = fetch.Completion.Task.Exception;
+            }
+        }
+    }
+
+    private sealed class BrowseFetch(long started, long epoch)
+    {
+        public readonly long Started = started;
+        public readonly long Epoch = epoch;
+        public readonly TaskCompletionSource<IReadOnlyList<FileMetadata>> Completion =
+            new(TaskCreationOptions.RunContinuationsAsynchronously);
     }
 
     private void InvalidateBrowseEntries()

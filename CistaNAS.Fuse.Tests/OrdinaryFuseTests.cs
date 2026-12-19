@@ -157,6 +157,44 @@ public sealed class OrdinaryFuseTests
     }
 
     [Fact]
+    public async Task OversizedBrowseSharesInFlightListingWithoutCachingIt()
+    {
+        using var server = new OrdinaryServer([1]) { DelayFirstList = true, ExtraEntries = 1024 };
+        await using var fs = Create(server, out var http, new BrowseClock());
+        using (http)
+        {
+            var first = fs.GetAttrAsync("file");
+            await server.ListStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            var concurrent = Enumerable.Range(0, 7).Select(_ => fs.ReadDirAsync("")).ToArray();
+            server.ReleaseList.TrySetResult();
+            await first;
+            foreach (var listing in await Task.WhenAll(concurrent)) Assert.Equal(1025, listing.Count);
+            Assert.Equal(1, server.ListCalls);
+            Assert.Equal(1025, (await fs.ReadDirAsync("")).Count);
+            Assert.Equal(2, server.ListCalls);
+        }
+    }
+
+    [Fact]
+    public async Task CancellingBrowseLeaderDoesNotCancelOtherWaiters()
+    {
+        using var server = new OrdinaryServer([1]) { DelayFirstList = true, ExtraEntries = 1024 };
+        await using var fs = Create(server, out var http, new BrowseClock());
+        using (http)
+        using (var cancelled = new CancellationTokenSource())
+        {
+            var first = fs.GetAttrAsync("file", cancelled.Token);
+            await server.ListStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            var second = fs.ReadDirAsync("");
+            cancelled.Cancel();
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => first);
+            server.ReleaseList.TrySetResult();
+            Assert.Equal(1025, (await second).Count);
+            Assert.Equal(1, server.ListCalls);
+        }
+    }
+
+    [Fact]
     public async Task OpenUsesFreshServerIdentityAndSaveInvalidatesBrowseSnapshot()
     {
         var clock = new BrowseClock();
@@ -191,9 +229,11 @@ public sealed class OrdinaryFuseTests
             await server.ListStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
             await fs.WriteAsync(handle, new byte[] { 6 }, 1);
             await fs.FsyncAsync(handle);
+            var fresh = fs.GetAttrAsync("file");
             server.ReleaseList.TrySetResult();
-            Assert.Single(await stale);
-            Assert.Single(await fs.ReadDirAsync(""));
+            Assert.Equal(1, Assert.Single(await stale).Length);
+            Assert.Equal(2, (await fresh).Length);
+            Assert.Equal(2, Assert.Single(await fs.ReadDirAsync("")).Length);
             Assert.Equal(3, server.ListCalls);
         }
     }
@@ -217,6 +257,7 @@ public sealed class OrdinaryFuseTests
         private int _generation;
         public byte[]? Bytes { get; private set; } = bytes;
         public bool DelayNextCommit { get; set; }
+        public int ExtraEntries { get; init; }
         public bool DelayFirstList { get; set; }
         public bool FailNextList { get; set; }
         public int ListCalls { get; private set; }
@@ -246,6 +287,12 @@ public sealed class OrdinaryFuseTests
                     return new(HttpStatusCode.ServiceUnavailable);
                 }
                 object[] files = Bytes is null ? [] : [Metadata()];
+                if (ExtraEntries > 0)
+                    files = files.Concat(Enumerable.Range(0, ExtraEntries).Select(i => (object)new
+                    {
+                        entryId = _id, name = $"synthetic-{i}", length = 1,
+                        createdAt = DateTimeOffset.UnixEpoch, modifiedAt = DateTimeOffset.UnixEpoch,
+                    })).ToArray();
                 if (DelayFirstList)
                 {
                     DelayFirstList = false;
