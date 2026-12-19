@@ -184,6 +184,19 @@ builder.Services.AddCascadingAuthenticationState();
 // ---- レート制限 ----
 builder.Services.AddRateLimiter(options =>
 {
+    options.RejectionStatusCode = StatusCodes.Status429TooManyRequests;
+    options.OnRejected = (context, _) =>
+    {
+        if (context.Lease.TryGetMetadata(MetadataName.RetryAfter, out var retryAfter)
+            && retryAfter > TimeSpan.Zero)
+        {
+            context.HttpContext.Response.Headers.RetryAfter =
+                ((long)Math.Ceiling(retryAfter.TotalSeconds))
+                .ToString(System.Globalization.CultureInfo.InvariantCulture);
+        }
+        return ValueTask.CompletedTask;
+    };
+
     // 認証エンドポイント: 1 IP あたり AuthRateLimitPerMinute req/min（既定 10）
     options.AddPolicy("auth", httpContext =>
         RateLimitPartition.GetSlidingWindowLimiter(
