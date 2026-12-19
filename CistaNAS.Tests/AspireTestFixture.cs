@@ -22,6 +22,8 @@ public class AspireFixture : IAsyncLifetime
     public const string Username = "admin";
     public const string Password = "initial-pw-1234";
 
+    protected virtual string ApiRateLimitPerMinute => "100000";
+
     public async Task InitializeAsync()
     {
         // テスト専用の一時ディレクトリを作成
@@ -40,7 +42,7 @@ public class AspireFixture : IAsyncLifetime
             .WithEnvironment("CistaNas__Auth__AuthRateLimitPerMinute", "100000")
             // 全テストクラスが 1 アプリ・1 IP に直列に大量リクエストを送るため
             // 一般 API のレート制限も緩和（本番既定は 100 req/min のまま）
-            .WithEnvironment("CistaNas__Auth__ApiRateLimitPerMinute", "100000");
+            .WithEnvironment("CistaNas__Auth__ApiRateLimitPerMinute", ApiRateLimitPerMinute);
 
         _app = await builder.BuildAsync();
         await _app.StartAsync();
