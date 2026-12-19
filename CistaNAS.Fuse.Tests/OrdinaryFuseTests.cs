@@ -128,10 +128,127 @@ public sealed class OrdinaryFuseTests
         }
     }
 
-    private static OrdinaryFuseAdapter Create(OrdinaryServer server, out HttpClient http)
+    [Fact]
+    public async Task BrowseCoalescesConcurrentRequestsAndExpiresWithoutServingOnError()
+    {
+        var clock = new BrowseClock();
+        using var server = new OrdinaryServer([1]) { DelayFirstList = true };
+        await using var fs = Create(server, out var http, clock);
+        using (http)
+        {
+            var stat = fs.GetAttrAsync("file");
+            await server.ListStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            var listing = fs.ReadDirAsync("");
+            server.ReleaseList.TrySetResult();
+            await stat;
+            Assert.Single(await listing);
+            Assert.Equal(1, server.ListCalls);
+
+            server.ReplaceExternally([1, 2, 3]);
+            await fs.GetAttrAsync("file");
+            Assert.Equal(1, server.ListCalls);
+
+            clock.Now += OrdinaryFuseAdapter.BrowseLifetime.Ticks;
+            server.FailNextList = true;
+            await Assert.ThrowsAsync<HttpRequestException>(() => fs.ReadDirAsync(""));
+            Assert.Single(await fs.ReadDirAsync(""));
+            Assert.Equal(3, server.ListCalls);
+        }
+    }
+
+    [Fact]
+    public async Task OversizedBrowseSharesInFlightListingWithoutCachingIt()
+    {
+        using var server = new OrdinaryServer([1]) { DelayFirstList = true, ExtraEntries = 1024 };
+        await using var fs = Create(server, out var http, new BrowseClock());
+        using (http)
+        {
+            var first = fs.GetAttrAsync("file");
+            await server.ListStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            var concurrent = Enumerable.Range(0, 7).Select(_ => fs.ReadDirAsync("")).ToArray();
+            server.ReleaseList.TrySetResult();
+            await first;
+            foreach (var listing in await Task.WhenAll(concurrent)) Assert.Equal(1025, listing.Count);
+            Assert.Equal(1, server.ListCalls);
+            Assert.Equal(1025, (await fs.ReadDirAsync("")).Count);
+            Assert.Equal(2, server.ListCalls);
+        }
+    }
+
+    [Fact]
+    public async Task CancellingBrowseLeaderDoesNotCancelOtherWaiters()
+    {
+        using var server = new OrdinaryServer([1]) { DelayFirstList = true, ExtraEntries = 1024 };
+        await using var fs = Create(server, out var http, new BrowseClock());
+        using (http)
+        using (var cancelled = new CancellationTokenSource())
+        {
+            var first = fs.GetAttrAsync("file", cancelled.Token);
+            await server.ListStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            var second = fs.ReadDirAsync("");
+            cancelled.Cancel();
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => first);
+            server.ReleaseList.TrySetResult();
+            Assert.Equal(1025, (await second).Count);
+            Assert.Equal(1, server.ListCalls);
+        }
+    }
+
+    [Fact]
+    public async Task OpenUsesFreshServerIdentityAndSaveInvalidatesBrowseSnapshot()
+    {
+        var clock = new BrowseClock();
+        using var server = new OrdinaryServer([1]);
+        await using var fs = Create(server, out var http, clock);
+        using (http)
+        {
+            await fs.GetAttrAsync("file");
+            server.ReplaceExternally([2, 3]);
+            var handle = await fs.OpenAsync("file", write: true, create: false, truncate: false);
+            Assert.Equal(2, server.ListCalls);
+            await fs.WriteAsync(handle, new byte[] { 4 }, 2);
+            await fs.FsyncAsync(handle);
+            await fs.ReleaseAsync(handle);
+            Assert.Single(await fs.ReadDirAsync(""));
+            Assert.Equal(3, server.ListCalls);
+            Assert.Equal(new byte[] { 2, 3, 4 }, server.Bytes);
+            Assert.Equal(new[] { "\"gen-1\"" }, server.Matches);
+        }
+    }
+
+    [Fact]
+    public async Task BrowseResponseStartedBeforeSaveCannotRepopulateSnapshot()
+    {
+        using var server = new OrdinaryServer([1]);
+        await using var fs = Create(server, out var http, new BrowseClock());
+        using (http)
+        {
+            var handle = await fs.OpenAsync("file", write: true, create: false, truncate: false);
+            server.DelayFirstList = true;
+            var stale = fs.ReadDirAsync("");
+            await server.ListStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            await fs.WriteAsync(handle, new byte[] { 6 }, 1);
+            await fs.FsyncAsync(handle);
+            var fresh = fs.GetAttrAsync("file");
+            server.ReleaseList.TrySetResult();
+            Assert.Equal(1, Assert.Single(await stale).Length);
+            Assert.Equal(2, (await fresh).Length);
+            Assert.Equal(2, Assert.Single(await fs.ReadDirAsync("")).Length);
+            Assert.Equal(3, server.ListCalls);
+        }
+    }
+
+    private sealed class BrowseClock : TimeProvider
+    {
+        public long Now { get; set; }
+        public override long TimestampFrequency => TimeSpan.TicksPerSecond;
+        public override long GetTimestamp() => Now;
+    }
+
+    private static OrdinaryFuseAdapter Create(OrdinaryServer server, out HttpClient http, TimeProvider? clock = null)
     {
         http = new HttpClient(server, disposeHandler: false) { BaseAddress = new Uri("http://127.0.0.1/") };
-        return new(new CistaNasApiClient(http), "vol", Path.GetTempPath());
+        return new(new CistaNasApiClient(http), "vol", Path.GetTempPath(), clock ?? TimeProvider.System);
     }
 
     private sealed class OrdinaryServer(byte[]? bytes, string name = "file") : HttpMessageHandler
@@ -140,6 +257,12 @@ public sealed class OrdinaryFuseTests
         private int _generation;
         public byte[]? Bytes { get; private set; } = bytes;
         public bool DelayNextCommit { get; set; }
+        public int ExtraEntries { get; init; }
+        public bool DelayFirstList { get; set; }
+        public bool FailNextList { get; set; }
+        public int ListCalls { get; private set; }
+        public TaskCompletionSource ListStarted { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public TaskCompletionSource ReleaseList { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public bool CreateOnlySeen { get; private set; }
         public List<string> Matches { get; } = [];
         public TaskCompletionSource CommitStarted { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -156,10 +279,28 @@ public sealed class OrdinaryFuseTests
         protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
         {
             if (request.Method == HttpMethod.Get && request.RequestUri!.AbsolutePath.EndsWith('/'))
-                return new(HttpStatusCode.OK)
+            {
+                ListCalls++;
+                if (FailNextList)
                 {
-                    Content = JsonContent.Create(new { files = Bytes is null ? Array.Empty<object>() : [Metadata()] }),
-                };
+                    FailNextList = false;
+                    return new(HttpStatusCode.ServiceUnavailable);
+                }
+                object[] files = Bytes is null ? [] : [Metadata()];
+                if (ExtraEntries > 0)
+                    files = files.Concat(Enumerable.Range(0, ExtraEntries).Select(i => (object)new
+                    {
+                        entryId = _id, name = $"synthetic-{i}", length = 1,
+                        createdAt = DateTimeOffset.UnixEpoch, modifiedAt = DateTimeOffset.UnixEpoch,
+                    })).ToArray();
+                if (DelayFirstList)
+                {
+                    DelayFirstList = false;
+                    ListStarted.TrySetResult();
+                    await ReleaseList.Task.WaitAsync(TimeSpan.FromSeconds(5), ct);
+                }
+                return new(HttpStatusCode.OK) { Content = JsonContent.Create(new { files }) };
+            }
 
             if (request.Method == HttpMethod.Get)
             {
