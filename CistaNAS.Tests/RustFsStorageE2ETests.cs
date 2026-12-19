@@ -317,6 +317,66 @@ public partial class RustFsStorageE2ETests(RustFsFixture fixture, ITestOutputHel
     }
 
     [Fact]
+    public async Task S3_PinnedPersonalHashKeepsPendingOverwritePrivate()
+    {
+        string volume = $"s3-pinned-hash-{Guid.NewGuid():N}";
+        byte[] master = E2eeCrypto.GenerateMasterKey();
+        byte[] salt = RandomNumberGenerator.GetBytes(16);
+        byte[] kek = E2eeCrypto.DeriveKek(RustFsFixture.Username, RustFsFixture.Password, salt, 1000);
+        byte[] fileSalt = E2eeCrypto.GenerateFileSalt();
+        byte[] fileKey = E2eeCrypto.DeriveFileKey(master, fileSalt);
+        try
+        {
+            var (nonce, wrapped, tag) = E2eeCrypto.WrapMasterKey(master, kek);
+            await Api.CreateVolumeAsync(volume, RustFsFixture.Username, nonce, wrapped, tag, salt, 1000);
+            await Api.MountAsync(volume);
+            using var readerHttp = CreateAuthClient();
+            var reader = new CistaNasApiClient(readerHttp);
+
+            byte[] oldPlain = [1, 2, 3, 4];
+            byte[] newPlain = [5, 6, 7, 8];
+            byte[] oldCipher = E2eeCrypto.EncryptChunk(oldPlain, fileKey, 0, fileSalt, isFirstChunk: true);
+            byte[] newCipher = E2eeCrypto.EncryptChunk(newPlain, fileKey, 0, fileSalt, isFirstChunk: true);
+            string oldHash = Convert.ToHexString(SHA256.HashData(oldCipher));
+            string newHash = Convert.ToHexString(SHA256.HashData(newCipher));
+            var (fileId, lease) = await Api.CreateFileAsync(
+                volume, E2eeCrypto.EncryptFilename("pinned.bin", master), oldCipher.Length, 1);
+            try
+            {
+                await Api.UploadChunkAsync(volume, fileId, 0, oldCipher, lease);
+                long oldGeneration = (await Api.FinalizeFileAsync(volume, fileId, oldCipher.Length, lease, 1)).GetValueOrDefault();
+                Assert.True(oldGeneration > 0);
+
+                await Api.UploadChunkAsync(volume, fileId, 0, newCipher, lease, replace: true);
+                Assert.Equal((oldHash, 0), await reader.GetChunkHashAsync(volume, fileId, 0, contentGeneration: oldGeneration));
+                Assert.Equal((oldHash, 0), await reader.GetChunkHashAsync(volume, fileId, 0));
+                Assert.Equal((newHash, 1), await Api.GetChunkHashAsync(volume, fileId, 0, lease, oldGeneration));
+                var oldRead = await reader.DownloadChunkAsync(volume, fileId, 0, contentGeneration: oldGeneration);
+                Assert.Equal(oldPlain, E2eeCrypto.DecryptChunk(oldRead.Data, fileKey, 0, out _));
+
+                long newGeneration = (await Api.FinalizeFileAsync(volume, fileId, newCipher.Length, lease, 1)).GetValueOrDefault();
+                Assert.True(newGeneration > oldGeneration);
+                await Assert.ThrowsAsync<E2eeReadIntegrityChangedException>(() =>
+                    reader.GetChunkHashAsync(volume, fileId, 0, contentGeneration: oldGeneration));
+                Assert.Equal((newHash, 1), await reader.GetChunkHashAsync(volume, fileId, 0, contentGeneration: newGeneration));
+                Assert.Equal((newHash, 1), await reader.GetChunkHashAsync(volume, fileId, 0));
+                var newRead = await reader.DownloadChunkAsync(volume, fileId, 0, contentGeneration: newGeneration);
+                Assert.Equal(newPlain, E2eeCrypto.DecryptChunk(newRead.Data, fileKey, 0, out _));
+            }
+            finally
+            {
+                await Api.ReleaseWriteLeaseAsync(volume, fileId, lease);
+            }
+        }
+        finally
+        {
+            CryptographicOperations.ZeroMemory(kek);
+            CryptographicOperations.ZeroMemory(fileKey);
+            CryptographicOperations.ZeroMemory(master);
+        }
+    }
+
+    [Fact]
     public async Task S3_07_Media_Streaming_Token()
     {
         // ストリーミングトークン発行エンドポイントの動作確認
