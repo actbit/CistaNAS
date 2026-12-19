@@ -487,9 +487,10 @@ public sealed class V7TransportService
         CancellationToken ct = default, int? clientEpoch = null)
     {
         EnsureEnabled();
-        string volumeName;
-        using (await _keys.EnterAsync(groupName, ct))
-            volumeName = await EnsureMemberVolumeAsync(groupName, username, ct);
+        // Preflight checks membership and the wrapped key but does not mount or
+        // mutate anything. ReserveTransferAsync authorizes under the group guard,
+        // and the final guard rechecks current membership, mount and key before PUT.
+        string volumeName = await EnsureMemberVolumeKeyAsync(groupName, username, ct);
         byte[] wire = await ReadBoundedAsync(transportEnvelope, transportLength, ct);
         try
         {
