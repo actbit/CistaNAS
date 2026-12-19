@@ -14,16 +14,28 @@ public sealed class OrdinaryFuseAdapter : ILinuxFuseBackend, IAsyncDisposable
     internal const int WritableBytes = 8 * 1024 * 1024;
     internal const int MaxNameUtf8Bytes = 255;
     private const int WritableHandles = 8;
+    internal static readonly TimeSpan BrowseLifetime = TimeSpan.FromMilliseconds(500);
+    private const int BrowseEntryLimit = 1024;
+    private const int BrowseNameCharacterLimit = 128 * 1024;
 
     private readonly CistaNasApiClient _api;
     private readonly string _volume;
     private readonly ConcurrentDictionary<ulong, Handle> _handles = new();
     private readonly SemaphoreSlim _writableSlots = new(WritableHandles);
+    private readonly TimeProvider _clock;
+    private readonly object _browseState = new();
+    private BrowseSnapshot? _browseSnapshot;
+    private BrowseFetch? _browseInFlight;
+    private long _browseEpoch;
     private long _next;
-    private bool _disposed;
+    private volatile bool _disposed;
 
     public OrdinaryFuseAdapter(CistaNasApiClient api, string volume, string mountPoint)
+        : this(api, volume, mountPoint, TimeProvider.System) { }
+
+    internal OrdinaryFuseAdapter(CistaNasApiClient api, string volume, string mountPoint, TimeProvider clock)
     {
+        _clock = clock;
         _api = api;
         _volume = volume;
         Options = new() { MountPoint = mountPoint, CommitOnRelease = false };
@@ -35,8 +47,8 @@ public sealed class OrdinaryFuseAdapter : ILinuxFuseBackend, IAsyncDisposable
     {
         path = Normalize(path);
         if (path.Length == 0) return DirectoryStat(path);
-        var entries = await CistaNasApiClientFiles.ListFilesAsync(_api, _volume, ct);
-        var file = entries.Find(f => string.Equals(f.Name, path, StringComparison.Ordinal));
+        var entries = await GetBrowseEntriesAsync(ct);
+        var file = entries.FirstOrDefault(f => string.Equals(f.Name, path, StringComparison.Ordinal));
         return file is not null ? FileStat(path, file.Length, file.CreatedAt, file.ModifiedAt)
             : entries.Any(f => f.Name.StartsWith(path + "/", StringComparison.Ordinal)) ? DirectoryStat(path)
             : throw new FileNotFoundException(path);
@@ -52,7 +64,7 @@ public sealed class OrdinaryFuseAdapter : ILinuxFuseBackend, IAsyncDisposable
     {
         path = Normalize(path);
         string prefix = path.Length == 0 ? "" : path + "/";
-        var entries = await CistaNasApiClientFiles.ListFilesAsync(_api, _volume, ct);
+        var entries = await GetBrowseEntriesAsync(ct);
         var result = new Dictionary<string, E2eeFuseDirectoryEntry>(StringComparer.Ordinal);
         foreach (var entry in entries)
         {
@@ -70,6 +82,94 @@ public sealed class OrdinaryFuseAdapter : ILinuxFuseBackend, IAsyncDisposable
         if (path.Length != 0 && result.Count == 0) throw new DirectoryNotFoundException(path);
         return result.Values.OrderBy(entry => entry.Name, StringComparer.Ordinal).ToArray();
     }
+
+    // Only stat/readdir use this snapshot; Open must consult the server for entry identity.
+    private async Task<IReadOnlyList<FileMetadata>> GetBrowseEntriesAsync(CancellationToken ct)
+    {
+        while (true)
+        {
+            ct.ThrowIfCancellationRequested();
+            BrowseFetch fetch;
+            bool start;
+            bool canShare;
+            lock (_browseState)
+            {
+                ObjectDisposedException.ThrowIf(_disposed, this);
+                long now = _clock.GetTimestamp();
+                if (_browseSnapshot is { } snapshot
+                    && _clock.GetElapsedTime(snapshot.Started, now) < BrowseLifetime)
+                    return snapshot.Entries;
+                _browseSnapshot = null;
+                start = _browseInFlight is null;
+                fetch = _browseInFlight ??= new BrowseFetch(now, _browseEpoch);
+                canShare = fetch.Epoch == _browseEpoch
+                    && _clock.GetElapsedTime(fetch.Started, now) < BrowseLifetime;
+            }
+
+            if (start)
+                _ = FetchBrowseEntriesAsync(fetch);
+
+            if (canShare)
+                return await fetch.Completion.Task.WaitAsync(ct).ConfigureAwait(false);
+
+            // Don't use a response started before our write, but keep at most
+            // one listing request in flight even while writes invalidate it.
+            await ((Task)fetch.Completion.Task).WaitAsync(ct)
+                .ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+        }
+    }
+
+    private async Task FetchBrowseEntriesAsync(BrowseFetch fetch)
+    {
+        try
+        {
+            // The shared request uses the HttpClient timeout. Individual
+            // callers can cancel their wait without cancelling other readers.
+            var entries = await CistaNasApiClientFiles.ListFilesAsync(_api, _volume).ConfigureAwait(false);
+            if (entries.Count <= BrowseEntryLimit && entries.Sum(entry => (long)entry.Name.Length) <= BrowseNameCharacterLimit)
+            {
+                lock (_browseState)
+                {
+                    if (!_disposed && fetch.Epoch == _browseEpoch && _clock.GetElapsedTime(fetch.Started) < BrowseLifetime)
+                        _browseSnapshot = new(fetch.Started, entries);
+                }
+            }
+            lock (_browseState)
+            {
+                _browseInFlight = null;
+                fetch.Completion.TrySetResult(entries);
+            }
+        }
+        catch (Exception ex)
+        {
+            lock (_browseState)
+            {
+                _browseInFlight = null;
+                fetch.Completion.TrySetException(ex);
+                // All callers may have cancelled their waits.
+                _ = fetch.Completion.Task.Exception;
+            }
+        }
+    }
+
+    private sealed class BrowseFetch(long started, long epoch)
+    {
+        public readonly long Started = started;
+        public readonly long Epoch = epoch;
+        public readonly TaskCompletionSource<IReadOnlyList<FileMetadata>> Completion =
+            new(TaskCreationOptions.RunContinuationsAsynchronously);
+    }
+
+    private void InvalidateBrowseEntries()
+    {
+        lock (_browseState)
+        {
+            ++_browseEpoch;
+            _browseSnapshot = null;
+        }
+    }
+
+    private sealed record BrowseSnapshot(long Started, IReadOnlyList<FileMetadata> Entries);
 
     public async Task<ulong> OpenAsync(string path, bool write, bool create, bool truncate,
         CancellationToken ct = default, bool exclusive = false)
@@ -190,6 +290,8 @@ public sealed class OrdinaryFuseAdapter : ILinuxFuseBackend, IAsyncDisposable
             {
                 throw new E2eeFileExistsException();
             }
+            // Even an ambiguous response can hide a successful publication.
+            finally { InvalidateBrowseEntries(); }
             var result = saved.Metadata;
             if (result.EntryId is null || result.EntryId == Guid.Empty
                 || result.Length != file.Length || !string.Equals(result.Name, file.Path, StringComparison.Ordinal))
@@ -230,6 +332,7 @@ public sealed class OrdinaryFuseAdapter : ILinuxFuseBackend, IAsyncDisposable
     public async ValueTask DisposeAsync()
     {
         _disposed = true;
+        InvalidateBrowseEntries();
         foreach (var id in _handles.Keys) await ReleaseAsync(id);
     }
 

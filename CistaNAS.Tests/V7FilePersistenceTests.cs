@@ -10,6 +10,7 @@ using CistaNAS.Web.Models;
 using CistaNAS.Web.Crypto.V7;
 using CistaNAS.Web.Volume;
 using CistaNAS.Web.Services;
+using CistaNAS.Web.Storage;
 using Microsoft.Extensions.DependencyInjection;
 using System.Net;
 using System.Net.Http;
@@ -136,6 +137,68 @@ public sealed class V7FilePersistenceTests
             }
             throw new InvalidOperationException(p);
         }
+    }
+
+
+    [Fact]
+    public async Task UploadSkipsOnlyPreflightGroupLockAndSurvivesRolloverBetweenChunks()
+    {
+        var clock = new EpochClock();
+        CountGroupLocksStorage? observed = null;
+        (var provider, _) = TestHelper.BuildTestServices(clock: clock,
+            storageFactory: root => observed = new(new LocalStorageProvider(root)));
+        await using var lifetime = (IAsyncDisposable)provider;
+        using var scope = provider.CreateScope();
+        var sp = scope.ServiceProvider;
+        var srv = sp.GetRequiredService<V7TransportService>();
+        var keys = sp.GetRequiredService<V7GroupTransportKeyStore>();
+        await sp.GetRequiredService<AccountService>().CreateUserAsync(user, Guid.NewGuid().ToString("N"), "user");
+        await sp.GetRequiredService<GroupService>().CreateGroupAsync(name, user);
+        var vol = await srv.CreateGroupVolumeAsync(name, user, new CreateGroupE2eeVolumeRequest(name, new VolumeHeader.UserWrappedKey(), 4096));
+        using var adapter = new ServiceAdapter(srv);
+        using var http = new HttpClient(adapter) { BaseAddress = new Uri("https://local.invalid/") };
+        var api = new CistaNasApiClient(http);
+        byte[] a = RandomNumberGenerator.GetBytes(4096), b = RandomNumberGenerator.GetBytes(58);
+        var (fileId, lease) = await api.CreateFileAsync(vol.Name, "encrypted", a.Length + b.Length, 2);
+        using (var seed = await keys.EnsureAsync(name)) Assert.Equal(1, seed.Epoch);
+        int groupLocks = observed!.Count;
+        string volumeId = (await sp.GetRequiredService<VolumeService>().GetVolumeIdAsync(vol.Name))!;
+        using (var current = await keys.LoadAsync(name))
+        {
+            var ctx = new V7TransportChunkContext(name, volumeId, fileId, 0, 0, 0, current!.Epoch, a.Length);
+            byte[] wire = V7TransportChunkCrypto.Encrypt(ctx, current.Key, a);
+            using var input = new MemoryStream(wire);
+            await srv.UploadChunkAsync(name, user, fileId, 0, input, wire.Length, false, lease, clientEpoch: current.Epoch);
+        }
+        Assert.Equal(2, observed.Count - groupLocks);
+        clock.Now += V7Constants.MaxKeyAge;
+        await api.UploadChunkAsync(vol.Name, fileId, 1, b, lease);
+        using (var rotated = await keys.LoadAsync(name)) Assert.Equal(2, rotated!.Epoch);
+        var staged = await srv.ListEntriesAsync(name, user);
+        await api.FinalizeFileAsync(vol.Name, fileId, a.Length + b.Length, lease, 2, staged.Revision);
+        Assert.Equal(a, (await api.DownloadChunkAsync(vol.Name, fileId, 0)).Data);
+        Assert.Equal(b, (await api.DownloadChunkAsync(vol.Name, fileId, 1)).Data);
+        await api.ReleaseWriteLeaseAsync(vol.Name, fileId, lease);
+    }
+
+    private sealed class CountGroupLocksStorage(IStorageProvider inner) : IStorageProvider
+    {
+        private int _count;
+        public int Count => Volatile.Read(ref _count);
+        public string RecoveryIdentity => inner.RecoveryIdentity;
+        public Task<byte[]?> ReadAsync(string path, CancellationToken ct = default) => inner.ReadAsync(path, ct);
+        public Task WriteAsync(string path, Stream data, CancellationToken ct = default) => inner.WriteAsync(path, data, ct);
+        public Task WriteAtomicAsync(string path, Stream data, CancellationToken ct = default) => inner.WriteAtomicAsync(path, data, ct);
+        public Task DeleteAsync(string path, CancellationToken ct = default) => inner.DeleteAsync(path, ct);
+        public Task<bool> ExistsAsync(string path, CancellationToken ct = default) => inner.ExistsAsync(path, ct);
+        public Task<System.Collections.Generic.IReadOnlyList<string>> ListAsync(string? prefix = null, CancellationToken ct = default)
+            => inner.ListAsync(prefix, ct);
+        public Task<IDisposable> AcquireLockAsync(string path, CancellationToken ct = default)
+        {
+            if (path.StartsWith("v7/mutations/group/", StringComparison.Ordinal)) Interlocked.Increment(ref _count);
+            return inner.AcquireLockAsync(path, ct);
+        }
+        public void RemoveLock(string path) => inner.RemoveLock(path);
     }
 
     private sealed class EpochClock : TimeProvider
