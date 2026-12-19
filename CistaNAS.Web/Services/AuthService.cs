@@ -7,6 +7,7 @@ using Microsoft.AspNetCore.Identity;
 using Microsoft.Extensions.Options;
 using Microsoft.IdentityModel.JsonWebTokens;
 using Microsoft.IdentityModel.Tokens;
+using Npgsql;
 
 namespace CistaNAS.Web.Services;
 
@@ -24,12 +25,13 @@ public sealed class AuthService(
     /// 資格情報を検証し、成功時に JWT を発行する。失敗時は null。
     /// ロックアウト状態のユーザーは拒否し、失敗回数を追跡する。
     /// </summary>
-    public async Task<LoginResponse?> AuthenticateAsync(string username, string password)
+    public async Task<LoginResponse?> AuthenticateAsync(string username, string password, CancellationToken ct = default)
     {
         if (string.IsNullOrEmpty(username) || string.IsNullOrEmpty(password))
             return null;
 
-        var user = await accountService.FindAsync(username);
+        var user = await FindLoginUserWithOneRetryAsync(() => accountService.FindAsync(username), ct);
+        ct.ThrowIfCancellationRequested();
         if (user is null)
         {
             // ユーザーが存在しない場合もダミー計算を実行してタイミングを均一化（ユーザー列挙対策）
@@ -58,6 +60,47 @@ public sealed class AuthService(
 
         logger.LogInformation("ログイン成功: ユーザー '{Username}'", username);
         return await IssueTokenAsync(user);
+    }
+
+    // Only the first, read-only query is safe to repeat. Do not retry password
+    // checking, lockout counter updates, or token issuance.
+    internal static async Task<ApplicationUser?> FindLoginUserWithOneRetryAsync(
+        Func<Task<ApplicationUser?>> findUser, CancellationToken ct)
+    {
+        ct.ThrowIfCancellationRequested();
+        try
+        {
+            return await findUser();
+        }
+        catch (Exception ex) when (IsDatabaseConnectionInterruption(ex))
+        {
+            // The driver discards the broken connector before the next query.
+            ct.ThrowIfCancellationRequested();
+            try
+            {
+                return await findUser();
+            }
+            catch (Exception retryError) when (IsDatabaseConnectionInterruption(retryError))
+            {
+                ct.ThrowIfCancellationRequested();
+                throw new LoginLookupUnavailableException(retryError);
+            }
+        }
+    }
+
+    private static bool IsDatabaseConnectionInterruption(Exception error)
+    {
+        // EF wraps provider-classified transient failures in InvalidOperationException.
+        var cause = error is InvalidOperationException { InnerException: NpgsqlException inner } ? inner : error;
+        return cause switch
+        {
+            PostgresException { SqlState: PostgresErrorCodes.AdminShutdown
+                or PostgresErrorCodes.CrashShutdown or PostgresErrorCodes.CannotConnectNow } => true,
+            PostgresException => false,
+            NpgsqlException { IsTransient: true, InnerException: IOException
+                or System.Net.Sockets.SocketException or TimeoutException } => true,
+            _ => false
+        };
     }
 
     public async Task<LoginResponse> IssueTokenAsync(ApplicationUser user)
@@ -144,3 +187,6 @@ public sealed class AuthService(
         return await accountService.ChangePasswordAsync(username, oldPassword, newPassword);
     }
 }
+
+internal sealed class LoginLookupUnavailableException(Exception innerException)
+    : Exception("The login database is temporarily unavailable.", innerException);
