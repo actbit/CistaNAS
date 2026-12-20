@@ -414,6 +414,9 @@ namespace CistaNAS.Web.Migrations.Sqlite.Migrations
                     b.Property<Guid>("VolumeId")
                         .HasColumnType("TEXT");
 
+                    b.Property<long?>("CatalogRevision")
+                        .HasColumnType("INTEGER");
+
                     b.Property<bool>("IsRetired")
                         .HasColumnType("INTEGER");
 
@@ -424,6 +427,13 @@ namespace CistaNAS.Web.Migrations.Sqlite.Migrations
                         .IsRequired()
                         .HasMaxLength(256)
                         .HasColumnType("TEXT");
+
+                    b.Property<byte[]>("OwnerPasswordWrappedGroupKey")
+                        .HasMaxLength(1024)
+                        .HasColumnType("BLOB");
+
+                    b.Property<int?>("ProtocolVersion")
+                        .HasColumnType("INTEGER");
 
                     b.HasKey("DeploymentId", "VolumeId");
 
