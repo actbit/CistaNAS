@@ -13,8 +13,8 @@ if (enableSeaweedFs && enableRustFs)
 
 if (enableSeaweedFs)
 {
-    var accessKey = RequireSetting("SEAWEEDFS_ACCESS_KEY");
-    var secretKey = RequireSetting("SEAWEEDFS_SECRET_KEY");
+    var accessKey = builder.AddParameter("seaweedfs-access-key", RequireSetting("SEAWEEDFS_ACCESS_KEY"), secret: true);
+    var secretKey = builder.AddParameter("seaweedfs-secret-key", RequireSetting("SEAWEEDFS_SECRET_KEY"), secret: true);
     var bucket = builder.Configuration["SEAWEEDFS_BUCKET"] ?? "cistanas";
     const string imageDigest = "f26673b1a6c7545d8b68f70513ebe07b71d2c5d1173357039e5b679bcb5ea168";
     var seaweed = builder.AddContainer("seaweedfs", "chrislusf/seaweedfs", "4.58")
@@ -33,7 +33,7 @@ if (enableSeaweedFs)
         .WithEnvironment("CistaNas__DataRoot", Path.Combine(builder.AppHostDirectory, "data-seaweedfs"))
         .WithEnvironment("AWS_ACCESS_KEY_ID", accessKey)
         .WithEnvironment("AWS_SECRET_ACCESS_KEY", secretKey)
-        .WithEnvironment(context => context.EnvironmentVariables["CistaNas__Storage__EndpointOverride"] = endpoint.Url)
+        .WithEnvironment("CistaNas__Storage__EndpointOverride", endpoint)
         .WaitFor(seaweed);
 }
 
