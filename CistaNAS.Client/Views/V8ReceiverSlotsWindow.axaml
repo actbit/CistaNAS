@@ -1,0 +1,43 @@
+<Window xmlns="https://github.com/avaloniaui"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        x:Class="CistaNAS.Client.Views.V8ReceiverSlotsWindow"
+        Title="V8 受信スロット管理" Width="640" Height="720"
+        WindowStartupLocation="CenterOwner">
+    <ScrollViewer>
+        <StackPanel Margin="16" Spacing="8">
+            <TextBlock FontWeight="Bold" Text="V8 受信スロット" />
+            <TextBlock TextWrapping="Wrap" Text="この画面は受信スロットの作成・一覧専用です。ストレージ作成、ボリューム追加、マウントはできません。" />
+            <StackPanel x:Name="TrustPanel" Spacing="5">
+                <TextBlock TextWrapping="Wrap" Text="別の信頼できる記録にある、このサーバーの導入 ID と自分の登録済み ID・指紋を照合します。サーバーから受け取った値はそのまま承認しないでください。" />
+                <TextBox x:Name="Deployment" MaxLength="36" PlaceholderText="導入 ID (GUID)" />
+                <TextBox x:Name="SelfId" MaxLength="256" PlaceholderText="自分の安定ユーザー ID" />
+                <TextBox x:Name="SelfFingerprint" MaxLength="64" PlaceholderText="登録時に記録した自分の署名指紋 (64 桁)" />
+                <Button Content="照合して管理を開始" Click="ConnectClick" />
+            </StackPanel>
+            <StackPanel x:Name="ManagementPanel" Spacing="6" IsVisible="False">
+                <TextBlock FontWeight="Bold" Text="登録済みスロット" />
+                <ItemsControl x:Name="SlotRows" />
+                <StackPanel Orientation="Horizontal" Spacing="8">
+                    <Button Content="一覧更新" Click="RefreshClick" />
+                    <Button x:Name="NextPage" Content="次のページ" Click="NextClick" IsVisible="False" />
+                </StackPanel>
+                <TextBlock FontWeight="Bold" Text="新しい受信スロットを作成" />
+                <TextBlock TextWrapping="Wrap" Text="所有者の公開カードを貼り付け、別経路で本人から確認した ID と指紋を照合してください。複数の所有者を指定できます。" />
+                <TextBox x:Name="OwnerCard" MaxLength="16384" AcceptsReturn="True" MaxHeight="100" PlaceholderText="所有者の公開カード JSON" />
+                <TextBox x:Name="OwnerId" MaxLength="256" PlaceholderText="別経路で確認した所有者 ID" />
+                <TextBox x:Name="OwnerFingerprint" MaxLength="64" PlaceholderText="別経路で確認した所有者の署名指紋 (64 桁)" />
+                <StackPanel Orientation="Horizontal" Spacing="8">
+                    <Button Content="所有者を照合して追加" Click="AddOwnerClick" />
+                    <Button Content="所有者の選択をクリア" Click="ClearOwnersClick" />
+                </StackPanel>
+                <ItemsControl x:Name="OwnerRows" />
+                <TextBox x:Name="MaxVolumes" MaxLength="4" Text="1" PlaceholderText="最大ボリューム数 (1–1024)" />
+                <TextBox x:Name="SlotPassword" MaxLength="1024" PasswordChar="*" IsUndoEnabled="False" PlaceholderText="スロットパスワード" />
+                <TextBox x:Name="CommunicationPassword" MaxLength="1024" PasswordChar="*" IsUndoEnabled="False" PlaceholderText="コミュニケーションパスワード" />
+                <Button Content="スロットを作成" Click="CreateClick" />
+                <Button x:Name="RetryCreate" Content="同じスロットの登録を確認・再試行" IsVisible="False" Click="RetryClick" />
+            </StackPanel>
+            <TextBlock x:Name="Result" TextWrapping="Wrap" />
+        </StackPanel>
+    </ScrollViewer>
+</Window>

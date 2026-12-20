@@ -1,0 +1,225 @@
+using System.Net;
+using System.Net.Http.Json;
+using System.Security.Cryptography;
+using System.Text;
+using System.Text.Json;
+using CistaNAS.Client.Api;
+using CistaNAS.Client.ViewModels;
+using CistaNAS.Shared.Crypto.V8;
+
+namespace CistaNAS.Tests;
+
+public sealed class DesktopV8ReceiverSessionTests
+{
+    private static readonly Guid Deployment = Guid.Parse("676d3199-49ab-4a13-bc93-2e081c4070b1");
+    private static readonly Uri Original = new("https://desktop-origin.example/");
+    private const string Bearer = "test-only-login-token";
+
+    [Fact]
+    public async Task ReceiverControlRequiresBothRoutesAndOldSessionEndsOnEndpointChange()
+    {
+        var enrollment = MakeEnrollment();
+        var opened = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        int calls = 0;
+        using var wire = new Wire((request, _) =>
+        {
+            Assert.Equal(Original.Host, request.RequestUri!.Host);
+            Assert.Equal(Bearer, request.Headers.Authorization?.Parameter);
+            Assert.True(request.Headers.CacheControl?.NoStore);
+            Assert.Equal(HttpMethod.Get, request.Method);
+            Assert.Null(request.Content);
+            Interlocked.Increment(ref calls);
+            return Task.FromResult(request.RequestUri.AbsolutePath switch
+            {
+                "/api/v8/signing-identity" => Json(new { deploymentId = Deployment, userId = "stable-user", enrollment }),
+                "/api/v8/receiver-slots" => Json(new V8ReceiverSlotPage([], null)),
+                _ => throw new InvalidOperationException(),
+            });
+        });
+
+        var model = MakeModel((uri, token) =>
+        {
+            Assert.Equal(Original, uri);
+            Assert.Equal(Bearer, token);
+            return new(uri, token, wire);
+        });
+        model.PropertyChanged += (_, args) =>
+        {
+            if (args.PropertyName == nameof(MainViewModel.CanManageV8ReceiverSlots) && model.CanManageV8ReceiverSlots)
+                opened.TrySetResult();
+        };
+
+        Assert.False(model.CanManageV8ReceiverSlots);
+        await model.LoginCommand.ExecuteAsync(null);
+        await opened.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.Equal(2, calls);
+        var session = model.CurrentV8ReceiverSession!;
+        Assert.Equal("stable-user", session.State.UserId);
+        model.ServerUrl = "https://different-endpoint.example";
+        Assert.True(session.Lifetime.IsCancellationRequested);
+        Assert.False(model.CanManageV8ReceiverSlots);
+        Assert.Null(model.CurrentV8ReceiverSession);
+        await Assert.ThrowsAsync<ObjectDisposedException>(() => session.Client.GetOwnAsync());
+        await model.LogoutCommand.ExecuteAsync(null);
+    }
+
+    [Fact]
+    public async Task CleartextLoginNeverConstructsV8Transport()
+    {
+        int opened = 0;
+        var model = MakeModel((_, _) =>
+        {
+            Interlocked.Increment(ref opened);
+            throw new InvalidOperationException();
+        });
+        model.ServerUrl = "http://desktop-origin.example";
+        await model.LoginCommand.ExecuteAsync(null);
+        Assert.True(model.IsLoggedIn);
+        Assert.False(model.CanManageV8ReceiverSlots);
+        Assert.Equal(0, opened);
+        await model.LogoutCommand.ExecuteAsync(null);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task FirstEnrollmentUsesPublicProofAndOnlyDisplaysMatchingReadback(bool otherAlreadyEnrolled)
+    {
+        const string passphrase = "fixture-local-only-passphrase-not-on-wire";
+        V8IdentityEnrollment? stored = null;
+        int firstWrites = 0;
+        var enrolledSignal = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var receiptReady = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var wire = new Wire(async (request, ct) =>
+        {
+            Assert.Equal(Original.Host, request.RequestUri!.Host);
+            Assert.Equal(Bearer, request.Headers.Authorization?.Parameter);
+            Assert.True(request.Headers.CacheControl?.NoStore);
+            if (request.RequestUri.AbsolutePath == "/api/v8/receiver-slots")
+            {
+                Assert.Equal(HttpMethod.Get, request.Method);
+                receiptReady.TrySetResult();
+                return Json(new V8ReceiverSlotPage([], null));
+            }
+            Assert.Equal("/api/v8/signing-identity", request.RequestUri.AbsolutePath);
+            if (request.Method == HttpMethod.Get)
+                return Json(new { deploymentId = Deployment, userId = "stable-user", enrollment = stored });
+            Assert.Equal(HttpMethod.Put, request.Method);
+            Interlocked.Increment(ref firstWrites);
+            var json = await request.Content!.ReadAsStringAsync(ct);
+            Assert.DoesNotContain(passphrase, json);
+            using var doc = JsonDocument.Parse(json);
+            Assert.Equal(new[] { "card", "derivationVersion", "salt", "signature" },
+                doc.RootElement.EnumerateObject().Select(p => p.Name));
+            stored = otherAlreadyEnrolled ? MakeEnrollment()
+                : doc.RootElement.Deserialize<V8IdentityEnrollment>(new JsonSerializerOptions(JsonSerializerDefaults.Web));
+            Assert.NotNull(stored);
+            return new(otherAlreadyEnrolled ? HttpStatusCode.Conflict : HttpStatusCode.Created);
+        });
+        var model = MakeModel((uri, token) => new(uri, token, wire));
+        model.PropertyChanged += (_, args) =>
+        {
+            if (args.PropertyName == nameof(MainViewModel.CanEnrollV8Signer) && model.CanEnrollV8Signer)
+                enrolledSignal.TrySetResult();
+        };
+        Assert.False(model.CanEnrollV8Signer);
+        await model.LoginCommand.ExecuteAsync(null);
+        await enrolledSignal.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.Equal(0, firstWrites);
+        Assert.False(model.CanManageV8ReceiverSlots);
+        var session = model.CurrentV8EnrollmentSession!;
+        var attempt = Prepare(session, passphrase);
+        var shown = await model.RegisterV8SignerAsync(session, attempt, CancellationToken.None);
+        await receiptReady.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.Equal(1, firstWrites);
+        Assert.False(model.CanEnrollV8Signer);
+        Assert.Null(model.CurrentV8EnrollmentSession);
+        if (otherAlreadyEnrolled)
+            Assert.Null(shown);
+        else
+        {
+            Assert.NotNull(shown);
+            Assert.Equal("stable-user", shown.UserId);
+            Assert.Equal(Deployment, shown.DeploymentId);
+            Assert.Equal(64, shown.Fingerprint.Length);
+            Assert.Equal(attempt.Card.Fingerprint, shown.Fingerprint);
+            Assert.Equal(attempt.Card.SigningPublicKey, shown.SigningPublicKey);
+        }
+        await Assert.ThrowsAsync<OperationCanceledException>(() =>
+            model.RegisterV8SignerAsync(session, attempt, CancellationToken.None));
+        Assert.Equal(1, firstWrites);
+        await model.LogoutCommand.ExecuteAsync(null);
+    }
+
+    [Fact]
+    public async Task LateEnrollmentFromChangedEndpointCannotPublishOrReadBack()
+    {
+        var putEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var putRelease = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var available = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        int reads = 0;
+        using var wire = new Wire(async (request, _) =>
+        {
+            if (request.Method == HttpMethod.Get)
+            {
+                Interlocked.Increment(ref reads);
+                return Json(new { deploymentId = Deployment, userId = "stable-user", enrollment = (object?)null });
+            }
+            putEntered.TrySetResult();
+            await putRelease.Task; // Simulate a server that committed before seeing the cancellation.
+            return new(HttpStatusCode.Created);
+        });
+        var model = MakeModel((uri, token) => new(uri, token, wire));
+        model.PropertyChanged += (_, args) =>
+        {
+            if (args.PropertyName == nameof(MainViewModel.CanEnrollV8Signer) && model.CanEnrollV8Signer)
+                available.TrySetResult();
+        };
+        await model.LoginCommand.ExecuteAsync(null);
+        await available.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        var session = model.CurrentV8EnrollmentSession!;
+        var draft = Prepare(session, "fixture-slow-enrollment");
+        Task<V8ContactIdentityCard?> registration = model.RegisterV8SignerAsync(session, draft, CancellationToken.None);
+        try
+        {
+            await putEntered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            model.ServerUrl = "https://different-endpoint.example";
+        }
+        finally { putRelease.TrySetResult(); }
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(async () => await registration);
+        Assert.True(session.Lifetime.IsCancellationRequested);
+        Assert.False(model.CanEnrollV8Signer);
+        Assert.False(model.CanManageV8ReceiverSlots);
+        Assert.Equal(1, reads);
+        await model.LogoutCommand.ExecuteAsync(null);
+    }
+
+    private static V8IdentityEnrollment Prepare(DesktopV8ReceiverSession session, string phrase)
+    {
+        var bytes = Encoding.UTF8.GetBytes(phrase);
+        try { return session.Client.PrepareEnrollment(session.State, bytes); }
+        finally { CryptographicOperations.ZeroMemory(bytes); }
+    }
+
+    private static MainViewModel MakeModel(Func<Uri, string, CistaNasV8SigningIdentityClient> createV8) =>
+        new(uri => new HttpClient(new Wire((request, _) => Task.FromResult(request.RequestUri!.AbsolutePath switch
+        {
+            "/api/v1/auth/login" => Json(new { accessToken = Bearer }),
+            "/api/v1/volumes" => Json(Array.Empty<object>()),
+            _ => new(HttpStatusCode.NotFound),
+        }))) { BaseAddress = uri }, () => Task.CompletedTask, connectV8: createV8)
+        { ServerUrl = Original.AbsoluteUri, Username = "old-login-name", Password = "fixture-login" };
+
+    private static V8IdentityEnrollment MakeEnrollment()
+    {
+        var bytes = Encoding.UTF8.GetBytes("fixture-local-communication-passphrase");
+        try { return V8CommunicationIdentity.CreateEnrollment(bytes, new byte[V8CommunicationIdentity.SaltSize], 1, Deployment, "stable-user"); }
+        finally { CryptographicOperations.ZeroMemory(bytes); }
+    }
+
+    private static HttpResponseMessage Json<T>(T body) => new(HttpStatusCode.OK) { Content = JsonContent.Create(body) };
+    private sealed class Wire(Func<HttpRequestMessage, CancellationToken, Task<HttpResponseMessage>> send) : HttpMessageHandler
+    {
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct) => send(request, ct);
+    }
+}

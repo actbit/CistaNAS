@@ -1,0 +1,127 @@
+using CistaNAS.Client.Api;
+using CistaNAS.Shared.Crypto.V8;
+using CommunityToolkit.Mvvm.ComponentModel;
+
+namespace CistaNAS.Client.ViewModels;
+
+public partial class MainViewModel
+{
+    [ObservableProperty] private bool _canManageV8ReceiverSlots;
+    [ObservableProperty] private bool _canEnrollV8Signer;
+    internal DesktopV8ReceiverSession? CurrentV8ReceiverSession => CanManageV8ReceiverSlots ? _v8Session : null;
+    internal DesktopV8ReceiverSession? CurrentV8EnrollmentSession => CanEnrollV8Signer ? _v8Session : null;
+    private DesktopV8ReceiverSession? _v8Session;
+    private CancellationTokenSource? _v8Probe;
+    private readonly Func<Uri, string, CistaNasV8SigningIdentityClient>? _connectV8;
+
+    partial void OnServerUrlChanged(string value) => EndV8ReceiverSession();
+
+    private async Task ProbeV8ReceiverAsync(CistaNasApiClient session, string token)
+    {
+        if (_connectV8 is null || !IsLoggedIn || !ReferenceEquals(_api, session) || _http?.BaseAddress is not { } origin
+            || origin.Scheme != Uri.UriSchemeHttps
+            || !Uri.TryCreate(ServerUrl.TrimEnd('/'), UriKind.Absolute, out var selected) || selected != origin)
+            return;
+        var stop = new CancellationTokenSource();
+        var lifetime = stop.Token;
+        _v8Probe = stop;
+        CistaNasV8SigningIdentityClient? client = null;
+        try
+        {
+            // Only forward the current login token to its original HTTPS origin.
+            client = _connectV8(origin, token);
+            var state = await client.GetOwnAsync(lifetime);
+            if (state is null || lifetime.IsCancellationRequested || !IsLoggedIn || !ReferenceEquals(_api, session))
+                return;
+            var current = new DesktopV8ReceiverSession(client, state, lifetime);
+            _v8Session = current;
+            client = null;
+            CanEnrollV8Signer = state.Enrollment is null;
+            if (state.Enrollment is not null)
+                await ProbeV8ReceiverRouteAsync(current);
+        }
+        catch (Exception e) when (IsV8SessionFailure(e))
+        {
+            // An optional V8 API cannot affect login or expose a V8 control on an unsupported server.
+        }
+        finally
+        {
+            client?.Dispose();
+            if (ReferenceEquals(_v8Probe, stop) && _v8Session is null)
+            {
+                _v8Probe = null;
+                stop.Dispose();
+            }
+        }
+    }
+
+    private async Task ProbeV8ReceiverRouteAsync(DesktopV8ReceiverSession session)
+    {
+        try
+        {
+            bool available = await session.Client.IsReceiverSlotManagementAvailableAsync(session.State, session.Lifetime);
+            if (!session.Lifetime.IsCancellationRequested && ReferenceEquals(_v8Session, session) && IsLoggedIn)
+                CanManageV8ReceiverSlots = available;
+        }
+        catch (Exception e) when (IsV8SessionFailure(e))
+        {
+            // Enrollment and receiver maintenance are independently optional.
+        }
+    }
+
+    /// <summary>Attempts only first enrollment. Success is shown only after a same-login,
+    /// verified readback matches the public identity prepared on this device.</summary>
+    internal async Task<V8ContactIdentityCard?> RegisterV8SignerAsync(DesktopV8ReceiverSession session,
+        V8IdentityEnrollment prepared, CancellationToken ct)
+    {
+        using var operation = CancellationTokenSource.CreateLinkedTokenSource(session.Lifetime, ct);
+        var token = operation.Token;
+        EnsureEnrollSession(session, token);
+        await session.Client.PutOwnAsync(session.State, prepared, token);
+        EnsureEnrollSession(session, token);
+        var state = await session.Client.GetOwnAsync(token);
+        EnsureEnrollSession(session, token);
+        if (state?.Enrollment is not { } stored
+            || state.DeploymentId != session.State.DeploymentId
+            || !string.Equals(state.UserId, session.State.UserId, StringComparison.Ordinal))
+            throw new InvalidDataException("The V8 enrollment was not confirmed for this account.");
+
+        bool same = stored.DerivationVersion == prepared.DerivationVersion
+            && stored.Salt.AsSpan().SequenceEqual(prepared.Salt)
+            && stored.Card.SigningPublicKey.AsSpan().SequenceEqual(prepared.Card.SigningPublicKey)
+            && string.Equals(stored.Card.Fingerprint, prepared.Card.Fingerprint, StringComparison.OrdinalIgnoreCase);
+        var current = session with { State = state };
+        _v8Session = current;
+        CanEnrollV8Signer = false;
+        _ = ProbeV8ReceiverRouteAsync(current);
+        return same ? prepared.Card : null; // Different valid enrollment: no replacement or trusted display.
+    }
+
+    private void EnsureEnrollSession(DesktopV8ReceiverSession session, CancellationToken ct)
+    {
+        ct.ThrowIfCancellationRequested();
+        if (!IsLoggedIn || !ReferenceEquals(CurrentV8EnrollmentSession, session) || session.State.Enrollment is not null)
+            throw new OperationCanceledException("The V8 enrollment session is no longer current.", ct);
+    }
+
+    internal static bool IsV8SessionFailure(Exception e) =>
+        e is ArgumentException or InvalidOperationException or OperationCanceledException
+            or System.Net.Http.HttpRequestException or System.IO.IOException or System.IO.InvalidDataException
+            or System.Text.Json.JsonException or System.Security.Cryptography.CryptographicException;
+
+    internal void EndV8ReceiverSession()
+    {
+        var stop = _v8Probe;
+        var session = _v8Session;
+        _v8Probe = null;
+        _v8Session = null;
+        CanManageV8ReceiverSlots = false;
+        CanEnrollV8Signer = false;
+        stop?.Cancel();
+        session?.Client.Dispose();
+        stop?.Dispose();
+    }
+}
+
+internal sealed record DesktopV8ReceiverSession(CistaNasV8SigningIdentityClient Client,
+    V8OwnSigningIdentity State, CancellationToken Lifetime);

@@ -17,7 +17,11 @@ public partial class MainWindow : Window
 
     protected override void OnDataContextChanged(EventArgs e)
     {
-        if (_viewerModel is not null) _viewerModel.ViewerOpened -= ShowFilePreview;
+        if (_viewerModel is not null)
+        {
+            _viewerModel.ViewerOpened -= ShowFilePreview;
+            _viewerModel.EndV8ReceiverSession();
+        }
         _viewerModel = DataContext as MainViewModel;
         if (_viewerModel is not null) _viewerModel.ViewerOpened += ShowFilePreview;
         base.OnDataContextChanged(e);
@@ -25,8 +29,24 @@ public partial class MainWindow : Window
 
     protected override void OnClosed(EventArgs e)
     {
-        if (_viewerModel is not null) _viewerModel.ViewerOpened -= ShowFilePreview;
+        if (_viewerModel is not null)
+        {
+            _viewerModel.ViewerOpened -= ShowFilePreview;
+            _viewerModel.EndV8ReceiverSession();
+        }
         base.OnClosed(e);
+    }
+
+    private async void OpenV8Enrollment(object? sender, RoutedEventArgs e)
+    {
+        if (_viewerModel is not { } model || model.CurrentV8EnrollmentSession is not { } session) return;
+        await new V8EnrollmentWindow(model, session).ShowDialog(this);
+    }
+
+    private async void OpenV8ReceiverSlots(object? sender, RoutedEventArgs e)
+    {
+        if (_viewerModel?.CurrentV8ReceiverSession is not { } session) return;
+        await new V8ReceiverSlotsWindow(session).ShowDialog(this);
     }
 
     private void OpenViewer(object? sender, RoutedEventArgs e) => _viewerModel?.ShowViewer();

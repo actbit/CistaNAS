@@ -1,0 +1,31 @@
+<Window xmlns="https://github.com/avaloniaui"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        x:Class="CistaNAS.Client.Views.V8EnrollmentWindow"
+        Title="V8 署名 ID の初回登録" Width="590" Height="500"
+        WindowStartupLocation="CenterOwner">
+    <ScrollViewer>
+        <StackPanel Margin="16" Spacing="8">
+            <TextBlock FontWeight="Bold" Text="V8 署名 ID の初回登録" />
+            <TextBlock TextWrapping="Wrap" Text="ログインやスロットのパスワードとは別の、長く固有なコミュニケーションパスワードを設定してください。端末でのみ使用し、保存・送信はしません。登録後の変更・上書きはできません。" />
+            <StackPanel x:Name="Entry" Spacing="6">
+                <TextBox x:Name="Passphrase" MaxLength="1024" PasswordChar="*" IsUndoEnabled="False"
+                         PlaceholderText="コミュニケーションパスワード" />
+                <TextBox x:Name="Repeat" MaxLength="1024" PasswordChar="*" IsUndoEnabled="False"
+                         PlaceholderText="コミュニケーションパスワードの確認" />
+                <Button Content="初回登録する" Click="RegisterClick" />
+            </StackPanel>
+            <Button x:Name="Retry" Content="同じ公開 ID の登録を再確認・再試行" Click="RetryClick" IsVisible="False" />
+            <StackPanel x:Name="IdentityDetails" Spacing="6" IsVisible="False">
+                <TextBlock TextWrapping="Wrap" Text="自分の ID と指紋を信頼できる場所に控えてください。他の人とは別の信頼できる経路で ID と指紋を確認してください。下のコピーに秘密鍵やパスワードは含まれません。" />
+                <TextBlock Text="導入 ID" />
+                <TextBox x:Name="DeploymentId" IsReadOnly="True" />
+                <TextBlock Text="安定ユーザー ID" />
+                <TextBox x:Name="StableUserId" IsReadOnly="True" />
+                <TextBlock Text="署名公開鍵の指紋 (64 桁)" />
+                <TextBox x:Name="Fingerprint" IsReadOnly="True" />
+                <Button Content="公開カード JSON をコピー" Click="CopyCardClick" />
+            </StackPanel>
+            <TextBlock x:Name="Result" TextWrapping="Wrap" />
+        </StackPanel>
+    </ScrollViewer>
+</Window>

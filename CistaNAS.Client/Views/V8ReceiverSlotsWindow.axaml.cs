@@ -1,0 +1,252 @@
+using System.Globalization;
+using System.Security.Cryptography;
+using System.Text;
+using System.Text.Json;
+using System.Text.Json.Serialization;
+using Avalonia.Controls;
+using Avalonia.Interactivity;
+using Avalonia.Threading;
+using CistaNAS.Client.Api;
+using CistaNAS.Client.ViewModels;
+using CistaNAS.Shared.Crypto.V8;
+
+namespace CistaNAS.Client.Views;
+
+public partial class V8ReceiverSlotsWindow : Window
+{
+    private static readonly UTF8Encoding StrictUtf8 = new(false, true);
+    private static readonly JsonSerializerOptions CardJson = new(JsonSerializerDefaults.Web)
+    {
+        MaxDepth = 4,
+        PropertyNameCaseInsensitive = false,
+        UnmappedMemberHandling = JsonUnmappedMemberHandling.Disallow,
+    };
+
+    private readonly DesktopV8ReceiverSession? _session;
+    private readonly List<V8VerifiedSlotOwner> _owners = [];
+    private readonly CancellationTokenSource _dismissed = new();
+    private readonly CancellationToken _cancel;
+    private readonly CancellationTokenRegistration _logout;
+    private V8ReceiverSlotWorkspace? _workspace;
+    private V8PreparedReceiverSlot? _pending;
+    private Guid _deployment;
+    private int? _nextOffset;
+    private bool _busy;
+
+    public V8ReceiverSlotsWindow()
+    {
+        InitializeComponent();
+        _cancel = _dismissed.Token;
+    }
+
+    internal V8ReceiverSlotsWindow(DesktopV8ReceiverSession session) : this()
+    {
+        _session = session;
+        _logout = session.Lifetime.Register(() => Dispatcher.UIThread.Post(() =>
+        {
+            if (!_cancel.IsCancellationRequested) Close();
+        }));
+    }
+
+    private bool IsCurrent => !_cancel.IsCancellationRequested && _session is { Lifetime.IsCancellationRequested: false };
+
+    protected override void OnClosed(EventArgs e)
+    {
+        _dismissed.Cancel();
+        ClearPasswords();
+        _pending = null;
+        _owners.Clear();
+        _workspace?.Dispose();
+        _logout.Dispose();
+        _dismissed.Dispose();
+        base.OnClosed(e);
+    }
+
+    private async void ConnectClick(object? sender, RoutedEventArgs args)
+    {
+        await RunAsync(async () =>
+        {
+            if (_session is not { } session || !Guid.TryParseExact(Deployment.Text, "D", out var deployment)
+                || !V8ContactIdentity.TryConfirmPin(session.State.Enrollment?.Card, deployment,
+                    SelfId.Text, SelfFingerprint.Text, out var pin))
+            {
+                Result.Text = "このログインの導入 ID・自分の ID・署名指紋を照合できませんでした。";
+                return;
+            }
+            using var candidate = new V8ReceiverSlotWorkspace(session.Client, session.State, deployment, pin!, session.Lifetime);
+            var page = await candidate.ListAsync(ct: _cancel);
+            if (!IsCurrent) return;
+            if (page is null)
+            {
+                Result.Text = "このサーバーでは受信スロットを利用できません。";
+                return;
+            }
+
+            // A successful list proves the optional receiver endpoint exists. Keep only the
+            // new workspace bound to this window/session, never server-derived trust inputs.
+            _workspace = new(session.Client, session.State, deployment, pin!, session.Lifetime);
+            _deployment = deployment;
+            TrustPanel.IsVisible = false;
+            ManagementPanel.IsVisible = true;
+            ShowPage(page);
+        });
+    }
+
+    private void AddOwnerClick(object? sender, RoutedEventArgs args)
+    {
+        if (!IsCurrent || _workspace is null || _busy || _pending is not null) return;
+        try
+        {
+            if (OwnerCard.Text is not { Length: > 0 and <= 16_384 } json || _owners.Count >= 64)
+                throw new ArgumentException();
+            var card = JsonSerializer.Deserialize<V8ContactIdentityCard>(json, CardJson);
+            var owner = V8VerifiedSlotOwner.Confirm(card, _deployment, OwnerId.Text ?? "", OwnerFingerprint.Text ?? "");
+            if (_owners.Any(x => x.OwnerId == owner.OwnerId))
+            {
+                Result.Text = "この所有者は既に照合済みです。";
+                return;
+            }
+            _owners.Add(owner);
+            OwnerRows.ItemsSource = _owners.Select(x => $"{x.OwnerId} · {x.SigningFingerprint}").ToArray();
+            OwnerCard.Text = OwnerId.Text = OwnerFingerprint.Text = "";
+            Result.Text = "";
+        }
+        catch (Exception e) when (e is ArgumentException or System.IO.InvalidDataException or JsonException)
+        {
+            Result.Text = "公開カード、別経路の所有者 ID と指紋を確認してください（最大 64 人）。";
+        }
+    }
+
+    private void ClearOwnersClick(object? sender, RoutedEventArgs args)
+    {
+        if (_busy || _pending is not null) return;
+        _owners.Clear();
+        OwnerRows.ItemsSource = null;
+    }
+
+    private async void RefreshClick(object? sender, RoutedEventArgs args) => await RunAsync(() => LoadPageAsync(0));
+    private async void NextClick(object? sender, RoutedEventArgs args)
+    {
+        if (_nextOffset is { } next) await RunAsync(() => LoadPageAsync(next));
+    }
+
+    private async Task LoadPageAsync(int offset)
+    {
+        if (_workspace is not { } workspace) return;
+        var page = await workspace.ListAsync(offset, _cancel);
+        if (!IsCurrent) return;
+        if (page is null)
+        {
+            Result.Text = "このサーバーでは受信スロットを利用できません。";
+            return;
+        }
+        ShowPage(page);
+    }
+
+    private void ShowPage(V8ReceiverSlotPage page)
+    {
+        SlotRows.ItemsSource = page.Slots.Select(x => $"{x.SlotId:D} · {x.ActiveVolumes}/{x.MaxVolumes}").ToArray();
+        _nextOffset = page.NextOffset;
+        NextPage.IsVisible = _nextOffset.HasValue;
+    }
+
+    private async void CreateClick(object? sender, RoutedEventArgs args)
+    {
+        await RunAsync(async () =>
+        {
+            if (_workspace is not { } workspace || _pending is not null) return;
+            byte[] a = [], b = [];
+            try
+            {
+                if (!int.TryParse(MaxVolumes.Text, NumberStyles.None, CultureInfo.InvariantCulture, out var max)
+                    || max is < 1 or > 1024 || _owners.Count == 0)
+                    throw new ArgumentException();
+                a = ReadPassword(SlotPassword);
+                b = ReadPassword(CommunicationPassword);
+                ClearPasswords();
+                var owners = _owners.ToArray();
+                // Do not block the Avalonia thread on the two local KDFs.
+                var prepared = await Task.Run(() => workspace.PrepareCreate(owners, max, a, b, _cancel), _cancel);
+                if (!IsCurrent) return;
+                _pending = prepared;
+                RetryCreate.IsVisible = true;
+            }
+            catch (Exception e) when (e is ArgumentException or CryptographicException)
+            {
+                if (IsCurrent)
+                    Result.Text = "所有者、最大数、2 つの異なるパスワードと通信パスワードの登録を確認してください。";
+                return;
+            }
+            finally
+            {
+                ClearPasswords();
+                CryptographicOperations.ZeroMemory(a);
+                CryptographicOperations.ZeroMemory(b);
+            }
+            await SubmitPendingAsync();
+        });
+    }
+
+    private async void RetryClick(object? sender, RoutedEventArgs args)
+    {
+        ClearPasswords();
+        await RunAsync(SubmitPendingAsync);
+    }
+
+    private async Task SubmitPendingAsync()
+    {
+        if (_workspace is not { } workspace || _pending is not { } draft) return;
+        var status = await workspace.SubmitAsync(draft, _cancel);
+        if (!IsCurrent) return;
+        if (status == V8ReceiverSlotCreation.Created)
+        {
+            _pending = null;
+            RetryCreate.IsVisible = false;
+            Result.Text = $"受信スロット {draft.SlotId:D} を作成しました。";
+            await LoadPageAsync(0);
+        }
+        else if (status == V8ReceiverSlotCreation.AlreadyRegistered)
+        {
+            // Registration conflicts are not silently treated as success; inspect verified
+            // readback rather than creating a second slot with fresh keys.
+            var detail = await workspace.ReadAsync(draft.SlotId, _cancel);
+            if (IsCurrent)
+                Result.Text = detail is null ? "同じスロット ID の登録状態を確認できませんでした。"
+                    : $"スロット {draft.SlotId:D} は既に登録されています。一覧を更新して確認してください。";
+            if (IsCurrent && detail is not null) { _pending = null; RetryCreate.IsVisible = false; }
+        }
+        else
+            Result.Text = "サーバーで登録済み署名 ID を確認できませんでした。";
+    }
+
+    private static byte[] ReadPassword(TextBox source)
+    {
+        if (source.Text is not { Length: >= 1 and <= 1024 } value
+            || StrictUtf8.GetByteCount(value) > 1024)
+            throw new ArgumentException();
+        return StrictUtf8.GetBytes(value);
+    }
+
+    private void ClearPasswords() => SlotPassword.Text = CommunicationPassword.Text = "";
+
+    private async Task RunAsync(Func<Task> action)
+    {
+        if (_busy || !IsCurrent) return;
+        _busy = true;
+        TrustPanel.IsEnabled = ManagementPanel.IsEnabled = false;
+        try { await action(); }
+        catch (Exception e) when (e is ArgumentException or InvalidOperationException or OperationCanceledException
+            or System.Net.Http.HttpRequestException or System.IO.IOException or System.IO.InvalidDataException
+            or JsonException or CryptographicException)
+        {
+            if (IsCurrent)
+                Result.Text = _pending is null ? "処理を完了できませんでした。接続と登録状態を確認してください。"
+                    : $"スロット {_pending.SlotId:D} の登録結果を確認できません。同じスロットの登録確認・再試行を選んでください。";
+        }
+        finally
+        {
+            _busy = false;
+            if (IsCurrent) TrustPanel.IsEnabled = ManagementPanel.IsEnabled = true;
+        }
+    }
+}

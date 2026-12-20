@@ -105,12 +105,27 @@ public sealed partial class CistaNasV8SigningIdentityClient
         throw UnexpectedReceiverStatus(response.StatusCode);
     }
 
+    /// <summary>Checks the optional recipient-only route for this enrolled login before opening
+    /// its UI. Does not return the page or establish a trust pin.</summary>
+    public async Task<bool> IsReceiverSlotManagementAvailableAsync(V8OwnSigningIdentity state,
+        CancellationToken ct = default)
+    {
+        RequireCurrentState(state);
+        return state.Enrollment is not null
+            && await ReadReceiverSlotPageAsync(0, ct).ConfigureAwait(false) is not null;
+    }
+
     /// <summary>Bearer-scoped unsigned summaries only; they are not authority or verified policy.
     /// A null result indicates an unavailable route. Use the full read to verify a policy.</summary>
-    public async Task<V8ReceiverSlotPage?> ListReceiverSlotsAsync(V8ReceiverSlotsSession scope, int offset = 0,
+    public Task<V8ReceiverSlotPage?> ListReceiverSlotsAsync(V8ReceiverSlotsSession scope, int offset = 0,
         CancellationToken ct = default)
     {
         RequireReceiverScope(scope);
+        return ReadReceiverSlotPageAsync(offset, ct);
+    }
+
+    private async Task<V8ReceiverSlotPage?> ReadReceiverSlotPageAsync(int offset, CancellationToken ct)
+    {
         if (offset is < 0 or > ReceiverSlotMaxOffset)
             throw new ArgumentOutOfRangeException(nameof(offset));
 
