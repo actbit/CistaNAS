@@ -27,6 +27,69 @@ public sealed class E2eeCatalogShadowImportTests
         await CheckAsync(new DbContextOptionsBuilder<AppDbContext>().UseSqlite(connection).Options);
     }
 
+    [Fact]
+    public async Task SqliteWalReaderSeesCommittedSnapshotWhileWriterHoldsItsTransaction()
+    {
+        var root = Directory.CreateTempSubdirectory("cistanas-wal-snapshot-");
+        try
+        {
+            var options = new DbContextOptionsBuilder<AppDbContext>()
+                .UseSqlite(new SqliteConnectionStringBuilder
+                {
+                    DataSource = Path.Combine(root.FullName, "catalog.db"),
+                    Pooling = false,
+                    DefaultTimeout = 1
+                }.ToString()).Options;
+            const string catalogId = "fixture";
+            var fileId = Guid.NewGuid().ToString("N");
+            var oldObject = $"{fileId}/versions/{Guid.NewGuid():N}";
+            var newObject = $"{fileId}/versions/{Guid.NewGuid():N}";
+            var hash = new string('A', 64);
+            E2eeCatalogImportedEntry Encode(long generation, string objectId) =>
+                E2eeCatalogDbSnapshot.EncodeFile(catalogId, new E2eeFileEntry
+                {
+                    FileId = fileId, EncryptedName = "opaque", EncryptedLength = 27,
+                    ChunkCount = 1, ContentGeneration = generation, ChunkSizes = [27],
+                    ChunkHashes = [hash], ChunkObjectIds = [objectId]
+                });
+
+            await using var writer = new AppDbContext(options);
+            await writer.Database.EnsureCreatedAsync();
+            await writer.Database.OpenConnectionAsync();
+            await using (var wal = writer.Database.GetDbConnection().CreateCommand())
+            {
+                wal.CommandText = "PRAGMA journal_mode=WAL;";
+                Assert.Equal("wal", await wal.ExecuteScalarAsync());
+            }
+            writer.Set<E2eeCatalogImport>().Add(new E2eeCatalogImport
+            {
+                Id = catalogId, SourceSha256 = hash, CatalogRevision = 3, Entries = [Encode(3, oldObject)]
+            });
+            await writer.SaveChangesAsync();
+            writer.ChangeTracker.Clear();
+
+            await using var transaction = await writer.Database.BeginTransactionAsync();
+            var pending = await writer.Set<E2eeCatalogImport>()
+                .Include(x => x.Entries).ThenInclude(x => x.Chunks).SingleAsync();
+            pending.CatalogRevision = 4;
+            E2eeCatalogDbStore.ApplyEntry(writer, pending.Entries.Single(), Encode(4, newObject));
+            await writer.SaveChangesAsync();
+
+            await using var reader = new AppDbContext(options);
+            var old = await E2eeCatalogDbSnapshot.LoadAsync(reader, catalogId);
+            Assert.Equal(3, old.Revision);
+            Assert.Equal(3, old.Files[fileId].ContentGeneration);
+            Assert.Equal(oldObject, old.Files[fileId].ChunkObjectIds[0]);
+
+            await transaction.CommitAsync();
+            var updated = await E2eeCatalogDbSnapshot.LoadAsync(reader, catalogId);
+            Assert.Equal(4, updated.Revision);
+            Assert.Equal(4, updated.Files[fileId].ContentGeneration);
+            Assert.Equal(newObject, updated.Files[fileId].ChunkObjectIds[0]);
+        }
+        finally { root.Delete(recursive: true); }
+    }
+
     [SkippableFact]
     public async Task PostgreSqlPublishesAtomicallyAndReplaysTheCommittedGeneration()
     {
