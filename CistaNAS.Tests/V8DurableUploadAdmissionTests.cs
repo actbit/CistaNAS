@@ -2,6 +2,7 @@ using System.Security.Cryptography;
 using CistaNAS.Shared.Crypto.V8;
 using CistaNAS.Web.Identity;
 using CistaNAS.Web.Services.V8;
+using CistaNAS.Web.Storage;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Infrastructure;
 using Microsoft.EntityFrameworkCore.Migrations;
@@ -105,6 +106,178 @@ public sealed class V8DurableUploadAdmissionTests
         Assert.Empty(await read.Set<V8SaveOperationReceipt>().ToListAsync());
     }
 
+    [Fact]
+    public async Task RealLocalStagePublishesOnlyExactCompletePlanAndReplaysOneGeneration()
+    {
+        using var f = await Fixture.StartAsync();
+        await using var db = f.Open();
+        var storage = f.Storage();
+        var clock = new Clock();
+        var descriptors = new V8FileDescriptorStore(db);
+        var staging = new V8AdmittedObjectStaging(new(db, clock: clock), descriptors, storage);
+        byte[][] bodies = [RandomNumberGenerator.GetBytes(16384), RandomNumberGenerator.GetBytes(77)];
+        var plan = f.Plan(bodies.Select(b => b.Length).ToArray());
+        var manifest = new V8StagedObjectManifest(plan.SaveId,
+            bodies.Select((b, i) => new V8StagedObjectReference(i, b.Length, SHA256.HashData(b))).ToArray());
+        Assert.Equal(V8AdmissionResult.Bound, await staging.BeginAsync(plan, Owner));
+        Task<V8AdmissionResult> Put(int i) => staging.StageOrdinalAsync(
+            new(plan.Scope, plan.SaveId, i, bodies[i].Length, manifest.Chunks[i].Sha256), Owner, bodies[i]);
+        Assert.Equal(V8AdmissionResult.Bound, await Put(0));
+        Assert.Equal(V8AdmissionResult.AlreadyBound, await Put(0));
+        Assert.Equal(V8DescriptorWriteResult.Conflict, (await staging.PublishAsync(plan, Owner, manifest)).Status);
+        Assert.Null(await descriptors.ReadCommittedOwnAsync(plan.Scope, Owner, 1));
+        Assert.Empty(await db.Set<V8SaveOperationReceipt>().ToListAsync());
+
+        var other = RandomNumberGenerator.GetBytes(bodies[0].Length);
+        Assert.Equal(V8AdmissionResult.Conflict, await staging.StageOrdinalAsync(
+            new(plan.Scope, plan.SaveId, 0, other.Length, SHA256.HashData(other)), Owner, other));
+        Assert.Equal(V8AdmissionResult.Bound, await Put(1));
+        Assert.Equal(V8DescriptorWriteResult.Conflict, (await staging.PublishAsync(
+            plan with { EncryptedMetadata = [10] }, Owner, manifest)).Status);
+
+        var prehashed = new V8EncryptedObjectStaging(descriptors, storage);
+        Assert.Equal(V8DescriptorWriteResult.Conflict, (await prehashed.StageAndPublishAsync(plan.Scope, Owner,
+            plan.SaveId, 0, plan.EncryptedMetadata, plan.Dek, bodies.Select((b, i) =>
+                new V8EncryptedChunk(b, b.Length, manifest.Chunks[i].Sha256)).ToArray())).Status);
+
+        long rev = (await db.V8VolumeAuthorities.AsNoTracking().SingleAsync()).CatalogRevision!.Value;
+        Assert.Equal(new V8StagedSaveResult(V8DescriptorWriteResult.Written, 1), await staging.PublishAsync(plan, Owner, manifest));
+        clock.Now += TimeSpan.FromMinutes(10);
+        await using var reloaded = f.Open();
+        var after = new V8FileDescriptorStore(reloaded);
+        var retry = new V8AdmittedObjectStaging(new(reloaded, clock: clock), after, storage);
+        Assert.Equal(new V8StagedSaveResult(V8DescriptorWriteResult.AlreadyWritten, 1), await retry.PublishAsync(plan, Owner, manifest));
+        Assert.Equal(rev + 1, (await reloaded.V8VolumeAuthorities.AsNoTracking().SingleAsync()).CatalogRevision);
+        var file = await new V8EncryptedObjectStaging(after, storage).ReadOwnAsync(plan.Scope, Owner, 1);
+        Assert.NotNull(file);
+        Assert.Equal(SHA256.HashData(bodies.SelectMany(b => b).ToArray()),
+            SHA256.HashData(file.Chunks.SelectMany(b => b).ToArray()));
+        Assert.Equal(bodies.Sum(x => x.Length), (await reloaded.Set<V8UploadAdmissionRecord>().SingleAsync()).ReservedBytes);
+        Assert.Equal(1, (await reloaded.Set<V8SaveOperationReceipt>().SingleAsync()).CompletedGeneration);
+    }
+
+    [Fact]
+    public async Task BoundOrdinalWithoutObjectAndCancelledCommitLeaveNoGenerationAndCanResume()
+    {
+        using var f = await Fixture.StartAsync();
+        await using var db = f.Open();
+        var local = f.Storage();
+        var storage = new CopyObservedStorage(local, db);
+        var admission = new V8DurableUploadAdmission(db, clock: new Clock());
+        var descriptors = new V8FileDescriptorStore(db);
+        var staging = new V8AdmittedObjectStaging(admission, descriptors, storage);
+        byte[] body = RandomNumberGenerator.GetBytes(97);
+        var plan = f.Plan([body.Length]);
+        byte[] hash = SHA256.HashData(body);
+        var ordinal = new V8AdmissionOrdinal(plan.Scope, plan.SaveId, 0, body.Length, hash);
+        var manifest = new V8StagedObjectManifest(plan.SaveId, [new(0, body.Length, hash)]);
+        Assert.Equal(V8AdmissionResult.Bound, await staging.BeginAsync(plan, Owner));
+        Assert.Equal(V8AdmissionResult.Bound, await admission.BindOrdinalAsync(ordinal, Owner));
+        await Assert.ThrowsAsync<IOException>(() => staging.PublishAsync(plan, Owner, manifest));
+        Assert.Empty(await db.Set<V8FileDescriptorRecord>().ToListAsync());
+
+        Assert.Equal(V8AdmissionResult.AlreadyBound, await staging.StageOrdinalAsync(ordinal, Owner, body));
+        using var cancel = new CancellationTokenSource();
+        storage.AfterRead = () => { cancel.Cancel(); return Task.CompletedTask; };
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => staging.PublishAsync(plan, Owner, manifest, cancel.Token));
+        Assert.Empty(await db.Set<V8SaveOperationReceipt>().ToListAsync());
+        Assert.Null(await descriptors.ReadCommittedOwnAsync(plan.Scope, Owner, 1));
+        storage.AfterRead = null;
+        Assert.Equal(V8DescriptorWriteResult.Written, (await staging.PublishAsync(plan, Owner, manifest)).Status);
+    }
+
+    [Fact]
+    public async Task WrongExistingImmutableObjectCannotBeOverwrittenOrPublished()
+    {
+        using var f = await Fixture.StartAsync();
+        await using var db = f.Open();
+        var storage = f.Storage();
+        var descriptors = new V8FileDescriptorStore(db);
+        var staging = new V8AdmittedObjectStaging(new(db), descriptors, storage);
+        var plan = f.Plan([13]);
+        byte[] body = Enumerable.Repeat((byte)42, 13).ToArray(), wrong = new byte[13];
+        var manifest = new V8StagedObjectManifest(plan.SaveId, [new(0, 13, SHA256.HashData(body))]);
+        Assert.Equal(V8AdmissionResult.Bound, await staging.BeginAsync(plan, Owner));
+        string key = manifest.Key(plan.Scope, 0);
+        using var source = new MemoryStream(wrong, writable: false);
+        Assert.True(await storage.TryCreateImmutableAsync(key, source));
+        await Assert.ThrowsAsync<IOException>(() => staging.StageOrdinalAsync(
+            new(plan.Scope, plan.SaveId, 0, 13, manifest.Chunks[0].Sha256), Owner, body));
+        await Assert.ThrowsAsync<IOException>(() => staging.PublishAsync(plan, Owner, manifest));
+        Assert.Equal(wrong, await storage.ReadAsync(key));
+        Assert.Empty(await db.Set<V8SaveOperationReceipt>().ToListAsync());
+    }
+
+    [Theory]
+    [InlineData("expiry")]
+    [InlineData("authority")]
+    [InlineData("generation")]
+    public async Task CanonicalFenceRechecksAfterLocalObjectReadback(string change)
+    {
+        using var f = await Fixture.StartAsync();
+        await using var db = f.Open();
+        var clock = new Clock();
+        var local = f.Storage();
+        var storage = new CopyObservedStorage(local, db);
+        var staging = new V8AdmittedObjectStaging(new(db, clock: clock), new(db), storage);
+        byte[] body = RandomNumberGenerator.GetBytes(97);
+        var plan = f.Plan([body.Length]);
+        byte[] hash = SHA256.HashData(body);
+        var manifest = new V8StagedObjectManifest(plan.SaveId, [new(0, body.Length, hash)]);
+        Assert.Equal(V8AdmissionResult.Bound, await staging.BeginAsync(plan, Owner));
+        Assert.Equal(V8AdmissionResult.Bound, await staging.StageOrdinalAsync(
+            new(plan.Scope, plan.SaveId, 0, body.Length, hash), Owner, body));
+        storage.AfterRead = async () =>
+        {
+            await using var competing = f.Open();
+            if (change == "expiry") clock.Now += TimeSpan.FromMinutes(6);
+            else if (change == "authority")
+                await competing.V8VolumeAuthorities.ExecuteUpdateAsync(x => x.SetProperty(y => y.IsRetired, true));
+            else
+            {
+                var secondId = Guid.NewGuid();
+                var older = new V8EncryptedObjectStaging(new(competing), local);
+                Assert.Equal(V8DescriptorWriteResult.Written, (await older.StageAndPublishAsync(plan.Scope, Owner,
+                    secondId, 0, [42], plan.Dek, [new(body, body.Length, hash)])).Status);
+            }
+        };
+        Assert.Equal(change == "authority" ? V8DescriptorWriteResult.Denied : V8DescriptorWriteResult.Conflict,
+            (await staging.PublishAsync(plan, Owner, manifest)).Status);
+        Assert.False(await db.Set<V8SaveOperationReceipt>().AnyAsync(x => x.SaveId == plan.SaveId));
+        var anchor = await db.Set<V8UploadAdmissionRecord>().SingleAsync();
+        Assert.Equal(change == "expiry", anchor.IsExpired);
+        Assert.Equal(body.Length, anchor.ReservedBytes);
+        if (change == "generation")
+            Assert.Equal(new byte[] { 42 }, (await db.Set<V8FileDescriptorRecord>().SingleAsync()).EncryptedMetadata);
+        else Assert.Empty(await db.Set<V8FileDescriptorRecord>().ToListAsync());
+    }
+
+    private sealed class CopyObservedStorage(LocalStorageProvider local, AppDbContext db) : IStorageProvider
+    {
+        internal Func<Task>? AfterRead;
+        public bool SupportsImmutableCreate => local.SupportsImmutableCreate;
+        public async Task<bool> CopyToAsync(string key, Stream dest, CancellationToken ct)
+        {
+            Assert.Null(db.Database.CurrentTransaction);
+            bool found = await local.CopyToAsync(key, dest, ct);
+            if (AfterRead is not null) await AfterRead();
+            return found;
+        }
+        public Task<bool> TryCreateImmutableAsync(string key, Stream content, CancellationToken ct)
+        {
+            Assert.Null(db.Database.CurrentTransaction);
+            return local.TryCreateImmutableAsync(key, content, ct);
+        }
+        public Task<byte[]?> ReadAsync(string p, CancellationToken ct) => local.ReadAsync(p, ct);
+        public Task WriteAsync(string p, Stream s, CancellationToken ct) => throw new NotSupportedException();
+        public Task WriteAtomicAsync(string p, Stream s, CancellationToken ct) => throw new NotSupportedException();
+        public Task DeleteAsync(string p, CancellationToken ct) => throw new NotSupportedException();
+        public Task<bool> ExistsAsync(string p, CancellationToken ct) => local.ExistsAsync(p, ct);
+        public Task<IReadOnlyList<string>> ListAsync(string? p, CancellationToken ct) => local.ListAsync(p, ct);
+        public Task<IDisposable> AcquireLockAsync(string p, CancellationToken ct) => throw new NotSupportedException();
+        public void RemoveLock(string p) => throw new NotSupportedException();
+    }
+
     private static async Task<V8AdmissionResult[]> Race(params Func<Task<V8AdmissionResult>>[] work)
     {
         var begin = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -132,6 +305,7 @@ public sealed class V8DurableUploadAdmissionTests
         private readonly DirectoryInfo _dir = Directory.CreateTempSubdirectory("v8-durable-admission-");
         private readonly Guid _deployment = Guid.NewGuid(), _volume = Guid.NewGuid();
         private readonly byte[] _group = RandomNumberGenerator.GetBytes(32), _key = RandomNumberGenerator.GetBytes(32);
+        internal LocalStorageProvider Storage() => new(Path.Combine(_dir.FullName, "objects"), enableImmutableCreate: true);
         internal AppDbContext Open() => new(new DbContextOptionsBuilder<AppDbContext>()
             .UseSqlite($"Data Source={Path.Combine(_dir.FullName, "catalog.db")};Pooling=False;Default Timeout=20",
                 b => b.MigrationsAssembly("CistaNAS.Web.Migrations.Sqlite")).Options);

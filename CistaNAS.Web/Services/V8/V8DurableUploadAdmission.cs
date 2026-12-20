@@ -59,9 +59,7 @@ internal sealed class V8DurableUploadAdmission
             bytes += length;
         }
 
-        byte[] digest = SHA256.HashData(JsonSerializer.SerializeToUtf8Bytes(new Intent(
-            "cista-v8-upload-admission/1", plan.EncryptedMetadata.ToArray(),
-            plan.Dek with { EncodedEnvelope = plan.Dek.EncodedEnvelope.ToArray() })));
+        byte[] digest = IntentDigest(plan);
         RequireStandalone();
         await using var transaction = await _db.Database.BeginTransactionAsync(ct);
         if (!await LockCanonicalAuthorityAsync(plan.Scope, owner, ct)) return V8AdmissionResult.Denied;
@@ -87,6 +85,11 @@ internal sealed class V8DurableUploadAdmission
                 return await FinishAsync(V8AdmissionResult.Conflict);
             return await FinishAsync(existing.IsExpired ? V8AdmissionResult.Expired : V8AdmissionResult.AlreadyBound);
         }
+
+        if (await _db.Set<V8SaveOperationReceipt>().AnyAsync(x =>
+            x.DeploymentId == plan.Scope.DeploymentId && x.VolumeId == plan.Scope.VolumeId
+            && x.FileId == plan.Scope.FileId && x.SaveId == plan.SaveId, ct))
+            return await FinishAsync(V8AdmissionResult.Conflict);
 
         // Count retained independently of active status. Expiry is not evidence that a late
         // immutable PUT cannot finish, so it must not release the retained charge.
@@ -161,6 +164,57 @@ internal sealed class V8DurableUploadAdmission
         finally { _db.Entry(row).State = EntityState.Detached; }
         return V8AdmissionResult.Bound;
     }
+
+    // Called only by the descriptor store after its first-operation canonical authority lock,
+    // sharing the actual committing context, never by the storage provider.
+    internal async Task<V8AdmissionResult> CheckPublicationLockedAsync(AppDbContext db, V8AdmissionPlan plan,
+        string owner, V8StagedObjectManifest manifest, bool completed, CancellationToken ct)
+    {
+        if (!ReferenceEquals(db, _db) || db.Database.CurrentTransaction is null)
+            throw new InvalidOperationException("Publication requires the admission database and authority transaction.");
+        var lookup = Find(plan.Scope, plan.SaveId);
+        var anchor = await lookup.SingleOrDefaultAsync(ct);
+        if (anchor is null || anchor.OwnerId != owner || anchor.KeyEpoch != plan.Scope.KeyEpoch
+            || anchor.ExpectedGeneration != plan.ExpectedGeneration || anchor.ChunkCount != manifest.Chunks.Length
+            || anchor.ChunkCount != plan.CiphertextLengths.Count
+            || anchor.ChunkLayout.Length != anchor.ChunkCount * sizeof(int)
+            || !CryptographicOperations.FixedTimeEquals(anchor.IntentSha256, IntentDigest(plan)))
+            return V8AdmissionResult.Conflict;
+
+        var rows = await db.Set<V8UploadOrdinalRecord>().AsNoTracking().Where(x =>
+            x.DeploymentId == anchor.DeploymentId && x.VolumeId == anchor.VolumeId
+            && x.FileId == anchor.FileId && x.SaveId == anchor.SaveId).OrderBy(x => x.Ordinal)
+            .Take(V8StagedObjectManifest.MaxChunks + 1).ToListAsync(ct);
+        if (rows.Count != anchor.ChunkCount) return V8AdmissionResult.Conflict;
+        long total = 0;
+        for (int i = 0; i < rows.Count; i++)
+        {
+            var actual = rows[i];
+            var expected = manifest.Chunks[i];
+            if (actual.Ordinal != i || actual.Length != expected.Length || actual.Length != plan.CiphertextLengths[i]
+                || actual.Length != BinaryPrimitives.ReadInt32LittleEndian(anchor.ChunkLayout.AsSpan(i * sizeof(int)))
+                || !CryptographicOperations.FixedTimeEquals(actual.CiphertextSha256, expected.Sha256))
+                return V8AdmissionResult.Conflict;
+            total += actual.Length;
+        }
+        if (total != anchor.ReservedBytes) return V8AdmissionResult.Conflict;
+        if (!completed && (anchor.IsExpired || anchor.ExpiresAtUnixMilliseconds <= _clock.GetUtcNow().ToUnixTimeMilliseconds()))
+        {
+            if (!anchor.IsExpired)
+                await lookup.ExecuteUpdateAsync(u => u.SetProperty(x => x.IsExpired, true), ct);
+            return V8AdmissionResult.Expired;
+        }
+        return V8AdmissionResult.Bound;
+    }
+
+    internal static Task<bool> ExistsAsync(AppDbContext db, V8SaveOperationIntent intent, CancellationToken ct)
+        => db.Set<V8UploadAdmissionRecord>().AnyAsync(x => x.DeploymentId == intent.Scope.DeploymentId
+            && x.VolumeId == intent.Scope.VolumeId && x.FileId == intent.Scope.FileId && x.SaveId == intent.SaveId, ct);
+
+    private static byte[] IntentDigest(V8AdmissionPlan plan)
+        => SHA256.HashData(JsonSerializer.SerializeToUtf8Bytes(new Intent(
+            "cista-v8-upload-admission/1", plan.EncryptedMetadata.ToArray(),
+            plan.Dek with { EncodedEnvelope = plan.Dek.EncodedEnvelope.ToArray() })));
 
     // First statement in the transaction: same canonical authority row fence as descriptor
     // publication. Never put any S3/local provider operation inside this transaction.
