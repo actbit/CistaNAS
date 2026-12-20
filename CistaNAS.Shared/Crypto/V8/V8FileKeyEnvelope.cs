@@ -35,8 +35,7 @@ public static class V8FileKeyEnvelope
     public static byte[] Unwrap(ReadOnlySpan<byte> envelope, byte[] groupKey, string volumeId, string fileId, int keyEpoch)
     {
         ValidateKey(groupKey, nameof(groupKey));
-        if (envelope.Length != Header.Length + SaltSize + NonceSize + KeySize + TagSize ||
-            !envelope.StartsWith(Header))
+        if (!HasSupportedShape(envelope))
             throw new CryptographicException("Invalid V8 DEK envelope.");
 
         byte[] aad = BuildAssociatedData(volumeId, fileId, keyEpoch);
@@ -57,6 +56,11 @@ public static class V8FileKeyEnvelope
             CryptographicOperations.ZeroMemory(wrappingKey);
         }
     }
+
+    /// <summary>Public wire-shape check only, not an authentication check.</summary>
+    public static bool HasSupportedShape(ReadOnlySpan<byte> envelope) =>
+        envelope.Length == Header.Length + SaltSize + NonceSize + KeySize + TagSize
+        && envelope.StartsWith(Header);
 
     private static byte[] DeriveWrappingKey(ReadOnlySpan<byte> groupKey, ReadOnlySpan<byte> salt, ReadOnlySpan<byte> aad)
     {
