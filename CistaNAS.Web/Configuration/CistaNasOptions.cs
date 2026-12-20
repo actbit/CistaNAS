@@ -39,6 +39,8 @@ public sealed class CistaNasOptions
     /// </summary>
     public V7Options V7 { get; set; } = new();
 
+    public V8Options V8 { get; set; } = new();
+
     public NetworkOptions Network { get; set; } = new();
 
     /// <summary>CORS で許可するオリジンリスト。空なら CORS ポリシーは適用されない（same-origin のみ）。</summary>
@@ -67,6 +69,14 @@ public sealed class E2eeCatalogCacheOptions
     public int MaxEntryBytes { get; set; } = 1024 * 1024;
     public string? RedisConnectionString { get; set; }
     public string RedisKeyPrefix { get; set; } = "cistanas:e2ee-catalog:v1";
+}
+
+/// <summary>Initial public signing identity enrollment only; does not activate V8 volumes.</summary>
+public sealed class V8Options
+{
+    public bool EnrollmentEnabled { get; set; }
+    /// <summary>Stable operator-assigned deployment ID, shared by every node and preserved on recovery.</summary>
+    public Guid DeploymentId { get; set; }
 }
 
 public sealed class NetworkOptions

@@ -621,6 +621,9 @@ app.MapCistaNasApi(api);
 
 app.MapGroup("/api").MapV7Api();
 
+if (cista.V8.EnrollmentEnabled)
+    app.MapV8SigningIdentity(cista.V8.DeploymentId);
+
 // ---- /dav : WebDAV ----
 var dav = app.MapGroup("/dav/{volumeName}")
     .RequireAuthorization("AnyAuth")

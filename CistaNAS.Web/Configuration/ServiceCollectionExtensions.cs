@@ -50,6 +50,13 @@ public static class ServiceCollectionExtensions
         services.AddSingleton<V7TransferAdmission>();
         services.AddScoped<V7TransportService>();
 
+        if (cista.V8.EnrollmentEnabled)
+        {
+            if (cista.V8.DeploymentId == Guid.Empty)
+                throw new InvalidOperationException("Set CistaNas:V8:DeploymentId before enabling V8 signing enrollment.");
+            services.AddScoped<CistaNAS.Web.Services.V8.V8SigningIdentityRegistry>();
+        }
+
         // AccountService からも利用されるため、Program.cs 経由でないテスト/ホストでも
         // SecurityStamp キャッシュを必ず解決できるよう、サービス登録の責務をここに集約する。
         services.AddMemoryCache();

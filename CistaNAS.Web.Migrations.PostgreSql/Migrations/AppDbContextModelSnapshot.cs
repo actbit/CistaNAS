@@ -325,6 +325,44 @@ namespace CistaNAS.Web.Migrations.PostgreSql.Migrations
                     b.ToTable("GroupMembers", (string)null);
                 });
 
+            modelBuilder.Entity("CistaNAS.Web.Identity.V8SigningIdentityRecord", b =>
+                {
+                    b.Property<Guid>("DeploymentId")
+                        .HasColumnType("uuid");
+
+                    b.Property<string>("UserId")
+                        .HasColumnType("text");
+
+                    b.Property<int>("DerivationVersion")
+                        .HasColumnType("integer");
+
+                    b.Property<byte[]>("EnrollmentSignature")
+                        .IsRequired()
+                        .HasMaxLength(3309)
+                        .HasColumnType("bytea");
+
+                    b.Property<string>("Fingerprint")
+                        .IsRequired()
+                        .HasMaxLength(64)
+                        .HasColumnType("character varying(64)");
+
+                    b.Property<byte[]>("Salt")
+                        .IsRequired()
+                        .HasMaxLength(32)
+                        .HasColumnType("bytea");
+
+                    b.Property<byte[]>("SigningPublicKey")
+                        .IsRequired()
+                        .HasMaxLength(1952)
+                        .HasColumnType("bytea");
+
+                    b.HasKey("DeploymentId", "UserId");
+
+                    b.HasIndex("UserId");
+
+                    b.ToTable("V8SigningIdentities", (string)null);
+                });
+
             modelBuilder.Entity("CistaNAS.Web.Identity.V8SlotAllowedOwner", b =>
                 {
                     b.Property<Guid>("SlotId")
@@ -572,6 +610,15 @@ namespace CistaNAS.Web.Migrations.PostgreSql.Migrations
                         .IsRequired();
 
                     b.Navigation("Group");
+                });
+
+            modelBuilder.Entity("CistaNAS.Web.Identity.V8SigningIdentityRecord", b =>
+                {
+                    b.HasOne("CistaNAS.Web.Identity.ApplicationUser", null)
+                        .WithMany()
+                        .HasForeignKey("UserId")
+                        .OnDelete(DeleteBehavior.Cascade)
+                        .IsRequired();
                 });
 
             modelBuilder.Entity("CistaNAS.Web.Identity.V8SlotAllowedOwner", b =>
