@@ -623,6 +623,8 @@ app.MapGroup("/api").MapV7Api();
 
 if (cista.V8.EnrollmentEnabled)
     app.MapV8SigningIdentity(cista.V8.DeploymentId);
+if (cista.V8.ReceiverSlotManagementEnabled)
+    app.MapV8ReceiverSlots(cista.V8.DeploymentId);
 
 // ---- /dav : WebDAV ----
 var dav = app.MapGroup("/dav/{volumeName}")

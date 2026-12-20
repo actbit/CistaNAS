@@ -57,6 +57,13 @@ public static class ServiceCollectionExtensions
             services.AddScoped<CistaNAS.Web.Services.V8.V8SigningIdentityRegistry>();
         }
 
+        if (cista.V8.ReceiverSlotManagementEnabled)
+        {
+            if (!cista.V8.EnrollmentEnabled)
+                throw new InvalidOperationException("Enable V8 signing enrollment before enabling receiver slot management.");
+            services.AddScoped<CistaNAS.Web.Services.V8.V8VolumeSlotRegistry>();
+        }
+
         // AccountService からも利用されるため、Program.cs 経由でないテスト/ホストでも
         // SecurityStamp キャッシュを必ず解決できるよう、サービス登録の責務をここに集約する。
         services.AddMemoryCache();

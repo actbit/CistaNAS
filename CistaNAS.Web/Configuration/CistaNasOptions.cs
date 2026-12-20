@@ -75,6 +75,7 @@ public sealed class E2eeCatalogCacheOptions
 public sealed class V8Options
 {
     public bool EnrollmentEnabled { get; set; }
+    public bool ReceiverSlotManagementEnabled { get; set; }
     /// <summary>Stable operator-assigned deployment ID, shared by every node and preserved on recovery.</summary>
     public Guid DeploymentId { get; set; }
 }

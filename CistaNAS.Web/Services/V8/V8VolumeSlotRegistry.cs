@@ -58,6 +58,31 @@ internal sealed class V8VolumeSlotRegistry(AppDbContext db)
         return true;
     }
 
+    internal Task<bool> ExistsOwnAsync(string recipientId, Guid deploymentId, Guid slotId, CancellationToken ct) =>
+        OwnSlots(recipientId, deploymentId).AnyAsync(s => s.SlotId == slotId, ct);
+
+    internal Task<List<V8ReceiverSlotSummary>> ListOwnAsync(
+        string recipientId, Guid deploymentId, int offset, int take, CancellationToken ct) =>
+        OwnSlots(recipientId, deploymentId).OrderBy(s => s.SlotId).Skip(offset).Take(take)
+            .Select(s => new V8ReceiverSlotSummary(s.SlotId, s.MaxVolumes, s.VolumeCount)).ToListAsync(ct);
+
+    internal async Task<V8ReceiverSlotRegistration?> ReadOwnAsync(
+        string recipientId, Guid deploymentId, Guid slotId, CancellationToken ct)
+    {
+        var slot = await OwnSlots(recipientId, deploymentId).Include(s => s.AllowedOwners)
+            .SingleOrDefaultAsync(s => s.SlotId == slotId, ct);
+        if (slot is null) return null;
+        var entries = slot.AllowedOwners.OrderBy(o => o.OwnerId, StringComparer.Ordinal)
+            .Select(o => new V8SignedUserSetEntry(o.OwnerId, o.SigningFingerprint, o.EntrySignature)).ToArray();
+        var policy = new V8SlotPolicy(slot.DeploymentId, slot.SlotId, slot.RecipientId,
+            Convert.FromHexString(slot.PublicKeyFingerprint), slot.Salt, slot.DerivationVersion, slot.MaxVolumes,
+            slot.PolicyGeneration, entries.Select(e => new V8SlotSignerPin(e.UserId, e.Fingerprint)).ToArray());
+        return new(policy, slot.PolicySignature, slot.PublicKey, entries);
+    }
+
+    private IQueryable<V8VolumeSlotRecord> OwnSlots(string recipientId, Guid deploymentId) =>
+        db.V8VolumeSlots.AsNoTracking().Where(s => s.DeploymentId == deploymentId && s.RecipientId == recipientId);
+
     // Caller must verify owner signature over the recipient, slot, volume, epoch,
     // fingerprint and envelope before calling this storage operation.
     internal async Task<V8AttachResult> AttachAsync(V8AttachAuthority authority, Guid slotId,
