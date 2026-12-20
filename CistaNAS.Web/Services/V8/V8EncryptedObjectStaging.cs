@@ -23,8 +23,10 @@ internal sealed record V8StagedObjectManifest(Guid SaveId, V8StagedObjectReferen
         return true;
     }
 
-    internal string Key(V8FileDekContext scope, int index) =>
-        FormattableString.Invariant($"v8/objects/{scope.DeploymentId:N}/{scope.VolumeId:N}/{scope.FileId:N}/{SaveId:N}/{index:D2}");
+    internal string Key(V8FileDekContext scope, int index) => ObjectKey(scope, SaveId, index);
+
+    internal static string ObjectKey(V8FileDekContext scope, Guid saveId, int index) =>
+        FormattableString.Invariant($"v8/objects/{scope.DeploymentId:N}/{scope.VolumeId:N}/{scope.FileId:N}/{saveId:N}/{index:D2}");
 }
 
 internal sealed record V8StagedSaveResult(V8DescriptorWriteResult Status, long? OriginalGeneration);
