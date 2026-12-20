@@ -421,6 +421,85 @@ public class FileServiceChunkModeTests : IAsyncDisposable
         }
     }
 
+    [Theory]
+    [InlineData("upload")]
+    [InlineData("patch")]
+    [InlineData("delete")]
+    public async Task ChunkMutation_WaitsForBackupSnapshot(string operation)
+    {
+        using var ct = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        string volume = await MountEncryptedVol("backup-guard");
+        var files = GetFileService();
+        byte[] original = [1, 2, 3];
+        await files.UploadAsync(volume, "edit.bin", new MemoryStream(original), original.Length, ct.Token);
+        var storage = _sp.GetRequiredService<IStorageProvider>();
+        string[] oldChunks = (await storage.ListAsync($"{volume}/chunks/", ct.Token)).ToArray();
+        Assert.Single(oldChunks);
+
+        using var current = new MemoryStream([42]);
+        Task mutation;
+        using (await _vs.AcquireBackupLockAsync(ct.Token))
+        {
+            mutation = operation switch
+            {
+                "upload" => files.UploadAsync(volume, "edit.bin", current, 1, ct.Token),
+                "patch" => files.PatchRangeAsync(volume, "edit.bin", 0, current, 1, ct.Token),
+                _ => files.DeleteAsync(volume, "edit.bin", ct.Token),
+            };
+            // The file gate was free: dispatch must stop before the journal and object mutations.
+            Assert.False(mutation.IsCompleted);
+            Assert.Equal(oldChunks, (await storage.ListAsync($"{volume}/chunks/", ct.Token)).ToArray());
+            Assert.Equal(0, current.Position);
+        }
+        await mutation;
+        var remaining = (await storage.ListAsync($"{volume}/chunks/", ct.Token)).ToArray();
+        Assert.DoesNotContain(oldChunks[0], remaining);
+        if (operation == "delete")
+            Assert.Empty(remaining);
+        else
+        {
+            Assert.Single(remaining);
+            var updated = await files.DownloadAsync(volume, "edit.bin", ct.Token);
+            using var stream = updated.Stream;
+            byte[] actual = new byte[updated.Length];
+            await stream.ReadExactlyAsync(actual, ct.Token);
+            Assert.Equal(operation == "upload" ? new byte[] { 42 } : new byte[] { 42, 2, 3 }, actual);
+        }
+    }
+
+    [Fact]
+    public async Task RepeatedBackups_WaitForEachActiveChunkUpload()
+    {
+        using var ct = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        string volume = await MountEncryptedVol("backup-drain");
+        var files = GetFileService();
+        for (int i = 0; i < 2; i++)
+        {
+            using var input = new PausedUploadStream();
+            Task upload = files.UploadAsync(volume, $"file{i}.bin", input, 1, ct.Token);
+            await input.Started.Task.WaitAsync(ct.Token);
+            Task<IDisposable> backup = _vs.AcquireBackupLockAsync(ct.Token);
+            bool finishedBeforeUpload = backup.IsCompleted;
+            input.Resume();
+            using (await backup)
+                await upload;
+            Assert.False(finishedBeforeUpload);
+        }
+    }
+
+    private sealed class PausedUploadStream() : MemoryStream([42])
+    {
+        public TaskCompletionSource Started { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private readonly TaskCompletionSource _resume = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public void Resume() => _resume.TrySetResult();
+        public override async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
+        {
+            Started.TrySetResult();
+            await _resume.Task.WaitAsync(cancellationToken);
+            return await base.ReadAsync(buffer, cancellationToken);
+        }
+    }
+
     public async ValueTask DisposeAsync()
     {
         foreach (var v in await _vs.ListAllAsync())
