@@ -21,7 +21,7 @@ internal sealed class V8SignedAttachmentService(V8SigningIdentityRegistry identi
             return V8AttachResult.Denied;
 
         if (supplied.KeyEpoch < 1 || supplied.PolicyGeneration < 1 || supplied.SlotPolicySha256?.Length != 32
-            || supplied.EncryptedKeyEnvelope is not { Length: >= 1 and <= 65536 }
+            || supplied.EncryptedKeyEnvelope?.Length != V8SlotGroupKeyEnvelope.EnvelopeSize
             || request.Signature is not { Length: 3309 })
             return V8AttachResult.Conflict;
 
@@ -30,6 +30,10 @@ internal sealed class V8SignedAttachmentService(V8SigningIdentityRegistry identi
             SlotPolicySha256 = (byte[])supplied.SlotPolicySha256.Clone(),
             EncryptedKeyEnvelope = (byte[])supplied.EncryptedKeyEnvelope.Clone(),
         };
+        // Check the exact snapshot that will be verified and persisted (public framing only).
+        if (!V8SlotGroupKeyEnvelope.HasSupportedShape(attachment.EncryptedKeyEnvelope))
+            return V8AttachResult.Conflict;
+
         var signature = (byte[])request.Signature.Clone();
         var registration = await slots.ReadOwnAsync(attachment.RecipientId, deploymentId, slotId, ct);
         if (registration is null) return V8AttachResult.Denied;
