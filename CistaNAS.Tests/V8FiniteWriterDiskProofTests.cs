@@ -68,7 +68,7 @@ public sealed class V8FiniteWriterDiskProofTests
                 await Assert.ThrowsAsync<InvalidDataException>(() => restarted.WriteChunkAsync(0, changed, ct));
             }
             Assert.Equal(firstInterrupted, (await storage.ReadAsync(Key(interrupted, 0), ct))!);
-            Assert.Equal(previousBody, (await Read()).Chunks[0]);
+            Assert.Equal(previousBody, (await Read(1)).Chunks[0]);
 
             var save = new V8FiniteSaveScope(file, Guid.NewGuid(), 1);
             var target = new LocalTarget(save, lengths, options, storage) { DropCreate = true, DropCommit = true };
@@ -81,7 +81,7 @@ public sealed class V8FiniteWriterDiskProofTests
                     byte[] body = Seal(Data(ordinal), ordinal);
                     try { await writer.WriteChunkAsync(ordinal, body, ct); }
                     finally { CryptographicOperations.ZeroMemory(body); }
-                    var old = await Read();
+                    var old = await Read(1);
                     Assert.Equal(previousId, old.Descriptor.Manifest!.SaveId);
                     Assert.Equal(previousBody, old.Chunks[0]);
                 }
@@ -97,7 +97,8 @@ public sealed class V8FiniteWriterDiskProofTests
             Assert.Equal(target.CommitIntents[0], target.CommitIntents[1]);
 
             // New DB context and storage instance, not the writer's process state.
-            var visible = await Read();
+            Assert.Null(await ReadPinned(1));
+            var visible = await Read(2);
             Assert.Equal(2, visible.Descriptor.Generation);
             Assert.Equal(save.SaveId, visible.Descriptor.Manifest!.SaveId);
             byte[] dekBytes = V8FileDekRecords.Unwrap(visible.Descriptor.Dek, group, file);
@@ -115,11 +116,14 @@ public sealed class V8FiniteWriterDiskProofTests
             Assert.Equal(2, await readDb.Set<V8SaveOperationReceipt>().CountAsync(ct));
             Assert.Equal(previousBody, (await storage.ReadAsync(Key(new(file, previousId, 0), 0), ct))!);
 
-            async Task<V8StagedEncryptedFile> Read()
+            async Task<V8StagedEncryptedFile> Read(long generation) =>
+                (await ReadPinned(generation)) ?? throw new InvalidOperationException("Expected committed generation was not readable.");
+
+            async Task<V8StagedEncryptedFile?> ReadPinned(long generation)
             {
                 await using var db = new AppDbContext(options);
                 return (await new V8EncryptedObjectStaging(new V8FileDescriptorStore(db), new LocalStorageProvider(objectPath, true))
-                    .ReadOwnAsync(file, Owner, ct))!;
+                    .ReadOwnAsync(file, Owner, generation, ct));
             }
         }
         finally
