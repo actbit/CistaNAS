@@ -246,7 +246,7 @@ public static class E2eeCrypto
                 return DecryptChunkAesGcm(encData, fileKey, chunkIndex, fileSalt, offset, revision);
 
             case "chacha20-poly1305":
-                return DecryptChunkChaCha20(encData, fileKey, chunkIndex, fileSalt, offset, revision);
+                return DecryptChunkChaCha20(encData, fileKey, chunkIndex, offset, revision);
 
             default:
                 throw new ArgumentException($"サポートされていないチャンク暗号化アルゴリズム: {algorithm}");
@@ -272,7 +272,7 @@ public static class E2eeCrypto
                 return DecryptChunkAesGcm(encData, fileKey, chunkIndex, fileSalt, offset, revision);
 
             case "chacha20-poly1305":
-                return DecryptChunkChaCha20(encData, fileKey, chunkIndex, fileSalt, offset, revision);
+                return DecryptChunkChaCha20(encData, fileKey, chunkIndex, offset, revision);
 
             default:
                 throw new ArgumentException($"サポートされていないチャンク暗号化アルゴリズム: {algorithm}");
@@ -315,8 +315,13 @@ public static class E2eeCrypto
         }
     }
 
+    // V8's pinned reader shares the byte framing, never the legacy tag fallback.
+    internal static byte[] DecryptStrictPinnedChunk(byte[] encData, byte[] fileKey, int chunkIndex, int revision)
+        => DecryptChunkChaCha20(encData, fileKey, chunkIndex, chunkIndex == 0 ? SaltSize : 0, revision, strict: true);
+
     /// <summary>ChaCha20-Poly1305 でチャンクを復号 (RFC 8439 AEAD、BCL 実装を優先使用)。</summary>
-    private static byte[] DecryptChunkChaCha20(byte[] encData, byte[] fileKey, int chunkIndex, byte[] fileSalt, int offset, int revision)
+    private static byte[] DecryptChunkChaCha20(byte[] encData, byte[] fileKey, int chunkIndex,
+        int offset, int revision, bool strict = false)
     {
         if (encData.Length < offset + ChunkOverhead)
             throw new CryptographicException("暗号化データが短すぎます。");
@@ -332,7 +337,11 @@ public static class E2eeCrypto
         byte[] aad = BuildChunkAad(chunkIndex, revision);
 
         // タグ検証 + 復号を AEAD として一括実行
-        try { return ChaCha20Poly1305.Decrypt(ct, tag, nonce, fileKey, aad); }
+        try
+        {
+            return strict ? ChaCha20Poly1305.DecryptStrict(ct, tag, nonce, fileKey, aad)
+                : ChaCha20Poly1305.Decrypt(ct, tag, nonce, fileKey, aad);
+        }
         finally
         {
             CryptographicOperations.ZeroMemory(nonce);
