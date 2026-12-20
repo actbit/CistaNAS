@@ -11,7 +11,7 @@ using Microsoft.EntityFrameworkCore.Storage.ValueConversion;
 namespace CistaNAS.Web.Migrations.Sqlite.Migrations
 {
     [DbContext(typeof(AppDbContext))]
-    [Migration("20261220141303_V8ReceiverSlots")]
+    [Migration("20261220143719_V8ReceiverSlots")]
     partial class V8ReceiverSlots
     {
         /// <inheritdoc />
@@ -328,6 +328,16 @@ namespace CistaNAS.Web.Migrations.Sqlite.Migrations
                         .HasMaxLength(256)
                         .HasColumnType("TEXT");
 
+                    b.Property<byte[]>("EntrySignature")
+                        .IsRequired()
+                        .HasMaxLength(3309)
+                        .HasColumnType("BLOB");
+
+                    b.Property<string>("SigningFingerprint")
+                        .IsRequired()
+                        .HasMaxLength(64)
+                        .HasColumnType("TEXT");
+
                     b.HasKey("SlotId", "OwnerId");
 
                     b.ToTable("V8SlotAllowedOwners", (string)null);
@@ -367,11 +377,22 @@ namespace CistaNAS.Web.Migrations.Sqlite.Migrations
                         .ValueGeneratedOnAdd()
                         .HasColumnType("TEXT");
 
+                    b.Property<Guid>("DeploymentId")
+                        .HasColumnType("TEXT");
+
                     b.Property<int>("DerivationVersion")
                         .HasColumnType("INTEGER");
 
                     b.Property<int>("MaxVolumes")
                         .HasColumnType("INTEGER");
+
+                    b.Property<int>("PolicyGeneration")
+                        .HasColumnType("INTEGER");
+
+                    b.Property<byte[]>("PolicySignature")
+                        .IsRequired()
+                        .HasMaxLength(3309)
+                        .HasColumnType("BLOB");
 
                     b.Property<byte[]>("PublicKey")
                         .IsRequired()

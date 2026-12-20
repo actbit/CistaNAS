@@ -14,26 +14,36 @@ internal enum V8AttachResult { Added, AlreadyAttached, Denied, LimitReached, Con
 /// <summary>Internal recipient slot registry. Does not expose HTTP routes.</summary>
 internal sealed class V8VolumeSlotRegistry(AppDbContext db)
 {
-    internal async Task<bool> DefineAsync(string authenticatedRecipientId, Guid slotId,
-        int version, byte[] salt, byte[] publicKey, int maxVolumes, IEnumerable<string> allowedOwners,
-        CancellationToken ct = default)
+    internal async Task<bool> DefineAsync(string authenticatedRecipientId, Guid expectedDeploymentId,
+        V8SlotPolicy policy, byte[] policySignature, V8SlotSignerPin trustedRecipient,
+        byte[] recipientSigningPublicKey, byte[] slotEncryptionPublicKey,
+        IReadOnlyList<V8SignedUserSetEntry> entries, CancellationToken ct = default)
     {
         RequireIdentity(authenticatedRecipientId);
-        if (slotId == Guid.Empty || version != V8SlotIdentity.DerivationVersion || salt.Length != V8SlotIdentity.SaltSize
-            || maxVolumes is < 1 or > 1024)
-            throw new ArgumentException("Invalid V8 slot definition.");
-        string[] owners = allowedOwners.Distinct(StringComparer.Ordinal).Take(65).ToArray();
-        if (owners.Length > 64) throw new ArgumentException("Too many V8 slot owners.");
-        foreach (string owner in owners) RequireIdentity(owner);
-        ValidatePublicKey(publicKey);
+        if (!string.Equals(authenticatedRecipientId, policy.RecipientId, StringComparison.Ordinal)
+            || !V8SlotSignatures.VerifyPolicy(policy, policySignature, trustedRecipient, recipientSigningPublicKey,
+                expectedDeploymentId, policy.SlotId, minimumPolicyGeneration: 1)
+            || policy.Generation != 1 || !V8SlotSignatures.MatchesSlotEncryptionKey(policy, slotEncryptionPublicKey)
+            || entries.Count != policy.Owners.Count
+            || entries.Select(e => e.UserId).Distinct(StringComparer.Ordinal).Count() != entries.Count
+            || entries.Any(e => !V8SlotSignatures.VerifyUserSetEntry(policy, e, trustedRecipient, recipientSigningPublicKey)))
+            return false;
+        ValidatePublicKey(slotEncryptionPublicKey);
 
+        Guid slotId = policy.SlotId;
         var row = new V8VolumeSlotRecord
         {
-            SlotId = slotId, RecipientId = authenticatedRecipientId, DerivationVersion = version,
-            Salt = (byte[])salt.Clone(), PublicKey = (byte[])publicKey.Clone(),
-            PublicKeyFingerprint = Convert.ToHexString(SHA256.HashData(publicKey)),
-            MaxVolumes = maxVolumes,
-            AllowedOwners = owners.Select(o => new V8SlotAllowedOwner { SlotId = slotId, OwnerId = o }).ToList(),
+            SlotId = slotId, DeploymentId = policy.DeploymentId, PolicyGeneration = policy.Generation,
+            PolicySignature = (byte[])policySignature.Clone(),
+            RecipientId = authenticatedRecipientId, DerivationVersion = policy.DerivationVersion,
+            Salt = (byte[])policy.DerivationSalt.Clone(), PublicKey = (byte[])slotEncryptionPublicKey.Clone(),
+            PublicKeyFingerprint = Convert.ToHexString(SHA256.HashData(slotEncryptionPublicKey)),
+            MaxVolumes = policy.MaxVolumes,
+            AllowedOwners = entries.Select(e => new V8SlotAllowedOwner
+            {
+                SlotId = slotId, OwnerId = e.UserId,
+                SigningFingerprint = e.Fingerprint.ToUpperInvariant(), EntrySignature = (byte[])e.Signature.Clone()
+            }).ToList(),
         };
         if (await db.V8VolumeSlots.AnyAsync(s => s.SlotId == slotId, ct)) return false;
         db.Add(row);

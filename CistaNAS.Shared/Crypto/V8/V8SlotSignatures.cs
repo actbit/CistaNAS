@@ -7,6 +7,7 @@ using Org.BouncyCastle.Crypto.Signers;
 namespace CistaNAS.Shared.Crypto.V8;
 
 public sealed record V8SlotSignerPin(string UserId, string Fingerprint);
+public sealed record V8SignedUserSetEntry(string UserId, string Fingerprint, byte[] Signature);
 public sealed record V8SlotPolicy(Guid DeploymentId, Guid SlotId, string RecipientId,
     byte[] SlotPublicKeySha256, byte[] DerivationSalt, int DerivationVersion, int MaxVolumes, int Generation, IReadOnlyList<V8SlotSignerPin> Owners);
 public sealed record V8SlotAttachment(Guid DeploymentId, Guid SlotId, string RecipientId,
@@ -37,6 +38,26 @@ public static class V8SlotSignatures
     public static bool MatchesSlotEncryptionKey(V8SlotPolicy verifiedPolicy, ReadOnlySpan<byte> presentedKey)
         => verifiedPolicy.SlotPublicKeySha256.Length == HashLength
             && CryptographicOperations.FixedTimeEquals(verifiedPolicy.SlotPublicKeySha256, SHA256.HashData(presentedKey));
+
+    public static V8SignedUserSetEntry SignUserSetEntry(V8SlotPolicy policy, V8SlotSignerPin member,
+        MLDsaPrivateKeyParameters recipientKey)
+        => new(member.UserId, member.Fingerprint, Sign(UserSetEntryMessage(policy, member), recipientKey));
+
+    /// <summary>Verifies one entry against the pinned recipient. VerifyPolicy is still required
+    /// to check authorization of the complete roster, including removal of an entry.</summary>
+    public static bool VerifyUserSetEntry(V8SlotPolicy policy, V8SignedUserSetEntry entry,
+        V8SlotSignerPin trustedRecipient, byte[] recipientPublicKey)
+    {
+        if (!string.Equals(policy.RecipientId, trustedRecipient.UserId, StringComparison.Ordinal)
+            || !MatchesPin(recipientPublicKey, trustedRecipient.Fingerprint))
+            return false;
+        try
+        {
+            return Verify(UserSetEntryMessage(policy, new(entry.UserId, entry.Fingerprint)),
+                entry.Signature, recipientPublicKey);
+        }
+        catch (ArgumentException) { return false; }
+    }
 
     public static byte[] SignPolicy(V8SlotPolicy policy, MLDsaPrivateKeyParameters key)
         => Sign(PolicyMessage(policy), key);
@@ -133,6 +154,22 @@ public static class V8SlotSignatures
         }
 
         return V7BinaryEncoding.EncodeDomain("CistaNAS/v8/signed-slot-policy/ml-dsa-65/1", fields.ToArray());
+    }
+
+    private static byte[] UserSetEntryMessage(V8SlotPolicy policy, V8SlotSignerPin member)
+    {
+        if (!IsFingerprint(member.Fingerprint) || !policy.Owners.Any(owner =>
+            string.Equals(owner.UserId, member.UserId, StringComparison.Ordinal)
+            && string.Equals(owner.Fingerprint, member.Fingerprint, StringComparison.OrdinalIgnoreCase)))
+            throw new ArgumentException("The user-set entry is not in this V8 slot policy.", nameof(member));
+        return V7BinaryEncoding.EncodeDomain("CistaNAS/v8/signed-user-set-entry/ml-dsa-65/1",
+            Id("deployment", policy.DeploymentId),
+            Id("slot", policy.SlotId),
+            UserId("recipient", policy.RecipientId),
+            V7ContextField.Int32("policyGeneration", policy.Generation),
+            V7ContextField.Bytes("policyHash", GetPolicyDigest(policy)),
+            UserId("userId", member.UserId),
+            V7ContextField.Bytes("userSigningFingerprint", Convert.FromHexString(member.Fingerprint)));
     }
 
     private static byte[] AttachmentMessage(V8SlotAttachment attachment)

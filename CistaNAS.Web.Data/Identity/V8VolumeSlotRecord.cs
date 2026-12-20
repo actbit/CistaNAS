@@ -6,6 +6,9 @@ namespace CistaNAS.Web.Identity;
 public sealed class V8VolumeSlotRecord
 {
     public Guid SlotId { get; set; }
+    public Guid DeploymentId { get; set; }
+    public int PolicyGeneration { get; set; }
+    public required byte[] PolicySignature { get; set; }
     public required string RecipientId { get; set; }
     public int DerivationVersion { get; set; }
     public required byte[] Salt { get; set; }
@@ -23,6 +26,7 @@ public sealed class V8VolumeSlotRecord
             entity.ToTable("V8ReceiverSlots");
             entity.HasKey(s => s.SlotId);
             entity.HasIndex(s => s.RecipientId);
+            entity.Property(s => s.PolicySignature).HasMaxLength(3309).IsRequired();
             entity.Property(s => s.RecipientId).HasMaxLength(256).IsRequired();
             entity.Property(s => s.Salt).HasMaxLength(32).IsRequired();
             entity.Property(s => s.PublicKey).HasMaxLength(32768).IsRequired();
@@ -33,6 +37,8 @@ public sealed class V8VolumeSlotRecord
             entity.ToTable("V8SlotAllowedOwners");
             entity.HasKey(o => new { o.SlotId, o.OwnerId });
             entity.Property(o => o.OwnerId).HasMaxLength(256).IsRequired();
+            entity.Property(o => o.SigningFingerprint).HasMaxLength(64).IsRequired();
+            entity.Property(o => o.EntrySignature).HasMaxLength(3309).IsRequired();
             entity.HasOne<V8VolumeSlotRecord>().WithMany(s => s.AllowedOwners)
                 .HasForeignKey(o => o.SlotId).OnDelete(DeleteBehavior.Cascade);
         });
@@ -52,6 +58,8 @@ public sealed class V8SlotAllowedOwner
 {
     public Guid SlotId { get; set; }
     public required string OwnerId { get; set; }
+    public required string SigningFingerprint { get; set; }
+    public required byte[] EntrySignature { get; set; }
 }
 
 public sealed class V8SlotVolume

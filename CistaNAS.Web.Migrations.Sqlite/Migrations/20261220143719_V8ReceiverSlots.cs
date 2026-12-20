@@ -16,6 +16,9 @@ namespace CistaNAS.Web.Migrations.Sqlite.Migrations
                 columns: table => new
                 {
                     SlotId = table.Column<Guid>(type: "TEXT", nullable: false),
+                    DeploymentId = table.Column<Guid>(type: "TEXT", nullable: false),
+                    PolicyGeneration = table.Column<int>(type: "INTEGER", nullable: false),
+                    PolicySignature = table.Column<byte[]>(type: "BLOB", maxLength: 3309, nullable: false),
                     RecipientId = table.Column<string>(type: "TEXT", maxLength: 256, nullable: false),
                     DerivationVersion = table.Column<int>(type: "INTEGER", nullable: false),
                     Salt = table.Column<byte[]>(type: "BLOB", maxLength: 32, nullable: false),
@@ -34,7 +37,9 @@ namespace CistaNAS.Web.Migrations.Sqlite.Migrations
                 columns: table => new
                 {
                     SlotId = table.Column<Guid>(type: "TEXT", nullable: false),
-                    OwnerId = table.Column<string>(type: "TEXT", maxLength: 256, nullable: false)
+                    OwnerId = table.Column<string>(type: "TEXT", maxLength: 256, nullable: false),
+                    SigningFingerprint = table.Column<string>(type: "TEXT", maxLength: 64, nullable: false),
+                    EntrySignature = table.Column<byte[]>(type: "BLOB", maxLength: 3309, nullable: false)
                 },
                 constraints: table =>
                 {

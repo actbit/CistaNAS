@@ -334,6 +334,16 @@ namespace CistaNAS.Web.Migrations.PostgreSql.Migrations
                         .HasMaxLength(256)
                         .HasColumnType("character varying(256)");
 
+                    b.Property<byte[]>("EntrySignature")
+                        .IsRequired()
+                        .HasMaxLength(3309)
+                        .HasColumnType("bytea");
+
+                    b.Property<string>("SigningFingerprint")
+                        .IsRequired()
+                        .HasMaxLength(64)
+                        .HasColumnType("character varying(64)");
+
                     b.HasKey("SlotId", "OwnerId");
 
                     b.ToTable("V8SlotAllowedOwners", (string)null);
@@ -373,11 +383,22 @@ namespace CistaNAS.Web.Migrations.PostgreSql.Migrations
                         .ValueGeneratedOnAdd()
                         .HasColumnType("uuid");
 
+                    b.Property<Guid>("DeploymentId")
+                        .HasColumnType("uuid");
+
                     b.Property<int>("DerivationVersion")
                         .HasColumnType("integer");
 
                     b.Property<int>("MaxVolumes")
                         .HasColumnType("integer");
+
+                    b.Property<int>("PolicyGeneration")
+                        .HasColumnType("integer");
+
+                    b.Property<byte[]>("PolicySignature")
+                        .IsRequired()
+                        .HasMaxLength(3309)
+                        .HasColumnType("bytea");
 
                     b.Property<byte[]>("PublicKey")
                         .IsRequired()

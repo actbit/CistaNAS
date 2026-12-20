@@ -59,6 +59,22 @@ public sealed class V8SlotSignatureTests
     }
 
     [Fact]
+    public void UserSetPairIsBoundToBothValuesAndItsSlotPolicy()
+    {
+        var recipient = NewKey();
+        byte[] publicKey = Public(recipient);
+        var pin = new V8SlotSignerPin("recipient", V8SlotSignatures.GetFingerprint(publicKey));
+        var member = new V8SlotSignerPin("allowed-owner", V8SlotSignatures.GetFingerprint(Public(NewKey())));
+        var policy = new V8SlotPolicy(Deployment, Slot, pin.UserId, new byte[32], new byte[32], 1, 3, 1, [member]);
+        var entry = V8SlotSignatures.SignUserSetEntry(policy, member, recipient);
+        Assert.True(V8SlotSignatures.VerifyUserSetEntry(policy, entry, pin, publicKey));
+        Assert.False(V8SlotSignatures.VerifyUserSetEntry(policy, entry with { UserId = "other-owner" }, pin, publicKey));
+        Assert.False(V8SlotSignatures.VerifyUserSetEntry(policy, entry with { Fingerprint = new string('0', 64) }, pin, publicKey));
+        Assert.False(V8SlotSignatures.VerifyUserSetEntry(policy with { SlotId = Guid.NewGuid() }, entry, pin, publicKey));
+        Assert.False(V8SlotSignatures.VerifyUserSetEntry(policy with { Generation = 2 }, entry, pin, publicKey));
+    }
+
+    [Fact]
     public void CanonicalOwnerOrderDoesNotAffectVerificationAndDuplicateAccountsAreRejected()
     {
         var recipient = NewKey();

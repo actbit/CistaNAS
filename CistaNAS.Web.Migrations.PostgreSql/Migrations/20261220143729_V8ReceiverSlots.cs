@@ -16,6 +16,9 @@ namespace CistaNAS.Web.Migrations.PostgreSql.Migrations
                 columns: table => new
                 {
                     SlotId = table.Column<Guid>(type: "uuid", nullable: false),
+                    DeploymentId = table.Column<Guid>(type: "uuid", nullable: false),
+                    PolicyGeneration = table.Column<int>(type: "integer", nullable: false),
+                    PolicySignature = table.Column<byte[]>(type: "bytea", maxLength: 3309, nullable: false),
                     RecipientId = table.Column<string>(type: "character varying(256)", maxLength: 256, nullable: false),
                     DerivationVersion = table.Column<int>(type: "integer", nullable: false),
                     Salt = table.Column<byte[]>(type: "bytea", maxLength: 32, nullable: false),
@@ -34,7 +37,9 @@ namespace CistaNAS.Web.Migrations.PostgreSql.Migrations
                 columns: table => new
                 {
                     SlotId = table.Column<Guid>(type: "uuid", nullable: false),
-                    OwnerId = table.Column<string>(type: "character varying(256)", maxLength: 256, nullable: false)
+                    OwnerId = table.Column<string>(type: "character varying(256)", maxLength: 256, nullable: false),
+                    SigningFingerprint = table.Column<string>(type: "character varying(64)", maxLength: 64, nullable: false),
+                    EntrySignature = table.Column<byte[]>(type: "bytea", maxLength: 3309, nullable: false)
                 },
                 constraints: table =>
                 {
