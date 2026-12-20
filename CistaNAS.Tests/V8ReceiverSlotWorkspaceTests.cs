@@ -1,0 +1,235 @@
+using System.Net;
+using System.Net.Http.Json;
+using System.Security.Cryptography;
+using System.Text.Json;
+using CistaNAS.Client.Api;
+using CistaNAS.Shared.Crypto.V8;
+using Org.BouncyCastle.Crypto.Parameters;
+
+namespace CistaNAS.Tests;
+
+public sealed class V8ReceiverSlotWorkspaceTests
+{
+    private static readonly Guid Deployment = Guid.Parse("b89aa44f-c6bc-4f14-b41e-24c4afcda68c");
+    private static readonly Uri Origin = new("https://receiver-workspace.example.test/");
+    private const string Self = "test-receiver";
+    private static ReadOnlySpan<byte> CommunicationPhrase => "synthetic separate communication phrase"u8;
+    private static ReadOnlySpan<byte> SlotPhrase => "synthetic first slot phrase"u8;
+
+    [Fact]
+    public async Task PreparesMultipleIndependentSlotsThenExplicitlySubmitsOnlyPublicMetadata()
+    {
+        var identity = Identity();
+        var posted = new List<string>();
+        var seen = new HashSet<Guid>();
+        using var handler = new Fake(identity, async (request, ct) =>
+        {
+            Assert.Equal(HttpMethod.Post, request.Method);
+            Assert.Equal("/api/v8/receiver-slots", request.RequestUri!.AbsolutePath);
+            string body = await request.Content!.ReadAsStringAsync(ct);
+            posted.Add(body);
+            var d = Parse(body);
+            return seen.Add(d.Policy.SlotId)
+                ? Json(new { slotId = d.Policy.SlotId }, HttpStatusCode.Created)
+                : Json(new { code = "v8_receiver_slot_already_registered" }, HttpStatusCode.Conflict);
+        });
+        using var login = new CancellationTokenSource();
+        using var client = new CistaNasV8SigningIdentityClient(Origin, "synthetic-login-token", handler);
+        var self = (await client.GetOwnAsync())!;
+        using var workspace = new V8ReceiverSlotWorkspace(client, self, Deployment, Pin(identity), login.Token);
+        var ownerA = Confirm("owner-a");
+        var ownerB = Confirm("owner-b");
+        Assert.Equal(1, handler.Calls);
+
+        byte[] slotBytes = SlotPhrase.ToArray(), commBytes = CommunicationPhrase.ToArray();
+        V8PreparedReceiverSlot first;
+        V8PreparedReceiverSlot second;
+        try
+        {
+            first = workspace.PrepareCreate([ownerA, ownerB], 3, slotBytes, commBytes);
+            second = workspace.PrepareCreate([ownerB], 1, "different synthetic slot phrase"u8, commBytes);
+        }
+        finally
+        {
+            CryptographicOperations.ZeroMemory(slotBytes);
+            CryptographicOperations.ZeroMemory(commBytes);
+        }
+
+        Assert.NotEqual(first.SlotId, second.SlotId);
+        Assert.Equal(2, first.AllowedOwnerCount);
+        Assert.Equal(3, first.MaxVolumes);
+        Assert.Equal(1, second.AllowedOwnerCount);
+        Assert.Equal(1, handler.Calls); // Preparation never publishes automatically.
+        Assert.Equal(V8ReceiverSlotCreation.Created, await workspace.SubmitAsync(first));
+        Assert.Equal(V8ReceiverSlotCreation.Created, await workspace.SubmitAsync(second));
+        Assert.Equal(V8ReceiverSlotCreation.AlreadyRegistered, await workspace.SubmitAsync(first));
+        Assert.Equal(posted[0], posted[2]);
+        Assert.All(posted, body =>
+        {
+            Assert.DoesNotContain("synthetic separate communication phrase", body, StringComparison.Ordinal);
+            Assert.DoesNotContain(Convert.ToBase64String(CommunicationPhrase), body, StringComparison.Ordinal);
+            Assert.DoesNotContain(Convert.ToBase64String(SlotPhrase), body, StringComparison.Ordinal);
+            using var json = JsonDocument.Parse(body);
+            Assert.Equal(new[] { "policy", "policySignature", "slotEncryptionPublicKey", "userSet" },
+                json.RootElement.EnumerateObject().Select(p => p.Name));
+        });
+        var firstDto = Parse(posted[0]);
+        var secondDto = Parse(posted[1]);
+        Assert.False(firstDto.Policy.DerivationSalt.SequenceEqual(secondDto.Policy.DerivationSalt));
+        Assert.False(firstDto.SlotEncryptionPublicKey.SequenceEqual(secondDto.SlotEncryptionPublicKey));
+        Assert.Equal(firstDto.SlotEncryptionPublicKey, V8SlotIdentity.DerivePublicKey(SlotPhrase,
+            firstDto.Policy.DerivationSalt, V8SlotIdentity.DerivationVersion, first.SlotId, Self));
+        Assert.Equal(new[] { "owner-a", "owner-b" }, firstDto.UserSet.Select(x => x.UserId));
+        Assert.True(V8SlotSignatures.VerifyPolicy(firstDto.Policy, firstDto.PolicySignature, Pin(identity),
+            identity.Card.SigningPublicKey, Deployment, first.SlotId, 1));
+        Assert.All(firstDto.UserSet, member => Assert.True(V8SlotSignatures.VerifyUserSetEntry(firstDto.Policy,
+            member, Pin(identity), identity.Card.SigningPublicKey)));
+    }
+
+    [Fact]
+    public async Task InvalidContactOptionsAndCommunicationSecretNeverSendToServer()
+    {
+        var identity = Identity();
+        var card = OwnerCard("seeded-owner", Deployment);
+        Assert.Throws<InvalidDataException>(() => V8VerifiedSlotOwner.Confirm(card, Deployment, "wrong-account", card.Fingerprint));
+        Assert.Throws<InvalidDataException>(() => V8VerifiedSlotOwner.Confirm(card, Deployment, card.UserId, card.Fingerprint[..32]));
+        Assert.Throws<InvalidDataException>(() => V8VerifiedSlotOwner.Confirm(card, Deployment, card.UserId, new string('0', 64)));
+        Assert.Throws<InvalidDataException>(() => V8VerifiedSlotOwner.Confirm(card, Guid.NewGuid(), card.UserId, card.Fingerprint));
+        var owner = V8VerifiedSlotOwner.Confirm(card, Deployment, card.UserId, card.Fingerprint.ToLowerInvariant());
+        Assert.Equal(card.Fingerprint, owner.SigningFingerprint);
+        var differentDeployment = Confirm("other", Guid.NewGuid());
+
+        using var login = new CancellationTokenSource();
+        using var handler = new Fake(identity, (_, _) => throw new InvalidOperationException("Unexpected network request."));
+        using var client = new CistaNasV8SigningIdentityClient(Origin, "token", handler);
+        var self = (await client.GetOwnAsync())!;
+        Assert.Throws<ArgumentException>(() => new V8ReceiverSlotWorkspace(client, self, Deployment, Pin(identity), CancellationToken.None));
+        using var workspace = new V8ReceiverSlotWorkspace(client, self, Deployment, Pin(identity), login.Token);
+        Assert.Throws<ArgumentException>(() => workspace.PrepareCreate([], 1, SlotPhrase, CommunicationPhrase));
+        Assert.Throws<ArgumentException>(() => workspace.PrepareCreate(Enumerable.Repeat(owner, 65).ToArray(),
+            1, SlotPhrase, CommunicationPhrase));
+        Assert.Throws<ArgumentException>(() => workspace.PrepareCreate([owner, owner], 1, SlotPhrase, CommunicationPhrase));
+        Assert.Throws<ArgumentException>(() => workspace.PrepareCreate([differentDeployment], 1, SlotPhrase, CommunicationPhrase));
+        Assert.Throws<ArgumentOutOfRangeException>(() => workspace.PrepareCreate([owner], 0, SlotPhrase, CommunicationPhrase));
+        Assert.Throws<ArgumentOutOfRangeException>(() => workspace.PrepareCreate([owner], 1025, SlotPhrase, CommunicationPhrase));
+        Assert.Throws<ArgumentException>(() => workspace.PrepareCreate([owner], 1, SlotPhrase, SlotPhrase));
+        var invalid = Assert.Throws<ArgumentException>(() => workspace.PrepareCreate([owner], 1, new byte[] { 0xff }, CommunicationPhrase));
+        Assert.Null(invalid.InnerException);
+        Assert.Throws<CryptographicException>(() => workspace.PrepareCreate([owner], 1, SlotPhrase, "wrong communication phrase"u8));
+        Assert.Equal(1, handler.Calls);
+    }
+
+    [Fact]
+    public async Task LoginCancellationReachesNetworkAndDiscardsLateListResponse()
+    {
+        var identity = Identity();
+        var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var login = new CancellationTokenSource();
+        using var handler = new Fake(identity, async (_, operation) =>
+        {
+            started.SetResult();
+            await release.Task; // Simulate an old endpoint that completes despite cancellation.
+            Assert.True(operation.IsCancellationRequested);
+            return Json(new V8ReceiverSlotPage([], null));
+        });
+        using var client = new CistaNasV8SigningIdentityClient(Origin, "token", handler);
+        var self = (await client.GetOwnAsync())!;
+        using var workspace = new V8ReceiverSlotWorkspace(client, self, Deployment, Pin(identity), login.Token);
+        var pending = workspace.ListAsync();
+        await started.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        login.Cancel();
+        release.SetResult();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => pending);
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => workspace.ListAsync());
+        Assert.ThrowsAny<OperationCanceledException>(() => workspace.PrepareCreate([Confirm("owner-a")], 1, SlotPhrase, CommunicationPhrase));
+        Assert.Equal(2, handler.Calls);
+    }
+
+    [Fact]
+    public async Task EndpointChangeCancelsAnInFlightSubmissionWithoutReportingStaleSuccess()
+    {
+        var identity = Identity();
+        var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var login = new CancellationTokenSource();
+        using var handler = new Fake(identity, async (request, operation) =>
+        {
+            var posted = Parse(await request.Content!.ReadAsStringAsync(operation));
+            started.SetResult();
+            await release.Task;
+            Assert.True(operation.IsCancellationRequested);
+            return Json(new { slotId = posted.Policy.SlotId }, HttpStatusCode.Created);
+        });
+        using var client = new CistaNasV8SigningIdentityClient(Origin, "token", handler);
+        var self = (await client.GetOwnAsync())!;
+        using var workspace = new V8ReceiverSlotWorkspace(client, self, Deployment, Pin(identity), login.Token);
+        var prepared = workspace.PrepareCreate([Confirm("owner-a")], 1, SlotPhrase, CommunicationPhrase);
+        var pending = workspace.SubmitAsync(prepared);
+        await started.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        login.Cancel();
+        release.SetResult();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => pending);
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => workspace.SubmitAsync(prepared));
+        Assert.Equal(2, handler.Calls);
+    }
+
+    [Fact]
+    public async Task ListingAndDetailAreManualAndPreparedSlotCannotCrossWorkspaces()
+    {
+        var identity = Identity();
+        var shown = Guid.NewGuid();
+        using var login = new CancellationTokenSource();
+        using var handler = new Fake(identity, (request, _) => Task.FromResult(request.RequestUri!.AbsolutePath.EndsWith(shown.ToString("D"), StringComparison.Ordinal)
+            ? new HttpResponseMessage(HttpStatusCode.NotFound)
+            : Json(new V8ReceiverSlotPage([new(shown, 4, 1)], null))));
+        using var client = new CistaNasV8SigningIdentityClient(Origin, "token", handler);
+        var self = (await client.GetOwnAsync())!;
+        using var workspace = new V8ReceiverSlotWorkspace(client, self, Deployment, Pin(identity), login.Token);
+        using var other = new V8ReceiverSlotWorkspace(client, self, Deployment, Pin(identity), login.Token);
+        var prepared = workspace.PrepareCreate([Confirm("owner-a")], 1, SlotPhrase, CommunicationPhrase);
+        await Assert.ThrowsAsync<ArgumentException>(() => other.SubmitAsync(prepared));
+        Assert.Equal(1, handler.Calls);
+        var page = await workspace.ListAsync();
+        Assert.Equal(shown, Assert.Single(page!.Slots).SlotId);
+        Assert.Null(await workspace.ReadAsync(shown));
+        workspace.Dispose();
+        await Assert.ThrowsAsync<ObjectDisposedException>(() => workspace.ListAsync());
+        Assert.Equal(3, handler.Calls);
+    }
+
+    private static V8ReceiverSlotRegistration Parse(string body)
+        => JsonSerializer.Deserialize<V8ReceiverSlotRegistration>(body, new JsonSerializerOptions(JsonSerializerDefaults.Web))!;
+
+    private static V8VerifiedSlotOwner Confirm(string id, Guid? deployment = null)
+    {
+        var d = deployment ?? Deployment;
+        var card = OwnerCard(id, d);
+        return V8VerifiedSlotOwner.Confirm(card, d, id, card.Fingerprint);
+    }
+
+    private static V8ContactIdentityCard OwnerCard(string id, Guid d)
+    {
+        var owner = MLDsaPrivateKeyParameters.FromSeed(MLDsaParameters.ml_dsa_65, RandomNumberGenerator.GetBytes(32));
+        return V8ContactIdentity.CreateCard(d, id, owner.GetPublicKeyEncoded());
+    }
+
+    private static V8IdentityEnrollment Identity() =>
+        V8CommunicationIdentity.CreateEnrollment(CommunicationPhrase, V8CommunicationIdentity.CreateSalt(), 1, Deployment, Self);
+    private static V8SlotSignerPin Pin(V8IdentityEnrollment identity) => new(Self, identity.Card.Fingerprint);
+    private static HttpResponseMessage Json<T>(T payload, HttpStatusCode status = HttpStatusCode.OK)
+        => new(status) { Content = JsonContent.Create(payload) };
+
+    private sealed class Fake(V8IdentityEnrollment identity, Func<HttpRequestMessage, CancellationToken, Task<HttpResponseMessage>> slots)
+        : HttpMessageHandler
+    {
+        public int Calls { get; private set; }
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            Calls++;
+            return request.RequestUri!.AbsolutePath == "/api/v8/signing-identity"
+                ? Task.FromResult(Json(new { deploymentId = Deployment, userId = Self, enrollment = identity }))
+                : slots(request, cancellationToken);
+        }
+    }
+}
