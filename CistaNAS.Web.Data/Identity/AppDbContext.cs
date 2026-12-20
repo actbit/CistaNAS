@@ -23,6 +23,7 @@ public sealed class AppDbContext : IdentityDbContext<ApplicationUser, Applicatio
         V8VolumeAuthorityRecord.Configure(builder);
         V8FileDescriptorRecord.Configure(builder);
         V8SaveOperationReceipt.Configure(builder);
+        V8UploadAdmissionRecord.Configure(builder);
         V8SigningIdentityRecord.Configure(builder);
 
         builder.Entity<DataProtectionKeyRecord>(entity =>
