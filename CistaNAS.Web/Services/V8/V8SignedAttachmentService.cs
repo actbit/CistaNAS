@@ -5,10 +5,56 @@ namespace CistaNAS.Web.Services.V8;
 
 /// <summary>The public signed statement, including its opaque encrypted key envelope. No private keys or trust pins.</summary>
 internal sealed record V8SignedOwnerAttachment(V8SlotAttachment Attachment, byte[] Signature);
+internal sealed record V8OwnerSlotTarget(V8ReceiverSlotRegistration Slot, byte[] RecipientSigningPublicKey);
+internal sealed record V8ReceivedSlotEnvelope(V8SignedOwnerAttachment Signed, byte[] OwnerSigningPublicKey);
 
 /// <summary>Internal only. The caller supplies the deployment and stable owner ID from trusted server context.</summary>
 internal sealed class V8SignedAttachmentService(V8SigningIdentityRegistry identities, V8VolumeSlotRegistry slots)
 {
+    internal async Task<V8OwnerSlotTarget?> ReadTargetAsync(Guid deploymentId, string authenticatedOwnerId,
+        string recipientId, Guid slotId, CancellationToken ct)
+    {
+        if (deploymentId == Guid.Empty || slotId == Guid.Empty || string.IsNullOrWhiteSpace(authenticatedOwnerId)
+            || string.IsNullOrWhiteSpace(recipientId) || recipientId.Length > 256)
+            return null;
+        var registration = await slots.ReadOwnAsync(recipientId, deploymentId, slotId, ct);
+        if (registration is null) return null;
+        var owner = (await identities.ReadOwnAsync(deploymentId, authenticatedOwnerId, ct))?.Card;
+        var recipient = (await identities.ReadOwnAsync(deploymentId, recipientId, ct))?.Card;
+        if (owner is null || recipient is null) return null;
+        var policy = registration.Policy;
+        var pin = new V8SlotSignerPin(recipient.UserId, recipient.Fingerprint);
+        if (!policy.Owners.Any(p => string.Equals(p.UserId, owner.UserId, StringComparison.Ordinal)
+                && string.Equals(p.Fingerprint, owner.Fingerprint, StringComparison.OrdinalIgnoreCase))
+            || !V8SlotSignatures.VerifyPolicy(policy, registration.PolicySignature, pin, recipient.SigningPublicKey,
+                deploymentId, slotId, policy.Generation)
+            || !V8SlotSignatures.MatchesSlotEncryptionKey(policy, registration.SlotEncryptionPublicKey)
+            || registration.UserSet.Count != policy.Owners.Count
+            || registration.UserSet.Select(e => e.UserId).Distinct(StringComparer.Ordinal).Count() != registration.UserSet.Count
+            || registration.UserSet.Any(e => !V8SlotSignatures.VerifyUserSetEntry(policy, e, pin, recipient.SigningPublicKey)))
+            return null;
+        return new(registration, recipient.SigningPublicKey);
+    }
+
+    internal async Task<V8ReceivedSlotEnvelope?> ReadReceivedAsync(Guid deploymentId, string authenticatedRecipientId,
+        Guid slotId, Guid volumeId, int expectedEpoch, CancellationToken ct)
+    {
+        byte[]? bytes = await slots.ReadEnvelopeAsync(deploymentId, authenticatedRecipientId, slotId, volumeId, expectedEpoch, ct);
+        if (bytes is not { Length: >= 1 and <= 65536 }) return null;
+        V8SignedOwnerAttachment? signed;
+        try { signed = JsonSerializer.Deserialize<V8SignedOwnerAttachment>(bytes); }
+        catch (JsonException) { return null; }
+        if (signed?.Attachment is not { } attachment || signed.Signature?.Length != V8SlotSignatures.SignatureLength
+            || attachment.DeploymentId != deploymentId || attachment.SlotId != slotId || attachment.VolumeId != volumeId
+            || attachment.KeyEpoch != expectedEpoch
+            || string.IsNullOrWhiteSpace(attachment.OwnerId) || attachment.OwnerId.Length > 256
+            || !string.Equals(attachment.RecipientId, authenticatedRecipientId, StringComparison.Ordinal)
+            || !V8SlotGroupKeyEnvelope.HasSupportedShape(attachment.EncryptedKeyEnvelope))
+            return null;
+        var owner = (await identities.ReadOwnAsync(deploymentId, attachment.OwnerId, ct))?.Card;
+        return owner is null ? null : new(signed, owner.SigningPublicKey);
+    }
+
     internal async Task<V8AttachResult> AttachAsync(Guid deploymentId, string authenticatedOwnerId,
         Guid volumeId, Guid slotId, V8SignedOwnerAttachment? request, CancellationToken ct = default)
     {

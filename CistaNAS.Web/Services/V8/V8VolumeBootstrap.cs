@@ -1,4 +1,5 @@
 using System.Text.Json;
+using CistaNAS.Shared.Crypto.V8;
 using CistaNAS.Web.Identity;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Data.Sqlite;
@@ -8,22 +9,17 @@ namespace CistaNAS.Web.Services.V8;
 
 internal enum V8BootstrapResult { Created, AlreadyCreated, Conflict, Invalid }
 
-/// <summary>The V7 owner-password envelope shape, without recipient, previous, or extension fields.</summary>
-internal sealed record V8OwnerPasswordWrap(string WrapType, V8OwnerPasswordKdf Kdf, V8WrappedGroupKey WrappedMasterKey);
-internal sealed record V8OwnerPasswordKdf(string Algorithm, int Iterations, int MemoryKiB, int TimeCost, int Parallelism, byte[] Salt);
-internal sealed record V8WrappedGroupKey(string Algorithm, byte[] Nonce, byte[] Ciphertext, byte[] Tag);
-
 /// <summary>Dormant V8 bootstrap. Deployment and stable owner identity must come from trusted server context.</summary>
 internal sealed class V8VolumeBootstrap(AppDbContext db)
 {
-    internal const int ProtocolVersion = 8;
+    internal const int ProtocolVersion = V8OwnerPasswordBootstrap.ProtocolVersion;
     internal const long EmptyCatalogRevision = 0;
 
     internal async Task<V8BootstrapResult> CreateAsync(Guid deploymentId, string authenticatedOwnerId,
         Guid volumeId, V8OwnerPasswordWrap? wrap, CancellationToken ct = default)
     {
         if (deploymentId == Guid.Empty || volumeId == Guid.Empty || string.IsNullOrWhiteSpace(authenticatedOwnerId)
-            || authenticatedOwnerId.Length > 256 || !IsValid(wrap))
+            || authenticatedOwnerId.Length > 256 || !V8OwnerPasswordBootstrap.HasSupportedWrap(wrap))
             return V8BootstrapResult.Invalid;
 
         if (db.ChangeTracker.HasChanges() || db.Database.CurrentTransaction is not null
@@ -40,7 +36,7 @@ internal sealed class V8VolumeBootstrap(AppDbContext db)
                 INSERT INTO "V8VolumeAuthorities"
                     ("DeploymentId", "VolumeId", "OwnerId", "ProtocolVersion", "KeyEpoch", "CatalogRevision",
                      "OwnerPasswordWrappedGroupKey", "IsRetired")
-                VALUES ({deploymentId}, {volumeId}, {authenticatedOwnerId}, {ProtocolVersion}, 1,
+                VALUES ({deploymentId}, {volumeId}, {authenticatedOwnerId}, {ProtocolVersion}, {V8OwnerPasswordBootstrap.InitialKeyEpoch},
                         {EmptyCatalogRevision}, {encoded}, {false})
                 """, ct);
             return V8BootstrapResult.Created;
@@ -65,21 +61,9 @@ internal sealed class V8VolumeBootstrap(AppDbContext db)
         var encoded = await db.V8VolumeAuthorities.AsNoTracking()
             .Where(v => v.DeploymentId == deploymentId && v.VolumeId == volumeId
                 && v.OwnerId == authenticatedOwnerId && v.ProtocolVersion == ProtocolVersion
-                && v.KeyEpoch == 1 && v.CatalogRevision.HasValue && !v.IsRetired)
+                && v.KeyEpoch == V8OwnerPasswordBootstrap.InitialKeyEpoch && v.CatalogRevision.HasValue && !v.IsRetired)
             .Select(v => v.OwnerPasswordWrappedGroupKey).SingleOrDefaultAsync(ct);
         return encoded is null ? null : JsonSerializer.Deserialize<V8OwnerPasswordWrap>(encoded);
     }
 
-    private static bool IsValid(V8OwnerPasswordWrap? wrap)
-    {
-        // The V8 owner bootstrap has one fixed profile. Do not accept legacy
-        // password KDFs, or advertise an envelope clients cannot safely unlock.
-        return wrap is
-            {
-                WrapType: "password",
-                Kdf: { Algorithm: "argon2id", Iterations: 600_000, MemoryKiB: 65_536,
-                    TimeCost: 4, Parallelism: 4, Salt.Length: 16 },
-                WrappedMasterKey: { Algorithm: "aes-256-gcm", Nonce.Length: 12, Ciphertext.Length: 32, Tag.Length: 16 },
-            };
-    }
 }

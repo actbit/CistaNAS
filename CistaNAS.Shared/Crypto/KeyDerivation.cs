@@ -59,35 +59,46 @@ public static class KeyDerivation
         ArgumentException.ThrowIfNullOrEmpty(password);
         ArgumentNullException.ThrowIfNull(salt);
 
-        byte[] combinedSalt = CombineUserSalt(username, salt);
-        if (spec.IsArgon2id)
+        if (spec.IsArgon2Family)
         {
-            Argon2idKdf.ValidateParams(spec.TimeCost, spec.MemoryKiB, spec.Parallelism);
-            if (spec.Iterations < 1)
-                throw new ArgumentOutOfRangeException(nameof(spec), "PBKDF2 後段の反復数は 1 以上である必要があります。");
-
-            byte[] argon2Output = Argon2idKdf.Derive(password, combinedSalt, spec.TimeCost, spec.MemoryKiB, spec.Parallelism, 32);
-            try
-            {
-                return Rfc2898DeriveBytes.Pbkdf2(argon2Output, combinedSalt, spec.Iterations, HashAlgorithmName.SHA256, outputLength);
-            }
-            finally
-            {
-                CryptographicOperations.ZeroMemory(argon2Output);
-            }
-        }
-
-        if (spec.IsArgon2idRaw)
-        {
-            // Argon2id 単独: RFC 9106 の出力をそのまま鍵として使う（後段変換なし）
-            Argon2idKdf.ValidateParams(spec.TimeCost, spec.MemoryKiB, spec.Parallelism);
-            return Argon2idKdf.Derive(password, combinedSalt, spec.TimeCost, spec.MemoryKiB, spec.Parallelism, outputLength);
+            byte[] passwordUtf8 = Encoding.UTF8.GetBytes(password);
+            try { return DeriveArgon2KekUtf8(username, passwordUtf8, salt, spec, outputLength); }
+            finally { CryptographicOperations.ZeroMemory(passwordUtf8); }
         }
 
         // レガシー PBKDF2-SHA256 単段（既存ボリューム / テスト低反復数の検証用）
         if (spec.Iterations < 1)
             throw new ArgumentOutOfRangeException(nameof(spec), "反復回数は 1 以上である必要があります。");
-        return Rfc2898DeriveBytes.Pbkdf2(password, combinedSalt, spec.Iterations, HashAlgorithmName.SHA256, outputLength);
+        return Rfc2898DeriveBytes.Pbkdf2(password, CombineUserSalt(username, salt), spec.Iterations,
+            HashAlgorithmName.SHA256, outputLength);
+    }
+
+    /// <summary>Same Argon2-family and username-salt convention as the existing string API,
+    /// using caller-owned, clearable UTF-8 bytes. Never falls back to legacy PBKDF2.</summary>
+    internal static byte[] DeriveArgon2KekUtf8(string username, byte[] passwordUtf8, byte[] salt,
+        KdfSpec spec, int outputLength = 32)
+    {
+        ArgumentNullException.ThrowIfNull(passwordUtf8);
+        ArgumentNullException.ThrowIfNull(salt);
+        if (!spec.IsArgon2Family || passwordUtf8.Length == 0)
+            throw new ArgumentException("Expected an Argon2-family spec and a non-empty UTF-8 passphrase.");
+
+        byte[] combinedSalt = CombineUserSalt(username, salt);
+        Argon2idKdf.ValidateParams(spec.TimeCost, spec.MemoryKiB, spec.Parallelism);
+        if (spec.IsArgon2idRaw)
+            return Argon2idKdf.Derive(passwordUtf8, combinedSalt, spec.TimeCost, spec.MemoryKiB, spec.Parallelism, outputLength);
+        if (spec.Iterations < 1)
+            throw new ArgumentOutOfRangeException(nameof(spec), "PBKDF2 後段の反復数は 1 以上である必要があります。");
+
+        byte[] argon2Output = Argon2idKdf.Derive(passwordUtf8, combinedSalt, spec.TimeCost, spec.MemoryKiB, spec.Parallelism, 32);
+        try
+        {
+            return Rfc2898DeriveBytes.Pbkdf2(argon2Output, combinedSalt, spec.Iterations, HashAlgorithmName.SHA256, outputLength);
+        }
+        finally
+        {
+            CryptographicOperations.ZeroMemory(argon2Output);
+        }
     }
 
     public static byte[] NewSalt() => RandomNumberGenerator.GetBytes(SaltSize);
