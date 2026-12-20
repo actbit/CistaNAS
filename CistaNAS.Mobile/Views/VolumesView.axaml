@@ -10,6 +10,7 @@
         <Button Content="更新" Command="{Binding RefreshCommand}" Margin="0,0,8,8" />
         <Button Content="作成..." Command="{Binding CreateVolumeCommand}" Margin="0,0,8,8" />
         <Button Content="ログアウト" Command="{Binding LogoutCommand}" Margin="0,0,8,8" />
+        <Button Content="V8 署名 ID" Command="{Binding OpenV8SigningIdentityCommand}" IsVisible="{Binding HasV8SigningIdentity}" Margin="0,0,8,8" />
         <Button Content="ログアウトして接続先を変更" Command="{Binding ChooseServerCommand}" />
       </WrapPanel>
 
