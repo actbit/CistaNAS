@@ -147,7 +147,10 @@ apply_release() {
     fi
 
     write_status "downloading" "${current_version}" "${latest_version}" true "配布物をダウンロードしています。" "${requested_version}"
-    work_dir="$(mktemp -d /tmp/cistanas-update.XXXXXX)"
+    if ! work_dir="$(mktemp -d /tmp/cistanas-update.XXXXXX)"; then
+        write_status "apply_failed" "${current_version}" "${latest_version}" false "更新用の作業ディレクトリを作成できませんでした。" "${requested_version}"
+        return 1
+    fi
     stage_dir="${RELEASE_ROOT}/.${latest_version}.staging.$$"
     cleanup() {
         rm -rf "${work_dir}" "${stage_dir}"
@@ -156,8 +159,11 @@ apply_release() {
 
     archive_path="${work_dir}/${asset_name}"
     checksum_path="${work_dir}/${checksum_name}"
-    curl "${curl_args[@]}" "${asset_url}" --output "${archive_path}"
-    curl "${curl_args[@]}" "${checksum_url}" --output "${checksum_path}"
+    if ! curl "${curl_args[@]}" "${asset_url}" --output "${archive_path}" ||
+       ! curl "${curl_args[@]}" "${checksum_url}" --output "${checksum_path}"; then
+        write_status "apply_failed" "${current_version}" "${latest_version}" false "更新用の配布物またはチェックサムをダウンロードできませんでした。" "${requested_version}"
+        return 1
+    fi
     (
         cd "${work_dir}"
         sha256sum --check --status "${checksum_name}"
