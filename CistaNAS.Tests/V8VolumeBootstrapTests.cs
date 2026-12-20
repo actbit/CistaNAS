@@ -1,9 +1,11 @@
+using CistaNAS.Shared.Crypto.V8;
 using CistaNAS.Web.Identity;
 using CistaNAS.Web.Services.V8;
 using Microsoft.Data.Sqlite;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Infrastructure;
 using Microsoft.EntityFrameworkCore.Migrations;
+using System.Security.Cryptography;
 
 namespace CistaNAS.Tests;
 
@@ -14,6 +16,35 @@ public sealed class V8VolumeBootstrapTests
     private static V8OwnerPasswordWrap Wrap(int value = 0) => new("password",
         new("argon2id", 600_000, 65_536, 4, 4, new byte[16]),
         new("aes-256-gcm", new byte[12], Enumerable.Repeat((byte)value, 32).ToArray(), new byte[16]));
+
+    [Fact]
+    public async Task ClientCreatesOwnerWrapAndLaterAuthenticatesTheSameGroupKeyFromADifferentDbContext()
+    {
+        await using var sql = new SqliteConnection("Data Source=:memory:");
+        await sql.OpenAsync();
+        var options = new DbContextOptionsBuilder<AppDbContext>().UseSqlite(sql,
+            b => b.MigrationsAssembly("CistaNAS.Web.Migrations.Sqlite")).Options;
+        await using var creator = new AppDbContext(options);
+        await creator.Database.MigrateAsync();
+        Guid deployment = Guid.NewGuid(), volume = Guid.NewGuid();
+        var scope = new V8OwnerBootstrapScope(deployment, volume, Owner, 8, 1);
+        byte[] password = "test-only-owner-volume-password"u8.ToArray();
+        using var local = V8OwnerPasswordBootstrap.Create(scope, password);
+        try
+        {
+            var bootstrap = new V8VolumeBootstrap(creator);
+            Assert.Equal(V8BootstrapResult.Created, await bootstrap.CreateAsync(deployment, Owner, volume, local.PasswordWrap));
+            await using var fresh = new AppDbContext(options);
+            var reader = new V8VolumeBootstrap(fresh);
+            var persisted = await reader.ReadOwnAsync(deployment, Owner, volume);
+            Assert.NotNull(persisted);
+            using var unlocked = V8OwnerPasswordBootstrap.Open(scope, persisted, password);
+            Assert.True(CryptographicOperations.FixedTimeEquals(local.GroupKey.Borrow(), unlocked.Borrow()));
+            Assert.ThrowsAny<CryptographicException>(() => V8OwnerPasswordBootstrap.Open(scope with { VolumeId = Guid.NewGuid() }, persisted, password));
+            Assert.Null(await reader.ReadOwnAsync(deployment, Other, volume));
+        }
+        finally { CryptographicOperations.ZeroMemory(password); }
+    }
 
     [Fact]
     public async Task PersistsEmptyV8AndOnlyReturnsOwnerWrapToItsLiveOwner()

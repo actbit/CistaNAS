@@ -45,8 +45,8 @@ public sealed class V8SignedAttachmentServiceTests
 
         var scope = new V8SlotGroupKeyScope(deployment, slot, volume, owner, 1, 1, V8SlotSignatures.GetPolicyDigest(policy));
         var recipientPin = new V8SlotSignerPin(recipient, r.Card.Fingerprint);
-        byte[] groupKey = RandomNumberGenerator.GetBytes(32);
-        V8SlotAttachment Wrap(V8SlotGroupKeyScope input) => V8SlotGroupKeyEnvelope.WrapForOwner(groupKey, input,
+        using var material = V8OwnerPasswordBootstrap.Create(new(deployment, volume, owner, 8, 1), "fixture owner volume"u8);
+        V8SlotAttachment Wrap(V8SlotGroupKeyScope input) => V8SlotGroupKeyEnvelope.WrapForOwner(material.GroupKey.Borrow(), input,
             policy, signed.Signature, recipientPin, r.Card.SigningPublicKey, publicKey);
         var statement = Wrap(scope);
         V8SignedOwnerAttachment Sign(V8SlotAttachment value) =>
@@ -57,7 +57,8 @@ public sealed class V8SignedAttachmentServiceTests
         Assert.Equal(V8AttachResult.Denied, await Attach(request)); // No enrolled owner.
         Assert.Equal(V8EnrollmentResult.Created, await identities.RegisterOwnAsync(deployment, owner, o, default));
         Assert.Equal(V8AttachResult.Denied, await Attach(request)); // No server-owned volume.
-        Assert.True(await authorities.PublishNewAsync(deployment, volume, owner));
+        Assert.Equal(V8BootstrapResult.Created,
+            await new V8VolumeBootstrap(db).CreateAsync(deployment, owner, volume, material.PasswordWrap));
         Assert.Equal(V8AttachResult.Denied, await service.AttachAsync(deployment, recipient, volume, slot, request));
         Assert.Equal(V8AttachResult.Denied, await Attach(request with { Attachment = statement with { DeploymentId = Guid.NewGuid() } }));
         Assert.Equal(V8AttachResult.Denied, await Attach(Sign(statement with { SlotId = Guid.NewGuid() })));
@@ -83,11 +84,10 @@ public sealed class V8SignedAttachmentServiceTests
         Assert.Equal(statement.EncryptedKeyEnvelope, stored.Attachment.EncryptedKeyEnvelope);
         var restored = V8SlotGroupKeyEnvelope.OpenForRecipient(slotSecret, scope, policy, signed.Signature,
             recipientPin, r.Card.SigningPublicKey, publicKey, stored.Attachment, stored.Signature, o.Card.SigningPublicKey);
-        try { Assert.Equal(groupKey, restored); }
+        try { Assert.True(CryptographicOperations.FixedTimeEquals(material.GroupKey.Borrow(), restored)); }
         finally
         {
             CryptographicOperations.ZeroMemory(restored);
-            CryptographicOperations.ZeroMemory(groupKey);
             CryptographicOperations.ZeroMemory(slotSecret);
             CryptographicOperations.ZeroMemory(ownerSecret);
             CryptographicOperations.ZeroMemory(recipientSecret);

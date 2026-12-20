@@ -1,0 +1,185 @@
+using System.Net;
+using System.Net.Http.Headers;
+using System.Text.Json;
+using System.Text.Json.Serialization;
+using CistaNAS.Shared.Crypto.V8;
+
+namespace CistaNAS.Client.Api;
+
+public enum V8OwnerVolumeCreation
+{
+    Created,
+    AlreadyCreated,
+    Conflict,
+}
+
+public sealed class V8OwnerVolumesSession
+{
+    internal V8OwnerVolumesSession(object session, Guid deploymentId, V8SlotSignerPin pin, byte[] salt, int version)
+        => (Session, DeploymentId, Pin, SigningSalt, SigningDerivationVersion) = (session, deploymentId, pin, salt, version);
+
+    internal object Session { get; }
+    internal V8SlotSignerPin Pin { get; }
+    internal byte[] SigningSalt { get; }
+    internal int SigningDerivationVersion { get; }
+    public Guid DeploymentId { get; }
+    public string OwnerId => Pin.UserId;
+}
+
+/// <summary>Public ciphertext only. Preserve this draft after an ambiguous attempt so that
+/// an explicit retry sends the same volume ID and exact ciphertext to the same login.</summary>
+public sealed class V8OwnerVolumeDraft
+{
+    private readonly byte[] _body;
+    internal V8OwnerVolumeDraft(V8OwnerVolumesSession session, Guid volumeId, byte[] body)
+        => (Session, VolumeId, _body) = (session, volumeId, body.ToArray());
+
+    internal V8OwnerVolumesSession Session { get; }
+    public Guid VolumeId { get; }
+    internal HttpContent CreateContent()
+    {
+        var content = new ByteArrayContent(_body.ToArray());
+        content.Headers.ContentType = new MediaTypeHeaderValue("application/json") { CharSet = "utf-8" };
+        return content;
+    }
+}
+
+public sealed record V8OwnOwnerVolume(V8OwnerBootstrapScope Scope, V8OwnerPasswordWrap PasswordWrap);
+
+public sealed partial class CistaNasV8SigningIdentityClient
+{
+    private const string OwnerVolumesPath = "/api/v8/owner/volumes/";
+    private const int OwnerVolumeBodyLimit = 4096;
+    private static readonly JsonSerializerOptions OwnerVolumeJson = new(JsonSerializerDefaults.Web)
+    {
+        MaxDepth = 8,
+        PropertyNameCaseInsensitive = false,
+        NumberHandling = JsonNumberHandling.Strict,
+        UnmappedMemberHandling = JsonUnmappedMemberHandling.Disallow,
+        AllowDuplicateProperties = false,
+    };
+
+    /// <summary>Checks this login's public enrollment against the independently known
+    /// deployment and self fingerprint. Never pin a fingerprint merely because GET returns it.</summary>
+    public V8OwnerVolumesSession BindOwnerVolumes(V8OwnSigningIdentity state, Guid expectedDeploymentId,
+        V8SlotSignerPin trustedOwnPin)
+    {
+        RequireCurrentState(state);
+        ArgumentNullException.ThrowIfNull(trustedOwnPin);
+        if (expectedDeploymentId == Guid.Empty || state.DeploymentId != expectedDeploymentId
+            || !string.Equals(state.UserId, trustedOwnPin.UserId, StringComparison.Ordinal))
+            throw new ArgumentException("The expected V8 owner scope does not match this login.", nameof(state));
+        if (state.Enrollment is null)
+            throw new InvalidOperationException("Enroll the V8 signing identity before creating owner volumes.");
+        var enrollment = SnapshotPublicEnrollment(state.Enrollment);
+        if (!V8IdentityEnrollmentProof.Verify(enrollment, expectedDeploymentId, state.UserId)
+            || !V8ContactIdentity.TryConfirmPin(enrollment.Card, expectedDeploymentId, trustedOwnPin.UserId,
+                trustedOwnPin.Fingerprint, out _))
+            throw new InvalidDataException("The V8 owner signing identity did not match the trusted pin.");
+
+        return new V8OwnerVolumesSession(_session, expectedDeploymentId, trustedOwnPin,
+            enrollment.Salt, enrollment.DerivationVersion);
+    }
+
+    /// <summary>Locally creates the initial password envelope and destroys the temporary clear
+    /// group key. Caller clears their passphrase buffer. This does not send any request.</summary>
+    public V8OwnerVolumeDraft PrepareOwnerVolume(V8OwnerVolumesSession scope, Guid volumeId,
+        ReadOnlySpan<byte> passphraseUtf8)
+    {
+        var expected = GetExpectedOwnerScope(scope, volumeId);
+        using var material = V8OwnerPasswordBootstrap.Create(expected, passphraseUtf8);
+        byte[] json = JsonSerializer.SerializeToUtf8Bytes(new OwnerVolumePut(material.PasswordWrap), OwnerVolumeJson);
+        if (json.Length > OwnerVolumeBodyLimit)
+            throw new InvalidDataException("The V8 owner volume request exceeds its body limit.");
+        return new V8OwnerVolumeDraft(scope, volumeId, json);
+    }
+
+    /// <summary>Sends only the prepared password wrap. No implicit retries, reauth, or fallback.</summary>
+    public async Task<V8OwnerVolumeCreation> CreateOwnerVolumeAsync(V8OwnerVolumesSession scope,
+        V8OwnerVolumeDraft draft, CancellationToken ct = default)
+    {
+        ArgumentNullException.ThrowIfNull(draft);
+        GetExpectedOwnerScope(scope, draft.VolumeId);
+        if (!ReferenceEquals(scope, draft.Session))
+            throw new ArgumentException("The V8 owner volume draft belongs to another bound scope.", nameof(draft));
+        string path = OwnerVolumesPath + draft.VolumeId.ToString("D");
+        using var deadline = ReceiverDeadline(ct);
+        using var request = CreateRequest(HttpMethod.Put, path);
+        request.Content = draft.CreateContent();
+        using var response = await _http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead,
+            deadline.Token).ConfigureAwait(false);
+        if (response.StatusCode == HttpStatusCode.Created)
+        {
+            if (response.Headers.Location?.OriginalString != path)
+                throw new InvalidDataException("The created V8 volume does not match the requested location.");
+            return V8OwnerVolumeCreation.Created;
+        }
+        if (response.StatusCode == HttpStatusCode.NoContent)
+            return V8OwnerVolumeCreation.AlreadyCreated;
+        if (response.StatusCode == HttpStatusCode.Conflict)
+        {
+            var conflict = await ReadOwnerVolumeJsonAsync<OwnerVolumeConflict>(response, deadline.Token).ConfigureAwait(false);
+            if (conflict.Code is "v8_volume_id_unavailable" or "v8_signing_identity_required")
+                return V8OwnerVolumeCreation.Conflict;
+        }
+
+        throw UnexpectedStatus(response.StatusCode);
+    }
+
+    /// <summary>Reads the initial wrap for the exact expected login and volume. Shape and scope
+    /// checks are not cryptographic authentication; use the local password bootstrap helper to open it.</summary>
+    public async Task<V8OwnOwnerVolume?> ReadOwnOwnerVolumeAsync(V8OwnerVolumesSession scope,
+        Guid volumeId, CancellationToken ct = default)
+    {
+        var expected = GetExpectedOwnerScope(scope, volumeId);
+        using var deadline = ReceiverDeadline(ct);
+        using var request = CreateRequest(HttpMethod.Get, OwnerVolumesPath + volumeId.ToString("D"));
+        using var response = await _http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead,
+            deadline.Token).ConfigureAwait(false);
+        if (ReceiverUnavailable(response)) return null;
+        if (response.StatusCode != HttpStatusCode.OK) throw UnexpectedStatus(response.StatusCode);
+        var result = await ReadOwnerVolumeJsonAsync<V8OwnOwnerVolume>(response, deadline.Token).ConfigureAwait(false);
+        if (result.Scope != expected || !V8OwnerPasswordBootstrap.HasSupportedWrap(result.PasswordWrap))
+            throw new InvalidDataException("The V8 owner volume response has an invalid scope or envelope.");
+        return result;
+    }
+
+    private V8OwnerBootstrapScope GetExpectedOwnerScope(V8OwnerVolumesSession scope, Guid volumeId)
+    {
+        RequireOwnerVolumesSession(scope);
+        if (volumeId == Guid.Empty)
+            throw new ArgumentException("The V8 owner volume scope or volume ID is invalid.");
+        return new V8OwnerBootstrapScope(scope.DeploymentId, volumeId, scope.OwnerId,
+            V8OwnerPasswordBootstrap.ProtocolVersion, V8OwnerPasswordBootstrap.InitialKeyEpoch);
+    }
+
+    private void RequireOwnerVolumesSession(V8OwnerVolumesSession scope)
+    {
+        ObjectDisposedException.ThrowIf(Volatile.Read(ref _authorization) is null, this);
+        ArgumentNullException.ThrowIfNull(scope);
+        if (!ReferenceEquals(scope.Session, _session))
+            throw new ArgumentException("The V8 owner scope belongs to another login.", nameof(scope));
+    }
+
+    private static async Task<T> ReadOwnerVolumeJsonAsync<T>(HttpResponseMessage response, CancellationToken ct)
+        where T : class
+    {
+        if (!string.Equals(response.Content.Headers.ContentType?.MediaType, "application/json", StringComparison.OrdinalIgnoreCase)
+            || response.Content.Headers.ContentLength > OwnerVolumeBodyLimit)
+            throw new InvalidDataException("Invalid V8 owner volume response type or length.");
+        byte[] buffer = new byte[OwnerVolumeBodyLimit + 1];
+        using var stream = await response.Content.ReadAsStreamAsync(ct).ConfigureAwait(false);
+        int length = await stream.ReadAtLeastAsync(buffer, buffer.Length, false, ct).ConfigureAwait(false);
+        if (length > OwnerVolumeBodyLimit)
+            throw new InvalidDataException("The V8 owner volume response exceeds its body limit.");
+        try
+        {
+            return JsonSerializer.Deserialize<T>(buffer.AsSpan(0, length), OwnerVolumeJson)
+                ?? throw new InvalidDataException("The V8 owner volume response is empty.");
+        }
+        catch (JsonException ex) { throw new InvalidDataException("Invalid V8 owner volume JSON.", ex); }
+    }
+
+    private sealed record OwnerVolumePut(V8OwnerPasswordWrap PasswordWrap);
+    private sealed record OwnerVolumeConflict(string Code);
+}

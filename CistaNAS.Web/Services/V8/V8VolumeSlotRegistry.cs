@@ -101,7 +101,9 @@ internal sealed class V8VolumeSlotRegistry(AppDbContext db)
         // DB operation in the transaction (including SQLite). Epoch changes/retirement
         // update that same row, so they cannot interleave with quota publication.
         var owned = db.V8VolumeAuthorities.Where(v => v.DeploymentId == deploymentId
-            && v.VolumeId == volumeId && v.OwnerId == authenticatedOwnerId && !v.IsRetired);
+            && v.VolumeId == volumeId && v.OwnerId == authenticatedOwnerId && !v.IsRetired
+            && v.ProtocolVersion == V8VolumeBootstrap.ProtocolVersion && v.CatalogRevision.HasValue
+            && v.OwnerPasswordWrappedGroupKey != null);
         int locked = await owned.Where(v => v.KeyEpoch == epoch)
             .ExecuteUpdateAsync(u => u.SetProperty(v => v.KeyEpoch, v => v.KeyEpoch), ct);
         if (locked != 1)
@@ -174,6 +176,8 @@ internal sealed class V8VolumeSlotRegistry(AppDbContext db)
             where slot.DeploymentId == deploymentId && slot.SlotId == slotId && slot.RecipientId == authenticatedRecipientId
                 && volume.VolumeId == volumeId && volume.Epoch == expectedEpoch && !volume.IsRevoked
                 && !authority.IsRetired && authority.KeyEpoch == expectedEpoch && authority.OwnerId == volume.OwnerId
+                && authority.ProtocolVersion == V8VolumeBootstrap.ProtocolVersion && authority.CatalogRevision.HasValue
+                && authority.OwnerPasswordWrappedGroupKey != null
             select volume.SignedEnvelope).SingleOrDefaultAsync(ct);
     }
 

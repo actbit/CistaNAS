@@ -80,9 +80,8 @@ public sealed class V8VolumeSlotRegistryTests
         var registry = new V8VolumeSlotRegistry(db);
         Assert.True(await Define(registry, 2));
         Guid missing = Guid.NewGuid(), own = Guid.NewGuid(), unlisted = Guid.NewGuid();
-        var authority = new V8VolumeAuthorityStore(db);
-        Assert.True(await authority.PublishNewAsync(Deployment, own, Owner));
-        Assert.True(await authority.PublishNewAsync(Deployment, unlisted, "unlisted-owner"));
+        Assert.True(await Bootstrap(db, own));
+        Assert.True(await Bootstrap(db, unlisted, "unlisted-owner"));
         Assert.Equal(V8AttachResult.Denied, await Attach(registry, missing));
         Assert.Equal(V8AttachResult.Denied, await Attach(registry, own, owner: "not-owner"));
         Assert.Equal(V8AttachResult.Denied, await Attach(registry, unlisted, owner: "unlisted-owner"));
@@ -104,12 +103,11 @@ public sealed class V8VolumeSlotRegistryTests
         await using var fx = await ScratchDb.CreateAsync();
         await using var db = fx.Open();
         var registry = new V8VolumeSlotRegistry(db);
-        var authority = new V8VolumeAuthorityStore(db);
         var volume = Guid.NewGuid();
         var retired = Guid.NewGuid();
         Assert.True(await Define(registry, 3));
-        Assert.True(await authority.PublishNewAsync(Deployment, volume, Owner));
-        Assert.True(await authority.PublishNewAsync(Deployment, retired, Owner));
+        Assert.True(await Bootstrap(db, volume));
+        Assert.True(await Bootstrap(db, retired));
         Assert.Equal(V8AttachResult.Added, await Attach(registry, volume));
         Assert.Equal(V8AttachResult.Added, await Attach(registry, retired));
 
@@ -140,7 +138,7 @@ public sealed class V8VolumeSlotRegistryTests
         await using (var seed = fx.Open())
         {
             Assert.True(await Define(new(seed), 1));
-            Assert.True(await new V8VolumeAuthorityStore(seed).PublishNewAsync(Deployment, volume, Owner));
+            Assert.True(await Bootstrap(seed, volume));
         }
 
         using var barrier = new Barrier(2);
@@ -172,9 +170,8 @@ public sealed class V8VolumeSlotRegistryTests
         var registry = new V8VolumeSlotRegistry(db);
         Assert.True(await Define(registry, 2));
         Guid first = Guid.NewGuid(), second = Guid.NewGuid(), third = Guid.NewGuid();
-        var authority = new V8VolumeAuthorityStore(db);
         foreach (Guid volume in new[] { first, second, third })
-            Assert.True(await authority.PublishNewAsync(Deployment, volume, Owner));
+            Assert.True(await Bootstrap(db, volume));
         Assert.Equal(V8AttachResult.Added, await Attach(registry, first));
         Assert.Equal(V8AttachResult.AlreadyAttached, await Attach(registry, first));
         Assert.Equal(V8AttachResult.Added, await Attach(registry, second));
@@ -197,9 +194,8 @@ public sealed class V8VolumeSlotRegistryTests
         await using (var db = fx.Open())
         {
             Assert.True(await Define(new(db), 1));
-            var store = new V8VolumeAuthorityStore(db);
-            Assert.True(await store.PublishNewAsync(Deployment, first, Owner));
-            Assert.True(await store.PublishNewAsync(Deployment, second, Owner));
+            Assert.True(await Bootstrap(db, first));
+            Assert.True(await Bootstrap(db, second));
         }
         using var barrier = new Barrier(2);
         async Task<V8AttachResult> AddOne(Guid id)
@@ -239,6 +235,27 @@ public sealed class V8VolumeSlotRegistryTests
         Assert.True(V8SlotSignatures.VerifyPolicy(policy, slot.PolicySignature, RecipientPin,
             RecipientSigner.GetPublicKey().GetEncoded(), Deployment, Slot, 1));
     }
+
+    [Fact]
+    public async Task SparseLegacyAuthorityIsNeverEligibleForAttachmentOrReadback()
+    {
+        await using var fx = await ScratchDb.CreateAsync();
+        await using var db = fx.Open();
+        var registry = new V8VolumeSlotRegistry(db);
+        Guid sparse = Guid.NewGuid();
+        Assert.True(await Define(registry, 1));
+        Assert.True(await new V8VolumeAuthorityStore(db).PublishNewAsync(Deployment, sparse, Owner));
+        Assert.Equal(V8AttachResult.Denied, await Attach(registry, sparse));
+        Assert.Equal(0, await db.V8VolumeSlots.Select(s => s.VolumeCount).SingleAsync());
+        db.Add(new V8SlotVolume { SlotId = Slot, VolumeId = sparse, OwnerId = Owner, Epoch = 1, SignedEnvelope = Envelope });
+        await db.SaveChangesAsync();
+        Assert.Null(await registry.ReadEnvelopeAsync(Deployment, Recipient, Slot, sparse, 1));
+    }
+
+    private static async Task<bool> Bootstrap(AppDbContext db, Guid id, string owner = Owner)
+        => await new V8VolumeBootstrap(db).CreateAsync(Deployment, owner, id,
+            new V8OwnerPasswordWrap("password", new("argon2id", 600_000, 65_536, 4, 4, new byte[16]),
+                new("aes-256-gcm", new byte[12], new byte[32], new byte[16]))) == V8BootstrapResult.Created;
 
     private static V8SlotPolicy Policy(int max, Guid slotId)
         => new(Deployment, slotId, Recipient, SHA256.HashData(Key.Value), Salt, 1, max, 1, [OwnerPin]);
