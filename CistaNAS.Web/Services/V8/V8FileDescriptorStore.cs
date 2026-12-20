@@ -72,8 +72,55 @@ internal sealed class V8FileDescriptorStore(AppDbContext db)
         return WriteCoreAsync(scope, authenticatedOwner, expectedGeneration, encryptedMetadata, dek, serialized, intent, ct);
     }
 
+    internal async Task<V8DescriptorWriteResult> ProbeAdmittedPublicationAsync(V8DurableUploadAdmission admission,
+        V8AdmissionPlan plan, string owner, V8StagedObjectManifest manifest, CancellationToken ct)
+    {
+        if (!ValidScope(plan.Scope, owner) || plan.ExpectedGeneration is < 0 or long.MaxValue)
+            return V8DescriptorWriteResult.Invalid;
+        var intent = V8SaveOperationIntent.Create(plan.Scope, owner, plan.ExpectedGeneration,
+            plan.EncryptedMetadata, plan.Dek, manifest);
+        RequireStandalone();
+        await using var tx = await db.Database.BeginTransactionAsync(ct);
+        var authority = await LockAuthorityAsync(plan.Scope, owner, ct);
+        if (authority != V8DescriptorWriteResult.Written) return authority;
+        var (status, expired) = await CheckAdmittedLockedAsync(admission, plan, manifest, intent, ct);
+        if (expired) await tx.CommitAsync(ct);
+        if (status != V8DescriptorWriteResult.Written) return status;
+        return await CheckWriteOwnAsync(plan.Scope, owner, plan.ExpectedGeneration, ct);
+    }
+
+    internal Task<V8DescriptorWriteResult> PublishAdmittedAsync(V8DurableUploadAdmission admission,
+        string owner, V8AdmittedObjectStaging.VerifiedObjects verified, CancellationToken ct)
+    {
+        var plan = verified.Plan;
+        var manifest = verified.Manifest;
+        byte[] serialized = JsonSerializer.SerializeToUtf8Bytes(manifest);
+        if (serialized.Length > 1024) return Task.FromResult(V8DescriptorWriteResult.Invalid);
+        var intent = V8SaveOperationIntent.Create(plan.Scope, owner, plan.ExpectedGeneration,
+            plan.EncryptedMetadata, plan.Dek, manifest);
+        return WriteCoreAsync(plan.Scope, owner, plan.ExpectedGeneration, plan.EncryptedMetadata,
+            plan.Dek, serialized, intent, ct, new(admission, plan, manifest));
+    }
+
+    private sealed record AdmittedPublication(V8DurableUploadAdmission Admission, V8AdmissionPlan Plan,
+        V8StagedObjectManifest Manifest);
+
+    private async Task<(V8DescriptorWriteResult Status, bool Expired)> CheckAdmittedLockedAsync(
+        V8DurableUploadAdmission admission, V8AdmissionPlan plan, V8StagedObjectManifest manifest,
+        V8SaveOperationIntent intent, CancellationToken ct)
+    {
+        var receipt = await Receipts(intent).AsNoTracking().SingleOrDefaultAsync(ct);
+        if (receipt is not null && (!Matches(receipt, intent) || receipt.CompletedGeneration != plan.ExpectedGeneration + 1))
+            return (V8DescriptorWriteResult.Conflict, false);
+        var checkedAdmission = await admission.CheckPublicationLockedAsync(db, plan, intent.Owner, manifest, receipt is not null, ct);
+        return checkedAdmission != V8AdmissionResult.Bound
+            ? (V8DescriptorWriteResult.Conflict, checkedAdmission == V8AdmissionResult.Expired)
+            : (receipt is null ? V8DescriptorWriteResult.Written : V8DescriptorWriteResult.AlreadyWritten, false);
+    }
+
     private async Task<V8DescriptorWriteResult> WriteCoreAsync(V8FileDekContext scope, string authenticatedOwner,
-        long expectedGeneration, byte[]? encryptedMetadata, V8FileDekRecord? dek, byte[]? manifest, V8SaveOperationIntent? intent, CancellationToken ct)
+        long expectedGeneration, byte[]? encryptedMetadata, V8FileDekRecord? dek, byte[]? manifest, V8SaveOperationIntent? intent, CancellationToken ct,
+        AdmittedPublication? admitted = null)
     {
         if (!ValidScope(scope, authenticatedOwner) || expectedGeneration is < 0 or long.MaxValue
             || encryptedMetadata is not { Length: >= 1 and <= MaxEncryptedMetadataBytes }
@@ -93,8 +140,16 @@ internal sealed class V8FileDescriptorStore(AppDbContext db)
         if (authority != V8DescriptorWriteResult.Written) return authority;
         var current = OwnedAuthority(scope, authenticatedOwner).Where(v => v.KeyEpoch == scope.KeyEpoch);
 
-        if (intent is not null)
+        if (intent is not null && admitted is not null)
         {
+            var (status, expired) = await CheckAdmittedLockedAsync(admitted.Admission, admitted.Plan,
+                admitted.Manifest, intent, ct);
+            if (expired) await tx.CommitAsync(ct);
+            if (status != V8DescriptorWriteResult.Written) return status;
+        }
+        else if (intent is not null)
+        {
+            if (await V8DurableUploadAdmission.ExistsAsync(db, intent, ct)) return V8DescriptorWriteResult.Conflict;
             var reservation = await Receipts(intent).AsNoTracking().SingleOrDefaultAsync(ct);
             if (reservation is null || !Matches(reservation, intent)) return V8DescriptorWriteResult.Conflict;
             if (reservation.CompletedGeneration is not null)
@@ -148,7 +203,15 @@ internal sealed class V8FileDescriptorStore(AppDbContext db)
         if (await current.Where(v => v.CatalogRevision < long.MaxValue)
             .ExecuteUpdateAsync(u => u.SetProperty(v => v.CatalogRevision, v => v.CatalogRevision + 1), ct) != 1)
             return V8DescriptorWriteResult.Conflict;
-        if (intent is not null && await Receipts(intent).Where(r => r.CompletedGeneration == null)
+        if (intent is not null && admitted is not null)
+            await db.Database.ExecuteSqlInterpolatedAsync($"""
+                INSERT INTO "V8SaveOperationReceipts"
+                    ("DeploymentId", "VolumeId", "FileId", "SaveId", "OwnerId", "KeyEpoch", "ExpectedGeneration",
+                        "IntentSha256", "CompletedGeneration")
+                VALUES ({scope.DeploymentId}, {scope.VolumeId}, {scope.FileId}, {intent.SaveId}, {intent.Owner},
+                        {scope.KeyEpoch}, {intent.ExpectedGeneration}, {intent.Sha256}, {nextGeneration})
+                """, ct);
+        else if (intent is not null && await Receipts(intent).Where(r => r.CompletedGeneration == null)
             .ExecuteUpdateAsync(u => u.SetProperty(r => r.CompletedGeneration, nextGeneration), ct) != 1)
             return V8DescriptorWriteResult.Conflict;
         await tx.CommitAsync(ct);
@@ -167,6 +230,7 @@ internal sealed class V8FileDescriptorStore(AppDbContext db)
         var authority = await LockAuthorityAsync(scope, intent.Owner, ct);
         if (authority != V8DescriptorWriteResult.Written) return authority;
 
+        if (await V8DurableUploadAdmission.ExistsAsync(db, intent, ct)) return V8DescriptorWriteResult.Conflict;
         var reservation = await Receipts(intent).AsNoTracking().SingleOrDefaultAsync(ct);
         if (reservation is not null)
         {
