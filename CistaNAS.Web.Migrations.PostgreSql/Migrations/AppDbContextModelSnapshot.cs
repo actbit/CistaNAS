@@ -415,6 +415,30 @@ namespace CistaNAS.Web.Migrations.PostgreSql.Migrations
                     b.ToTable("V8SlotVolumes", (string)null);
                 });
 
+            modelBuilder.Entity("CistaNAS.Web.Identity.V8VolumeAuthorityRecord", b =>
+                {
+                    b.Property<Guid>("DeploymentId")
+                        .HasColumnType("uuid");
+
+                    b.Property<Guid>("VolumeId")
+                        .HasColumnType("uuid");
+
+                    b.Property<bool>("IsRetired")
+                        .HasColumnType("boolean");
+
+                    b.Property<int>("KeyEpoch")
+                        .HasColumnType("integer");
+
+                    b.Property<string>("OwnerId")
+                        .IsRequired()
+                        .HasMaxLength(256)
+                        .HasColumnType("character varying(256)");
+
+                    b.HasKey("DeploymentId", "VolumeId");
+
+                    b.ToTable("V8VolumeAuthorities", (string)null);
+                });
+
             modelBuilder.Entity("CistaNAS.Web.Identity.V8VolumeSlotRecord", b =>
                 {
                     b.Property<Guid>("SlotId")

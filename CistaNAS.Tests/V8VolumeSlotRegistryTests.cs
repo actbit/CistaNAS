@@ -79,20 +79,89 @@ public sealed class V8VolumeSlotRegistryTests
         await using var db = fx.Open();
         var registry = new V8VolumeSlotRegistry(db);
         Assert.True(await Define(registry, 2));
-        Guid volume = Guid.NewGuid();
-        Assert.Equal(V8AttachResult.Denied, await registry.AttachAsync(
-            Authority(volume) with { OwnerId = "other-owner" }, Slot, Fingerprint, 3, Envelope));
-        Assert.Equal(V8AttachResult.Denied, await registry.AttachAsync(
-            Authority(volume) with { ActorId = "unlisted-owner", OwnerId = "unlisted-owner" }, Slot, Fingerprint, 3, Envelope));
-        Assert.Equal(V8AttachResult.Denied, await registry.AttachAsync(
-            Authority(volume) with { IsV8 = false }, Slot, Fingerprint, 3, Envelope));
-        Assert.Equal(V8AttachResult.Conflict, await registry.AttachAsync(
-            Authority(volume), Slot, Fingerprint, 2, Envelope));
+        Guid missing = Guid.NewGuid(), own = Guid.NewGuid(), unlisted = Guid.NewGuid();
+        var authority = new V8VolumeAuthorityStore(db);
+        Assert.True(await authority.PublishNewAsync(Deployment, own, Owner));
+        Assert.True(await authority.PublishNewAsync(Deployment, unlisted, "unlisted-owner"));
+        Assert.Equal(V8AttachResult.Denied, await Attach(registry, missing));
+        Assert.Equal(V8AttachResult.Denied, await Attach(registry, own, owner: "not-owner"));
+        Assert.Equal(V8AttachResult.Denied, await Attach(registry, unlisted, owner: "unlisted-owner"));
+        Assert.Equal(V8AttachResult.Denied, await Attach(registry, own, deployment: Guid.NewGuid()));
+        Assert.Equal(V8AttachResult.Conflict, await Attach(registry, own, epoch: 2));
+        Assert.Equal(V8AttachResult.Denied, await Attach(registry, own, policyGeneration: 2));
+        Assert.Equal(V8AttachResult.Denied, await Attach(registry, own, ownerFingerprint: new string('F', 64)));
+        Assert.Equal(V8AttachResult.Added, await Attach(registry, own));
+        Assert.Equal(Envelope, await registry.ReadEnvelopeAsync(Deployment, Recipient, Slot, own, 1));
+        Assert.Null(await registry.ReadEnvelopeAsync(Deployment, Owner, Slot, own, 1));
+        Assert.Null(await registry.ReadEnvelopeAsync(Deployment, Recipient, Slot, own, 2));
+        Assert.Null(await registry.ReadEnvelopeAsync(Guid.NewGuid(), Recipient, Slot, own, 1));
+        Assert.Null(await registry.ReadEnvelopeAsync(Deployment, Recipient, Slot, missing, 1));
+    }
+
+    [Fact]
+    public async Task EpochAndRetirementChangesFencePreviousGrants()
+    {
+        await using var fx = await ScratchDb.CreateAsync();
+        await using var db = fx.Open();
+        var registry = new V8VolumeSlotRegistry(db);
+        var authority = new V8VolumeAuthorityStore(db);
+        var volume = Guid.NewGuid();
+        var retired = Guid.NewGuid();
+        Assert.True(await Define(registry, 3));
+        Assert.True(await authority.PublishNewAsync(Deployment, volume, Owner));
+        Assert.True(await authority.PublishNewAsync(Deployment, retired, Owner));
         Assert.Equal(V8AttachResult.Added, await Attach(registry, volume));
-        Assert.Equal(Envelope, await registry.ReadEnvelopeAsync(Recipient, Slot, volume, 3));
-        Assert.Null(await registry.ReadEnvelopeAsync(Owner, Slot, volume, 3));
-        Assert.Null(await registry.ReadEnvelopeAsync(Recipient, Slot, volume, 4));
-        Assert.Null(await registry.ReadEnvelopeAsync(Recipient, Slot, Guid.NewGuid(), 3));
+        Assert.Equal(V8AttachResult.Added, await Attach(registry, retired));
+
+        await using var writer = fx.Open();
+        var mutations = new V8VolumeAuthorityStore(writer);
+        Assert.False(await mutations.AdvanceEpochAsync(Deployment, volume, Recipient, 1));
+        Assert.False(await mutations.AdvanceEpochAsync(Guid.NewGuid(), volume, Owner, 1));
+        Assert.True(await mutations.AdvanceEpochAsync(Deployment, volume, Owner, 1));
+        Assert.False(await mutations.AdvanceEpochAsync(Deployment, volume, Owner, 1));
+        Assert.Null(await registry.ReadEnvelopeAsync(Deployment, Recipient, Slot, volume, 1));
+        Assert.Null(await registry.ReadEnvelopeAsync(Deployment, Recipient, Slot, volume, 2));
+        Assert.Equal(V8AttachResult.Conflict, await Attach(registry, volume));
+
+        Assert.True(await mutations.RetireAsync(Deployment, retired, Owner, 1));
+        Assert.False(await mutations.PublishNewAsync(Deployment, retired, Owner));
+        Assert.Null(await registry.ReadEnvelopeAsync(Deployment, Recipient, Slot, retired, 1));
+        Assert.Equal(V8AttachResult.Denied, await Attach(registry, retired));
+        Assert.Equal(2, await db.V8VolumeSlots.Select(s => s.VolumeCount).SingleAsync());
+        Assert.True(await registry.RevokeOwnAttachmentAsync(Deployment, Recipient, Slot, retired));
+        Assert.Equal(1, await db.V8VolumeSlots.Select(s => s.VolumeCount).SingleAsync());
+    }
+
+    [Fact]
+    public async Task AConcurrentEpochAdvanceCannotLeaveTheOldGrantReadable()
+    {
+        await using var fx = await ScratchDb.CreateAsync();
+        Guid volume = Guid.NewGuid();
+        await using (var seed = fx.Open())
+        {
+            Assert.True(await Define(new(seed), 1));
+            Assert.True(await new V8VolumeAuthorityStore(seed).PublishNewAsync(Deployment, volume, Owner));
+        }
+
+        using var barrier = new Barrier(2);
+        var grant = Task.Run(async () =>
+        {
+            await using var db = fx.Open();
+            if (!barrier.SignalAndWait(TimeSpan.FromSeconds(10))) throw new TimeoutException();
+            return await Attach(new(db), volume);
+        });
+        var advance = Task.Run(async () =>
+        {
+            await using var db = fx.Open();
+            if (!barrier.SignalAndWait(TimeSpan.FromSeconds(10))) throw new TimeoutException();
+            return await new V8VolumeAuthorityStore(db).AdvanceEpochAsync(Deployment, volume, Owner, 1);
+        });
+        Assert.True(await advance);
+        var status = await grant;
+        Assert.Contains(status, new[] { V8AttachResult.Added, V8AttachResult.Conflict });
+        await using var check = fx.Open();
+        Assert.Equal(status == V8AttachResult.Added ? 1 : 0, await check.V8VolumeSlots.Select(s => s.VolumeCount).SingleAsync());
+        Assert.Null(await new V8VolumeSlotRegistry(check).ReadEnvelopeAsync(Deployment, Recipient, Slot, volume, 1));
     }
 
     [Fact]
@@ -103,17 +172,20 @@ public sealed class V8VolumeSlotRegistryTests
         var registry = new V8VolumeSlotRegistry(db);
         Assert.True(await Define(registry, 2));
         Guid first = Guid.NewGuid(), second = Guid.NewGuid(), third = Guid.NewGuid();
+        var authority = new V8VolumeAuthorityStore(db);
+        foreach (Guid volume in new[] { first, second, third })
+            Assert.True(await authority.PublishNewAsync(Deployment, volume, Owner));
         Assert.Equal(V8AttachResult.Added, await Attach(registry, first));
         Assert.Equal(V8AttachResult.AlreadyAttached, await Attach(registry, first));
         Assert.Equal(V8AttachResult.Added, await Attach(registry, second));
         Assert.Equal(V8AttachResult.LimitReached, await Attach(registry, third));
         Assert.Equal(V8AttachResult.AlreadyAttached, await Attach(registry, first));
-        Assert.False(await registry.RevokeOwnAttachmentAsync(Owner, Slot, first));
-        Assert.True(await registry.RevokeOwnAttachmentAsync(Recipient, Slot, first));
-        Assert.Null(await registry.ReadEnvelopeAsync(Recipient, Slot, first, 3));
+        Assert.False(await registry.RevokeOwnAttachmentAsync(Deployment, Owner, Slot, first));
+        Assert.True(await registry.RevokeOwnAttachmentAsync(Deployment, Recipient, Slot, first));
+        Assert.Null(await registry.ReadEnvelopeAsync(Deployment, Recipient, Slot, first, 1));
         Assert.Equal(V8AttachResult.Conflict, await Attach(registry, first));
         Assert.Equal(V8AttachResult.Added, await Attach(registry, third));
-        Assert.Equal(Envelope, await registry.ReadEnvelopeAsync(Recipient, Slot, second, 3));
+        Assert.Equal(Envelope, await registry.ReadEnvelopeAsync(Deployment, Recipient, Slot, second, 1));
         Assert.Equal(2, await db.V8VolumeSlots.Select(s => s.VolumeCount).SingleAsync());
     }
 
@@ -121,16 +193,23 @@ public sealed class V8VolumeSlotRegistryTests
     public async Task ConcurrentVolumeAddsCannotBothTakeTheLastPlace()
     {
         await using var fx = await ScratchDb.CreateAsync();
-        await using (var db = fx.Open()) Assert.True(await Define(new(db), 1));
+        Guid first = Guid.NewGuid(), second = Guid.NewGuid();
+        await using (var db = fx.Open())
+        {
+            Assert.True(await Define(new(db), 1));
+            var store = new V8VolumeAuthorityStore(db);
+            Assert.True(await store.PublishNewAsync(Deployment, first, Owner));
+            Assert.True(await store.PublishNewAsync(Deployment, second, Owner));
+        }
         using var barrier = new Barrier(2);
-        async Task<V8AttachResult> AddOne()
+        async Task<V8AttachResult> AddOne(Guid id)
         {
             await using var db = fx.Open();
             if (!barrier.SignalAndWait(TimeSpan.FromSeconds(10))) throw new TimeoutException();
-            return await Attach(new(db), Guid.NewGuid());
+            return await Attach(new(db), id);
         }
 
-        var results = await Task.WhenAll(Task.Run(AddOne), Task.Run(AddOne));
+        var results = await Task.WhenAll(Task.Run(() => AddOne(first)), Task.Run(() => AddOne(second)));
         Assert.Contains(V8AttachResult.Added, results);
         Assert.Contains(V8AttachResult.LimitReached, results);
         await using var check = fx.Open();
@@ -161,7 +240,6 @@ public sealed class V8VolumeSlotRegistryTests
             RecipientSigner.GetPublicKey().GetEncoded(), Deployment, Slot, 1));
     }
 
-    private static V8AttachAuthority Authority(Guid volume) => new(Owner, volume, Owner, true, 3);
     private static V8SlotPolicy Policy(int max, Guid slotId)
         => new(Deployment, slotId, Recipient, SHA256.HashData(Key.Value), Salt, 1, max, 1, [OwnerPin]);
     private static Task<bool> Define(V8VolumeSlotRegistry registry, int max, Guid? slotId = null,
@@ -173,8 +251,10 @@ public sealed class V8VolumeSlotRegistryTests
             RecipientSigner.GetPublicKey().GetEncoded(), Key.Value,
             [entry ?? V8SlotSignatures.SignUserSetEntry(policy, OwnerPin, RecipientSigner)]);
     }
-    private static Task<V8AttachResult> Attach(V8VolumeSlotRegistry registry, Guid volume)
-        => registry.AttachAsync(Authority(volume), Slot, Fingerprint, 3, Envelope);
+    private static Task<V8AttachResult> Attach(V8VolumeSlotRegistry registry, Guid volume, int epoch = 1,
+        string owner = Owner, Guid? deployment = null, int policyGeneration = 1, string? ownerFingerprint = null)
+        => registry.CommitVerifiedAttachmentAsync(deployment ?? Deployment, owner, volume, Slot, Fingerprint,
+            ownerFingerprint ?? OwnerPin.Fingerprint, policyGeneration, epoch, Envelope);
 
     private sealed class ScratchDb(string path, DbContextOptions<AppDbContext> options) : IAsyncDisposable
     {
