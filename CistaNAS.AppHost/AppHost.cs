@@ -6,9 +6,44 @@ var web = builder.AddProject<Projects.CistaNAS_Web>("webfrontend")
     .WithExternalHttpEndpoints()
     .WithHttpHealthCheck("/health");
 
-// RustFS（S3 互換ストレージ）は環境変数 ENABLE_RUSTFS=true 時のみ起動。
+bool enableSeaweedFs = string.Equals(builder.Configuration["ENABLE_SEAWEEDFS"], "true", StringComparison.OrdinalIgnoreCase);
+bool enableRustFs = string.Equals(builder.Configuration["ENABLE_RUSTFS"], "true", StringComparison.OrdinalIgnoreCase);
+if (enableSeaweedFs && enableRustFs)
+    throw new InvalidOperationException("Enable only one bundled S3 backend.");
+
+if (enableSeaweedFs)
+{
+    var accessKey = builder.AddParameter("seaweedfs-access-key", RequireSetting("SEAWEEDFS_ACCESS_KEY"), secret: true);
+    var secretKey = builder.AddParameter("seaweedfs-secret-key", RequireSetting("SEAWEEDFS_SECRET_KEY"), secret: true);
+    var bucket = builder.Configuration["SEAWEEDFS_BUCKET"] ?? "cistanas";
+    const string imageDigest = "f26673b1a6c7545d8b68f70513ebe07b71d2c5d1173357039e5b679bcb5ea168";
+    var seaweed = builder.AddContainer("seaweedfs", "chrislusf/seaweedfs", "4.58")
+        .WithImageSHA256(imageDigest)
+        .WithHttpEndpoint(targetPort: 8333, name: "s3")
+        .WithEnvironment("AWS_ACCESS_KEY_ID", accessKey)
+        .WithEnvironment("AWS_SECRET_ACCESS_KEY", secretKey)
+        .WithVolume("seaweedfs-data", "/data")
+        .WithArgs("mini", "-dir=/data", "-s3.port=8333", $"-bucket={bucket}", "-s3.autoCreateBucket=false")
+        .WithHttpHealthCheck(path: "/readyz", endpointName: "s3");
+
+    var endpoint = seaweed.GetEndpoint("s3");
+    web.WithEnvironment("CistaNas__Storage__Provider", "s3")
+        .WithEnvironment("CistaNas__Storage__BucketOrContainer", bucket)
+        .WithEnvironment("CistaNas__Storage__RegionOrConnectionString", "us-east-1")
+        .WithEnvironment("CistaNas__DataRoot", Path.Combine(builder.AppHostDirectory, "data-seaweedfs"))
+        .WithEnvironment("AWS_ACCESS_KEY_ID", accessKey)
+        .WithEnvironment("AWS_SECRET_ACCESS_KEY", secretKey)
+        .WithEnvironment("CistaNas__Storage__EndpointOverride", endpoint)
+        .WaitFor(seaweed);
+}
+
+string RequireSetting(string key) => builder.Configuration[key] is { } value && !string.IsNullOrWhiteSpace(value)
+    ? value
+    : throw new InvalidOperationException($"Set {key} before enabling SeaweedFS.");
+
+// Legacy: RustFS（S3 互換ストレージ）は環境変数 ENABLE_RUSTFS=true 時のみ起動。
 // デフォルトは local ストレージで本番影響なし。テストやローカル S3 検証で有効化。
-if (string.Equals(builder.Configuration["ENABLE_RUSTFS"], "true", StringComparison.OrdinalIgnoreCase))
+if (enableRustFs)
 {
     var rustFsAccessKey = string.IsNullOrWhiteSpace(builder.Configuration["RUSTFS_ACCESS_KEY"])
         ? "cistanas-dev-admin"

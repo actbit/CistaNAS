@@ -82,7 +82,7 @@ With `ChunkStorage: "auto"`, the system automatically switches to chunk mode whe
 | Provider | Setting | Metadata backend |
 |---|---|---|
 | `local` (default) | `local` | Local filesystem (`DataRoot`) |
-| S3 / RustFS | `s3` | AWS S3 or S3-compatible (RustFS / LocalStack) |
+| S3 | `s3` | AWS S3 or S3-compatible (bundled option for new setups: SeaweedFS) |
 | Azure Blob | `azureblob` | Azure Blob Storage |
 | GCS | `gcs` | Google Cloud Storage (ADC auth) |
 
@@ -132,7 +132,25 @@ dotnet run --project CistaNAS.AppHost
 
 On first launch you will be redirected to `/setup` to create the admin user.
 
-### Launch with RustFS (S3-compatible storage)
+### Launch with SeaweedFS (optional S3 storage for new setups)
+
+Local storage remains the default. For a fresh standalone S3 setup, use the SeaweedFS
+Compose example below. With Aspire, set `SEAWEEDFS_ACCESS_KEY` and
+`SEAWEEDFS_SECRET_KEY` to dedicated, randomly generated credentials, then run:
+
+```bash
+ENABLE_SEAWEEDFS=true dotnet run --project CistaNAS.AppHost
+```
+
+Aspire keeps SeaweedFS objects in `seaweedfs-data` and uses a separate
+`data-seaweedfs` application state directory. Do not enable both bundled providers.
+
+### Keep an existing RustFS deployment (legacy)
+
+Keep the existing Compose overlay or Aspire flag when upgrading a RustFS setup.
+Updating CistaNAS does not transfer or delete objects or change an existing endpoint.
+Do not repoint an existing installation without making and verifying a separate migration.
+External S3-compatible endpoints are still supported.
 
 Setting the `ENABLE_RUSTFS=true` environment variable makes Aspire start a RustFS container and automatically switch the webfrontend to the S3 backend. The default (unset) uses local storage with no production impact.
 
@@ -626,7 +644,10 @@ docker build -t cistanas .
 # Launch in local mode
 docker compose up
 
-# Launch in S3 (RustFS) mode
+# Fresh SeaweedFS setup only, with dedicated SEAWEEDFS_ACCESS_KEY and SEAWEEDFS_SECRET_KEY set.
+docker compose -p cistanas-seaweedfs -f docker-compose.yml -f docker-compose.seaweedfs.yml up -d
+
+# Existing RustFS setup only: keep the same project name and settings.
 docker compose --profile s3 -f docker-compose.yml -f docker-compose.s3.yml up
 ```
 

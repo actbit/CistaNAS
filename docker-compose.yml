@@ -13,8 +13,8 @@ services:
       - CistaNas__Network__SchemeMode=${CISTANAS_SCHEME_MODE:-http}
       - ASPNETCORE_ENVIRONMENT=Production
 
-  # S3 互換ストレージ（RustFS）。ローカルで S3 プロバイダをテストする場合:
-  #   docker compose --profile s3 up
+  # 既存 RustFS 環境向け。新規構成は docker-compose.seaweedfs.yml を使用:
+  #   docker compose --profile s3 -f docker-compose.yml -f docker-compose.s3.yml up
   # CistaNAS 側の環境変数で S3 を有効化するには docker-compose.s3.yml も参照。
   rustfs:
     image: rustfs/rustfs:1.0.7
