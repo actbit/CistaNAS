@@ -768,6 +768,56 @@ public sealed class E2eeFileService
         }
     }
 
+    internal async Task<(int ExaminedCount, int RemovedCount, string? NextAfterFileId)> ReclaimExpiredOwnerUploadsAsync(
+        string volumeName, string username, string? afterFileId, CancellationToken ct)
+    {
+        var header = GetE2eeHeader(volumeName);
+        if (!IsLegacyPersonalVolume(volumeName) || header.OwnerUser != username || UsesSaveReceipts(volumeName))
+            throw new FileServiceException("Expired upload maintenance requires the owner of a mounted legacy personal volume.");
+        if (afterFileId is not null && !IsCanonicalFileId(afterFileId))
+            throw new FileServiceException("Invalid pending upload cursor.");
+        var cutoff = DateTimeOffset.UtcNow - AbandonedUploadGrace;
+        var snapshot = await LoadCatalogAsync(volumeName, ct);
+        var (candidates, nextAfterFileId) = SelectExpiredOwnerUploadPage(
+            snapshot.Files.Values, username, cutoff, afterFileId);
+
+        int removed = 0;
+        foreach (var entry in candidates)
+        {
+            // Keep the lease guard outside the catalog lock, consistent with
+            // upload/finalize. A renewed or replaced entry must not be removed.
+            await _leases.RunIfInactiveAsync(volumeName, entry.FileId, async () =>
+            {
+                if (await DeleteCoreAsync(volumeName, entry.FileId, ct, null, pendingOnly: true,
+                    abandonedBefore: cutoff, expectedPendingOwner: username, expectedCreatedAt: entry.CreatedAt,
+                    requirePhysicalDeletion: true))
+                    removed++;
+            }, ct);
+        }
+
+        return (candidates.Length, removed, nextAfterFileId);
+    }
+
+    private static bool IsCanonicalFileId(string fileId)
+        => Guid.TryParseExact(fileId, "N", out var id) && id.ToString("N") == fileId;
+
+    internal static (E2eeFileEntry[] Candidates, string? NextAfterFileId) SelectExpiredOwnerUploadPage(
+        IEnumerable<E2eeFileEntry> entries, string username, DateTimeOffset cutoff, string? afterFileId)
+    {
+        const int pageSize = 16;
+        var page = entries
+            .Where(entry => entry.UploadPending && entry.CreatedAt <= cutoff
+                && entry.OwnerUsername == username && IsCanonicalFileId(entry.FileId)
+                && (afterFileId is null || StringComparer.Ordinal.Compare(entry.FileId, afterFileId) > 0))
+            .OrderBy(entry => entry.FileId, StringComparer.Ordinal)
+            .Take(pageSize + 1).ToArray();
+        // A live lease can fill a page. The continuation must advance over
+        // examined entries even when none was removed.
+        return page.Length > pageSize
+            ? (page[..pageSize], page[pageSize - 1].FileId)
+            : (page, null);
+    }
+
     private async Task EnsureQuotaAsync(string volumeName, string username, E2eeFileEntry current,
         long encryptedLength, int chunkCount, CancellationToken ct)
     {
@@ -1199,8 +1249,10 @@ public sealed class E2eeFileService
     internal Task AbortUploadAsync(string volumeName, string fileId, CancellationToken ct)
         => DeleteCoreAsync(volumeName, fileId, ct, null, pendingOnly: true);
 
-    private async Task DeleteCoreAsync(string volumeName, string fileId, CancellationToken ct,
-        long? expectedRevision, bool pendingOnly, DateTimeOffset? abandonedBefore = null)
+    private async Task<bool> DeleteCoreAsync(string volumeName, string fileId, CancellationToken ct,
+        long? expectedRevision, bool pendingOnly, DateTimeOffset? abandonedBefore = null,
+        string? expectedPendingOwner = null, DateTimeOffset? expectedCreatedAt = null,
+        bool requirePhysicalDeletion = false)
     {
         GetE2eeHeader(volumeName);
         // ボリュームゲートでカタログ R-M-W を直列化 (H-9)
@@ -1217,8 +1269,10 @@ public sealed class E2eeFileService
                     throw new E2eeCatalogConflictException("カタログが変更されました。再読込してください。");
                 if (abandonedBefore is DateTimeOffset cutoff
                     && (!catalog.Files.TryGetValue(fileId, out var candidate)
-                        || candidate.FileId != fileId || !candidate.UploadPending || candidate.CreatedAt > cutoff))
-                    return;
+                        || candidate.FileId != fileId || !candidate.UploadPending || candidate.CreatedAt > cutoff
+                        || (expectedPendingOwner is not null && candidate.OwnerUsername != expectedPendingOwner)
+                        || (expectedCreatedAt.HasValue && candidate.CreatedAt != expectedCreatedAt.Value)))
+                    return false;
                 if (pendingOnly && (!catalog.Files.TryGetValue(fileId, out var staged)
                     || staged.FileId != fileId || !staged.UploadPending))
                     throw new E2eeCatalogConflictException("未確定のアップロードだけを破棄できます。");
@@ -1229,7 +1283,11 @@ public sealed class E2eeFileService
                 // Prefix deletion includes all chunk generations under this ID.
                 // Keep both locks until it finishes; otherwise a new creation
                 // can upload chunks that this older deletion then removes.
-                await DeleteChunkObjectsUnlessRehearsingAsync(volumeName, fileId, ct);
+                if (requirePhysicalDeletion)
+                    await _chunkStore.DeleteChunksWithRetryAsync(volumeName, fileId, ct, throwOnFailure: true);
+                else
+                    await DeleteChunkObjectsUnlessRehearsingAsync(volumeName, fileId, ct);
+                return true;
             }
         }
         finally

@@ -148,3 +148,13 @@ file lengths, and directory revisions/conflicts. The
 Windows client and Playwright suites exercise the existing client workflow;
 Linux FUSE requires a Linux host with libfuse3 and an actual mount point for
 native mount testing.
+
+### 失効した未確定アップロードの手動回収
+
+クォータ未設定では、通信や認証の切断で中断された新規アップロードが未確定のまま残ることがあります。既存の孤児チャンク清掃は、カタログが参照している未確定アップロードを回収しません。
+
+チャンク方式の従来型個人 E2EE ボリュームをマウントした所有者は、`POST /api/v1/e2ee/{volumeName}/gc/expired-uploads` で、自分が開始した未確定アップロードのうち、猶予期間（2 分）を過ぎて書き込みリースが失効したものを回収できます。書き込み中のデータ、確定済みファイル、他の所有者のデータは対象外です。グループボリュームや DB カタログ移行の対象ボリュームには使えません。自動清掃は追加されず、通常の保存時にこの処理は走りません。
+
+一度に最大 16 件を確認します。レスポンスの `examinedCount` は確認件数、`removedCount` は回収件数です。削除件数が 0 件でも、`nextAfterFileId` が非 null なら、次の POST に `?afterFileId=<nextAfterFileId>` を付けて続けられます。null でその巡回は完了です。途中で状態が変わった項目を確認するには、カーソルなしで新しい巡回を開始してください。
+
+ストレージで一部の削除が失敗すると、操作は HTTP 500 を返します。未確定の項目がすでにカタログから外れ、暗号化チャンクだけ残った場合は、ストレージ復旧後に既存の孤児チャンク清掃（`POST /api/v1/e2ee/{volumeName}/gc`）で確認・回収してください。既存の保留期間はそのまま適用されます。
