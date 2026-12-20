@@ -1,0 +1,193 @@
+using System.Security.Cryptography;
+using System.Text;
+using CistaNAS.Shared.Crypto.V8;
+
+namespace CistaNAS.Client.Api;
+
+/// <summary>An allowed volume owner whose account and signing fingerprint were confirmed outside
+/// the server response. The server will still check actual ownership on a later attachment.</summary>
+public sealed class V8VerifiedSlotOwner
+{
+    private V8VerifiedSlotOwner(Guid deploymentId, V8SlotSignerPin pin)
+        => (DeploymentId, Pin) = (deploymentId, pin);
+
+    public Guid DeploymentId { get; }
+    public string OwnerId => Pin.UserId;
+    public string SigningFingerprint => Pin.Fingerprint;
+    internal V8SlotSignerPin Pin { get; }
+
+    /// <summary>Accept only a contact card matching the independently authenticated account ID
+    /// and full 64-digit signing fingerprint. Never enter values from the same card to itself.</summary>
+    public static V8VerifiedSlotOwner Confirm(V8ContactIdentityCard? card, Guid expectedDeploymentId,
+        string independentlyVerifiedOwnerId, string independentlyVerifiedFingerprint)
+    {
+        if (!V8ContactIdentity.TryConfirmPin(card, expectedDeploymentId, independentlyVerifiedOwnerId,
+            independentlyVerifiedFingerprint, out var pin))
+            throw new InvalidDataException("The V8 owner contact does not match the independently confirmed identity.");
+        return new V8VerifiedSlotOwner(expectedDeploymentId, pin!);
+    }
+}
+
+/// <summary>A public, already-signed slot draft. Keeping this draft for an explicit retry
+/// does not retain either password; reuse it to preserve the same slot ID and signatures.</summary>
+public sealed class V8PreparedReceiverSlot
+{
+    internal V8PreparedReceiverSlot(object workspace, V8ReceiverSlotRegistration registration)
+        => (Workspace, Registration) = (workspace, registration);
+
+    internal object Workspace { get; }
+    internal V8ReceiverSlotRegistration Registration { get; }
+    public Guid SlotId => Registration.Policy.SlotId;
+    public int MaxVolumes => Registration.Policy.MaxVolumes;
+    public int AllowedOwnerCount => Registration.Policy.Owners.Count;
+}
+
+/// <summary>Platform-neutral receiver-slot workflow for a currently logged-in native client.
+/// Does nothing automatically. The caller owns the HTTPS client and cancels the mandatory
+/// login lifetime on logout, token change, or endpoint change.</summary>
+public sealed class V8ReceiverSlotWorkspace : IDisposable
+{
+    private const int MaxOwners = 64;
+    private static readonly UTF8Encoding StrictUtf8 = new(false, true);
+    private readonly CistaNasV8SigningIdentityClient _client;
+    private readonly V8ReceiverSlotsSession _scope;
+    private readonly byte[] _signingSalt;
+    private readonly int _signingDerivationVersion;
+    private readonly object _workspace = new();
+    private readonly CancellationToken _lifetime;
+    private CancellationTokenSource? _stop;
+
+    public V8ReceiverSlotWorkspace(CistaNasV8SigningIdentityClient client, V8OwnSigningIdentity ownState,
+        Guid expectedDeploymentId, V8SlotSignerPin locallyTrustedSelf, CancellationToken loginLifetime)
+    {
+        ArgumentNullException.ThrowIfNull(client);
+        if (!loginLifetime.CanBeCanceled)
+            throw new ArgumentException("A cancellable V8 login lifetime is required.", nameof(loginLifetime));
+        loginLifetime.ThrowIfCancellationRequested();
+
+        _client = client;
+        _scope = client.BindReceiverSlots(ownState, expectedDeploymentId, locallyTrustedSelf);
+        var enrolled = ownState.Enrollment!;
+        // Copy only public enrollment fields used for a later local signing operation.
+        // Verify the saved salt belongs to the pinned identity as well as the public key.
+        var captured = enrolled with
+        {
+            Salt = enrolled.Salt.ToArray(),
+            Signature = enrolled.Signature.ToArray(),
+            Card = enrolled.Card with { SigningPublicKey = enrolled.Card.SigningPublicKey.ToArray() },
+        };
+        if (!V8IdentityEnrollmentProof.Verify(captured, _scope.DeploymentId, _scope.RecipientId)
+            || !V8ContactIdentity.TryConfirmPin(captured.Card, _scope.DeploymentId, _scope.RecipientId,
+                _scope.TrustedPin.Fingerprint, out _))
+            throw new InvalidDataException("The V8 signing identity enrollment changed.");
+
+        _signingSalt = captured.Salt;
+        _signingDerivationVersion = captured.DerivationVersion;
+        _stop = CancellationTokenSource.CreateLinkedTokenSource(loginLifetime);
+        _lifetime = _stop.Token;
+    }
+
+    /// <summary>Locally prepares one new slot. Performs memory-hard cryptography, so a UI should
+    /// call off its main thread. The caller must zero both UTF-8 buffers in a finally block.
+    /// No network request, passphrase retention, or extra password is involved.</summary>
+    public V8PreparedReceiverSlot PrepareCreate(IReadOnlyList<V8VerifiedSlotOwner> allowedOwners, int maxVolumes,
+        ReadOnlySpan<byte> slotPassphraseUtf8, ReadOnlySpan<byte> communicationPassphraseUtf8, CancellationToken ct = default)
+    {
+        using var operation = BeginOperation(ct);
+        var cancellation = operation.Token;
+        ArgumentNullException.ThrowIfNull(allowedOwners);
+        if (maxVolumes is < 1 or > 1024)
+            throw new ArgumentOutOfRangeException(nameof(maxVolumes), "A V8 receiver slot can hold 1 through 1024 volumes.");
+        if (allowedOwners.Count is < 1 or > MaxOwners)
+            throw new ArgumentException("A V8 receiver slot needs 1 through 64 confirmed owners.", nameof(allowedOwners));
+
+        var pins = new List<V8SlotSignerPin>(allowedOwners.Count);
+        var accounts = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var owner in allowedOwners)
+        {
+            if (owner is null || owner.DeploymentId != _scope.DeploymentId || pins.Count == MaxOwners
+                || !accounts.Add(owner.OwnerId))
+                throw new ArgumentException("Every V8 owner must be unique and independently confirmed for this deployment.", nameof(allowedOwners));
+            pins.Add(owner.Pin);
+        }
+        if (pins.Count == 0)
+            throw new ArgumentException("At least one confirmed owner is required.", nameof(allowedOwners));
+        RequirePassphrase(slotPassphraseUtf8, nameof(slotPassphraseUtf8));
+        RequirePassphrase(communicationPassphraseUtf8, nameof(communicationPassphraseUtf8));
+        if (CryptographicOperations.FixedTimeEquals(slotPassphraseUtf8, communicationPassphraseUtf8))
+            throw new ArgumentException("Choose a slot passphrase different from the communication passphrase.", nameof(slotPassphraseUtf8));
+
+        cancellation.ThrowIfCancellationRequested();
+        var id = Guid.NewGuid();
+        byte[] salt = V8SlotIdentity.CreateSalt();
+        byte[] encryptionKey = V8SlotIdentity.DerivePublicKey(slotPassphraseUtf8, salt,
+            V8SlotIdentity.DerivationVersion, id, _scope.RecipientId);
+        cancellation.ThrowIfCancellationRequested();
+        var policy = new V8SlotPolicy(_scope.DeploymentId, id, _scope.RecipientId, SHA256.HashData(encryptionKey),
+            salt, V8SlotIdentity.DerivationVersion, maxVolumes, Generation: 1, Owners: pins.ToArray());
+        var signed = V8CommunicationIdentity.SignPolicy(communicationPassphraseUtf8, _signingSalt,
+            _signingDerivationVersion, _scope.DeploymentId, _scope.TrustedPin, policy);
+        cancellation.ThrowIfCancellationRequested();
+
+        return new V8PreparedReceiverSlot(_workspace,
+            new V8ReceiverSlotRegistration(policy, signed.Signature, encryptionKey, signed.UserSet));
+    }
+
+    /// <summary>Sends only the public signed draft, under the same login and recipient scope.</summary>
+    public async Task<V8ReceiverSlotCreation> SubmitAsync(V8PreparedReceiverSlot prepared, CancellationToken ct = default)
+    {
+        using var operation = BeginOperation(ct);
+        ArgumentNullException.ThrowIfNull(prepared);
+        if (!ReferenceEquals(prepared.Workspace, _workspace))
+            throw new ArgumentException("The prepared V8 receiver slot belongs to another workspace.", nameof(prepared));
+
+        var result = await _client.CreateReceiverSlotAsync(_scope, prepared.Registration, operation.Token).ConfigureAwait(false);
+        operation.Token.ThrowIfCancellationRequested();
+        return result;
+    }
+
+    /// <summary>Explicitly lists a page of unsigned hints under the active login. No automatic polling.</summary>
+    public async Task<V8ReceiverSlotPage?> ListAsync(int offset = 0, CancellationToken ct = default)
+    {
+        using var operation = BeginOperation(ct);
+        var page = await _client.ListReceiverSlotsAsync(_scope, offset, operation.Token).ConfigureAwait(false);
+        operation.Token.ThrowIfCancellationRequested();
+        return page;
+    }
+
+    /// <summary>Returns the verified public slot details for this login, or null if unavailable.</summary>
+    public async Task<V8ReceiverSlotRegistration?> ReadAsync(Guid slotId, CancellationToken ct = default)
+    {
+        using var operation = BeginOperation(ct);
+        var registration = await _client.ReadReceiverSlotAsync(_scope, slotId, operation.Token).ConfigureAwait(false);
+        operation.Token.ThrowIfCancellationRequested();
+        return registration;
+    }
+
+    private CancellationTokenSource BeginOperation(CancellationToken ct)
+    {
+        ObjectDisposedException.ThrowIf(Volatile.Read(ref _stop) is null, this);
+        ct.ThrowIfCancellationRequested();
+        _lifetime.ThrowIfCancellationRequested();
+        return CancellationTokenSource.CreateLinkedTokenSource(_lifetime, ct);
+    }
+
+    private static void RequirePassphrase(ReadOnlySpan<byte> passwordUtf8, string name)
+    {
+        if (passwordUtf8.Length is < 1 or > 1024)
+            throw new ArgumentException("Invalid V8 passphrase length.", name);
+        try { StrictUtf8.GetCharCount(passwordUtf8); }
+        catch (DecoderFallbackException)
+        {
+            throw new ArgumentException("The V8 passphrase is not valid UTF-8.", name);
+        }
+    }
+
+    public void Dispose()
+    {
+        var stop = Interlocked.Exchange(ref _stop, null);
+        if (stop is null) return;
+        try { stop.Cancel(); }
+        finally { stop.Dispose(); }
+    }
+}

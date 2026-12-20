@@ -1,0 +1,264 @@
+using System.Buffers;
+using System.Globalization;
+using System.Net;
+using System.Net.Http.Headers;
+using System.Text.Json;
+using System.Text.Json.Serialization;
+using CistaNAS.Shared.Crypto.V7;
+using CistaNAS.Shared.Crypto.V8;
+
+namespace CistaNAS.Client.Api;
+
+public enum V8ReceiverSlotCreation
+{
+    Created,
+    AlreadyRegistered,
+    SigningIdentityRequired,
+}
+
+/// <summary>Session-bound recipient scope with a locally trusted signing pin. Do not use an
+/// owner or contact slot response to create this scope.</summary>
+public sealed class V8ReceiverSlotsSession
+{
+    internal V8ReceiverSlotsSession(object session, Guid deploymentId, V8SlotSignerPin pin, byte[] signingPublicKey)
+        => (Session, DeploymentId, TrustedPin, SigningPublicKey) = (session, deploymentId, pin, signingPublicKey);
+
+    internal object Session { get; }
+    internal V8SlotSignerPin TrustedPin { get; }
+    internal byte[] SigningPublicKey { get; }
+    public Guid DeploymentId { get; }
+    public string RecipientId => TrustedPin.UserId;
+}
+
+public sealed partial class CistaNasV8SigningIdentityClient
+{
+    private const string ReceiverSlotsPath = "/api/v8/receiver-slots";
+    private const int ReceiverSlotBodyLimit = 384 * 1024; // Live POST cap; shared with signed detail readback.
+    private const int ReceiverSlotPageSize = 25;
+    private const int ReceiverSlotMaxOffset = 100_000;
+    private const int ReceiverSlotMaxOwners = 64;
+    private const int ReceiverSlotKeyLength = 22_696;
+    private const int ReceiverSlotSignatureLength = 3309;
+    private static readonly JsonSerializerOptions ReceiverSlotJson = new(JsonSerializerDefaults.Web)
+    {
+        MaxDepth = 12,
+        PropertyNameCaseInsensitive = false,
+        NumberHandling = JsonNumberHandling.Strict,
+        UnmappedMemberHandling = JsonUnmappedMemberHandling.Disallow,
+    };
+
+    /// <summary>Checks this login's own enrollment against the independently known deployment
+    /// and the account's locally trusted signing pin. Never auto-trust a fingerprint from GET.</summary>
+    public V8ReceiverSlotsSession BindReceiverSlots(V8OwnSigningIdentity state, Guid expectedDeploymentId,
+        V8SlotSignerPin trustedOwnPin)
+    {
+        RequireCurrentState(state);
+        ArgumentNullException.ThrowIfNull(trustedOwnPin);
+        if (expectedDeploymentId == Guid.Empty || state.DeploymentId != expectedDeploymentId
+            || !string.Equals(state.UserId, trustedOwnPin.UserId, StringComparison.Ordinal))
+            throw new ArgumentException("The expected V8 recipient scope does not match this login.", nameof(state));
+        if (state.Enrollment is null)
+            throw new InvalidOperationException("Enroll the V8 signing identity before managing receiver slots.");
+        V8IdentityEnrollment enrollment = SnapshotPublicEnrollment(state.Enrollment);
+        if (!V8IdentityEnrollmentProof.Verify(enrollment, expectedDeploymentId, state.UserId)
+            || !V8ContactIdentity.TryConfirmPin(enrollment.Card, expectedDeploymentId,
+                trustedOwnPin.UserId, trustedOwnPin.Fingerprint, out var confirmed))
+            throw new InvalidDataException("The V8 recipient signing identity did not match the trusted pin.");
+
+        return new V8ReceiverSlotsSession(_session, expectedDeploymentId, confirmed!, enrollment.Card.SigningPublicKey);
+    }
+
+    /// <summary>Registers a locally prepared and signed public receiver slot. No credential,
+    /// slot passphrase or grant is sent. An existing slot is not automatically replaced.</summary>
+    public async Task<V8ReceiverSlotCreation> CreateReceiverSlotAsync(V8ReceiverSlotsSession scope,
+        V8ReceiverSlotRegistration registration, CancellationToken ct = default)
+    {
+        RequireReceiverScope(scope);
+        var captured = CaptureReceiverSlot(registration);
+        RequireReceiverSlotShape(captured);
+        RequireVerifiedSlot(captured, scope, captured.Policy.SlotId);
+        byte[] json = JsonSerializer.SerializeToUtf8Bytes(captured, ReceiverSlotJson);
+        if (json.Length > ReceiverSlotBodyLimit)
+            throw new InvalidDataException("The V8 receiver-slot request exceeds its body limit.");
+
+        using var deadline = ReceiverDeadline(ct);
+        using var request = CreateRequest(HttpMethod.Post, ReceiverSlotsPath);
+        request.Content = new ByteArrayContent(json);
+        request.Content.Headers.ContentType = new MediaTypeHeaderValue("application/json") { CharSet = "utf-8" };
+        using var response = await _http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead,
+            deadline.Token).ConfigureAwait(false);
+        if (response.StatusCode == HttpStatusCode.Created)
+        {
+            var created = await ReadReceiverJsonAsync<CreatedSlot>(response, MaxBodyBytes, deadline.Token).ConfigureAwait(false);
+            if (created.SlotId != captured.Policy.SlotId)
+                throw new InvalidDataException("The created V8 receiver slot ID did not match the request.");
+            return V8ReceiverSlotCreation.Created;
+        }
+        if (response.StatusCode == HttpStatusCode.Conflict)
+        {
+            var conflict = await ReadReceiverJsonAsync<SlotConflict>(response, MaxBodyBytes, deadline.Token).ConfigureAwait(false);
+            if (conflict.Code == "v8_receiver_slot_already_registered")
+                return V8ReceiverSlotCreation.AlreadyRegistered;
+            if (conflict.Code == "v8_signing_identity_required")
+                return V8ReceiverSlotCreation.SigningIdentityRequired;
+        }
+        throw UnexpectedReceiverStatus(response.StatusCode);
+    }
+
+    /// <summary>Bearer-scoped unsigned summaries only; they are not authority or verified policy.
+    /// A null result indicates an unavailable route. Use the full read to verify a policy.</summary>
+    public async Task<V8ReceiverSlotPage?> ListReceiverSlotsAsync(V8ReceiverSlotsSession scope, int offset = 0,
+        CancellationToken ct = default)
+    {
+        RequireReceiverScope(scope);
+        if (offset is < 0 or > ReceiverSlotMaxOffset)
+            throw new ArgumentOutOfRangeException(nameof(offset));
+
+        using var deadline = ReceiverDeadline(ct);
+        string path = ReceiverSlotsPath + "?offset=" + offset.ToString(CultureInfo.InvariantCulture);
+        using var request = CreateRequest(HttpMethod.Get, path);
+        using var response = await _http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead,
+            deadline.Token).ConfigureAwait(false);
+        if (ReceiverUnavailable(response)) return null;
+        if (response.StatusCode != HttpStatusCode.OK) throw UnexpectedReceiverStatus(response.StatusCode);
+
+        var page = await ReadReceiverJsonAsync<V8ReceiverSlotPage>(response, MaxBodyBytes, deadline.Token).ConfigureAwait(false);
+        if (page.Slots is null || page.Slots.Count > ReceiverSlotPageSize
+            || page.Slots.Any(s => s is null || s.SlotId == Guid.Empty || s.MaxVolumes is < 1 or > 1024
+                || s.ActiveVolumes < 0 || s.ActiveVolumes > s.MaxVolumes)
+            || page.Slots.Select(s => s.SlotId).Distinct().Count() != page.Slots.Count
+            || (page.NextOffset is int next && (next != offset + ReceiverSlotPageSize
+                || next > ReceiverSlotMaxOffset || page.Slots.Count != ReceiverSlotPageSize)))
+            throw new InvalidDataException("The V8 receiver-slot summary page is invalid.");
+
+        return page;
+    }
+
+    /// <summary>Reads and verifies one own slot. A null result indicates an unavailable route
+    /// or a missing slot. Successful return verifies the policy, exact slot key and every user entry.</summary>
+    public async Task<V8ReceiverSlotRegistration?> ReadReceiverSlotAsync(V8ReceiverSlotsSession scope,
+        Guid slotId, CancellationToken ct = default)
+    {
+        RequireReceiverScope(scope);
+        if (slotId == Guid.Empty) throw new ArgumentException("A V8 receiver slot ID is required.", nameof(slotId));
+
+        using var deadline = ReceiverDeadline(ct);
+        using var request = CreateRequest(HttpMethod.Get, $"{ReceiverSlotsPath}/{slotId:D}");
+        using var response = await _http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead,
+            deadline.Token).ConfigureAwait(false);
+        if (ReceiverUnavailable(response)) return null;
+        if (response.StatusCode != HttpStatusCode.OK) throw UnexpectedReceiverStatus(response.StatusCode);
+        var registration = await ReadReceiverJsonAsync<V8ReceiverSlotRegistration>(
+            response, ReceiverSlotBodyLimit, deadline.Token).ConfigureAwait(false);
+        RequireReceiverSlotShape(registration);
+        RequireVerifiedSlot(registration, scope, slotId);
+        return registration;
+    }
+
+    private void RequireReceiverScope(V8ReceiverSlotsSession scope)
+    {
+        ObjectDisposedException.ThrowIf(Volatile.Read(ref _authorization) is null, this);
+        ArgumentNullException.ThrowIfNull(scope);
+        if (!ReferenceEquals(scope.Session, _session))
+            throw new ArgumentException("The V8 receiver scope belongs to another login session.", nameof(scope));
+    }
+
+    private static CancellationTokenSource ReceiverDeadline(CancellationToken ct)
+    {
+        // Headers-only HTTP completion avoids inflating the identity client's global 16 KiB cap.
+        // Its HTTP timeout no longer covers the body, so impose a deadline across both stages.
+        var deadline = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        deadline.CancelAfter(TimeSpan.FromSeconds(30));
+        return deadline;
+    }
+
+    private static bool ReceiverUnavailable(HttpResponseMessage response)
+        => response.StatusCode == HttpStatusCode.NotFound
+            || (response.StatusCode == HttpStatusCode.OK
+                && string.Equals(response.Content.Headers.ContentType?.MediaType, "text/html", StringComparison.OrdinalIgnoreCase));
+
+    private static async Task<T> ReadReceiverJsonAsync<T>(HttpResponseMessage response, int limit, CancellationToken ct)
+        where T : class
+    {
+        if (!string.Equals(response.Content.Headers.ContentType?.MediaType, "application/json", StringComparison.OrdinalIgnoreCase)
+            || response.Content.Headers.ContentLength > limit)
+            throw new InvalidDataException("Invalid V8 receiver-slot response type or length.");
+
+        byte[] buffer = ArrayPool<byte>.Shared.Rent(limit + 1);
+        try
+        {
+            using var stream = await response.Content.ReadAsStreamAsync(ct).ConfigureAwait(false);
+            int length = await stream.ReadAtLeastAsync(buffer.AsMemory(0, limit + 1), limit + 1,
+                false, ct).ConfigureAwait(false);
+            if (length > limit)
+                throw new InvalidDataException("The V8 receiver-slot response exceeds its body limit.");
+            return JsonSerializer.Deserialize<T>(buffer.AsSpan(0, length), ReceiverSlotJson)
+                ?? throw new InvalidDataException("The V8 receiver-slot response is empty.");
+        }
+        catch (JsonException ex)
+        {
+            throw new InvalidDataException("Invalid V8 receiver-slot JSON.", ex);
+        }
+        finally { ArrayPool<byte>.Shared.Return(buffer, clearArray: true); }
+    }
+
+    private static V8ReceiverSlotRegistration CaptureReceiverSlot(V8ReceiverSlotRegistration? registration)
+    {
+        RequireReceiverSlotShape(registration);
+        var p = registration!.Policy;
+        return registration with
+        {
+            Policy = p with
+            {
+                DerivationSalt = p.DerivationSalt.ToArray(),
+                SlotPublicKeySha256 = p.SlotPublicKeySha256.ToArray(),
+                Owners = p.Owners.Take(ReceiverSlotMaxOwners + 1).ToArray(),
+            },
+            PolicySignature = registration.PolicySignature.ToArray(),
+            SlotEncryptionPublicKey = registration.SlotEncryptionPublicKey.ToArray(),
+            UserSet = registration.UserSet.Take(ReceiverSlotMaxOwners + 1)
+                .Select(e => e with { Signature = e.Signature.ToArray() }).ToArray(),
+        };
+    }
+
+    private static void RequireReceiverSlotShape(V8ReceiverSlotRegistration? registration)
+    {
+        if (registration?.Policy is not { Generation: 1 } p
+            || p.DeploymentId == Guid.Empty || p.SlotId == Guid.Empty || !IsUserId(p.RecipientId)
+            || p.MaxVolumes is < 1 or > 1024 || p.DerivationVersion != V8SlotIdentity.DerivationVersion
+            || p.SlotPublicKeySha256?.Length != 32 || p.DerivationSalt?.Length != V8SlotIdentity.SaltSize
+            || p.Owners is null || p.Owners.Count > ReceiverSlotMaxOwners
+            || registration.PolicySignature?.Length != ReceiverSlotSignatureLength
+            || registration.SlotEncryptionPublicKey?.Length != ReceiverSlotKeyLength
+            || registration.UserSet is null || registration.UserSet.Count != p.Owners.Count
+            || p.Owners.Any(pin => pin is null || !ValidReceiverPin(pin.UserId, pin.Fingerprint))
+            || registration.UserSet.Any(e => e is null || !ValidReceiverPin(e.UserId, e.Fingerprint)
+                || e.Signature?.Length != ReceiverSlotSignatureLength))
+            throw new InvalidDataException("Invalid V8 receiver-slot registration shape.");
+    }
+
+    private static bool ValidReceiverPin(string? userId, string? fingerprint)
+        => IsUserId(userId) && fingerprint is { Length: 64 } && fingerprint.All(Uri.IsHexDigit);
+
+    private static void RequireVerifiedSlot(V8ReceiverSlotRegistration registration, V8ReceiverSlotsSession scope, Guid slotId)
+    {
+        var policy = registration.Policy;
+        if (policy.Owners.Count != registration.UserSet.Count
+            || registration.UserSet.Select(e => e.UserId).Distinct(StringComparer.Ordinal).Count() != registration.UserSet.Count
+            || !V8SlotSignatures.VerifyPolicy(policy, registration.PolicySignature, scope.TrustedPin, scope.SigningPublicKey,
+                scope.DeploymentId, slotId, minimumPolicyGeneration: 1)
+            || !V8SlotSignatures.MatchesSlotEncryptionKey(policy, registration.SlotEncryptionPublicKey)
+            || registration.UserSet.Any(e => !V8SlotSignatures.VerifyUserSetEntry(policy, e, scope.TrustedPin, scope.SigningPublicKey)))
+            throw new InvalidDataException("The V8 receiver slot is not a verified policy for the expected account.");
+
+        var key = V7HybridKemProvider.DeserializePublicKey(registration.SlotEncryptionPublicKey);
+        if (key.Sntrup761.Length != 1158 || key.FrodoKem1344Shake.Length != 21520)
+            throw new InvalidDataException("Invalid V8 receiver-slot public key shape.");
+    }
+
+    private static HttpRequestException UnexpectedReceiverStatus(HttpStatusCode status)
+        => new($"Unexpected V8 receiver-slot HTTP status {(int)status}.", null, status);
+
+    private sealed record CreatedSlot(Guid SlotId);
+    private sealed record SlotConflict(string? Code);
+}

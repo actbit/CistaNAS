@@ -423,6 +423,9 @@ namespace CistaNAS.Web.Migrations.PostgreSql.Migrations
                     b.Property<Guid>("VolumeId")
                         .HasColumnType("uuid");
 
+                    b.Property<long?>("CatalogRevision")
+                        .HasColumnType("bigint");
+
                     b.Property<bool>("IsRetired")
                         .HasColumnType("boolean");
 
@@ -433,6 +436,13 @@ namespace CistaNAS.Web.Migrations.PostgreSql.Migrations
                         .IsRequired()
                         .HasMaxLength(256)
                         .HasColumnType("character varying(256)");
+
+                    b.Property<byte[]>("OwnerPasswordWrappedGroupKey")
+                        .HasMaxLength(1024)
+                        .HasColumnType("bytea");
+
+                    b.Property<int?>("ProtocolVersion")
+                        .HasColumnType("integer");
 
                     b.HasKey("DeploymentId", "VolumeId");
 
