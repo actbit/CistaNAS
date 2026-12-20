@@ -2,6 +2,7 @@ using System.Data;
 using System.Text.Json;
 using CistaNAS.Web.Identity;
 using CistaNAS.Web.Models;
+using Microsoft.Data.Sqlite;
 using Microsoft.EntityFrameworkCore;
 
 namespace CistaNAS.Web.Services;
@@ -27,11 +28,35 @@ internal static class E2eeCatalogDbSnapshot
         CancellationToken ct = default, bool includeStaging = false, E2eeCatalogDbFence? fence = null,
         string? fileId = null)
     {
-        // A split query avoids repeating each large metadata field per chunk.
-        // Keep the catalog revision, entries and chunks in one read snapshot,
-        // including on PostgreSQL's default read-committed configuration.
+        // Keep the revision, entries and chunks in one read snapshot.
+        // A default SQLite serializable transaction uses BEGIN IMMEDIATE and
+        // reserves the single writer slot even though this path never writes.
+        if (db.Database.IsSqlite() && db.Database.GetDbConnection() is SqliteConnection sqlite)
+        {
+            await db.Database.OpenConnectionAsync(ct);
+            try
+            {
+                ct.ThrowIfCancellationRequested();
+                await using var read = sqlite.BeginTransaction(IsolationLevel.Serializable, deferred: true);
+                await using var enlisted = await db.Database.UseTransactionAsync(read, ct)
+                    ?? throw new InvalidOperationException("Could not enlist the SQLite catalog snapshot.");
+                var catalog = await ReadRowsAsync(db, catalogId, ct, includeStaging, fence, fileId);
+                await enlisted.CommitAsync(ct);
+                return catalog;
+            }
+            finally { await db.Database.CloseConnectionAsync(); }
+        }
+
         var isolation = db.Database.IsNpgsql() ? IsolationLevel.RepeatableRead : IsolationLevel.Serializable;
         await using var snapshot = await db.Database.BeginTransactionAsync(isolation, ct);
+        var result = await ReadRowsAsync(db, catalogId, ct, includeStaging, fence, fileId);
+        await snapshot.CommitAsync(ct);
+        return result;
+    }
+
+    private static async Task<E2eeCatalog> ReadRowsAsync(AppDbContext db, string catalogId,
+        CancellationToken ct, bool includeStaging, E2eeCatalogDbFence? fence, string? fileId)
+    {
         var roots = db.Set<E2eeCatalogImport>().AsNoTracking();
         var graph = fileId is null
             ? roots.Include(x => x.Entries).ThenInclude(x => x.Chunks)
@@ -40,9 +65,7 @@ internal static class E2eeCatalogDbSnapshot
             .SingleOrDefaultAsync(x => x.Id == catalogId, ct)
             ?? throw new InvalidDataException("The requested E2EE database catalog does not exist.");
         fence?.RequireMatch(rows);
-        var catalog = Read(rows, includeStaging);
-        await snapshot.CommitAsync(ct);
-        return catalog;
+        return Read(rows, includeStaging);
     }
 
     internal static E2eeCatalog Read(E2eeCatalogImport snapshot, bool includeStaging = false)
