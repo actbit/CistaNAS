@@ -150,13 +150,16 @@ public partial class MainViewModel : ObservableObject
 
     public MainViewModel() : this(
         uri => new HttpClient { BaseAddress = uri, Timeout = TimeSpan.FromSeconds(10) },
-        connectE2eeWrites: uri => new HttpClient { BaseAddress = uri, Timeout = TimeSpan.FromSeconds(30) }) { }
+        connectE2eeWrites: uri => new HttpClient { BaseAddress = uri, Timeout = TimeSpan.FromSeconds(30) },
+        connectV8: (origin, token) => new(origin, token)) { }
 
     internal MainViewModel(Func<Uri, HttpClient> connect, Func<Task>? unmountAll = null,
-        Func<Uri, HttpClient>? connectE2eeWrites = null)
+        Func<Uri, HttpClient>? connectE2eeWrites = null,
+        Func<Uri, string, CistaNasV8SigningIdentityClient>? connectV8 = null)
     {
         _connect = connect;
         _connectE2eeWrites = connectE2eeWrites;
+        _connectV8 = connectV8;
         _unmountAll = unmountAll ?? _mountService.UnmountAllAsync;
         for (char c = 'D'; c <= 'Z'; c++)
             AvailableDrives.Add($"{c}:");
@@ -164,6 +167,7 @@ public partial class MainViewModel : ObservableObject
 
     private CistaNasApiClient ConnectSession()
     {
+        EndV8ReceiverSession();
         var server = new Uri(ServerUrl.TrimEnd('/'));
         var client = _connect(server);
         HttpClient? writes = null;
@@ -263,6 +267,7 @@ public partial class MainViewModel : ObservableObject
             IsAdmin = true;
             HasUsers = true;
             StatusMessage = $"{SetupUsername} としてセットアップ完了。";
+            _ = ProbeV8ReceiverAsync(api, token);
             await RefreshVolumesAsync();
         }
         catch (Exception ex)
@@ -304,6 +309,7 @@ public partial class MainViewModel : ObservableObject
             }
             catch { IsAdmin = false; }
 
+            _ = ProbeV8ReceiverAsync(api, token);
             await RefreshVolumesAsync();
         }
         catch (Exception ex)
@@ -318,6 +324,7 @@ public partial class MainViewModel : ObservableObject
     private async Task LogoutAsync()
     {
         if (_signingOut) return;
+        EndV8ReceiverSession();
         _signingOut = true;
         IsBusy = true;
         var http = _http;

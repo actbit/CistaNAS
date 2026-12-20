@@ -16,6 +16,32 @@ public sealed class V8ReceiverSlotClientTests
     private const string Token = "synthetic-receiver-token";
 
     [Fact]
+    public async Task OptionalAvailabilityRequiresActiveEnrollmentAndReceiverRouteWithoutTrustOrMutation()
+    {
+        var test = new Fixture();
+        int requests = 0;
+        using var handler = new Handler(test, (request, _) =>
+        {
+            Assert.Equal(HttpMethod.Get, request.Method);
+            Assert.Equal("/api/v8/receiver-slots?offset=0", request.RequestUri!.PathAndQuery);
+            Assert.Equal(Token, request.Headers.Authorization?.Parameter);
+            Assert.True(request.Headers.CacheControl?.NoStore);
+            Assert.Null(request.Content);
+            return Task.FromResult(++requests == 1 ? new HttpResponseMessage(HttpStatusCode.NotFound)
+                : Json(new V8ReceiverSlotPage([], null)));
+        });
+        using var client = new CistaNasV8SigningIdentityClient(Origin, Token, handler);
+        var own = (await client.GetOwnAsync())!;
+        using var otherClient = new CistaNasV8SigningIdentityClient(Origin, Token, handler);
+        await Assert.ThrowsAsync<ArgumentException>(() => otherClient.IsReceiverSlotManagementAvailableAsync(own));
+        Assert.False(await client.IsReceiverSlotManagementAvailableAsync(own));
+        Assert.True(await client.IsReceiverSlotManagementAvailableAsync(own));
+        Assert.Equal(2, requests);
+        client.Dispose();
+        await Assert.ThrowsAsync<ObjectDisposedException>(() => client.IsReceiverSlotManagementAvailableAsync(own));
+    }
+
+    [Fact]
     public async Task CreateListAndReadUseExistingHttpsSessionAndPublicServerContract()
     {
         var test = new Fixture();

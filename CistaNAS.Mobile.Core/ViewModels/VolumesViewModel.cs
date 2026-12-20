@@ -11,6 +11,7 @@ namespace CistaNAS.Mobile.Core.ViewModels;
 public sealed partial class VolumesViewModel(AppServices app) : SessionViewModelBase
 {
     [ObservableProperty] private bool _hasV8SigningIdentity;
+    [ObservableProperty] private bool _hasV8ReceiverSlots;
 
     private async Task CheckV8SigningIdentityAsync()
     {
@@ -20,8 +21,13 @@ public sealed partial class VolumesViewModel(AppServices app) : SessionViewModel
         using var cancellation = CancellationTokenSource.CreateLinkedTokenSource(operation.Cancellation, scope.Cancellation);
         try
         {
-            bool supported = await scope.Client.GetOwnAsync(cancellation.Token) is not null;
-            operation.Commit(() => { scope.EnsureCurrent(); HasV8SigningIdentity = supported; });
+            var identity = await scope.Client.GetOwnAsync(cancellation.Token);
+            operation.Commit(() => { scope.EnsureCurrent(); HasV8SigningIdentity = identity is not null; });
+            if (identity?.Enrollment is not null)
+            {
+                bool slots = await scope.Client.IsReceiverSlotManagementAvailableAsync(identity, cancellation.Token);
+                operation.Commit(() => { scope.EnsureCurrent(); HasV8ReceiverSlots = slots; });
+            }
         }
         // Optional feature probing must not affect access to the volume list.
         catch (Exception ex) when (ex is HttpRequestException or IOException or InvalidDataException
@@ -32,6 +38,12 @@ public sealed partial class VolumesViewModel(AppServices app) : SessionViewModel
     private void OpenV8SigningIdentity()
     {
         if (HasV8SigningIdentity) app.Navigation.NavigateTo(new V8EnrollmentViewModel(app));
+    }
+
+    [RelayCommand]
+    private void OpenV8ReceiverSlots()
+    {
+        if (HasV8ReceiverSlots) app.Navigation.NavigateTo(new V8ReceiverSlotsViewModel(app));
     }
 
     public ObservableCollection<VolumeListItem> Volumes { get; } = [];
@@ -78,7 +90,7 @@ public sealed partial class VolumesViewModel(AppServices app) : SessionViewModel
     {
         base.OnNavigatedFrom();
         CancelMount();
-        HasV8SigningIdentity = false;
+        HasV8SigningIdentity = HasV8ReceiverSlots = false;
         Volumes.Clear();
         OnPropertyChanged(nameof(HasVolumes));
     }
