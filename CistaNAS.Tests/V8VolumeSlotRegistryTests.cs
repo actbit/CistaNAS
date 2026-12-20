@@ -2,121 +2,121 @@ using System.Security.Cryptography;
 using CistaNAS.Shared.Crypto.V8;
 using CistaNAS.Web.Identity;
 using CistaNAS.Web.Services.V8;
-using Microsoft.Data.Sqlite;
 using Microsoft.EntityFrameworkCore;
 
 namespace CistaNAS.Tests;
 
 public sealed class V8VolumeSlotRegistryTests
 {
-    private static readonly Guid Volume = Guid.Parse("c17249ce-4242-4d01-96ee-1eb0fbc2d8ee");
+    private const string Recipient = "synthetic-recipient";
+    private const string Owner = "synthetic-owner";
     private static readonly Guid Slot = Guid.Parse("e7189b3b-31b6-47f0-9f32-038cfacb7fcb");
     private static readonly byte[] Salt = new byte[V8SlotIdentity.SaltSize];
-    private static readonly Lazy<byte[]> Key = new(() =>
-        V8SlotIdentity.DerivePublicKey("synthetic registry test", Salt, 1, Volume, Slot, "recipient"));
-    private static readonly V8SlotAccess Recipient = new(Volume, "recipient", true, false, 3);
-    private static readonly V8SlotAccess Owner = new(Volume, "owner", true, true, 3);
-    private static readonly V8SlotAccess AnotherMember = new(Volume, "other", true, false, 3);
-    // The registry stores a verified approval's bytes. Cryptographic approval verification
-    // itself belongs to the future service that creates the registry request.
-    private static readonly byte[] Envelope = [5, 17, 23];
+    private static readonly Lazy<byte[]> Key = new(() => V8SlotIdentity.DerivePublicKey("test passphrase", Salt, 1, Slot, Recipient));
     private static string Fingerprint => Convert.ToHexString(SHA256.HashData(Key.Value));
+    private static readonly byte[] Envelope = [5, 17, 23];
 
     [Fact]
-    public async Task OnlyOwnerCanApproveAndOnlyIntendedMemberCanRead()
+    public async Task RecipientCanCreateMoreThanOneSlotBeforeVolumesExist()
     {
-        await using var connection = new SqliteConnection("Data Source=:memory:");
-        await connection.OpenAsync();
-        await using (var db = Open(connection))
+        await using var fx = await ScratchDb.CreateAsync();
+        await using var db = fx.Open();
+        var registry = new V8VolumeSlotRegistry(db);
+        Assert.True(await Define(registry, 2));
+        Assert.True(await registry.DefineAsync(Recipient, Guid.NewGuid(), 1, Salt, Key.Value, 3, [Owner]));
+        Assert.False(await registry.DefineAsync("other-user", Slot, 1, Salt, Key.Value, 99, ["other-user"]));
+        Assert.Equal(2, await db.V8VolumeSlots.CountAsync(s => s.RecipientId == Recipient));
+        Assert.Equal(0, await db.Set<V8SlotVolume>().CountAsync());
+    }
+
+    [Fact]
+    public async Task RequiresBothVolumeOwnershipAndRecipientAllowlist()
+    {
+        await using var fx = await ScratchDb.CreateAsync();
+        await using var db = fx.Open();
+        var registry = new V8VolumeSlotRegistry(db);
+        Assert.True(await Define(registry, 2));
+        Guid volume = Guid.NewGuid();
+        Assert.Equal(V8AttachResult.Denied, await registry.AttachAsync(
+            Authority(volume) with { OwnerId = "other-owner" }, Slot, Fingerprint, 3, Envelope));
+        Assert.Equal(V8AttachResult.Denied, await registry.AttachAsync(
+            Authority(volume) with { ActorId = "unlisted-owner", OwnerId = "unlisted-owner" }, Slot, Fingerprint, 3, Envelope));
+        Assert.Equal(V8AttachResult.Denied, await registry.AttachAsync(
+            Authority(volume) with { IsV8 = false }, Slot, Fingerprint, 3, Envelope));
+        Assert.Equal(V8AttachResult.Conflict, await registry.AttachAsync(
+            Authority(volume), Slot, Fingerprint, 2, Envelope));
+        Assert.Equal(V8AttachResult.Added, await Attach(registry, volume));
+        Assert.Equal(Envelope, await registry.ReadEnvelopeAsync(Recipient, Slot, volume, 3));
+        Assert.Null(await registry.ReadEnvelopeAsync(Owner, Slot, volume, 3));
+        Assert.Null(await registry.ReadEnvelopeAsync(Recipient, Slot, volume, 4));
+        Assert.Null(await registry.ReadEnvelopeAsync(Recipient, Slot, Guid.NewGuid(), 3));
+    }
+
+    [Fact]
+    public async Task CountsDistinctVolumesAndOnlyRecipientCanReleaseCapacity()
+    {
+        await using var fx = await ScratchDb.CreateAsync();
+        await using var db = fx.Open();
+        var registry = new V8VolumeSlotRegistry(db);
+        Assert.True(await Define(registry, 2));
+        Guid first = Guid.NewGuid(), second = Guid.NewGuid(), third = Guid.NewGuid();
+        Assert.Equal(V8AttachResult.Added, await Attach(registry, first));
+        Assert.Equal(V8AttachResult.AlreadyAttached, await Attach(registry, first));
+        Assert.Equal(V8AttachResult.Added, await Attach(registry, second));
+        Assert.Equal(V8AttachResult.LimitReached, await Attach(registry, third));
+        Assert.Equal(V8AttachResult.AlreadyAttached, await Attach(registry, first));
+        Assert.False(await registry.RevokeOwnAttachmentAsync(Owner, Slot, first));
+        Assert.True(await registry.RevokeOwnAttachmentAsync(Recipient, Slot, first));
+        Assert.Null(await registry.ReadEnvelopeAsync(Recipient, Slot, first, 3));
+        Assert.Equal(V8AttachResult.Conflict, await Attach(registry, first));
+        Assert.Equal(V8AttachResult.Added, await Attach(registry, third));
+        Assert.Equal(Envelope, await registry.ReadEnvelopeAsync(Recipient, Slot, second, 3));
+        Assert.Equal(2, await db.V8VolumeSlots.Select(s => s.VolumeCount).SingleAsync());
+    }
+
+    [Fact]
+    public async Task ConcurrentVolumeAddsCannotBothTakeTheLastPlace()
+    {
+        await using var fx = await ScratchDb.CreateAsync();
+        await using (var db = fx.Open()) Assert.True(await Define(new(db), 1));
+        using var barrier = new Barrier(2);
+        async Task<V8AttachResult> AddOne()
         {
-            await db.Database.EnsureCreatedAsync();
-            var registry = new V8VolumeSlotRegistry(db);
-            Assert.Equal(V8SlotRegistration.Created, await Register(registry));
-            Assert.Null(await registry.ReadApprovedAsync(Recipient, Slot));
-            await Assert.ThrowsAsync<UnauthorizedAccessException>(() =>
-                registry.ApproveAsync(Recipient, Slot, Fingerprint, 3, Envelope));
-            Assert.False(await registry.ApproveAsync(Owner, Slot, new string('0', 64), 3, Envelope));
-            Assert.False(await registry.ApproveAsync(Owner, Slot, Fingerprint, 2, Envelope));
-            Assert.True(await registry.ApproveAsync(Owner, Slot, Fingerprint, 3, Envelope));
-            Assert.False(await registry.ApproveAsync(Owner, Slot, Fingerprint, 3, [9]));
+            await using var db = fx.Open();
+            if (!barrier.SignalAndWait(TimeSpan.FromSeconds(10))) throw new TimeoutException();
+            return await Attach(new(db), Guid.NewGuid());
         }
 
-        await using var anotherContext = Open(connection);
-        var reader = new V8VolumeSlotRegistry(anotherContext);
-        Assert.Equal(Envelope, await reader.ReadApprovedAsync(Recipient, Slot));
-        Assert.Null(await reader.ReadApprovedAsync(AnotherMember, Slot));
-        Assert.Null(await reader.ReadApprovedAsync(Owner, Slot));
-        Assert.Null(await reader.ReadApprovedAsync(Recipient with { GroupKeyEpoch = 4 }, Slot));
-        Assert.Null(await reader.ReadApprovedAsync(Recipient with { VolumeId = Guid.NewGuid() }, Slot));
-        await Assert.ThrowsAsync<UnauthorizedAccessException>(() =>
-            reader.ReadApprovedAsync(Recipient with { IsCurrentMember = false }, Slot));
+        var results = await Task.WhenAll(Task.Run(AddOne), Task.Run(AddOne));
+        Assert.Contains(V8AttachResult.Added, results);
+        Assert.Contains(V8AttachResult.LimitReached, results);
+        await using var check = fx.Open();
+        Assert.Equal(1, await check.V8VolumeSlots.Select(s => s.VolumeCount).SingleAsync());
+        Assert.Equal(1, await check.Set<V8SlotVolume>().CountAsync());
     }
 
-    [Fact]
-    public async Task DuplicateRegistrationCannotReplaceKeyAndRevocationRemovesEnvelope()
+    private static V8AttachAuthority Authority(Guid volume) => new(Owner, volume, Owner, true, 3);
+    private static Task<bool> Define(V8VolumeSlotRegistry registry, int max)
+        => registry.DefineAsync(Recipient, Slot, 1, Salt, Key.Value, max, [Owner]);
+    private static Task<V8AttachResult> Attach(V8VolumeSlotRegistry registry, Guid volume)
+        => registry.AttachAsync(Authority(volume), Slot, Fingerprint, 3, Envelope);
+
+    private sealed class ScratchDb(string path, DbContextOptions<AppDbContext> options) : IAsyncDisposable
     {
-        await using var connection = new SqliteConnection("Data Source=:memory:");
-        await connection.OpenAsync();
-        await using var db = Open(connection);
-        await db.Database.EnsureCreatedAsync();
-        var registry = new V8VolumeSlotRegistry(db);
-
-        Assert.Equal(V8SlotRegistration.Created, await Register(registry));
-        Assert.Equal(V8SlotRegistration.AlreadyRegistered, await Register(registry));
-        Assert.Equal(V8SlotRegistration.Conflict, await registry.RegisterAsync(Recipient, Slot, 1,
-            Enumerable.Repeat((byte)1, Salt.Length).ToArray(), Key.Value));
-        Assert.Equal(V8SlotRegistration.Conflict, await registry.RegisterAsync(AnotherMember, Slot, 1, Salt, Key.Value));
-        Assert.True(await registry.ApproveAsync(Owner, Slot, Fingerprint, 3, Envelope));
-        await Assert.ThrowsAsync<UnauthorizedAccessException>(() => registry.RevokeAsync(Recipient, Slot));
-        Assert.True(await registry.RevokeAsync(Owner, Slot));
-        Assert.Null(await registry.ReadApprovedAsync(Recipient, Slot));
-        Assert.False(await registry.ApproveAsync(Owner, Slot, Fingerprint, 3, Envelope));
-        Assert.Equal(V8SlotRegistration.Conflict, await Register(registry));
-        var stored = await db.V8VolumeSlots.AsNoTracking().SingleAsync();
-        Assert.Equal(V8VolumeSlotState.Revoked, stored.State);
-        Assert.Null(stored.ApprovedEpoch);
-        Assert.Null(stored.SignedEnvelope);
-        Assert.Equal(Key.Value, stored.PublicKey);
+        public static async Task<ScratchDb> CreateAsync()
+        {
+            string path = Path.Combine(Path.GetTempPath(), "cistanas-v8-slot-" + Guid.NewGuid().ToString("N"));
+            var fx = new ScratchDb(path, new DbContextOptionsBuilder<AppDbContext>()
+                .UseSqlite("Data Source=" + path + ";Pooling=False;Default Timeout=20").Options);
+            await using var db = fx.Open();
+            await db.Database.EnsureCreatedAsync();
+            return fx;
+        }
+        public AppDbContext Open() => new(options);
+        public ValueTask DisposeAsync()
+        {
+            File.Delete(path);
+            return ValueTask.CompletedTask;
+        }
     }
-
-    [Fact]
-    public async Task InvalidOrNonMemberRegistrationDoesNotAddRow()
-    {
-        await using var connection = new SqliteConnection("Data Source=:memory:");
-        await connection.OpenAsync();
-        await using var db = Open(connection);
-        await db.Database.EnsureCreatedAsync();
-        var registry = new V8VolumeSlotRegistry(db);
-        await Assert.ThrowsAsync<UnauthorizedAccessException>(() => registry.RegisterAsync(
-            Recipient with { IsCurrentMember = false }, Slot, 1, Salt, Key.Value));
-        await Assert.ThrowsAsync<ArgumentException>(() =>
-            registry.RegisterAsync(Recipient, Slot, 1, Salt, new byte[Key.Value.Length]));
-        await Assert.ThrowsAsync<ArgumentException>(() =>
-            registry.RegisterAsync(Recipient, Slot, 2, Salt, Key.Value));
-        Assert.Equal(0, await db.V8VolumeSlots.CountAsync());
-    }
-
-    [Fact]
-    public async Task RejectedEnrollmentCannotBeApprovedOrReadByAThirdMember()
-    {
-        await using var connection = new SqliteConnection("Data Source=:memory:");
-        await connection.OpenAsync();
-        await using var db = Open(connection);
-        await db.Database.EnsureCreatedAsync();
-        var registry = new V8VolumeSlotRegistry(db);
-        Assert.Equal(V8SlotRegistration.Created, await Register(registry));
-        Assert.Equal(V8VolumeSlotState.Pending, (await registry.ReadStatusAsync(Owner, Slot))?.State);
-        Assert.Null(await registry.ReadStatusAsync(AnotherMember, Slot));
-        Assert.True(await registry.RejectAsync(Owner, Slot));
-        Assert.Equal(V8VolumeSlotState.Rejected, (await registry.ReadStatusAsync(Recipient, Slot))?.State);
-        Assert.False(await registry.ApproveAsync(Owner, Slot, Fingerprint, 3, Envelope));
-        Assert.Null(await registry.ReadApprovedAsync(Recipient, Slot));
-        Assert.Equal(V8SlotRegistration.Conflict, await Register(registry));
-    }
-
-    private static AppDbContext Open(SqliteConnection connection)
-        => new(new DbContextOptionsBuilder<AppDbContext>().UseSqlite(connection).Options);
-
-    private static Task<V8SlotRegistration> Register(V8VolumeSlotRegistry registry)
-        => registry.RegisterAsync(Recipient, Slot, 1, Salt, Key.Value);
 }

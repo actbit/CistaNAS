@@ -2,34 +2,64 @@ using Microsoft.EntityFrameworkCore;
 
 namespace CistaNAS.Web.Identity;
 
-public enum V8VolumeSlotState { Pending = 0, Approved = 1, Revoked = 2, Rejected = 3 }
-
-/// <summary>Stores public enrollment data and an opaque approved recipient envelope, never a private key.</summary>
+/// <summary>A recipient-owned slot; registration does not grant access to any volume.</summary>
 public sealed class V8VolumeSlotRecord
 {
-    public Guid VolumeId { get; set; }
     public Guid SlotId { get; set; }
     public required string RecipientId { get; set; }
     public int DerivationVersion { get; set; }
     public required byte[] Salt { get; set; }
     public required byte[] PublicKey { get; set; }
     public required string PublicKeyFingerprint { get; set; }
-    public V8VolumeSlotState State { get; set; }
-    public int? ApprovedEpoch { get; set; }
-    public byte[]? SignedEnvelope { get; set; }
+    public int MaxVolumes { get; set; }
+    public int VolumeCount { get; set; }
+    public List<V8SlotAllowedOwner> AllowedOwners { get; set; } = [];
+    public List<V8SlotVolume> Volumes { get; set; } = [];
 
     internal static void Configure(ModelBuilder builder)
     {
         builder.Entity<V8VolumeSlotRecord>(entity =>
         {
-            entity.ToTable("V8VolumeSlots");
-            entity.HasKey(slot => new { slot.VolumeId, slot.SlotId });
-            entity.HasIndex(slot => new { slot.VolumeId, slot.RecipientId });
-            entity.Property(slot => slot.RecipientId).HasMaxLength(256).IsRequired();
-            entity.Property(slot => slot.Salt).HasMaxLength(32).IsRequired();
-            entity.Property(slot => slot.PublicKey).HasMaxLength(32768).IsRequired();
-            entity.Property(slot => slot.PublicKeyFingerprint).HasMaxLength(64).IsRequired();
-            entity.Property(slot => slot.SignedEnvelope).HasMaxLength(65536);
+            entity.ToTable("V8ReceiverSlots");
+            entity.HasKey(s => s.SlotId);
+            entity.HasIndex(s => s.RecipientId);
+            entity.Property(s => s.RecipientId).HasMaxLength(256).IsRequired();
+            entity.Property(s => s.Salt).HasMaxLength(32).IsRequired();
+            entity.Property(s => s.PublicKey).HasMaxLength(32768).IsRequired();
+            entity.Property(s => s.PublicKeyFingerprint).HasMaxLength(64).IsRequired();
+        });
+        builder.Entity<V8SlotAllowedOwner>(entity =>
+        {
+            entity.ToTable("V8SlotAllowedOwners");
+            entity.HasKey(o => new { o.SlotId, o.OwnerId });
+            entity.Property(o => o.OwnerId).HasMaxLength(256).IsRequired();
+            entity.HasOne<V8VolumeSlotRecord>().WithMany(s => s.AllowedOwners)
+                .HasForeignKey(o => o.SlotId).OnDelete(DeleteBehavior.Cascade);
+        });
+        builder.Entity<V8SlotVolume>(entity =>
+        {
+            entity.ToTable("V8SlotVolumes");
+            entity.HasKey(v => new { v.SlotId, v.VolumeId });
+            entity.Property(v => v.OwnerId).HasMaxLength(256).IsRequired();
+            entity.Property(v => v.SignedEnvelope).HasMaxLength(65536);
+            entity.HasOne<V8VolumeSlotRecord>().WithMany(s => s.Volumes)
+                .HasForeignKey(v => v.SlotId).OnDelete(DeleteBehavior.Cascade);
         });
     }
+}
+
+public sealed class V8SlotAllowedOwner
+{
+    public Guid SlotId { get; set; }
+    public required string OwnerId { get; set; }
+}
+
+public sealed class V8SlotVolume
+{
+    public Guid SlotId { get; set; }
+    public Guid VolumeId { get; set; }
+    public required string OwnerId { get; set; }
+    public int Epoch { get; set; }
+    public byte[]? SignedEnvelope { get; set; }
+    public bool IsRevoked { get; set; }
 }

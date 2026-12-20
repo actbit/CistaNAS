@@ -6,22 +6,139 @@ using Microsoft.EntityFrameworkCore;
 
 namespace CistaNAS.Web.Services.V8;
 
-// This is an internal server authorization snapshot, not a request DTO. A future endpoint
-// must resolve it from the explicitly V8 volume, authenticated caller, and current membership.
-internal sealed record V8SlotAccess(Guid VolumeId, string UserId, bool IsCurrentMember, bool IsOwner, int GroupKeyEpoch);
-internal sealed record V8SlotStatus(Guid SlotId, string RecipientId, V8VolumeSlotState State, int? ApprovedEpoch);
-internal enum V8SlotRegistration { Created, AlreadyRegistered, Conflict }
+// These are trusted server authorization inputs, never client DTOs. The HTTP layer
+// must resolve actor, canonical V8 volume, current owner and epoch from live server state.
+internal sealed record V8AttachAuthority(string ActorId, Guid VolumeId, string OwnerId, bool IsV8, int CurrentEpoch);
+internal enum V8AttachResult { Added, AlreadyAttached, Denied, LimitReached, Conflict }
 
-/// <summary>Server persistence and conditional transitions. No HTTP routes are enabled by this component.</summary>
+/// <summary>Internal recipient slot registry. Does not expose HTTP routes.</summary>
 internal sealed class V8VolumeSlotRegistry(AppDbContext db)
 {
-    internal async Task<V8SlotRegistration> RegisterAsync(V8SlotAccess access, Guid slotId,
-        int version, byte[] salt, byte[] publicKey, CancellationToken ct = default)
+    internal async Task<bool> DefineAsync(string authenticatedRecipientId, Guid slotId,
+        int version, byte[] salt, byte[] publicKey, int maxVolumes, IEnumerable<string> allowedOwners,
+        CancellationToken ct = default)
     {
-        RequireMember(access, slotId);
-        if (version != V8SlotIdentity.DerivationVersion || salt.Length != V8SlotIdentity.SaltSize)
-            throw new ArgumentException("Unsupported slot enrollment parameters.");
-        // Bound allocation and enforce the canonical two-key wire shape before storage.
+        RequireIdentity(authenticatedRecipientId);
+        if (slotId == Guid.Empty || version != V8SlotIdentity.DerivationVersion || salt.Length != V8SlotIdentity.SaltSize
+            || maxVolumes is < 1 or > 1024)
+            throw new ArgumentException("Invalid V8 slot definition.");
+        string[] owners = allowedOwners.Distinct(StringComparer.Ordinal).Take(65).ToArray();
+        if (owners.Length > 64) throw new ArgumentException("Too many V8 slot owners.");
+        foreach (string owner in owners) RequireIdentity(owner);
+        ValidatePublicKey(publicKey);
+
+        var row = new V8VolumeSlotRecord
+        {
+            SlotId = slotId, RecipientId = authenticatedRecipientId, DerivationVersion = version,
+            Salt = (byte[])salt.Clone(), PublicKey = (byte[])publicKey.Clone(),
+            PublicKeyFingerprint = Convert.ToHexString(SHA256.HashData(publicKey)),
+            MaxVolumes = maxVolumes,
+            AllowedOwners = owners.Select(o => new V8SlotAllowedOwner { SlotId = slotId, OwnerId = o }).ToList(),
+        };
+        if (await db.V8VolumeSlots.AnyAsync(s => s.SlotId == slotId, ct)) return false;
+        db.Add(row);
+        try { await db.SaveChangesAsync(ct); }
+        catch (DbUpdateException)
+        {
+            db.ChangeTracker.Clear();
+            if (await db.V8VolumeSlots.AnyAsync(s => s.SlotId == slotId, ct)) return false;
+            throw;
+        }
+        db.ChangeTracker.Clear();
+        return true;
+    }
+
+    // Caller must verify owner signature over the recipient, slot, volume, epoch,
+    // fingerprint and envelope before calling this storage operation.
+    internal async Task<V8AttachResult> AttachAsync(V8AttachAuthority authority, Guid slotId,
+        string fingerprint, int epoch, byte[] signedEnvelope, CancellationToken ct = default)
+    {
+        RequireIdentity(authority.ActorId);
+        if (!authority.IsV8 || authority.VolumeId == Guid.Empty || authority.ActorId != authority.OwnerId)
+            return V8AttachResult.Denied;
+        if (epoch < 1 || epoch != authority.CurrentEpoch || signedEnvelope.Length is < 1 or > 65536
+            || fingerprint.Length != 64)
+            return V8AttachResult.Conflict;
+
+        await using var tx = await db.Database.BeginTransactionAsync(ct);
+        IQueryable<V8VolumeSlotRecord> permitted = db.V8VolumeSlots.Where(s =>
+            s.SlotId == slotId && s.PublicKeyFingerprint == fingerprint
+            && s.AllowedOwners.Any(o => o.OwnerId == authority.ActorId));
+        if (!await permitted.AnyAsync(ct)) return V8AttachResult.Denied;
+
+        IQueryable<V8SlotVolume> sameVolume = db.Set<V8SlotVolume>().AsNoTracking().Where(v =>
+            v.SlotId == slotId && v.VolumeId == authority.VolumeId);
+        var existing = await sameVolume.SingleOrDefaultAsync(ct);
+        if (existing is not null) return Replay(existing, authority.ActorId, epoch, signedEnvelope);
+
+        // Every attach locks this slot's DB row before consuming capacity. The signed
+        // envelope insert is in the same transaction; faults/duplicates roll it back.
+        int reserved = await permitted.Where(s => s.VolumeCount < s.MaxVolumes)
+            .ExecuteUpdateAsync(u => u.SetProperty(s => s.VolumeCount, s => s.VolumeCount + 1), ct);
+        existing = await sameVolume.SingleOrDefaultAsync(ct);
+        if (existing is not null) return Replay(existing, authority.ActorId, epoch, signedEnvelope);
+        if (reserved != 1)
+            return await permitted.AnyAsync(ct) ? V8AttachResult.LimitReached : V8AttachResult.Denied;
+
+        var link = new V8SlotVolume
+        {
+            SlotId = slotId, VolumeId = authority.VolumeId, OwnerId = authority.ActorId,
+            Epoch = epoch, SignedEnvelope = (byte[])signedEnvelope.Clone(),
+        };
+        db.Add(link);
+        try
+        {
+            await db.SaveChangesAsync(ct);
+            await tx.CommitAsync(ct);
+            return V8AttachResult.Added;
+        }
+        finally { db.Entry(link).State = EntityState.Detached; }
+    }
+
+    internal async Task<bool> RevokeOwnAttachmentAsync(string authenticatedRecipientId, Guid slotId,
+        Guid volumeId, CancellationToken ct = default)
+    {
+        RequireIdentity(authenticatedRecipientId);
+        await using var tx = await db.Database.BeginTransactionAsync(ct);
+        var slot = db.V8VolumeSlots.Where(s => s.SlotId == slotId && s.RecipientId == authenticatedRecipientId
+            && s.VolumeCount > 0);
+        if (await slot.ExecuteUpdateAsync(u => u.SetProperty(s => s.VolumeCount, s => s.VolumeCount - 1), ct) != 1)
+            return false;
+
+        int revoked = await db.Set<V8SlotVolume>()
+            .Where(v => v.SlotId == slotId && v.VolumeId == volumeId && !v.IsRevoked)
+            .ExecuteUpdateAsync(u => u.SetProperty(v => v.IsRevoked, true)
+                .SetProperty(v => v.SignedEnvelope, (byte[]?)null), ct);
+        if (revoked != 1) return false;
+        await tx.CommitAsync(ct);
+        return true;
+    }
+
+    internal async Task<byte[]?> ReadEnvelopeAsync(string authenticatedRecipientId, Guid slotId,
+        Guid volumeId, int currentEpoch, CancellationToken ct = default)
+    {
+        RequireIdentity(authenticatedRecipientId);
+        if (currentEpoch < 1) return null;
+        return await (
+            from slot in db.V8VolumeSlots
+            from volume in slot.Volumes
+            where slot.SlotId == slotId && slot.RecipientId == authenticatedRecipientId
+                && volume.VolumeId == volumeId && volume.Epoch == currentEpoch && !volume.IsRevoked
+            select volume.SignedEnvelope).SingleOrDefaultAsync(ct);
+    }
+
+    private static V8AttachResult Replay(V8SlotVolume row, string owner, int epoch, byte[] envelope)
+        => !row.IsRevoked && row.OwnerId == owner && row.Epoch == epoch && row.SignedEnvelope.AsSpan().SequenceEqual(envelope)
+            ? V8AttachResult.AlreadyAttached : V8AttachResult.Conflict;
+
+    private static void RequireIdentity(string id)
+    {
+        if (string.IsNullOrEmpty(id) || id.Length > 256)
+            throw new UnauthorizedAccessException("An authenticated V8 slot account is required.");
+    }
+
+    private static void ValidatePublicKey(byte[] publicKey)
+    {
         if (publicKey.Length != 22_696)
             throw new ArgumentException("Invalid slot public key length.", nameof(publicKey));
         try
@@ -35,112 +152,5 @@ internal sealed class V8VolumeSlotRegistry(AppDbContext db)
         {
             throw new ArgumentException("Invalid slot public key encoding.", nameof(publicKey), e);
         }
-
-        var record = new V8VolumeSlotRecord
-        {
-            VolumeId = access.VolumeId,
-            SlotId = slotId,
-            RecipientId = access.UserId,
-            DerivationVersion = version,
-            Salt = (byte[])salt.Clone(),
-            PublicKey = (byte[])publicKey.Clone(),
-            PublicKeyFingerprint = Convert.ToHexString(SHA256.HashData(publicKey)),
-            State = V8VolumeSlotState.Pending,
-        };
-        var existing = await Find(access, slotId).AsNoTracking().SingleOrDefaultAsync(ct);
-        if (existing is not null) return CompareRegistration(existing, record);
-        db.V8VolumeSlots.Add(record);
-        try
-        {
-            await db.SaveChangesAsync(ct);
-            db.Entry(record).State = EntityState.Detached;
-            return V8SlotRegistration.Created;
-        }
-        catch (DbUpdateException)
-        {
-            // A concurrent registration can only win insertion, never replace a key.
-            db.Entry(record).State = EntityState.Detached;
-            existing = await Find(access, slotId).AsNoTracking().SingleOrDefaultAsync(ct);
-            if (existing is null) throw;
-            return CompareRegistration(existing, record);
-        }
-    }
-
-    // The future endpoint must verify an owner signature binding volume/slot/recipient,
-    // fingerprint, permissions and epoch (the signed blob is stored verbatim).
-    internal async Task<bool> ApproveAsync(V8SlotAccess access, Guid slotId, string expectedFingerprint,
-        int epoch, byte[] signedEnvelope, CancellationToken ct = default)
-    {
-        RequireOwner(access, slotId);
-        if (epoch < 1 || epoch != access.GroupKeyEpoch || signedEnvelope.Length is < 1 or > 65536)
-            return false;
-        int updated = await Find(access, slotId)
-            .Where(s => s.State == V8VolumeSlotState.Pending && s.PublicKeyFingerprint == expectedFingerprint)
-            .ExecuteUpdateAsync(u => u
-                .SetProperty(s => s.State, V8VolumeSlotState.Approved)
-                .SetProperty(s => s.ApprovedEpoch, epoch)
-                .SetProperty(s => s.SignedEnvelope, signedEnvelope), ct);
-        return updated == 1;
-    }
-
-    internal async Task<V8SlotStatus?> ReadStatusAsync(V8SlotAccess access, Guid slotId, CancellationToken ct = default)
-    {
-        RequireMember(access, slotId);
-        return await Find(access, slotId)
-            .Where(s => access.IsOwner || s.RecipientId == access.UserId)
-            .Select(s => new V8SlotStatus(s.SlotId, s.RecipientId, s.State, s.ApprovedEpoch))
-            .SingleOrDefaultAsync(ct);
-    }
-
-    internal async Task<bool> RejectAsync(V8SlotAccess access, Guid slotId, CancellationToken ct = default)
-    {
-        RequireOwner(access, slotId);
-        return await Find(access, slotId).Where(s => s.State == V8VolumeSlotState.Pending)
-            .ExecuteUpdateAsync(u => u.SetProperty(s => s.State, V8VolumeSlotState.Rejected), ct) == 1;
-    }
-
-    internal async Task<bool> RevokeAsync(V8SlotAccess access, Guid slotId, CancellationToken ct = default)
-    {
-        RequireOwner(access, slotId);
-        int updated = await Find(access, slotId)
-            .Where(s => s.State == V8VolumeSlotState.Approved)
-            .ExecuteUpdateAsync(u => u
-                .SetProperty(s => s.State, V8VolumeSlotState.Revoked)
-                .SetProperty(s => s.ApprovedEpoch, (int?)null)
-                .SetProperty(s => s.SignedEnvelope, (byte[]?)null), ct);
-        return updated == 1;
-    }
-
-    internal async Task<byte[]?> ReadApprovedAsync(V8SlotAccess access, Guid slotId, CancellationToken ct = default)
-    {
-        RequireMember(access, slotId);
-        if (access.GroupKeyEpoch < 1) return null;
-        return await Find(access, slotId)
-            .Where(s => s.RecipientId == access.UserId && s.State == V8VolumeSlotState.Approved
-                && s.ApprovedEpoch == access.GroupKeyEpoch)
-            .Select(s => s.SignedEnvelope).SingleOrDefaultAsync(ct);
-    }
-
-    private IQueryable<V8VolumeSlotRecord> Find(V8SlotAccess access, Guid slotId)
-        => db.V8VolumeSlots.Where(s => s.VolumeId == access.VolumeId && s.SlotId == slotId);
-
-    private static V8SlotRegistration CompareRegistration(V8VolumeSlotRecord first, V8VolumeSlotRecord proposed)
-        => first.RecipientId == proposed.RecipientId && first.DerivationVersion == proposed.DerivationVersion
-            && first.Salt.AsSpan().SequenceEqual(proposed.Salt)
-            && first.PublicKey.AsSpan().SequenceEqual(proposed.PublicKey)
-            && first.State is V8VolumeSlotState.Pending or V8VolumeSlotState.Approved
-            ? V8SlotRegistration.AlreadyRegistered : V8SlotRegistration.Conflict;
-
-    private static void RequireMember(V8SlotAccess access, Guid slotId)
-    {
-        if (!access.IsCurrentMember || access.VolumeId == Guid.Empty || slotId == Guid.Empty
-            || string.IsNullOrEmpty(access.UserId) || access.UserId.Length > 256)
-            throw new UnauthorizedAccessException("Volume slot access is not available.");
-    }
-
-    private static void RequireOwner(V8SlotAccess access, Guid slotId)
-    {
-        RequireMember(access, slotId);
-        if (!access.IsOwner) throw new UnauthorizedAccessException("Volume ownership is required.");
     }
 }

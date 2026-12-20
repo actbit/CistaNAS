@@ -4,7 +4,7 @@ using CistaNAS.Shared.Crypto.V7;
 
 namespace CistaNAS.Shared.Crypto.V8;
 
-/// <summary>Versioned recipient key derivation for a single V8 volume slot.</summary>
+/// <summary>Versioned recipient key derivation for a recipient-defined V8 slot.</summary>
 public static class V8SlotIdentity
 {
     public const int DerivationVersion = 1;
@@ -16,22 +16,21 @@ public static class V8SlotIdentity
 
     /// <summary>Returns only the public half. The private key and derivation buffers are ephemeral.</summary>
     public static byte[] DerivePublicKey(string passphrase, byte[] salt, int version,
-        Guid volumeId, Guid slotId, string recipientId)
+        Guid slotId, string recipientId)
     {
-        var pair = DeriveKeyPair(passphrase, salt, version, volumeId, slotId, recipientId);
+        var pair = DeriveKeyPair(passphrase, salt, version, slotId, recipientId);
         try { return V7HybridKemProvider.SerializePublicKey(pair.PublicKey); }
         finally { ClearPrivateKey(pair.PrivateKey); }
     }
 
     /// <remarks>The caller must clear the private half in a finally block.</remarks>
     internal static V7HybridKemKeyPair DeriveKeyPair(string passphrase, byte[] salt, int version,
-        Guid volumeId, Guid slotId, string recipientId)
+        Guid slotId, string recipientId)
     {
         if (version != DerivationVersion)
             throw new CryptographicException("Unsupported V8 volume slot derivation version.");
         ArgumentNullException.ThrowIfNull(salt);
         if (salt.Length != SaltSize) throw new ArgumentException("Invalid V8 slot salt.", nameof(salt));
-        if (volumeId == Guid.Empty) throw new ArgumentException("A volume ID is required.", nameof(volumeId));
         if (slotId == Guid.Empty) throw new ArgumentException("A slot ID is required.", nameof(slotId));
         ArgumentException.ThrowIfNullOrEmpty(recipientId);
         ArgumentException.ThrowIfNullOrEmpty(passphrase);
@@ -42,7 +41,6 @@ public static class V8SlotIdentity
 
         byte[] context = V7BinaryEncoding.EncodeDomain("CistaNAS/v8/slot-identity",
             V7ContextField.Int32("version", version),
-            V7ContextField.String("volumeId", volumeId.ToString("N")),
             V7ContextField.String("slotId", slotId.ToString("N")),
             V7ContextField.String("recipientId", recipientId));
         byte[] passwordBytes = StrictUtf8.GetBytes(passphrase);

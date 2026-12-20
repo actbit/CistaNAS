@@ -15,8 +15,8 @@ public sealed class V8SlotIdentityTests
     [Fact]
     public void SameSlotAndInputsRegenerateTheSamePublicKey()
     {
-        byte[] first = V8SlotIdentity.DerivePublicKey(Passphrase, Salt(), 1, Volume, Slot, Recipient);
-        byte[] second = V8SlotIdentity.DerivePublicKey(Passphrase, Salt(), 1, Volume, Slot, Recipient);
+        byte[] first = V8SlotIdentity.DerivePublicKey(Passphrase, Salt(), 1, Slot, Recipient);
+        byte[] second = V8SlotIdentity.DerivePublicKey(Passphrase, Salt(), 1, Slot, Recipient);
         Assert.Equal(first, second);
         var publicKey = CistaNAS.Shared.Crypto.V7.V7HybridKemProvider.DeserializePublicKey(first);
         Assert.Equal(1158, publicKey.Sntrup761.Length);
@@ -26,26 +26,24 @@ public sealed class V8SlotIdentityTests
     [Fact]
     public void OtherSlotsAndPassphrasesDoNotShareAnIdentity()
     {
-        byte[] key = V8SlotIdentity.DerivePublicKey(Passphrase, Salt(), 1, Volume, Slot, Recipient);
-        byte[] other = V8SlotIdentity.DerivePublicKey(Passphrase, Salt(), 1, Volume,
+        byte[] key = V8SlotIdentity.DerivePublicKey(Passphrase, Salt(), 1, Slot, Recipient);
+        byte[] other = V8SlotIdentity.DerivePublicKey(Passphrase, Salt(), 1,
             Guid.Parse("501321fd-0acd-4739-8eb4-efc16353b06d"), Recipient);
-        byte[] wrong = V8SlotIdentity.DerivePublicKey(Passphrase + "!", Salt(), 1, Volume, Slot, Recipient);
+        byte[] wrong = V8SlotIdentity.DerivePublicKey(Passphrase + "!", Salt(), 1, Slot, Recipient);
         Assert.False(key.SequenceEqual(other));
         Assert.False(key.SequenceEqual(wrong));
-        byte[] anotherVolume = V8SlotIdentity.DerivePublicKey(Passphrase, Salt(), 1, Slot, Slot, Recipient);
-        byte[] anotherRecipient = V8SlotIdentity.DerivePublicKey(Passphrase, Salt(), 1, Volume, Slot, Recipient + "-2");
-        Assert.False(key.SequenceEqual(anotherVolume));
+        byte[] anotherRecipient = V8SlotIdentity.DerivePublicKey(Passphrase, Salt(), 1, Slot, Recipient + "-2");
         Assert.False(key.SequenceEqual(anotherRecipient));
     }
 
     [Fact]
     public void RegeneratedPrivateKeyCanOpenEncapsulationToRegisteredPublicKey()
     {
-        byte[] registered = V8SlotIdentity.DerivePublicKey(Passphrase, Salt(), 1, Volume, Slot, Recipient);
+        byte[] registered = V8SlotIdentity.DerivePublicKey(Passphrase, Salt(), 1, Slot, Recipient);
         var publicKey = V7HybridKemProvider.DeserializePublicKey(registered);
         // Normal sender-side encapsulation uses only the previously registered public key.
         var sent = V7HybridKemProvider.Encapsulate(publicKey, Recipient, Volume.ToString("N"), 1);
-        var received = V8SlotIdentity.DeriveKeyPair(Passphrase, Salt(), 1, Volume, Slot, Recipient);
+        var received = V8SlotIdentity.DeriveKeyPair(Passphrase, Salt(), 1, Slot, Recipient);
         byte[]? secret = null;
         try
         {
@@ -66,11 +64,11 @@ public sealed class V8SlotIdentityTests
     public void UnknownVersionAndInvalidMetadataAreRejected()
     {
         Assert.Throws<CryptographicException>(() =>
-            V8SlotIdentity.DerivePublicKey(Passphrase, Salt(), 2, Volume, Slot, Recipient));
+            V8SlotIdentity.DerivePublicKey(Passphrase, Salt(), 2, Slot, Recipient));
         Assert.Throws<ArgumentException>(() =>
-            V8SlotIdentity.DerivePublicKey(Passphrase, new byte[31], 1, Volume, Slot, Recipient));
+            V8SlotIdentity.DerivePublicKey(Passphrase, new byte[31], 1, Slot, Recipient));
         Assert.Throws<ArgumentException>(() =>
-            V8SlotIdentity.DerivePublicKey(Passphrase, Salt(), 1, Volume, Guid.Empty, Recipient));
+            V8SlotIdentity.DerivePublicKey(Passphrase, Salt(), 1, Guid.Empty, Recipient));
     }
 }
 
