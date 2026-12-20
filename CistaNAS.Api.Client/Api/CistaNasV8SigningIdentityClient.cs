@@ -30,14 +30,14 @@ public sealed class V8OwnSigningIdentity
 /// Per-login HTTPS client for optional V8 identity enrollment. Create with the current server origin
 /// and bearer token; dispose on logout, token change, or server switch. No requests are redirected.
 /// </summary>
-public sealed class CistaNasV8SigningIdentityClient : IDisposable
+public sealed partial class CistaNasV8SigningIdentityClient : IDisposable
 {
     private const string Path = "/api/v8/signing-identity";
     private const int MaxBodyBytes = 16 * 1024;
     private static readonly JsonSerializerOptions JsonOptions = new(JsonSerializerDefaults.Web);
     private static readonly UTF8Encoding StrictUtf8 = new(false, true);
     private readonly object _session = new();
-    private readonly Uri _endpoint;
+    private readonly Uri _origin;
     private readonly HttpClient _http;
     private AuthenticationHeaderValue? _authorization;
 
@@ -52,7 +52,7 @@ public sealed class CistaNasV8SigningIdentityClient : IDisposable
             throw new ArgumentException("A V8 HTTPS server origin with no credentials, path, query, or fragment is required.", nameof(origin));
         ArgumentException.ThrowIfNullOrWhiteSpace(accessToken);
 
-        _endpoint = new Uri(origin, Path);
+        _origin = origin;
         _authorization = new AuthenticationHeaderValue("Bearer", accessToken);
         _http = new HttpClient(handler ?? CreateWireHandler())
         {
@@ -147,11 +147,16 @@ public sealed class CistaNasV8SigningIdentityClient : IDisposable
             throw new ArgumentException("The V8 identity state belongs to another login session.", nameof(state));
     }
 
-    private HttpRequestMessage CreateRequest(HttpMethod method)
+    private HttpRequestMessage CreateRequest(HttpMethod method, string path = Path)
     {
         var authorization = Volatile.Read(ref _authorization);
         ObjectDisposedException.ThrowIf(authorization is null, this);
-        var request = new HttpRequestMessage(method, _endpoint);
+        var endpoint = new Uri(_origin, path);
+        if (!string.Equals(endpoint.GetLeftPart(UriPartial.Authority),
+            _origin.GetLeftPart(UriPartial.Authority), StringComparison.OrdinalIgnoreCase)
+            || !string.Equals(endpoint.Scheme, Uri.UriSchemeHttps, StringComparison.Ordinal))
+            throw new InvalidOperationException("A V8 request must stay on this session's HTTPS origin.");
+        var request = new HttpRequestMessage(method, endpoint);
         request.Headers.Authorization = authorization;
         request.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("application/json"));
         request.Headers.CacheControl = new CacheControlHeaderValue { NoStore = true };
