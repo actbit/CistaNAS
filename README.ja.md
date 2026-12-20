@@ -81,7 +81,7 @@ E2EEボリュームを他のアプリから開く場合は、[Linuxの読み取�
 | プロバイダ | 設定値 | メタデータ保存先 |
 |---|---|---|
 | `local`（デフォルト） | `local` | ローカルファイルシステム（`DataRoot`） |
-| S3 / RustFS | `s3` | AWS S3 または S3 互換（RustFS / LocalStack） |
+| S3 | `s3` | AWS S3 または S3 互換（新規環境の同梱オプションは SeaweedFS） |
 | Azure Blob | `azureblob` | Azure Blob Storage |
 | GCS | `gcs` | Google Cloud Storage（ADC 認証） |
 
@@ -131,7 +131,24 @@ dotnet run --project CistaNAS.AppHost
 
 初回起動時は `/setup` にリダイレクトされ、管理者ユーザーの作成を求められる。
 
-### RustFS（S3 互換ストレージ）付きで起動
+### 新規環境で SeaweedFS（S3 互換ストレージ）を使う
+
+既定はローカルストレージのままです。新規の Compose 環境には後述の SeaweedFS の例を使用してください。
+Aspire では、専用のランダムな認証情報を `SEAWEEDFS_ACCESS_KEY` と
+`SEAWEEDFS_SECRET_KEY` に設定してから起動します。
+
+```bash
+ENABLE_SEAWEEDFS=true dotnet run --project CistaNAS.AppHost
+```
+
+オブジェクトは `seaweedfs-data` に、アプリの状態は別の `data-seaweedfs` ディレクトリに保存します。
+同梱の S3 プロバイダを同時に有効化することはできません。
+
+### 既存の RustFS 環境を維持する（旧構成）
+
+アップデート時は既存の Compose オーバーレイまたは Aspire のフラグをそのまま使用してください。
+オブジェクトの自動移行・削除や接続先の自動変更は行いません。既存環境を切り替える場合は、別途移行してデータを検証してください。
+外部の S3 互換エンドポイントは引き続き使用できます。
 
 環境変数 `ENABLE_RUSTFS=true` で Aspire が RustFS コンテナを起動し、webfrontend を S3 バックエンドに自動切替します。デフォルト（未設定）は local ストレージで本番影響なし。
 
@@ -549,7 +566,10 @@ docker build -t cistanas .
 # ローカルモードで起動
 docker compose up
 
-# S3 (RustFS) モードで起動
+# SeaweedFS の新規環境専用。SEAWEEDFS_ACCESS_KEY と SEAWEEDFS_SECRET_KEY を設定してから起動。
+docker compose -p cistanas-seaweedfs -f docker-compose.yml -f docker-compose.seaweedfs.yml up -d
+
+# 既存 RustFS 専用。従来と同じプロジェクト名・設定を使用。
 docker compose --profile s3 -f docker-compose.yml -f docker-compose.s3.yml up
 ```
 

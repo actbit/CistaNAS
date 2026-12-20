@@ -194,7 +194,7 @@ jobs:
 
   object-storage-and-postgres:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -203,14 +203,45 @@ jobs:
         with:
           global-json-file: global.json
       - run: docker info
-      - name: Pull RustFS and PostgreSQL images
+      - name: Pull legacy RustFS, SeaweedFS and PostgreSQL images
         run: |
           docker pull rustfs/rustfs:1.0.7
+          docker pull chrislusf/seaweedfs:4.58@sha256:f26673b1a6c7545d8b68f70513ebe07b71d2c5d1173357039e5b679bcb5ea168
           docker pull postgres:17-alpine
       - run: >-
           dotnet test CistaNAS.StorageTests/CistaNAS.StorageTests.csproj
           --logger "console;verbosity=normal"
           --logger "trx;LogFileName=storage.trx" --results-directory artifacts/test-results
+      - name: Verify the SeaweedFS Compose bucket survives container replacement
+        env:
+          SEAWEEDFS_ACCESS_KEY: cistanas-compose-access
+          SEAWEEDFS_SECRET_KEY: cistanas-compose-secret-not-for-deployment
+        run: |
+          compose=(docker compose -p cistanas-seaweedfs-ci -f docker-compose.yml -f docker-compose.seaweedfs.yml)
+          cleanup() {
+            "${compose[@]}" logs seaweedfs >&2 || true
+            "${compose[@]}" down --volumes || true
+          }
+          trap cleanup EXIT
+          "${compose[@]}" up -d seaweedfs
+          "${compose[@]}" run --rm --no-deps seaweedfs-ready
+          probe() {
+            "${compose[@]}" run --rm --no-deps seaweedfs-ready "$1"
+          }
+          probe 'printf "persistent SeaweedFS fixture" >/tmp/value; aws --endpoint-url http://seaweedfs:8333 s3api put-object --bucket cistanas --key ci/restart --body /tmp/value'
+          "${compose[@]}" up -d --force-recreate seaweedfs
+          "${compose[@]}" run --rm --no-deps seaweedfs-ready
+          probe 'aws --endpoint-url http://seaweedfs:8333 s3api get-object --bucket cistanas --key ci/restart /tmp/value && test "$(cat /tmp/value)" = "persistent SeaweedFS fixture"'
+      - name: Run the same S3 regressions against SeaweedFS
+        env:
+          CISTANAS_TEST_SEAWEEDFS: "1"
+          SEAWEEDFS_ACCESS_KEY: cistanas-ci-access
+          SEAWEEDFS_SECRET_KEY: cistanas-ci-secret-not-for-deployment
+        run: >-
+          dotnet test CistaNAS.StorageTests/CistaNAS.StorageTests.csproj --no-build
+          --filter "FullyQualifiedName~RustFsStorageE2ETests"
+          --logger "console;verbosity=normal"
+          --logger "trx;LogFileName=seaweedfs.trx" --results-directory artifacts/test-results
       - name: Container diagnostics
         if: failure()
         run: docker ps --all
@@ -218,9 +249,12 @@ jobs:
         if: success()
         shell: pwsh
         run: |
-          [xml]$results = Get-Content artifacts/test-results/storage.trx
-          if ([int]$results.TestRun.ResultSummary.Counters.notExecuted -gt 0) {
-            throw 'Container tests were skipped; CI must verify the real storage backends.'
+          foreach ($file in @('storage.trx', 'seaweedfs.trx')) {
+            [xml]$results = Get-Content "artifacts/test-results/$file"
+            $counters = $results.TestRun.ResultSummary.Counters
+            if ([int]$counters.executed -le 0 -or [int]$counters.notExecuted -gt 0) {
+              throw "Container tests did not all execute: $file."
+            }
           }
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         if: always()

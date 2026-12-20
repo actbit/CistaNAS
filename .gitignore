@@ -372,6 +372,7 @@ FodyWeavers.xsd
 
 # CistaNAS runtime data (volumes, users, journals)
 **/data/
+**/data-seaweedfs/
 
 # WASM build artifacts
 publish-wasm-temp/

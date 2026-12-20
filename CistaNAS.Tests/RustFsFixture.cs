@@ -10,8 +10,8 @@ using Microsoft.Extensions.Logging;
 namespace CistaNAS.Tests;
 
 /// <summary>
-/// RustFS コンテナを Aspire に載せて起動するテスト Fixture。
-/// AppHost の ENABLE_RUSTFS 設定で RustFS を起動し、S3 バックエンドで検証する。
+/// Bundled S3 compatibility fixture: defaults to legacy RustFS, with an explicit
+/// SeaweedFS lane that exercises the same application and S3 assertions.
 /// local ストレージ版のテストをS3互換ストレージで検証する構成。
 /// </summary>
 public class RustFsFixture : IAsyncLifetime
@@ -27,10 +27,12 @@ public class RustFsFixture : IAsyncLifetime
 
     public const string DefaultAccessKey = "cistanas-dev-admin";
     public const string DefaultSecretKey = "cistanas-dev-secret-2026";
-    public static string AccessKey => Environment.GetEnvironmentVariable("RUSTFS_ACCESS_KEY") is { Length: > 0 } value
+    private static bool UseSeaweedFs => Environment.GetEnvironmentVariable("CISTANAS_TEST_SEAWEEDFS") == "1";
+    public static string AccessKey => Environment.GetEnvironmentVariable(
+        UseSeaweedFs ? "SEAWEEDFS_ACCESS_KEY" : "RUSTFS_ACCESS_KEY") is { Length: > 0 } value
         ? value
         : DefaultAccessKey;
-    public static string SecretKey => Environment.GetEnvironmentVariable("RUSTFS_SECRET_KEY") is { Length: > 0 } value
+    public static string SecretKey => Environment.GetEnvironmentVariable(UseSeaweedFs ? "SEAWEEDFS_SECRET_KEY" : "RUSTFS_SECRET_KEY") is { Length: > 0 } value
         ? value
         : DefaultSecretKey;
     public const string Username = "admin";
@@ -40,18 +42,21 @@ public class RustFsFixture : IAsyncLifetime
     public async Task InitializeAsync()
     {
         // テスト専用の一時ディレクトリを作成
-        _tempDataRoot = Path.Combine(Path.GetTempPath(), $"cista-rustfs-{Guid.NewGuid():N}");
+        var resourceName = UseSeaweedFs ? "seaweedfs" : "rustfs";
+        _tempDataRoot = Path.Combine(Path.GetTempPath(), $"cista-{resourceName}-{Guid.NewGuid():N}");
 
-        // ENABLE_RUSTFS=true を渡して AppHost を起動 → AppHost 側で RustFS コンテナが立ち上がる
+        string[] args = UseSeaweedFs
+            ? ["--ENABLE_RUSTFS", "false", "--ENABLE_SEAWEEDFS", "true",
+                "--SEAWEEDFS_BUCKET", Bucket]
+            : ["--ENABLE_SEAWEEDFS", "false", "--ENABLE_RUSTFS", "true"];
         var builder = await DistributedApplicationTestingBuilder
-            .CreateAsync<Projects.CistaNAS_AppHost>(args: ["--ENABLE_RUSTFS", "true"]);
-        // Development keeps rustfs-data across launches. Integration tests must
-        // use the disposable container layer instead of sharing that volume.
-        var rustfs = builder.Resources.OfType<ContainerResource>().Single(r => r.Name == "rustfs");
-        foreach (var mount in rustfs.Annotations.OfType<ContainerMountAnnotation>()
+            .CreateAsync<Projects.CistaNAS_AppHost>(args: args);
+        // Never share a development or legacy data volume with integration tests.
+        var storage = builder.Resources.OfType<ContainerResource>().Single(r => r.Name == resourceName);
+        foreach (var mount in storage.Annotations.OfType<ContainerMountAnnotation>()
             .Where(m => m.Target == "/data").ToArray())
-            rustfs.Annotations.Remove(mount);
-        builder.CreateResourceBuilder(rustfs).WithContainerRuntimeArgs("--label", _containerLabel);
+            storage.Annotations.Remove(mount);
+        builder.CreateResourceBuilder(storage).WithContainerRuntimeArgs("--label", _containerLabel);
         builder.Services.AddLogging(logging => logging.AddConsole().SetMinimumLevel(LogLevel.Information));
 
         // webfrontend の DataRoot とバケット名をテスト用に上書き
@@ -75,10 +80,10 @@ public class RustFsFixture : IAsyncLifetime
         using var startup = new CancellationTokenSource(startupTimeout);
         await _app.StartAsync(startup.Token);
         await _app.Services.GetRequiredService<ResourceNotificationService>()
-            .WaitForResourceHealthyAsync("rustfs", startup.Token);
+            .WaitForResourceHealthyAsync(resourceName, startup.Token);
 
-        // RustFS の動的エンドポイントを取得してバケット作成
-        RustFsEndpoint = _app.GetEndpoint("rustfs", "s3").ToString();
+        // Verify the authenticated S3 endpoint, not just the HTTP health probe.
+        RustFsEndpoint = _app.GetEndpoint(resourceName, "s3").ToString();
         await EnsureBucketAsync(RustFsEndpoint, startup.Token);
 
         // HTTPS エンドポイントを取得（HTTP は HTTPS へリダイレクトされ Auth ヘッダーが剥がれる）
@@ -108,7 +113,7 @@ public class RustFsFixture : IAsyncLifetime
         Api.SetToken(Token);
     }
 
-    /// <summary>RustFS にテスト用バケットを作成（既存なら何もしない）。</summary>
+    /// <summary>Ensure the fixture starts with an empty bucket.</summary>
     private static async Task EnsureBucketAsync(string endpoint, CancellationToken ct)
     {
         var config = new AmazonS3Config

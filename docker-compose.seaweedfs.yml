@@ -1,0 +1,53 @@
+# Fresh installations only. Keep docker-compose.s3.yml for existing RustFS data.
+# docker compose -p cistanas-seaweedfs -f docker-compose.yml -f docker-compose.seaweedfs.yml up -d
+services:
+  cistanas:
+    volumes:
+      - cista-seaweedfs-data:/app/data
+    environment:
+      CistaNas__Storage__Provider: s3
+      CistaNas__Storage__BucketOrContainer: cistanas
+      CistaNas__Storage__RegionOrConnectionString: us-east-1
+      CistaNas__Storage__EndpointOverride: http://seaweedfs:8333
+      CistaNas__Storage__VolumeDataPath: /app/data
+      AWS_ACCESS_KEY_ID: ${SEAWEEDFS_ACCESS_KEY:?Set SEAWEEDFS_ACCESS_KEY}
+      AWS_SECRET_ACCESS_KEY: ${SEAWEEDFS_SECRET_KEY:?Set SEAWEEDFS_SECRET_KEY}
+    depends_on:
+      seaweedfs-ready:
+        condition: service_completed_successfully
+
+  seaweedfs:
+    image: chrislusf/seaweedfs:4.58@sha256:f26673b1a6c7545d8b68f70513ebe07b71d2c5d1173357039e5b679bcb5ea168
+    command: ["mini", "-dir=/data", "-s3.port=8333", "-bucket=cistanas", "-s3.autoCreateBucket=false"]
+    environment:
+      AWS_ACCESS_KEY_ID: ${SEAWEEDFS_ACCESS_KEY:?Set SEAWEEDFS_ACCESS_KEY}
+      AWS_SECRET_ACCESS_KEY: ${SEAWEEDFS_SECRET_KEY:?Set SEAWEEDFS_SECRET_KEY}
+    volumes:
+      - seaweedfs-data:/data
+    # Do not publish the S3, filer, master or volume server ports.
+
+  seaweedfs-ready:
+    image: amazon/aws-cli:2
+    depends_on:
+      seaweedfs:
+        condition: service_started
+    environment:
+      AWS_ACCESS_KEY_ID: ${SEAWEEDFS_ACCESS_KEY:?Set SEAWEEDFS_ACCESS_KEY}
+      AWS_SECRET_ACCESS_KEY: ${SEAWEEDFS_SECRET_KEY:?Set SEAWEEDFS_SECRET_KEY}
+      AWS_DEFAULT_REGION: us-east-1
+      AWS_MAX_ATTEMPTS: '1'
+    entrypoint: ["/bin/sh", "-ec"]
+    command:
+      - |
+        for attempt in $$(seq 1 30); do
+          if aws --endpoint-url http://seaweedfs:8333 --cli-connect-timeout 2 --cli-read-timeout 3 s3api head-bucket --bucket cistanas; then
+            exit 0
+          fi
+          sleep 2
+        done
+        echo 'SeaweedFS did not make the configured bucket available' >&2
+        exit 1
+
+volumes:
+  cista-seaweedfs-data:
+  seaweedfs-data:
