@@ -113,15 +113,31 @@ public sealed partial class VolumeService : IAsyncDisposable
     /// </summary>
     public async Task<(IDisposable IoGuard, Stream Stream, VolumeHeader Header)> GetMountedForIoAsync(string name, CancellationToken ct = default)
     {
-        // バックアップが mount/lock と競合しないよう、IoTracker への登録まで
-        // backupGate の内側で行う。登録後は gate を解放して通常I/Oを継続する。
+        var (guard, volume) = await TrackMountedIoAsync(name, ct);
+        return (guard, volume.Stream, volume.Header);
+    }
+
+    // Ordinary chunk mutations do not use volume.dat, but must drain before backup
+    // and keep their existing volume keys alive through catalog publication and cleanup.
+    internal async Task<(IDisposable IoGuard, VolumeHeader Header, byte[]? MasterKey)> GetMountedKeysForIoAsync(
+        string name, CancellationToken ct)
+    {
+        var (guard, volume) = await TrackMountedIoAsync(name, ct, keyAccess: true);
+        return (guard, volume.Header, volume.MasterKey);
+    }
+
+    private async Task<(IDisposable Guard, MountedVolume Volume)> TrackMountedIoAsync(
+        string name, CancellationToken ct, bool keyAccess = false)
+    {
+        // Registration shares the backup gate; actual I/O does not hold it.
         await _backupGate.WaitAsync(ct);
         try
         {
             if (!_mounted.TryGetValue(name, out var mv))
-                throw new VolumeException($"ボリューム '{name}' はマウントされていません。");
+                throw new VolumeException($"ボリューム '{name}' はマウントされていません。")
+                    { IsNotMounted = keyAccess };
             var guard = await mv.IoTracker.EnterAsync(ct);
-            return (guard, mv.Stream, mv.Header);
+            return (guard, mv);
         }
         finally
         {
@@ -492,7 +508,10 @@ public sealed partial class VolumeService : IAsyncDisposable
                 _activeCount--;
                 shouldSignal = _activeCount == 0;
                 if (shouldSignal)
+                {
                     _zeroTcs?.TrySetResult(null);
+                    _zeroTcs = null;
+                }
             }
         }
 
