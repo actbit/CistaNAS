@@ -238,7 +238,7 @@ public static class ServiceCollectionExtensions
         var storage = cista.Storage;
         return storage.Provider.ToLowerInvariant() switch
         {
-            "local" => new LocalStorageProvider(cista.DataRoot),
+            "local" => new LocalStorageProvider(cista.DataRoot, storage.EnableImmutableCreate),
             "s3" => CreateS3Provider(storage),
             "azureblob" => CreateAzureBlobProvider(storage),
             "gcs" => CreateGcsProvider(storage),
@@ -255,7 +255,7 @@ public static class ServiceCollectionExtensions
             throw new InvalidOperationException(
                 "S3 provider requires AWSSDK.S3 NuGet package. Install: dotnet add package AWSSDK.S3");
         return (IStorageProvider)Activator.CreateInstance(type, s.BucketOrContainer, s.RegionOrConnectionString,
-            s.EndpointOverride, s.PathPrefix, s.S3ConditionalRequests)!;
+            s.EndpointOverride, s.PathPrefix, s.S3ConditionalRequests, s.EnableImmutableCreate)!;
     }
 
     private static IStorageProvider CreateAzureBlobProvider(StorageOptions s)

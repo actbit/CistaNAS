@@ -177,6 +177,9 @@ public sealed class StorageOptions
     /// </summary>
     public S3ConditionalRequestOptions S3ConditionalRequests { get; set; } = new();
 
+    /// <summary>Opt in to immutable writes on supported local filesystems or canonical AWS S3 only.</summary>
+    public bool EnableImmutableCreate { get; set; }
+
     /// <summary>
     /// ローカルデータおよびクラウドSQLite復旧DBのローカルパス。null の場合は DataRoot を使用。
     /// クラウドDBデプロイでは永続ボリュームマウントパス（例: /app/data）を必ず指定。
