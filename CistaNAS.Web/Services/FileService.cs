@@ -359,7 +359,8 @@ public sealed partial class FileService
     private async Task<FileMetadata> PatchChunkedAsync(string volumeName, string fileName,
         IReadOnlyList<FilePatchRange> ranges, Stream content, long contentLength, CancellationToken ct, Guid? expectedEntryId = null, long? minimumExistingLength = null, long? expectedExistingLength = null)
     {
-        var (header, masterKey) = _volumeService.GetMountedKeys(volumeName);
+        var (ioGuard, header, masterKey) = await _volumeService.GetMountedKeysForIoAsync(volumeName, ct);
+        using var trackedIo = ioGuard;
         int chunkSize = header.EffectiveServerChunkSize;
         int sectorSize = header.EffectiveSectorSize;
         var algorithm = header.EffectiveCipherAlgorithm;
@@ -573,19 +574,21 @@ public sealed partial class FileService
     private async Task<FileMetadata> UploadChunkedAsync(string volumeName, string fileName, Stream content, long contentLength,
         string? expectedEntityTag, CancellationToken ct, Guid? expectedEntryId)
     {
+        // Match PATCH and DELETE: register I/O before taking any per-file gate.
+        var (ioGuard, header, masterKey) = await _volumeService.GetMountedKeysForIoAsync(volumeName, ct);
+        using var trackedIo = ioGuard;
         // ロック順序: fileGate → catLock（デッドロック防止）
         var gate = _fileGates.GetOrAdd((volumeName, fileName), _ => new AsyncFileGate());
         using (await gate.EnterWriteAsync(ct))
         {
-            return await UploadChunkedInternalAsync(volumeName, fileName, content, contentLength, expectedEntityTag, ct, expectedEntryId);
+            return await UploadChunkedInternalAsync(volumeName, fileName, content, contentLength, expectedEntityTag, ct, expectedEntryId, header, masterKey);
         }
     }
 
     /// <summary>チャンクモードのアップロード本体。</summary>
     private async Task<FileMetadata> UploadChunkedInternalAsync(string volumeName, string fileName, Stream content, long contentLength,
-        string? expectedEntityTag, CancellationToken ct, Guid? expectedEntryId)
+        string? expectedEntityTag, CancellationToken ct, Guid? expectedEntryId, VolumeHeader header, byte[]? masterKey)
     {
-        var (header, masterKey) = _volumeService.GetMountedKeys(volumeName);
         int chunkSize = header.EffectiveServerChunkSize;
 
         // ジャーナル: 書き込み前
@@ -907,6 +910,10 @@ public sealed partial class FileService
     public async Task DeleteAsync(string volumeName, string fileName, CancellationToken ct = default)
     {
         bool isChunkMode = _volumeService.IsChunkMode(volumeName);
+        // Register before the file and catalog gates, through final chunk cleanup.
+        using var chunkIo = isChunkMode
+            ? (await _volumeService.GetMountedKeysForIoAsync(volumeName, ct)).IoGuard
+            : null;
 
         // ロック順序: fileGate → catLock（デッドロック防止）
         var gate = _fileGates.GetOrAdd((volumeName, fileName), _ => new AsyncFileGate());
