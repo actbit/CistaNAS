@@ -1,0 +1,179 @@
+using System.Net;
+using System.Net.Http.Headers;
+using System.Net.Http.Json;
+using System.Text;
+using System.Text.Json;
+using CistaNAS.Shared.Crypto.V8;
+
+namespace CistaNAS.Client.Api;
+
+public enum V8SigningIdentityRegistration
+{
+    Created,
+    AlreadyRegistered,
+    Conflict,
+}
+
+/// <summary>The signed-in account's public V8 identity state. It is not an independently confirmed contact pin.</summary>
+public sealed class V8OwnSigningIdentity
+{
+    internal V8OwnSigningIdentity(object session, Guid deploymentId, string userId, V8IdentityEnrollment? enrollment)
+        => (Session, DeploymentId, UserId, Enrollment) = (session, deploymentId, userId, enrollment);
+
+    internal object Session { get; }
+    public Guid DeploymentId { get; }
+    public string UserId { get; }
+    public V8IdentityEnrollment? Enrollment { get; }
+}
+
+/// <summary>
+/// Per-login HTTPS client for optional V8 identity enrollment. Create with the current server origin
+/// and bearer token; dispose on logout, token change, or server switch. No requests are redirected.
+/// </summary>
+public sealed class CistaNasV8SigningIdentityClient : IDisposable
+{
+    private const string Path = "/api/v8/signing-identity";
+    private const int MaxBodyBytes = 16 * 1024;
+    private static readonly JsonSerializerOptions JsonOptions = new(JsonSerializerDefaults.Web);
+    private static readonly UTF8Encoding StrictUtf8 = new(false, true);
+    private readonly object _session = new();
+    private readonly Uri _endpoint;
+    private readonly HttpClient _http;
+    private AuthenticationHeaderValue? _authorization;
+
+    public CistaNasV8SigningIdentityClient(Uri origin, string accessToken) : this(origin, accessToken, null) { }
+
+    internal CistaNasV8SigningIdentityClient(Uri origin, string accessToken, HttpMessageHandler? handler)
+    {
+        ArgumentNullException.ThrowIfNull(origin);
+        if (!origin.IsAbsoluteUri || !string.Equals(origin.Scheme, Uri.UriSchemeHttps, StringComparison.Ordinal)
+            || origin.Host.Length == 0 || origin.UserInfo.Length != 0 || origin.AbsolutePath != "/"
+            || origin.Query.Length != 0 || origin.Fragment.Length != 0)
+            throw new ArgumentException("A V8 HTTPS server origin with no credentials, path, query, or fragment is required.", nameof(origin));
+        ArgumentException.ThrowIfNullOrWhiteSpace(accessToken);
+
+        _endpoint = new Uri(origin, Path);
+        _authorization = new AuthenticationHeaderValue("Bearer", accessToken);
+        _http = new HttpClient(handler ?? CreateWireHandler())
+        {
+            MaxResponseContentBufferSize = MaxBodyBytes,
+            Timeout = TimeSpan.FromSeconds(30),
+        };
+    }
+
+    internal static HttpClientHandler CreateWireHandler() => new() { AllowAutoRedirect = false, UseCookies = false };
+
+    /// <summary>Returns null if the optional API is unavailable (404 or a 200 HTML SPA fallback).
+    /// A 200 JSON result can instead represent a supported account that has not enrolled.</summary>
+    public async Task<V8OwnSigningIdentity?> GetOwnAsync(CancellationToken ct = default)
+    {
+        using var request = CreateRequest(HttpMethod.Get);
+        using var response = await _http.SendAsync(request, ct).ConfigureAwait(false);
+        var mediaType = response.Content.Headers.ContentType?.MediaType;
+        if (response.StatusCode == HttpStatusCode.NotFound ||
+            (response.StatusCode == HttpStatusCode.OK && string.Equals(mediaType, "text/html", StringComparison.OrdinalIgnoreCase)))
+            return null;
+        if (response.StatusCode != HttpStatusCode.OK)
+            throw UnexpectedStatus(response.StatusCode);
+        if (!string.Equals(mediaType, "application/json", StringComparison.OrdinalIgnoreCase))
+            throw new InvalidDataException("Unexpected content type for the V8 signing identity.");
+
+        // Test for the explicit nullable property: missing and null are not interchangeable.
+        using var json = JsonDocument.Parse(await response.Content.ReadAsByteArrayAsync(ct).ConfigureAwait(false));
+        if (json.RootElement.ValueKind != JsonValueKind.Object
+            || !json.RootElement.TryGetProperty("enrollment", out _))
+            throw new InvalidDataException("Missing V8 signing identity response fields.");
+        var payload = json.RootElement.Deserialize<OwnResponse>(JsonOptions);
+        if (payload is null || payload.DeploymentId == Guid.Empty || !IsUserId(payload.UserId)
+            || (payload.Enrollment is not null &&
+                !V8IdentityEnrollmentProof.Verify(payload.Enrollment, payload.DeploymentId, payload.UserId)))
+            throw new InvalidDataException("Invalid V8 signing identity response.");
+
+        return new V8OwnSigningIdentity(_session, payload.DeploymentId, payload.UserId!, payload.Enrollment);
+    }
+
+    /// <summary>Generates a new public enrollment locally; no HTTP request and no secret is retained.
+    /// The caller owns the original UTF-8 passphrase buffer and must clear it in a finally block.</summary>
+    public V8IdentityEnrollment PrepareEnrollment(V8OwnSigningIdentity state, ReadOnlySpan<byte> passphraseUtf8)
+    {
+        RequireCurrentState(state);
+        if (state.Enrollment is not null)
+            throw new InvalidOperationException("The V8 signing identity is already enrolled and cannot be replaced.");
+        return V8CommunicationIdentity.CreateEnrollment(passphraseUtf8, V8CommunicationIdentity.CreateSalt(),
+            V8CommunicationIdentity.DerivationVersion, state.DeploymentId, state.UserId);
+    }
+
+    /// <summary>Sends only public first-enrollment metadata and its signature. No retries, redirects,
+    /// credential transfer, or fallback to another API are performed.</summary>
+    public async Task<V8SigningIdentityRegistration> PutOwnAsync(V8OwnSigningIdentity state,
+        V8IdentityEnrollment enrollment, CancellationToken ct = default)
+    {
+        RequireCurrentState(state);
+        var publicEnrollment = SnapshotPublicEnrollment(enrollment);
+        if (!V8IdentityEnrollmentProof.Verify(publicEnrollment, state.DeploymentId, state.UserId))
+            throw new ArgumentException("The V8 enrollment does not match this session's account.", nameof(enrollment));
+        using var request = CreateRequest(HttpMethod.Put);
+        request.Content = JsonContent.Create(publicEnrollment, options: JsonOptions);
+        using var response = await _http.SendAsync(request, ct).ConfigureAwait(false);
+        return response.StatusCode switch
+        {
+            HttpStatusCode.Created => V8SigningIdentityRegistration.Created,
+            HttpStatusCode.NoContent => V8SigningIdentityRegistration.AlreadyRegistered,
+            HttpStatusCode.Conflict => V8SigningIdentityRegistration.Conflict,
+            _ => throw UnexpectedStatus(response.StatusCode),
+        };
+    }
+
+    private static V8IdentityEnrollment SnapshotPublicEnrollment(V8IdentityEnrollment enrollment)
+    {
+        ArgumentNullException.ThrowIfNull(enrollment);
+        // Enforce the ML-DSA-65 and v1 salt sizes before copying caller-owned public arrays.
+        if (enrollment.Card?.SigningPublicKey?.Length != 1952
+            || enrollment.Signature?.Length != 3309 || enrollment.Salt?.Length != V8CommunicationIdentity.SaltSize)
+            throw new ArgumentException("Malformed V8 enrollment.", nameof(enrollment));
+        return enrollment with
+        {
+            Card = enrollment.Card with { SigningPublicKey = enrollment.Card.SigningPublicKey.ToArray() },
+            Salt = enrollment.Salt.ToArray(),
+            Signature = enrollment.Signature.ToArray(),
+        };
+    }
+
+    private void RequireCurrentState(V8OwnSigningIdentity state)
+    {
+        ObjectDisposedException.ThrowIf(Volatile.Read(ref _authorization) is null, this);
+        ArgumentNullException.ThrowIfNull(state);
+        if (!ReferenceEquals(state.Session, _session))
+            throw new ArgumentException("The V8 identity state belongs to another login session.", nameof(state));
+    }
+
+    private HttpRequestMessage CreateRequest(HttpMethod method)
+    {
+        var authorization = Volatile.Read(ref _authorization);
+        ObjectDisposedException.ThrowIf(authorization is null, this);
+        var request = new HttpRequestMessage(method, _endpoint);
+        request.Headers.Authorization = authorization;
+        request.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("application/json"));
+        request.Headers.CacheControl = new CacheControlHeaderValue { NoStore = true };
+        return request;
+    }
+
+    private static bool IsUserId(string? userId)
+    {
+        if (userId is null || userId.Length is < 1 or > 256 || string.IsNullOrWhiteSpace(userId))
+            return false;
+        try { return StrictUtf8.GetByteCount(userId) <= 256; }
+        catch (EncoderFallbackException) { return false; }
+    }
+
+    private static HttpRequestException UnexpectedStatus(HttpStatusCode status)
+        => new($"Unexpected V8 signing identity HTTP status {(int)status}.", null, status);
+
+    public void Dispose()
+    {
+        Interlocked.Exchange(ref _authorization, null);
+        _http.Dispose();
+    }
+
+    private sealed record OwnResponse(Guid DeploymentId, string? UserId, V8IdentityEnrollment? Enrollment);
+}
