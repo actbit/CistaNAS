@@ -21,6 +21,14 @@ public interface IStorageProvider
         return true;
     }
 
+    /// <summary>Explicitly enabled no-replace object publication, independent of existing overwrite paths.</summary>
+    bool SupportsImmutableCreate => false;
+
+    /// <summary>Publish an object once. False means the key already exists, never that its content matches.
+    /// Caller owns the stream. Errors/cancellation can leave the result unknown; never retry via overwrite.</summary>
+    Task<bool> TryCreateImmutableAsync(string blobPath, Stream content, CancellationToken ct = default)
+        => throw new NotSupportedException("Immutable object creation is not enabled on this storage provider.");
+
     Task WriteAsync(string blobPath, Stream content, CancellationToken ct = default);
     Task WriteAtomicAsync(string blobPath, Stream content, CancellationToken ct = default);
     Task DeleteAsync(string blobPath, CancellationToken ct = default);

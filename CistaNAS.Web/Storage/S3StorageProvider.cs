@@ -17,6 +17,7 @@ public sealed class S3StorageProvider : IStorageProvider, IAsyncDisposable
     private readonly string _prefix;
     private readonly S3ConditionalRequestOptions _conditionalRequests;
     public string RecoveryIdentity { get; }
+    public bool SupportsImmutableCreate { get; }
     private static readonly TimeSpan LockLease = TimeSpan.FromMinutes(5);
 
     public S3StorageProvider(string bucket, string region, string? endpointOverride, string? pathPrefix)
@@ -30,8 +31,13 @@ public sealed class S3StorageProvider : IStorageProvider, IAsyncDisposable
         IAmazonS3? client)
         : this(bucket, region, endpointOverride, pathPrefix, client, null) { }
 
+    public S3StorageProvider(string bucket, string region, string? endpointOverride, string? pathPrefix,
+        S3ConditionalRequestOptions? conditionalRequests, bool enableImmutableCreate)
+        : this(bucket, region, endpointOverride, pathPrefix, null, conditionalRequests, enableImmutableCreate) { }
+
     internal S3StorageProvider(string bucket, string region, string? endpointOverride, string? pathPrefix,
-        IAmazonS3? client, S3ConditionalRequestOptions? conditionalRequests)
+        IAmazonS3? client, S3ConditionalRequestOptions? conditionalRequests, bool enableImmutableCreate = false,
+        bool isolatedImmutableFixture = false)
     {
         _bucket = bucket;
         _prefix = NormalizePrefix(pathPrefix);
@@ -46,6 +52,12 @@ public sealed class S3StorageProvider : IStorageProvider, IAsyncDisposable
         };
         if (!string.IsNullOrEmpty(endpointOverride))
             config.ServiceURL = endpointOverride;
+        // A compatible endpoint may ignore conditional headers. Require the SDK's
+        // existing config to ignore URL overrides (e.g. AWS_IGNORE_CONFIGURED_ENDPOINT_URLS=true),
+        // rather than rewriting the configuration of existing storage operations.
+        SupportsImmutableCreate = enableImmutableCreate && _conditionalRequests.PutIfNoneMatch
+            && ((string.IsNullOrEmpty(endpointOverride) && client is null && config.IgnoreConfiguredEndpointUrls)
+                || isolatedImmutableFixture);
 
         string destination = string.IsNullOrEmpty(endpointOverride)
             ? "aws:" + config.RegionEndpoint.SystemName
@@ -88,6 +100,39 @@ public sealed class S3StorageProvider : IStorageProvider, IAsyncDisposable
         {
             return false;
         }
+    }
+
+    public async Task<bool> TryCreateImmutableAsync(string blobPath, Stream content, CancellationToken ct = default)
+    {
+        if (!SupportsImmutableCreate) throw new NotSupportedException("Immutable S3 object creation is not enabled.");
+        ArgumentException.ThrowIfNullOrEmpty(blobPath);
+        ArgumentNullException.ThrowIfNull(content);
+        if (!content.CanSeek || content.Position != 0)
+            throw new ArgumentException("Immutable S3 PUT requires a seekable stream positioned at zero.", nameof(content));
+        ct.ThrowIfCancellationRequested();
+
+        try
+        {
+            // Single PUT only; no TransferUtility multipart path or unconditional retry.
+            var response = await _client.PutObjectAsync(new PutObjectRequest
+            {
+                BucketName = _bucket,
+                Key = FullPath(blobPath),
+                InputStream = content,
+                IfNoneMatch = "*",
+                AutoCloseStream = false,
+                AutoResetStreamPosition = true,
+            }, ct);
+            if (response.HttpStatusCode != System.Net.HttpStatusCode.OK)
+                throw new IOException("Immutable S3 PUT returned an unexpected response.");
+            return true;
+        }
+        catch (AmazonS3Exception ex) when (ex.StatusCode == System.Net.HttpStatusCode.PreconditionFailed)
+        {
+            return false;
+        }
+        // A 409 or lost acknowledgement is not proof either way. Caller must reconcile
+        // the existing object with its own expected digest before advancing metadata.
     }
 
     public async Task WriteAsync(string blobPath, Stream content, CancellationToken ct = default)
