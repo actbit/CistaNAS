@@ -1,4 +1,5 @@
 """Synthetic byte roundtrip against a disposable local CI app."""
+from contextlib import closing
 import hashlib
 import http.client
 import json
@@ -20,7 +21,7 @@ def request(method, path, statuses, data=None, headers=None):
     if isinstance(data, dict):
         headers["Content-Type"] = "application/json"
         data = json.dumps(data).encode()
-    with http.client.HTTPConnection("127.0.0.1", 8080, timeout=45) as conn:
+    with closing(http.client.HTTPConnection("127.0.0.1", 8080, timeout=45)) as conn:
         conn.request(method, path, data, headers)
         reply = conn.getresponse()
         body = reply.read()
