@@ -29,6 +29,10 @@ public static class V8SlotGroupKeyEnvelope
     public const int SlotPublicKeySize = 22696;
     public const int EnvelopeSize = CiphertextOffset + KeySize + TagSize;
 
+    /// <summary>Public wire framing only: neither a signature check nor ciphertext authentication.</summary>
+    public static bool HasSupportedShape(ReadOnlySpan<byte> envelope)
+        => envelope.Length == EnvelopeSize && envelope.StartsWith(Header);
+
     /// <summary>Verifies the independently pinned recipient policy before wrapping. Only the recipient's
     /// public keys are required; the recipient need not be online. The owner must separately sign the
     /// returned attachment with their communication identity before publishing it.</summary>
@@ -79,7 +83,7 @@ public static class V8SlotGroupKeyEnvelope
         byte[] slotEncryptionPublicKey, V8SlotAttachment attachment, byte[] attachmentSignature, byte[] ownerSigningPublicKey)
     {
         ArgumentNullException.ThrowIfNull(attachment);
-        if (attachment.EncryptedKeyEnvelope?.Length != EnvelopeSize || !attachment.EncryptedKeyEnvelope.AsSpan().StartsWith(Header)
+        if (!HasSupportedShape(attachment.EncryptedKeyEnvelope)
             || attachment.SlotPolicySha256?.Length != HashSize || attachmentSignature?.Length != V8SlotSignatures.SignatureLength
             || ownerSigningPublicKey?.Length != V8SlotSignatures.PublicKeyLength)
             throw new CryptographicException("Invalid V8 GroupKey attachment.");
@@ -94,7 +98,7 @@ public static class V8SlotGroupKeyEnvelope
             EncryptedKeyEnvelope = attachment.EncryptedKeyEnvelope.ToArray(),
         };
         var envelope = attachment.EncryptedKeyEnvelope.AsSpan();
-        if (!envelope.StartsWith(Header)
+        if (!HasSupportedShape(envelope)
             || !string.Equals(attachment.OwnerId, scope.OwnerId, StringComparison.Ordinal)
             || !V8SlotSignatures.VerifyAttachment(policy, evidence.PolicySignature, trustedRecipient,
                 evidence.RecipientSigningPublicKey, attachment, attachmentSignature.ToArray(), ownerSigningPublicKey.ToArray(),
