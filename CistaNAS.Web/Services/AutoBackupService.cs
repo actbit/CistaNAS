@@ -290,7 +290,7 @@ public sealed class AutoBackupService : BackgroundService
 
             ct.ThrowIfCancellationRequested();
             Directory.Move(staging, finalPath);
-            await PruneSnapshotsAsync(destination, ct);
+            await PruneSnapshotsAsync(destination, manifest.StorageIdentity, ct);
 
             return new BackupResult(objectCount, totalBytes, databaseIncluded, finalName);
         }
@@ -425,7 +425,7 @@ public sealed class AutoBackupService : BackgroundService
         stream.Flush(flushToDisk: true);
     }
 
-    private async Task PruneSnapshotsAsync(string destination, CancellationToken ct)
+    private async Task PruneSnapshotsAsync(string destination, string storageIdentity, CancellationToken ct)
     {
         var snapshots = new List<(string Path, DateTimeOffset CreatedAt)>();
         foreach (string directory in Directory.EnumerateDirectories(destination))
@@ -441,7 +441,11 @@ public sealed class AutoBackupService : BackgroundService
             {
                 await using var stream = File.OpenRead(manifestPath);
                 var manifest = await JsonSerializer.DeserializeAsync<BackupManifest>(stream, JsonOptions, ct);
-                if (manifest is not null && manifest.FormatVersion == ManifestVersion)
+                // A restore may create an independent storage destination while reusing
+                // the same backup directory. Retention cannot delete another store's history.
+                if (manifest is not null
+                    && manifest.FormatVersion == ManifestVersion
+                    && string.Equals(manifest.StorageIdentity, storageIdentity, StringComparison.Ordinal))
                     snapshots.Add((directory, manifest.CreatedAt));
             }
             catch (Exception ex) when (ex is JsonException or IOException or UnauthorizedAccessException)

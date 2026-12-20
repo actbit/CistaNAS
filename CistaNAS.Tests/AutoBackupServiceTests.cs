@@ -1,5 +1,6 @@
 using System.Security.Cryptography;
 using System.Text.Json;
+using System.Text.Json.Nodes;
 using CistaNAS.Web.Configuration;
 using CistaNAS.Web.Services;
 using CistaNAS.Web.Storage;
@@ -161,6 +162,95 @@ public sealed class AutoBackupServiceTests
             Assert.Single(snapshots);
             Assert.Equal("two"u8.ToArray(),
                 await File.ReadAllBytesAsync(Path.Combine(snapshots[0], "objects", "marker.txt")));
+        }
+        finally
+        {
+            DeleteDirectory(root);
+        }
+    }
+
+    [Fact]
+    public async Task RunOnce_PrunesOnlyMatchingStorageIdentityInSharedBackupDirectory()
+    {
+        string root = CreateTempDirectory();
+        try
+        {
+            string sourceRoot = Path.Combine(root, "source");
+            string recoveryRoot = Path.Combine(root, "recovery");
+            string backups = Path.Combine(root, "backups");
+            var source = new LocalStorageProvider(sourceRoot);
+            var recovery = new LocalStorageProvider(recoveryRoot);
+            Assert.NotEqual(source.RecoveryIdentity, recovery.RecoveryIdentity);
+            using var provider = new ServiceCollection().BuildServiceProvider();
+
+            AutoBackupService Create(LocalStorageProvider storage, string dataRoot) => new(storage,
+                Options.Create(new CistaNasOptions
+                {
+                    DataRoot = dataRoot,
+                    Storage = new StorageOptions { Provider = "local" },
+                    Backup = new BackupOptions
+                    {
+                        Enabled = true,
+                        DestinationPath = backups,
+                        RetentionCount = 1,
+                        IncludeDatabase = false,
+                        VerifyAfterWrite = true,
+                    },
+                }), provider, NullLogger<AutoBackupService>.Instance);
+
+            using var sourceBackup = Create(source, sourceRoot);
+            byte[] original = "source-history"u8.ToArray();
+            using (var input = new MemoryStream(original))
+                await source.WriteAtomicAsync("marker.txt", input);
+            await sourceBackup.RunOnceAsync();
+            string sourceSnapshot = Assert.Single(Directory.GetDirectories(backups));
+            string sourceManifestPath = Path.Combine(sourceSnapshot, "manifest.json");
+            byte[] sourceManifest = await File.ReadAllBytesAsync(sourceManifestPath);
+            Assert.Equal(source.RecoveryIdentity,
+                JsonSerializer.Deserialize<BackupManifest>(sourceManifest)!.StorageIdentity);
+            string sourcePayloadPath = Path.Combine(sourceSnapshot, "objects", "marker.txt");
+            Assert.Equal(original, await File.ReadAllBytesAsync(sourcePayloadPath));
+
+            // A parseable old manifest without an identity cannot prove it belongs to this store.
+            string unscopedSnapshot = Path.Combine(backups, "unscoped");
+            Directory.CreateDirectory(unscopedSnapshot);
+            string unscopedPath = Path.Combine(unscopedSnapshot, "manifest.json");
+            var unscopedManifest = JsonNode.Parse(sourceManifest)!.AsObject();
+            Assert.True(unscopedManifest.Remove(nameof(BackupManifest.StorageIdentity)));
+            await File.WriteAllTextAsync(unscopedPath, unscopedManifest.ToJsonString());
+
+            // Reuse the existing backup destination, like a recovered server on another data root.
+            using var recoveryBackup = Create(recovery, recoveryRoot);
+            using (var restored = File.OpenRead(sourcePayloadPath))
+                await recovery.WriteAtomicAsync("marker.txt", restored);
+            await recoveryBackup.RunOnceAsync();
+            Assert.True(Directory.Exists(sourceSnapshot), "The first recovery backup pruned the source history.");
+            Assert.True(File.Exists(unscopedPath));
+
+            string olderRecovery = Assert.Single(Directory.GetDirectories(backups)
+                .Where(path => path != sourceSnapshot && path != unscopedSnapshot));
+            string olderManifestPath = Path.Combine(olderRecovery, "manifest.json");
+            var olderManifest = JsonSerializer.Deserialize<BackupManifest>(
+                await File.ReadAllBytesAsync(olderManifestPath))!;
+            Assert.Equal(recovery.RecoveryIdentity, olderManifest.StorageIdentity);
+            // Make the ordering deterministic even on environments with coarse UTC clocks.
+            await File.WriteAllBytesAsync(olderManifestPath, JsonSerializer.SerializeToUtf8Bytes(
+                olderManifest with { CreatedAt = DateTimeOffset.UnixEpoch }));
+
+            byte[] updated = "recovery-history"u8.ToArray();
+            using (var input = new MemoryStream(updated))
+                await recovery.WriteAtomicAsync("marker.txt", input);
+            await recoveryBackup.RunOnceAsync();
+
+            Assert.False(Directory.Exists(olderRecovery));
+            Assert.Equal(sourceManifest, await File.ReadAllBytesAsync(sourceManifestPath));
+            Assert.Equal(original, await File.ReadAllBytesAsync(sourcePayloadPath));
+            Assert.True(File.Exists(unscopedPath));
+            string latest = Assert.Single(Directory.GetDirectories(backups)
+                .Where(path => path != sourceSnapshot && path != unscopedSnapshot));
+            Assert.Equal(recovery.RecoveryIdentity, JsonSerializer.Deserialize<BackupManifest>(
+                await File.ReadAllBytesAsync(Path.Combine(latest, "manifest.json")))!.StorageIdentity);
+            Assert.Equal(updated, await File.ReadAllBytesAsync(Path.Combine(latest, "objects", "marker.txt")));
         }
         finally
         {
