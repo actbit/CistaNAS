@@ -1,0 +1,68 @@
+using System.Text.Json.Serialization;
+using CistaNAS.Shared.Crypto.V8;
+using CistaNAS.Web.Identity;
+using CistaNAS.Web.Services.V8;
+using Microsoft.AspNetCore.Authentication.JwtBearer;
+using Microsoft.AspNetCore.Authorization;
+using Microsoft.AspNetCore.Identity;
+using Microsoft.AspNetCore.Mvc;
+
+namespace CistaNAS.Web.Api;
+
+// Candidate owner control plane only. Do not map in Program until V8 chunk I/O,
+// backup/restore, signed attachment and supported client mount are ready.
+internal static class V8OwnerVolumeEndpoints
+{
+    private const string Route = "/api/v8/owner/volumes";
+
+    [JsonUnmappedMemberHandling(JsonUnmappedMemberHandling.Disallow)]
+    internal sealed record CreateOwnerVolume(V8OwnerPasswordWrap PasswordWrap);
+
+    internal static void MapV8OwnerVolumes(this IEndpointRouteBuilder app, Guid deploymentId)
+    {
+        if (deploymentId == Guid.Empty)
+            throw new ArgumentException("A stable V8 deployment identity is required.", nameof(deploymentId));
+        var routes = app.MapGroup(Route)
+            .RequireAuthorization(new AuthorizeAttribute { AuthenticationSchemes = JwtBearerDefaults.AuthenticationScheme })
+            .RequireRateLimiting("api");
+
+        routes.MapPut("/{volumeId:guid}", async (Guid volumeId, CreateOwnerVolume? request,
+            UserManager<ApplicationUser> accounts, V8SigningIdentityRegistry signing,
+            V8VolumeBootstrap bootstrap, HttpContext ctx) =>
+        {
+            ctx.Response.Headers.CacheControl = "no-store";
+            if (!ctx.Request.IsHttps) return Results.BadRequest(new { code = "v8_https_required" });
+            var owner = await V8SigningIdentityEndpoints.ResolveCurrentAccountAsync(accounts, ctx);
+            if (owner is null) return Results.Unauthorized();
+            if (volumeId == Guid.Empty || !V8OwnerPasswordBootstrap.HasSupportedWrap(request?.PasswordWrap))
+                return Results.BadRequest(new { code = "v8_invalid_volume_bootstrap" });
+            if (await signing.ReadOwnAsync(deploymentId, owner.Id, ctx.RequestAborted) is null)
+                return Results.Conflict(new { code = "v8_signing_identity_required" });
+
+            return (await bootstrap.CreateAsync(deploymentId, owner.Id, volumeId, request!.PasswordWrap,
+                ctx.RequestAborted)) switch
+            {
+                V8BootstrapResult.Created => Results.Created($"{Route}/{volumeId:D}", value: null),
+                V8BootstrapResult.AlreadyCreated => Results.NoContent(),
+                V8BootstrapResult.Conflict => Results.Conflict(new { code = "v8_volume_id_unavailable" }),
+                _ => Results.BadRequest(new { code = "v8_invalid_volume_bootstrap" }),
+            };
+        }).WithMetadata(new RequestSizeLimitAttribute(8 * 1024));
+
+        routes.MapGet("/{volumeId:guid}", async (Guid volumeId, UserManager<ApplicationUser> accounts,
+            V8VolumeBootstrap bootstrap, HttpContext ctx) =>
+        {
+            ctx.Response.Headers.CacheControl = "no-store";
+            if (!ctx.Request.IsHttps) return Results.BadRequest(new { code = "v8_https_required" });
+            var owner = await V8SigningIdentityEndpoints.ResolveCurrentAccountAsync(accounts, ctx);
+            if (owner is null) return Results.Unauthorized();
+            var wrap = await bootstrap.ReadOwnAsync(deploymentId, owner.Id, volumeId, ctx.RequestAborted);
+            return wrap is null ? Results.NotFound() : Results.Ok(new
+            {
+                scope = new V8OwnerBootstrapScope(deploymentId, volumeId, owner.Id,
+                    V8OwnerPasswordBootstrap.ProtocolVersion, V8OwnerPasswordBootstrap.InitialKeyEpoch),
+                passwordWrap = wrap,
+            });
+        });
+    }
+}
