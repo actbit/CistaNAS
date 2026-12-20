@@ -87,7 +87,7 @@ internal sealed class V8EncryptedObjectStaging(V8FileDescriptorStore descriptors
             {
                 uncertainWrite = ex;
             }
-            try { _ = await ReadVerifiedChunkAsync(key, reference, ct); }
+            try { _ = await ReadVerifiedChunkAsync(storage, key, reference, ct); }
             catch (Exception ex) when (uncertainWrite is not null && ex is not OperationCanceledException)
             {
                 throw new IOException("An uncertain V8 object write could not be reconciled.", new AggregateException(uncertainWrite, ex));
@@ -105,17 +105,18 @@ internal sealed class V8EncryptedObjectStaging(V8FileDescriptorStore descriptors
             ? expectedGeneration + 1 : null);
 
     internal async Task<V8StagedEncryptedFile?> ReadOwnAsync(V8FileDekContext scope, string authenticatedOwner,
-        CancellationToken ct = default)
+        long expectedGeneration, CancellationToken ct = default)
     {
-        var descriptor = await descriptors.ReadOwnAsync(scope, authenticatedOwner, ct);
+        var descriptor = await descriptors.ReadCommittedOwnAsync(scope, authenticatedOwner, expectedGeneration, ct);
         if (descriptor?.Manifest is not { } manifest) return null;
         var results = new byte[manifest.Chunks.Length][];
         foreach (var reference in manifest.Chunks)
-            results[reference.Ordinal] = await ReadVerifiedChunkAsync(manifest.Key(scope, reference.Ordinal), reference, ct);
+            results[reference.Ordinal] = await ReadVerifiedChunkAsync(storage, manifest.Key(scope, reference.Ordinal), reference, ct);
         return new(descriptor, results);
     }
 
-    private async Task<byte[]> ReadVerifiedChunkAsync(string key, V8StagedObjectReference reference, CancellationToken ct)
+    internal static async Task<byte[]> ReadVerifiedChunkAsync(IStorageProvider storage, string key,
+        V8StagedObjectReference reference, CancellationToken ct)
     {
         byte[] bytes = new byte[reference.Length];
         // The publicly visible MemoryStream is fixed-capacity, so a mis-sized object cannot

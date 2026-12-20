@@ -13,11 +13,12 @@ internal sealed class V8FileDescriptorStore(AppDbContext db)
 {
     internal const int MaxEncryptedMetadataBytes = 65_536;
 
-    internal async Task<V8FileDescriptor?> ReadOwnAsync(V8FileDekContext scope, string authenticatedOwner,
+    // Diagnostics for metadata-only fixtures; never returns staged file references.
+    internal async Task<V8FileDescriptor?> ReadMetadataOnlyOwnAsync(V8FileDekContext scope, string authenticatedOwner,
         CancellationToken ct = default)
     {
         if (!ValidScope(scope, authenticatedOwner)) return null;
-        var row = await File(scope).AsNoTracking().Where(r => r.KeyEpoch == scope.KeyEpoch
+        var row = await File(scope).AsNoTracking().Where(r => r.KeyEpoch == scope.KeyEpoch && r.ObjectManifest == null
             && r.Volume.OwnerId == authenticatedOwner && !r.Volume.IsRetired
             && r.Volume.ProtocolVersion == V8VolumeBootstrap.ProtocolVersion
             && r.Volume.CatalogRevision.HasValue && r.Volume.OwnerPasswordWrappedGroupKey != null
@@ -27,10 +28,31 @@ internal sealed class V8FileDescriptorStore(AppDbContext db)
             row.KeyEpoch, row.EncodedDek);
         if (!V8FileDekRecords.MatchesForStorage(dek, scope))
             throw new InvalidOperationException("The stored V8 descriptor has invalid key metadata.");
-        var manifest = row.ObjectManifest is null ? null : JsonSerializer.Deserialize<V8StagedObjectManifest>(row.ObjectManifest);
-        if (row.ObjectManifest is not null && !V8StagedObjectManifest.IsValid(manifest))
-            throw new InvalidOperationException("The stored V8 descriptor has invalid object references.");
-        return new(row.Generation, row.EncryptedMetadata, dek, manifest);
+        return new(row.Generation, row.EncryptedMetadata, dek, null);
+    }
+
+    // One canonical owner snapshot, not the recipient grant path or metadata-only lookup.
+    internal async Task<V8FileDescriptor?> ReadCommittedOwnAsync(V8FileDekContext scope, string authenticatedOwner,
+        long expectedGeneration, CancellationToken ct = default)
+    {
+        if (!ValidScope(scope, authenticatedOwner) || expectedGeneration < 1) return null;
+        var candidates = await (
+            from file in File(scope).AsNoTracking()
+            join authority in OwnedAuthority(scope, authenticatedOwner)
+                on new { file.DeploymentId, file.VolumeId } equals new { authority.DeploymentId, authority.VolumeId }
+            join receipt in db.Set<V8SaveOperationReceipt>()
+                on new { file.DeploymentId, file.VolumeId, file.FileId, CompletedGeneration = (long?)file.Generation }
+                equals new { receipt.DeploymentId, receipt.VolumeId, receipt.FileId, receipt.CompletedGeneration }
+            where file.KeyEpoch == scope.KeyEpoch && authority.KeyEpoch == scope.KeyEpoch
+                && file.Generation == expectedGeneration && file.ObjectManifest != null
+                && receipt.OwnerId == authority.OwnerId && receipt.KeyEpoch == scope.KeyEpoch
+                && receipt.ExpectedGeneration == expectedGeneration - 1
+            select new { File = file, authority.OwnerId, receipt.SaveId, receipt.IntentSha256 }
+            ).Take(2).ToListAsync(ct);
+        if (candidates.Count != 1) return null;
+        var row = candidates[0];
+        return V8CommittedDescriptorValidation.Validate(scope, row.OwnerId, expectedGeneration,
+            row.File, row.SaveId, row.IntentSha256);
     }
 
     internal Task<V8DescriptorWriteResult> WriteOwnAsync(V8FileDekContext scope, string authenticatedOwner,
