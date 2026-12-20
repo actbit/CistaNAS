@@ -40,6 +40,39 @@ public sealed class V8VolumeSlotRegistryTests
     }
 
     [Fact]
+    public async Task StoredPoliciesAreReturnedOnlyToTheirRecipientAndDeployment()
+    {
+        await using var fx = await ScratchDb.CreateAsync();
+        await using (var db = fx.Open())
+        {
+            var registry = new V8VolumeSlotRegistry(db);
+            Assert.True(await Define(registry, 2));
+            Assert.True(await Define(registry, 3, Guid.NewGuid()));
+        }
+
+        await using var fresh = fx.Open();
+        var reader = new V8VolumeSlotRegistry(fresh);
+        Assert.Empty(await reader.ListOwnAsync(Owner, Deployment, 0, 25, default));
+        Assert.Empty(await reader.ListOwnAsync(Recipient, Guid.NewGuid(), 0, 25, default));
+        Assert.Null(await reader.ReadOwnAsync(Owner, Deployment, Slot, default));
+        Assert.Null(await reader.ReadOwnAsync(Recipient, Guid.NewGuid(), Slot, default));
+
+        var page1 = Assert.Single(await reader.ListOwnAsync(Recipient, Deployment, 0, 1, default));
+        var page2 = Assert.Single(await reader.ListOwnAsync(Recipient, Deployment, 1, 1, default));
+        Assert.NotEqual(page1.SlotId, page2.SlotId);
+        Assert.Empty(await reader.ListOwnAsync(Recipient, Deployment, 2, 1, default));
+
+        var saved = Assert.IsType<V8ReceiverSlotRegistration>(
+            await reader.ReadOwnAsync(Recipient, Deployment, Slot, default));
+        byte[] signer = RecipientSigner.GetPublicKey().GetEncoded();
+        Assert.Equal(2, saved.Policy.MaxVolumes);
+        Assert.Equal(Key.Value, saved.SlotEncryptionPublicKey);
+        Assert.True(V8SlotSignatures.VerifyPolicy(saved.Policy, saved.PolicySignature, RecipientPin, signer, Deployment, Slot, 1));
+        Assert.True(V8SlotSignatures.VerifyUserSetEntry(saved.Policy, Assert.Single(saved.UserSet), RecipientPin, signer));
+        Assert.Equal(0, await fresh.Set<V8SlotVolume>().CountAsync());
+    }
+
+    [Fact]
     public async Task RequiresBothVolumeOwnershipAndRecipientAllowlist()
     {
         await using var fx = await ScratchDb.CreateAsync();

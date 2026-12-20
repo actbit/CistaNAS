@@ -157,7 +157,13 @@ public sealed class V8SigningIdentityClientTests
 
         using var rsa = RSA.Create(2048);
         var request = new CertificateRequest("CN=localhost", rsa, HashAlgorithmName.SHA256, RSASignaturePadding.Pkcs1);
-        using var cert = request.CreateSelfSigned(DateTimeOffset.UtcNow.AddMinutes(-1), DateTimeOffset.UtcNow.AddMinutes(1));
+        var san = new SubjectAlternativeNameBuilder();
+        san.AddIpAddress(IPAddress.Loopback);
+        request.CertificateExtensions.Add(san.Build());
+        request.CertificateExtensions.Add(new X509EnhancedKeyUsageExtension(
+            new OidCollection { new("1.3.6.1.5.5.7.3.1") }, critical: false)); // TLS server authentication
+        using var generated = request.CreateSelfSigned(DateTimeOffset.UtcNow.AddMinutes(-1), DateTimeOffset.UtcNow.AddMinutes(1));
+        using var cert = ImportLoopbackCertificate(generated);
         using var handler = CistaNasV8SigningIdentityClient.CreateWireHandler();
         Assert.False(handler.AllowAutoRedirect);
         Assert.False(handler.UseCookies);
@@ -165,11 +171,12 @@ public sealed class V8SigningIdentityClientTests
         handler.ServerCertificateCustomValidationCallback = (_, seen, _, _) => seen is not null
             && CryptographicOperations.FixedTimeEquals(seen.GetCertHash(HashAlgorithmName.SHA256), cert.GetCertHash(HashAlgorithmName.SHA256));
 
-        using var client = new CistaNasV8SigningIdentityClient(new Uri($"https://localhost:{tlsPort}/"), Token, handler);
+        using var client = new CistaNasV8SigningIdentityClient(new Uri($"https://127.0.0.1:{tlsPort}/"), Token, handler);
         var serverTask = ReplyOnce();
-        var ex = await Assert.ThrowsAsync<HttpRequestException>(() => client.GetOwnAsync(cancellation.Token));
+        var error = await Record.ExceptionAsync(() => client.GetOwnAsync(cancellation.Token));
+        await serverTask; // Show the peer's handshake exception before judging any client HTTP status.
+        var ex = Assert.IsType<HttpRequestException>(error);
         Assert.Equal(HttpStatusCode.TemporaryRedirect, ex.StatusCode);
-        await serverTask;
         Assert.False(destination.Pending());
 
         async Task ReplyOnce()
@@ -187,6 +194,20 @@ public sealed class V8SigningIdentityClientTests
                 plainPort + "/leak\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
             await tls.WriteAsync(response, cancellation.Token);
         }
+    }
+
+    private static X509Certificate2 ImportLoopbackCertificate(X509Certificate2 generated)
+    {
+        // Schannel cannot use the ephemeral private key attached by CreateSelfSigned.
+        // Import a disposable user-key-set handle on Windows, without installing certificate trust.
+        byte[] pfx = generated.Export(X509ContentType.Pkcs12);
+        try
+        {
+            return X509CertificateLoader.LoadPkcs12(pfx, string.Empty, OperatingSystem.IsWindows()
+                ? X509KeyStorageFlags.UserKeySet
+                : X509KeyStorageFlags.DefaultKeySet);
+        }
+        finally { CryptographicOperations.ZeroMemory(pfx); }
     }
 
     private sealed class Stub(Func<HttpRequestMessage, CancellationToken, Task<HttpResponseMessage>> send) : HttpMessageHandler
