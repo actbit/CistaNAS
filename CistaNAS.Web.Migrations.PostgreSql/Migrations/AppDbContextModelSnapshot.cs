@@ -325,6 +325,111 @@ namespace CistaNAS.Web.Migrations.PostgreSql.Migrations
                     b.ToTable("GroupMembers", (string)null);
                 });
 
+            modelBuilder.Entity("CistaNAS.Web.Identity.V8SlotAllowedOwner", b =>
+                {
+                    b.Property<Guid>("SlotId")
+                        .HasColumnType("uuid");
+
+                    b.Property<string>("OwnerId")
+                        .HasMaxLength(256)
+                        .HasColumnType("character varying(256)");
+
+                    b.Property<byte[]>("EntrySignature")
+                        .IsRequired()
+                        .HasMaxLength(3309)
+                        .HasColumnType("bytea");
+
+                    b.Property<string>("SigningFingerprint")
+                        .IsRequired()
+                        .HasMaxLength(64)
+                        .HasColumnType("character varying(64)");
+
+                    b.HasKey("SlotId", "OwnerId");
+
+                    b.ToTable("V8SlotAllowedOwners", (string)null);
+                });
+
+            modelBuilder.Entity("CistaNAS.Web.Identity.V8SlotVolume", b =>
+                {
+                    b.Property<Guid>("SlotId")
+                        .HasColumnType("uuid");
+
+                    b.Property<Guid>("VolumeId")
+                        .HasColumnType("uuid");
+
+                    b.Property<int>("Epoch")
+                        .HasColumnType("integer");
+
+                    b.Property<bool>("IsRevoked")
+                        .HasColumnType("boolean");
+
+                    b.Property<string>("OwnerId")
+                        .IsRequired()
+                        .HasMaxLength(256)
+                        .HasColumnType("character varying(256)");
+
+                    b.Property<byte[]>("SignedEnvelope")
+                        .HasMaxLength(65536)
+                        .HasColumnType("bytea");
+
+                    b.HasKey("SlotId", "VolumeId");
+
+                    b.ToTable("V8SlotVolumes", (string)null);
+                });
+
+            modelBuilder.Entity("CistaNAS.Web.Identity.V8VolumeSlotRecord", b =>
+                {
+                    b.Property<Guid>("SlotId")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("uuid");
+
+                    b.Property<Guid>("DeploymentId")
+                        .HasColumnType("uuid");
+
+                    b.Property<int>("DerivationVersion")
+                        .HasColumnType("integer");
+
+                    b.Property<int>("MaxVolumes")
+                        .HasColumnType("integer");
+
+                    b.Property<int>("PolicyGeneration")
+                        .HasColumnType("integer");
+
+                    b.Property<byte[]>("PolicySignature")
+                        .IsRequired()
+                        .HasMaxLength(3309)
+                        .HasColumnType("bytea");
+
+                    b.Property<byte[]>("PublicKey")
+                        .IsRequired()
+                        .HasMaxLength(32768)
+                        .HasColumnType("bytea");
+
+                    b.Property<string>("PublicKeyFingerprint")
+                        .IsRequired()
+                        .HasMaxLength(64)
+                        .HasColumnType("character varying(64)");
+
+                    b.Property<string>("RecipientId")
+                        .IsRequired()
+                        .HasMaxLength(256)
+                        .HasColumnType("character varying(256)");
+
+                    b.Property<byte[]>("Salt")
+                        .IsRequired()
+                        .HasMaxLength(32)
+                        .HasColumnType("bytea");
+
+                    b.Property<int>("VolumeCount")
+                        .HasColumnType("integer");
+
+                    b.HasKey("SlotId");
+
+                    b.HasIndex("RecipientId");
+
+                    b.ToTable("V8ReceiverSlots", (string)null);
+                });
+
             modelBuilder.Entity("Microsoft.AspNetCore.Identity.IdentityRoleClaim<string>", b =>
                 {
                     b.Property<int>("Id")
@@ -469,6 +574,24 @@ namespace CistaNAS.Web.Migrations.PostgreSql.Migrations
                     b.Navigation("Group");
                 });
 
+            modelBuilder.Entity("CistaNAS.Web.Identity.V8SlotAllowedOwner", b =>
+                {
+                    b.HasOne("CistaNAS.Web.Identity.V8VolumeSlotRecord", null)
+                        .WithMany("AllowedOwners")
+                        .HasForeignKey("SlotId")
+                        .OnDelete(DeleteBehavior.Cascade)
+                        .IsRequired();
+                });
+
+            modelBuilder.Entity("CistaNAS.Web.Identity.V8SlotVolume", b =>
+                {
+                    b.HasOne("CistaNAS.Web.Identity.V8VolumeSlotRecord", null)
+                        .WithMany("Volumes")
+                        .HasForeignKey("SlotId")
+                        .OnDelete(DeleteBehavior.Cascade)
+                        .IsRequired();
+                });
+
             modelBuilder.Entity("Microsoft.AspNetCore.Identity.IdentityRoleClaim<string>", b =>
                 {
                     b.HasOne("CistaNAS.Web.Identity.ApplicationRole", null)
@@ -533,6 +656,13 @@ namespace CistaNAS.Web.Migrations.PostgreSql.Migrations
             modelBuilder.Entity("CistaNAS.Web.Identity.GroupEntity", b =>
                 {
                     b.Navigation("Members");
+                });
+
+            modelBuilder.Entity("CistaNAS.Web.Identity.V8VolumeSlotRecord", b =>
+                {
+                    b.Navigation("AllowedOwners");
+
+                    b.Navigation("Volumes");
                 });
 #pragma warning restore 612, 618
         }

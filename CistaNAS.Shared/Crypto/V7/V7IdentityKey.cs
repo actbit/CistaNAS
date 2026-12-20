@@ -59,7 +59,7 @@ public static class V7IdentityKey
 
     // Deterministic only for password-derived identity keys. Encapsulation and
     // ephemeral transport key generation always use the system RNG.
-    private static V7HybridKemKeyPair Generate(byte[] seed)
+    internal static V7HybridKemKeyPair Generate(byte[] seed)
     {
         V7Constants.ValidateKey(seed);
         var generator = new DigestRandomGenerator(new Sha512Digest());
