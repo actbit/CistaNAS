@@ -406,6 +406,30 @@ namespace CistaNAS.Web.Migrations.Sqlite.Migrations
                     b.ToTable("V8SlotVolumes", (string)null);
                 });
 
+            modelBuilder.Entity("CistaNAS.Web.Identity.V8VolumeAuthorityRecord", b =>
+                {
+                    b.Property<Guid>("DeploymentId")
+                        .HasColumnType("TEXT");
+
+                    b.Property<Guid>("VolumeId")
+                        .HasColumnType("TEXT");
+
+                    b.Property<bool>("IsRetired")
+                        .HasColumnType("INTEGER");
+
+                    b.Property<int>("KeyEpoch")
+                        .HasColumnType("INTEGER");
+
+                    b.Property<string>("OwnerId")
+                        .IsRequired()
+                        .HasMaxLength(256)
+                        .HasColumnType("TEXT");
+
+                    b.HasKey("DeploymentId", "VolumeId");
+
+                    b.ToTable("V8VolumeAuthorities", (string)null);
+                });
+
             modelBuilder.Entity("CistaNAS.Web.Identity.V8VolumeSlotRecord", b =>
                 {
                     b.Property<Guid>("SlotId")
