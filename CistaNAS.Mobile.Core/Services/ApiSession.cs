@@ -70,12 +70,30 @@ public sealed class ApiSession : IDisposable
         UpdateAuthorization(state => state with { Token = null, Version = state.Version + 1 });
     }
 
+    internal event Action? AuthenticationChanged;
+
+    internal V8EnrollmentSession? OpenV8EnrollmentSession()
+    {
+        var state = Volatile.Read(ref _authorization);
+        if (state.Server is not { Scheme: "https" } origin || string.IsNullOrWhiteSpace(state.Token))
+            return null;
+        var session = new V8EnrollmentSession(this, origin, state.Token, state.Version);
+        if (!session.IsCurrent)
+        {
+            session.Dispose();
+            return null;
+        }
+        return session;
+    }
+
     internal bool TrySetToken(string token, long expectedVersion)
     {
         var previous = Volatile.Read(ref _authorization);
         if (previous.Version != expectedVersion) return false;
         var next = previous with { Token = token, Version = previous.Version + 1 };
-        return ReferenceEquals(Interlocked.CompareExchange(ref _authorization, next, previous), previous);
+        if (!ReferenceEquals(Interlocked.CompareExchange(ref _authorization, next, previous), previous)) return false;
+        AuthenticationChanged?.Invoke();
+        return true;
     }
 
     internal IDisposable BindRequests(long version, CancellationToken cancellation)
@@ -99,6 +117,7 @@ public sealed class ApiSession : IDisposable
             previous = Volatile.Read(ref _authorization);
             next = update(previous);
         } while (!ReferenceEquals(Interlocked.CompareExchange(ref _authorization, next, previous), previous));
+        if (!ReferenceEquals(previous, next)) AuthenticationChanged?.Invoke();
     }
 
     public event Action Unauthorized
@@ -109,6 +128,7 @@ public sealed class ApiSession : IDisposable
 
     public void Dispose()
     {
+        ClearToken();
         _http.Dispose();
     }
 }

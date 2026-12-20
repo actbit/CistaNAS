@@ -10,6 +10,9 @@ public sealed class LocalStorageProvider : IStorageProvider
     private static readonly SemaphoreSlim[] BlobGates = Enumerable.Range(0, 256)
         .Select(_ => new SemaphoreSlim(1, 1)).ToArray();
     private readonly string _basePath;
+    private readonly bool _enableImmutableCreate;
+    public bool SupportsImmutableCreate => _enableImmutableCreate
+        && (OperatingSystem.IsLinux() || OperatingSystem.IsMacOS() || OperatingSystem.IsWindows());
 
     public string RecoveryIdentity => System.Text.Json.JsonSerializer.Serialize(new[]
     {
@@ -22,8 +25,11 @@ public sealed class LocalStorageProvider : IStorageProvider
         return BlobGates[(uint)comparer.GetHashCode(Path.GetFullPath(fullPath)) % (uint)BlobGates.Length];
     }
 
-    public LocalStorageProvider(string basePath)
+    public LocalStorageProvider(string basePath) : this(basePath, false) { }
+
+    public LocalStorageProvider(string basePath, bool enableImmutableCreate)
     {
+        _enableImmutableCreate = enableImmutableCreate;
         _basePath = Path.TrimEndingDirectorySeparator(Path.GetFullPath(basePath));
         Directory.CreateDirectory(_basePath);
     }
@@ -68,6 +74,44 @@ public sealed class LocalStorageProvider : IStorageProvider
             return true;
         }
         finally { gate.Release(); }
+    }
+
+    public async Task<bool> TryCreateImmutableAsync(string blobPath, Stream content, CancellationToken ct = default)
+    {
+        if (!SupportsImmutableCreate) throw new NotSupportedException("Immutable local object creation is not enabled.");
+        ArgumentNullException.ThrowIfNull(content);
+        ct.ThrowIfCancellationRequested();
+
+        string path = ToFullPath(blobPath);
+        Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+        string temp = path + ".tmp-" + Guid.NewGuid().ToString("N");
+        bool ownsTemp = false;
+        try
+        {
+            await using (var stream = new FileStream(temp, FileMode.CreateNew, FileAccess.Write, FileShare.None,
+                81920, FileOptions.Asynchronous | FileOptions.SequentialScan))
+            {
+                ownsTemp = true;
+                await content.CopyToAsync(stream, ct);
+                await stream.FlushAsync(ct);
+                stream.Flush(flushToDisk: true);
+            }
+
+            ct.ThrowIfCancellationRequested();
+            // A same-filesystem hard link publishes the complete file under a new name, or
+            // fails without modifying the destination. File.Move can fall back to a copy.
+            // This does not fsync the containing directory or promise power-loss durability.
+            return LocalImmutablePublication.Link(temp, path);
+        }
+        finally
+        {
+            if (ownsTemp)
+            {
+                try { File.Delete(temp); }
+                catch (IOException) { /* Do not mask publication status with temp cleanup failure. */ }
+                catch (UnauthorizedAccessException) { }
+            }
+        }
     }
 
     public async Task WriteAsync(string blobPath, Stream content, CancellationToken ct = default)
