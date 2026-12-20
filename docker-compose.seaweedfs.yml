@@ -27,7 +27,7 @@ services:
     # Do not publish the S3, filer, master or volume server ports.
 
   seaweedfs-ready:
-    image: amazon/aws-cli:2
+    image: amazon/aws-cli:2.44.3
     depends_on:
       seaweedfs:
         condition: service_started
