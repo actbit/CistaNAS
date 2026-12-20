@@ -1,0 +1,69 @@
+using System.Security.Cryptography;
+using CistaNAS.Shared.Crypto.V8;
+
+namespace CistaNAS.Tests;
+
+public sealed class V8CommunicationIdentityTests
+{
+    private static readonly Guid Deployment = Guid.Parse("2c8ee28e-f3cf-4469-b7af-ed7da28c321a");
+
+    [Fact]
+    public void EnrolledIdentitySignsDifferentSlotsAndOwnerSignsAttachment()
+    {
+        byte[] recipientSalt = V8CommunicationIdentity.CreateSalt();
+        byte[] ownerSalt = V8CommunicationIdentity.CreateSalt();
+        var recipientPublic = V8CommunicationIdentity.DerivePublicKey("受け取り用 synthetic phrase"u8,
+            recipientSalt, 1, Deployment, "recipient");
+        var ownerPublic = V8CommunicationIdentity.DerivePublicKey("owner synthetic phrase"u8,
+            ownerSalt, 1, Deployment, "owner");
+        var recipient = new V8SlotSignerPin("recipient", V8SlotSignatures.GetFingerprint(recipientPublic));
+        var owner = new V8SlotSignerPin("owner", V8SlotSignatures.GetFingerprint(ownerPublic));
+        byte[] encryptionKey = [1, 2, 3];
+        var policy = new V8SlotPolicy(Deployment, Guid.NewGuid(), recipient.UserId, SHA256.HashData(encryptionKey),
+            new byte[32], 1, 2, 1, [owner]);
+        var second = policy with { SlotId = Guid.NewGuid() };
+
+        var firstSigned = V8CommunicationIdentity.SignPolicy("受け取り用 synthetic phrase"u8,
+            recipientSalt, 1, Deployment, recipient, policy);
+        var secondSigned = V8CommunicationIdentity.SignPolicy("受け取り用 synthetic phrase"u8,
+            recipientSalt, 1, Deployment, recipient, second);
+        Assert.True(V8SlotSignatures.VerifyPolicy(second, secondSigned.Signature, recipient, recipientPublic,
+            Deployment, second.SlotId, 1));
+        var entry = Assert.Single(firstSigned.UserSet);
+        Assert.True(V8SlotSignatures.VerifyUserSetEntry(policy, entry, recipient, recipientPublic));
+        Assert.False(V8SlotSignatures.VerifyUserSetEntry(second, entry, recipient, recipientPublic));
+
+        var attachment = new V8SlotAttachment(Deployment, policy.SlotId, recipient.UserId, owner.UserId,
+            Guid.NewGuid(), policy.Generation, V8SlotSignatures.GetPolicyDigest(policy), 2, [4, 5, 6]);
+        byte[] signature = V8CommunicationIdentity.SignAttachment("owner synthetic phrase"u8, ownerSalt,
+            1, Deployment, owner, attachment);
+        Assert.True(V8SlotSignatures.VerifyAttachment(policy, firstSigned.Signature, recipient, recipientPublic,
+            attachment, signature, ownerPublic, encryptionKey, Deployment, policy.SlotId, attachment.VolumeId, 2, 1));
+        Assert.Throws<CryptographicException>(() => V8CommunicationIdentity.SignAttachment("wrong synthetic phrase"u8,
+            ownerSalt, 1, Deployment, owner, attachment));
+        Assert.Throws<ArgumentException>(() => V8CommunicationIdentity.SignAttachment("owner synthetic phrase"u8,
+            ownerSalt, 1, Deployment, owner, attachment with { OwnerId = "different-owner" }));
+    }
+
+    [Fact]
+    public void DerivationIsStableButScopedAndRejectsInvalidInputs()
+    {
+        var salt = Enumerable.Range(0, 32).Select(x => (byte)x).ToArray();
+        string Key(byte[] s, Guid origin, string user) => V8SlotSignatures.GetFingerprint(
+            V8CommunicationIdentity.DerivePublicKey("portable synthetic phrase"u8, s, 1, origin, user));
+        string enrolled = Key(salt, Deployment, "owner");
+        Assert.Equal(enrolled, Key(salt.ToArray(), Deployment, "owner"));
+        Assert.NotEqual(enrolled, Key(salt, Deployment, "other"));
+        Assert.NotEqual(enrolled, Key(salt, Guid.NewGuid(), "owner"));
+        var otherSalt = salt.ToArray();
+        otherSalt[0] ^= 1;
+        Assert.NotEqual(enrolled, Key(otherSalt, Deployment, "owner"));
+        Assert.Throws<CryptographicException>(() => V8CommunicationIdentity.DerivePublicKey(
+            "test"u8, salt, 2, Deployment, "owner"));
+        Assert.Throws<ArgumentException>(() => V8CommunicationIdentity.DerivePublicKey(
+            "test"u8, new byte[31], 1, Deployment, "owner"));
+        var malformed = Assert.Throws<ArgumentException>(() => V8CommunicationIdentity.DerivePublicKey(
+            new byte[] { 0xFF }, salt, 1, Deployment, "owner"));
+        Assert.Null(malformed.InnerException);
+    }
+}
