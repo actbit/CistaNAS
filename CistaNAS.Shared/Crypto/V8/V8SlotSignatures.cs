@@ -18,8 +18,8 @@ public sealed record V8SlotAttachment(Guid DeploymentId, Guid SlotId, string Rec
 public static class V8SlotSignatures
 {
     public const string Algorithm = "ML-DSA-65";
-    private const int PublicKeyLength = 1952;
-    private const int SignatureLength = 3309;
+    internal const int PublicKeyLength = 1952;
+    internal const int SignatureLength = 3309;
     private const int HashLength = 32;
     private static readonly UTF8Encoding Utf8 = new(false, true);
 
@@ -106,7 +106,7 @@ public static class V8SlotSignatures
     private static bool IsFingerprint(string fingerprint)
         => fingerprint.Length == 2 * HashLength && fingerprint.All(Uri.IsHexDigit);
 
-    private static byte[] Sign(byte[] message, MLDsaPrivateKeyParameters key)
+    internal static byte[] Sign(byte[] message, MLDsaPrivateKeyParameters key)
     {
         var signer = new MLDsaSigner(MLDsaParameters.ml_dsa_65, deterministic: false);
         signer.Init(true, key);
@@ -114,7 +114,7 @@ public static class V8SlotSignatures
         return signer.GenerateSignature();
     }
 
-    private static bool Verify(byte[] message, byte[] signature, byte[] publicKey)
+    internal static bool Verify(byte[] message, byte[] signature, byte[] publicKey)
     {
         if (signature.Length != SignatureLength) return false;
         var signer = new MLDsaSigner(MLDsaParameters.ml_dsa_65, deterministic: false);

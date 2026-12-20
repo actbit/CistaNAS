@@ -17,7 +17,7 @@ public sealed record V8SignedSlotPolicy(byte[] Signature, IReadOnlyList<V8Signed
 /// Use a strong, unique communication passphrase: the public key allows offline verification
 /// of guesses. Changing the passphrase is an identity rotation, not a credential reset.
 /// </remarks>
-public static class V8CommunicationIdentity
+public static partial class V8CommunicationIdentity
 {
     public const int DerivationVersion = 1;
     public const int SaltSize = 32;

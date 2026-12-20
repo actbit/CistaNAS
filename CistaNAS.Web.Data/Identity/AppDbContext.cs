@@ -12,12 +12,14 @@ public sealed class AppDbContext : IdentityDbContext<ApplicationUser, Applicatio
     public DbSet<GroupMemberEntity> GroupMembers { get; set; } = null!;
     public DbSet<DataProtectionKeyRecord> DataProtectionKeys { get; set; } = null!;
     public DbSet<V8VolumeSlotRecord> V8VolumeSlots => Set<V8VolumeSlotRecord>();
+    public DbSet<V8SigningIdentityRecord> V8SigningIdentities => Set<V8SigningIdentityRecord>();
 
     protected override void OnModelCreating(ModelBuilder builder)
     {
         base.OnModelCreating(builder);
         E2eeCatalogImport.Configure(builder);
         V8VolumeSlotRecord.Configure(builder);
+        V8SigningIdentityRecord.Configure(builder);
 
         builder.Entity<DataProtectionKeyRecord>(entity =>
         {
