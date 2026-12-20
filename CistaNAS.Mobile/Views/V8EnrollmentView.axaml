@@ -1,0 +1,23 @@
+<UserControl xmlns="https://github.com/avaloniaui"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             xmlns:vm="using:CistaNAS.Mobile.Core.ViewModels"
+             x:Class="CistaNAS.Mobile.Views.V8EnrollmentView"
+             x:DataType="vm:V8EnrollmentViewModel">
+  <ScrollViewer Padding="24,32">
+    <StackPanel Spacing="12" MaxWidth="480">
+      <TextBlock Text="V8 署名 ID" FontSize="22" FontWeight="SemiBold" />
+      <TextBlock Text="{Binding ServerAddress}" TextWrapping="Wrap" />
+      <TextBlock Text="{Binding Status}" TextWrapping="Wrap" />
+      <StackPanel IsVisible="{Binding CanEnroll}" IsEnabled="{Binding !IsBusy}" Spacing="12">
+        <TextBlock Text="登録は任意で、後から上書きできません。V8 通信用パスワードは端末に保存せず、サーバーにも送信しません。紛失すると同じ署名鍵を復元できません。" TextWrapping="Wrap" />
+        <TextBox Text="{Binding Passphrase}" PlaceholderText="V8 通信用パスワード" PasswordChar="●" MaxLength="256" />
+        <TextBox Text="{Binding ConfirmPassphrase}" PlaceholderText="V8 通信用パスワード（確認）" PasswordChar="●" MaxLength="256" />
+        <Button Content="署名 ID を登録" Command="{Binding EnrollCommand}" />
+      </StackPanel>
+      <TextBlock Text="自分の署名鍵のフィンガープリント" IsVisible="{Binding Fingerprint, Converter={x:Static StringConverters.IsNotNullOrEmpty}}" />
+      <SelectableTextBlock Text="{Binding Fingerprint}" TextWrapping="Wrap" FontFamily="monospace" />
+      <ProgressBar IsIndeterminate="True" IsVisible="{Binding IsBusy}" Height="4" />
+      <TextBlock Text="{Binding Error}" Foreground="Crimson" TextWrapping="Wrap" />
+    </StackPanel>
+  </ScrollViewer>
+</UserControl>

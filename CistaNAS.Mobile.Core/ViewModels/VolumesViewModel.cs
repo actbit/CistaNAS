@@ -10,6 +10,30 @@ namespace CistaNAS.Mobile.Core.ViewModels;
 /// <summary>ボリューム一覧 + マウント (server / e2ee 両対応)。</summary>
 public sealed partial class VolumesViewModel(AppServices app) : SessionViewModelBase
 {
+    [ObservableProperty] private bool _hasV8SigningIdentity;
+
+    private async Task CheckV8SigningIdentityAsync()
+    {
+        using var operation = BeginOperation(app, CancellationToken.None);
+        using var scope = app.Session.OpenV8EnrollmentSession();
+        if (scope is null) return;
+        using var cancellation = CancellationTokenSource.CreateLinkedTokenSource(operation.Cancellation, scope.Cancellation);
+        try
+        {
+            bool supported = await scope.Client.GetOwnAsync(cancellation.Token) is not null;
+            operation.Commit(() => { scope.EnsureCurrent(); HasV8SigningIdentity = supported; });
+        }
+        // Optional feature probing must not affect access to the volume list.
+        catch (Exception ex) when (ex is HttpRequestException or IOException or InvalidDataException
+            or System.Text.Json.JsonException or OperationCanceledException or ObjectDisposedException) { }
+    }
+
+    [RelayCommand]
+    private void OpenV8SigningIdentity()
+    {
+        if (HasV8SigningIdentity) app.Navigation.NavigateTo(new V8EnrollmentViewModel(app));
+    }
+
     public ObservableCollection<VolumeListItem> Volumes { get; } = [];
 
     [ObservableProperty]
@@ -46,6 +70,7 @@ public sealed partial class VolumesViewModel(AppServices app) : SessionViewModel
     {
         base.OnNavigatedTo();
         CheckLegacySecureStoreKey();
+        _ = CheckV8SigningIdentityAsync();
         await RunSessionBusyAsync(() => LoadCoreAsync(CancellationToken.None));
     }
 
@@ -53,6 +78,7 @@ public sealed partial class VolumesViewModel(AppServices app) : SessionViewModel
     {
         base.OnNavigatedFrom();
         CancelMount();
+        HasV8SigningIdentity = false;
         Volumes.Clear();
         OnPropertyChanged(nameof(HasVolumes));
     }
