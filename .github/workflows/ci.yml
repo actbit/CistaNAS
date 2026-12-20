@@ -271,6 +271,7 @@ jobs:
         with:
           persist-credentials: false
       - name: Build the app image and verify the key ring after container replacement
+        id: build-app-image
         run: |
           docker build --tag cistanas:ci .
           scratch="$(mktemp -d)"
@@ -313,14 +314,15 @@ jobs:
       - name: Verify fresh PostgreSQL and SeaweedFS restore after restart
         run: bash .github/scripts/s3-upgrade-smoke.sh seaweedfs
       - name: Check out the pre-upgrade application
-        if: github.event_name == 'pull_request'
+        id: checkout-upgrade-base
+        if: ${{ !cancelled() && github.event_name == 'pull_request' && steps.build-app-image.outcome == 'success' }}
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           ref: ${{ github.event.pull_request.base.sha }}
           path: upgrade-base
           persist-credentials: false
       - name: Read existing RustFS files after replacing only the CistaNAS app
-        if: github.event_name == 'pull_request'
+        if: ${{ !cancelled() && steps.checkout-upgrade-base.outcome == 'success' }}
         run: |
           docker build --tag cistanas:upgrade-base upgrade-base
           bash .github/scripts/s3-upgrade-smoke.sh rustfs

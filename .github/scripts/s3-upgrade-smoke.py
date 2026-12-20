@@ -17,7 +17,7 @@ FIXTURES = {
 
 
 def request(method, path, statuses, data=None, headers=None):
-    headers = dict(headers or {})
+    headers = {"Host": "localhost", **(headers or {})}
     if isinstance(data, dict):
         headers["Content-Type"] = "application/json"
         data = json.dumps(data).encode()
