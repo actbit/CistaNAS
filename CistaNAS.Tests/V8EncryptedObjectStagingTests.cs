@@ -58,7 +58,11 @@ public sealed class V8EncryptedObjectStagingTests
 
                     Assert.Equal(V8DescriptorWriteResult.Written,
                         (await service.StageAndPublishAsync(scope, owner, Guid.NewGuid(), 0, metadata, dek, chunks, ct)).Status);
-                    var first = (await service.ReadOwnAsync(scope, owner, ct))!;
+                    Assert.Null(await service.ReadOwnAsync(scope, owner, 2, ct));
+                    Assert.Null(await service.ReadOwnAsync(scope with { KeyEpoch = 2 }, owner, 1, ct));
+                    Assert.Null(await service.ReadOwnAsync(scope with { DeploymentId = Guid.NewGuid() }, owner, 1, ct));
+                    Assert.Null(await descriptors.ReadMetadataOnlyOwnAsync(scope, owner, ct));
+                    var first = (await service.ReadOwnAsync(scope, owner, 1, ct))!;
                     previousManifest = first.Descriptor.Manifest!;
                     Assert.Equal(1, first.Descriptor.Generation);
                     Assert.Equal(2, (await local.ListAsync(null, ct)).Count);
@@ -88,7 +92,7 @@ public sealed class V8EncryptedObjectStagingTests
                     Assert.Equal(V8DescriptorWriteResult.Conflict,
                         (await new V8EncryptedObjectStaging(descriptors, dbFault)
                             .StageAndPublishAsync(scope, owner, Guid.NewGuid(), 1, updatedMetadata, updatedDek, updated, ct)).Status);
-                    var afterRollback = (await service.ReadOwnAsync(scope, owner, ct))!;
+                    var afterRollback = (await service.ReadOwnAsync(scope, owner, 1, ct))!;
                     Assert.Equal(1, afterRollback.Descriptor.Generation);
                     Assert.Equal(previousManifest.SaveId, afterRollback.Descriptor.Manifest!.SaveId);
                     Verify(afterRollback, group, scope, plain, chunks, metadata);
@@ -104,21 +108,43 @@ public sealed class V8EncryptedObjectStagingTests
                 await using var reopened = new AppDbContext(options);
                 var storage = new LocalStorageProvider(objects, enableImmutableCreate: true);
                 var recovered = new V8EncryptedObjectStaging(new V8FileDescriptorStore(reopened), storage);
-                Assert.Null(await recovered.ReadOwnAsync(scope, "not-owner", ct));
-                var intact = (await recovered.ReadOwnAsync(scope, owner, ct))!;
+                Assert.Null(await recovered.ReadOwnAsync(scope, "not-owner", 1, ct));
+                var intact = (await recovered.ReadOwnAsync(scope, owner, 1, ct))!;
                 Assert.Equal(previousManifest.SaveId, intact.Descriptor.Manifest!.SaveId);
                 Assert.Equal(1, intact.Descriptor.Generation);
                 Verify(intact, group, scope, plain, chunks, metadata);
 
                 Assert.Equal(V8DescriptorWriteResult.Written,
                     (await recovered.StageAndPublishAsync(scope, owner, Guid.NewGuid(), 1, updatedMetadata, updatedDek, updated, ct)).Status);
-                var complete = (await recovered.ReadOwnAsync(scope, owner, ct))!;
+                Assert.Null(await recovered.ReadOwnAsync(scope, owner, 1, ct));
+                var complete = (await recovered.ReadOwnAsync(scope, owner, 2, ct))!;
                 Assert.NotEqual(previousManifest.SaveId, complete.Descriptor.Manifest!.SaveId);
                 Assert.Equal(2, complete.Descriptor.Generation);
                 Verify(complete, group, scope, updatedPlain, updated, updatedMetadata);
                 Assert.Equal(2L, (await reopened.V8VolumeAuthorities.AsNoTracking().SingleAsync(ct)).CatalogRevision);
                 foreach (var reference in previousManifest.Chunks)
                     Assert.True(await storage.ExistsAsync(previousManifest.Key(scope, reference.Ordinal), ct));
+
+                var files = reopened.Set<V8FileDescriptorRecord>();
+                byte[] oldManifest = System.Text.Json.JsonSerializer.SerializeToUtf8Bytes(previousManifest);
+                byte[] latestManifest = System.Text.Json.JsonSerializer.SerializeToUtf8Bytes(complete.Descriptor.Manifest);
+                await files.ExecuteUpdateAsync(u => u.SetProperty(f => f.ObjectManifest, oldManifest), ct);
+                Assert.Null(await recovered.ReadOwnAsync(scope, owner, 2, ct)); // Don't mix generation-2 metadata with old refs.
+                await files.ExecuteUpdateAsync(u => u.SetProperty(f => f.ObjectManifest, latestManifest), ct);
+                Verify((await recovered.ReadOwnAsync(scope, owner, 2, ct))!, group, scope, updatedPlain, updated, updatedMetadata);
+
+                await reopened.V8VolumeAuthorities.ExecuteUpdateAsync(u =>
+                    u.SetProperty(v => v.ProtocolVersion, (int?)null), ct);
+                Assert.Null(await recovered.ReadOwnAsync(scope, owner, 2, ct));
+                await reopened.V8VolumeAuthorities.ExecuteUpdateAsync(u =>
+                    u.SetProperty(v => v.ProtocolVersion, 8), ct);
+
+                var corruptRead = new V8EncryptedObjectStaging(new V8FileDescriptorStore(reopened), new StageFault(storage, 6));
+                await Assert.ThrowsAsync<IOException>(() => corruptRead.ReadOwnAsync(scope, owner, 2, ct));
+                var authority = new V8VolumeAuthorityStore(reopened);
+                Assert.True(await authority.AdvanceEpochAsync(scope.DeploymentId, scope.VolumeId, owner, 1, ct));
+                Assert.Null(await recovered.ReadOwnAsync(scope, owner, 2, ct));
+                Assert.Null(await recovered.ReadOwnAsync(scope with { KeyEpoch = 2 }, owner, 2, ct));
             }
             finally
             {
@@ -202,7 +228,7 @@ public sealed class V8EncryptedObjectStagingTests
                     saveId, mismatch.Epoch, mismatch.Metadata, mismatch.Key, mismatch.Chunks, ct)).Status);
             Assert.Equal(0, noReplayWrites.Attempts);
             var first = (await new V8EncryptedObjectStaging(new V8FileDescriptorStore(db), storage)
-                .ReadOwnAsync(scope, owner, ct))!;
+                .ReadOwnAsync(scope, owner, 1, ct))!;
             Verify(first, group, scope, plain, chunks, meta);
             Assert.Equal(1L, (await db.V8VolumeAuthorities.AsNoTracking().SingleAsync(ct)).CatalogRevision);
 
@@ -232,7 +258,7 @@ public sealed class V8EncryptedObjectStagingTests
             Assert.Single(raced, r => r == new V8StagedSaveResult(V8DescriptorWriteResult.Conflict, null));
             int winner = raced[0].Status == V8DescriptorWriteResult.Written ? 0 : 1;
             var latest = (await new V8EncryptedObjectStaging(new V8FileDescriptorStore(db), storage)
-                .ReadOwnAsync(scope, owner, ct))!;
+                .ReadOwnAsync(scope, owner, 2, ct))!;
             Assert.Equal(ids[winner], latest.Descriptor.Manifest!.SaveId);
             Verify(latest, group, scope, alternatives[winner], alternativeChunks[winner], meta);
             Assert.Equal(new(V8DescriptorWriteResult.AlreadyWritten, 1),
@@ -245,6 +271,8 @@ public sealed class V8EncryptedObjectStagingTests
             }
             Assert.Equal(2L, (await db.V8VolumeAuthorities.AsNoTracking().SingleAsync(ct)).CatalogRevision);
             Assert.True(await new V8VolumeAuthorityStore(db).RetireAsync(scope.DeploymentId, scope.VolumeId, owner, 1, ct));
+            Assert.Null(await new V8EncryptedObjectStaging(new V8FileDescriptorStore(db), storage)
+                .ReadOwnAsync(scope, owner, 2, ct));
             Assert.Equal(V8DescriptorWriteResult.Denied,
                 (await service.StageAndPublishAsync(scope, owner, saveId, 0, meta, dek, chunks, ct)).Status);
         }
@@ -319,7 +347,7 @@ public sealed class V8EncryptedObjectStagingTests
         {
             if (Attempts == 2 && mode == 2) return false;
             var copied = await real.CopyToAsync(key, destination, ct);
-            if (Attempts == 2 && mode == 3)
+            if ((Attempts == 2 && mode == 3) || mode == 6)
             {
                 long length = destination.Length;
                 destination.Position = 0;
