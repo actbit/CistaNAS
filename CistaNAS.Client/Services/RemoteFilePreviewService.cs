@@ -3,6 +3,7 @@ using System.Security.Cryptography;
 using CistaNAS.Client.Api;
 using CistaNAS.Client.Security;
 using CistaNAS.FileSystem;
+using CistaNAS.Shared.Crypto.V8;
 
 namespace CistaNAS.Client.Services;
 
@@ -95,12 +96,27 @@ internal sealed class RemoteFilePreviewService(CistaNasApiClient api, string vol
         e2ee?.Dispose();
     }
 
+    /// <summary>Takes ownership of an already authenticated and pinned reader. Kept separate
+    /// from the ordinary/V7 opening paths until an authoritative V8 source is available.</summary>
+    internal static PreviewRangeStream OpenPinnedV8Preview(V8PinnedFileReader reader)
+    {
+        ArgumentNullException.ThrowIfNull(reader);
+        // Stream supports positive short reads; within the bounded window demand an exact
+        // result. Stage it until the stream confirms that no new seek superseded it.
+        return new PreviewRangeStream(reader.Length, (destination, offset, ct) =>
+            reader.ReadAsync(offset, destination, ct), reader.Dispose, reader.Cancellation,
+            readAheadBytes: 0, maxReadBytes: V8PinnedFileReader.MaxReadBytes, stageUntilCurrent: true);
+    }
+
     internal sealed class PreviewRangeStream(long length,
         Func<Memory<byte>, long, CancellationToken, ValueTask<int>> read,
         Action? close, CancellationToken lifetime, int readAheadBytes = 0,
-        TimeSpan? readAheadLifetime = null, TimeProvider? timeProvider = null) : Stream
+        TimeSpan? readAheadLifetime = null, TimeProvider? timeProvider = null,
+        int maxReadBytes = RangeSize, bool stageUntilCurrent = false) : Stream
     {
         private readonly CancellationTokenSource _stop = CancellationTokenSource.CreateLinkedTokenSource(lifetime);
+        private readonly int _maxReadBytes = maxReadBytes is > 0 and <= RangeSize
+            ? maxReadBytes : throw new ArgumentOutOfRangeException(nameof(maxReadBytes));
         private readonly TimeSpan _maxAge = readAheadLifetime ?? TimeSpan.FromSeconds(1);
         private readonly ReadAheadWindow _ahead = new(readAheadLifetime ?? TimeSpan.FromSeconds(1), timeProvider);
         private readonly object _state = new();
@@ -123,7 +139,7 @@ internal sealed class RemoteFilePreviewService(CistaNasApiClient api, string vol
         {
             // LibVLC writes to native spans. Never rent a buffer proportional
             // to a decoder-provided request, and clear the rented plaintext.
-            int count = Math.Min(buffer.Length, RangeSize);
+            int count = Math.Min(buffer.Length, _maxReadBytes);
             byte[] scratch = ArrayPool<byte>.Shared.Rent(count);
             try
             {
@@ -157,7 +173,7 @@ internal sealed class RemoteFilePreviewService(CistaNasApiClient api, string vol
                         offset = _position;
                         epoch = _epoch;
                         windowVersion = _windowVersion;
-                        count = (int)Math.Min(Math.Min(buffer.Length, RangeSize), Math.Max(0L, length - offset));
+                        count = (int)Math.Min(Math.Min(buffer.Length, _maxReadBytes), Math.Max(0L, length - offset));
                         if (count == 0) return 0;
                         int cached = _ahead.CopyAvailable(offset, buffer.Span[..count], clearWhenConsumed: true);
                         if (cached > 0)
@@ -165,12 +181,12 @@ internal sealed class RemoteFilePreviewService(CistaNasApiClient api, string vol
                             _position += cached;
                             return cached;
                         }
-                        int windowSize = _maxAge > TimeSpan.Zero ? Math.Min(readAheadBytes, RangeSize) : 0;
+                        int windowSize = _maxAge > TimeSpan.Zero ? Math.Min(readAheadBytes, _maxReadBytes) : 0;
                         fetch = (int)Math.Min(Math.Max(count, windowSize), length - offset);
                     }
 
                     // Never fetch more than one bounded window. Disk is not involved.
-                    Memory<byte> target = fetch == count ? buffer[..count]
+                    Memory<byte> target = fetch == count && !stageUntilCurrent ? buffer[..count]
                         : (pending = ArrayPool<byte>.Shared.Rent(fetch)).AsMemory(0, fetch);
                     int bytes = await read(target, offset, ct.Token).ConfigureAwait(false);
                     lock (_state)
@@ -183,7 +199,7 @@ internal sealed class RemoteFilePreviewService(CistaNasApiClient api, string vol
                         {
                             ClearAhead();
                             target[..count].CopyTo(buffer);
-                            if (windowVersion == _windowVersion)
+                            if (fetch > count && windowVersion == _windowVersion)
                             {
                                 _ahead.Replace(pending, offset, bytes, pooled: true);
                                 pending = null;
@@ -263,9 +279,12 @@ internal sealed class RemoteFilePreviewService(CistaNasApiClient api, string vol
                     ++_epoch;
                     ClearAhead();
                 }
-                _stop.Cancel();
-                try { close?.Invoke(); }
-                finally { _stop.Dispose(); }
+                try { _stop.Cancel(); }
+                finally
+                {
+                    try { close?.Invoke(); }
+                    finally { _stop.Dispose(); }
+                }
             }
             base.Dispose(disposing);
         }
