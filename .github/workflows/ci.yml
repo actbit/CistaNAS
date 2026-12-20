@@ -265,7 +265,7 @@ jobs:
 
   app-image:
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 35
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -309,6 +309,21 @@ jobs:
           before, after = key_ids(root / 'before.db'), key_ids(root / 'after.db')
           assert before and before <= after, 'The original Data Protection key ring did not survive container replacement'
           PYTHON
+
+      - name: Verify fresh PostgreSQL and SeaweedFS restore after restart
+        run: bash .github/scripts/s3-upgrade-smoke.sh seaweedfs
+      - name: Check out the pre-upgrade application
+        if: github.event_name == 'pull_request'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          path: upgrade-base
+          persist-credentials: false
+      - name: Read existing RustFS files after replacing only the CistaNAS app
+        if: github.event_name == 'pull_request'
+        run: |
+          docker build --tag cistanas:upgrade-base upgrade-base
+          bash .github/scripts/s3-upgrade-smoke.sh rustfs
 
   android-build:
     runs-on: ubuntu-latest
