@@ -44,7 +44,7 @@ internal static class V8SigningIdentityEndpoints
         }).WithMetadata(new RequestSizeLimitAttribute(16 * 1024));
     }
 
-    private static async Task<ApplicationUser?> ResolveCurrentAccountAsync(
+    internal static async Task<ApplicationUser?> ResolveCurrentAccountAsync(
         UserManager<ApplicationUser> accounts, HttpContext context)
     {
         // The existing JWT name/sub are usernames, not stable database IDs.
