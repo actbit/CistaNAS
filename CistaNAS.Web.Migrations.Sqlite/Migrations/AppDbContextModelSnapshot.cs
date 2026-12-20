@@ -485,6 +485,96 @@ namespace CistaNAS.Web.Migrations.Sqlite.Migrations
                     b.ToTable("V8SlotVolumes", (string)null);
                 });
 
+            modelBuilder.Entity("CistaNAS.Web.Identity.V8UploadAdmissionRecord", b =>
+                {
+                    b.Property<Guid>("DeploymentId")
+                        .HasColumnType("TEXT");
+
+                    b.Property<Guid>("VolumeId")
+                        .HasColumnType("TEXT");
+
+                    b.Property<Guid>("FileId")
+                        .HasColumnType("TEXT");
+
+                    b.Property<Guid>("SaveId")
+                        .HasColumnType("TEXT");
+
+                    b.Property<int>("ChunkCount")
+                        .HasColumnType("INTEGER");
+
+                    b.Property<byte[]>("ChunkLayout")
+                        .IsRequired()
+                        .HasMaxLength(16)
+                        .HasColumnType("BLOB");
+
+                    b.Property<long>("ExpectedGeneration")
+                        .HasColumnType("INTEGER");
+
+                    b.Property<long>("ExpiresAtUnixMilliseconds")
+                        .HasColumnType("INTEGER");
+
+                    b.Property<byte[]>("IntentSha256")
+                        .IsRequired()
+                        .HasMaxLength(32)
+                        .HasColumnType("BLOB");
+
+                    b.Property<bool>("IsExpired")
+                        .HasColumnType("INTEGER");
+
+                    b.Property<int>("KeyEpoch")
+                        .HasColumnType("INTEGER");
+
+                    b.Property<string>("OwnerId")
+                        .IsRequired()
+                        .HasMaxLength(256)
+                        .HasColumnType("TEXT");
+
+                    b.Property<long>("ReservedBytes")
+                        .HasColumnType("INTEGER");
+
+                    b.HasKey("DeploymentId", "VolumeId", "FileId", "SaveId");
+
+                    b.HasIndex("DeploymentId", "VolumeId", "IsExpired", "ExpiresAtUnixMilliseconds");
+
+                    b.ToTable("V8UploadAdmissions", null, t =>
+                        {
+                            t.HasCheckConstraint("CK_V8UploadAdmissions_Bounds", "\"ChunkCount\" BETWEEN 1 AND 4 AND \"ReservedBytes\" BETWEEN 1 AND 4194304 AND \"ExpectedGeneration\" >= 0");
+                        });
+                });
+
+            modelBuilder.Entity("CistaNAS.Web.Identity.V8UploadOrdinalRecord", b =>
+                {
+                    b.Property<Guid>("DeploymentId")
+                        .HasColumnType("TEXT");
+
+                    b.Property<Guid>("VolumeId")
+                        .HasColumnType("TEXT");
+
+                    b.Property<Guid>("FileId")
+                        .HasColumnType("TEXT");
+
+                    b.Property<Guid>("SaveId")
+                        .HasColumnType("TEXT");
+
+                    b.Property<int>("Ordinal")
+                        .HasColumnType("INTEGER");
+
+                    b.Property<byte[]>("CiphertextSha256")
+                        .IsRequired()
+                        .HasMaxLength(32)
+                        .HasColumnType("BLOB");
+
+                    b.Property<int>("Length")
+                        .HasColumnType("INTEGER");
+
+                    b.HasKey("DeploymentId", "VolumeId", "FileId", "SaveId", "Ordinal");
+
+                    b.ToTable("V8UploadOrdinals", null, t =>
+                        {
+                            t.HasCheckConstraint("CK_V8UploadOrdinals_Bounds", "\"Ordinal\" BETWEEN 0 AND 3 AND \"Length\" BETWEEN 1 AND 1048576");
+                        });
+                });
+
             modelBuilder.Entity("CistaNAS.Web.Identity.V8VolumeAuthorityRecord", b =>
                 {
                     b.Property<Guid>("DeploymentId")
@@ -759,6 +849,28 @@ namespace CistaNAS.Web.Migrations.Sqlite.Migrations
                         .HasForeignKey("SlotId")
                         .OnDelete(DeleteBehavior.Cascade)
                         .IsRequired();
+                });
+
+            modelBuilder.Entity("CistaNAS.Web.Identity.V8UploadAdmissionRecord", b =>
+                {
+                    b.HasOne("CistaNAS.Web.Identity.V8VolumeAuthorityRecord", "Volume")
+                        .WithMany()
+                        .HasForeignKey("DeploymentId", "VolumeId")
+                        .OnDelete(DeleteBehavior.Restrict)
+                        .IsRequired();
+
+                    b.Navigation("Volume");
+                });
+
+            modelBuilder.Entity("CistaNAS.Web.Identity.V8UploadOrdinalRecord", b =>
+                {
+                    b.HasOne("CistaNAS.Web.Identity.V8UploadAdmissionRecord", "Anchor")
+                        .WithMany()
+                        .HasForeignKey("DeploymentId", "VolumeId", "FileId", "SaveId")
+                        .OnDelete(DeleteBehavior.Restrict)
+                        .IsRequired();
+
+                    b.Navigation("Anchor");
                 });
 
             modelBuilder.Entity("Microsoft.AspNetCore.Identity.IdentityRoleClaim<string>", b =>
