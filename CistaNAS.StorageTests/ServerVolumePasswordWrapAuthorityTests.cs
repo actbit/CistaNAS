@@ -14,6 +14,28 @@ namespace CistaNAS.StorageTests;
 public sealed class ServerVolumePasswordWrapAuthorityTests
 {
     [Fact]
+    public void NewServerVolumesHaveDistinctStableIdsBeforeAnyCanonicalImport()
+    {
+        var kdf = KdfSpec.LegacyPbkdf2(1000);
+        var first = VolumeHeader.Create("fixture-one", "fixture", "Fixture-only9!", 4096, kdf);
+        var second = VolumeHeader.Create("fixture-two", "fixture", "Fixture-only9!", 4096, kdf);
+        try
+        {
+            Assert.True(Guid.TryParse(first.Header.VolumeId, out var firstId));
+            Assert.True(Guid.TryParse(second.Header.VolumeId, out var secondId));
+            Assert.NotEqual(Guid.Empty, firstId);
+            Assert.NotEqual(Guid.Empty, secondId);
+            Assert.NotEqual(firstId, secondId);
+            Assert.Equal(firstId, Guid.Parse(first.Header.EnsureVolumeId()));
+        }
+        finally
+        {
+            if (first.MasterKey is not null) CryptographicOperations.ZeroMemory(first.MasterKey);
+            if (second.MasterKey is not null) CryptographicOperations.ZeroMemory(second.MasterKey);
+        }
+    }
+
+    [Fact]
     public async Task MarkedVolumeUsesOnlyExactCanonicalAccountAndNeverFallsBackAfterRemoval()
     {
         await using var dbConnection = new SqliteConnection("Data Source=:memory:");

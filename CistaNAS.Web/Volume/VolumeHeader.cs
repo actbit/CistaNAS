@@ -360,6 +360,8 @@ public sealed class VolumeHeader
             CipherAlgorithm = cipherAlgorithm,
             KeySize = GetKeySize(cipherAlgorithm),
         };
+        // Assign identity at creation; existing volumes keep their original metadata until a controlled import.
+        header.EnsureVolumeId();
         header.AddUserWrap(username, password, master, kdf);
         return (header, master);
     }
