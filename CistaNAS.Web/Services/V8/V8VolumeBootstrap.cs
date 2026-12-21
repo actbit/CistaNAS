@@ -55,6 +55,24 @@ internal sealed class V8VolumeBootstrap(AppDbContext db)
         }
     }
 
+    internal const int OwnerPageLimit = 64;
+
+    internal async Task<(Guid[] VolumeIds, Guid? NextAfter)> ListOwnAsync(Guid deploymentId,
+        string authenticatedOwnerId, Guid? after, int limit, CancellationToken ct = default)
+    {
+        if (deploymentId == Guid.Empty || string.IsNullOrWhiteSpace(authenticatedOwnerId)
+            || after == Guid.Empty || limit is < 1 or > OwnerPageLimit)
+            throw new ArgumentException("Invalid V8 owner volume page scope.");
+        var query = db.V8VolumeAuthorities.AsNoTracking()
+            .Where(v => v.DeploymentId == deploymentId && v.OwnerId == authenticatedOwnerId
+                && v.ProtocolVersion == ProtocolVersion && v.KeyEpoch == V8OwnerPasswordBootstrap.InitialKeyEpoch
+                && v.CatalogRevision.HasValue && !v.IsRetired && v.OwnerPasswordWrappedGroupKey != null);
+        if (after is Guid cursor)
+            query = query.Where(v => v.VolumeId.CompareTo(cursor) > 0);
+        var ids = await query.OrderBy(v => v.VolumeId).Select(v => v.VolumeId).Take(limit + 1).ToArrayAsync(ct);
+        return ids.Length > limit ? (ids[..limit], ids[limit - 1]) : (ids, null);
+    }
+
     internal async Task<V8OwnerPasswordWrap?> ReadOwnAsync(Guid deploymentId, string authenticatedOwnerId,
         Guid volumeId, CancellationToken ct = default)
     {
