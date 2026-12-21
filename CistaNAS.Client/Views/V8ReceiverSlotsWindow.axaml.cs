@@ -7,6 +7,7 @@ using Avalonia.Controls;
 using Avalonia.Interactivity;
 using Avalonia.Threading;
 using CistaNAS.Client.Api;
+using CistaNAS.Client.Services;
 using CistaNAS.Client.ViewModels;
 using CistaNAS.Shared.Crypto.V8;
 
@@ -32,6 +33,7 @@ public partial class V8ReceiverSlotsWindow : Window
     private Guid _deployment;
     private int? _nextOffset;
     private bool _busy;
+    private V8ContactQr.Candidate? _ownerQr;
 
     public V8ReceiverSlotsWindow()
     {
@@ -92,6 +94,52 @@ public partial class V8ReceiverSlotsWindow : Window
         });
     }
 
+    private async void ExportQrClick(object? sender, RoutedEventArgs args) =>
+        await UseOwnCardAsync(card => V8ContactQrFiles.ExportAsync(this, card, _cancel), "署名指紋 QR を保存しました。");
+
+    private async void CopyQrCardClick(object? sender, RoutedEventArgs args) =>
+        await UseOwnCardAsync(card => V8ContactQrFiles.CopyCardAsync(this, card, _cancel), "公開カードだけをコピーしました。");
+
+    private Task UseOwnCardAsync(Func<V8ContactIdentityCard, Task<bool>> action, string message) => RunAsync(async () =>
+    {
+        if (_workspace is null || _session?.State.Enrollment?.Card is not { } card) return;
+        if (await action(card) && IsCurrent) Result.Text = message;
+    });
+
+    private async void ImportQrClick(object? sender, RoutedEventArgs args) => await RunAsync(async () =>
+    {
+        if (_workspace is null || _pending is not null) return;
+        ClearQr();
+        try
+        {
+            var qr = await V8ContactQrFiles.ImportAsync(this, _cancel);
+            if (!IsCurrent || qr is null) return;
+            if (qr.DeploymentId != _deployment) throw new InvalidDataException();
+            _ownerQr = qr;
+            SetQrFieldsEnabled(false);
+            QrSummary.Text = $"未照合の QR\n導入 ID: {qr.DeploymentId:D}\n所有者 ID: {qr.AccountId}\n署名指紋: {qr.Fingerprint}";
+            Result.Text = "本人から直接受け取った QR であることを確認し、別に受け取った公開カードを貼り付けてください。";
+        }
+        catch (Exception e) when (e is IOException or InvalidDataException or InvalidOperationException)
+        {
+            if (IsCurrent) Result.Text = "この導入 ID の V8 署名指紋 QR が入った PNG/JPEG（4 MiB、長辺 2048 以下）を選んでください。";
+        }
+    });
+
+    private void ClearQrClick(object? sender, RoutedEventArgs args)
+    {
+        if (IsCurrent && !_busy) ClearQr();
+    }
+
+    private void ClearQr()
+    {
+        _ownerQr = null;
+        QrSummary.Text = "";
+        SetQrFieldsEnabled(true);
+    }
+
+    private void SetQrFieldsEnabled(bool enabled) => OwnerId.IsEnabled = OwnerFingerprint.IsEnabled = enabled;
+
     private void AddOwnerClick(object? sender, RoutedEventArgs args)
     {
         if (!IsCurrent || _workspace is null || _busy || _pending is not null) return;
@@ -100,7 +148,8 @@ public partial class V8ReceiverSlotsWindow : Window
             if (OwnerCard.Text is not { Length: > 0 and <= 16_384 } json || _owners.Count >= 64)
                 throw new ArgumentException();
             var card = JsonSerializer.Deserialize<V8ContactIdentityCard>(json, CardJson);
-            var owner = V8VerifiedSlotOwner.Confirm(card, _deployment, OwnerId.Text ?? "", OwnerFingerprint.Text ?? "");
+            var owner = _ownerQr is { } qr ? qr.ConfirmCard(card, _deployment)
+                : V8VerifiedSlotOwner.Confirm(card, _deployment, OwnerId.Text ?? "", OwnerFingerprint.Text ?? "");
             if (_owners.Any(x => x.OwnerId == owner.OwnerId))
             {
                 Result.Text = "この所有者は既に照合済みです。";
@@ -109,6 +158,7 @@ public partial class V8ReceiverSlotsWindow : Window
             _owners.Add(owner);
             OwnerRows.ItemsSource = _owners.Select(x => $"{x.OwnerId} · {x.SigningFingerprint}").ToArray();
             OwnerCard.Text = OwnerId.Text = OwnerFingerprint.Text = "";
+            ClearQr();
             Result.Text = "";
         }
         catch (Exception e) when (e is ArgumentException or System.IO.InvalidDataException or JsonException)

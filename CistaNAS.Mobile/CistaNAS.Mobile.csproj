@@ -31,6 +31,7 @@
 
   <ItemGroup>
     <ProjectReference Include="..\CistaNAS.Mobile.Core\CistaNAS.Mobile.Core.csproj" />
+    <Compile Include="..\CistaNAS.Client\Services\V8ContactQrFiles.cs" Link="Views\V8ContactQrFiles.cs" />
     <Compile Include="..\CistaNAS.Client\Services\ImagePreviewDecoder.cs" Link="Views\ImagePreviewDecoder.cs" />
   </ItemGroup>
 
