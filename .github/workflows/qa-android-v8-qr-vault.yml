@@ -35,6 +35,8 @@ jobs:
           git rev-parse HEAD^{tree}
           test -c /dev/kvm
           sudo chmod 666 /dev/kvm
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends libpulse0 libnss3 libxkbcommon-x11-0 libxcb-cursor0
           manager=$(find "$ANDROID_HOME/cmdline-tools" -type f -path '*/bin/sdkmanager' | sort -V | tail -n1)
           test -x "$manager"
           sdk_bin=$(dirname "$manager")
