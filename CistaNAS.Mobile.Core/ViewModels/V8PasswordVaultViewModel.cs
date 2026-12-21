@@ -107,16 +107,13 @@ public sealed partial class V8PasswordVaultViewModel : SessionViewModelBase
         using var stop = CancellationTokenSource.CreateLinkedTokenSource(op.Cancellation, scope.Cancellation);
         scope.EnsureCurrent();
         Status = "設定を更新中…";
-        var written = await scope.Client.PutVaultConsentAsync(current, enabled, stop.Token);
-        V8VaultConsentSnapshot? verified = null;
-        if (written == V8VaultConsentWrite.Written)
-            verified = await scope.Client.GetVaultConsentAsync(current.DeploymentId, current.UserId, stop.Token);
+        var verified = await scope.Client.SetAndVerifyVaultConsentAsync(current, enabled, stop.Token);
 
         op.Commit(() =>
         {
             scope.EnsureCurrent();
             if (!SameInputs(current.DeploymentId, current.UserId)) return;
-            if (verified is null || verified.Enabled != enabled || verified.Revision != current.Revision + 1)
+            if (verified is null)
                 Status = "変更結果を確認できませんでした。設定を読み直してください。";
             else ShowConsent(verified);
         });

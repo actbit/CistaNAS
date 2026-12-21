@@ -8,6 +8,9 @@ public partial class MainViewModel
 {
     [ObservableProperty] private bool _canManageV8ReceiverSlots;
     [ObservableProperty] private bool _canEnrollV8Signer;
+    [ObservableProperty] private bool _canOpenV8PasswordVault;
+    internal DesktopV8VaultSession? CurrentV8VaultSession => CanOpenV8PasswordVault ? _v8VaultSession : null;
+    private DesktopV8VaultSession? _v8VaultSession;
     internal DesktopV8ReceiverSession? CurrentV8ReceiverSession => CanManageV8ReceiverSlots ? _v8Session : null;
     internal DesktopV8ReceiverSession? CurrentV8EnrollmentSession => CanEnrollV8Signer ? _v8Session : null;
     private DesktopV8ReceiverSession? _v8Session;
@@ -30,12 +33,16 @@ public partial class MainViewModel
         {
             // Only forward the current login token to its original HTTPS origin.
             client = _connectV8(origin, token);
-            var state = await client.GetOwnAsync(lifetime);
-            if (state is null || lifetime.IsCancellationRequested || !IsLoggedIn || !ReferenceEquals(_api, session))
+            var vault = new DesktopV8VaultSession(client, origin, lifetime);
+            _v8VaultSession = vault;
+            client = null; // The vault login owns the client until logout or endpoint change.
+            CanOpenV8PasswordVault = true;
+            var state = await vault.Client.GetOwnAsync(lifetime);
+            if (state is null || lifetime.IsCancellationRequested || !IsLoggedIn || !ReferenceEquals(_api, session)
+                || !ReferenceEquals(_v8VaultSession, vault))
                 return;
-            var current = new DesktopV8ReceiverSession(client, state, lifetime);
+            var current = new DesktopV8ReceiverSession(vault.Client, state, lifetime);
             _v8Session = current;
-            client = null;
             CanEnrollV8Signer = state.Enrollment is null;
             if (state.Enrollment is not null)
                 await ProbeV8ReceiverRouteAsync(current);
@@ -47,7 +54,7 @@ public partial class MainViewModel
         finally
         {
             client?.Dispose();
-            if (ReferenceEquals(_v8Probe, stop) && _v8Session is null)
+            if (ReferenceEquals(_v8Probe, stop) && _v8VaultSession is null)
             {
                 _v8Probe = null;
                 stop.Dispose();
@@ -112,16 +119,20 @@ public partial class MainViewModel
     internal void EndV8ReceiverSession()
     {
         var stop = _v8Probe;
-        var session = _v8Session;
+        var vault = _v8VaultSession;
         _v8Probe = null;
+        _v8VaultSession = null;
         _v8Session = null;
         CanManageV8ReceiverSlots = false;
         CanEnrollV8Signer = false;
+        CanOpenV8PasswordVault = false;
         stop?.Cancel();
-        session?.Client.Dispose();
+        vault?.Client.Dispose();
         stop?.Dispose();
     }
 }
 
 internal sealed record DesktopV8ReceiverSession(CistaNasV8SigningIdentityClient Client,
     V8OwnSigningIdentity State, CancellationToken Lifetime);
+
+internal sealed record DesktopV8VaultSession(CistaNasV8SigningIdentityClient Client, Uri Origin, CancellationToken Lifetime);
