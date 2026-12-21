@@ -13,14 +13,15 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
-          fetch-depth: 2
+          fetch-depth: 3
       - uses: actions/setup-dotnet@a98b56852c35b8e3190ac28c8c2271da59106c68
         with:
           global-json-file: global.json
       - name: Generate and validate a real playable 3 GiB source
         shell: pwsh
         run: |
-          if ((git rev-parse HEAD^) -ne 'f5ba3f4cecc9e1c537e94cf02e761f9c299c1817') { throw 'Unexpected master base' }
+          git diff --quiet f5ba3f4cecc9e1c537e94cf02e761f9c299c1817 HEAD -- . ':(exclude).github/workflows/qa-e2e184.yml'
+          if ($LASTEXITCODE -ne 0) { throw 'Unexpected product tree' }
           if (-not (Get-Command ffmpeg -ErrorAction SilentlyContinue)) {
             choco install ffmpeg --yes --no-progress
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
@@ -179,13 +180,12 @@ jobs:
                           using (var create = await http.PostAsJsonAsync("/api/v1/volumes/",
                               new { name = volumeName, password, encrypted = false }))
                               Assert.Equal(HttpStatusCode.Created, create.StatusCode);
-                          using (var mount = await http.PostAsJsonAsync($"/api/v1/volumes/{volumeName}/mount", new { password }))
-                              mount.EnsureSuccessStatusCode();
+                          // CreateAsync already mounts the newly created ordinary volume.
                           using var body = new StreamContent(source, 256 * 1024);
                           body.Headers.ContentLength = source.Length;
                           long length = source.Length;
                           using (var put = await http.PostAsync(filePath, body))
-                              put.EnsureSuccessStatusCode();
+                              Assert.True(put.IsSuccessStatusCode, $"Upload rejected: {put.StatusCode}, {await put.Content.ReadAsStringAsync()}");
                           Console.WriteLine($"MEDIA84_UPLOADED bytes={length} sha={Convert.ToHexString(inputHash)}");
           
                           using var service = new RemoteFilePreviewService(new CistaNasApiClient(http), volumeName, null);
