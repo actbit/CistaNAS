@@ -583,46 +583,57 @@ public sealed partial class V8OwnerVolumeEndpointTests
             byte[] first = Enumerable.Range(0, 4133).Select(i => (byte)(i * 31 + 7)).ToArray();
             // The second generation is losslessly viewable as text in the native smoke.
             byte[] second = Enumerable.Range(0, first.Length).Select(i => (byte)('A' + (i * 7) % 26)).ToArray();
-            const int metadataDomain = int.MaxValue;
 
             async Task PublishAsync(long previous, byte[] plaintext, V8FileDekContext? alternate = null)
             {
                 var targetFile = alternate ?? file;
                 byte[] groupKey = expectedKey.Borrow().ToArray();
-                byte[] fileKey = E2eeCrypto.GenerateMasterKey();
                 try
                 {
-                    var salt = RandomNumberGenerator.GetBytes(E2eeCrypto.SaltSize);
-                    var pinned = new V8PinnedReadScope(targetFile, previous + 1);
-                    var dek = V8FileDekRecords.Wrap(fileKey, groupKey, targetFile);
-                    var chunks = new[] { plaintext[..4096], plaintext[4096..] }.Select((data, ordinal) =>
-                    {
-                        var body = E2eeCrypto.EncryptChunk(data, fileKey, ordinal, salt, ordinal == 0,
-                            algorithm: "chacha20-poly1305");
-                        return new V8EncryptedChunk(body, body.Length, SHA256.HashData(body));
-                    }).ToArray();
-                    var committed = V8ReadManifestCommitment.Create(pinned, plaintext.Length, 4096,
-                        Convert.ToHexString(salt), chunks.Select((c, i) =>
-                            new V8PinnedChunkMetadata(i, 0, Convert.ToHexString(c.Sha256))).ToArray());
-                    var opaque = E2eeCrypto.EncryptChunk(JsonSerializer.SerializeToUtf8Bytes(committed),
-                        fileKey, metadataDomain, [], false, algorithm: "chacha20-poly1305");
                     string filePath = $"/api/v8/owner/volumes/{volume:D}/files/{targetFile.FileId:D}";
                     Guid saveId = Guid.NewGuid();
                     string save = $"{filePath}/saves/{saveId:D}";
                     const string epoch = "?epoch=1";
-                    var plan = new V8AdmittedFileWriteEndpoints.SavePlan(previous,
-                        chunks.Select(c => c.Length).ToArray(), opaque, dek);
-                    var commit = new V8AdmittedFileWriteEndpoints.CommitRequest(plan,
-                        chunks.Select((c, ordinal) => new V8StagedObjectReference(ordinal, c.Length, c.Sha256)).ToArray());
                     using var writer = OpenSession(ownerToken);
                     using var nonOwner = OpenSession(otherToken);
                     using var lostResponse = new LoseV8CommitResponse(NewHandler());
                     using var saveClient = new CistaNasV8SigningIdentityClient(origin, ownerToken, lostResponse);
                     var fileOwner = Assert.IsType<V8OwnSigningIdentity>(await saveClient.GetOwnAsync());
                     var localScope = saveClient.BindOwnerVolumes(fileOwner, deployment, ownerPin);
-                    byte[][] source = chunks.Select(chunk => chunk.Ciphertext.ToArray()).ToArray();
-                    var draft = saveClient.PrepareOwnerFileSave(localScope, targetFile, saveId, previous, opaque, dek, source);
-                    foreach (var buffer in source) Array.Clear(buffer); // Draft owns the original exact ciphertext.
+                    if (previous == 0 && alternate is null)
+                    {
+                        using var truncated = new MemoryStream(plaintext, writable: false);
+                        await Assert.ThrowsAsync<EndOfStreamException>(() => saveClient.PrepareOwnerFileFromStreamAsync(
+                            localScope, typedRead, targetFile, saveId, previous, truncated, plaintext.Length + 1,
+                            password, loginLifetime.Token, chunkSize: 4096));
+                        using var grown = new MemoryStream(plaintext, writable: false);
+                        await Assert.ThrowsAsync<InvalidDataException>(() => saveClient.PrepareOwnerFileFromStreamAsync(
+                            localScope, typedRead, targetFile, saveId, previous, grown, plaintext.Length - 1,
+                            password, loginLifetime.Token, chunkSize: 4096));
+                        using var wrongUnlock = new MemoryStream(plaintext, writable: false);
+                        await Assert.ThrowsAnyAsync<CryptographicException>(() => saveClient.PrepareOwnerFileFromStreamAsync(
+                            localScope, typedRead, targetFile, saveId, previous, wrongUnlock, plaintext.Length,
+                            "wrong-volume-password"u8, loginLifetime.Token, chunkSize: 4096));
+                    }
+
+                    var fixtureSource = Path.Combine(root.FullName, $"synthetic-source-{saveId:N}.bin");
+                    CistaNasV8SigningIdentityClient.OwnerFileSaveDraft draft;
+                    await File.WriteAllBytesAsync(fixtureSource, plaintext);
+                    try
+                    {
+                        await using var stream = new FileStream(fixtureSource, FileMode.Open, FileAccess.Read,
+                            FileShare.Read, 4096, FileOptions.Asynchronous | FileOptions.SequentialScan);
+                        draft = await saveClient.PrepareOwnerFileFromStreamAsync(localScope, typedRead, targetFile,
+                            saveId, previous, stream, stream.Length, password, loginLifetime.Token, chunkSize: 4096);
+                    }
+                    finally { File.Delete(fixtureSource); } // Transmission must not reopen the source.
+
+                    using var planBody = draft.Admission();
+                    var plan = Assert.IsType<V8AdmittedFileWriteEndpoints.SavePlan>(
+                        await planBody.ReadFromJsonAsync<V8AdmittedFileWriteEndpoints.SavePlan>());
+                    using var commitBody = draft.Commit();
+                    var commit = Assert.IsType<V8AdmittedFileWriteEndpoints.CommitRequest>(
+                        await commitBody.ReadFromJsonAsync<V8AdmittedFileWriteEndpoints.CommitRequest>());
                     using (await SendJsonAsync(nonOwner, HttpMethod.Put, "/admission", plan, HttpStatusCode.NotFound)) { }
                     using (var cancelled = new CancellationTokenSource())
                     {
@@ -635,13 +646,13 @@ public sealed partial class V8OwnerVolumeEndpointTests
                         () => saveClient.BeginOwnerFileSaveAsync(rebound, draft, loginLifetime.Token));
                     await saveClient.BeginOwnerFileSaveAsync(localScope, draft, loginLifetime.Token);
                     await saveClient.BeginOwnerFileSaveAsync(localScope, draft, loginLifetime.Token);
-                    for (int ordinal = 0; ordinal < chunks.Length; ordinal++)
+                    for (int ordinal = 0; ordinal < draft.ChunkCount; ordinal++)
                     {
-                        var chunk = chunks[ordinal];
-                        string path = $"{save}/chunks/{ordinal}{epoch}&sha256={Convert.ToHexString(chunk.Sha256)}";
+                        string path = $"{save}/chunks/{ordinal}{epoch}&sha256={draft.Digest(ordinal)}";
                         if (ordinal == 0)
                         {
-                            byte[] wrong = chunk.Ciphertext.ToArray();
+                            using var ciphertext = draft.Chunk(ordinal);
+                            byte[] wrong = (await ciphertext.ReadAsByteArrayAsync()).ToArray();
                             wrong[0] ^= 1;
                             await StageAsync(path, wrong, HttpStatusCode.BadRequest);
                         }
@@ -699,7 +710,6 @@ public sealed partial class V8OwnerVolumeEndpointTests
                 finally
                 {
                     CryptographicOperations.ZeroMemory(groupKey);
-                    CryptographicOperations.ZeroMemory(fileKey);
                 }
             }
 
