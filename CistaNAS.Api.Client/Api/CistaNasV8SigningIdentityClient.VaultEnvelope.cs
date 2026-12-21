@@ -5,7 +5,7 @@ using System.Net.Http.Headers;
 namespace CistaNAS.Client.Api;
 
 /// <summary>Opaque bytes only. The caller must authenticate and open client-encrypted data locally.</summary>
-public sealed record V8VaultEnvelope(long Revision, byte[] Bytes);
+internal sealed record V8VaultEnvelope(long Revision, byte[] Bytes);
 public enum V8VaultEnvelopeWrite { Written, Conflict, Invalid }
 
 public sealed partial class CistaNasV8SigningIdentityClient
@@ -15,7 +15,7 @@ public sealed partial class CistaNasV8SigningIdentityClient
     private const int MaxVaultEnvelopeBytes = 32 * 1024;
 
     /// <summary>Returns null for absent data or no longer current consent; never enables or unlocks the vault.</summary>
-    public async Task<V8VaultEnvelope?> GetVaultEnvelopeAsync(V8VaultConsentSnapshot consent, CancellationToken ct = default)
+    internal async Task<V8VaultEnvelope?> GetVaultEnvelopeAsync(V8VaultConsentSnapshot consent, CancellationToken ct = default)
     {
         RequireEnabledVaultConsent(consent, ct);
         using var budget = CancellationTokenSource.CreateLinkedTokenSource(ct);
@@ -52,7 +52,7 @@ public sealed partial class CistaNasV8SigningIdentityClient
     }
 
     /// <summary>Stores only an already encrypted envelope. Do not retry automatically or advance a stale revision.</summary>
-    public async Task<V8VaultEnvelopeWrite> PutVaultEnvelopeAsync(V8VaultConsentSnapshot consent, long expectedRevision,
+    internal async Task<V8VaultEnvelopeWrite> PutVaultEnvelopeAsync(V8VaultConsentSnapshot consent, long expectedRevision,
         ReadOnlyMemory<byte> encryptedEnvelope, CancellationToken ct = default)
     {
         RequireEnabledVaultConsent(consent, ct);
