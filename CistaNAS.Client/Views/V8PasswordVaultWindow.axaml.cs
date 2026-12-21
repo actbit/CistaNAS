@@ -37,6 +37,7 @@ public partial class V8PasswordVaultWindow : Window
         _logout.Dispose();
         _lifetime.Dispose();
         _state = null;
+        ClearEntries();
         Deployment.Text = Account.Text = "";
         base.OnClosed(e);
     }
@@ -47,6 +48,11 @@ public partial class V8PasswordVaultWindow : Window
         if (EnableVault is not null) EnableVault.IsEnabled = false;
         if (DisableVault is not null) DisableVault.IsEnabled = false;
         if (Result is not null) Result.Text = "";
+        if (EntryPanel is not null) EntryPanel.IsVisible = false;
+        if (VaultPassphrase is not null && EntrySummary is not null
+            && PassphraseConfirmation is not null && EntryValue is not null && TargetId is not null
+            && ReplaceEntry is not null)
+            ClearEntries();
     }
 
     private async void ReadClick(object? sender, RoutedEventArgs args) => await RunAsync(async (session, ct) =>
@@ -77,11 +83,59 @@ public partial class V8PasswordVaultWindow : Window
         });
     }
 
+    private async void SaveEntryClick(object? sender, RoutedEventArgs args)
+    {
+        if (_state is not { Enabled: true } state) return;
+        string passphrase = VaultPassphrase.Text ?? "", confirmation = PassphraseConfirmation.Text ?? "",
+            value = EntryValue.Text ?? "", target = TargetId.Text ?? "";
+        var kind = EntryKind.SelectedIndex;
+        var replace = ReplaceEntry.IsChecked == true;
+        await RunAsync(async (session, ct) =>
+        {
+            var result = await V8VaultManualActions.SaveAsync(session.Client, state, passphrase, confirmation,
+                kind, target, value, replace, ct);
+            if (await ConfirmEntriesAsync(session, state, ct))
+                Result.Text = result == V8VaultEnvelopeWrite.Written
+                    ? "項目を暗号化して保存しました。"
+                    : "保存できませんでした。設定の変更、重複、または他の端末からの更新を確認してください。";
+        });
+    }
+
+    private async void UnlockEntriesClick(object? sender, RoutedEventArgs args)
+    {
+        if (_state is not { Enabled: true } state) return;
+        string passphrase = VaultPassphrase.Text ?? "";
+        await RunAsync(async (session, ct) =>
+        {
+            var entries = await V8VaultManualActions.InspectAsync(session.Client, state, passphrase, ct);
+            if (!await ConfirmEntriesAsync(session, state, ct)) return;
+            Result.Text = entries is null ? "保存済みの保管庫はありません。" : "解除を確認しました。パスワードは表示しません。";
+            EntrySummary.Text = entries is null ? "" : string.Join("\n", entries.Select(V8VaultManualActions.Describe));
+        });
+    }
+
+    private async Task<bool> ConfirmEntriesAsync(DesktopV8VaultSession session, V8VaultConsentSnapshot state, CancellationToken ct)
+    {
+        var fresh = await session.Client.GetVaultConsentAsync(state.DeploymentId, state.UserId, ct);
+        ct.ThrowIfCancellationRequested();
+        Display(fresh);
+        if (fresh is { Enabled: true } && fresh.Revision == state.Revision) return true;
+        Result.Text = "保管庫の設定が変更されました。最新の設定を確認してください。";
+        return false;
+    }
+
+    private void ClearEntries()
+    {
+        VaultPassphrase.Text = PassphraseConfirmation.Text = EntryValue.Text = TargetId.Text = EntrySummary.Text = "";
+        ReplaceEntry.IsChecked = false;
+    }
+
     private void Display(V8VaultConsentSnapshot? state)
     {
         _state = state;
         EnableVault.IsEnabled = state is { Enabled: false };
         DisableVault.IsEnabled = state is { Enabled: true };
+        EntryPanel.IsVisible = DisableVault.IsEnabled;
         Result.Text = state is null ? "このサーバーでは保管庫を利用できません。"
             : state.Enabled ? "このアカウントの保管庫はオンです。" : "このアカウントの保管庫はオフです。";
     }
@@ -95,12 +149,16 @@ public partial class V8PasswordVaultWindow : Window
         Controls.IsEnabled = false;
         _state = null;
         EnableVault.IsEnabled = DisableVault.IsEnabled = false;
-        Result.Text = "設定を確認中…";
+        EntryPanel.IsVisible = false;
+        ClearEntries();
+        Result.Text = "操作を確認中…";
         try { await action(session, stop.Token); }
         catch (Exception e) when (MainViewModel.IsV8SessionFailure(e))
         {
             if (!stop.IsCancellationRequested)
-                Result.Text = "設定を確認できません。接続先・ログイン・ID を確認して読み直してください。";
+                Result.Text = e is System.Security.Cryptography.CryptographicException
+                    ? "保管庫を解除できません。パスフレーズを確認して設定を読み直してください。"
+                    : "操作を確認できません。入力・ログイン・接続先を確認して設定を読み直してください。";
         }
         finally
         {

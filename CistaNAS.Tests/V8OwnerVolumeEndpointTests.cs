@@ -251,6 +251,40 @@ public sealed class V8OwnerVolumeEndpointTests
                 Assert.Null(unlocked.CopySecret(V8VaultSecretKind.Communication, Guid.Empty));
                 unlocked.Dispose();
                 Assert.Throws<ObjectDisposedException>(() => unlocked.CopySecret(V8VaultSecretKind.Slot, slotId));
+                const string manualPass = "Fixture-Vault-Only-Password!";
+                const string communication = "Fixture-Communication-Secret!";
+                Assert.Equal(V8VaultEnvelopeWrite.Written,
+                    await V8VaultManualActions.SaveAsync(secondWire, renewed, manualPass, manualPass,
+                        0, "", communication, false, CancellationToken.None));
+                Assert.Equal(V8VaultEnvelopeWrite.Conflict,
+                    await V8VaultManualActions.SaveAsync(firstWire, firstRenewed, manualPass, manualPass,
+                        0, "", "Not-written", false, CancellationToken.None));
+                await Assert.ThrowsAsync<CryptographicException>(() =>
+                    V8VaultManualActions.SaveAsync(firstWire, firstRenewed, "Wrong-vault-password!", "Wrong-vault-password!",
+                        0, "", "Not-written", true, CancellationToken.None));
+                Assert.Equal(V8VaultEnvelopeWrite.Written,
+                    await V8VaultManualActions.SaveAsync(secondWire, renewed, manualPass, manualPass,
+                        0, "", "Fixture-Updated-Communication-Secret!", true, CancellationToken.None));
+                var entries = Assert.IsAssignableFrom<IReadOnlyList<V8VaultEntryReference>>(
+                    await V8VaultManualActions.InspectAsync(firstWire, firstRenewed, manualPass, CancellationToken.None));
+                Assert.Equal(2, entries.Count);
+                Assert.Contains(new V8VaultEntryReference(V8VaultSecretKind.Communication, Guid.Empty), entries);
+                Assert.Contains(new V8VaultEntryReference(V8VaultSecretKind.Slot, slotId), entries);
+                using var merged = Assert.IsType<V8UnlockedPasswordVault>(
+                    await firstWire.UnlockLocalVaultAsync(firstRenewed, vaultPassphrase));
+                Assert.Equal(4, merged.Revision);
+                byte[] kept = Assert.IsType<byte[]>(merged.CopySecret(V8VaultSecretKind.Slot, slotId));
+                byte[] updated = Assert.IsType<byte[]>(merged.CopySecret(V8VaultSecretKind.Communication, Guid.Empty));
+                try
+                {
+                    Assert.True(CryptographicOperations.FixedTimeEquals(slotSecret, kept));
+                    Assert.True(CryptographicOperations.FixedTimeEquals("Fixture-Updated-Communication-Secret!"u8, updated));
+                }
+                finally
+                {
+                    CryptographicOperations.ZeroMemory(kept);
+                    CryptographicOperations.ZeroMemory(updated);
+                }
             }
             finally
             {
