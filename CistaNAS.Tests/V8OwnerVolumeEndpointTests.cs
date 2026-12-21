@@ -37,8 +37,10 @@ namespace CistaNAS.Tests;
 
 public sealed class V8OwnerVolumeEndpointTests
 {
-    [Fact]
-    public async Task RealHttpsVaultSyncAndLocalUnlockAcrossLogins()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task RealHttpsConfiguredVaultSyncAndLocalUnlockAcrossLogins(bool enabled)
     {
         using var cert = CreateLocalCertificate();
         var root = Directory.CreateTempSubdirectory("cista-v8-vault-consent-");
@@ -56,6 +58,9 @@ public sealed class V8OwnerVolumeEndpointTests
             DataRoot = root.FullName,
             Database = new DatabaseOptions { Provider = "sqlite", ConnectionString = path },
         };
+        Assert.False(options.V8.PasswordVaultEnabled);
+        options.V8.PasswordVaultEnabled = enabled;
+        options.V8.DeploymentId = deployment;
         options.Jwt.Issuer = issuer;
         options.Jwt.Audience = audience;
         options.Jwt.AccessTokenMinutes = 5;
@@ -66,7 +71,6 @@ public sealed class V8OwnerVolumeEndpointTests
             new SqliteConnectionStringBuilder { DataSource = path, Pooling = false }.ToString(),
             sqlite => sqlite.MigrationsAssembly("CistaNAS.Web.Migrations.Sqlite")));
         builder.Services.AddDataProtection().UseEphemeralDataProtectionProvider();
-        builder.Services.AddScoped<V8PasswordVaultStore>();
         builder.Services.AddAuthentication(JwtBearerDefaults.AuthenticationScheme).AddJwtBearer(o =>
         {
             o.TokenValidationParameters = new TokenValidationParameters
@@ -88,8 +92,7 @@ public sealed class V8OwnerVolumeEndpointTests
         app.UseAuthorization();
         app.UseRateLimiter();
         app.MapCistaNasApi(app.MapGroup("/api/v1"));
-        app.MapV8PasswordVaultConsent(deployment); // isolated fixture only
-        app.MapV8PasswordVaultEnvelope(deployment);
+        app.MapConfiguredV8PasswordVault(options.V8);
         try
         {
             string ownerId, otherId;
@@ -142,6 +145,18 @@ public sealed class V8OwnerVolumeEndpointTests
                 Assert.True(response.Headers.CacheControl?.NoStore);
                 return response.StatusCode;
             }
+            if (!enabled)
+            {
+                using var disabledClient = Open(await Login("vault-owner-fixture"));
+                using var consent = await disabledClient.GetAsync(route);
+                using var envelope = await disabledClient.GetAsync(V8PasswordVaultEnvelopeEndpoints.Path + "?consentRevision=1");
+                using var putConsent = await disabledClient.PutAsJsonAsync(route, new { expectedRevision = 0, enabled = true });
+                Assert.Equal(HttpStatusCode.NotFound, consent.StatusCode);
+                Assert.Equal(HttpStatusCode.NotFound, envelope.StatusCode);
+                Assert.Equal(HttpStatusCode.NotFound, putConsent.StatusCode);
+                return;
+            }
+
             using var unauthenticated = await anonymous.GetAsync(route);
             Assert.Equal(HttpStatusCode.Unauthorized, unauthenticated.StatusCode);
             string firstToken = await Login("vault-owner-fixture"), secondToken = await Login("vault-owner-fixture");

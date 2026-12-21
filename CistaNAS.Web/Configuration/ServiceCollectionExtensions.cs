@@ -64,6 +64,15 @@ public static class ServiceCollectionExtensions
             services.AddScoped<CistaNAS.Web.Services.V8.V8VolumeSlotRegistry>();
         }
 
+        if (cista.V8.PasswordVaultEnabled)
+        {
+            if (cista.V8.DeploymentId == Guid.Empty)
+                throw new InvalidOperationException("Set CistaNas:V8:DeploymentId before enabling the password vault API.");
+            if (cista.Database.Provider?.Trim().ToLowerInvariant() is not ("sqlite" or "postgresql"))
+                throw new InvalidOperationException("The password vault requires SQLite for a single server or shared PostgreSQL.");
+            services.AddScoped<CistaNAS.Web.Services.V8.V8PasswordVaultStore>();
+        }
+
         // AccountService からも利用されるため、Program.cs 経由でないテスト/ホストでも
         // SecurityStamp キャッシュを必ず解決できるよう、サービス登録の責務をここに集約する。
         services.AddMemoryCache();
