@@ -1,0 +1,62 @@
+name: Isolated Win32 V8 receiver controls
+on:
+  push:
+    branches: [qa/v8-native-receiver-controls]
+permissions:
+  contents: read
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 22
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-dotnet@a98b56852c35b8e3190ac28c8c2271da59106c68
+        with:
+          global-json-file: global.json
+      - name: Compose exact receiver proposals in runner workspace
+        shell: bash
+        run: |
+          set -euo pipefail
+          git config user.name test-fixture
+          git config user.email test-fixture@example.invalid
+          git fetch --no-tags origin c145bb86d9bb411f24631caaa800b7444a6d43fc 5c9bcab514d605f73d31a30cb125e3dc77512cec
+          git merge --no-edit --no-ff c145bb86d9bb411f24631caaa800b7444a6d43fc
+          git merge --no-edit --no-ff 5c9bcab514d605f73d31a30cb125e3dc77512cec
+          git diff --check
+          git rev-parse HEAD HEAD^{tree}
+      - name: Wire native controls to isolated HTTPS fixture
+        shell: pwsh
+        run: |
+          $path = 'CistaNAS.Tests/V8OwnerVolumeEndpointTests.cs'
+          $source = [IO.File]::ReadAllText($path)
+          $old = 'var draft = await workspace.PrepareCreateWithVaultAsync([allowed], 1, slotSecret, vaultPassphrase);'
+          $tail = 'Assert.Equal(draft.SlotId, Assert.Single((await workspace.ListAsync())!.Slots).SlotId);'
+          if (($source.Split($old).Length -ne 2) -or ($source.Split($tail).Length -ne 2)) { throw 'Fixture seam changed' }
+          $source = $source.Replace($old, @'
+          #if V8_QR_VAULT_NATIVE_FIXTURE
+                              await NativeV8ReceiverControlsFixtureApp.RunAsync(
+                                  new CistaNAS.Client.ViewModels.DesktopV8ReceiverSession(secondWire, receiver, lifetime.Token),
+                                  otherEnrollment.Card, System.Text.Encoding.UTF8.GetString(slotSecret), manualPass);
+                              var nativeSlotId = Assert.Single((await workspace.ListAsync())!.Slots).SlotId;
+                              var nativeReadback = Assert.IsType<V8ReceiverSlotRegistration>(await workspace.ReadAsync(nativeSlotId));
+                              Assert.Equal(ownerId, nativeReadback.Policy.RecipientId);
+                              Assert.Equal(otherId, Assert.Single(nativeReadback.Policy.Owners).UserId);
+                              Assert.Equal(1, nativeReadback.Policy.MaxVolumes);
+          #else
+                              var draft = await workspace.PrepareCreateWithVaultAsync([allowed], 1, slotSecret, vaultPassphrase);
+          '@)
+          $source = $source.Replace($tail, "$tail`n#endif")
+          [IO.File]::WriteAllText($path, $source)
+      - name: Exercise real Win32 receiver controls and HTTPS readback
+        shell: pwsh
+        run: |
+          dotnet test CistaNAS.Tests/CistaNAS.Tests.csproj -p:DefineConstants=V8_QR_VAULT_NATIVE_FIXTURE --filter FullyQualifiedName~RealHttpsConfiguredVaultSync --logger "console;verbosity=normal" --logger "trx;LogFileName=windows-native-v8-controls.trx"
+      - uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f2
+        if: always()
+        with:
+          name: windows-native-v8-controls
+          path: CistaNAS.Tests/TestResults/windows-native-v8-controls.trx
+          if-no-files-found: warn
