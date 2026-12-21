@@ -1,4 +1,8 @@
 using System.Data.Common;
+using System.Security.Cryptography;
+using System.Text.Json;
+using CistaNAS.Shared.Crypto;
+using CistaNAS.Web.Volume;
 using CistaNAS.Web.Identity;
 using Microsoft.AspNetCore.Identity;
 using Microsoft.EntityFrameworkCore;
@@ -16,6 +20,9 @@ public sealed class ServerVolumePasswordPublisherTests
         var root = Directory.CreateTempSubdirectory("cista-wrap-publish-");
         try
         {
+            byte[][] keys = [RandomNumberGenerator.GetBytes(32), RandomNumberGenerator.GetBytes(32)];
+            const string username = "wrap-fixture";
+            var fixtureKdf = KdfSpec.LegacyPbkdf2(1000);
             const string oldPassword = "Fixture-only-old9!";
             const string newPassword = "Fixture-only-new9!";
             var failure = new RejectCommit();
@@ -28,24 +35,34 @@ public sealed class ServerVolumePasswordPublisherTests
             var publisher = new ServerVolumePasswordPublisher(container.GetRequiredService<IServiceScopeFactory>());
 
             string id, stamp;
+            Guid[] volumeIds;
             ServerVolumePasswordPublisher.Replacement[] replacements;
             await using (var setup = container.CreateAsyncScope())
             {
                 var db = setup.ServiceProvider.GetRequiredService<AppDbContext>();
                 await db.Database.MigrateAsync();
                 var identity = setup.ServiceProvider.GetRequiredService<UserManager<ApplicationUser>>();
-                var user = new ApplicationUser { UserName = "wrap-fixture" };
+                var user = new ApplicationUser { UserName = username };
                 Assert.True((await identity.CreateAsync(user, oldPassword)).Succeeded);
                 id = user.Id;
                 stamp = user.SecurityStamp ?? throw new InvalidOperationException("No security stamp.");
-                var rows = Enumerable.Range(0, 2).Select(i => new ServerVolumePasswordWrapRecord
+                var rows = keys.Select(key =>
                 {
-                    AccountId = id, VolumeId = Guid.NewGuid(), Version = Guid.NewGuid(), EncodedWrap = [11, (byte)i],
+                    var header = new VolumeHeader { Encrypted = true, EncryptionMode = "server" };
+                    header.AddUserWrap(username, oldPassword, key, fixtureKdf);
+                    return new ServerVolumePasswordWrapRecord
+                    {
+                        AccountId = id, VolumeId = Guid.NewGuid(), Version = Guid.NewGuid(),
+                        EncodedWrap = JsonSerializer.SerializeToUtf8Bytes(header.UserKeys[username]),
+                    };
                 }).ToArray();
                 db.AddRange(rows);
                 await db.SaveChangesAsync();
-                replacements = rows.Select(row => new ServerVolumePasswordPublisher.Replacement(
-                    row.VolumeId, row.Version, [22, row.EncodedWrap[1]])).ToArray();
+                Assert.Throws<InvalidDataException>(() => ServerVolumePasswordWrapPreparation.Prepare(
+                    rows[0], "wrong-account", username, oldPassword, newPassword, fixtureKdf));
+                replacements = rows.Select(row => ServerVolumePasswordWrapPreparation.Prepare(
+                    row, id, username, oldPassword, newPassword, fixtureKdf)).ToArray();
+                volumeIds = rows.Select(row => row.VolumeId).ToArray();
             }
 
             var outdated = replacements.ToArray();
@@ -61,24 +78,30 @@ public sealed class ServerVolumePasswordPublisherTests
             await Assert.ThrowsAsync<InvalidOperationException>(() =>
                 publisher.PublishAsync(id, stamp, oldPassword, newPassword, replacements, default));
             failure.Armed = false;
-            await VerifyAsync(newPassword, oldPassword, 11);
+            await VerifyAsync(newPassword, oldPassword);
             Assert.Equal(ServerVolumePasswordPublisher.Outcome.Committed,
                 await publisher.PublishAsync(id, stamp, oldPassword, newPassword, replacements, default));
-            await VerifyAsync(oldPassword, newPassword, 22);
+            await VerifyAsync(oldPassword, newPassword);
 
-            async Task VerifyAsync(string notAccepted, string accepted, byte prefix)
+            async Task VerifyAsync(string notAccepted, string accepted)
             {
                 await using var scope = container.CreateAsyncScope();
                 var identity = scope.ServiceProvider.GetRequiredService<UserManager<ApplicationUser>>();
                 var user = await identity.FindByIdAsync(id) ?? throw new InvalidOperationException("No user.");
                 Assert.True(await identity.CheckPasswordAsync(user, accepted));
                 Assert.False(await identity.CheckPasswordAsync(user, notAccepted));
-                var values = (await scope.ServiceProvider.GetRequiredService<AppDbContext>()
-                    .Set<ServerVolumePasswordWrapRecord>().AsNoTracking().Where(r => r.AccountId == id).ToListAsync())
-                    .Select(r => r.EncodedWrap).OrderBy(value => value[1]).ToArray();
-                Assert.Equal(2, values.Length);
-                Assert.Equal(new byte[] { prefix, 0 }, values[0]);
-                Assert.Equal(new byte[] { prefix, 1 }, values[1]);
+                var rows = await scope.ServiceProvider.GetRequiredService<AppDbContext>()
+                    .Set<ServerVolumePasswordWrapRecord>().AsNoTracking().Where(r => r.AccountId == id).ToListAsync();
+                Assert.Equal(volumeIds.Length, rows.Count);
+                for (int i = 0; i < volumeIds.Length; i++)
+                {
+                    var row = Assert.Single(rows, candidate => candidate.VolumeId == volumeIds[i]);
+                    var header = ServerVolumePasswordWrapPreparation.ReadCurrent(row.EncodedWrap, username);
+                    Assert.Null(header.UnwrapMasterKey(username, notAccepted));
+                    byte[]? key = header.UnwrapMasterKey(username, accepted);
+                    try { Assert.Equal(keys[i], key); }
+                    finally { if (key is not null) CryptographicOperations.ZeroMemory(key); }
+                }
             }
         }
         finally { root.Delete(recursive: true); }
