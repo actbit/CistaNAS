@@ -38,6 +38,161 @@ namespace CistaNAS.Tests;
 public sealed class V8OwnerVolumeEndpointTests
 {
     [Fact]
+    public async Task RealHttpsVaultConsentSynchronizesAcrossLoginsWithoutCrossingAccounts()
+    {
+        using var cert = CreateLocalCertificate();
+        var root = Directory.CreateTempSubdirectory("cista-v8-vault-consent-");
+        string path = Path.Combine(root.FullName, "catalog.sqlite");
+        Guid deployment = Guid.NewGuid();
+        byte[] tokenBytes = RandomNumberGenerator.GetBytes(32);
+        const string issuer = "vault-consent-fixture";
+        const string audience = "vault-consent-fixture-client";
+        const string password = "Synthetic-vault-Password-8!";
+        var builder = WebApplication.CreateBuilder(new WebApplicationOptions { Args = [] });
+        builder.Configuration["AllowedHosts"] = "127.0.0.1";
+        builder.WebHost.ConfigureKestrel(o => o.Listen(IPAddress.Loopback, 0, l => l.UseHttps(cert)));
+        var options = new CistaNasOptions
+        {
+            DataRoot = root.FullName,
+            Database = new DatabaseOptions { Provider = "sqlite", ConnectionString = path },
+        };
+        options.Jwt.Issuer = issuer;
+        options.Jwt.Audience = audience;
+        options.Jwt.AccessTokenMinutes = 5;
+        builder.Services.AddSingleton(Microsoft.Extensions.Options.Options.Create(options));
+        builder.Services.AddSingleton(new JwtSigningKey(tokenBytes));
+        builder.Services.AddCistaNasServices(options);
+        builder.Services.ConfigureDbContext<AppDbContext>(o => o.UseSqlite(
+            new SqliteConnectionStringBuilder { DataSource = path, Pooling = false }.ToString(),
+            sqlite => sqlite.MigrationsAssembly("CistaNAS.Web.Migrations.Sqlite")));
+        builder.Services.AddDataProtection().UseEphemeralDataProtectionProvider();
+        builder.Services.AddScoped<V8PasswordVaultStore>();
+        builder.Services.AddAuthentication(JwtBearerDefaults.AuthenticationScheme).AddJwtBearer(o =>
+        {
+            o.TokenValidationParameters = new TokenValidationParameters
+            {
+                ValidIssuer = issuer, ValidAudience = audience, IssuerSigningKey = new SymmetricSecurityKey(tokenBytes),
+                ValidateIssuer = true, ValidateAudience = true, ValidateIssuerSigningKey = true,
+                ValidateLifetime = true, NameClaimType = ClaimTypes.Name,
+            };
+        });
+        builder.Services.AddAuthorization();
+        builder.Services.AddRateLimiter(o =>
+        {
+            o.AddPolicy("api", _ => RateLimitPartition.GetNoLimiter("fixture"));
+            o.AddPolicy("auth", _ => RateLimitPartition.GetNoLimiter("fixture-auth"));
+        });
+        await using var app = builder.Build();
+        app.UseRouting();
+        app.UseAuthentication();
+        app.UseAuthorization();
+        app.UseRateLimiter();
+        app.MapCistaNasApi(app.MapGroup("/api/v1"));
+        app.MapV8PasswordVaultConsent(deployment); // isolated fixture only
+        try
+        {
+            string ownerId, otherId;
+            await using (var setup = app.Services.CreateAsyncScope())
+            {
+                await setup.ServiceProvider.GetRequiredService<AppDbContext>().Database.MigrateAsync();
+                var users = setup.ServiceProvider.GetRequiredService<UserManager<ApplicationUser>>();
+                var owner = new ApplicationUser { UserName = "vault-owner-fixture" };
+                var other = new ApplicationUser { UserName = "vault-other-fixture" };
+                Assert.True((await users.CreateAsync(owner, password)).Succeeded);
+                Assert.True((await users.CreateAsync(other, password)).Succeeded);
+                (ownerId, otherId) = (owner.Id, other.Id);
+            }
+            await app.StartAsync();
+            var origin = new Uri(Assert.Single(app.Services.GetRequiredService<IServer>().Features
+                .Get<IServerAddressesFeature>()!.Addresses));
+            HttpClientHandler TrustedHandler() => new()
+            {
+                AllowAutoRedirect = false, UseCookies = false, UseProxy = false,
+                ServerCertificateCustomValidationCallback = (_, peer, _, errors) =>
+                    peer is not null && (errors & ~SslPolicyErrors.RemoteCertificateChainErrors) == SslPolicyErrors.None
+                    && CryptographicOperations.FixedTimeEquals(
+                        peer.GetCertHash(HashAlgorithmName.SHA256), cert.GetCertHash(HashAlgorithmName.SHA256)),
+            };
+            HttpClient Open(string? bearer = null)
+            {
+                var client = new HttpClient(TrustedHandler()) { BaseAddress = origin, Timeout = TimeSpan.FromSeconds(20) };
+                if (bearer is not null) client.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", bearer);
+                return client;
+            }
+            using var anonymous = Open();
+            async Task<string> Login(string username)
+            {
+                using var response = await anonymous.PostAsJsonAsync("/api/v1/auth/login", new LoginRequest(username, password));
+                response.EnsureSuccessStatusCode();
+                return Assert.IsType<LoginResponse>(await response.Content.ReadFromJsonAsync<LoginResponse>()).AccessToken;
+            }
+            const string route = V8PasswordVaultConsentEndpoints.Path;
+            async Task<V8PasswordVaultConsentEndpoints.ConsentResponse> Read(HttpClient client)
+            {
+                using var response = await client.GetAsync(route);
+                Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+                Assert.True(response.Headers.CacheControl?.NoStore);
+                return Assert.IsType<V8PasswordVaultConsentEndpoints.ConsentResponse>(
+                    await response.Content.ReadFromJsonAsync<V8PasswordVaultConsentEndpoints.ConsentResponse>());
+            }
+            async Task<HttpStatusCode> Write(HttpClient client, long revision, bool enabled)
+            {
+                using var response = await client.PutAsJsonAsync(route, new { expectedRevision = revision, enabled });
+                Assert.True(response.Headers.CacheControl?.NoStore);
+                return response.StatusCode;
+            }
+            using var unauthenticated = await anonymous.GetAsync(route);
+            Assert.Equal(HttpStatusCode.Unauthorized, unauthenticated.StatusCode);
+            string firstToken = await Login("vault-owner-fixture"), secondToken = await Login("vault-owner-fixture");
+            Assert.NotEqual(firstToken, secondToken);
+            using var first = Open(firstToken);
+            using var second = Open(secondToken);
+            using var otherClient = Open(await Login("vault-other-fixture"));
+            using var firstWire = new CistaNasV8SigningIdentityClient(origin, firstToken, TrustedHandler());
+            using var secondWire = new CistaNasV8SigningIdentityClient(origin, secondToken, TrustedHandler());
+            var initial = Assert.IsType<V8VaultConsentSnapshot>(await firstWire.GetVaultConsentAsync(deployment, ownerId));
+            Assert.False(initial.Enabled);
+            Assert.Equal(0, initial.Revision);
+            await Assert.ThrowsAsync<ArgumentException>(() => secondWire.PutVaultConsentAsync(initial, true));
+            await Assert.ThrowsAsync<InvalidDataException>(() => firstWire.GetVaultConsentAsync(deployment, otherId));
+            Assert.Equal(new V8PasswordVaultConsentEndpoints.ConsentResponse(deployment, ownerId, 0, false), await Read(first));
+            Assert.Equal(new V8PasswordVaultConsentEndpoints.ConsentResponse(deployment, otherId, 0, false), await Read(otherClient));
+            using var foreignBody = await first.PutAsJsonAsync(route, new { expectedRevision = 0, enabled = true, userId = otherId });
+            Assert.Equal(HttpStatusCode.BadRequest, foreignBody.StatusCode);
+            using var missing = await first.PutAsJsonAsync(route, new { expectedRevision = 0 });
+            Assert.Equal(HttpStatusCode.BadRequest, missing.StatusCode);
+            var result = await Task.WhenAll(Write(first, 0, true), Write(second, 0, true));
+            Assert.Equal(1, result.Count(x => x == HttpStatusCode.NoContent));
+            Assert.Equal(1, result.Count(x => x == HttpStatusCode.Conflict));
+            Assert.Equal(new V8PasswordVaultConsentEndpoints.ConsentResponse(deployment, ownerId, 1, true), await Read(second));
+            var current = Assert.IsType<V8VaultConsentSnapshot>(await secondWire.GetVaultConsentAsync(deployment, ownerId));
+            Assert.True(current.Enabled);
+            Assert.Equal(1, current.Revision);
+            Assert.Equal(V8VaultConsentWrite.Written, await secondWire.PutVaultConsentAsync(current, false));
+            Assert.Equal(V8VaultConsentWrite.Conflict, await secondWire.PutVaultConsentAsync(current, true));
+            Assert.Equal(HttpStatusCode.Conflict, await Write(second, 1, true));
+            Assert.Equal(new V8PasswordVaultConsentEndpoints.ConsentResponse(deployment, ownerId, 2, false), await Read(second));
+            Assert.Equal(new V8PasswordVaultConsentEndpoints.ConsentResponse(deployment, otherId, 0, false), await Read(otherClient));
+            await using (var change = app.Services.CreateAsyncScope())
+            {
+                var users = change.ServiceProvider.GetRequiredService<UserManager<ApplicationUser>>();
+                var owner = Assert.IsType<ApplicationUser>(await users.FindByIdAsync(ownerId));
+                Assert.True((await users.UpdateSecurityStampAsync(owner)).Succeeded);
+            }
+            using var stale = await second.PutAsJsonAsync(route, new { expectedRevision = 2, enabled = true });
+            Assert.Equal(HttpStatusCode.Unauthorized, stale.StatusCode);
+            using var newLogin = Open(await Login("vault-owner-fixture"));
+            Assert.Equal(new V8PasswordVaultConsentEndpoints.ConsentResponse(deployment, ownerId, 2, false), await Read(newLogin));
+        }
+        finally
+        {
+            await app.StopAsync();
+            root.Delete(true);
+            CryptographicOperations.ZeroMemory(tokenBytes);
+        }
+    }
+
+    [Fact]
     public async Task RealHttpsOwnerSharesToOfflineRecipientWhoReturnsAndOpensTheSameGroupKey()
     {
         Guid deployment = Guid.NewGuid(), volume = Guid.NewGuid();
