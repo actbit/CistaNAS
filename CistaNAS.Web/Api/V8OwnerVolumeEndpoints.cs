@@ -26,6 +26,23 @@ internal static class V8OwnerVolumeEndpoints
             .RequireAuthorization(new AuthorizeAttribute { AuthenticationSchemes = JwtBearerDefaults.AuthenticationScheme })
             .RequireRateLimiting("api");
 
+        // Discovery IDs are hints only; selecting an ID still requires a scoped read and local unlock.
+        routes.MapGet("", async (Guid? after, int? limit, UserManager<ApplicationUser> accounts,
+            V8SigningIdentityRegistry signing, V8VolumeBootstrap bootstrap, HttpContext ctx) =>
+        {
+            ctx.Response.Headers.CacheControl = "no-store";
+            if (!ctx.Request.IsHttps) return Results.BadRequest(new { code = "v8_https_required" });
+            var owner = await V8SigningIdentityEndpoints.ResolveCurrentAccountAsync(accounts, ctx);
+            if (owner is null) return Results.Unauthorized();
+            if (after == Guid.Empty || limit is < 1 or > V8VolumeBootstrap.OwnerPageLimit)
+                return Results.BadRequest(new { code = "v8_invalid_owner_volume_page" });
+            if (await signing.ReadOwnAsync(deploymentId, owner.Id, ctx.RequestAborted) is null)
+                return Results.NotFound();
+            var page = await bootstrap.ListOwnAsync(deploymentId, owner.Id, after,
+                limit ?? V8VolumeBootstrap.OwnerPageLimit, ctx.RequestAborted);
+            return Results.Ok(new { deploymentId, ownerId = owner.Id, volumeIds = page.VolumeIds, nextAfter = page.NextAfter });
+        });
+
         routes.MapPut("/{volumeId:guid}", async (Guid volumeId, CreateOwnerVolume? request,
             UserManager<ApplicationUser> accounts, V8SigningIdentityRegistry signing,
             V8VolumeBootstrap bootstrap, HttpContext ctx) =>
