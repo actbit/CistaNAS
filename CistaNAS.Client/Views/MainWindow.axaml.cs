@@ -49,6 +49,12 @@ public partial class MainWindow : Window
         await new V8ReceiverSlotsWindow(session).ShowDialog(this);
     }
 
+    private async void OpenV8PasswordVault(object? sender, RoutedEventArgs e)
+    {
+        if (_viewerModel?.CurrentV8VaultSession is not { } session) return;
+        await new V8PasswordVaultWindow(session).ShowDialog(this);
+    }
+
     private void OpenViewer(object? sender, RoutedEventArgs e) => _viewerModel?.ShowViewer();
 
     private void ShowFilePreview(string volume, RemoteFilePreviewService source)

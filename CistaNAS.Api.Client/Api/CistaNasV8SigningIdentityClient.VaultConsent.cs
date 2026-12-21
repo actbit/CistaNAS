@@ -80,6 +80,21 @@ public sealed partial class CistaNasV8SigningIdentityClient
         };
     }
 
+    /// <summary>Applies explicit consent once, then rereads the same scope. A missing or different
+    /// state is unconfirmed and must not enable controls; this method never retries.</summary>
+    public async Task<V8VaultConsentSnapshot?> SetAndVerifyVaultConsentAsync(
+        V8VaultConsentSnapshot expected, bool enabled, CancellationToken ct = default)
+    {
+        ArgumentNullException.ThrowIfNull(expected);
+        if (expected.Enabled == enabled || expected.Revision == long.MaxValue)
+            return null;
+        if (await PutVaultConsentAsync(expected, enabled, ct).ConfigureAwait(false) != V8VaultConsentWrite.Written)
+            return null;
+        var actual = await GetVaultConsentAsync(expected.DeploymentId, expected.UserId, ct).ConfigureAwait(false);
+        return actual is not null && actual.Enabled == enabled && actual.Revision == expected.Revision + 1
+            ? actual : null;
+    }
+
     private void CheckVaultConsentSession(CancellationToken ct)
     {
         ct.ThrowIfCancellationRequested();

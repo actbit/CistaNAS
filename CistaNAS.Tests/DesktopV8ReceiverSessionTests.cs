@@ -231,6 +231,40 @@ public sealed class DesktopV8ReceiverSessionTests
         finally { CryptographicOperations.ZeroMemory(bytes); }
     }
 
+    [Fact]
+    public async Task VaultSettingsUsesCurrentHttpsLoginEvenWithoutSlotEnrollment()
+    {
+        int vaultReads = 0;
+        using var wire = new Wire((request, _) =>
+        {
+            Assert.Equal(Original.Host, request.RequestUri!.Host);
+            Assert.Equal(HttpMethod.Get, request.Method);
+            if (request.RequestUri.AbsolutePath == "/api/v8/signing-identity")
+                return Task.FromResult(new HttpResponseMessage(HttpStatusCode.NotFound));
+            Assert.Equal("/api/v8/password-vault/consent", request.RequestUri.AbsolutePath);
+            vaultReads++;
+            var result = Json(new { deploymentId = Deployment, userId = "stable-user", revision = 0, enabled = false });
+            result.Headers.CacheControl = new System.Net.Http.Headers.CacheControlHeaderValue { NoStore = true };
+            return Task.FromResult(result);
+        });
+        var model = MakeModel((origin, bearer) => new(origin, bearer, wire));
+        await model.LoginCommand.ExecuteAsync(null);
+        var session = Assert.IsType<DesktopV8VaultSession>(model.CurrentV8VaultSession);
+        Assert.False(model.CanManageV8ReceiverSlots);
+        Assert.Equal(0, vaultReads);
+        var consent = Assert.IsType<V8VaultConsentSnapshot>(
+            await session.Client.GetVaultConsentAsync(Deployment, "stable-user", session.Lifetime));
+        Assert.False(consent.Enabled);
+        Assert.Equal(1, vaultReads);
+
+        model.ServerUrl = "https://different-endpoint.example";
+        Assert.False(model.CanOpenV8PasswordVault);
+        Assert.Null(model.CurrentV8VaultSession);
+        Assert.True(session.Lifetime.IsCancellationRequested);
+        await Assert.ThrowsAsync<ObjectDisposedException>(() => session.Client.GetVaultConsentAsync(Deployment, "stable-user"));
+        await model.LogoutCommand.ExecuteAsync(null);
+    }
+
     private static MainViewModel MakeModel(Func<Uri, string, CistaNasV8SigningIdentityClient> createV8) =>
         new(uri => new HttpClient(new Wire((request, _) => Task.FromResult(request.RequestUri!.AbsolutePath switch
         {
