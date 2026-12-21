@@ -1,0 +1,102 @@
+using System.Text.Json;
+using Avalonia.Automation.Peers;
+using Avalonia.Controls;
+using Avalonia.VisualTree;
+using CistaNAS.Client.ViewModels;
+using CistaNAS.Client.Views;
+using CistaNAS.Shared.Crypto.V8;
+
+namespace CistaNAS.Tests;
+
+internal static class NativeV8ReceivedSharesFixture
+{
+    public static async Task RunAsync(Window owner, DesktopV8ReceiverSession session, Guid slotId, Guid volume,
+        V8ContactIdentityCard ownerCard)
+    {
+        using var lifetime = CancellationTokenSource.CreateLinkedTokenSource(session.Lifetime);
+        var dialog = new V8ReceivedSharesWindow(session with { Lifetime = lifetime.Token });
+        var checkedDialog = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        dialog.Opened += async (_, _) =>
+        {
+            try
+            {
+                await CheckAsync(dialog, session.State.Enrollment!.Card, slotId, volume, ownerCard);
+                lifetime.Cancel();
+                checkedDialog.TrySetResult();
+            }
+            catch (Exception error)
+            {
+                checkedDialog.TrySetException(error);
+                dialog.Close();
+            }
+        };
+        var closed = dialog.ShowDialog(owner);
+        try
+        {
+            await checkedDialog.Task.WaitAsync(TimeSpan.FromSeconds(18));
+            await closed.WaitAsync(TimeSpan.FromSeconds(3));
+            Assert.False(dialog.IsVisible);
+            Assert.Empty(dialog.FindControl<ListBox>("VolumeRows")!.Items);
+            Assert.Empty(dialog.FindControl<SelectableTextBlock>("VerifiedSummary")!.Text ?? "");
+        }
+        finally { if (dialog.IsVisible) dialog.Close(); }
+    }
+
+    private static async Task CheckAsync(V8ReceivedSharesWindow dialog, V8ContactIdentityCard self,
+        Guid slotId, Guid volume, V8ContactIdentityCard owner)
+    {
+        Assert.True(dialog.TryGetPlatformHandle()?.Handle is { } handle && handle != IntPtr.Zero);
+        T Find<T>(string name) where T : Control => Assert.IsType<T>(dialog.FindControl<T>(name));
+        var panel = Find<StackPanel>("ReceivedPanel");
+        var status = Find<TextBlock>("Status");
+        var summary = Find<SelectableTextBlock>("VerifiedSummary");
+        var rows = Find<ListBox>("VolumeRows");
+        void Click(string label)
+        {
+            var button = Assert.Single(dialog.GetVisualDescendants().OfType<Button>().Where(x => x.Content is string s && s == label));
+            Assert.True(button.IsEffectivelyEnabled && button.IsEffectivelyVisible, label);
+            button.BringIntoView();
+            new ButtonAutomationPeer(button).Invoke();
+        }
+
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(14));
+        async Task IdleAsync()
+        {
+            while (!panel.IsEnabled) await Task.Delay(25, deadline.Token);
+        }
+
+        Assert.Empty(rows.Items);
+        Assert.False(Find<Button>("Certify").IsEnabled);
+        Find<TextBox>("Deployment").Text = self.DeploymentId.ToString("D");
+        Find<TextBox>("SelfId").Text = self.UserId;
+        Find<TextBox>("SelfFingerprint").Text = self.Fingerprint;
+        Find<TextBox>("SlotId").Text = Guid.NewGuid().ToString("D");
+        Click("受信候補を更新");
+        await IdleAsync();
+        Assert.Contains("利用できません", status.Text!);
+        Assert.Empty(rows.Items);
+
+        Find<TextBox>("SlotId").Text = slotId.ToString("D");
+        Click("受信候補を更新");
+        await IdleAsync();
+        Assert.Contains("未照合", status.Text!);
+        Assert.Contains(volume.ToString("D"), Assert.Single(rows.Items)!.ToString()!);
+        Assert.Empty(summary.Text ?? "");
+        rows.SelectedIndex = 0;
+        Find<TextBox>("OwnerId").Text = owner.UserId;
+        Find<TextBox>("OwnerFingerprint").Text = new string('A', 64);
+        Find<TextBox>("OwnerCard").Text = JsonSerializer.Serialize(owner, new JsonSerializerOptions(JsonSerializerDefaults.Web));
+        Click("選んだ候補の署名を照合");
+        await IdleAsync();
+        Assert.Contains("一致しません", status.Text!);
+        Assert.Empty(summary.Text ?? "");
+
+        Find<TextBox>("OwnerFingerprint").Text = owner.Fingerprint;
+        Click("選んだ候補の署名を照合");
+        await IdleAsync();
+        Assert.Contains("署名を照合しました", status.Text!);
+        Assert.Contains("未解錠", summary.Text!);
+        Assert.Contains(volume.ToString("D"), summary.Text!);
+        Assert.Contains(owner.UserId, summary.Text!);
+    }
+}

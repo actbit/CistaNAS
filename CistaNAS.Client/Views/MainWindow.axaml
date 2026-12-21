@@ -51,6 +51,7 @@
                 <Button Content="ログアウト" Command="{Binding LogoutCommand}" Margin="8,0,0,0" />
                 <Button Content="V8 署名 ID を登録" IsVisible="{Binding CanEnrollV8Signer}" Click="OpenV8Enrollment" />
                 <Button Content="V8 受信スロット管理" IsVisible="{Binding CanManageV8ReceiverSlots}" Click="OpenV8ReceiverSlots" />
+                <Button Content="V8 受信ボリューム" IsVisible="{Binding CanManageV8ReceiverSlots}" Click="OpenV8ReceivedShares" />
                 <Button Content="V8 保管庫の利用設定" IsVisible="{Binding CanOpenV8PasswordVault}" Click="OpenV8PasswordVault" />
             </StackPanel>
 

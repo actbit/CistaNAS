@@ -1,0 +1,29 @@
+<Window xmlns="https://github.com/avaloniaui"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        x:Class="CistaNAS.Client.Views.V8ReceivedSharesWindow"
+        Title="V8 受信ボリューム" Width="780" Height="720"
+        WindowStartupLocation="CenterOwner">
+    <ScrollViewer>
+        <StackPanel x:Name="ReceivedPanel" Margin="16" Spacing="8">
+            <TextBlock FontWeight="Bold" Text="V8 受信ボリューム" />
+            <TextBlock TextWrapping="Wrap" Text="受信スロット管理の一覧にあるスロット ID を入力します。別の信頼できる記録にある導入 ID・自分の ID・署名指紋を入力してください。" />
+            <TextBox x:Name="Deployment" MaxLength="36" PlaceholderText="導入 ID (GUID)" />
+            <TextBox x:Name="SelfId" MaxLength="256" PlaceholderText="自分の安定ユーザー ID" />
+            <TextBox x:Name="SelfFingerprint" MaxLength="64" PlaceholderText="自分の署名指紋 (64 桁)" />
+            <TextBox x:Name="SlotId" MaxLength="36" PlaceholderText="受信スロット ID (GUID)" />
+            <StackPanel Orientation="Horizontal" Spacing="8">
+                <Button Content="受信候補を更新" Click="RefreshClick" />
+                <Button x:Name="NextPage" Content="次の候補ページ" Click="NextClick" IsEnabled="False" />
+            </StackPanel>
+            <TextBlock TextWrapping="Wrap" Text="候補は未照合です。行を選び、本人に別経路で確認した所有者 ID と署名指紋を、受け取った公開カードに照合します。" />
+            <ListBox x:Name="VolumeRows" MinHeight="68" MaxHeight="160" SelectionChanged="SelectionChanged" />
+            <TextBox x:Name="OwnerId" MaxLength="256" PlaceholderText="別経路で確認した所有者 ID" />
+            <TextBox x:Name="OwnerFingerprint" MaxLength="64" PlaceholderText="別経路で確認した所有者の署名指紋 (64 桁)" />
+            <TextBox x:Name="OwnerCard" MaxLength="16384" AcceptsReturn="True" MaxHeight="96" PlaceholderText="所有者の公開カード JSON" />
+            <Button x:Name="Certify" Content="選んだ候補の署名を照合" Click="CertifyClick" IsEnabled="False" />
+            <TextBlock x:Name="Status" TextWrapping="Wrap" />
+            <SelectableTextBlock x:Name="VerifiedSummary" TextWrapping="Wrap" />
+            <TextBlock TextWrapping="Wrap" Text="ここで確認するのは共有情報の署名だけです。この画面では閲覧、ロック解除、書き込み、マウントはできません。" />
+        </StackPanel>
+    </ScrollViewer>
+</Window>
