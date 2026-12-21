@@ -40,7 +40,7 @@ public sealed class V8OwnerVolumeEndpointTests
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
-    public async Task RealHttpsConfiguredVaultSyncAndLocalUnlockAcrossLogins(bool enabled)
+    public async Task RealHttpsConfiguredVaultSyncAndLocalUnlockAcrossLogins(bool featureEnabled)
     {
         using var cert = CreateLocalCertificate();
         var root = Directory.CreateTempSubdirectory("cista-v8-vault-consent-");
@@ -59,7 +59,7 @@ public sealed class V8OwnerVolumeEndpointTests
             Database = new DatabaseOptions { Provider = "sqlite", ConnectionString = path },
         };
         Assert.False(options.V8.PasswordVaultEnabled);
-        options.V8.PasswordVaultEnabled = enabled;
+        options.V8.PasswordVaultEnabled = featureEnabled;
         options.V8.DeploymentId = deployment;
         options.Jwt.Issuer = issuer;
         options.Jwt.Audience = audience;
@@ -145,7 +145,7 @@ public sealed class V8OwnerVolumeEndpointTests
                 Assert.True(response.Headers.CacheControl?.NoStore);
                 return response.StatusCode;
             }
-            if (!enabled)
+            if (!featureEnabled)
             {
                 using var disabledClient = Open(await Login("vault-owner-fixture"));
                 using var consent = await disabledClient.GetAsync(route);
