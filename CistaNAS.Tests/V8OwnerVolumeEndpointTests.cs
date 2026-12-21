@@ -408,6 +408,7 @@ public sealed partial class V8OwnerVolumeEndpointTests
         app.MapV8ReceiverSlots(deployment);
         app.MapV8SlotDelivery(deployment); // Test fixture only.
         app.MapV8PinnedFileReads(deployment, storage); // Never mapped by the product.
+        app.MapV8AdmittedFileWrites(deployment, storage); // Same isolated store as the read route.
         using var loginLifetime = new CancellationTokenSource();
         var serverKey = MLDsaPrivateKeyParameters.FromSeed(MLDsaParameters.ml_dsa_65, RandomNumberGenerator.GetBytes(32));
         var serverCard = V8ContactIdentity.CreateCard(deployment, "fixture-server", serverKey.GetPublicKey().GetEncoded());
@@ -605,11 +606,70 @@ public sealed partial class V8OwnerVolumeEndpointTests
                             new V8PinnedChunkMetadata(i, 0, Convert.ToHexString(c.Sha256))).ToArray());
                     var opaque = E2eeCrypto.EncryptChunk(JsonSerializer.SerializeToUtf8Bytes(committed),
                         fileKey, metadataDomain, [], false, algorithm: "chacha20-poly1305");
-                    await using var services = app.Services.CreateAsyncScope();
-                    var db = services.ServiceProvider.GetRequiredService<AppDbContext>();
-                    Assert.Equal(new V8StagedSaveResult(V8DescriptorWriteResult.Written, previous + 1),
-                        await new V8EncryptedObjectStaging(new V8FileDescriptorStore(db), storage)
-                            .StageAndPublishAsync(targetFile, ownerId, Guid.NewGuid(), previous, opaque, dek, chunks));
+                    string filePath = $"/api/v8/owner/volumes/{volume:D}/files/{targetFile.FileId:D}";
+                    string save = $"{filePath}/saves/{Guid.NewGuid():D}";
+                    const string epoch = "?epoch=1";
+                    var plan = new V8AdmittedFileWriteEndpoints.SavePlan(previous,
+                        chunks.Select(c => c.Length).ToArray(), opaque, dek);
+                    var commit = new V8AdmittedFileWriteEndpoints.CommitRequest(plan,
+                        chunks.Select((c, ordinal) => new V8StagedObjectReference(ordinal, c.Length, c.Sha256)).ToArray());
+                    using var writer = OpenSession(ownerToken);
+                    using var nonOwner = OpenSession(otherToken);
+                    using (await SendJsonAsync(nonOwner, HttpMethod.Put, "/admission", plan, HttpStatusCode.NotFound)) { }
+                    using (await SendJsonAsync(writer, HttpMethod.Put, "/admission", plan, HttpStatusCode.NoContent)) { }
+                    using (await SendJsonAsync(writer, HttpMethod.Put, "/admission", plan, HttpStatusCode.NoContent)) { }
+                    for (int ordinal = 0; ordinal < chunks.Length; ordinal++)
+                    {
+                        var chunk = chunks[ordinal];
+                        string path = $"{save}/chunks/{ordinal}{epoch}&sha256={Convert.ToHexString(chunk.Sha256)}";
+                        if (ordinal == 0)
+                        {
+                            byte[] wrong = chunk.Ciphertext.ToArray();
+                            wrong[0] ^= 1;
+                            await StageAsync(path, wrong, HttpStatusCode.BadRequest);
+                        }
+                        await StageAsync(path, chunk.Ciphertext, HttpStatusCode.NoContent);
+                        if (ordinal == 0)
+                        {
+                            using (await SendJsonAsync(writer, HttpMethod.Post, "/commit", commit, HttpStatusCode.Conflict)) { }
+                            await DeniedAsync(writer, filePath + Query(previous + 1), HttpStatusCode.NotFound);
+                            if (previous > 0)
+                                await ReadExactAsync(writer, filePath, targetFile, previous, groupKey, first);
+                            await StageAsync(path, chunk.Ciphertext, HttpStatusCode.NoContent);
+                        }
+                    }
+                    using (var accepted = await SendJsonAsync(writer, HttpMethod.Post, "/commit", commit, HttpStatusCode.OK))
+                        Assert.Equal(new V8AdmittedFileWriteEndpoints.CommitReceipt(previous + 1, false),
+                            await accepted.Content.ReadFromJsonAsync<V8AdmittedFileWriteEndpoints.CommitReceipt>());
+                    using (var replay = await SendJsonAsync(writer, HttpMethod.Post, "/commit", commit, HttpStatusCode.OK))
+                        Assert.Equal(new V8AdmittedFileWriteEndpoints.CommitReceipt(previous + 1, true),
+                            await replay.Content.ReadFromJsonAsync<V8AdmittedFileWriteEndpoints.CommitReceipt>());
+
+                    async Task StageAsync(string path, byte[] body, HttpStatusCode status)
+                    {
+                        using var content = new ByteArrayContent(body);
+                        content.Headers.ContentType = new("application/octet-stream");
+                        using var response = await writer.PutAsync(path, content);
+                        Assert.Equal(status, response.StatusCode);
+                        Assert.True(response.Headers.CacheControl?.NoStore);
+                    }
+
+                    async Task<HttpResponseMessage> SendJsonAsync<T>(HttpClient session, HttpMethod method,
+                        string suffix, T value, HttpStatusCode status)
+                    {
+                        using var body = new ByteArrayContent(JsonSerializer.SerializeToUtf8Bytes(value,
+                            new JsonSerializerOptions(JsonSerializerDefaults.Web)));
+                        body.Headers.ContentType = new("application/json");
+                        using var request = new HttpRequestMessage(method, save + suffix + epoch) { Content = body };
+                        var response = await session.SendAsync(request);
+                        try
+                        {
+                            Assert.Equal(status, response.StatusCode);
+                            Assert.True(response.Headers.CacheControl?.NoStore);
+                            return response;
+                        }
+                        catch { response.Dispose(); throw; }
+                    }
                 }
                 finally
                 {
@@ -618,7 +678,7 @@ public sealed partial class V8OwnerVolumeEndpointTests
                 }
             }
 
-            // The stage call is internal; descriptor and each ciphertext read use real HTTPS.
+            // The same isolated HTTPS service handles staging, publication and readback.
             await PublishAsync(0, first);
             using var ownerFiles = OpenSession(ownerToken);
             using var recipientFiles = OpenSession(otherToken);
