@@ -7,6 +7,8 @@ namespace CistaNAS.Client.ViewModels;
 public partial class MainViewModel
 {
     [ObservableProperty] private bool _canManageV8ReceiverSlots;
+    [ObservableProperty] private bool _canManageV8OwnerVolumes;
+    internal DesktopV8ReceiverSession? CurrentV8OwnerSession => CanManageV8OwnerVolumes ? _v8Session : null;
     [ObservableProperty] private bool _canEnrollV8Signer;
     [ObservableProperty] private bool _canOpenV8PasswordVault;
     internal DesktopV8VaultSession? CurrentV8VaultSession => CanOpenV8PasswordVault ? _v8VaultSession : null;
@@ -45,7 +47,7 @@ public partial class MainViewModel
             _v8Session = current;
             CanEnrollV8Signer = state.Enrollment is null;
             if (state.Enrollment is not null)
-                await ProbeV8ReceiverRouteAsync(current);
+                await Task.WhenAll(ProbeV8ReceiverRouteAsync(current), ProbeV8OwnerRouteAsync(current));
         }
         catch (Exception e) when (IsV8SessionFailure(e))
         {
@@ -60,6 +62,17 @@ public partial class MainViewModel
                 stop.Dispose();
             }
         }
+    }
+
+    private async Task ProbeV8OwnerRouteAsync(DesktopV8ReceiverSession session)
+    {
+        try
+        {
+            bool available = await session.Client.IsOwnerVolumeManagementAvailableAsync(session.State, session.Lifetime);
+            if (!session.Lifetime.IsCancellationRequested && ReferenceEquals(_v8Session, session) && IsLoggedIn)
+                CanManageV8OwnerVolumes = available;
+        }
+        catch (Exception e) when (IsV8SessionFailure(e)) { }
     }
 
     private async Task ProbeV8ReceiverRouteAsync(DesktopV8ReceiverSession session)
@@ -100,7 +113,7 @@ public partial class MainViewModel
         var current = session with { State = state };
         _v8Session = current;
         CanEnrollV8Signer = false;
-        _ = ProbeV8ReceiverRouteAsync(current);
+        _ = Task.WhenAll(ProbeV8ReceiverRouteAsync(current), ProbeV8OwnerRouteAsync(current));
         return same ? prepared.Card : null; // Different valid enrollment: no replacement or trusted display.
     }
 
@@ -124,6 +137,7 @@ public partial class MainViewModel
         _v8VaultSession = null;
         _v8Session = null;
         CanManageV8ReceiverSlots = false;
+        CanManageV8OwnerVolumes = false;
         CanEnrollV8Signer = false;
         CanOpenV8PasswordVault = false;
         stop?.Cancel();
