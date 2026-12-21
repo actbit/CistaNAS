@@ -123,7 +123,7 @@ jobs:
                       Check(TopLevel.GetTopLevel(view!)?.TryGetPlatformHandle()?.Handle is { } handle && handle != IntPtr.Zero);
                       void Click(string label)
                       {
-                          var b = view!.GetVisualDescendants().OfType<Button>().Single(x => Equals(x.Content,label));
+                          var b = view!.GetVisualDescendants().OfType<Avalonia.Controls.Button>().Single(x => Equals(x.Content,label));
                           Check(b.IsEffectivelyVisible && b.IsEffectivelyEnabled);
                           b.BringIntoView();
                           new ButtonAutomationPeer(b).Invoke();
@@ -308,7 +308,7 @@ jobs:
           adb install "$apk"
           adb push "$state/qa-owner.png" /sdcard/Download/qa-owner.png
           adb shell am broadcast -a android.intent.action.MEDIA_SCANNER_SCAN_FILE -d file:///sdcard/Download/qa-owner.png >/dev/null
-          activity=$(adb shell cmd package resolve-activity --brief com.cistanas.mobile | tail -1 | tr -d '\r')
+          activity=$(adb shell cmd package resolve-activity --brief -a android.intent.action.MAIN -c android.intent.category.LAUNCHER com.cistanas.mobile | tail -1 | tr -d '\r')
           test -n "$activity"
           public=$(base64 -w0 "$state/public.json")
           adb logcat -c
