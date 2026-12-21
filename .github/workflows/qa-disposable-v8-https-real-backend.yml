@@ -1,0 +1,833 @@
+name: Isolated V8 HTTPS owner save with PostgreSQL and SeaweedFS
+on:
+  push:
+    branches: [qa/v8-https-save-real-pg-seaweed-2d8383f]
+permissions:
+  contents: read
+jobs:
+  real-backend:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 2d8383f5a6cc0fa7be7bb32c5828e17a91ff8a30
+          persist-credentials: false
+      - uses: actions/setup-dotnet@a98b56852c35b8e3190ac28c8c2271da59106c68
+        with:
+          global-json-file: global.json
+      - name: Build isolated Linux test from exact server and client sources
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "2d8383f5a6cc0fa7be7bb32c5828e17a91ff8a30"
+          mkdir -p CistaNAS.V8.Backend.QA
+          cat > CistaNAS.V8.Backend.QA/CistaNAS.V8.Backend.QA.csproj <<'PROJECT'
+          <Project Sdk="Microsoft.NET.Sdk">
+           <PropertyGroup><TargetFramework>net10.0</TargetFramework><AssemblyName>CistaNAS.Tests</AssemblyName><ImplicitUsings>enable</ImplicitUsings><Nullable>enable</Nullable><IsTestProject>true</IsTestProject><IsPackable>false</IsPackable></PropertyGroup>
+           <ItemGroup><FrameworkReference Include="Microsoft.AspNetCore.App"/><PackageReference Include="Microsoft.NET.Test.Sdk" Version="18.13.0"/><PackageReference Include="xunit" Version="2.9.3"/><PackageReference Include="xunit.runner.visualstudio" Version="3.1.5"/></ItemGroup>
+           <ItemGroup><ProjectReference Include="../CistaNAS.Api.Client/CistaNAS.Api.Client.csproj"/><ProjectReference Include="../CistaNAS.Web/CistaNAS.Web.csproj"/></ItemGroup>
+          </Project>
+          PROJECT
+          cat > CistaNAS.V8.Backend.QA/V8OwnerHttpsBackendTests.cs <<'CS'
+          using Xunit;
+          using CistaNAS.Web.Configuration;
+          using CistaNAS.Web.Services;
+          using CistaNAS.Web.Models;
+          using Microsoft.AspNetCore.Http;
+          using Org.BouncyCastle.Crypto.Parameters;
+          using System.Globalization;
+          using System.Text.Json;
+          using CistaNAS.Shared.Crypto;
+          using CistaNAS.Web.Storage;
+          using System.IdentityModel.Tokens.Jwt;
+          using System.Net;
+          using System.Net.Http.Headers;
+          using System.Net.Http.Json;
+          using System.Net.Security;
+          using System.Security.Claims;
+          using System.Security.Cryptography;
+          using System.Security.Cryptography.X509Certificates;
+          using System.Threading.RateLimiting;
+          using CistaNAS.Client.Api;
+          using CistaNAS.Shared.Crypto.V8;
+          using CistaNAS.Web.Api;
+          using CistaNAS.Web.Identity;
+          using CistaNAS.Web.Services.V8;
+          using Microsoft.AspNetCore.Authentication.JwtBearer;
+          using Microsoft.AspNetCore.Builder;
+          using Microsoft.AspNetCore.DataProtection;
+          using Microsoft.AspNetCore.Hosting;
+          using Microsoft.AspNetCore.Hosting.Server;
+          using Microsoft.AspNetCore.Hosting.Server.Features;
+          using Microsoft.AspNetCore.Identity;
+          using Microsoft.EntityFrameworkCore;
+          using Microsoft.Extensions.DependencyInjection;
+          using Microsoft.IdentityModel.Tokens;
+
+          namespace CistaNAS.Tests;
+
+          public sealed partial class V8OwnerVolumeEndpointTests
+          {
+              [Fact]
+              public async Task RealHttpsOwnerSharesToOfflineRecipientWhoReturnsAndOpensTheSameGroupKey()
+              {
+                  Guid deployment = Guid.NewGuid(), volume = Guid.NewGuid();
+                  var root = Directory.CreateTempSubdirectory("cista-v8-pinned-http-");
+                  string connection = Environment.GetEnvironmentVariable("QA_PG_CONNECTION")
+                      ?? throw new InvalidOperationException("Isolated PostgreSQL is required.");
+                  var storage = new S3StorageProvider("cistanas", "us-east-1", "http://127.0.0.1:28333", null,
+                      client: null, conditionalRequests: null, enableImmutableCreate: true, isolatedImmutableFixture: true);
+                  using var cert = CreateLocalCertificate();
+                  var tokenBytes = RandomNumberGenerator.GetBytes(32);
+                  var tokenKey = new SymmetricSecurityKey(tokenBytes);
+                  const string issuer = "v8-tests";
+                  const string audience = "v8-owner-bootstrap";
+                  var builder = WebApplication.CreateBuilder(new WebApplicationOptions { Args = [] });
+                  // The referenced product config allows localhost only; this fixture binds an IPv4 literal.
+                  builder.Configuration["AllowedHosts"] = "127.0.0.1";
+                  builder.WebHost.ConfigureKestrel(o => o.Listen(IPAddress.Loopback, 0, l => l.UseHttps(cert)));
+                  var productOptions = new CistaNasOptions
+                  {
+                      DataRoot = root.FullName,
+                      Database = new DatabaseOptions { Provider = "postgresql", ConnectionString = connection },
+                  };
+                  productOptions.Jwt.Issuer = issuer;
+                  productOptions.Jwt.Audience = audience;
+                  productOptions.Jwt.AccessTokenMinutes = 5;
+                  builder.Services.AddSingleton(Microsoft.Extensions.Options.Options.Create(productOptions));
+                  builder.Services.AddSingleton(new JwtSigningKey(tokenBytes));
+                  builder.Services.AddCistaNasServices(productOptions);
+                  builder.Services.AddDataProtection().UseEphemeralDataProtectionProvider();
+                  builder.Services.AddScoped<V8VolumeBootstrap>();
+                  builder.Services.AddScoped<V8SigningIdentityRegistry>();
+                  builder.Services.AddScoped<V8VolumeSlotRegistry>();
+                  builder.Services.AddScoped<V8SignedAttachmentService>();
+                  builder.Services.AddAuthentication(JwtBearerDefaults.AuthenticationScheme).AddJwtBearer(o =>
+                  {
+                      o.MapInboundClaims = true;
+                      o.TokenValidationParameters = new TokenValidationParameters
+                      {
+                          ValidIssuer = issuer, ValidAudience = audience, IssuerSigningKey = tokenKey,
+                          ValidateIssuer = true, ValidateAudience = true, ValidateIssuerSigningKey = true,
+                          ValidateLifetime = true, NameClaimType = ClaimTypes.Name,
+                      };
+                  });
+                  builder.Services.AddAuthorization();
+                  builder.Services.AddRateLimiter(o =>
+                  {
+                      o.AddPolicy("api", _ => RateLimitPartition.GetNoLimiter("fixture"));
+                      o.AddPolicy("auth", _ => RateLimitPartition.GetNoLimiter("fixture-auth"));
+                  });
+                  await using var app = builder.Build();
+                  app.UseRouting();
+                  app.UseAuthentication();
+                  app.UseAuthorization();
+                  app.UseRateLimiter();
+                  app.MapCistaNasApi(app.MapGroup("/api/v1"));
+                  app.MapV8OwnerVolumes(deployment); // This candidate route is not mapped by the product.
+                  app.MapV8SigningIdentity(deployment);
+                  app.MapV8ReceiverSlots(deployment);
+                  app.MapV8SlotDelivery(deployment); // Test fixture only.
+                  app.MapV8PinnedFileReads(deployment, storage); // Never mapped by the product.
+                  app.MapV8AdmittedFileWrites(deployment, storage); // Same isolated store as the read route.
+                  using var loginLifetime = new CancellationTokenSource();
+                  var serverKey = MLDsaPrivateKeyParameters.FromSeed(MLDsaParameters.ml_dsa_65, RandomNumberGenerator.GetBytes(32));
+                  var serverCard = V8ContactIdentity.CreateCard(deployment, "fixture-server", serverKey.GetPublicKey().GetEncoded());
+                  V8SignedSessionEnvelopeBoundary? pending = null;
+                  V8SessionEnvelopeScope? expectedScope = null;
+                  V8FileDekContext? requestedFile = null;
+                  Guid requestedSlot = default;
+                  app.MapGet("/fixture/signed-current", async (HttpContext ctx, UserManager<ApplicationUser> accounts, AppDbContext db, V8VolumeSlotRegistry slots) =>
+                  {
+                      var account = await V8SigningIdentityEndpoints.ResolveCurrentAccountAsync(accounts, ctx);
+                      if (account is null || !Guid.TryParse(ctx.User.FindFirst("jti")?.Value, out var login))
+                          return Results.Unauthorized();
+                      if (requestedFile is not { } file || pending is null || expectedScope is null)
+                          return Results.NotFound();
+                      var auth = await db.V8VolumeAuthorities.AsNoTracking().SingleOrDefaultAsync(a =>
+                          a.DeploymentId == deployment && a.VolumeId == file.VolumeId && !a.IsRetired, ctx.RequestAborted);
+                      var verified = await new V8RecipientFileReadService(db, storage).DescribeAsync(file, account.Id,
+                          requestedSlot, 2, ctx.RequestAborted);
+                      var registration = await slots.ReadOwnAsync(account.Id, deployment, requestedSlot, ctx.RequestAborted);
+                      if (auth is null || verified is null || registration is null || auth.CatalogRevision is not long revision)
+                          return Results.NotFound();
+                      var scope = new V8SessionEnvelopeScope(deployment, login, account.Id, file.VolumeId,
+                          auth.KeyEpoch, revision, V8SessionEnvelopeRole.Recipient, requestedSlot, registration.Policy.Generation,
+                          Convert.ToHexString(V8SlotSignatures.GetPolicyDigest(registration.Policy)));
+                      if (scope != expectedScope) return Results.NotFound();
+                      // The challenge comes from fixture-owned in-process state; there is no general signer endpoint.
+                      byte[] body = verified.EncryptedMetadata;
+                      return Results.Json(new FixtureEnvelope(body, V8SlotSignatures.Sign(pending.CreateSigningMessage(body), serverKey)));
+                  }).RequireAuthorization();
+                  byte[] password = "owner-volume-fixture-only"u8.ToArray();
+                  byte[] ownerCommunication = "owner-communication-fixture-only"u8.ToArray();
+                  byte[] recipientCommunication = "recipient-communication-fixture-only"u8.ToArray();
+                  byte[] slotPassword = "recipient-slot-fixture-only"u8.ToArray();
+                  try
+                  {
+                      string ownerToken, otherToken, ownerId, otherId;
+                      V8IdentityEnrollment ownerEnrollment, receiverEnrollment;
+                      await using (var setup = app.Services.CreateAsyncScope())
+                      {
+                          var db = setup.ServiceProvider.GetRequiredService<AppDbContext>();
+                          await db.Database.MigrateAsync();
+                          var users = setup.ServiceProvider.GetRequiredService<UserManager<ApplicationUser>>();
+                          var owner = new ApplicationUser { UserName = "owner-fixture" };
+                          var other = new ApplicationUser { UserName = "other-fixture" };
+                          const string loginPassword = "Synthetic-fixture-Password-8!";
+                          Assert.True((await users.CreateAsync(owner, loginPassword)).Succeeded);
+                          Assert.True((await users.CreateAsync(other, loginPassword)).Succeeded);
+                          Assert.True(await users.CheckPasswordAsync(owner, loginPassword));
+                          Assert.True(await users.CheckPasswordAsync(other, loginPassword));
+                          ownerId = owner.Id;
+                          otherId = other.Id;
+                          var identities = setup.ServiceProvider.GetRequiredService<V8SigningIdentityRegistry>();
+                          ownerEnrollment = V8CommunicationIdentity.CreateEnrollment(ownerCommunication,
+                              V8CommunicationIdentity.CreateSalt(), V8CommunicationIdentity.DerivationVersion, deployment, ownerId);
+                          receiverEnrollment = V8CommunicationIdentity.CreateEnrollment(recipientCommunication,
+                              V8CommunicationIdentity.CreateSalt(), V8CommunicationIdentity.DerivationVersion, deployment, otherId);
+                          Assert.Equal(V8EnrollmentResult.Created,
+                              await identities.RegisterOwnAsync(deployment, ownerId, ownerEnrollment, CancellationToken.None));
+                          Assert.Equal(V8EnrollmentResult.Created,
+                              await identities.RegisterOwnAsync(deployment, otherId, receiverEnrollment, CancellationToken.None));
+                      }
+
+                      await app.StartAsync();
+                      var address = Assert.Single(app.Services.GetRequiredService<IServer>().Features.Get<IServerAddressesFeature>()!.Addresses);
+                      var origin = new Uri(address);
+                      string target = $"/api/v8/owner/volumes/{volume:D}";
+                      HttpClientHandler NewHandler() => new()
+                      {
+                          AllowAutoRedirect = false, UseCookies = false, UseProxy = false,
+                          ServerCertificateCustomValidationCallback = (_, peer, _, errors) =>
+                              peer is not null && (errors & ~SslPolicyErrors.RemoteCertificateChainErrors) == SslPolicyErrors.None
+                              && CryptographicOperations.FixedTimeEquals(
+                                  peer.GetCertHash(HashAlgorithmName.SHA256), cert.GetCertHash(HashAlgorithmName.SHA256)),
+                      };
+                      HttpClient OpenSession(string? token = null)
+                      {
+                          var session = new HttpClient(NewHandler()) { BaseAddress = origin, Timeout = TimeSpan.FromSeconds(15) };
+                          if (token is not null)
+                              session.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", token);
+                          return session;
+                      }
+                      using var client = OpenSession();
+                      async Task<string> LoginAsync(string username)
+                      {
+                          using var response = await client.PostAsJsonAsync("/api/v1/auth/login",
+                              new LoginRequest(username, "Synthetic-fixture-Password-8!"));
+                          response.EnsureSuccessStatusCode();
+                          var login = Assert.IsType<LoginResponse>(await response.Content.ReadFromJsonAsync<LoginResponse>());
+                          Assert.Equal("Bearer", login.TokenType);
+                          Assert.InRange(login.ExpiresAt, DateTimeOffset.UtcNow.AddMinutes(4), DateTimeOffset.UtcNow.AddMinutes(6));
+                          return login.AccessToken;
+                      }
+                      ownerToken = await LoginAsync("owner-fixture");
+                      otherToken = await LoginAsync("other-fixture");
+                      if (string.IsNullOrEmpty(new JwtSecurityTokenHandler().ReadJwtToken(otherToken).Id))
+                      {
+                          await using var probe = app.Services.CreateAsyncScope();
+                          var users = probe.ServiceProvider.GetRequiredService<UserManager<ApplicationUser>>();
+                          var account = Assert.IsType<ApplicationUser>(await users.FindByNameAsync("other-fixture"));
+                          var auth = probe.ServiceProvider.GetRequiredService<AuthService>();
+                          bool collision = false;
+                          for (int i = 0; i < 8 && !collision; i++)
+                          {
+                              var one = await auth.IssueTokenAsync(account);
+                              var two = await auth.IssueTokenAsync(account);
+                              collision = one.AccessToken == two.AccessToken;
+                          }
+                          Assert.False(collision, "The actual product auth service issued identical same-account JWT bytes within a second; product HTTP login has no jti.");
+                      }
+                      Assert.True(Guid.TryParse(new JwtSecurityTokenHandler().ReadJwtToken(otherToken).Id, out _),
+                          "Product authentication must issue a unique trusted login instance claim.");
+
+                      using (var anonymous = await client.GetAsync(target))
+                          Assert.Equal(HttpStatusCode.Unauthorized, anonymous.StatusCode);
+
+                      var expected = new V8OwnerBootstrapScope(deployment, volume, ownerId, 8, 1);
+                      var ownerPin = new V8SlotSignerPin(ownerId, ownerEnrollment.Card.Fingerprint);
+                      using var typedOwner = new CistaNasV8SigningIdentityClient(origin, ownerToken, NewHandler());
+                      var identity = Assert.IsType<V8OwnSigningIdentity>(await typedOwner.GetOwnAsync());
+                      var ownerBinding = typedOwner.BindOwnerVolumes(identity, deployment, ownerPin);
+                      var draft = typedOwner.PrepareOwnerVolume(ownerBinding, volume, password);
+                      Assert.Equal(V8OwnerVolumeCreation.Created, await typedOwner.CreateOwnerVolumeAsync(ownerBinding, draft));
+                      Assert.Equal(V8OwnerVolumeCreation.AlreadyCreated, await typedOwner.CreateOwnerVolumeAsync(ownerBinding, draft));
+                      var typedRead = Assert.IsType<V8OwnOwnerVolume>(await typedOwner.ReadOwnOwnerVolumeAsync(ownerBinding, volume));
+                      Assert.Equal(expected, typedRead.Scope);
+                      using var expectedKey = V8OwnerPasswordBootstrap.Open(expected, typedRead.PasswordWrap, password);
+                      var request = new V8OwnerVolumeEndpoints.CreateOwnerVolume(typedRead.PasswordWrap);
+                      client.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", ownerToken);
+                      using (var read = await client.GetAsync(target))
+                      {
+                          Assert.Equal(HttpStatusCode.OK, read.StatusCode);
+                          Assert.True(read.Headers.CacheControl?.NoStore);
+                          var response = await read.Content.ReadFromJsonAsync<OwnerRead>();
+                          Assert.NotNull(response);
+                          Assert.Equal(expected, response.Scope);
+                          using var actual = V8OwnerPasswordBootstrap.Open(expected, response.PasswordWrap, password);
+                          Assert.True(CryptographicOperations.FixedTimeEquals(expectedKey.Borrow(), actual.Borrow()));
+                      }
+
+                      client.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", otherToken);
+                      using (var otherRead = await client.GetAsync(target))
+                          Assert.Equal(HttpStatusCode.NotFound, otherRead.StatusCode);
+                      using (var otherPut = await client.PutAsJsonAsync(target, request))
+                      {
+                          Assert.Equal(HttpStatusCode.Conflict, otherPut.StatusCode);
+                          Assert.Equal("v8_volume_id_unavailable", (await otherPut.Content.ReadFromJsonAsync<Error>())?.Code);
+                      }
+
+                      // The fixture pins both public signing identities before any share API read.
+                      var recipientPin = new V8SlotSignerPin(otherId, receiverEnrollment.Card.Fingerprint);
+                      Guid slotId = Guid.NewGuid();
+                      byte[] salt = V8SlotIdentity.CreateSalt();
+                      byte[] publicSlotKey = V8SlotIdentity.DerivePublicKey(slotPassword, salt, 1, slotId, otherId);
+                      var policy = new V8SlotPolicy(deployment, slotId, otherId, SHA256.HashData(publicSlotKey), salt, 1, 1, 1, [ownerPin]);
+                      var proof = V8CommunicationIdentity.SignPolicy(recipientCommunication, receiverEnrollment.Salt,
+                          receiverEnrollment.DerivationVersion, deployment, recipientPin, policy);
+                      string receiveUrl = $"/api/v8/receiver-slots/{slotId:D}/volumes/{volume:D}/key-envelope";
+                      var file = new V8FileDekContext(deployment, volume, Guid.NewGuid(), 1);
+                      string ownerFile = $"/api/v8/owner/volumes/{volume:D}/files/{file.FileId:D}";
+                      string recipientFile = $"/api/v8/receiver-slots/{slotId:D}/volumes/{volume:D}/files/{file.FileId:D}";
+                      string fileList = $"/api/v8/receiver-slots/{slotId:D}/volumes/{volume:D}/files";
+                      var anotherFile = file with { FileId = Guid.NewGuid() };
+
+                      async Task<V8ReceivedFileHintPage> FilePageAsync(HttpClient session, int epoch = 1, int offset = 0)
+                      {
+                          using var response = await session.GetAsync(fileList + $"?epoch={epoch}&offset={offset}&limit=1");
+                          response.EnsureSuccessStatusCode();
+                          Assert.True(response.Headers.CacheControl?.NoStore);
+                          return Assert.IsType<V8ReceivedFileHintPage>(await response.Content.ReadFromJsonAsync<V8ReceivedFileHintPage>());
+                      }
+
+                      byte[] first = Enumerable.Range(0, 4133).Select(i => (byte)(i * 31 + 7)).ToArray();
+                      // The second generation is losslessly viewable as text in the native smoke.
+                      byte[] second = Enumerable.Range(0, first.Length).Select(i => (byte)('A' + (i * 7) % 26)).ToArray();
+                      const int metadataDomain = int.MaxValue;
+
+                      async Task PublishAsync(long previous, byte[] plaintext, V8FileDekContext? alternate = null)
+                      {
+                          var targetFile = alternate ?? file;
+                          byte[] groupKey = expectedKey.Borrow().ToArray();
+                          byte[] fileKey = E2eeCrypto.GenerateMasterKey();
+                          try
+                          {
+                              var salt = RandomNumberGenerator.GetBytes(E2eeCrypto.SaltSize);
+                              var pinned = new V8PinnedReadScope(targetFile, previous + 1);
+                              var dek = V8FileDekRecords.Wrap(fileKey, groupKey, targetFile);
+                              var chunks = new[] { plaintext[..4096], plaintext[4096..] }.Select((data, ordinal) =>
+                              {
+                                  var body = E2eeCrypto.EncryptChunk(data, fileKey, ordinal, salt, ordinal == 0,
+                                      algorithm: "chacha20-poly1305");
+                                  return new V8EncryptedChunk(body, body.Length, SHA256.HashData(body));
+                              }).ToArray();
+                              var committed = V8ReadManifestCommitment.Create(pinned, plaintext.Length, 4096,
+                                  Convert.ToHexString(salt), chunks.Select((c, i) =>
+                                      new V8PinnedChunkMetadata(i, 0, Convert.ToHexString(c.Sha256))).ToArray());
+                              var opaque = E2eeCrypto.EncryptChunk(JsonSerializer.SerializeToUtf8Bytes(committed),
+                                  fileKey, metadataDomain, [], false, algorithm: "chacha20-poly1305");
+                              string filePath = $"/api/v8/owner/volumes/{volume:D}/files/{targetFile.FileId:D}";
+                              string save = $"{filePath}/saves/{Guid.NewGuid():D}";
+                              const string epoch = "?epoch=1";
+                              var plan = new V8AdmittedFileWriteEndpoints.SavePlan(previous,
+                                  chunks.Select(c => c.Length).ToArray(), opaque, dek);
+                              var commit = new V8AdmittedFileWriteEndpoints.CommitRequest(plan,
+                                  chunks.Select((c, ordinal) => new V8StagedObjectReference(ordinal, c.Length, c.Sha256)).ToArray());
+                              using var writer = OpenSession(ownerToken);
+                              using var nonOwner = OpenSession(otherToken);
+                              using (await SendJsonAsync(nonOwner, HttpMethod.Put, "/admission", plan, HttpStatusCode.NotFound)) { }
+                              using (await SendJsonAsync(writer, HttpMethod.Put, "/admission", plan, HttpStatusCode.NoContent)) { }
+                              using (await SendJsonAsync(writer, HttpMethod.Put, "/admission", plan, HttpStatusCode.NoContent)) { }
+                              for (int ordinal = 0; ordinal < chunks.Length; ordinal++)
+                              {
+                                  var chunk = chunks[ordinal];
+                                  string path = $"{save}/chunks/{ordinal}{epoch}&sha256={Convert.ToHexString(chunk.Sha256)}";
+                                  if (ordinal == 0)
+                                  {
+                                      byte[] wrong = chunk.Ciphertext.ToArray();
+                                      wrong[0] ^= 1;
+                                      await StageAsync(path, wrong, HttpStatusCode.BadRequest);
+                                  }
+                                  await StageAsync(path, chunk.Ciphertext, HttpStatusCode.NoContent);
+                                  if (ordinal == 0)
+                                  {
+                                      using (await SendJsonAsync(writer, HttpMethod.Post, "/commit", commit, HttpStatusCode.Conflict)) { }
+                                      await DeniedAsync(writer, filePath + Query(previous + 1), HttpStatusCode.NotFound);
+                                      if (previous > 0)
+                                          await ReadExactAsync(writer, filePath, targetFile, previous, groupKey, first);
+                                      await StageAsync(path, chunk.Ciphertext, HttpStatusCode.NoContent);
+                                  }
+                              }
+                              using (var accepted = await SendJsonAsync(writer, HttpMethod.Post, "/commit", commit, HttpStatusCode.OK))
+                                  Assert.Equal(new V8AdmittedFileWriteEndpoints.CommitReceipt(previous + 1, false),
+                                      await accepted.Content.ReadFromJsonAsync<V8AdmittedFileWriteEndpoints.CommitReceipt>());
+                              using (var replay = await SendJsonAsync(writer, HttpMethod.Post, "/commit", commit, HttpStatusCode.OK))
+                                  Assert.Equal(new V8AdmittedFileWriteEndpoints.CommitReceipt(previous + 1, true),
+                                      await replay.Content.ReadFromJsonAsync<V8AdmittedFileWriteEndpoints.CommitReceipt>());
+
+                              async Task StageAsync(string path, byte[] body, HttpStatusCode status)
+                              {
+                                  using var content = new ByteArrayContent(body);
+                                  content.Headers.ContentType = new("application/octet-stream");
+                                  using var response = await writer.PutAsync(path, content);
+                                  Assert.Equal(status, response.StatusCode);
+                                  Assert.True(response.Headers.CacheControl?.NoStore);
+                              }
+
+                              async Task<HttpResponseMessage> SendJsonAsync<T>(HttpClient session, HttpMethod method,
+                                  string suffix, T value, HttpStatusCode status)
+                              {
+                                  using var body = new ByteArrayContent(JsonSerializer.SerializeToUtf8Bytes(value,
+                                      new JsonSerializerOptions(JsonSerializerDefaults.Web)));
+                                  body.Headers.ContentType = new("application/json");
+                                  using var request = new HttpRequestMessage(method, save + suffix + epoch) { Content = body };
+                                  var response = await session.SendAsync(request);
+                                  try
+                                  {
+                                      Assert.Equal(status, response.StatusCode);
+                                      Assert.True(response.Headers.CacheControl?.NoStore);
+                                      return response;
+                                  }
+                                  catch { response.Dispose(); throw; }
+                              }
+                          }
+                          finally
+                          {
+                              CryptographicOperations.ZeroMemory(groupKey);
+                              CryptographicOperations.ZeroMemory(fileKey);
+                          }
+                      }
+
+                      // The same isolated HTTPS service handles staging, publication and readback.
+                      await PublishAsync(0, first);
+                      using var ownerFiles = OpenSession(ownerToken);
+                      using var recipientFiles = OpenSession(otherToken);
+                      await PublishAsync(0, second, anotherFile);
+                      Assert.Empty((await FilePageAsync(recipientFiles)).Items);
+                      Assert.Empty((await FilePageAsync(ownerFiles)).Items);
+                      await DeniedAsync(client, ownerFile + Query(1), HttpStatusCode.NotFound);
+                      await DeniedAsync(ownerFiles, recipientFile + Query(1), HttpStatusCode.NotFound);
+                      await DeniedAsync(recipientFiles, recipientFile + "/chunks/0" + Query(1), HttpStatusCode.NotFound);
+                      await DeniedAsync(ownerFiles, ownerFile + "?epoch=1", HttpStatusCode.BadRequest);
+                      var ownerKey = expectedKey.Borrow().ToArray();
+                      try { await ReadExactAsync(ownerFiles, ownerFile, file, 1, ownerKey, first); }
+                      finally { CryptographicOperations.ZeroMemory(ownerKey); }
+
+                      using (var receiverSession = new CistaNasV8SigningIdentityClient(origin, otherToken, NewHandler()))
+                      {
+                          var receiverIdentity = Assert.IsType<V8OwnSigningIdentity>(await receiverSession.GetOwnAsync());
+                          var receiverBinding = receiverSession.BindReceiverSlots(receiverIdentity, deployment, recipientPin);
+                          var registered = await receiverSession.CreateReceiverSlotAsync(receiverBinding,
+                              new V8ReceiverSlotRegistration(policy, proof.Signature, publicSlotKey, proof.UserSet));
+                          Assert.Equal(V8ReceiverSlotCreation.Created, registered);
+                          var receiverSlot = Assert.IsType<V8ReceiverSlotRegistration>(
+                              await receiverSession.ReadReceiverSlotAsync(receiverBinding, slotId));
+                          var expectedShare = new V8SlotGroupKeyScope(deployment, slotId, volume, ownerId, 1, 1,
+                              V8SlotSignatures.GetPolicyDigest(policy));
+                          Assert.Null(await receiverSession.ReadReceivedKeyAsync(receiverBinding, expectedShare, receiverSlot, ownerPin));
+                          Assert.Empty((await receiverSession.ListReceivedVolumeHintsAsync(receiverBinding, receiverSlot))!.Items);
+                      } // The recipient session is now closed before the owner shares.
+
+                      using (var ownerSession = OpenSession(ownerToken))
+                      {
+                          await Assert.ThrowsAsync<InvalidDataException>(() => typedOwner.ReadShareTargetAsync(ownerBinding, slotId,
+                              recipientPin with { Fingerprint = new string('F', 64) }));
+                          var verifiedTarget = Assert.IsType<CistaNasV8SigningIdentityClient.V8VerifiedShareTarget>(
+                              await typedOwner.ReadShareTargetAsync(ownerBinding, slotId, recipientPin));
+                          var volumeForShare = Assert.IsType<V8OwnOwnerVolume>(
+                              await typedOwner.ReadOwnOwnerVolumeAsync(ownerBinding, volume));
+                          using var ownerShareLifetime = new CancellationTokenSource();
+                          using var abandonedShare = new CancellationTokenSource();
+                          abandonedShare.Cancel();
+                          Assert.ThrowsAny<OperationCanceledException>(() => typedOwner.PreparePasswordOwnerDelivery(
+                              ownerBinding, volume, volumeForShare, verifiedTarget, password, ownerCommunication, abandonedShare.Token));
+                          Assert.Throws<ArgumentException>(() => typedOwner.PreparePasswordOwnerDelivery(
+                              ownerBinding, Guid.NewGuid(), volumeForShare, verifiedTarget, password, ownerCommunication, ownerShareLifetime.Token));
+                          Assert.ThrowsAny<CryptographicException>(() => typedOwner.PreparePasswordOwnerDelivery(
+                              ownerBinding, volume, volumeForShare, verifiedTarget, "wrong-fixture-password"u8,
+                              ownerCommunication, ownerShareLifetime.Token));
+                          var shareDraft = typedOwner.PreparePasswordOwnerDelivery(ownerBinding, volume, volumeForShare,
+                              verifiedTarget, password, ownerCommunication, ownerShareLifetime.Token);
+                          Assert.Equal(V8OwnerDeliveryResult.Shared, await typedOwner.SendOwnerDeliveryAsync(ownerBinding, shareDraft));
+                          Assert.Equal(V8OwnerDeliveryResult.AlreadyShared, await typedOwner.SendOwnerDeliveryAsync(ownerBinding, shareDraft));
+                          using var noRead = await ownerSession.GetAsync(receiveUrl + "?epoch=1");
+                          Assert.Equal(HttpStatusCode.NotFound, noRead.StatusCode);
+                          using var noList = await ownerSession.GetAsync($"/api/v8/receiver-slots/{slotId:D}/received-volumes");
+                          noList.EnsureSuccessStatusCode();
+                          Assert.Empty((await noList.Content.ReadFromJsonAsync<CistaNasV8SigningIdentityClient.V8ReceivedVolumeHintPage>())!.Items);
+                      }
+
+
+                      using (var observed = new ObserveV8DiscoveryFixtureRequests(NewHandler()))
+                      using (var receiverSession = new CistaNasV8SigningIdentityClient(origin, otherToken, observed))
+                      {
+                          var receiverIdentity = Assert.IsType<V8OwnSigningIdentity>(await receiverSession.GetOwnAsync());
+                          var receiverBinding = receiverSession.BindReceiverSlots(receiverIdentity, deployment, recipientPin);
+                          var receiverSlot = Assert.IsType<V8ReceiverSlotRegistration>(
+                              await receiverSession.ReadReceiverSlotAsync(receiverBinding, slotId));
+                          var expectedShare = new V8SlotGroupKeyScope(deployment, slotId, volume, ownerId, 1, 1,
+                              V8SlotSignatures.GetPolicyDigest(policy));
+                          var received = Assert.IsType<CistaNasV8SigningIdentityClient.V8ReceivedKey>(
+                              await receiverSession.ReadReceivedKeyAsync(receiverBinding, expectedShare, receiverSlot, ownerPin));
+                          Assert.Equal((volume, 1), (received.VolumeId, received.KeyEpoch));
+                          var found = Assert.Single((await receiverSession.ListReceivedVolumeHintsAsync(receiverBinding, receiverSlot, limit: 1))!.Items);
+                          Assert.Equal((volume, ownerId, 1), (found.VolumeId, found.OwnerId, found.KeyEpoch));
+                          Assert.Empty((await receiverSession.ListReceivedVolumeHintsAsync(receiverBinding, receiverSlot, offset: 1, limit: 1))!.Items);
+                          Assert.Null(await receiverSession.ReadReceivedKeyAsync(receiverBinding, expectedShare with { KeyEpoch = 2 },
+                              receiverSlot, ownerPin));
+                          await Assert.ThrowsAsync<InvalidDataException>(() => receiverSession.ReadReceivedKeyAsync(receiverBinding,
+                              expectedShare, receiverSlot, ownerPin with { Fingerprint = new string('A', 64) }));
+                          var pinnedOwner = V8VerifiedSlotOwner.Confirm(ownerEnrollment.Card, deployment, ownerId, ownerPin.Fingerprint);
+                          var pinnedSelfInstead = V8VerifiedSlotOwner.Confirm(receiverEnrollment.Card, deployment, otherId, recipientPin.Fingerprint);
+                          using var discoveryLifetime = new CancellationTokenSource();
+                          using var discovery = new V8RecipientDiscoveryModel(receiverSession, receiverIdentity, deployment,
+                              recipientPin, discoveryLifetime.Token);
+                          Assert.Null(discovery.CurrentPage);
+                          int envelopeRequests = observed.EnvelopeRequests;
+                          await Assert.ThrowsAsync<InvalidOperationException>(() => discovery.CertifyAsync(volume, pinnedOwner));
+                          var listed = Assert.IsType<V8RecipientDiscoveryPage>(await discovery.RefreshAsync(slotId, limit: 1));
+                          Assert.Same(listed, discovery.CurrentPage);
+                          Assert.Equal(found, Assert.Single(listed.Hints));
+                          Assert.Equal(envelopeRequests, observed.EnvelopeRequests); // Listing does not fetch or unlock.
+                          await Assert.ThrowsAsync<ArgumentException>(() => discovery.CertifyAsync(volume, pinnedSelfInstead));
+                          await Assert.ThrowsAsync<ArgumentException>(() => discovery.CertifyAsync(Guid.NewGuid(), pinnedOwner));
+                          Assert.Equal(envelopeRequests, observed.EnvelopeRequests);
+                          Assert.Equal(new V8CertifiedRecipientVolume(slotId, volume, ownerId, 1),
+                              await discovery.CertifyAsync(volume, pinnedOwner));
+                          Assert.Equal(envelopeRequests + 1, observed.EnvelopeRequests);
+
+                          // Hold a real successful HTTPS page after receipt, then simulate endpoint/logout
+                          // before the presentation model can publish it.
+                          observed.HoldNextPage = true;
+                          var lateRefresh = discovery.RefreshAsync(slotId);
+                          try
+                          {
+                              await observed.PageHeld.Task.WaitAsync(TimeSpan.FromSeconds(15));
+                              discoveryLifetime.Cancel();
+                              Assert.Null(discovery.CurrentPage);
+                          }
+                          finally { observed.ReleasePage.TrySetResult(); }
+                          await Assert.ThrowsAnyAsync<OperationCanceledException>(() => lateRefresh);
+                          Assert.Null(discovery.CurrentPage);
+                          await Assert.ThrowsAnyAsync<OperationCanceledException>(() => discovery.CertifyAsync(volume, pinnedOwner));
+
+                          byte[] key = receiverSession.OpenReceivedKey(receiverBinding, received, slotPassword);
+                          try
+                          {
+                              Assert.True(CryptographicOperations.FixedTimeEquals(expectedKey.Borrow(), key));
+                              await ReadExactAsync(recipientFiles, recipientFile, file, 1, key, first);
+                              await PublishAsync(1, second);
+                              int fileListRequests = observed.FileListRequests;
+                              using (var cancelledList = new CancellationTokenSource())
+                              {
+                                  cancelledList.Cancel();
+                                  await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+                                      receiverSession.ListReceivedFileHintsAsync(receiverBinding, received, cancelledList.Token));
+                              }
+                              Assert.Equal(fileListRequests, observed.FileListRequests);
+                              var typedFirst = Assert.IsType<CistaNasV8SigningIdentityClient.V8ReceivedFileHintPage>(
+                                  await receiverSession.ListReceivedFileHintsAsync(receiverBinding, received, loginLifetime.Token, limit: 1));
+                              var typedSecond = Assert.IsType<CistaNasV8SigningIdentityClient.V8ReceivedFileHintPage>(
+                                  await receiverSession.ListReceivedFileHintsAsync(receiverBinding, received, loginLifetime.Token,
+                                      offset: Assert.IsType<int>(typedFirst.NextOffset), limit: 1));
+                              Assert.Null(typedSecond.NextOffset);
+                              Assert.Equal(fileListRequests + 2, observed.FileListRequests);
+                              var selected = Assert.Single(typedFirst.Items.Concat(typedSecond.Items), h => h.FileId == file.FileId);
+                              Assert.Equal(2L, selected.ContentGeneration);
+                              var firstFilePage = await FilePageAsync(recipientFiles);
+                              var secondFilePage = await FilePageAsync(recipientFiles, offset: 1);
+                              Assert.Equal(1, firstFilePage.NextOffset);
+                              Assert.Null(secondFilePage.NextOffset);
+                              var allFileHints = firstFilePage.Items.Concat(secondFilePage.Items).ToArray();
+                              Assert.Equal(2, allFileHints.Length);
+                              Assert.Contains(new V8ReceivedFileHint(file.FileId, 2), allFileHints);
+                              Assert.Contains(new V8ReceivedFileHint(anotherFile.FileId, 1), allFileHints);
+                              Assert.Empty((await FilePageAsync(recipientFiles, epoch: 2)).Items);
+                              Assert.Empty((await FilePageAsync(ownerFiles)).Items);
+                              await DeniedAsync(ownerFiles, ownerFile + Query(1), HttpStatusCode.NotFound);
+                              await DeniedAsync(recipientFiles, recipientFile + "/chunks/0" + Query(1), HttpStatusCode.NotFound);
+                              await DeniedAsync(recipientFiles, recipientFile + "/chunks/2" + Query(2), HttpStatusCode.NotFound);
+                              await DeniedAsync(ownerFiles, ownerFile + "/chunks/0?epoch=2&generation=2", HttpStatusCode.NotFound);
+                              await ReadExactAsync(ownerFiles, ownerFile, file, 2, key, second);
+                              await ReadExactAsync(recipientFiles, recipientFile, file, 2, key, second);
+                              await using var services = app.Services.CreateAsyncScope();
+                              var registry = services.ServiceProvider.GetRequiredService<V8VolumeSlotRegistry>();
+                              var scopeDb = services.ServiceProvider.GetRequiredService<AppDbContext>();
+                              var authority = await scopeDb.V8VolumeAuthorities.AsNoTracking().SingleAsync();
+                              requestedFile = file;
+                              requestedSlot = slotId;
+                              var expectedRegistration = Assert.IsType<V8ReceiverSlotRegistration>(
+                                  await registry.ReadOwnAsync(otherId, deployment, slotId, CancellationToken.None));
+                              expectedScope = new(deployment, Guid.Parse(new JwtSecurityTokenHandler().ReadJwtToken(otherToken).Id),
+                                  otherId, volume, authority.KeyEpoch, authority.CatalogRevision!.Value,
+                                  V8SessionEnvelopeRole.Recipient, slotId, expectedRegistration.Policy.Generation,
+                                  Convert.ToHexString(V8SlotSignatures.GetPolicyDigest(expectedRegistration.Policy)));
+                              var serverTrust = V8ServerTrust.Provision(origin, deployment,
+                                  new(serverCard.UserId, serverCard.Fingerprint));
+                              pending = new(serverTrust, expectedScope, loginLifetime.Token);
+                              using (var signed = await recipientFiles.GetAsync("/fixture/signed-current"))
+                              {
+                                  signed.EnsureSuccessStatusCode();
+                                  var envelope = Assert.IsType<FixtureEnvelope>(await signed.Content.ReadFromJsonAsync<FixtureEnvelope>());
+                                  var observedOrigin = new Uri(signed.RequestMessage!.RequestUri!.GetLeftPart(UriPartial.Authority));
+                                  var verifiedOpaque = pending.VerifyOpaqueEnvelope(observedOrigin, serverCard,
+                                      expectedScope, envelope.Body, envelope.Signature);
+                                  Assert.Equal(envelope.Body, verifiedOpaque);
+                                  var verifiedBytes = verifiedOpaque ?? throw new InvalidDataException("Fixture signature was not verified.");
+                                  using var openedLogin = CancellationTokenSource.CreateLinkedTokenSource(loginLifetime.Token);
+                                  var fileScope = new V8PinnedReadScope(file, 2);
+                                  Assert.Throws<ArgumentException>(() =>
+                                  {
+                                      _ = receiverSession.OpenSelectedRecipientFileAsync(receiverBinding, received,
+                                          selected with { ContentGeneration = 1 }, fileScope, verifiedBytes, slotPassword, openedLogin.Token);
+                                  });
+                                  using (var opened = await receiverSession.OpenSelectedRecipientFileAsync(receiverBinding, received,
+                                      selected, fileScope, verifiedBytes, slotPassword, openedLogin.Token))
+                                  {
+                                      byte[] readBack = new byte[second.Length];
+                                      Assert.Equal(second.Length, await opened.ReadAsync(0, readBack));
+                                      Assert.Equal(SHA256.HashData(second), SHA256.HashData(readBack));
+                                      byte[] crossing = new byte[9];
+                                      Assert.Equal(9, await opened.ReadAsync(4092, crossing));
+                                      Assert.Equal(second.AsSpan(4092, 9).ToArray(), crossing);
+                                      openedLogin.Cancel();
+                                      await Assert.ThrowsAnyAsync<OperationCanceledException>(() => opened.ReadAsync(0, readBack).AsTask());
+                                  }
+                                  byte[] otherMetadata = verifiedBytes.ToArray();
+                                  otherMetadata[0] ^= 1;
+                                  await Assert.ThrowsAsync<InvalidDataException>(() => receiverSession.OpenRecipientPinnedFileAsync(
+                                      receiverBinding, received, fileScope, otherMetadata, slotPassword, loginLifetime.Token));
+                              }
+                              var users = services.ServiceProvider.GetRequiredService<UserManager<ApplicationUser>>();
+                              var account = Assert.IsType<ApplicationUser>(await users.FindByIdAsync(otherId));
+                              Assert.True(await users.CheckPasswordAsync(account, "Synthetic-fixture-Password-8!"));
+                              string otherDeviceToken = await LoginAsync("other-fixture");
+                              var secondLogin = Guid.Parse(new JwtSecurityTokenHandler().ReadJwtToken(otherDeviceToken).Id);
+                              Assert.NotEqual(expectedScope.LoginInstance, secondLogin);
+                              using (var changedLogin = OpenSession(otherDeviceToken))
+                                  await DeniedAsync(changedLogin, "/fixture/signed-current", HttpStatusCode.NotFound);
+                              var firstScope = expectedScope;
+                              expectedScope = firstScope with { LoginInstance = secondLogin };
+                              using var secondLifetime = new CancellationTokenSource();
+                              pending = new(serverTrust, expectedScope, secondLifetime.Token);
+                              using var secondDevice = OpenSession(otherDeviceToken);
+                              var secondProof = Assert.IsType<FixtureEnvelope>(
+                                  await secondDevice.GetFromJsonAsync<FixtureEnvelope>("/fixture/signed-current"));
+                              Assert.Equal(secondProof.Body, pending.VerifyOpaqueEnvelope(origin, serverCard,
+                                  expectedScope, secondProof.Body, secondProof.Signature));
+                              await ReadExactAsync(secondDevice, recipientFile, file, 2, key, second);
+                              expectedScope = firstScope;
+                              pending = new(serverTrust, expectedScope, loginLifetime.Token);
+                              var late = Assert.IsType<FixtureEnvelope>(await recipientFiles.GetFromJsonAsync<FixtureEnvelope>("/fixture/signed-current"));
+                              loginLifetime.Cancel(); // Local logout cancels only the first session's proof.
+                              Assert.Null(pending.VerifyOpaqueEnvelope(origin, serverCard, firstScope, late.Body, late.Signature));
+                              Assert.False(secondLifetime.IsCancellationRequested);
+                              // A local lifetime cancellation does not revoke a previously issued bearer.
+                              using (var stillValidBearer = await recipientFiles.GetAsync(recipientFile + Query(2)))
+                                  Assert.Equal(HttpStatusCode.OK, stillValidBearer.StatusCode);
+                              await ReadExactAsync(secondDevice, recipientFile, file, 2, key, second);
+                              Assert.True(await registry.RevokeOwnAttachmentAsync(deployment, otherId, slotId, volume));
+                              Assert.Empty((await FilePageAsync(recipientFiles)).Items);
+                              Assert.Empty((await receiverSession.ListReceivedVolumeHintsAsync(receiverBinding, receiverSlot))!.Items);
+                              var noCurrent = await new V8RecipientFileReadService(scopeDb, storage).DescribeAsync(
+                                  file, otherId, slotId, 2, CancellationToken.None);
+                              Assert.Null(noCurrent);
+                              await DeniedAsync(secondDevice, recipientFile + "/chunks/1" + Query(2), HttpStatusCode.NotFound);
+                              await DeniedAsync(recipientFiles, "/fixture/signed-current", HttpStatusCode.NotFound);
+                              await DeniedAsync(recipientFiles, recipientFile + Query(2), HttpStatusCode.NotFound);
+                              await DeniedAsync(recipientFiles, recipientFile + "/chunks/1" + Query(2), HttpStatusCode.NotFound);
+                              await ReadExactAsync(ownerFiles, ownerFile, file, 2, key, second);
+                              var db = services.ServiceProvider.GetRequiredService<AppDbContext>();
+                              Assert.True(await new V8VolumeAuthorityStore(db).RetireAsync(deployment, volume, ownerId, 1));
+                              await DeniedAsync(ownerFiles, ownerFile + Query(2), HttpStatusCode.NotFound);
+                              await DeniedAsync(ownerFiles, ownerFile + "/chunks/1" + Query(2), HttpStatusCode.NotFound);
+                          }
+                          finally { CryptographicOperations.ZeroMemory(key); }
+
+                      }
+                  }
+                  finally
+                  {
+                      CryptographicOperations.ZeroMemory(password);
+                      CryptographicOperations.ZeroMemory(ownerCommunication);
+                      CryptographicOperations.ZeroMemory(recipientCommunication);
+                      CryptographicOperations.ZeroMemory(slotPassword);
+                      await app.StopAsync();
+                      root.Delete(recursive: true);
+                  }
+
+
+              }
+
+              private sealed record FixtureEnvelope(byte[] Body, byte[] Signature);
+
+              private static string Query(long generation) => FormattableString.Invariant($"?epoch=1&generation={generation}");
+
+              private static async Task DeniedAsync(HttpClient session, string url, HttpStatusCode expected)
+              {
+                  using var response = await session.GetAsync(url);
+                  Assert.Equal(expected, response.StatusCode);
+              }
+
+              private static async Task<V8PinnedFileReader> OpenVerifiedReaderAsync(HttpClient session, string url,
+                  V8FileDekContext file, long generation, byte[] groupKey, List<int> fetched,
+                  CancellationToken lifetime, byte[]? signedOpaque = null)
+              {
+                  using var response = await session.GetAsync(url + Query(generation));
+                  response.EnsureSuccessStatusCode();
+                  Assert.True(response.Headers.CacheControl?.NoStore);
+                  var descriptor = Assert.IsType<V8PinnedFileReadEndpoints.Descriptor>(
+                      await response.Content.ReadFromJsonAsync<V8PinnedFileReadEndpoints.Descriptor>());
+                  var scope = new V8PinnedReadScope(file, generation);
+                  Assert.Equal(scope, descriptor.Scope);
+                  Assert.Equal(2, descriptor.Chunks.Length);
+                  if (signedOpaque is not null) Assert.Equal(signedOpaque, descriptor.EncryptedMetadata);
+                  byte[] dek = V8FileDekRecords.Unwrap(descriptor.Dek, groupKey, scope.File);
+                  V8ReadLayoutCommitment commitment;
+                  try
+                  {
+                      var opaque = E2eeCrypto.DecryptStrictPinnedChunk(descriptor.EncryptedMetadata, dek, int.MaxValue, 0);
+                      try { commitment = Assert.IsType<V8ReadLayoutCommitment>(JsonSerializer.Deserialize<V8ReadLayoutCommitment>(opaque)); }
+                      finally { CryptographicOperations.ZeroMemory(opaque); }
+                  }
+                  finally { CryptographicOperations.ZeroMemory(dek); }
+                  // This bounded full-replacement fixture uses revision zero for each chunk.
+                  // A future wire schema for partial writes must carry and authenticate the actual per-chunk revision.
+                  var pinned = V8ReadManifestCommitment.Bind(scope, commitment, descriptor.Dek,
+                      descriptor.Chunks.Select(c => new V8PinnedChunkMetadata(c.Ordinal, 0, c.CiphertextSha256)).ToArray());
+                  return V8PinnedFileReader.Open(scope, pinned, groupKey, async (request, buffer, ct) =>
+                  {
+                      fetched.Add(request.Ordinal);
+                      Assert.Equal(descriptor.Chunks[request.Ordinal].CiphertextLength, request.BodyLength);
+                      using var reply = await session.GetAsync(url + $"/chunks/{request.Ordinal}" + Query(request.Scope.ContentGeneration),
+                          HttpCompletionOption.ResponseHeadersRead, ct);
+                      reply.EnsureSuccessStatusCode();
+                      Assert.True(reply.Headers.CacheControl?.NoStore);
+                      Assert.Equal(request.BodyLength, reply.Content.Headers.ContentLength);
+                      Assert.Equal(generation.ToString(CultureInfo.InvariantCulture),
+                          Assert.Single(reply.Headers.GetValues("X-Cista-V8-Generation")));
+                      Assert.Equal(request.Ordinal.ToString(CultureInfo.InvariantCulture),
+                          Assert.Single(reply.Headers.GetValues("X-Cista-V8-Ordinal")));
+                      await using var body = await reply.Content.ReadAsStreamAsync(ct);
+                      await body.ReadExactlyAsync(buffer, ct);
+                      Assert.Equal(0, await body.ReadAsync(new byte[1], ct));
+                      return new V8PinnedChunkReceipt(request, buffer.Length);
+                  }, lifetime);
+              }
+
+              private static async Task ReadExactAsync(HttpClient session, string url, V8FileDekContext file, long generation,
+                  byte[] groupKey, byte[] expected)
+              {
+                  using var sessionLife = new CancellationTokenSource();
+                  var fetched = new List<int>();
+                  using var reader = await OpenVerifiedReaderAsync(session, url, file, generation, groupKey, fetched, sessionLife.Token);
+                  byte[] seek = new byte[13];
+                  Assert.Equal(seek.Length, await reader.ReadAsync(4106, seek));
+                  Assert.Equal(expected.AsSpan(4106, seek.Length).ToArray(), seek);
+                  Assert.Equal(1, Assert.Single(fetched));
+                  fetched.Clear();
+                  Assert.Equal(seek.Length, await reader.ReadAsync(4090, seek));
+                  Assert.Equal(expected.AsSpan(4090, seek.Length).ToArray(), seek);
+                  Assert.Equal(new[] { 0, 1 }, fetched);
+                  byte[] all = new byte[expected.Length];
+                  Assert.Equal(expected.Length, await reader.ReadAsync(0, all));
+                  Assert.Equal(expected, all);
+                  Assert.Equal(SHA256.HashData(expected), SHA256.HashData(all));
+                  Assert.Equal(0, await reader.ReadAsync(expected.Length, seek));
+              }
+
+              private sealed record OwnerRead(V8OwnerBootstrapScope Scope, V8OwnerPasswordWrap PasswordWrap);
+              private sealed record Error(string Code);
+
+              private static X509Certificate2 CreateLocalCertificate()
+              {
+                  using var key = RSA.Create(2048);
+                  var request = new CertificateRequest("CN=127.0.0.1", key, HashAlgorithmName.SHA256, RSASignaturePadding.Pkcs1);
+                  var names = new SubjectAlternativeNameBuilder();
+                  names.AddIpAddress(IPAddress.Loopback);
+                  request.CertificateExtensions.Add(names.Build());
+                  request.CertificateExtensions.Add(new X509EnhancedKeyUsageExtension(
+                      new OidCollection { new("1.3.6.1.5.5.7.3.1") }, false));
+                  using var generated = request.CreateSelfSigned(DateTimeOffset.UtcNow.AddMinutes(-1), DateTimeOffset.UtcNow.AddMinutes(20));
+                  // Schannel needs a disposable key-set handle. No certificate trust is installed.
+                  byte[] pfx = generated.Export(X509ContentType.Pkcs12);
+                  try
+                  {
+                      return X509CertificateLoader.LoadPkcs12(pfx, string.Empty, OperatingSystem.IsWindows()
+                          ? X509KeyStorageFlags.UserKeySet : X509KeyStorageFlags.DefaultKeySet);
+                  }
+                  finally { CryptographicOperations.ZeroMemory(pfx); }
+              }
+              private sealed class ObserveV8DiscoveryFixtureRequests(HttpMessageHandler inner) : DelegatingHandler(inner)
+              {
+                  private int _envelopeRequests;
+                  private int _fileListRequests;
+                  public int EnvelopeRequests => Volatile.Read(ref _envelopeRequests);
+                  public int FileListRequests => Volatile.Read(ref _fileListRequests);
+                  public System.Collections.Concurrent.ConcurrentQueue<int> ChunkRequests { get; } = new();
+                  public bool HoldNextPage { get; set; }
+                  public TaskCompletionSource PageHeld { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+                  public TaskCompletionSource ReleasePage { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+                  protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
+                  {
+                      string? path = request.RequestUri?.AbsolutePath;
+                      if (path?.EndsWith("/key-envelope", StringComparison.Ordinal) == true)
+                          Interlocked.Increment(ref _envelopeRequests);
+                      if (path?.Contains("/volumes/", StringComparison.Ordinal) == true
+                          && path.EndsWith("/files", StringComparison.Ordinal))
+                          Interlocked.Increment(ref _fileListRequests);
+                      if (path is not null && path.Contains("/chunks/", StringComparison.Ordinal)
+                          && int.TryParse(path[(path.LastIndexOf('/') + 1)..], out int ordinal))
+                          ChunkRequests.Enqueue(ordinal);
+                      var response = await base.SendAsync(request, ct);
+                      if (!HoldNextPage || path?.EndsWith("/received-volumes", StringComparison.Ordinal) != true)
+                          return response;
+                      HoldNextPage = false;
+                      try
+                      {
+                          response.EnsureSuccessStatusCode();
+                          PageHeld.TrySetResult();
+                          await ReleasePage.Task.WaitAsync(TimeSpan.FromSeconds(20));
+                          return response;
+                      }
+                      catch { response.Dispose(); throw; }
+                  }
+              }
+          }
+
+          CS
+          dotnet build CistaNAS.V8.Backend.QA/CistaNAS.V8.Backend.QA.csproj -c Release
+      - name: Verify actual HTTPS save, recipient and replay against isolated backends
+        shell: bash
+        run: |
+          set -euo pipefail
+          pg=""
+          s3=""
+          trap 'for id in "$pg" "$s3"; do if [ -n "$id" ]; then docker rm -fv "$id" >/dev/null 2>&1 || true; fi; done' EXIT
+          pgpass=$(openssl rand -hex 24)
+          export POSTGRES_PASSWORD="$pgpass"
+          export AWS_ACCESS_KEY_ID="qa-$(openssl rand -hex 12)"
+          export AWS_SECRET_ACCESS_KEY="$(openssl rand -hex 28)"
+          export AWS_DEFAULT_REGION=us-east-1 AWS_EC2_METADATA_DISABLED=true
+          for key in "$pgpass" "$AWS_ACCESS_KEY_ID" "$AWS_SECRET_ACCESS_KEY"; do printf '::add-mask::%s\n' "$key"; done
+          pg=$(docker run -d -p 127.0.0.1:25432:5432 -e POSTGRES_DB=cistanas -e POSTGRES_USER=qa -e POSTGRES_PASSWORD postgres:17-alpine)
+          s3=$(docker run -d -p 127.0.0.1:28333:8333 -e AWS_ACCESS_KEY_ID -e AWS_SECRET_ACCESS_KEY chrislusf/seaweedfs:4.58@sha256:f26673b1a6c7545d8b68f70513ebe07b71d2c5d1173357039e5b679bcb5ea168 mini -dir=/data -s3.port=8333 -bucket=cistanas -s3.autoCreateBucket=false)
+          ready=0
+          for i in {1..90}; do
+            if docker exec "$pg" pg_isready -h 127.0.0.1 -U qa -d cistanas >/dev/null 2>&1 && aws --endpoint-url http://127.0.0.1:28333 --cli-connect-timeout 2 --cli-read-timeout 2 s3api head-bucket --bucket cistanas >/dev/null 2>&1; then ready=1; break; fi
+            sleep 1
+          done
+          test "$ready" = 1
+          export QA_PG_CONNECTION="Host=127.0.0.1;Port=25432;Database=cistanas;Username=qa;Password=$pgpass;Pooling=false;Timeout=5;Command Timeout=30"
+          dotnet test CistaNAS.V8.Backend.QA/CistaNAS.V8.Backend.QA.csproj -c Release --no-build --filter 'FullyQualifiedName~RealHttpsOwnerSharesToOfflineRecipientWhoReturnsAndOpensTheSameGroupKey' --logger 'trx;LogFileName=v8-pg-s3.trx' --results-directory "$RUNNER_TEMP/v8-backend"
+          python3 - "$RUNNER_TEMP/v8-backend/v8-pg-s3.trx" <<'PY'
+          import sys, xml.etree.ElementTree as ET
+          rows = [n.attrib for n in ET.parse(sys.argv[1]).getroot().iter() if n.tag.endswith('}UnitTestResult')]
+          assert len(rows) == 1 and rows[0]['outcome'] == 'Passed' and 'RealHttpsOwnerSharesToOfflineRecipient' in rows[0]['testName'], rows
+          PY
+          count=$(aws --endpoint-url http://127.0.0.1:28333 s3api list-objects-v2 --bucket cistanas --prefix v8/objects/ --query 'length(Contents || `[]`)' --output text)
+          echo "Verified V8 immutable storage object count: $count"
+          test "$count" = 6
