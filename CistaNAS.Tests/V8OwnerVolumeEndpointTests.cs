@@ -639,8 +639,20 @@ public sealed partial class V8OwnerVolumeEndpointTests
                     recipientPin with { Fingerprint = new string('F', 64) }));
                 var verifiedTarget = Assert.IsType<CistaNasV8SigningIdentityClient.V8VerifiedShareTarget>(
                     await typedOwner.ReadShareTargetAsync(ownerBinding, slotId, recipientPin));
-                var shareDraft = typedOwner.PrepareOwnerDelivery(ownerBinding, volume, verifiedTarget, expectedKey.Borrow(),
-                    ownerCommunication);
+                var volumeForShare = Assert.IsType<V8OwnOwnerVolume>(
+                    await typedOwner.ReadOwnOwnerVolumeAsync(ownerBinding, volume));
+                using var ownerShareLifetime = new CancellationTokenSource();
+                using var abandonedShare = new CancellationTokenSource();
+                abandonedShare.Cancel();
+                Assert.ThrowsAny<OperationCanceledException>(() => typedOwner.PreparePasswordOwnerDelivery(
+                    ownerBinding, volume, volumeForShare, verifiedTarget, password, ownerCommunication, abandonedShare.Token));
+                Assert.Throws<ArgumentException>(() => typedOwner.PreparePasswordOwnerDelivery(
+                    ownerBinding, Guid.NewGuid(), volumeForShare, verifiedTarget, password, ownerCommunication, ownerShareLifetime.Token));
+                Assert.ThrowsAny<CryptographicException>(() => typedOwner.PreparePasswordOwnerDelivery(
+                    ownerBinding, volume, volumeForShare, verifiedTarget, "wrong-fixture-password"u8,
+                    ownerCommunication, ownerShareLifetime.Token));
+                var shareDraft = typedOwner.PreparePasswordOwnerDelivery(ownerBinding, volume, volumeForShare,
+                    verifiedTarget, password, ownerCommunication, ownerShareLifetime.Token);
                 Assert.Equal(V8OwnerDeliveryResult.Shared, await typedOwner.SendOwnerDeliveryAsync(ownerBinding, shareDraft));
                 Assert.Equal(V8OwnerDeliveryResult.AlreadyShared, await typedOwner.SendOwnerDeliveryAsync(ownerBinding, shareDraft));
                 using var noRead = await ownerSession.GetAsync(receiveUrl + "?epoch=1");
