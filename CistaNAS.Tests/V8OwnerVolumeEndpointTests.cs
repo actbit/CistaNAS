@@ -529,8 +529,8 @@ public sealed partial class V8OwnerVolumeEndpointTests
             using var typedOwner = new CistaNasV8SigningIdentityClient(origin, ownerToken, NewHandler());
             var identity = Assert.IsType<V8OwnSigningIdentity>(await typedOwner.GetOwnAsync());
             Assert.True(await typedOwner.IsOwnerVolumeManagementAvailableAsync(identity));
-            using (var request = new HttpRequestMessage(HttpMethod.Head, "/api/v8/owner/volumes/capability"))
-            using (var noLogin = await client.SendAsync(request))
+            using (var capabilityRequest = new HttpRequestMessage(HttpMethod.Head, "/api/v8/owner/volumes/capability"))
+            using (var noLogin = await client.SendAsync(capabilityRequest))
                 Assert.Equal(HttpStatusCode.Unauthorized, noLogin.StatusCode);
             var ownerBinding = typedOwner.BindOwnerVolumes(identity, deployment, ownerPin);
             var draft = typedOwner.PrepareOwnerVolume(ownerBinding, volume, password);
