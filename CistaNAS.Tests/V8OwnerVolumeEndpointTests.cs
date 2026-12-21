@@ -35,7 +35,7 @@ using Microsoft.IdentityModel.Tokens;
 
 namespace CistaNAS.Tests;
 
-public sealed class V8OwnerVolumeEndpointTests
+public sealed partial class V8OwnerVolumeEndpointTests
 {
     [Theory]
     [InlineData(false)]
@@ -649,6 +649,9 @@ public sealed class V8OwnerVolumeEndpointTests
                 noList.EnsureSuccessStatusCode();
                 Assert.Empty((await noList.Content.ReadFromJsonAsync<CistaNasV8SigningIdentityClient.V8ReceivedVolumeHintPage>())!.Items);
             }
+
+            await VerifyMobileReceivedSlotAsync(origin, otherToken, deployment, recipientPin, ownerPin,
+                ownerEnrollment.Card, slotId, volume, NewHandler);
 
             using (var observed = new ObserveV8DiscoveryFixtureRequests(NewHandler()))
             using (var receiverSession = new CistaNasV8SigningIdentityClient(origin, otherToken, observed))

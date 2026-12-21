@@ -105,8 +105,9 @@ public sealed partial class V8ReceiverSlotsViewModel : SessionViewModelBase
         scope.EnsureCurrent();
         operation.Commit(() =>
         {
-            _workspace = new V8ReceiverSlotWorkspace(scope.Client, identity, deployment,
-                new V8SlotSignerPin(SelfAccount.Trim(), SelfFingerprint.Trim()), scope.Cancellation);
+            var pin = new V8SlotSignerPin(SelfAccount.Trim(), SelfFingerprint.Trim());
+            _workspace = new V8ReceiverSlotWorkspace(scope.Client, identity, deployment, pin, scope.Cancellation);
+            _discovery = new V8RecipientDiscoveryModel(scope.Client, identity, deployment, pin, scope.Cancellation);
             IsBound = true;
             SelfDeployment = SelfAccount = SelfFingerprint = "";
         });
@@ -246,6 +247,7 @@ public sealed partial class V8ReceiverSlotsViewModel : SessionViewModelBase
         operation.Commit(() =>
         {
             scope.EnsureCurrent();
+            ClearReceivedPage();
             Slots.Clear();
             if (page is null)
             {
@@ -263,6 +265,9 @@ public sealed partial class V8ReceiverSlotsViewModel : SessionViewModelBase
 
     private void ClearInputs()
     {
+        _discovery?.Dispose();
+        _discovery = null;
+        ClearReceivedPage();
         _workspace?.Dispose();
         _workspace = null;
         _identity = null;
