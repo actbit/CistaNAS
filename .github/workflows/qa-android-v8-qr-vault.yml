@@ -274,7 +274,11 @@ jobs:
           export CistaNas__V8__DeploymentId=$(cat /proc/sys/kernel/random/uuid)
           (cd CistaNAS.Web && exec dotnet bin/Release/net10.0/CistaNAS.Web.dll) > "$state/backend.log" 2>&1 &
           app_pid=$!
-          emulator -avd receiver_fixture -no-window -gpu swiftshader_indirect -no-snapshot -noaudio -no-boot-anim > "$state/emulator.log" 2>&1 &
+          adb start-server
+          export ANDROID_SERIAL=emulator-5554
+          "$ANDROID_HOME/emulator/emulator" -version
+          "$ANDROID_HOME/emulator/emulator" -accel-check
+          "$ANDROID_HOME/emulator/emulator" -avd receiver_fixture -port 5554 -no-window -gpu swiftshader -no-snapshot -noaudio -no-boot-anim -no-metrics -feature -Vulkan > "$state/emulator.log" 2>&1 &
           emulator_pid=$!
           for x in {1..90}; do
             if curl -fsS --max-time 2 --cacert "$state/ca.pem" https://localhost:25443/health >/dev/null 2>&1; then break; fi
@@ -293,11 +297,24 @@ jobs:
           def chunk(name,data): return struct.pack('>I',len(data))+name+data+struct.pack('>I',zlib.crc32(name+data))
           (p/'qa-owner.png').write_bytes(b'\x89PNG\r\n\x1a\n'+chunk(b'IHDR',struct.pack('>IIBBBBB',w,height,8,2,0,0,0))+chunk(b'IDAT',zlib.compress(payload))+chunk(b'IEND',b''))
           PY
-          timeout 210 adb wait-for-device
+          echo 'Fixture account, vault and public QR prepared against real HTTPS.'
+          for x in {1..100}; do
+            if adb get-state 2>/dev/null | grep -qx device; then break; fi
+            if ! kill -0 "$emulator_pid" 2>/dev/null || [ "$x" = 100 ]; then
+              tail -n 65 "$state/emulator.log"
+              adb devices -l
+              echo 'No disposable Android device registered with adb.'
+              exit 1
+            fi
+            sleep 2
+          done
           for x in {1..120}; do
             if test "$(adb shell getprop sys.boot_completed | tr -d '\r')" = 1; then break; fi
-            kill -0 "$emulator_pid"
-            test "$x" -lt 120
+            if ! kill -0 "$emulator_pid" 2>/dev/null || [ "$x" = 120 ]; then
+              tail -n 65 "$state/emulator.log"
+              echo 'Emulator: boot-completed property not available.'
+              exit 1
+            fi
             sleep 2
           done
           test "$(adb shell getprop ro.product.cpu.abi | tr -d '\r')" = x86_64
