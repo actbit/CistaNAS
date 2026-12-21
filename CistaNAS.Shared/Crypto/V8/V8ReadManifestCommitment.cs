@@ -1,5 +1,7 @@
 using System.Buffers.Binary;
 using System.Security.Cryptography;
+using System.Text.Json;
+using System.Text.Json.Serialization;
 
 namespace CistaNAS.Shared.Crypto.V8;
 
@@ -14,6 +16,40 @@ public static class V8ReadManifestCommitment
 {
     private const int Sha256Bytes = 32;
     private static ReadOnlySpan<byte> Domain => "CistaNAS/v8/read-manifest-sha256/v1\0"u8;
+
+    private static readonly JsonSerializerOptions VerifiedLayoutJson = new()
+    {
+        MaxDepth = 8,
+        UnmappedMemberHandling = JsonUnmappedMemberHandling.Disallow,
+        AllowDuplicateProperties = false,
+    };
+
+    /// <summary>Opens a layout whose ciphertext was independently verified against the
+    /// expected file generation. This is the bounded V8 full-save layout, not a general
+    /// metadata decoder, login authority, or mount operation.</summary>
+    public static V8AuthenticatedFileReadDescriptor OpenVerifiedLayout(V8PinnedReadScope expectedScope,
+        byte[] authenticatedEncryptedLayout, V8FileDekRecord dek, byte[] groupKey,
+        IReadOnlyList<V8PinnedChunkMetadata> manifest)
+    {
+        ArgumentNullException.ThrowIfNull(expectedScope);
+        if (authenticatedEncryptedLayout is not { Length: > 0 and <= 4096 })
+            throw new InvalidDataException("The verified V8 read layout is out of bounds.");
+        byte[] key = V8FileDekRecords.Unwrap(dek, groupKey, expectedScope.File);
+        try
+        {
+            // The existing full-save layout uses the metadata domain, distinct from file chunks.
+            byte[] clear = E2eeCrypto.DecryptStrictPinnedChunk(authenticatedEncryptedLayout, key, int.MaxValue, 0);
+            try
+            {
+                var layout = JsonSerializer.Deserialize<V8ReadLayoutCommitment>(clear, VerifiedLayoutJson)
+                    ?? throw new InvalidDataException("The V8 read commitment is empty.");
+                return Bind(expectedScope, layout, dek, manifest);
+            }
+            catch (JsonException ex) { throw new InvalidDataException("The V8 read commitment is malformed.", ex); }
+            finally { CryptographicOperations.ZeroMemory(clear); }
+        }
+        finally { CryptographicOperations.ZeroMemory(key); }
+    }
 
     /// <summary>Make a commitment for authenticated metadata using the exact uploaded chunk bytes' digests.
     /// The caller must authenticate the returned header and bind it to the authoritative generation.</summary>
