@@ -1,0 +1,108 @@
+name: Disposable E2E-167 browser history QA
+on:
+  push:
+    branches: [qa/e2e-167-browser-back-5f1be5f]
+permissions:
+  contents: read
+jobs:
+  browser-back:
+    runs-on: ubuntu-latest
+    timeout-minutes: 18
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 5f1be5f2cedec357c7840c790b934cd269a0a51d
+          persist-credentials: false
+      - uses: actions/setup-dotnet@a98b56852c35b8e3190ac28c8c2271da59106c68
+        with:
+          global-json-file: global.json
+      - name: Add disposable real-browser test
+        shell: bash
+        run: |
+          test "$(git rev-parse HEAD)" = '5f1be5f2cedec357c7840c790b934cd269a0a51d'
+          cat > CistaNAS.PlaywrightTests/BrowserHistoryE2e167.cs <<'CS'
+          using Microsoft.Playwright;
+          
+          namespace CistaNAS.PlaywrightTests;
+          
+          public partial class E2eeBrowserTests
+          {
+              [Fact]
+              public async Task E2E167_BrowserBackAfterLogout_DoesNotRestoreDecryptedFileView()
+              {
+                  string volume = await CreateE2eeVolumeAsync();
+                  string route = $"/files/{volume}";
+                  const string name = "e2e-167-history-visible.txt";
+                  await using var context = await fixture.CreateAnonymousContextAsync();
+                  var page = await context.NewPageAsync();
+                  page.SetDefaultTimeout(45000);
+          
+                  async Task SignInAsync()
+                  {
+                      await page.Locator(".sidebar").GetByRole(AriaRole.Link, new() { Name = "ログイン" }).ClickAsync();
+                      await page.WaitForURLAsync("**/login");
+                      await page.Locator("form input").Nth(0).FillAsync(PlaywrightWebAppFixture.Username);
+                      await page.Locator("form input").Nth(0).PressAsync("Tab");
+                      await page.Locator("form input[type=password]").FillAsync(PlaywrightWebAppFixture.Password);
+                      await page.Locator("form input[type=password]").PressAsync("Tab");
+                      await page.GetByRole(AriaRole.Button, new() { Name = "ログイン", Exact = true }).ClickAsync();
+                      await page.WaitForURLAsync("**/volumes");
+                  }
+          
+                  async Task UnlockAsync()
+                  {
+                      var password = page.Locator("#file-volume-password");
+                      await password.WaitForAsync();
+                      await password.FillAsync(PlaywrightWebAppFixture.Password);
+                      await password.PressAsync("Tab");
+                      await page.GetByRole(AriaRole.Button, new() { Name = "ロック解除", Exact = true }).ClickAsync();
+                      await page.GetByText("クライアント側暗号化有効", new() { Exact = false }).WaitForAsync();
+                  }
+          
+                  await page.GotoAsync(fixture.BaseUrl);
+                  await SignInAsync();
+                  await page.GotoAsync(fixture.BaseUrl + route);
+                  await UnlockAsync();
+                  byte[] bytes = System.Text.Encoding.UTF8.GetBytes("synthetic content for E2E-167");
+                  await page.Locator("input[type=file]").SetInputFilesAsync(new FilePayload
+                  {
+                      Name = name, MimeType = "text/plain", Buffer = bytes,
+                  });
+                  await page.GetByText(name, new() { Exact = true }).WaitForAsync();
+                  // A duplicate history entry guarantees the target of Back is the previous volume
+                  // even if logout replaces the current entry. This does not alter app credentials.
+                  await page.EvaluateAsync("() => history.pushState(history.state, '', location.href)");
+                  await page.GetByRole(AriaRole.Button, new() { Name = "ログアウト", Exact = true }).ClickAsync();
+                  var loginLink = page.Locator(".sidebar").GetByRole(AriaRole.Link, new() { Name = "ログイン" });
+                  await loginLink.WaitForAsync();
+                  if (new Uri(page.Url).AbsolutePath == route)
+                  {
+                      await loginLink.ClickAsync();
+                      await page.WaitForURLAsync("**/login");
+                  }
+          
+                  await page.GoBackAsync(new() { WaitUntil = WaitUntilState.Commit });
+                  await loginLink.WaitForAsync();
+                  Assert.False(await page.GetByText(name, new() { Exact = true }).IsVisibleAsync());
+                  Assert.False(await page.GetByRole(AriaRole.Button, new() { Name = "DL", Exact = true }).IsVisibleAsync());
+                  Assert.False(await page.GetByText("クライアント側暗号化有効", new() { Exact = false }).IsVisibleAsync());
+          
+                  await page.GotoAsync(fixture.BaseUrl + route);
+                  await loginLink.WaitForAsync();
+                  Assert.False(await page.GetByText(name, new() { Exact = true }).IsVisibleAsync());
+                  await SignInAsync();
+                  await page.GotoAsync(fixture.BaseUrl + route);
+                  await page.Locator("#file-volume-password").WaitForAsync();
+                  Assert.False(await page.GetByText(name, new() { Exact = true }).IsVisibleAsync());
+                  await UnlockAsync();
+                  await page.GetByText(name, new() { Exact = true }).WaitForAsync();
+                  Console.WriteLine("E2E-167: uploaded file name only returned after a fresh login and volume unlock");
+              }
+          }
+          CS
+      - run: dotnet build CistaNAS.PlaywrightTests/CistaNAS.PlaywrightTests.csproj
+      - run: pwsh CistaNAS.PlaywrightTests/bin/Debug/net10.0/playwright.ps1 install --with-deps chromium
+      - run: >-
+          dotnet test CistaNAS.PlaywrightTests/CistaNAS.PlaywrightTests.csproj --no-build
+          --filter FullyQualifiedName~E2E167_BrowserBackAfterLogout
+          --logger "console;verbosity=normal"
