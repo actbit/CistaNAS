@@ -60,6 +60,10 @@ public sealed class V8OwnerVolumeEndpointTests
         };
         Assert.False(options.V8.PasswordVaultEnabled);
         options.V8.PasswordVaultEnabled = featureEnabled;
+        // The enabled fixture exercises the same combination of optional services as the
+        // product slot wizard. Use product DI rather than wiring just the routes.
+        options.V8.EnrollmentEnabled = featureEnabled;
+        options.V8.ReceiverSlotManagementEnabled = featureEnabled;
         options.V8.DeploymentId = deployment;
         options.Jwt.Issuer = issuer;
         options.Jwt.Audience = audience;
