@@ -1,0 +1,102 @@
+using System.Security.Cryptography;
+using System.Text.Json;
+using CistaNAS.Shared.Crypto;
+using CistaNAS.Shared.Crypto.V8;
+
+namespace CistaNAS.Client.Api;
+
+public sealed partial class CistaNasV8SigningIdentityClient
+{
+    // A first chunk includes its salt as well as the ordinary nonce and tag.
+    internal const int OwnerFilePlainChunkLimit =
+        MaxOwnerSaveChunkBytes - E2eeCrypto.ChunkOverhead - E2eeCrypto.SaltSize;
+
+    /// <summary>Prepares a bounded full replacement locally from a stable caller-owned stream.
+    /// The caller owns stream disposal and may clear the passphrase as soon as this call returns.
+    /// No network request, plaintext file, or clear keys are retained by the resulting draft.</summary>
+    internal Task<OwnerFileSaveDraft> PrepareOwnerFileFromStreamAsync(V8OwnerVolumesSession login,
+        V8OwnOwnerVolume volume, V8FileDekContext file, Guid saveId, long expectedGeneration,
+        Stream plaintext, long length, ReadOnlySpan<byte> volumePassphraseUtf8,
+        CancellationToken loginLifetime, CancellationToken ct = default,
+        int chunkSize = OwnerFilePlainChunkLimit)
+    {
+        ArgumentNullException.ThrowIfNull(volume);
+        ArgumentNullException.ThrowIfNull(file);
+        ArgumentNullException.ThrowIfNull(plaintext);
+        var expected = GetExpectedOwnerScope(login, file.VolumeId);
+        if (volume.Scope != expected || file.DeploymentId != expected.DeploymentId
+            || file.KeyEpoch != expected.KeyEpoch || file.FileId == Guid.Empty || saveId == Guid.Empty
+            || expectedGeneration is < 0 or long.MaxValue || !loginLifetime.CanBeCanceled)
+            throw new ArgumentException("The input must match a bound V8 owner volume, file and login.");
+        if (chunkSize is < V8PinnedFileReader.MinChunkBytes or > OwnerFilePlainChunkLimit
+            || !plaintext.CanRead || length < 1 || length > (long)chunkSize * MaxOwnerSaveChunks)
+            throw new ArgumentException("The source is outside the finite V8 save bounds.");
+        ct.ThrowIfCancellationRequested();
+        loginLifetime.ThrowIfCancellationRequested();
+
+        using var unlocked = V8OwnerPasswordBootstrap.Open(expected, volume.PasswordWrap, volumePassphraseUtf8);
+        byte[] groupKey = unlocked.Borrow().ToArray();
+        byte[] fileKey = E2eeCrypto.GenerateMasterKey();
+        V8FileDekRecord dek;
+        try { dek = V8FileDekRecords.Wrap(fileKey, groupKey, file); }
+        catch
+        {
+            CryptographicOperations.ZeroMemory(fileKey);
+            throw;
+        }
+        finally { CryptographicOperations.ZeroMemory(groupKey); }
+        return PrepareAsync(login, file, saveId, expectedGeneration, plaintext, length, chunkSize,
+            dek, fileKey, loginLifetime, ct);
+    }
+
+    private async Task<OwnerFileSaveDraft> PrepareAsync(V8OwnerVolumesSession login, V8FileDekContext file,
+        Guid saveId, long expectedGeneration, Stream plaintext, long length, int chunkSize,
+        V8FileDekRecord dek, byte[] fileKey, CancellationToken loginLifetime, CancellationToken ct)
+    {
+        try
+        {
+            using var linked = CancellationTokenSource.CreateLinkedTokenSource(loginLifetime, ct);
+            var token = linked.Token;
+            token.ThrowIfCancellationRequested();
+            int count = (int)((length - 1) / chunkSize + 1);
+            var ciphertext = new byte[count][];
+            var metadata = new V8PinnedChunkMetadata[count];
+            byte[] salt = RandomNumberGenerator.GetBytes(E2eeCrypto.SaltSize);
+            long bytesLeft = length;
+            for (int ordinal = 0; ordinal < count; ordinal++)
+            {
+                int take = (int)Math.Min(bytesLeft, chunkSize);
+                byte[] clear = new byte[take];
+                try
+                {
+                    await plaintext.ReadExactlyAsync(clear, token).ConfigureAwait(false);
+                    token.ThrowIfCancellationRequested();
+                    ciphertext[ordinal] = E2eeCrypto.EncryptChunk(clear, fileKey, ordinal, salt,
+                        isFirstChunk: ordinal == 0, algorithm: "chacha20-poly1305");
+                }
+                finally { CryptographicOperations.ZeroMemory(clear); }
+                metadata[ordinal] = new(ordinal, 0, Convert.ToHexString(SHA256.HashData(ciphertext[ordinal])));
+                bytesLeft -= take;
+            }
+            byte[] trailing = new byte[1];
+            try
+            {
+                if (await plaintext.ReadAsync(trailing, token).ConfigureAwait(false) != 0)
+                    throw new InvalidDataException("The V8 source is longer than the declared file length.");
+            }
+            finally { CryptographicOperations.ZeroMemory(trailing); }
+            var layout = V8ReadManifestCommitment.Create(new(file, expectedGeneration + 1),
+                length, chunkSize, Convert.ToHexString(salt), metadata);
+            byte[] clearLayout = JsonSerializer.SerializeToUtf8Bytes(layout);
+            try
+            {
+                byte[] opaque = E2eeCrypto.EncryptChunk(clearLayout, fileKey, int.MaxValue, [],
+                    isFirstChunk: false, algorithm: "chacha20-poly1305");
+                token.ThrowIfCancellationRequested();
+                return PrepareOwnerFileSave(login, file, saveId, expectedGeneration, opaque, dek, ciphertext);
+            }
+            finally { CryptographicOperations.ZeroMemory(clearLayout); }
+        }
+        finally { CryptographicOperations.ZeroMemory(fileKey); }
+    }
+}
