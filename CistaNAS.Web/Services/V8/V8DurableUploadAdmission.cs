@@ -93,7 +93,18 @@ internal sealed class V8DurableUploadAdmission
 
         // Count retained independently of active status. Expiry is not evidence that a late
         // immutable PUT cannot finish, so it must not release the retained charge.
-        var active = all.Where(x => !x.IsExpired);
+        // The authority lock also serializes receipt publication. An admitted
+        // receipt is inserted only with its verified descriptor publication;
+        // the alternate reservation/publish path cannot share an admission key.
+        // A completed save is not in flight, but its anchor and objects remain
+        // retained (including any delayed identical immutable creates).
+        var receipts = _db.Set<V8SaveOperationReceipt>();
+        var active = all.Where(x => !x.IsExpired && !receipts.Any(r =>
+            r.DeploymentId == x.DeploymentId && r.VolumeId == x.VolumeId
+            && r.FileId == x.FileId && r.SaveId == x.SaveId
+            && r.OwnerId == x.OwnerId && r.KeyEpoch == x.KeyEpoch
+            && r.ExpectedGeneration == x.ExpectedGeneration
+            && r.CompletedGeneration == x.ExpectedGeneration + 1));
         if (await all.CountAsync(ct) >= _limits.RetainedCount
             || bytes > _limits.RetainedBytes - await all.SumAsync(x => x.ReservedBytes, ct)
             || await active.CountAsync(ct) >= _limits.ActiveCount
