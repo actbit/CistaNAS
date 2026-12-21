@@ -25,6 +25,7 @@ jobs:
           dotnet tool install dotnet-ef --tool-path "$RUNNER_TEMP/ef" --version 10.0.16
           for provider in Sqlite PostgreSql; do
             p="CistaNAS.Web.Migrations.$provider"
+            dotnet restore "$p/$p.csproj"
             "$RUNNER_TEMP/ef/dotnet-ef" migrations add V8VaultConsent --project "$p" --startup-project "$p" --context AppDbContext --output-dir Migrations
             "$RUNNER_TEMP/ef/dotnet-ef" migrations has-pending-model-changes --project "$p" --startup-project "$p" --context AppDbContext
           done
