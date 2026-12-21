@@ -13,14 +13,15 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
-          fetch-depth: 2
+          fetch-depth: 3
       - uses: actions/setup-dotnet@a98b56852c35b8e3190ac28c8c2271da59106c68
         with:
           global-json-file: global.json
       - name: Instrument test host only
         shell: pwsh
         run: |
-          if ((git rev-parse HEAD^) -ne 'd6bc07ea65d93bec7e3b95280df0cbeeec8863de') { throw 'Unexpected product commit' }
+          git diff --quiet d6bc07ea65d93bec7e3b95280df0cbeeec8863de HEAD -- . ':(exclude).github/workflows/qa-e2e183.yml'
+          if ($LASTEXITCODE -ne 0) { throw 'Unexpected product tree' }
           $viewer = Join-Path $PWD 'CistaNAS.Tests/NativeV8RecipientViewerFixtureApp.cs'
           $text = [IO.File]::ReadAllText($viewer)
           $old = '                if (exerciseDiscovery is not null) await exerciseDiscovery(window);'
@@ -114,3 +115,4 @@ jobs:
           }
           Write-Output "E2E-183 isolated Win32 physical files checked after abrupt exit: $count"
           Write-Output "E2E-183 readback SHA-256: $($lines[1]); child exit: $code"
+          exit 0 # Only after the required deliberate child abort and independent scan.
