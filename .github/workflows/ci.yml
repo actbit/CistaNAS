@@ -57,6 +57,14 @@ jobs:
           dotnet test CistaNAS.Tests/CistaNAS.Tests.csproj -m:1 -p:BuildInParallel=false
           --filter "FullyQualifiedName~RemoteFilePreviewTests|FullyQualifiedName~PdfPreviewRendersTheRequestedPageWithBoundedDimensions"
           --logger "trx;LogFileName=windows-viewer.trx" --results-directory artifacts/test-results
+      - name: Open an offline recipient's V8 file in the native Windows viewer (isolated fixture)
+        timeout-minutes: 5
+        env:
+          CISTANAS_V8_NATIVE_RECIPIENT_FIXTURE: "1"
+        run: >-
+          dotnet test CistaNAS.Tests/CistaNAS.Tests.csproj --no-build
+          --filter "FullyQualifiedName~RealHttpsOwnerSharesToOfflineRecipientWhoReturnsAndOpensTheSameGroupKey"
+          --logger "trx;LogFileName=windows-v8-recipient.trx" --results-directory artifacts/test-results
       - name: Service and client regressions
         env:
           CISTANAS_PR_PATCH_TESTS: ${{ github.event_name == 'pull_request' && '1' || '0' }}

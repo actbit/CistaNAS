@@ -569,7 +569,8 @@ public sealed class V8OwnerVolumeEndpointTests
             string ownerFile = $"/api/v8/owner/volumes/{volume:D}/files/{file.FileId:D}";
             string recipientFile = $"/api/v8/receiver-slots/{slotId:D}/volumes/{volume:D}/files/{file.FileId:D}";
             byte[] first = Enumerable.Range(0, 4133).Select(i => (byte)(i * 31 + 7)).ToArray();
-            byte[] second = first.Select(b => (byte)(b ^ 0x55)).ToArray();
+            // The second generation is losslessly viewable as text in the native smoke.
+            byte[] second = Enumerable.Range(0, first.Length).Select(i => (byte)('A' + (i * 7) % 26)).ToArray();
             const int metadataDomain = int.MaxValue;
 
             async Task PublishAsync(long previous, byte[] plaintext)
@@ -629,6 +630,7 @@ public sealed class V8OwnerVolumeEndpointTests
                 var expectedShare = new V8SlotGroupKeyScope(deployment, slotId, volume, ownerId, 1, 1,
                     V8SlotSignatures.GetPolicyDigest(policy));
                 Assert.Null(await receiverSession.ReadReceivedKeyAsync(receiverBinding, expectedShare, receiverSlot, ownerPin));
+                Assert.Empty((await receiverSession.ListReceivedVolumeHintsAsync(receiverBinding, receiverSlot))!.Items);
             } // The recipient session is now closed before the owner shares.
 
             using (var ownerSession = OpenSession(ownerToken))
@@ -643,6 +645,9 @@ public sealed class V8OwnerVolumeEndpointTests
                 Assert.Equal(V8OwnerDeliveryResult.AlreadyShared, await typedOwner.SendOwnerDeliveryAsync(ownerBinding, shareDraft));
                 using var noRead = await ownerSession.GetAsync(receiveUrl + "?epoch=1");
                 Assert.Equal(HttpStatusCode.NotFound, noRead.StatusCode);
+                using var noList = await ownerSession.GetAsync($"/api/v8/receiver-slots/{slotId:D}/received-volumes");
+                noList.EnsureSuccessStatusCode();
+                Assert.Empty((await noList.Content.ReadFromJsonAsync<CistaNasV8SigningIdentityClient.V8ReceivedVolumeHintPage>())!.Items);
             }
 
             using (var receiverSession = new CistaNasV8SigningIdentityClient(origin, otherToken, NewHandler()))
@@ -656,6 +661,9 @@ public sealed class V8OwnerVolumeEndpointTests
                 var received = Assert.IsType<CistaNasV8SigningIdentityClient.V8ReceivedKey>(
                     await receiverSession.ReadReceivedKeyAsync(receiverBinding, expectedShare, receiverSlot, ownerPin));
                 Assert.Equal((volume, 1), (received.VolumeId, received.KeyEpoch));
+                var found = Assert.Single((await receiverSession.ListReceivedVolumeHintsAsync(receiverBinding, receiverSlot, limit: 1))!.Items);
+                Assert.Equal((volume, ownerId, 1), (found.VolumeId, found.OwnerId, found.KeyEpoch));
+                Assert.Empty((await receiverSession.ListReceivedVolumeHintsAsync(receiverBinding, receiverSlot, offset: 1, limit: 1))!.Items);
                 Assert.Null(await receiverSession.ReadReceivedKeyAsync(receiverBinding, expectedShare with { KeyEpoch = 2 },
                     receiverSlot, ownerPin));
                 await Assert.ThrowsAsync<InvalidDataException>(() => receiverSession.ReadReceivedKeyAsync(receiverBinding,
@@ -692,8 +700,22 @@ public sealed class V8OwnerVolumeEndpointTests
                         signed.EnsureSuccessStatusCode();
                         var envelope = Assert.IsType<FixtureEnvelope>(await signed.Content.ReadFromJsonAsync<FixtureEnvelope>());
                         var observedOrigin = new Uri(signed.RequestMessage!.RequestUri!.GetLeftPart(UriPartial.Authority));
-                        Assert.Equal(envelope.Body, pending.VerifyOpaqueEnvelope(observedOrigin, serverCard,
-                            expectedScope, envelope.Body, envelope.Signature));
+                        var verifiedOpaque = pending.VerifyOpaqueEnvelope(observedOrigin, serverCard,
+                            expectedScope, envelope.Body, envelope.Signature);
+                        Assert.Equal(envelope.Body, verifiedOpaque);
+                        if (Environment.GetEnvironmentVariable("CISTANAS_V8_NATIVE_RECIPIENT_FIXTURE") == "1")
+                        {
+                            // This test-only handoff uses the returning recipient's real HTTPS login,
+                            // independently pinned signed state and obtained group key in-process.
+                            var uiChunks = new List<int>();
+                            using var uiReader = await OpenVerifiedReaderAsync(recipientFiles, recipientFile, file, 2,
+                                key, uiChunks, loginLifetime.Token,
+                                verifiedOpaque ?? throw new InvalidDataException("Fixture signature was not verified."));
+                            Assert.Empty(uiChunks);
+                            await NativeV8RecipientViewerFixtureApp.RunAsync(uiReader, second);
+                            Assert.Equal(new[] { 0, 1 }, uiChunks);
+                            Console.WriteLine("V8 returning recipient: native Viewer rendered all 4133 verified bytes read over HTTPS.");
+                        }
                     }
                     var users = services.ServiceProvider.GetRequiredService<UserManager<ApplicationUser>>();
                     var account = Assert.IsType<ApplicationUser>(await users.FindByIdAsync(otherId));
@@ -724,6 +746,7 @@ public sealed class V8OwnerVolumeEndpointTests
                         Assert.Equal(HttpStatusCode.OK, stillValidBearer.StatusCode);
                     await ReadExactAsync(secondDevice, recipientFile, file, 2, key, second);
                     Assert.True(await registry.RevokeOwnAttachmentAsync(deployment, otherId, slotId, volume));
+                    Assert.Empty((await receiverSession.ListReceivedVolumeHintsAsync(receiverBinding, receiverSlot))!.Items);
                     var noCurrent = await new V8RecipientFileReadService(scopeDb, storage).DescribeAsync(
                         file, otherId, slotId, 2, CancellationToken.None);
                     Assert.Null(noCurrent);
@@ -764,8 +787,9 @@ public sealed class V8OwnerVolumeEndpointTests
         Assert.Equal(expected, response.StatusCode);
     }
 
-    private static async Task ReadExactAsync(HttpClient session, string url, V8FileDekContext file, long generation,
-        byte[] groupKey, byte[] expected)
+    private static async Task<V8PinnedFileReader> OpenVerifiedReaderAsync(HttpClient session, string url,
+        V8FileDekContext file, long generation, byte[] groupKey, List<int> fetched,
+        CancellationToken lifetime, byte[]? signedOpaque = null)
     {
         using var response = await session.GetAsync(url + Query(generation));
         response.EnsureSuccessStatusCode();
@@ -775,6 +799,7 @@ public sealed class V8OwnerVolumeEndpointTests
         var scope = new V8PinnedReadScope(file, generation);
         Assert.Equal(scope, descriptor.Scope);
         Assert.Equal(2, descriptor.Chunks.Length);
+        if (signedOpaque is not null) Assert.Equal(signedOpaque, descriptor.EncryptedMetadata);
         byte[] dek = V8FileDekRecords.Unwrap(descriptor.Dek, groupKey, scope.File);
         V8ReadLayoutCommitment commitment;
         try
@@ -788,9 +813,7 @@ public sealed class V8OwnerVolumeEndpointTests
         // A future wire schema for partial writes must carry and authenticate the actual per-chunk revision.
         var pinned = V8ReadManifestCommitment.Bind(scope, commitment, descriptor.Dek,
             descriptor.Chunks.Select(c => new V8PinnedChunkMetadata(c.Ordinal, 0, c.CiphertextSha256)).ToArray());
-        using var sessionLife = new CancellationTokenSource();
-        var fetched = new List<int>();
-        using var reader = V8PinnedFileReader.Open(scope, pinned, groupKey, async (request, buffer, ct) =>
+        return V8PinnedFileReader.Open(scope, pinned, groupKey, async (request, buffer, ct) =>
         {
             fetched.Add(request.Ordinal);
             Assert.Equal(descriptor.Chunks[request.Ordinal].CiphertextLength, request.BodyLength);
@@ -807,7 +830,15 @@ public sealed class V8OwnerVolumeEndpointTests
             await body.ReadExactlyAsync(buffer, ct);
             Assert.Equal(0, await body.ReadAsync(new byte[1], ct));
             return new V8PinnedChunkReceipt(request, buffer.Length);
-        }, sessionLife.Token);
+        }, lifetime);
+    }
+
+    private static async Task ReadExactAsync(HttpClient session, string url, V8FileDekContext file, long generation,
+        byte[] groupKey, byte[] expected)
+    {
+        using var sessionLife = new CancellationTokenSource();
+        var fetched = new List<int>();
+        using var reader = await OpenVerifiedReaderAsync(session, url, file, generation, groupKey, fetched, sessionLife.Token);
         byte[] seek = new byte[13];
         Assert.Equal(seek.Length, await reader.ReadAsync(4106, seek));
         Assert.Equal(expected.AsSpan(4106, seek.Length).ToArray(), seek);

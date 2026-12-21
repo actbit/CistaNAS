@@ -122,11 +122,13 @@ public sealed partial class V8ReceiverSlotsViewModel : SessionViewModelBase
         if (Owners.Count >= 64) throw new InvalidOperationException("所有者は64人まで登録できます。");
         if (OwnerCard.Length is 0 or > 16000) throw new ArgumentException("公開連絡先カードを入力してください。");
         V8ContactIdentityCard? card = JsonSerializer.Deserialize<V8ContactIdentityCard>(OwnerCard, ContactJson);
-        var owner = V8VerifiedSlotOwner.Confirm(card, identity.DeploymentId, OwnerAccount.Trim(), OwnerFingerprint.Trim());
+        var owner = _ownerQr is { } qr ? qr.ConfirmCard(card, identity.DeploymentId)
+            : V8VerifiedSlotOwner.Confirm(card, identity.DeploymentId, OwnerAccount.Trim(), OwnerFingerprint.Trim());
         if (Owners.Any(entry => entry.OwnerId == owner.OwnerId))
             throw new InvalidOperationException("この所有者はすでに確認済みです。");
         scope.EnsureCurrent();
         Owners.Add(owner);
+        ClearOwnerQr();
         OwnerCard = OwnerAccount = OwnerFingerprint = "";
         return Task.CompletedTask;
     });
@@ -268,6 +270,7 @@ public sealed partial class V8ReceiverSlotsViewModel : SessionViewModelBase
         _offset = 0;
         _nextOffset = null;
         Available = IsBound = SlotListReady = HasDraft = HasNextPage = false;
+        ClearOwnerQr();
         SelfDeployment = SelfAccount = SelfFingerprint = ServerAddress = Status = "";
         OwnerCard = OwnerAccount = OwnerFingerprint = "";
         SlotPassphrase = SlotConfirmation = CommunicationPassphrase = VaultPassphrase = "";

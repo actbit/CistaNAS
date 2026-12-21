@@ -101,6 +101,13 @@ public sealed class MobileV8ReceiverSlotsViewModelTests
         Assert.True(vm.SlotListReady);
         Assert.Equal(firstSlot, Assert.Single(vm.Slots));
 
+        var qrImage = V8ContactQr.Encode(enrollment.Card);
+        var qr = V8ContactQr.Decode(qrImage.Pixels, qrImage.Width, qrImage.Height);
+        await vm.ImportOwnerQrAsync(_ => Task.FromResult<V8ContactQr.Candidate?>(qr));
+        Assert.True(vm.HasOwnerQr);
+        Assert.Empty(vm.Owners); // Scanning an otherwise valid owner QR is not approval.
+        Assert.Contains(qr.Fingerprint, vm.OwnerQrSummary);
+
         var cleared = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         vm.Slots.CollectionChanged += (_, _) =>
         {
@@ -122,6 +129,8 @@ public sealed class MobileV8ReceiverSlotsViewModelTests
         Assert.False(vm.SlotListReady);
         Assert.Empty(vm.Slots);
         Assert.Empty(vm.ServerAddress);
+        Assert.False(vm.HasOwnerQr);
+        Assert.Empty(vm.OwnerQrSummary);
         Assert.Empty(viewer.Launched);
         Assert.Equal(1, reads);
         Assert.Equal(3, lists);
