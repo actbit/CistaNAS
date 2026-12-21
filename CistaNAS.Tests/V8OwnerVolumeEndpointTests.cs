@@ -38,7 +38,7 @@ namespace CistaNAS.Tests;
 public sealed class V8OwnerVolumeEndpointTests
 {
     [Fact]
-    public async Task RealHttpsVaultConsentSynchronizesAcrossLoginsWithoutCrossingAccounts()
+    public async Task RealHttpsVaultSyncHonorsConsentAndEnvelopeRevisionsAcrossLogins()
     {
         using var cert = CreateLocalCertificate();
         var root = Directory.CreateTempSubdirectory("cista-v8-vault-consent-");
@@ -89,6 +89,7 @@ public sealed class V8OwnerVolumeEndpointTests
         app.UseRateLimiter();
         app.MapCistaNasApi(app.MapGroup("/api/v1"));
         app.MapV8PasswordVaultConsent(deployment); // isolated fixture only
+        app.MapV8PasswordVaultEnvelope(deployment);
         try
         {
             string ownerId, otherId;
@@ -168,21 +169,60 @@ public sealed class V8OwnerVolumeEndpointTests
             var current = Assert.IsType<V8VaultConsentSnapshot>(await secondWire.GetVaultConsentAsync(deployment, ownerId));
             Assert.True(current.Enabled);
             Assert.Equal(1, current.Revision);
+            var firstEnabled = Assert.IsType<V8VaultConsentSnapshot>(await firstWire.GetVaultConsentAsync(deployment, ownerId));
+            Assert.Null(await secondWire.GetVaultEnvelopeAsync(current));
+            await Assert.ThrowsAsync<ArgumentException>(() => secondWire.GetVaultEnvelopeAsync(firstEnabled));
+            await Assert.ThrowsAsync<ArgumentException>(() => firstWire.GetVaultEnvelopeAsync(initial));
+            var fixtureCiphertext = RandomNumberGenerator.GetBytes(32 * 1024); // opaque wire fixture, not a vault format
+            using (var foreignScope = new HttpRequestMessage(HttpMethod.Put,
+                V8PasswordVaultEnvelopeEndpoints.Path + "?consentRevision=1&expectedRevision=0"))
+            {
+                foreignScope.Headers.Add("X-CistaNAS-Vault-Deployment", deployment.ToString("D"));
+                foreignScope.Headers.Add("X-CistaNAS-Vault-Account",
+                    Convert.ToBase64String(System.Text.Encoding.UTF8.GetBytes(otherId)));
+                foreignScope.Content = new ByteArrayContent(fixtureCiphertext);
+                foreignScope.Content.Headers.ContentType = new MediaTypeHeaderValue("application/octet-stream");
+                using var rejected = await first.SendAsync(foreignScope);
+                Assert.Equal(HttpStatusCode.Conflict, rejected.StatusCode);
+            }
+            Assert.Null(await secondWire.GetVaultEnvelopeAsync(current));
+            Assert.Equal(V8VaultEnvelopeWrite.Written, await firstWire.PutVaultEnvelopeAsync(firstEnabled, 0, fixtureCiphertext));
+            var snapshot = Assert.IsType<V8VaultEnvelope>(await secondWire.GetVaultEnvelopeAsync(current));
+            Assert.Equal(1, snapshot.Revision);
+            Assert.Equal(fixtureCiphertext, snapshot.Bytes);
+            Assert.Equal(V8VaultEnvelopeWrite.Conflict,
+                await secondWire.PutVaultEnvelopeAsync(current, 0, RandomNumberGenerator.GetBytes(64)));
+            using (var noForeignData = await otherClient.GetAsync(V8PasswordVaultEnvelopeEndpoints.Path + "?consentRevision=1"))
+                Assert.Equal(HttpStatusCode.NotFound, noForeignData.StatusCode);
             Assert.Equal(V8VaultConsentWrite.Written, await secondWire.PutVaultConsentAsync(current, false));
+            Assert.Null(await firstWire.GetVaultEnvelopeAsync(firstEnabled));
+            Assert.Equal(V8VaultEnvelopeWrite.Conflict,
+                await firstWire.PutVaultEnvelopeAsync(firstEnabled, 1, RandomNumberGenerator.GetBytes(64)));
             Assert.Equal(V8VaultConsentWrite.Conflict, await secondWire.PutVaultConsentAsync(current, true));
             Assert.Equal(HttpStatusCode.Conflict, await Write(second, 1, true));
             Assert.Equal(new V8PasswordVaultConsentEndpoints.ConsentResponse(deployment, ownerId, 2, false), await Read(second));
             Assert.Equal(new V8PasswordVaultConsentEndpoints.ConsentResponse(deployment, otherId, 0, false), await Read(otherClient));
+            var disabled = Assert.IsType<V8VaultConsentSnapshot>(await secondWire.GetVaultConsentAsync(deployment, ownerId));
+            Assert.Equal(V8VaultConsentWrite.Written, await secondWire.PutVaultConsentAsync(disabled, true));
+            var renewed = Assert.IsType<V8VaultConsentSnapshot>(await secondWire.GetVaultConsentAsync(deployment, ownerId));
+            Assert.Equal(3, renewed.Revision);
+            Assert.Null(await firstWire.GetVaultEnvelopeAsync(firstEnabled));
+            Assert.Equal(V8VaultEnvelopeWrite.Conflict,
+                await firstWire.PutVaultEnvelopeAsync(firstEnabled, 1, RandomNumberGenerator.GetBytes(64)));
+            var retained = Assert.IsType<V8VaultEnvelope>(await secondWire.GetVaultEnvelopeAsync(renewed));
+            Assert.Equal(1, retained.Revision);
+            Assert.Equal(fixtureCiphertext, retained.Bytes);
+            Assert.Equal(V8VaultConsentWrite.Written, await secondWire.PutVaultConsentAsync(renewed, false));
             await using (var change = app.Services.CreateAsyncScope())
             {
                 var users = change.ServiceProvider.GetRequiredService<UserManager<ApplicationUser>>();
                 var owner = Assert.IsType<ApplicationUser>(await users.FindByIdAsync(ownerId));
                 Assert.True((await users.UpdateSecurityStampAsync(owner)).Succeeded);
             }
-            using var stale = await second.PutAsJsonAsync(route, new { expectedRevision = 2, enabled = true });
+            using var stale = await second.PutAsJsonAsync(route, new { expectedRevision = 4, enabled = true });
             Assert.Equal(HttpStatusCode.Unauthorized, stale.StatusCode);
             using var newLogin = Open(await Login("vault-owner-fixture"));
-            Assert.Equal(new V8PasswordVaultConsentEndpoints.ConsentResponse(deployment, ownerId, 2, false), await Read(newLogin));
+            Assert.Equal(new V8PasswordVaultConsentEndpoints.ConsentResponse(deployment, ownerId, 4, false), await Read(newLogin));
         }
         finally
         {
