@@ -1,0 +1,46 @@
+name: Isolated combined V8 QR and vault UI verification
+on:
+  push:
+    branches: [qa/v8-qr-vault-composition-1c94c51]
+permissions:
+  contents: read
+jobs:
+  composition:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 24
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 1c94c5174467e358c6c252cffd656fcb7216962b
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-dotnet@a98b56852c35b8e3190ac28c8c2271da59106c68
+        with:
+          global-json-file: global.json
+      - name: Compose exact reviewed proposals without altering remote branches
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = '1c94c5174467e358c6c252cffd656fcb7216962b'
+          git config user.name test-fixture
+          git config user.email test-fixture@example.invalid
+          git fetch --no-tags origin 'c145bb86d9bb411f24631caaa800b7444a6d43fc' '5c9bcab514d605f73d31a30cb125e3dc77512cec'
+          git merge --no-edit --no-ff 'c145bb86d9bb411f24631caaa800b7444a6d43fc'
+          git merge --no-edit --no-ff '5c9bcab514d605f73d31a30cb125e3dc77512cec'
+          git diff --check '1c94c5174467e358c6c252cffd656fcb7216962b' HEAD
+          git status --porcelain
+      - name: Verify combined desktop receiver workspace and live HTTPS vault
+        if: runner.os == 'Windows'
+        run: >-
+          dotnet test CistaNAS.Tests/CistaNAS.Tests.csproj
+          --filter "FullyQualifiedName~V8ContactQrTests|FullyQualifiedName~MobileV8ReceiverSlotsViewModelTests|FullyQualifiedName~VaultSlotCreationUsesOnlyScoped|FullyQualifiedName~RealHttpsConfiguredVaultSync"
+          --logger "console;verbosity=normal"
+      - name: Build combined Android screen
+        if: runner.os == 'Linux'
+        run: |
+          dotnet workload restore CistaNAS.Mobile/CistaNAS.Mobile.csproj
+          dotnet build CistaNAS.Mobile/CistaNAS.Mobile.csproj -c Debug -p:RuntimeIdentifier=android-x64 -p:AndroidUseLatestPlatformSdk=false
