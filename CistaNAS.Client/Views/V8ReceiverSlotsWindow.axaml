@@ -36,6 +36,9 @@
                 <TextBox x:Name="SlotPassword" MaxLength="1024" PasswordChar="*" IsUndoEnabled="False" PlaceholderText="スロットパスワード" />
                 <TextBox x:Name="CommunicationPassword" MaxLength="1024" PasswordChar="*" IsUndoEnabled="False" PlaceholderText="コミュニケーションパスワード" />
                 <Button Content="スロットを作成" Click="CreateClick" />
+                <TextBlock TextWrapping="Wrap" Text="オンにした保管庫に登録済みの通信用項目を使う場合はこちら。スロット用パスワードは上で入力してください。" />
+                <TextBox x:Name="VaultPassphrase" MaxLength="1024" PasswordChar="*" IsUndoEnabled="False" PlaceholderText="保管庫パスフレーズ" />
+                <Button Content="保管庫の通信用項目を使って作成" Click="CreateWithVaultClick" />
                 <Button x:Name="RetryCreate" Content="同じスロットの登録を確認・再試行" IsVisible="False" Click="RetryClick" />
             </StackPanel>
             <TextBlock x:Name="Result" TextWrapping="Wrap" />

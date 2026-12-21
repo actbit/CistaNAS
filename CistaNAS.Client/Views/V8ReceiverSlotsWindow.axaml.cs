@@ -150,9 +150,10 @@ public partial class V8ReceiverSlotsWindow : Window
         NextPage.IsVisible = _nextOffset.HasValue;
     }
 
-    private async void CreateClick(object? sender, RoutedEventArgs args)
-    {
-        await RunAsync(async () =>
+    private async void CreateClick(object? sender, RoutedEventArgs args) => await CreateAsync(false);
+    private async void CreateWithVaultClick(object? sender, RoutedEventArgs args) => await CreateAsync(true);
+
+    private Task CreateAsync(bool useVault) => RunAsync(async () =>
         {
             if (_workspace is not { } workspace || _pending is not null) return;
             byte[] a = [], b = [];
@@ -162,11 +163,13 @@ public partial class V8ReceiverSlotsWindow : Window
                     || max is < 1 or > 1024 || _owners.Count == 0)
                     throw new ArgumentException();
                 a = ReadPassword(SlotPassword);
-                b = ReadPassword(CommunicationPassword);
+                b = ReadPassword(useVault ? VaultPassphrase : CommunicationPassword);
                 ClearPasswords();
                 var owners = _owners.ToArray();
                 // Do not block the Avalonia thread on the two local KDFs.
-                var prepared = await Task.Run(() => workspace.PrepareCreate(owners, max, a, b, _cancel), _cancel);
+                var prepared = useVault
+                    ? await workspace.PrepareCreateWithVaultAsync(owners, max, a, b, _cancel)
+                    : await Task.Run(() => workspace.PrepareCreate(owners, max, a, b, _cancel), _cancel);
                 if (!IsCurrent) return;
                 _pending = prepared;
                 RetryCreate.IsVisible = true;
@@ -174,7 +177,9 @@ public partial class V8ReceiverSlotsWindow : Window
             catch (Exception e) when (e is ArgumentException or CryptographicException)
             {
                 if (IsCurrent)
-                    Result.Text = "所有者、最大数、2 つの異なるパスワードと通信パスワードの登録を確認してください。";
+                    Result.Text = useVault
+                        ? "保管庫のパスフレーズ、登録済みの通信用項目とスロットの入力を確認してください。"
+                        : "所有者、最大数、2 つの異なるパスワードと通信パスワードの登録を確認してください。";
                 return;
             }
             finally
@@ -185,7 +190,6 @@ public partial class V8ReceiverSlotsWindow : Window
             }
             await SubmitPendingAsync();
         });
-    }
 
     private async void RetryClick(object? sender, RoutedEventArgs args)
     {
@@ -227,7 +231,7 @@ public partial class V8ReceiverSlotsWindow : Window
         return StrictUtf8.GetBytes(value);
     }
 
-    private void ClearPasswords() => SlotPassword.Text = CommunicationPassword.Text = "";
+    private void ClearPasswords() => SlotPassword.Text = CommunicationPassword.Text = VaultPassphrase.Text = "";
 
     private async Task RunAsync(Func<Task> action)
     {
@@ -235,6 +239,13 @@ public partial class V8ReceiverSlotsWindow : Window
         _busy = true;
         TrustPanel.IsEnabled = ManagementPanel.IsEnabled = false;
         try { await action(); }
+        catch (V8SlotVaultUnavailableException)
+        {
+            _pending = null;
+            RetryCreate.IsVisible = false;
+            if (IsCurrent)
+                Result.Text = "保管庫の通信用項目を利用できません。保管庫の設定とスロット一覧を確認してください。";
+        }
         catch (Exception e) when (e is ArgumentException or InvalidOperationException or OperationCanceledException
             or System.Net.Http.HttpRequestException or System.IO.IOException or System.IO.InvalidDataException
             or JsonException or CryptographicException)

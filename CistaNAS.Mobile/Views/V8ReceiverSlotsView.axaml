@@ -62,6 +62,9 @@
             <TextBox Text="{Binding CommunicationPassphrase}" PlaceholderText="V8 通信用パスワード（署名用）" PasswordChar="●" MaxLength="256" />
             <TextBlock Text="パスワードはそれぞれ別のものを入力します。端末に保存せず、サーバーにも送信しません。" TextWrapping="Wrap" />
             <Button Content="受け取りスロットを登録" Command="{Binding CreateSlotCommand}" />
+            <TextBlock Text="オンにした保管庫に登録済みの通信用項目を使う場合はこちら。受け取り専用パスワードは上で入力してください。" TextWrapping="Wrap" />
+            <TextBox Text="{Binding VaultPassphrase}" PlaceholderText="保管庫パスフレーズ" PasswordChar="●" MaxLength="256" IsUndoEnabled="False" />
+            <Button Content="保管庫の通信用項目を使って登録" Command="{Binding CreateSlotWithVaultCommand}" />
           </StackPanel>
           <Button Content="同じ公開データで再試行" Command="{Binding RetryCommand}" IsVisible="{Binding HasDraft}" />
         </StackPanel>

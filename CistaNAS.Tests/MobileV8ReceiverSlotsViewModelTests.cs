@@ -22,7 +22,9 @@ public sealed class MobileV8ReceiverSlotsViewModelTests
         Assert.False(vm.IsBound);
         vm.SlotPassphrase = vm.SlotConfirmation = "synthetic slot";
         vm.CommunicationPassphrase = "synthetic communication";
+        vm.VaultPassphrase = "synthetic vault";
         await vm.CreateSlotCommand.ExecuteAsync(null);
+        await vm.CreateSlotWithVaultCommand.ExecuteAsync(null);
         await vm.RefreshCommand.ExecuteAsync(null);
         await vm.RetryCommand.ExecuteAsync(null);
         Assert.Empty(vm.Slots);
@@ -33,6 +35,7 @@ public sealed class MobileV8ReceiverSlotsViewModelTests
         Assert.Empty(vm.SlotPassphrase);
         Assert.Empty(vm.SlotConfirmation);
         Assert.Empty(vm.CommunicationPassphrase);
+        Assert.Empty(vm.VaultPassphrase);
     }
 
     [Theory]
