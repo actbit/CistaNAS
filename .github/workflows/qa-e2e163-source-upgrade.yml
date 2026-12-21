@@ -55,7 +55,12 @@ jobs:
                   path.write_text(after)
                   touched.append(path)
           assert Path('old/src/CistaNAS.Web.Data/CistaNAS.Web.Data.csproj') in touched
-          assert Path('old/src/CistaNAS.Web/CistaNAS.Web.csproj') in touched
+          web = Path('old/src/CistaNAS.Web/CistaNAS.Web.csproj')
+          assert web in touched
+          before = web.read_text()
+          anchor = '    <PackageReference Include="Microsoft.AspNetCore.Identity.EntityFrameworkCore" Version="10.0.16" />'
+          assert before.count(anchor) == 1
+          web.write_text(before.replace(anchor, anchor + '\n    <PackageReference Include="Microsoft.Bcl.Cryptography" Version="10.0.16" />'))
           print('Old source uses patched ASP.NET Core / EF dependencies, not the exact v0.2.0 dependency graph:', ', '.join(str(p.name) for p in touched))
           PY
           ln -s "$(dirname "$(readlink -f "$(command -v dotnet)")")" "$PWD/sdk"
