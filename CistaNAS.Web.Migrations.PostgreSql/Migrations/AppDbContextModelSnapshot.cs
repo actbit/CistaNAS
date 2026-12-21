@@ -325,6 +325,31 @@ namespace CistaNAS.Web.Migrations.PostgreSql.Migrations
                     b.ToTable("GroupMembers", (string)null);
                 });
 
+            modelBuilder.Entity("CistaNAS.Web.Identity.ServerVolumePasswordWrapRecord", b =>
+                {
+                    b.Property<Guid>("VolumeId")
+                        .HasColumnType("uuid");
+
+                    b.Property<string>("AccountId")
+                        .HasMaxLength(256)
+                        .HasColumnType("character varying(256)");
+
+                    b.Property<byte[]>("EncodedWrap")
+                        .IsRequired()
+                        .HasMaxLength(65536)
+                        .HasColumnType("bytea");
+
+                    b.Property<Guid>("Version")
+                        .IsConcurrencyToken()
+                        .HasColumnType("uuid");
+
+                    b.HasKey("VolumeId", "AccountId");
+
+                    b.HasIndex("AccountId");
+
+                    b.ToTable("ServerVolumePasswordWraps", (string)null);
+                });
+
             modelBuilder.Entity("CistaNAS.Web.Identity.V8FileDescriptorRecord", b =>
                 {
                     b.Property<Guid>("DeploymentId")
@@ -855,6 +880,15 @@ namespace CistaNAS.Web.Migrations.PostgreSql.Migrations
                         .IsRequired();
 
                     b.Navigation("Group");
+                });
+
+            modelBuilder.Entity("CistaNAS.Web.Identity.ServerVolumePasswordWrapRecord", b =>
+                {
+                    b.HasOne("CistaNAS.Web.Identity.ApplicationUser", null)
+                        .WithMany()
+                        .HasForeignKey("AccountId")
+                        .OnDelete(DeleteBehavior.Restrict)
+                        .IsRequired();
                 });
 
             modelBuilder.Entity("CistaNAS.Web.Identity.V8FileDescriptorRecord", b =>
