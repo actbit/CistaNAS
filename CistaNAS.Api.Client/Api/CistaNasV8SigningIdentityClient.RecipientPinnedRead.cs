@@ -21,6 +21,63 @@ public sealed partial class CistaNasV8SigningIdentityClient
         AllowDuplicateProperties = false,
     };
 
+    private const int V8ReceivedFileHintMaxOffset = 65_536;
+
+    /// <summary>Coordinates from an untrusted discovery page. Selecting one does not
+    /// satisfy the independently verified scope and signed metadata required to open it.</summary>
+    internal sealed record V8ReceivedFileHint(Guid FileId, long ContentGeneration);
+    internal sealed record V8ReceivedFileHintPage(V8ReceivedFileHint[] Items, int? NextOffset);
+
+    internal async Task<V8ReceivedFileHintPage?> ListReceivedFileHintsAsync(V8ReceiverSlotsSession login,
+        V8ReceivedKey received, CancellationToken loginLifetime, int offset = 0, int limit = 32,
+        CancellationToken ct = default)
+    {
+        RequireReceiverScope(login);
+        ArgumentNullException.ThrowIfNull(received);
+        if (!ReferenceEquals(received.Login, login) || !loginLifetime.CanBeCanceled)
+            throw new ArgumentException("A verified attachment and its active receiver login are required.");
+        if (offset is < 0 or > V8ReceivedFileHintMaxOffset)
+            throw new ArgumentOutOfRangeException(nameof(offset));
+        if (limit is < 1 or > 64) throw new ArgumentOutOfRangeException(nameof(limit));
+        using var linked = CancellationTokenSource.CreateLinkedTokenSource(ct, loginLifetime);
+        linked.Token.ThrowIfCancellationRequested();
+        using var deadline = ReceiverDeadline(linked.Token);
+        var scope = received.Expected;
+        var path = FormattableString.Invariant(
+            $"{ReceiverSlotsPath}/{scope.SlotId:D}/volumes/{scope.VolumeId:D}/files?epoch={scope.KeyEpoch}&offset={offset}&limit={limit}");
+        using var request = CreateRequest(HttpMethod.Get, path);
+        using var response = await _http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead,
+            deadline.Token).ConfigureAwait(false);
+        deadline.Token.ThrowIfCancellationRequested();
+        if (ReceiverUnavailable(response)) return null;
+        if (response.StatusCode != HttpStatusCode.OK) throw UnexpectedReceiverStatus(response.StatusCode);
+        if (response.Headers.CacheControl?.NoStore != true)
+            throw new InvalidDataException("The V8 file discovery response was not marked no-store.");
+        var page = await ReadReceiverJsonAsync<V8ReceivedFileHintPage>(response, 8 * 1024,
+            deadline.Token, V8PinnedDescriptorJson).ConfigureAwait(false);
+        if (page.Items is null || page.Items.Length > limit
+            || page.Items.Any(hint => hint is null || hint.FileId == Guid.Empty || hint.ContentGeneration < 1)
+            || page.Items.Select(hint => hint.FileId).Distinct().Count() != page.Items.Length
+            || (page.NextOffset is int next
+                && (next != offset + limit || next > V8ReceivedFileHintMaxOffset || page.Items.Length != limit)))
+            throw new InvalidDataException("Invalid V8 received-file discovery response.");
+        deadline.Token.ThrowIfCancellationRequested();
+        return page;
+    }
+
+    internal Task<V8PinnedFileReader> OpenSelectedRecipientFileAsync(V8ReceiverSlotsSession login,
+        V8ReceivedKey received, V8ReceivedFileHint selected, V8PinnedReadScope independentlyVerifiedScope,
+        ReadOnlyMemory<byte> verifiedEncryptedMetadata, ReadOnlySpan<byte> slotPassphrase,
+        CancellationToken loginLifetime, CancellationToken ct = default)
+    {
+        ArgumentNullException.ThrowIfNull(selected);
+        if (independentlyVerifiedScope?.File is not { } file || file.FileId != selected.FileId
+            || independentlyVerifiedScope.ContentGeneration != selected.ContentGeneration)
+            throw new ArgumentException("The selection does not match the independently verified file.");
+        return OpenRecipientPinnedFileAsync(login, received, independentlyVerifiedScope, verifiedEncryptedMetadata,
+            slotPassphrase, loginLifetime, ct);
+    }
+
     /// <summary>Known-file, full-replacement adapter for the bounded V8 HTTPS read path.
     /// The caller must independently pin current scope and verify the authority's signed
     /// encrypted metadata before calling. These values cannot be sourced from the same
