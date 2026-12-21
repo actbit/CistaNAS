@@ -252,9 +252,205 @@ public sealed class V8DurableUploadAdmissionTests
         else Assert.Empty(await db.Set<V8FileDescriptorRecord>().ToListAsync());
     }
 
+    [Fact]
+    public async Task CompletedReceiptReleasesOnlyActiveChargeAndRetainedStillBoundsAdmission()
+    {
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(35));
+        var ct = timeout.Token;
+        using var f = await Fixture.StartAsync();
+        var clock = new Clock();
+        const int n = 36_521;
+        var limits = new V8AdmissionLimits(1, n, 3, 3 * n);
+        var storage = f.Storage();
+        var first = f.Plan([n]);
+        var waiting = f.Plan([n]);
+        var third = first with { SaveId = Guid.NewGuid(), ExpectedGeneration = 1 };
+        var denied = f.Plan([1]);
+        var a = RandomNumberGenerator.GetBytes(n);
+        var b = RandomNumberGenerator.GetBytes(n);
+        byte[] hashA = SHA256.HashData(a), hashB = SHA256.HashData(b);
+        var firstManifest = new V8StagedObjectManifest(first.SaveId, [new(0, n, hashA)]);
+        var thirdManifest = new V8StagedObjectManifest(third.SaveId, [new(0, n, hashB)]);
+
+        V8AdmittedObjectStaging StageService(AppDbContext db) => new(new(db, limits, clock), new(db), storage);
+        async Task<V8AdmissionResult> Begin(V8AdmissionPlan p)
+        {
+            await using var db = f.Open();
+            return await StageService(db).BeginAsync(p, Owner, ct);
+        }
+        async Task<V8StagedSaveResult> Publish(V8AdmissionPlan p, V8StagedObjectManifest m)
+        {
+            await using var db = f.Open();
+            return await StageService(db).PublishAsync(p, Owner, m, ct);
+        }
+        async Task<V8AdmissionResult> Stage(V8AdmissionPlan p, byte[] bytes, byte[] hash)
+        {
+            await using var db = f.Open();
+            return await StageService(db).StageOrdinalAsync(new(p.Scope, p.SaveId, 0, n, hash), Owner, bytes, ct);
+        }
+
+        Assert.Equal(V8AdmissionResult.Bound, await Begin(first));
+        Assert.Equal(V8AdmissionResult.Bound, await Stage(first, a, hashA));
+        Assert.Equal(V8AdmissionResult.Capacity, await Begin(waiting)); // No durable receipt yet.
+        var start = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var ready = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        int arrived = 0;
+        Task<T> Concurrent<T>(Func<Task<T>> operation) => Task.Run(async () =>
+        {
+            if (Interlocked.Increment(ref arrived) == 2) ready.TrySetResult();
+            await start.Task.WaitAsync(ct);
+            return await operation();
+        }, ct);
+        var publish = Concurrent(() => Publish(first, firstManifest));
+        var compete = Concurrent(() => Begin(waiting));
+        await ready.Task.WaitAsync(ct);
+        start.TrySetResult();
+        Assert.Equal(new V8StagedSaveResult(V8DescriptorWriteResult.Written, 1), await publish);
+        var race = await compete;
+        Assert.True(race is V8AdmissionResult.Capacity or V8AdmissionResult.Bound);
+        Assert.Equal(race == V8AdmissionResult.Bound ? V8AdmissionResult.AlreadyBound : V8AdmissionResult.Bound,
+            await Begin(waiting));
+        Assert.Equal(new V8StagedSaveResult(V8DescriptorWriteResult.AlreadyWritten, 1), await Publish(first, firstManifest));
+        Assert.Equal(V8AdmissionResult.Capacity, await Begin(third)); // The other save is still in flight.
+
+        clock.Now += TimeSpan.FromMinutes(6);
+        Assert.Equal(V8AdmissionResult.Bound, await Begin(third)); // Expired waiter remains retained.
+        Assert.Equal(V8AdmissionResult.Bound, await Stage(third, b, hashB));
+        Assert.Equal(new V8StagedSaveResult(V8DescriptorWriteResult.Written, 2), await Publish(third, thirdManifest));
+        Assert.Equal(new V8StagedSaveResult(V8DescriptorWriteResult.AlreadyWritten, 1), await Publish(first, firstManifest));
+        Assert.Equal(V8AdmissionResult.Capacity, await Begin(denied)); // No active save; retained cap still full.
+
+        await using var read = f.Open();
+        var rows = await read.Set<V8UploadAdmissionRecord>().AsNoTracking().ToArrayAsync(ct);
+        Assert.Equal(3, rows.Length);
+        Assert.Equal(3L * n, rows.Sum(r => r.ReservedBytes));
+        Assert.True(Assert.Single(rows, r => r.SaveId == waiting.SaveId).IsExpired);
+        var receipts = await read.Set<V8SaveOperationReceipt>().AsNoTracking().OrderBy(r => r.CompletedGeneration).ToArrayAsync(ct);
+        Assert.Equal(new long?[] { 1, 2 }, receipts.Select(r => r.CompletedGeneration));
+        var current = await new V8EncryptedObjectStaging(new(read), storage).ReadOwnAsync(first.Scope, Owner, 2, ct);
+        Assert.NotNull(current);
+        Assert.Equal(hashB, SHA256.HashData(Assert.Single(current.Chunks)));
+        Assert.Equal(hashA, SHA256.HashData((await storage.ReadAsync(firstManifest.Key(first.Scope, 0), ct))!));
+    }
+
+    [Fact]
+    public async Task ExactFourMiBBoundaryPublishesAndFifthOrdinalHasNoReservation()
+    {
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+        var ct = timeout.Token;
+        using var f = await Fixture.StartAsync();
+        await using var db = f.Open();
+        var storage = f.Storage();
+        var descriptors = new V8FileDescriptorStore(db);
+        var staging = new V8AdmittedObjectStaging(new(db), descriptors, storage);
+        const int n = 1024 * 1024;
+        var tooMany = f.Plan([n, n, n, n, 1]);
+        Assert.Equal(V8AdmissionResult.Invalid, await staging.BeginAsync(tooMany, Owner, ct));
+        Assert.Empty(await db.Set<V8UploadAdmissionRecord>().AsNoTracking().ToArrayAsync(ct));
+
+        var plan = f.Plan([n, n, n, n]);
+        Assert.Equal(V8AdmissionResult.Bound, await staging.BeginAsync(plan, Owner, ct));
+        using var expected = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+        var chunks = new V8StagedObjectReference[4];
+        byte[] generated = new byte[n];
+        for (int i = 0; i < chunks.Length; i++)
+        {
+            RandomNumberGenerator.Fill(generated);
+            byte[] hash = SHA256.HashData(generated);
+            expected.AppendData(generated);
+            chunks[i] = new(i, n, hash);
+            Assert.Equal(V8AdmissionResult.Bound, await staging.StageOrdinalAsync(
+                new(plan.Scope, plan.SaveId, i, n, hash), Owner, generated, ct));
+        }
+
+        var manifest = new V8StagedObjectManifest(plan.SaveId, chunks);
+        Assert.Equal(V8DescriptorWriteResult.Written, (await staging.PublishAsync(plan, Owner, manifest, ct)).Status);
+        await using var readerDb = f.Open();
+        var current = await new V8EncryptedObjectStaging(new(readerDb), f.Storage()).ReadOwnAsync(plan.Scope, Owner, 1, ct);
+        Assert.NotNull(current);
+        using var actual = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+        foreach (var chunk in current.Chunks) actual.AppendData(chunk);
+        Assert.Equal(4L * n, current.Chunks.Sum(c => (long)c.Length));
+        Assert.Equal(expected.GetHashAndReset(), actual.GetHashAndReset());
+    }
+
+    [Fact]
+    public async Task LateRealLocalCreateAfterExpiryRemainsChargedAndUnpublished()
+    {
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+        var ct = timeout.Token;
+        using var f = await Fixture.StartAsync();
+        var clock = new Clock();
+        const int n = 64 * 1024;
+        var limits = new V8AdmissionLimits(2, 2 * n, 3, 2 * n);
+        var local = f.Storage();
+        var committed = f.Plan([n]);
+        var expired = f.Plan([n]);
+        var next = f.Plan([1]);
+        byte[] liveBytes = RandomNumberGenerator.GetBytes(n);
+        byte[] lateBytes = RandomNumberGenerator.GetBytes(n);
+        var live = new V8StagedObjectManifest(committed.SaveId, [new(0, n, SHA256.HashData(liveBytes))]);
+        var late = new V8StagedObjectManifest(expired.SaveId, [new(0, n, SHA256.HashData(lateBytes))]);
+        await using var liveDb = f.Open();
+        await using var delayedDb = f.Open();
+        var liveStage = new V8AdmittedObjectStaging(new(liveDb, limits, clock), new(liveDb), local);
+        var provider = new CopyObservedStorage(local, delayedDb);
+        var delayedStage = new V8AdmittedObjectStaging(new(delayedDb, limits, clock), new(delayedDb), provider);
+        Assert.Equal(V8AdmissionResult.Bound, await liveStage.BeginAsync(committed, Owner, ct));
+        Assert.Equal(V8AdmissionResult.Bound, await liveStage.StageOrdinalAsync(
+            new(committed.Scope, committed.SaveId, 0, n, live.Chunks[0].Sha256), Owner, liveBytes, ct));
+        Assert.Equal(V8DescriptorWriteResult.Written, (await liveStage.PublishAsync(committed, Owner, live, ct)).Status);
+        Assert.Equal(V8AdmissionResult.Bound, await delayedStage.BeginAsync(expired, Owner, ct));
+
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var permit = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        provider.BeforeCreate = async () =>
+        {
+            entered.TrySetResult();
+            await permit.Task.WaitAsync(ct);
+        };
+        var request = new V8AdmissionOrdinal(expired.Scope, expired.SaveId, 0, n, late.Chunks[0].Sha256);
+        var put = delayedStage.StageOrdinalAsync(request, Owner, lateBytes, ct);
+        try
+        {
+            await entered.Task.WaitAsync(ct); // Actual service has durably bound this ordinal.
+            Assert.False(await local.ExistsAsync(late.Key(expired.Scope, 0), ct));
+            clock.Now += TimeSpan.FromMinutes(6);
+            await using var db = f.Open();
+            var checker = new V8AdmittedObjectStaging(new(db, limits, clock), new(db), local);
+            Assert.Equal(V8AdmissionResult.Capacity, await checker.BeginAsync(next, Owner, ct));
+            Assert.Equal(V8DescriptorWriteResult.Conflict, (await checker.PublishAsync(expired, Owner, late, ct)).Status);
+            Assert.Equal(V8AdmissionResult.Expired, await checker.StageOrdinalAsync(request, Owner, lateBytes, ct));
+        }
+        finally
+        {
+            permit.TrySetResult();
+            await put.WaitAsync(ct);
+        }
+
+        // Late immutable create does eventually finish. Its ordinal result is
+        // not a durable save ACK and expiry still blocks descriptor publication.
+        Assert.Equal(V8AdmissionResult.Bound, await put);
+        await using var afterDb = f.Open();
+        var descriptors = new V8FileDescriptorStore(afterDb);
+        var after = new V8AdmittedObjectStaging(new(afterDb, limits, clock), descriptors, local);
+        Assert.Equal(V8AdmissionResult.Capacity, await after.BeginAsync(next, Owner, ct));
+        Assert.Equal(V8DescriptorWriteResult.Conflict, (await after.PublishAsync(expired, Owner, late, ct)).Status);
+        var admissionRows = await afterDb.Set<V8UploadAdmissionRecord>().AsNoTracking().ToArrayAsync(ct);
+        Assert.Equal(2, admissionRows.Length);
+        Assert.All(admissionRows, r => Assert.True(r.IsExpired));
+        Assert.Equal(2 * n, admissionRows.Sum(r => r.ReservedBytes));
+        Assert.Single(await afterDb.Set<V8SaveOperationReceipt>().AsNoTracking().ToArrayAsync(ct));
+        Assert.Null(await descriptors.ReadCommittedOwnAsync(expired.Scope, Owner, 1, ct));
+        var visible = await new V8EncryptedObjectStaging(descriptors, local).ReadOwnAsync(committed.Scope, Owner, 1, ct);
+        Assert.NotNull(visible);
+        Assert.Equal(live.Chunks[0].Sha256, SHA256.HashData(Assert.Single(visible.Chunks)));
+        Assert.Equal(late.Chunks[0].Sha256, SHA256.HashData((await local.ReadAsync(late.Key(expired.Scope, 0), ct))!));
+    }
+
     private sealed class CopyObservedStorage(LocalStorageProvider local, AppDbContext db) : IStorageProvider
     {
-        internal Func<Task>? AfterRead;
+        internal Func<Task>? AfterRead, BeforeCreate;
         public bool SupportsImmutableCreate => local.SupportsImmutableCreate;
         public async Task<bool> CopyToAsync(string key, Stream dest, CancellationToken ct)
         {
@@ -263,10 +459,11 @@ public sealed class V8DurableUploadAdmissionTests
             if (AfterRead is not null) await AfterRead();
             return found;
         }
-        public Task<bool> TryCreateImmutableAsync(string key, Stream content, CancellationToken ct)
+        public async Task<bool> TryCreateImmutableAsync(string key, Stream content, CancellationToken ct)
         {
             Assert.Null(db.Database.CurrentTransaction);
-            return local.TryCreateImmutableAsync(key, content, ct);
+            if (BeforeCreate is not null) await BeforeCreate();
+            return await local.TryCreateImmutableAsync(key, content, ct);
         }
         public Task<byte[]?> ReadAsync(string p, CancellationToken ct) => local.ReadAsync(p, ct);
         public Task WriteAsync(string p, Stream s, CancellationToken ct) => throw new NotSupportedException();
