@@ -102,7 +102,7 @@ jobs:
                   string stage = "start";
                   try
                   {
-                      using var timeout = new CancellationTokenSource(TimeSpan.FromMinutes(4));
+                      using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(90));
                       async Task Wait(Func<bool> predicate)
                       {
                           while (!predicate()) await Task.Delay(100,timeout.Token);
@@ -149,12 +149,14 @@ jobs:
                       Check(vm.Owners.Count == 0 && vm.OwnerQrSummary.Contains(expectedOwner,StringComparison.Ordinal));
                       Check(view!.GetVisualDescendants().OfType<SelectableTextBlock>().Any(x =>
                           x.IsEffectivelyVisible && x.Text?.Contains(expectedOwner,StringComparison.Ordinal)==true));
-                      stage = "confirm-owner";
+                      Android.Util.Log.Info(tag,"QR_IMPORTED_VISIBLE");
+                  stage = "confirm-owner";
                       vm.OwnerCard = card;
                       Click("この所有者を確認して追加");
                       await Wait(() => vm.Owners.Count==1 && !vm.IsBusy);
                       Check(vm.Owners[0].OwnerId==expectedOwner && !vm.HasOwnerQr);
-                      stage = "explicit-vault-create";
+                      Android.Util.Log.Info(tag,"OWNER_CONFIRMED_VISIBLE");
+                  stage = "explicit-vault-create";
                       string digest = config.RootElement.GetProperty("communicationDigest").GetString()!;
                       vm.SlotPassphrase = vm.SlotConfirmation = Input("qaSlot");
                       vm.VaultPassphrase = Input("qaVault");
@@ -171,6 +173,7 @@ jobs:
                       }
                       CheckNoSecret();
                       Click("保管庫の通信用項目を使って登録");
+                  Android.Util.Log.Info(tag,"VAULT_CREATE_REQUESTED");
                       await Wait(() => !vm.IsBusy && vm.Status.Contains("受け取りスロットを登録しました",StringComparison.Ordinal));
                       CheckNoSecret();
                       Check(vm.VaultPassphrase == "" && vm.SlotPassphrase == "" && vm.CommunicationPassphrase == "");
@@ -329,7 +332,7 @@ jobs:
           adb reverse tcp:25443 tcp:25443
           apk=$(find CistaNAS.Mobile/bin/Debug -name '*-Signed.apk' | head -n 1)
           test -f "$apk"
-          adb install "$apk"
+          adb install --no-incremental "$apk"
           adb push "$state/qa-owner.png" /sdcard/Download/qa-owner.png
           adb shell am broadcast -a android.intent.action.MEDIA_SCANNER_SCAN_FILE -d file:///sdcard/Download/qa-owner.png >/dev/null
           activity=$(adb shell cmd package resolve-activity --brief -a android.intent.action.MAIN -c android.intent.category.LAUNCHER com.cistanas.mobile | tail -1 | tr -d '\r')
@@ -397,6 +400,11 @@ jobs:
             marker=$(adb logcat -d -s 'CistaV8Qa:I' '*:S')
             if grep -q 'FAIL ' <<< "$marker"; then printf '%s\n' "$marker"; exit 1; fi
             if grep -q 'PASS actual Android receiver screen' <<< "$marker"; then printf '%s\n' "$marker"; exit 0; fi
-            test "$x" -lt 60
+            if [ "$x" = 60 ]; then
+              printf '%s\n' "$marker"
+              adb shell dumpsys activity activities | grep -m1 -E 'topResumedActivity|mResumedActivity' || true
+              adb logcat -d -s 'AndroidRuntime:E' '*:S' | grep -E 'FATAL EXCEPTION|Process:' | tail -n 4 || true
+              exit 1
+            fi
             sleep 2
           done
