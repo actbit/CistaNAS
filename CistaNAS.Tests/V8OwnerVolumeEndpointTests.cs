@@ -750,7 +750,10 @@ public sealed partial class V8OwnerVolumeEndpointTests
                                 key, uiChunks, loginLifetime.Token,
                                 verifiedOpaque ?? throw new InvalidDataException("Fixture signature was not verified."));
                             Assert.Empty(uiChunks);
-                            await NativeV8RecipientViewerFixtureApp.RunAsync(uiReader, second);
+                            await NativeV8RecipientViewerFixtureApp.RunAsync(uiReader, second, ownerWindow =>
+                                NativeV8ReceivedSharesFixture.RunAsync(ownerWindow,
+                                    new CistaNAS.Client.ViewModels.DesktopV8ReceiverSession(
+                                        receiverSession, receiverIdentity, loginLifetime.Token), slotId, volume, ownerEnrollment.Card));
                             Assert.Equal(new[] { 0, 1 }, uiChunks);
                             Console.WriteLine("V8 returning recipient: native Viewer rendered all 4133 verified bytes read over HTTPS.");
                         }
