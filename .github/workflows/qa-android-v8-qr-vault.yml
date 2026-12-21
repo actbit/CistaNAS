@@ -382,7 +382,8 @@ jobs:
                   priorities = ('qa-owner.png','Downloads','Download','Show roots','Open from') if system_picker else ('Files','Documents','Just once')
                   for name in priorities:
                       visible = [z for z in nodes if z.get('package') in allowed and (z.get('text','').strip().lower()==name.lower()
-                          or z.get('content-desc','').strip().lower()==name.lower())]
+                          or z.get('content-desc','').strip().lower()==name.lower()
+                      or (name=='qa-owner.png' and z.get('content-desc','').strip().lower().startswith(name.lower()+',')))]
                       if any(tap(z) for z in visible):
                           if name=='qa-owner.png':
                               print('Selected public QA QR via native Android DocumentsUI.',flush=True)
