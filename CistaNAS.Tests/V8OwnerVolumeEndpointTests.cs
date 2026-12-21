@@ -808,6 +808,9 @@ public sealed partial class V8OwnerVolumeEndpointTests
                 Assert.Empty((await noList.Content.ReadFromJsonAsync<CistaNasV8SigningIdentityClient.V8ReceivedVolumeHintPage>())!.Items);
             }
 
+            await VerifyMobileOwnerVolumesAsync(origin, ownerToken, deployment, ownerId, ownerPin.Fingerprint,
+                NewHandler, System.Text.Encoding.UTF8.GetString(password));
+
             await VerifyMobileReceivedSlotAsync(origin, otherToken, deployment, recipientPin, ownerPin,
                 ownerEnrollment.Card, slotId, volume, NewHandler);
 
