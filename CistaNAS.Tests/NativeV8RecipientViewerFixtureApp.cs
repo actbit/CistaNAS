@@ -15,12 +15,12 @@ using CistaNAS.Shared.Crypto.V8;
 namespace CistaNAS.Tests;
 
 /// <summary>Only the isolated fixture may hand an already verified reader to this Win32 smoke.</summary>
-internal sealed class NativeV8RecipientViewerFixtureApp(V8PinnedFileReader reader, byte[] expected) : Application
+internal sealed class NativeV8RecipientViewerFixtureApp(V8PinnedFileReader reader, byte[] expected, Func<Window, Task>? exerciseDiscovery) : Application
 {
     private const string FileName = "verified-recipient-fixture.txt";
     private Exception? _failure;
 
-    public static Task RunAsync(V8PinnedFileReader reader, byte[] expected)
+    public static Task RunAsync(V8PinnedFileReader reader, byte[] expected, Func<Window, Task>? exerciseDiscovery = null)
     {
         if (!OperatingSystem.IsWindows())
             throw new PlatformNotSupportedException("This smoke requires the Win32 viewer.");
@@ -29,7 +29,7 @@ internal sealed class NativeV8RecipientViewerFixtureApp(V8PinnedFileReader reade
         {
             try
             {
-                var app = new NativeV8RecipientViewerFixtureApp(reader, expected);
+                var app = new NativeV8RecipientViewerFixtureApp(reader, expected, exerciseDiscovery);
                 int result = AppBuilder.Configure(() => app).UsePlatformDetect().StartWithClassicDesktopLifetime([]);
                 if (app._failure is { } error) throw new InvalidOperationException("Native V8 Viewer smoke failed.", error);
                 if (result != 0) throw new InvalidOperationException($"Native V8 Viewer exited with {result}.");
@@ -56,6 +56,7 @@ internal sealed class NativeV8RecipientViewerFixtureApp(V8PinnedFileReader reade
         {
             try
             {
+                if (exerciseDiscovery is not null) await exerciseDiscovery(window);
                 using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(30));
                 while (model.Items.Count != 1) await Task.Delay(25, deadline.Token);
                 Assert.True(window.IsVisible);
