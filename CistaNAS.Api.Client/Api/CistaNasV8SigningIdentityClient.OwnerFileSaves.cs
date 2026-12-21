@@ -1,0 +1,157 @@
+using System.Globalization;
+using System.Net;
+using System.Net.Http.Headers;
+using System.Security.Cryptography;
+using System.Text.Json;
+using System.Text.Json.Serialization;
+using CistaNAS.Shared.Crypto.V8;
+
+namespace CistaNAS.Client.Api;
+
+public sealed partial class CistaNasV8SigningIdentityClient
+{
+    private const int MaxOwnerSaveChunks = 4;
+    private const int MaxOwnerSaveChunkBytes = 1024 * 1024;
+    private const int MaxOwnerSaveMetadata = 65_536;
+
+    private sealed record FileSavePlan(long ExpectedGeneration, int[] CiphertextLengths,
+        byte[] EncryptedMetadata, V8FileDekRecord Dek);
+    private sealed record FileSaveChunk(int Ordinal, int Length, byte[] Sha256);
+    private sealed record FileSaveCommit(FileSavePlan Plan, FileSaveChunk[] Chunks);
+    internal sealed record OwnerFileSaveReceipt([property: JsonRequired] long Generation, [property: JsonRequired] bool Replay);
+
+    /// <summary>Retains only owned ciphertext and the exact request bodies for explicit retries.
+    /// Never use across a re-login, different origin or a newer file generation.</summary>
+    internal sealed class OwnerFileSaveDraft
+    {
+        private readonly byte[][] _chunks;
+        private readonly string[] _digests;
+        private readonly byte[] _admission;
+        private readonly byte[] _commit;
+
+        internal OwnerFileSaveDraft(V8OwnerVolumesSession session, V8FileDekContext file, Guid saveId,
+            long expectedGeneration, byte[][] chunks, string[] digests, byte[] admission, byte[] commit)
+            => (Session, File, SaveId, ExpectedGeneration, _chunks, _digests, _admission, _commit) =
+                (session, file, saveId, expectedGeneration, chunks, digests, admission, commit);
+
+        internal V8OwnerVolumesSession Session { get; }
+        internal V8FileDekContext File { get; }
+        internal Guid SaveId { get; }
+        internal long ExpectedGeneration { get; }
+        internal int ChunkCount => _chunks.Length;
+
+        internal string Digest(int ordinal) => _digests[ordinal];
+        internal HttpContent Admission() => Content(_admission, "application/json");
+        internal HttpContent Commit() => Content(_commit, "application/json");
+        internal HttpContent Chunk(int ordinal) => Content(_chunks[ordinal], "application/octet-stream");
+
+        private static HttpContent Content(byte[] bytes, string type)
+        {
+            var content = new ByteArrayContent(bytes);
+            content.Headers.ContentType = new MediaTypeHeaderValue(type);
+            return content;
+        }
+    }
+
+    /// <summary>Small full replacement only. The caller prepares ciphertext and its authenticated
+    /// manifest locally before admission. No group key, plaintext or password is retained here.</summary>
+    internal OwnerFileSaveDraft PrepareOwnerFileSave(V8OwnerVolumesSession login, V8FileDekContext file, Guid saveId,
+        long expectedGeneration, ReadOnlyMemory<byte> encryptedMetadata, V8FileDekRecord dek,
+        IReadOnlyList<byte[]> ciphertextChunks)
+    {
+        ArgumentNullException.ThrowIfNull(file);
+        ArgumentNullException.ThrowIfNull(ciphertextChunks);
+        var scope = GetExpectedOwnerScope(login, file.VolumeId);
+        if (file.DeploymentId != scope.DeploymentId || file.KeyEpoch != scope.KeyEpoch
+            || file.FileId == Guid.Empty || saveId == Guid.Empty || expectedGeneration is < 0 or long.MaxValue
+            || encryptedMetadata.Length is < 1 or > MaxOwnerSaveMetadata
+            || !V8FileDekRecords.MatchesForStorage(dek, file)
+            || ciphertextChunks.Count is < 1 or > MaxOwnerSaveChunks)
+            throw new ArgumentException("The V8 save must match a bounded, pinned owner file.");
+        int count = ciphertextChunks.Count;
+        byte[][] owned = new byte[count][];
+        var manifest = new FileSaveChunk[count];
+        var hex = new string[count];
+        for (int ordinal = 0; ordinal < count; ordinal++)
+        {
+            var body = ciphertextChunks[ordinal];
+            if (body is not { Length: >= 1 and <= MaxOwnerSaveChunkBytes })
+                throw new ArgumentException("The V8 ciphertext chunk exceeds its admitted bounds.");
+            owned[ordinal] = body.ToArray();
+            var digest = SHA256.HashData(owned[ordinal]);
+            manifest[ordinal] = new(ordinal, body.Length, digest);
+            hex[ordinal] = Convert.ToHexString(digest);
+        }
+        var plan = new FileSavePlan(expectedGeneration, manifest.Select(c => c.Length).ToArray(),
+            encryptedMetadata.ToArray(), dek with { EncodedEnvelope = dek.EncodedEnvelope.ToArray() });
+        return new(login, file, saveId, expectedGeneration, owned, hex,
+            JsonSerializer.SerializeToUtf8Bytes(plan, OwnerVolumeJson),
+            JsonSerializer.SerializeToUtf8Bytes(new FileSaveCommit(plan, manifest), OwnerVolumeJson));
+    }
+
+    internal Task BeginOwnerFileSaveAsync(V8OwnerVolumesSession login, OwnerFileSaveDraft draft,
+        CancellationToken loginLifetime, CancellationToken ct = default)
+        => SendOwnerSaveWriteAsync(login, draft, null, loginLifetime, ct);
+
+    internal Task StageOwnerFileChunkAsync(V8OwnerVolumesSession login, OwnerFileSaveDraft draft, int ordinal,
+        CancellationToken loginLifetime, CancellationToken ct = default)
+        => SendOwnerSaveWriteAsync(login, draft, ordinal, loginLifetime, ct);
+
+    /// <summary>Explicitly retry this phase with the same draft if its response was lost.</summary>
+    internal async Task<OwnerFileSaveReceipt> CommitOwnerFileSaveAsync(V8OwnerVolumesSession login,
+        OwnerFileSaveDraft draft, CancellationToken loginLifetime, CancellationToken ct = default)
+    {
+        var path = CheckOwnerSave(login, draft, loginLifetime);
+        using var linked = CancellationTokenSource.CreateLinkedTokenSource(loginLifetime, ct);
+        linked.Token.ThrowIfCancellationRequested();
+        using var deadline = ReceiverDeadline(linked.Token);
+        using var request = CreateRequest(HttpMethod.Post, path + "/commit" + Epoch(draft));
+        request.Content = draft.Commit();
+        using var response = await _http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead,
+            deadline.Token).ConfigureAwait(false);
+        RequireOwnerSaveResponse(response, HttpStatusCode.OK);
+        var receipt = await ReadOwnerVolumeJsonAsync<OwnerFileSaveReceipt>(response, deadline.Token).ConfigureAwait(false);
+        deadline.Token.ThrowIfCancellationRequested();
+        if (receipt.Generation != draft.ExpectedGeneration + 1)
+            throw new InvalidDataException("The V8 save receipt does not match the expected generation.");
+        return receipt;
+    }
+
+    private async Task SendOwnerSaveWriteAsync(V8OwnerVolumesSession login, OwnerFileSaveDraft draft,
+        int? ordinal, CancellationToken loginLifetime, CancellationToken ct)
+    {
+        var path = CheckOwnerSave(login, draft, loginLifetime);
+        if (ordinal is int position && (position < 0 || position >= draft.ChunkCount))
+            throw new ArgumentOutOfRangeException(nameof(ordinal));
+        using var linked = CancellationTokenSource.CreateLinkedTokenSource(loginLifetime, ct);
+        linked.Token.ThrowIfCancellationRequested();
+        using var deadline = ReceiverDeadline(linked.Token);
+        using var request = CreateRequest(HttpMethod.Put, ordinal is int index
+            ? $"{path}/chunks/{index.ToString(CultureInfo.InvariantCulture)}{Epoch(draft)}&sha256={draft.Digest(index)}"
+            : path + "/admission" + Epoch(draft));
+        request.Content = ordinal is int chunk ? draft.Chunk(chunk) : draft.Admission();
+        using var response = await _http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead,
+            deadline.Token).ConfigureAwait(false);
+        RequireOwnerSaveResponse(response, HttpStatusCode.NoContent);
+        deadline.Token.ThrowIfCancellationRequested();
+    }
+
+    private string CheckOwnerSave(V8OwnerVolumesSession login, OwnerFileSaveDraft draft, CancellationToken lifetime)
+    {
+        RequireOwnerVolumesSession(login);
+        ArgumentNullException.ThrowIfNull(draft);
+        if (!ReferenceEquals(login, draft.Session) || !lifetime.CanBeCanceled)
+            throw new ArgumentException("The V8 draft requires its original live owner login.");
+        return $"{OwnerVolumesPath}{draft.File.VolumeId:D}/files/{draft.File.FileId:D}/saves/{draft.SaveId:D}";
+    }
+
+    private static string Epoch(OwnerFileSaveDraft draft) =>
+        "?epoch=" + draft.File.KeyEpoch.ToString(CultureInfo.InvariantCulture);
+
+    private static void RequireOwnerSaveResponse(HttpResponseMessage response, HttpStatusCode status)
+    {
+        if (response.StatusCode != status) throw UnexpectedStatus(response.StatusCode);
+        if (response.Headers.CacheControl?.NoStore != true)
+            throw new InvalidDataException("The V8 owner save response was not marked no-store.");
+    }
+}

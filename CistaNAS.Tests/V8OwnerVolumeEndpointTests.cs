@@ -607,7 +607,8 @@ public sealed partial class V8OwnerVolumeEndpointTests
                     var opaque = E2eeCrypto.EncryptChunk(JsonSerializer.SerializeToUtf8Bytes(committed),
                         fileKey, metadataDomain, [], false, algorithm: "chacha20-poly1305");
                     string filePath = $"/api/v8/owner/volumes/{volume:D}/files/{targetFile.FileId:D}";
-                    string save = $"{filePath}/saves/{Guid.NewGuid():D}";
+                    Guid saveId = Guid.NewGuid();
+                    string save = $"{filePath}/saves/{saveId:D}";
                     const string epoch = "?epoch=1";
                     var plan = new V8AdmittedFileWriteEndpoints.SavePlan(previous,
                         chunks.Select(c => c.Length).ToArray(), opaque, dek);
@@ -615,9 +616,25 @@ public sealed partial class V8OwnerVolumeEndpointTests
                         chunks.Select((c, ordinal) => new V8StagedObjectReference(ordinal, c.Length, c.Sha256)).ToArray());
                     using var writer = OpenSession(ownerToken);
                     using var nonOwner = OpenSession(otherToken);
+                    using var lostResponse = new LoseV8CommitResponse(NewHandler());
+                    using var saveClient = new CistaNasV8SigningIdentityClient(origin, ownerToken, lostResponse);
+                    var fileOwner = Assert.IsType<V8OwnSigningIdentity>(await saveClient.GetOwnAsync());
+                    var localScope = saveClient.BindOwnerVolumes(fileOwner, deployment, ownerPin);
+                    byte[][] source = chunks.Select(chunk => chunk.Ciphertext.ToArray()).ToArray();
+                    var draft = saveClient.PrepareOwnerFileSave(localScope, targetFile, saveId, previous, opaque, dek, source);
+                    foreach (var buffer in source) Array.Clear(buffer); // Draft owns the original exact ciphertext.
                     using (await SendJsonAsync(nonOwner, HttpMethod.Put, "/admission", plan, HttpStatusCode.NotFound)) { }
-                    using (await SendJsonAsync(writer, HttpMethod.Put, "/admission", plan, HttpStatusCode.NoContent)) { }
-                    using (await SendJsonAsync(writer, HttpMethod.Put, "/admission", plan, HttpStatusCode.NoContent)) { }
+                    using (var cancelled = new CancellationTokenSource())
+                    {
+                        cancelled.Cancel();
+                        await Assert.ThrowsAnyAsync<OperationCanceledException>(
+                            () => saveClient.BeginOwnerFileSaveAsync(localScope, draft, cancelled.Token));
+                    }
+                    var rebound = saveClient.BindOwnerVolumes(fileOwner, deployment, ownerPin);
+                    await Assert.ThrowsAsync<ArgumentException>(
+                        () => saveClient.BeginOwnerFileSaveAsync(rebound, draft, loginLifetime.Token));
+                    await saveClient.BeginOwnerFileSaveAsync(localScope, draft, loginLifetime.Token);
+                    await saveClient.BeginOwnerFileSaveAsync(localScope, draft, loginLifetime.Token);
                     for (int ordinal = 0; ordinal < chunks.Length; ordinal++)
                     {
                         var chunk = chunks[ordinal];
@@ -628,22 +645,30 @@ public sealed partial class V8OwnerVolumeEndpointTests
                             wrong[0] ^= 1;
                             await StageAsync(path, wrong, HttpStatusCode.BadRequest);
                         }
-                        await StageAsync(path, chunk.Ciphertext, HttpStatusCode.NoContent);
+                        await saveClient.StageOwnerFileChunkAsync(localScope, draft, ordinal, loginLifetime.Token);
                         if (ordinal == 0)
                         {
                             using (await SendJsonAsync(writer, HttpMethod.Post, "/commit", commit, HttpStatusCode.Conflict)) { }
                             await DeniedAsync(writer, filePath + Query(previous + 1), HttpStatusCode.NotFound);
                             if (previous > 0)
                                 await ReadExactAsync(writer, filePath, targetFile, previous, groupKey, first);
-                            await StageAsync(path, chunk.Ciphertext, HttpStatusCode.NoContent);
+                            await saveClient.StageOwnerFileChunkAsync(localScope, draft, ordinal, loginLifetime.Token);
                         }
                     }
-                    using (var accepted = await SendJsonAsync(writer, HttpMethod.Post, "/commit", commit, HttpStatusCode.OK))
-                        Assert.Equal(new V8AdmittedFileWriteEndpoints.CommitReceipt(previous + 1, false),
-                            await accepted.Content.ReadFromJsonAsync<V8AdmittedFileWriteEndpoints.CommitReceipt>());
-                    using (var replay = await SendJsonAsync(writer, HttpMethod.Post, "/commit", commit, HttpStatusCode.OK))
-                        Assert.Equal(new V8AdmittedFileWriteEndpoints.CommitReceipt(previous + 1, true),
-                            await replay.Content.ReadFromJsonAsync<V8AdmittedFileWriteEndpoints.CommitReceipt>());
+                    if (previous > 0)
+                    {
+                        lostResponse.DropNextCommit = true;
+                        await Assert.ThrowsAsync<HttpRequestException>(
+                            () => saveClient.CommitOwnerFileSaveAsync(localScope, draft, loginLifetime.Token));
+                        Assert.True(lostResponse.Dropped);
+                    }
+                    else
+                    {
+                        Assert.Equal(new CistaNasV8SigningIdentityClient.OwnerFileSaveReceipt(previous + 1, false),
+                            await saveClient.CommitOwnerFileSaveAsync(localScope, draft, loginLifetime.Token));
+                    }
+                    Assert.Equal(new CistaNasV8SigningIdentityClient.OwnerFileSaveReceipt(previous + 1, true),
+                        await saveClient.CommitOwnerFileSaveAsync(localScope, draft, loginLifetime.Token));
 
                     async Task StageAsync(string path, byte[] body, HttpStatusCode status)
                     {
@@ -1078,6 +1103,23 @@ public sealed partial class V8OwnerVolumeEndpointTests
         }
         finally { CryptographicOperations.ZeroMemory(pfx); }
     }
+    private sealed class LoseV8CommitResponse(HttpMessageHandler inner) : DelegatingHandler(inner)
+    {
+        public bool DropNextCommit { get; set; }
+        public bool Dropped { get; private set; }
+
+        protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
+        {
+            var response = await base.SendAsync(request, ct);
+            if (!DropNextCommit || request.RequestUri?.AbsolutePath.EndsWith("/commit", StringComparison.Ordinal) != true
+                || response.StatusCode != HttpStatusCode.OK) return response;
+            DropNextCommit = false;
+            Dropped = true;
+            response.Dispose();
+            throw new HttpRequestException("Synthetic lost response after a real V8 commit.");
+        }
+    }
+
     private sealed class ObserveV8DiscoveryFixtureRequests(HttpMessageHandler inner) : DelegatingHandler(inner)
     {
         private int _envelopeRequests;
