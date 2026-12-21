@@ -2,6 +2,7 @@ using CistaNAS.Web.Configuration;
 using CistaNAS.Web.Services;
 using CistaNAS.Web.Models;
 using Microsoft.AspNetCore.Http;
+using Microsoft.Data.Sqlite;
 using Org.BouncyCastle.Crypto.Parameters;
 using System.Globalization;
 using System.Text.Json;
@@ -63,6 +64,11 @@ public sealed class V8OwnerVolumeEndpointTests
         builder.Services.AddSingleton(Microsoft.Extensions.Options.Options.Create(productOptions));
         builder.Services.AddSingleton(new JwtSigningKey(tokenBytes));
         builder.Services.AddCistaNasServices(productOptions);
+        // The production provider pools connections. Do not retain a Windows file handle
+        // after this fixture shuts down and deletes its private SQLite database.
+        builder.Services.ConfigureDbContext<AppDbContext>(o => o.UseSqlite(
+            new SqliteConnectionStringBuilder { DataSource = path, Pooling = false }.ToString(),
+            sqlite => sqlite.MigrationsAssembly("CistaNAS.Web.Migrations.Sqlite")));
         builder.Services.AddDataProtection().UseEphemeralDataProtectionProvider();
         builder.Services.AddScoped<V8VolumeBootstrap>();
         builder.Services.AddScoped<V8SigningIdentityRegistry>();
