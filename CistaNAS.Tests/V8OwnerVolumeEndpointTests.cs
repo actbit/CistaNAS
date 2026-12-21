@@ -568,20 +568,32 @@ public sealed partial class V8OwnerVolumeEndpointTests
             var file = new V8FileDekContext(deployment, volume, Guid.NewGuid(), 1);
             string ownerFile = $"/api/v8/owner/volumes/{volume:D}/files/{file.FileId:D}";
             string recipientFile = $"/api/v8/receiver-slots/{slotId:D}/volumes/{volume:D}/files/{file.FileId:D}";
+            string fileList = $"/api/v8/receiver-slots/{slotId:D}/volumes/{volume:D}/files";
+            var anotherFile = file with { FileId = Guid.NewGuid() };
+
+            async Task<V8ReceivedFileHintPage> FilePageAsync(HttpClient session, int epoch = 1, int offset = 0)
+            {
+                using var response = await session.GetAsync(fileList + $"?epoch={epoch}&offset={offset}&limit=1");
+                response.EnsureSuccessStatusCode();
+                Assert.True(response.Headers.CacheControl?.NoStore);
+                return Assert.IsType<V8ReceivedFileHintPage>(await response.Content.ReadFromJsonAsync<V8ReceivedFileHintPage>());
+            }
+
             byte[] first = Enumerable.Range(0, 4133).Select(i => (byte)(i * 31 + 7)).ToArray();
             // The second generation is losslessly viewable as text in the native smoke.
             byte[] second = Enumerable.Range(0, first.Length).Select(i => (byte)('A' + (i * 7) % 26)).ToArray();
             const int metadataDomain = int.MaxValue;
 
-            async Task PublishAsync(long previous, byte[] plaintext)
+            async Task PublishAsync(long previous, byte[] plaintext, V8FileDekContext? alternate = null)
             {
+                var targetFile = alternate ?? file;
                 byte[] groupKey = expectedKey.Borrow().ToArray();
                 byte[] fileKey = E2eeCrypto.GenerateMasterKey();
                 try
                 {
                     var salt = RandomNumberGenerator.GetBytes(E2eeCrypto.SaltSize);
-                    var pinned = new V8PinnedReadScope(file, previous + 1);
-                    var dek = V8FileDekRecords.Wrap(fileKey, groupKey, file);
+                    var pinned = new V8PinnedReadScope(targetFile, previous + 1);
+                    var dek = V8FileDekRecords.Wrap(fileKey, groupKey, targetFile);
                     var chunks = new[] { plaintext[..4096], plaintext[4096..] }.Select((data, ordinal) =>
                     {
                         var body = E2eeCrypto.EncryptChunk(data, fileKey, ordinal, salt, ordinal == 0,
@@ -597,7 +609,7 @@ public sealed partial class V8OwnerVolumeEndpointTests
                     var db = services.ServiceProvider.GetRequiredService<AppDbContext>();
                     Assert.Equal(new V8StagedSaveResult(V8DescriptorWriteResult.Written, previous + 1),
                         await new V8EncryptedObjectStaging(new V8FileDescriptorStore(db), storage)
-                            .StageAndPublishAsync(file, ownerId, Guid.NewGuid(), previous, opaque, dek, chunks));
+                            .StageAndPublishAsync(targetFile, ownerId, Guid.NewGuid(), previous, opaque, dek, chunks));
                 }
                 finally
                 {
@@ -610,6 +622,9 @@ public sealed partial class V8OwnerVolumeEndpointTests
             await PublishAsync(0, first);
             using var ownerFiles = OpenSession(ownerToken);
             using var recipientFiles = OpenSession(otherToken);
+            await PublishAsync(0, second, anotherFile);
+            Assert.Empty((await FilePageAsync(recipientFiles)).Items);
+            Assert.Empty((await FilePageAsync(ownerFiles)).Items);
             await DeniedAsync(client, ownerFile + Query(1), HttpStatusCode.NotFound);
             await DeniedAsync(ownerFiles, recipientFile + Query(1), HttpStatusCode.NotFound);
             await DeniedAsync(recipientFiles, recipientFile + "/chunks/0" + Query(1), HttpStatusCode.NotFound);
@@ -724,6 +739,16 @@ public sealed partial class V8OwnerVolumeEndpointTests
                     Assert.True(CryptographicOperations.FixedTimeEquals(expectedKey.Borrow(), key));
                     await ReadExactAsync(recipientFiles, recipientFile, file, 1, key, first);
                     await PublishAsync(1, second);
+                    var firstFilePage = await FilePageAsync(recipientFiles);
+                    var secondFilePage = await FilePageAsync(recipientFiles, offset: 1);
+                    Assert.Equal(1, firstFilePage.NextOffset);
+                    Assert.Null(secondFilePage.NextOffset);
+                    var allFileHints = firstFilePage.Items.Concat(secondFilePage.Items).ToArray();
+                    Assert.Equal(2, allFileHints.Length);
+                    Assert.Contains(new V8ReceivedFileHint(file.FileId, 2), allFileHints);
+                    Assert.Contains(new V8ReceivedFileHint(anotherFile.FileId, 1), allFileHints);
+                    Assert.Empty((await FilePageAsync(recipientFiles, epoch: 2)).Items);
+                    Assert.Empty((await FilePageAsync(ownerFiles)).Items);
                     await DeniedAsync(ownerFiles, ownerFile + Query(1), HttpStatusCode.NotFound);
                     await DeniedAsync(recipientFiles, recipientFile + "/chunks/0" + Query(1), HttpStatusCode.NotFound);
                     await DeniedAsync(recipientFiles, recipientFile + "/chunks/2" + Query(2), HttpStatusCode.NotFound);
@@ -841,6 +866,7 @@ public sealed partial class V8OwnerVolumeEndpointTests
                         Assert.Equal(HttpStatusCode.OK, stillValidBearer.StatusCode);
                     await ReadExactAsync(secondDevice, recipientFile, file, 2, key, second);
                     Assert.True(await registry.RevokeOwnAttachmentAsync(deployment, otherId, slotId, volume));
+                    Assert.Empty((await FilePageAsync(recipientFiles)).Items);
                     Assert.Empty((await receiverSession.ListReceivedVolumeHintsAsync(receiverBinding, receiverSlot))!.Items);
                     var noCurrent = await new V8RecipientFileReadService(scopeDb, storage).DescribeAsync(
                         file, otherId, slotId, 2, CancellationToken.None);
