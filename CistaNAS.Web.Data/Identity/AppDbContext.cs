@@ -20,6 +20,7 @@ public sealed class AppDbContext : IdentityDbContext<ApplicationUser, Applicatio
         base.OnModelCreating(builder);
         E2eeCatalogImport.Configure(builder);
         ServerVolumePasswordWrapRecord.Configure(builder);
+        ServerVolumePasswordWrapImportMarker.Configure(builder);
         V8VolumeSlotRecord.Configure(builder);
         V8VolumeAuthorityRecord.Configure(builder);
         V8FileDescriptorRecord.Configure(builder);

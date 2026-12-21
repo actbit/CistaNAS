@@ -1,0 +1,41 @@
+name: Isolated one-time password-wrap import ledger
+on:
+  push:
+    branches: [qa/rotation-durable-import-marker-b104d21]
+permissions:
+  contents: read
+jobs:
+  import-marker:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 17
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-dotnet@a98b56852c35b8e3190ac28c8c2271da59106c68
+        with:
+          global-json-file: global.json
+      - name: Generate provider migrations with EF CLI
+        run: |
+          set -euo pipefail
+          dotnet tool install --tool-path "$RUNNER_TEMP/ef" dotnet-ef --version 10.0.16
+          for provider in Sqlite PostgreSql; do
+            proj=CistaNAS.Web.Migrations.$provider
+            dotnet build "$proj/$proj.csproj"
+            "$RUNNER_TEMP/ef/dotnet-ef" migrations add TrackServerVolumePasswordWrapImports --project "$proj" --startup-project "$proj" --context AppDbContext --output-dir Migrations
+            "$RUNNER_TEMP/ef/dotnet-ef" migrations has-pending-model-changes --project "$proj" --startup-project "$proj" --context AppDbContext
+          done
+      - run: >-
+          dotnet test CistaNAS.StorageTests/CistaNAS.StorageTests.csproj -c Release
+          --filter "FullyQualifiedName~ServerVolumePasswordWrapImportWriterTests|FullyQualifiedName~ServerVolumePasswordWrapImportPlanTests|FullyQualifiedName~ServerVolumePasswordPublisherTests"
+          --logger "console;verbosity=normal"
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        if: always()
+        with:
+          name: ef-generated-import-markers
+          path: |
+            CistaNAS.Web.Migrations.Sqlite/Migrations/*TrackServerVolumePasswordWrapImports*.cs
+            CistaNAS.Web.Migrations.Sqlite/Migrations/AppDbContextModelSnapshot.cs
+            CistaNAS.Web.Migrations.PostgreSql/Migrations/*TrackServerVolumePasswordWrapImports*.cs
+            CistaNAS.Web.Migrations.PostgreSql/Migrations/AppDbContextModelSnapshot.cs
+          if-no-files-found: error
