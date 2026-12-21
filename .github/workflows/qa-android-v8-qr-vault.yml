@@ -350,14 +350,15 @@ jobs:
           python3 - <<'PY'
           import re, subprocess, sys, time, xml.etree.ElementTree as ET
           def run(*args): return subprocess.check_output(['adb',*args],stderr=subprocess.STDOUT).decode(errors='replace')
-          def tap(node):
+          def tap(node, fraction=.5):
               nums=re.findall(r'\d+',node.get('bounds',''))
               if len(nums)!=4:return False
               a,b,c,d=map(int,nums)
               if c<=a or d<=b:return False
-              run('shell','input','tap',str((a+c)//2),str((b+d)//2))
+              run('shell','input','tap',str(a+int((c-a)*fraction)),str((b+d)//2))
               return True
           last = None
+          did_tap_document = False
           for _ in range(35):
               try:
                   top=run('shell','dumpsys','activity','activities')
@@ -365,6 +366,15 @@ jobs:
                   lower=focus.lower()
                   system_picker='documentsui' in lower
                   system_chooser='chooseractivity' in lower or 'resolveractivity' in lower
+                  if did_tap_document and 'com.cistanas.mobile/' in lower:
+                      print('Selected public QA QR and returned to the Android CistaNAS activity.',flush=True)
+                      sys.exit(0)
+                  if 'com.google.android.apps.photos/' in lower:
+                      print('Returned from Android thumbnail preview without selecting.',flush=True)
+                      run('shell','input','keyevent','4')
+                      did_tap_document = False
+                      time.sleep(1)
+                      continue
                   if not (system_picker or system_chooser):
                       time.sleep(1)
                       continue
@@ -382,15 +392,22 @@ jobs:
                   if labels!=last:
                       print('Native document picker labels:', ', '.join(labels),flush=True)
                       last=labels
+                  if system_picker and any(label.lower().startswith('qa-owner.png') for label in labels):
+                      list_button = next((z for z in nodes if z.get('package') in allowed
+                          and z.get('content-desc','').strip().lower()=='list view'),None)
+                      if list_button is not None and tap(list_button):
+                          time.sleep(2)
+                          continue
                   priorities = ('qa-owner.png','Downloads','Download','Show roots','Open from') if system_picker else ('Files','Documents','Just once')
                   for name in priorities:
                       visible = [z for z in nodes if z.get('package') in allowed and (z.get('text','').strip().lower()==name.lower()
                           or z.get('content-desc','').strip().lower()==name.lower()
                       or (name=='qa-owner.png' and z.get('content-desc','').strip().lower().startswith(name.lower()+',')))]
-                      if any(tap(z) for z in visible):
+                      if any(tap(z,.67 if name=='qa-owner.png' else .5) for z in visible):
                           if name=='qa-owner.png':
-                              print('Selected public QA QR via native Android DocumentsUI.',flush=True)
-                              sys.exit(0)
+                              print('Tapped the public QA QR filename area in Android DocumentsUI.',flush=True)
+                              did_tap_document = True
+                              time.sleep(2)
                           break
               except (subprocess.SubprocessError,ET.ParseError): pass
               time.sleep(1)
