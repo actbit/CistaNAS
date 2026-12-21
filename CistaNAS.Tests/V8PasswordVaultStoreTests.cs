@@ -98,6 +98,29 @@ public sealed class V8PasswordVaultStoreTests
             rendezvous.Dispose();
         }
 
+        var beforeConsent = Assert.IsType<V8PasswordVaultSnapshot>(await store.ReadAsync(account));
+        Assert.Equal(new V8PasswordVaultConsent(0, false), await store.ReadConsentAsync(account));
+        Assert.Null(await store.ReadWithConsentAsync(account, 1));
+        Assert.True(await store.TrySetConsentAsync(account, 0, true));
+        Assert.False(await store.TrySetConsentAsync(account, 0, true));
+        Assert.Equal(beforeConsent.Envelope, (await store.ReadWithConsentAsync(account, 1))!.Envelope);
+        Assert.Null(await store.ReadWithConsentAsync(independent, 1));
+        Assert.Null(await store.ReadWithConsentAsync(elsewhere, 1));
+        await using (var otherDevice = provider.CreateAsyncScope())
+        {
+            var peer = new V8PasswordVaultStore(otherDevice.ServiceProvider.GetRequiredService<AppDbContext>());
+            Assert.True(await peer.TrySetConsentAsync(account, 1, false));
+            Assert.Null(await store.ReadWithConsentAsync(account, 1));
+            Assert.Equal(V8PasswordVaultWrite.StaleConsent, await store.WriteWithConsentAsync(account, 1, 3, update));
+            Assert.True(await peer.TrySetConsentAsync(account, 2, true));
+            Assert.Equal(V8PasswordVaultWrite.StaleConsent, await store.WriteWithConsentAsync(account, 1, 3, update));
+        }
+        var reopened = Assert.IsType<V8PasswordVaultSnapshot>(await store.ReadWithConsentAsync(account, 3));
+        Assert.Equal(beforeConsent.Revision, reopened.Revision);
+        Assert.Equal(beforeConsent.Envelope, reopened.Envelope);
+        Assert.Equal(V8PasswordVaultWrite.Written, await store.WriteWithConsentAsync(account, 3, 3, update));
+        Assert.Equal(4, (await store.ReadWithConsentAsync(account, 3))!.Revision);
+
         byte[] invalidStoredBytes = new byte[V8PasswordVaultStore.MaxEnvelopeBytes + 1];
         Assert.Equal(1, await db.Database.ExecuteSqlInterpolatedAsync($"""
             UPDATE "V8PasswordVaults" SET "Envelope" = {invalidStoredBytes}

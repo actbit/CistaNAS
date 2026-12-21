@@ -357,6 +357,26 @@ namespace CistaNAS.Web.Migrations.Sqlite.Migrations
                     b.ToTable("V8FileDescriptors", (string)null);
                 });
 
+            modelBuilder.Entity("CistaNAS.Web.Identity.V8PasswordVaultConsentRecord", b =>
+                {
+                    b.Property<Guid>("DeploymentId")
+                        .HasColumnType("TEXT");
+
+                    b.Property<string>("AccountId")
+                        .HasMaxLength(256)
+                        .HasColumnType("TEXT");
+
+                    b.Property<bool>("Enabled")
+                        .HasColumnType("INTEGER");
+
+                    b.Property<long>("Revision")
+                        .HasColumnType("INTEGER");
+
+                    b.HasKey("DeploymentId", "AccountId");
+
+                    b.ToTable("V8PasswordVaultConsents", (string)null);
+                });
+
             modelBuilder.Entity("CistaNAS.Web.Identity.V8PasswordVaultRecord", b =>
                 {
                     b.Property<Guid>("DeploymentId")

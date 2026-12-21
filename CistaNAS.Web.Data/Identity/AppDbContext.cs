@@ -26,6 +26,7 @@ public sealed class AppDbContext : IdentityDbContext<ApplicationUser, Applicatio
         V8UploadAdmissionRecord.Configure(builder);
         V8SigningIdentityRecord.Configure(builder);
         V8PasswordVaultRecord.Configure(builder);
+        V8PasswordVaultConsentRecord.Configure(builder);
 
         builder.Entity<DataProtectionKeyRecord>(entity =>
         {
