@@ -1,4 +1,8 @@
+using CistaNAS.Web.Configuration;
+using CistaNAS.Web.Services;
+using CistaNAS.Web.Models;
 using Microsoft.AspNetCore.Http;
+using Microsoft.Data.Sqlite;
 using Org.BouncyCastle.Crypto.Parameters;
 using System.Globalization;
 using System.Text.Json;
@@ -41,39 +45,57 @@ public sealed class V8OwnerVolumeEndpointTests
         string path = Path.Combine(root.FullName, "catalog.sqlite");
         var storage = new LocalStorageProvider(Path.Combine(root.FullName, "objects"), enableImmutableCreate: true);
         using var cert = CreateLocalCertificate();
-        var tokenKey = new SymmetricSecurityKey(RandomNumberGenerator.GetBytes(32));
+        var tokenBytes = RandomNumberGenerator.GetBytes(32);
+        var tokenKey = new SymmetricSecurityKey(tokenBytes);
         const string issuer = "v8-tests";
         const string audience = "v8-owner-bootstrap";
         var builder = WebApplication.CreateBuilder(new WebApplicationOptions { Args = [] });
         // The referenced product config allows localhost only; this fixture binds an IPv4 literal.
         builder.Configuration["AllowedHosts"] = "127.0.0.1";
         builder.WebHost.ConfigureKestrel(o => o.Listen(IPAddress.Loopback, 0, l => l.UseHttps(cert)));
+        var productOptions = new CistaNasOptions
+        {
+            DataRoot = root.FullName,
+            Database = new DatabaseOptions { Provider = "sqlite", ConnectionString = path },
+        };
+        productOptions.Jwt.Issuer = issuer;
+        productOptions.Jwt.Audience = audience;
+        productOptions.Jwt.AccessTokenMinutes = 5;
+        builder.Services.AddSingleton(Microsoft.Extensions.Options.Options.Create(productOptions));
+        builder.Services.AddSingleton(new JwtSigningKey(tokenBytes));
+        builder.Services.AddCistaNasServices(productOptions);
+        // The production provider pools connections. Do not retain a Windows file handle
+        // after this fixture shuts down and deletes its private SQLite database.
+        builder.Services.ConfigureDbContext<AppDbContext>(o => o.UseSqlite(
+            new SqliteConnectionStringBuilder { DataSource = path, Pooling = false }.ToString(),
+            sqlite => sqlite.MigrationsAssembly("CistaNAS.Web.Migrations.Sqlite")));
         builder.Services.AddDataProtection().UseEphemeralDataProtectionProvider();
-        builder.Services.AddDbContext<AppDbContext>(o =>
-            o.UseSqlite($"Data Source={path};Pooling=False",
-                b => b.MigrationsAssembly("CistaNAS.Web.Migrations.Sqlite")));
-        builder.Services.AddIdentityCore<ApplicationUser>().AddEntityFrameworkStores<AppDbContext>();
         builder.Services.AddScoped<V8VolumeBootstrap>();
         builder.Services.AddScoped<V8SigningIdentityRegistry>();
         builder.Services.AddScoped<V8VolumeSlotRegistry>();
         builder.Services.AddScoped<V8SignedAttachmentService>();
         builder.Services.AddAuthentication(JwtBearerDefaults.AuthenticationScheme).AddJwtBearer(o =>
         {
-            o.MapInboundClaims = false;
+            o.MapInboundClaims = true;
             o.TokenValidationParameters = new TokenValidationParameters
             {
                 ValidIssuer = issuer, ValidAudience = audience, IssuerSigningKey = tokenKey,
                 ValidateIssuer = true, ValidateAudience = true, ValidateIssuerSigningKey = true,
-                ValidateLifetime = true, NameClaimType = "name",
+                ValidateLifetime = true, NameClaimType = ClaimTypes.Name,
             };
         });
         builder.Services.AddAuthorization();
-        builder.Services.AddRateLimiter(o => o.AddPolicy("api", _ => RateLimitPartition.GetNoLimiter("fixture")));
+        builder.Services.AddRateLimiter(o =>
+        {
+            o.AddPolicy("api", _ => RateLimitPartition.GetNoLimiter("fixture"));
+            o.AddPolicy("auth", _ => RateLimitPartition.GetNoLimiter("fixture-auth"));
+        });
         await using var app = builder.Build();
         app.UseRouting();
         app.UseAuthentication();
         app.UseAuthorization();
         app.UseRateLimiter();
+        app.MapCistaNasApi(app.MapGroup("/api/v1"));
         app.MapV8OwnerVolumes(deployment); // This candidate route is not mapped by the product.
         app.MapV8SigningIdentity(deployment);
         app.MapV8ReceiverSlots(deployment);
@@ -128,8 +150,6 @@ public sealed class V8OwnerVolumeEndpointTests
                 Assert.True((await users.CreateAsync(other, loginPassword)).Succeeded);
                 Assert.True(await users.CheckPasswordAsync(owner, loginPassword));
                 Assert.True(await users.CheckPasswordAsync(other, loginPassword));
-                ownerToken = Token(owner);
-                otherToken = Token(other);
                 ownerId = owner.Id;
                 otherId = other.Id;
                 var identities = setup.ServiceProvider.GetRequiredService<V8SigningIdentityRegistry>();
@@ -163,6 +183,36 @@ public sealed class V8OwnerVolumeEndpointTests
                 return session;
             }
             using var client = OpenSession();
+            async Task<string> LoginAsync(string username)
+            {
+                using var response = await client.PostAsJsonAsync("/api/v1/auth/login",
+                    new LoginRequest(username, "Synthetic-fixture-Password-8!"));
+                response.EnsureSuccessStatusCode();
+                var login = Assert.IsType<LoginResponse>(await response.Content.ReadFromJsonAsync<LoginResponse>());
+                Assert.Equal("Bearer", login.TokenType);
+                Assert.InRange(login.ExpiresAt, DateTimeOffset.UtcNow.AddMinutes(4), DateTimeOffset.UtcNow.AddMinutes(6));
+                return login.AccessToken;
+            }
+            ownerToken = await LoginAsync("owner-fixture");
+            otherToken = await LoginAsync("other-fixture");
+            if (string.IsNullOrEmpty(new JwtSecurityTokenHandler().ReadJwtToken(otherToken).Id))
+            {
+                await using var probe = app.Services.CreateAsyncScope();
+                var users = probe.ServiceProvider.GetRequiredService<UserManager<ApplicationUser>>();
+                var account = Assert.IsType<ApplicationUser>(await users.FindByNameAsync("other-fixture"));
+                var auth = probe.ServiceProvider.GetRequiredService<AuthService>();
+                bool collision = false;
+                for (int i = 0; i < 8 && !collision; i++)
+                {
+                    var one = await auth.IssueTokenAsync(account);
+                    var two = await auth.IssueTokenAsync(account);
+                    collision = one.AccessToken == two.AccessToken;
+                }
+                Assert.False(collision, "The actual product auth service issued identical same-account JWT bytes within a second; product HTTP login has no jti.");
+            }
+            Assert.True(Guid.TryParse(new JwtSecurityTokenHandler().ReadJwtToken(otherToken).Id, out _),
+                "Product authentication must issue a unique trusted login instance claim.");
+
             using (var anonymous = await client.GetAsync(target))
                 Assert.Equal(HttpStatusCode.Unauthorized, anonymous.StatusCode);
 
@@ -341,15 +391,36 @@ public sealed class V8OwnerVolumeEndpointTests
                     var users = services.ServiceProvider.GetRequiredService<UserManager<ApplicationUser>>();
                     var account = Assert.IsType<ApplicationUser>(await users.FindByIdAsync(otherId));
                     Assert.True(await users.CheckPasswordAsync(account, "Synthetic-fixture-Password-8!"));
-                    using (var changedLogin = OpenSession(Token(account)))
+                    string otherDeviceToken = await LoginAsync("other-fixture");
+                    var secondLogin = Guid.Parse(new JwtSecurityTokenHandler().ReadJwtToken(otherDeviceToken).Id);
+                    Assert.NotEqual(expectedScope.LoginInstance, secondLogin);
+                    using (var changedLogin = OpenSession(otherDeviceToken))
                         await DeniedAsync(changedLogin, "/fixture/signed-current", HttpStatusCode.NotFound);
+                    var firstScope = expectedScope;
+                    expectedScope = firstScope with { LoginInstance = secondLogin };
+                    using var secondLifetime = new CancellationTokenSource();
+                    pending = new(serverTrust, expectedScope, secondLifetime.Token);
+                    using var secondDevice = OpenSession(otherDeviceToken);
+                    var secondProof = Assert.IsType<FixtureEnvelope>(
+                        await secondDevice.GetFromJsonAsync<FixtureEnvelope>("/fixture/signed-current"));
+                    Assert.Equal(secondProof.Body, pending.VerifyOpaqueEnvelope(origin, serverCard,
+                        expectedScope, secondProof.Body, secondProof.Signature));
+                    await ReadExactAsync(secondDevice, recipientFile, file, 2, key, second);
+                    expectedScope = firstScope;
                     pending = new(serverTrust, expectedScope, loginLifetime.Token);
                     var late = Assert.IsType<FixtureEnvelope>(await recipientFiles.GetFromJsonAsync<FixtureEnvelope>("/fixture/signed-current"));
+                    loginLifetime.Cancel(); // Local logout cancels only the first session's proof.
+                    Assert.Null(pending.VerifyOpaqueEnvelope(origin, serverCard, firstScope, late.Body, late.Signature));
+                    Assert.False(secondLifetime.IsCancellationRequested);
+                    // A local lifetime cancellation does not revoke a previously issued bearer.
+                    using (var stillValidBearer = await recipientFiles.GetAsync(recipientFile + Query(2)))
+                        Assert.Equal(HttpStatusCode.OK, stillValidBearer.StatusCode);
+                    await ReadExactAsync(secondDevice, recipientFile, file, 2, key, second);
                     Assert.True(await registry.RevokeOwnAttachmentAsync(deployment, otherId, slotId, volume));
                     var noCurrent = await new V8RecipientFileReadService(scopeDb, storage).DescribeAsync(
                         file, otherId, slotId, 2, CancellationToken.None);
                     Assert.Null(noCurrent);
-                    Assert.Null(pending.VerifyOpaqueEnvelope(origin, serverCard, null, late.Body, late.Signature));
+                    await DeniedAsync(secondDevice, recipientFile + "/chunks/1" + Query(2), HttpStatusCode.NotFound);
                     await DeniedAsync(recipientFiles, "/fixture/signed-current", HttpStatusCode.NotFound);
                     await DeniedAsync(recipientFiles, recipientFile + Query(2), HttpStatusCode.NotFound);
                     await DeniedAsync(recipientFiles, recipientFile + "/chunks/1" + Query(2), HttpStatusCode.NotFound);
@@ -373,9 +444,7 @@ public sealed class V8OwnerVolumeEndpointTests
             root.Delete(recursive: true);
         }
 
-        string Token(ApplicationUser user) => new JwtSecurityTokenHandler().WriteToken(new JwtSecurityToken(
-            issuer, audience, [new Claim("name", user.UserName!), new Claim("secst", user.SecurityStamp!), new Claim("jti", Guid.NewGuid().ToString("D"))],
-            expires: DateTime.UtcNow.AddMinutes(3), signingCredentials: new SigningCredentials(tokenKey, SecurityAlgorithms.HmacSha256)));
+
     }
 
     private sealed record FixtureEnvelope(byte[] Body, byte[] Signature);

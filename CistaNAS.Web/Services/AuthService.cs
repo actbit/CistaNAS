@@ -113,6 +113,7 @@ public sealed class AuthService(
         var claims = new List<Claim>
         {
             new Claim(JwtRegisteredClaimNames.Sub, user.UserName ?? user.Id),
+            new Claim(JwtRegisteredClaimNames.Jti, Guid.NewGuid().ToString("D")),
             new Claim(ClaimTypes.Name, user.UserName ?? user.Id),
             // 認証失効用: SecurityStamp をトークンへ bind する。
             // パスワード変更・ロール変更・ユーザー削除で stamp が変わると
