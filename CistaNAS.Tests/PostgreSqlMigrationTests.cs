@@ -312,6 +312,39 @@ public class PostgreSqlMigrationTests(PostgresContainerFixture pg)
         Assert.Equal(2, after.Revision);
         Assert.Equal(updatedEnvelope, after.Envelope);
         Assert.Null(await read.ReadAsync(otherAccount));
+        Assert.Contains(await initialContext.Database.GetAppliedMigrationsAsync(),
+            id => id.EndsWith("_V8VaultConsent", StringComparison.Ordinal));
+        Assert.Equal(new V8PasswordVaultConsent(0, false), await read.ReadConsentAsync(userAccount));
+        Assert.Null(await read.ReadWithConsentAsync(userAccount, 1));
+        Assert.True(await first.TrySetConsentAsync(userAccount, 0, true));
+        Assert.Equal(new V8PasswordVaultConsent(1, true), await second.ReadConsentAsync(userAccount));
+        Assert.Null(await second.ReadWithConsentAsync(otherAccount, 1));
+
+        var start = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        async Task<bool> DisableAsync()
+        {
+            await start.Task;
+            return await first.TrySetConsentAsync(userAccount, 1, false);
+        }
+        async Task<V8PasswordVaultWrite> WriteAsync()
+        {
+            await start.Task;
+            return await second.WriteWithConsentAsync(userAccount, 1, 2, initialEnvelope);
+        }
+        var disable = DisableAsync();
+        var write = WriteAsync();
+        start.SetResult();
+        await Task.WhenAll(disable, write);
+        Assert.True(await disable);
+        var result = await write;
+        Assert.True(result is V8PasswordVaultWrite.Written or V8PasswordVaultWrite.StaleConsent);
+        Assert.Null(await read.ReadWithConsentAsync(userAccount, 1));
+        Assert.True(await first.TrySetConsentAsync(userAccount, 2, true));
+        Assert.Equal(V8PasswordVaultWrite.StaleConsent,
+            await second.WriteWithConsentAsync(userAccount, 1, 2, updatedEnvelope));
+        var visible = Assert.IsType<V8PasswordVaultSnapshot>(await read.ReadWithConsentAsync(userAccount, 3));
+        Assert.Equal(result == V8PasswordVaultWrite.Written ? 3L : 2L, visible.Revision);
+        Assert.Equal(result == V8PasswordVaultWrite.Written ? initialEnvelope : updatedEnvelope, visible.Envelope);
     }
 
     private sealed class VaultFixtureBearer(
