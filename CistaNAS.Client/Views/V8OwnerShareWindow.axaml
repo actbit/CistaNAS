@@ -1,0 +1,26 @@
+<Window xmlns="https://github.com/avaloniaui"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        x:Class="CistaNAS.Client.Views.V8OwnerShareWindow"
+        Title="V8 ボリュームを共有" Width="720" Height="690"
+        WindowStartupLocation="CenterOwner">
+    <ScrollViewer>
+        <StackPanel x:Name="SharePanel" Margin="16" Spacing="8">
+            <TextBlock FontWeight="Bold" Text="V8 ボリュームを共有" />
+            <TextBlock TextWrapping="Wrap" Text="自分のボリュームと受信者のスロットを指定します。導入 ID と両者の署名指紋は信頼できる別の経路で確認してください。" />
+            <TextBox x:Name="Deployment" MaxLength="36" PlaceholderText="導入 ID (GUID)" />
+            <TextBox x:Name="SelfId" MaxLength="256" PlaceholderText="自分の安定ユーザー ID" />
+            <TextBox x:Name="SelfFingerprint" MaxLength="64" PlaceholderText="自分の署名指紋 (64 桁)" />
+            <TextBox x:Name="VolumeId" MaxLength="36" PlaceholderText="所有するボリューム ID (GUID)" />
+            <TextBox x:Name="SlotId" MaxLength="36" PlaceholderText="受信スロット ID (GUID)" />
+            <TextBox x:Name="RecipientId" MaxLength="256" PlaceholderText="別経路で確認した受信者 ID" />
+            <TextBox x:Name="RecipientFingerprint" MaxLength="64" PlaceholderText="別経路で確認した受信者の署名指紋 (64 桁)" />
+            <TextBox x:Name="VolumePassword" MaxLength="1024" PasswordChar="*" IsUndoEnabled="False" PlaceholderText="ボリュームパスワード" />
+            <TextBox x:Name="CommunicationPassword" MaxLength="1024" PasswordChar="*" IsUndoEnabled="False" PlaceholderText="コミュニケーションパスワード" />
+            <Button x:Name="Prepare" Content="共有を準備（未送信）" Click="PrepareClick" />
+            <SelectableTextBlock x:Name="PreparedSummary" TextWrapping="Wrap" />
+            <Button x:Name="Send" Content="確認して共有を送信" Click="SendClick" IsEnabled="False" />
+            <Button x:Name="Retry" Content="同じ共有を再送" Click="SendClick" IsEnabled="False" />
+            <TextBlock x:Name="Status" TextWrapping="Wrap" />
+        </StackPanel>
+    </ScrollViewer>
+</Window>
