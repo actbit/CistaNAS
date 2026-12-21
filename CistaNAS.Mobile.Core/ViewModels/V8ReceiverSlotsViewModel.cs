@@ -57,6 +57,7 @@ public sealed partial class V8ReceiverSlotsViewModel : SessionViewModelBase
     [ObservableProperty] private string _slotPassphrase = "";
     [ObservableProperty] private string _slotConfirmation = "";
     [ObservableProperty] private string _communicationPassphrase = "";
+    [ObservableProperty] private string _vaultPassphrase = "";
     [ObservableProperty] private string _status = "";
 
     public override async void OnNavigatedTo()
@@ -121,11 +122,13 @@ public sealed partial class V8ReceiverSlotsViewModel : SessionViewModelBase
         if (Owners.Count >= 64) throw new InvalidOperationException("所有者は64人まで登録できます。");
         if (OwnerCard.Length is 0 or > 16000) throw new ArgumentException("公開連絡先カードを入力してください。");
         V8ContactIdentityCard? card = JsonSerializer.Deserialize<V8ContactIdentityCard>(OwnerCard, ContactJson);
-        var owner = V8VerifiedSlotOwner.Confirm(card, identity.DeploymentId, OwnerAccount.Trim(), OwnerFingerprint.Trim());
+        var owner = _ownerQr is { } qr ? qr.ConfirmCard(card, identity.DeploymentId)
+            : V8VerifiedSlotOwner.Confirm(card, identity.DeploymentId, OwnerAccount.Trim(), OwnerFingerprint.Trim());
         if (Owners.Any(entry => entry.OwnerId == owner.OwnerId))
             throw new InvalidOperationException("この所有者はすでに確認済みです。");
         scope.EnsureCurrent();
         Owners.Add(owner);
+        ClearOwnerQr();
         OwnerCard = OwnerAccount = OwnerFingerprint = "";
         return Task.CompletedTask;
     });
@@ -137,37 +140,51 @@ public sealed partial class V8ReceiverSlotsViewModel : SessionViewModelBase
     }
 
     [RelayCommand]
-    private Task CreateSlotAsync(CancellationToken ct) => RunSessionBusyAsync(async () =>
+    private Task CreateSlotAsync(CancellationToken ct) => CreateSlotCoreAsync(false, ct);
+
+    [RelayCommand]
+    private Task CreateSlotWithVaultAsync(CancellationToken ct) => CreateSlotCoreAsync(true, ct);
+
+    private Task CreateSlotCoreAsync(bool useVault, CancellationToken ct) => RunSessionBusyAsync(async () =>
     {
         if (_scope is not { } scope || _workspace is not { } workspace || HasDraft) return;
         using var operation = BeginOperation(app, ct);
         using var stop = CancellationTokenSource.CreateLinkedTokenSource(operation.Cancellation, scope.Cancellation);
-        string slot = SlotPassphrase, communication = CommunicationPassphrase;
+        string slot = SlotPassphrase, signingInput = useVault ? VaultPassphrase : CommunicationPassphrase;
         bool matches = string.Equals(slot, SlotConfirmation, StringComparison.Ordinal);
-        SlotPassphrase = SlotConfirmation = CommunicationPassphrase = "";
-        if (!matches || string.IsNullOrWhiteSpace(slot) || string.IsNullOrWhiteSpace(communication)
-            || string.Equals(slot, communication, StringComparison.Ordinal))
+        SlotPassphrase = SlotConfirmation = CommunicationPassphrase = VaultPassphrase = "";
+        if (!matches || string.IsNullOrWhiteSpace(slot) || string.IsNullOrWhiteSpace(signingInput)
+            || (!useVault && string.Equals(slot, signingInput, StringComparison.Ordinal)))
             throw new ArgumentException("受け取り用と通信用には別のパスワードを使い、受け取り用は同じものを2回入力してください。");
         if (!int.TryParse(MaxVolumes, NumberStyles.None, CultureInfo.InvariantCulture, out int maximum)
             || maximum is < 1 or > 1024 || Owners.Count == 0)
             throw new ArgumentException("確認済み所有者と、1〜1024のボリューム上限を指定してください。");
         var owners = Owners.ToArray();
-        var draft = await Task.Run(() =>
+        V8PreparedReceiverSlot draft;
+        byte[]? slotBytes = null, signingInputBytes = null;
+        try
         {
-            byte[]? slotBytes = null, communicationBytes = null;
-            try
+            stop.Token.ThrowIfCancellationRequested();
+            slotBytes = StrictUtf8.GetBytes(slot);
+            signingInputBytes = StrictUtf8.GetBytes(signingInput);
+            draft = useVault
+                ? await workspace.PrepareCreateWithVaultAsync(owners, maximum, slotBytes, signingInputBytes, stop.Token)
+                : await Task.Run(() => workspace.PrepareCreate(owners, maximum, slotBytes, signingInputBytes, stop.Token), stop.Token);
+        }
+        catch (Exception e) when (useVault && e is (V8SlotVaultUnavailableException or CryptographicException))
+        {
+            operation.Commit(() =>
             {
-                stop.Token.ThrowIfCancellationRequested();
-                slotBytes = StrictUtf8.GetBytes(slot);
-                communicationBytes = StrictUtf8.GetBytes(communication);
-                return workspace.PrepareCreate(owners, maximum, slotBytes, communicationBytes, stop.Token);
-            }
-            finally
-            {
-                if (slotBytes is not null) CryptographicOperations.ZeroMemory(slotBytes);
-                if (communicationBytes is not null) CryptographicOperations.ZeroMemory(communicationBytes);
-            }
-        });
+                scope.EnsureCurrent();
+                Status = "保管庫の設定、パスフレーズと登録済みの通信用項目を確認してください。";
+            });
+            return;
+        }
+        finally
+        {
+            if (slotBytes is not null) CryptographicOperations.ZeroMemory(slotBytes);
+            if (signingInputBytes is not null) CryptographicOperations.ZeroMemory(signingInputBytes);
+        }
         operation.Commit(() =>
         {
             scope.EnsureCurrent();
@@ -186,7 +203,19 @@ public sealed partial class V8ReceiverSlotsViewModel : SessionViewModelBase
         if (_scope is not { } scope || _workspace is not { } workspace || _draft is not { } draft) return;
         using var operation = BeginOperation(app, ct);
         using var stop = CancellationTokenSource.CreateLinkedTokenSource(operation.Cancellation, scope.Cancellation);
-        var outcome = await workspace.SubmitAsync(draft, stop.Token);
+        V8ReceiverSlotCreation outcome;
+        try { outcome = await workspace.SubmitAsync(draft, stop.Token); }
+        catch (V8SlotVaultUnavailableException)
+        {
+            operation.Commit(() =>
+            {
+                scope.EnsureCurrent();
+                _draft = null;
+                HasDraft = false;
+                Status = "保管庫の利用設定が変わりました。スロット一覧を更新して確認してください。";
+            });
+            return;
+        }
         operation.Commit(() =>
         {
             scope.EnsureCurrent();
@@ -241,9 +270,10 @@ public sealed partial class V8ReceiverSlotsViewModel : SessionViewModelBase
         _offset = 0;
         _nextOffset = null;
         Available = IsBound = SlotListReady = HasDraft = HasNextPage = false;
+        ClearOwnerQr();
         SelfDeployment = SelfAccount = SelfFingerprint = ServerAddress = Status = "";
         OwnerCard = OwnerAccount = OwnerFingerprint = "";
-        SlotPassphrase = SlotConfirmation = CommunicationPassphrase = "";
+        SlotPassphrase = SlotConfirmation = CommunicationPassphrase = VaultPassphrase = "";
         Owners.Clear();
         Slots.Clear();
     }

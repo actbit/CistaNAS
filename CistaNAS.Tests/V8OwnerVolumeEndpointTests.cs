@@ -60,6 +60,10 @@ public sealed class V8OwnerVolumeEndpointTests
         };
         Assert.False(options.V8.PasswordVaultEnabled);
         options.V8.PasswordVaultEnabled = featureEnabled;
+        // The enabled fixture exercises the same combination of optional services as the
+        // product slot wizard. Use product DI rather than wiring just the routes.
+        options.V8.EnrollmentEnabled = featureEnabled;
+        options.V8.ReceiverSlotManagementEnabled = featureEnabled;
         options.V8.DeploymentId = deployment;
         options.Jwt.Issuer = issuer;
         options.Jwt.Audience = audience;
@@ -93,6 +97,11 @@ public sealed class V8OwnerVolumeEndpointTests
         app.UseRateLimiter();
         app.MapCistaNasApi(app.MapGroup("/api/v1"));
         app.MapConfiguredV8PasswordVault(options.V8);
+        if (featureEnabled)
+        {
+            app.MapV8SigningIdentity(deployment);
+            app.MapV8ReceiverSlots(deployment);
+        }
         try
         {
             string ownerId, otherId;
@@ -279,6 +288,29 @@ public sealed class V8OwnerVolumeEndpointTests
                 {
                     Assert.True(CryptographicOperations.FixedTimeEquals(slotSecret, kept));
                     Assert.True(CryptographicOperations.FixedTimeEquals("Fixture-Updated-Communication-Secret!"u8, updated));
+                    var unenrolled = Assert.IsType<V8OwnSigningIdentity>(await firstWire.GetOwnAsync());
+                    var enrollment = firstWire.PrepareEnrollment(unenrolled, updated);
+                    Assert.Equal(V8SigningIdentityRegistration.Created, await firstWire.PutOwnAsync(unenrolled, enrollment));
+
+                    using var otherWire = new CistaNasV8SigningIdentityClient(origin, await Login("vault-other-fixture"), TrustedHandler());
+                    var otherState = Assert.IsType<V8OwnSigningIdentity>(await otherWire.GetOwnAsync());
+                    var otherEnrollment = otherWire.PrepareEnrollment(otherState, "independent fixture owner's identity phrase"u8);
+                    Assert.Equal(V8SigningIdentityRegistration.Created, await otherWire.PutOwnAsync(otherState, otherEnrollment));
+                    var allowed = V8VerifiedSlotOwner.Confirm(otherEnrollment.Card,
+                        deployment, otherId, otherEnrollment.Card.Fingerprint);
+
+                    using var lifetime = new CancellationTokenSource();
+                    var receiver = Assert.IsType<V8OwnSigningIdentity>(await secondWire.GetOwnAsync());
+                    using var workspace = new V8ReceiverSlotWorkspace(secondWire, receiver, deployment,
+                        new V8SlotSignerPin(ownerId, enrollment.Card.Fingerprint), lifetime.Token);
+                    Assert.Empty((await workspace.ListAsync())!.Slots);
+                    var draft = await workspace.PrepareCreateWithVaultAsync([allowed], 1, slotSecret, vaultPassphrase);
+                    Assert.Empty((await workspace.ListAsync())!.Slots); // Preparing the signed draft has no side effects.
+                    Assert.Equal(V8ReceiverSlotCreation.Created, await workspace.SubmitAsync(draft));
+                    var readback = Assert.IsType<V8ReceiverSlotRegistration>(await workspace.ReadAsync(draft.SlotId));
+                    Assert.Equal(ownerId, readback.Policy.RecipientId);
+                    Assert.Equal(otherId, Assert.Single(readback.Policy.Owners).UserId);
+                    Assert.Equal(draft.SlotId, Assert.Single((await workspace.ListAsync())!.Slots).SlotId);
                 }
                 finally
                 {
