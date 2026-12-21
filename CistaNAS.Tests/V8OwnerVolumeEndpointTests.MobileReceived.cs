@@ -12,7 +12,8 @@ public sealed partial class V8OwnerVolumeEndpointTests
         V8SlotSignerPin recipient, V8SlotSignerPin owner, V8ContactIdentityCard ownerCard,
         Guid slotId, Guid volumeId, Func<HttpMessageHandler> transport)
     {
-        using var observed = new ObserveV8DiscoveryFixtureRequests(transport());
+        using var heldEnvelope = new HoldMobileReceivedEnvelope(transport());
+        using var observed = new ObserveV8DiscoveryFixtureRequests(heldEnvelope);
         using var mobile = new AppServices(new MemorySecureKeyStore(), new MemoryAppSettings(), new RecordingFileViewer());
         mobile.Session.ConfigureServer(origin.AbsoluteUri);
         mobile.Session.SetToken(token);
@@ -50,11 +51,28 @@ public sealed partial class V8OwnerVolumeEndpointTests
         Assert.Equal(0, observed.EnvelopeRequests);
 
         vm.ReceivedOwnerFingerprint = owner.Fingerprint;
+        string validOwnerCard = vm.ReceivedOwnerCard;
+        vm.ReceivedOwnerCard = validOwnerCard.Insert(1, $"\"userId\":{JsonSerializer.Serialize(owner.UserId)},");
+        await vm.CertifyReceivedVolumeCommand.ExecuteAsync(null);
+        Assert.Empty(vm.CertifiedReceivedVolume);
+        Assert.Equal(0, observed.EnvelopeRequests);
+        vm.ReceivedOwnerCard = validOwnerCard;
         await vm.CertifyReceivedVolumeCommand.ExecuteAsync(null);
         Assert.Contains(volumeId.ToString("D"), vm.CertifiedReceivedVolume);
         Assert.Contains("未解錠", vm.CertifiedReceivedVolume);
         Assert.Equal(1, observed.EnvelopeRequests);
-        vm.ReceivedOwnerAccount = "";
+        heldEnvelope.HoldNext = true;
+        var stale = vm.CertifyReceivedVolumeCommand.ExecuteAsync(null);
+        try
+        {
+            await heldEnvelope.Entered.Task.WaitAsync(TimeSpan.FromSeconds(15));
+            vm.SelectedReceivedVolume = null;
+            vm.SelectedReceivedVolume = hint;
+            vm.ReceivedOwnerAccount = "";
+        }
+        finally { heldEnvelope.Release.TrySetResult(); }
+        await stale;
+        Assert.Equal(2, observed.EnvelopeRequests);
         Assert.Empty(vm.CertifiedReceivedVolume);
 
         observed.HoldNextPage = true;
@@ -71,5 +89,28 @@ public sealed partial class V8OwnerVolumeEndpointTests
         Assert.Empty(vm.ReceivedOwnerCard);
         Assert.Empty(vm.ReceivedOwnerFingerprint);
         Assert.Empty(vm.CertifiedReceivedVolume);
+    }
+
+    private sealed class HoldMobileReceivedEnvelope(HttpMessageHandler inner) : DelegatingHandler(inner)
+    {
+        public bool HoldNext { get; set; }
+        public TaskCompletionSource Entered { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public TaskCompletionSource Release { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
+        {
+            var response = await base.SendAsync(request, ct);
+            if (!HoldNext || request.RequestUri?.AbsolutePath.EndsWith("/key-envelope", StringComparison.Ordinal) != true)
+                return response;
+            HoldNext = false;
+            try
+            {
+                response.EnsureSuccessStatusCode();
+                Entered.TrySetResult();
+                await Release.Task.WaitAsync(TimeSpan.FromSeconds(20));
+                return response;
+            }
+            catch { response.Dispose(); throw; }
+        }
     }
 }

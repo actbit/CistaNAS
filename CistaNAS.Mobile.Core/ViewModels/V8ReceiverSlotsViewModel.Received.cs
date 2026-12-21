@@ -35,6 +35,7 @@ public sealed partial class V8ReceiverSlotsViewModel
     private void InvalidateReceivedCertification()
     {
         ++_receivedInputRevision;
+        if (CertifiedReceivedVolume.Length != 0) ReceivedStatus = "";
         CertifiedReceivedVolume = "";
     }
 
