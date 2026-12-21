@@ -12,6 +12,7 @@
     <PackageReference Include="ZXing.Net" Version="0.16.11" />
     <InternalsVisibleTo Include="CistaNAS.Tests" />
     <InternalsVisibleTo Include="CistaNAS.FileSystem" />
+    <InternalsVisibleTo Include="CistaNAS.Client" />
     <ProjectReference Include="..\CistaNAS.Shared\CistaNAS.Shared.csproj" />
   </ItemGroup>
 
