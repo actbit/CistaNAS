@@ -1,0 +1,33 @@
+<Window xmlns="https://github.com/avaloniaui"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        x:Class="CistaNAS.Client.Views.V8OwnerVolumesWindow"
+        Title="V8 所有ボリューム" Width="620" Height="680" MinWidth="400" MinHeight="480">
+    <ScrollViewer>
+        <StackPanel x:Name="Panel" Margin="18" Spacing="8">
+            <TextBlock FontWeight="Bold" Text="所有ボリュームを作成・選択" />
+            <TextBlock TextWrapping="Wrap" Text="受信スロットとは別です。控えてある導入 ID と自分の署名指紋を照合してください。" />
+            <StackPanel x:Name="TrustFields" Spacing="8">
+                <TextBox x:Name="Deployment" MaxLength="36" Watermark="導入 ID" />
+                <TextBox x:Name="Fingerprint" MaxLength="64" Watermark="自分の署名指紋（64桁）" />
+                <Button x:Name="Verify" Content="署名指紋を照合" Click="CheckPin" />
+            </StackPanel>
+            <StackPanel x:Name="OwnerActions" IsVisible="False" Spacing="8">
+                <TextBlock Text="既存の所有ボリューム" />
+                <StackPanel Orientation="Horizontal" Spacing="8">
+                    <Button x:Name="Refresh" Content="最初のページ" Click="Reload" />
+                    <Button x:Name="Next" Content="次のページ" Click="More" IsEnabled="False" />
+                </StackPanel>
+                <ListBox x:Name="VolumeIds" Height="116" SelectionMode="Single" />
+                <Button x:Name="OpenSave" Content="選択したボリュームにファイルを追加" Click="OpenSelected" />
+                <Separator />
+                <TextBlock FontWeight="Bold" Text="新規ボリューム" />
+                <TextBox x:Name="NewPassword" PasswordChar="*" MaxLength="1024" Watermark="新しいボリュームパスワード" />
+                <TextBox x:Name="ConfirmPassword" PasswordChar="*" MaxLength="1024" Watermark="もう一度入力" />
+                <Button x:Name="Prepare" Content="新規作成を準備" Click="PrepareClick" />
+                <SelectableTextBlock x:Name="Prepared" TextWrapping="Wrap" />
+                <Button x:Name="Commit" Content="確認して作成" Click="CommitClick" IsEnabled="False" />
+            </StackPanel>
+            <TextBlock x:Name="Status" TextWrapping="Wrap" />
+        </StackPanel>
+    </ScrollViewer>
+</Window>
