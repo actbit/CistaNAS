@@ -753,6 +753,25 @@ public sealed partial class V8OwnerVolumeEndpointTests
                         var verifiedOpaque = pending.VerifyOpaqueEnvelope(observedOrigin, serverCard,
                             expectedScope, envelope.Body, envelope.Signature);
                         Assert.Equal(envelope.Body, verifiedOpaque);
+                        var verifiedBytes = verifiedOpaque ?? throw new InvalidDataException("Fixture signature was not verified.");
+                        using var openedLogin = CancellationTokenSource.CreateLinkedTokenSource(loginLifetime.Token);
+                        var fileScope = new V8PinnedReadScope(file, 2);
+                        using (var opened = await receiverSession.OpenRecipientPinnedFileAsync(receiverBinding, received,
+                            fileScope, verifiedBytes, slotPassword, openedLogin.Token))
+                        {
+                            byte[] readBack = new byte[second.Length];
+                            Assert.Equal(second.Length, await opened.ReadAsync(0, readBack));
+                            Assert.Equal(SHA256.HashData(second), SHA256.HashData(readBack));
+                            byte[] crossing = new byte[9];
+                            Assert.Equal(9, await opened.ReadAsync(4092, crossing));
+                            Assert.Equal(second.AsSpan(4092, 9).ToArray(), crossing);
+                            openedLogin.Cancel();
+                            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => opened.ReadAsync(0, readBack).AsTask());
+                        }
+                        byte[] otherMetadata = verifiedBytes.ToArray();
+                        otherMetadata[0] ^= 1;
+                        await Assert.ThrowsAsync<InvalidDataException>(() => receiverSession.OpenRecipientPinnedFileAsync(
+                            receiverBinding, received, fileScope, otherMetadata, slotPassword, loginLifetime.Token));
                         if (Environment.GetEnvironmentVariable("CISTANAS_V8_NATIVE_RECIPIENT_FIXTURE") == "1")
                         {
                             // This test-only handoff uses the returning recipient's real HTTPS login,
