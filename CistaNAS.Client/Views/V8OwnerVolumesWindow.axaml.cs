@@ -1,0 +1,202 @@
+using System.Net;
+using System.Security.Cryptography;
+using System.Text;
+using Avalonia.Controls;
+using Avalonia.Interactivity;
+using Avalonia.Threading;
+using CistaNAS.Client.Api;
+using CistaNAS.Client.ViewModels;
+using CistaNAS.Shared.Crypto.V8;
+
+namespace CistaNAS.Client.Views;
+
+public partial class V8OwnerVolumesWindow : Window
+{
+    private static readonly UTF8Encoding Utf8 = new(false, true);
+    private readonly DesktopV8ReceiverSession? _session;
+    private readonly CancellationTokenSource _closed = new();
+    private readonly CancellationTokenSource? _linked;
+    private readonly CancellationTokenRegistration _logout;
+    private readonly CancellationToken _stop;
+    private V8OwnerVolumesSession? _owner;
+    private V8OwnerVolumeDraft? _pending;
+    private Guid? _cursor;
+    private bool _busy;
+
+    public V8OwnerVolumesWindow()
+    {
+        InitializeComponent();
+        _stop = _closed.Token;
+    }
+
+    internal V8OwnerVolumesWindow(DesktopV8ReceiverSession session) : this()
+    {
+        session.Lifetime.ThrowIfCancellationRequested();
+        _session = session;
+        _linked = CancellationTokenSource.CreateLinkedTokenSource(_stop, session.Lifetime);
+        _stop = _linked.Token;
+        _logout = session.Lifetime.Register(() => Dispatcher.UIThread.Post(() => { if (IsVisible) Close(); }));
+    }
+
+    protected override void OnClosed(EventArgs e)
+    {
+        _closed.Cancel();
+        _pending = null;
+        _owner = null;
+        _cursor = null;
+        ClearPasswords();
+        VolumeIds.ItemsSource = null;
+        Fingerprint.Text = Deployment.Text = Prepared.Text = Status.Text = "";
+        _logout.Dispose();
+        _linked?.Dispose();
+        _closed.Dispose();
+        base.OnClosed(e);
+    }
+
+    private async void CheckPin(object? sender, RoutedEventArgs e) => await Run(async () =>
+    {
+        if (_session is not { } session || session.State.Enrollment is not { } enrollment) return;
+        if (!Guid.TryParseExact(Deployment.Text?.Trim(), "D", out Guid id)
+            || id != session.State.DeploymentId
+            || !V8ContactIdentity.TryConfirmPin(enrollment.Card, id, session.State.UserId,
+                Fingerprint.Text?.Trim() ?? "", out var pin))
+        {
+            Status.Text = "導入 ID または署名指紋が一致しません。";
+            return;
+        }
+        _owner = session.Client.BindOwnerVolumes(session.State, id, pin!);
+        Fingerprint.Text = Deployment.Text = "";
+        TrustFields.IsVisible = false;
+        OwnerActions.IsVisible = true;
+        await LoadPage(null);
+    });
+
+    private async void Reload(object? sender, RoutedEventArgs e) => await Run(() => LoadPage(null));
+    private async void More(object? sender, RoutedEventArgs e) => await Run(() =>
+        _cursor is { } after ? LoadPage(after) : Task.CompletedTask);
+
+    private async Task LoadPage(Guid? after, Guid? include = null)
+    {
+        if (_session is not { } session || _owner is not { } owner) return;
+        var page = await session.Client.ListOwnerVolumesAsync(owner, after, ct: _stop);
+        _stop.ThrowIfCancellationRequested();
+        var ids = page?.VolumeIds.ToList() ?? [];
+        if (include is { } id && !ids.Contains(id)) ids.Insert(0, id);
+        VolumeIds.ItemsSource = ids;
+        VolumeIds.SelectedItem = include;
+        _cursor = page?.NextAfter;
+        Next.IsEnabled = _cursor.HasValue;
+        Status.Text = page is null ? "一覧を取得できませんでした。"
+            : ids.Count == 0 ? "所有ボリュームはありません。" : "";
+    }
+
+    private async void PrepareClick(object? sender, RoutedEventArgs e) => await Run(async () =>
+    {
+        if (_session is not { } session || _owner is not { } owner || _pending is not null) return;
+        byte[] secret = [], check = [];
+        try
+        {
+            secret = Utf8.GetBytes(NewPassword.Text ?? "");
+            check = Utf8.GetBytes(ConfirmPassword.Text ?? "");
+            ClearPasswords();
+            if (secret.Length == 0 || !CryptographicOperations.FixedTimeEquals(secret, check))
+            {
+                Status.Text = "パスワードを2回、同じ内容で入力してください。";
+                return;
+            }
+            var draft = await Task.Run(() => session.Client.PrepareOwnerVolume(owner, Guid.NewGuid(), secret), _stop);
+            _stop.ThrowIfCancellationRequested();
+            _pending = draft;
+            Prepared.Text = $"未作成のボリューム ID: {draft.VolumeId:D}";
+            Commit.Content = "確認して作成";
+            Status.Text = "この時点ではサーバーに送信していません。";
+            SetDraftState();
+        }
+        finally
+        {
+            if (!_stop.IsCancellationRequested) ClearPasswords();
+            CryptographicOperations.ZeroMemory(secret);
+            CryptographicOperations.ZeroMemory(check);
+        }
+    });
+
+    private async void CommitClick(object? sender, RoutedEventArgs e) => await Run(async () =>
+    {
+        if (_session is not { } session || _owner is not { } owner || _pending is not { } draft) return;
+        var result = await session.Client.CreateOwnerVolumeAsync(owner, draft, _stop);
+        _stop.ThrowIfCancellationRequested();
+        if (result == V8OwnerVolumeCreation.Conflict)
+        {
+            _pending = null;
+            Prepared.Text = "";
+            Status.Text = "作成が拒否されました。アカウントと接続先を確認してください。";
+            SetDraftState();
+            return;
+        }
+        await session.Client.ConfirmCreatedOwnerVolumeAsync(owner, draft, _stop);
+        _stop.ThrowIfCancellationRequested();
+        _pending = null;
+        Prepared.Text = $"作成済みボリューム ID: {draft.VolumeId:D}";
+        SetDraftState();
+        try { await LoadPage(null, draft.VolumeId); }
+        catch (Exception e) when (MainViewModel.IsV8SessionFailure(e) && !_stop.IsCancellationRequested)
+        {
+            // Confirmed independently. Don't re-submit the create just to refresh discovery.
+            VolumeIds.ItemsSource = new[] { draft.VolumeId };
+            VolumeIds.SelectedItem = draft.VolumeId;
+            _cursor = null;
+            Next.IsEnabled = false;
+        }
+        _stop.ThrowIfCancellationRequested();
+        Status.Text = "作成と読み戻しを確認しました。";
+    });
+
+    private async void OpenSelected(object? sender, RoutedEventArgs e) => await Run(async () =>
+    {
+        if (_session is not { } session || _owner is not { } owner
+            || VolumeIds.SelectedItem is not Guid id || _pending is not null) return;
+        var volume = await session.Client.ReadOwnOwnerVolumeAsync(owner, id, _stop);
+        _stop.ThrowIfCancellationRequested();
+        if (volume is null)
+        {
+            Status.Text = "利用できないボリュームです。一覧を更新してください。";
+            return;
+        }
+        // The password is not carried between windows. Opening this dialog does not unlock the volume.
+        await new V8OwnerSaveWindow(session.Client, owner, volume, _stop).ShowDialog(this);
+    });
+
+    private async Task Run(Func<Task> action)
+    {
+        if (_busy || _stop.IsCancellationRequested || _session is null) return;
+        _busy = true;
+        Panel.IsEnabled = false;
+        try { await action(); }
+        catch (Exception e) when (MainViewModel.IsV8SessionFailure(e))
+        {
+            if (!_stop.IsCancellationRequested)
+            {
+                if (_pending is not null)
+                {
+                    Commit.Content = "同じ作成を再試行";
+                    Status.Text = "結果を確認できません。同じボリューム ID と内容だけを再送できます。";
+                }
+                else Status.Text = "操作を完了できませんでした。接続とログインを確認してください。";
+            }
+        }
+        finally
+        {
+            _busy = false;
+            if (!_stop.IsCancellationRequested) Panel.IsEnabled = true;
+        }
+    }
+
+    private void ClearPasswords() => NewPassword.Text = ConfirmPassword.Text = "";
+
+    private void SetDraftState()
+    {
+        bool canPrepare = _pending is null;
+        Prepare.IsEnabled = OpenSave.IsEnabled = NewPassword.IsEnabled = ConfirmPassword.IsEnabled = canPrepare;
+        Commit.IsEnabled = !canPrepare;
+    }
+}
