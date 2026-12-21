@@ -781,10 +781,33 @@ public sealed partial class V8OwnerVolumeEndpointTests
                                 key, uiChunks, loginLifetime.Token,
                                 verifiedOpaque ?? throw new InvalidDataException("Fixture signature was not verified."));
                             Assert.Empty(uiChunks);
-                            await NativeV8RecipientViewerFixtureApp.RunAsync(uiReader, second, ownerWindow =>
-                                NativeV8ReceivedSharesFixture.RunAsync(ownerWindow,
+                            Guid ownerUiSlot = Guid.NewGuid();
+                            byte[] ownerUiSalt = V8SlotIdentity.CreateSalt();
+                            byte[] ownerUiPublic = V8SlotIdentity.DerivePublicKey(slotPassword, ownerUiSalt, 1, ownerUiSlot, otherId);
+                            var ownerUiPolicy = new V8SlotPolicy(deployment, ownerUiSlot, otherId, SHA256.HashData(ownerUiPublic),
+                                ownerUiSalt, 1, 1, 1, [ownerPin]);
+                            var ownerUiProof = V8CommunicationIdentity.SignPolicy(recipientCommunication, receiverEnrollment.Salt,
+                                receiverEnrollment.DerivationVersion, deployment, recipientPin, ownerUiPolicy);
+                            Assert.Equal(V8ReceiverSlotCreation.Created, await receiverSession.CreateReceiverSlotAsync(receiverBinding,
+                                new V8ReceiverSlotRegistration(ownerUiPolicy, ownerUiProof.Signature, ownerUiPublic, ownerUiProof.UserSet)));
+                            await NativeV8RecipientViewerFixtureApp.RunAsync(uiReader, second, async ownerWindow =>
+                            {
+                                await NativeV8ReceivedSharesFixture.RunAsync(ownerWindow,
                                     new CistaNAS.Client.ViewModels.DesktopV8ReceiverSession(
-                                        receiverSession, receiverIdentity, loginLifetime.Token), slotId, volume, ownerEnrollment.Card));
+                                        receiverSession, receiverIdentity, loginLifetime.Token), slotId, volume, ownerEnrollment.Card);
+                                await NativeV8OwnerShareFixture.RunAsync(ownerWindow, origin, ownerToken, NewHandler,
+                                    ownerEnrollment.Card, receiverEnrollment.Card, volume, ownerUiSlot,
+                                    System.Text.Encoding.UTF8.GetString(password), System.Text.Encoding.UTF8.GetString(ownerCommunication));
+                            });
+                            var uiScope = new V8SlotGroupKeyScope(deployment, ownerUiSlot, volume, ownerId, 1, 1,
+                                V8SlotSignatures.GetPolicyDigest(ownerUiPolicy));
+                            var uiSlot = Assert.IsType<V8ReceiverSlotRegistration>(
+                                await receiverSession.ReadReceiverSlotAsync(receiverBinding, ownerUiSlot));
+                            var uiReceived = Assert.IsType<CistaNasV8SigningIdentityClient.V8ReceivedKey>(
+                                await receiverSession.ReadReceivedKeyAsync(receiverBinding, uiScope, uiSlot, ownerPin));
+                            byte[] uiKey = receiverSession.OpenReceivedKey(receiverBinding, uiReceived, slotPassword);
+                            try { Assert.True(CryptographicOperations.FixedTimeEquals(expectedKey.Borrow(), uiKey)); }
+                            finally { CryptographicOperations.ZeroMemory(uiKey); }
                             Assert.Equal(new[] { 0, 1 }, uiChunks);
                             Console.WriteLine("V8 returning recipient: native Viewer rendered all 4133 verified bytes read over HTTPS.");
                         }
