@@ -89,6 +89,31 @@ public sealed partial class CistaNasV8SigningIdentityClient
         return new(scope, volumeId, target.SlotId, body);
     }
 
+    /// <summary>Prepares an owner share from the password envelope read for the chosen volume
+    /// and a separately verified recipient target. Only the sealed draft leaves this operation.
+    /// Invoke off the UI thread; the caller owns and clears both passphrase buffers and must
+    /// supply the active screen/login lifetime. Send the draft only as a separate explicit action.
+    /// </summary>
+    public V8OwnerDeliveryDraft PreparePasswordOwnerDelivery(V8OwnerVolumesSession scope, Guid volumeId,
+        V8OwnOwnerVolume ownerVolume, V8VerifiedShareTarget target, ReadOnlySpan<byte> volumePassphraseUtf8,
+        ReadOnlySpan<byte> communicationPassphraseUtf8, CancellationToken lifetime)
+    {
+        ArgumentNullException.ThrowIfNull(ownerVolume);
+        ArgumentNullException.ThrowIfNull(target);
+        var expected = GetExpectedOwnerScope(scope, volumeId);
+        if (ownerVolume.Scope != expected || !ReferenceEquals(scope, target.Owner))
+            throw new ArgumentException("The selected V8 volume or recipient belongs to another scope.");
+        if (!lifetime.CanBeCanceled)
+            throw new ArgumentException("A cancellable V8 sharing operation is required.", nameof(lifetime));
+        lifetime.ThrowIfCancellationRequested();
+
+        using var key = V8OwnerPasswordBootstrap.Open(expected, ownerVolume.PasswordWrap, volumePassphraseUtf8);
+        lifetime.ThrowIfCancellationRequested();
+        var draft = PrepareOwnerDelivery(scope, volumeId, target, key.Borrow(), communicationPassphraseUtf8);
+        lifetime.ThrowIfCancellationRequested();
+        return draft;
+    }
+
     public async Task<V8OwnerDeliveryResult> SendOwnerDeliveryAsync(V8OwnerVolumesSession scope, V8OwnerDeliveryDraft draft,
         CancellationToken ct = default)
     {
