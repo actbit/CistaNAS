@@ -15,6 +15,7 @@
                 <Button Content="照合して管理を開始" Click="ConnectClick" />
             </StackPanel>
             <StackPanel x:Name="ManagementPanel" Spacing="6" IsVisible="False">
+                <TextBlock Text="受け取りスロットの設定のみ利用できます。V8 の共有ファイルの閲覧・マウントにはまだ対応していません。" TextWrapping="Wrap" />
                 <TextBlock FontWeight="Bold" Text="登録済みスロット" />
                 <ItemsControl x:Name="SlotRows" />
                 <StackPanel Orientation="Horizontal" Spacing="8">

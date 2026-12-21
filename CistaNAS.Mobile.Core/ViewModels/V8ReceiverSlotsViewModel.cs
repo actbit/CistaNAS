@@ -11,8 +11,16 @@ using CommunityToolkit.Mvvm.Input;
 
 namespace CistaNAS.Mobile.Core.ViewModels;
 
-public sealed partial class V8ReceiverSlotsViewModel(AppServices app) : SessionViewModelBase
+public sealed partial class V8ReceiverSlotsViewModel : SessionViewModelBase
 {
+    private readonly AppServices app;
+    private readonly Func<V8EnrollmentSession?> _openScope;
+
+    public V8ReceiverSlotsViewModel(AppServices app) : this(app, app.Session.OpenV8EnrollmentSession) { }
+
+    internal V8ReceiverSlotsViewModel(AppServices app, Func<V8EnrollmentSession?> openScope)
+        => (this.app, _openScope) = (app, openScope);
+
     private static readonly UTF8Encoding StrictUtf8 = new(false, true);
     private static readonly JsonSerializerOptions ContactJson = new(JsonSerializerDefaults.Web)
     {
@@ -35,6 +43,7 @@ public sealed partial class V8ReceiverSlotsViewModel(AppServices app) : SessionV
     public ObservableCollection<V8ReceiverSlotSummary> Slots { get; } = [];
     [ObservableProperty] private bool _available;
     [ObservableProperty] private bool _isBound;
+    [ObservableProperty] private bool _slotListReady;
     [ObservableProperty] private bool _hasDraft;
     [ObservableProperty] private bool _hasNextPage;
     [ObservableProperty] private string _serverAddress = "";
@@ -56,7 +65,7 @@ public sealed partial class V8ReceiverSlotsViewModel(AppServices app) : SessionV
         await RunSessionBusyAsync(async () =>
         {
             using var operation = BeginOperation(app, CancellationToken.None);
-            if (app.Session.OpenV8EnrollmentSession() is not { } scope)
+            if (_openScope() is not { } scope)
                 return;
             _scope = scope;
             var ui = SynchronizationContext.Current;
@@ -216,6 +225,7 @@ public sealed partial class V8ReceiverSlotsViewModel(AppServices app) : SessionV
                 return;
             }
             foreach (var item in page.Slots) Slots.Add(item);
+            SlotListReady = true;
             _offset = offset;
             _nextOffset = page.NextOffset;
             HasNextPage = _nextOffset is not null;
@@ -230,7 +240,7 @@ public sealed partial class V8ReceiverSlotsViewModel(AppServices app) : SessionV
         _draft = null;
         _offset = 0;
         _nextOffset = null;
-        Available = IsBound = HasDraft = HasNextPage = false;
+        Available = IsBound = SlotListReady = HasDraft = HasNextPage = false;
         SelfDeployment = SelfAccount = SelfFingerprint = ServerAddress = Status = "";
         OwnerCard = OwnerAccount = OwnerFingerprint = "";
         SlotPassphrase = SlotConfirmation = CommunicationPassphrase = "";

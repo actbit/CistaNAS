@@ -64,6 +64,36 @@ public sealed class DesktopV8ReceiverSessionTests
     }
 
     [Fact]
+    public async Task ReceiverSetupAvailabilityAndSessionEndImmediatelyOnLogout()
+    {
+        var enrollment = MakeEnrollment();
+        var ready = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var wire = new Wire((request, _) => Task.FromResult(request.RequestUri!.AbsolutePath switch
+        {
+            "/api/v8/signing-identity" => Json(new { deploymentId = Deployment, userId = "stable-user", enrollment }),
+            "/api/v8/receiver-slots" => Json(new V8ReceiverSlotPage([], null)),
+            _ => throw new InvalidOperationException("Only receiver setup calls are permitted."),
+        }));
+        var model = MakeModel((origin, bearer) => new(origin, bearer, wire));
+        model.PropertyChanged += (_, args) =>
+        {
+            if (args.PropertyName == nameof(MainViewModel.CanManageV8ReceiverSlots) && model.CanManageV8ReceiverSlots)
+                ready.TrySetResult();
+        };
+
+        await model.LoginCommand.ExecuteAsync(null);
+        await ready.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        var session = Assert.IsType<DesktopV8ReceiverSession>(model.CurrentV8ReceiverSession);
+
+        await model.LogoutCommand.ExecuteAsync(null);
+
+        Assert.False(model.CanManageV8ReceiverSlots);
+        Assert.Null(model.CurrentV8ReceiverSession);
+        Assert.True(session.Lifetime.IsCancellationRequested);
+        await Assert.ThrowsAsync<ObjectDisposedException>(() => session.Client.GetOwnAsync());
+    }
+
+    [Fact]
     public async Task CleartextLoginNeverConstructsV8Transport()
     {
         int opened = 0;
