@@ -1,0 +1,23 @@
+name: Validate offline password-wrap import plan
+on:
+  push:
+    branches: [qa/rotation-legacy-import-plan-b104d21]
+permissions:
+  contents: read
+jobs:
+  import-plan:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: b104d21b548fe83946bff51fac640aac28d3b739
+          persist-credentials: false
+      - uses: actions/setup-dotnet@a98b56852c35b8e3190ac28c8c2271da59106c68
+        with:
+          global-json-file: global.json
+      - name: Verify import rejection and SQLite password publication regressions
+        shell: bash
+        run: |
+          test "$(git rev-parse HEAD)" = 'b104d21b548fe83946bff51fac640aac28d3b739'
+          dotnet test CistaNAS.StorageTests/CistaNAS.StorageTests.csproj -c Release --filter 'FullyQualifiedName~ServerVolumePasswordWrapImportPlanTests|FullyQualifiedName~ServerVolumePasswordPublisherTests' --logger 'console;verbosity=normal'
