@@ -625,6 +625,7 @@ if (cista.V8.EnrollmentEnabled)
     app.MapV8SigningIdentity(cista.V8.DeploymentId);
 if (cista.V8.ReceiverSlotManagementEnabled)
     app.MapV8ReceiverSlots(cista.V8.DeploymentId);
+app.MapConfiguredV8PasswordVault(cista.V8);
 
 // ---- /dav : WebDAV ----
 var dav = app.MapGroup("/dav/{volumeName}")

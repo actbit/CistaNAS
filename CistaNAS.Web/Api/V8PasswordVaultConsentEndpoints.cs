@@ -1,4 +1,5 @@
 using System.Text.Json.Serialization;
+using CistaNAS.Web.Configuration;
 using CistaNAS.Web.Identity;
 using CistaNAS.Web.Services.V8;
 using Microsoft.AspNetCore.Authentication.JwtBearer;
@@ -8,12 +9,21 @@ using Microsoft.AspNetCore.Mvc;
 
 namespace CistaNAS.Web.Api;
 
-/// <summary>Dormant metadata-only contract. Never exchanges passwords, envelopes, or unlock state.</summary>
+/// <summary>Metadata-only consent. Never exchanges passwords, envelopes, or unlock state.</summary>
 internal static class V8PasswordVaultConsentEndpoints
 {
     internal const string Path = "/api/v8/password-vault/consent";
 
-    internal static void MapV8PasswordVaultConsent(this IEndpointRouteBuilder app, Guid deploymentId)
+    internal static void MapConfiguredV8PasswordVault(this IEndpointRouteBuilder app, V8Options options)
+    {
+        if (!options.PasswordVaultEnabled)
+            return;
+
+        app.MapV8PasswordVaultConsent(options.DeploymentId);
+        app.MapV8PasswordVaultEnvelope(options.DeploymentId);
+    }
+
+    private static void MapV8PasswordVaultConsent(this IEndpointRouteBuilder app, Guid deploymentId)
     {
         if (deploymentId == Guid.Empty)
             throw new ArgumentException("A configured V8 deployment is required.", nameof(deploymentId));

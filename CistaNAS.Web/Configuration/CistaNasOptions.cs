@@ -71,11 +71,13 @@ public sealed class E2eeCatalogCacheOptions
     public string RedisKeyPrefix { get; set; } = "cistanas:e2ee-catalog:v1";
 }
 
-/// <summary>Initial public signing identity enrollment only; does not activate V8 volumes.</summary>
+/// <summary>Opt-in server features that do not activate V8 volumes.</summary>
 public sealed class V8Options
 {
     public bool EnrollmentEnabled { get; set; }
     public bool ReceiverSlotManagementEnabled { get; set; }
+    /// <summary>Mounts the optional vault API; every account still starts disabled.</summary>
+    public bool PasswordVaultEnabled { get; set; }
     /// <summary>Stable operator-assigned deployment ID, shared by every node and preserved on recovery.</summary>
     public Guid DeploymentId { get; set; }
 }

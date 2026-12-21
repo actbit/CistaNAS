@@ -9,7 +9,7 @@ using Microsoft.AspNetCore.Mvc;
 
 namespace CistaNAS.Web.Api;
 
-/// <summary>Fixture-only opaque sync. Never accepts a passphrase or opens vault data.</summary>
+/// <summary>Opaque vault sync. Never accepts a passphrase or opens vault data.</summary>
 internal static class V8PasswordVaultEnvelopeEndpoints
 {
     internal const string Path = "/api/v8/password-vault/envelope";
