@@ -17,6 +17,10 @@ jobs:
       - uses: actions/setup-dotnet@a98b56852c35b8e3190ac28c8c2271da59106c68
         with:
           global-json-file: global.json
+      - uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961
+        with:
+          distribution: microsoft
+          java-version: '21'
       - name: Compose approved heads and provision Android SDK
         shell: bash
         run: |
@@ -31,9 +35,13 @@ jobs:
           git rev-parse HEAD^{tree}
           test -c /dev/kvm
           sudo chmod 666 /dev/kvm
-          sdkmanager 'platform-tools' 'emulator' 'system-images;android-35;google_apis;x86_64'
-          echo no | avdmanager create avd --force --name receiver_fixture -k 'system-images;android-35;google_apis;x86_64'
-          dotnet workload restore CistaNAS.Mobile/CistaNAS.Mobile.csproj
+          manager=$(find "$ANDROID_HOME/cmdline-tools" -type f -path '*/bin/sdkmanager' | sort -V | tail -n1)
+          test -x "$manager"
+          sdk_bin=$(dirname "$manager")
+          printf '%s\n' "$ANDROID_HOME/platform-tools" "$ANDROID_HOME/emulator" >> "$GITHUB_PATH"
+          "$manager" --sdk_root="$ANDROID_HOME" 'platform-tools' 'emulator' 'system-images;android-35;google_apis;x86_64'
+          echo no | "$sdk_bin/avdmanager" create avd --force --name receiver_fixture -k 'system-images;android-35;google_apis;x86_64'
+          dotnet workload install android --skip-manifest-update
       - name: Build disposable fixture runner and Android instrumented smoke
         shell: bash
         run: |
@@ -97,9 +105,9 @@ jobs:
                       var config = JsonDocument.Parse(Convert.FromBase64String(Input("qaPublic")));
                       string card = config.RootElement.GetProperty("owner").GetRawText();
                       string expectedOwner = config.RootElement.GetProperty("owner").GetProperty("userId").GetString()!;
-                      await Wait(() => App.Services is not null && Application.Current?.ApplicationLifetime is ISingleViewApplicationLifetime);
+                      await Wait(() => App.Services is not null && Avalonia.Application.Current?.ApplicationLifetime is ISingleViewApplicationLifetime);
                       var services = App.Services!;
-                      var lifetime = (ISingleViewApplicationLifetime)Application.Current!.ApplicationLifetime!;
+                      var lifetime = (ISingleViewApplicationLifetime)Avalonia.Application.Current!.ApplicationLifetime!;
                       stage = "actual-https-login";
                       services.Session.ConfigureServer("https://localhost:25443/");
                       services.Session.SetToken(await services.Session.Api.LoginAsync("admin", Input("qaAccount")));
@@ -234,7 +242,7 @@ jobs:
           CS
           dotnet build .android-receiver-fixture/Fixture.csproj -c Release
           dotnet build CistaNAS.Web/CistaNAS.Web.csproj -c Release
-          dotnet build CistaNAS.Mobile/CistaNAS.Mobile.csproj -c Debug -p:RuntimeIdentifier=android-x64 -p:AndroidUseLatestPlatformSdk=false -p:EmbedAssembliesIntoApk=true
+          dotnet build CistaNAS.Mobile/CistaNAS.Mobile.csproj -c Debug -r android-x64 -p:AndroidSdkDirectory="$ANDROID_HOME" -p:JavaSdkDirectory="$JAVA_HOME" -p:AcceptAndroidSdkLicenses=true -p:EmbedAssembliesIntoApk=true
       - name: Actual Android emulator with HTTPS slot and DocumentsUI
         shell: bash
         run: |
