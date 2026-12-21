@@ -24,6 +24,23 @@ internal static class V8PinnedFileReadEndpoints
         var routes = app.MapGroup("/api/v8").RequireRateLimiting("api")
             .RequireAuthorization(new AuthorizeAttribute { AuthenticationSchemes = JwtBearerDefaults.AuthenticationScheme });
 
+        routes.MapGet("/receiver-slots/{slotId:guid}/volumes/{volumeId:guid}/files", async (
+            Guid slotId, Guid volumeId, int epoch, int? offset, int? limit, HttpContext ctx,
+            UserManager<ApplicationUser> users, AppDbContext db) =>
+        {
+            ctx.Response.Headers.CacheControl = "no-store";
+            if (!ctx.Request.IsHttps) return Results.BadRequest(new { code = "v8_https_required" });
+            var account = await V8SigningIdentityEndpoints.ResolveCurrentAccountAsync(users, ctx);
+            if (account is null) return Results.Unauthorized();
+            int start = offset ?? 0, count = limit ?? 32;
+            if (slotId == Guid.Empty || volumeId == Guid.Empty || epoch < 1
+                || start is < 0 or > V8VolumeSlotRegistry.MaxFileHintOffset || count is < 1 or > 64)
+                return Results.BadRequest(new { code = "v8_received_file_page_invalid" });
+            // A syntactically valid but inaccessible volume is indistinguishable from an empty page.
+            return Results.Ok(await new V8VolumeSlotRegistry(db).ListReceivedFileHintsAsync(deploymentId,
+                account.Id, slotId, volumeId, epoch, start, count, ctx.RequestAborted));
+        });
+
         routes.MapGet("/owner" + file, (Guid volumeId, Guid fileId, int epoch, long generation,
                 HttpContext ctx, UserManager<ApplicationUser> users, AppDbContext db) =>
             ReadAsync(ctx, users, db, new(deploymentId, volumeId, fileId, epoch), generation, null, null));
