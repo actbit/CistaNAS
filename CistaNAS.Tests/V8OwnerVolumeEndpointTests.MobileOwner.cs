@@ -1,0 +1,105 @@
+using System.Net;
+using CistaNAS.Client.Api;
+using CistaNAS.Mobile.Core.Services;
+using CistaNAS.Mobile.Core.ViewModels;
+
+namespace CistaNAS.Tests;
+
+public sealed partial class V8OwnerVolumeEndpointTests
+{
+    private static async Task VerifyMobileOwnerVolumesAsync(Uri origin, string token, Guid deployment,
+        string owner, string fingerprint, Func<HttpMessageHandler> transport, string password)
+    {
+        using var observed = new MobileOwnerCreateReplyLoss(transport());
+        using var mobile = new AppServices(new MemorySecureKeyStore(), new MemoryAppSettings(), new RecordingFileViewer());
+        mobile.Session.ConfigureServer(origin.AbsoluteUri);
+        mobile.Session.SetToken(token);
+        using var vm = new V8OwnerVolumesViewModel(mobile, () =>
+            new V8EnrollmentSession(mobile.Session, origin, mobile.Session.AuthenticationVersion,
+                new CistaNasV8SigningIdentityClient(origin, token, observed)));
+        var ready = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        vm.PropertyChanged += (_, args) =>
+        {
+            if (args.PropertyName == nameof(vm.IsBusy) && !vm.IsBusy) ready.TrySetResult();
+        };
+        mobile.Navigation.NavigateToRoot(vm);
+        await ready.Task.WaitAsync(TimeSpan.FromSeconds(15));
+        Assert.True(vm.Available, vm.Error);
+        vm.Deployment = deployment.ToString("D");
+        vm.Fingerprint = (fingerprint[0] == '0' ? "1" : "0") + fingerprint[1..];
+        await vm.ConfirmPinCommand.ExecuteAsync(null);
+        Assert.False(vm.IsBound);
+        Assert.Empty(vm.VolumeIds);
+        vm.Fingerprint = fingerprint;
+        await vm.ConfirmPinCommand.ExecuteAsync(null);
+        Assert.True(vm.IsBound, vm.Error);
+
+        vm.Password = password;
+        vm.Confirmation = "wrong-synthetic-confirmation";
+        await vm.PrepareCommand.ExecuteAsync(null);
+        Assert.False(vm.HasDraft);
+        Assert.Empty(vm.Password);
+        Assert.Empty(vm.Confirmation);
+        vm.Password = vm.Confirmation = password;
+        await vm.PrepareCommand.ExecuteAsync(null);
+        Assert.True(vm.HasDraft, vm.Error);
+        Assert.Equal(0, observed.Writes);
+        Assert.Empty(vm.Password);
+        Assert.Empty(vm.Confirmation);
+        await vm.CreateCommand.ExecuteAsync(null);
+        Assert.True(vm.HasDraft);
+        Assert.Equal(1, observed.Writes);
+        var newId = Assert.IsType<Guid>(observed.VolumeId);
+        Assert.DoesNotContain(newId, vm.VolumeIds);
+        await vm.CreateCommand.ExecuteAsync(null);
+        Assert.False(vm.HasDraft, vm.Error);
+        Assert.Equal((Guid?)newId, vm.SelectedId);
+        Assert.Contains(newId, vm.VolumeIds);
+        Assert.Equal(2, observed.Writes);
+        await vm.VerifySelectedCommand.ExecuteAsync(null);
+        Assert.Contains("未マウント", vm.Status);
+        using var independent = new CistaNasV8SigningIdentityClient(origin, token, transport());
+        var state = Assert.IsType<V8OwnSigningIdentity>(await independent.GetOwnAsync());
+        var bound = independent.BindOwnerVolumes(state, deployment, new(owner, fingerprint));
+        var volume = Assert.IsType<V8OwnOwnerVolume>(await independent.ReadOwnOwnerVolumeAsync(bound, newId));
+        byte[] entered = System.Text.Encoding.UTF8.GetBytes(password);
+        try
+        {
+            using var opened = CistaNAS.Shared.Crypto.V8.V8OwnerPasswordBootstrap.Open(volume.Scope, volume.PasswordWrap, entered);
+            Assert.Equal(32, opened.Borrow().Length);
+        }
+        finally { System.Security.Cryptography.CryptographicOperations.ZeroMemory(entered); }
+        mobile.Navigation.NavigateToRoot(new ConnectViewModel(mobile));
+        Assert.Empty(vm.VolumeIds);
+        Assert.Empty(vm.Fingerprint);
+        Assert.Null(vm.SelectedId);
+        Assert.False(vm.Available);
+    }
+
+    private sealed class MobileOwnerCreateReplyLoss(HttpMessageHandler inner) : DelegatingHandler(inner)
+    {
+        public int Writes { get; private set; }
+        public Guid? VolumeId { get; private set; }
+        private byte[]? _initial;
+        protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
+        {
+            var path = request.RequestUri?.AbsolutePath;
+            if (request.Method != HttpMethod.Put || path?.StartsWith("/api/v8/owner/volumes/", StringComparison.Ordinal) != true)
+                return await base.SendAsync(request, ct);
+            var id = Guid.Parse(path.Split('/')[^1]);
+            var bytes = await request.Content!.ReadAsByteArrayAsync(ct);
+            var response = await base.SendAsync(request, ct);
+            if (++Writes == 1)
+            {
+                using (response) Assert.Equal(HttpStatusCode.Created, response.StatusCode);
+                _initial = bytes;
+                VolumeId = id;
+                throw new HttpRequestException("Synthetic loss of the real HTTP201 response.");
+            }
+            Assert.Equal((Guid?)id, VolumeId);
+            Assert.Equal(_initial, bytes);
+            Assert.Equal(HttpStatusCode.NoContent, response.StatusCode);
+            return response;
+        }
+    }
+}
