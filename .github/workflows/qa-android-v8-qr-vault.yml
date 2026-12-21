@@ -66,7 +66,7 @@ jobs:
           assert t.count('base.OnCreate(savedInstanceState);')==1
           p.write_text(t.replace('base.OnCreate(savedInstanceState);','base.OnCreate(savedInstanceState);\n        if (Intent?.GetBooleanExtra("qaNativeV8", false) == true)\n            Avalonia.Threading.Dispatcher.UIThread.Post(() => _ = Testing.QaV8Slot.RunAsync(this));'))
           PY
-          cat > CistaNAS.Mobile/Testing/QaV8Slot.cs <<'CS'
+          cat > CistaNAS.Mobile/QaV8Slot.cs <<'CS'
           using System.Text.Json;
           using Avalonia;
           using Avalonia.Automation.Peers;
@@ -234,7 +234,7 @@ jobs:
           CS
           dotnet build .android-receiver-fixture/Fixture.csproj -c Release
           dotnet build CistaNAS.Web/CistaNAS.Web.csproj -c Release
-          dotnet build CistaNAS.Mobile/CistaNAS.Mobile.csproj -c Debug -p:RuntimeIdentifier=android-x64 -p:AndroidUseLatestPlatformSdk=false -p:EnableAndroidSmokeTests=true -p:EmbedAssembliesIntoApk=true
+          dotnet build CistaNAS.Mobile/CistaNAS.Mobile.csproj -c Debug -p:RuntimeIdentifier=android-x64 -p:AndroidUseLatestPlatformSdk=false -p:EmbedAssembliesIntoApk=true
       - name: Actual Android emulator with HTTPS slot and DocumentsUI
         shell: bash
         run: |
@@ -295,7 +295,7 @@ jobs:
           test "$(adb shell getprop ro.product.cpu.abi | tr -d '\r')" = x86_64
           adb shell input keyevent 82
           adb reverse tcp:25443 tcp:25443
-          apk=$(find CistaNAS.Mobile/bin/Debug/smoke -name '*-Signed.apk' | head -n 1)
+          apk=$(find CistaNAS.Mobile/bin/Debug -name '*-Signed.apk' | head -n 1)
           test -f "$apk"
           adb install "$apk"
           adb push "$state/qa-owner.png" /sdcard/Download/qa-owner.png
