@@ -1,0 +1,123 @@
+name: Disposable E2E-168 live browser stream lock QA
+on:
+  push:
+    branches: [qa/e2e-168-web-stream-lock-1c94c51]
+permissions:
+  contents: read
+jobs:
+  real-preview-lock:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 18
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 1c94c5174467e358c6c252cffd656fcb7216962b
+          persist-credentials: false
+      - uses: actions/setup-dotnet@a98b56852c35b8e3190ac28c8c2271da59106c68
+        with:
+          global-json-file: global.json
+      - name: Generate fixture and add one real browser test
+        shell: bash
+        run: |
+          test "$(git rev-parse HEAD)" = '1c94c5174467e358c6c252cffd656fcb7216962b'
+          if ! command -v ffmpeg >/dev/null; then
+            opts=(-o Dir::Etc::sourcelist=/etc/apt/sources.list.d/ubuntu.sources -o Dir::Etc::sourceparts=-)
+            sudo apt-get "${opts[@]}" update -qq
+            sudo apt-get "${opts[@]}" install -y ffmpeg
+          fi
+          ffmpeg -hide_banner -loglevel error -f lavfi -i 'testsrc2=size=128x96:rate=20' -t 6 -c:v libvpx -pix_fmt yuv420p "$RUNNER_TEMP/e2e168.webm"
+          echo "CISTA_E2E168_VIDEO=$RUNNER_TEMP/e2e168.webm" >> "$GITHUB_ENV"
+          cat > CistaNAS.PlaywrightTests/LiveStreamLockE2e168.cs <<'CS'
+          using System.Net.Http.Headers;
+          using System.Net.Http.Json;
+          using System.Text.Json;
+          using Microsoft.Playwright;
+          
+          namespace CistaNAS.PlaywrightTests;
+          
+          public partial class E2eeBrowserTests
+          {
+              [Fact]
+              public async Task E2E168_LockedServerVolumeDoesNotServeNewPreviewBytes()
+              {
+                  string volume = $"pw-lock-{Guid.NewGuid():N}";
+                  string path = Environment.GetEnvironmentVariable("CISTA_E2E168_VIDEO")
+                      ?? throw new InvalidOperationException("Disposable WebM fixture is required.");
+                  byte[] video = await File.ReadAllBytesAsync(path);
+                  string route = $"/api/v1/volumes/{volume}";
+                  using var client = new HttpClient(new HttpClientHandler
+                  {
+                      ServerCertificateCustomValidationCallback = (_,_,_,_) => true,
+                  }) { BaseAddress = new Uri(fixture.BaseUrl) };
+                  client.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", fixture.Token);
+                  using var created = await client.PostAsJsonAsync("/api/v1/volumes", new
+                  {
+                      name = volume, username = PlaywrightWebAppFixture.Username, password = PlaywrightWebAppFixture.Password, encrypted = true,
+                  });
+                  Assert.True(created.IsSuccessStatusCode, $"create {(int)created.StatusCode}");
+                  var shape = await created.Content.ReadFromJsonAsync<JsonElement>();
+                  if (!shape.TryGetProperty("isMounted", out var mounted) || !mounted.GetBoolean())
+                  {
+                      using var mount = await client.PostAsJsonAsync(route+"/mount", new { password = PlaywrightWebAppFixture.Password });
+                      Assert.True(mount.IsSuccessStatusCode, $"mount {(int)mount.StatusCode}");
+                  }
+                  using var media = new ByteArrayContent(video);
+                  media.Headers.ContentType = new MediaTypeHeaderValue("application/octet-stream");
+                  using var uploaded = await client.PutAsync($"/api/v1/files/{volume}/history.webm", media);
+                  Assert.True(uploaded.IsSuccessStatusCode, $"upload {(int)uploaded.StatusCode}");
+          
+                  await using var context = await fixture.CreateAuthenticatedContextAsync();
+                  var page = await context.NewPageAsync();
+                  page.SetDefaultTimeout(45000);
+                  async Task StartPreviewAsync()
+                  {
+                      await page.GotoAsync($"{fixture.BaseUrl}/files/{volume}");
+                      await page.GetByRole(AriaRole.Button, new() { Name = "プレビュー", Exact = true }).ClickAsync();
+                      await page.WaitForFunctionAsync("() => { const v=document.querySelector('video.media-player'); return v && v.readyState>=2 && !!v.currentSrc; }");
+                      await page.Locator("video.media-player").EvaluateAsync("async v => { v.muted=true; await v.play(); }");
+                      await page.WaitForFunctionAsync("() => document.querySelector('video.media-player').currentTime > .1");
+                  }
+          
+                  async Task<(int Status, byte[] Bytes)> RequestFromCurrentPreviewAsync()
+                  {
+                      var result = await page.Locator("video.media-player").EvaluateAsync<JsonElement>("""
+                          async v => {
+                              const r = await fetch(v.currentSrc, {cache:'no-store',headers:{Range:'bytes=64-95'}});
+                              return {status:r.status, bytes:Array.from(new Uint8Array(await r.arrayBuffer()))};
+                          }
+                          """);
+                      return (result.GetProperty("status").GetInt32(),
+                          result.GetProperty("bytes").EnumerateArray().Select(b => b.GetByte()).ToArray());
+                  }
+          
+                  await StartPreviewAsync();
+                  var open = await RequestFromCurrentPreviewAsync();
+                  Assert.Equal(206, open.Status);
+                  Assert.Equal(video.AsSpan(64,32).ToArray(), open.Bytes);
+                  using var locked = await client.PostAsync(route+"/lock", null);
+                  Assert.Equal(204, (int)locked.StatusCode);
+                  var denied = await RequestFromCurrentPreviewAsync();
+                  Assert.Contains(denied.Status, new[] { 400, 401, 403, 404, 423 });
+                  Assert.NotEqual(video.AsSpan(64,32).ToArray(), denied.Bytes);
+                  // Record separately: bytes buffered before lock are client-owned. A remote
+                  // lock is not a test of this app's local volume-close command/UI.
+                  double start = await page.Locator("video.media-player").EvaluateAsync<double>("v => v.currentTime");
+                  await page.WaitForTimeoutAsync(700);
+                  double end = await page.Locator("video.media-player").EvaluateAsync<double>("v => v.currentTime");
+          
+                  using var remount = await client.PostAsJsonAsync(route+"/mount", new { password = PlaywrightWebAppFixture.Password });
+                  Assert.True(remount.IsSuccessStatusCode, $"remount {(int)remount.StatusCode}");
+                  await StartPreviewAsync();
+                  var resumed = await RequestFromCurrentPreviewAsync();
+                  Assert.Equal(206, resumed.Status);
+                  Assert.Equal(video.AsSpan(64,32).ToArray(), resumed.Bytes);
+                  Console.WriteLine($"E2E-168 actual Chromium/server encrypted preview: ranges 206/{denied.Status}/206, equal before/after remount, buffered time delta={end-start:F3}s.");
+              }
+          }
+          CS
+      - run: dotnet build CistaNAS.PlaywrightTests/CistaNAS.PlaywrightTests.csproj
+      - run: pwsh CistaNAS.PlaywrightTests/bin/Debug/net10.0/playwright.ps1 install --with-deps chromium
+      - run: >-
+          dotnet test CistaNAS.PlaywrightTests/CistaNAS.PlaywrightTests.csproj --no-build
+          --filter FullyQualifiedName~E2E168_LockedServerVolume
+          --logger "console;verbosity=normal"
