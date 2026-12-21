@@ -598,6 +598,7 @@ public sealed class V8OwnerVolumeEndpointTests
                 var expectedShare = new V8SlotGroupKeyScope(deployment, slotId, volume, ownerId, 1, 1,
                     V8SlotSignatures.GetPolicyDigest(policy));
                 Assert.Null(await receiverSession.ReadReceivedKeyAsync(receiverBinding, expectedShare, receiverSlot, ownerPin));
+                Assert.Empty((await receiverSession.ListReceivedVolumeHintsAsync(receiverBinding, receiverSlot))!.Items);
             } // The recipient session is now closed before the owner shares.
 
             using (var ownerSession = OpenSession(ownerToken))
@@ -612,6 +613,9 @@ public sealed class V8OwnerVolumeEndpointTests
                 Assert.Equal(V8OwnerDeliveryResult.AlreadyShared, await typedOwner.SendOwnerDeliveryAsync(ownerBinding, shareDraft));
                 using var noRead = await ownerSession.GetAsync(receiveUrl + "?epoch=1");
                 Assert.Equal(HttpStatusCode.NotFound, noRead.StatusCode);
+                using var noList = await ownerSession.GetAsync($"/api/v8/receiver-slots/{slotId:D}/received-volumes");
+                noList.EnsureSuccessStatusCode();
+                Assert.Empty((await noList.Content.ReadFromJsonAsync<CistaNasV8SigningIdentityClient.V8ReceivedVolumeHintPage>())!.Items);
             }
 
             using (var receiverSession = new CistaNasV8SigningIdentityClient(origin, otherToken, NewHandler()))
@@ -625,6 +629,9 @@ public sealed class V8OwnerVolumeEndpointTests
                 var received = Assert.IsType<CistaNasV8SigningIdentityClient.V8ReceivedKey>(
                     await receiverSession.ReadReceivedKeyAsync(receiverBinding, expectedShare, receiverSlot, ownerPin));
                 Assert.Equal((volume, 1), (received.VolumeId, received.KeyEpoch));
+                var found = Assert.Single((await receiverSession.ListReceivedVolumeHintsAsync(receiverBinding, receiverSlot, limit: 1))!.Items);
+                Assert.Equal((volume, ownerId, 1), (found.VolumeId, found.OwnerId, found.KeyEpoch));
+                Assert.Empty((await receiverSession.ListReceivedVolumeHintsAsync(receiverBinding, receiverSlot, offset: 1, limit: 1))!.Items);
                 Assert.Null(await receiverSession.ReadReceivedKeyAsync(receiverBinding, expectedShare with { KeyEpoch = 2 },
                     receiverSlot, ownerPin));
                 await Assert.ThrowsAsync<InvalidDataException>(() => receiverSession.ReadReceivedKeyAsync(receiverBinding,
@@ -707,6 +714,7 @@ public sealed class V8OwnerVolumeEndpointTests
                         Assert.Equal(HttpStatusCode.OK, stillValidBearer.StatusCode);
                     await ReadExactAsync(secondDevice, recipientFile, file, 2, key, second);
                     Assert.True(await registry.RevokeOwnAttachmentAsync(deployment, otherId, slotId, volume));
+                    Assert.Empty((await receiverSession.ListReceivedVolumeHintsAsync(receiverBinding, receiverSlot))!.Items);
                     var noCurrent = await new V8RecipientFileReadService(scopeDb, storage).DescribeAsync(
                         file, otherId, slotId, 2, CancellationToken.None);
                     Assert.Null(noCurrent);
