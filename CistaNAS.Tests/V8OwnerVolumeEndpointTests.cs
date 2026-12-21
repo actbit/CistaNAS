@@ -532,6 +532,38 @@ public sealed partial class V8OwnerVolumeEndpointTests
             var draft = typedOwner.PrepareOwnerVolume(ownerBinding, volume, password);
             Assert.Equal(V8OwnerVolumeCreation.Created, await typedOwner.CreateOwnerVolumeAsync(ownerBinding, draft));
             Assert.Equal(V8OwnerVolumeCreation.AlreadyCreated, await typedOwner.CreateOwnerVolumeAsync(ownerBinding, draft));
+            string ownerList = "/api/v8/owner/volumes";
+            using (var anonymousList = await client.GetAsync(ownerList))
+                Assert.Equal(HttpStatusCode.Unauthorized, anonymousList.StatusCode);
+            using (var otherClient = OpenSession(otherToken))
+            using (var foreignList = await otherClient.GetAsync(ownerList))
+            {
+                Assert.Equal(HttpStatusCode.OK, foreignList.StatusCode);
+                Assert.True(foreignList.Headers.CacheControl?.NoStore);
+                using var json = JsonDocument.Parse(await foreignList.Content.ReadAsStringAsync());
+                Assert.Equal(otherId, json.RootElement.GetProperty("ownerId").GetString());
+                Assert.Equal(0, json.RootElement.GetProperty("volumeIds").GetArrayLength());
+                Assert.Equal(4, json.RootElement.EnumerateObject().Count());
+            }
+            var secondId = Guid.NewGuid();
+            var secondDraft = typedOwner.PrepareOwnerVolume(ownerBinding, secondId, password);
+            Assert.Equal(V8OwnerVolumeCreation.Created, await typedOwner.CreateOwnerVolumeAsync(ownerBinding, secondDraft));
+            var ordered = new[] { volume, secondId }.Order().ToArray();
+            var page1 = Assert.IsType<V8OwnerVolumePage>(await typedOwner.ListOwnerVolumesAsync(ownerBinding, limit: 1));
+            Assert.Equal(ordered[0], Assert.Single(page1.VolumeIds));
+            Assert.Equal((Guid?)ordered[0], page1.NextAfter);
+            var page2 = Assert.IsType<V8OwnerVolumePage>(
+                await typedOwner.ListOwnerVolumesAsync(ownerBinding, page1.NextAfter, limit: 1));
+            Assert.Equal(ordered[1], Assert.Single(page2.VolumeIds));
+            Assert.Null(page2.NextAfter);
+            await using (var retire = app.Services.CreateAsyncScope())
+            {
+                var db = retire.ServiceProvider.GetRequiredService<AppDbContext>();
+                Assert.True(await new V8VolumeAuthorityStore(db).RetireAsync(deployment, secondId, ownerId, 1));
+            }
+            var refreshed = Assert.IsType<V8OwnerVolumePage>(await typedOwner.ListOwnerVolumesAsync(ownerBinding));
+            Assert.Equal(volume, Assert.Single(refreshed.VolumeIds));
+            Assert.Null(refreshed.NextAfter);
             var typedRead = Assert.IsType<V8OwnOwnerVolume>(await typedOwner.ReadOwnOwnerVolumeAsync(ownerBinding, volume));
             Assert.Equal(expected, typedRead.Scope);
             using var expectedKey = V8OwnerPasswordBootstrap.Open(expected, typedRead.PasswordWrap, password);
@@ -870,7 +902,8 @@ public sealed partial class V8OwnerVolumeEndpointTests
                     await using var services = app.Services.CreateAsyncScope();
                     var registry = services.ServiceProvider.GetRequiredService<V8VolumeSlotRegistry>();
                     var scopeDb = services.ServiceProvider.GetRequiredService<AppDbContext>();
-                    var authority = await scopeDb.V8VolumeAuthorities.AsNoTracking().SingleAsync();
+                    var authority = await scopeDb.V8VolumeAuthorities.AsNoTracking()
+                        .SingleAsync(a => a.DeploymentId == deployment && a.VolumeId == volume);
                     requestedFile = file;
                     requestedSlot = slotId;
                     var expectedRegistration = Assert.IsType<V8ReceiverSlotRegistration>(
