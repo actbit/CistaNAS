@@ -19,6 +19,7 @@
           <Button Content="自分の署名 ID を確認" Command="{Binding ConfirmSelfCommand}" />
         </StackPanel>
         <StackPanel Spacing="12" IsVisible="{Binding IsBound}">
+          <TextBlock IsVisible="{Binding SlotListReady}" Text="受け取りスロットの設定のみ利用できます。V8 の共有ファイルの閲覧・マウントにはまだ対応していません。" TextWrapping="Wrap" />
           <TextBlock Text="登録済みスロット（一覧情報）" FontWeight="SemiBold" />
           <WrapPanel>
             <Button Content="一覧を更新" Command="{Binding RefreshCommand}" Margin="0,0,8,8" />

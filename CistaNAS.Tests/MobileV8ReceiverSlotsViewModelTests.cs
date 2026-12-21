@@ -1,3 +1,7 @@
+using System.Net;
+using System.Net.Http.Json;
+using CistaNAS.Client.Api;
+using CistaNAS.Shared.Crypto.V8;
 using CistaNAS.Mobile.Core.Services;
 using CistaNAS.Mobile.Core.ViewModels;
 
@@ -29,6 +33,102 @@ public sealed class MobileV8ReceiverSlotsViewModelTests
         Assert.Empty(vm.SlotPassphrase);
         Assert.Empty(vm.SlotConfirmation);
         Assert.Empty(vm.CommunicationPassphrase);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task AcceptedSetupListIsClearedAndLateRefreshCannotRestoreIt(bool switchEndpoint)
+    {
+        var deployment = Guid.NewGuid();
+        var origin = new Uri("https://mobile-origin.example/");
+        const string account = "stable-mobile-user";
+        const string token = "synthetic-first-login";
+        var enrollment = V8CommunicationIdentity.CreateEnrollment("local-fixture"u8,
+            new byte[V8CommunicationIdentity.SaltSize], 1, deployment, account);
+        var firstSlot = new V8ReceiverSlotSummary(Guid.NewGuid(), 1, 0);
+        var lateSlot = new V8ReceiverSlotSummary(Guid.NewGuid(), 1, 0);
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var ready = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        int lists = 0;
+        int reads = 0;
+        using var handler = new ReceiverSetupWire(async request =>
+        {
+            Assert.Equal(origin.Host, request.RequestUri!.Host);
+            Assert.Equal(token, request.Headers.Authorization?.Parameter);
+            Assert.Equal(HttpMethod.Get, request.Method);
+            switch (request.RequestUri.AbsolutePath)
+            {
+                case "/api/v8/signing-identity":
+                    Interlocked.Increment(ref reads);
+                    return Json(new { deploymentId = deployment, userId = account, enrollment });
+                case "/api/v8/receiver-slots":
+                    int call = Interlocked.Increment(ref lists);
+                    if (call == 1) return Json(new V8ReceiverSlotPage([], null)); // Availability probe only.
+                    if (call == 2) return Json(new V8ReceiverSlotPage([firstSlot], null));
+                    entered.TrySetResult();
+                    await release.Task; // Ignore cancellation to model an old response already in flight.
+                    return Json(new V8ReceiverSlotPage([lateSlot], null));
+                default:
+                    throw new InvalidOperationException("Only receiver setup calls are permitted.");
+            }
+        });
+        var viewer = new RecordingFileViewer();
+        using var app = new AppServices(new MemorySecureKeyStore(), new MemoryAppSettings(), viewer);
+        app.Session.ConfigureServer(origin.AbsoluteUri);
+        app.Session.SetToken(token);
+        using var vm = new V8ReceiverSlotsViewModel(app, () =>
+            new V8EnrollmentSession(app.Session, origin, app.Session.AuthenticationVersion,
+                new CistaNasV8SigningIdentityClient(origin, token, handler)));
+        vm.PropertyChanged += (_, change) =>
+        {
+            if (change.PropertyName == nameof(vm.IsBusy) && !vm.IsBusy)
+                ready.TrySetResult();
+        };
+        vm.OnNavigatedTo();
+        await ready.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.True(vm.Available);
+        Assert.False(vm.SlotListReady);
+        vm.SelfDeployment = deployment.ToString("D");
+        vm.SelfAccount = account;
+        vm.SelfFingerprint = enrollment.Card.Fingerprint;
+        await vm.ConfirmSelfCommand.ExecuteAsync(null);
+        Assert.True(vm.IsBound);
+        Assert.True(vm.SlotListReady);
+        Assert.Equal(firstSlot, Assert.Single(vm.Slots));
+
+        var cleared = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        vm.Slots.CollectionChanged += (_, _) =>
+        {
+            if (vm.Slots.Count == 0 && !vm.SlotListReady) cleared.TrySetResult();
+        };
+        Task refresh = vm.RefreshCommand.ExecuteAsync(null);
+        try
+        {
+            await entered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            if (switchEndpoint) app.Session.ConfigureServer("https://new-mobile-origin.example/");
+            else app.ClearSession();
+        }
+        finally { release.TrySetResult(); }
+        await refresh.WaitAsync(TimeSpan.FromSeconds(5));
+        await cleared.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+        Assert.False(vm.Available);
+        Assert.False(vm.IsBound);
+        Assert.False(vm.SlotListReady);
+        Assert.Empty(vm.Slots);
+        Assert.Empty(vm.ServerAddress);
+        Assert.Empty(viewer.Launched);
+        Assert.Equal(1, reads);
+        Assert.Equal(3, lists);
+    }
+
+    private static HttpResponseMessage Json<T>(T body) => new(HttpStatusCode.OK) { Content = JsonContent.Create(body) };
+
+    private sealed class ReceiverSetupWire(Func<HttpRequestMessage, Task<HttpResponseMessage>> send) : HttpMessageHandler
+    {
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct) => send(request);
     }
 
     [Fact]

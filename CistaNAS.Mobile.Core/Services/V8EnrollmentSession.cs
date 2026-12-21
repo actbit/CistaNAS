@@ -11,12 +11,15 @@ internal sealed class V8EnrollmentSession : IDisposable
     private int _disposed;
 
     internal V8EnrollmentSession(ApiSession session, Uri origin, string token, long version)
+        : this(session, origin, version, new CistaNasV8SigningIdentityClient(origin, token)) { }
+
+    internal V8EnrollmentSession(ApiSession session, Uri origin, long version, CistaNasV8SigningIdentityClient client)
     {
         _session = session;
         _version = version;
         Origin = origin;
         Cancellation = _lifetime.Token;
-        Client = new(origin, token);
+        Client = client;
         session.AuthenticationChanged += OnAuthenticationChanged;
     }
 
