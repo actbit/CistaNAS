@@ -325,6 +325,17 @@ namespace CistaNAS.Web.Migrations.PostgreSql.Migrations
                     b.ToTable("GroupMembers", (string)null);
                 });
 
+            modelBuilder.Entity("CistaNAS.Web.Identity.ServerVolumePasswordWrapImportMarker", b =>
+                {
+                    b.Property<Guid>("VolumeId")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("uuid");
+
+                    b.HasKey("VolumeId");
+
+                    b.ToTable("ServerVolumePasswordWrapImportMarkers", (string)null);
+                });
+
             modelBuilder.Entity("CistaNAS.Web.Identity.ServerVolumePasswordWrapRecord", b =>
                 {
                     b.Property<Guid>("VolumeId")
