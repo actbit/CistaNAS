@@ -68,18 +68,18 @@ jobs:
           
                   await api.CreateGroupAsync(group);
                   await Create(personal, personalPassword, false);
-                  await Create(group, groupPassword, true);
+                  string groupVolume = await Create(group, groupPassword, true);
                   const string file = "same-name.bin";
                   byte[] first = RandomNumberGenerator.GetBytes(4097);
                   byte[] second = RandomNumberGenerator.GetBytes(4099);
                   await Save(personal, personalPassword, first);
-                  await Save(group, groupPassword, second);
+                  await Save(groupVolume, groupPassword, second);
                   await Read(personal, personalPassword, first);
-                  await Read(group, groupPassword, second);
+                  await Read(groupVolume, groupPassword, second);
                   await Read(personal, personalPassword, first);
-                  await Read(group, groupPassword, second);
+                  await Read(groupVolume, groupPassword, second);
           
-                  async Task Create(string name, string pass, bool groupV7)
+                  async Task<string> Create(string name, string pass, bool groupV7)
                   {
                       byte[] salt = RandomNumberGenerator.GetBytes(16);
                       var settings = await CistaNasApiClientSettings.GetEncryptionSettingsAsync(api);
@@ -93,8 +93,9 @@ jobs:
                       {
                           var (n, c, t) = E2eeCrypto.WrapMasterKey(master, key);
                           var kdf = new KdfInfo(spec.Algorithm, spec.Iterations, spec.MemoryKiB, spec.TimeCost, spec.Parallelism);
-                          if (groupV7) await api.CreateV7GroupVolumeAsync(name, n, c, t, salt, kdf, 4096);
-                          else await api.CreateVolumeAsync(name, username, n, c, t, salt, kdf, 4096);
+                          if (groupV7) return (await api.CreateV7GroupVolumeAsync(name, n, c, t, salt, kdf, 4096)).Name;
+                          await api.CreateVolumeAsync(name, username, n, c, t, salt, kdf, 4096);
+                          return name;
                       }
                       finally
                       {
