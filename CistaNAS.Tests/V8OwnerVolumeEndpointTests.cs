@@ -1,3 +1,5 @@
+using Microsoft.AspNetCore.Http;
+using Org.BouncyCastle.Crypto.Parameters;
 using System.Globalization;
 using System.Text.Json;
 using CistaNAS.Shared.Crypto;
@@ -77,6 +79,35 @@ public sealed class V8OwnerVolumeEndpointTests
         app.MapV8ReceiverSlots(deployment);
         app.MapV8SlotDelivery(deployment); // Test fixture only.
         app.MapV8PinnedFileReads(deployment, storage); // Never mapped by the product.
+        using var loginLifetime = new CancellationTokenSource();
+        var serverKey = MLDsaPrivateKeyParameters.FromSeed(MLDsaParameters.ml_dsa_65, RandomNumberGenerator.GetBytes(32));
+        var serverCard = V8ContactIdentity.CreateCard(deployment, "fixture-server", serverKey.GetPublicKey().GetEncoded());
+        V8SignedSessionEnvelopeBoundary? pending = null;
+        V8SessionEnvelopeScope? expectedScope = null;
+        V8FileDekContext? requestedFile = null;
+        Guid requestedSlot = default;
+        app.MapGet("/fixture/signed-current", async (HttpContext ctx, UserManager<ApplicationUser> accounts, AppDbContext db, V8VolumeSlotRegistry slots) =>
+        {
+            var account = await V8SigningIdentityEndpoints.ResolveCurrentAccountAsync(accounts, ctx);
+            if (account is null || !Guid.TryParse(ctx.User.FindFirst("jti")?.Value, out var login))
+                return Results.Unauthorized();
+            if (requestedFile is not { } file || pending is null || expectedScope is null)
+                return Results.NotFound();
+            var auth = await db.V8VolumeAuthorities.AsNoTracking().SingleOrDefaultAsync(a =>
+                a.DeploymentId == deployment && a.VolumeId == file.VolumeId && !a.IsRetired, ctx.RequestAborted);
+            var verified = await new V8RecipientFileReadService(db, storage).DescribeAsync(file, account.Id,
+                requestedSlot, 2, ctx.RequestAborted);
+            var registration = await slots.ReadOwnAsync(account.Id, deployment, requestedSlot, ctx.RequestAborted);
+            if (auth is null || verified is null || registration is null || auth.CatalogRevision is not long revision)
+                return Results.NotFound();
+            var scope = new V8SessionEnvelopeScope(deployment, login, account.Id, file.VolumeId,
+                auth.KeyEpoch, revision, V8SessionEnvelopeRole.Recipient, requestedSlot, registration.Policy.Generation,
+                Convert.ToHexString(V8SlotSignatures.GetPolicyDigest(registration.Policy)));
+            if (scope != expectedScope) return Results.NotFound();
+            // The challenge comes from fixture-owned in-process state; there is no general signer endpoint.
+            byte[] body = verified.EncryptedMetadata;
+            return Results.Json(new FixtureEnvelope(body, V8SlotSignatures.Sign(pending.CreateSigningMessage(body), serverKey)));
+        }).RequireAuthorization();
         byte[] password = "owner-volume-fixture-only"u8.ToArray();
         byte[] ownerCommunication = "owner-communication-fixture-only"u8.ToArray();
         byte[] recipientCommunication = "recipient-communication-fixture-only"u8.ToArray();
@@ -92,8 +123,11 @@ public sealed class V8OwnerVolumeEndpointTests
                 var users = setup.ServiceProvider.GetRequiredService<UserManager<ApplicationUser>>();
                 var owner = new ApplicationUser { UserName = "owner-fixture" };
                 var other = new ApplicationUser { UserName = "other-fixture" };
-                Assert.True((await users.CreateAsync(owner)).Succeeded);
-                Assert.True((await users.CreateAsync(other)).Succeeded);
+                const string loginPassword = "Synthetic-fixture-Password-8!";
+                Assert.True((await users.CreateAsync(owner, loginPassword)).Succeeded);
+                Assert.True((await users.CreateAsync(other, loginPassword)).Succeeded);
+                Assert.True(await users.CheckPasswordAsync(owner, loginPassword));
+                Assert.True(await users.CheckPasswordAsync(other, loginPassword));
                 ownerToken = Token(owner);
                 otherToken = Token(other);
                 ownerId = owner.Id;
@@ -283,7 +317,40 @@ public sealed class V8OwnerVolumeEndpointTests
                     await ReadExactAsync(recipientFiles, recipientFile, file, 2, key, second);
                     await using var services = app.Services.CreateAsyncScope();
                     var registry = services.ServiceProvider.GetRequiredService<V8VolumeSlotRegistry>();
+                    var scopeDb = services.ServiceProvider.GetRequiredService<AppDbContext>();
+                    var authority = await scopeDb.V8VolumeAuthorities.AsNoTracking().SingleAsync();
+                    requestedFile = file;
+                    requestedSlot = slotId;
+                    var expectedRegistration = Assert.IsType<V8ReceiverSlotRegistration>(
+                        await registry.ReadOwnAsync(otherId, deployment, slotId, CancellationToken.None));
+                    expectedScope = new(deployment, Guid.Parse(new JwtSecurityTokenHandler().ReadJwtToken(otherToken).Id),
+                        otherId, volume, authority.KeyEpoch, authority.CatalogRevision!.Value,
+                        V8SessionEnvelopeRole.Recipient, slotId, expectedRegistration.Policy.Generation,
+                        Convert.ToHexString(V8SlotSignatures.GetPolicyDigest(expectedRegistration.Policy)));
+                    var serverTrust = V8ServerTrust.Provision(origin, deployment,
+                        new(serverCard.UserId, serverCard.Fingerprint));
+                    pending = new(serverTrust, expectedScope, loginLifetime.Token);
+                    using (var signed = await recipientFiles.GetAsync("/fixture/signed-current"))
+                    {
+                        signed.EnsureSuccessStatusCode();
+                        var envelope = Assert.IsType<FixtureEnvelope>(await signed.Content.ReadFromJsonAsync<FixtureEnvelope>());
+                        var observedOrigin = new Uri(signed.RequestMessage!.RequestUri!.GetLeftPart(UriPartial.Authority));
+                        Assert.Equal(envelope.Body, pending.VerifyOpaqueEnvelope(observedOrigin, serverCard,
+                            expectedScope, envelope.Body, envelope.Signature));
+                    }
+                    var users = services.ServiceProvider.GetRequiredService<UserManager<ApplicationUser>>();
+                    var account = Assert.IsType<ApplicationUser>(await users.FindByIdAsync(otherId));
+                    Assert.True(await users.CheckPasswordAsync(account, "Synthetic-fixture-Password-8!"));
+                    using (var changedLogin = OpenSession(Token(account)))
+                        await DeniedAsync(changedLogin, "/fixture/signed-current", HttpStatusCode.NotFound);
+                    pending = new(serverTrust, expectedScope, loginLifetime.Token);
+                    var late = Assert.IsType<FixtureEnvelope>(await recipientFiles.GetFromJsonAsync<FixtureEnvelope>("/fixture/signed-current"));
                     Assert.True(await registry.RevokeOwnAttachmentAsync(deployment, otherId, slotId, volume));
+                    var noCurrent = await new V8RecipientFileReadService(scopeDb, storage).DescribeAsync(
+                        file, otherId, slotId, 2, CancellationToken.None);
+                    Assert.Null(noCurrent);
+                    Assert.Null(pending.VerifyOpaqueEnvelope(origin, serverCard, null, late.Body, late.Signature));
+                    await DeniedAsync(recipientFiles, "/fixture/signed-current", HttpStatusCode.NotFound);
                     await DeniedAsync(recipientFiles, recipientFile + Query(2), HttpStatusCode.NotFound);
                     await DeniedAsync(recipientFiles, recipientFile + "/chunks/1" + Query(2), HttpStatusCode.NotFound);
                     await ReadExactAsync(ownerFiles, ownerFile, file, 2, key, second);
@@ -307,9 +374,11 @@ public sealed class V8OwnerVolumeEndpointTests
         }
 
         string Token(ApplicationUser user) => new JwtSecurityTokenHandler().WriteToken(new JwtSecurityToken(
-            issuer, audience, [new Claim("name", user.UserName!), new Claim("secst", user.SecurityStamp!)],
+            issuer, audience, [new Claim("name", user.UserName!), new Claim("secst", user.SecurityStamp!), new Claim("jti", Guid.NewGuid().ToString("D"))],
             expires: DateTime.UtcNow.AddMinutes(3), signingCredentials: new SigningCredentials(tokenKey, SecurityAlgorithms.HmacSha256)));
     }
+
+    private sealed record FixtureEnvelope(byte[] Body, byte[] Signature);
 
     private static string Query(long generation) => FormattableString.Invariant($"?epoch=1&generation={generation}");
 

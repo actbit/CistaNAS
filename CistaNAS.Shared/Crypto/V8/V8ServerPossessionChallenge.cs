@@ -51,6 +51,12 @@ internal sealed class V8ServerPossessionChallenge
     // One attempted reply consumes the challenge, including a rejected reply. The origin is
     // supplied by the already-authenticated caller transport, not by response JSON.
     internal bool TryVerify(Uri? authenticatedOrigin, V8ContactIdentityCard? card, byte[]? signature)
+        => VerifyOnce(authenticatedOrigin, card, signature, CreateSigningMessage);
+
+    // Both proof variants share a single-use challenge. A possession signature alone
+    // cannot pass the envelope role's separate canonical transcript.
+    internal bool VerifyOnce(Uri? authenticatedOrigin, V8ContactIdentityCard? card,
+        byte[]? signature, Func<byte[]?> createBoundMessage)
     {
         if (Interlocked.Exchange(ref _used, 1) != 0 || !Fresh()
             || card?.SigningPublicKey is not { Length: V8SlotSignatures.PublicKeyLength }
@@ -63,7 +69,8 @@ internal sealed class V8ServerPossessionChallenge
             return false;
         try
         {
-            return V8SlotSignatures.Verify(CreateSigningMessage(), signature.ToArray(), snapshot.SigningPublicKey)
+            var message = createBoundMessage();
+            return message is not null && V8SlotSignatures.Verify(message, signature.ToArray(), snapshot.SigningPublicKey)
                 && Fresh();
         }
         catch (ArgumentException) { return false; }
