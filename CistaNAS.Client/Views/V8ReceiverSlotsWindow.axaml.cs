@@ -95,24 +95,26 @@ public partial class V8ReceiverSlotsWindow : Window
     }
 
     private async void ExportQrClick(object? sender, RoutedEventArgs args) =>
-        await UseOwnCardAsync(card => V8ContactQrFiles.ExportAsync(this, card, _cancel), "署名指紋 QR を保存しました。");
+        await UseOwnCardAsync((card, ct) => V8ContactQrFiles.ExportAsync(this, card, ct), "署名指紋 QR を保存しました。");
 
     private async void CopyQrCardClick(object? sender, RoutedEventArgs args) =>
-        await UseOwnCardAsync(card => V8ContactQrFiles.CopyCardAsync(this, card, _cancel), "公開カードだけをコピーしました。");
+        await UseOwnCardAsync((card, ct) => V8ContactQrFiles.CopyCardAsync(this, card, ct), "公開カードだけをコピーしました。");
 
-    private Task UseOwnCardAsync(Func<V8ContactIdentityCard, Task<bool>> action, string message) => RunAsync(async () =>
+    private Task UseOwnCardAsync(Func<V8ContactIdentityCard, CancellationToken, Task<bool>> action, string message) => RunAsync(async () =>
     {
-        if (_workspace is null || _session?.State.Enrollment?.Card is not { } card) return;
-        if (await action(card) && IsCurrent) Result.Text = message;
+        if (_workspace is null || _session is not { } session || session.State.Enrollment?.Card is not { } card) return;
+        using var stop = CancellationTokenSource.CreateLinkedTokenSource(_cancel, session.Lifetime);
+        if (await action(card, stop.Token) && IsCurrent) Result.Text = message;
     });
 
     private async void ImportQrClick(object? sender, RoutedEventArgs args) => await RunAsync(async () =>
     {
-        if (_workspace is null || _pending is not null) return;
+        if (_workspace is null || _pending is not null || _session is not { } session) return;
+        using var stop = CancellationTokenSource.CreateLinkedTokenSource(_cancel, session.Lifetime);
         ClearQr();
         try
         {
-            var qr = await V8ContactQrFiles.ImportAsync(this, _cancel);
+            var qr = await V8ContactQrFiles.ImportAsync(this, stop.Token);
             if (!IsCurrent || qr is null) return;
             if (qr.DeploymentId != _deployment) throw new InvalidDataException();
             _ownerQr = qr;
@@ -287,7 +289,8 @@ public partial class V8ReceiverSlotsWindow : Window
         try { await action(); }
         catch (Exception e) when (e is ArgumentException or InvalidOperationException or OperationCanceledException
             or System.Net.Http.HttpRequestException or System.IO.IOException or System.IO.InvalidDataException
-            or JsonException or CryptographicException)
+            or JsonException or CryptographicException or UnauthorizedAccessException
+            or NotSupportedException or System.Runtime.InteropServices.ExternalException)
         {
             if (IsCurrent)
                 Result.Text = _pending is null ? "処理を完了できませんでした。接続と登録状態を確認してください。"
