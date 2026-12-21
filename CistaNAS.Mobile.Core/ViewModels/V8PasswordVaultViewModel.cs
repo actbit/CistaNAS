@@ -27,6 +27,14 @@ public sealed partial class V8PasswordVaultViewModel : SessionViewModelBase
     [ObservableProperty] private bool _canEnable;
     [ObservableProperty] private bool _canDisable;
     [ObservableProperty] private string _status = "";
+    [ObservableProperty] private bool _canAccessEntries;
+    [ObservableProperty] private string _vaultPassphrase = "";
+    [ObservableProperty] private string _confirmation = "";
+    [ObservableProperty] private string _entryValue = "";
+    [ObservableProperty] private string _targetId = "";
+    [ObservableProperty] private int _entryKind;
+    [ObservableProperty] private bool _replaceEntry;
+    [ObservableProperty] private string _entrySummary = "";
 
     public override void OnNavigatedTo()
     {
@@ -119,6 +127,66 @@ public sealed partial class V8PasswordVaultViewModel : SessionViewModelBase
         });
     });
 
+    [RelayCommand]
+    private Task SaveEntryAsync(CancellationToken ct) => RunSessionBusyAsync(async () =>
+    {
+        if (_scope is not { IsCurrent: true } scope || _consent is not { Enabled: true } current
+            || !SameInputs(current.DeploymentId, current.UserId))
+            return;
+        string passphrase = VaultPassphrase, confirmation = Confirmation, value = EntryValue, target = TargetId;
+        var kind = EntryKind;
+        var replace = ReplaceEntry;
+        ClearEntryInputs();
+        using var op = BeginOperation(_app, ct);
+        using var stop = CancellationTokenSource.CreateLinkedTokenSource(op.Cancellation, scope.Cancellation);
+        var result = await V8VaultManualActions.SaveAsync(scope.Client, current, passphrase, confirmation,
+            kind, target, value, replace, stop.Token);
+        await ConfirmEntryOperationAsync(scope, current, op, stop.Token, () =>
+        {
+            Status = result == V8VaultEnvelopeWrite.Written
+                ? "項目を暗号化して保存しました。"
+                : "保存できませんでした。設定の変更、重複、または他の端末からの更新を確認してください。";
+        });
+    });
+
+    [RelayCommand]
+    private Task UnlockEntriesAsync(CancellationToken ct) => RunSessionBusyAsync(async () =>
+    {
+        if (_scope is not { IsCurrent: true } scope || _consent is not { Enabled: true } current
+            || !SameInputs(current.DeploymentId, current.UserId))
+            return;
+        string passphrase = VaultPassphrase;
+        ClearEntryInputs();
+        using var op = BeginOperation(_app, ct);
+        using var stop = CancellationTokenSource.CreateLinkedTokenSource(op.Cancellation, scope.Cancellation);
+        var entries = await V8VaultManualActions.InspectAsync(scope.Client, current, passphrase, stop.Token);
+        await ConfirmEntryOperationAsync(scope, current, op, stop.Token, () =>
+        {
+            Status = entries is null ? "保存済みの保管庫はありません。" : "解除を確認しました。パスワードは表示しません。";
+            EntrySummary = entries is null ? "" : string.Join("\n", entries.Select(V8VaultManualActions.Describe));
+        });
+    });
+
+    private async Task ConfirmEntryOperationAsync(V8EnrollmentSession scope, V8VaultConsentSnapshot current,
+        ClientSessionOperation op, CancellationToken ct, Action apply)
+    {
+        var fresh = await scope.Client.GetVaultConsentAsync(current.DeploymentId, current.UserId, ct);
+        op.Commit(() =>
+        {
+            scope.EnsureCurrent();
+            if (!SameInputs(current.DeploymentId, current.UserId)) return;
+            ShowConsent(fresh);
+            if (fresh is { Enabled: true } && fresh.Revision == current.Revision) apply();
+            else Status = "保管庫の設定が変更されました。最新の設定を確認してください。";
+        });
+    }
+
+    private void ClearEntryInputs()
+    {
+        VaultPassphrase = Confirmation = EntryValue = TargetId = EntrySummary = "";
+        ReplaceEntry = false;
+    }
+
     private bool SameInputs(Guid deployment, string account) =>
         Guid.TryParseExact(Deployment, "D", out var selected) && selected == deployment
         && string.Equals(Account, account, StringComparison.Ordinal);
@@ -128,6 +196,7 @@ public sealed partial class V8PasswordVaultViewModel : SessionViewModelBase
         _consent = state;
         CanEnable = state is { Enabled: false };
         CanDisable = state is { Enabled: true };
+        CanAccessEntries = CanDisable;
         Status = state is null ? "このサーバーでは保管庫を利用できません。"
             : state.Enabled ? "このアカウントの保管庫はオンです。" : "このアカウントの保管庫はオフです。";
     }
@@ -135,7 +204,8 @@ public sealed partial class V8PasswordVaultViewModel : SessionViewModelBase
     private void InvalidateConsent()
     {
         _consent = null;
-        CanEnable = CanDisable = false;
+        CanEnable = CanDisable = CanAccessEntries = false;
+        ClearEntryInputs();
         Status = "";
     }
 
@@ -156,7 +226,10 @@ public sealed partial class V8PasswordVaultViewModel : SessionViewModelBase
 
     protected override string FriendlyError(Exception ex)
     {
-        Status = "設定を確認できません。接続先・ログイン・ID を確認して読み直してください。";
+        InvalidateConsent();
+        Status = ex is System.Security.Cryptography.CryptographicException
+            ? "保管庫を解除できません。パスフレーズを確認して設定を読み直してください。"
+            : "操作を確認できません。入力・ログイン・接続先を確認して設定を読み直してください。";
         return "保管庫の利用設定は未確認です。";
     }
 }

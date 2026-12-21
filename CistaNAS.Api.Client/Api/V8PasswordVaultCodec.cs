@@ -11,6 +11,7 @@ using Org.BouncyCastle.Crypto.Parameters;
 namespace CistaNAS.Client.Api;
 
 public enum V8VaultSecretKind : byte { Communication = 1, Slot = 2, Volume = 3 }
+public sealed record V8VaultEntryReference(V8VaultSecretKind Kind, Guid TargetId);
 
 /// <summary>Caller owns and must clear SecretUtf8. No login-credential record type exists.</summary>
 public sealed record V8VaultSecret(V8VaultSecretKind Kind, Guid TargetId, ReadOnlyMemory<byte> SecretUtf8);
@@ -27,6 +28,16 @@ public sealed class V8UnlockedPasswordVault : IDisposable
         => (Revision, _body, _entries) = (revision, body, entries);
 
     public long Revision { get; }
+
+    /// <summary>Returns only entry identifiers, never secret bytes.</summary>
+    public IReadOnlyList<V8VaultEntryReference> ListEntries()
+    {
+        lock (_gate)
+        {
+            ObjectDisposedException.ThrowIf(_body is null, this);
+            return _entries.Keys.Select(key => new V8VaultEntryReference(key.Item1, key.Item2)).ToArray();
+        }
+    }
 
     /// <summary>The caller owns and must clear the returned copy.</summary>
     public byte[]? CopySecret(V8VaultSecretKind kind, Guid targetId)
