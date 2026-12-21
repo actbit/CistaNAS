@@ -16,6 +16,10 @@
             </StackPanel>
             <StackPanel x:Name="ManagementPanel" Spacing="6" IsVisible="False">
                 <TextBlock Text="受け取りスロットの設定のみ利用できます。V8 の共有ファイルの閲覧・マウントにはまだ対応していません。" TextWrapping="Wrap" />
+                <WrapPanel>
+                    <Button Content="自分の署名指紋 QR を PNG 保存" Click="ExportQrClick" Margin="0,0,8,8" />
+                    <Button Content="自分の公開カードをコピー" Click="CopyQrCardClick" />
+                </WrapPanel>
                 <TextBlock FontWeight="Bold" Text="登録済みスロット" />
                 <ItemsControl x:Name="SlotRows" />
                 <StackPanel Orientation="Horizontal" Spacing="8">
@@ -24,6 +28,12 @@
                 </StackPanel>
                 <TextBlock FontWeight="Bold" Text="新しい受信スロットを作成" />
                 <TextBlock TextWrapping="Wrap" Text="所有者の公開カードを貼り付け、別経路で本人から確認した ID と指紋を照合してください。複数の所有者を指定できます。" />
+                <TextBlock TextWrapping="Wrap" Text="QR を使う場合は、本人から直接受け取った QR 画像だけ選び、別に受け取った公開カードを貼り付けて照合してください。QR を読み込むだけでは追加されません。" />
+                <WrapPanel>
+                    <Button Content="本人の署名指紋 QR 画像を選ぶ" Click="ImportQrClick" Margin="0,0,8,8" />
+                    <Button Content="QR の選択を解除" Click="ClearQrClick" />
+                </WrapPanel>
+                <SelectableTextBlock x:Name="QrSummary" TextWrapping="Wrap" />
                 <TextBox x:Name="OwnerCard" MaxLength="16384" AcceptsReturn="True" MaxHeight="100" PlaceholderText="所有者の公開カード JSON" />
                 <TextBox x:Name="OwnerId" MaxLength="256" PlaceholderText="別経路で確認した所有者 ID" />
                 <TextBox x:Name="OwnerFingerprint" MaxLength="64" PlaceholderText="別経路で確認した所有者の署名指紋 (64 桁)" />
@@ -36,6 +46,9 @@
                 <TextBox x:Name="SlotPassword" MaxLength="1024" PasswordChar="*" IsUndoEnabled="False" PlaceholderText="スロットパスワード" />
                 <TextBox x:Name="CommunicationPassword" MaxLength="1024" PasswordChar="*" IsUndoEnabled="False" PlaceholderText="コミュニケーションパスワード" />
                 <Button Content="スロットを作成" Click="CreateClick" />
+                <TextBlock TextWrapping="Wrap" Text="オンにした保管庫に登録済みの通信用項目を使う場合はこちら。スロット用パスワードは上で入力してください。" />
+                <TextBox x:Name="VaultPassphrase" MaxLength="1024" PasswordChar="*" IsUndoEnabled="False" PlaceholderText="保管庫パスフレーズ" />
+                <Button Content="保管庫の通信用項目を使って作成" Click="CreateWithVaultClick" />
                 <Button x:Name="RetryCreate" Content="同じスロットの登録を確認・再試行" IsVisible="False" Click="RetryClick" />
             </StackPanel>
             <TextBlock x:Name="Result" TextWrapping="Wrap" />

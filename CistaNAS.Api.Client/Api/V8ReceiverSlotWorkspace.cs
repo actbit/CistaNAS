@@ -32,14 +32,22 @@ public sealed class V8VerifiedSlotOwner
 /// does not retain either password; reuse it to preserve the same slot ID and signatures.</summary>
 public sealed class V8PreparedReceiverSlot
 {
-    internal V8PreparedReceiverSlot(object workspace, V8ReceiverSlotRegistration registration)
-        => (Workspace, Registration) = (workspace, registration);
+    internal V8PreparedReceiverSlot(object workspace, V8ReceiverSlotRegistration registration,
+        V8VaultConsentSnapshot? vaultConsent = null)
+        => (Workspace, Registration, VaultConsent) = (workspace, registration, vaultConsent);
 
+    internal V8VaultConsentSnapshot? VaultConsent { get; }
     internal object Workspace { get; }
     internal V8ReceiverSlotRegistration Registration { get; }
     public Guid SlotId => Registration.Policy.SlotId;
     public int MaxVolumes => Registration.Policy.MaxVolumes;
     public int AllowedOwnerCount => Registration.Policy.Owners.Count;
+}
+
+/// <summary>The selected vault entry or its current consent cannot be used to create this slot.</summary>
+public sealed class V8SlotVaultUnavailableException : InvalidOperationException
+{
+    internal V8SlotVaultUnavailableException() : base("The scoped communication vault entry is unavailable.") { }
 }
 
 /// <summary>Platform-neutral receiver-slot workflow for a currently logged-in native client.
@@ -133,6 +141,35 @@ public sealed class V8ReceiverSlotWorkspace : IDisposable
             new V8ReceiverSlotRegistration(policy, signed.Signature, encryptionKey, signed.UserSet));
     }
 
+    /// <summary>Explicitly uses only this recipient's communication entry to prepare one public slot draft.
+    /// Callers own and clear the supplied UTF-8 buffers. No decrypted bytes leave this method.</summary>
+    public async Task<V8PreparedReceiverSlot> PrepareCreateWithVaultAsync(IReadOnlyList<V8VerifiedSlotOwner> allowedOwners,
+        int maxVolumes, ReadOnlyMemory<byte> slotPassphraseUtf8, ReadOnlyMemory<byte> vaultPassphraseUtf8,
+        CancellationToken ct = default)
+    {
+        using var operation = BeginOperation(ct);
+        var token = operation.Token;
+        RequirePassphrase(slotPassphraseUtf8.Span, nameof(slotPassphraseUtf8));
+        RequirePassphrase(vaultPassphraseUtf8.Span, nameof(vaultPassphraseUtf8));
+        var consent = await _client.GetVaultConsentAsync(_scope.DeploymentId, _scope.RecipientId, token)
+            .ConfigureAwait(false);
+        if (consent is not { Enabled: true }) throw new V8SlotVaultUnavailableException();
+
+        byte[]? communication;
+        using (var unlocked = await _client.UnlockLocalVaultAsync(consent, vaultPassphraseUtf8, token)
+            .ConfigureAwait(false))
+            communication = unlocked?.CopySecret(V8VaultSecretKind.Communication, Guid.Empty);
+        if (communication is null) throw new V8SlotVaultUnavailableException();
+
+        try
+        {
+            var prepared = await Task.Run(() => PrepareCreate(allowedOwners, maxVolumes,
+                slotPassphraseUtf8.Span, communication, token), token).ConfigureAwait(false);
+            return new V8PreparedReceiverSlot(_workspace, prepared.Registration, consent);
+        }
+        finally { CryptographicOperations.ZeroMemory(communication); }
+    }
+
     /// <summary>Sends only the public signed draft, under the same login and recipient scope.</summary>
     public async Task<V8ReceiverSlotCreation> SubmitAsync(V8PreparedReceiverSlot prepared, CancellationToken ct = default)
     {
@@ -140,6 +177,15 @@ public sealed class V8ReceiverSlotWorkspace : IDisposable
         ArgumentNullException.ThrowIfNull(prepared);
         if (!ReferenceEquals(prepared.Workspace, _workspace))
             throw new ArgumentException("The prepared V8 receiver slot belongs to another workspace.", nameof(prepared));
+
+        if (prepared.VaultConsent is { } used)
+        {
+            var current = await _client.GetVaultConsentAsync(_scope.DeploymentId, _scope.RecipientId, operation.Token)
+                .ConfigureAwait(false);
+            if (current is not { Enabled: true } || current.Revision != used.Revision)
+                throw new V8SlotVaultUnavailableException();
+            operation.Token.ThrowIfCancellationRequested();
+        }
 
         var result = await _client.CreateReceiverSlotAsync(_scope, prepared.Registration, operation.Token).ConfigureAwait(false);
         operation.Token.ThrowIfCancellationRequested();

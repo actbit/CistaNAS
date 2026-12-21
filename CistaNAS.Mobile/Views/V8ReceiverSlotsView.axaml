@@ -20,6 +20,10 @@
         </StackPanel>
         <StackPanel Spacing="12" IsVisible="{Binding IsBound}">
           <TextBlock IsVisible="{Binding SlotListReady}" Text="受け取りスロットの設定のみ利用できます。V8 の共有ファイルの閲覧・マウントにはまだ対応していません。" TextWrapping="Wrap" />
+          <WrapPanel>
+            <Button Content="自分の署名指紋 QR を PNG 保存" Click="ExportQrClick" Margin="0,0,8,8" />
+            <Button Content="自分の公開カードをコピー" Click="CopyQrCardClick" />
+          </WrapPanel>
           <TextBlock Text="登録済みスロット（一覧情報）" FontWeight="SemiBold" />
           <WrapPanel>
             <Button Content="一覧を更新" Command="{Binding RefreshCommand}" Margin="0,0,8,8" />
@@ -41,9 +45,15 @@
           <StackPanel Spacing="8" IsVisible="{Binding !HasDraft}">
             <TextBlock Text="新しい受け取りスロット" FontWeight="SemiBold" />
             <TextBlock Text="所有者の公開連絡先カードを貼り付け、カードとは別の信頼できる経路で確認したアカウント ID と完全なフィンガープリントを入力してください。" TextWrapping="Wrap" />
+            <TextBlock TextWrapping="Wrap" Text="QR を使う場合は、本人から直接受け取った QR 画像だけ選び、別に受け取った公開カードを貼り付けて照合してください。QR を読み込むだけでは追加されません。" />
+            <WrapPanel>
+              <Button Content="本人の署名指紋 QR 画像を選ぶ" Click="ImportQrClick" Margin="0,0,8,8" />
+              <Button Content="QR の選択を解除" Command="{Binding ClearOwnerQrCommand}" />
+            </WrapPanel>
+            <SelectableTextBlock Text="{Binding OwnerQrSummary}" TextWrapping="Wrap" />
             <TextBox Text="{Binding OwnerCard}" PlaceholderText="所有者の公開連絡先カード（JSON）" AcceptsReturn="True" MaxLength="16000" MaxHeight="120" />
-            <TextBox Text="{Binding OwnerAccount}" PlaceholderText="別経路で確認した所有者 ID" MaxLength="256" />
-            <TextBox Text="{Binding OwnerFingerprint}" PlaceholderText="別経路で確認した署名フィンガープリント" MaxLength="64" />
+            <TextBox Text="{Binding OwnerAccount}" IsEnabled="{Binding !HasOwnerQr}" PlaceholderText="別経路で確認した所有者 ID" MaxLength="256" />
+            <TextBox Text="{Binding OwnerFingerprint}" IsEnabled="{Binding !HasOwnerQr}" PlaceholderText="別経路で確認した署名フィンガープリント" MaxLength="64" />
             <Button Content="この所有者を確認して追加" Command="{Binding ConfirmOwnerCommand}" />
             <ItemsControl ItemsSource="{Binding Owners}">
               <ItemsControl.ItemTemplate>
@@ -62,6 +72,9 @@
             <TextBox Text="{Binding CommunicationPassphrase}" PlaceholderText="V8 通信用パスワード（署名用）" PasswordChar="●" MaxLength="256" />
             <TextBlock Text="パスワードはそれぞれ別のものを入力します。端末に保存せず、サーバーにも送信しません。" TextWrapping="Wrap" />
             <Button Content="受け取りスロットを登録" Command="{Binding CreateSlotCommand}" />
+            <TextBlock Text="オンにした保管庫に登録済みの通信用項目を使う場合はこちら。受け取り専用パスワードは上で入力してください。" TextWrapping="Wrap" />
+            <TextBox Text="{Binding VaultPassphrase}" PlaceholderText="保管庫パスフレーズ" PasswordChar="●" MaxLength="256" IsUndoEnabled="False" />
+            <Button Content="保管庫の通信用項目を使って登録" Command="{Binding CreateSlotWithVaultCommand}" />
           </StackPanel>
           <Button Content="同じ公開データで再試行" Command="{Binding RetryCommand}" IsVisible="{Binding HasDraft}" />
         </StackPanel>

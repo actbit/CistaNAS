@@ -7,6 +7,7 @@ using Avalonia.Controls;
 using Avalonia.Interactivity;
 using Avalonia.Threading;
 using CistaNAS.Client.Api;
+using CistaNAS.Client.Services;
 using CistaNAS.Client.ViewModels;
 using CistaNAS.Shared.Crypto.V8;
 
@@ -32,6 +33,7 @@ public partial class V8ReceiverSlotsWindow : Window
     private Guid _deployment;
     private int? _nextOffset;
     private bool _busy;
+    private V8ContactQr.Candidate? _ownerQr;
 
     public V8ReceiverSlotsWindow()
     {
@@ -92,6 +94,54 @@ public partial class V8ReceiverSlotsWindow : Window
         });
     }
 
+    private async void ExportQrClick(object? sender, RoutedEventArgs args) =>
+        await UseOwnCardAsync((card, ct) => V8ContactQrFiles.ExportAsync(this, card, ct), "署名指紋 QR を保存しました。");
+
+    private async void CopyQrCardClick(object? sender, RoutedEventArgs args) =>
+        await UseOwnCardAsync((card, ct) => V8ContactQrFiles.CopyCardAsync(this, card, ct), "公開カードだけをコピーしました。");
+
+    private Task UseOwnCardAsync(Func<V8ContactIdentityCard, CancellationToken, Task<bool>> action, string message) => RunAsync(async () =>
+    {
+        if (_workspace is null || _session is not { } session || session.State.Enrollment?.Card is not { } card) return;
+        using var stop = CancellationTokenSource.CreateLinkedTokenSource(_cancel, session.Lifetime);
+        if (await action(card, stop.Token) && IsCurrent) Result.Text = message;
+    });
+
+    private async void ImportQrClick(object? sender, RoutedEventArgs args) => await RunAsync(async () =>
+    {
+        if (_workspace is null || _pending is not null || _session is not { } session) return;
+        using var stop = CancellationTokenSource.CreateLinkedTokenSource(_cancel, session.Lifetime);
+        ClearQr();
+        try
+        {
+            var qr = await V8ContactQrFiles.ImportAsync(this, stop.Token);
+            if (!IsCurrent || qr is null) return;
+            if (qr.DeploymentId != _deployment) throw new InvalidDataException();
+            _ownerQr = qr;
+            SetQrFieldsEnabled(false);
+            QrSummary.Text = $"未照合の QR\n導入 ID: {qr.DeploymentId:D}\n所有者 ID: {qr.AccountId}\n署名指紋: {qr.Fingerprint}";
+            Result.Text = "本人から直接受け取った QR であることを確認し、別に受け取った公開カードを貼り付けてください。";
+        }
+        catch (Exception e) when (e is IOException or InvalidDataException or InvalidOperationException)
+        {
+            if (IsCurrent) Result.Text = "この導入 ID の V8 署名指紋 QR が入った PNG/JPEG（4 MiB、長辺 2048 以下）を選んでください。";
+        }
+    });
+
+    private void ClearQrClick(object? sender, RoutedEventArgs args)
+    {
+        if (IsCurrent && !_busy) ClearQr();
+    }
+
+    private void ClearQr()
+    {
+        _ownerQr = null;
+        QrSummary.Text = "";
+        SetQrFieldsEnabled(true);
+    }
+
+    private void SetQrFieldsEnabled(bool enabled) => OwnerId.IsEnabled = OwnerFingerprint.IsEnabled = enabled;
+
     private void AddOwnerClick(object? sender, RoutedEventArgs args)
     {
         if (!IsCurrent || _workspace is null || _busy || _pending is not null) return;
@@ -100,7 +150,8 @@ public partial class V8ReceiverSlotsWindow : Window
             if (OwnerCard.Text is not { Length: > 0 and <= 16_384 } json || _owners.Count >= 64)
                 throw new ArgumentException();
             var card = JsonSerializer.Deserialize<V8ContactIdentityCard>(json, CardJson);
-            var owner = V8VerifiedSlotOwner.Confirm(card, _deployment, OwnerId.Text ?? "", OwnerFingerprint.Text ?? "");
+            var owner = _ownerQr is { } qr ? qr.ConfirmCard(card, _deployment)
+                : V8VerifiedSlotOwner.Confirm(card, _deployment, OwnerId.Text ?? "", OwnerFingerprint.Text ?? "");
             if (_owners.Any(x => x.OwnerId == owner.OwnerId))
             {
                 Result.Text = "この所有者は既に照合済みです。";
@@ -109,6 +160,7 @@ public partial class V8ReceiverSlotsWindow : Window
             _owners.Add(owner);
             OwnerRows.ItemsSource = _owners.Select(x => $"{x.OwnerId} · {x.SigningFingerprint}").ToArray();
             OwnerCard.Text = OwnerId.Text = OwnerFingerprint.Text = "";
+            ClearQr();
             Result.Text = "";
         }
         catch (Exception e) when (e is ArgumentException or System.IO.InvalidDataException or JsonException)
@@ -150,9 +202,10 @@ public partial class V8ReceiverSlotsWindow : Window
         NextPage.IsVisible = _nextOffset.HasValue;
     }
 
-    private async void CreateClick(object? sender, RoutedEventArgs args)
-    {
-        await RunAsync(async () =>
+    private async void CreateClick(object? sender, RoutedEventArgs args) => await CreateAsync(false);
+    private async void CreateWithVaultClick(object? sender, RoutedEventArgs args) => await CreateAsync(true);
+
+    private Task CreateAsync(bool useVault) => RunAsync(async () =>
         {
             if (_workspace is not { } workspace || _pending is not null) return;
             byte[] a = [], b = [];
@@ -162,11 +215,13 @@ public partial class V8ReceiverSlotsWindow : Window
                     || max is < 1 or > 1024 || _owners.Count == 0)
                     throw new ArgumentException();
                 a = ReadPassword(SlotPassword);
-                b = ReadPassword(CommunicationPassword);
+                b = ReadPassword(useVault ? VaultPassphrase : CommunicationPassword);
                 ClearPasswords();
                 var owners = _owners.ToArray();
                 // Do not block the Avalonia thread on the two local KDFs.
-                var prepared = await Task.Run(() => workspace.PrepareCreate(owners, max, a, b, _cancel), _cancel);
+                var prepared = useVault
+                    ? await workspace.PrepareCreateWithVaultAsync(owners, max, a, b, _cancel)
+                    : await Task.Run(() => workspace.PrepareCreate(owners, max, a, b, _cancel), _cancel);
                 if (!IsCurrent) return;
                 _pending = prepared;
                 RetryCreate.IsVisible = true;
@@ -174,7 +229,9 @@ public partial class V8ReceiverSlotsWindow : Window
             catch (Exception e) when (e is ArgumentException or CryptographicException)
             {
                 if (IsCurrent)
-                    Result.Text = "所有者、最大数、2 つの異なるパスワードと通信パスワードの登録を確認してください。";
+                    Result.Text = useVault
+                        ? "保管庫のパスフレーズ、登録済みの通信用項目とスロットの入力を確認してください。"
+                        : "所有者、最大数、2 つの異なるパスワードと通信パスワードの登録を確認してください。";
                 return;
             }
             finally
@@ -185,7 +242,6 @@ public partial class V8ReceiverSlotsWindow : Window
             }
             await SubmitPendingAsync();
         });
-    }
 
     private async void RetryClick(object? sender, RoutedEventArgs args)
     {
@@ -227,7 +283,7 @@ public partial class V8ReceiverSlotsWindow : Window
         return StrictUtf8.GetBytes(value);
     }
 
-    private void ClearPasswords() => SlotPassword.Text = CommunicationPassword.Text = "";
+    private void ClearPasswords() => SlotPassword.Text = CommunicationPassword.Text = VaultPassphrase.Text = "";
 
     private async Task RunAsync(Func<Task> action)
     {
@@ -235,9 +291,17 @@ public partial class V8ReceiverSlotsWindow : Window
         _busy = true;
         TrustPanel.IsEnabled = ManagementPanel.IsEnabled = false;
         try { await action(); }
+        catch (V8SlotVaultUnavailableException)
+        {
+            _pending = null;
+            RetryCreate.IsVisible = false;
+            if (IsCurrent)
+                Result.Text = "保管庫の通信用項目を利用できません。保管庫の設定とスロット一覧を確認してください。";
+        }
         catch (Exception e) when (e is ArgumentException or InvalidOperationException or OperationCanceledException
             or System.Net.Http.HttpRequestException or System.IO.IOException or System.IO.InvalidDataException
-            or JsonException or CryptographicException)
+            or JsonException or CryptographicException or UnauthorizedAccessException
+            or NotSupportedException or System.Runtime.InteropServices.ExternalException)
         {
             if (IsCurrent)
                 Result.Text = _pending is null ? "処理を完了できませんでした。接続と登録状態を確認してください。"
