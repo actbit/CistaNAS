@@ -194,6 +194,14 @@ public partial class V8OwnerSaveWindow : Window
                 Status.Text = "保存が拒否されました。容量、接続先、権限を確認してください。";
             }
         }
+        catch (Exception ex) when (ex is InvalidOperationException or ArgumentException)
+        {
+            // Logout can dispose the transport while an awaited send is in flight.
+            // A locally invalid scope or disposed transport cannot authorize another save.
+            if (_stop.IsCancellationRequested) return;
+            ResetDraft();
+            Status.Text = "保存を続けられません。接続とログインを確認してください。";
+        }
     });
 
     private void ResetDraft()
