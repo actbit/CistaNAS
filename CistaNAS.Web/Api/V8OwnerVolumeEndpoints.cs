@@ -26,6 +26,19 @@ internal static class V8OwnerVolumeEndpoints
             .RequireAuthorization(new AuthorizeAttribute { AuthenticationSchemes = JwtBearerDefaults.AuthenticationScheme })
             .RequireRateLimiting("api");
 
+        routes.MapMethods("/capability", [HttpMethods.Head], async (UserManager<ApplicationUser> accounts,
+            V8SigningIdentityRegistry signing, HttpContext ctx) =>
+        {
+            ctx.Response.Headers.CacheControl = "no-store";
+            if (!ctx.Request.IsHttps) return Results.BadRequest();
+            var owner = await V8SigningIdentityEndpoints.ResolveCurrentAccountAsync(accounts, ctx);
+            if (owner is null) return Results.Unauthorized();
+            if (await signing.ReadOwnAsync(deploymentId, owner.Id, ctx.RequestAborted) is null)
+                return Results.NotFound();
+            ctx.Response.Headers["X-CistaNAS-V8-Owner-Capability"] = "owner-volumes-v1";
+            return Results.NoContent();
+        });
+
         // Discovery IDs are hints only; selecting an ID still requires a scoped read and local unlock.
         routes.MapGet("", async (Guid? after, int? limit, UserManager<ApplicationUser> accounts,
             V8SigningIdentityRegistry signing, V8VolumeBootstrap bootstrap, HttpContext ctx) =>
