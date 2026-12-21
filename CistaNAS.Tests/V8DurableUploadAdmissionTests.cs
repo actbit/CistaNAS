@@ -514,13 +514,18 @@ public sealed class V8DurableUploadAdmissionTests
             {
                 await using var db = f.Open();
                 string[] names = db.Database.GetMigrations().ToArray();
-                Assert.EndsWith("_V8DurableUploadAdmission", names[^1]);
-                await db.GetService<IMigrator>().MigrateAsync(names[^2]);
+                var admissionMigration = Assert.Single(names, name =>
+                    name.EndsWith("_V8DurableUploadAdmission", StringComparison.Ordinal));
+                int admissionIndex = Array.IndexOf(names, admissionMigration);
+                Assert.True(admissionIndex > 0, "The admission migration must have a predecessor.");
+                await db.GetService<IMigrator>().MigrateAsync(names[admissionIndex - 1]);
+                Assert.DoesNotContain(admissionMigration, await db.Database.GetAppliedMigrationsAsync());
                 var wrap = new V8OwnerPasswordWrap("password", new("argon2id", 600_000, 65_536, 4, 4, new byte[16]),
                     new("aes-256-gcm", new byte[12], new byte[32], new byte[16]));
                 Assert.Equal(V8BootstrapResult.Created,
                     await new V8VolumeBootstrap(db).CreateAsync(f._deployment, Owner, f._volume, wrap));
                 await db.Database.MigrateAsync();
+                Assert.Contains(admissionMigration, await db.Database.GetAppliedMigrationsAsync());
                 Assert.Equal(Owner, (await db.V8VolumeAuthorities.AsNoTracking().SingleAsync()).OwnerId);
                 return f;
             }

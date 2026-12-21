@@ -1,8 +1,18 @@
 using System.Diagnostics;
+using System.Security.Claims;
+using System.Text.Encodings.Web;
 using CistaNAS.Web.Data;
 using CistaNAS.Web.Identity;
+using CistaNAS.Web.Services.V8;
+using Microsoft.AspNetCore.Authentication;
+using Microsoft.AspNetCore.Authentication.JwtBearer;
+using Microsoft.AspNetCore.Http;
+using Microsoft.AspNetCore.Identity;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
+using Microsoft.Extensions.Options;
 using Npgsql;
 using Xunit;
 
@@ -244,6 +254,75 @@ public class PostgreSqlMigrationTests(PostgresContainerFixture pg)
             db3.Users.Add(new ApplicationUser { UserName = "new-user" });
             await db3.SaveChangesAsync();
         }
+    }
+
+    [SkippableFact]
+    public async Task V8PasswordVault_MigratedPostgreSql_RejectsStaleAndCrossAccountWrites()
+    {
+        RequireDocker();
+        string cs = await pg.CreateTestDatabaseAsync();
+        await using var initialContext = CreateContext(cs);
+        await initialContext.Database.MigrateAsync();
+        Assert.Contains(await initialContext.Database.GetAppliedMigrationsAsync(),
+            id => id.EndsWith("_V8DormantPasswordVault", StringComparison.Ordinal));
+
+        var services = new ServiceCollection().AddLogging();
+        services.AddDbContext<AppDbContext>(o => o.UseNpgsql(cs, b => b.MigrationsAssembly(MigrationsAssembly)));
+        services.AddIdentityCore<ApplicationUser>().AddEntityFrameworkStores<AppDbContext>();
+        services.AddAuthentication().AddScheme<AuthenticationSchemeOptions, VaultFixtureBearer>(
+            JwtBearerDefaults.AuthenticationScheme, _ => { });
+        await using var provider = services.BuildServiceProvider();
+        var deployment = Guid.NewGuid();
+
+        async Task<V8PasswordVaultAccount> CreateAccountAsync(string name)
+        {
+            await using var scope = provider.CreateAsyncScope();
+            var users = scope.ServiceProvider.GetRequiredService<UserManager<ApplicationUser>>();
+            var user = new ApplicationUser { UserName = name };
+            Assert.True((await users.CreateAsync(user)).Succeeded);
+            var context = new DefaultHttpContext { RequestServices = scope.ServiceProvider };
+            context.Request.Scheme = "https";
+            context.Items[typeof(VaultFixtureBearer)] = new ClaimsPrincipal(new ClaimsIdentity(
+                [new Claim(ClaimTypes.Name, name), new Claim("secst", user.SecurityStamp!)], "postgres-test"));
+            return Assert.IsType<V8PasswordVaultAccount>(
+                await V8PasswordVaultAccount.ResolveAsync(true, deployment, context, users));
+        }
+
+        var userAccount = await CreateAccountAsync("vault-owner");
+        var otherAccount = await CreateAccountAsync("vault-other");
+        byte[] initialEnvelope = Enumerable.Repeat((byte)0x91, 24).ToArray();
+        byte[] updatedEnvelope = Enumerable.Repeat((byte)0x63, 31).ToArray();
+
+        await using var firstContext = CreateContext(cs);
+        var first = new V8PasswordVaultStore(firstContext);
+        Assert.Equal(V8PasswordVaultWrite.Written, await first.WriteAsync(userAccount, 0, initialEnvelope));
+        await using var secondContext = CreateContext(cs);
+        var second = new V8PasswordVaultStore(secondContext);
+        Assert.Equal(V8PasswordVaultWrite.Conflict, await second.WriteAsync(userAccount, 0, updatedEnvelope));
+        var before = Assert.IsType<V8PasswordVaultSnapshot>(await second.ReadAsync(userAccount));
+        Assert.Equal(1, before.Revision);
+        Assert.Equal(initialEnvelope, before.Envelope);
+        Assert.Equal(V8PasswordVaultWrite.Conflict, await second.WriteAsync(otherAccount, 1, updatedEnvelope));
+        Assert.Equal(V8PasswordVaultWrite.Written, await second.WriteAsync(userAccount, 1, updatedEnvelope));
+        Assert.Equal(V8PasswordVaultWrite.Conflict, await first.WriteAsync(userAccount, 1, initialEnvelope));
+
+        await using var readContext = CreateContext(cs);
+        var read = new V8PasswordVaultStore(readContext);
+        var after = Assert.IsType<V8PasswordVaultSnapshot>(await read.ReadAsync(userAccount));
+        Assert.Equal(2, after.Revision);
+        Assert.Equal(updatedEnvelope, after.Envelope);
+        Assert.Null(await read.ReadAsync(otherAccount));
+    }
+
+    private sealed class VaultFixtureBearer(
+        IOptionsMonitor<AuthenticationSchemeOptions> options, ILoggerFactory logger, UrlEncoder encoder)
+        : AuthenticationHandler<AuthenticationSchemeOptions>(options, logger, encoder)
+    {
+        protected override Task<AuthenticateResult> HandleAuthenticateAsync()
+            => Task.FromResult(Context.Items.TryGetValue(typeof(VaultFixtureBearer), out var value)
+                && value is ClaimsPrincipal principal
+                ? AuthenticateResult.Success(new AuthenticationTicket(principal, Scheme.Name))
+                : AuthenticateResult.NoResult());
     }
 
     [SkippableFact]

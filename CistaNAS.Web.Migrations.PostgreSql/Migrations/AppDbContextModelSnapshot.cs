@@ -366,6 +366,28 @@ namespace CistaNAS.Web.Migrations.PostgreSql.Migrations
                     b.ToTable("V8FileDescriptors", (string)null);
                 });
 
+            modelBuilder.Entity("CistaNAS.Web.Identity.V8PasswordVaultRecord", b =>
+                {
+                    b.Property<Guid>("DeploymentId")
+                        .HasColumnType("uuid");
+
+                    b.Property<string>("AccountId")
+                        .HasMaxLength(256)
+                        .HasColumnType("character varying(256)");
+
+                    b.Property<byte[]>("Envelope")
+                        .IsRequired()
+                        .HasMaxLength(32768)
+                        .HasColumnType("bytea");
+
+                    b.Property<long>("Revision")
+                        .HasColumnType("bigint");
+
+                    b.HasKey("DeploymentId", "AccountId");
+
+                    b.ToTable("V8PasswordVaults", (string)null);
+                });
+
             modelBuilder.Entity("CistaNAS.Web.Identity.V8SaveOperationReceipt", b =>
                 {
                     b.Property<Guid>("DeploymentId")
