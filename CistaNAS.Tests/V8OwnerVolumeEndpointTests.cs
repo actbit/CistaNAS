@@ -528,6 +528,10 @@ public sealed partial class V8OwnerVolumeEndpointTests
             var ownerPin = new V8SlotSignerPin(ownerId, ownerEnrollment.Card.Fingerprint);
             using var typedOwner = new CistaNasV8SigningIdentityClient(origin, ownerToken, NewHandler());
             var identity = Assert.IsType<V8OwnSigningIdentity>(await typedOwner.GetOwnAsync());
+            Assert.True(await typedOwner.IsOwnerVolumeManagementAvailableAsync(identity));
+            using (var request = new HttpRequestMessage(HttpMethod.Head, "/api/v8/owner/volumes/capability"))
+            using (var noLogin = await client.SendAsync(request))
+                Assert.Equal(HttpStatusCode.Unauthorized, noLogin.StatusCode);
             var ownerBinding = typedOwner.BindOwnerVolumes(identity, deployment, ownerPin);
             var draft = typedOwner.PrepareOwnerVolume(ownerBinding, volume, password);
             Assert.Equal(V8OwnerVolumeCreation.Created, await typedOwner.CreateOwnerVolumeAsync(ownerBinding, draft));
@@ -972,6 +976,13 @@ public sealed partial class V8OwnerVolumeEndpointTests
                                 await NativeV8OwnerShareFixture.RunAsync(ownerWindow, origin, ownerToken, NewHandler,
                                     ownerEnrollment.Card, receiverEnrollment.Card, volume, ownerUiSlot,
                                     System.Text.Encoding.UTF8.GetString(password), System.Text.Encoding.UTF8.GetString(ownerCommunication));
+                                Guid newlyCreated = await NativeV8OwnerVolumesFixture.RunAsync(ownerWindow, origin, ownerToken,
+                                    NewHandler, deployment, ownerId, ownerEnrollment.Card.Fingerprint,
+                                    System.Text.Encoding.UTF8.GetString(password));
+                                var discovered = Assert.IsType<V8OwnOwnerVolume>(
+                                    await typedOwner.ReadOwnOwnerVolumeAsync(ownerBinding, newlyCreated));
+                                using (var local = V8OwnerPasswordBootstrap.Open(discovered.Scope, discovered.PasswordWrap, password))
+                                    Assert.Equal(32, local.Borrow().Length);
                                 var uploadVolumeId = Guid.NewGuid();
                                 string selectedPath = Path.Combine(root.FullName, "native-owner-selected.txt");
                                 await File.WriteAllBytesAsync(selectedPath, second);
