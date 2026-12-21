@@ -38,7 +38,7 @@ namespace CistaNAS.Tests;
 public sealed class V8OwnerVolumeEndpointTests
 {
     [Fact]
-    public async Task RealHttpsVaultSyncHonorsConsentAndEnvelopeRevisionsAcrossLogins()
+    public async Task RealHttpsVaultSyncAndLocalUnlockAcrossLogins()
     {
         using var cert = CreateLocalCertificate();
         var root = Directory.CreateTempSubdirectory("cista-v8-vault-consent-");
@@ -212,6 +212,37 @@ public sealed class V8OwnerVolumeEndpointTests
             var retained = Assert.IsType<V8VaultEnvelope>(await secondWire.GetVaultEnvelopeAsync(renewed));
             Assert.Equal(1, retained.Revision);
             Assert.Equal(fixtureCiphertext, retained.Bytes);
+            // Exercise actual client-side sealing and unlocking; the earlier 32 KiB test is wire-only.
+            byte[] vaultPassphrase = "Fixture-Vault-Only-Password!"u8.ToArray();
+            byte[] slotSecret = "Fixture-Slot-Password-123"u8.ToArray();
+            byte[] wrongPassphrase = "Not-the-Fixed-Vault-Password!"u8.ToArray();
+            Guid slotId = Guid.NewGuid();
+            try
+            {
+                Assert.Equal(V8VaultEnvelopeWrite.Written, await secondWire.SaveLocalVaultAsync(renewed, 1, vaultPassphrase,
+                    [new(V8VaultSecretKind.Slot, slotId, slotSecret)]));
+                var firstRenewed = Assert.IsType<V8VaultConsentSnapshot>(await firstWire.GetVaultConsentAsync(deployment, ownerId));
+                var sealedVault = Assert.IsType<V8VaultEnvelope>(await firstWire.GetVaultEnvelopeAsync(firstRenewed));
+                Assert.Equal(2, sealedVault.Revision);
+                Assert.True(sealedVault.Bytes.AsSpan().IndexOf(slotSecret) < 0);
+                Assert.True(sealedVault.Bytes.AsSpan().IndexOf(vaultPassphrase) < 0);
+                await Assert.ThrowsAsync<CryptographicException>(() => firstWire.UnlockLocalVaultAsync(firstRenewed, wrongPassphrase));
+                using var unlocked = Assert.IsType<V8UnlockedPasswordVault>(
+                    await firstWire.UnlockLocalVaultAsync(firstRenewed, vaultPassphrase));
+                Assert.Equal(2, unlocked.Revision);
+                byte[] decoded = Assert.IsType<byte[]>(unlocked.CopySecret(V8VaultSecretKind.Slot, slotId));
+                try { Assert.Equal(slotSecret, decoded); }
+                finally { CryptographicOperations.ZeroMemory(decoded); }
+                Assert.Null(unlocked.CopySecret(V8VaultSecretKind.Communication, Guid.Empty));
+                unlocked.Dispose();
+                Assert.Throws<ObjectDisposedException>(() => unlocked.CopySecret(V8VaultSecretKind.Slot, slotId));
+            }
+            finally
+            {
+                CryptographicOperations.ZeroMemory(vaultPassphrase);
+                CryptographicOperations.ZeroMemory(slotSecret);
+                CryptographicOperations.ZeroMemory(wrongPassphrase);
+            }
             Assert.Equal(V8VaultConsentWrite.Written, await secondWire.PutVaultConsentAsync(renewed, false));
             await using (var change = app.Services.CreateAsyncScope())
             {
