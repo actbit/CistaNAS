@@ -46,6 +46,9 @@ public sealed partial class VolumesViewModel(AppServices app) : SessionViewModel
         if (HasV8ReceiverSlots) app.Navigation.NavigateTo(new V8ReceiverSlotsViewModel(app));
     }
 
+    [RelayCommand]
+    private void OpenV8PasswordVault() => app.Navigation.NavigateTo(new V8PasswordVaultViewModel(app));
+
     public ObservableCollection<VolumeListItem> Volumes { get; } = [];
 
     [ObservableProperty]
