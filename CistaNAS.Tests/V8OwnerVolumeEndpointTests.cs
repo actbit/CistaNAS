@@ -939,6 +939,37 @@ public sealed partial class V8OwnerVolumeEndpointTests
                                 await NativeV8OwnerShareFixture.RunAsync(ownerWindow, origin, ownerToken, NewHandler,
                                     ownerEnrollment.Card, receiverEnrollment.Card, volume, ownerUiSlot,
                                     System.Text.Encoding.UTF8.GetString(password), System.Text.Encoding.UTF8.GetString(ownerCommunication));
+                                var uploadVolumeId = Guid.NewGuid();
+                                string selectedPath = Path.Combine(root.FullName, "native-owner-selected.txt");
+                                await File.WriteAllBytesAsync(selectedPath, second);
+                                Guid uploadedId = await NativeV8OwnerSaveFixture.RunAsync(ownerWindow, origin, ownerToken,
+                                    NewHandler, async client =>
+                                    {
+                                        var state = Assert.IsType<V8OwnSigningIdentity>(await client.GetOwnAsync());
+                                        var bound = client.BindOwnerVolumes(state, deployment, ownerPin);
+                                        var ownerDraft = client.PrepareOwnerVolume(bound, uploadVolumeId, password);
+                                        Assert.Equal(V8OwnerVolumeCreation.Created, await client.CreateOwnerVolumeAsync(bound, ownerDraft));
+                                        var bootstrap = Assert.IsType<V8OwnOwnerVolume>(
+                                            await client.ReadOwnOwnerVolumeAsync(bound, uploadVolumeId));
+                                        return (bound, bootstrap);
+                                    }, selectedPath, System.Text.Encoding.UTF8.GetString(password));
+                                var openedUpload = Assert.IsType<V8OwnOwnerVolume>(
+                                    await typedOwner.ReadOwnOwnerVolumeAsync(ownerBinding, uploadVolumeId));
+                                using var uploadedGroupKey = V8OwnerPasswordBootstrap.Open(
+                                    openedUpload.Scope, openedUpload.PasswordWrap, password);
+                                byte[] openedKey = uploadedGroupKey.Borrow().ToArray();
+                                try
+                                {
+                                    var uploadedFile = new V8FileDekContext(deployment, uploadVolumeId, uploadedId, 1);
+                                    await ReadExactAsync(ownerFiles,
+                                        $"/api/v8/owner/volumes/{uploadVolumeId:D}/files/{uploadedId:D}",
+                                        uploadedFile, 1, openedKey, second);
+                                    await DeniedAsync(ownerFiles,
+                                        $"/api/v8/owner/volumes/{uploadVolumeId:D}/files/{uploadedId:D}" + Query(2),
+                                        HttpStatusCode.NotFound);
+                                }
+                                finally { CryptographicOperations.ZeroMemory(openedKey); }
+                                Console.WriteLine("Native Windows owner save: source-selected, explicit confirmation, commit-only retry, and full byte readback.");
                             });
                             var uiScope = new V8SlotGroupKeyScope(deployment, ownerUiSlot, volume, ownerId, 1, 1,
                                 V8SlotSignatures.GetPolicyDigest(ownerUiPolicy));
