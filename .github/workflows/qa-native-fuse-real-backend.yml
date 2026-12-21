@@ -70,7 +70,7 @@ jobs:
           if [ "$ready" != 1 ]; then tail -n 35 "$state/app.log"; exit 1; fi
           export TMPDIR="$ram/" CISTANAS_FUSE_E2E_ENDPOINT="$ASPNETCORE_URLS/"
           export CISTANAS_TEST_DISPOSABLE_FUSE_BACKEND=1
-          dotnet test CistaNAS.Fuse.Tests/CistaNAS.Fuse.Tests.csproj -c Release --no-build             --filter Category=RequiresDisposableFuseBackend --logger 'trx;LogFileName=fuse-native.trx'             --logger 'console;verbosity=normal' --results-directory "$state/results"
+          dotnet test CistaNAS.Fuse.Tests/CistaNAS.Fuse.Tests.csproj -c Release --no-build             --filter 'Category=RequiresDisposableFuseBackend|FullyQualifiedName~RealOrdinaryFuseTests' --logger 'trx;LogFileName=fuse-native.trx'             --logger 'console;verbosity=normal' --results-directory "$state/results"
           python3 - "$state/results/fuse-native.trx" <<'PY'
           import sys, xml.etree.ElementTree as ET
           expected = {
