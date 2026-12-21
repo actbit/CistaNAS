@@ -618,7 +618,8 @@ public sealed class V8OwnerVolumeEndpointTests
                 Assert.Empty((await noList.Content.ReadFromJsonAsync<CistaNasV8SigningIdentityClient.V8ReceivedVolumeHintPage>())!.Items);
             }
 
-            using (var receiverSession = new CistaNasV8SigningIdentityClient(origin, otherToken, NewHandler()))
+            using (var observed = new ObserveV8DiscoveryFixtureRequests(NewHandler()))
+            using (var receiverSession = new CistaNasV8SigningIdentityClient(origin, otherToken, observed))
             {
                 var receiverIdentity = Assert.IsType<V8OwnSigningIdentity>(await receiverSession.GetOwnAsync());
                 var receiverBinding = receiverSession.BindReceiverSlots(receiverIdentity, deployment, recipientPin);
@@ -636,6 +637,40 @@ public sealed class V8OwnerVolumeEndpointTests
                     receiverSlot, ownerPin));
                 await Assert.ThrowsAsync<InvalidDataException>(() => receiverSession.ReadReceivedKeyAsync(receiverBinding,
                     expectedShare, receiverSlot, ownerPin with { Fingerprint = new string('A', 64) }));
+                var pinnedOwner = V8VerifiedSlotOwner.Confirm(ownerEnrollment.Card, deployment, ownerId, ownerPin.Fingerprint);
+                var pinnedSelfInstead = V8VerifiedSlotOwner.Confirm(receiverEnrollment.Card, deployment, otherId, recipientPin.Fingerprint);
+                using var discoveryLifetime = new CancellationTokenSource();
+                using var discovery = new V8RecipientDiscoveryModel(receiverSession, receiverIdentity, deployment,
+                    recipientPin, discoveryLifetime.Token);
+                Assert.Null(discovery.CurrentPage);
+                int envelopeRequests = observed.EnvelopeRequests;
+                await Assert.ThrowsAsync<InvalidOperationException>(() => discovery.CertifyAsync(volume, pinnedOwner));
+                var listed = Assert.IsType<V8RecipientDiscoveryPage>(await discovery.RefreshAsync(slotId, limit: 1));
+                Assert.Same(listed, discovery.CurrentPage);
+                Assert.Equal(found, Assert.Single(listed.Hints));
+                Assert.Equal(envelopeRequests, observed.EnvelopeRequests); // Listing does not fetch or unlock.
+                await Assert.ThrowsAsync<ArgumentException>(() => discovery.CertifyAsync(volume, pinnedSelfInstead));
+                await Assert.ThrowsAsync<ArgumentException>(() => discovery.CertifyAsync(Guid.NewGuid(), pinnedOwner));
+                Assert.Equal(envelopeRequests, observed.EnvelopeRequests);
+                Assert.Equal(new V8CertifiedRecipientVolume(slotId, volume, ownerId, 1),
+                    await discovery.CertifyAsync(volume, pinnedOwner));
+                Assert.Equal(envelopeRequests + 1, observed.EnvelopeRequests);
+
+                // Hold a real successful HTTPS page after receipt, then simulate endpoint/logout
+                // before the presentation model can publish it.
+                observed.HoldNextPage = true;
+                var lateRefresh = discovery.RefreshAsync(slotId);
+                try
+                {
+                    await observed.PageHeld.Task.WaitAsync(TimeSpan.FromSeconds(15));
+                    discoveryLifetime.Cancel();
+                    Assert.Null(discovery.CurrentPage);
+                }
+                finally { observed.ReleasePage.TrySetResult(); }
+                await Assert.ThrowsAnyAsync<OperationCanceledException>(() => lateRefresh);
+                Assert.Null(discovery.CurrentPage);
+                await Assert.ThrowsAnyAsync<OperationCanceledException>(() => discovery.CertifyAsync(volume, pinnedOwner));
+
                 byte[] key = receiverSession.OpenReceivedKey(receiverBinding, received, slotPassword);
                 try
                 {
@@ -843,5 +878,32 @@ public sealed class V8OwnerVolumeEndpointTests
                 ? X509KeyStorageFlags.UserKeySet : X509KeyStorageFlags.DefaultKeySet);
         }
         finally { CryptographicOperations.ZeroMemory(pfx); }
+    }
+    private sealed class ObserveV8DiscoveryFixtureRequests(HttpMessageHandler inner) : DelegatingHandler(inner)
+    {
+        private int _envelopeRequests;
+        public int EnvelopeRequests => Volatile.Read(ref _envelopeRequests);
+        public bool HoldNextPage { get; set; }
+        public TaskCompletionSource PageHeld { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public TaskCompletionSource ReleasePage { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
+        {
+            string? path = request.RequestUri?.AbsolutePath;
+            if (path?.EndsWith("/key-envelope", StringComparison.Ordinal) == true)
+                Interlocked.Increment(ref _envelopeRequests);
+            var response = await base.SendAsync(request, ct);
+            if (!HoldNextPage || path?.EndsWith("/received-volumes", StringComparison.Ordinal) != true)
+                return response;
+            HoldNextPage = false;
+            try
+            {
+                response.EnsureSuccessStatusCode();
+                PageHeld.TrySetResult();
+                await ReleasePage.Task.WaitAsync(TimeSpan.FromSeconds(20));
+                return response;
+            }
+            catch { response.Dispose(); throw; }
+        }
     }
 }

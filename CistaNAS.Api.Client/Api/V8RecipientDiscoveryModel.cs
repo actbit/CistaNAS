@@ -1,0 +1,171 @@
+using CistaNAS.Shared.Crypto.V8;
+using static CistaNAS.Client.Api.CistaNasV8SigningIdentityClient;
+
+namespace CistaNAS.Client.Api;
+
+/// <summary>One page of discovery hints, not authorization or verified volume metadata.</summary>
+public sealed record V8RecipientDiscoveryPage(
+    Guid SlotId, IReadOnlyList<V8ReceivedVolumeHint> Hints, int? NextOffset);
+
+/// <summary>Verified public attachment coordinates. No wrapped envelope, password or key is retained.</summary>
+public sealed record V8CertifiedRecipientVolume(Guid SlotId, Guid VolumeId, string OwnerId, int KeyEpoch);
+
+/// <summary>Platform-neutral model for an explicit, signed-slot recipient discovery screen.
+/// The owning UI must cancel its required lifetime on logout or endpoint/account changes,
+/// and clear rendered selections when that lifetime ends. No background polling, unlock, or mount.
+/// </summary>
+public sealed class V8RecipientDiscoveryModel : IDisposable
+{
+    private readonly object _gate = new();
+    private readonly CistaNasV8SigningIdentityClient _client;
+    private readonly V8ReceiverSlotsSession _scope;
+    private readonly CancellationToken _login;
+    private readonly CancellationTokenSource _closing = new();
+    private readonly CancellationToken _closed;
+    private readonly CancellationTokenRegistration _loginRegistration;
+    private V8RecipientDiscoveryPage? _page;
+    private long _revision;
+    private bool _disposed;
+
+    public V8RecipientDiscoveryModel(CistaNasV8SigningIdentityClient client, V8OwnSigningIdentity ownState,
+        Guid expectedDeployment, V8SlotSignerPin independentlyVerifiedSelf, CancellationToken loginLifetime)
+    {
+        ArgumentNullException.ThrowIfNull(client);
+        if (!loginLifetime.CanBeCanceled)
+            throw new ArgumentException("A cancellable login lifetime is required.", nameof(loginLifetime));
+        loginLifetime.ThrowIfCancellationRequested();
+        _client = client;
+        _scope = client.BindReceiverSlots(ownState, expectedDeployment, independentlyVerifiedSelf);
+        _login = loginLifetime;
+        _closed = _closing.Token;
+        _loginRegistration = loginLifetime.Register(ClearPage);
+    }
+
+    public V8RecipientDiscoveryPage? CurrentPage
+    {
+        get
+        {
+            lock (_gate) return _disposed || _login.IsCancellationRequested ? null : _page;
+        }
+    }
+
+    /// <summary>Fetch a verified, current slot first; never use a list row as proof of slot policy.
+    /// An unavailable endpoint or slot leaves no rows. The latest explicit refresh wins.
+    /// </summary>
+    public async Task<V8RecipientDiscoveryPage?> RefreshAsync(Guid slotId, int offset = 0, int limit = 32,
+        CancellationToken ct = default)
+    {
+        if (slotId == Guid.Empty) throw new ArgumentException("Choose a receiver slot.", nameof(slotId));
+        if (offset is < 0 or > 1024) throw new ArgumentOutOfRangeException(nameof(offset));
+        if (limit is < 1 or > 64) throw new ArgumentOutOfRangeException(nameof(limit));
+        using var operation = BeginOperation(ct);
+        var token = operation.Token;
+        long revision;
+        lock (_gate)
+        {
+            token.ThrowIfCancellationRequested();
+            revision = ++_revision;
+            _page = null;
+        }
+
+        var slot = await _client.ReadReceiverSlotAsync(_scope, slotId, token).ConfigureAwait(false);
+        var remote = slot is null ? null
+            : await _client.ListReceivedVolumeHintsAsync(_scope, slot, offset, limit, token).ConfigureAwait(false);
+        var next = remote is null ? null : new V8RecipientDiscoveryPage(slotId,
+            Array.AsReadOnly(remote.Items.ToArray()), remote.NextOffset);
+        lock (_gate)
+        {
+            token.ThrowIfCancellationRequested();
+            if (_disposed || revision != _revision) return null;
+            _page = next;
+            return next;
+        }
+    }
+
+    /// <summary>Explicitly verify the selected attachment with a previously independently
+    /// confirmed owner. An unsigned or stale choice is never treated as verified metadata.
+    /// The wrapped key is deliberately not returned or cached by this model.
+    /// </summary>
+    public async Task<V8CertifiedRecipientVolume?> CertifyAsync(Guid volumeId, V8VerifiedSlotOwner trustedOwner,
+        CancellationToken ct = default)
+    {
+        ArgumentNullException.ThrowIfNull(trustedOwner);
+        using var operation = BeginOperation(ct);
+        var token = operation.Token;
+        V8RecipientDiscoveryPage page;
+        V8ReceivedVolumeHint chosen;
+        long revision;
+        lock (_gate)
+        {
+            token.ThrowIfCancellationRequested();
+            if (_disposed) return null;
+            page = _page ?? throw new InvalidOperationException("Refresh and choose a received volume first.");
+            chosen = page.Hints.FirstOrDefault(hint => hint.VolumeId == volumeId)
+                ?? throw new ArgumentException("The volume is not on the current discovery page.", nameof(volumeId));
+            revision = _revision;
+        }
+
+        if (trustedOwner.DeploymentId != _scope.DeploymentId
+            || !string.Equals(trustedOwner.OwnerId, chosen.OwnerId, StringComparison.Ordinal))
+            throw new ArgumentException("The independently confirmed owner must match the selected volume.", nameof(trustedOwner));
+
+        // Re-read the signed slot in the current login; {volume, owner, epoch} from the hint
+        // are expected coordinates, not proof. The typed attachment client verifies the pin
+        // against the current signed policy before it sends the envelope request.
+        var slot = await _client.ReadReceiverSlotAsync(_scope, page.SlotId, token).ConfigureAwait(false);
+        if (slot is null) return null;
+        lock (_gate)
+        {
+            token.ThrowIfCancellationRequested();
+            if (_disposed || revision != _revision) return null;
+        }
+        var expected = new V8SlotGroupKeyScope(_scope.DeploymentId, page.SlotId, chosen.VolumeId, chosen.OwnerId,
+            chosen.KeyEpoch, slot.Policy.Generation, V8SlotSignatures.GetPolicyDigest(slot.Policy));
+        var certified = await _client.ReadReceivedKeyAsync(_scope, expected, slot, trustedOwner.Pin, token)
+            .ConfigureAwait(false);
+        lock (_gate)
+        {
+            token.ThrowIfCancellationRequested();
+            return _disposed || revision != _revision || certified is null ? null
+                : new(page.SlotId, certified.VolumeId, chosen.OwnerId, certified.KeyEpoch);
+        }
+    }
+
+    private CancellationTokenSource BeginOperation(CancellationToken ct)
+    {
+        lock (_gate)
+        {
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            _login.ThrowIfCancellationRequested();
+            ct.ThrowIfCancellationRequested();
+            return CancellationTokenSource.CreateLinkedTokenSource(_login, _closed, ct);
+        }
+    }
+
+    private void ClearPage()
+    {
+        lock (_gate)
+        {
+            ++_revision;
+            _page = null;
+        }
+    }
+
+    public void Dispose()
+    {
+        lock (_gate)
+        {
+            if (_disposed) return;
+            _disposed = true;
+            ++_revision;
+            _page = null;
+        }
+        // No callbacks/cancellation under the state lock.
+        try { _closing.Cancel(); }
+        finally
+        {
+            _loginRegistration.Dispose();
+            _closing.Dispose();
+        }
+    }
+}
