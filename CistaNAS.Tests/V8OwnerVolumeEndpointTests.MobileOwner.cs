@@ -178,7 +178,9 @@ public sealed partial class V8OwnerVolumeEndpointTests
                     using (result) Assert.Equal(HttpStatusCode.OK, result.StatusCode);
                     FileId = Guid.Parse(path.Split('/')[^4]);
                     _commit = commitBytes;
-                    throw new HttpRequestException("Synthetic loss of the real file commit success reply.");
+                    // The real server published, but an intermediary replaced the acknowledgement.
+                    // A 4xx-looking response is not proof that the commit did not occur.
+                    return new HttpResponseMessage(HttpStatusCode.BadRequest);
                 }
                 Assert.Equal(_commit, commitBytes);
                 return result;

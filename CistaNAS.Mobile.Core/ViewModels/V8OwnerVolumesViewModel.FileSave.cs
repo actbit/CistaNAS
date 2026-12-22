@@ -20,6 +20,7 @@ public sealed partial class V8OwnerVolumesViewModel
     private CistaNasV8SigningIdentityClient.OwnerFileSaveDraft? _fileDraft;
     private bool _admittedFile;
     private int _nextFileChunk;
+    private bool _commitAttempted;
     [ObservableProperty] private string _filePassword = "";
     [ObservableProperty] private string _filePrepared = "";
     [ObservableProperty] private string _fileStatus = "";
@@ -95,6 +96,9 @@ public sealed partial class V8OwnerVolumesViewModel
                 await scope.Client.StageOwnerFileChunkAsync(owner, draft, _nextFileChunk, stop);
                 op.Commit(() => _nextFileChunk++);
             }
+            // A transport or intermediary can produce an error response even after publication.
+            // Once commit may have reached the server, only replay the original operation.
+            op.Commit(() => _commitAttempted = true);
             var receipt = await scope.Client.CommitOwnerFileSaveAsync(owner, draft, stop);
             op.Commit(() =>
             {
@@ -111,9 +115,9 @@ public sealed partial class V8OwnerVolumesViewModel
             {
                 scope.EnsureCurrent();
                 var code = (ex as HttpRequestException)?.StatusCode;
-                if (ex is InvalidOperationException or ArgumentException
+                if (!_commitAttempted && (ex is InvalidOperationException or ArgumentException
                     || code is { } http && (int)http < 500
-                        && http is not (HttpStatusCode.RequestTimeout or HttpStatusCode.TooManyRequests))
+                        && http is not (HttpStatusCode.RequestTimeout or HttpStatusCode.TooManyRequests)))
                 {
                     ResetFileSave();
                     FileStatus = "保存を続けられません。接続先、権限、容量を確認してください。";
@@ -128,6 +132,7 @@ public sealed partial class V8OwnerVolumesViewModel
         _fileDraft = null;
         _admittedFile = false;
         _nextFileChunk = 0;
+        _commitAttempted = false;
         HasFileDraft = false;
         FilePrepared = "";
     }
