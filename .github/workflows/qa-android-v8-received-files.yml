@@ -1,0 +1,447 @@
+name: Isolated Android V8 received file candidate proof
+on:
+  push:
+    branches: [qa/android-v8-files-85e9553]
+permissions:
+  contents: read
+jobs:
+  native-android:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 85e9553282535336cf8b6f5019f7c26052253821
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-dotnet@a98b56852c35b8e3190ac28c8c2271da59106c68
+        with:
+          global-json-file: global.json
+      - uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961
+        with:
+          distribution: microsoft
+          java-version: '21'
+      - name: Compose approved heads and provision Android SDK
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "85e9553282535336cf8b6f5019f7c26052253821"
+          git diff --check
+          git rev-parse HEAD^{tree}
+          test -c /dev/kvm
+          sudo chmod 666 /dev/kvm
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends libpulse0 libnss3 libxkbcommon-x11-0 libxcb-cursor0
+          manager=$(find "$ANDROID_HOME/cmdline-tools" -type f -path '*/bin/sdkmanager' | sort -V | tail -n1)
+          test -x "$manager"
+          sdk_bin=$(dirname "$manager")
+          printf '%s\n' "$ANDROID_HOME/platform-tools" "$ANDROID_HOME/emulator" >> "$GITHUB_PATH"
+          "$manager" --sdk_root="$ANDROID_HOME" 'platform-tools' 'emulator' 'system-images;android-35;google_apis;x86_64'
+          export ANDROID_USER_HOME="$RUNNER_TEMP/android-receiver-user" ANDROID_AVD_HOME="$RUNNER_TEMP/android-receiver-avd"
+          mkdir -p "$ANDROID_USER_HOME" "$ANDROID_AVD_HOME"
+          printf 'ANDROID_USER_HOME=%s\nANDROID_AVD_HOME=%s\n' "$ANDROID_USER_HOME" "$ANDROID_AVD_HOME" >> "$GITHUB_ENV"
+          echo no | "$sdk_bin/avdmanager" create avd --force --name receiver_fixture -p "$ANDROID_AVD_HOME/receiver_fixture.avd" -k 'system-images;android-35;google_apis;x86_64'
+          test -s "$ANDROID_AVD_HOME/receiver_fixture.ini"
+          "$ANDROID_HOME/emulator/emulator" -list-avds | grep -Fx receiver_fixture
+          dotnet workload install android --skip-manifest-update
+      - name: Build disposable fixture runner and Android instrumented smoke
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          state="$RUNNER_TEMP/android-receiver"
+          mkdir -p "$state" CistaNAS.Mobile/Resources/raw CistaNAS.Mobile/Resources/xml .android-receiver-fixture
+          openssl req -x509 -newkey rsa:2048 -nodes -subj /CN=Cista-QA-Local-CA -addext 'basicConstraints=critical,CA:TRUE' -days 1 -keyout "$state/ca.key" -out "$state/ca.pem" 2>/dev/null
+          openssl req -new -newkey rsa:2048 -nodes -subj /CN=localhost -keyout "$state/leaf.key" -out "$state/leaf.csr" 2>/dev/null
+          printf 'subjectAltName=DNS:localhost,IP:127.0.0.1\nextendedKeyUsage=serverAuth\n' > "$state/leaf.ext"
+          openssl x509 -req -CA "$state/ca.pem" -CAkey "$state/ca.key" -CAcreateserial -days 1 -in "$state/leaf.csr" -out "$state/leaf.pem" -extfile "$state/leaf.ext"
+          cp "$state/ca.pem" CistaNAS.Mobile/Resources/raw/qa_fixture_ca.pem
+          cat > CistaNAS.Mobile/Resources/xml/qa_network_security.xml <<'XML'
+          <?xml version="1.0" encoding="utf-8"?>
+          <network-security-config>
+            <domain-config cleartextTrafficPermitted="false">
+              <domain includeSubdomains="false">localhost</domain>
+              <trust-anchors><certificates src="@raw/qa_fixture_ca" /></trust-anchors>
+            </domain-config>
+          </network-security-config>
+          XML
+          python3 - <<'PY'
+          from pathlib import Path
+          p=Path('CistaNAS.Mobile/AndroidManifest.xml')
+          t=p.read_text()
+          assert t.count('android:allowBackup')==1
+          p.write_text(t.replace('android:allowBackup','android:networkSecurityConfig="@xml/qa_network_security" android:allowBackup'))
+          p=Path('CistaNAS.Mobile/MainActivity.cs')
+          t=p.read_text()
+          assert t.count('base.OnCreate(savedInstanceState);')==1
+          p.write_text(t.replace('base.OnCreate(savedInstanceState);','base.OnCreate(savedInstanceState);\n        if (Intent?.GetBooleanExtra("qaNativeV8", false) == true)\n            Avalonia.Threading.Dispatcher.UIThread.Post(() => _ = Testing.QaV8Slot.RunAsync(this));'))
+          p=Path('CistaNAS.Web/Program.cs')
+          t=p.read_text()
+          marker='var app = builder.Build();'
+          assert t.count(marker)==1
+          t=t.replace(marker,'''builder.Services.AddScoped<CistaNAS.Web.Services.V8.V8VolumeBootstrap>();
+          builder.Services.AddScoped<CistaNAS.Web.Services.V8.V8SignedAttachmentService>();
+          var app = builder.Build();
+          int qaEnvelopeCalls = 0;
+          app.Use(async (HttpContext context, RequestDelegate next) =>
+          {
+              if (context.Request.Path.Value?.EndsWith("/key-envelope", StringComparison.Ordinal) == true)
+              {
+                  int count = Interlocked.Increment(ref qaEnvelopeCalls);
+                  Console.WriteLine($"QA_ENVELOPE_REQUEST {count}");
+                  if (count == 3)
+                  {
+                      // Keep the server response in flight when the native client leaves this screen.
+                      await Task.Delay(TimeSpan.FromSeconds(3));
+                      Console.WriteLine("QA_THIRD_ENVELOPE_DELAY_FINISHED");
+                  }
+              }
+              var path = context.Request.Path.Value ?? "";
+              if (path.StartsWith("/api/v8/receiver-slots/", StringComparison.Ordinal) && path.EndsWith("/files", StringComparison.Ordinal))
+                  Console.WriteLine("QA_RECEIVED_FILE_LIST");
+              await next(context);
+          });''')
+          marker='app.MapConfiguredV8PasswordVault(cista.V8);'
+          assert t.count(marker)==1
+          p.write_text(t.replace(marker,marker+'''
+          app.MapV8OwnerVolumes(cista.V8.DeploymentId);
+          app.MapV8SlotDelivery(cista.V8.DeploymentId);
+          var qaFileStore = new CistaNAS.Web.Storage.LocalStorageProvider(
+              System.Environment.GetEnvironmentVariable("QA_FILE_ROOT")!, enableImmutableCreate: true);
+          app.MapV8AdmittedFileWrites(cista.V8.DeploymentId, qaFileStore);
+          app.MapV8PinnedFileReads(cista.V8.DeploymentId, qaFileStore);
+          '''))
+          PY
+          cat > CistaNAS.Mobile/QaV8Slot.cs <<'CS'
+          using System.Text.Json;
+          using Avalonia;
+          using Avalonia.Automation.Peers;
+          using Avalonia.Controls;
+          using Avalonia.Controls.ApplicationLifetimes;
+          using Avalonia.Threading;
+          using Avalonia.VisualTree;
+          using CistaNAS.Mobile.Core.ViewModels;
+          using CistaNAS.Mobile.Views;
+
+          namespace CistaNAS.Mobile.Testing;
+
+          internal static class QaV8Slot
+          {
+              public static async Task RunAsync(MainActivity activity)
+              {
+                  const string tag = "CistaV8Qa";
+                  string stage = "start";
+                  try
+                  {
+                      using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(90));
+                      async Task Wait(Func<bool> predicate)
+                      {
+                          while (!predicate()) await Task.Delay(100,timeout.Token);
+                      }
+                      void Check(bool ok) { if(!ok)throw new InvalidOperationException(); }
+                      string Input(string key) => activity.Intent?.GetStringExtra(key) ?? throw new InvalidOperationException();
+                      var config = JsonDocument.Parse(Convert.FromBase64String(Input("qaPublic")));
+                      string card = config.RootElement.GetProperty("owner").GetRawText();
+                      string expectedOwner = config.RootElement.GetProperty("owner").GetProperty("userId").GetString()!;
+                      await Wait(() => App.Services is not null && Avalonia.Application.Current?.ApplicationLifetime is ISingleViewApplicationLifetime);
+                      var services = App.Services!;
+                      var lifetime = (ISingleViewApplicationLifetime)Avalonia.Application.Current!.ApplicationLifetime!;
+                      stage = "actual-https-login";
+                      services.Session.ConfigureServer("https://localhost:25443/");
+                      services.Session.SetToken(await services.Session.Api.LoginAsync("admin", Input("qaAccount")));
+                      stage = "receiver-screen";
+                      var vm = new V8ReceiverSlotsViewModel(services);
+                      services.Navigation.NavigateToRoot(vm);
+                      V8ReceiverSlotsView? view = null;
+                      await Wait(() =>
+                      {
+                          view = lifetime.MainView!.GetVisualDescendants().OfType<V8ReceiverSlotsView>().SingleOrDefault();
+                          return view?.IsEffectivelyVisible == true && vm.Available && !vm.IsBusy;
+                      });
+                      Check(TopLevel.GetTopLevel(view!)?.TryGetPlatformHandle()?.Handle is { } handle && handle != IntPtr.Zero);
+                      void Click(string label)
+                      {
+                          var b = view!.GetVisualDescendants().OfType<Avalonia.Controls.Button>().Single(x => Equals(x.Content,label));
+                          Check(b.IsEffectivelyVisible && b.IsEffectivelyEnabled);
+                          b.BringIntoView();
+                          new ButtonAutomationPeer(b).Invoke();
+                      }
+                      stage = "self-pin";
+                      vm.SelfDeployment = config.RootElement.GetProperty("deployment").GetGuid().ToString("D");
+                      vm.SelfAccount = config.RootElement.GetProperty("user").GetString()!;
+                      vm.SelfFingerprint = config.RootElement.GetProperty("fingerprint").GetString()!;
+                      Click("自分の署名 ID を確認");
+                      await Wait(() => vm.IsBound && vm.SlotListReady && !vm.IsBusy);
+                      var slot = config.RootElement.GetProperty("slotId").GetGuid();
+                      var volume = config.RootElement.GetProperty("volumeId").GetGuid().ToString("D");
+                      Check(vm.Slots.Single().SlotId == slot);
+                      Check(vm.ReceivedVolumes.Count == 0 && vm.CertifiedReceivedVolume.Length == 0);
+
+                      stage = "explicit-refresh";
+                      Click("このスロットの受信候補");
+                      await Wait(() => !vm.IsBusy && vm.ReceivedVolumes.Count == 1);
+                      var list = view!.GetVisualDescendants().OfType<ListBox>().Single();
+                      list.BringIntoView();
+                      Check(list.IsEffectivelyVisible && list.Items.Count == 1);
+                      await Wait(() => list.GetVisualDescendants().OfType<TextBlock>()
+                          .Any(x => x.IsEffectivelyVisible && x.Text == volume));
+                      list.SelectedIndex = 0;
+                      await Wait(() => vm.HasSelectedReceivedVolume);
+                      Check(vm.SelectedReceivedVolume?.VolumeId.ToString("D") == volume);
+                      Android.Util.Log.Info(tag,"RECEIVED_ROW_VISIBLE_AND_SELECTED");
+
+                      var owner = config.RootElement.GetProperty("owner");
+                      var fields = view.GetVisualDescendants().OfType<TextBox>().ToArray();
+                      var cardBox = fields.Single(x => x.PlaceholderText == "所有者の公開カード（JSON）");
+                      var ownerBox = fields.Single(x => x.PlaceholderText == "別経路で確認済みの所有者 ID");
+                      var pinBox = fields.Single(x => x.PlaceholderText == "別経路で確認済みの署名指紋");
+                      Check(cardBox.IsEffectivelyVisible && ownerBox.IsEffectivelyVisible && pinBox.IsEffectivelyVisible);
+                      cardBox.Text = card;
+                      ownerBox.Text = expectedOwner;
+                      string expectedPin = owner.GetProperty("fingerprint").GetString()!;
+                      pinBox.Text = (expectedPin[0]=='F' ? "E" : "F") + expectedPin[1..];
+                      await Wait(() => vm.ReceivedOwnerFingerprint == pinBox.Text);
+                      stage = "wrong-full-fingerprint";
+                      Click("受信候補の署名を照合");
+                      await Wait(() => !vm.IsBusy && vm.ReceivedStatus.Contains("一致しません",StringComparison.Ordinal));
+                      Check(vm.CertifiedReceivedVolume.Length == 0);
+                      Check(view.GetVisualDescendants().OfType<TextBlock>().Any(x =>
+                          x.IsEffectivelyVisible && x.Text?.Contains("一致しません",StringComparison.Ordinal) == true));
+                      Android.Util.Log.Info(tag,"WRONG_FULL_PIN_REJECTED_VISIBLE");
+
+                      stage = "correct-full-fingerprint";
+                      pinBox.Text = expectedPin;
+                      await Wait(() => vm.ReceivedOwnerFingerprint == expectedPin);
+                      Click("受信候補の署名を照合");
+                      await Wait(() => !vm.IsBusy && vm.CertifiedReceivedVolume.Contains(volume,StringComparison.Ordinal));
+                      Check(view.GetVisualDescendants().OfType<SelectableTextBlock>().Any(x =>
+                          x.IsEffectivelyVisible && x.Text?.Contains("署名照合済み（未解錠）",StringComparison.Ordinal) == true
+                          && x.Text.Contains(volume,StringComparison.Ordinal)));
+                      Android.Util.Log.Info(tag,"CORRECT_FULL_PIN_VERIFIED_STILL_LOCKED");
+
+                      stage = "actual-file-candidate-button";
+                      Check(vm.ReceivedFiles.Count == 0 && vm.HasCertifiedSelection);
+                      Click("共有ファイル候補を表示");
+                      await Wait(() => !vm.IsBusy && vm.ReceivedFiles.Count == 1);
+                      var fileId = config.RootElement.GetProperty("fileId").GetGuid();
+                      Check(vm.ReceivedFiles.Single().FileId == fileId && vm.ReceivedFiles.Single().Generation == 1);
+                      Check(view.GetVisualDescendants().OfType<SelectableTextBlock>().Any(x =>
+                          x.IsEffectivelyVisible && x.Text?.Contains(fileId.ToString("D"),StringComparison.Ordinal) == true));
+                      Check(vm.ReceivedFileStatus.Contains("未照合",StringComparison.Ordinal));
+                      Android.Util.Log.Info(tag,"NATIVE_LOCKED_FILE_CANDIDATE_EXACT");
+                      stage = "navigation-and-endpoint-change";
+                      Click("共有ファイル候補を表示");
+                      await Wait(() => vm.IsBusy && vm.ReceivedFiles.Count == 0);
+                      await Task.Delay(750,timeout.Token);
+                      services.Session.ConfigureServer("https://localhost:25444/");
+                      services.Navigation.NavigateToRoot(new ConnectViewModel(services));
+                      await Task.Delay(4000,timeout.Token);
+                      Check(services.Navigation.Current is ConnectViewModel
+                          && vm.ReceivedVolumes.Count == 0 && vm.SelectedReceivedVolume is null
+                          && vm.CertifiedReceivedVolume.Length == 0 && vm.ReceivedOwnerCard.Length == 0
+                          && vm.ReceivedOwnerFingerprint.Length == 0 && vm.ReceivedFiles.Count == 0 && !vm.HasCertifiedSelection);
+                      Check(!lifetime.MainView!.GetVisualDescendants().OfType<V8ReceiverSlotsView>().Any(x => x.IsEffectivelyVisible));
+                      services.ClearSession();
+                      Android.Util.Log.Info(tag,"PASS Android native received-volume discovery and stale certification rejection");
+                  }
+                  catch (Exception e) { Android.Util.Log.Error(tag,"FAIL "+stage+" "+e.GetType().Name); }
+              }
+          }
+          CS
+          cat > .android-receiver-fixture/Fixture.csproj <<'CSPROJ'
+          <Project Sdk="Microsoft.NET.Sdk"><PropertyGroup><OutputType>Exe</OutputType><TargetFramework>net10.0</TargetFramework><AssemblyName>CistaNAS.Tests</AssemblyName><ImplicitUsings>enable</ImplicitUsings><Nullable>enable</Nullable></PropertyGroup><ItemGroup><ProjectReference Include="../CistaNAS.Api.Client/CistaNAS.Api.Client.csproj" /></ItemGroup></Project>
+          CSPROJ
+          cat > .android-receiver-fixture/Program.cs <<'CS'
+          using System.Net.Http.Json;
+          using System.Security.Cryptography;
+          using System.Text.Json;
+          using CistaNAS.Client.Api;
+          using CistaNAS.Shared.Crypto.V8;
+
+          static void Check(bool b, string stage) { if (!b) throw new InvalidOperationException(stage); }
+          var opt = new JsonSerializerOptions(JsonSerializerDefaults.Web);
+          var origin = new Uri("https://localhost:25443/");
+          var pass = Environment.GetEnvironmentVariable("QA_ACCOUNT")!;
+          var ownerPass = Environment.GetEnvironmentVariable("QA_OWNER_ACCOUNT")!;
+          var communication = System.Text.Encoding.UTF8.GetBytes(Environment.GetEnvironmentVariable("QA_COMM")!);
+          var ownerCommunication = System.Text.Encoding.UTF8.GetBytes(Environment.GetEnvironmentVariable("QA_OWNER_COMM")!);
+          var slotPassword = System.Text.Encoding.UTF8.GetBytes(Environment.GetEnvironmentVariable("QA_SLOT")!);
+          var volumePassword = System.Text.Encoding.UTF8.GetBytes(Environment.GetEnvironmentVariable("QA_VOLUME")!);
+          using var wire = new HttpClient { BaseAddress = origin };
+          using var setup = await wire.PostAsJsonAsync("/api/v1/auth/setup",new {username="admin",password=pass});
+          Check(setup.IsSuccessStatusCode || setup.StatusCode == System.Net.HttpStatusCode.Conflict,"isolated setup denied");
+          async Task<string> Login(string name, string password)
+          {
+              using var request = await wire.PostAsJsonAsync("/api/v1/auth/login",new {username=name,password});
+              Check(request.IsSuccessStatusCode,"isolated account denied");
+              using var json = JsonDocument.Parse(await request.Content.ReadAsByteArrayAsync());
+              return json.RootElement.GetProperty("accessToken").GetString()!;
+          }
+          string token=await Login("admin",pass);
+          using var other = new HttpRequestMessage(HttpMethod.Post,"/api/v1/account/users") {
+              Content = JsonContent.Create(new {username="fixture-owner",password=ownerPass,role="user"})
+          };
+          other.Headers.Authorization=new("Bearer",token);
+          using var created=await wire.SendAsync(other);
+          Check(created.IsSuccessStatusCode,"isolated owner setup failed");
+          using var owner=new CistaNasV8SigningIdentityClient(origin,await Login("fixture-owner",ownerPass));
+          async Task<V8IdentityEnrollment> Enroll(CistaNasV8SigningIdentityClient client,byte[] password)
+          {
+              var own=(await client.GetOwnAsync())!;
+              var enrollment=client.PrepareEnrollment(own,password);
+              Check(await client.PutOwnAsync(own,enrollment) == V8SigningIdentityRegistration.Created,"fixture enrollment failed");
+              return enrollment;
+          }
+          try {
+              var target=await Enroll(owner,ownerCommunication);
+              V8IdentityEnrollment own;
+              Guid slotId;
+              using (var receiver=new CistaNasV8SigningIdentityClient(origin,token))
+              using (var lifetime=new CancellationTokenSource())
+              {
+                  own=await Enroll(receiver,communication);
+                  var recipientPin=new V8SlotSignerPin(own.Card.UserId,own.Card.Fingerprint);
+                  using var workspace=new V8ReceiverSlotWorkspace(receiver,(await receiver.GetOwnAsync())!,
+                      own.Card.DeploymentId,recipientPin,lifetime.Token);
+                  var trustedOwner=V8VerifiedSlotOwner.Confirm(target.Card,target.Card.DeploymentId,
+                      target.Card.UserId,target.Card.Fingerprint);
+                  var slot=workspace.PrepareCreate([trustedOwner],1,slotPassword,communication);
+                  Check(await workspace.SubmitAsync(slot)==V8ReceiverSlotCreation.Created,"fixture slot create");
+                  slotId=slot.SlotId;
+              }
+              // The recipient client is now disposed; the native app logs in only after sharing.
+              Guid volumeId=Guid.NewGuid();
+              var ownerScope=owner.BindOwnerVolumes((await owner.GetOwnAsync())!,target.Card.DeploymentId,
+                  new(target.Card.UserId,target.Card.Fingerprint));
+              var draft=owner.PrepareOwnerVolume(ownerScope,volumeId,volumePassword);
+              Check(await owner.CreateOwnerVolumeAsync(ownerScope,draft)==V8OwnerVolumeCreation.Created,"fixture volume create");
+              var source=(await owner.ReadOwnOwnerVolumeAsync(ownerScope,volumeId))!;
+              using var key=V8OwnerPasswordBootstrap.Open(source.Scope,source.PasswordWrap,volumePassword);
+              var file = new V8FileDekContext(source.Scope.DeploymentId,volumeId,Guid.NewGuid(),source.Scope.KeyEpoch);
+              using (var life = new CancellationTokenSource(TimeSpan.FromSeconds(35)))
+              using (var input = new MemoryStream("V8 native candidate fixture only"u8.ToArray()))
+              {
+                  var save = await owner.PrepareOwnerFileFromStreamAsync(ownerScope,source,file,Guid.NewGuid(),
+                      0,input,input.Length,volumePassword,life.Token);
+                  await owner.BeginOwnerFileSaveAsync(ownerScope,save,life.Token);
+                  for (int i=0;i<save.ChunkCount;i++) await owner.StageOwnerFileChunkAsync(ownerScope,save,i,life.Token);
+                  Check((await owner.CommitOwnerFileSaveAsync(ownerScope,save,life.Token)).Generation==1,"fixture file commit");
+              }
+              var shareTarget=(await owner.ReadShareTargetAsync(ownerScope,slotId,new(own.Card.UserId,own.Card.Fingerprint)))!;
+              var prepared=owner.PrepareOwnerDelivery(ownerScope,volumeId,shareTarget,key.Borrow(),ownerCommunication);
+              Check(await owner.SendOwnerDeliveryAsync(ownerScope,prepared)==V8OwnerDeliveryResult.Shared,"fixture offline share");
+              File.WriteAllText(args[0]+"/public.json",JsonSerializer.Serialize(new {
+                  deployment=own.Card.DeploymentId,user=own.Card.UserId,fingerprint=own.Card.Fingerprint,
+                  owner=target.Card,slotId,volumeId,fileId=file.FileId },opt));
+          } finally {
+              CryptographicOperations.ZeroMemory(communication);
+              CryptographicOperations.ZeroMemory(ownerCommunication);
+              CryptographicOperations.ZeroMemory(slotPassword);
+              CryptographicOperations.ZeroMemory(volumePassword);
+          }
+          CS
+          dotnet build .android-receiver-fixture/Fixture.csproj -c Release
+          dotnet build CistaNAS.Web/CistaNAS.Web.csproj -c Release
+          dotnet build CistaNAS.Mobile/CistaNAS.Mobile.csproj -c Debug -r android-x64 -p:AndroidSdkDirectory="$ANDROID_HOME" -p:JavaSdkDirectory="$JAVA_HOME" -p:AcceptAndroidSdkLicenses=true -p:EmbedAssembliesIntoApk=true
+      - name: Actual Android emulator with isolated HTTPS delivery and discovery
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          state="$RUNNER_TEMP/android-receiver"
+          app_pid=
+          emulator_pid=
+          cleanup() {
+            if [ -n "$app_pid" ]; then kill "$app_pid" 2>/dev/null || true; wait "$app_pid" 2>/dev/null || true; fi
+            if [ -n "$emulator_pid" ]; then adb emu kill >/dev/null 2>&1 || true; kill "$emulator_pid" 2>/dev/null || true; wait "$emulator_pid" 2>/dev/null || true; fi
+          }
+          trap cleanup EXIT
+          export QA_ACCOUNT=Qa9!$(openssl rand -hex 17) QA_OWNER_ACCOUNT=Qa9!$(openssl rand -hex 17)
+          export QA_COMM=Qa9!$(openssl rand -hex 17) QA_OWNER_COMM=Qa9!$(openssl rand -hex 17)
+          export QA_VOLUME=Qa9!$(openssl rand -hex 17) QA_SLOT=Qa9!$(openssl rand -hex 17)
+          certpass=$(openssl rand -hex 18)
+          jwt=$(openssl rand -base64 48)
+          for value in "$QA_ACCOUNT" "$QA_OWNER_ACCOUNT" "$QA_COMM" "$QA_OWNER_COMM" "$QA_VOLUME" "$QA_SLOT" "$jwt" "$certpass"; do printf '::add-mask::%s\n' "$value"; done
+          openssl pkcs12 -export -inkey "$state/leaf.key" -in "$state/leaf.pem" -certfile "$state/ca.pem" -out "$state/cert.pfx" -passout "pass:$certpass"
+          cat /etc/ssl/certs/ca-certificates.crt "$state/ca.pem" > "$state/ca-bundle.pem"
+          export SSL_CERT_FILE="$state/ca-bundle.pem" NO_PROXY=localhost,127.0.0.1 no_proxy=localhost,127.0.0.1
+          export ASPNETCORE_ENVIRONMENT=Production ASPNETCORE_URLS=https://127.0.0.1:25443
+          export ASPNETCORE_Kestrel__Certificates__Default__Path="$state/cert.pfx" ASPNETCORE_Kestrel__Certificates__Default__Password="$certpass"
+          export CistaNas__Network__SchemeMode=https-redirect AllowedHosts='localhost;127.0.0.1'
+          export CistaNas__DataRoot="$state/data" CistaNas__Database__Provider=sqlite CistaNas__Database__ConnectionString="$state/cistanas.db"
+          export QA_FILE_ROOT="$state/objects"
+          export CistaNas__Backup__Enabled=false CistaNas__Jwt__SigningKey="$jwt" CistaNas__Auth__DefaultAdminPassword="$QA_ACCOUNT"
+          export CistaNas__V8__EnrollmentEnabled=true CistaNas__V8__ReceiverSlotManagementEnabled=true CistaNas__V8__PasswordVaultEnabled=false
+          export CistaNas__V8__DeploymentId=$(cat /proc/sys/kernel/random/uuid)
+          (cd CistaNAS.Web && exec dotnet bin/Release/net10.0/CistaNAS.Web.dll) > "$state/backend.log" 2>&1 &
+          app_pid=$!
+          adb start-server
+          export ANDROID_SERIAL=emulator-5554
+          "$ANDROID_HOME/emulator/emulator" -version
+          "$ANDROID_HOME/emulator/emulator" -accel-check
+          "$ANDROID_HOME/emulator/emulator" -avd receiver_fixture -port 5554 -no-window -gpu swiftshader -no-snapshot -noaudio -no-boot-anim -no-metrics -feature -Vulkan > "$state/emulator.log" 2>&1 &
+          emulator_pid=$!
+          for x in {1..90}; do
+            if curl -fsS --max-time 2 --cacert "$state/ca.pem" https://localhost:25443/health >/dev/null 2>&1; then break; fi
+            kill -0 "$app_pid"
+            test "$x" -lt 90
+            sleep 1
+          done
+          dotnet .android-receiver-fixture/bin/Release/net10.0/CistaNAS.Tests.dll "$state"
+          echo 'Offline share staged via isolated HTTPS and recipient client disposed.'
+          for x in {1..100}; do
+            if adb get-state 2>/dev/null | grep -qx device; then break; fi
+            if ! kill -0 "$emulator_pid" 2>/dev/null || [ "$x" = 100 ]; then
+              tail -n 65 "$state/emulator.log"
+              adb devices -l
+              echo 'No disposable Android device registered with adb.'
+              exit 1
+            fi
+            sleep 2
+          done
+          for x in {1..120}; do
+            if test "$(adb shell getprop sys.boot_completed | tr -d '\r')" = 1; then break; fi
+            if ! kill -0 "$emulator_pid" 2>/dev/null || [ "$x" = 120 ]; then
+              tail -n 65 "$state/emulator.log"
+              echo 'Emulator: boot-completed property not available.'
+              exit 1
+            fi
+            sleep 2
+          done
+          test "$(adb shell getprop ro.product.cpu.abi | tr -d '\r')" = x86_64
+          adb shell input keyevent 82
+          adb reverse tcp:25443 tcp:25443
+          apk=$(find CistaNAS.Mobile/bin/Debug -name '*-Signed.apk' | head -n 1)
+          test -f "$apk"
+          adb install --no-incremental "$apk"
+          activity=$(adb shell cmd package resolve-activity --brief -a android.intent.action.MAIN -c android.intent.category.LAUNCHER com.cistanas.mobile | tail -1 | tr -d '\r')
+          test -n "$activity"
+          public=$(base64 -w0 "$state/public.json")
+          adb logcat -c
+          adb shell am start -n "$activity" --ez qaNativeV8 true --es qaPublic "$public" --es qaAccount "$QA_ACCOUNT" >/dev/null
+          for x in {1..90}; do
+            adb logcat -d -s 'CistaV8Qa:I' '*:S' > "$state/android-discovery-proof.txt"
+            if grep -q 'FAIL ' "$state/android-discovery-proof.txt"; then
+              cat "$state/android-discovery-proof.txt"
+              exit 1
+            fi
+            if grep -q 'PASS Android native' "$state/android-discovery-proof.txt"; then break; fi
+            if [ "$x" = 90 ]; then
+              cat "$state/android-discovery-proof.txt"
+              adb logcat -d -s 'AndroidRuntime:E' '*:S' | grep -E 'FATAL EXCEPTION|Process:' | tail -n 4 || true
+              exit 1
+            fi
+            sleep 2
+          done
+          test "$(grep -c '^QA_ENVELOPE_REQUEST' "$state/backend.log")" = 3
+          test "$(grep -c '^QA_RECEIVED_FILE_LIST' "$state/backend.log")" = 1
+          grep -q NATIVE_LOCKED_FILE_CANDIDATE_EXACT "$state/android-discovery-proof.txt"
+          grep -E '^QA_ENVELOPE_REQUEST|^QA_THIRD_ENVELOPE_DELAY_FINISHED' "$state/backend.log" >> "$state/android-discovery-proof.txt"
+          grep -q '^QA_THIRD_ENVELOPE_DELAY_FINISHED' "$state/android-discovery-proof.txt"
+          cat "$state/android-discovery-proof.txt"
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        if: always()
+        with:
+          name: android-v8-received-discovery-proof
+          path: ${{ runner.temp }}/android-receiver/android-discovery-proof.txt
+          retention-days: 14
