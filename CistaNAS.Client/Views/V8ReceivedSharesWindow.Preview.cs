@@ -15,6 +15,7 @@ public partial class V8ReceivedSharesWindow
     private const int PreviewLimit = 64 * 1024;
     private const int ImagePreviewLimit = 8 * 1024 * 1024;
     private Bitmap? _previewBitmap;
+    private Stream? _previewVideo;
     private V8CertifiedRecipientVolume? _certifiedVolume;
     private V8VerifiedSlotOwner? _certifiedOwner;
     private int? _nextFileOffset;
@@ -41,6 +42,11 @@ public partial class V8ReceivedSharesWindow
         PreviewPassword.Text = PreviewText.Text = PreviewStatus.Text = "";
         // Hide the content itself as well as its scroll host. A content presenter can
         // detach the TextBlock from the visual tree when the scroll host is hidden.
+        var video = _previewVideo;
+        _previewVideo = null;
+        video?.Dispose(); // Cancels range reads before the native renderer is released.
+        PreviewVideo.Input = null;
+        VideoPanel.IsVisible = false;
         PreviewImage.Source = null;
         _previewBitmap?.Dispose();
         _previewBitmap = null;
@@ -51,7 +57,7 @@ public partial class V8ReceivedSharesWindow
     private void FileSelectionChanged(object? sender, SelectionChangedEventArgs e)
     {
         ClearPreview();
-        PreviewPassword.IsEnabled = OpenPreview.IsEnabled = OpenImage.IsEnabled = FileRows.SelectedItem is FileRow;
+        PreviewPassword.IsEnabled = OpenPreview.IsEnabled = OpenImage.IsEnabled = OpenVideo.IsEnabled = FileRows.SelectedItem is FileRow;
     }
 
     private void DismissPreviewClick(object? sender, RoutedEventArgs e) => ClearPreview();
@@ -82,11 +88,16 @@ public partial class V8ReceivedSharesWindow
         PreviewStatus.Text = page.Items.Length == 0 ? "ファイル候補はありません。" : "ファイル候補は未照合です。";
     }
 
-    private async void OpenPreviewClick(object? sender, RoutedEventArgs e) => await OpenPreviewAsync(image: false);
+    private enum PreviewKind { Text, Image, Video }
 
-    private async void OpenImageClick(object? sender, RoutedEventArgs e) => await OpenPreviewAsync(image: true);
+    private async void OpenPreviewClick(object? sender, RoutedEventArgs e) => await OpenPreviewAsync(PreviewKind.Text);
+    private async void OpenImageClick(object? sender, RoutedEventArgs e) => await OpenPreviewAsync(PreviewKind.Image);
+    private async void OpenVideoClick(object? sender, RoutedEventArgs e) => await OpenPreviewAsync(PreviewKind.Video);
+    private void ToggleVideoClick(object? sender, RoutedEventArgs e) => PreviewVideo.Toggle();
+    private void VideoBackClick(object? sender, RoutedEventArgs e) => PreviewVideo.Seek(-10_000);
+    private void VideoForwardClick(object? sender, RoutedEventArgs e) => PreviewVideo.Seek(10_000);
 
-    private Task OpenPreviewAsync(bool image) => RunAsync(async () =>
+    private Task OpenPreviewAsync(PreviewKind kind) => RunAsync(async () =>
     {
         if (_session is not { } session || _model is not { } model || _certifiedVolume is not { } volume
             || _certifiedOwner is not { } owner || FileRows.SelectedItem is not FileRow selected) return;
@@ -98,8 +109,32 @@ public partial class V8ReceivedSharesWindow
             ClearPreview();
             _previewOperation = stop;
             if (pass.Length == 0) throw new InvalidDataException();
-            using var reader = await model.OpenCertifiedVolumeFileAsync(volume, owner, selected.Hint, pass, stop.Token)
+            var reader = await model.OpenCertifiedVolumeFileAsync(volume, owner, selected.Hint, pass, stop.Token)
                 ?? throw new InvalidDataException();
+            if (kind == PreviewKind.Video)
+            {
+                Stream? pending = RemoteFilePreviewService.OpenPinnedV8Preview(reader);
+                try
+                {
+                    try { await V8SelfContainedMp4.VerifyAsync(pending, stop.Token); }
+                    catch (InvalidDataException ex)
+                    {
+                        if (CanShow()) PreviewStatus.Text = ex.Message;
+                        return;
+                    }
+                    if (!CanShow()) return;
+                    _previewVideo = pending;
+                    pending = null;
+                    VideoPanel.IsVisible = DismissPreview.IsEnabled = true;
+                    PreviewStatus.Text = "所有者の署名を照合済み: " + selected;
+                    PreviewVideo.Input = _previewVideo;
+                }
+                finally { pending?.Dispose(); }
+                return;
+            }
+
+            using var ownedReader = reader;
+            bool image = kind == PreviewKind.Image;
             if (reader.Length > (image ? ImagePreviewLimit : PreviewLimit))
             {
                 if (CanShow()) PreviewStatus.Text = image ? "画像プレビューの上限は 8 MiB です。" : "テキストプレビューの上限は 64 KiB です。";
