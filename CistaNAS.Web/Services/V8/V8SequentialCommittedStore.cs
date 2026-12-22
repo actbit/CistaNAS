@@ -175,7 +175,7 @@ internal static class V8SequentialCommitBinding
             && r.VolumeId == file.VolumeId && r.FileId == file.FileId && r.SaveId == save, ct);
 
     internal static bool Matches(V8SequentialAdmissionRecord? row, V8SequentialReservation r, string owner, byte[] intent)
-        => row is { FormatVersion: 1, ReadyCommitSha256.Length: 32 }
+        => row is { FormatVersion: 1, ReadyCommitSha256.Length: 32, AbandonedCatalogRevision: null, AbandonedPriorRevision: null }
             && row.OwnerId == owner && row.KeyEpoch == r.Target.File.KeyEpoch
             && row.ExpectedGeneration == r.PreviousGeneration && row.ExpectedPlaintextLength == r.Length
             && CryptographicOperations.FixedTimeEquals(row.ReadyCommitSha256, intent);

@@ -16,6 +16,10 @@ public sealed class V8SequentialAdmissionRecord
     public long ExpectedPlaintextLength { get; set; }
     public long ReservedCiphertextBytes { get; set; }
     public byte[]? ReadyCommitSha256 { get; set; }
+    // Non-null only for a stopped operator's irreversible choice to leave this
+    // non-ready reservation unpublished. Neither bytes nor capacity are reclaimed.
+    public long? AbandonedCatalogRevision { get; set; }
+    public long? AbandonedPriorRevision { get; set; }
     public V8VolumeAuthorityRecord Volume { get; set; } = null!;
 
     internal static void Configure(ModelBuilder builder)
@@ -26,6 +30,11 @@ public sealed class V8SequentialAdmissionRecord
             {
                 table.HasCheckConstraint("CK_V8SequentialAdmissions_Version", "\"FormatVersion\" = 1");
                 table.HasCheckConstraint("CK_V8SequentialAdmissions_Scope", "\"KeyEpoch\" >= 1 AND \"ExpectedGeneration\" >= 0");
+                table.HasCheckConstraint("CK_V8SequentialAdmissions_Abandonment",
+                    "(\"AbandonedCatalogRevision\" IS NULL AND \"AbandonedPriorRevision\" IS NULL) OR "
+                    + "(\"AbandonedCatalogRevision\" IS NOT NULL AND \"AbandonedPriorRevision\" IS NOT NULL "
+                    + "AND \"AbandonedPriorRevision\" >= 0 AND \"AbandonedPriorRevision\" <= \"AbandonedCatalogRevision\" "
+                    + "AND \"ReadyCommitSha256\" IS NULL)");
                 table.HasCheckConstraint("CK_V8SequentialAdmissions_Length",
                     "\"ExpectedPlaintextLength\" BETWEEN 0 AND 16777216 AND \"ReservedCiphertextBytes\" BETWEEN 44 AND 16777680");
             });

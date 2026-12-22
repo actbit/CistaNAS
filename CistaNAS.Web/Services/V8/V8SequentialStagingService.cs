@@ -166,7 +166,7 @@ internal sealed class V8SequentialStagingService(AppDbContext db, IStorageProvid
                 card, stable.OwnerProof, stable.EncryptedMetadata) is null)
             throw new InvalidDataException("Sequential ready metadata has no valid owner proof.");
         await CheckOrdinalsAsync(request, objects, digests, ct);
-        if (await Reservations(request).Where(r => r.ReadyCommitSha256 == null)
+        if (await Reservations(request).Where(r => r.ReadyCommitSha256 == null && r.AbandonedCatalogRevision == null && r.AbandonedPriorRevision == null)
             .ExecuteUpdateAsync(u => u.SetProperty(r => r.ReadyCommitSha256, intent), ct) != 1)
             throw new InvalidDataException("The sequential ready state changed unexpectedly.");
         await tx.CommitAsync(ct);
@@ -233,7 +233,7 @@ internal sealed class V8SequentialStagingService(AppDbContext db, IStorageProvid
     private void Match(V8SequentialReservation request, V8SequentialAdmissionRecord? row)
     {
         var bounds = Shape(request);
-        if (row is null || row.OwnerId != owner || row.FormatVersion != 1 || row.KeyEpoch != bounds.File.KeyEpoch
+        if (row is null || row.AbandonedCatalogRevision is not null || row.AbandonedPriorRevision is not null || row.OwnerId != owner || row.FormatVersion != 1 || row.KeyEpoch != bounds.File.KeyEpoch
             || row.ExpectedGeneration != request.PreviousGeneration || row.ExpectedPlaintextLength != request.Length
             || row.ReservedCiphertextBytes != bounds.Reserved)
             throw new InvalidDataException("The exact immutable sequential reservation does not match.");
