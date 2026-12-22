@@ -20,15 +20,12 @@ public partial class V8ReceivedSharesWindow
     private V8VerifiedSlotOwner? _certifiedOwner;
     private int? _nextFileOffset;
     private long _fileRevision;
-    private long _minimumNamespaceRevision;
     private CancellationTokenSource? _previewOperation;
 
     private void InvalidateCertifiedFiles()
     {
         ++_fileRevision;
         _certifiedVolume = null;
-        _minimumNamespaceRevision = 0;
-        NamespacePassword.Text = "";
         _certifiedOwner = null;
         _nextFileOffset = null;
         VerifiedSummary.Text = "";
@@ -60,48 +57,10 @@ public partial class V8ReceivedSharesWindow
     private void FileSelectionChanged(object? sender, SelectionChangedEventArgs e)
     {
         ClearPreview();
-        NamespacePassword.Text = "";
-        PreviewPassword.IsEnabled = OpenPreview.IsEnabled = FileRows.SelectedItem is FileRow;
-        OpenImage.IsEnabled = OpenVideo.IsEnabled = FileRows.SelectedItem is FileRow { VerifiedName: null };
+        PreviewPassword.IsEnabled = OpenPreview.IsEnabled = OpenImage.IsEnabled = OpenVideo.IsEnabled = FileRows.SelectedItem is FileRow;
     }
 
     private void DismissPreviewClick(object? sender, RoutedEventArgs e) => ClearPreview();
-
-    private async void VerifiedNamesClick(object? sender, RoutedEventArgs e) => await RunAsync(async () =>
-    {
-        if (_model is not { } model || _certifiedVolume is not { } volume || _certifiedOwner is not { } owner) return;
-        long revision = _fileRevision;
-        byte[] pass = NamespacePassword.Text is { Length: > 0 and <= 256 } input ? Encoding.UTF8.GetBytes(input) : [];
-        NamespacePassword.Text = "";
-        ClearPreview();
-        FileRows.ItemsSource = null;
-        _nextFileOffset = null;
-        NextFilePage.IsEnabled = false;
-        try
-        {
-            if (pass.Length == 0) throw new InvalidDataException();
-            var names = await model.ListCertifiedVolumeNamesAsync(volume, owner, pass, _minimumNamespaceRevision, _stop);
-            if (!Current || revision != _fileRevision || !ReferenceEquals(_model, model)) return;
-            if (names is null)
-            {
-                PreviewStatus.Text = "署名済みのファイル名を取得できません。";
-                return;
-            }
-            _minimumNamespaceRevision = names.CatalogRevision;
-            var rows = names.Entries.Where(x => x.FileScope is not null).Select(x =>
-                new FileRow(new(x.FileScope!.File.FileId, x.FileScope.ContentGeneration), x, names.CatalogRevision)).ToArray();
-            FileRows.ItemsSource = rows;
-            PreviewStatus.Text = rows.Length == 0 ? "共有ファイルはありません。" : "所有者の署名を確認したファイル名です。";
-        }
-        catch (OperationCanceledException) { }
-        catch (Exception ex) when (ex is InvalidDataException or ArgumentException or CryptographicException
-            or HttpRequestException or IOException or InvalidOperationException)
-        {
-            if (Current && revision == _fileRevision && ReferenceEquals(_model, model))
-                PreviewStatus.Text = "名前を表示できません。署名・世代・受け取り用パスワードを確認してください。";
-        }
-        finally { CryptographicOperations.ZeroMemory(pass); }
-    });
 
     private async void FilesClick(object? sender, RoutedEventArgs e) => await RunAsync(() => LoadFilesAsync(0));
 
@@ -113,7 +72,6 @@ public partial class V8ReceivedSharesWindow
         if (_model is not { } model || _certifiedVolume is not { } chosen || _certifiedOwner is not { } owner) return;
         long revision = _fileRevision;
         ClearPreview();
-        NamespacePassword.Text = "";
         FileRows.ItemsSource = null;
         _nextFileOffset = null;
         NextFilePage.IsEnabled = false;
@@ -151,10 +109,7 @@ public partial class V8ReceivedSharesWindow
             ClearPreview();
             _previewOperation = stop;
             if (pass.Length == 0) throw new InvalidDataException();
-            if (selected.VerifiedName is not null && kind is not PreviewKind.Text) return;
-            var reader = (selected.VerifiedName is { } named
-                ? await model.OpenCertifiedNamedVolumeFileAsync(volume, owner, named, selected.CatalogRevision, pass, stop.Token)
-                : await model.OpenCertifiedVolumeFileAsync(volume, owner, selected.Hint, pass, stop.Token))
+            var reader = await model.OpenCertifiedVolumeFileAsync(volume, owner, selected.Hint, pass, stop.Token)
                 ?? throw new InvalidDataException();
             if (kind == PreviewKind.Video)
             {
@@ -246,8 +201,8 @@ public partial class V8ReceivedSharesWindow
         return text;
     }
 
-    private sealed record FileRow(V8ReceivedFileHint Hint, V8VerifiedNamespaceEntry? VerifiedName = null, long CatalogRevision = 0)
+    private sealed record FileRow(V8ReceivedFileHint Hint)
     {
-        public override string ToString() => VerifiedName?.RelativePath ?? $"{Hint.FileId:D} / 世代 {Hint.ContentGeneration}";
+        public override string ToString() => $"{Hint.FileId:D} / 世代 {Hint.ContentGeneration}";
     }
 }
