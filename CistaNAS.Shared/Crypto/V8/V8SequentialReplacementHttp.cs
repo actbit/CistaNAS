@@ -70,8 +70,7 @@ public static class V8SequentialReplacementHttp
                 throw new InvalidDataException("Unexpected sequential write receipt shape.");
             await using var wire = await response.Content.ReadAsStreamAsync(ct).ConfigureAwait(false);
             byte[] bytes = new byte[limit + 1];
-            int count = await wire.ReadAtLeastAsync(bytes, bytes.Length, throwIfEndOfStream: false,
-                cancellationToken: ct).ConfigureAwait(false);
+            int count = await wire.ReadAtLeastAsync(bytes, bytes.Length, false, ct).ConfigureAwait(false);
             if (count == 0 || count > limit) throw new InvalidDataException("Unexpected sequential write receipt length.");
             return JsonSerializer.Deserialize<T>(bytes.AsSpan(0, count), new JsonSerializerOptions(JsonSerializerDefaults.Web));
         }

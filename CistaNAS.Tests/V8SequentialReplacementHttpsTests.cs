@@ -292,7 +292,11 @@ public sealed class V8SequentialReplacementHttpsTests
         request.CertificateExtensions.Add(new X509EnhancedKeyUsageExtension(new OidCollection { new("1.3.6.1.5.5.7.3.1") }, false));
         using var generated = request.CreateSelfSigned(DateTimeOffset.UtcNow.AddMinutes(-1), DateTimeOffset.UtcNow.AddMinutes(20));
         byte[] pfx = generated.Export(X509ContentType.Pkcs12);
-        try { return X509CertificateLoader.LoadPkcs12(pfx, string.Empty); }
+        try
+        {
+            return X509CertificateLoader.LoadPkcs12(pfx, string.Empty, OperatingSystem.IsWindows()
+                ? X509KeyStorageFlags.UserKeySet : X509KeyStorageFlags.DefaultKeySet);
+        }
         finally { CryptographicOperations.ZeroMemory(pfx); }
     }
 
