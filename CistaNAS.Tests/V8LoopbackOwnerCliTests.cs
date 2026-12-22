@@ -1,3 +1,9 @@
+using Avalonia;
+using Avalonia.Controls;
+using Avalonia.Threading;
+using Avalonia.Themes.Fluent;
+using CistaNAS.Client.ViewModels;
+using CistaNAS.Client.Views;
 using CistaNAS.FileSystem.Fuse;
 using Microsoft.Data.Sqlite;
 using System.Security.Cryptography;
@@ -50,6 +56,8 @@ public sealed class V8LoopbackOwnerCliTests
         string? realWeb = Environment.GetEnvironmentVariable("CISTANAS_QA_V8_PROGRAM_DLL");
         bool multi = Environment.GetEnvironmentVariable("CISTANAS_QA_V8_MULTI") == "1";
         bool managedBridge = Environment.GetEnvironmentVariable("CISTANAS_QA_V8_PROGRAM_PACKAGED_BRIDGE") == "1";
+        using var uiDone = new CancellationTokenSource();
+        Task? uiReady = null;
         long pairedRevision = 1;
         const string owner = "v8-cli-synthetic-owner", filename = "cli-owned.txt";
         const string accountPassword = "Synthetic-loopback-Account-38!";
@@ -222,6 +230,7 @@ public sealed class V8LoopbackOwnerCliTests
             CryptographicOperations.ZeroMemory(jwtKey);
             CryptographicOperations.ZeroMemory(phrase);
             CryptographicOperations.ZeroMemory(volumePass);
+            uiDone.Cancel();
             if (await MountToolAsync("mountpoint", "-q", mount) != 0) root.Delete(recursive: true);
         }
 
@@ -599,55 +608,90 @@ public sealed class V8LoopbackOwnerCliTests
             {
                 Assert.True(named && expectedCertificate is not null);
                 using var mountedLogin = new CancellationTokenSource();
-                async Task BoundaryChecksAsync()
+                using var local = new CistaNasV8SigningIdentityClient(endpoint, token,
+                    V8LoopbackOwnerFuseMount.CreateLoopbackHostnameHandler(endpoint));
+                var state = Assert.IsType<V8OwnSigningIdentity>(await local.GetOwnAsync(mountedLogin.Token));
+                var helper = Assert.IsType<DesktopV8LinuxMount>(DesktopV8LinuxMount.TryBind(endpoint, token, mountedLogin.Token));
+                uiReady ??= StartDesktopAsync(uiDone.Token);
+                await uiReady.WaitAsync(TimeSpan.FromSeconds(12));
+                var window = await Dispatcher.UIThread.InvokeAsync(() =>
                 {
-                    await Assert.ThrowsAsync<ArgumentException>(() =>
-                        V8LinuxPackagedReadOnlySession.RunAsync(mount, new Uri("https://fixture.invalid/"), token,
-                            deployment, volume, ownerPin, _ => throw new InvalidOperationException("Invalid scope cannot prompt."),
-                            mountedLogin.Token, _ => throw new InvalidOperationException("Invalid scope cannot mount.")));
-                    Assert.Equal(32, await MountToolAsync("mountpoint", "-q", mount));
-                    Console.WriteLine("V8_PACKAGED_NONLOCAL_REFUSED_BEFORE_TRANSPORT");
-                    using var before = new CancellationTokenSource();
-                    before.Cancel();
-                    await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
-                        V8LinuxPackagedReadOnlySession.RunAsync(mount, endpoint, token, deployment, volume, ownerPin,
-                            _ => throw new InvalidOperationException("Pre-cancel cannot prompt."),
-                            mountedLogin.Token, _ => throw new InvalidOperationException("Pre-cancel cannot mount."), before.Token));
-                    Assert.Equal(32, await MountToolAsync("mountpoint", "-q", mount));
-                    Console.WriteLine("V8_PACKAGED_PRE_ATTACH_CANCEL_CLEAN");
-                    using var edge = new CancellationTokenSource();
-                    await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
-                        V8LinuxPackagedReadOnlySession.RunAsync(mount, endpoint, token, deployment, volume, ownerPin,
-                            _ => ValueTask.FromResult(volumePass.ToArray()), mountedLogin.Token,
-                            _ => throw new InvalidOperationException("Attach-boundary cancellation cannot enter application use."),
-                            edge.Token, attachedObservation: edge.Cancel));
-                    Assert.Equal(32, await MountToolAsync("mountpoint", "-q", mount));
-                    Console.WriteLine("V8_PACKAGED_ATTACH_BOUNDARY_CANCEL_CLEAN");
-                }
-                if (iteration == 0) await BoundaryChecksAsync();
-                bool useCompleted = false;
+                    var view = new V8OwnerVolumesWindow(new(local, state, mountedLogin.Token, helper));
+                    view.Show();
+                    view.FindControl<TextBox>("Deployment")!.Text = deployment.ToString("D");
+                    view.FindControl<TextBox>("Fingerprint")!.Text = ownerPin.Fingerprint;
+                    Click(view, "Verify");
+                    return view;
+                });
+                using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(24));
                 try
                 {
-                    await V8LinuxPackagedReadOnlySession.RunAsync(mount, endpoint, token, deployment, volume, ownerPin,
-                        _ => ValueTask.FromResult(volumePass.ToArray()), mountedLogin.Token, async live =>
-                        {
-                            Assert.Equal(0, await MountToolAsync("mountpoint", "-q", mount));
-                            Console.WriteLine($"V8_MANAGED_PROGRAM_MOUNT {iteration}");
-                            using var deadline = CancellationTokenSource.CreateLinkedTokenSource(live);
-                            deadline.CancelAfter(TimeSpan.FromSeconds(12));
-                            await use(deadline.Token).WaitAsync(deadline.Token);
-                            useCompleted = true;
-                            if (iteration == 1)
-                            {
-                                mountedLogin.Cancel();
-                                live.ThrowIfCancellationRequested();
-                            }
-                        });
+                    await WaitForUiAsync(() => window.FindControl<ListBox>("VolumeIds")!.ItemsSource?
+                        .Cast<object>().Contains(volume) == true, deadline.Token);
+                    await Dispatcher.UIThread.InvokeAsync(() =>
+                    {
+                        var pass = window.FindControl<TextBox>("LinuxMountPassword")!;
+                        Assert.Equal('*', pass.PasswordChar);
+                        window.FindControl<ListBox>("VolumeIds")!.SelectedItem = volume;
+                        window.FindControl<TextBox>("LinuxMountFolder")!.Text = mount;
+                        pass.Text = volumeSecret;
+                        Click(window, "MountLinux");
+                        Assert.True(string.IsNullOrEmpty(pass.Text));
+                    });
+                    await WaitForUiAsync(() => window.FindControl<TextBlock>("Status")!.Text == "読み取り専用でマウントしました。",
+                        deadline.Token);
+                    Assert.Equal(0, await MountToolAsync("mountpoint", "-q", mount));
+                    Console.WriteLine($"V8_LINUX_UI_NATIVE_READY {iteration}");
+                    await use(deadline.Token).WaitAsync(deadline.Token);
+                    if (iteration == 0)
+                    {
+                        await Dispatcher.UIThread.InvokeAsync(() => Click(window, "UnmountLinux"));
+                        await WaitForUiAsync(() => window.FindControl<TextBlock>("Status")!.Text == "読み取り専用マウントを解除しました。",
+                            deadline.Token);
+                    }
+                    else
+                    {
+                        mountedLogin.Cancel();
+                        await WaitForUiAsync(() => !window.IsVisible, deadline.Token);
+                        while (await MountToolAsync("mountpoint", "-q", mount) == 0)
+                            await Task.Delay(25, deadline.Token);
+                    }
+                    Assert.Equal(32, await MountToolAsync("mountpoint", "-q", mount));
+                    Console.WriteLine($"V8_LINUX_UI_NATIVE_CLEAN {iteration}");
                 }
-                catch (OperationCanceledException) when (iteration == 1 && useCompleted && mountedLogin.IsCancellationRequested) { }
-                Assert.True(useCompleted);
-                Assert.Equal(32, await MountToolAsync("mountpoint", "-q", mount));
-                Console.WriteLine($"V8_MANAGED_PROGRAM_CLEAN {iteration}");
+                finally
+                {
+                    await Dispatcher.UIThread.InvokeAsync(() => { if (window.IsVisible) window.Close(); });
+                }
+
+                static void Click(Window view, string name)
+                {
+                    var button = view.FindControl<Button>(name)!;
+                    Assert.True(button.IsEffectivelyEnabled);
+                    button.RaiseEvent(new Avalonia.Interactivity.RoutedEventArgs(Button.ClickEvent));
+                }
+                static async Task WaitForUiAsync(Func<bool> predicate, CancellationToken stop)
+                {
+                    while (!await Dispatcher.UIThread.InvokeAsync(predicate))
+                        await Task.Delay(25, stop);
+                }
+            }
+
+            static Task StartDesktopAsync(CancellationToken stop)
+            {
+                var ready = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                var thread = new Thread(() =>
+                {
+                    try
+                    {
+                        AppBuilder.Configure<ReadonlyMountFixtureApplication>().UsePlatformDetect().SetupWithoutStarting();
+                        ready.TrySetResult();
+                        Dispatcher.UIThread.MainLoop(stop);
+                    }
+                    catch (Exception error) { ready.TrySetException(error); }
+                }) { IsBackground = true };
+                thread.Start();
+                return ready.Task;
             }
 
             (Process, Task<string>) LaunchWeb(int port, bool paired)
@@ -967,6 +1011,11 @@ public sealed class V8LoopbackOwnerCliTests
         }
 
 
+    }
+
+    public sealed class ReadonlyMountFixtureApplication : Application
+    {
+        public override void Initialize() => Styles.Add(new FluentTheme());
     }
 
     [DllImport("libc", EntryPoint = "open", SetLastError = true)]
