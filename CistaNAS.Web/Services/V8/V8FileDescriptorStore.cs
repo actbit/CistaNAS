@@ -6,7 +6,10 @@ using Microsoft.EntityFrameworkCore;
 namespace CistaNAS.Web.Services.V8;
 
 internal enum V8DescriptorWriteResult { Written, AlreadyWritten, Denied, Conflict, Invalid }
-internal sealed record V8FileDescriptor(long Generation, byte[] EncryptedMetadata, V8FileDekRecord Dek, V8StagedObjectManifest? Manifest, V8ConferredFileProof? OwnerProof = null);
+internal sealed record V8FileDescriptor(long Generation, byte[] EncryptedMetadata, V8FileDekRecord Dek, V8StagedObjectManifest? Manifest, V8ConferredFileProof? OwnerProof = null)
+{
+    internal bool HasAtomicOwnerProof { get; init; }
+}
 
 /// <summary>Dormant owner-only V8 catalog. Scope and owner must be obtained from trusted server context.</summary>
 internal sealed class V8FileDescriptorStore(AppDbContext db)
@@ -214,6 +217,14 @@ internal sealed class V8FileDescriptorStore(AppDbContext db)
                 && previous.EncryptedMetadata.AsSpan().SequenceEqual(encryptedMetadata))
                 return V8DescriptorWriteResult.AlreadyWritten;
             if (previous.Generation != expectedGeneration) return V8DescriptorWriteResult.Conflict;
+            if (previous.ObjectManifest is not null)
+            {
+                // Do not let a legacy writer replace an atomic signed generation, including
+                // old reservations. If the prior receipt is inconsistent, refuse any advance.
+                var committed = await ReadCommittedOwnAsync(scope, authenticatedOwner, expectedGeneration, ct);
+                if (committed is null || (committed.HasAtomicOwnerProof && ownerSignature is null))
+                    return V8DescriptorWriteResult.Conflict;
+            }
 
             if (await file.Where(r => r.Generation == expectedGeneration && r.KeyEpoch == scope.KeyEpoch)
                 .ExecuteUpdateAsync(u => u.SetProperty(r => r.Generation, nextGeneration)
@@ -291,6 +302,11 @@ internal sealed class V8FileDescriptorStore(AppDbContext db)
         }
         if (await CheckWriteOwnAsync(scope, intent.Owner, intent.ExpectedGeneration, ct) != V8DescriptorWriteResult.Written)
             return V8DescriptorWriteResult.Conflict;
+        if (intent.ExpectedGeneration > 0)
+        {
+            var prior = await ReadCommittedOwnAsync(scope, intent.Owner, intent.ExpectedGeneration, ct);
+            if (prior is null || prior.HasAtomicOwnerProof) return V8DescriptorWriteResult.Conflict;
+        }
 
         if (reservation is null)
             await db.Database.ExecuteSqlInterpolatedAsync($"""

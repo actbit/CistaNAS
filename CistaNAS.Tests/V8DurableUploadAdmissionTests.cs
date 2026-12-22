@@ -154,6 +154,31 @@ public sealed class V8DurableUploadAdmissionTests
             SHA256.HashData(file.Chunks.SelectMany(b => b).ToArray()));
         Assert.Equal(bodies.Sum(x => x.Length), (await reloaded.Set<V8UploadAdmissionRecord>().SingleAsync()).ReservedBytes);
         Assert.Equal(1, (await reloaded.Set<V8SaveOperationReceipt>().SingleAsync()).CompletedGeneration);
+
+        // Existing v1 generations remain v1 even with the optional old separate proof.
+        var salt = V8CommunicationIdentity.CreateSalt();
+        var enrollment = V8CommunicationIdentity.CreateEnrollment("synthetic legacy proof owner"u8, salt,
+            V8CommunicationIdentity.DerivationVersion, plan.Scope.DeploymentId, Owner);
+        Assert.Equal(V8EnrollmentResult.Created, await new V8SigningIdentityRegistry(reloaded)
+            .RegisterOwnAsync(plan.Scope.DeploymentId, Owner, enrollment, default));
+        var priorProof = V8CommunicationIdentity.SignFileProof("synthetic legacy proof owner"u8, salt,
+            V8CommunicationIdentity.DerivationVersion, plan.Scope.DeploymentId,
+            new(Owner, enrollment.Card.Fingerprint), new(plan.Scope, 1), plan.EncryptedMetadata);
+        Assert.Equal(V8DescriptorWriteResult.Written, await after.StoreOwnerProofAsync(plan.Scope, 1, Owner, priorProof, default));
+        var legacyWithProof = Assert.IsType<V8FileDescriptor>(await after.ReadCommittedOwnAsync(plan.Scope, Owner, 1));
+        Assert.False(legacyWithProof.HasAtomicOwnerProof);
+        Assert.NotNull(legacyWithProof.OwnerProof);
+        var next = plan with { SaveId = Guid.NewGuid(), ExpectedGeneration = 1 };
+        var nextManifest = manifest with { SaveId = next.SaveId };
+        Assert.Equal(V8AdmissionResult.Bound, await retry.BeginAsync(next, Owner));
+        for (int i = 0; i < bodies.Length; i++)
+            Assert.Equal(V8AdmissionResult.Bound, await retry.StageOrdinalAsync(
+                new(next.Scope, next.SaveId, i, bodies[i].Length, nextManifest.Chunks[i].Sha256), Owner, bodies[i]));
+        Assert.Equal(new V8StagedSaveResult(V8DescriptorWriteResult.Written, 2),
+            await retry.PublishAsync(next, Owner, nextManifest));
+        var replacement = Assert.IsType<V8FileDescriptor>(await after.ReadCommittedOwnAsync(next.Scope, Owner, 2));
+        Assert.False(replacement.HasAtomicOwnerProof);
+        Assert.Null(replacement.OwnerProof);
     }
 
     [Fact]
@@ -504,6 +529,12 @@ public sealed class V8DurableUploadAdmissionTests
         Assert.Equal(V8DescriptorWriteResult.Conflict,
             (await retry.PublishAsync(plan with { OwnerProof = null }, Owner, manifest)).Status);
         var record = Assert.IsType<V8FileDescriptor>(await store.ReadCommittedOwnAsync(plan.Scope, Owner, 1));
+        Assert.True(record.HasAtomicOwnerProof);
+        var next = plan with { SaveId = Guid.NewGuid(), ExpectedGeneration = 1, OwnerProof = null };
+        Assert.Equal(V8AdmissionResult.Conflict, await retry.BeginAsync(next, Owner));
+        Assert.Equal(V8DescriptorWriteResult.Conflict, (await new V8EncryptedObjectStaging(store, local)
+            .StageAndPublishAsync(next.Scope, Owner, next.SaveId, next.ExpectedGeneration, next.EncryptedMetadata,
+                next.Dek, [new V8EncryptedChunk(body, body.Length, manifest.Chunks[0].Sha256)])).Status);
         var proof = Assert.IsType<V8ConferredFileProof>(record.OwnerProof);
         Assert.Equal(signed.Signature, proof.Signature);
         Assert.Equal(plan.EncryptedMetadata, V8ConferredFileVerification.VerifyMetadata(

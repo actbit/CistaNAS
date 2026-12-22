@@ -72,6 +72,13 @@ internal sealed class V8DurableUploadAdmission
             return V8AdmissionResult.Invalid;
         long now = _clock.GetUtcNow().ToUnixTimeMilliseconds();
         if (!await IsCurrentGenerationAsync(plan.Scope, plan.ExpectedGeneration, ct)) return V8AdmissionResult.StaleGeneration;
+        if (plan.ExpectedGeneration > 0)
+        {
+            var prior = await new V8FileDescriptorStore(_db).ReadCommittedOwnAsync(plan.Scope, owner,
+                plan.ExpectedGeneration, ct);
+            if (prior is null || (prior.HasAtomicOwnerProof && plan.OwnerProof is null))
+                return V8AdmissionResult.Conflict;
+        }
 
         var all = Volume(plan.Scope);
         int tombstones = await all.Where(x => !x.IsExpired && x.ExpiresAtUnixMilliseconds <= now)
