@@ -161,10 +161,29 @@ public sealed partial class CistaNasV8SigningIdentityClient
         loginLifetime.ThrowIfCancellationRequested();
         byte[] metadata = verifiedEncryptedMetadata.ToArray();
         byte[] key = OpenReceivedKey(login, received, slotPassphrase);
-        return OpenAsync(login, received.Expected.SlotId, expected, metadata, key, loginLifetime, ct);
+        string path = $"{ReceiverSlotsPath}/{received.Expected.SlotId:D}/volumes/{file.VolumeId:D}/files/{file.FileId:D}";
+        return OpenPinnedPathAsync(path, () => RequireReceiverScope(login), expected, metadata, key, loginLifetime, ct);
     }
 
-    private async Task<V8PinnedFileReader> OpenAsync(V8ReceiverSlotsSession login, Guid slotId,
+    internal Task<V8PinnedFileReader> OpenVerifiedOwnerPinnedFileAsync(V8OwnerVolumesSession login,
+        V8PinnedReadScope expected, ReadOnlyMemory<byte> verifiedEncryptedMetadata, ReadOnlyMemory<byte> unlockedGroupKey,
+        CancellationToken loginLifetime, CancellationToken ct = default)
+    {
+        RequireOwnerVolumesSession(login);
+        if (expected?.File is not { } file || file.DeploymentId != login.DeploymentId
+            || file.VolumeId == Guid.Empty || file.FileId == Guid.Empty || file.KeyEpoch < 1
+            || expected.ContentGeneration < 1 || !loginLifetime.CanBeCanceled
+            || unlockedGroupKey.Length != 32
+            || verifiedEncryptedMetadata.Length is < 1 or > V8SignedMetadataLimit)
+            throw new ArgumentException("A verified owner file and active login are required.");
+        ct.ThrowIfCancellationRequested();
+        loginLifetime.ThrowIfCancellationRequested();
+        string path = $"{OwnerVolumesPath}{file.VolumeId:D}/files/{file.FileId:D}";
+        return OpenPinnedPathAsync(path, () => RequireOwnerVolumesSession(login), expected,
+            verifiedEncryptedMetadata.ToArray(), unlockedGroupKey.ToArray(), loginLifetime, ct);
+    }
+
+    private async Task<V8PinnedFileReader> OpenPinnedPathAsync(string path, Action requireLogin,
         V8PinnedReadScope expected, byte[] metadata, byte[] groupKey, CancellationToken loginLifetime,
         CancellationToken ct)
     {
@@ -173,7 +192,6 @@ public sealed partial class CistaNasV8SigningIdentityClient
             using var linked = CancellationTokenSource.CreateLinkedTokenSource(ct, loginLifetime);
             using var deadline = ReceiverDeadline(linked.Token);
             var file = expected.File;
-            string path = $"{ReceiverSlotsPath}/{slotId:D}/volumes/{file.VolumeId:D}/files/{file.FileId:D}";
             string query = FormattableString.Invariant($"?epoch={file.KeyEpoch}&generation={expected.ContentGeneration}");
             using var request = CreateRequest(HttpMethod.Get, path + query);
             using var response = await _http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead,
@@ -206,7 +224,7 @@ public sealed partial class CistaNasV8SigningIdentityClient
             async ValueTask<V8PinnedChunkReceipt> FetchAsync(V8PinnedChunkRequest selection, Memory<byte> body,
                 CancellationToken stop)
             {
-                RequireReceiverScope(login);
+                requireLogin();
                 if (selection.Scope != expected || selection.Revision != 0
                     || selection.Ordinal < 0 || selection.Ordinal >= chunks.Length
                     || body.Length != selection.BodyLength || chunks[selection.Ordinal].CiphertextLength != body.Length)

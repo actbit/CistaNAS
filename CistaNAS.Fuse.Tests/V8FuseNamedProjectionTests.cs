@@ -48,6 +48,22 @@ public sealed class V8FuseNamedProjectionTests
         Assert.Equal(0, source.OpenCount);
     }
 
+    [Fact]
+    public async Task CanceledLoginStopsPrivateNamedProjection()
+    {
+        if (!OperatingSystem.IsLinux()) return;
+        using var source = new NamedFiles();
+        using var login = new CancellationTokenSource();
+        await using var mount = new V8FuseNamedProjection(Path.GetTempPath(), true,
+            source.Bindings, source.Resolve, source.OpenAsync, login.Token);
+        Assert.NotEmpty(await mount.ReadDirAsync("/"));
+        login.Cancel();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => mount.ReadDirAsync("/"));
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => mount.GetAttrAsync("left"));
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => mount.OpenAsync("left/same.bin", true, false, false));
+        Assert.Equal(0, source.OpenCount);
+    }
+
     [KernelFuseFact]
     [Trait("Category", "RequiresKernelFuse")]
     public async Task KernelKeepsEqualLeafNamesInSeparateDirectoriesAcrossOverwriteAndRemount()

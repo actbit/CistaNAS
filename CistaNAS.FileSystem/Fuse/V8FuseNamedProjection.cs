@@ -20,6 +20,7 @@ internal sealed class V8FuseNamedProjection : ILinuxFuseBackend, IAsyncDisposabl
     private readonly object _stateGate = new();
     private readonly SemaphoreSlim _lifecycle = new(1, 1);
     private readonly Func<Binding, VerifiedState?> _getVerifiedState;
+    private readonly CancellationToken _loginLifetime;
     private readonly Func<VerifiedState, CancellationToken, Task<V8FuseWriteCoordinator>> _open;
     private volatile OpenHandle? _active;
     private ulong _next;
@@ -27,11 +28,13 @@ internal sealed class V8FuseNamedProjection : ILinuxFuseBackend, IAsyncDisposabl
 
     internal V8FuseNamedProjection(string privateMountPoint, bool explicitIsolatedDirectIo,
         IReadOnlyList<Binding> independentlyAuthenticatedNames, Func<Binding, VerifiedState?> getVerifiedState,
-        Func<VerifiedState, CancellationToken, Task<V8FuseWriteCoordinator>> open)
+        Func<VerifiedState, CancellationToken, Task<V8FuseWriteCoordinator>> open,
+        CancellationToken loginLifetime = default)
     {
         if (!explicitIsolatedDirectIo || !OperatingSystem.IsLinux() || !Path.IsPathFullyQualified(privateMountPoint))
             throw new NotSupportedException("Named V8 projection is limited to an expressly private Linux fixture.");
         ArgumentNullException.ThrowIfNull(independentlyAuthenticatedNames);
+        _loginLifetime = loginLifetime;
         _getVerifiedState = getVerifiedState ?? throw new ArgumentNullException(nameof(getVerifiedState));
         _open = open ?? throw new ArgumentNullException(nameof(open));
         if (independentlyAuthenticatedNames.Count is < 1 or > MaxFiles)
@@ -79,6 +82,7 @@ internal sealed class V8FuseNamedProjection : ILinuxFuseBackend, IAsyncDisposabl
 
     public Task<E2eeFuseStat> GetAttrAsync(string path, CancellationToken ct = default)
     {
+        _loginLifetime.ThrowIfCancellationRequested();
         ct.ThrowIfCancellationRequested();
         string name = Validate(path);
         return Task.FromResult(_children.ContainsKey(name)
@@ -93,6 +97,7 @@ internal sealed class V8FuseNamedProjection : ILinuxFuseBackend, IAsyncDisposabl
 
     public Task<IReadOnlyList<E2eeFuseDirectoryEntry>> ReadDirAsync(string path, CancellationToken ct = default)
     {
+        _loginLifetime.ThrowIfCancellationRequested();
         string parent = Validate(path);
         if (!_children.TryGetValue(parent, out var entries)) throw new DirectoryNotFoundException();
         var result = new List<E2eeFuseDirectoryEntry>(entries.Count);
@@ -113,6 +118,7 @@ internal sealed class V8FuseNamedProjection : ILinuxFuseBackend, IAsyncDisposabl
         try
         {
             ObjectDisposedException.ThrowIf(_disposed, this);
+            _loginLifetime.ThrowIfCancellationRequested();
             string name = Validate(path);
             if (_children.ContainsKey(name)) throw new E2eePathIsDirectoryException();
             if (!_files.ContainsKey(name) && create)
@@ -198,7 +204,10 @@ internal sealed class V8FuseNamedProjection : ILinuxFuseBackend, IAsyncDisposabl
     }
 
     private OpenHandle Get(ulong handle)
-        => _active is { } selected && selected.Id == handle ? selected : throw new IOException("Unknown fixture handle.");
+    {
+        _loginLifetime.ThrowIfCancellationRequested();
+        return _active is { } selected && selected.Id == handle ? selected : throw new IOException("Unknown fixture handle.");
+    }
     private V8FuseWriteCoordinator RequireWrite(ulong handle)
         => Get(handle) is { Write: true } selected ? selected.File : throw new UnauthorizedAccessException();
 
