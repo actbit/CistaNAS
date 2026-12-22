@@ -1,0 +1,234 @@
+name: Hosted Win32 fifty-page PDF
+on:
+  push:
+    branches: [qa/windows-native-pdf-fifty-pages]
+permissions:
+  contents: read
+jobs:
+  actual-windows-viewer:
+    runs-on: windows-latest
+    timeout-minutes: 24
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 3418ce62cf2b5fc58da513dbf422439a7a62187f
+          persist-credentials: false
+      - uses: actions/setup-dotnet@a98b56852c35b8e3190ac28c8c2271da59106c68
+        with:
+          global-json-file: global.json
+      - name: Generate media and exercise the actual Windows viewer
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ((git rev-parse HEAD).Trim() -ne '3418ce62cf2b5fc58da513dbf422439a7a62187f') { throw 'Wrong product revision' }
+          $src = @'
+          using System.Net;
+          using System.Net.Http.Headers;
+          using System.Net.Http.Json;
+          using System.Runtime.InteropServices;
+          using Avalonia;
+          using Avalonia.Automation.Peers;
+          using Avalonia.Controls;
+          using Avalonia.Controls.ApplicationLifetimes;
+          using Avalonia.Themes.Fluent;
+          using Avalonia.VisualTree;
+          using CistaNAS.Client.Api;
+          using CistaNAS.Client.Services;
+          using CistaNAS.Client.ViewModels;
+          using CistaNAS.Client.Views;
+          using LibVLCSharp.Shared;
+          
+          namespace CistaNAS.Viewer.SmokeTests;
+          
+          public sealed class NativeViewerSmokeApp : Application
+          {
+              private const string ClipName="generated-fifty.pdf";
+              private static byte[] _clip=[];
+              [STAThread]
+              public static int Main(string[] args)
+              {
+                  if(args.Length!=0 || !OperatingSystem.IsWindows())return 2;
+                  _clip=GeneratePdf();
+                  DesktopVideoRuntime.PrepareWindowing();
+                  return AppBuilder.Configure<NativeViewerSmokeApp>().UsePlatformDetect().StartWithClassicDesktopLifetime([]);
+              }
+              public override void Initialize()=>Styles.Add(new FluentTheme());
+              public override void OnFrameworkInitializationCompleted()
+              {
+                  var desktop=(IClassicDesktopStyleApplicationLifetime)ApplicationLifetime!;
+                  desktop.ShutdownMode=ShutdownMode.OnExplicitShutdown;
+                  var handler=new PreviewBackend(_clip);
+                  var http=new HttpClient(handler){BaseAddress=new Uri("https://fixture.invalid")};
+                  var model=new FilePreviewViewModel(new RemoteFilePreviewService(new CistaNasApiClient(http),"smoke",null));
+                  var window=new FilePreviewWindow{DataContext=model};
+                  desktop.MainWindow=window;
+                  window.Opened+=async (_,_)=>
+                  {
+                      int status=1;
+                      try
+                      {
+                          using var deadline=new CancellationTokenSource(TimeSpan.FromSeconds(100));
+                          var ct=deadline.Token;
+                          await WaitAsync(()=>model.Items.Count==1,"list generated PDF",ct);
+                          if(window.TryGetPlatformHandle()?.Handle is not { } handle || handle==IntPtr.Zero)
+                              throw new InvalidOperationException("Missing native Win32 window");
+                          ReportMemory("before");
+                          window.GetVisualDescendants().OfType<ListBox>().Single().SelectedIndex=0;
+                          Click(window,"開く");
+                          async Task CheckPage(int expected)
+                          {
+                              await WaitAsync(()=>model.PageLabel==$"{expected} / 50"
+                                  && window.GetVisualDescendants().OfType<Image>().Any(x=>x.IsEffectivelyVisible && ReferenceEquals(x.Source,model.Image) && x.Source is not null),
+                                  "display PDF page "+expected,ct);
+                              var pdf=model.Image??throw new InvalidOperationException("No image");
+                              if(pdf.PixelSize.Width<300 || pdf.PixelSize.Height<500 || Math.Max(pdf.PixelSize.Width,pdf.PixelSize.Height)>1600)
+                                  throw new InvalidOperationException("Unexpected bounded raster size");
+                              if(expected is 1 or 25 or 50)
+                              {
+                                  using var memory=new MemoryStream();
+                                  pdf.Save(memory);
+                                  memory.Position=0;
+                                  using var pixels=SkiaSharp.SKBitmap.Decode(memory) ?? throw new InvalidOperationException("Cannot read rendered in-memory bitmap");
+                                  int page=0;
+                                  for(int i=0;i<6;i++)
+                                  {
+                                      var color=pixels.GetPixel((int)((14+18*i)/120.0*pixels.Width),(int)((65/180.0)*pixels.Height));
+                                      bool dark=color.Red<48&&color.Green<48&&color.Blue<48;
+                                      bool white=color.Red>210&&color.Green>210&&color.Blue>210;
+                                      if(!dark&&!white)throw new InvalidOperationException("Unexpected generated page marker");
+                                      if(dark)page|=1<<i;
+                                  }
+                                  if(page!=expected)throw new InvalidOperationException($"Decoded rendered page {page}, expected {expected}");
+                                  Console.WriteLine($"PDF235_RENDERED_BITMAP page={page} dimensions={pixels.Width}x{pixels.Height}");
+                              }
+                          }
+                          async Task Move(string command,int page)
+                          {
+                              await WaitAsync(()=>window.GetVisualDescendants().OfType<Button>().Any(x=>Equals(x.Content,command) && x.IsEffectivelyVisible && x.IsEffectivelyEnabled),
+                                  "enable page control",ct);
+                              Click(window,command);
+                              await CheckPage(page);
+                          }
+                          await CheckPage(1);
+                          ReportMemory("page1");
+                          for(int page=2;page<=50;page++)await Move("次のページ",page);
+                          ReportMemory("page50");
+                          for(int page=49;page>=1;page--)await Move("前のページ",page);
+                          ReportMemory("back1");
+                          if(handler.RangeRequests==0)throw new InvalidOperationException("No PDF body reads");
+                          window.Close();
+                          if(model.Image is not null||model.PageLabel.Length!=0)
+                              throw new InvalidOperationException("Close did not release displayed page");
+                          ReportMemory("closed");
+                          Console.WriteLine($"PASS_MEDIA_235_WIN32_ALL_99_PAGE_STATES_AND_CLOSE rangeGets={handler.RangeRequests}");
+                          status=0;
+                      }
+                      catch(Exception e){Console.Error.WriteLine(e);}
+                      finally
+                      {
+                          if(window.IsVisible)window.Close();
+                          http.Dispose();
+                          desktop.Shutdown(status);
+                      }
+                  };
+                  base.OnFrameworkInitializationCompleted();
+              }
+              private static void ReportMemory(string stage)
+              {
+                  using var process=System.Diagnostics.Process.GetCurrentProcess();
+                  process.Refresh();
+                  Console.WriteLine($"PDF235_MEMORY {stage} private={process.PrivateMemorySize64} working={process.WorkingSet64} managed={GC.GetTotalMemory(false)}");
+              }
+              private static byte[] GeneratePdf()
+              {
+                  const int pages=50;
+                  using var output=new MemoryStream();
+                  void Text(string text)=>output.Write(System.Text.Encoding.ASCII.GetBytes(text));
+                  var offsets=new List<long>{0};
+                  void Obj(int id,string text)
+                  {
+                      if(id!=offsets.Count)throw new InvalidOperationException("Synthetic PDF ordering");
+                      offsets.Add(output.Position);
+                      Text($"{id} 0 obj\n{text}\nendobj\n");
+                  }
+                  Text("%PDF-1.4\n");
+                  Obj(1,"<< /Type /Catalog /Pages 2 0 R >>");
+                  Obj(2,$"<< /Type /Pages /Count {pages} /Kids [{string.Join(" ",Enumerable.Range(0,pages).Select(i=>$"{3+2*i} 0 R"))}] >>");
+                  for(int i=1;i<=pages;i++)
+                  {
+                      int id=2*i+1;
+                      Obj(id,$"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 120 180] /Resources << >> /Contents {id+1} 0 R >>");
+                      var paint=new System.Text.StringBuilder("1 1 1 rg 0 0 120 180 re f\n0 0 0 rg\n");
+                      for(int bit=0;bit<6;bit++)if((i&(1<<bit))!=0)paint.Append($"{8+18*bit} 100 12 32 re f\n");
+                      Obj(id+1,$"<< /Length {paint.Length} >>\nstream\n{paint}endstream");
+                  }
+                  long xref=output.Position;
+                  Text($"xref\n0 {offsets.Count}\n0000000000 65535 f \n");
+                  foreach(long offset in offsets.Skip(1))Text(offset.ToString("D10",System.Globalization.CultureInfo.InvariantCulture)+" 00000 n \n");
+                  Text($"trailer\n<< /Size {offsets.Count} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n");
+                  return output.ToArray();
+              }
+          
+              private static void Click(Window window, string text)
+              {
+                  var button = window.GetVisualDescendants().OfType<Button>()
+                      .Single(b => b.Content is string label && label == text);
+                  if (!button.IsEffectivelyVisible || !button.IsEffectivelyEnabled)
+                      throw new InvalidOperationException($"Preview button is not usable: {text}");
+                  new ButtonAutomationPeer(button).Invoke();
+              }
+          
+              private static async Task WaitAsync(Func<bool> ready, string operation, CancellationToken ct, Func<string?>? playbackError = null)
+              {
+                  try
+                  {
+                      while (!ready())
+                      {
+                          if (playbackError?.Invoke() is { } error)
+                              throw new InvalidOperationException($"Could not {operation}: {error}");
+                          await Task.Delay(40, ct);
+                      }
+                  }
+                  catch (OperationCanceledException ex)
+                  {
+                      throw new TimeoutException($"Timed out while trying to {operation}.", ex);
+                  }
+              }
+          
+              private sealed class PreviewBackend(byte[] clip) : HttpMessageHandler
+              {
+                  private int _rangeRequests;
+                  public int RangeRequests => Volatile.Read(ref _rangeRequests);
+          
+                  protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
+                  {
+                      ct.ThrowIfCancellationRequested();
+                      string? path = request.RequestUri?.AbsolutePath;
+                      if (request.Method != HttpMethod.Get)
+                          throw new InvalidOperationException($"Unexpected preview request: {request.Method} {path}");
+                      if (path == "/api/v1/files/smoke/")
+                          return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+                          {
+                              Content = JsonContent.Create(new
+                              {
+                                  files = new[] { new { name = ClipName, length = clip.Length, createdAt = DateTimeOffset.UnixEpoch, modifiedAt = DateTimeOffset.UnixEpoch } },
+                              }),
+                          });
+          
+                      var range = request.Headers.Range?.Ranges.SingleOrDefault();
+                      if (path != $"/api/v1/files/smoke/{ClipName}" || range?.From is not long from
+                          || range.To is not long to || from < 0 || to < from || to >= clip.Length)
+                          throw new InvalidOperationException($"Unexpected preview range: {path} {request.Headers.Range}");
+                      Interlocked.Increment(ref _rangeRequests);
+                      var content = new ByteArrayContent(clip, (int)from, (int)(to - from + 1));
+                      content.Headers.ContentRange = new ContentRangeHeaderValue(from, to, clip.Length);
+                      var response = new HttpResponseMessage(HttpStatusCode.PartialContent) { Content = content };
+                      response.Headers.ETag = new EntityTagHeaderValue("\"viewer-fixture\"");
+                      return Task.FromResult(response);
+                  }
+              }
+          }
+          '@
+          Set-Content -LiteralPath './CistaNAS.Viewer.SmokeTests/Program.cs' -Value $src -Encoding utf8
+          dotnet run --project CistaNAS.Viewer.SmokeTests -c Release
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
