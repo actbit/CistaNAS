@@ -88,6 +88,34 @@ public sealed class V8RecipientDiscoveryModel : IDisposable
     /// </summary>
     public async Task<V8CertifiedRecipientVolume?> CertifyAsync(Guid volumeId, V8VerifiedSlotOwner trustedOwner,
         CancellationToken ct = default)
+        => (await ReadVerifiedAttachmentAsync(volumeId, trustedOwner, ct).ConfigureAwait(false))?.Volume;
+
+    /// <summary>Return untrusted file coordinates only. A fresh attachment verification must
+    /// match the already certified recipient selection before making the list request.</summary>
+    internal async Task<V8ReceivedFileHintPage?> ListCertifiedVolumeFilesAsync(
+        V8CertifiedRecipientVolume selected, V8VerifiedSlotOwner owner, int offset, CancellationToken ct)
+    {
+        using var op = BeginOperation(ct);
+        var attachment = await ReadVerifiedAttachmentAsync(selected.VolumeId, owner, op.Token).ConfigureAwait(false);
+        if (attachment is null || attachment.Volume != selected) return null;
+        lock (_gate)
+        {
+            op.Token.ThrowIfCancellationRequested();
+            if (_disposed || attachment.Revision != _revision) return null;
+        }
+        var page = await _client.ListReceivedFileHintsAsync(_scope, attachment.Key, _login,
+            offset: offset, ct: op.Token).ConfigureAwait(false);
+        lock (_gate)
+        {
+            op.Token.ThrowIfCancellationRequested();
+            return _disposed || attachment.Revision != _revision ? null : page;
+        }
+    }
+
+    private sealed record VerifiedAttachment(V8CertifiedRecipientVolume Volume, V8ReceivedKey Key, long Revision);
+
+    private async Task<VerifiedAttachment?> ReadVerifiedAttachmentAsync(Guid volumeId, V8VerifiedSlotOwner trustedOwner,
+        CancellationToken ct = default)
     {
         ArgumentNullException.ThrowIfNull(trustedOwner);
         using var operation = BeginOperation(ct);
@@ -127,7 +155,7 @@ public sealed class V8RecipientDiscoveryModel : IDisposable
         {
             token.ThrowIfCancellationRequested();
             return _disposed || revision != _revision || certified is null ? null
-                : new(page.SlotId, certified.VolumeId, chosen.OwnerId, certified.KeyEpoch);
+                : new(new(page.SlotId, certified.VolumeId, chosen.OwnerId, certified.KeyEpoch), certified, revision);
         }
     }
 

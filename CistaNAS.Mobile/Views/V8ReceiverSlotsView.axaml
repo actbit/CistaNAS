@@ -62,6 +62,18 @@
             <TextBox Text="{Binding ReceivedOwnerFingerprint}" PlaceholderText="別経路で確認済みの署名指紋" MaxLength="64" />
             <Button Content="受信候補の署名を照合" Command="{Binding CertifyReceivedVolumeCommand}" />
             <SelectableTextBlock Text="{Binding CertifiedReceivedVolume}" TextWrapping="Wrap" />
+            <StackPanel Spacing="6" IsVisible="{Binding HasCertifiedSelection}">
+              <Button Content="共有ファイル候補を表示" Command="{Binding RefreshReceivedFilesCommand}" />
+              <ItemsControl ItemsSource="{Binding ReceivedFiles}">
+                <ItemsControl.ItemTemplate>
+                  <DataTemplate DataType="vm:V8ReceivedFileCandidateRow">
+                    <SelectableTextBlock Text="{Binding Label}" TextWrapping="Wrap" />
+                  </DataTemplate>
+                </ItemsControl.ItemTemplate>
+              </ItemsControl>
+              <Button Content="ファイル候補の次のページ" Command="{Binding NextReceivedFilePageCommand}" IsVisible="{Binding HasNextReceivedFilePage}" />
+              <TextBlock Text="{Binding ReceivedFileStatus}" TextWrapping="Wrap" />
+            </StackPanel>
           </StackPanel>
           <StackPanel Spacing="8" IsVisible="{Binding !HasDraft}">
             <TextBlock Text="新しい受け取りスロット" FontWeight="SemiBold" />

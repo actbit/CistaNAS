@@ -12,6 +12,13 @@ public sealed partial class V8ReceiverSlotsViewModel
 {
     private V8RecipientDiscoveryModel? _discovery;
     private long _receivedInputRevision;
+    private V8CertifiedRecipientVolume? _certifiedSelection;
+    private V8VerifiedSlotOwner? _certifiedOwner;
+    private int? _nextReceivedFileOffset;
+    public ObservableCollection<V8ReceivedFileCandidateRow> ReceivedFiles { get; } = [];
+    [ObservableProperty] private bool _hasCertifiedSelection;
+    [ObservableProperty] private bool _hasNextReceivedFilePage;
+    [ObservableProperty] private string _receivedFileStatus = "";
     public ObservableCollection<V8ReceivedVolumeRow> ReceivedVolumes { get; } = [];
     [ObservableProperty] private V8ReceivedVolumeRow? _selectedReceivedVolume;
     [ObservableProperty] private bool _hasSelectedReceivedVolume;
@@ -35,6 +42,12 @@ public sealed partial class V8ReceiverSlotsViewModel
     private void InvalidateReceivedCertification()
     {
         ++_receivedInputRevision;
+        _certifiedSelection = null;
+        _certifiedOwner = null;
+        _nextReceivedFileOffset = null;
+        HasCertifiedSelection = HasNextReceivedFilePage = false;
+        ReceivedFiles.Clear();
+        ReceivedFileStatus = "";
         if (CertifiedReceivedVolume.Length != 0) ReceivedStatus = "";
         CertifiedReceivedVolume = "";
     }
@@ -119,9 +132,59 @@ public sealed partial class V8ReceiverSlotsViewModel
             ReceivedStatus = verified is null ? "共有情報を確認できません。受信候補を更新してください。"
                 : "共有情報の署名を照合しました。";
             if (verified is not null)
+            {
+                _certifiedSelection = verified;
+                _certifiedOwner = owner;
+                HasCertifiedSelection = true;
                 CertifiedReceivedVolume = $"署名照合済み（未解錠）\nボリューム ID: {verified.VolumeId:D}\n所有者 ID: {verified.OwnerId}\n鍵の世代: {verified.KeyEpoch}";
+            }
         });
     });
+
+    [RelayCommand]
+    private Task RefreshReceivedFilesAsync(CancellationToken ct) => RunSessionBusyAsync(() => LoadFilesAsync(0, ct));
+
+    [RelayCommand]
+    private Task NextReceivedFilePageAsync(CancellationToken ct) => RunSessionBusyAsync(() =>
+        _nextReceivedFileOffset is int next ? LoadFilesAsync(next, ct) : Task.CompletedTask);
+
+    private async Task LoadFilesAsync(int offset, CancellationToken ct)
+    {
+        if (_scope is not { } scope || _discovery is not { } discovery ||
+            _certifiedSelection is not { } selected || _certifiedOwner is not { } owner) return;
+        using var operation = BeginOperation(app, ct);
+        using var stop = CancellationTokenSource.CreateLinkedTokenSource(operation.Cancellation, scope.Cancellation);
+        long revision = _receivedInputRevision;
+        operation.Commit(() =>
+        {
+            scope.EnsureCurrent();
+            _nextReceivedFileOffset = null;
+            HasNextReceivedFilePage = false;
+            ReceivedFiles.Clear();
+            ReceivedFileStatus = "";
+        });
+        var page = await discovery.ListCertifiedVolumeFilesAsync(selected, owner, offset, stop.Token);
+        operation.Commit(() =>
+        {
+            scope.EnsureCurrent();
+            if (revision != _receivedInputRevision || !ReferenceEquals(_discovery, discovery)) return;
+            if (page is null)
+            {
+                ReceivedFileStatus = "一覧を取得できません。共有情報と接続先を確認してください。";
+                return;
+            }
+            foreach (var file in page.Items) ReceivedFiles.Add(new(file.FileId, file.ContentGeneration));
+            _nextReceivedFileOffset = page.NextOffset;
+            HasNextReceivedFilePage = page.NextOffset.HasValue;
+            ReceivedFileStatus = page.Items.Length == 0 ? "ファイル候補はありません。"
+                : "ファイル ID と世代は未照合です。ファイルはまだ開けません。";
+        });
+    }
+}
+
+public sealed record V8ReceivedFileCandidateRow(Guid FileId, long Generation)
+{
+    public string Label => $"{FileId:D} / 世代 {Generation}";
 }
 
 public sealed record V8ReceivedVolumeRow(Guid VolumeId, string OwnerId, int KeyEpoch);
