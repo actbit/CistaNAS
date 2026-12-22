@@ -61,6 +61,9 @@ public sealed partial class CistaNasV8SigningIdentityClient : IDisposable
         };
     }
 
+    internal bool IsNumericLoopbackSession => _origin.Scheme == Uri.UriSchemeHttps
+        && IPAddress.TryParse(_origin.DnsSafeHost, out IPAddress? address) && IPAddress.IsLoopback(address);
+
     internal static HttpClientHandler CreateWireHandler() => new() { AllowAutoRedirect = false, UseCookies = false };
 
     /// <summary>Returns null if the optional API is unavailable (404 or a 200 HTML SPA fallback).

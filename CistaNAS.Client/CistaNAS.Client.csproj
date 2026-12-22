@@ -8,6 +8,6 @@
   </ItemGroup>
   <ItemGroup>
     <Compile Remove="Services/MountService.Viewer.cs" Condition="'$(CistaNasViewerOnly)' != 'true'" />
-    <Compile Remove="CistaNasE2eeDokanFileSystem.cs;CistaNasFileSystem.cs;Services/MountService.Windows.cs" Condition="'$(CistaNasViewerOnly)' == 'true'" />
+    <Compile Remove="CistaNasE2eeDokanFileSystem.cs;V8DokanReadOnlyFileSystem.cs;CistaNasFileSystem.cs;Services/MountService.Windows.cs" Condition="'$(CistaNasViewerOnly)' == 'true'" />
   </ItemGroup>
 </Project>

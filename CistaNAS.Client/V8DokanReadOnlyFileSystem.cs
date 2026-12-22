@@ -1,0 +1,310 @@
+using System.Collections.Concurrent;
+using System.Security.AccessControl;
+using System.Security.Cryptography;
+using CistaNAS.Client.Api;
+using CistaNAS.Shared.Crypto.V8;
+using DokanNet;
+using DokanFileAccess = DokanNet.FileAccess;
+
+namespace CistaNAS.Client;
+
+/// <summary>Read-only Dokan callbacks for one independently owner-verified V8 namespace.
+/// No ordinary or V7 fallback, no client file cache, no write/delete/flush publication.</summary>
+internal sealed class V8DokanReadOnlyFileSystem : IDokanOperations, IDisposable
+{
+    private const int MaxEntries = 64;
+    private const int MaxOpenFiles = 16;
+    private static readonly DateTime Stamp = DateTime.UnixEpoch;
+    private static readonly char[] InvalidWindowsName = ['<', '>', ':', '"', '|', '?', '*', '\\', '/'];
+    private readonly ComputerView _view;
+    private readonly CancellationTokenSource _session;
+    private readonly CancellationTokenRegistration _logout;
+    private readonly byte[] _group;
+    private readonly Func<Entry, CancellationToken, Task<V8PinnedFileReader>> _open;
+    private readonly ConcurrentDictionary<Handle, byte> _handles = new();
+    private readonly object _state = new();
+    private int _closed;
+
+    private sealed record Entry(string Path, V8VerifiedNamespaceEntry? Signed, long Length);
+    private sealed record ComputerView(Dictionary<string, Entry> Paths, Dictionary<string, Entry[]> Children);
+    private sealed class Handle(Entry entry, bool wantsRead, FileShare share) : IDisposable
+    {
+        internal Entry Entry { get; } = entry;
+        internal bool WantsRead { get; } = wantsRead;
+        internal FileShare Share { get; } = share;
+        internal V8PinnedFileReader? Reader { get; set; }
+        public void Dispose() => Reader?.Dispose();
+    }
+
+    private V8DokanReadOnlyFileSystem(ComputerView view, byte[] group, CancellationTokenSource session,
+        Func<Entry, CancellationToken, Task<V8PinnedFileReader>> open)
+    {
+        _view = view;
+        _group = group;
+        _session = session;
+        _open = open;
+        _logout = session.Token.Register(ReleaseReaders);
+    }
+
+    internal static async Task<V8DokanReadOnlyFileSystem> OpenAsync(CistaNasV8SigningIdentityClient client,
+        V8OwnerVolumesSession owner, V8OwnOwnerVolume volume, V8ContactIdentityCard independentlyPinnedCard,
+        ReadOnlyMemory<byte> volumePassword, CancellationToken loginLifetime, CancellationToken ct = default)
+    {
+        if (!loginLifetime.CanBeCanceled || volumePassword.IsEmpty)
+            throw new ArgumentException("A live V8 owner login and explicit unlock are required.");
+        var session = CancellationTokenSource.CreateLinkedTokenSource(loginLifetime);
+        byte[] group = [];
+        try
+        {
+            using var attempt = CancellationTokenSource.CreateLinkedTokenSource(ct, session.Token);
+            using var unlocked = V8OwnerPasswordBootstrap.Open(volume.Scope, volume.PasswordWrap, volumePassword.Span);
+            group = unlocked.Borrow().ToArray();
+            var names = await client.ListVerifiedOwnerNamespaceAsync(owner, independentlyPinnedCard,
+                volume.Scope.VolumeId, volume.Scope.KeyEpoch, group, session.Token, ct: attempt.Token)
+                ?? throw new NotSupportedException("The verified V8 owner namespace is unavailable.");
+            if (names.Entries.Count > MaxEntries)
+                throw new NotSupportedException("The V8 read-only name projection exceeds its bounded size.");
+            var all = new Dictionary<string, Entry>(StringComparer.OrdinalIgnoreCase) { [""] = new("", null, 0) };
+            foreach (var signed in names.Entries)
+            {
+                string path = Normalize(signed.RelativePath);
+                if (path.Length == 0 || all.ContainsKey(path))
+                    throw new InvalidDataException("The verified namespace has a Windows name collision.");
+                long length = 0;
+                if (signed.FileScope is { } expected)
+                {
+                    using var pinned = await client.OpenVerifiedOwnerPinnedFileAsync(owner, expected,
+                        signed.VerifiedMetadata ?? throw new InvalidDataException("No signed file metadata."),
+                        group, session.Token, attempt.Token);
+                    length = pinned.Length;
+                }
+                all.Add(path, new(path, signed, length));
+            }
+            var lists = new Dictionary<string, Entry[]>(StringComparer.OrdinalIgnoreCase);
+            foreach (var parent in all.Values.Where(e => e.Signed?.FileScope is null))
+                lists.Add(parent.Path, all.Values.Where(e => e.Path.Length != 0 && Parent(e.Path) == parent.Path)
+                    .OrderBy(e => e.Path, StringComparer.OrdinalIgnoreCase).ToArray());
+            if (lists.Values.Sum(children => children.Length) != all.Count - 1)
+                throw new InvalidDataException("The verified namespace has no Windows-compatible parent.");
+            attempt.Token.ThrowIfCancellationRequested();
+            return new(new(all, lists), group, session, (entry, token) =>
+            {
+                var signed = entry.Signed!;
+                return client.OpenVerifiedOwnerPinnedFileAsync(owner, signed.FileScope!, signed.VerifiedMetadata!,
+                    group, session.Token, token);
+            });
+        }
+        catch
+        {
+            CryptographicOperations.ZeroMemory(group);
+            session.Dispose();
+            throw;
+        }
+    }
+
+    public NtStatus CreateFile(string fileName, DokanFileAccess access, FileShare share,
+        FileMode mode, FileOptions options, FileAttributes attributes, IDokanFileInfo info)
+    {
+        const DokanFileAccess readBits = DokanFileAccess.ReadData | DokanFileAccess.ReadAttributes
+            | DokanFileAccess.ReadExtendedAttributes | DokanFileAccess.ReadPermissions | DokanFileAccess.GenericRead
+            | DokanFileAccess.Synchronize;
+        if (mode != FileMode.Open || (access & ~readBits) != 0 || info.DeletePending
+            || (options & FileOptions.DeleteOnClose) != 0)
+            return DokanResult.AccessDenied;
+        return Run(() =>
+        {
+            if (!_view.Paths.TryGetValue(Normalize(fileName), out var node)) return DokanResult.FileNotFound;
+            bool directory = node.Signed?.FileScope is null;
+            if (!directory && info.IsDirectory) return DokanResult.NotADirectory;
+            bool wantsRead = !directory && (access & (DokanFileAccess.ReadData | DokanFileAccess.GenericRead)) != 0;
+            var handle = new Handle(node, wantsRead, share);
+            lock (_state)
+            {
+                _session.Token.ThrowIfCancellationRequested();
+                if (_handles.Count >= MaxOpenFiles || info.Context is not null
+                    || _handles.Keys.Any(prior => ReferenceEquals(prior.Entry, node)
+                        && (wantsRead && (prior.Share & FileShare.Read) == 0
+                            || prior.WantsRead && (share & FileShare.Read) == 0)))
+                    return DokanResult.SharingViolation;
+                _handles.TryAdd(handle, 0);
+            }
+            V8PinnedFileReader? reader = null;
+            try
+            {
+                if (wantsRead) reader = _open(node, _session.Token).GetAwaiter().GetResult();
+                lock (_state)
+                {
+                    _session.Token.ThrowIfCancellationRequested();
+                    handle.Reader = reader;
+                    reader = null;
+                    info.IsDirectory = directory;
+                    info.Context = handle;
+                }
+                return DokanResult.Success;
+            }
+            catch
+            {
+                _handles.TryRemove(handle, out _);
+                throw;
+            }
+            finally { reader?.Dispose(); }
+        });
+    }
+
+    public NtStatus ReadFile(string fileName, byte[] buffer, out int bytesRead, long offset, IDokanFileInfo info)
+    {
+        int count = 0;
+        var status = Run(() =>
+        {
+            if (offset < 0 || info.Context is not Handle { Reader: { } reader } h || !_handles.ContainsKey(h))
+                return DokanResult.InvalidHandle;
+            while (count < buffer.Length && offset < reader.Length)
+            {
+                int ask = Math.Min(V8PinnedFileReader.MaxReadBytes, buffer.Length - count);
+                int got = reader.ReadAsync(offset, buffer.AsMemory(count, ask), _session.Token).AsTask().GetAwaiter().GetResult();
+                if (got == 0) break;
+                count += got;
+                offset += got;
+            }
+            _session.Token.ThrowIfCancellationRequested();
+            return DokanResult.Success;
+        });
+        if (status != DokanResult.Success)
+        {
+            CryptographicOperations.ZeroMemory(buffer);
+            count = 0;
+        }
+        bytesRead = count;
+        return status;
+    }
+
+    public NtStatus GetFileInformation(string fileName, out FileInformation fileInfo, IDokanFileInfo info)
+    {
+        FileInformation result = default;
+        var status = Run(() =>
+        {
+            if (!_view.Paths.TryGetValue(Normalize(fileName), out var entry)) return DokanResult.FileNotFound;
+            result = Info(entry);
+            return DokanResult.Success;
+        });
+        fileInfo = result;
+        return status;
+    }
+
+    public NtStatus FindFiles(string fileName, out IList<FileInformation> files, IDokanFileInfo info)
+    {
+        IList<FileInformation> result = Array.Empty<FileInformation>();
+        var status = Run(() =>
+        {
+            if (!_view.Children.TryGetValue(Normalize(fileName), out var entries)) return DokanResult.PathNotFound;
+            result = entries.Select(Info).ToArray();
+            return DokanResult.Success;
+        });
+        files = result;
+        return status;
+    }
+
+    public NtStatus FindFilesWithPattern(string fileName, string searchPattern,
+        out IList<FileInformation> files, IDokanFileInfo info)
+    { files = []; return DokanResult.NotImplemented; }
+
+    public void Cleanup(string fileName, IDokanFileInfo info) => CloseFile(fileName, info);
+    public void CloseFile(string fileName, IDokanFileInfo info)
+    {
+        if (info.Context is Handle handle && _handles.TryRemove(handle, out _)) handle.Dispose();
+        info.Context = null;
+    }
+    public NtStatus WriteFile(string fileName, byte[] buffer, out int bytesWritten, long offset, IDokanFileInfo info)
+    { bytesWritten = 0; return DokanResult.AccessDenied; }
+    public NtStatus FlushFileBuffers(string fileName, IDokanFileInfo info)
+        => Run(() => DokanResult.Success);
+    public NtStatus DeleteFile(string fileName, IDokanFileInfo info) => DokanResult.AccessDenied;
+    public NtStatus DeleteDirectory(string fileName, IDokanFileInfo info) => DokanResult.AccessDenied;
+    public NtStatus MoveFile(string oldName, string newName, bool replace, IDokanFileInfo info) => DokanResult.AccessDenied;
+    public NtStatus SetEndOfFile(string fileName, long length, IDokanFileInfo info) => DokanResult.AccessDenied;
+    public NtStatus SetAllocationSize(string fileName, long length, IDokanFileInfo info) => DokanResult.AccessDenied;
+    public NtStatus SetFileAttributes(string fileName, FileAttributes attributes, IDokanFileInfo info) => DokanResult.AccessDenied;
+    public NtStatus SetFileTime(string fileName, DateTime? creationTime, DateTime? lastAccessTime,
+        DateTime? lastWriteTime, IDokanFileInfo info) => DokanResult.AccessDenied;
+    public NtStatus SetFileSecurity(string fileName, FileSystemSecurity security, AccessControlSections sections,
+        IDokanFileInfo info) => DokanResult.AccessDenied;
+    public NtStatus GetFileSecurity(string fileName, out FileSystemSecurity? security, AccessControlSections sections,
+        IDokanFileInfo info) { security = null; return DokanResult.NotImplemented; }
+    public NtStatus FindStreams(string fileName, out IList<FileInformation> streams, IDokanFileInfo info)
+    { streams = []; return DokanResult.NotImplemented; }
+    public NtStatus LockFile(string fileName, long offset, long length, IDokanFileInfo info) => DokanResult.NotImplemented;
+    public NtStatus UnlockFile(string fileName, long offset, long length, IDokanFileInfo info) => DokanResult.NotImplemented;
+    public NtStatus GetDiskFreeSpace(out long freeBytesAvailable, out long totalNumberOfBytes,
+        out long totalNumberOfFreeBytes, IDokanFileInfo info)
+    {
+        freeBytesAvailable = totalNumberOfFreeBytes = 0;
+        totalNumberOfBytes = _view.Paths.Values.Sum(e => e.Length);
+        return DokanResult.Success;
+    }
+    public NtStatus GetVolumeInformation(out string volumeName, out FileSystemFeatures features,
+        out string fileSystemName, out uint maximumComponentLength, IDokanFileInfo info)
+    {
+        volumeName = "CistaNAS V8 (read-only)";
+        features = FileSystemFeatures.CasePreservedNames | FileSystemFeatures.ReadOnlyVolume;
+        fileSystemName = "CistaNAS V8";
+        maximumComponentLength = 255;
+        return DokanResult.Success;
+    }
+    public NtStatus Mounted(string mountPoint, IDokanFileInfo info) => DokanResult.Success;
+    public NtStatus Unmounted(IDokanFileInfo info) => DokanResult.Success;
+
+    public void Dispose()
+    {
+        if (Interlocked.Exchange(ref _closed, 1) != 0) return;
+        _session.Cancel();
+        _logout.Dispose();
+        ReleaseReaders();
+        _session.Dispose();
+    }
+    private void ReleaseReaders()
+    {
+        lock (_state)
+        {
+            foreach (var h in _handles.Keys)
+                if (_handles.TryRemove(h, out _)) h.Dispose();
+            CryptographicOperations.ZeroMemory(_group);
+        }
+    }
+    private NtStatus Run(Func<NtStatus> work)
+    {
+        if (Volatile.Read(ref _closed) != 0 || _session.IsCancellationRequested) return DokanResult.AccessDenied;
+        try { return work(); }
+        catch (ArgumentException) { return DokanResult.FileNotFound; }
+        catch (OperationCanceledException) { return DokanResult.AccessDenied; }
+        catch (ObjectDisposedException) { return DokanResult.AccessDenied; }
+        catch (HttpRequestException e) when (e.StatusCode is System.Net.HttpStatusCode.NotFound) { return DokanResult.FileNotFound; }
+        catch (Exception) { return DokanResult.Error; }
+    }
+    private static FileInformation Info(Entry entry)
+    {
+        bool directory = entry.Signed?.FileScope is null;
+        int slash = entry.Path.LastIndexOf('/');
+        return new() { FileName = entry.Path[(slash + 1)..], Attributes = FileAttributes.ReadOnly
+            | (directory ? FileAttributes.Directory : 0), Length = entry.Length, CreationTime = Stamp,
+            LastWriteTime = Stamp, LastAccessTime = Stamp };
+    }
+    private static string Parent(string path) => path.LastIndexOf('/') is int i && i >= 0 ? path[..i] : "";
+    private static string Normalize(string name)
+    {
+        string path = name.Replace('\\', '/').Trim('/');
+        if (path.Length == 0) return "";
+        if (path.Length > 1024) throw new ArgumentException("Windows path exceeds the locked projection.");
+        foreach (string part in path.Split('/'))
+        {
+            if (part.Length is < 1 or > 255 || part.EndsWith('.') || part.EndsWith(' ')
+                || part.IndexOfAny(InvalidWindowsName) >= 0 || part.Any(char.IsControl))
+                throw new ArgumentException("Unsupported Windows filename.");
+            string stem = part.Split('.', 2)[0].ToUpperInvariant();
+            if (stem is "CON" or "PRN" or "AUX" or "NUL" or "CONIN$" or "CONOUT$"
+                || stem.Length == 4 && (stem.StartsWith("COM", StringComparison.Ordinal) || stem.StartsWith("LPT", StringComparison.Ordinal))
+                    && stem[3] is (>= '1' and <= '9') or '¹' or '²' or '³')
+                throw new ArgumentException("Reserved Windows filename.");
+        }
+        return path;
+    }
+}
