@@ -10,7 +10,7 @@ public sealed partial class V8OwnerVolumeEndpointTests
 {
     private static async Task VerifyMobileReceivedSlotAsync(Uri origin, string token, Guid deployment,
         V8SlotSignerPin recipient, V8SlotSignerPin owner, V8ContactIdentityCard ownerCard,
-        Guid slotId, Guid volumeId, Func<HttpMessageHandler> transport)
+        Guid slotId, Guid volumeId, Guid expectedFileId, Func<HttpMessageHandler> transport)
     {
         using var heldEnvelope = new HoldMobileReceivedEnvelope(transport());
         using var observed = new ObserveV8DiscoveryFixtureRequests(heldEnvelope);
@@ -40,6 +40,9 @@ public sealed partial class V8OwnerVolumeEndpointTests
         Assert.Equal((volumeId, owner.UserId, 1), (hint.VolumeId, hint.OwnerId, hint.KeyEpoch));
         Assert.Equal(0, observed.EnvelopeRequests);
         Assert.Empty(vm.CertifiedReceivedVolume);
+        await vm.RefreshReceivedFilesCommand.ExecuteAsync(null);
+        Assert.Empty(vm.ReceivedFiles);
+        Assert.Equal(0, observed.EnvelopeRequests);
 
         vm.SelectedReceivedVolume = hint;
         Assert.True(vm.HasSelectedReceivedVolume);
@@ -61,6 +64,11 @@ public sealed partial class V8OwnerVolumeEndpointTests
         Assert.Contains(volumeId.ToString("D"), vm.CertifiedReceivedVolume);
         Assert.Contains("未解錠", vm.CertifiedReceivedVolume);
         Assert.Equal(1, observed.EnvelopeRequests);
+        Assert.True(vm.HasCertifiedSelection);
+        await vm.RefreshReceivedFilesCommand.ExecuteAsync(null);
+        Assert.Equal(new V8ReceivedFileCandidateRow(expectedFileId, 1), Assert.Single(vm.ReceivedFiles));
+        Assert.Contains("未照合", vm.ReceivedFileStatus);
+        Assert.Equal(2, observed.EnvelopeRequests);
         heldEnvelope.HoldNext = true;
         var stale = vm.CertifyReceivedVolumeCommand.ExecuteAsync(null);
         try
@@ -72,8 +80,10 @@ public sealed partial class V8OwnerVolumeEndpointTests
         }
         finally { heldEnvelope.Release.TrySetResult(); }
         await stale;
-        Assert.Equal(2, observed.EnvelopeRequests);
+        Assert.Equal(3, observed.EnvelopeRequests);
         Assert.Empty(vm.CertifiedReceivedVolume);
+        Assert.Empty(vm.ReceivedFiles);
+        Assert.False(vm.HasCertifiedSelection);
 
         observed.HoldNextPage = true;
         var late = vm.ShowReceivedVolumesCommand.ExecuteAsync(slot);
