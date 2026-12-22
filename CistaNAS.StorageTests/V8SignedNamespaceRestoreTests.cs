@@ -38,10 +38,11 @@ public sealed class V8SignedNamespaceRestoreTests
         const string owner = "qa-snapshot-owner";
         string? container = pg ? Environment.GetEnvironmentVariable("CISTANAS_QA_PAIRED_PG_CONTAINER") : null;
         if (pg) Assert.Matches("^[0-9a-f]{12,64}$", container!);
-        string SqlitePath(string phase) => Path.Combine(root.FullName, phase + ".sqlite");
+        string SqlitePath(string phase) => !pg && (phase is "one" or "unlink_before" or "unlink_after" or "nested_empty")
+            ? Path.Combine(root.FullName, "restore-" + phase, V8QuiescedLocalPair.DatabaseFile)
+            : Path.Combine(root.FullName, phase + ".sqlite");
         string DbName(string phase) => "backup_" + phase;
         var srcObjects = Provider("src");
-        var firstObjects = Provider("objects1");
         var secondObjects = Provider("objects2");
         byte[] g1 = Enumerable.Range(0, 37).Select(i => (byte)(i * 17 + 2)).ToArray();
         byte[] g2 = Enumerable.Range(0, 4133).Select(i => (byte)(i * 31 + 7)).ToArray();
@@ -83,8 +84,28 @@ public sealed class V8SignedNamespaceRestoreTests
                     .CreateRootAsync(deployment, volume, 1, owner, mkdir));
             }
             // No HTTP server, writer, maintenance job, or GC exists in this isolated capture.
-            await BackupRestoreAsync("one");
-            await CopyObjectsAsync(firstObjects, (main, initial), (empty, emptyManifest));
+            LocalStorageProvider firstObjects;
+            if (pg)
+            {
+                await BackupRestoreAsync("one");
+                firstObjects = Provider("objects1");
+                await CopyObjectsAsync(firstObjects, (main, initial), (empty, emptyManifest));
+            }
+            else
+            {
+                string sourceObjects = Path.Combine(root.FullName, "src");
+                const string unrelated = "v8/fixture-independent-orphan.bin";
+                using (var orphan = new MemoryStream(new byte[] { 99 }))
+                    Assert.True(await srcObjects.TryCreateImmutableAsync(unrelated, orphan));
+                firstObjects = await CaptureAndRestoreSqlitePairAsync("one", 3);
+                Assert.False(await firstObjects.ExistsAsync(unrelated));
+                var expected = new V8ExpectedSnapshot(deployment, volume, 1, 4);
+                string rejected = Path.Combine(root.FullName, "rejected-copy");
+                await Assert.ThrowsAsync<InvalidDataException>(() => V8QuiescedLocalPair.CopyAsync(
+                    SqlitePath("src"), sourceObjects, rejected, expected, pin));
+                Assert.False(Directory.Exists(rejected));
+                Assert.Empty(Directory.EnumerateDirectories(root.FullName, ".v8-pair-tmp-*"));
+            }
 
             V8StagedObjectManifest latest;
             await using (var source = Open("src"))
@@ -221,9 +242,15 @@ public sealed class V8SignedNamespaceRestoreTests
                 Assert.True(V8NamespaceRecords.VerifyRootUnlink(unlink, pin, enrollment.Card));
             }
             // Quiesce and capture the complete pre-delete file set, including the future terminal file.
-            var beforeUnlink = Provider("objects-unlink-before");
-            await BackupRestoreAsync("unlink_before");
-            await CopyObjectsAsync(beforeUnlink, (main, latest), (empty, emptyManifest), (retired, retained));
+            LocalStorageProvider beforeUnlink;
+            if (pg)
+            {
+                beforeUnlink = Provider("objects-unlink-before");
+                await BackupRestoreAsync("unlink_before");
+                await CopyObjectsAsync(beforeUnlink, (main, latest), (empty, emptyManifest), (retired, retained));
+            }
+            else
+                beforeUnlink = await CaptureAndRestoreSqlitePairAsync("unlink_before", 6);
             var aborted = new AbortTombstoneCommit();
             await using (var aborting = Open("src", aborted))
                 await Assert.ThrowsAsync<UnlinkFixtureTransactionAborted>(() =>
@@ -261,9 +288,15 @@ public sealed class V8SignedNamespaceRestoreTests
                 await CommitAsync(fresh, retired, 1, g2, null, mustRefuseTombstone: true);
 
                 // Separate matched DB and immutable-object capture after unlink, before name recreation.
-                await BackupRestoreAsync("unlink_after");
-                var afterObjects = Provider("objects-unlink-after");
-                await CopyObjectsAsync(afterObjects, (main, latest), (empty, emptyManifest), (retired, retained));
+                LocalStorageProvider afterObjects;
+                if (pg)
+                {
+                    await BackupRestoreAsync("unlink_after");
+                    afterObjects = Provider("objects-unlink-after");
+                    await CopyObjectsAsync(afterObjects, (main, latest), (empty, emptyManifest), (retired, retained));
+                }
+                else
+                    afterObjects = await CaptureAndRestoreSqlitePairAsync("unlink_after", 7);
                 await using var oldPair = Open("unlink_before");
                 await using var newPair = Open("unlink_after");
                 var priorScope = root2 with { CatalogRevision = 6 };
@@ -314,10 +347,16 @@ public sealed class V8SignedNamespaceRestoreTests
                 Assert.Equal(V8DescriptorWriteResult.Written, await directories.CreateRootAsync(deployment, volume, 1, owner, parent));
                 Assert.Equal(V8DescriptorWriteResult.Written, await directories.CreateRootChildAsync(deployment, volume, 1, owner, child));
                 Assert.Equal(V8DescriptorWriteResult.AlreadyWritten, await directories.CreateRootChildAsync(deployment, volume, 1, owner, child));
-                var nestedFiles = Provider("objects-nested-dir");
-                await BackupRestoreAsync("nested_empty");
-                await CopyObjectsAsync(nestedFiles, (main, latest), (empty, emptyManifest),
-                    (retired, retained), (replacement, replacementManifest));
+
+                LocalStorageProvider nestedFiles;
+                if (pg)
+                {
+                    nestedFiles = Provider("objects-nested-dir");
+                    await BackupRestoreAsync("nested_empty");
+                    await CopyObjectsAsync(nestedFiles, (main, latest), (empty, emptyManifest),
+                        (retired, retained), (replacement, replacementManifest));
+                }
+                else nestedFiles = await CaptureAndRestoreSqlitePairAsync("nested_empty", 10);
                 await using var independentlyRestored = Open("nested_empty");
                 var verifiedNested = await V8PairedSnapshotVerifier.VerifySignedNamespaceAsync(independentlyRestored,
                     nestedFiles, new(deployment, volume, 1, 10), pin);
@@ -457,6 +496,25 @@ public sealed class V8SignedNamespaceRestoreTests
                 Assert.Equal(clear.Length, await reader.ReadAsync(0, actual));
                 Assert.Equal(SHA256.HashData(clear), SHA256.HashData(actual));
             }
+        }
+
+        async Task<LocalStorageProvider> CaptureAndRestoreSqlitePairAsync(string phase, long revision)
+        {
+            var expected = new V8ExpectedSnapshot(deployment, volume, 1, revision);
+            string backup = Path.Combine(root.FullName, "backup-" + phase);
+            string restore = Path.Combine(root.FullName, "restore-" + phase);
+            var captured = await V8QuiescedLocalPair.CopyAsync(
+                SqlitePath("src"), Path.Combine(root.FullName, "src"), backup, expected, pin);
+            Assert.True(File.Exists(Path.Combine(backup, V8QuiescedLocalPair.ReceiptFile)));
+            if (!OperatingSystem.IsWindows())
+                Assert.Equal(UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute,
+                    File.GetUnixFileMode(backup));
+            var recovered = await V8QuiescedLocalPair.CopyAsync(
+                Path.Combine(backup, V8QuiescedLocalPair.DatabaseFile),
+                Path.Combine(backup, V8QuiescedLocalPair.ObjectsDirectory), restore, expected, pin);
+            Assert.Equal(captured, recovered);
+            Console.WriteLine($"V8_QUIESCED_SQLITE_PAIRED_COPY phase={phase} revision={revision} objects={captured.Objects} unlinks={captured.TerminalUnlinks}");
+            return new LocalStorageProvider(Path.Combine(restore, V8QuiescedLocalPair.ObjectsDirectory));
         }
 
         async Task BackupRestoreAsync(string phase)
