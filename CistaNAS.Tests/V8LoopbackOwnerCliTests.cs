@@ -41,9 +41,11 @@ public sealed class V8LoopbackOwnerCliTests
     [Fact]
     public async Task ChildCliMountsWritesAndRemountsWithoutAWriterInReadOnlyMode()
     {
-        if (Environment.GetEnvironmentVariable("CISTANAS_QA_V8_CLI_DLL") is not { Length: > 0 } cli)
-            return; // The QA job additionally requires native result markers.
-        Assert.True(OperatingSystem.IsLinux() && File.Exists("/dev/fuse") && Path.IsPathFullyQualified(cli) && File.Exists(cli));
+        string cli = Environment.GetEnvironmentVariable("CISTANAS_QA_V8_CLI_DLL") ?? "";
+        string? operatorProgram = Environment.GetEnvironmentVariable("CISTANAS_QA_V8_INDEXED_OPERATOR_DLL");
+        if (operatorProgram is null && cli.Length == 0) return;
+        Assert.True(OperatingSystem.IsLinux() && (operatorProgram is not null
+            || File.Exists("/dev/fuse") && Path.IsPathFullyQualified(cli) && File.Exists(cli)));
         string? realWeb = Environment.GetEnvironmentVariable("CISTANAS_QA_V8_PROGRAM_DLL");
         const string owner = "v8-cli-synthetic-owner", filename = "cli-owned.txt";
         const string accountPassword = "Synthetic-loopback-Account-38!";
@@ -97,7 +99,7 @@ public sealed class V8LoopbackOwnerCliTests
                     await api.StageOwnerFileChunkAsync(ownerScope, draft, ordinal, login.Token);
                 Assert.Equal(1, (await api.CommitOwnerFileSaveAsync(ownerScope, draft, login.Token)).Generation);
 
-                if (realWeb is null)
+                if (realWeb is null && operatorProgram is null)
                 {
                 await RunChildMountAsync(Origin(server), writable: true, async (child, deadline) =>
                 {
@@ -142,6 +144,11 @@ public sealed class V8LoopbackOwnerCliTests
                 }
                 await server.StopAsync();
             }
+            if (operatorProgram is not null)
+            {
+                await RunIndexedOperatorCommandAsync(operatorProgram);
+                return;
+            }
             if (realWeb is not null)
             {
                 await RunActualProgramPairAsync(realWeb);
@@ -170,6 +177,230 @@ public sealed class V8LoopbackOwnerCliTests
             CryptographicOperations.ZeroMemory(phrase);
             CryptographicOperations.ZeroMemory(volumePass);
             if (await MountToolAsync("mountpoint", "-q", mount) != 0) root.Delete(recursive: true);
+        }
+
+        async Task RunIndexedOperatorCommandAsync(string actualWebDll)
+        {
+            // Only ordinary admission/staging. Gracefully close before asking for commit.
+            // No process kill, clock manipulation, storage/provider fault, or terminal mutation.
+            var expected = new V8ExpectedSnapshot(deployment, volume, 1, 1);
+            File.SetUnixFileMode(root.FullName, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+            string before = Path.Combine(root.FullName, "independent-prior");
+            string detachedSeed = Path.Combine(root.FullName, "detached-seed");
+            var report = await V8QuiescedLocalPair.CopyAsync(dbPath, Path.Combine(root.FullName, "objects"),
+                detachedSeed, expected, ownerPin);
+            Assert.Equal(1, report.Files);
+            // Build the independently normalized archive before publishing its path.
+            // Only that fresh staged output gets journal-mode normalization.
+            string archiveStage = Path.Combine(root.FullName, "independent-prior-unpublished");
+            Directory.CreateDirectory(archiveStage, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+            string candidate = Path.Combine(archiveStage, V8QuiescedLocalPair.DatabaseFile);
+            using (var seed = Connection(Path.Combine(detachedSeed, V8QuiescedLocalPair.DatabaseFile), SqliteOpenMode.ReadOnly))
+            using (var export = Connection(candidate, SqliteOpenMode.ReadWriteCreate))
+            {
+                seed.Open();
+                export.Open();
+                seed.BackupDatabase(export);
+                using var cmd = export.CreateCommand();
+                cmd.CommandText = "PRAGMA journal_mode=DELETE";
+                Assert.Equal("delete", Assert.IsType<string>(cmd.ExecuteScalar()), ignoreCase: true);
+            }
+            var archiveOptions = new DbContextOptionsBuilder<AppDbContext>().UseSqlite(
+                new SqliteConnectionStringBuilder { DataSource = candidate, Mode = SqliteOpenMode.ReadOnly, Pooling = false }.ToString()).Options;
+            await using (var archived = new AppDbContext(archiveOptions))
+            {
+                var archiveObjects = new LocalStorageProvider(Path.Combine(archiveStage, V8QuiescedLocalPair.ObjectsDirectory),
+                    enableImmutableCreate: true);
+                Assert.Equal(report, await V8PairedSnapshotVerifier.CopyVerifiedSignedNamespaceAsync(archived,
+                    new LocalStorageProvider(Path.Combine(detachedSeed, V8QuiescedLocalPair.ObjectsDirectory)),
+                    archiveObjects, expected, ownerPin, default));
+                Assert.Equal(report, await V8PairedSnapshotVerifier.VerifySignedNamespaceAsync(archived, archiveObjects, expected, ownerPin));
+            }
+            Directory.Move(archiveStage, before);
+            string beforeDb = Path.Combine(before, V8QuiescedLocalPair.DatabaseFile);
+            var originalArchive = Inventory(before);
+            Assert.DoesNotContain(originalArchive, x => x.Contains(".sqlite-wal:") || x.Contains(".sqlite-shm:")
+                || x.Contains(".sqlite-journal:"));
+            Console.WriteLine("V8_STOPPED_INDEXED_NORMALIZED_ARCHIVE_PUBLISHED");
+            byte[] priorDatabase = SHA256.HashData(await File.ReadAllBytesAsync(beforeDb));
+            string work = Path.Combine(root.FullName, "serve-pair");
+            await V8QuiescedLocalPair.CopyDedicatedWorkAsync(beforeDb,
+                Path.Combine(before, V8QuiescedLocalPair.ObjectsDirectory), work, expected, ownerPin);
+            dbPath = Path.Combine(work, V8QuiescedLocalPair.DatabaseFile);
+            storage = new LocalStorageProvider(Path.Combine(work, V8QuiescedLocalPair.ObjectsDirectory), enableImmutableCreate: true);
+            // This is the fixture's freshly prepared mutable work role, before
+            // normal writes and stop. Its journal mode is never changed by inspection.
+            using (var initializeWork = Connection(dbPath, SqliteOpenMode.ReadWrite))
+            {
+                initializeWork.Open();
+                using var cmd = initializeWork.CreateCommand();
+                cmd.CommandText = "PRAGMA journal_mode=WAL";
+                Assert.Equal("wal", Assert.IsType<string>(cmd.ExecuteScalar()), ignoreCase: true);
+            }
+            string leasePath = Path.Combine(root.FullName, "serve-pair.lock");
+            Guid saveId = Guid.NewGuid();
+            Guid fileId;
+            using var selectLifetime = new CancellationTokenSource();
+            {
+                await using var role = new FileStream(leasePath, FileMode.CreateNew, FileAccess.ReadWrite, FileShare.None);
+                await using var writing = BuildHttps(writes: true);
+                await writing.StartAsync();
+                var busy = await InspectViaProgramAsync(Path.Combine(root.FullName, "lease-held-refusal"), drained: true);
+                Assert.Equal(3, busy.Exit);
+                Assert.Empty(busy.Out);
+                Assert.Equal("LeaseBusyOrUnavailable", busy.Error);
+                Assert.False(Directory.Exists(Path.Combine(root.FullName, "lease-held-refusal")));
+                Console.WriteLine("V8_STOPPED_INDEXED_STATUS_HELD_LEASE_REFUSED");
+                using var http = new HttpClient(TrustFixture()) { BaseAddress = Origin(writing) };
+                using var response = await http.PostAsJsonAsync("/api/v1/auth/login", new LoginRequest(owner, accountPassword));
+                response.EnsureSuccessStatusCode();
+                var token = Assert.IsType<LoginResponse>(await response.Content.ReadFromJsonAsync<LoginResponse>());
+                using var client = new CistaNasV8SigningIdentityClient(Origin(writing), token.AccessToken, TrustFixture());
+                var scope = client.BindOwnerVolumes(Assert.IsType<V8OwnSigningIdentity>(await client.GetOwnAsync()), deployment, ownerPin);
+                var state = Assert.IsType<V8OwnOwnerVolume>(await client.ReadOwnOwnerVolumeAsync(scope, volume));
+                using var group = V8OwnerPasswordBootstrap.Open(state.Scope, state.PasswordWrap, volumePass);
+                byte[] key = group.Borrow().ToArray();
+                try
+                {
+                    var catalog = Assert.IsType<V8VerifiedNamespace>(await client.ListVerifiedOwnerNamespaceAsync(
+                        scope, enrollment.Card, volume, 1, key, selectLifetime.Token));
+                    var prior = Assert.Single(catalog.Entries).FileScope!;
+                    Assert.Equal(1, prior.ContentGeneration);
+                    fileId = prior.File.FileId;
+                    using var appInput = new MemoryStream(replacement, writable: false);
+                    var draft = await client.PrepareOwnerFileFromStreamAsync(scope, state, prior.File, saveId,
+                        prior.ContentGeneration, appInput, appInput.Length, volumePass, selectLifetime.Token, chunkSize: 4096);
+                    draft = client.SignPreparedOwnerFileSave(scope, draft, phrase, selectLifetime.Token);
+                    Assert.Equal(2, draft.ChunkCount);
+                    await client.BeginOwnerFileSaveAsync(scope, draft, selectLifetime.Token);
+                    await client.StageOwnerFileChunkAsync(scope, draft, 0, selectLifetime.Token);
+                }
+                finally { CryptographicOperations.ZeroMemory(key); }
+                await writing.StopAsync();
+                Console.WriteLine("V8_INDEXED_ORDINARY_STAGE_THEN_GRACEFUL_STOP");
+            }
+
+            byte[] workingDatabase = SHA256.HashData(await File.ReadAllBytesAsync(dbPath));
+            string originalWorkDb = dbPath;
+            static byte[]? WalDigest(string db) => File.Exists(db + "-wal")
+                ? SHA256.HashData(File.ReadAllBytes(db + "-wal")) : null;
+            var priorWal = WalDigest(beforeDb);
+            var workWal = WalDigest(originalWorkDb);
+            bool priorShm = File.Exists(beforeDb + "-shm"), workShm = File.Exists(originalWorkDb + "-shm");
+            string exports = Path.Combine(root.FullName, "independent-status-exports");
+            string unconfirmedPath = Path.Combine(root.FullName, "require-confirmation");
+            var unconfirmed = await InspectViaProgramAsync(unconfirmedPath, drained: false);
+            Assert.Equal(3, unconfirmed.Exit);
+            Assert.Empty(unconfirmed.Out);
+            Assert.Equal("OperatorNotStoppedAndDrained", unconfirmed.Error);
+            Assert.False(Directory.Exists(unconfirmedPath));
+            var inspected = await InspectViaProgramAsync(exports, drained: true);
+            Assert.Equal(0, inspected.Exit);
+            Assert.Empty(inspected.Error);
+            using (var counts = JsonDocument.Parse(inspected.Out))
+            {
+                Assert.Equal(4, counts.RootElement.EnumerateObject().Count());
+                Assert.Equal(1, counts.RootElement.GetProperty("active").GetInt32());
+                Assert.Equal(0, counts.RootElement.GetProperty("deadlineElapsed").GetInt32());
+                Assert.Equal(0, counts.RootElement.GetProperty("expired").GetInt32());
+                Assert.Equal(1, counts.RootElement.GetProperty("completed").GetInt32());
+            }
+            Console.WriteLine("V8_INDEXED_OPERATOR_COMMAND_COUNTS_ONLY_ACTIVE1_COMPLETED1");
+            Assert.Equal(workingDatabase, SHA256.HashData(await File.ReadAllBytesAsync(originalWorkDb)));
+            Assert.Equal(priorDatabase, SHA256.HashData(await File.ReadAllBytesAsync(beforeDb)));
+            Assert.Equal(priorWal, WalDigest(beforeDb));
+            Assert.Equal(originalArchive, Inventory(before));
+            bool newEmptyWal = workWal is null && File.Exists(originalWorkDb + "-wal");
+            if (workWal is not null) Assert.Equal(workWal, WalDigest(originalWorkDb));
+            else if (newEmptyWal) Assert.Equal(0L, new FileInfo(originalWorkDb + "-wal").Length);
+            Assert.False(File.Exists(originalWorkDb + "-journal"));
+            Console.WriteLine($"V8_STOPPED_INDEXED_ARCHIVE_AND_WORK_CONTENT_UNCHANGED priorShm={priorShm}/{File.Exists(beforeDb + "-shm")} workShm={workShm}/{File.Exists(originalWorkDb + "-shm")} workNewEmptyWal={newEmptyWal}");
+            Console.WriteLine($"V8_STOPPED_INDEXED_WORK_DB_SHA {Convert.ToHexString(workingDatabase)}");
+            Console.WriteLine($"V8_STOPPED_INDEXED_WORK_PREEXISTING_WAL_SHA {(workWal is null ? "absent" : Convert.ToHexString(workWal))}");
+            Console.WriteLine("V8_STOPPED_INDEXED_EXPORTED_STATUS_ACTIVE_PARTIAL_AND_COMPLETED");
+
+            // Reopen the independently copied and verified prior export for the old full
+            // plaintext. This does not touch the original DB or object store.
+            dbPath = Path.Combine(exports, "prior", V8QuiescedLocalPair.DatabaseFile);
+            storage = new LocalStorageProvider(Path.Combine(exports, "prior", V8QuiescedLocalPair.ObjectsDirectory),
+                enableImmutableCreate: true);
+            await using (var reopened = BuildHttps(writes: false))
+            {
+                await reopened.StartAsync();
+                using var http = new HttpClient(TrustFixture()) { BaseAddress = Origin(reopened) };
+                using var response = await http.PostAsJsonAsync("/api/v1/auth/login", new LoginRequest(owner, accountPassword));
+                response.EnsureSuccessStatusCode();
+                var auth = Assert.IsType<LoginResponse>(await response.Content.ReadFromJsonAsync<LoginResponse>());
+                using var client = new CistaNasV8SigningIdentityClient(Origin(reopened), auth.AccessToken, TrustFixture());
+                var scope = client.BindOwnerVolumes(Assert.IsType<V8OwnSigningIdentity>(await client.GetOwnAsync()), deployment, ownerPin);
+                var vol = Assert.IsType<V8OwnOwnerVolume>(await client.ReadOwnOwnerVolumeAsync(scope, volume));
+                using var group = V8OwnerPasswordBootstrap.Open(vol.Scope, vol.PasswordWrap, volumePass);
+                byte[] key = group.Borrow().ToArray(), plaintext = new byte[initial.Length];
+                try
+                {
+                    var catalog = Assert.IsType<V8VerifiedNamespace>(await client.ListVerifiedOwnerNamespaceAsync(
+                        scope, enrollment.Card, volume, 1, key, login.Token));
+                    var file = Assert.Single(catalog.Entries);
+                    Assert.Equal(1, file.FileScope!.ContentGeneration);
+                    using var pinned = await client.OpenVerifiedOwnerPinnedFileAsync(scope, file.FileScope,
+                        file.VerifiedMetadata!, key, login.Token);
+                    Assert.Equal(initial.LongLength, pinned.Length);
+                    Assert.Equal(initial.Length, await pinned.ReadAsync(0, plaintext, login.Token));
+                    byte[] actual = SHA256.HashData(plaintext);
+                    Assert.Equal(SHA256.HashData(initial), actual);
+                    Console.WriteLine($"V8_STOPPED_INDEXED_EXPORTED_PRIOR_PLAINTEXT_SHA {plaintext.Length} {Convert.ToHexString(actual)}");
+                }
+                finally { CryptographicOperations.ZeroMemory(key); CryptographicOperations.ZeroMemory(plaintext); }
+                await reopened.StopAsync();
+            }
+            Assert.Equal(workingDatabase, SHA256.HashData(await File.ReadAllBytesAsync(originalWorkDb)));
+            Assert.Equal(priorDatabase, SHA256.HashData(await File.ReadAllBytesAsync(beforeDb)));
+            Assert.Equal(priorWal, WalDigest(beforeDb));
+            Assert.Equal(originalArchive, Inventory(before));
+            if (workWal is not null) Assert.Equal(workWal, WalDigest(originalWorkDb));
+            else if (File.Exists(originalWorkDb + "-wal")) Assert.Equal(0L, new FileInfo(originalWorkDb + "-wal").Length);
+
+            async Task<(int Exit, string Out, string Error)> InspectViaProgramAsync(string export, bool drained)
+            {
+                Assert.True(Path.IsPathFullyQualified(actualWebDll) && File.Exists(actualWebDll));
+                var command = new ProcessStartInfo("dotnet")
+                {
+                    WorkingDirectory = root.FullName,
+                    RedirectStandardOutput = true, RedirectStandardError = true, UseShellExecute = false,
+                };
+                foreach (var value in new[]
+                {
+                    actualWebDll, "--v8-inspect-stopped-indexed",
+                    "--workspace", root.FullName, "--archived-prior", before, "--fresh-export", export,
+                    "--deployment", deployment.ToString("D"), "--volume", volume.ToString("D"),
+                    "--epoch", "1", "--current-revision", "1", "--prior-revision", "1",
+                    "--owner-id", owner, "--owner-fingerprint", ownerPin.Fingerprint,
+                }) command.ArgumentList.Add(value);
+                if (drained) command.ArgumentList.Add("--confirm-stopped-and-drained");
+                command.Environment.Remove("CistaNas__Jwt__SigningKey");
+                command.Environment["ASPNETCORE_URLS"] = "http://127.0.0.1:0";
+                using var child = Process.Start(command)!;
+                var output = child.StandardOutput.ReadToEndAsync();
+                var error = child.StandardError.ReadToEndAsync();
+                using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(25));
+                try { await child.WaitForExitAsync(deadline.Token); }
+                finally
+                {
+                    if (!child.HasExited)
+                    {
+                        await MountToolAsync("kill", "-TERM", child.Id.ToString());
+                        await child.WaitForExitAsync(new CancellationTokenSource(TimeSpan.FromSeconds(10)).Token);
+                    }
+                }
+                return (child.ExitCode, (await output).Trim(), (await error).Trim());
+            }
+
+            static SqliteConnection Connection(string path, SqliteOpenMode mode)
+                => new(new SqliteConnectionStringBuilder { DataSource = path, Mode = mode, Pooling = false }.ToString());
+            static string[] Inventory(string pair)
+                => Directory.EnumerateFiles(pair, "*", SearchOption.AllDirectories).Order(StringComparer.Ordinal)
+                    .Select(f => Path.GetRelativePath(pair, f) + ":" + Convert.ToHexString(SHA256.HashData(File.ReadAllBytes(f))))
+                    .ToArray();
         }
 
         async Task RunActualProgramPairAsync(string web)
