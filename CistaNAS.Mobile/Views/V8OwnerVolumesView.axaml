@@ -24,10 +24,29 @@
             <TextBox Text="{Binding FileSigningPassword}" PasswordChar="*" IsUndoEnabled="False"
                      MaxLength="1024" Watermark="V8 通信用パスワード（署名用）"/>
             <Button Content="ファイルを選択して準備" Click="PrepareFileClick"/>
+            <Button Content="署名付きファイル一覧を表示" Command="{Binding ListExistingFilesCommand}"/>
+            <StackPanel IsVisible="{Binding HasExistingFiles}" Spacing="8">
+              <ListBox ItemsSource="{Binding ExistingFiles}" SelectedItem="{Binding SelectedExistingFile}" Height="120"/>
+              <Button Content="選択した既存ファイルの置換を準備（未送信）" Click="PrepareReplacementClick"/>
+            </StackPanel>
           </StackPanel>
           <TextBlock Text="{Binding FilePrepared}" TextWrapping="Wrap"/>
           <Button Content="確認してファイルを保存・再試行" IsVisible="{Binding HasFileDraft}" Command="{Binding SaveFileCommand}"/>
           <TextBlock Text="{Binding FileStatus}" TextWrapping="Wrap"/>
+          <TextBlock Text="選択したボリュームを共有" FontWeight="Bold"/>
+          <TextBox Text="{Binding ShareSlot}" MaxLength="36" Watermark="受信スロット ID"/>
+          <TextBox Text="{Binding ShareRecipient}" MaxLength="256" Watermark="受信者 ID"/>
+          <TextBox Text="{Binding ShareFingerprint}" MaxLength="64" Watermark="別経路で確認した受信者の完全な署名指紋"/>
+          <Button Content="選択先と受信スロットを照合" Command="{Binding VerifyShareCommand}"/>
+          <StackPanel IsVisible="{Binding CanPrepareShare}" Spacing="8">
+            <TextBox Text="{Binding SharePassword}" PasswordChar="*" IsUndoEnabled="False" MaxLength="1024" Watermark="ボリュームパスワード"/>
+            <TextBox Text="{Binding ShareSigningPassword}" PasswordChar="*" IsUndoEnabled="False" MaxLength="1024" Watermark="V8 通信用パスワード（署名用）"/>
+            <Button Content="共有を準備" Command="{Binding PrepareShareCommand}"/>
+          </StackPanel>
+          <TextBlock Text="{Binding SharePrepared}" TextWrapping="Wrap"/>
+          <Button Content="確認して共有を送信" IsVisible="{Binding CanSendShare}" Command="{Binding SendShareCommand}"/>
+          <Button Content="同じ共有を再送" IsVisible="{Binding CanRetryShare}" Command="{Binding SendShareCommand}"/>
+          <TextBlock Text="{Binding ShareStatus}" TextWrapping="Wrap"/>
           <TextBlock Text="新規ボリューム" FontWeight="Bold"/>
           <StackPanel IsVisible="{Binding !HasDraft}" Spacing="8">
             <TextBox Text="{Binding Password}" PasswordChar="*" MaxLength="1024" Watermark="新しいボリュームパスワード"/>
