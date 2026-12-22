@@ -1,0 +1,33 @@
+name: Isolated SQLite local V8 paired capture and restore
+on:
+  push:
+    branches: [qa/v8-quiesced-local-pair-515ff420]
+permissions:
+  contents: read
+jobs:
+  sqlite-local:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 515ff42041f7c634f85d6868936d61b73c7d0571
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Materialize private dormant test composition
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "515ff42041f7c634f85d6868936d61b73c7d0571"
+          test "$(git rev-parse HEAD^{tree})" = "e8c678b9d9ff1599253fe2577cbfd030a3f66712"
+          git show "$GITHUB_SHA:.github/qa/v8-quiesced-local/V8PairedSnapshotVerifier.cs.txt" > CistaNAS.Web/Services/V8/V8PairedSnapshotVerifier.cs
+          git show "$GITHUB_SHA:.github/qa/v8-quiesced-local/V8QuiescedLocalPair.cs.txt" > CistaNAS.Web/Services/V8/V8QuiescedLocalPair.cs
+          git show "$GITHUB_SHA:.github/qa/v8-quiesced-local/V8SignedNamespaceRestoreTests.cs.txt" > CistaNAS.StorageTests/V8SignedNamespaceRestoreTests.cs
+          git diff --check
+      - uses: actions/setup-dotnet@a98b56852c35b8e3190ac28c8c2271da59106c68
+        with:
+          global-json-file: global.json
+      - name: Verify actual SQLite and local file storage paired capture and readback
+        run: >-
+          dotnet test CistaNAS.StorageTests/CistaNAS.StorageTests.csproj --filter
+          "FullyQualifiedName~SqliteSignedPairRestoresFullFileAndEmptyName" --logger "console;verbosity=detailed"
