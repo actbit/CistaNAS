@@ -63,12 +63,19 @@ internal static class V8SelfContainedMp4
 
     private static bool VerifyMovie(ReadOnlySpan<byte> data, ref int budget)
     {
-        bool header = false;
+        bool header = false, emptyMetadata = false;
         int tracks = 0, video = 0;
         while (!data.IsEmpty)
         {
             var body = Next(ref data, ref budget, out uint kind);
             if (kind == 0x6d766864 && !header) { header = true; continue; } // mvhd
+            // FFmpeg writes an empty iTunes metadata wrapper even after -map_metadata -1.
+            // Admit only that exact empty wrapper (no arbitrary metadata, handler or payload).
+            if (kind == 0x75647461 && !emptyMetadata && body.SequenceEqual(EmptyMetadata))
+            {
+                emptyMetadata = true;
+                continue;
+            }
             if (kind != 0x7472616b || ++tracks > 2) return false; // trak only, no reference movie/metadata
             uint codec = VerifyContainer(body, ref budget, 0);
             if (codec == Avc1) video++;
@@ -145,6 +152,8 @@ internal static class V8SelfContainedMp4
 
     private static uint U32(ReadOnlySpan<byte> data) => BinaryPrimitives.ReadUInt32BigEndian(data);
     private static InvalidDataException Invalid() => new("自己完結した MP4 (H.264/AAC) だけを表示できます。");
+    private static readonly byte[] EmptyMetadata = Convert.FromHexString(
+        "000000356D657461000000000000002168646C7200000000000000006D6469726170706C00000000000000000000000008696C7374");
     private const uint Avc1 = 0x61766331, Mp4a = 0x6d703461;
     private const uint Ftyp = 0x66747970, Free = 0x66726565, Moov = 0x6d6f6f76, Mdat = 0x6d646174;
 }

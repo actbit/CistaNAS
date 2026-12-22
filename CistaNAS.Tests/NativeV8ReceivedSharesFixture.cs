@@ -176,6 +176,7 @@ internal static class NativeV8ReceivedSharesFixture
             passwordBox.Text = password;
             Click("MP4を開く");
             await IdleAsync();
+            Assert.True(video.Input is not null, Find<TextBlock>("PreviewStatus").Text ?? "No playback status");
             Stream stream = Assert.IsAssignableFrom<Stream>(video.Input);
             while (video.ObservePlayback() is not { HasNativeSurface: true, IsSeekable: true, DisplayedPictures: > 0, Position: > 0 })
                 await Task.Delay(50, deadline.Token);

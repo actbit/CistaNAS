@@ -4,6 +4,7 @@ using CistaNAS.Shared.Crypto.V8;
 using CistaNAS.Web.Identity;
 using CistaNAS.Web.Storage;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Data.Sqlite;
 
 namespace CistaNAS.Web.Services.V8;
 
@@ -17,8 +18,32 @@ internal sealed class V8NamespaceReadService(AppDbContext db, IStorageProvider s
             || string.IsNullOrWhiteSpace(caller) || caller.Length > 256) return null;
         // A whole snapshot is intentional: a paged reader could see inconsistent parent paths
         // or blend pre-revoke and post-revoke state. No storage request occurs inside this transaction.
-        await using var tx = await db.Database.BeginTransactionAsync(db.Database.IsSqlite()
-            ? IsolationLevel.Serializable : IsolationLevel.RepeatableRead, ct);
+        // A deferred SQLite transaction gives the same read snapshot without reserving
+        // the writer slot (BEGIN IMMEDIATE). This is the existing catalog pattern.
+        if (db.Database.IsSqlite() && db.Database.GetDbConnection() is SqliteConnection sqlite)
+        {
+            await db.Database.OpenConnectionAsync(ct);
+            try
+            {
+                ct.ThrowIfCancellationRequested();
+                await using var read = sqlite.BeginTransaction(IsolationLevel.Serializable, deferred: true);
+                await using var enlisted = await db.Database.UseTransactionAsync(read, ct)
+                    ?? throw new InvalidOperationException("Could not enlist the V8 namespace read snapshot.");
+                var snapshot = await ReadAsync(deployment, volume, epoch, caller, receiverSlot, ct);
+                await enlisted.CommitAsync(ct);
+                return snapshot;
+            }
+            finally { await db.Database.CloseConnectionAsync(); }
+        }
+        await using var tx = await db.Database.BeginTransactionAsync(IsolationLevel.RepeatableRead, ct);
+        var result = await ReadAsync(deployment, volume, epoch, caller, receiverSlot, ct);
+        await tx.CommitAsync(ct);
+        return result;
+    }
+
+    private async Task<V8NamespaceSnapshot?> ReadAsync(Guid deployment, Guid volume, int epoch, string caller,
+        Guid? receiverSlot, CancellationToken ct)
+    {
         var volumeScope = await db.V8VolumeAuthorities.AsNoTracking().Where(v => v.DeploymentId == deployment
             && v.VolumeId == volume && v.KeyEpoch == epoch && !v.IsRetired
             && v.ProtocolVersion == V8VolumeBootstrap.ProtocolVersion && v.CatalogRevision.HasValue
@@ -32,6 +57,24 @@ internal sealed class V8NamespaceReadService(AppDbContext db, IStorageProvider s
             .Where(n => n.DeploymentId == deployment && n.VolumeId == volume)
             .OrderBy(n => n.NodeId).Take(V8NamespaceProjection.MaxEntries + 1).ToArrayAsync(ct);
         if (rows.Length > V8NamespaceProjection.MaxEntries || rows.Any(n => n.KeyEpoch != epoch))
+            return null;
+        // The descriptor establishes which names are required; enumerating names alone
+        // would silently lose files if a namespace row were missing. Unnamed descriptors
+        // without lineage stay outside this projection.
+        var expected = await db.Set<V8FileDescriptorRecord>().AsNoTracking()
+            .Where(f => f.DeploymentId == deployment && f.VolumeId == volume
+                && (f.InitialNameSha256 != null || f.InitialNameSaveId != null || f.InitialNameGeneration != null))
+            .OrderBy(f => f.FileId).Take(V8NamespaceProjection.MaxEntries + 1)
+            .Select(f => new { f.FileId, f.KeyEpoch, f.Generation, f.InitialNameSaveId,
+                f.InitialNameGeneration, f.InitialNameSha256 }).ToArrayAsync(ct);
+        if (expected.Length > V8NamespaceProjection.MaxEntries
+            || expected.Any(f => f.KeyEpoch != epoch || f.InitialNameSaveId is null || f.InitialNameSaveId == Guid.Empty
+                || f.InitialNameGeneration != 1 || f.InitialNameSha256 is not { Length: 32 }
+                || f.Generation < 1 || f.Generation > volumeScope.Revision))
+            return null;
+        var byFile = expected.ToDictionary(f => f.FileId);
+        if (rows.Count(n => n.FileId is not null) != byFile.Count
+            || rows.Any(n => n.FileId is { } fileId && !byFile.ContainsKey(fileId)))
             return null;
         var descriptors = new V8FileDescriptorStore(db);
         var recipient = new V8RecipientFileReadService(db, storage);
@@ -48,12 +91,11 @@ internal sealed class V8NamespaceReadService(AppDbContext db, IStorageProvider s
                 continue;
             }
             var scope = new V8FileDekContext(deployment, volume, file, epoch);
-            var current = await db.Set<V8FileDescriptorRecord>().AsNoTracking().Where(f => f.DeploymentId == deployment
-                && f.VolumeId == volume && f.KeyEpoch == epoch && f.FileId == file)
-                .Select(f => (long?)f.Generation).SingleOrDefaultAsync(ct);
+            var initial = byFile[file];
+            long generation = initial.Generation;
             var m = record.Mutation;
-            if (current is not { } generation || m.ContentGeneration < 1 || generation != m.ContentGeneration
-                || generation > volumeScope.Revision || m.OperationId == Guid.Empty
+            if (m.ContentGeneration != initial.InitialNameGeneration || m.OperationId != initial.InitialNameSaveId
+                || !CryptographicOperations.FixedTimeEquals(initial.InitialNameSha256!, V8AtomicNamedCreate.Digest(record))
                 || !await db.Set<V8SaveOperationReceipt>().AsNoTracking().AnyAsync(r =>
                     r.DeploymentId == deployment && r.VolumeId == volume && r.FileId == file && r.KeyEpoch == epoch
                     && r.OwnerId == volumeScope.OwnerId && r.SaveId == m.OperationId
@@ -70,15 +112,16 @@ internal sealed class V8NamespaceReadService(AppDbContext db, IStorageProvider s
             else descriptor = await descriptors.ReadCommittedOwnAsync(scope, volumeScope.OwnerId, generation, ct);
             if (descriptor is not { HasAtomicOwnerProof: true, OwnerProof: { } proof }
                 || descriptor.EncryptedMetadata is not { Length: >= 1 and <= V8ConferredFileVerification.MaxEncryptedMetadataBytes }
+                || descriptor.Manifest?.InitialNameSaveId != m.OperationId
+                || descriptor.Manifest?.InitialNameGeneration != m.ContentGeneration
                 || (descriptor.Manifest?.NamedCreateSha256 is not { Length: 32 } hash
-                    || !CryptographicOperations.FixedTimeEquals(hash, V8AtomicNamedCreate.Digest(record))))
+                    || !CryptographicOperations.FixedTimeEquals(hash, initial.InitialNameSha256!)))
                 return null;
             entries.Add(new(record, proof, descriptor.EncryptedMetadata));
         }
         // Do not expose a directory-only snapshot to a receiver until a reusable verified
         // recipient-grant service is factored out. Empty means no data to reveal.
         if (!verifiedRecipient && entries.Count > 0) return null;
-        await tx.CommitAsync(ct);
         return new(deployment, volume, epoch, volumeScope.Revision, entries.ToArray());
     }
 }
