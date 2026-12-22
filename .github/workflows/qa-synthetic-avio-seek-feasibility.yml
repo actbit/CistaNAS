@@ -17,10 +17,11 @@ jobs:
       - name: Verify exact basis and official FFmpeg development tools
         run: |
           test "$(git rev-parse HEAD)" = 3392e7ec0bb4e6fb03a33e726f857deae74c82b8
-          if ! pkg-config --exists libavformat libavcodec libavutil; then
+          if ! command -v ffmpeg >/dev/null || ! pkg-config --exists libavformat libavcodec libavutil; then
             sudo apt-get update -qq
-            sudo apt-get install -y libavformat-dev libavcodec-dev libavutil-dev
+            sudo apt-get install -y ffmpeg libavformat-dev libavcodec-dev libavutil-dev
           fi
+          command -v ffmpeg
           ffmpeg -version | head -1
           pkg-config --modversion libavformat libavcodec libavutil
       - name: Build and run isolated generated fixture
