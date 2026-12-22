@@ -198,6 +198,7 @@ public sealed class V8LoopbackOwnerCliTests
                     await WaitForProgramAsync(proc, output, endpoint, paired: true);
                     using var http = new HttpClient(TrustFixture()) { BaseAddress = endpoint };
                     using var loginResult = await http.PostAsJsonAsync("/api/v1/auth/login", new LoginRequest(owner, accountPassword));
+                    Console.WriteLine($"V8_REAL_PROGRAM_ORDINARY_LOGIN_HTTP {(int)loginResult.StatusCode}");
                     loginResult.EnsureSuccessStatusCode();
                     var auth = Assert.IsType<LoginResponse>(await loginResult.Content.ReadFromJsonAsync<LoginResponse>());
                     http.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", auth.AccessToken);
@@ -226,7 +227,12 @@ public sealed class V8LoopbackOwnerCliTests
                         Console.WriteLine($"V8_REAL_PROGRAM_KERNEL_PAIR_SHA {iteration} {Convert.ToHexString(hash)}");
                     });
                 }
-                finally { await StopProgramAsync(proc); }
+                finally
+                {
+                    await StopProgramAsync(proc);
+                    Console.WriteLine("V8_REAL_PROGRAM_CHILD_STARTUP_DIAGNOSTICS:");
+                    Console.WriteLine(await output);
+                }
             }
             Assert.Equal(preserved, SHA256.HashData(await File.ReadAllBytesAsync(Path.Combine(source, "database.sqlite"))));
 
@@ -269,26 +275,72 @@ public sealed class V8LoopbackOwnerCliTests
             }
             async Task<string> CaptureAsync(Process p)
             {
-                var stdout = p.StandardOutput.ReadToEndAsync();
-                var stderr = p.StandardError.ReadToEndAsync();
+                var stdout = SelectedLinesAsync(p.StandardOutput);
+                var stderr = SelectedLinesAsync(p.StandardError);
                 return (await stdout) + (await stderr);
+            }
+
+            async Task<string> SelectedLinesAsync(StreamReader reader)
+            {
+                // Drain both pipes. Keep only bounded non-payload startup observations.
+                var selected = new System.Text.StringBuilder();
+                while (await reader.ReadLineAsync() is { } line)
+                {
+                    if (selected.Length >= 4096) continue;
+                    string? observation = null;
+                    if (line.Contains("Now listening on: https://127.0.0.1:", StringComparison.Ordinal))
+                        observation = "loopback TLS listener logged";
+                    else if (line.Contains("Application started.", StringComparison.Ordinal))
+                        observation = "application started";
+                    else if (line.Contains("Application is shutting down", StringComparison.Ordinal))
+                        observation = "application stopping";
+                    else if (line.Contains("Unable to resolve service for type", StringComparison.Ordinal)
+                        && line.Contains("CistaNAS.Web.Services.VolumeService", StringComparison.Ordinal)
+                        && line.Contains("CistaNAS.Web.Authorization.CistaAuthorizationHandler", StringComparison.Ordinal))
+                        observation = "authorization handler DI: missing VolumeService activating CistaAuthorizationHandler";
+                    else if (line.Contains("serve-pair.lock", StringComparison.Ordinal))
+                        observation = "dedicated lease serve-pair.lock mentioned";
+                    else if (line.Contains("Use the dedicated read-only Program profile", StringComparison.Ordinal))
+                        observation = "Use the dedicated read-only Program profile";
+                    else if (line.Contains("Unhandled exception.", StringComparison.Ordinal)
+                        || line.Contains("An unhandled exception was thrown by the application", StringComparison.Ordinal))
+                        observation = "unhandled exception marker (payload suppressed)";
+                    if (observation is not null) selected.AppendLine(observation);
+                }
+                return selected.ToString();
             }
             async Task WaitForProgramAsync(Process p, Task<string> output, Uri endpoint, bool paired)
             {
                 using var wait = new CancellationTokenSource(TimeSpan.FromSeconds(20));
                 using var client = new HttpClient(TrustFixture()) { BaseAddress = endpoint };
-                while (!wait.IsCancellationRequested)
+                var elapsed = Stopwatch.StartNew();
+                string last = "none";
+                var observations = new HashSet<string>(StringComparer.Ordinal);
+                try
                 {
-                    if (p.HasExited) throw new IOException("Actual Program exited early: " + await output);
-                    try
+                    while (!wait.IsCancellationRequested)
                     {
-                        using var response = await client.GetAsync("/api/v8/owner/volumes", wait.Token);
-                        if (response.StatusCode == HttpStatusCode.Unauthorized) return;
+                        if (p.HasExited) throw new IOException("Actual Program exited early: " + await output);
+                        try
+                        {
+                            using var response = await client.GetAsync("/api/v8/owner/volumes", wait.Token);
+                            last = $"validated HTTPS HTTP {(int)response.StatusCode}";
+                            if (observations.Count < 8 && observations.Add(last))
+                                Console.WriteLine($"V8_REAL_PROGRAM_READINESS {elapsed.ElapsedMilliseconds}ms {last}");
+                            if (response.StatusCode == HttpStatusCode.Unauthorized) return;
+                        }
+                        catch (HttpRequestException error)
+                        {
+                            var root = error.GetBaseException();
+                            last = $"HTTPS transport {error.HttpRequestError}/{root.GetType().Name}";
+                            if (observations.Count < 8 && observations.Add(last))
+                                Console.WriteLine($"V8_REAL_PROGRAM_READINESS {elapsed.ElapsedMilliseconds}ms {last}");
+                        }
+                        await Task.Delay(100, wait.Token);
                     }
-                    catch (HttpRequestException) { }
-                    await Task.Delay(100, wait.Token);
                 }
-                throw new IOException("Actual Program did not report the paired reader.");
+                catch (OperationCanceledException) when (wait.IsCancellationRequested) { }
+                throw new IOException($"Actual Program did not report the paired reader; last observation: {last}.");
             }
             async Task StopProgramAsync(Process p)
             {
