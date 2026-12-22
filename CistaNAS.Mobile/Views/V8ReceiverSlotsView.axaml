@@ -76,11 +76,13 @@
                          IsUndoEnabled="False" IsEnabled="{Binding !IsBusy}" PlaceholderText="受け取り専用パスワード" />
                 <Button Content="署名を照合してテキストを開く" Command="{Binding OpenReceivedPreviewCommand}"
                         IsEnabled="{Binding !IsBusy}" />
+                <Button Content="署名を照合して画像を開く" Click="OpenImageClick" IsEnabled="{Binding !IsBusy}" />
                 <Button Content="表示を消す" Command="{Binding ClearReceivedPreviewCommand}" />
                 <TextBlock Text="{Binding ReceivedPreviewStatus}" TextWrapping="Wrap" />
                 <ScrollViewer IsVisible="{Binding HasReceivedPreview}" MaxHeight="360">
                   <TextBlock Text="{Binding ReceivedPreview}" TextWrapping="Wrap" />
                 </ScrollViewer>
+                <Image x:Name="PreviewImage" IsVisible="False" Stretch="Uniform" MaxHeight="360" />
               </StackPanel>
               <Button Content="ファイル候補の次のページ" Command="{Binding NextReceivedFilePageCommand}" IsVisible="{Binding HasNextReceivedFilePage}" />
               <TextBlock Text="{Binding ReceivedFileStatus}" TextWrapping="Wrap" />

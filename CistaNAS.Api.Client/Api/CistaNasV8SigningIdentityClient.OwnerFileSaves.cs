@@ -10,17 +10,24 @@ namespace CistaNAS.Client.Api;
 
 public sealed partial class CistaNasV8SigningIdentityClient
 {
-    internal async Task<bool> IsOwnerFileSaveAvailableAsync(V8OwnerVolumesSession login, CancellationToken ct)
+    internal Task<bool> IsOwnerFileSaveAvailableAsync(V8OwnerVolumesSession login, CancellationToken ct)
+        => HasOwnerSaveCapabilityAsync(login, "file-save-capability", "owner-save-v1", ct);
+
+    internal Task<bool> IsSignedOwnerFileSaveAvailableAsync(V8OwnerVolumesSession login, CancellationToken ct)
+        => HasOwnerSaveCapabilityAsync(login, "signed-file-save-capability", "owner-save-v2-signed", ct);
+
+    private async Task<bool> HasOwnerSaveCapabilityAsync(V8OwnerVolumesSession login, string path, string capability,
+        CancellationToken ct)
     {
         RequireOwnerVolumesSession(login);
         using var deadline = ReceiverDeadline(ct);
-        using var request = CreateRequest(HttpMethod.Head, OwnerVolumesPath + "file-save-capability");
+        using var request = CreateRequest(HttpMethod.Head, OwnerVolumesPath + path);
         using var response = await _http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead,
             deadline.Token).ConfigureAwait(false);
         return response.StatusCode == HttpStatusCode.NoContent
             && response.Headers.CacheControl?.NoStore == true
             && response.Headers.TryGetValues("X-CistaNAS-V8-Owner-Save-Capability", out var values)
-            && values.SequenceEqual(["owner-save-v1"], StringComparer.Ordinal);
+            && values.SequenceEqual([capability], StringComparer.Ordinal);
     }
 
     private const int MaxOwnerSaveChunks = 4;
@@ -29,6 +36,9 @@ public sealed partial class CistaNasV8SigningIdentityClient
 
     private sealed record FileSavePlan(long ExpectedGeneration, int[] CiphertextLengths,
         byte[] EncryptedMetadata, V8FileDekRecord Dek);
+    private sealed record SignedFileSavePlan(long ExpectedGeneration, int[] CiphertextLengths,
+        byte[] EncryptedMetadata, V8FileDekRecord Dek, V8ConferredFileProof OwnerProof);
+    private sealed record SignedFileSaveCommit(SignedFileSavePlan Plan, FileSaveChunk[] Chunks);
     private sealed record FileSaveChunk(int Ordinal, int Length, byte[] Sha256);
     private sealed record FileSaveCommit(FileSavePlan Plan, FileSaveChunk[] Chunks);
     internal sealed record OwnerFileSaveReceipt([property: JsonRequired] long Generation, [property: JsonRequired] bool Replay);
@@ -45,15 +55,35 @@ public sealed partial class CistaNasV8SigningIdentityClient
         private readonly byte[] _commit;
 
         internal OwnerFileSaveDraft(V8OwnerVolumesSession session, V8FileDekContext file, Guid saveId,
-            long expectedGeneration, byte[][] chunks, string[] digests, byte[] admission, byte[] commit)
-            => (Session, File, SaveId, ExpectedGeneration, _chunks, _digests, _admission, _commit) =
-                (session, file, saveId, expectedGeneration, chunks, digests, admission, commit);
+            long expectedGeneration, byte[][] chunks, string[] digests, byte[] admission, byte[] commit, bool signed = false)
+            => (Session, File, SaveId, ExpectedGeneration, _chunks, _digests, _admission, _commit, IsAtomicSigned) =
+                (session, file, saveId, expectedGeneration, chunks, digests, admission, commit, signed);
 
         internal V8OwnerVolumesSession Session { get; }
         internal V8FileDekContext File { get; }
         internal Guid SaveId { get; }
         internal long ExpectedGeneration { get; }
         internal int ChunkCount => _chunks.Length;
+        internal bool IsAtomicSigned { get; }
+
+        internal OwnerFileSaveDraft WithLocalSignature(ReadOnlySpan<byte> passphrase, CancellationToken lifetime)
+        {
+            if (IsAtomicSigned) throw new InvalidOperationException("Do not re-sign a frozen V8 save.");
+            var frozen = JsonSerializer.Deserialize<FileSaveCommit>(_commit, OwnerVolumeJson)
+                ?? throw new InvalidDataException("Missing original V8 save intent.");
+            if (frozen.Plan.ExpectedGeneration != ExpectedGeneration)
+                throw new InvalidDataException("The V8 save intent does not match its original generation.");
+            var proof = V8CommunicationIdentity.SignFileProof(passphrase, Session.SigningSalt,
+                Session.SigningDerivationVersion, Session.DeploymentId, Session.Pin,
+                new(File, ExpectedGeneration + 1), frozen.Plan.EncryptedMetadata);
+            lifetime.ThrowIfCancellationRequested();
+            var plan = new SignedFileSavePlan(ExpectedGeneration, frozen.Plan.CiphertextLengths,
+                frozen.Plan.EncryptedMetadata, frozen.Plan.Dek, proof);
+            return new(Session, File, SaveId, ExpectedGeneration, _chunks, _digests,
+                JsonSerializer.SerializeToUtf8Bytes(plan, OwnerVolumeJson),
+                JsonSerializer.SerializeToUtf8Bytes(new SignedFileSaveCommit(plan, frozen.Chunks), OwnerVolumeJson),
+                signed: true);
+        }
 
         internal string Digest(int ordinal) => _digests[ordinal];
         internal HttpContent Admission() => Content(_admission, "application/json");
@@ -104,6 +134,14 @@ public sealed partial class CistaNasV8SigningIdentityClient
             JsonSerializer.SerializeToUtf8Bytes(new FileSaveCommit(plan, manifest), OwnerVolumeJson));
     }
 
+    internal OwnerFileSaveDraft SignPreparedOwnerFileSave(V8OwnerVolumesSession login, OwnerFileSaveDraft draft,
+        ReadOnlySpan<byte> communicationPassphrase, CancellationToken loginLifetime)
+    {
+        CheckOwnerSave(login, draft, loginLifetime);
+        loginLifetime.ThrowIfCancellationRequested();
+        return draft.WithLocalSignature(communicationPassphrase, loginLifetime);
+    }
+
     internal Task BeginOwnerFileSaveAsync(V8OwnerVolumesSession login, OwnerFileSaveDraft draft,
         CancellationToken loginLifetime, CancellationToken ct = default)
         => SendOwnerSaveWriteAsync(login, draft, null, loginLifetime, ct);
@@ -147,7 +185,7 @@ public sealed partial class CistaNasV8SigningIdentityClient
         ArgumentNullException.ThrowIfNull(confirmed);
         CheckOwnerSave(login, confirmed.Draft, loginLifetime);
         loginLifetime.ThrowIfCancellationRequested();
-        if (confirmed.Receipt.Generation != confirmed.Draft.ExpectedGeneration + 1)
+        if (confirmed.Draft.IsAtomicSigned || confirmed.Receipt.Generation != confirmed.Draft.ExpectedGeneration + 1)
             throw new InvalidDataException("The confirmed generation does not match this save.");
         // Admission() contains the locally frozen bytes this exact operation sent. It
         // cannot be replaced with metadata fetched later from the server.
@@ -170,7 +208,7 @@ public sealed partial class CistaNasV8SigningIdentityClient
         ArgumentNullException.ThrowIfNull(signed);
         CheckOwnerSave(login, confirmed.Draft, loginLifetime);
         var file = confirmed.Draft.File;
-        if (signed.Proof.Scope != new V8PinnedReadScope(file, confirmed.Receipt.Generation)
+        if (confirmed.Draft.IsAtomicSigned || signed.Proof.Scope != new V8PinnedReadScope(file, confirmed.Receipt.Generation)
             || signed.Proof.OwnerId != login.OwnerId || signed.Proof.Signature?.Length != 3309
             || signed.Proof.EncryptedMetadataSha256?.Length != 32)
             throw new ArgumentException("The V8 file proof is not for this acknowledged owner save.");
@@ -213,7 +251,8 @@ public sealed partial class CistaNasV8SigningIdentityClient
         ArgumentNullException.ThrowIfNull(draft);
         if (!ReferenceEquals(login, draft.Session) || !lifetime.CanBeCanceled)
             throw new ArgumentException("The V8 draft requires its original live owner login.");
-        return $"{OwnerVolumesPath}{draft.File.VolumeId:D}/files/{draft.File.FileId:D}/saves/{draft.SaveId:D}";
+        string family = draft.IsAtomicSigned ? "signed-saves" : "saves";
+        return $"{OwnerVolumesPath}{draft.File.VolumeId:D}/files/{draft.File.FileId:D}/{family}/{draft.SaveId:D}";
     }
 
     private static string Epoch(OwnerFileSaveDraft draft) =>

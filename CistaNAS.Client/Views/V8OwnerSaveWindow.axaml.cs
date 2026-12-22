@@ -35,8 +35,6 @@ public partial class V8OwnerSaveWindow : Window
     private CistaNasV8SigningIdentityClient.OwnerFileSaveDraft? _draft;
     private bool _admitted;
     private bool _commitAttempted;
-    private CistaNasV8SigningIdentityClient.ConfirmedOwnerFileSave? _awaitingProof;
-    private CistaNasV8SigningIdentityClient.SignedOwnerFileMetadata? _pendingProof;
     private int _nextChunk;
     private bool _busy;
 
@@ -116,7 +114,7 @@ public partial class V8OwnerSaveWindow : Window
 
     private async void PickClick(object? sender, RoutedEventArgs e) => await RunAsync(async () =>
     {
-        if (_client is not { } client || _login is not { } login || _volume is not { } volume || _awaitingProof is not null) return;
+        if (_client is not { } client || _login is not { } login || _volume is not { } volume) return;
         ResetDraft();
         Status.Text = "";
         byte[] secret = [];
@@ -130,6 +128,11 @@ public partial class V8OwnerSaveWindow : Window
                 return;
             }
 
+            if (!await client.IsSignedOwnerFileSaveAvailableAsync(login, _stop))
+            {
+                if (!_stop.IsCancellationRequested) Status.Text = "この接続先では署名付きV8保存を利用できません。";
+                return;
+            }
             using var source = await _pick(_stop);
             if (_stop.IsCancellationRequested) return;
             if (source is null)
@@ -146,7 +149,12 @@ public partial class V8OwnerSaveWindow : Window
             // The name is a local confirmation only; the current wire stores by ID.
             Prepared.Text = $"未送信: {source.DisplayName} ({source.Length:N0} バイト)\nファイル ID: {scope.FileId:D}";
             Status.Text = "内容を確認して、保存を選んでください。";
-            Send.IsEnabled = true;
+            Send.IsEnabled = SigningPassword.IsVisible = true;
+        }
+        catch (HttpRequestException)
+        {
+            if (!_stop.IsCancellationRequested)
+                Status.Text = "署名付き保存を確認できません。接続を確認して再試行してください。";
         }
         catch (Exception ex) when (ex is ArgumentException or IOException or CryptographicException
             or NotSupportedException or OperationCanceledException or InvalidOperationException)
@@ -160,6 +168,33 @@ public partial class V8OwnerSaveWindow : Window
     private async void SendClick(object? sender, RoutedEventArgs e) => await RunAsync(async () =>
     {
         if (_client is not { } client || _login is not { } login || _draft is not { } draft) return;
+        if (!draft.IsAtomicSigned)
+        {
+            byte[] secret = [];
+            try
+            {
+                string entered = SigningPassword.Text ?? "";
+                SigningPassword.Text = "";
+                if (entered.Length is < 1 or > 1024)
+                {
+                    Status.Text = "署名用パスワードを入力してください。まだ送信していません。";
+                    return;
+                }
+                secret = Utf8.GetBytes(entered);
+                var signed = await Task.Run(() => client.SignPreparedOwnerFileSave(login, draft, secret, _stop), _stop);
+                if (_stop.IsCancellationRequested) return;
+                _draft = draft = signed;
+                SigningPassword.IsVisible = false;
+            }
+            catch (Exception ex) when (ex is ArgumentException or CryptographicException or InvalidDataException)
+            {
+                if (!_stop.IsCancellationRequested)
+                    Status.Text = "署名用パスワードを確認してください。まだ送信していません。";
+                return;
+            }
+            finally { CryptographicOperations.ZeroMemory(secret); }
+        }
+
         Send.IsEnabled = Retry.IsEnabled = false;
         Pick.IsEnabled = false;
         Status.Text = "ファイルを保存中です。";
@@ -176,13 +211,10 @@ public partial class V8OwnerSaveWindow : Window
                 _nextChunk++;
             }
             _commitAttempted = true;
-            var confirmed = await client.ConfirmOwnerFileSaveAsync(login, draft, _stop);
+            var receipt = await client.CommitOwnerFileSaveAsync(login, draft, _stop);
             if (_stop.IsCancellationRequested) return;
             ResetDraft();
-            _awaitingProof = confirmed;
-            Pick.IsEnabled = false;
-            ProofPanel.IsVisible = SigningPassword.IsVisible = true;
-            Status.Text = $"データは保存済みです。共有用の署名は未確認です。ファイル ID: {draft.File.FileId:D}、世代: {confirmed.Receipt.Generation}";
+            Status.Text = $"データと共有用署名の保存を確認しました。ファイル ID: {draft.File.FileId:D}、世代: {receipt.Generation}";
         }
         catch (Exception ex) when (ex is IOException or HttpRequestException or OperationCanceledException
             or InvalidDataException)
@@ -211,66 +243,10 @@ public partial class V8OwnerSaveWindow : Window
         }
     });
 
-    private async void PublishProofClick(object? sender, RoutedEventArgs e) => await RunAsync(async () =>
-    {
-        if (_client is not { } client || _login is not { } login || _awaitingProof is not { } confirmed) return;
-        try
-        {
-            string entered = SigningPassword.Text ?? "";
-            SigningPassword.Text = "";
-            if (_pendingProof is null)
-            {
-                if (entered.Length is < 1 or > 1024)
-                {
-                    Status.Text = "データは保存済みです。署名用パスワードを入力してください。";
-                    return;
-                }
-                byte[] secret = Utf8.GetBytes(entered);
-                try
-                {
-                    var signed = await Task.Run(() => client.SignConfirmedOwnerFileMetadata(login,
-                        confirmed, secret, _stop), _stop);
-                    if (_stop.IsCancellationRequested) return;
-                    _pendingProof = signed;
-                    SigningPassword.IsVisible = false;
-                }
-                finally { CryptographicOperations.ZeroMemory(secret); }
-            }
-            if (_pendingProof is not { } proof) return;
-            await client.PublishConfirmedOwnerFileProofAsync(login, confirmed, proof, _stop);
-            if (_stop.IsCancellationRequested) return;
-            ClearProof();
-            Status.Text = $"データと共有用署名の保存を確認しました。ファイル ID: {confirmed.Draft.File.FileId:D}、世代: {confirmed.Receipt.Generation}";
-        }
-        catch (Exception ex) when (ex is ArgumentException or IOException or HttpRequestException
-            or CryptographicException or InvalidDataException or InvalidOperationException or OperationCanceledException)
-        {
-            if (!_stop.IsCancellationRequested)
-                Status.Text = _pendingProof is null
-                    ? "データは保存済みです。署名用パスワードを確認してください。"
-                    : "データは保存済みです。共有用署名を確認できません。同じ署名だけを再試行できます。";
-        }
-    });
-
-    private void StopProofClick(object? sender, RoutedEventArgs e)
-    {
-        if (_busy || _stop.IsCancellationRequested || _awaitingProof is null) return;
-        ClearProof();
-        Status.Text = "データは保存済みです。共有用署名は確認せずに終了しました。";
-    }
-
-    private void ClearProof()
-    {
-        _awaitingProof = null;
-        _pendingProof = null;
-        SigningPassword.Text = "";
-        ProofPanel.IsVisible = false;
-        Pick.IsEnabled = true;
-    }
-
     private void ResetDraft()
     {
-        ClearProof();
+        SigningPassword.Text = "";
+        SigningPassword.IsVisible = false;
         _draft = null;
         _admitted = false;
         _commitAttempted = false;
