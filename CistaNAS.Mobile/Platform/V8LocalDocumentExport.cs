@@ -17,6 +17,13 @@ internal static class V8LocalDocumentExport
     internal static async Task<Result> SaveAsync(TopLevel? topLevel, string name,
         Func<Task<ReadOnlyFileContent>> open, CancellationToken ct)
     {
+        try { return await SaveLocalAsync(topLevel, name, open, ct); }
+        catch (Exception ex) when (ex is Java.Lang.Exception or UnauthorizedAccessException) { return Result.Failed; }
+    }
+
+    private static async Task<Result> SaveLocalAsync(TopLevel? topLevel, string name,
+        Func<Task<ReadOnlyFileContent>> open, CancellationToken ct)
+    {
         if (topLevel?.StorageProvider is not { CanPickFolder: true } storage) return Result.Failed;
         var folders = await storage.OpenFolderPickerAsync(new FolderPickerOpenOptions
         {
@@ -87,7 +94,7 @@ internal static class V8LocalDocumentExport
             cancel.ThrowIfCancellationRequested();
             return Result.Saved;
         }
-        catch (Exception ex) when (ex is IOException or OperationCanceledException or ArgumentException
+        catch (Exception ex) when (ex is IOException or InvalidDataException or OperationCanceledException or ArgumentException
             or UnauthorizedAccessException or Java.Lang.Exception or InvalidOperationException)
         {
             if (created is not null)
