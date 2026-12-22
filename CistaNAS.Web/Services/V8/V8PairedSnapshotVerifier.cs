@@ -196,8 +196,14 @@ internal static class V8PairedSnapshotVerifier
             && !receiptQuery.Any(r => r.FileId == a.FileId && r.SaveId == a.SaveId
                 && r.OwnerId == a.OwnerId && r.KeyEpoch == a.KeyEpoch && r.CompletedGeneration == a.ExpectedGeneration + 1), ct))
             throw new SnapshotRejection("V8 restore contains an unfinished admitted save.");
+        if (pinnedOwner is not null && await db.Set<V8SequentialAdmissionRecord>().AsNoTracking().AnyAsync(a =>
+            a.DeploymentId == expected.DeploymentId && a.VolumeId == expected.VolumeId
+            && (a.ReadyCommitSha256 == null || !receiptQuery.Any(r => r.FileId == a.FileId && r.SaveId == a.SaveId
+                && r.OwnerId == a.OwnerId && r.KeyEpoch == a.KeyEpoch && r.ExpectedGeneration == a.ExpectedGeneration
+                && r.CompletedGeneration == a.ExpectedGeneration + 1)), ct))
+            throw new SnapshotRejection("V8 restore contains an unpublished sequential reservation.");
 
-        var objects = new List<(string Key, V8StagedObjectReference Reference)>();
+        var objects = new List<(string Key, int Length, byte[] Sha256)>();
         long bytes = 0, fileGenerations = 0;
         foreach (var file in files)
         {
@@ -206,6 +212,25 @@ internal static class V8PairedSnapshotVerifier
                 throw new SnapshotRejection("V8 snapshot descriptor scope or generation is invalid.");
             fileGenerations += file.Generation;
             var scope = new V8FileDekContext(expected.DeploymentId, expected.VolumeId, file.FileId, expected.KeyEpoch);
+            if (V8SequentialMarker.TryRead(file.ObjectManifest, out _, out _, out _))
+            {
+                // Only the independently pinned signed verifier understands this exact marker.
+                // No reinterpretation as legacy metadata and no skipping missing object references.
+                if (pinnedOwner is null || card is null || names.ContainsKey(file.FileId) || removed.ContainsKey(file.FileId)
+                    || !generations.TryGetValue((file.FileId, file.Generation), out var sequentialReceipt)
+                    || await V8SequentialCommittedReadService.ValidateCommittedAsync(db, file, sequentialReceipt,
+                        new(scope, file.Generation), pinnedOwner, card, ct) is not { } sequential)
+                    throw new SnapshotRejection("V8 sequential descriptor does not match its committed ready receipt.");
+                foreach (var reference in sequential.Objects)
+                {
+                    bytes += reference.CiphertextLength;
+                    if (bytes > MaxCiphertextBytes)
+                        throw new SnapshotRejection("V8 snapshot ciphertext byte limit exceeded.");
+                    objects.Add((V8SequentialStagingService.ObjectKey(sequential.Reservation, reference.Ordinal),
+                        reference.CiphertextLength, Convert.FromHexString(reference.CiphertextSha256)));
+                }
+                continue;
+            }
             var dek = new V8FileDekRecord(file.DekFormat, scope.DeploymentId, scope.VolumeId, scope.FileId,
                 scope.KeyEpoch, file.EncodedDek);
             var manifest = Parse<V8StagedObjectManifest>(file.ObjectManifest!);
@@ -274,21 +299,21 @@ internal static class V8PairedSnapshotVerifier
                 bytes += reference.Length;
                 if (bytes > MaxCiphertextBytes)
                     throw new SnapshotRejection("V8 snapshot ciphertext byte limit exceeded.");
-                objects.Add((manifest.Key(scope, reference.Ordinal), reference));
+                objects.Add((manifest.Key(scope, reference.Ordinal), reference.Length, reference.Sha256));
             }
         }
 
         if (names.Count != 0 || renames.Count != 0 || removed.Count != 0 || fileGenerations + directories + childDirectories + changes + unlinks != expected.CatalogRevision)
             throw new SnapshotRejection("V8 snapshot descriptor history does not cover the required catalog revision.");
 
-        foreach (var (key, reference) in objects)
+        foreach (var (key, length, sha256) in objects)
         {
             ct.ThrowIfCancellationRequested();
-            byte[] buffer = new byte[reference.Length];
+            byte[] buffer = new byte[length];
             using var output = new MemoryStream(buffer, writable: true);
             output.SetLength(0);
-            if (!await storage.CopyToAsync(key, output, ct) || output.Length != reference.Length
-                || !CryptographicOperations.FixedTimeEquals(SHA256.HashData(buffer), reference.Sha256))
+            if (!await storage.CopyToAsync(key, output, ct) || output.Length != length
+                || !CryptographicOperations.FixedTimeEquals(SHA256.HashData(buffer), sha256))
                 throw new SnapshotRejection("V8 snapshot is missing matching committed ciphertext.");
             if (staging is not null)
             {
