@@ -41,8 +41,10 @@ using CistaNAS.Client.Api;
 
 public sealed class V8DokanManagedReadOnlyTests
 {
-    [Fact]
-    public async Task ExistingOwnerSessionServesManagedReadOnlyCallbacksWithoutLoadingDokan()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ExistingOwnerSessionServesManagedCallbacksWithoutLoadingDokan(bool write)
     {
         const string owner = "v8-dokan-synthetic-owner", name = "dokan-ro-note.bin", pw = "Synthetic-dokan-Fixture-18!";
         using var lifecycle = new CancellationTokenSource();
@@ -82,6 +84,69 @@ public sealed class V8DokanManagedReadOnlyTests
                 for (int i = 0; i < draft.ChunkCount; i++) await client.StageOwnerFileChunkAsync(scope, draft, i, lifecycle.Token);
                 Assert.Equal(1, (await client.CommitOwnerFileSaveAsync(scope, draft, lifecycle.Token)).Generation);
                 await setupHost.StopAsync();
+            }
+            if (write)
+            {
+                // Two separate signed path projections. Cleanup never publishes; only the explicit flush does.
+                byte[] next = original[..^17].Select((b, offset) => (byte)(b ^ (offset % 211))).ToArray();
+                string mountedPath = "\\" + name;
+                await using (var writing = BuildHttps(writes: true))
+                {
+                    await writing.StartAsync();
+                    using var client = await LoginOwnerAsync(writing);
+                    var scope = client.BindOwnerVolumes(Assert.IsType<V8OwnSigningIdentity>(await client.GetOwnAsync()), deployment, ownerPin);
+                    var vol = Assert.IsType<V8OwnOwnerVolume>(await client.ReadOwnOwnerVolumeAsync(scope, volume));
+                    var mode = DokanFileAccess.ReadData | DokanFileAccess.WriteData;
+                    using var abandoned = await V8DokanReadOnlyFileSystem.OpenPrivateWriteFixtureAsync(client, scope, vol,
+                        enrollment.Card, volumePass, mountedPath, _ => ValueTask.FromResult(volumePass.ToArray()),
+                        _ => ValueTask.FromResult(phrase.ToArray()), lifecycle.Token);
+                    var edit = new CallbackInfo();
+                    Assert.Equal(DokanResult.Success, abandoned.CreateFile(mountedPath, mode, FileShare.None,
+                        FileMode.Open, FileOptions.None, FileAttributes.Normal, edit));
+                    Assert.Equal(DokanResult.Success, abandoned.WriteFile(mountedPath, next, out int written, 0, edit));
+                    Assert.Equal(next.Length, written);
+                    abandoned.Cleanup(mountedPath, edit);
+                    abandoned.CloseFile(mountedPath, edit);
+
+                    using var commit = await V8DokanReadOnlyFileSystem.OpenPrivateWriteFixtureAsync(client, scope, vol,
+                        enrollment.Card, volumePass, mountedPath, _ => ValueTask.FromResult(volumePass.ToArray()),
+                        _ => ValueTask.FromResult(phrase.ToArray()), lifecycle.Token);
+                    var writer = new CallbackInfo();
+                    Assert.Equal(DokanResult.Success, commit.CreateFile(mountedPath, mode, FileShare.None,
+                        FileMode.Open, FileOptions.None, FileAttributes.Normal, writer));
+                    Assert.Equal(DokanResult.SharingViolation, commit.CreateFile(mountedPath, DokanFileAccess.GenericRead,
+                        FileShare.Read, FileMode.Open, FileOptions.None, FileAttributes.Normal, new CallbackInfo()));
+                    var previous = new byte[original.Length];
+                    Assert.Equal(DokanResult.Success, commit.ReadFile(mountedPath, previous, out int oldCount, 0, writer));
+                    Assert.Equal(original.Length, oldCount);
+                    Assert.Equal(SHA256.HashData(original), SHA256.HashData(previous));
+                    Console.WriteLine($"V8_DOKAN_CLEANUP_BASIS_SHA {Convert.ToHexString(SHA256.HashData(previous))}");
+                    Assert.Equal(DokanResult.Success, commit.WriteFile(mountedPath, next, out written, 0, writer));
+                    Assert.Equal(next.Length, written);
+                    Assert.Equal(DokanResult.Success, commit.SetEndOfFile(mountedPath, next.Length, writer));
+                    Assert.Equal(DokanResult.Success, commit.FlushFileBuffers(mountedPath, writer));
+                    Assert.Equal(DokanResult.Success, commit.FlushFileBuffers(mountedPath, writer));
+                    Assert.Equal(DokanResult.Success, commit.FindFiles("\\", out var refreshed, new CallbackInfo { IsDirectory = true }));
+                    var refreshedFile = Assert.Single(refreshed);
+                    Assert.Equal(name, refreshedFile.FileName);
+                    Assert.Equal(next.LongLength, refreshedFile.Length);
+                    Assert.Equal(DokanResult.Success, commit.GetFileInformation(mountedPath, out var refreshedStat, new CallbackInfo()));
+                    Assert.Equal(next.LongLength, refreshedStat.Length);
+                    // A post-flush edit is discarded by Close just like the first unflushed write.
+                    Assert.Equal(DokanResult.Success, commit.WriteFile(mountedPath, [99], out written, 0, writer));
+                    commit.Cleanup(mountedPath, writer);
+                    var reopened = new CallbackInfo();
+                    Assert.Equal(DokanResult.Success, commit.CreateFile(mountedPath, DokanFileAccess.GenericRead, FileShare.Read,
+                        FileMode.Open, FileOptions.None, FileAttributes.Normal, reopened));
+                    var sameSessionBytes = new byte[next.Length];
+                    Assert.Equal(DokanResult.Success, commit.ReadFile(mountedPath, sameSessionBytes, out int freshCount, 0, reopened));
+                    Assert.Equal(next.Length, freshCount);
+                    Assert.Equal(SHA256.HashData(next), SHA256.HashData(sameSessionBytes));
+                    commit.CloseFile(mountedPath, reopened);
+                    Console.WriteLine($"V8_DOKAN_REFRESHED_LIST_AND_REOPEN_SHA {freshCount} {Convert.ToHexString(SHA256.HashData(sameSessionBytes))}");
+                    await writing.StopAsync();
+                }
+                original = next;
             }
             {
                 await using var host = BuildHttps(writes: false);
@@ -129,7 +194,7 @@ public sealed class V8DokanManagedReadOnlyTests
                 Assert.Equal(0, count);
                 Assert.All(tail, b => Assert.Equal((byte)0, b));
                 fs.Cleanup(path, second);
-                Console.WriteLine($"V8_DOKAN_MANAGED_READ_ONLY_CALLBACK_SHA {Convert.ToHexString(observed)}");
+                Console.WriteLine($"V8_DOKAN_MANAGED_CALLBACK_SHA writes={write} {Convert.ToHexString(observed)}");
                 await host.StopAsync();
             }
         }
