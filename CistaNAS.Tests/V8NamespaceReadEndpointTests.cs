@@ -17,6 +17,7 @@ using System.Security.Claims;
 using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
 using System.Threading.RateLimiting;
+using CistaNAS.FileSystem.Fuse;
 using CistaNAS.Client.Api;
 using CistaNAS.Shared.Crypto.V8;
 using CistaNAS.Web.Api;
@@ -386,6 +387,8 @@ public sealed partial class V8OwnerVolumeEndpointTests
                     await db.SaveChangesAsync();
                 }
 
+                await VerifyActualNamedKernelOverwriteAsync(origin, ownerToken, Handler, ownerEnrollment.Card, ownerPin,
+                    volumeState, volumePass, ownerPass, changed, lifetime.Token);
                 await using (var revoke = app.Services.CreateAsyncScope())
                 {
                     var registry = revoke.ServiceProvider.GetRequiredService<V8VolumeSlotRegistry>();

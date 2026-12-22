@@ -1,0 +1,99 @@
+using System.Collections.Concurrent;
+using System.Security.Cryptography;
+using CistaNAS.Client.Api;
+using CistaNAS.Shared.Crypto.V8;
+
+namespace CistaNAS.FileSystem.Fuse;
+
+/// <summary>Explicit private Linux fixture only. Existing files, not a product mount switch.</summary>
+internal sealed class V8FuseVerifiedOwnerMount(
+    V8FuseNamedProjection projection, byte[] groupKey, CancellationTokenRegistration logout) : IAsyncDisposable
+{
+    internal V8FuseNamedProjection Projection { get; } = projection;
+
+    internal static async Task<V8FuseVerifiedOwnerMount> OpenAsync(string mountPoint, bool confirmedPrivateDirectIo,
+        CistaNasV8SigningIdentityClient client, V8OwnerVolumesSession owner, V8OwnOwnerVolume volume,
+        V8ContactIdentityCard pinnedOwner,
+        Func<CancellationToken, ValueTask<byte[]>> readOwnedVolumePassword,
+        Func<CancellationToken, ValueTask<byte[]>> readOwnedCommunicationPassword,
+        CancellationToken loginLifetime, CancellationToken ct = default)
+    {
+        if (!OperatingSystem.IsLinux() || !confirmedPrivateDirectIo || !Path.IsPathFullyQualified(mountPoint)
+            || !loginLifetime.CanBeCanceled)
+            throw new NotSupportedException("An explicitly private Linux mount and live login are required.");
+        var mount = new DirectoryInfo(mountPoint);
+        if (!mount.Exists || mount.LinkTarget is not null || mount.EnumerateFileSystemInfos().Any()
+            || (mount.UnixFileMode & (UnixFileMode.GroupRead | UnixFileMode.GroupWrite | UnixFileMode.GroupExecute
+                | UnixFileMode.OtherRead | UnixFileMode.OtherWrite | UnixFileMode.OtherExecute)) != 0)
+            throw new ArgumentException("Mount point must be an empty private directory.", nameof(mountPoint));
+        using var starting = CancellationTokenSource.CreateLinkedTokenSource(ct, loginLifetime);
+        starting.Token.ThrowIfCancellationRequested();
+        if (!await client.IsSignedOwnerFileSaveAvailableAsync(owner, starting.Token))
+            throw new NotSupportedException("The signed V8 writer is unavailable.");
+        byte[] password = await readOwnedVolumePassword(starting.Token);
+        byte[] group;
+        try
+        {
+            using var unlocked = V8OwnerPasswordBootstrap.Open(volume.Scope, volume.PasswordWrap, password);
+            group = unlocked.Borrow().ToArray();
+        }
+        finally { CryptographicOperations.ZeroMemory(password); }
+
+        var logout = loginLifetime.Register(() => CryptographicOperations.ZeroMemory(group));
+        try
+        {
+            var scope = volume.Scope;
+            var snapshot = await RequireSnapshot(0, starting.Token);
+            var fileEntries = snapshot.Entries.Where(x => x.FileScope is not null).ToArray();
+            var paths = fileEntries.ToDictionary(x => x.FileScope!.File.FileId, x => x.RelativePath);
+            var cache = new ConcurrentDictionary<Guid, V8FuseNamedProjection.VerifiedState>();
+            long minimumRevision = snapshot.CatalogRevision;
+            foreach (var entry in fileEntries)
+            {
+                using var verified = await ReadDescriptor(entry, starting.Token);
+                if (verified.Length > V8FuseOwnerWriteBinding.MaxPlaintextBytes)
+                    throw new V8FuseWriteLimitException();
+                cache[verified.Scope.File.FileId] = new(verified.Scope, verified.Length);
+            }
+            var bindings = fileEntries.Select(x => new V8FuseNamedProjection.Binding(x.RelativePath, x.FileScope!)).ToArray();
+            return new(new V8FuseNamedProjection(mountPoint, true, bindings,
+                b => cache.GetValueOrDefault(b.MinimumScope.File.FileId), OpenFileAsync, loginLifetime), group, logout);
+
+            async Task<V8VerifiedNamespace> RequireSnapshot(long minimum, CancellationToken token)
+                => await client.ListVerifiedOwnerNamespaceAsync(owner, pinnedOwner, scope.VolumeId, scope.KeyEpoch,
+                    group, loginLifetime, minimum, token)
+                    ?? throw new InvalidDataException("The verified namespace is unavailable.");
+
+            Task<V8PinnedFileReader> ReadDescriptor(V8VerifiedNamespaceEntry entry, CancellationToken token)
+                => client.OpenVerifiedOwnerPinnedFileAsync(owner, entry.FileScope!, entry.VerifiedMetadata!,
+                    group, loginLifetime, token);
+
+            async Task<V8FuseWriteCoordinator> OpenFileAsync(V8FuseNamedProjection.VerifiedState prior, CancellationToken token)
+            {
+                var latest = await RequireSnapshot(Volatile.Read(ref minimumRevision), token);
+                Interlocked.Exchange(ref minimumRevision, latest.CatalogRevision);
+                Guid fileId = prior.Scope.File.FileId;
+                var entry = latest.Entries.SingleOrDefault(x => x.FileScope?.File == prior.Scope.File
+                    && x.RelativePath == paths[fileId]);
+                if (entry?.FileScope is not { } current || current.ContentGeneration < prior.Scope.ContentGeneration)
+                    throw new E2eeConflictException("The authenticated name changed; unmount and reopen.");
+                using var verified = await ReadDescriptor(entry, token);
+                if (current == prior.Scope && verified.Length != prior.Length)
+                    throw new InvalidDataException("An authenticated file generation changed length.");
+                var writer = await V8FuseOwnerWriteBinding.OpenIsolatedAsync(true, client, owner, volume, current, verified,
+                    readOwnedVolumePassword, loginLifetime, token, readOwnedCommunicationPassword,
+                    (generation, length) => cache[fileId] = new(new(current.File, generation), length));
+                cache[fileId] = new(current, verified.Length);
+                return writer;
+            }
+        }
+        catch { logout.Dispose(); CryptographicOperations.ZeroMemory(group); throw; }
+    }
+
+    public async ValueTask DisposeAsync()
+    {
+        try { await Projection.DisposeAsync(); }
+        finally { logout.Dispose(); CryptographicOperations.ZeroMemory(groupKey); }
+    }
+
+}
