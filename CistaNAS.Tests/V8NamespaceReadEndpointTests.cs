@@ -117,6 +117,7 @@ public sealed partial class V8OwnerVolumeEndpointTests
         app.MapV8ReceiverSlots(deployment);
         app.MapV8SlotDelivery(deployment);
         app.MapV8NamespaceReads(deployment, storage);
+        app.MapV8NamespaceDirectories(deployment);
         app.MapV8PinnedFileReads(deployment, storage);
         app.MapV8SignedAdmittedFileWrites(deployment, storage);
         app.MapV8NamedAdmittedFileWrites(deployment, storage);
@@ -401,6 +402,24 @@ public sealed partial class V8OwnerVolumeEndpointTests
                         volumeState, volumePass, ownerPass, changed, lifetime.Token);
                 if (pg is null && Environment.GetEnvironmentVariable("CISTANAS_QA_NATIVE_NAMED_CREATE") == "1")
                     await VerifyActualNamedKernelCreateAsync(origin, ownerToken, Handler, ownerEnrollment.Card, ownerPin,
+                        volumeState, volumePass, ownerPass, changed, lifetime.Token);
+                // Exercise the same immutable mkdir request on either provider, even without kernel FUSE.
+                Guid directoryOp = Guid.NewGuid();
+                var mkdir = V8NamespaceRecords.Seal("server-empty", group,
+                    new(deployment, volume, directoryOp, null, null, 1, 1, 0, directoryOp),
+                    ownerPin, ownerPass, ownerEnrollment.Salt, 1);
+                Assert.True(await ownerClient.CreateVerifiedOwnerRootDirectoryAsync(ownerBinding, mkdir, lifetime.Token));
+                var withDirectory = Assert.IsType<V8VerifiedNamespace>(await ownerClient.ListVerifiedOwnerNamespaceAsync(
+                    ownerBinding, ownerEnrollment.Card, volume, 1, group, lifetime.Token));
+                Assert.True(await ownerClient.CreateVerifiedOwnerRootDirectoryAsync(ownerBinding, mkdir, lifetime.Token));
+                var afterDirectoryReplay = Assert.IsType<V8VerifiedNamespace>(await ownerClient.ListVerifiedOwnerNamespaceAsync(
+                    ownerBinding, ownerEnrollment.Card, volume, 1, group, lifetime.Token));
+                Assert.Equal(withDirectory.CatalogRevision, afterDirectoryReplay.CatalogRevision);
+                Assert.Null(Assert.Single(afterDirectoryReplay.Entries.Where(x => x.RelativePath == "server-empty")).FileScope);
+                Assert.Equal(new V8PinnedReadScope(file, 2), Assert.Single(afterDirectoryReplay.Entries.Where(x =>
+                    x.RelativePath == "資料/private-note.txt")).FileScope);
+                if (pg is null && Environment.GetEnvironmentVariable("CISTANAS_QA_NATIVE_NAMED_MKDIR") == "1")
+                    await VerifyActualNamedKernelMkdirAsync(origin, ownerToken, Handler, ownerEnrollment.Card, ownerPin,
                         volumeState, volumePass, ownerPass, changed, lifetime.Token);
                 await using (var revoke = app.Services.CreateAsyncScope())
                 {

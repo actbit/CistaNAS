@@ -22,6 +22,7 @@ internal sealed class V8FuseNamedProjection : ILinuxFuseBackend, IAsyncDisposabl
     private readonly Func<Binding, VerifiedState?> _getVerifiedState;
     private readonly CancellationToken _loginLifetime;
     private readonly Func<string, CancellationToken, Task<NewFile>>? _createRoot;
+    private readonly Func<string, CancellationToken, Task>? _mkdirRoot;
     internal sealed record NewFile(V8FileDekContext File, V8FuseWriteCoordinator Writer);
     private readonly Func<VerifiedState, CancellationToken, Task<V8FuseWriteCoordinator>> _open;
     private volatile OpenHandle? _active;
@@ -32,22 +33,41 @@ internal sealed class V8FuseNamedProjection : ILinuxFuseBackend, IAsyncDisposabl
         IReadOnlyList<Binding> independentlyAuthenticatedNames, Func<Binding, VerifiedState?> getVerifiedState,
         Func<VerifiedState, CancellationToken, Task<V8FuseWriteCoordinator>> open,
         CancellationToken loginLifetime = default,
-        Func<string, CancellationToken, Task<NewFile>>? createRoot = null)
+        Func<string, CancellationToken, Task<NewFile>>? createRoot = null,
+        IReadOnlyList<string>? authenticatedDirectories = null, Func<string, CancellationToken, Task>? mkdirRoot = null)
     {
         if (!explicitIsolatedDirectIo || !OperatingSystem.IsLinux() || !Path.IsPathFullyQualified(privateMountPoint))
             throw new NotSupportedException("Named V8 projection is limited to an expressly private Linux fixture.");
         ArgumentNullException.ThrowIfNull(independentlyAuthenticatedNames);
         _loginLifetime = loginLifetime;
         _createRoot = createRoot;
+        _mkdirRoot = mkdirRoot;
         _getVerifiedState = getVerifiedState ?? throw new ArgumentNullException(nameof(getVerifiedState));
         _open = open ?? throw new ArgumentNullException(nameof(open));
         if (independentlyAuthenticatedNames.Count > MaxFiles
-            || independentlyAuthenticatedNames.Count == 0 && createRoot is null)
+            || independentlyAuthenticatedNames.Count == 0 && createRoot is null && mkdirRoot is null
+                && authenticatedDirectories is not { Count: > 0 }
+            || authenticatedDirectories is { Count: > MaxFiles })
             throw new ArgumentException("The fixture name map exceeds its bounded size.");
         var aliases = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         var ids = new HashSet<Guid>();
         Guid? deployment = null, volume = null;
         _children[""] = [];
+        foreach (string directory in authenticatedDirectories ?? [])
+        {
+            string path = Validate(directory);
+            if (path.Length == 0) throw new InvalidDataException("The implicit V8 root cannot be a directory entry.");
+            string parent = "";
+            foreach (var leaf in path.Split('/'))
+            {
+                string next = parent.Length == 0 ? leaf : parent + "/" + leaf;
+                if (aliases.TryGetValue(next, out var alias) && alias != next)
+                    throw new InvalidDataException("V8 path would alias on a case-insensitive client.");
+                aliases[next] = next;
+                if (_children.TryAdd(next, [])) _children[parent].Add((leaf, true));
+                parent = next;
+            }
+        }
         foreach (var entry in independentlyAuthenticatedNames)
         {
             if (entry?.MinimumScope is not { ContentGeneration: > 0, File: { KeyEpoch: > 0 } file }
@@ -217,7 +237,32 @@ internal sealed class V8FuseNamedProjection : ILinuxFuseBackend, IAsyncDisposabl
         finally { _lifecycle.Release(); }
     }
 
-    public Task MkdirAsync(string path, CancellationToken ct = default) => throw new NotSupportedException();
+    public async Task MkdirAsync(string path, CancellationToken ct = default)
+    {
+        _loginLifetime.ThrowIfCancellationRequested();
+        string name = Validate(path);
+        if (_mkdirRoot is null || name.Length == 0 || name.Contains('/'))
+            throw new NotSupportedException("Only explicitly enabled root mkdir is supported.");
+        await _lifecycle.WaitAsync(ct);
+        try
+        {
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            _loginLifetime.ThrowIfCancellationRequested();
+            lock (_stateGate)
+            {
+                if (_children[""].Any(e => string.Equals(e.Name, name, StringComparison.OrdinalIgnoreCase))
+                    || _active is { NewIdentity: not null } pending && string.Equals(pending.Path, name, StringComparison.OrdinalIgnoreCase))
+                    throw new E2eeFileExistsException();
+            }
+            await _mkdirRoot(name, ct);
+            lock (_stateGate)
+            {
+                _children.Add(name, []);
+                _children[""].Add((name, true));
+            }
+        }
+        finally { _lifecycle.Release(); }
+    }
     public Task RmdirAsync(string path, CancellationToken ct = default) => throw new NotSupportedException();
     public Task UnlinkAsync(string path, CancellationToken ct = default) => throw new NotSupportedException();
     public Task RenameAsync(string sourcePath, string destinationPath, bool replace, CancellationToken ct = default)

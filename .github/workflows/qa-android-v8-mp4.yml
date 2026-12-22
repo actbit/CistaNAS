@@ -11,7 +11,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          ref: 2282c85309d9bc45b9bd55e6a8b99f994aba3a64
+          ref: bbcc3186a205cef218b4aad13fd133e078a6ad64
           fetch-depth: 0
           persist-credentials: false
       - uses: actions/setup-dotnet@a98b56852c35b8e3190ac28c8c2271da59106c68
@@ -25,7 +25,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          test "$(git rev-parse HEAD)" = "2282c85309d9bc45b9bd55e6a8b99f994aba3a64"
+          test "$(git rev-parse HEAD)" = "bbcc3186a205cef218b4aad13fd133e078a6ad64"
           git diff --check
           git rev-parse HEAD^{tree}
           test -c /dev/kvm
@@ -75,6 +75,29 @@ jobs:
           t=p.read_text()
           assert t.count('base.OnCreate(savedInstanceState);')==1
           p.write_text(t.replace('base.OnCreate(savedInstanceState);','base.OnCreate(savedInstanceState);\n        if (Intent?.GetBooleanExtra("qaNativeV8", false) == true)\n            Avalonia.Threading.Dispatcher.UIThread.Post(() => _ = Testing.QaV8Slot.RunAsync(this));'))
+          t=p.read_text()
+          marker='    protected override void OnCreate(Android.OS.Bundle? savedInstanceState)'
+          assert t.count(marker)==1
+          t=t.replace(marker,'''    internal bool QaMainResumed { get; private set; }
+
+              protected override void OnResume()
+              {
+                  base.OnResume();
+                  QaMainResumed = true;
+                  if (Intent?.GetBooleanExtra("qaNativeV8", false) == true)
+                      Android.Util.Log.Info("CistaV8Qa", "QA_MAIN_RESUMED");
+              }
+
+              protected override void OnPause()
+              {
+                  QaMainResumed = false;
+                  if (Intent?.GetBooleanExtra("qaNativeV8", false) == true)
+                      Android.Util.Log.Info("CistaV8Qa", "QA_MAIN_PAUSED");
+                  base.OnPause();
+              }
+
+          '''+marker)
+          p.write_text(t)
           p=Path('CistaNAS.Mobile/Platform/StreamingViewerActivity.cs')
           t=p.read_text()
           marker='    private string? _id;'
@@ -368,21 +391,47 @@ jobs:
                       string manual = Input("qaSlot");
                       CistaNAS.Mobile.Platform.StreamingViewerActivity.QaV8VideoFixture = true;
 
-                      async Task OpenVideo()
+                      void OpenVideo()
                       {
                           passwordBox.Text = manual;
-                          await Wait(() => vm.ReceivedPreviewPassword == manual);
+                          Check(vm.ReceivedPreviewPassword == manual);
                           Click("MP4を開く");
-                          await Wait(() => !vm.IsBusy && vm.ReceivedPreviewPassword.Length == 0);
+                      }
+
+                      // Android keeps the managed main screen and launches a separate native Activity.
+                      // Drive the second explicit click from the Android main looper only after
+                      // the first Activity disposed and the original activity actually resumed.
+                      var reopen = new Android.OS.Handler(Android.OS.Looper.MainLooper!);
+                      long deadline = Android.OS.SystemClock.UptimeMillis() + 90000;
+                      void OpenAgainWhenReturned()
+                      {
+                          try
+                          {
+                              if (Android.OS.SystemClock.UptimeMillis() > deadline)
+                                  throw new TimeoutException($"resumed={activity.QaMainResumed} busy={vm.IsBusy} selected={vm.HasSelectedReceivedFile}");
+                              if (Volatile.Read(ref CistaNAS.Mobile.Platform.StreamingViewerActivity.QaV8VideoCompleted) != 1
+                                  || !activity.QaMainResumed || vm.IsBusy)
+                              {
+                                  reopen.PostDelayed(OpenAgainWhenReturned, 150);
+                                  return;
+                              }
+                              Check(view!.IsEffectivelyVisible && vm.HasCertifiedSelection);
+                              files.SelectedIndex = 0;
+                              Check(vm.SelectedReceivedFile?.FileId == fileId);
+                              Android.Util.Log.Info(tag,"SECOND_NATIVE_MP4_OPEN_REQUESTED");
+                              OpenVideo();
+                              reopen.Dispose();
+                          }
+                          catch (Exception ex)
+                          {
+                              Android.Util.Log.Error(tag,"FAIL second-video-launch " + ex.GetType().Name
+                                  + $" resumed={activity.QaMainResumed} busy={vm.IsBusy} selected={vm.HasSelectedReceivedFile}");
+                              reopen.Dispose();
+                          }
                       }
                       stage = "first-video-launch";
-                      await OpenVideo();
-                      // First native Activity control flow runs independently of the main Avalonia view.
-                      await Wait(() => Volatile.Read(ref CistaNAS.Mobile.Platform.StreamingViewerActivity.QaV8VideoCompleted) == 1);
-                      await Wait(() => view!.IsEffectivelyVisible && vm.HasSelectedReceivedFile);
-                      stage = "second-video-launch";
-                      await OpenVideo();
-                      await Wait(() => Volatile.Read(ref CistaNAS.Mobile.Platform.StreamingViewerActivity.QaV8VideoCompleted) == 2);
+                      OpenVideo();
+                      reopen.PostDelayed(OpenAgainWhenReturned, 150);
                   }
                   catch (Exception e) { Android.Util.Log.Error(tag,"FAIL "+stage+" "+e.GetType().Name); }
               }
@@ -578,6 +627,9 @@ jobs:
             if [ "$x" = 90 ]; then
               cat "$state/android-discovery-proof.txt"
               adb logcat -d -s 'AndroidRuntime:E' '*:S' | grep -E 'FATAL EXCEPTION|Process:' | tail -n 4 || true
+              adb shell dumpsys activity activities | grep -E 'mResumedActivity|topResumedActivity' | sed -E 's/^.*(com\.cistanas\.mobile[^ )]*).*$/QA foreground app component: \1/' | grep '^QA foreground app component:' || true
+              printf 'QA proof GET count: %s; chunk GET count: %s\n' "$(grep -c '^QA_PREVIEW_PROOF_GET' "$state/backend.log" || true)" "$(grep -c '^QA_PREVIEW_CHUNK_GET' "$state/backend.log" || true)"
+              grep '^QA_CHUNK_STATUS ' "$state/backend.log" | sort | uniq -c || true
               exit 1
             fi
             sleep 2

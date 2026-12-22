@@ -351,18 +351,25 @@ internal sealed class V8FileDescriptorStore(AppDbContext db)
         return V8DescriptorWriteResult.Written;
     }
 
-    private async Task<V8DescriptorWriteResult> LockAuthorityAsync(V8FileDekContext scope, string authenticatedOwner,
-        CancellationToken ct)
+    private Task<V8DescriptorWriteResult> LockAuthorityAsync(V8FileDekContext scope, string authenticatedOwner,
+        CancellationToken ct) => LockCatalogAuthorityAsync(scope.DeploymentId, scope.VolumeId, scope.KeyEpoch,
+            authenticatedOwner, ct);
+
+    internal async Task<V8DescriptorWriteResult> LockCatalogAuthorityAsync(Guid deploymentId, Guid volumeId,
+        int epoch, string authenticatedOwner, CancellationToken ct)
     {
-        var owned = OwnedAuthority(scope, authenticatedOwner);
-        if (await owned.Where(v => v.KeyEpoch == scope.KeyEpoch)
+        var owned = OwnedCatalog(deploymentId, volumeId, authenticatedOwner);
+        if (await owned.Where(v => v.KeyEpoch == epoch)
             .ExecuteUpdateAsync(u => u.SetProperty(v => v.CatalogRevision, v => v.CatalogRevision), ct) == 1)
             return V8DescriptorWriteResult.Written;
         return await owned.AnyAsync(ct) ? V8DescriptorWriteResult.Conflict : V8DescriptorWriteResult.Denied;
     }
 
-    private IQueryable<V8VolumeAuthorityRecord> OwnedAuthority(V8FileDekContext scope, string owner) =>
-        db.V8VolumeAuthorities.Where(v => v.DeploymentId == scope.DeploymentId && v.VolumeId == scope.VolumeId
+    private IQueryable<V8VolumeAuthorityRecord> OwnedAuthority(V8FileDekContext scope, string owner)
+        => OwnedCatalog(scope.DeploymentId, scope.VolumeId, owner);
+
+    internal IQueryable<V8VolumeAuthorityRecord> OwnedCatalog(Guid deploymentId, Guid volumeId, string owner) =>
+        db.V8VolumeAuthorities.Where(v => v.DeploymentId == deploymentId && v.VolumeId == volumeId
             && v.OwnerId == owner && !v.IsRetired && v.ProtocolVersion == V8VolumeBootstrap.ProtocolVersion
             && v.CatalogRevision.HasValue && v.OwnerPasswordWrappedGroupKey != null);
 
