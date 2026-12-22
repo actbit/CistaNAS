@@ -20,7 +20,7 @@ public sealed class V8SequentialSavePreparationTests
         fixture.Store.DropFinalizeReply = true;
         var first = await fixture.SaveAsync(five, 1);
         Assert.Equal(1, first.Published.ContentGeneration);
-        Assert.Equal(2, fixture.Store.ExactStageAttempts[first.SaveId, 1]);
+        Assert.Equal(2, fixture.Store.ExactStageAttempts[(first.SaveId, 1)]);
         Assert.Equal(2, fixture.Store.CommitAttempts[first.SaveId]);
         Assert.Equal(SHA256.HashData(expectedFirst), await fixture.ReadCurrentShaAsync(retained));
 
@@ -86,7 +86,7 @@ public sealed class V8SequentialSavePreparationTests
                 committed.Objects.Select(o => new V8PinnedChunkMetadata(o.Ordinal, 0, o.CiphertextSha256)).ToArray());
             using var reader = V8PinnedFileReader.Open(scope, desc, _group, (request, outbound, _) =>
             {
-                var data = Store.Staged[committed.Reservation.SaveId, request.Ordinal];
+                var data = Store.Staged[(committed.Reservation.SaveId, request.Ordinal)];
                 data.AsSpan().CopyTo(outbound.Span);
                 return ValueTask.FromResult(new V8PinnedChunkReceipt(request, data.Length));
             }, _login.Token);
@@ -174,7 +174,7 @@ public sealed class V8SequentialSavePreparationTests
             {
                 var item = commit.Objects[ordinal];
                 Assert.Equal(ordinal, item.Ordinal);
-                var stored = Staged[reservation.SaveId, ordinal];
+                var stored = Staged[(reservation.SaveId, ordinal)];
                 Assert.Equal(item.CiphertextLength, stored.Length);
                 Assert.Equal(item.CiphertextSha256, Convert.ToHexString(SHA256.HashData(stored)));
             }
