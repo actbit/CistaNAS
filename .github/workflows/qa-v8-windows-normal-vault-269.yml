@@ -90,6 +90,8 @@ jobs:
               }
               Start-Sleep -Milliseconds 400
             }
+            Get-Content -LiteralPath $stdout | Select-String 'Now listening|Application started|fail:|Fatal' | Select-Object -Last 12
+            Get-Content -LiteralPath $stderr | Select-String 'Unhandled|V8_STARTUP_FIXTURE|HTTPS|Fail|Error' | Select-Object -Last 12
             throw 'Isolated Web process failed to become healthy'
           }
           function StopFixture {

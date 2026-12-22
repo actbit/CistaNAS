@@ -69,14 +69,17 @@ HttpClientHandler Handler()
     {
         if (request.RequestUri?.GetLeftPart(UriPartial.Authority) != origin.GetLeftPart(UriPartial.Authority)
             || leaf is null
-            || (status & ~SslPolicyErrors.RemoteCertificateChainErrors) != SslPolicyErrors.None) return false;
+            || (status & ~SslPolicyErrors.RemoteCertificateChainErrors) != SslPolicyErrors.None)
+        { if(args[0]=="health") Console.Error.WriteLine($"QA_WIN_TLS_POLICY:{status}"); return false; }
         using var chain = new X509Chain();
         chain.ChainPolicy.TrustMode = X509ChainTrustMode.CustomRootTrust;
         chain.ChainPolicy.CustomTrustStore.Add(trustedCa);
         chain.ChainPolicy.DisableCertificateDownloads = true;
         chain.ChainPolicy.ApplicationPolicy.Add(new Oid("1.3.6.1.5.5.7.3.1"));
         chain.ChainPolicy.RevocationMode = X509RevocationMode.NoCheck; // fixture's one-day local CA only
-        return chain.Build(leaf);
+        bool valid=chain.Build(leaf);
+        if(!valid&&args[0]=="health") Console.Error.WriteLine("QA_WIN_TLS_CHAIN:"+string.Join(',',chain.ChainStatus.Select(s=>s.Status)));
+        return valid;
     };
     return handler;
 }
@@ -85,8 +88,8 @@ using var wire = new HttpClient(Handler()) { BaseAddress=origin };
 if(args[0]=="health")
 {
     using var healthTimeout=new CancellationTokenSource(TimeSpan.FromSeconds(2));
-    try { using var checkHealth=await wire.GetAsync("/health",healthTimeout.Token); Environment.ExitCode=checkHealth.IsSuccessStatusCode?0:1; }
-    catch (Exception e) when(e is HttpRequestException or OperationCanceledException) { Environment.ExitCode=1; }
+    try { using var checkHealth=await wire.GetAsync("/health",healthTimeout.Token); Console.WriteLine($"QA_WIN_HEALTH_HTTP:{(int)checkHealth.StatusCode}"); Environment.ExitCode=checkHealth.IsSuccessStatusCode?0:1; }
+    catch (Exception e) when(e is HttpRequestException or OperationCanceledException) { Console.Error.WriteLine($"QA_WIN_HEALTH_EXCEPTION:{e.GetType().Name}:{e.InnerException?.GetType().Name}:{e.InnerException?.Message}"); Environment.ExitCode=1; }
     return;
 }
 using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(100));
