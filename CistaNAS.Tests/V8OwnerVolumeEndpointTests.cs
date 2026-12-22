@@ -822,7 +822,7 @@ public sealed partial class V8OwnerVolumeEndpointTests
                 NewHandler, System.Text.Encoding.UTF8.GetString(password), ownerFiles);
 
             await VerifyMobileReceivedSlotAsync(origin, otherToken, deployment, recipientPin, ownerPin,
-                ownerEnrollment.Card, slotId, volume, NewHandler);
+                ownerEnrollment.Card, slotId, volume, file.FileId, anotherFile.FileId, NewHandler);
 
             using (var observed = new ObserveV8DiscoveryFixtureRequests(NewHandler()))
             using (var receiverSession = new CistaNasV8SigningIdentityClient(origin, otherToken, observed))
@@ -965,7 +965,7 @@ public sealed partial class V8OwnerVolumeEndpointTests
                         using (var invalidProofLogin = new CancellationTokenSource())
                         {
                             int countBeforeProof = observed.ChunkRequests.Count;
-                            Assert.Throws<InvalidDataException>(() => receiverSession.OpenOwnerSignedRecipientFileAsync(
+                            await Assert.ThrowsAsync<InvalidDataException>(() => receiverSession.OpenOwnerSignedRecipientFileAsync(
                                 receiverBinding, received, selected, fileScope,
                                 ownerFileProof with { Signature = new byte[ownerFileProof.Signature.Length] },
                                 provenMetadata, slotPassword, invalidProofLogin.Token));
