@@ -114,6 +114,7 @@ internal sealed class V8FileDescriptorStore(AppDbContext db)
     {
         if (!ValidScope(plan.Scope, owner) || plan.ExpectedGeneration is < 0 or long.MaxValue)
             return V8DescriptorWriteResult.Invalid;
+        if (plan.NamespaceRecord is { } named) manifest = manifest with { NamedCreateSha256 = V8AtomicNamedCreate.Digest(named) };
         var intent = V8SaveOperationIntent.Create(plan.Scope, owner, plan.ExpectedGeneration,
             plan.EncryptedMetadata, plan.Dek, manifest, plan.OwnerProof?.Signature);
         RequireStandalone();
@@ -131,6 +132,7 @@ internal sealed class V8FileDescriptorStore(AppDbContext db)
     {
         var plan = verified.Plan;
         var manifest = verified.Manifest;
+        if (plan.NamespaceRecord is { } named) manifest = manifest with { NamedCreateSha256 = V8AtomicNamedCreate.Digest(named) };
         byte[] serialized = JsonSerializer.SerializeToUtf8Bytes(manifest);
         if (serialized.Length > 1024) return Task.FromResult(V8DescriptorWriteResult.Invalid);
         var intent = V8SaveOperationIntent.Create(plan.Scope, owner, plan.ExpectedGeneration,
@@ -202,6 +204,13 @@ internal sealed class V8FileDescriptorStore(AppDbContext db)
             ownerSignature = proof.Signature;
         }
 
+        var namespaceRecord = admitted?.Plan.NamespaceRecord;
+        if (namespaceRecord is not null)
+        {
+            var namespaceStatus = await V8AtomicNamedCreate.CheckAsync(db, admitted!.Plan, authenticatedOwner, ct);
+            if (namespaceStatus != V8DescriptorWriteResult.Written) return namespaceStatus;
+        }
+
         var file = File(scope);
         var previous = await file.AsNoTracking().SingleOrDefaultAsync(ct);
         var nextGeneration = expectedGeneration + 1;
@@ -260,6 +269,9 @@ internal sealed class V8FileDescriptorStore(AppDbContext db)
                         {encryptedMetadata}, {dek.Format}, {dek.EncodedEnvelope}, {manifest}, {ownerSignature})
                 """, ct);
         }
+
+        if (namespaceRecord is not null && await V8AtomicNamedCreate.InsertAsync(db, namespaceRecord, ct) != 1)
+            return V8DescriptorWriteResult.Conflict;
 
         if (await current.Where(v => v.CatalogRevision < long.MaxValue)
             .ExecuteUpdateAsync(u => u.SetProperty(v => v.CatalogRevision, v => v.CatalogRevision + 1), ct) != 1)

@@ -57,7 +57,9 @@ internal sealed class V8AdmittedObjectStaging(
             || plan.CiphertextLengths?.Count != manifest.Chunks.Length
             || plan.EncryptedMetadata is not { Length: >= 1 and <= V8FileDescriptorStore.MaxEncryptedMetadataBytes }
             || !V8FileDekRecords.MatchesForStorage(plan.Dek, plan.Scope)
-            || (plan.OwnerProof is not null && !V8AtomicOwnerProof.IsBound(plan, owner)))
+            || manifest.NamedCreateSha256 is not null
+            || (plan.OwnerProof is not null && !V8AtomicOwnerProof.IsBound(plan, owner))
+            || (plan.NamespaceRecord is not null && !V8AtomicNamedCreate.IsBound(plan, owner)))
             return new(V8DescriptorWriteResult.Invalid, null);
 
         var immutable = new V8StagedObjectManifest(manifest.SaveId, manifest.Chunks
@@ -65,7 +67,8 @@ internal sealed class V8AdmittedObjectStaging(
         var exact = plan with { CiphertextLengths = plan.CiphertextLengths.ToArray(),
             EncryptedMetadata = plan.EncryptedMetadata.ToArray(),
             Dek = plan.Dek with { EncodedEnvelope = plan.Dek.EncodedEnvelope.ToArray() },
-            OwnerProof = plan.OwnerProof is { } proof ? V8AtomicOwnerProof.Copy(proof) : null };
+            OwnerProof = plan.OwnerProof is { } proof ? V8AtomicOwnerProof.Copy(proof) : null,
+            NamespaceRecord = plan.NamespaceRecord is { } name ? V8AtomicNamedCreate.Copy(name) : null };
         var probe = await descriptors.ProbeAdmittedPublicationAsync(admission, exact, owner, immutable, ct);
         if (probe != V8DescriptorWriteResult.Written) return Result(probe, exact.ExpectedGeneration);
         var verified = await VerifiedObjects.ReadbackAsync(storage, exact, immutable, ct);
