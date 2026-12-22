@@ -112,6 +112,35 @@ public sealed class V8RecipientDiscoveryModel : IDisposable
         }
     }
 
+    /// <summary>Open one explicitly selected generation under a fresh verified attachment and
+    /// a statement signed by the independently pinned owner. The hint is not proof of freshness.</summary>
+    internal async Task<V8PinnedFileReader?> OpenCertifiedVolumeFileAsync(
+        V8CertifiedRecipientVolume selected, V8VerifiedSlotOwner owner, V8ReceivedFileHint hint,
+        ReadOnlyMemory<byte> slotPassphrase, CancellationToken ct)
+    {
+        if (hint.FileId == Guid.Empty || hint.ContentGeneration < 1)
+            throw new ArgumentException("Choose an exact file ID and generation.", nameof(hint));
+        using var op = BeginOperation(ct);
+        var attachment = await ReadVerifiedAttachmentAsync(selected.VolumeId, owner, op.Token).ConfigureAwait(false);
+        if (attachment is null || attachment.Volume != selected) return null;
+        var expected = new V8PinnedReadScope(
+            new V8FileDekContext(_scope.DeploymentId, selected.VolumeId, hint.FileId, selected.KeyEpoch),
+            hint.ContentGeneration);
+        var reader = await _client.OpenDeliveredRecipientFileAsync(_scope, attachment.Key, hint, expected,
+            slotPassphrase, _login, op.Token).ConfigureAwait(false);
+        try
+        {
+            lock (_gate)
+            {
+                op.Token.ThrowIfCancellationRequested();
+                if (!_disposed && attachment.Revision == _revision) return reader;
+            }
+        }
+        catch { reader.Dispose(); throw; }
+        reader.Dispose();
+        return null;
+    }
+
     private sealed record VerifiedAttachment(V8CertifiedRecipientVolume Volume, V8ReceivedKey Key, long Revision);
 
     private async Task<VerifiedAttachment?> ReadVerifiedAttachmentAsync(Guid volumeId, V8VerifiedSlotOwner trustedOwner,

@@ -1011,6 +1011,9 @@ public sealed partial class V8OwnerVolumeEndpointTests
                             Assert.Equal(second, output);
                             Assert.Equal(SHA256.HashData(second), SHA256.HashData(output));
                         }
+                        await VerifyMobileReceivedPreviewAsync(origin, otherToken, deployment, recipientPin, ownerPin,
+                            ownerEnrollment.Card, slotId, file.FileId, anotherFile.FileId,
+                            System.Text.Encoding.UTF8.GetString(slotPassword), second, NewHandler);
                         byte[] otherMetadata = verifiedBytes.ToArray();
                         otherMetadata[0] ^= 1;
                         await Assert.ThrowsAsync<InvalidDataException>(() => receiverSession.OpenRecipientPinnedFileAsync(

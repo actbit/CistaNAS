@@ -103,6 +103,108 @@ public sealed partial class V8OwnerVolumeEndpointTests
         Assert.Empty(vm.CertifiedReceivedVolume);
     }
 
+    private static async Task VerifyMobileReceivedPreviewAsync(Uri origin, string token, Guid deployment,
+        V8SlotSignerPin recipient, V8SlotSignerPin owner, V8ContactIdentityCard ownerCard,
+        Guid slotId, Guid fileId, Guid unsignedFileId, string password, byte[] expected, Func<HttpMessageHandler> transport)
+    {
+        using var heldProof = new HoldMobileReceivedProof(transport());
+        using var mobile = new AppServices(new MemorySecureKeyStore(), new MemoryAppSettings(), new RecordingFileViewer());
+        mobile.Session.ConfigureServer(origin.AbsoluteUri);
+        mobile.Session.SetToken(token);
+        using var vm = new V8ReceiverSlotsViewModel(mobile, () =>
+            new V8EnrollmentSession(mobile.Session, origin, mobile.Session.AuthenticationVersion,
+                new CistaNasV8SigningIdentityClient(origin, token, heldProof)));
+        var ready = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        vm.PropertyChanged += (_, e) =>
+        {
+            if (e.PropertyName == nameof(vm.IsBusy) && !vm.IsBusy) ready.TrySetResult();
+        };
+        mobile.Navigation.NavigateToRoot(vm);
+        await ready.Task.WaitAsync(TimeSpan.FromSeconds(15));
+        Assert.True(vm.Available, vm.Error);
+        vm.SelfDeployment = deployment.ToString("D");
+        vm.SelfAccount = recipient.UserId;
+        vm.SelfFingerprint = recipient.Fingerprint;
+        await vm.ConfirmSelfCommand.ExecuteAsync(null);
+        var slot = Assert.Single(vm.Slots, x => x.SlotId == slotId);
+        await vm.ShowReceivedVolumesCommand.ExecuteAsync(slot);
+        vm.SelectedReceivedVolume = Assert.Single(vm.ReceivedVolumes);
+        vm.ReceivedOwnerAccount = owner.UserId;
+        vm.ReceivedOwnerFingerprint = owner.Fingerprint;
+        vm.ReceivedOwnerCard = JsonSerializer.Serialize(ownerCard, new JsonSerializerOptions(JsonSerializerDefaults.Web));
+        await vm.CertifyReceivedVolumeCommand.ExecuteAsync(null);
+        Assert.True(vm.HasCertifiedSelection, vm.Error);
+        await vm.RefreshReceivedFilesCommand.ExecuteAsync(null);
+
+        vm.SelectedReceivedFile = Assert.Single(vm.ReceivedFiles, row => row.FileId == unsignedFileId);
+        vm.ReceivedPreviewPassword = password;
+        await vm.OpenReceivedPreviewCommand.ExecuteAsync(null);
+        Assert.False(vm.HasReceivedPreview);
+        Assert.Empty(vm.ReceivedPreviewPassword);
+        Assert.Empty(vm.ReceivedPreview);
+        Assert.Equal(0, heldProof.ChunkRequests);
+
+        var row = Assert.Single(vm.ReceivedFiles, candidate => candidate.FileId == fileId);
+        Assert.Equal(2L, row.Generation);
+        vm.SelectedReceivedFile = row;
+        vm.ReceivedPreviewPassword = password + "!";
+        await vm.OpenReceivedPreviewCommand.ExecuteAsync(null);
+        Assert.False(vm.HasReceivedPreview);
+        Assert.Empty(vm.ReceivedPreviewPassword);
+        Assert.Empty(vm.ReceivedPreview);
+        Assert.Equal(0, heldProof.ChunkRequests);
+
+        vm.ReceivedPreviewPassword = password;
+        await vm.OpenReceivedPreviewCommand.ExecuteAsync(null);
+        Assert.True(vm.HasReceivedPreview, vm.Error ?? vm.ReceivedPreviewStatus);
+        Assert.Equal(System.Text.Encoding.UTF8.GetString(expected), vm.ReceivedPreview);
+        Assert.Empty(vm.ReceivedPreviewPassword);
+        Assert.Equal(2, heldProof.ChunkRequests);
+        vm.ClearReceivedPreviewCommand.Execute(null);
+        Assert.False(vm.HasReceivedPreview);
+        Assert.Empty(vm.ReceivedPreview);
+
+        heldProof.HoldNext = true;
+        vm.ReceivedPreviewPassword = password;
+        var stale = vm.OpenReceivedPreviewCommand.ExecuteAsync(null);
+        try
+        {
+            await heldProof.Entered.Task.WaitAsync(TimeSpan.FromSeconds(15));
+            mobile.Navigation.NavigateToRoot(new ConnectViewModel(mobile));
+        }
+        finally { heldProof.Release.TrySetResult(); }
+        await stale;
+        Assert.Equal(2, heldProof.ChunkRequests);
+        Assert.False(vm.HasReceivedPreview);
+        Assert.Empty(vm.ReceivedPreview);
+        Assert.Empty(vm.ReceivedPreviewPassword);
+        Assert.Null(vm.SelectedReceivedFile);
+    }
+
+    private sealed class HoldMobileReceivedProof(HttpMessageHandler inner) : DelegatingHandler(inner)
+    {
+        public bool HoldNext { get; set; }
+        public int ChunkRequests { get; private set; }
+        public TaskCompletionSource Entered { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public TaskCompletionSource Release { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
+        {
+            string path = request.RequestUri?.AbsolutePath ?? "";
+            if (path.Contains("/chunks/", StringComparison.Ordinal)) ChunkRequests++;
+            var response = await base.SendAsync(request, ct);
+            if (!HoldNext || !path.EndsWith("/owner-proof", StringComparison.Ordinal)) return response;
+            HoldNext = false;
+            try
+            {
+                response.EnsureSuccessStatusCode();
+                Entered.TrySetResult();
+                await Release.Task.WaitAsync(TimeSpan.FromSeconds(20));
+                return response;
+            }
+            catch { response.Dispose(); throw; }
+        }
+    }
+
     private sealed class HoldMobileReceivedEnvelope(HttpMessageHandler inner) : DelegatingHandler(inner)
     {
         public bool HoldNext { get; set; }
