@@ -10,7 +10,7 @@ using CistaNAS.Shared.Crypto.V8;
 namespace CistaNAS.Client.Views;
 
 /// <summary>Owner share dialog for an already authenticated, eligible V8 session.
-/// No product launcher is registered while owner endpoints are dormant.</summary>
+/// A launcher may pin a previously verified owner and explicitly selected volume.</summary>
 public partial class V8OwnerShareWindow : Window
 {
     private static readonly UTF8Encoding Utf8 = new(false, true);
@@ -53,6 +53,21 @@ public partial class V8OwnerShareWindow : Window
         {
             if (!_closedToken.IsCancellationRequested) Close();
         }));
+    }
+
+    internal V8OwnerShareWindow(CistaNasV8SigningIdentityClient client, V8OwnSigningIdentity identity,
+        CancellationToken loginLifetime, V8OwnerVolumesSession verifiedOwner, Guid selectedVolume)
+        : this(client, identity, loginLifetime)
+    {
+        loginLifetime.ThrowIfCancellationRequested();
+        if (selectedVolume == Guid.Empty || verifiedOwner.DeploymentId != identity.DeploymentId
+            || !string.Equals(verifiedOwner.OwnerId, identity.UserId, StringComparison.Ordinal))
+            throw new ArgumentException("An independently pinned owned volume selection is required.");
+        Deployment.Text = verifiedOwner.DeploymentId.ToString("D");
+        SelfId.Text = verifiedOwner.OwnerId;
+        SelfFingerprint.Text = verifiedOwner.Pin.Fingerprint;
+        VolumeId.Text = selectedVolume.ToString("D");
+        Deployment.IsReadOnly = SelfId.IsReadOnly = SelfFingerprint.IsReadOnly = VolumeId.IsReadOnly = true;
     }
 
     protected override void OnClosed(EventArgs e)

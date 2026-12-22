@@ -17,8 +17,9 @@
                     <Button x:Name="Refresh" Content="最初のページ" Click="Reload" />
                     <Button x:Name="Next" Content="次のページ" Click="More" IsEnabled="False" />
                 </StackPanel>
-                <ListBox x:Name="VolumeIds" Height="116" SelectionMode="Single" />
-                <Button x:Name="OpenSave" Content="選択したボリュームにファイルを追加" Click="OpenSelected" />
+                <ListBox x:Name="VolumeIds" Height="116" SelectionMode="Single" SelectionChanged="SelectedVolumeChanged" />
+                <Button x:Name="OpenSave" Content="選択したボリュームにファイルを追加" Click="OpenSelected" IsEnabled="False" />
+                <Button x:Name="OpenShare" Content="選択したボリュームを共有" Click="ShareSelected" IsEnabled="False" />
                 <Separator />
                 <TextBlock FontWeight="Bold" Text="新規ボリューム" />
                 <TextBox x:Name="NewPassword" PasswordChar="*" MaxLength="1024" Watermark="新しいボリュームパスワード" />
