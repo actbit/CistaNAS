@@ -123,10 +123,12 @@ jobs:
                       var lifetime = (ISingleViewApplicationLifetime)Avalonia.Application.Current!.ApplicationLifetime!;
                       stage = "actual-https-login";
                       services.Session.ConfigureServer("https://localhost:25443/");
-                      services.Session.SetToken(await services.Session.Api.LoginAsync("admin", Input("qaAccount")));
+                      var login = new LoginViewModel(services) { Username = "admin", Password = Input("qaAccount") };
+                      services.Navigation.NavigateToRoot(login);
+                      await login.LoginCommand.ExecuteAsync(null);
+                      Check(login.Error is null);
                       stage = "launch-from-normal-volumes";
-                      var landing = new VolumesViewModel(services);
-                      services.Navigation.NavigateToRoot(landing);
+                      var landing = (VolumesViewModel)services.Navigation.Current!;
                       await Wait(() => !landing.IsBusy);
                       static void Click(Control host, string caption)
                       {
@@ -142,12 +144,14 @@ jobs:
                       create.Password = password;
                       create.PasswordConfirm = password;
                       create.IsE2ee = true;
+                      stage = "create-personal-volume";
                       await create.CreateCommand.ExecuteAsync(null);
                       Check(create.Error is null);
                       await Wait(() => !landing.IsBusy && landing.Volumes.Any(x => x.Name == "qacancel"));
                       var volume = landing.Volumes.Single(x => x.Name == "qacancel");
                       landing.OpenVolumeCommand.Execute(volume);
                       landing.MountPassword = password;
+                      stage = "mount-personal-volume";
                       await landing.ConfirmMountCommand.ExecuteAsync(null);
                       Check(landing.Error is null);
                       stage = "open-system-picker";
