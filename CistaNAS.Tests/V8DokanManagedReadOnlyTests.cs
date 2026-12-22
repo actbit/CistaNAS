@@ -37,6 +37,7 @@ namespace CistaNAS.Tests;
 using DokanNet;
 using DokanFileAccess = DokanNet.FileAccess;
 using CistaNAS.Client;
+using CistaNAS.Client.Api;
 
 public sealed class V8DokanManagedReadOnlyTests
 {
