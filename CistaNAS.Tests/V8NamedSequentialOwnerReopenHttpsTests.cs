@@ -39,6 +39,11 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
     public async Task OwnerOrdinaryPinnedReopensNamedSequentialFileAfterRestart()
     {
         bool native = Environment.GetEnvironmentVariable("CISTANAS_QA_SEQ_KERNEL") == "1";
+        Assert.False(native); // Measured non-native control only.
+        using var process = System.Diagnostics.Process.GetCurrentProcess();
+        var elapsed = System.Diagnostics.Stopwatch.StartNew();
+        void Mark(string phase) => Console.WriteLine(
+            $"V8_SEQ_INTERHOST_TIMING {phase} wall_ms={elapsed.Elapsed.TotalMilliseconds:F2} cpu_ms={process.TotalProcessorTime.TotalMilliseconds:F2}");
         const string owner = "named-sequential-owner", receiver = "named-sequential-receiver", filename = "received-large.bin";
         const string fixturePassword = "Synthetic-seq-Pass-17!";
         const long length = 5 * 1024 * 1024 + 19;
@@ -114,7 +119,8 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
             {
                 // Only the exact named file and prior generation are configured;
                 // the live owner client chooses save ID and length after listener startup.
-                await using var writing = BuildHttps(expected);
+                var writing = BuildHttps(expected);
+                await using var measuredWriter = new TimedDisposal(writing, Mark);
                 await writing.StartAsync();
                 using var wire = new LoseNamedFinalize(TrustLoopback());
                 using var ownerClient = new CistaNasV8SigningIdentityClient(Origin(writing), await LoginAsync(writing, owner), wire);
@@ -155,12 +161,17 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                     var delivery = ownerClient.PreparePasswordOwnerDelivery(ownerSession, volume, state, target,
                         volumePass, phrase, login.Token);
                     Assert.Equal(V8OwnerDeliveryResult.Shared, await ownerClient.SendOwnerDeliveryAsync(ownerSession, delivery));
+                    Mark("end-share");
                 }
                 finally { CryptographicOperations.ZeroMemory(group); }
             }
             {
+                Mark("next-build-enter");
                 await using var restarted = BuildHttps();
+                Mark("next-build-exit");
+                Mark("next-start-enter");
                 await restarted.StartAsync();
+                Mark("next-start-exit");
                 // Neither prior writer client nor private writer routes exist here.
                 using (var count = new CountOrdinaryOwnerBodyGets(TrustLoopback()))
                 using (var freshOwner = new CistaNasV8SigningIdentityClient(Origin(restarted),
@@ -366,6 +377,16 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
         finally { CryptographicOperations.ZeroMemory(pfx); }
     }
 
+
+    private sealed class TimedDisposal(WebApplication host, Action<string> mark) : IAsyncDisposable
+    {
+        public async ValueTask DisposeAsync()
+        {
+            mark("writer-dispose-enter");
+            try { await host.DisposeAsync(); }
+            finally { mark("writer-dispose-exit"); }
+        }
+    }
 
     private sealed class CountOrdinaryOwnerBodyGets(HttpMessageHandler inner) : DelegatingHandler(inner)
     {
