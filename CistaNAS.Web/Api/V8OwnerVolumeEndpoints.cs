@@ -18,7 +18,7 @@ internal static class V8OwnerVolumeEndpoints
     [JsonUnmappedMemberHandling(JsonUnmappedMemberHandling.Disallow)]
     internal sealed record CreateOwnerVolume(V8OwnerPasswordWrap PasswordWrap);
 
-    internal static void MapV8OwnerVolumes(this IEndpointRouteBuilder app, Guid deploymentId)
+    internal static void MapV8OwnerVolumes(this IEndpointRouteBuilder app, Guid deploymentId, bool readOnly = false)
     {
         if (deploymentId == Guid.Empty)
             throw new ArgumentException("A stable V8 deployment identity is required.", nameof(deploymentId));
@@ -56,7 +56,7 @@ internal static class V8OwnerVolumeEndpoints
             return Results.Ok(new { deploymentId, ownerId = owner.Id, volumeIds = page.VolumeIds, nextAfter = page.NextAfter });
         });
 
-        routes.MapPut("/{volumeId:guid}", async (Guid volumeId, CreateOwnerVolume? request,
+        if (!readOnly) routes.MapPut("/{volumeId:guid}", async (Guid volumeId, CreateOwnerVolume? request,
             UserManager<ApplicationUser> accounts, V8SigningIdentityRegistry signing,
             V8VolumeBootstrap bootstrap, HttpContext ctx) =>
         {

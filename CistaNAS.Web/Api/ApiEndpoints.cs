@@ -97,6 +97,28 @@ internal static class PathSanitizer
 /// </summary>
 public static class ApiEndpoints
 {
+    internal static void MapLogin(IEndpointRouteBuilder api)
+    {
+        api.MapPost("/auth/login", async (LoginRequest req, AuthService auth, CancellationToken ct) =>
+        {
+            try
+            {
+                var res = await auth.AuthenticateAsync(req.Username, req.Password, ct);
+                return res is null
+                    ? Results.Unauthorized()
+                    : Results.Ok(res);
+            }
+            catch (LoginLookupUnavailableException)
+            {
+                return Results.StatusCode(StatusCodes.Status503ServiceUnavailable);
+            }
+        })
+        .AllowAnonymous()
+        .RequireRateLimiting("auth")
+        .WithName("Login");
+    }
+
+
     private const string EntryConditionHeader = "X-Cista-Entry-Id";
 
     private static bool ParseEntryCondition(HttpContext ctx, out Guid? expected)
@@ -265,23 +287,7 @@ public static class ApiEndpoints
         .RequireRateLimiting("auth")
         .WithName("Setup");
 
-        api.MapPost("/auth/login", async (LoginRequest req, AuthService auth, CancellationToken ct) =>
-        {
-            try
-            {
-                var res = await auth.AuthenticateAsync(req.Username, req.Password, ct);
-                return res is null
-                    ? Results.Unauthorized()
-                    : Results.Ok(res);
-            }
-            catch (LoginLookupUnavailableException)
-            {
-                return Results.StatusCode(StatusCodes.Status503ServiceUnavailable);
-            }
-        })
-        .AllowAnonymous()
-        .RequireRateLimiting("auth")
-        .WithName("Login");
+        MapLogin(api);
 
         api.MapPost("/auth/change-password", async (ChangePasswordRequest req, HttpContext ctx, AuthService auth) =>
         {
