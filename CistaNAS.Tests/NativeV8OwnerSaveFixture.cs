@@ -89,28 +89,22 @@ internal static class NativeV8OwnerSaveFixture
             Assert.Equal(2, picks);
             File.Delete(sourcePath); // The actual selected stream was closed before confirmation.
 
+            var signer = Find<TextBox>("SigningPassword");
+            Assert.Equal('*', signer.PasswordChar);
+            signer.Text = "incorrect-communication-password";
+            await Click(send, () => status.Text?.Contains("署名用パスワードを確認", StringComparison.Ordinal) == true);
+            Assert.Empty(signer.Text ?? "");
+            Assert.Equal(0, handler.WriteRequests);
+
+            signer.Text = communicationPassword;
             await Click(send, () => retry.IsEnabled);
+            Assert.False(signer.IsVisible);
+            Assert.Empty(signer.Text ?? "");
             Assert.Equal(1, handler.Commits);
             Assert.Equal(1, handler.Admissions);
             Assert.Equal(2, handler.Chunks);
             Assert.False(pick.IsEnabled);
-
-            await Click(retry, () => status.Text?.Contains("署名は未確認", StringComparison.Ordinal) == true);
-            var signer = Find<TextBox>("SigningPassword");
-            var proof = Find<Button>("PublishProof");
-            Assert.Equal('*', signer.PasswordChar);
-            Assert.False(pick.IsEnabled);
-            signer.Text = "incorrect-communication-password";
-            await Click(proof, () => status.Text?.Contains("署名用パスワードを確認", StringComparison.Ordinal) == true);
-            Assert.Empty(signer.Text ?? "");
-            Assert.Equal(0, handler.Proofs);
-            signer.Text = communicationPassword;
-            await Click(proof, () => status.Text?.Contains("同じ署名だけ", StringComparison.Ordinal) == true);
-            Assert.False(signer.IsVisible);
-            Assert.Empty(signer.Text ?? "");
-            Assert.Equal(1, handler.Proofs);
-            await Click(proof, () => status.Text?.Contains("共有用署名の保存を確認", StringComparison.Ordinal) == true);
-            Assert.Equal(2, handler.Proofs);
+            await Click(retry, () => status.Text?.Contains("共有用署名の保存を確認", StringComparison.Ordinal) == true);
             Assert.Equal(2, handler.Commits);
             Assert.Equal(1, handler.Admissions);
             Assert.Equal(2, handler.Chunks);
@@ -130,27 +124,13 @@ internal static class NativeV8OwnerSaveFixture
         public int WriteRequests => Admissions + Chunks + Commits;
         public Guid? FileId { get; private set; }
         private byte[]? _firstCommit;
-        private byte[]? _firstProof;
-        public int Proofs { get; private set; }
 
         protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
         {
             string? path = request.RequestUri?.AbsolutePath;
-            if (request.Method == HttpMethod.Put && path?.EndsWith("/owner-proof", StringComparison.Ordinal) == true)
-            {
-                byte[] proof = await request.Content!.ReadAsByteArrayAsync(ct);
-                var receipt = await base.SendAsync(request, ct);
-                Assert.Equal(HttpStatusCode.NoContent, receipt.StatusCode);
-                if (++Proofs == 1)
-                {
-                    _firstProof = proof;
-                    receipt.Dispose();
-                    throw new HttpRequestException("Synthetic reply loss after the real proof write.");
-                }
-                Assert.Equal(_firstProof, proof);
-                return receipt;
-            }
-            if (path?.Contains("/saves/", StringComparison.Ordinal) != true) return await base.SendAsync(request, ct);
+            if (path?.EndsWith("/owner-proof", StringComparison.Ordinal) == true)
+                throw new InvalidOperationException("Atomic save may not make a separate proof request.");
+            if (path?.Contains("/signed-saves/", StringComparison.Ordinal) != true) return await base.SendAsync(request, ct);
             if (path.EndsWith("/admission", StringComparison.Ordinal)) Interlocked.Increment(ref _admissions);
             if (path.Contains("/chunks/", StringComparison.Ordinal)) Interlocked.Increment(ref _chunks);
             if (!path.EndsWith("/commit", StringComparison.Ordinal)) return await base.SendAsync(request, ct);

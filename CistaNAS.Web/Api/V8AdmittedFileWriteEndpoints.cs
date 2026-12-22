@@ -30,23 +30,41 @@ internal static class V8AdmittedFileWriteEndpoints
             => new(scope, saveId, ExpectedGeneration, CiphertextLengths, EncryptedMetadata, Dek);
     }
 
+    private sealed record SignedSavePlan(long ExpectedGeneration, int[] CiphertextLengths,
+        byte[] EncryptedMetadata, V8FileDekRecord Dek, V8ConferredFileProof OwnerProof)
+    {
+        internal V8AdmissionPlan? Bind(V8FileDekContext scope, Guid saveId)
+            => OwnerProof is null ? null : new(scope, saveId, ExpectedGeneration, CiphertextLengths,
+                EncryptedMetadata, Dek, OwnerProof);
+    }
+
+    private sealed record SignedCommitRequest(SignedSavePlan Plan, V8StagedObjectReference[] Chunks);
     internal sealed record CommitRequest(SavePlan Plan, V8StagedObjectReference[] Chunks);
     internal sealed record CommitReceipt(long Generation, bool Replay);
 
     internal static void MapV8AdmittedFileWrites(this IEndpointRouteBuilder app, Guid deploymentId, IStorageProvider storage)
+        => MapAdmittedWrites(app, deploymentId, storage, signed: false);
+
+    internal static void MapV8SignedAdmittedFileWrites(this IEndpointRouteBuilder app, Guid deploymentId, IStorageProvider storage)
+        => MapAdmittedWrites(app, deploymentId, storage, signed: true);
+
+    private static void MapAdmittedWrites(IEndpointRouteBuilder app, Guid deploymentId, IStorageProvider storage, bool signed)
     {
         if (deploymentId == Guid.Empty || !storage.SupportsImmutableCreate)
             throw new ArgumentException("A V8 deployment and immutable store are required.");
-        app.MapMethods("/api/v8/owner/volumes/file-save-capability", [HttpMethods.Head], (HttpContext ctx) =>
+        app.MapMethods("/api/v8/owner/volumes/" + (signed ? "signed-file-save-capability" : "file-save-capability"),
+            [HttpMethods.Head], (HttpContext ctx) =>
         {
             ctx.Response.Headers.CacheControl = "no-store";
-            ctx.Response.Headers["X-CistaNAS-V8-Owner-Save-Capability"] = "owner-save-v1";
+            if (signed && !ctx.Request.IsHttps) return Results.BadRequest();
+            ctx.Response.Headers["X-CistaNAS-V8-Owner-Save-Capability"] = signed ? "owner-save-v2-signed" : "owner-save-v1";
             return Results.NoContent();
         })
             .RequireAuthorization(new AuthorizeAttribute { AuthenticationSchemes = JwtBearerDefaults.AuthenticationScheme })
             .RequireRateLimiting("api");
 
-        var routes = app.MapGroup("/api/v8/owner/volumes/{volumeId:guid}/files/{fileId:guid}/saves/{saveId:guid}")
+        var routes = app.MapGroup("/api/v8/owner/volumes/{volumeId:guid}/files/{fileId:guid}/"
+            + (signed ? "signed-saves" : "saves") + "/{saveId:guid}")
             .RequireAuthorization(new AuthorizeAttribute { AuthenticationSchemes = JwtBearerDefaults.AuthenticationScheme })
             .RequireRateLimiting("api");
 
@@ -54,9 +72,11 @@ internal static class V8AdmittedFileWriteEndpoints
             HttpContext ctx, UserManager<ApplicationUser> users, AppDbContext db) =>
             RunAsync(ctx, users, db, new(deploymentId, volumeId, fileId, epoch), saveId, async (writer, owner, scope, ct) =>
             {
-                var plan = await ReadJsonAsync<SavePlan>(ctx.Request, ct);
+                var plan = signed
+                    ? (await ReadJsonAsync<SignedSavePlan>(ctx.Request, ct))?.Bind(scope, saveId)
+                    : (await ReadJsonAsync<SavePlan>(ctx.Request, ct))?.Bind(scope, saveId);
                 return plan is null ? Results.BadRequest()
-                    : AdmissionResponse(await writer.BeginAsync(plan.Bind(scope, saveId), owner, ct));
+                    : AdmissionResponse(await writer.BeginAsync(plan, owner, ct));
             }));
 
         routes.MapPut("/chunks/{ordinal:int}", (Guid volumeId, Guid fileId, Guid saveId, int epoch, int ordinal,
@@ -79,9 +99,22 @@ internal static class V8AdmittedFileWriteEndpoints
             HttpContext ctx, UserManager<ApplicationUser> users, AppDbContext db) =>
             RunAsync(ctx, users, db, new(deploymentId, volumeId, fileId, epoch), saveId, async (writer, owner, scope, ct) =>
             {
-                var request = await ReadJsonAsync<CommitRequest>(ctx.Request, ct);
-                if (request?.Plan is not { } plan || request.Chunks is not { } chunks) return Results.BadRequest();
-                var result = await writer.PublishAsync(plan.Bind(scope, saveId), owner, new(saveId, chunks), ct);
+                V8AdmissionPlan? plan;
+                V8StagedObjectReference[]? chunks;
+                if (signed)
+                {
+                    var request = await ReadJsonAsync<SignedCommitRequest>(ctx.Request, ct);
+                    plan = request?.Plan?.Bind(scope, saveId);
+                    chunks = request?.Chunks;
+                }
+                else
+                {
+                    var request = await ReadJsonAsync<CommitRequest>(ctx.Request, ct);
+                    plan = request?.Plan?.Bind(scope, saveId);
+                    chunks = request?.Chunks;
+                }
+                if (plan is null || chunks is null) return Results.BadRequest();
+                var result = await writer.PublishAsync(plan, owner, new(saveId, chunks), ct);
                 return result.Status switch
                 {
                     V8DescriptorWriteResult.Written or V8DescriptorWriteResult.AlreadyWritten

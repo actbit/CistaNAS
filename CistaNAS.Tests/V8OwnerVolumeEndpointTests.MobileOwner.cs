@@ -106,29 +106,22 @@ public sealed partial class V8OwnerVolumeEndpointTests
         Assert.True(vm.HasFileDraft, vm.FileStatus);
         Assert.Empty(vm.FilePassword);
         Assert.Equal((0, 0, 0), (observed.Admissions, observed.Chunks, observed.Commits));
+        vm.FileSigningPassword = "wrong-synthetic-communication-password";
+        await vm.SaveFileCommand.ExecuteAsync(null);
+        Assert.True(vm.HasFileDraft);
+        Assert.True(vm.NeedsFileSigningPassword);
+        Assert.Empty(vm.FileSigningPassword);
+        Assert.Equal((0, 0, 0), (observed.Admissions, observed.Chunks, observed.Commits));
+        vm.FileSigningPassword = System.Text.Encoding.UTF8.GetString(communicationPassword);
         await vm.SaveFileCommand.ExecuteAsync(null);
         Assert.True(vm.HasFileDraft, vm.FileStatus);
+        Assert.False(vm.NeedsFileSigningPassword);
+        Assert.Empty(vm.FileSigningPassword);
         Assert.Equal((1, 2, 1), (observed.Admissions, observed.Chunks, observed.Commits));
         await vm.SaveFileCommand.ExecuteAsync(null);
         Assert.False(vm.HasFileDraft, vm.FileStatus);
-        Assert.Equal((1, 2, 2), (observed.Admissions, observed.Chunks, observed.Commits));
-        Assert.True(vm.HasFileAwaitingProof);
-        Assert.Contains("署名は未確認", vm.FileStatus);
-        vm.FileSigningPassword = "wrong-synthetic-communication-password";
-        await vm.PublishFileProofCommand.ExecuteAsync(null);
-        Assert.Empty(vm.FileSigningPassword);
-        Assert.True(vm.NeedsFileSigningPassword);
-        Assert.Equal(0, observed.Proofs);
-        vm.FileSigningPassword = System.Text.Encoding.UTF8.GetString(communicationPassword);
-        await vm.PublishFileProofCommand.ExecuteAsync(null);
-        Assert.Empty(vm.FileSigningPassword);
-        Assert.True(vm.HasFileAwaitingProof);
-        Assert.False(vm.NeedsFileSigningPassword);
-        Assert.Equal(1, observed.Proofs);
-        await vm.PublishFileProofCommand.ExecuteAsync(null);
-        Assert.False(vm.HasFileAwaitingProof, vm.FileStatus);
         Assert.Contains("共有用署名の保存を確認", vm.FileStatus);
-        Assert.Equal((1, 2, 2, 2), (observed.Admissions, observed.Chunks, observed.Commits, observed.Proofs));
+        Assert.Equal((1, 2, 2), (observed.Admissions, observed.Chunks, observed.Commits));
         var fileId = Assert.IsType<Guid>(observed.FileId);
         byte[] readPassword = System.Text.Encoding.UTF8.GetBytes(password);
         try
@@ -233,8 +226,6 @@ public sealed partial class V8OwnerVolumeEndpointTests
         public Guid? VolumeId { get; private set; }
         private byte[]? _initial;
         private byte[]? _commit;
-        private byte[]? _proof;
-        public int Proofs { get; private set; }
         public bool HideSaveCapability { get; set; }
         public int Admissions { get; private set; }
         public int Chunks { get; private set; }
@@ -244,9 +235,9 @@ public sealed partial class V8OwnerVolumeEndpointTests
         {
             var path = request.RequestUri?.AbsolutePath;
             if (HideSaveCapability && request.Method == HttpMethod.Head
-                && path?.EndsWith("/file-save-capability", StringComparison.Ordinal) == true)
+                && path?.EndsWith("/signed-file-save-capability", StringComparison.Ordinal) == true)
                 return new HttpResponseMessage(HttpStatusCode.NotFound);
-            if (path?.Contains("/saves/", StringComparison.Ordinal) == true)
+            if (path?.Contains("/signed-saves/", StringComparison.Ordinal) == true)
             {
                 var result = await base.SendAsync(request, ct);
                 if (path.EndsWith("/admission", StringComparison.Ordinal)) Admissions++;
@@ -265,20 +256,8 @@ public sealed partial class V8OwnerVolumeEndpointTests
                 Assert.Equal(_commit, commitBytes);
                 return result;
             }
-            if (request.Method == HttpMethod.Put && path?.EndsWith("/owner-proof", StringComparison.Ordinal) == true)
-            {
-                byte[] proof = await request.Content!.ReadAsByteArrayAsync(ct);
-                var result = await base.SendAsync(request, ct);
-                Assert.Equal(HttpStatusCode.NoContent, result.StatusCode);
-                if (++Proofs == 1)
-                {
-                    _proof = proof;
-                    result.Dispose();
-                    throw new HttpRequestException("Synthetic loss of the confirmed proof HTTP204.");
-                }
-                Assert.Equal(_proof, proof);
-                return result;
-            }
+            if (path?.EndsWith("/owner-proof", StringComparison.Ordinal) == true)
+                throw new InvalidOperationException("Atomic save may not make a separate proof request.");
             if (request.Method != HttpMethod.Put || path?.StartsWith("/api/v8/owner/volumes/", StringComparison.Ordinal) != true)
                 return await base.SendAsync(request, ct);
             var id = Guid.Parse(path.Split('/')[^1]);
