@@ -1,4 +1,6 @@
 using System.Collections.ObjectModel;
+using System.Security.Cryptography;
+using System.Text;
 using System.Text.Json;
 using CistaNAS.Client.Api;
 using CistaNAS.Mobile.Core.Services;
@@ -15,6 +17,8 @@ public sealed partial class V8ReceiverSlotsViewModel
     private V8CertifiedRecipientVolume? _certifiedSelection;
     private V8VerifiedSlotOwner? _certifiedOwner;
     private int? _nextReceivedFileOffset;
+    private long _minimumNamedCatalogRevision;
+    [ObservableProperty] private string _receivedNamePassword = "";
     public ObservableCollection<V8ReceivedFileCandidateRow> ReceivedFiles { get; } = [];
     [ObservableProperty] private bool _hasCertifiedSelection;
     [ObservableProperty] private bool _hasNextReceivedFilePage;
@@ -45,6 +49,8 @@ public sealed partial class V8ReceiverSlotsViewModel
         _certifiedSelection = null;
         _certifiedOwner = null;
         _nextReceivedFileOffset = null;
+        _minimumNamedCatalogRevision = 0;
+        ReceivedNamePassword = "";
         HasCertifiedSelection = HasNextReceivedFilePage = false;
         ClearReceivedFileSelection();
         ReceivedFiles.Clear();
@@ -142,6 +148,66 @@ public sealed partial class V8ReceiverSlotsViewModel
         });
     });
 
+
+    [RelayCommand]
+    private Task LoadVerifiedReceivedNamesAsync(CancellationToken ct) => RunSessionBusyAsync(async () =>
+    {
+        if (_scope is not { } scope || _discovery is not { } discovery ||
+            _certifiedSelection is not { } volume || _certifiedOwner is not { } owner) return;
+        using var operation = BeginOperation(app, ct);
+        using var stop = CancellationTokenSource.CreateLinkedTokenSource(operation.Cancellation, scope.Cancellation);
+        long revision = _receivedInputRevision;
+        byte[] password = [];
+        try
+        {
+            try
+            {
+                if (ReceivedNamePassword.Length is > 0 and <= 256)
+                    password = Encoding.UTF8.GetBytes(ReceivedNamePassword);
+            }
+            finally { ReceivedNamePassword = ""; }
+            operation.Commit(() =>
+            {
+                scope.EnsureCurrent();
+                _nextReceivedFileOffset = null;
+                HasNextReceivedFilePage = false;
+                ClearReceivedFileSelection();
+                ReceivedFiles.Clear();
+                ReceivedFileStatus = "";
+            });
+            if (password.Length == 0) throw new InvalidDataException();
+            var names = await discovery.ListCertifiedVolumeNamesAsync(volume, owner, password, _minimumNamedCatalogRevision, stop.Token);
+            operation.Commit(() =>
+            {
+                scope.EnsureCurrent();
+                if (revision != _receivedInputRevision || !ReferenceEquals(_discovery, discovery)) return;
+                if (names is null)
+                {
+                    ReceivedFileStatus = "この共有の署名付きファイル名を取得できません。";
+                    return;
+                }
+                _minimumNamedCatalogRevision = names.CatalogRevision;
+                foreach (var named in names.Entries)
+                    if (named is { FileScope: { } file, VerifiedMetadata: not null })
+                        ReceivedFiles.Add(new(file.File.FileId, file.ContentGeneration)
+                        {
+                            VerifiedName = named, CatalogRevision = names.CatalogRevision,
+                        });
+                ReceivedFileStatus = ReceivedFiles.Count > 0
+                    ? "所有者の署名を照合済みのファイル名です。"
+                    : "照合できるファイルはありません。";
+            });
+        }
+        catch (OperationCanceledException) { }
+        catch (Exception ex) when (ex is InvalidDataException or ArgumentException or CryptographicException
+            or HttpRequestException or IOException or InvalidOperationException)
+        {
+            if (!stop.IsCancellationRequested && scope.IsCurrent && revision == _receivedInputRevision)
+                operation.Commit(() => ReceivedFileStatus = "署名付きファイル名を開けません。受け取り用パスワードを確認してください。");
+        }
+        finally { CryptographicOperations.ZeroMemory(password); }
+    });
+
     [RelayCommand]
     private Task RefreshReceivedFilesAsync(CancellationToken ct) => RunSessionBusyAsync(() => LoadFilesAsync(0, ct));
 
@@ -186,7 +252,9 @@ public sealed partial class V8ReceiverSlotsViewModel
 
 public sealed record V8ReceivedFileCandidateRow(Guid FileId, long Generation)
 {
-    public string Label => $"{FileId:D} / 世代 {Generation}";
+    internal V8VerifiedNamespaceEntry? VerifiedName { get; init; }
+    internal long CatalogRevision { get; init; }
+    public string Label => VerifiedName?.RelativePath ?? $"{FileId:D} / 世代 {Generation}";
 }
 
 public sealed record V8ReceivedVolumeRow(Guid VolumeId, string OwnerId, int KeyEpoch);
