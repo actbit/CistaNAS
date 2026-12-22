@@ -812,7 +812,7 @@ public sealed partial class V8OwnerVolumeEndpointTests
                 NewHandler, System.Text.Encoding.UTF8.GetString(password), ownerFiles);
 
             await VerifyMobileReceivedSlotAsync(origin, otherToken, deployment, recipientPin, ownerPin,
-                ownerEnrollment.Card, slotId, volume, file.FileId, NewHandler);
+                ownerEnrollment.Card, slotId, volume, file.FileId, anotherFile.FileId, NewHandler);
 
             using (var observed = new ObserveV8DiscoveryFixtureRequests(NewHandler()))
             using (var receiverSession = new CistaNasV8SigningIdentityClient(origin, otherToken, observed))

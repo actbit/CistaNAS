@@ -10,7 +10,7 @@ public sealed partial class V8OwnerVolumeEndpointTests
 {
     private static async Task VerifyMobileReceivedSlotAsync(Uri origin, string token, Guid deployment,
         V8SlotSignerPin recipient, V8SlotSignerPin owner, V8ContactIdentityCard ownerCard,
-        Guid slotId, Guid volumeId, Guid expectedFileId, Func<HttpMessageHandler> transport)
+        Guid slotId, Guid volumeId, Guid expectedFileId, Guid anotherFileId, Func<HttpMessageHandler> transport)
     {
         using var heldEnvelope = new HoldMobileReceivedEnvelope(transport());
         using var observed = new ObserveV8DiscoveryFixtureRequests(heldEnvelope);
@@ -66,7 +66,9 @@ public sealed partial class V8OwnerVolumeEndpointTests
         Assert.Equal(1, observed.EnvelopeRequests);
         Assert.True(vm.HasCertifiedSelection);
         await vm.RefreshReceivedFilesCommand.ExecuteAsync(null);
-        Assert.Equal(new V8ReceivedFileCandidateRow(expectedFileId, 1), Assert.Single(vm.ReceivedFiles));
+        Assert.Equal(2, vm.ReceivedFiles.Count);
+        Assert.Contains(new V8ReceivedFileCandidateRow(expectedFileId, 1), vm.ReceivedFiles);
+        Assert.Contains(new V8ReceivedFileCandidateRow(anotherFileId, 1), vm.ReceivedFiles);
         Assert.Contains("未照合", vm.ReceivedFileStatus);
         Assert.Equal(2, observed.EnvelopeRequests);
         heldEnvelope.HoldNext = true;
