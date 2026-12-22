@@ -1,116 +1,23 @@
-name: Managed Android provider read failure
+name: Focused managed provider-read regression
 on:
   push:
     branches: [qa/managed-android-provider-read]
 permissions:
   contents: read
 jobs:
-  focused-profile-tests:
+  provider-read:
     runs-on: windows-latest
     timeout-minutes: 16
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          ref: 2a8802e617f02952b09b51c540d1603659f18840
+          ref: a9502af1e80165938538650f8accf9527d6ee7fc
           persist-credentials: false
       - uses: actions/setup-dotnet@a98b56852c35b8e3190ac28c8c2271da59106c68
         with:
           global-json-file: global.json
-      - name: Verify original test and bounded managed product ViewModel scenarios
-        shell: bash
+      - shell: pwsh
         run: |
-          set -euo pipefail
-          test "$(git rev-parse HEAD)" = "2a8802e617f02952b09b51c540d1603659f18840"
-          PYTHONUTF8=1 python3 - <<'PY'
-          from pathlib import Path
-          p=Path('CistaNAS.Tests/MobileServerProfilesTests.cs')
-          s=p.read_text(encoding='utf-8')
-          marker='    private sealed class Handler('
-          assert s.count(marker)==1
-          add=r'''
-          
-              [Theory]
-              [InlineData(false)]
-              [InlineData(true)]
-              public async Task E2E211ProviderStopsReadingAfterSuccessfulSelection(bool providerCancellation)
-              {
-                  const string origin="https://127.0.0.1:25443", vol="qa-volume", pending="file-new-pending";
-                  using var deadline=new CancellationTokenSource(TimeSpan.FromSeconds(15));
-                  var traffic=new System.Collections.Concurrent.ConcurrentQueue<(string path,HttpMethod method)>();
-                  byte[] key=new byte[32];
-                  byte[] oldBytes=System.Text.Encoding.UTF8.GetBytes("independent generated old bytes");
-                  var objects=new Dictionary<string,byte[]> { ["file-old"]=oldBytes.ToArray() };
-                  string OldHash()=>Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(objects["file-old"]));
-                  string expectedHash=OldHash();
-                  var source=new InterruptedProviderStream(providerCancellation);
-                  var encryptedOld=CistaNAS.Shared.Crypto.E2eeCrypto.EncryptFilename("old.txt",key);
-                  using var app=new AppServices(new MemorySecureKeyStore(),new MemoryAppSettings(),new RecordingFileViewer(),new Handler((r,_)=>
-                  {
-                      var p=r.RequestUri!.AbsolutePath;
-                      traffic.Enqueue((p,r.Method));
-                      object body;
-                      if(r.Method==HttpMethod.Get)
-                          body=new { files=new [] { new { fileId="file-old", encryptedName=encryptedOld } },directories=Array.Empty<object>(),revision=0 };
-                      else if(p.EndsWith("/create-file",StringComparison.Ordinal))
-                      {
-                          objects.Add(pending,[]);
-                          body=new { fileId=pending,writeLeaseToken="lease-synthetic",uploadPending=true };
-                      }
-                      else if(r.Method==HttpMethod.Delete && p.EndsWith("/files/"+pending,StringComparison.Ordinal))
-                      {
-                          objects.Remove(pending);
-                          body=new { ok=true };
-                      }
-                      else if(r.Method==HttpMethod.Delete && p.EndsWith("/write-lease",StringComparison.Ordinal))
-                          body=new { ok=true };
-                      else
-                          return Task.FromResult(new HttpResponseMessage(HttpStatusCode.BadRequest));
-                      return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK) { Content=JsonContent.Create(body) });
-                  }));
-                  app.Session.ConfigureServer(origin);
-                  app.Session.SetToken("synthetic-token");
-                  app.E2ee.StoreKey(vol,key,4096);
-                  var vm=new FileBrowserViewModel(app,new CistaNAS.Client.Api.VolumeListItem {Name=vol,EncryptionMode="e2ee"});
-                  bool selected=false;
-                  await vm.PickAndUploadAsync(() =>
-                  {
-                      selected=true;
-                      return Task.FromResult<FileBrowserViewModel.UploadSource?>(new("new.txt",32,()=>source));
-                  },deadline.Token).WaitAsync(deadline.Token);
-                  Assert.True(selected);
-                  Assert.Equal(1,source.Attempts);
-                  Assert.False(source.CallerWasCancelled);
-                  Assert.False(source.CanRead);
-                  Assert.False(vm.IsBusy);
-                  Assert.Contains(traffic,x=>x.path.EndsWith("/files/"+pending,StringComparison.Ordinal) && x.method==HttpMethod.Delete);
-                  Assert.DoesNotContain(traffic,x=>x.path.Contains("upload-chunk",StringComparison.Ordinal)
-                      || x.path.Contains("finalize",StringComparison.Ordinal)
-                      || (x.path.Contains("file-old",StringComparison.Ordinal) && x.method!=HttpMethod.Get));
-                  Assert.False(objects.ContainsKey(pending));
-                  Assert.Equal(expectedHash,OldHash());
-                  Assert.False(string.IsNullOrWhiteSpace(vm.Error),"Independent provider read failure must be visible to the app user.");
-              }
-          
-              private sealed class InterruptedProviderStream(bool providerCancellation) : MemoryStream
-              {
-                  private readonly CancellationTokenSource provider = new();
-                  public int Attempts { get; private set; }
-                  public bool CallerWasCancelled { get; private set; }
-                  public override ValueTask<int> ReadAsync(Memory<byte> buffer,CancellationToken cancellationToken=default)
-                  {
-                      Attempts++;
-                      CallerWasCancelled=cancellationToken.IsCancellationRequested;
-                      if (!providerCancellation) return ValueTask.FromException<int>(new IOException("Synthetic provider read ended."));
-                      provider.Cancel();
-                      return ValueTask.FromCanceled<int>(provider.Token);
-                  }
-                  protected override void Dispose(bool disposing)
-                  {
-                      if(disposing)provider.Dispose();
-                      base.Dispose(disposing);
-                  }
-              }
-          '''
-          p.write_text(s.replace(marker,add+'\n'+marker),encoding='utf-8')
-          PY
-          dotnet test CistaNAS.Tests/CistaNAS.Tests.csproj -c Release -m:1 -p:BuildInParallel=false --filter FullyQualifiedName~E2E211ProviderStopsReadingAfterSuccessfulSelection --logger "console;verbosity=normal"
+          if ((git rev-parse HEAD).Trim() -ne 'a9502af1e80165938538650f8accf9527d6ee7fc') { throw 'Wrong product revision' }
+          dotnet test CistaNAS.Tests/CistaNAS.Tests.csproj -c Release -m:1 -p:BuildInParallel=false --filter FullyQualifiedName~MobileProviderUploadLifecycleTests --logger "console;verbosity=normal"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

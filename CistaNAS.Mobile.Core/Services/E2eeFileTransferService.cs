@@ -390,7 +390,7 @@ public sealed class E2eeFileTransferService(CistaNasApiClient api, E2eeSession e
         ct.ThrowIfCancellationRequested();
         try
         {
-            if (await input.ReadAsync(buffer.AsMemory(0, 1), ct) != 0)
+            if (await ReadUploadSourceAsync(input, buffer.AsMemory(0, 1), ct) != 0)
                 throw new InvalidDataException("アップロード元のファイルが申告サイズより大きくなっています。");
         }
         finally { buffer[0] = 0; }
@@ -474,12 +474,22 @@ public sealed class E2eeFileTransferService(CistaNasApiClient api, E2eeSession e
         finally { CryptographicOperations.ZeroMemory(plain); }
     }
 
+    private static async ValueTask<int> ReadUploadSourceAsync(Stream input, Memory<byte> buffer, CancellationToken ct)
+    {
+        try { return await input.ReadAsync(buffer, ct); }
+        catch (OperationCanceledException ex) when (!ct.IsCancellationRequested)
+        {
+            // A file provider can cancel its own read even though the upload is still active.
+            throw new IOException("ファイルの読み取りが提供元で取り消されたため、アップロードできませんでした。", ex);
+        }
+    }
+
     private static async Task<int> ReadBlockAsync(Stream input, Memory<byte> buffer, CancellationToken ct)
     {
         int total = 0;
         while (total < buffer.Length)
         {
-            int read = await input.ReadAsync(buffer[total..], ct);
+            int read = await ReadUploadSourceAsync(input, buffer[total..], ct);
             if (read == 0) break;
             total += read;
         }
