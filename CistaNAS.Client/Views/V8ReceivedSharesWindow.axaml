@@ -39,6 +39,7 @@
                 <StackPanel Orientation="Horizontal" Spacing="8">
                     <Button x:Name="OpenPreview" Content="署名を照合してテキストを開く" Click="OpenPreviewClick" IsEnabled="False" />
                     <Button x:Name="OpenImage" Content="署名を照合して画像を開く" Click="OpenImageClick" IsEnabled="False" />
+                    <Button x:Name="OpenPdf" Content="署名を照合してPDFの先頭ページを開く" Click="OpenPdfClick" IsEnabled="False" />
                     <Button x:Name="OpenVideo" Content="MP4を開く" Click="OpenVideoClick" IsEnabled="False" />
                     <Button x:Name="DismissPreview" Content="表示を消す" Click="DismissPreviewClick" IsEnabled="False" />
                 </StackPanel>
