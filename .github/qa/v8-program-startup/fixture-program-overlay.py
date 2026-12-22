@@ -1,6 +1,6 @@
 from pathlib import Path
 p=Path("CistaNAS.Web/Program.cs")
-s=p.read_text()
+s=p.read_text(encoding='utf-8')
 marker="builder.Services.AddCistaNasServices(cista);"
 assert s.count(marker)==1
 # Only compiled by the isolated QA workflow. Nothing in this file is published to the product branch.
@@ -47,4 +47,4 @@ if (qaEnabled)
         app.MapV8NamedAdmittedFileWrites(cista.V8.DeploymentId, qaObjects);
 }
 ''')
-p.write_text(s)
+p.write_text(s, encoding='utf-8')
