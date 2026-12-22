@@ -1,0 +1,167 @@
+name: Isolated native viewer extension mismatch
+on:
+  push:
+    branches: [qa/native-png-mismatched-pdf-extension]
+permissions:
+  contents: read
+jobs:
+  ordinary-viewer:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 2dd274bb13d7a86e41704a55855c43dc975ef281
+          persist-credentials: false
+      - uses: actions/setup-dotnet@a98b56852c35b8e3190ac28c8c2271da59106c68
+        with:
+          global-json-file: global.json
+      - name: Hosted native display and ordinary PDF fixture tool
+        run: sudo apt-get update -qq && sudo apt-get install -y xvfb libgtk-3-0t64
+      - name: Verify ordinary mismatched extension, then same bytes with correct extension
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          test "$(git rev-parse HEAD)" = "2dd274bb13d7a86e41704a55855c43dc975ef281"
+          test "$(git rev-parse HEAD^{tree})" = "dc2ff8e1473417f79caad7e7ca46ec3e67ca6a73"
+          fixture=$(mktemp -d "$RUNNER_TEMP/qa-native-pdf-XXXXXX")
+          python3 - "$fixture" <<'PY'
+          import pathlib,struct,sys,zlib
+          root=pathlib.Path(sys.argv[1])
+          def chunk(kind,body):
+              return struct.pack(">I",len(body))+kind+body+struct.pack(">I",zlib.crc32(kind+body))
+          rows=b"".join(b"\x00"+bytes(v for x in range(120) for v in (x*2,y*3,157)) for y in range(80))
+          png=b"\x89PNG\r\n\x1a\n"+chunk(b"IHDR",struct.pack(">IIBBBBB",120,80,8,2,0,0,0))
+          png+=chunk(b"IDAT",zlib.compress(rows))+chunk(b"IEND",b"")
+          (root/"wrong-extension.pdf").write_bytes(png)
+          (root/"same-image.png").write_bytes(png)
+          assert (root/"wrong-extension.pdf").read_bytes()==(root/"same-image.png").read_bytes()
+          PY
+          echo E2E238_VALID_IDENTICAL_GENERATED_PNG_BYTES_WITH_TWO_EXTENSIONS
+          cat > CistaNAS.Viewer.SmokeTests/Program.cs <<'CS'
+          using System.Net;
+          using System.Net.Http.Headers;
+          using System.Net.Http.Json;
+          using Avalonia;
+          using Avalonia.Automation.Peers;
+          using Avalonia.Controls;
+          using Avalonia.Controls.ApplicationLifetimes;
+          using Avalonia.Themes.Fluent;
+          using Avalonia.VisualTree;
+          using CistaNAS.Client.Api;
+          using CistaNAS.Client.Services;
+          using CistaNAS.Client.ViewModels;
+          using CistaNAS.Client.Views;
+
+          namespace CistaNAS.Viewer.SmokeTests;
+
+          public sealed class NativeViewerSmokeApp : Application
+          {
+              private static Dictionary<string,byte[]> _data=null!;
+              [STAThread]
+              public static int Main(string[] args)
+              {
+                  if(args.Length!=1||!OperatingSystem.IsLinux()) return 2;
+                  _data=new() { ["wrong-extension.pdf"]=File.ReadAllBytes(Path.Combine(args[0],"wrong-extension.pdf")),
+                      ["same-image.png"]=File.ReadAllBytes(Path.Combine(args[0],"same-image.png")) };
+                  DesktopVideoRuntime.PrepareWindowing();
+                  return AppBuilder.Configure<NativeViewerSmokeApp>().UsePlatformDetect().StartWithClassicDesktopLifetime([]);
+              }
+              public override void Initialize()=>Styles.Add(new FluentTheme());
+              public override void OnFrameworkInitializationCompleted()
+              {
+                  var desktop=(IClassicDesktopStyleApplicationLifetime)ApplicationLifetime!;
+                  desktop.ShutdownMode=ShutdownMode.OnExplicitShutdown;
+                  var handler=new PreviewBackend();
+                  var http=new HttpClient(handler){BaseAddress=new Uri("https://fixture.invalid")};
+                  var model=new FilePreviewViewModel(new RemoteFilePreviewService(new CistaNasApiClient(http),"smoke",null));
+                  var window=new FilePreviewWindow{DataContext=model,Width=760,Height=520};
+                  desktop.MainWindow=window;
+                  window.Opened+=async (_,_)=>
+                  {
+                      string stage="eligible-native-window";
+                      int status=1;
+                      try
+                      {
+                          using var deadline=new CancellationTokenSource(TimeSpan.FromSeconds(30));
+                          var ct=deadline.Token;
+                          async Task Wait(Func<bool> ready) { while(!ready()) await Task.Delay(50,ct); }
+                          await Wait(()=>model.Items.Count==2);
+                          if(window.TryGetPlatformHandle()?.Handle is not { } handle||handle==IntPtr.Zero)
+                              throw new InvalidOperationException("Missing actual X11 window");
+                          var list=window.GetVisualDescendants().OfType<ListBox>().Single();
+                          var image=window.GetVisualDescendants().OfType<Image>().Single();
+                          var open=window.GetVisualDescendants().OfType<Button>().Single(x=>Equals(x.Content,"開く"));
+                          void Choose(string name)
+                          {
+                              list.SelectedItem=model.Items.Single(x=>x.Name==name);
+                              if(!open.IsEffectivelyEnabled||!open.IsEffectivelyVisible) throw new InvalidOperationException("Open not available");
+                              new ButtonAutomationPeer(open).Invoke();
+                          }
+                          stage="mismatched-extension-visible-error";
+                          Choose("wrong-extension.pdf");
+                          bool FormatError()=>model.Status.Contains("PDF",StringComparison.OrdinalIgnoreCase)
+                              ||model.Status.Contains("format",StringComparison.OrdinalIgnoreCase)
+                              ||model.Status.Contains("document",StringComparison.OrdinalIgnoreCase)
+                              ||model.Status.Contains("形式",StringComparison.Ordinal)||model.Status.Contains("開け",StringComparison.Ordinal);
+                          await Wait(()=>handler.Ranges==1 && (image.Source is not null || FormatError()));
+                          if (!FormatError() || model.Image is not null || image.Source is not null || model.PageLabel.Length!=0)
+                              throw new InvalidOperationException("Mismatch should not silently decode/display the wrong file type");
+                          await Wait(()=>window.GetVisualDescendants().OfType<TextBlock>()
+                              .Any(t=>t.IsEffectivelyVisible&&t.Text==model.Status));
+                          Console.WriteLine($"E2E238_NATIVE_MISMATCH_EXPLICIT_ERROR noBitmap=True ranges={handler.Ranges} status={model.Status}");
+                          stage="same-window-correct-extension-control";
+                          Choose("same-image.png");
+                          await Wait(()=>image.IsEffectivelyVisible && image.Source is Avalonia.Media.Imaging.Bitmap
+                              && ReferenceEquals(image.Source,model.Image));
+                          var painted=(Avalonia.Media.Imaging.Bitmap)image.Source!;
+                          if(painted.PixelSize.Width!=120||painted.PixelSize.Height!=80||handler.Ranges!=2||
+                              model.Status!="same-image.png"||model.PageLabel.Length!=0)
+                              throw new InvalidOperationException("Unexpected PNG control raster/request count");
+                          Console.WriteLine("E2E238_NATIVE_IDENTICAL_PNG_CONTROL 120x80 rangesTotal=2");
+                          stage="native-close";
+                          window.Close();
+                          if(model.Image is not null||window.IsVisible) throw new InvalidOperationException("Close left current page");
+                          Console.WriteLine("PASS_E2E238_LINUX_NATIVE_MISMATCH_AND_IDENTICAL_CONTROL_CLOSED");
+                          status=0;
+                      }
+                      catch(Exception ex){Console.Error.WriteLine($"E2E238_FAIL stage={stage} type={ex.GetType().Name} ranges={handler.Ranges} modelStatus={model.Status}");}
+                      finally
+                      {
+                          if(window.IsVisible)window.Close();
+                          http.Dispose();
+                          desktop.Shutdown(status);
+                      }
+                  };
+                  base.OnFrameworkInitializationCompleted();
+              }
+
+              private sealed class PreviewBackend : HttpMessageHandler
+              {
+                  private int _ranges;
+                  public int Ranges=>Volatile.Read(ref _ranges);
+                  protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request,CancellationToken ct)
+                  {
+                      ct.ThrowIfCancellationRequested();
+                      string? path=request.RequestUri?.AbsolutePath;
+                      if(request.Method!=HttpMethod.Get) throw new InvalidOperationException("Unexpected fixture method");
+                      if(path=="/api/v1/files/smoke/")
+                          return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK){Content=JsonContent.Create(
+                              new {files=_data.Select(x=>new {name=x.Key,length=x.Value.Length,createdAt=DateTimeOffset.UnixEpoch,modifiedAt=DateTimeOffset.UnixEpoch}).ToArray()})});
+                      var range=request.Headers.Range?.Ranges.SingleOrDefault();
+                      const string prefix="/api/v1/files/smoke/";
+                      if(path is null || !path.StartsWith(prefix,StringComparison.Ordinal)||!_data.TryGetValue(path[prefix.Length..],out var bytes)
+                          ||range?.From is not long from||range.To is not long to||from<0||to<from||to>=bytes.Length)
+                          throw new InvalidOperationException("Unexpected fixture range");
+                      Interlocked.Increment(ref _ranges);
+                      var content=new ByteArrayContent(bytes,(int)from,(int)(to-from+1));
+                      content.Headers.ContentRange=new ContentRangeHeaderValue(from,to,bytes.Length);
+                      var response=new HttpResponseMessage(HttpStatusCode.PartialContent){Content=content};
+                      response.Headers.ETag=new EntityTagHeaderValue("\"viewer-fixture\"");
+                      return Task.FromResult(response);
+                  }
+              }
+          }
+          CS
+          xvfb-run -a dotnet run --project CistaNAS.Viewer.SmokeTests -c Release -- "$fixture"
