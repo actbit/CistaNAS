@@ -72,7 +72,7 @@ jobs:
                   app.Session.ConfigureServer(a);
                   app.Session.SetToken("normal-old-synthetic-token");
                   app.E2ee.StoreKey(vol,new byte[32],4096);
-                  var active=new FileBrowserViewModel(app,new VolumeListItem { Name=vol,EncryptionMode="e2ee" });
+                  var active=new FileBrowserViewModel(app,new CistaNAS.Client.Api.VolumeListItem { Name=vol,EncryptionMode="e2ee" });
                   var transfer=active.PickAndUploadAsync(() => Task.FromResult<FileBrowserViewModel.UploadSource?>(
                       new("synthetic.txt",bytes.Length,()=>source)),deadline.Token);
                   try
