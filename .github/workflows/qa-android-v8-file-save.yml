@@ -235,6 +235,8 @@ jobs:
                       // The host independently checks zero write requests while confirmation is pending.
                       stage = "wait-explicit-confirmation";
                       await Wait(() => !vm.HasFileDraft || vm.FileStatus.Contains("再試行", StringComparison.Ordinal));
+                      if (!vm.HasFileDraft)
+                          Android.Util.Log.Error(tag,"QA_TERMINAL_STATUS "+(vm.FileStatus.Contains("保存を確認しました", StringComparison.Ordinal) ? "success" : "rejected"));
                       Check(vm.HasFileDraft);
                       Android.Util.Log.Info(tag,"QA_COMMIT_REPLY_LOST");
                       stage = "retry-same-save";
@@ -362,6 +364,7 @@ jobs:
           app_pid=
           emulator_pid=
           cleanup() {
+            if [ -f "$state/backend.log" ]; then grep -E '^QA_FILE_WRITE |Request finished .*\/api\/v8\/owner\/volumes\/[^ ]+\/files\/' "$state/backend.log" | sed -E 's/(sha256=)[0-9A-Fa-f]+/\1[synthetic-digest]/g' | tail -n 20 || true; fi
             if [ -n "$app_pid" ]; then kill "$app_pid" 2>/dev/null || true; wait "$app_pid" 2>/dev/null || true; fi
             if [ -n "$emulator_pid" ]; then adb emu kill >/dev/null 2>&1 || true; kill "$emulator_pid" 2>/dev/null || true; wait "$emulator_pid" 2>/dev/null || true; fi
           }
