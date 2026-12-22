@@ -103,6 +103,7 @@ jobs:
           EOF
           cc -std=c11 -Wall -Wextra -Werror -fPIC -shared "$root/bridge.c" $(pkg-config --cflags --libs fuse3) -o "$root/bridge.so"
           ldd "$root/bridge.so" | grep -E 'libfuse3\.so\.3'
+          export CISTANAS_TEST_KERNEL_FUSE=1
           export CISTANAS_QA_EXACT_FUSE_BRIDGE="$root/bridge.so"
           dotnet test CistaNAS.Fuse.Tests -c Release --filter FullyQualifiedName~HeaderDerivedBridgeUsesTheManagedCallbackFactory --logger 'console;verbosity=normal' --logger 'trx;LogFileName=managed.trx' --results-directory "$root/result"
           grep -F "V8_MANAGED_FACTORY_SHA 0" "$root/result/managed.trx"
