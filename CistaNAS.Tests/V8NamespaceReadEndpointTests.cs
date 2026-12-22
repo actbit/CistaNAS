@@ -399,6 +399,9 @@ public sealed partial class V8OwnerVolumeEndpointTests
                 if (pg is null && Environment.GetEnvironmentVariable("CISTANAS_QA_NATIVE_NAMED_FUSE") == "1")
                     await VerifyActualNamedKernelOverwriteAsync(origin, ownerToken, Handler, ownerEnrollment.Card, ownerPin,
                         volumeState, volumePass, ownerPass, changed, lifetime.Token);
+                if (pg is null && Environment.GetEnvironmentVariable("CISTANAS_QA_NATIVE_NAMED_CREATE") == "1")
+                    await VerifyActualNamedKernelCreateAsync(origin, ownerToken, Handler, ownerEnrollment.Card, ownerPin,
+                        volumeState, volumePass, ownerPass, changed, lifetime.Token);
                 await using (var revoke = app.Services.CreateAsyncScope())
                 {
                     var registry = revoke.ServiceProvider.GetRequiredService<V8VolumeSlotRegistry>();

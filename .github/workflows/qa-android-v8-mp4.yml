@@ -11,7 +11,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          ref: 6d70584615188af317bb389b0fef1bfe9bee7e66
+          ref: 6579207c019e25a50d1285864b5f91d1510347b5
           fetch-depth: 0
           persist-credentials: false
       - uses: actions/setup-dotnet@a98b56852c35b8e3190ac28c8c2271da59106c68
@@ -25,7 +25,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          test "$(git rev-parse HEAD)" = "6d70584615188af317bb389b0fef1bfe9bee7e66"
+          test "$(git rev-parse HEAD)" = "6579207c019e25a50d1285864b5f91d1510347b5"
           git diff --check
           git rev-parse HEAD^{tree}
           test -c /dev/kvm
@@ -88,8 +88,34 @@ jobs:
           assert t.count(marker)==1
           t=t.replace(marker,marker+'''
                   if (QaV8VideoFixture)
-                      _player.Info += (_, info) => { if ((int)info.What == 3) _qaRendering = true; };
+                  {
+                      _player.Info += (_, info) =>
+                      {
+                          if ((int)info.What == 3) _qaRendering = true;
+                          Android.Util.Log.Info("CistaV8Qa", "QA_NATIVE_MEDIA_INFO " + (int)info.What);
+                      };
+                      _player.VideoSizeChanged += (_, _) => Android.Util.Log.Info("CistaV8Qa", "QA_NATIVE_VIDEO_SIZE");
+                  }
           ''')
+          marker='            _prepared = true;'
+          assert t.count(marker)==1
+          t=t.replace(marker,marker+'''
+                      if (QaV8VideoFixture) Android.Util.Log.Info("CistaV8Qa", $"QA_NATIVE_PREPARED resumed={_resumed}");
+          ''')
+          marker='        _mediaFailed = true;'
+          assert t.count(marker)==1
+          t=t.replace(marker,marker+'''
+                  if (QaV8VideoFixture) Android.Util.Log.Info("CistaV8Qa", "QA_NATIVE_MEDIA_FAILED " + error.GetType().Name);
+          ''')
+          marker='        _destroyed = true;'
+          assert t.count(marker)==1
+          t=t.replace(marker,marker+'''
+                  if (QaV8VideoFixture) Android.Util.Log.Info("CistaV8Qa", $"QA_NATIVE_DESTROYED prepared={_prepared} cancelled={_content?.Cancellation.IsCancellationRequested}");
+          ''')
+          marker='            activity.RunMediaAction(() =>'
+          assert t.count(marker)>=1
+          t=t.replace(marker,'''            if (QaV8VideoFixture) Android.Util.Log.Info("CistaV8Qa", "QA_NATIVE_SURFACE_READY");
+          '''+marker,1)
           marker='        layout.AddView(_play);'
           assert t.count(marker)==1
           t=t.replace(marker,marker+'''
@@ -151,9 +177,35 @@ jobs:
                       Volatile.Write(ref QaV8VideoCompleted, attempt);
                       if (attempt == 2) Android.Util.Log.Info(tag, "PASS Android native signed MP4");
                   }
-                  catch (Exception ex) { Android.Util.Log.Error(tag,"FAIL mp4-" + stage + " " + ex.GetType().Name); }
+                  catch (Exception ex)
+                  {
+                      Android.Util.Log.Info(tag,
+                          $"QA_NATIVE_DIAG prepared={_prepared} resumed={_resumed} failed={_mediaFailed} destroyed={_destroyed} rendered={_qaRendering} cancelled={_content?.Cancellation.IsCancellationRequested}");
+                      if (_prepared && !_destroyed && _player is { } player)
+                          try { Android.Util.Log.Info(tag, $"QA_NATIVE_PROGRESS playing={player.IsPlaying} time={player.CurrentPosition} length={player.Duration}"); } catch { }
+                      Android.Util.Log.Error(tag,"FAIL mp4-" + stage + " " + ex.GetType().Name);
+                  }
               }
 
+          '''+marker)
+          p.write_text(t)
+          p=Path('CistaNAS.Mobile/Platform/StreamingMediaDataSource.cs')
+          t=p.read_text()
+          marker='    public override long Size => content.Length;'
+          assert t.count(marker)==1
+          t=t.replace(marker,'    private int _qaReads;\n'+marker)
+          marker='            return read == 0 && size > 0 ? -1 : read;'
+          assert t.count(marker)==1
+          t=t.replace(marker,'''            if (StreamingViewerActivity.QaV8VideoFixture && Interlocked.Increment(ref _qaReads) <= 12)
+                          Android.Util.Log.Info("CistaV8Qa", $"QA_NATIVE_READ offset={position} asked={size} returned={read}");
+          '''+marker)
+          marker='        catch (Exception)'
+          assert t.count(marker)==1
+          t=t.replace(marker,'        catch (Exception error)')
+          marker='            readFailed?.Invoke();'
+          assert t.count(marker)==1
+          t=t.replace(marker,'''            if (StreamingViewerActivity.QaV8VideoFixture)
+                          Android.Util.Log.Info("CistaV8Qa", "QA_NATIVE_READ_FAILED " + error.GetType().Name);
           '''+marker)
           p.write_text(t)
           p=Path('CistaNAS.Web/Program.cs')
@@ -511,6 +563,7 @@ jobs:
             adb logcat -d -s 'CistaV8Qa:I' '*:S' > "$state/android-discovery-proof.txt"
             if grep -q 'FAIL ' "$state/android-discovery-proof.txt"; then
               cat "$state/android-discovery-proof.txt"
+              printf "QA proof GET count: %s; chunk GET count: %s\n" "$(grep -c '^QA_PREVIEW_PROOF_GET' "$state/backend.log" || true)" "$(grep -c '^QA_PREVIEW_CHUNK_GET' "$state/backend.log" || true)"
               exit 1
             fi
             if grep -q 'PASS Android native' "$state/android-discovery-proof.txt"; then break; fi
