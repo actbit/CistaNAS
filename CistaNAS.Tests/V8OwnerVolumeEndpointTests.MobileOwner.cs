@@ -141,12 +141,72 @@ public sealed partial class V8OwnerVolumeEndpointTests
         }
         finally { CryptographicOperations.ZeroMemory(readPassword); }
         Console.WriteLine("Mobile V8 owner file save: cancel, no early writes, commit-only retry, full byte readback.");
+        await VerifyZeroLengthOwnerFileAsync(independent, bound, volume, password, independentFiles);
         mobile.Navigation.NavigateToRoot(new ConnectViewModel(mobile));
         Assert.Empty(vm.FileStatus);
         Assert.Empty(vm.VolumeIds);
         Assert.Empty(vm.Fingerprint);
         Assert.Null(vm.SelectedId);
         Assert.False(vm.Available);
+    }
+
+    private static async Task VerifyZeroLengthOwnerFileAsync(CistaNasV8SigningIdentityClient writer,
+        V8OwnerVolumesSession owner, V8OwnOwnerVolume volume, string password, HttpClient independentFiles)
+    {
+        using var lifetime = new CancellationTokenSource(TimeSpan.FromSeconds(45));
+        var token = lifetime.Token;
+        var context = new V8FileDekContext(volume.Scope.DeploymentId, volume.Scope.VolumeId,
+            Guid.NewGuid(), volume.Scope.KeyEpoch);
+        string path = $"/api/v8/owner/volumes/{context.VolumeId:D}/files/{context.FileId:D}";
+        byte[] secret = System.Text.Encoding.UTF8.GetBytes(password);
+        byte[]? groupKey = null;
+        try
+        {
+            using var unlocked = V8OwnerPasswordBootstrap.Open(volume.Scope, volume.PasswordWrap, secret);
+            groupKey = unlocked.Borrow().ToArray();
+            byte[][] inputs = [[], [1, 2, 3, 4], []];
+            for (int index = 0; index < inputs.Length; index++)
+            {
+                byte[] expected = inputs[index];
+                using var source = new MemoryStream(expected, writable: false);
+                var draft = await writer.PrepareOwnerFileFromStreamAsync(owner, volume, context, Guid.NewGuid(),
+                    index, source, expected.Length, secret, token);
+                Assert.Equal(1, draft.ChunkCount);
+                using var localCommit = draft.Commit();
+                using var outgoing = System.Text.Json.JsonDocument.Parse(await localCommit.ReadAsByteArrayAsync(token));
+                byte[] localOpaque = outgoing.RootElement.GetProperty("plan").GetProperty("encryptedMetadata").GetBytesFromBase64();
+                using var localChunk = draft.Chunk(0);
+                Assert.Equal((long)(expected.Length + CistaNAS.Shared.Crypto.E2eeCrypto.SaltSize
+                    + CistaNAS.Shared.Crypto.E2eeCrypto.ChunkOverhead), localChunk.Headers.ContentLength);
+                await writer.BeginOwnerFileSaveAsync(owner, draft, token);
+                await writer.StageOwnerFileChunkAsync(owner, draft, 0, token);
+                var receipt = await writer.CommitOwnerFileSaveAsync(owner, draft, token);
+                Assert.Equal(index + 1L, receipt.Generation);
+                Assert.False(receipt.Replay);
+                var repeated = await writer.CommitOwnerFileSaveAsync(owner, draft, token);
+                Assert.Equal(receipt.Generation, repeated.Generation);
+                Assert.True(repeated.Replay);
+
+                var fetched = new List<int>();
+                using var reader = await OpenVerifiedReaderAsync(independentFiles, path, context,
+                    receipt.Generation, groupKey, fetched, token, signedOpaque: localOpaque, expectedChunkCount: 1);
+                Assert.Equal(expected.LongLength, reader.Length);
+                byte[] received = new byte[expected.Length];
+                Assert.Equal(received.Length, await reader.ReadAsync(0, received, token));
+                Assert.Equal(expected, received);
+                Assert.Equal(SHA256.HashData(expected), SHA256.HashData(received));
+                Assert.Equal(0, await reader.ReadAsync(received.Length, new byte[1], token));
+                Assert.Equal(0, Assert.Single(fetched));
+                if (index > 0)
+                    await DeniedAsync(independentFiles, path + Query(index), HttpStatusCode.NotFound);
+            }
+        }
+        finally
+        {
+            CryptographicOperations.ZeroMemory(secret);
+            if (groupKey is not null) CryptographicOperations.ZeroMemory(groupKey);
+        }
+        Console.WriteLine("V8 empty HTTPS create, nonempty replacement and truncate: independently authenticated full bytes and SHA, one committed chunk each.");
     }
 
     private sealed class MobileOwnerCreateReplyLoss(HttpMessageHandler inner) : DelegatingHandler(inner)

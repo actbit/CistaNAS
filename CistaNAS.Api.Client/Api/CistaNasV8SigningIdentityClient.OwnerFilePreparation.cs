@@ -29,7 +29,7 @@ public sealed partial class CistaNasV8SigningIdentityClient
             || expectedGeneration is < 0 or long.MaxValue || !loginLifetime.CanBeCanceled)
             throw new ArgumentException("The input must match a bound V8 owner volume, file and login.");
         if (chunkSize is < V8PinnedFileReader.MinChunkBytes or > OwnerFilePlainChunkLimit
-            || !plaintext.CanRead || length < 1 || length > (long)chunkSize * MaxOwnerSaveChunks)
+            || !plaintext.CanRead || length < 0 || length > (long)chunkSize * MaxOwnerSaveChunks)
             throw new ArgumentException("The source is outside the finite V8 save bounds.");
         ct.ThrowIfCancellationRequested();
         loginLifetime.ThrowIfCancellationRequested();
@@ -58,7 +58,8 @@ public sealed partial class CistaNasV8SigningIdentityClient
             using var linked = CancellationTokenSource.CreateLinkedTokenSource(loginLifetime, ct);
             var token = linked.Token;
             token.ThrowIfCancellationRequested();
-            int count = (int)((length - 1) / chunkSize + 1);
+            // Empty files still publish one authenticated ordinal with a salt, nonce and tag.
+            int count = (int)Math.Max(1L, (length + chunkSize - 1) / chunkSize);
             var ciphertext = new byte[count][];
             var metadata = new V8PinnedChunkMetadata[count];
             byte[] salt = RandomNumberGenerator.GetBytes(E2eeCrypto.SaltSize);

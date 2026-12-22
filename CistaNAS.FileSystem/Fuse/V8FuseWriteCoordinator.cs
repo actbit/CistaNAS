@@ -95,9 +95,6 @@ internal sealed class V8FuseWriteCoordinator : IAsyncDisposable
         {
             if (!_dirty) return _generation;
             if (_generation == long.MaxValue) throw new IOException("V8 generation exhausted.");
-            if (_length == 0)
-                throw new NotSupportedException("The current bounded V8 write protocol cannot publish an empty file.");
-
             // The factory performs local preparation only. After publication might have
             // started, keep the frozen operation and forbid mutation until it is confirmed.
             _pending ??= await _freeze(_buffer.AsMemory(0, _length), _generation, Guid.NewGuid(), stop);

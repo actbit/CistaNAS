@@ -1136,7 +1136,7 @@ public sealed partial class V8OwnerVolumeEndpointTests
 
     private static async Task<V8PinnedFileReader> OpenVerifiedReaderAsync(HttpClient session, string url,
         V8FileDekContext file, long generation, byte[] groupKey, List<int> fetched,
-        CancellationToken lifetime, byte[]? signedOpaque = null)
+        CancellationToken lifetime, byte[]? signedOpaque = null, int expectedChunkCount = 2)
     {
         using var response = await session.GetAsync(url + Query(generation));
         response.EnsureSuccessStatusCode();
@@ -1145,7 +1145,7 @@ public sealed partial class V8OwnerVolumeEndpointTests
             await response.Content.ReadFromJsonAsync<V8PinnedFileReadEndpoints.Descriptor>());
         var scope = new V8PinnedReadScope(file, generation);
         Assert.Equal(scope, descriptor.Scope);
-        Assert.Equal(2, descriptor.Chunks.Length);
+        Assert.Equal(expectedChunkCount, descriptor.Chunks.Length);
         if (signedOpaque is not null) Assert.Equal(signedOpaque, descriptor.EncryptedMetadata);
         byte[] dek = V8FileDekRecords.Unwrap(descriptor.Dek, groupKey, scope.File);
         V8ReadLayoutCommitment commitment;
