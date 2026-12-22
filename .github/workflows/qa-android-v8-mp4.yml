@@ -11,7 +11,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          ref: 51550af0148fc0976100e6cc4f5530eff19a776a
+          ref: e5d2969a5db5a361a58b7bf64b6fd9215b4bd8d4
           fetch-depth: 0
           persist-credentials: false
       - uses: actions/setup-dotnet@a98b56852c35b8e3190ac28c8c2271da59106c68
@@ -163,7 +163,7 @@ jobs:
                       if (tick > 8) return;
                       Android.Util.Log.Info(tag, $"QA_TIMER attempt={attempt} tick={tick}");
                       qaHeartbeat.Post(() => Android.Util.Log.Info(tag, $"QA_MAIN_PULSE attempt={attempt} tick={tick} prepared={_prepared} resumed={_resumed}"));
-                  }, TimeSpan.FromSeconds(3), TimeSpan.FromSeconds(4));
+                  }, null, TimeSpan.FromSeconds(3), TimeSpan.FromSeconds(4));
                   string stage = "prepared";
                   try
                   {

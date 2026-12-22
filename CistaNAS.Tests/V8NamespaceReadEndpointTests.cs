@@ -118,6 +118,7 @@ public sealed partial class V8OwnerVolumeEndpointTests
         app.MapV8SlotDelivery(deployment);
         app.MapV8NamespaceReads(deployment, storage);
         app.MapV8NamespaceDirectories(deployment);
+        app.MapV8NamespaceRenames(deployment);
         app.MapV8PinnedFileReads(deployment, storage);
         app.MapV8SignedAdmittedFileWrites(deployment, storage);
         app.MapV8NamedAdmittedFileWrites(deployment, storage);
@@ -403,6 +404,9 @@ public sealed partial class V8OwnerVolumeEndpointTests
                 if (pg is null && Environment.GetEnvironmentVariable("CISTANAS_QA_NATIVE_NAMED_CREATE") == "1")
                     await VerifyActualNamedKernelCreateAsync(origin, ownerToken, Handler, ownerEnrollment.Card, ownerPin,
                         volumeState, volumePass, ownerPass, changed, lifetime.Token);
+                if (pg is null && Environment.GetEnvironmentVariable("CISTANAS_QA_NATIVE_NAMED_RENAME") == "1")
+                    await VerifyActualNamedKernelRenameAsync(origin, ownerToken, Handler, ownerEnrollment.Card, ownerPin,
+                        volumeState, volumePass, ownerPass, lifetime.Token);
                 // Exercise the same immutable mkdir request on either provider, even without kernel FUSE.
                 Guid directoryOp = Guid.NewGuid();
                 var mkdir = V8NamespaceRecords.Seal("server-empty", group,
