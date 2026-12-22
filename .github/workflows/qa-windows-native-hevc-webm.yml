@@ -1,0 +1,289 @@
+name: Hosted Win32 HEVC and WebM compatibility
+on:
+  push:
+    branches: [qa/windows-native-hevc-webm]
+permissions:
+  contents: read
+jobs:
+  actual-windows-viewer:
+    runs-on: windows-latest
+    timeout-minutes: 24
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 96c3d2d48ab9db0064c2a509e514722e1f230607
+          persist-credentials: false
+      - uses: actions/setup-dotnet@a98b56852c35b8e3190ac28c8c2271da59106c68
+        with:
+          global-json-file: global.json
+      - name: Generate media and exercise the actual Windows viewer
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ((git rev-parse HEAD).Trim() -ne '96c3d2d48ab9db0064c2a509e514722e1f230607') { throw 'Wrong product revision' }
+          if (-not (Get-Command ffmpeg -ErrorAction SilentlyContinue)) {
+            choco install ffmpeg --yes --no-progress
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+          $fixture = Join-Path $env:RUNNER_TEMP ('viewer-media-' + [Guid]::NewGuid().ToString('N'))
+          New-Item -Path $fixture -ItemType Directory | Out-Null
+          $src = @'
+          using System.Net;
+          using System.Net.Http.Headers;
+          using System.Net.Http.Json;
+          using System.Runtime.InteropServices;
+          using Avalonia;
+          using Avalonia.Automation.Peers;
+          using Avalonia.Controls;
+          using Avalonia.Controls.ApplicationLifetimes;
+          using Avalonia.Themes.Fluent;
+          using Avalonia.VisualTree;
+          using CistaNAS.Client.Api;
+          using CistaNAS.Client.Services;
+          using CistaNAS.Client.ViewModels;
+          using CistaNAS.Client.Views;
+          using LibVLCSharp.Shared;
+          
+          namespace CistaNAS.Viewer.SmokeTests;
+          
+          public sealed class NativeViewerSmokeApp : Application
+          {
+              private static string ClipName => _case == "223" ? "smoke.webm" : "smoke.mp4";
+              private static byte[] _clip = [];
+              private static bool _software;
+              private static bool _silent;
+              private static string _case = "";
+          
+              [STAThread]
+              public static int Main(string[] args)
+              {
+                  _software = args is ["--software-video", _];
+                  if (!_software && args.Length != 1)
+                  {
+                      Console.Error.WriteLine("Usage: CistaNAS.Viewer.SmokeTests [--software-video] <synthetic-mp4>");
+                      return 2;
+                  }
+                  _clip = File.ReadAllBytes(args[^1]);
+                  _case = Environment.GetEnvironmentVariable("CISTANAS_QA_MEDIA_CASE") ?? throw new InvalidOperationException("Missing case");
+                  _silent = _case == "225";
+                  DesktopVideoRuntime.PrepareWindowing();
+                  return AppBuilder.Configure<NativeViewerSmokeApp>()
+                      .UsePlatformDetect().StartWithClassicDesktopLifetime([]);
+              }
+          
+              public override void Initialize() => Styles.Add(new FluentTheme());
+          
+              public override void OnFrameworkInitializationCompleted()
+              {
+                  var desktop = (IClassicDesktopStyleApplicationLifetime)ApplicationLifetime!;
+                  desktop.ShutdownMode = ShutdownMode.OnExplicitShutdown;
+                  var handler = new PreviewBackend(_clip);
+                  var http = new HttpClient(handler) { BaseAddress = new Uri("https://fixture.invalid") };
+                  var model = new FilePreviewViewModel(new RemoteFilePreviewService(new CistaNasApiClient(http), "smoke", null));
+                  var window = new FilePreviewWindow { DataContext = model };
+                  var surface = window.FindControl<VideoPreview>("VideoSurface")!;
+                  // The hosted Mac cannot create VLC's OpenGL context. Only CI overrides the video
+                  // output; a manual run without this flag requires the normal, visible NSView output.
+                  SoftwareFrames? frames = _software ? new SoftwareFrames() : null;
+                  if (frames is not null) surface.ConfigureSmokePlayback = frames.Attach;
+                  string? error = null;
+                  surface.PlaybackError += message => error ??= message;
+                  desktop.MainWindow = window;
+                  window.Opened += async (_, _) =>
+                  {
+                      int status = 1;
+                      try
+                      {
+                          using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(35));
+                          var ct = deadline.Token;
+                          await WaitAsync(() => model.Items.Count == 1, "list the synthetic file", ct);
+                          window.GetVisualDescendants().OfType<ListBox>().Single().SelectedIndex = 0;
+                          Click(window, "開く");
+          
+                          await WaitAsync(() => surface.ObservePlayback() is
+                              { State: VLCState.Playing, HasNativeSurface: true, IsSeekable: true,
+                                } playback && (_silent ? playback.DecodedAudio == 0 : playback.DecodedAudio > 0)
+                                && (frames?.Count ?? playback.DisplayedPictures) > 0,
+                              "receive decoded video frames and audio", ct, () => error);
+                          var initial = surface.ObservePlayback()!.Value;
+                          if (handler.RangeRequests == 0 || model.Video is not { } stream)
+                              throw new InvalidOperationException("The viewer did not stream the clip through HTTP ranges.");
+                          Console.WriteLine(frames is null
+                              ? $"Native output displayed {initial.DisplayedPictures} frames; decoded {initial.DecodedAudio} audio blocks."
+                              : $"Attached native view; software output received {frames.Count} frames; decoded {initial.DecodedAudio} audio blocks (no OpenGL display).");
+          
+                          Click(window, "再生 / 一時停止");
+                          await WaitAsync(() => surface.ObservePlayback()?.State == VLCState.Paused, "pause via the preview button", ct, () => error);
+                          long before = surface.ObservePlayback()!.Value.Position;
+                          Click(window, "+10秒");
+                          await WaitAsync(() => surface.ObservePlayback() is { Position: >= 8_000 }, "first forward seek", ct, () => error);
+                          Click(window, "+10秒");
+                          Click(window, "再生 / 一時停止");
+                          await WaitAsync(() => surface.ObservePlayback() is { State: VLCState.Playing, Position: >= 19_000, Position: < 24_000 } p
+                              && p.DisplayedPictures > initial.DisplayedPictures && (_silent ? p.DecodedAudio == 0 : p.DecodedAudio > 0),
+                              "display frames near the end after seeking", ct, () => error);
+                          var tail=surface.ObservePlayback()!.Value;
+                          Click(window, "再生 / 一時停止");
+                          await WaitAsync(() => surface.ObservePlayback()?.State == VLCState.Paused, "pause near the end", ct, () => error);
+                          Click(window, "−10秒");
+                          Click(window, "再生 / 一時停止");
+                          await WaitAsync(() => surface.ObservePlayback() is { State: VLCState.Playing } p
+                              && p.Position >= 7_000 && p.Position < tail.Position-6_000
+                              && p.DisplayedPictures > tail.DisplayedPictures && (_silent ? p.DecodedAudio == 0 : p.DecodedAudio > 0),
+                              "display frames after backward seek", ct, () => error);
+                          var back=surface.ObservePlayback()!.Value;
+                          Console.WriteLine($"MEDIA_{_case}_NATIVE_POSITIONS initial={before} nearEnd={tail.Position} backward={back.Position} nativeFrames={back.DisplayedPictures} decodedAudioBlocks={back.DecodedAudio} rangeGets={handler.RangeRequests}");
+                          window.Close();
+                          await surface.NativePlaybackStopped.WaitAsync(ct);
+                          if (stream.CanRead || surface.Input is not null || surface.ObservePlayback() is not null || error is not null)
+                              throw new InvalidOperationException($"Closing did not release the playback session: {error}");
+                          Console.WriteLine($"PASS_MEDIA_{_case}_WIN32_SEEK_AND_CLOSE");
+                          status = 0;
+                      }
+                      catch (Exception ex)
+                      {
+                          if (error is { } message && handler.RangeRequests > 0
+                              && window.GetVisualDescendants().OfType<TextBlock>().Any(t=>t.IsEffectivelyVisible
+                                  && t.Text?.Contains(message,StringComparison.Ordinal)==true))
+                              Console.WriteLine($"MEDIA_{_case}_EXPLICIT_VISIBLE_DECODER_FAILURE {message}");
+                          Console.Error.WriteLine(ex);
+                      }
+                      finally
+                      {
+                          try
+                          {
+                              if (window.IsVisible) window.Close();
+                              await surface.NativePlaybackStopped.WaitAsync(TimeSpan.FromSeconds(5));
+                              frames?.Dispose();
+                          }
+                          catch (Exception ex)
+                          {
+                              // If stop failed or hung, don't free buffers still owned by the decoder.
+                              Console.Error.WriteLine($"Playback shutdown failed: {ex}");
+                              status = 1;
+                          }
+                          http.Dispose();
+                          desktop.Shutdown(status);
+                      }
+                  };
+                  base.OnFrameworkInitializationCompleted();
+              }
+          
+              private static void Click(Window window, string text)
+              {
+                  var button = window.GetVisualDescendants().OfType<Button>()
+                      .Single(b => b.Content is string label && label == text);
+                  if (!button.IsEffectivelyVisible || !button.IsEffectivelyEnabled)
+                      throw new InvalidOperationException($"Preview button is not usable: {text}");
+                  new ButtonAutomationPeer(button).Invoke();
+              }
+          
+              private static async Task WaitAsync(Func<bool> ready, string operation, CancellationToken ct, Func<string?>? playbackError = null)
+              {
+                  try
+                  {
+                      while (!ready())
+                      {
+                          if (playbackError?.Invoke() is { } error)
+                              throw new InvalidOperationException($"Could not {operation}: {error}");
+                          await Task.Delay(40, ct);
+                      }
+                  }
+                  catch (OperationCanceledException ex)
+                  {
+                      throw new TimeoutException($"Timed out while trying to {operation}.", ex);
+                  }
+              }
+          
+              private sealed class SoftwareFrames : IDisposable
+              {
+                  private const int Side = 32, Pitch = Side * 4, FrameBytes = Pitch * Side, Slots = 8;
+                  private readonly nint _buffer = Marshal.AllocHGlobal(FrameBytes * Slots + 31);
+                  private MediaPlayer.LibVLCVideoLockCb? _lock;
+                  private MediaPlayer.LibVLCVideoDisplayCb? _display;
+                  private int _next = -1;
+                  private int _count;
+          
+                  public int Count => Volatile.Read(ref _count);
+          
+                  public void Attach(MediaPlayer player)
+                  {
+                      nint aligned = (nint)((_buffer.ToInt64() + 31) & ~31L);
+                      _lock = (_, planes) =>
+                      {
+                          nint frame = aligned + (Interlocked.Increment(ref _next) % Slots) * FrameBytes;
+                          Marshal.WriteIntPtr(planes, frame);
+                          return frame;
+                      };
+                      _display = (_, _) => Interlocked.Increment(ref _count);
+                      player.SetVideoFormat("RV32", Side, Side, Pitch);
+                      player.SetVideoCallbacks(_lock, null, _display);
+                  }
+          
+                  public void Dispose()
+                  {
+                      GC.KeepAlive(_lock);
+                      GC.KeepAlive(_display);
+                      Marshal.FreeHGlobal(_buffer);
+                  }
+              }
+          
+              private sealed class PreviewBackend(byte[] clip) : HttpMessageHandler
+              {
+                  private int _rangeRequests;
+                  public int RangeRequests => Volatile.Read(ref _rangeRequests);
+          
+                  protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
+                  {
+                      ct.ThrowIfCancellationRequested();
+                      string? path = request.RequestUri?.AbsolutePath;
+                      if (request.Method != HttpMethod.Get)
+                          throw new InvalidOperationException($"Unexpected preview request: {request.Method} {path}");
+                      if (path == "/api/v1/files/smoke/")
+                          return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+                          {
+                              Content = JsonContent.Create(new
+                              {
+                                  files = new[] { new { name = ClipName, length = clip.Length, createdAt = DateTimeOffset.UnixEpoch, modifiedAt = DateTimeOffset.UnixEpoch } },
+                              }),
+                          });
+          
+                      var range = request.Headers.Range?.Ranges.SingleOrDefault();
+                      if (path != $"/api/v1/files/smoke/{ClipName}" || range?.From is not long from
+                          || range.To is not long to || from < 0 || to < from || to >= clip.Length)
+                          throw new InvalidOperationException($"Unexpected preview range: {path} {request.Headers.Range}");
+                      Interlocked.Increment(ref _rangeRequests);
+                      var content = new ByteArrayContent(clip, (int)from, (int)(to - from + 1));
+                      content.Headers.ContentRange = new ContentRangeHeaderValue(from, to, clip.Length);
+                      var response = new HttpResponseMessage(HttpStatusCode.PartialContent) { Content = content };
+                      response.Headers.ETag = new EntityTagHeaderValue("\"viewer-fixture\"");
+                      return Task.FromResult(response);
+                  }
+              }
+          }
+          '@
+          Set-Content -LiteralPath './CistaNAS.Viewer.SmokeTests/Program.cs' -Value $src -Encoding utf8
+          dotnet build CistaNAS.Viewer.SmokeTests -c Release
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $failures = 0
+          foreach ($case in @('222', '223')) {
+            if ($case -eq '222') {
+              $target = Join-Path $fixture 'synthetic-hevc.mp4'
+              ffmpeg -hide_banner -loglevel error -y -f lavfi -i 'testsrc2=size=160x90:rate=15' -f lavfi -i 'sine=frequency=440:sample_rate=44100' -t 24 -c:v libx265 -x265-params 'pools=2:frame-threads=2:log-level=error' -tag:v hvc1 -pix_fmt yuv420p -g 15 -c:a aac -movflags +faststart $target
+              $video = 'hevc'; $audio = 'aac'
+            } else {
+              $target = Join-Path $fixture 'synthetic-vp9.webm'
+              ffmpeg -hide_banner -loglevel error -y -f lavfi -i 'testsrc2=size=160x90:rate=15' -f lavfi -i 'sine=frequency=440:sample_rate=48000' -t 24 -c:v libvpx-vp9 -deadline realtime -cpu-used 5 -g 15 -c:a libopus $target
+              $video = 'vp9'; $audio = 'opus'
+            }
+            if ($LASTEXITCODE -ne 0) { throw "Generator failed case $case" }
+            $streams = (ffprobe -v error -show_entries stream=codec_name,codec_type -of json $target | Out-String | ConvertFrom-Json).streams
+            if (@($streams | Where-Object codec_type -eq video).codec_name -ne $video -or @($streams | Where-Object codec_type -eq audio).codec_name -ne $audio) {
+               throw "Unexpected fixture codecs for case $case"
+            }
+            Write-Output "MEDIA_${case}_SOURCE_CODECS $video/$audio"
+            $env:CISTANAS_QA_MEDIA_CASE = $case
+            dotnet run --project CistaNAS.Viewer.SmokeTests -c Release --no-build -- $target
+            if ($LASTEXITCODE -ne 0) { $failures++; Write-Output "MEDIA_${case}_WIN32_FAILED" }
+          }
+          if ($failures -ne 0) { throw "$failures media checks failed" }
