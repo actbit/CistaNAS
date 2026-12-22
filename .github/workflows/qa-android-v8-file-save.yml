@@ -1,0 +1,561 @@
+name: Isolated Android V8 native file save
+on:
+  push:
+    branches: [qa/android-v8-save-8bcc4ec]
+permissions:
+  contents: read
+jobs:
+  native-android:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 8bcc4eca353360a5d512734c902e6eba3a098cea
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-dotnet@a98b56852c35b8e3190ac28c8c2271da59106c68
+        with:
+          global-json-file: global.json
+      - uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961
+        with:
+          distribution: microsoft
+          java-version: '21'
+      - name: Compose approved heads and provision Android SDK
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "8bcc4eca353360a5d512734c902e6eba3a098cea"
+          git diff --check
+          git rev-parse HEAD^{tree}
+          test -c /dev/kvm
+          sudo chmod 666 /dev/kvm
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends libpulse0 libnss3 libxkbcommon-x11-0 libxcb-cursor0
+          manager=$(find "$ANDROID_HOME/cmdline-tools" -type f -path '*/bin/sdkmanager' | sort -V | tail -n1)
+          test -x "$manager"
+          sdk_bin=$(dirname "$manager")
+          printf '%s\n' "$ANDROID_HOME/platform-tools" "$ANDROID_HOME/emulator" >> "$GITHUB_PATH"
+          "$manager" --sdk_root="$ANDROID_HOME" 'platform-tools' 'emulator' 'system-images;android-35;google_apis;x86_64'
+          export ANDROID_USER_HOME="$RUNNER_TEMP/android-receiver-user" ANDROID_AVD_HOME="$RUNNER_TEMP/android-receiver-avd"
+          mkdir -p "$ANDROID_USER_HOME" "$ANDROID_AVD_HOME"
+          printf 'ANDROID_USER_HOME=%s\nANDROID_AVD_HOME=%s\n' "$ANDROID_USER_HOME" "$ANDROID_AVD_HOME" >> "$GITHUB_ENV"
+          echo no | "$sdk_bin/avdmanager" create avd --force --name receiver_fixture -p "$ANDROID_AVD_HOME/receiver_fixture.avd" -k 'system-images;android-35;google_apis;x86_64'
+          test -s "$ANDROID_AVD_HOME/receiver_fixture.ini"
+          "$ANDROID_HOME/emulator/emulator" -list-avds | grep -Fx receiver_fixture
+          dotnet workload install android --skip-manifest-update
+      - name: Build disposable fixture runner and Android instrumented smoke
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          state="$RUNNER_TEMP/android-receiver"
+          mkdir -p "$state" CistaNAS.Mobile/Resources/raw CistaNAS.Mobile/Resources/xml .android-receiver-fixture
+          openssl req -x509 -newkey rsa:2048 -nodes -subj /CN=Cista-QA-Local-CA -addext 'basicConstraints=critical,CA:TRUE' -days 1 -keyout "$state/ca.key" -out "$state/ca.pem" 2>/dev/null
+          openssl req -new -newkey rsa:2048 -nodes -subj /CN=localhost -keyout "$state/leaf.key" -out "$state/leaf.csr" 2>/dev/null
+          printf 'subjectAltName=DNS:localhost,IP:127.0.0.1\nextendedKeyUsage=serverAuth\n' > "$state/leaf.ext"
+          openssl x509 -req -CA "$state/ca.pem" -CAkey "$state/ca.key" -CAcreateserial -days 1 -in "$state/leaf.csr" -out "$state/leaf.pem" -extfile "$state/leaf.ext"
+          cp "$state/ca.pem" CistaNAS.Mobile/Resources/raw/qa_fixture_ca.pem
+          cat > CistaNAS.Mobile/Resources/xml/qa_network_security.xml <<'XML'
+          <?xml version="1.0" encoding="utf-8"?>
+          <network-security-config>
+            <domain-config cleartextTrafficPermitted="false">
+              <domain includeSubdomains="false">localhost</domain>
+              <trust-anchors><certificates src="@raw/qa_fixture_ca" /></trust-anchors>
+            </domain-config>
+          </network-security-config>
+          XML
+          python3 - <<'PY'
+          from pathlib import Path
+          p=Path('CistaNAS.Mobile/AndroidManifest.xml')
+          t=p.read_text()
+          assert t.count('android:allowBackup')==1
+          p.write_text(t.replace('android:allowBackup','android:networkSecurityConfig="@xml/qa_network_security" android:allowBackup'))
+          p=Path('CistaNAS.Mobile/MainActivity.cs')
+          t=p.read_text()
+          assert t.count('base.OnCreate(savedInstanceState);')==1
+          p.write_text(t.replace('base.OnCreate(savedInstanceState);','base.OnCreate(savedInstanceState);\n        if (Intent?.GetBooleanExtra("qaNativeV8", false) == true)\n            Avalonia.Threading.Dispatcher.UIThread.Post(() => _ = Testing.QaV8Slot.RunAsync(this));'))
+          p=Path('CistaNAS.Web/Program.cs')
+          t=p.read_text()
+          marker='var app = builder.Build();'
+          assert t.count(marker)==1
+          t=t.replace(marker,'''builder.Services.AddScoped<CistaNAS.Web.Services.V8.V8VolumeBootstrap>();
+          var app = builder.Build();
+          int qaCommitCalls = 0;
+          app.Use(async (HttpContext context, RequestDelegate next) =>
+          {
+              var path = context.Request.Path.Value ?? "";
+              if (path.Contains("/saves/", StringComparison.Ordinal) &&
+                 (HttpMethods.IsPut(context.Request.Method) || HttpMethods.IsPost(context.Request.Method)))
+              {
+                  string phase = path.EndsWith("/commit", StringComparison.Ordinal) ? "commit" :
+                      path.EndsWith("/admission", StringComparison.Ordinal) ? "admission" : "chunk";
+                  int count = phase == "commit" ? Interlocked.Increment(ref qaCommitCalls) : 0;
+                  context.Response.OnStarting(() =>
+                  {
+                      Console.WriteLine($"QA_FILE_WRITE {phase} {count} {context.Response.StatusCode} {path}");
+                      if (phase == "commit" && count == 1 && context.Response.StatusCode == 200) context.Abort();
+                      return Task.CompletedTask;
+                  });
+              }
+              await next(context);
+          });''')
+          marker='app.MapConfiguredV8PasswordVault(cista.V8);'
+          assert t.count(marker)==1
+          p.write_text(t.replace(marker,marker+'''
+          app.MapV8OwnerVolumes(cista.V8.DeploymentId);
+          var qaSaveStore = new CistaNAS.Web.Storage.LocalStorageProvider(
+              System.Environment.GetEnvironmentVariable("QA_SAVE_OBJECTS")!,
+              enableImmutableCreate: true);
+          app.MapV8AdmittedFileWrites(cista.V8.DeploymentId, qaSaveStore);
+          app.MapV8PinnedFileReads(cista.V8.DeploymentId, qaSaveStore);
+          '''))
+          PY
+          cat > CistaNAS.Mobile/QaV8Slot.cs <<'CS'
+          using System.Text.Json;
+          using Avalonia;
+          using Avalonia.Automation.Peers;
+          using Avalonia.Controls;
+          using Avalonia.Controls.ApplicationLifetimes;
+          using Avalonia.VisualTree;
+          using CistaNAS.Mobile.Core.ViewModels;
+          using CistaNAS.Mobile.Views;
+          
+          namespace CistaNAS.Mobile.Testing;
+          
+          internal static class QaV8Slot
+          {
+              public static async Task RunAsync(MainActivity activity)
+              {
+                  const string tag = "CistaV8Qa";
+                  string stage = "start";
+                  try
+                  {
+                      using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(220));
+                      async Task Wait(Func<bool> predicate)
+                      {
+                          while (!predicate()) await Task.Delay(80, timeout.Token);
+                      }
+                      static void Check(bool ok)
+                      {
+                          if (!ok) throw new InvalidOperationException();
+                      }
+                      string Input(string key) => activity.Intent?.GetStringExtra(key) ?? throw new InvalidOperationException();
+                      using var config = JsonDocument.Parse(Convert.FromBase64String(Input("qaPublic")));
+                      string pin = config.RootElement.GetProperty("fingerprint").GetString()!;
+                      string deployment = config.RootElement.GetProperty("deployment").GetGuid().ToString("D");
+                      string password = Input("qaVolume");
+                      await Wait(() => App.Services is not null && Avalonia.Application.Current?.ApplicationLifetime is ISingleViewApplicationLifetime);
+                      var services = App.Services!;
+                      var lifetime = (ISingleViewApplicationLifetime)Avalonia.Application.Current!.ApplicationLifetime!;
+                      stage = "actual-https-login";
+                      services.Session.ConfigureServer("https://localhost:25443/");
+                      services.Session.SetToken(await services.Session.Api.LoginAsync("admin", Input("qaAccount")));
+                      stage = "launch-from-normal-volumes";
+                      var landing = new VolumesViewModel(services);
+                      services.Navigation.NavigateToRoot(landing);
+                      await Wait(() => landing.HasV8OwnerVolumes && !landing.IsBusy);
+                      static void Click(Control host, string caption)
+                      {
+                          var button = host.GetVisualDescendants().OfType<Avalonia.Controls.Button>().Single(b => Equals(b.Content, caption));
+                          button.BringIntoView();
+                          Check(button.IsEffectivelyVisible && button.IsEffectivelyEnabled);
+                          new ButtonAutomationPeer(button).Invoke();
+                      }
+                      var volumes = lifetime.MainView!.GetVisualDescendants().OfType<VolumesView>().Single();
+                      Click(volumes, "V8 所有ボリューム");
+                      V8OwnerVolumesView? view = null;
+                      await Wait(() =>
+                      {
+                          view = lifetime.MainView!.GetVisualDescendants().OfType<V8OwnerVolumesView>().SingleOrDefault();
+                          return view?.IsEffectivelyVisible == true && view.DataContext is V8OwnerVolumesViewModel { Available: true, IsBusy: false };
+                      });
+                      Check(TopLevel.GetTopLevel(view!)?.TryGetPlatformHandle()?.Handle is { } handle && handle != IntPtr.Zero);
+                      var vm = (V8OwnerVolumesViewModel)view!.DataContext!;
+                      TextBox Field(string placeholder) => view.GetVisualDescendants().OfType<TextBox>()
+                          .Single(x => Equals(x.PlaceholderText, placeholder));
+                      stage = "self-pin-rejection";
+                      Field("控えてある導入 ID").Text = deployment;
+                      var pinEntry = Field("控えてある自分の署名指紋");
+                      pinEntry.Text = (pin[0]=='F' ? "E" : "F") + pin[1..];
+                      await Wait(() => vm.Fingerprint == pinEntry.Text && vm.Deployment == deployment);
+                      Click(view, "署名指紋を照合");
+                      await Wait(() => !vm.IsBusy && vm.Status.Contains("一致しません", StringComparison.Ordinal));
+                      Check(!vm.IsBound && vm.VolumeIds.Count == 0);
+                      Android.Util.Log.Info(tag,"OWNER_BAD_PIN_REJECTED");
+                      pinEntry.Text = pin;
+                      await Wait(() => vm.Fingerprint == pin);
+                      Click(view, "署名指紋を照合");
+                      await Wait(() => vm.IsBound && !vm.IsBusy);
+                      Check(vm.VolumeIds.Count == 0);
+                      stage = "local-prepare";
+                      var p = Field("新しいボリュームパスワード");
+                      var confirm = Field("同じパスワードをもう一度入力");
+                      Check(p.PasswordChar == '*' && confirm.PasswordChar == '*');
+                      p.Text = confirm.Text = password;
+                      await Wait(() => vm.Password == password && vm.Confirmation == password);
+                      Click(view, "作成を準備");
+                      await Wait(() => vm.HasDraft && !vm.IsBusy);
+                      Check(vm.Password.Length == 0 && vm.Confirmation.Length == 0 && vm.VolumeIds.Count == 0);
+                      stage = "create-owner-volume";
+                      Click(view, "確認して作成・再試行");
+                      await Wait(() => !vm.IsBusy && !vm.HasDraft && vm.VolumeIds.Count == 1 && vm.SelectedId.HasValue);
+                      var list = view.GetVisualDescendants().OfType<ListBox>().Single();
+                      list.BringIntoView();
+                      var id = vm.SelectedId!.Value;
+                      await Wait(() => list.IsEffectivelyVisible && list.SelectedItem is Guid selected && id == selected
+                          && list.GetVisualDescendants().OfType<TextBlock>().Any(x => x.IsEffectivelyVisible && x.Text == id.ToString("D")));
+                      stage = "select-and-check";
+                      Click(view, "選択したボリュームを確認");
+                      await Wait(() => !vm.IsBusy && vm.Status.Contains("未マウント", StringComparison.Ordinal));
+                      Android.Util.Log.Info(tag,"OWNER_CREATED_AND_SELECTED "+id.ToString("D"));
+                      stage = "cancel-picker";
+                      var filePassword = Field("選択したボリュームのパスワード");
+                      Check(filePassword.PasswordChar == '*');
+                      filePassword.Text = password;
+                      await Wait(() => vm.FilePassword == password);
+                      Android.Util.Log.Info(tag,"QA_CANCEL_PICKER");
+                      Click(view, "ファイルを選択して準備");
+                      await Wait(() => !vm.IsBusy && vm.FileStatus.Contains("取り消しました", StringComparison.Ordinal));
+                      Check(!vm.HasFileDraft && vm.FilePassword.Length == 0);
+                      Android.Util.Log.Info(tag,"QA_CANCEL_CONFIRMED");
+                      stage = "choose-real-document";
+                      filePassword.Text = password;
+                      await Wait(() => vm.FilePassword == password);
+                      Android.Util.Log.Info(tag,"QA_SELECT_PICKER");
+                      Click(view, "ファイルを選択して準備");
+                      await Wait(() => !vm.IsBusy && vm.HasFileDraft);
+                      Check(vm.FilePassword.Length == 0 && vm.FilePrepared.Contains(id.ToString("D"), StringComparison.Ordinal));
+                      var prepared = Guid.Parse(vm.FilePrepared.Split(' ').Last());
+                      var send = view.GetVisualDescendants().OfType<Avalonia.Controls.Button>()
+                          .Single(b => Equals(b.Content, "確認してファイルを保存・再試行"));
+                      send.BringIntoView();
+                      await Wait(() => send.IsEffectivelyVisible && send.IsEffectivelyEnabled);
+                      Android.Util.Log.Info(tag,"QA_FILE_PREPARED "+prepared.ToString("D"));
+                      // The host independently checks zero write requests while confirmation is pending.
+                      stage = "wait-explicit-confirmation";
+                      await Wait(() => !vm.HasFileDraft || vm.FileStatus.Contains("再試行", StringComparison.Ordinal));
+                      if (!vm.HasFileDraft)
+                          Android.Util.Log.Error(tag,"QA_TERMINAL_STATUS "+(vm.FileStatus.Contains("保存を確認しました", StringComparison.Ordinal) ? "success" : "rejected"));
+                      Check(vm.HasFileDraft);
+                      Android.Util.Log.Info(tag,"QA_COMMIT_REPLY_LOST");
+                      stage = "retry-same-save";
+                      Click(view, "確認してファイルを保存・再試行");
+                      await Wait(() => !vm.IsBusy && !vm.HasFileDraft && vm.FileStatus.Contains("保存を確認しました", StringComparison.Ordinal));
+                      Check(vm.FileStatus.Contains(prepared.ToString("D"), StringComparison.Ordinal));
+                      Android.Util.Log.Info(tag,"QA_FILE_SAVED "+id.ToString("D")+" "+prepared.ToString("D"));
+                      services.Navigation.NavigateToRoot(new ConnectViewModel(services));
+                      await Wait(() => vm.SelectedId is null && vm.FileStatus.Length == 0 && vm.FilePassword.Length == 0);
+                      services.ClearSession();
+                      Android.Util.Log.Info(tag,"PASS Android native owner file save");
+                  }
+                  catch (Exception e) { Android.Util.Log.Error(tag,"FAIL "+stage+" "+e.GetType().Name); }
+              }
+          }
+          CS
+          cat > .android-receiver-fixture/Fixture.csproj <<'CSPROJ'
+          <Project Sdk="Microsoft.NET.Sdk"><PropertyGroup><OutputType>Exe</OutputType><TargetFramework>net10.0</TargetFramework><AssemblyName>CistaNAS.Tests</AssemblyName><ImplicitUsings>enable</ImplicitUsings><Nullable>enable</Nullable></PropertyGroup><ItemGroup><ProjectReference Include="../CistaNAS.Api.Client/CistaNAS.Api.Client.csproj" /></ItemGroup></Project>
+          CSPROJ
+          cat > .android-receiver-fixture/Program.cs <<'CS'
+          using System.Net.Http.Json;
+          using System.Security.Cryptography;
+          using System.Text.Json;
+          using CistaNAS.Client.Api;
+          using CistaNAS.Shared.Crypto.V8;
+          using CistaNAS.Shared.Crypto;
+          
+          static void Check(bool b, string stage) { if (!b) throw new InvalidOperationException(stage); }
+          var opt = new JsonSerializerOptions(JsonSerializerDefaults.Web);
+          var origin = new Uri("https://localhost:25443/");
+          var pass = Environment.GetEnvironmentVariable("QA_ACCOUNT")!;
+          var communication = System.Text.Encoding.UTF8.GetBytes(Environment.GetEnvironmentVariable("QA_COMM")!);
+          var secret = System.Text.Encoding.UTF8.GetBytes(Environment.GetEnvironmentVariable("QA_VOLUME")!);
+          try {
+              using var http = new HttpClient { BaseAddress = origin };
+              if (args.Length == 1) {
+                  using var setup = await http.PostAsJsonAsync("/api/v1/auth/setup", new { username="admin",password=pass });
+                  Check(setup.IsSuccessStatusCode || setup.StatusCode == System.Net.HttpStatusCode.Conflict, "isolated setup denied");
+              }
+              using var login = await http.PostAsJsonAsync("/api/v1/auth/login",new {username="admin",password=pass});
+              login.EnsureSuccessStatusCode();
+              using var json = JsonDocument.Parse(await login.Content.ReadAsByteArrayAsync());
+              using var client = new CistaNasV8SigningIdentityClient(origin,json.RootElement.GetProperty("accessToken").GetString()!);
+              var own = (await client.GetOwnAsync())!;
+              if (args.Length == 1) {
+                  var enrollment = client.PrepareEnrollment(own, communication);
+                  Check(await client.PutOwnAsync(own,enrollment) == V8SigningIdentityRegistration.Created,"fixture enrollment failed");
+                  File.WriteAllText(args[0]+"/public.json", JsonSerializer.Serialize(new {
+                      deployment=enrollment.Card.DeploymentId, fingerprint=enrollment.Card.Fingerprint },opt));
+              } else {
+                  var card = own.Enrollment!.Card;
+                  var bound = client.BindOwnerVolumes(own,card.DeploymentId,new(card.UserId,card.Fingerprint));
+                  var created = Guid.Parse(args[1]);
+                  var page = (await client.ListOwnerVolumesAsync(bound))!;
+                  Check(page.VolumeIds.Count == 1 && page.VolumeIds[0] == created && page.NextAfter is null,"expected one exact persistent volume");
+                  var stored = (await client.ReadOwnOwnerVolumeAsync(bound,created))!;
+                  using var clear = V8OwnerPasswordBootstrap.Open(stored.Scope,stored.PasswordWrap,secret);
+                  Check(clear.Borrow().Length == 32,"fresh local unlock failed");
+                  var file = Guid.Parse(args[2]);
+                  var scope = new V8PinnedReadScope(new(card.DeploymentId,created,file,stored.Scope.KeyEpoch),1);
+                  var path = $"/api/v8/owner/volumes/{created:D}/files/{file:D}";
+                  var query = $"?epoch={stored.Scope.KeyEpoch}&generation=1";
+                  http.DefaultRequestHeaders.Authorization = new("Bearer",json.RootElement.GetProperty("accessToken").GetString());
+                  using var response = await http.GetAsync(path+query);
+                  response.EnsureSuccessStatusCode();
+                  Check(response.Headers.CacheControl?.NoStore == true,"descriptor caching");
+                  using var payload = JsonDocument.Parse(await response.Content.ReadAsByteArrayAsync());
+                  var d = payload.RootElement;
+                  Check(d.GetProperty("scope").Deserialize<V8PinnedReadScope>(opt) == scope,"scope");
+                  var dekRecord = d.GetProperty("dek").Deserialize<V8FileDekRecord>(opt)!;
+                  byte[] key = clear.Borrow().ToArray();
+                  byte[] dek = V8FileDekRecords.Unwrap(dekRecord,key,scope.File);
+                  V8ReadLayoutCommitment layout;
+                  try {
+                      byte[] opaque = E2eeCrypto.DecryptStrictPinnedChunk(d.GetProperty("encryptedMetadata").GetBytesFromBase64(),dek,int.MaxValue,0);
+                      try { layout = JsonSerializer.Deserialize<V8ReadLayoutCommitment>(opaque)!; }
+                      finally { CryptographicOperations.ZeroMemory(opaque); }
+                  } finally { CryptographicOperations.ZeroMemory(dek); }
+                  var chunks = d.GetProperty("chunks").EnumerateArray().ToArray();
+                  Check(chunks.Length == 2,"two actual chunks");
+                  var pinned = V8ReadManifestCommitment.Bind(scope,layout,dekRecord,chunks.Select(c =>
+                      new V8PinnedChunkMetadata(c.GetProperty("ordinal").GetInt32(),0,
+                          c.GetProperty("ciphertextSha256").GetString()!)).ToArray());
+                  using var lifetime = new CancellationTokenSource(TimeSpan.FromSeconds(40));
+                  var ordinals = new HashSet<int>();
+                  using var reader = V8PinnedFileReader.Open(scope,pinned,key,async (request,buffer,ct) => {
+                      using var reply = await http.GetAsync(path+$"/chunks/{request.Ordinal}"+query,HttpCompletionOption.ResponseHeadersRead,ct);
+                      reply.EnsureSuccessStatusCode();
+                      Check(reply.Headers.CacheControl?.NoStore == true && reply.Content.Headers.ContentLength == buffer.Length &&
+                          reply.Headers.GetValues("X-Cista-V8-Generation").Single()=="1" &&
+                          reply.Headers.GetValues("X-Cista-V8-Ordinal").Single()==request.Ordinal.ToString(),"chunk shape");
+                      await using var body = await reply.Content.ReadAsStreamAsync(ct);
+                      await body.ReadExactlyAsync(buffer,ct);
+                      Check(await body.ReadAsync(new byte[1],ct)==0,"chunk EOF");
+                      ordinals.Add(request.Ordinal);
+                      return new V8PinnedChunkReceipt(request,buffer.Length);
+                  },lifetime.Token);
+                  CryptographicOperations.ZeroMemory(key);
+                  byte[] expected = await File.ReadAllBytesAsync(args[0]+"/qa-v8-save.txt");
+                  byte[] all = new byte[expected.Length];
+                  Check(reader.Length == all.Length,"length");
+                  for (int offset=0; offset<all.Length;) {
+                      int n = Math.Min(V8PinnedFileReader.MaxReadBytes,all.Length-offset);
+                      Check(await reader.ReadAsync(offset,all.AsMemory(offset,n)) == n,"read length");
+                      offset += n;
+                  }
+                  Check(ordinals.SetEquals([0,1]) && all.AsSpan().SequenceEqual(expected) &&
+                      await reader.ReadAsync(all.Length,new byte[1])==0,"full roundtrip");
+                  Console.WriteLine($"INDEPENDENT_ANDROID_FILE_SHA256 {all.Length} {Convert.ToHexString(SHA256.HashData(all))}");
+              }
+          } finally {
+              CryptographicOperations.ZeroMemory(communication);
+              CryptographicOperations.ZeroMemory(secret);
+          }
+          CS
+          dotnet build .android-receiver-fixture/Fixture.csproj -c Release
+          dotnet build CistaNAS.Web/CistaNAS.Web.csproj -c Release
+          dotnet build CistaNAS.Mobile/CistaNAS.Mobile.csproj -c Debug -r android-x64 -p:AndroidSdkDirectory="$ANDROID_HOME" -p:JavaSdkDirectory="$JAVA_HOME" -p:AcceptAndroidSdkLicenses=true -p:EmbedAssembliesIntoApk=true
+      - name: Actual Android V8 picker save and independent HTTPS readback
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          state="$RUNNER_TEMP/android-receiver"
+          app_pid=
+          emulator_pid=
+          cleanup() {
+            if [ -f "$state/backend.log" ]; then grep -E '^QA_FILE_WRITE |Request finished .*\/api\/v8\/owner\/volumes\/[^ ]+\/files\/' "$state/backend.log" | sed -E 's/(sha256=)[0-9A-Fa-f]+/\1[synthetic-digest]/g' | tail -n 20 || true; fi
+            if [ -n "$app_pid" ]; then kill "$app_pid" 2>/dev/null || true; wait "$app_pid" 2>/dev/null || true; fi
+            if [ -n "$emulator_pid" ]; then adb emu kill >/dev/null 2>&1 || true; kill "$emulator_pid" 2>/dev/null || true; wait "$emulator_pid" 2>/dev/null || true; fi
+          }
+          trap cleanup EXIT
+          export QA_ACCOUNT=Qa9!$(openssl rand -hex 17) QA_OWNER_ACCOUNT=Qa9!$(openssl rand -hex 17)
+          export QA_COMM=Qa9!$(openssl rand -hex 17) QA_OWNER_COMM=Qa9!$(openssl rand -hex 17)
+          export QA_VOLUME=Qa9!$(openssl rand -hex 17) QA_SLOT=Qa9!$(openssl rand -hex 17)
+          certpass=$(openssl rand -hex 18)
+          jwt=$(openssl rand -base64 48)
+          for value in "$QA_ACCOUNT" "$QA_OWNER_ACCOUNT" "$QA_COMM" "$QA_OWNER_COMM" "$QA_VOLUME" "$QA_SLOT" "$jwt" "$certpass"; do printf '::add-mask::%s\n' "$value"; done
+          openssl pkcs12 -export -inkey "$state/leaf.key" -in "$state/leaf.pem" -certfile "$state/ca.pem" -out "$state/cert.pfx" -passout "pass:$certpass"
+          cat /etc/ssl/certs/ca-certificates.crt "$state/ca.pem" > "$state/ca-bundle.pem"
+          export SSL_CERT_FILE="$state/ca-bundle.pem" NO_PROXY=localhost,127.0.0.1 no_proxy=localhost,127.0.0.1
+          export ASPNETCORE_ENVIRONMENT=Production ASPNETCORE_URLS=https://127.0.0.1:25443
+          export ASPNETCORE_Kestrel__Certificates__Default__Path="$state/cert.pfx" ASPNETCORE_Kestrel__Certificates__Default__Password="$certpass"
+          export CistaNas__Network__SchemeMode=https-redirect AllowedHosts='localhost;127.0.0.1'
+          export CistaNas__DataRoot="$state/data" CistaNas__Database__Provider=sqlite CistaNas__Database__ConnectionString="$state/cistanas.db"
+          export QA_SAVE_OBJECTS="$state/save-objects"
+          export CistaNas__Backup__Enabled=false CistaNas__Jwt__SigningKey="$jwt" CistaNas__Auth__DefaultAdminPassword="$QA_ACCOUNT"
+          export CistaNas__V8__EnrollmentEnabled=true CistaNas__V8__ReceiverSlotManagementEnabled=true CistaNas__V8__PasswordVaultEnabled=false
+          export CistaNas__V8__DeploymentId=$(cat /proc/sys/kernel/random/uuid)
+          (cd CistaNAS.Web && exec dotnet bin/Release/net10.0/CistaNAS.Web.dll) > "$state/backend.log" 2>&1 &
+          app_pid=$!
+          adb start-server
+          export ANDROID_SERIAL=emulator-5554
+          "$ANDROID_HOME/emulator/emulator" -version
+          "$ANDROID_HOME/emulator/emulator" -accel-check
+          "$ANDROID_HOME/emulator/emulator" -avd receiver_fixture -port 5554 -no-window -gpu swiftshader -no-snapshot -noaudio -no-boot-anim -no-metrics -feature -Vulkan > "$state/emulator.log" 2>&1 &
+          emulator_pid=$!
+          for x in {1..90}; do
+            if curl -fsS --max-time 2 --cacert "$state/ca.pem" https://localhost:25443/health >/dev/null 2>&1; then break; fi
+            kill -0 "$app_pid"
+            test "$x" -lt 90
+            sleep 1
+          done
+          dotnet .android-receiver-fixture/bin/Release/net10.0/CistaNAS.Tests.dll "$state"
+          echo 'The native owner account is enrolled via isolated HTTPS; no owner volume has been created.'
+          for x in {1..100}; do
+            if adb get-state 2>/dev/null | grep -qx device; then break; fi
+            if ! kill -0 "$emulator_pid" 2>/dev/null || [ "$x" = 100 ]; then
+              tail -n 65 "$state/emulator.log"
+              adb devices -l
+              echo 'No disposable Android device registered with adb.'
+              exit 1
+            fi
+            sleep 2
+          done
+          for x in {1..120}; do
+            if test "$(adb shell getprop sys.boot_completed | tr -d '\r')" = 1; then break; fi
+            if ! kill -0 "$emulator_pid" 2>/dev/null || [ "$x" = 120 ]; then
+              tail -n 65 "$state/emulator.log"
+              echo 'Emulator: boot-completed property not available.'
+              exit 1
+            fi
+            sleep 2
+          done
+          test "$(adb shell getprop ro.product.cpu.abi | tr -d '\r')" = x86_64
+          adb shell input keyevent 82
+          adb reverse tcp:25443 tcp:25443
+          apk=$(find CistaNAS.Mobile/bin/Debug -name '*-Signed.apk' | head -n 1)
+          test -f "$apk"
+          adb install --no-incremental "$apk"
+          activity=$(adb shell cmd package resolve-activity --brief -a android.intent.action.MAIN -c android.intent.category.LAUNCHER com.cistanas.mobile | tail -1 | tr -d '\r')
+          test -n "$activity"
+          public=$(base64 -w0 "$state/public.json")
+          python3 -c 'import sys; sys.stdout.buffer.write((b"0123456789abcdef"*65539)[:1048613])' > "$state/qa-v8-save.txt"
+          test "$(wc -c < "$state/qa-v8-save.txt")" = 1048613
+          adb push "$state/qa-v8-save.txt" /sdcard/Download/qa-v8-save.txt
+          adb shell am broadcast -a android.intent.action.MEDIA_SCANNER_SCAN_FILE -d file:///sdcard/Download/qa-v8-save.txt >/dev/null
+          adb logcat -c
+          adb shell am start -n "$activity" --ez qaNativeV8 true --es qaPublic "$public" --es qaAccount "$QA_ACCOUNT" --es qaVolume "$QA_VOLUME" >/dev/null
+          python3 - <<'PY'
+          import re, subprocess, sys, time, xml.etree.ElementTree as ET
+          def run(*args): return subprocess.check_output(['adb',*args],stderr=subprocess.STDOUT).decode(errors='replace')
+          def tap(node, fraction=.5):
+              nums=re.findall(r'\d+',node.get('bounds',''))
+              if len(nums)!=4:return False
+              a,b,c,d=map(int,nums)
+              if c<=a or d<=b:return False
+              run('shell','input','tap',str(a+int((c-a)*fraction)),str((b+d)//2))
+              return True
+          last = None
+          did_tap_document = False
+          cancelled = False
+          for _ in range(60):
+              try:
+                  top=run('shell','dumpsys','activity','activities')
+                  focus=next((line for line in top.splitlines() if re.search(r'topResumedActivity|mResumedActivity',line,re.I)),'')
+                  lower=focus.lower()
+                  system_picker='documentsui' in lower
+                  system_chooser='chooseractivity' in lower or 'resolveractivity' in lower
+                  if did_tap_document and 'com.cistanas.mobile/' in lower:
+                      print('Selected QA document and returned to the Android CistaNAS activity.',flush=True)
+                      sys.exit(0)
+                  if 'com.google.android.apps.photos/' in lower:
+                      print('Returned from Android thumbnail preview without selecting.',flush=True)
+                      run('shell','input','keyevent','4')
+                      did_tap_document = False
+                      time.sleep(1)
+                      continue
+                  if not cancelled and (system_picker or system_chooser):
+                      marker=run('logcat','-d','-s','CistaV8Qa:I','*:S')
+                      if 'QA_CANCEL_PICKER' in marker and 'QA_SELECT_PICKER' not in marker:
+                          run('shell','input','keyevent','4')
+                          cancelled=True
+                          time.sleep(1)
+                          continue
+                  if not cancelled or 'QA_SELECT_PICKER' not in run('logcat','-d','-s','CistaV8Qa:I','*:S'):
+                      time.sleep(1)
+                      continue
+                  if not (system_picker or system_chooser):
+                      time.sleep(1)
+                      continue
+                  run('shell','uiautomator','dump','/data/local/tmp/qr-picker.xml')
+                  root=ET.fromstring(run('shell','cat','/data/local/tmp/qr-picker.xml'))
+                  nodes=list(root.iter('node'))
+                  allowed={'android','com.android.documentsui','com.google.android.documentsui'}
+                  if not any(z.get('package') in allowed for z in nodes):
+                      time.sleep(1)
+                      continue
+                  # Files may be behind the system intent chooser first, then behind the
+                  # DocumentsUI roots drawer if the image is not in Recents yet.
+                  signatures = [(z.get('text',''),z.get('content-desc','')) for z in nodes if z.get('package') in allowed]
+                  labels = sorted({a.strip() or b.strip() for a,b in signatures if (a.strip() or b.strip()) and len(a)+len(b)<100})
+                  if labels!=last:
+                      print('Native document picker labels:', ', '.join(labels),flush=True)
+                      last=labels
+                  if system_picker and any(label.lower().startswith('qa-v8-save.txt') for label in labels):
+                      list_button = next((z for z in nodes if z.get('package') in allowed
+                          and z.get('content-desc','').strip().lower()=='list view'),None)
+                      if list_button is not None and tap(list_button):
+                          time.sleep(2)
+                          continue
+                  priorities = ('qa-v8-save.txt','Downloads','Download','Show roots','Open from') if system_picker else ('Files','Documents','Just once')
+                  for name in priorities:
+                      visible = [z for z in nodes if z.get('package') in allowed and (z.get('text','').strip().lower()==name.lower()
+                          or z.get('content-desc','').strip().lower()==name.lower()
+                      or (name=='qa-v8-save.txt' and z.get('content-desc','').strip().lower().startswith(name.lower()+',')))]
+                      if any(tap(z,.67 if name=='qa-v8-save.txt' else .5) for z in visible):
+                          if name=='qa-v8-save.txt':
+                              print('Tapped the QA document filename area in Android DocumentsUI.',flush=True)
+                              did_tap_document = True
+                              time.sleep(2)
+                          break
+              except (subprocess.SubprocessError,ET.ParseError): pass
+              time.sleep(1)
+          raise RuntimeError('native picker did not select the isolated file fixture')
+          PY
+          for x in {1..35}; do
+            adb logcat -d -s 'CistaV8Qa:I' '*:S' > "$state/android-discovery-proof.txt"
+            if grep -q 'FAIL ' "$state/android-discovery-proof.txt"; then cat "$state/android-discovery-proof.txt"; exit 1; fi
+            if grep -q 'QA_FILE_PREPARED ' "$state/android-discovery-proof.txt"; then break; fi
+            test "$x" -lt 35 || { cat "$state/android-discovery-proof.txt"; exit 1; }
+            sleep 1
+          done
+          ! grep -q '^QA_FILE_WRITE ' "$state/backend.log"
+          adb shell uiautomator dump /data/local/tmp/v8-save.xml >/dev/null
+          adb shell cat /data/local/tmp/v8-save.xml > "$state/v8-save.xml"
+          python3 - "$state/v8-save.xml" <<'PY'
+          import re, subprocess, sys, xml.etree.ElementTree as ET
+          tree = ET.parse(sys.argv[1])
+          label = "確認してファイルを保存・再試行"
+          matched = [n for n in tree.iter('node') if label in (n.get('text'),n.get('content-desc')) and n.get('enabled')=='true']
+          assert matched, "native confirmation button was unavailable"
+          bounds = list(map(int,re.findall(r'\d+',matched[0].get('bounds',''))))
+          assert len(bounds)==4 and bounds[2]>bounds[0] and bounds[3]>bounds[1]
+          subprocess.run(['adb','shell','input','tap',str((bounds[0]+bounds[2])//2),str((bounds[1]+bounds[3])//2)],check=True)
+          PY
+          for x in {1..50}; do
+            adb logcat -d -s 'CistaV8Qa:I' '*:S' > "$state/android-discovery-proof.txt"
+            if grep -q 'FAIL ' "$state/android-discovery-proof.txt"; then cat "$state/android-discovery-proof.txt"; exit 1; fi
+            if grep -q 'PASS Android native owner file save' "$state/android-discovery-proof.txt"; then break; fi
+            test "$x" -lt 50 || { cat "$state/android-discovery-proof.txt"; exit 1; }
+            sleep 1
+          done
+          grep -q 'QA_CANCEL_CONFIRMED' "$state/android-discovery-proof.txt"
+          grep -q 'QA_COMMIT_REPLY_LOST' "$state/android-discovery-proof.txt"
+          test "$(grep -c '^QA_FILE_WRITE admission 0 204 ' "$state/backend.log")" = 1
+          test "$(grep -c '^QA_FILE_WRITE chunk 0 204 ' "$state/backend.log")" = 2
+          test "$(grep -c '^QA_FILE_WRITE ' "$state/backend.log")" = 5
+          commit1=$(awk '/^QA_FILE_WRITE commit 1 200 /{print $5}' "$state/backend.log")
+          commit2=$(awk '/^QA_FILE_WRITE commit 2 200 /{print $5}' "$state/backend.log")
+          test -n "$commit1" && test "$commit1" = "$commit2"
+          ids=$(sed -n 's/.*QA_FILE_SAVED \([0-9a-f-]\{36\} [0-9a-f-]\{36\}\).*/\1/p' "$state/android-discovery-proof.txt" | tail -1)
+          read -r volume file <<< "$ids"
+          test -n "$volume" && test -n "$file"
+          dotnet .android-receiver-fixture/bin/Release/net10.0/CistaNAS.Tests.dll "$state" "$volume" "$file" >> "$state/android-discovery-proof.txt"
+          cat "$state/android-discovery-proof.txt"
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        if: always()
+        with:
+          name: android-v8-owner-save-proof
+          path: ${{ runner.temp }}/android-receiver/android-discovery-proof.txt
+          retention-days: 14
