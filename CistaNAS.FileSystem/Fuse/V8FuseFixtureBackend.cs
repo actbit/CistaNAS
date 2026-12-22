@@ -28,8 +28,8 @@ internal sealed class V8FuseFixtureBackend : ILinuxFuseBackend, IAsyncDisposable
     {
         ct.ThrowIfCancellationRequested();
         if (IsRoot(path)) return Task.FromResult(Stat("/", true, 0));
-        return Task.FromResult(IsFile(path) && _snapshot() is { } snapshot
-            ? Stat("/" + FileName, false, snapshot.Length) : null!);
+        if (!IsFile(path) || _snapshot() is not { } snapshot) throw new FileNotFoundException();
+        return Task.FromResult(Stat("/" + FileName, false, snapshot.Length));
     }
 
     public E2eeFuseStat GetOpenFileAttr(ulong handle)
