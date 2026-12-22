@@ -1,0 +1,106 @@
+name: E2E-191 isolated explicit E2EE browser download
+on:
+  push:
+    branches: [qa/e2e191-explicit-download-bdb01d4]
+    paths: [.github/workflows/qa-e2e191.yml]
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-dotnet@a98b56852c35b8e3190ac28c8c2271da59106c68
+        with:
+          global-json-file: global.json
+      - name: Add temporary ordinary UI fixture
+        run: |
+          git diff --quiet bdb01d41a9b4ae7ea822d0daba403a5389f1aac8 HEAD -- . ':(exclude).github/workflows/qa-e2e191.yml'
+          cat > CistaNAS.PlaywrightTests/QaExplicitDownload.cs <<'CS'
+          using System.Security.Cryptography;
+          using Microsoft.Playwright;
+          
+          namespace CistaNAS.PlaywrightTests;
+          public partial class E2eeBrowserTests
+          {
+              [Fact]
+              public async Task QaExplicitE2eeDownloadWritesOnlySelectedOutput()
+              {
+                  string volName=await CreateE2eeVolumeAsync();
+                  string name="explicit-save-fixture.bin";
+                  var root=Directory.CreateTempSubdirectory("cista-qa191-");
+                  var src=Path.Combine(root.FullName,"input");
+                  var dst=Path.Combine(root.FullName,"chosen");
+                  Directory.CreateDirectory(src);
+                  Directory.CreateDirectory(dst);
+                  string source=Path.Combine(src,name), selected=Path.Combine(dst,"chosen-copy.bin");
+                  byte[] bytes=RandomNumberGenerator.GetBytes(4097);
+                  await File.WriteAllBytesAsync(source,bytes);
+                  string? browserPath=null;
+                  var context=await fixture.CreateAuthenticatedContextAsync();
+                  try
+                  {
+                      var page=await context.NewPageAsync();
+                      await page.GotoAsync($"{fixture.BaseUrl}/files/{volName}");
+                      await page.WaitForFunctionAsync("() => document.querySelector('input[type=password]') !== null",
+                          options:new PageWaitForFunctionOptions { Timeout=60000 });
+                      await page.Locator("#file-volume-password").FillAsync(PlaywrightWebAppFixture.Password);
+                      await page.Locator("#file-volume-password").PressAsync("Tab");
+                      await page.GetByRole(AriaRole.Button,new PageGetByRoleOptions{Name="ロック解除"}).ClickAsync();
+                      await page.WaitForFunctionAsync("() => document.body.textContent.includes('クライアント側暗号化有効')",
+                          options:new PageWaitForFunctionOptions { Timeout=30000 });
+                      await page.SetInputFilesAsync("input[type=file]",source);
+                      await page.WaitForFunctionAsync("() => document.body.textContent.includes('explicit-save-fixture.bin')",
+                          options:new PageWaitForFunctionOptions { Timeout=30000 });
+                      Assert.Empty(Directory.EnumerateFileSystemEntries(dst));
+                      Assert.Equal(1,await page.GetByRole(AriaRole.Button,new PageGetByRoleOptions{Name="DL",Exact=true}).CountAsync());
+                      var download=await page.RunAndWaitForDownloadAsync(async()=>await page.GetByRole(
+                        AriaRole.Button,new PageGetByRoleOptions{Name="DL",Exact=true}).First.ClickAsync(),
+                        new PageRunAndWaitForDownloadOptions{Timeout=30000});
+                      Assert.Equal(name,download.SuggestedFilename);
+                      browserPath=await download.PathAsync();
+                      Assert.NotNull(browserPath);
+                      await download.SaveAsAsync(selected);
+                      Assert.Equal(selected,Assert.Single(Directory.GetFiles(dst)));
+                      byte[] actual=await File.ReadAllBytesAsync(selected);
+                      Assert.Equal(bytes,actual);
+                      Assert.Equal(SHA256.HashData(bytes),SHA256.HashData(actual));
+                      Assert.Equal(bytes,await File.ReadAllBytesAsync(source));
+                      Console.WriteLine("QA191_EXPLICIT_OUTPUT_SHA "+Convert.ToHexString(SHA256.HashData(actual)));
+                  }
+                  finally {await context.CloseAsync();}
+                  try
+                  {
+                      Assert.NotNull(browserPath);
+                      Assert.False(File.Exists(browserPath));
+                      Assert.Equal(selected,Assert.Single(Directory.GetFiles(dst)));
+                      Assert.Equal(bytes,await File.ReadAllBytesAsync(selected));
+                      Console.WriteLine("QA191_BROWSER_TEMP_RETIRED_AND_SELECTED_OUTPUT_KEPT");
+                  }
+                  finally {root.Delete(true);}
+              }
+          }
+          CS
+      - run: dotnet build CistaNAS.PlaywrightTests/CistaNAS.PlaywrightTests.csproj
+      - run: pwsh CistaNAS.PlaywrightTests/bin/Debug/net10.0/playwright.ps1 install --with-deps chromium
+      - run: >-
+          dotnet test CistaNAS.PlaywrightTests/CistaNAS.PlaywrightTests.csproj --no-build
+          --filter FullyQualifiedName~QaExplicitE2eeDownloadWritesOnlySelectedOutput
+          --logger "console;verbosity=normal" --logger "trx;LogFileName=qa191.trx" --results-directory artifacts/test-results
+      - name: Require actual browser test
+        run: |
+          python3 - <<'PY'
+          import xml.etree.ElementTree as E
+          root=E.parse('artifacts/test-results/qa191.trx').getroot()
+          elems=[x for x in root.iter() if x.tag.endswith('UnitTestResult')]
+          assert len(elems)==1 and elems[0].get('outcome')=='Passed'
+          PY
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        if: always()
+        with:
+          name: e2e191-isolated-browser
+          path: artifacts/test-results/qa191.trx
+          retention-days: 7
