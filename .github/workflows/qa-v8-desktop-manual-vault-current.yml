@@ -97,9 +97,26 @@ jobs:
           run_client share
           stop
           start recipient-restart true false
+          mkdir "$state/client-home" "$state/client-config" "$state/client-cache" "$state/client-tmp"
           if [[ "$RUNNER_OS" == "Linux" ]]; then
-            xvfb-run -a dotnet .v8-startup-fixture/bin/Release/net10.0/CistaNAS.Tests.dll native "$state"
+            xvfb-run -a env HOME="$state/client-home" XDG_CONFIG_HOME="$state/client-config" XDG_CACHE_HOME="$state/client-cache" TMPDIR="$state/client-tmp" dotnet .v8-startup-fixture/bin/Release/net10.0/CistaNAS.Tests.dll native "$state"
           else
-            run_client native
+            env HOME="$state/client-home" XDG_CONFIG_HOME="$state/client-config" XDG_CACHE_HOME="$state/client-cache" TMPDIR="$state/client-tmp" dotnet .v8-startup-fixture/bin/Release/net10.0/CistaNAS.Tests.dll native "$state"
           fi
           stop
+          python3 - "$state" <<'PY'
+          import os, pathlib, sys
+          root=pathlib.Path(sys.argv[1])
+          names=["QA_VAULT","QA_SLOT","QA_ACCOUNT","QA_OWNER_ACCOUNT","QA_OWNER_COMM","QA_VOLUME"]
+          patterns=[os.environ[n].encode(codec) for n in names for codec in ("utf-8","utf-16le","utf-16be")]
+          for dir_name in ("data","client-home","client-config","client-cache","client-tmp"):
+            for f in (root/dir_name).rglob("*"):
+              if not f.is_file() or f.is_symlink():
+                continue
+              if f.stat().st_size > 64*1024*1024:
+                raise RuntimeError("generated fixture persistence scope exceeded")
+              buf=f.read_bytes()
+              if any(secret in buf for secret in patterns):
+                raise RuntimeError("raw generated credential was found in checked fixture persistence")
+          print("QA_NO_RAW_GENERATED_CREDENTIALS_IN_FIXED_TEST_APP_AND_SERVER_ROOTS")
+          PY
