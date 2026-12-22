@@ -7,6 +7,7 @@ permissions:
 jobs:
   https:
     runs-on: ubuntu-latest
+    timeout-minutes: 8
     steps:
       - uses: actions/checkout@v4
         with:
@@ -85,7 +86,7 @@ jobs:
               }
           }
           EOF
-          dotnet test QaNamespace -c Release -m:1 -p:BuildInParallel=false --filter FullyQualifiedName~RealHttpsNamespaceProjectsVerifiedNames --logger 'console;verbosity=normal' --logger 'trx;LogFileName=native-named.trx' --results-directory "$RUNNER_TEMP/named-proof"
+          timeout --signal=TERM --kill-after=15s 180s dotnet test QaNamespace -c Release -m:1 -p:BuildInParallel=false --filter FullyQualifiedName~RealHttpsNamespaceProjectsVerifiedNames --logger 'console;verbosity=normal' --logger 'trx;LogFileName=native-named.trx' --results-directory "$RUNNER_TEMP/named-proof"
           grep -F QA_NAMED_FUSE_ACTUAL_KERNEL_MOUNT "$RUNNER_TEMP/named-proof/native-named.trx"
           grep -F QA_FUSE_ROOT_CREATE_FSYNC_LOST_REAL_200 "$RUNNER_TEMP/named-proof/native-named.trx"
           grep -F QA_FUSE_ROOT_CREATE_REMOUNT_4097_SHA256 "$RUNNER_TEMP/named-proof/native-named.trx"

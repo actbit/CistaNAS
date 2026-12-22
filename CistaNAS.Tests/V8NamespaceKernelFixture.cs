@@ -34,11 +34,14 @@ public sealed partial class V8OwnerVolumeEndpointTests
                 Assert.Equal(SHA256.HashData(previous), SHA256.HashData(await File.ReadAllBytesAsync(original)));
                 await WaitForRelease(projection);
                 Assert.False(File.Exists(path));
+                Console.WriteLine("QA_ROOT_BEFORE_KERNEL_CREATE");
                 using (var handle = File.OpenHandle(path, FileMode.CreateNew, FileAccess.ReadWrite, FileShare.None))
                 {
+                    Console.WriteLine("QA_ROOT_AFTER_KERNEL_CREATE");
                     await RandomAccess.WriteAsync(handle, expected.AsMemory(4095, 2), 4095);
                     await RandomAccess.WriteAsync(handle, expected.AsMemory(0, 4095), 0);
                     Assert.Empty(faults.Attempts);
+                    Console.WriteLine("QA_ROOT_BEFORE_KERNEL_FSYNC");
                     faults.Arm();
                     Assert.Equal(-1, KernelFsync(handle));
                     Assert.Equal(5, Marshal.GetLastPInvokeError());
@@ -53,6 +56,7 @@ public sealed partial class V8OwnerVolumeEndpointTests
                 await WaitForRelease(projection);
                 Assert.Equal(SHA256.HashData(expected), SHA256.HashData(await File.ReadAllBytesAsync(path)));
                 await WaitForRelease(projection);
+                Console.WriteLine("QA_ROOT_BEFORE_EMPTY_CREATE");
                 using (var handle = File.OpenHandle(empty, FileMode.CreateNew, FileAccess.Write, FileShare.None))
                 {
                     // A new handle is dirty even with no Write; its first fsync publishes an authenticated empty file.
