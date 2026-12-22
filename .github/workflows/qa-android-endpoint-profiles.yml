@@ -140,6 +140,7 @@ jobs:
                       Check(restored.Profiles.Count==2 && restored.Profiles[0].Url==a && restored.Profiles[1].Url==b);
                       Check(restored.SelectedProfile?.Url==b);
                       Check(app.Settings.Username is null);
+                      Android.Util.Log.Info(tag,"FRESH_PROCESS_RETAINS_TWO_PROFILES_NO_USERNAME");
                       var first=activity.Intent.GetStringExtra("qaFirst")!;
                       var second=activity.Intent.GetStringExtra("qaSecond")!;
                       async Task<LoginView> Select(Control current,string url)
@@ -148,6 +149,7 @@ jobs:
                           current.GetVisualDescendants().OfType<ComboBox>().Single().SelectedItem=model.Profiles.Single(p=>p.Url==url);
                           Click(current,"接続");
                           var login=await View<LoginView>();
+                          Android.Util.Log.Info(tag,"LOGIN_SCREEN_REACHED "+(url==a?"A":"B"));
                           var vm=(LoginViewModel)login.DataContext!;
                           Check(vm.ServerAddress==url && vm.Username=="" && vm.Password=="");
                           await Task.Delay(400,timeout.Token);
@@ -173,6 +175,7 @@ jobs:
                       var vmB=(LoginViewModel)vb.DataContext!;
                       SignIn(vb,first);
                       await Wait(()=>!vmB.IsBusy && vmB.Error is not null);
+                      Check(vmB.Error=="ユーザー名またはパスワードが違います。");
                       Check(app.Navigation.Current==vmB);
                       stage="origin-b-explicit";
                       SignIn(vb,second);
@@ -225,6 +228,16 @@ jobs:
               sleep 1
             done
             test "$ready" = yes
+          done
+          for pair in "25443:$first" "25444:$second"; do
+            port=$(printf '%s' "$pair" | cut -d: -f1)
+            pass=$(printf '%s' "$pair" | cut -d: -f2-)
+            json=$(printf '%s' "$pass" | python3 -c 'import json,sys; print(json.dumps({"username":"admin","password":sys.stdin.read()}))')
+            setup_status=$(printf '%s' "$json" | curl -sS --max-time 15 --cacert "$state/ca.pem" -o /dev/null -w '%{http_code}' -H 'Content-Type: application/json' --data-binary @- "https://localhost:$port/api/v1/auth/setup")
+            [[ "$setup_status" == 20[014] || "$setup_status" == 409 ]]
+            login_status=$(printf '%s' "$json" | curl -sS --max-time 15 --cacert "$state/ca.pem" -o /dev/null -w '%{http_code}' -H 'Content-Type: application/json' --data-binary @- "https://localhost:$port/api/v1/auth/login")
+            test "$login_status" = 200
+            printf 'Fixture initial account verified at isolated origin port %s\n' "$port"
           done
           adb start-server
           export ANDROID_SERIAL=emulator-5554
