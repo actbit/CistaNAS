@@ -386,6 +386,19 @@ public sealed partial class V8OwnerVolumeEndpointTests
                     await db.SaveChangesAsync();
                 }
 
+                var ownerCurrent = Assert.IsType<V8VerifiedNamespace>(await ownerClient.ListVerifiedOwnerNamespaceAsync(
+                    ownerBinding, ownerEnrollment.Card, volume, 1, group, lifetime.Token, current.CatalogRevision));
+                var ownerEntry = Assert.Single(ownerCurrent.Entries.Where(x => x.FileScope?.File == file));
+                using (var ownerReader = await ownerClient.OpenVerifiedOwnerPinnedFileAsync(ownerBinding,
+                    ownerEntry.FileScope!, ownerEntry.VerifiedMetadata!, group, lifetime.Token))
+                {
+                    byte[] ownerBytes = new byte[changed.Length];
+                    Assert.Equal(ownerBytes.Length, await ownerReader.ReadAsync(0, ownerBytes));
+                    Assert.Equal(SHA256.HashData(changed), SHA256.HashData(ownerBytes));
+                }
+                if (pg is null && Environment.GetEnvironmentVariable("CISTANAS_QA_NATIVE_NAMED_FUSE") == "1")
+                    await VerifyActualNamedKernelOverwriteAsync(origin, ownerToken, Handler, ownerEnrollment.Card, ownerPin,
+                        volumeState, volumePass, ownerPass, changed, lifetime.Token);
                 await using (var revoke = app.Services.CreateAsyncScope())
                 {
                     var registry = revoke.ServiceProvider.GetRequiredService<V8VolumeSlotRegistry>();

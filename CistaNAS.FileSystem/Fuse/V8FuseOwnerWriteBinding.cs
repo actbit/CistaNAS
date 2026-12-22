@@ -15,7 +15,9 @@ internal static class V8FuseOwnerWriteBinding
         CistaNasV8SigningIdentityClient client, V8OwnerVolumesSession owner, V8OwnOwnerVolume volume,
         V8PinnedReadScope target, V8PinnedFileReader? verifiedBaseline,
         Func<CancellationToken, ValueTask<byte[]>> readOwnedPassphrase, CancellationToken loginLifetime,
-        CancellationToken ct = default)
+        CancellationToken ct = default,
+        Func<CancellationToken, ValueTask<byte[]>>? readOwnedCommunicationPassphrase = null,
+        Action<long, int>? onCommitted = null)
     {
         if (!privateIsolatedDirectIoRequested)
             throw new NotSupportedException("V8 FUSE writes are limited to an explicitly private direct-I/O fixture.");
@@ -33,7 +35,10 @@ internal static class V8FuseOwnerWriteBinding
             throw new ArgumentException("A privately bound owner file and exact authenticated baseline are required.");
         using var acquisition = CancellationTokenSource.CreateLinkedTokenSource(ct, loginLifetime);
         acquisition.Token.ThrowIfCancellationRequested();
-        if (!await client.IsOwnerFileSaveAvailableAsync(owner, acquisition.Token))
+        bool signed = readOwnedCommunicationPassphrase is not null;
+        if (!(signed
+                ? await client.IsSignedOwnerFileSaveAvailableAsync(owner, acquisition.Token)
+                : await client.IsOwnerFileSaveAvailableAsync(owner, acquisition.Token)))
             throw new NotSupportedException("The isolated V8 owner write capability is not available.");
         if (verifiedBaseline is { Length: > MaxPlaintextBytes })
             throw new V8FuseWriteLimitException();
@@ -72,6 +77,13 @@ internal static class V8FuseOwnerWriteBinding
             }
             finally { CryptographicOperations.ZeroMemory(secret); }
 
+            if (readOwnedCommunicationPassphrase is not null)
+            {
+                byte[] signingSecret = await readOwnedCommunicationPassphrase(stop);
+                try { draft = client.SignPreparedOwnerFileSave(owner, draft, signingSecret, loginLifetime); }
+                finally { CryptographicOperations.ZeroMemory(signingSecret); }
+            }
+
             bool admitted = false;
             int nextChunk = 0;
             return async token =>
@@ -86,7 +98,9 @@ internal static class V8FuseOwnerWriteBinding
                     await client.StageOwnerFileChunkAsync(owner, draft, nextChunk, loginLifetime, token);
                     nextChunk++;
                 }
-                return (await client.CommitOwnerFileSaveAsync(owner, draft, loginLifetime, token)).Generation;
+                long generation = (await client.CommitOwnerFileSaveAsync(owner, draft, loginLifetime, token)).Generation;
+                if (generation == expected + 1) onCommitted?.Invoke(generation, segment.Count);
+                return generation;
             };
         }
     }
