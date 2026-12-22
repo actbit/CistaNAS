@@ -96,6 +96,8 @@ public sealed partial class V8OwnerVolumeEndpointTests
         app.MapV8ReceiverSlots(deployment);
         app.MapV8SlotDelivery(deployment);
         app.MapV8NamespaceReads(deployment, storage);
+        app.MapV8NamedAdmittedFileWrites(deployment, storage);
+        app.MapV8PinnedFileReads(deployment, storage);
         byte[] ownerPass = "synthetic owner communication phrase"u8.ToArray();
         byte[] recipientPass = "synthetic receiver communication phrase"u8.ToArray();
         byte[] volumePass = "synthetic owner volume password"u8.ToArray();
@@ -200,6 +202,28 @@ public sealed partial class V8OwnerVolumeEndpointTests
                 await DeniedAsync(anonymous, ownerUrl, HttpStatusCode.Unauthorized);
                 await DeniedAsync(receiverHttp, ownerUrl, HttpStatusCode.NotFound);
                 await DeniedAsync(receiverHttp, receiverUrl, HttpStatusCode.NotFound);
+                const string selectedName = "root-document-fixture.txt";
+                byte[] payload = Enumerable.Range(0, 4133).Select(i => (byte)(i % 251)).ToArray();
+                Assert.True(await ownerClient.IsNamedOwnerRootSaveAvailableAsync(ownerBinding, lifetime.Token));
+                Assert.False(await ownerClient.IsSignedOwnerFileSaveAvailableAsync(ownerBinding, lifetime.Token));
+                using var selectedSource = new MemoryStream(payload, writable: false);
+                var signedDraft = await ownerClient.PrepareNamedOwnerRootFileAsync(ownerBinding, volumeState,
+                    selectedName, selectedSource, payload.LongLength, volumePass, ownerPass, lifetime.Token, chunkSize: 4096);
+                Assert.True(signedDraft.IsNamed && signedDraft.IsAtomicSigned);
+                foreach (var wireBody in new[] { signedDraft.Admission(), signedDraft.Commit() })
+                {
+                    using (wireBody) Assert.DoesNotContain(selectedName, await wireBody.ReadAsStringAsync());
+                }
+                await ownerClient.BeginOwnerFileSaveAsync(ownerBinding, signedDraft, lifetime.Token);
+                for (int ordinal = 0; ordinal < signedDraft.ChunkCount; ordinal++)
+                    await ownerClient.StageOwnerFileChunkAsync(ownerBinding, signedDraft, ordinal, lifetime.Token);
+                var beforeCommit = Assert.IsType<V8VerifiedNamespace>(await ownerClient.ListVerifiedOwnerNamespaceAsync(
+                    ownerBinding, ownerEnrollment.Card, volume, 1, group, lifetime.Token));
+                Assert.DoesNotContain(beforeCommit.Entries, e => e.RelativePath == selectedName);
+                Assert.Equal(new CistaNasV8SigningIdentityClient.OwnerFileSaveReceipt(1, false),
+                    await ownerClient.CommitOwnerFileSaveAsync(ownerBinding, signedDraft, lifetime.Token));
+                Assert.Equal(new CistaNasV8SigningIdentityClient.OwnerFileSaveReceipt(1, true),
+                    await ownerClient.CommitOwnerFileSaveAsync(ownerBinding, signedDraft, lifetime.Token));
                 byte[] wire;
                 using (var response = await ownerHttp.GetAsync(ownerUrl))
                 {
@@ -208,6 +232,7 @@ public sealed partial class V8OwnerVolumeEndpointTests
                     wire = await response.Content.ReadAsByteArrayAsync();
                 }
                 Assert.DoesNotContain("private-note.txt", System.Text.Encoding.UTF8.GetString(wire));
+                Assert.DoesNotContain(selectedName, System.Text.Encoding.UTF8.GetString(wire));
                 var snapshot = Assert.IsType<V8NamespaceSnapshot>(JsonSerializer.Deserialize<V8NamespaceSnapshot>(wire,
                     new JsonSerializerOptions(JsonSerializerDefaults.Web)));
                 Assert.Throws<InvalidDataException>(() => V8NamespaceProjection.Open(
@@ -222,6 +247,10 @@ public sealed partial class V8OwnerVolumeEndpointTests
                     ownerBinding, ownerEnrollment.Card, volume, 1, group, lifetime.Token));
                 Assert.Equal(new V8PinnedReadScope(file, 1), Assert.Single(ownerListing.Entries.Where(x =>
                     x.RelativePath == "資料/private-note.txt")).FileScope);
+
+                Assert.Equal(beforeCommit.CatalogRevision + 1, ownerListing.CatalogRevision);
+                Assert.Equal(new V8PinnedReadScope(signedDraft.File, 1), Assert.Single(ownerListing.Entries.Where(x =>
+                    x.RelativePath == selectedName)).FileScope);
 
                 byte[] salt = V8SlotIdentity.CreateSalt();
                 byte[] slotKey = V8SlotIdentity.DerivePublicKey(slotPass, salt, 1, slotId, receiverId);
@@ -245,6 +274,16 @@ public sealed partial class V8OwnerVolumeEndpointTests
                     receiverBinding, received, slotPass, lifetime.Token));
                 Assert.Equal(ownerListing.Entries.Select(e => (e.RelativePath, e.FileScope)),
                     actual.Entries.Select(e => (e.RelativePath, e.FileScope)));
+                var returned = Assert.Single(actual.Entries.Where(x => x.RelativePath == selectedName));
+                var returnedScope = Assert.IsType<V8PinnedReadScope>(returned.FileScope);
+                using (var reader = await receiverClient.OpenDeliveredRecipientFileAsync(receiverBinding, received,
+                    new(returnedScope.File.FileId, returnedScope.ContentGeneration), returnedScope, slotPass, lifetime.Token))
+                {
+                    byte[] readback = new byte[payload.Length];
+                    Assert.Equal(readback.Length, await reader.ReadAsync(0, readback));
+                    Assert.Equal(payload, readback);
+                    Assert.Equal(SHA256.HashData(payload), SHA256.HashData(readback));
+                }
                 await using (var revoke = app.Services.CreateAsyncScope())
                 {
                     var registry = revoke.ServiceProvider.GetRequiredService<V8VolumeSlotRegistry>();
