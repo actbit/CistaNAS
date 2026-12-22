@@ -1,4 +1,6 @@
+using System.ComponentModel;
 using Avalonia;
+using Avalonia.Threading;
 using Avalonia.Controls;
 using Avalonia.Media.Imaging;
 using Avalonia.VisualTree;
@@ -11,32 +13,60 @@ namespace CistaNAS.Mobile.Views;
 public partial class V8ReceiverSlotsView : UserControl
 {
     private Bitmap? _image;
+    private V8ReceiverSlotsViewModel? _imageModel;
 
-    public V8ReceiverSlotsView()
+    public V8ReceiverSlotsView() => InitializeComponent();
+
+    protected override void OnAttachedToVisualTree(VisualTreeAttachmentEventArgs e)
     {
-        InitializeComponent();
-        PreviewImage.PropertyChanged += (_, args) =>
-        {
-            if (args.Property == IsVisibleProperty && !PreviewImage.IsVisible) ClearImage();
-        };
+        base.OnAttachedToVisualTree(e);
+        BindImageModel(DataContext as V8ReceiverSlotsViewModel);
     }
 
     protected override void OnDetachedFromVisualTree(VisualTreeAttachmentEventArgs e)
     {
-        if (DataContext is V8ReceiverSlotsViewModel model) model.ClearReceivedPreviewCommand.Execute(null);
-        ClearImage();
+        BindImageModel(null);
         base.OnDetachedFromVisualTree(e);
     }
 
     protected override void OnDataContextChanged(EventArgs e)
     {
-        ClearImage();
+        BindImageModel(this.IsAttachedToVisualTree() ? DataContext as V8ReceiverSlotsViewModel : null);
         base.OnDataContextChanged(e);
+    }
+
+    private void BindImageModel(V8ReceiverSlotsViewModel? model)
+    {
+        if (ReferenceEquals(_imageModel, model)) return;
+        if (_imageModel is { } previous)
+        {
+            previous.PropertyChanged -= OnImageStateChanged;
+            previous.ClearReceivedPreviewCommand.Execute(null);
+        }
+        ClearImage();
+        _imageModel = model;
+        if (model is not null) model.PropertyChanged += OnImageStateChanged;
+    }
+
+    private void OnImageStateChanged(object? sender, PropertyChangedEventArgs e)
+    {
+        if (e.PropertyName != nameof(V8ReceiverSlotsViewModel.HasReceivedImage)
+            || sender is not V8ReceiverSlotsViewModel model) return;
+        void ClearIfCurrent()
+        {
+            if (ReferenceEquals(_imageModel, model) && !model.HasReceivedImage) ClearImage();
+        }
+        if (Dispatcher.UIThread.CheckAccess()) ClearIfCurrent();
+        else Dispatcher.UIThread.Post(ClearIfCurrent);
     }
 
     private void ClearImage()
     {
-        if (PreviewImage is not null) PreviewImage.Source = null;
+        if (PreviewImage is not null)
+        {
+            PreviewImage.IsVisible = false;
+            PreviewImage.Source = null;
+        }
         _image?.Dispose();
         _image = null;
     }
@@ -46,11 +76,12 @@ public partial class V8ReceiverSlotsView : UserControl
         if (DataContext is not V8ReceiverSlotsViewModel model) return;
         await model.OpenReceivedImagePreviewAsync(ImagePreviewDecoder.DecodeV8, decoded =>
         {
-            if (!ReferenceEquals(DataContext, model) || !this.IsAttachedToVisualTree())
+            if (!ReferenceEquals(_imageModel, model) || !this.IsAttachedToVisualTree())
                 throw new OperationCanceledException();
             ClearImage();
             _image = (Bitmap)decoded;
             PreviewImage.Source = _image;
+            PreviewImage.IsVisible = true;
         });
     }
 

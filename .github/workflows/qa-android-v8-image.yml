@@ -11,7 +11,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          ref: b26d8375608ab103e0fb082409c95efb4a4f750b
+          ref: a961b738fa203356c45eb6d95c57d6ba9701450b
           fetch-depth: 0
           persist-credentials: false
       - uses: actions/setup-dotnet@a98b56852c35b8e3190ac28c8c2271da59106c68
@@ -25,7 +25,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          test "$(git rev-parse HEAD)" = "b26d8375608ab103e0fb082409c95efb4a4f750b"
+          test "$(git rev-parse HEAD)" = "a961b738fa203356c45eb6d95c57d6ba9701450b"
           git diff --check
           git rev-parse HEAD^{tree}
           test -c /dev/kvm
