@@ -254,15 +254,32 @@ jobs:
                       await Wait(()=>files.GetVisualDescendants().OfType<TextBlock>().Any(x=>x.IsEffectivelyVisible && x.Text==expectedName));
                       files.SelectedIndex=0;
                       await Wait(()=>vm.HasSelectedReceivedFile);
-                      stage = "signed-png-frame";
-                      var box=view.GetVisualDescendants().OfType<TextBox>().Single(t=>t.PlaceholderText=="受け取り専用パスワード" && t.IsEffectivelyVisible);
+                      Android.Util.Log.Info(tag,"ANDROID_SIGNED_NAME_VISIBLE_AND_SELECTED");
+                      stage = "image-preview-field";
+                      const string imageLabel="署名を照合して画像を開く";
+                      var btn=view.GetVisualDescendants().OfType<Avalonia.Controls.Button>().Single(b=>Equals(b.Content,imageLabel));
+                      var allFields=view.GetVisualDescendants().OfType<TextBox>()
+                          .Where(t=>t.PlaceholderText=="受け取り専用パスワード" && t.IsEffectivelyVisible).ToArray();
+                      var scope=btn.GetVisualParent() ?? throw new InvalidOperationException();
+                      var previewFields=scope.GetVisualDescendants().OfType<TextBox>()
+                          .Where(t=>t.PlaceholderText=="受け取り専用パスワード" && t.IsEffectivelyVisible && t.IsEffectivelyEnabled
+                              && t.PasswordChar=='●' && !t.IsUndoEnabled).ToArray();
+                      Android.Util.Log.Info(tag,"IMAGE_PREVIEW_FIELD_COUNT all="+allFields.Length+" scoped="+previewFields.Length);
+                      var box=previewFields.Single();
                       box.Text=Input("qaSlot");
-                      Click("署名を照合して画像を開く");
-                      await Wait(()=>!vm.IsBusy&&vm.HasReceivedImage);
+                      await Wait(()=>vm.ReceivedPreviewPassword==box.Text);
+                      stage="image-preview-submit";
+                      Click(imageLabel);
+                      await Wait(()=>!vm.IsBusy && (vm.HasReceivedImage || vm.ReceivedPreviewStatus.Length>0));
+                      Android.Util.Log.Info(tag,"IMAGE_PREVIEW_RESULT rendered="+vm.HasReceivedImage);
+                      Check(vm.HasReceivedImage);
+                      stage="image-visible-source";
                       var image=view.FindControl<Image>("PreviewImage")!;
                       image.BringIntoView();
                       await Wait(()=>image.IsEffectivelyVisible&&image.Source is Avalonia.Media.Imaging.Bitmap);
                       var bitmap=(Avalonia.Media.Imaging.Bitmap)image.Source!;
+                      stage="image-decoded-dimensions";
+                      Android.Util.Log.Info(tag,"IMAGE_DIMENSIONS "+bitmap.PixelSize.Width+"x"+bitmap.PixelSize.Height);
                       Check(bitmap.PixelSize.Width==16&&bitmap.PixelSize.Height==9);
                       Check(vm.ReceivedPreviewPassword=="" && vm.ReceivedPreviewStatus.Contains(expectedName,StringComparison.Ordinal));
                       Android.Util.Log.Info(tag,"ANDROID_SIGNED_NAMED_PNG_VISIBLE 16x9");
@@ -478,5 +495,6 @@ jobs:
             fi
             sleep 2
           done
+          grep -E 'ANDROID_SIGNED_NAME_VISIBLE_AND_SELECTED|IMAGE_PREVIEW_FIELD_COUNT|IMAGE_PREVIEW_RESULT|IMAGE_DIMENSIONS' "$state/android-discovery-proof.txt"
           grep -F 'ANDROID_SIGNED_NAMED_PNG_VISIBLE 16x9' "$state/android-discovery-proof.txt"
           grep -F 'PASS Android native signed-name PNG open and close' "$state/android-discovery-proof.txt"
