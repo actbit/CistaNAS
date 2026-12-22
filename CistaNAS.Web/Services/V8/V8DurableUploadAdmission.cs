@@ -8,7 +8,8 @@ using Microsoft.EntityFrameworkCore;
 namespace CistaNAS.Web.Services.V8;
 
 internal sealed record V8AdmissionPlan(V8FileDekContext Scope, Guid SaveId, long ExpectedGeneration,
-    IReadOnlyList<int> CiphertextLengths, byte[] EncryptedMetadata, V8FileDekRecord Dek, V8ConferredFileProof? OwnerProof = null);
+    IReadOnlyList<int> CiphertextLengths, byte[] EncryptedMetadata, V8FileDekRecord Dek, V8ConferredFileProof? OwnerProof = null,
+    V8AuthenticatedNamespaceRecord? NamespaceRecord = null);
 internal sealed record V8AdmissionOrdinal(V8FileDekContext Scope, Guid SaveId, int Ordinal, int Length, byte[] Sha256);
 internal enum V8AdmissionResult { Bound, AlreadyBound, Invalid, Denied, StaleGeneration, Conflict, Expired, Capacity }
 internal sealed record V8AdmissionLimits(int ActiveCount, long ActiveBytes, int RetainedCount, long RetainedBytes)
@@ -53,6 +54,11 @@ internal sealed class V8DurableUploadAdmission
             if (!V8AtomicOwnerProof.IsBound(plan, owner)) return V8AdmissionResult.Invalid;
             plan = plan with { OwnerProof = V8AtomicOwnerProof.Copy(proof), EncryptedMetadata = plan.EncryptedMetadata.ToArray() };
         }
+        if (plan.NamespaceRecord is { } name)
+        {
+            if (!V8AtomicNamedCreate.IsBound(plan, owner)) return V8AdmissionResult.Invalid;
+            plan = plan with { NamespaceRecord = V8AtomicNamedCreate.Copy(name) };
+        }
         int count = plan.CiphertextLengths.Count;
         byte[] layout = new byte[count * sizeof(int)];
         long bytes = 0;
@@ -70,6 +76,12 @@ internal sealed class V8DurableUploadAdmission
         if (!await LockCanonicalAuthorityAsync(plan.Scope, owner, ct)) return V8AdmissionResult.Denied;
         if (plan.OwnerProof is not null && !await V8AtomicOwnerProof.VerifyAsync(_db, plan, owner, ct))
             return V8AdmissionResult.Invalid;
+        if (plan.NamespaceRecord is not null)
+        {
+            var namespaceStatus = await V8AtomicNamedCreate.CheckAsync(_db, plan, owner, ct);
+            if (namespaceStatus != V8DescriptorWriteResult.Written)
+                return namespaceStatus == V8DescriptorWriteResult.Invalid ? V8AdmissionResult.Invalid : V8AdmissionResult.Conflict;
+        }
         long now = _clock.GetUtcNow().ToUnixTimeMilliseconds();
         if (!await IsCurrentGenerationAsync(plan.Scope, plan.ExpectedGeneration, ct)) return V8AdmissionResult.StaleGeneration;
         if (plan.ExpectedGeneration > 0)
@@ -239,12 +251,19 @@ internal sealed class V8DurableUploadAdmission
     private static byte[] IntentDigest(V8AdmissionPlan plan)
     {
         var dek = plan.Dek with { EncodedEnvelope = plan.Dek.EncodedEnvelope.ToArray() };
+        if (plan.NamespaceRecord is { } named)
+            return SHA256.HashData(JsonSerializer.SerializeToUtf8Bytes(new SignedNamedIntent(
+                "cista-v8-upload-admission/3", plan.EncryptedMetadata.ToArray(), dek, plan.OwnerProof!,
+                V8AtomicNamedCreate.Digest(named))));
         return SHA256.HashData(plan.OwnerProof is { } proof
             ? JsonSerializer.SerializeToUtf8Bytes(new SignedIntent(
                 "cista-v8-upload-admission/2", plan.EncryptedMetadata.ToArray(), dek, proof))
             : JsonSerializer.SerializeToUtf8Bytes(new Intent(
                 "cista-v8-upload-admission/1", plan.EncryptedMetadata.ToArray(), dek)));
     }
+
+    private sealed record SignedNamedIntent(string Format, byte[] EncryptedMetadata, V8FileDekRecord Dek,
+        V8ConferredFileProof OwnerProof, byte[] NamespaceDigest);
 
     private sealed record SignedIntent(string Format, byte[] EncryptedMetadata, V8FileDekRecord Dek,
         V8ConferredFileProof OwnerProof);
