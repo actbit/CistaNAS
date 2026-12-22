@@ -1,0 +1,37 @@
+name: Verify ordinary V8 owner pinned sequential reopen
+on:
+  push:
+    branches: [qa/v8-ordinary-owner-seq-reopen]
+permissions:
+  contents: read
+jobs:
+  isolated:
+    runs-on: ubuntu-latest
+    timeout-minutes: 9
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 10.0.x
+      - name: Reopen the named sequential file through the ordinary owner pinned API after restart
+        run: |
+          set -euo pipefail
+          git rev-parse HEAD HEAD^{tree}
+          mkdir QaSequentialHttps
+          cat > QaSequentialHttps/QaSequentialHttps.csproj <<'EOF'
+          <Project Sdk="Microsoft.NET.Sdk">
+            <PropertyGroup><TargetFramework>net10.0</TargetFramework><Nullable>enable</Nullable><ImplicitUsings>enable</ImplicitUsings><AssemblyName>CistaNAS.Tests</AssemblyName></PropertyGroup>
+            <ItemGroup>
+              <ProjectReference Include="../CistaNAS.Web/CistaNAS.Web.csproj" />
+              <ProjectReference Include="../CistaNAS.Api.Client/CistaNAS.Api.Client.csproj" />
+              <Compile Include="../CistaNAS.Tests/V8NamedSequentialOwnerReopenHttpsTests.cs" />
+              <PackageReference Include="Microsoft.NET.Test.Sdk" Version="18.13.0" />
+              <PackageReference Include="xunit" Version="2.9.3" />
+              <PackageReference Include="xunit.runner.visualstudio" Version="3.1.5" />
+            </ItemGroup>
+          </Project>
+          EOF
+          dotnet test QaSequentialHttps -c Release -m:1 -p:BuildInParallel=false --filter FullyQualifiedName~V8NamedSequentialOwnerReopenHttpsTests --logger 'console;verbosity=normal' --logger 'trx;LogFileName=reusable.trx' --results-directory "$RUNNER_TEMP/reusable-sequential"
+          grep -F 'V8_SEQ_OWNER_ORDINARY_REOPEN_FULL_SHA CC5FC4C9F9FE6CA45F078B9F2BAD805CC4D986173C6EA656084CAE77A6666D86' "$RUNNER_TEMP/reusable-sequential/reusable.trx"

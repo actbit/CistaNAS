@@ -115,8 +115,7 @@ internal static class V8PinnedFileReadEndpoints
             if (!ctx.Request.IsHttps) return Results.BadRequest(new { code = "v8_https_required" });
             var account = await V8SigningIdentityEndpoints.ResolveCurrentAccountAsync(users, ctx);
             if (account is null) return Results.Unauthorized();
-            int maximum = slotId.HasValue ? V8SequentialSavePreparation.MaxObjects : V8StagedObjectManifest.MaxChunks;
-            if (scope.KeyEpoch < 1 || generation < 1 || ordinal is < 0 || ordinal >= maximum)
+            if (scope.KeyEpoch < 1 || generation < 1 || ordinal is < 0 or >= V8SequentialSavePreparation.MaxObjects)
                 return Results.NotFound();
             var ct = ctx.RequestAborted;
 
@@ -124,7 +123,13 @@ internal static class V8PinnedFileReadEndpoints
             var selection = slotId.HasValue
                 ? await new V8RecipientFileReadService(db, storage).DescribeCurrentAsync(scope, account.Id, slotId.Value, generation, ct)
                 : null;
-            if (selection?.Sequential is { } sequential)
+            var legacy = slotId.HasValue ? selection?.Legacy
+                : await new V8FileDescriptorStore(db).ReadCommittedOwnAsync(scope, account.Id, generation, ct);
+            var sequential = selection?.Sequential;
+            if (!slotId.HasValue && legacy is null)
+                sequential = await new V8SequentialCommittedReadService(db)
+                    .DescribeNamedOwnForAccountAsync(new(scope, generation), account.Id, ct);
+            if (sequential is not null)
             {
                 if (!ordinal.HasValue)
                     return Results.Ok(new Descriptor(new(scope, generation), sequential.EncryptedMetadata, sequential.Dek,
@@ -140,8 +145,7 @@ internal static class V8PinnedFileReadEndpoints
                 ctx.Response.Headers["X-Cista-V8-Ordinal"] = ordinal.Value.ToString(CultureInfo.InvariantCulture);
                 return Results.File(body, "application/octet-stream");
             }
-            var selected = slotId.HasValue ? selection?.Legacy
-                : await new V8FileDescriptorStore(db).ReadCommittedOwnAsync(scope, account.Id, generation, ct);
+            var selected = legacy;
             if (selected?.Manifest is not { } manifest) return Results.NotFound();
             if (!ordinal.HasValue)
                 return Results.Ok(new Descriptor(new(scope, selected.Generation), selected.EncryptedMetadata, selected.Dek,
