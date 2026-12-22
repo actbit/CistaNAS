@@ -1,0 +1,268 @@
+using CistaNAS.Web.Configuration;
+using CistaNAS.Web.Services;
+using CistaNAS.Web.Models;
+using Microsoft.AspNetCore.Http;
+using Microsoft.Data.Sqlite;
+using Org.BouncyCastle.Crypto.Parameters;
+using System.Globalization;
+using System.Text.Json;
+using CistaNAS.Shared.Crypto;
+using CistaNAS.Web.Storage;
+using System.IdentityModel.Tokens.Jwt;
+using System.Net;
+using System.Net.Http.Headers;
+using System.Net.Http.Json;
+using System.Net.Security;
+using System.Security.Claims;
+using System.Security.Cryptography;
+using System.Security.Cryptography.X509Certificates;
+using System.Threading.RateLimiting;
+using CistaNAS.Client.Api;
+using CistaNAS.Shared.Crypto.V8;
+using CistaNAS.Web.Api;
+using CistaNAS.Web.Identity;
+using CistaNAS.Web.Services.V8;
+using Microsoft.AspNetCore.Authentication.JwtBearer;
+using Microsoft.AspNetCore.Builder;
+using Microsoft.AspNetCore.DataProtection;
+using Microsoft.AspNetCore.Hosting;
+using Microsoft.AspNetCore.Hosting.Server;
+using Microsoft.AspNetCore.Hosting.Server.Features;
+using Microsoft.AspNetCore.Identity;
+using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.IdentityModel.Tokens;
+
+namespace CistaNAS.Tests;
+
+public sealed partial class V8OwnerVolumeEndpointTests
+{
+    [Fact]
+    public async Task RealHttpsNamespaceProjectsVerifiedNamesForOwnerAndLiveReceiverOnly()
+    {
+        Guid deployment = Guid.NewGuid(), volume = Guid.NewGuid(), slotId = Guid.NewGuid();
+        var root = Directory.CreateTempSubdirectory("qa-v8-names-http-");
+        string path = Path.Combine(root.FullName, "catalog.sqlite");
+        var storage = new LocalStorageProvider(Path.Combine(root.FullName, "objects"), enableImmutableCreate: true);
+        using var cert = CreateLocalCertificate();
+        byte[] jwtKey = RandomNumberGenerator.GetBytes(32);
+        const string issuer = "v8-name-fixture", audience = "v8-name-fixture";
+        var builder = WebApplication.CreateBuilder(new WebApplicationOptions { Args = [] });
+        builder.Configuration["AllowedHosts"] = "127.0.0.1";
+        builder.WebHost.ConfigureKestrel(o => o.Listen(IPAddress.Loopback, 0, l => l.UseHttps(cert)));
+        var options = new CistaNasOptions
+        {
+            DataRoot = root.FullName,
+            Database = new DatabaseOptions { Provider = "sqlite", ConnectionString = path },
+        };
+        options.Jwt.Issuer = issuer;
+        options.Jwt.Audience = audience;
+        options.Jwt.AccessTokenMinutes = 5;
+        builder.Services.AddSingleton(Microsoft.Extensions.Options.Options.Create(options));
+        builder.Services.AddSingleton(new JwtSigningKey(jwtKey));
+        builder.Services.AddCistaNasServices(options);
+        builder.Services.ConfigureDbContext<AppDbContext>(o => o.UseSqlite(
+            new SqliteConnectionStringBuilder { DataSource = path, Pooling = false }.ToString(),
+            x => x.MigrationsAssembly("CistaNAS.Web.Migrations.Sqlite")));
+        builder.Services.AddDataProtection().UseEphemeralDataProtectionProvider();
+        builder.Services.AddScoped<V8VolumeBootstrap>();
+        builder.Services.AddScoped<V8SigningIdentityRegistry>();
+        builder.Services.AddScoped<V8VolumeSlotRegistry>();
+        builder.Services.AddScoped<V8SignedAttachmentService>();
+        builder.Services.AddAuthentication(JwtBearerDefaults.AuthenticationScheme).AddJwtBearer(o =>
+        {
+            o.MapInboundClaims = true;
+            o.TokenValidationParameters = new()
+            {
+                ValidIssuer = issuer, ValidAudience = audience, IssuerSigningKey = new SymmetricSecurityKey(jwtKey),
+                ValidateIssuer = true, ValidateAudience = true, ValidateIssuerSigningKey = true,
+                ValidateLifetime = true, NameClaimType = ClaimTypes.Name,
+            };
+        });
+        builder.Services.AddAuthorization();
+        builder.Services.AddRateLimiter(o =>
+        {
+            o.AddPolicy("api", _ => RateLimitPartition.GetNoLimiter("namespace-fixture"));
+            o.AddPolicy("auth", _ => RateLimitPartition.GetNoLimiter("namespace-auth-fixture"));
+        });
+        await using var app = builder.Build();
+        app.UseRouting();
+        app.UseAuthentication();
+        app.UseAuthorization();
+        app.UseRateLimiter();
+        app.MapCistaNasApi(app.MapGroup("/api/v1"));
+        app.MapV8OwnerVolumes(deployment);
+        app.MapV8SigningIdentity(deployment);
+        app.MapV8ReceiverSlots(deployment);
+        app.MapV8SlotDelivery(deployment);
+        app.MapV8NamespaceReads(deployment, storage);
+        byte[] ownerPass = "synthetic owner communication phrase"u8.ToArray();
+        byte[] recipientPass = "synthetic receiver communication phrase"u8.ToArray();
+        byte[] volumePass = "synthetic owner volume password"u8.ToArray();
+        byte[] slotPass = "synthetic receiver slot password"u8.ToArray();
+        using var lifetime = new CancellationTokenSource();
+        try
+        {
+            const string loginPassword = "Synthetic-fixture-Password-8!";
+            string ownerId, receiverId;
+            V8IdentityEnrollment ownerEnrollment, receiverEnrollment;
+            await using (var setup = app.Services.CreateAsyncScope())
+            {
+                var db = setup.ServiceProvider.GetRequiredService<AppDbContext>();
+                await db.Database.MigrateAsync();
+                var users = setup.ServiceProvider.GetRequiredService<UserManager<ApplicationUser>>();
+                var owner = new ApplicationUser { UserName = "owner-fixture" };
+                var receiver = new ApplicationUser { UserName = "receiver-fixture" };
+                Assert.True((await users.CreateAsync(owner, loginPassword)).Succeeded);
+                Assert.True((await users.CreateAsync(receiver, loginPassword)).Succeeded);
+                (ownerId, receiverId) = (owner.Id, receiver.Id);
+                var registry = setup.ServiceProvider.GetRequiredService<V8SigningIdentityRegistry>();
+                ownerEnrollment = V8CommunicationIdentity.CreateEnrollment(ownerPass,
+                    V8CommunicationIdentity.CreateSalt(), 1, deployment, ownerId);
+                receiverEnrollment = V8CommunicationIdentity.CreateEnrollment(recipientPass,
+                    V8CommunicationIdentity.CreateSalt(), 1, deployment, receiverId);
+                Assert.Equal(V8EnrollmentResult.Created, await registry.RegisterOwnAsync(deployment, ownerId, ownerEnrollment, default));
+                Assert.Equal(V8EnrollmentResult.Created, await registry.RegisterOwnAsync(deployment, receiverId, receiverEnrollment, default));
+            }
+
+            await app.StartAsync();
+            var origin = new Uri(Assert.Single(app.Services.GetRequiredService<IServer>().Features.Get<IServerAddressesFeature>()!.Addresses));
+            HttpClientHandler Handler() => new()
+            {
+                AllowAutoRedirect = false, UseCookies = false, UseProxy = false,
+                ServerCertificateCustomValidationCallback = (_, peer, _, errors) =>
+                    peer is not null && (errors & ~SslPolicyErrors.RemoteCertificateChainErrors) == SslPolicyErrors.None
+                    && CryptographicOperations.FixedTimeEquals(peer.GetCertHash(HashAlgorithmName.SHA256),
+                        cert.GetCertHash(HashAlgorithmName.SHA256)),
+            };
+            using var anonymous = new HttpClient(Handler()) { BaseAddress = origin };
+            async Task<string> LoginAsync(string user)
+            {
+                using var response = await anonymous.PostAsJsonAsync("/api/v1/auth/login", new LoginRequest(user, loginPassword));
+                response.EnsureSuccessStatusCode();
+                return Assert.IsType<LoginResponse>(await response.Content.ReadFromJsonAsync<LoginResponse>()).AccessToken;
+            }
+            var ownerToken = await LoginAsync("owner-fixture");
+            var receiverToken = await LoginAsync("receiver-fixture");
+            var ownerPin = new V8SlotSignerPin(ownerId, ownerEnrollment.Card.Fingerprint);
+            var recipientPin = new V8SlotSignerPin(receiverId, receiverEnrollment.Card.Fingerprint);
+            using var ownerClient = new CistaNasV8SigningIdentityClient(origin, ownerToken, Handler());
+            using var receiverClient = new CistaNasV8SigningIdentityClient(origin, receiverToken, Handler());
+            using var ownerHttp = new HttpClient(Handler()) { BaseAddress = origin };
+            using var receiverHttp = new HttpClient(Handler()) { BaseAddress = origin };
+            ownerHttp.DefaultRequestHeaders.Authorization = new("Bearer", ownerToken);
+            receiverHttp.DefaultRequestHeaders.Authorization = new("Bearer", receiverToken);
+            var ownerBinding = ownerClient.BindOwnerVolumes(Assert.IsType<V8OwnSigningIdentity>(await ownerClient.GetOwnAsync()),
+                deployment, ownerPin);
+            var receiverBinding = receiverClient.BindReceiverSlots(Assert.IsType<V8OwnSigningIdentity>(await receiverClient.GetOwnAsync()),
+                deployment, recipientPin);
+            var draft = ownerClient.PrepareOwnerVolume(ownerBinding, volume, volumePass);
+            Assert.Equal(V8OwnerVolumeCreation.Created, await ownerClient.CreateOwnerVolumeAsync(ownerBinding, draft));
+            var volumeState = Assert.IsType<V8OwnOwnerVolume>(await ownerClient.ReadOwnOwnerVolumeAsync(ownerBinding, volume));
+            using var groupKey = V8OwnerPasswordBootstrap.Open(volumeState.Scope, volumeState.PasswordWrap, volumePass);
+            byte[] group = groupKey.Borrow().ToArray();
+            try
+            {
+                var file = new V8FileDekContext(deployment, volume, Guid.NewGuid(), 1);
+                Guid save = Guid.NewGuid(), parent = Guid.NewGuid();
+                byte[] meta = [2, 3, 4], body = [8, 4, 2];
+                var digest = SHA256.HashData(body);
+                var signature = V8CommunicationIdentity.SignFileProof(ownerPass, ownerEnrollment.Salt, 1, deployment,
+                    ownerPin, new(file, 1), meta);
+                var folder = V8NamespaceRecords.Seal("資料", group,
+                    new(deployment, volume, parent, null, null, 1, 1, 0, Guid.NewGuid()), ownerPin, ownerPass, ownerEnrollment.Salt, 1);
+                var named = V8NamespaceRecords.Seal("private-note.txt", group,
+                    new(deployment, volume, Guid.NewGuid(), parent, file.FileId, 1, 1, 1, save),
+                    ownerPin, ownerPass, ownerEnrollment.Salt, 1);
+                await using (var seed = app.Services.CreateAsyncScope())
+                {
+                    var db = seed.ServiceProvider.GetRequiredService<AppDbContext>();
+                    // Isolated fixture directory only; no product mkdir route.
+                    db.Set<V8NamespaceNodeRecord>().Add(new()
+                    {
+                        DeploymentId = deployment, VolumeId = volume, NodeId = parent, ParentCollisionKey = Guid.Empty,
+                        KeyEpoch = 1, NodeRevision = 1, NameLookupToken = folder.NameLookupToken,
+                        EncryptedName = V8AtomicNamedCreate.Pack(folder), OwnerNameSignature = folder.Signature,
+                    });
+                    await db.SaveChangesAsync();
+                    db.ChangeTracker.Clear();
+                    var stage = new V8AdmittedObjectStaging(new(db), new(db), storage);
+                    var plan = new V8AdmissionPlan(file, save, 0, [body.Length], meta,
+                        V8FileDekRecords.Wrap(RandomNumberGenerator.GetBytes(32), group, file), signature, named);
+                    Assert.Equal(V8AdmissionResult.Bound, await stage.BeginAsync(plan, ownerId));
+                    Assert.Equal(V8AdmissionResult.Bound,
+                        await stage.StageOrdinalAsync(new(file, save, 0, body.Length, digest), ownerId, body));
+                    Assert.Equal(V8DescriptorWriteResult.Written,
+                        (await stage.PublishAsync(plan, ownerId, new(save, [new(0, body.Length, digest)]))).Status);
+                }
+                string ownerUrl = $"/api/v8/owner/volumes/{volume:D}/namespace?epoch=1";
+                string receiverUrl = $"/api/v8/receiver-slots/{slotId:D}/volumes/{volume:D}/namespace?epoch=1";
+                await DeniedAsync(anonymous, ownerUrl, HttpStatusCode.Unauthorized);
+                await DeniedAsync(receiverHttp, ownerUrl, HttpStatusCode.NotFound);
+                await DeniedAsync(receiverHttp, receiverUrl, HttpStatusCode.NotFound);
+                byte[] wire;
+                using (var response = await ownerHttp.GetAsync(ownerUrl))
+                {
+                    response.EnsureSuccessStatusCode();
+                    Assert.True(response.Headers.CacheControl?.NoStore);
+                    wire = await response.Content.ReadAsByteArrayAsync();
+                }
+                Assert.DoesNotContain("private-note.txt", System.Text.Encoding.UTF8.GetString(wire));
+                var snapshot = Assert.IsType<V8NamespaceSnapshot>(JsonSerializer.Deserialize<V8NamespaceSnapshot>(wire,
+                    new JsonSerializerOptions(JsonSerializerDefaults.Web)));
+                Assert.Throws<InvalidDataException>(() => V8NamespaceProjection.Open(
+                    snapshot with { Entries = snapshot.Entries.Where(e => e.Name.Mutation.FileId is not null).ToArray() },
+                    deployment, volume, 1, ownerPin, ownerEnrollment.Card, group));
+                Assert.Throws<InvalidDataException>(() => V8NamespaceProjection.Open(
+                    snapshot with { Entries = [.. snapshot.Entries, snapshot.Entries[0]] },
+                    deployment, volume, 1, ownerPin, ownerEnrollment.Card, group));
+                Assert.Throws<InvalidDataException>(() => V8NamespaceProjection.Open(snapshot, deployment, volume, 1,
+                    ownerPin, ownerEnrollment.Card, group, snapshot.CatalogRevision + 1));
+                var ownerListing = Assert.IsType<V8VerifiedNamespace>(await ownerClient.ListVerifiedOwnerNamespaceAsync(
+                    ownerBinding, ownerEnrollment.Card, volume, 1, group, lifetime.Token));
+                Assert.Equal(new V8PinnedReadScope(file, 1), Assert.Single(ownerListing.Entries.Where(x =>
+                    x.RelativePath == "資料/private-note.txt")).FileScope);
+
+                byte[] salt = V8SlotIdentity.CreateSalt();
+                byte[] slotKey = V8SlotIdentity.DerivePublicKey(slotPass, salt, 1, slotId, receiverId);
+                var policy = new V8SlotPolicy(deployment, slotId, receiverId, SHA256.HashData(slotKey),
+                    salt, 1, 1, 1, [ownerPin]);
+                var policyProof = V8CommunicationIdentity.SignPolicy(recipientPass, receiverEnrollment.Salt, 1,
+                    deployment, recipientPin, policy);
+                Assert.Equal(V8ReceiverSlotCreation.Created, await receiverClient.CreateReceiverSlotAsync(receiverBinding,
+                    new(policy, policyProof.Signature, slotKey, policyProof.UserSet)));
+                var slot = Assert.IsType<V8ReceiverSlotRegistration>(await receiverClient.ReadReceiverSlotAsync(receiverBinding, slotId));
+                var target = Assert.IsType<CistaNasV8SigningIdentityClient.V8VerifiedShareTarget>(
+                    await ownerClient.ReadShareTargetAsync(ownerBinding, slotId, recipientPin));
+                var share = ownerClient.PreparePasswordOwnerDelivery(ownerBinding, volume, volumeState, target, volumePass,
+                    ownerPass, lifetime.Token);
+                Assert.Equal(V8OwnerDeliveryResult.Shared, await ownerClient.SendOwnerDeliveryAsync(ownerBinding, share));
+                var expected = new V8SlotGroupKeyScope(deployment, slotId, volume, ownerId, 1, 1,
+                    V8SlotSignatures.GetPolicyDigest(policy));
+                var received = Assert.IsType<CistaNasV8SigningIdentityClient.V8ReceivedKey>(
+                    await receiverClient.ReadReceivedKeyAsync(receiverBinding, expected, slot, ownerPin));
+                var actual = Assert.IsType<V8VerifiedNamespace>(await receiverClient.ListVerifiedReceiverNamespaceAsync(
+                    receiverBinding, received, slotPass, lifetime.Token));
+                Assert.Equal(ownerListing.Entries.Select(e => (e.RelativePath, e.FileScope)),
+                    actual.Entries.Select(e => (e.RelativePath, e.FileScope)));
+                await using (var revoke = app.Services.CreateAsyncScope())
+                {
+                    var registry = revoke.ServiceProvider.GetRequiredService<V8VolumeSlotRegistry>();
+                    Assert.True(await registry.RevokeOwnAttachmentAsync(deployment, receiverId, slotId, volume));
+                }
+                Assert.Null(await receiverClient.ListVerifiedReceiverNamespaceAsync(receiverBinding, received, slotPass, lifetime.Token));
+                await DeniedAsync(ownerHttp, ownerUrl.Replace("epoch=1", "epoch=2"), HttpStatusCode.NotFound);
+            }
+            finally { CryptographicOperations.ZeroMemory(group); }
+        }
+        finally
+        {
+            await app.StopAsync();
+            CryptographicOperations.ZeroMemory(ownerPass);
+            CryptographicOperations.ZeroMemory(recipientPass);
+            CryptographicOperations.ZeroMemory(volumePass);
+            CryptographicOperations.ZeroMemory(slotPass);
+            root.Delete(recursive: true);
+        }
+    }
+}
