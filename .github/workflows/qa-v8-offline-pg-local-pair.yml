@@ -1,0 +1,41 @@
+name: Isolated offline PostgreSQL 17 and local V8 pairing
+on:
+  push:
+    branches: [qa/v8-offline-pg-local-pair-3a7f6506]
+permissions:
+  contents: read
+jobs:
+  offline-pg-local:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 3a7f6506e14437726856c4962b6e30c75cd8841f
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-dotnet@a98b56852c35b8e3190ac28c8c2271da59106c68
+        with:
+          global-json-file: global.json
+      - name: Capture and restore quiesced PostgreSQL and local pairs with no product changes
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          test "$(git rev-parse HEAD)" = "3a7f6506e14437726856c4962b6e30c75cd8841f"
+          test "$(git rev-parse HEAD^{tree})" = "3bc85c34d3dd7d02aeeb97c6b25d9b0d962b2ddb"
+          git show "$GITHUB_SHA:.github/qa/V8PairedRestorePostgresFixture.cs.txt" > CistaNAS.StorageTests/V8SignedNamespaceRestoreTests.cs
+          git diff --check
+          export POSTGRES_PASSWORD=$(openssl rand -hex 24)
+          echo "::add-mask::$POSTGRES_PASSWORD"
+          id=$(docker run -d -p 127.0.0.1:25674:5432 -e POSTGRES_PASSWORD -e POSTGRES_USER=fixture -e POSTGRES_DB=backup_src postgres:17.12)
+          trap 'docker rm -fv "$id" >/dev/null 2>&1 || true' EXIT
+          for i in {1..75}; do
+            if docker exec "$id" pg_isready -h 127.0.0.1 -U fixture -d backup_src >/dev/null 2>&1; then break; fi
+            test "$i" -lt 75
+            sleep 1
+          done
+          docker exec "$id" psql -U fixture -d backup_src -tAc 'show server_version'
+          export CISTANAS_QA_PAIRED_PG_CONTAINER="$id"
+          export CISTANAS_QA_PAIRED_PG="Host=127.0.0.1;Port=25674;Database=backup_src;Username=fixture;Password=$POSTGRES_PASSWORD;Timeout=5;Command Timeout=30"
+          dotnet test CistaNAS.StorageTests/CistaNAS.StorageTests.csproj --filter "FullyQualifiedName~PostgreSqlSignedPairRestoresFullFileAndEmptyName" --logger "console;verbosity=detailed"
