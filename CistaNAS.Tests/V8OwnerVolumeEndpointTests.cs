@@ -1039,7 +1039,8 @@ public sealed partial class V8OwnerVolumeEndpointTests
                             {
                                 await NativeV8ReceivedSharesFixture.RunAsync(ownerWindow,
                                     new CistaNAS.Client.ViewModels.DesktopV8ReceiverSession(
-                                        receiverSession, receiverIdentity, loginLifetime.Token), slotId, volume, ownerEnrollment.Card);
+                                        receiverSession, receiverIdentity, loginLifetime.Token), slotId, volume, ownerEnrollment.Card,
+                                    file.FileId, System.Text.Encoding.UTF8.GetString(slotPassword), System.Text.Encoding.UTF8.GetString(second));
                                 await NativeV8OwnerShareFixture.RunAsync(ownerWindow, origin, ownerToken, NewHandler,
                                     ownerEnrollment.Card, receiverEnrollment.Card, volume, ownerUiSlot,
                                     System.Text.Encoding.UTF8.GetString(password), System.Text.Encoding.UTF8.GetString(ownerCommunication));

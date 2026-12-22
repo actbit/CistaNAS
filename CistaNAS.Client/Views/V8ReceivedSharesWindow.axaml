@@ -23,7 +23,24 @@
             <Button x:Name="Certify" Content="選んだ候補の署名を照合" Click="CertifyClick" IsEnabled="False" />
             <TextBlock x:Name="Status" TextWrapping="Wrap" />
             <SelectableTextBlock x:Name="VerifiedSummary" TextWrapping="Wrap" />
-            <TextBlock TextWrapping="Wrap" Text="ここで確認するのは共有情報の署名だけです。この画面では閲覧、ロック解除、書き込み、マウントはできません。" />
+            <StackPanel x:Name="FilePanel" IsVisible="False" Spacing="8">
+                <TextBlock TextWrapping="Wrap" Text="ファイル候補を選び、受け取りパスワードを入力すると、所有者署名を確認した世代の UTF-8 テキストを表示できます (64 KiB まで)。書き込みやマウントはできません。" />
+                <StackPanel Orientation="Horizontal" Spacing="8">
+                    <Button Content="共有ファイル候補を表示" Click="FilesClick" />
+                    <Button x:Name="NextFilePage" Content="次のファイルページ" Click="NextFileClick" IsEnabled="False" />
+                </StackPanel>
+                <ListBox x:Name="FileRows" MinHeight="54" MaxHeight="140" SelectionChanged="FileSelectionChanged" />
+                <TextBox x:Name="PreviewPassword" MaxLength="256" PasswordChar="●" IsUndoEnabled="False"
+                         PlaceholderText="受け取り専用パスワード" IsEnabled="False" />
+                <StackPanel Orientation="Horizontal" Spacing="8">
+                    <Button x:Name="OpenPreview" Content="署名を照合してテキストを開く" Click="OpenPreviewClick" IsEnabled="False" />
+                    <Button x:Name="DismissPreview" Content="表示を消す" Click="DismissPreviewClick" IsEnabled="False" />
+                </StackPanel>
+                <TextBlock x:Name="PreviewStatus" TextWrapping="Wrap" />
+                <ScrollViewer x:Name="PreviewScroll" IsVisible="False" MaxHeight="260">
+                    <TextBlock x:Name="PreviewText" TextWrapping="Wrap" />
+                </ScrollViewer>
+            </StackPanel>
         </StackPanel>
     </ScrollViewer>
 </Window>

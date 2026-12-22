@@ -41,7 +41,7 @@ public partial class V8ReceivedSharesWindow : Window
         foreach (var field in new[] { OwnerId, OwnerFingerprint, OwnerCard })
             field.PropertyChanged += (_, args) =>
             {
-                if (args.Property == TextBox.TextProperty) VerifiedSummary.Text = "";
+                if (args.Property == TextBox.TextProperty) InvalidateCertifiedFiles();
             };
     }
 
@@ -79,7 +79,7 @@ public partial class V8ReceivedSharesWindow : Window
     {
         VolumeRows.ItemsSource = null;
         NextPage.IsEnabled = Certify.IsEnabled = false;
-        VerifiedSummary.Text = "";
+        InvalidateCertifiedFiles();
     }
 
     private async void RefreshClick(object? sender, RoutedEventArgs e) => await RunAsync(async () =>
@@ -124,13 +124,13 @@ public partial class V8ReceivedSharesWindow : Window
 
     private void SelectionChanged(object? sender, SelectionChangedEventArgs e)
     {
-        VerifiedSummary.Text = "";
+        InvalidateCertifiedFiles();
         Certify.IsEnabled = VolumeRows.SelectedItem is DisplayRow;
     }
 
     private async void CertifyClick(object? sender, RoutedEventArgs e) => await RunAsync(async () =>
     {
-        VerifiedSummary.Text = "";
+        InvalidateCertifiedFiles();
         if (_model is not { } model || VolumeRows.SelectedItem is not DisplayRow selected) return;
         V8VerifiedSlotOwner trusted;
         try
@@ -146,16 +146,20 @@ public partial class V8ReceivedSharesWindow : Window
             return;
         }
 
+        long certificationRevision = _fileRevision;
         string? pinText = OwnerFingerprint.Text, idText = OwnerId.Text, cardText = OwnerCard.Text;
         var verified = await model.CertifyAsync(selected.Id, trusted, _stop);
         if (!Current || !ReferenceEquals(_model, model) || !ReferenceEquals(VolumeRows.SelectedItem, selected)
-            || pinText != OwnerFingerprint.Text || idText != OwnerId.Text || cardText != OwnerCard.Text) return;
+            || certificationRevision != _fileRevision || pinText != OwnerFingerprint.Text || idText != OwnerId.Text || cardText != OwnerCard.Text) return;
         if (verified is null)
         {
             Status.Text = "共有情報を確認できません。受信候補を更新してください。";
             return;
         }
 
+        _certifiedVolume = verified;
+        _certifiedOwner = trusted;
+        FilePanel.IsVisible = true;
         Status.Text = "共有情報の署名を照合しました。";
         VerifiedSummary.Text = $"署名照合済み（未解錠）\nボリューム ID: {verified.VolumeId:D}\n所有者 ID: {verified.OwnerId}\n鍵の世代: {verified.KeyEpoch}";
     });
@@ -171,7 +175,7 @@ public partial class V8ReceivedSharesWindow : Window
         {
             if (Current)
             {
-                VerifiedSummary.Text = "";
+                InvalidateCertifiedFiles();
                 Status.Text = "受信候補または共有情報を確認できません。スロットと接続を確認して更新してください。";
             }
         }

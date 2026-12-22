@@ -1,0 +1,142 @@
+using System.Security.Cryptography;
+using System.Text;
+using Avalonia.Controls;
+using Avalonia.Interactivity;
+using CistaNAS.Client.Api;
+using CistaNAS.Shared.Crypto.V8;
+using static CistaNAS.Client.Api.CistaNasV8SigningIdentityClient;
+
+namespace CistaNAS.Client.Views;
+
+public partial class V8ReceivedSharesWindow
+{
+    private const int PreviewLimit = 64 * 1024;
+    private V8CertifiedRecipientVolume? _certifiedVolume;
+    private V8VerifiedSlotOwner? _certifiedOwner;
+    private int? _nextFileOffset;
+    private long _fileRevision;
+    private CancellationTokenSource? _previewOperation;
+
+    private void InvalidateCertifiedFiles()
+    {
+        ++_fileRevision;
+        _certifiedVolume = null;
+        _certifiedOwner = null;
+        _nextFileOffset = null;
+        VerifiedSummary.Text = "";
+        FilePanel.IsVisible = false;
+        NextFilePage.IsEnabled = false;
+        FileRows.ItemsSource = null;
+        ClearPreview();
+    }
+
+    private void ClearPreview()
+    {
+        _previewOperation?.Cancel();
+        _previewOperation = null;
+        PreviewPassword.Text = PreviewText.Text = PreviewStatus.Text = "";
+        PreviewScroll.IsVisible = false;
+        DismissPreview.IsEnabled = false;
+    }
+
+    private void FileSelectionChanged(object? sender, SelectionChangedEventArgs e)
+    {
+        ClearPreview();
+        PreviewPassword.IsEnabled = OpenPreview.IsEnabled = FileRows.SelectedItem is FileRow;
+    }
+
+    private void DismissPreviewClick(object? sender, RoutedEventArgs e) => ClearPreview();
+
+    private async void FilesClick(object? sender, RoutedEventArgs e) => await RunAsync(() => LoadFilesAsync(0));
+
+    private async void NextFileClick(object? sender, RoutedEventArgs e) =>
+        await RunAsync(() => _nextFileOffset is int offset ? LoadFilesAsync(offset) : Task.CompletedTask);
+
+    private async Task LoadFilesAsync(int offset)
+    {
+        if (_model is not { } model || _certifiedVolume is not { } chosen || _certifiedOwner is not { } owner) return;
+        long revision = _fileRevision;
+        ClearPreview();
+        FileRows.ItemsSource = null;
+        _nextFileOffset = null;
+        NextFilePage.IsEnabled = false;
+        var page = await model.ListCertifiedVolumeFilesAsync(chosen, owner, offset, _stop);
+        if (!Current || revision != _fileRevision || !ReferenceEquals(_model, model)) return;
+        if (page is null)
+        {
+            PreviewStatus.Text = "ファイル候補を取得できません。受信候補を更新してください。";
+            return;
+        }
+        FileRows.ItemsSource = page.Items.Select(hint => new FileRow(hint)).ToArray();
+        _nextFileOffset = page.NextOffset;
+        NextFilePage.IsEnabled = _nextFileOffset.HasValue;
+        PreviewStatus.Text = page.Items.Length == 0 ? "ファイル候補はありません。" : "ファイル候補は未照合です。";
+    }
+
+    private async void OpenPreviewClick(object? sender, RoutedEventArgs e) => await RunAsync(async () =>
+    {
+        if (_session is not { } session || _model is not { } model || _certifiedVolume is not { } volume
+            || _certifiedOwner is not { } owner || FileRows.SelectedItem is not FileRow selected) return;
+        long revision = _fileRevision;
+        using var stop = CancellationTokenSource.CreateLinkedTokenSource(_stop, session.Lifetime);
+        byte[] pass = PreviewPassword.Text is { Length: > 0 and <= 256 } input ? Encoding.UTF8.GetBytes(input) : [];
+        try
+        {
+            ClearPreview();
+            _previewOperation = stop;
+            if (pass.Length == 0) throw new InvalidDataException();
+            using var reader = await model.OpenCertifiedVolumeFileAsync(volume, owner, selected.Hint, pass, stop.Token)
+                ?? throw new InvalidDataException();
+            if (reader.Length > PreviewLimit)
+            {
+                if (CanShow()) PreviewStatus.Text = "テキストプレビューの上限は 64 KiB です。";
+                return;
+            }
+            byte[] bytes = new byte[checked((int)reader.Length)];
+            try
+            {
+                for (int offset = 0; offset < bytes.Length;)
+                {
+                    int count = await reader.ReadAsync(offset, bytes.AsMemory(offset), stop.Token);
+                    if (count <= 0) throw new EndOfStreamException();
+                    offset += count;
+                }
+                stop.Token.ThrowIfCancellationRequested();
+                string text = DecodeText(bytes);
+                if (!CanShow()) return;
+                PreviewText.Text = text;
+                PreviewScroll.IsVisible = DismissPreview.IsEnabled = true;
+                PreviewStatus.Text = "所有者の署名を照合済み: " + selected;
+            }
+            finally { CryptographicOperations.ZeroMemory(bytes); }
+        }
+        catch (OperationCanceledException) { }
+        catch (Exception ex) when (ex is InvalidDataException or ArgumentException or CryptographicException
+            or HttpRequestException or IOException or InvalidOperationException)
+        {
+            if (CanShow()) PreviewStatus.Text = "開けませんでした。署名・世代・受け取り用パスワードを確認してください。";
+        }
+        finally
+        {
+            if (ReferenceEquals(_previewOperation, stop)) _previewOperation = null;
+            CryptographicOperations.ZeroMemory(pass);
+        }
+
+        bool CanShow() => Current && revision == _fileRevision && !stop.IsCancellationRequested
+            && ReferenceEquals(_previewOperation, stop) && ReferenceEquals(_model, model)
+            && ReferenceEquals(FileRows.SelectedItem, selected);
+    });
+
+    private static string DecodeText(ReadOnlySpan<byte> bytes)
+    {
+        if (bytes.StartsWith(new byte[] { 0xef, 0xbb, 0xbf })) bytes = bytes[3..];
+        string text = new UTF8Encoding(false, true).GetString(bytes);
+        if (text.Any(c => char.IsControl(c) && c is not ('\r' or '\n' or '\t'))) throw new InvalidDataException();
+        return text;
+    }
+
+    private sealed record FileRow(V8ReceivedFileHint Hint)
+    {
+        public override string ToString() => $"{Hint.FileId:D} / 世代 {Hint.ContentGeneration}";
+    }
+}
