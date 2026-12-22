@@ -9,14 +9,23 @@ namespace CistaNAS.Web.Services.V8;
 /// also its exact operation result until namespace mutation is supported.</summary>
 internal sealed class V8NamespaceDirectoryStore(AppDbContext db)
 {
-    internal async Task<V8DescriptorWriteResult> CreateRootAsync(Guid deployment, Guid volume, int epoch,
+    internal Task<V8DescriptorWriteResult> CreateRootAsync(Guid deployment, Guid volume, int epoch,
         string owner, V8AuthenticatedNamespaceRecord? supplied, CancellationToken ct = default)
+        => CreateAsync(deployment, volume, epoch, owner, supplied, directChild: false, ct);
+
+    internal Task<V8DescriptorWriteResult> CreateRootChildAsync(Guid deployment, Guid volume, int epoch,
+        string owner, V8AuthenticatedNamespaceRecord? supplied, CancellationToken ct = default)
+        => CreateAsync(deployment, volume, epoch, owner, supplied, directChild: true, ct);
+
+    private async Task<V8DescriptorWriteResult> CreateAsync(Guid deployment, Guid volume, int epoch,
+        string owner, V8AuthenticatedNamespaceRecord? supplied, bool directChild, CancellationToken ct)
     {
         if (deployment == Guid.Empty || volume == Guid.Empty || epoch < 1 || string.IsNullOrWhiteSpace(owner) || owner.Length > 256
             || supplied is not { Mutation: { } m, EncryptedName.Length: > 60 and <= 315, Signature.Length: 3309,
                 NameLookupToken.Length: 64 } || supplied.OwnerId != owner
             || m.DeploymentId != deployment || m.VolumeId != volume || m.KeyEpoch != epoch
-            || m.ParentNodeId is not null || m.FileId is not null || m.NodeRevision != 1
+            || (directChild ? m.ParentNodeId is null || m.ParentNodeId == Guid.Empty : m.ParentNodeId is not null)
+            || m.FileId is not null || m.NodeRevision != 1
             || m.ContentGeneration != 0 || m.NodeId == Guid.Empty || m.NodeId != m.OperationId)
             return V8DescriptorWriteResult.Invalid;
         var record = V8AtomicNamedCreate.Copy(supplied);
@@ -40,6 +49,16 @@ internal sealed class V8NamespaceDirectoryStore(AppDbContext db)
 
         var names = db.Set<V8NamespaceNodeRecord>().AsNoTracking().Where(n =>
             n.DeploymentId == deployment && n.VolumeId == volume);
+        Guid collisionParent = m.ParentNodeId ?? Guid.Empty;
+        if (m.ParentNodeId is { } parent)
+        {
+            var root = await names.SingleOrDefaultAsync(n => n.NodeId == parent && n.KeyEpoch == epoch
+                && n.NodeRevision == 1 && n.ParentNodeId == null && n.ParentCollisionKey == Guid.Empty && n.FileId == null, ct);
+            if (root is null || V8AtomicNamedCreate.Unpack(root, owner) is not { Mutation: { ContentGeneration: 0 } parentMutation } signedParent
+                || parentMutation.NodeId != parentMutation.OperationId
+                || !V8NamespaceRecords.Verify(parentMutation, new(owner, card.Fingerprint), card, signedParent))
+                return V8DescriptorWriteResult.Conflict;
+        }
         var existing = await names.SingleOrDefaultAsync(n => n.NodeId == m.NodeId, ct);
         if (existing is not null)
         {
@@ -48,7 +67,7 @@ internal sealed class V8NamespaceDirectoryStore(AppDbContext db)
                 V8AtomicNamedCreate.Digest(prior), V8AtomicNamedCreate.Digest(record))
                 ? V8DescriptorWriteResult.AlreadyWritten : V8DescriptorWriteResult.Conflict;
         }
-        if (await names.AnyAsync(n => n.KeyEpoch != epoch || n.ParentCollisionKey == Guid.Empty
+        if (await names.AnyAsync(n => n.KeyEpoch != epoch || n.ParentCollisionKey == collisionParent
                 && n.NameLookupToken == record.NameLookupToken, ct)
             || await names.CountAsync(ct) >= V8NamespaceProjection.MaxEntries)
             return V8DescriptorWriteResult.Conflict;

@@ -294,7 +294,7 @@ public sealed class V8SignedNamespaceRestoreTests
                 Console.WriteLine($"V8_UNLINK_PAIRED_{(pg ? "PG" : "SQLITE")}_GUARD_SHA {Convert.ToHexString(SHA256.HashData(g2))}");
 
                 var replacement = new V8FileDekContext(deployment, volume, Guid.NewGuid(), 1);
-                await CommitAsync(fresh, replacement, 0, g1, "unlink-candidate.bin");
+                var replacementManifest = await CommitAsync(fresh, replacement, 0, g1, "unlink-candidate.bin");
                 var recreated = Assert.IsType<V8NamespaceSnapshot>(await new V8NamespaceReadService(fresh, srcObjects)
                     .ListAsync(deployment, volume, 1, owner, null, default));
                 var entry = Assert.Single(V8NamespaceProjection.Open(recreated, deployment, volume, 1, pin, enrollment.Card, group)
@@ -304,6 +304,34 @@ public sealed class V8SignedNamespaceRestoreTests
                 Assert.Equal(8L, recreated.CatalogRevision);
                 Console.WriteLine($"V8_UNLINK_{(pg ? "PG" : "SQLITE")}_ATOMIC_ROLLBACK_REPLAY_RETAINED_OBJECTS");
                 Console.WriteLine($"V8_UNLINK_{(pg ? "PG" : "SQLITE")}_VISIBLE_AND_FENCES_OLD_ID");
+
+                Guid parentNode = Guid.NewGuid(), childNode = Guid.NewGuid();
+                var parent = V8NamespaceRecords.Seal("nested-dir-parent", group,
+                    new(deployment, volume, parentNode, null, null, 1, 1, 0, parentNode), pin, phrase, enrollment.Salt, 1);
+                var child = V8NamespaceRecords.Seal("nested-dir-empty", group,
+                    new(deployment, volume, childNode, parentNode, null, 1, 1, 0, childNode), pin, phrase, enrollment.Salt, 1);
+                var directories = new V8NamespaceDirectoryStore(fresh);
+                Assert.Equal(V8DescriptorWriteResult.Written, await directories.CreateRootAsync(deployment, volume, 1, owner, parent));
+                Assert.Equal(V8DescriptorWriteResult.Written, await directories.CreateRootChildAsync(deployment, volume, 1, owner, child));
+                Assert.Equal(V8DescriptorWriteResult.AlreadyWritten, await directories.CreateRootChildAsync(deployment, volume, 1, owner, child));
+                var nestedFiles = Provider("objects-nested-dir");
+                await BackupRestoreAsync("nested_empty");
+                await CopyObjectsAsync(nestedFiles, (main, latest), (empty, emptyManifest),
+                    (retired, retained), (replacement, replacementManifest));
+                await using var independentlyRestored = Open("nested_empty");
+                var verifiedNested = await V8PairedSnapshotVerifier.VerifySignedNamespaceAsync(independentlyRestored,
+                    nestedFiles, new(deployment, volume, 1, 10), pin);
+                Assert.Equal((2, 1, 1, 1), (verifiedNested.ImmutableRootDirectories, verifiedNested.ImmutableChildDirectories,
+                    verifiedNested.TerminalUnlinks, verifiedNested.RootFileRenames));
+                var nesting = Assert.IsType<V8NamespaceSnapshot>(await new V8NamespaceReadService(independentlyRestored, nestedFiles)
+                    .ListAsync(deployment, volume, 1, owner, null, default));
+                var listedNested = V8NamespaceProjection.Open(nesting, deployment, volume, 1, pin, enrollment.Card, group);
+                const string nested = "nested-dir-parent/nested-dir-empty";
+                Assert.Null(Assert.Single(listedNested.Entries.Where(e => e.RelativePath == nested)).FileScope);
+                Assert.DoesNotContain(listedNested.Entries, e => e.RelativePath.StartsWith(nested + "/", StringComparison.Ordinal));
+                await OpenPairAsync(independentlyRestored, nestedFiles, g2, 2, "renamed-survey.bin");
+                Console.WriteLine($"V8_PAIRED_NESTED_MKDIR_{(pg ? "PG" : "SQLITE")}_EMPTY_GUARD_SHA {Convert.ToHexString(SHA256.HashData(g2))}");
+
             }
             Console.WriteLine($"V8_PAIR_RESTORE_{(pg ? "PG" : "SQLITE")}_37_SHA {Convert.ToHexString(SHA256.HashData(g1))}");
             Console.WriteLine($"V8_PAIR_RESTORE_{(pg ? "PG" : "SQLITE")}_4133_SHA {Convert.ToHexString(SHA256.HashData(g2))}");
