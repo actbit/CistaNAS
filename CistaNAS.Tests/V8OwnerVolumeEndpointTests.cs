@@ -365,6 +365,8 @@ public sealed partial class V8OwnerVolumeEndpointTests
             DataRoot = root.FullName,
             Database = new DatabaseOptions { Provider = "sqlite", ConnectionString = path },
         };
+        productOptions.V8.PasswordVaultEnabled = true;
+        productOptions.V8.DeploymentId = deployment;
         productOptions.Jwt.Issuer = issuer;
         productOptions.Jwt.Audience = audience;
         productOptions.Jwt.AccessTokenMinutes = 5;
@@ -412,6 +414,7 @@ public sealed partial class V8OwnerVolumeEndpointTests
         app.MapV8SignedAdmittedFileWrites(deployment, storage); // Explicitly test-only.
         app.MapV8NamedAdmittedFileWrites(deployment, storage);
         app.MapV8NamespaceReads(deployment, storage);
+        app.MapConfiguredV8PasswordVault(productOptions.V8);
         using var loginLifetime = new CancellationTokenSource();
         var serverKey = MLDsaPrivateKeyParameters.FromSeed(MLDsaParameters.ml_dsa_65, RandomNumberGenerator.GetBytes(32));
         var serverCard = V8ContactIdentity.CreateCard(deployment, "fixture-server", serverKey.GetPublicKey().GetEncoded());
