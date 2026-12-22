@@ -20,3 +20,11 @@ internal interface ILinuxFuseBackend
     Task UnlinkAsync(string path, CancellationToken ct = default);
     Task RenameAsync(string sourcePath, string destinationPath, bool replace, CancellationToken ct = default);
 }
+
+// Optional exact mode for a specifically configured existing-file workflow.
+// Existing backends and the short path-truncate/create callbacks keep their old API.
+internal interface ILinuxFuseExactExistingAccess
+{
+    Task<ulong> OpenExistingAsync(string path, bool write, bool writeOnly, bool truncate,
+        CancellationToken ct = default);
+}
