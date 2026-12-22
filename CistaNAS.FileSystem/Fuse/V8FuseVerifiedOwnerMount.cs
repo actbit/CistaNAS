@@ -16,7 +16,7 @@ internal sealed class V8FuseVerifiedOwnerMount(
         V8ContactIdentityCard pinnedOwner,
         Func<CancellationToken, ValueTask<byte[]>> readOwnedVolumePassword,
         Func<CancellationToken, ValueTask<byte[]>> readOwnedCommunicationPassword,
-        CancellationToken loginLifetime, CancellationToken ct = default, bool allowRootCreate = false)
+        CancellationToken loginLifetime, CancellationToken ct = default, bool allowRootCreate = false, bool allowRootMkdir = false)
     {
         if (!OperatingSystem.IsLinux() || !confirmedPrivateDirectIo || !Path.IsPathFullyQualified(mountPoint)
             || !loginLifetime.CanBeCanceled)
@@ -61,7 +61,9 @@ internal sealed class V8FuseVerifiedOwnerMount(
             var bindings = fileEntries.Select(x => new V8FuseNamedProjection.Binding(x.RelativePath, x.FileScope!)).ToArray();
             return new(new V8FuseNamedProjection(mountPoint, true, bindings,
                 b => cache.GetValueOrDefault(b.MinimumScope.File.FileId), OpenFileAsync, loginLifetime,
-                allowRootCreate ? CreateRootAsync : null), group, logout);
+                allowRootCreate ? CreateRootAsync : null,
+                snapshot.Entries.Where(x => x.FileScope is null).Select(x => x.RelativePath).ToArray(),
+                allowRootMkdir ? MkdirRootAsync : null), group, logout);
 
             async Task<V8VerifiedNamespace> RequireSnapshot(long minimum, CancellationToken token)
                 => await client.ListVerifiedOwnerNamespaceAsync(owner, pinnedOwner, scope.VolumeId, scope.KeyEpoch,
@@ -71,6 +73,29 @@ internal sealed class V8FuseVerifiedOwnerMount(
             Task<V8PinnedFileReader> ReadDescriptor(V8VerifiedNamespaceEntry entry, CancellationToken token)
                 => client.OpenVerifiedOwnerPinnedFileAsync(owner, entry.FileScope!, entry.VerifiedMetadata!,
                     group, loginLifetime, token);
+
+            async Task MkdirRootAsync(string name, CancellationToken token)
+            {
+                var latest = await RequireSnapshot(Volatile.Read(ref minimumRevision), token);
+                Interlocked.Exchange(ref minimumRevision, latest.CatalogRevision);
+                if (latest.Entries.Count >= V8NamespaceProjection.MaxEntries) throw new V8FuseWriteLimitException();
+                if (latest.Entries.Any(x => string.Equals(x.RelativePath, name, StringComparison.OrdinalIgnoreCase)))
+                    throw new E2eeFileExistsException();
+                byte[] communication = await readOwnedCommunicationPassword(token);
+                V8AuthenticatedNamespaceRecord directory;
+                try
+                {
+                    loginLifetime.ThrowIfCancellationRequested();
+                    token.ThrowIfCancellationRequested();
+                    Guid operation = Guid.NewGuid();
+                    directory = V8NamespaceRecords.Seal(name, group, new(scope.DeploymentId, scope.VolumeId,
+                        operation, null, null, scope.KeyEpoch, 1, 0, operation), owner.Pin, communication,
+                        owner.SigningSalt, owner.SigningDerivationVersion);
+                }
+                finally { CryptographicOperations.ZeroMemory(communication); }
+                if (!await client.CreateVerifiedOwnerRootDirectoryAsync(owner, directory, loginLifetime, token))
+                    throw new E2eeConflictException("The authenticated V8 directory operation conflicted.");
+            }
 
             async Task<V8FuseNamedProjection.NewFile> CreateRootAsync(string name, CancellationToken token)
             {
