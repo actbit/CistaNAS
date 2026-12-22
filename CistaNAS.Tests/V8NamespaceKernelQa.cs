@@ -17,7 +17,9 @@ public sealed partial class V8OwnerVolumeEndpointTests
         CancellationToken lifetime)
     {
         Assert.True(OperatingSystem.IsLinux() && File.Exists("/dev/fuse"));
-        var state = Directory.CreateTempSubdirectory("qa-real-v8-named-fuse-");
+        var runnerTemp = Environment.GetEnvironmentVariable("RUNNER_TEMP");
+        Assert.False(string.IsNullOrWhiteSpace(runnerTemp));
+        var state = Directory.CreateDirectory(Path.Combine(runnerTemp!, "qa-real-v8-named-fuse-" + Guid.NewGuid().ToString("N")));
         var mount = state.CreateSubdirectory("mount");
         mount.UnixFileMode = UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute;
         string path = Path.Combine(mount.FullName, "資料", "private-note.txt");
