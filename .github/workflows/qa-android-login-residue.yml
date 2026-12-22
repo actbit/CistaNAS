@@ -120,8 +120,11 @@ jobs:
                           return view?.IsEffectivelyVisible == true;
                       });
                       var fields = view!.GetVisualDescendants().OfType<TextBox>().ToArray();
-                      var secret = fields.Single(x => x.PasswordChar != '\0');
-                      var user = fields.Single(x => x.PasswordChar == '\0');
+                      stage = "bind-native-login-fields";
+                      var secret = fields.Single(x => Equals(x.PlaceholderText, "パスワード"));
+                      var user = fields.Single(x => Equals(x.PlaceholderText, "ユーザー名"));
+                      Check(secret.PasswordChar == '●');
+                      stage = "bind-native-login-button";
                       var action = view.GetVisualDescendants().OfType<Avalonia.Controls.Button>()
                           .Single(b => Equals(b.Content,"ログイン"));
                       void Click()
