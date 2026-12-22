@@ -17,7 +17,7 @@ internal static class V8FuseOwnerWriteBinding
         Func<CancellationToken, ValueTask<byte[]>> readOwnedPassphrase, CancellationToken loginLifetime,
         CancellationToken ct = default,
         Func<CancellationToken, ValueTask<byte[]>>? readOwnedCommunicationPassphrase = null,
-        Action<long, int>? onCommitted = null, string? createRootName = null)
+        Action<long, int>? onCommitted = null, string? createRootName = null, Guid? createParentNodeId = null)
     {
         if (!privateIsolatedDirectIoRequested)
             throw new NotSupportedException("V8 FUSE writes are limited to an explicitly private direct-I/O fixture.");
@@ -36,9 +36,12 @@ internal static class V8FuseOwnerWriteBinding
         using var acquisition = CancellationTokenSource.CreateLinkedTokenSource(ct, loginLifetime);
         acquisition.Token.ThrowIfCancellationRequested();
         bool signed = readOwnedCommunicationPassphrase is not null;
-        if (createRootName is not null && (!signed || target.ContentGeneration != 0 || createRootName.Contains('/')))
-            throw new ArgumentException("Root creation requires an explicit signed generation-one operation.");
-        if (createRootName is not null && !await client.IsNamedOwnerRootSaveAvailableAsync(owner, acquisition.Token))
+        if (createParentNodeId == Guid.Empty || createParentNodeId is not null && createRootName is null
+            || createRootName is not null && (!signed || target.ContentGeneration != 0 || createRootName.Contains('/')))
+            throw new ArgumentException("Named creation requires an explicit signed generation-one operation.");
+        if (createRootName is not null && !(createParentNodeId is null
+            ? await client.IsNamedOwnerRootSaveAvailableAsync(owner, acquisition.Token)
+            : await client.IsNamedOwnerChildSaveAvailableAsync(owner, acquisition.Token)))
             throw new NotSupportedException("The isolated root-create capability is not available.");
         if (!(signed
                 ? await client.IsSignedOwnerFileSaveAvailableAsync(owner, acquisition.Token)
@@ -80,8 +83,11 @@ internal static class V8FuseOwnerWriteBinding
                 if (readOwnedCommunicationPassphrase is not null)
                     signingSecret = await readOwnedCommunicationPassphrase(stop);
                 if (createRootName is not null && expected == 0)
-                    draft = await client.PrepareNamedOwnerRootFileAsync(owner, volume, file, saveId, createRootName,
-                        plaintext, segment.Count, secret, signingSecret!, loginLifetime, stop);
+                    draft = createParentNodeId is { } parent
+                        ? await client.PrepareNamedOwnerChildFileAsync(owner, volume, file, saveId, parent, createRootName,
+                            plaintext, segment.Count, secret, signingSecret!, loginLifetime, stop)
+                        : await client.PrepareNamedOwnerRootFileAsync(owner, volume, file, saveId, createRootName,
+                            plaintext, segment.Count, secret, signingSecret!, loginLifetime, stop);
                 else
                 {
                     draft = await client.PrepareOwnerFileFromStreamAsync(owner, volume, file, saveId,
