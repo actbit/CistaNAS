@@ -13,7 +13,7 @@ internal static class Program
 {
     private const string Usage = "Usage: cistanas-fuse [--direct-io | --read-write | --ordinary-read-write] <server-url> <username> <volume> <empty-mount-directory>";
 
-    private const string V8Usage = "Usage: cistanas-fuse --v8-owner | --v8-owner-read-write <loopback-https-origin> <username> <deployment-guid> <volume-guid> <owner-fingerprint> <empty-private-mount-directory>";
+    private const string V8Usage = "Usage: cistanas-fuse --v8-owner | --v8-owner-read-write | --v8-owner-loopback-hostname <loopback-https-origin> <username> <deployment-guid> <volume-guid> <owner-fingerprint> <empty-private-mount-directory>";
 
     public static async Task<int> Main(string[] args)
     {
@@ -30,7 +30,7 @@ internal static class Program
             return 0;
         }
 
-        bool v8 = args.Length > 0 && args[0] is "--v8-owner" or "--v8-owner-read-write";
+        bool v8 = args.Length > 0 && args[0] is "--v8-owner" or "--v8-owner-read-write" or "--v8-owner-loopback-hostname";
         bool directIo = args is ["--direct-io", _, _, _, _];
         bool readWrite = args is ["--read-write", _, _, _, _];
         bool ordinaryWrite = args is ["--ordinary-read-write", _, _, _, _];
@@ -119,7 +119,8 @@ internal static class Program
             || !Guid.TryParseExact(args[4], "D", out Guid volume) || volume == Guid.Empty
             || args[5].Length != 64 || !args[5].All(Uri.IsHexDigit))
             throw new ArgumentException(V8Usage);
-        V8LoopbackOwnerFuseMount.ValidateOrigin(origin);
+        bool namedLoopback = args[0] == "--v8-owner-loopback-hostname";
+        V8LoopbackOwnerFuseMount.ValidateOrigin(origin, namedLoopback);
         if (!Path.IsPathFullyQualified(args[6])) throw new ArgumentException("The V8 mount directory must be absolute.");
         string path = Path.GetFullPath(args[6]);
         MountArguments.ValidateMountPoint(path);
@@ -129,7 +130,8 @@ internal static class Program
                 | UnixFileMode.OtherRead | UnixFileMode.OtherWrite | UnixFileMode.OtherExecute)) != 0)
             throw new ArgumentException("A private, empty, non-symlink V8 mount directory is required.");
         bool writable = args[0] == "--v8-owner-read-write";
-        using var http = new HttpClient(new HttpClientHandler { AllowAutoRedirect = false, UseCookies = false, UseProxy = false })
+        using var http = new HttpClient(namedLoopback ? V8LoopbackOwnerFuseMount.CreateLoopbackHostnameHandler(origin)
+            : new HttpClientHandler { AllowAutoRedirect = false, UseCookies = false, UseProxy = false })
         {
             BaseAddress = origin,
             Timeout = TimeSpan.FromSeconds(30),
@@ -140,7 +142,7 @@ internal static class Program
         ConfigureV8LinuxFuseRuntime();
         await V8LoopbackOwnerFuseMount.RunAsync(origin, token, deployment, volume, args[5], path, writable,
             ct => PromptBytes("V8 volume password: ", ct),
-            writable ? ct => PromptBytes("V8 communication password: ", ct) : null);
+            writable ? ct => PromptBytes("V8 communication password: ", ct) : null, useLoopbackHostname: namedLoopback);
         return 0;
     }
 
