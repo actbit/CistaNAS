@@ -10,7 +10,9 @@ namespace CistaNAS.Mobile.Core.ViewModels;
 public sealed partial class V8ReceiverSlotsViewModel
 {
     internal const int ReceivedPreviewLimit = 64 * 1024;
+    private const int ReceivedImageLimit = 8 * 1024 * 1024;
     private CancellationTokenSource? _previewStop;
+    [ObservableProperty] private bool _hasReceivedImage;
     [ObservableProperty] private V8ReceivedFileCandidateRow? _selectedReceivedFile;
     [ObservableProperty] private bool _hasSelectedReceivedFile;
     [ObservableProperty] private string _receivedPreviewPassword = "";
@@ -36,12 +38,24 @@ public sealed partial class V8ReceiverSlotsViewModel
         _previewStop?.Cancel();
         _previewStop = null;
         ReceivedPreviewPassword = "";
-        HasReceivedPreview = false;
+        HasReceivedPreview = HasReceivedImage = false;
         ReceivedPreview = ReceivedPreviewStatus = "";
     }
 
     [RelayCommand]
-    private Task OpenReceivedPreviewAsync(CancellationToken ct) => RunSessionBusyAsync(async () =>
+    private Task OpenReceivedPreviewAsync(CancellationToken ct) => OpenPreviewCoreAsync(null, null, ct);
+
+    // The view owns a decoded image only after show succeeds. The model never retains file bytes.
+    public Task OpenReceivedImagePreviewAsync(Func<byte[], IDisposable> decode, Action<IDisposable> show,
+        CancellationToken ct = default)
+    {
+        ArgumentNullException.ThrowIfNull(decode);
+        ArgumentNullException.ThrowIfNull(show);
+        return OpenPreviewCoreAsync(decode, show, ct);
+    }
+
+    private Task OpenPreviewCoreAsync(Func<byte[], IDisposable>? decode, Action<IDisposable>? show,
+        CancellationToken ct) => RunSessionBusyAsync(async () =>
     {
         if (_scope is not { } scope || _discovery is not { } discovery || !IsBound
             || _certifiedSelection is not { } volume || _certifiedOwner is not { } owner
@@ -62,9 +76,9 @@ public sealed partial class V8ReceiverSlotsViewModel
             var hint = new CistaNasV8SigningIdentityClient.V8ReceivedFileHint(selected.FileId, selected.Generation);
             using var reader = await discovery.OpenCertifiedVolumeFileAsync(volume, owner, hint, password, stop.Token)
                 ?? throw new InvalidDataException();
-            if (reader.Length > ReceivedPreviewLimit)
+            if (reader.Length > (decode is null ? ReceivedPreviewLimit : ReceivedImageLimit))
             {
-                Publish(() => ReceivedPreviewStatus = "テキストプレビューの上限は 64 KiB です。");
+                Publish(() => ReceivedPreviewStatus = decode is null ? "テキストプレビューの上限は 64 KiB です。" : "画像プレビューの上限は 8 MiB です。");
                 return;
             }
 
@@ -75,13 +89,37 @@ public sealed partial class V8ReceiverSlotsViewModel
             {
                 for (int offset = 0; offset < bytes.Length;)
                     offset += await content.ReadAsync(offset, bytes.AsMemory(offset), stop.Token);
-                string preview = DecodeReceivedPreview(bytes);
-                Publish(() =>
+                if (decode is not null)
                 {
-                    ReceivedPreview = preview;
-                    HasReceivedPreview = true;
-                    ReceivedPreviewStatus = "所有者の署名を照合済み: " + selected.Label;
-                });
+                    IDisposable? bitmap;
+                    try { bitmap = await Task.Run(() => decode(bytes), stop.Token); }
+                    catch (Exception ex) when (ex is ArgumentException or InvalidDataException or InvalidOperationException or NotSupportedException)
+                    {
+                        Publish(() => ReceivedPreviewStatus = "画像を表示できません。PNG/JPEG と画像サイズを確認してください。");
+                        return;
+                    }
+                    try
+                    {
+                        Publish(() =>
+                        {
+                            show!(bitmap!);
+                            bitmap = null;
+                            HasReceivedImage = true;
+                            ReceivedPreviewStatus = "所有者の署名を照合済み: " + selected.Label;
+                        });
+                    }
+                    finally { bitmap?.Dispose(); }
+                }
+                else
+                {
+                    string preview = DecodeReceivedPreview(bytes);
+                    Publish(() =>
+                    {
+                        ReceivedPreview = preview;
+                        HasReceivedPreview = true;
+                        ReceivedPreviewStatus = "所有者の署名を照合済み: " + selected.Label;
+                    });
+                }
             }
             finally { CryptographicOperations.ZeroMemory(bytes); }
         }

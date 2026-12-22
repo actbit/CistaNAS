@@ -1037,6 +1037,21 @@ public sealed partial class V8OwnerVolumeEndpointTests
                                 new V8ReceiverSlotRegistration(ownerUiPolicy, ownerUiProof.Signature, ownerUiPublic, ownerUiProof.UserSet)));
                             await NativeV8RecipientViewerFixtureApp.RunAsync(uiReader, second, async ownerWindow =>
                             {
+                                // A tiny genuine PNG lives only in this synthetic owner/recipient fixture.
+                                var imageFile = new V8FileDekContext(deployment, volume, Guid.NewGuid(), 1);
+                                using (var raster = new SkiaSharp.SKBitmap(13, 7))
+                                {
+                                    raster.Erase(SkiaSharp.SKColors.CornflowerBlue);
+                                    using var png = raster.Encode(SkiaSharp.SKEncodedImageFormat.Png, 100);
+                                    using var input = new MemoryStream(png.ToArray(), writable: false);
+                                    var imageSave = await typedOwner.PrepareOwnerFileFromStreamAsync(ownerBinding, typedRead,
+                                        imageFile, Guid.NewGuid(), 0, input, input.Length, password, loginLifetime.Token);
+                                    await typedOwner.BeginOwnerFileSaveAsync(ownerBinding, imageSave, loginLifetime.Token);
+                                    await typedOwner.StageOwnerFileChunkAsync(ownerBinding, imageSave, 0, loginLifetime.Token);
+                                    var imageConfirmed = await typedOwner.ConfirmOwnerFileSaveAsync(ownerBinding, imageSave, loginLifetime.Token);
+                                    var imageProof = typedOwner.SignConfirmedOwnerFileMetadata(ownerBinding, imageConfirmed, ownerCommunication, loginLifetime.Token);
+                                    await typedOwner.PublishConfirmedOwnerFileProofAsync(ownerBinding, imageConfirmed, imageProof, loginLifetime.Token);
+                                }
                                 // Distinguish explicit receiver dialog opens from the unrelated mounted Viewer below.
                                 using var inlineObserved = new ObserveV8DiscoveryFixtureRequests(NewHandler());
                                 using var inlineSession = new CistaNasV8SigningIdentityClient(origin, otherToken, inlineObserved);
@@ -1045,7 +1060,7 @@ public sealed partial class V8OwnerVolumeEndpointTests
                                     new CistaNAS.Client.ViewModels.DesktopV8ReceiverSession(
                                         inlineSession, inlineIdentity, loginLifetime.Token), slotId, volume, ownerEnrollment.Card,
                                     file.FileId, System.Text.Encoding.UTF8.GetString(slotPassword), System.Text.Encoding.UTF8.GetString(second),
-                                    inlineObserved.ChunkRequests.ToArray);
+                                    inlineObserved.ChunkRequests.ToArray, imageFile.FileId);
                                 await NativeV8OwnerShareFixture.RunAsync(ownerWindow, origin, ownerToken, NewHandler,
                                     ownerEnrollment.Card, receiverEnrollment.Card, volume, ownerUiSlot,
                                     System.Text.Encoding.UTF8.GetString(password), System.Text.Encoding.UTF8.GetString(ownerCommunication));
