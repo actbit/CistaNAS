@@ -33,10 +33,10 @@ using CistaNAS.Client.Api;
 
 namespace CistaNAS.Tests;
 
-public sealed class V8NamedSequentialOwnerToRecipientHttpsTests
+public sealed class V8NamedSequentialOwnerReopenHttpsTests
 {
     [Fact]
-    public async Task OwnerNamedSequentialHttpReplacementReplaysAndRecipientReadsAfterRestart()
+    public async Task OwnerOrdinaryPinnedReopensNamedSequentialFileAfterRestart()
     {
         const string owner = "named-sequential-owner", receiver = "named-sequential-receiver", filename = "received-large.bin";
         const string fixturePassword = "Synthetic-seq-Pass-17!";
@@ -154,6 +154,47 @@ public sealed class V8NamedSequentialOwnerToRecipientHttpsTests
             {
                 await using var restarted = BuildHttps();
                 await restarted.StartAsync();
+                // Neither prior writer client nor private writer routes exist here.
+                using (var count = new CountOrdinaryOwnerBodyGets(TrustLoopback()))
+                using (var freshOwner = new CistaNasV8SigningIdentityClient(Origin(restarted),
+                    await LoginAsync(restarted, owner), count))
+                {
+                    var clientScope = freshOwner.BindOwnerVolumes(Assert.IsType<V8OwnSigningIdentity>(await freshOwner.GetOwnAsync()),
+                        deployment, ownerPin);
+                    var ownerVolume = Assert.IsType<V8OwnOwnerVolume>(await freshOwner.ReadOwnOwnerVolumeAsync(clientScope, volume));
+                    using var groupKey = V8OwnerPasswordBootstrap.Open(ownerVolume.Scope, ownerVolume.PasswordWrap, volumePass);
+                    byte[] group = groupKey.Borrow().ToArray();
+                    try
+                    {
+                        var ownerListing = Assert.IsType<V8VerifiedNamespace>(await freshOwner.ListVerifiedOwnerNamespaceAsync(
+                            clientScope, ownerEnrollment.Card, volume, 1, group, login.Token));
+                        var ownerEntry = Assert.Single(ownerListing.Entries);
+                        Assert.Equal(expected, ownerEntry.FileScope);
+                        Assert.Equal(originalName, Assert.IsType<V8AuthenticatedNamespaceRecord>(ownerEntry.AuthenticatedName).Mutation);
+                        using var ownerReader = await freshOwner.OpenVerifiedOwnerPinnedFileAsync(clientScope, expected,
+                            ownerEntry.VerifiedMetadata!, group, login.Token, allowAuthenticatedRamCache: true);
+                        Assert.Equal(length, ownerReader.Length);
+                        using var ownerSha = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+                        byte[] bytes = new byte[64 * 1024];
+                        try
+                        {
+                            for (long at = 0; at < ownerReader.Length;)
+                            {
+                                int got = await ownerReader.ReadAsync(at, bytes);
+                                Assert.True(got > 0);
+                                ownerSha.AppendData(bytes.AsSpan(0, got));
+                                at += got;
+                            }
+                            using var generated = new GeneratedBytes(length);
+                            byte[] observed = ownerSha.GetHashAndReset();
+                            Assert.Equal(SHA256.HashData(generated), observed);
+                            Assert.True(count.Gets >= 6);
+                            Console.WriteLine($"V8_SEQ_OWNER_ORDINARY_REOPEN_FULL_SHA {Convert.ToHexString(observed)} OWNER_GETS {count.Gets}");
+                        }
+                        finally { CryptographicOperations.ZeroMemory(bytes); }
+                    }
+                    finally { CryptographicOperations.ZeroMemory(group); }
+                }
                 string currentToken = await LoginAsync(restarted, receiver);
                 Assert.NotEqual(firstReceiverToken, currentToken);
                 using var client = new CistaNasV8SigningIdentityClient(Origin(restarted), currentToken, TrustLoopback());
@@ -315,6 +356,17 @@ public sealed class V8NamedSequentialOwnerToRecipientHttpsTests
         finally { CryptographicOperations.ZeroMemory(pfx); }
     }
 
+
+    private sealed class CountOrdinaryOwnerBodyGets(HttpMessageHandler inner) : DelegatingHandler(inner)
+    {
+        internal int Gets;
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
+        {
+            if (request.Method == HttpMethod.Get && request.RequestUri?.AbsolutePath.Contains("/chunks/", StringComparison.Ordinal) == true)
+                Gets++;
+            return base.SendAsync(request, ct);
+        }
+    }
 
     private sealed class LoseNamedFinalize(HttpMessageHandler inner) : DelegatingHandler(inner)
     {
