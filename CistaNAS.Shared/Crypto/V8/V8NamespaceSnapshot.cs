@@ -1,11 +1,13 @@
 using System.Text;
+using System.Text.Json.Serialization;
 
 namespace CistaNAS.Shared.Crypto.V8;
 
 public sealed record V8NamespaceSnapshot(Guid DeploymentId, Guid VolumeId, int KeyEpoch, long CatalogRevision,
     V8NamespaceSnapshotEntry[] Entries);
 public sealed record V8NamespaceSnapshotEntry(V8AuthenticatedNamespaceRecord Name, V8ConferredFileProof? FileProof,
-    byte[]? EncryptedFileMetadata, V8AuthenticatedNamespaceRecord? InitialName = null);
+    byte[]? EncryptedFileMetadata,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] V8AuthenticatedNamespaceRecord? InitialName = null);
 public sealed record V8VerifiedNamespaceEntry(string RelativePath, V8PinnedReadScope? FileScope, byte[]? VerifiedMetadata,
     V8AuthenticatedNamespaceRecord? AuthenticatedName = null);
 public sealed record V8VerifiedNamespace(long CatalogRevision, IReadOnlyList<V8VerifiedNamespaceEntry> Entries);

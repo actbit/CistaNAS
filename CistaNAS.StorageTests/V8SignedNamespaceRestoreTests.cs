@@ -125,6 +125,9 @@ public sealed class V8SignedNamespaceRestoreTests
             {
                 var nsBefore = Assert.IsType<V8NamespaceSnapshot>(await new V8NamespaceReadService(source, srcObjects)
                     .ListAsync(deployment, volume, 1, owner, null, default));
+                // Older strict readers must continue to see their exact unchanged JSON shape.
+                var wireOptions = new JsonSerializerOptions(JsonSerializerDefaults.Web);
+                Assert.DoesNotContain("\"initialName\":", JsonSerializer.Serialize(nsBefore, wireOptions));
                 var signedBefore = nsBefore.Entries.Single(e => e.Name.Mutation.FileId == main.FileId).Name;
                 var verifiedBefore = V8NamespaceProjection.Open(nsBefore, deployment, volume, 1, pin, enrollment.Card, group)
                     .Entries.Single(e => e.RelativePath == "survey.bin");
@@ -172,6 +175,7 @@ public sealed class V8SignedNamespaceRestoreTests
                 Assert.Equal(SHA256.HashData(g2), SHA256.HashData(actual));
                 var listed = Assert.IsType<V8NamespaceSnapshot>(await new V8NamespaceReadService(fresh, srcObjects)
                     .ListAsync(deployment, volume, 1, owner, null, default));
+                Assert.Contains("\"initialName\":", JsonSerializer.Serialize(listed, wireOptions));
                 var views = V8NamespaceProjection.Open(listed, deployment, volume, 1, pin, enrollment.Card, group);
                 Assert.DoesNotContain(views.Entries, entry => entry.RelativePath == "survey.bin");
                 var renamedEntry = Assert.Single(views.Entries.Where(entry => entry.RelativePath == "renamed-survey.bin"));
