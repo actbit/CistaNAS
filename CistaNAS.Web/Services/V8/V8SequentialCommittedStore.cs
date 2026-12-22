@@ -7,16 +7,16 @@ using Microsoft.EntityFrameworkCore;
 
 namespace CistaNAS.Web.Services.V8;
 
-/// <summary>Private versioned pointer for one unnamed sequential replacement.
+/// <summary>Private versioned pointer for one sequential replacement.
 /// The binary marker cannot be read as a legacy inline JSON manifest.</summary>
 internal static class V8SequentialMarker
 {
     private const int Size = 5 + 16 + 8 + 32;
 
-    internal static byte[] Encode(Guid saveId, long generation, byte[] intent)
+    internal static byte[] Encode(Guid saveId, long generation, byte[] intent, bool named = false)
     {
         var result = new byte[Size];
-        "C8Q\x01\x00"u8.CopyTo(result);
+        (named ? "C8Q\x02\x00"u8 : "C8Q\x01\x00"u8).CopyTo(result);
         saveId.TryWriteBytes(result.AsSpan(5, 16), true, out _);
         BinaryPrimitives.WriteInt64BigEndian(result.AsSpan(21, 8), generation);
         intent.CopyTo(result, 29);
@@ -26,20 +26,29 @@ internal static class V8SequentialMarker
     internal static bool TryRead(byte[]? value, out Guid saveId, out long generation, out byte[] intent)
     {
         saveId = Guid.Empty; generation = 0; intent = [];
-        if (value is not { Length: Size } || !value.AsSpan().StartsWith("C8Q\x01\x00"u8)) return false;
+        if (value is not { Length: Size } || !value.AsSpan().StartsWith("C8Q\x01\x00"u8) && !IsNamed(value)) return false;
         saveId = new(value.AsSpan(5, 16), true);
         generation = BinaryPrimitives.ReadInt64BigEndian(value.AsSpan(21, 8));
         intent = value.AsSpan(29, 32).ToArray();
         return saveId != Guid.Empty && generation >= 2;
     }
+
+    internal static bool IsNamed(byte[]? value)
+        => value is { Length: Size } && value.AsSpan().StartsWith("C8Q\x02\x00"u8);
 }
 
 /// <summary>Optional isolated publisher only after all immutable objects were
 /// verified and the exact ready receipt committed. No route or general writer.</summary>
 internal sealed class V8SequentialCommittedStore(AppDbContext db, string owner)
 {
-    internal async Task<V8SequentialCommitReceipt> PublishUnnamedReplacementAsync(V8SequentialCommitIntent supplied,
-        CancellationToken ct = default)
+    internal Task<V8SequentialCommitReceipt> PublishUnnamedReplacementAsync(V8SequentialCommitIntent supplied,
+        CancellationToken ct = default) => PublishAsync(supplied, named: false, ct);
+
+    internal Task<V8SequentialCommitReceipt> PublishNamedReplacementAsync(V8SequentialCommitIntent supplied,
+        CancellationToken ct = default) => PublishAsync(supplied, named: true, ct);
+
+    private async Task<V8SequentialCommitReceipt> PublishAsync(V8SequentialCommitIntent supplied, bool named,
+        CancellationToken ct)
     {
         var frozen = V8SequentialCommitBinding.Snapshot(supplied);
         var request = frozen.Reservation;
@@ -47,7 +56,7 @@ internal sealed class V8SequentialCommittedStore(AppDbContext db, string owner)
         if (request.PreviousGeneration < 1 || frozen.OwnerProof.OwnerId != owner
             || string.IsNullOrWhiteSpace(owner) || owner.Length > 256 || db.ChangeTracker.HasChanges()
             || db.Database.CurrentTransaction is not null || System.Transactions.Transaction.Current is not null)
-            throw new InvalidDataException("A standalone authorized unnamed replacement is required.");
+            throw new InvalidDataException("A standalone authorized sequential replacement is required.");
 
         byte[] digest = V8SequentialCommitBinding.Digest(frozen);
         var descriptors = new V8FileDescriptorStore(db);
@@ -61,28 +70,49 @@ internal sealed class V8SequentialCommittedStore(AppDbContext db, string owner)
         var receipts = db.Set<V8SaveOperationReceipt>().AsNoTracking().Where(r =>
             r.DeploymentId == scope.DeploymentId && r.VolumeId == scope.VolumeId && r.FileId == scope.FileId);
         var replay = await receipts.SingleOrDefaultAsync(r => r.SaveId == request.SaveId, ct);
+        byte[] receiptDigest = digest;
+        V8InitialNameLineage? initial = null;
+        if (named)
+        {
+            long generation = replay is null ? request.PreviousGeneration : request.Target.ContentGeneration;
+            var row = await db.Set<V8FileDescriptorRecord>().AsNoTracking().SingleOrDefaultAsync(x =>
+                x.DeploymentId == scope.DeploymentId && x.VolumeId == scope.VolumeId && x.FileId == scope.FileId
+                && x.KeyEpoch == scope.KeyEpoch && x.Generation == generation, ct);
+            var card = await V8SequentialNamedLineage.ReadOwnerCardAsync(db, scope.DeploymentId, owner, ct);
+            if (request.PreviousGeneration != 1 || row is null || card is null
+                || !V8InitialNameLineage.TryRead(row, out initial) || initial is null
+                || await V8SequentialNamedLineage.VerifyInitialAsync(db, scope, initial, card, ct) is null)
+                throw new InvalidDataException("The exact live initial signed name and completed receipt are required.");
+            receiptDigest = V8SequentialNamedLineage.BindReceipt(digest, initial);
+            if (replay is not null && (!V8SequentialMarker.IsNamed(row.ObjectManifest)
+                || !V8SequentialMarker.TryRead(row.ObjectManifest, out var markerSave, out long markerGeneration, out byte[] markerDigest)
+                || markerSave != request.SaveId || markerGeneration != request.Target.ContentGeneration
+                || !CryptographicOperations.FixedTimeEquals(receiptDigest, markerDigest)))
+                throw new InvalidDataException("The named sequential receipt does not match the committed marker.");
+        }
         if (replay is not null)
         {
-            if (!V8SequentialCommitBinding.Matches(replay, request, owner, digest))
+            if (!V8SequentialCommitBinding.Matches(replay, request, owner, receiptDigest))
                 throw new InvalidDataException("The save ID has a different committed result.");
             return new(request.SaveId, request.Target);
         }
 
         var current = await descriptors.ReadCommittedOwnAsync(scope, owner, request.PreviousGeneration, ct);
-        if (current is not { HasAtomicOwnerProof: true } || current.Manifest?.HasAnyNameLineage != false
+        if (current is not { HasAtomicOwnerProof: true } || current.Manifest?.HasAnyNameLineage != named
             || await receipts.AnyAsync(r => r.CompletedGeneration == null, ct)
             || await db.Set<V8UploadAdmissionRecord>().AsNoTracking().AnyAsync(a =>
                 a.DeploymentId == scope.DeploymentId && a.VolumeId == scope.VolumeId && a.FileId == scope.FileId
                 && !receipts.Any(r => r.SaveId == a.SaveId && r.OwnerId == a.OwnerId
                     && r.KeyEpoch == a.KeyEpoch && r.CompletedGeneration == a.ExpectedGeneration + 1), ct))
-            throw new InvalidDataException("The exact unnamed original is unavailable or has a pending ordinary save.");
+            throw new InvalidDataException("The exact original is unavailable or has a pending ordinary save.");
 
-        byte[] marker = V8SequentialMarker.Encode(request.SaveId, request.Target.ContentGeneration, digest);
+        byte[] marker = V8SequentialMarker.Encode(request.SaveId, request.Target.ContentGeneration, receiptDigest, named);
+        Guid? expectedNameSaveId = initial?.SaveId;
         // Atomic canonical pointer + exact generic receipt. The verified ready
         // reservation and immutable bound objects serve as additional layout state.
         if (await db.Set<V8FileDescriptorRecord>().Where(r => r.DeploymentId == scope.DeploymentId
                 && r.VolumeId == scope.VolumeId && r.FileId == scope.FileId && r.KeyEpoch == scope.KeyEpoch
-                && r.Generation == request.PreviousGeneration && r.InitialNameSaveId == null)
+                && r.Generation == request.PreviousGeneration && r.InitialNameSaveId == expectedNameSaveId)
             .ExecuteUpdateAsync(u => u.SetProperty(r => r.Generation, request.Target.ContentGeneration)
                 .SetProperty(r => r.EncryptedMetadata, frozen.EncryptedMetadata)
                 .SetProperty(r => r.DekFormat, frozen.Dek.Format)
@@ -97,7 +127,7 @@ internal sealed class V8SequentialCommittedStore(AppDbContext db, string owner)
         {
             DeploymentId = scope.DeploymentId, VolumeId = scope.VolumeId, FileId = scope.FileId,
             SaveId = request.SaveId, OwnerId = owner, KeyEpoch = scope.KeyEpoch, ExpectedGeneration = request.PreviousGeneration,
-            CompletedGeneration = request.Target.ContentGeneration, IntentSha256 = digest,
+            CompletedGeneration = request.Target.ContentGeneration, IntentSha256 = receiptDigest,
         });
         await db.SaveChangesAsync(ct);
         await tx.CommitAsync(ct);

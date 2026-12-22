@@ -29,7 +29,10 @@ public sealed class V8SequentialCommittedStoreTests
     [Fact] public Task SqliteAtomicSwitchAndRestorePreserveBothGenerations() => VerifyAsync(false);
     [V8SequentialCommittedPostgreSqlFact] public Task PostgreSqlAtomicSwitchAndRestorePreserveBothGenerations() => VerifyAsync(true);
 
-    private static async Task VerifyAsync(bool pg)
+    [Fact] public Task SqliteNamedAtomicSwitchAndRestore() => VerifyAsync(false, named: true);
+    [V8SequentialCommittedPostgreSqlFact] public Task PostgreSqlNamedAtomicSwitchAndRestore() => VerifyAsync(true, named: true);
+
+    private static async Task VerifyAsync(bool pg, bool named = false)
     {
         const string owner = "qa-sequential-store-owner";
         var root = Directory.CreateTempSubdirectory("qa-v8-sequential-commit-");
@@ -39,6 +42,7 @@ public sealed class V8SequentialCommittedStoreTests
             V8CommunicationIdentity.CreateSalt(), 1, scope.DeploymentId, owner);
         var pin = new V8SlotSignerPin(owner, enrollment.Card.Fingerprint);
         var storage = new LocalStorageProvider(Path.Combine(root.FullName, "authoritative-objects"), enableImmutableCreate: true);
+        const string originalName = "measured-large-file.bin";
         byte[] old = Enumerable.Range(0, 4133).Select(i => (byte)(i * 17 + 3)).ToArray();
         using var login = new CancellationTokenSource();
         var abort = new RejectReadyCommit();
@@ -74,7 +78,7 @@ public sealed class V8SequentialCommittedStoreTests
 
             var request = new V8SequentialReservation(new(scope, 2), Guid.NewGuid(),
                 5 * 1024 * 1024 + 19, V8SequentialSavePreparation.PlainChunkLimit);
-            var real = new TestTransport(addAbort => Open(addAbort), storage, owner, scope, pin);
+            var real = new TestTransport(addAbort => Open(addAbort), storage, owner, scope, pin, named);
             using var source = new GeneratedBytes(request.Length);
             var published = await V8SequentialSavePreparation.SaveAsync(request,
                 source, group, pin, communication, enrollment.Salt, 1, real);
@@ -104,6 +108,16 @@ public sealed class V8SequentialCommittedStoreTests
                 new(scope.DeploymentId, scope.VolumeId, 1, 1), pin)).Objects);
             Assert.Equal(6, (await V8PairedSnapshotVerifier.VerifySignedNamespaceAsync(afterPair, afterObjects,
                 new(scope.DeploymentId, scope.VolumeId, 1, 2), pin)).Objects);
+            if (named)
+            {
+                var beforeName = await VerifyListedNameAsync(beforePair, beforeObjects, 1);
+                var afterName = await VerifyListedNameAsync(afterPair, afterObjects, 2);
+                Assert.Equal(beforeName.Mutation, afterName.Mutation);
+                Assert.Equal(V8AtomicNamedCreate.Digest(beforeName), V8AtomicNamedCreate.Digest(afterName));
+                Assert.Equal(beforeName.Signature, afterName.Signature);
+                Assert.Equal(beforeName.EncryptedName, afterName.EncryptedName);
+                Assert.Null(await new V8SequentialCommittedReadService(afterPair).DescribeOwnAsync(request.Target, pin));
+            }
             var stillOld = Assert.IsType<V8FileDescriptor>(await new V8FileDescriptorStore(beforePair)
                 .ReadCommittedOwnAsync(scope, owner, 1));
             var oldLayout = V8ReadManifestCommitment.OpenVerifiedLayout(priorScope,
@@ -120,8 +134,11 @@ public sealed class V8SequentialCommittedStoreTests
 
             // New authorized ordinary pinned handle discovers the committed marker
             // and independently verifies its exact descriptor before using any body.
-            var sealedIntent = Assert.IsType<V8SequentialCommitIntent>(
-                await new V8SequentialCommittedReadService(afterPair).DescribeOwnAsync(request.Target, pin));
+            var readerService = new V8SequentialCommittedReadService(afterPair);
+            var sealedIntent = Assert.IsType<V8SequentialCommitIntent>(named
+                ? await readerService.DescribeNamedOwnAsync(request.Target, pin)
+                : await readerService.DescribeOwnAsync(request.Target, pin));
+            if (named) Assert.Null(await readerService.DescribeNamedOwnAsync(priorScope, pin));
             Assert.Null(await new V8SequentialCommittedReadService(afterPair).DescribeOwnAsync(priorScope, pin));
             var verified = V8ConferredFileVerification.VerifyMetadata(request.Target, pin, enrollment.Card,
                 sealedIntent.OwnerProof, sealedIntent.EncryptedMetadata);
@@ -131,7 +148,7 @@ public sealed class V8SequentialCommittedStoreTests
             byte[] sha = await ReadShaAsync(layout, ix => V8SequentialStagingService.ObjectKey(request, ix), afterObjects);
             using var expected = new GeneratedBytes(request.Length);
             Assert.Equal(SHA256.HashData(expected), sha);
-            Console.WriteLine($"V8_SEQ_COMMITTED_{(pg ? "PG" : "SQLITE")}_RESTORED_FULL_SHA {Convert.ToHexString(sha)}");
+            Console.WriteLine($"V8_SEQ_{(named ? "NAMED" : "COMMITTED")}_{(pg ? "PG" : "SQLITE")}_RESTORED_FULL_SHA {Convert.ToHexString(sha)}");
         }
         finally
         {
@@ -207,6 +224,19 @@ public sealed class V8SequentialCommittedStoreTests
             }
         }
 
+        async Task<V8AuthenticatedNamespaceRecord> VerifyListedNameAsync(AppDbContext db, IStorageProvider objects, long generation)
+        {
+            var snapshot = Assert.IsType<V8NamespaceSnapshot>(await new V8NamespaceReadService(db, objects)
+                .ListAsync(scope.DeploymentId, scope.VolumeId, scope.KeyEpoch, owner, null, default));
+            Assert.Equal(generation, snapshot.CatalogRevision);
+            var verified = Assert.IsType<V8VerifiedNamespace>(V8NamespaceProjection.Open(snapshot,
+                scope.DeploymentId, scope.VolumeId, scope.KeyEpoch, pin, enrollment.Card, group));
+            var entry = Assert.Single(verified.Entries);
+            Assert.Equal(originalName, entry.RelativePath);
+            Assert.Equal(new V8PinnedReadScope(scope, generation), entry.FileScope);
+            return Assert.IsType<V8AuthenticatedNamespaceRecord>(entry.AuthenticatedName);
+        }
+
         async Task PublishOldAsync(AppDbContext db)
         {
             const int size = 4096;
@@ -227,8 +257,11 @@ public sealed class V8SequentialCommittedStoreTests
                 var proof = V8CommunicationIdentity.SignFileProof(communication, enrollment.Salt, 1,
                     scope.DeploymentId, pin, oldScope, opaque);
                 Guid save = Guid.NewGuid();
+                var name = !named ? null : V8NamespaceRecords.Seal(originalName, group,
+                    new(scope.DeploymentId, scope.VolumeId, Guid.NewGuid(), null, scope.FileId, scope.KeyEpoch, 1, 1, save),
+                    pin, communication, enrollment.Salt, 1);
                 var draft = new V8AdmissionPlan(scope, save, 0, refs.Select(x => x.Length).ToArray(), opaque,
-                    V8FileDekRecords.Wrap(key, group, scope), proof);
+                    V8FileDekRecords.Wrap(key, group, scope), proof, name);
                 var staging = new V8AdmittedObjectStaging(new(db), new(db), storage);
                 Assert.Equal(V8AdmissionResult.Bound, await staging.BeginAsync(draft, owner));
                 foreach (var item in refs)
@@ -272,7 +305,7 @@ public sealed class V8SequentialCommittedStoreTests
     }
 
     private sealed class TestTransport(Func<bool, AppDbContext> open, IStorageProvider objects, string owner,
-        V8FileDekContext file, V8SlotSignerPin pinnedOwner) : IV8SequentialSaveTransport
+        V8FileDekContext file, V8SlotSignerPin pinnedOwner, bool named) : IV8SequentialSaveTransport
     {
         internal bool AbortVerified;
         internal int RetryCount;
@@ -309,23 +342,30 @@ public sealed class V8SequentialCommittedStoreTests
                     await new V8SequentialStagingService(ready, objects, owner).VerifyAndMarkReadyAsync(intent, ct);
                 await using (var failing = open(true))
                     await Assert.ThrowsAsync<DoNotCommitFixture>(() =>
-                        new V8SequentialCommittedStore(failing, owner).PublishUnnamedReplacementAsync(intent, ct));
+                        PublishAsync(failing, intent, ct));
                 await using (var oldDb = open(false))
                 {
                     Assert.NotNull(await new V8FileDescriptorStore(oldDb).ReadCommittedOwnAsync(file, owner, 1, ct));
-                    Assert.Null(await new V8SequentialCommittedReadService(oldDb).DescribeOwnAsync(intent.Reservation.Target,
-                        pinnedOwner, ct));
+                    var pending = new V8SequentialCommittedReadService(oldDb);
+                    Assert.Null(named ? await pending.DescribeNamedOwnAsync(intent.Reservation.Target, pinnedOwner, ct)
+                        : await pending.DescribeOwnAsync(intent.Reservation.Target, pinnedOwner, ct));
                     Assert.Equal(1L, (await oldDb.V8VolumeAuthorities.AsNoTracking().SingleAsync(ct)).CatalogRevision);
                     Assert.Single(await oldDb.Set<V8SaveOperationReceipt>().ToArrayAsync(ct));
                 }
                 AbortVerified = true;
                 await using var succeed = open(false);
-                await new V8SequentialCommittedStore(succeed, owner).PublishUnnamedReplacementAsync(intent, ct);
+                await PublishAsync(succeed, intent, ct);
                 RetryCount++;
                 throw new V8SequentialUnknownResultException();
             }
             await using var replay = open(false);
-            return await new V8SequentialCommittedStore(replay, owner).PublishUnnamedReplacementAsync(intent, ct);
+            return await PublishAsync(replay, intent, ct);
+        }
+
+        private Task<V8SequentialCommitReceipt> PublishAsync(AppDbContext db, V8SequentialCommitIntent intent, CancellationToken ct)
+        {
+            var store = new V8SequentialCommittedStore(db, owner);
+            return named ? store.PublishNamedReplacementAsync(intent, ct) : store.PublishUnnamedReplacementAsync(intent, ct);
         }
     }
 
