@@ -374,6 +374,58 @@ namespace CistaNAS.Web.Migrations.Sqlite.Migrations
                         });
                 });
 
+            modelBuilder.Entity("CistaNAS.Web.Identity.V8NamespaceFileTombstoneRecord", b =>
+                {
+                    b.Property<Guid>("DeploymentId")
+                        .HasColumnType("TEXT");
+
+                    b.Property<Guid>("VolumeId")
+                        .HasColumnType("TEXT");
+
+                    b.Property<Guid>("FileId")
+                        .HasColumnType("TEXT");
+
+                    b.Property<long>("CatalogRevision")
+                        .HasColumnType("INTEGER");
+
+                    b.Property<int>("KeyEpoch")
+                        .HasColumnType("INTEGER");
+
+                    b.Property<Guid>("NodeId")
+                        .HasColumnType("TEXT");
+
+                    b.Property<long>("ObservedContentGeneration")
+                        .HasColumnType("INTEGER");
+
+                    b.Property<Guid>("OperationId")
+                        .HasColumnType("TEXT");
+
+                    b.Property<byte[]>("OwnerUnlinkSignature")
+                        .IsRequired()
+                        .HasMaxLength(3309)
+                        .HasColumnType("BLOB");
+
+                    b.Property<byte[]>("PreviousAuthenticatedName")
+                        .IsRequired()
+                        .HasMaxLength(8192)
+                        .HasColumnType("BLOB");
+
+                    b.HasKey("DeploymentId", "VolumeId", "FileId");
+
+                    b.HasIndex("DeploymentId", "VolumeId", "KeyEpoch", "CatalogRevision")
+                        .IsUnique();
+
+                    b.HasIndex("DeploymentId", "VolumeId", "KeyEpoch", "OperationId")
+                        .IsUnique();
+
+                    b.ToTable("V8NamespaceFileTombstones", null, t =>
+                        {
+                            t.HasCheckConstraint("CK_V8NamespaceFileTombstones_Coordinates", "\"KeyEpoch\" >= 1 AND \"ObservedContentGeneration\" >= 1 AND \"CatalogRevision\" > \"ObservedContentGeneration\"");
+
+                            t.HasCheckConstraint("CK_V8NamespaceFileTombstones_Identities", "\"OperationId\" <> '00000000-0000-0000-0000-000000000000' AND \"NodeId\" <> '00000000-0000-0000-0000-000000000000'");
+                        });
+                });
+
             modelBuilder.Entity("CistaNAS.Web.Identity.V8NamespaceNodeRecord", b =>
                 {
                     b.Property<Guid>("DeploymentId")
@@ -989,6 +1041,17 @@ namespace CistaNAS.Web.Migrations.Sqlite.Migrations
                         .IsRequired();
 
                     b.Navigation("Volume");
+                });
+
+            modelBuilder.Entity("CistaNAS.Web.Identity.V8NamespaceFileTombstoneRecord", b =>
+                {
+                    b.HasOne("CistaNAS.Web.Identity.V8FileDescriptorRecord", "File")
+                        .WithMany()
+                        .HasForeignKey("DeploymentId", "VolumeId", "FileId")
+                        .OnDelete(DeleteBehavior.Restrict)
+                        .IsRequired();
+
+                    b.Navigation("File");
                 });
 
             modelBuilder.Entity("CistaNAS.Web.Identity.V8NamespaceNodeRecord", b =>

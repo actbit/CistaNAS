@@ -17,7 +17,7 @@ internal sealed class V8FuseVerifiedOwnerMount(
         Func<CancellationToken, ValueTask<byte[]>> readOwnedVolumePassword,
         Func<CancellationToken, ValueTask<byte[]>> readOwnedCommunicationPassword,
         CancellationToken loginLifetime, CancellationToken ct = default, bool allowRootCreate = false, bool allowRootMkdir = false,
-        bool allowRootRenameWithoutReplacement = false)
+        bool allowRootRenameWithoutReplacement = false, bool allowRootUnlink = false)
     {
         if (!OperatingSystem.IsLinux() || !confirmedPrivateDirectIo || !Path.IsPathFullyQualified(mountPoint)
             || !loginLifetime.CanBeCanceled)
@@ -65,7 +65,8 @@ internal sealed class V8FuseVerifiedOwnerMount(
                 allowRootCreate ? CreateRootAsync : null,
                 snapshot.Entries.Where(x => x.FileScope is null).Select(x => x.RelativePath).ToArray(),
                 allowRootMkdir ? MkdirRootAsync : null,
-                allowRootRenameWithoutReplacement ? RenameRootAsync : null), group, logout);
+                allowRootRenameWithoutReplacement ? RenameRootAsync : null,
+                allowRootUnlink ? UnlinkRootAsync : null), group, logout);
 
             async Task<V8VerifiedNamespace> RequireSnapshot(long minimum, CancellationToken token)
                 => await client.ListVerifiedOwnerNamespaceAsync(owner, pinnedOwner, scope.VolumeId, scope.KeyEpoch,
@@ -75,6 +76,31 @@ internal sealed class V8FuseVerifiedOwnerMount(
             Task<V8PinnedFileReader> ReadDescriptor(V8VerifiedNamespaceEntry entry, CancellationToken token)
                 => client.OpenVerifiedOwnerPinnedFileAsync(owner, entry.FileScope!, entry.VerifiedMetadata!,
                     group, loginLifetime, token);
+
+            async Task UnlinkRootAsync(V8FuseNamedProjection.Binding binding, CancellationToken token)
+            {
+                var latest = await RequireSnapshot(Volatile.Read(ref minimumRevision), token);
+                Interlocked.Exchange(ref minimumRevision, latest.CatalogRevision);
+                var entry = latest.Entries.SingleOrDefault(e => e.FileScope?.File == binding.MinimumScope.File
+                    && e.RelativePath == binding.Path);
+                if (entry?.FileScope is not { } current || current.ContentGeneration < binding.MinimumScope.ContentGeneration
+                    || entry.AuthenticatedName is not { Mutation: { NodeRevision: 1, ParentNodeId: null } } old)
+                    throw new E2eeConflictException("The authenticated root name changed or has been renamed.");
+                byte[] communication = await readOwnedCommunicationPassword(token);
+                V8RootFileUnlinkProof proof;
+                try
+                {
+                    loginLifetime.ThrowIfCancellationRequested();
+                    token.ThrowIfCancellationRequested();
+                    proof = V8NamespaceRecords.SealRootUnlink(old, current.ContentGeneration, Guid.NewGuid(),
+                        owner.Pin, communication, owner.SigningSalt, owner.SigningDerivationVersion);
+                }
+                finally { CryptographicOperations.ZeroMemory(communication); }
+                if (!await client.UnlinkVerifiedOwnerRootFileAsync(owner, proof, loginLifetime, token))
+                    throw new E2eeConflictException("The authenticated V8 root unlink conflicted.");
+                paths.TryRemove(current.File.FileId, out _);
+                cache.TryRemove(current.File.FileId, out _);
+            }
 
             async Task RenameRootAsync(V8FuseNamedProjection.Binding binding, string name, CancellationToken token)
             {
