@@ -204,8 +204,10 @@ public sealed class V8LoopbackOwnerCliTests
                 await using var role = new FileStream(leasePath, FileMode.CreateNew, FileAccess.ReadWrite, FileShare.None);
                 await using var writing = BuildHttps(writes: true);
                 await writing.StartAsync();
-                Assert.Null(await V8StoppedIndexedStatus.InspectAsync(root.FullName, before, expected, expected, ownerPin,
-                    operatorConfirmsStoppedAndDrained: true));
+                var busy = await V8StoppedIndexedStatus.InspectAsync(root.FullName, before, expected, expected, ownerPin,
+                    operatorConfirmsStoppedAndDrained: true);
+                Assert.Equal(V8StoppedIndexedStatus.Refusal.LeaseBusyOrUnavailable, busy.Reason);
+                Assert.Null(busy.Rows);
                 Console.WriteLine("V8_STOPPED_INDEXED_STATUS_HELD_LEASE_REFUSED");
                 using var http = new HttpClient(TrustFixture()) { BaseAddress = Origin(writing) };
                 using var response = await http.PostAsJsonAsync("/api/v1/auth/login", new LoginRequest(owner, accountPassword));
@@ -237,10 +239,22 @@ public sealed class V8LoopbackOwnerCliTests
             }
 
             byte[] workingDatabase = SHA256.HashData(await File.ReadAllBytesAsync(dbPath));
-            Assert.Null(await V8StoppedIndexedStatus.InspectAsync(root.FullName, before, expected, expected, ownerPin,
-                operatorConfirmsStoppedAndDrained: false));
-            var open = await V8StoppedIndexedStatus.InspectAsync(root.FullName, before, expected, expected, ownerPin,
+            var unconfirmed = await V8StoppedIndexedStatus.InspectAsync(root.FullName, before, expected, expected, ownerPin,
+                operatorConfirmsStoppedAndDrained: false);
+            Assert.Equal(V8StoppedIndexedStatus.Refusal.OperatorNotStoppedAndDrained, unconfirmed.Reason);
+            Assert.Null(unconfirmed.Rows);
+            var inspected = await V8StoppedIndexedStatus.InspectAsync(root.FullName, before, expected, expected, ownerPin,
                 operatorConfirmsStoppedAndDrained: true);
+            Console.WriteLine($"V8_STOPPED_INDEXED_STATUS_DIAGNOSTIC {inspected.Reason}");
+            if (inspected.Reason is V8StoppedIndexedStatus.Refusal.PriorJournalPresent
+                or V8StoppedIndexedStatus.Refusal.WorkingJournalPresent)
+            {
+                string database = inspected.Reason == V8StoppedIndexedStatus.Refusal.PriorJournalPresent ? beforeDb : dbPath;
+                var suffixes = new[] { "-wal", "-shm", "-journal" }.Where(x => File.Exists(database + x));
+                Console.WriteLine($"V8_STOPPED_INDEXED_STATUS_JOURNAL_KINDS {string.Join(",", suffixes)}");
+            }
+            Assert.Equal(V8StoppedIndexedStatus.Refusal.None, inspected.Reason);
+            var open = inspected.Rows;
             Assert.NotNull(open);
             Assert.Equal(2, open.Count);
             var staged = Assert.Single(open.Where(x => x.SaveId == saveId));
@@ -252,8 +266,10 @@ public sealed class V8LoopbackOwnerCliTests
             var completed = Assert.Single(open.Where(x => x.SaveId != saveId));
             Assert.Equal(V8StoppedIndexedStatus.State.Completed, completed.Outcome);
             Assert.Equal(1, completed.CompletedGeneration);
-            var forecast = await V8StoppedIndexedStatus.InspectAsync(root.FullName, before, expected, expected, ownerPin,
+            var forecastResult = await V8StoppedIndexedStatus.InspectAsync(root.FullName, before, expected, expected, ownerPin,
                 operatorConfirmsStoppedAndDrained: true, clock: new FixedObservationClock(DateTimeOffset.UtcNow.AddHours(1)));
+            Assert.Equal(V8StoppedIndexedStatus.Refusal.None, forecastResult.Reason);
+            var forecast = forecastResult.Rows;
             Assert.NotNull(forecast);
             Assert.Equal(V8StoppedIndexedStatus.State.DeadlineElapsed,
                 Assert.Single(forecast.Where(x => x.SaveId == saveId)).Outcome);
