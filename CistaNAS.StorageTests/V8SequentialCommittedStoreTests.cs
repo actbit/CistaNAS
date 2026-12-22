@@ -12,6 +12,26 @@ using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Diagnostics;
 using Npgsql;
 using Xunit;
+using CistaNAS.Web.Configuration;
+using CistaNAS.Web.Services;
+using CistaNAS.Web.Models;
+using CistaNAS.Web.Api;
+using System.Net;
+using System.Net.Http.Headers;
+using System.Net.Http.Json;
+using System.Net.Security;
+using System.Security.Claims;
+using System.Security.Cryptography.X509Certificates;
+using System.Threading.RateLimiting;
+using Microsoft.AspNetCore.Authentication.JwtBearer;
+using Microsoft.AspNetCore.Builder;
+using Microsoft.AspNetCore.DataProtection;
+using Microsoft.AspNetCore.Hosting;
+using Microsoft.AspNetCore.Hosting.Server;
+using Microsoft.AspNetCore.Hosting.Server.Features;
+using Microsoft.AspNetCore.Identity;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.IdentityModel.Tokens;
 
 namespace CistaNAS.StorageTests;
 
@@ -29,9 +49,12 @@ public sealed class V8SequentialCommittedStoreTests
     [Fact] public Task SqliteAtomicSwitchAndRestorePreserveBothGenerations() => VerifyAsync(false);
     [V8SequentialCommittedPostgreSqlFact] public Task PostgreSqlAtomicSwitchAndRestorePreserveBothGenerations() => VerifyAsync(true);
 
-    private static async Task VerifyAsync(bool pg)
+    [Fact] public Task SqliteIsolatedHttpsRestartFullSha() => VerifyAsync(false, true);
+
+    private static async Task VerifyAsync(bool pg, bool https = false)
     {
         const string owner = "qa-sequential-store-owner";
+        const string fixturePassword = "Synthetic-seq-Pass-17!";
         var root = Directory.CreateTempSubdirectory("qa-v8-sequential-commit-");
         byte[] group = RandomNumberGenerator.GetBytes(32), communication = "synthetic sequential durable storage"u8.ToArray();
         var scope = new V8FileDekContext(Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(), 1);
@@ -42,12 +65,20 @@ public sealed class V8SequentialCommittedStoreTests
         byte[] old = Enumerable.Range(0, 4133).Select(i => (byte)(i * 17 + 3)).ToArray();
         using var login = new CancellationTokenSource();
         var abort = new RejectReadyCommit();
+        using var cert = https ? CreateHttpsCertificate() : null;
+        byte[] jwtKey = https ? RandomNumberGenerator.GetBytes(32) : [];
         try
         {
             await using (var setup = Open())
             {
                 await setup.Database.MigrateAsync();
-                setup.Users.Add(new() { Id = owner, UserName = owner, NormalizedUserName = owner.ToUpperInvariant() });
+                var user = new ApplicationUser { Id = owner, UserName = owner, NormalizedUserName = owner.ToUpperInvariant() };
+                if (https)
+                {
+                    user.PasswordHash = new PasswordHasher<ApplicationUser>().HashPassword(user, fixturePassword);
+                    user.SecurityStamp = Guid.NewGuid().ToString("N");
+                }
+                setup.Users.Add(user);
                 await setup.SaveChangesAsync();
                 setup.ChangeTracker.Clear();
                 var wrap = new V8OwnerPasswordWrap("password", new("argon2id", 600_000, 65_536, 4, 4, new byte[16]),
@@ -74,6 +105,81 @@ public sealed class V8SequentialCommittedStoreTests
 
             var request = new V8SequentialReservation(new(scope, 2), Guid.NewGuid(),
                 5 * 1024 * 1024 + 19, V8SequentialSavePreparation.PlainChunkLimit);
+            if (https)
+            {
+                string writeLogin;
+                {
+                    await using var server = BuildHttps(request);
+                    await server.StartAsync();
+                    using var handler = new LoseOneCommitResponse(TrustLoopback());
+                    using var writeClient = await OpenLoginAsync(server, handler);
+                    writeLogin = writeClient.DefaultRequestHeaders.Authorization!.Parameter!;
+                    using (var before = await writeClient.GetAsync(V8SequentialHttpsTransport.Route + "/current"))
+                        Assert.Equal(HttpStatusCode.NotFound, before.StatusCode);
+                    using var input = new GeneratedBytes(request.Length);
+                    var transport = new V8SequentialHttpsTransport(writeClient);
+                    var done = await V8SequentialSavePreparation.SaveAsync(request, input, group, pin,
+                        communication, enrollment.Salt, 1, transport);
+                    Assert.Equal(request.Target, done.Published);
+                    Assert.Equal(6, transport.ConfirmedStages);
+                    Assert.Equal(1, handler.Dropped);
+                    Assert.Equal(2, handler.SuccessfulCommitRoundTrips);
+                    Assert.InRange(transport.LargestStageBody, 1024 * 1024, 1024 * 1024 + 44);
+                }
+                {
+                    // New host and JWT login, same persistent SQLite and immutable object roots.
+                    await using var server = BuildHttps(request);
+                    await server.StartAsync();
+                    using var readHandler = TrustLoopback();
+                    using var readClient = await OpenLoginAsync(server, readHandler);
+                    Assert.NotEqual(writeLogin, readClient.DefaultRequestHeaders.Authorization!.Parameter!);
+                    var intent = Assert.IsType<V8SequentialCommitIntent>(
+                        await readClient.GetFromJsonAsync<V8SequentialCommitIntent>(V8SequentialHttpsTransport.Route + "/current"));
+                    var meta = V8ConferredFileVerification.VerifyMetadata(request.Target, pin, enrollment.Card,
+                        intent.OwnerProof, intent.EncryptedMetadata);
+                    Assert.NotNull(meta);
+                    var descriptor = V8ReadManifestCommitment.OpenVerifiedLayout(request.Target, meta, intent.Dek, group,
+                        intent.Objects.Select(x => new V8PinnedChunkMetadata(x.Ordinal, 0, x.CiphertextSha256)).ToArray());
+                    int fetches = 0;
+                    using var reader = V8PinnedFileReader.Open(descriptor.Scope, descriptor, group, async (chunk, dst, ct) =>
+                    {
+                        using var response = await readClient.GetAsync(V8SequentialHttpsTransport.Route + $"/current/{chunk.Ordinal}",
+                            HttpCompletionOption.ResponseHeadersRead, ct);
+                        response.EnsureSuccessStatusCode();
+                        Assert.Equal(true, response.Headers.CacheControl?.NoStore);
+                        int expectedLength = intent.Objects[chunk.Ordinal].CiphertextLength;
+                        Assert.Equal(expectedLength, response.Content.Headers.ContentLength);
+                        Assert.True(expectedLength <= dst.Length);
+                        await using var stream = await response.Content.ReadAsStreamAsync(ct);
+                        await stream.ReadExactlyAsync(dst[..expectedLength], ct);
+                        fetches++;
+                        return new(chunk, expectedLength);
+                    }, login.Token);
+                    using var sha = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+                    byte[] window = new byte[64 * 1024];
+                    try
+                    {
+                        for (long at = 0; at < reader.Length;)
+                        {
+                            int got = await reader.ReadAsync(at, window);
+                            Assert.True(got > 0);
+                            sha.AppendData(window.AsSpan(0, got));
+                            at += got;
+                        }
+                        Assert.Equal(request.Length, reader.Length);
+                        using var generated = new GeneratedBytes(request.Length);
+                        byte[] observed = sha.GetHashAndReset();
+                        Assert.Equal(SHA256.HashData(generated), observed);
+                        Console.WriteLine($"V8_SEQ_HTTPS_RESTART_FULL_SHA {Convert.ToHexString(observed)} CHUNKS {fetches}");
+                    }
+                    finally { CryptographicOperations.ZeroMemory(window); }
+                }
+                await using var db = Open();
+                Assert.Equal(2L, (await db.V8VolumeAuthorities.AsNoTracking().SingleAsync()).CatalogRevision);
+                Assert.Equal(2, await db.Set<V8SaveOperationReceipt>().CountAsync());
+                return;
+            }
+
             var real = new TestTransport(addAbort => Open(addAbort), storage, owner, scope, pin);
             using var source = new GeneratedBytes(request.Length);
             var published = await V8SequentialSavePreparation.SaveAsync(request,
@@ -135,9 +241,90 @@ public sealed class V8SequentialCommittedStoreTests
         }
         finally
         {
+            CryptographicOperations.ZeroMemory(jwtKey);
             CryptographicOperations.ZeroMemory(group);
             CryptographicOperations.ZeroMemory(communication);
             root.Delete(recursive: true);
+        }
+
+        WebApplication BuildHttps(V8SequentialReservation request)
+        {
+            const string issuer = "sequential-commit-fixture";
+            const string audience = "sequential-commit-loopback-client";
+            var builder = WebApplication.CreateBuilder(new WebApplicationOptions { Args = [] });
+            builder.Configuration["AllowedHosts"] = "127.0.0.1";
+            builder.WebHost.ConfigureKestrel(o =>
+            {
+                o.Limits.MaxRequestBodySize = 2L * 1024 * 1024;
+                o.Listen(IPAddress.Loopback, 0, l => l.UseHttps(cert!));
+            });
+            string path = Path.Combine(root.FullName, "src.sqlite");
+            var options = new CistaNasOptions
+            {
+                DataRoot = root.FullName,
+                Database = new DatabaseOptions { Provider = "sqlite", ConnectionString = path },
+            };
+            options.V8.DeploymentId = scope.DeploymentId;
+            options.Jwt.Issuer = issuer;
+            options.Jwt.Audience = audience;
+            options.Jwt.AccessTokenMinutes = 5;
+            builder.Services.AddSingleton(Microsoft.Extensions.Options.Options.Create(options));
+            builder.Services.AddSingleton(new JwtSigningKey(jwtKey));
+            builder.Services.AddCistaNasServices(options);
+            builder.Services.ConfigureDbContext<AppDbContext>(o => o.UseSqlite(
+                new SqliteConnectionStringBuilder { DataSource = path, Pooling = false }.ToString(),
+                sqlite => sqlite.MigrationsAssembly("CistaNAS.Web.Migrations.Sqlite")));
+            builder.Services.AddDataProtection().UseEphemeralDataProtectionProvider();
+            builder.Services.AddAuthentication(JwtBearerDefaults.AuthenticationScheme).AddJwtBearer(o =>
+            {
+                o.TokenValidationParameters = new TokenValidationParameters
+                {
+                    ValidIssuer = issuer, ValidAudience = audience, IssuerSigningKey = new SymmetricSecurityKey(jwtKey),
+                    ValidateIssuer = true, ValidateAudience = true, ValidateIssuerSigningKey = true,
+                    ValidateLifetime = true, NameClaimType = ClaimTypes.Name,
+                };
+            });
+            builder.Services.AddAuthorization();
+            builder.Services.AddRateLimiter(o =>
+            {
+                o.AddPolicy("api", _ => RateLimitPartition.GetNoLimiter("fixture"));
+                o.AddPolicy("auth", _ => RateLimitPartition.GetNoLimiter("fixture-auth"));
+            });
+            var app = builder.Build();
+            app.UseRouting();
+            app.UseAuthentication();
+            app.UseAuthorization();
+            app.UseRateLimiter();
+            app.MapCistaNasApi(app.MapGroup("/api/v1"));
+            V8SequentialHttpsTransport.MapIsolated(app, request, pin, () => Open(), storage, explicitlyEnabled: true);
+            return app;
+        }
+
+        HttpClientHandler TrustLoopback() => new()
+        {
+            AllowAutoRedirect = false, UseCookies = false, UseProxy = false,
+            ServerCertificateCustomValidationCallback = (_, peer, _, errors) =>
+                peer is not null && (errors & ~SslPolicyErrors.RemoteCertificateChainErrors) == SslPolicyErrors.None
+                && CryptographicOperations.FixedTimeEquals(
+                    peer.GetCertHash(HashAlgorithmName.SHA256), cert!.GetCertHash(HashAlgorithmName.SHA256))
+        };
+
+        async Task<HttpClient> OpenLoginAsync(WebApplication app, HttpMessageHandler handler)
+        {
+            var origin = new Uri(Assert.Single(app.Services.GetRequiredService<IServer>().Features
+                .Get<IServerAddressesFeature>()!.Addresses));
+            Assert.Equal("https", origin.Scheme);
+            Assert.Equal("127.0.0.1", origin.Host);
+            var client = new HttpClient(handler, disposeHandler: false) { BaseAddress = origin, Timeout = TimeSpan.FromSeconds(45) };
+            try
+            {
+                using var response = await client.PostAsJsonAsync("/api/v1/auth/login", new LoginRequest(owner, fixturePassword));
+                response.EnsureSuccessStatusCode();
+                var loginReply = Assert.IsType<LoginResponse>(await response.Content.ReadFromJsonAsync<LoginResponse>());
+                client.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", loginReply.AccessToken);
+                return client;
+            }
+            catch { client.Dispose(); throw; }
         }
 
         AppDbContext Open(bool addAbort = false, string phase = "src")
@@ -259,6 +446,41 @@ public sealed class V8SequentialCommittedStoreTests
             }
             CryptographicOperations.ZeroMemory(window);
             return sha.GetHashAndReset();
+        }
+    }
+
+    private static X509Certificate2 CreateHttpsCertificate()
+    {
+        using var key = RSA.Create(2048);
+        var request = new CertificateRequest("CN=127.0.0.1", key, HashAlgorithmName.SHA256, RSASignaturePadding.Pkcs1);
+        var names = new SubjectAlternativeNameBuilder();
+        names.AddIpAddress(IPAddress.Loopback);
+        request.CertificateExtensions.Add(names.Build());
+        request.CertificateExtensions.Add(new X509EnhancedKeyUsageExtension(new OidCollection { new("1.3.6.1.5.5.7.3.1") }, false));
+        using var generated = request.CreateSelfSigned(DateTimeOffset.UtcNow.AddMinutes(-1), DateTimeOffset.UtcNow.AddMinutes(20));
+        byte[] pfx = generated.Export(X509ContentType.Pkcs12);
+        try { return X509CertificateLoader.LoadPkcs12(pfx, string.Empty); }
+        finally { CryptographicOperations.ZeroMemory(pfx); }
+    }
+
+    private sealed class LoseOneCommitResponse(HttpMessageHandler inner) : DelegatingHandler(inner)
+    {
+        internal int Dropped;
+        internal int SuccessfulCommitRoundTrips;
+        protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
+        {
+            var response = await base.SendAsync(request, ct);
+            if (response.IsSuccessStatusCode && request.RequestUri?.AbsolutePath == V8SequentialHttpsTransport.Route + "/final")
+            {
+                SuccessfulCommitRoundTrips++;
+                if (Dropped == 0)
+                {
+                    Dropped++;
+                    response.Dispose();
+                    throw new V8SequentialUnknownResultException();
+                }
+            }
+            return response;
         }
     }
 

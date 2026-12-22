@@ -1,0 +1,23 @@
+name: Sequential V8 authenticated loopback HTTPS restart proof
+on:
+  push:
+    branches: [qa/v8-sequential-loopback-https]
+permissions:
+  contents: read
+jobs:
+  isolated:
+    runs-on: ubuntu-latest
+    timeout-minutes: 9
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 10.0.x
+      - name: Generated ordinary sequential replacement and new login after host restart
+        run: |
+          set -euo pipefail
+          git rev-parse HEAD HEAD^{tree}
+          dotnet test CistaNAS.StorageTests -c Release -m:1 -p:BuildInParallel=false --filter FullyQualifiedName~SqliteIsolatedHttpsRestartFullSha --logger 'console;verbosity=normal' --logger 'trx;LogFileName=loopback.trx' --results-directory "$RUNNER_TEMP/sequential-https"
+          grep -F 'V8_SEQ_HTTPS_RESTART_FULL_SHA CC5FC4C9F9FE6CA45F078B9F2BAD805CC4D986173C6EA656084CAE77A6666D86' "$RUNNER_TEMP/sequential-https/loopback.trx"
