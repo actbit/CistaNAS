@@ -13,7 +13,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
-          fetch-depth: 3
+          fetch-depth: 4
       - uses: actions/setup-dotnet@a98b56852c35b8e3190ac28c8c2271da59106c68
         with:
           global-json-file: global.json
@@ -143,6 +143,7 @@ jobs:
                       {
                           o.AddPolicy("api", _ => RateLimitPartition.GetNoLimiter("media-84"));
                           o.AddPolicy("auth", _ => RateLimitPartition.GetNoLimiter("media-84-auth"));
+                          o.AddPolicy("file-read", _ => RateLimitPartition.GetNoLimiter("media-84-file-read"));
                       });
                       await using var app = builder.Build();
                       app.UseRouting();
