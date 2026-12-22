@@ -154,6 +154,31 @@ public sealed class V8DurableUploadAdmissionTests
             SHA256.HashData(file.Chunks.SelectMany(b => b).ToArray()));
         Assert.Equal(bodies.Sum(x => x.Length), (await reloaded.Set<V8UploadAdmissionRecord>().SingleAsync()).ReservedBytes);
         Assert.Equal(1, (await reloaded.Set<V8SaveOperationReceipt>().SingleAsync()).CompletedGeneration);
+
+        // Existing v1 generations remain v1 even with the optional old separate proof.
+        var salt = V8CommunicationIdentity.CreateSalt();
+        var enrollment = V8CommunicationIdentity.CreateEnrollment("synthetic legacy proof owner"u8, salt,
+            V8CommunicationIdentity.DerivationVersion, plan.Scope.DeploymentId, Owner);
+        Assert.Equal(V8EnrollmentResult.Created, await new V8SigningIdentityRegistry(reloaded)
+            .RegisterOwnAsync(plan.Scope.DeploymentId, Owner, enrollment, default));
+        var priorProof = V8CommunicationIdentity.SignFileProof("synthetic legacy proof owner"u8, salt,
+            V8CommunicationIdentity.DerivationVersion, plan.Scope.DeploymentId,
+            new(Owner, enrollment.Card.Fingerprint), new(plan.Scope, 1), plan.EncryptedMetadata);
+        Assert.Equal(V8DescriptorWriteResult.Written, await after.StoreOwnerProofAsync(plan.Scope, 1, Owner, priorProof, default));
+        var legacyWithProof = Assert.IsType<V8FileDescriptor>(await after.ReadCommittedOwnAsync(plan.Scope, Owner, 1));
+        Assert.False(legacyWithProof.HasAtomicOwnerProof);
+        Assert.NotNull(legacyWithProof.OwnerProof);
+        var next = plan with { SaveId = Guid.NewGuid(), ExpectedGeneration = 1 };
+        var nextManifest = manifest with { SaveId = next.SaveId };
+        Assert.Equal(V8AdmissionResult.Bound, await retry.BeginAsync(next, Owner));
+        for (int i = 0; i < bodies.Length; i++)
+            Assert.Equal(V8AdmissionResult.Bound, await retry.StageOrdinalAsync(
+                new(next.Scope, next.SaveId, i, bodies[i].Length, nextManifest.Chunks[i].Sha256), Owner, bodies[i]));
+        Assert.Equal(new V8StagedSaveResult(V8DescriptorWriteResult.Written, 2),
+            await retry.PublishAsync(next, Owner, nextManifest));
+        var replacement = Assert.IsType<V8FileDescriptor>(await after.ReadCommittedOwnAsync(next.Scope, Owner, 2));
+        Assert.False(replacement.HasAtomicOwnerProof);
+        Assert.Null(replacement.OwnerProof);
     }
 
     [Fact]
@@ -448,6 +473,82 @@ public sealed class V8DurableUploadAdmissionTests
         Assert.Equal(late.Chunks[0].Sha256, SHA256.HashData((await local.ReadAsync(late.Key(expired.Scope, 0), ct))!));
     }
 
+    [Fact]
+    public async Task SignedStagePublishesProofAndReceiptTogetherAndReplaysExactly()
+    {
+        using var f = await Fixture.StartAsync();
+        var local = f.Storage();
+        byte[] body = RandomNumberGenerator.GetBytes(257);
+        var plan = f.Plan([body.Length]);
+        var salt = V8CommunicationIdentity.CreateSalt();
+        var enrollment = V8CommunicationIdentity.CreateEnrollment("synthetic atomic proof owner"u8, salt,
+            V8CommunicationIdentity.DerivationVersion, plan.Scope.DeploymentId, Owner);
+        var pin = new V8SlotSignerPin(Owner, enrollment.Card.Fingerprint);
+        var signed = V8CommunicationIdentity.SignFileProof("synthetic atomic proof owner"u8, salt,
+            V8CommunicationIdentity.DerivationVersion, plan.Scope.DeploymentId, pin,
+            new(plan.Scope, 1), plan.EncryptedMetadata);
+        plan = plan with { OwnerProof = signed };
+        var manifest = new V8StagedObjectManifest(plan.SaveId, [new(0, body.Length, SHA256.HashData(body))]);
+
+        await using (var db = f.Open())
+        {
+            Assert.Equal(V8EnrollmentResult.Created, await new V8SigningIdentityRegistry(db)
+                .RegisterOwnAsync(plan.Scope.DeploymentId, Owner, enrollment, default));
+            var descriptors = new V8FileDescriptorStore(db);
+            var stage = new V8AdmittedObjectStaging(new(db), descriptors, local);
+            Assert.Equal(V8AdmissionResult.Invalid,
+                await stage.BeginAsync(plan with { OwnerProof = signed with { Scope = new(plan.Scope, 2) } }, Owner));
+            Assert.Equal(V8AdmissionResult.Bound, await stage.BeginAsync(plan, Owner));
+            Assert.Equal(V8AdmissionResult.Bound, await stage.StageOrdinalAsync(
+                new(plan.Scope, plan.SaveId, 0, body.Length, manifest.Chunks[0].Sha256), Owner, body));
+            Assert.Equal(V8DescriptorWriteResult.Conflict,
+                (await stage.PublishAsync(plan with { OwnerProof = null }, Owner, manifest)).Status);
+            Assert.Null(await descriptors.ReadCommittedOwnAsync(plan.Scope, Owner, 1));
+            // Inject an ordinary DB commit-stage failure after descriptor and revision writes.
+            await db.Database.ExecuteSqlRawAsync("""
+                CREATE TRIGGER "QaRejectReceipt" BEFORE INSERT ON "V8SaveOperationReceipts"
+                BEGIN SELECT RAISE(ABORT, 'synthetic receipt failure'); END;
+                """);
+            await Assert.ThrowsAsync<Microsoft.Data.Sqlite.SqliteException>(() => stage.PublishAsync(plan, Owner, manifest));
+        }
+        await using (var recovery = f.Open())
+        {
+            var descriptors = new V8FileDescriptorStore(recovery);
+            Assert.Empty(await recovery.Set<V8SaveOperationReceipt>().AsNoTracking().ToListAsync());
+            Assert.Empty(await recovery.Set<V8FileDescriptorRecord>().AsNoTracking().ToListAsync());
+            Assert.Null(await descriptors.ReadCommittedOwnAsync(plan.Scope, Owner, 1));
+            await recovery.Database.ExecuteSqlRawAsync("DROP TRIGGER \"QaRejectReceipt\"");
+            Assert.Equal(new V8StagedSaveResult(V8DescriptorWriteResult.Written, 1),
+                await new V8AdmittedObjectStaging(new(recovery), descriptors, local).PublishAsync(plan, Owner, manifest));
+        }
+        await using var read = f.Open();
+        var store = new V8FileDescriptorStore(read);
+        var retry = new V8AdmittedObjectStaging(new(read), store, local);
+        Assert.Equal(new V8StagedSaveResult(V8DescriptorWriteResult.AlreadyWritten, 1),
+            await retry.PublishAsync(plan, Owner, manifest));
+        Assert.Equal(V8DescriptorWriteResult.Conflict,
+            (await retry.PublishAsync(plan with { OwnerProof = null }, Owner, manifest)).Status);
+        var record = Assert.IsType<V8FileDescriptor>(await store.ReadCommittedOwnAsync(plan.Scope, Owner, 1));
+        Assert.True(record.HasAtomicOwnerProof);
+        var next = plan with { SaveId = Guid.NewGuid(), ExpectedGeneration = 1, OwnerProof = null };
+        Assert.Equal(V8AdmissionResult.Conflict, await retry.BeginAsync(next, Owner));
+        Assert.Equal(V8DescriptorWriteResult.Conflict, (await new V8EncryptedObjectStaging(store, local)
+            .StageAndPublishAsync(next.Scope, Owner, next.SaveId, next.ExpectedGeneration, next.EncryptedMetadata,
+                next.Dek, [new V8EncryptedChunk(body, body.Length, manifest.Chunks[0].Sha256)])).Status);
+        var proof = Assert.IsType<V8ConferredFileProof>(record.OwnerProof);
+        Assert.Equal(signed.Signature, proof.Signature);
+        Assert.Equal(plan.EncryptedMetadata, V8ConferredFileVerification.VerifyMetadata(
+            new(plan.Scope, 1), pin, enrollment.Card, proof, record.EncryptedMetadata));
+        var data = await new V8EncryptedObjectStaging(store, local).ReadOwnAsync(plan.Scope, Owner, 1);
+        Assert.NotNull(data);
+        Assert.Equal(SHA256.HashData(body), SHA256.HashData(Assert.Single(data.Chunks)));
+        var receipt = Assert.Single(await read.Set<V8SaveOperationReceipt>().AsNoTracking().ToListAsync());
+        var stored = Assert.Single(await read.Set<V8FileDescriptorRecord>().AsNoTracking().ToListAsync());
+        stored.OwnerProofSignature = null;
+        Assert.Null(V8CommittedDescriptorValidation.Validate(plan.Scope, Owner, 1, stored,
+            receipt.SaveId, receipt.IntentSha256));
+    }
+
     private sealed class CopyObservedStorage(LocalStorageProvider local, AppDbContext db) : IStorageProvider
     {
         internal Func<Task>? AfterRead, BeforeCreate;
@@ -520,6 +621,13 @@ public sealed class V8DurableUploadAdmissionTests
                 Assert.True(admissionIndex > 0, "The admission migration must have a predecessor.");
                 await db.GetService<IMigrator>().MigrateAsync(names[admissionIndex - 1]);
                 Assert.DoesNotContain(admissionMigration, await db.Database.GetAppliedMigrationsAsync());
+                // Signing enrollment references the canonical application user. Seed the same
+                // ID before the upgrade rather than inventing an owner only in the authority row.
+                db.Users.Add(new ApplicationUser
+                {
+                    Id = Owner, UserName = Owner, NormalizedUserName = Owner.ToUpperInvariant(),
+                });
+                await db.SaveChangesAsync();
                 var wrap = new V8OwnerPasswordWrap("password", new("argon2id", 600_000, 65_536, 4, 4, new byte[16]),
                     new("aes-256-gcm", new byte[12], new byte[32], new byte[16]));
                 Assert.Equal(V8BootstrapResult.Created,
