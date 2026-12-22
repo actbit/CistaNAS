@@ -11,7 +11,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          ref: bbcc3186a205cef218b4aad13fd133e078a6ad64
+          ref: 51550af0148fc0976100e6cc4f5530eff19a776a
           fetch-depth: 0
           persist-credentials: false
       - uses: actions/setup-dotnet@a98b56852c35b8e3190ac28c8c2271da59106c68
@@ -25,7 +25,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          test "$(git rev-parse HEAD)" = "bbcc3186a205cef218b4aad13fd133e078a6ad64"
+          test "$(git rev-parse HEAD)" = "51550af0148fc0976100e6cc4f5530eff19a776a"
           git diff --check
           git rev-parse HEAD^{tree}
           test -c /dev/kvm
@@ -232,6 +232,45 @@ jobs:
                               (error is System.Net.Http.HttpRequestException http && http.StatusCode is { } code ? " HTTP=" + (int)code : ""));
           '''+marker)
           p.write_text(t)
+          p=Path('CistaNAS.Mobile.Core/ViewModels/V8ReceiverSlotsViewModel.Preview.cs')
+          t=p.read_text()
+          marker='    private ReadOnlyFileContent? _receivedVideo;'
+          assert t.count(marker)==1
+          t=t.replace(marker, marker+'\n    public static Action<string>? QaVideoStage;')
+          marker='            var reader = await discovery.OpenCertifiedVolumeFileAsync(volume, owner, hint, password, stop.Token)'
+          assert t.count(marker)==1
+          t=t.replace(marker,'            if (video) QaVideoStage?.Invoke("QA_VM_UNLOCK_BEGIN");\n'+marker)
+          marker='                reader.EnableShortLivedPlaybackChunkCache();'
+          assert t.count(marker)==1
+          t=t.replace(marker,'                QaVideoStage?.Invoke("QA_VM_UNLOCK_COMPLETE_PREFLIGHT_BEGIN");\n'+marker)
+          marker='                    Task<bool>? launched = null;'
+          assert t.count(marker)==1
+          t=t.replace(marker,'                    QaVideoStage?.Invoke("QA_VM_PREFLIGHT_COMPLETE");\n'+marker)
+          marker='                        launched = app.Viewer.LaunchAsync(opened);'
+          assert t.count(marker)==1
+          t=t.replace(marker,'                        QaVideoStage?.Invoke("QA_VM_LAUNCH");\n'+marker)
+          marker='        catch (OperationCanceledException) { }'
+          assert t.count(marker)==1
+          t=t.replace(marker,'        catch (OperationCanceledException) { if (video) QaVideoStage?.Invoke("QA_VM_VIDEO_CANCELLED"); }')
+          marker='            Publish(() => ReceivedPreviewStatus = "開けませんでした。署名・世代・受け取り用パスワードを確認してください。");'
+          assert t.count(marker)==1
+          t=t.replace(marker,'            if (video) QaVideoStage?.Invoke("QA_VM_VIDEO_FAILED " + ex.GetType().Name);\n'+marker)
+          p.write_text(t)
+          p=Path('CistaNAS.Api.Client/Api/CistaNasV8SigningIdentityClient.RecipientPinnedRead.cs')
+          t=p.read_text()
+          marker='    private sealed record OwnerProofDelivery'
+          assert t.count(marker)==1
+          t=t.replace(marker,'    public static Action<string>? QaRecipientStage;\n'+marker)
+          marker='        var reply = await ReadReceiverJsonAsync<OwnerProofDelivery>'
+          assert t.count(marker)==1
+          t=t.replace(marker,'        QaRecipientStage?.Invoke("QA_API_PROOF_HEADERS_OK");\n'+marker)
+          marker='        return await OpenOwnerSignedRecipientFileAsync(login, received, selected, expected,'
+          assert t.count(marker)==1
+          t=t.replace(marker,'        QaRecipientStage?.Invoke("QA_API_PROOF_BODY_READ");\n'+marker)
+          marker='        return OpenPinnedPathAsync(path, () => RequireReceiverScope(login), expected, metadata, key, loginLifetime, ct);'
+          assert t.count(marker)==1
+          t=t.replace(marker,'        QaRecipientStage?.Invoke("QA_API_SLOT_OPEN_DESCRIPTOR_BEGIN");\n'+marker)
+          p.write_text(t)
           p=Path('CistaNAS.Web/Program.cs')
           t=p.read_text()
           marker='var app = builder.Build();'
@@ -253,6 +292,17 @@ jobs:
                   if (path.StartsWith("/api/v8/receiver-slots/", StringComparison.Ordinal)
                       && path.Contains("/chunks/", StringComparison.Ordinal))
                       Console.WriteLine("QA_CHUNK_STATUS " + context.Response.StatusCode);
+                  if (path.StartsWith("/api/v8/receiver-slots/", StringComparison.Ordinal))
+                  {
+                      if (path.EndsWith("/owner-proof", StringComparison.Ordinal))
+                          Console.WriteLine("QA_OWNER_PROOF_STATUS " + context.Response.StatusCode);
+                      if (path.EndsWith("/key-envelope", StringComparison.Ordinal))
+                          Console.WriteLine("QA_KEY_ENVELOPE_STATUS " + context.Response.StatusCode);
+                      if (path.Contains("/files/", StringComparison.Ordinal) &&
+                          !path.Contains("/chunks/", StringComparison.Ordinal) &&
+                          !path.EndsWith("/owner-proof", StringComparison.Ordinal))
+                          Console.WriteLine("QA_DESCRIPTOR_STATUS " + context.Response.StatusCode);
+                  }
               }
           });''')
           marker='app.MapConfiguredV8PasswordVault(cista.V8);'
@@ -390,6 +440,8 @@ jobs:
                               && x.IsEnabled && x.PasswordChar == '●' && !x.IsUndoEnabled);
                       string manual = Input("qaSlot");
                       CistaNAS.Mobile.Platform.StreamingViewerActivity.QaV8VideoFixture = true;
+                      V8ReceiverSlotsViewModel.QaVideoStage = phase => Android.Util.Log.Info(tag,phase);
+                      CistaNAS.Client.Api.CistaNasV8SigningIdentityClient.QaRecipientStage = phase => Android.Util.Log.Info(tag,phase);
 
                       void OpenVideo()
                       {
@@ -620,7 +672,7 @@ jobs:
             if grep -q 'FAIL ' "$state/android-discovery-proof.txt"; then
               cat "$state/android-discovery-proof.txt"
               printf "QA proof GET count: %s; chunk GET count: %s\n" "$(grep -c '^QA_PREVIEW_PROOF_GET' "$state/backend.log" || true)" "$(grep -c '^QA_PREVIEW_CHUNK_GET' "$state/backend.log" || true)"
-              grep '^QA_CHUNK_STATUS ' "$state/backend.log" | sort | uniq -c || true
+              grep -E '^QA_(CHUNK|OWNER_PROOF|KEY_ENVELOPE|DESCRIPTOR)_STATUS ' "$state/backend.log" | sort | uniq -c || true
               exit 1
             fi
             if grep -q 'PASS Android native' "$state/android-discovery-proof.txt"; then break; fi
@@ -629,7 +681,7 @@ jobs:
               adb logcat -d -s 'AndroidRuntime:E' '*:S' | grep -E 'FATAL EXCEPTION|Process:' | tail -n 4 || true
               adb shell dumpsys activity activities | grep -E 'mResumedActivity|topResumedActivity' | sed -E 's/^.*(com\.cistanas\.mobile[^ )]*).*$/QA foreground app component: \1/' | grep '^QA foreground app component:' || true
               printf 'QA proof GET count: %s; chunk GET count: %s\n' "$(grep -c '^QA_PREVIEW_PROOF_GET' "$state/backend.log" || true)" "$(grep -c '^QA_PREVIEW_CHUNK_GET' "$state/backend.log" || true)"
-              grep '^QA_CHUNK_STATUS ' "$state/backend.log" | sort | uniq -c || true
+              grep -E '^QA_(CHUNK|OWNER_PROOF|KEY_ENVELOPE|DESCRIPTOR)_STATUS ' "$state/backend.log" | sort | uniq -c || true
               exit 1
             fi
             sleep 2
