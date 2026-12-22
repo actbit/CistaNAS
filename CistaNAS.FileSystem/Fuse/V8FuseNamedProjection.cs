@@ -45,7 +45,7 @@ internal sealed class V8FuseNamedProjection : ILinuxFuseBackend, IAsyncDisposabl
         Func<string, string, CancellationToken, Task<NewFile>>? createChild = null,
         Func<string, string, CancellationToken, Task>? mkdirChild = null,
         Func<string, string, CancellationToken, Task<NewFile>>? createDeeper = null,
-        Func<VerifiedState, CancellationToken, Task<V8PinnedFileReader>>? openRead = null)
+        Func<VerifiedState, CancellationToken, Task<V8PinnedFileReader>>? openRead = null, bool readOnly = false)
     {
         if (!explicitIsolatedDirectIo || !OperatingSystem.IsLinux() || !Path.IsPathFullyQualified(privateMountPoint))
             throw new NotSupportedException("Named V8 projection is limited to an expressly private Linux fixture.");
@@ -116,7 +116,7 @@ internal sealed class V8FuseNamedProjection : ILinuxFuseBackend, IAsyncDisposabl
             }
             _files.Add(path, entry);
         }
-        Options = new() { MountPoint = privateMountPoint, CommitOnRelease = false };
+        Options = new() { MountPoint = privateMountPoint, CommitOnRelease = false, ReadOnly = readOnly };
     }
 
     public E2eeFuseMountOptions Options { get; }
@@ -167,6 +167,7 @@ internal sealed class V8FuseNamedProjection : ILinuxFuseBackend, IAsyncDisposabl
             ObjectDisposedException.ThrowIf(_disposed, this);
             _loginLifetime.ThrowIfCancellationRequested();
             string name = Validate(path);
+            if (Options.ReadOnly && (write || create || truncate)) throw new UnauthorizedAccessException();
             if (truncate && !write) throw new UnauthorizedAccessException();
             if (_active is not null) throw new E2eeConflictException("This bounded fixture admits one open file at a time.");
             int separator = name.LastIndexOf('/');

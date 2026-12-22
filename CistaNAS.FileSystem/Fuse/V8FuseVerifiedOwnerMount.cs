@@ -18,7 +18,7 @@ internal sealed class V8FuseVerifiedOwnerMount(
         Func<CancellationToken, ValueTask<byte[]>> readOwnedCommunicationPassword,
         CancellationToken loginLifetime, CancellationToken ct = default, bool allowRootCreate = false, bool allowRootMkdir = false,
         bool allowRootRenameWithoutReplacement = false, bool allowRootUnlink = false, bool allowRootChildCreate = false,
-        bool allowRootChildMkdir = false, bool allowDeeperFileCreate = false)
+        bool allowRootChildMkdir = false, bool allowDeeperFileCreate = false, bool readOnly = false)
     {
         if (!OperatingSystem.IsLinux() || !confirmedPrivateDirectIo || !Path.IsPathFullyQualified(mountPoint)
             || !loginLifetime.CanBeCanceled)
@@ -30,7 +30,10 @@ internal sealed class V8FuseVerifiedOwnerMount(
             throw new ArgumentException("Mount point must be an empty private directory.", nameof(mountPoint));
         using var starting = CancellationTokenSource.CreateLinkedTokenSource(ct, loginLifetime);
         starting.Token.ThrowIfCancellationRequested();
-        if (!await client.IsSignedOwnerFileSaveAvailableAsync(owner, starting.Token))
+        if (readOnly && (allowRootCreate || allowRootMkdir || allowRootRenameWithoutReplacement || allowRootUnlink
+            || allowRootChildCreate || allowRootChildMkdir || allowDeeperFileCreate))
+            throw new ArgumentException("A read-only mount cannot enable write capabilities.");
+        if (!readOnly && !await client.IsSignedOwnerFileSaveAvailableAsync(owner, starting.Token))
             throw new NotSupportedException("The signed V8 writer is unavailable.");
         if (allowRootCreate && !await client.IsNamedOwnerRootSaveAvailableAsync(owner, starting.Token))
             throw new NotSupportedException("The private V8 named root-create capability is unavailable.");
@@ -73,7 +76,8 @@ internal sealed class V8FuseVerifiedOwnerMount(
                 allowRootChildCreate ? CreateChildAsync : null,
                 allowRootChildMkdir ? MkdirChildAsync : null,
                 allowDeeperFileCreate ? CreateDeeperAsync : null,
-                openRead: (prior, token) => OpenPinnedReadAsync(prior, token, allowAuthenticatedRamCache: true)), group, logout);
+                openRead: (prior, token) => OpenPinnedReadAsync(prior, token, allowAuthenticatedRamCache: true),
+                readOnly: readOnly), group, logout);
 
             async Task<V8VerifiedNamespace> RequireSnapshot(long minimum, CancellationToken token)
                 => await client.ListVerifiedOwnerNamespaceAsync(owner, pinnedOwner, scope.VolumeId, scope.KeyEpoch,
