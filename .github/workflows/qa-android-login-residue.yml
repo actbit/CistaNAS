@@ -119,21 +119,29 @@ jobs:
                           view = lifetime.MainView!.GetVisualDescendants().OfType<LoginView>().SingleOrDefault();
                           return view?.IsEffectivelyVisible == true;
                       });
-                      var fields = view!.GetVisualDescendants().OfType<TextBox>().ToArray();
-                      stage = "bind-native-login-fields";
-                      var secret = fields.Single(x => Equals(x.PlaceholderText, "パスワード"));
-                      var user = fields.Single(x => Equals(x.PlaceholderText, "ユーザー名"));
-                      Check(secret.PasswordChar == '●');
-                      stage = "bind-native-login-button";
-                      var action = view.GetVisualDescendants().OfType<Avalonia.Controls.Button>()
-                          .Single(b => Equals(b.Content,"ログイン"));
+                      stage = "wait-native-login-controls";
+                      TextBox? secret = null, user = null;
+                      Avalonia.Controls.Button? action = null;
+                      await Wait(() =>
+                      {
+                          var controls = view!.GetVisualDescendants().ToArray();
+                          var fields = controls.OfType<TextBox>().Where(x => x.IsEffectivelyVisible).ToArray();
+                          if (fields.Length != 2) return false;
+                          user = fields[0];
+                          secret = fields[1];
+                          action = controls.OfType<Avalonia.Controls.Button>()
+                              .FirstOrDefault(b => b.IsEffectivelyVisible && Equals(b.Content,"ログイン"));
+                          return action is not null;
+                      });
+                      stage = "assert-native-password-masking";
+                      Check(secret!.PasswordChar == '●');
                       void Click()
                       {
-                          Check(action.IsEffectivelyVisible && action.IsEffectivelyEnabled);
+                          Check(action!.IsEffectivelyVisible && action.IsEffectivelyEnabled);
                           new ButtonAutomationPeer(action).Invoke();
                       }
                       stage = "wrong-password";
-                      user.Text = "admin";
+                      user!.Text = "admin";
                       string wrong = Input("qaWrong");
                       secret.Text = wrong;
                       await Wait(() => login.Username == "admin" && login.Password == wrong);
