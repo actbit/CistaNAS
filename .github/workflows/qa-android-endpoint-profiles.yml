@@ -1,0 +1,297 @@
+name: Isolated Android endpoint profile persistence
+on:
+  push:
+    branches: [qa/android-endpoint-profile-persistence]
+permissions:
+  contents: read
+jobs:
+  native-android:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 3f040363415ed91a79a5fef215d55abd87b93a3e
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-dotnet@a98b56852c35b8e3190ac28c8c2271da59106c68
+        with:
+          global-json-file: global.json
+      - uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961
+        with:
+          distribution: microsoft
+          java-version: '21'
+      - name: Compose approved heads and provision Android SDK
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "3f040363415ed91a79a5fef215d55abd87b93a3e"
+          git diff --check
+          git rev-parse HEAD^{tree}
+          test -c /dev/kvm
+          sudo chmod 666 /dev/kvm
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends libpulse0 libnss3 libxkbcommon-x11-0 libxcb-cursor0
+          manager=$(find "$ANDROID_HOME/cmdline-tools" -type f -path '*/bin/sdkmanager' | sort -V | tail -n1)
+          test -x "$manager"
+          sdk_bin=$(dirname "$manager")
+          printf '%s\n' "$ANDROID_HOME/platform-tools" "$ANDROID_HOME/emulator" >> "$GITHUB_PATH"
+          "$manager" --sdk_root="$ANDROID_HOME" 'platform-tools' 'emulator' 'system-images;android-35;google_apis;x86_64'
+          export ANDROID_USER_HOME="$RUNNER_TEMP/android-receiver-user" ANDROID_AVD_HOME="$RUNNER_TEMP/android-receiver-avd"
+          mkdir -p "$ANDROID_USER_HOME" "$ANDROID_AVD_HOME"
+          printf 'ANDROID_USER_HOME=%s\nANDROID_AVD_HOME=%s\n' "$ANDROID_USER_HOME" "$ANDROID_AVD_HOME" >> "$GITHUB_ENV"
+          echo no | "$sdk_bin/avdmanager" create avd --force --name receiver_fixture -p "$ANDROID_AVD_HOME/receiver_fixture.avd" -k 'system-images;android-35;google_apis;x86_64'
+          test -s "$ANDROID_AVD_HOME/receiver_fixture.ini"
+          "$ANDROID_HOME/emulator/emulator" -list-avds | grep -Fx receiver_fixture
+          dotnet workload install android --skip-manifest-update
+      - name: Build disposable fixture runner and Android instrumented smoke
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          state="$RUNNER_TEMP/android-receiver"
+          mkdir -p "$state" CistaNAS.Mobile/Resources/raw CistaNAS.Mobile/Resources/xml
+          openssl req -x509 -newkey rsa:2048 -nodes -subj /CN=Cista-QA-Local-CA -addext 'basicConstraints=critical,CA:TRUE' -days 1 -keyout "$state/ca.key" -out "$state/ca.pem" 2>/dev/null
+          openssl req -new -newkey rsa:2048 -nodes -subj /CN=localhost -keyout "$state/leaf.key" -out "$state/leaf.csr" 2>/dev/null
+          printf 'subjectAltName=DNS:localhost,IP:127.0.0.1\nextendedKeyUsage=serverAuth\n' > "$state/leaf.ext"
+          openssl x509 -req -CA "$state/ca.pem" -CAkey "$state/ca.key" -CAcreateserial -days 1 -in "$state/leaf.csr" -out "$state/leaf.pem" -extfile "$state/leaf.ext"
+          cp "$state/ca.pem" CistaNAS.Mobile/Resources/raw/qa_fixture_ca.pem
+          cat > CistaNAS.Mobile/Resources/xml/qa_network_security.xml <<'XML'
+          <?xml version="1.0" encoding="utf-8"?>
+          <network-security-config>
+            <domain-config cleartextTrafficPermitted="false">
+              <domain includeSubdomains="false">localhost</domain>
+              <trust-anchors><certificates src="@raw/qa_fixture_ca" /></trust-anchors>
+            </domain-config>
+          </network-security-config>
+          XML
+          python3 - <<'PY'
+          from pathlib import Path
+          p=Path('CistaNAS.Mobile/AndroidManifest.xml')
+          t=p.read_text()
+          assert t.count('android:allowBackup')==1
+          p.write_text(t.replace('android:allowBackup','android:networkSecurityConfig="@xml/qa_network_security" android:allowBackup'))
+          p=Path('CistaNAS.Mobile/MainActivity.cs')
+          t=p.read_text()
+          assert t.count('base.OnCreate(savedInstanceState);')==1
+          p.write_text(t.replace('base.OnCreate(savedInstanceState);','base.OnCreate(savedInstanceState);\n        if (Intent?.GetIntExtra("qaPhase", 0) is 1 or 2)\n            Avalonia.Threading.Dispatcher.UIThread.Post(() => _ = Testing.QaProfiles.RunAsync(this));'))
+          PY
+          cat > CistaNAS.Mobile/QaProfiles.cs <<'CS'
+          using Avalonia;
+          using Avalonia.Automation.Peers;
+          using Avalonia.Controls;
+          using Avalonia.Controls.ApplicationLifetimes;
+          using Avalonia.VisualTree;
+          using CistaNAS.Mobile.Core.ViewModels;
+          using CistaNAS.Mobile.Views;
+
+          namespace CistaNAS.Mobile.Testing;
+          internal static class QaProfiles
+          {
+              public static async Task RunAsync(MainActivity activity)
+              {
+                  const string tag = "CistaProfilesQa";
+                  string stage = "startup";
+                  try
+                  {
+                      int phase = activity.Intent!.GetIntExtra("qaPhase", 0);
+                      using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(60));
+                      async Task Wait(Func<bool> test) { while (!test()) await Task.Delay(100, timeout.Token); }
+                      void Check(bool ok) { if (!ok) throw new InvalidOperationException(); }
+                      await Wait(() => App.Services is not null && Avalonia.Application.Current?.ApplicationLifetime is ISingleViewApplicationLifetime);
+                      var app = App.Services!;
+                      var life = (ISingleViewApplicationLifetime)Application.Current!.ApplicationLifetime!;
+                      async Task<T> View<T>() where T : Control
+                      {
+                          T? view=null;
+                          await Wait(() => (view=life.MainView?.GetVisualDescendants().OfType<T>().SingleOrDefault())?.IsEffectivelyVisible == true);
+                          Check(TopLevel.GetTopLevel(view!)?.TryGetPlatformHandle()?.Handle is { } handle && handle != IntPtr.Zero);
+                          return view!;
+                      }
+                      void Click(Control view, string label)
+                      {
+                          var b=view.GetVisualDescendants().OfType<Button>().Single(x=>Equals(x.Content,label));
+                          Check(b.IsEffectivelyVisible && b.IsEffectivelyEnabled);
+                          b.BringIntoView();
+                          new ButtonAutomationPeer(b).Invoke();
+                      }
+                      void Enter(Control view, string hint, string value) =>
+                          view.GetVisualDescendants().OfType<TextBox>().Single(x=>Equals(x.PlaceholderText,hint)).Text=value;
+                      var connect=await View<ConnectView>();
+                      const string a="https://localhost:25443", b="https://localhost:25444";
+                      if (phase==1)
+                      {
+                          stage="save-two";
+                          void Save(string label,string url)
+                          {
+                              Click(connect,"新しい接続先");
+                              Enter(connect,"接続先の名前（任意）",label);
+                              Enter(connect,"https://nas.example.com",url+"/");
+                              Click(connect,"保存");
+                          }
+                          Save("QA-A",a);
+                          Save("QA-B",b);
+                          Check(((ConnectViewModel)connect.DataContext!).Profiles.Count==2);
+                          Android.Util.Log.Info(tag,"PASS1 profiles persisted before process restart");
+                          return;
+                      }
+                      stage="restored-fresh-start";
+                      var restored=(ConnectViewModel)connect.DataContext!;
+                      Check(restored.Profiles.Count==2 && restored.Profiles[0].Url==a && restored.Profiles[1].Url==b);
+                      Check(restored.SelectedProfile?.Url==b);
+                      Check(app.Settings.Username is null);
+                      var first=activity.Intent.GetStringExtra("qaFirst")!;
+                      var second=activity.Intent.GetStringExtra("qaSecond")!;
+                      async Task<LoginView> Select(Control current,string url)
+                      {
+                          var model=(ConnectViewModel)current.DataContext!;
+                          current.GetVisualDescendants().OfType<ComboBox>().Single().SelectedItem=model.Profiles.Single(p=>p.Url==url);
+                          Click(current,"接続");
+                          var login=await View<LoginView>();
+                          var vm=(LoginViewModel)login.DataContext!;
+                          Check(vm.ServerAddress==url && vm.Username=="" && vm.Password=="");
+                          await Task.Delay(400,timeout.Token);
+                          Check(app.Navigation.Current==vm);
+                          return login;
+                      }
+                      void SignIn(LoginView login, string password)
+                      {
+                          Enter(login,"ユーザー名","admin");
+                          Enter(login,"パスワード",password);
+                          Click(login,"ログイン");
+                      }
+                      stage="origin-a-explicit";
+                      var va=await Select(connect,a);
+                      SignIn(va,first);
+                      await Wait(()=>app.Navigation.Current is VolumesViewModel);
+                      // Use the product logout and server-selection commands, rather than reconfiguring the API.
+                      ((VolumesViewModel)app.Navigation.Current).LogoutCommand.Execute(null);
+                      var fromA=await View<LoginView>();
+                      Click(fromA,"接続先を選び直す");
+                      stage="origin-b-reject-a";
+                      var vb=await Select(await View<ConnectView>(),b);
+                      var vmB=(LoginViewModel)vb.DataContext!;
+                      SignIn(vb,first);
+                      await Wait(()=>!vmB.IsBusy && vmB.Error is not null);
+                      Check(app.Navigation.Current==vmB);
+                      stage="origin-b-explicit";
+                      SignIn(vb,second);
+                      await Wait(()=>app.Navigation.Current is VolumesViewModel);
+                      Android.Util.Log.Info(tag,"PASS2 fresh login at both HTTPS origins; A password rejected at B");
+                  }
+                  catch (Exception e) { Android.Util.Log.Error(tag,"FAIL "+stage+" "+e.GetType().Name); }
+              }
+          }
+          CS
+          dotnet build CistaNAS.Web/CistaNAS.Web.csproj -c Release
+          dotnet build CistaNAS.Mobile/CistaNAS.Mobile.csproj -c Debug -r android-x64 -p:AndroidSdkDirectory="$ANDROID_HOME" -p:JavaSdkDirectory="$JAVA_HOME" -p:AcceptAndroidSdkLicenses=true -p:EmbedAssembliesIntoApk=true
+      - name: Two isolated HTTPS origins and Android process restart
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          state="$RUNNER_TEMP/android-receiver"
+          p1= p2= emulator_pid=
+          cleanup() {
+            for pid in "$p1" "$p2"; do if [ -n "$pid" ]; then kill "$pid" 2>/dev/null || true; fi; done
+            if [ -n "$emulator_pid" ]; then adb emu kill >/dev/null 2>&1 || true; fi
+          }
+          trap cleanup EXIT
+          first=Qa9!$(openssl rand -hex 17)
+          second=Qa9!$(openssl rand -hex 17)
+          certpass=$(openssl rand -hex 18)
+          for value in "$first" "$second" "$certpass"; do printf '::add-mask::%s\n' "$value"; done
+          openssl pkcs12 -export -inkey "$state/leaf.key" -in "$state/leaf.pem" -certfile "$state/ca.pem" -out "$state/cert.pfx" -passout "pass:$certpass"
+          export ASPNETCORE_ENVIRONMENT=Production
+          export ASPNETCORE_Kestrel__Certificates__Default__Path="$state/cert.pfx" ASPNETCORE_Kestrel__Certificates__Default__Password="$certpass"
+          export CistaNas__Network__SchemeMode=https-redirect AllowedHosts='localhost;127.0.0.1'
+          export CistaNas__Database__Provider=sqlite CistaNas__Backup__Enabled=false
+          start_server() (
+            port=$1 name=$2 pass=$3
+            export ASPNETCORE_URLS="https://127.0.0.1:$port" CistaNas__DataRoot="$state/data-$name"
+            export CistaNas__Database__ConnectionString="$state/$name.db" CistaNas__Auth__DefaultAdminPassword="$pass"
+            export CistaNas__Jwt__SigningKey=$(openssl rand -base64 48)
+            cd CistaNAS.Web
+            exec dotnet bin/Release/net10.0/CistaNAS.Web.dll
+          )
+          start_server 25443 a "$first" > "$state/a.log" 2>&1 &
+          p1=$!
+          start_server 25444 b "$second" > "$state/b.log" 2>&1 &
+          p2=$!
+          for port in 25443 25444; do
+            ready=
+            for x in {1..45}; do
+              if curl -fsS --max-time 2 --cacert "$state/ca.pem" "https://localhost:$port/health" >/dev/null; then ready=yes; break; fi
+              sleep 1
+            done
+            test "$ready" = yes
+          done
+          adb start-server
+          export ANDROID_SERIAL=emulator-5554
+          "$ANDROID_HOME/emulator/emulator" -version
+          "$ANDROID_HOME/emulator/emulator" -accel-check
+          "$ANDROID_HOME/emulator/emulator" -avd receiver_fixture -port 5554 -no-window -gpu swiftshader -no-snapshot -noaudio -no-boot-anim -no-metrics -feature -Vulkan > "$state/emulator.log" 2>&1 &
+          emulator_pid=$!
+          for x in {1..100}; do
+            if adb get-state 2>/dev/null | grep -qx device; then break; fi
+            if ! kill -0 "$emulator_pid" 2>/dev/null || [ "$x" = 100 ]; then
+              tail -n 65 "$state/emulator.log"
+              adb devices -l
+              echo 'No disposable Android device registered with adb.'
+              exit 1
+            fi
+            sleep 2
+          done
+          for x in {1..120}; do
+            if test "$(adb shell getprop sys.boot_completed | tr -d '\r')" = 1; then break; fi
+            if ! kill -0 "$emulator_pid" 2>/dev/null || [ "$x" = 120 ]; then
+              tail -n 65 "$state/emulator.log"
+              echo 'Emulator: boot-completed property not available.'
+              exit 1
+            fi
+            sleep 2
+          done
+          test "$(adb shell getprop ro.product.cpu.abi | tr -d '\r')" = x86_64
+          adb shell input keyevent 82
+          adb reverse tcp:25443 tcp:25443
+          adb reverse tcp:25444 tcp:25444
+          apk=$(find CistaNAS.Mobile/bin/Debug -name '*-Signed.apk' | head -n 1)
+          test -f "$apk"
+          adb install --no-incremental "$apk"
+          activity=$(adb shell cmd package resolve-activity --brief -a android.intent.action.MAIN -c android.intent.category.LAUNCHER com.cistanas.mobile | tail -1 | tr -d '\r')
+          test -n "$activity"
+          wait_phase() {
+            for x in {1..40}; do
+              adb logcat -d -s 'CistaProfilesQa:I' '*:S' > "$state/profile-proof.txt"
+              if grep -q "FAIL " "$state/profile-proof.txt"; then cat "$state/profile-proof.txt"; return 1; fi
+              if grep -q "$1" "$state/profile-proof.txt"; then cat "$state/profile-proof.txt"; return; fi
+              sleep 2
+            done
+            cat "$state/profile-proof.txt"
+            return 1
+          }
+          adb logcat -c
+          adb shell am start -n "$activity" --ei qaPhase 1 >/dev/null
+          wait_phase PASS1
+          old=$(adb shell pidof -s com.cistanas.mobile | tr -d '\r')
+          test -n "$old"
+          adb shell am force-stop com.cistanas.mobile
+          test -z "$(adb shell pidof -s com.cistanas.mobile || true)"
+          adb shell am start -n "$activity" --ei qaPhase 2 --es qaFirst "'$first'" --es qaSecond "'$second'" >/dev/null
+          wait_phase PASS2
+          current=$(adb shell pidof -s com.cistanas.mobile | tr -d '\r')
+          test -n "$current"
+          test "$old" != "$current"
+          adb exec-out run-as com.cistanas.mobile cat shared_prefs/cistanas_settings.xml | python3 -c '
+          import json, sys, xml.etree.ElementTree as E
+          root=E.fromstring(sys.stdin.read())
+          fields=list(root)
+          assert len(fields)==1 and fields[0].attrib=={"name":"server_profiles_v1"}
+          data=json.loads(fields[0].text)
+          a="https://localhost:25443"; b="https://localhost:25444"
+          assert {k.lower() for k in data}=={"profiles","selectedurl"}
+          data={k.lower():v for k,v in data.items()}
+          assert data["selectedurl"]==b
+          assert [{k.lower():v for k,v in i.items()} for i in data["profiles"]]==[{"name":"QA-A","url":a},{"name":"QA-B","url":b}]
+          print("PASS_SETTINGS_SCHEMA only profile labels, canonical origins, and selected origin")
+          '
