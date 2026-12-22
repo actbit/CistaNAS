@@ -151,6 +151,11 @@ public partial class V8OwnerSaveWindow : Window
             Status.Text = "内容を確認して、保存を選んでください。";
             Send.IsEnabled = SigningPassword.IsVisible = true;
         }
+        catch (HttpRequestException)
+        {
+            if (!_stop.IsCancellationRequested)
+                Status.Text = "署名付き保存を確認できません。接続を確認して再試行してください。";
+        }
         catch (Exception ex) when (ex is ArgumentException or IOException or CryptographicException
             or NotSupportedException or OperationCanceledException or InvalidOperationException)
         {
