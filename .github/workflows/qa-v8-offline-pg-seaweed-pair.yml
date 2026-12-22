@@ -23,7 +23,7 @@ jobs:
           set -euo pipefail
           umask 077
           test "$(git rev-parse HEAD)" = "8369dc064db109b6499c6869a9c36e043b4f3bc1"
-          test "$(git rev-parse HEAD^{tree})" = "8369dc064db109b6499c6869a9c36e043b4f3bc1"
+          test "$(git rev-parse HEAD^{tree})" = "5524d8eee2c9127f7aca0bcbdc76c9ff2c83fc68"
           git show "$GITHUB_SHA:.github/qa/V8PairedRestorePgSeaweedFixture.cs.txt" > CistaNAS.StorageTests/V8SignedNamespaceRestoreTests.cs
           git diff --check
           export POSTGRES_PASSWORD=$(openssl rand -hex 24)
