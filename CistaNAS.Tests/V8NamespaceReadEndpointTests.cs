@@ -396,7 +396,7 @@ public sealed partial class V8OwnerVolumeEndpointTests
                     Assert.Equal(ownerBytes.Length, await ownerReader.ReadAsync(0, ownerBytes));
                     Assert.Equal(SHA256.HashData(changed), SHA256.HashData(ownerBytes));
                 }
-                if (pg is null && Environment.GetEnvironmentVariable("CISTANAS_QA_NATIVE_NAMED_FUSE") == "1")
+                if (pg is null && Environment.GetEnvironmentVariable("CISTANAS_QA_NATIVE_NAMED_CREATE") == "1")
                     await VerifyActualNamedKernelOverwriteAsync(origin, ownerToken, Handler, ownerEnrollment.Card, ownerPin,
                         volumeState, volumePass, ownerPass, changed, lifetime.Token);
                 await using (var revoke = app.Services.CreateAsyncScope())

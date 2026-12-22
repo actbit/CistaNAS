@@ -22,40 +22,58 @@ public sealed partial class V8OwnerVolumeEndpointTests
         var state = Directory.CreateDirectory(Path.Combine(runnerTemp!, "qa-real-v8-named-fuse-" + Guid.NewGuid().ToString("N")));
         var mount = state.CreateSubdirectory("mount");
         mount.UnixFileMode = UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute;
-        string path = Path.Combine(mount.FullName, "資料", "private-note.txt");
-        var expected = previous.ToArray();
-        expected[4095] = 222; expected[4096] = 233; expected[4097] = 244;
+        string path = Path.Combine(mount.FullName, "created.bin");
+        string empty = Path.Combine(mount.FullName, "empty.bin");
+        string original = Path.Combine(mount.FullName, "資料", "private-note.txt");
+        byte[] expected = Enumerable.Range(0, 4097).Select(i => (byte)(i * 31 + 7)).ToArray();
         using var faults = new DropNamedCommitReply(handler());
         try
         {
             await MountAsync(faults, async projection =>
             {
-                Assert.Equal(SHA256.HashData(previous), SHA256.HashData(await File.ReadAllBytesAsync(path)));
-                for (int i = 0; projection.HasActiveHandle && i < 100; i++) await Task.Delay(20);
-                Assert.False(projection.HasActiveHandle);
-                using var handle = File.OpenHandle(path, FileMode.Open, FileAccess.ReadWrite, FileShare.None);
-                Assert.Equal(expected.Length, RandomAccess.GetLength(handle));
-                await RandomAccess.WriteAsync(handle, expected.AsMemory(4095, 3), 4095);
-                Assert.Empty(faults.Attempts);
-                faults.Arm();
-                Assert.Equal(-1, KernelFsync(handle));
-                Assert.Equal(5, Marshal.GetLastPInvokeError());
-                Assert.True(faults.Dropped);
-                Console.WriteLine("QA_NAMED_FUSE_KERNEL_FSYNC_LOST_REAL_200");
-                Assert.Equal(0, KernelFsync(handle));
-                Assert.Equal(0, KernelFsync(handle));
-                Assert.Equal(2, faults.Attempts.Count);
-                Assert.Equal(faults.Attempts[0], faults.Attempts[1]);
-                Assert.NotEmpty(faults.Attempts[0].BodyDigest);
+                Assert.Equal(SHA256.HashData(previous), SHA256.HashData(await File.ReadAllBytesAsync(original)));
+                await WaitForRelease(projection);
+                Assert.False(File.Exists(path));
+                using (var handle = File.OpenHandle(path, FileMode.CreateNew, FileAccess.ReadWrite, FileShare.None))
+                {
+                    await RandomAccess.WriteAsync(handle, expected.AsMemory(4095, 2), 4095);
+                    await RandomAccess.WriteAsync(handle, expected.AsMemory(0, 4095), 0);
+                    Assert.Empty(faults.Attempts);
+                    faults.Arm();
+                    Assert.Equal(-1, KernelFsync(handle));
+                    Assert.Equal(5, Marshal.GetLastPInvokeError());
+                    Assert.True(faults.Dropped);
+                    Console.WriteLine("QA_FUSE_ROOT_CREATE_FSYNC_LOST_REAL_200");
+                    Assert.Equal(0, KernelFsync(handle));
+                    Assert.Equal(0, KernelFsync(handle));
+                    Assert.Equal(2, faults.Attempts.Count);
+                    Assert.Equal(faults.Attempts[0], faults.Attempts[1]);
+                    Assert.NotEmpty(faults.Attempts[0].BodyDigest);
+                }
+                await WaitForRelease(projection);
+                Assert.Equal(SHA256.HashData(expected), SHA256.HashData(await File.ReadAllBytesAsync(path)));
+                await WaitForRelease(projection);
+                using (var handle = File.OpenHandle(empty, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+                {
+                    // A new handle is dirty even with no Write; its first fsync publishes an authenticated empty file.
+                    Assert.Equal(0, KernelFsync(handle));
+                    Assert.Equal(0, RandomAccess.GetLength(handle));
+                }
+                await WaitForRelease(projection);
+                Assert.Equal(3, faults.Attempts.Count);
+                Assert.NotEqual(faults.Attempts[0].Path, faults.Attempts[2].Path);
             });
             using var fresh = handler();
-            await MountAsync(fresh, async _ =>
+            await MountAsync(fresh, async projection =>
             {
                 byte[] bytes = await File.ReadAllBytesAsync(path);
-                Assert.Equal(4133, bytes.Length);
+                Assert.Equal(4097, bytes.Length);
                 var hash = SHA256.HashData(bytes);
                 Assert.Equal(SHA256.HashData(expected), hash);
-                Console.WriteLine($"QA_NAMED_FUSE_NATIVE_REMOUNT_4133_SHA256 {Convert.ToHexString(hash)}");
+                await WaitForRelease(projection);
+                Assert.Empty(await File.ReadAllBytesAsync(empty));
+                Console.WriteLine($"QA_FUSE_ROOT_CREATE_REMOUNT_4097_SHA256 {Convert.ToHexString(hash)}");
+                Console.WriteLine($"QA_FUSE_ROOT_CREATE_UNTOUCHED_EMPTY_SHA256 {Convert.ToHexString(SHA256.HashData(Array.Empty<byte>()))}");
             });
         }
         finally
@@ -70,7 +88,7 @@ public sealed partial class V8OwnerVolumeEndpointTests
             var owner = mounted.BindOwnerVolumes(Assert.IsType<V8OwnSigningIdentity>(await mounted.GetOwnAsync()),
                 volume.Scope.DeploymentId, pin);
             await using var adapter = await V8FuseVerifiedOwnerMount.OpenAsync(mount.FullName, true, mounted, owner,
-                volume, card, BorrowVolume, _ => ValueTask.FromResult(signPassword.ToArray()), lifetime);
+                volume, card, BorrowVolume, _ => ValueTask.FromResult(signPassword.ToArray()), lifetime, allowRootCreate: true);
             var runner = Task.Factory.StartNew(() => LinuxE2eeFuseMountHost.RunWritableForeground(adapter.Projection),
                 CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default);
             try
@@ -90,6 +108,12 @@ public sealed partial class V8OwnerVolumeEndpointTests
                     Assert.Equal(0, await ToolAsync("fusermount3", "-u", mount.FullName));
                 await runner.WaitAsync(TimeSpan.FromSeconds(20));
             }
+        }
+
+        static async Task WaitForRelease(V8FuseNamedProjection projection)
+        {
+            for (int i = 0; projection.HasActiveHandle && i < 100; i++) await Task.Delay(20);
+            Assert.False(projection.HasActiveHandle);
         }
 
         ValueTask<byte[]> BorrowVolume(CancellationToken ct)
@@ -121,7 +145,7 @@ public sealed partial class V8OwnerVolumeEndpointTests
         protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
         {
             string path = request.RequestUri!.AbsolutePath;
-            bool selected = request.Method == HttpMethod.Post && path.Contains("/signed-saves/", StringComparison.Ordinal)
+            bool selected = request.Method == HttpMethod.Post && path.Contains("/named-saves/", StringComparison.Ordinal)
                 && path.EndsWith("/commit", StringComparison.Ordinal);
             if (selected)
             {

@@ -17,7 +17,7 @@ internal static class V8FuseOwnerWriteBinding
         Func<CancellationToken, ValueTask<byte[]>> readOwnedPassphrase, CancellationToken loginLifetime,
         CancellationToken ct = default,
         Func<CancellationToken, ValueTask<byte[]>>? readOwnedCommunicationPassphrase = null,
-        Action<long, int>? onCommitted = null)
+        Action<long, int>? onCommitted = null, string? createRootName = null)
     {
         if (!privateIsolatedDirectIoRequested)
             throw new NotSupportedException("V8 FUSE writes are limited to an explicitly private direct-I/O fixture.");
@@ -36,6 +36,10 @@ internal static class V8FuseOwnerWriteBinding
         using var acquisition = CancellationTokenSource.CreateLinkedTokenSource(ct, loginLifetime);
         acquisition.Token.ThrowIfCancellationRequested();
         bool signed = readOwnedCommunicationPassphrase is not null;
+        if (createRootName is not null && (!signed || target.ContentGeneration != 0 || createRootName.Contains('/')))
+            throw new ArgumentException("Root creation requires an explicit signed generation-one operation.");
+        if (createRootName is not null && !await client.IsNamedOwnerRootSaveAvailableAsync(owner, acquisition.Token))
+            throw new NotSupportedException("The isolated root-create capability is not available.");
         if (!(signed
                 ? await client.IsSignedOwnerFileSaveAvailableAsync(owner, acquisition.Token)
                 : await client.IsOwnerFileSaveAvailableAsync(owner, acquisition.Token)))
@@ -68,20 +72,28 @@ internal static class V8FuseOwnerWriteBinding
             if (!System.Runtime.InteropServices.MemoryMarshal.TryGetArray(image, out ArraySegment<byte> segment))
                 throw new InvalidOperationException("A private volatile staging image is required.");
             byte[] secret = await readOwnedPassphrase(stop);
+            byte[]? signingSecret = null;
             CistaNasV8SigningIdentityClient.OwnerFileSaveDraft draft;
             try
             {
                 using var plaintext = new MemoryStream(segment.Array!, segment.Offset, segment.Count, writable: false);
-                draft = await client.PrepareOwnerFileFromStreamAsync(owner, volume, file, saveId,
-                    expected, plaintext, segment.Count, secret, loginLifetime, stop);
+                if (readOwnedCommunicationPassphrase is not null)
+                    signingSecret = await readOwnedCommunicationPassphrase(stop);
+                if (createRootName is not null && expected == 0)
+                    draft = await client.PrepareNamedOwnerRootFileAsync(owner, volume, file, saveId, createRootName,
+                        plaintext, segment.Count, secret, signingSecret!, loginLifetime, stop);
+                else
+                {
+                    draft = await client.PrepareOwnerFileFromStreamAsync(owner, volume, file, saveId,
+                        expected, plaintext, segment.Count, secret, loginLifetime, stop);
+                    if (signingSecret is not null)
+                        draft = client.SignPreparedOwnerFileSave(owner, draft, signingSecret, loginLifetime);
+                }
             }
-            finally { CryptographicOperations.ZeroMemory(secret); }
-
-            if (readOwnedCommunicationPassphrase is not null)
+            finally
             {
-                byte[] signingSecret = await readOwnedCommunicationPassphrase(stop);
-                try { draft = client.SignPreparedOwnerFileSave(owner, draft, signingSecret, loginLifetime); }
-                finally { CryptographicOperations.ZeroMemory(signingSecret); }
+                CryptographicOperations.ZeroMemory(secret);
+                if (signingSecret is not null) CryptographicOperations.ZeroMemory(signingSecret);
             }
 
             bool admitted = false;
