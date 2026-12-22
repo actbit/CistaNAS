@@ -110,7 +110,11 @@ internal sealed class NormalReceivedGui(string rootPath, bool ownerPhase) : Appl
         Field(save,"VolumePassword").Text=password; Field(save,"SigningPassword").Text=signing;
         Click(save,"ファイルを選択して準備（未送信）");
         File.WriteAllText(Path.Combine(rootPath,"picker-open"),"ready");
-        await Wait(()=>Button(save,"確認してファイルを保存").IsEffectivelyEnabled,"selected native file and prepared locally");
+        var saveStatus=save.FindControl<TextBlock>("Status")!;
+        await Wait(()=>Button(save,"確認してファイルを保存").IsEffectivelyEnabled
+            || saveStatus.Text is { Length: > 0 } failure && (failure.Contains("失敗")||failure.Contains("取り消し")||failure.Contains("利用できません")),
+            "selected native file and prepared locally");
+        Check(Button(save,"確認してファイルを保存").IsEffectivelyEnabled,"native picker/save outcome: "+saveStatus.Text);
         Check(string.IsNullOrEmpty(Field(save,"VolumePassword").Text)&&string.IsNullOrEmpty(Field(save,"SigningPassword").Text),"save input cleared");
         Click(save,"確認してファイルを保存");
         await Wait(()=>save.FindControl<TextBlock>("Status")!.Text?.Contains("共有用署名の保存を確認",StringComparison.Ordinal)==true,"signed file committed");

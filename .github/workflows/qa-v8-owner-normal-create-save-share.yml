@@ -108,16 +108,22 @@ jobs:
               xdotool key --clearmodifiers ctrl+l
               xdotool type --clearmodifiers "$f"
               xdotool key --clearmodifiers Return
-            else
               sleep 1
-              osascript - "$f" <<'APPLE'
+              if xdotool search --onlyvisible --name '追加するファイルを選択' >/dev/null 2>&1; then xdotool key --clearmodifiers Return; fi
+            else
+              sleep 3
+              osascript - "$state/input/" <<'APPLE'
           on run argv
             tell application "System Events"
               keystroke "g" using {command down, shift down}
               delay 0.5
               keystroke (item 1 of argv)
               key code 36
-              delay 0.5
+              delay 1.5
+              keystroke "verified-native-platform.txt"
+              delay 0.6
+              key code 36
+              delay 0.6
               key code 36
             end tell
           end run
