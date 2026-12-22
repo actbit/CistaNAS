@@ -191,6 +191,29 @@ public sealed class V8PinnedFileReaderTests
         Assert.Equal(new byte[] { 61 }, unchanged);
     }
 
+    [Fact]
+    public async Task OneOptInAuthenticatedCacheChunkClearsOnLogout()
+    {
+        using var fixture = new Fixture();
+        using var login = new CancellationTokenSource();
+        int fetchCount = 0;
+        using var reader = V8PinnedFileReader.Open(fixture.Scope, fixture.Descriptor, fixture.GroupKey,
+            (request, target, _) =>
+            {
+                fetchCount++;
+                return fixture.Fetch(request, target);
+            }, login.Token, allowAuthenticatedRamCache: true);
+        var output = new byte[37];
+        Assert.Equal(output.Length, await reader.ReadAsync(10, output));
+        Assert.InRange(reader.RetainedAuthenticatedCacheBytes, output.Length, 1024 * 1024);
+        Assert.Equal(output.Length, await reader.ReadAsync(10, output));
+        Assert.Equal(1, fetchCount);
+        login.Cancel();
+        Assert.Equal(0, reader.RetainedAuthenticatedCacheBytes);
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => reader.ReadAsync(10, output).AsTask());
+        Assert.Equal(1, fetchCount);
+    }
+
     private sealed class Fixture : IDisposable
     {
         private readonly byte[] _salt = E2eeCrypto.GenerateFileSalt();

@@ -440,6 +440,9 @@ public sealed partial class V8OwnerVolumeEndpointTests
                 if (pg is null && Environment.GetEnvironmentVariable("CISTANAS_QA_NATIVE_NAMED_DEEPER_FILE") == "1")
                     await VerifyActualNamedKernelDeeperFileAsync(origin, ownerToken, Handler, ownerEnrollment.Card, ownerPin,
                         volumeState, volumePass, ownerPass, lifetime.Token);
+                if (pg is null && Environment.GetEnvironmentVariable("CISTANAS_QA_NATIVE_PINNED_READ") == "1")
+                    await VerifyActualKernelPinnedReadAsync(origin, ownerToken, Handler, ownerEnrollment.Card, ownerPin,
+                        volumeState, volumePass, ownerPass, lifetime.Token);
                 // Exercise the same immutable mkdir request on either provider, even without kernel FUSE.
                 Guid directoryOp = Guid.NewGuid();
                 var mkdir = V8NamespaceRecords.Seal("server-empty", group,

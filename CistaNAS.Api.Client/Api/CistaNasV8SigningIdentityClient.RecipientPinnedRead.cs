@@ -167,7 +167,7 @@ public sealed partial class CistaNasV8SigningIdentityClient
 
     internal Task<V8PinnedFileReader> OpenVerifiedOwnerPinnedFileAsync(V8OwnerVolumesSession login,
         V8PinnedReadScope expected, ReadOnlyMemory<byte> verifiedEncryptedMetadata, ReadOnlyMemory<byte> unlockedGroupKey,
-        CancellationToken loginLifetime, CancellationToken ct = default)
+        CancellationToken loginLifetime, CancellationToken ct = default, bool allowAuthenticatedRamCache = false)
     {
         RequireOwnerVolumesSession(login);
         if (expected?.File is not { } file || file.DeploymentId != login.DeploymentId
@@ -180,12 +180,12 @@ public sealed partial class CistaNasV8SigningIdentityClient
         loginLifetime.ThrowIfCancellationRequested();
         string path = $"{OwnerVolumesPath}{file.VolumeId:D}/files/{file.FileId:D}";
         return OpenPinnedPathAsync(path, () => RequireOwnerVolumesSession(login), expected,
-            verifiedEncryptedMetadata.ToArray(), unlockedGroupKey.ToArray(), loginLifetime, ct);
+            verifiedEncryptedMetadata.ToArray(), unlockedGroupKey.ToArray(), loginLifetime, ct, allowAuthenticatedRamCache);
     }
 
     private async Task<V8PinnedFileReader> OpenPinnedPathAsync(string path, Action requireLogin,
         V8PinnedReadScope expected, byte[] metadata, byte[] groupKey, CancellationToken loginLifetime,
-        CancellationToken ct)
+        CancellationToken ct, bool allowAuthenticatedRamCache = false)
     {
         try
         {
@@ -211,7 +211,7 @@ public sealed partial class CistaNasV8SigningIdentityClient
             var descriptor = V8ReadManifestCommitment.OpenVerifiedLayout(expected, encrypted, wire.Dek, groupKey,
                 chunks.Select(c => new V8PinnedChunkMetadata(c.Ordinal, 0, c.CiphertextSha256)).ToArray());
             deadline.Token.ThrowIfCancellationRequested();
-            var reader = V8PinnedFileReader.Open(expected, descriptor, groupKey, FetchAsync, loginLifetime);
+            var reader = V8PinnedFileReader.Open(expected, descriptor, groupKey, FetchAsync, loginLifetime, allowAuthenticatedRamCache);
             try
             {
                 // A caller may show an empty document without ever requesting bytes.
