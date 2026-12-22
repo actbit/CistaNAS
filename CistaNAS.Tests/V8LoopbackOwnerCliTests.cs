@@ -263,6 +263,7 @@ public sealed class V8LoopbackOwnerCliTests
                 spec.Environment["CistaNas__Backup__Enabled"] = "false";
                 spec.Environment["CistaNas__V8__DeploymentId"] = deployment.ToString("D");
                 spec.Environment["PrivateV8OwnerPair__Enabled"] = paired ? "true" : "false";
+                if (paired) spec.Environment["AllowedHosts"] = "127.0.0.1";
                 spec.Environment["PrivateV8OwnerPair__Workspace"] = root.FullName;
                 spec.Environment["PrivateV8OwnerPair__Port"] = port.ToString();
                 spec.Environment["PrivateV8OwnerPair__Volume"] = volume.ToString("D");
