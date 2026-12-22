@@ -196,11 +196,8 @@ internal static class V8PairedSnapshotVerifier
             && !receiptQuery.Any(r => r.FileId == a.FileId && r.SaveId == a.SaveId
                 && r.OwnerId == a.OwnerId && r.KeyEpoch == a.KeyEpoch && r.CompletedGeneration == a.ExpectedGeneration + 1), ct))
             throw new SnapshotRejection("V8 restore contains an unfinished admitted save.");
-        if (pinnedOwner is not null && await db.Set<V8SequentialAdmissionRecord>().AsNoTracking().AnyAsync(a =>
-            a.DeploymentId == expected.DeploymentId && a.VolumeId == expected.VolumeId
-            && (a.ReadyCommitSha256 == null || !receiptQuery.Any(r => r.FileId == a.FileId && r.SaveId == a.SaveId
-                && r.OwnerId == a.OwnerId && r.KeyEpoch == a.KeyEpoch && r.ExpectedGeneration == a.ExpectedGeneration
-                && r.CompletedGeneration == a.ExpectedGeneration + 1)), ct))
+        if (pinnedOwner is not null && !await V8OfflineSequentialAbandonment.VerifySequentialStateAsync(
+                db, expected, pinnedOwner.UserId, receipts, ct))
             throw new SnapshotRejection("V8 restore contains an unpublished sequential reservation.");
 
         var objects = new List<(string Key, int Length, byte[] Sha256)>();

@@ -29,7 +29,10 @@ public sealed partial class V8SignedNamespaceRestoreTests
     [Fact] public Task SqliteSignedPairRestoresFullFileAndEmptyName() => RunAsync(false);
     [V8PairedPostgreSqlFact] public Task PostgreSqlSignedPairRestoresFullFileAndEmptyName() => RunAsync(true);
 
-    private static async Task RunAsync(bool pg)
+    [Fact] public Task SqliteStoppedSequentialAbandonmentPreservesPairs() => RunAsync(false, true);
+    [V8PairedPostgreSqlFact] public Task PostgreSqlStoppedSequentialAbandonmentPreservesPairs() => RunAsync(true, true);
+
+    private static async Task RunAsync(bool pg, bool checkStoppedAbandonment = false)
     {
         var root = Directory.CreateTempSubdirectory("qa-v8-signed-pair-");
         byte[] phrase = "synthetic fixture signed snapshot backup"u8.ToArray();
@@ -38,7 +41,7 @@ public sealed partial class V8SignedNamespaceRestoreTests
         const string owner = "qa-snapshot-owner";
         string? container = pg ? Environment.GetEnvironmentVariable("CISTANAS_QA_PAIRED_PG_CONTAINER") : null;
         if (pg) Assert.Matches("^[0-9a-f]{12,64}$", container!);
-        string SqlitePath(string phase) => !pg && (phase is "one" or "unlink_before" or "unlink_after" or "nested_empty" or "nested_file")
+        string SqlitePath(string phase) => !pg && (phase is "one" or "unlink_before" or "unlink_after" or "nested_empty" or "nested_file" or "seq_abandoned")
             ? Path.Combine(root.FullName, "restore-" + phase, V8QuiescedLocalPair.DatabaseFile)
             : Path.Combine(root.FullName, phase + ".sqlite");
         string DbName(string phase) => "backup_" + phase;
@@ -109,6 +112,11 @@ public sealed partial class V8SignedNamespaceRestoreTests
             V8StagedObjectManifest latest;
             await using (var source = Open("src"))
                 latest = await CommitAsync(source, main, 1, g2, null);
+            if (checkStoppedAbandonment)
+            {
+                await CheckStoppedAbandonmentAsync(firstObjects);
+                return;
+            }
             await BackupRestoreAsync("two");
             await CopyObjectsAsync(secondObjects, (main, latest), (empty, emptyManifest));
 
@@ -519,6 +527,73 @@ public sealed partial class V8SignedNamespaceRestoreTests
                 Assert.Equal(clear.Length, await reader.ReadAsync(0, actual));
                 Assert.Equal(SHA256.HashData(clear), SHA256.HashData(actual));
             }
+        }
+
+        async Task CheckStoppedAbandonmentAsync(LocalStorageProvider priorObjects)
+        {
+            var priorCut = new V8ExpectedSnapshot(deployment, volume, 1, 3);
+            var liveCut = priorCut with { CatalogRevision = 4 };
+            byte[] body = Enumerable.Range(0, 4097).Select(i => (byte)(i * 7)).ToArray();
+            byte[] key = E2eeCrypto.GenerateMasterKey();
+            byte[] ciphertext;
+            try
+            {
+                ciphertext = E2eeCrypto.EncryptChunk(body, key, 0, E2eeCrypto.GenerateFileSalt(), true,
+                    algorithm: "chacha20-poly1305");
+            }
+            finally { CryptographicOperations.ZeroMemory(key); CryptographicOperations.ZeroMemory(body); }
+            var reservation = new V8SequentialReservation(new(main, 3), Guid.NewGuid(), 4097,
+                V8SequentialSavePreparation.PlainChunkLimit);
+            var digest = SHA256.HashData(ciphertext);
+            var item = new V8SequentialObject(0, ciphertext.Length, Convert.ToHexString(digest));
+            string stagedKey = V8SequentialStagingService.ObjectKey(reservation, 0);
+            await using (var writer = Open("src"))
+            {
+                var staging = new V8SequentialStagingService(writer, srcObjects, owner);
+                await staging.CreateAsync(reservation);
+                await staging.StageAsync(reservation, item, ciphertext);
+                await Assert.ThrowsAsync<InvalidDataException>(() =>
+                    V8PairedSnapshotVerifier.VerifySignedNamespaceAsync(writer, srcObjects, liveCut, pin));
+            }
+
+            // All fixture writer contexts have closed; no HTTP host, background
+            // writer, or provider operation exists for either capture.
+            await using (var prior = Open("one"))
+            await using (var source = Open("src"))
+            {
+                Task<V8OfflineSequentialAbandonment.Result> FinishAsync(bool drained, V8SequentialReservation request)
+                    => V8OfflineSequentialAbandonment.CertifyAsync(source, prior, priorObjects, priorCut,
+                        liveCut, pin, request, drained);
+                Assert.Equal(V8OfflineSequentialAbandonment.Result.Refused, await FinishAsync(false, reservation));
+                Assert.Equal(V8OfflineSequentialAbandonment.Result.Refused,
+                    await FinishAsync(true, reservation with { Length = 4096 }));
+                Assert.Equal(V8OfflineSequentialAbandonment.Result.Certified, await FinishAsync(true, reservation));
+                Assert.Equal(V8OfflineSequentialAbandonment.Result.AlreadyCertified, await FinishAsync(true, reservation));
+                var stage = new V8SequentialStagingService(source, srcObjects, owner);
+                await Assert.ThrowsAsync<InvalidDataException>(() => stage.CreateAsync(reservation));
+                await Assert.ThrowsAsync<InvalidDataException>(() => stage.StageAsync(reservation, item, ciphertext));
+                var terminal = await source.Set<V8SequentialAdmissionRecord>().AsNoTracking().SingleAsync();
+                Assert.Equal(4L, terminal.AbandonedCatalogRevision);
+                Assert.Equal(3L, terminal.AbandonedPriorRevision);
+                Assert.Equal((long)ciphertext.Length, terminal.ReservedCiphertextBytes);
+                Assert.Null(terminal.ReadyCommitSha256);
+                Assert.Equal(digest, (await source.Set<V8SequentialOrdinalRecord>().AsNoTracking().SingleAsync()).CiphertextSha256);
+                Assert.Equal(3, await source.Set<V8SaveOperationReceipt>().CountAsync());
+                using var retained = new MemoryStream();
+                Assert.True(await srcObjects.CopyToAsync(stagedKey, retained));
+                Assert.Equal(digest, SHA256.HashData(retained.ToArray()));
+            }
+            var newObjects = pg ? await CaptureAndRestorePostgreSqlPairAsyncForFixture("seq_abandoned", 4)
+                : await CaptureAndRestoreSqlitePairAsync("seq_abandoned", 4);
+            Assert.False(await newObjects.ExistsAsync(stagedKey));
+            Assert.True(await srcObjects.ExistsAsync(stagedKey));
+            await using var restoredPrior = Open("one");
+            await using var restoredCurrent = Open("seq_abandoned");
+            await OpenPairAsync(restoredPrior, priorObjects, g1, 1);
+            await OpenPairAsync(restoredCurrent, newObjects, g2, 2);
+            Assert.Equal(3, await restoredCurrent.Set<V8SaveOperationReceipt>().CountAsync());
+            Assert.NotNull((await restoredCurrent.Set<V8SequentialAdmissionRecord>().SingleAsync()).AbandonedCatalogRevision);
+            Console.WriteLine($"SEQUENTIAL_NONREADY_STOPPED_PAIRED_SHA old={Convert.ToHexString(SHA256.HashData(g1))} current={Convert.ToHexString(SHA256.HashData(g2))} receiptCount=3 stagedObjectRetained");
         }
 
         async Task<LocalStorageProvider> CaptureAndRestoreSqlitePairAsync(string phase, long revision)
