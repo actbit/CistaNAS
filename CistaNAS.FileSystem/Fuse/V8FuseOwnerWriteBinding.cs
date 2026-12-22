@@ -41,6 +41,8 @@ internal static class V8FuseOwnerWriteBinding
         byte[] initial = new byte[(int)(verifiedBaseline?.Length ?? 0)];
         try
         {
+            if (verifiedBaseline is { Length: 0 })
+                await verifiedBaseline.ReadAsync(0, Memory<byte>.Empty, acquisition.Token);
             for (int offset = 0; offset < initial.Length;)
             {
                 int count = Math.Min(V8PinnedFileReader.MaxReadBytes, initial.Length - offset);

@@ -55,13 +55,12 @@ public sealed class V8FuseWriteCoordinatorTests
     }
 
     [Fact]
-    public async Task EmptyOverLimitAndRevokedWritesNeverHitPublication()
+    public async Task OverLimitAndRevokedWritesNeverHitPublication()
     {
         using var login = new CancellationTokenSource();
         var transport = new RecordingPublication(0);
         await using var handle = new V8FuseWriteCoordinator(8, ReadOnlyMemory<byte>.Empty, 0,
             login.Token, transport.FreezeAsync);
-        await Assert.ThrowsAsync<NotSupportedException>(() => handle.FlushAsync());
         await Assert.ThrowsAsync<V8FuseWriteLimitException>(() => handle.WriteAsync(new byte[] { 1, 2 }, 7));
         await Assert.ThrowsAsync<V8FuseWriteLimitException>(() => handle.SetLengthAsync(long.MaxValue));
         await handle.WriteAsync(new byte[] { 1 }, 0);
@@ -69,6 +68,28 @@ public sealed class V8FuseWriteCoordinatorTests
         await Assert.ThrowsAnyAsync<OperationCanceledException>(() => handle.FlushAsync());
         Assert.Empty(transport.Preparations);
         Assert.Empty(transport.Attempts);
+    }
+
+    [Fact]
+    public async Task TouchAndTruncateToZeroPublishExactGenerationsBeforeRelease()
+    {
+        using var login = new CancellationTokenSource();
+        var transport = new RecordingPublication(0, loseFirst: false);
+        await using var handle = new V8FuseWriteCoordinator(8, ReadOnlyMemory<byte>.Empty, 0,
+            login.Token, transport.FreezeAsync);
+        Assert.Empty(transport.Attempts);
+        Assert.Equal(1L, await handle.FlushAsync());
+        Assert.Empty(transport.Stored);
+        Assert.Equal(1L, await handle.FlushAsync());
+        await handle.WriteAsync(new byte[] { 6 }, 0);
+        Assert.Equal(2L, await handle.FlushAsync());
+        Assert.Equal(new byte[] { 6 }, transport.Stored);
+        await handle.SetLengthAsync(0);
+        Assert.Equal(3L, await handle.FlushAsync());
+        Assert.Empty(transport.Stored);
+        Assert.Equal(new long[] { 0, 1, 2 }, transport.Preparations.Select(x => x.Expected));
+        await handle.DisposeAsync();
+        Assert.Equal(3, transport.Attempts.Count);
     }
 
     [Fact]
