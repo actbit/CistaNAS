@@ -186,16 +186,57 @@ public sealed class V8LoopbackOwnerCliTests
             var expected = new V8ExpectedSnapshot(deployment, volume, 1, 1);
             File.SetUnixFileMode(root.FullName, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
             string before = Path.Combine(root.FullName, "independent-prior");
+            string detachedSeed = Path.Combine(root.FullName, "detached-seed");
             var report = await V8QuiescedLocalPair.CopyAsync(dbPath, Path.Combine(root.FullName, "objects"),
-                before, expected, ownerPin);
+                detachedSeed, expected, ownerPin);
             Assert.Equal(1, report.Files);
+            // Build the independently normalized archive before publishing its path.
+            // Only that fresh staged output gets journal-mode normalization.
+            string archiveStage = Path.Combine(root.FullName, "independent-prior-unpublished");
+            Directory.CreateDirectory(archiveStage, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+            string candidate = Path.Combine(archiveStage, V8QuiescedLocalPair.DatabaseFile);
+            using (var seed = Connection(Path.Combine(detachedSeed, V8QuiescedLocalPair.DatabaseFile), SqliteOpenMode.ReadOnly))
+            using (var export = Connection(candidate, SqliteOpenMode.ReadWriteCreate))
+            {
+                seed.Open();
+                export.Open();
+                seed.BackupDatabase(export);
+                using var cmd = export.CreateCommand();
+                cmd.CommandText = "PRAGMA journal_mode=DELETE";
+                Assert.Equal("delete", Assert.IsType<string>(cmd.ExecuteScalar()), ignoreCase: true);
+            }
+            var archiveOptions = new DbContextOptionsBuilder<AppDbContext>().UseSqlite(
+                new SqliteConnectionStringBuilder { DataSource = candidate, Mode = SqliteOpenMode.ReadOnly, Pooling = false }.ToString()).Options;
+            await using (var archived = new AppDbContext(archiveOptions))
+            {
+                var archiveObjects = new LocalStorageProvider(Path.Combine(archiveStage, V8QuiescedLocalPair.ObjectsDirectory),
+                    enableImmutableCreate: true);
+                Assert.Equal(report, await V8PairedSnapshotVerifier.CopyVerifiedSignedNamespaceAsync(archived,
+                    new LocalStorageProvider(Path.Combine(detachedSeed, V8QuiescedLocalPair.ObjectsDirectory)),
+                    archiveObjects, expected, ownerPin, default));
+                Assert.Equal(report, await V8PairedSnapshotVerifier.VerifySignedNamespaceAsync(archived, archiveObjects, expected, ownerPin));
+            }
+            Directory.Move(archiveStage, before);
             string beforeDb = Path.Combine(before, V8QuiescedLocalPair.DatabaseFile);
+            var originalArchive = Inventory(before);
+            Assert.DoesNotContain(originalArchive, x => x.Contains(".sqlite-wal:") || x.Contains(".sqlite-shm:")
+                || x.Contains(".sqlite-journal:"));
+            Console.WriteLine("V8_STOPPED_INDEXED_NORMALIZED_ARCHIVE_PUBLISHED");
             byte[] priorDatabase = SHA256.HashData(await File.ReadAllBytesAsync(beforeDb));
             string work = Path.Combine(root.FullName, "serve-pair");
             await V8QuiescedLocalPair.CopyDedicatedWorkAsync(beforeDb,
                 Path.Combine(before, V8QuiescedLocalPair.ObjectsDirectory), work, expected, ownerPin);
             dbPath = Path.Combine(work, V8QuiescedLocalPair.DatabaseFile);
             storage = new LocalStorageProvider(Path.Combine(work, V8QuiescedLocalPair.ObjectsDirectory), enableImmutableCreate: true);
+            // This is the fixture's freshly prepared mutable work role, before
+            // normal writes and stop. Its journal mode is never changed by inspection.
+            using (var initializeWork = Connection(dbPath, SqliteOpenMode.ReadWrite))
+            {
+                initializeWork.Open();
+                using var cmd = initializeWork.CreateCommand();
+                cmd.CommandText = "PRAGMA journal_mode=WAL";
+                Assert.Equal("wal", Assert.IsType<string>(cmd.ExecuteScalar()), ignoreCase: true);
+            }
             string leasePath = Path.Combine(root.FullName, "serve-pair.lock");
             Guid saveId = Guid.NewGuid();
             Guid fileId;
@@ -277,8 +318,14 @@ public sealed class V8LoopbackOwnerCliTests
             Assert.Equal(workingDatabase, SHA256.HashData(await File.ReadAllBytesAsync(originalWorkDb)));
             Assert.Equal(priorDatabase, SHA256.HashData(await File.ReadAllBytesAsync(beforeDb)));
             Assert.Equal(priorWal, WalDigest(beforeDb));
-            Assert.Equal(workWal, WalDigest(originalWorkDb));
-            Console.WriteLine($"V8_STOPPED_INDEXED_EXPORTED_STATUS_SOURCE_HASHES_UNCHANGED priorShm={priorShm}/{File.Exists(beforeDb + "-shm")} workShm={workShm}/{File.Exists(originalWorkDb + "-shm")}");
+            Assert.Equal(originalArchive, Inventory(before));
+            bool newEmptyWal = workWal is null && File.Exists(originalWorkDb + "-wal");
+            if (workWal is not null) Assert.Equal(workWal, WalDigest(originalWorkDb));
+            else if (newEmptyWal) Assert.Equal(0L, new FileInfo(originalWorkDb + "-wal").Length);
+            Assert.False(File.Exists(originalWorkDb + "-journal"));
+            Console.WriteLine($"V8_STOPPED_INDEXED_ARCHIVE_AND_WORK_CONTENT_UNCHANGED priorShm={priorShm}/{File.Exists(beforeDb + "-shm")} workShm={workShm}/{File.Exists(originalWorkDb + "-shm")} workNewEmptyWal={newEmptyWal}");
+            Console.WriteLine($"V8_STOPPED_INDEXED_WORK_DB_SHA {Convert.ToHexString(workingDatabase)}");
+            Console.WriteLine($"V8_STOPPED_INDEXED_WORK_PREEXISTING_WAL_SHA {(workWal is null ? "absent" : Convert.ToHexString(workWal))}");
             Console.WriteLine("V8_STOPPED_INDEXED_EXPORTED_STATUS_ACTIVE_PARTIAL_AND_COMPLETED");
 
             // Reopen the independently copied and verified prior export for the old full
@@ -317,7 +364,16 @@ public sealed class V8LoopbackOwnerCliTests
             Assert.Equal(workingDatabase, SHA256.HashData(await File.ReadAllBytesAsync(originalWorkDb)));
             Assert.Equal(priorDatabase, SHA256.HashData(await File.ReadAllBytesAsync(beforeDb)));
             Assert.Equal(priorWal, WalDigest(beforeDb));
-            Assert.Equal(workWal, WalDigest(originalWorkDb));
+            Assert.Equal(originalArchive, Inventory(before));
+            if (workWal is not null) Assert.Equal(workWal, WalDigest(originalWorkDb));
+            else if (File.Exists(originalWorkDb + "-wal")) Assert.Equal(0L, new FileInfo(originalWorkDb + "-wal").Length);
+
+            static SqliteConnection Connection(string path, SqliteOpenMode mode)
+                => new(new SqliteConnectionStringBuilder { DataSource = path, Mode = mode, Pooling = false }.ToString());
+            static string[] Inventory(string pair)
+                => Directory.EnumerateFiles(pair, "*", SearchOption.AllDirectories).Order(StringComparer.Ordinal)
+                    .Select(f => Path.GetRelativePath(pair, f) + ":" + Convert.ToHexString(SHA256.HashData(File.ReadAllBytes(f))))
+                    .ToArray();
         }
 
         async Task RunActualProgramPairAsync(string web)

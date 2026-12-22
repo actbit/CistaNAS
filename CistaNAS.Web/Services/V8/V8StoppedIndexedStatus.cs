@@ -74,7 +74,11 @@ internal static class V8StoppedIndexedStatus
                     || AtOrUnder(export, priorRoot) || AtOrUnder(priorRoot, export)
                     || File.Exists(export) || Directory.Exists(export) || new FileInfo(export).LinkTarget is not null)
                     return Refuse(Refusal.IndependentExportPathRequired);
-                if (File.Exists(previous + "-journal") || File.Exists(current + "-journal"))
+                // Archive is never opened as a WAL database by this path. Require a
+                // provisioned, normalized independent copy before SQLite opens it.
+                if (!QuiescentSqlite(previous) || !IsRollbackModeHeader(previous))
+                    return Refuse(Refusal.PriorJournalPresent);
+                if (File.Exists(current + "-journal"))
                     return Refuse(Refusal.ExportSourceRollbackJournal);
                 string previousDir = Path.Combine(export, "prior");
                 string currentDir = Path.Combine(export, "working");
@@ -202,6 +206,19 @@ internal static class V8StoppedIndexedStatus
         if (!string.Equals(onlyDestination.ExecuteScalar() as string, "delete", StringComparison.OrdinalIgnoreCase))
             throw new IOException("The independent export could not be normalized.");
         return file;
+    }
+
+    private static bool IsRollbackModeHeader(string database)
+    {
+        // SQLite file format header offsets 18/19: 1 = rollback journal, 2 = WAL.
+        Span<byte> header = stackalloc byte[20];
+        try
+        {
+            using var file = File.OpenRead(database);
+            file.ReadExactly(header);
+            return header[..16].SequenceEqual("SQLite format 3\0"u8) && header[18] == 1 && header[19] == 1;
+        }
+        catch (IOException) { return false; }
     }
 
     private static AppDbContext Open(string path)
