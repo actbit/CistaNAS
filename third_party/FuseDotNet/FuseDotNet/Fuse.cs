@@ -157,28 +157,22 @@ public static class Fuse
     private delegate int HeaderDerivedSession(FuseOperations callbacks, nuint callbacksSize,
         [MarshalAs(UnmanagedType.LPUTF8Str)] string mountPoint, int stopFd, Attached attached);
 
-    // Private QA entry for C-header-defined Linux lifecycle; foreground CLI still uses Mount above.
+    // Internal C-header-defined Linux lifecycle; foreground CLI still uses Mount above.
     internal static int RunHeaderDerivedReadOnly(IFuseOperations operations, string exactBridge,
         string mountPoint, int stopFd, Action attached)
     {
         if (!OperatingSystem.IsLinux() || RuntimeInformation.ProcessArchitecture != Architecture.X64
             || !System.IO.Path.IsPathFullyQualified(exactBridge) || !System.IO.Path.IsPathFullyQualified(mountPoint))
             throw new PlatformNotSupportedException();
-        Console.Error.WriteLine("FUSE_ABI factory-entry");
         var callbacks = CreateCallbackTable(operations, new NullLogger());
-        Console.Error.WriteLine("FUSE_ABI factory-exit");
         Attached ready = () => attached();
         nuint size = (nuint)Marshal.SizeOf<FuseOperations>();
-        Console.Error.WriteLine($"FUSE_ABI managed-size {size}");
         nint bridge = NativeLibrary.Load(exactBridge);
-        Console.Error.WriteLine("FUSE_ABI native-loaded");
         try
         {
             var run = Marshal.GetDelegateForFunctionPointer<HeaderDerivedSession>(
                 NativeLibrary.GetExport(bridge, "cistanas_fuse_ro_session_314"));
-            Console.Error.WriteLine("FUSE_ABI thunk-created");
             int result = run(callbacks, size, mountPoint, stopFd, ready);
-            Console.Error.WriteLine($"FUSE_ABI managed-return {result}");
             return result;
         }
         finally
