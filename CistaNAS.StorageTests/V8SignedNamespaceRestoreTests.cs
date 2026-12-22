@@ -38,7 +38,7 @@ public sealed partial class V8SignedNamespaceRestoreTests
         const string owner = "qa-snapshot-owner";
         string? container = pg ? Environment.GetEnvironmentVariable("CISTANAS_QA_PAIRED_PG_CONTAINER") : null;
         if (pg) Assert.Matches("^[0-9a-f]{12,64}$", container!);
-        string SqlitePath(string phase) => !pg && (phase is "one" or "unlink_before" or "unlink_after" or "nested_empty")
+        string SqlitePath(string phase) => !pg && (phase is "one" or "unlink_before" or "unlink_after" or "nested_empty" or "nested_file")
             ? Path.Combine(root.FullName, "restore-" + phase, V8QuiescedLocalPair.DatabaseFile)
             : Path.Combine(root.FullName, phase + ".sqlite");
         string DbName(string phase) => "backup_" + phase;
@@ -366,6 +366,33 @@ public sealed partial class V8SignedNamespaceRestoreTests
                 Assert.DoesNotContain(listedNested.Entries, e => e.RelativePath.StartsWith(nested + "/", StringComparison.Ordinal));
                 await OpenPairAsync(independentlyRestored, nestedFiles, g2, 2, "renamed-survey.bin");
                 Console.WriteLine($"V8_PAIRED_NESTED_MKDIR_{(pg ? "PG" : "SQLITE")}_EMPTY_GUARD_SHA {Convert.ToHexString(SHA256.HashData(g2))}");
+                var deeper = new V8FileDekContext(deployment, volume, Guid.NewGuid(), 1);
+                var nestedInitial = await CommitAsync(fresh, deeper, 0, g1, "two-deep.bin",
+                    parent: childNode, nameParentDepth: 2);
+                Assert.Single(nestedInitial.Chunks);
+                var nestedLatest = await CommitAsync(fresh, deeper, 1, g2, null);
+
+                LocalStorageProvider nestedPairObjects;
+                if (pg)
+                {
+                    await BackupRestoreAsync("nested_file");
+                    nestedPairObjects = Provider("objects-nested-file");
+                    await CopyObjectsAsync(nestedPairObjects, (main, latest), (empty, emptyManifest),
+                        (retired, retained), (replacement, replacementManifest), (deeper, nestedLatest));
+                }
+                else nestedPairObjects = await CaptureAndRestoreSqlitePairAsync("nested_file", 12);
+                await using var deepPair = Open("nested_file");
+                var deepPairResult = await V8PairedSnapshotVerifier.VerifySignedNamespaceAsync(deepPair,
+                    nestedPairObjects, new(deployment, volume, 1, 12), pin);
+                Assert.Equal((2, 1, 1, 1), (deepPairResult.ImmutableRootDirectories,
+                    deepPairResult.ImmutableChildDirectories, deepPairResult.TerminalUnlinks, deepPairResult.RootFileRenames));
+                await OpenPairAsync(deepPair, nestedPairObjects, g2, 2, nested + "/two-deep.bin");
+                await OpenPairAsync(deepPair, nestedPairObjects, g2, 2, "renamed-survey.bin");
+                Assert.Equal(verifiedNested, await V8PairedSnapshotVerifier.VerifySignedNamespaceAsync(independentlyRestored,
+                    nestedFiles, new(deployment, volume, 1, 10), pin));
+                Console.WriteLine($"V8_PAIRED_DEEPER_FILE_{(pg ? "PG" : "SQLITE")}_4133_SHA {Convert.ToHexString(SHA256.HashData(g2))}");
+
+
 
             }
             Console.WriteLine($"V8_PAIR_RESTORE_{(pg ? "PG" : "SQLITE")}_37_SHA {Convert.ToHexString(SHA256.HashData(g1))}");
@@ -401,7 +428,7 @@ public sealed partial class V8SignedNamespaceRestoreTests
         }
 
         async Task<V8StagedObjectManifest> CommitAsync(AppDbContext db, V8FileDekContext file, long expected,
-            byte[] bytes, string? name, bool mustRefuseTombstone = false)
+            byte[] bytes, string? name, bool mustRefuseTombstone = false, Guid? parent = null, int? nameParentDepth = null)
         {
             const int chunkSize = 4096;
             Guid save = Guid.NewGuid();
@@ -427,10 +454,10 @@ public sealed partial class V8SignedNamespaceRestoreTests
                     int.MaxValue, [], false, algorithm: "chacha20-poly1305");
                 var signed = V8CommunicationIdentity.SignFileProof(phrase, enrollment.Salt, 1, deployment, pin, scope, opaque);
                 var named = name is null ? null : V8NamespaceRecords.Seal(name, group,
-                    new(deployment, volume, Guid.NewGuid(), null, file.FileId, 1, 1, 1, save),
+                    new(deployment, volume, Guid.NewGuid(), parent, file.FileId, 1, 1, 1, save),
                     pin, phrase, enrollment.Salt, 1);
                 var draft = new V8AdmissionPlan(file, save, expected, refs.Select(x => x.Length).ToArray(), opaque,
-                    V8FileDekRecords.Wrap(dekBytes, group, file), signed, named);
+                    V8FileDekRecords.Wrap(dekBytes, group, file), signed, named, nameParentDepth);
                 var staging = new V8AdmittedObjectStaging(new(db), new(db), srcObjects);
                 var admitted = await staging.BeginAsync(draft, owner);
                 if (mustRefuseTombstone)

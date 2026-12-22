@@ -125,6 +125,7 @@ public sealed partial class V8OwnerVolumeEndpointTests
         app.MapV8SignedAdmittedFileWrites(deployment, storage);
         app.MapV8NamedAdmittedFileWrites(deployment, storage);
         app.MapV8NamedChildAdmittedFileWrites(deployment, storage);
+        app.MapV8NamedDeeperAdmittedFileWrites(deployment, storage);
         byte[] ownerPass = "synthetic owner communication phrase"u8.ToArray();
         byte[] recipientPass = "synthetic receiver communication phrase"u8.ToArray();
         byte[] volumePass = "synthetic owner volume password"u8.ToArray();
@@ -436,6 +437,9 @@ public sealed partial class V8OwnerVolumeEndpointTests
                 if (pg is null && Environment.GetEnvironmentVariable("CISTANAS_QA_NATIVE_NAMED_CHILD_MKDIR") == "1")
                     await VerifyActualNamedKernelChildMkdirAsync(origin, ownerToken, Handler, ownerEnrollment.Card, ownerPin,
                         volumeState, volumePass, ownerPass, changed, lifetime.Token);
+                if (pg is null && Environment.GetEnvironmentVariable("CISTANAS_QA_NATIVE_NAMED_DEEPER_FILE") == "1")
+                    await VerifyActualNamedKernelDeeperFileAsync(origin, ownerToken, Handler, ownerEnrollment.Card, ownerPin,
+                        volumeState, volumePass, ownerPass, lifetime.Token);
                 // Exercise the same immutable mkdir request on either provider, even without kernel FUSE.
                 Guid directoryOp = Guid.NewGuid();
                 var mkdir = V8NamespaceRecords.Seal("server-empty", group,
