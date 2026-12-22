@@ -329,7 +329,7 @@ jobs:
                       var account=activity.Intent?.GetStringExtra("qaAccount") ?? throw new InvalidOperationException();
                       services.Session.SetToken(await services.Session.Api.LoginAsync("admin",account,timeout.Token));
                       activity.Intent?.RemoveExtra("qaAccount");
-                      var files=await services.Session.Api.ListFilesAsync("qa-mp4-control",timeout.Token);
+                      var files=await CistaNasApiClientFiles.ListFilesAsync(services.Session.Api,"qa-mp4-control",timeout.Token);
                       var file=files.Single(f=>f.Name=="playback-control.mp4");
                       if (file.Length<=0) throw new InvalidDataException();
                       Android.Util.Log.Info(tag,"QA_ORDINARY_MP4_OVER_HTTPS_LISTED");
