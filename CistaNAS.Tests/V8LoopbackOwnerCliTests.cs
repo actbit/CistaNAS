@@ -47,6 +47,8 @@ public sealed class V8LoopbackOwnerCliTests
         Assert.True(OperatingSystem.IsLinux() && (operatorProgram is not null
             || File.Exists("/dev/fuse") && Path.IsPathFullyQualified(cli) && File.Exists(cli)));
         string? realWeb = Environment.GetEnvironmentVariable("CISTANAS_QA_V8_PROGRAM_DLL");
+        bool multi = Environment.GetEnvironmentVariable("CISTANAS_QA_V8_MULTI") == "1";
+        long pairedRevision = 1;
         const string owner = "v8-cli-synthetic-owner", filename = "cli-owned.txt";
         const string accountPassword = "Synthetic-loopback-Account-38!";
         const string volumeSecret = "fixture loopback volume unlock", communicationSecret = "fixture loopback communication pass";
@@ -62,6 +64,10 @@ public sealed class V8LoopbackOwnerCliTests
             volumePass = System.Text.Encoding.UTF8.GetBytes(volumeSecret);
         byte[] initial = Enumerable.Range(0, 4133).Select(i => (byte)(i * 17 + 3)).ToArray();
         byte[] replacement = Enumerable.Range(0, initial.Length).Select(i => (byte)(i * 29 + 9)).ToArray();
+        var extra = new Dictionary<string, byte[]> {
+            ["extra.bin"] = Enumerable.Range(0, 61).Select(i => (byte)(9 * i + 8)).ToArray(),
+            ["docs/nested/extra.bin"] = Enumerable.Range(0, 8231).Select(i => (byte)(23 * i + 11)).ToArray(),
+        };
         string dbPath = Path.Combine(root.FullName, "cli.sqlite");
         var storage = new LocalStorageProvider(Path.Combine(root.FullName, "objects"), enableImmutableCreate: true);
         Guid deployment = Guid.NewGuid(), volume = Guid.NewGuid();
@@ -99,6 +105,44 @@ public sealed class V8LoopbackOwnerCliTests
                     await api.StageOwnerFileChunkAsync(ownerScope, draft, ordinal, login.Token);
                 Assert.Equal(1, (await api.CommitOwnerFileSaveAsync(ownerScope, draft, login.Token)).Generation);
 
+                if (multi)
+                {
+                    using var group = V8OwnerPasswordBootstrap.Open(state.Scope, state.PasswordWrap, volumePass);
+                    Guid docs = Guid.NewGuid(), nested = Guid.NewGuid();
+                    byte[] groupBytes = group.Borrow().ToArray();
+                    try
+                    {
+                    Console.WriteLine("V8_MULTI_SEED_ROOT_MKDIR begin");
+                    Assert.True(await api.CreateVerifiedOwnerRootDirectoryAsync(ownerScope,
+                        V8NamespaceRecords.Seal("docs", groupBytes, new(deployment, volume, docs, null, null, 1, 1, 0, docs),
+                            ownerPin, phrase, enrollment.Salt, 1), login.Token));
+                    Console.WriteLine("V8_MULTI_SEED_ROOT_MKDIR completed; child mkdir begin");
+                    Assert.True(await api.CreateVerifiedOwnerRootChildDirectoryAsync(ownerScope,
+                        V8NamespaceRecords.Seal("nested", groupBytes, new(deployment, volume, nested, docs, null, 1, 1, 0, nested),
+                            ownerPin, phrase, enrollment.Salt, 1), login.Token));
+                    Console.WriteLine("V8_MULTI_SEED_CHILD_MKDIR completed; file saves begin");
+                    using var top = new MemoryStream(extra["extra.bin"], false);
+                    await SaveAsync(await api.PrepareNamedOwnerRootFileAsync(ownerScope, state, "extra.bin", top, top.Length,
+                        volumePass, phrase, login.Token, chunkSize: 4096));
+                    using var deep = new MemoryStream(extra["docs/nested/extra.bin"], false);
+                    await SaveAsync(await api.PrepareNamedOwnerChildFileAsync(ownerScope, state,
+                        new(deployment, volume, Guid.NewGuid(), 1), Guid.NewGuid(), nested, "extra.bin", deep, deep.Length,
+                        volumePass, phrase, login.Token, chunkSize: 4096, deeper: true));
+                    var catalog = Assert.IsType<V8VerifiedNamespace>(await api.ListVerifiedOwnerNamespaceAsync(
+                        ownerScope, enrollment.Card, volume, 1, groupBytes, login.Token));
+                    pairedRevision = catalog.CatalogRevision;
+                    Assert.Equal(5, catalog.Entries.Count);
+                    Console.WriteLine("V8_MULTI_SEED_CATALOG completed; 5 entries");
+                    }
+                    finally { CryptographicOperations.ZeroMemory(groupBytes); }
+                    async Task SaveAsync(CistaNasV8SigningIdentityClient.OwnerFileSaveDraft item)
+                    {
+                        await api.BeginOwnerFileSaveAsync(ownerScope, item, login.Token);
+                        for (int index = 0; index < item.ChunkCount; index++)
+                            await api.StageOwnerFileChunkAsync(ownerScope, item, index, login.Token);
+                        Assert.Equal(1, (await api.CommitOwnerFileSaveAsync(ownerScope, item, login.Token)).Generation);
+                    }
+                }
                 if (realWeb is null && operatorProgram is null)
                 {
                 await RunChildMountAsync(Origin(server), writable: true, async (child, deadline) =>
@@ -415,15 +459,15 @@ public sealed class V8LoopbackOwnerCliTests
             string certPath = Path.Combine(root.FullName, "tls.pfx");
             await File.WriteAllBytesAsync(certPath, (namedCert ?? cert).Export(X509ContentType.Pfx));
             File.SetUnixFileMode(certPath, UnixFileMode.UserRead | UnixFileMode.UserWrite);
-            var expected = new V8ExpectedSnapshot(deployment, volume, 1, 1);
+            var expected = new V8ExpectedSnapshot(deployment, volume, 1, pairedRevision);
             var report = await V8QuiescedLocalPair.CopyAsync(dbPath, Path.Combine(root.FullName, "objects"), source, expected, ownerPin);
-            Assert.Equal(1, report.Files);
+            Assert.Equal(multi ? 3 : 1, report.Files);
             var preserved = SHA256.HashData(await File.ReadAllBytesAsync(Path.Combine(source, "database.sqlite")));
             Assert.False(Directory.Exists(work));
             Assert.False(File.Exists(Path.Combine(source, V8QuiescedLocalPair.DedicatedWorkMarker)));
             await Assert.ThrowsAsync<InvalidDataException>(() => V8QuiescedLocalPair.CopyDedicatedWorkAsync(
                 Path.Combine(source, V8QuiescedLocalPair.DatabaseFile), Path.Combine(source, V8QuiescedLocalPair.ObjectsDirectory),
-                work, expected with { CatalogRevision = 2 }, ownerPin));
+                work, expected with { CatalogRevision = pairedRevision + 1 }, ownerPin));
             Assert.False(Directory.Exists(work));
             Assert.Empty(Directory.EnumerateDirectories(root.FullName, ".v8-pair-tmp-*"));
             Console.WriteLine("V8_REAL_PROGRAM_REJECTED_PAIR_NOT_PUBLISHED");
@@ -489,6 +533,29 @@ public sealed class V8LoopbackOwnerCliTests
                             Console.WriteLine($"V8_REAL_PROGRAM_HOSTNAME_WRITE_OPEN_REFUSED {iteration}");
                         }
                         Console.WriteLine($"V8_REAL_PROGRAM_KERNEL_PAIR_SHA {iteration} {Convert.ToHexString(hash)}");
+                        if (multi)
+                        {
+                            CheckListing(mount, "cli-owned.txt", "docs", "extra.bin");
+                            CheckListing(Path.Combine(mount, "docs"), "nested");
+                            CheckListing(Path.Combine(mount, "docs", "nested"), "extra.bin");
+                            await using var rootPeer = File.OpenRead(Path.Combine(mount, "extra.bin"));
+                            await using var deepPeer = File.OpenRead(Path.Combine(mount, "docs/nested/extra.bin"));
+                            foreach (var (relative, bytes) in extra)
+                            {
+                                var more = relative.Contains('/') ? deepPeer : rootPeer;
+                                Assert.Equal(bytes.LongLength, more.Length);
+                                byte[] actual = await SHA256.HashDataAsync(more, stop);
+                                Assert.Equal(SHA256.HashData(bytes), actual);
+                                Console.WriteLine($"V8_NATIVE_MULTI_SHA {iteration} {relative} {bytes.Length} {Convert.ToHexString(actual)}");
+                            }
+                            await rootPeer.DisposeAsync();
+                            await using var reopened = File.OpenRead(Path.Combine(mount, "extra.bin"));
+                            Assert.Equal(SHA256.HashData(extra["extra.bin"]), await SHA256.HashDataAsync(reopened, stop));
+                            Console.WriteLine($"V8_NATIVE_MULTI_REOPEN {iteration}");
+                        }
+                        static void CheckListing(string directory, params string[] names) =>
+                            Assert.Equal(names, Directory.EnumerateFileSystemEntries(directory)
+                                .Select(p => Path.GetFileName(p)).OrderBy(x => x, StringComparer.Ordinal).ToArray());
                     }, named ? namedCa : null);
                 }
                 finally
@@ -536,7 +603,7 @@ public sealed class V8LoopbackOwnerCliTests
                 spec.Environment["PrivateV8OwnerPair__Port"] = port.ToString();
                 spec.Environment["PrivateV8OwnerPair__Volume"] = volume.ToString("D");
                 spec.Environment["PrivateV8OwnerPair__Epoch"] = "1";
-                spec.Environment["PrivateV8OwnerPair__CatalogRevision"] = "1";
+                spec.Environment["PrivateV8OwnerPair__CatalogRevision"] = pairedRevision.ToString(System.Globalization.CultureInfo.InvariantCulture);
                 spec.Environment["PrivateV8OwnerPair__Owner"] = owner;
                 spec.Environment["PrivateV8OwnerPair__OwnerFingerprint"] = ownerPin.Fingerprint;
                 var process = Process.Start(spec)!;
@@ -820,6 +887,12 @@ public sealed class V8LoopbackOwnerCliTests
             app.MapV8NamespaceReads(deployment, storage);
             app.MapV8PinnedFileReads(deployment, storage);
             if (createNamed) app.MapV8NamedAdmittedFileWrites(deployment, storage);
+            if (multi && createNamed)
+            {
+                app.MapV8NamespaceDirectories(deployment);
+                app.MapV8NamespaceChildDirectories(deployment);
+                app.MapV8NamedDeeperAdmittedFileWrites(deployment, storage);
+            }
             if (writes) app.MapV8SignedAdmittedFileWrites(deployment, storage);
             return app;
         }

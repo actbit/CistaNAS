@@ -31,6 +31,10 @@ internal sealed class V8FuseNamedProjection : ILinuxFuseBackend, IAsyncDisposabl
     internal sealed record NewFile(V8FileDekContext File, V8FuseWriteCoordinator Writer);
     private readonly Func<VerifiedState, CancellationToken, Task<V8FuseWriteCoordinator>> _open;
     private readonly Func<VerifiedState, CancellationToken, Task<V8PinnedFileReader>>? _openRead;
+    // Only the verified read-only projection supports independently open readers.
+    // Writable and legacy fixture projections keep the original single-handle lifecycle.
+    private const int MaxReadOnlyHandles = 16;
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<ulong, OpenHandle> _readHandles = new();
     private volatile OpenHandle? _active;
     private ulong _next;
     private bool _disposed;
@@ -123,8 +127,9 @@ internal sealed class V8FuseNamedProjection : ILinuxFuseBackend, IAsyncDisposabl
     }
 
     public E2eeFuseMountOptions Options { get; }
-    internal bool HasActiveHandle => _active is not null;
-    internal int RetainedAuthenticatedCacheBytes => _active?.ReadOnly?.RetainedAuthenticatedCacheBytes ?? 0;
+    internal bool HasActiveHandle => _active is not null || !_readHandles.IsEmpty;
+    internal int RetainedAuthenticatedCacheBytes => (_active?.ReadOnly?.RetainedAuthenticatedCacheBytes ?? 0)
+        + _readHandles.Values.Sum(h => h.ReadOnly?.RetainedAuthenticatedCacheBytes ?? 0);
 
     public Task<E2eeFuseStat> GetAttrAsync(string path, CancellationToken ct = default)
     {
@@ -172,7 +177,9 @@ internal sealed class V8FuseNamedProjection : ILinuxFuseBackend, IAsyncDisposabl
             string name = Validate(path);
             if (Options.ReadOnly && (write || create || truncate)) throw new UnauthorizedAccessException();
             if (truncate && !write) throw new UnauthorizedAccessException();
-            if (_active is not null) throw new E2eeConflictException("This bounded fixture admits one open file at a time.");
+            bool concurrentReaders = Options.ReadOnly && Options.Platform == E2eeFusePlatform.LinuxFuse3 && _openRead is not null;
+            if (_active is not null || (concurrentReaders && _readHandles.Count >= MaxReadOnlyHandles))
+                throw new E2eeConflictException("The bounded V8 open-handle limit was reached.");
             int separator = name.LastIndexOf('/');
             string parent = separator < 0 ? "" : name[..separator];
             string leaf = separator < 0 ? name : name[(separator + 1)..];
@@ -203,10 +210,19 @@ internal sealed class V8FuseNamedProjection : ILinuxFuseBackend, IAsyncDisposabl
                 {
                     ct.ThrowIfCancellationRequested();
                     _loginLifetime.ThrowIfCancellationRequested();
-                    return (_active = new(++_next, name, false, null, null, reader)).Id;
+                    var entry = new OpenHandle(checked(++_next), name, false, null, null, reader);
+                    if (concurrentReaders)
+                    {
+                        if (!_readHandles.TryAdd(entry.Id, entry)) throw new IOException("Duplicate V8 read handle.");
+                        return entry.Id;
+                    }
+                    return (_active = entry).Id;
                 }
                 catch { reader.Dispose(); throw; }
             }
+            // Do not enter the legacy coordinator on a missing path when other
+            // independent verified readers are already open.
+            if (concurrentReaders) throw new FileNotFoundException("The V8 path is not in the signed projection.");
             V8FileDekContext? created = null;
             V8FuseWriteCoordinator opened;
             if (!exists && create)
@@ -269,6 +285,11 @@ internal sealed class V8FuseNamedProjection : ILinuxFuseBackend, IAsyncDisposabl
         await _lifecycle.WaitAsync();
         try
         {
+            if (_readHandles.TryRemove(handle, out var openedRead))
+            {
+                openedRead.ReadOnly!.Dispose();
+                return;
+            }
             if (_active is not { } value || value.Id != handle) return;
             _active = null;
             if (value.ReadOnly is { } reader) reader.Dispose();
@@ -283,6 +304,8 @@ internal sealed class V8FuseNamedProjection : ILinuxFuseBackend, IAsyncDisposabl
         try
         {
             _disposed = true;
+            foreach (ulong id in _readHandles.Keys)
+                if (_readHandles.TryRemove(id, out var openedRead)) openedRead.ReadOnly!.Dispose();
             if (_active is not { } value) return;
             _active = null;
             if (value.ReadOnly is { } reader) reader.Dispose();
@@ -406,6 +429,7 @@ internal sealed class V8FuseNamedProjection : ILinuxFuseBackend, IAsyncDisposabl
     private OpenHandle Get(ulong handle)
     {
         _loginLifetime.ThrowIfCancellationRequested();
+        if (_readHandles.TryGetValue(handle, out var read)) return read;
         return _active is { } selected && selected.Id == handle ? selected : throw new IOException("Unknown fixture handle.");
     }
     private V8FuseWriteCoordinator RequireWrite(ulong handle)
