@@ -110,6 +110,7 @@ internal static class NativeV8ReceivedSharesFixture
         files.SelectedItem = fileRow;
         var passwordBox = Find<TextBox>("PreviewPassword");
         var text = Find<TextBlock>("PreviewText");
+        var scroll = Find<ScrollViewer>("PreviewScroll");
         Assert.False(passwordBox.IsUndoEnabled);
         Assert.Equal('●', passwordBox.PasswordChar);
 
@@ -123,6 +124,8 @@ internal static class NativeV8ReceivedSharesFixture
         void Cleared()
         {
             Assert.Empty(text.Text ?? "");
+            Assert.False(scroll.IsVisible);
+            Assert.False(text.IsVisible);
             Assert.False(text.IsEffectivelyVisible);
             Assert.Empty(passwordBox.Text ?? "");
         }
@@ -131,6 +134,7 @@ internal static class NativeV8ReceivedSharesFixture
         Assert.Contains("開けませんでした", Find<TextBlock>("PreviewStatus").Text);
         await OpenAsync(password);
         Assert.Equal(exactText, text.Text);
+        Assert.True(scroll.IsEffectivelyVisible);
         Assert.True(text.IsEffectivelyVisible);
         Assert.Contains("署名を照合済み", Find<TextBlock>("PreviewStatus").Text);
 

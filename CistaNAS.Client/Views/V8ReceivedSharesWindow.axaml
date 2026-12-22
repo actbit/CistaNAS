@@ -38,7 +38,7 @@
                 </StackPanel>
                 <TextBlock x:Name="PreviewStatus" TextWrapping="Wrap" />
                 <ScrollViewer x:Name="PreviewScroll" IsVisible="False" MaxHeight="260">
-                    <TextBlock x:Name="PreviewText" TextWrapping="Wrap" />
+                    <TextBlock x:Name="PreviewText" IsVisible="False" TextWrapping="Wrap" />
                 </ScrollViewer>
             </StackPanel>
         </StackPanel>

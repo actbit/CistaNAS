@@ -35,7 +35,9 @@ public partial class V8ReceivedSharesWindow
         _previewOperation?.Cancel();
         _previewOperation = null;
         PreviewPassword.Text = PreviewText.Text = PreviewStatus.Text = "";
-        PreviewScroll.IsVisible = false;
+        // Hide the content itself as well as its scroll host. A content presenter can
+        // detach the TextBlock from the visual tree when the scroll host is hidden.
+        PreviewText.IsVisible = PreviewScroll.IsVisible = false;
         DismissPreview.IsEnabled = false;
     }
 
@@ -105,7 +107,7 @@ public partial class V8ReceivedSharesWindow
                 string text = DecodeText(bytes);
                 if (!CanShow()) return;
                 PreviewText.Text = text;
-                PreviewScroll.IsVisible = DismissPreview.IsEnabled = true;
+                PreviewText.IsVisible = PreviewScroll.IsVisible = DismissPreview.IsEnabled = true;
                 PreviewStatus.Text = "所有者の署名を照合済み: " + selected;
             }
             finally { CryptographicOperations.ZeroMemory(bytes); }
