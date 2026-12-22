@@ -1,0 +1,17 @@
+name: QA Android V8 owner Share build
+on:
+  push:
+    branches: [qa/v8-android-owner-share-38a1756]
+permissions:
+  contents: read
+jobs:
+  android-build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: 10.0.x
+      - run: dotnet workload restore CistaNAS.Mobile/CistaNAS.Mobile.csproj
+      - run: dotnet build CistaNAS.Mobile/CistaNAS.Mobile.csproj -c Release
