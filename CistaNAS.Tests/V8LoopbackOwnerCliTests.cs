@@ -186,6 +186,13 @@ public sealed class V8LoopbackOwnerCliTests
             Assert.Equal(1, report.Files);
             var preserved = SHA256.HashData(await File.ReadAllBytesAsync(Path.Combine(source, "database.sqlite")));
             Assert.False(Directory.Exists(work));
+            Assert.False(File.Exists(Path.Combine(source, V8QuiescedLocalPair.DedicatedWorkMarker)));
+            await Assert.ThrowsAsync<InvalidDataException>(() => V8QuiescedLocalPair.CopyDedicatedWorkAsync(
+                Path.Combine(source, V8QuiescedLocalPair.DatabaseFile), Path.Combine(source, V8QuiescedLocalPair.ObjectsDirectory),
+                work, expected with { CatalogRevision = 2 }, ownerPin));
+            Assert.False(Directory.Exists(work));
+            Assert.Empty(Directory.EnumerateDirectories(root.FullName, ".v8-pair-tmp-*"));
+            Console.WriteLine("V8_REAL_PROGRAM_REJECTED_PAIR_NOT_PUBLISHED");
 
             for (int iteration = 0; iteration < 2; ++iteration)
             {
@@ -196,6 +203,10 @@ public sealed class V8LoopbackOwnerCliTests
                 try
                 {
                     await WaitForProgramAsync(proc, output, endpoint, paired: true);
+                    Assert.Equal("verified working pair", await File.ReadAllTextAsync(Path.Combine(work,
+                        V8QuiescedLocalPair.DedicatedWorkMarker)));
+                    Assert.False(File.Exists(Path.Combine(source, V8QuiescedLocalPair.DedicatedWorkMarker)));
+                    Console.WriteLine($"V8_REAL_PROGRAM_PUBLISHED_WORK_ROLE {iteration}");
                     using var http = new HttpClient(TrustFixture()) { BaseAddress = endpoint };
                     using var loginResult = await http.PostAsJsonAsync("/api/v1/auth/login", new LoginRequest(owner, accountPassword));
                     Console.WriteLine($"V8_REAL_PROGRAM_ORDINARY_LOGIN_HTTP {(int)loginResult.StatusCode}");

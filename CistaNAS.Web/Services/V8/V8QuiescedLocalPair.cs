@@ -18,11 +18,24 @@ internal static class V8QuiescedLocalPair
     internal const string DatabaseFile = "database.sqlite";
     internal const string ObjectsDirectory = "objects";
     internal const string ReceiptFile = "v8-pair.json";
+    internal const string DedicatedWorkMarker = ".cistanas-v8-owner-readonly";
     private const long MaxSqliteBytes = 256L * 1024 * 1024;
 
-    internal static async Task<V8PairedSnapshotReport> CopyAsync(
+    internal static Task<V8PairedSnapshotReport> CopyAsync(
         string detachedDatabase, string detachedObjectRoot, string newPairDirectory,
         V8ExpectedSnapshot expected, V8SlotSignerPin independentlyPinnedOwner, CancellationToken ct = default)
+        => CopyCoreAsync(detachedDatabase, detachedObjectRoot, newPairDirectory, expected, independentlyPinnedOwner,
+            dedicatedWork: false, ct);
+
+    internal static Task<V8PairedSnapshotReport> CopyDedicatedWorkAsync(
+        string detachedDatabase, string detachedObjectRoot, string newPairDirectory,
+        V8ExpectedSnapshot expected, V8SlotSignerPin independentlyPinnedOwner, CancellationToken ct = default)
+        => CopyCoreAsync(detachedDatabase, detachedObjectRoot, newPairDirectory, expected, independentlyPinnedOwner,
+            dedicatedWork: true, ct);
+
+    private static async Task<V8PairedSnapshotReport> CopyCoreAsync(
+        string detachedDatabase, string detachedObjectRoot, string newPairDirectory,
+        V8ExpectedSnapshot expected, V8SlotSignerPin independentlyPinnedOwner, bool dedicatedWork, CancellationToken ct)
     {
         ArgumentNullException.ThrowIfNull(expected);
         ArgumentNullException.ThrowIfNull(independentlyPinnedOwner);
@@ -84,6 +97,16 @@ internal static class V8QuiescedLocalPair
                 JsonSerializer.Serialize(new { format = "isolated-v8-sqlite-pair-v1", expected.DeploymentId,
                     expected.VolumeId, expected.KeyEpoch, expected.CatalogRevision, report.Files,
                     report.Objects, report.CiphertextBytes }), ct);
+            if (dedicatedWork)
+            {
+                // Place the stock-startup guard inside verified staging. Publishing the
+                // working root by same-parent rename also publishes its role marker.
+                // No reachable work root is ever published first and labelled later.
+                using var marker = new FileStream(Path.Combine(stage, DedicatedWorkMarker),
+                    FileMode.CreateNew, FileAccess.Write, FileShare.None);
+                marker.Write("verified working pair"u8);
+                marker.Flush(flushToDisk: true);
+            }
             ct.ThrowIfCancellationRequested();
             Directory.Move(stage, pair);
             return report;
