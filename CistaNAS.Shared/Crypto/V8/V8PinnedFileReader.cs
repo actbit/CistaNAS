@@ -39,6 +39,7 @@ public sealed class V8PinnedFileReader : IDisposable
     // This is not a process RSS limit or a limit on caller-owned buffers.
     private static readonly TransferMemoryBudget Budget = new(384);
     private readonly object _sync = new();
+    private bool _emptyAuthenticated;
     private readonly SemaphoreSlim _singleRead = new(1, 1);
     private readonly CancellationTokenSource _stop;
     private readonly CancellationToken _stopped;
@@ -118,7 +119,8 @@ public sealed class V8PinnedFileReader : IDisposable
     }
 
     /// <summary>Reads at an explicit offset. Failure or cancellation leaves destination unchanged.
-    /// A shorter successful result can reflect the read cap or EOF.</summary>
+    /// A shorter successful result can reflect the read cap or EOF. For an empty file,
+    /// the first read still authenticates its committed zero-byte ciphertext chunk.</summary>
     public async ValueTask<int> ReadAsync(long offset, Memory<byte> destination, CancellationToken ct = default)
     {
         ArgumentOutOfRangeException.ThrowIfNegative(offset);
@@ -129,15 +131,28 @@ public sealed class V8PinnedFileReader : IDisposable
         byte[]? scratch = null;
         try
         {
+            bool verifyEmpty;
             lock (_sync)
             {
                 CheckActive(token);
                 int size = (int)Math.Min(Math.Min(destination.Length, MaxReadBytes), Math.Max(0L, Length - offset));
-                if (size == 0) return 0;
-                _staging = scratch = new byte[size];
+                verifyEmpty = Length == 0 && !_emptyAuthenticated;
+                if (!verifyEmpty && size == 0) return 0;
+                if (!verifyEmpty) _staging = scratch = new byte[size];
             }
 
-            for (int copied = 0; copied < scratch.Length;)
+            if (verifyEmpty)
+            {
+                await CopyVerifiedChunkAsync(0, 0, 0, Memory<byte>.Empty, token).ConfigureAwait(false);
+                lock (_sync)
+                {
+                    CheckActive(token);
+                    _emptyAuthenticated = true;
+                    return 0;
+                }
+            }
+
+            for (int copied = 0; copied < scratch!.Length;)
             {
                 token.ThrowIfCancellationRequested();
                 long position = offset + copied;

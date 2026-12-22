@@ -193,7 +193,15 @@ public sealed partial class CistaNasV8SigningIdentityClient
             var descriptor = V8ReadManifestCommitment.OpenVerifiedLayout(expected, encrypted, wire.Dek, groupKey,
                 chunks.Select(c => new V8PinnedChunkMetadata(c.Ordinal, 0, c.CiphertextSha256)).ToArray());
             deadline.Token.ThrowIfCancellationRequested();
-            return V8PinnedFileReader.Open(expected, descriptor, groupKey, FetchAsync, loginLifetime);
+            var reader = V8PinnedFileReader.Open(expected, descriptor, groupKey, FetchAsync, loginLifetime);
+            try
+            {
+                // A caller may show an empty document without ever requesting bytes.
+                if (reader.Length == 0)
+                    await reader.ReadAsync(0, Memory<byte>.Empty, deadline.Token).ConfigureAwait(false);
+                return reader;
+            }
+            catch { reader.Dispose(); throw; }
 
             async ValueTask<V8PinnedChunkReceipt> FetchAsync(V8PinnedChunkRequest selection, Memory<byte> body,
                 CancellationToken stop)
