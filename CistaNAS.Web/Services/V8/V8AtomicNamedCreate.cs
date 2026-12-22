@@ -45,9 +45,14 @@ internal static class V8AtomicNamedCreate
         // No namespace epoch migration yet; mixing epochs would bypass sibling token uniqueness.
         if (await names.AnyAsync(n => n.KeyEpoch != m.KeyEpoch, ct))
             return V8DescriptorWriteResult.Conflict;
-        if (m.ParentNodeId is { } parent &&
-            !await names.AnyAsync(n => n.NodeId == parent && n.FileId == null, ct))
-            return V8DescriptorWriteResult.Conflict;
+        if (m.ParentNodeId is { } parent)
+        {
+            var row = await names.SingleOrDefaultAsync(n => n.NodeId == parent && n.FileId == null
+                && n.ParentNodeId == null && n.ParentCollisionKey == Guid.Empty && n.NodeRevision == 1, ct);
+            if (row is null || Unpack(row, owner) is not { Mutation: { ContentGeneration: 0 } dir } directory
+                || !V8NamespaceRecords.Verify(dir, new(owner, card.Fingerprint), card, directory))
+                return V8DescriptorWriteResult.Conflict;
+        }
         Guid collisionParent = m.ParentNodeId ?? Guid.Empty;
         if (await names.AnyAsync(n => n.NodeId == m.NodeId || n.FileId == m.FileId
             || n.ParentCollisionKey == collisionParent && n.NameLookupToken == record.NameLookupToken, ct))
