@@ -16,6 +16,14 @@ internal static class V8SequentialReplacementEndpoints
 {
     internal static void MapPrivateSequentialReplacement(this IEndpointRouteBuilder app, V8PinnedReadScope target, V8SlotSignerPin pin,
         Func<AppDbContext> open, IStorageProvider objects, bool explicitlyEnabled)
+        => MapCore(app, target, pin, open, objects, explicitlyEnabled, named: false);
+
+    internal static void MapPrivateNamedSequentialReplacement(this IEndpointRouteBuilder app, V8PinnedReadScope target,
+        V8SlotSignerPin pin, Func<AppDbContext> open, IStorageProvider objects, bool explicitlyEnabled)
+        => MapCore(app, target, pin, open, objects, explicitlyEnabled, named: true);
+
+    private static void MapCore(IEndpointRouteBuilder app, V8PinnedReadScope target, V8SlotSignerPin pin,
+        Func<AppDbContext> open, IStorageProvider objects, bool explicitlyEnabled, bool named)
     {
         if (!explicitlyEnabled) return;
         if (target is not { ContentGeneration: >= 2, File: { } file }
@@ -91,23 +99,31 @@ internal static class V8SequentialReplacementEndpoints
                 }
             }
             await using var db = open();
-            return Results.Ok(await new V8SequentialCommittedStore(db, pin.UserId).PublishUnnamedReplacementAsync(intent, ct));
+            var publisher = new V8SequentialCommittedStore(db, pin.UserId);
+            return Results.Ok(named ? await publisher.PublishNamedReplacementAsync(intent, ct)
+                : await publisher.PublishUnnamedReplacementAsync(intent, ct));
         });
         api.MapGet("/current", async Task<IResult> (CancellationToken ct) =>
         {
             await using var db = open();
-            var current = await new V8SequentialCommittedReadService(db).DescribeOwnAsync(target, pin, ct);
+            var current = await DescribeCurrentAsync(db, ct);
             return current is null ? Results.NotFound() : Results.Ok(current);
         });
         api.MapGet("/current/{ordinal:int}", async Task<IResult> (int ordinal, CancellationToken ct) =>
         {
             await using var db = open();
-            var current = await new V8SequentialCommittedReadService(db).DescribeOwnAsync(target, pin, ct);
+            var current = await DescribeCurrentAsync(db, ct);
             if (current is null || ordinal < 0 || ordinal >= current.Objects.Count) return Results.NotFound();
             var payload = await objects.ReadAsync(V8SequentialStagingService.ObjectKey(current.Reservation, ordinal), ct);
             return payload is null || payload.Length != current.Objects[ordinal].CiphertextLength
                 ? Results.NotFound() : Results.Bytes(payload, "application/octet-stream");
         });
+        Task<V8SequentialCommitIntent?> DescribeCurrentAsync(AppDbContext db, CancellationToken ct)
+        {
+            var reader = new V8SequentialCommittedReadService(db);
+            return named ? reader.DescribeNamedOwnAsync(target, pin, ct) : reader.DescribeOwnAsync(target, pin, ct);
+        }
+
         async Task<V8SequentialReservation?> LoadBoundAsync(AppDbContext db, Guid save, CancellationToken ct)
         {
             var row = await V8SequentialCommitBinding.FindAdmissionAsync(db, target.File, save, ct);
@@ -121,7 +137,7 @@ internal static class V8SequentialReplacementEndpoints
         async Task<bool> HasExactCommittedAsync(V8SequentialCommitIntent supplied, CancellationToken ct)
         {
             await using var db = open();
-            var current = await new V8SequentialCommittedReadService(db).DescribeOwnAsync(target, pin, ct);
+            var current = await DescribeCurrentAsync(db, ct);
             return current is not null && CryptographicOperations.FixedTimeEquals(
                 V8SequentialCommitBinding.Digest(current),
                 V8SequentialCommitBinding.Digest(V8SequentialCommitBinding.Snapshot(supplied)));

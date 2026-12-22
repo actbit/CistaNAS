@@ -1,4 +1,4 @@
-name: Hosted Win32 portrait orientation
+name: Hosted Win32 displayed viewport orientation
 on:
   push:
     branches: [qa/windows-native-portrait-video]
@@ -11,7 +11,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          ref: 2b65d0400ea05b6ee299e783318d15db8f322d58
+          ref: 6a603eed0834886523997c0d40b7b9d291cbe299
           persist-credentials: false
       - uses: actions/setup-dotnet@a98b56852c35b8e3190ac28c8c2271da59106c68
         with:
@@ -20,7 +20,7 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          if ((git rev-parse HEAD).Trim() -ne '2b65d0400ea05b6ee299e783318d15db8f322d58') { throw 'Wrong product revision' }
+          if ((git rev-parse HEAD).Trim() -ne '6a603eed0834886523997c0d40b7b9d291cbe299') { throw 'Wrong product revision' }
           if (-not (Get-Command ffmpeg -ErrorAction SilentlyContinue)) {
             choco install ffmpeg --yes --no-progress
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
@@ -50,14 +50,14 @@ jobs:
           {
               private const string ClipName="synthetic.mp4";
               private static byte[] _clip=[];
-              private static string _snapshot="";
+              private static string _role="";
               [STAThread]
               public static int Main(string[] args)
               {
                   if (args.Length!=2 || !OperatingSystem.IsWindows()) return 2;
                   _clip=File.ReadAllBytes(args[0]);
-                  _snapshot=Path.GetFullPath(args[1]);
-                  if(File.Exists(_snapshot)) return 2;
+                  _role=args[1];
+                  if(_role is not ("landscape" or "portrait" or "tagged")) return 2;
                   DesktopVideoRuntime.PrepareWindowing();
                   return AppBuilder.Configure<NativeViewerSmokeApp>().UsePlatformDetect().StartWithClassicDesktopLifetime([]);
               }
@@ -88,15 +88,27 @@ jobs:
                           Click(window,"開く");
                           await WaitAsync(()=>surface.ObservePlayback() is { State:VLCState.Playing,HasNativeSurface:true,DisplayedPictures:>2 }
                               && model.Video is { CanRead:true } && handler.RangeRequests>0,"show native video frames",ct,()=>error);
-                          if(player is null||!player.TakeSnapshot(0,_snapshot,0,0))throw new InvalidOperationException("Native output snapshot unavailable");
-                          await WaitAsync(()=>File.Exists(_snapshot)&&new FileInfo(_snapshot).Length>128,"capture actual native output",ct,()=>error);
+                          window.Activate();
+                          if(player is null || player.Hwnd==IntPtr.Zero
+                              || window.TryGetPlatformHandle()?.Handle is not { } appWindow)
+                              throw new InvalidOperationException("No native viewport handle");
+                          await WaitAsync(()=>GetForegroundWindow()==appWindow,"foreground fixture window",ct,()=>error);
+                          var measured=await Task.Run(()=>MeasureFixtureViewport(appWindow,player.Hwnd,ct),ct);
+                          Console.WriteLine($"DISPLAYED_VIEWPORT role={_role} width={measured.w} height={measured.h} aspect={measured.ratio.ToString("F3",System.Globalization.CultureInfo.InvariantCulture)} order={measured.order}");
+                          double expectedAspect=_role=="landscape"?160d/90d:90d/160d;
+                          string expectedOrder=_role=="landscape"?"0,1,2,3":"1,3,0,2";
+                          if (Math.Abs(measured.ratio-expectedAspect)>0.09 || measured.order!=expectedOrder)
+                          {
+                              Console.WriteLine($"VIEWPORT_ORIENTATION_MISMATCH role={_role}");
+                              throw new InvalidOperationException("Actual displayed viewport orientation did not match generated fiducials");
+                          }
                           var shown=surface.ObservePlayback()!.Value;
                           var source=model.Video!;
                           window.Close();
                           await surface.NativePlaybackStopped.WaitAsync(ct);
                           if(source.CanRead || surface.ObservePlayback() is not null || error is not null)
                               throw new InvalidOperationException("Native source not released");
-                          Console.WriteLine($"NATIVE_RENDERED_SNAPSHOT frames={shown.DisplayedPictures} rangeGets={handler.RangeRequests}");
+                          Console.WriteLine($"PASS_MEDIA_228_VIEWPORT role={_role} frames={shown.DisplayedPictures} rangeGets={handler.RangeRequests}");
                           code=0;
                       }
                       catch(Exception ex){Console.Error.WriteLine(ex);}
@@ -110,6 +122,81 @@ jobs:
                   base.OnFrameworkInitializationCompleted();
               }
           
+              [StructLayout(LayoutKind.Sequential)]
+              private struct Rectangle
+              {
+                  internal int Left, Top, Right, Bottom;
+              }
+          
+              [StructLayout(LayoutKind.Sequential)]
+              private readonly struct Coordinates(int x, int y)
+              {
+                  private readonly int _x=x, _y=y;
+              }
+          
+              [DllImport("user32.dll")] private static extern nint GetForegroundWindow();
+              [DllImport("user32.dll")] [return: MarshalAs(UnmanagedType.Bool)]
+              private static extern bool GetWindowRect(nint hwnd,out Rectangle rect);
+              [DllImport("user32.dll")] private static extern uint GetWindowThreadProcessId(nint hwnd,out uint pid);
+              [DllImport("user32.dll")] private static extern nint WindowFromPoint(Coordinates point);
+              [DllImport("user32.dll")] private static extern nint GetDC(nint hwnd);
+              [DllImport("user32.dll")] private static extern int ReleaseDC(nint hwnd,nint hdc);
+              [DllImport("gdi32.dll")] private static extern uint GetPixel(nint hdc,int x,int y);
+          
+              private static (int w,int h,double ratio,string order) MeasureFixtureViewport(nint appWindow,nint child,CancellationToken ct)
+              {
+                  bool IsFixture(nint handle) => handle!=0 && GetWindowThreadProcessId(handle,out uint pid)!=0 && pid==(uint)Environment.ProcessId;
+                  if(!IsFixture(appWindow)||!IsFixture(child)||GetForegroundWindow()!=appWindow
+                      ||!GetWindowRect(child,out var rect)||rect.Right-rect.Left<90||rect.Bottom-rect.Top<90)
+                      throw new InvalidOperationException("Fixture child is not exclusively visible; no screen sampling");
+                  nint dc=GetDC(0);
+                  if(dc==0)throw new InvalidOperationException("Hosted viewport DC not available");
+                  try
+                  {
+                      int width=rect.Right-rect.Left,height=rect.Bottom-rect.Top;
+                      int minX=int.MaxValue,maxX=int.MinValue,minY=int.MaxValue,maxY=int.MinValue;
+                      int[][] palette=[[255,0,0],[0,128,0],[0,0,255],[255,255,0]];
+                      int CountColor(int x,int y)
+                      {
+                          // Never read another window or any pixel outside the fixture's video viewport.
+                          if(GetForegroundWindow()!=appWindow || x<rect.Left || x>=rect.Right || y<rect.Top || y>=rect.Bottom
+                              ||!IsFixture(WindowFromPoint(new(x,y))))
+                              return -1;
+                          uint color=GetPixel(dc,x,y);
+                          if(color==0xffffffff)return -1;
+                          int r=(int)(color&255),g=(int)((color>>8)&255),b=(int)((color>>16)&255);
+                          int best=-1,dist=9500;
+                          for(int i=0;i<palette.Length;i++)
+                          {
+                              var p=palette[i];int dr=r-p[0],dg=g-p[1],db=b-p[2];
+                              int d=dr*dr+dg*dg+db*db;
+                              if(d<dist){dist=d;best=i;}
+                          }
+                          if(Math.Max(r,Math.Max(g,b))-Math.Min(r,Math.Min(g,b))<70)return -1;
+                          return best;
+                      }
+                      int stepX=Math.Max(2,width/80),stepY=Math.Max(2,height/80),samples=0;
+                      for(int y=rect.Top+stepY/2;y<rect.Bottom;y+=stepY)
+                      {
+                          ct.ThrowIfCancellationRequested();
+                          for(int x=rect.Left+stepX/2;x<rect.Right;x+=stepX)
+                          {
+                              if(CountColor(x,y)<0)continue;
+                              samples++;minX=Math.Min(minX,x);maxX=Math.Max(maxX,x);minY=Math.Min(minY,y);maxY=Math.Max(maxY,y);
+                          }
+                      }
+                      if(samples<200||maxX-minX<40||maxY-minY<40)
+                          throw new InvalidOperationException("Hosted native surface is not readable as fixture rendered colors");
+                      int w=maxX-minX+stepX,h=maxY-minY+stepY;
+                      int[] colors=[CountColor(minX+w/4,minY+h/4),CountColor(minX+3*w/4,minY+h/4),
+                          CountColor(minX+w/4,minY+3*h/4),CountColor(minX+3*w/4,minY+3*h/4)];
+                      if(colors.Distinct().Count()!=4||colors.Any(c=>c<0))
+                          throw new InvalidOperationException("No readable unique fixture fiducials in viewport");
+                      return (w,h,(double)w/h,string.Join(",",colors));
+                  }
+                  finally { _=ReleaseDC(0,dc); }
+              }
+
               private static void Click(Window window, string text)
               {
                   var button = window.GetVisualDescendants().OfType<Button>()
@@ -186,32 +273,10 @@ jobs:
           Write-Output 'MEDIA_228_FIXTURE_ORIENTATION_CONTROL_VERIFIED'
           dotnet build CistaNAS.Viewer.SmokeTests -c Release
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          $outputs=@()
-          foreach ($clip in @($land,$portrait,$tagged)) {
-             $shot = "$clip.png"
-             dotnet run --project CistaNAS.Viewer.SmokeTests -c Release --no-build -- $clip $shot
-             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-             $dims=(ffprobe -v error -select_streams v:0 -show_entries stream=width,height -of json $shot | Out-String | ConvertFrom-Json).streams[0]
-             ffmpeg -hide_banner -loglevel error -y -i $shot -vf 'scale=2:2:flags=area' -pix_fmt rgb24 -frames:v 1 -f rawvideo "$shot.rgb"
-             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-             $rgb=[IO.File]::ReadAllBytes("$shot.rgb")
-             if ($rgb.Length -ne 12) { throw 'Unexpected snapshot samples' }
-             $colors=@(@(255,0,0),@(0,128,0),@(0,0,255),@(255,255,0))
-             $quadrants = for ($q=0;$q -lt 4;$q++) {
-                $scores = for ($c=0;$c -lt $colors.Count;$c++) {
-                    $z=0; for ($i=0;$i -lt 3;$i++) { $z += [Math]::Pow([int]$rgb[3*$q+$i]-[int]$colors[$c][$i],2) }
-                    [PSCustomObject]@{Index=$c;Score=$z}
-                }
-                $nearest=$scores | Sort-Object Score | Select-Object -First 1
-                if ($nearest.Score -gt 12500) { throw 'Snapshot pixel not close to expected palette' }
-                $nearest.Index
-             }
-             $sequence=$quadrants -join ','
-             Write-Output "RENDERED_QUADRANTS $(Split-Path -Leaf $clip) $($dims.width)x$($dims.height) $sequence"
-             $outputs+=@([PSCustomObject]@{Width=$dims.width;Height=$dims.height;Sequence=$sequence})
+          $failed=0
+          foreach($item in @(@{File=$land;Role='landscape'},@{File=$portrait;Role='portrait'},@{File=$tagged;Role='tagged'})) {
+             dotnet run --project CistaNAS.Viewer.SmokeTests -c Release --no-build -- $item.File $item.Role
+             if ($LASTEXITCODE -ne 0) { Write-Output "VIEWPORT_FAILED $($item.Role)"; $failed++ }
           }
-          if ($outputs[0].Width -le $outputs[0].Height -or $outputs[0].Sequence -ne '0,1,2,3') { throw 'Landscape render control unexpected' }
-          foreach ($item in @($outputs[1],$outputs[2])) {
-             if ($item.Width -ge $item.Height -or [Math]::Abs(($item.Width/$item.Height)-0.5625) -gt 0.015 -or $item.Sequence -ne '1,3,0,2') { throw 'Incorrect portrait aspect ratio or quadrant order' }
-          }
-          Write-Output 'PASS_MEDIA_228_NATIVE_WIN32_RENDER_ORIENTATION_AND_ASPECT'
+          if ($failed -ne 0) { throw 'One or more actual viewport checks failed' }
+          Write-Output 'PASS_MEDIA_228_WIN32_DISPLAYED_VIEWPORT_ORIENTATION_AND_ASPECT'

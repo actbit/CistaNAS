@@ -66,7 +66,7 @@ internal sealed class V8NamespaceReadService(AppDbContext db, IStorageProvider s
                 && (f.InitialNameSha256 != null || f.InitialNameSaveId != null || f.InitialNameGeneration != null))
             .OrderBy(f => f.FileId).Take(V8NamespaceProjection.MaxEntries + 1)
             .Select(f => new { f.FileId, f.KeyEpoch, f.Generation, f.InitialNameSaveId,
-                f.InitialNameGeneration, f.InitialNameSha256 }).ToArrayAsync(ct);
+                f.InitialNameGeneration, f.InitialNameSha256, f.ObjectManifest }).ToArrayAsync(ct);
         if (expected.Length > V8NamespaceProjection.MaxEntries
             || expected.Any(f => f.KeyEpoch != epoch || f.InitialNameSaveId is null || f.InitialNameSaveId == Guid.Empty
                 || f.InitialNameGeneration != 1 || f.InitialNameSha256 is not { Length: 32 }
@@ -90,7 +90,7 @@ internal sealed class V8NamespaceReadService(AppDbContext db, IStorageProvider s
             return null;
         var history = renamed.ToDictionary(r => r.NodeId);
         V8ContactIdentityCard? historyOwner = null;
-        if (history.Count > 0 || unlinked.Length > 0)
+        if (history.Count > 0 || unlinked.Length > 0 || expected.Any(f => V8SequentialMarker.IsNamed(f.ObjectManifest)))
         {
             var identity = await db.V8SigningIdentities.AsNoTracking().SingleOrDefaultAsync(
                 i => i.DeploymentId == deployment && i.UserId == volumeScope.OwnerId, ct);
@@ -152,6 +152,33 @@ internal sealed class V8NamespaceReadService(AppDbContext db, IStorageProvider s
                     && r.OwnerId == volumeScope.OwnerId && r.SaveId == m.OperationId
                     && r.CompletedGeneration == m.ContentGeneration && r.ExpectedGeneration == m.ContentGeneration - 1, ct))
                 return null;
+            if (V8SequentialMarker.IsNamed(initial.ObjectManifest))
+            {
+                // Keep the complete slot authorization and current named receipt
+                // in this existing snapshot. A legacy parse failure is no grant.
+                if (historyOwner is null || record.Mutation.NodeRevision != 1
+                    || !V8SequentialMarker.TryRead(initial.ObjectManifest, out var save, out long markerGeneration, out _)
+                    || markerGeneration != generation) return null;
+                if (receiverSlot is { } sequentialSlot)
+                {
+                    var selected = await recipient.DescribeNamedSequentialAsync(scope, caller, sequentialSlot, generation, ct);
+                    if (selected is null) return null;
+                    verifiedRecipient = true;
+                    entries.Add(new(record, selected.OwnerProof, selected.EncryptedMetadata));
+                    continue;
+                }
+                var fileRow = await db.Set<V8FileDescriptorRecord>().AsNoTracking().SingleOrDefaultAsync(f =>
+                    f.DeploymentId == deployment && f.VolumeId == volume && f.FileId == file && f.KeyEpoch == epoch
+                    && f.Generation == generation, ct);
+                var fileReceipt = await db.Set<V8SaveOperationReceipt>().AsNoTracking().SingleOrDefaultAsync(r =>
+                    r.DeploymentId == deployment && r.VolumeId == volume && r.FileId == file && r.SaveId == save, ct);
+                var pin = new V8SlotSignerPin(volumeScope.OwnerId, historyOwner.Fingerprint);
+                if (fileRow is null || fileReceipt is null || await V8SequentialCommittedReadService.ValidateCommittedAsync(
+                    db, fileRow, fileReceipt, new(scope, generation), pin, historyOwner, ct, allowNamed: true) is not { } sequential)
+                    return null;
+                entries.Add(new(record, sequential.OwnerProof, sequential.EncryptedMetadata));
+                continue;
+            }
             V8FileDescriptor? descriptor;
             // Authenticates the complete roster and signed slot attachment once, inside the same
             // snapshot. All later descriptors share the same volume/epoch/owner and authorization.
