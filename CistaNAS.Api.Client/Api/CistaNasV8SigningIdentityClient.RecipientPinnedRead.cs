@@ -147,7 +147,8 @@ public sealed partial class CistaNasV8SigningIdentityClient
     /// descriptor response. The login lifetime must cover all reads.</summary>
     internal Task<V8PinnedFileReader> OpenRecipientPinnedFileAsync(V8ReceiverSlotsSession login,
         V8ReceivedKey received, V8PinnedReadScope expected, ReadOnlyMemory<byte> verifiedEncryptedMetadata,
-        ReadOnlySpan<byte> slotPassphrase, CancellationToken loginLifetime, CancellationToken ct = default)
+        ReadOnlySpan<byte> slotPassphrase, CancellationToken loginLifetime, CancellationToken ct = default,
+        bool allowAuthenticatedRamCache = false)
     {
         RequireReceiverScope(login);
         ArgumentNullException.ThrowIfNull(received);
@@ -162,7 +163,7 @@ public sealed partial class CistaNasV8SigningIdentityClient
         byte[] metadata = verifiedEncryptedMetadata.ToArray();
         byte[] key = OpenReceivedKey(login, received, slotPassphrase);
         string path = $"{ReceiverSlotsPath}/{received.Expected.SlotId:D}/volumes/{file.VolumeId:D}/files/{file.FileId:D}";
-        return OpenPinnedPathAsync(path, () => RequireReceiverScope(login), expected, metadata, key, loginLifetime, ct);
+        return OpenPinnedPathAsync(path, () => RequireReceiverScope(login), expected, metadata, key, loginLifetime, ct, allowAuthenticatedRamCache);
     }
 
     internal async Task<bool> RevalidateRecipientPinnedDescriptorAsync(V8ReceiverSlotsSession login,
