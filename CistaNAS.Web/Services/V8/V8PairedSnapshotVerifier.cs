@@ -216,11 +216,13 @@ internal static class V8PairedSnapshotVerifier
             {
                 // Only the independently pinned signed verifier understands this exact marker.
                 // No reinterpretation as legacy metadata and no skipping missing object references.
-                if (pinnedOwner is null || card is null || names.ContainsKey(file.FileId) || removed.ContainsKey(file.FileId)
+                bool named = V8SequentialMarker.IsNamed(file.ObjectManifest);
+                if (pinnedOwner is null || card is null || named != names.ContainsKey(file.FileId) || removed.ContainsKey(file.FileId)
                     || !generations.TryGetValue((file.FileId, file.Generation), out var sequentialReceipt)
                     || await V8SequentialCommittedReadService.ValidateCommittedAsync(db, file, sequentialReceipt,
-                        new(scope, file.Generation), pinnedOwner, card, ct) is not { } sequential)
+                        new(scope, file.Generation), pinnedOwner, card, ct, allowNamed: named) is not { } sequential)
                     throw new SnapshotRejection("V8 sequential descriptor does not match its committed ready receipt.");
+                if (named) names.Remove(file.FileId); // exact signed original verified under the same snapshot above
                 foreach (var reference in sequential.Objects)
                 {
                     bytes += reference.CiphertextLength;
