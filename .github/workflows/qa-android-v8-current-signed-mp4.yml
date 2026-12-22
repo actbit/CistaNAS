@@ -1,0 +1,793 @@
+name: Isolated Android V8 signed MP4 authenticated cache native proof
+on:
+  push:
+    branches: [qa/android-v8-current-signed-mp4]
+permissions:
+  contents: read
+jobs:
+  native-android:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 06264c96a266a8db4b1124b9da0e8ea95ddb7e90
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-dotnet@a98b56852c35b8e3190ac28c8c2271da59106c68
+        with:
+          global-json-file: global.json
+      - uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961
+        with:
+          distribution: microsoft
+          java-version: '21'
+      - name: Apply bounded candidate and provision Android SDK
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "06264c96a266a8db4b1124b9da0e8ea95ddb7e90"
+          test "$(git rev-parse HEAD^{tree})" = "c0a43471d8c3b991be211d0fce8f7b1b2fb0ccc6"
+          git diff --check
+          test -c /dev/kvm
+          sudo chgrp "$(id -gn)" /dev/kvm
+          sudo chmod g+rw /dev/kvm
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends libpulse0 libnss3 libxkbcommon-x11-0 libxcb-cursor0 ffmpeg
+          manager=$(find "$ANDROID_HOME/cmdline-tools" -type f -path '*/bin/sdkmanager' | sort -V | tail -n1)
+          test -x "$manager"
+          sdk_bin=$(dirname "$manager")
+          printf '%s\n' "$ANDROID_HOME/platform-tools" "$ANDROID_HOME/emulator" >> "$GITHUB_PATH"
+          "$manager" --sdk_root="$ANDROID_HOME" 'platform-tools' 'emulator' 'system-images;android-35;google_apis;x86_64'
+          export ANDROID_USER_HOME="$RUNNER_TEMP/android-receiver-user" ANDROID_AVD_HOME="$RUNNER_TEMP/android-receiver-avd"
+          mkdir -p "$ANDROID_USER_HOME" "$ANDROID_AVD_HOME"
+          printf 'ANDROID_USER_HOME=%s\nANDROID_AVD_HOME=%s\n' "$ANDROID_USER_HOME" "$ANDROID_AVD_HOME" >> "$GITHUB_ENV"
+          echo no | "$sdk_bin/avdmanager" create avd --force --name receiver_fixture -p "$ANDROID_AVD_HOME/receiver_fixture.avd" -k 'system-images;android-35;google_apis;x86_64'
+          test -s "$ANDROID_AVD_HOME/receiver_fixture.ini"
+          "$ANDROID_HOME/emulator/emulator" -list-avds | grep -Fx receiver_fixture
+          dotnet workload install android --skip-manifest-update
+      - name: Build disposable fixture runner and Android instrumented smoke
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          state="$RUNNER_TEMP/android-receiver"
+          mkdir -p "$state" CistaNAS.Mobile/Resources/raw CistaNAS.Mobile/Resources/xml .android-receiver-fixture
+          openssl req -x509 -newkey rsa:2048 -nodes -subj /CN=Cista-QA-Local-CA -addext 'basicConstraints=critical,CA:TRUE' -days 1 -keyout "$state/ca.key" -out "$state/ca.pem" 2>/dev/null
+          openssl req -new -newkey rsa:2048 -nodes -subj /CN=localhost -keyout "$state/leaf.key" -out "$state/leaf.csr" 2>/dev/null
+          printf 'subjectAltName=DNS:localhost,IP:127.0.0.1\nextendedKeyUsage=serverAuth\n' > "$state/leaf.ext"
+          openssl x509 -req -CA "$state/ca.pem" -CAkey "$state/ca.key" -CAcreateserial -days 1 -in "$state/leaf.csr" -out "$state/leaf.pem" -extfile "$state/leaf.ext"
+          cp "$state/ca.pem" CistaNAS.Mobile/Resources/raw/qa_fixture_ca.pem
+          cat > CistaNAS.Mobile/Resources/xml/qa_network_security.xml <<'XML'
+          <?xml version="1.0" encoding="utf-8"?>
+          <network-security-config>
+            <domain-config cleartextTrafficPermitted="false">
+              <domain includeSubdomains="false">localhost</domain>
+              <trust-anchors><certificates src="@raw/qa_fixture_ca" /></trust-anchors>
+            </domain-config>
+          </network-security-config>
+          XML
+          python3 - <<'PY'
+          from pathlib import Path
+          p=Path('CistaNAS.Mobile/AndroidManifest.xml')
+          t=p.read_text()
+          assert t.count('android:allowBackup')==1
+          p.write_text(t.replace('android:allowBackup','android:networkSecurityConfig="@xml/qa_network_security" android:allowBackup'))
+          p=Path('CistaNAS.Mobile/MainActivity.cs')
+          t=p.read_text()
+          assert t.count('base.OnCreate(savedInstanceState);')==1
+          p.write_text(t.replace('base.OnCreate(savedInstanceState);','base.OnCreate(savedInstanceState);\n        if (Intent?.GetBooleanExtra("qaNativeV8", false) == true)\n            Avalonia.Threading.Dispatcher.UIThread.Post(() => _ = Testing.QaV8Slot.RunAsync(this));'))
+          from pathlib import Path
+          p=Path("CistaNAS.Web/Program.cs")
+          s=p.read_text()
+          marker=("if (pairedOwner is null) builder.Services.AddCistaNasServices(cista);\n"
+                    "else builder.Services.AddDedicatedV8OwnerReads(cista, pairedOwner.Storage);")
+          assert s.count(marker)==1
+          # Only compiled by the isolated QA workflow. Nothing in this file is published to the product branch.
+          s=s.replace(marker,'''var qaEnabled = builder.Configuration.GetValue<bool>("V8StartupFixture:Enabled");
+          var qaSeed = builder.Configuration.GetValue<bool>("V8StartupFixture:Seed");
+          if (qaEnabled || qaSeed)
+          {
+              var qaRoot = Environment.GetEnvironmentVariable("CISTANAS_QA_STARTUP_ROOT");
+              if (!qaEnabled || !builder.Environment.IsEnvironment("V8StartupFixture")
+                  || cista.V8.DeploymentId == Guid.Empty || !cista.V8.EnrollmentEnabled
+                  || !cista.V8.ReceiverSlotManagementEnabled
+                  || !string.Equals(cista.Database.Provider, "sqlite", StringComparison.Ordinal)
+                  || !string.Equals(cista.Storage.Provider, "local", StringComparison.Ordinal)
+                  || !string.Equals(schemeMode, "https-redirect", StringComparison.Ordinal)
+                  || string.IsNullOrWhiteSpace(qaRoot) || !Path.IsPathFullyQualified(qaRoot)
+                  || !string.Equals(Path.GetFullPath(qaRoot), Path.GetFullPath(cista.DataRoot), StringComparison.Ordinal)
+                  || !File.Exists(Path.Combine(qaRoot, ".isolated-v8-startup-fixture"))
+                  || !string.Equals(cista.Database.ConnectionString, Path.Combine(qaRoot, "fixture.db"), StringComparison.Ordinal)
+                  || cista.Backup.Enabled)
+                  throw new InvalidOperationException("V8_STARTUP_FIXTURE_CONFIGURATION_REJECTED");
+              builder.WebHost.ConfigureKestrel(k => k.Listen(System.Net.IPAddress.Loopback, 25443, l => l.UseHttps()));
+          }
+          '''+marker+'''
+          if (qaEnabled)
+          {
+              builder.Services.AddScoped<CistaNAS.Web.Services.V8.V8VolumeBootstrap>();
+              builder.Services.AddScoped<CistaNAS.Web.Services.V8.V8SignedAttachmentService>();
+          }
+          ''')
+          observer="var app = builder.Build();"
+          assert s.count(observer)==1
+          s=s.replace(observer,observer+'''
+          if (qaEnabled)
+          {
+              // Observe response totals from outside the route/limiter; never log coordinates or headers.
+              app.Use(async (HttpContext request, RequestDelegate next) =>
+              {
+                  var path = request.Request.Path.Value;
+                  bool body = HttpMethods.IsGet(request.Request.Method)
+                      && path is not null && path.StartsWith("/api/v8/receiver-slots/", StringComparison.Ordinal)
+                      && path.Contains("/chunks/", StringComparison.Ordinal);
+                  try { await next(request); }
+                  finally
+                  {
+                      if (body) Console.WriteLine("QA_MP4_BODY_GET_STATUS " + request.Response.StatusCode);
+                  }
+              });
+          }
+          ''')
+          marker="app.MapConfiguredV8PasswordVault(cista.V8);"
+          assert s.count(marker)==1
+          s=s.replace(marker,marker+'''
+          if (qaEnabled)
+          {
+              // A single immutable local store is held across the seed and read-only restarts.
+              // Normal product dependency registration and protection settings remain unchanged.
+              var qaObjects = new LocalStorageProvider(Path.Combine(cista.DataRoot, "v8-startup-fixture-objects"),
+                  enableImmutableCreate: true);
+              app.MapV8OwnerVolumes(cista.V8.DeploymentId);
+              app.MapV8SlotDelivery(cista.V8.DeploymentId);
+              app.MapV8PinnedFileReads(cista.V8.DeploymentId, qaObjects);
+              app.MapV8NamespaceReads(cista.V8.DeploymentId, qaObjects);
+              if (qaSeed)
+                  app.MapV8NamedAdmittedFileWrites(cista.V8.DeploymentId, qaObjects);
+          }
+          ''')
+          p.write_text(s)
+          p=Path('CistaNAS.Mobile/Platform/StreamingViewerActivity.cs')
+          t=p.read_text()
+          marker='    private string? _id;'
+          assert t.count(marker)==1
+          t=t.replace(marker,'''    internal static bool QaV8VideoFixture;
+              internal static int QaV8VideoCompleted;
+              private static int _qaOpens;
+              private bool _qaRendering;
+          '''+marker)
+          marker='        _player = new MediaPlayer();'
+          assert t.count(marker)==1
+          t=t.replace(marker,marker+'''
+                  if (QaV8VideoFixture)
+                  {
+                      _player.Info += (_, info) =>
+                      {
+                          if ((int)info.What == 3) _qaRendering = true;
+                          Android.Util.Log.Info("CistaV8Qa", "QA_NATIVE_MEDIA_INFO " + (int)info.What);
+                      };
+                      _player.VideoSizeChanged += (_, _) => Android.Util.Log.Info("CistaV8Qa", "QA_NATIVE_VIDEO_SIZE");
+                  }
+          ''')
+          marker='            _prepared = true;'
+          assert t.count(marker)==1
+          t=t.replace(marker,marker+'''
+                      if (QaV8VideoFixture) Android.Util.Log.Info("CistaV8Qa", $"QA_NATIVE_PREPARED resumed={_resumed}");
+          ''')
+          marker='        _mediaFailed = true;'
+          assert t.count(marker)==1
+          t=t.replace(marker,marker+'''
+                  if (QaV8VideoFixture) Android.Util.Log.Info("CistaV8Qa", "QA_NATIVE_MEDIA_FAILED " + error.GetType().Name);
+          ''')
+          marker='        _destroyed = true;'
+          assert t.count(marker)==1
+          t=t.replace(marker,marker+'''
+                  if (QaV8VideoFixture) Android.Util.Log.Info("CistaV8Qa", $"QA_NATIVE_DESTROYED prepared={_prepared} cancelled={_content?.Cancellation.IsCancellationRequested}");
+          ''')
+          marker='        base.OnDestroy();'
+          assert t.count(marker)==1
+          t=t.replace(marker, '        if (QaV8VideoFixture) Android.Util.Log.Info("CistaV8Qa", $"QA_NATIVE_RELEASE_END pid={Android.OS.Process.MyPid()}");\n'+marker)
+          marker='                if (!_preparing) { _preparing = true; activity._player?.PrepareAsync(); }'
+          assert t.count(marker)==1
+          t=t.replace(marker,'''                if (!_preparing)
+                  {
+                      _preparing = true;
+                      if (QaV8VideoFixture) Android.Util.Log.Info("CistaV8Qa", "QA_PREPARE_ENTER");
+                      activity._player?.PrepareAsync();
+                      if (QaV8VideoFixture) Android.Util.Log.Info("CistaV8Qa", "QA_PREPARE_RETURN");
+                  }''')
+          marker='            activity.RunMediaAction(() =>'
+          assert t.count(marker)>=1
+          t=t.replace(marker,'''            if (QaV8VideoFixture) Android.Util.Log.Info("CistaV8Qa", "QA_NATIVE_SURFACE_READY");
+          '''+marker,1)
+          marker='        layout.AddView(_play);'
+          assert t.count(marker)==1
+          t=t.replace(marker,marker+'''
+              if (QaV8VideoFixture) _ = ExerciseFixtureMediaControlsAsync();
+          ''')
+          marker='    private void UpdatePosition()'
+          assert t.count(marker)==1
+          t=t.replace(marker,'''    private async Task ExerciseFixtureMediaControlsAsync()
+              {
+                  const string tag = "CistaV8Qa";
+                  int attempt = Interlocked.Increment(ref _qaOpens);
+                  using var stop = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+                  async Task Wait(Func<bool> condition)
+                  {
+                      while (!condition()) await Task.Delay(100, stop.Token);
+                  }
+                  using var qaHeartbeat = new Handler(Looper.MainLooper!);
+                  int qaTick = 0;
+                  using var qaClock = new System.Threading.Timer(_ =>
+                  {
+                      int tick = Interlocked.Increment(ref qaTick);
+                      if (tick > 8) return;
+                      Android.Util.Log.Info(tag, $"QA_TIMER attempt={attempt} tick={tick}");
+                      qaHeartbeat.Post(() => Android.Util.Log.Info(tag, $"QA_MAIN_PULSE attempt={attempt} tick={tick} prepared={_prepared} resumed={_resumed}"));
+                  }, null, TimeSpan.FromSeconds(3), TimeSpan.FromSeconds(4));
+                  string stage = "prepared";
+                  try
+                  {
+                      await Wait(() => _prepared && _qaRendering && _player is { IsPlaying: true, CurrentPosition: > 200 });
+                      if (_player is not { } player || _content is not { } content) throw new InvalidOperationException();
+                      if (player.VideoWidth != 160 || player.VideoHeight != 90 || player.Duration < 10000)
+                          throw new InvalidOperationException();
+                      Android.Util.Log.Info(tag, "NATIVE_MP4_VISIBLE_FRAMES_" + attempt);
+                      stage = "pause";
+                      if (!_play.PerformClick()) throw new InvalidOperationException();
+                      await Wait(() => !player.IsPlaying);
+                      int paused = player.CurrentPosition;
+                      await Task.Delay(400, stop.Token);
+                      if (Math.Abs(player.CurrentPosition-paused) > 1000) throw new InvalidOperationException();
+
+                      stage = "seekbar";
+                      if (_seek.Width <= 0 || !_seek.Enabled) throw new InvalidOperationException();
+                      float x = _seek.Width * .65f, y = _seek.Height / 2f;
+                      long tick = Android.OS.SystemClock.UptimeMillis();
+                      using var down = MotionEvent.Obtain(tick,tick,MotionEventActions.Down,x,y,0);
+                      using var up = MotionEvent.Obtain(tick,tick+100,MotionEventActions.Up,x,y,0);
+                      if (!_seek.DispatchTouchEvent(down) || !_seek.DispatchTouchEvent(up)) throw new InvalidOperationException();
+                      await Wait(() => player.CurrentPosition > paused + 5000);
+                      stage = "resume";
+                      if (!_play.PerformClick()) throw new InvalidOperationException();
+                      await Wait(() => player.IsPlaying);
+                      Android.Util.Log.Info(tag, "NATIVE_MP4_PAUSE_SEEK_RESUME_" + attempt);
+
+                      stage = "close-and-dispose";
+                      if (attempt == 2) CistaNAS.Mobile.App.Services!.ClearSession();
+                      await Wait(() => _destroyed && content.Cancellation.IsCancellationRequested);
+                      byte[] sink = new byte[1];
+                      try { _ = await content.ReadAsync(0, sink); throw new InvalidOperationException(); }
+                      catch (System.OperationCanceledException) { }
+                      catch (ObjectDisposedException) { }
+                      Android.Util.Log.Info(tag, attempt == 1 ? "NATIVE_MP4_CLOSE_DISPOSES" : "NATIVE_MP4_LOGOUT_DISPOSES");
+                      Volatile.Write(ref QaV8VideoCompleted, attempt);
+                      if (attempt == 2) Android.Util.Log.Info(tag, "PASS Android native signed MP4");
+                  }
+                  catch (Exception ex)
+                  {
+                      Android.Util.Log.Info(tag,
+                          $"QA_NATIVE_DIAG prepared={_prepared} resumed={_resumed} failed={_mediaFailed} destroyed={_destroyed} rendered={_qaRendering} cancelled={_content?.Cancellation.IsCancellationRequested}");
+                      if (_prepared && !_destroyed && _player is { } player)
+                          try { Android.Util.Log.Info(tag, $"QA_NATIVE_PROGRESS playing={player.IsPlaying} time={player.CurrentPosition} length={player.Duration}"); } catch { }
+                      Android.Util.Log.Error(tag,"FAIL mp4-" + stage + " " + ex.GetType().Name);
+                  }
+              }
+
+          '''+marker)
+          p.write_text(t)
+          p=Path('CistaNAS.Mobile/Platform/StreamingMediaDataSource.cs')
+          t=p.read_text()
+          marker='    public override long Size => content.Length;'
+          assert t.count(marker)==1
+          t=t.replace(marker,'    private int _qaReads;\n'+marker)
+          marker='            int read = content.ReadNativeMediaAsync'
+          assert t.count(marker)==1
+          t=t.replace(marker,'''            int qa = StreamingViewerActivity.QaV8VideoFixture ? Interlocked.Increment(ref _qaReads) : 0;
+                      if (qa is > 0 and <= 8) Android.Util.Log.Info("CistaV8Qa", $"QA_NATIVE_READ_BEGIN index={qa} bytes={size}");
+          '''+marker)
+          marker='            return read == 0 && size > 0 ? -1 : read;'
+          assert t.count(marker)==1
+          t=t.replace(marker,'''            if (qa is > 0 and <= 8) Android.Util.Log.Info("CistaV8Qa", $"QA_NATIVE_READ_RETURN index={qa} bytes={read}");
+          '''+marker)
+          p.write_text(t)
+          # Fixture diagnostics only: retain existing error/control/disposal behavior.
+          def qa_edit(path, changes):
+              p=Path(path)
+              t=p.read_text()
+              for key, val in changes:
+                  assert t.count(key)==1, key
+                  t=t.replace(key,val)
+              p.write_text(t)
+          qa_edit('CistaNAS.Mobile/Platform/StreamingViewerActivity.cs', [
+              ('    private string? _id;', '''    private int _qaAttempt;
+              internal static int QaCurrentAttempt => Volatile.Read(ref _qaOpens);
+              private bool _qaFirstPosition = true;
+              private void QaTrace(string stage)
+              {
+                  if (QaV8VideoFixture)
+                      Android.Util.Log.Info("CistaV8Qa", $"QA_ORIGIN attempt={_qaAttempt} t={Android.OS.SystemClock.UptimeMillis()} {stage}");
+              }
+              private string? _id;'''),
+              ('        _player = new MediaPlayer();','''        if (QaV8VideoFixture) _qaAttempt=Interlocked.Increment(ref _qaOpens);
+                  QaTrace("open-media");
+                  _player = new MediaPlayer();'''),
+              ('int attempt = Interlocked.Increment(ref _qaOpens);','int attempt = _qaAttempt;'),
+              ('MediaFailed(new IOException("ファイルを読み取れませんでした。接続を確認してください。"))','MediaFailed(new IOException("ファイルを読み取れませんでした。接続を確認してください。"), "source-read")'),
+              ('            e.Handled = true;','''            QaTrace($"native-error what={(int)e.What} extra={(int)e.Extra} prepared={_prepared} resumed={_resumed}");
+                  e.Handled = true;'''),
+              ('MediaFailed(new IOException("この動画・音声を再生できませんでした。形式と接続を確認してください。"));','MediaFailed(new IOException("この動画・音声を再生できませんでした。形式と接続を確認してください。"), "native-error");'),
+              ('                _seek.Enabled = _player.Duration > 0;', '''                QaTrace("prepared-duration-enter");
+                      _seek.Enabled = _player.Duration > 0;
+                      QaTrace("prepared-duration-return");'''),
+              ('if (_resumed) { _player.Start(); _play.Text = "一時停止"; }','if (_resumed) { QaTrace("prepared-start-enter"); _player.Start(); QaTrace("prepared-start-return"); _play.Text = "一時停止"; }'),
+              ('                UpdatePosition();\n            });','''                QaTrace("prepared-update-enter");
+                      UpdatePosition();
+                      QaTrace("prepared-update-return");
+                  }, "prepared-continuation");'''),
+              ('        RunMediaAction(() =>\n        {\n            int duration = _player.Duration;', '''        bool tracePosition = _qaFirstPosition;
+                  _qaFirstPosition = false;
+                  RunMediaAction(() =>
+                  {
+                      if (tracePosition) QaTrace("position-duration-enter");
+                      int duration = _player.Duration;
+                      if (tracePosition) QaTrace("position-duration-return");'''),
+              ('        });\n        if (_prepared && !_mediaFailed) _positionHandler','        }, "position-update");\n        if (_prepared && !_mediaFailed) _positionHandler'),
+              ('private void RunMediaAction(Action action)','private void RunMediaAction(Action action, string origin = "other-ui-operation")'),
+              ('catch (Exception ex) { MediaFailed(ex); }','catch (Exception ex) { QaTrace($"managed-catch origin={origin} kind={ex.GetType().Name}"); MediaFailed(ex, origin); }'),
+              ('private void MediaFailed(Exception error)','private void MediaFailed(Exception error, string origin)'),
+              ('        _mediaFailed = true;', '''        QaTrace($"first-failure origin={origin} exception={error.GetType().Name}");
+                  _mediaFailed = true;'''),
+          ])
+          qa_edit('CistaNAS.Mobile/Platform/StreamingMediaDataSource.cs', [
+              ('    private int _qaReads;', '    private int _qaReads, _qaCompleted;\n    private readonly int _qaSourceAttempt=StreamingViewerActivity.QaCurrentAttempt;'),
+              ('        if (buffer is null) throw new Java.IO.IOException("読み取りバッファがありません。");', '''        if (buffer is null)
+                  {
+                      if (StreamingViewerActivity.QaV8VideoFixture)
+                          Android.Util.Log.Info("CistaV8Qa", $"QA_SOURCE_CATCH attempt={_qaSourceAttempt} kind=null-buffer request={size} done={_qaCompleted} t={Android.OS.SystemClock.UptimeMillis()}");
+                      throw new Java.IO.IOException("読み取りバッファがありません。");
+                  }'''),
+              ('            return read == 0 && size > 0 ? -1 : read;','''            if (StreamingViewerActivity.QaV8VideoFixture) Interlocked.Increment(ref _qaCompleted);
+                      return read == 0 && size > 0 ? -1 : read;'''),
+              ('        catch (Exception)\n        {','''        catch (Exception ex)
+                  {
+                      if (StreamingViewerActivity.QaV8VideoFixture)
+                      {
+                          string category = ex switch
+                          {
+                              OperationCanceledException => "cancelled",
+                              ObjectDisposedException => "disposed",
+                              EndOfStreamException => "short-read",
+                              ArgumentException => "argument",
+                              System.Net.Http.HttpRequestException http => "http-" + (int?)http.StatusCode,
+                              _ => ex.GetType().Name
+                          };
+                          Android.Util.Log.Info("CistaV8Qa",
+                              $"QA_SOURCE_CATCH attempt={_qaSourceAttempt} kind={category} request={size} started={_qaReads} done={_qaCompleted} cancelled={content.Cancellation.IsCancellationRequested} t={Android.OS.SystemClock.UptimeMillis()}");
+                      }'''),
+              ('    public override void Close() => content.Dispose();','''    public override void Close()
+              {
+                  if (StreamingViewerActivity.QaV8VideoFixture)
+                      Android.Util.Log.Info("CistaV8Qa",
+                          $"QA_SOURCE_CLOSE attempt={_qaSourceAttempt} started={_qaReads} done={_qaCompleted} cancelled={content.Cancellation.IsCancellationRequested} t={Android.OS.SystemClock.UptimeMillis()}");
+                  content.Dispose();
+              }'''),
+          ])
+          PY
+          cat > CistaNAS.Mobile/QaV8Slot.cs <<'CS'
+          using System.Text.Json;
+          using Avalonia;
+          using Avalonia.Automation.Peers;
+          using Avalonia.Controls;
+          using Avalonia.Controls.ApplicationLifetimes;
+          using Avalonia.Threading;
+          using Avalonia.VisualTree;
+          using CistaNAS.Mobile.Core.ViewModels;
+          using CistaNAS.Mobile.Views;
+
+          namespace CistaNAS.Mobile.Testing;
+
+          internal static class QaV8Slot
+          {
+              public static async Task RunAsync(MainActivity activity)
+              {
+                  const string tag = "CistaV8Qa";
+                  string stage = "start";
+                  try
+                  {
+                      using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(155));
+                      var directory=activity.FilesDir?.AbsolutePath ?? throw new InvalidOperationException();
+                      try { using var claim=System.IO.File.Open(Path.Combine(directory,"qa-current-mp4-claimed"),FileMode.CreateNew); }
+                      catch(IOException) { Android.Util.Log.Info(tag,"QA_REENTRY_REFUSED"); return; }
+                      Android.Util.Log.Info(tag,$"QA_INITIAL_PID {Android.OS.Process.MyPid()}");
+                      async Task Wait(Func<bool> predicate)
+                      {
+                          while (!predicate()) await Task.Delay(100,timeout.Token);
+                      }
+                      void Check(bool ok) { if(!ok)throw new InvalidOperationException(); }
+                      string Input(string key) => activity.Intent?.GetStringExtra(key) ?? throw new InvalidOperationException();
+                      var config = JsonDocument.Parse(Convert.FromBase64String(Input("qaPublic")));
+                      string card = config.RootElement.GetProperty("owner").GetRawText();
+                      string expectedOwner = config.RootElement.GetProperty("owner").GetProperty("userId").GetString()!;
+                      await Wait(() => App.Services is not null && Avalonia.Application.Current?.ApplicationLifetime is ISingleViewApplicationLifetime);
+                      var services = App.Services!;
+                      var lifetime = (ISingleViewApplicationLifetime)Avalonia.Application.Current!.ApplicationLifetime!;
+                      stage = "actual-https-login";
+                      services.Session.ConfigureServer("https://localhost:25443/");
+                      services.Session.SetToken(await services.Session.Api.LoginAsync("admin", Input("qaAccount")));
+                      stage = "receiver-screen";
+                      var vm = new V8ReceiverSlotsViewModel(services);
+                      services.Navigation.NavigateToRoot(vm);
+                      V8ReceiverSlotsView? view = null;
+                      await Wait(() =>
+                      {
+                          view = lifetime.MainView!.GetVisualDescendants().OfType<V8ReceiverSlotsView>().SingleOrDefault();
+                          return view?.IsEffectivelyVisible == true && vm.Available && !vm.IsBusy;
+                      });
+                      Check(TopLevel.GetTopLevel(view!)?.TryGetPlatformHandle()?.Handle is { } handle && handle != IntPtr.Zero);
+                      void Click(string label)
+                      {
+                          var b = view!.GetVisualDescendants().OfType<Avalonia.Controls.Button>().Single(x => Equals(x.Content,label));
+                          Check(b.IsEffectivelyVisible && b.IsEffectivelyEnabled);
+                          b.BringIntoView();
+                          new ButtonAutomationPeer(b).Invoke();
+                      }
+                      stage = "self-pin";
+                      vm.SelfDeployment = config.RootElement.GetProperty("deployment").GetGuid().ToString("D");
+                      vm.SelfAccount = config.RootElement.GetProperty("user").GetString()!;
+                      vm.SelfFingerprint = config.RootElement.GetProperty("fingerprint").GetString()!;
+                      Click("自分の署名 ID を確認");
+                      await Wait(() => vm.IsBound && vm.SlotListReady && !vm.IsBusy);
+                      var slot = config.RootElement.GetProperty("slotId").GetGuid();
+                      var volume = config.RootElement.GetProperty("volumeId").GetGuid().ToString("D");
+                      Check(vm.Slots.Single().SlotId == slot);
+                      Check(vm.ReceivedVolumes.Count == 0 && vm.CertifiedReceivedVolume.Length == 0);
+
+                      stage = "explicit-refresh";
+                      Click("このスロットの受信候補");
+                      await Wait(() => !vm.IsBusy && vm.ReceivedVolumes.Count == 1);
+                      var list = view!.GetVisualDescendants().OfType<ListBox>().Single(x => ReferenceEquals(x.ItemsSource,vm.ReceivedVolumes));
+                      list.BringIntoView();
+                      Check(list.IsEffectivelyVisible && list.Items.Count == 1);
+                      await Wait(() => list.GetVisualDescendants().OfType<TextBlock>()
+                          .Any(x => x.IsEffectivelyVisible && x.Text == volume));
+                      list.SelectedIndex = 0;
+                      await Wait(() => vm.HasSelectedReceivedVolume);
+                      Check(vm.SelectedReceivedVolume?.VolumeId.ToString("D") == volume);
+                      Android.Util.Log.Info(tag,"RECEIVED_ROW_VISIBLE_AND_SELECTED");
+
+                      var owner = config.RootElement.GetProperty("owner");
+                      var fields = view.GetVisualDescendants().OfType<TextBox>().ToArray();
+                      var cardBox = fields.Single(x => x.PlaceholderText == "所有者の公開カード（JSON）");
+                      var ownerBox = fields.Single(x => x.PlaceholderText == "別経路で確認済みの所有者 ID");
+                      var pinBox = fields.Single(x => x.PlaceholderText == "別経路で確認済みの署名指紋");
+                      Check(cardBox.IsEffectivelyVisible && ownerBox.IsEffectivelyVisible && pinBox.IsEffectivelyVisible);
+                      cardBox.Text = card;
+                      ownerBox.Text = expectedOwner;
+                      string expectedPin = owner.GetProperty("fingerprint").GetString()!;
+                      pinBox.Text = (expectedPin[0]=='F' ? "E" : "F") + expectedPin[1..];
+                      await Wait(() => vm.ReceivedOwnerFingerprint == pinBox.Text);
+                      stage = "wrong-full-fingerprint";
+                      Click("受信候補の署名を照合");
+                      await Wait(() => !vm.IsBusy && vm.ReceivedStatus.Contains("一致しません",StringComparison.Ordinal));
+                      Check(vm.CertifiedReceivedVolume.Length == 0);
+                      Check(view.GetVisualDescendants().OfType<TextBlock>().Any(x =>
+                          x.IsEffectivelyVisible && x.Text?.Contains("一致しません",StringComparison.Ordinal) == true));
+                      Android.Util.Log.Info(tag,"WRONG_FULL_PIN_REJECTED_VISIBLE");
+
+                      stage = "correct-full-fingerprint";
+                      pinBox.Text = expectedPin;
+                      await Wait(() => vm.ReceivedOwnerFingerprint == expectedPin);
+                      Click("受信候補の署名を照合");
+                      await Wait(() => !vm.IsBusy && vm.CertifiedReceivedVolume.Contains(volume,StringComparison.Ordinal));
+                      Check(view.GetVisualDescendants().OfType<SelectableTextBlock>().Any(x =>
+                          x.IsEffectivelyVisible && x.Text?.Contains("署名照合済み（未解錠）",StringComparison.Ordinal) == true
+                          && x.Text.Contains(volume,StringComparison.Ordinal)));
+                      Android.Util.Log.Info(tag,"CORRECT_FULL_PIN_VERIFIED_STILL_LOCKED");
+
+                      stage = "signed-names-manual-slot";
+                      const string expectedName="cista-signed-test-pattern.mp4";
+                      var nameBox=view.GetVisualDescendants().OfType<TextBox>().Single(t=>t.PlaceholderText=="受け取り専用パスワード（署名付きファイル名）");
+                      Check(nameBox.PasswordChar=='●'&&!nameBox.IsUndoEnabled);
+                      nameBox.Text=Input("qaSlot")+"!";
+                      Click("解錠して署名付きファイル名を表示");
+                      await Wait(()=>!vm.IsBusy && vm.ReceivedFileStatus.Contains("開けません",StringComparison.Ordinal));
+                      Check(vm.ReceivedFiles.Count==0 && vm.ReceivedNamePassword=="");
+                      nameBox.Text=Input("qaSlot");
+                      Click("解錠して署名付きファイル名を表示");
+                      await Wait(()=>!vm.IsBusy && vm.ReceivedFiles.Count==1);
+                      var file=vm.ReceivedFiles.Single();
+                      Check(file.Label==expectedName &&
+                          file.FileId==config.RootElement.GetProperty("fileId").GetGuid() &&
+                          file.Generation==1 && vm.ReceivedNamePassword=="");
+                      var files=view.GetVisualDescendants().OfType<ListBox>().Single(x=>ReferenceEquals(x.ItemsSource,vm.ReceivedFiles));
+                      files.BringIntoView();
+                      await Wait(()=>files.GetVisualDescendants().OfType<TextBlock>().Any(x=>x.IsEffectivelyVisible && x.Text==expectedName));
+                      files.SelectedIndex=0;
+                      await Wait(()=>vm.HasSelectedReceivedFile);
+                      Android.Util.Log.Info(tag,"ANDROID_SIGNED_MP4_NAME_VISIBLE_AND_SELECTED");
+                      CistaNAS.Mobile.Platform.StreamingViewerActivity.QaV8VideoFixture=true;
+                      stage="native-mp4-launch";
+                      const string label="署名を照合してMP4を開く";
+                      var previewButton=view.GetVisualDescendants().OfType<Avalonia.Controls.Button>().Single(b=>Equals(b.Content,label));
+                      var panel=previewButton.GetVisualParent() ?? throw new InvalidOperationException();
+                      var secret=panel.GetVisualDescendants().OfType<TextBox>().Single(t=>t.PlaceholderText=="受け取り専用パスワード"
+                          && t.IsEffectivelyVisible && t.IsEffectivelyEnabled && t.PasswordChar=='●' && !t.IsUndoEnabled);
+                      async Task Open(int n)
+                      {
+                          secret.Text=Input("qaSlot");
+                          await Wait(()=>vm.ReceivedPreviewPassword.Length>0 && vm.ReceivedPreviewPassword==secret.Text);
+                          Android.Util.Log.Info(tag,$"QA_HOST_OPEN_REQUESTED {n}");
+                          Click(label);
+                          await Wait(()=>!vm.IsBusy && vm.ReceivedPreviewStatus.Length>0);
+                          Check(vm.ReceivedPreviewStatus.Contains(expectedName,StringComparison.Ordinal) && vm.ReceivedPreviewPassword.Length==0);
+                          Android.Util.Log.Info(tag,$"QA_SIGNED_MP4_HANDOFF_CLEARED {n}");
+                      }
+                      async Task WaitHost(string signal)
+                      {
+                          var path=Path.Combine(directory,signal);
+                          await Wait(()=>System.IO.File.Exists(path));
+                          System.IO.File.Delete(path);
+                      }
+                      await WaitHost("qa-host-open-one");
+                      await Open(1);
+                      stage="second-explicit-mp4-launch";
+                      await WaitHost("qa-host-open-two");
+                      await Wait(()=>Volatile.Read(ref CistaNAS.Mobile.Platform.StreamingViewerActivity.QaV8VideoCompleted)==1 && !vm.IsBusy);
+                      await Open(2);
+                  }
+                  catch (Exception ex) { Android.Util.Log.Error(tag,"FAIL " + stage + " " + ex.GetType().Name); }
+              }
+          }
+          CS
+          cat > .android-receiver-fixture/Fixture.csproj <<'CSPROJ'
+          <Project Sdk="Microsoft.NET.Sdk"><PropertyGroup><OutputType>Exe</OutputType><TargetFramework>net10.0</TargetFramework><AssemblyName>CistaNAS.Tests</AssemblyName><ImplicitUsings>enable</ImplicitUsings><Nullable>enable</Nullable></PropertyGroup><ItemGroup><ProjectReference Include="../CistaNAS.Api.Client/CistaNAS.Api.Client.csproj" /></ItemGroup></Project>
+          CSPROJ
+          cat > .android-receiver-fixture/Program.cs <<'CS'
+          using System.Net.Http.Json;
+          using System.Security.Cryptography;
+          using System.Text.Json;
+          using CistaNAS.Client.Api;
+          using CistaNAS.Shared.Crypto.V8;
+
+          static void Check(bool b, string stage) { if (!b) throw new InvalidOperationException(stage); }
+          var opt = new JsonSerializerOptions(JsonSerializerDefaults.Web);
+          var origin = new Uri("https://localhost:25443/");
+          var pass = Environment.GetEnvironmentVariable("QA_ACCOUNT")!;
+          var ownerPass = Environment.GetEnvironmentVariable("QA_OWNER_ACCOUNT")!;
+          var communication = System.Text.Encoding.UTF8.GetBytes(Environment.GetEnvironmentVariable("QA_COMM")!);
+          var ownerCommunication = System.Text.Encoding.UTF8.GetBytes(Environment.GetEnvironmentVariable("QA_OWNER_COMM")!);
+          var slotPassword = System.Text.Encoding.UTF8.GetBytes(Environment.GetEnvironmentVariable("QA_SLOT")!);
+          var volumePassword = System.Text.Encoding.UTF8.GetBytes(Environment.GetEnvironmentVariable("QA_VOLUME")!);
+          using var wire = new HttpClient { BaseAddress = origin };
+          using var setup = await wire.PostAsJsonAsync("/api/v1/auth/setup",new {username="admin",password=pass});
+          Check(setup.IsSuccessStatusCode || setup.StatusCode == System.Net.HttpStatusCode.Conflict,"isolated setup denied");
+          async Task<string> Login(string name, string password)
+          {
+              using var request = await wire.PostAsJsonAsync("/api/v1/auth/login",new {username=name,password});
+              Check(request.IsSuccessStatusCode,"isolated account denied");
+              using var json = JsonDocument.Parse(await request.Content.ReadAsByteArrayAsync());
+              return json.RootElement.GetProperty("accessToken").GetString()!;
+          }
+          string token=await Login("admin",pass);
+          using var other = new HttpRequestMessage(HttpMethod.Post,"/api/v1/account/users") {
+              Content = JsonContent.Create(new {username="fixture-owner",password=ownerPass,role="user"})
+          };
+          other.Headers.Authorization=new("Bearer",token);
+          using var created=await wire.SendAsync(other);
+          Check(created.IsSuccessStatusCode,"isolated owner setup failed");
+          using var owner=new CistaNasV8SigningIdentityClient(origin,await Login("fixture-owner",ownerPass));
+          async Task<V8IdentityEnrollment> Enroll(CistaNasV8SigningIdentityClient client,byte[] password)
+          {
+              var own=(await client.GetOwnAsync())!;
+              var enrollment=client.PrepareEnrollment(own,password);
+              Check(await client.PutOwnAsync(own,enrollment) == V8SigningIdentityRegistration.Created,"fixture enrollment failed");
+              return enrollment;
+          }
+          try {
+              var target=await Enroll(owner,ownerCommunication);
+              V8IdentityEnrollment own;
+              Guid slotId;
+              using (var receiver=new CistaNasV8SigningIdentityClient(origin,token))
+              using (var lifetime=new CancellationTokenSource())
+              {
+                  own=await Enroll(receiver,communication);
+                  var recipientPin=new V8SlotSignerPin(own.Card.UserId,own.Card.Fingerprint);
+                  using var workspace=new V8ReceiverSlotWorkspace(receiver,(await receiver.GetOwnAsync())!,
+                      own.Card.DeploymentId,recipientPin,lifetime.Token);
+                  var trustedOwner=V8VerifiedSlotOwner.Confirm(target.Card,target.Card.DeploymentId,
+                      target.Card.UserId,target.Card.Fingerprint);
+                  var slot=workspace.PrepareCreate([trustedOwner],1,slotPassword,communication);
+                  Check(await workspace.SubmitAsync(slot)==V8ReceiverSlotCreation.Created,"fixture slot create");
+                  slotId=slot.SlotId;
+
+              }
+              // The recipient client is now disposed; the native app logs in only after sharing.
+              Guid volumeId=Guid.NewGuid();
+              var ownerScope=owner.BindOwnerVolumes((await owner.GetOwnAsync())!,target.Card.DeploymentId,
+                  new(target.Card.UserId,target.Card.Fingerprint));
+              var draft=owner.PrepareOwnerVolume(ownerScope,volumeId,volumePassword);
+              Check(await owner.CreateOwnerVolumeAsync(ownerScope,draft)==V8OwnerVolumeCreation.Created,"fixture volume create");
+              var source=(await owner.ReadOwnOwnerVolumeAsync(ownerScope,volumeId))!;
+              using var key=V8OwnerPasswordBootstrap.Open(source.Scope,source.PasswordWrap,volumePassword);
+              Guid fileId;
+              using (var life = new CancellationTokenSource(TimeSpan.FromSeconds(35)))
+              await using (var input = File.OpenRead(Path.Combine(args[0],"video-source.mp4")))
+              {
+                  var save = await owner.PrepareNamedOwnerRootFileAsync(ownerScope,source,"cista-signed-test-pattern.mp4",
+                      input,input.Length,volumePassword,ownerCommunication,life.Token);
+                  await owner.BeginOwnerFileSaveAsync(ownerScope,save,life.Token);
+                  for (int i=0;i<save.ChunkCount;i++) await owner.StageOwnerFileChunkAsync(ownerScope,save,i,life.Token);
+                  var confirmed = await owner.CommitOwnerFileSaveAsync(ownerScope,save,life.Token);
+                  Check(confirmed.Generation==1,"fixture signed file commit");
+                  fileId=save.File.FileId;
+              }
+              var shareTarget=(await owner.ReadShareTargetAsync(ownerScope,slotId,new(own.Card.UserId,own.Card.Fingerprint)))!;
+              var prepared=owner.PrepareOwnerDelivery(ownerScope,volumeId,shareTarget,key.Borrow(),ownerCommunication);
+              Check(await owner.SendOwnerDeliveryAsync(ownerScope,prepared)==V8OwnerDeliveryResult.Shared,"fixture offline share");
+              File.WriteAllText(args[0]+"/public.json",JsonSerializer.Serialize(new {
+                  deployment=own.Card.DeploymentId,user=own.Card.UserId,fingerprint=own.Card.Fingerprint,
+                  owner=target.Card,slotId,volumeId,fileId },opt));
+          } finally {
+              CryptographicOperations.ZeroMemory(communication);
+              CryptographicOperations.ZeroMemory(ownerCommunication);
+              CryptographicOperations.ZeroMemory(slotPassword);
+              CryptographicOperations.ZeroMemory(volumePassword);
+          }
+          CS
+          dotnet build .android-receiver-fixture/Fixture.csproj -c Release
+          dotnet build CistaNAS.Web/CistaNAS.Web.csproj -c Release
+          dotnet build CistaNAS.Mobile/CistaNAS.Mobile.csproj -c Debug -r android-x64 -p:AndroidSdkDirectory="$ANDROID_HOME" -p:JavaSdkDirectory="$JAVA_HOME" -p:AcceptAndroidSdkLicenses=true -p:EmbedAssembliesIntoApk=true
+      - name: Actual Android emulator with isolated HTTPS delivery and discovery
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          state="$RUNNER_TEMP/android-receiver"
+          app_pid=
+          emulator_pid=
+          cleanup() {
+            if [ -n "$app_pid" ]; then kill "$app_pid" 2>/dev/null || true; wait "$app_pid" 2>/dev/null || true; fi
+            if [ -n "$emulator_pid" ]; then timeout 5s adb emu kill >/dev/null 2>&1 || true; kill "$emulator_pid" 2>/dev/null || true; fi
+          }
+          trap cleanup EXIT
+          export QA_ACCOUNT=Qa9!$(openssl rand -hex 17) QA_OWNER_ACCOUNT=Qa9!$(openssl rand -hex 17)
+          export QA_COMM=Qa9!$(openssl rand -hex 17) QA_OWNER_COMM=Qa9!$(openssl rand -hex 17)
+          export QA_VOLUME=Qa9!$(openssl rand -hex 17) QA_SLOT=Qa9!$(openssl rand -hex 17)
+          certpass=$(openssl rand -hex 18)
+          jwt=$(openssl rand -base64 48)
+          for value in "$QA_ACCOUNT" "$QA_OWNER_ACCOUNT" "$QA_COMM" "$QA_OWNER_COMM" "$QA_VOLUME" "$QA_SLOT" "$jwt" "$certpass"; do printf '::add-mask::%s\n' "$value"; done
+          openssl pkcs12 -export -inkey "$state/leaf.key" -in "$state/leaf.pem" -certfile "$state/ca.pem" -out "$state/cert.pfx" -passout "pass:$certpass"
+          cat /etc/ssl/certs/ca-certificates.crt "$state/ca.pem" > "$state/ca-bundle.pem"
+          export SSL_CERT_FILE="$state/ca-bundle.pem" NO_PROXY=localhost,127.0.0.1 no_proxy=localhost,127.0.0.1
+          export ASPNETCORE_ENVIRONMENT=V8StartupFixture ASPNETCORE_URLS=https://127.0.0.1:25443
+          export ASPNETCORE_Kestrel__Certificates__Default__Path="$state/cert.pfx" ASPNETCORE_Kestrel__Certificates__Default__Password="$certpass"
+          export CistaNas__Network__SchemeMode=https-redirect AllowedHosts='localhost;127.0.0.1'
+          mkdir -p "$state/data"
+          touch "$state/data/.isolated-v8-startup-fixture"
+          export CistaNas__DataRoot="$state/data" CISTANAS_QA_STARTUP_ROOT="$state/data" CistaNas__Storage__Provider=local
+          export CistaNas__Database__Provider=sqlite CistaNas__Database__ConnectionString="$state/data/fixture.db"
+          export V8StartupFixture__Enabled=true V8StartupFixture__Seed=true
+          export CistaNas__Backup__Enabled=false CistaNas__Jwt__SigningKey="$jwt" CistaNas__Auth__DefaultAdminPassword="$QA_ACCOUNT"
+          export CistaNas__V8__EnrollmentEnabled=true CistaNas__V8__ReceiverSlotManagementEnabled=true
+          export CistaNas__V8__DeploymentId=$(cat /proc/sys/kernel/random/uuid)
+          (cd CistaNAS.Web && exec dotnet bin/Release/net10.0/CistaNAS.Web.dll) > "$state/backend.log" 2>&1 &
+          app_pid=$!
+          adb start-server
+          export ANDROID_SERIAL=emulator-5554
+          "$ANDROID_HOME/emulator/emulator" -version
+          "$ANDROID_HOME/emulator/emulator" -accel-check
+          "$ANDROID_HOME/emulator/emulator" -avd receiver_fixture -port 5554 -no-window -gpu swiftshader -no-snapshot -noaudio -no-boot-anim -no-metrics -feature -Vulkan > "$state/emulator.log" 2>&1 &
+          emulator_pid=$!
+          for x in {1..90}; do
+            if curl -fsS --max-time 2 --cacert "$state/ca.pem" https://localhost:25443/health >/dev/null 2>&1; then break; fi
+            if ! kill -0 "$app_pid" 2>/dev/null || [ "$x" = 90 ]; then
+              grep -E 'Unhandled exception|Exception:|failed|critical|Body \(Inferred\)' "$state/backend.log" | cut -c1-400 | tail -n 16 || true
+              exit 1
+            fi
+            sleep 1
+          done
+          ffmpeg -hide_banner -loglevel error -y -f lavfi -i 'testsrc2=size=160x90:rate=12' -f lavfi -i 'sine=frequency=440:sample_rate=44100' -t 22 -map_metadata -1 -fflags +bitexact -flags:v +bitexact -flags:a +bitexact -c:v libx264 -pix_fmt yuv420p -g 12 -c:a aac -movflags +faststart "$state/video-source.mp4"
+          dotnet .android-receiver-fixture/bin/Release/net10.0/CistaNAS.Tests.dll "$state"
+          echo 'Offline share staged via isolated HTTPS and recipient client disposed.'
+          for x in {1..100}; do
+            if adb get-state 2>/dev/null | grep -qx device; then break; fi
+            if ! kill -0 "$emulator_pid" 2>/dev/null || [ "$x" = 100 ]; then
+              tail -n 65 "$state/emulator.log"
+              adb devices -l
+              echo 'No disposable Android device registered with adb.'
+              exit 1
+            fi
+            sleep 2
+          done
+          for x in {1..120}; do
+            if test "$(adb shell getprop sys.boot_completed | tr -d '\r')" = 1; then break; fi
+            if ! kill -0 "$emulator_pid" 2>/dev/null || [ "$x" = 120 ]; then
+              tail -n 65 "$state/emulator.log"
+              echo 'Emulator: boot-completed property not available.'
+              exit 1
+            fi
+            sleep 2
+          done
+          test "$(adb shell getprop ro.product.cpu.abi | tr -d '\r')" = x86_64
+          adb shell input keyevent 82
+          adb reverse tcp:25443 tcp:25443
+          apk=$(find CistaNAS.Mobile/bin/Debug -name '*-Signed.apk' | head -n 1)
+          test -f "$apk"
+          adb install --no-incremental "$apk"
+          activity=$(adb shell cmd package resolve-activity --brief -a android.intent.action.MAIN -c android.intent.category.LAUNCHER com.cistanas.mobile | tail -1 | tr -d '\r')
+          test -n "$activity"
+          public=$(base64 -w0 "$state/public.json")
+          adb logcat -c
+          adb shell am start -n "$activity" --ez qaNativeV8 true --es qaPublic "$public" --es qaAccount "$QA_ACCOUNT" --es qaSlot "$QA_SLOT" >/dev/null
+          python3 - "$activity" <<'UI'
+          import re, subprocess, sys, time
+          pkg="com.cistanas.mobile"
+          def adb(*args):
+              run=subprocess.run(["adb",*args],capture_output=True,text=True,timeout=15)
+              if run.returncode and not (args[:2]==("shell","pidof") and run.returncode==1):
+                  raise RuntimeError("ADB phase transport failed")
+              return run.stdout.strip()
+          def until(seconds,what,probe):
+              deadline=time.monotonic()+seconds
+              while time.monotonic()<deadline:
+                  value=probe()
+                  if value: return value
+                  time.sleep(.35)
+              raise RuntimeError("Deadline: "+what)
+          pid=until(20,"application PID",lambda: next(iter(re.findall(r"^\d+$",adb("shell","pidof",pkg))),None))
+          print("QA_HOST_BOUND_PID "+pid,flush=True)
+          def lines():
+              now=adb("shell","pidof",pkg)
+              log=adb("logcat","-d","--pid="+pid,"-s","CistaV8Qa:I","*:S")
+              if "FAIL " in log:
+                  print(log,flush=True)
+                  raise RuntimeError("application fixture stage")
+              if now!=pid:
+                  print(log,flush=True)
+                  exit_info=adb("shell","dumpsys","activity","exit-info",pkg)
+                  for entry in re.split(r"ApplicationExitInfo #\d+",exit_info):
+                      if re.search(r"\bpid="+pid+r"\b",entry):
+                          reason=re.search(r"\breason=(\d+)",entry)
+                          if reason: print("QA_ATTRIBUTED_EXIT_REASON "+reason.group(1),flush=True)
+                  raise RuntimeError("Original application PID changed")
+              return log
+          def mark(label,seconds,count=1):
+              try: return until(seconds,label,lambda: lines().count(label)>=count)
+              except RuntimeError:
+                  print(lines(),flush=True)
+                  raise
+          mark("QA_INITIAL_PID "+pid,15)
+          mark("ANDROID_SIGNED_MP4_NAME_VISIBLE_AND_SELECTED",75)
+          adb("shell","run-as",pkg,"touch","files/qa-host-open-one")
+          mark("QA_SIGNED_MP4_HANDOFF_CLEARED 1",45)
+          mark("NATIVE_MP4_VISIBLE_FRAMES_1",35)
+          mark("NATIVE_MP4_PAUSE_SEEK_RESUME_1",20)
+          adb("shell","input","keyevent","4")
+          mark("QA_NATIVE_RELEASE_END pid="+pid,12)
+          mark("NATIVE_MP4_CLOSE_DISPOSES",6)
+          def resumed():
+              lines()
+              name=sys.argv[1].split("/")[-1]
+              return any(name in line and "StreamingViewerActivity" not in line
+                         for line in adb("shell","dumpsys","activity","activities").splitlines()
+                         if "mResumedActivity" in line or "topResumedActivity" in line)
+          until(10,"original activity resumed",resumed)
+          print("QA_HOST_ORIGINAL_ACTIVITY_RESUMED",flush=True)
+          adb("shell","run-as",pkg,"touch","files/qa-host-open-two")
+          mark("QA_SIGNED_MP4_HANDOFF_CLEARED 2",45)
+          mark("NATIVE_MP4_VISIBLE_FRAMES_2",35)
+          mark("NATIVE_MP4_PAUSE_SEEK_RESUME_2",20)
+          mark("NATIVE_MP4_LOGOUT_DISPOSES",10)
+          mark("QA_NATIVE_RELEASE_END pid="+pid,10,2)
+          print(lines(),flush=True)
+          adb("shell","run-as",pkg,"rm","files/qa-current-mp4-claimed")
+          print("PASS_ANDROID_V8_CURRENT_MP4_TWO_NATIVE_OPENS_SAME_PID")
+          UI
+          total=$(grep -c '^QA_MP4_BODY_GET_STATUS ' "$state/backend.log" || true)
+          ok=$(grep -xc '^QA_MP4_BODY_GET_STATUS 200' "$state/backend.log" || true)
+          busy=$(grep -xc '^QA_MP4_BODY_GET_STATUS 429' "$state/backend.log" || true)
+          printf 'QA_MP4_INDEPENDENT_BODY_GETS total=%s successful=%s rejected429=%s\n' "$total" "$ok" "$busy"
+          test "$total" -ge 2
+          test "$ok" = "$total"
+          test "$busy" = 0

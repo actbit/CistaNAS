@@ -161,7 +161,7 @@ public sealed class V8RecipientDiscoveryModel : IDisposable
 
     internal async Task<V8PinnedFileReader?> OpenCertifiedNamedVolumeFileAsync(
         V8CertifiedRecipientVolume selected, V8VerifiedSlotOwner owner, V8VerifiedNamespaceEntry entry,
-        long minimumCatalogRevision, ReadOnlyMemory<byte> slotPassphrase, CancellationToken ct)
+        long minimumCatalogRevision, ReadOnlyMemory<byte> slotPassphrase, CancellationToken ct, bool allowAuthenticatedRamCache = false)
     {
         if (entry.FileScope is not { } expected || entry.VerifiedMetadata is not { } metadata
             || expected.File.DeploymentId != _scope.DeploymentId || expected.File.VolumeId != selected.VolumeId
@@ -177,7 +177,7 @@ public sealed class V8RecipientDiscoveryModel : IDisposable
         if (current?.VerifiedMetadata is not { } confirmed || !confirmed.AsSpan().SequenceEqual(metadata))
             return null;
         var reader = await _client.OpenRecipientPinnedFileAsync(_scope, attachment.Key, expected,
-            confirmed, slotPassphrase.Span, _login, op.Token).ConfigureAwait(false);
+            confirmed, slotPassphrase.Span, _login, op.Token, allowAuthenticatedRamCache).ConfigureAwait(false);
         try
         {
             lock (_gate)

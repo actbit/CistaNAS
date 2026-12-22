@@ -97,7 +97,7 @@ public sealed partial class V8ReceiverSlotsViewModel
             _previewStop = stop;
             if (password.Length == 0) throw new InvalidDataException();
             reader = await discovery.OpenCertifiedNamedVolumeFileAsync(volume, owner, name,
-                selected.CatalogRevision, password, stop.Token) ?? throw new InvalidDataException();
+                selected.CatalogRevision, password, stop.Token, allowAuthenticatedRamCache: mp4) ?? throw new InvalidDataException();
             CryptographicOperations.ZeroMemory(password);
             if (!IsCurrent()) return;
             if (!mp4 && reader.Length > ReceivedImageLimit)
