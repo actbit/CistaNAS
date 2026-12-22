@@ -48,5 +48,5 @@ jobs:
           </Project>
           EOF
           dotnet test QaSequentialStorage -c Release -m:1 -p:BuildInParallel=false --filter FullyQualifiedName~V8SequentialCommittedStoreTests --logger 'console;verbosity=normal' --logger 'trx;LogFileName=durable.trx' --results-directory "$RUNNER_TEMP/sequential-durable"
-          grep -F V8_SEQ_DURABLE_SQLITE_RESTORED_FULL_SHA "$RUNNER_TEMP/sequential-durable/durable.trx"
-          grep -F V8_SEQ_DURABLE_PG_RESTORED_FULL_SHA "$RUNNER_TEMP/sequential-durable/durable.trx"
+          grep -F V8_SEQ_COMMITTED_SQLITE_RESTORED_FULL_SHA "$RUNNER_TEMP/sequential-durable/durable.trx"
+          grep -F V8_SEQ_COMMITTED_PG_RESTORED_FULL_SHA "$RUNNER_TEMP/sequential-durable/durable.trx"
