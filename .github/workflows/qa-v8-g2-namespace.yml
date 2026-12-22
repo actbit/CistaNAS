@@ -26,7 +26,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: db5748ff52669ad0fa6f2e8d209d4f3cdb7fa1c4
+          ref: f9cfdce40b5b832a80233bc445e325ca2eeb91fb
           persist-credentials: false
       - uses: actions/setup-dotnet@v4
         with:
