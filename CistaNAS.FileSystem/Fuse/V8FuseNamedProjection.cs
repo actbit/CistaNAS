@@ -21,6 +21,8 @@ internal sealed class V8FuseNamedProjection : ILinuxFuseBackend, IAsyncDisposabl
     private readonly SemaphoreSlim _lifecycle = new(1, 1);
     private readonly Func<Binding, VerifiedState?> _getVerifiedState;
     private readonly CancellationToken _loginLifetime;
+    private readonly Func<string, CancellationToken, Task<NewFile>>? _createRoot;
+    internal sealed record NewFile(V8FileDekContext File, V8FuseWriteCoordinator Writer);
     private readonly Func<VerifiedState, CancellationToken, Task<V8FuseWriteCoordinator>> _open;
     private volatile OpenHandle? _active;
     private ulong _next;
@@ -29,15 +31,18 @@ internal sealed class V8FuseNamedProjection : ILinuxFuseBackend, IAsyncDisposabl
     internal V8FuseNamedProjection(string privateMountPoint, bool explicitIsolatedDirectIo,
         IReadOnlyList<Binding> independentlyAuthenticatedNames, Func<Binding, VerifiedState?> getVerifiedState,
         Func<VerifiedState, CancellationToken, Task<V8FuseWriteCoordinator>> open,
-        CancellationToken loginLifetime = default)
+        CancellationToken loginLifetime = default,
+        Func<string, CancellationToken, Task<NewFile>>? createRoot = null)
     {
         if (!explicitIsolatedDirectIo || !OperatingSystem.IsLinux() || !Path.IsPathFullyQualified(privateMountPoint))
             throw new NotSupportedException("Named V8 projection is limited to an expressly private Linux fixture.");
         ArgumentNullException.ThrowIfNull(independentlyAuthenticatedNames);
         _loginLifetime = loginLifetime;
+        _createRoot = createRoot;
         _getVerifiedState = getVerifiedState ?? throw new ArgumentNullException(nameof(getVerifiedState));
         _open = open ?? throw new ArgumentNullException(nameof(open));
-        if (independentlyAuthenticatedNames.Count is < 1 or > MaxFiles)
+        if (independentlyAuthenticatedNames.Count > MaxFiles
+            || independentlyAuthenticatedNames.Count == 0 && createRoot is null)
             throw new ArgumentException("The fixture name map exceeds its bounded size.");
         var aliases = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         var ids = new HashSet<Guid>();
@@ -85,8 +90,9 @@ internal sealed class V8FuseNamedProjection : ILinuxFuseBackend, IAsyncDisposabl
         _loginLifetime.ThrowIfCancellationRequested();
         ct.ThrowIfCancellationRequested();
         string name = Validate(path);
-        return Task.FromResult(_children.ContainsKey(name)
-            ? Stat(name, true, 0) : Stat(name, false, Resolve(name).Length));
+        lock (_stateGate)
+            return Task.FromResult(_children.ContainsKey(name)
+                ? Stat(name, true, 0) : Stat(name, false, Resolve(name).Length));
     }
 
     public E2eeFuseStat GetOpenFileAttr(ulong handle)
@@ -99,16 +105,19 @@ internal sealed class V8FuseNamedProjection : ILinuxFuseBackend, IAsyncDisposabl
     {
         _loginLifetime.ThrowIfCancellationRequested();
         string parent = Validate(path);
-        if (!_children.TryGetValue(parent, out var entries)) throw new DirectoryNotFoundException();
-        var result = new List<E2eeFuseDirectoryEntry>(entries.Count);
-        foreach (var entry in entries.OrderBy(e => e.Name, StringComparer.Ordinal))
+        lock (_stateGate)
         {
-            ct.ThrowIfCancellationRequested();
-            string full = parent.Length == 0 ? entry.Name : parent + "/" + entry.Name;
-            result.Add(new(entry.Name, entry.Directory, entry.Directory ? 0 : Resolve(full).Length,
-                DateTimeOffset.UnixEpoch, DateTimeOffset.UnixEpoch));
+            if (!_children.TryGetValue(parent, out var entries)) throw new DirectoryNotFoundException();
+            var result = new List<E2eeFuseDirectoryEntry>(entries.Count);
+            foreach (var entry in entries.OrderBy(e => e.Name, StringComparer.Ordinal))
+            {
+                ct.ThrowIfCancellationRequested();
+                string full = parent.Length == 0 ? entry.Name : parent + "/" + entry.Name;
+                result.Add(new(entry.Name, entry.Directory, entry.Directory ? 0 : Resolve(full).Length,
+                    DateTimeOffset.UnixEpoch, DateTimeOffset.UnixEpoch));
+            }
+            return Task.FromResult<IReadOnlyList<E2eeFuseDirectoryEntry>>(result.AsReadOnly());
         }
-        return Task.FromResult<IReadOnlyList<E2eeFuseDirectoryEntry>>(result.AsReadOnly());
     }
 
     public async Task<ulong> OpenAsync(string path, bool write, bool create, bool truncate,
@@ -120,19 +129,38 @@ internal sealed class V8FuseNamedProjection : ILinuxFuseBackend, IAsyncDisposabl
             ObjectDisposedException.ThrowIf(_disposed, this);
             _loginLifetime.ThrowIfCancellationRequested();
             string name = Validate(path);
-            if (_children.ContainsKey(name)) throw new E2eePathIsDirectoryException();
-            if (!_files.ContainsKey(name) && create)
-                throw new NotSupportedException("Publishing new names requires an authenticated atomic namespace.");
-            if (create && exclusive) throw new E2eeFileExistsException();
             if (truncate && !write) throw new UnauthorizedAccessException();
             if (_active is not null) throw new E2eeConflictException("This bounded fixture admits one open file at a time.");
-            var verified = Resolve(name);
-            var opened = await _open(verified, ct);
+            bool exists;
+            lock (_stateGate)
+            {
+                if (_children.ContainsKey(name)) throw new E2eePathIsDirectoryException();
+                exists = _files.ContainsKey(name);
+                if (exists && create && exclusive) throw new E2eeFileExistsException();
+                if (!exists && create && _createRoot is not null && name.Length > 0 && !name.Contains('/'))
+                {
+                    if (_children[""].Any(e => string.Equals(e.Name, name, StringComparison.OrdinalIgnoreCase)))
+                        throw new E2eeFileExistsException();
+                    if (_files.Count >= MaxFiles) throw new V8FuseWriteLimitException();
+                }
+            }
+            V8FileDekContext? created = null;
+            V8FuseWriteCoordinator opened;
+            if (!exists && create)
+            {
+                if (!write) throw new UnauthorizedAccessException();
+                if (_createRoot is null || name.Length == 0 || name.Contains('/'))
+                    throw new NotSupportedException("Only explicitly enabled root names can be created.");
+                var pending = await _createRoot(name, ct);
+                created = pending.File;
+                opened = pending.Writer;
+            }
+            else opened = await _open(Resolve(name), ct);
             try
             {
                 if (truncate) await opened.SetLengthAsync(0, ct);
                 ct.ThrowIfCancellationRequested();
-                return (_active = new(++_next, name, write, opened)).Id;
+                return (_active = new(++_next, name, write, opened, created)).Id;
             }
             catch { await opened.DisposeAsync(); throw; }
         }
@@ -150,7 +178,18 @@ internal sealed class V8FuseNamedProjection : ILinuxFuseBackend, IAsyncDisposabl
     public async Task FlushAsync(ulong handle, CancellationToken ct = default)
     {
         var active = Get(handle);
-        if (active.Write) await active.File.FlushAsync(ct);
+        if (!active.Write) return;
+        long generation = await active.File.FlushAsync(ct);
+        if (active.NewIdentity is { } file)
+        {
+            if (generation < 1) throw new InvalidDataException("A new path requires a confirmed generation.");
+            lock (_stateGate)
+            {
+                // Only after an owner-signed receipt: readers never see an unconfirmed path.
+                if (_files.TryAdd(active.Path, new(active.Path, new(file, 1))))
+                    _children[""].Add((active.Path, false));
+            }
+        }
     }
 
     public async Task ReleaseAsync(ulong handle)
@@ -186,10 +225,10 @@ internal sealed class V8FuseNamedProjection : ILinuxFuseBackend, IAsyncDisposabl
 
     private VerifiedState Resolve(string path)
     {
-        if (!_files.TryGetValue(path, out var entry)) throw new FileNotFoundException();
-        var state = _getVerifiedState(entry) ?? throw new FileNotFoundException();
         lock (_stateGate)
         {
+            if (!_files.TryGetValue(path, out var entry)) throw new FileNotFoundException();
+            var state = _getVerifiedState(entry) ?? throw new FileNotFoundException();
             if (state.Scope?.File != entry.MinimumScope.File
                 || state.Scope.ContentGeneration < entry.MinimumScope.ContentGeneration
                 || state.Length is < 0 or > V8FuseOwnerWriteBinding.MaxPlaintextBytes)
@@ -243,5 +282,5 @@ internal sealed class V8FuseNamedProjection : ILinuxFuseBackend, IAsyncDisposabl
         => new("/" + name, directory, length, DateTimeOffset.UnixEpoch, DateTimeOffset.UnixEpoch,
             directory ? 0x41C0u : 0x8180u);
 
-    private sealed record OpenHandle(ulong Id, string Path, bool Write, V8FuseWriteCoordinator File);
+    private sealed record OpenHandle(ulong Id, string Path, bool Write, V8FuseWriteCoordinator File, V8FileDekContext? NewIdentity);
 }
