@@ -1,0 +1,184 @@
+name: Synthetic explicit media seek feasibility
+on:
+  push:
+    branches: [qa/dot-synthetic-avio-seek-feasibility-20261224]
+    paths: ['.github/workflows/qa-synthetic-avio-seek-feasibility.yml']
+permissions:
+  contents: read
+jobs:
+  native:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 3392e7ec0bb4e6fb03a33e726f857deae74c82b8
+          persist-credentials: false
+      - name: Verify exact basis and official FFmpeg development tools
+        run: |
+          test "$(git rev-parse HEAD)" = 3392e7ec0bb4e6fb03a33e726f857deae74c82b8
+          if ! pkg-config --exists libavformat libavcodec libavutil; then
+            sudo apt-get update -qq
+            sudo apt-get install -y libavformat-dev libavcodec-dev libavutil-dev
+          fi
+          ffmpeg -version | head -1
+          pkg-config --modversion libavformat libavcodec libavutil
+      - name: Build and run isolated generated fixture
+        shell: bash
+        run: |
+          set -euo pipefail
+          qa="$(mktemp -d)"
+          trap 'rm -rf "$qa"' EXIT
+          ffmpeg -v error -f lavfi -i testsrc2=size=640x360:rate=25 -t 45 -an -c:v libx264 -preset ultrafast -crf 16 -g 25 -pix_fmt yuv420p -movflags +faststart "$qa/seek.mp4"
+          sha256sum "$qa/seek.mp4"
+          ffprobe -v error -show_entries format=duration,size,bit_rate -of default=noprint_wrappers=1 "$qa/seek.mp4"
+          cat > "$qa/proof.c" <<'C'
+          #define _POSIX_C_SOURCE 200809L
+          #include <assert.h>
+          #include <errno.h>
+          #include <fcntl.h>
+          #include <inttypes.h>
+          #include <pthread.h>
+          #include <stdatomic.h>
+          #include <stdint.h>
+          #include <stdio.h>
+          #include <stdlib.h>
+          #include <string.h>
+          #include <sys/mman.h>
+          #include <sys/resource.h>
+          #include <sys/stat.h>
+          #include <time.h>
+          #include <unistd.h>
+          #include <libavformat/avformat.h>
+          #include <libavcodec/avcodec.h>
+          #include <libavutil/mem.h>
+          #define CHUNK (512*1024)
+          typedef struct { const uint8_t *mem; int64_t size,pos,bytes,requested,maxread; int calls,completed,seeks,canceled; atomic_int cancel,waiting; } Source;
+          typedef struct { Source src; AVFormatContext *fmt; AVIOContext *io; AVCodecContext *dec; int video; } Player;
+          static int64_t ms(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC,&t); return t.tv_sec*1000+t.tv_nsec/1000000; }
+          static void sleepms(int n) { struct timespec t={n/1000,(n%1000)*1000000L}; nanosleep(&t,NULL); }
+          static int stopped(void *arg){ return atomic_load(&((Source*)arg)->cancel); }
+          static int readbuf(void *arg,uint8_t *buf,int n){
+           Source *s=arg; if(stopped(s))return AVERROR_EXIT;
+           if(s->pos>=s->size)return AVERROR_EOF;
+           if(n>CHUNK)n=CHUNK;
+           if(n>s->size-s->pos)n=(int)(s->size-s->pos);
+           s->calls++;s->requested+=n;if(n>s->maxread)s->maxread=n;
+           int64_t start=ms();atomic_store(&s->waiting,1);
+           while(ms()-start<600){ if(stopped(s)){s->canceled++;atomic_store(&s->waiting,0);printf("AVIO_CANCEL offset=%" PRId64 " elapsed_ms=%" PRId64 "\n",s->pos,ms()-start);return AVERROR_EXIT;} sleepms(5);}
+           atomic_store(&s->waiting,0);
+           if(stopped(s)){s->canceled++;return AVERROR_EXIT;}
+           memcpy(buf,s->mem+s->pos,n);s->pos+=n;s->bytes+=n;s->completed++;
+           return n;
+          }
+          static int64_t seekbuf(void *arg,int64_t off,int whence){
+           Source *s=arg;if(whence==AVSEEK_SIZE)return s->size;
+           if(stopped(s))return AVERROR_EXIT;
+           whence &= ~AVSEEK_FORCE;
+           int64_t p=whence==SEEK_SET?off:whence==SEEK_CUR?s->pos+off:whence==SEEK_END?s->size+off:-1;
+           if(p<0||p>s->size)return AVERROR(EINVAL);
+           s->pos=p;s->seeks++;return p;
+          }
+          static void setup(Player *p,const uint8_t *mem,int64_t size){
+           memset(p,0,sizeof(*p));p->src.mem=mem;p->src.size=size;
+           atomic_init(&p->src.cancel,0);atomic_init(&p->src.waiting,0);
+          }
+          static int openp(Player *p){
+           int rc; uint8_t *buf=av_malloc(CHUNK);if(!buf)return -1;
+           p->io=avio_alloc_context(buf,CHUNK,0,&p->src,readbuf,NULL,seekbuf);
+           if(!p->io){av_free(buf);return -1;}
+           p->fmt=avformat_alloc_context();if(!p->fmt)return -1;
+           p->fmt->pb=p->io;p->fmt->flags|=AVFMT_FLAG_CUSTOM_IO;
+           p->fmt->interrupt_callback=(AVIOInterruptCB){stopped,&p->src};
+           // The MP4 header contains codec configuration; do not probe remote payload merely to learn it.
+           if((rc=avformat_open_input(&p->fmt,NULL,NULL,NULL))<0)return rc;
+           p->video=av_find_best_stream(p->fmt,AVMEDIA_TYPE_VIDEO,-1,-1,NULL,0);
+           if(p->video<0)return p->video;
+           const AVCodecParameters *params=p->fmt->streams[p->video]->codecpar;
+           const AVCodec *codec=avcodec_find_decoder(params->codec_id);if(!codec)return -1;
+           p->dec=avcodec_alloc_context3(codec);if(!p->dec)return -1;
+           if((rc=avcodec_parameters_to_context(p->dec,params))<0)return rc;
+           p->dec->thread_count=1;return avcodec_open2(p->dec,codec,NULL);
+          }
+          static void closep(Player *p){
+           avcodec_free_context(&p->dec);
+           if(p->fmt)avformat_close_input(&p->fmt);
+           if(p->io){av_freep(&p->io->buffer);avio_context_free(&p->io);}
+          }
+          static int decode(Player *p,int targetms,int seek,int64_t *outpts,int *decoded,uint64_t *sample){
+           AVStream *st=p->fmt->streams[p->video];
+           AVRational msec={1,1000};
+           int rc=0;
+           if(seek){int64_t ts=av_rescale_q(targetms,msec,st->time_base);rc=av_seek_frame(p->fmt,p->video,ts,AVSEEK_FLAG_BACKWARD);if(rc<0)return rc;avcodec_flush_buffers(p->dec);}
+           AVPacket *pkt=av_packet_alloc();AVFrame *f=av_frame_alloc();if(!pkt||!f){rc=-1;goto end;}
+           for(int i=0;i<1500&&!stopped(&p->src);i++){
+            rc=av_read_frame(p->fmt,pkt);if(rc<0)goto end;
+            if(pkt->stream_index==p->video){
+             rc=avcodec_send_packet(p->dec,pkt);if(rc<0)goto end;
+             while((rc=avcodec_receive_frame(p->dec,f))>=0){
+              ++*decoded;int64_t pts=av_rescale_q(f->best_effort_timestamp,st->time_base,msec);
+              if(pts>=targetms){
+               *outpts=pts;*sample=1469598103934665603ULL;
+               // Sample decoded luma pixels across the native frame; no output file.
+               for(int y=0;y<f->height;y+=8)for(int x=0;x<f->width;x+=8){*sample^=f->data[0][y*f->linesize[0]+x];*sample*=1099511628211ULL;}
+               rc=0;goto end;
+              }
+              av_frame_unref(f);
+             }
+             if(rc!=AVERROR(EAGAIN)&&rc!=AVERROR_EOF)goto end;
+            }
+            av_packet_unref(pkt);
+           }
+           rc=AVERROR_EXIT;
+           end:av_packet_free(&pkt);av_frame_free(&f);return rc;
+          }
+          typedef struct {Player *p;int rc,frames;int64_t pts;uint64_t image;} Work;
+          static void *obsolete(void *arg){Work *w=arg;w->rc=decode(w->p,20350,1,&w->pts,&w->frames,&w->image);return NULL;}
+          static void stats(const char *phase,Player *p,int64_t elapsed,int rc,int64_t pts,int frames,uint64_t image){
+           Source *s=&p->src;struct rusage ru;getrusage(RUSAGE_SELF,&ru);
+           printf("AVIO_PROOF phase=%s elapsed_ms=%"PRId64" rc=%d pts_ms=%"PRId64" decoded=%d sample=%016"PRIx64" calls=%d completed=%d bytes=%"PRId64" requested=%"PRId64" maxread=%"PRId64" seeks=%d canceled=%d peak_rss_KiB=%ld\n",phase,elapsed,rc,pts,frames,image,s->calls,s->completed,s->bytes,s->requested,s->maxread,s->seeks,s->canceled,ru.ru_maxrss);
+          }
+          int main(int argc,char **argv){
+           setbuf(stdout,NULL);if(argc!=3)return 2;int burst=!strcmp(argv[2],"burst"),fd=open(argv[1],O_RDONLY);struct stat sb;
+           if(fd<0||fstat(fd,&sb))return 2;
+           uint8_t *mem=mmap(NULL,sb.st_size,PROT_READ,MAP_PRIVATE,fd,0);close(fd);if(mem==MAP_FAILED)return 2;
+           printf("AVIO_FIXTURE bytes=%lld mode=%s libavformat=%u libavcodec=%u\n",(long long)sb.st_size,argv[2],avformat_version(),avcodec_version());
+           Player p;setup(&p,mem,sb.st_size);
+           int64_t start=ms(),pts=-1;int frames=0;uint64_t image=0;
+           int rc=openp(&p);if(!rc)rc=decode(&p,350,0,&pts,&frames,&image);
+           stats("startup",&p,ms()-start,rc,pts,frames,image);
+           if(rc||pts<350||pts>390){closep(&p);munmap(mem,sb.st_size);return 1;}
+           int64_t final_start;
+           if(burst){
+            Work w={.p=&p,.pts=-1};pthread_t t;if(pthread_create(&t,NULL,obsolete,&w))return 2;
+            int64_t waiting=ms();while(!atomic_load(&p.src.waiting)&&ms()-waiting<1500)sleepms(1);
+            int had_waiting=atomic_load(&p.src.waiting);
+            final_start=ms();atomic_store(&p.src.cancel,1);pthread_join(t,NULL);
+            stats("obsolete",&p,ms()-final_start,w.rc,w.pts,w.frames,w.image);
+            if(!had_waiting||!p.src.canceled||w.rc>=0){closep(&p);munmap(mem,sb.st_size);return 1;}
+            closep(&p);setup(&p,mem,sb.st_size);
+            rc=openp(&p);
+           }else{final_start=ms();rc=0;}
+           pts=-1;frames=0;image=0;if(!rc)rc=decode(&p,10350,1,&pts,&frames,&image);
+           int64_t elapsed=ms()-final_start;stats("final",&p,elapsed,rc,pts,frames,image);
+           int pass=!rc&&pts>=10350&&pts<10390&&frames>0&&image!=0&&elapsed<=2000;
+           closep(&p);munmap(mem,sb.st_size);
+           printf("AVIO_RESULT mode=%s pass=%d\n",argv[2],pass);return pass?0:1;
+          }
+          C
+          cc -std=c11 -O2 -Wall -Wextra -pthread "$qa/proof.c" -o "$qa/proof" $(pkg-config --cflags --libs libavformat libavcodec libavutil)
+          set +e
+          timeout 25s "$qa/proof" "$qa/seek.mp4" single | tee "$qa/single.log"
+          single=${PIPESTATUS[0]}
+          timeout 25s "$qa/proof" "$qa/seek.mp4" burst | tee "$qa/burst.log"
+          burst=${PIPESTATUS[0]}
+          set -e
+          echo "AVIO_STATUS single=$single burst=$burst"
+          if [ "$single" -eq 0 ] && [ "$burst" -eq 0 ]; then
+            a="$(sed -n 's/.*phase=final .*sample=\([^ ]*\).*/\1/p' "$qa/single.log")"
+            b="$(sed -n 's/.*phase=final .*sample=\([^ ]*\).*/\1/p' "$qa/burst.log")"
+            test -n "$a" && test "$a" = "$b"
+            echo "AVIO_MATCH sample=$a"
+          else
+            exit 1
+          fi
