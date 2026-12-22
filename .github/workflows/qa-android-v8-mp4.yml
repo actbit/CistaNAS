@@ -27,7 +27,7 @@ jobs:
           set -euo pipefail
           test "$(git rev-parse HEAD)" = "f6bbaa620d30160ac3dadab686a5b979daab8ab0"
           git diff --check
-          git rev-parse HEAD^{tree}
+          test "$(git rev-parse HEAD^{tree})" = "a60dd6ac4379342f57da6e5c7c0d43fa8d92feb2"
           test -c /dev/kvm
           sudo chmod 666 /dev/kvm
           sudo apt-get update -qq
@@ -135,6 +135,18 @@ jobs:
           t=t.replace(marker,marker+'''
                   if (QaV8VideoFixture) Android.Util.Log.Info("CistaV8Qa", $"QA_NATIVE_DESTROYED prepared={_prepared} cancelled={_content?.Cancellation.IsCancellationRequested}");
           ''')
+          marker='        base.OnDestroy();'
+          assert t.count(marker)==1
+          t=t.replace(marker, '        if (QaV8VideoFixture) Android.Util.Log.Info("CistaV8Qa", $"QA_NATIVE_RELEASE_END pid={Android.OS.Process.MyPid()}");\n'+marker)
+          marker='                if (!_preparing) { _preparing = true; activity._player?.PrepareAsync(); }'
+          assert t.count(marker)==1
+          t=t.replace(marker,'''                if (!_preparing)
+                  {
+                      _preparing = true;
+                      if (QaV8VideoFixture) Android.Util.Log.Info("CistaV8Qa", "QA_PREPARE_ENTER");
+                      activity._player?.PrepareAsync();
+                      if (QaV8VideoFixture) Android.Util.Log.Info("CistaV8Qa", "QA_PREPARE_RETURN");
+                  }''')
           marker='            activity.RunMediaAction(() =>'
           assert t.count(marker)>=1
           t=t.replace(marker,'''            if (QaV8VideoFixture) Android.Util.Log.Info("CistaV8Qa", "QA_NATIVE_SURFACE_READY");
@@ -193,13 +205,7 @@ jobs:
                       Android.Util.Log.Info(tag, "NATIVE_MP4_PAUSE_SEEK_RESUME_" + attempt);
 
                       stage = "close-and-dispose";
-                      if (attempt == 1)
-                      {
-                          var layout = (LinearLayout)((ViewGroup)Window!.DecorView!.FindViewById(Android.Resource.Id.Content)!).GetChildAt(0)!;
-                          var close = (Button)layout.GetChildAt(0)!;
-                          if (!close.PerformClick()) throw new InvalidOperationException();
-                      }
-                      else CistaNAS.Mobile.App.Services!.ClearSession();
+                      if (attempt == 2) CistaNAS.Mobile.App.Services!.ClearSession();
                       await Wait(() => _destroyed && content.Cancellation.IsCancellationRequested);
                       byte[] sink = new byte[1];
                       try { _ = await content.ReadAsync(0, sink); throw new InvalidOperationException(); }
@@ -226,10 +232,15 @@ jobs:
           marker='    public override long Size => content.Length;'
           assert t.count(marker)==1
           t=t.replace(marker,'    private int _qaReads;\n'+marker)
+          marker='            int read = content.ReadAsync(position, buffer.AsMemory(offset, size)).AsTask().GetAwaiter().GetResult();'
+          assert t.count(marker)==1
+          t=t.replace(marker,'''            int qaOrdinal = StreamingViewerActivity.QaV8VideoFixture ? Interlocked.Increment(ref _qaReads) : 0;
+                      if (qaOrdinal is > 0 and <= 12) Android.Util.Log.Info("CistaV8Qa", $"QA_NATIVE_READ_BEGIN index={qaOrdinal}");
+          '''+marker)
           marker='            return read == 0 && size > 0 ? -1 : read;'
           assert t.count(marker)==1
-          t=t.replace(marker,'''            if (StreamingViewerActivity.QaV8VideoFixture && Interlocked.Increment(ref _qaReads) <= 12)
-                          Android.Util.Log.Info("CistaV8Qa", $"QA_NATIVE_READ offset={position} asked={size} returned={read}");
+          t=t.replace(marker,'''            if (qaOrdinal is > 0 and <= 12)
+                          Android.Util.Log.Info("CistaV8Qa", $"QA_NATIVE_READ_RETURN index={qaOrdinal} bytes={read}");
           '''+marker)
           marker='        catch (Exception)'
           assert t.count(marker)==1
@@ -285,36 +296,6 @@ jobs:
           marker='        byte[] key = OpenReceivedKey(login, received, slotPassphrase);'
           assert t.count(marker)==1
           t=t.replace(marker,'        QaRecipientStage?.Invoke("QA_API_LOCAL_SLOT_OPEN_BEGIN");\n'+marker)
-          p.write_text(t)
-          p=Path('CistaNAS.Shared/Crypto/V8/V8SlotIdentity.cs')
-          t=p.read_text()
-          marker='public static class V8SlotIdentity'
-          assert t.count(marker)==1
-          t=t.replace(marker+'\n{', marker+'\n{\n    public static Action<string>? QaSlotPhase;')
-          marker='            baseKey = Argon2idKdf.Derive(passwordBytes, salt, timeCost: 4,'
-          assert t.count(marker)==1
-          t=t.replace(marker,'            QaSlotPhase?.Invoke("QA_SLOT_KDF_BEGIN");\n'+marker)
-          marker='            seed = HKDF.DeriveKey(HashAlgorithmName.SHA512, baseKey, SeedSize, salt, context);'
-          assert t.count(marker)==1
-          t=t.replace(marker,'            QaSlotPhase?.Invoke("QA_SLOT_KDF_END");\n'+marker)
-          marker='            return V7IdentityKey.Generate(seed);'
-          assert t.count(marker)==1
-          t=t.replace(marker,'''            QaSlotPhase?.Invoke("QA_SLOT_KEYPAIR_BEGIN");
-                      var result = V7IdentityKey.Generate(seed);
-                      QaSlotPhase?.Invoke("QA_SLOT_KEYPAIR_END");
-                      return result;''')
-          p.write_text(t)
-          p=Path('CistaNAS.Shared/Crypto/V8/V8SlotGroupKeyEnvelope.cs')
-          t=p.read_text()
-          marker='        _ = ReadSlotPublicKey(evidence.SlotEncryptionPublicKey);'
-          assert t.count(marker)==1
-          t=t.replace(marker,'        V8SlotIdentity.QaSlotPhase?.Invoke("QA_SLOT_ENVELOPE_VERIFIED");\n'+marker)
-          marker='            shared = V7HybridKemProvider.Decapsulate(pair.PrivateKey, pair.PublicKey, kem,'
-          assert t.count(marker)==1
-          t=t.replace(marker,'            V8SlotIdentity.QaSlotPhase?.Invoke("QA_SLOT_UNWRAP_BEGIN");\n'+marker)
-          marker='            wrappingKey = DeriveWrappingKey(shared, envelope.Slice(SaltOffset, SaltSize), aad);'
-          assert t.count(marker)==1
-          t=t.replace(marker,'            V8SlotIdentity.QaSlotPhase?.Invoke("QA_SLOT_UNWRAP_END");\n'+marker)
           p.write_text(t)
           p=Path('CistaNAS.Web/Program.cs')
           t=p.read_text()
@@ -383,6 +364,10 @@ jobs:
                   try
                   {
                       using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(120));
+                      string directory=activity.FilesDir?.AbsolutePath ?? throw new InvalidOperationException();
+                      try { using var claim=System.IO.File.Open(Path.Combine(directory,"qa-mp4-claimed"),FileMode.CreateNew); }
+                      catch(IOException) { Android.Util.Log.Info(tag,"QA_REENTRY_REFUSED"); return; }
+                      Android.Util.Log.Info(tag,$"QA_INITIAL_PID {Android.OS.Process.MyPid()}");
                       async Task Wait(Func<bool> predicate)
                       {
                           while (!predicate()) await Task.Delay(100,timeout.Token);
@@ -487,12 +472,6 @@ jobs:
                       CistaNAS.Mobile.Platform.StreamingViewerActivity.QaV8VideoFixture = true;
                       V8ReceiverSlotsViewModel.QaVideoStage = phase => Android.Util.Log.Info(tag,phase);
                       CistaNAS.Client.Api.CistaNasV8SigningIdentityClient.QaRecipientStage = phase => Android.Util.Log.Info(tag,phase);
-                      CistaNAS.Shared.Crypto.V8.V8SlotIdentity.QaSlotPhase = phase =>
-                      {
-                          ThreadPool.GetAvailableThreads(out int worker,out int io);
-                          Android.Util.Log.Info(tag,$"{phase} managedMiB={GC.GetTotalMemory(false)/1048576} workers={worker} io={io}");
-                      };
-
                       void OpenVideo()
                       {
                           passwordBox.Text = manual;
@@ -517,6 +496,13 @@ jobs:
                                   reopen.PostDelayed(OpenAgainWhenReturned, 150);
                                   return;
                               }
+                              string command=Path.Combine(directory,"qa-mp4-host-open");
+                              if (!System.IO.File.Exists(command))
+                              {
+                                  reopen.PostDelayed(OpenAgainWhenReturned, 150);
+                                  return;
+                              }
+                              System.IO.File.Delete(command);
                               Check(view!.IsEffectivelyVisible && vm.HasCertifiedSelection);
                               files.SelectedIndex = 0;
                               Check(vm.SelectedReceivedFile?.FileId == fileId);
@@ -717,37 +703,61 @@ jobs:
           public=$(base64 -w0 "$state/public.json")
           adb logcat -c
           adb shell am start -n "$activity" --ez qaNativeV8 true --es qaPublic "$public" --es qaAccount "$QA_ACCOUNT" --es qaSlot "$QA_SLOT" >/dev/null
-          for x in {1..90}; do
-            adb logcat -d -s 'CistaV8Qa:I' '*:S' > "$state/android-discovery-proof.txt"
-            if grep -q 'FAIL ' "$state/android-discovery-proof.txt"; then
-              cat "$state/android-discovery-proof.txt"
-              printf "QA proof GET count: %s; chunk GET count: %s\n" "$(grep -c '^QA_PREVIEW_PROOF_GET' "$state/backend.log" || true)" "$(grep -c '^QA_PREVIEW_CHUNK_GET' "$state/backend.log" || true)"
-              grep -E '^QA_(CHUNK|OWNER_PROOF|KEY_ENVELOPE|DESCRIPTOR)_STATUS ' "$state/backend.log" | sort | uniq -c || true
-              exit 1
-            fi
-            if grep -q 'PASS Android native' "$state/android-discovery-proof.txt"; then break; fi
-            if (( x % 5 == 0 )); then
-              pid=$(adb shell pidof -s com.cistanas.mobile | tr -d '\r' || true)
-              printf 'QA synthetic app process poll=%d pid=%s\n' "$x" "${pid:-absent}"
-              if [[ "$pid" =~ ^[0-9]+$ ]]; then
-                adb shell dumpsys meminfo "$pid" | awk '/TOTAL PSS:|TOTAL RSS:/ { print }' || true
-              fi
-            fi
-            if [ "$x" = 90 ]; then
-              echo 'QA synthetic app historical exit reasons (if retained)'
-              adb shell dumpsys activity exit-info com.cistanas.mobile | awk '/timestamp=/{print} /reason=/{print}' | sed -E 's/ description=.*//' | tail -n 14 || true
-              adb logcat -d -b events -s 'am_proc_died:I' 'am_kill:I' 'am_crash:I' 'am_anr:I' '*:S' | awk '/com\.cistanas\.mobile/ { print $1, $2, $6 }' | tail -n 12 || true
-              cat "$state/android-discovery-proof.txt"
-              adb logcat -d -s 'AndroidRuntime:E' '*:S' | grep -E 'FATAL EXCEPTION|Process:' | tail -n 4 || true
-              adb logcat -d -s 'MediaPlayer:W' 'NuPlayer:W' 'MediaCodec:W' 'CCodec:W' '*:S' | awk '/[W E] (MediaPlayer|NuPlayer|MediaCodec|CCodec)/ { print $1, $2, $5, $6 }' | tail -n 40 || true
-              adb shell dumpsys meminfo com.cistanas.mobile | grep -E 'TOTAL PSS|TOTAL RSS|Native Heap|Dalvik Heap' | head -n 10 || true
-              adb shell dumpsys activity activities | grep -E 'mResumedActivity|topResumedActivity' | sed -E 's/^.*(com\.cistanas\.mobile[^ )]*).*$/QA foreground app component: \1/' | grep '^QA foreground app component:' || true
-              printf 'QA proof GET count: %s; chunk GET count: %s\n' "$(grep -c '^QA_PREVIEW_PROOF_GET' "$state/backend.log" || true)" "$(grep -c '^QA_PREVIEW_CHUNK_GET' "$state/backend.log" || true)"
-              grep -E '^QA_(CHUNK|OWNER_PROOF|KEY_ENVELOPE|DESCRIPTOR)_STATUS ' "$state/backend.log" | sort | uniq -c || true
-              exit 1
-            fi
-            sleep 2
+          pid=""
+          for x in {1..20}; do
+            pid=$(adb shell pidof com.cistanas.mobile | tr -d '\r')
+            case "$pid" in ''|*[!0-9]*) sleep .5;; *) break;; esac
           done
+          [[ "$pid" =~ ^[0-9]+$ ]]
+          echo "QA_HOST_BOUND_PID $pid"
+          collect_pid() {
+            now=$(adb shell pidof com.cistanas.mobile | tr -d '\r')
+            adb logcat -d --pid="$pid" -s 'CistaV8Qa:I' '*:S' > "$state/android-discovery-proof.txt"
+            if [ "$pid" != "$now" ]; then
+              echo "QA_PID_CHANGED initial=$pid"
+              adb shell dumpsys activity exit-info com.cistanas.mobile | awk -v want="$pid" '
+                /ApplicationExitInfo #[0-9]/{same=0}
+                { for(i=1;i<=NF;i++) if($i==("pid=" want)) same=1; }
+                same && match($0,/reason=[0-9]+/) { print "QA_ATTRIBUTED_EXIT_" substr($0,RSTART,RLENGTH); exit }
+              ' || true
+              cat "$state/android-discovery-proof.txt"
+              exit 1
+            fi
+          }
+          match_phase() {
+            local phase="$1" seconds="$2"
+            local until=$((SECONDS + seconds))
+            while (( SECONDS < until )); do
+              collect_pid
+              if grep -Fq 'FAIL ' "$state/android-discovery-proof.txt"; then cat "$state/android-discovery-proof.txt"; exit 1; fi
+              if grep -Fq "$phase" "$state/android-discovery-proof.txt"; then return; fi
+              sleep .6
+            done
+            echo "QA_PHASE_DEADLINE $phase"
+            cat "$state/android-discovery-proof.txt"
+            exit 1
+          }
+          match_phase "QA_INITIAL_PID $pid" 15
+          match_phase "NATIVE_MP4_PAUSE_SEEK_RESUME_1" 105
+          adb shell input keyevent 4
+          match_phase "QA_NATIVE_RELEASE_END pid=$pid" 12
+          match_phase "NATIVE_MP4_CLOSE_DISPOSES" 6
+          resumed=0
+          for x in {1..18}; do
+            collect_pid
+            if adb shell dumpsys activity activities | grep -E 'mResumedActivity|topResumedActivity' | grep -F "${activity##*/}" | grep -qv 'StreamingViewerActivity'; then resumed=1; break; fi
+            sleep .5
+          done
+          test "$resumed" = 1
+          echo "QA_HOST_MAIN_RESUMED pid=$pid after release"
+          adb shell run-as com.cistanas.mobile touch files/qa-mp4-host-open
+          match_phase "SECOND_NATIVE_MP4_OPEN_REQUESTED" 8
+          match_phase "NATIVE_MP4_VISIBLE_FRAMES_2" 55
+          match_phase "NATIVE_MP4_PAUSE_SEEK_RESUME_2" 18
+          match_phase "PASS Android native signed MP4" 12
+          collect_pid
+          adb shell run-as com.cistanas.mobile rm files/qa-mp4-claimed
+          cat "$state/android-discovery-proof.txt"
           test "$(grep -c '^QA_PREVIEW_PROOF_GET' "$state/backend.log")" = 2
           chunk_gets=$(grep -c '^QA_PREVIEW_CHUNK_GET' "$state/backend.log")
           test "$chunk_gets" -ge 2
