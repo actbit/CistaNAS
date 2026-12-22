@@ -18,9 +18,12 @@ internal sealed class V8FuseVerifiedOwnerMount(
         Func<CancellationToken, ValueTask<byte[]>> readOwnedCommunicationPassword,
         CancellationToken loginLifetime, CancellationToken ct = default, bool allowRootCreate = false, bool allowRootMkdir = false,
         bool allowRootRenameWithoutReplacement = false, bool allowRootUnlink = false, bool allowRootChildCreate = false,
-        bool allowRootChildMkdir = false, bool allowDeeperFileCreate = false, bool readOnly = false)
+        bool allowRootChildMkdir = false, bool allowDeeperFileCreate = false, bool readOnly = false,
+        E2eeFusePlatform platform = E2eeFusePlatform.LinuxFuse3)
     {
-        if (!OperatingSystem.IsLinux() || !confirmedPrivateDirectIo || !Path.IsPathFullyQualified(mountPoint)
+        bool supported = platform == E2eeFusePlatform.LinuxFuse3 && OperatingSystem.IsLinux()
+            || platform == E2eeFusePlatform.MacFuse && OperatingSystem.IsMacOS() && readOnly;
+        if (!supported || !confirmedPrivateDirectIo || !Path.IsPathFullyQualified(mountPoint)
             || !loginLifetime.CanBeCanceled)
             throw new NotSupportedException("An explicitly private Linux mount and live login are required.");
         var mount = new DirectoryInfo(mountPoint);
@@ -77,7 +80,7 @@ internal sealed class V8FuseVerifiedOwnerMount(
                 allowRootChildMkdir ? MkdirChildAsync : null,
                 allowDeeperFileCreate ? CreateDeeperAsync : null,
                 openRead: (prior, token) => OpenPinnedReadAsync(prior, token, allowAuthenticatedRamCache: true),
-                readOnly: readOnly), group, logout);
+                readOnly: readOnly, platform: platform), group, logout);
 
             async Task<V8VerifiedNamespace> RequireSnapshot(long minimum, CancellationToken token)
                 => await client.ListVerifiedOwnerNamespaceAsync(owner, pinnedOwner, scope.VolumeId, scope.KeyEpoch,

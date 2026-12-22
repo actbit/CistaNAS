@@ -17,6 +17,21 @@ public sealed class MacFuseMountHost : IE2eeFuseMountHost, IDisposable
     private int _disposed;
 
     public Task MountAsync(E2eeFuseAdapter adapter, E2eeFuseMountOptions options,
+        CancellationToken ct) => MountCoreAsync(adapter, options, ct);
+
+    // Private experimental bridge only; there is no activated macOS V8 client
+    // launcher. The native callback table and managed legacy entry are unchanged.
+    internal Task MountV8ReadOnlyAsync(V8FuseNamedProjection adapter, CancellationToken ct)
+    {
+        ArgumentNullException.ThrowIfNull(adapter);
+        if (!OperatingSystem.IsMacOS() || !MacFuseNativeContext.HasKnownRuntimeFiles())
+            throw new PlatformNotSupportedException("The V8 read-only mount requires supported preinstalled macFUSE/libfuse3.");
+        if (!adapter.Options.ReadOnly || adapter.Options.CommitOnRelease || adapter.Options.AllowOther)
+            throw new ArgumentException("The private V8 macFUSE bridge is read-only at both host and backend.");
+        return MountCoreAsync(adapter, adapter.Options, ct);
+    }
+
+    private Task MountCoreAsync(ILinuxFuseBackend adapter, E2eeFuseMountOptions options,
         CancellationToken ct)
     {
         ArgumentNullException.ThrowIfNull(adapter);
@@ -99,7 +114,7 @@ internal sealed class MacFuseNativeContext : IDisposable
     private const ushort S_IROTH = 0x04;
     private const ushort S_IXOTH = 0x01;
 
-    private readonly E2eeFuseAdapter _adapter;
+    private readonly ILinuxFuseBackend _adapter;
     private readonly E2eeFuseMountOptions _options;
     private readonly string[] _arguments;
     private readonly FuseOperationsNative _operations;
@@ -111,7 +126,7 @@ internal sealed class MacFuseNativeContext : IDisposable
     private Task<int>? _runTask;
     private int _disposed;
 
-    public MacFuseNativeContext(E2eeFuseAdapter adapter, E2eeFuseMountOptions options)
+    public MacFuseNativeContext(ILinuxFuseBackend adapter, E2eeFuseMountOptions options)
     {
         _adapter = adapter;
         _options = options;
@@ -525,6 +540,11 @@ internal sealed class MacFuseNativeContext : IDisposable
         arguments.Add(options.MountPoint);
         return arguments.ToArray();
     }
+
+    internal static bool HasKnownRuntimeFiles()
+        => Directory.Exists("/Library/Filesystems/macfuse.fs")
+            && (File.Exists("/Library/Filesystems/macfuse.fs/Contents/Resources/lib/libfuse3.dylib")
+                || File.Exists("/opt/homebrew/lib/libfuse3.dylib") || File.Exists("/usr/local/lib/libfuse3.dylib"));
 
     private static IntPtr LoadFuseLibrary()
     {
