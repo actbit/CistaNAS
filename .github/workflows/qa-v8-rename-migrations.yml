@@ -65,6 +65,10 @@ jobs:
           for provider in Sqlite PostgreSql; do
             export RENAME_QA_PROVIDER="$provider"
             project="CistaNAS.Web.Migrations.$provider"
+            dotnet restore "$project/$project.csproj"
+            dotnet build "$project/$project.csproj" --no-restore
+            dotnet restore RenameQa/RenameQa.csproj
+            dotnet build RenameQa/RenameQa.csproj --no-restore
             "$RUNNER_TEMP/ef/dotnet-ef" migrations add V8NamespaceRenameReceipts --project "$project" --startup-project RenameQa --context AppDbContext --output-dir Migrations
             "$RUNNER_TEMP/ef/dotnet-ef" database update --project "$project" --startup-project RenameQa --context AppDbContext
             "$RUNNER_TEMP/ef/dotnet-ef" migrations has-pending-model-changes --project "$project" --startup-project RenameQa --context AppDbContext
