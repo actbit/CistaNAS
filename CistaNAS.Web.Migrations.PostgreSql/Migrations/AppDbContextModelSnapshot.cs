@@ -648,6 +648,12 @@ namespace CistaNAS.Web.Migrations.PostgreSql.Migrations
                     b.Property<Guid>("SaveId")
                         .HasColumnType("uuid");
 
+                    b.Property<long?>("AbandonedCatalogRevision")
+                        .HasColumnType("bigint");
+
+                    b.Property<long?>("AbandonedPriorRevision")
+                        .HasColumnType("bigint");
+
                     b.Property<long>("ExpectedGeneration")
                         .HasColumnType("bigint");
 
@@ -676,6 +682,8 @@ namespace CistaNAS.Web.Migrations.PostgreSql.Migrations
 
                     b.ToTable("V8SequentialAdmissions", null, t =>
                         {
+                            t.HasCheckConstraint("CK_V8SequentialAdmissions_Abandonment", "(\"AbandonedCatalogRevision\" IS NULL AND \"AbandonedPriorRevision\" IS NULL) OR (\"AbandonedCatalogRevision\" IS NOT NULL AND \"AbandonedPriorRevision\" IS NOT NULL AND \"AbandonedPriorRevision\" >= 0 AND \"AbandonedPriorRevision\" <= \"AbandonedCatalogRevision\" AND \"ReadyCommitSha256\" IS NULL)");
+
                             t.HasCheckConstraint("CK_V8SequentialAdmissions_Length", "\"ExpectedPlaintextLength\" BETWEEN 0 AND 16777216 AND \"ReservedCiphertextBytes\" BETWEEN 44 AND 16777680");
 
                             t.HasCheckConstraint("CK_V8SequentialAdmissions_Scope", "\"KeyEpoch\" >= 1 AND \"ExpectedGeneration\" >= 0");

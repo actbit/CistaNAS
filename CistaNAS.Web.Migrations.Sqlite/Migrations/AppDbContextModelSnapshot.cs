@@ -639,6 +639,12 @@ namespace CistaNAS.Web.Migrations.Sqlite.Migrations
                     b.Property<Guid>("SaveId")
                         .HasColumnType("TEXT");
 
+                    b.Property<long?>("AbandonedCatalogRevision")
+                        .HasColumnType("INTEGER");
+
+                    b.Property<long?>("AbandonedPriorRevision")
+                        .HasColumnType("INTEGER");
+
                     b.Property<long>("ExpectedGeneration")
                         .HasColumnType("INTEGER");
 
@@ -667,6 +673,8 @@ namespace CistaNAS.Web.Migrations.Sqlite.Migrations
 
                     b.ToTable("V8SequentialAdmissions", null, t =>
                         {
+                            t.HasCheckConstraint("CK_V8SequentialAdmissions_Abandonment", "(\"AbandonedCatalogRevision\" IS NULL AND \"AbandonedPriorRevision\" IS NULL) OR (\"AbandonedCatalogRevision\" IS NOT NULL AND \"AbandonedPriorRevision\" IS NOT NULL AND \"AbandonedPriorRevision\" >= 0 AND \"AbandonedPriorRevision\" <= \"AbandonedCatalogRevision\" AND \"ReadyCommitSha256\" IS NULL)");
+
                             t.HasCheckConstraint("CK_V8SequentialAdmissions_Length", "\"ExpectedPlaintextLength\" BETWEEN 0 AND 16777216 AND \"ReservedCiphertextBytes\" BETWEEN 44 AND 16777680");
 
                             t.HasCheckConstraint("CK_V8SequentialAdmissions_Scope", "\"KeyEpoch\" >= 1 AND \"ExpectedGeneration\" >= 0");
