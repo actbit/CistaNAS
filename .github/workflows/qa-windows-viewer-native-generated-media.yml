@@ -125,7 +125,7 @@ jobs:
                           var tail=surface.ObservePlayback()!.Value;
                           Click(window, "再生 / 一時停止");
                           await WaitAsync(() => surface.ObservePlayback()?.State == VLCState.Paused, "pause near the end", ct, () => error);
-                          Click(window, "-10秒");
+                          Click(window, "−10秒");
                           Click(window, "再生 / 一時停止");
                           await WaitAsync(() => surface.ObservePlayback() is { State: VLCState.Playing } p
                               && p.Position >= 7_000 && p.Position < tail.Position-6_000
