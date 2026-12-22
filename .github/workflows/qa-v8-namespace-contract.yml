@@ -1,0 +1,42 @@
+name: QA V8 namespace contract
+on:
+  push:
+    branches: [qa/v8-namespace-contract-5b3227a]
+permissions:
+  contents: read
+jobs:
+  shared-synthetic:
+    strategy:
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 5b3227a49deb018aae93a07c6c80f116b114bd5a
+          persist-credentials: false
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 10.0.x
+      - name: Test exact shared contract head
+        run: |
+          set -euo pipefail
+          git rev-parse HEAD
+          mkdir -p QaNamespace
+          cat > QaNamespace/QaNamespace.csproj <<'EOF'
+          <Project Sdk="Microsoft.NET.Sdk">
+            <PropertyGroup><TargetFramework>net10.0</TargetFramework><ImplicitUsings>enable</ImplicitUsings><Nullable>enable</Nullable></PropertyGroup>
+            <ItemGroup>
+              <ProjectReference Include="../CistaNAS.Shared/CistaNAS.Shared.csproj" />
+              <Compile Include="../CistaNAS.Tests/V8NamespaceRecordsTests.cs" />
+              <Using Include="Xunit" />
+              <PackageReference Include="Microsoft.NET.Test.Sdk" Version="18.13.0" />
+              <PackageReference Include="xunit" Version="2.9.3" />
+              <PackageReference Include="xunit.runner.visualstudio" Version="3.1.5" />
+            </ItemGroup>
+          </Project>
+          EOF
+          dotnet test QaNamespace -c Release --logger 'console;verbosity=normal'
