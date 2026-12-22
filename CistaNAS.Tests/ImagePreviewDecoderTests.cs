@@ -152,4 +152,36 @@ public sealed class ImagePreviewDecoderTests
         ];
         return [..jpeg.AsSpan(0, 2), ..exif, ..jpeg.AsSpan(2)];
     }
+
+
+    [Fact]
+    public void OrdinaryAnimatedWebpFlagsStaticPreview()
+    {
+        // Three ordinary 12 × 12 red/green/blue frames encoded losslessly by Pillow/libwebp,
+        // each 600ms, loop enabled. The preview intentionally shows only the first frame.
+        byte[] animated = Convert.FromBase64String("UklGRrQAAABXRUJQVlA4WAoAAAACAAAACwAACwAAQU5JTQYAAAAAAAAAAABBTk1GKAAAAAAAAAAAAAsAAAsAAFgCAAJWUDhMDwAAAC8LwAIABxD9j/4HIqL/AQBBTk1GKAAAAAAAAAAAAAsAAAsAAFgCAABWUDhMDwAAAC8LwAIAB1DAiP4HIqL/AQBBTk1GKAAAAAAAAAAAAAsAAAsAAFgCAABWUDhMDwAAAC8LwAIABxDR//4HIqL/AQA=");
+        using var preview = ImagePreviewDecoder.Decode(animated, out bool firstFrameOnly);
+        Assert.True(firstFrameOnly);
+        Assert.Equal(new PixelSize(12, 12), preview.PixelSize);
+        using var png = new MemoryStream();
+        preview.Save(png);
+        png.Position = 0;
+        using var frame = SKBitmap.Decode(png);
+        Assert.Equal(SKColors.Red, frame.GetPixel(6, 6));
+    }
+
+    [Fact]
+    public void OrdinaryStillPngDoesNotFlagStaticPreview()
+    {
+        using var source = new SKBitmap(12, 12);
+        source.Erase(new SKColor(18, 34, 172, 128));
+        using var png = source.Encode(SKEncodedImageFormat.Png, 100);
+        using var preview = ImagePreviewDecoder.Decode(png.ToArray(), out bool firstFrameOnly);
+        Assert.False(firstFrameOnly);
+        using var saved = new MemoryStream();
+        preview.Save(saved);
+        saved.Position = 0;
+        using var rendered = SKBitmap.Decode(saved);
+        Assert.Equal(128, rendered.GetPixel(6, 6).Alpha);
+    }
 }

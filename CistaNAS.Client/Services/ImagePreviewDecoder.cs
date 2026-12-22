@@ -9,16 +9,20 @@ public static class ImagePreviewDecoder
     private const int MaxSide = 1600;
     private const long MaxPixels = 32L * 1024 * 1024;
 
-    public static Bitmap Decode(byte[] bytes) => DecodeCore(bytes, restrictV8: false);
+    public static Bitmap Decode(byte[] bytes) => DecodeCore(bytes, restrictV8: false, inspectAnimation: false, out _);
+
+    /// <summary>Reports when the ordinary viewer can show only the first frame of an animated WebP.</summary>
+    public static Bitmap Decode(byte[] bytes, out bool firstFrameOnly)
+        => DecodeCore(bytes, restrictV8: false, inspectAnimation: true, out firstFrameOnly);
 
     public static Bitmap DecodeV8(byte[] bytes)
     {
         if (bytes.Length is 0 or > 8 * 1024 * 1024)
             throw new InvalidDataException("画像の表示上限は 8 MiB です。");
-        return DecodeCore(bytes, restrictV8: true);
+        return DecodeCore(bytes, restrictV8: true, inspectAnimation: false, out _);
     }
 
-    private static Bitmap DecodeCore(byte[] bytes, bool restrictV8)
+    private static Bitmap DecodeCore(byte[] bytes, bool restrictV8, bool inspectAnimation, out bool firstFrameOnly)
     {
         using var probe = new MemoryStream(bytes, writable: false);
         using var codec = SKCodec.Create(probe);
@@ -29,6 +33,8 @@ public static class ImagePreviewDecoder
         int width = codec.Info.Width, height = codec.Info.Height;
         if ((long)width * height > MaxPixels)
             throw new InvalidDataException("画像の画素数が表示上限を超えています。");
+        firstFrameOnly = inspectAnimation && codec.EncodedFormat == SKEncodedImageFormat.Webp
+            && codec.FrameCount > 1;
         if (codec.EncodedFormat == SKEncodedImageFormat.Jpeg && codec.EncodedOrigin != SKEncodedOrigin.TopLeft)
             return DecodeOrientedJpeg(codec, width, height);
 
