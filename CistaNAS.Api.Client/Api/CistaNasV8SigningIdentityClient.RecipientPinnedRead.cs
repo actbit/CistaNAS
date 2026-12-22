@@ -165,6 +165,33 @@ public sealed partial class CistaNasV8SigningIdentityClient
         return OpenPinnedPathAsync(path, () => RequireReceiverScope(login), expected, metadata, key, loginLifetime, ct);
     }
 
+    internal async Task<bool> RevalidateRecipientPinnedDescriptorAsync(V8ReceiverSlotsSession login,
+        V8ReceivedKey received, V8PinnedReadScope expected, ReadOnlyMemory<byte> verifiedEncryptedMetadata,
+        CancellationToken loginLifetime, CancellationToken ct)
+    {
+        RequireReceiverScope(login);
+        var file = expected.File;
+        if (!loginLifetime.CanBeCanceled || verifiedEncryptedMetadata.Length is < 1 or > V8SignedMetadataLimit
+            || file.FileId == Guid.Empty || expected.ContentGeneration < 1 || !ReferenceEquals(received.Login, login)
+            || file.DeploymentId != login.DeploymentId || file.VolumeId != received.VolumeId || file.KeyEpoch != received.KeyEpoch)
+            return false;
+
+        using var linked = CancellationTokenSource.CreateLinkedTokenSource(ct, loginLifetime);
+        using var deadline = ReceiverDeadline(linked.Token);
+        string path = FormattableString.Invariant(
+            $"{ReceiverSlotsPath}/{received.Expected.SlotId:D}/volumes/{file.VolumeId:D}/files/{file.FileId:D}?epoch={file.KeyEpoch}&generation={expected.ContentGeneration}");
+        using var request = CreateRequest(HttpMethod.Get, path);
+        using var response = await _http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead,
+            deadline.Token).ConfigureAwait(false);
+        if (response.StatusCode != HttpStatusCode.OK || response.Headers.CacheControl?.NoStore != true)
+            return false;
+        var wire = await ReadReceiverJsonAsync<V8PinnedDescriptorWire>(response, V8PinnedDescriptorLimit,
+            deadline.Token, V8PinnedDescriptorJson).ConfigureAwait(false);
+        deadline.Token.ThrowIfCancellationRequested();
+        return wire.Scope == expected && wire.EncryptedMetadata is { } encrypted
+            && CryptographicOperations.FixedTimeEquals(encrypted, verifiedEncryptedMetadata.Span);
+    }
+
     internal Task<V8PinnedFileReader> OpenVerifiedOwnerPinnedFileAsync(V8OwnerVolumesSession login,
         V8PinnedReadScope expected, ReadOnlyMemory<byte> verifiedEncryptedMetadata, ReadOnlyMemory<byte> unlockedGroupKey,
         CancellationToken loginLifetime, CancellationToken ct = default, bool allowAuthenticatedRamCache = false)
