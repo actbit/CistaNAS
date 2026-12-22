@@ -111,7 +111,12 @@ internal sealed class LinuxE2eeFuseOperations : IFuseOperations, IFuseRenameWith
             bool write = flags.HasFlag(PosixOpenFlags.Write) || flags.HasFlag(PosixOpenFlags.ReadWrite);
             bool truncate = flags.HasFlag(PosixOpenFlags.Truncate);
             if (_adapter.Options.ReadOnly && (write || truncate)) return PosixResult.EROFS;
-            ulong handle = Wait(_adapter.OpenAsync(PathOf(path), write, create: false, truncate));
+            string name = PathOf(path);
+            bool writeOnly = flags.HasFlag(PosixOpenFlags.Write) && !flags.HasFlag(PosixOpenFlags.ReadWrite)
+                && !flags.HasFlag(PosixOpenFlags.Append);
+            ulong handle = _adapter is ILinuxFuseExactExistingAccess capability
+                ? Wait(capability.OpenExistingAsync(name, write, writeOnly, truncate))
+                : Wait(_adapter.OpenAsync(name, write, create: false, truncate));
             currentInfo.Context = handle;
             return PosixResult.Success;
         });
@@ -480,6 +485,14 @@ public sealed class LinuxE2eeFuseMountHost : IE2eeFuseMountHost, IDisposable
     internal static void RunWritableForeground(V8FuseFixtureBackend adapter) => RunWritable(adapter);
 
     internal static void RunWritableForeground(V8FuseNamedProjection adapter) => RunWritable(adapter);
+
+    internal static void RunKnownLengthFixtureForeground(ILinuxFuseBackend adapter)
+    {
+        if (adapter is not ILinuxFuseExactExistingAccess || !OperatingSystem.IsLinux()
+            || adapter.Options.CommitOnRelease || adapter.Options.AllowOther)
+            throw new ArgumentException("An explicit private exact-access mount with no release commit is required.", nameof(adapter));
+        RunWritable(adapter);
+    }
 
     private static void RunWritable(ILinuxFuseBackend adapter)
     {

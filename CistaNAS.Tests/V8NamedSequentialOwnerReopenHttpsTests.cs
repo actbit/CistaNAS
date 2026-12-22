@@ -33,11 +33,12 @@ using CistaNAS.Client.Api;
 
 namespace CistaNAS.Tests;
 
-public sealed class V8NamedSequentialOwnerReopenHttpsTests
+public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
 {
     [Fact]
     public async Task OwnerOrdinaryPinnedReopensNamedSequentialFileAfterRestart()
     {
+        bool native = Environment.GetEnvironmentVariable("CISTANAS_QA_SEQ_KERNEL") == "1";
         const string owner = "named-sequential-owner", receiver = "named-sequential-receiver", filename = "received-large.bin";
         const string fixturePassword = "Synthetic-seq-Pass-17!";
         const long length = 5 * 1024 * 1024 + 19;
@@ -125,10 +126,16 @@ public sealed class V8NamedSequentialOwnerReopenHttpsTests
                 Guid operation = Guid.NewGuid();
                 try
                 {
-                    using var next = new GeneratedBytes(length);
-                    var published = await ownerClient.ReplacePrivateSequentialOwnerFileAsync(ownerSession, expected, operation,
-                        length, next, group, phrase, login.Token);
-                    Assert.Equal(expected, published);
+                    if (native)
+                        await NativeSequentialWriteAsync(ownerClient, ownerSession, state, ownerEnrollment.Card, filename,
+                            expected, operation, volumePass, phrase, group, length, wire, login.Token);
+                    else
+                    {
+                        using var next = new GeneratedBytes(length);
+                        var published = await ownerClient.ReplacePrivateSequentialOwnerFileAsync(ownerSession, expected, operation,
+                            length, next, group, phrase, login.Token);
+                        Assert.Equal(expected, published);
+                    }
                     Assert.Equal(6, wire.Stages);
                     Assert.Equal(2, wire.FinalSuccesses);
                     Assert.Equal(1, wire.Dropped);
@@ -166,6 +173,8 @@ public sealed class V8NamedSequentialOwnerReopenHttpsTests
                     byte[] group = groupKey.Borrow().ToArray();
                     try
                     {
+                        if (native) await NativeSequentialReadbackAsync(freshOwner, clientScope, ownerVolume,
+                            ownerEnrollment.Card, filename, volumePass, length, login.Token);
                         var ownerListing = Assert.IsType<V8VerifiedNamespace>(await freshOwner.ListVerifiedOwnerNamespaceAsync(
                             clientScope, ownerEnrollment.Card, volume, 1, group, login.Token));
                         var ownerEntry = Assert.Single(ownerListing.Entries);
@@ -304,6 +313,7 @@ public sealed class V8NamedSequentialOwnerReopenHttpsTests
             app.MapV8NamespaceReads(deployment, storage);
             app.MapV8PinnedFileReads(deployment, storage);
             app.MapV8NamedAdmittedFileWrites(deployment, storage);
+            if (native) app.MapV8SignedAdmittedFileWrites(deployment, storage);
             if (namedTarget is not null)
                 app.MapPrivateNamedSequentialReplacement(namedTarget, ownerPin, Open, storage, explicitlyEnabled: true);
             return app;
