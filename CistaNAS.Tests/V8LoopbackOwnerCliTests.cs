@@ -1,3 +1,4 @@
+using CistaNAS.FileSystem.Fuse;
 using Microsoft.Data.Sqlite;
 using System.Security.Cryptography;
 using System.Text.Json;
@@ -48,6 +49,7 @@ public sealed class V8LoopbackOwnerCliTests
             || File.Exists("/dev/fuse") && Path.IsPathFullyQualified(cli) && File.Exists(cli)));
         string? realWeb = Environment.GetEnvironmentVariable("CISTANAS_QA_V8_PROGRAM_DLL");
         bool multi = Environment.GetEnvironmentVariable("CISTANAS_QA_V8_MULTI") == "1";
+        string? managedBridge = Environment.GetEnvironmentVariable("CISTANAS_QA_V8_PROGRAM_MANAGED_BRIDGE");
         long pairedRevision = 1;
         const string owner = "v8-cli-synthetic-owner", filename = "cli-owned.txt";
         const string accountPassword = "Synthetic-loopback-Account-38!";
@@ -517,7 +519,7 @@ public sealed class V8LoopbackOwnerCliTests
                             Assert.Contains("serve-pair.lock", await parallelLog);
                         }
                     }
-                    await RunChildMountAsync(endpoint, writable: false, async (_, stop) =>
+                    Func<CancellationToken, Task> mountedTest = async stop =>
                     {
                         await using var file = File.OpenRead(path);
                         byte[] hash = await SHA256.HashDataAsync(file, stop);
@@ -556,7 +558,11 @@ public sealed class V8LoopbackOwnerCliTests
                         static void CheckListing(string directory, params string[] names) =>
                             Assert.Equal(names, Directory.EnumerateFileSystemEntries(directory)
                                 .Select(p => Path.GetFileName(p)).OrderBy(x => x, StringComparer.Ordinal).ToArray());
-                    }, named ? namedCa : null);
+                    };
+                    if (managedBridge is not null)
+                        await RunManagedAsync(endpoint, namedCert, auth.AccessToken, managedBridge, iteration, mountedTest);
+                    else
+                        await RunChildMountAsync(endpoint, writable: false, (_, stop) => mountedTest(stop), named ? namedCa : null);
                 }
                 finally
                 {
@@ -579,6 +585,62 @@ public sealed class V8LoopbackOwnerCliTests
                     Console.WriteLine("V8_REAL_PROGRAM_LEGACY_REFUSED_PAIRED_WORK_ROOT");
                 }
                 finally { await StopProgramAsync(stock); }
+            }
+
+            async Task RunManagedAsync(Uri endpoint, X509Certificate2? expectedCertificate, string token,
+                string bridge, int iteration, Func<CancellationToken, Task> use)
+            {
+                Assert.True(named && expectedCertificate is not null);
+                V8LoopbackOwnerFuseMount.ValidateOrigin(endpoint, useLoopbackHostname: true);
+                using var wire = Assert.IsType<SocketsHttpHandler>(V8LoopbackOwnerFuseMount.CreateLoopbackHostnameHandler(endpoint));
+                // Same ephemeral fixture identity/normal host check as the fixture's HTTPS setup.
+                // Nothing in the product handler or installed trust is modified.
+                wire.SslOptions.RemoteCertificateValidationCallback = (_, presented, _, errors) =>
+                    presented is not null && (errors & ~SslPolicyErrors.RemoteCertificateChainErrors) == SslPolicyErrors.None
+                    && CryptographicOperations.FixedTimeEquals(presented.GetCertHash(HashAlgorithmName.SHA256),
+                        expectedCertificate!.GetCertHash(HashAlgorithmName.SHA256));
+                using var client = new CistaNasV8SigningIdentityClient(endpoint, token, wire);
+                using var mountedLogin = new CancellationTokenSource();
+                var ownerState = Assert.IsType<V8OwnSigningIdentity>(await client.GetOwnAsync(mountedLogin.Token));
+                var scoped = client.BindOwnerVolumes(ownerState, deployment, ownerPin);
+                var card = Assert.IsType<V8ContactIdentityCard>(ownerState.Enrollment?.Card);
+                var picked = Assert.IsType<V8OwnOwnerVolume>(await client.ReadOwnOwnerVolumeAsync(scoped, volume, mountedLogin.Token));
+                await using var verified = await V8FuseVerifiedOwnerMount.OpenAsync(mount, true, client, scoped, picked, card,
+                    _ => ValueTask.FromResult(volumePass.ToArray()),
+                    _ => throw new UnauthorizedAccessException("Readonly fixture has no writer."),
+                    mountedLogin.Token, readOnly: true);
+                using var operations = new LinuxE2eeFuseOperations(verified.Projection, directIo: true);
+                using var stop = new Microsoft.Win32.SafeHandles.SafeFileHandle((nint)ManagedEventFd(0, 0x80800), ownsHandle: true);
+                Assert.False(stop.IsInvalid);
+                var ready = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                Task<int> native = Task.Factory.StartNew(() => global::FuseDotNet.Fuse.RunHeaderDerivedReadOnly(
+                    operations, bridge, mount, (int)stop.DangerousGetHandle(), () => ready.TrySetResult()),
+                    CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default);
+                void Wake()
+                {
+                    if (ManagedWakeFd((int)stop.DangerousGetHandle(), 1) != 0)
+                        throw new IOException("Managed native stop was not delivered.");
+                }
+                using var onLogout = mountedLogin.Token.Register(Wake);
+                try
+                {
+                    await Task.WhenAny(ready.Task, native).WaitAsync(TimeSpan.FromSeconds(12));
+                    if (!ready.Task.IsCompleted) throw new IOException($"Managed native attach failed: {await native}");
+                    Assert.Equal(0, await MountToolAsync("mountpoint", "-q", mount));
+                    Console.WriteLine($"V8_MANAGED_PROGRAM_MOUNT {iteration}");
+                    using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(12));
+                    await use(deadline.Token).WaitAsync(deadline.Token);
+                }
+                finally
+                {
+                    if (!native.IsCompleted)
+                    {
+                        if (iteration == 0) Wake(); else mountedLogin.Cancel();
+                    }
+                    Assert.Equal(0, await native.WaitAsync(TimeSpan.FromSeconds(12)));
+                    Assert.Equal(32, await MountToolAsync("mountpoint", "-q", mount));
+                    Console.WriteLine($"V8_MANAGED_PROGRAM_CLEAN {iteration}");
+                }
             }
 
             (Process, Task<string>) LaunchWeb(int port, bool paired)
@@ -899,6 +961,12 @@ public sealed class V8LoopbackOwnerCliTests
 
 
     }
+
+    [DllImport("libc", EntryPoint = "eventfd")]
+    private static extern int ManagedEventFd(uint initial, int flags);
+
+    [DllImport("libc", EntryPoint = "eventfd_write")]
+    private static extern int ManagedWakeFd(int fd, ulong value);
 
     [DllImport("libc", EntryPoint = "open", SetLastError = true)]
     private static extern int OpenExistingReadWrite([MarshalAs(UnmanagedType.LPUTF8Str)] string path, int flags);
