@@ -1,0 +1,32 @@
+name: Isolated Win32 manual V8 vault GUI
+on:
+  push:
+    branches: [qa/win32-vault-fresh-session-fb3b1bf]
+permissions:
+  contents: read
+jobs:
+  win32-vault:
+    runs-on: windows-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: fb3b1bf2407a02ee28c0cebf355976bbb91a4fc8
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Prepare bounded test fixture only
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "fb3b1bf2407a02ee28c0cebf355976bbb91a4fc8"
+          test "$(git rev-parse HEAD^{tree})" = "45ae34cf353ff8d6763322979d1b86b021e2d0b6"
+          git show "$GITHUB_SHA:.github/qa/NativeWin32VaultQa.cs" > CistaNAS.Tests/NativeWin32VaultQa.cs
+          git diff --exit-code
+      - uses: actions/setup-dotnet@a98b56852c35b8e3190ac28c8c2271da59106c68
+        with:
+          global-json-file: global.json
+      - name: Actual Win32 vault and receiver slot wizard over isolated Kestrel HTTPS
+        run: >-
+          dotnet test CistaNAS.Tests/CistaNAS.Tests.csproj -m:1 -p:BuildInParallel=false
+          --filter "FullyQualifiedName~RealHttpsWin32ManualV8VaultSaveSyncAndSlotUse"
+          --logger "console;verbosity=detailed"
