@@ -46,6 +46,7 @@ public sealed partial class V8ReceiverSlotsViewModel
         _certifiedOwner = null;
         _nextReceivedFileOffset = null;
         HasCertifiedSelection = HasNextReceivedFilePage = false;
+        ClearReceivedFileSelection();
         ReceivedFiles.Clear();
         ReceivedFileStatus = "";
         if (CertifiedReceivedVolume.Length != 0) ReceivedStatus = "";
@@ -160,6 +161,7 @@ public sealed partial class V8ReceiverSlotsViewModel
             scope.EnsureCurrent();
             _nextReceivedFileOffset = null;
             HasNextReceivedFilePage = false;
+            ClearReceivedFileSelection();
             ReceivedFiles.Clear();
             ReceivedFileStatus = "";
         });
@@ -177,7 +179,7 @@ public sealed partial class V8ReceiverSlotsViewModel
             _nextReceivedFileOffset = page.NextOffset;
             HasNextReceivedFilePage = page.NextOffset.HasValue;
             ReceivedFileStatus = page.Items.Length == 0 ? "ファイル候補はありません。"
-                : "ファイル ID と世代は未照合です。ファイルはまだ開けません。";
+                : "ファイル ID と世代は未照合の候補です。開くときに所有者の署名を検証します。";
         });
     }
 }
