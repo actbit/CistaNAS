@@ -342,29 +342,29 @@ public sealed partial class V8OwnerVolumeEndpointTests
                     Assert.Contains(listing, x => x.FileName == selectedName && x.Length == payload.Length);
                     Assert.Equal(DokanNet.DokanResult.Success, callbacks.FindFilesWithPattern("\\", selectedName, out var matched, info));
                     Assert.Single(matched);
-                    var path = "\\" + selectedName;
-                    Assert.Equal(DokanNet.DokanResult.AccessDenied, callbacks.CreateFile(path, DokanNet.FileAccess.WriteData,
+                    var callbackPath = "\\" + selectedName;
+                    Assert.Equal(DokanNet.DokanResult.AccessDenied, callbacks.CreateFile(callbackPath, DokanNet.FileAccess.WriteData,
                         FileShare.Read, FileMode.Open, FileOptions.None, FileAttributes.Normal, info));
                     Assert.Null(info.Context);
-                    Assert.Equal(DokanNet.DokanResult.Success, callbacks.CreateFile(path, DokanNet.FileAccess.ReadData,
+                    Assert.Equal(DokanNet.DokanResult.Success, callbacks.CreateFile(callbackPath, DokanNet.FileAccess.ReadData,
                         FileShare.Read, FileMode.Open, FileOptions.None, FileAttributes.Normal, info));
                     var result = new byte[payload.Length];
-                    Assert.Equal(DokanNet.DokanResult.Success, callbacks.ReadFile(path, result, out var count, 0, info));
+                    Assert.Equal(DokanNet.DokanResult.Success, callbacks.ReadFile(callbackPath, result, out var count, 0, info));
                     Assert.Equal(result.Length, count);
                     Assert.Equal(SHA256.HashData(payload), SHA256.HashData(result));
                     var seek = new byte[17];
-                    Assert.Equal(DokanNet.DokanResult.Success, callbacks.ReadFile(path, seek, out var sought, payload.Length - 17, info));
+                    Assert.Equal(DokanNet.DokanResult.Success, callbacks.ReadFile(callbackPath, seek, out var sought, payload.Length - 17, info));
                     Assert.Equal(17, sought);
                     Assert.Equal(payload[^17..], seek);
-                    Assert.Equal(DokanNet.DokanResult.Success, callbacks.ReadFile(path, new byte[1], out var atEnd, payload.Length, info));
+                    Assert.Equal(DokanNet.DokanResult.Success, callbacks.ReadFile(callbackPath, new byte[1], out var atEnd, payload.Length, info));
                     Assert.Equal(0, atEnd);
-                    callbacks.Cleanup(path, info);
-                    callbacks.CloseFile(path, info);
-                    Assert.Equal(DokanNet.DokanResult.InvalidHandle, callbacks.ReadFile(path, result, out _, 0, info));
-                    Assert.Equal(DokanNet.DokanResult.Success, callbacks.CreateFile(path, DokanNet.FileAccess.ReadData,
+                    callbacks.Cleanup(callbackPath, info);
+                    callbacks.CloseFile(callbackPath, info);
+                    Assert.Equal(DokanNet.DokanResult.InvalidHandle, callbacks.ReadFile(callbackPath, result, out _, 0, info));
+                    Assert.Equal(DokanNet.DokanResult.Success, callbacks.CreateFile(callbackPath, DokanNet.FileAccess.ReadData,
                         FileShare.Read, FileMode.Open, FileOptions.None, FileAttributes.Normal, info));
                     callbackLife.Cancel();
-                    Assert.Equal(DokanNet.DokanResult.NotReady, callbacks.ReadFile(path, result, out _, 0, info));
+                    Assert.Equal(DokanNet.DokanResult.NotReady, callbacks.ReadFile(callbackPath, result, out _, 0, info));
                     Assert.Equal(DokanNet.DokanResult.NotReady, callbacks.FindFiles("\\", out var after, info));
                     Assert.Empty(after);
                     Console.WriteLine($"V8_MANAGED_DOKAN_CALLBACK_BYTES={result.Length} SHA={Convert.ToHexString(SHA256.HashData(result))} SEEK_CLOSE_AND_LOGOUT_PASSED");
