@@ -155,7 +155,7 @@ public sealed class V8SequentialCommittedStoreTests
                         fetches++;
                         return new(chunk, expectedLength);
                     }, login.Token);
-                    using var sha = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+                    using var networkSha = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
                     byte[] window = new byte[64 * 1024];
                     try
                     {
@@ -163,12 +163,12 @@ public sealed class V8SequentialCommittedStoreTests
                         {
                             int got = await reader.ReadAsync(at, window);
                             Assert.True(got > 0);
-                            sha.AppendData(window.AsSpan(0, got));
+                            networkSha.AppendData(window.AsSpan(0, got));
                             at += got;
                         }
                         Assert.Equal(request.Length, reader.Length);
                         using var generated = new GeneratedBytes(request.Length);
-                        byte[] observed = sha.GetHashAndReset();
+                        byte[] observed = networkSha.GetHashAndReset();
                         Assert.Equal(SHA256.HashData(generated), observed);
                         Console.WriteLine($"V8_SEQ_HTTPS_RESTART_FULL_SHA {Convert.ToHexString(observed)} CHUNKS {fetches}");
                     }
