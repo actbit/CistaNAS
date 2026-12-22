@@ -11,7 +11,7 @@ namespace CistaNAS.Tests;
 internal static class NativeV8ReceivedSharesFixture
 {
     public static async Task RunAsync(Window owner, DesktopV8ReceiverSession session, Guid slotId, Guid volume,
-        V8ContactIdentityCard ownerCard)
+        V8ContactIdentityCard ownerCard, Guid fileId, string password, string exactText, Func<int[]> chunkRequests)
     {
         using var lifetime = CancellationTokenSource.CreateLinkedTokenSource(session.Lifetime);
         var dialog = new V8ReceivedSharesWindow(session with { Lifetime = lifetime.Token });
@@ -20,7 +20,7 @@ internal static class NativeV8ReceivedSharesFixture
         {
             try
             {
-                await CheckAsync(dialog, session.State.Enrollment!.Card, slotId, volume, ownerCard);
+                await CheckAsync(dialog, session.State.Enrollment!.Card, slotId, volume, ownerCard, fileId, password, exactText, chunkRequests);
                 lifetime.Cancel();
                 checkedDialog.TrySetResult();
             }
@@ -33,17 +33,21 @@ internal static class NativeV8ReceivedSharesFixture
         var closed = dialog.ShowDialog(owner);
         try
         {
-            await checkedDialog.Task.WaitAsync(TimeSpan.FromSeconds(18));
+            await checkedDialog.Task.WaitAsync(TimeSpan.FromSeconds(35));
             await closed.WaitAsync(TimeSpan.FromSeconds(3));
             Assert.False(dialog.IsVisible);
             Assert.Empty(dialog.FindControl<ListBox>("VolumeRows")!.Items);
             Assert.Empty(dialog.FindControl<SelectableTextBlock>("VerifiedSummary")!.Text ?? "");
+            Assert.Empty(dialog.FindControl<TextBlock>("PreviewText")!.Text ?? "");
+            Assert.Empty(dialog.FindControl<TextBox>("PreviewPassword")!.Text ?? "");
+            Assert.Equal(new[] { 0, 1, 0, 1, 0, 1 }, chunkRequests());
+            Console.WriteLine("V8_DESKTOP_SIGNED_INLINE_LOGOUT_CLEARED");
         }
         finally { if (dialog.IsVisible) dialog.Close(); }
     }
 
     private static async Task CheckAsync(V8ReceivedSharesWindow dialog, V8ContactIdentityCard self,
-        Guid slotId, Guid volume, V8ContactIdentityCard owner)
+        Guid slotId, Guid volume, V8ContactIdentityCard owner, Guid fileId, string password, string exactText, Func<int[]> chunkRequests)
     {
         Assert.True(dialog.TryGetPlatformHandle()?.Handle is { } handle && handle != IntPtr.Zero);
         T Find<T>(string name) where T : Control => Assert.IsType<T>(dialog.FindControl<T>(name));
@@ -59,7 +63,7 @@ internal static class NativeV8ReceivedSharesFixture
             new ButtonAutomationPeer(button).Invoke();
         }
 
-        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(14));
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(30));
         async Task IdleAsync()
         {
             while (!panel.IsEnabled) await Task.Delay(25, deadline.Token);
@@ -98,5 +102,56 @@ internal static class NativeV8ReceivedSharesFixture
         Assert.Contains("未解錠", summary.Text!);
         Assert.Contains(volume.ToString("D"), summary.Text!);
         Assert.Contains(owner.UserId, summary.Text!);
+
+        Click("共有ファイル候補を表示");
+        await IdleAsync();
+        var files = Find<ListBox>("FileRows");
+        var fileRow = Assert.Single(files.Items, x => x!.ToString()!.Contains(fileId.ToString("D"), StringComparison.Ordinal));
+        Assert.Contains("世代 2", fileRow!.ToString());
+        files.SelectedItem = fileRow;
+        var passwordBox = Find<TextBox>("PreviewPassword");
+        var text = Find<TextBlock>("PreviewText");
+        var scroll = Find<ScrollViewer>("PreviewScroll");
+        Assert.False(passwordBox.IsUndoEnabled);
+        Assert.Equal('●', passwordBox.PasswordChar);
+
+        Assert.Empty(chunkRequests());
+        async Task OpenAsync(string attempted, bool expectRead)
+        {
+            int before = chunkRequests().Length;
+            passwordBox.Text = attempted;
+            Click("署名を照合してテキストを開く");
+            await IdleAsync();
+            Assert.Empty(passwordBox.Text ?? "");
+            Assert.Equal(expectRead ? new[] { 0, 1 } : Array.Empty<int>(), chunkRequests().Skip(before));
+        }
+        void Cleared()
+        {
+            Assert.Empty(text.Text ?? "");
+            Assert.False(scroll.IsVisible);
+            Assert.False(text.IsVisible);
+            Assert.False(text.IsEffectivelyVisible);
+            Assert.Empty(passwordBox.Text ?? "");
+        }
+        await OpenAsync(password + "!", expectRead: false);
+        Cleared();
+        Assert.Contains("開けませんでした", Find<TextBlock>("PreviewStatus").Text);
+        await OpenAsync(password, expectRead: true);
+        Assert.Equal(exactText, text.Text);
+        Assert.True(scroll.IsEffectivelyVisible);
+        Assert.True(text.IsEffectivelyVisible);
+        Assert.Contains("署名を照合済み", Find<TextBlock>("PreviewStatus").Text);
+
+        Click("表示を消す");
+        Cleared();
+        await OpenAsync(password, expectRead: true);
+        Assert.Equal(exactText, text.Text);
+        files.SelectedIndex = -1;
+        Cleared();
+        files.SelectedItem = fileRow;
+        await OpenAsync(password, expectRead: true);
+        Assert.Equal(exactText, text.Text);
+        // The caller now cancels the real session and ensures that the dialog and content clear.
+        Console.WriteLine("V8_DESKTOP_SIGNED_INLINE_WIN32: exact text visible; wrong password, close and selection cleared.");
     }
 }
