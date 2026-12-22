@@ -5,6 +5,7 @@ using Avalonia.Controls;
 using Avalonia.Interactivity;
 using Avalonia.Threading;
 using CistaNAS.Client.Api;
+using CistaNAS.Client.Services;
 using CistaNAS.Client.ViewModels;
 using CistaNAS.Shared.Crypto.V8;
 
@@ -22,6 +23,8 @@ public partial class V8OwnerVolumesWindow : Window
     private V8OwnerVolumeDraft? _pending;
     private Guid? _cursor;
     private bool _busy;
+    private readonly MountService _v8Drives = new();
+    private string? _mountedV8Key;
 
     public V8OwnerVolumesWindow()
     {
@@ -33,6 +36,7 @@ public partial class V8OwnerVolumesWindow : Window
     {
         session.Lifetime.ThrowIfCancellationRequested();
         _session = session;
+        DriveActions.IsVisible = MountService.SupportsDriveMount && session.Client.IsNumericLoopbackSession;
         _linked = CancellationTokenSource.CreateLinkedTokenSource(_stop, session.Lifetime);
         _stop = _linked.Token;
         _logout = session.Lifetime.Register(() => Dispatcher.UIThread.Post(() => { if (IsVisible) Close(); }));
@@ -45,6 +49,8 @@ public partial class V8OwnerVolumesWindow : Window
         _owner = null;
         _cursor = null;
         ClearPasswords();
+        DriveVolumePassword.Text = "";
+        _ = UnmountOnCloseAsync();
         VolumeIds.ItemsSource = null;
         Fingerprint.Text = Deployment.Text = Prepared.Text = Status.Text = "";
         _logout.Dispose();
@@ -178,6 +184,53 @@ public partial class V8OwnerVolumesWindow : Window
         await new V8OwnerSaveWindow(session.Client, owner, volume, _stop).ShowDialog(this);
     });
 
+    private async void MountDriveClick(object? sender, RoutedEventArgs e) => await Run(async () =>
+    {
+        if (!DriveActions.IsVisible || _session is not { } session || _owner is not { } owner
+            || session.State.Enrollment is not { } enrolled || VolumeIds.SelectedItem is not Guid id
+            || _pending is not null || _mountedV8Key is not null) return;
+        string letter = (DriveLetter.Text ?? "").Trim().ToUpperInvariant();
+        byte[] password = Utf8.GetBytes(DriveVolumePassword.Text ?? "");
+        DriveVolumePassword.Text = "";
+        string key = $"v8-owner/{owner.DeploymentId:D}/{id:D}";
+        try
+        {
+            if (letter.Length != 2 || letter[0] is < 'A' or > 'Z' || letter[1] != ':' || password.Length == 0)
+            {
+                Status.Text = "空きドライブ文字（例: X:）とボリュームパスワードを入力してください。";
+                return;
+            }
+            var volume = await session.Client.ReadOwnOwnerVolumeAsync(owner, id, _stop);
+            if (volume is null) { Status.Text = "選んだボリュームを確認できません。"; return; }
+            await _v8Drives.MountV8OwnerReadOnlyAsync(key, letter, session.Client, owner, volume,
+                enrolled.Card, password, _stop);
+            _stop.ThrowIfCancellationRequested();
+            _mountedV8Key = key;
+            Status.Text = $"{letter} に読み取り専用でマウントしました。この画面を閉じると解除されます。";
+            SetDraftState();
+        }
+        catch (Exception) when (!_stop.IsCancellationRequested)
+        {
+            Status.Text = "読み取り専用ドライブを開始できません。空きドライブ文字、Dokan、ローカル接続を確認してください。";
+        }
+        finally { CryptographicOperations.ZeroMemory(password); }
+    });
+
+    private async void UnmountDriveClick(object? sender, RoutedEventArgs e) => await Run(async () =>
+    {
+        if (_mountedV8Key is not { } key) return;
+        await _v8Drives.UnmountAsync(key);
+        _mountedV8Key = null;
+        SetDraftState();
+        Status.Text = "ドライブのマウントを解除しました。";
+    });
+
+    private async Task UnmountOnCloseAsync()
+    {
+        try { await _v8Drives.UnmountAllAsync(); }
+        catch (Exception e) { System.Diagnostics.Trace.TraceWarning("V8 drive cleanup failed: {0}", e.GetType().Name); }
+    }
+
     private async Task Run(Func<Task> action)
     {
         if (_busy || _stop.IsCancellationRequested || _session is null) return;
@@ -211,5 +264,7 @@ public partial class V8OwnerVolumesWindow : Window
         Prepare.IsEnabled = NewPassword.IsEnabled = ConfirmPassword.IsEnabled = canPrepare;
         OpenSave.IsEnabled = OpenShare.IsEnabled = canPrepare && _owner is not null && VolumeIds.SelectedItem is Guid;
         Commit.IsEnabled = !canPrepare;
+        MountDrive.IsEnabled = OpenSave.IsEnabled && _mountedV8Key is null;
+        UnmountDrive.IsEnabled = _mountedV8Key is not null;
     }
 }

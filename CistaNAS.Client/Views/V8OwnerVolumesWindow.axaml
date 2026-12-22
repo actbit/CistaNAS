@@ -20,6 +20,14 @@
                 <ListBox x:Name="VolumeIds" Height="116" SelectionMode="Single" SelectionChanged="SelectedVolumeChanged" />
                 <Button x:Name="OpenSave" Content="選択したボリュームにファイルを追加" Click="OpenSelected" IsEnabled="False" />
                 <Button x:Name="OpenShare" Content="選択したボリュームを共有" Click="ShareSelected" IsEnabled="False" />
+                <StackPanel x:Name="DriveActions" IsVisible="False" Spacing="8">
+                    <TextBlock TextWrapping="Wrap" Text="ローカル検証用の Dokan ドライブです。読み取り専用で、この画面を閉じると解除されます。" />
+                    <TextBox x:Name="DriveLetter" MaxLength="2" Watermark="空きドライブ文字（例: X:）" />
+                    <TextBox x:Name="DriveVolumePassword" PasswordChar="*" MaxLength="1024" IsUndoEnabled="False"
+                             Watermark="ボリュームパスワード" />
+                    <Button x:Name="MountDrive" Content="読み取り専用ドライブを開く" Click="MountDriveClick" IsEnabled="False" />
+                    <Button x:Name="UnmountDrive" Content="ドライブを解除" Click="UnmountDriveClick" IsEnabled="False" />
+                </StackPanel>
                 <Separator />
                 <TextBlock FontWeight="Bold" Text="新規ボリューム" />
                 <TextBox x:Name="NewPassword" PasswordChar="*" MaxLength="1024" Watermark="新しいボリュームパスワード" />
