@@ -1,0 +1,130 @@
+using System.Net;
+using System.Security.Claims;
+using System.Security.Cryptography;
+using CistaNAS.Shared.Crypto.V8;
+using CistaNAS.Web.Identity;
+using CistaNAS.Web.Services.V8;
+using CistaNAS.Web.Storage;
+using Microsoft.AspNetCore.Authentication.JwtBearer;
+using Microsoft.AspNetCore.Authorization;
+
+namespace CistaNAS.Web.Api;
+
+// Internal opt-in binding only. No startup registration. Callers must supply the
+// independently established single-file authority; never infer it from body fields.
+internal static class V8SequentialReplacementEndpoints
+{
+    internal static void MapPrivateSequentialReplacement(this IEndpointRouteBuilder app, V8PinnedReadScope target, V8SlotSignerPin pin,
+        Func<AppDbContext> open, IStorageProvider objects, bool explicitlyEnabled)
+    {
+        if (!explicitlyEnabled) return;
+        if (target is not { ContentGeneration: >= 2, File: { } file }
+            || file.DeploymentId == Guid.Empty || file.VolumeId == Guid.Empty || file.FileId == Guid.Empty
+            || file.KeyEpoch < 1 || string.IsNullOrWhiteSpace(pin.UserId))
+            throw new ArgumentException("A single authorized existing-file capability is required.", nameof(target));
+        var api = app.MapGroup(V8SequentialReplacementHttp.Route)
+            .RequireAuthorization(new AuthorizeAttribute { AuthenticationSchemes = JwtBearerDefaults.AuthenticationScheme });
+        api.AddEndpointFilter(async (context, next) =>
+        {
+            HttpContext http = context.HttpContext;
+            http.Response.Headers.CacheControl = "no-store";
+            if (!http.Request.IsHttps || !IPAddress.IsLoopback(http.Connection.RemoteIpAddress ?? IPAddress.None)
+                || http.User.FindFirstValue(ClaimTypes.NameIdentifier) != pin.UserId)
+                return Results.NotFound();
+            try { return await next(context); }
+            catch (Exception e) when (e is InvalidDataException or System.Text.Json.JsonException or EndOfStreamException)
+            { return Results.Conflict(); }
+        });
+        api.MapPost("/begin", async Task<IResult> (HttpContext http, CancellationToken ct) =>
+        {
+            if (http.Request.ContentLength is not (> 0 and <= 4096))
+                return Results.BadRequest();
+            var request = await http.Request.ReadFromJsonAsync<V8SequentialReservation>(ct);
+            if (request?.Target != target) return Results.NotFound();
+            await using var db = open();
+            await new V8SequentialStagingService(db, objects, pin.UserId).CreateAsync(request, ct);
+            return Results.NoContent();
+        });
+        api.MapPost("/stage/{save:guid}/{ordinal:int}", async Task<IResult> (
+            HttpContext http, Guid save, int ordinal, CancellationToken ct) =>
+        {
+            const int max = V8SequentialSavePreparation.PlainChunkLimit + 44;
+            if (save == Guid.Empty || ordinal < 0 || ordinal >= V8SequentialSavePreparation.MaxObjects
+                || http.Request.ContentLength is not (> 0 and <= max)
+                || http.Request.Headers["X-Sequential-Cipher-Sha256"].Count != 1)
+                return Results.BadRequest();
+            await using var db = open();
+            var binding = await LoadBoundAsync(db, save, ct);
+            if (binding is null) return Results.NotFound();
+            var item = new V8SequentialObject(ordinal, (int)http.Request.ContentLength.Value,
+                http.Request.Headers["X-Sequential-Cipher-Sha256"].ToString());
+            byte[] payload = new byte[item.CiphertextLength];
+            try
+            {
+                await http.Request.Body.ReadExactlyAsync(payload, ct);
+                return Results.Ok(await new V8SequentialStagingService(db, objects, pin.UserId)
+                    .StageAsync(binding, item, payload, ct));
+            }
+            finally { CryptographicOperations.ZeroMemory(payload); }
+        });
+        api.MapPost("/final", async Task<IResult> (HttpContext http, CancellationToken ct) =>
+        {
+            // JSON may carry base64; the service still enforces the canonical 128 KiB intent.
+            if (http.Request.ContentLength is not (> 0 and <= 192 * 1024)) return Results.BadRequest();
+            var intent = await http.Request.ReadFromJsonAsync<V8SequentialCommitIntent>(ct);
+            if (intent?.Reservation?.Target != target) return Results.NotFound();
+            await using (var admission = open())
+                if (await LoadBoundAsync(admission, intent.Reservation.SaveId, ct) != intent.Reservation)
+                    return Results.NotFound();
+            if (!await HasExactCommittedAsync(intent, ct))
+            {
+                try
+                {
+                    await using var ready = open();
+                    await new V8SequentialStagingService(ready, objects, pin.UserId).VerifyAndMarkReadyAsync(intent, ct);
+                }
+                catch (InvalidDataException) when (!ct.IsCancellationRequested)
+                {
+                    // Readiness only accepts G1. Allow a simultaneous exact finalize to finish;
+                    // a different or unauthorized receipt is never used as a substitute.
+                    if (!await HasExactCommittedAsync(intent, ct)) throw;
+                }
+            }
+            await using var db = open();
+            return Results.Ok(await new V8SequentialCommittedStore(db, pin.UserId).PublishUnnamedReplacementAsync(intent, ct));
+        });
+        api.MapGet("/current", async Task<IResult> (CancellationToken ct) =>
+        {
+            await using var db = open();
+            var current = await new V8SequentialCommittedReadService(db).DescribeOwnAsync(target, pin, ct);
+            return current is null ? Results.NotFound() : Results.Ok(current);
+        });
+        api.MapGet("/current/{ordinal:int}", async Task<IResult> (int ordinal, CancellationToken ct) =>
+        {
+            await using var db = open();
+            var current = await new V8SequentialCommittedReadService(db).DescribeOwnAsync(target, pin, ct);
+            if (current is null || ordinal < 0 || ordinal >= current.Objects.Count) return Results.NotFound();
+            var payload = await objects.ReadAsync(V8SequentialStagingService.ObjectKey(current.Reservation, ordinal), ct);
+            return payload is null || payload.Length != current.Objects[ordinal].CiphertextLength
+                ? Results.NotFound() : Results.Bytes(payload, "application/octet-stream");
+        });
+        async Task<V8SequentialReservation?> LoadBoundAsync(AppDbContext db, Guid save, CancellationToken ct)
+        {
+            var row = await V8SequentialCommitBinding.FindAdmissionAsync(db, target.File, save, ct);
+            if (row is null || row.OwnerId != pin.UserId || row.FormatVersion != 1
+                || row.ExpectedGeneration != target.ContentGeneration - 1 || row.KeyEpoch != target.File.KeyEpoch
+                || row.ExpectedPlaintextLength is < 0 or > V8SequentialSavePreparation.MaxPlainLength)
+                return null;
+            return new(target, save, row.ExpectedPlaintextLength, V8SequentialSavePreparation.PlainChunkLimit);
+        }
+
+        async Task<bool> HasExactCommittedAsync(V8SequentialCommitIntent supplied, CancellationToken ct)
+        {
+            await using var db = open();
+            var current = await new V8SequentialCommittedReadService(db).DescribeOwnAsync(target, pin, ct);
+            return current is not null && CryptographicOperations.FixedTimeEquals(
+                V8SequentialCommitBinding.Digest(current),
+                V8SequentialCommitBinding.Digest(V8SequentialCommitBinding.Snapshot(supplied)));
+        }
+    }
+}
