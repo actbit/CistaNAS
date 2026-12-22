@@ -15,6 +15,13 @@ public partial class V8ReceivedSharesWindow
     private const int PreviewLimit = 64 * 1024;
     private const int ImagePreviewLimit = 8 * 1024 * 1024;
     private Bitmap? _previewBitmap;
+    private sealed record PdfPages(FileRow Row, byte[] Bytes, int Count)
+    {
+        public int Page { get; set; }
+    }
+    private PdfPages? _pdfPages;
+    // UI-thread ownership; a worker may borrow bytes only until the awaited render finishes.
+    private PdfPages? _pdfRenderBorrow;
     private Stream? _previewVideo;
     private V8CertifiedRecipientVolume? _certifiedVolume;
     private V8VerifiedSlotOwner? _certifiedOwner;
@@ -51,12 +58,94 @@ public partial class V8ReceivedSharesWindow
         video?.Dispose(); // Cancels range reads before the native renderer is released.
         PreviewVideo.Input = null;
         VideoPanel.IsVisible = false;
-        PreviewImage.Source = null;
-        _previewBitmap?.Dispose();
-        _previewBitmap = null;
+        var pages = _pdfPages;
+        _pdfPages = null;
+        if (pages is not null && !ReferenceEquals(_pdfRenderBorrow, pages))
+            CryptographicOperations.ZeroMemory(pages.Bytes);
+        PdfPagePanel.IsVisible = false;
+        PdfPageLabel.Text = "";
+        ClearRaster();
         PreviewText.IsVisible = PreviewImage.IsVisible = PreviewScroll.IsVisible = false;
         DismissPreview.IsEnabled = false;
     }
+
+    private void ClearRaster()
+    {
+        PreviewImage.Source = null;
+        PreviewImage.IsVisible = false;
+        _previewBitmap?.Dispose();
+        _previewBitmap = null;
+    }
+
+    private void UpdatePdfPageControls(PdfPages pages)
+    {
+        PdfPagePanel.IsVisible = true;
+        PdfPageLabel.Text = $"{pages.Page + 1} / {pages.Count}";
+        PreviousPdfPage.IsEnabled = pages.Page > 0;
+        NextPdfPage.IsEnabled = pages.Page < pages.Count - 1;
+    }
+
+    private async void PreviousPdfPageClick(object? sender, RoutedEventArgs e) => await NavigatePdfAsync(-1);
+    private async void NextPdfPageClick(object? sender, RoutedEventArgs e) => await NavigatePdfAsync(1);
+
+    private Task NavigatePdfAsync(int direction) => RunAsync(async () =>
+    {
+        if (_session is not { } session || _model is not { } model || _certifiedVolume is not { } volume
+            || _certifiedOwner is not { } owner || _pdfPages is not { } pages
+            || pages.Row.VerifiedName is not { } entry || !ReferenceEquals(FileRows.SelectedItem, pages.Row)) return;
+        int index = pages.Page + direction;
+        if (index < 0 || index >= pages.Count) return;
+
+        using var stop = CancellationTokenSource.CreateLinkedTokenSource(_stop, session.Lifetime);
+        long revision = _fileRevision;
+        try
+        {
+            _previewOperation = stop;
+            // Keep only the selected document's already verified bytes. Recheck live
+            // recipient authority and its exact signed descriptor before another render.
+            bool current = await model.RevalidateOpenedNamedVolumeFileAsync(volume, owner, entry, stop.Token);
+            if (!CanShow()) return;
+            if (!current) throw new InvalidDataException();
+
+            // Clear the old raster before starting another native render. The only
+            // PDF source buffer is borrowed until that render returns, including on close.
+            ClearRaster();
+            _pdfRenderBorrow = pages;
+            var result = await Task.Run(() => PdfPreviewDecoder.Render(pages.Bytes, index), stop.Token);
+            if (!CanShow()) { result.Image.Dispose(); return; }
+            if (result.Count != pages.Count) { result.Image.Dispose(); throw new InvalidDataException(); }
+
+            _previewBitmap = result.Image;
+            PreviewImage.Source = result.Image;
+            PreviewImage.IsVisible = true;
+            pages.Page = index;
+            UpdatePdfPageControls(pages);
+            PreviewStatus.Text = "所有者の署名を照合済み: " + pages.Row;
+        }
+        catch (OperationCanceledException) { if (CanShow()) ClearPreview(); }
+        catch (Exception ex) when (ex is InvalidDataException or ArgumentException or CryptographicException
+            or HttpRequestException or IOException or InvalidOperationException or NotSupportedException)
+        {
+            if (CanShow())
+            {
+                ClearPreview();
+                PreviewStatus.Text = "PDFのページを開けませんでした。署名・世代・受け取り用パスワードを確認してください。";
+            }
+        }
+        finally
+        {
+            if (ReferenceEquals(_previewOperation, stop)) _previewOperation = null;
+            if (ReferenceEquals(_pdfRenderBorrow, pages))
+            {
+                _pdfRenderBorrow = null;
+                if (!ReferenceEquals(_pdfPages, pages)) CryptographicOperations.ZeroMemory(pages.Bytes);
+            }
+        }
+
+        bool CanShow() => Current && revision == _fileRevision && !stop.IsCancellationRequested
+            && ReferenceEquals(_previewOperation, stop) && ReferenceEquals(_model, model)
+            && ReferenceEquals(_pdfPages, pages) && ReferenceEquals(FileRows.SelectedItem, pages.Row);
+    });
 
     private void FileSelectionChanged(object? sender, SelectionChangedEventArgs e)
     {
@@ -212,6 +301,7 @@ public partial class V8ReceivedSharesWindow
                 return;
             }
             byte[] bytes = new byte[checked((int)reader.Length)];
+            bool retainPdf = false;
             try
             {
                 for (int offset = 0; offset < bytes.Length;)
@@ -258,9 +348,16 @@ public partial class V8ReceivedSharesWindow
                     PreviewText.IsVisible = true;
                 }
                 PreviewScroll.IsVisible = DismissPreview.IsEnabled = true;
-                PreviewStatus.Text = "所有者の署名を照合済み: " + selected + (pdf ? $"（PDF 1 / {pageCount}）" : "");
+                if (pdf)
+                {
+                    var pages = new PdfPages(selected, bytes, pageCount);
+                    _pdfPages = pages;
+                    retainPdf = true;
+                    UpdatePdfPageControls(pages);
+                }
+                PreviewStatus.Text = "所有者の署名を照合済み: " + selected;
             }
-            finally { CryptographicOperations.ZeroMemory(bytes); }
+            finally { if (!retainPdf) CryptographicOperations.ZeroMemory(bytes); }
         }
         catch (OperationCanceledException) { }
         catch (Exception ex) when (ex is InvalidDataException or ArgumentException or CryptographicException

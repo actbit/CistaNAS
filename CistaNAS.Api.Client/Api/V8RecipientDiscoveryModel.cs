@@ -191,6 +191,28 @@ public sealed class V8RecipientDiscoveryModel : IDisposable
         return null;
     }
 
+    /// <summary>Recheck a still-selected open document without retaining any passphrase or key.
+    /// Opening a different row still requires full name and file verification.</summary>
+    internal async Task<bool> RevalidateOpenedNamedVolumeFileAsync(
+        V8CertifiedRecipientVolume selected, V8VerifiedSlotOwner owner, V8VerifiedNamespaceEntry entry,
+        CancellationToken ct)
+    {
+        if (entry.FileScope is not { } expected || entry.VerifiedMetadata is not { } metadata
+            || expected.File.DeploymentId != _scope.DeploymentId || expected.File.VolumeId != selected.VolumeId
+            || expected.File.KeyEpoch != selected.KeyEpoch)
+            return false;
+        using var op = BeginOperation(ct);
+        var attachment = await ReadVerifiedAttachmentAsync(selected.VolumeId, owner, op.Token).ConfigureAwait(false);
+        if (attachment is null || attachment.Volume != selected) return false;
+        bool current = await _client.RevalidateRecipientPinnedDescriptorAsync(_scope, attachment.Key, expected,
+            metadata, _login, op.Token).ConfigureAwait(false);
+        lock (_gate)
+        {
+            op.Token.ThrowIfCancellationRequested();
+            return current && !_disposed && attachment.Revision == _revision;
+        }
+    }
+
     private sealed record VerifiedAttachment(V8CertifiedRecipientVolume Volume, V8ReceivedKey Key, long Revision);
 
     private async Task<VerifiedAttachment?> ReadVerifiedAttachmentAsync(Guid volumeId, V8VerifiedSlotOwner trustedOwner,
