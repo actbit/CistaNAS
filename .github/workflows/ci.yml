@@ -124,6 +124,19 @@ jobs:
             -t 30 -c:v libx264 -pix_fmt yuv420p -g 15 -c:a aac \
             -movflags +faststart "$RUNNER_TEMP/viewer-smoke.mp4"
           dotnet run --project CistaNAS.Viewer.SmokeTests -c Release -- --software-video "$RUNNER_TEMP/viewer-smoke.mp4"
+      - name: Exercise delayed Linux viewer seek waiting and close
+        if: runner.os == 'Linux'
+        timeout-minutes: 5
+        shell: bash
+        run: |
+          command -v ffmpeg >/dev/null || (sudo apt-get update -qq && sudo apt-get install -y ffmpeg)
+          clip="$RUNNER_TEMP/viewer-delayed-seek.mp4"
+          ffmpeg -hide_banner -loglevel error -y -f lavfi -i testsrc2=size=640x360:rate=25 \
+            -t 45 -an -c:v libx264 -preset ultrafast -crf 16 -g 25 -pix_fmt yuv420p -movflags +faststart "$clip"
+          dotnet build CistaNAS.Viewer.SmokeTests -c Release
+          for mode in single burst paused close-pending; do
+            xvfb-run -a dotnet run --no-build --project CistaNAS.Viewer.SmokeTests -c Release -- --delayed-seek-notice "$clip" "$mode"
+          done
       - name: Package framework-dependent viewer
         run: |
           dotnet publish CistaNAS.Client.Viewer/CistaNAS.Client.Viewer.csproj -c Release -r ${{ matrix.rid }} \
