@@ -407,7 +407,7 @@ jobs:
                       CistaNAS.Mobile.Platform.StreamingViewerActivity.QaV8VideoFixture=true;
                       stage="native-mp4-launch";
                       const string label="署名を照合してMP4を開く";
-                      var previewButton=view.GetVisualDescendants().OfType<Button>().Single(b=>Equals(b.Content,label));
+                      var previewButton=view.GetVisualDescendants().OfType<Avalonia.Controls.Button>().Single(b=>Equals(b.Content,label));
                       var panel=previewButton.GetVisualParent() ?? throw new InvalidOperationException();
                       var secret=panel.GetVisualDescendants().OfType<TextBox>().Single(t=>t.PlaceholderText=="受け取り専用パスワード"
                           && t.IsEffectivelyVisible && t.IsEffectivelyEnabled && t.PasswordChar=='●' && !t.IsUndoEnabled);
