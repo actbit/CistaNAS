@@ -45,6 +45,7 @@ public sealed class V8LoopbackOwnerCliTests
             return; // The QA job additionally requires native result markers.
         Assert.True(OperatingSystem.IsLinux() && File.Exists("/dev/fuse") && Path.IsPathFullyQualified(cli) && File.Exists(cli));
         string? realWeb = Environment.GetEnvironmentVariable("CISTANAS_QA_V8_PROGRAM_DLL");
+        bool indexedStop = Environment.GetEnvironmentVariable("CISTANAS_QA_V8_INDEXED_GRACEFUL") == "1";
         const string owner = "v8-cli-synthetic-owner", filename = "cli-owned.txt";
         const string accountPassword = "Synthetic-loopback-Account-38!";
         const string volumeSecret = "fixture loopback volume unlock", communicationSecret = "fixture loopback communication pass";
@@ -97,7 +98,7 @@ public sealed class V8LoopbackOwnerCliTests
                     await api.StageOwnerFileChunkAsync(ownerScope, draft, ordinal, login.Token);
                 Assert.Equal(1, (await api.CommitOwnerFileSaveAsync(ownerScope, draft, login.Token)).Generation);
 
-                if (realWeb is null)
+                if (realWeb is null && !indexedStop)
                 {
                 await RunChildMountAsync(Origin(server), writable: true, async (child, deadline) =>
                 {
@@ -142,6 +143,11 @@ public sealed class V8LoopbackOwnerCliTests
                 }
                 await server.StopAsync();
             }
+            if (indexedStop)
+            {
+                await RunIndexedGracefulLifecycleAsync();
+                return;
+            }
             if (realWeb is not null)
             {
                 await RunActualProgramPairAsync(realWeb);
@@ -170,6 +176,94 @@ public sealed class V8LoopbackOwnerCliTests
             CryptographicOperations.ZeroMemory(phrase);
             CryptographicOperations.ZeroMemory(volumePass);
             if (await MountToolAsync("mountpoint", "-q", mount) != 0) root.Delete(recursive: true);
+        }
+
+        async Task RunIndexedGracefulLifecycleAsync()
+        {
+            // Only ordinary admission/staging. Gracefully close before asking for commit.
+            // No process kill, clock manipulation, storage/provider fault, or terminal mutation.
+            var expected = new V8ExpectedSnapshot(deployment, volume, 1, 1);
+            string before = Path.Combine(root.FullName, "independent-prior");
+            var report = await V8QuiescedLocalPair.CopyAsync(dbPath, Path.Combine(root.FullName, "objects"),
+                before, expected, ownerPin);
+            Assert.Equal(1, report.Files);
+            string beforeDb = Path.Combine(before, V8QuiescedLocalPair.DatabaseFile);
+            byte[] priorDatabase = SHA256.HashData(await File.ReadAllBytesAsync(beforeDb));
+            Guid saveId = Guid.NewGuid();
+            Guid fileId;
+            using var selectLifetime = new CancellationTokenSource();
+            {
+                await using var writing = BuildHttps(writes: true);
+                await writing.StartAsync();
+                using var http = new HttpClient(TrustFixture()) { BaseAddress = Origin(writing) };
+                using var response = await http.PostAsJsonAsync("/api/v1/auth/login", new LoginRequest(owner, accountPassword));
+                response.EnsureSuccessStatusCode();
+                var token = Assert.IsType<LoginResponse>(await response.Content.ReadFromJsonAsync<LoginResponse>());
+                using var client = new CistaNasV8SigningIdentityClient(Origin(writing), token.AccessToken, TrustFixture());
+                var scope = client.BindOwnerVolumes(Assert.IsType<V8OwnSigningIdentity>(await client.GetOwnAsync()), deployment, ownerPin);
+                var state = Assert.IsType<V8OwnOwnerVolume>(await client.ReadOwnOwnerVolumeAsync(scope, volume));
+                using var group = V8OwnerPasswordBootstrap.Open(state.Scope, state.PasswordWrap, volumePass);
+                byte[] key = group.Borrow().ToArray();
+                try
+                {
+                    var catalog = Assert.IsType<V8VerifiedNamespace>(await client.ListVerifiedOwnerNamespaceAsync(
+                        scope, enrollment.Card, volume, 1, key, selectLifetime.Token));
+                    var prior = Assert.Single(catalog.Entries).FileScope!;
+                    Assert.Equal(1, prior.ContentGeneration);
+                    fileId = prior.File.FileId;
+                    using var appInput = new MemoryStream(replacement, writable: false);
+                    var draft = await client.PrepareOwnerFileFromStreamAsync(scope, state, prior.File, saveId,
+                        prior.ContentGeneration, appInput, appInput.Length, volumePass, selectLifetime.Token, chunkSize: 4096);
+                    draft = client.SignPreparedOwnerFileSave(scope, draft, phrase, selectLifetime.Token);
+                    Assert.Equal(2, draft.ChunkCount);
+                    await client.BeginOwnerFileSaveAsync(scope, draft, selectLifetime.Token);
+                    await client.StageOwnerFileChunkAsync(scope, draft, 0, selectLifetime.Token);
+                }
+                finally { CryptographicOperations.ZeroMemory(key); }
+                await writing.StopAsync();
+                Console.WriteLine("V8_INDEXED_ORDINARY_STAGE_THEN_GRACEFUL_STOP");
+            }
+
+            {
+                // The fresh host only maps read APIs; no dedicated Program write activation.
+                await using var reader = BuildHttps(writes: false);
+                await using (var service = reader.Services.CreateAsyncScope())
+                {
+                    var db = service.ServiceProvider.GetRequiredService<AppDbContext>();
+                    var anchor = await db.Set<V8UploadAdmissionRecord>().AsNoTracking().SingleAsync(a =>
+                        a.DeploymentId == deployment && a.VolumeId == volume && a.FileId == fileId && a.SaveId == saveId);
+                    Assert.False(anchor.IsExpired);
+                    Assert.Equal(1, anchor.ExpectedGeneration);
+                    Assert.Equal(2, anchor.ChunkCount);
+                    var ordinal = await db.Set<V8UploadOrdinalRecord>().AsNoTracking().SingleAsync(a =>
+                        a.DeploymentId == deployment && a.VolumeId == volume && a.FileId == fileId && a.SaveId == saveId);
+                    Assert.Equal(0, ordinal.Ordinal);
+                    Assert.False(await db.Set<V8SaveOperationReceipt>().AnyAsync(r => r.SaveId == saveId));
+                    var error = await Assert.ThrowsAsync<InvalidDataException>(() => V8PairedSnapshotVerifier
+                        .VerifySignedNamespaceAsync(db, storage, expected, ownerPin));
+                    Assert.Contains("unfinished admitted save", error.Message);
+                    Console.WriteLine("V8_INDEXED_OUTSTANDING_AFTER_RESTART ACTIVE PARTIAL_1_OF_2 NO_RECEIPT PAIRED_SNAPSHOT_REFUSED");
+                }
+                await reader.StartAsync();
+                await RunChildMountAsync(Origin(reader), writable: false, async (_, stop) =>
+                {
+                    await using var file = File.OpenRead(path);
+                    Assert.Equal(initial.LongLength, file.Length);
+                    var hash = await SHA256.HashDataAsync(file, stop);
+                    Assert.Equal(SHA256.HashData(initial), hash);
+                    Console.WriteLine($"V8_INDEXED_PRIOR_NATIVE_REOPEN_SHA {file.Length} {Convert.ToHexString(hash)}");
+                });
+                await reader.StopAsync();
+            }
+
+            Assert.Equal(priorDatabase, SHA256.HashData(await File.ReadAllBytesAsync(beforeDb)));
+            var priorDbOptions = new DbContextOptionsBuilder<AppDbContext>()
+                .UseSqlite(new SqliteConnectionStringBuilder
+                { DataSource = beforeDb, Mode = SqliteOpenMode.ReadOnly, Pooling = false }.ToString()).Options;
+            await using var priorPair = new AppDbContext(priorDbOptions);
+            Assert.Equal(report, await V8PairedSnapshotVerifier.VerifySignedNamespaceAsync(priorPair,
+                new LocalStorageProvider(Path.Combine(before, V8QuiescedLocalPair.ObjectsDirectory)), expected, ownerPin));
+            Console.WriteLine("V8_INDEXED_INDEPENDENT_PRIOR_PAIR_STILL_VERIFIED");
         }
 
         async Task RunActualProgramPairAsync(string web)
