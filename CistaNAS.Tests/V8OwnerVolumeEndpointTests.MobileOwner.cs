@@ -69,7 +69,20 @@ public sealed partial class V8OwnerVolumeEndpointTests
             Assert.Equal(32, opened.Borrow().Length);
         }
         finally { System.Security.Cryptography.CryptographicOperations.ZeroMemory(entered); }
+        vm.FilePassword = password;
+        bool pickerOpened = false;
+        await vm.PrepareFileAsync(_ =>
+        {
+            pickerOpened = true;
+            return Task.FromResult<V8OwnerVolumesViewModel.FileSource?>(null);
+        });
+        Assert.False(pickerOpened);
+        Assert.False(vm.HasFileDraft);
+        Assert.Empty(vm.FilePassword);
+        Assert.Contains("利用できません", vm.FileStatus);
+        Assert.Equal(2, observed.Writes);
         mobile.Navigation.NavigateToRoot(new ConnectViewModel(mobile));
+        Assert.Empty(vm.FileStatus);
         Assert.Empty(vm.VolumeIds);
         Assert.Empty(vm.Fingerprint);
         Assert.Null(vm.SelectedId);
