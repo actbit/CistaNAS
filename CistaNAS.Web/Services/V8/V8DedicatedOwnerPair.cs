@@ -70,7 +70,7 @@ internal sealed class V8DedicatedOwnerPair(FileStream lease, int port, string ce
             string objects = Path.Combine(work, V8QuiescedLocalPair.ObjectsDirectory);
             if (!File.Exists(database) || IsLink(database) || !Directory.Exists(objects) || IsLink(objects))
                 throw new InvalidOperationException("Dedicated working pair is incomplete.");
-            var bytes = new LocalStorageProvider(objects);
+            var bytes = new LocalStorageProvider(objects, enableImmutableCreate: true);
             var readOnly = new DbContextOptionsBuilder<AppDbContext>().UseSqlite(new SqliteConnectionStringBuilder
                 { DataSource = database, Mode = SqliteOpenMode.ReadOnly, Pooling = false }.ToString()).Options;
             await using (var db = new AppDbContext(readOnly))
