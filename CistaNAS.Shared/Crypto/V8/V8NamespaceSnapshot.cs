@@ -5,7 +5,7 @@ namespace CistaNAS.Shared.Crypto.V8;
 public sealed record V8NamespaceSnapshot(Guid DeploymentId, Guid VolumeId, int KeyEpoch, long CatalogRevision,
     V8NamespaceSnapshotEntry[] Entries);
 public sealed record V8NamespaceSnapshotEntry(V8AuthenticatedNamespaceRecord Name, V8ConferredFileProof? FileProof,
-    byte[]? EncryptedFileMetadata);
+    byte[]? EncryptedFileMetadata, V8AuthenticatedNamespaceRecord? InitialName = null);
 public sealed record V8VerifiedNamespaceEntry(string RelativePath, V8PinnedReadScope? FileScope, byte[]? VerifiedMetadata);
 public sealed record V8VerifiedNamespace(long CatalogRevision, IReadOnlyList<V8VerifiedNamespaceEntry> Entries);
 
@@ -41,6 +41,17 @@ public static class V8NamespaceProjection
             byte[]? metadata = null;
             if (m.FileId is { } file)
             {
+                if (m.NodeRevision == 2)
+                {
+                    var first = entry.InitialName;
+                    if (first?.Mutation is not { } prior || prior.DeploymentId != deployment || prior.VolumeId != volume
+                        || prior.KeyEpoch != epoch || prior.FileId != file || prior.NodeId != m.NodeId
+                        || prior.NodeRevision != 1 || prior.ContentGeneration != 1 || prior.ParentNodeId is not null
+                        || m.ParentNodeId is not null || prior.OperationId == m.OperationId
+                        || first.NameLookupToken == entry.Name.NameLookupToken
+                        || !V8NamespaceRecords.Verify(prior, pin, owner, first)) throw Invalid();
+                }
+                else if (m.NodeRevision != 1 || entry.InitialName is not null) throw Invalid();
                 if (!files.Add(file) || entry.FileProof?.Scope is not { } candidate
                     || candidate.File != new V8FileDekContext(deployment, volume, file, epoch)
                     || candidate.ContentGeneration < m.ContentGeneration
@@ -51,7 +62,7 @@ public static class V8NamespaceProjection
                     entry.EncryptedFileMetadata) ?? throw Invalid();
                 scope = candidate;
             }
-            else if (entry.FileProof is not null || entry.EncryptedFileMetadata is not null) throw Invalid();
+            else if (entry.FileProof is not null || entry.EncryptedFileMetadata is not null || entry.InitialName is not null) throw Invalid();
             if (!nodes.TryAdd(m.NodeId, (m, name, scope, metadata))) throw Invalid();
         }
 

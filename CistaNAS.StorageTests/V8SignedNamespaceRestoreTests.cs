@@ -170,7 +170,14 @@ public sealed class V8SignedNamespaceRestoreTests
                 byte[] actual = new byte[g2.Length];
                 Assert.Equal(g2.Length, await reader.ReadAsync(0, actual));
                 Assert.Equal(SHA256.HashData(g2), SHA256.HashData(actual));
-                Assert.Null(await new V8NamespaceReadService(fresh, srcObjects).ListAsync(deployment, volume, 1, owner, null, default));
+                var listed = Assert.IsType<V8NamespaceSnapshot>(await new V8NamespaceReadService(fresh, srcObjects)
+                    .ListAsync(deployment, volume, 1, owner, null, default));
+                var views = V8NamespaceProjection.Open(listed, deployment, volume, 1, pin, enrollment.Card, group);
+                Assert.DoesNotContain(views.Entries, entry => entry.RelativePath == "survey.bin");
+                var renamedEntry = Assert.Single(views.Entries.Where(entry => entry.RelativePath == "renamed-survey.bin"));
+                Assert.Equal(new V8PinnedReadScope(main, 2), renamedEntry.FileScope);
+                Assert.Equal(verifiedBefore.VerifiedMetadata, renamedEntry.VerifiedMetadata);
+                Console.WriteLine($"V8_RENAME_{(pg ? "PG" : "SQLITE")}_VERIFIED_NEW_NAME");
                 await Assert.ThrowsAsync<InvalidDataException>(() =>
                     V8PairedSnapshotVerifier.VerifySignedNamespaceAsync(fresh, srcObjects, root2 with { CatalogRevision = 5 }, pin));
                 Console.WriteLine($"V8_RENAME_{(pg ? "PG" : "SQLITE")}_4133_SHA {Convert.ToHexString(SHA256.HashData(actual))}");
