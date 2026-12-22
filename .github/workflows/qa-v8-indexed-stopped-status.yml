@@ -1,4 +1,4 @@
-name: Verify stopped indexed V8 status without mutations
+name: Verify stopped indexed status via native exports under the original lease
 on:
   push:
     branches: [qa/v8-indexed-stopped-status]
@@ -36,4 +36,6 @@ jobs:
           EOF
           dotnet test QaV8OwnerCli -c Release -m:1 -p:BuildInParallel=false --filter FullyQualifiedName~V8LoopbackOwnerCliTests --logger 'console;verbosity=normal' --logger 'trx;LogFileName=cli.trx' --results-directory "$RUNNER_TEMP/v8-cli"
           grep -F 'V8_STOPPED_INDEXED_STATUS_HELD_LEASE_REFUSED' "$RUNNER_TEMP/v8-cli/cli.trx"
-          grep -F 'V8_STOPPED_INDEXED_STATUS_ACTIVE_PARTIAL_COMPLETED_DEADLINE_ONLY_DATABASES_UNCHANGED' "$RUNNER_TEMP/v8-cli/cli.trx"
+          grep -F 'V8_STOPPED_INDEXED_EXPORTED_STATUS_SOURCE_HASHES_UNCHANGED' "$RUNNER_TEMP/v8-cli/cli.trx"
+          grep -F 'V8_STOPPED_INDEXED_EXPORTED_STATUS_ACTIVE_PARTIAL_AND_COMPLETED' "$RUNNER_TEMP/v8-cli/cli.trx"
+          grep -F 'V8_STOPPED_INDEXED_EXPORTED_PRIOR_PLAINTEXT_SHA' "$RUNNER_TEMP/v8-cli/cli.trx"

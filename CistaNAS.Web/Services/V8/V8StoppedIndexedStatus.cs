@@ -1,3 +1,4 @@
+using System.Security.Cryptography;
 using CistaNAS.Shared.Crypto.V8;
 using CistaNAS.Web.Identity;
 using CistaNAS.Web.Storage;
@@ -19,6 +20,7 @@ internal static class V8StoppedIndexedStatus
         LeaseBusyOrUnavailable, LeaseAccessDenied, PriorDatabaseMissing, WorkingDatabaseMissing,
         PriorJournalPresent, WorkingJournalPresent, PriorObjectsMissing, PriorVerificationFailed,
         CurrentAuthorityMismatch, AdmissionLimit, AdmissionMismatch, OrdinalMismatch, ReceiptMismatch,
+        IndependentExportPathRequired, ExportSourceRollbackJournal, NativeExportFailed, WorkingObjectsMismatch,
     }
     internal sealed record Inspection(IReadOnlyList<Row>? Rows, Refusal Reason);
     private static Inspection Refuse(Refusal reason) => new(null, reason);
@@ -26,7 +28,8 @@ internal static class V8StoppedIndexedStatus
 
     internal static async Task<Inspection> InspectAsync(string workspace, string priorRoot,
         V8ExpectedSnapshot expected, V8ExpectedSnapshot priorExpected, V8SlotSignerPin owner,
-        bool operatorConfirmsStoppedAndDrained, TimeProvider? clock = null, CancellationToken ct = default)
+        bool operatorConfirmsStoppedAndDrained, TimeProvider? clock = null, CancellationToken ct = default,
+        string? freshNativeExportRoot = null)
     {
         if (!OperatingSystem.IsLinux()) return Refuse(Refusal.UnsupportedPlatform);
         if (!operatorConfirmsStoppedAndDrained) return Refuse(Refusal.OperatorNotStoppedAndDrained);
@@ -53,15 +56,59 @@ internal static class V8StoppedIndexedStatus
             string priorObjects = Path.Combine(priorRoot, V8QuiescedLocalPair.ObjectsDirectory);
             if (!SafeFile(previous)) return Refuse(Refusal.PriorDatabaseMissing);
             if (!SafeFile(current)) return Refuse(Refusal.WorkingDatabaseMissing);
-            if (!QuiescentSqlite(previous)) return Refuse(Refusal.PriorJournalPresent);
-            if (!QuiescentSqlite(current)) return Refuse(Refusal.WorkingJournalPresent);
             if (!Directory.Exists(priorObjects) || new DirectoryInfo(priorObjects).LinkTarget is not null)
                 return Refuse(Refusal.PriorObjectsMissing);
+            string? exportObjects = null;
+            string? originalWorkObjects = null;
+            if (freshNativeExportRoot is null)
+            {
+                if (!QuiescentSqlite(previous)) return Refuse(Refusal.PriorJournalPresent);
+                if (!QuiescentSqlite(current)) return Refuse(Refusal.WorkingJournalPresent);
+            }
+            else
+            {
+                // The original work lease stays held; no lease or role is invented in the exports.
+                if (!Path.IsPathFullyQualified(freshNativeExportRoot)) return Refuse(Refusal.IndependentExportPathRequired);
+                string export = Path.TrimEndingDirectorySeparator(Path.GetFullPath(freshNativeExportRoot));
+                if (!string.Equals(Path.GetDirectoryName(export), workspace, StringComparison.Ordinal)
+                    || AtOrUnder(export, priorRoot) || AtOrUnder(priorRoot, export)
+                    || File.Exists(export) || Directory.Exists(export) || new FileInfo(export).LinkTarget is not null)
+                    return Refuse(Refusal.IndependentExportPathRequired);
+                if (File.Exists(previous + "-journal") || File.Exists(current + "-journal"))
+                    return Refuse(Refusal.ExportSourceRollbackJournal);
+                string previousDir = Path.Combine(export, "prior");
+                string currentDir = Path.Combine(export, "working");
+                originalWorkObjects = Path.Combine(work, V8QuiescedLocalPair.ObjectsDirectory);
+                if (!Directory.Exists(originalWorkObjects) || new DirectoryInfo(originalWorkObjects).LinkTarget is not null)
+                    return Refuse(Refusal.WorkingObjectsMismatch);
+                try
+                {
+                    Directory.CreateDirectory(previousDir, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+                    Directory.CreateDirectory(currentDir, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+                    previous = NativeExport(previous, previousDir);
+                    current = NativeExport(current, currentDir);
+                    exportObjects = Path.Combine(previousDir, V8QuiescedLocalPair.ObjectsDirectory);
+                }
+                catch (IOException) { return Refuse(Refusal.NativeExportFailed); }
+                catch (SqliteException) { return Refuse(Refusal.NativeExportFailed); }
+                if (!QuiescentSqlite(previous)) return Refuse(Refusal.PriorJournalPresent);
+                if (!QuiescentSqlite(current)) return Refuse(Refusal.WorkingJournalPresent);
+            }
             try
             {
                 await using var pair = Open(previous);
-                _ = await V8PairedSnapshotVerifier.VerifySignedNamespaceAsync(pair, new LocalStorageProvider(priorObjects),
-                    priorExpected, owner, ct);
+                var priorStorage = new LocalStorageProvider(priorObjects);
+                if (exportObjects is null)
+                    _ = await V8PairedSnapshotVerifier.VerifySignedNamespaceAsync(pair, priorStorage, priorExpected, owner, ct);
+                else
+                {
+                    var exportStorage = new LocalStorageProvider(exportObjects, enableImmutableCreate: true);
+                    var copied = await V8PairedSnapshotVerifier.CopyVerifiedSignedNamespaceAsync(
+                        pair, priorStorage, exportStorage, priorExpected, owner, ct);
+                    var independentlyRead = await V8PairedSnapshotVerifier.VerifySignedNamespaceAsync(
+                        pair, exportStorage, priorExpected, owner, ct);
+                    if (copied != independentlyRead) return Refuse(Refusal.PriorVerificationFailed);
+                }
             }
             catch (InvalidDataException) { return Refuse(Refusal.PriorVerificationFailed); }
 
@@ -109,6 +156,27 @@ internal static class V8StoppedIndexedStatus
                         && f.Volume.OwnerId == anchor.OwnerId && f.KeyEpoch == anchor.KeyEpoch
                         && f.Generation >= anchor.ExpectedGeneration + 1, ct)))
                     return Refuse(Refusal.ReceiptMismatch);
+                if (originalWorkObjects is not null && receipt is null)
+                {
+                    var scope = new V8FileDekContext(anchor.DeploymentId, anchor.VolumeId, anchor.FileId, anchor.KeyEpoch);
+                    // Bind observed staged objects to only that original working object root.
+                    // A bound ordinal can legitimately have no object yet; do not infer publication.
+                    foreach (var part in ordinals)
+                    {
+                        string key = V8StagedObjectManifest.ObjectKey(scope, anchor.SaveId, part.Ordinal);
+                        string objectPath = Path.Combine(originalWorkObjects, key);
+                        for (DirectoryInfo? d = new FileInfo(objectPath).Directory; d is not null
+                            && AtOrUnder(d.FullName, originalWorkObjects); d = d.Parent)
+                            if (d.LinkTarget is not null) return Refuse(Refusal.WorkingObjectsMismatch);
+                        if (new FileInfo(objectPath).LinkTarget is not null) return Refuse(Refusal.WorkingObjectsMismatch);
+                        if (!File.Exists(objectPath)) continue;
+                        await using var staged = File.OpenRead(objectPath);
+                        if (staged.Length != part.Length || staged.Length > V8StagedObjectManifest.MaxChunkBytes
+                            || !CryptographicOperations.FixedTimeEquals(
+                                await SHA256.HashDataAsync(staged, ct), part.CiphertextSha256))
+                            return Refuse(Refusal.WorkingObjectsMismatch);
+                    }
+                }
                 State state = receipt is not null ? State.Completed : anchor.IsExpired ? State.Expired
                     : anchor.ExpiresAtUnixMilliseconds <= now ? State.DeadlineElapsed : State.Active;
                 result.Add(new(anchor.FileId, anchor.SaveId, anchor.ExpectedGeneration, state,
@@ -116,6 +184,24 @@ internal static class V8StoppedIndexedStatus
             }
             return new(result.AsReadOnly(), Refusal.None);
         }
+    }
+
+    private static string NativeExport(string source, string destinationDirectory)
+    {
+        string file = Path.Combine(destinationDirectory, V8QuiescedLocalPair.DatabaseFile);
+        if (File.Exists(file)) throw new IOException("A fresh native export is required.");
+        using var from = new SqliteConnection(new SqliteConnectionStringBuilder
+            { DataSource = source, Mode = SqliteOpenMode.ReadOnly, Pooling = false }.ToString());
+        using var to = new SqliteConnection(new SqliteConnectionStringBuilder
+            { DataSource = file, Mode = SqliteOpenMode.ReadWriteCreate, Pooling = false }.ToString());
+        from.Open();
+        to.Open();
+        from.BackupDatabase(to);
+        using var onlyDestination = to.CreateCommand();
+        onlyDestination.CommandText = "PRAGMA journal_mode=DELETE";
+        if (!string.Equals(onlyDestination.ExecuteScalar() as string, "delete", StringComparison.OrdinalIgnoreCase))
+            throw new IOException("The independent export could not be normalized.");
+        return file;
     }
 
     private static AppDbContext Open(string path)

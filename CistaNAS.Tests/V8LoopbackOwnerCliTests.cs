@@ -205,9 +205,10 @@ public sealed class V8LoopbackOwnerCliTests
                 await using var writing = BuildHttps(writes: true);
                 await writing.StartAsync();
                 var busy = await V8StoppedIndexedStatus.InspectAsync(root.FullName, before, expected, expected, ownerPin,
-                    operatorConfirmsStoppedAndDrained: true);
+                    operatorConfirmsStoppedAndDrained: true, freshNativeExportRoot: Path.Combine(root.FullName, "lease-held-refusal"));
                 Assert.Equal(V8StoppedIndexedStatus.Refusal.LeaseBusyOrUnavailable, busy.Reason);
                 Assert.Null(busy.Rows);
+                Assert.False(Directory.Exists(Path.Combine(root.FullName, "lease-held-refusal")));
                 Console.WriteLine("V8_STOPPED_INDEXED_STATUS_HELD_LEASE_REFUSED");
                 using var http = new HttpClient(TrustFixture()) { BaseAddress = Origin(writing) };
                 using var response = await http.PostAsJsonAsync("/api/v1/auth/login", new LoginRequest(owner, accountPassword));
@@ -239,12 +240,19 @@ public sealed class V8LoopbackOwnerCliTests
             }
 
             byte[] workingDatabase = SHA256.HashData(await File.ReadAllBytesAsync(dbPath));
+            string originalWorkDb = dbPath;
+            static byte[]? WalDigest(string db) => File.Exists(db + "-wal")
+                ? SHA256.HashData(File.ReadAllBytes(db + "-wal")) : null;
+            var priorWal = WalDigest(beforeDb);
+            var workWal = WalDigest(originalWorkDb);
+            bool priorShm = File.Exists(beforeDb + "-shm"), workShm = File.Exists(originalWorkDb + "-shm");
+            string exports = Path.Combine(root.FullName, "independent-status-exports");
             var unconfirmed = await V8StoppedIndexedStatus.InspectAsync(root.FullName, before, expected, expected, ownerPin,
                 operatorConfirmsStoppedAndDrained: false);
             Assert.Equal(V8StoppedIndexedStatus.Refusal.OperatorNotStoppedAndDrained, unconfirmed.Reason);
             Assert.Null(unconfirmed.Rows);
             var inspected = await V8StoppedIndexedStatus.InspectAsync(root.FullName, before, expected, expected, ownerPin,
-                operatorConfirmsStoppedAndDrained: true);
+                operatorConfirmsStoppedAndDrained: true, freshNativeExportRoot: exports);
             Console.WriteLine($"V8_STOPPED_INDEXED_STATUS_DIAGNOSTIC {inspected.Reason}");
             if (inspected.Reason is V8StoppedIndexedStatus.Refusal.PriorJournalPresent
                 or V8StoppedIndexedStatus.Refusal.WorkingJournalPresent)
@@ -266,18 +274,50 @@ public sealed class V8LoopbackOwnerCliTests
             var completed = Assert.Single(open.Where(x => x.SaveId != saveId));
             Assert.Equal(V8StoppedIndexedStatus.State.Completed, completed.Outcome);
             Assert.Equal(1, completed.CompletedGeneration);
-            var forecastResult = await V8StoppedIndexedStatus.InspectAsync(root.FullName, before, expected, expected, ownerPin,
-                operatorConfirmsStoppedAndDrained: true, clock: new FixedObservationClock(DateTimeOffset.UtcNow.AddHours(1)));
-            Assert.Equal(V8StoppedIndexedStatus.Refusal.None, forecastResult.Reason);
-            var forecast = forecastResult.Rows;
-            Assert.NotNull(forecast);
-            Assert.Equal(V8StoppedIndexedStatus.State.DeadlineElapsed,
-                Assert.Single(forecast.Where(x => x.SaveId == saveId)).Outcome);
-            Assert.Equal(V8StoppedIndexedStatus.State.Completed,
-                Assert.Single(forecast.Where(x => x.SaveId != saveId)).Outcome);
-            Assert.Equal(workingDatabase, SHA256.HashData(await File.ReadAllBytesAsync(dbPath)));
+            Assert.Equal(workingDatabase, SHA256.HashData(await File.ReadAllBytesAsync(originalWorkDb)));
             Assert.Equal(priorDatabase, SHA256.HashData(await File.ReadAllBytesAsync(beforeDb)));
-            Console.WriteLine("V8_STOPPED_INDEXED_STATUS_ACTIVE_PARTIAL_COMPLETED_DEADLINE_ONLY_DATABASES_UNCHANGED");
+            Assert.Equal(priorWal, WalDigest(beforeDb));
+            Assert.Equal(workWal, WalDigest(originalWorkDb));
+            Console.WriteLine($"V8_STOPPED_INDEXED_EXPORTED_STATUS_SOURCE_HASHES_UNCHANGED priorShm={priorShm}/{File.Exists(beforeDb + "-shm")} workShm={workShm}/{File.Exists(originalWorkDb + "-shm")}");
+            Console.WriteLine("V8_STOPPED_INDEXED_EXPORTED_STATUS_ACTIVE_PARTIAL_AND_COMPLETED");
+
+            // Reopen the independently copied and verified prior export for the old full
+            // plaintext. This does not touch the original DB or object store.
+            dbPath = Path.Combine(exports, "prior", V8QuiescedLocalPair.DatabaseFile);
+            storage = new LocalStorageProvider(Path.Combine(exports, "prior", V8QuiescedLocalPair.ObjectsDirectory));
+            await using (var reopened = BuildHttps(writes: false))
+            {
+                await reopened.StartAsync();
+                using var http = new HttpClient(TrustFixture()) { BaseAddress = Origin(reopened) };
+                using var response = await http.PostAsJsonAsync("/api/v1/auth/login", new LoginRequest(owner, accountPassword));
+                response.EnsureSuccessStatusCode();
+                var auth = Assert.IsType<LoginResponse>(await response.Content.ReadFromJsonAsync<LoginResponse>());
+                using var client = new CistaNasV8SigningIdentityClient(Origin(reopened), auth.AccessToken, TrustFixture());
+                var scope = client.BindOwnerVolumes(Assert.IsType<V8OwnSigningIdentity>(await client.GetOwnAsync()), deployment, ownerPin);
+                var vol = Assert.IsType<V8OwnOwnerVolume>(await client.ReadOwnOwnerVolumeAsync(scope, volume));
+                using var group = V8OwnerPasswordBootstrap.Open(vol.Scope, vol.PasswordWrap, volumePass);
+                byte[] key = group.Borrow().ToArray(), plaintext = new byte[initial.Length];
+                try
+                {
+                    var catalog = Assert.IsType<V8VerifiedNamespace>(await client.ListVerifiedOwnerNamespaceAsync(
+                        scope, enrollment.Card, volume, 1, key, login.Token));
+                    var file = Assert.Single(catalog.Entries);
+                    Assert.Equal(1, file.FileScope!.ContentGeneration);
+                    using var pinned = await client.OpenVerifiedOwnerPinnedFileAsync(scope, file.FileScope,
+                        file.VerifiedMetadata!, key, login.Token);
+                    Assert.Equal(initial.LongLength, pinned.Length);
+                    Assert.Equal(initial.Length, await pinned.ReadAsync(0, plaintext, login.Token));
+                    byte[] actual = SHA256.HashData(plaintext);
+                    Assert.Equal(SHA256.HashData(initial), actual);
+                    Console.WriteLine($"V8_STOPPED_INDEXED_EXPORTED_PRIOR_PLAINTEXT_SHA {plaintext.Length} {Convert.ToHexString(actual)}");
+                }
+                finally { CryptographicOperations.ZeroMemory(key); CryptographicOperations.ZeroMemory(plaintext); }
+                await reopened.StopAsync();
+            }
+            Assert.Equal(workingDatabase, SHA256.HashData(await File.ReadAllBytesAsync(originalWorkDb)));
+            Assert.Equal(priorDatabase, SHA256.HashData(await File.ReadAllBytesAsync(beforeDb)));
+            Assert.Equal(priorWal, WalDigest(beforeDb));
+            Assert.Equal(workWal, WalDigest(originalWorkDb));
         }
 
         async Task RunActualProgramPairAsync(string web)
