@@ -1,0 +1,141 @@
+name: Disposable E2E 241-242 native package startup
+on:
+  push:
+    branches: [qa/e2e241-242-native-package-install]
+permissions:
+  contents: read
+jobs:
+  native-package:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            rid: linux-x64
+          - os: macos-15
+            rid: osx-arm64
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: fb3b1bf2407a02ee28c0cebf355976bbb91a4fc8
+          persist-credentials: false
+      - uses: actions/setup-dotnet@a98b56852c35b8e3190ac28c8c2271da59106c68
+        with:
+          global-json-file: global.json
+      - name: Install documented Linux prerequisites and disposable window manager
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y libvlc-dev vlc-plugin-base vlc-plugin-video-output xvfb xdotool openbox
+      - name: Install documented macOS prerequisite
+        if: runner.os == 'macOS'
+        run: brew install --cask --appdir=/Applications vlc
+      - name: Publish with standard CI configuration and unpack in fresh directory
+        shell: bash
+        run: |
+          set -eu
+          test "$(git rev-parse HEAD)" = fb3b1bf2407a02ee28c0cebf355976bbb91a4fc8
+          dotnet --list-runtimes
+          uname -m
+          mkdir "$RUNNER_TEMP/qa-packed" "$RUNNER_TEMP/qa-unpacked"
+          dotnet publish CistaNAS.Client.Viewer/CistaNAS.Client.Viewer.csproj -c Release -r ${{ matrix.rid }} --self-contained false -o "$RUNNER_TEMP/qa-packed"
+          tar -czf "$RUNNER_TEMP/cistanas-viewer-${{ matrix.rid }}.tar.gz" -C "$RUNNER_TEMP/qa-packed" .
+          tar -xzf "$RUNNER_TEMP/cistanas-viewer-${{ matrix.rid }}.tar.gz" -C "$RUNNER_TEMP/qa-unpacked"
+          test -x "$RUNNER_TEMP/qa-unpacked/CistaNAS.Client"
+          cmp "$RUNNER_TEMP/qa-packed/CistaNAS.Client" "$RUNNER_TEMP/qa-unpacked/CistaNAS.Client"
+          printf 'QA_E2E_PACKAGE_UNPACKED\n'
+      - name: Start and cleanly close unpacked Linux client window
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -eu
+          xvfb-run -a bash -euc '
+            cd "$RUNNER_TEMP/qa-unpacked"
+            openbox >"$RUNNER_TEMP/qa-openbox.log" 2>&1 &
+            wm=$!
+            ./CistaNAS.Client >"$RUNNER_TEMP/qa-launch.log" 2>&1 &
+            app=$!
+            cleanup() { kill "$app" "$wm" 2>/dev/null || true; }
+            trap cleanup EXIT
+            id=$(timeout 30s xdotool search --sync --onlyvisible --all --pid "$app" --name "^CistaNAS Client$" | head -n 1)
+            test -n "$id"
+            test "$(xdotool getwindowname "$id")" = "CistaNAS Client"
+            printf "QA_E2E_LINUX_WINDOW_TITLE CistaNAS Client\n"
+            xdotool getwindowgeometry "$id"
+            xdotool windowactivate --sync "$id"
+            xdotool key alt+F4
+            for i in $(seq 1 15); do
+              if ! kill -0 "$app" 2>/dev/null; then break; fi
+              sleep 1
+            done
+            if kill -0 "$app" 2>/dev/null; then
+              cat "$RUNNER_TEMP/qa-launch.log"
+              exit 1
+            fi
+            wait "$app"
+            printf "QA_E2E_LINUX_CLEAN_CLOSE\n"
+          '
+      - name: Compile temporary native macOS window observer
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          cat >"$RUNNER_TEMP/qa-window.swift" <<'SWIFT'
+          import AppKit
+          import CoreGraphics
+          import Foundation
+
+          guard CommandLine.arguments.count == 2,
+                let pid = Int32(CommandLine.arguments[1]) else { exit(2) }
+          var identified = false
+          for _ in 0..<30 {
+              let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] ?? []
+              for w in list where (w[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value == pid {
+                  guard (w[kCGWindowLayer as String] as? NSNumber)?.intValue == 0,
+                        let bounds = w[kCGWindowBounds as String] as? [String: Any],
+                        let width = (bounds["Width"] as? NSNumber)?.doubleValue, width >= 400,
+                        let height = (bounds["Height"] as? NSNumber)?.doubleValue, height >= 400
+                  else { continue }
+                  let title = w[kCGWindowName as String] as? String ?? ""
+                  print("QA_E2E_MAC_NATIVE_WINDOW size=\(Int(width))x\(Int(height)) titleMatch=\(title == "CistaNAS Client") titleAvailable=\(!title.isEmpty)")
+                  identified = true
+                  break
+              }
+              if identified { break }
+              Thread.sleep(forTimeInterval: 1)
+          }
+          guard identified, let app = NSRunningApplication(processIdentifier: pid) else {
+              print("QA_E2E_MAC_WINDOW_OR_APP_UNAVAILABLE")
+              exit(3)
+          }
+          guard app.terminate() else {
+              print("QA_E2E_MAC_QUIT_REQUEST_UNAVAILABLE")
+              exit(4)
+          }
+          print("QA_E2E_MAC_QUIT_REQUESTED")
+          SWIFT
+          swiftc "$RUNNER_TEMP/qa-window.swift" -o "$RUNNER_TEMP/qa-window"
+      - name: Start and cleanly close unpacked macOS client window
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          set -eu
+          cd "$RUNNER_TEMP/qa-unpacked"
+          ./CistaNAS.Client >"$RUNNER_TEMP/qa-launch.log" 2>&1 &
+          app=$!
+          trap 'kill "$app" 2>/dev/null || true' EXIT
+          if ! "$RUNNER_TEMP/qa-window" "$app"; then
+            cat "$RUNNER_TEMP/qa-launch.log"
+            exit 1
+          fi
+          for i in $(seq 1 15); do
+            if ! kill -0 "$app" 2>/dev/null; then break; fi
+            sleep 1
+          done
+          if kill -0 "$app" 2>/dev/null; then
+            cat "$RUNNER_TEMP/qa-launch.log"
+            exit 1
+          fi
+          wait "$app"
+          printf 'QA_E2E_MAC_CLEAN_CLOSE\n'
