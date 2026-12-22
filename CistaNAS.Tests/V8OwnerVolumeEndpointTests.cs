@@ -620,6 +620,8 @@ public sealed partial class V8OwnerVolumeEndpointTests
             // The second generation is losslessly viewable as text in the native smoke.
             byte[] second = Enumerable.Range(0, first.Length).Select(i => (byte)('A' + (i * 7) % 26)).ToArray();
 
+            V8ConferredFileProof? publishedSecondProof = null;
+            byte[]? publishedSecondMetadata = null;
             async Task PublishAsync(long previous, byte[] plaintext, V8FileDekContext? alternate = null)
             {
                 var targetFile = alternate ?? file;
@@ -716,6 +718,14 @@ public sealed partial class V8OwnerVolumeEndpointTests
                     }
                     Assert.Equal(new CistaNasV8SigningIdentityClient.OwnerFileSaveReceipt(previous + 1, true),
                         await saveClient.CommitOwnerFileSaveAsync(localScope, draft, loginLifetime.Token));
+                    if (previous == 1 && alternate is null)
+                    {
+                        // Locally prepared plan bytes, not a descriptor fetched from the server.
+                        publishedSecondMetadata = plan.EncryptedMetadata.ToArray();
+                        publishedSecondProof = V8CommunicationIdentity.SignFileProof(ownerCommunication,
+                            ownerEnrollment.Salt, ownerEnrollment.DerivationVersion, deployment, ownerPin,
+                            new(targetFile, previous + 1), publishedSecondMetadata);
+                    }
 
                     async Task StageAsync(string path, byte[] body, HttpStatusCode status)
                     {
@@ -949,6 +959,26 @@ public sealed partial class V8OwnerVolumeEndpointTests
                             Assert.Equal(second.AsSpan(4092, 9).ToArray(), crossing);
                             openedLogin.Cancel();
                             await Assert.ThrowsAnyAsync<OperationCanceledException>(() => opened.ReadAsync(0, readBack).AsTask());
+                        }
+                        var ownerFileProof = Assert.IsType<V8ConferredFileProof>(publishedSecondProof);
+                        var provenMetadata = Assert.IsType<byte[]>(publishedSecondMetadata);
+                        using (var invalidProofLogin = new CancellationTokenSource())
+                        {
+                            int countBeforeProof = observed.ChunkRequests.Count;
+                            Assert.Throws<InvalidDataException>(() => receiverSession.OpenOwnerSignedRecipientFileAsync(
+                                receiverBinding, received, selected, fileScope,
+                                ownerFileProof with { Signature = new byte[ownerFileProof.Signature.Length] },
+                                provenMetadata, slotPassword, invalidProofLogin.Token));
+                            Assert.Equal(countBeforeProof, observed.ChunkRequests.Count);
+                        }
+                        using (var ownedProofReader = await receiverSession.OpenOwnerSignedRecipientFileAsync(
+                            receiverBinding, received, selected, fileScope, ownerFileProof,
+                            provenMetadata, slotPassword, loginLifetime.Token))
+                        {
+                            byte[] output = new byte[second.Length];
+                            Assert.Equal(second.Length, await ownedProofReader.ReadAsync(0, output));
+                            Assert.Equal(second, output);
+                            Assert.Equal(SHA256.HashData(second), SHA256.HashData(output));
                         }
                         byte[] otherMetadata = verifiedBytes.ToArray();
                         otherMetadata[0] ^= 1;
