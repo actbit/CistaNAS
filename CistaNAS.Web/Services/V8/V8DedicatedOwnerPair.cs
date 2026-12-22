@@ -12,7 +12,7 @@ namespace CistaNAS.Web.Services.V8;
 internal sealed class V8DedicatedOwnerPair(FileStream lease, int port, string certPath,
     Guid deploymentId, LocalStorageProvider storage) : IAsyncDisposable
 {
-    private const string Marker = ".cistanas-v8-owner-readonly";
+    private const string Marker = V8QuiescedLocalPair.DedicatedWorkMarker;
     internal int Port { get; } = port;
     internal string CertificatePath { get; } = certPath;
     internal Guid DeploymentId { get; } = deploymentId;
@@ -60,9 +60,8 @@ internal sealed class V8DedicatedOwnerPair(FileStream lease, int port, string ce
             var pin = new V8SlotSignerPin(owner, fingerprint.ToUpperInvariant());
             if (!Directory.Exists(work))
             {
-                await V8QuiescedLocalPair.CopyAsync(Path.Combine(source, V8QuiescedLocalPair.DatabaseFile),
+                await V8QuiescedLocalPair.CopyDedicatedWorkAsync(Path.Combine(source, V8QuiescedLocalPair.DatabaseFile),
                     Path.Combine(source, V8QuiescedLocalPair.ObjectsDirectory), work, expected, pin);
-                File.WriteAllText(Path.Combine(work, Marker), "verified working pair");
             }
             else if (!File.Exists(Path.Combine(work, Marker)) || IsLink(Path.Combine(work, Marker)))
                 throw new InvalidOperationException("Refusing a pre-existing unrecognized working directory.");

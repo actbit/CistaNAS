@@ -48,3 +48,6 @@ jobs:
           grep -F 'V8_REAL_PROGRAM_KERNEL_PAIR_SHA 0' "$RUNNER_TEMP/v8-cli/cli.trx"
           grep -F 'V8_REAL_PROGRAM_KERNEL_PAIR_SHA 1' "$RUNNER_TEMP/v8-cli/cli.trx"
           grep -F 'V8_REAL_PROGRAM_LEGACY_REFUSED_PAIRED_WORK_ROOT' "$RUNNER_TEMP/v8-cli/cli.trx"
+          grep -F 'V8_REAL_PROGRAM_REJECTED_PAIR_NOT_PUBLISHED' "$RUNNER_TEMP/v8-cli/cli.trx"
+          grep -F 'V8_REAL_PROGRAM_PUBLISHED_WORK_ROLE 0' "$RUNNER_TEMP/v8-cli/cli.trx"
+          grep -F 'V8_REAL_PROGRAM_PUBLISHED_WORK_ROLE 1' "$RUNNER_TEMP/v8-cli/cli.trx"
