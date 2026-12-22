@@ -35,6 +35,7 @@ public partial class V8ReceivedSharesWindow
         FilePanel.IsVisible = false;
         NextFilePage.IsEnabled = false;
         FileRows.ItemsSource = null;
+        NamedVaultPanel.IsVisible = false;
         ClearPreview();
     }
 
@@ -42,7 +43,7 @@ public partial class V8ReceivedSharesWindow
     {
         _previewOperation?.Cancel();
         _previewOperation = null;
-        PreviewPassword.Text = PreviewText.Text = PreviewStatus.Text = "";
+        PreviewPassword.Text = NamedVaultPassphrase.Text = PreviewText.Text = PreviewStatus.Text = "";
         // Hide the content itself as well as its scroll host. A content presenter can
         // detach the TextBlock from the visual tree when the scroll host is hidden.
         var video = _previewVideo;
@@ -61,6 +62,7 @@ public partial class V8ReceivedSharesWindow
     {
         ClearPreview();
         NamespacePassword.Text = "";
+        NamedVaultPanel.IsVisible = FileRows.SelectedItem is FileRow { VerifiedName: not null };
         PreviewPassword.IsEnabled = OpenPreview.IsEnabled = FileRows.SelectedItem is FileRow;
         OpenImage.IsEnabled = FileRows.SelectedItem is FileRow;
         OpenVideo.IsEnabled = FileRows.SelectedItem is FileRow { VerifiedName: null };
@@ -134,23 +136,37 @@ public partial class V8ReceivedSharesWindow
     private enum PreviewKind { Text, Image, Video }
 
     private async void OpenPreviewClick(object? sender, RoutedEventArgs e) => await OpenPreviewAsync(PreviewKind.Text);
+    private async void OpenNamedTextWithVaultClick(object? sender, RoutedEventArgs e) =>
+        await OpenPreviewAsync(PreviewKind.Text, useNamedVault: true);
     private async void OpenImageClick(object? sender, RoutedEventArgs e) => await OpenPreviewAsync(PreviewKind.Image);
     private async void OpenVideoClick(object? sender, RoutedEventArgs e) => await OpenPreviewAsync(PreviewKind.Video);
     private void ToggleVideoClick(object? sender, RoutedEventArgs e) => PreviewVideo.Toggle();
     private void VideoBackClick(object? sender, RoutedEventArgs e) => PreviewVideo.Seek(-10_000);
     private void VideoForwardClick(object? sender, RoutedEventArgs e) => PreviewVideo.Seek(10_000);
 
-    private Task OpenPreviewAsync(PreviewKind kind) => RunAsync(async () =>
+    private Task OpenPreviewAsync(PreviewKind kind, bool useNamedVault = false) => RunAsync(async () =>
     {
         if (_session is not { } session || _model is not { } model || _certifiedVolume is not { } volume
             || _certifiedOwner is not { } owner || FileRows.SelectedItem is not FileRow selected) return;
         long revision = _fileRevision;
         using var stop = CancellationTokenSource.CreateLinkedTokenSource(_stop, session.Lifetime);
-        byte[] pass = PreviewPassword.Text is { Length: > 0 and <= 256 } input ? Encoding.UTF8.GetBytes(input) : [];
+        if (useNamedVault && (kind is not PreviewKind.Text || selected.VerifiedName is null)) return;
+        byte[] pass = !useNamedVault && PreviewPassword.Text is { Length: > 0 and <= 256 } input ? Encoding.UTF8.GetBytes(input) : [];
+        byte[] vaultPassphrase = useNamedVault && NamedVaultPassphrase.Text is { Length: > 0 and <= 1024 } unlock
+            ? Encoding.UTF8.GetBytes(unlock) : [];
+        V8VaultConsentSnapshot? usedConsent = null;
         try
         {
             ClearPreview();
             _previewOperation = stop;
+            if (useNamedVault)
+            {
+                if (vaultPassphrase.Length == 0) throw new InvalidDataException();
+                usedConsent = await session.Client.GetVaultConsentAsync(session.State.DeploymentId, session.State.UserId, stop.Token);
+                if (usedConsent is not { Enabled: true } || !CanShow()) throw new InvalidDataException();
+                using var opened = await session.Client.UnlockLocalVaultAsync(usedConsent, vaultPassphrase, stop.Token);
+                pass = opened?.CopySecret(V8VaultSecretKind.Slot, volume.SlotId) ?? [];
+            }
             if (pass.Length == 0) throw new InvalidDataException();
             if (selected.VerifiedName is not null && kind is PreviewKind.Video) return;
             var reader = (selected.VerifiedName is { } named
@@ -212,6 +228,12 @@ public partial class V8ReceivedSharesWindow
                 }
                 else
                 {
+                    if (usedConsent is { } consent)
+                    {
+                        var current = await session.Client.GetVaultConsentAsync(consent.DeploymentId, consent.UserId, stop.Token);
+                        if (current is not { Enabled: true } || current.Revision != consent.Revision)
+                            throw new InvalidDataException();
+                    }
                     string text = DecodeText(bytes);
                     if (!CanShow()) return;
                     PreviewText.Text = text;
@@ -226,12 +248,15 @@ public partial class V8ReceivedSharesWindow
         catch (Exception ex) when (ex is InvalidDataException or ArgumentException or CryptographicException
             or HttpRequestException or IOException or InvalidOperationException)
         {
-            if (CanShow()) PreviewStatus.Text = "開けませんでした。署名・世代・受け取り用パスワードを確認してください。";
+            if (CanShow()) PreviewStatus.Text = useNamedVault
+                ? "保管庫から開けませんでした。利用設定・パスワード・このスロットの登録を確認してください。"
+                : "開けませんでした。署名・世代・受け取り用パスワードを確認してください。";
         }
         finally
         {
             if (ReferenceEquals(_previewOperation, stop)) _previewOperation = null;
             CryptographicOperations.ZeroMemory(pass);
+            CryptographicOperations.ZeroMemory(vaultPassphrase);
         }
 
         bool CanShow() => Current && revision == _fileRevision && !stop.IsCancellationRequested
