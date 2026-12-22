@@ -11,7 +11,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          ref: 6579207c019e25a50d1285864b5f91d1510347b5
+          ref: 2282c85309d9bc45b9bd55e6a8b99f994aba3a64
           fetch-depth: 0
           persist-credentials: false
       - uses: actions/setup-dotnet@a98b56852c35b8e3190ac28c8c2271da59106c68
@@ -25,7 +25,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          test "$(git rev-parse HEAD)" = "6579207c019e25a50d1285864b5f91d1510347b5"
+          test "$(git rev-parse HEAD)" = "2282c85309d9bc45b9bd55e6a8b99f994aba3a64"
           git diff --check
           git rev-parse HEAD^{tree}
           test -c /dev/kvm
@@ -205,7 +205,8 @@ jobs:
           marker='            readFailed?.Invoke();'
           assert t.count(marker)==1
           t=t.replace(marker,'''            if (StreamingViewerActivity.QaV8VideoFixture)
-                          Android.Util.Log.Info("CistaV8Qa", "QA_NATIVE_READ_FAILED " + error.GetType().Name);
+                          Android.Util.Log.Info("CistaV8Qa", "QA_NATIVE_READ_FAILED " + error.GetType().Name +
+                              (error is System.Net.Http.HttpRequestException http && http.StatusCode is { } code ? " HTTP=" + (int)code : ""));
           '''+marker)
           p.write_text(t)
           p=Path('CistaNAS.Web/Program.cs')
@@ -223,7 +224,13 @@ jobs:
                   if (path.EndsWith("/owner-proof", StringComparison.Ordinal)) Console.WriteLine("QA_PREVIEW_PROOF_GET");
                   if (path.Contains("/chunks/", StringComparison.Ordinal)) Console.WriteLine("QA_PREVIEW_CHUNK_GET");
               }
-              await next(context);
+              try { await next(context); }
+              finally
+              {
+                  if (path.StartsWith("/api/v8/receiver-slots/", StringComparison.Ordinal)
+                      && path.Contains("/chunks/", StringComparison.Ordinal))
+                      Console.WriteLine("QA_CHUNK_STATUS " + context.Response.StatusCode);
+              }
           });''')
           marker='app.MapConfiguredV8PasswordVault(cista.V8);'
           assert t.count(marker)==1
@@ -564,6 +571,7 @@ jobs:
             if grep -q 'FAIL ' "$state/android-discovery-proof.txt"; then
               cat "$state/android-discovery-proof.txt"
               printf "QA proof GET count: %s; chunk GET count: %s\n" "$(grep -c '^QA_PREVIEW_PROOF_GET' "$state/backend.log" || true)" "$(grep -c '^QA_PREVIEW_CHUNK_GET' "$state/backend.log" || true)"
+              grep '^QA_CHUNK_STATUS ' "$state/backend.log" | sort | uniq -c || true
               exit 1
             fi
             if grep -q 'PASS Android native' "$state/android-discovery-proof.txt"; then break; fi
@@ -575,7 +583,44 @@ jobs:
             sleep 2
           done
           test "$(grep -c '^QA_PREVIEW_PROOF_GET' "$state/backend.log")" = 2
-          test "$(grep -c '^QA_PREVIEW_CHUNK_GET' "$state/backend.log")" -gt 2
+          chunk_gets=$(grep -c '^QA_PREVIEW_CHUNK_GET' "$state/backend.log")
+          test "$chunk_gets" -ge 2
+          test "$chunk_gets" -le 16
+          bad_status=$(grep '^QA_CHUNK_STATUS ' "$state/backend.log" | grep -vc '^QA_CHUNK_STATUS 200
+          for mark in NATIVE_MP4_VISIBLE_FRAMES_1 NATIVE_MP4_VISIBLE_FRAMES_2 NATIVE_MP4_PAUSE_SEEK_RESUME_1 NATIVE_MP4_PAUSE_SEEK_RESUME_2 NATIVE_MP4_CLOSE_DISPOSES NATIVE_MP4_LOGOUT_DISPOSES; do
+            grep -q "$mark" "$state/android-discovery-proof.txt"
+          done
+          adb exec-out run-as com.cistanas.mobile tar -cf - . > "$state/private.tar"
+          python3 - "$state" <<'PY'
+          import os, pathlib, sys, tarfile
+          root = pathlib.Path(sys.argv[1])
+          cipher=(root/"ciphertext.bin").read_bytes()
+          media=(root/"video-source.mp4").read_bytes()
+          assert len(cipher)>len(media) and len(media)>100000
+          markers=[media, media[32000:33024], media[-1024:], cipher, cipher[32000:33024], cipher[-1024:]]
+          checked=0
+          with tarfile.open(root/"private.tar") as files:
+              for member in files:
+                  if not member.isfile(): continue
+                  assert member.size <= 64 * 1024 * 1024, "unexpectedly large app-private file"
+                  with files.extractfile(member) as handle:
+                      data=handle.read()
+                  assert not any(m in data for m in markers), "preview body persisted in app-private storage"
+                  checked+=1
+          assert checked>0
+          with (root/"android-discovery-proof.txt").open("a") as out:
+              out.write(f"APP_PRIVATE_BODY_SCAN_PASS files={checked} plaintext_and_ciphertext_absent\n")
+          PY
+          cat "$state/android-discovery-proof.txt"
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        if: always()
+        with:
+          name: android-v8-received-discovery-proof
+          path: ${{ runner.temp }}/android-receiver/android-discovery-proof.txt
+          retention-days: 14
+ || true)
+          test "$bad_status" = 0
+          printf 'NATIVE_MP4_BOUNDED_HTTP_GETS %s\n' "$chunk_gets" >> "$state/android-discovery-proof.txt"
           for mark in NATIVE_MP4_VISIBLE_FRAMES_1 NATIVE_MP4_VISIBLE_FRAMES_2 NATIVE_MP4_PAUSE_SEEK_RESUME_1 NATIVE_MP4_PAUSE_SEEK_RESUME_2 NATIVE_MP4_CLOSE_DISPOSES NATIVE_MP4_LOGOUT_DISPOSES; do
             grep -q "$mark" "$state/android-discovery-proof.txt"
           done
