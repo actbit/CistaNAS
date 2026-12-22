@@ -448,6 +448,76 @@ public sealed class V8DurableUploadAdmissionTests
         Assert.Equal(late.Chunks[0].Sha256, SHA256.HashData((await local.ReadAsync(late.Key(expired.Scope, 0), ct))!));
     }
 
+    [Fact]
+    public async Task SignedStagePublishesProofAndReceiptTogetherAndReplaysExactly()
+    {
+        using var f = await Fixture.StartAsync();
+        var local = f.Storage();
+        byte[] body = RandomNumberGenerator.GetBytes(257);
+        var plan = f.Plan([body.Length]);
+        var salt = V8CommunicationIdentity.CreateSalt();
+        var enrollment = V8CommunicationIdentity.CreateEnrollment("synthetic atomic proof owner"u8, salt,
+            V8CommunicationIdentity.DerivationVersion, plan.Scope.DeploymentId, Owner);
+        var pin = new V8SlotSignerPin(Owner, enrollment.Card.Fingerprint);
+        var signed = V8CommunicationIdentity.SignFileProof("synthetic atomic proof owner"u8, salt,
+            V8CommunicationIdentity.DerivationVersion, plan.Scope.DeploymentId, pin,
+            new(plan.Scope, 1), plan.EncryptedMetadata);
+        plan = plan with { OwnerProof = signed };
+        var manifest = new V8StagedObjectManifest(plan.SaveId, [new(0, body.Length, SHA256.HashData(body))]);
+
+        await using (var db = f.Open())
+        {
+            Assert.Equal(V8EnrollmentResult.Created, await new V8SigningIdentityRegistry(db)
+                .RegisterOwnAsync(plan.Scope.DeploymentId, Owner, enrollment, default));
+            var descriptors = new V8FileDescriptorStore(db);
+            var stage = new V8AdmittedObjectStaging(new(db), descriptors, local);
+            Assert.Equal(V8AdmissionResult.Invalid,
+                await stage.BeginAsync(plan with { OwnerProof = signed with { Scope = new(plan.Scope, 2) } }, Owner));
+            Assert.Equal(V8AdmissionResult.Bound, await stage.BeginAsync(plan, Owner));
+            Assert.Equal(V8AdmissionResult.Bound, await stage.StageOrdinalAsync(
+                new(plan.Scope, plan.SaveId, 0, body.Length, manifest.Chunks[0].Sha256), Owner, body));
+            Assert.Equal(V8DescriptorWriteResult.Conflict,
+                (await stage.PublishAsync(plan with { OwnerProof = null }, Owner, manifest)).Status);
+            Assert.Null(await descriptors.ReadCommittedOwnAsync(plan.Scope, Owner, 1));
+            // Inject an ordinary DB commit-stage failure after descriptor and revision writes.
+            await db.Database.ExecuteSqlRawAsync("""
+                CREATE TRIGGER "QaRejectReceipt" BEFORE INSERT ON "V8SaveOperationReceipts"
+                BEGIN SELECT RAISE(ABORT, 'synthetic receipt failure'); END;
+                """);
+            await Assert.ThrowsAsync<Microsoft.Data.Sqlite.SqliteException>(() => stage.PublishAsync(plan, Owner, manifest));
+        }
+        await using (var recovery = f.Open())
+        {
+            var descriptors = new V8FileDescriptorStore(recovery);
+            Assert.Empty(await recovery.Set<V8SaveOperationReceipt>().AsNoTracking().ToListAsync());
+            Assert.Empty(await recovery.Set<V8FileDescriptorRecord>().AsNoTracking().ToListAsync());
+            Assert.Null(await descriptors.ReadCommittedOwnAsync(plan.Scope, Owner, 1));
+            await recovery.Database.ExecuteSqlRawAsync("DROP TRIGGER \"QaRejectReceipt\"");
+            Assert.Equal(new V8StagedSaveResult(V8DescriptorWriteResult.Written, 1),
+                await new V8AdmittedObjectStaging(new(recovery), descriptors, local).PublishAsync(plan, Owner, manifest));
+        }
+        await using var read = f.Open();
+        var store = new V8FileDescriptorStore(read);
+        var retry = new V8AdmittedObjectStaging(new(read), store, local);
+        Assert.Equal(new V8StagedSaveResult(V8DescriptorWriteResult.AlreadyWritten, 1),
+            await retry.PublishAsync(plan, Owner, manifest));
+        Assert.Equal(V8DescriptorWriteResult.Conflict,
+            (await retry.PublishAsync(plan with { OwnerProof = null }, Owner, manifest)).Status);
+        var record = Assert.IsType<V8FileDescriptor>(await store.ReadCommittedOwnAsync(plan.Scope, Owner, 1));
+        var proof = Assert.IsType<V8ConferredFileProof>(record.OwnerProof);
+        Assert.Equal(signed.Signature, proof.Signature);
+        Assert.Equal(plan.EncryptedMetadata, V8ConferredFileVerification.VerifyMetadata(
+            new(plan.Scope, 1), pin, enrollment.Card, proof, record.EncryptedMetadata));
+        var data = await new V8EncryptedObjectStaging(store, local).ReadOwnAsync(plan.Scope, Owner, 1);
+        Assert.NotNull(data);
+        Assert.Equal(SHA256.HashData(body), SHA256.HashData(Assert.Single(data.Chunks)));
+        var receipt = Assert.Single(await read.Set<V8SaveOperationReceipt>().AsNoTracking().ToListAsync());
+        var stored = Assert.Single(await read.Set<V8FileDescriptorRecord>().AsNoTracking().ToListAsync());
+        stored.OwnerProofSignature = null;
+        Assert.Null(V8CommittedDescriptorValidation.Validate(plan.Scope, Owner, 1, stored,
+            receipt.SaveId, receipt.IntentSha256));
+    }
+
     private sealed class CopyObservedStorage(LocalStorageProvider local, AppDbContext db) : IStorageProvider
     {
         internal Func<Task>? AfterRead, BeforeCreate;

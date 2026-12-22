@@ -112,7 +112,7 @@ internal sealed class V8FileDescriptorStore(AppDbContext db)
         if (!ValidScope(plan.Scope, owner) || plan.ExpectedGeneration is < 0 or long.MaxValue)
             return V8DescriptorWriteResult.Invalid;
         var intent = V8SaveOperationIntent.Create(plan.Scope, owner, plan.ExpectedGeneration,
-            plan.EncryptedMetadata, plan.Dek, manifest);
+            plan.EncryptedMetadata, plan.Dek, manifest, plan.OwnerProof?.Signature);
         RequireStandalone();
         await using var tx = await db.Database.BeginTransactionAsync(ct);
         var authority = await LockAuthorityAsync(plan.Scope, owner, ct);
@@ -131,7 +131,7 @@ internal sealed class V8FileDescriptorStore(AppDbContext db)
         byte[] serialized = JsonSerializer.SerializeToUtf8Bytes(manifest);
         if (serialized.Length > 1024) return Task.FromResult(V8DescriptorWriteResult.Invalid);
         var intent = V8SaveOperationIntent.Create(plan.Scope, owner, plan.ExpectedGeneration,
-            plan.EncryptedMetadata, plan.Dek, manifest);
+            plan.EncryptedMetadata, plan.Dek, manifest, plan.OwnerProof?.Signature);
         return WriteCoreAsync(plan.Scope, owner, plan.ExpectedGeneration, plan.EncryptedMetadata,
             plan.Dek, serialized, intent, ct, new(admission, plan, manifest));
     }
@@ -191,6 +191,14 @@ internal sealed class V8FileDescriptorStore(AppDbContext db)
                     ? V8DescriptorWriteResult.AlreadyWritten : V8DescriptorWriteResult.Conflict;
         }
 
+        byte[]? ownerSignature = null;
+        if (admitted?.Plan.OwnerProof is { } proof)
+        {
+            if (!await V8AtomicOwnerProof.VerifyAsync(db, admitted.Plan, authenticatedOwner, ct))
+                return V8DescriptorWriteResult.Invalid;
+            ownerSignature = proof.Signature;
+        }
+
         var file = File(scope);
         var previous = await file.AsNoTracking().SingleOrDefaultAsync(ct);
         var nextGeneration = expectedGeneration + 1;
@@ -210,7 +218,7 @@ internal sealed class V8FileDescriptorStore(AppDbContext db)
             if (await file.Where(r => r.Generation == expectedGeneration && r.KeyEpoch == scope.KeyEpoch)
                 .ExecuteUpdateAsync(u => u.SetProperty(r => r.Generation, nextGeneration)
                     .SetProperty(r => r.EncryptedMetadata, encryptedMetadata)
-                    .SetProperty(r => r.OwnerProofSignature, (byte[]?)null)
+                    .SetProperty(r => r.OwnerProofSignature, ownerSignature)
                     .SetProperty(r => r.DekFormat, dek.Format)
                     .SetProperty(r => r.EncodedDek, dek.EncodedEnvelope)
                     .SetProperty(r => r.ObjectManifest, manifest), ct) != 1)
@@ -226,12 +234,19 @@ internal sealed class V8FileDescriptorStore(AppDbContext db)
                     VALUES ({scope.DeploymentId}, {scope.VolumeId}, {scope.FileId}, {scope.KeyEpoch}, {nextGeneration},
                             {encryptedMetadata}, {dek.Format}, {dek.EncodedEnvelope})
                     """, ct);
-            else
+            else if (ownerSignature is null)
                 await db.Database.ExecuteSqlInterpolatedAsync($"""
                 INSERT INTO "V8FileDescriptors"
                     ("DeploymentId", "VolumeId", "FileId", "KeyEpoch", "Generation", "EncryptedMetadata", "DekFormat", "EncodedDek", "ObjectManifest")
                 VALUES ({scope.DeploymentId}, {scope.VolumeId}, {scope.FileId}, {scope.KeyEpoch}, {nextGeneration},
                         {encryptedMetadata}, {dek.Format}, {dek.EncodedEnvelope}, {manifest})
+                """, ct);
+            else
+                await db.Database.ExecuteSqlInterpolatedAsync($"""
+                INSERT INTO "V8FileDescriptors"
+                    ("DeploymentId", "VolumeId", "FileId", "KeyEpoch", "Generation", "EncryptedMetadata", "DekFormat", "EncodedDek", "ObjectManifest", "OwnerProofSignature")
+                VALUES ({scope.DeploymentId}, {scope.VolumeId}, {scope.FileId}, {scope.KeyEpoch}, {nextGeneration},
+                        {encryptedMetadata}, {dek.Format}, {dek.EncodedEnvelope}, {manifest}, {ownerSignature})
                 """, ct);
         }
 

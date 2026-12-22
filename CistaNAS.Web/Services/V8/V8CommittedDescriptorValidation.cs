@@ -31,11 +31,18 @@ internal static class V8CommittedDescriptorValidation
 
         var intent = V8SaveOperationIntent.Create(scope, canonicalOwner, expectedGeneration - 1,
             file.EncryptedMetadata, dek, manifest);
-        return CryptographicOperations.FixedTimeEquals(intent.Sha256, receiptIntentSha256)
+        byte[]? signature = file.OwnerProofSignature is { Length: 3309 } present ? present : null;
+        // Legacy v1 receipts may have acquired a separately delivered proof. Do not include
+        // that proof in the legacy digest. A v2 receipt only matches its exact committed proof.
+        bool matches = CryptographicOperations.FixedTimeEquals(intent.Sha256, receiptIntentSha256);
+        if (!matches && signature is not null)
+            matches = CryptographicOperations.FixedTimeEquals(receiptIntentSha256,
+                V8SaveOperationIntent.Create(scope, canonicalOwner, expectedGeneration - 1,
+                    file.EncryptedMetadata, dek, manifest, signature).Sha256);
+        return matches
             ? new(expectedGeneration, file.EncryptedMetadata, dek, manifest,
-                file.OwnerProofSignature is { Length: 3309 } signature
-                    ? new(new(scope, expectedGeneration), canonicalOwner, SHA256.HashData(file.EncryptedMetadata), signature)
-                    : null)
+                signature is null ? null : new(new(scope, expectedGeneration), canonicalOwner,
+                    SHA256.HashData(file.EncryptedMetadata), signature))
             : null;
     }
 }
