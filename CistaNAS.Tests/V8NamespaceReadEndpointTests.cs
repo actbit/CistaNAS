@@ -35,10 +35,26 @@ using Microsoft.IdentityModel.Tokens;
 
 namespace CistaNAS.Tests;
 
+public sealed class V8PostgreSqlNamespaceFactAttribute : FactAttribute
+{
+    public V8PostgreSqlNamespaceFactAttribute()
+    {
+        if (string.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable("CISTANAS_QA_NAMESPACE_HTTP_PG")))
+            Skip = "Requires a disposable empty CISTANAS_QA_NAMESPACE_HTTP_PG database.";
+    }
+}
+
 public sealed partial class V8OwnerVolumeEndpointTests
 {
     [Fact]
-    public async Task RealHttpsNamespaceProjectsVerifiedNamesForOwnerAndLiveReceiverOnly()
+    public Task RealHttpsNamespaceProjectsVerifiedNamesForOwnerAndLiveReceiverOnly()
+        => RunNamespaceHttpAsync(null);
+
+    [V8PostgreSqlNamespaceFact]
+    public Task RealHttpsNamespacePostgreSqlProjectsVerifiedNamesAcrossOverwrite()
+        => RunNamespaceHttpAsync(Environment.GetEnvironmentVariable("CISTANAS_QA_NAMESPACE_HTTP_PG")!);
+
+    private static async Task RunNamespaceHttpAsync(string? pg)
     {
         Guid deployment = Guid.NewGuid(), volume = Guid.NewGuid(), slotId = Guid.NewGuid();
         var root = Directory.CreateTempSubdirectory("qa-v8-names-http-");
@@ -53,7 +69,7 @@ public sealed partial class V8OwnerVolumeEndpointTests
         var options = new CistaNasOptions
         {
             DataRoot = root.FullName,
-            Database = new DatabaseOptions { Provider = "sqlite", ConnectionString = path },
+            Database = new DatabaseOptions { Provider = pg is null ? "sqlite" : "postgresql", ConnectionString = pg ?? path },
         };
         options.Jwt.Issuer = issuer;
         options.Jwt.Audience = audience;
@@ -61,9 +77,14 @@ public sealed partial class V8OwnerVolumeEndpointTests
         builder.Services.AddSingleton(Microsoft.Extensions.Options.Options.Create(options));
         builder.Services.AddSingleton(new JwtSigningKey(jwtKey));
         builder.Services.AddCistaNasServices(options);
-        builder.Services.ConfigureDbContext<AppDbContext>(o => o.UseSqlite(
-            new SqliteConnectionStringBuilder { DataSource = path, Pooling = false }.ToString(),
-            x => x.MigrationsAssembly("CistaNAS.Web.Migrations.Sqlite")));
+        builder.Services.ConfigureDbContext<AppDbContext>(o =>
+        {
+            if (pg is null)
+                o.UseSqlite(new SqliteConnectionStringBuilder { DataSource = path, Pooling = false }.ToString(),
+                    x => x.MigrationsAssembly("CistaNAS.Web.Migrations.Sqlite"));
+            else
+                o.UseNpgsql(pg, x => x.MigrationsAssembly("CistaNAS.Web.Migrations.PostgreSql"));
+        });
         builder.Services.AddDataProtection().UseEphemeralDataProtectionProvider();
         builder.Services.AddScoped<V8VolumeBootstrap>();
         builder.Services.AddScoped<V8SigningIdentityRegistry>();
@@ -96,8 +117,9 @@ public sealed partial class V8OwnerVolumeEndpointTests
         app.MapV8ReceiverSlots(deployment);
         app.MapV8SlotDelivery(deployment);
         app.MapV8NamespaceReads(deployment, storage);
-        app.MapV8NamedAdmittedFileWrites(deployment, storage);
         app.MapV8PinnedFileReads(deployment, storage);
+        app.MapV8SignedAdmittedFileWrites(deployment, storage);
+        app.MapV8NamedAdmittedFileWrites(deployment, storage);
         byte[] ownerPass = "synthetic owner communication phrase"u8.ToArray();
         byte[] recipientPass = "synthetic receiver communication phrase"u8.ToArray();
         byte[] volumePass = "synthetic owner volume password"u8.ToArray();
@@ -111,6 +133,15 @@ public sealed partial class V8OwnerVolumeEndpointTests
             await using (var setup = app.Services.CreateAsyncScope())
             {
                 var db = setup.ServiceProvider.GetRequiredService<AppDbContext>();
+                if (pg is not null)
+                {
+                    // This fixture must never migrate an existing database.
+                    await db.Database.OpenConnectionAsync();
+                    await using var cmd = db.Database.GetDbConnection().CreateCommand();
+                    cmd.CommandText = "SELECT COUNT(*) FROM pg_catalog.pg_tables WHERE schemaname = current_schema()";
+                    Assert.Equal(0L, (long)(await cmd.ExecuteScalarAsync())!);
+                    await db.Database.CloseConnectionAsync();
+                }
                 await db.Database.MigrateAsync();
                 var users = setup.ServiceProvider.GetRequiredService<UserManager<ApplicationUser>>();
                 var owner = new ApplicationUser { UserName = "owner-fixture" };
@@ -167,10 +198,18 @@ public sealed partial class V8OwnerVolumeEndpointTests
             {
                 var file = new V8FileDekContext(deployment, volume, Guid.NewGuid(), 1);
                 Guid save = Guid.NewGuid(), parent = Guid.NewGuid();
-                byte[] meta = [2, 3, 4], body = [8, 4, 2];
+                byte[] firstBytes = Enumerable.Range(0, 37).Select(i => (byte)(2 * i + 1)).ToArray();
+                using var firstStream = new MemoryStream(firstBytes, writable: false);
+                var g1 = await ownerClient.PrepareOwnerFileFromStreamAsync(ownerBinding, volumeState, file, save,
+                    0, firstStream, firstStream.Length, volumePass, lifetime.Token, chunkSize: 4096);
+                using var g1Admission = g1.Admission();
+                var g1Plan = Assert.IsType<V8AdmittedFileWriteEndpoints.SavePlan>(
+                    await g1Admission.ReadFromJsonAsync<V8AdmittedFileWriteEndpoints.SavePlan>());
+                using var g1Chunk = g1.Chunk(0);
+                byte[] body = await g1Chunk.ReadAsByteArrayAsync();
                 var digest = SHA256.HashData(body);
                 var signature = V8CommunicationIdentity.SignFileProof(ownerPass, ownerEnrollment.Salt, 1, deployment,
-                    ownerPin, new(file, 1), meta);
+                    ownerPin, new(file, 1), g1Plan.EncryptedMetadata);
                 var folder = V8NamespaceRecords.Seal("資料", group,
                     new(deployment, volume, parent, null, null, 1, 1, 0, Guid.NewGuid()), ownerPin, ownerPass, ownerEnrollment.Salt, 1);
                 var named = V8NamespaceRecords.Seal("private-note.txt", group,
@@ -189,8 +228,9 @@ public sealed partial class V8OwnerVolumeEndpointTests
                     await db.SaveChangesAsync();
                     db.ChangeTracker.Clear();
                     var stage = new V8AdmittedObjectStaging(new(db), new(db), storage);
-                    var plan = new V8AdmissionPlan(file, save, 0, [body.Length], meta,
-                        V8FileDekRecords.Wrap(RandomNumberGenerator.GetBytes(32), group, file), signature, named);
+                    // Seed the nested file through the verified internal staging workflow. The
+                    // root-only route below is tested with a separate normal selected source.
+                    var plan = g1Plan.Bind(file, save) with { OwnerProof = signature, NamespaceRecord = named };
                     Assert.Equal(V8AdmissionResult.Bound, await stage.BeginAsync(plan, ownerId));
                     Assert.Equal(V8AdmissionResult.Bound,
                         await stage.StageOrdinalAsync(new(file, save, 0, body.Length, digest), ownerId, body));
@@ -205,7 +245,7 @@ public sealed partial class V8OwnerVolumeEndpointTests
                 const string selectedName = "root-document-fixture.txt";
                 byte[] payload = Enumerable.Range(0, 4133).Select(i => (byte)(i % 251)).ToArray();
                 Assert.True(await ownerClient.IsNamedOwnerRootSaveAvailableAsync(ownerBinding, lifetime.Token));
-                Assert.False(await ownerClient.IsSignedOwnerFileSaveAvailableAsync(ownerBinding, lifetime.Token));
+                Assert.False(await ownerClient.IsOwnerFileSaveAvailableAsync(ownerBinding, lifetime.Token));
                 using var selectedSource = new MemoryStream(payload, writable: false);
                 var signedDraft = await ownerClient.PrepareNamedOwnerRootFileAsync(ownerBinding, volumeState,
                     selectedName, selectedSource, payload.LongLength, volumePass, ownerPass, lifetime.Token, chunkSize: 4096);
@@ -284,6 +324,68 @@ public sealed partial class V8OwnerVolumeEndpointTests
                     Assert.Equal(payload, readback);
                     Assert.Equal(SHA256.HashData(payload), SHA256.HashData(readback));
                 }
+                async Task<byte[]> ReadPlainAsync(V8VerifiedNamespaceEntry entry, int bytes)
+                {
+                    using var reader = await receiverClient.OpenRecipientPinnedFileAsync(receiverBinding, received,
+                        entry.FileScope!, entry.VerifiedMetadata!, slotPass, lifetime.Token);
+                    var result = new byte[bytes];
+                    Assert.Equal(bytes, await reader.ReadAsync(0, result));
+                    Assert.Equal(0, await reader.ReadAsync(bytes, new byte[1]));
+                    return SHA256.HashData(result);
+                }
+                var before = Assert.Single(actual.Entries.Where(x => x.FileScope?.File == file));
+                Assert.Equal(SHA256.HashData(firstBytes), await ReadPlainAsync(before, firstBytes.Length));
+                byte[] changed = Enumerable.Range(0, 4133).Select(i => (byte)(i * 31 + 7)).ToArray();
+                using var updatedStream = new MemoryStream(changed, writable: false);
+                var prepared = await ownerClient.PrepareOwnerFileFromStreamAsync(ownerBinding, volumeState, file,
+                    Guid.NewGuid(), 1, updatedStream, updatedStream.Length, volumePass, lifetime.Token, chunkSize: 4096);
+                var g2 = ownerClient.SignPreparedOwnerFileSave(ownerBinding, prepared, ownerPass, lifetime.Token);
+                Assert.True(await ownerClient.IsSignedOwnerFileSaveAvailableAsync(ownerBinding, lifetime.Token));
+                await ownerClient.BeginOwnerFileSaveAsync(ownerBinding, g2, lifetime.Token);
+                for (int ordinal = 0; ordinal < g2.ChunkCount; ordinal++)
+                    await ownerClient.StageOwnerFileChunkAsync(ownerBinding, g2, ordinal, lifetime.Token);
+                Assert.Equal(new CistaNasV8SigningIdentityClient.OwnerFileSaveReceipt(2, false),
+                    await ownerClient.CommitOwnerFileSaveAsync(ownerBinding, g2, lifetime.Token));
+                Assert.Equal(new CistaNasV8SigningIdentityClient.OwnerFileSaveReceipt(2, true),
+                    await ownerClient.CommitOwnerFileSaveAsync(ownerBinding, g2, lifetime.Token));
+                var current = Assert.IsType<V8VerifiedNamespace>(await receiverClient.ListVerifiedReceiverNamespaceAsync(
+                    receiverBinding, received, slotPass, lifetime.Token, actual.CatalogRevision));
+                var afterOverwrite = Assert.Single(current.Entries.Where(x => x.FileScope?.File == file));
+                Assert.Equal(returnedScope, Assert.Single(current.Entries.Where(x => x.RelativePath == selectedName)).FileScope);
+                Assert.Equal(before.RelativePath, afterOverwrite.RelativePath);
+                Assert.Equal(new V8PinnedReadScope(file, 2), afterOverwrite.FileScope);
+                Assert.Equal(SHA256.HashData(changed), await ReadPlainAsync(afterOverwrite, changed.Length));
+                using (var currentRaw = await ownerHttp.GetAsync(ownerUrl))
+                {
+                    currentRaw.EnsureSuccessStatusCode();
+                    var currentSnapshot = Assert.IsType<V8NamespaceSnapshot>(
+                        await currentRaw.Content.ReadFromJsonAsync<V8NamespaceSnapshot>());
+                    var entry = Assert.Single(currentSnapshot.Entries.Where(x => x.Name.Mutation.FileId == file.FileId));
+                    Assert.Equal(1, entry.Name.Mutation.ContentGeneration);
+                    Assert.Equal(save, entry.Name.Mutation.OperationId);
+                    Assert.Equal(2, entry.FileProof!.Scope.ContentGeneration);
+                }
+
+                // Damage only the isolated catalog to verify no partial snapshot is returned.
+                await using (var missing = app.Services.CreateAsyncScope())
+                {
+                    var db = missing.ServiceProvider.GetRequiredService<AppDbContext>();
+                    var receipts = db.Set<V8SaveOperationReceipt>().Where(r => r.FileId == file.FileId && r.SaveId == save);
+                    var initial = await receipts.AsNoTracking().SingleAsync();
+                    Assert.Equal(1, await receipts.ExecuteDeleteAsync());
+                    await DeniedAsync(ownerHttp, ownerUrl, HttpStatusCode.NotFound);
+                    await DeniedAsync(receiverHttp, receiverUrl, HttpStatusCode.NotFound);
+                    db.Add(initial);
+                    await db.SaveChangesAsync();
+                    var nameRows = db.Set<V8NamespaceNodeRecord>().Where(n => n.FileId == file.FileId);
+                    var initialName = await nameRows.AsNoTracking().SingleAsync();
+                    Assert.Equal(1, await nameRows.ExecuteDeleteAsync());
+                    await DeniedAsync(ownerHttp, ownerUrl, HttpStatusCode.NotFound);
+                    await DeniedAsync(receiverHttp, receiverUrl, HttpStatusCode.NotFound);
+                    db.Add(initialName);
+                    await db.SaveChangesAsync();
+                }
+
                 await using (var revoke = app.Services.CreateAsyncScope())
                 {
                     var registry = revoke.ServiceProvider.GetRequiredService<V8VolumeSlotRegistry>();
