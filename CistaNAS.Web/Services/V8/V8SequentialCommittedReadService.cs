@@ -1,4 +1,6 @@
+using System.Data;
 using System.Security.Cryptography;
+using Microsoft.Data.Sqlite;
 using CistaNAS.Shared.Crypto.V8;
 using CistaNAS.Web.Identity;
 using Microsoft.EntityFrameworkCore;
@@ -16,6 +18,59 @@ internal sealed class V8SequentialCommittedReadService(AppDbContext db)
     internal Task<V8SequentialCommitIntent?> DescribeNamedOwnAsync(V8PinnedReadScope expected,
         V8SlotSignerPin independentlyPinnedOwner, CancellationToken ct = default)
         => DescribeCoreAsync(expected, independentlyPinnedOwner, named: true, ct);
+
+    // The HTTPS caller's account comes from the existing live login resolver.
+    // The owner client independently verifies the signed namespace and requires
+    // an exact metadata match before opening this ordinary pinned stream.
+    internal async Task<V8SequentialCommitIntent?> DescribeNamedOwnForAccountAsync(V8PinnedReadScope expected,
+        string authenticatedOwner, CancellationToken ct = default)
+    {
+        if (expected is not { ContentGeneration: >= 2, File: { } file }
+            || db.Database.CurrentTransaction is not null || db.ChangeTracker.HasChanges()
+            || string.IsNullOrWhiteSpace(authenticatedOwner) || authenticatedOwner.Length > 256)
+            return null;
+
+        if (db.Database.IsSqlite() && db.Database.GetDbConnection() is SqliteConnection sqlite)
+        {
+            await db.Database.OpenConnectionAsync(ct);
+            try
+            {
+                await using var read = sqlite.BeginTransaction(IsolationLevel.Serializable, deferred: true);
+                await using var enlisted = await db.Database.UseTransactionAsync(read, ct)
+                    ?? throw new InvalidOperationException("Could not enlist sequential owner read snapshot.");
+                var found = await ReadNamedAsync();
+                await enlisted.CommitAsync(ct);
+                return found;
+            }
+            finally { await db.Database.CloseConnectionAsync(); }
+        }
+        await using var tx = await db.Database.BeginTransactionAsync(IsolationLevel.RepeatableRead, ct);
+        var result = await ReadNamedAsync();
+        await tx.CommitAsync(ct);
+        return result;
+
+        async Task<V8SequentialCommitIntent?> ReadNamedAsync()
+        {
+            var row = await db.Set<V8FileDescriptorRecord>().AsNoTracking().SingleOrDefaultAsync(f =>
+                f.DeploymentId == file.DeploymentId && f.VolumeId == file.VolumeId && f.FileId == file.FileId
+                && f.KeyEpoch == file.KeyEpoch && f.Generation == expected.ContentGeneration
+                && db.V8VolumeAuthorities.Any(v => v.DeploymentId == file.DeploymentId && v.VolumeId == file.VolumeId
+                    && v.OwnerId == authenticatedOwner && v.KeyEpoch == file.KeyEpoch && !v.IsRetired
+                    && v.ProtocolVersion == V8VolumeBootstrap.ProtocolVersion && v.CatalogRevision.HasValue
+                    && v.OwnerPasswordWrappedGroupKey != null)
+                && !db.Set<V8NamespaceFileTombstoneRecord>().Any(t => t.DeploymentId == file.DeploymentId
+                    && t.VolumeId == file.VolumeId && t.FileId == file.FileId), ct);
+            if (row is null || !V8SequentialMarker.IsNamed(row.ObjectManifest)
+                || !V8SequentialMarker.TryRead(row.ObjectManifest, out Guid save, out _, out _)) return null;
+            var receipt = await db.Set<V8SaveOperationReceipt>().AsNoTracking().SingleOrDefaultAsync(r =>
+                r.DeploymentId == file.DeploymentId && r.VolumeId == file.VolumeId && r.FileId == file.FileId
+                && r.SaveId == save, ct);
+            var card = await V8SequentialNamedLineage.ReadOwnerCardAsync(db, file.DeploymentId, authenticatedOwner, ct);
+            if (receipt is null || card is null) return null;
+            return await ValidateCommittedAsync(db, row, receipt, expected, new(authenticatedOwner, card.Fingerprint),
+                card, ct, allowNamed: true);
+        }
+    }
 
     private async Task<V8SequentialCommitIntent?> DescribeCoreAsync(V8PinnedReadScope expected,
         V8SlotSignerPin independentlyPinnedOwner, bool named, CancellationToken ct)
