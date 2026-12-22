@@ -119,8 +119,7 @@ public sealed class V8SignedNamespaceRestoreTests
             Assert.Equal(v2, await V8PairedSnapshotVerifier.VerifySignedNamespaceAsync(second, secondObjects, root2, pin));
             Assert.Equal(v1, await V8PairedSnapshotVerifier.VerifySignedNamespaceAsync(first, firstObjects, root1, pin));
 
-            // First root no-replace rename is only a service rehearsal. No rename route or
-            // mount exposes the new row until the history-aware listing is implemented.
+            // Persist one routine root no-replace rename before capturing a third quiescent pair.
             await using (var source = Open("src"))
             {
                 var nsBefore = Assert.IsType<V8NamespaceSnapshot>(await new V8NamespaceReadService(source, srcObjects)
@@ -182,10 +181,30 @@ public sealed class V8SignedNamespaceRestoreTests
                 Assert.Equal(new V8PinnedReadScope(main, 2), renamedEntry.FileScope);
                 Assert.Equal(verifiedBefore.VerifiedMetadata, renamedEntry.VerifiedMetadata);
                 Console.WriteLine($"V8_RENAME_{(pg ? "PG" : "SQLITE")}_VERIFIED_NEW_NAME");
-                await Assert.ThrowsAsync<InvalidDataException>(() =>
-                    V8PairedSnapshotVerifier.VerifySignedNamespaceAsync(fresh, srcObjects, root2 with { CatalogRevision = 5 }, pin));
+
                 Console.WriteLine($"V8_RENAME_{(pg ? "PG" : "SQLITE")}_4133_SHA {Convert.ToHexString(SHA256.HashData(actual))}");
             }
+            // Same-cut database and object capture, followed by a genuinely fresh independent restore.
+            await BackupRestoreAsync("three");
+            var thirdObjects = Provider("objects3");
+            await CopyObjectsAsync(thirdObjects, (main, latest), (empty, emptyManifest));
+            await using var third = Open("three");
+            var root3 = root2 with { CatalogRevision = 5 };
+            var v3 = await V8PairedSnapshotVerifier.VerifySignedNamespaceAsync(third, thirdObjects, root3, pin);
+            Assert.Equal((2, 2, 1, 3, 1), (v3.Files, v3.NamedFiles, v3.ImmutableRootDirectories,
+                v3.CompletedReceipts, v3.RootFileRenames));
+            Assert.Equal(v2.CiphertextBytes, v3.CiphertextBytes);
+            Assert.Equal(v2.Objects, v3.Objects);
+            await Assert.ThrowsAsync<InvalidDataException>(() =>
+                V8PairedSnapshotVerifier.VerifySignedNamespaceAsync(third, firstObjects, root3, pin));
+            Assert.Equal(v1, await V8PairedSnapshotVerifier.VerifySignedNamespaceAsync(first, firstObjects, root1, pin));
+            Assert.Equal(v2, await V8PairedSnapshotVerifier.VerifySignedNamespaceAsync(second, secondObjects, root2, pin));
+            await OpenPairAsync(third, thirdObjects, g2, 2, "renamed-survey.bin");
+            var restored = Assert.IsType<V8NamespaceSnapshot>(await new V8NamespaceReadService(third, thirdObjects)
+                .ListAsync(deployment, volume, 1, owner, null, default));
+            var names = V8NamespaceProjection.Open(restored, deployment, volume, 1, pin, enrollment.Card, group);
+            Assert.DoesNotContain(names.Entries, e => e.RelativePath == "survey.bin");
+            Console.WriteLine($"V8_PAIR_RESTORED_RENAME_{(pg ? "PG" : "SQLITE")}_4133_SHA {Convert.ToHexString(SHA256.HashData(g2))}");
             Console.WriteLine($"V8_PAIR_RESTORE_{(pg ? "PG" : "SQLITE")}_37_SHA {Convert.ToHexString(SHA256.HashData(g1))}");
             Console.WriteLine($"V8_PAIR_RESTORE_{(pg ? "PG" : "SQLITE")}_4133_SHA {Convert.ToHexString(SHA256.HashData(g2))}");
             Console.WriteLine("V8_PAIR_RESTORE_EMPTY_FILE_AND_DIRECTORY");
@@ -272,13 +291,14 @@ public sealed class V8SignedNamespaceRestoreTests
             }
         }
 
-        async Task OpenPairAsync(AppDbContext db, LocalStorageProvider objects, byte[] expected, long generation)
+        async Task OpenPairAsync(AppDbContext db, LocalStorageProvider objects, byte[] expected, long generation,
+            string mainName = "survey.bin")
         {
             var ns = Assert.IsType<V8NamespaceSnapshot>(await new V8NamespaceReadService(db, objects)
                 .ListAsync(deployment, volume, 1, owner, null, default));
             var projected = V8NamespaceProjection.Open(ns, deployment, volume, 1, pin, enrollment.Card, group);
             Assert.Null(Assert.Single(projected.Entries.Where(x => x.RelativePath == "empty-directory")).FileScope);
-            await ReadFileAsync("survey.bin", expected, generation);
+            await ReadFileAsync(mainName, expected, generation);
             await ReadFileAsync("no-bytes.bin", Array.Empty<byte>(), 1);
 
             async Task ReadFileAsync(string name, byte[] clear, long contentGeneration)
