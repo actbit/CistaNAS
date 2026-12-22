@@ -39,7 +39,7 @@
                 <StackPanel Orientation="Horizontal" Spacing="8">
                     <Button x:Name="OpenPreview" Content="署名を照合してテキストを開く" Click="OpenPreviewClick" IsEnabled="False" />
                     <Button x:Name="OpenImage" Content="署名を照合して画像を開く" Click="OpenImageClick" IsEnabled="False" />
-                    <Button x:Name="OpenPdf" Content="署名を照合してPDFの先頭ページを開く" Click="OpenPdfClick" IsEnabled="False" />
+                    <Button x:Name="OpenPdf" Content="署名を照合してPDFを開く" Click="OpenPdfClick" IsEnabled="False" />
                     <Button x:Name="OpenVideo" Content="MP4を開く" Click="OpenVideoClick" IsEnabled="False" />
                     <Button x:Name="DismissPreview" Content="表示を消す" Click="DismissPreviewClick" IsEnabled="False" />
                 </StackPanel>
@@ -47,6 +47,14 @@
                     <TextBox x:Name="NamedVaultPassphrase" MaxLength="1024" PasswordChar="●" IsUndoEnabled="False"
                              PlaceholderText="保管庫のパスワード（任意・自動入力なし）" />
                     <Button Content="保管庫を解錠してテキストを開く" Click="OpenNamedTextWithVaultClick" />
+                </StackPanel>
+                <StackPanel x:Name="PdfPagePanel" IsVisible="False" Spacing="4">
+                    <TextBlock Text="ページ移動の前に受け取り用パスワードを入力してください。" TextWrapping="Wrap" />
+                    <StackPanel Orientation="Horizontal" Spacing="8">
+                        <Button x:Name="PreviousPdfPage" Content="PDFの前のページ" Click="PreviousPdfPageClick" />
+                        <TextBlock x:Name="PdfPageLabel" VerticalAlignment="Center" />
+                        <Button x:Name="NextPdfPage" Content="PDFの次のページ" Click="NextPdfPageClick" />
+                    </StackPanel>
                 </StackPanel>
                 <TextBlock x:Name="PreviewStatus" TextWrapping="Wrap" />
                 <ScrollViewer x:Name="PreviewScroll" IsVisible="False" MaxHeight="260">
