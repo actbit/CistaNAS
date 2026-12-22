@@ -9,6 +9,11 @@ public partial class FilePreviewWindow : Window
     public FilePreviewWindow()
     {
         InitializeComponent();
+        VideoSurface.SeekPendingChanged += notice =>
+        {
+            VideoSeekNotice.Text = notice ?? "";
+            VideoSeekNotice.IsVisible = notice is not null;
+        };
         VideoSurface.PlaybackError += message => (DataContext as FilePreviewViewModel)?.ReportVideoError(message);
         Opened += async (_, _) => { if (DataContext is FilePreviewViewModel vm) await vm.RefreshAsync(); };
         Closed += (_, _) =>
