@@ -64,6 +64,50 @@ public sealed class V8FuseNamedProjectionTests
         Assert.Equal(0, source.OpenCount);
     }
 
+    [Fact]
+    public async Task EnabledRootCreateAppearsOnlyAfterDurableFlush()
+    {
+        if (!OperatingSystem.IsLinux()) return;
+        using var login = new CancellationTokenSource();
+        var file = new V8FileDekContext(Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(), 1);
+        V8FuseNamedProjection.VerifiedState? visible = null;
+        int publications = 0;
+        await using var mount = new V8FuseNamedProjection(Path.GetTempPath(), true, [],
+            _ => visible, (_, _) => throw new InvalidOperationException("No existing handle needed."), login.Token,
+            (name, _) =>
+            {
+                Assert.Equal("root.bin", name);
+                return Task.FromResult(new V8FuseNamedProjection.NewFile(file, new(16,
+                    ReadOnlyMemory<byte>.Empty, 0, login.Token, (image, expected, operation, _) =>
+                    {
+                        Assert.NotEqual(Guid.Empty, operation);
+                        Assert.Equal(0, expected);
+                        return Task.FromResult<Func<CancellationToken, Task<long>>>(_ =>
+                        {
+                            publications++;
+                            visible = new(new(file, 1), image.Length);
+                            return Task.FromResult(1L);
+                        });
+                    })));
+            });
+        await Assert.ThrowsAsync<NotSupportedException>(
+            () => mount.OpenAsync("nested/root.bin", true, true, false));
+        ulong abandoned = await mount.OpenAsync("root.bin", true, true, false, exclusive: true);
+        await mount.ReleaseAsync(abandoned);
+        Assert.Equal(0, publications);
+        Assert.Empty(await mount.ReadDirAsync("/"));
+        ulong untouched = await mount.OpenAsync("root.bin", true, true, false, exclusive: true);
+        Assert.Empty(await mount.ReadDirAsync("/"));
+        await mount.FsyncAsync(untouched);
+        await mount.FlushAsync(untouched);
+        Assert.Equal(1, publications);
+        Assert.Equal("root.bin", Assert.Single(await mount.ReadDirAsync("/")).Name);
+        Assert.Equal(0, (await mount.GetAttrAsync("root.bin")).Length);
+        await mount.ReleaseAsync(untouched);
+        await Assert.ThrowsAsync<CistaNAS.FileSystem.E2eeFileExistsException>(
+            () => mount.OpenAsync("ROOT.bin", true, true, false, exclusive: true));
+    }
+
     [KernelFuseFact]
     [Trait("Category", "RequiresKernelFuse")]
     public async Task KernelKeepsEqualLeafNamesInSeparateDirectoriesAcrossOverwriteAndRemount()

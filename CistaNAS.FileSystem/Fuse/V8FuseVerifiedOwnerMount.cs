@@ -16,7 +16,7 @@ internal sealed class V8FuseVerifiedOwnerMount(
         V8ContactIdentityCard pinnedOwner,
         Func<CancellationToken, ValueTask<byte[]>> readOwnedVolumePassword,
         Func<CancellationToken, ValueTask<byte[]>> readOwnedCommunicationPassword,
-        CancellationToken loginLifetime, CancellationToken ct = default)
+        CancellationToken loginLifetime, CancellationToken ct = default, bool allowRootCreate = false)
     {
         if (!OperatingSystem.IsLinux() || !confirmedPrivateDirectIo || !Path.IsPathFullyQualified(mountPoint)
             || !loginLifetime.CanBeCanceled)
@@ -30,6 +30,8 @@ internal sealed class V8FuseVerifiedOwnerMount(
         starting.Token.ThrowIfCancellationRequested();
         if (!await client.IsSignedOwnerFileSaveAvailableAsync(owner, starting.Token))
             throw new NotSupportedException("The signed V8 writer is unavailable.");
+        if (allowRootCreate && !await client.IsNamedOwnerRootSaveAvailableAsync(owner, starting.Token))
+            throw new NotSupportedException("The private V8 named root-create capability is unavailable.");
         byte[] password = await readOwnedVolumePassword(starting.Token);
         byte[] group;
         try
@@ -45,7 +47,8 @@ internal sealed class V8FuseVerifiedOwnerMount(
             var scope = volume.Scope;
             var snapshot = await RequireSnapshot(0, starting.Token);
             var fileEntries = snapshot.Entries.Where(x => x.FileScope is not null).ToArray();
-            var paths = fileEntries.ToDictionary(x => x.FileScope!.File.FileId, x => x.RelativePath);
+            var paths = new ConcurrentDictionary<Guid, string>(
+                fileEntries.ToDictionary(x => x.FileScope!.File.FileId, x => x.RelativePath));
             var cache = new ConcurrentDictionary<Guid, V8FuseNamedProjection.VerifiedState>();
             long minimumRevision = snapshot.CatalogRevision;
             foreach (var entry in fileEntries)
@@ -57,7 +60,8 @@ internal sealed class V8FuseVerifiedOwnerMount(
             }
             var bindings = fileEntries.Select(x => new V8FuseNamedProjection.Binding(x.RelativePath, x.FileScope!)).ToArray();
             return new(new V8FuseNamedProjection(mountPoint, true, bindings,
-                b => cache.GetValueOrDefault(b.MinimumScope.File.FileId), OpenFileAsync, loginLifetime), group, logout);
+                b => cache.GetValueOrDefault(b.MinimumScope.File.FileId), OpenFileAsync, loginLifetime,
+                allowRootCreate ? CreateRootAsync : null), group, logout);
 
             async Task<V8VerifiedNamespace> RequireSnapshot(long minimum, CancellationToken token)
                 => await client.ListVerifiedOwnerNamespaceAsync(owner, pinnedOwner, scope.VolumeId, scope.KeyEpoch,
@@ -67,6 +71,25 @@ internal sealed class V8FuseVerifiedOwnerMount(
             Task<V8PinnedFileReader> ReadDescriptor(V8VerifiedNamespaceEntry entry, CancellationToken token)
                 => client.OpenVerifiedOwnerPinnedFileAsync(owner, entry.FileScope!, entry.VerifiedMetadata!,
                     group, loginLifetime, token);
+
+            async Task<V8FuseNamedProjection.NewFile> CreateRootAsync(string name, CancellationToken token)
+            {
+                var latest = await RequireSnapshot(Volatile.Read(ref minimumRevision), token);
+                Interlocked.Exchange(ref minimumRevision, latest.CatalogRevision);
+                if (latest.Entries.Count >= V8NamespaceProjection.MaxEntries)
+                    throw new V8FuseWriteLimitException();
+                if (latest.Entries.Any(e => string.Equals(e.RelativePath, name, StringComparison.OrdinalIgnoreCase)))
+                    throw new E2eeFileExistsException();
+                var file = new V8FileDekContext(scope.DeploymentId, scope.VolumeId, Guid.NewGuid(), scope.KeyEpoch);
+                var writer = await V8FuseOwnerWriteBinding.OpenIsolatedAsync(true, client, owner, volume,
+                    new(file, 0), null, readOwnedVolumePassword, loginLifetime, token, readOwnedCommunicationPassword,
+                    (generation, length) =>
+                    {
+                        paths[file.FileId] = name;
+                        cache[file.FileId] = new(new(file, generation), length);
+                    }, createRootName: name);
+                return new(file, writer);
+            }
 
             async Task<V8FuseWriteCoordinator> OpenFileAsync(V8FuseNamedProjection.VerifiedState prior, CancellationToken token)
             {

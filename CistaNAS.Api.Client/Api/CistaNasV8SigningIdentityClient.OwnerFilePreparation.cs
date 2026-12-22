@@ -30,11 +30,22 @@ public sealed partial class CistaNasV8SigningIdentityClient
         CancellationToken loginLifetime, CancellationToken ct = default, int chunkSize = OwnerFilePlainChunkLimit)
     {
         ArgumentNullException.ThrowIfNull(volume);
-        ArgumentNullException.ThrowIfNull(displayName);
         var scope = volume.Scope;
-        return PrepareOwnerFileCore(login, volume, new(scope.DeploymentId, scope.VolumeId, Guid.NewGuid(), scope.KeyEpoch),
-            Guid.NewGuid(), 0, plaintext, length, volumePassphraseUtf8, loginLifetime, ct, chunkSize,
-            displayName, communicationPassphraseUtf8);
+        return PrepareNamedOwnerRootFileAsync(login, volume,
+            new(scope.DeploymentId, scope.VolumeId, Guid.NewGuid(), scope.KeyEpoch), Guid.NewGuid(),
+            displayName, plaintext, length, volumePassphraseUtf8, communicationPassphraseUtf8, loginLifetime, ct, chunkSize);
+    }
+
+    // The filesystem has already allocated the file identity and the one freeze operation.
+    // Replays reuse the complete sealed draft, not this constructor.
+    internal Task<OwnerFileSaveDraft> PrepareNamedOwnerRootFileAsync(V8OwnerVolumesSession login,
+        V8OwnOwnerVolume volume, V8FileDekContext file, Guid saveId, string displayName, Stream plaintext, long length,
+        ReadOnlySpan<byte> volumePassphraseUtf8, ReadOnlySpan<byte> communicationPassphraseUtf8,
+        CancellationToken loginLifetime, CancellationToken ct = default, int chunkSize = OwnerFilePlainChunkLimit)
+    {
+        ArgumentNullException.ThrowIfNull(displayName);
+        return PrepareOwnerFileCore(login, volume, file, saveId, 0, plaintext, length,
+            volumePassphraseUtf8, loginLifetime, ct, chunkSize, displayName, communicationPassphraseUtf8);
     }
 
     private Task<OwnerFileSaveDraft> PrepareOwnerFileCore(V8OwnerVolumesSession login,
