@@ -16,6 +16,9 @@ public sealed partial class CistaNasV8SigningIdentityClient
     internal Task<bool> IsSignedOwnerFileSaveAvailableAsync(V8OwnerVolumesSession login, CancellationToken ct)
         => HasOwnerSaveCapabilityAsync(login, "signed-file-save-capability", "owner-save-v2-signed", ct);
 
+    internal Task<bool> IsNamedOwnerRootSaveAvailableAsync(V8OwnerVolumesSession login, CancellationToken ct)
+        => HasOwnerSaveCapabilityAsync(login, "named-file-save-capability", "owner-save-v3-named-root", ct);
+
     private async Task<bool> HasOwnerSaveCapabilityAsync(V8OwnerVolumesSession login, string path, string capability,
         CancellationToken ct)
     {
@@ -38,6 +41,10 @@ public sealed partial class CistaNasV8SigningIdentityClient
         byte[] EncryptedMetadata, V8FileDekRecord Dek);
     private sealed record SignedFileSavePlan(long ExpectedGeneration, int[] CiphertextLengths,
         byte[] EncryptedMetadata, V8FileDekRecord Dek, V8ConferredFileProof OwnerProof);
+    private sealed record NamedFileSavePlan(long ExpectedGeneration, int[] CiphertextLengths,
+        byte[] EncryptedMetadata, V8FileDekRecord Dek, V8ConferredFileProof OwnerProof,
+        V8AuthenticatedNamespaceRecord NamespaceRecord);
+    private sealed record NamedFileSaveCommit(NamedFileSavePlan Plan, FileSaveChunk[] Chunks);
     private sealed record SignedFileSaveCommit(SignedFileSavePlan Plan, FileSaveChunk[] Chunks);
     private sealed record FileSaveChunk(int Ordinal, int Length, byte[] Sha256);
     private sealed record FileSaveCommit(FileSavePlan Plan, FileSaveChunk[] Chunks);
@@ -55,9 +62,9 @@ public sealed partial class CistaNasV8SigningIdentityClient
         private readonly byte[] _commit;
 
         internal OwnerFileSaveDraft(V8OwnerVolumesSession session, V8FileDekContext file, Guid saveId,
-            long expectedGeneration, byte[][] chunks, string[] digests, byte[] admission, byte[] commit, bool signed = false)
-            => (Session, File, SaveId, ExpectedGeneration, _chunks, _digests, _admission, _commit, IsAtomicSigned) =
-                (session, file, saveId, expectedGeneration, chunks, digests, admission, commit, signed);
+            long expectedGeneration, byte[][] chunks, string[] digests, byte[] admission, byte[] commit, bool signed = false, bool named = false)
+            => (Session, File, SaveId, ExpectedGeneration, _chunks, _digests, _admission, _commit, IsAtomicSigned, IsNamed) =
+                (session, file, saveId, expectedGeneration, chunks, digests, admission, commit, signed, named);
 
         internal V8OwnerVolumesSession Session { get; }
         internal V8FileDekContext File { get; }
@@ -65,8 +72,10 @@ public sealed partial class CistaNasV8SigningIdentityClient
         internal long ExpectedGeneration { get; }
         internal int ChunkCount => _chunks.Length;
         internal bool IsAtomicSigned { get; }
+        internal bool IsNamed { get; }
 
-        internal OwnerFileSaveDraft WithLocalSignature(ReadOnlySpan<byte> passphrase, CancellationToken lifetime)
+        internal OwnerFileSaveDraft WithLocalSignature(ReadOnlySpan<byte> passphrase, CancellationToken lifetime,
+            V8AuthenticatedNamespaceRecord? nameRecord = null)
         {
             if (IsAtomicSigned) throw new InvalidOperationException("Do not re-sign a frozen V8 save.");
             var frozen = JsonSerializer.Deserialize<FileSaveCommit>(_commit, OwnerVolumeJson)
@@ -77,6 +86,20 @@ public sealed partial class CistaNasV8SigningIdentityClient
                 Session.SigningDerivationVersion, Session.DeploymentId, Session.Pin,
                 new(File, ExpectedGeneration + 1), frozen.Plan.EncryptedMetadata);
             lifetime.ThrowIfCancellationRequested();
+            if (nameRecord is { Mutation: var mutation })
+            {
+                if (ExpectedGeneration != 0 || mutation.ParentNodeId is not null
+                    || mutation.DeploymentId != File.DeploymentId || mutation.VolumeId != File.VolumeId
+                    || mutation.FileId != File.FileId || mutation.KeyEpoch != File.KeyEpoch || mutation.OperationId != SaveId
+                    || mutation.NodeRevision != 1 || mutation.ContentGeneration != 1 || nameRecord.OwnerId != Session.OwnerId)
+                    throw new ArgumentException("A named root save requires the exact frozen first-generation scope.");
+                var namedPlan = new NamedFileSavePlan(ExpectedGeneration, frozen.Plan.CiphertextLengths,
+                    frozen.Plan.EncryptedMetadata, frozen.Plan.Dek, proof, nameRecord);
+                return new(Session, File, SaveId, ExpectedGeneration, _chunks, _digests,
+                    JsonSerializer.SerializeToUtf8Bytes(namedPlan, OwnerVolumeJson),
+                    JsonSerializer.SerializeToUtf8Bytes(new NamedFileSaveCommit(namedPlan, frozen.Chunks), OwnerVolumeJson),
+                    signed: true, named: true);
+            }
             var plan = new SignedFileSavePlan(ExpectedGeneration, frozen.Plan.CiphertextLengths,
                 frozen.Plan.EncryptedMetadata, frozen.Plan.Dek, proof);
             return new(Session, File, SaveId, ExpectedGeneration, _chunks, _digests,
@@ -251,7 +274,7 @@ public sealed partial class CistaNasV8SigningIdentityClient
         ArgumentNullException.ThrowIfNull(draft);
         if (!ReferenceEquals(login, draft.Session) || !lifetime.CanBeCanceled)
             throw new ArgumentException("The V8 draft requires its original live owner login.");
-        string family = draft.IsAtomicSigned ? "signed-saves" : "saves";
+        string family = draft.IsNamed ? "named-saves" : draft.IsAtomicSigned ? "signed-saves" : "saves";
         return $"{OwnerVolumesPath}{draft.File.VolumeId:D}/files/{draft.File.FileId:D}/{family}/{draft.SaveId:D}";
     }
 
