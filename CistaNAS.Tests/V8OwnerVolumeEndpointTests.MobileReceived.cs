@@ -164,9 +164,58 @@ public sealed partial class V8OwnerVolumeEndpointTests
         Assert.False(vm.HasReceivedPreview);
         Assert.Empty(vm.ReceivedPreview);
 
+        // Storing a slot item in an optional vault never unlocks preview by itself.
+        using var vaultSession = new CistaNasV8SigningIdentityClient(origin, token, transport());
+        const string vaultPassphrase = "isolated-mobile-preview-vault-passphrase";
+        vm.ReceivedPreviewVaultPassphrase = vaultPassphrase;
+        await vm.OpenReceivedPreviewWithVaultCommand.ExecuteAsync(null);
+        Assert.False(vm.HasReceivedPreview);
+        Assert.Empty(vm.ReceivedPreviewVaultPassphrase);
+        Assert.Equal(2, heldProof.ChunkRequests);
+
+        var disabled = Assert.IsType<V8VaultConsentSnapshot>(
+            await vaultSession.GetVaultConsentAsync(deployment, recipient.UserId));
+        Assert.False(disabled.Enabled);
+        var consent = Assert.IsType<V8VaultConsentSnapshot>(
+            await vaultSession.SetAndVerifyVaultConsentAsync(disabled, true));
+        byte[] vaultPassword = System.Text.Encoding.UTF8.GetBytes(vaultPassphrase);
+        byte[] slotSecret = System.Text.Encoding.UTF8.GetBytes(password);
+        try
+        {
+            Assert.Equal(V8VaultEnvelopeWrite.Written, await vaultSession.SaveVaultEntryAsync(consent, vaultPassword,
+                new(V8VaultSecretKind.Slot, Guid.NewGuid(), slotSecret), false));
+            vm.ReceivedPreviewVaultPassphrase = vaultPassphrase;
+            await vm.OpenReceivedPreviewWithVaultCommand.ExecuteAsync(null);
+            Assert.False(vm.HasReceivedPreview);
+            Assert.Empty(vm.ReceivedPreviewVaultPassphrase);
+            Assert.Equal(2, heldProof.ChunkRequests);
+
+            Assert.Equal(V8VaultEnvelopeWrite.Written, await vaultSession.SaveVaultEntryAsync(consent, vaultPassword,
+                new(V8VaultSecretKind.Slot, slotId, slotSecret), false));
+        }
+        finally
+        {
+            System.Security.Cryptography.CryptographicOperations.ZeroMemory(vaultPassword);
+            System.Security.Cryptography.CryptographicOperations.ZeroMemory(slotSecret);
+        }
+
+        vm.ReceivedPreviewVaultPassphrase = vaultPassphrase + "!";
+        await vm.OpenReceivedPreviewWithVaultCommand.ExecuteAsync(null);
+        Assert.False(vm.HasReceivedPreview);
+        Assert.Empty(vm.ReceivedPreviewVaultPassphrase);
+        Assert.Equal(2, heldProof.ChunkRequests);
+
+        vm.ReceivedPreviewVaultPassphrase = vaultPassphrase;
+        await vm.OpenReceivedPreviewWithVaultCommand.ExecuteAsync(null);
+        Assert.True(vm.HasReceivedPreview, vm.Error ?? vm.ReceivedPreviewStatus);
+        Assert.Equal(System.Text.Encoding.UTF8.GetString(expected), vm.ReceivedPreview);
+        Assert.Empty(vm.ReceivedPreviewVaultPassphrase);
+        Assert.Empty(vm.ReceivedPreviewPassword);
+        Assert.Equal(4, heldProof.ChunkRequests);
+
         heldProof.HoldNext = true;
-        vm.ReceivedPreviewPassword = password;
-        var stale = vm.OpenReceivedPreviewCommand.ExecuteAsync(null);
+        vm.ReceivedPreviewVaultPassphrase = vaultPassphrase;
+        var stale = vm.OpenReceivedPreviewWithVaultCommand.ExecuteAsync(null);
         try
         {
             await heldProof.Entered.Task.WaitAsync(TimeSpan.FromSeconds(15));
@@ -174,10 +223,11 @@ public sealed partial class V8OwnerVolumeEndpointTests
         }
         finally { heldProof.Release.TrySetResult(); }
         await stale;
-        Assert.Equal(2, heldProof.ChunkRequests);
+        Assert.Equal(4, heldProof.ChunkRequests);
         Assert.False(vm.HasReceivedPreview);
         Assert.Empty(vm.ReceivedPreview);
         Assert.Empty(vm.ReceivedPreviewPassword);
+        Assert.Empty(vm.ReceivedPreviewVaultPassphrase);
         Assert.Null(vm.SelectedReceivedFile);
     }
 
