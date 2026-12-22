@@ -129,6 +129,9 @@ jobs:
           p.write_text(s)
           p=Path("CistaNAS.Mobile/Platform/StreamingViewerActivity.cs")
           s=p.read_text()
+          line='base.OnCreate(savedInstanceState);'
+          assert s.count(line)==1
+          s=s.replace(line,line+'\n        Android.Util.Log.Info("CistaV8Qa", $"PDF_ACTIVITY_ON_CREATE pid={Android.OS.Process.MyPid()}");')
           line='_status.Text = $"{_content!.Name} — {result.Page + 1} / {result.Count}";'
           assert s.count(line)==1
           s=s.replace(line,line+'\n            Android.Util.Log.Info("CistaV8Qa", $"PDF_NATIVE_VISIBLE_PAGE {result.Page+1}/{result.Count} raster={result.Bitmap.Width}x{result.Bitmap.Height}");')
@@ -138,6 +141,18 @@ jobs:
           line='finally { _pdf = null; _pdfDescriptor = null; }'
           assert s.count(line)==1
           s=s.replace(line,'finally { _pdf = null; _pdfDescriptor = null; Android.Util.Log.Info("CistaV8Qa", "PDF_NATIVE_PROXY_DISPOSED"); }')
+          p.write_text(s)
+          p=Path("CistaNAS.Mobile/Views/V8ReceiverSlotsView.axaml.cs")
+          s=p.read_text()
+          line='        await model.OpenReceivedPdfAsync();'
+          assert s.count(line)==1
+          s=s.replace(line,'        Android.Util.Log.Info("CistaV8Qa", $"PDF_CLICK_ENTER pid={Android.OS.Process.MyPid()}");\n'+line+'\n        Android.Util.Log.Info("CistaV8Qa", $"PDF_CLICK_RETURN pid={Android.OS.Process.MyPid()}");')
+          p.write_text(s)
+          p=Path("CistaNAS.Mobile/Platform/AndroidFileViewerLauncher.cs")
+          s=p.read_text()
+          line='Android.App.Application.Context.StartActivity(intent);'
+          assert s.count(line)==1
+          s=s.replace(line,line+'\n            Android.Util.Log.Info("CistaV8Qa", $"PDF_START_ACTIVITY_RETURN pid={Android.OS.Process.MyPid()}");')
           p.write_text(s)
           p=Path("CistaNAS.Mobile/Platform/StreamingPdfDescriptor.cs")
           s=p.read_text()
@@ -281,10 +296,24 @@ jobs:
                       var secret=panel.GetVisualDescendants().OfType<TextBox>().Single(t=>t.PlaceholderText=="受け取り専用パスワード"
                           && t.IsEffectivelyVisible && t.IsEffectivelyEnabled && t.PasswordChar=='●' && !t.IsUndoEnabled);
                       secret.Text=Input("qaSlot");
-                      await Wait(()=>vm.ReceivedPreviewPassword==secret.Text);
+                      async Task Phase(Func<bool> done, int seconds)
+                      {
+                          using var limit=CancellationTokenSource.CreateLinkedTokenSource(timeout.Token);
+                          limit.CancelAfter(TimeSpan.FromSeconds(seconds));
+                          while(!done()) await Task.Delay(100,limit.Token);
+                      }
+                      stage="pdf-binding";
+                      Android.Util.Log.Info(tag,$"PDF_BINDING_BEGIN pid={Android.OS.Process.MyPid()}");
+                      await Phase(()=>vm.ReceivedPreviewPassword.Length>0 && vm.ReceivedPreviewPassword==secret.Text,8);
+                      Android.Util.Log.Info(tag,$"PDF_BINDING_ACCEPTED pid={Android.OS.Process.MyPid()}");
+                      stage="pdf-click";
                       Click(pdfLabel);
-                      await Wait(()=>!vm.IsBusy && vm.ReceivedPreviewStatus.Length>0);
-                      Check(vm.ReceivedPreviewStatus.Contains(expectedName,StringComparison.Ordinal));
+                      Android.Util.Log.Info(tag,$"PDF_CLICK_REQUESTED pid={Android.OS.Process.MyPid()}");
+                      stage="pdf-result";
+                      await Phase(()=>!vm.IsBusy && vm.ReceivedPreviewStatus.Length>0,25);
+                      bool accepted=vm.ReceivedPreviewStatus.Contains(expectedName,StringComparison.Ordinal);
+                      Android.Util.Log.Info(tag,$"PDF_STATUS {(accepted ? "accepted" : "rejected")} pid={Android.OS.Process.MyPid()}");
+                      Check(accepted);
                       Check(vm.ReceivedPreviewPassword.Length==0 && !vm.HasReceivedImage && !vm.HasReceivedPreview);
                       Android.Util.Log.Info(tag,"ANDROID_V8_PDF_SIGNED_HANDOFF_WITH_PASSWORD_CLEARED");
                   }
@@ -526,6 +555,11 @@ jobs:
                       return
                   time.sleep(.30)
               raise RuntimeError("ordinary native PDF button missing")
+          wait_for("ANDROID_SIGNED_PDF_NAME_VISIBLE_AND_SELECTED")
+          wait_for("PDF_BINDING_ACCEPTED")
+          wait_for("PDF_CLICK_ENTER")
+          wait_for("PDF_START_ACTIVITY_RETURN")
+          wait_for("PDF_ACTIVITY_ON_CREATE")
           wait_for("ANDROID_V8_PDF_SIGNED_HANDOFF_WITH_PASSWORD_CLEARED")
           wait_for("PDF_NATIVE_VISIBLE_PAGE 1/2 raster=240x160")
           button("次のページ")
