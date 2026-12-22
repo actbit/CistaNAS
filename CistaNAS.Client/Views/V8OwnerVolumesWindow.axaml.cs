@@ -151,18 +151,6 @@ public partial class V8OwnerVolumesWindow : Window
         Status.Text = "作成と読み戻しを確認しました。";
     });
 
-    private void SelectedVolumeChanged(object? sender, SelectionChangedEventArgs e) => SetDraftState();
-
-    private async void ShareSelected(object? sender, RoutedEventArgs e) => await Run(async () =>
-    {
-        if (_session is not { } session || _owner is not { } owner
-            || VolumeIds.SelectedItem is not Guid id || _pending is not null) return;
-        _stop.ThrowIfCancellationRequested();
-        // Only carry the already confirmed public owner scope and explicitly chosen volume.
-        // The share dialog still independently verifies the recipient and re-prompts both passwords.
-        await new V8OwnerShareWindow(session.Client, session.State, _stop, owner, id).ShowDialog(this);
-    });
-
     private async void OpenSelected(object? sender, RoutedEventArgs e) => await Run(async () =>
     {
         if (_session is not { } session || _owner is not { } owner
@@ -208,8 +196,7 @@ public partial class V8OwnerVolumesWindow : Window
     private void SetDraftState()
     {
         bool canPrepare = _pending is null;
-        Prepare.IsEnabled = NewPassword.IsEnabled = ConfirmPassword.IsEnabled = canPrepare;
-        OpenSave.IsEnabled = OpenShare.IsEnabled = canPrepare && _owner is not null && VolumeIds.SelectedItem is Guid;
+        Prepare.IsEnabled = OpenSave.IsEnabled = NewPassword.IsEnabled = ConfirmPassword.IsEnabled = canPrepare;
         Commit.IsEnabled = !canPrepare;
     }
 }
