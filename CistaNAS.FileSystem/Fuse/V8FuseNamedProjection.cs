@@ -23,6 +23,7 @@ internal sealed class V8FuseNamedProjection : ILinuxFuseBackend, IAsyncDisposabl
     private readonly CancellationToken _loginLifetime;
     private readonly Func<string, CancellationToken, Task<NewFile>>? _createRoot;
     private readonly Func<string, string, CancellationToken, Task<NewFile>>? _createChild;
+    private readonly Func<string, string, CancellationToken, Task<NewFile>>? _createDeeper;
     private readonly Func<string, CancellationToken, Task>? _mkdirRoot;
     private readonly Func<string, string, CancellationToken, Task>? _mkdirChild;
     private readonly Func<Binding, string, CancellationToken, Task>? _renameRoot;
@@ -41,7 +42,8 @@ internal sealed class V8FuseNamedProjection : ILinuxFuseBackend, IAsyncDisposabl
         IReadOnlyList<string>? authenticatedDirectories = null, Func<string, CancellationToken, Task>? mkdirRoot = null,
         Func<Binding, string, CancellationToken, Task>? renameRoot = null, Func<Binding, CancellationToken, Task>? unlinkRoot = null,
         Func<string, string, CancellationToken, Task<NewFile>>? createChild = null,
-        Func<string, string, CancellationToken, Task>? mkdirChild = null)
+        Func<string, string, CancellationToken, Task>? mkdirChild = null,
+        Func<string, string, CancellationToken, Task<NewFile>>? createDeeper = null)
     {
         if (!explicitIsolatedDirectIo || !OperatingSystem.IsLinux() || !Path.IsPathFullyQualified(privateMountPoint))
             throw new NotSupportedException("Named V8 projection is limited to an expressly private Linux fixture.");
@@ -49,6 +51,7 @@ internal sealed class V8FuseNamedProjection : ILinuxFuseBackend, IAsyncDisposabl
         _loginLifetime = loginLifetime;
         _createRoot = createRoot;
         _createChild = createChild;
+        _createDeeper = createDeeper;
         _mkdirRoot = mkdirRoot;
         _mkdirChild = mkdirChild;
         _renameRoot = renameRoot;
@@ -165,8 +168,10 @@ internal sealed class V8FuseNamedProjection : ILinuxFuseBackend, IAsyncDisposabl
             int separator = name.LastIndexOf('/');
             string parent = separator < 0 ? "" : name[..separator];
             string leaf = separator < 0 ? name : name[(separator + 1)..];
+            int firstParentSeparator = parent.IndexOf('/');
+            bool deeper = firstParentSeparator >= 0 && firstParentSeparator == parent.LastIndexOf('/');
             bool canCreate = leaf.Length > 0 && (separator < 0 ? _createRoot is not null
-                : !parent.Contains('/') && _createChild is not null);
+                : firstParentSeparator < 0 ? _createChild is not null : deeper && _createDeeper is not null);
             bool exists;
             lock (_stateGate)
             {
@@ -187,7 +192,8 @@ internal sealed class V8FuseNamedProjection : ILinuxFuseBackend, IAsyncDisposabl
             {
                 if (!write) throw new UnauthorizedAccessException();
                 if (!canCreate) throw new NotSupportedException("Only explicitly enabled root or root-directory child names can be created.");
-                var pending = separator < 0 ? await _createRoot!(leaf, ct) : await _createChild!(parent, leaf, ct);
+                var pending = separator < 0 ? await _createRoot!(leaf, ct)
+                    : deeper ? await _createDeeper!(parent, leaf, ct) : await _createChild!(parent, leaf, ct);
                 created = pending.File;
                 opened = pending.Writer;
             }

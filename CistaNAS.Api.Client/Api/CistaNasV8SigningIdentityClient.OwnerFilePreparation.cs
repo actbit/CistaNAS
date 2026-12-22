@@ -52,19 +52,20 @@ public sealed partial class CistaNasV8SigningIdentityClient
     internal Task<OwnerFileSaveDraft> PrepareNamedOwnerChildFileAsync(V8OwnerVolumesSession login,
         V8OwnOwnerVolume volume, V8FileDekContext file, Guid saveId, Guid verifiedParent, string leaf, Stream plaintext,
         long length, ReadOnlySpan<byte> volumePassphraseUtf8, ReadOnlySpan<byte> communicationPassphraseUtf8,
-        CancellationToken loginLifetime, CancellationToken ct = default, int chunkSize = OwnerFilePlainChunkLimit)
+        CancellationToken loginLifetime, CancellationToken ct = default, int chunkSize = OwnerFilePlainChunkLimit,
+        bool deeper = false)
     {
         ArgumentNullException.ThrowIfNull(leaf);
         if (verifiedParent == Guid.Empty) throw new ArgumentException("The verified root directory identity is required.");
         return PrepareOwnerFileCore(login, volume, file, saveId, 0, plaintext, length,
-            volumePassphraseUtf8, loginLifetime, ct, chunkSize, leaf, communicationPassphraseUtf8, verifiedParent);
+            volumePassphraseUtf8, loginLifetime, ct, chunkSize, leaf, communicationPassphraseUtf8, verifiedParent, deeper);
     }
 
     private Task<OwnerFileSaveDraft> PrepareOwnerFileCore(V8OwnerVolumesSession login,
         V8OwnOwnerVolume volume, V8FileDekContext file, Guid saveId, long expectedGeneration,
         Stream plaintext, long length, ReadOnlySpan<byte> volumePassphraseUtf8,
         CancellationToken loginLifetime, CancellationToken ct, int chunkSize,
-        string? rootName = null, ReadOnlySpan<byte> communicationPassphrase = default, Guid? parentNodeId = null)
+        string? rootName = null, ReadOnlySpan<byte> communicationPassphrase = default, Guid? parentNodeId = null, bool deeper = false)
     {
         ArgumentNullException.ThrowIfNull(volume);
         ArgumentNullException.ThrowIfNull(file);
@@ -107,13 +108,13 @@ public sealed partial class CistaNasV8SigningIdentityClient
         }
         finally { CryptographicOperations.ZeroMemory(groupKey); }
         return PrepareAsync(login, file, saveId, expectedGeneration, plaintext, length, chunkSize,
-            dek, fileKey, loginLifetime, ct, nameRecord, signingSecret);
+            dek, fileKey, loginLifetime, ct, nameRecord, signingSecret, deeper);
     }
 
     private async Task<OwnerFileSaveDraft> PrepareAsync(V8OwnerVolumesSession login, V8FileDekContext file,
         Guid saveId, long expectedGeneration, Stream plaintext, long length, int chunkSize,
         V8FileDekRecord dek, byte[] fileKey, CancellationToken loginLifetime, CancellationToken ct,
-        V8AuthenticatedNamespaceRecord? nameRecord, byte[]? signingSecret)
+        V8AuthenticatedNamespaceRecord? nameRecord, byte[]? signingSecret, bool deeper)
     {
         try
         {
@@ -157,7 +158,7 @@ public sealed partial class CistaNasV8SigningIdentityClient
                     isFirstChunk: false, algorithm: "chacha20-poly1305");
                 token.ThrowIfCancellationRequested();
                 var draft = PrepareOwnerFileSave(login, file, saveId, expectedGeneration, opaque, dek, ciphertext);
-                return nameRecord is null ? draft : draft.WithLocalSignature(signingSecret!, token, nameRecord);
+                return nameRecord is null ? draft : draft.WithLocalSignature(signingSecret!, token, nameRecord, deeper);
             }
             finally { CryptographicOperations.ZeroMemory(clearLayout); }
         }
