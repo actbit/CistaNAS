@@ -10,7 +10,8 @@ namespace CistaNAS.Tests;
 public sealed partial class V8OwnerVolumeEndpointTests
 {
     private static async Task VerifyMobileOwnerVolumesAsync(Uri origin, string token, Guid deployment,
-        string owner, string fingerprint, Func<HttpMessageHandler> transport, string password, HttpClient independentFiles)
+        string owner, string fingerprint, Func<HttpMessageHandler> transport, string password, byte[] communicationPassword,
+        HttpClient independentFiles)
     {
         using var observed = new MobileOwnerCreateReplyLoss(transport());
         using var mobile = new AppServices(new MemorySecureKeyStore(), new MemoryAppSettings(), new RecordingFileViewer());
@@ -111,6 +112,23 @@ public sealed partial class V8OwnerVolumeEndpointTests
         await vm.SaveFileCommand.ExecuteAsync(null);
         Assert.False(vm.HasFileDraft, vm.FileStatus);
         Assert.Equal((1, 2, 2), (observed.Admissions, observed.Chunks, observed.Commits));
+        Assert.True(vm.HasFileAwaitingProof);
+        Assert.Contains("署名は未確認", vm.FileStatus);
+        vm.FileSigningPassword = "wrong-synthetic-communication-password";
+        await vm.PublishFileProofCommand.ExecuteAsync(null);
+        Assert.Empty(vm.FileSigningPassword);
+        Assert.True(vm.NeedsFileSigningPassword);
+        Assert.Equal(0, observed.Proofs);
+        vm.FileSigningPassword = System.Text.Encoding.UTF8.GetString(communicationPassword);
+        await vm.PublishFileProofCommand.ExecuteAsync(null);
+        Assert.Empty(vm.FileSigningPassword);
+        Assert.True(vm.HasFileAwaitingProof);
+        Assert.False(vm.NeedsFileSigningPassword);
+        Assert.Equal(1, observed.Proofs);
+        await vm.PublishFileProofCommand.ExecuteAsync(null);
+        Assert.False(vm.HasFileAwaitingProof, vm.FileStatus);
+        Assert.Contains("共有用署名の保存を確認", vm.FileStatus);
+        Assert.Equal((1, 2, 2, 2), (observed.Admissions, observed.Chunks, observed.Commits, observed.Proofs));
         var fileId = Assert.IsType<Guid>(observed.FileId);
         byte[] readPassword = System.Text.Encoding.UTF8.GetBytes(password);
         try
@@ -215,6 +233,8 @@ public sealed partial class V8OwnerVolumeEndpointTests
         public Guid? VolumeId { get; private set; }
         private byte[]? _initial;
         private byte[]? _commit;
+        private byte[]? _proof;
+        public int Proofs { get; private set; }
         public bool HideSaveCapability { get; set; }
         public int Admissions { get; private set; }
         public int Chunks { get; private set; }
@@ -243,6 +263,20 @@ public sealed partial class V8OwnerVolumeEndpointTests
                     return new HttpResponseMessage(HttpStatusCode.BadRequest);
                 }
                 Assert.Equal(_commit, commitBytes);
+                return result;
+            }
+            if (request.Method == HttpMethod.Put && path?.EndsWith("/owner-proof", StringComparison.Ordinal) == true)
+            {
+                byte[] proof = await request.Content!.ReadAsByteArrayAsync(ct);
+                var result = await base.SendAsync(request, ct);
+                Assert.Equal(HttpStatusCode.NoContent, result.StatusCode);
+                if (++Proofs == 1)
+                {
+                    _proof = proof;
+                    result.Dispose();
+                    throw new HttpRequestException("Synthetic loss of the confirmed proof HTTP204.");
+                }
+                Assert.Equal(_proof, proof);
                 return result;
             }
             if (request.Method != HttpMethod.Put || path?.StartsWith("/api/v8/owner/volumes/", StringComparison.Ordinal) != true)

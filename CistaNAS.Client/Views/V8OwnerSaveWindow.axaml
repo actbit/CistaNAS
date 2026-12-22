@@ -7,13 +7,19 @@
         <StackPanel x:Name="SavePanel" Margin="16" Spacing="10">
             <TextBlock FontWeight="Bold" Text="V8 ボリュームにファイルを追加" />
             <TextBlock x:Name="Target" TextWrapping="Wrap" />
-            <TextBlock TextWrapping="Wrap" Text="新規ファイルだけを追加します。空のファイルと約4 MiBを超えるファイルはこの画面では扱えません。" />
+            <TextBlock TextWrapping="Wrap" Text="新規ファイルだけを追加します。約4 MiBを超えるファイルはこの画面では扱えません。" />
             <TextBox x:Name="VolumePassword" MaxLength="1024" PasswordChar="*" IsUndoEnabled="False"
                      PlaceholderText="ボリュームパスワード" />
             <Button x:Name="Pick" Content="ファイルを選択して準備（未送信）" Click="PickClick" />
             <SelectableTextBlock x:Name="Prepared" TextWrapping="Wrap" />
             <Button x:Name="Send" Content="確認してファイルを保存" Click="SendClick" IsEnabled="False" />
             <Button x:Name="Retry" Content="同じ保存を再試行" Click="SendClick" IsEnabled="False" />
+            <StackPanel x:Name="ProofPanel" IsVisible="False" Spacing="8">
+                <TextBox x:Name="SigningPassword" MaxLength="1024" PasswordChar="*" IsUndoEnabled="False"
+                         PlaceholderText="V8 通信用パスワード（署名用）" />
+                <Button Content="共有用署名を保存・再試行" Click="PublishProofClick" />
+                <Button Content="署名を確認せず終了" Click="StopProofClick" />
+            </StackPanel>
             <TextBlock x:Name="Status" TextWrapping="Wrap" />
         </StackPanel>
     </ScrollViewer>
