@@ -408,7 +408,8 @@ public sealed partial class V8OwnerVolumeEndpointTests
         app.MapV8ReceiverSlots(deployment);
         app.MapV8SlotDelivery(deployment); // Test fixture only.
         app.MapV8PinnedFileReads(deployment, storage); // Never mapped by the product.
-        app.MapV8AdmittedFileWrites(deployment, storage); // Same isolated store as the read route.
+        app.MapV8AdmittedFileWrites(deployment, storage); // Legacy fixture cases remain unchanged.
+        app.MapV8SignedAdmittedFileWrites(deployment, storage); // Explicitly test-only.
         using var loginLifetime = new CancellationTokenSource();
         var serverKey = MLDsaPrivateKeyParameters.FromSeed(MLDsaParameters.ml_dsa_65, RandomNumberGenerator.GetBytes(32));
         var serverCard = V8ContactIdentity.CreateCard(deployment, "fixture-server", serverKey.GetPublicKey().GetEncoded());
@@ -918,6 +919,27 @@ public sealed partial class V8OwnerVolumeEndpointTests
                     await DeniedAsync(ownerFiles, ownerFile + "/chunks/0?epoch=2&generation=2", HttpStatusCode.NotFound);
                     await ReadExactAsync(ownerFiles, ownerFile, file, 2, key, second);
                     await ReadExactAsync(recipientFiles, recipientFile, file, 2, key, second);
+                    bool nativeFixture = Environment.GetEnvironmentVariable("CISTANAS_V8_NATIVE_RECIPIENT_FIXTURE") == "1";
+                    var imageFile = new V8FileDekContext(deployment, volume, Guid.NewGuid(), 1);
+                    // Publish the PNG before capturing the canonical catalog revision for the
+                    // later multi-login fixture. A real extra file commit advances that revision.
+                    if (nativeFixture)
+                    {
+                        // A tiny genuine PNG lives only in this synthetic owner/recipient fixture.
+                        using (var raster = new SkiaSharp.SKBitmap(13, 7))
+                        {
+                            raster.Erase(SkiaSharp.SKColors.CornflowerBlue);
+                            using var png = raster.Encode(SkiaSharp.SKEncodedImageFormat.Png, 100);
+                            using var input = new MemoryStream(png.ToArray(), writable: false);
+                            var imageSave = await typedOwner.PrepareOwnerFileFromStreamAsync(ownerBinding, typedRead,
+                                imageFile, Guid.NewGuid(), 0, input, input.Length, password, loginLifetime.Token);
+                            await typedOwner.BeginOwnerFileSaveAsync(ownerBinding, imageSave, loginLifetime.Token);
+                            await typedOwner.StageOwnerFileChunkAsync(ownerBinding, imageSave, 0, loginLifetime.Token);
+                            var imageConfirmed = await typedOwner.ConfirmOwnerFileSaveAsync(ownerBinding, imageSave, loginLifetime.Token);
+                            var imageProof = typedOwner.SignConfirmedOwnerFileMetadata(ownerBinding, imageConfirmed, ownerCommunication, loginLifetime.Token);
+                            await typedOwner.PublishConfirmedOwnerFileProofAsync(ownerBinding, imageConfirmed, imageProof, loginLifetime.Token);
+                        }
+                    }
                     await using var services = app.Services.CreateAsyncScope();
                     var registry = services.ServiceProvider.GetRequiredService<V8VolumeSlotRegistry>();
                     var scopeDb = services.ServiceProvider.GetRequiredService<AppDbContext>();
@@ -1018,7 +1040,7 @@ public sealed partial class V8OwnerVolumeEndpointTests
                         otherMetadata[0] ^= 1;
                         await Assert.ThrowsAsync<InvalidDataException>(() => receiverSession.OpenRecipientPinnedFileAsync(
                             receiverBinding, received, fileScope, otherMetadata, slotPassword, loginLifetime.Token));
-                        if (Environment.GetEnvironmentVariable("CISTANAS_V8_NATIVE_RECIPIENT_FIXTURE") == "1")
+                        if (nativeFixture)
                         {
                             // This test-only handoff uses the returning recipient's real HTTPS login,
                             // independently pinned signed state and obtained group key in-process.
@@ -1045,7 +1067,7 @@ public sealed partial class V8OwnerVolumeEndpointTests
                                     new CistaNAS.Client.ViewModels.DesktopV8ReceiverSession(
                                         inlineSession, inlineIdentity, loginLifetime.Token), slotId, volume, ownerEnrollment.Card,
                                     file.FileId, System.Text.Encoding.UTF8.GetString(slotPassword), System.Text.Encoding.UTF8.GetString(second),
-                                    inlineObserved.ChunkRequests.ToArray);
+                                    inlineObserved.ChunkRequests.ToArray, imageFile.FileId);
                                 await NativeV8OwnerShareFixture.RunAsync(ownerWindow, origin, ownerToken, NewHandler,
                                     ownerEnrollment.Card, receiverEnrollment.Card, volume, ownerUiSlot,
                                     System.Text.Encoding.UTF8.GetString(password), System.Text.Encoding.UTF8.GetString(ownerCommunication));
@@ -1101,7 +1123,41 @@ public sealed partial class V8OwnerVolumeEndpointTests
                             Assert.Equal(new[] { 0, 1 }, observed.ChunkRequests.Skip(chunksBeforeViewer));
                             Console.WriteLine("V8 returning recipient: native Viewer rendered all 4133 verified bytes read over HTTPS.");
                         }
+                        var atomicFile = new V8FileDekContext(deployment, volume, Guid.NewGuid(), file.KeyEpoch);
+                        using var atomicSource = new MemoryStream(second, writable: false);
+                        Assert.True(await typedOwner.IsSignedOwnerFileSaveAvailableAsync(ownerBinding, loginLifetime.Token));
+                        var localDraft = await typedOwner.PrepareOwnerFileFromStreamAsync(ownerBinding, typedRead,
+                            atomicFile, Guid.NewGuid(), 0, atomicSource, second.Length, password, loginLifetime.Token,
+                            chunkSize: 4096);
+                        string signedRoot = $"/api/v8/owner/volumes/{volume:D}/files/{atomicFile.FileId:D}/signed-saves/{localDraft.SaveId:D}";
+                        using (var rejected = await ownerFiles.PutAsync(signedRoot + $"/admission?epoch={atomicFile.KeyEpoch}", localDraft.Admission()))
+                            Assert.Equal(HttpStatusCode.BadRequest, rejected.StatusCode);
+                        var atomicDraft = typedOwner.SignPreparedOwnerFileSave(ownerBinding, localDraft,
+                            ownerCommunication, loginLifetime.Token);
+                        await typedOwner.BeginOwnerFileSaveAsync(ownerBinding, atomicDraft, loginLifetime.Token);
+                        for (int ordinal = 0; ordinal < atomicDraft.ChunkCount; ordinal++)
+                            await typedOwner.StageOwnerFileChunkAsync(ownerBinding, atomicDraft, ordinal, loginLifetime.Token);
+                        string atomicRecipient = $"/api/v8/receiver-slots/{slotId:D}/volumes/{volume:D}/files/{atomicFile.FileId:D}";
+                        await DeniedAsync(recipientFiles, atomicRecipient + "/owner-proof" + Query(1), HttpStatusCode.NotFound);
+                        Assert.Equal(new CistaNasV8SigningIdentityClient.OwnerFileSaveReceipt(1, false),
+                            await typedOwner.CommitOwnerFileSaveAsync(ownerBinding, atomicDraft, loginLifetime.Token));
+                        Assert.Equal(new CistaNasV8SigningIdentityClient.OwnerFileSaveReceipt(1, true),
+                            await typedOwner.CommitOwnerFileSaveAsync(ownerBinding, atomicDraft, loginLifetime.Token));
+                        using var atomicReader = await receiverSession.OpenDeliveredRecipientFileAsync(
+                            receiverBinding, received, new(atomicFile.FileId, 1), new(atomicFile, 1), slotPassword, loginLifetime.Token);
+                        byte[] atomicBytes = new byte[second.Length];
+                        Assert.Equal(atomicBytes.Length, await atomicReader.ReadAsync(0, atomicBytes));
+                        Assert.Equal(second, atomicBytes);
+                        Assert.Equal(SHA256.HashData(second), SHA256.HashData(atomicBytes));
+                        Console.WriteLine("V8 signed save and owner proof committed together; returning recipient full SHA matches.");
                     }
+                    // The atomically committed new file advances the volume revision, while
+                    // its exact replay does not. A challenge for the old revision must fail.
+                    await DeniedAsync(recipientFiles, "/fixture/signed-current", HttpStatusCode.NotFound);
+                    var currentAuthority = await scopeDb.V8VolumeAuthorities.AsNoTracking()
+                        .SingleAsync(a => a.DeploymentId == deployment && a.VolumeId == volume);
+                    Assert.Equal(expectedScope.AuthorityRevision + 1, currentAuthority.CatalogRevision);
+                    expectedScope = expectedScope with { AuthorityRevision = currentAuthority.CatalogRevision!.Value };
                     var users = services.ServiceProvider.GetRequiredService<UserManager<ApplicationUser>>();
                     var account = Assert.IsType<ApplicationUser>(await users.FindByIdAsync(otherId));
                     Assert.True(await users.CheckPasswordAsync(account, "Synthetic-fixture-Password-8!"));

@@ -354,6 +354,16 @@ namespace CistaNAS.Web.Migrations.PostgreSql.Migrations
                     b.Property<long>("Generation")
                         .HasColumnType("bigint");
 
+                    b.Property<long?>("InitialNameGeneration")
+                        .HasColumnType("bigint");
+
+                    b.Property<Guid?>("InitialNameSaveId")
+                        .HasColumnType("uuid");
+
+                    b.Property<byte[]>("InitialNameSha256")
+                        .HasMaxLength(32)
+                        .HasColumnType("bytea");
+
                     b.Property<int>("KeyEpoch")
                         .HasColumnType("integer");
 
@@ -367,7 +377,10 @@ namespace CistaNAS.Web.Migrations.PostgreSql.Migrations
 
                     b.HasKey("DeploymentId", "VolumeId", "FileId");
 
-                    b.ToTable("V8FileDescriptors", (string)null);
+                    b.ToTable("V8FileDescriptors", null, t =>
+                        {
+                            t.HasCheckConstraint("CK_V8FileDescriptors_InitialNameLineage", "(\"InitialNameSaveId\" IS NULL AND \"InitialNameGeneration\" IS NULL AND \"InitialNameSha256\" IS NULL)\nOR (\"InitialNameSaveId\" IS NOT NULL AND \"InitialNameSaveId\" <> '00000000-0000-0000-0000-000000000000'\n    AND \"InitialNameGeneration\" IS NOT NULL AND \"InitialNameGeneration\" = 1\n    AND \"InitialNameGeneration\" <= \"Generation\" AND \"InitialNameSha256\" IS NOT NULL)");
+                        });
                 });
 
             modelBuilder.Entity("CistaNAS.Web.Identity.V8NamespaceNodeRecord", b =>

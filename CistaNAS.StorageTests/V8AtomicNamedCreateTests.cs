@@ -145,6 +145,49 @@ public sealed class V8AtomicNamedCreateTests
             Assert.True(saved.Descriptor.HasAtomicOwnerProof);
             Assert.Equal(V8AtomicNamedCreate.Digest(record), saved.Descriptor.Manifest!.NamedCreateSha256);
             Assert.Equal(hash, SHA256.HashData(Assert.Single(saved.Chunks)));
+            var oldDigest = V8AtomicNamedCreate.Digest(record);
+            var nextId = Guid.NewGuid();
+            byte[] nextBytes = RandomNumberGenerator.GetBytes(151);
+            byte[] nextHash = SHA256.HashData(nextBytes);
+            byte[] nextMetadata = [5, 4, 3, 2, 1];
+            var nextProof = V8CommunicationIdentity.SignFileProof(phrase, salt, 1, deployment, pin,
+                new(first.Scope, 2), nextMetadata);
+            var overwrite = new V8AdmissionPlan(first.Scope, nextId, 1, [nextBytes.Length], nextMetadata, first.Dek, nextProof);
+            var nextManifest = new V8StagedObjectManifest(nextId, [new(0, nextBytes.Length, nextHash)]);
+            Assert.Equal(V8AdmissionResult.Bound, await staging.BeginAsync(overwrite, owner));
+            Assert.Equal(V8AdmissionResult.Bound,
+                await staging.StageOrdinalAsync(new(overwrite.Scope, nextId, 0, nextBytes.Length, nextHash), owner, nextBytes));
+            Assert.Equal(V8DescriptorWriteResult.Invalid, (await staging.PublishAsync(overwrite, owner,
+                nextManifest with { NamedCreateSha256 = oldDigest, InitialNameSaveId = first.SaveId, InitialNameGeneration = 1 })).Status);
+            Assert.Equal(V8DescriptorWriteResult.Written, (await staging.PublishAsync(overwrite, owner, nextManifest)).Status);
+            Assert.Equal(V8DescriptorWriteResult.AlreadyWritten, (await staging.PublishAsync(overwrite, owner, nextManifest)).Status);
+            Assert.Equal(V8DescriptorWriteResult.AlreadyWritten, (await Publish(first)).Status);
+
+            await using var after = new AppDbContext(builder.Options);
+            var final = Assert.IsType<V8StagedEncryptedFile>(
+                await new V8EncryptedObjectStaging(new(after), objects).ReadOwnAsync(first.Scope, owner, 2));
+            Assert.True(final.Descriptor.HasAtomicOwnerProof);
+            Assert.Equal(nextHash, SHA256.HashData(Assert.Single(final.Chunks)));
+            Assert.Equal(first.SaveId, final.Descriptor.Manifest!.InitialNameSaveId);
+            Assert.Equal(1L, final.Descriptor.Manifest.InitialNameGeneration);
+            Assert.Equal(oldDigest, final.Descriptor.Manifest.NamedCreateSha256);
+            var persisted = await after.Set<V8FileDescriptorRecord>().AsNoTracking().SingleAsync();
+            Assert.Equal(first.SaveId, persisted.InitialNameSaveId);
+            Assert.Equal(1L, persisted.InitialNameGeneration);
+            Assert.Equal(oldDigest, persisted.InitialNameSha256);
+            var finalReceipt = await after.Set<V8SaveOperationReceipt>().AsNoTracking().SingleAsync(x => x.SaveId == nextId);
+            persisted.InitialNameSaveId = null;
+            persisted.InitialNameGeneration = null;
+            persisted.InitialNameSha256 = null;
+            Assert.Null(V8CommittedDescriptorValidation.Validate(first.Scope, owner, 2, persisted, nextId,
+                finalReceipt.IntentSha256));
+
+            // An independently replaced/lost name row may not be mistaken for an unnamed file.
+            await after.Set<V8NamespaceNodeRecord>().Where(n => n.VolumeId == volume).ExecuteDeleteAsync();
+            var remaining = await after.Set<V8FileDescriptorRecord>().AsNoTracking().SingleAsync();
+            Assert.True(V8InitialNameLineage.TryRead(remaining, out var missingNameEvidence));
+            Assert.NotNull(missingNameEvidence);
+            Assert.Equal(first.SaveId, missingNameEvidence.SaveId);
         }
         finally
         {

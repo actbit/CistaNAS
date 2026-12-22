@@ -41,6 +41,28 @@ public sealed class ImagePreviewDecoderTests
         Assert.Contains("画素数", error.Message);
     }
 
+    [Theory]
+    [InlineData(SKEncodedImageFormat.Png)]
+    [InlineData(SKEncodedImageFormat.Jpeg)]
+    public void V8RecognizesSupportedRasterFromContents(SKEncodedImageFormat format)
+    {
+        using var source = new SKBitmap(13, 7);
+        source.Erase(SKColors.Blue);
+        using var encoded = source.Encode(format, 90);
+        using var image = ImagePreviewDecoder.DecodeV8(encoded.ToArray());
+        Assert.Equal(new PixelSize(13, 7), image.PixelSize);
+    }
+
+    [Fact]
+    public void V8RejectsWrongTypeAndOversizeBeforeRendering()
+    {
+        using var source = new SKBitmap(13, 7);
+        using var encoded = source.Encode(SKEncodedImageFormat.Webp, 90);
+        Assert.Throws<InvalidDataException>(() => ImagePreviewDecoder.DecodeV8(encoded.ToArray()));
+        Assert.Throws<InvalidDataException>(() => ImagePreviewDecoder.DecodeV8("not an image"u8.ToArray()));
+        Assert.Throws<InvalidDataException>(() => ImagePreviewDecoder.DecodeV8(new byte[8 * 1024 * 1024 + 1]));
+    }
+
     [Fact]
     public void PdfPreviewRendersTheRequestedPageWithBoundedDimensions()
     {

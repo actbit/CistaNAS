@@ -11,7 +11,7 @@ namespace CistaNAS.Tests;
 internal static class NativeV8ReceivedSharesFixture
 {
     public static async Task RunAsync(Window owner, DesktopV8ReceiverSession session, Guid slotId, Guid volume,
-        V8ContactIdentityCard ownerCard, Guid fileId, string password, string exactText, Func<int[]> chunkRequests)
+        V8ContactIdentityCard ownerCard, Guid fileId, string password, string exactText, Func<int[]> chunkRequests, Guid imageFileId)
     {
         using var lifetime = CancellationTokenSource.CreateLinkedTokenSource(session.Lifetime);
         var dialog = new V8ReceivedSharesWindow(session with { Lifetime = lifetime.Token });
@@ -20,7 +20,7 @@ internal static class NativeV8ReceivedSharesFixture
         {
             try
             {
-                await CheckAsync(dialog, session.State.Enrollment!.Card, slotId, volume, ownerCard, fileId, password, exactText, chunkRequests);
+                await CheckAsync(dialog, session.State.Enrollment!.Card, slotId, volume, ownerCard, fileId, password, exactText, chunkRequests, imageFileId);
                 lifetime.Cancel();
                 checkedDialog.TrySetResult();
             }
@@ -40,14 +40,15 @@ internal static class NativeV8ReceivedSharesFixture
             Assert.Empty(dialog.FindControl<SelectableTextBlock>("VerifiedSummary")!.Text ?? "");
             Assert.Empty(dialog.FindControl<TextBlock>("PreviewText")!.Text ?? "");
             Assert.Empty(dialog.FindControl<TextBox>("PreviewPassword")!.Text ?? "");
-            Assert.Equal(new[] { 0, 1, 0, 1, 0, 1 }, chunkRequests());
+            Assert.Null(dialog.FindControl<Image>("PreviewImage")!.Source);
+            Assert.Equal(new[] { 0, 1, 0, 1, 0, 1, 0 }, chunkRequests());
             Console.WriteLine("V8_DESKTOP_SIGNED_INLINE_LOGOUT_CLEARED");
         }
         finally { if (dialog.IsVisible) dialog.Close(); }
     }
 
     private static async Task CheckAsync(V8ReceivedSharesWindow dialog, V8ContactIdentityCard self,
-        Guid slotId, Guid volume, V8ContactIdentityCard owner, Guid fileId, string password, string exactText, Func<int[]> chunkRequests)
+        Guid slotId, Guid volume, V8ContactIdentityCard owner, Guid fileId, string password, string exactText, Func<int[]> chunkRequests, Guid imageFileId)
     {
         Assert.True(dialog.TryGetPlatformHandle()?.Handle is { } handle && handle != IntPtr.Zero);
         T Find<T>(string name) where T : Control => Assert.IsType<T>(dialog.FindControl<T>(name));
@@ -151,6 +152,18 @@ internal static class NativeV8ReceivedSharesFixture
         files.SelectedItem = fileRow;
         await OpenAsync(password, expectRead: true);
         Assert.Equal(exactText, text.Text);
+        var image = Find<Image>("PreviewImage");
+        files.SelectedItem = Assert.Single(files.Items, x => x!.ToString()!.Contains(imageFileId.ToString("D"), StringComparison.Ordinal));
+        Cleared();
+        passwordBox.Text = password;
+        Click("署名を照合して画像を開く");
+        await IdleAsync();
+        var bitmap = Assert.IsAssignableFrom<Avalonia.Media.Imaging.Bitmap>(image.Source);
+        Assert.Equal(new Avalonia.PixelSize(13, 7), bitmap.PixelSize);
+        Assert.True(image.IsEffectivelyVisible);
+        Assert.Empty(text.Text ?? "");
+        Assert.Empty(passwordBox.Text ?? "");
+        Console.WriteLine("V8_DESKTOP_SIGNED_IMAGE_WIN32: authenticated PNG visible, 13 x 7.");
         // The caller now cancels the real session and ensures that the dialog and content clear.
         Console.WriteLine("V8_DESKTOP_SIGNED_INLINE_WIN32: exact text visible; wrong password, close and selection cleared.");
     }

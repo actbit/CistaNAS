@@ -24,13 +24,9 @@
             <Button Content="ファイルを選択して準備" Click="PrepareFileClick"/>
           </StackPanel>
           <TextBlock Text="{Binding FilePrepared}" TextWrapping="Wrap"/>
+          <TextBox Text="{Binding FileSigningPassword}" IsVisible="{Binding NeedsFileSigningPassword}"
+                   PasswordChar="*" IsUndoEnabled="False" MaxLength="1024" Watermark="V8 通信用パスワード（署名用）"/>
           <Button Content="確認してファイルを保存・再試行" IsVisible="{Binding HasFileDraft}" Command="{Binding SaveFileCommand}"/>
-          <StackPanel IsVisible="{Binding HasFileAwaitingProof}" Spacing="8">
-            <TextBox Text="{Binding FileSigningPassword}" IsVisible="{Binding NeedsFileSigningPassword}"
-                     PasswordChar="*" IsUndoEnabled="False" MaxLength="1024" Watermark="V8 通信用パスワード（署名用）"/>
-            <Button Content="共有用署名を保存・再試行" Command="{Binding PublishFileProofCommand}"/>
-            <Button Content="署名を確認せず終了" Command="{Binding StopFileProofCommand}"/>
-          </StackPanel>
           <TextBlock Text="{Binding FileStatus}" TextWrapping="Wrap"/>
           <TextBlock Text="新規ボリューム" FontWeight="Bold"/>
           <StackPanel IsVisible="{Binding !HasDraft}" Spacing="8">
