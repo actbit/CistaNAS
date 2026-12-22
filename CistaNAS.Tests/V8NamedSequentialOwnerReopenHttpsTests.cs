@@ -174,7 +174,7 @@ public sealed class V8NamedSequentialOwnerReopenHttpsTests
                         using var ownerReader = await freshOwner.OpenVerifiedOwnerPinnedFileAsync(clientScope, expected,
                             ownerEntry.VerifiedMetadata!, group, login.Token, allowAuthenticatedRamCache: true);
                         Assert.Equal(length, ownerReader.Length);
-                        using var sha = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+                        using var ownerSha = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
                         byte[] bytes = new byte[64 * 1024];
                         try
                         {
@@ -182,11 +182,11 @@ public sealed class V8NamedSequentialOwnerReopenHttpsTests
                             {
                                 int got = await ownerReader.ReadAsync(at, bytes);
                                 Assert.True(got > 0);
-                                sha.AppendData(bytes.AsSpan(0, got));
+                                ownerSha.AppendData(bytes.AsSpan(0, got));
                                 at += got;
                             }
                             using var generated = new GeneratedBytes(length);
-                            byte[] observed = sha.GetHashAndReset();
+                            byte[] observed = ownerSha.GetHashAndReset();
                             Assert.Equal(SHA256.HashData(generated), observed);
                             Assert.True(count.Gets >= 6);
                             Console.WriteLine($"V8_SEQ_OWNER_ORDINARY_REOPEN_FULL_SHA {Convert.ToHexString(observed)} OWNER_GETS {count.Gets}");
