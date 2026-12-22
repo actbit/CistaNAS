@@ -34,6 +34,11 @@ public partial class V8OwnerSaveWindow : Window
     private readonly int _chunkSize;
     private CistaNasV8SigningIdentityClient.OwnerFileSaveDraft? _draft;
     private bool _admitted;
+    private TargetFile? _replacement;
+    private sealed record TargetFile(string Path, V8PinnedReadScope Scope)
+    {
+        public override string ToString() => $"{Path}（世代 {Scope.ContentGeneration}）";
+    }
     private bool _commitAttempted;
     private int _nextChunk;
     private bool _busy;
@@ -112,7 +117,70 @@ public partial class V8OwnerSaveWindow : Window
         }
     }
 
-    private async void PickClick(object? sender, RoutedEventArgs e) => await RunAsync(async () =>
+
+    private void ClearExisting()
+    {
+        ExistingFiles.ItemsSource = null;
+        ExistingFiles.IsVisible = PickReplacement.IsVisible = false;
+    }
+
+    private async Task<V8VerifiedNamespace?> ReadNamesAsync(byte[] password)
+    {
+        if (_client is not { } client || _login is not { } login || _volume is not { } volume) return null;
+        var own = await client.GetOwnAsync(_stop);
+        if (own?.Enrollment?.Card is not { } card) return null;
+        byte[] key = await Task.Run(() =>
+        {
+            using var group = V8OwnerPasswordBootstrap.Open(volume.Scope, volume.PasswordWrap, password);
+            return group.Borrow().ToArray();
+        }, _stop);
+        try
+        {
+            return await client.ListVerifiedOwnerNamespaceAsync(login, card, volume.Scope.VolumeId,
+                volume.Scope.KeyEpoch, key, _stop, ct: _stop);
+        }
+        finally { CryptographicOperations.ZeroMemory(key); }
+    }
+
+    private async void ListExistingClick(object? sender, RoutedEventArgs e) => await RunAsync(async () =>
+    {
+        if (_client is not { } client || _login is not { } login || _draft is not null) return;
+        ClearExisting();
+        byte[] password = [];
+        try
+        {
+            try { password = Utf8.GetBytes(VolumePassword.Text ?? ""); }
+            finally { VolumePassword.Text = SigningPassword.Text = ""; }
+            if (password.Length == 0) { Status.Text = "ボリュームパスワードを入力してください。"; return; }
+            if (!await client.IsSignedOwnerFileSaveAvailableAsync(login, _stop))
+            { Status.Text = "この接続先では署名付き置換を利用できません。"; return; }
+            var names = await ReadNamesAsync(password);
+            if (_stop.IsCancellationRequested) return;
+            var files = names?.Entries
+                .Where(entry => entry.FileScope is not null && entry.VerifiedMetadata is not null)
+                .Select(entry => new TargetFile(entry.RelativePath, entry.FileScope!)).ToArray();
+            if (files is not { Length: > 0 }) { Status.Text = "照合できるファイルはありません。"; return; }
+            ExistingFiles.ItemsSource = files;
+            ExistingFiles.IsVisible = PickReplacement.IsVisible = true;
+            Status.Text = "置換するファイルを選び、ボリュームと署名用のパスワードを入力してください。";
+        }
+        catch (Exception ex) when (ex is HttpRequestException or ArgumentException or IOException
+            or CryptographicException or InvalidDataException or NotSupportedException
+            or OperationCanceledException or InvalidOperationException)
+        { if (!_stop.IsCancellationRequested) Status.Text = "一覧を照合できませんでした。"; }
+        finally { CryptographicOperations.ZeroMemory(password); }
+    });
+
+    private async void PickReplacementClick(object? sender, RoutedEventArgs e)
+    {
+        if (ExistingFiles.SelectedItem is not TargetFile target)
+        { Status.Text = "置換先のファイルを選んでください。"; return; }
+        await PrepareAsync(target);
+    }
+
+    private async void PickClick(object? sender, RoutedEventArgs e) => await PrepareAsync(null);
+
+    private Task PrepareAsync(TargetFile? target) => RunAsync(async () =>
     {
         if (_client is not { } client || _login is not { } login || _volume is not { } volume || _draft is not null) return;
         Status.Text = "";
@@ -131,10 +199,23 @@ public partial class V8OwnerSaveWindow : Window
                 return;
             }
 
-            if (!await client.IsNamedOwnerRootSaveAvailableAsync(login, _stop))
+            if (!(target is null ? await client.IsNamedOwnerRootSaveAvailableAsync(login, _stop)
+                : await client.IsSignedOwnerFileSaveAvailableAsync(login, _stop)))
             {
                 if (!_stop.IsCancellationRequested) Status.Text = "この接続先では署名付きV8保存を利用できません。";
                 return;
+            }
+            if (target is not null)
+            {
+                var names = await ReadNamesAsync(secret);
+                if (_stop.IsCancellationRequested) return;
+                if (names?.Entries.Any(e => e.FileScope == target.Scope && e.VerifiedMetadata is not null
+                    && string.Equals(e.RelativePath, target.Path, StringComparison.Ordinal)) != true)
+                {
+                    ClearExisting();
+                    Status.Text = "選択したファイルが変更されました。一覧を再取得してください。";
+                    return;
+                }
             }
             using var source = await _pick(_stop);
             if (_stop.IsCancellationRequested) return;
@@ -143,14 +224,27 @@ public partial class V8OwnerSaveWindow : Window
                 Status.Text = "ファイル選択を取り消しました。";
                 return;
             }
-            var draft = await Task.Run(() => client.PrepareNamedOwnerRootFileAsync(login, volume,
-                source.DisplayName, source.Stream, source.Length, secret, signing, _stop, chunkSize: _chunkSize), _stop);
+
+            var draft = await Task.Run(async () =>
+            {
+                if (target is null)
+                    return await client.PrepareNamedOwnerRootFileAsync(login, volume,
+                        source.DisplayName, source.Stream, source.Length, secret, signing, _stop, chunkSize: _chunkSize);
+                var frozen = await client.PrepareOwnerFileFromStreamAsync(login, volume, target.Scope.File,
+                    Guid.NewGuid(), target.Scope.ContentGeneration, source.Stream, source.Length, secret,
+                    _stop, _stop, chunkSize: _chunkSize);
+                return client.SignPreparedOwnerFileSave(login, frozen, signing, _stop);
+            }, _stop);
             if (_stop.IsCancellationRequested) return;
             _draft = draft;
+            _replacement = target;
             Prepared.Text = $"未送信: {source.DisplayName} ({source.Length:N0} バイト)\nファイル ID: {draft.File.FileId:D}";
+            if (target is not null)
+                Prepared.Text = $"未送信: {target.Path}（世代 {target.Scope.ContentGeneration}）の内容を置換\n入力: {source.DisplayName} ({source.Length:N0} バイト)\n保存先の名前は変わりません。";
             Status.Text = "内容を確認して、保存を選んでください。";
             Send.IsEnabled = true;
-            Pick.IsEnabled = VolumePassword.IsEnabled = SigningPassword.IsEnabled = false;
+            Pick.IsEnabled = ListExisting.IsEnabled = PickReplacement.IsEnabled =
+                ExistingFiles.IsEnabled = VolumePassword.IsEnabled = SigningPassword.IsEnabled = false;
         }
         catch (HttpRequestException)
         {
@@ -173,7 +267,9 @@ public partial class V8OwnerSaveWindow : Window
     private async void SendClick(object? sender, RoutedEventArgs e) => await RunAsync(async () =>
     {
         if (_client is not { } client || _login is not { } login || _draft is not { } draft) return;
-        if (!draft.IsNamed || !draft.IsAtomicSigned) return;
+        var replacement = _replacement;
+        if (!draft.IsAtomicSigned || (replacement is null ? !draft.IsNamed :
+            draft.IsNamed || draft.File != replacement.Scope.File || draft.ExpectedGeneration != replacement.Scope.ContentGeneration)) return;
 
         Send.IsEnabled = Retry.IsEnabled = false;
         Pick.IsEnabled = false;
@@ -194,6 +290,12 @@ public partial class V8OwnerSaveWindow : Window
             var receipt = await client.CommitOwnerFileSaveAsync(login, draft, _stop);
             if (_stop.IsCancellationRequested) return;
             ResetDraft();
+            if (replacement is not null)
+            {
+                ClearExisting();
+                Status.Text = $"名前を変えずに置換しました。{replacement.Path}、世代: {receipt.Generation}";
+                return;
+            }
             Status.Text = $"ファイル名、内容、共有用署名の保存を確認しました。ファイル ID: {draft.File.FileId:D}、世代: {receipt.Generation}";
         }
         catch (Exception ex) when (ex is IOException or HttpRequestException or OperationCanceledException
@@ -201,7 +303,13 @@ public partial class V8OwnerSaveWindow : Window
         {
             if (_stop.IsCancellationRequested) return;
             var code = (ex as HttpRequestException)?.StatusCode;
-            if (_commitAttempted || code is null || (int)code.Value >= 500
+            if (replacement is not null && code == HttpStatusCode.Conflict)
+            {
+                ResetDraft();
+                ClearExisting();
+                Status.Text = "置換先が変更されたため保存しませんでした。一覧を再取得してください。";
+            }
+            else if (_commitAttempted || code is null || (int)code.Value >= 500
                 || code is HttpStatusCode.RequestTimeout or HttpStatusCode.TooManyRequests)
             {
                 Status.Text = "保存結果を確認できません。同じファイルの保存だけを再試行できます。";
@@ -227,12 +335,14 @@ public partial class V8OwnerSaveWindow : Window
     {
         SigningPassword.Text = "";
         _draft = null;
+        _replacement = null;
         _admitted = false;
         _commitAttempted = false;
         _nextChunk = 0;
         Prepared.Text = "";
         Send.IsEnabled = Retry.IsEnabled = false;
-        Pick.IsEnabled = VolumePassword.IsEnabled = SigningPassword.IsEnabled = true;
+        Pick.IsEnabled = ListExisting.IsEnabled = PickReplacement.IsEnabled =
+            ExistingFiles.IsEnabled = VolumePassword.IsEnabled = SigningPassword.IsEnabled = true;
     }
 
     private async Task RunAsync(Func<Task> action)
