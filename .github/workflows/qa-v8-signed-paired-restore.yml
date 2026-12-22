@@ -23,7 +23,6 @@ jobs:
           --health-retries 20
     env:
       CISTANAS_QA_PAIRED_PG: Host=127.0.0.1;Port=5432;Database=backup_src;Username=fixture;Password=synthetic-test-only;Pooling=false
-      CISTANAS_QA_PAIRED_PG_CONTAINER: ${{ job.services.postgres.id }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -32,6 +31,8 @@ jobs:
         with:
           dotnet-version: 10.0.x
       - name: Restore genuine SQLite and PostgreSQL artifacts with exact current objects
+        env:
+          CISTANAS_QA_PAIRED_PG_CONTAINER: ${{ job.services.postgres.id }}
         run: |
           set -euo pipefail
           git rev-parse HEAD HEAD^{tree}
