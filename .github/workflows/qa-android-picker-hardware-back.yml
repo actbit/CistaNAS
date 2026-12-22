@@ -157,7 +157,7 @@ jobs:
           apk=$(find CistaNAS.Mobile/bin/Debug -name '*-Signed.apk' | head -n1)
           test -f "$apk"
           adb install --no-incremental "$apk"
-          activity=$(adb shell cmd package resolve-activity --brief -a android.intent.action.MAIN -c com.cistanas.mobile | tail -1 | tr -d '\r')
+          activity=$(adb shell cmd package resolve-activity --brief -a android.intent.action.MAIN -c android.intent.category.LAUNCHER com.cistanas.mobile | tail -1 | tr -d '\r')
           test -n "$activity"
           adb logcat -c
           adb shell am start -n "$activity" --ez qaPicker true >/dev/null
