@@ -453,6 +453,23 @@ public sealed partial class V8SignedNamespaceRestoreTests
                 Assert.Equal(old,await V8PairedSnapshotVerifier.VerifySignedNamespaceAsync(first,firstObjects,root1,pin));
                 await OpenPairAsync(first,firstObjects,g1,1);
                 await OpenPairAsync(terminal,restoredObjects,g2,2);
+                string priorRoot=JsonSerializer.Deserialize<string[]>(firstObjects.RecoveryIdentity)![1];
+                var sourcePair=new V8OfflineTerminalReclaimPlan.Pair(second,Path.Combine(root.FullName,"objects2"),root2);
+                var previousPair=new V8OfflineTerminalReclaimPlan.Pair(first,priorRoot,root1);
+                var freshPair=new V8OfflineTerminalReclaimPlan.Pair(terminal,Path.Combine(root.FullName,"terminal-objects"),root2);
+                Assert.Null(await V8OfflineTerminalReclaimPlan.InspectAsync(sourcePair,previousPair,freshPair,pin,pending.FileId,pending.SaveId,false));
+                Assert.Null(await V8OfflineTerminalReclaimPlan.InspectAsync(sourcePair,previousPair,freshPair,pin,main.FileId,latest.SaveId,true));
+                Assert.Null(await V8OfflineTerminalReclaimPlan.InspectAsync(sourcePair,previousPair,sourcePair,pin,pending.FileId,pending.SaveId,true));
+                var plan=Assert.IsType<V8OfflineTerminalReclaimPlan.Plan>(await V8OfflineTerminalReclaimPlan.InspectAsync(
+                    sourcePair,previousPair,freshPair,pin,pending.FileId,pending.SaveId,true));
+                var exact=Assert.Single(plan.PresentAndMatched);
+                Assert.Equal((0,pendingObject,64,Convert.ToHexString(SHA256.HashData(new byte[64]))),
+                    (exact.Ordinal,exact.ExactKey,exact.Length,exact.Sha256));
+                Assert.Empty(plan.AbsentAtInspection);
+                Assert.Equal(64L,plan.RetainedBytes);
+                Assert.Equal(new byte[64],await secondObjects.ReadAsync(pendingObject));
+                Assert.Equal(chargedBytes,await second.Set<V8UploadAdmissionRecord>().SumAsync(a=>a.ReservedBytes));
+                Console.WriteLine($"V8_LOCAL_RECLAIM_PLAN_ONLY {(pg?"PG":"SQLITE")} candidates=1 matching_bytes=64 deleted=0 credited=0");
                 Console.WriteLine($"V8_CERTIFIED_TERMINAL_PAIR_{(pg?"PG":"SQLITE")} charged_anchors={chargedCount} charged_bytes={chargedBytes} ordinals={ordinalCount} receipts={completed} certified=1 prior_sha={Convert.ToHexString(SHA256.HashData(g1))} live_sha={Convert.ToHexString(SHA256.HashData(g2))}");
             }
             Console.WriteLine($"V8_PAIR_RESTORE_{(pg ? "PG" : "SQLITE")}_37_SHA {Convert.ToHexString(SHA256.HashData(g1))}");

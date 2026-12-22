@@ -1,7 +1,7 @@
-name: Isolated V8 certified terminal admission EF and paired restore
+name: Isolated generated V8 stopped local reclaim inspect only
 on:
   push:
-    branches: [qa/v8-terminal-admission-ef-e46c42f]
+    branches: [qa/v8-terminal-local-dry-plan-1527512d]
 permissions:
   contents: read
 jobs:
@@ -88,6 +88,6 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: ef-generated-v8-terminal-certificate
+          name: ef-generated-v8-terminal-certificate-for-local-inspection
           path: ${{ runner.temp }}/generated-v8-tombstone.patch
           retention-days: 7
