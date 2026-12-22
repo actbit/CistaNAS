@@ -1,0 +1,39 @@
+name: Verify macFUSE managed-only V8 owner read-only bridge
+on:
+  push:
+    branches: [qa/v8-macfuse-managed-readonly]
+permissions:
+  contents: read
+jobs:
+  managed:
+    runs-on: macos-15
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-dotnet@v4
+        with:
+          global-json-file: global.json
+      - name: Build actual host code and exercise only managed macOS read-only callbacks
+        run: |
+          set -euo pipefail
+          git rev-parse HEAD HEAD^{tree}
+          uname -m
+          mkdir QaMacFuseManaged
+          cat > QaMacFuseManaged/QaMacFuseManaged.csproj <<'EOF'
+          <Project Sdk="Microsoft.NET.Sdk">
+            <PropertyGroup><TargetFramework>net10.0</TargetFramework><Nullable>enable</Nullable><ImplicitUsings>enable</ImplicitUsings><AssemblyName>CistaNAS.Tests</AssemblyName></PropertyGroup>
+            <ItemGroup>
+              <ProjectReference Include="../CistaNAS.Web/CistaNAS.Web.csproj" />
+              <ProjectReference Include="../CistaNAS.FileSystem/CistaNAS.FileSystem.csproj" />
+              <ProjectReference Include="../CistaNAS.Api.Client/CistaNAS.Api.Client.csproj" />
+              <Compile Include="../CistaNAS.Tests/V8MacFuseManagedReadOnlyTests.cs" />
+              <PackageReference Include="Microsoft.NET.Test.Sdk" Version="18.13.0" />
+              <PackageReference Include="xunit" Version="2.9.3" />
+              <PackageReference Include="xunit.runner.visualstudio" Version="3.1.5" />
+            </ItemGroup>
+          </Project>
+          EOF
+          dotnet test QaMacFuseManaged -c Release -m:1 -p:BuildInParallel=false --filter FullyQualifiedName~V8MacFuseManagedReadOnlyTests --logger 'console;verbosity=normal' --logger 'trx;LogFileName=mac-managed.trx' --results-directory "$RUNNER_TEMP/mac-managed"
+          grep -F 'V8_MACFUSE_MANAGED_ONLY_READ_ONLY_SHA EC8E144B17D368EB3C2424FF30E2C25C8B27AC9EF1FDAD515AB11D3A2C87C11A NATIVE_DRIVER_ABSENT' "$RUNNER_TEMP/mac-managed/mac-managed.trx"

@@ -45,9 +45,12 @@ internal sealed class V8FuseNamedProjection : ILinuxFuseBackend, IAsyncDisposabl
         Func<string, string, CancellationToken, Task<NewFile>>? createChild = null,
         Func<string, string, CancellationToken, Task>? mkdirChild = null,
         Func<string, string, CancellationToken, Task<NewFile>>? createDeeper = null,
-        Func<VerifiedState, CancellationToken, Task<V8PinnedFileReader>>? openRead = null, bool readOnly = false)
+        Func<VerifiedState, CancellationToken, Task<V8PinnedFileReader>>? openRead = null, bool readOnly = false,
+        E2eeFusePlatform platform = E2eeFusePlatform.LinuxFuse3)
     {
-        if (!explicitIsolatedDirectIo || !OperatingSystem.IsLinux() || !Path.IsPathFullyQualified(privateMountPoint))
+        bool supported = platform == E2eeFusePlatform.LinuxFuse3 && OperatingSystem.IsLinux()
+            || platform == E2eeFusePlatform.MacFuse && OperatingSystem.IsMacOS() && readOnly;
+        if (!explicitIsolatedDirectIo || !supported || !Path.IsPathFullyQualified(privateMountPoint))
             throw new NotSupportedException("Named V8 projection is limited to an expressly private Linux fixture.");
         ArgumentNullException.ThrowIfNull(independentlyAuthenticatedNames);
         _loginLifetime = loginLifetime;
@@ -116,7 +119,7 @@ internal sealed class V8FuseNamedProjection : ILinuxFuseBackend, IAsyncDisposabl
             }
             _files.Add(path, entry);
         }
-        Options = new() { MountPoint = privateMountPoint, CommitOnRelease = false, ReadOnly = readOnly };
+        Options = new() { MountPoint = privateMountPoint, CommitOnRelease = false, ReadOnly = readOnly, Platform = platform };
     }
 
     public E2eeFuseMountOptions Options { get; }
