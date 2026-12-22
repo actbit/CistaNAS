@@ -79,7 +79,7 @@ jobs:
           t=p.read_text()
           d='builder.Services.AddCistaNasServices(cista);'
           assert t.count(d)==1
-          t=t.replace(d,d+'\nif (Environment.GetEnvironmentVariable("CISTANAS_QA_NAMED_ANDROID") == "1")\n    builder.Services.AddScoped<CistaNAS.Web.Services.V8.V8VolumeBootstrap>();')
+          t=t.replace(d,d+'\nif (Environment.GetEnvironmentVariable("CISTANAS_QA_NAMED_ANDROID") == "1")\n{\n    builder.Services.AddScoped<CistaNAS.Web.Services.V8.V8VolumeBootstrap>();\n    builder.Services.AddScoped<CistaNAS.Web.Services.V8.V8SignedAttachmentService>();\n}')
           k='app.MapConfiguredV8PasswordVault(cista.V8);'
           assert t.count(k)==1
           t=t.replace(k,k+"""
