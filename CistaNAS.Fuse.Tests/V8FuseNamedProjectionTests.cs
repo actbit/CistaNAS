@@ -108,6 +108,36 @@ public sealed class V8FuseNamedProjectionTests
             () => mount.OpenAsync("ROOT.bin", true, true, false, exclusive: true));
     }
 
+    [Fact]
+    public async Task KnownAndNewEmptyDirectoriesAreVisibleOnlyAfterAcknowledgement()
+    {
+        if (!OperatingSystem.IsLinux()) return;
+        using var login = new CancellationTokenSource();
+        var finish = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        await using var projection = new V8FuseNamedProjection(Path.GetTempPath(), true, [],
+            _ => null, (_, _) => throw new InvalidOperationException("No file handles are opened."), login.Token,
+            authenticatedDirectories: ["prior"],
+            mkdirRoot: async (name, ct) =>
+            {
+                Assert.Equal("new", name);
+                entered.TrySetResult();
+                await finish.Task.WaitAsync(ct);
+            });
+        Assert.Empty(await projection.ReadDirAsync("/prior"));
+        var make = projection.MkdirAsync("/new");
+        try
+        {
+            await entered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            Assert.Equal("prior", Assert.Single(await projection.ReadDirAsync("/")).Name);
+        }
+        finally { finish.TrySetResult(); }
+        await make;
+        Assert.Empty(await projection.ReadDirAsync("/new"));
+        await Assert.ThrowsAsync<NotSupportedException>(() => projection.MkdirAsync("/new/subdir"));
+        await Assert.ThrowsAsync<CistaNAS.FileSystem.E2eeFileExistsException>(() => projection.MkdirAsync("/NEW"));
+    }
+
     [KernelFuseFact]
     [Trait("Category", "RequiresKernelFuse")]
     public async Task KernelKeepsEqualLeafNamesInSeparateDirectoriesAcrossOverwriteAndRemount()
