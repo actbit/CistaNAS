@@ -23,6 +23,7 @@ internal sealed class V8FuseNamedProjection : ILinuxFuseBackend, IAsyncDisposabl
     private readonly CancellationToken _loginLifetime;
     private readonly Func<string, CancellationToken, Task<NewFile>>? _createRoot;
     private readonly Func<string, CancellationToken, Task>? _mkdirRoot;
+    private readonly Func<Binding, string, CancellationToken, Task>? _renameRoot;
     internal sealed record NewFile(V8FileDekContext File, V8FuseWriteCoordinator Writer);
     private readonly Func<VerifiedState, CancellationToken, Task<V8FuseWriteCoordinator>> _open;
     private volatile OpenHandle? _active;
@@ -34,7 +35,8 @@ internal sealed class V8FuseNamedProjection : ILinuxFuseBackend, IAsyncDisposabl
         Func<VerifiedState, CancellationToken, Task<V8FuseWriteCoordinator>> open,
         CancellationToken loginLifetime = default,
         Func<string, CancellationToken, Task<NewFile>>? createRoot = null,
-        IReadOnlyList<string>? authenticatedDirectories = null, Func<string, CancellationToken, Task>? mkdirRoot = null)
+        IReadOnlyList<string>? authenticatedDirectories = null, Func<string, CancellationToken, Task>? mkdirRoot = null,
+        Func<Binding, string, CancellationToken, Task>? renameRoot = null)
     {
         if (!explicitIsolatedDirectIo || !OperatingSystem.IsLinux() || !Path.IsPathFullyQualified(privateMountPoint))
             throw new NotSupportedException("Named V8 projection is limited to an expressly private Linux fixture.");
@@ -42,6 +44,7 @@ internal sealed class V8FuseNamedProjection : ILinuxFuseBackend, IAsyncDisposabl
         _loginLifetime = loginLifetime;
         _createRoot = createRoot;
         _mkdirRoot = mkdirRoot;
+        _renameRoot = renameRoot;
         _getVerifiedState = getVerifiedState ?? throw new ArgumentNullException(nameof(getVerifiedState));
         _open = open ?? throw new ArgumentNullException(nameof(open));
         if (independentlyAuthenticatedNames.Count > MaxFiles
@@ -265,8 +268,38 @@ internal sealed class V8FuseNamedProjection : ILinuxFuseBackend, IAsyncDisposabl
     }
     public Task RmdirAsync(string path, CancellationToken ct = default) => throw new NotSupportedException();
     public Task UnlinkAsync(string path, CancellationToken ct = default) => throw new NotSupportedException();
-    public Task RenameAsync(string sourcePath, string destinationPath, bool replace, CancellationToken ct = default)
-        => throw new NotSupportedException();
+    public async Task RenameAsync(string sourcePath, string destinationPath, bool replace, CancellationToken ct = default)
+    {
+        string source = Validate(sourcePath), dest = Validate(destinationPath);
+        if (_renameRoot is null || replace || source.Length == 0 || dest.Length == 0
+            || source.Contains('/') || dest.Contains('/'))
+            throw new NotSupportedException("Only explicitly enabled root file rename without replacement is supported.");
+        await _lifecycle.WaitAsync(ct);
+        try
+        {
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            _loginLifetime.ThrowIfCancellationRequested();
+            Binding binding;
+            lock (_stateGate)
+            {
+                if (_active is not null) throw new E2eeConflictException("Close the active file handle before renaming.");
+                if (!_files.TryGetValue(source, out var existing)) throw new FileNotFoundException();
+                binding = existing;
+                if (_children[""].Any(e => string.Equals(e.Name, dest, StringComparison.OrdinalIgnoreCase)))
+                    throw new E2eeFileExistsException();
+            }
+            await _renameRoot(binding, dest, ct);
+            lock (_stateGate)
+            {
+                _files.Remove(source);
+                _files.Add(dest, binding with { Path = dest });
+                _seen.Remove(source);
+                _children[""].Remove((source, false));
+                _children[""].Add((dest, false));
+            }
+        }
+        finally { _lifecycle.Release(); }
+    }
 
     private VerifiedState Resolve(string path)
     {
