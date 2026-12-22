@@ -220,6 +220,10 @@ public sealed class V8SignedNamespaceRestoreTests
                     pin, phrase, enrollment.Salt, 1);
                 Assert.True(V8NamespaceRecords.VerifyRootUnlink(unlink, pin, enrollment.Card));
             }
+            // Quiesce and capture the complete pre-delete file set, including the future terminal file.
+            var beforeUnlink = Provider("objects-unlink-before");
+            await BackupRestoreAsync("unlink_before");
+            await CopyObjectsAsync(beforeUnlink, (main, latest), (empty, emptyManifest), (retired, retained));
             var aborted = new AbortTombstoneCommit();
             await using (var aborting = Open("src", aborted))
                 await Assert.ThrowsAsync<UnlinkFixtureTransactionAborted>(() =>
@@ -255,6 +259,40 @@ public sealed class V8SignedNamespaceRestoreTests
                 Assert.DoesNotContain(afterNames.Entries, entry => entry.RelativePath == "unlink-candidate.bin");
                 Assert.Null(await new V8FileDescriptorStore(fresh).ReadCommittedOwnAsync(retired, owner, 1));
                 await CommitAsync(fresh, retired, 1, g2, null, mustRefuseTombstone: true);
+
+                // Separate matched DB and immutable-object capture after unlink, before name recreation.
+                await BackupRestoreAsync("unlink_after");
+                var afterObjects = Provider("objects-unlink-after");
+                await CopyObjectsAsync(afterObjects, (main, latest), (empty, emptyManifest), (retired, retained));
+                await using var oldPair = Open("unlink_before");
+                await using var newPair = Open("unlink_after");
+                var priorScope = root2 with { CatalogRevision = 6 };
+                var afterScope = root2 with { CatalogRevision = 7 };
+                var priorProof = await V8PairedSnapshotVerifier.VerifySignedNamespaceAsync(oldPair, beforeUnlink, priorScope, pin);
+                var afterProof = await V8PairedSnapshotVerifier.VerifySignedNamespaceAsync(newPair, afterObjects, afterScope, pin);
+                Assert.Equal((0, 1), (priorProof.TerminalUnlinks, afterProof.TerminalUnlinks));
+                Assert.Equal((priorProof.Files, priorProof.Objects, priorProof.CiphertextBytes),
+                    (afterProof.Files, afterProof.Objects, afterProof.CiphertextBytes));
+                await OpenPairAsync(oldPair, beforeUnlink, g2, 1, "unlink-candidate.bin");
+                await OpenPairAsync(oldPair, beforeUnlink, g2, 2, "renamed-survey.bin");
+                await OpenPairAsync(newPair, afterObjects, g2, 2, "renamed-survey.bin");
+                var restoredAfter = Assert.IsType<V8NamespaceSnapshot>(await new V8NamespaceReadService(newPair, afterObjects)
+                    .ListAsync(deployment, volume, 1, owner, null, default));
+                Assert.DoesNotContain(V8NamespaceProjection.Open(restoredAfter, deployment, volume, 1, pin, enrollment.Card, group)
+                    .Entries, e => e.RelativePath == "unlink-candidate.bin");
+                Assert.Null(await new V8FileDescriptorStore(newPair).ReadCommittedOwnAsync(retired, owner, 1));
+                // A complete matching pair still carries the exact former object bytes.
+                foreach (var chunk in retained.Chunks)
+                {
+                    byte[] cipher = Assert.IsType<byte[]>(await afterObjects.ReadAsync(retained.Key(retired, chunk.Ordinal), default));
+                    Assert.Equal(chunk.Length, cipher.Length);
+                    Assert.Equal(chunk.Sha256, SHA256.HashData(cipher));
+                }
+                await Assert.ThrowsAsync<InvalidDataException>(() =>
+                    V8PairedSnapshotVerifier.VerifySignedNamespaceAsync(newPair, secondObjects, afterScope, pin));
+                Assert.Equal(priorProof, await V8PairedSnapshotVerifier.VerifySignedNamespaceAsync(oldPair, beforeUnlink, priorScope, pin));
+                Console.WriteLine($"V8_UNLINK_PAIRED_{(pg ? "PG" : "SQLITE")}_GUARD_SHA {Convert.ToHexString(SHA256.HashData(g2))}");
+
                 var replacement = new V8FileDekContext(deployment, volume, Guid.NewGuid(), 1);
                 await CommitAsync(fresh, replacement, 0, g1, "unlink-candidate.bin");
                 var recreated = Assert.IsType<V8NamespaceSnapshot>(await new V8NamespaceReadService(fresh, srcObjects)

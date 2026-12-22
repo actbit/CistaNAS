@@ -14,6 +14,7 @@ internal sealed record V8PairedSnapshotReport(long CatalogRevision, int Files, i
     internal int ImmutableRootDirectories { get; init; }
     internal int NamedFiles { get; init; }
     internal int RootFileRenames { get; init; }
+    internal int TerminalUnlinks { get; init; }
 }
 
 /// <summary>Checks a single already isolated, quiesced restored V8 pair. Does not establish
@@ -97,7 +98,8 @@ internal static class V8PairedSnapshotVerifier
             throw new SnapshotRejection("V8 snapshot authority or bootstrap envelope does not match.");
 
         V8ContactIdentityCard? card = null;
-        int directories = 0, changes = 0;
+        int directories = 0, changes = 0, unlinks = 0;
+        var removed = new Dictionary<Guid, V8NamespaceFileTombstoneRecord>();
         var renames = new Dictionary<Guid, V8NamespaceRenameReceiptRecord>();
         var names = new Dictionary<Guid, V8AuthenticatedNamespaceRecord>();
         if (pinnedOwner is not null)
@@ -125,6 +127,20 @@ internal static class V8PairedSnapshotVerifier
                 if (!renames.TryAdd(row.NodeId, row))
                     throw new SnapshotRejection("V8 snapshot has overlapping rename receipts.");
             changes = renames.Count;
+            var terminal = await db.Set<V8NamespaceFileTombstoneRecord>().AsNoTracking()
+                .Where(r => r.DeploymentId == expected.DeploymentId && r.VolumeId == expected.VolumeId)
+                .Take(V8NamespaceProjection.MaxEntries + 1).ToArrayAsync(ct);
+            var revisions = rows.Select(r => r.CatalogRevision).ToHashSet();
+            var nodes = rows.Select(r => r.NodeId).ToHashSet();
+            if (terminal.Length > V8NamespaceProjection.MaxEntries || terminal.Any(r => r.KeyEpoch != expected.KeyEpoch
+                || r.CatalogRevision <= r.ObservedContentGeneration || r.CatalogRevision > expected.CatalogRevision
+                || r.ObservedContentGeneration is < 1 or > MaxReceipts || r.OperationId == Guid.Empty
+                || !revisions.Add(r.CatalogRevision) || !nodes.Add(r.NodeId)))
+                throw new SnapshotRejection("V8 snapshot contains unsupported terminal unlink coordinates.");
+            foreach (var row in terminal)
+                if (!removed.TryAdd(row.FileId, row))
+                    throw new SnapshotRejection("V8 snapshot has conflicting unlink receipts.");
+            unlinks = removed.Count;
         }
         var filesQuery = db.Set<V8FileDescriptorRecord>().AsNoTracking().Where(f =>
             f.DeploymentId == expected.DeploymentId && f.VolumeId == expected.VolumeId);
@@ -145,9 +161,9 @@ internal static class V8PairedSnapshotVerifier
         var receipts = await receiptQuery.OrderBy(r => r.FileId).ThenBy(r => r.ExpectedGeneration)
             .Take(MaxReceipts + 1).ToListAsync(ct);
 
-        // Each successful save, immutable directory creation and first root rename
-        // accounts for exactly one revision; a rename is never a file generation.
-        if (receipts.Count > MaxReceipts || receipts.Count + directories + changes != expected.CatalogRevision)
+        // Each successful save and supported namespace mutation accounts for exactly
+        // one revision; a rename or unlink never changes content generation.
+        if (receipts.Count > MaxReceipts || receipts.Count + directories + changes + unlinks != expected.CatalogRevision)
             throw new SnapshotRejection("V8 snapshot receipt count does not match the exact catalog revision.");
         var canonical = files.ToDictionary(f => f.FileId);
         var generations = new Dictionary<(Guid FileId, long Generation), V8SaveOperationReceipt>();
@@ -202,13 +218,28 @@ internal static class V8PairedSnapshotVerifier
                     throw new SnapshotRejection("V8 snapshot signed file proof does not match its owner.");
                 if (initial is null)
                 {
-                    if (names.ContainsKey(file.FileId))
+                    if (names.ContainsKey(file.FileId) || removed.ContainsKey(file.FileId))
                         throw new SnapshotRejection("V8 namespace file has no immutable initial lineage.");
                 }
                 else
                 {
-                    if (!valid.HasAtomicOwnerProof || !names.Remove(file.FileId, out var name))
-                        throw new SnapshotRejection("V8 snapshot named descriptor lacks its authenticated name.");
+                    if (!valid.HasAtomicOwnerProof)
+                        throw new SnapshotRejection("V8 snapshot named descriptor lacks its owner proof.");
+                    V8AuthenticatedNamespaceRecord name;
+                    if (removed.Remove(file.FileId, out var tombstone))
+                    {
+                        if (names.ContainsKey(file.FileId) || card is null
+                            || tombstone.ObservedContentGeneration != file.Generation
+                            || V8RootUnlinkVisibility.Verify(tombstone, card) is not { } removedName)
+                            throw new SnapshotRejection("V8 snapshot terminal file lacks authenticated unlink history.");
+                        name = removedName;
+                    }
+                    else
+                    {
+                        if (!names.Remove(file.FileId, out var currentName))
+                            throw new SnapshotRejection("V8 snapshot named descriptor lacks its authenticated name.");
+                        name = currentName;
+                    }
                     if (name.Mutation.NodeRevision == 2)
                     {
                         if (!renames.Remove(name.Mutation.NodeId, out var rename) || card is null
@@ -233,7 +264,7 @@ internal static class V8PairedSnapshotVerifier
             }
         }
 
-        if (names.Count != 0 || renames.Count != 0 || fileGenerations + directories + changes != expected.CatalogRevision)
+        if (names.Count != 0 || renames.Count != 0 || removed.Count != 0 || fileGenerations + directories + changes + unlinks != expected.CatalogRevision)
             throw new SnapshotRejection("V8 snapshot descriptor history does not cover the required catalog revision.");
 
         foreach (var (key, reference) in objects)
@@ -253,6 +284,7 @@ internal static class V8PairedSnapshotVerifier
             ImmutableRootDirectories = directories,
             NamedFiles = pinnedOwner is null ? 0 : files.Count(f => f.InitialNameSaveId != null),
             RootFileRenames = changes,
+            TerminalUnlinks = unlinks,
         };
     }
 
