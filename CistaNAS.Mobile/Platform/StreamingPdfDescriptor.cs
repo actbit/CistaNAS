@@ -3,6 +3,7 @@ using Android.OS.Storage;
 using Android.Systems;
 using CistaNAS.Mobile.Core.Services;
 using System.Runtime.Versioning;
+using System.Security.Cryptography;
 
 namespace CistaNAS.Mobile.Platform;
 
@@ -43,12 +44,26 @@ internal sealed class StreamingPdfDescriptor : IDisposable
         public override long OnGetSize() => content.Length;
         public override int OnRead(long offset, int size, byte[]? data)
         {
+            int read = 0;
             try
             {
-                if (data is null) throw new IOException();
-                return content.ReadAsync(offset, data.AsMemory(0, size)).AsTask().GetAwaiter().GetResult();
+                if (data is null || offset < 0 || size < 0 || size > data.Length) throw new IOException();
+                int expected = (int)Math.Min(size, Math.Max(0, content.Length - offset));
+                while (read < expected)
+                {
+                    int count = content.ReadAsync(offset + read, data.AsMemory(read, expected - read))
+                        .AsTask().GetAwaiter().GetResult();
+                    if (count <= 0 || count > expected - read) throw new EndOfStreamException();
+                    read += count;
+                }
+                content.Cancellation.ThrowIfCancellationRequested();
+                return read;
             }
-            catch (Exception) { throw new ErrnoException("read", OsConstants.Eio); }
+            catch (Exception)
+            {
+                if (data is not null && read > 0) CryptographicOperations.ZeroMemory(data.AsSpan(0, read));
+                throw new ErrnoException("read", OsConstants.Eio);
+            }
         }
         public override void OnRelease() { }
     }
