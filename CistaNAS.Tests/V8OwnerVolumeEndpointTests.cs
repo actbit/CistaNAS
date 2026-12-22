@@ -1037,10 +1037,15 @@ public sealed partial class V8OwnerVolumeEndpointTests
                                 new V8ReceiverSlotRegistration(ownerUiPolicy, ownerUiProof.Signature, ownerUiPublic, ownerUiProof.UserSet)));
                             await NativeV8RecipientViewerFixtureApp.RunAsync(uiReader, second, async ownerWindow =>
                             {
+                                // Distinguish explicit receiver dialog opens from the unrelated mounted Viewer below.
+                                using var inlineObserved = new ObserveV8DiscoveryFixtureRequests(NewHandler());
+                                using var inlineSession = new CistaNasV8SigningIdentityClient(origin, otherToken, inlineObserved);
+                                var inlineIdentity = Assert.IsType<V8OwnSigningIdentity>(await inlineSession.GetOwnAsync());
                                 await NativeV8ReceivedSharesFixture.RunAsync(ownerWindow,
                                     new CistaNAS.Client.ViewModels.DesktopV8ReceiverSession(
-                                        receiverSession, receiverIdentity, loginLifetime.Token), slotId, volume, ownerEnrollment.Card,
-                                    file.FileId, System.Text.Encoding.UTF8.GetString(slotPassword), System.Text.Encoding.UTF8.GetString(second));
+                                        inlineSession, inlineIdentity, loginLifetime.Token), slotId, volume, ownerEnrollment.Card,
+                                    file.FileId, System.Text.Encoding.UTF8.GetString(slotPassword), System.Text.Encoding.UTF8.GetString(second),
+                                    inlineObserved.ChunkRequests.ToArray);
                                 await NativeV8OwnerShareFixture.RunAsync(ownerWindow, origin, ownerToken, NewHandler,
                                     ownerEnrollment.Card, receiverEnrollment.Card, volume, ownerUiSlot,
                                     System.Text.Encoding.UTF8.GetString(password), System.Text.Encoding.UTF8.GetString(ownerCommunication));

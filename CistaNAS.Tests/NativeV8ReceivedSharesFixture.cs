@@ -11,7 +11,7 @@ namespace CistaNAS.Tests;
 internal static class NativeV8ReceivedSharesFixture
 {
     public static async Task RunAsync(Window owner, DesktopV8ReceiverSession session, Guid slotId, Guid volume,
-        V8ContactIdentityCard ownerCard, Guid fileId, string password, string exactText)
+        V8ContactIdentityCard ownerCard, Guid fileId, string password, string exactText, Func<int[]> chunkRequests)
     {
         using var lifetime = CancellationTokenSource.CreateLinkedTokenSource(session.Lifetime);
         var dialog = new V8ReceivedSharesWindow(session with { Lifetime = lifetime.Token });
@@ -20,7 +20,7 @@ internal static class NativeV8ReceivedSharesFixture
         {
             try
             {
-                await CheckAsync(dialog, session.State.Enrollment!.Card, slotId, volume, ownerCard, fileId, password, exactText);
+                await CheckAsync(dialog, session.State.Enrollment!.Card, slotId, volume, ownerCard, fileId, password, exactText, chunkRequests);
                 lifetime.Cancel();
                 checkedDialog.TrySetResult();
             }
@@ -40,13 +40,14 @@ internal static class NativeV8ReceivedSharesFixture
             Assert.Empty(dialog.FindControl<SelectableTextBlock>("VerifiedSummary")!.Text ?? "");
             Assert.Empty(dialog.FindControl<TextBlock>("PreviewText")!.Text ?? "");
             Assert.Empty(dialog.FindControl<TextBox>("PreviewPassword")!.Text ?? "");
+            Assert.Equal(new[] { 0, 1, 0, 1, 0, 1 }, chunkRequests());
             Console.WriteLine("V8_DESKTOP_SIGNED_INLINE_LOGOUT_CLEARED");
         }
         finally { if (dialog.IsVisible) dialog.Close(); }
     }
 
     private static async Task CheckAsync(V8ReceivedSharesWindow dialog, V8ContactIdentityCard self,
-        Guid slotId, Guid volume, V8ContactIdentityCard owner, Guid fileId, string password, string exactText)
+        Guid slotId, Guid volume, V8ContactIdentityCard owner, Guid fileId, string password, string exactText, Func<int[]> chunkRequests)
     {
         Assert.True(dialog.TryGetPlatformHandle()?.Handle is { } handle && handle != IntPtr.Zero);
         T Find<T>(string name) where T : Control => Assert.IsType<T>(dialog.FindControl<T>(name));
@@ -114,12 +115,15 @@ internal static class NativeV8ReceivedSharesFixture
         Assert.False(passwordBox.IsUndoEnabled);
         Assert.Equal('●', passwordBox.PasswordChar);
 
-        async Task OpenAsync(string attempted)
+        Assert.Empty(chunkRequests());
+        async Task OpenAsync(string attempted, bool expectRead)
         {
+            int before = chunkRequests().Length;
             passwordBox.Text = attempted;
             Click("署名を照合してテキストを開く");
             await IdleAsync();
             Assert.Empty(passwordBox.Text ?? "");
+            Assert.Equal(expectRead ? new[] { 0, 1 } : Array.Empty<int>(), chunkRequests().Skip(before));
         }
         void Cleared()
         {
@@ -129,10 +133,10 @@ internal static class NativeV8ReceivedSharesFixture
             Assert.False(text.IsEffectivelyVisible);
             Assert.Empty(passwordBox.Text ?? "");
         }
-        await OpenAsync(password + "!");
+        await OpenAsync(password + "!", expectRead: false);
         Cleared();
         Assert.Contains("開けませんでした", Find<TextBlock>("PreviewStatus").Text);
-        await OpenAsync(password);
+        await OpenAsync(password, expectRead: true);
         Assert.Equal(exactText, text.Text);
         Assert.True(scroll.IsEffectivelyVisible);
         Assert.True(text.IsEffectivelyVisible);
@@ -140,12 +144,12 @@ internal static class NativeV8ReceivedSharesFixture
 
         Click("表示を消す");
         Cleared();
-        await OpenAsync(password);
+        await OpenAsync(password, expectRead: true);
         Assert.Equal(exactText, text.Text);
         files.SelectedIndex = -1;
         Cleared();
         files.SelectedItem = fileRow;
-        await OpenAsync(password);
+        await OpenAsync(password, expectRead: true);
         Assert.Equal(exactText, text.Text);
         // The caller now cancels the real session and ensures that the dialog and content clear.
         Console.WriteLine("V8_DESKTOP_SIGNED_INLINE_WIN32: exact text visible; wrong password, close and selection cleared.");
