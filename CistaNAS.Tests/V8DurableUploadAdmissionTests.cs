@@ -621,6 +621,13 @@ public sealed class V8DurableUploadAdmissionTests
                 Assert.True(admissionIndex > 0, "The admission migration must have a predecessor.");
                 await db.GetService<IMigrator>().MigrateAsync(names[admissionIndex - 1]);
                 Assert.DoesNotContain(admissionMigration, await db.Database.GetAppliedMigrationsAsync());
+                // Signing enrollment references the canonical application user. Seed the same
+                // ID before the upgrade rather than inventing an owner only in the authority row.
+                db.Users.Add(new ApplicationUser
+                {
+                    Id = Owner, UserName = Owner, NormalizedUserName = Owner.ToUpperInvariant(),
+                });
+                await db.SaveChangesAsync();
                 var wrap = new V8OwnerPasswordWrap("password", new("argon2id", 600_000, 65_536, 4, 4, new byte[16]),
                     new("aes-256-gcm", new byte[12], new byte[32], new byte[16]));
                 Assert.Equal(V8BootstrapResult.Created,
