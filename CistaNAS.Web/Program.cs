@@ -189,7 +189,8 @@ builder.Services.AddAuthorization(options =>
 });
 
 // 認可ハンドラ — VolumeService（Singleton）に依存するため Singleton 登録
-builder.Services.AddSingleton<IAuthorizationHandler, CistaAuthorizationHandler>();
+if (pairedOwner is null)
+    builder.Services.AddSingleton<IAuthorizationHandler, CistaAuthorizationHandler>();
 builder.Services.AddCascadingAuthenticationState();
 
 // ---- レート制限 ----
