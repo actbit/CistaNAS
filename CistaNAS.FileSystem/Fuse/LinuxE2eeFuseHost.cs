@@ -413,7 +413,7 @@ internal sealed class LinuxE2eeFuseOperations : IFuseOperations, IFuseRenameWith
         {
             FileNotFoundException or DirectoryNotFoundException => PosixResult.ENOENT,
             E2eeFileExistsException => PosixResult.EEXIST,
-            OrdinaryFuseLimitException => PosixResult.EFBIG,
+            OrdinaryFuseLimitException or V8FuseWriteLimitException => PosixResult.EFBIG,
             PathTooLongException => PosixResult.ENAMETOOLONG,
             NotSupportedException => PosixResult.ENOTSUP,
             HttpRequestException { StatusCode: System.Net.HttpStatusCode.PreconditionFailed } => PosixResult.EBUSY,
@@ -469,6 +469,8 @@ public sealed class LinuxE2eeFuseMountHost : IE2eeFuseMountHost, IDisposable
     public static void RunWritableForeground(E2eeFuseAdapter adapter) => RunWritable(adapter);
 
     public static void RunWritableForeground(OrdinaryFuseAdapter adapter) => RunWritable(adapter);
+
+    internal static void RunWritableForeground(V8FuseFixtureBackend adapter) => RunWritable(adapter);
 
     private static void RunWritable(ILinuxFuseBackend adapter)
     {

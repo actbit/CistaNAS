@@ -49,6 +49,9 @@ internal sealed class V8FuseWriteCoordinator : IAsyncDisposable
         }
     }
 
+    internal Task<int> GetLengthAsync(CancellationToken ct = default)
+        => RunAsync(_ => Task.FromResult(_length), ct);
+
     internal Task<int> ReadAsync(Memory<byte> target, long offset, CancellationToken ct = default)
         => RunAsync(_ =>
         {

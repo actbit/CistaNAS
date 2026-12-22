@@ -1,0 +1,172 @@
+using System.Diagnostics;
+using System.Runtime.InteropServices;
+using System.Security.Cryptography;
+using CistaNAS.FileSystem.Fuse;
+using Microsoft.Win32.SafeHandles;
+
+namespace CistaNAS.Fuse.Tests;
+
+[Collection("Linux kernel mounts")]
+public sealed class RealV8FuseCoordinatorKernelTests
+{
+    [KernelFuseFact]
+    [Trait("Category", "RequiresKernelFuse")]
+    public async Task V8WriteCoordinatorThroughKernelCreateCommitReplayOverwriteAndRemount()
+    {
+        Assert.True(OperatingSystem.IsLinux() && File.Exists("/dev/fuse"));
+        // The broker intentionally simulates publication in RAM; this test exercises
+        // the real FUSE kernel callbacks and V8 coordinator, not the HTTPS server.
+        using var broker = new PublicationBroker();
+        var state = Directory.CreateTempSubdirectory("cistanas-v8-kernel-");
+        var mount = state.CreateSubdirectory("mount");
+        string path = Path.Combine(mount.FullName, "fixture.bin");
+        byte[] expected = Enumerable.Range(0, 4097).Select(i => (byte)(i % 251)).ToArray();
+        try
+        {
+            await RunMountAsync(async () =>
+            {
+                using (var handle = File.OpenHandle(path, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+                {
+                    await RandomAccess.WriteAsync(handle, expected.AsMemory(2048), 2048);
+                    await RandomAccess.WriteAsync(handle, expected.AsMemory(0, 2048), 0);
+                    Assert.Empty(broker.Attempts);
+                    Assert.Equal(-1, NativeFsync(handle));
+                    Assert.Equal(5, Marshal.GetLastPInvokeError());
+                    Assert.Equal(expected, broker.Image);
+                    Assert.Equal(0, NativeFsync(handle));
+                    Assert.Equal(0, NativeFsync(handle));
+                }
+                var first = Assert.Single(broker.Prepared);
+                Assert.Equal(0L, first.Generation);
+                Assert.Equal(new[] { first.Id, first.Id }, broker.Attempts);
+
+                using (var handle = File.OpenHandle(path, FileMode.Open, FileAccess.Write, FileShare.None))
+                {
+                    RandomAccess.SetLength(handle, expected.Length - 1);
+                    byte[] patch = [71, 83, 97];
+                    await RandomAccess.WriteAsync(handle, patch, 2031);
+                    patch.CopyTo(expected, 2031);
+                    Array.Resize(ref expected, expected.Length - 1);
+                    Assert.Equal(0, NativeFsync(handle));
+                }
+                Assert.Equal(expected, broker.Image);
+                Assert.Equal(2, broker.Prepared.Count);
+                Assert.Equal(1L, broker.Prepared[1].Generation);
+                Assert.Equal(3, broker.Attempts.Count);
+            });
+
+            await RunMountAsync(async () =>
+            {
+                byte[] fresh = await File.ReadAllBytesAsync(path);
+                Assert.Equal(expected, fresh);
+                byte[] digest = SHA256.HashData(fresh);
+                Assert.Equal(SHA256.HashData(expected), digest);
+                Assert.Equal(3, broker.Attempts.Count);
+                Console.WriteLine($"Real kernel V8 coordinator remount: {fresh.Length} bytes SHA-256 {Convert.ToHexString(digest)}; synthetic in-memory publication.");
+            });
+        }
+        finally
+        {
+            if (await ExecAsync("mountpoint", "-q", mount.FullName) == 32)
+                state.Delete(recursive: true);
+        }
+
+        async Task RunMountAsync(Func<Task> test)
+        {
+            await using var adapter = new V8FuseFixtureBackend(mount.FullName, broker.Snapshot, broker.OpenAsync);
+            Task loop = Task.Factory.StartNew(() => LinuxE2eeFuseMountHost.RunWritableForeground(adapter),
+                CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default);
+            try
+            {
+                using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+                while (await ExecAsync("mountpoint", "-q", mount.FullName) != 0)
+                {
+                    if (loop.IsCompleted)
+                    {
+                        await loop;
+                        throw new IOException("Linux FUSE exited before the fixture mount.");
+                    }
+                    await Task.Delay(50, timeout.Token);
+                }
+                await test().WaitAsync(TimeSpan.FromSeconds(15));
+            }
+            finally
+            {
+                if (!loop.IsCompleted)
+                {
+                    Assert.Equal(0, await ExecAsync("fusermount3", "-u", mount.FullName));
+                    await loop.WaitAsync(TimeSpan.FromSeconds(10));
+                }
+            }
+        }
+
+    }
+
+    [DllImport("libc", EntryPoint = "fsync", SetLastError = true)]
+    private static extern int NativeFsync(SafeFileHandle fd);
+
+    private static async Task<int> ExecAsync(string name, params string[] args)
+    {
+        var info = new ProcessStartInfo(name) { UseShellExecute = false };
+        foreach (string arg in args) info.ArgumentList.Add(arg);
+        using Process process = Process.Start(info) ?? throw new IOException($"Could not start {name}.");
+        await process.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(5));
+        return process.ExitCode;
+    }
+
+    private sealed class PublicationBroker : IDisposable
+    {
+        private readonly object _gate = new();
+        private readonly CancellationTokenSource _login = new();
+        private long _generation;
+        private Guid _last;
+        private byte[] _image = [];
+        internal byte[] Image { get { lock (_gate) return _image.ToArray(); } }
+        internal List<(Guid Id, long Generation)> Prepared { get; } = [];
+        internal List<Guid> Attempts { get; } = [];
+
+        internal (long Generation, long Length)? Snapshot()
+        {
+            lock (_gate) return _generation == 0 ? null : (_generation, _image.LongLength);
+        }
+
+        internal Task<V8FuseWriteCoordinator> OpenAsync(long generation, CancellationToken ct)
+        {
+            ct.ThrowIfCancellationRequested();
+            lock (_gate)
+            {
+                Assert.Equal(_generation, generation);
+                return Task.FromResult(new V8FuseWriteCoordinator(8192, _image, generation, _login.Token, Freeze));
+            }
+        }
+
+        public void Dispose() => _login.Dispose();
+
+        private Task<Func<CancellationToken, Task<long>>> Freeze(ReadOnlyMemory<byte> image, long expected, Guid saveId,
+            CancellationToken ct)
+        {
+            ct.ThrowIfCancellationRequested();
+            lock (_gate) Prepared.Add((saveId, expected));
+            byte[] frozen = image.ToArray();
+            return Task.FromResult<Func<CancellationToken, Task<long>>>(token =>
+            {
+                token.ThrowIfCancellationRequested();
+                lock (_gate)
+                {
+                    Attempts.Add(saveId);
+                    if (_last == saveId)
+                    {
+                        Assert.Equal(frozen, _image);
+                        return Task.FromResult(_generation);
+                    }
+                    Assert.Equal(expected, _generation);
+                    _image = frozen;
+                    _last = saveId;
+                    _generation++;
+                    if (_generation == 1) throw new IOException("Synthetic success response lost.");
+                    return Task.FromResult(_generation);
+                }
+            });
+        }
+    }
+}
