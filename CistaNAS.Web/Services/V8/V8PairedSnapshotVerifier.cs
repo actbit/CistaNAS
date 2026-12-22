@@ -13,7 +13,6 @@ internal sealed record V8PairedSnapshotReport(long CatalogRevision, int Files, i
 {
     internal int ImmutableRootDirectories { get; init; }
     internal int ImmutableChildDirectories { get; init; }
-    internal int TerminalAdmissions { get; init; }
     internal int NamedFiles { get; init; }
     internal int RootFileRenames { get; init; }
     internal int TerminalUnlinks { get; init; }
@@ -192,9 +191,17 @@ internal static class V8PairedSnapshotVerifier
                 throw new SnapshotRejection("V8 snapshot has a conflicting or orphaned save receipt.");
         }
 
-        int terminalAdmissions = pinnedOwner is null ? 0
-            : (await V8OfflineTerminalUploadAdmissions.VerifyIndexedAbsenceAsync(db, expected, authority.OwnerId, receipts, ct)
-               ?? throw new SnapshotRejection("V8 restore contains an unfinished admitted save or conflicting terminal certification."));
+        if (pinnedOwner is not null && await db.Set<V8UploadAdmissionRecord>().AsNoTracking().AnyAsync(a =>
+            a.DeploymentId == expected.DeploymentId && a.VolumeId == expected.VolumeId
+            && !receiptQuery.Any(r => r.FileId == a.FileId && r.SaveId == a.SaveId
+                && r.OwnerId == a.OwnerId && r.KeyEpoch == a.KeyEpoch && r.CompletedGeneration == a.ExpectedGeneration + 1), ct))
+            throw new SnapshotRejection("V8 restore contains an unfinished admitted save.");
+        if (pinnedOwner is not null && await db.Set<V8SequentialAdmissionRecord>().AsNoTracking().AnyAsync(a =>
+            a.DeploymentId == expected.DeploymentId && a.VolumeId == expected.VolumeId
+            && (a.ReadyCommitSha256 == null || !receiptQuery.Any(r => r.FileId == a.FileId && r.SaveId == a.SaveId
+                && r.OwnerId == a.OwnerId && r.KeyEpoch == a.KeyEpoch && r.ExpectedGeneration == a.ExpectedGeneration
+                && r.CompletedGeneration == a.ExpectedGeneration + 1)), ct))
+            throw new SnapshotRejection("V8 restore contains an unpublished sequential reservation.");
 
         var objects = new List<(string Key, int Length, byte[] Sha256)>();
         long bytes = 0, fileGenerations = 0;
@@ -321,7 +328,6 @@ internal static class V8PairedSnapshotVerifier
         {
             ImmutableRootDirectories = directories,
             ImmutableChildDirectories = childDirectories,
-            TerminalAdmissions = terminalAdmissions,
             NamedFiles = pinnedOwner is null ? 0 : files.Count(f => f.InitialNameSaveId != null),
             RootFileRenames = changes,
             TerminalUnlinks = unlinks,

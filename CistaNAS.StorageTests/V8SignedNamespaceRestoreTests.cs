@@ -395,66 +395,6 @@ public sealed partial class V8SignedNamespaceRestoreTests
 
 
             }
-            if (Environment.GetEnvironmentVariable("CISTANAS_QA_CERTIFY_TERMINAL") == "1")
-            {
-                var pending = new V8UploadAdmissionRecord
-                {
-                    DeploymentId=deployment, VolumeId=volume, FileId=Guid.NewGuid(), SaveId=Guid.NewGuid(),
-                    OwnerId=owner, KeyEpoch=1, ExpectedGeneration=0, ChunkCount=1, ReservedBytes=64,
-                    ExpiresAtUnixMilliseconds=DateTimeOffset.UtcNow.AddMinutes(10).ToUnixTimeMilliseconds(),
-                    ChunkLayout=[64,0,0,0], IntentSha256=SHA256.HashData(new byte[] { 3 })
-                };
-                second.Add(pending);
-                await second.SaveChangesAsync();
-                var ordinal = new V8UploadOrdinalRecord
-                {
-                    DeploymentId=deployment, VolumeId=volume, FileId=pending.FileId, SaveId=pending.SaveId,
-                    Ordinal=0, Length=64, CiphertextSha256=SHA256.HashData(new byte[64])
-                };
-                second.Add(ordinal);
-                await second.SaveChangesAsync();
-                var pendingScope = new V8FileDekContext(deployment,volume,pending.FileId,1);
-                var pendingObject = V8StagedObjectManifest.ObjectKey(pendingScope,pending.SaveId,0);
-                using (var staged = new MemoryStream(new byte[64]))
-                    Assert.True(await secondObjects.TryCreateImmutableAsync(pendingObject,staged,default));
-                var refused = await Assert.ThrowsAsync<InvalidDataException>(() =>
-                    V8PairedSnapshotVerifier.VerifySignedNamespaceAsync(second,secondObjects,root2,pin));
-                Assert.Contains("unfinished admitted save",refused.Message,StringComparison.Ordinal);
-                var old = await V8PairedSnapshotVerifier.VerifySignedNamespaceAsync(first,firstObjects,root1,pin);
-                var chargedCount = await second.Set<V8UploadAdmissionRecord>().CountAsync();
-                var chargedBytes = await second.Set<V8UploadAdmissionRecord>().SumAsync(a=>a.ReservedBytes);
-                var completed = await second.Set<V8SaveOperationReceipt>().CountAsync();
-                var ordinalCount = await second.Set<V8UploadOrdinalRecord>().CountAsync();
-                Task<V8OfflineTerminalUploadAdmissions.Result> Certify(bool stopped, Guid file, Guid save) =>
-                    V8OfflineTerminalUploadAdmissions.CertifyAsync(second,first,firstObjects,root1,root2,pin,file,save,stopped);
-                Assert.Equal(V8OfflineTerminalUploadAdmissions.Result.Refused,await Certify(true,pending.FileId,pending.SaveId));
-                pending.IsExpired = true;
-                await second.SaveChangesAsync();
-                Assert.Equal(V8OfflineTerminalUploadAdmissions.Result.Refused,await Certify(false,pending.FileId,pending.SaveId));
-                await Assert.ThrowsAsync<InvalidDataException>(() => V8PairedSnapshotVerifier.VerifySignedNamespaceAsync(second,secondObjects,root2,pin));
-                Assert.Equal(V8OfflineTerminalUploadAdmissions.Result.Refused,await Certify(true,main.FileId,latest.SaveId));
-                Assert.Equal(V8OfflineTerminalUploadAdmissions.Result.Certified,await Certify(true,pending.FileId,pending.SaveId));
-                Assert.Equal(V8OfflineTerminalUploadAdmissions.Result.AlreadyCertified,await Certify(true,pending.FileId,pending.SaveId));
-                Assert.Equal(chargedCount,await second.Set<V8UploadAdmissionRecord>().CountAsync());
-                Assert.Equal(chargedBytes,await second.Set<V8UploadAdmissionRecord>().SumAsync(a=>a.ReservedBytes));
-                Assert.Equal(completed,await second.Set<V8SaveOperationReceipt>().CountAsync());
-                Assert.Equal(ordinalCount,await second.Set<V8UploadOrdinalRecord>().CountAsync());
-                Assert.Equal(new byte[64],await secondObjects.ReadAsync(pendingObject,default));
-
-                // Capture the terminal DB through the actual provider restore path, copy only verified
-                // current ciphertext, independently verify and read prior/current pairs. No deletion.
-                var restoredObjects = Provider("terminal-objects");
-                var pair = await V8PairedSnapshotVerifier.CopyVerifiedSignedNamespaceAsync(second,secondObjects,restoredObjects,root2,pin,default);
-                Assert.Equal(1,pair.TerminalAdmissions);
-                Assert.False(await restoredObjects.ExistsAsync(pendingObject));
-                await BackupRestoreAsync("terminal","two");
-                await using var terminal = Open("terminal");
-                Assert.Equal(pair,await V8PairedSnapshotVerifier.VerifySignedNamespaceAsync(terminal,restoredObjects,root2,pin));
-                Assert.Equal(old,await V8PairedSnapshotVerifier.VerifySignedNamespaceAsync(first,firstObjects,root1,pin));
-                await OpenPairAsync(first,firstObjects,g1,1);
-                await OpenPairAsync(terminal,restoredObjects,g2,2);
-                Console.WriteLine($"V8_CERTIFIED_TERMINAL_PAIR_{(pg?"PG":"SQLITE")} charged_anchors={chargedCount} charged_bytes={chargedBytes} ordinals={ordinalCount} receipts={completed} certified=1 prior_sha={Convert.ToHexString(SHA256.HashData(g1))} live_sha={Convert.ToHexString(SHA256.HashData(g2))}");
-            }
             Console.WriteLine($"V8_PAIR_RESTORE_{(pg ? "PG" : "SQLITE")}_37_SHA {Convert.ToHexString(SHA256.HashData(g1))}");
             Console.WriteLine($"V8_PAIR_RESTORE_{(pg ? "PG" : "SQLITE")}_4133_SHA {Convert.ToHexString(SHA256.HashData(g2))}");
             Console.WriteLine("V8_PAIR_RESTORE_EMPTY_FILE_AND_DIRECTORY");
@@ -604,11 +544,11 @@ public sealed partial class V8SignedNamespaceRestoreTests
             => CaptureAndRestorePostgreSqlPairAsync(root, srcObjects, phase, new(deployment, volume, 1, revision),
                 pin, name => Open(name), ContainerAsync, pgPublished);
 
-        async Task BackupRestoreAsync(string phase,string fromPhase="src")
+        async Task BackupRestoreAsync(string phase)
         {
             if (!pg)
             {
-                using var from = new SqliteConnection($"Data Source={SqlitePath(fromPhase)};Mode=ReadOnly;Pooling=False");
+                using var from = new SqliteConnection($"Data Source={SqlitePath("src")};Mode=ReadOnly;Pooling=False");
                 using var to = new SqliteConnection($"Data Source={SqlitePath(phase)};Pooling=False");
                 from.Open(); to.Open(); from.BackupDatabase(to);
                 return;
@@ -616,7 +556,7 @@ public sealed partial class V8SignedNamespaceRestoreTests
             string artifact = Path.Combine(root.FullName, phase + ".dump");
             await using (var destination = File.Create(artifact))
                 await ContainerAsync(null, destination, "pg_dump", "-U", "fixture", "-Fc", "--no-owner",
-                    "--no-privileges", "-d", DbName(fromPhase));
+                    "--no-privileges", "-d", "backup_src");
             await ContainerAsync(null, null, "createdb", "-U", "fixture", DbName(phase));
             await using var input = File.OpenRead(artifact);
             await ContainerAsync(input, null, "pg_restore", "-U", "fixture", "-d", DbName(phase),
