@@ -395,6 +395,54 @@ public sealed partial class V8SignedNamespaceRestoreTests
 
 
             }
+            // Read-only planning rehearsal on existing rows: pending/expired is never eligible.
+            // The two generated rows exist only in the independent disposable restore DB.
+            var originalAnchors = await second.Set<V8UploadAdmissionRecord>().AsNoTracking().ToListAsync();
+            var originalOrdinals = await second.Set<V8UploadOrdinalRecord>().AsNoTracking().ToListAsync();
+            var originalReceipts = await second.Set<V8SaveOperationReceipt>().AsNoTracking().ToListAsync();
+            Assert.Contains(originalAnchors, a => a.SaveId == latest.SaveId);
+            Assert.Equal(originalAnchors.Count, originalReceipts.Count);
+            Assert.True(originalOrdinals.Count >= originalAnchors.Count);
+            var pending = new V8UploadAdmissionRecord
+            {
+                DeploymentId = deployment, VolumeId = volume, FileId = Guid.NewGuid(), SaveId = Guid.NewGuid(),
+                OwnerId = owner, KeyEpoch = 1, ExpectedGeneration = 0, ChunkCount = 1, ReservedBytes = 64,
+                ExpiresAtUnixMilliseconds = DateTimeOffset.UtcNow.AddMinutes(10).ToUnixTimeMilliseconds(),
+                ChunkLayout = new byte[] { 64, 0, 0, 0 }, IntentSha256 = SHA256.HashData(new byte[] { 1 })
+            };
+            second.Add(pending);
+            await second.SaveChangesAsync();
+            await VerifyNoReclaimPlanAsync();
+            pending.IsExpired = true;
+            pending.ExpiresAtUnixMilliseconds = DateTimeOffset.UtcNow.AddMinutes(-10).ToUnixTimeMilliseconds();
+            await second.SaveChangesAsync();
+            await VerifyNoReclaimPlanAsync();
+
+            async Task VerifyNoReclaimPlanAsync()
+            {
+                var admissions = await second.Set<V8UploadAdmissionRecord>().AsNoTracking().ToListAsync();
+                var receipts = await second.Set<V8SaveOperationReceipt>().AsNoTracking().ToListAsync();
+                var liveRefs = latest.Chunks.Select(c => latest.Key(main, c.Ordinal))
+                    .Concat(emptyManifest.Chunks.Select(c => emptyManifest.Key(empty, c.Ordinal))).ToHashSet();
+                var priorRefs = initial.Chunks.Select(c => initial.Key(main, c.Ordinal)).ToHashSet();
+                Assert.Empty(liveRefs.Intersect(priorRefs));
+                var unfinished = Assert.Single(admissions.Where(a => !receipts.Any(r =>
+                    r.FileId == a.FileId && r.SaveId == a.SaveId && r.OwnerId == a.OwnerId
+                    && r.KeyEpoch == a.KeyEpoch && r.CompletedGeneration == a.ExpectedGeneration + 1)));
+                Assert.Equal(pending.IsExpired, unfinished.IsExpired);
+                Assert.Equal(pending.SaveId, unfinished.SaveId);
+                Assert.All(originalAnchors, original => Assert.Contains(admissions, a =>
+                    a.SaveId == original.SaveId && a.ReservedBytes == original.ReservedBytes));
+                Assert.Equal(originalOrdinals.Count, await second.Set<V8UploadOrdinalRecord>().CountAsync());
+                Assert.Equal(originalReceipts.Count, receipts.Count);
+                var refusal = await Assert.ThrowsAsync<InvalidDataException>(() =>
+                    V8PairedSnapshotVerifier.VerifySignedNamespaceAsync(second, secondObjects, root2, pin));
+                Assert.Contains("unfinished admitted save", refusal.ToString(), StringComparison.OrdinalIgnoreCase);
+                await OpenPairAsync(first, firstObjects, g1, 1);
+                await OpenPairAsync(second, secondObjects, g2, 2);
+                Console.WriteLine($"V8_OFFLINE_PLAN_REFUSED expired={unfinished.IsExpired} protectedLive={liveRefs.Count} protectedPrior={priorRefs.Count} retainedAnchors={admissions.Count} eligible=0 priorSHA={Convert.ToHexString(SHA256.HashData(g1))} currentSHA={Convert.ToHexString(SHA256.HashData(g2))}");
+            }
+
             Console.WriteLine($"V8_PAIR_RESTORE_{(pg ? "PG" : "SQLITE")}_37_SHA {Convert.ToHexString(SHA256.HashData(g1))}");
             Console.WriteLine($"V8_PAIR_RESTORE_{(pg ? "PG" : "SQLITE")}_4133_SHA {Convert.ToHexString(SHA256.HashData(g2))}");
             Console.WriteLine("V8_PAIR_RESTORE_EMPTY_FILE_AND_DIRECTORY");
