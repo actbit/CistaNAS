@@ -276,19 +276,36 @@ jobs:
           marker='        byte[] key = OpenReceivedKey(login, received, slotPassphrase);'
           assert t.count(marker)==1
           t=t.replace(marker,'        QaRecipientStage?.Invoke("QA_API_LOCAL_SLOT_OPEN_BEGIN");\n'+marker)
-          needle='''        return await OpenOwnerSignedRecipientFileAsync(login, received, selected, expected,
-                  reply.Proof, reply.EncryptedMetadata, slotPassphrase.Span, loginLifetime, linked.Token).ConfigureAwait(false);'''
-          # Preserve the exact implementation. This experimental fixture only dispatches its
-          # synchronous start on a dedicated worker, outside the network continuation's pool slot.
-          start=t.index('        return await OpenOwnerSignedRecipientFileAsync(login, received, selected, expected,')
-          end=t.index('.ConfigureAwait(false);',start)+len('.ConfigureAwait(false);')
-          t=t[:start]+'''        return await Task.Factory.StartNew(() =>
-                  {
-                      QaRecipientStage?.Invoke("QA_API_ISOLATED_UNLOCK_WORKER");
-                      return OpenOwnerSignedRecipientFileAsync(login, received, selected, expected,
-                          reply.Proof, reply.EncryptedMetadata, slotPassphrase.Span, loginLifetime, linked.Token);
-                  }, linked.Token, TaskCreationOptions.LongRunning, TaskScheduler.Default)
-                  .Unwrap().ConfigureAwait(false);'''+t[end:]
+          p.write_text(t)
+          p=Path('CistaNAS.Shared/Crypto/V8/V8SlotIdentity.cs')
+          t=p.read_text()
+          marker='public static class V8SlotIdentity'
+          assert t.count(marker)==1
+          t=t.replace(marker+'\n{', marker+'\n{\n    public static Action<string>? QaSlotPhase;')
+          marker='            baseKey = Argon2idKdf.Derive(passwordBytes, salt, timeCost: 4,'
+          assert t.count(marker)==1
+          t=t.replace(marker,'            QaSlotPhase?.Invoke("QA_SLOT_KDF_BEGIN");\n'+marker)
+          marker='            seed = HKDF.DeriveKey(HashAlgorithmName.SHA512, baseKey, SeedSize, salt, context);'
+          assert t.count(marker)==1
+          t=t.replace(marker,'            QaSlotPhase?.Invoke("QA_SLOT_KDF_END");\n'+marker)
+          marker='            return V7IdentityKey.Generate(seed);'
+          assert t.count(marker)==1
+          t=t.replace(marker,'''            QaSlotPhase?.Invoke("QA_SLOT_KEYPAIR_BEGIN");
+                      var result = V7IdentityKey.Generate(seed);
+                      QaSlotPhase?.Invoke("QA_SLOT_KEYPAIR_END");
+                      return result;''')
+          p.write_text(t)
+          p=Path('CistaNAS.Shared/Crypto/V8/V8SlotGroupKeyEnvelope.cs')
+          t=p.read_text()
+          marker='        _ = ReadSlotPublicKey(evidence.SlotEncryptionPublicKey);'
+          assert t.count(marker)==1
+          t=t.replace(marker,'        V8SlotIdentity.QaSlotPhase?.Invoke("QA_SLOT_ENVELOPE_VERIFIED");\n'+marker)
+          marker='            shared = V7HybridKemProvider.Decapsulate(pair.PrivateKey, pair.PublicKey, kem,'
+          assert t.count(marker)==1
+          t=t.replace(marker,'            V8SlotIdentity.QaSlotPhase?.Invoke("QA_SLOT_UNWRAP_BEGIN");\n'+marker)
+          marker='            wrappingKey = DeriveWrappingKey(shared, envelope.Slice(SaltOffset, SaltSize), aad);'
+          assert t.count(marker)==1
+          t=t.replace(marker,'            V8SlotIdentity.QaSlotPhase?.Invoke("QA_SLOT_UNWRAP_END");\n'+marker)
           p.write_text(t)
           p=Path('CistaNAS.Web/Program.cs')
           t=p.read_text()
@@ -461,6 +478,11 @@ jobs:
                       CistaNAS.Mobile.Platform.StreamingViewerActivity.QaV8VideoFixture = true;
                       V8ReceiverSlotsViewModel.QaVideoStage = phase => Android.Util.Log.Info(tag,phase);
                       CistaNAS.Client.Api.CistaNasV8SigningIdentityClient.QaRecipientStage = phase => Android.Util.Log.Info(tag,phase);
+                      CistaNAS.Shared.Crypto.V8.V8SlotIdentity.QaSlotPhase = phase =>
+                      {
+                          ThreadPool.GetAvailableThreads(out int worker,out int io);
+                          Android.Util.Log.Info(tag,$"{phase} managedMiB={GC.GetTotalMemory(false)/1048576} workers={worker} io={io}");
+                      };
 
                       void OpenVideo()
                       {
@@ -698,6 +720,7 @@ jobs:
             if [ "$x" = 90 ]; then
               cat "$state/android-discovery-proof.txt"
               adb logcat -d -s 'AndroidRuntime:E' '*:S' | grep -E 'FATAL EXCEPTION|Process:' | tail -n 4 || true
+              adb shell dumpsys meminfo com.cistanas.mobile | grep -E 'TOTAL PSS|TOTAL RSS|Native Heap|Dalvik Heap' | head -n 10 || true
               adb shell dumpsys activity activities | grep -E 'mResumedActivity|topResumedActivity' | sed -E 's/^.*(com\.cistanas\.mobile[^ )]*).*$/QA foreground app component: \1/' | grep '^QA foreground app component:' || true
               printf 'QA proof GET count: %s; chunk GET count: %s\n' "$(grep -c '^QA_PREVIEW_PROOF_GET' "$state/backend.log" || true)" "$(grep -c '^QA_PREVIEW_CHUNK_GET' "$state/backend.log" || true)"
               grep -E '^QA_(CHUNK|OWNER_PROOF|KEY_ENVELOPE|DESCRIPTOR)_STATUS ' "$state/backend.log" | sort | uniq -c || true
