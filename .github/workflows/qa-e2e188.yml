@@ -1,0 +1,403 @@
+name: Isolated E2E-188 Windows PDF page navigation and process restart
+on:
+  push:
+    branches: ['qa/e2e188-pdf-restart-2ff1a45']
+    paths: ['.github/workflows/qa-e2e188.yml']
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: windows-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          fetch-depth: 4
+      - uses: actions/setup-dotnet@a98b56852c35b8e3190ac28c8c2271da59106c68
+        with:
+          global-json-file: global.json
+      - name: Generate three distinguishable PDF pages
+        shell: pwsh
+        run: |
+          git diff --quiet 2ff1a4542610d7ecd873b1ef3e729a0f5d1ab7ef HEAD -- . ':(exclude).github/workflows/qa-e2e188.yml'
+          if ($LASTEXITCODE -ne 0) { throw 'Unexpected product tree' }
+          $source = Join-Path $env:RUNNER_TEMP 'document-qa.pdf'
+          $env:CISTANAS_PDF_QA_SOURCE = $source
+          @'
+          import os, uuid
+          from pathlib import Path
+          marker = uuid.uuid4().hex
+          objects = [b'<< /Type /Catalog /Pages 2 0 R >>', b'<< /Type /Pages /Count 3 /Kids [3 0 R 5 0 R 7 0 R] >>']
+          for i, rgb in enumerate(('1 0 0','0 1 0','0 0 1')):
+              stream = (f'{rgb} rg\n50 50 {100+i*50} 220 re f\n% {marker}-{i}\n').encode()
+              page = f'<< /Type /Page /Parent 2 0 R /MediaBox [0 0 320 400] /Resources << >> /Contents {4+i*2} 0 R >>'.encode()
+              objects.extend([page, b'<< /Length '+str(len(stream)).encode()+b' >>\nstream\n'+stream+b'endstream'])
+          pdf = bytearray(b'%PDF-1.4\n')
+          offsets = [0]
+          for i,o in enumerate(objects,1):
+              offsets.append(len(pdf)); pdf += f'{i} 0 obj\n'.encode()+o+b'\nendobj\n'
+          xref=len(pdf)
+          pdf += f'xref\n0 {len(offsets)}\n0000000000 65535 f \n'.encode()
+          for off in offsets[1:]: pdf += f'{off:010d} 00000 n \n'.encode()
+          pdf += f'trailer\n<< /Size {len(offsets)} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n'.encode()
+          Path(os.environ['CISTANAS_PDF_QA_SOURCE']).write_bytes(pdf)
+          '@ | python -
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          "CISTANAS_PDF_QA_SOURCE=$source" >> $env:GITHUB_ENV
+      - name: Upload to isolated Kestrel and play via normal range client
+        shell: pwsh
+        run: |
+          $fixtureCode = @'
+          using System.Collections.Concurrent;
+          using System.Diagnostics;
+          using System.Net;
+          using System.Net.Http.Json;
+          using System.Net.Security;
+          using System.Net.Http.Headers;
+          using System.Runtime.InteropServices;
+          using System.Security.Claims;
+          using System.Security.Cryptography;
+          using System.Threading.RateLimiting;
+          using CistaNAS.Client.Api;
+          using CistaNAS.Client.Services;
+          using CistaNAS.Web.Api;
+          using CistaNAS.Web.Authorization;
+          using CistaNAS.Web.Configuration;
+          using CistaNAS.Web.Identity;
+          using CistaNAS.Web.Models;
+          using CistaNAS.Web.Services;
+          using LibVLCSharp.Shared;
+          using Microsoft.AspNetCore.Authentication.JwtBearer;
+          using Microsoft.AspNetCore.Authorization;
+          using Microsoft.AspNetCore.Builder;
+          using Microsoft.AspNetCore.DataProtection;
+          using Microsoft.AspNetCore.Hosting;
+          using Microsoft.AspNetCore.Hosting.Server;
+          using Microsoft.AspNetCore.Hosting.Server.Features;
+          using Microsoft.AspNetCore.Identity;
+          using Microsoft.Data.Sqlite;
+          using Microsoft.EntityFrameworkCore;
+          using Microsoft.Extensions.DependencyInjection;
+          using Microsoft.IdentityModel.Tokens;
+          
+          namespace CistaNAS.Tests;
+          
+          public sealed partial class V8OwnerVolumeEndpointTests
+          {
+              [Fact]
+              public async Task QaRealHttpsPdfRestartResidue()
+              {
+                  const long GiB = 1L << 30;
+                  const string volumeName = "media-qa";
+                  const string name = "document-qa.pdf";
+                  const string filePath = "/api/v1/files/" + volumeName + "/" + name;
+                  string fixture = Environment.GetEnvironmentVariable("CISTANAS_PDF_QA_SOURCE") ?? throw new InvalidOperationException();
+                  using var source = File.OpenRead(fixture);
+                  Assert.InRange(source.Length, 400L, 1024L * 1024);
+                  var inputHash = await SHA256.HashDataAsync(source);
+                  var needles = new List<byte[]>();
+                  source.Position = source.Length / 3;
+                  byte[] sample = new byte[48];
+                  await source.ReadExactlyAsync(sample);
+                  needles.Add(sample);
+                  source.Position = 0;
+                  var root = Directory.CreateTempSubdirectory("cista-pdf188-");
+                  try
+                  {
+                      using var cert = CreateLocalCertificate();
+                      byte[] signing = RandomNumberGenerator.GetBytes(32);
+                      const string password = "Synthetic-pdf188-login-password!";
+                      const string account = "media-qa-owner";
+                      const string issuer = "qa-media";
+                      const string audience = "qa-media-app";
+                      var builder = WebApplication.CreateBuilder(new WebApplicationOptions { Args = [] });
+                      builder.Configuration["AllowedHosts"] = "127.0.0.1";
+                      builder.WebHost.ConfigureKestrel(k =>
+                      {
+                          k.Limits.MaxRequestBodySize = 10 * GiB; // Current product limit.
+                          k.Listen(IPAddress.Loopback, 0, l => l.UseHttps(cert));
+                      });
+                      string dbPath = Path.Combine(root.FullName, "catalog.sqlite");
+                      var options = new CistaNasOptions
+                      {
+                          DataRoot = root.FullName,
+                          Database = new DatabaseOptions { Provider = "sqlite", ConnectionString = dbPath },
+                      };
+                      options.Jwt.Issuer = issuer;
+                      options.Jwt.Audience = audience;
+                      options.Jwt.AccessTokenMinutes = 20;
+                      builder.Services.AddSingleton(Microsoft.Extensions.Options.Options.Create(options));
+                      builder.Services.AddSingleton(new JwtSigningKey(signing));
+                      builder.Services.AddCistaNasServices(options);
+                      var cs = new SqliteConnectionStringBuilder { DataSource = dbPath, Pooling = false }.ToString();
+                      builder.Services.ConfigureDbContext<AppDbContext>(o => o.UseSqlite(cs,
+                          s => s.MigrationsAssembly("CistaNAS.Web.Migrations.Sqlite")));
+                      builder.Services.AddDataProtection().UseEphemeralDataProtectionProvider();
+                      builder.Services.AddAuthentication(JwtBearerDefaults.AuthenticationScheme).AddJwtBearer(o =>
+                      {
+                          o.TokenValidationParameters = new TokenValidationParameters
+                          {
+                              ValidIssuer = issuer, ValidAudience = audience, IssuerSigningKey = new SymmetricSecurityKey(signing),
+                              ValidateIssuer = true, ValidateAudience = true, ValidateIssuerSigningKey = true,
+                              ValidateLifetime = true, NameClaimType = ClaimTypes.Name,
+                          };
+                      });
+                      builder.Services.AddAuthorization(o =>
+                      {
+                          o.AddPolicy(CistaAuthorities.VolumeAccess, p => p.RequireAuthenticatedUser()
+                              .AddAuthenticationSchemes(JwtBearerDefaults.AuthenticationScheme)
+                              .AddRequirements(new CistaAuthorizationRequirement(CistaAuthorities.VolumeAccess, "volumeName")));
+                          o.AddPolicy("VolumeAccessByName", p => p.RequireAuthenticatedUser()
+                              .AddAuthenticationSchemes(JwtBearerDefaults.AuthenticationScheme)
+                              .AddRequirements(new CistaAuthorizationRequirement(CistaAuthorities.VolumeAccess, "name")));
+                      });
+                      builder.Services.AddSingleton<IAuthorizationHandler, CistaAuthorizationHandler>();
+                      builder.Services.AddRateLimiter(o =>
+                      {
+                          o.AddPolicy("api", _ => RateLimitPartition.GetNoLimiter("pdf-188"));
+                          o.AddPolicy("auth", _ => RateLimitPartition.GetNoLimiter("pdf-188-auth"));
+                          o.AddPolicy("file-read", _ => RateLimitPartition.GetNoLimiter("pdf-188-file-read"));
+                      });
+                      await using var app = builder.Build();
+                      app.UseRouting();
+                      app.UseAuthentication();
+                      app.UseAuthorization();
+                      app.UseRateLimiter();
+                      app.MapCistaNasApi(app.MapGroup("/api/v1"));
+                      await using (var setup = app.Services.CreateAsyncScope())
+                      {
+                          await setup.ServiceProvider.GetRequiredService<AppDbContext>().Database.MigrateAsync();
+                          var users = setup.ServiceProvider.GetRequiredService<UserManager<ApplicationUser>>();
+                          Assert.True((await users.CreateAsync(new ApplicationUser { UserName = account }, password)).Succeeded);
+                      }
+                      await app.StartAsync();
+                      try
+                      {
+                          var url = new Uri(Assert.Single(app.Services.GetRequiredService<IServer>().Features
+                              .Get<IServerAddressesFeature>()!.Addresses));
+                          using var telemetry = new QaMediaRangeLog(new HttpClientHandler
+                          {
+                              AllowAutoRedirect = false, UseCookies = false, UseProxy = false,
+                              ServerCertificateCustomValidationCallback = (_, peer, _, errors) =>
+                                  peer is not null && (errors & ~SslPolicyErrors.RemoteCertificateChainErrors) == SslPolicyErrors.None
+                                  && CryptographicOperations.FixedTimeEquals(peer.GetCertHash(HashAlgorithmName.SHA256),
+                                      cert.GetCertHash(HashAlgorithmName.SHA256)),
+                          }, filePath);
+                          using var http = new HttpClient(telemetry) { BaseAddress = url, Timeout = TimeSpan.FromMinutes(8) };
+                          string token;
+                          using (var login = await http.PostAsJsonAsync("/api/v1/auth/login", new LoginRequest(account, password)))
+                          {
+                              login.EnsureSuccessStatusCode();
+                              token = Assert.IsType<LoginResponse>(await login.Content.ReadFromJsonAsync<LoginResponse>()).AccessToken;
+                          }
+                          http.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", token);
+                          using (var create = await http.PostAsJsonAsync("/api/v1/volumes/",
+                              new { name = volumeName, password, encrypted = false }))
+                              Assert.Equal(HttpStatusCode.Created, create.StatusCode);
+                          // CreateAsync already mounts the newly created ordinary volume.
+                          using var body = new StreamContent(source, 256 * 1024);
+                          body.Headers.ContentLength = source.Length;
+                          long length = source.Length;
+                          using (var put = await http.PostAsync(filePath, body))
+                              Assert.True(put.IsSuccessStatusCode, $"Upload rejected: {put.StatusCode}, {await put.Content.ReadAsStringAsync()}");
+                          Console.WriteLine($"PDF188_UPLOADED bytes={length} sha={Convert.ToHexString(inputHash)}");
+          
+                          using (var full = await http.GetAsync(filePath, HttpCompletionOption.ResponseHeadersRead))
+                          {
+                              full.EnsureSuccessStatusCode();
+                              using var returned = await full.Content.ReadAsStreamAsync();
+                              Assert.Equal(inputHash, await SHA256.HashDataAsync(returned));
+                          }
+                          Console.WriteLine("PDF188_FULL_SHA_MATCH");
+                          ScanResidue(root.FullName, needles, "before");
+                          string dll = Environment.GetEnvironmentVariable("CISTANAS_PDF_CHILD") ?? throw new InvalidOperationException();
+                          string? prior = null;
+                          for (int retry = 0; retry < 2; retry++)
+                          {
+                              var psi = new ProcessStartInfo("dotnet") { UseShellExecute = false,
+                                  RedirectStandardOutput = true, RedirectStandardError = true };
+                              psi.ArgumentList.Add(dll);
+                              psi.Environment["QA_PDF_ORIGIN"] = url.AbsoluteUri;
+                              psi.Environment["QA_PDF_TOKEN"] = token;
+                              psi.Environment["QA_PDF_CERT"] = Convert.ToHexString(cert.GetCertHash(HashAlgorithmName.SHA256));
+                              using var proc = Process.Start(psi) ?? throw new InvalidOperationException();
+                              var stdout = proc.StandardOutput.ReadToEndAsync();
+                              var stderr = proc.StandardError.ReadToEndAsync();
+                              try { await proc.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(65)); }
+                              catch { if (!proc.HasExited) proc.Kill(entireProcessTree: true); throw; }
+                              string output = await stdout;
+                              _ = await stderr; // Avoid logging raw provider failures.
+                              if (proc.ExitCode != 0) throw new InvalidOperationException("PDF native UI child failed (exit " + proc.ExitCode + ").");
+                              string marker = Assert.Single(output.Split('\n').Where(x => x.StartsWith("PDF188_PAGES "))).Trim();
+                              Console.WriteLine(marker);
+                              if (prior is not null) Assert.Equal(prior, marker);
+                              prior = marker;
+                              ScanResidue(root.FullName, needles, $"process-{retry+1}-closed");
+                          }
+                          Console.WriteLine("PDF188_PASS two separate Win32 client processes, page hashes and scoped cache observation.");
+                      }
+                      finally { await app.StopAsync(); }
+                  }
+                  finally { root.Delete(true); }
+              }
+          
+              private static void ScanResidue(string serverRoot, List<byte[]> needles, string phase)
+              {
+                  string excluded = Path.GetFullPath(serverRoot).TrimEnd(Path.DirectorySeparatorChar)
+                      + Path.DirectorySeparatorChar;
+                  var roots = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { Path.GetTempPath() };
+                  foreach (var area in new[] { Environment.SpecialFolder.LocalApplicationData, Environment.SpecialFolder.ApplicationData })
+                  {
+                      string folder = Environment.GetFolderPath(area);
+                      if (!Directory.Exists(folder)) continue;
+                      foreach (var pattern in new[] { "CistaNAS*", "vlc", "VideoLAN" })
+                          foreach (var candidate in Directory.EnumerateDirectories(folder, pattern, SearchOption.TopDirectoryOnly))
+                              roots.Add(candidate);
+                  }
+                  int checkedFiles = 0;
+                  foreach (var baseDir in roots)
+                  {
+                      var pending = new Stack<string>(); pending.Push(baseDir);
+                      while (pending.TryPop(out var dir))
+                      {
+                          string full = Path.GetFullPath(dir).TrimEnd(Path.DirectorySeparatorChar) + Path.DirectorySeparatorChar;
+                          if (full.StartsWith(excluded, StringComparison.OrdinalIgnoreCase)) continue;
+                          if ((File.GetAttributes(dir) & FileAttributes.ReparsePoint) != 0) continue;
+                          foreach (var child in Directory.EnumerateDirectories(dir)) pending.Push(child);
+                          foreach (var file in Directory.EnumerateFiles(dir))
+                          {
+                              if ((File.GetAttributes(file) & FileAttributes.ReparsePoint) != 0) continue;
+                              try
+                              {
+                                  using var stream = new FileStream(file, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+                                  Assert.InRange(stream.Length, 0, 64L * 1024 * 1024);
+                                  byte[] body = new byte[(int)stream.Length];
+                                  int read = stream.ReadAtLeast(body, body.Length, false);
+                                  foreach(var needle in needles)
+                                      Assert.True(body.AsSpan(0, read).IndexOf(needle) < 0, "Generated media fragment appeared in client-managed storage.");
+                                  checkedFiles++;
+                              }
+                              catch (FileNotFoundException) { }
+                              catch (DirectoryNotFoundException) { }
+                          }
+                      }
+                  }
+                  Console.WriteLine($"PDF188_SCAN phase={phase} checked={checkedFiles} generated_pdf_matches=0");
+                  Assert.Equal(0, checkedFiles);
+              }
+
+              private sealed class QaMediaRangeLog(HttpMessageHandler inner, string filePath) : DelegatingHandler(inner)
+              {
+                  public ConcurrentQueue<(long Start, long Count, int Status)> Ranges { get; } = new();
+                  protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
+                  {
+                      var response = await base.SendAsync(request, ct);
+                      if (request.RequestUri?.AbsolutePath == filePath && request.Headers.Range?.Ranges.SingleOrDefault() is { } range
+                          && range.From is long start && range.To is long end)
+                          Ranges.Enqueue((start, checked(end - start + 1), (int)response.StatusCode));
+                      return response;
+                  }
+              }
+          }
+          '@
+          [IO.File]::WriteAllText((Join-Path $PWD 'CistaNAS.Tests/QaRealHttpsPdfRestartResidue.cs'), $fixtureCode)
+          @'
+          using System.Net.Security;
+          using System.Net.Http.Headers;
+          using System.Security.Cryptography;
+          using Avalonia;
+          using Avalonia.Automation.Peers;
+          using Avalonia.Controls;
+          using Avalonia.Controls.ApplicationLifetimes;
+          using Avalonia.Themes.Fluent;
+          using Avalonia.VisualTree;
+          using CistaNAS.Client.Api;
+          using CistaNAS.Client.Services;
+          using CistaNAS.Client.ViewModels;
+          using CistaNAS.Client.Views;
+          
+          namespace CistaNAS.Viewer.SmokeTests;
+          public sealed class PdfQaApp : Application
+          {
+              [STAThread] public static int Main()
+                  => AppBuilder.Configure<PdfQaApp>().UsePlatformDetect().StartWithClassicDesktopLifetime([]);
+              public override void Initialize() => Styles.Add(new FluentTheme());
+              public override void OnFrameworkInitializationCompleted()
+              {
+                  var desktop=(IClassicDesktopStyleApplicationLifetime)ApplicationLifetime!;
+                  desktop.ShutdownMode=ShutdownMode.OnExplicitShutdown;
+                  var origin=new Uri(Environment.GetEnvironmentVariable("QA_PDF_ORIGIN")!);
+                  if (!origin.IsLoopback || origin.Scheme != "https") throw new InvalidOperationException();
+                  byte[] pin=Convert.FromHexString(Environment.GetEnvironmentVariable("QA_PDF_CERT")!);
+                  // HttpClient must outlive asynchronous Window.Opened.
+                  var http=new HttpClient(new HttpClientHandler { AllowAutoRedirect=false, UseCookies=false, UseProxy=false,
+                      ServerCertificateCustomValidationCallback=(_,cert,_,errors)=> cert is not null
+                          && (errors & ~SslPolicyErrors.RemoteCertificateChainErrors)==SslPolicyErrors.None
+                          && CryptographicOperations.FixedTimeEquals(cert.GetCertHash(HashAlgorithmName.SHA256),pin) }) { BaseAddress=origin };
+                  http.DefaultRequestHeaders.Authorization=new AuthenticationHeaderValue("Bearer",Environment.GetEnvironmentVariable("QA_PDF_TOKEN"));
+                  var model=new FilePreviewViewModel(new RemoteFilePreviewService(new CistaNasApiClient(http),"media-qa",null));
+                  var window=new FilePreviewWindow { DataContext=model };
+                  desktop.MainWindow=window;
+                  window.Opened += async (_,_) =>
+                  {
+                      int code=1;
+                      try
+                      {
+                          using var stop=new CancellationTokenSource(TimeSpan.FromSeconds(40));
+                          async Task Wait(Func<bool> predicate) { while(!predicate()) await Task.Delay(35,stop.Token); }
+                          void Click(string label)
+                          {
+                              var b=window.GetVisualDescendants().OfType<Button>().Single(x=>x.Content is string t && t==label);
+                              if(!b.IsEffectivelyEnabled || !b.IsEffectivelyVisible) throw new InvalidOperationException();
+                              new ButtonAutomationPeer(b).Invoke();
+                          }
+                          async Task<string> Page(int n)
+                          {
+                              await Wait(()=>model.PageLabel==$"{n} / 3" && model.Image is not null
+                                  && window.GetVisualDescendants().OfType<Image>().Any(x=>x.IsEffectivelyVisible && ReferenceEquals(x.Source,model.Image)));
+                              using var stream=new MemoryStream();
+                              model.Image!.Save(stream);
+                              return Convert.ToHexString(SHA256.HashData(stream.ToArray()));
+                          }
+                          await Wait(()=>model.Items.Count==1);
+                          window.GetVisualDescendants().OfType<ListBox>().Single().SelectedIndex=0;
+                          Click("開く");
+                          string one=await Page(1);
+                          Click("次のページ"); string two=await Page(2);
+                          Click("次のページ"); string three=await Page(3);
+                          Click("前のページ"); string again=await Page(2);
+                          if(new[]{one,two,three}.Distinct().Count()!=3 || again!=two) throw new InvalidOperationException();
+                          window.Close();
+                          if(model.Image is not null || model.PageLabel.Length!=0) throw new InvalidOperationException();
+                          Console.WriteLine("PDF188_PAGES "+one+" "+two+" "+three);
+                          code=0;
+                      }
+                      catch(Exception e) { Console.Error.WriteLine(e.GetType().Name); }
+                      finally { if(window.IsVisible) window.Close(); http.Dispose(); desktop.Shutdown(code); }
+                  };
+                  base.OnFrameworkInitializationCompleted();
+              }
+          }
+          '@ | Set-Content -LiteralPath 'CistaNAS.Viewer.SmokeTests/Program.cs' -Encoding utf8
+          dotnet build CistaNAS.Viewer.SmokeTests/CistaNAS.Viewer.SmokeTests.csproj -m:1 -p:BuildInParallel=false
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $child = @(Get-ChildItem 'CistaNAS.Viewer.SmokeTests/bin/Debug/net10.0-windows/win-x64' -Filter 'CistaNAS.Viewer.SmokeTests.dll' -File)
+          if ($child.Count -ne 1) { throw 'Cannot resolve exact PDF test app.' }
+          $env:CISTANAS_PDF_CHILD = $child[0].FullName
+          dotnet build CistaNAS.Tests/CistaNAS.Tests.csproj -m:1 -p:BuildInParallel=false
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $scope = Join-Path $env:RUNNER_TEMP 'cista-pdf188-scoped-temp'
+          New-Item -ItemType Directory -Path $scope -Force | Out-Null
+          $env:TEMP = $scope
+          $env:TMP = $scope
+          dotnet test CistaNAS.Tests/CistaNAS.Tests.csproj --no-build --filter FullyQualifiedName~QaRealHttpsPdfRestartResidue --logger "console;verbosity=detailed" --logger "trx;LogFileName=pdf188.trx" --results-directory artifacts/test-results
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          [xml]$trx = Get-Content -Raw artifacts/test-results/pdf188.trx
+          if ($trx.TestRun.ResultSummary.Counters.passed -ne '1' -or $trx.TestRun.ResultSummary.Counters.notExecuted -ne '0') { throw 'Media test did not execute.' }
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        if: always()
+        with:
+          name: e2e188-isolated-pdf
+          path: artifacts/test-results/pdf188.trx
+          retention-days: 7
