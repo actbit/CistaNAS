@@ -15,6 +15,7 @@ public sealed class VideoPreview : NativeControlHost
 
     public Stream? Input { get => GetValue(InputProperty); set => SetValue(InputProperty, value); }
     internal event Action<string>? PlaybackError;
+    internal bool VerifiedMp4Only { get; set; }
     private IPlatformHandle? _surface;
     private LibVLC? _vlc;
     private MediaPlayer? _player;
@@ -79,6 +80,11 @@ public sealed class VideoPreview : NativeControlHost
             _playingStream = source;
             _mediaInput = new StreamMediaInput(source);
             _media = new Media(_vlc, _mediaInput);
+            if (VerifiedMp4Only)
+            {
+                _media.AddOption(":demux=mp4");
+                _media.AddOption(":no-sub-autodetect-file");
+            }
             if (!_player.Play(_media)) throw new InvalidOperationException("動画を再生できませんでした。");
         }
         catch (Exception ex)

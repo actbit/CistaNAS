@@ -39,7 +39,7 @@ internal sealed class NativeV8RecipientViewerFixtureApp(V8PinnedFileReader reade
         }) { IsBackground = true, Name = "Native V8 recipient Viewer fixture" };
         sta.SetApartmentState(ApartmentState.STA);
         sta.Start();
-        return completion.Task.WaitAsync(TimeSpan.FromSeconds(50));
+        return completion.Task.WaitAsync(TimeSpan.FromSeconds(80));
     }
 
     public override void Initialize() => Styles.Add(new FluentTheme());

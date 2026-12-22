@@ -45,6 +45,10 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           dotnet run --project CistaNAS.Viewer.SmokeTests -c Release -- $clip
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $v8Clip = Join-Path $env:RUNNER_TEMP 'v8-received-smoke.mp4'
+          ffmpeg -hide_banner -loglevel error -y -f lavfi -i 'testsrc2=size=160x90:rate=12' -f lavfi -i 'sine=frequency=440:sample_rate=44100' -t 22 -map_metadata -1 -fflags +bitexact -flags:v +bitexact -flags:a +bitexact -c:v libx264 -pix_fmt yuv420p -g 12 -c:a aac -movflags +faststart $v8Clip
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          "CISTANAS_V8_MP4_FIXTURE=$v8Clip" >> $env:GITHUB_ENV
           $app = Resolve-Path 'CistaNAS.Client/bin/Release/net10.0-windows/win-x64/CistaNAS.Client.exe'
           $image = [Text.Encoding]::UTF8.GetString([IO.File]::ReadAllBytes($app.Path))
           if (-not $image.Contains('8e0f7a12-bfb3-4fe8-b9a5-48fd50a15a9a')) {
