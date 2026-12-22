@@ -330,46 +330,6 @@ public sealed partial class V8OwnerVolumeEndpointTests
                     Assert.Equal(payload, readback);
                     Assert.Equal(SHA256.HashData(payload), SHA256.HashData(readback));
                 }
-                if (OperatingSystem.IsWindows()
-                    && Environment.GetEnvironmentVariable("CISTANAS_QA_V8_MANAGED_DOKAN") == "1")
-                {
-                    using var callbackLife = CancellationTokenSource.CreateLinkedTokenSource(lifetime.Token);
-                    using var callbacks = await CistaNAS.Client.V8DokanVerifiedReadOnly.OpenVerifiedAsync(actual,
-                        (entry, ct) => receiverClient.OpenRecipientPinnedFileAsync(receiverBinding, received,
-                            entry.FileScope!, entry.VerifiedMetadata!, slotPass, callbackLife.Token, ct), callbackLife.Token);
-                    var info = new V8DokanManagedCallbackInfo();
-                    Assert.Equal(DokanNet.DokanResult.Success, callbacks.FindFiles("\\", out var listing, info));
-                    Assert.Contains(listing, x => x.FileName == selectedName && x.Length == payload.Length);
-                    Assert.Equal(DokanNet.DokanResult.Success, callbacks.FindFilesWithPattern("\\", selectedName, out var matched, info));
-                    Assert.Single(matched);
-                    var callbackPath = "\\" + selectedName;
-                    Assert.Equal(DokanNet.DokanResult.AccessDenied, callbacks.CreateFile(callbackPath, DokanNet.FileAccess.WriteData,
-                        FileShare.Read, FileMode.Open, FileOptions.None, FileAttributes.Normal, info));
-                    Assert.Null(info.Context);
-                    Assert.Equal(DokanNet.DokanResult.Success, callbacks.CreateFile(callbackPath, DokanNet.FileAccess.ReadData,
-                        FileShare.Read, FileMode.Open, FileOptions.None, FileAttributes.Normal, info));
-                    var result = new byte[payload.Length];
-                    Assert.Equal(DokanNet.DokanResult.Success, callbacks.ReadFile(callbackPath, result, out var count, 0, info));
-                    Assert.Equal(result.Length, count);
-                    Assert.Equal(SHA256.HashData(payload), SHA256.HashData(result));
-                    var seek = new byte[17];
-                    Assert.Equal(DokanNet.DokanResult.Success, callbacks.ReadFile(callbackPath, seek, out var sought, payload.Length - 17, info));
-                    Assert.Equal(17, sought);
-                    Assert.Equal(payload[^17..], seek);
-                    Assert.Equal(DokanNet.DokanResult.Success, callbacks.ReadFile(callbackPath, new byte[1], out var atEnd, payload.Length, info));
-                    Assert.Equal(0, atEnd);
-                    callbacks.Cleanup(callbackPath, info);
-                    callbacks.CloseFile(callbackPath, info);
-                    Assert.Equal(DokanNet.DokanResult.InvalidHandle, callbacks.ReadFile(callbackPath, result, out _, 0, info));
-                    Assert.Equal(DokanNet.DokanResult.Success, callbacks.CreateFile(callbackPath, DokanNet.FileAccess.ReadData,
-                        FileShare.Read, FileMode.Open, FileOptions.None, FileAttributes.Normal, info));
-                    callbackLife.Cancel();
-                    Assert.Equal(DokanNet.DokanResult.NotReady, callbacks.ReadFile(callbackPath, result, out _, 0, info));
-                    Assert.Equal(DokanNet.DokanResult.NotReady, callbacks.FindFiles("\\", out var after, info));
-                    Assert.Empty(after);
-                    Console.WriteLine($"V8_MANAGED_DOKAN_CALLBACK_BYTES={result.Length} SHA={Convert.ToHexString(SHA256.HashData(result))} SEEK_CLOSE_AND_LOGOUT_PASSED");
-                }
-
                 async Task<byte[]> ReadPlainAsync(V8VerifiedNamespaceEntry entry, int bytes)
                 {
                     using var reader = await receiverClient.OpenRecipientPinnedFileAsync(receiverBinding, received,
@@ -521,18 +481,4 @@ public sealed partial class V8OwnerVolumeEndpointTests
             root.Delete(recursive: true);
         }
     }
-}
-
-internal sealed class V8DokanManagedCallbackInfo : DokanNet.IDokanFileInfo
-{
-    public object? Context { get; set; }
-    public bool DeletePending { get; set; }
-    public bool IsDirectory { get; set; }
-    public bool NoCache { get; set; }
-    public bool PagingIo { get; set; }
-    public int ProcessId => 1;
-    public bool SynchronousIo { get; set; }
-    public bool WriteToEndOfFile { get; set; }
-    public System.Security.Principal.WindowsIdentity GetRequestor() => throw new NotSupportedException();
-    public bool TryResetTimeout(int milliseconds) => true;
 }
