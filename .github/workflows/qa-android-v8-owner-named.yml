@@ -327,8 +327,10 @@ jobs:
           emulator_pid=$!
           for x in {1..90}; do
             if curl -fsS --max-time 2 --cacert "$state/ca.pem" https://localhost:25443/health >/dev/null 2>&1; then break; fi
-            kill -0 "$app_pid"
-            test "$x" -lt 90
+            if ! kill -0 "$app_pid" 2>/dev/null || [ "$x" = 90 ]; then
+              grep -E 'Unhandled exception|Exception:|CS[0-9]|FAIL|failed|critical' "$state/backend.log" | cut -c1-400 | tail -n 16 || true
+              exit 1
+            fi
             sleep 1
           done
           dotnet .android-receiver-fixture/bin/Release/net10.0/CistaNAS.Tests.dll setup "$state"
