@@ -1,0 +1,212 @@
+using System.Diagnostics;
+using System.Runtime.InteropServices;
+using System.Security.Cryptography;
+using CistaNAS.FileSystem.Fuse;
+using CistaNAS.Shared.Crypto.V8;
+using Microsoft.Win32.SafeHandles;
+
+namespace CistaNAS.Fuse.Tests;
+
+[Collection("Linux kernel mounts")]
+public sealed class V8FuseNamedProjectionTests
+{
+    [Fact]
+    public void AliasesAndUncheckedNamespacesFailClosed()
+    {
+        if (!OperatingSystem.IsLinux()) return;
+        using var source = new NamedFiles();
+        string mount = Path.GetTempPath();
+        Assert.Throws<NotSupportedException>(() => new V8FuseNamedProjection(mount, false,
+            source.Bindings, source.Resolve, source.OpenAsync));
+        var first = source.Bindings[0];
+        var second = source.Bindings[1];
+        Assert.Throws<InvalidDataException>(() => source.Create(mount, [first, second with { Path = "LEFT/same.bin" }]));
+        Assert.Throws<InvalidDataException>(() => source.Create(mount, [first, second with { Path = "left" }]));
+        Assert.Throws<InvalidDataException>(() => source.Create(mount, [first, first with { Path = "elsewhere.bin" }]));
+        Assert.Throws<ArgumentException>(() => source.Create(mount, [first with { Path = "left/../same.bin" }]));
+        Assert.Throws<ArgumentException>(() => source.Create(mount, [first with { Path = "left/CON.txt" }]));
+        Assert.Throws<ArgumentException>(() => source.Create(mount, [first with { Path = "left/e\u0301.txt" }]));
+    }
+
+    [Fact]
+    public async Task SwappedFileAndGenerationRollbackNeverReachWriteHandle()
+    {
+        if (!OperatingSystem.IsLinux()) return;
+        using var source = new NamedFiles();
+        var first = source.Bindings[0];
+        var other = source.Bindings[1];
+        var scenario = new V8FuseNamedProjection.VerifiedState(other.MinimumScope, 4);
+        await using var mount = new V8FuseNamedProjection(Path.GetTempPath(), true, source.Bindings,
+            _ => scenario, source.OpenAsync);
+        await Assert.ThrowsAsync<InvalidDataException>(() => mount.OpenAsync(first.Path, true, false, false));
+        scenario = new(first.MinimumScope with { ContentGeneration = 2 }, 4);
+        Assert.Equal(4L, (await mount.GetAttrAsync(first.Path)).Length);
+        scenario = new(first.MinimumScope, 4);
+        await Assert.ThrowsAsync<CistaNAS.FileSystem.E2eeConflictException>(
+            () => mount.OpenAsync(first.Path, true, false, false));
+        await Assert.ThrowsAsync<NotSupportedException>(() => mount.OpenAsync("left/new.bin", true, true, false));
+        Assert.Equal(0, source.OpenCount);
+    }
+
+    [KernelFuseFact]
+    [Trait("Category", "RequiresKernelFuse")]
+    public async Task KernelKeepsEqualLeafNamesInSeparateDirectoriesAcrossOverwriteAndRemount()
+    {
+        using var source = new NamedFiles();
+        var state = Directory.CreateTempSubdirectory("cistanas-v8-named-");
+        var mount = state.CreateSubdirectory("mount");
+        string left = Path.Combine(mount.FullName, "left", "same.bin");
+        string right = Path.Combine(mount.FullName, "right", "same.bin");
+        byte[] leftExpected = [1, 9, 3, 4];
+        byte[] rightExpected = [5, 6, 7, 8];
+        try
+        {
+            await WithMount(async adapter =>
+            {
+                Assert.Equal(new[] { "left", "right" }, Directory.GetDirectories(mount.FullName).Select(Path.GetFileName).Order().ToArray());
+                Assert.Equal("same.bin", Path.GetFileName(Assert.Single(Directory.GetFiles(Path.GetDirectoryName(left)!))));
+                Assert.Equal("same.bin", Path.GetFileName(Assert.Single(Directory.GetFiles(Path.GetDirectoryName(right)!))));
+                Assert.Throws<IOException>(() => File.OpenHandle(Path.Combine(mount.FullName, "left", "new.bin"),
+                    FileMode.CreateNew, FileAccess.Write, FileShare.None));
+                using (var fd = File.OpenHandle(left, FileMode.Open, FileAccess.Write, FileShare.None))
+                {
+                    await RandomAccess.WriteAsync(fd, new byte[] { 9 }, 1);
+                    Assert.Equal(0, NativeFsync(fd));
+                }
+                await WaitRelease(adapter);
+                Assert.Equal(leftExpected, source.Read(0));
+                Assert.Equal(rightExpected, source.Read(1));
+                Assert.Single(source.WrittenIds);
+            });
+            await WithMount(async adapter =>
+            {
+                byte[] actual = await File.ReadAllBytesAsync(left);
+                await WaitRelease(adapter);
+                byte[] unchanged = await File.ReadAllBytesAsync(right);
+                await WaitRelease(adapter);
+                Assert.Equal(leftExpected, actual);
+                Assert.Equal(rightExpected, unchanged);
+                Assert.Equal(SHA256.HashData(leftExpected), SHA256.HashData(actual));
+                Assert.Equal(SHA256.HashData(rightExpected), SHA256.HashData(unchanged));
+                Assert.Single(source.WrittenIds);
+                Console.WriteLine("V8 named fixture remount: two separately bound file IDs, 4 byte SHA matches each; synthetic trusted name map and data.");
+            });
+        }
+        finally
+        {
+            if (await ExecAsync("mountpoint", "-q", mount.FullName) == 32) state.Delete(recursive: true);
+        }
+
+        async Task WithMount(Func<V8FuseNamedProjection, Task> body)
+        {
+            await using var adapter = source.Create(mount.FullName);
+            Task loop = Task.Factory.StartNew(() => LinuxE2eeFuseMountHost.RunWritableForeground(adapter),
+                CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default);
+            try
+            {
+                using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+                while (await ExecAsync("mountpoint", "-q", mount.FullName) != 0)
+                {
+                    if (loop.IsCompleted)
+                    {
+                        await loop;
+                        throw new IOException("Linux FUSE exited before mounting the named fixture.");
+                    }
+                    await Task.Delay(50, timeout.Token);
+                }
+                await body(adapter).WaitAsync(TimeSpan.FromSeconds(20));
+            }
+            finally
+            {
+                if (!loop.IsCompleted)
+                {
+                    Assert.Equal(0, await ExecAsync("fusermount3", "-u", mount.FullName));
+                    await loop.WaitAsync(TimeSpan.FromSeconds(10));
+                }
+            }
+        }
+
+        static async Task WaitRelease(V8FuseNamedProjection adapter)
+        {
+            using var stop = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+            while (adapter.HasActiveHandle) await Task.Delay(10, stop.Token);
+        }
+    }
+
+    private sealed class NamedFiles : IDisposable
+    {
+        private readonly object _gate = new();
+        private readonly CancellationTokenSource _login = new();
+        private readonly Dictionary<Guid, (V8PinnedReadScope Scope, byte[] Bytes)> _state = new();
+        private int _opens;
+        internal List<Guid> WrittenIds { get; } = [];
+        internal int OpenCount => Volatile.Read(ref _opens);
+        internal V8FuseNamedProjection.Binding[] Bindings { get; }
+
+        internal NamedFiles()
+        {
+            Guid deployment = Guid.NewGuid(), volume = Guid.NewGuid();
+            V8PinnedReadScope left = new(new(deployment, volume, Guid.NewGuid(), 1), 1);
+            V8PinnedReadScope right = new(new(deployment, volume, Guid.NewGuid(), 1), 1);
+            Bindings = [new("left/same.bin", left), new("right/same.bin", right)];
+            _state[left.File.FileId] = (left, [1, 2, 3, 4]);
+            _state[right.File.FileId] = (right, [5, 6, 7, 8]);
+        }
+
+        internal V8FuseNamedProjection Create(string root, V8FuseNamedProjection.Binding[]? bindings = null)
+            => new(root, true, bindings ?? Bindings, Resolve, OpenAsync);
+
+        internal V8FuseNamedProjection.VerifiedState? Resolve(V8FuseNamedProjection.Binding name)
+        {
+            lock (_gate) return _state.TryGetValue(name.MinimumScope.File.FileId, out var result)
+                ? new(result.Scope, result.Bytes.LongLength) : null;
+        }
+
+        internal Task<V8FuseWriteCoordinator> OpenAsync(V8FuseNamedProjection.VerifiedState target, CancellationToken ct)
+        {
+            ct.ThrowIfCancellationRequested();
+            lock (_gate)
+            {
+                Guid id = target.Scope.File.FileId;
+                var current = _state[id];
+                Assert.Equal(current.Scope, target.Scope);
+                Interlocked.Increment(ref _opens);
+                return Task.FromResult(new V8FuseWriteCoordinator(16, current.Bytes, current.Scope.ContentGeneration,
+                    _login.Token, (image, expected, _, _) =>
+                    {
+                        byte[] frozen = image.ToArray();
+                        return Task.FromResult<Func<CancellationToken, Task<long>>>(stop =>
+                        {
+                            stop.ThrowIfCancellationRequested();
+                            lock (_gate)
+                            {
+                                Assert.Equal(expected, _state[id].Scope.ContentGeneration);
+                                _state[id] = (_state[id].Scope with { ContentGeneration = expected + 1 }, frozen);
+                                WrittenIds.Add(id);
+                                return Task.FromResult(expected + 1);
+                            }
+                        });
+                    }));
+            }
+        }
+
+        internal byte[] Read(int ordinal)
+        {
+            lock (_gate) return _state[Bindings[ordinal].MinimumScope.File.FileId].Bytes.ToArray();
+        }
+
+        public void Dispose() => _login.Dispose();
+    }
+
+    [DllImport("libc", EntryPoint = "fsync", SetLastError = true)]
+    private static extern int NativeFsync(SafeFileHandle fd);
+
+    private static async Task<int> ExecAsync(string executable, params string[] args)
+    {
+        var start = new ProcessStartInfo(executable) { UseShellExecute = false };
+        foreach (string arg in args) start.ArgumentList.Add(arg);
+        using var process = Process.Start(start) ?? throw new IOException("Could not start the fixture command.");
+        await process.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(5));
+        return process.ExitCode;
+    }
+}

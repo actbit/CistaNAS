@@ -10,7 +10,7 @@ internal static class NativeV8OwnerSaveFixture
 {
     public static async Task<Guid> RunAsync(Window owner, Uri origin, string ownerToken, Func<HttpMessageHandler> newHandler,
         Func<CistaNasV8SigningIdentityClient, Task<(V8OwnerVolumesSession Login, V8OwnOwnerVolume Volume)>> prepare,
-        string sourcePath, string volumePassword)
+        string sourcePath, string volumePassword, string communicationPassword)
     {
         using var handler = new LoseCommitReply(newHandler());
         using var client = new CistaNasV8SigningIdentityClient(origin, ownerToken, handler);
@@ -42,11 +42,12 @@ internal static class NativeV8OwnerSaveFixture
         var closed = dialog.ShowDialog(owner);
         try
         {
-            var file = await result.Task.WaitAsync(TimeSpan.FromSeconds(24));
+            var file = await result.Task.WaitAsync(TimeSpan.FromSeconds(40));
             await closed.WaitAsync(TimeSpan.FromSeconds(3));
             Assert.False(dialog.IsVisible);
             Assert.Empty(Find<SelectableTextBlock>("Prepared").Text ?? "");
             Assert.Empty(Find<TextBox>("VolumePassword").Text ?? "");
+            Assert.Empty(Find<TextBox>("SigningPassword").Text ?? "");
             return file;
         }
         finally { if (dialog.IsVisible) dialog.Close(); }
@@ -65,7 +66,7 @@ internal static class NativeV8OwnerSaveFixture
             var prepared = Find<SelectableTextBlock>("Prepared");
             Assert.Equal('*', password.PasswordChar);
             Assert.False(send.IsEnabled);
-            using var stop = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+            using var stop = new CancellationTokenSource(TimeSpan.FromSeconds(35));
             async Task Click(Button button, Func<bool> finished)
             {
                 button.BringIntoView();
@@ -94,7 +95,22 @@ internal static class NativeV8OwnerSaveFixture
             Assert.Equal(2, handler.Chunks);
             Assert.False(pick.IsEnabled);
 
-            await Click(retry, () => status.Text?.Contains("保存を確認", StringComparison.Ordinal) == true);
+            await Click(retry, () => status.Text?.Contains("署名は未確認", StringComparison.Ordinal) == true);
+            var signer = Find<TextBox>("SigningPassword");
+            var proof = Find<Button>("PublishProof");
+            Assert.Equal('*', signer.PasswordChar);
+            Assert.False(pick.IsEnabled);
+            signer.Text = "incorrect-communication-password";
+            await Click(proof, () => status.Text?.Contains("署名用パスワードを確認", StringComparison.Ordinal) == true);
+            Assert.Empty(signer.Text ?? "");
+            Assert.Equal(0, handler.Proofs);
+            signer.Text = communicationPassword;
+            await Click(proof, () => status.Text?.Contains("同じ署名だけ", StringComparison.Ordinal) == true);
+            Assert.False(signer.IsVisible);
+            Assert.Empty(signer.Text ?? "");
+            Assert.Equal(1, handler.Proofs);
+            await Click(proof, () => status.Text?.Contains("共有用署名の保存を確認", StringComparison.Ordinal) == true);
+            Assert.Equal(2, handler.Proofs);
             Assert.Equal(2, handler.Commits);
             Assert.Equal(1, handler.Admissions);
             Assert.Equal(2, handler.Chunks);
@@ -114,10 +130,26 @@ internal static class NativeV8OwnerSaveFixture
         public int WriteRequests => Admissions + Chunks + Commits;
         public Guid? FileId { get; private set; }
         private byte[]? _firstCommit;
+        private byte[]? _firstProof;
+        public int Proofs { get; private set; }
 
         protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
         {
             string? path = request.RequestUri?.AbsolutePath;
+            if (request.Method == HttpMethod.Put && path?.EndsWith("/owner-proof", StringComparison.Ordinal) == true)
+            {
+                byte[] proof = await request.Content!.ReadAsByteArrayAsync(ct);
+                var receipt = await base.SendAsync(request, ct);
+                Assert.Equal(HttpStatusCode.NoContent, receipt.StatusCode);
+                if (++Proofs == 1)
+                {
+                    _firstProof = proof;
+                    receipt.Dispose();
+                    throw new HttpRequestException("Synthetic reply loss after the real proof write.");
+                }
+                Assert.Equal(_firstProof, proof);
+                return receipt;
+            }
             if (path?.Contains("/saves/", StringComparison.Ordinal) != true) return await base.SendAsync(request, ct);
             if (path.EndsWith("/admission", StringComparison.Ordinal)) Interlocked.Increment(ref _admissions);
             if (path.Contains("/chunks/", StringComparison.Ordinal)) Interlocked.Increment(ref _chunks);
