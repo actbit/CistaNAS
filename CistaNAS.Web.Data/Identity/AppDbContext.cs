@@ -27,7 +27,6 @@ public sealed class AppDbContext : IdentityDbContext<ApplicationUser, Applicatio
         V8NamespaceFileTombstoneRecord.Configure(builder);
         V8SaveOperationReceipt.Configure(builder);
         V8UploadAdmissionRecord.Configure(builder);
-        V8TerminalUploadAdmissionRecord.Configure(builder);
         V8SequentialAdmissionRecord.Configure(builder);
         V8SigningIdentityRecord.Configure(builder);
         V8PasswordVaultRecord.Configure(builder);
