@@ -85,6 +85,18 @@ public partial class V8ReceiverSlotsView : UserControl
         });
     }
 
+    private async void OpenPdfClick(object? sender, RoutedEventArgs e)
+    {
+        if (DataContext is not V8ReceiverSlotsViewModel model) return;
+        if (!OperatingSystem.IsAndroidVersionAtLeast(26))
+        {
+            model.ClearReceivedPreviewCommand.Execute(null);
+            model.ReceivedPreviewStatus = "アプリ内PDF表示にはAndroid 8以降が必要です。";
+            return;
+        }
+        await model.OpenReceivedPdfAsync();
+    }
+
     private async void ExportQrClick(object? sender, RoutedEventArgs e)
     {
         if (DataContext is V8ReceiverSlotsViewModel model)

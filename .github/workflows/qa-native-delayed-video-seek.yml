@@ -11,20 +11,21 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          ref: 6201c8d499711e827563f1d63a2d65bfcadcbcae
+          ref: fb3b1bf2407a02ee28c0cebf355976bbb91a4fc8
           persist-credentials: false
       - uses: actions/setup-dotnet@a98b56852c35b8e3190ac28c8c2271da59106c68
         with:
           global-json-file: global.json
       - name: Hosted native display and ordinary video fixture tools
-        run: sudo apt-get update -qq && sudo apt-get install -y xvfb libgtk-3-0t64 ffmpeg libvlc5 vlc-plugin-base vlc-plugin-video-output
+        run: sudo apt-get update -qq && sudo apt-get install -y xvfb libgtk-3-0t64 ffmpeg libvlc-dev vlc-plugin-base vlc-plugin-video-output
       - name: Verify last native seek while synthetic video ranges are delayed
         shell: bash
         run: |
           set -euo pipefail
           umask 077
-          test "$(git rev-parse HEAD)" = "6201c8d499711e827563f1d63a2d65bfcadcbcae"
-          test "$(git rev-parse HEAD^{tree})" = "a42ce521b6063113273b1b54c3cd6a343b810795"
+          test "$(git rev-parse HEAD)" = "fb3b1bf2407a02ee28c0cebf355976bbb91a4fc8"
+          test "$(git rev-parse HEAD^{tree})" = "45ae34cf353ff8d6763322979d1b86b021e2d0b6"
+          python3 -c 'import ctypes; ctypes.CDLL("libvlc.so")'
           fixture=$(mktemp -d "$RUNNER_TEMP/qa-native-pdf-XXXXXX")
           ffmpeg -v error -f lavfi -i testsrc2=size=640x360:rate=25 -t 45 -an -c:v libx264 -preset ultrafast -crf 16 -g 25 -pix_fmt yuv420p -movflags +faststart "$fixture/seek.mp4"
           test "$(stat -c %s "$fixture/seek.mp4")" -gt 2097152
