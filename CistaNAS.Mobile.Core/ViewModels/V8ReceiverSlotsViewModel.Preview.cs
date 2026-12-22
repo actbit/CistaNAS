@@ -95,7 +95,9 @@ public sealed partial class V8ReceiverSlotsViewModel
             }
             if (password.Length == 0) throw new InvalidDataException();
             var hint = new CistaNasV8SigningIdentityClient.V8ReceivedFileHint(selected.FileId, selected.Generation);
-            using var reader = await discovery.OpenCertifiedVolumeFileAsync(volume, owner, hint, password, stop.Token)
+            using var reader = (selected.VerifiedName is { } name
+                ? await discovery.OpenCertifiedNamedVolumeFileAsync(volume, owner, name, selected.CatalogRevision, password, stop.Token)
+                : await discovery.OpenCertifiedVolumeFileAsync(volume, owner, hint, password, stop.Token))
                 ?? throw new InvalidDataException();
             CryptographicOperations.ZeroMemory(password);
             if (reader.Length > (decode is null ? ReceivedPreviewLimit : ReceivedImageLimit))
