@@ -118,7 +118,7 @@ internal sealed class NormalReceivedGui(string rootPath) : Application
         await Wait(()=>t.IsEffectivelyVisible,"second ordinary open");
         await vm.LogoutCommand.ExecuteAsync(null);
         await Wait(()=>!d.IsVisible&&!vm.IsLoggedIn,"logout closed modal");
-        Check(string.IsNullOrEmpty(t.Text)&&f.Items.Count==0&&string.IsNullOrEmpty(Field("PreviewPassword").Text),"logout removed names and text");
+        Check(t.Source is null&&f.Items.Count==0&&string.IsNullOrEmpty(Field("PreviewPassword").Text),"logout removed names and image");
         Console.WriteLine($"V8_MAIN_RECEIVED_IMAGE_REAL_GUI platform={(OperatingSystem.IsMacOS()?"macOS":"Linux-X11")} dimensions=16x9 manual-verified-image-open-selection-and-logout");
     }
 }
