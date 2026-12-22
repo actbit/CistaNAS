@@ -94,8 +94,7 @@ internal static class V8LocalDocumentExport
             cancel.ThrowIfCancellationRequested();
             return Result.Saved;
         }
-        catch (Exception ex) when (ex is IOException or InvalidDataException or OperationCanceledException or ArgumentException
-            or UnauthorizedAccessException or Java.Lang.Exception or InvalidOperationException)
+        catch (Exception ex)
         {
             if (created is not null)
             {
