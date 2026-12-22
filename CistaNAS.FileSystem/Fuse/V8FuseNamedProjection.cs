@@ -30,6 +30,7 @@ internal sealed class V8FuseNamedProjection : ILinuxFuseBackend, IAsyncDisposabl
     private readonly Func<Binding, CancellationToken, Task>? _unlinkRoot;
     internal sealed record NewFile(V8FileDekContext File, V8FuseWriteCoordinator Writer);
     private readonly Func<VerifiedState, CancellationToken, Task<V8FuseWriteCoordinator>> _open;
+    private readonly Func<VerifiedState, CancellationToken, Task<V8PinnedFileReader>>? _openRead;
     private volatile OpenHandle? _active;
     private ulong _next;
     private bool _disposed;
@@ -43,7 +44,8 @@ internal sealed class V8FuseNamedProjection : ILinuxFuseBackend, IAsyncDisposabl
         Func<Binding, string, CancellationToken, Task>? renameRoot = null, Func<Binding, CancellationToken, Task>? unlinkRoot = null,
         Func<string, string, CancellationToken, Task<NewFile>>? createChild = null,
         Func<string, string, CancellationToken, Task>? mkdirChild = null,
-        Func<string, string, CancellationToken, Task<NewFile>>? createDeeper = null)
+        Func<string, string, CancellationToken, Task<NewFile>>? createDeeper = null,
+        Func<VerifiedState, CancellationToken, Task<V8PinnedFileReader>>? openRead = null)
     {
         if (!explicitIsolatedDirectIo || !OperatingSystem.IsLinux() || !Path.IsPathFullyQualified(privateMountPoint))
             throw new NotSupportedException("Named V8 projection is limited to an expressly private Linux fixture.");
@@ -58,6 +60,7 @@ internal sealed class V8FuseNamedProjection : ILinuxFuseBackend, IAsyncDisposabl
         _unlinkRoot = unlinkRoot;
         _getVerifiedState = getVerifiedState ?? throw new ArgumentNullException(nameof(getVerifiedState));
         _open = open ?? throw new ArgumentNullException(nameof(open));
+        _openRead = openRead;
         if (independentlyAuthenticatedNames.Count > MaxFiles
             || independentlyAuthenticatedNames.Count == 0 && createRoot is null && mkdirRoot is null
                 && authenticatedDirectories is not { Count: > 0 }
@@ -118,6 +121,7 @@ internal sealed class V8FuseNamedProjection : ILinuxFuseBackend, IAsyncDisposabl
 
     public E2eeFuseMountOptions Options { get; }
     internal bool HasActiveHandle => _active is not null;
+    internal int RetainedAuthenticatedCacheBytes => _active?.ReadOnly?.RetainedAuthenticatedCacheBytes ?? 0;
 
     public Task<E2eeFuseStat> GetAttrAsync(string path, CancellationToken ct = default)
     {
@@ -132,7 +136,7 @@ internal sealed class V8FuseNamedProjection : ILinuxFuseBackend, IAsyncDisposabl
     public E2eeFuseStat GetOpenFileAttr(ulong handle)
     {
         var active = Get(handle);
-        return Stat(active.Path, false, active.File.GetLengthAsync().GetAwaiter().GetResult());
+        return Stat(active.Path, false, active.ReadOnly?.Length ?? active.Writer!.GetLengthAsync().GetAwaiter().GetResult());
     }
 
     public Task<IReadOnlyList<E2eeFuseDirectoryEntry>> ReadDirAsync(string path, CancellationToken ct = default)
@@ -186,6 +190,19 @@ internal sealed class V8FuseNamedProjection : ILinuxFuseBackend, IAsyncDisposabl
                     if (_files.Count >= MaxFiles) throw new V8FuseWriteLimitException();
                 }
             }
+            // A verified read open obtains only the pinned descriptor. It must
+            // never materialize the baseline or acquire an owner save coordinator.
+            if (exists && !write && !create && _openRead is not null)
+            {
+                var reader = await _openRead(Resolve(name), ct);
+                try
+                {
+                    ct.ThrowIfCancellationRequested();
+                    _loginLifetime.ThrowIfCancellationRequested();
+                    return (_active = new(++_next, name, false, null, null, reader)).Id;
+                }
+                catch { reader.Dispose(); throw; }
+            }
             V8FileDekContext? created = null;
             V8FuseWriteCoordinator opened;
             if (!exists && create)
@@ -210,7 +227,11 @@ internal sealed class V8FuseNamedProjection : ILinuxFuseBackend, IAsyncDisposabl
     }
 
     public Task<int> ReadAsync(ulong handle, Memory<byte> buffer, long offset, CancellationToken ct = default)
-        => Get(handle).File.ReadAsync(buffer, offset, ct);
+    {
+        var active = Get(handle);
+        return active.ReadOnly is { } reader ? reader.ReadAsync(offset, buffer, ct).AsTask()
+            : active.Writer!.ReadAsync(buffer, offset, ct);
+    }
     public Task WriteAsync(ulong handle, ReadOnlyMemory<byte> buffer, long offset, CancellationToken ct = default)
         => RequireWrite(handle).WriteAsync(buffer, offset, ct);
     public Task TruncateAsync(ulong handle, long length, CancellationToken ct = default)
@@ -221,7 +242,7 @@ internal sealed class V8FuseNamedProjection : ILinuxFuseBackend, IAsyncDisposabl
     {
         var active = Get(handle);
         if (!active.Write) return;
-        long generation = await active.File.FlushAsync(ct);
+        long generation = await active.Writer!.FlushAsync(ct);
         if (active.NewIdentity is { } file)
         {
             if (generation < 1) throw new InvalidDataException("A new path requires a confirmed generation.");
@@ -246,7 +267,8 @@ internal sealed class V8FuseNamedProjection : ILinuxFuseBackend, IAsyncDisposabl
         {
             if (_active is not { } value || value.Id != handle) return;
             _active = null;
-            await value.File.DisposeAsync();
+            if (value.ReadOnly is { } reader) reader.Dispose();
+            if (value.Writer is { } writer) await writer.DisposeAsync();
         }
         finally { _lifecycle.Release(); }
     }
@@ -259,7 +281,8 @@ internal sealed class V8FuseNamedProjection : ILinuxFuseBackend, IAsyncDisposabl
             _disposed = true;
             if (_active is not { } value) return;
             _active = null;
-            await value.File.DisposeAsync();
+            if (value.ReadOnly is { } reader) reader.Dispose();
+            if (value.Writer is { } writer) await writer.DisposeAsync();
         }
         finally { _lifecycle.Release(); }
     }
@@ -365,7 +388,7 @@ internal sealed class V8FuseNamedProjection : ILinuxFuseBackend, IAsyncDisposabl
             var state = _getVerifiedState(entry) ?? throw new FileNotFoundException();
             if (state.Scope?.File != entry.MinimumScope.File
                 || state.Scope.ContentGeneration < entry.MinimumScope.ContentGeneration
-                || state.Length is < 0 or > V8FuseOwnerWriteBinding.MaxPlaintextBytes)
+                || state.Length < 0 || _openRead is null && state.Length > V8FuseOwnerWriteBinding.MaxPlaintextBytes)
                 throw new InvalidDataException("The independently verified file no longer matches the name binding.");
             if (_seen.TryGetValue(path, out var prior)
                 && (state.Scope.ContentGeneration < prior.Scope.ContentGeneration
@@ -382,7 +405,7 @@ internal sealed class V8FuseNamedProjection : ILinuxFuseBackend, IAsyncDisposabl
         return _active is { } selected && selected.Id == handle ? selected : throw new IOException("Unknown fixture handle.");
     }
     private V8FuseWriteCoordinator RequireWrite(ulong handle)
-        => Get(handle) is { Write: true } selected ? selected.File : throw new UnauthorizedAccessException();
+        => Get(handle) is { Write: true, Writer: { } writer } ? writer : throw new UnauthorizedAccessException();
 
     private static string Validate(string path)
     {
@@ -416,5 +439,6 @@ internal sealed class V8FuseNamedProjection : ILinuxFuseBackend, IAsyncDisposabl
         => new("/" + name, directory, length, DateTimeOffset.UnixEpoch, DateTimeOffset.UnixEpoch,
             directory ? 0x41C0u : 0x8180u);
 
-    private sealed record OpenHandle(ulong Id, string Path, bool Write, V8FuseWriteCoordinator File, V8FileDekContext? NewIdentity);
+    private sealed record OpenHandle(ulong Id, string Path, bool Write, V8FuseWriteCoordinator? Writer,
+        V8FileDekContext? NewIdentity, V8PinnedFileReader? ReadOnly = null);
 }

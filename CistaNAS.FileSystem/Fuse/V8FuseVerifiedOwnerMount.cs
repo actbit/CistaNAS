@@ -60,8 +60,6 @@ internal sealed class V8FuseVerifiedOwnerMount(
             foreach (var entry in fileEntries)
             {
                 using var verified = await ReadDescriptor(entry, starting.Token);
-                if (verified.Length > V8FuseOwnerWriteBinding.MaxPlaintextBytes)
-                    throw new V8FuseWriteLimitException();
                 cache[verified.Scope.File.FileId] = new(verified.Scope, verified.Length);
             }
             var bindings = fileEntries.Select(x => new V8FuseNamedProjection.Binding(x.RelativePath, x.FileScope!)).ToArray();
@@ -74,16 +72,18 @@ internal sealed class V8FuseVerifiedOwnerMount(
                 allowRootUnlink ? UnlinkRootAsync : null,
                 allowRootChildCreate ? CreateChildAsync : null,
                 allowRootChildMkdir ? MkdirChildAsync : null,
-                allowDeeperFileCreate ? CreateDeeperAsync : null), group, logout);
+                allowDeeperFileCreate ? CreateDeeperAsync : null,
+                openRead: (prior, token) => OpenPinnedReadAsync(prior, token, allowAuthenticatedRamCache: true)), group, logout);
 
             async Task<V8VerifiedNamespace> RequireSnapshot(long minimum, CancellationToken token)
                 => await client.ListVerifiedOwnerNamespaceAsync(owner, pinnedOwner, scope.VolumeId, scope.KeyEpoch,
                     group, loginLifetime, minimum, token)
                     ?? throw new InvalidDataException("The verified namespace is unavailable.");
 
-            Task<V8PinnedFileReader> ReadDescriptor(V8VerifiedNamespaceEntry entry, CancellationToken token)
+            Task<V8PinnedFileReader> ReadDescriptor(V8VerifiedNamespaceEntry entry, CancellationToken token,
+                bool allowAuthenticatedRamCache = false)
                 => client.OpenVerifiedOwnerPinnedFileAsync(owner, entry.FileScope!, entry.VerifiedMetadata!,
-                    group, loginLifetime, token);
+                    group, loginLifetime, token, allowAuthenticatedRamCache);
 
             async Task UnlinkRootAsync(V8FuseNamedProjection.Binding binding, CancellationToken token)
             {
@@ -229,7 +229,8 @@ internal sealed class V8FuseVerifiedOwnerMount(
                 return new(file, writer);
             }
 
-            async Task<V8FuseWriteCoordinator> OpenFileAsync(V8FuseNamedProjection.VerifiedState prior, CancellationToken token)
+            async Task<(V8VerifiedNamespaceEntry Entry, V8PinnedReadScope Scope)> LatestEntryAsync(
+                V8FuseNamedProjection.VerifiedState prior, CancellationToken token)
             {
                 var latest = await RequireSnapshot(Volatile.Read(ref minimumRevision), token);
                 Interlocked.Exchange(ref minimumRevision, latest.CatalogRevision);
@@ -238,14 +239,33 @@ internal sealed class V8FuseVerifiedOwnerMount(
                     && x.RelativePath == paths[fileId]);
                 if (entry?.FileScope is not { } current || current.ContentGeneration < prior.Scope.ContentGeneration)
                     throw new E2eeConflictException("The authenticated name changed; unmount and reopen.");
-                using var verified = await ReadDescriptor(entry, token);
-                if (current == prior.Scope && verified.Length != prior.Length)
-                    throw new InvalidDataException("An authenticated file generation changed length.");
-                var writer = await V8FuseOwnerWriteBinding.OpenIsolatedAsync(true, client, owner, volume, current, verified,
+                return (entry, current);
+            }
+
+            async Task<V8PinnedFileReader> OpenPinnedReadAsync(V8FuseNamedProjection.VerifiedState prior, CancellationToken token,
+                bool allowAuthenticatedRamCache = false)
+            {
+                var (entry, current) = await LatestEntryAsync(prior, token);
+                var reader = await ReadDescriptor(entry, token, allowAuthenticatedRamCache);
+                try
+                {
+                    if (current == prior.Scope && reader.Length != prior.Length)
+                        throw new InvalidDataException("An authenticated file generation changed length.");
+                    cache[current.File.FileId] = new(current, reader.Length);
+                    return reader;
+                }
+                catch { reader.Dispose(); throw; }
+            }
+
+            async Task<V8FuseWriteCoordinator> OpenFileAsync(V8FuseNamedProjection.VerifiedState prior, CancellationToken token)
+            {
+                using var verified = await OpenPinnedReadAsync(prior, token);
+                var current = verified.Scope;
+                if (verified.Length > V8FuseOwnerWriteBinding.MaxPlaintextBytes)
+                    throw new V8FuseWriteLimitException();
+                return await V8FuseOwnerWriteBinding.OpenIsolatedAsync(true, client, owner, volume, current, verified,
                     readOwnedVolumePassword, loginLifetime, token, readOwnedCommunicationPassword,
-                    (generation, length) => cache[fileId] = new(new(current.File, generation), length));
-                cache[fileId] = new(current, verified.Length);
-                return writer;
+                    (generation, length) => cache[current.File.FileId] = new(new(current.File, generation), length));
             }
         }
         catch { logout.Dispose(); CryptographicOperations.ZeroMemory(group); throw; }
