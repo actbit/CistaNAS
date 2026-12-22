@@ -38,7 +38,7 @@ public sealed class V8SignedNamespaceRestoreTests
         const string owner = "qa-snapshot-owner";
         string? container = pg ? Environment.GetEnvironmentVariable("CISTANAS_QA_PAIRED_PG_CONTAINER") : null;
         if (pg) Assert.Matches("^[0-9a-f]{12,64}$", container!);
-        string SqlitePath(string phase) => !pg && (phase is "one" or "unlink_before" or "unlink_after")
+        string SqlitePath(string phase) => !pg && (phase is "one" or "unlink_before" or "unlink_after" or "nested_empty")
             ? Path.Combine(root.FullName, "restore-" + phase, V8QuiescedLocalPair.DatabaseFile)
             : Path.Combine(root.FullName, phase + ".sqlite");
         string DbName(string phase) => "backup_" + phase;
@@ -327,7 +327,7 @@ public sealed class V8SignedNamespaceRestoreTests
                 Console.WriteLine($"V8_UNLINK_PAIRED_{(pg ? "PG" : "SQLITE")}_GUARD_SHA {Convert.ToHexString(SHA256.HashData(g2))}");
 
                 var replacement = new V8FileDekContext(deployment, volume, Guid.NewGuid(), 1);
-                await CommitAsync(fresh, replacement, 0, g1, "unlink-candidate.bin");
+                var replacementManifest = await CommitAsync(fresh, replacement, 0, g1, "unlink-candidate.bin");
                 var recreated = Assert.IsType<V8NamespaceSnapshot>(await new V8NamespaceReadService(fresh, srcObjects)
                     .ListAsync(deployment, volume, 1, owner, null, default));
                 var entry = Assert.Single(V8NamespaceProjection.Open(recreated, deployment, volume, 1, pin, enrollment.Card, group)
@@ -337,6 +337,40 @@ public sealed class V8SignedNamespaceRestoreTests
                 Assert.Equal(8L, recreated.CatalogRevision);
                 Console.WriteLine($"V8_UNLINK_{(pg ? "PG" : "SQLITE")}_ATOMIC_ROLLBACK_REPLAY_RETAINED_OBJECTS");
                 Console.WriteLine($"V8_UNLINK_{(pg ? "PG" : "SQLITE")}_VISIBLE_AND_FENCES_OLD_ID");
+
+                Guid parentNode = Guid.NewGuid(), childNode = Guid.NewGuid();
+                var parent = V8NamespaceRecords.Seal("nested-dir-parent", group,
+                    new(deployment, volume, parentNode, null, null, 1, 1, 0, parentNode), pin, phrase, enrollment.Salt, 1);
+                var child = V8NamespaceRecords.Seal("nested-dir-empty", group,
+                    new(deployment, volume, childNode, parentNode, null, 1, 1, 0, childNode), pin, phrase, enrollment.Salt, 1);
+                var directories = new V8NamespaceDirectoryStore(fresh);
+                Assert.Equal(V8DescriptorWriteResult.Written, await directories.CreateRootAsync(deployment, volume, 1, owner, parent));
+                Assert.Equal(V8DescriptorWriteResult.Written, await directories.CreateRootChildAsync(deployment, volume, 1, owner, child));
+                Assert.Equal(V8DescriptorWriteResult.AlreadyWritten, await directories.CreateRootChildAsync(deployment, volume, 1, owner, child));
+
+                LocalStorageProvider nestedFiles;
+                if (pg)
+                {
+                    nestedFiles = Provider("objects-nested-dir");
+                    await BackupRestoreAsync("nested_empty");
+                    await CopyObjectsAsync(nestedFiles, (main, latest), (empty, emptyManifest),
+                        (retired, retained), (replacement, replacementManifest));
+                }
+                else nestedFiles = await CaptureAndRestoreSqlitePairAsync("nested_empty", 10);
+                await using var independentlyRestored = Open("nested_empty");
+                var verifiedNested = await V8PairedSnapshotVerifier.VerifySignedNamespaceAsync(independentlyRestored,
+                    nestedFiles, new(deployment, volume, 1, 10), pin);
+                Assert.Equal((2, 1, 1, 1), (verifiedNested.ImmutableRootDirectories, verifiedNested.ImmutableChildDirectories,
+                    verifiedNested.TerminalUnlinks, verifiedNested.RootFileRenames));
+                var nesting = Assert.IsType<V8NamespaceSnapshot>(await new V8NamespaceReadService(independentlyRestored, nestedFiles)
+                    .ListAsync(deployment, volume, 1, owner, null, default));
+                var listedNested = V8NamespaceProjection.Open(nesting, deployment, volume, 1, pin, enrollment.Card, group);
+                const string nested = "nested-dir-parent/nested-dir-empty";
+                Assert.Null(Assert.Single(listedNested.Entries.Where(e => e.RelativePath == nested)).FileScope);
+                Assert.DoesNotContain(listedNested.Entries, e => e.RelativePath.StartsWith(nested + "/", StringComparison.Ordinal));
+                await OpenPairAsync(independentlyRestored, nestedFiles, g2, 2, "renamed-survey.bin");
+                Console.WriteLine($"V8_PAIRED_NESTED_MKDIR_{(pg ? "PG" : "SQLITE")}_EMPTY_GUARD_SHA {Convert.ToHexString(SHA256.HashData(g2))}");
+
             }
             Console.WriteLine($"V8_PAIR_RESTORE_{(pg ? "PG" : "SQLITE")}_37_SHA {Convert.ToHexString(SHA256.HashData(g1))}");
             Console.WriteLine($"V8_PAIR_RESTORE_{(pg ? "PG" : "SQLITE")}_4133_SHA {Convert.ToHexString(SHA256.HashData(g2))}");
