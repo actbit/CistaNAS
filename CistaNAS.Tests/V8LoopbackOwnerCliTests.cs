@@ -1,3 +1,4 @@
+using CistaNAS.FileSystem.Fuse;
 using Microsoft.Data.Sqlite;
 using System.Security.Cryptography;
 using System.Text.Json;
@@ -48,6 +49,7 @@ public sealed class V8LoopbackOwnerCliTests
             || File.Exists("/dev/fuse") && Path.IsPathFullyQualified(cli) && File.Exists(cli)));
         string? realWeb = Environment.GetEnvironmentVariable("CISTANAS_QA_V8_PROGRAM_DLL");
         bool multi = Environment.GetEnvironmentVariable("CISTANAS_QA_V8_MULTI") == "1";
+        bool managedBridge = Environment.GetEnvironmentVariable("CISTANAS_QA_V8_PROGRAM_PACKAGED_BRIDGE") == "1";
         long pairedRevision = 1;
         const string owner = "v8-cli-synthetic-owner", filename = "cli-owned.txt";
         const string accountPassword = "Synthetic-loopback-Account-38!";
@@ -455,7 +457,14 @@ public sealed class V8LoopbackOwnerCliTests
             string work = Path.Combine(root.FullName, "serve-pair");
             bool named = Environment.GetEnvironmentVariable("CISTANAS_QA_V8_NAMED_LOOPBACK") == "1";
             string namedCa = Path.Combine(root.FullName, "named-test-ca.pem");
-            using var namedCert = named ? CreateServerCertificate(namedCa, namedOnly: true) : null;
+            string? managedPfx = Environment.GetEnvironmentVariable("CISTANAS_QA_V8_PACKAGED_TLS_PFX");
+            using var namedCert = named
+                ? managedBridge
+                    ? X509CertificateLoader.LoadPkcs12FromFile(
+                        managedPfx ?? throw new InvalidOperationException("Fixture certificate absent."), "",
+                        X509KeyStorageFlags.EphemeralKeySet)
+                    : CreateServerCertificate(namedCa, namedOnly: true)
+                : null;
             string certPath = Path.Combine(root.FullName, "tls.pfx");
             await File.WriteAllBytesAsync(certPath, (namedCert ?? cert).Export(X509ContentType.Pfx));
             File.SetUnixFileMode(certPath, UnixFileMode.UserRead | UnixFileMode.UserWrite);
@@ -517,7 +526,7 @@ public sealed class V8LoopbackOwnerCliTests
                             Assert.Contains("serve-pair.lock", await parallelLog);
                         }
                     }
-                    await RunChildMountAsync(endpoint, writable: false, async (_, stop) =>
+                    Func<CancellationToken, Task> mountedTest = async stop =>
                     {
                         await using var file = File.OpenRead(path);
                         byte[] hash = await SHA256.HashDataAsync(file, stop);
@@ -556,7 +565,11 @@ public sealed class V8LoopbackOwnerCliTests
                         static void CheckListing(string directory, params string[] names) =>
                             Assert.Equal(names, Directory.EnumerateFileSystemEntries(directory)
                                 .Select(p => Path.GetFileName(p)).OrderBy(x => x, StringComparer.Ordinal).ToArray());
-                    }, named ? namedCa : null);
+                    };
+                    if (managedBridge)
+                        await RunManagedAsync(endpoint, namedCert, auth.AccessToken, iteration, mountedTest);
+                    else
+                        await RunChildMountAsync(endpoint, writable: false, (_, stop) => mountedTest(stop), named ? namedCa : null);
                 }
                 finally
                 {
@@ -579,6 +592,62 @@ public sealed class V8LoopbackOwnerCliTests
                     Console.WriteLine("V8_REAL_PROGRAM_LEGACY_REFUSED_PAIRED_WORK_ROOT");
                 }
                 finally { await StopProgramAsync(stock); }
+            }
+
+            async Task RunManagedAsync(Uri endpoint, X509Certificate2? expectedCertificate, string token,
+                int iteration, Func<CancellationToken, Task> use)
+            {
+                Assert.True(named && expectedCertificate is not null);
+                using var mountedLogin = new CancellationTokenSource();
+                async Task BoundaryChecksAsync()
+                {
+                    await Assert.ThrowsAsync<ArgumentException>(() =>
+                        V8LinuxPackagedReadOnlySession.RunAsync(mount, new Uri("https://fixture.invalid/"), token,
+                            deployment, volume, ownerPin, _ => throw new InvalidOperationException("Invalid scope cannot prompt."),
+                            mountedLogin.Token, _ => throw new InvalidOperationException("Invalid scope cannot mount.")));
+                    Assert.Equal(32, await MountToolAsync("mountpoint", "-q", mount));
+                    Console.WriteLine("V8_PACKAGED_NONLOCAL_REFUSED_BEFORE_TRANSPORT");
+                    using var before = new CancellationTokenSource();
+                    before.Cancel();
+                    await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+                        V8LinuxPackagedReadOnlySession.RunAsync(mount, endpoint, token, deployment, volume, ownerPin,
+                            _ => throw new InvalidOperationException("Pre-cancel cannot prompt."),
+                            mountedLogin.Token, _ => throw new InvalidOperationException("Pre-cancel cannot mount."), before.Token));
+                    Assert.Equal(32, await MountToolAsync("mountpoint", "-q", mount));
+                    Console.WriteLine("V8_PACKAGED_PRE_ATTACH_CANCEL_CLEAN");
+                    using var edge = new CancellationTokenSource();
+                    await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+                        V8LinuxPackagedReadOnlySession.RunAsync(mount, endpoint, token, deployment, volume, ownerPin,
+                            _ => ValueTask.FromResult(volumePass.ToArray()), mountedLogin.Token,
+                            _ => throw new InvalidOperationException("Attach-boundary cancellation cannot enter application use."),
+                            edge.Token, attachedObservation: edge.Cancel));
+                    Assert.Equal(32, await MountToolAsync("mountpoint", "-q", mount));
+                    Console.WriteLine("V8_PACKAGED_ATTACH_BOUNDARY_CANCEL_CLEAN");
+                }
+                if (iteration == 0) await BoundaryChecksAsync();
+                bool useCompleted = false;
+                try
+                {
+                    await V8LinuxPackagedReadOnlySession.RunAsync(mount, endpoint, token, deployment, volume, ownerPin,
+                        _ => ValueTask.FromResult(volumePass.ToArray()), mountedLogin.Token, async live =>
+                        {
+                            Assert.Equal(0, await MountToolAsync("mountpoint", "-q", mount));
+                            Console.WriteLine($"V8_MANAGED_PROGRAM_MOUNT {iteration}");
+                            using var deadline = CancellationTokenSource.CreateLinkedTokenSource(live);
+                            deadline.CancelAfter(TimeSpan.FromSeconds(12));
+                            await use(deadline.Token).WaitAsync(deadline.Token);
+                            useCompleted = true;
+                            if (iteration == 1)
+                            {
+                                mountedLogin.Cancel();
+                                live.ThrowIfCancellationRequested();
+                            }
+                        });
+                }
+                catch (OperationCanceledException) when (iteration == 1 && useCompleted && mountedLogin.IsCancellationRequested) { }
+                Assert.True(useCompleted);
+                Assert.Equal(32, await MountToolAsync("mountpoint", "-q", mount));
+                Console.WriteLine($"V8_MANAGED_PROGRAM_CLEAN {iteration}");
             }
 
             (Process, Task<string>) LaunchWeb(int port, bool paired)
