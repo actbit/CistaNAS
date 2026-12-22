@@ -1,0 +1,61 @@
+using Microsoft.EntityFrameworkCore;
+
+namespace CistaNAS.Web.Identity;
+
+/// <summary>Private v1 sequential reservation and verified-ready receipt; never a visible file descriptor.</summary>
+public sealed class V8SequentialAdmissionRecord
+{
+    public Guid DeploymentId { get; set; }
+    public Guid VolumeId { get; set; }
+    public Guid FileId { get; set; }
+    public Guid SaveId { get; set; }
+    public required string OwnerId { get; set; }
+    public int FormatVersion { get; set; }
+    public int KeyEpoch { get; set; }
+    public long ExpectedGeneration { get; set; }
+    public long ExpectedPlaintextLength { get; set; }
+    public long ReservedCiphertextBytes { get; set; }
+    public byte[]? ReadyCommitSha256 { get; set; }
+    public V8VolumeAuthorityRecord Volume { get; set; } = null!;
+
+    internal static void Configure(ModelBuilder builder)
+    {
+        builder.Entity<V8SequentialAdmissionRecord>(row =>
+        {
+            row.ToTable("V8SequentialAdmissions", table =>
+            {
+                table.HasCheckConstraint("CK_V8SequentialAdmissions_Version", "\"FormatVersion\" = 1");
+                table.HasCheckConstraint("CK_V8SequentialAdmissions_Scope", "\"KeyEpoch\" >= 1 AND \"ExpectedGeneration\" >= 0");
+                table.HasCheckConstraint("CK_V8SequentialAdmissions_Length",
+                    "\"ExpectedPlaintextLength\" BETWEEN 0 AND 16777216 AND \"ReservedCiphertextBytes\" BETWEEN 44 AND 16777680");
+            });
+            row.HasKey(r => new { r.DeploymentId, r.VolumeId, r.FileId, r.SaveId });
+            row.HasOne(r => r.Volume).WithMany().HasForeignKey(r => new { r.DeploymentId, r.VolumeId })
+                .OnDelete(DeleteBehavior.Restrict);
+            row.Property(r => r.OwnerId).IsRequired().HasMaxLength(256);
+            row.Property(r => r.ReadyCommitSha256).HasMaxLength(32);
+        });
+        builder.Entity<V8SequentialOrdinalRecord>(row =>
+        {
+            row.ToTable("V8SequentialOrdinals", table => table.HasCheckConstraint("CK_V8SequentialOrdinals_Bounds",
+                "\"Ordinal\" BETWEEN 0 AND 15 AND \"CiphertextLength\" BETWEEN 28 AND 1048620"));
+            row.HasKey(r => new { r.DeploymentId, r.VolumeId, r.FileId, r.SaveId, r.Ordinal });
+            row.HasOne(r => r.Admission).WithMany()
+                .HasForeignKey(r => new { r.DeploymentId, r.VolumeId, r.FileId, r.SaveId })
+                .OnDelete(DeleteBehavior.Restrict);
+            row.Property(r => r.CiphertextSha256).IsRequired().HasMaxLength(32);
+        });
+    }
+}
+
+public sealed class V8SequentialOrdinalRecord
+{
+    public Guid DeploymentId { get; set; }
+    public Guid VolumeId { get; set; }
+    public Guid FileId { get; set; }
+    public Guid SaveId { get; set; }
+    public int Ordinal { get; set; }
+    public int CiphertextLength { get; set; }
+    public required byte[] CiphertextSha256 { get; set; }
+    public V8SequentialAdmissionRecord Admission { get; set; } = null!;
+}

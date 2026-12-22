@@ -1,0 +1,148 @@
+using System.Security.Cryptography;
+using System.Text.Json;
+
+namespace CistaNAS.Shared.Crypto.V8;
+
+// Draft contracts for a separately gated sequential save protocol. This is not a
+// mapped API and does not relax or call the existing four-object writer.
+internal sealed record V8SequentialReservation(V8PinnedReadScope Target, Guid SaveId, long Length, int PlainChunkBytes)
+{
+    internal long PreviousGeneration => Target.ContentGeneration - 1;
+}
+
+internal sealed record V8SequentialObject(int Ordinal, int CiphertextLength, string CiphertextSha256);
+internal sealed record V8SequentialStageReceipt(Guid SaveId, V8SequentialObject Object);
+internal sealed record V8SequentialCommitIntent(V8SequentialReservation Reservation, V8FileDekRecord Dek,
+    byte[] EncryptedMetadata, V8ConferredFileProof OwnerProof, IReadOnlyList<V8SequentialObject> Objects);
+internal sealed record V8SequentialCommitReceipt(Guid SaveId, V8PinnedReadScope Published);
+
+/// <summary>Use only for transport loss that leaves it unknown whether the peer
+/// accepted the exact operation. It does not represent cancellation, conflict,
+/// rejected authentication, or a failed content verification.</summary>
+internal sealed class V8SequentialUnknownResultException : IOException { }
+
+/// <summary>Transport must commit no bytes into the visible generation until the
+/// complete manifest succeeds atomically. It consumes each borrowed ciphertext
+/// before returning and never retains a reference to the borrowed RAM.</summary>
+internal interface IV8SequentialSaveTransport
+{
+    Task BeginAsync(V8SequentialReservation reservation, CancellationToken cancellationToken);
+    Task<V8SequentialStageReceipt> StageAsync(V8SequentialReservation reservation, V8SequentialObject descriptor,
+        ReadOnlyMemory<byte> ciphertext, CancellationToken cancellationToken);
+    Task<V8SequentialCommitReceipt> CommitAsync(V8SequentialCommitIntent commit, CancellationToken cancellationToken);
+}
+
+/// <summary>Explicit prototype for a single forward stream and one stable save
+/// operation. No temporary client files, whole-file image, or changed legacy caps.
+/// The existing AEAD, file DEK envelope and owner-signed layout remain in use.</summary>
+internal static class V8SequentialSavePreparation
+{
+    internal const int PlainChunkLimit = 1024 * 1024;
+    internal const int MaxPlainLength = 16 * PlainChunkLimit;
+    internal const int MaxObjects = 16;
+
+    internal static async Task<V8SequentialCommitReceipt> SaveAsync(
+        V8SequentialReservation reservation, Stream plaintext, byte[] groupKey,
+        V8SlotSignerPin owner, ReadOnlyMemory<byte> communicationPassphrase,
+        ReadOnlyMemory<byte> signingSalt, int signingVersion,
+        IV8SequentialSaveTransport transport, CancellationToken ct = default)
+    {
+        ArgumentNullException.ThrowIfNull(reservation);
+        ArgumentNullException.ThrowIfNull(plaintext);
+        ArgumentNullException.ThrowIfNull(transport);
+        if (reservation.Target is not { ContentGeneration: > 0, File: { } scope }
+            || reservation.SaveId == Guid.Empty || scope.DeploymentId == Guid.Empty
+            || scope.VolumeId == Guid.Empty || scope.FileId == Guid.Empty || scope.KeyEpoch < 1
+            || reservation.PlainChunkBytes != PlainChunkLimit || reservation.Length is < 0 or > MaxPlainLength
+            || !plaintext.CanRead || groupKey is not { Length: 32 }
+            || communicationPassphrase.Length is < 1 or > 4096)
+            throw new ArgumentException("One exact bounded named-free sequential V8 reservation is required.");
+        ct.ThrowIfCancellationRequested();
+        await RetryOnceAsync(async () =>
+        {
+            await transport.BeginAsync(reservation, ct).ConfigureAwait(false);
+            return true;
+        }, ct).ConfigureAwait(false);
+
+        byte[] dekBytes = E2eeCrypto.GenerateMasterKey();
+        byte[] salt = E2eeCrypto.GenerateFileSalt();
+        try
+        {
+            var dek = V8FileDekRecords.Wrap(dekBytes, groupKey, scope);
+            int count = (int)Math.Max(1L, (reservation.Length + PlainChunkLimit - 1) / PlainChunkLimit);
+            if (count > MaxObjects) throw new InvalidDataException("Too many sequential staged objects.");
+            var objects = new V8SequentialObject[count];
+            var metadata = new V8PinnedChunkMetadata[count];
+            long left = reservation.Length;
+            for (int ordinal = 0; ordinal < count; ordinal++)
+            {
+                ct.ThrowIfCancellationRequested();
+                int length = (int)Math.Min(PlainChunkLimit, left);
+                byte[] clear = new byte[length];
+                byte[] cipher;
+                try
+                {
+                    await plaintext.ReadExactlyAsync(clear.AsMemory(), ct).ConfigureAwait(false);
+                    cipher = E2eeCrypto.EncryptChunk(clear, dekBytes, ordinal, salt, ordinal == 0,
+                        algorithm: "chacha20-poly1305");
+                }
+                finally { CryptographicOperations.ZeroMemory(clear); }
+                try
+                {
+                    string digest = Convert.ToHexString(SHA256.HashData(cipher));
+                    var item = new V8SequentialObject(ordinal, cipher.Length, digest);
+                    var response = await RetryOnceAsync(() => transport.StageAsync(reservation, item, cipher, ct), ct)
+                        .ConfigureAwait(false);
+                    if (response is not { } confirmed || confirmed.SaveId != reservation.SaveId || confirmed.Object != item)
+                        throw new InvalidDataException("The peer did not confirm the exact staged ordinal.");
+                    objects[ordinal] = item;
+                    metadata[ordinal] = new(ordinal, 0, digest);
+                }
+                finally { CryptographicOperations.ZeroMemory(cipher); }
+                left -= length;
+            }
+            byte[] terminal = new byte[1];
+            try
+            {
+                if (await plaintext.ReadAsync(terminal.AsMemory(), ct).ConfigureAwait(false) != 0)
+                    throw new InvalidDataException("The input exceeds its exact reserved length.");
+            }
+            finally { CryptographicOperations.ZeroMemory(terminal); }
+
+            var layout = V8ReadManifestCommitment.Create(reservation.Target, reservation.Length,
+                PlainChunkLimit, Convert.ToHexString(salt), metadata);
+            byte[] encoded = JsonSerializer.SerializeToUtf8Bytes(layout);
+            byte[] encryptedMetadata;
+            try
+            {
+                encryptedMetadata = E2eeCrypto.EncryptChunk(encoded, dekBytes, int.MaxValue, [], false,
+                    algorithm: "chacha20-poly1305");
+            }
+            finally { CryptographicOperations.ZeroMemory(encoded); }
+            var proof = V8CommunicationIdentity.SignFileProof(communicationPassphrase.Span, signingSalt.Span,
+                signingVersion, scope.DeploymentId, owner, reservation.Target, encryptedMetadata);
+            var intent = new V8SequentialCommitIntent(reservation, dek, encryptedMetadata, proof,
+                Array.AsReadOnly(objects));
+            var result = await RetryOnceAsync(() => transport.CommitAsync(intent, ct), ct).ConfigureAwait(false);
+            if (result is not { } exact || exact.SaveId != reservation.SaveId || exact.Published != reservation.Target)
+                throw new InvalidDataException("The peer did not confirm the exact committed generation.");
+            return exact;
+        }
+        finally
+        {
+            CryptographicOperations.ZeroMemory(dekBytes);
+            CryptographicOperations.ZeroMemory(salt);
+        }
+    }
+
+    private static async Task<T> RetryOnceAsync<T>(Func<Task<T>> operation, CancellationToken ct)
+    {
+        ct.ThrowIfCancellationRequested();
+        try { return await operation().ConfigureAwait(false); }
+        catch (V8SequentialUnknownResultException) when (!ct.IsCancellationRequested)
+        {
+            ct.ThrowIfCancellationRequested();
+            return await operation().ConfigureAwait(false);
+        }
+    }
+}
