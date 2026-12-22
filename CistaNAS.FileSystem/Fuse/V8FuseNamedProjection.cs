@@ -24,6 +24,7 @@ internal sealed class V8FuseNamedProjection : ILinuxFuseBackend, IAsyncDisposabl
     private readonly Func<string, CancellationToken, Task<NewFile>>? _createRoot;
     private readonly Func<string, string, CancellationToken, Task<NewFile>>? _createChild;
     private readonly Func<string, CancellationToken, Task>? _mkdirRoot;
+    private readonly Func<string, string, CancellationToken, Task>? _mkdirChild;
     private readonly Func<Binding, string, CancellationToken, Task>? _renameRoot;
     private readonly Func<Binding, CancellationToken, Task>? _unlinkRoot;
     internal sealed record NewFile(V8FileDekContext File, V8FuseWriteCoordinator Writer);
@@ -39,7 +40,8 @@ internal sealed class V8FuseNamedProjection : ILinuxFuseBackend, IAsyncDisposabl
         Func<string, CancellationToken, Task<NewFile>>? createRoot = null,
         IReadOnlyList<string>? authenticatedDirectories = null, Func<string, CancellationToken, Task>? mkdirRoot = null,
         Func<Binding, string, CancellationToken, Task>? renameRoot = null, Func<Binding, CancellationToken, Task>? unlinkRoot = null,
-        Func<string, string, CancellationToken, Task<NewFile>>? createChild = null)
+        Func<string, string, CancellationToken, Task<NewFile>>? createChild = null,
+        Func<string, string, CancellationToken, Task>? mkdirChild = null)
     {
         if (!explicitIsolatedDirectIo || !OperatingSystem.IsLinux() || !Path.IsPathFullyQualified(privateMountPoint))
             throw new NotSupportedException("Named V8 projection is limited to an expressly private Linux fixture.");
@@ -48,6 +50,7 @@ internal sealed class V8FuseNamedProjection : ILinuxFuseBackend, IAsyncDisposabl
         _createRoot = createRoot;
         _createChild = createChild;
         _mkdirRoot = mkdirRoot;
+        _mkdirChild = mkdirChild;
         _renameRoot = renameRoot;
         _unlinkRoot = unlinkRoot;
         _getVerifiedState = getVerifiedState ?? throw new ArgumentNullException(nameof(getVerifiedState));
@@ -259,8 +262,11 @@ internal sealed class V8FuseNamedProjection : ILinuxFuseBackend, IAsyncDisposabl
     {
         _loginLifetime.ThrowIfCancellationRequested();
         string name = Validate(path);
-        if (_mkdirRoot is null || name.Length == 0 || name.Contains('/'))
-            throw new NotSupportedException("Only explicitly enabled root mkdir is supported.");
+        int separator = name.LastIndexOf('/');
+        string parent = separator < 0 ? "" : name[..separator];
+        string leaf = separator < 0 ? name : name[(separator + 1)..];
+        if (leaf.Length == 0 || (separator < 0 ? _mkdirRoot is null : _mkdirChild is null || parent.Contains('/')))
+            throw new NotSupportedException("Only explicitly enabled root or root-directory child mkdir is supported.");
         await _lifecycle.WaitAsync(ct);
         try
         {
@@ -268,15 +274,17 @@ internal sealed class V8FuseNamedProjection : ILinuxFuseBackend, IAsyncDisposabl
             _loginLifetime.ThrowIfCancellationRequested();
             lock (_stateGate)
             {
-                if (_children[""].Any(e => string.Equals(e.Name, name, StringComparison.OrdinalIgnoreCase))
+                if (!_children.TryGetValue(parent, out var entries)) throw new DirectoryNotFoundException();
+                if (entries.Any(e => string.Equals(e.Name, leaf, StringComparison.OrdinalIgnoreCase))
                     || _active is { NewIdentity: not null } pending && string.Equals(pending.Path, name, StringComparison.OrdinalIgnoreCase))
                     throw new E2eeFileExistsException();
             }
-            await _mkdirRoot(name, ct);
+            if (separator < 0) await _mkdirRoot!(leaf, ct);
+            else await _mkdirChild!(parent, leaf, ct);
             lock (_stateGate)
             {
                 _children.Add(name, []);
-                _children[""].Add((name, true));
+                _children[parent].Add((leaf, true));
             }
         }
         finally { _lifecycle.Release(); }
