@@ -6,7 +6,7 @@ permissions:
   contents: read
 jobs:
   presence:
-    runs-on: macos-latest
+    runs-on: macos-15
     timeout-minutes: 4
     steps:
       - name: Inspect installed macFUSE components without changes
