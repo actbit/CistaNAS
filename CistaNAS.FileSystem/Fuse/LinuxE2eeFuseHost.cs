@@ -486,6 +486,17 @@ public sealed class LinuxE2eeFuseMountHost : IE2eeFuseMountHost, IDisposable
 
     internal static void RunWritableForeground(V8FuseNamedProjection adapter) => RunWritable(adapter);
 
+    internal static void RunV8OwnerForeground(V8FuseNamedProjection adapter)
+    {
+        if (!adapter.Options.ReadOnly)
+        {
+            RunWritable(adapter);
+            return;
+        }
+        using var operations = new LinuxE2eeFuseOperations(adapter, directIo: true);
+        operations.Mount(["cistanas-v8-owner", "-f", "-o", "ro,nodev,nosuid,noexec,attr_timeout=0", adapter.Options.MountPoint]);
+    }
+
     internal static void RunKnownLengthFixtureForeground(ILinuxFuseBackend adapter)
     {
         if (adapter is not ILinuxFuseExactExistingAccess || !OperatingSystem.IsLinux()

@@ -1,0 +1,317 @@
+using Microsoft.Data.Sqlite;
+using System.Security.Cryptography;
+using System.Text.Json;
+using CistaNAS.Shared.Crypto;
+using CistaNAS.Shared.Crypto.V8;
+using CistaNAS.Web.Identity;
+using CistaNAS.Web.Services.V8;
+using CistaNAS.Web.Storage;
+using Microsoft.EntityFrameworkCore;
+using Xunit;
+using System.Diagnostics;
+using CistaNAS.Web.Configuration;
+using CistaNAS.Web.Services;
+using CistaNAS.Web.Models;
+using CistaNAS.Web.Api;
+using System.Net;
+using System.Net.Http.Headers;
+using System.Net.Http.Json;
+using System.Net.Security;
+using System.Security.Claims;
+using System.Security.Cryptography.X509Certificates;
+using System.Threading.RateLimiting;
+using Microsoft.AspNetCore.Authentication.JwtBearer;
+using Microsoft.AspNetCore.Builder;
+using Microsoft.AspNetCore.DataProtection;
+using Microsoft.AspNetCore.Hosting;
+using Microsoft.AspNetCore.Hosting.Server;
+using Microsoft.AspNetCore.Hosting.Server.Features;
+using Microsoft.AspNetCore.Identity;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.IdentityModel.Tokens;
+
+using CistaNAS.Client.Api;
+
+namespace CistaNAS.Tests;
+
+public sealed class V8LoopbackOwnerCliTests
+{
+    [Fact]
+    public async Task ChildCliMountsWritesAndRemountsWithoutAWriterInReadOnlyMode()
+    {
+        if (Environment.GetEnvironmentVariable("CISTANAS_QA_V8_CLI_DLL") is not { Length: > 0 } cli)
+            return; // The QA job additionally requires native result markers.
+        Assert.True(OperatingSystem.IsLinux() && File.Exists("/dev/fuse") && Path.IsPathFullyQualified(cli) && File.Exists(cli));
+        const string owner = "v8-cli-synthetic-owner", filename = "cli-owned.txt";
+        const string accountPassword = "Synthetic-loopback-Account-38!";
+        const string volumeSecret = "fixture loopback volume unlock", communicationSecret = "fixture loopback communication pass";
+        var root = Directory.CreateTempSubdirectory("qa-v8-cli-");
+        string caPem = Path.Combine(root.FullName, "fixture-public-ca.pem");
+        using var cert = CreateServerCertificate(caPem);
+        string trustDir = root.CreateSubdirectory("isolated-trust").FullName;
+        string mount = root.CreateSubdirectory("mount").FullName;
+        File.SetUnixFileMode(mount, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+        string path = Path.Combine(mount, filename);
+        byte[] jwtKey = RandomNumberGenerator.GetBytes(32),
+            phrase = System.Text.Encoding.UTF8.GetBytes(communicationSecret),
+            volumePass = System.Text.Encoding.UTF8.GetBytes(volumeSecret);
+        byte[] initial = Enumerable.Range(0, 4133).Select(i => (byte)(i * 17 + 3)).ToArray();
+        byte[] replacement = Enumerable.Range(0, initial.Length).Select(i => (byte)(i * 29 + 9)).ToArray();
+        string dbPath = Path.Combine(root.FullName, "cli.sqlite");
+        var storage = new LocalStorageProvider(Path.Combine(root.FullName, "objects"), enableImmutableCreate: true);
+        Guid deployment = Guid.NewGuid(), volume = Guid.NewGuid();
+        var enrollment = V8CommunicationIdentity.CreateEnrollment(phrase, V8CommunicationIdentity.CreateSalt(), 1, deployment, owner);
+        var ownerPin = new V8SlotSignerPin(owner, enrollment.Card.Fingerprint);
+        using var login = new CancellationTokenSource();
+        try
+        {
+            {
+                await using var server = BuildHttps(writes: true, createNamed: true);
+                await using (var setup = server.Services.CreateAsyncScope())
+                {
+                    var db = setup.ServiceProvider.GetRequiredService<AppDbContext>();
+                    await db.Database.MigrateAsync();
+                    var users = setup.ServiceProvider.GetRequiredService<UserManager<ApplicationUser>>();
+                    Assert.True((await users.CreateAsync(new() { Id = owner, UserName = owner }, accountPassword)).Succeeded);
+                    var registry = setup.ServiceProvider.GetRequiredService<V8SigningIdentityRegistry>();
+                    Assert.Equal(V8EnrollmentResult.Created, await registry.RegisterOwnAsync(deployment, owner, enrollment, default));
+                }
+                await server.StartAsync();
+                using var setupHttp = new HttpClient(TrustFixture()) { BaseAddress = Origin(server) };
+                using var loginResponse = await setupHttp.PostAsJsonAsync("/api/v1/auth/login", new LoginRequest(owner, accountPassword));
+                loginResponse.EnsureSuccessStatusCode();
+                var loginReply = Assert.IsType<LoginResponse>(await loginResponse.Content.ReadFromJsonAsync<LoginResponse>());
+                using var api = new CistaNasV8SigningIdentityClient(Origin(server), loginReply.AccessToken, TrustFixture());
+                var ownerScope = api.BindOwnerVolumes(Assert.IsType<V8OwnSigningIdentity>(await api.GetOwnAsync()), deployment, ownerPin);
+                Assert.Equal(V8OwnerVolumeCreation.Created, await api.CreateOwnerVolumeAsync(ownerScope,
+                    api.PrepareOwnerVolume(ownerScope, volume, volumePass)));
+                var state = Assert.IsType<V8OwnOwnerVolume>(await api.ReadOwnOwnerVolumeAsync(ownerScope, volume));
+                using var input = new MemoryStream(initial, writable: false);
+                var draft = await api.PrepareNamedOwnerRootFileAsync(ownerScope, state, filename, input, input.Length,
+                    volumePass, phrase, login.Token, chunkSize: 4096);
+                await api.BeginOwnerFileSaveAsync(ownerScope, draft, login.Token);
+                for (int ordinal = 0; ordinal < draft.ChunkCount; ordinal++)
+                    await api.StageOwnerFileChunkAsync(ownerScope, draft, ordinal, login.Token);
+                Assert.Equal(1, (await api.CommitOwnerFileSaveAsync(ownerScope, draft, login.Token)).Generation);
+
+                await RunChildMountAsync(Origin(server), writable: true, async (child, deadline) =>
+                {
+                    await using (var old = File.OpenRead(path))
+                        Assert.Equal(SHA256.HashData(initial), await SHA256.HashDataAsync(old, deadline));
+                    var dirty = Task.Run(() =>
+                    {
+                        using var file = File.OpenHandle(path, FileMode.Open, FileAccess.ReadWrite, FileShare.None);
+                        RandomAccess.Write(file, replacement, 0);
+                        RandomAccess.FlushToDisk(file);
+                    }, deadline);
+                    await PromptAsync(child, "V8 volume password: ", volumeSecret, deadline);
+                    await PromptAsync(child, "V8 communication password: ", communicationSecret, deadline);
+                    await dirty.WaitAsync(deadline);
+                    Console.WriteLine("V8_CLI_CHILD_KERNEL_WRITE_FSYNC");
+                });
+
+                using var group = V8OwnerPasswordBootstrap.Open(state.Scope, state.PasswordWrap, volumePass);
+                byte[] key = group.Borrow().ToArray();
+                try
+                {
+                    var names = Assert.IsType<V8VerifiedNamespace>(await api.ListVerifiedOwnerNamespaceAsync(
+                        ownerScope, enrollment.Card, volume, 1, key, login.Token));
+                    Assert.Equal(2, Assert.Single(names.Entries).FileScope!.ContentGeneration);
+                }
+                finally { CryptographicOperations.ZeroMemory(key); }
+                await server.StopAsync();
+            }
+            {
+                await using var server = BuildHttps(writes: false); // No writable route on remount.
+                await server.StartAsync();
+                await RunChildMountAsync(Origin(server), writable: false, async (_, deadline) =>
+                {
+                    await using var file = File.OpenRead(path);
+                    Assert.Equal(replacement.Length, file.Length);
+                    byte[] actual = await SHA256.HashDataAsync(file, deadline);
+                    Assert.Equal(SHA256.HashData(replacement), actual);
+                    var exception = Record.Exception(() => { using var unwritable = File.OpenHandle(
+                        path, FileMode.Open, FileAccess.Write, FileShare.ReadWrite); });
+                    Assert.True(exception is UnauthorizedAccessException or IOException);
+                    Console.WriteLine($"V8_CLI_CHILD_KERNEL_READONLY_REMOUNT_SHA {Convert.ToHexString(actual)}");
+                });
+                await server.StopAsync();
+            }
+        }
+        finally
+        {
+            CryptographicOperations.ZeroMemory(jwtKey);
+            CryptographicOperations.ZeroMemory(phrase);
+            CryptographicOperations.ZeroMemory(volumePass);
+            if (await MountToolAsync("mountpoint", "-q", mount) != 0) root.Delete(recursive: true);
+        }
+
+        async Task RunChildMountAsync(Uri origin, bool writable, Func<Process, CancellationToken, Task> use)
+        {
+            Assert.Equal("https", origin.Scheme);
+            Assert.Equal("127.0.0.1", origin.Host);
+            var argv = new[] { "dotnet", cli, writable ? "--v8-owner-read-write" : "--v8-owner", origin.ToString(), owner,
+                deployment.ToString("D"), volume.ToString("D"), ownerPin.Fingerprint, mount };
+            var spec = new ProcessStartInfo("script")
+            {
+                RedirectStandardInput = true, RedirectStandardOutput = true, RedirectStandardError = true, UseShellExecute = false,
+            };
+            foreach (string argument in new[] { "-q", "-e", "-f", "-E", "never", "-c",
+                string.Join(" ", argv.Select(ShellQuote)), "/dev/null" }) spec.ArgumentList.Add(argument);
+            // Real normal certificate verification in the CLI process: add only this public
+            // test CA to that subprocess, without editing any user/system trust store.
+            spec.Environment["SSL_CERT_FILE"] = caPem;
+            spec.Environment["SSL_CERT_DIR"] = trustDir;
+            using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(55));
+            using var child = Process.Start(spec) ?? throw new IOException("Could not launch the actual CLI in its private PTY.");
+            try
+            {
+                await PromptAsync(child, "Account password: ", accountPassword, deadline.Token);
+                await PromptAsync(child, "V8 volume password: ", volumeSecret, deadline.Token);
+                while (await MountToolAsync("mountpoint", "-q", mount) != 0)
+                {
+                    if (child.HasExited) throw new IOException($"V8 CLI exited before mounting: {child.ExitCode}");
+                    await Task.Delay(80, deadline.Token);
+                }
+                await use(child, deadline.Token);
+                Assert.Equal(0, await MountToolAsync("fusermount3", "-u", mount));
+                await child.WaitForExitAsync(deadline.Token);
+                Assert.Equal(0, child.ExitCode);
+            }
+            finally
+            {
+                if (await MountToolAsync("mountpoint", "-q", mount) == 0) await MountToolAsync("fusermount3", "-u", mount);
+                if (!child.HasExited) { child.Kill(entireProcessTree: true); await child.WaitForExitAsync(); }
+            }
+        }
+
+        static async Task PromptAsync(Process child, string prompt, string secret, CancellationToken ct)
+        {
+            string seen = "";
+            char[] one = new char[1];
+            while (await child.StandardOutput.ReadAsync(one.AsMemory(), ct) == 1)
+            {
+                seen = (seen + one[0]);
+                if (seen.Length > prompt.Length) seen = seen[^prompt.Length..];
+                if (seen != prompt) continue;
+                await child.StandardInput.WriteLineAsync(secret.AsMemory(), ct);
+                await child.StandardInput.FlushAsync(ct);
+                return;
+            }
+            throw new IOException("The child CLI did not reach its expected manual prompt.");
+        }
+
+        static string ShellQuote(string value) => "'" + value.Replace("'", "'\\''", StringComparison.Ordinal) + "'";
+
+        HttpClientHandler TrustFixture() => new()
+        {
+            AllowAutoRedirect = false, UseProxy = false, UseCookies = false,
+            ServerCertificateCustomValidationCallback = (_, peer, _, errors) =>
+                peer is not null && (errors & ~SslPolicyErrors.RemoteCertificateChainErrors) == SslPolicyErrors.None
+                && CryptographicOperations.FixedTimeEquals(peer.GetCertHash(HashAlgorithmName.SHA256), cert.GetCertHash(HashAlgorithmName.SHA256))
+        };
+        WebApplication BuildHttps(bool writes, bool createNamed = false)
+        {
+            const string issuer = "sequential-commit-fixture";
+            const string audience = "sequential-commit-loopback-client";
+            var builder = WebApplication.CreateBuilder(new WebApplicationOptions { Args = [] });
+            builder.Configuration["AllowedHosts"] = "127.0.0.1";
+            builder.WebHost.ConfigureKestrel(o =>
+            {
+                o.Limits.MaxRequestBodySize = 2L * 1024 * 1024;
+                o.Listen(IPAddress.Loopback, 0, l => l.UseHttps(cert!));
+            });
+            string path = dbPath;
+            var options = new CistaNasOptions
+            {
+                DataRoot = root.FullName,
+                Database = new DatabaseOptions { Provider = "sqlite", ConnectionString = path },
+            };
+            options.V8.DeploymentId = deployment;
+            options.Jwt.Issuer = issuer;
+            options.Jwt.Audience = audience;
+            options.Jwt.AccessTokenMinutes = 5;
+            options.V8.EnrollmentEnabled = true;
+            options.V8.ReceiverSlotManagementEnabled = true;
+            builder.Services.AddSingleton(Microsoft.Extensions.Options.Options.Create(options));
+            builder.Services.AddSingleton(new JwtSigningKey(jwtKey));
+            builder.Services.AddCistaNasServices(options);
+            builder.Services.AddScoped<V8VolumeBootstrap>();
+            builder.Services.AddScoped<V8SigningIdentityRegistry>();
+            builder.Services.AddScoped<V8VolumeSlotRegistry>();
+            builder.Services.AddScoped<V8SignedAttachmentService>();
+            builder.Services.ConfigureDbContext<AppDbContext>(o => o.UseSqlite(
+                new SqliteConnectionStringBuilder { DataSource = path, Pooling = false }.ToString(),
+                sqlite => sqlite.MigrationsAssembly("CistaNAS.Web.Migrations.Sqlite")));
+            builder.Services.AddDataProtection().UseEphemeralDataProtectionProvider();
+            builder.Services.AddAuthentication(JwtBearerDefaults.AuthenticationScheme).AddJwtBearer(o =>
+            {
+                o.TokenValidationParameters = new TokenValidationParameters
+                {
+                    ValidIssuer = issuer, ValidAudience = audience, IssuerSigningKey = new SymmetricSecurityKey(jwtKey),
+                    ValidateIssuer = true, ValidateAudience = true, ValidateIssuerSigningKey = true,
+                    ValidateLifetime = true, NameClaimType = ClaimTypes.Name,
+                };
+            });
+            builder.Services.AddAuthorization();
+            builder.Services.AddRateLimiter(o =>
+            {
+                o.AddPolicy("api", _ => RateLimitPartition.GetNoLimiter("fixture"));
+                o.AddPolicy("auth", _ => RateLimitPartition.GetNoLimiter("fixture-auth"));
+            });
+            var app = builder.Build();
+            app.UseRouting();
+            app.UseAuthentication();
+            app.UseAuthorization();
+            app.UseRateLimiter();
+            app.MapCistaNasApi(app.MapGroup("/api/v1"));
+            app.MapV8SigningIdentity(deployment);
+            app.MapV8OwnerVolumes(deployment);
+            app.MapV8ReceiverSlots(deployment);
+            app.MapV8NamespaceReads(deployment, storage);
+            app.MapV8PinnedFileReads(deployment, storage);
+            if (createNamed) app.MapV8NamedAdmittedFileWrites(deployment, storage);
+            if (writes) app.MapV8SignedAdmittedFileWrites(deployment, storage);
+            return app;
+        }
+
+
+    }
+
+    private static Uri Origin(WebApplication host)
+        => new(Assert.Single(host.Services.GetRequiredService<IServer>().Features.Get<IServerAddressesFeature>()!.Addresses));
+
+    private static async Task<int> MountToolAsync(string tool, params string[] arguments)
+    {
+        var spec = new ProcessStartInfo(tool) { UseShellExecute = false };
+        foreach (string arg in arguments) spec.ArgumentList.Add(arg);
+        using var proc = Process.Start(spec) ?? throw new IOException("Could not start a local mount command.");
+        await proc.WaitForExitAsync();
+        return proc.ExitCode;
+    }
+
+    private static X509Certificate2 CreateServerCertificate(string caPem)
+    {
+        using var caKey = RSA.Create(2048);
+        var caReq = new CertificateRequest("CN=CistaNAS isolated fixture CA", caKey, HashAlgorithmName.SHA256, RSASignaturePadding.Pkcs1);
+        caReq.CertificateExtensions.Add(new X509BasicConstraintsExtension(true, false, 0, true));
+        caReq.CertificateExtensions.Add(new X509KeyUsageExtension(X509KeyUsageFlags.KeyCertSign | X509KeyUsageFlags.CrlSign, true));
+        caReq.CertificateExtensions.Add(new X509SubjectKeyIdentifierExtension(caReq.PublicKey, false));
+        var now = DateTimeOffset.UtcNow;
+        using var ca = caReq.CreateSelfSigned(now.AddMinutes(-2), now.AddMinutes(30));
+        File.WriteAllText(caPem, ca.ExportCertificatePem());
+        using var key = RSA.Create(2048);
+        var request = new CertificateRequest("CN=127.0.0.1", key, HashAlgorithmName.SHA256, RSASignaturePadding.Pkcs1);
+        var names = new SubjectAlternativeNameBuilder();
+        names.AddIpAddress(IPAddress.Loopback);
+        request.CertificateExtensions.Add(names.Build());
+        request.CertificateExtensions.Add(new X509BasicConstraintsExtension(false, false, 0, true));
+        request.CertificateExtensions.Add(new X509KeyUsageExtension(X509KeyUsageFlags.DigitalSignature, true));
+        request.CertificateExtensions.Add(new X509EnhancedKeyUsageExtension(new OidCollection { new("1.3.6.1.5.5.7.3.1") }, false));
+        using var leaf = request.Create(ca, now.AddMinutes(-1), now.AddMinutes(20), RandomNumberGenerator.GetBytes(16));
+        using var linked = leaf.CopyWithPrivateKey(key);
+        byte[] pfx = linked.Export(X509ContentType.Pkcs12);
+        try { return X509CertificateLoader.LoadPkcs12(pfx, string.Empty); }
+        finally { CryptographicOperations.ZeroMemory(pfx); }
+    }
+}
