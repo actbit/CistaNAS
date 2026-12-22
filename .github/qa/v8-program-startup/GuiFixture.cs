@@ -137,9 +137,13 @@ internal sealed class NormalReceivedGui(string rootPath) : Application
                 &&string.IsNullOrEmpty(Field("PreviewPassword").Text),"wrong target clears both inputs and body");
             Check(await session.Client.SaveVaultEntryAsync(enabled!,master,new(V8VaultSecretKind.Slot,slot,saved),false)
                 ==V8VaultEnvelopeWrite.Written,"fixture current exact slot saved");
+            f.SelectedIndex=-1; f.SelectedIndex=0;
+            Check(string.IsNullOrEmpty(status.Text),"previous refusal removed before different attempt");
             Field("NamedVaultPassphrase").Text="wrong-only-fixture-passphrase"; Click(d,useVault);
             await Wait(()=>status.Text?.Contains("保管庫から開けません",StringComparison.Ordinal)==true
+                &&string.IsNullOrEmpty(Field("NamedVaultPassphrase").Text)
                 &&Button(d,useVault).IsEffectivelyEnabled,"wrong manual vault password refuses exact slot");
+            Check(!t.IsEffectivelyVisible,"wrong password rendered no plaintext");
             Field("NamedVaultPassphrase").Text=Encoding.UTF8.GetString(master); Click(d,useVault);
             await Wait(()=>t.IsEffectivelyVisible,"explicit exact saved slot text");
             Check(t.Text is { } content && SHA256.HashData(Encoding.UTF8.GetBytes(content)).SequenceEqual(SHA256.HashData(expect)),
