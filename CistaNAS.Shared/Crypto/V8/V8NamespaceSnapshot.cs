@@ -6,7 +6,8 @@ public sealed record V8NamespaceSnapshot(Guid DeploymentId, Guid VolumeId, int K
     V8NamespaceSnapshotEntry[] Entries);
 public sealed record V8NamespaceSnapshotEntry(V8AuthenticatedNamespaceRecord Name, V8ConferredFileProof? FileProof,
     byte[]? EncryptedFileMetadata, V8AuthenticatedNamespaceRecord? InitialName = null);
-public sealed record V8VerifiedNamespaceEntry(string RelativePath, V8PinnedReadScope? FileScope, byte[]? VerifiedMetadata);
+public sealed record V8VerifiedNamespaceEntry(string RelativePath, V8PinnedReadScope? FileScope, byte[]? VerifiedMetadata,
+    V8AuthenticatedNamespaceRecord? AuthenticatedName = null);
 public sealed record V8VerifiedNamespace(long CatalogRevision, IReadOnlyList<V8VerifiedNamespaceEntry> Entries);
 
 /// <summary>All-or-nothing projection, only after verifying every name and file statement. Neither
@@ -26,7 +27,7 @@ public static class V8NamespaceProjection
             || snapshot.Entries is not { Length: <= MaxEntries }
             || !V8ContactIdentity.TryConfirmPin(owner, deployment, pin.UserId, pin.Fingerprint, out _))
             throw Invalid();
-        var nodes = new Dictionary<Guid, (V8NamespaceMutation Mutation, string Name, V8PinnedReadScope? Scope, byte[]? Metadata)>();
+        var nodes = new Dictionary<Guid, (V8NamespaceMutation Mutation, string Name, V8PinnedReadScope? Scope, byte[]? Metadata, V8AuthenticatedNamespaceRecord Signed)>();
         var files = new HashSet<Guid>();
         foreach (var entry in snapshot.Entries)
         {
@@ -63,7 +64,7 @@ public static class V8NamespaceProjection
                 scope = candidate;
             }
             else if (entry.FileProof is not null || entry.EncryptedFileMetadata is not null || entry.InitialName is not null) throw Invalid();
-            if (!nodes.TryAdd(m.NodeId, (m, name, scope, metadata))) throw Invalid();
+            if (!nodes.TryAdd(m.NodeId, (m, name, scope, metadata, entry.Name))) throw Invalid();
         }
 
         var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
@@ -82,7 +83,7 @@ public static class V8NamespaceProjection
             string relative = string.Join('/', path);
             if (Encoding.UTF8.GetByteCount(relative) > MaxPathBytes || !seen.Add(relative))
                 throw Invalid();
-            projected.Add(new(relative, node.Scope, node.Metadata));
+            projected.Add(new(relative, node.Scope, node.Metadata, node.Signed));
         }
         return new(snapshot.CatalogRevision, projected.AsReadOnly());
     }
