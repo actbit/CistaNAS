@@ -1,0 +1,90 @@
+name: Qualify installed FUSE3 headers and signal-free lifecycle
+on:
+  push:
+    branches: [qa/fuse-managed-typed-no-mount]
+permissions:
+  contents: read
+jobs:
+  qualification:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 7
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 10.0.x
+      - name: Verify existing Linux mount support and supported distro development headers
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(id -u)" -ne 0
+          command -v cc
+          command -v pkg-config
+          if ! pkg-config --exists fuse3; then
+            sudo apt-get update -qq
+            sudo apt-get install -y --no-install-recommends libfuse3-dev
+          fi
+          dpkg-query -W libfuse3-dev
+          pkg-config --modversion fuse3
+          printf '%s\n' "$(pkg-config --variable=includedir fuse3)"
+      - name: Inspect ABI transition without mount or files on kernel
+        shell: bash
+        run: |
+          set -euo pipefail
+          git rev-parse HEAD HEAD^{tree}
+          root=$(mktemp -d)
+          cat > "$root/inspect.c" <<'EOF'
+          #define FUSE_USE_VERSION 31
+          #include <fuse.h>
+          #include <stdio.h>
+          #include <errno.h>
+          #include <string.h>
+          #if FUSE_MAJOR_VERSION != 3 || FUSE_MINOR_VERSION != 14 || !defined(__x86_64__)
+          #error qualified only on Linux x64 libfuse3.14 headers
+          #endif
+          int cistanas_fuse_ro_session_314(
+              int (*getattr_cb)(const char *,struct stat *,struct fuse_file_info *),
+              int (*open_cb)(const char *,struct fuse_file_info *),
+              int (*read_cb)(const char *,char *,size_t,off_t,struct fuse_file_info *),
+              int (*release_cb)(const char *,struct fuse_file_info *),
+              void *(*init_cb)(struct fuse_conn_info *,struct fuse_config *),
+              void (*destroy_cb)(void *),void (*completed)(void)) {
+              struct fuse_operations ops = {
+                  .getattr=getattr_cb,.open=open_cb,.read=read_cb,
+                  .release=release_cb,.init=init_cb,.destroy=destroy_cb
+              };
+              fprintf(stderr,"FUSE_ABI native-entry headers=%d.%d runtime=%d\n",
+                   FUSE_MAJOR_VERSION,FUSE_MINOR_VERSION,fuse_version());
+              fflush(stderr);
+              if (fuse_version()!=314 || !completed || !ops.getattr || !ops.open
+                   || !ops.read || !ops.release || !ops.init || !ops.destroy) return -EINVAL;
+              const char path[]="/fixture.bin", expected[]="managed-fuse-callbacks";
+              struct fuse_conn_info conn={0};
+              struct fuse_config cfg={0};
+              struct fuse_file_info fi={0};
+              struct stat st={0};
+              char buf[sizeof(expected)]={0};
+              void *state=ops.init(&conn,&cfg);
+              fprintf(stderr,"FUSE_ABI typed-init-return\n");
+              if (ops.getattr(path,&st,&fi)!=0 || st.st_size!=sizeof(expected)-1) return -EIO;
+              if (ops.open(path,&fi)!=0) return -EIO;
+              int got=ops.read(path,buf,sizeof(buf),0,&fi);
+              int release=ops.release(path,&fi);
+              ops.destroy(state);
+              if (got!=sizeof(expected)-1 || release!=0 || memcmp(buf,expected,sizeof(expected)-1)) return -EIO;
+              fprintf(stderr,"FUSE_ABI typed-contract 6 callbacks read-equivalent release-confirmed\n");
+              completed();
+              fprintf(stderr,"FUSE_ABI native-exit\n");
+              fflush(stderr);
+              return 0;
+          }
+          EOF
+          cc -Wall -Wextra -Werror -fPIC -shared "$root/inspect.c" $(pkg-config --cflags --libs fuse3) -o "$root/inspect.so"
+          ldd "$root/inspect.so" | grep -E 'libfuse3\.so\.3'
+          export CISTANAS_QA_EXACT_FUSE_BRIDGE="$root/inspect.so"
+          dotnet test CistaNAS.Fuse.Tests -c Release --filter FullyQualifiedName~QualifyCallbackTableWithoutMounting --logger 'console;verbosity=detailed' --logger 'trx;LogFileName=abi.trx' --results-directory "$root/result"
+          grep -F "FUSE_ABI native-entry" "$root/result/abi.trx"
+          grep -F "FUSE_ABI typed-contract" "$root/result/abi.trx"
+          grep -F "FUSE_ABI native-exit" "$root/result/abi.trx"
