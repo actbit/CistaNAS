@@ -87,7 +87,7 @@ internal static class V8StoppedIndexedStatus
                     || receipt.CompletedGeneration != anchor.ExpectedGeneration + 1 || ordinals.Count != anchor.ChunkCount
                     || !await db.Set<V8FileDescriptorRecord>().AsNoTracking().AnyAsync(f =>
                         f.DeploymentId == anchor.DeploymentId && f.VolumeId == anchor.VolumeId && f.FileId == anchor.FileId
-                        && f.OwnerId == anchor.OwnerId && f.KeyEpoch == anchor.KeyEpoch
+                        && f.Volume.OwnerId == anchor.OwnerId && f.KeyEpoch == anchor.KeyEpoch
                         && f.Generation >= anchor.ExpectedGeneration + 1, ct)))
                     return null;
                 State state = receipt is not null ? State.Completed : anchor.IsExpired ? State.Expired
