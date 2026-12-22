@@ -1130,6 +1130,13 @@ public sealed partial class V8OwnerVolumeEndpointTests
                         Assert.Equal(SHA256.HashData(second), SHA256.HashData(atomicBytes));
                         Console.WriteLine("V8 signed save and owner proof committed together; returning recipient full SHA matches.");
                     }
+                    // The atomically committed new file advances the volume revision, while
+                    // its exact replay does not. A challenge for the old revision must fail.
+                    await DeniedAsync(recipientFiles, "/fixture/signed-current", HttpStatusCode.NotFound);
+                    var currentAuthority = await scopeDb.V8VolumeAuthorities.AsNoTracking()
+                        .SingleAsync(a => a.DeploymentId == deployment && a.VolumeId == volume);
+                    Assert.Equal(expectedScope.AuthorityRevision + 1, currentAuthority.CatalogRevision);
+                    expectedScope = expectedScope with { AuthorityRevision = currentAuthority.CatalogRevision!.Value };
                     var users = services.ServiceProvider.GetRequiredService<UserManager<ApplicationUser>>();
                     var account = Assert.IsType<ApplicationUser>(await users.FindByIdAsync(otherId));
                     Assert.True(await users.CheckPasswordAsync(account, "Synthetic-fixture-Password-8!"));
