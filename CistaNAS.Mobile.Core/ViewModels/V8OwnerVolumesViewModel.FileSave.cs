@@ -9,7 +9,7 @@ namespace CistaNAS.Mobile.Core.ViewModels;
 
 public sealed partial class V8OwnerVolumesViewModel
 {
-    public sealed record FileSource(Stream Stream, long Length, IDisposable? PickerFile = null) : IAsyncDisposable
+    public sealed record FileSource(Stream Stream, long Length, string DisplayName, IDisposable? PickerFile = null) : IAsyncDisposable
     {
         public async ValueTask DisposeAsync()
         {
@@ -22,7 +22,6 @@ public sealed partial class V8OwnerVolumesViewModel
     private int _nextFileChunk;
     private bool _commitAttempted;
     [ObservableProperty] private string _fileSigningPassword = "";
-    [ObservableProperty] private bool _needsFileSigningPassword;
     public bool CanPrepareFile => !HasFileDraft;
     [ObservableProperty] private string _filePassword = "";
     [ObservableProperty] private string _filePrepared = "";
@@ -33,18 +32,20 @@ public sealed partial class V8OwnerVolumesViewModel
         => Operate(ct, async (scope, op, stop) =>
         {
             if (_owner is not { } owner || SelectedId is not { } volumeId || !CanPrepareFile) return;
-            byte[] secret = [];
+            byte[] secret = [], signing = [];
             try
             {
-                string entered = FilePassword;
-                op.Commit(() => { scope.EnsureCurrent(); FilePassword = ""; FileStatus = ""; });
+                string entered = FilePassword, communication = FileSigningPassword;
+                op.Commit(() => { scope.EnsureCurrent(); FilePassword = FileSigningPassword = ""; FileStatus = ""; });
                 secret = Utf8.GetBytes(entered);
-                if (secret.Length == 0)
+                signing = Utf8.GetBytes(communication);
+                entered = communication = "";
+                if (secret.Length == 0 || signing.Length == 0)
                 {
-                    op.Commit(() => FileStatus = "ボリュームパスワードを入力してください。");
+                    op.Commit(() => FileStatus = "ボリュームと署名用のパスワードを入力してください。");
                     return;
                 }
-                if (!await scope.Client.IsSignedOwnerFileSaveAvailableAsync(owner, stop))
+                if (!await scope.Client.IsNamedOwnerRootSaveAvailableAsync(owner, stop))
                 {
                     op.Commit(() => FileStatus = "この接続先ではV8ファイル保存を利用できません。");
                     return;
@@ -60,62 +61,35 @@ public sealed partial class V8OwnerVolumesViewModel
                 await using var ownedSource = source;
                 var stream = ownedSource.Stream;
                 stop.ThrowIfCancellationRequested();
-                var target = new V8FileDekContext(volume.Scope.DeploymentId, volumeId,
-                    Guid.NewGuid(), volume.Scope.KeyEpoch);
-                var draft = await Task.Run(() => scope.Client.PrepareOwnerFileFromStreamAsync(owner, volume,
-                    target, Guid.NewGuid(), 0, stream, source.Length, secret, stop), stop);
+                var draft = await Task.Run(() => scope.Client.PrepareNamedOwnerRootFileAsync(owner, volume,
+                    source.DisplayName, stream, source.Length, secret, signing, stop), stop);
                 op.Commit(() =>
                 {
                     scope.EnsureCurrent();
                     _fileDraft = draft;
-                    HasFileDraft = NeedsFileSigningPassword = true;
-                    FilePrepared = $"未送信: {source.Length:N0} バイト、保存先 {volumeId:D}、ファイル ID {target.FileId:D}";
+                    HasFileDraft = true;
+                    FilePrepared = $"未送信: {source.DisplayName}（{source.Length:N0} バイト）\n保存先ルート: {volumeId:D}、ファイル ID {draft.File.FileId:D}";
                     FileStatus = "保存先を確認してから送信してください。";
                 });
             }
             catch (Exception ex) when (ex is ArgumentException or IOException or CryptographicException
-                or NotSupportedException or InvalidOperationException)
+                or HttpRequestException or NotSupportedException or InvalidOperationException)
             {
                 if (!stop.IsCancellationRequested)
-                    op.Commit(() => FileStatus = "準備できませんでした。接続先、パスワード、ファイルサイズを確認してください。");
+                    op.Commit(() => FileStatus = "準備できませんでした。接続先、パスワード、ファイル名とサイズを確認してください。");
             }
-            finally { CryptographicOperations.ZeroMemory(secret); }
+            finally
+            {
+                CryptographicOperations.ZeroMemory(secret);
+                CryptographicOperations.ZeroMemory(signing);
+            }
         });
 
     [RelayCommand]
     private Task SaveFileAsync(CancellationToken ct) => Operate(ct, async (scope, op, stop) =>
     {
         if (_owner is not { } owner || _fileDraft is not { } draft) return;
-        if (!draft.IsAtomicSigned)
-        {
-            byte[] secret = [];
-            try
-            {
-                string entered = FileSigningPassword;
-                op.Commit(() => FileSigningPassword = "");
-                if (entered.Length is < 1 or > 1024)
-                {
-                    op.Commit(() => FileStatus = "署名用パスワードを入力してください。まだ送信していません。");
-                    return;
-                }
-                secret = Utf8.GetBytes(entered);
-                var signed = await Task.Run(() => scope.Client.SignPreparedOwnerFileSave(owner, draft, secret, stop), stop);
-                op.Commit(() =>
-                {
-                    scope.EnsureCurrent();
-                    _fileDraft = signed;
-                    NeedsFileSigningPassword = false;
-                });
-                draft = signed;
-            }
-            catch (Exception ex) when (ex is ArgumentException or CryptographicException or InvalidDataException)
-            {
-                if (!stop.IsCancellationRequested)
-                    op.Commit(() => FileStatus = "署名用パスワードを確認してください。まだ送信していません。");
-                return;
-            }
-            finally { CryptographicOperations.ZeroMemory(secret); }
-        }
+        if (!draft.IsNamed || !draft.IsAtomicSigned) return;
 
         try
         {
@@ -138,7 +112,7 @@ public sealed partial class V8OwnerVolumesViewModel
             {
                 scope.EnsureCurrent();
                 ResetFileSave();
-                FileStatus = $"データと共有用署名の保存を確認しました。ファイル ID: {draft.File.FileId:D}、世代: {receipt.Generation}";
+                FileStatus = $"ファイル名、内容、共有用署名の保存を確認しました。ファイル ID: {draft.File.FileId:D}、世代: {receipt.Generation}";
             });
         }
         catch (Exception ex) when (ex is IOException or HttpRequestException or OperationCanceledException
@@ -164,7 +138,6 @@ public sealed partial class V8OwnerVolumesViewModel
     private void ResetFileSave()
     {
         FileSigningPassword = "";
-        NeedsFileSigningPassword = false;
         _fileDraft = null;
         _admittedFile = false;
         _nextFileChunk = 0;

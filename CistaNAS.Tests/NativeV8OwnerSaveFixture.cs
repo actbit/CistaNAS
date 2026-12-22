@@ -75,30 +75,36 @@ internal static class NativeV8OwnerSaveFixture
                 while (!panel.IsEnabled || !finished()) await Task.Delay(20, stop.Token);
             }
 
+            var signer = Find<TextBox>("SigningPassword");
+            Assert.Equal('*', signer.PasswordChar);
             password.Text = "incorrect-local-owner-password";
+            signer.Text = communicationPassword;
             await Click(pick, () => status.Text?.Contains("準備に失敗", StringComparison.Ordinal) == true);
             Assert.Empty(password.Text ?? "");
+            Assert.Empty(signer.Text ?? "");
             Assert.Equal(0, handler.WriteRequests);
             Assert.False(send.IsEnabled);
 
             password.Text = volumePassword;
-            await Click(pick, () => send.IsEnabled);
-            Assert.Empty(password.Text ?? "");
-            Assert.Equal(0, handler.WriteRequests);
-            Assert.Contains("未送信", prepared.Text!);
-            Assert.Equal(2, picks);
-            File.Delete(sourcePath); // The actual selected stream was closed before confirmation.
-
-            var signer = Find<TextBox>("SigningPassword");
-            Assert.Equal('*', signer.PasswordChar);
             signer.Text = "incorrect-communication-password";
-            await Click(send, () => status.Text?.Contains("署名用パスワードを確認", StringComparison.Ordinal) == true);
+            await Click(pick, () => status.Text?.Contains("準備に失敗", StringComparison.Ordinal) == true);
+            Assert.Empty(password.Text ?? "");
             Assert.Empty(signer.Text ?? "");
             Assert.Equal(0, handler.WriteRequests);
+            Assert.False(send.IsEnabled);
 
+            password.Text = volumePassword;
             signer.Text = communicationPassword;
+            await Click(pick, () => send.IsEnabled);
+            Assert.Empty(password.Text ?? "");
+            Assert.Empty(signer.Text ?? "");
+            Assert.Equal(0, handler.WriteRequests);
+            Assert.Contains("未送信", prepared.Text!);
+            Assert.Contains(Path.GetFileName(sourcePath), prepared.Text!);
+            Assert.Equal(3, picks);
+            File.Delete(sourcePath);
             await Click(send, () => retry.IsEnabled);
-            Assert.False(signer.IsVisible);
+            Assert.False(signer.IsEffectivelyEnabled);
             Assert.Empty(signer.Text ?? "");
             Assert.Equal(1, handler.Commits);
             Assert.Equal(1, handler.Admissions);
@@ -108,7 +114,7 @@ internal static class NativeV8OwnerSaveFixture
             Assert.Equal(2, handler.Commits);
             Assert.Equal(1, handler.Admissions);
             Assert.Equal(2, handler.Chunks);
-            Assert.Equal(2, picks);
+            Assert.Equal(3, picks);
             Assert.Empty(prepared.Text ?? "");
             Assert.False(retry.IsEnabled);
             return handler.FileId ?? throw new InvalidDataException("No saved file ID.");
@@ -130,7 +136,7 @@ internal static class NativeV8OwnerSaveFixture
             string? path = request.RequestUri?.AbsolutePath;
             if (path?.EndsWith("/owner-proof", StringComparison.Ordinal) == true)
                 throw new InvalidOperationException("Atomic save may not make a separate proof request.");
-            if (path?.Contains("/signed-saves/", StringComparison.Ordinal) != true) return await base.SendAsync(request, ct);
+            if (path?.Contains("/named-saves/", StringComparison.Ordinal) != true) return await base.SendAsync(request, ct);
             if (path.EndsWith("/admission", StringComparison.Ordinal)) Interlocked.Increment(ref _admissions);
             if (path.Contains("/chunks/", StringComparison.Ordinal)) Interlocked.Increment(ref _chunks);
             if (!path.EndsWith("/commit", StringComparison.Ordinal)) return await base.SendAsync(request, ct);
