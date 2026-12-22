@@ -44,6 +44,7 @@ public sealed class V8LoopbackOwnerCliTests
         if (Environment.GetEnvironmentVariable("CISTANAS_QA_V8_CLI_DLL") is not { Length: > 0 } cli)
             return; // The QA job additionally requires native result markers.
         Assert.True(OperatingSystem.IsLinux() && File.Exists("/dev/fuse") && Path.IsPathFullyQualified(cli) && File.Exists(cli));
+        string? realWeb = Environment.GetEnvironmentVariable("CISTANAS_QA_V8_PROGRAM_DLL");
         const string owner = "v8-cli-synthetic-owner", filename = "cli-owned.txt";
         const string accountPassword = "Synthetic-loopback-Account-38!";
         const string volumeSecret = "fixture loopback volume unlock", communicationSecret = "fixture loopback communication pass";
@@ -96,6 +97,8 @@ public sealed class V8LoopbackOwnerCliTests
                     await api.StageOwnerFileChunkAsync(ownerScope, draft, ordinal, login.Token);
                 Assert.Equal(1, (await api.CommitOwnerFileSaveAsync(ownerScope, draft, login.Token)).Generation);
 
+                if (realWeb is null)
+                {
                 await RunChildMountAsync(Origin(server), writable: true, async (child, deadline) =>
                 {
                     await using (var old = File.OpenRead(path))
@@ -136,7 +139,13 @@ public sealed class V8LoopbackOwnerCliTests
                     Assert.Equal(2, Assert.Single(names.Entries).FileScope!.ContentGeneration);
                 }
                 finally { CryptographicOperations.ZeroMemory(key); }
+                }
                 await server.StopAsync();
+            }
+            if (realWeb is not null)
+            {
+                await RunActualProgramPairAsync(realWeb);
+                return;
             }
             {
                 await using var server = BuildHttps(writes: false); // No writable route on remount.
@@ -163,6 +172,206 @@ public sealed class V8LoopbackOwnerCliTests
             if (await MountToolAsync("mountpoint", "-q", mount) != 0) root.Delete(recursive: true);
         }
 
+        async Task RunActualProgramPairAsync(string web)
+        {
+            Assert.True(Path.IsPathFullyQualified(web) && File.Exists(web));
+            File.SetUnixFileMode(root.FullName, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+            string source = Path.Combine(root.FullName, "source-pair");
+            string work = Path.Combine(root.FullName, "serve-pair");
+            string certPath = Path.Combine(root.FullName, "tls.pfx");
+            await File.WriteAllBytesAsync(certPath, cert.Export(X509ContentType.Pfx));
+            File.SetUnixFileMode(certPath, UnixFileMode.UserRead | UnixFileMode.UserWrite);
+            var expected = new V8ExpectedSnapshot(deployment, volume, 1, 1);
+            var report = await V8QuiescedLocalPair.CopyAsync(dbPath, Path.Combine(root.FullName, "objects"), source, expected, ownerPin);
+            Assert.Equal(1, report.Files);
+            var preserved = SHA256.HashData(await File.ReadAllBytesAsync(Path.Combine(source, "database.sqlite")));
+            Assert.False(Directory.Exists(work));
+            Assert.False(File.Exists(Path.Combine(source, V8QuiescedLocalPair.DedicatedWorkMarker)));
+            await Assert.ThrowsAsync<InvalidDataException>(() => V8QuiescedLocalPair.CopyDedicatedWorkAsync(
+                Path.Combine(source, V8QuiescedLocalPair.DatabaseFile), Path.Combine(source, V8QuiescedLocalPair.ObjectsDirectory),
+                work, expected with { CatalogRevision = 2 }, ownerPin));
+            Assert.False(Directory.Exists(work));
+            Assert.Empty(Directory.EnumerateDirectories(root.FullName, ".v8-pair-tmp-*"));
+            Console.WriteLine("V8_REAL_PROGRAM_REJECTED_PAIR_NOT_PUBLISHED");
+
+            for (int iteration = 0; iteration < 2; ++iteration)
+            {
+                int port = FreeLoopbackPort();
+                var endpoint = new Uri($"https://127.0.0.1:{port}");
+                var (proc, output) = LaunchWeb(port, paired: true);
+                using (proc)
+                try
+                {
+                    await WaitForProgramAsync(proc, output, endpoint, paired: true);
+                    Assert.Equal("verified working pair", await File.ReadAllTextAsync(Path.Combine(work,
+                        V8QuiescedLocalPair.DedicatedWorkMarker)));
+                    Assert.False(File.Exists(Path.Combine(source, V8QuiescedLocalPair.DedicatedWorkMarker)));
+                    Console.WriteLine($"V8_REAL_PROGRAM_PUBLISHED_WORK_ROLE {iteration}");
+                    using var http = new HttpClient(TrustFixture()) { BaseAddress = endpoint };
+                    using var loginResult = await http.PostAsJsonAsync("/api/v1/auth/login", new LoginRequest(owner, accountPassword));
+                    Console.WriteLine($"V8_REAL_PROGRAM_ORDINARY_LOGIN_HTTP {(int)loginResult.StatusCode}");
+                    loginResult.EnsureSuccessStatusCode();
+                    var auth = Assert.IsType<LoginResponse>(await loginResult.Content.ReadFromJsonAsync<LoginResponse>());
+                    http.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", auth.AccessToken);
+                    using var options = await http.SendAsync(new HttpRequestMessage(HttpMethod.Head,
+                        "/api/v8/owner/volumes/signed-file-save-capability"));
+                    Assert.True(options.StatusCode is HttpStatusCode.NotFound or HttpStatusCode.MethodNotAllowed);
+                    Assert.False(options.Headers.Contains("X-CistaNAS-V8-Owner-Save-Capability"));
+                    using var ordinaryPut = await http.PutAsJsonAsync($"/api/v8/owner/volumes/{volume:D}", new { });
+                    Assert.Equal(HttpStatusCode.MethodNotAllowed, ordinaryPut.StatusCode);
+
+                    if (iteration == 0)
+                    {
+                        var (parallel, parallelLog) = LaunchWeb(FreeLoopbackPort(), paired: true);
+                        using (parallel)
+                        {
+                            await parallel.WaitForExitAsync(new CancellationTokenSource(TimeSpan.FromSeconds(20)).Token);
+                            Assert.NotEqual(0, parallel.ExitCode);
+                            Assert.Contains("serve-pair.lock", await parallelLog);
+                        }
+                    }
+                    await RunChildMountAsync(endpoint, writable: false, async (_, stop) =>
+                    {
+                        await using var file = File.OpenRead(path);
+                        byte[] hash = await SHA256.HashDataAsync(file, stop);
+                        Assert.Equal(initial.LongLength, file.Length);
+                        Assert.Equal(SHA256.HashData(initial), hash);
+                        Console.WriteLine($"V8_REAL_PROGRAM_KERNEL_PAIR_SHA {iteration} {Convert.ToHexString(hash)}");
+                    });
+                }
+                finally
+                {
+                    await StopProgramAsync(proc);
+                    Console.WriteLine("V8_REAL_PROGRAM_CHILD_STARTUP_DIAGNOSTICS:");
+                    Console.WriteLine(await output);
+                }
+            }
+            Assert.Equal(preserved, SHA256.HashData(await File.ReadAllBytesAsync(Path.Combine(source, "database.sqlite"))));
+
+            var (stock, stockLog) = LaunchWeb(FreeLoopbackPort(), paired: false);
+            using (stock)
+            {
+                // Legacy startup pointed at a dedicated working pair must refuse before services touch it.
+                try
+                {
+                    await stock.WaitForExitAsync(new CancellationTokenSource(TimeSpan.FromSeconds(20)).Token);
+                    Assert.NotEqual(0, stock.ExitCode);
+                    Assert.Contains("Use the dedicated read-only Program profile", await stockLog);
+                    Console.WriteLine("V8_REAL_PROGRAM_LEGACY_REFUSED_PAIRED_WORK_ROOT");
+                }
+                finally { await StopProgramAsync(stock); }
+            }
+
+            (Process, Task<string>) LaunchWeb(int port, bool paired)
+            {
+                var spec = new ProcessStartInfo("dotnet") { RedirectStandardOutput = true, RedirectStandardError = true, UseShellExecute = false,
+                    WorkingDirectory = Path.GetDirectoryName(web)! };
+                spec.ArgumentList.Add(web);
+                spec.Environment["ASPNETCORE_ENVIRONMENT"] = "Production";
+                spec.Environment["CistaNas__Jwt__SigningKey"] = Convert.ToHexString(jwtKey);
+                spec.Environment["CistaNas__DataRoot"] = work;
+                spec.Environment["CistaNas__Database__Provider"] = "sqlite";
+                spec.Environment["CistaNas__Storage__Provider"] = "local";
+                spec.Environment["CistaNas__Backup__Enabled"] = "false";
+                spec.Environment["CistaNas__V8__DeploymentId"] = deployment.ToString("D");
+                spec.Environment["PrivateV8OwnerPair__Enabled"] = paired ? "true" : "false";
+                if (paired) spec.Environment["AllowedHosts"] = "127.0.0.1";
+                spec.Environment["PrivateV8OwnerPair__Workspace"] = root.FullName;
+                spec.Environment["PrivateV8OwnerPair__Port"] = port.ToString();
+                spec.Environment["PrivateV8OwnerPair__Volume"] = volume.ToString("D");
+                spec.Environment["PrivateV8OwnerPair__Epoch"] = "1";
+                spec.Environment["PrivateV8OwnerPair__CatalogRevision"] = "1";
+                spec.Environment["PrivateV8OwnerPair__Owner"] = owner;
+                spec.Environment["PrivateV8OwnerPair__OwnerFingerprint"] = ownerPin.Fingerprint;
+                var process = Process.Start(spec)!;
+                return (process, CaptureAsync(process));
+            }
+            async Task<string> CaptureAsync(Process p)
+            {
+                var stdout = SelectedLinesAsync(p.StandardOutput);
+                var stderr = SelectedLinesAsync(p.StandardError);
+                return (await stdout) + (await stderr);
+            }
+
+            async Task<string> SelectedLinesAsync(StreamReader reader)
+            {
+                // Drain both pipes. Keep only bounded non-payload startup observations.
+                var selected = new System.Text.StringBuilder();
+                while (await reader.ReadLineAsync() is { } line)
+                {
+                    if (selected.Length >= 4096) continue;
+                    string? observation = null;
+                    if (line.Contains("Now listening on: https://127.0.0.1:", StringComparison.Ordinal))
+                        observation = "loopback TLS listener logged";
+                    else if (line.Contains("Application started.", StringComparison.Ordinal))
+                        observation = "application started";
+                    else if (line.Contains("Application is shutting down", StringComparison.Ordinal))
+                        observation = "application stopping";
+                    else if (line.Contains("Unable to resolve service for type", StringComparison.Ordinal)
+                        && line.Contains("CistaNAS.Web.Services.VolumeService", StringComparison.Ordinal)
+                        && line.Contains("CistaNAS.Web.Authorization.CistaAuthorizationHandler", StringComparison.Ordinal))
+                        observation = "authorization handler DI: missing VolumeService activating CistaAuthorizationHandler";
+                    else if (line.Contains("serve-pair.lock", StringComparison.Ordinal))
+                        observation = "dedicated lease serve-pair.lock mentioned";
+                    else if (line.Contains("Use the dedicated read-only Program profile", StringComparison.Ordinal))
+                        observation = "Use the dedicated read-only Program profile";
+                    else if (line.Contains("Unhandled exception.", StringComparison.Ordinal)
+                        || line.Contains("An unhandled exception was thrown by the application", StringComparison.Ordinal))
+                        observation = "unhandled exception marker (payload suppressed)";
+                    if (observation is not null) selected.AppendLine(observation);
+                }
+                return selected.ToString();
+            }
+            async Task WaitForProgramAsync(Process p, Task<string> output, Uri endpoint, bool paired)
+            {
+                using var wait = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+                using var client = new HttpClient(TrustFixture()) { BaseAddress = endpoint };
+                var elapsed = Stopwatch.StartNew();
+                string last = "none";
+                var observations = new HashSet<string>(StringComparer.Ordinal);
+                try
+                {
+                    while (!wait.IsCancellationRequested)
+                    {
+                        if (p.HasExited) throw new IOException("Actual Program exited early: " + await output);
+                        try
+                        {
+                            using var response = await client.GetAsync("/api/v8/owner/volumes", wait.Token);
+                            last = $"validated HTTPS HTTP {(int)response.StatusCode}";
+                            if (observations.Count < 8 && observations.Add(last))
+                                Console.WriteLine($"V8_REAL_PROGRAM_READINESS {elapsed.ElapsedMilliseconds}ms {last}");
+                            if (response.StatusCode == HttpStatusCode.Unauthorized) return;
+                        }
+                        catch (HttpRequestException error)
+                        {
+                            var root = error.GetBaseException();
+                            last = $"HTTPS transport {error.HttpRequestError}/{root.GetType().Name}";
+                            if (observations.Count < 8 && observations.Add(last))
+                                Console.WriteLine($"V8_REAL_PROGRAM_READINESS {elapsed.ElapsedMilliseconds}ms {last}");
+                        }
+                        await Task.Delay(100, wait.Token);
+                    }
+                }
+                catch (OperationCanceledException) when (wait.IsCancellationRequested) { }
+                throw new IOException($"Actual Program did not report the paired reader; last observation: {last}.");
+            }
+            async Task StopProgramAsync(Process p)
+            {
+                if (!p.HasExited)
+                {
+                    Assert.Equal(0, await MountToolAsync("kill", "-TERM", p.Id.ToString()));
+                    await p.WaitForExitAsync(new CancellationTokenSource(TimeSpan.FromSeconds(20)).Token);
+                    Assert.Equal(0, p.ExitCode);
+                }
+            }
+            static int FreeLoopbackPort()
+            {
+                using var listener = new System.Net.Sockets.TcpListener(IPAddress.Loopback, 0);
+                listener.Start();
+                return ((IPEndPoint)listener.LocalEndpoint).Port;
+            }
+        }
+
         async Task RunChildMountAsync(Uri origin, bool writable, Func<Process, CancellationToken, Task> use)
         {
             Assert.Equal("https", origin.Scheme);
@@ -181,10 +390,13 @@ public sealed class V8LoopbackOwnerCliTests
             spec.Environment["SSL_CERT_DIR"] = trustDir;
             using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(55));
             using var child = Process.Start(spec) ?? throw new IOException("Could not launch the actual CLI in its private PTY.");
+            string cliPhase = "account prompt";
             try
             {
                 await PromptAsync(child, "Account password: ", accountPassword, deadline.Token);
+                cliPhase = "volume unlock prompt";
                 await PromptAsync(child, "V8 volume password: ", volumeSecret, deadline.Token);
+                cliPhase = "post-unlock before observed kernel mount";
                 while (await MountToolAsync("mountpoint", "-q", mount) != 0)
                 {
                     if (child.HasExited) throw new IOException($"V8 CLI exited before mounting: {child.ExitCode}");
@@ -195,11 +407,60 @@ public sealed class V8LoopbackOwnerCliTests
                 await child.WaitForExitAsync(deadline.Token);
                 Assert.Equal(0, child.ExitCode);
             }
+            catch when (child.HasExited)
+            {
+                // The previous prompts have already been consumed. Filter the remaining
+                // PTY and stderr; never emit raw child text, input, names or paths.
+                var capture = await Task.WhenAll(ClassifyCliTailAsync(child.StandardOutput),
+                    ClassifyCliTailAsync(child.StandardError));
+                var signals = capture.SelectMany(x => x).Distinct().ToArray();
+                Console.WriteLine($"V8_REAL_CLI_EXIT {child.ExitCode} phase={cliPhase}; class={(signals.Length == 0 ? "no recognized diagnostic" : string.Join(", ", signals))}");
+                throw;
+            }
             finally
             {
                 if (await MountToolAsync("mountpoint", "-q", mount) == 0) await MountToolAsync("fusermount3", "-u", mount);
                 if (!child.HasExited) { child.Kill(entireProcessTree: true); await child.WaitForExitAsync(); }
             }
+        }
+
+        static async Task<IReadOnlyCollection<string>> ClassifyCliTailAsync(StreamReader stream)
+        {
+            var matches = new HashSet<string>(StringComparer.Ordinal);
+            for (int i = 0; i < 64 && await stream.ReadLineAsync() is { } line; ++i)
+            {
+                if (line.Contains("failed to open /dev/fuse", StringComparison.OrdinalIgnoreCase))
+                    matches.Add(line.Contains("Permission denied", StringComparison.OrdinalIgnoreCase)
+                        ? "native /dev/fuse access denied" : "native /dev/fuse open failed");
+                else if (line.Contains("failed to mount", StringComparison.OrdinalIgnoreCase)
+                    || line.Contains("fusermount3:", StringComparison.OrdinalIgnoreCase)
+                    || line.Contains("mounting failed", StringComparison.OrdinalIgnoreCase))
+                    matches.Add(line.Contains("Operation not permitted", StringComparison.OrdinalIgnoreCase)
+                        ? "native mount not permitted" : "native fuse mount tool error");
+                else if (line.Contains("fuse: device not found", StringComparison.OrdinalIgnoreCase))
+                    matches.Add("native FUSE device unavailable");
+                else if (line.Contains("libfuse3 could not be loaded", StringComparison.OrdinalIgnoreCase))
+                    matches.Add("native libfuse3 load error");
+                else if (line.Contains("The verified namespace is unavailable", StringComparison.OrdinalIgnoreCase))
+                    matches.Add("verified owner namespace unavailable");
+                else if (line.Contains("The V8 owner is not enrolled", StringComparison.OrdinalIgnoreCase)
+                    || line.Contains("V8 owner identity is unavailable", StringComparison.OrdinalIgnoreCase))
+                    matches.Add("owner identity unavailable");
+                else if (line.Contains("V8 owner volume is unavailable", StringComparison.OrdinalIgnoreCase))
+                    matches.Add("exact owner volume unavailable");
+                else if (line.Contains("authentication tag", StringComparison.OrdinalIgnoreCase)
+                    || line.Contains("password does not", StringComparison.OrdinalIgnoreCase))
+                    matches.Add("local unlock authentication error");
+                else if (line.Contains("401 (Unauthorized)", StringComparison.OrdinalIgnoreCase)
+                    || line.Contains("404 (Not Found)", StringComparison.OrdinalIgnoreCase)
+                    || line.Contains("429 (Too Many Requests)", StringComparison.OrdinalIgnoreCase)
+                    || line.Contains("500 (Internal Server Error)", StringComparison.OrdinalIgnoreCase))
+                    matches.Add(line.Contains("401") ? "owner endpoint HTTP401" : line.Contains("404") ? "owner endpoint HTTP404"
+                        : line.Contains("429") ? "owner endpoint HTTP429" : "owner endpoint HTTP500");
+                else if (line.Contains("Mount failed:", StringComparison.Ordinal))
+                    matches.Add("mount failed without recognized class");
+            }
+            return matches;
         }
 
         static async Task RequireSavePromptAsync(Process child, string prompt, string secret, Task dirty, CancellationToken ct)

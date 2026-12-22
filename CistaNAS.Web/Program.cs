@@ -1,3 +1,5 @@
+using CistaNAS.Web.Services.V8;
+using System.Net;
 using System.Security.Cryptography;
 using System.Text;
 using System.Threading.RateLimiting;
@@ -46,6 +48,15 @@ builder.Services.AddOptions<CistaNasOptions>()
     .ValidateOnStart();
 var cista = builder.Configuration.GetSection(CistaNasOptions.SectionName)
     .Get<CistaNasOptions>() ?? new CistaNasOptions();
+
+
+// This distinct profile has no legacy data lifecycle, hosted writers or mutation routes.
+await using var pairedOwner = await V8DedicatedOwnerPair.TryPrepareAsync(builder.Configuration, cista);
+if (pairedOwner is not null)
+{
+    builder.WebHost.ConfigureKestrel(k => k.Listen(IPAddress.Loopback, pairedOwner.Port,
+        listen => listen.UseHttps(pairedOwner.CertificatePath)));
+}
 
 // ---- JWT 認証 / 認可 ----
 if (string.IsNullOrWhiteSpace(cista.Jwt.SigningKey))
@@ -178,7 +189,8 @@ builder.Services.AddAuthorization(options =>
 });
 
 // 認可ハンドラ — VolumeService（Singleton）に依存するため Singleton 登録
-builder.Services.AddSingleton<IAuthorizationHandler, CistaAuthorizationHandler>();
+if (pairedOwner is null)
+    builder.Services.AddSingleton<IAuthorizationHandler, CistaAuthorizationHandler>();
 builder.Services.AddCascadingAuthenticationState();
 
 // ---- レート制限 ----
@@ -285,7 +297,8 @@ builder.Services.Configure<ForwardedHeadersOptions>(forwarded =>
 });
 
 // ---- Service 層 DI 登録 ----
-builder.Services.AddCistaNasServices(cista);
+if (pairedOwner is null) builder.Services.AddCistaNasServices(cista);
+else builder.Services.AddDedicatedV8OwnerReads(cista, pairedOwner.Storage);
 
 // JWT SecurityStamp 検証結果のキャッシュ（OnTokenValidated / AccountService 参照）
 builder.Services.AddMemoryCache();
@@ -326,6 +339,20 @@ builder.Services.AddCors(options =>
 });
 
 var app = builder.Build();
+if (pairedOwner is not null)
+{
+    app.UseRouting();
+    app.UseRateLimiter();
+    app.UseAuthentication();
+    app.UseAuthorization();
+    ApiEndpoints.MapLogin(app.MapGroup("/api/v1"));
+    app.MapV8SigningIdentity(pairedOwner.DeploymentId, readOnly: true);
+    app.MapV8OwnerVolumes(pairedOwner.DeploymentId, readOnly: true);
+    app.MapV8NamespaceReads(pairedOwner.DeploymentId, pairedOwner.Storage, ownerOnly: true);
+    app.MapV8PinnedFileReads(pairedOwner.DeploymentId, pairedOwner.Storage, ownerOnlyReadOnly: true);
+    await app.RunAsync();
+    return;
+}
 var catalogRouter = app.Services.GetRequiredService<E2eeCatalogDbRouter>();
 
 if (string.IsNullOrWhiteSpace(cista.Jwt.SigningKey))
