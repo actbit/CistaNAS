@@ -10,7 +10,7 @@ namespace CistaNAS.Web.Api;
 // Isolated fixture adapter. Deliberately unmapped by product startup.
 internal static class V8NamespaceReadEndpoints
 {
-    internal static void MapV8NamespaceReads(this IEndpointRouteBuilder app, Guid deployment, IStorageProvider storage)
+    internal static void MapV8NamespaceReads(this IEndpointRouteBuilder app, Guid deployment, IStorageProvider storage, bool ownerOnly = false)
     {
         if (deployment == Guid.Empty || !storage.SupportsImmutableCreate)
             throw new ArgumentException("An isolated V8 deployment and immutable storage are required.");
@@ -18,7 +18,7 @@ internal static class V8NamespaceReadEndpoints
             .RequireAuthorization(new AuthorizeAttribute { AuthenticationSchemes = JwtBearerDefaults.AuthenticationScheme });
         routes.MapGet("/owner/volumes/{volume:guid}/namespace", (Guid volume, int epoch, HttpContext ctx,
             UserManager<ApplicationUser> users, AppDbContext db) => Read(volume, epoch, null, ctx, users, db));
-        routes.MapGet("/receiver-slots/{slot:guid}/volumes/{volume:guid}/namespace", (Guid slot, Guid volume,
+        if (!ownerOnly) routes.MapGet("/receiver-slots/{slot:guid}/volumes/{volume:guid}/namespace", (Guid slot, Guid volume,
             int epoch, HttpContext ctx, UserManager<ApplicationUser> users, AppDbContext db)
             => Read(volume, epoch, slot, ctx, users, db));
 

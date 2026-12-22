@@ -17,6 +17,27 @@ internal static class PathSanitizer
     // Kestrel already decodes the route value, except for encoded path
     // separators. Decode the original catch-all once, rather than decoding
     // a route value that has already lost the distinction between %25 and %.
+    internal static void MapLogin(IEndpointRouteBuilder api)
+    {
+        api.MapPost("/auth/login", async (LoginRequest req, AuthService auth, CancellationToken ct) =>
+        {
+            try
+            {
+                var res = await auth.AuthenticateAsync(req.Username, req.Password, ct);
+                return res is null
+                    ? Results.Unauthorized()
+                    : Results.Ok(res);
+            }
+            catch (LoginLookupUnavailableException)
+            {
+                return Results.StatusCode(StatusCodes.Status503ServiceUnavailable);
+            }
+        })
+        .AllowAnonymous()
+        .RequireRateLimiting("auth")
+        .WithName("Login");
+    }
+
     public static string SanitizeRouteFileName(HttpContext context, string routeValue)
     {
         string? target = context.Features.Get<IHttpRequestFeature>()?.RawTarget;
@@ -265,23 +286,7 @@ public static class ApiEndpoints
         .RequireRateLimiting("auth")
         .WithName("Setup");
 
-        api.MapPost("/auth/login", async (LoginRequest req, AuthService auth, CancellationToken ct) =>
-        {
-            try
-            {
-                var res = await auth.AuthenticateAsync(req.Username, req.Password, ct);
-                return res is null
-                    ? Results.Unauthorized()
-                    : Results.Ok(res);
-            }
-            catch (LoginLookupUnavailableException)
-            {
-                return Results.StatusCode(StatusCodes.Status503ServiceUnavailable);
-            }
-        })
-        .AllowAnonymous()
-        .RequireRateLimiting("auth")
-        .WithName("Login");
+        MapLogin(api);
 
         api.MapPost("/auth/change-password", async (ChangePasswordRequest req, HttpContext ctx, AuthService auth) =>
         {

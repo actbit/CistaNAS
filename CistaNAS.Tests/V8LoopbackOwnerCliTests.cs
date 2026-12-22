@@ -44,6 +44,7 @@ public sealed class V8LoopbackOwnerCliTests
         if (Environment.GetEnvironmentVariable("CISTANAS_QA_V8_CLI_DLL") is not { Length: > 0 } cli)
             return; // The QA job additionally requires native result markers.
         Assert.True(OperatingSystem.IsLinux() && File.Exists("/dev/fuse") && Path.IsPathFullyQualified(cli) && File.Exists(cli));
+        string? realWeb = Environment.GetEnvironmentVariable("CISTANAS_QA_V8_PROGRAM_DLL");
         const string owner = "v8-cli-synthetic-owner", filename = "cli-owned.txt";
         const string accountPassword = "Synthetic-loopback-Account-38!";
         const string volumeSecret = "fixture loopback volume unlock", communicationSecret = "fixture loopback communication pass";
@@ -96,6 +97,8 @@ public sealed class V8LoopbackOwnerCliTests
                     await api.StageOwnerFileChunkAsync(ownerScope, draft, ordinal, login.Token);
                 Assert.Equal(1, (await api.CommitOwnerFileSaveAsync(ownerScope, draft, login.Token)).Generation);
 
+                if (realWeb is null)
+                {
                 await RunChildMountAsync(Origin(server), writable: true, async (child, deadline) =>
                 {
                     await using (var old = File.OpenRead(path))
@@ -136,7 +139,13 @@ public sealed class V8LoopbackOwnerCliTests
                     Assert.Equal(2, Assert.Single(names.Entries).FileScope!.ContentGeneration);
                 }
                 finally { CryptographicOperations.ZeroMemory(key); }
+                }
                 await server.StopAsync();
+            }
+            if (realWeb is not null)
+            {
+                await RunActualProgramPairAsync(realWeb);
+                return;
             }
             {
                 await using var server = BuildHttps(writes: false); // No writable route on remount.
@@ -161,6 +170,141 @@ public sealed class V8LoopbackOwnerCliTests
             CryptographicOperations.ZeroMemory(phrase);
             CryptographicOperations.ZeroMemory(volumePass);
             if (await MountToolAsync("mountpoint", "-q", mount) != 0) root.Delete(recursive: true);
+        }
+
+        async Task RunActualProgramPairAsync(string web)
+        {
+            Assert.True(Path.IsPathFullyQualified(web) && File.Exists(web));
+            File.SetUnixFileMode(root.FullName, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+            string source = Path.Combine(root.FullName, "source-pair");
+            string work = Path.Combine(root.FullName, "serve-pair");
+            string certPath = Path.Combine(root.FullName, "tls.pfx");
+            await File.WriteAllBytesAsync(certPath, cert.Export(X509ContentType.Pfx));
+            File.SetUnixFileMode(certPath, UnixFileMode.UserRead | UnixFileMode.UserWrite);
+            var expected = new V8ExpectedSnapshot(deployment, volume, 1, 1);
+            var report = await V8QuiescedLocalPair.CopyAsync(dbPath, Path.Combine(root.FullName, "objects"), source, expected, ownerPin);
+            Assert.Equal(1, report.Files);
+            var preserved = SHA256.HashData(await File.ReadAllBytesAsync(Path.Combine(source, "database.sqlite")));
+            Assert.False(Directory.Exists(work));
+
+            for (int iteration = 0; iteration < 2; ++iteration)
+            {
+                int port = FreeLoopbackPort();
+                var endpoint = new Uri($"https://127.0.0.1:{port}");
+                var (proc, output) = LaunchWeb(port, paired: true);
+                using (proc)
+                try
+                {
+                    await WaitForProgramAsync(proc, output, endpoint, paired: true);
+                    using var http = new HttpClient(TrustFixture()) { BaseAddress = endpoint };
+                    using var loginResult = await http.PostAsJsonAsync("/api/v1/auth/login", new LoginRequest(owner, accountPassword));
+                    loginResult.EnsureSuccessStatusCode();
+                    var auth = Assert.IsType<LoginResponse>(await loginResult.Content.ReadFromJsonAsync<LoginResponse>());
+                    http.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", auth.AccessToken);
+                    using var options = await http.SendAsync(new HttpRequestMessage(HttpMethod.Head,
+                        "/api/v8/owner/volumes/signed-file-save-capability"));
+                    Assert.Equal(HttpStatusCode.NotFound, options.StatusCode);
+                    using var ordinaryPut = await http.PutAsJsonAsync($"/api/v8/owner/volumes/{volume:D}", new { });
+                    Assert.Equal(HttpStatusCode.MethodNotAllowed, ordinaryPut.StatusCode);
+
+                    if (iteration == 0)
+                    {
+                        var (parallel, parallelLog) = LaunchWeb(FreeLoopbackPort(), paired: true);
+                        using (parallel)
+                        {
+                            await parallel.WaitForExitAsync(new CancellationTokenSource(TimeSpan.FromSeconds(20)).Token);
+                            Assert.NotEqual(0, parallel.ExitCode);
+                            Assert.Contains("serve-pair.lock", await parallelLog);
+                        }
+                    }
+                    await RunChildMountAsync(endpoint, writable: false, async (_, stop) =>
+                    {
+                        await using var file = File.OpenRead(path);
+                        byte[] hash = await SHA256.HashDataAsync(file, stop);
+                        Assert.Equal(initial.LongLength, file.Length);
+                        Assert.Equal(SHA256.HashData(initial), hash);
+                        Console.WriteLine($"V8_REAL_PROGRAM_KERNEL_PAIR_SHA {iteration} {Convert.ToHexString(hash)}");
+                    });
+                }
+                finally { await StopProgramAsync(proc); }
+            }
+            Assert.Equal(preserved, SHA256.HashData(await File.ReadAllBytesAsync(Path.Combine(source, "database.sqlite"))));
+
+            var (stock, stockLog) = LaunchWeb(FreeLoopbackPort(), paired: false);
+            using (stock)
+            {
+                // Legacy startup pointed at a dedicated working pair must refuse before services touch it.
+                try
+                {
+                    await stock.WaitForExitAsync(new CancellationTokenSource(TimeSpan.FromSeconds(20)).Token);
+                    Assert.NotEqual(0, stock.ExitCode);
+                    Assert.Contains("Use the dedicated read-only Program profile", await stockLog);
+                    Console.WriteLine("V8_REAL_PROGRAM_LEGACY_REFUSED_PAIRED_WORK_ROOT");
+                }
+                finally { await StopProgramAsync(stock); }
+            }
+
+            (Process, Task<string>) LaunchWeb(int port, bool paired)
+            {
+                var spec = new ProcessStartInfo("dotnet") { RedirectStandardOutput = true, RedirectStandardError = true, UseShellExecute = false,
+                    WorkingDirectory = Path.GetDirectoryName(web)! };
+                spec.ArgumentList.Add(web);
+                spec.Environment["ASPNETCORE_ENVIRONMENT"] = "Production";
+                spec.Environment["CistaNas__Jwt__SigningKey"] = Convert.ToHexString(jwtKey);
+                spec.Environment["CistaNas__DataRoot"] = work;
+                spec.Environment["CistaNas__Database__Provider"] = "sqlite";
+                spec.Environment["CistaNas__Storage__Provider"] = "local";
+                spec.Environment["CistaNas__Backup__Enabled"] = "false";
+                spec.Environment["CistaNas__V8__DeploymentId"] = deployment.ToString("D");
+                spec.Environment["PrivateV8OwnerPair__Enabled"] = paired ? "true" : "false";
+                spec.Environment["PrivateV8OwnerPair__Workspace"] = root.FullName;
+                spec.Environment["PrivateV8OwnerPair__Port"] = port.ToString();
+                spec.Environment["PrivateV8OwnerPair__Volume"] = volume.ToString("D");
+                spec.Environment["PrivateV8OwnerPair__Epoch"] = "1";
+                spec.Environment["PrivateV8OwnerPair__CatalogRevision"] = "1";
+                spec.Environment["PrivateV8OwnerPair__Owner"] = owner;
+                spec.Environment["PrivateV8OwnerPair__OwnerFingerprint"] = ownerPin.Fingerprint;
+                var process = Process.Start(spec)!;
+                return (process, CaptureAsync(process));
+            }
+            async Task<string> CaptureAsync(Process p)
+            {
+                var stdout = p.StandardOutput.ReadToEndAsync();
+                var stderr = p.StandardError.ReadToEndAsync();
+                return (await stdout) + (await stderr);
+            }
+            async Task WaitForProgramAsync(Process p, Task<string> output, Uri endpoint, bool paired)
+            {
+                using var wait = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+                using var client = new HttpClient(TrustFixture()) { BaseAddress = endpoint };
+                while (!wait.IsCancellationRequested)
+                {
+                    if (p.HasExited) throw new IOException("Actual Program exited early: " + await output);
+                    try
+                    {
+                        using var response = await client.GetAsync("/api/v8/owner/volumes", wait.Token);
+                        if (response.StatusCode == HttpStatusCode.Unauthorized) return;
+                    }
+                    catch (HttpRequestException) { }
+                    await Task.Delay(100, wait.Token);
+                }
+                throw new IOException("Actual Program did not report the paired reader.");
+            }
+            async Task StopProgramAsync(Process p)
+            {
+                if (!p.HasExited)
+                {
+                    Assert.Equal(0, await MountToolAsync("kill", "-TERM", p.Id.ToString()));
+                    await p.WaitForExitAsync(new CancellationTokenSource(TimeSpan.FromSeconds(20)).Token);
+                    Assert.Equal(0, p.ExitCode);
+                }
+            }
+            static int FreeLoopbackPort()
+            {
+                using var listener = new System.Net.Sockets.TcpListener(IPAddress.Loopback, 0);
+                listener.Start();
+                return ((IPEndPoint)listener.LocalEndpoint).Port;
+            }
         }
 
         async Task RunChildMountAsync(Uri origin, bool writable, Func<Process, CancellationToken, Task> use)
