@@ -1,0 +1,280 @@
+name: Isolated Android upload picker cancellation
+on:
+  push:
+    branches: [qa/android-picker-cancel-de8fe22]
+permissions:
+  contents: read
+jobs:
+  native-android:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: de8fe22c2564ce99b4d57bcd2e8c9a7c81bdbcf4
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-dotnet@a98b56852c35b8e3190ac28c8c2271da59106c68
+        with:
+          global-json-file: global.json
+      - uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961
+        with:
+          distribution: microsoft
+          java-version: '21'
+      - name: Compose approved heads and provision Android SDK
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "de8fe22c2564ce99b4d57bcd2e8c9a7c81bdbcf4"
+          git diff --check
+          git rev-parse HEAD^{tree}
+          test -c /dev/kvm
+          sudo chmod 666 /dev/kvm
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends libpulse0 libnss3 libxkbcommon-x11-0 libxcb-cursor0
+          manager=$(find "$ANDROID_HOME/cmdline-tools" -type f -path '*/bin/sdkmanager' | sort -V | tail -n1)
+          test -x "$manager"
+          sdk_bin=$(dirname "$manager")
+          printf '%s\n' "$ANDROID_HOME/platform-tools" "$ANDROID_HOME/emulator" >> "$GITHUB_PATH"
+          "$manager" --sdk_root="$ANDROID_HOME" 'platform-tools' 'emulator' 'system-images;android-35;google_apis;x86_64'
+          export ANDROID_USER_HOME="$RUNNER_TEMP/android-receiver-user" ANDROID_AVD_HOME="$RUNNER_TEMP/android-receiver-avd"
+          mkdir -p "$ANDROID_USER_HOME" "$ANDROID_AVD_HOME"
+          printf 'ANDROID_USER_HOME=%s\nANDROID_AVD_HOME=%s\n' "$ANDROID_USER_HOME" "$ANDROID_AVD_HOME" >> "$GITHUB_ENV"
+          echo no | "$sdk_bin/avdmanager" create avd --force --name receiver_fixture -p "$ANDROID_AVD_HOME/receiver_fixture.avd" -k 'system-images;android-35;google_apis;x86_64'
+          test -s "$ANDROID_AVD_HOME/receiver_fixture.ini"
+          "$ANDROID_HOME/emulator/emulator" -list-avds | grep -Fx receiver_fixture
+          dotnet workload install android --skip-manifest-update
+      - name: Build disposable fixture runner and Android instrumented smoke
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          state="$RUNNER_TEMP/android-receiver"
+          mkdir -p "$state" CistaNAS.Mobile/Resources/raw CistaNAS.Mobile/Resources/xml .android-receiver-fixture
+          openssl req -x509 -newkey rsa:2048 -nodes -subj /CN=Cista-QA-Local-CA -addext 'basicConstraints=critical,CA:TRUE' -days 1 -keyout "$state/ca.key" -out "$state/ca.pem" 2>/dev/null
+          openssl req -new -newkey rsa:2048 -nodes -subj /CN=localhost -keyout "$state/leaf.key" -out "$state/leaf.csr" 2>/dev/null
+          printf 'subjectAltName=DNS:localhost,IP:127.0.0.1\nextendedKeyUsage=serverAuth\n' > "$state/leaf.ext"
+          openssl x509 -req -CA "$state/ca.pem" -CAkey "$state/ca.key" -CAcreateserial -days 1 -in "$state/leaf.csr" -out "$state/leaf.pem" -extfile "$state/leaf.ext"
+          cp "$state/ca.pem" CistaNAS.Mobile/Resources/raw/qa_fixture_ca.pem
+          cat > CistaNAS.Mobile/Resources/xml/qa_network_security.xml <<'XML'
+          <?xml version="1.0" encoding="utf-8"?>
+          <network-security-config>
+            <domain-config cleartextTrafficPermitted="false">
+              <domain includeSubdomains="false">localhost</domain>
+              <trust-anchors><certificates src="@raw/qa_fixture_ca" /></trust-anchors>
+            </domain-config>
+          </network-security-config>
+          XML
+          python3 - <<'PY'
+          from pathlib import Path
+          p=Path('CistaNAS.Mobile/AndroidManifest.xml')
+          t=p.read_text()
+          assert t.count('android:allowBackup')==1
+          p.write_text(t.replace('android:allowBackup','android:networkSecurityConfig="@xml/qa_network_security" android:allowBackup'))
+          p=Path('CistaNAS.Mobile/MainActivity.cs')
+          t=p.read_text()
+          assert t.count('base.OnCreate(savedInstanceState);')==1
+          p.write_text(t.replace('base.OnCreate(savedInstanceState);','base.OnCreate(savedInstanceState);\n        if (Intent?.GetBooleanExtra("qaNativeV8", false) == true)\n            Avalonia.Threading.Dispatcher.UIThread.Post(() => _ = Testing.QaV8Slot.RunAsync(this));'))
+          p=Path('CistaNAS.Web/Program.cs')
+          t=p.read_text()
+          marker='var app = builder.Build();'
+          assert t.count(marker)==1
+          p.write_text(t.replace(marker, '''var app = builder.Build();
+          app.Use(async (HttpContext context, RequestDelegate next) =>
+          {
+              if (System.IO.File.Exists(Environment.GetEnvironmentVariable("QA_CANCEL_ARMED")))
+                  Console.WriteLine($"QA_AFTER_PICKER_ARM {context.Request.Method}");
+              await next(context);
+          });'''))
+          PY
+          cat > CistaNAS.Mobile/QaV8Slot.cs <<'CS'
+          using System.Text.Json;
+          using Avalonia;
+          using Avalonia.Automation.Peers;
+          using Avalonia.Controls;
+          using Avalonia.Controls.ApplicationLifetimes;
+          using Avalonia.VisualTree;
+          using CistaNAS.Mobile.Core.ViewModels;
+          using CistaNAS.Mobile.Views;
+          
+          namespace CistaNAS.Mobile.Testing;
+          
+          internal static class QaV8Slot
+          {
+              public static async Task RunAsync(MainActivity activity)
+              {
+                  const string tag = "CistaV8Qa";
+                  string stage = "start";
+                  try
+                  {
+                      using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(95));
+                      async Task Wait(Func<bool> predicate)
+                      {
+                          while (!predicate()) await Task.Delay(80, timeout.Token);
+                      }
+                      static void Check(bool ok)
+                      {
+                          if (!ok) throw new InvalidOperationException();
+                      }
+                      string Input(string key) => activity.Intent?.GetStringExtra(key) ?? throw new InvalidOperationException();
+                      string password = Input("qaVolume");
+                      await Wait(() => App.Services is not null && Avalonia.Application.Current?.ApplicationLifetime is ISingleViewApplicationLifetime);
+                      var services = App.Services!;
+                      var lifetime = (ISingleViewApplicationLifetime)Avalonia.Application.Current!.ApplicationLifetime!;
+                      stage = "actual-https-login";
+                      services.Session.ConfigureServer("https://localhost:25443/");
+                      services.Session.SetToken(await services.Session.Api.LoginAsync("admin", Input("qaAccount")));
+                      stage = "launch-from-normal-volumes";
+                      var landing = new VolumesViewModel(services);
+                      services.Navigation.NavigateToRoot(landing);
+                      await Wait(() => !landing.IsBusy);
+                      static void Click(Control host, string caption)
+                      {
+                          var button = host.GetVisualDescendants().OfType<Avalonia.Controls.Button>().Single(b => Equals(b.Content, caption));
+                          button.BringIntoView();
+                          Check(button.IsEffectivelyVisible && button.IsEffectivelyEnabled);
+                          new ButtonAutomationPeer(button).Invoke();
+                      }
+                      stage = "create-and-mount-personal";
+                      landing.CreateVolumeCommand.Execute(null);
+                      var create = (CreateVolumeViewModel)services.Navigation.Current!;
+                      create.VolumeName = "qacancel";
+                      create.Password = password;
+                      create.PasswordConfirm = password;
+                      create.IsE2ee = true;
+                      await create.CreateCommand.ExecuteAsync(null);
+                      Check(create.Error is null);
+                      await Wait(() => !landing.IsBusy && landing.Volumes.Any(x => x.Name == "qacancel"));
+                      var volume = landing.Volumes.Single(x => x.Name == "qacancel");
+                      landing.OpenVolumeCommand.Execute(volume);
+                      landing.MountPassword = password;
+                      await landing.ConfirmMountCommand.ExecuteAsync(null);
+                      Check(landing.Error is null);
+                      stage = "open-system-picker";
+                      FileBrowserView? view = null;
+                      await Wait(() =>
+                      {
+                          view = lifetime.MainView!.GetVisualDescendants().OfType<FileBrowserView>().SingleOrDefault();
+                          return view?.IsEffectivelyVisible == true && view.DataContext is FileBrowserViewModel { IsBusy: false };
+                      });
+                      var browser = (FileBrowserViewModel)view!.DataContext!;
+                      Check(browser.Error is null && browser.Items.Count == 0 && browser.IsE2ee);
+                      Android.Util.Log.Info(tag,"PICKER_OPEN_REQUESTED");
+                      Click(view, "アップロード");
+                      await Wait(() => browser.IsBusy);
+                      stage = "wait-actual-back-cancellation";
+                      await Wait(() => !browser.IsBusy);
+                      Check(browser.Error is null && browser.Items.Count == 0 && ReferenceEquals(services.Navigation.Current, browser));
+                      await browser.RefreshCommand.ExecuteAsync(null);
+                      Check(browser.Error is null && browser.Items.Count == 0 && ReferenceEquals(services.Navigation.Current, browser));
+                      Android.Util.Log.Info(tag,"PASS Android native E2E-185 picker cancellation and same-session empty refresh");
+                  }
+                  catch (Exception e) { Android.Util.Log.Error(tag,"FAIL "+stage+" "+e.GetType().Name); }
+              }
+          }
+          CS
+          dotnet build CistaNAS.Web/CistaNAS.Web.csproj -c Release
+          dotnet build CistaNAS.Mobile/CistaNAS.Mobile.csproj -c Debug -r android-x64 -p:AndroidSdkDirectory="$ANDROID_HOME" -p:JavaSdkDirectory="$JAVA_HOME" -p:AcceptAndroidSdkLicenses=true -p:EmbedAssembliesIntoApk=true
+      - name: Cancel the real Android upload picker over isolated HTTPS
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          state="$RUNNER_TEMP/android-receiver"
+          app_pid=
+          emulator_pid=
+          cleanup() {
+            if [ -n "$app_pid" ]; then kill "$app_pid" 2>/dev/null || true; wait "$app_pid" 2>/dev/null || true; fi
+            if [ -n "$emulator_pid" ]; then adb emu kill >/dev/null 2>&1 || true; kill "$emulator_pid" 2>/dev/null || true; wait "$emulator_pid" 2>/dev/null || true; fi
+          }
+          trap cleanup EXIT
+          export QA_ACCOUNT=Qa9!$(openssl rand -hex 17) QA_OWNER_ACCOUNT=Qa9!$(openssl rand -hex 17)
+          export QA_COMM=Qa9!$(openssl rand -hex 17) QA_OWNER_COMM=Qa9!$(openssl rand -hex 17)
+          export QA_VOLUME=Qa9!$(openssl rand -hex 17) QA_SLOT=Qa9!$(openssl rand -hex 17)
+          certpass=$(openssl rand -hex 18)
+          jwt=$(openssl rand -base64 48)
+          for value in "$QA_ACCOUNT" "$QA_OWNER_ACCOUNT" "$QA_COMM" "$QA_OWNER_COMM" "$QA_VOLUME" "$QA_SLOT" "$jwt" "$certpass"; do printf '::add-mask::%s\n' "$value"; done
+          openssl pkcs12 -export -inkey "$state/leaf.key" -in "$state/leaf.pem" -certfile "$state/ca.pem" -out "$state/cert.pfx" -passout "pass:$certpass"
+          cat /etc/ssl/certs/ca-certificates.crt "$state/ca.pem" > "$state/ca-bundle.pem"
+          export SSL_CERT_FILE="$state/ca-bundle.pem" NO_PROXY=localhost,127.0.0.1 no_proxy=localhost,127.0.0.1
+          export QA_CANCEL_ARMED="$state/armed"
+          export ASPNETCORE_ENVIRONMENT=Production ASPNETCORE_URLS=https://127.0.0.1:25443
+          export ASPNETCORE_Kestrel__Certificates__Default__Path="$state/cert.pfx" ASPNETCORE_Kestrel__Certificates__Default__Password="$certpass"
+          export CistaNas__Network__SchemeMode=https-redirect AllowedHosts='localhost;127.0.0.1'
+          export CistaNas__DataRoot="$state/data" CistaNas__Database__Provider=sqlite CistaNas__Database__ConnectionString="$state/cistanas.db"
+          export CistaNas__Backup__Enabled=false CistaNas__Jwt__SigningKey="$jwt" CistaNas__Auth__DefaultAdminPassword="$QA_ACCOUNT"
+          export CistaNas__V8__EnrollmentEnabled=true CistaNas__V8__ReceiverSlotManagementEnabled=true CistaNas__V8__PasswordVaultEnabled=false
+          export CistaNas__V8__DeploymentId=$(cat /proc/sys/kernel/random/uuid)
+          (cd CistaNAS.Web && exec dotnet bin/Release/net10.0/CistaNAS.Web.dll) > "$state/backend.log" 2>&1 &
+          app_pid=$!
+          adb start-server
+          export ANDROID_SERIAL=emulator-5554
+          "$ANDROID_HOME/emulator/emulator" -version
+          "$ANDROID_HOME/emulator/emulator" -accel-check
+          "$ANDROID_HOME/emulator/emulator" -avd receiver_fixture -port 5554 -no-window -gpu swiftshader -no-snapshot -noaudio -no-boot-anim -no-metrics -feature -Vulkan > "$state/emulator.log" 2>&1 &
+          emulator_pid=$!
+          for x in {1..90}; do
+            if curl -fsS --max-time 2 --cacert "$state/ca.pem" https://localhost:25443/health >/dev/null 2>&1; then break; fi
+            kill -0 "$app_pid"
+            test "$x" -lt 90
+            sleep 1
+          done
+          for x in {1..100}; do
+            if adb get-state 2>/dev/null | grep -qx device; then break; fi
+            if ! kill -0 "$emulator_pid" 2>/dev/null || [ "$x" = 100 ]; then
+              tail -n 65 "$state/emulator.log"
+              adb devices -l
+              echo 'No disposable Android device registered with adb.'
+              exit 1
+            fi
+            sleep 2
+          done
+          for x in {1..120}; do
+            if test "$(adb shell getprop sys.boot_completed | tr -d '\r')" = 1; then break; fi
+            if ! kill -0 "$emulator_pid" 2>/dev/null || [ "$x" = 120 ]; then
+              tail -n 65 "$state/emulator.log"
+              echo 'Emulator: boot-completed property not available.'
+              exit 1
+            fi
+            sleep 2
+          done
+          test "$(adb shell getprop ro.product.cpu.abi | tr -d '\r')" = x86_64
+          adb shell input keyevent 82
+          adb reverse tcp:25443 tcp:25443
+          apk=$(find CistaNAS.Mobile/bin/Debug -name '*-Signed.apk' | head -n 1)
+          test -f "$apk"
+          adb install --no-incremental "$apk"
+          activity=$(adb shell cmd package resolve-activity --brief -a android.intent.action.MAIN -c android.intent.category.LAUNCHER com.cistanas.mobile | tail -1 | tr -d '\r')
+          test -n "$activity"
+          adb logcat -c
+          adb shell am start -n "$activity" --ez qaNativeV8 true --es qaAccount "$QA_ACCOUNT" --es qaVolume "$QA_VOLUME" >/dev/null
+          for x in {1..60}; do
+            adb logcat -d -s 'CistaV8Qa:I' '*:S' > "$state/android-discovery-proof.txt"
+            if grep -q 'FAIL ' "$state/android-discovery-proof.txt"; then cat "$state/android-discovery-proof.txt"; exit 1; fi
+            focus=$(adb shell dumpsys activity activities | grep -E 'topResumedActivity|mResumedActivity' | tail -1 || true)
+            if grep -q PICKER_OPEN_REQUESTED "$state/android-discovery-proof.txt" && echo "$focus" | grep -Ei 'documentsui|ChooserActivity|ResolverActivity'; then break; fi
+            test "$x" -lt 60 || { cat "$state/android-discovery-proof.txt"; exit 1; }
+            sleep 1
+          done
+          find "$state/data" -type f -print0 | sort -z | xargs -0r sha256sum > "$state/before.sha"
+          touch "$QA_CANCEL_ARMED"
+          adb shell input keyevent KEYCODE_BACK
+          for x in {1..40}; do
+            adb logcat -d -s 'CistaV8Qa:I' '*:S' > "$state/android-discovery-proof.txt"
+            if grep -q 'FAIL ' "$state/android-discovery-proof.txt"; then cat "$state/android-discovery-proof.txt"; exit 1; fi
+            if grep -q 'PASS Android native E2E-185' "$state/android-discovery-proof.txt"; then break; fi
+            test "$x" -lt 40 || { cat "$state/android-discovery-proof.txt"; exit 1; }
+            sleep 1
+          done
+          find "$state/data" -type f -print0 | sort -z | xargs -0r sha256sum > "$state/after.sha"
+          cmp "$state/before.sha" "$state/after.sha"
+          grep -q '^QA_AFTER_PICKER_ARM GET$' "$state/backend.log"
+          ! grep '^QA_AFTER_PICKER_ARM ' "$state/backend.log" | grep -Ev ' (GET|HEAD)$'
+          echo 'E2E185 disk hashes unchanged and no mutating request after cancellation' >> "$state/android-discovery-proof.txt"
+          cat "$state/android-discovery-proof.txt"
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        if: always()
+        with:
+          name: android-e2e185-picker-cancel-proof
+          path: ${{ runner.temp }}/android-receiver/android-discovery-proof.txt
+          retention-days: 14
