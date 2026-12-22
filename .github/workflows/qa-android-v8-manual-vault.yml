@@ -129,11 +129,16 @@ jobs:
                           Check(vm.VaultPassphrase == "" && vm.Confirmation == "" && vm.EntryValue == "");
                           Check(!view!.GetVisualDescendants().OfType<TextBox>().Any(x => x.Text == Input("qaVault")));
                       }
-                      stage = "manual-scope";
-                      Check(!vm.CanAccessEntries && vm.EntrySummary == "");
+                      stage = "manual-scope-initial";
+                      Check(!vm.CanAccessEntries && string.IsNullOrEmpty(vm.EntrySummary));
                       vm.Deployment = data.GetProperty("deployment").GetGuid().ToString("D");
                       vm.Account = data.GetProperty("account").GetString()!;
+                      stage = "manual-scope-first-layout";
+                      await Wait(() => view!.GetVisualDescendants().OfType<Avalonia.Controls.Button>()
+                          .Any(x => Equals(x.Content,"利用設定を読み込む") && x.IsEffectivelyVisible && x.IsEffectivelyEnabled));
+                      stage = "manual-scope-read-command";
                       Click("利用設定を読み込む");
+                      stage = "manual-scope-consent-response";
                       await Wait(() => (vm.CanEnable || vm.CanDisable) && !vm.IsBusy);
                       if (saving)
                       {
