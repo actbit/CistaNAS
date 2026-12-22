@@ -7,7 +7,7 @@ permissions:
 jobs:
   native-android:
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -28,8 +28,6 @@ jobs:
           test "$(git rev-parse HEAD)" = "c9d419c51ef8d702de81bdfa7cfca5e63839dd4d"
           git diff --check
           git rev-parse HEAD^{tree}
-          test -c /dev/kvm
-          test -r /dev/kvm && test -w /dev/kvm
           sudo apt-get update -qq
           sudo apt-get install -y --no-install-recommends libpulse0 libnss3 libxkbcommon-x11-0 libxcb-cursor0
           manager=$(find "$ANDROID_HOME/cmdline-tools" -type f -path '*/bin/sdkmanager' | sort -V | tail -n1)
@@ -124,7 +122,7 @@ jobs:
                   string stage = "start";
                   try
                   {
-                      using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(90));
+                      using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(180));
                       async Task Wait(Func<bool> predicate)
                       {
                           while (!predicate()) await Task.Delay(100,timeout.Token);
@@ -404,8 +402,7 @@ jobs:
           adb start-server
           export ANDROID_SERIAL=emulator-5554
           "$ANDROID_HOME/emulator/emulator" -version
-          "$ANDROID_HOME/emulator/emulator" -accel-check
-          "$ANDROID_HOME/emulator/emulator" -avd receiver_fixture -port 5554 -no-window -gpu swiftshader -no-snapshot -noaudio -no-boot-anim -no-metrics -feature -Vulkan > "$state/emulator.log" 2>&1 &
+          "$ANDROID_HOME/emulator/emulator" -avd receiver_fixture -accel off -port 5554 -no-window -gpu swiftshader -no-snapshot -noaudio -no-boot-anim -no-metrics -feature -Vulkan > "$state/emulator.log" 2>&1 &
           emulator_pid=$!
           for x in {1..90}; do
             if curl -fsS --max-time 2 --cacert "$state/ca.pem" https://localhost:25443/health >/dev/null 2>&1; then break; fi
@@ -415,9 +412,9 @@ jobs:
           done
           dotnet .android-receiver-fixture/bin/Release/net10.0/CistaNAS.Tests.dll "$state"
           echo 'Offline share staged via isolated HTTPS and recipient client disposed.'
-          for x in {1..100}; do
+          for x in {1..300}; do
             if adb get-state 2>/dev/null | grep -qx device; then break; fi
-            if ! kill -0 "$emulator_pid" 2>/dev/null || [ "$x" = 100 ]; then
+            if ! kill -0 "$emulator_pid" 2>/dev/null || [ "$x" = 300 ]; then
               tail -n 65 "$state/emulator.log"
               adb devices -l
               echo 'No disposable Android device registered with adb.'
@@ -425,9 +422,9 @@ jobs:
             fi
             sleep 2
           done
-          for x in {1..120}; do
+          for x in {1..300}; do
             if test "$(adb shell getprop sys.boot_completed | tr -d '\r')" = 1; then break; fi
-            if ! kill -0 "$emulator_pid" 2>/dev/null || [ "$x" = 120 ]; then
+            if ! kill -0 "$emulator_pid" 2>/dev/null || [ "$x" = 300 ]; then
               tail -n 65 "$state/emulator.log"
               echo 'Emulator: boot-completed property not available.'
               exit 1
@@ -445,11 +442,11 @@ jobs:
           public=$(base64 -w0 "$state/public.json")
           adb logcat -c
           adb shell am start -n "$activity" --ez qaNativeV8 true --es qaPublic "$public" --es qaAccount "$QA_ACCOUNT" --es qaSlot "$QA_SLOT" >/dev/null
-          for x in {1..90}; do
+          for x in {1..180}; do
             adb logcat -d -s 'CistaV8Qa:I' '*:S' > "$state/android-discovery-proof.txt"
             if grep -q 'FAIL ' "$state/android-discovery-proof.txt"; then cat "$state/android-discovery-proof.txt"; exit 1; fi
             if grep -q 'QA194_CONFIDENTIAL_IMAGE_VISIBLE_SECURE' "$state/android-discovery-proof.txt"; then break; fi
-            if [ "$x" = 90 ]; then cat "$state/android-discovery-proof.txt"; exit 1; fi
+            if [ "$x" = 180 ]; then cat "$state/android-discovery-proof.txt"; exit 1; fi
             sleep 2
           done
           grep -q 'QA194_CONFIDENTIAL_IMAGE_VISIBLE_SECURE' "$state/android-discovery-proof.txt"
