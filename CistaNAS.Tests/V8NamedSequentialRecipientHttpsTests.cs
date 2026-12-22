@@ -228,7 +228,7 @@ public sealed class V8NamedSequentialRecipientHttpsTests
             app.UseAuthorization();
             app.UseRateLimiter();
             app.MapCistaNasApi(app.MapGroup("/api/v1"));
-            app.MapV8SigningIdentity(scope.DeploymentId);
+            app.MapV8SigningIdentity(deployment);
             app.MapV8OwnerVolumes(deployment);
             app.MapV8ReceiverSlots(deployment);
             app.MapV8SlotDelivery(deployment);
