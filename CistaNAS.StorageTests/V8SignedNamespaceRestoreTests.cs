@@ -24,7 +24,7 @@ public sealed class V8PairedPostgreSqlFactAttribute : FactAttribute
     }
 }
 
-public sealed class V8SignedNamespaceRestoreTests
+public sealed partial class V8SignedNamespaceRestoreTests
 {
     [Fact] public Task SqliteSignedPairRestoresFullFileAndEmptyName() => RunAsync(false);
     [V8PairedPostgreSqlFact] public Task PostgreSqlSignedPairRestoresFullFileAndEmptyName() => RunAsync(true);
@@ -52,6 +52,7 @@ public sealed class V8SignedNamespaceRestoreTests
             V8CommunicationIdentity.CreateSalt(), 1, deployment, owner);
         var pin = new V8SlotSignerPin(owner, enrollment.Card.Fingerprint);
         using var liveRead = new CancellationTokenSource();
+        var pgPublished = new List<(string Dump, byte[] Sha256)>();
         try
         {
             V8StagedObjectManifest initial, emptyManifest;
@@ -87,9 +88,7 @@ public sealed class V8SignedNamespaceRestoreTests
             LocalStorageProvider firstObjects;
             if (pg)
             {
-                await BackupRestoreAsync("one");
-                firstObjects = Provider("objects1");
-                await CopyObjectsAsync(firstObjects, (main, initial), (empty, emptyManifest));
+                firstObjects = await CaptureAndRestorePostgreSqlPairAsyncForFixture("one", 3);
             }
             else
             {
@@ -245,9 +244,7 @@ public sealed class V8SignedNamespaceRestoreTests
             LocalStorageProvider beforeUnlink;
             if (pg)
             {
-                beforeUnlink = Provider("objects-unlink-before");
-                await BackupRestoreAsync("unlink_before");
-                await CopyObjectsAsync(beforeUnlink, (main, latest), (empty, emptyManifest), (retired, retained));
+                beforeUnlink = await CaptureAndRestorePostgreSqlPairAsyncForFixture("unlink_before", 6);
             }
             else
                 beforeUnlink = await CaptureAndRestoreSqlitePairAsync("unlink_before", 6);
@@ -291,9 +288,8 @@ public sealed class V8SignedNamespaceRestoreTests
                 LocalStorageProvider afterObjects;
                 if (pg)
                 {
-                    await BackupRestoreAsync("unlink_after");
-                    afterObjects = Provider("objects-unlink-after");
-                    await CopyObjectsAsync(afterObjects, (main, latest), (empty, emptyManifest), (retired, retained));
+                    await fresh.Database.CloseConnectionAsync();
+                    afterObjects = await CaptureAndRestorePostgreSqlPairAsyncForFixture("unlink_after", 7);
                 }
                 else
                     afterObjects = await CaptureAndRestoreSqlitePairAsync("unlink_after", 7);
@@ -516,6 +512,10 @@ public sealed class V8SignedNamespaceRestoreTests
             Console.WriteLine($"V8_QUIESCED_SQLITE_PAIRED_COPY phase={phase} revision={revision} objects={captured.Objects} unlinks={captured.TerminalUnlinks}");
             return new LocalStorageProvider(Path.Combine(restore, V8QuiescedLocalPair.ObjectsDirectory));
         }
+
+        Task<LocalStorageProvider> CaptureAndRestorePostgreSqlPairAsyncForFixture(string phase, long revision)
+            => CaptureAndRestorePostgreSqlPairAsync(root, srcObjects, phase, new(deployment, volume, 1, revision),
+                pin, name => Open(name), ContainerAsync, pgPublished);
 
         async Task BackupRestoreAsync(string phase)
         {
