@@ -13,6 +13,7 @@ internal sealed record V8PairedSnapshotReport(long CatalogRevision, int Files, i
 {
     internal int ImmutableRootDirectories { get; init; }
     internal int NamedFiles { get; init; }
+    internal int RootFileRenames { get; init; }
 }
 
 /// <summary>Checks a single already isolated, quiesced restored V8 pair. Does not establish
@@ -96,7 +97,8 @@ internal static class V8PairedSnapshotVerifier
             throw new SnapshotRejection("V8 snapshot authority or bootstrap envelope does not match.");
 
         V8ContactIdentityCard? card = null;
-        int directories = 0;
+        int directories = 0, changes = 0;
+        var renames = new Dictionary<Guid, V8NamespaceRenameReceiptRecord>();
         var names = new Dictionary<Guid, V8AuthenticatedNamespaceRecord>();
         if (pinnedOwner is not null)
         {
@@ -111,6 +113,18 @@ internal static class V8PairedSnapshotVerifier
                     signing.EnrollmentSignature), expected.DeploymentId, authority.OwnerId))
                 throw new SnapshotRejection("V8 backup owner enrollment does not match.");
             (directories, names) = await ReadSignedNamesAsync(db, expected, pinnedOwner, card, ct);
+            var rows = await db.Set<V8NamespaceRenameReceiptRecord>().AsNoTracking()
+                .Where(r => r.DeploymentId == expected.DeploymentId && r.VolumeId == expected.VolumeId)
+                .Take(V8NamespaceProjection.MaxEntries + 1).ToArrayAsync(ct);
+            if (rows.Length > V8NamespaceProjection.MaxEntries || rows.Any(r => r.KeyEpoch != expected.KeyEpoch
+                || r.NodeRevision != 2 || r.OperationId == Guid.Empty || r.ObservedContentGeneration is < 1 or > MaxReceipts
+                || r.CatalogRevision <= r.ObservedContentGeneration || r.CatalogRevision > expected.CatalogRevision)
+                || rows.Select(r => r.CatalogRevision).Distinct().Count() != rows.Length)
+                throw new SnapshotRejection("V8 snapshot contains unsupported rename receipt coordinates.");
+            foreach (var row in rows)
+                if (!renames.TryAdd(row.NodeId, row))
+                    throw new SnapshotRejection("V8 snapshot has overlapping rename receipts.");
+            changes = renames.Count;
         }
         var filesQuery = db.Set<V8FileDescriptorRecord>().AsNoTracking().Where(f =>
             f.DeploymentId == expected.DeploymentId && f.VolumeId == expected.VolumeId);
@@ -131,9 +145,9 @@ internal static class V8PairedSnapshotVerifier
         var receipts = await receiptQuery.OrderBy(r => r.FileId).ThenBy(r => r.ExpectedGeneration)
             .Take(MaxReceipts + 1).ToListAsync(ct);
 
-        // The initial protocol increments both generation and catalog revision once per staged save.
-        // No history, replacement envelope or descriptor-only write is reconstructed here.
-        if (receipts.Count > MaxReceipts || receipts.Count + directories != expected.CatalogRevision)
+        // Each successful save, immutable directory creation and first root rename
+        // accounts for exactly one revision; a rename is never a file generation.
+        if (receipts.Count > MaxReceipts || receipts.Count + directories + changes != expected.CatalogRevision)
             throw new SnapshotRejection("V8 snapshot receipt count does not match the exact catalog revision.");
         var canonical = files.ToDictionary(f => f.FileId);
         var generations = new Dictionary<(Guid FileId, long Generation), V8SaveOperationReceipt>();
@@ -191,12 +205,24 @@ internal static class V8PairedSnapshotVerifier
                     if (names.ContainsKey(file.FileId))
                         throw new SnapshotRejection("V8 namespace file has no immutable initial lineage.");
                 }
-                else if (!valid.HasAtomicOwnerProof || !names.Remove(file.FileId, out var name)
-                    || name.Mutation.OperationId != initial.SaveId || name.Mutation.ContentGeneration != initial.Generation
-                    || !generations.TryGetValue((file.FileId, initial.Generation), out var original)
-                    || original.SaveId != initial.SaveId
-                    || !CryptographicOperations.FixedTimeEquals(initial.Sha256, V8AtomicNamedCreate.Digest(name)))
-                    throw new SnapshotRejection("V8 snapshot initial name or its receipt does not match.");
+                else
+                {
+                    if (!valid.HasAtomicOwnerProof || !names.Remove(file.FileId, out var name))
+                        throw new SnapshotRejection("V8 snapshot named descriptor lacks its authenticated name.");
+                    if (name.Mutation.NodeRevision == 2)
+                    {
+                        if (!renames.Remove(name.Mutation.NodeId, out var rename) || card is null
+                            || V8RootRenameReadProof.Verify(name, rename, card, file.Generation) is not { } originalName)
+                            throw new SnapshotRejection("V8 snapshot root rename is missing its exact signed history.");
+                        name = originalName;
+                    }
+                    if (name.Mutation.NodeRevision != 1 || name.Mutation.OperationId != initial.SaveId
+                        || name.Mutation.ContentGeneration != initial.Generation
+                        || !generations.TryGetValue((file.FileId, initial.Generation), out var original)
+                        || original.SaveId != initial.SaveId
+                        || !CryptographicOperations.FixedTimeEquals(initial.Sha256, V8AtomicNamedCreate.Digest(name)))
+                        throw new SnapshotRejection("V8 snapshot initial name or its receipt does not match.");
+                }
             }
             foreach (var reference in manifest.Chunks)
             {
@@ -207,7 +233,7 @@ internal static class V8PairedSnapshotVerifier
             }
         }
 
-        if (names.Count != 0 || fileGenerations + directories != expected.CatalogRevision)
+        if (names.Count != 0 || renames.Count != 0 || fileGenerations + directories + changes != expected.CatalogRevision)
             throw new SnapshotRejection("V8 snapshot descriptor history does not cover the required catalog revision.");
 
         foreach (var (key, reference) in objects)
@@ -226,11 +252,12 @@ internal static class V8PairedSnapshotVerifier
         {
             ImmutableRootDirectories = directories,
             NamedFiles = pinnedOwner is null ? 0 : files.Count(f => f.InitialNameSaveId != null),
+            RootFileRenames = changes,
         };
     }
 
-    // Only immutable root directory creates are supported. Future namespace mutations
-    // need their own durable receipt history and must not merely change this count.
+    // Immutable root directories only. A renamed file's initial anchor and new
+    // signed frame are checked separately against its exact durable receipt.
     private static async Task<(int, Dictionary<Guid, V8AuthenticatedNamespaceRecord>)> ReadSignedNamesAsync(
         AppDbContext db, V8ExpectedSnapshot expected, V8SlotSignerPin pin, V8ContactIdentityCard card, CancellationToken ct)
     {
@@ -244,18 +271,20 @@ internal static class V8PairedSnapshotVerifier
         foreach (var row in rows)
         {
             var name = V8AtomicNamedCreate.Unpack(row, pin.UserId);
-            if (name is null || row.KeyEpoch != expected.KeyEpoch || row.NodeRevision != 1
+            if (name is null || row.KeyEpoch != expected.KeyEpoch || row.NodeRevision is < 1 or > 2
                 || (row.ParentNodeId ?? Guid.Empty) != row.ParentCollisionKey
                 || !V8NamespaceRecords.Verify(name.Mutation, pin, card, name)
                 || !siblingKeys.Add((row.ParentNodeId, name.NameLookupToken)))
                 throw new SnapshotRejection("V8 snapshot contains an invalid signed name.");
             if (row.FileId is { } file)
             {
-                if (name.Mutation.ContentGeneration != 1 || (row.ParentNodeId is { } parent && !dirs.Contains(parent))
+                if ((row.NodeRevision == 1 && name.Mutation.ContentGeneration != 1)
+                    || (row.NodeRevision == 2 && (name.Mutation.ContentGeneration < 1 || row.ParentNodeId is not null))
+                    || (row.ParentNodeId is { } parent && !dirs.Contains(parent))
                     || !names.TryAdd(file, name))
                     throw new SnapshotRejection("V8 snapshot name does not resolve to one initial file.");
             }
-            else if (row.ParentNodeId is not null || name.Mutation.ContentGeneration != 0
+            else if (row.NodeRevision != 1 || row.ParentNodeId is not null || name.Mutation.ContentGeneration != 0
                 || row.NodeId != name.Mutation.OperationId)
                 throw new SnapshotRejection("V8 snapshot contains an unsupported directory operation.");
         }
