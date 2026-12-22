@@ -74,6 +74,31 @@ public abstract class ReadOnlyFileContent : IDisposable
         }
     }
 
+    // Native media can request more than a single authenticated logical read.
+    public async ValueTask<int> ReadNativeMediaAsync(long offset, Memory<byte> destination)
+    {
+        if (!_stageUntilCurrent) return await ReadAsync(offset, destination).ConfigureAwait(false);
+        ArgumentOutOfRangeException.ThrowIfNegative(offset);
+        int expected = (int)Math.Min(destination.Length, Math.Max(0, Length - offset));
+        int read = 0;
+        try
+        {
+            do
+            {
+                int n = await ReadAsync(offset + read, destination.Slice(read, expected - read)).ConfigureAwait(false);
+                if (n == 0 && read < expected) throw new EndOfStreamException();
+                read += n;
+            } while (read < expected);
+            Cancellation.ThrowIfCancellationRequested();
+            return read;
+        }
+        catch
+        {
+            CryptographicOperations.ZeroMemory(destination.Span[..read]);
+            throw;
+        }
+    }
+
     protected abstract ValueTask<int> ReadCoreAsync(long offset, Memory<byte> destination, CancellationToken ct);
     protected virtual void ClearBuffers() { }
 

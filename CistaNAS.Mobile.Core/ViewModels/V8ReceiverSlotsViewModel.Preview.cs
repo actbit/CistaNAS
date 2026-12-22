@@ -13,8 +13,9 @@ public sealed partial class V8ReceiverSlotsViewModel
     internal const int ReceivedPreviewLimit = 64 * 1024;
     private const int ReceivedImageLimit = 8 * 1024 * 1024;
     private CancellationTokenSource? _previewStop;
-    private V8ReadOnlyFileContent? _openReceivedPdf;
+    private V8ReadOnlyFileContent? _openReceivedMedia;
     [ObservableProperty] private bool _hasNamedReceivedPdf;
+    [ObservableProperty] private bool _hasNamedReceivedMp4;
     [ObservableProperty] private bool _hasReceivedImage;
     [ObservableProperty] private V8ReceivedFileCandidateRow? _selectedReceivedFile;
     [ObservableProperty] private bool _hasSelectedReceivedFile;
@@ -29,6 +30,8 @@ public sealed partial class V8ReceiverSlotsViewModel
         HasSelectedReceivedFile = value is not null;
         HasNamedReceivedPdf = value?.VerifiedName is { } named
             && string.Equals(Path.GetExtension(named.RelativePath), ".pdf", StringComparison.OrdinalIgnoreCase);
+        HasNamedReceivedMp4 = value?.VerifiedName is { } mp4
+            && string.Equals(Path.GetExtension(mp4.RelativePath), ".mp4", StringComparison.OrdinalIgnoreCase);
         ClearReceivedPreview();
     }
 
@@ -43,8 +46,8 @@ public sealed partial class V8ReceiverSlotsViewModel
     {
         _previewStop?.Cancel();
         _previewStop = null;
-        var pdf = _openReceivedPdf;
-        _openReceivedPdf = null;
+        var pdf = _openReceivedMedia;
+        _openReceivedMedia = null;
         pdf?.Dispose();
         ReceivedPreviewPassword = ReceivedPreviewVaultPassphrase = "";
         HasReceivedPreview = HasReceivedImage = false;
@@ -66,12 +69,17 @@ public sealed partial class V8ReceiverSlotsViewModel
         return OpenPreviewCoreAsync(decode, show, false, ct);
     }
 
-    public Task OpenReceivedPdfAsync(CancellationToken ct = default) => RunSessionBusyAsync(async () =>
+    public Task OpenReceivedPdfAsync(CancellationToken ct = default) => OpenReceivedMediaAsync(false, ct);
+
+    [RelayCommand]
+    private Task OpenReceivedMp4Async(CancellationToken ct) => OpenReceivedMediaAsync(true, ct);
+
+    private Task OpenReceivedMediaAsync(bool mp4, CancellationToken ct) => RunSessionBusyAsync(async () =>
     {
         if (_scope is not { } scope || _discovery is not { } discovery || !IsBound
             || _certifiedSelection is not { } volume || _certifiedOwner is not { } owner
             || SelectedReceivedFile is not { VerifiedName: { } name } selected
-            || !ReceivedFiles.Contains(selected) || !HasNamedReceivedPdf) return;
+            || !ReceivedFiles.Contains(selected) || !(mp4 ? HasNamedReceivedMp4 : HasNamedReceivedPdf)) return;
         using var operation = BeginOperation(app, ct);
         using var stop = CancellationTokenSource.CreateLinkedTokenSource(operation.Cancellation, scope.Cancellation);
         long revision = _receivedInputRevision;
@@ -92,20 +100,26 @@ public sealed partial class V8ReceiverSlotsViewModel
                 selected.CatalogRevision, password, stop.Token) ?? throw new InvalidDataException();
             CryptographicOperations.ZeroMemory(password);
             if (!IsCurrent()) return;
-            if (reader.Length > ReceivedImageLimit)
+            if (!mp4 && reader.Length > ReceivedImageLimit)
             {
                 Publish(() => ReceivedPreviewStatus = "PDFプレビューの上限は 8 MiB です。");
                 return;
             }
             local = new V8ReadOnlyFileContent(name.RelativePath, reader);
             reader = null; // wrapper now owns the authenticated reader
+            if (mp4)
+            {
+                using var stream = new V8PreviewVerificationStream(local);
+                await CistaNAS.Client.Services.V8SelfContainedMp4.VerifyAsync(stream, stop.Token);
+                if (!IsCurrent()) return;
+            }
             if (!await app.Viewer.LaunchAsync(local))
                 throw new NotSupportedException("この端末ではアプリ内PDF表示を利用できません。");
             if (!IsCurrent()) return;
             var opened = local;
             Publish(() =>
             {
-                _openReceivedPdf = opened;
+                _openReceivedMedia = opened;
                 local = null; // the registry disposes on native close; the selection can cancel it
                 ReceivedPreviewStatus = "署名を照合済み: " + selected.Label;
             });

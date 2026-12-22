@@ -12,7 +12,7 @@ internal sealed class StreamingMediaDataSource(ReadOnlyFileContent content, Acti
         if (buffer is null) throw new Java.IO.IOException("読み取りバッファがありません。");
         try
         {
-            int read = content.ReadAsync(position, buffer.AsMemory(offset, size)).AsTask().GetAwaiter().GetResult();
+            int read = content.ReadNativeMediaAsync(position, buffer.AsMemory(offset, size)).AsTask().GetAwaiter().GetResult();
             return read == 0 && size > 0 ? -1 : read;
         }
         catch (Exception)

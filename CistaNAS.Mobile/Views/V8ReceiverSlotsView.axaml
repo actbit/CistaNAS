@@ -90,6 +90,7 @@
                   <TextBlock Text="{Binding ReceivedPreview}" TextWrapping="Wrap" />
                 </ScrollViewer>
                 <Button Content="署名を照合してPDFを開く" Click="OpenPdfClick" IsVisible="{Binding HasNamedReceivedPdf}" IsEnabled="{Binding !IsBusy}" />
+                <Button Content="署名を照合してMP4を開く" Command="{Binding OpenReceivedMp4Command}" IsVisible="{Binding HasNamedReceivedMp4}" IsEnabled="{Binding !IsBusy}" />
                 <Image x:Name="PreviewImage" IsVisible="False" Stretch="Uniform" MaxHeight="360" />
               </StackPanel>
               <Button Content="ファイル候補の次のページ" Command="{Binding NextReceivedFilePageCommand}" IsVisible="{Binding HasNextReceivedFilePage}" />

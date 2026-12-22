@@ -17,6 +17,7 @@
   </ItemGroup>
 
   <ItemGroup>
+    <Compile Include="../CistaNAS.Client/Services/V8SelfContainedMp4.cs" Link="Services/V8SelfContainedMp4.cs" />
     <InternalsVisibleTo Include="CistaNAS.Tests" />
   </ItemGroup>
 
