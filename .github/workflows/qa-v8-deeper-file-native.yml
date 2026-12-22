@@ -1,0 +1,145 @@
+name: Isolated authenticated V8 native file beneath child directory
+on:
+  push:
+    branches: [qa/v8-deeper-file-native]
+permissions:
+  contents: read
+jobs:
+  rename:
+    runs-on: ubuntu-latest
+    timeout-minutes: 9
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 10.0.x
+      - name: Prepare fixture Linux FUSE
+        run: |
+          apt_options=(-o Dir::Etc::sourcelist=/etc/apt/sources.list.d/ubuntu.sources -o Dir::Etc::sourceparts=- -o Acquire::Retries=3)
+          sudo apt-get "${apt_options[@]}" update -qq
+          sudo apt-get "${apt_options[@]}" install -y fuse3 libfuse3-dev
+          if [ ! -c /dev/fuse ]; then sudo modprobe fuse; fi
+          test -c /dev/fuse
+      - name: Actual Linux kernel three-component file create over authenticated HTTPS
+        run: |
+          set -euo pipefail
+          git rev-parse HEAD HEAD^{tree}
+          umask 077
+          export CISTANAS_QA_NATIVE_NAMED_DEEPER_FILE=1
+          export TMPDIR=$(mktemp -d /dev/shm/cista-v8-named.XXXXXXXX)
+          trap 'rmdir "$TMPDIR" 2>/dev/null || true' EXIT
+          mkdir QaNamespace
+          cat > QaNamespace/QaNamespace.csproj <<'EOF'
+          <Project Sdk="Microsoft.NET.Sdk">
+            <PropertyGroup><TargetFramework>net10.0</TargetFramework><ImplicitUsings>enable</ImplicitUsings><Nullable>enable</Nullable><AssemblyName>CistaNAS.Tests</AssemblyName></PropertyGroup>
+            <ItemGroup>
+              <ProjectReference Include="../CistaNAS.Web/CistaNAS.Web.csproj" />
+              <ProjectReference Include="../CistaNAS.FileSystem/CistaNAS.FileSystem.csproj" />
+              <ProjectReference Include="../CistaNAS.Api.Client/CistaNAS.Api.Client.csproj" />
+              <Compile Include="../CistaNAS.Tests/V8NamespaceReadEndpointTests.cs" />
+              <Compile Include="../CistaNAS.Tests/V8NamespaceKernelFixture.cs" />
+              <Compile Include="../CistaNAS.Tests/V8NamespaceKernelRootCreateFixture.cs" />
+              <Compile Include="../CistaNAS.Tests/V8NamespaceKernelMkdirFixture.cs" />
+              <Compile Include="../CistaNAS.Tests/V8NamespaceKernelRenameFixture.cs" />
+              <Compile Include="../CistaNAS.Tests/V8NamespaceKernelUnlinkFixture.cs" />
+              <Compile Include="../CistaNAS.Tests/V8NamespaceKernelChildFixture.cs" />
+              <Compile Include="../CistaNAS.Tests/V8NamespaceKernelChildMkdirFixture.cs" />
+              <Compile Include="../CistaNAS.Tests/V8NamespaceKernelDeeperFileFixture.cs" />
+              <Using Include="Xunit" />
+              <Using Include="System.Net" />
+              <Using Include="Microsoft.Extensions.DependencyInjection" />
+              <PackageReference Include="Microsoft.NET.Test.Sdk" Version="18.13.0" />
+              <PackageReference Include="xunit" Version="2.9.3" />
+              <PackageReference Include="xunit.runner.visualstudio" Version="3.1.5" />
+            </ItemGroup>
+          </Project>
+          EOF
+          cat > QaNamespace/Support.cs <<'EOF'
+          using System.Net;
+          using System.Security.Cryptography;
+          using System.Security.Cryptography.X509Certificates;
+          using Xunit;
+          namespace CistaNAS.Tests;
+          public sealed partial class V8OwnerVolumeEndpointTests
+          {
+              private static async Task DeniedAsync(HttpClient session, string url, HttpStatusCode expected)
+              {
+                  using var response = await session.GetAsync(url);
+                  Assert.Equal(expected, response.StatusCode);
+              }
+              private static X509Certificate2 CreateLocalCertificate()
+              {
+                  using var key = RSA.Create(2048);
+                  var request = new CertificateRequest("CN=127.0.0.1", key, HashAlgorithmName.SHA256, RSASignaturePadding.Pkcs1);
+                  var names = new SubjectAlternativeNameBuilder();
+                  names.AddIpAddress(IPAddress.Loopback);
+                  request.CertificateExtensions.Add(names.Build());
+                  request.CertificateExtensions.Add(new X509EnhancedKeyUsageExtension(
+                      new OidCollection { new("1.3.6.1.5.5.7.3.1") }, false));
+                  using var generated = request.CreateSelfSigned(DateTimeOffset.UtcNow.AddMinutes(-1), DateTimeOffset.UtcNow.AddMinutes(20));
+                  // Schannel needs a disposable key-set handle. No certificate trust is installed.
+                  byte[] pfx = generated.Export(X509ContentType.Pkcs12);
+                  try
+                  {
+                      return X509CertificateLoader.LoadPkcs12(pfx, string.Empty, OperatingSystem.IsWindows()
+                          ? X509KeyStorageFlags.UserKeySet : X509KeyStorageFlags.DefaultKeySet);
+                  }
+                  finally { CryptographicOperations.ZeroMemory(pfx); }
+              }
+          }
+          EOF
+          timeout --signal=TERM --kill-after=15s 220s dotnet test QaNamespace -c Release -m:1 -p:BuildInParallel=false --filter FullyQualifiedName~RealHttpsNamespaceProjectsVerifiedNames --logger 'console;verbosity=normal' --logger 'trx;LogFileName=native-named.trx' --results-directory "$RUNNER_TEMP/named-proof"
+          grep -F QA_DEEPER_FILE_ACTUAL_KERNEL_MOUNT "$RUNNER_TEMP/named-proof/native-named.trx"
+          grep -F QA_DEEPER_FILE_NATIVE_CREATE_FSYNC_REAL_200_REPLAY "$RUNNER_TEMP/named-proof/native-named.trx"
+          grep -F QA_DEEPER_FILE_NATIVE_EXISTING_OVERWRITE_FSYNC "$RUNNER_TEMP/named-proof/native-named.trx"
+          grep -F QA_DEEPER_FILE_NATIVE_REMOUNT_4133_SHA "$RUNNER_TEMP/named-proof/native-named.trx"
+  paired:
+    runs-on: ubuntu-latest
+    timeout-minutes: 9
+    services:
+      postgres:
+        image: postgres:17.12
+        env:
+          POSTGRES_USER: fixture
+          POSTGRES_PASSWORD: synthetic-test-only
+          POSTGRES_DB: backup_src
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U fixture -d backup_src"
+          --health-interval 2s
+          --health-timeout 5s
+          --health-retries 20
+    env:
+      CISTANAS_QA_PAIRED_PG: Host=127.0.0.1;Port=5432;Database=backup_src;Username=fixture;Password=synthetic-test-only;Pooling=false
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 10.0.x
+      - name: Verify committed root rename, replay, unchanged bytes, and prior restores
+        env:
+          CISTANAS_QA_PAIRED_PG_CONTAINER: ${{ job.services.postgres.id }}
+        run: |
+          set -euo pipefail
+          git rev-parse HEAD HEAD^{tree}
+          dotnet test CistaNAS.StorageTests/CistaNAS.StorageTests.csproj -c Release -m:1 -p:BuildInParallel=false --filter FullyQualifiedName~V8SignedNamespaceRestoreTests --logger 'console;verbosity=normal' --logger 'trx;LogFileName=signed-pair.trx' --results-directory "$RUNNER_TEMP/verify-pair"
+          grep -F V8_PAIR_RESTORE_SQLITE_4133_SHA "$RUNNER_TEMP/verify-pair/signed-pair.trx"
+          grep -F V8_PAIR_RESTORE_PG_4133_SHA "$RUNNER_TEMP/verify-pair/signed-pair.trx"
+          grep -F V8_RENAME_SQLITE_4133_SHA "$RUNNER_TEMP/verify-pair/signed-pair.trx"
+          grep -F V8_RENAME_PG_4133_SHA "$RUNNER_TEMP/verify-pair/signed-pair.trx"
+          grep -F V8_RENAME_SQLITE_VERIFIED_NEW_NAME "$RUNNER_TEMP/verify-pair/signed-pair.trx"
+          grep -F V8_RENAME_PG_VERIFIED_NEW_NAME "$RUNNER_TEMP/verify-pair/signed-pair.trx"
+          grep -F V8_PAIR_RESTORED_RENAME_SQLITE_4133_SHA "$RUNNER_TEMP/verify-pair/signed-pair.trx"
+          grep -F V8_PAIR_RESTORED_RENAME_PG_4133_SHA "$RUNNER_TEMP/verify-pair/signed-pair.trx"
+          grep -F V8_UNLINK_SQLITE_ATOMIC_ROLLBACK_REPLAY_RETAINED_OBJECTS "$RUNNER_TEMP/verify-pair/signed-pair.trx"
+          grep -F V8_UNLINK_PG_ATOMIC_ROLLBACK_REPLAY_RETAINED_OBJECTS "$RUNNER_TEMP/verify-pair/signed-pair.trx"
+          grep -F V8_UNLINK_PAIRED_SQLITE_GUARD_SHA "$RUNNER_TEMP/verify-pair/signed-pair.trx"
+          grep -F V8_UNLINK_PAIRED_PG_GUARD_SHA "$RUNNER_TEMP/verify-pair/signed-pair.trx"
+          grep -F V8_PAIRED_NESTED_MKDIR_SQLITE_EMPTY_GUARD_SHA "$RUNNER_TEMP/verify-pair/signed-pair.trx"
+          grep -F V8_PAIRED_NESTED_MKDIR_PG_EMPTY_GUARD_SHA "$RUNNER_TEMP/verify-pair/signed-pair.trx"
+          grep -F V8_PAIRED_DEEPER_FILE_SQLITE_4133_SHA "$RUNNER_TEMP/verify-pair/signed-pair.trx"
+          grep -F V8_PAIRED_DEEPER_FILE_PG_4133_SHA "$RUNNER_TEMP/verify-pair/signed-pair.trx"

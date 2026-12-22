@@ -315,7 +315,7 @@ internal static class V8PairedSnapshotVerifier
             {
                 if ((row.NodeRevision == 1 && name.Mutation.ContentGeneration != 1)
                     || (row.NodeRevision == 2 && (name.Mutation.ContentGeneration < 1 || row.ParentNodeId is not null))
-                    || (row.ParentNodeId is { } parent && !rootDirectories.Contains(parent))
+                    || (row.ParentNodeId is { } parent && !dirs.ContainsKey(parent))
                     || !names.TryAdd(file, name))
                     throw new SnapshotRejection("V8 snapshot name does not resolve to one initial file.");
             }
