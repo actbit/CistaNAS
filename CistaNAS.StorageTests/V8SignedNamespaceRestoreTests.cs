@@ -444,7 +444,7 @@ public sealed partial class V8SignedNamespaceRestoreTests
                 // Capture the terminal DB through the actual provider restore path, copy only verified
                 // current ciphertext, independently verify and read prior/current pairs. No deletion.
                 var restoredObjects = Provider("terminal-objects");
-                var pair = await V8PairedSnapshotVerifier.CopyVerifiedSignedNamespaceAsync(second,secondObjects,restoredObjects,root2,pin);
+                var pair = await V8PairedSnapshotVerifier.CopyVerifiedSignedNamespaceAsync(second,secondObjects,restoredObjects,root2,pin,default);
                 Assert.Equal(1,pair.TerminalAdmissions);
                 Assert.False(await restoredObjects.ExistsAsync(pendingObject));
                 await BackupRestoreAsync("terminal","two");
