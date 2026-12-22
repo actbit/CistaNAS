@@ -1,0 +1,113 @@
+name: Generate EF V8 dormant namespace model
+on:
+  push:
+    branches: [qa/v8-initial-name-lineage-ef]
+permissions:
+  contents: read
+jobs:
+  ef-namespace:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 65b0d49461914d28407513c2658f8a967fd346e6
+          persist-credentials: false
+      - uses: actions/setup-dotnet@a98b56852c35b8e3190ac28c8c2271da59106c68
+        with:
+          global-json-file: global.json
+      - name: Generate EF migrations on the exact candidate base
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "65b0d49461914d28407513c2658f8a967fd346e6"
+          cat > CistaNAS.Web.Data/Identity/V8FileDescriptorRecord.cs <<'CONTENT'
+          using Microsoft.EntityFrameworkCore;
+          
+          namespace CistaNAS.Web.Identity;
+          
+          /// <summary>V8 catalog metadata only. No names, file bodies, or plaintext keys.</summary>
+          public sealed class V8FileDescriptorRecord
+          {
+              public Guid DeploymentId { get; set; }
+              public Guid VolumeId { get; set; }
+              public Guid FileId { get; set; }
+              public int KeyEpoch { get; set; }
+              public long Generation { get; set; }
+              public required byte[] EncryptedMetadata { get; set; }
+              public required string DekFormat { get; set; }
+              public required byte[] EncodedDek { get; set; }
+              public byte[]? OwnerProofSignature { get; set; }
+              public byte[]? ObjectManifest { get; set; }
+              // Immutable once an initial signed name is committed. Content replacement never
+              // reassigns or clears this lineage; a current name revision is a separate record.
+              public Guid? InitialNameSaveId { get; set; }
+              public long? InitialNameGeneration { get; set; }
+              public byte[]? InitialNameSha256 { get; set; }
+              public V8VolumeAuthorityRecord Volume { get; set; } = null!;
+          
+              internal static void Configure(ModelBuilder builder)
+              {
+                  builder.Entity<V8FileDescriptorRecord>(entity =>
+                  {
+                      entity.ToTable("V8FileDescriptors", table => table.HasCheckConstraint(
+                          "CK_V8FileDescriptors_InitialNameLineage",
+                          """
+                          ("InitialNameSaveId" IS NULL AND "InitialNameGeneration" IS NULL AND "InitialNameSha256" IS NULL)
+                          OR ("InitialNameSaveId" IS NOT NULL AND "InitialNameSaveId" <> '00000000-0000-0000-0000-000000000000'
+                              AND "InitialNameGeneration" IS NOT NULL AND "InitialNameGeneration" = 1
+                              AND "InitialNameGeneration" <= "Generation" AND "InitialNameSha256" IS NOT NULL)
+                          """));
+                      entity.HasKey(v => new { v.DeploymentId, v.VolumeId, v.FileId });
+                      entity.HasOne(v => v.Volume).WithMany().HasForeignKey(v => new { v.DeploymentId, v.VolumeId })
+                          .OnDelete(DeleteBehavior.Restrict);
+                      entity.Property(v => v.EncryptedMetadata).HasMaxLength(65_536);
+                      entity.Property(v => v.DekFormat).HasMaxLength(32);
+                      entity.Property(v => v.EncodedDek).HasMaxLength(128);
+                      entity.Property(v => v.OwnerProofSignature).HasMaxLength(3309);
+                      entity.Property(v => v.InitialNameSha256).HasMaxLength(32);
+                      entity.Property(v => v.ObjectManifest).HasMaxLength(1024);
+                  });
+              }
+          }
+          CONTENT
+          dotnet tool install --tool-path "$RUNNER_TEMP/v8-ef" dotnet-ef --version 10.0.16
+          for provider in Sqlite PostgreSql; do
+            project="CistaNAS.Web.Migrations.$provider"
+            dotnet restore "$project"
+            "$RUNNER_TEMP/v8-ef/dotnet-ef" migrations add V8InitialNameLineage \
+              --context AppDbContext --project "$project" --startup-project "$project" --output-dir Migrations
+            "$RUNNER_TEMP/v8-ef/dotnet-ef" migrations has-pending-model-changes \
+              --context AppDbContext --project "$project" --startup-project "$project"
+          done
+      - name: Export reproducible generated source deltas (no credentials or runtime data)
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import base64, difflib, json, subprocess
+          from pathlib import Path
+          generated=[]
+          def git(*args): return subprocess.check_output(["git",*args])
+          for provider in ("Sqlite","PostgreSql"):
+              folder=Path(f"CistaNAS.Web.Migrations.{provider}/Migrations")
+              matching=sorted(folder.glob("*_V8InitialNameLineage*.cs"))
+              assert len(matching)==2
+              snapshot=folder/"AppDbContextModelSnapshot.cs"
+              baseline=git("show", f"HEAD:{snapshot}").decode("utf-8")
+              for p in list(matching)+[snapshot]:
+                  target=p.read_bytes().decode("utf-8")
+                  before=baseline.splitlines(keepends=True)
+                  after=target.splitlines(keepends=True)
+                  if p.name.endswith(".Designer.cs") or p == snapshot:
+                      matcher=difflib.SequenceMatcher(None,before,after,autojunk=False)
+                      edits=[[i,j,"".join(after[k:l])] for tag,i,j,k,l in matcher.get_opcodes() if tag!="equal"]
+                      generated.append({"path":str(p),"base":str(snapshot),"edits":edits,"sha":git("hash-object",str(p)).decode().strip()})
+                  else:
+                      generated.append({"path":str(p),"content":target,"sha":git("hash-object",str(p)).decode().strip()})
+          assert len(generated)==6
+          encoded=base64.b64encode(json.dumps(generated,ensure_ascii=True).encode()).decode()
+          pieces=[encoded[i:i+3000] for i in range(0,len(encoded),3000)]
+          print(f"V8_EF_PATCH_PARTS {len(pieces)}")
+          for n,c in enumerate(pieces): print(f"V8_EF_PATCH {n} {c}")
+          PY
