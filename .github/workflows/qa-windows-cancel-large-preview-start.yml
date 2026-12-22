@@ -1,0 +1,188 @@
+name: Hosted Win32 large preview startup cancellation
+on:
+  push:
+    branches: [qa/windows-cancel-large-preview-start]
+permissions:
+  contents: read
+jobs:
+  actual-windows-viewer:
+    runs-on: windows-latest
+    timeout-minutes: 24
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 00ecf917e4d227478f77b2765bccad56bf9b20e5
+          persist-credentials: false
+      - uses: actions/setup-dotnet@a98b56852c35b8e3190ac28c8c2271da59106c68
+        with:
+          global-json-file: global.json
+      - name: Generate media and exercise the actual Windows viewer
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ((git rev-parse HEAD).Trim() -ne '00ecf917e4d227478f77b2765bccad56bf9b20e5') { throw 'Wrong product revision' }
+          if (-not (Get-Command ffmpeg -ErrorAction SilentlyContinue)) {
+            choco install ffmpeg --yes --no-progress
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+          $fixture = Join-Path $env:RUNNER_TEMP ('viewer-media-' + [Guid]::NewGuid().ToString('N'))
+          New-Item -Path $fixture -ItemType Directory | Out-Null
+          $src = @'
+          using System.Net;
+          using System.Net.Http.Headers;
+          using System.Net.Http.Json;
+          using System.Runtime.InteropServices;
+          using Avalonia;
+          using Avalonia.Automation.Peers;
+          using Avalonia.Controls;
+          using Avalonia.Controls.ApplicationLifetimes;
+          using Avalonia.Themes.Fluent;
+          using Avalonia.VisualTree;
+          using CistaNAS.Client.Api;
+          using CistaNAS.Client.Services;
+          using CistaNAS.Client.ViewModels;
+          using CistaNAS.Client.Views;
+          using LibVLCSharp.Shared;
+          
+          namespace CistaNAS.Viewer.SmokeTests;
+          
+          public sealed class NativeViewerSmokeApp : Application
+          {
+              private const string ClipName="generated-large.mp4";
+              private static long _length;
+              [STAThread]
+              public static int Main(string[] args)
+              {
+                  if(args.Length!=1||!OperatingSystem.IsWindows())return 2;
+                  _length=new FileInfo(args[0]).Length;
+                  if(_length<256L*1024*1024||_length>430L*1024*1024)throw new InvalidOperationException("Large synthetic clip is outside fixture budget");
+                  DesktopVideoRuntime.PrepareWindowing();
+                  return AppBuilder.Configure<NativeViewerSmokeApp>().UsePlatformDetect().StartWithClassicDesktopLifetime([]);
+              }
+              public override void Initialize()=>Styles.Add(new FluentTheme());
+              public override void OnFrameworkInitializationCompleted()
+              {
+                  var desktop=(IClassicDesktopStyleApplicationLifetime)ApplicationLifetime!;
+                  desktop.ShutdownMode=ShutdownMode.OnExplicitShutdown;
+                  var handler=new SlowStartBackend();
+                  var http=new HttpClient(handler){BaseAddress=new Uri("https://fixture.invalid")};
+                  var model=new FilePreviewViewModel(new RemoteFilePreviewService(new CistaNasApiClient(http),"smoke",null));
+                  var viewer=new FilePreviewWindow{DataContext=model};
+                  var surface=viewer.FindControl<VideoPreview>("VideoSurface")!;
+                  int parentClicks=0;
+                  var parentButton=new Button{Content="Isolated fixture parent"};
+                  parentButton.Click+=(_,_)=>parentClicks++;
+                  var owner=new Window{Width=400,Height=240,Content=parentButton,Title="Isolated preview fixture parent"};
+                  desktop.MainWindow=owner;
+                  owner.Opened+=(_,_ )=>viewer.Show(owner);
+                  viewer.Opened+=async (_,_)=>
+                  {
+                      int status=1;
+                      try
+                      {
+                          using var deadline=new CancellationTokenSource(TimeSpan.FromSeconds(24));
+                          using var watchdog=new System.Threading.Timer(_=>Environment.Exit(124),null,TimeSpan.FromSeconds(28),System.Threading.Timeout.InfiniteTimeSpan);
+                          var ct=deadline.Token;
+                          await WaitAsync(()=>model.Items.Count==1,"list generated large MP4",ct);
+                          viewer.GetVisualDescendants().OfType<ListBox>().Single().SelectedIndex=0;
+                          Click(viewer,"開く");
+                          int requested=await handler.Pending.Task.WaitAsync(ct);
+                          if(model.Video is not { CanRead:true } stream || viewer.TryGetPlatformHandle()?.Handle is not { } hwnd || hwnd==IntPtr.Zero)
+                              throw new InvalidOperationException("Actual Win32 viewer or source unavailable");
+                          int pulses=0;
+                          for(int i=0;i<5;i++)
+                          {
+                              await Task.Delay(100,ct);
+                              if(!Avalonia.Threading.Dispatcher.UIThread.CheckAccess()||!viewer.IsVisible||handler.Cancelled.Task.IsCompleted)
+                                  throw new InvalidOperationException("Expected responsive visible UI with range pending");
+                              pulses++;
+                          }
+                          var watch=System.Diagnostics.Stopwatch.StartNew();
+                          viewer.Close();
+                          await handler.Cancelled.Task.WaitAsync(ct);
+                          await surface.NativePlaybackStopped.WaitAsync(ct);
+                          long closeMs=watch.ElapsedMilliseconds;
+                          if(closeMs>2500||stream.CanRead||viewer.IsVisible||surface.ObservePlayback() is not null||!owner.IsVisible)
+                              throw new InvalidOperationException($"Closing the stalled preview did not release promptly: {closeMs} ms");
+                          new ButtonAutomationPeer(parentButton).Invoke();
+                          if(parentClicks!=1||handler.Requests!=1||handler.Unexpected!=0)
+                              throw new InvalidOperationException("Parent interaction or ranged-only behavior was unexpected");
+                          Console.WriteLine($"PASS_MEDIA_229_WIN32_BACK_FROM_STALLED_INITIAL_RANGE bytes={_length} requested={requested} uiPulses={pulses} cancellationMs={closeMs} parentClicks={parentClicks}");
+                          status=0;
+                      }
+                      catch(Exception ex){Console.Error.WriteLine(ex);}
+                      finally
+                      {
+                          if(viewer.IsVisible)viewer.Close();
+                          owner.Close();
+                          http.Dispose();
+                          desktop.Shutdown(status);
+                      }
+                  };
+                  base.OnFrameworkInitializationCompleted();
+              }
+          
+              private static void Click(Window window, string text)
+              {
+                  var button = window.GetVisualDescendants().OfType<Button>()
+                      .Single(b => b.Content is string label && label == text);
+                  if (!button.IsEffectivelyVisible || !button.IsEffectivelyEnabled)
+                      throw new InvalidOperationException($"Preview button is not usable: {text}");
+                  new ButtonAutomationPeer(button).Invoke();
+              }
+          
+              private static async Task WaitAsync(Func<bool> ready, string operation, CancellationToken ct, Func<string?>? playbackError = null)
+              {
+                  try
+                  {
+                      while (!ready())
+                      {
+                          if (playbackError?.Invoke() is { } error)
+                              throw new InvalidOperationException($"Could not {operation}: {error}");
+                          await Task.Delay(40, ct);
+                      }
+                  }
+                  catch (OperationCanceledException ex)
+                  {
+                      throw new TimeoutException($"Timed out while trying to {operation}.", ex);
+                  }
+              }
+          
+          
+              private sealed class SlowStartBackend : HttpMessageHandler
+              {
+                  internal readonly TaskCompletionSource<int> Pending=new(TaskCreationOptions.RunContinuationsAsynchronously);
+                  internal readonly TaskCompletionSource Cancelled=new(TaskCreationOptions.RunContinuationsAsynchronously);
+                  internal int Requests,Unexpected;
+                  protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request,CancellationToken ct)
+                  {
+                      if(request.Method==HttpMethod.Get && request.RequestUri?.AbsolutePath=="/api/v1/files/smoke/")
+                          return new HttpResponseMessage(HttpStatusCode.OK)
+                          {
+                              Content=JsonContent.Create(new {files=new[] {new{name=ClipName,length=_length,createdAt=DateTimeOffset.UnixEpoch,modifiedAt=DateTimeOffset.UnixEpoch}}})
+                          };
+                      var range=request.Headers.Range?.Ranges.SingleOrDefault();
+                      if(request.Method!=HttpMethod.Get||request.RequestUri?.AbsolutePath!=$"/api/v1/files/smoke/{ClipName}"
+                          ||range?.From is not long dataStart||range.To is not long dataEnd||dataStart<0||dataEnd<dataStart||dataEnd>=_length||dataEnd-dataStart>=2*1024*1024)
+                      {
+                          Interlocked.Increment(ref Unexpected);
+                          return new HttpResponseMessage(HttpStatusCode.BadRequest);
+                      }
+                      Interlocked.Increment(ref Requests);
+                      Pending.TrySetResult(checked((int)(dataEnd-dataStart+1)));
+                      try { await Task.Delay(System.Threading.Timeout.InfiniteTimeSpan,ct); }
+                      catch(OperationCanceledException){Cancelled.TrySetResult();throw;}
+                      throw new InvalidOperationException("Synthetic transport must remain pending until closed");
+                  }
+              }
+          }
+          '@
+          Set-Content -LiteralPath './CistaNAS.Viewer.SmokeTests/Program.cs' -Value $src -Encoding utf8
+          $clip = Join-Path $fixture 'generated-large.mp4'
+          ffmpeg -hide_banner -loglevel error -y -f lavfi -i 'testsrc2=size=1280x720:rate=24' -t 90 -map 0:v:0 -an -c:v libx264 -preset ultrafast -pix_fmt yuv420p -b:v 28M -minrate 28M -maxrate 28M -bufsize 56M -x264-params 'nal-hrd=cbr:force-cfr=1:threads=4' -g 48 -movflags +faststart $clip
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $probe=(ffprobe -v error -show_streams -of json $clip | Out-String | ConvertFrom-Json).streams
+          if (@($probe).Count -ne 1 -or $probe[0].codec_name -ne 'h264' -or $probe[0].disposition.attached_pic -ne 0) { throw 'Expected single H.264 stream with no embedded thumbnail' }
+          Write-Output "MEDIA_229_SYNTHETIC_BYTES $((Get-Item $clip).Length) NO_EMBEDDED_THUMBNAIL"
+          dotnet run --project CistaNAS.Viewer.SmokeTests -c Release -- $clip
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
