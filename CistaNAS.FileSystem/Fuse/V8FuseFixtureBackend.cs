@@ -23,6 +23,7 @@ internal sealed class V8FuseFixtureBackend : ILinuxFuseBackend, IAsyncDisposable
     }
 
     public E2eeFuseMountOptions Options { get; }
+    internal bool HasActiveHandle => _active is not null;
 
     public Task<E2eeFuseStat> GetAttrAsync(string path, CancellationToken ct = default)
     {

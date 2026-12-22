@@ -23,7 +23,7 @@ public sealed class RealV8FuseCoordinatorKernelTests
         byte[] expected = Enumerable.Range(0, 4097).Select(i => (byte)(i % 251)).ToArray();
         try
         {
-            await RunMountAsync(async () =>
+            await RunMountAsync(async adapter =>
             {
                 using (var handle = File.OpenHandle(path, FileMode.CreateNew, FileAccess.Write, FileShare.None))
                 {
@@ -40,6 +40,9 @@ public sealed class RealV8FuseCoordinatorKernelTests
                 Assert.Equal(0L, first.Generation);
                 Assert.Equal(new[] { first.Id, first.Id }, broker.Attempts);
 
+                // Linux can defer FUSE RELEASE after close(2). Our scoped test backend
+                // deliberately admits one handle; wait for the actual release callback.
+                await WaitForReleaseAsync(adapter);
                 using (var handle = File.OpenHandle(path, FileMode.Open, FileAccess.Write, FileShare.None))
                 {
                     RandomAccess.SetLength(handle, expected.Length - 1);
@@ -53,6 +56,7 @@ public sealed class RealV8FuseCoordinatorKernelTests
                 Assert.Equal(2, broker.Prepared.Count);
                 Assert.Equal(1L, broker.Prepared[1].Generation);
                 Assert.Equal(3, broker.Attempts.Count);
+                await WaitForReleaseAsync(adapter);
             });
 
             await RunMountAsync(async () =>
@@ -71,7 +75,7 @@ public sealed class RealV8FuseCoordinatorKernelTests
                 state.Delete(recursive: true);
         }
 
-        async Task RunMountAsync(Func<Task> test)
+        async Task RunMountAsync(Func<V8FuseFixtureBackend, Task> test)
         {
             await using var adapter = new V8FuseFixtureBackend(mount.FullName, broker.Snapshot, broker.OpenAsync);
             Task loop = Task.Factory.StartNew(() => LinuxE2eeFuseMountHost.RunWritableForeground(adapter),
@@ -88,7 +92,7 @@ public sealed class RealV8FuseCoordinatorKernelTests
                     }
                     await Task.Delay(50, timeout.Token);
                 }
-                await test().WaitAsync(TimeSpan.FromSeconds(15));
+                await test(adapter).WaitAsync(TimeSpan.FromSeconds(15));
             }
             finally
             {
@@ -100,6 +104,12 @@ public sealed class RealV8FuseCoordinatorKernelTests
             }
         }
 
+    }
+
+    private static async Task WaitForReleaseAsync(V8FuseFixtureBackend adapter)
+    {
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        while (adapter.HasActiveHandle) await Task.Delay(10, timeout.Token);
     }
 
     [DllImport("libc", EntryPoint = "fsync", SetLastError = true)]
