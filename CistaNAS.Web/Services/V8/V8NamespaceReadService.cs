@@ -154,11 +154,19 @@ internal sealed class V8NamespaceReadService(AppDbContext db, IStorageProvider s
                 return null;
             if (V8SequentialMarker.IsNamed(initial.ObjectManifest))
             {
-                // The first named sequential replacement is owner-only, not a
-                // recipient fallback. Keep it in the existing consistent snapshot.
-                if (receiverSlot is not null || historyOwner is null || record.Mutation.NodeRevision != 1
+                // Keep the complete slot authorization and current named receipt
+                // in this existing snapshot. A legacy parse failure is no grant.
+                if (historyOwner is null || record.Mutation.NodeRevision != 1
                     || !V8SequentialMarker.TryRead(initial.ObjectManifest, out var save, out long markerGeneration, out _)
                     || markerGeneration != generation) return null;
+                if (receiverSlot is { } sequentialSlot)
+                {
+                    var selected = await recipient.DescribeNamedSequentialAsync(scope, caller, sequentialSlot, generation, ct);
+                    if (selected is null) return null;
+                    verifiedRecipient = true;
+                    entries.Add(new(record, selected.OwnerProof, selected.EncryptedMetadata));
+                    continue;
+                }
                 var fileRow = await db.Set<V8FileDescriptorRecord>().AsNoTracking().SingleOrDefaultAsync(f =>
                     f.DeploymentId == deployment && f.VolumeId == volume && f.FileId == file && f.KeyEpoch == epoch
                     && f.Generation == generation, ct);
