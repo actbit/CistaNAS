@@ -178,8 +178,11 @@ public sealed class V8LoopbackOwnerCliTests
             File.SetUnixFileMode(root.FullName, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
             string source = Path.Combine(root.FullName, "source-pair");
             string work = Path.Combine(root.FullName, "serve-pair");
+            bool named = Environment.GetEnvironmentVariable("CISTANAS_QA_V8_NAMED_LOOPBACK") == "1";
+            string namedCa = Path.Combine(root.FullName, "named-test-ca.pem");
+            using var namedCert = named ? CreateServerCertificate(namedCa, namedOnly: true) : null;
             string certPath = Path.Combine(root.FullName, "tls.pfx");
-            await File.WriteAllBytesAsync(certPath, cert.Export(X509ContentType.Pfx));
+            await File.WriteAllBytesAsync(certPath, (namedCert ?? cert).Export(X509ContentType.Pfx));
             File.SetUnixFileMode(certPath, UnixFileMode.UserRead | UnixFileMode.UserWrite);
             var expected = new V8ExpectedSnapshot(deployment, volume, 1, 1);
             var report = await V8QuiescedLocalPair.CopyAsync(dbPath, Path.Combine(root.FullName, "objects"), source, expected, ownerPin);
@@ -197,7 +200,7 @@ public sealed class V8LoopbackOwnerCliTests
             for (int iteration = 0; iteration < 2; ++iteration)
             {
                 int port = FreeLoopbackPort();
-                var endpoint = new Uri($"https://127.0.0.1:{port}");
+                var endpoint = new Uri($"https://{(named ? "localhost" : "127.0.0.1")}:{port}");
                 var (proc, output) = LaunchWeb(port, paired: true);
                 using (proc)
                 try
@@ -207,7 +210,16 @@ public sealed class V8LoopbackOwnerCliTests
                         V8QuiescedLocalPair.DedicatedWorkMarker)));
                     Assert.False(File.Exists(Path.Combine(source, V8QuiescedLocalPair.DedicatedWorkMarker)));
                     Console.WriteLine($"V8_REAL_PROGRAM_PUBLISHED_WORK_ROLE {iteration}");
-                    using var http = new HttpClient(TrustFixture()) { BaseAddress = endpoint };
+                    if (named && iteration == 0)
+                    {
+                        using var numeric = new HttpClient(TrustFixture(namedCert))
+                            { BaseAddress = new Uri($"https://127.0.0.1:{port}") };
+                        var failure = await Assert.ThrowsAsync<HttpRequestException>(() =>
+                            numeric.GetAsync("/api/v8/owner/volumes"));
+                        Assert.Equal(HttpRequestError.SecureConnectionError, failure.HttpRequestError);
+                        Console.WriteLine("V8_REAL_PROGRAM_DNS_ONLY_SAN_REFUSED_NUMERIC_TLS");
+                    }
+                    using var http = new HttpClient(TrustFixture(namedCert)) { BaseAddress = endpoint };
                     using var loginResult = await http.PostAsJsonAsync("/api/v1/auth/login", new LoginRequest(owner, accountPassword));
                     Console.WriteLine($"V8_REAL_PROGRAM_ORDINARY_LOGIN_HTTP {(int)loginResult.StatusCode}");
                     loginResult.EnsureSuccessStatusCode();
@@ -236,8 +248,17 @@ public sealed class V8LoopbackOwnerCliTests
                         byte[] hash = await SHA256.HashDataAsync(file, stop);
                         Assert.Equal(initial.LongLength, file.Length);
                         Assert.Equal(SHA256.HashData(initial), hash);
+                        if (named)
+                        {
+                            var writeError = Record.Exception(() =>
+                            {
+                                using var write = File.OpenHandle(path, FileMode.Open, FileAccess.Write, FileShare.ReadWrite);
+                            });
+                            Assert.True(writeError is UnauthorizedAccessException or IOException);
+                            Console.WriteLine($"V8_REAL_PROGRAM_HOSTNAME_WRITE_OPEN_REFUSED {iteration}");
+                        }
                         Console.WriteLine($"V8_REAL_PROGRAM_KERNEL_PAIR_SHA {iteration} {Convert.ToHexString(hash)}");
-                    });
+                    }, named ? namedCa : null);
                 }
                 finally
                 {
@@ -275,7 +296,11 @@ public sealed class V8LoopbackOwnerCliTests
                 spec.Environment["CistaNas__Backup__Enabled"] = "false";
                 spec.Environment["CistaNas__V8__DeploymentId"] = deployment.ToString("D");
                 spec.Environment["PrivateV8OwnerPair__Enabled"] = paired ? "true" : "false";
-                if (paired) spec.Environment["AllowedHosts"] = "127.0.0.1";
+                if (paired)
+                {
+                    spec.Environment["AllowedHosts"] = named ? "localhost" : "127.0.0.1";
+                    spec.Environment["PrivateV8OwnerPair__NamedLoopback"] = named ? "true" : "false";
+                }
                 spec.Environment["PrivateV8OwnerPair__Workspace"] = root.FullName;
                 spec.Environment["PrivateV8OwnerPair__Port"] = port.ToString();
                 spec.Environment["PrivateV8OwnerPair__Volume"] = volume.ToString("D");
@@ -325,7 +350,7 @@ public sealed class V8LoopbackOwnerCliTests
             async Task WaitForProgramAsync(Process p, Task<string> output, Uri endpoint, bool paired)
             {
                 using var wait = new CancellationTokenSource(TimeSpan.FromSeconds(20));
-                using var client = new HttpClient(TrustFixture()) { BaseAddress = endpoint };
+                using var client = new HttpClient(TrustFixture(namedCert)) { BaseAddress = endpoint };
                 var elapsed = Stopwatch.StartNew();
                 string last = "none";
                 var observations = new HashSet<string>(StringComparer.Ordinal);
@@ -372,11 +397,13 @@ public sealed class V8LoopbackOwnerCliTests
             }
         }
 
-        async Task RunChildMountAsync(Uri origin, bool writable, Func<Process, CancellationToken, Task> use)
+        async Task RunChildMountAsync(Uri origin, bool writable, Func<Process, CancellationToken, Task> use,
+            string? namedTestCa = null)
         {
             Assert.Equal("https", origin.Scheme);
-            Assert.Equal("127.0.0.1", origin.Host);
-            var argv = new[] { "dotnet", cli, writable ? "--v8-owner-read-write" : "--v8-owner", origin.ToString(), owner,
+            Assert.Equal(namedTestCa is null ? "127.0.0.1" : "localhost", origin.Host);
+            var argv = new[] { "dotnet", cli, namedTestCa is not null ? "--v8-owner-loopback-hostname"
+                : writable ? "--v8-owner-read-write" : "--v8-owner", origin.ToString(), owner,
                 deployment.ToString("D"), volume.ToString("D"), ownerPin.Fingerprint, mount };
             var spec = new ProcessStartInfo("script")
             {
@@ -386,7 +413,7 @@ public sealed class V8LoopbackOwnerCliTests
                 string.Join(" ", argv.Select(ShellQuote)), "/dev/null" }) spec.ArgumentList.Add(argument);
             // Real normal certificate verification in the CLI process: add only this public
             // test CA to that subprocess, without editing any user/system trust store.
-            spec.Environment["SSL_CERT_FILE"] = caPem;
+            spec.Environment["SSL_CERT_FILE"] = namedTestCa ?? caPem;
             spec.Environment["SSL_CERT_DIR"] = trustDir;
             using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(55));
             using var child = Process.Start(spec) ?? throw new IOException("Could not launch the actual CLI in its private PTY.");
@@ -494,12 +521,12 @@ public sealed class V8LoopbackOwnerCliTests
 
         static string ShellQuote(string value) => "'" + value.Replace("'", "'\\''", StringComparison.Ordinal) + "'";
 
-        HttpClientHandler TrustFixture() => new()
+        HttpClientHandler TrustFixture(X509Certificate2? expected = null) => new()
         {
             AllowAutoRedirect = false, UseProxy = false, UseCookies = false,
             ServerCertificateCustomValidationCallback = (_, peer, _, errors) =>
                 peer is not null && (errors & ~SslPolicyErrors.RemoteCertificateChainErrors) == SslPolicyErrors.None
-                && CryptographicOperations.FixedTimeEquals(peer.GetCertHash(HashAlgorithmName.SHA256), cert.GetCertHash(HashAlgorithmName.SHA256))
+                && CryptographicOperations.FixedTimeEquals(peer.GetCertHash(HashAlgorithmName.SHA256), (expected ?? cert).GetCertHash(HashAlgorithmName.SHA256))
         };
         WebApplication BuildHttps(bool writes, bool createNamed = false)
         {
@@ -587,7 +614,7 @@ public sealed class V8LoopbackOwnerCliTests
         return proc.ExitCode;
     }
 
-    private static X509Certificate2 CreateServerCertificate(string caPem)
+    private static X509Certificate2 CreateServerCertificate(string caPem, bool namedOnly = false)
     {
         using var caKey = RSA.Create(2048);
         var caReq = new CertificateRequest("CN=CistaNAS isolated fixture CA", caKey, HashAlgorithmName.SHA256, RSASignaturePadding.Pkcs1);
@@ -598,9 +625,10 @@ public sealed class V8LoopbackOwnerCliTests
         using var ca = caReq.CreateSelfSigned(now.AddMinutes(-2), now.AddMinutes(30));
         File.WriteAllText(caPem, ca.ExportCertificatePem());
         using var key = RSA.Create(2048);
-        var request = new CertificateRequest("CN=127.0.0.1", key, HashAlgorithmName.SHA256, RSASignaturePadding.Pkcs1);
+        var request = new CertificateRequest(namedOnly ? "CN=localhost" : "CN=127.0.0.1", key, HashAlgorithmName.SHA256, RSASignaturePadding.Pkcs1);
         var names = new SubjectAlternativeNameBuilder();
-        names.AddIpAddress(IPAddress.Loopback);
+        if (namedOnly) names.AddDnsName("localhost");
+        else names.AddIpAddress(IPAddress.Loopback);
         request.CertificateExtensions.Add(names.Build());
         request.CertificateExtensions.Add(new X509BasicConstraintsExtension(false, false, 0, true));
         request.CertificateExtensions.Add(new X509KeyUsageExtension(X509KeyUsageFlags.DigitalSignature, true));

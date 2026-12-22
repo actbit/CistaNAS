@@ -36,6 +36,10 @@ internal sealed class V8DedicatedOwnerPair(FileStream lease, int port, string ce
             || configuration.GetSection("Kestrel:Endpoints").Exists())
             throw new InvalidOperationException("The dedicated pair requires isolated local SQLite and loopback HTTPS.");
 
+        if (profile.GetValue<bool>("NamedLoopback")
+            && !string.Equals(configuration["AllowedHosts"], "localhost", StringComparison.OrdinalIgnoreCase))
+            throw new InvalidOperationException("The dedicated hostname profile requires the single exact localhost host.");
+
         string anchor = FullPrivateDirectory(profile["Workspace"]);
         string source = Path.Combine(anchor, "source-pair");
         string work = Path.Combine(anchor, "serve-pair");
