@@ -726,7 +726,17 @@ jobs:
               exit 1
             fi
             if grep -q 'PASS Android native' "$state/android-discovery-proof.txt"; then break; fi
+            if (( x % 5 == 0 )); then
+              pid=$(adb shell pidof -s com.cistanas.mobile | tr -d '\r' || true)
+              printf 'QA synthetic app process poll=%d pid=%s\n' "$x" "${pid:-absent}"
+              if [[ "$pid" =~ ^[0-9]+$ ]]; then
+                adb shell dumpsys meminfo "$pid" | awk '/TOTAL PSS:|TOTAL RSS:/ { print }' || true
+              fi
+            fi
             if [ "$x" = 90 ]; then
+              echo 'QA synthetic app historical exit reasons (if retained)'
+              adb shell dumpsys activity exit-info com.cistanas.mobile | awk '/timestamp=/{print} /reason=/{print}' | sed -E 's/ description=.*//' | tail -n 14 || true
+              adb logcat -d -b events -s 'am_proc_died:I' 'am_kill:I' 'am_crash:I' 'am_anr:I' '*:S' | awk '/com\.cistanas\.mobile/ { print $1, $2, $6 }' | tail -n 12 || true
               cat "$state/android-discovery-proof.txt"
               adb logcat -d -s 'AndroidRuntime:E' '*:S' | grep -E 'FATAL EXCEPTION|Process:' | tail -n 4 || true
               adb logcat -d -s 'MediaPlayer:W' 'NuPlayer:W' 'MediaCodec:W' 'CCodec:W' '*:S' | awk '/[W E] (MediaPlayer|NuPlayer|MediaCodec|CCodec)/ { print $1, $2, $5, $6 }' | tail -n 40 || true
