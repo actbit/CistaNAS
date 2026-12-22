@@ -15,6 +15,13 @@ public sealed class VideoPreview : NativeControlHost
 
     public Stream? Input { get => GetValue(InputProperty); set => SetValue(InputProperty, value); }
     internal event Action<string>? PlaybackError;
+    internal event Action<string?>? SeekPendingChanged;
+    private string? _seekNotice;
+    internal bool IsSeekPending { get; private set; }
+    private DispatcherTimer? _seekTimer;
+    private long _seekTarget;
+    private long _observedSeekTime = -1;
+    private int _observedSeekPictures;
     internal bool VerifiedMp4Only { get; set; }
     private IPlatformHandle? _surface;
     private LibVLC? _vlc;
@@ -98,7 +105,11 @@ public sealed class VideoPreview : NativeControlHost
     private void OnPlaybackError(object? sender, EventArgs e)
         => Dispatcher.UIThread.Post(() =>
         {
-            if (ReferenceEquals(sender, _player)) PlaybackError?.Invoke("動画を再生できません。形式や接続を確認してください。");
+            if (ReferenceEquals(sender, _player))
+            {
+                SetSeekPending(false);
+                PlaybackError?.Invoke("動画を再生できません。形式や接続を確認してください。");
+            }
         });
 
     internal void Toggle()
@@ -111,12 +122,85 @@ public sealed class VideoPreview : NativeControlHost
     internal void Seek(long milliseconds)
     {
         if (_player is not { IsSeekable: true } player) return;
+        long current = player.Time;
+        long target = Math.Clamp(current + milliseconds, 0L, Math.Max(0L, player.Length));
         (_playingStream as CistaNAS.Client.Services.RemoteFilePreviewService.PreviewRangeStream)?.DiscardReadAhead();
-        player.Time = Math.Clamp(player.Time + milliseconds, 0L, Math.Max(0L, player.Length));
+        if (target != current)
+        {
+            _seekTarget = target;
+            _observedSeekTime = -1;
+            SetSeekPending(true);
+        }
+        player.Time = target;
+    }
+
+    // The native clock can jump immediately on a seek while the actual picture is
+    // frozen. This label means only that playback motion has not been observed;
+    // LibVLC 3 does not expose a decoded-frame PTS for exact seek completion.
+    private void SetSeekPending(bool pending)
+    {
+        if (IsSeekPending == pending) return;
+        IsSeekPending = pending;
+        if (pending)
+        {
+            if (_seekTimer is null)
+            {
+                _seekTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(100) };
+                _seekTimer.Tick += (_, _) => ObserveSeekMotion();
+            }
+            _seekTimer.Start();
+        }
+        else _seekTimer?.Stop();
+        UpdateSeekNotice(pending && _player?.State == VLCState.Paused);
+    }
+
+    private void UpdateSeekNotice(bool paused)
+    {
+        string? notice = !IsSeekPending ? null : paused
+            ? "シーク後の再生待ち（一時停止中）" : "シーク後の再生待ち…";
+        if (notice == _seekNotice) return;
+        _seekNotice = notice;
+        SeekPendingChanged?.Invoke(notice);
+    }
+
+    private void ObserveSeekMotion()
+    {
+        if (!IsSeekPending) return;
+        if (_player is not { } player || _media is not { } media ||
+            player.State is VLCState.Error or VLCState.Ended or VLCState.Stopped)
+        {
+            SetSeekPending(false);
+            return;
+        }
+        UpdateSeekNotice(player.State == VLCState.Paused);
+        if (player.State != VLCState.Playing)
+        {
+            _observedSeekTime = -1; // A paused clock is not playback progress.
+            return;
+        }
+        long time = player.Time;
+        int pictures = media.Statistics.DisplayedPictures;
+        if (_observedSeekTime < 0)
+        {
+            if (Math.Abs(time - _seekTarget) <= 1500)
+            {
+                _observedSeekTime = time;
+                _observedSeekPictures = pictures;
+            }
+            return;
+        }
+        if (time < _observedSeekTime || Math.Abs(time - _seekTarget) > 3000)
+        {
+            _observedSeekTime = -1;
+            return;
+        }
+        if (time >= _observedSeekTime + 100 && pictures > _observedSeekPictures)
+            SetSeekPending(false);
     }
 
     private void StopPlayback()
     {
+        SetSeekPending(false);
         _playingStream?.Dispose(); // Cancel network/decrypt reads before native stop.
         _playingStream = null;
         var player = _player;
