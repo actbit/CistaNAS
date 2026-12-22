@@ -11,6 +11,14 @@ internal sealed class V8SequentialCommittedReadService(AppDbContext db)
 {
     internal async Task<V8SequentialCommitIntent?> DescribeOwnAsync(V8PinnedReadScope expected,
         V8SlotSignerPin independentlyPinnedOwner, CancellationToken ct = default)
+        => await DescribeCoreAsync(expected, independentlyPinnedOwner, named: false, ct);
+
+    internal Task<V8SequentialCommitIntent?> DescribeNamedOwnAsync(V8PinnedReadScope expected,
+        V8SlotSignerPin independentlyPinnedOwner, CancellationToken ct = default)
+        => DescribeCoreAsync(expected, independentlyPinnedOwner, named: true, ct);
+
+    private async Task<V8SequentialCommitIntent?> DescribeCoreAsync(V8PinnedReadScope expected,
+        V8SlotSignerPin independentlyPinnedOwner, bool named, CancellationToken ct)
     {
         if (expected is not { ContentGeneration: >= 2, File: { } file }
             || db.ChangeTracker.HasChanges() || db.Database.CurrentTransaction is not null)
@@ -36,7 +44,8 @@ internal sealed class V8SequentialCommittedReadService(AppDbContext db)
         if (!V8IdentityEnrollmentProof.Verify(new(card, identity.DerivationVersion, identity.Salt,
                 identity.EnrollmentSignature), file.DeploymentId, owner))
             return null;
-        var result = await ValidateCommittedAsync(db, row, receipt, expected, independentlyPinnedOwner, card, ct);
+        var result = await ValidateCommittedAsync(db, row, receipt, expected, independentlyPinnedOwner, card, ct,
+            allowNamed: named);
         await tx.CommitAsync(ct);
         return result;
     }
@@ -45,12 +54,14 @@ internal sealed class V8SequentialCommittedReadService(AppDbContext db)
     /// offline paired verifier) with the exact expected independently pinned scope.</summary>
     internal static async Task<V8SequentialCommitIntent?> ValidateCommittedAsync(AppDbContext db,
         V8FileDescriptorRecord row, V8SaveOperationReceipt receipt, V8PinnedReadScope expected,
-        V8SlotSignerPin pin, V8ContactIdentityCard card, CancellationToken ct)
+        V8SlotSignerPin pin, V8ContactIdentityCard card, CancellationToken ct, bool allowNamed = false)
     {
         var file = expected.File;
+        bool named = V8SequentialMarker.IsNamed(row.ObjectManifest);
+        if (named != allowNamed || !V8InitialNameLineage.TryRead(row, out var initial)
+            || named != (initial is not null)) return null;
         if (row.DeploymentId != file.DeploymentId || row.VolumeId != file.VolumeId || row.FileId != file.FileId
             || row.KeyEpoch != file.KeyEpoch || row.Generation != expected.ContentGeneration
-            || row.InitialNameSaveId is not null || row.InitialNameGeneration is not null || row.InitialNameSha256 is not null
             || !V8SequentialMarker.TryRead(row.ObjectManifest, out Guid save, out long generation, out byte[] digest)
             || generation != expected.ContentGeneration || receipt.DeploymentId != file.DeploymentId
             || receipt.VolumeId != file.VolumeId || receipt.FileId != file.FileId
@@ -60,7 +71,12 @@ internal sealed class V8SequentialCommittedReadService(AppDbContext db)
         var ready = await V8SequentialCommitBinding.FindAdmissionAsync(db, file, save, ct);
         if (ready is null) return null;
         var r = new V8SequentialReservation(expected, save, ready.ExpectedPlaintextLength, V8SequentialSavePreparation.PlainChunkLimit);
-        if (!V8SequentialCommitBinding.Matches(ready, r, pin.UserId, digest)
+        if (ready.ReadyCommitSha256 is not { Length: 32 } readyDigest
+            || initial is not null && (r.PreviousGeneration != 1
+                || await V8SequentialNamedLineage.VerifyInitialAsync(db, file, initial, card, ct) is null)
+            || !CryptographicOperations.FixedTimeEquals(digest, initial is null ? readyDigest
+                : V8SequentialNamedLineage.BindReceipt(readyDigest, initial))
+            || !V8SequentialCommitBinding.Matches(ready, r, pin.UserId, readyDigest)
             || !V8SequentialCommitBinding.Matches(receipt, r, pin.UserId, digest))
             return null;
         var ordinals = await db.Set<V8SequentialOrdinalRecord>().AsNoTracking().Where(x => x.DeploymentId == file.DeploymentId
@@ -83,7 +99,7 @@ internal sealed class V8SequentialCommittedReadService(AppDbContext db)
                     Convert.ToHexString(x.CiphertextSha256))).ToArray()));
         }
         catch (InvalidDataException) { return null; }
-        if (!CryptographicOperations.FixedTimeEquals(V8SequentialCommitBinding.Digest(exact), digest))
+        if (!CryptographicOperations.FixedTimeEquals(V8SequentialCommitBinding.Digest(exact), readyDigest))
             return null;
         return exact;
     }
