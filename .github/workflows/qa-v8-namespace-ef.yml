@@ -1,309 +1,66 @@
-name: Generate EF V8 dormant namespace model
+name: Verify V8 namespace generated migrations and provider transactions
 on:
   push:
     branches: [qa/v8-namespace-model-2ff1a45]
 permissions:
   contents: read
 jobs:
-  ef-namespace:
+  verify-namespace:
     runs-on: ubuntu-24.04
-    timeout-minutes: 25
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          ref: 2ff1a4542610d7ecd873b1ef3e729a0f5d1ab7ef
+          ref: ef5f29efd641a2dae5f601d413d647fa5f4ffd95
           persist-credentials: false
       - uses: actions/setup-dotnet@a98b56852c35b8e3190ac28c8c2271da59106c68
         with:
           global-json-file: global.json
-      - name: Generate EF migrations on the exact candidate base
+      - name: Scope model tests to provider-only runner
         shell: bash
         run: |
           set -euo pipefail
-          test "$(git rev-parse HEAD)" = "2ff1a4542610d7ecd873b1ef3e729a0f5d1ab7ef"
+          test "$(git rev-parse HEAD)" = "ef5f29efd641a2dae5f601d413d647fa5f4ffd95"
+          mkdir -p .qa-v8-namespace
+          cp CistaNAS.Tests/V8NamespaceStorageModelTests.cs .qa-v8-namespace/
+          cat > .qa-v8-namespace/Proof.csproj <<'CS'
+          <Project Sdk="Microsoft.NET.Sdk">
+            <PropertyGroup><TargetFramework>net10.0</TargetFramework><IsTestProject>true</IsTestProject><ImplicitUsings>enable</ImplicitUsings><Nullable>enable</Nullable></PropertyGroup>
+            <ItemGroup>
+              <Using Include="Xunit" />
+              <PackageReference Include="Microsoft.NET.Test.Sdk" Version="18.13.0" />
+              <PackageReference Include="xunit" Version="2.9.3" />
+              <PackageReference Include="xunit.runner.visualstudio" Version="3.1.5" />
+              <ProjectReference Include="../CistaNAS.Web.Migrations.Sqlite/CistaNAS.Web.Migrations.Sqlite.csproj" />
+              <ProjectReference Include="../CistaNAS.Web.Migrations.PostgreSql/CistaNAS.Web.Migrations.PostgreSql.csproj" />
+            </ItemGroup>
+          </Project>
+          CS
           python3 - <<'PY'
           from pathlib import Path
-          p = Path("CistaNAS.Web.Data/Identity/AppDbContext.cs")
-          t = p.read_text()
-          k = "        V8FileDescriptorRecord.Configure(builder);"
-          assert t.count(k) == 1
-          p.write_text(t.replace(k, k + "\n        V8NamespaceNodeRecord.Configure(builder);"))
-          PY
-          cat > CistaNAS.Web.Data/Identity/V8NamespaceNodeRecord.cs <<'CONTENT'
-          using Microsoft.EntityFrameworkCore;
-          
-          namespace CistaNAS.Web.Identity;
-          
-          /// <summary>Dormant storage for a portable V8 namespace node. There is no plaintext
-          /// name or path. The authoritative writer must verify the authenticated name record
-          /// and canonical parent-scoped lookup value before writing a node.</summary>
-          public sealed class V8NamespaceNodeRecord
-          {
-              public Guid DeploymentId { get; set; }
-              public Guid VolumeId { get; set; }
-              public Guid NodeId { get; set; }
-              public Guid? ParentNodeId { get; set; }
-              // The implicit root has null ParentNodeId. Use the matching nonnullable value
-              // for uniqueness, including root-level names on SQLite and PostgreSQL.
-              public Guid ParentCollisionKey { get; set; }
-              // A null FileId denotes a directory. File nodes pair with a committed descriptor.
-              public Guid? FileId { get; set; }
-              public int KeyEpoch { get; set; }
-              public long NodeRevision { get; set; }
-              public required string NameLookupToken { get; set; }
-              public required byte[] EncryptedName { get; set; }
-              public required byte[] OwnerNameSignature { get; set; }
-              public V8VolumeAuthorityRecord Volume { get; set; } = null!;
-              public V8NamespaceNodeRecord? Parent { get; set; }
-              public V8FileDescriptorRecord? File { get; set; }
-          
-              internal static void Configure(ModelBuilder builder)
-              {
-                  builder.Entity<V8NamespaceNodeRecord>(node =>
-                  {
-                      node.ToTable("V8NamespaceNodes", table =>
-                      {
-                          table.HasCheckConstraint("CK_V8NamespaceNodes_ParentCollisionKey",
-                              "\"ParentCollisionKey\" = COALESCE(\"ParentNodeId\", '00000000-0000-0000-0000-000000000000')");
-                          table.HasCheckConstraint("CK_V8NamespaceNodes_NodeRevision", "\"NodeRevision\" >= 1");
-                          table.HasCheckConstraint("CK_V8NamespaceNodes_KeyEpoch", "\"KeyEpoch\" >= 1");
-                          table.HasCheckConstraint("CK_V8NamespaceNodes_NonemptyNodeId",
-                              "\"NodeId\" <> '00000000-0000-0000-0000-000000000000'");
-                          table.HasCheckConstraint("CK_V8NamespaceNodes_NotItsOwnParent",
-                              "\"ParentNodeId\" IS NULL OR \"ParentNodeId\" <> \"NodeId\"");
-                      });
-                      node.HasKey(n => new { n.DeploymentId, n.VolumeId, n.NodeId });
-                      node.HasOne(n => n.Volume).WithMany().HasForeignKey(n => new { n.DeploymentId, n.VolumeId })
-                          .OnDelete(DeleteBehavior.Restrict);
-                      node.HasOne(n => n.Parent).WithMany().HasForeignKey(n => new { n.DeploymentId, n.VolumeId, n.ParentNodeId })
-                          .OnDelete(DeleteBehavior.Restrict);
-                      node.HasOne(n => n.File).WithMany().HasForeignKey(n => new { n.DeploymentId, n.VolumeId, n.FileId })
-                          .OnDelete(DeleteBehavior.Restrict);
-                      node.HasIndex(n => new { n.DeploymentId, n.VolumeId, n.ParentCollisionKey, n.NameLookupToken })
-                          .IsUnique();
-                      node.HasIndex(n => new { n.DeploymentId, n.VolumeId, n.FileId }).IsUnique();
-                      node.Property(n => n.NameLookupToken).IsRequired().HasMaxLength(64);
-                      node.Property(n => n.EncryptedName).IsRequired().HasMaxLength(1024);
-                      node.Property(n => n.OwnerNameSignature).IsRequired().HasMaxLength(3309);
-                  });
-              }
-          }
-          CONTENT
-          cat > CistaNAS.Tests/V8NamespaceStorageModelTests.cs <<'CONTENT'
-          using CistaNAS.Web.Identity;
-          using Microsoft.Data.Sqlite;
-          using Microsoft.EntityFrameworkCore;
-          
-          namespace CistaNAS.Tests;
-          
-          public sealed class V8NamespaceStorageModelTests
-          {
-              [Fact]
-              public async Task RootTokenCollisionRollsBackNewNodeDescriptorAndReceiptTogether()
-              {
-                  await using var connection = new SqliteConnection("Data Source=:memory:;Foreign Keys=True");
-                  await connection.OpenAsync();
-                  var options = CreateOptions(connection);
-                  Guid deployment = Guid.NewGuid(), volume = Guid.NewGuid(), file = Guid.NewGuid(), save = Guid.NewGuid();
-                  var occupied = Node(deployment, volume, 1);
-                  await using (var setup = new AppDbContext(options))
-                  {
-                      await setup.Database.MigrateAsync();
-                      setup.Add(Authority(deployment, volume));
-                      setup.Add(occupied);
-                      await setup.SaveChangesAsync();
-                  }
-          
-                  await using (var collision = new AppDbContext(options))
-                  {
-                      await using var tx = await collision.Database.BeginTransactionAsync();
-                      collision.Add(Descriptor(deployment, volume, file));
-                      collision.Add(Receipt(deployment, volume, file, save));
-                      await collision.SaveChangesAsync();
-                      var collidingName = Node(deployment, volume, 1, file);
-                      collision.Add(collidingName);
-                      await Assert.ThrowsAsync<DbUpdateException>(() => collision.SaveChangesAsync());
-                      await tx.RollbackAsync();
-                  }
-          
-                  await using (var inspect = new AppDbContext(options))
-                  {
-                      Assert.Single(await inspect.Set<V8NamespaceNodeRecord>().ToListAsync());
-                      Assert.Empty(await inspect.Set<V8FileDescriptorRecord>().ToListAsync());
-                      Assert.Empty(await inspect.Set<V8SaveOperationReceipt>().ToListAsync());
-                  }
-          
-                  await using (var write = new AppDbContext(options))
-                  {
-                      await using var tx = await write.Database.BeginTransactionAsync();
-                      write.Add(Descriptor(deployment, volume, file));
-                      write.Add(Receipt(deployment, volume, file, save));
-                      write.Add(Node(deployment, volume, 2, file));
-                      await write.SaveChangesAsync();
-                      await tx.CommitAsync();
-                  }
-          
-                  await using var read = new AppDbContext(options);
-                  var committed = await read.Set<V8NamespaceNodeRecord>().Include(node => node.File)
-                      .SingleAsync(node => node.FileId == file);
-                  Assert.Equal(1L, committed.File?.Generation);
-                  Assert.Equal(1L, (await read.Set<V8SaveOperationReceipt>().SingleAsync()).CompletedGeneration);
-                  Assert.Equal(new byte[] { 2, 62, 63, 64 }, committed.EncryptedName);
-              }
-          
-              [Fact]
-              public async Task RenameCompareAndSwapPreservesStableLinkAndRejectsCrossVolumeParent()
-              {
-                  await using var connection = new SqliteConnection("Data Source=:memory:;Foreign Keys=True");
-                  await connection.OpenAsync();
-                  var options = CreateOptions(connection);
-                  Guid deployment = Guid.NewGuid(), volume = Guid.NewGuid(), another = Guid.NewGuid(), file = Guid.NewGuid();
-                  var oldParent = Node(deployment, volume, 1);
-                  var newParent = Node(deployment, volume, 2);
-                  var remoteParent = Node(deployment, another, 1);
-                  var target = Node(deployment, volume, 3, file);
-                  target.ParentNodeId = target.ParentCollisionKey = oldParent.NodeId;
-          
-                  await using (var setup = new AppDbContext(options))
-                  {
-                      await setup.Database.MigrateAsync();
-                      setup.AddRange(Authority(deployment, volume), Authority(deployment, another));
-                      setup.Add(Descriptor(deployment, volume, file));
-                      setup.AddRange(oldParent, newParent, remoteParent, target);
-                      await setup.SaveChangesAsync();
-                  }
-          
-                  // Exercise storage shape with an authenticated-input stand-in. This
-                  // direct DB mutation is not an authorization or normal product rename path.
-                  await using (var move = new AppDbContext(options))
-                  {
-                      await using var tx = await move.Database.BeginTransactionAsync();
-                      var selected = move.Set<V8NamespaceNodeRecord>().Where(n => n.DeploymentId == deployment
-                          && n.VolumeId == volume && n.NodeId == target.NodeId && n.NodeRevision == 1);
-                      byte[] newOpaque = [4, 66, 67, 68];
-                      byte[] newSignature = [74, 75, 76];
-                      Assert.Equal(1, await selected.ExecuteUpdateAsync(update => update
-                          .SetProperty(n => n.ParentNodeId, (Guid?)newParent.NodeId)
-                          .SetProperty(n => n.ParentCollisionKey, newParent.NodeId)
-                          .SetProperty(n => n.NameLookupToken, Token(4))
-                          .SetProperty(n => n.EncryptedName, newOpaque)
-                          .SetProperty(n => n.OwnerNameSignature, newSignature)
-                          .SetProperty(n => n.NodeRevision, 2L)));
-                      Assert.Equal(0, await selected.ExecuteUpdateAsync(update => update.SetProperty(n => n.NodeRevision, 3L)));
-                      await tx.CommitAsync();
-                  }
-          
-                  await using (var invalid = new AppDbContext(options))
-                  {
-                      var moved = await invalid.Set<V8NamespaceNodeRecord>().SingleAsync(n => n.NodeId == target.NodeId);
-                      moved.ParentNodeId = moved.ParentCollisionKey = remoteParent.NodeId;
-                      await Assert.ThrowsAsync<DbUpdateException>(() => invalid.SaveChangesAsync());
-                  }
-          
-                  await using var read = new AppDbContext(options);
-                  var confirmed = await read.Set<V8NamespaceNodeRecord>().Include(n => n.File)
-                      .SingleAsync(n => n.NodeId == target.NodeId);
-                  Assert.Equal(file, confirmed.FileId);
-                  Assert.Equal(newParent.NodeId, confirmed.ParentNodeId);
-                  Assert.Equal(2L, confirmed.NodeRevision);
-                  Assert.Equal(1L, confirmed.File?.Generation);
-                  Assert.Equal(new byte[] { 4, 66, 67, 68 }, confirmed.EncryptedName);
-                  Assert.Equal(new byte[] { 74, 75, 76 }, confirmed.OwnerNameSignature);
-              }
-          
-              private static DbContextOptions<AppDbContext> CreateOptions(SqliteConnection sql)
+          p = Path('.qa-v8-namespace/V8NamespaceStorageModelTests.cs')
+          t = p.read_text().replace("using CistaNAS.Web.Identity;", "using CistaNAS.Web.Identity;\nusing Npgsql;\nusing System.Data.Common;")
+          old = 'await using var connection = new SqliteConnection("Data Source=:memory:;Foreign Keys=True");'
+          assert t.count(old) == 2
+          t = t.replace(old, '''string? pg = Environment.GetEnvironmentVariable("QA_NAMESPACE_POSTGRES");
+                  await using DbConnection connection = pg is null ? new SqliteConnection("Data Source=:memory:;Foreign Keys=True") : new NpgsqlConnection(pg);''')
+          old = '''private static DbContextOptions<AppDbContext> CreateOptions(SqliteConnection sql)
                   => new DbContextOptionsBuilder<AppDbContext>().UseSqlite(sql,
-                      b => b.MigrationsAssembly("CistaNAS.Web.Migrations.Sqlite")).Options;
-          
-              private static V8VolumeAuthorityRecord Authority(Guid deployment, Guid volume)
-                  => new() { DeploymentId = deployment, VolumeId = volume, OwnerId = "synthetic-owner", KeyEpoch = 1 };
-          
-              private static string Token(byte marker) => Convert.ToHexString(Enumerable.Repeat(marker, 32).ToArray());
-          
-              private static V8NamespaceNodeRecord Node(Guid deployment, Guid volume, byte marker, Guid? file = null)
-                  => new()
-                  {
-                      DeploymentId = deployment, VolumeId = volume, NodeId = Guid.NewGuid(), FileId = file,
-                      KeyEpoch = 1, NodeRevision = 1, NameLookupToken = Token(marker),
-                      EncryptedName = [marker, 62, 63, 64], OwnerNameSignature = [71, 72, 73]
-                  };
-          
-              private static V8FileDescriptorRecord Descriptor(Guid deployment, Guid volume, Guid file)
-                  => new()
-                  {
-                      DeploymentId = deployment, VolumeId = volume, FileId = file, KeyEpoch = 1, Generation = 1,
-                      DekFormat = "synthetic-wire", EncodedDek = [1], EncryptedMetadata = [2], ObjectManifest = [3]
-                  };
-          
-              private static V8SaveOperationReceipt Receipt(Guid deployment, Guid volume, Guid file, Guid save)
-                  => new()
-                  {
-                      DeploymentId = deployment, VolumeId = volume, FileId = file, SaveId = save, OwnerId = "synthetic-owner",
-                      KeyEpoch = 1, ExpectedGeneration = 0, CompletedGeneration = 1, IntentSha256 = new byte[32]
-                  };
-          }
-          CONTENT
-          cat > docs/v8-named-namespace.md <<'CONTENT'
-          # V8 named namespace: dormant storage boundary
-          
-          A file descriptor remains keyed by its stable file ID and generation. A separate node records one stable node ID, its same-volume parent, and either a file ID or a directory. The implicit root has no row. The server stores only an opaque encrypted name, its owner statement, a bounded opaque name lookup value, the key epoch and row revision. No display name, complete path, or plaintext key is a database field.
-          
-          The unique parent/name index includes the root. The canonical lookup value must be a versioned, owner-keyed equality token for one portable name and its parent; it necessarily exposes same-parent equality to the storage service. This migration does not define a wire or derive the token. No untrusted server list or opaque value may be treated as a verified name. Before activation the owner statement must bind deployment, volume, epoch, node, parent, file/directory discriminator, row revision, canonical lookup token and the exact encrypted name. Recipients must verify with an independently pinned owner and reject invalid scope, same-name aliases, stale views, and name ciphertext mismatches. Format review must include case/Unicode portability across all supported clients.
-          
-          ## Atomic publication is a separate gate
-          
-          * File create: stage bytes with the existing V8 admission. Extend the canonical save intent and exact replay receipt to bind the proposed namespace mutation. Under the existing volume authority lock, validate parent and collision, and publish descriptor, namespace node, catalog revision and completed receipt in one transaction. A duplicate namespace value must not leave a published descriptor or a success receipt. Never add the name in an after-commit call.
-          * Move/rename: verify the current namespace authority, expected node revision, destination parent and token. Reject invalid leaves, non-directory parents, cross-volume moves, cycles, and stale revisions. Update parent and authenticated name record together while keeping the file ID and content generation, under the same volume lock, with a durable exact-operation receipt. The foreign keys prohibit cross-volume links but do not replace the application-level cycle or parent-kind checks.
-          * Read/discover: return paginated stable identifiers and opaque records. Bind the selected file generation to the signed descriptor separately. A scope match or signature alone does not prove that a cached namespace row is current; freshness, revocation, and verified parent chains remain required.
-          * Migrations add an empty table only. No backfill, public routes, mutation service/CLI, auto-unlock, or cleanup job. Unit/fixture database tests exercise the storage constraints and transaction pattern, not the final trusted namespace protocol. Preserve this distinction when reporting readiness.
-          CONTENT
-          dotnet tool install --tool-path "$RUNNER_TEMP/v8-ef" dotnet-ef --version 10.0.16
-          for provider in Sqlite PostgreSql; do
-            project="CistaNAS.Web.Migrations.$provider"
-            dotnet restore "$project"
-            "$RUNNER_TEMP/v8-ef/dotnet-ef" migrations add V8DormantNamespaceNodes \
-              --context AppDbContext --project "$project" --startup-project "$project" --output-dir Migrations
-            "$RUNNER_TEMP/v8-ef/dotnet-ef" migrations has-pending-model-changes \
-              --context AppDbContext --project "$project" --startup-project "$project"
-          done
-      - name: Export reproducible generated source deltas (no credentials or runtime data)
-        shell: bash
-        run: |
-          set -euo pipefail
-          python3 - <<'PY'
-          import base64, difflib, json, subprocess
-          from pathlib import Path
-          generated=[]
-          def git(*args): return subprocess.check_output(["git",*args])
-          for provider in ("Sqlite","PostgreSql"):
-              folder=Path(f"CistaNAS.Web.Migrations.{provider}/Migrations")
-              matching=sorted(folder.glob("*_V8DormantNamespaceNodes*.cs"))
-              assert len(matching)==2
-              snapshot=folder/"AppDbContextModelSnapshot.cs"
-              baseline=git("show", f"HEAD:{snapshot}").decode("utf-8")
-              for p in list(matching)+[snapshot]:
-                  target=p.read_bytes().decode("utf-8")
-                  before=baseline.splitlines(keepends=True)
-                  after=target.splitlines(keepends=True)
-                  if p.name.endswith(".Designer.cs") or p == snapshot:
-                      matcher=difflib.SequenceMatcher(None,before,after,autojunk=False)
-                      edits=[[i,j,"".join(after[k:l])] for tag,i,j,k,l in matcher.get_opcodes() if tag!="equal"]
-                      generated.append({"path":str(p),"base":str(snapshot),"edits":edits,"sha":git("hash-object",str(p)).decode().strip()})
-                  else:
-                      generated.append({"path":str(p),"content":target,"sha":git("hash-object",str(p)).decode().strip()})
-          assert len(generated)==6
-          encoded=base64.b64encode(json.dumps(generated,ensure_ascii=True).encode()).decode()
-          pieces=[encoded[i:i+3000] for i in range(0,len(encoded),3000)]
-          print(f"V8_EF_PATCH_PARTS {len(pieces)}")
-          for n,c in enumerate(pieces): print(f"V8_EF_PATCH {n} {c}")
+                      b => b.MigrationsAssembly("CistaNAS.Web.Migrations.Sqlite")).Options;'''
+          assert t.count(old) == 1
+          t = t.replace(old, '''private static DbContextOptions<AppDbContext> CreateOptions(DbConnection sql)
+                  => sql is NpgsqlConnection
+                      ? new DbContextOptionsBuilder<AppDbContext>().UseNpgsql(sql,
+                          b => b.MigrationsAssembly("CistaNAS.Web.Migrations.PostgreSql")).Options
+                      : new DbContextOptionsBuilder<AppDbContext>().UseSqlite(sql,
+                          b => b.MigrationsAssembly("CistaNAS.Web.Migrations.Sqlite")).Options;''')
+          p.write_text(t)
           PY
-      - name: SQLite namespace storage tests on migrated schema
+          dotnet build .qa-v8-namespace/Proof.csproj
+      - name: SQLite actual migrated transactional cases
         shell: bash
-        run: |
-          set -euo pipefail
-          dotnet test CistaNAS.Tests/CistaNAS.Tests.csproj \
-            --filter 'FullyQualifiedName~V8NamespaceStorageModelTests' --logger 'console;verbosity=normal'
-      - name: Apply generated PostgreSQL migration on disposable real database
+        run: dotnet test .qa-v8-namespace/Proof.csproj --no-build --logger 'console;verbosity=normal'
+      - name: PostgreSQL actual migrated transactional cases
         shell: bash
         run: |
           set -euo pipefail
@@ -318,7 +75,9 @@ jobs:
             test "$i" -lt 40
             sleep 1
           done
-          "$RUNNER_TEMP/v8-ef/dotnet-ef" database update --no-build --context AppDbContext \
-            --project CistaNAS.Web.Migrations.PostgreSql --startup-project CistaNAS.Web.Migrations.PostgreSql \
-            --connection "Host=127.0.0.1;Port=25493;Database=v8qa;Username=postgres;Password=$secret"
-          docker exec "$dbname" psql -v ON_ERROR_STOP=1 -U postgres -d v8qa -Atc 'SELECT version(); SELECT count(*) FROM "V8NamespaceNodes";'
+          docker exec "$dbname" createdb -U postgres v8rename
+          docker exec "$dbname" psql -v ON_ERROR_STOP=1 -U postgres -d v8qa -Atc 'SELECT version();'
+          export QA_NAMESPACE_POSTGRES="Host=127.0.0.1;Port=25493;Database=v8qa;Username=postgres;Password=$secret"
+          dotnet test .qa-v8-namespace/Proof.csproj --no-build --logger 'console;verbosity=normal' --filter 'FullyQualifiedName~RootTokenCollisionRollsBack'
+          export QA_NAMESPACE_POSTGRES="Host=127.0.0.1;Port=25493;Database=v8rename;Username=postgres;Password=$secret"
+          dotnet test .qa-v8-namespace/Proof.csproj --no-build --logger 'console;verbosity=normal' --filter 'FullyQualifiedName~RenameCompareAndSwap'
