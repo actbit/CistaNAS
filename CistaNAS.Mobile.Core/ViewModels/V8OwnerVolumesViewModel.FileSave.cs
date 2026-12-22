@@ -21,15 +21,21 @@ public sealed partial class V8OwnerVolumesViewModel
     private bool _admittedFile;
     private int _nextFileChunk;
     private bool _commitAttempted;
+    private CistaNasV8SigningIdentityClient.ConfirmedOwnerFileSave? _fileAwaitingProof;
+    private CistaNasV8SigningIdentityClient.SignedOwnerFileMetadata? _pendingFileProof;
+    [ObservableProperty] private string _fileSigningPassword = "";
+    [ObservableProperty, NotifyPropertyChangedFor(nameof(CanPrepareFile))] private bool _hasFileAwaitingProof;
+    [ObservableProperty] private bool _needsFileSigningPassword;
+    public bool CanPrepareFile => !HasFileDraft && !HasFileAwaitingProof;
     [ObservableProperty] private string _filePassword = "";
     [ObservableProperty] private string _filePrepared = "";
     [ObservableProperty] private string _fileStatus = "";
-    [ObservableProperty] private bool _hasFileDraft;
+    [ObservableProperty, NotifyPropertyChangedFor(nameof(CanPrepareFile))] private bool _hasFileDraft;
 
     public Task PrepareFileAsync(Func<CancellationToken, Task<FileSource?>> pick, CancellationToken ct = default)
         => Operate(ct, async (scope, op, stop) =>
         {
-            if (_owner is not { } owner || SelectedId is not { } volumeId || _fileDraft is not null) return;
+            if (_owner is not { } owner || SelectedId is not { } volumeId || !CanPrepareFile) return;
             byte[] secret = [];
             try
             {
@@ -99,12 +105,14 @@ public sealed partial class V8OwnerVolumesViewModel
             // A transport or intermediary can produce an error response even after publication.
             // Once commit may have reached the server, only replay the original operation.
             op.Commit(() => _commitAttempted = true);
-            var receipt = await scope.Client.CommitOwnerFileSaveAsync(owner, draft, stop);
+            var confirmed = await scope.Client.ConfirmOwnerFileSaveAsync(owner, draft, stop);
             op.Commit(() =>
             {
                 scope.EnsureCurrent();
                 ResetFileSave();
-                FileStatus = $"保存を確認しました。ファイル ID: {draft.File.FileId:D}、世代: {receipt.Generation}";
+                _fileAwaitingProof = confirmed;
+                HasFileAwaitingProof = NeedsFileSigningPassword = true;
+                FileStatus = $"データは保存済みです。共有用の署名は未確認です。ファイル ID: {draft.File.FileId:D}、世代: {confirmed.Receipt.Generation}";
             });
         }
         catch (Exception ex) when (ex is IOException or HttpRequestException or OperationCanceledException
@@ -127,8 +135,73 @@ public sealed partial class V8OwnerVolumesViewModel
         }
     });
 
+    [RelayCommand]
+    private Task PublishFileProofAsync(CancellationToken ct) => Operate(ct, async (scope, op, stop) =>
+    {
+        if (_owner is not { } owner || _fileAwaitingProof is not { } confirmed) return;
+        try
+        {
+            string entered = FileSigningPassword;
+            op.Commit(() => FileSigningPassword = "");
+            if (_pendingFileProof is null)
+            {
+                if (entered.Length is < 1 or > 1024)
+                {
+                    op.Commit(() => FileStatus = "データは保存済みです。署名用パスワードを入力してください。");
+                    return;
+                }
+                byte[] secret = Utf8.GetBytes(entered);
+                try
+                {
+                    var signed = await Task.Run(() => scope.Client.SignConfirmedOwnerFileMetadata(owner,
+                        confirmed, secret, stop), stop);
+                    op.Commit(() =>
+                    {
+                        scope.EnsureCurrent();
+                        _pendingFileProof = signed;
+                        NeedsFileSigningPassword = false;
+                    });
+                }
+                finally { CryptographicOperations.ZeroMemory(secret); }
+            }
+            if (_pendingFileProof is not { } proof) return;
+            await scope.Client.PublishConfirmedOwnerFileProofAsync(owner, confirmed, proof, stop);
+            op.Commit(() =>
+            {
+                scope.EnsureCurrent();
+                ClearFileProof();
+                FileStatus = $"データと共有用署名の保存を確認しました。ファイル ID: {confirmed.Draft.File.FileId:D}、世代: {confirmed.Receipt.Generation}";
+            });
+        }
+        catch (Exception ex) when (ex is ArgumentException or IOException or HttpRequestException
+            or CryptographicException or InvalidDataException or InvalidOperationException or OperationCanceledException)
+        {
+            if (!stop.IsCancellationRequested)
+                op.Commit(() => FileStatus = _pendingFileProof is null
+                    ? "データは保存済みです。署名用パスワードを確認してください。"
+                    : "データは保存済みです。共有用署名を確認できません。同じ署名だけを再試行できます。");
+        }
+    });
+
+    [RelayCommand]
+    private void StopFileProof()
+    {
+        if (IsBusy || _fileAwaitingProof is null) return;
+        ClearFileProof();
+        FileStatus = "データは保存済みです。共有用署名は確認せずに終了しました。";
+    }
+
+    private void ClearFileProof()
+    {
+        _fileAwaitingProof = null;
+        _pendingFileProof = null;
+        FileSigningPassword = "";
+        HasFileAwaitingProof = NeedsFileSigningPassword = false;
+    }
+
     private void ResetFileSave()
     {
+        ClearFileProof();
         _fileDraft = null;
         _admittedFile = false;
         _nextFileChunk = 0;
