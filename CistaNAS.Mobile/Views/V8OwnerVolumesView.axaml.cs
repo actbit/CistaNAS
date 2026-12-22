@@ -34,15 +34,18 @@ public partial class V8OwnerVolumesView : UserControl
             using var uri = Android.Net.Uri.Parse(files[0].Path.AbsoluteUri);
             if (uri?.Scheme != "content") throw new NotSupportedException();
             var resolver = Application.Context.ContentResolver ?? throw new InvalidOperationException();
-            using var cursor = resolver.Query(uri, [IOpenableColumns.Size], null, null, null);
+            using var cursor = resolver.Query(uri, [IOpenableColumns.Size, IOpenableColumns.DisplayName], null, null, null);
             if (cursor?.MoveToFirst() != true) throw new NotSupportedException();
             int column = cursor.GetColumnIndex(IOpenableColumns.Size);
             if (column < 0 || cursor.IsNull(column)) throw new NotSupportedException();
             long length = cursor.GetLong(column);
+            int nameColumn = cursor.GetColumnIndex(IOpenableColumns.DisplayName);
+            if (nameColumn < 0 || cursor.IsNull(nameColumn)) throw new NotSupportedException();
+            string displayName = cursor.GetString(nameColumn) ?? throw new NotSupportedException();
             ct.ThrowIfCancellationRequested();
             var stream = resolver.OpenInputStream(uri) ?? throw new IOException();
             retained = files[0];
-            return new(stream, length, retained);
+            return new(stream, length, displayName, retained);
         }
         finally
         {

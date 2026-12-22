@@ -114,21 +114,24 @@ public partial class V8OwnerSaveWindow : Window
 
     private async void PickClick(object? sender, RoutedEventArgs e) => await RunAsync(async () =>
     {
-        if (_client is not { } client || _login is not { } login || _volume is not { } volume) return;
-        ResetDraft();
+        if (_client is not { } client || _login is not { } login || _volume is not { } volume || _draft is not null) return;
         Status.Text = "";
-        byte[] secret = [];
+        byte[] secret = [], signing = [];
         try
         {
-            try { secret = Utf8.GetBytes(VolumePassword.Text ?? ""); }
-            finally { VolumePassword.Text = ""; }
-            if (secret.Length == 0)
+            try
             {
-                Status.Text = "ボリュームパスワードを入力してください。";
+                secret = Utf8.GetBytes(VolumePassword.Text ?? "");
+                signing = Utf8.GetBytes(SigningPassword.Text ?? "");
+            }
+            finally { VolumePassword.Text = SigningPassword.Text = ""; }
+            if (secret.Length == 0 || signing.Length == 0)
+            {
+                Status.Text = "ボリュームと署名用のパスワードを入力してください。";
                 return;
             }
 
-            if (!await client.IsSignedOwnerFileSaveAvailableAsync(login, _stop))
+            if (!await client.IsNamedOwnerRootSaveAvailableAsync(login, _stop))
             {
                 if (!_stop.IsCancellationRequested) Status.Text = "この接続先では署名付きV8保存を利用できません。";
                 return;
@@ -140,16 +143,14 @@ public partial class V8OwnerSaveWindow : Window
                 Status.Text = "ファイル選択を取り消しました。";
                 return;
             }
-            var scope = new V8FileDekContext(volume.Scope.DeploymentId, volume.Scope.VolumeId,
-                Guid.NewGuid(), volume.Scope.KeyEpoch);
-            var draft = await Task.Run(() => client.PrepareOwnerFileFromStreamAsync(login, volume,
-                scope, Guid.NewGuid(), 0, source.Stream, source.Length, secret, _stop, chunkSize: _chunkSize), _stop);
+            var draft = await Task.Run(() => client.PrepareNamedOwnerRootFileAsync(login, volume,
+                source.DisplayName, source.Stream, source.Length, secret, signing, _stop, chunkSize: _chunkSize), _stop);
             if (_stop.IsCancellationRequested) return;
             _draft = draft;
-            // The name is a local confirmation only; the current wire stores by ID.
-            Prepared.Text = $"未送信: {source.DisplayName} ({source.Length:N0} バイト)\nファイル ID: {scope.FileId:D}";
+            Prepared.Text = $"未送信: {source.DisplayName} ({source.Length:N0} バイト)\nファイル ID: {draft.File.FileId:D}";
             Status.Text = "内容を確認して、保存を選んでください。";
-            Send.IsEnabled = SigningPassword.IsVisible = true;
+            Send.IsEnabled = true;
+            Pick.IsEnabled = VolumePassword.IsEnabled = SigningPassword.IsEnabled = false;
         }
         catch (HttpRequestException)
         {
@@ -160,40 +161,19 @@ public partial class V8OwnerSaveWindow : Window
             or NotSupportedException or OperationCanceledException or InvalidOperationException)
         {
             if (!_stop.IsCancellationRequested)
-                Status.Text = "準備に失敗しました。パスワード、ファイルの種類とサイズを確認してください。";
+                Status.Text = "準備に失敗しました。パスワード、ファイル名とサイズを確認してください。";
         }
-        finally { CryptographicOperations.ZeroMemory(secret); }
+        finally
+        {
+            CryptographicOperations.ZeroMemory(secret);
+            CryptographicOperations.ZeroMemory(signing);
+        }
     });
 
     private async void SendClick(object? sender, RoutedEventArgs e) => await RunAsync(async () =>
     {
         if (_client is not { } client || _login is not { } login || _draft is not { } draft) return;
-        if (!draft.IsAtomicSigned)
-        {
-            byte[] secret = [];
-            try
-            {
-                string entered = SigningPassword.Text ?? "";
-                SigningPassword.Text = "";
-                if (entered.Length is < 1 or > 1024)
-                {
-                    Status.Text = "署名用パスワードを入力してください。まだ送信していません。";
-                    return;
-                }
-                secret = Utf8.GetBytes(entered);
-                var signed = await Task.Run(() => client.SignPreparedOwnerFileSave(login, draft, secret, _stop), _stop);
-                if (_stop.IsCancellationRequested) return;
-                _draft = draft = signed;
-                SigningPassword.IsVisible = false;
-            }
-            catch (Exception ex) when (ex is ArgumentException or CryptographicException or InvalidDataException)
-            {
-                if (!_stop.IsCancellationRequested)
-                    Status.Text = "署名用パスワードを確認してください。まだ送信していません。";
-                return;
-            }
-            finally { CryptographicOperations.ZeroMemory(secret); }
-        }
+        if (!draft.IsNamed || !draft.IsAtomicSigned) return;
 
         Send.IsEnabled = Retry.IsEnabled = false;
         Pick.IsEnabled = false;
@@ -214,7 +194,7 @@ public partial class V8OwnerSaveWindow : Window
             var receipt = await client.CommitOwnerFileSaveAsync(login, draft, _stop);
             if (_stop.IsCancellationRequested) return;
             ResetDraft();
-            Status.Text = $"データと共有用署名の保存を確認しました。ファイル ID: {draft.File.FileId:D}、世代: {receipt.Generation}";
+            Status.Text = $"ファイル名、内容、共有用署名の保存を確認しました。ファイル ID: {draft.File.FileId:D}、世代: {receipt.Generation}";
         }
         catch (Exception ex) when (ex is IOException or HttpRequestException or OperationCanceledException
             or InvalidDataException)
@@ -246,14 +226,13 @@ public partial class V8OwnerSaveWindow : Window
     private void ResetDraft()
     {
         SigningPassword.Text = "";
-        SigningPassword.IsVisible = false;
         _draft = null;
         _admitted = false;
         _commitAttempted = false;
         _nextChunk = 0;
         Prepared.Text = "";
         Send.IsEnabled = Retry.IsEnabled = false;
-        Pick.IsEnabled = true;
+        Pick.IsEnabled = VolumePassword.IsEnabled = SigningPassword.IsEnabled = true;
     }
 
     private async Task RunAsync(Func<Task> action)
