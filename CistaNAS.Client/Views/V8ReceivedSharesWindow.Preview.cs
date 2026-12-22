@@ -65,6 +65,7 @@ public partial class V8ReceivedSharesWindow
         NamedVaultPanel.IsVisible = FileRows.SelectedItem is FileRow { VerifiedName: not null };
         PreviewPassword.IsEnabled = OpenPreview.IsEnabled = FileRows.SelectedItem is FileRow;
         OpenImage.IsEnabled = FileRows.SelectedItem is FileRow;
+        OpenPdf.IsEnabled = IsNamedPdf(FileRows.SelectedItem);
         OpenVideo.IsEnabled = FileRows.SelectedItem is FileRow { VerifiedName: null };
     }
 
@@ -133,12 +134,17 @@ public partial class V8ReceivedSharesWindow
         PreviewStatus.Text = page.Items.Length == 0 ? "ファイル候補はありません。" : "ファイル候補は未照合です。";
     }
 
-    private enum PreviewKind { Text, Image, Video }
+    private enum PreviewKind { Text, Image, Pdf, Video }
+
+    private static bool IsNamedPdf(object? selected) => selected is FileRow { VerifiedName: { } entry }
+        && RemoteFilePreviewService.IsPdf(entry.RelativePath);
 
     private async void OpenPreviewClick(object? sender, RoutedEventArgs e) => await OpenPreviewAsync(PreviewKind.Text);
     private async void OpenNamedTextWithVaultClick(object? sender, RoutedEventArgs e) =>
         await OpenPreviewAsync(PreviewKind.Text, useNamedVault: true);
     private async void OpenImageClick(object? sender, RoutedEventArgs e) => await OpenPreviewAsync(PreviewKind.Image);
+    private async void OpenPdfClick(object? sender, RoutedEventArgs e) => await OpenPreviewAsync(PreviewKind.Pdf);
+
     private async void OpenVideoClick(object? sender, RoutedEventArgs e) => await OpenPreviewAsync(PreviewKind.Video);
     private void ToggleVideoClick(object? sender, RoutedEventArgs e) => PreviewVideo.Toggle();
     private void VideoBackClick(object? sender, RoutedEventArgs e) => PreviewVideo.Seek(-10_000);
@@ -150,6 +156,7 @@ public partial class V8ReceivedSharesWindow
             || _certifiedOwner is not { } owner || FileRows.SelectedItem is not FileRow selected) return;
         long revision = _fileRevision;
         using var stop = CancellationTokenSource.CreateLinkedTokenSource(_stop, session.Lifetime);
+        if (kind == PreviewKind.Pdf && !IsNamedPdf(selected)) return;
         if (useNamedVault && (kind is not PreviewKind.Text || selected.VerifiedName is null)) return;
         byte[] pass = !useNamedVault && PreviewPassword.Text is { Length: > 0 and <= 256 } input ? Encoding.UTF8.GetBytes(input) : [];
         byte[] vaultPassphrase = useNamedVault && NamedVaultPassphrase.Text is { Length: > 0 and <= 1024 } unlock
@@ -196,10 +203,12 @@ public partial class V8ReceivedSharesWindow
             }
 
             using var ownedReader = reader;
-            bool image = kind == PreviewKind.Image;
+            bool pdf = kind == PreviewKind.Pdf;
+            bool image = kind == PreviewKind.Image || pdf;
+            int pageCount = 0;
             if (reader.Length > (image ? ImagePreviewLimit : PreviewLimit))
             {
-                if (CanShow()) PreviewStatus.Text = image ? "画像プレビューの上限は 8 MiB です。" : "テキストプレビューの上限は 64 KiB です。";
+                if (CanShow()) PreviewStatus.Text = image ? "画像・PDFプレビューの上限は 8 MiB です。" : "テキストプレビューの上限は 64 KiB です。";
                 return;
             }
             byte[] bytes = new byte[checked((int)reader.Length)];
@@ -215,10 +224,19 @@ public partial class V8ReceivedSharesWindow
                 if (image)
                 {
                     Bitmap? bitmap;
-                    try { bitmap = await Task.Run(() => ImagePreviewDecoder.DecodeV8(bytes), stop.Token); }
+                    try
+                    {
+                        if (pdf)
+                        {
+                            var page = await Task.Run(() => PdfPreviewDecoder.Render(bytes, 0), stop.Token);
+                            bitmap = page.Image;
+                            pageCount = page.Count;
+                        }
+                        else bitmap = await Task.Run(() => ImagePreviewDecoder.DecodeV8(bytes), stop.Token);
+                    }
                     catch (Exception ex) when (ex is ArgumentException or InvalidDataException or InvalidOperationException or NotSupportedException)
                     {
-                        if (CanShow()) PreviewStatus.Text = "画像を表示できません。PNG/JPEG と画像サイズを確認してください。";
+                        if (CanShow()) PreviewStatus.Text = pdf ? "PDFの先頭ページを表示できません。" : "画像を表示できません。PNG/JPEG と画像サイズを確認してください。";
                         return;
                     }
                     if (!CanShow()) { bitmap.Dispose(); return; }
@@ -240,7 +258,7 @@ public partial class V8ReceivedSharesWindow
                     PreviewText.IsVisible = true;
                 }
                 PreviewScroll.IsVisible = DismissPreview.IsEnabled = true;
-                PreviewStatus.Text = "所有者の署名を照合済み: " + selected;
+                PreviewStatus.Text = "所有者の署名を照合済み: " + selected + (pdf ? $"（PDF 1 / {pageCount}）" : "");
             }
             finally { CryptographicOperations.ZeroMemory(bytes); }
         }
