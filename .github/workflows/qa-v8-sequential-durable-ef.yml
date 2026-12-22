@@ -1,0 +1,85 @@
+name: Isolated V8 sequential reservation EF migration generation
+on:
+  push:
+    branches: [qa/v8-sequential-durable-ef]
+permissions:
+  contents: read
+jobs:
+  migrations:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    services:
+      postgres:
+        image: postgres:17.12
+        env:
+          POSTGRES_USER: fixture
+          POSTGRES_PASSWORD: synthetic-test-only
+          POSTGRES_DB: sequential_qa
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U fixture -d sequential_qa"
+          --health-interval 2s --health-timeout 5s --health-retries 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 10.0.x
+      - name: Generate and apply exact EF migrations with both providers
+        run: |
+          set -euo pipefail
+          git rev-parse HEAD HEAD^{tree}
+          dotnet tool install dotnet-ef --version 10.0.16 --tool-path "$RUNNER_TEMP/ef"
+          mkdir SequentialEfQa
+          cat > SequentialEfQa/SequentialEfQa.csproj <<'EOF'
+          <Project Sdk="Microsoft.NET.Sdk">
+            <PropertyGroup><OutputType>Exe</OutputType><TargetFramework>net10.0</TargetFramework><ImplicitUsings>enable</ImplicitUsings></PropertyGroup>
+            <ItemGroup>
+              <ProjectReference Include="../CistaNAS.Web.Migrations.Sqlite/CistaNAS.Web.Migrations.Sqlite.csproj" />
+              <ProjectReference Include="../CistaNAS.Web.Migrations.PostgreSql/CistaNAS.Web.Migrations.PostgreSql.csproj" />
+              <PackageReference Include="Microsoft.EntityFrameworkCore.Design" Version="10.0.16" />
+            </ItemGroup>
+          </Project>
+          EOF
+          cat > SequentialEfQa/Program.cs <<'EOF'
+          using CistaNAS.Web.Identity;
+          using Microsoft.EntityFrameworkCore;
+          using Microsoft.EntityFrameworkCore.Design;
+          Console.WriteLine("Isolated EF design-time program");
+          public sealed class FixtureFactory : IDesignTimeDbContextFactory<AppDbContext>
+          {
+              public AppDbContext CreateDbContext(string[] args)
+              {
+                  var options = new DbContextOptionsBuilder<AppDbContext>();
+                  if (Environment.GetEnvironmentVariable("SEQUENTIAL_QA_PROVIDER") == "PostgreSql")
+                      options.UseNpgsql("Host=127.0.0.1;Database=sequential_qa;Username=fixture;Password=synthetic-test-only",
+                          b => b.MigrationsAssembly("CistaNAS.Web.Migrations.PostgreSql"));
+                  else
+                      options.UseSqlite("Data Source=" + Path.Combine(Path.GetTempPath(), "sequential_qa.sqlite"),
+                          b => b.MigrationsAssembly("CistaNAS.Web.Migrations.Sqlite"));
+                  return new AppDbContext(options.Options);
+              }
+          }
+          EOF
+          for provider in Sqlite PostgreSql; do
+            export SEQUENTIAL_QA_PROVIDER="$provider"
+            project="CistaNAS.Web.Migrations.$provider"
+            dotnet restore "$project/$project.csproj"
+            dotnet build "$project/$project.csproj" --no-restore
+            dotnet restore SequentialEfQa/SequentialEfQa.csproj
+            dotnet build SequentialEfQa/SequentialEfQa.csproj --no-restore
+            "$RUNNER_TEMP/ef/dotnet-ef" migrations add V8SequentialAdmissions --project "$project" --startup-project SequentialEfQa --context AppDbContext --output-dir Migrations
+            "$RUNNER_TEMP/ef/dotnet-ef" database update --project "$project" --startup-project SequentialEfQa --context AppDbContext
+            "$RUNNER_TEMP/ef/dotnet-ef" migrations has-pending-model-changes --project "$project" --startup-project SequentialEfQa --context AppDbContext
+            echo "SEQUENTIAL_QA_EF_APPLIED_$provider"
+          done
+          git add CistaNAS.Web.Migrations.Sqlite/Migrations CistaNAS.Web.Migrations.PostgreSql/Migrations
+          [ "$(git diff --cached --name-only | wc -l)" -eq 6 ]
+          git diff --cached --binary > "$RUNNER_TEMP/generated-v8-sequential.patch"
+          cat "$RUNNER_TEMP/generated-v8-sequential.patch"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ef-generated-v8-sequential
+          path: ${{ runner.temp }}/generated-v8-sequential.patch
+          retention-days: 7
