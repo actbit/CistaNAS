@@ -1,0 +1,30 @@
+name: Isolated SQLite ordinary child-file paired restore
+on:
+  push:
+    branches: [qa/v8-verified-child-pair-258beec]
+permissions:
+  contents: read
+jobs:
+  local-sqlite:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 258beec8e37180ae473b10a10203f1d9f233597f
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Add ordinary child-file assertions to exact shipped candidate
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "258beec8e37180ae473b10a10203f1d9f233597f"
+          test "$(git rev-parse HEAD^{tree})" = "3bc85c34d3dd7d02aeeb97c6b25d9b0d962b2ddb"
+          git show "$GITHUB_SHA:.github/qa/ChildPairRestoreTest.cs.txt" > CistaNAS.StorageTests/V8SignedNamespaceRestoreTests.cs
+          git diff --check
+      - uses: actions/setup-dotnet@a98b56852c35b8e3190ac28c8c2271da59106c68
+        with:
+          global-json-file: global.json
+      - run: >-
+          dotnet test CistaNAS.StorageTests/CistaNAS.StorageTests.csproj --filter
+          "FullyQualifiedName~SqliteSignedPairRestoresFullFileAndEmptyName" --logger "console;verbosity=detailed"
