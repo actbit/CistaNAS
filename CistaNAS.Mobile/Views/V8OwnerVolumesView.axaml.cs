@@ -17,6 +17,12 @@ public partial class V8OwnerVolumesView : UserControl
             await vm.PrepareFileAsync(PickFileAsync);
     }
 
+    private async void PrepareReplacementClick(object? sender, RoutedEventArgs e)
+    {
+        if (DataContext is V8OwnerVolumesViewModel vm)
+            await vm.PrepareReplacementAsync(PickFileAsync);
+    }
+
     private async Task<V8OwnerVolumesViewModel.FileSource?> PickFileAsync(CancellationToken ct)
     {
         ct.ThrowIfCancellationRequested();

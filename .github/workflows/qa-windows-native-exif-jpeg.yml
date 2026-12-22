@@ -11,16 +11,22 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          ref: 6a56777e2ae633d1f4ddf1671aef409153343f23
+          ref: e3cda36143717b19dd1163245360ee7f31cf698b
           persist-credentials: false
       - uses: actions/setup-dotnet@a98b56852c35b8e3190ac28c8c2271da59106c68
         with:
           global-json-file: global.json
-      - name: Generate media and exercise the actual Windows viewer
+      - name: Focused valid image regressions on exact candidate
+        shell: pwsh
+        run: |
+          if ((git rev-parse HEAD).Trim() -ne 'e3cda36143717b19dd1163245360ee7f31cf698b') { throw 'Wrong product revision' }
+          dotnet test CistaNAS.Tests/CistaNAS.Tests.csproj -c Release -m:1 -p:BuildInParallel=false --filter "FullyQualifiedName~ValidExifJpegRendersOrientedPixelsInOrdinaryAndV8Preview|FullyQualifiedName~CorrectedJpegStillBoundsTheOrientedLongestSide|FullyQualifiedName~V8RecognizesSupportedRasterFromContents|FullyQualifiedName~PreviewNeverUpscalesAndBoundsBothOrientations" --logger "console;verbosity=normal"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Actual Win32 JPEG tagged and controls
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          if ((git rev-parse HEAD).Trim() -ne '6a56777e2ae633d1f4ddf1671aef409153343f23') { throw 'Wrong product revision' }
+          if ((git rev-parse HEAD).Trim() -ne 'e3cda36143717b19dd1163245360ee7f31cf698b') { throw 'Wrong product revision' }
           $src = @'
           using System.Net;
           using System.Net.Http.Headers;
@@ -235,3 +241,200 @@ jobs:
              if ($LASTEXITCODE -ne 0) { $failed++ }
           }
           if ($failed -ne 0) { throw "$failed orientation checks failed" }
+      - name: Actual Win32 transparent PNG in both app themes
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ((git rev-parse HEAD).Trim() -ne 'e3cda36143717b19dd1163245360ee7f31cf698b') { throw 'Wrong product revision' }
+          $src = @'
+          using System.Net;
+          using System.Net.Http.Headers;
+          using System.Net.Http.Json;
+          using System.Runtime.InteropServices;
+          using Avalonia;
+          using Avalonia.Automation.Peers;
+          using Avalonia.Controls;
+          using Avalonia.Controls.ApplicationLifetimes;
+          using Avalonia.Themes.Fluent;
+          using Avalonia.VisualTree;
+          using CistaNAS.Client.Api;
+          using CistaNAS.Client.Services;
+          using CistaNAS.Client.ViewModels;
+          using CistaNAS.Client.Views;
+          using LibVLCSharp.Shared;
+          
+          namespace CistaNAS.Viewer.SmokeTests;
+          
+          public sealed class NativeViewerSmokeApp : Application
+          {
+              private const string ClipName="generated-transparent.png";
+              private static byte[] _clip=[];
+              private static bool _dark;
+              [STAThread]
+              public static int Main(string[] args)
+              {
+                  if(args.Length!=1||args[0] is not ("light" or "dark")||!OperatingSystem.IsWindows())return 2;
+                  _dark=args[0]=="dark";
+                  using var bitmap=new SkiaSharp.SKBitmap(120,120,SkiaSharp.SKColorType.Bgra8888,SkiaSharp.SKAlphaType.Premul);
+                  using var canvas=new SkiaSharp.SKCanvas(bitmap);
+                  canvas.Clear(SkiaSharp.SKColors.Transparent);
+                  using var paint=new SkiaSharp.SKPaint();
+                  paint.Color=new(240,30,28,255);canvas.DrawRect(0,0,60,60,paint);
+                  paint.Color=new(16,224,64,128);canvas.DrawRect(0,60,60,60,paint);
+                  paint.Color=new(20,43,240,255);canvas.DrawRect(60,60,60,60,paint);
+                  canvas.Flush();
+                  using var png=bitmap.Encode(SkiaSharp.SKEncodedImageFormat.Png,100);
+                  _clip=png.ToArray();
+                  DesktopVideoRuntime.PrepareWindowing();
+                  return AppBuilder.Configure<NativeViewerSmokeApp>().UsePlatformDetect().StartWithClassicDesktopLifetime([]);
+              }
+              public override void Initialize()
+              {
+                  RequestedThemeVariant=_dark?Avalonia.Styling.ThemeVariant.Dark:Avalonia.Styling.ThemeVariant.Light;
+                  Styles.Add(new FluentTheme());
+              }
+              public override void OnFrameworkInitializationCompleted()
+              {
+                  var desktop=(IClassicDesktopStyleApplicationLifetime)ApplicationLifetime!;
+                  desktop.ShutdownMode=ShutdownMode.OnExplicitShutdown;
+                  var handler=new PreviewBackend(_clip);
+                  var http=new HttpClient(handler){BaseAddress=new Uri("https://fixture.invalid")};
+                  var model=new FilePreviewViewModel(new RemoteFilePreviewService(new CistaNasApiClient(http),"smoke",null));
+                  var window=new FilePreviewWindow{DataContext=model};
+                  desktop.MainWindow=window;
+                  window.Opened+=async (_,_)=>
+                  {
+                      int code=1;
+                      try
+                      {
+                          using var deadline=new CancellationTokenSource(TimeSpan.FromSeconds(20));
+                          var ct=deadline.Token;
+                          await WaitAsync(()=>model.Items.Count==1,"list transparent synthetic PNG",ct);
+                          if(window.TryGetPlatformHandle()?.Handle is not { } handle || handle==IntPtr.Zero)
+                              throw new InvalidOperationException("Missing native Win32 viewer");
+                          window.GetVisualDescendants().OfType<ListBox>().Single().SelectedIndex=0;
+                          Click(window,"開く");
+                          Image? preview=null;
+                          await WaitAsync(()=> (preview=window.GetVisualDescendants().OfType<Image>().SingleOrDefault()) is
+                              {IsEffectivelyVisible:true,Bounds.Width:>200,Bounds.Height:>200,Source:not null}
+                              && ReferenceEquals(preview.Source,model.Image),"display actual product PNG image visual",ct);
+                          var variant=window.ActualThemeVariant;
+                          if(variant!=(_dark?Avalonia.Styling.ThemeVariant.Dark:Avalonia.Styling.ThemeVariant.Light))
+                              throw new InvalidOperationException("Unexpected effective window theme");
+                          var image=model.Image??throw new InvalidOperationException("Missing image");
+                          using var source=Decode(image);
+                          int transparent=source.GetPixel(90,30).Alpha, partial=source.GetPixel(30,90).Alpha, opaque=source.GetPixel(30,30).Alpha;
+                          if(transparent!=0||partial!=128||opaque!=255)
+                              throw new InvalidOperationException("Source alpha not preserved through built-in viewer decoding");
+                          var top=preview!.TranslatePoint(new Point(0,0),window)??throw new InvalidOperationException("Missing image origin");
+                          double side=Math.Min(preview.Bounds.Width,preview.Bounds.Height);
+                          double left=top.X+(preview.Bounds.Width-side)*0.5, upper=top.Y+(preview.Bounds.Height-side)*0.5;
+                          using var rendered=new Avalonia.Media.Imaging.RenderTargetBitmap(
+                              new PixelSize((int)window.Bounds.Width,(int)window.Bounds.Height),new Vector(96,96));
+                          rendered.Render(window);
+                          using var frame=Decode(rendered);
+                          SkiaSharp.SKColor At(double x,double y)=>frame.GetPixel((int)(left+x*side),(int)(upper+y*side));
+                          var red=At(0.25,0.25);var bg=At(0.75,0.25);var green=At(0.25,0.75);var blue=At(0.75,0.75);
+                          Console.WriteLine($"PNG232_COMPOSITE theme={variant} sourceAlpha={transparent}/{partial}/{opaque} background={bg} opaqueRed={red} halfGreen={green} opaqueBlue={blue}");
+                          if(red.Red<210||red.Green>60||red.Blue>65||blue.Blue<210||blue.Red>65||blue.Green>80)
+                              throw new InvalidOperationException("Actual theme visual did not contain expected opaque controls");
+                          if(bg.Alpha<250||(_dark?bg.Red>110||bg.Green>110||bg.Blue>110:bg.Red<160||bg.Green<160||bg.Blue<160))
+                              throw new InvalidOperationException("Transparent quadrant did not reveal established active theme background");
+                          static bool Near(int actual,int sourceValue,int backgroundValue)
+                              =>Math.Abs(actual-(sourceValue+backgroundValue)/2)<=52;
+                          if(green.Alpha<250||!Near(green.Red,16,bg.Red)||!Near(green.Green,224,bg.Green)||!Near(green.Blue,64,bg.Blue)
+                              ||green.Green-Math.Min(green.Red,green.Blue)<38)
+                              throw new InvalidOperationException("Half-alpha generated green did not blend with actual theme background");
+                          if(handler.RangeRequests==0)throw new InvalidOperationException("Missing synthetic range response");
+                          window.Close();
+                          if(model.Image is not null)throw new InvalidOperationException("Closing left image in viewer state");
+                          Console.WriteLine($"PASS_MEDIA_232_WIN32_{(_dark?"DARK":"LIGHT")}_ALPHA_AND_CLOSE");
+                          code=0;
+                      }
+                      catch(Exception ex){Console.Error.WriteLine(ex);}
+                      finally
+                      {
+                          if(window.IsVisible)window.Close();
+                          http.Dispose();
+                          desktop.Shutdown(code);
+                      }
+                  };
+                  base.OnFrameworkInitializationCompleted();
+              }
+              private static SkiaSharp.SKBitmap Decode(Avalonia.Media.Imaging.Bitmap bitmap)
+              {
+                  using var memory=new MemoryStream();
+                  bitmap.Save(memory);
+                  memory.Position=0;
+                  return SkiaSharp.SKBitmap.Decode(memory)??throw new InvalidOperationException("Could not inspect generated bitmap");
+              }
+          
+              private static void Click(Window window, string text)
+              {
+                  var button = window.GetVisualDescendants().OfType<Button>()
+                      .Single(b => b.Content is string label && label == text);
+                  if (!button.IsEffectivelyVisible || !button.IsEffectivelyEnabled)
+                      throw new InvalidOperationException($"Preview button is not usable: {text}");
+                  new ButtonAutomationPeer(button).Invoke();
+              }
+          
+              private static async Task WaitAsync(Func<bool> ready, string operation, CancellationToken ct, Func<string?>? playbackError = null)
+              {
+                  try
+                  {
+                      while (!ready())
+                      {
+                          if (playbackError?.Invoke() is { } error)
+                              throw new InvalidOperationException($"Could not {operation}: {error}");
+                          await Task.Delay(40, ct);
+                      }
+                  }
+                  catch (OperationCanceledException ex)
+                  {
+                      throw new TimeoutException($"Timed out while trying to {operation}.", ex);
+                  }
+              }
+          
+              private sealed class PreviewBackend(byte[] clip) : HttpMessageHandler
+              {
+                  private int _rangeRequests;
+                  public int RangeRequests => Volatile.Read(ref _rangeRequests);
+          
+                  protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
+                  {
+                      ct.ThrowIfCancellationRequested();
+                      string? path = request.RequestUri?.AbsolutePath;
+                      if (request.Method != HttpMethod.Get)
+                          throw new InvalidOperationException($"Unexpected preview request: {request.Method} {path}");
+                      if (path == "/api/v1/files/smoke/")
+                          return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+                          {
+                              Content = JsonContent.Create(new
+                              {
+                                  files = new[] { new { name = ClipName, length = clip.Length, createdAt = DateTimeOffset.UnixEpoch, modifiedAt = DateTimeOffset.UnixEpoch } },
+                              }),
+                          });
+          
+                      var range = request.Headers.Range?.Ranges.SingleOrDefault();
+                      if (path != $"/api/v1/files/smoke/{ClipName}" || range?.From is not long from
+                          || range.To is not long to || from < 0 || to < from || to >= clip.Length)
+                          throw new InvalidOperationException($"Unexpected preview range: {path} {request.Headers.Range}");
+                      Interlocked.Increment(ref _rangeRequests);
+                      var content = new ByteArrayContent(clip, (int)from, (int)(to - from + 1));
+                      content.Headers.ContentRange = new ContentRangeHeaderValue(from, to, clip.Length);
+                      var response = new HttpResponseMessage(HttpStatusCode.PartialContent) { Content = content };
+                      response.Headers.ETag = new EntityTagHeaderValue("\"viewer-fixture\"");
+                      return Task.FromResult(response);
+                  }
+              }
+          }
+          '@
+          Set-Content -LiteralPath './CistaNAS.Viewer.SmokeTests/Program.cs' -Value $src -Encoding utf8
+          dotnet build CistaNAS.Viewer.SmokeTests -c Release
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $failed=0
+          foreach($theme in @('light','dark')) {
+             dotnet run --project CistaNAS.Viewer.SmokeTests -c Release --no-build -- $theme
+             if ($LASTEXITCODE -ne 0) { $failed++ }
+          }
+          if ($failed -ne 0) { throw "$failed theme checks failed" }
