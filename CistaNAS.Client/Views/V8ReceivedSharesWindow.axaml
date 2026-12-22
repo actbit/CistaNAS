@@ -26,6 +26,9 @@
             <SelectableTextBlock x:Name="VerifiedSummary" TextWrapping="Wrap" />
             <StackPanel x:Name="FilePanel" IsVisible="False" Spacing="8">
                 <TextBlock TextWrapping="Wrap" Text="ファイル候補を選び、受け取りパスワードを入力すると、所有者署名を確認した世代を表示できます (UTF-8 64 KiB、PNG/JPEG 8 MiB まで)。動画は自己完結した MP4 (H.264/AAC) のみ対応します。書き込みやマウントはできません。" />
+                <TextBox x:Name="NamespacePassword" MaxLength="256" PasswordChar="●" IsUndoEnabled="False"
+                         PlaceholderText="ファイル名を確認する受け取り専用パスワード" />
+                <Button Content="署名済みのファイル名を表示" Click="VerifiedNamesClick" />
                 <StackPanel Orientation="Horizontal" Spacing="8">
                     <Button Content="共有ファイル候補を表示" Click="FilesClick" />
                     <Button x:Name="NextFilePage" Content="次のファイルページ" Click="NextFileClick" IsEnabled="False" />
