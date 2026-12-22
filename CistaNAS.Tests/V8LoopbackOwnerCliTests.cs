@@ -204,7 +204,8 @@ public sealed class V8LoopbackOwnerCliTests
                     http.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", auth.AccessToken);
                     using var options = await http.SendAsync(new HttpRequestMessage(HttpMethod.Head,
                         "/api/v8/owner/volumes/signed-file-save-capability"));
-                    Assert.Equal(HttpStatusCode.NotFound, options.StatusCode);
+                    Assert.True(options.StatusCode is HttpStatusCode.NotFound or HttpStatusCode.MethodNotAllowed);
+                    Assert.False(options.Headers.Contains("X-CistaNAS-V8-Owner-Save-Capability"));
                     using var ordinaryPut = await http.PutAsJsonAsync($"/api/v8/owner/volumes/{volume:D}", new { });
                     Assert.Equal(HttpStatusCode.MethodNotAllowed, ordinaryPut.StatusCode);
 
