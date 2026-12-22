@@ -379,10 +379,13 @@ public sealed class V8LoopbackOwnerCliTests
             spec.Environment["SSL_CERT_DIR"] = trustDir;
             using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(55));
             using var child = Process.Start(spec) ?? throw new IOException("Could not launch the actual CLI in its private PTY.");
+            string cliPhase = "account prompt";
             try
             {
                 await PromptAsync(child, "Account password: ", accountPassword, deadline.Token);
+                cliPhase = "volume unlock prompt";
                 await PromptAsync(child, "V8 volume password: ", volumeSecret, deadline.Token);
+                cliPhase = "post-unlock before observed kernel mount";
                 while (await MountToolAsync("mountpoint", "-q", mount) != 0)
                 {
                     if (child.HasExited) throw new IOException($"V8 CLI exited before mounting: {child.ExitCode}");
@@ -393,11 +396,60 @@ public sealed class V8LoopbackOwnerCliTests
                 await child.WaitForExitAsync(deadline.Token);
                 Assert.Equal(0, child.ExitCode);
             }
+            catch when (child.HasExited)
+            {
+                // The previous prompts have already been consumed. Filter the remaining
+                // PTY and stderr; never emit raw child text, input, names or paths.
+                var capture = await Task.WhenAll(ClassifyCliTailAsync(child.StandardOutput),
+                    ClassifyCliTailAsync(child.StandardError));
+                var signals = capture.SelectMany(x => x).Distinct().ToArray();
+                Console.WriteLine($"V8_REAL_CLI_EXIT {child.ExitCode} phase={cliPhase}; class={(signals.Length == 0 ? "no recognized diagnostic" : string.Join(", ", signals))}");
+                throw;
+            }
             finally
             {
                 if (await MountToolAsync("mountpoint", "-q", mount) == 0) await MountToolAsync("fusermount3", "-u", mount);
                 if (!child.HasExited) { child.Kill(entireProcessTree: true); await child.WaitForExitAsync(); }
             }
+        }
+
+        static async Task<IReadOnlyCollection<string>> ClassifyCliTailAsync(StreamReader stream)
+        {
+            var matches = new HashSet<string>(StringComparer.Ordinal);
+            for (int i = 0; i < 64 && await stream.ReadLineAsync() is { } line; ++i)
+            {
+                if (line.Contains("failed to open /dev/fuse", StringComparison.OrdinalIgnoreCase))
+                    matches.Add(line.Contains("Permission denied", StringComparison.OrdinalIgnoreCase)
+                        ? "native /dev/fuse access denied" : "native /dev/fuse open failed");
+                else if (line.Contains("failed to mount", StringComparison.OrdinalIgnoreCase)
+                    || line.Contains("fusermount3:", StringComparison.OrdinalIgnoreCase)
+                    || line.Contains("mounting failed", StringComparison.OrdinalIgnoreCase))
+                    matches.Add(line.Contains("Operation not permitted", StringComparison.OrdinalIgnoreCase)
+                        ? "native mount not permitted" : "native fuse mount tool error");
+                else if (line.Contains("fuse: device not found", StringComparison.OrdinalIgnoreCase))
+                    matches.Add("native FUSE device unavailable");
+                else if (line.Contains("libfuse3 could not be loaded", StringComparison.OrdinalIgnoreCase))
+                    matches.Add("native libfuse3 load error");
+                else if (line.Contains("The verified namespace is unavailable", StringComparison.OrdinalIgnoreCase))
+                    matches.Add("verified owner namespace unavailable");
+                else if (line.Contains("The V8 owner is not enrolled", StringComparison.OrdinalIgnoreCase)
+                    || line.Contains("V8 owner identity is unavailable", StringComparison.OrdinalIgnoreCase))
+                    matches.Add("owner identity unavailable");
+                else if (line.Contains("V8 owner volume is unavailable", StringComparison.OrdinalIgnoreCase))
+                    matches.Add("exact owner volume unavailable");
+                else if (line.Contains("authentication tag", StringComparison.OrdinalIgnoreCase)
+                    || line.Contains("password does not", StringComparison.OrdinalIgnoreCase))
+                    matches.Add("local unlock authentication error");
+                else if (line.Contains("401 (Unauthorized)", StringComparison.OrdinalIgnoreCase)
+                    || line.Contains("404 (Not Found)", StringComparison.OrdinalIgnoreCase)
+                    || line.Contains("429 (Too Many Requests)", StringComparison.OrdinalIgnoreCase)
+                    || line.Contains("500 (Internal Server Error)", StringComparison.OrdinalIgnoreCase))
+                    matches.Add(line.Contains("401") ? "owner endpoint HTTP401" : line.Contains("404") ? "owner endpoint HTTP404"
+                        : line.Contains("429") ? "owner endpoint HTTP429" : "owner endpoint HTTP500");
+                else if (line.Contains("Mount failed:", StringComparison.Ordinal))
+                    matches.Add("mount failed without recognized class");
+            }
+            return matches;
         }
 
         static async Task RequireSavePromptAsync(Process child, string prompt, string secret, Task dirty, CancellationToken ct)
