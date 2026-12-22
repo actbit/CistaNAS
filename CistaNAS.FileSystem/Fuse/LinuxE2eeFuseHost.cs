@@ -472,6 +472,8 @@ public sealed class LinuxE2eeFuseMountHost : IE2eeFuseMountHost, IDisposable
 
     internal static void RunWritableForeground(V8FuseFixtureBackend adapter) => RunWritable(adapter);
 
+    internal static void RunWritableForeground(V8FuseNamedProjection adapter) => RunWritable(adapter);
+
     private static void RunWritable(ILinuxFuseBackend adapter)
     {
         using var operations = new LinuxE2eeFuseOperations(adapter, directIo: true);
