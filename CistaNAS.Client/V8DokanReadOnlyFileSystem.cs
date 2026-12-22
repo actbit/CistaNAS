@@ -2,6 +2,7 @@ using System.Collections.Concurrent;
 using System.Security.AccessControl;
 using System.Security.Cryptography;
 using CistaNAS.Client.Api;
+using CistaNAS.FileSystem.Fuse;
 using CistaNAS.Shared.Crypto.V8;
 using DokanNet;
 using DokanFileAccess = DokanNet.FileAccess;
@@ -24,16 +25,30 @@ internal sealed class V8DokanReadOnlyFileSystem : IDokanOperations, IDisposable
     private readonly ConcurrentDictionary<Handle, byte> _handles = new();
     private readonly object _state = new();
     private int _closed;
+    private Entry? _writable;
+    private Func<Entry, CancellationToken, Task<V8FuseWriteCoordinator>>? _openWriter;
+    private bool _refreshRequired;
 
     private sealed record Entry(string Path, V8VerifiedNamespaceEntry? Signed, long Length);
     private sealed record ComputerView(Dictionary<string, Entry> Paths, Dictionary<string, Entry[]> Children);
-    private sealed class Handle(Entry entry, bool wantsRead, FileShare share) : IDisposable
+    private sealed class Handle(Entry entry, bool wantsRead, FileShare share, bool wantsWrite = false) : IDisposable
     {
         internal Entry Entry { get; } = entry;
         internal bool WantsRead { get; } = wantsRead;
         internal FileShare Share { get; } = share;
+        internal bool WantsWrite { get; } = wantsWrite;
+        internal readonly object Io = new();
+        internal V8FuseWriteCoordinator? Writer { get; set; }
         internal V8PinnedFileReader? Reader { get; set; }
-        public void Dispose() => Reader?.Dispose();
+        public void Dispose()
+        {
+            lock (Io)
+            {
+                Reader?.Dispose();
+                // Discard, including on Cleanup. Only FlushFileBuffers may publish.
+                if (Writer is { } writer) writer.DisposeAsync().AsTask().GetAwaiter().GetResult();
+            }
+        }
     }
 
     private V8DokanReadOnlyFileSystem(ComputerView view, byte[] group, CancellationTokenSource session,
@@ -102,39 +117,79 @@ internal sealed class V8DokanReadOnlyFileSystem : IDokanOperations, IDisposable
         }
     }
 
+    internal static async Task<V8DokanReadOnlyFileSystem> OpenPrivateWriteFixtureAsync(
+        CistaNasV8SigningIdentityClient client, V8OwnerVolumesSession owner, V8OwnOwnerVolume volume,
+        V8ContactIdentityCard independentlyPinnedCard, ReadOnlyMemory<byte> volumePassword,
+        string exactExistingPath, Func<CancellationToken, ValueTask<byte[]>> readVolumePassphrase,
+        Func<CancellationToken, ValueTask<byte[]>> readCommunicationPassphrase,
+        CancellationToken loginLifetime, CancellationToken ct = default)
+    {
+        ArgumentNullException.ThrowIfNull(readVolumePassphrase);
+        ArgumentNullException.ThrowIfNull(readCommunicationPassphrase);
+        if (!await client.IsSignedOwnerFileSaveAvailableAsync(owner, ct))
+            throw new NotSupportedException("The verified V8 owner write capability is unavailable.");
+        var adapter = await OpenAsync(client, owner, volume, independentlyPinnedCard, volumePassword, loginLifetime, ct);
+        try
+        {
+            if (!adapter._view.Paths.TryGetValue(Normalize(exactExistingPath), out var target)
+                || target.Signed?.FileScope is null || target.Length > V8FuseOwnerWriteBinding.MaxPlaintextBytes)
+                throw new NotSupportedException("An exact existing bounded V8 file is required.");
+            adapter._writable = target;
+            adapter._openWriter = async (entry, token) =>
+            {
+                using var baseline = await adapter._open(entry, token);
+                return await V8FuseOwnerWriteBinding.OpenIsolatedAsync(true, client, owner, volume,
+                    entry.Signed!.FileScope!, baseline, readVolumePassphrase, adapter._session.Token, token,
+                    readOwnedCommunicationPassphrase: readCommunicationPassphrase);
+            };
+            return adapter;
+        }
+        catch { adapter.Dispose(); throw; }
+    }
+
     public NtStatus CreateFile(string fileName, DokanFileAccess access, FileShare share,
         FileMode mode, FileOptions options, FileAttributes attributes, IDokanFileInfo info)
     {
         const DokanFileAccess readBits = DokanFileAccess.ReadData | DokanFileAccess.ReadAttributes
             | DokanFileAccess.ReadExtendedAttributes | DokanFileAccess.ReadPermissions | DokanFileAccess.GenericRead
             | DokanFileAccess.Synchronize;
-        if (mode != FileMode.Open || (access & ~readBits) != 0 || info.DeletePending
+        const DokanFileAccess writeBits = DokanFileAccess.WriteData | DokanFileAccess.GenericWrite;
+        bool wantsWrite = (access & writeBits) != 0;
+        if (mode != FileMode.Open || (access & ~(readBits | writeBits)) != 0
+            || (wantsWrite && (_openWriter is null || share != FileShare.None || options != FileOptions.None))
+            || info.DeletePending
             || (options & FileOptions.DeleteOnClose) != 0)
             return DokanResult.AccessDenied;
         return Run(() =>
         {
             if (!_view.Paths.TryGetValue(Normalize(fileName), out var node)) return DokanResult.FileNotFound;
+            if (wantsWrite && !ReferenceEquals(node, _writable)) return DokanResult.AccessDenied;
             bool directory = node.Signed?.FileScope is null;
             if (!directory && info.IsDirectory) return DokanResult.NotADirectory;
             bool wantsRead = !directory && (access & (DokanFileAccess.ReadData | DokanFileAccess.GenericRead)) != 0;
-            var handle = new Handle(node, wantsRead, share);
+            var handle = new Handle(node, wantsRead, share, wantsWrite);
             lock (_state)
             {
                 _session.Token.ThrowIfCancellationRequested();
+                if (_refreshRequired && ReferenceEquals(node, _writable)) return DokanResult.AccessDenied;
                 if (_handles.Count >= MaxOpenFiles || info.Context is not null
                     || _handles.Keys.Any(prior => ReferenceEquals(prior.Entry, node)
-                        && (wantsRead && (prior.Share & FileShare.Read) == 0
+                        && (wantsWrite || prior.WantsWrite || wantsRead && (prior.Share & FileShare.Read) == 0
                             || prior.WantsRead && (share & FileShare.Read) == 0)))
                     return DokanResult.SharingViolation;
                 _handles.TryAdd(handle, 0);
             }
             V8PinnedFileReader? reader = null;
+            V8FuseWriteCoordinator? writer = null;
             try
             {
-                if (wantsRead) reader = _open(node, _session.Token).GetAwaiter().GetResult();
+                if (wantsWrite) writer = _openWriter!(node, _session.Token).GetAwaiter().GetResult();
+                else if (wantsRead) reader = _open(node, _session.Token).GetAwaiter().GetResult();
                 lock (_state)
                 {
                     _session.Token.ThrowIfCancellationRequested();
+                    handle.Writer = writer;
+                    writer = null;
                     handle.Reader = reader;
                     reader = null;
                     info.IsDirectory = directory;
@@ -147,7 +202,11 @@ internal sealed class V8DokanReadOnlyFileSystem : IDokanOperations, IDisposable
                 _handles.TryRemove(handle, out _);
                 throw;
             }
-            finally { reader?.Dispose(); }
+            finally
+            {
+                reader?.Dispose();
+                if (writer is not null) writer.DisposeAsync().AsTask().GetAwaiter().GetResult();
+            }
         });
     }
 
@@ -156,8 +215,19 @@ internal sealed class V8DokanReadOnlyFileSystem : IDokanOperations, IDisposable
         int count = 0;
         var status = Run(() =>
         {
-            if (offset < 0 || info.Context is not Handle { Reader: { } reader } h || !_handles.ContainsKey(h))
+            if (offset < 0 || info.Context is not Handle h || !_handles.ContainsKey(h))
                 return DokanResult.InvalidHandle;
+            if (h.Writer is not null && h.WantsRead)
+            {
+                lock (h.Io)
+                {
+                    if (!_handles.ContainsKey(h)) return DokanResult.InvalidHandle;
+                    count = h.Writer.ReadAsync(buffer, offset, _session.Token).GetAwaiter().GetResult();
+                    _session.Token.ThrowIfCancellationRequested();
+                    return DokanResult.Success;
+                }
+            }
+            if (h.Reader is not { } reader) return DokanResult.InvalidHandle;
             while (count < buffer.Length && offset < reader.Length)
             {
                 int ask = Math.Min(V8PinnedFileReader.MaxReadBytes, buffer.Length - count);
@@ -184,6 +254,8 @@ internal sealed class V8DokanReadOnlyFileSystem : IDokanOperations, IDisposable
         var status = Run(() =>
         {
             if (!_view.Paths.TryGetValue(Normalize(fileName), out var entry)) return DokanResult.FileNotFound;
+            lock (_state)
+                if (_refreshRequired && ReferenceEquals(entry, _writable)) return DokanResult.AccessDenied;
             result = Info(entry);
             return DokanResult.Success;
         });
@@ -197,6 +269,8 @@ internal sealed class V8DokanReadOnlyFileSystem : IDokanOperations, IDisposable
         var status = Run(() =>
         {
             if (!_view.Children.TryGetValue(Normalize(fileName), out var entries)) return DokanResult.PathNotFound;
+            lock (_state)
+                if (_refreshRequired && entries.Contains(_writable)) return DokanResult.AccessDenied;
             result = entries.Select(Info).ToArray();
             return DokanResult.Success;
         });
@@ -211,17 +285,62 @@ internal sealed class V8DokanReadOnlyFileSystem : IDokanOperations, IDisposable
     public void Cleanup(string fileName, IDokanFileInfo info) => CloseFile(fileName, info);
     public void CloseFile(string fileName, IDokanFileInfo info)
     {
-        if (info.Context is Handle handle && _handles.TryRemove(handle, out _)) handle.Dispose();
+        if (info.Context is Handle handle)
+        {
+            lock (handle.Io)
+            {
+                bool removed;
+                lock (_state) removed = _handles.TryRemove(handle, out _);
+                if (removed) handle.Dispose();
+            }
+        }
         info.Context = null;
     }
     public NtStatus WriteFile(string fileName, byte[] buffer, out int bytesWritten, long offset, IDokanFileInfo info)
-    { bytesWritten = 0; return DokanResult.AccessDenied; }
+    {
+        var result = WithWriter(fileName, info, (h, writer) =>
+        {
+            if (offset < 0 || info.PagingIo || info.WriteToEndOfFile) return DokanResult.AccessDenied;
+            writer.WriteAsync(buffer, offset, _session.Token).GetAwaiter().GetResult();
+            return DokanResult.Success;
+        });
+        bytesWritten = result == DokanResult.Success ? buffer.Length : 0;
+        return result;
+    }
     public NtStatus FlushFileBuffers(string fileName, IDokanFileInfo info)
-        => Run(() => DokanResult.Success);
+        => info.Context is not Handle { WantsWrite: true }
+            ? Run(() => DokanResult.Success)
+            : WithWriter(fileName, info, (_, writer) =>
+            {
+                // Even a failed call can have committed before its response was received.
+                // This bounded fixture requires a new independently verified projection to reopen.
+                lock (_state) _refreshRequired = true;
+                writer.FlushAsync(_session.Token).GetAwaiter().GetResult();
+                return DokanResult.Success;
+            });
+
+    private NtStatus WithWriter(string path, IDokanFileInfo info, Func<Handle, V8FuseWriteCoordinator, NtStatus> action)
+        => _openWriter is null ? DokanResult.AccessDenied : Run(() =>
+        {
+            if (info.Context is not Handle { Writer: { } writer } h || info.DeletePending
+                || !string.Equals(Normalize(path), h.Entry.Path, StringComparison.OrdinalIgnoreCase))
+                return DokanResult.AccessDenied;
+            lock (h.Io)
+            {
+                if (!_handles.ContainsKey(h)) return DokanResult.InvalidHandle;
+                return action(h, writer);
+            }
+        });
     public NtStatus DeleteFile(string fileName, IDokanFileInfo info) => DokanResult.AccessDenied;
     public NtStatus DeleteDirectory(string fileName, IDokanFileInfo info) => DokanResult.AccessDenied;
     public NtStatus MoveFile(string oldName, string newName, bool replace, IDokanFileInfo info) => DokanResult.AccessDenied;
-    public NtStatus SetEndOfFile(string fileName, long length, IDokanFileInfo info) => DokanResult.AccessDenied;
+    public NtStatus SetEndOfFile(string fileName, long length, IDokanFileInfo info)
+        => WithWriter(fileName, info, (_, writer) =>
+        {
+            if (length < 0 || info.PagingIo) return DokanResult.AccessDenied;
+            writer.SetLengthAsync(length, _session.Token).GetAwaiter().GetResult();
+            return DokanResult.Success;
+        });
     public NtStatus SetAllocationSize(string fileName, long length, IDokanFileInfo info) => DokanResult.AccessDenied;
     public NtStatus SetFileAttributes(string fileName, FileAttributes attributes, IDokanFileInfo info) => DokanResult.AccessDenied;
     public NtStatus SetFileTime(string fileName, DateTime? creationTime, DateTime? lastAccessTime,
@@ -263,12 +382,14 @@ internal sealed class V8DokanReadOnlyFileSystem : IDokanOperations, IDisposable
     }
     private void ReleaseReaders()
     {
+        var detached = new List<Handle>();
         lock (_state)
         {
             foreach (var h in _handles.Keys)
-                if (_handles.TryRemove(h, out _)) h.Dispose();
+                if (_handles.TryRemove(h, out _)) detached.Add(h);
             CryptographicOperations.ZeroMemory(_group);
         }
+        foreach (var h in detached) h.Dispose();
     }
     private NtStatus Run(Func<NtStatus> work)
     {
