@@ -145,7 +145,7 @@ jobs:
                       await Wait(() => _destroyed && content.Cancellation.IsCancellationRequested);
                       byte[] sink = new byte[1];
                       try { _ = await content.ReadAsync(0, sink); throw new InvalidOperationException(); }
-                      catch (OperationCanceledException) { }
+                      catch (System.OperationCanceledException) { }
                       catch (ObjectDisposedException) { }
                       Android.Util.Log.Info(tag, attempt == 1 ? "NATIVE_MP4_CLOSE_DISPOSES" : "NATIVE_MP4_LOGOUT_DISPOSES");
                       Volatile.Write(ref QaV8VideoCompleted, attempt);
