@@ -72,7 +72,10 @@ public sealed partial class V8OwnerVolumeEndpointTests
             Assert.Equal(32, opened.Borrow().Length);
         }
         finally { System.Security.Cryptography.CryptographicOperations.ZeroMemory(entered); }
+        string communication = System.Text.Encoding.UTF8.GetString(communicationPassword);
+        const string selectedName = "mobile-selected-root.bin";
         observed.HideSaveCapability = true;
+        vm.FileSigningPassword = communication;
         vm.FilePassword = password;
         bool pickerOpened = false;
         await vm.PrepareFileAsync(_ =>
@@ -86,6 +89,7 @@ public sealed partial class V8OwnerVolumeEndpointTests
         Assert.Contains("利用できません", vm.FileStatus);
         Assert.Equal(2, observed.Writes);
         observed.HideSaveCapability = false;
+        vm.FileSigningPassword = communication;
 
         byte[] sample = Enumerable.Range(0, 1024 * 1024 + 37).Select(i => (byte)(i % 251)).ToArray();
         vm.FilePassword = password;
@@ -95,28 +99,30 @@ public sealed partial class V8OwnerVolumeEndpointTests
         Assert.Contains("取り消しました", vm.FileStatus);
 
         Task<V8OwnerVolumesViewModel.FileSource?> Pick(CancellationToken _)
-            => Task.FromResult<V8OwnerVolumesViewModel.FileSource?>(new(new MemoryStream(sample), sample.Length));
+            => Task.FromResult<V8OwnerVolumesViewModel.FileSource?>(new(new MemoryStream(sample), sample.Length, selectedName));
         vm.FilePassword = "wrong-synthetic-file-password";
+        vm.FileSigningPassword = communication;
         await vm.PrepareFileAsync(Pick);
         Assert.False(vm.HasFileDraft);
         Assert.Empty(vm.FilePassword);
         Assert.Equal((0, 0, 0), (observed.Admissions, observed.Chunks, observed.Commits));
         vm.FilePassword = password;
+        vm.FileSigningPassword = "wrong-synthetic-communication-password";
+        await vm.PrepareFileAsync(Pick);
+        Assert.False(vm.HasFileDraft);
+        Assert.Empty(vm.FileSigningPassword);
+        Assert.Equal((0, 0, 0), (observed.Admissions, observed.Chunks, observed.Commits));
+
+        vm.FilePassword = password;
+        vm.FileSigningPassword = communication;
         await vm.PrepareFileAsync(Pick);
         Assert.True(vm.HasFileDraft, vm.FileStatus);
         Assert.Empty(vm.FilePassword);
-        Assert.Equal((0, 0, 0), (observed.Admissions, observed.Chunks, observed.Commits));
-        vm.FileSigningPassword = "wrong-synthetic-communication-password";
-        await vm.SaveFileCommand.ExecuteAsync(null);
-        Assert.True(vm.HasFileDraft);
-        Assert.True(vm.NeedsFileSigningPassword);
         Assert.Empty(vm.FileSigningPassword);
+        Assert.Contains(selectedName, vm.FilePrepared);
         Assert.Equal((0, 0, 0), (observed.Admissions, observed.Chunks, observed.Commits));
-        vm.FileSigningPassword = System.Text.Encoding.UTF8.GetString(communicationPassword);
         await vm.SaveFileCommand.ExecuteAsync(null);
         Assert.True(vm.HasFileDraft, vm.FileStatus);
-        Assert.False(vm.NeedsFileSigningPassword);
-        Assert.Empty(vm.FileSigningPassword);
         Assert.Equal((1, 2, 1), (observed.Admissions, observed.Chunks, observed.Commits));
         await vm.SaveFileCommand.ExecuteAsync(null);
         Assert.False(vm.HasFileDraft, vm.FileStatus);
@@ -131,6 +137,10 @@ public sealed partial class V8OwnerVolumeEndpointTests
             try
             {
                 using var readLife = new CancellationTokenSource();
+                var names = Assert.IsType<V8VerifiedNamespace>(await independent.ListVerifiedOwnerNamespaceAsync(
+                    bound, state.Enrollment!.Card, newId, volume.Scope.KeyEpoch, key, readLife.Token));
+                Assert.Equal(new V8PinnedReadScope(new(deployment, newId, fileId, volume.Scope.KeyEpoch), 1),
+                    Assert.Single(names.Entries.Where(e => e.RelativePath == selectedName)).FileScope);
                 var fetched = new List<int>();
                 using var reader = await OpenVerifiedReaderAsync(independentFiles,
                     $"/api/v8/owner/volumes/{newId:D}/files/{fileId:D}",
@@ -235,9 +245,9 @@ public sealed partial class V8OwnerVolumeEndpointTests
         {
             var path = request.RequestUri?.AbsolutePath;
             if (HideSaveCapability && request.Method == HttpMethod.Head
-                && path?.EndsWith("/signed-file-save-capability", StringComparison.Ordinal) == true)
+                && path?.EndsWith("/named-file-save-capability", StringComparison.Ordinal) == true)
                 return new HttpResponseMessage(HttpStatusCode.NotFound);
-            if (path?.Contains("/signed-saves/", StringComparison.Ordinal) == true)
+            if (path?.Contains("/named-saves/", StringComparison.Ordinal) == true)
             {
                 var result = await base.SendAsync(request, ct);
                 if (path.EndsWith("/admission", StringComparison.Ordinal)) Admissions++;

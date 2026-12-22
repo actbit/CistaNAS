@@ -410,6 +410,8 @@ public sealed partial class V8OwnerVolumeEndpointTests
         app.MapV8PinnedFileReads(deployment, storage); // Never mapped by the product.
         app.MapV8AdmittedFileWrites(deployment, storage); // Legacy fixture cases remain unchanged.
         app.MapV8SignedAdmittedFileWrites(deployment, storage); // Explicitly test-only.
+        app.MapV8NamedAdmittedFileWrites(deployment, storage);
+        app.MapV8NamespaceReads(deployment, storage);
         using var loginLifetime = new CancellationTokenSource();
         var serverKey = MLDsaPrivateKeyParameters.FromSeed(MLDsaParameters.ml_dsa_65, RandomNumberGenerator.GetBytes(32));
         var serverCard = V8ContactIdentity.CreateCard(deployment, "fixture-server", serverKey.GetPublicKey().GetEncoded());
@@ -1116,6 +1118,10 @@ public sealed partial class V8OwnerVolumeEndpointTests
                                 try
                                 {
                                     var uploadedFile = new V8FileDekContext(deployment, uploadVolumeId, uploadedId, 1);
+                                    var names = Assert.IsType<V8VerifiedNamespace>(await typedOwner.ListVerifiedOwnerNamespaceAsync(
+                                        ownerBinding, ownerEnrollment.Card, uploadVolumeId, 1, openedKey, loginLifetime.Token));
+                                    Assert.Equal(new V8PinnedReadScope(uploadedFile, 1),
+                                        Assert.Single(names.Entries.Where(e => e.RelativePath == Path.GetFileName(selectedPath))).FileScope);
                                     await ReadExactAsync(ownerFiles,
                                         $"/api/v8/owner/volumes/{uploadVolumeId:D}/files/{uploadedId:D}",
                                         uploadedFile, 1, openedKey, second);
