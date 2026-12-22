@@ -73,9 +73,13 @@ internal sealed class V8NamespaceReadService(AppDbContext db, IStorageProvider s
                 || f.Generation < 1 || f.Generation > volumeScope.Revision))
             return null;
         var byFile = expected.ToDictionary(f => f.FileId);
-        if (rows.Count(n => n.FileId is not null) != byFile.Count
-            || rows.Any(n => n.FileId is { } fileId && !byFile.ContainsKey(fileId)))
-            return null;
+        // Only exactly verified tombstones may account for a retained descriptor
+        // without a live name; never interpret a missing name as implicit deletion.
+        var unlinked = await db.Set<V8NamespaceFileTombstoneRecord>().AsNoTracking()
+            .Where(r => r.DeploymentId == deployment && r.VolumeId == volume)
+            .Take(V8NamespaceProjection.MaxEntries + 1).ToArrayAsync(ct);
+        if (unlinked.Length > V8NamespaceProjection.MaxEntries || unlinked.Any(t => t.KeyEpoch != epoch
+            || t.CatalogRevision > volumeScope.Revision)) return null;
         // All rename rows and names are read in this same database snapshot.
         var renamed = await db.Set<V8NamespaceRenameReceiptRecord>().AsNoTracking()
             .Where(r => r.DeploymentId == deployment && r.VolumeId == volume)
@@ -86,7 +90,7 @@ internal sealed class V8NamespaceReadService(AppDbContext db, IStorageProvider s
             return null;
         var history = renamed.ToDictionary(r => r.NodeId);
         V8ContactIdentityCard? historyOwner = null;
-        if (history.Count > 0)
+        if (history.Count > 0 || unlinked.Length > 0)
         {
             var identity = await db.V8SigningIdentities.AsNoTracking().SingleOrDefaultAsync(
                 i => i.DeploymentId == deployment && i.UserId == volumeScope.OwnerId, ct);
@@ -96,6 +100,24 @@ internal sealed class V8NamespaceReadService(AppDbContext db, IStorageProvider s
                     identity.EnrollmentSignature), deployment, volumeScope.OwnerId)) return null;
         }
 
+        foreach (var gone in unlinked)
+        {
+            if (historyOwner is null || !byFile.Remove(gone.FileId, out var retained)
+                || gone.ObservedContentGeneration != retained.Generation
+                || history.ContainsKey(gone.NodeId)
+                || V8RootUnlinkVisibility.Verify(gone, historyOwner) is not { } original
+                || original.Mutation.OperationId != retained.InitialNameSaveId
+                || original.Mutation.ContentGeneration != retained.InitialNameGeneration
+                || !CryptographicOperations.FixedTimeEquals(retained.InitialNameSha256!, V8AtomicNamedCreate.Digest(original))
+                || !await db.Set<V8SaveOperationReceipt>().AsNoTracking().AnyAsync(r =>
+                    r.DeploymentId == deployment && r.VolumeId == volume && r.FileId == gone.FileId
+                    && r.KeyEpoch == epoch && r.OwnerId == volumeScope.OwnerId
+                    && r.SaveId == original.Mutation.OperationId && r.CompletedGeneration == 1 && r.ExpectedGeneration == 0, ct))
+                return null;
+        }
+        if (rows.Count(n => n.FileId is not null) != byFile.Count
+            || rows.Any(n => n.FileId is { } fileId && !byFile.ContainsKey(fileId)))
+            return null;
         var descriptors = new V8FileDescriptorStore(db);
         var recipient = new V8RecipientFileReadService(db, storage);
         var entries = new List<V8NamespaceSnapshotEntry>(rows.Length);

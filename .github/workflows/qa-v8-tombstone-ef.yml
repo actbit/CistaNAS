@@ -47,3 +47,5 @@ jobs:
           grep -F V8_PAIR_RESTORED_RENAME_PG_4133_SHA "$RUNNER_TEMP/verify-pair/signed-pair.trx"
           grep -F V8_UNLINK_SQLITE_ATOMIC_ROLLBACK_REPLAY_RETAINED_OBJECTS "$RUNNER_TEMP/verify-pair/signed-pair.trx"
           grep -F V8_UNLINK_PG_ATOMIC_ROLLBACK_REPLAY_RETAINED_OBJECTS "$RUNNER_TEMP/verify-pair/signed-pair.trx"
+          grep -F V8_UNLINK_SQLITE_VISIBLE_AND_FENCES_OLD_ID "$RUNNER_TEMP/verify-pair/signed-pair.trx"
+          grep -F V8_UNLINK_PG_VISIBLE_AND_FENCES_OLD_ID "$RUNNER_TEMP/verify-pair/signed-pair.trx"

@@ -248,10 +248,24 @@ public sealed class V8SignedNamespaceRestoreTests
                     Assert.Equal(chunk.Length, ciphertext.Length);
                     Assert.Equal(chunk.Sha256, SHA256.HashData(ciphertext));
                 }
-                // Intentionally not exposed yet. Normal list/read/write fences are separate prerequisites.
-                Assert.Null(await new V8NamespaceReadService(fresh, srcObjects)
+
+                var after = Assert.IsType<V8NamespaceSnapshot>(await new V8NamespaceReadService(fresh, srcObjects)
                     .ListAsync(deployment, volume, 1, owner, null, default));
+                var afterNames = V8NamespaceProjection.Open(after, deployment, volume, 1, pin, enrollment.Card, group);
+                Assert.DoesNotContain(afterNames.Entries, entry => entry.RelativePath == "unlink-candidate.bin");
+                Assert.Null(await new V8FileDescriptorStore(fresh).ReadCommittedOwnAsync(retired, owner, 1));
+                await CommitAsync(fresh, retired, 1, g2, null, mustRefuseTombstone: true);
+                var replacement = new V8FileDekContext(deployment, volume, Guid.NewGuid(), 1);
+                await CommitAsync(fresh, replacement, 0, g1, "unlink-candidate.bin");
+                var recreated = Assert.IsType<V8NamespaceSnapshot>(await new V8NamespaceReadService(fresh, srcObjects)
+                    .ListAsync(deployment, volume, 1, owner, null, default));
+                var entry = Assert.Single(V8NamespaceProjection.Open(recreated, deployment, volume, 1, pin, enrollment.Card, group)
+                    .Entries.Where(e => e.RelativePath == "unlink-candidate.bin"));
+                Assert.Equal(replacement.FileId, entry.FileScope!.File.FileId);
+                Assert.Null(await new V8FileDescriptorStore(fresh).ReadCommittedOwnAsync(retired, owner, 1));
+                Assert.Equal(8L, recreated.CatalogRevision);
                 Console.WriteLine($"V8_UNLINK_{(pg ? "PG" : "SQLITE")}_ATOMIC_ROLLBACK_REPLAY_RETAINED_OBJECTS");
+                Console.WriteLine($"V8_UNLINK_{(pg ? "PG" : "SQLITE")}_VISIBLE_AND_FENCES_OLD_ID");
             }
             Console.WriteLine($"V8_PAIR_RESTORE_{(pg ? "PG" : "SQLITE")}_37_SHA {Convert.ToHexString(SHA256.HashData(g1))}");
             Console.WriteLine($"V8_PAIR_RESTORE_{(pg ? "PG" : "SQLITE")}_4133_SHA {Convert.ToHexString(SHA256.HashData(g2))}");
@@ -286,7 +300,7 @@ public sealed class V8SignedNamespaceRestoreTests
         }
 
         async Task<V8StagedObjectManifest> CommitAsync(AppDbContext db, V8FileDekContext file, long expected,
-            byte[] bytes, string? name)
+            byte[] bytes, string? name, bool mustRefuseTombstone = false)
         {
             const int chunkSize = 4096;
             Guid save = Guid.NewGuid();
@@ -317,7 +331,13 @@ public sealed class V8SignedNamespaceRestoreTests
                 var draft = new V8AdmissionPlan(file, save, expected, refs.Select(x => x.Length).ToArray(), opaque,
                     V8FileDekRecords.Wrap(dekBytes, group, file), signed, named);
                 var staging = new V8AdmittedObjectStaging(new(db), new(db), srcObjects);
-                Assert.Equal(V8AdmissionResult.Bound, await staging.BeginAsync(draft, owner));
+                var admitted = await staging.BeginAsync(draft, owner);
+                if (mustRefuseTombstone)
+                {
+                    Assert.Equal(V8AdmissionResult.Denied, admitted);
+                    return new V8StagedObjectManifest(save, refs.ToArray());
+                }
+                Assert.Equal(V8AdmissionResult.Bound, admitted);
                 foreach (var entry in refs)
                     Assert.Equal(V8AdmissionResult.Bound, await staging.StageOrdinalAsync(
                         new(file, save, entry.Ordinal, entry.Length, entry.Sha256), owner, upload[entry.Ordinal]));
