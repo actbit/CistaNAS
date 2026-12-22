@@ -1,0 +1,158 @@
+using System.Buffers.Binary;
+using System.Security.Cryptography;
+using System.Text.Json;
+using CistaNAS.Shared.Crypto.V8;
+using CistaNAS.Web.Identity;
+using Microsoft.EntityFrameworkCore;
+
+namespace CistaNAS.Web.Services.V8;
+
+/// <summary>Private versioned pointer for one unnamed sequential replacement.
+/// The binary marker cannot be read as a legacy inline JSON manifest.</summary>
+internal static class V8SequentialMarker
+{
+    private const int Size = 5 + 16 + 8 + 32;
+
+    internal static byte[] Encode(Guid saveId, long generation, byte[] intent)
+    {
+        var result = new byte[Size];
+        "C8Q\x01\x00"u8.CopyTo(result);
+        saveId.TryWriteBytes(result.AsSpan(5, 16), true, out _);
+        BinaryPrimitives.WriteInt64BigEndian(result.AsSpan(21, 8), generation);
+        intent.CopyTo(result, 29);
+        return result;
+    }
+
+    internal static bool TryRead(byte[]? value, out Guid saveId, out long generation, out byte[] intent)
+    {
+        saveId = Guid.Empty; generation = 0; intent = [];
+        if (value is not { Length: Size } || !value.AsSpan().StartsWith("C8Q\x01\x00"u8)) return false;
+        saveId = new(value.AsSpan(5, 16), true);
+        generation = BinaryPrimitives.ReadInt64BigEndian(value.AsSpan(21, 8));
+        intent = value.AsSpan(29, 32).ToArray();
+        return saveId != Guid.Empty && generation >= 2;
+    }
+}
+
+/// <summary>Optional isolated publisher only after all immutable objects were
+/// verified and the exact ready receipt committed. No route or general writer.</summary>
+internal sealed class V8SequentialCommittedStore(AppDbContext db, string owner)
+{
+    internal async Task<V8SequentialCommitReceipt> PublishUnnamedReplacementAsync(V8SequentialCommitIntent supplied,
+        CancellationToken ct = default)
+    {
+        var frozen = V8SequentialCommitBinding.Snapshot(supplied);
+        var request = frozen.Reservation;
+        var scope = request.Target.File;
+        if (request.PreviousGeneration < 1 || frozen.OwnerProof.OwnerId != owner
+            || string.IsNullOrWhiteSpace(owner) || owner.Length > 256 || db.ChangeTracker.HasChanges()
+            || db.Database.CurrentTransaction is not null || System.Transactions.Transaction.Current is not null)
+            throw new InvalidDataException("A standalone authorized unnamed replacement is required.");
+
+        byte[] digest = V8SequentialCommitBinding.Digest(frozen);
+        var descriptors = new V8FileDescriptorStore(db);
+        await using var tx = await db.Database.BeginTransactionAsync(ct);
+        if (await descriptors.LockCatalogAuthorityAsync(scope.DeploymentId, scope.VolumeId, scope.KeyEpoch, owner, ct)
+            != V8DescriptorWriteResult.Written || await V8RootUnlinkVisibility.ExistsAsync(db, scope, ct))
+            throw new InvalidDataException("Sequential publication scope is not authorized.");
+        var ready = await V8SequentialCommitBinding.FindAdmissionAsync(db, scope, request.SaveId, ct);
+        if (!V8SequentialCommitBinding.Matches(ready, request, owner, digest))
+            throw new InvalidDataException("No exact verified-ready receipt for this sequential save.");
+        var receipts = db.Set<V8SaveOperationReceipt>().AsNoTracking().Where(r =>
+            r.DeploymentId == scope.DeploymentId && r.VolumeId == scope.VolumeId && r.FileId == scope.FileId);
+        var replay = await receipts.SingleOrDefaultAsync(r => r.SaveId == request.SaveId, ct);
+        if (replay is not null)
+        {
+            if (!V8SequentialCommitBinding.Matches(replay, request, owner, digest))
+                throw new InvalidDataException("The save ID has a different committed result.");
+            return new(request.SaveId, request.Target);
+        }
+
+        var current = await descriptors.ReadCommittedOwnAsync(scope, owner, request.PreviousGeneration, ct);
+        if (current is not { HasAtomicOwnerProof: true } || current.Manifest?.HasAnyNameLineage != false
+            || await receipts.AnyAsync(r => r.CompletedGeneration == null, ct)
+            || await db.Set<V8UploadAdmissionRecord>().AsNoTracking().AnyAsync(a =>
+                a.DeploymentId == scope.DeploymentId && a.VolumeId == scope.VolumeId && a.FileId == scope.FileId
+                && !receipts.Any(r => r.SaveId == a.SaveId && r.OwnerId == a.OwnerId
+                    && r.KeyEpoch == a.KeyEpoch && r.CompletedGeneration == a.ExpectedGeneration + 1), ct))
+            throw new InvalidDataException("The exact unnamed original is unavailable or has a pending ordinary save.");
+
+        byte[] marker = V8SequentialMarker.Encode(request.SaveId, request.Target.ContentGeneration, digest);
+        // Atomic canonical pointer + exact generic receipt. The verified ready
+        // reservation and immutable bound objects serve as additional layout state.
+        if (await db.Set<V8FileDescriptorRecord>().Where(r => r.DeploymentId == scope.DeploymentId
+                && r.VolumeId == scope.VolumeId && r.FileId == scope.FileId && r.KeyEpoch == scope.KeyEpoch
+                && r.Generation == request.PreviousGeneration && r.InitialNameSaveId == null)
+            .ExecuteUpdateAsync(u => u.SetProperty(r => r.Generation, request.Target.ContentGeneration)
+                .SetProperty(r => r.EncryptedMetadata, frozen.EncryptedMetadata)
+                .SetProperty(r => r.DekFormat, frozen.Dek.Format)
+                .SetProperty(r => r.EncodedDek, frozen.Dek.EncodedEnvelope)
+                .SetProperty(r => r.OwnerProofSignature, frozen.OwnerProof.Signature)
+                .SetProperty(r => r.ObjectManifest, marker), ct) != 1
+            || await descriptors.OwnedCatalog(scope.DeploymentId, scope.VolumeId, owner)
+                .Where(r => r.KeyEpoch == scope.KeyEpoch && r.CatalogRevision < long.MaxValue)
+                .ExecuteUpdateAsync(u => u.SetProperty(r => r.CatalogRevision, r => r.CatalogRevision + 1), ct) != 1)
+            throw new InvalidDataException("The sequential generation could not advance exactly once.");
+        db.Add(new V8SaveOperationReceipt
+        {
+            DeploymentId = scope.DeploymentId, VolumeId = scope.VolumeId, FileId = scope.FileId,
+            SaveId = request.SaveId, OwnerId = owner, KeyEpoch = scope.KeyEpoch, ExpectedGeneration = request.PreviousGeneration,
+            CompletedGeneration = request.Target.ContentGeneration, IntentSha256 = digest,
+        });
+        await db.SaveChangesAsync(ct);
+        await tx.CommitAsync(ct);
+        return new(request.SaveId, request.Target);
+    }
+}
+
+internal static class V8SequentialCommitBinding
+{
+    internal static V8SequentialCommitIntent Snapshot(V8SequentialCommitIntent supplied)
+    {
+        ArgumentNullException.ThrowIfNull(supplied);
+        if (supplied.Reservation?.Target is not { ContentGeneration: >= 2, File: { } file }
+            || supplied.Reservation.SaveId == Guid.Empty || file.DeploymentId == Guid.Empty || file.VolumeId == Guid.Empty
+            || file.FileId == Guid.Empty || file.KeyEpoch < 1 || supplied.Reservation.Length is < 0 or > 16777216
+            || supplied.Reservation.PlainChunkBytes != V8SequentialSavePreparation.PlainChunkLimit
+            || supplied.Objects is not { Count: >= 1 and <= V8SequentialSavePreparation.MaxObjects }
+            || supplied.EncryptedMetadata is not { Length: >= 1 and <= V8FileDescriptorStore.MaxEncryptedMetadataBytes }
+            || supplied.OwnerProof is not { Signature.Length: 3309, EncryptedMetadataSha256.Length: 32 }
+            || supplied.OwnerProof.Scope != supplied.Reservation.Target
+            || supplied.Dek?.EncodedEnvelope is not { Length: >= 1 and <= 128 }
+            || !V8FileDekRecords.MatchesForStorage(supplied.Dek, file))
+            throw new InvalidDataException("Invalid bounded sequential committed intent.");
+        var immutable = supplied.Objects.ToArray();
+        if (immutable.Where((x, i) => x is null || x.Ordinal != i || x.CiphertextLength is < 28 or > 1048620
+            || x.CiphertextSha256 is not { Length: 64 } hash
+            || !hash.All(c => c is >= '0' and <= '9' or >= 'A' and <= 'F')).Any())
+            throw new InvalidDataException("Sequential commitment requires canonical uppercase contiguous objects.");
+        return supplied with
+        {
+            EncryptedMetadata = supplied.EncryptedMetadata.ToArray(),
+            Dek = supplied.Dek with { EncodedEnvelope = supplied.Dek.EncodedEnvelope.ToArray() },
+            OwnerProof = supplied.OwnerProof with { Signature = supplied.OwnerProof.Signature.ToArray(),
+                EncryptedMetadataSha256 = supplied.OwnerProof.EncryptedMetadataSha256.ToArray() },
+            Objects = immutable
+        };
+    }
+
+    internal static byte[] Digest(V8SequentialCommitIntent intent)
+        => SHA256.HashData(JsonSerializer.SerializeToUtf8Bytes(intent));
+
+    internal static Task<V8SequentialAdmissionRecord?> FindAdmissionAsync(AppDbContext db, V8FileDekContext file,
+        Guid save, CancellationToken ct)
+        => db.Set<V8SequentialAdmissionRecord>().AsNoTracking().SingleOrDefaultAsync(r => r.DeploymentId == file.DeploymentId
+            && r.VolumeId == file.VolumeId && r.FileId == file.FileId && r.SaveId == save, ct);
+
+    internal static bool Matches(V8SequentialAdmissionRecord? row, V8SequentialReservation r, string owner, byte[] intent)
+        => row is { FormatVersion: 1, ReadyCommitSha256.Length: 32 }
+            && row.OwnerId == owner && row.KeyEpoch == r.Target.File.KeyEpoch
+            && row.ExpectedGeneration == r.PreviousGeneration && row.ExpectedPlaintextLength == r.Length
+            && CryptographicOperations.FixedTimeEquals(row.ReadyCommitSha256, intent);
+
+    internal static bool Matches(V8SaveOperationReceipt? row, V8SequentialReservation r, string owner, byte[] intent)
+        => row is { IntentSha256.Length: 32 }
+            && row.SaveId == r.SaveId && row.OwnerId == owner && row.KeyEpoch == r.Target.File.KeyEpoch
+            && row.ExpectedGeneration == r.PreviousGeneration && row.CompletedGeneration == r.Target.ContentGeneration
+            && CryptographicOperations.FixedTimeEquals(row.IntentSha256, intent);
+}
