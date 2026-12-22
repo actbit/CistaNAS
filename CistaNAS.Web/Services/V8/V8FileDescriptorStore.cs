@@ -101,7 +101,8 @@ internal sealed class V8FileDescriptorStore(AppDbContext db)
         long expectedGeneration, byte[] encryptedMetadata, V8FileDekRecord dek, V8StagedObjectManifest manifest,
         CancellationToken ct)
     {
-        if (!V8StagedObjectManifest.IsValid(manifest)) return Task.FromResult(V8DescriptorWriteResult.Invalid);
+        if (!V8StagedObjectManifest.IsValid(manifest) || manifest.HasAnyNameLineage)
+            return Task.FromResult(V8DescriptorWriteResult.Invalid);
         byte[] serialized = JsonSerializer.SerializeToUtf8Bytes(manifest);
         if (serialized.Length > 1024) return Task.FromResult(V8DescriptorWriteResult.Invalid);
         var intent = V8SaveOperationIntent.Create(scope, authenticatedOwner, expectedGeneration,
@@ -114,14 +115,15 @@ internal sealed class V8FileDescriptorStore(AppDbContext db)
     {
         if (!ValidScope(plan.Scope, owner) || plan.ExpectedGeneration is < 0 or long.MaxValue)
             return V8DescriptorWriteResult.Invalid;
-        if (plan.NamespaceRecord is { } named) manifest = manifest with { NamedCreateSha256 = V8AtomicNamedCreate.Digest(named) };
-        var intent = V8SaveOperationIntent.Create(plan.Scope, owner, plan.ExpectedGeneration,
-            plan.EncryptedMetadata, plan.Dek, manifest, plan.OwnerProof?.Signature);
         RequireStandalone();
         await using var tx = await db.Database.BeginTransactionAsync(ct);
         var authority = await LockAuthorityAsync(plan.Scope, owner, ct);
         if (authority != V8DescriptorWriteResult.Written) return authority;
-        var (status, expired) = await CheckAdmittedLockedAsync(admission, plan, manifest, intent, ct);
+        var lineage = await StampAdmittedManifestAsync(plan, manifest, ct);
+        if (lineage is null) return V8DescriptorWriteResult.Conflict;
+        var intent = V8SaveOperationIntent.Create(plan.Scope, owner, plan.ExpectedGeneration,
+            plan.EncryptedMetadata, plan.Dek, lineage, plan.OwnerProof?.Signature);
+        var (status, expired) = await CheckAdmittedLockedAsync(admission, plan, lineage, intent, ct);
         if (expired) await tx.CommitAsync(ct);
         if (status != V8DescriptorWriteResult.Written) return status;
         return await CheckWriteOwnAsync(plan.Scope, owner, plan.ExpectedGeneration, ct);
@@ -131,14 +133,21 @@ internal sealed class V8FileDescriptorStore(AppDbContext db)
         string owner, V8AdmittedObjectStaging.VerifiedObjects verified, CancellationToken ct)
     {
         var plan = verified.Plan;
-        var manifest = verified.Manifest;
-        if (plan.NamespaceRecord is { } named) manifest = manifest with { NamedCreateSha256 = V8AtomicNamedCreate.Digest(named) };
-        byte[] serialized = JsonSerializer.SerializeToUtf8Bytes(manifest);
-        if (serialized.Length > 1024) return Task.FromResult(V8DescriptorWriteResult.Invalid);
-        var intent = V8SaveOperationIntent.Create(plan.Scope, owner, plan.ExpectedGeneration,
-            plan.EncryptedMetadata, plan.Dek, manifest, plan.OwnerProof?.Signature);
         return WriteCoreAsync(plan.Scope, owner, plan.ExpectedGeneration, plan.EncryptedMetadata,
-            plan.Dek, serialized, intent, ct, new(admission, plan, manifest));
+            plan.Dek, null, null, ct, new(admission, plan, verified.Manifest));
+    }
+
+    // Compute the committed receipt under the same authority lock as the descriptor.
+    // The upload plan and supplied object manifest are never a source of inherited lineage.
+    private async Task<V8StagedObjectManifest?> StampAdmittedManifestAsync(V8AdmissionPlan plan,
+        V8StagedObjectManifest manifest, CancellationToken ct)
+    {
+        if (manifest.HasAnyNameLineage) return null;
+        if (plan.NamespaceRecord is { } named)
+            return new V8InitialNameLineage(plan.SaveId, 1, V8AtomicNamedCreate.Digest(named)).Stamp(manifest);
+        var current = await File(plan.Scope).AsNoTracking().SingleOrDefaultAsync(ct);
+        if (!V8InitialNameLineage.TryRead(current, out var initial)) return null;
+        return initial is null ? manifest : initial.Stamp(manifest);
     }
 
     private sealed record AdmittedPublication(V8DurableUploadAdmission Admission, V8AdmissionPlan Plan,
@@ -179,10 +188,17 @@ internal sealed class V8FileDescriptorStore(AppDbContext db)
         if (authority != V8DescriptorWriteResult.Written) return authority;
         var current = OwnedAuthority(scope, authenticatedOwner).Where(v => v.KeyEpoch == scope.KeyEpoch);
 
-        if (intent is not null && admitted is not null)
+        V8StagedObjectManifest? committedManifest = null;
+        if (admitted is not null)
         {
+            committedManifest = await StampAdmittedManifestAsync(admitted.Plan, admitted.Manifest, ct);
+            if (committedManifest is null) return V8DescriptorWriteResult.Conflict;
+            manifest = JsonSerializer.SerializeToUtf8Bytes(committedManifest);
+            if (manifest.Length > 1024) return V8DescriptorWriteResult.Invalid;
+            intent = V8SaveOperationIntent.Create(scope, authenticatedOwner, expectedGeneration,
+                encryptedMetadata, dek, committedManifest, admitted.Plan.OwnerProof?.Signature);
             var (status, expired) = await CheckAdmittedLockedAsync(admitted.Admission, admitted.Plan,
-                admitted.Manifest, intent, ct);
+                committedManifest, intent, ct);
             if (expired) await tx.CommitAsync(ct);
             if (status != V8DescriptorWriteResult.Written) return status;
         }
@@ -264,9 +280,12 @@ internal sealed class V8FileDescriptorStore(AppDbContext db)
             else
                 await db.Database.ExecuteSqlInterpolatedAsync($"""
                 INSERT INTO "V8FileDescriptors"
-                    ("DeploymentId", "VolumeId", "FileId", "KeyEpoch", "Generation", "EncryptedMetadata", "DekFormat", "EncodedDek", "ObjectManifest", "OwnerProofSignature")
+                    ("DeploymentId", "VolumeId", "FileId", "KeyEpoch", "Generation", "EncryptedMetadata", "DekFormat", "EncodedDek",
+                     "ObjectManifest", "OwnerProofSignature", "InitialNameSaveId", "InitialNameGeneration", "InitialNameSha256")
                 VALUES ({scope.DeploymentId}, {scope.VolumeId}, {scope.FileId}, {scope.KeyEpoch}, {nextGeneration},
-                        {encryptedMetadata}, {dek.Format}, {dek.EncodedEnvelope}, {manifest}, {ownerSignature})
+                        {encryptedMetadata}, {dek.Format}, {dek.EncodedEnvelope}, {manifest}, {ownerSignature},
+                        {committedManifest?.InitialNameSaveId}, {committedManifest?.InitialNameGeneration},
+                        {committedManifest?.NamedCreateSha256})
                 """, ct);
         }
 

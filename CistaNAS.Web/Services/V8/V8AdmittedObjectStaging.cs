@@ -57,7 +57,7 @@ internal sealed class V8AdmittedObjectStaging(
             || plan.CiphertextLengths?.Count != manifest.Chunks.Length
             || plan.EncryptedMetadata is not { Length: >= 1 and <= V8FileDescriptorStore.MaxEncryptedMetadataBytes }
             || !V8FileDekRecords.MatchesForStorage(plan.Dek, plan.Scope)
-            || manifest.NamedCreateSha256 is not null
+            || manifest.HasAnyNameLineage
             || (plan.OwnerProof is not null && !V8AtomicOwnerProof.IsBound(plan, owner))
             || (plan.NamespaceRecord is not null && !V8AtomicNamedCreate.IsBound(plan, owner)))
             return new(V8DescriptorWriteResult.Invalid, null);

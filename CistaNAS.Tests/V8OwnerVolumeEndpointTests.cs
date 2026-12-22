@@ -950,8 +950,8 @@ public sealed partial class V8OwnerVolumeEndpointTests
                             for (int i = 0; i < save.ChunkCount; i++)
                                 await typedOwner.StageOwnerFileChunkAsync(ownerBinding, save, i, loginLifetime.Token);
                             var confirmed = await typedOwner.ConfirmOwnerFileSaveAsync(ownerBinding, save, loginLifetime.Token);
-                            var proof = typedOwner.SignConfirmedOwnerFileMetadata(ownerBinding, confirmed, ownerCommunication, loginLifetime.Token);
-                            await typedOwner.PublishConfirmedOwnerFileProofAsync(ownerBinding, confirmed, proof, loginLifetime.Token);
+                            var videoProof = typedOwner.SignConfirmedOwnerFileMetadata(ownerBinding, confirmed, ownerCommunication, loginLifetime.Token);
+                            await typedOwner.PublishConfirmedOwnerFileProofAsync(ownerBinding, confirmed, videoProof, loginLifetime.Token);
                         }
                     }
                     await using var services = app.Services.CreateAsyncScope();
