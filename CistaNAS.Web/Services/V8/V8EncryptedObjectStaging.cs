@@ -13,13 +13,23 @@ internal sealed record V8StagedObjectManifest(Guid SaveId, V8StagedObjectReferen
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public byte[]? NamedCreateSha256 { get; init; }
 
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public Guid? InitialNameSaveId { get; init; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public long? InitialNameGeneration { get; init; }
+
+    internal bool HasAnyNameLineage =>
+        NamedCreateSha256 is not null || InitialNameSaveId is not null || InitialNameGeneration is not null;
+
     internal const int MaxChunks = 4;
     internal const int MaxChunkBytes = 1024 * 1024;
 
     internal static bool IsValid(V8StagedObjectManifest? manifest)
     {
         if (manifest is not { SaveId: var saveId, Chunks.Length: >= 1 and <= MaxChunks } || saveId == Guid.Empty
-            || manifest.NamedCreateSha256 is { Length: not 32 })
+            || (manifest.HasAnyNameLineage && (manifest.NamedCreateSha256 is not { Length: 32 }
+                || manifest.InitialNameSaveId is null || manifest.InitialNameSaveId == Guid.Empty
+                || manifest.InitialNameGeneration != 1)))
             return false;
 
         for (int i = 0; i < manifest.Chunks.Length; i++)

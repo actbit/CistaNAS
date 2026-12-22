@@ -24,6 +24,10 @@ internal static class V8CommittedDescriptorValidation
         catch (JsonException) { return null; }
         if (!V8StagedObjectManifest.IsValid(manifest) || manifest!.SaveId != committedSaveId)
             return null;
+        if (!V8InitialNameLineage.TryRead(file, out var lineage) || !V8InitialNameLineage.Matches(lineage, manifest)
+            || (lineage is not null && (lineage.Generation > expectedGeneration
+                || (lineage.Generation == expectedGeneration && lineage.SaveId != committedSaveId))))
+            return null;
 
         var dek = new V8FileDekRecord(file.DekFormat, file.DeploymentId, file.VolumeId, file.FileId,
             file.KeyEpoch, file.EncodedDek);
@@ -34,7 +38,7 @@ internal static class V8CommittedDescriptorValidation
         byte[]? signature = file.OwnerProofSignature is { Length: 3309 } present ? present : null;
         // Legacy v1 receipts may have acquired a separately delivered proof. Do not include
         // that proof in the legacy digest. A v2 receipt only matches its exact committed proof.
-        bool matchesV1 = manifest.NamedCreateSha256 is null && CryptographicOperations.FixedTimeEquals(intent.Sha256, receiptIntentSha256);
+        bool matchesV1 = lineage is null && CryptographicOperations.FixedTimeEquals(intent.Sha256, receiptIntentSha256);
         bool matchesV2 = false;
         if (!matchesV1 && signature is not null)
             matchesV2 = CryptographicOperations.FixedTimeEquals(receiptIntentSha256,
