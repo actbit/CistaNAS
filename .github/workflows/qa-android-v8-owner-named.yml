@@ -172,7 +172,7 @@ jobs:
           }
           CS
           cat > .android-receiver-fixture/Fixture.csproj <<'CSPROJ'
-          <Project Sdk="Microsoft.NET.Sdk"><PropertyGroup><OutputType>Exe</OutputType><TargetFramework>net10.0</TargetFramework><ImplicitUsings>enable</ImplicitUsings><Nullable>enable</Nullable></PropertyGroup><ItemGroup><ProjectReference Include="../CistaNAS.Api.Client/CistaNAS.Api.Client.csproj" /><ProjectReference Include="../CistaNAS.Web/CistaNAS.Web.csproj" /></ItemGroup></Project>
+          <Project Sdk="Microsoft.NET.Sdk"><PropertyGroup><OutputType>Exe</OutputType><TargetFramework>net10.0</TargetFramework><AssemblyName>CistaNAS.Tests</AssemblyName><ImplicitUsings>enable</ImplicitUsings><Nullable>enable</Nullable></PropertyGroup><ItemGroup><ProjectReference Include="../CistaNAS.Api.Client/CistaNAS.Api.Client.csproj" /><ProjectReference Include="../CistaNAS.Web/CistaNAS.Web.csproj" /></ItemGroup></Project>
           CSPROJ
           cat > .android-receiver-fixture/Program.cs <<'CS'
           using System.Globalization;
@@ -331,7 +331,7 @@ jobs:
             test "$x" -lt 90
             sleep 1
           done
-          dotnet .android-receiver-fixture/bin/Release/net10.0/Fixture.dll setup "$state"
+          dotnet .android-receiver-fixture/bin/Release/net10.0/CistaNAS.Tests.dll setup "$state"
           echo 'Fixture owner, storage volume and deterministic binary prepared against real HTTPS.'
           for x in {1..100}; do
             if adb get-state 2>/dev/null | grep -qx device; then break; fi
@@ -457,7 +457,7 @@ jobs:
             if grep -q 'FAIL ' <<< "$marker"; then printf '%s\n' "$marker"; exit 1; fi
             if grep -q 'PASS actual Android DocumentsUI owner named save' <<< "$marker"; then
               printf '%s\n' "$marker"
-              dotnet .android-receiver-fixture/bin/Release/net10.0/Fixture.dll verify "$state"
+              dotnet .android-receiver-fixture/bin/Release/net10.0/CistaNAS.Tests.dll verify "$state"
               exit 0
             fi
             test "$x" -lt 60
