@@ -181,7 +181,7 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
             if (Interlocked.CompareExchange(ref _write, pending, null) is not null)
             {
                 await pending.DisposeAsync();
-                throw new E2eeConflictException("The isolated sequential write handle is already open.");
+                throw new IOException("The isolated sequential write handle is already open.");
             }
             Interlocked.Increment(ref _opens);
             return Writer;
