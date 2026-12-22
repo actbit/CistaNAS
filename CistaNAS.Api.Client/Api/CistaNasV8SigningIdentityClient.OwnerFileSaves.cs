@@ -10,6 +10,19 @@ namespace CistaNAS.Client.Api;
 
 public sealed partial class CistaNasV8SigningIdentityClient
 {
+    internal async Task<bool> IsOwnerFileSaveAvailableAsync(V8OwnerVolumesSession login, CancellationToken ct)
+    {
+        RequireOwnerVolumesSession(login);
+        using var deadline = ReceiverDeadline(ct);
+        using var request = CreateRequest(HttpMethod.Head, OwnerVolumesPath + "file-save-capability");
+        using var response = await _http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead,
+            deadline.Token).ConfigureAwait(false);
+        return response.StatusCode == HttpStatusCode.NoContent
+            && response.Headers.CacheControl?.NoStore == true
+            && response.Headers.TryGetValues("X-CistaNAS-V8-Owner-Save-Capability", out var values)
+            && values.SequenceEqual(["owner-save-v1"], StringComparer.Ordinal);
+    }
+
     private const int MaxOwnerSaveChunks = 4;
     private const int MaxOwnerSaveChunkBytes = 1024 * 1024;
     private const int MaxOwnerSaveMetadata = 65_536;

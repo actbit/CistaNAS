@@ -809,7 +809,7 @@ public sealed partial class V8OwnerVolumeEndpointTests
             }
 
             await VerifyMobileOwnerVolumesAsync(origin, ownerToken, deployment, ownerId, ownerPin.Fingerprint,
-                NewHandler, System.Text.Encoding.UTF8.GetString(password));
+                NewHandler, System.Text.Encoding.UTF8.GetString(password), ownerFiles);
 
             await VerifyMobileReceivedSlotAsync(origin, otherToken, deployment, recipientPin, ownerPin,
                 ownerEnrollment.Card, slotId, volume, NewHandler);

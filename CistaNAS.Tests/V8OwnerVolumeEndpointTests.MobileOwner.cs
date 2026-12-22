@@ -1,4 +1,6 @@
 using System.Net;
+using System.Security.Cryptography;
+using CistaNAS.Shared.Crypto.V8;
 using CistaNAS.Client.Api;
 using CistaNAS.Mobile.Core.Services;
 using CistaNAS.Mobile.Core.ViewModels;
@@ -8,7 +10,7 @@ namespace CistaNAS.Tests;
 public sealed partial class V8OwnerVolumeEndpointTests
 {
     private static async Task VerifyMobileOwnerVolumesAsync(Uri origin, string token, Guid deployment,
-        string owner, string fingerprint, Func<HttpMessageHandler> transport, string password)
+        string owner, string fingerprint, Func<HttpMessageHandler> transport, string password, HttpClient independentFiles)
     {
         using var observed = new MobileOwnerCreateReplyLoss(transport());
         using var mobile = new AppServices(new MemorySecureKeyStore(), new MemoryAppSettings(), new RecordingFileViewer());
@@ -69,7 +71,78 @@ public sealed partial class V8OwnerVolumeEndpointTests
             Assert.Equal(32, opened.Borrow().Length);
         }
         finally { System.Security.Cryptography.CryptographicOperations.ZeroMemory(entered); }
+        observed.HideSaveCapability = true;
+        vm.FilePassword = password;
+        bool pickerOpened = false;
+        await vm.PrepareFileAsync(_ =>
+        {
+            pickerOpened = true;
+            return Task.FromResult<V8OwnerVolumesViewModel.FileSource?>(null);
+        });
+        Assert.False(pickerOpened);
+        Assert.False(vm.HasFileDraft);
+        Assert.Empty(vm.FilePassword);
+        Assert.Contains("利用できません", vm.FileStatus);
+        Assert.Equal(2, observed.Writes);
+        observed.HideSaveCapability = false;
+
+        byte[] sample = Enumerable.Range(0, 1024 * 1024 + 37).Select(i => (byte)(i % 251)).ToArray();
+        vm.FilePassword = password;
+        await vm.PrepareFileAsync(_ => Task.FromResult<V8OwnerVolumesViewModel.FileSource?>(null));
+        Assert.False(vm.HasFileDraft);
+        Assert.Empty(vm.FilePassword);
+        Assert.Contains("取り消しました", vm.FileStatus);
+
+        Task<V8OwnerVolumesViewModel.FileSource?> Pick(CancellationToken _)
+            => Task.FromResult<V8OwnerVolumesViewModel.FileSource?>(new(new MemoryStream(sample), sample.Length));
+        vm.FilePassword = "wrong-synthetic-file-password";
+        await vm.PrepareFileAsync(Pick);
+        Assert.False(vm.HasFileDraft);
+        Assert.Empty(vm.FilePassword);
+        Assert.Equal((0, 0, 0), (observed.Admissions, observed.Chunks, observed.Commits));
+        vm.FilePassword = password;
+        await vm.PrepareFileAsync(Pick);
+        Assert.True(vm.HasFileDraft, vm.FileStatus);
+        Assert.Empty(vm.FilePassword);
+        Assert.Equal((0, 0, 0), (observed.Admissions, observed.Chunks, observed.Commits));
+        await vm.SaveFileCommand.ExecuteAsync(null);
+        Assert.True(vm.HasFileDraft, vm.FileStatus);
+        Assert.Equal((1, 2, 1), (observed.Admissions, observed.Chunks, observed.Commits));
+        await vm.SaveFileCommand.ExecuteAsync(null);
+        Assert.False(vm.HasFileDraft, vm.FileStatus);
+        Assert.Equal((1, 2, 2), (observed.Admissions, observed.Chunks, observed.Commits));
+        var fileId = Assert.IsType<Guid>(observed.FileId);
+        byte[] readPassword = System.Text.Encoding.UTF8.GetBytes(password);
+        try
+        {
+            using var independentKey = V8OwnerPasswordBootstrap.Open(volume.Scope, volume.PasswordWrap, readPassword);
+            byte[] key = independentKey.Borrow().ToArray();
+            try
+            {
+                using var readLife = new CancellationTokenSource();
+                var fetched = new List<int>();
+                using var reader = await OpenVerifiedReaderAsync(independentFiles,
+                    $"/api/v8/owner/volumes/{newId:D}/files/{fileId:D}",
+                    new(deployment, newId, fileId, volume.Scope.KeyEpoch), 1, key, fetched, readLife.Token);
+                Assert.Equal(sample.LongLength, reader.Length);
+                byte[] all = new byte[sample.Length];
+                for (int offset = 0; offset < all.Length;)
+                {
+                    int wanted = Math.Min(V8PinnedFileReader.MaxReadBytes, all.Length - offset);
+                    Assert.Equal(wanted, await reader.ReadAsync(offset, all.AsMemory(offset, wanted)));
+                    offset += wanted;
+                }
+                Assert.Equal(sample, all);
+                Assert.Equal(SHA256.HashData(sample), SHA256.HashData(all));
+                Assert.Equal(new[] { 0, 1 }, fetched.Distinct().Order().ToArray());
+                Assert.Equal(0, await reader.ReadAsync(all.Length, new byte[1]));
+            }
+            finally { CryptographicOperations.ZeroMemory(key); }
+        }
+        finally { CryptographicOperations.ZeroMemory(readPassword); }
+        Console.WriteLine("Mobile V8 owner file save: cancel, no early writes, commit-only retry, full byte readback.");
         mobile.Navigation.NavigateToRoot(new ConnectViewModel(mobile));
+        Assert.Empty(vm.FileStatus);
         Assert.Empty(vm.VolumeIds);
         Assert.Empty(vm.Fingerprint);
         Assert.Null(vm.SelectedId);
@@ -81,9 +154,37 @@ public sealed partial class V8OwnerVolumeEndpointTests
         public int Writes { get; private set; }
         public Guid? VolumeId { get; private set; }
         private byte[]? _initial;
+        private byte[]? _commit;
+        public bool HideSaveCapability { get; set; }
+        public int Admissions { get; private set; }
+        public int Chunks { get; private set; }
+        public int Commits { get; private set; }
+        public Guid? FileId { get; private set; }
         protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
         {
             var path = request.RequestUri?.AbsolutePath;
+            if (HideSaveCapability && request.Method == HttpMethod.Head
+                && path?.EndsWith("/file-save-capability", StringComparison.Ordinal) == true)
+                return new HttpResponseMessage(HttpStatusCode.NotFound);
+            if (path?.Contains("/saves/", StringComparison.Ordinal) == true)
+            {
+                var result = await base.SendAsync(request, ct);
+                if (path.EndsWith("/admission", StringComparison.Ordinal)) Admissions++;
+                if (path.Contains("/chunks/", StringComparison.Ordinal)) Chunks++;
+                if (!path.EndsWith("/commit", StringComparison.Ordinal)) return result;
+                var commitBytes = await request.Content!.ReadAsByteArrayAsync(ct);
+                if (++Commits == 1)
+                {
+                    using (result) Assert.Equal(HttpStatusCode.OK, result.StatusCode);
+                    FileId = Guid.Parse(path.Split('/')[^4]);
+                    _commit = commitBytes;
+                    // The real server published, but an intermediary replaced the acknowledgement.
+                    // A 4xx-looking response is not proof that the commit did not occur.
+                    return new HttpResponseMessage(HttpStatusCode.BadRequest);
+                }
+                Assert.Equal(_commit, commitBytes);
+                return result;
+            }
             if (request.Method != HttpMethod.Put || path?.StartsWith("/api/v8/owner/volumes/", StringComparison.Ordinal) != true)
                 return await base.SendAsync(request, ct);
             var id = Guid.Parse(path.Split('/')[^1]);

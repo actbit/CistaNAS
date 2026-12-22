@@ -37,6 +37,15 @@ internal static class V8AdmittedFileWriteEndpoints
     {
         if (deploymentId == Guid.Empty || !storage.SupportsImmutableCreate)
             throw new ArgumentException("A V8 deployment and immutable store are required.");
+        app.MapMethods("/api/v8/owner/volumes/file-save-capability", [HttpMethods.Head], (HttpContext ctx) =>
+        {
+            ctx.Response.Headers.CacheControl = "no-store";
+            ctx.Response.Headers["X-CistaNAS-V8-Owner-Save-Capability"] = "owner-save-v1";
+            return Results.NoContent();
+        })
+            .RequireAuthorization(new AuthorizeAttribute { AuthenticationSchemes = JwtBearerDefaults.AuthenticationScheme })
+            .RequireRateLimiting("api");
+
         var routes = app.MapGroup("/api/v8/owner/volumes/{volumeId:guid}/files/{fileId:guid}/saves/{saveId:guid}")
             .RequireAuthorization(new AuthorizeAttribute { AuthenticationSchemes = JwtBearerDefaults.AuthenticationScheme })
             .RequireRateLimiting("api");

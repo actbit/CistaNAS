@@ -18,6 +18,14 @@
           <Button Content="次のページ" IsVisible="{Binding HasNextPage}" Command="{Binding MoreCommand}"/>
           <ListBox ItemsSource="{Binding VolumeIds}" SelectedItem="{Binding SelectedId}" Height="120"/>
           <Button Content="選択したボリュームを確認" Command="{Binding VerifySelectedCommand}"/>
+          <TextBlock Text="選択したボリュームにファイルを追加" FontWeight="Bold"/>
+          <StackPanel IsVisible="{Binding !HasFileDraft}" Spacing="8">
+            <TextBox Text="{Binding FilePassword}" PasswordChar="*" MaxLength="1024" Watermark="選択したボリュームのパスワード"/>
+            <Button Content="ファイルを選択して準備" Click="PrepareFileClick"/>
+          </StackPanel>
+          <TextBlock Text="{Binding FilePrepared}" TextWrapping="Wrap"/>
+          <Button Content="確認してファイルを保存・再試行" IsVisible="{Binding HasFileDraft}" Command="{Binding SaveFileCommand}"/>
+          <TextBlock Text="{Binding FileStatus}" TextWrapping="Wrap"/>
           <TextBlock Text="新規ボリューム" FontWeight="Bold"/>
           <StackPanel IsVisible="{Binding !HasDraft}" Spacing="8">
             <TextBox Text="{Binding Password}" PasswordChar="*" MaxLength="1024" Watermark="新しいボリュームパスワード"/>
