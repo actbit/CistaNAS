@@ -100,7 +100,7 @@ jobs:
                       void Check(bool ok) { if (!ok) throw new InvalidOperationException(); }
                       await Wait(() => App.Services is not null && Avalonia.Application.Current?.ApplicationLifetime is ISingleViewApplicationLifetime);
                       var app = App.Services!;
-                      var life = (ISingleViewApplicationLifetime)Application.Current!.ApplicationLifetime!;
+                      var life = (ISingleViewApplicationLifetime)Avalonia.Application.Current!.ApplicationLifetime!;
                       async Task<T> View<T>() where T : Control
                       {
                           T? view=null;
@@ -110,7 +110,7 @@ jobs:
                       }
                       void Click(Control view, string label)
                       {
-                          var b=view.GetVisualDescendants().OfType<Button>().Single(x=>Equals(x.Content,label));
+                          var b=view.GetVisualDescendants().OfType<Avalonia.Controls.Button>().Single(x=>Equals(x.Content,label));
                           Check(b.IsEffectivelyVisible && b.IsEffectivelyEnabled);
                           b.BringIntoView();
                           new ButtonAutomationPeer(b).Invoke();
