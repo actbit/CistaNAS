@@ -155,6 +155,15 @@ jobs:
                   {
                       while (!condition()) await Task.Delay(100, stop.Token);
                   }
+                  using var qaHeartbeat = new Handler(Looper.MainLooper!);
+                  int qaTick = 0;
+                  using var qaClock = new System.Threading.Timer(_ =>
+                  {
+                      int tick = Interlocked.Increment(ref qaTick);
+                      if (tick > 8) return;
+                      Android.Util.Log.Info(tag, $"QA_TIMER attempt={attempt} tick={tick}");
+                      qaHeartbeat.Post(() => Android.Util.Log.Info(tag, $"QA_MAIN_PULSE attempt={attempt} tick={tick} prepared={_prepared} resumed={_resumed}"));
+                  }, TimeSpan.FromSeconds(3), TimeSpan.FromSeconds(4));
                   string stage = "prepared";
                   try
                   {
@@ -720,6 +729,7 @@ jobs:
             if [ "$x" = 90 ]; then
               cat "$state/android-discovery-proof.txt"
               adb logcat -d -s 'AndroidRuntime:E' '*:S' | grep -E 'FATAL EXCEPTION|Process:' | tail -n 4 || true
+              adb logcat -d -s 'MediaPlayer:W' 'NuPlayer:W' 'MediaCodec:W' 'CCodec:W' '*:S' | awk '/[W E] (MediaPlayer|NuPlayer|MediaCodec|CCodec)/ { print $1, $2, $5, $6 }' | tail -n 40 || true
               adb shell dumpsys meminfo com.cistanas.mobile | grep -E 'TOTAL PSS|TOTAL RSS|Native Heap|Dalvik Heap' | head -n 10 || true
               adb shell dumpsys activity activities | grep -E 'mResumedActivity|topResumedActivity' | sed -E 's/^.*(com\.cistanas\.mobile[^ )]*).*$/QA foreground app component: \1/' | grep '^QA foreground app component:' || true
               printf 'QA proof GET count: %s; chunk GET count: %s\n' "$(grep -c '^QA_PREVIEW_PROOF_GET' "$state/backend.log" || true)" "$(grep -c '^QA_PREVIEW_CHUNK_GET' "$state/backend.log" || true)"
