@@ -16,6 +16,7 @@ public sealed partial class V8ReceiverSlotsViewModel
     [ObservableProperty] private V8ReceivedFileCandidateRow? _selectedReceivedFile;
     [ObservableProperty] private bool _hasSelectedReceivedFile;
     [ObservableProperty] private string _receivedPreviewPassword = "";
+    [ObservableProperty] private string _receivedPreviewVaultPassphrase = "";
     [ObservableProperty] private bool _hasReceivedPreview;
     [ObservableProperty] private string _receivedPreview = "";
     [ObservableProperty] private string _receivedPreviewStatus = "";
@@ -37,13 +38,16 @@ public sealed partial class V8ReceiverSlotsViewModel
     {
         _previewStop?.Cancel();
         _previewStop = null;
-        ReceivedPreviewPassword = "";
+        ReceivedPreviewPassword = ReceivedPreviewVaultPassphrase = "";
         HasReceivedPreview = HasReceivedImage = false;
         ReceivedPreview = ReceivedPreviewStatus = "";
     }
 
     [RelayCommand]
-    private Task OpenReceivedPreviewAsync(CancellationToken ct) => OpenPreviewCoreAsync(null, null, ct);
+    private Task OpenReceivedPreviewAsync(CancellationToken ct) => OpenPreviewCoreAsync(null, null, false, ct);
+
+    [RelayCommand]
+    private Task OpenReceivedPreviewWithVaultAsync(CancellationToken ct) => OpenPreviewCoreAsync(null, null, true, ct);
 
     // The view owns a decoded image only after show succeeds. The model never retains file bytes.
     public Task OpenReceivedImagePreviewAsync(Func<byte[], IDisposable> decode, Action<IDisposable> show,
@@ -51,31 +55,49 @@ public sealed partial class V8ReceiverSlotsViewModel
     {
         ArgumentNullException.ThrowIfNull(decode);
         ArgumentNullException.ThrowIfNull(show);
-        return OpenPreviewCoreAsync(decode, show, ct);
+        return OpenPreviewCoreAsync(decode, show, false, ct);
     }
 
     private Task OpenPreviewCoreAsync(Func<byte[], IDisposable>? decode, Action<IDisposable>? show,
-        CancellationToken ct) => RunSessionBusyAsync(async () =>
+        bool useVault, CancellationToken ct) => RunSessionBusyAsync(async () =>
     {
-        if (_scope is not { } scope || _discovery is not { } discovery || !IsBound
+        if (_scope is not { } scope || _discovery is not { } discovery || _identity is not { } identity || !IsBound
             || _certifiedSelection is not { } volume || _certifiedOwner is not { } owner
             || SelectedReceivedFile is not { } selected || !ReceivedFiles.Contains(selected))
             return;
 
         using var operation = BeginOperation(app, ct);
         using var stop = CancellationTokenSource.CreateLinkedTokenSource(operation.Cancellation, scope.Cancellation);
-        byte[] password = ReceivedPreviewPassword.Length is > 0 and <= 256
-            ? Encoding.UTF8.GetBytes(ReceivedPreviewPassword) : [];
+        byte[] password = [], vaultPassphrase = [];
+        V8VaultConsentSnapshot? usedConsent = null;
         long revision = _receivedInputRevision;
         try
         {
-            ClearReceivedPreview();
+            try
+            {
+                if (useVault && ReceivedPreviewVaultPassphrase.Length is > 0 and <= 1024)
+                    vaultPassphrase = Encoding.UTF8.GetBytes(ReceivedPreviewVaultPassphrase);
+                else if (!useVault && ReceivedPreviewPassword.Length is > 0 and <= 256)
+                    password = Encoding.UTF8.GetBytes(ReceivedPreviewPassword);
+            }
+            finally { ClearReceivedPreview(); }
             _previewStop = stop;
             scope.EnsureCurrent();
+            if (useVault)
+            {
+                if (vaultPassphrase.Length == 0) throw new InvalidDataException();
+                usedConsent = await scope.Client.GetVaultConsentAsync(identity.DeploymentId, identity.UserId, stop.Token);
+                if (usedConsent is not { Enabled: true }) throw new InvalidDataException();
+                using var opened = await scope.Client.UnlockLocalVaultAsync(usedConsent, vaultPassphrase, stop.Token);
+                password = opened?.CopySecret(V8VaultSecretKind.Slot, volume.SlotId) ?? [];
+                CryptographicOperations.ZeroMemory(vaultPassphrase);
+                scope.EnsureCurrent();
+            }
             if (password.Length == 0) throw new InvalidDataException();
             var hint = new CistaNasV8SigningIdentityClient.V8ReceivedFileHint(selected.FileId, selected.Generation);
             using var reader = await discovery.OpenCertifiedVolumeFileAsync(volume, owner, hint, password, stop.Token)
                 ?? throw new InvalidDataException();
+            CryptographicOperations.ZeroMemory(password);
             if (reader.Length > (decode is null ? ReceivedPreviewLimit : ReceivedImageLimit))
             {
                 Publish(() => ReceivedPreviewStatus = decode is null ? "テキストプレビューの上限は 64 KiB です。" : "画像プレビューの上限は 8 MiB です。");
@@ -112,6 +134,12 @@ public sealed partial class V8ReceiverSlotsViewModel
                 }
                 else
                 {
+                    if (usedConsent is { } used)
+                    {
+                        var current = await scope.Client.GetVaultConsentAsync(used.DeploymentId, used.UserId, stop.Token);
+                        if (current is not { Enabled: true } || current.Revision != used.Revision)
+                            throw new InvalidDataException();
+                    }
                     string preview = DecodeReceivedPreview(bytes);
                     Publish(() =>
                     {
@@ -127,12 +155,15 @@ public sealed partial class V8ReceiverSlotsViewModel
         catch (Exception ex) when (ex is InvalidDataException or ArgumentException or CryptographicException
             or HttpRequestException or IOException or InvalidOperationException)
         {
-            Publish(() => ReceivedPreviewStatus = "開けませんでした。署名・世代・受け取り用パスワードを確認してください。");
+            Publish(() => ReceivedPreviewStatus = useVault
+                ? "開けませんでした。保管庫の設定・パスフレーズ・選択したスロットの項目を確認してください。"
+                : "開けませんでした。署名・世代・受け取り用パスワードを確認してください。");
         }
         finally
         {
             if (ReferenceEquals(_previewStop, stop)) _previewStop = null;
             CryptographicOperations.ZeroMemory(password);
+            CryptographicOperations.ZeroMemory(vaultPassphrase);
         }
 
         void Publish(Action update) => operation.Commit(() =>

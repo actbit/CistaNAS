@@ -77,6 +77,10 @@
                 <Button Content="署名を照合してテキストを開く" Command="{Binding OpenReceivedPreviewCommand}"
                         IsEnabled="{Binding !IsBusy}" />
                 <Button Content="署名を照合して画像を開く" Click="OpenImageClick" IsEnabled="{Binding !IsBusy}" />
+                <TextBox Text="{Binding ReceivedPreviewVaultPassphrase}" PasswordChar="●" MaxLength="1024"
+                         IsUndoEnabled="False" IsEnabled="{Binding !IsBusy}" PlaceholderText="保管庫パスフレーズ" />
+                <Button Content="保管庫の受け取り用項目でテキストを開く" Command="{Binding OpenReceivedPreviewWithVaultCommand}"
+                        IsEnabled="{Binding !IsBusy}" />
                 <Button Content="表示を消す" Command="{Binding ClearReceivedPreviewCommand}" />
                 <TextBlock Text="{Binding ReceivedPreviewStatus}" TextWrapping="Wrap" />
                 <ScrollViewer IsVisible="{Binding HasReceivedPreview}" MaxHeight="360">
