@@ -33,18 +33,31 @@ internal static class V8PairedSnapshotVerifier
 
     internal static Task<V8PairedSnapshotReport> VerifyAsync(AppDbContext db, IStorageProvider storage,
         V8ExpectedSnapshot expected, CancellationToken ct = default)
-        => VerifyCoreBoundaryAsync(db, storage, expected, null, ct);
+        => VerifyCoreBoundaryAsync(db, storage, expected, null, null, ct);
 
     internal static Task<V8PairedSnapshotReport> VerifySignedNamespaceAsync(AppDbContext db,
         IStorageProvider storage, V8ExpectedSnapshot expected, V8SlotSignerPin independentlyPinnedOwner,
         CancellationToken ct = default)
     {
         ArgumentNullException.ThrowIfNull(independentlyPinnedOwner);
-        return VerifyCoreBoundaryAsync(db, storage, expected, independentlyPinnedOwner, ct);
+        return VerifyCoreBoundaryAsync(db, storage, expected, independentlyPinnedOwner, null, ct);
+    }
+
+    /// <summary>Copies supported ciphertext only after its exact durable reference and bytes verify.
+    /// The destination is trusted caller-owned staging; an exception may leave a partial stage.</summary>
+    internal static Task<V8PairedSnapshotReport> CopyVerifiedSignedNamespaceAsync(AppDbContext db,
+        IStorageProvider storage, IStorageProvider staging, V8ExpectedSnapshot expected,
+        V8SlotSignerPin independentlyPinnedOwner, CancellationToken ct)
+    {
+        ArgumentNullException.ThrowIfNull(independentlyPinnedOwner);
+        ArgumentNullException.ThrowIfNull(staging);
+        if (ReferenceEquals(storage, staging) || !staging.SupportsImmutableCreate)
+            throw new ArgumentException("An independent immutable staging provider is required.", nameof(staging));
+        return VerifyCoreBoundaryAsync(db, storage, expected, independentlyPinnedOwner, staging, ct);
     }
 
     private static async Task<V8PairedSnapshotReport> VerifyCoreBoundaryAsync(AppDbContext db, IStorageProvider storage,
-        V8ExpectedSnapshot expected, V8SlotSignerPin? pinnedOwner, CancellationToken ct)
+        V8ExpectedSnapshot expected, V8SlotSignerPin? pinnedOwner, IStorageProvider? staging, CancellationToken ct)
     {
         ArgumentNullException.ThrowIfNull(db);
         ArgumentNullException.ThrowIfNull(storage);
@@ -60,7 +73,7 @@ internal static class V8PairedSnapshotVerifier
         timeout.CancelAfter(TimeSpan.FromMinutes(1));
         try
         {
-            return await VerifyCoreAsync(db, storage, expected, pinnedOwner, timeout.Token);
+            return await VerifyCoreAsync(db, storage, expected, pinnedOwner, staging, timeout.Token);
         }
         catch (SnapshotRejection rejected)
         {
@@ -83,7 +96,7 @@ internal static class V8PairedSnapshotVerifier
     }
 
     private static async Task<V8PairedSnapshotReport> VerifyCoreAsync(AppDbContext db, IStorageProvider storage,
-        V8ExpectedSnapshot expected, V8SlotSignerPin? pinnedOwner, CancellationToken ct)
+        V8ExpectedSnapshot expected, V8SlotSignerPin? pinnedOwner, IStorageProvider? staging, CancellationToken ct)
     {
         ct.ThrowIfCancellationRequested();
         var authority = await db.V8VolumeAuthorities.AsNoTracking().Where(a =>
@@ -276,6 +289,12 @@ internal static class V8PairedSnapshotVerifier
             if (!await storage.CopyToAsync(key, output, ct) || output.Length != reference.Length
                 || !CryptographicOperations.FixedTimeEquals(SHA256.HashData(buffer), reference.Sha256))
                 throw new SnapshotRejection("V8 snapshot is missing matching committed ciphertext.");
+            if (staging is not null)
+            {
+                output.Position = 0;
+                if (!await staging.TryCreateImmutableAsync(key, output, ct))
+                    throw new SnapshotRejection("V8 snapshot ciphertext could not be staged independently.");
+            }
         }
 
         ct.ThrowIfCancellationRequested();
