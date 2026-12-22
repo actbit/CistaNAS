@@ -1,0 +1,26 @@
+name: Verified HTTPS Windows managed V8 Dokan read callbacks
+on:
+  push:
+    branches: [qa/v8-dokan-callback-2a8802e6]
+permissions:
+  contents: read
+jobs:
+  callbacks:
+    runs-on: windows-2025
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+          ref: 2a8802e617f02952b09b51c540d1603659f18840
+      - uses: actions/setup-dotnet@a98b56852c35b8e3190ac28c8c2271da59106c68
+        with:
+          dotnet-version: '10.0.301'
+      - shell: pwsh
+        env:
+          CISTANAS_QA_V8_MANAGED_DOKAN: '1'
+        run: |
+          if ((git rev-parse 'HEAD^{tree}') -ne '95ce8107abe4c6ba9db86a5a8983aaeed0325fa2') { throw 'Wrong candidate source' }
+          git restore --source "$env:GITHUB_SHA" -- 'CistaNAS.Client/V8DokanVerifiedReadOnly.cs' 'CistaNAS.Tests/V8NamespaceReadEndpointTests.cs' 'CistaNAS.Client/CistaNAS.Client.csproj'
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          dotnet test CistaNAS.Tests/CistaNAS.Tests.csproj -c Release --filter 'FullyQualifiedName~RealHttpsNamespaceProjectsVerifiedNamesForOwnerAndLiveReceiverOnly' --logger 'console;verbosity=normal'
+          exit $LASTEXITCODE
