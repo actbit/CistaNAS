@@ -32,7 +32,10 @@ internal static class V8CommittedDescriptorValidation
         var intent = V8SaveOperationIntent.Create(scope, canonicalOwner, expectedGeneration - 1,
             file.EncryptedMetadata, dek, manifest);
         return CryptographicOperations.FixedTimeEquals(intent.Sha256, receiptIntentSha256)
-            ? new(expectedGeneration, file.EncryptedMetadata, dek, manifest)
+            ? new(expectedGeneration, file.EncryptedMetadata, dek, manifest,
+                file.OwnerProofSignature is { Length: 3309 } signature
+                    ? new(new(scope, expectedGeneration), canonicalOwner, SHA256.HashData(file.EncryptedMetadata), signature)
+                    : null)
             : null;
     }
 }

@@ -92,6 +92,42 @@ public sealed partial class CistaNasV8SigningIdentityClient
             verified, slotPassphrase, loginLifetime, ct);
     }
 
+    private sealed record OwnerProofDelivery(V8ConferredFileProof Proof, byte[] EncryptedMetadata);
+
+    /// <summary>Retrieve an owner-signed statement via the authorizing recipient route;
+    /// the response is not itself a trust source. Verify it under the already pinned owner
+    /// and exact independently selected file coordinates before local unlock or content reads.</summary>
+    internal async Task<V8PinnedFileReader> OpenDeliveredRecipientFileAsync(V8ReceiverSlotsSession login,
+        V8ReceivedKey received, V8ReceivedFileHint selected, V8PinnedReadScope expected,
+        ReadOnlyMemory<byte> slotPassphrase, CancellationToken loginLifetime, CancellationToken ct = default)
+    {
+        RequireReceiverScope(login);
+        if (received is null || selected is null || !ReferenceEquals(received.Login, login)
+            || !loginLifetime.CanBeCanceled || expected?.File is not { } file
+            || file.DeploymentId != login.DeploymentId || file.VolumeId != received.VolumeId
+            || file.KeyEpoch != received.KeyEpoch || file.FileId != selected.FileId || file.FileId == Guid.Empty
+            || expected.ContentGeneration != selected.ContentGeneration || expected.ContentGeneration < 1)
+            throw new ArgumentException("A current recipient and exact file selection are required.");
+        using var linked = CancellationTokenSource.CreateLinkedTokenSource(ct, loginLifetime);
+        linked.Token.ThrowIfCancellationRequested();
+        using var deadline = ReceiverDeadline(linked.Token);
+        string path = FormattableString.Invariant(
+            $"{ReceiverSlotsPath}/{received.Expected.SlotId:D}/volumes/{file.VolumeId:D}/files/{file.FileId:D}/owner-proof?epoch={file.KeyEpoch}&generation={expected.ContentGeneration}");
+        using var request = CreateRequest(HttpMethod.Get, path);
+        using var response = await _http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead,
+            deadline.Token).ConfigureAwait(false);
+        if (response.StatusCode != HttpStatusCode.OK) throw UnexpectedReceiverStatus(response.StatusCode);
+        if (response.Headers.CacheControl?.NoStore != true)
+            throw new InvalidDataException("The V8 owner proof response was not marked no-store.");
+        var reply = await ReadReceiverJsonAsync<OwnerProofDelivery>(response, 12 * 1024,
+            deadline.Token, V8PinnedDescriptorJson).ConfigureAwait(false);
+        if (reply.Proof is null || reply.EncryptedMetadata is null)
+            throw new InvalidDataException("The V8 owner proof response is incomplete.");
+        deadline.Token.ThrowIfCancellationRequested();
+        return await OpenOwnerSignedRecipientFileAsync(login, received, selected, expected,
+            reply.Proof, reply.EncryptedMetadata, slotPassphrase.Span, loginLifetime, linked.Token).ConfigureAwait(false);
+    }
+
     internal Task<V8PinnedFileReader> OpenSelectedRecipientFileAsync(V8ReceiverSlotsSession login,
         V8ReceivedKey received, V8ReceivedFileHint selected, V8PinnedReadScope independentlyVerifiedScope,
         ReadOnlyMemory<byte> verifiedEncryptedMetadata, ReadOnlySpan<byte> slotPassphrase,

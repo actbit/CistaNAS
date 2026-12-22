@@ -13,6 +13,7 @@ public sealed class V8FileDescriptorRecord
     public required byte[] EncryptedMetadata { get; set; }
     public required string DekFormat { get; set; }
     public required byte[] EncodedDek { get; set; }
+    public byte[]? OwnerProofSignature { get; set; }
     public byte[]? ObjectManifest { get; set; }
     public V8VolumeAuthorityRecord Volume { get; set; } = null!;
 
@@ -27,6 +28,7 @@ public sealed class V8FileDescriptorRecord
             entity.Property(v => v.EncryptedMetadata).HasMaxLength(65_536);
             entity.Property(v => v.DekFormat).HasMaxLength(32);
             entity.Property(v => v.EncodedDek).HasMaxLength(128);
+            entity.Property(v => v.OwnerProofSignature).HasMaxLength(3309);
             entity.Property(v => v.ObjectManifest).HasMaxLength(1024);
         });
     }

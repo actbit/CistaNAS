@@ -964,6 +964,36 @@ public sealed partial class V8OwnerVolumeEndpointTests
                         }
                         var ownerFileProof = Assert.IsType<V8ConferredFileProof>(publishedSecondProof);
                         var provenMetadata = Assert.IsType<byte[]>(publishedSecondMetadata);
+                        string ownerProofUrl = ownerFile + "/owner-proof" + Query(2);
+                        string recipientProofUrl = recipientFile + "/owner-proof" + Query(2);
+                        using (var missing = await recipientFiles.GetAsync(recipientProofUrl))
+                            Assert.Equal(HttpStatusCode.NotFound, missing.StatusCode);
+                        using (var foreign = await recipientFiles.PutAsJsonAsync(ownerProofUrl, ownerFileProof))
+                            Assert.Equal(HttpStatusCode.BadRequest, foreign.StatusCode);
+                        using (var forged = await ownerFiles.PutAsJsonAsync(ownerProofUrl,
+                            ownerFileProof with { Signature = new byte[ownerFileProof.Signature.Length] }))
+                            Assert.Equal(HttpStatusCode.BadRequest, forged.StatusCode);
+                        for (int attempt = 0; attempt < 2; attempt++)
+                        {
+                            using var put = await ownerFiles.PutAsJsonAsync(ownerProofUrl, ownerFileProof);
+                            Assert.Equal(HttpStatusCode.NoContent, put.StatusCode);
+                            Assert.True(put.Headers.CacheControl?.NoStore);
+                        }
+                        using (var otherScope = await ownerFiles.GetAsync(recipientProofUrl))
+                            Assert.Equal(HttpStatusCode.NotFound, otherScope.StatusCode);
+                        using (var staleProof = await recipientFiles.GetAsync(recipientFile + "/owner-proof" + Query(1)))
+                            Assert.Equal(HttpStatusCode.NotFound, staleProof.StatusCode);
+                        using (var delivered = await recipientFiles.GetAsync(recipientProofUrl))
+                        {
+                            delivered.EnsureSuccessStatusCode();
+                            Assert.True(delivered.Headers.CacheControl?.NoStore);
+                            var statement = Assert.IsType<V8PinnedFileReadEndpoints.OwnerProofReply>(
+                                await delivered.Content.ReadFromJsonAsync<V8PinnedFileReadEndpoints.OwnerProofReply>());
+                            Assert.Equal(ownerFileProof.Signature, statement.Proof.Signature);
+                            Assert.Equal(provenMetadata, statement.EncryptedMetadata);
+                            ownerFileProof = statement.Proof;
+                            provenMetadata = statement.EncryptedMetadata;
+                        }
                         using (var invalidProofLogin = new CancellationTokenSource())
                         {
                             int countBeforeProof = observed.ChunkRequests.Count;
@@ -973,9 +1003,8 @@ public sealed partial class V8OwnerVolumeEndpointTests
                                 provenMetadata, slotPassword, invalidProofLogin.Token));
                             Assert.Equal(countBeforeProof, observed.ChunkRequests.Count);
                         }
-                        using (var ownedProofReader = await receiverSession.OpenOwnerSignedRecipientFileAsync(
-                            receiverBinding, received, selected, fileScope, ownerFileProof,
-                            provenMetadata, slotPassword, loginLifetime.Token))
+                        using (var ownedProofReader = await receiverSession.OpenDeliveredRecipientFileAsync(
+                            receiverBinding, received, selected, fileScope, slotPassword, loginLifetime.Token))
                         {
                             byte[] output = new byte[second.Length];
                             Assert.Equal(second.Length, await ownedProofReader.ReadAsync(0, output));
