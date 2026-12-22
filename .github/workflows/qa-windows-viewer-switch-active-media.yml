@@ -1,0 +1,215 @@
+name: Hosted Win32 repeated active video change
+on:
+  push:
+    branches: [qa/windows-viewer-switch-active-media]
+permissions:
+  contents: read
+jobs:
+  actual-windows-viewer:
+    runs-on: windows-latest
+    timeout-minutes: 24
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: e3bc3db5e5f2193152ad74d5e75aae8fffc3c0c4
+          persist-credentials: false
+      - uses: actions/setup-dotnet@a98b56852c35b8e3190ac28c8c2271da59106c68
+        with:
+          global-json-file: global.json
+      - name: Generate media and exercise the actual Windows viewer
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ((git rev-parse HEAD).Trim() -ne 'e3bc3db5e5f2193152ad74d5e75aae8fffc3c0c4') { throw 'Wrong product revision' }
+          if (-not (Get-Command ffmpeg -ErrorAction SilentlyContinue)) {
+            choco install ffmpeg --yes --no-progress
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+          $fixture = Join-Path $env:RUNNER_TEMP ('viewer-media-' + [Guid]::NewGuid().ToString('N'))
+          New-Item -Path $fixture -ItemType Directory | Out-Null
+          $src = @'
+          using System.Net;
+          using System.Net.Http.Headers;
+          using System.Net.Http.Json;
+          using System.Runtime.InteropServices;
+          using Avalonia;
+          using Avalonia.Automation.Peers;
+          using Avalonia.Controls;
+          using Avalonia.Controls.ApplicationLifetimes;
+          using Avalonia.Themes.Fluent;
+          using Avalonia.VisualTree;
+          using CistaNAS.Client.Api;
+          using CistaNAS.Client.Services;
+          using CistaNAS.Client.ViewModels;
+          using CistaNAS.Client.Views;
+          using LibVLCSharp.Shared;
+          
+          namespace CistaNAS.Viewer.SmokeTests;
+          
+          public sealed class NativeViewerSmokeApp : Application
+          {
+              private const string First = "first-synthetic.mp4", Second = "second-synthetic.mp4";
+              private static byte[] _first = [], _second = [];
+              private sealed class Life
+              {
+                  public readonly TaskCompletionSource Stopped = new(TaskCreationOptions.RunContinuationsAsynchronously);
+              }
+          
+              [STAThread]
+              public static int Main(string[] args)
+              {
+                  if (args.Length!=2 || !OperatingSystem.IsWindows()) return 2;
+                  _first=File.ReadAllBytes(args[0]);
+                  _second=File.ReadAllBytes(args[1]);
+                  if (_first.AsSpan().SequenceEqual(_second)) return 2;
+                  DesktopVideoRuntime.PrepareWindowing();
+                  return AppBuilder.Configure<NativeViewerSmokeApp>()
+                      .UsePlatformDetect().StartWithClassicDesktopLifetime([]);
+              }
+              public override void Initialize() => Styles.Add(new FluentTheme());
+          
+              public override void OnFrameworkInitializationCompleted()
+              {
+                  var desktop=(IClassicDesktopStyleApplicationLifetime)ApplicationLifetime!;
+                  desktop.ShutdownMode=ShutdownMode.OnExplicitShutdown;
+                  var handler=new SwitchBackend();
+                  var http=new HttpClient(handler) { BaseAddress=new Uri("https://fixture.invalid") };
+                  var model=new FilePreviewViewModel(new RemoteFilePreviewService(new CistaNasApiClient(http),"smoke",null));
+                  var window=new FilePreviewWindow { DataContext=model };
+                  var surface=window.FindControl<VideoPreview>("VideoSurface")!;
+                  var lives=new List<Life>();
+                  surface.ConfigureSmokePlayback=player =>
+                  {
+                      var life=new Life();
+                      lives.Add(life);
+                      player.Stopped += (_,_)=>life.Stopped.TrySetResult();
+                  };
+                  string? error=null;
+                  surface.PlaybackError += message=>error??=message;
+                  desktop.MainWindow=window;
+                  window.Opened += async (_,_) =>
+                  {
+                      int status=1;
+                      try
+                      {
+                          using var deadline=new CancellationTokenSource(TimeSpan.FromSeconds(35));
+                          var ct=deadline.Token;
+                          await WaitAsync(()=>model.Items.Count==2,"list the two generated sources",ct);
+                          var list=window.GetVisualDescendants().OfType<ListBox>().Single();
+                          Stream? previous=null;
+                          string? last=null;
+                          int turns=0;
+                          foreach (string name in new[] {First,Second,First})
+                          {
+                              if (previous is not null && surface.ObservePlayback() is not { State: VLCState.Playing })
+                                  throw new InvalidOperationException("The old video was not actually playing at the switch");
+                              int next=++turns;
+                              int rangesBefore=handler.Count(name);
+                              list.SelectedItem=model.Items.Single(x=>x.Name==name);
+                              Click(window,"開く");
+                              await WaitAsync(()=>model.Status==name && lives.Count==next
+                                  && model.Video is { CanRead: true } stream && !ReferenceEquals(previous,stream)
+                                  && handler.Count(name)>rangesBefore && surface.ObservePlayback() is
+                                      { State: VLCState.Playing,HasNativeSurface: true,DisplayedPictures: > 0,DecodedAudio: > 0 },
+                                  "replace the active native player with the newly selected source",ct,()=>error);
+                              if(previous is not null)
+                              {
+                                  await lives[next-2].Stopped.Task.WaitAsync(ct);
+                                  if(previous.CanRead || ReferenceEquals(surface.Input,previous))
+                                      throw new InvalidOperationException("Old viewer stream leaked into newly playing media");
+                                  Console.WriteLine($"OLD_STOPPED_AND_DISPOSED_{last}_TURN_{next-1}");
+                              }
+                              if (lives[next-1].Stopped.Task.IsCompleted || !ReferenceEquals(surface.Input,model.Video))
+                                  throw new InvalidOperationException("New source no longer matches active native player");
+                              var shown=surface.ObservePlayback()!.Value;
+                              Console.WriteLine($"ACTIVE_{name}_TURN_{next}_FRAMES_{shown.DisplayedPictures}_AUDIO_{shown.DecodedAudio}_RANGES_{handler.Count(name)-rangesBefore}");
+                              previous=model.Video;
+                              last=name;
+                          }
+                          window.Close();
+                          await surface.NativePlaybackStopped.WaitAsync(ct);
+                          await lives[^1].Stopped.Task.WaitAsync(ct);
+                          if(previous is null || previous.CanRead || surface.ObservePlayback() is not null || error is not null)
+                              throw new InvalidOperationException("Final viewer did not stop and release source");
+                          Console.WriteLine("PASS_MEDIA_230_WIN32_SWITCH_WHILE_PLAYING_AND_CLOSE");
+                          status=0;
+                      }
+                      catch (Exception e) { Console.Error.WriteLine(e); }
+                      finally
+                      {
+                          if (window.IsVisible) window.Close();
+                          http.Dispose();
+                          desktop.Shutdown(status);
+                      }
+                  };
+                  base.OnFrameworkInitializationCompleted();
+              }
+          
+              private static void Click(Window window, string text)
+              {
+                  var button = window.GetVisualDescendants().OfType<Button>()
+                      .Single(b => b.Content is string label && label == text);
+                  if (!button.IsEffectivelyVisible || !button.IsEffectivelyEnabled)
+                      throw new InvalidOperationException($"Preview button is not usable: {text}");
+                  new ButtonAutomationPeer(button).Invoke();
+              }
+          
+              private static async Task WaitAsync(Func<bool> ready, string operation, CancellationToken ct, Func<string?>? playbackError = null)
+              {
+                  try
+                  {
+                      while (!ready())
+                      {
+                          if (playbackError?.Invoke() is { } error)
+                              throw new InvalidOperationException($"Could not {operation}: {error}");
+                          await Task.Delay(40, ct);
+                      }
+                  }
+                  catch (OperationCanceledException ex)
+                  {
+                      throw new TimeoutException($"Timed out while trying to {operation}.", ex);
+                  }
+              }
+          
+          
+              private sealed class SwitchBackend : HttpMessageHandler
+              {
+                  private readonly System.Collections.Concurrent.ConcurrentDictionary<string,int> _counts=new();
+                  internal int Count(string name)=>_counts.GetValueOrDefault(name);
+                  protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request,CancellationToken ct)
+                  {
+                      ct.ThrowIfCancellationRequested();
+                      if(request.Method!=HttpMethod.Get)throw new InvalidOperationException("Expected only read");
+                      var path=request.RequestUri!.AbsolutePath;
+                      if(path=="/api/v1/files/smoke/")
+                          return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+                          {
+                              Content=JsonContent.Create(new {files = new [] {
+                                  new { name=First, length=_first.Length, createdAt=DateTimeOffset.UnixEpoch, modifiedAt=DateTimeOffset.UnixEpoch },
+                                  new { name=Second, length=_second.Length, createdAt=DateTimeOffset.UnixEpoch, modifiedAt=DateTimeOffset.UnixEpoch }
+                              }})
+                          });
+                      var name=path.Split('/').Last();
+                      byte[] body=name switch {First=>_first,Second=>_second,_=>throw new InvalidOperationException("Unexpected source")};
+                      var range=request.Headers.Range?.Ranges.SingleOrDefault();
+                      if(range?.From is not long start || range.To is not long end || start<0 || end<start || end>=body.Length)
+                          throw new InvalidOperationException("Invalid range");
+                      _counts.AddOrUpdate(name,1,static(_,n)=>n+1);
+                      var content=new ByteArrayContent(body,(int)start,(int)(end-start+1));
+                      content.Headers.ContentRange=new ContentRangeHeaderValue(start,end,body.Length);
+                      var response = new HttpResponseMessage(HttpStatusCode.PartialContent){Content=content};
+                      response.Headers.ETag=new EntityTagHeaderValue("\""+name+"\"");
+                      return Task.FromResult(response);
+                  }
+              }
+          }
+          '@
+          Set-Content -LiteralPath './CistaNAS.Viewer.SmokeTests/Program.cs' -Value $src -Encoding utf8
+          $first = Join-Path $fixture 'synthetic-first.mp4'
+          $second = Join-Path $fixture 'synthetic-second.mp4'
+          ffmpeg -hide_banner -loglevel error -y -f lavfi -i 'testsrc2=size=160x90:rate=15' -f lavfi -i 'sine=frequency=440:sample_rate=44100' -t 24 -c:v libx264 -pix_fmt yuv420p -g 15 -c:a aac -movflags +faststart $first
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          ffmpeg -hide_banner -loglevel error -y -f lavfi -i 'testsrc2=size=192x108:rate=12' -f lavfi -i 'sine=frequency=880:sample_rate=44100' -t 24 -vf hue=s=0 -c:v libx264 -pix_fmt yuv420p -g 12 -c:a aac -movflags +faststart $second
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          dotnet run --project CistaNAS.Viewer.SmokeTests -c Release -- $first $second
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
