@@ -439,6 +439,60 @@ namespace CistaNAS.Web.Migrations.Sqlite.Migrations
                         });
                 });
 
+            modelBuilder.Entity("CistaNAS.Web.Identity.V8NamespaceRenameReceiptRecord", b =>
+                {
+                    b.Property<Guid>("DeploymentId")
+                        .HasColumnType("TEXT");
+
+                    b.Property<Guid>("VolumeId")
+                        .HasColumnType("TEXT");
+
+                    b.Property<int>("KeyEpoch")
+                        .HasColumnType("INTEGER");
+
+                    b.Property<Guid>("OperationId")
+                        .HasColumnType("TEXT");
+
+                    b.Property<long>("CatalogRevision")
+                        .HasColumnType("INTEGER");
+
+                    b.Property<byte[]>("NewAuthenticatedName")
+                        .IsRequired()
+                        .HasMaxLength(8192)
+                        .HasColumnType("BLOB");
+
+                    b.Property<Guid>("NodeId")
+                        .HasColumnType("TEXT");
+
+                    b.Property<long>("NodeRevision")
+                        .HasColumnType("INTEGER");
+
+                    b.Property<long>("ObservedContentGeneration")
+                        .HasColumnType("INTEGER");
+
+                    b.Property<byte[]>("PreviousAuthenticatedName")
+                        .IsRequired()
+                        .HasMaxLength(8192)
+                        .HasColumnType("BLOB");
+
+                    b.HasKey("DeploymentId", "VolumeId", "KeyEpoch", "OperationId");
+
+                    b.HasIndex("DeploymentId", "VolumeId", "NodeId");
+
+                    b.HasIndex("DeploymentId", "VolumeId", "KeyEpoch", "CatalogRevision")
+                        .IsUnique();
+
+                    b.HasIndex("DeploymentId", "VolumeId", "KeyEpoch", "NodeId", "NodeRevision")
+                        .IsUnique();
+
+                    b.ToTable("V8NamespaceRenameReceipts", null, t =>
+                        {
+                            t.HasCheckConstraint("CK_V8NamespaceRenameReceipts_Coordinates", "\"KeyEpoch\" >= 1 AND \"NodeRevision\" >= 2 AND \"ObservedContentGeneration\" >= 1 AND \"CatalogRevision\" >= 2");
+
+                            t.HasCheckConstraint("CK_V8NamespaceRenameReceipts_Operation", "\"OperationId\" <> '00000000-0000-0000-0000-000000000000'");
+                        });
+                });
+
             modelBuilder.Entity("CistaNAS.Web.Identity.V8PasswordVaultConsentRecord", b =>
                 {
                     b.Property<Guid>("DeploymentId")
@@ -960,6 +1014,17 @@ namespace CistaNAS.Web.Migrations.Sqlite.Migrations
                     b.Navigation("Parent");
 
                     b.Navigation("Volume");
+                });
+
+            modelBuilder.Entity("CistaNAS.Web.Identity.V8NamespaceRenameReceiptRecord", b =>
+                {
+                    b.HasOne("CistaNAS.Web.Identity.V8NamespaceNodeRecord", "Node")
+                        .WithMany()
+                        .HasForeignKey("DeploymentId", "VolumeId", "NodeId")
+                        .OnDelete(DeleteBehavior.Restrict)
+                        .IsRequired();
+
+                    b.Navigation("Node");
                 });
 
             modelBuilder.Entity("CistaNAS.Web.Identity.V8SaveOperationReceipt", b =>

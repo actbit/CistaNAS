@@ -118,6 +118,70 @@ public sealed class V8SignedNamespaceRestoreTests
             second.ChangeTracker.Clear();
             Assert.Equal(v2, await V8PairedSnapshotVerifier.VerifySignedNamespaceAsync(second, secondObjects, root2, pin));
             Assert.Equal(v1, await V8PairedSnapshotVerifier.VerifySignedNamespaceAsync(first, firstObjects, root1, pin));
+
+            // First root no-replace rename is only a service rehearsal. No rename route or
+            // mount exposes the new row until the history-aware listing is implemented.
+            await using (var source = Open("src"))
+            {
+                var nsBefore = Assert.IsType<V8NamespaceSnapshot>(await new V8NamespaceReadService(source, srcObjects)
+                    .ListAsync(deployment, volume, 1, owner, null, default));
+                var signedBefore = nsBefore.Entries.Single(e => e.Name.Mutation.FileId == main.FileId).Name;
+                var verifiedBefore = V8NamespaceProjection.Open(nsBefore, deployment, volume, 1, pin, enrollment.Card, group)
+                    .Entries.Single(e => e.RelativePath == "survey.bin");
+                var renameCoordinates = signedBefore.Mutation with
+                {
+                    NodeRevision = 2, ContentGeneration = 2, OperationId = Guid.NewGuid()
+                };
+                var taken = V8NamespaceRecords.Seal("no-bytes.bin", group, renameCoordinates,
+                    pin, phrase, enrollment.Salt, 1);
+                var destination = V8NamespaceRecords.Seal("renamed-survey.bin", group, renameCoordinates,
+                    pin, phrase, enrollment.Salt, 1);
+                var store = new V8RootNoReplaceRenameStore(source);
+                int fileReceiptCount = await source.Set<V8SaveOperationReceipt>().CountAsync();
+                Assert.Equal(V8DescriptorWriteResult.Conflict, await store.RenameFirstRootFileAsync(owner, signedBefore, taken));
+                Assert.Empty(await source.Set<V8NamespaceRenameReceiptRecord>().ToListAsync());
+                Assert.Equal(4L, (await source.V8VolumeAuthorities.AsNoTracking().SingleAsync()).CatalogRevision);
+                Assert.Equal(V8DescriptorWriteResult.Written, await store.RenameFirstRootFileAsync(owner, signedBefore, destination));
+
+                await using var fresh = Open("src");
+                Assert.Equal(V8DescriptorWriteResult.AlreadyWritten,
+                    await new V8RootNoReplaceRenameStore(fresh).RenameFirstRootFileAsync(owner, signedBefore, destination));
+                Assert.Equal(5L, (await fresh.V8VolumeAuthorities.AsNoTracking().SingleAsync()).CatalogRevision);
+                var receipt = await fresh.Set<V8NamespaceRenameReceiptRecord>().AsNoTracking().SingleAsync();
+                Assert.Equal((renameCoordinates.OperationId, 2L, 5L), (receipt.OperationId, receipt.ObservedContentGeneration, receipt.CatalogRevision));
+                var row = await fresh.Set<V8NamespaceNodeRecord>().AsNoTracking().SingleAsync(n => n.FileId == main.FileId);
+                var signedAfter = Assert.IsType<V8AuthenticatedNamespaceRecord>(V8AtomicNamedCreate.Unpack(row, owner));
+                Assert.Equal("renamed-survey.bin", V8NamespaceRecords.Open(renameCoordinates, pin, enrollment.Card, signedAfter, group));
+                Assert.Equal(fileReceiptCount, await fresh.Set<V8SaveOperationReceipt>().CountAsync());
+                var current = Assert.IsType<V8FileDescriptor>(await new V8FileDescriptorStore(fresh)
+                    .ReadCommittedOwnAsync(main, owner, 2, default));
+                Assert.True(current.HasAtomicOwnerProof);
+                Assert.Equal(signedBefore.Mutation.OperationId, current.Manifest!.InitialNameSaveId);
+                Assert.Equal(V8AtomicNamedCreate.Digest(signedBefore), current.Manifest.NamedCreateSha256);
+                var scope = new V8PinnedReadScope(main, 2);
+                var descriptor = V8ReadManifestCommitment.OpenVerifiedLayout(scope, verifiedBefore.VerifiedMetadata!, current.Dek,
+                    group, current.Manifest.Chunks.Select(c => new V8PinnedChunkMetadata(c.Ordinal, 0, Convert.ToHexString(c.Sha256))).ToArray());
+                using var reader = V8PinnedFileReader.Open(scope, descriptor, group, async (request, dst, ct) =>
+                {
+                    var encrypted = Assert.IsType<byte[]>(await srcObjects.ReadAsync(current.Manifest.Key(main, request.Ordinal), ct));
+                    encrypted.AsSpan().CopyTo(dst.Span);
+                    return new(request, encrypted.Length);
+                }, liveRead.Token);
+                byte[] actual = new byte[g2.Length];
+                Assert.Equal(g2.Length, await reader.ReadAsync(0, actual));
+                Assert.Equal(SHA256.HashData(g2), SHA256.HashData(actual));
+                var listed = Assert.IsType<V8NamespaceSnapshot>(await new V8NamespaceReadService(fresh, srcObjects)
+                    .ListAsync(deployment, volume, 1, owner, null, default));
+                var views = V8NamespaceProjection.Open(listed, deployment, volume, 1, pin, enrollment.Card, group);
+                Assert.DoesNotContain(views.Entries, entry => entry.RelativePath == "survey.bin");
+                var renamedEntry = Assert.Single(views.Entries.Where(entry => entry.RelativePath == "renamed-survey.bin"));
+                Assert.Equal(new V8PinnedReadScope(main, 2), renamedEntry.FileScope);
+                Assert.Equal(verifiedBefore.VerifiedMetadata, renamedEntry.VerifiedMetadata);
+                Console.WriteLine($"V8_RENAME_{(pg ? "PG" : "SQLITE")}_VERIFIED_NEW_NAME");
+                await Assert.ThrowsAsync<InvalidDataException>(() =>
+                    V8PairedSnapshotVerifier.VerifySignedNamespaceAsync(fresh, srcObjects, root2 with { CatalogRevision = 5 }, pin));
+                Console.WriteLine($"V8_RENAME_{(pg ? "PG" : "SQLITE")}_4133_SHA {Convert.ToHexString(SHA256.HashData(actual))}");
+            }
             Console.WriteLine($"V8_PAIR_RESTORE_{(pg ? "PG" : "SQLITE")}_37_SHA {Convert.ToHexString(SHA256.HashData(g1))}");
             Console.WriteLine($"V8_PAIR_RESTORE_{(pg ? "PG" : "SQLITE")}_4133_SHA {Convert.ToHexString(SHA256.HashData(g2))}");
             Console.WriteLine("V8_PAIR_RESTORE_EMPTY_FILE_AND_DIRECTORY");

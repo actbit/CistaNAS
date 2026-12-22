@@ -272,8 +272,15 @@ internal sealed class LinuxE2eeFuseOperations : IFuseOperations, IFuseRenameWith
             string destination = PathOf(to);
             if (flags.HasFlag(FuseRenameFlags.Exchange)) return PosixResult.ENOTSUP;
             bool replace = !flags.HasFlag(FuseRenameFlags.NoReplace);
-            if (!replace && Wait(_adapter.GetAttrAsync(destination)) is not null)
-                return PosixResult.EEXIST;
+            if (!replace)
+            {
+                try
+                {
+                    if (Wait(_adapter.GetAttrAsync(destination)) is not null) return PosixResult.EEXIST;
+                }
+                catch (FileNotFoundException) { } // An absent destination permits no-replace rename.
+                catch (DirectoryNotFoundException) { } // The backend still validates the actual parent.
+            }
             Wait(_adapter.RenameAsync(source, destination, replace));
             return PosixResult.Success;
         });
