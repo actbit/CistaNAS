@@ -19,6 +19,29 @@ public sealed partial class CistaNasV8SigningIdentityClient
         Stream plaintext, long length, ReadOnlySpan<byte> volumePassphraseUtf8,
         CancellationToken loginLifetime, CancellationToken ct = default,
         int chunkSize = OwnerFilePlainChunkLimit)
+        => PrepareOwnerFileCore(login, volume, file, saveId, expectedGeneration, plaintext, length,
+            volumePassphraseUtf8, loginLifetime, ct, chunkSize);
+
+    /// <summary>Prepares a first-generation named file at the locally chosen volume root.
+    /// No server-provided parent, plaintext name or signed operation is reused across logins.</summary>
+    internal Task<OwnerFileSaveDraft> PrepareNamedOwnerRootFileAsync(V8OwnerVolumesSession login,
+        V8OwnOwnerVolume volume, string displayName, Stream plaintext, long length,
+        ReadOnlySpan<byte> volumePassphraseUtf8, ReadOnlySpan<byte> communicationPassphraseUtf8,
+        CancellationToken loginLifetime, CancellationToken ct = default, int chunkSize = OwnerFilePlainChunkLimit)
+    {
+        ArgumentNullException.ThrowIfNull(volume);
+        ArgumentNullException.ThrowIfNull(displayName);
+        var scope = volume.Scope;
+        return PrepareOwnerFileCore(login, volume, new(scope.DeploymentId, scope.VolumeId, Guid.NewGuid(), scope.KeyEpoch),
+            Guid.NewGuid(), 0, plaintext, length, volumePassphraseUtf8, loginLifetime, ct, chunkSize,
+            displayName, communicationPassphraseUtf8);
+    }
+
+    private Task<OwnerFileSaveDraft> PrepareOwnerFileCore(V8OwnerVolumesSession login,
+        V8OwnOwnerVolume volume, V8FileDekContext file, Guid saveId, long expectedGeneration,
+        Stream plaintext, long length, ReadOnlySpan<byte> volumePassphraseUtf8,
+        CancellationToken loginLifetime, CancellationToken ct, int chunkSize,
+        string? rootName = null, ReadOnlySpan<byte> communicationPassphrase = default)
     {
         ArgumentNullException.ThrowIfNull(volume);
         ArgumentNullException.ThrowIfNull(file);
@@ -38,7 +61,22 @@ public sealed partial class CistaNasV8SigningIdentityClient
         byte[] groupKey = unlocked.Borrow().ToArray();
         byte[] fileKey = E2eeCrypto.GenerateMasterKey();
         V8FileDekRecord dek;
-        try { dek = V8FileDekRecords.Wrap(fileKey, groupKey, file); }
+        V8AuthenticatedNamespaceRecord? nameRecord = null;
+        byte[]? signingSecret = null;
+        try
+        {
+            dek = V8FileDekRecords.Wrap(fileKey, groupKey, file);
+            if (rootName is not null)
+            {
+                if (communicationPassphrase.Length is < 1 or > 4096)
+                    throw new ArgumentException("An explicit bounded V8 communication password is required.");
+                nameRecord = V8NamespaceRecords.Seal(rootName, groupKey,
+                    new(file.DeploymentId, file.VolumeId, Guid.NewGuid(), null, file.FileId,
+                        file.KeyEpoch, 1, 1, saveId), login.Pin, communicationPassphrase, login.SigningSalt,
+                    login.SigningDerivationVersion);
+                signingSecret = communicationPassphrase.ToArray();
+            }
+        }
         catch
         {
             CryptographicOperations.ZeroMemory(fileKey);
@@ -46,12 +84,13 @@ public sealed partial class CistaNasV8SigningIdentityClient
         }
         finally { CryptographicOperations.ZeroMemory(groupKey); }
         return PrepareAsync(login, file, saveId, expectedGeneration, plaintext, length, chunkSize,
-            dek, fileKey, loginLifetime, ct);
+            dek, fileKey, loginLifetime, ct, nameRecord, signingSecret);
     }
 
     private async Task<OwnerFileSaveDraft> PrepareAsync(V8OwnerVolumesSession login, V8FileDekContext file,
         Guid saveId, long expectedGeneration, Stream plaintext, long length, int chunkSize,
-        V8FileDekRecord dek, byte[] fileKey, CancellationToken loginLifetime, CancellationToken ct)
+        V8FileDekRecord dek, byte[] fileKey, CancellationToken loginLifetime, CancellationToken ct,
+        V8AuthenticatedNamespaceRecord? nameRecord, byte[]? signingSecret)
     {
         try
         {
@@ -94,10 +133,15 @@ public sealed partial class CistaNasV8SigningIdentityClient
                 byte[] opaque = E2eeCrypto.EncryptChunk(clearLayout, fileKey, int.MaxValue, [],
                     isFirstChunk: false, algorithm: "chacha20-poly1305");
                 token.ThrowIfCancellationRequested();
-                return PrepareOwnerFileSave(login, file, saveId, expectedGeneration, opaque, dek, ciphertext);
+                var draft = PrepareOwnerFileSave(login, file, saveId, expectedGeneration, opaque, dek, ciphertext);
+                return nameRecord is null ? draft : draft.WithLocalSignature(signingSecret!, token, nameRecord);
             }
             finally { CryptographicOperations.ZeroMemory(clearLayout); }
         }
-        finally { CryptographicOperations.ZeroMemory(fileKey); }
+        finally
+        {
+            CryptographicOperations.ZeroMemory(fileKey);
+            if (signingSecret is not null) CryptographicOperations.ZeroMemory(signingSecret);
+        }
     }
 }
