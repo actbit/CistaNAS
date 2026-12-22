@@ -219,6 +219,9 @@ jobs:
             test "$x" -lt 90
             sleep 1
           done
+          setup_status=$(python3 -c 'import json,os; print(json.dumps({"username":"admin","password":os.environ["QA_ACCOUNT"]}))' | curl -sS --max-time 10 --cacert "$state/ca.pem" -o "$state/setup.json" -w '%{http_code}' -H 'Content-Type: application/json' --data-binary @- https://localhost:25443/api/v1/auth/setup)
+          case "$setup_status" in 200|201|204|409) ;; *) echo "Isolated auth setup failed: HTTP $setup_status"; exit 1 ;; esac
+          rm "$state/setup.json"
           for x in {1..100}; do
             if adb get-state 2>/dev/null | grep -qx device; then break; fi
             if ! kill -0 "$emulator_pid" 2>/dev/null || [ "$x" = 100 ]; then
