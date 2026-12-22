@@ -31,6 +31,13 @@ public partial class V8ReceivedSharesWindow : Window
     public V8ReceivedSharesWindow()
     {
         InitializeComponent();
+        PreviewVideo.VerifiedMp4Only = true;
+        PreviewVideo.PlaybackError += _ =>
+        {
+            if (!Current || _previewVideo is null) return;
+            ClearPreview();
+            PreviewStatus.Text = "動画を再生できません。形式と接続を確認してください。";
+        };
         _stop = _dismissed.Token;
         foreach (var field in new[] { Deployment, SelfId, SelfFingerprint, SlotId })
             field.PropertyChanged += (_, args) =>

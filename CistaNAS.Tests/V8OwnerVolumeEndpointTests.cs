@@ -921,6 +921,8 @@ public sealed partial class V8OwnerVolumeEndpointTests
                     await ReadExactAsync(recipientFiles, recipientFile, file, 2, key, second);
                     bool nativeFixture = Environment.GetEnvironmentVariable("CISTANAS_V8_NATIVE_RECIPIENT_FIXTURE") == "1";
                     var imageFile = new V8FileDekContext(deployment, volume, Guid.NewGuid(), 1);
+                    var videoFile = new V8FileDekContext(deployment, volume, Guid.NewGuid(), 1);
+                    string? mp4Fixture = Environment.GetEnvironmentVariable("CISTANAS_V8_MP4_FIXTURE");
                     // Publish the PNG before capturing the canonical catalog revision for the
                     // later multi-login fixture. A real extra file commit advances that revision.
                     if (nativeFixture)
@@ -938,6 +940,19 @@ public sealed partial class V8OwnerVolumeEndpointTests
                             var imageConfirmed = await typedOwner.ConfirmOwnerFileSaveAsync(ownerBinding, imageSave, loginLifetime.Token);
                             var imageProof = typedOwner.SignConfirmedOwnerFileMetadata(ownerBinding, imageConfirmed, ownerCommunication, loginLifetime.Token);
                             await typedOwner.PublishConfirmedOwnerFileProofAsync(ownerBinding, imageConfirmed, imageProof, loginLifetime.Token);
+                        }
+                        if (mp4Fixture is not null)
+                        {
+                            using var clip = File.OpenRead(mp4Fixture);
+                            await CistaNAS.Client.Services.V8SelfContainedMp4.VerifyAsync(clip, loginLifetime.Token);
+                            var save = await typedOwner.PrepareOwnerFileFromStreamAsync(ownerBinding, typedRead,
+                                videoFile, Guid.NewGuid(), 0, clip, clip.Length, password, loginLifetime.Token);
+                            await typedOwner.BeginOwnerFileSaveAsync(ownerBinding, save, loginLifetime.Token);
+                            for (int i = 0; i < save.ChunkCount; i++)
+                                await typedOwner.StageOwnerFileChunkAsync(ownerBinding, save, i, loginLifetime.Token);
+                            var confirmed = await typedOwner.ConfirmOwnerFileSaveAsync(ownerBinding, save, loginLifetime.Token);
+                            var videoProof = typedOwner.SignConfirmedOwnerFileMetadata(ownerBinding, confirmed, ownerCommunication, loginLifetime.Token);
+                            await typedOwner.PublishConfirmedOwnerFileProofAsync(ownerBinding, confirmed, videoProof, loginLifetime.Token);
                         }
                     }
                     await using var services = app.Services.CreateAsyncScope();
@@ -1067,7 +1082,7 @@ public sealed partial class V8OwnerVolumeEndpointTests
                                     new CistaNAS.Client.ViewModels.DesktopV8ReceiverSession(
                                         inlineSession, inlineIdentity, loginLifetime.Token), slotId, volume, ownerEnrollment.Card,
                                     file.FileId, System.Text.Encoding.UTF8.GetString(slotPassword), System.Text.Encoding.UTF8.GetString(second),
-                                    inlineObserved.ChunkRequests.ToArray, imageFile.FileId);
+                                    inlineObserved.ChunkRequests.ToArray, imageFile.FileId, mp4Fixture is null ? null : videoFile.FileId);
                                 await NativeV8OwnerShareFixture.RunAsync(ownerWindow, origin, ownerToken, NewHandler,
                                     ownerEnrollment.Card, receiverEnrollment.Card, volume, ownerUiSlot,
                                     System.Text.Encoding.UTF8.GetString(password), System.Text.Encoding.UTF8.GetString(ownerCommunication));

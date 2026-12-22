@@ -1,5 +1,6 @@
 <Window xmlns="https://github.com/avaloniaui"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        xmlns:local="using:CistaNAS.Client.Views"
         x:Class="CistaNAS.Client.Views.V8ReceivedSharesWindow"
         Title="V8 受信ボリューム" Width="780" Height="720"
         WindowStartupLocation="CenterOwner">
@@ -24,7 +25,7 @@
             <TextBlock x:Name="Status" TextWrapping="Wrap" />
             <SelectableTextBlock x:Name="VerifiedSummary" TextWrapping="Wrap" />
             <StackPanel x:Name="FilePanel" IsVisible="False" Spacing="8">
-                <TextBlock TextWrapping="Wrap" Text="ファイル候補を選び、受け取りパスワードを入力すると、所有者署名を確認した世代を表示できます (UTF-8 64 KiB、PNG/JPEG 8 MiB まで)。書き込みやマウントはできません。" />
+                <TextBlock TextWrapping="Wrap" Text="ファイル候補を選び、受け取りパスワードを入力すると、所有者署名を確認した世代を表示できます (UTF-8 64 KiB、PNG/JPEG 8 MiB まで)。動画は自己完結した MP4 (H.264/AAC) のみ対応します。書き込みやマウントはできません。" />
                 <StackPanel Orientation="Horizontal" Spacing="8">
                     <Button Content="共有ファイル候補を表示" Click="FilesClick" />
                     <Button x:Name="NextFilePage" Content="次のファイルページ" Click="NextFileClick" IsEnabled="False" />
@@ -35,6 +36,7 @@
                 <StackPanel Orientation="Horizontal" Spacing="8">
                     <Button x:Name="OpenPreview" Content="署名を照合してテキストを開く" Click="OpenPreviewClick" IsEnabled="False" />
                     <Button x:Name="OpenImage" Content="署名を照合して画像を開く" Click="OpenImageClick" IsEnabled="False" />
+                    <Button x:Name="OpenVideo" Content="MP4を開く" Click="OpenVideoClick" IsEnabled="False" />
                     <Button x:Name="DismissPreview" Content="表示を消す" Click="DismissPreviewClick" IsEnabled="False" />
                 </StackPanel>
                 <TextBlock x:Name="PreviewStatus" TextWrapping="Wrap" />
@@ -44,6 +46,14 @@
                         <Image x:Name="PreviewImage" IsVisible="False" Stretch="Uniform" MaxHeight="250" />
                     </StackPanel>
                 </ScrollViewer>
+                <StackPanel x:Name="VideoPanel" IsVisible="False" Spacing="8">
+                    <local:VideoPreview x:Name="PreviewVideo" Height="220" />
+                    <StackPanel Orientation="Horizontal" Spacing="8">
+                        <Button Content="再生 / 一時停止" Click="ToggleVideoClick" />
+                        <Button Content="10秒戻る" Click="VideoBackClick" />
+                        <Button Content="10秒進む" Click="VideoForwardClick" />
+                    </StackPanel>
+                </StackPanel>
             </StackPanel>
         </StackPanel>
     </ScrollViewer>
