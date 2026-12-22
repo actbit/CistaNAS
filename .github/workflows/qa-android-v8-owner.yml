@@ -147,7 +147,7 @@ jobs:
                       await Wait(() => landing.HasV8OwnerVolumes && !landing.IsBusy);
                       static void Click(Control host, string caption)
                       {
-                          var button = host.GetVisualDescendants().OfType<Button>().Single(b => Equals(b.Content, caption));
+                          var button = host.GetVisualDescendants().OfType<Avalonia.Controls.Button>().Single(b => Equals(b.Content, caption));
                           button.BringIntoView();
                           Check(button.IsEffectivelyVisible && button.IsEffectivelyEnabled);
                           new ButtonAutomationPeer(button).Invoke();
