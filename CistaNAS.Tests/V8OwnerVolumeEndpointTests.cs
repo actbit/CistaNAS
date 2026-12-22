@@ -716,15 +716,17 @@ public sealed partial class V8OwnerVolumeEndpointTests
                         Assert.Equal(new CistaNasV8SigningIdentityClient.OwnerFileSaveReceipt(previous + 1, false),
                             await saveClient.CommitOwnerFileSaveAsync(localScope, draft, loginLifetime.Token));
                     }
-                    Assert.Equal(new CistaNasV8SigningIdentityClient.OwnerFileSaveReceipt(previous + 1, true),
-                        await saveClient.CommitOwnerFileSaveAsync(localScope, draft, loginLifetime.Token));
+                    var confirmed = await saveClient.ConfirmOwnerFileSaveAsync(localScope, draft, loginLifetime.Token);
+                    Assert.Equal(new CistaNasV8SigningIdentityClient.OwnerFileSaveReceipt(previous + 1, true), confirmed.Receipt);
                     if (previous == 1 && alternate is null)
                     {
-                        // Locally prepared plan bytes, not a descriptor fetched from the server.
-                        publishedSecondMetadata = plan.EncryptedMetadata.ToArray();
-                        publishedSecondProof = V8CommunicationIdentity.SignFileProof(ownerCommunication,
-                            ownerEnrollment.Salt, ownerEnrollment.DerivationVersion, deployment, ownerPin,
-                            new(targetFile, previous + 1), publishedSecondMetadata);
+                        Assert.Throws<ArgumentException>(() => saveClient.SignConfirmedOwnerFileMetadata(rebound, confirmed,
+                            ownerCommunication, loginLifetime.Token));
+                        var signedFile = saveClient.SignConfirmedOwnerFileMetadata(localScope, confirmed,
+                            ownerCommunication, loginLifetime.Token);
+                        publishedSecondMetadata = signedFile.EncryptedMetadata;
+                        publishedSecondProof = signedFile.Proof;
+                        Assert.Equal(plan.EncryptedMetadata, publishedSecondMetadata);
                     }
 
                     async Task StageAsync(string path, byte[] body, HttpStatusCode status)
