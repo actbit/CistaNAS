@@ -62,8 +62,7 @@ public partial class V8ReceivedSharesWindow
         ClearPreview();
         NamespacePassword.Text = "";
         PreviewPassword.IsEnabled = OpenPreview.IsEnabled = FileRows.SelectedItem is FileRow;
-        OpenImage.IsEnabled = FileRows.SelectedItem is FileRow;
-        OpenVideo.IsEnabled = FileRows.SelectedItem is FileRow { VerifiedName: null };
+        OpenImage.IsEnabled = OpenVideo.IsEnabled = FileRows.SelectedItem is FileRow { VerifiedName: null };
     }
 
     private void DismissPreviewClick(object? sender, RoutedEventArgs e) => ClearPreview();
@@ -152,7 +151,7 @@ public partial class V8ReceivedSharesWindow
             ClearPreview();
             _previewOperation = stop;
             if (pass.Length == 0) throw new InvalidDataException();
-            if (selected.VerifiedName is not null && kind is PreviewKind.Video) return;
+            if (selected.VerifiedName is not null && kind is not PreviewKind.Text) return;
             var reader = (selected.VerifiedName is { } named
                 ? await model.OpenCertifiedNamedVolumeFileAsync(volume, owner, named, selected.CatalogRevision, pass, stop.Token)
                 : await model.OpenCertifiedVolumeFileAsync(volume, owner, selected.Hint, pass, stop.Token))
