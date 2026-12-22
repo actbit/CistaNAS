@@ -48,7 +48,7 @@ static void CreateTls(string path)
     var san=new SubjectAlternativeNameBuilder();
     san.AddDnsName("localhost"); san.AddIpAddress(System.Net.IPAddress.Loopback);
     leafReq.CertificateExtensions.Add(san.Build());
-    using var bare=leafReq.Create(ca,start,end,RandomNumberGenerator.GetBytes(16));
+    using var bare=leafReq.Create(ca,start.AddMinutes(1),end.AddMinutes(-1),RandomNumberGenerator.GetBytes(16));
     using var tls=bare.CopyWithPrivateKey(tlsKey);
     File.WriteAllText(Path.Combine(path,"ca.pem"),PemEncoding.WriteString("CERTIFICATE",ca.RawData));
     File.WriteAllBytes(Path.Combine(path,"cert.pfx"),tls.Export(X509ContentType.Pfx,Environment.GetEnvironmentVariable("QA_PFX")));
