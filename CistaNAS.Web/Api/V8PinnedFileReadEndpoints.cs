@@ -1,4 +1,6 @@
 using System.Globalization;
+using System.Text.Json;
+using System.Text.Json.Serialization;
 using CistaNAS.Shared.Crypto.V8;
 using CistaNAS.Web.Identity;
 using CistaNAS.Web.Services.V8;
@@ -13,6 +15,14 @@ namespace CistaNAS.Web.Api;
 internal static class V8PinnedFileReadEndpoints
 {
     internal sealed record ChunkDeclaration(int Ordinal, int CiphertextLength, string CiphertextSha256);
+    private const int MaxFileProofBytes = 8192;
+    private static readonly JsonSerializerOptions ProofJson = new(JsonSerializerDefaults.Web)
+    {
+        MaxDepth = 9, PropertyNameCaseInsensitive = false,
+        UnmappedMemberHandling = JsonUnmappedMemberHandling.Disallow, AllowDuplicateProperties = false,
+    };
+
+    internal sealed record OwnerProofReply(V8ConferredFileProof Proof, byte[] EncryptedMetadata);
     internal sealed record Descriptor(V8PinnedReadScope Scope, byte[] EncryptedMetadata,
         V8FileDekRecord Dek, ChunkDeclaration[] Chunks);
 
@@ -53,6 +63,48 @@ internal static class V8PinnedFileReadEndpoints
         routes.MapGet("/receiver-slots/{slotId:guid}" + file + "/chunks/{ordinal:int}", (Guid slotId, Guid volumeId,
                 Guid fileId, int epoch, long generation, int ordinal, HttpContext ctx, UserManager<ApplicationUser> users, AppDbContext db) =>
             ReadAsync(ctx, users, db, new(deploymentId, volumeId, fileId, epoch), generation, slotId, ordinal));
+
+        routes.MapPut("/owner" + file + "/owner-proof", async (Guid volumeId, Guid fileId, int epoch, long generation,
+            HttpContext ctx, UserManager<ApplicationUser> users, AppDbContext db) =>
+        {
+            ctx.Response.Headers.CacheControl = "no-store";
+            if (!ctx.Request.IsHttps) return Results.BadRequest();
+            var account = await V8SigningIdentityEndpoints.ResolveCurrentAccountAsync(users, ctx);
+            if (account is null) return Results.Unauthorized();
+            if (!ctx.Request.HasJsonContentType() || ctx.Request.ContentLength is > MaxFileProofBytes)
+                return Results.BadRequest();
+            var body = new byte[MaxFileProofBytes + 1];
+            int length = await ctx.Request.Body.ReadAtLeastAsync(body, body.Length, false, ctx.RequestAborted);
+            if (length is < 1 or > MaxFileProofBytes) return Results.BadRequest();
+            V8ConferredFileProof? proof;
+            try { proof = JsonSerializer.Deserialize<V8ConferredFileProof>(body.AsSpan(0, length), ProofJson); }
+            catch (JsonException) { return Results.BadRequest(); }
+            if (proof is null) return Results.BadRequest();
+            var store = new V8FileDescriptorStore(db);
+            return (await store.StoreOwnerProofAsync(new(deploymentId, volumeId, fileId, epoch), generation,
+                account.Id, proof, ctx.RequestAborted)) switch
+            {
+                V8DescriptorWriteResult.Written or V8DescriptorWriteResult.AlreadyWritten => Results.NoContent(),
+                V8DescriptorWriteResult.Invalid => Results.BadRequest(),
+                V8DescriptorWriteResult.Conflict => Results.Conflict(),
+                _ => Results.NotFound(),
+            };
+        });
+
+        routes.MapGet("/receiver-slots/{slotId:guid}" + file + "/owner-proof", async (Guid slotId,
+            Guid volumeId, Guid fileId, int epoch, long generation, HttpContext ctx,
+            UserManager<ApplicationUser> users, AppDbContext db) =>
+        {
+            ctx.Response.Headers.CacheControl = "no-store";
+            if (!ctx.Request.IsHttps) return Results.BadRequest();
+            var account = await V8SigningIdentityEndpoints.ResolveCurrentAccountAsync(users, ctx);
+            if (account is null) return Results.Unauthorized();
+            var selected = await new V8RecipientFileReadService(db, storage).DescribeAsync(
+                new(deploymentId, volumeId, fileId, epoch), account.Id, slotId, generation, ctx.RequestAborted);
+            return selected?.OwnerProof is { } proof
+                ? Results.Ok(new OwnerProofReply(proof, selected.EncryptedMetadata))
+                : Results.NotFound();
+        });
 
         async Task<IResult> ReadAsync(HttpContext ctx, UserManager<ApplicationUser> users, AppDbContext db,
             V8FileDekContext scope, long generation, Guid? slotId, int? ordinal)

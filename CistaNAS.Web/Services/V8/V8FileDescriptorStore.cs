@@ -6,7 +6,7 @@ using Microsoft.EntityFrameworkCore;
 namespace CistaNAS.Web.Services.V8;
 
 internal enum V8DescriptorWriteResult { Written, AlreadyWritten, Denied, Conflict, Invalid }
-internal sealed record V8FileDescriptor(long Generation, byte[] EncryptedMetadata, V8FileDekRecord Dek, V8StagedObjectManifest? Manifest);
+internal sealed record V8FileDescriptor(long Generation, byte[] EncryptedMetadata, V8FileDekRecord Dek, V8StagedObjectManifest? Manifest, V8ConferredFileProof? OwnerProof = null);
 
 /// <summary>Dormant owner-only V8 catalog. Scope and owner must be obtained from trusted server context.</summary>
 internal sealed class V8FileDescriptorStore(AppDbContext db)
@@ -53,6 +53,40 @@ internal sealed class V8FileDescriptorStore(AppDbContext db)
         var row = candidates[0];
         return V8CommittedDescriptorValidation.Validate(scope, row.OwnerId, expectedGeneration,
             row.File, row.SaveId, row.IntentSha256);
+    }
+
+    internal async Task<V8DescriptorWriteResult> StoreOwnerProofAsync(V8FileDekContext scope, long generation,
+        string authenticatedOwner, V8ConferredFileProof proof, CancellationToken ct)
+    {
+        if (!ValidScope(scope, authenticatedOwner) || generation < 1 || proof.Scope != new V8PinnedReadScope(scope, generation)
+            || proof.OwnerId != authenticatedOwner || proof.Signature is not { Length: 3309 }
+            || proof.EncryptedMetadataSha256 is not { Length: 32 })
+            return V8DescriptorWriteResult.Invalid;
+        var owned = proof with { Signature = proof.Signature.ToArray(), EncryptedMetadataSha256 = proof.EncryptedMetadataSha256.ToArray() };
+        RequireStandalone();
+        await using var tx = await db.Database.BeginTransactionAsync(ct);
+        var authority = await LockAuthorityAsync(scope, authenticatedOwner, ct);
+        if (authority != V8DescriptorWriteResult.Written) return authority;
+        var committed = await ReadCommittedOwnAsync(scope, authenticatedOwner, generation, ct);
+        if (committed is null) return V8DescriptorWriteResult.Conflict;
+        var row = await db.V8SigningIdentities.AsNoTracking().SingleOrDefaultAsync(
+            x => x.DeploymentId == scope.DeploymentId && x.UserId == authenticatedOwner, ct);
+        if (row is null) return V8DescriptorWriteResult.Denied;
+        var card = new V8ContactIdentityCard(row.DeploymentId, row.UserId, row.SigningPublicKey, row.Fingerprint);
+        var enrollment = new V8IdentityEnrollment(card, row.DerivationVersion, row.Salt, row.EnrollmentSignature);
+        if (!V8IdentityEnrollmentProof.Verify(enrollment, scope.DeploymentId, authenticatedOwner)
+            || V8ConferredFileVerification.VerifyMetadata(owned.Scope, new(authenticatedOwner, row.Fingerprint),
+                card, owned, committed.EncryptedMetadata) is null)
+            return V8DescriptorWriteResult.Invalid;
+        if (committed.OwnerProof is { } prior)
+            return prior.Signature.AsSpan().SequenceEqual(owned.Signature)
+                ? V8DescriptorWriteResult.AlreadyWritten : V8DescriptorWriteResult.Conflict;
+        int updated = await File(scope).Where(x => x.KeyEpoch == scope.KeyEpoch
+            && x.Generation == generation && x.OwnerProofSignature == null)
+            .ExecuteUpdateAsync(set => set.SetProperty(x => x.OwnerProofSignature, owned.Signature), ct);
+        if (updated != 1) return V8DescriptorWriteResult.Conflict;
+        await tx.CommitAsync(ct);
+        return V8DescriptorWriteResult.Written;
     }
 
     internal Task<V8DescriptorWriteResult> WriteOwnAsync(V8FileDekContext scope, string authenticatedOwner,
@@ -176,6 +210,7 @@ internal sealed class V8FileDescriptorStore(AppDbContext db)
             if (await file.Where(r => r.Generation == expectedGeneration && r.KeyEpoch == scope.KeyEpoch)
                 .ExecuteUpdateAsync(u => u.SetProperty(r => r.Generation, nextGeneration)
                     .SetProperty(r => r.EncryptedMetadata, encryptedMetadata)
+                    .SetProperty(r => r.OwnerProofSignature, (byte[]?)null)
                     .SetProperty(r => r.DekFormat, dek.Format)
                     .SetProperty(r => r.EncodedDek, dek.EncodedEnvelope)
                     .SetProperty(r => r.ObjectManifest, manifest), ct) != 1)

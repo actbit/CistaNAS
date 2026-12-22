@@ -352,6 +352,10 @@ namespace CistaNAS.Web.Migrations.Sqlite.Migrations
                         .HasMaxLength(1024)
                         .HasColumnType("BLOB");
 
+                    b.Property<byte[]>("OwnerProofSignature")
+                        .HasMaxLength(3309)
+                        .HasColumnType("BLOB");
+
                     b.HasKey("DeploymentId", "VolumeId", "FileId");
 
                     b.ToTable("V8FileDescriptors", (string)null);

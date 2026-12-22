@@ -162,6 +162,32 @@ public sealed partial class CistaNasV8SigningIdentityClient
         return new(proof, plan.EncryptedMetadata);
     }
 
+    internal async Task PublishConfirmedOwnerFileProofAsync(V8OwnerVolumesSession login,
+        ConfirmedOwnerFileSave confirmed, SignedOwnerFileMetadata signed, CancellationToken loginLifetime,
+        CancellationToken ct = default)
+    {
+        ArgumentNullException.ThrowIfNull(confirmed);
+        ArgumentNullException.ThrowIfNull(signed);
+        CheckOwnerSave(login, confirmed.Draft, loginLifetime);
+        var file = confirmed.Draft.File;
+        if (signed.Proof.Scope != new V8PinnedReadScope(file, confirmed.Receipt.Generation)
+            || signed.Proof.OwnerId != login.OwnerId || signed.Proof.Signature?.Length != 3309
+            || signed.Proof.EncryptedMetadataSha256?.Length != 32)
+            throw new ArgumentException("The V8 file proof is not for this acknowledged owner save.");
+        using var linked = CancellationTokenSource.CreateLinkedTokenSource(loginLifetime, ct);
+        linked.Token.ThrowIfCancellationRequested();
+        using var deadline = ReceiverDeadline(linked.Token);
+        string route = FormattableString.Invariant(
+            $"{OwnerVolumesPath}{file.VolumeId:D}/files/{file.FileId:D}/owner-proof?epoch={file.KeyEpoch}&generation={confirmed.Receipt.Generation}");
+        using var request = CreateRequest(HttpMethod.Put, route);
+        request.Content = new ByteArrayContent(JsonSerializer.SerializeToUtf8Bytes(signed.Proof, OwnerVolumeJson));
+        request.Content.Headers.ContentType = new("application/json");
+        using var response = await _http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead,
+            deadline.Token).ConfigureAwait(false);
+        RequireOwnerSaveResponse(response, HttpStatusCode.NoContent);
+        deadline.Token.ThrowIfCancellationRequested();
+    }
+
     private async Task SendOwnerSaveWriteAsync(V8OwnerVolumesSession login, OwnerFileSaveDraft draft,
         int? ordinal, CancellationToken loginLifetime, CancellationToken ct)
     {

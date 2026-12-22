@@ -361,6 +361,10 @@ namespace CistaNAS.Web.Migrations.PostgreSql.Migrations
                         .HasMaxLength(1024)
                         .HasColumnType("bytea");
 
+                    b.Property<byte[]>("OwnerProofSignature")
+                        .HasMaxLength(3309)
+                        .HasColumnType("bytea");
+
                     b.HasKey("DeploymentId", "VolumeId", "FileId");
 
                     b.ToTable("V8FileDescriptors", (string)null);
