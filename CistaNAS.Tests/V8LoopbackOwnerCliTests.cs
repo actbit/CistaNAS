@@ -331,7 +331,8 @@ public sealed class V8LoopbackOwnerCliTests
             // Reopen the independently copied and verified prior export for the old full
             // plaintext. This does not touch the original DB or object store.
             dbPath = Path.Combine(exports, "prior", V8QuiescedLocalPair.DatabaseFile);
-            storage = new LocalStorageProvider(Path.Combine(exports, "prior", V8QuiescedLocalPair.ObjectsDirectory));
+            storage = new LocalStorageProvider(Path.Combine(exports, "prior", V8QuiescedLocalPair.ObjectsDirectory),
+                enableImmutableCreate: true);
             await using (var reopened = BuildHttps(writes: false))
             {
                 await reopened.StartAsync();
