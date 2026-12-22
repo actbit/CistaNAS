@@ -32,6 +32,8 @@ public sealed partial class CistaNasV8SigningIdentityClient
     private sealed record FileSaveChunk(int Ordinal, int Length, byte[] Sha256);
     private sealed record FileSaveCommit(FileSavePlan Plan, FileSaveChunk[] Chunks);
     internal sealed record OwnerFileSaveReceipt([property: JsonRequired] long Generation, [property: JsonRequired] bool Replay);
+    internal sealed record ConfirmedOwnerFileSave(OwnerFileSaveDraft Draft, OwnerFileSaveReceipt Receipt);
+    internal sealed record SignedOwnerFileMetadata(V8ConferredFileProof Proof, byte[] EncryptedMetadata);
 
     /// <summary>Retains only owned ciphertext and the exact request bodies for explicit retries.
     /// Never use across a re-login, different origin or a newer file generation.</summary>
@@ -128,6 +130,36 @@ public sealed partial class CistaNasV8SigningIdentityClient
         if (receipt.Generation != draft.ExpectedGeneration + 1)
             throw new InvalidDataException("The V8 save receipt does not match the expected generation.");
         return receipt;
+    }
+
+    // This operation never trusts a caller-provided descriptor to certify a save. The
+    // validated receipt comes from idempotent commit of the original exact draft.
+    internal async Task<ConfirmedOwnerFileSave> ConfirmOwnerFileSaveAsync(V8OwnerVolumesSession login,
+        OwnerFileSaveDraft draft, CancellationToken loginLifetime, CancellationToken ct = default)
+    {
+        var receipt = await CommitOwnerFileSaveAsync(login, draft, loginLifetime, ct).ConfigureAwait(false);
+        return new(draft, receipt);
+    }
+
+    internal SignedOwnerFileMetadata SignConfirmedOwnerFileMetadata(V8OwnerVolumesSession login,
+        ConfirmedOwnerFileSave confirmed, ReadOnlySpan<byte> communicationPassphrase, CancellationToken loginLifetime)
+    {
+        ArgumentNullException.ThrowIfNull(confirmed);
+        CheckOwnerSave(login, confirmed.Draft, loginLifetime);
+        loginLifetime.ThrowIfCancellationRequested();
+        if (confirmed.Receipt.Generation != confirmed.Draft.ExpectedGeneration + 1)
+            throw new InvalidDataException("The confirmed generation does not match this save.");
+        // Admission() contains the locally frozen bytes this exact operation sent. It
+        // cannot be replaced with metadata fetched later from the server.
+        using var admission = confirmed.Draft.Admission();
+        var encoded = admission.ReadAsStream();
+        var plan = JsonSerializer.Deserialize<FileSavePlan>(encoded, OwnerVolumeJson)
+            ?? throw new InvalidDataException("Missing local confirmed V8 save plan.");
+        var proof = V8CommunicationIdentity.SignFileProof(communicationPassphrase, login.SigningSalt,
+            login.SigningDerivationVersion, login.DeploymentId, login.Pin,
+            new(confirmed.Draft.File, confirmed.Receipt.Generation), plan.EncryptedMetadata);
+        loginLifetime.ThrowIfCancellationRequested();
+        return new(proof, plan.EncryptedMetadata);
     }
 
     private async Task SendOwnerSaveWriteAsync(V8OwnerVolumesSession login, OwnerFileSaveDraft draft,

@@ -65,6 +65,33 @@ public sealed partial class CistaNasV8SigningIdentityClient
         return page;
     }
 
+    /// <summary>Shared recipient opening from an independently supplied owner proof and expected
+    /// file generation. A hint cannot supply trusted coordinates, and this method does not decide freshness.</summary>
+    internal Task<V8PinnedFileReader> OpenOwnerSignedRecipientFileAsync(V8ReceiverSlotsSession login,
+        V8ReceivedKey received, V8ReceivedFileHint selected, V8PinnedReadScope independentlyVerifiedScope,
+        V8ConferredFileProof proof, ReadOnlyMemory<byte> candidateEncryptedMetadata, ReadOnlySpan<byte> slotPassphrase,
+        CancellationToken loginLifetime, CancellationToken ct = default)
+    {
+        RequireReceiverScope(login);
+        ArgumentNullException.ThrowIfNull(received);
+        ArgumentNullException.ThrowIfNull(selected);
+        if (!ReferenceEquals(received.Login, login) || independentlyVerifiedScope?.File is not { } file
+            || file.DeploymentId != login.DeploymentId || file.VolumeId != received.VolumeId
+            || file.KeyEpoch != received.KeyEpoch || file.FileId != selected.FileId
+            || independentlyVerifiedScope.ContentGeneration != selected.ContentGeneration)
+            throw new ArgumentException("The owner proof does not match this recipient slot and selected generation.");
+        ct.ThrowIfCancellationRequested();
+        loginLifetime.ThrowIfCancellationRequested();
+        // ReadReceivedKeyAsync already checked this public key against the independent owner pin
+        // and authorized recipient policy. Never use one supplied by the candidate proof.
+        var owner = V8ContactIdentity.CreateCard(login.DeploymentId, received.Expected.OwnerId, received.OwnerSigningKey);
+        byte[] verified = V8ConferredFileVerification.VerifyMetadata(independentlyVerifiedScope,
+            new(owner.UserId, owner.Fingerprint), owner, proof, candidateEncryptedMetadata.Span)
+            ?? throw new InvalidDataException("The V8 file proof or encrypted metadata did not authenticate.");
+        return OpenSelectedRecipientFileAsync(login, received, selected, independentlyVerifiedScope,
+            verified, slotPassphrase, loginLifetime, ct);
+    }
+
     internal Task<V8PinnedFileReader> OpenSelectedRecipientFileAsync(V8ReceiverSlotsSession login,
         V8ReceivedKey received, V8ReceivedFileHint selected, V8PinnedReadScope independentlyVerifiedScope,
         ReadOnlyMemory<byte> verifiedEncryptedMetadata, ReadOnlySpan<byte> slotPassphrase,
