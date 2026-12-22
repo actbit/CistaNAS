@@ -178,11 +178,12 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           ffmpeg -hide_banner -loglevel error -y -i $land -vf transpose=cclock -an -c:v libx264 -pix_fmt yuv420p -movflags +faststart $portrait
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          ffmpeg -hide_banner -loglevel error -y -i $land -c copy -metadata:s:v:0 rotate=90 -movflags +faststart $tagged
+          ffmpeg -hide_banner -loglevel error -y -display_rotation:v:0 90 -i $land -c copy -movflags +faststart $tagged
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          $baseFrames=(ffprobe -v error -select_streams v:0 -show_entries stream=width,height:stream_side_data=rotation -of json $portrait | Out-String | ConvertFrom-Json).streams[0]
-          $tagFrames=(ffprobe -v error -select_streams v:0 -show_entries stream=width,height:stream_side_data=rotation -of json $tagged | Out-String | ConvertFrom-Json).streams[0]
-          if ($baseFrames.width -ne 90 -or $baseFrames.height -ne 160 -or $baseFrames.side_data_list.rotation -or $tagFrames.width -ne 160 -or $tagFrames.height -ne 90 -or $tagFrames.side_data_list[0].rotation -ne 90) { throw 'Wrong synthetic orientation controls' }
+          $baseFrames=(ffprobe -v error -select_streams v:0 -show_entries 'stream=width,height:stream_side_data=rotation' -of json $portrait | Out-String | ConvertFrom-Json).streams[0]
+          $tagFrames=(ffprobe -v error -select_streams v:0 -show_entries 'stream=width,height:stream_side_data=rotation' -of json $tagged | Out-String | ConvertFrom-Json).streams[0]
+          if ($baseFrames.width -ne 90 -or $baseFrames.height -ne 160 -or $baseFrames.side_data_list.rotation -or $tagFrames.width -ne 160 -or $tagFrames.height -ne 90 -or -not (@($tagFrames.side_data_list | ForEach-Object { $_.rotation }) -contains 90)) { throw 'Wrong synthetic orientation controls' }
+          Write-Output 'MEDIA_228_FIXTURE_ORIENTATION_CONTROL_VERIFIED'
           dotnet build CistaNAS.Viewer.SmokeTests -c Release
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $outputs=@()
