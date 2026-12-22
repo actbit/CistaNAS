@@ -9,6 +9,21 @@ namespace CistaNAS.Fuse.Tests;
 [Collection("Linux kernel mounts")]
 public sealed class RealV8FuseCoordinatorKernelTests
 {
+    [Fact]
+    public async Task QualifyCallbackTableWithoutMounting()
+    {
+        if (Environment.GetEnvironmentVariable("CISTANAS_QA_EXACT_FUSE_BRIDGE") is not { Length: > 0 } bridge) return;
+        if (!OperatingSystem.IsLinux()) throw new PlatformNotSupportedException();
+        await using var adapter = new V8FuseFixtureBackend("/unused-native-no-mount-qa", () => null,
+            (_, _) => throw new InvalidOperationException("Qualification must not call filesystem operations."));
+        using var operations = new LinuxE2eeFuseOperations(adapter, directIo: true);
+        bool seen = false;
+        int result = global::FuseDotNet.Fuse.RunHeaderDerivedReadOnly(operations, bridge,
+            "/unused-native-no-mount-qa", -1, () => { seen = true; Console.Error.WriteLine("FUSE_ABI managed-callback"); });
+        Assert.Equal(0, result);
+        Assert.True(seen);
+    }
+
     [KernelFuseFact]
     [Trait("Category", "RequiresKernelFuse")]
     public async Task V8WriteCoordinatorThroughKernelCreateCommitReplayOverwriteAndRemount()
