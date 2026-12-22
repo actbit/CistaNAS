@@ -21,10 +21,10 @@ jobs:
         run: |
           set -euo pipefail
           test "$(git rev-parse HEAD)" = "02cb9ddd8f592952fa5e3b344a855fbef95684fb"
-          python3 - <<'PY'
+          PYTHONUTF8=1 python3 - <<'PY'
           from pathlib import Path
           p=Path('CistaNAS.Tests/MobileServerProfilesTests.cs')
-          s=p.read_text()
+          s=p.read_text(encoding='utf-8')
           marker='    private sealed class Handler('
           assert s.count(marker)==1
           add=r'''
@@ -147,6 +147,6 @@ jobs:
                   Assert.Equal("https://127.0.0.1:25443",vm.ServerUrl);
               }
           '''
-          p.write_text(s.replace(marker,add+'\n'+marker))
+          p.write_text(s.replace(marker,add+'\n'+marker),encoding='utf-8')
           PY
           dotnet test CistaNAS.Tests/CistaNAS.Tests.csproj -c Release -m:1 -p:BuildInParallel=false --filter FullyQualifiedName~MobileServerProfilesTests --logger "console;verbosity=normal"
