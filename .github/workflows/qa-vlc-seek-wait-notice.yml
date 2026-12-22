@@ -1,0 +1,549 @@
+name: Private native seek wait indicator
+on:
+  push:
+    branches: [qa/dot-vlc-seek-wait-notice]
+    paths: ['.github/workflows/qa-vlc-seek-wait-notice.yml']
+permissions:
+  contents: read
+jobs:
+  native:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 3392e7ec0bb4e6fb03a33e726f857deae74c82b8
+          persist-credentials: false
+      - uses: actions/setup-dotnet@a98b56852c35b8e3190ac28c8c2271da59106c68
+        with:
+          global-json-file: global.json
+      - name: Existing standard playback dependencies only
+        run: sudo apt-get update -qq && sudo apt-get install -y xvfb libgtk-3-0t64 ffmpeg libvlc-dev vlc-plugin-base vlc-plugin-video-output
+      - name: Build private candidate and exercise native controls
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = 3392e7ec0bb4e6fb03a33e726f857deae74c82b8
+          test "$(git rev-parse HEAD^{tree})" = d3ef3cb170feaaf03a3ec4ae6c25aab5b21d37fe
+          fixture="$(mktemp -d)"
+          trap 'rm -rf "$fixture"' EXIT
+          ffmpeg -v error -f lavfi -i testsrc2=size=640x360:rate=25 -t 45 -an -c:v libx264 -preset ultrafast -crf 16 -g 25 -pix_fmt yuv420p -movflags +faststart "$fixture/seek.mp4"
+          sha256sum "$fixture/seek.mp4"
+          cat > CistaNAS.Client/Views/VideoPreview.cs <<'VIDEO'
+          using Avalonia;
+          using Avalonia.Controls;
+          using Avalonia.Platform;
+          using Avalonia.Threading;
+          using CistaNAS.Client.Services;
+          using LibVLCSharp.Shared;
+          
+          namespace CistaNAS.Client.Views;
+          
+          /// <summary>Native child view for in-app LibVLC playback from a seekable read-only stream.</summary>
+          public sealed class VideoPreview : NativeControlHost
+          {
+              public static readonly StyledProperty<Stream?> InputProperty =
+                  AvaloniaProperty.Register<VideoPreview, Stream?>(nameof(Input));
+          
+              public Stream? Input { get => GetValue(InputProperty); set => SetValue(InputProperty, value); }
+              internal event Action<string>? PlaybackError;
+              internal event Action<string?>? SeekPendingChanged;
+              private string? _seekNotice;
+              internal bool IsSeekPending { get; private set; }
+              private DispatcherTimer? _seekTimer;
+              private long _seekTarget;
+              private long _observedSeekTime = -1;
+              private int _observedSeekPictures;
+              internal bool VerifiedMp4Only { get; set; }
+              private IPlatformHandle? _surface;
+              private LibVLC? _vlc;
+              private MediaPlayer? _player;
+              private Media? _media;
+              private StreamMediaInput? _mediaInput;
+              private Stream? _playingStream;
+              private Stream? _failedInput;
+              private nint _retainedMacView;
+              private Task _stopping = Task.CompletedTask;
+          
+              // Read-only diagnostics used by the stand-alone native UI smoke test.
+              internal (VLCState State, long Position, bool HasNativeSurface, bool IsSeekable,
+                  int DisplayedPictures, int DecodedAudio)? ObservePlayback()
+              {
+                  if (_player is not { } player || _media is not { } media) return null;
+                  bool attached = _surface is { Handle: not 0 } surface && (OperatingSystem.IsMacOS()
+                      ? player.NsObject == surface.Handle : OperatingSystem.IsLinux()
+                      ? player.XWindow == unchecked((uint)surface.Handle) : player.Hwnd == surface.Handle);
+                  var stats = media.Statistics;
+                  return (player.State, player.Time, attached, player.IsSeekable, stats.DisplayedPictures, stats.DecodedAudio);
+              }
+          
+              internal Task NativePlaybackStopped => _stopping;
+              internal Action<MediaPlayer>? ConfigureSmokePlayback { get; set; }
+          
+              protected override IPlatformHandle CreateNativeControlCore(IPlatformHandle parent)
+              {
+                  var handle = base.CreateNativeControlCore(parent);
+                  _surface = handle;
+                  Dispatcher.UIThread.Post(StartPlayback);
+                  return handle;
+              }
+          
+              protected override void DestroyNativeControlCore(IPlatformHandle control)
+              {
+                  _surface = null;
+                  StopPlayback();
+                  base.DestroyNativeControlCore(control);
+              }
+          
+              protected override void OnPropertyChanged(AvaloniaPropertyChangedEventArgs change)
+              {
+                  base.OnPropertyChanged(change);
+                  if (change.Property != InputProperty) return;
+                  _failedInput = null;
+                  StopPlayback();
+                  StartPlayback();
+              }
+          
+              private void StartPlayback()
+              {
+                  if (!_stopping.IsCompleted) return;
+                  if (_surface is not { Handle: not 0 } surface || Input is not Stream source || ReferenceEquals(source, _failedInput) || _player is not null) return;
+                  try
+                  {
+                      _vlc = DesktopVideoRuntime.Create();
+                      _player = new MediaPlayer(_vlc);
+                      if (OperatingSystem.IsMacOS()) _retainedMacView = DesktopVideoRuntime.RetainMacView(surface.Handle);
+                      DesktopVideoRuntime.AttachSurface(_player, surface);
+                      ConfigureSmokePlayback?.Invoke(_player);
+                      _player.EncounteredError += OnPlaybackError;
+                      _playingStream = source;
+                      _mediaInput = new StreamMediaInput(source);
+                      _media = new Media(_vlc, _mediaInput);
+                      if (VerifiedMp4Only)
+                      {
+                          _media.AddOption(":demux=mp4");
+                          _media.AddOption(":no-sub-autodetect-file");
+                      }
+                      if (!_player.Play(_media)) throw new InvalidOperationException("動画を再生できませんでした。");
+                  }
+                  catch (Exception ex)
+                  {
+                      _failedInput = source;
+                      StopPlayback();
+                      PlaybackError?.Invoke($"動画を再生できません: {ex.Message}");
+                  }
+              }
+          
+              private void OnPlaybackError(object? sender, EventArgs e)
+                  => Dispatcher.UIThread.Post(() =>
+                  {
+                      if (ReferenceEquals(sender, _player))
+                      {
+                          SetSeekPending(false);
+                          PlaybackError?.Invoke("動画を再生できません。形式や接続を確認してください。");
+                      }
+                  });
+          
+              internal void Toggle()
+              {
+                  if (_player is null) return;
+                  if (_player.State == VLCState.Ended && _media is not null) _player.Play(_media);
+                  else _player.Pause();
+              }
+          
+              internal void Seek(long milliseconds)
+              {
+                  if (_player is not { IsSeekable: true } player) return;
+                  long current = player.Time;
+                  long target = Math.Clamp(current + milliseconds, 0L, Math.Max(0L, player.Length));
+                  (_playingStream as CistaNAS.Client.Services.RemoteFilePreviewService.PreviewRangeStream)?.DiscardReadAhead();
+                  if (target != current)
+                  {
+                      _seekTarget = target;
+                      _observedSeekTime = -1;
+                      SetSeekPending(true);
+                  }
+                  player.Time = target;
+              }
+          
+              // The native clock can jump immediately on a seek while the actual picture is
+              // frozen. This label means only that playback motion has not been observed;
+              // LibVLC 3 does not expose a decoded-frame PTS for exact seek completion.
+              private void SetSeekPending(bool pending)
+              {
+                  if (IsSeekPending == pending) return;
+                  IsSeekPending = pending;
+                  if (pending)
+                  {
+                      if (_seekTimer is null)
+                      {
+                          _seekTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(100) };
+                          _seekTimer.Tick += (_, _) => ObserveSeekMotion();
+                      }
+                      _seekTimer.Start();
+                  }
+                  else _seekTimer?.Stop();
+                  UpdateSeekNotice(pending && _player?.State == VLCState.Paused);
+              }
+          
+              private void UpdateSeekNotice(bool paused)
+              {
+                  string? notice = !IsSeekPending ? null : paused
+                      ? "シーク後の再生待ち（一時停止中）" : "シーク後の再生待ち…";
+                  if (notice == _seekNotice) return;
+                  _seekNotice = notice;
+                  SeekPendingChanged?.Invoke(notice);
+              }
+          
+              private void ObserveSeekMotion()
+              {
+                  if (!IsSeekPending) return;
+                  if (_player is not { } player || _media is not { } media ||
+                      player.State is VLCState.Error or VLCState.Ended or VLCState.Stopped)
+                  {
+                      SetSeekPending(false);
+                      return;
+                  }
+                  UpdateSeekNotice(player.State == VLCState.Paused);
+                  if (player.State != VLCState.Playing)
+                  {
+                      _observedSeekTime = -1; // A paused clock is not playback progress.
+                      return;
+                  }
+                  long time = player.Time;
+                  int pictures = media.Statistics.DisplayedPictures;
+                  if (_observedSeekTime < 0)
+                  {
+                      if (Math.Abs(time - _seekTarget) <= 1500)
+                      {
+                          _observedSeekTime = time;
+                          _observedSeekPictures = pictures;
+                      }
+                      return;
+                  }
+                  if (time < _observedSeekTime || Math.Abs(time - _seekTarget) > 3000)
+                  {
+                      _observedSeekTime = -1;
+                      return;
+                  }
+                  if (time >= _observedSeekTime + 100 && pictures > _observedSeekPictures)
+                      SetSeekPending(false);
+              }
+          
+              private void StopPlayback()
+              {
+                  SetSeekPending(false);
+                  _playingStream?.Dispose(); // Cancel network/decrypt reads before native stop.
+                  _playingStream = null;
+                  var player = _player;
+                  var media = _media;
+                  var mediaInput = _mediaInput;
+                  var vlc = _vlc;
+                  var macView = _retainedMacView;
+                  _retainedMacView = 0;
+                  _player = null;
+                  _media = null;
+                  _mediaInput = null;
+                  _vlc = null;
+                  if (player is not null) player.EncounteredError -= OnPlaybackError;
+          
+                  void Release()
+                  {
+                      try { player?.Stop(); }
+                      finally
+                      {
+                          player?.Dispose();
+                          media?.Dispose();
+                          mediaInput?.Dispose();
+                          vlc?.Dispose();
+                      }
+                  }
+          
+                  if (OperatingSystem.IsMacOS() && player is not null)
+                  {
+                      _stopping = Task.Run(Release);
+                      _ = _stopping.ContinueWith(task => Dispatcher.UIThread.Post(() =>
+                      {
+                          if (macView != 0) DesktopVideoRuntime.ReleaseMacView(macView);
+                          if (task.Exception is not null)
+                              PlaybackError?.Invoke("前の動画の停止に失敗しました。");
+                          StartPlayback();
+                      }), TaskScheduler.Default);
+                  }
+                  else
+                  {
+                      try { Release(); }
+                      finally { if (macView != 0) DesktopVideoRuntime.ReleaseMacView(macView); }
+                  }
+              }
+          }
+          
+          VIDEO
+          cat > CistaNAS.Client/Views/FilePreviewWindow.axaml.cs <<'WINDOW'
+          using Avalonia.Controls;
+          using Avalonia.Input;
+          using CistaNAS.Client.ViewModels;
+          
+          namespace CistaNAS.Client.Views;
+          
+          public partial class FilePreviewWindow : Window
+          {
+              public FilePreviewWindow()
+              {
+                  InitializeComponent();
+                  VideoSurface.SeekPendingChanged += notice =>
+                  {
+                      VideoSeekNotice.Text = notice ?? "";
+                      VideoSeekNotice.IsVisible = notice is not null;
+                  };
+                  VideoSurface.PlaybackError += message => (DataContext as FilePreviewViewModel)?.ReportVideoError(message);
+                  Opened += async (_, _) => { if (DataContext is FilePreviewViewModel vm) await vm.RefreshAsync(); };
+                  Closed += (_, _) =>
+                  {
+                      VideoSurface.Input = null;
+                      (DataContext as FilePreviewViewModel)?.Dispose();
+                  };
+              }
+              private void OpenItem(object? sender, TappedEventArgs e) =>
+                  (DataContext as FilePreviewViewModel)?.OpenCommand.Execute(null);
+              private void ToggleVideo(object? sender, Avalonia.Interactivity.RoutedEventArgs e) => VideoSurface.Toggle();
+              private void VideoBack(object? sender, Avalonia.Interactivity.RoutedEventArgs e) => VideoSurface.Seek(-10_000);
+              private void VideoForward(object? sender, Avalonia.Interactivity.RoutedEventArgs e) => VideoSurface.Seek(10_000);
+          }
+          
+          WINDOW
+          cat > CistaNAS.Client/Views/FilePreviewWindow.axaml <<'AXAML'
+          <Window xmlns="https://github.com/avaloniaui" xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+                  xmlns:vm="using:CistaNAS.Client.ViewModels" xmlns:local="using:CistaNAS.Client.Views" x:Class="CistaNAS.Client.Views.FilePreviewWindow"
+                  x:DataType="vm:FilePreviewViewModel" Title="CistaNAS Viewer" Width="960" Height="700">
+            <Grid Margin="16" RowDefinitions="Auto,*,Auto" ColumnDefinitions="260,*">
+              <StackPanel Grid.ColumnSpan="2" Orientation="Horizontal" Spacing="12" Margin="0,0,0,12">
+                <Button Content="上のフォルダ" Command="{Binding UpCommand}" />
+                <TextBlock Text="{Binding Location}" VerticalAlignment="Center" />
+              </StackPanel>
+              <DockPanel Grid.Row="1" Margin="0,0,12,0">
+                <Button DockPanel.Dock="Bottom" Content="開く" Command="{Binding OpenCommand}" />
+                <ListBox ItemsSource="{Binding Items}" SelectedItem="{Binding SelectedItem}" DoubleTapped="OpenItem">
+                  <ListBox.ItemTemplate><DataTemplate><TextBlock Text="{Binding Label}" /></DataTemplate></ListBox.ItemTemplate>
+                </ListBox>
+              </DockPanel>
+              <Grid Grid.Row="1" Grid.Column="1" RowDefinitions="*,Auto">
+                <Image Source="{Binding Image}" Stretch="Uniform" />
+                <local:VideoPreview x:Name="VideoSurface" Input="{Binding Video}"
+                          IsVisible="{Binding Video, Converter={x:Static ObjectConverters.IsNotNull}}" />
+                <TextBox Text="{Binding Text, Mode=OneWay}" IsReadOnly="True" AcceptsReturn="True"
+                         IsVisible="{Binding Text, Converter={x:Static StringConverters.IsNotNullOrEmpty}}" />
+                <StackPanel Grid.Row="1" Orientation="Horizontal" Spacing="8" HorizontalAlignment="Center"
+                            IsVisible="{Binding PageLabel, Converter={x:Static StringConverters.IsNotNullOrEmpty}}">
+                  <Button Content="前のページ" Command="{Binding PreviousPageCommand}" />
+                  <TextBlock Text="{Binding PageLabel}" VerticalAlignment="Center" />
+                  <Button Content="次のページ" Command="{Binding NextPageCommand}" />
+                </StackPanel>
+                <StackPanel Grid.Row="1" Spacing="4" HorizontalAlignment="Center"
+                            IsVisible="{Binding Video, Converter={x:Static ObjectConverters.IsNotNull}}">
+                  <TextBlock x:Name="VideoSeekNotice" Text="シーク後の再生待ち…" IsVisible="False"
+                             HorizontalAlignment="Center" />
+                  <StackPanel Orientation="Horizontal" Spacing="8" HorizontalAlignment="Center">
+                    <Button Content="−10秒" Click="VideoBack" />
+                    <Button Content="再生 / 一時停止" Click="ToggleVideo" />
+                    <Button Content="+10秒" Click="VideoForward" />
+                  </StackPanel>
+                </StackPanel>
+              </Grid>
+              <TextBlock Grid.Row="2" Grid.ColumnSpan="2" Text="{Binding Status}" TextWrapping="Wrap" Margin="0,12,0,0" />
+            </Grid>
+          </Window>
+          
+          AXAML
+          cat > CistaNAS.Viewer.SmokeTests/Program.cs <<'SMOKE'
+          using System.Net;
+          using System.Net.Http.Headers;
+          using System.Net.Http.Json;
+          using Avalonia;
+          using Avalonia.Automation.Peers;
+          using Avalonia.Controls;
+          using Avalonia.Controls.ApplicationLifetimes;
+          using Avalonia.Themes.Fluent;
+          using Avalonia.VisualTree;
+          using CistaNAS.Client.Api;
+          using CistaNAS.Client.Services;
+          using CistaNAS.Client.ViewModels;
+          using CistaNAS.Client.Views;
+          using LibVLCSharp.Shared;
+          namespace CistaNAS.Viewer.SmokeTests;
+          public sealed class NativeViewerSmokeApp : Application
+          {
+              private static Dictionary<string,byte[]> _data=null!;
+              private static string _mode="";
+              [STAThread]
+              public static int Main(string[] args)
+              {
+                  if(args.Length!=2||!OperatingSystem.IsLinux())return 2;
+                  _mode=args[1];
+                  _data=new(){["seek.mp4"]=File.ReadAllBytes(Path.Combine(args[0],"seek.mp4"))};
+                  DesktopVideoRuntime.PrepareWindowing();
+                  return AppBuilder.Configure<NativeViewerSmokeApp>().UsePlatformDetect().StartWithClassicDesktopLifetime([]);
+              }
+              public override void Initialize()=>Styles.Add(new FluentTheme());
+              public override void OnFrameworkInitializationCompleted()
+              {
+                  var desktop=(IClassicDesktopStyleApplicationLifetime)ApplicationLifetime!;
+                  desktop.ShutdownMode=ShutdownMode.OnExplicitShutdown;
+                  var handler=new PreviewBackend();var http=new HttpClient(handler){BaseAddress=new Uri("https://fixture.invalid")};
+                  var model=new FilePreviewViewModel(new RemoteFilePreviewService(new CistaNasApiClient(http),"smoke",null));
+                  var window=new FilePreviewWindow{DataContext=model,Width=760,Height=520};
+                  desktop.MainWindow=window;
+                  window.Opened+=async(_,_)=>
+                  {
+                      int status=1;string stage="open";
+                      try
+                      {
+                          using var deadline=new CancellationTokenSource(TimeSpan.FromSeconds(50));var ct=deadline.Token;
+                          async Task Wait(Func<bool> f,int ms=12000){var sw=System.Diagnostics.Stopwatch.StartNew();while(!f()){if(sw.ElapsedMilliseconds>=ms)throw new TimeoutException(stage);await Task.Delay(40,ct);}}
+                          void Require(bool v,string what){if(!v)throw new InvalidOperationException(what);}
+                          await Wait(()=>model.Items.Count==1);
+                          Require(window.TryGetPlatformHandle()?.Handle is { } handle&&handle!=IntPtr.Zero,"native handle");
+                          var list=window.GetVisualDescendants().OfType<ListBox>().Single();
+                          var video=window.GetVisualDescendants().OfType<VideoPreview>().Single();
+                          var notice=window.FindControl<TextBlock>("VideoSeekNotice")!;
+                          void Button(string label)
+                          {
+                              var b=window.GetVisualDescendants().OfType<Button>().Single(x=>Equals(x.Content,label));
+                              Require(b.IsEffectivelyEnabled&&b.IsEffectivelyVisible,"button "+label);
+                              new ButtonAutomationPeer(b).Invoke();
+                          }
+                          stage="startup";
+                          list.SelectedItem=model.Items.Single();Button("開く");
+                          await Wait(()=>video.ObservePlayback() is {HasNativeSurface:true,IsSeekable:true,DisplayedPictures:>2,Position:>100});
+                          Require(!video.IsSeekPending&&!notice.IsVisible,"startup notice");
+                          Console.WriteLine($"NOTICE_START mode={_mode} pos={video.ObservePlayback()!.Value.Position} frames={video.ObservePlayback()!.Value.DisplayedPictures}");
+                          bool closing=false,clearedByMotion=false;long finalTarget=0;int finalFrames=0;
+                          bool falseClear=false;
+                          video.SeekPendingChanged+=msg=>
+                          {
+                              var o=video.ObservePlayback();
+                              Console.WriteLine($"NOTICE_EVENT mode={_mode} label={(msg??"hidden")} pos={o?.Position} frames={o?.DisplayedPictures} state={o?.State} closing={closing}");
+                              if(msg is null&&!closing)
+                              {
+                                  clearedByMotion=o is {State:VLCState.Playing} v&&v.Position>=finalTarget+100&&v.DisplayedPictures>finalFrames;
+                                  if(!clearedByMotion)falseClear=true;
+                              }
+                          };
+                          stage="seek";
+                          if(_mode=="paused")
+                          {
+                              Button("再生 / 一時停止");
+                              await Wait(()=>video.ObservePlayback() is {State:VLCState.Paused});
+                          }
+                          else await Wait(()=>handler.InFlight>0);
+                          long initial=video.ObservePlayback()!.Value.Position;
+                          if(_mode=="burst")
+                          {
+                              Button("+10秒");await Wait(()=>video.ObservePlayback()!.Value.Position>=initial+8500);
+                              Require(video.IsSeekPending&&notice.IsVisible,"first pending");
+                              long second=video.ObservePlayback()!.Value.Position;
+                              Button("+10秒");await Wait(()=>video.ObservePlayback()!.Value.Position>=second+8500);
+                              Require(video.IsSeekPending&&notice.IsVisible,"second pending");
+                          }
+                          var before=video.ObservePlayback()!.Value;
+                          finalTarget=before.Position+(_mode=="burst"?-10000:10000);finalFrames=before.DisplayedPictures;
+                          var sw=System.Diagnostics.Stopwatch.StartNew();
+                          Button(_mode=="burst"?"−10秒":"+10秒");
+                          Require(video.IsSeekPending&&notice.IsVisible,"final pending");
+                          Console.WriteLine($"NOTICE_CLICK mode={_mode} target={finalTarget} frame={finalFrames} label={notice.Text}");
+                          if(_mode=="paused")
+                          {
+                              stage="paused notice";
+                              await Wait(()=>notice.Text?.Contains("一時停止中")==true);
+                              await Task.Delay(600,ct);
+                              Require(video.IsSeekPending&&notice.IsVisible&&video.ObservePlayback() is {State:VLCState.Paused},"paused still waiting");
+                              Console.WriteLine("NOTICE_PAUSED_STILL_WAITING");
+                              Button("再生 / 一時停止");
+                              await Wait(()=>video.ObservePlayback() is {State:VLCState.Playing});
+                          }
+                          stage="motion wait";
+                          bool stalledObserved=false;
+                          long next=0;
+                          while(sw.ElapsedMilliseconds<12000&&video.IsSeekPending)
+                          {
+                              await Task.Delay(50,ct);
+                              var o=video.ObservePlayback()??throw new InvalidOperationException("player missing");
+                              if(o.Position>=finalTarget-500&&o.Position<=finalTarget+100&&o.DisplayedPictures==finalFrames&&sw.ElapsedMilliseconds>200)
+                              {
+                                  stalledObserved=true;Require(notice.IsVisible&&video.IsSeekPending,"hidden while stalled");
+                              }
+                              if(sw.ElapsedMilliseconds>=next){Console.WriteLine($"NOTICE_SAMPLE mode={_mode} ms={sw.ElapsedMilliseconds} pending={video.IsSeekPending} visible={notice.IsVisible} pos={o.Position} frames={o.DisplayedPictures} state={o.State}");next+=500;}
+                          }
+                          Require(!falseClear,"premature clear");
+                          Require(video.IsSeekPending==notice.IsVisible,"indicator binding");
+                          Console.WriteLine($"NOTICE_RESULT mode={_mode} stalled={stalledObserved} clearedByMotion={clearedByMotion} pendingAtClose={video.IsSeekPending} wallMs={sw.ElapsedMilliseconds} ranges={handler.Ranges}");
+                          stage="close";
+                          closing=true;window.Close();await video.NativePlaybackStopped.WaitAsync(ct);
+                          Require(!video.IsSeekPending&&!notice.IsVisible&&!window.IsVisible&&video.Input is null&&video.ObservePlayback() is null,"close cleanup");
+                          Console.WriteLine($"NOTICE_CLOSED mode={_mode}");
+                          status=0;
+                      }
+                      catch(Exception ex){Console.WriteLine($"NOTICE_FAIL mode={_mode} stage={stage} type={ex.GetType().Name} message={ex.Message}");}
+                      finally{if(window.IsVisible)window.Close();http.Dispose();desktop.Shutdown(status);}
+                  };
+                  base.OnFrameworkInitializationCompleted();
+              }
+              private sealed class PreviewBackend : HttpMessageHandler
+              {
+                  private int _ranges, _active;
+                  private long _requestedBytes,_completedBytes;
+                  public long RequestedBytes=>Interlocked.Read(ref _requestedBytes);
+                  public long CompletedBytes=>Interlocked.Read(ref _completedBytes);
+                  public int InFlight=>Volatile.Read(ref _active);
+                  public int Ranges=>Volatile.Read(ref _ranges);
+                  protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request,CancellationToken ct)
+                  {
+                      ct.ThrowIfCancellationRequested();
+                      string? path=request.RequestUri?.AbsolutePath;
+                      if(request.Method!=HttpMethod.Get) throw new InvalidOperationException("Unexpected fixture method");
+                      if(path=="/api/v1/files/smoke/")
+                          return new HttpResponseMessage(HttpStatusCode.OK){Content=JsonContent.Create(
+                              new {files=_data.Select(x=>new {name=x.Key,length=x.Value.Length,createdAt=DateTimeOffset.UnixEpoch,modifiedAt=DateTimeOffset.UnixEpoch}).ToArray()})};
+                      var range=request.Headers.Range?.Ranges.SingleOrDefault();
+                      const string prefix="/api/v1/files/smoke/";
+                      if(path is null || !path.StartsWith(prefix,StringComparison.Ordinal)||!_data.TryGetValue(path[prefix.Length..],out var bytes)
+                          ||range?.From is not long from||range.To is not long to||from<0||to<from||to>=bytes.Length)
+                          throw new InvalidOperationException("Unexpected fixture range");
+                      int id=Interlocked.Increment(ref _ranges);
+                      Interlocked.Add(ref _requestedBytes,to-from+1);
+                      Interlocked.Increment(ref _active);
+                      Console.WriteLine($"SEEK_DIAG_RANGE_BEGIN id={id} offset={from} end={to} length={to-from+1}");
+                      try
+                      {
+                          await Task.Delay(600,ct);
+                          Interlocked.Add(ref _completedBytes,to-from+1);
+                          Console.WriteLine($"SEEK_DIAG_RANGE_COMPLETE id={id} offset={from} end={to}");
+                      }
+                      catch(OperationCanceledException)
+                      {
+                          Console.WriteLine($"SEEK_DIAG_RANGE_CANCEL id={id} offset={from} end={to}");
+                          throw;
+                      }
+                      finally { Interlocked.Decrement(ref _active); }
+                      var content=new ByteArrayContent(bytes,(int)from,(int)(to-from+1));
+                      content.Headers.ContentRange=new ContentRangeHeaderValue(from,to,bytes.Length);
+                      var response=new HttpResponseMessage(HttpStatusCode.PartialContent){Content=content};
+                      content.Headers.ContentType=new MediaTypeHeaderValue("video/mp4");
+                      response.Headers.ETag=new EntityTagHeaderValue("\"viewer-fixture\"");
+                      return response;
+                  }
+              }
+          }
+          
+          SMOKE
+          dotnet build CistaNAS.Viewer.SmokeTests -c Release
+          result=0
+          for mode in single burst paused; do
+            if timeout 60s xvfb-run -a dotnet run --no-build --project CistaNAS.Viewer.SmokeTests -c Release -- "$fixture" "$mode"; then
+              echo "NOTICE_ARM mode=$mode pass=1"
+            else
+              echo "NOTICE_ARM mode=$mode pass=0"
+              result=1
+            fi
+          done
+          exit "$result"
