@@ -77,6 +77,7 @@
                 <Button Content="署名を照合してテキストを開く" Command="{Binding OpenReceivedPreviewCommand}"
                         IsEnabled="{Binding !IsBusy}" />
                 <Button Content="署名を照合して画像を開く" Click="OpenImageClick" IsEnabled="{Binding !IsBusy}" />
+                <Button Content="MP4を開く" Command="{Binding OpenReceivedVideoCommand}" IsEnabled="{Binding !IsBusy}" />
                 <Button Content="表示を消す" Command="{Binding ClearReceivedPreviewCommand}" />
                 <TextBlock Text="{Binding ReceivedPreviewStatus}" TextWrapping="Wrap" />
                 <ScrollViewer IsVisible="{Binding HasReceivedPreview}" MaxHeight="360">

@@ -946,7 +946,7 @@ public sealed partial class V8OwnerVolumeEndpointTests
                         if (mp4Fixture is not null)
                         {
                             using var clip = File.OpenRead(mp4Fixture);
-                            await CistaNAS.Client.Services.V8SelfContainedMp4.VerifyAsync(clip, loginLifetime.Token);
+                            await CistaNAS.Shared.Media.V8SelfContainedMp4.VerifyAsync(clip, loginLifetime.Token);
                             var save = await typedOwner.PrepareOwnerFileFromStreamAsync(ownerBinding, typedRead,
                                 videoFile, Guid.NewGuid(), 0, clip, clip.Length, password, loginLifetime.Token);
                             await typedOwner.BeginOwnerFileSaveAsync(ownerBinding, save, loginLifetime.Token);

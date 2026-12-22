@@ -1,52 +1,61 @@
 using System.Buffers.Binary;
 using System.Security.Cryptography;
 
-namespace CistaNAS.Client.Services;
+namespace CistaNAS.Shared.Media;
 
 /// <summary>Deliberately small, self-contained MP4 profile for the native V8 preview.
 /// Only authenticated container metadata is buffered; mdat is never copied here.
 /// Do not use this as a general-purpose MP4 parser.</summary>
-internal static class V8SelfContainedMp4
+public static class V8SelfContainedMp4
 {
     private const int HeaderBytes = 8;
     private const int MetadataLimit = 512 * 1024;
     private const int FileLimit = 64 * 1024 * 1024;
     private const int MaxBoxes = 512;
 
-    internal static async Task VerifyAsync(Stream source, CancellationToken ct)
+    public static async Task VerifyAsync(Stream source, CancellationToken ct)
     {
-        byte[] header = new byte[HeaderBytes];
-        if (!source.CanRead || !source.CanSeek || source.Length is < 24 or > FileLimit)
-            throw Invalid();
+        if (!source.CanRead || !source.CanSeek) throw Invalid();
+        await VerifyAsync(source.Length, (position, target, stop) =>
+        {
+            source.Position = position;
+            return source.ReadAsync(target, stop);
+        }, ct).ConfigureAwait(false);
         source.Position = 0;
+    }
+
+    // Shared with Android's MediaDataSource path; the verifier does not own the range source.
+    public static async Task VerifyAsync(long length,
+        Func<long, Memory<byte>, CancellationToken, ValueTask<int>> read, CancellationToken ct)
+    {
+        if (length is < 24 or > FileLimit) throw Invalid();
+        byte[] header = new byte[HeaderBytes];
         bool brand = false, movie = false, media = false;
         int budget = MaxBoxes;
-        while (source.Position < source.Length)
+        long position = 0;
+        while (position < length)
         {
             ct.ThrowIfCancellationRequested();
-            if (--budget < 0 || source.Length - source.Position < HeaderBytes) throw Invalid();
-            await source.ReadExactlyAsync(header.AsMemory(), ct).ConfigureAwait(false);
-            int bytes = CheckedLength(header, source.Length - source.Position + HeaderBytes);
+            if (--budget < 0 || length - position < HeaderBytes) throw Invalid();
+            await ReadExactlyAsync(position, header).ConfigureAwait(false);
+            int bytes = CheckedLength(header, length - position);
             uint kind = U32(header.AsSpan(4));
             if (!brand && kind != Ftyp) throw Invalid();
             switch (kind)
             {
                 case Ftyp when !brand && bytes is >= 16 and <= 256 && bytes % 4 == 0:
                     brand = true;
-                    source.Seek(bytes - HeaderBytes, SeekOrigin.Current);
                     break;
                 case Mdat when !media && bytes > HeaderBytes:
                     media = true;
-                    source.Seek(bytes - HeaderBytes, SeekOrigin.Current);
                     break;
                 case Free:
-                    source.Seek(bytes - HeaderBytes, SeekOrigin.Current);
                     break;
                 case Moov when !movie && bytes <= MetadataLimit:
                     byte[] metadata = new byte[bytes - HeaderBytes];
                     try
                     {
-                        await source.ReadExactlyAsync(metadata.AsMemory(), ct).ConfigureAwait(false);
+                        await ReadExactlyAsync(position + HeaderBytes, metadata).ConfigureAwait(false);
                         if (!VerifyMovie(metadata, ref budget)) throw Invalid();
                     }
                     finally { CryptographicOperations.ZeroMemory(metadata); }
@@ -55,10 +64,21 @@ internal static class V8SelfContainedMp4
                 default:
                     throw Invalid();
             }
+            position += bytes;
         }
         ct.ThrowIfCancellationRequested();
         if (!brand || !movie || !media) throw Invalid();
-        source.Position = 0;
+
+        async Task ReadExactlyAsync(long offset, Memory<byte> destination)
+        {
+            for (int copied = 0; copied < destination.Length;)
+            {
+                ct.ThrowIfCancellationRequested();
+                int count = await read(offset + copied, destination[copied..], ct).ConfigureAwait(false);
+                if (count <= 0 || count > destination.Length - copied) throw Invalid();
+                copied += count;
+            }
+        }
     }
 
     private static bool VerifyMovie(ReadOnlySpan<byte> data, ref int budget)
