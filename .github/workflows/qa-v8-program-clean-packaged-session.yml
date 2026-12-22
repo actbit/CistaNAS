@@ -1,0 +1,101 @@
+name: Qualify installed FUSE3 headers and signal-free lifecycle
+on:
+  push:
+    branches: [qa/v8-program-clean-packaged-session]
+permissions:
+  contents: read
+jobs:
+  qualification:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 7
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 10.0.x
+      - name: Verify existing Linux mount support and supported distro development headers
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(id -u)" -ne 0
+          test -c /dev/fuse
+          command -v fusermount3
+          command -v cc
+          command -v pkg-config
+          if ! pkg-config --exists fuse3; then
+            sudo apt-get update -qq
+            sudo apt-get install -y --no-install-recommends libfuse3-dev
+          fi
+          dpkg-query -W libfuse3-dev
+          pkg-config --modversion fuse3
+          printf '%s\n' "$(pkg-config --variable=includedir fuse3)"
+      - name: Build the version-qualified private bridge and run native managed callback proof
+        shell: bash
+        run: |
+          set -euo pipefail
+          git rev-parse HEAD HEAD^{tree}
+          root=$(mktemp -d)
+          sh CistaNAS.FileSystem/Fuse/Native/publish-v8-fuse314-linux-x64.sh "$root/package"
+          ldd "$root/package/runtimes/linux-x64/native/v8-fuse314-linux-x64.so" | grep -E 'libfuse3\.so\.3'
+          dotnet build CistaNAS.Fuse -c Release -m:1 -p:BuildInParallel=false
+          dotnet build CistaNAS.Web -c Release -m:1 -p:BuildInParallel=false
+          export CISTANAS_QA_V8_NAMED_LOOPBACK=1
+          export CISTANAS_QA_V8_MULTI=1
+          export CISTANAS_QA_V8_PROGRAM_PACKAGED_BRIDGE=1
+          # Per-process ephemeral QA CA only; never modify the runner trust store.
+          openssl req -x509 -newkey rsa:2048 -nodes -keyout "$root/qa-ca.key" -out "$root/qa-ca.pem" \
+            -days 1 -subj '/CN=CistaNAS disposable loopback QA CA' \
+            -addext 'basicConstraints=critical,CA:TRUE' -addext 'keyUsage=critical,keyCertSign,cRLSign' 2>/dev/null
+          openssl req -newkey rsa:2048 -nodes -keyout "$root/qa-leaf.key" -out "$root/qa-leaf.csr" \
+            -subj '/CN=localhost' 2>/dev/null
+          printf 'subjectAltName=DNS:localhost\nextendedKeyUsage=serverAuth\nbasicConstraints=critical,CA:FALSE\n' > "$root/qa-leaf.ext"
+          openssl x509 -req -in "$root/qa-leaf.csr" -CA "$root/qa-ca.pem" -CAkey "$root/qa-ca.key" \
+            -CAcreateserial -out "$root/qa-leaf.pem" -days 1 -extfile "$root/qa-leaf.ext" 2>/dev/null
+          openssl pkcs12 -export -out "$root/qa-server.pfx" -inkey "$root/qa-leaf.key" \
+            -in "$root/qa-leaf.pem" -certfile "$root/qa-ca.pem" -passout pass:
+          export SSL_CERT_FILE="$root/qa-ca.pem"
+          export CISTANAS_QA_V8_PACKAGED_TLS_PFX="$root/qa-server.pfx"
+          export CISTANAS_QA_V8_PROGRAM_DLL="$PWD/CistaNAS.Web/bin/Release/net10.0/CistaNAS.Web.dll"
+          test -f "$CISTANAS_QA_V8_PROGRAM_DLL"
+          export CISTANAS_QA_V8_CLI_DLL="$PWD/CistaNAS.Fuse/bin/Release/net10.0/cistanas-fuse.dll"
+          test -f "$CISTANAS_QA_V8_CLI_DLL"
+          mkdir QaV8OwnerCli
+          cat > QaV8OwnerCli/QaV8OwnerCli.csproj <<'EOF'
+          <Project Sdk="Microsoft.NET.Sdk">
+            <PropertyGroup><TargetFramework>net10.0</TargetFramework><Nullable>enable</Nullable><ImplicitUsings>enable</ImplicitUsings><AssemblyName>CistaNAS.Tests</AssemblyName></PropertyGroup>
+            <ItemGroup>
+              <ProjectReference Include="../CistaNAS.Web/CistaNAS.Web.csproj" />
+              <ProjectReference Include="../CistaNAS.Api.Client/CistaNAS.Api.Client.csproj" />
+              <ProjectReference Include="../CistaNAS.FileSystem/CistaNAS.FileSystem.csproj" />
+              <Compile Include="../CistaNAS.Tests/V8LoopbackOwnerCliTests.cs" />
+              <PackageReference Include="Microsoft.NET.Test.Sdk" Version="18.13.0" />
+              <PackageReference Include="xunit" Version="2.9.3" />
+              <PackageReference Include="xunit.runner.visualstudio" Version="3.1.5" />
+            </ItemGroup>
+          </Project>
+          EOF
+          dotnet build QaV8OwnerCli -c Release -m:1 -p:BuildInParallel=false
+          cp -a "$root/package/runtimes" QaV8OwnerCli/bin/Release/net10.0/
+          dotnet test QaV8OwnerCli --no-build -c Release -m:1 -p:BuildInParallel=false --filter FullyQualifiedName~V8LoopbackOwnerCliTests --logger 'console;verbosity=normal' --logger 'trx;LogFileName=cli.trx' --results-directory "$RUNNER_TEMP/v8-cli"
+          grep -F 'V8_REAL_PROGRAM_KERNEL_PAIR_SHA 0' "$RUNNER_TEMP/v8-cli/cli.trx"
+          grep -F 'V8_REAL_PROGRAM_KERNEL_PAIR_SHA 1' "$RUNNER_TEMP/v8-cli/cli.trx"
+          grep -F 'V8_REAL_PROGRAM_LEGACY_REFUSED_PAIRED_WORK_ROOT' "$RUNNER_TEMP/v8-cli/cli.trx"
+          grep -F 'V8_REAL_PROGRAM_REJECTED_PAIR_NOT_PUBLISHED' "$RUNNER_TEMP/v8-cli/cli.trx"
+          grep -F 'V8_REAL_PROGRAM_PUBLISHED_WORK_ROLE 0' "$RUNNER_TEMP/v8-cli/cli.trx"
+          grep -F 'V8_REAL_PROGRAM_PUBLISHED_WORK_ROLE 1' "$RUNNER_TEMP/v8-cli/cli.trx"
+          grep -F 'V8_REAL_PROGRAM_DNS_ONLY_SAN_REFUSED_NUMERIC_TLS' "$RUNNER_TEMP/v8-cli/cli.trx"
+          grep -F 'V8_REAL_PROGRAM_HOSTNAME_WRITE_OPEN_REFUSED 0' "$RUNNER_TEMP/v8-cli/cli.trx"
+          grep -F 'V8_REAL_PROGRAM_HOSTNAME_WRITE_OPEN_REFUSED 1' "$RUNNER_TEMP/v8-cli/cli.trx"
+
+          test "$(grep -c "V8_NATIVE_MULTI_SHA" "$RUNNER_TEMP/v8-cli/cli.trx")" -eq 4
+          grep -F "V8_NATIVE_MULTI_REOPEN 0" "$RUNNER_TEMP/v8-cli/cli.trx"
+          grep -F "V8_NATIVE_MULTI_REOPEN 1" "$RUNNER_TEMP/v8-cli/cli.trx"
+          grep -F "V8_MANAGED_PROGRAM_MOUNT 0" "$RUNNER_TEMP/v8-cli/cli.trx"
+          grep -F "V8_MANAGED_PROGRAM_MOUNT 1" "$RUNNER_TEMP/v8-cli/cli.trx"
+          grep -F "V8_MANAGED_PROGRAM_CLEAN 0" "$RUNNER_TEMP/v8-cli/cli.trx"
+          grep -F "V8_MANAGED_PROGRAM_CLEAN 1" "$RUNNER_TEMP/v8-cli/cli.trx"
+          grep -F "V8_PACKAGED_PRE_ATTACH_CANCEL_CLEAN" "$RUNNER_TEMP/v8-cli/cli.trx"
+          grep -F "V8_PACKAGED_ATTACH_BOUNDARY_CANCEL_CLEAN" "$RUNNER_TEMP/v8-cli/cli.trx"
+          grep -F "V8_PACKAGED_NONLOCAL_REFUSED_BEFORE_TRANSPORT" "$RUNNER_TEMP/v8-cli/cli.trx"
