@@ -2,6 +2,8 @@ using System.Security.Cryptography;
 using System.Text;
 using Avalonia.Controls;
 using Avalonia.Interactivity;
+using Avalonia.Media.Imaging;
+using CistaNAS.Client.Services;
 using CistaNAS.Client.Api;
 using CistaNAS.Shared.Crypto.V8;
 using static CistaNAS.Client.Api.CistaNasV8SigningIdentityClient;
@@ -11,6 +13,8 @@ namespace CistaNAS.Client.Views;
 public partial class V8ReceivedSharesWindow
 {
     private const int PreviewLimit = 64 * 1024;
+    private const int ImagePreviewLimit = 8 * 1024 * 1024;
+    private Bitmap? _previewBitmap;
     private V8CertifiedRecipientVolume? _certifiedVolume;
     private V8VerifiedSlotOwner? _certifiedOwner;
     private int? _nextFileOffset;
@@ -37,14 +41,17 @@ public partial class V8ReceivedSharesWindow
         PreviewPassword.Text = PreviewText.Text = PreviewStatus.Text = "";
         // Hide the content itself as well as its scroll host. A content presenter can
         // detach the TextBlock from the visual tree when the scroll host is hidden.
-        PreviewText.IsVisible = PreviewScroll.IsVisible = false;
+        PreviewImage.Source = null;
+        _previewBitmap?.Dispose();
+        _previewBitmap = null;
+        PreviewText.IsVisible = PreviewImage.IsVisible = PreviewScroll.IsVisible = false;
         DismissPreview.IsEnabled = false;
     }
 
     private void FileSelectionChanged(object? sender, SelectionChangedEventArgs e)
     {
         ClearPreview();
-        PreviewPassword.IsEnabled = OpenPreview.IsEnabled = FileRows.SelectedItem is FileRow;
+        PreviewPassword.IsEnabled = OpenPreview.IsEnabled = OpenImage.IsEnabled = FileRows.SelectedItem is FileRow;
     }
 
     private void DismissPreviewClick(object? sender, RoutedEventArgs e) => ClearPreview();
@@ -75,7 +82,11 @@ public partial class V8ReceivedSharesWindow
         PreviewStatus.Text = page.Items.Length == 0 ? "ファイル候補はありません。" : "ファイル候補は未照合です。";
     }
 
-    private async void OpenPreviewClick(object? sender, RoutedEventArgs e) => await RunAsync(async () =>
+    private async void OpenPreviewClick(object? sender, RoutedEventArgs e) => await OpenPreviewAsync(image: false);
+
+    private async void OpenImageClick(object? sender, RoutedEventArgs e) => await OpenPreviewAsync(image: true);
+
+    private Task OpenPreviewAsync(bool image) => RunAsync(async () =>
     {
         if (_session is not { } session || _model is not { } model || _certifiedVolume is not { } volume
             || _certifiedOwner is not { } owner || FileRows.SelectedItem is not FileRow selected) return;
@@ -89,9 +100,9 @@ public partial class V8ReceivedSharesWindow
             if (pass.Length == 0) throw new InvalidDataException();
             using var reader = await model.OpenCertifiedVolumeFileAsync(volume, owner, selected.Hint, pass, stop.Token)
                 ?? throw new InvalidDataException();
-            if (reader.Length > PreviewLimit)
+            if (reader.Length > (image ? ImagePreviewLimit : PreviewLimit))
             {
-                if (CanShow()) PreviewStatus.Text = "テキストプレビューの上限は 64 KiB です。";
+                if (CanShow()) PreviewStatus.Text = image ? "画像プレビューの上限は 8 MiB です。" : "テキストプレビューの上限は 64 KiB です。";
                 return;
             }
             byte[] bytes = new byte[checked((int)reader.Length)];
@@ -104,10 +115,28 @@ public partial class V8ReceivedSharesWindow
                     offset += count;
                 }
                 stop.Token.ThrowIfCancellationRequested();
-                string text = DecodeText(bytes);
-                if (!CanShow()) return;
-                PreviewText.Text = text;
-                PreviewText.IsVisible = PreviewScroll.IsVisible = DismissPreview.IsEnabled = true;
+                if (image)
+                {
+                    Bitmap? bitmap;
+                    try { bitmap = await Task.Run(() => ImagePreviewDecoder.DecodeV8(bytes), stop.Token); }
+                    catch (Exception ex) when (ex is ArgumentException or InvalidDataException or InvalidOperationException or NotSupportedException)
+                    {
+                        if (CanShow()) PreviewStatus.Text = "画像を表示できません。PNG/JPEG と画像サイズを確認してください。";
+                        return;
+                    }
+                    if (!CanShow()) { bitmap.Dispose(); return; }
+                    _previewBitmap = bitmap;
+                    PreviewImage.Source = bitmap;
+                    PreviewImage.IsVisible = true;
+                }
+                else
+                {
+                    string text = DecodeText(bytes);
+                    if (!CanShow()) return;
+                    PreviewText.Text = text;
+                    PreviewText.IsVisible = true;
+                }
+                PreviewScroll.IsVisible = DismissPreview.IsEnabled = true;
                 PreviewStatus.Text = "所有者の署名を照合済み: " + selected;
             }
             finally { CryptographicOperations.ZeroMemory(bytes); }

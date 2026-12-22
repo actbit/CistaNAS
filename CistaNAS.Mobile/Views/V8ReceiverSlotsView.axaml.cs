@@ -1,4 +1,9 @@
+using System.ComponentModel;
+using Avalonia;
+using Avalonia.Threading;
 using Avalonia.Controls;
+using Avalonia.Media.Imaging;
+using Avalonia.VisualTree;
 using Avalonia.Interactivity;
 using CistaNAS.Client.Services;
 using CistaNAS.Mobile.Core.ViewModels;
@@ -7,7 +12,78 @@ namespace CistaNAS.Mobile.Views;
 
 public partial class V8ReceiverSlotsView : UserControl
 {
+    private Bitmap? _image;
+    private V8ReceiverSlotsViewModel? _imageModel;
+
     public V8ReceiverSlotsView() => InitializeComponent();
+
+    protected override void OnAttachedToVisualTree(VisualTreeAttachmentEventArgs e)
+    {
+        base.OnAttachedToVisualTree(e);
+        BindImageModel(DataContext as V8ReceiverSlotsViewModel);
+    }
+
+    protected override void OnDetachedFromVisualTree(VisualTreeAttachmentEventArgs e)
+    {
+        BindImageModel(null);
+        base.OnDetachedFromVisualTree(e);
+    }
+
+    protected override void OnDataContextChanged(EventArgs e)
+    {
+        BindImageModel(this.IsAttachedToVisualTree() ? DataContext as V8ReceiverSlotsViewModel : null);
+        base.OnDataContextChanged(e);
+    }
+
+    private void BindImageModel(V8ReceiverSlotsViewModel? model)
+    {
+        if (ReferenceEquals(_imageModel, model)) return;
+        if (_imageModel is { } previous)
+        {
+            previous.PropertyChanged -= OnImageStateChanged;
+            previous.ClearReceivedPreviewCommand.Execute(null);
+        }
+        ClearImage();
+        _imageModel = model;
+        if (model is not null) model.PropertyChanged += OnImageStateChanged;
+    }
+
+    private void OnImageStateChanged(object? sender, PropertyChangedEventArgs e)
+    {
+        if (e.PropertyName != nameof(V8ReceiverSlotsViewModel.HasReceivedImage)
+            || sender is not V8ReceiverSlotsViewModel model) return;
+        void ClearIfCurrent()
+        {
+            if (ReferenceEquals(_imageModel, model) && !model.HasReceivedImage) ClearImage();
+        }
+        if (Dispatcher.UIThread.CheckAccess()) ClearIfCurrent();
+        else Dispatcher.UIThread.Post(ClearIfCurrent);
+    }
+
+    private void ClearImage()
+    {
+        if (PreviewImage is not null)
+        {
+            PreviewImage.IsVisible = false;
+            PreviewImage.Source = null;
+        }
+        _image?.Dispose();
+        _image = null;
+    }
+
+    private async void OpenImageClick(object? sender, RoutedEventArgs e)
+    {
+        if (DataContext is not V8ReceiverSlotsViewModel model) return;
+        await model.OpenReceivedImagePreviewAsync(ImagePreviewDecoder.DecodeV8, decoded =>
+        {
+            if (!ReferenceEquals(_imageModel, model) || !this.IsAttachedToVisualTree())
+                throw new OperationCanceledException();
+            ClearImage();
+            _image = (Bitmap)decoded;
+            PreviewImage.Source = _image;
+            PreviewImage.IsVisible = true;
+        });
+    }
 
     private async void ExportQrClick(object? sender, RoutedEventArgs e)
     {

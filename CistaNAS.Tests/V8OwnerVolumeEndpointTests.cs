@@ -919,6 +919,27 @@ public sealed partial class V8OwnerVolumeEndpointTests
                     await DeniedAsync(ownerFiles, ownerFile + "/chunks/0?epoch=2&generation=2", HttpStatusCode.NotFound);
                     await ReadExactAsync(ownerFiles, ownerFile, file, 2, key, second);
                     await ReadExactAsync(recipientFiles, recipientFile, file, 2, key, second);
+                    bool nativeFixture = Environment.GetEnvironmentVariable("CISTANAS_V8_NATIVE_RECIPIENT_FIXTURE") == "1";
+                    var imageFile = new V8FileDekContext(deployment, volume, Guid.NewGuid(), 1);
+                    // Publish the PNG before capturing the canonical catalog revision for the
+                    // later multi-login fixture. A real extra file commit advances that revision.
+                    if (nativeFixture)
+                    {
+                        // A tiny genuine PNG lives only in this synthetic owner/recipient fixture.
+                        using (var raster = new SkiaSharp.SKBitmap(13, 7))
+                        {
+                            raster.Erase(SkiaSharp.SKColors.CornflowerBlue);
+                            using var png = raster.Encode(SkiaSharp.SKEncodedImageFormat.Png, 100);
+                            using var input = new MemoryStream(png.ToArray(), writable: false);
+                            var imageSave = await typedOwner.PrepareOwnerFileFromStreamAsync(ownerBinding, typedRead,
+                                imageFile, Guid.NewGuid(), 0, input, input.Length, password, loginLifetime.Token);
+                            await typedOwner.BeginOwnerFileSaveAsync(ownerBinding, imageSave, loginLifetime.Token);
+                            await typedOwner.StageOwnerFileChunkAsync(ownerBinding, imageSave, 0, loginLifetime.Token);
+                            var imageConfirmed = await typedOwner.ConfirmOwnerFileSaveAsync(ownerBinding, imageSave, loginLifetime.Token);
+                            var imageProof = typedOwner.SignConfirmedOwnerFileMetadata(ownerBinding, imageConfirmed, ownerCommunication, loginLifetime.Token);
+                            await typedOwner.PublishConfirmedOwnerFileProofAsync(ownerBinding, imageConfirmed, imageProof, loginLifetime.Token);
+                        }
+                    }
                     await using var services = app.Services.CreateAsyncScope();
                     var registry = services.ServiceProvider.GetRequiredService<V8VolumeSlotRegistry>();
                     var scopeDb = services.ServiceProvider.GetRequiredService<AppDbContext>();
@@ -1019,7 +1040,7 @@ public sealed partial class V8OwnerVolumeEndpointTests
                         otherMetadata[0] ^= 1;
                         await Assert.ThrowsAsync<InvalidDataException>(() => receiverSession.OpenRecipientPinnedFileAsync(
                             receiverBinding, received, fileScope, otherMetadata, slotPassword, loginLifetime.Token));
-                        if (Environment.GetEnvironmentVariable("CISTANAS_V8_NATIVE_RECIPIENT_FIXTURE") == "1")
+                        if (nativeFixture)
                         {
                             // This test-only handoff uses the returning recipient's real HTTPS login,
                             // independently pinned signed state and obtained group key in-process.
@@ -1046,7 +1067,7 @@ public sealed partial class V8OwnerVolumeEndpointTests
                                     new CistaNAS.Client.ViewModels.DesktopV8ReceiverSession(
                                         inlineSession, inlineIdentity, loginLifetime.Token), slotId, volume, ownerEnrollment.Card,
                                     file.FileId, System.Text.Encoding.UTF8.GetString(slotPassword), System.Text.Encoding.UTF8.GetString(second),
-                                    inlineObserved.ChunkRequests.ToArray);
+                                    inlineObserved.ChunkRequests.ToArray, imageFile.FileId);
                                 await NativeV8OwnerShareFixture.RunAsync(ownerWindow, origin, ownerToken, NewHandler,
                                     ownerEnrollment.Card, receiverEnrollment.Card, volume, ownerUiSlot,
                                     System.Text.Encoding.UTF8.GetString(password), System.Text.Encoding.UTF8.GetString(ownerCommunication));
