@@ -119,8 +119,23 @@ public sealed partial class V8OwnerVolumeEndpointTests
             byte[] key = independentKey.Borrow().ToArray();
             try
             {
-                await ReadExactAsync(independentFiles, $"/api/v8/owner/volumes/{newId:D}/files/{fileId:D}",
-                    new(deployment, newId, fileId, volume.Scope.KeyEpoch), 1, key, sample);
+                using var readLife = new CancellationTokenSource();
+                var fetched = new List<int>();
+                using var reader = await OpenVerifiedReaderAsync(independentFiles,
+                    $"/api/v8/owner/volumes/{newId:D}/files/{fileId:D}",
+                    new(deployment, newId, fileId, volume.Scope.KeyEpoch), 1, key, fetched, readLife.Token);
+                Assert.Equal(sample.LongLength, reader.Length);
+                byte[] all = new byte[sample.Length];
+                for (int offset = 0; offset < all.Length;)
+                {
+                    int wanted = Math.Min(V8PinnedFileReader.MaxReadBytes, all.Length - offset);
+                    Assert.Equal(wanted, await reader.ReadAsync(offset, all.AsMemory(offset, wanted)));
+                    offset += wanted;
+                }
+                Assert.Equal(sample, all);
+                Assert.Equal(SHA256.HashData(sample), SHA256.HashData(all));
+                Assert.Equal(new[] { 0, 1 }, fetched.Distinct().Order().ToArray());
+                Assert.Equal(0, await reader.ReadAsync(all.Length, new byte[1]));
             }
             finally { CryptographicOperations.ZeroMemory(key); }
         }
