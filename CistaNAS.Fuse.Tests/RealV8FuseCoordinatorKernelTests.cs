@@ -11,6 +11,73 @@ public sealed class RealV8FuseCoordinatorKernelTests
 {
     [KernelFuseFact]
     [Trait("Category", "RequiresKernelFuse")]
+    public async Task HeaderDerivedBridgeUsesTheManagedCallbackFactory()
+    {
+        if (Environment.GetEnvironmentVariable("CISTANAS_QA_EXACT_FUSE_BRIDGE") is not { Length: > 0 } bridge) return;
+        var root = Directory.CreateTempSubdirectory("cistanas-managed-native-session-");
+        var mount = root.CreateSubdirectory("mount");
+        byte[] expected = Enumerable.Range(0, 4133).Select(i => (byte)(i * 37 + 11)).ToArray();
+        try
+        {
+            for (int cycle = 0; cycle < 2; cycle++)
+            {
+                using var login = new CancellationTokenSource();
+                using var stop = new SafeFileHandle((nint)EventFd(0, 0x80800), ownsHandle: true);
+                Assert.False(stop.IsInvalid);
+                await using var adapter = new V8FuseFixtureBackend(mount.FullName,
+                    () => (1L, expected.LongLength), (_, _) => Task.FromResult(new V8FuseWriteCoordinator(
+                        8192, expected, 1, login.Token,
+                        (_, _, _, _) => throw new InvalidOperationException("Read-only fixture may not publish."))));
+                using var operations = new LinuxE2eeFuseOperations(adapter, directIo: true);
+                var attached = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                Task<int> result = Task.Factory.StartNew(() =>
+                    global::FuseDotNet.Fuse.RunHeaderDerivedReadOnly(operations, bridge, mount.FullName,
+                        (int)stop.DangerousGetHandle(), () => attached.TrySetResult()),
+                    CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default);
+                void Wake()
+                {
+                    if (WakeFd((int)stop.DangerousGetHandle(), 1) != 0)
+                        throw new IOException("Native stop wake failed.");
+                }
+                using var onLogout = login.Token.Register(Wake);
+                try
+                {
+                    await Task.WhenAny(attached.Task, result).WaitAsync(TimeSpan.FromSeconds(12));
+                    if (!attached.Task.IsCompleted) throw new IOException($"Native attach failed: {await result}");
+                    string file = Path.Combine(mount.FullName, "fixture.bin");
+                    Assert.Equal(new[] { "fixture.bin" }, Directory.EnumerateFiles(mount.FullName).Select(Path.GetFileName).ToArray());
+                    byte[] actual = await File.ReadAllBytesAsync(file).WaitAsync(TimeSpan.FromSeconds(10));
+                    Assert.Equal(expected, actual);
+                    var refusal = Record.Exception(() => { using var _ = File.OpenWrite(file); });
+                    Assert.True(refusal is IOException or UnauthorizedAccessException);
+                    Console.WriteLine($"V8_MANAGED_FACTORY_SHA {cycle} {actual.Length} {Convert.ToHexString(SHA256.HashData(actual))}");
+                }
+                finally
+                {
+                    if (!result.IsCompleted)
+                    {
+                        if (cycle == 0) Wake(); else login.Cancel();
+                    }
+                    Assert.Equal(0, await result.WaitAsync(TimeSpan.FromSeconds(12)));
+                    Assert.Equal(32, await ExecAsync("mountpoint", "-q", mount.FullName));
+                    Console.WriteLine($"V8_MANAGED_FACTORY_CLEAN {cycle}");
+                }
+            }
+        }
+        finally
+        {
+            if (await ExecAsync("mountpoint", "-q", mount.FullName) == 32) root.Delete(recursive: true);
+        }
+    }
+
+    [DllImport("libc", EntryPoint = "eventfd")]
+    private static extern int EventFd(uint initial, int flags);
+
+    [DllImport("libc", EntryPoint = "eventfd_write")]
+    private static extern int WakeFd(int fd, ulong value);
+
+    [KernelFuseFact]
+    [Trait("Category", "RequiresKernelFuse")]
     public async Task V8WriteCoordinatorThroughKernelCreateCommitReplayOverwriteAndRemount()
     {
         Assert.True(OperatingSystem.IsLinux() && File.Exists("/dev/fuse"));
