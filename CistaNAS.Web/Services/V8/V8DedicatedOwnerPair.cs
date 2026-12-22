@@ -93,6 +93,7 @@ internal sealed class V8DedicatedOwnerPair(FileStream lease, int port, string ce
 
     private static string FullPrivateDirectory(string? path)
     {
+        if (!OperatingSystem.IsLinux()) throw new PlatformNotSupportedException();
         if (string.IsNullOrEmpty(path) || !Path.IsPathFullyQualified(path))
             throw new ArgumentException("An absolute private workspace is required.");
         string full = Path.TrimEndingDirectorySeparator(Path.GetFullPath(path));
