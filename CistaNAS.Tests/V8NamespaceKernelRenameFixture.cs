@@ -39,7 +39,11 @@ public sealed partial class V8OwnerVolumeEndpointTests
                 Assert.Empty(faults.Attempts);
                 Console.WriteLine("QA_RENAME_NATIVE_NO_REPLACE_EEXIST");
                 faults.Arm();
-                Assert.Equal(0, KernelRenameAt2(-100, original, -100, path, 1));
+                Console.WriteLine("QA_RENAME_NATIVE_BEFORE_SYSCALL");
+                int result = KernelRenameAt2(-100, original, -100, path, 1);
+                int error = Marshal.GetLastPInvokeError();
+                Console.WriteLine($"QA_RENAME_NATIVE_SYSCALL_RETURN {result}/{error}");
+                Assert.Equal(0, result);
                 Assert.True(faults.Dropped);
                 Assert.Equal(2, faults.Attempts.Count);
                 Assert.Equal(faults.Attempts[0], faults.Attempts[1]);
