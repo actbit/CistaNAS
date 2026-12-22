@@ -9,6 +9,8 @@ using CistaNAS.Web.Storage;
 using Microsoft.EntityFrameworkCore;
 using Xunit;
 using System.Diagnostics;
+using System.Runtime.InteropServices;
+using Microsoft.Win32.SafeHandles;
 using CistaNAS.Web.Configuration;
 using CistaNAS.Web.Services;
 using CistaNAS.Web.Models;
@@ -98,14 +100,29 @@ public sealed class V8LoopbackOwnerCliTests
                 {
                     await using (var old = File.OpenRead(path))
                         Assert.Equal(SHA256.HashData(initial), await SHA256.HashDataAsync(old, deadline));
-                    var dirty = Task.Run(() =>
+                    var dirty = Task.Run(async () =>
                     {
-                        using var file = File.OpenHandle(path, FileMode.Open, FileAccess.ReadWrite, FileShare.None);
+                        int fd, errno;
+                        for (int attempt = 0; ; attempt++)
+                        {
+                            deadline.ThrowIfCancellationRequested();
+                            fd = OpenExistingReadWrite(path, 2); // Linux O_RDWR, existing file only.
+                            if (fd >= 0) break;
+                            errno = Marshal.GetLastPInvokeError();
+                            if (errno != 16 || attempt >= 19)
+                                throw new IOException($"CLI writable kernel open failed with errno {errno}.");
+                            // Read release notifications may trail the preceding syscall.
+                            await Task.Delay(25, deadline);
+                        }
+                        using var file = new SafeFileHandle((IntPtr)fd, ownsHandle: true);
+                        Console.WriteLine("V8_CLI_KERNEL_WRITE_HANDLE_OPEN");
                         RandomAccess.Write(file, replacement, 0);
-                        RandomAccess.FlushToDisk(file);
+                        Console.WriteLine("V8_CLI_KERNEL_WRITE_BUFFERED");
+                        if (FlushExistingHandle(file) != 0)
+                            throw new IOException($"CLI kernel fsync failed with errno {Marshal.GetLastPInvokeError()}.");
                     }, deadline);
-                    await PromptAsync(child, "V8 volume password: ", volumeSecret, deadline);
-                    await PromptAsync(child, "V8 communication password: ", communicationSecret, deadline);
+                    await RequireSavePromptAsync(child, "V8 volume password: ", volumeSecret, dirty, deadline);
+                    await RequireSavePromptAsync(child, "V8 communication password: ", communicationSecret, dirty, deadline);
                     await dirty.WaitAsync(deadline);
                     Console.WriteLine("V8_CLI_CHILD_KERNEL_WRITE_FSYNC");
                 });
@@ -183,6 +200,19 @@ public sealed class V8LoopbackOwnerCliTests
                 if (await MountToolAsync("mountpoint", "-q", mount) == 0) await MountToolAsync("fusermount3", "-u", mount);
                 if (!child.HasExited) { child.Kill(entireProcessTree: true); await child.WaitForExitAsync(); }
             }
+        }
+
+        static async Task RequireSavePromptAsync(Process child, string prompt, string secret, Task dirty, CancellationToken ct)
+        {
+            using var stop = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            var waiting = PromptAsync(child, prompt, secret, stop.Token);
+            await Task.WhenAny(waiting, dirty);
+            if (waiting.IsCompleted) { await waiting; return; }
+            stop.Cancel();
+            try { await waiting; }
+            catch (OperationCanceledException) when (stop.IsCancellationRequested) { }
+            await dirty; // Fail with the real kernel exception rather than a prompt timeout.
+            throw new IOException("The kernel write completed without the expected save prompt.");
         }
 
         static async Task PromptAsync(Process child, string prompt, string secret, CancellationToken ct)
@@ -277,6 +307,12 @@ public sealed class V8LoopbackOwnerCliTests
 
 
     }
+
+    [DllImport("libc", EntryPoint = "open", SetLastError = true)]
+    private static extern int OpenExistingReadWrite([MarshalAs(UnmanagedType.LPUTF8Str)] string path, int flags);
+
+    [DllImport("libc", EntryPoint = "fsync", SetLastError = true)]
+    private static extern int FlushExistingHandle(SafeFileHandle handle);
 
     private static Uri Origin(WebApplication host)
         => new(Assert.Single(host.Services.GetRequiredService<IServer>().Features.Get<IServerAddressesFeature>()!.Addresses));
