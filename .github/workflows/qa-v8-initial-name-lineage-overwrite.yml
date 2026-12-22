@@ -1,0 +1,38 @@
+name: QA V8 atomic named create
+on:
+  push:
+    branches: [qa/v8-initial-name-lineage-0f34684]
+permissions:
+  contents: read
+jobs:
+  atomic:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:17.12
+        env:
+          POSTGRES_USER: fixture
+          POSTGRES_PASSWORD: synthetic-test-only
+          POSTGRES_DB: named_create
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U fixture -d named_create"
+          --health-interval 2s
+          --health-timeout 5s
+          --health-retries 20
+    env:
+      CISTANAS_QA_NAMED_CREATE_PG: Host=127.0.0.1;Port=5432;Database=named_create;Username=fixture;Password=synthetic-test-only;Pooling=false
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 0f34684934976c7581135c1abda795b42b6a2e5e
+          persist-credentials: false
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 10.0.x
+      - name: Verify named save on both providers
+        run: |
+          set -euo pipefail
+          git rev-parse HEAD
+          dotnet test CistaNAS.StorageTests/CistaNAS.StorageTests.csproj -c Release -m:1 -p:BuildInParallel=false --filter FullyQualifiedName~V8AtomicNamedCreateTests --logger 'console;verbosity=normal'
