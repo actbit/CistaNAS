@@ -191,6 +191,54 @@ public sealed class V8PinnedFileReaderTests
         Assert.Equal(new byte[] { 61 }, unchanged);
     }
 
+    [Fact]
+    public async Task PlaybackReusesOneVerifiedChunkAndEvictsAcrossAnOrdinalChange()
+    {
+        using var f = new Fixture(1024 * 1024);
+        using var login = new CancellationTokenSource();
+        List<V8PinnedChunkRequest> requests = [];
+        using var reader = f.Open((r, m, _) => { requests.Add(r); return f.Fetch(r, m); }, login.Token);
+        reader.EnableShortLivedPlaybackChunkCache();
+        byte[] target = new byte[42];
+        for (int offset = 0; offset < 50; offset += 7)
+        {
+            Assert.Equal(target.Length, await reader.ReadAsync(offset, target));
+            Assert.Equal(f.Plain.AsSpan(offset, target.Length).ToArray(), target);
+        }
+        Assert.Equal(0, Assert.Single(requests).Ordinal);
+        Assert.Equal(target.Length, await reader.ReadAsync(f.ChunkSize, target));
+        Assert.Equal(f.Plain.AsSpan(f.ChunkSize, target.Length).ToArray(), target);
+        Assert.Equal(target.Length, await reader.ReadAsync(0, target));
+        Assert.Equal(new[] { 0, 1, 0 }, requests.Select(x => x.Ordinal));
+        Assert.All(requests, x => Assert.Equal(f.Scope, x.Scope));
+        login.Cancel();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => reader.ReadAsync(0, target).AsTask());
+        Assert.Equal(3, requests.Count);
+    }
+
+    [Fact]
+    public async Task PlaybackFreshnessIsNotExtendedByHitsAndStopsWhenServerRefusesNextRead()
+    {
+        using var f = new Fixture();
+        using var login = new CancellationTokenSource();
+        int fetched = 0;
+        using var reader = f.Open((r, m, _) =>
+        {
+            if (++fetched != 1) throw new IOException("This test source is no longer available.");
+            return f.Fetch(r, m);
+        }, login.Token);
+        reader.EnableShortLivedPlaybackChunkCache();
+        byte[] target = new byte[32];
+        Assert.Equal(32, await reader.ReadAsync(0, target));
+        Assert.Equal(32, await reader.ReadAsync(48, target));
+        Assert.Equal(1, fetched);
+        await Task.Delay(TimeSpan.FromMilliseconds(1050));
+        Array.Fill(target, (byte)0x55);
+        await Assert.ThrowsAsync<IOException>(() => reader.ReadAsync(48, target).AsTask());
+        Assert.Equal(2, fetched);
+        Assert.All(target, b => Assert.Equal((byte)0x55, b));
+    }
+
     private sealed class Fixture : IDisposable
     {
         private readonly byte[] _salt = E2eeCrypto.GenerateFileSalt();

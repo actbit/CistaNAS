@@ -86,6 +86,7 @@ public sealed partial class V8ReceiverSlotsViewModel
                 ?? throw new InvalidDataException();
             if (video)
             {
+                reader.EnableShortLivedPlaybackChunkCache();
                 ReadOnlyFileContent? opened = new V8ReadOnlyFileContent(selected.FileId.ToString("D") + ".mp4", reader);
                 try
                 {

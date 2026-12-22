@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Security.Cryptography;
 
 namespace CistaNAS.Shared.Crypto.V8;
@@ -26,7 +27,7 @@ public delegate ValueTask<V8PinnedChunkReceipt> V8PinnedChunkFetcher(V8PinnedChu
 
 /// <summary>Native preview read-at core, not a route, mount, or writer. Each read publishes
 /// at most 64 KiB, only after every touched chunk matches the pinned manifest and authenticates.
-/// No disk or cache is used.</summary>
+/// No disk is used; callers may opt in to one short-lived verified playback chunk in RAM.</summary>
 public sealed class V8PinnedFileReader : IDisposable
 {
     public const int MaxReadBytes = 64 * 1024;
@@ -35,6 +36,9 @@ public sealed class V8PinnedFileReader : IDisposable
     public const int MaxManifestChunks = 65_536;
     private const int BudgetUnitBytes = 1024 * 1024;
     private const int DigestBytes = 32;
+    private const int MaxPlaybackCachedHandles = 16;
+    private static readonly TimeSpan PlaybackFreshness = TimeSpan.FromSeconds(1);
+    private static int _playbackCachedHandles;
     // Covers the body, its snapshot, decode input/output, and managed provider scratch.
     // This is not a process RSS limit or a limit on caller-owned buffers.
     private static readonly TransferMemoryBudget Budget = new(384);
@@ -53,6 +57,10 @@ public sealed class V8PinnedFileReader : IDisposable
     private byte[]? _dek;
     private byte[]? _staging;
     private bool _disposed;
+    private Timer? _playbackCacheTimer;
+    private byte[]? _playbackChunk;
+    private int _playbackOrdinal = -1;
+    private long _playbackCheckedAt;
 
     private V8PinnedFileReader(V8PinnedReadScope scope, long length, int chunkSize, int[] revisions,
         byte[] ciphertextHashes, byte[] salt, byte[] dek, V8PinnedChunkFetcher fetch, CancellationToken lifetime)
@@ -69,6 +77,22 @@ public sealed class V8PinnedFileReader : IDisposable
 
     /// <summary>Ends on the authenticated login lifetime or disposal of this read handle.</summary>
     public CancellationToken Cancellation => _stopped;
+
+    /// <summary>Opt in to one verified chunk (up to 1 MiB) for short positioned playback
+    /// reads. This handle never rebinds to another file or generation. Same-chunk local
+    /// reuse can delay noticing a server-side change for at most one second; hits do not
+    /// extend this interval. Local logout/disposal cancels and clears immediately.
+    /// Native decoder buffering is independent of this reader's lifetime.</summary>
+    public void EnableShortLivedPlaybackChunkCache()
+    {
+        lock (_sync)
+        {
+            CheckActive(CancellationToken.None);
+            if (_chunkSize > BudgetUnitBytes || _playbackCacheTimer is not null) return;
+            _playbackCacheTimer = new Timer(static state => ((V8PinnedFileReader)state!).ExpirePlaybackChunk(),
+                this, Timeout.InfiniteTimeSpan, Timeout.InfiniteTimeSpan);
+        }
+    }
 
     /// <summary>Open only with the authenticated authority's separately expected scope.
     /// Layout and chunk references are snapshotted. The caller owns and clears groupKey;
@@ -186,6 +210,23 @@ public sealed class V8PinnedFileReader : IDisposable
     private async Task CopyVerifiedChunkAsync(int ordinal, int plaintextLength, int offset, Memory<byte> target,
         CancellationToken ct)
     {
+        lock (_sync)
+        {
+            CheckActive(ct);
+            if (_playbackChunk is { } cached)
+            {
+                if (_playbackOrdinal == ordinal && cached.Length == plaintextLength
+                    && Stopwatch.GetElapsedTime(_playbackCheckedAt) < PlaybackFreshness)
+                {
+                    cached.AsMemory(offset, target.Length).CopyTo(target);
+                    return;
+                }
+                // Seek to a different ordinal or a stale local entry: make the normal
+                // current-generation, current-authority request and verify all bytes again.
+                DropPlaybackChunkLocked();
+            }
+        }
+
         int bodyLength = plaintextLength + E2eeCrypto.ChunkOverhead + (ordinal == 0 ? E2eeCrypto.SaltSize : 0);
         int cost = (bodyLength * 5 + MaxReadBytes + BudgetUnitBytes - 1) / BudgetUnitBytes;
         using var reservation = await Budget.ReserveAsync(cost, ct).ConfigureAwait(false);
@@ -216,6 +257,7 @@ public sealed class V8PinnedFileReader : IDisposable
             {
                 CheckActive(ct);
                 plain.AsMemory(offset, target.Length).CopyTo(target);
+                if (TryRetainPlaybackChunkLocked(ordinal, plain)) plain = null;
             }
         }
         finally
@@ -225,6 +267,41 @@ public sealed class V8PinnedFileReader : IDisposable
             if (dek is not null) CryptographicOperations.ZeroMemory(dek);
             if (plain is not null) CryptographicOperations.ZeroMemory(plain);
         }
+    }
+
+    private bool TryRetainPlaybackChunkLocked(int ordinal, byte[] plaintext)
+    {
+        if (_playbackCacheTimer is null || plaintext.Length is 0 or > BudgetUnitBytes) return false;
+        if (Interlocked.Increment(ref _playbackCachedHandles) > MaxPlaybackCachedHandles)
+        {
+            Interlocked.Decrement(ref _playbackCachedHandles);
+            return false;
+        }
+        _playbackChunk = plaintext;
+        _playbackOrdinal = ordinal;
+        _playbackCheckedAt = Stopwatch.GetTimestamp();
+        _playbackCacheTimer.Change(PlaybackFreshness, Timeout.InfiniteTimeSpan);
+        return true;
+    }
+
+    private void ExpirePlaybackChunk()
+    {
+        lock (_sync)
+        {
+            if (_playbackChunk is null) return;
+            var remaining = PlaybackFreshness - Stopwatch.GetElapsedTime(_playbackCheckedAt);
+            if (remaining <= TimeSpan.Zero) DropPlaybackChunkLocked();
+            else _playbackCacheTimer?.Change(remaining, Timeout.InfiniteTimeSpan);
+        }
+    }
+
+    private void DropPlaybackChunkLocked()
+    {
+        if (_playbackChunk is not { } bytes) return;
+        CryptographicOperations.ZeroMemory(bytes);
+        _playbackChunk = null;
+        _playbackOrdinal = -1;
+        Interlocked.Decrement(ref _playbackCachedHandles);
     }
 
     private void CheckActive(CancellationToken ct)
@@ -245,6 +322,9 @@ public sealed class V8PinnedFileReader : IDisposable
     {
         lock (_sync)
         {
+            DropPlaybackChunkLocked();
+            _playbackCacheTimer?.Dispose();
+            _playbackCacheTimer = null;
             if (_dek is not null) CryptographicOperations.ZeroMemory(_dek);
             _dek = null;
             if (_staging is not null) CryptographicOperations.ZeroMemory(_staging);
