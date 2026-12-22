@@ -1,12 +1,15 @@
 using System.Text;
+using System.Text.Json.Serialization;
 
 namespace CistaNAS.Shared.Crypto.V8;
 
 public sealed record V8NamespaceSnapshot(Guid DeploymentId, Guid VolumeId, int KeyEpoch, long CatalogRevision,
     V8NamespaceSnapshotEntry[] Entries);
 public sealed record V8NamespaceSnapshotEntry(V8AuthenticatedNamespaceRecord Name, V8ConferredFileProof? FileProof,
-    byte[]? EncryptedFileMetadata);
-public sealed record V8VerifiedNamespaceEntry(string RelativePath, V8PinnedReadScope? FileScope, byte[]? VerifiedMetadata);
+    byte[]? EncryptedFileMetadata,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] V8AuthenticatedNamespaceRecord? InitialName = null);
+public sealed record V8VerifiedNamespaceEntry(string RelativePath, V8PinnedReadScope? FileScope, byte[]? VerifiedMetadata,
+    V8AuthenticatedNamespaceRecord? AuthenticatedName = null);
 public sealed record V8VerifiedNamespace(long CatalogRevision, IReadOnlyList<V8VerifiedNamespaceEntry> Entries);
 
 /// <summary>All-or-nothing projection, only after verifying every name and file statement. Neither
@@ -26,7 +29,7 @@ public static class V8NamespaceProjection
             || snapshot.Entries is not { Length: <= MaxEntries }
             || !V8ContactIdentity.TryConfirmPin(owner, deployment, pin.UserId, pin.Fingerprint, out _))
             throw Invalid();
-        var nodes = new Dictionary<Guid, (V8NamespaceMutation Mutation, string Name, V8PinnedReadScope? Scope, byte[]? Metadata)>();
+        var nodes = new Dictionary<Guid, (V8NamespaceMutation Mutation, string Name, V8PinnedReadScope? Scope, byte[]? Metadata, V8AuthenticatedNamespaceRecord Signed)>();
         var files = new HashSet<Guid>();
         foreach (var entry in snapshot.Entries)
         {
@@ -41,6 +44,17 @@ public static class V8NamespaceProjection
             byte[]? metadata = null;
             if (m.FileId is { } file)
             {
+                if (m.NodeRevision == 2)
+                {
+                    var first = entry.InitialName;
+                    if (first?.Mutation is not { } prior || prior.DeploymentId != deployment || prior.VolumeId != volume
+                        || prior.KeyEpoch != epoch || prior.FileId != file || prior.NodeId != m.NodeId
+                        || prior.NodeRevision != 1 || prior.ContentGeneration != 1 || prior.ParentNodeId is not null
+                        || m.ParentNodeId is not null || prior.OperationId == m.OperationId
+                        || first.NameLookupToken == entry.Name.NameLookupToken
+                        || !V8NamespaceRecords.Verify(prior, pin, owner, first)) throw Invalid();
+                }
+                else if (m.NodeRevision != 1 || entry.InitialName is not null) throw Invalid();
                 if (!files.Add(file) || entry.FileProof?.Scope is not { } candidate
                     || candidate.File != new V8FileDekContext(deployment, volume, file, epoch)
                     || candidate.ContentGeneration < m.ContentGeneration
@@ -51,8 +65,8 @@ public static class V8NamespaceProjection
                     entry.EncryptedFileMetadata) ?? throw Invalid();
                 scope = candidate;
             }
-            else if (entry.FileProof is not null || entry.EncryptedFileMetadata is not null) throw Invalid();
-            if (!nodes.TryAdd(m.NodeId, (m, name, scope, metadata))) throw Invalid();
+            else if (entry.FileProof is not null || entry.EncryptedFileMetadata is not null || entry.InitialName is not null) throw Invalid();
+            if (!nodes.TryAdd(m.NodeId, (m, name, scope, metadata, entry.Name))) throw Invalid();
         }
 
         var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
@@ -71,7 +85,7 @@ public static class V8NamespaceProjection
             string relative = string.Join('/', path);
             if (Encoding.UTF8.GetByteCount(relative) > MaxPathBytes || !seen.Add(relative))
                 throw Invalid();
-            projected.Add(new(relative, node.Scope, node.Metadata));
+            projected.Add(new(relative, node.Scope, node.Metadata, node.Signed));
         }
         return new(snapshot.CatalogRevision, projected.AsReadOnly());
     }

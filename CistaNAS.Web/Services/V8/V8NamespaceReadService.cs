@@ -76,6 +76,26 @@ internal sealed class V8NamespaceReadService(AppDbContext db, IStorageProvider s
         if (rows.Count(n => n.FileId is not null) != byFile.Count
             || rows.Any(n => n.FileId is { } fileId && !byFile.ContainsKey(fileId)))
             return null;
+        // All rename rows and names are read in this same database snapshot.
+        var renamed = await db.Set<V8NamespaceRenameReceiptRecord>().AsNoTracking()
+            .Where(r => r.DeploymentId == deployment && r.VolumeId == volume)
+            .Take(V8NamespaceProjection.MaxEntries + 1).ToArrayAsync(ct);
+        if (renamed.Length > V8NamespaceProjection.MaxEntries || renamed.Any(r => r.KeyEpoch != epoch
+            || r.NodeRevision != 2 || r.CatalogRevision is < 2 || r.CatalogRevision > volumeScope.Revision)
+            || renamed.Select(r => r.NodeId).Distinct().Count() != renamed.Length)
+            return null;
+        var history = renamed.ToDictionary(r => r.NodeId);
+        V8ContactIdentityCard? historyOwner = null;
+        if (history.Count > 0)
+        {
+            var identity = await db.V8SigningIdentities.AsNoTracking().SingleOrDefaultAsync(
+                i => i.DeploymentId == deployment && i.UserId == volumeScope.OwnerId, ct);
+            if (identity is null) return null;
+            historyOwner = new(deployment, volumeScope.OwnerId, identity.SigningPublicKey, identity.Fingerprint);
+            if (!V8IdentityEnrollmentProof.Verify(new(historyOwner, identity.DerivationVersion, identity.Salt,
+                    identity.EnrollmentSignature), deployment, volumeScope.OwnerId)) return null;
+        }
+
         var descriptors = new V8FileDescriptorStore(db);
         var recipient = new V8RecipientFileReadService(db, storage);
         var entries = new List<V8NamespaceSnapshotEntry>(rows.Length);
@@ -93,9 +113,18 @@ internal sealed class V8NamespaceReadService(AppDbContext db, IStorageProvider s
             var scope = new V8FileDekContext(deployment, volume, file, epoch);
             var initial = byFile[file];
             long generation = initial.Generation;
-            var m = record.Mutation;
+            V8AuthenticatedNamespaceRecord initialName = record;
+            if (record.Mutation.NodeRevision != 1
+                || history.ContainsKey(record.Mutation.NodeId))
+            {
+                if (!history.Remove(record.Mutation.NodeId, out var move) || historyOwner is null
+                    || V8RootRenameReadProof.Verify(record, move, historyOwner, generation) is not { } provenInitial)
+                    return null;
+                initialName = provenInitial;
+            }
+            var m = initialName.Mutation;
             if (m.ContentGeneration != initial.InitialNameGeneration || m.OperationId != initial.InitialNameSaveId
-                || !CryptographicOperations.FixedTimeEquals(initial.InitialNameSha256!, V8AtomicNamedCreate.Digest(record))
+                || !CryptographicOperations.FixedTimeEquals(initial.InitialNameSha256!, V8AtomicNamedCreate.Digest(initialName))
                 || !await db.Set<V8SaveOperationReceipt>().AsNoTracking().AnyAsync(r =>
                     r.DeploymentId == deployment && r.VolumeId == volume && r.FileId == file && r.KeyEpoch == epoch
                     && r.OwnerId == volumeScope.OwnerId && r.SaveId == m.OperationId
@@ -117,11 +146,12 @@ internal sealed class V8NamespaceReadService(AppDbContext db, IStorageProvider s
                 || (descriptor.Manifest?.NamedCreateSha256 is not { Length: 32 } hash
                     || !CryptographicOperations.FixedTimeEquals(hash, initial.InitialNameSha256!)))
                 return null;
-            entries.Add(new(record, proof, descriptor.EncryptedMetadata));
+            entries.Add(new(record, proof, descriptor.EncryptedMetadata,
+                ReferenceEquals(initialName, record) ? null : initialName));
         }
         // Do not expose a directory-only snapshot to a receiver until a reusable verified
         // recipient-grant service is factored out. Empty means no data to reveal.
-        if (!verifiedRecipient && entries.Count > 0) return null;
+        if (history.Count != 0 || !verifiedRecipient && entries.Count > 0) return null;
         return new(deployment, volume, epoch, volumeScope.Revision, entries.ToArray());
     }
 }
