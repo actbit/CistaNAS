@@ -30,6 +30,14 @@
                 </StackPanel>
                 <Separator />
                 <TextBlock FontWeight="Bold" Text="新規ボリューム" />
+                <StackPanel x:Name="LinuxMountActions" IsVisible="False" Spacing="8">
+                    <TextBlock Text="Linux V8: localhost HTTPS・読み取り専用（書き込み・リモート非対応）" TextWrapping="Wrap" />
+                    <TextBox x:Name="LinuxMountFolder" Watermark="空の非公開フォルダの絶対パス" />
+                    <TextBox x:Name="LinuxMountPassword" PasswordChar="*" MaxLength="1024" IsUndoEnabled="False"
+                             Watermark="ボリュームパスワード" />
+                    <Button x:Name="MountLinux" Content="読み取り専用でマウント" Click="MountLinuxClick" IsEnabled="False" />
+                    <Button x:Name="UnmountLinux" Content="マウントを解除" Click="UnmountLinuxClick" IsEnabled="False" />
+                </StackPanel>
                 <TextBox x:Name="NewPassword" PasswordChar="*" MaxLength="1024" Watermark="新しいボリュームパスワード" />
                 <TextBox x:Name="ConfirmPassword" PasswordChar="*" MaxLength="1024" Watermark="もう一度入力" />
                 <Button x:Name="Prepare" Content="新規作成を準備" Click="PrepareClick" />
