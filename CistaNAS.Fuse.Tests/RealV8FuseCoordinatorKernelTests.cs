@@ -59,7 +59,7 @@ public sealed class RealV8FuseCoordinatorKernelTests
                 await WaitForReleaseAsync(adapter);
             });
 
-            await RunMountAsync(async () =>
+            await RunMountAsync(async adapter =>
             {
                 byte[] fresh = await File.ReadAllBytesAsync(path);
                 Assert.Equal(expected, fresh);
