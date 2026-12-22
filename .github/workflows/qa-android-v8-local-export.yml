@@ -527,13 +527,25 @@ jobs:
           created=[p.strip() for p in children if p.strip()!="cista-export-proof.bin"]
           if len(created)!=1 or not re.fullmatch(r"cista-export-proof[^/]*[.]bin",created[0]):
               raise RuntimeError("expected exactly one stock-provider unique copy")
-          def read(name): return adb("exec-out","cat",remote+"/"+name,raw=True)
-          # adb shell joins arguments; quote only the known generated local destination.
-          prior=read("cista-export-proof.bin")
-          saved=adb("exec-out","cat","'"+remote+"/"+created[0]+"'",raw=True)
-          fixture=(state/"received.bin").read_bytes()
-          if prior!=(state/"prior.bin").read_bytes() or len(saved)!=len(fixture) or hashlib.sha256(saved).digest()!=hashlib.sha256(fixture).digest():
-              raise RuntimeError("independent full export size/SHA or pre-existing control mismatch")
           print(out,flush=True)
-          print(f"PASS_ANDROID_V8_NATIVE_FOLDER_EXPORT_UNIQUE_SHA size={len(saved)} sha256={hashlib.sha256(saved).hexdigest()}")
+          print("QA_EXPORT_REAL_PICKER_UNIQUE_CHILD_CONFIRMED",flush=True)
+          prior_path=state/"independent-guard.bin"
+          saved_path=state/"independent-export.bin"
+          adb("pull",remote+"/cista-export-proof.bin",str(prior_path))
+          adb("pull",remote+"/"+created[0],str(saved_path))
+          prior=prior_path.read_bytes()
+          expected_prior=(state/"prior.bin").read_bytes()
+          if prior!=expected_prior:
+              raise RuntimeError(f"independent pre-existing sentinel mismatch actualBytes={len(prior)} expectedBytes={len(expected_prior)}")
+          print(f"QA_EXPORT_PREEXISTING_FILE_BYTE_MATCH size={len(prior)}",flush=True)
+          saved=saved_path.read_bytes()
+          fixture=(state/"received.bin").read_bytes()
+          if len(saved)!=len(fixture):
+              raise RuntimeError(f"independent saved size mismatch actualBytes={len(saved)} expectedBytes={len(fixture)}")
+          print(f"QA_EXPORT_INDEPENDENT_SIZE_MATCH size={len(saved)}",flush=True)
+          actual_hash=hashlib.sha256(saved).hexdigest()
+          expected_hash=hashlib.sha256(fixture).hexdigest()
+          if actual_hash!=expected_hash:
+              raise RuntimeError(f"independent saved SHA mismatch actual={actual_hash} expected={expected_hash}")
+          print(f"PASS_ANDROID_V8_NATIVE_FOLDER_EXPORT_UNIQUE_SHA size={len(saved)} sha256={actual_hash}")
           UI
