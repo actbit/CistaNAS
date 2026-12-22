@@ -17,7 +17,7 @@
             <StackPanel x:Name="ProofPanel" IsVisible="False" Spacing="8">
                 <TextBox x:Name="SigningPassword" MaxLength="1024" PasswordChar="*" IsUndoEnabled="False"
                          PlaceholderText="V8 通信用パスワード（署名用）" />
-                <Button Content="共有用署名を保存・再試行" Click="PublishProofClick" />
+                <Button x:Name="PublishProof" Content="共有用署名を保存・再試行" Click="PublishProofClick" />
                 <Button Content="署名を確認せず終了" Click="StopProofClick" />
             </StackPanel>
             <TextBlock x:Name="Status" TextWrapping="Wrap" />

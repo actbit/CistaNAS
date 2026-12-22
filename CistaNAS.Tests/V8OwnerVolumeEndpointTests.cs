@@ -1060,7 +1060,8 @@ public sealed partial class V8OwnerVolumeEndpointTests
                                         var bootstrap = Assert.IsType<V8OwnOwnerVolume>(
                                             await client.ReadOwnOwnerVolumeAsync(bound, uploadVolumeId));
                                         return (bound, bootstrap);
-                                    }, selectedPath, System.Text.Encoding.UTF8.GetString(password));
+                                    }, selectedPath, System.Text.Encoding.UTF8.GetString(password),
+                                        System.Text.Encoding.UTF8.GetString(ownerCommunication));
                                 var openedUpload = Assert.IsType<V8OwnOwnerVolume>(
                                     await typedOwner.ReadOwnOwnerVolumeAsync(ownerBinding, uploadVolumeId));
                                 using var uploadedGroupKey = V8OwnerPasswordBootstrap.Open(
