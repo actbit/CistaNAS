@@ -260,6 +260,7 @@ jobs:
           dotnet tool install --tool-path "$RUNNER_TEMP/v8-ef" dotnet-ef --version 10.0.16
           for provider in Sqlite PostgreSql; do
             project="CistaNAS.Web.Migrations.$provider"
+            dotnet restore "$project"
             "$RUNNER_TEMP/v8-ef/dotnet-ef" migrations add V8DormantNamespaceNodes \
               --context AppDbContext --project "$project" --startup-project "$project" --output-dir Migrations
             "$RUNNER_TEMP/v8-ef/dotnet-ef" migrations has-pending-model-changes \
