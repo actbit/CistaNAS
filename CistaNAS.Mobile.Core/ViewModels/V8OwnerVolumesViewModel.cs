@@ -209,6 +209,7 @@ public sealed partial class V8OwnerVolumesViewModel : SessionViewModelBase
     private void Reset()
     {
         ResetFileSave();
+        ResetShare();
         FilePassword = FileStatus = "";
         _identity = null;
         _owner = null;
