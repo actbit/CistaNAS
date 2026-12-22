@@ -109,11 +109,14 @@ public sealed class V8LoopbackOwnerCliTests
                 {
                     using var group = V8OwnerPasswordBootstrap.Open(state.Scope, state.PasswordWrap, volumePass);
                     Guid docs = Guid.NewGuid(), nested = Guid.NewGuid();
+                    byte[] groupBytes = group.Borrow().ToArray();
+                    try
+                    {
                     Assert.True(await api.CreateVerifiedOwnerRootDirectoryAsync(ownerScope,
-                        V8NamespaceRecords.Seal("docs", group.Borrow(), new(deployment, volume, docs, null, null, 1, 1, 0, docs),
+                        V8NamespaceRecords.Seal("docs", groupBytes, new(deployment, volume, docs, null, null, 1, 1, 0, docs),
                             ownerPin, phrase, enrollment.Salt, 1), login.Token));
                     Assert.True(await api.CreateVerifiedOwnerRootChildDirectoryAsync(ownerScope,
-                        V8NamespaceRecords.Seal("nested", group.Borrow(), new(deployment, volume, nested, docs, null, 1, 1, 0, nested),
+                        V8NamespaceRecords.Seal("nested", groupBytes, new(deployment, volume, nested, docs, null, 1, 1, 0, nested),
                             ownerPin, phrase, enrollment.Salt, 1), login.Token));
                     using var top = new MemoryStream(extra["extra.bin"], false);
                     await SaveAsync(await api.PrepareNamedOwnerRootFileAsync(ownerScope, state, "extra.bin", top, top.Length,
@@ -123,9 +126,11 @@ public sealed class V8LoopbackOwnerCliTests
                         new(deployment, volume, Guid.NewGuid(), 1), Guid.NewGuid(), nested, "extra.bin", deep, deep.Length,
                         volumePass, phrase, login.Token, chunkSize: 4096, deeper: true));
                     var catalog = Assert.IsType<V8VerifiedNamespace>(await api.ListVerifiedOwnerNamespaceAsync(
-                        ownerScope, enrollment.Card, volume, 1, group.Borrow().ToArray(), login.Token));
+                        ownerScope, enrollment.Card, volume, 1, groupBytes, login.Token));
                     pairedRevision = catalog.CatalogRevision;
                     Assert.Equal(5, catalog.Entries.Count);
+                    }
+                    finally { CryptographicOperations.ZeroMemory(groupBytes); }
                     async Task SaveAsync(CistaNasV8SigningIdentityClient.OwnerFileSaveDraft item)
                     {
                         await api.BeginOwnerFileSaveAsync(ownerScope, item, login.Token);
