@@ -270,6 +270,25 @@ jobs:
           marker='        return OpenPinnedPathAsync(path, () => RequireReceiverScope(login), expected, metadata, key, loginLifetime, ct);'
           assert t.count(marker)==1
           t=t.replace(marker,'        QaRecipientStage?.Invoke("QA_API_SLOT_OPEN_DESCRIPTOR_BEGIN");\n'+marker)
+          marker='        return OpenSelectedRecipientFileAsync(login, received, selected, independentlyVerifiedScope,'
+          assert t.count(marker)==1
+          t=t.replace(marker,'        QaRecipientStage?.Invoke("QA_API_OWNER_PROOF_VERIFIED");\n'+marker)
+          marker='        byte[] key = OpenReceivedKey(login, received, slotPassphrase);'
+          assert t.count(marker)==1
+          t=t.replace(marker,'        QaRecipientStage?.Invoke("QA_API_LOCAL_SLOT_OPEN_BEGIN");\n'+marker)
+          needle='''        return await OpenOwnerSignedRecipientFileAsync(login, received, selected, expected,
+                  reply.Proof, reply.EncryptedMetadata, slotPassphrase.Span, loginLifetime, linked.Token).ConfigureAwait(false);'''
+          # Preserve the exact implementation. This experimental fixture only dispatches its
+          # synchronous start on a dedicated worker, outside the network continuation's pool slot.
+          start=t.index('        return await OpenOwnerSignedRecipientFileAsync(login, received, selected, expected,')
+          end=t.index('.ConfigureAwait(false);',start)+len('.ConfigureAwait(false);')
+          t=t[:start]+'''        return await Task.Factory.StartNew(() =>
+                  {
+                      QaRecipientStage?.Invoke("QA_API_ISOLATED_UNLOCK_WORKER");
+                      return OpenOwnerSignedRecipientFileAsync(login, received, selected, expected,
+                          reply.Proof, reply.EncryptedMetadata, slotPassphrase.Span, loginLifetime, linked.Token);
+                  }, linked.Token, TaskCreationOptions.LongRunning, TaskScheduler.Default)
+                  .Unwrap().ConfigureAwait(false);'''+t[end:]
           p.write_text(t)
           p=Path('CistaNAS.Web/Program.cs')
           t=p.read_text()
