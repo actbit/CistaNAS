@@ -9,6 +9,8 @@
     <Copyright>Copyright (c) Olof Lagerkvist, LTR Data</Copyright>
   </PropertyGroup>
   <ItemGroup>
+    <InternalsVisibleTo Include="CistaNAS.Fuse.Tests" />
+    <InternalsVisibleTo Include="CistaNAS.FileSystem" />
     <PackageReference Include="LTRData.Extensions.Native" Version="1.0.24" />
     <PackageReference Include="Microsoft.Bcl.HashCode" Version="6.0.0" />
     <PackageReference Include="System.Collections.Immutable" Version="11.0.1" />
