@@ -24,6 +24,7 @@ internal sealed class V8FuseNamedProjection : ILinuxFuseBackend, IAsyncDisposabl
     private readonly Func<string, CancellationToken, Task<NewFile>>? _createRoot;
     private readonly Func<string, CancellationToken, Task>? _mkdirRoot;
     private readonly Func<Binding, string, CancellationToken, Task>? _renameRoot;
+    private readonly Func<Binding, CancellationToken, Task>? _unlinkRoot;
     internal sealed record NewFile(V8FileDekContext File, V8FuseWriteCoordinator Writer);
     private readonly Func<VerifiedState, CancellationToken, Task<V8FuseWriteCoordinator>> _open;
     private volatile OpenHandle? _active;
@@ -36,7 +37,7 @@ internal sealed class V8FuseNamedProjection : ILinuxFuseBackend, IAsyncDisposabl
         CancellationToken loginLifetime = default,
         Func<string, CancellationToken, Task<NewFile>>? createRoot = null,
         IReadOnlyList<string>? authenticatedDirectories = null, Func<string, CancellationToken, Task>? mkdirRoot = null,
-        Func<Binding, string, CancellationToken, Task>? renameRoot = null)
+        Func<Binding, string, CancellationToken, Task>? renameRoot = null, Func<Binding, CancellationToken, Task>? unlinkRoot = null)
     {
         if (!explicitIsolatedDirectIo || !OperatingSystem.IsLinux() || !Path.IsPathFullyQualified(privateMountPoint))
             throw new NotSupportedException("Named V8 projection is limited to an expressly private Linux fixture.");
@@ -45,6 +46,7 @@ internal sealed class V8FuseNamedProjection : ILinuxFuseBackend, IAsyncDisposabl
         _createRoot = createRoot;
         _mkdirRoot = mkdirRoot;
         _renameRoot = renameRoot;
+        _unlinkRoot = unlinkRoot;
         _getVerifiedState = getVerifiedState ?? throw new ArgumentNullException(nameof(getVerifiedState));
         _open = open ?? throw new ArgumentNullException(nameof(open));
         if (independentlyAuthenticatedNames.Count > MaxFiles
@@ -267,7 +269,34 @@ internal sealed class V8FuseNamedProjection : ILinuxFuseBackend, IAsyncDisposabl
         finally { _lifecycle.Release(); }
     }
     public Task RmdirAsync(string path, CancellationToken ct = default) => throw new NotSupportedException();
-    public Task UnlinkAsync(string path, CancellationToken ct = default) => throw new NotSupportedException();
+    public async Task UnlinkAsync(string path, CancellationToken ct = default)
+    {
+        string name = Validate(path);
+        if (_unlinkRoot is null || name.Length == 0 || name.Contains('/'))
+            throw new NotSupportedException("Only explicitly enabled root file unlink is supported.");
+        await _lifecycle.WaitAsync(ct);
+        try
+        {
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            _loginLifetime.ThrowIfCancellationRequested();
+            Binding binding;
+            lock (_stateGate)
+            {
+                if (_active is not null) throw new E2eeConflictException("Close the active file handle before unlinking.");
+                if (_children.ContainsKey(name)) throw new E2eePathIsDirectoryException();
+                if (!_files.TryGetValue(name, out var existing)) throw new FileNotFoundException();
+                binding = existing;
+            }
+            await _unlinkRoot(binding, ct);
+            lock (_stateGate)
+            {
+                _files.Remove(name);
+                _seen.Remove(name);
+                _children[""].Remove((name, false));
+            }
+        }
+        finally { _lifecycle.Release(); }
+    }
     public async Task RenameAsync(string sourcePath, string destinationPath, bool replace, CancellationToken ct = default)
     {
         string source = Validate(sourcePath), dest = Validate(destinationPath);

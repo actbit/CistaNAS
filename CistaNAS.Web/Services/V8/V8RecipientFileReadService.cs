@@ -38,7 +38,9 @@ internal sealed class V8RecipientFileReadService(AppDbContext db, IStorageProvid
                 on new { file.DeploymentId, file.VolumeId, file.FileId, CompletedGeneration = (long?)file.Generation }
                 equals new { receipt.DeploymentId, receipt.VolumeId, receipt.FileId, receipt.CompletedGeneration }
             from member in slot.AllowedOwners
-            where file.DeploymentId == scope.DeploymentId && file.VolumeId == scope.VolumeId && file.FileId == scope.FileId
+            where !db.Set<V8NamespaceFileTombstoneRecord>().Any(t => t.DeploymentId == scope.DeploymentId
+                && t.VolumeId == scope.VolumeId && t.FileId == scope.FileId)
+                && file.DeploymentId == scope.DeploymentId && file.VolumeId == scope.VolumeId && file.FileId == scope.FileId
                 && file.KeyEpoch == scope.KeyEpoch && file.Generation == expectedGeneration && file.ObjectManifest != null
                 && authority.KeyEpoch == scope.KeyEpoch && !authority.IsRetired
                 && authority.ProtocolVersion == V8VolumeBootstrap.ProtocolVersion && authority.CatalogRevision.HasValue
