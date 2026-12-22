@@ -1,0 +1,60 @@
+name: Verify actual Program and Linux V8 mount via exact localhost TLS
+on:
+  push:
+    branches: [qa/v8-program-multifile-readonly]
+permissions:
+  contents: read
+jobs:
+  isolated:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 10.0.x
+      - name: Check existing native stack without installing or changing anything
+        run: |
+          command -v fusermount3
+          test -c /dev/fuse
+          ldconfig -p | grep libfuse3
+      - name: Run actual Program and real CLI read-only mount and restart
+        run: |
+          set -euo pipefail
+          git rev-parse HEAD HEAD^{tree}
+          dotnet build CistaNAS.Fuse -c Release -m:1 -p:BuildInParallel=false
+          dotnet build CistaNAS.Web -c Release -m:1 -p:BuildInParallel=false
+          export CISTANAS_QA_V8_NAMED_LOOPBACK=1
+          export CISTANAS_QA_V8_MULTI=1
+          export CISTANAS_QA_V8_PROGRAM_DLL="$PWD/CistaNAS.Web/bin/Release/net10.0/CistaNAS.Web.dll"
+          test -f "$CISTANAS_QA_V8_PROGRAM_DLL"
+          export CISTANAS_QA_V8_CLI_DLL="$PWD/CistaNAS.Fuse/bin/Release/net10.0/cistanas-fuse.dll"
+          test -f "$CISTANAS_QA_V8_CLI_DLL"
+          mkdir QaV8OwnerCli
+          cat > QaV8OwnerCli/QaV8OwnerCli.csproj <<'EOF'
+          <Project Sdk="Microsoft.NET.Sdk">
+            <PropertyGroup><TargetFramework>net10.0</TargetFramework><Nullable>enable</Nullable><ImplicitUsings>enable</ImplicitUsings><AssemblyName>CistaNAS.Tests</AssemblyName></PropertyGroup>
+            <ItemGroup>
+              <ProjectReference Include="../CistaNAS.Web/CistaNAS.Web.csproj" />
+              <ProjectReference Include="../CistaNAS.Api.Client/CistaNAS.Api.Client.csproj" />
+              <Compile Include="../CistaNAS.Tests/V8LoopbackOwnerCliTests.cs" />
+              <PackageReference Include="Microsoft.NET.Test.Sdk" Version="18.13.0" />
+              <PackageReference Include="xunit" Version="2.9.3" />
+              <PackageReference Include="xunit.runner.visualstudio" Version="3.1.5" />
+            </ItemGroup>
+          </Project>
+          EOF
+          dotnet test QaV8OwnerCli -c Release -m:1 -p:BuildInParallel=false --filter FullyQualifiedName~V8LoopbackOwnerCliTests --logger 'console;verbosity=normal' --logger 'trx;LogFileName=cli.trx' --results-directory "$RUNNER_TEMP/v8-cli"
+          grep -F 'V8_REAL_PROGRAM_KERNEL_PAIR_SHA 0' "$RUNNER_TEMP/v8-cli/cli.trx"
+          grep -F 'V8_REAL_PROGRAM_KERNEL_PAIR_SHA 1' "$RUNNER_TEMP/v8-cli/cli.trx"
+          grep -F 'V8_REAL_PROGRAM_LEGACY_REFUSED_PAIRED_WORK_ROOT' "$RUNNER_TEMP/v8-cli/cli.trx"
+          grep -F 'V8_REAL_PROGRAM_REJECTED_PAIR_NOT_PUBLISHED' "$RUNNER_TEMP/v8-cli/cli.trx"
+          grep -F 'V8_REAL_PROGRAM_PUBLISHED_WORK_ROLE 0' "$RUNNER_TEMP/v8-cli/cli.trx"
+          grep -F 'V8_REAL_PROGRAM_PUBLISHED_WORK_ROLE 1' "$RUNNER_TEMP/v8-cli/cli.trx"
+          grep -F 'V8_REAL_PROGRAM_DNS_ONLY_SAN_REFUSED_NUMERIC_TLS' "$RUNNER_TEMP/v8-cli/cli.trx"
+          grep -F 'V8_REAL_PROGRAM_HOSTNAME_WRITE_OPEN_REFUSED 0' "$RUNNER_TEMP/v8-cli/cli.trx"
+          grep -F 'V8_REAL_PROGRAM_HOSTNAME_WRITE_OPEN_REFUSED 1' "$RUNNER_TEMP/v8-cli/cli.trx"
+
+          test "$(grep -c "V8_NATIVE_MULTI_SHA" "$RUNNER_TEMP/v8-cli/cli.trx")" -eq 4

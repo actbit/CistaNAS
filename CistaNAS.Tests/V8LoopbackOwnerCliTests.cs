@@ -112,12 +112,15 @@ public sealed class V8LoopbackOwnerCliTests
                     byte[] groupBytes = group.Borrow().ToArray();
                     try
                     {
+                    Console.WriteLine("V8_MULTI_SEED_ROOT_MKDIR begin");
                     Assert.True(await api.CreateVerifiedOwnerRootDirectoryAsync(ownerScope,
                         V8NamespaceRecords.Seal("docs", groupBytes, new(deployment, volume, docs, null, null, 1, 1, 0, docs),
                             ownerPin, phrase, enrollment.Salt, 1), login.Token));
+                    Console.WriteLine("V8_MULTI_SEED_ROOT_MKDIR completed; child mkdir begin");
                     Assert.True(await api.CreateVerifiedOwnerRootChildDirectoryAsync(ownerScope,
                         V8NamespaceRecords.Seal("nested", groupBytes, new(deployment, volume, nested, docs, null, 1, 1, 0, nested),
                             ownerPin, phrase, enrollment.Salt, 1), login.Token));
+                    Console.WriteLine("V8_MULTI_SEED_CHILD_MKDIR completed; file saves begin");
                     using var top = new MemoryStream(extra["extra.bin"], false);
                     await SaveAsync(await api.PrepareNamedOwnerRootFileAsync(ownerScope, state, "extra.bin", top, top.Length,
                         volumePass, phrase, login.Token, chunkSize: 4096));
@@ -129,6 +132,7 @@ public sealed class V8LoopbackOwnerCliTests
                         ownerScope, enrollment.Card, volume, 1, groupBytes, login.Token));
                     pairedRevision = catalog.CatalogRevision;
                     Assert.Equal(5, catalog.Entries.Count);
+                    Console.WriteLine("V8_MULTI_SEED_CATALOG completed; 5 entries");
                     }
                     finally { CryptographicOperations.ZeroMemory(groupBytes); }
                     async Task SaveAsync(CistaNasV8SigningIdentityClient.OwnerFileSaveDraft item)
@@ -880,6 +884,7 @@ public sealed class V8LoopbackOwnerCliTests
             if (multi && createNamed)
             {
                 app.MapV8NamespaceDirectories(deployment);
+                app.MapV8NamespaceChildDirectories(deployment);
                 app.MapV8NamedDeeperAdmittedFileWrites(deployment, storage);
             }
             if (writes) app.MapV8SignedAdmittedFileWrites(deployment, storage);
