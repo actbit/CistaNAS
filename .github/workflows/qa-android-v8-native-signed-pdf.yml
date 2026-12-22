@@ -11,7 +11,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          ref: b3ae442e914cff3556242df7b12304ca6c266f03
+          ref: 438d09a929da477df857a20e1abd2478ba49d0a9
           fetch-depth: 0
           persist-credentials: false
       - uses: actions/setup-dotnet@a98b56852c35b8e3190ac28c8c2271da59106c68
@@ -25,8 +25,8 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          test "$(git rev-parse HEAD)" = "b3ae442e914cff3556242df7b12304ca6c266f03"
-          test "$(git rev-parse HEAD^{tree})" = "e4e3b9a1aeabae38ae37f238634a5ad6362ccbd3"
+          test "$(git rev-parse HEAD)" = "438d09a929da477df857a20e1abd2478ba49d0a9"
+          test "$(git rev-parse HEAD^{tree})" = "f1f05e187ce288bee96676b4180af23a57012e8a"
           git diff --check
           test -c /dev/kvm
           sudo chgrp "$(id -gn)" /dev/kvm
@@ -79,7 +79,8 @@ jobs:
           from pathlib import Path
           p=Path("CistaNAS.Web/Program.cs")
           s=p.read_text()
-          marker="builder.Services.AddCistaNasServices(cista);"
+          marker=("if (pairedOwner is null) builder.Services.AddCistaNasServices(cista);\n"
+                    "else builder.Services.AddDedicatedV8OwnerReads(cista, pairedOwner.Storage);")
           assert s.count(marker)==1
           # Only compiled by the isolated QA workflow. Nothing in this file is published to the product branch.
           s=s.replace(marker,'''var qaEnabled = builder.Configuration.GetValue<bool>("V8StartupFixture:Enabled");
