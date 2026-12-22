@@ -137,10 +137,42 @@ internal static class Program
         var api = new CistaNasApiClient(http);
         string token = await api.LoginAsync(args[2], ReadPassword("Account password: "));
         MountArguments.ValidateMountPoint(path);
+        ConfigureV8LinuxFuseRuntime();
         await V8LoopbackOwnerFuseMount.RunAsync(origin, token, deployment, volume, args[5], path, writable,
             ct => PromptBytes("V8 volume password: ", ct),
             writable ? ct => PromptBytes("V8 communication password: ", ct) : null);
         return 0;
+    }
+
+    private static void ConfigureV8LinuxFuseRuntime()
+    {
+        if (!OperatingSystem.IsLinux()) throw new PlatformNotSupportedException("V8 owner mounting requires Linux.");
+        // This process explicitly selected V8. Do not change the legacy mount loader.
+        NativeLibrary.SetDllImportResolver(typeof(FuseDotNet.FuseService).Assembly, (name, _, _) =>
+        {
+            if (!string.Equals(name, "fuse3", StringComparison.Ordinal)) return IntPtr.Zero;
+            string? multiarch = RuntimeInformation.ProcessArchitecture switch
+            {
+                Architecture.X64 => "x86_64-linux-gnu",
+                Architecture.Arm64 => "aarch64-linux-gnu",
+                Architecture.X86 => "i386-linux-gnu",
+                Architecture.Arm => "arm-linux-gnueabihf",
+                _ => null,
+            };
+            // Use only absolute standard OS library paths. Never consult the current directory,
+            // application directory, environment search lists, user paths or alternate ABI names.
+            string[] locations = multiarch is null
+                ? ["/usr/lib64/libfuse3.so.3", "/lib64/libfuse3.so.3", "/usr/lib/libfuse3.so.3", "/lib/libfuse3.so.3"]
+                : [$"/usr/lib/{multiarch}/libfuse3.so.3", $"/lib/{multiarch}/libfuse3.so.3",
+                    "/usr/lib64/libfuse3.so.3", "/lib64/libfuse3.so.3", "/usr/lib/libfuse3.so.3", "/lib/libfuse3.so.3"];
+            foreach (string path in locations)
+            {
+                if (!NativeLibrary.TryLoad(path, out IntPtr library)) continue;
+                if (NativeLibrary.TryGetExport(library, "fuse_main_real", out _)) return library;
+                NativeLibrary.Free(library);
+            }
+            throw new DllNotFoundException("The system FUSE3 runtime ABI (libfuse3.so.3) is unavailable.");
+        });
     }
 
     private static ValueTask<byte[]> PromptBytes(string label, CancellationToken ct)
