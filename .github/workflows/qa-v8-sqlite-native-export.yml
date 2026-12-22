@@ -1,0 +1,41 @@
+name: Verify native export of a detached V8 SQLite pair
+on:
+  push:
+    branches: [qa/v8-sqlite-native-export]
+permissions:
+  contents: read
+jobs:
+  isolated:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 10.0.x
+      - name: Export generated detached pair and verify the independent SQLite copy
+        run: |
+          set -euo pipefail
+          git rev-parse HEAD HEAD^{tree}
+          export CISTANAS_QA_V8_SQLITE_EXPORT=1
+          mkdir QaV8OwnerCli
+          cat > QaV8OwnerCli/QaV8OwnerCli.csproj <<'EOF'
+          <Project Sdk="Microsoft.NET.Sdk">
+            <PropertyGroup><TargetFramework>net10.0</TargetFramework><Nullable>enable</Nullable><ImplicitUsings>enable</ImplicitUsings><AssemblyName>CistaNAS.Tests</AssemblyName></PropertyGroup>
+            <ItemGroup>
+              <ProjectReference Include="../CistaNAS.Web/CistaNAS.Web.csproj" />
+              <ProjectReference Include="../CistaNAS.Api.Client/CistaNAS.Api.Client.csproj" />
+              <Compile Include="../CistaNAS.Tests/V8LoopbackOwnerCliTests.cs" />
+              <PackageReference Include="Microsoft.NET.Test.Sdk" Version="18.13.0" />
+              <PackageReference Include="xunit" Version="2.9.3" />
+              <PackageReference Include="xunit.runner.visualstudio" Version="3.1.5" />
+            </ItemGroup>
+          </Project>
+          EOF
+          dotnet test QaV8OwnerCli -c Release -m:1 -p:BuildInParallel=false --filter FullyQualifiedName~V8LoopbackOwnerCliTests --logger 'console;verbosity=normal' --logger 'trx;LogFileName=cli.trx' --results-directory "$RUNNER_TEMP/v8-cli"
+          grep -F 'V8_SQLITE_NATIVE_EXPORT_SOURCE' "$RUNNER_TEMP/v8-cli/cli.trx"
+          grep -F 'V8_SQLITE_NATIVE_EXPORT_DESTINATION_RO_DELETE_NO_SIDECARS' "$RUNNER_TEMP/v8-cli/cli.trx"
+          grep -F 'V8_SQLITE_NATIVE_EXPORT_VERIFIED_EXACT_SIGNED_CATALOG' "$RUNNER_TEMP/v8-cli/cli.trx"
+          grep -F 'V8_SQLITE_NATIVE_EXPORT_INDEPENDENT_PLAINTEXT_SHA' "$RUNNER_TEMP/v8-cli/cli.trx"

@@ -41,9 +41,11 @@ public sealed class V8LoopbackOwnerCliTests
     [Fact]
     public async Task ChildCliMountsWritesAndRemountsWithoutAWriterInReadOnlyMode()
     {
-        if (Environment.GetEnvironmentVariable("CISTANAS_QA_V8_CLI_DLL") is not { Length: > 0 } cli)
-            return; // The QA job additionally requires native result markers.
-        Assert.True(OperatingSystem.IsLinux() && File.Exists("/dev/fuse") && Path.IsPathFullyQualified(cli) && File.Exists(cli));
+        string cli = Environment.GetEnvironmentVariable("CISTANAS_QA_V8_CLI_DLL") ?? "";
+        bool sqliteExport = Environment.GetEnvironmentVariable("CISTANAS_QA_V8_SQLITE_EXPORT") == "1";
+        if (!sqliteExport && cli.Length == 0) return;
+        Assert.True(OperatingSystem.IsLinux() && (sqliteExport
+            || File.Exists("/dev/fuse") && Path.IsPathFullyQualified(cli) && File.Exists(cli)));
         string? realWeb = Environment.GetEnvironmentVariable("CISTANAS_QA_V8_PROGRAM_DLL");
         const string owner = "v8-cli-synthetic-owner", filename = "cli-owned.txt";
         const string accountPassword = "Synthetic-loopback-Account-38!";
@@ -97,7 +99,7 @@ public sealed class V8LoopbackOwnerCliTests
                     await api.StageOwnerFileChunkAsync(ownerScope, draft, ordinal, login.Token);
                 Assert.Equal(1, (await api.CommitOwnerFileSaveAsync(ownerScope, draft, login.Token)).Generation);
 
-                if (realWeb is null)
+                if (realWeb is null && !sqliteExport)
                 {
                 await RunChildMountAsync(Origin(server), writable: true, async (child, deadline) =>
                 {
@@ -142,6 +144,11 @@ public sealed class V8LoopbackOwnerCliTests
                 }
                 await server.StopAsync();
             }
+            if (sqliteExport)
+            {
+                await RunDetachedSqliteExportAsync();
+                return;
+            }
             if (realWeb is not null)
             {
                 await RunActualProgramPairAsync(realWeb);
@@ -170,6 +177,119 @@ public sealed class V8LoopbackOwnerCliTests
             CryptographicOperations.ZeroMemory(phrase);
             CryptographicOperations.ZeroMemory(volumePass);
             if (await MountToolAsync("mountpoint", "-q", mount) != 0) root.Delete(recursive: true);
+        }
+
+        async Task RunDetachedSqliteExportAsync()
+        {
+            var expected = new V8ExpectedSnapshot(deployment, volume, 1, 1);
+            string detached = Path.Combine(root.FullName, "detached-pair");
+            var source = await V8QuiescedLocalPair.CopyAsync(dbPath, Path.Combine(root.FullName, "objects"),
+                detached, expected, ownerPin);
+            Assert.Equal(1, source.Files);
+            var sourceDb = Path.Combine(detached, V8QuiescedLocalPair.DatabaseFile);
+            var bytes = SHA256.HashData(await File.ReadAllBytesAsync(sourceDb));
+            long walLength = File.Exists(sourceDb + "-wal") ? new FileInfo(sourceDb + "-wal").Length : 0;
+            byte[]? wal = File.Exists(sourceDb + "-wal")
+                ? SHA256.HashData(await File.ReadAllBytesAsync(sourceDb + "-wal")) : null;
+            string before = JournalSuffixes(sourceDb);
+
+            string destination = root.CreateSubdirectory("independent-sqlite-export").FullName;
+            string newDb = Path.Combine(destination, V8QuiescedLocalPair.DatabaseFile);
+            var output = new LocalStorageProvider(Path.Combine(destination, V8QuiescedLocalPair.ObjectsDirectory),
+                enableImmutableCreate: true);
+            string sourceMode, sourceWhileReadonly, sourceAfterReadonly;
+            using (var from = OpenSqlite(sourceDb, SqliteOpenMode.ReadOnly))
+            {
+                from.Open();
+                using var sourceQuery = from.CreateCommand();
+                sourceQuery.CommandText = "PRAGMA journal_mode";
+                sourceMode = Assert.IsType<string>(sourceQuery.ExecuteScalar());
+                using (var to = OpenSqlite(newDb, SqliteOpenMode.ReadWriteCreate))
+                {
+                    to.Open();
+                    from.BackupDatabase(to);
+                    using var onlyDestination = to.CreateCommand();
+                    onlyDestination.CommandText = "PRAGMA journal_mode=DELETE";
+                    Assert.Equal("delete", Assert.IsType<string>(onlyDestination.ExecuteScalar()), ignoreCase: true);
+                }
+                sourceWhileReadonly = JournalSuffixes(sourceDb);
+            }
+            sourceAfterReadonly = JournalSuffixes(sourceDb);
+            Assert.Equal(bytes, SHA256.HashData(await File.ReadAllBytesAsync(sourceDb)));
+            if (wal is not null)
+                Assert.Equal(wal, SHA256.HashData(await File.ReadAllBytesAsync(sourceDb + "-wal")));
+            Console.WriteLine($"V8_SQLITE_NATIVE_EXPORT_SOURCE mode={sourceMode} wal-bytes={walLength} sidecars={before}/{sourceWhileReadonly}/{sourceAfterReadonly} DB_AND_PRESENT_WAL_UNCHANGED");
+
+            string dstBefore = JournalSuffixes(newDb), dstDuring;
+            using (var ordinaryOpen = OpenSqlite(newDb, SqliteOpenMode.ReadOnly))
+            {
+                ordinaryOpen.Open();
+                using var check = ordinaryOpen.CreateCommand();
+                check.CommandText = "PRAGMA integrity_check";
+                Assert.Equal("ok", Assert.IsType<string>(check.ExecuteScalar()));
+                dstDuring = JournalSuffixes(newDb);
+            }
+            string dstAfter = JournalSuffixes(newDb);
+            Assert.Equal("none", dstBefore);
+            Assert.Equal("none", dstDuring);
+            Assert.Equal("none", dstAfter);
+            Console.WriteLine("V8_SQLITE_NATIVE_EXPORT_DESTINATION_RO_DELETE_NO_SIDECARS");
+            var independentOptions = new DbContextOptionsBuilder<AppDbContext>()
+                .UseSqlite(new SqliteConnectionStringBuilder
+                {
+                    DataSource = newDb,
+                    Mode = SqliteOpenMode.ReadOnly,
+                    Pooling = false,
+                }.ToString()).Options;
+            await using (var restored = new AppDbContext(independentOptions))
+            {
+                var copied = await V8PairedSnapshotVerifier.CopyVerifiedSignedNamespaceAsync(restored,
+                    new LocalStorageProvider(Path.Combine(detached, V8QuiescedLocalPair.ObjectsDirectory)),
+                    output, expected, ownerPin, default);
+                Assert.Equal(source, copied);
+                Assert.Equal(source, await V8PairedSnapshotVerifier.VerifySignedNamespaceAsync(restored, output, expected, ownerPin));
+            }
+            Console.WriteLine("V8_SQLITE_NATIVE_EXPORT_VERIFIED_EXACT_SIGNED_CATALOG");
+            dbPath = newDb;
+            storage = output;
+            await using (var reopened = BuildHttps(writes: false))
+            {
+                await reopened.StartAsync();
+                using var http = new HttpClient(TrustFixture()) { BaseAddress = Origin(reopened) };
+                using var loginResponse = await http.PostAsJsonAsync("/api/v1/auth/login", new LoginRequest(owner, accountPassword));
+                loginResponse.EnsureSuccessStatusCode();
+                var auth = Assert.IsType<LoginResponse>(await loginResponse.Content.ReadFromJsonAsync<LoginResponse>());
+                using var client = new CistaNasV8SigningIdentityClient(Origin(reopened), auth.AccessToken, TrustFixture());
+                var scope = client.BindOwnerVolumes(Assert.IsType<V8OwnSigningIdentity>(await client.GetOwnAsync()), deployment, ownerPin);
+                var state = Assert.IsType<V8OwnOwnerVolume>(await client.ReadOwnOwnerVolumeAsync(scope, volume));
+                using var unlocked = V8OwnerPasswordBootstrap.Open(state.Scope, state.PasswordWrap, volumePass);
+                byte[] key = unlocked.Borrow().ToArray(), plaintext = new byte[initial.Length];
+                try
+                {
+                    var catalog = Assert.IsType<V8VerifiedNamespace>(await client.ListVerifiedOwnerNamespaceAsync(
+                        scope, enrollment.Card, volume, 1, key, login.Token));
+                    var entry = Assert.Single(catalog.Entries);
+                    Assert.Equal(filename, entry.RelativePath);
+                    using var pinned = await client.OpenVerifiedOwnerPinnedFileAsync(scope, entry.FileScope!,
+                        entry.VerifiedMetadata!, key, login.Token);
+                    Assert.Equal(initial.LongLength, pinned.Length);
+                    Assert.Equal(initial.Length, await pinned.ReadAsync(0, plaintext));
+                    byte[] digest = SHA256.HashData(plaintext);
+                    Assert.Equal(SHA256.HashData(initial), digest);
+                    Console.WriteLine($"V8_SQLITE_NATIVE_EXPORT_INDEPENDENT_PLAINTEXT_SHA {plaintext.Length} {Convert.ToHexString(digest)}");
+                }
+                finally { CryptographicOperations.ZeroMemory(key); CryptographicOperations.ZeroMemory(plaintext); }
+                await reopened.StopAsync();
+            }
+            Assert.Equal(bytes, SHA256.HashData(await File.ReadAllBytesAsync(sourceDb)));
+
+            static SqliteConnection OpenSqlite(string path, SqliteOpenMode mode)
+                => new(new SqliteConnectionStringBuilder { DataSource = path, Mode = mode, Pooling = false }.ToString());
+            static string JournalSuffixes(string db)
+            {
+                var names = new[] { "-wal", "-shm", "-journal" }.Where(x => File.Exists(db + x)).ToArray();
+                return names.Length == 0 ? "none" : string.Join(",", names);
+            }
         }
 
         async Task RunActualProgramPairAsync(string web)
