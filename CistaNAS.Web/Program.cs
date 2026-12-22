@@ -20,6 +20,12 @@ using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Options;
 using Microsoft.IdentityModel.Tokens;
 
+if (args.Contains(V8StoppedIndexedStatusCommand.Name, StringComparer.Ordinal))
+{
+    Environment.ExitCode = await V8StoppedIndexedStatusCommand.RunAsync(args);
+    return;
+}
+
 var builder = WebApplication.CreateBuilder(args);
 
 // HTTP/TLS の責務は設定で切り替える。Cloudflare 等が TLS を終端する場合は

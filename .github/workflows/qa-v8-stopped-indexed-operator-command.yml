@@ -1,0 +1,45 @@
+name: Verify actual stopped indexed V8 operator command without hosting
+on:
+  push:
+    branches: [qa/v8-stopped-indexed-operator-command]
+permissions:
+  contents: read
+jobs:
+  isolated:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 10.0.x
+      - name: Exercise ordinary generated indexed status under existing private lease
+        run: |
+          set -euo pipefail
+          git rev-parse HEAD HEAD^{tree}
+          dotnet build CistaNAS.Web -c Release -m:1 -p:BuildInParallel=false
+          export CISTANAS_QA_V8_INDEXED_OPERATOR_DLL="$PWD/CistaNAS.Web/bin/Release/net10.0/CistaNAS.Web.dll"
+          test -f "$CISTANAS_QA_V8_INDEXED_OPERATOR_DLL"
+          mkdir QaV8OwnerCli
+          cat > QaV8OwnerCli/QaV8OwnerCli.csproj <<'EOF'
+          <Project Sdk="Microsoft.NET.Sdk">
+            <PropertyGroup><TargetFramework>net10.0</TargetFramework><Nullable>enable</Nullable><ImplicitUsings>enable</ImplicitUsings><AssemblyName>CistaNAS.Tests</AssemblyName></PropertyGroup>
+            <ItemGroup>
+              <ProjectReference Include="../CistaNAS.Web/CistaNAS.Web.csproj" />
+              <ProjectReference Include="../CistaNAS.Api.Client/CistaNAS.Api.Client.csproj" />
+              <Compile Include="../CistaNAS.Tests/V8LoopbackOwnerCliTests.cs" />
+              <PackageReference Include="Microsoft.NET.Test.Sdk" Version="18.13.0" />
+              <PackageReference Include="xunit" Version="2.9.3" />
+              <PackageReference Include="xunit.runner.visualstudio" Version="3.1.5" />
+            </ItemGroup>
+          </Project>
+          EOF
+          dotnet test QaV8OwnerCli -c Release -m:1 -p:BuildInParallel=false --filter FullyQualifiedName~V8LoopbackOwnerCliTests --logger 'console;verbosity=normal' --logger 'trx;LogFileName=cli.trx' --results-directory "$RUNNER_TEMP/v8-cli"
+          grep -F 'V8_STOPPED_INDEXED_STATUS_HELD_LEASE_REFUSED' "$RUNNER_TEMP/v8-cli/cli.trx"
+          grep -F 'V8_STOPPED_INDEXED_ARCHIVE_AND_WORK_CONTENT_UNCHANGED' "$RUNNER_TEMP/v8-cli/cli.trx"
+          grep -F 'V8_STOPPED_INDEXED_EXPORTED_STATUS_ACTIVE_PARTIAL_AND_COMPLETED' "$RUNNER_TEMP/v8-cli/cli.trx"
+          grep -F 'V8_STOPPED_INDEXED_EXPORTED_PRIOR_PLAINTEXT_SHA' "$RUNNER_TEMP/v8-cli/cli.trx"
+          grep -F 'V8_STOPPED_INDEXED_NORMALIZED_ARCHIVE_PUBLISHED' "$RUNNER_TEMP/v8-cli/cli.trx"
+          grep -F 'V8_INDEXED_OPERATOR_COMMAND_COUNTS_ONLY_ACTIVE1_COMPLETED1' "$RUNNER_TEMP/v8-cli/cli.trx"
