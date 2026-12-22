@@ -17,7 +17,7 @@ internal sealed class V8FuseVerifiedOwnerMount(
         Func<CancellationToken, ValueTask<byte[]>> readOwnedVolumePassword,
         Func<CancellationToken, ValueTask<byte[]>> readOwnedCommunicationPassword,
         CancellationToken loginLifetime, CancellationToken ct = default, bool allowRootCreate = false, bool allowRootMkdir = false,
-        bool allowRootRenameWithoutReplacement = false, bool allowRootUnlink = false)
+        bool allowRootRenameWithoutReplacement = false, bool allowRootUnlink = false, bool allowRootChildCreate = false)
     {
         if (!OperatingSystem.IsLinux() || !confirmedPrivateDirectIo || !Path.IsPathFullyQualified(mountPoint)
             || !loginLifetime.CanBeCanceled)
@@ -33,6 +33,8 @@ internal sealed class V8FuseVerifiedOwnerMount(
             throw new NotSupportedException("The signed V8 writer is unavailable.");
         if (allowRootCreate && !await client.IsNamedOwnerRootSaveAvailableAsync(owner, starting.Token))
             throw new NotSupportedException("The private V8 named root-create capability is unavailable.");
+        if (allowRootChildCreate && !await client.IsNamedOwnerChildSaveAvailableAsync(owner, starting.Token))
+            throw new NotSupportedException("The private V8 named child-create capability is unavailable.");
         byte[] password = await readOwnedVolumePassword(starting.Token);
         byte[] group;
         try
@@ -66,7 +68,8 @@ internal sealed class V8FuseVerifiedOwnerMount(
                 snapshot.Entries.Where(x => x.FileScope is null).Select(x => x.RelativePath).ToArray(),
                 allowRootMkdir ? MkdirRootAsync : null,
                 allowRootRenameWithoutReplacement ? RenameRootAsync : null,
-                allowRootUnlink ? UnlinkRootAsync : null), group, logout);
+                allowRootUnlink ? UnlinkRootAsync : null,
+                allowRootChildCreate ? CreateChildAsync : null), group, logout);
 
             async Task<V8VerifiedNamespace> RequireSnapshot(long minimum, CancellationToken token)
                 => await client.ListVerifiedOwnerNamespaceAsync(owner, pinnedOwner, scope.VolumeId, scope.KeyEpoch,
@@ -153,22 +156,37 @@ internal sealed class V8FuseVerifiedOwnerMount(
                     throw new E2eeConflictException("The authenticated V8 directory operation conflicted.");
             }
 
-            async Task<V8FuseNamedProjection.NewFile> CreateRootAsync(string name, CancellationToken token)
+            Task<V8FuseNamedProjection.NewFile> CreateRootAsync(string leaf, CancellationToken token)
+                => CreateNamedAsync(null, leaf, token);
+
+            Task<V8FuseNamedProjection.NewFile> CreateChildAsync(string parent, string leaf, CancellationToken token)
+                => CreateNamedAsync(parent, leaf, token);
+
+            async Task<V8FuseNamedProjection.NewFile> CreateNamedAsync(string? parent, string leaf, CancellationToken token)
             {
                 var latest = await RequireSnapshot(Volatile.Read(ref minimumRevision), token);
                 Interlocked.Exchange(ref minimumRevision, latest.CatalogRevision);
-                if (latest.Entries.Count >= V8NamespaceProjection.MaxEntries)
-                    throw new V8FuseWriteLimitException();
-                if (latest.Entries.Any(e => string.Equals(e.RelativePath, name, StringComparison.OrdinalIgnoreCase)))
+                if (latest.Entries.Count >= V8NamespaceProjection.MaxEntries) throw new V8FuseWriteLimitException();
+                string path = parent is null ? leaf : parent + "/" + leaf;
+                if (latest.Entries.Any(e => string.Equals(e.RelativePath, path, StringComparison.OrdinalIgnoreCase)))
                     throw new E2eeFileExistsException();
+                Guid? parentId = null;
+                if (parent is not null)
+                {
+                    var directory = latest.Entries.SingleOrDefault(e => e.RelativePath == parent && e.FileScope is null);
+                    if (directory?.AuthenticatedName?.Mutation is not { FileId: null, ParentNodeId: null,
+                            NodeRevision: 1, ContentGeneration: 0 } m || m.NodeId == Guid.Empty)
+                        throw new E2eeConflictException("The independently verified root directory is unavailable.");
+                    parentId = m.NodeId;
+                }
                 var file = new V8FileDekContext(scope.DeploymentId, scope.VolumeId, Guid.NewGuid(), scope.KeyEpoch);
                 var writer = await V8FuseOwnerWriteBinding.OpenIsolatedAsync(true, client, owner, volume,
                     new(file, 0), null, readOwnedVolumePassword, loginLifetime, token, readOwnedCommunicationPassword,
                     (generation, length) =>
                     {
-                        paths[file.FileId] = name;
+                        paths[file.FileId] = path;
                         cache[file.FileId] = new(new(file, generation), length);
-                    }, createRootName: name);
+                    }, createRootName: leaf, createParentNodeId: parentId);
                 return new(file, writer);
             }
 

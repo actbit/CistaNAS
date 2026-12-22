@@ -22,6 +22,7 @@ internal sealed class V8FuseNamedProjection : ILinuxFuseBackend, IAsyncDisposabl
     private readonly Func<Binding, VerifiedState?> _getVerifiedState;
     private readonly CancellationToken _loginLifetime;
     private readonly Func<string, CancellationToken, Task<NewFile>>? _createRoot;
+    private readonly Func<string, string, CancellationToken, Task<NewFile>>? _createChild;
     private readonly Func<string, CancellationToken, Task>? _mkdirRoot;
     private readonly Func<Binding, string, CancellationToken, Task>? _renameRoot;
     private readonly Func<Binding, CancellationToken, Task>? _unlinkRoot;
@@ -37,13 +38,15 @@ internal sealed class V8FuseNamedProjection : ILinuxFuseBackend, IAsyncDisposabl
         CancellationToken loginLifetime = default,
         Func<string, CancellationToken, Task<NewFile>>? createRoot = null,
         IReadOnlyList<string>? authenticatedDirectories = null, Func<string, CancellationToken, Task>? mkdirRoot = null,
-        Func<Binding, string, CancellationToken, Task>? renameRoot = null, Func<Binding, CancellationToken, Task>? unlinkRoot = null)
+        Func<Binding, string, CancellationToken, Task>? renameRoot = null, Func<Binding, CancellationToken, Task>? unlinkRoot = null,
+        Func<string, string, CancellationToken, Task<NewFile>>? createChild = null)
     {
         if (!explicitIsolatedDirectIo || !OperatingSystem.IsLinux() || !Path.IsPathFullyQualified(privateMountPoint))
             throw new NotSupportedException("Named V8 projection is limited to an expressly private Linux fixture.");
         ArgumentNullException.ThrowIfNull(independentlyAuthenticatedNames);
         _loginLifetime = loginLifetime;
         _createRoot = createRoot;
+        _createChild = createChild;
         _mkdirRoot = mkdirRoot;
         _renameRoot = renameRoot;
         _unlinkRoot = unlinkRoot;
@@ -156,15 +159,21 @@ internal sealed class V8FuseNamedProjection : ILinuxFuseBackend, IAsyncDisposabl
             string name = Validate(path);
             if (truncate && !write) throw new UnauthorizedAccessException();
             if (_active is not null) throw new E2eeConflictException("This bounded fixture admits one open file at a time.");
+            int separator = name.LastIndexOf('/');
+            string parent = separator < 0 ? "" : name[..separator];
+            string leaf = separator < 0 ? name : name[(separator + 1)..];
+            bool canCreate = leaf.Length > 0 && (separator < 0 ? _createRoot is not null
+                : !parent.Contains('/') && _createChild is not null);
             bool exists;
             lock (_stateGate)
             {
                 if (_children.ContainsKey(name)) throw new E2eePathIsDirectoryException();
                 exists = _files.ContainsKey(name);
                 if (exists && create && exclusive) throw new E2eeFileExistsException();
-                if (!exists && create && _createRoot is not null && name.Length > 0 && !name.Contains('/'))
+                if (!exists && create && canCreate)
                 {
-                    if (_children[""].Any(e => string.Equals(e.Name, name, StringComparison.OrdinalIgnoreCase)))
+                    if (!_children.TryGetValue(parent, out var children)) throw new DirectoryNotFoundException();
+                    if (children.Any(e => string.Equals(e.Name, leaf, StringComparison.OrdinalIgnoreCase)))
                         throw new E2eeFileExistsException();
                     if (_files.Count >= MaxFiles) throw new V8FuseWriteLimitException();
                 }
@@ -174,9 +183,8 @@ internal sealed class V8FuseNamedProjection : ILinuxFuseBackend, IAsyncDisposabl
             if (!exists && create)
             {
                 if (!write) throw new UnauthorizedAccessException();
-                if (_createRoot is null || name.Length == 0 || name.Contains('/'))
-                    throw new NotSupportedException("Only explicitly enabled root names can be created.");
-                var pending = await _createRoot(name, ct);
+                if (!canCreate) throw new NotSupportedException("Only explicitly enabled root or root-directory child names can be created.");
+                var pending = separator < 0 ? await _createRoot!(leaf, ct) : await _createChild!(parent, leaf, ct);
                 created = pending.File;
                 opened = pending.Writer;
             }
@@ -212,7 +220,12 @@ internal sealed class V8FuseNamedProjection : ILinuxFuseBackend, IAsyncDisposabl
             {
                 // Only after an owner-signed receipt: readers never see an unconfirmed path.
                 if (_files.TryAdd(active.Path, new(active.Path, new(file, 1))))
-                    _children[""].Add((active.Path, false));
+                {
+                    int separator = active.Path.LastIndexOf('/');
+                    string parent = separator < 0 ? "" : active.Path[..separator];
+                    string leaf = separator < 0 ? active.Path : active.Path[(separator + 1)..];
+                    _children[parent].Add((leaf, false));
+                }
             }
         }
     }
