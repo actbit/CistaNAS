@@ -40,6 +40,8 @@ jobs:
             <ItemGroup>
               <ProjectReference Include="../CistaNAS.Web/CistaNAS.Web.csproj" />
               <ProjectReference Include="../CistaNAS.Api.Client/CistaNAS.Api.Client.csproj" />
+              <ProjectReference Include="../CistaNAS.FileSystem/CistaNAS.FileSystem.csproj" />
+              <ProjectReference Include="../CistaNAS.Client.Viewer/CistaNAS.Client.Viewer.csproj" />
               <Compile Include="../CistaNAS.Tests/V8LoopbackOwnerCliTests.cs" />
               <PackageReference Include="Microsoft.NET.Test.Sdk" Version="18.13.0" />
               <PackageReference Include="xunit" Version="2.9.3" />
