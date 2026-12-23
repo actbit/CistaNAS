@@ -3,6 +3,7 @@ using System.Security.Cryptography;
 using System.Text;
 using Avalonia.Controls;
 using Avalonia.Interactivity;
+using Avalonia.Platform.Storage;
 using Avalonia.Threading;
 using CistaNAS.Client.Api;
 using CistaNAS.Client.Services;
@@ -228,6 +229,40 @@ public partial class V8OwnerVolumesWindow : Window
         Status.Text = "ドライブのマウントを解除しました。";
     });
 
+    private async void PickLinuxMountFolderClick(object? sender, RoutedEventArgs e) => await Run(async () =>
+    {
+        if (!LinuxMountActions.IsVisible || _linuxStop is not null) return;
+        try
+        {
+            if (!StorageProvider.CanPickFolder)
+            {
+                Status.Text = "フォルダ選択を利用できません。絶対パスを入力してください。";
+                return;
+            }
+            var folders = await StorageProvider.OpenFolderPickerAsync(new FolderPickerOpenOptions
+            {
+                AllowMultiple = false, Title = "空の非公開マウント先フォルダを選択"
+            });
+            using var folder = folders.Count == 1 ? folders[0] : null;
+            if (folder is null || _stop.IsCancellationRequested) return;
+            var path = folder.TryGetLocalPath();
+            if (string.IsNullOrWhiteSpace(path) || !Path.IsPathFullyQualified(path))
+            {
+                Status.Text = "ローカルフォルダを選択するか、絶対パスを入力してください。";
+                return;
+            }
+            // Selecting a directory does not mount, create, or alter it.
+            // The existing mount helper independently validates the selected directory.
+            LinuxMountFolder.Text = path;
+            Status.Text = "フォルダを選択しました。ボリュームパスワードを入力してマウントしてください。";
+        }
+        catch (Exception)
+        {
+            if (!_stop.IsCancellationRequested)
+                Status.Text = "フォルダを選択できません。絶対パスを入力してください。";
+        }
+    });
+
     private async void MountLinuxClick(object? sender, RoutedEventArgs e)
     {
         if (_busy || _stop.IsCancellationRequested || _linuxStop is not null
@@ -246,6 +281,7 @@ public partial class V8OwnerVolumesWindow : Window
         _linuxStop = stop;
         SetDraftState();
         Status.Text = "読み取り専用マウントを準備しています。";
+        LinuxMountStatus.Text = $"準備中: {folder}";
         try
         {
             await helper.RunAsync(owner, volume, folder, ct =>
@@ -258,19 +294,30 @@ public partial class V8OwnerVolumesWindow : Window
                 await Dispatcher.UIThread.InvokeAsync(() =>
                 {
                     if (!ct.IsCancellationRequested && !_stop.IsCancellationRequested)
+                    {
                         Status.Text = "読み取り専用でマウントしました。";
+                        LinuxMountStatus.Text = $"読み取り専用: {folder}\nボリューム: {volume:D}";
+                    }
                 });
                 await Task.Delay(Timeout.InfiniteTimeSpan, ct);
             }, stop.Token);
+            if (!_stop.IsCancellationRequested) LinuxMountStatus.Text = "マウント処理を終了しました。";
         }
         catch (OperationCanceledException) when (stop.IsCancellationRequested)
         {
-            if (!_stop.IsCancellationRequested) Status.Text = "読み取り専用マウントを解除しました。";
+            if (!_stop.IsCancellationRequested)
+            {
+                Status.Text = "読み取り専用マウントを解除しました。";
+                LinuxMountStatus.Text = "マウント処理を終了しました。";
+            }
         }
         catch (Exception failure)
         {
             if (!_stop.IsCancellationRequested)
+            {
                 Status.Text = "マウントまたは解除を確認できません。フォルダ、localhost、FUSE を確認してください。";
+                LinuxMountStatus.Text = $"状態を確認できません: {folder}";
+            }
             else
                 System.Diagnostics.Trace.TraceWarning("V8 Linux mount cleanup failed: {0}", failure.GetType().Name);
         }
@@ -287,6 +334,7 @@ public partial class V8OwnerVolumesWindow : Window
     {
         if (_linuxStop is not { } stop || stop.IsCancellationRequested) return;
         Status.Text = "マウントを解除しています。";
+        LinuxMountStatus.Text = "解除中…";
         stop.Cancel();
     }
 
@@ -333,6 +381,6 @@ public partial class V8OwnerVolumesWindow : Window
         UnmountDrive.IsEnabled = _mountedV8Key is not null;
         MountLinux.IsEnabled = OpenSave.IsEnabled && _linuxStop is null;
         UnmountLinux.IsEnabled = _linuxStop is not null;
-        LinuxMountFolder.IsEnabled = LinuxMountPassword.IsEnabled = _linuxStop is null;
+        LinuxMountFolder.IsEnabled = LinuxMountPassword.IsEnabled = PickLinuxMountFolder.IsEnabled = _linuxStop is null;
     }
 }
