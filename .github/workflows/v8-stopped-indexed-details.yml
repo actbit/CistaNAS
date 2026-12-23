@@ -1,0 +1,55 @@
+name: Verify actual Program and Linux V8 mount via exact localhost TLS
+on:
+  push:
+    branches: [qa/v8-stopped-indexed-details]
+permissions:
+  contents: read
+jobs:
+  isolated:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 10.0.x
+      - name: Check existing native stack without installing or changing anything
+        run: |
+          command -v fusermount3
+          test -c /dev/fuse
+          ldconfig -p | grep libfuse3
+      - name: Run actual Program and real CLI read-only mount and restart
+        run: |
+          set -euo pipefail
+          git rev-parse HEAD HEAD^{tree}
+          dotnet build CistaNAS.Fuse -c Release -m:1 -p:BuildInParallel=false
+          dotnet build CistaNAS.Web -c Release -m:1 -p:BuildInParallel=false
+          export CISTANAS_QA_V8_NAMED_LOOPBACK=1
+          export CISTANAS_QA_V8_PROGRAM_DLL="$PWD/CistaNAS.Web/bin/Release/net10.0/CistaNAS.Web.dll"
+          test -f "$CISTANAS_QA_V8_PROGRAM_DLL"
+          export CISTANAS_QA_V8_INDEXED_OPERATOR_DLL="$CISTANAS_QA_V8_PROGRAM_DLL"
+          export CISTANAS_QA_STOPPED_INDEXED_DETAILS=1
+          export CISTANAS_QA_V8_CLI_DLL="$PWD/CistaNAS.Fuse/bin/Release/net10.0/cistanas-fuse.dll"
+          test -f "$CISTANAS_QA_V8_CLI_DLL"
+          mkdir QaV8OwnerCli
+          cat > QaV8OwnerCli/QaV8OwnerCli.csproj <<'EOF'
+          <Project Sdk="Microsoft.NET.Sdk">
+            <PropertyGroup><TargetFramework>net10.0</TargetFramework><Nullable>enable</Nullable><ImplicitUsings>enable</ImplicitUsings><AssemblyName>CistaNAS.Tests</AssemblyName></PropertyGroup>
+            <ItemGroup>
+              <ProjectReference Include="../CistaNAS.Web/CistaNAS.Web.csproj" />
+              <ProjectReference Include="../CistaNAS.Api.Client/CistaNAS.Api.Client.csproj" />
+              <ProjectReference Include="../CistaNAS.FileSystem/CistaNAS.FileSystem.csproj" />
+              <ProjectReference Include="../CistaNAS.Client.Viewer/CistaNAS.Client.Viewer.csproj" />
+              <Compile Include="../CistaNAS.Tests/V8LoopbackOwnerCliTests.cs" />
+              <PackageReference Include="Microsoft.NET.Test.Sdk" Version="18.13.0" />
+              <PackageReference Include="xunit" Version="2.9.3" />
+              <PackageReference Include="xunit.runner.visualstudio" Version="3.1.5" />
+            </ItemGroup>
+          </Project>
+          EOF
+          dotnet test QaV8OwnerCli -c Release -m:1 -p:BuildInParallel=false --filter FullyQualifiedName~V8LoopbackOwnerCliTests --logger 'console;verbosity=normal' --logger 'trx;LogFileName=cli.trx' --results-directory "$RUNNER_TEMP/v8-cli"
+
+          grep -F 'V8_STOPPED_INDEXED_EXPORTED_PRIOR_PLAINTEXT_SHA' "$RUNNER_TEMP/v8-cli/cli.trx"
+          grep -F "V8_INDEXED_DETAILS_PRIOR1_CURRENT3_COMPLETED1_2_3_NO_PENDING" "$RUNNER_TEMP/v8-cli/cli.trx"

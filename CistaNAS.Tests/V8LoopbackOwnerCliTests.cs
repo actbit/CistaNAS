@@ -50,6 +50,7 @@ public sealed class V8LoopbackOwnerCliTests
     {
         string cli = Environment.GetEnvironmentVariable("CISTANAS_QA_V8_CLI_DLL") ?? "";
         string? operatorProgram = Environment.GetEnvironmentVariable("CISTANAS_QA_V8_INDEXED_OPERATOR_DLL");
+        bool detailsProof = Environment.GetEnvironmentVariable("CISTANAS_QA_STOPPED_INDEXED_DETAILS") == "1";
         if (operatorProgram is null && cli.Length == 0) return;
         Assert.True(OperatingSystem.IsLinux() && (operatorProgram is not null
             || File.Exists("/dev/fuse") && Path.IsPathFullyQualified(cli) && File.Exists(cli)));
@@ -329,6 +330,23 @@ public sealed class V8LoopbackOwnerCliTests
                     Assert.Equal(2, draft.ChunkCount);
                     await client.BeginOwnerFileSaveAsync(scope, draft, selectLifetime.Token);
                     await client.StageOwnerFileChunkAsync(scope, draft, 0, selectLifetime.Token);
+                    if (detailsProof)
+                    {
+                        await client.StageOwnerFileChunkAsync(scope, draft, 1, selectLifetime.Token);
+                        Assert.Equal(2, (await client.CommitOwnerFileSaveAsync(scope, draft, selectLifetime.Token)).Generation);
+                        using var latestInput = new MemoryStream(initial.AsSpan(0, 112).ToArray(), writable: false);
+                        var latest = await client.PrepareOwnerFileFromStreamAsync(scope, state, prior.File, Guid.NewGuid(),
+                            2, latestInput, latestInput.Length, volumePass, selectLifetime.Token, chunkSize: 4096);
+                        latest = client.SignPreparedOwnerFileSave(scope, latest, phrase, selectLifetime.Token);
+                        await client.BeginOwnerFileSaveAsync(scope, latest, selectLifetime.Token);
+                        await client.StageOwnerFileChunkAsync(scope, latest, 0, selectLifetime.Token);
+                        Assert.Equal(3, (await client.CommitOwnerFileSaveAsync(scope, latest, selectLifetime.Token)).Generation);
+                        var now = Assert.IsType<V8VerifiedNamespace>(await client.ListVerifiedOwnerNamespaceAsync(
+                            scope, enrollment.Card, volume, 1, key, selectLifetime.Token));
+                        Assert.Equal(3, now.CatalogRevision);
+                        Assert.Equal(new V8PinnedReadScope(prior.File, 3), Assert.Single(now.Entries).FileScope);
+                        pairedRevision = 3;
+                    }
                 }
                 finally { CryptographicOperations.ZeroMemory(key); }
                 await writing.StopAsync();
@@ -355,12 +373,44 @@ public sealed class V8LoopbackOwnerCliTests
             using (var counts = JsonDocument.Parse(inspected.Out))
             {
                 Assert.Equal(4, counts.RootElement.EnumerateObject().Count());
-                Assert.Equal(1, counts.RootElement.GetProperty("active").GetInt32());
+                Assert.Equal(detailsProof ? 0 : 1, counts.RootElement.GetProperty("active").GetInt32());
                 Assert.Equal(0, counts.RootElement.GetProperty("deadlineElapsed").GetInt32());
                 Assert.Equal(0, counts.RootElement.GetProperty("expired").GetInt32());
-                Assert.Equal(1, counts.RootElement.GetProperty("completed").GetInt32());
+                Assert.Equal(detailsProof ? 3 : 1, counts.RootElement.GetProperty("completed").GetInt32());
             }
-            Console.WriteLine("V8_INDEXED_OPERATOR_COMMAND_COUNTS_ONLY_ACTIVE1_COMPLETED1");
+            if (detailsProof)
+            {
+                var detailed = await InspectViaProgramAsync(Path.Combine(root.FullName, "independent-detail-exports"),
+                    drained: true, details: true);
+                Assert.Equal(0, detailed.Exit);
+                Assert.Empty(detailed.Error);
+                using var inventory = JsonDocument.Parse(detailed.Out);
+                var body = inventory.RootElement;
+                Assert.Equal(3, body.EnumerateObject().Count());
+                Assert.Equal(3, body.GetProperty("workingCatalogRevision").GetInt64());
+                var archived = body.GetProperty("priorArchive");
+                Assert.Equal(2, archived.EnumerateObject().Count());
+                Assert.True(archived.GetProperty("verified").GetBoolean());
+                Assert.Equal(1, archived.GetProperty("catalogRevision").GetInt64());
+                var rows = body.GetProperty("operations").EnumerateArray().OrderBy(x =>
+                    x.GetProperty("completedGeneration").GetInt64()).ToArray();
+                Assert.Equal(3, rows.Length);
+                for (int i = 0; i < rows.Length; i++)
+                {
+                    var entry = rows[i];
+                    Assert.Equal(9, entry.EnumerateObject().Count());
+                    Assert.Equal(fileId, entry.GetProperty("fileId").GetGuid());
+                    Assert.Equal(i, entry.GetProperty("expectedGeneration").GetInt64());
+                    Assert.Equal(i + 1, entry.GetProperty("completedGeneration").GetInt64());
+                    Assert.Equal(3, entry.GetProperty("currentDescriptorGeneration").GetInt64());
+                    Assert.Equal("Completed", entry.GetProperty("state").GetString());
+                    Assert.False(entry.GetProperty("tombstoned").GetBoolean());
+                    Assert.Equal(entry.GetProperty("totalOrdinals").GetInt32(), entry.GetProperty("boundOrdinals").GetInt32());
+                }
+                Assert.Equal(saveId, rows[1].GetProperty("saveId").GetGuid());
+                Console.WriteLine("V8_INDEXED_DETAILS_PRIOR1_CURRENT3_COMPLETED1_2_3_NO_PENDING");
+            }
+            else Console.WriteLine("V8_INDEXED_OPERATOR_COMMAND_COUNTS_ONLY_ACTIVE1_COMPLETED1");
             Assert.Equal(workingDatabase, SHA256.HashData(await File.ReadAllBytesAsync(originalWorkDb)));
             Assert.Equal(priorDatabase, SHA256.HashData(await File.ReadAllBytesAsync(beforeDb)));
             Assert.Equal(priorWal, WalDigest(beforeDb));
@@ -372,7 +422,7 @@ public sealed class V8LoopbackOwnerCliTests
             Console.WriteLine($"V8_STOPPED_INDEXED_ARCHIVE_AND_WORK_CONTENT_UNCHANGED priorShm={priorShm}/{File.Exists(beforeDb + "-shm")} workShm={workShm}/{File.Exists(originalWorkDb + "-shm")} workNewEmptyWal={newEmptyWal}");
             Console.WriteLine($"V8_STOPPED_INDEXED_WORK_DB_SHA {Convert.ToHexString(workingDatabase)}");
             Console.WriteLine($"V8_STOPPED_INDEXED_WORK_PREEXISTING_WAL_SHA {(workWal is null ? "absent" : Convert.ToHexString(workWal))}");
-            Console.WriteLine("V8_STOPPED_INDEXED_EXPORTED_STATUS_ACTIVE_PARTIAL_AND_COMPLETED");
+            if (!detailsProof) Console.WriteLine("V8_STOPPED_INDEXED_EXPORTED_STATUS_ACTIVE_PARTIAL_AND_COMPLETED");
 
             // Reopen the independently copied and verified prior export for the old full
             // plaintext. This does not touch the original DB or object store.
@@ -415,7 +465,7 @@ public sealed class V8LoopbackOwnerCliTests
             if (workWal is not null) Assert.Equal(workWal, WalDigest(originalWorkDb));
             else if (File.Exists(originalWorkDb + "-wal")) Assert.Equal(0L, new FileInfo(originalWorkDb + "-wal").Length);
 
-            async Task<(int Exit, string Out, string Error)> InspectViaProgramAsync(string export, bool drained)
+            async Task<(int Exit, string Out, string Error)> InspectViaProgramAsync(string export, bool drained, bool details = false)
             {
                 Assert.True(Path.IsPathFullyQualified(actualWebDll) && File.Exists(actualWebDll));
                 var command = new ProcessStartInfo("dotnet")
@@ -428,10 +478,11 @@ public sealed class V8LoopbackOwnerCliTests
                     actualWebDll, "--v8-inspect-stopped-indexed",
                     "--workspace", root.FullName, "--archived-prior", before, "--fresh-export", export,
                     "--deployment", deployment.ToString("D"), "--volume", volume.ToString("D"),
-                    "--epoch", "1", "--current-revision", "1", "--prior-revision", "1",
+                    "--epoch", "1", "--current-revision", pairedRevision.ToString(System.Globalization.CultureInfo.InvariantCulture), "--prior-revision", "1",
                     "--owner-id", owner, "--owner-fingerprint", ownerPin.Fingerprint,
                 }) command.ArgumentList.Add(value);
                 if (drained) command.ArgumentList.Add("--confirm-stopped-and-drained");
+                if (details) command.ArgumentList.Add("--details");
                 command.Environment.Remove("CistaNas__Jwt__SigningKey");
                 command.Environment["ASPNETCORE_URLS"] = "http://127.0.0.1:0";
                 using var child = Process.Start(command)!;
