@@ -712,6 +712,22 @@ public sealed class V8LoopbackOwnerCliTests
                     await WaitForUiAsync(() => window.FindControl<TextBlock>("Status")!.Text == "読み取り専用でマウントしました。",
                         deadline.Token);
                     Assert.Equal(0, await MountToolAsync("mountpoint", "-q", mount));
+                    // Ordinary owner-list refresh must not hide or change the actual mounted volume.
+                    var expectedMountStatus = $"読み取り専用: {mount}\nボリューム: {volume:D}";
+                    await Dispatcher.UIThread.InvokeAsync(() =>
+                    {
+                        Assert.Equal(expectedMountStatus, window.FindControl<SelectableTextBlock>("LinuxMountStatus")!.Text);
+                        Assert.False(window.FindControl<Button>("PickLinuxMountFolder")!.IsEffectivelyEnabled);
+                        Click(window, "Refresh");
+                    });
+                    await WaitForUiAsync(() => window.FindControl<StackPanel>("Panel")!.IsEnabled, deadline.Token);
+                    await Dispatcher.UIThread.InvokeAsync(() =>
+                    {
+                        Assert.Equal(expectedMountStatus, window.FindControl<SelectableTextBlock>("LinuxMountStatus")!.Text);
+                        Assert.False(window.FindControl<Button>("PickLinuxMountFolder")!.IsEffectivelyEnabled);
+                        Assert.True(window.FindControl<Button>("UnmountLinux")!.IsEffectivelyEnabled);
+                    });
+                    Assert.Equal(0, await MountToolAsync("mountpoint", "-q", mount));
                     Console.WriteLine($"V8_LINUX_UI_NATIVE_READY {iteration}");
                     await use(deadline.Token).WaitAsync(deadline.Token);
                     if (iteration == 0)
@@ -719,6 +735,10 @@ public sealed class V8LoopbackOwnerCliTests
                         await Dispatcher.UIThread.InvokeAsync(() => Click(window, "UnmountLinux"));
                         await WaitForUiAsync(() => window.FindControl<TextBlock>("Status")!.Text == "読み取り専用マウントを解除しました。",
                             deadline.Token);
+                        await WaitForUiAsync(() => window.FindControl<Button>("PickLinuxMountFolder")!.IsEffectivelyEnabled,
+                            deadline.Token);
+                        await Dispatcher.UIThread.InvokeAsync(() =>
+                            Assert.Equal("マウント処理を終了しました。", window.FindControl<SelectableTextBlock>("LinuxMountStatus")!.Text));
                     }
                     else
                     {
