@@ -253,23 +253,24 @@ public sealed class StreamingViewerActivity : Activity
     protected override void OnDestroy()
     {
         _destroyed = true;
-        _positionHandler?.RemoveCallbacksAndMessages(null);
-        _closedRegistration.Dispose();
-        if (_id is not null) AndroidFileViewerLauncher.Files.Remove(_id);
-        if (_surfaceCallbacks is not null) _videoSurface?.Holder?.RemoveCallback(_surfaceCallbacks);
-        _player?.Release();
-        _player?.Dispose();
-        _media?.Dispose();
-        _pageImage?.SetImageBitmap(null);
-        _pageBitmap?.Recycle();
-        _pageBitmap?.Dispose();
-        _pageBitmap = null;
-        // Native PDF rendering is not cancellable. Waiting for it on the main
-        // thread would freeze closing/navigation; release resources off-thread.
-        _ = Task.Run(DisposePdfAsync);
-        _surfaceCallbacks?.Dispose();
-        _positionHandler?.Dispose();
-        base.OnDestroy();
+        int failures = NativeViewerTeardown.Complete(
+            () => base.OnDestroy(),
+            () => _positionHandler?.RemoveCallbacksAndMessages(null),
+            () => _closedRegistration.Dispose(),
+            () => { if (_id is not null) AndroidFileViewerLauncher.Files.Remove(_id); },
+            () => { if (_surfaceCallbacks is not null) _videoSurface?.Holder?.RemoveCallback(_surfaceCallbacks); },
+            () => _player?.Release(),
+            () => _player?.Dispose(),
+            () => _media?.Dispose(),
+            () => _pageImage?.SetImageBitmap(null),
+            () => _pageBitmap?.Recycle(),
+            () => _pageBitmap?.Dispose(),
+            () => _pageBitmap = null,
+            // A pending native PDF render must not block Android navigation.
+            () => _ = Task.Run(DisposePdfAsync),
+            () => _surfaceCallbacks?.Dispose(),
+            () => _positionHandler?.Dispose());
+        if (failures > 0) Android.Util.Log.Warn("CistaNAS", "Native viewer resource cleanup failed.");
     }
 
     private async Task DisposePdfAsync()
