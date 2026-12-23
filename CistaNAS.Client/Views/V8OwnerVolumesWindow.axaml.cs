@@ -25,6 +25,7 @@ public partial class V8OwnerVolumesWindow : Window
     private bool _busy;
     private readonly MountService _v8Drives = new();
     private string? _mountedV8Key;
+    private CancellationTokenSource? _linuxStop;
 
     public V8OwnerVolumesWindow()
     {
@@ -36,6 +37,7 @@ public partial class V8OwnerVolumesWindow : Window
     {
         session.Lifetime.ThrowIfCancellationRequested();
         _session = session;
+        LinuxMountActions.IsVisible = session.LinuxMount is not null;
         DriveActions.IsVisible = MountService.SupportsDriveMount && session.Client.IsNumericLoopbackSession;
         _linked = CancellationTokenSource.CreateLinkedTokenSource(_stop, session.Lifetime);
         _stop = _linked.Token;
@@ -50,6 +52,7 @@ public partial class V8OwnerVolumesWindow : Window
         _cursor = null;
         ClearPasswords();
         DriveVolumePassword.Text = "";
+        LinuxMountPassword.Text = "";
         _ = UnmountOnCloseAsync();
         VolumeIds.ItemsSource = null;
         Fingerprint.Text = Deployment.Text = Prepared.Text = Status.Text = "";
@@ -225,6 +228,68 @@ public partial class V8OwnerVolumesWindow : Window
         Status.Text = "ドライブのマウントを解除しました。";
     });
 
+    private async void MountLinuxClick(object? sender, RoutedEventArgs e)
+    {
+        if (_busy || _stop.IsCancellationRequested || _linuxStop is not null
+            || _session?.LinuxMount is not { } helper || _owner is not { } owner
+            || _pending is not null || VolumeIds.SelectedItem is not Guid volume) return;
+        string folder = LinuxMountFolder.Text?.Trim() ?? "";
+        byte[]? secret = Utf8.GetBytes(LinuxMountPassword.Text ?? "");
+        LinuxMountPassword.Text = "";
+        if (!Path.IsPathFullyQualified(folder) || secret.Length == 0)
+        {
+            CryptographicOperations.ZeroMemory(secret);
+            Status.Text = "空の非公開フォルダの絶対パスとボリュームパスワードを入力してください。";
+            return;
+        }
+        using var stop = CancellationTokenSource.CreateLinkedTokenSource(_stop);
+        _linuxStop = stop;
+        SetDraftState();
+        Status.Text = "読み取り専用マウントを準備しています。";
+        try
+        {
+            await helper.RunAsync(owner, volume, folder, ct =>
+            {
+                ct.ThrowIfCancellationRequested();
+                return ValueTask.FromResult(Interlocked.Exchange(ref secret, null)
+                    ?? throw new InvalidOperationException("One manual mount password is required."));
+            }, async ct =>
+            {
+                await Dispatcher.UIThread.InvokeAsync(() =>
+                {
+                    if (!ct.IsCancellationRequested && !_stop.IsCancellationRequested)
+                        Status.Text = "読み取り専用でマウントしました。";
+                });
+                await Task.Delay(Timeout.InfiniteTimeSpan, ct);
+            }, stop.Token);
+        }
+        catch (OperationCanceledException) when (stop.IsCancellationRequested)
+        {
+            if (!_stop.IsCancellationRequested) Status.Text = "読み取り専用マウントを解除しました。";
+        }
+        catch (Exception failure)
+        {
+            if (!_stop.IsCancellationRequested)
+                Status.Text = "マウントまたは解除を確認できません。フォルダ、localhost、FUSE を確認してください。";
+            else
+                System.Diagnostics.Trace.TraceWarning("V8 Linux mount cleanup failed: {0}", failure.GetType().Name);
+        }
+        finally
+        {
+            if (Interlocked.Exchange(ref secret, null) is { } remaining)
+                CryptographicOperations.ZeroMemory(remaining);
+            _linuxStop = null;
+            if (!_stop.IsCancellationRequested) SetDraftState();
+        }
+    }
+
+    private void UnmountLinuxClick(object? sender, RoutedEventArgs e)
+    {
+        if (_linuxStop is not { } stop || stop.IsCancellationRequested) return;
+        Status.Text = "マウントを解除しています。";
+        stop.Cancel();
+    }
+
     private async Task UnmountOnCloseAsync()
     {
         try { await _v8Drives.UnmountAllAsync(); }
@@ -266,5 +331,8 @@ public partial class V8OwnerVolumesWindow : Window
         Commit.IsEnabled = !canPrepare;
         MountDrive.IsEnabled = OpenSave.IsEnabled && _mountedV8Key is null;
         UnmountDrive.IsEnabled = _mountedV8Key is not null;
+        MountLinux.IsEnabled = OpenSave.IsEnabled && _linuxStop is null;
+        UnmountLinux.IsEnabled = _linuxStop is not null;
+        LinuxMountFolder.IsEnabled = LinuxMountPassword.IsEnabled = _linuxStop is null;
     }
 }

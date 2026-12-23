@@ -8,6 +8,13 @@ namespace CistaNAS.FileSystem.Fuse;
 // Explicit private Linux-x64 libfuse 3.14 session. Not used by the CLI or normal startup.
 internal static class V8LinuxPackagedReadOnlySession
 {
+    private static string PackagedBridgePath => Path.Combine(AppContext.BaseDirectory, "runtimes", "linux-x64", "native",
+        "v8-fuse314-linux-x64.so");
+
+    internal static bool HasQualifiedPackagedBridge
+        => OperatingSystem.IsLinux() && RuntimeInformation.ProcessArchitecture == Architecture.X64
+            && new FileInfo(PackagedBridgePath) is { Exists: true, LinkTarget: null };
+
     internal static async Task RunAsync(string mountPoint, Uri exactLocalOrigin, string accessToken,
         Guid deployment, Guid volumeId, V8SlotSignerPin pinnedOwner,
         Func<CancellationToken, ValueTask<byte[]>> promptVolumePassword, CancellationToken loginLifetime,
@@ -20,8 +27,7 @@ internal static class V8LinuxPackagedReadOnlySession
         V8LoopbackOwnerFuseMount.ValidateOrigin(exactLocalOrigin, useLoopbackHostname: true);
         using var lifetime = CancellationTokenSource.CreateLinkedTokenSource(loginLifetime, stop);
         lifetime.Token.ThrowIfCancellationRequested();
-        string bridge = Path.Combine(AppContext.BaseDirectory, "runtimes", "linux-x64", "native",
-            "v8-fuse314-linux-x64.so");
+        string bridge = PackagedBridgePath;
         var artifact = new FileInfo(bridge);
         if (!artifact.Exists || artifact.LinkTarget is not null)
             throw new PlatformNotSupportedException("Qualified packaged libfuse 3.14 bridge is unavailable.");
