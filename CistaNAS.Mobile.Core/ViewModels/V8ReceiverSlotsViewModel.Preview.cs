@@ -15,6 +15,8 @@ public sealed partial class V8ReceiverSlotsViewModel
     private CancellationTokenSource? _previewStop;
     private V8ReadOnlyFileContent? _openReceivedPdf;
     [ObservableProperty] private bool _hasNamedReceivedPdf;
+    [ObservableProperty] private bool _hasNamedReceivedExport;
+    [ObservableProperty] private string _receivedExportWarning = "";
     [ObservableProperty] private bool _hasReceivedImage;
     [ObservableProperty] private V8ReceivedFileCandidateRow? _selectedReceivedFile;
     [ObservableProperty] private bool _hasSelectedReceivedFile;
@@ -27,6 +29,7 @@ public sealed partial class V8ReceiverSlotsViewModel
     partial void OnSelectedReceivedFileChanged(V8ReceivedFileCandidateRow? value)
     {
         HasSelectedReceivedFile = value is not null;
+        HasNamedReceivedExport = value?.VerifiedName is not null;
         HasNamedReceivedPdf = value?.VerifiedName is { } named
             && string.Equals(Path.GetExtension(named.RelativePath), ".pdf", StringComparison.OrdinalIgnoreCase);
         ClearReceivedPreview();
@@ -65,6 +68,91 @@ public sealed partial class V8ReceiverSlotsViewModel
         ArgumentNullException.ThrowIfNull(show);
         return OpenPreviewCoreAsync(decode, show, false, ct);
     }
+
+    public enum ReceivedExportResult { Saved, Cancelled, Failed, CleanupFailed }
+
+    public Task ExportNamedReceivedFileAsync(
+        Func<string, Func<Task<ReadOnlyFileContent>>, CancellationToken, Task<ReceivedExportResult>> export,
+        CancellationToken ct = default) => RunSessionBusyAsync(async () =>
+    {
+        if (_scope is not { } scope || _discovery is not { } discovery || !IsBound
+            || _certifiedSelection is not { } volume || _certifiedOwner is not { } owner
+            || SelectedReceivedFile is not { VerifiedName: { } name } selected
+            || !ReceivedFiles.Contains(selected)) return;
+        string leaf = Path.GetFileName(name.RelativePath);
+        if (string.IsNullOrEmpty(leaf) || leaf is "." or ".." || leaf.Contains('\\')) return;
+        ReceivedExportWarning = "";
+        using var operation = BeginOperation(app, ct);
+        using var stop = CancellationTokenSource.CreateLinkedTokenSource(operation.Cancellation, scope.Cancellation);
+        long revision = _receivedInputRevision;
+        byte[] password = [];
+        try
+        {
+            try
+            {
+                if (ReceivedPreviewPassword.Length is > 0 and <= 256)
+                    password = Encoding.UTF8.GetBytes(ReceivedPreviewPassword);
+            }
+            finally { ClearReceivedPreview(); }
+            _previewStop = stop;
+            if (password.Length == 0) throw new InvalidDataException();
+            var result = await export(leaf, OpenVerified, stop.Token);
+            if (result == ReceivedExportResult.CleanupFailed)
+            {
+                // Tell the user about a possible incomplete copy even if selection changed mid-save.
+                ReceivedExportWarning = "保存を確認できず、新しく作成したファイルも削除できませんでした。保存先を確認してください。";
+                return;
+            }
+            if (IsCurrent()) operation.Commit(() =>
+            {
+                if (!IsCurrent()) return;
+                ReceivedPreviewStatus = result switch
+                {
+                    ReceivedExportResult.Saved => "保存しました。保存先から読み戻して内容を確認済みです。",
+                    ReceivedExportResult.Cancelled => "保存をキャンセルしました。",
+                    _ => "保存できませんでした。端末内の書き込み可能なフォルダーを選んでください。"
+                };
+            });
+        }
+        catch (OperationCanceledException) { }
+        catch (Exception ex) when (ex is InvalidDataException or ArgumentException or CryptographicException
+            or HttpRequestException or IOException or InvalidOperationException)
+        {
+            if (IsCurrent()) operation.Commit(() =>
+            {
+                if (IsCurrent()) ReceivedPreviewStatus = "保存できませんでした。署名・世代・受け取り用パスワードを確認してください。";
+            });
+        }
+        finally
+        {
+            if (ReferenceEquals(_previewStop, stop)) _previewStop = null;
+            CryptographicOperations.ZeroMemory(password);
+        }
+
+        bool IsCurrent() => !stop.IsCancellationRequested && scope.IsCurrent
+            && ReferenceEquals(_previewStop, stop) && ReferenceEquals(_discovery, discovery)
+            && revision == _receivedInputRevision && ReferenceEquals(SelectedReceivedFile, selected);
+
+        async Task<ReadOnlyFileContent> OpenVerified()
+        {
+            if (!IsCurrent()) throw new OperationCanceledException(stop.Token);
+            V8PinnedFileReader? reader = null;
+            try
+            {
+                reader = await discovery.OpenCertifiedNamedVolumeFileAsync(volume, owner, name,
+                    selected.CatalogRevision, password, stop.Token) ?? throw new InvalidDataException();
+                if (!IsCurrent()) throw new OperationCanceledException(stop.Token);
+                var content = new V8ReadOnlyFileContent(leaf, reader);
+                reader = null;
+                return content;
+            }
+            finally
+            {
+                reader?.Dispose();
+                CryptographicOperations.ZeroMemory(password);
+            }
+        }
+    });
 
     public Task OpenReceivedPdfAsync(CancellationToken ct = default) => RunSessionBusyAsync(async () =>
     {

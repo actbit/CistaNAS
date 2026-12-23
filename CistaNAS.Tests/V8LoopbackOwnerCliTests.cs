@@ -608,6 +608,26 @@ public sealed class V8LoopbackOwnerCliTests
             {
                 Assert.True(named && expectedCertificate is not null);
                 using var mountedLogin = new CancellationTokenSource();
+                async Task BoundaryChecksAsync()
+                {
+                    using var before = new CancellationTokenSource();
+                    before.Cancel();
+                    await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+                        V8LinuxPackagedReadOnlySession.RunAsync(mount, endpoint, token, deployment, volume, ownerPin,
+                            _ => throw new InvalidOperationException("Pre-cancel cannot prompt."),
+                            mountedLogin.Token, _ => throw new InvalidOperationException("Pre-cancel cannot mount."), before.Token));
+                    Assert.Equal(32, await MountToolAsync("mountpoint", "-q", mount));
+                    Console.WriteLine("V8_PACKAGED_PRE_ATTACH_CANCEL_CLEAN");
+                    using var edge = new CancellationTokenSource();
+                    await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+                        V8LinuxPackagedReadOnlySession.RunAsync(mount, endpoint, token, deployment, volume, ownerPin,
+                            _ => ValueTask.FromResult(volumePass.ToArray()), mountedLogin.Token,
+                            _ => throw new InvalidOperationException("Attach-boundary cancellation cannot enter application use."),
+                            edge.Token, attachedObservation: edge.Cancel));
+                    Assert.Equal(32, await MountToolAsync("mountpoint", "-q", mount));
+                    Console.WriteLine("V8_PACKAGED_ATTACH_BOUNDARY_CANCEL_CLEAN");
+                }
+                if (iteration == 0) await BoundaryChecksAsync();
                 using var local = new CistaNasV8SigningIdentityClient(endpoint, token,
                     V8LoopbackOwnerFuseMount.CreateLoopbackHostnameHandler(endpoint));
                 var state = Assert.IsType<V8OwnSigningIdentity>(await local.GetOwnAsync(mountedLogin.Token));
