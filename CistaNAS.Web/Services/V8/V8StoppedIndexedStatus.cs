@@ -12,7 +12,7 @@ internal static class V8StoppedIndexedStatus
 {
     internal enum State { Active, DeadlineElapsed, Expired, Completed }
     internal sealed record Row(Guid FileId, Guid SaveId, long PriorGeneration, State Outcome, int BoundOrdinals,
-        int TotalOrdinals, long? CompletedGeneration);
+        int TotalOrdinals, long? CompletedGeneration, long? CurrentDescriptorGeneration, bool IsTombstoned);
     internal enum Refusal
     {
         None, OperatorNotStoppedAndDrained, UnsupportedPlatform, SnapshotScopeMismatch,
@@ -29,7 +29,7 @@ internal static class V8StoppedIndexedStatus
     internal static async Task<Inspection> InspectAsync(string workspace, string priorRoot,
         V8ExpectedSnapshot expected, V8ExpectedSnapshot priorExpected, V8SlotSignerPin owner,
         bool operatorConfirmsStoppedAndDrained, TimeProvider? clock = null, CancellationToken ct = default,
-        string? freshNativeExportRoot = null)
+        string? freshNativeExportRoot = null, bool includeDescriptorCoordinates = false)
     {
         if (!OperatingSystem.IsLinux()) return Refuse(Refusal.UnsupportedPlatform);
         if (!operatorConfirmsStoppedAndDrained) return Refuse(Refusal.OperatorNotStoppedAndDrained);
@@ -183,8 +183,21 @@ internal static class V8StoppedIndexedStatus
                 }
                 State state = receipt is not null ? State.Completed : anchor.IsExpired ? State.Expired
                     : anchor.ExpiresAtUnixMilliseconds <= now ? State.DeadlineElapsed : State.Active;
+                long? descriptorGeneration = null;
+                bool tombstoned = false;
+                if (includeDescriptorCoordinates)
+                {
+                    descriptorGeneration = await db.Set<V8FileDescriptorRecord>().AsNoTracking()
+                        .Where(f => f.DeploymentId == anchor.DeploymentId && f.VolumeId == anchor.VolumeId
+                            && f.FileId == anchor.FileId && f.Volume.OwnerId == owner.UserId
+                            && f.KeyEpoch == expected.KeyEpoch)
+                        .Select(f => (long?)f.Generation).SingleOrDefaultAsync(ct);
+                    tombstoned = await db.Set<V8NamespaceFileTombstoneRecord>().AsNoTracking().AnyAsync(
+                        t => t.DeploymentId == anchor.DeploymentId && t.VolumeId == anchor.VolumeId
+                            && t.FileId == anchor.FileId, ct);
+                }
                 result.Add(new(anchor.FileId, anchor.SaveId, anchor.ExpectedGeneration, state,
-                    ordinals.Count, anchor.ChunkCount, receipt?.CompletedGeneration));
+                    ordinals.Count, anchor.ChunkCount, receipt?.CompletedGeneration, descriptorGeneration, tombstoned));
             }
             return new(result.AsReadOnly(), Refusal.None);
         }
