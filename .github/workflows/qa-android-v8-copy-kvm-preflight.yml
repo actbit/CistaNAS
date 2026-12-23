@@ -1,0 +1,23 @@
+name: Android existing acceleration availability
+on:
+  push:
+    branches: [qa/android-v8-copy-kvm-preflight]
+    paths: ['.github/workflows/qa-android-v8-copy-kvm-preflight.yml']
+permissions:
+  contents: read
+jobs:
+  availability:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 3
+    steps:
+      - name: Observe existing KVM access without changing anything
+        shell: bash
+        run: |
+          if test -c /dev/kvm && test -r /dev/kvm && test -w /dev/kvm; then
+            echo "ANDROID_KVM_EXISTING_ACCESS yes"
+          else
+            echo "ANDROID_KVM_EXISTING_ACCESS no"
+          fi
+          if test -x "${ANDROID_HOME:-}/emulator/emulator"; then
+            "${ANDROID_HOME}/emulator/emulator" -accel-check || true
+          fi
