@@ -206,16 +206,19 @@ public partial class V8OwnerVolumesWindow : Window
             }
             var volume = await session.Client.ReadOwnOwnerVolumeAsync(owner, id, _stop);
             if (volume is null) { Status.Text = "選んだボリュームを確認できません。"; return; }
+            DriveMountStatus.Text = $"準備中: {letter}";
             await _v8Drives.MountV8OwnerReadOnlyAsync(key, letter, session.Client, owner, volume,
                 enrolled.Card, password, _stop);
             _stop.ThrowIfCancellationRequested();
             _mountedV8Key = key;
             Status.Text = $"{letter} に読み取り専用でマウントしました。この画面を閉じると解除されます。";
+            DriveMountStatus.Text = $"読み取り専用: {letter}\nボリューム: {id:D}";
             SetDraftState();
         }
         catch (Exception) when (!_stop.IsCancellationRequested)
         {
             Status.Text = "読み取り専用ドライブを開始できません。空きドライブ文字、Dokan、ローカル接続を確認してください。";
+            DriveMountStatus.Text = "ドライブの状態を確認できません。";
         }
         finally { CryptographicOperations.ZeroMemory(password); }
     });
@@ -223,10 +226,17 @@ public partial class V8OwnerVolumesWindow : Window
     private async void UnmountDriveClick(object? sender, RoutedEventArgs e) => await Run(async () =>
     {
         if (_mountedV8Key is not { } key) return;
-        await _v8Drives.UnmountAsync(key);
+        DriveMountStatus.Text = "解除中…";
+        try { await _v8Drives.UnmountAsync(key); }
+        catch
+        {
+            if (!_stop.IsCancellationRequested) DriveMountStatus.Text = "ドライブの解除を確認できません。";
+            throw;
+        }
         _mountedV8Key = null;
         SetDraftState();
         Status.Text = "ドライブのマウントを解除しました。";
+        DriveMountStatus.Text = "解除処理を終了しました。";
     });
 
     private async void PickLinuxMountFolderClick(object? sender, RoutedEventArgs e) => await Run(async () =>
@@ -379,6 +389,7 @@ public partial class V8OwnerVolumesWindow : Window
         Commit.IsEnabled = !canPrepare;
         MountDrive.IsEnabled = OpenSave.IsEnabled && _mountedV8Key is null;
         UnmountDrive.IsEnabled = _mountedV8Key is not null;
+        DriveLetter.IsEnabled = DriveVolumePassword.IsEnabled = _mountedV8Key is null;
         MountLinux.IsEnabled = OpenSave.IsEnabled && _linuxStop is null;
         UnmountLinux.IsEnabled = _linuxStop is not null;
         LinuxMountFolder.IsEnabled = LinuxMountPassword.IsEnabled = PickLinuxMountFolder.IsEnabled = _linuxStop is null;
