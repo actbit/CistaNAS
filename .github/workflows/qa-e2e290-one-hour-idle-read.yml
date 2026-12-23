@@ -1,0 +1,145 @@
+name: Isolated E2E290 ordinary file recovery after actual one-hour idle
+on:
+  push:
+    branches: [qa/e2e290-one-hour-idle-read]
+permissions:
+  contents: read
+jobs:
+  ordinary-client-lists:
+    runs-on: ubuntu-latest
+    timeout-minutes: 80
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 73290c81fc699b9cb2234b6594862d173602dc76
+          persist-credentials: false
+      - uses: actions/setup-dotnet@a98b56852c35b8e3190ac28c8c2271da59106c68
+        with:
+          global-json-file: global.json
+      - name: Build exact stock and ordinary client fixture
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = 73290c81fc699b9cb2234b6594862d173602dc76
+          test "$(git rev-parse HEAD^{tree})" = 3dce33475a767376fb8d3c340ebde02ba62b8324
+          umask 077
+          mkdir -p .qa290-api-fixture
+          cat > .qa290-api-fixture/Fixture.csproj <<'CSPROJ'
+          <Project Sdk="Microsoft.NET.Sdk"><PropertyGroup><OutputType>Exe</OutputType><TargetFramework>net10.0</TargetFramework><AssemblyName>CistaNAS.Tests</AssemblyName><ImplicitUsings>enable</ImplicitUsings><Nullable>enable</Nullable></PropertyGroup><ItemGroup><ProjectReference Include="../CistaNAS.Api.Client/CistaNAS.Api.Client.csproj" /></ItemGroup></Project>
+          CSPROJ
+          cat > .qa290-api-fixture/Program.cs <<'CS'
+          using CistaNAS.Client.Api;
+          using System.Diagnostics;
+          using System.Security.Cryptography;
+          const string baseUrl="https://localhost:25443",user="admin",vol="qa290-volume",file="fixture.bin";
+          string stage="setup";
+          string admin=Environment.GetEnvironmentVariable("QA_ADMIN") ?? throw new InvalidOperationException();
+          string volumePass=Environment.GetEnvironmentVariable("QA_VOLUME_A") ?? throw new InvalidOperationException();
+          byte[] data=Enumerable.Range(0,4097).Select(i=>(byte)(i*23+9)).ToArray();
+          string expected=Convert.ToHexString(SHA256.HashData(data));
+          try
+          {
+              using(var http=new HttpClient {BaseAddress=new Uri(baseUrl)})
+              {
+                  var api=new CistaNasApiClient(http);
+                  if(!await api.HasUsersAsync()) await api.RunInitialSetupAsync(user,admin);
+                  api.SetToken(await api.LoginAsync(user,admin));
+                  var v=await api.CreateVolumeAsync(vol,user,password:volumePass,encrypted:true);
+                  if(!v.Encrypted||v.EncryptionMode!="server"||!v.IsMounted) return 1;
+                  var upload=await api.UploadFileAsync(vol,file,data);
+                  if(upload.Length!=data.Length||!await Read(api,"baseline")) return 1;
+                  api.ClearToken();
+                  if(http.DefaultRequestHeaders.Authorization is not null) return 1;
+              }
+              stage="one-hour-idle-no-fixture-requests";
+              var idle=Stopwatch.StartNew();
+              Console.WriteLine("QA290_IDLE_START validClientDisposed=True");
+              await Task.Delay(TimeSpan.FromSeconds(3601));
+              idle.Stop();
+              Console.WriteLine("QA290_IDLE_COMPLETE elapsedMs="+idle.ElapsedMilliseconds);
+              if(idle.ElapsedMilliseconds<3600000) return 1;
+              stage="fresh-valid-login";
+              var recovery=Stopwatch.StartNew();
+              using(var freshHttp=new HttpClient {BaseAddress=new Uri(baseUrl)})
+              {
+                  var fresh=new CistaNasApiClient(freshHttp);
+                  fresh.SetToken(await fresh.LoginAsync(user,admin));
+                  Console.WriteLine("QA290_FRESH_VALID_LOGIN elapsedMs="+recovery.ElapsedMilliseconds);
+                  stage="normal-own-volume-metadata";
+                  var volumes=await fresh.ListVolumesDetailAsync();
+                  var own=volumes.Where(v=>StringComparer.Ordinal.Equals(v.Name,vol)).ToArray();
+                  if(own.Length!=1||own[0].OwnerUser!=user||!own[0].Encrypted||own[0].EncryptionMode!="server") return 1;
+                  if(!own[0].IsMounted)
+                  {
+                      stage="normal-own-remount";
+                      if(!(await fresh.MountVolumeAsync(vol,volumePass)).IsMounted) return 1;
+                      Console.WriteLine("QA290_NORMAL_OWN_REMOUNT");
+                  }
+                  if(!await Read(fresh,"after-idle")) return 1;
+                  recovery.Stop();
+                  Console.WriteLine("QA290_RECOVERY_TOTAL_MS="+recovery.ElapsedMilliseconds);
+                  fresh.ClearToken();
+              }
+              Console.WriteLine("QA290_PASS_ORDINARY_ONE_HOUR_IDLE_RECOVERY");
+              return 0;
+          }
+          catch(Exception e)
+          {
+              Console.WriteLine("QA290_FAIL stage="+stage+" category="+e.GetType().Name);
+              return 1;
+          }
+          async Task<bool> Read(CistaNasApiClient api,string label)
+          {
+              stage=label+"-ordinary-download";
+              var timer=Stopwatch.StartNew();
+              byte[] actual=await api.DownloadFileAsync(vol,file);
+              timer.Stop();
+              string sha=Convert.ToHexString(SHA256.HashData(actual));
+              bool bytesMatch=actual.AsSpan().SequenceEqual(data);
+              bool shaMatch=sha==expected;
+              Console.WriteLine("QA290_CONTENT "+label+" observedBytes="+actual.Length+" expectedBytes="+data.Length+" sha256="+sha+" bytesMatch="+bytesMatch+" shaMatch="+shaMatch+" elapsedMs="+timer.ElapsedMilliseconds);
+              return bytesMatch&&shaMatch;
+          }
+          CS
+          dotnet build .qa290-api-fixture/Fixture.csproj -c Release
+          dotnet build CistaNAS.Web/CistaNAS.Web.csproj -c Release
+      - name: Actual stock Kestrel TLS and normal positive own lists
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          state="$RUNNER_TEMP/qa290-api"
+          mkdir -p "$state/data"
+          app_pid=
+          trap 'if [ -n "$app_pid" ]; then kill "$app_pid" 2>/dev/null || true; wait "$app_pid" 2>/dev/null || true; fi' EXIT
+          export QA_ADMIN=Qa9-$(openssl rand -hex 16)
+          export QA_ALICE=Qa9-$(openssl rand -hex 16)
+          export QA_BOB=Qa9-$(openssl rand -hex 16)
+          export QA_VOLUME_A=Qa9-$(openssl rand -hex 16)
+          export QA_VOLUME_B=Qa9-$(openssl rand -hex 16)
+          certpass=$(openssl rand -hex 18)
+          jwt=$(openssl rand -base64 48)
+          for value in "$QA_ADMIN" "$QA_ALICE" "$QA_BOB" "$QA_VOLUME_A" "$QA_VOLUME_B" "$jwt" "$certpass"; do printf '::add-mask::%s\n' "$value"; done
+          openssl req -x509 -newkey rsa:2048 -nodes -subj /CN=Cista-QA-Local-CA -addext 'basicConstraints=critical,CA:TRUE' -days 1 -keyout "$state/ca.key" -out "$state/ca.pem" 2>/dev/null
+          openssl req -new -newkey rsa:2048 -nodes -subj /CN=localhost -keyout "$state/leaf.key" -out "$state/leaf.csr" 2>/dev/null
+          printf 'subjectAltName=DNS:localhost,IP:127.0.0.1\nextendedKeyUsage=serverAuth\n' > "$state/leaf.ext"
+          openssl x509 -req -CA "$state/ca.pem" -CAkey "$state/ca.key" -CAcreateserial -days 1 -in "$state/leaf.csr" -out "$state/leaf.pem" -extfile "$state/leaf.ext"
+          openssl pkcs12 -export -inkey "$state/leaf.key" -in "$state/leaf.pem" -certfile "$state/ca.pem" -out "$state/cert.pfx" -passout "pass:$certpass"
+          cat /etc/ssl/certs/ca-certificates.crt "$state/ca.pem" > "$state/ca-bundle.pem"
+          export SSL_CERT_FILE="$state/ca-bundle.pem" NO_PROXY=localhost,127.0.0.1 no_proxy=localhost,127.0.0.1
+          export ASPNETCORE_ENVIRONMENT=Production ASPNETCORE_URLS=https://127.0.0.1:25443
+          export ASPNETCORE_Kestrel__Certificates__Default__Path="$state/cert.pfx" ASPNETCORE_Kestrel__Certificates__Default__Password="$certpass"
+          export CistaNas__Network__SchemeMode=https-redirect AllowedHosts='localhost;127.0.0.1'
+          export CistaNas__DataRoot="$state/data" CistaNas__Storage__Provider=local
+          export CistaNas__Database__Provider=sqlite CistaNas__Database__ConnectionString="$state/data/fixture.db"
+          export CistaNas__Backup__Enabled=false CistaNas__Jwt__SigningKey="$jwt" CistaNas__Auth__DefaultAdminPassword="$QA_ADMIN"
+          (cd CistaNAS.Web && exec dotnet bin/Release/net10.0/CistaNAS.Web.dll) > "$state/backend.log" 2>&1 &
+          app_pid=$!
+          for x in {1..90}; do
+            if curl -fsS --max-time 2 --cacert "$state/ca.pem" https://localhost:25443/health >/dev/null 2>&1; then break; fi
+            if ! kill -0 "$app_pid" 2>/dev/null || [ "$x" = 90 ]; then echo QA290_FAIL_Kestrel_Health; exit 1; fi
+            sleep 1
+          done
+          dotnet .qa290-api-fixture/bin/Release/net10.0/CistaNAS.Tests.dll
+          kill -0 "$app_pid"
+          echo QA290_ORIGINAL_SERVER_STILL_RUNNING
