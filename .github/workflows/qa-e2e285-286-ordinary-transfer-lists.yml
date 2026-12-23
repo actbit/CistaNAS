@@ -145,7 +145,7 @@ jobs:
           async Task<double> CheckList(CistaNasApiClient api,bool mayIncludeBig)
           {
               var watch=Stopwatch.StartNew();
-              var files=await api.ListFilesAsync(vol);
+              var files=await CistaNasApiClientFiles.ListFilesAsync(api,vol);
               watch.Stop();
               var small=files.Where(f=>expected.ContainsKey(f.Name)).ToArray();
               if(small.Length!=smallCount||small.Select(f=>f.Name).Distinct(StringComparer.Ordinal).Count()!=smallCount||small.Any(f=>expected[f.Name]!=f.Length)) throw new InvalidDataException();
