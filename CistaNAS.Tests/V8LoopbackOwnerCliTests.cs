@@ -50,6 +50,7 @@ public sealed class V8LoopbackOwnerCliTests
     {
         string cli = Environment.GetEnvironmentVariable("CISTANAS_QA_V8_CLI_DLL") ?? "";
         string? operatorProgram = Environment.GetEnvironmentVariable("CISTANAS_QA_V8_INDEXED_OPERATOR_DLL");
+        bool acknowledged = Environment.GetEnvironmentVariable("CISTANAS_QA_V8_INDEXED_ACKNOWLEDGED") == "1";
         if (operatorProgram is null && cli.Length == 0) return;
         Assert.True(OperatingSystem.IsLinux() && (operatorProgram is not null
             || File.Exists("/dev/fuse") && Path.IsPathFullyQualified(cli) && File.Exists(cli)));
@@ -240,7 +241,7 @@ public sealed class V8LoopbackOwnerCliTests
             // No process kill, clock manipulation, storage/provider fault, or terminal mutation.
             var expected = new V8ExpectedSnapshot(deployment, volume, 1, 1);
             File.SetUnixFileMode(root.FullName, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
-            string before = Path.Combine(root.FullName, "independent-prior");
+            string before = Path.Combine(root.FullName, acknowledged ? "source-pair" : "independent-prior");
             string detachedSeed = Path.Combine(root.FullName, "detached-seed");
             var report = await V8QuiescedLocalPair.CopyAsync(dbPath, Path.Combine(root.FullName, "objects"),
                 detachedSeed, expected, ownerPin);
@@ -329,10 +330,23 @@ public sealed class V8LoopbackOwnerCliTests
                     Assert.Equal(2, draft.ChunkCount);
                     await client.BeginOwnerFileSaveAsync(scope, draft, selectLifetime.Token);
                     await client.StageOwnerFileChunkAsync(scope, draft, 0, selectLifetime.Token);
+                    if (acknowledged)
+                    {
+                        await client.StageOwnerFileChunkAsync(scope, draft, 1, selectLifetime.Token);
+                        var receipt = await client.CommitOwnerFileSaveAsync(scope, draft, selectLifetime.Token);
+                        Assert.Equal(2, receipt.Generation);
+                        Assert.False(receipt.Replay);
+                        var current = Assert.IsType<V8VerifiedNamespace>(await client.ListVerifiedOwnerNamespaceAsync(
+                            scope, enrollment.Card, volume, 1, key, selectLifetime.Token));
+                        Assert.Equal(2, current.CatalogRevision);
+                        Assert.Equal(new V8PinnedReadScope(prior.File, 2), Assert.Single(current.Entries).FileScope);
+                        pairedRevision = current.CatalogRevision;
+                        Console.WriteLine("V8_INDEXED_ACKNOWLEDGED_SAME_FILE_GENERATION2_REVISION2");
+                    }
                 }
                 finally { CryptographicOperations.ZeroMemory(key); }
                 await writing.StopAsync();
-                Console.WriteLine("V8_INDEXED_ORDINARY_STAGE_THEN_GRACEFUL_STOP");
+                Console.WriteLine(acknowledged ? "V8_INDEXED_ACKNOWLEDGED_GRACEFUL_STOP" : "V8_INDEXED_ORDINARY_STAGE_THEN_GRACEFUL_STOP");
             }
 
             byte[] workingDatabase = SHA256.HashData(await File.ReadAllBytesAsync(dbPath));
@@ -355,12 +369,12 @@ public sealed class V8LoopbackOwnerCliTests
             using (var counts = JsonDocument.Parse(inspected.Out))
             {
                 Assert.Equal(4, counts.RootElement.EnumerateObject().Count());
-                Assert.Equal(1, counts.RootElement.GetProperty("active").GetInt32());
+                Assert.Equal(acknowledged ? 0 : 1, counts.RootElement.GetProperty("active").GetInt32());
                 Assert.Equal(0, counts.RootElement.GetProperty("deadlineElapsed").GetInt32());
                 Assert.Equal(0, counts.RootElement.GetProperty("expired").GetInt32());
-                Assert.Equal(1, counts.RootElement.GetProperty("completed").GetInt32());
+                Assert.Equal(acknowledged ? 2 : 1, counts.RootElement.GetProperty("completed").GetInt32());
             }
-            Console.WriteLine("V8_INDEXED_OPERATOR_COMMAND_COUNTS_ONLY_ACTIVE1_COMPLETED1");
+            Console.WriteLine(acknowledged ? "V8_INDEXED_ACKNOWLEDGED_STATUS_ACTIVE0_COMPLETED2" : "V8_INDEXED_OPERATOR_COMMAND_COUNTS_ONLY_ACTIVE1_COMPLETED1");
             Assert.Equal(workingDatabase, SHA256.HashData(await File.ReadAllBytesAsync(originalWorkDb)));
             Assert.Equal(priorDatabase, SHA256.HashData(await File.ReadAllBytesAsync(beforeDb)));
             Assert.Equal(priorWal, WalDigest(beforeDb));
@@ -372,7 +386,7 @@ public sealed class V8LoopbackOwnerCliTests
             Console.WriteLine($"V8_STOPPED_INDEXED_ARCHIVE_AND_WORK_CONTENT_UNCHANGED priorShm={priorShm}/{File.Exists(beforeDb + "-shm")} workShm={workShm}/{File.Exists(originalWorkDb + "-shm")} workNewEmptyWal={newEmptyWal}");
             Console.WriteLine($"V8_STOPPED_INDEXED_WORK_DB_SHA {Convert.ToHexString(workingDatabase)}");
             Console.WriteLine($"V8_STOPPED_INDEXED_WORK_PREEXISTING_WAL_SHA {(workWal is null ? "absent" : Convert.ToHexString(workWal))}");
-            Console.WriteLine("V8_STOPPED_INDEXED_EXPORTED_STATUS_ACTIVE_PARTIAL_AND_COMPLETED");
+            if (!acknowledged) Console.WriteLine("V8_STOPPED_INDEXED_EXPORTED_STATUS_ACTIVE_PARTIAL_AND_COMPLETED");
 
             // Reopen the independently copied and verified prior export for the old full
             // plaintext. This does not touch the original DB or object store.
@@ -415,6 +429,14 @@ public sealed class V8LoopbackOwnerCliTests
             if (workWal is not null) Assert.Equal(workWal, WalDigest(originalWorkDb));
             else if (File.Exists(originalWorkDb + "-wal")) Assert.Equal(0L, new FileInfo(originalWorkDb + "-wal").Length);
 
+            if (acknowledged)
+            {
+                dbPath = originalWorkDb;
+                await RunActualProgramPairAsync(actualWebDll);
+                Assert.Equal(priorDatabase, SHA256.HashData(await File.ReadAllBytesAsync(beforeDb)));
+                Assert.Equal(originalArchive, Inventory(before));
+                Console.WriteLine("V8_INDEXED_ACKNOWLEDGED_ARCHIVE_DB_AND_OBJECTS_UNCHANGED");
+            }
             async Task<(int Exit, string Out, string Error)> InspectViaProgramAsync(string export, bool drained)
             {
                 Assert.True(Path.IsPathFullyQualified(actualWebDll) && File.Exists(actualWebDll));
@@ -428,7 +450,7 @@ public sealed class V8LoopbackOwnerCliTests
                     actualWebDll, "--v8-inspect-stopped-indexed",
                     "--workspace", root.FullName, "--archived-prior", before, "--fresh-export", export,
                     "--deployment", deployment.ToString("D"), "--volume", volume.ToString("D"),
-                    "--epoch", "1", "--current-revision", "1", "--prior-revision", "1",
+                    "--epoch", "1", "--current-revision", pairedRevision.ToString(System.Globalization.CultureInfo.InvariantCulture), "--prior-revision", "1",
                     "--owner-id", owner, "--owner-fingerprint", ownerPin.Fingerprint,
                 }) command.ArgumentList.Add(value);
                 if (drained) command.ArgumentList.Add("--confirm-stopped-and-drained");
@@ -478,17 +500,28 @@ public sealed class V8LoopbackOwnerCliTests
             await File.WriteAllBytesAsync(certPath, (namedCert ?? cert).Export(X509ContentType.Pfx));
             File.SetUnixFileMode(certPath, UnixFileMode.UserRead | UnixFileMode.UserWrite);
             var expected = new V8ExpectedSnapshot(deployment, volume, 1, pairedRevision);
-            var report = await V8QuiescedLocalPair.CopyAsync(dbPath, Path.Combine(root.FullName, "objects"), source, expected, ownerPin);
-            Assert.Equal(multi ? 3 : 1, report.Files);
+            if (!acknowledged)
+            {
+                var report = await V8QuiescedLocalPair.CopyAsync(dbPath, Path.Combine(root.FullName, "objects"), source, expected, ownerPin);
+                Assert.Equal(multi ? 3 : 1, report.Files);
+            }
+            else
+            {
+                Assert.Equal(2, expected.CatalogRevision);
+                Assert.True(File.Exists(Path.Combine(work, V8QuiescedLocalPair.DedicatedWorkMarker)));
+            }
             var preserved = SHA256.HashData(await File.ReadAllBytesAsync(Path.Combine(source, "database.sqlite")));
-            Assert.False(Directory.Exists(work));
             Assert.False(File.Exists(Path.Combine(source, V8QuiescedLocalPair.DedicatedWorkMarker)));
+            if (!acknowledged)
+            {
+            Assert.False(Directory.Exists(work));
             await Assert.ThrowsAsync<InvalidDataException>(() => V8QuiescedLocalPair.CopyDedicatedWorkAsync(
                 Path.Combine(source, V8QuiescedLocalPair.DatabaseFile), Path.Combine(source, V8QuiescedLocalPair.ObjectsDirectory),
                 work, expected with { CatalogRevision = pairedRevision + 1 }, ownerPin));
             Assert.False(Directory.Exists(work));
             Assert.Empty(Directory.EnumerateDirectories(root.FullName, ".v8-pair-tmp-*"));
             Console.WriteLine("V8_REAL_PROGRAM_REJECTED_PAIR_NOT_PUBLISHED");
+            }
 
             for (int iteration = 0; iteration < 2; ++iteration)
             {
@@ -539,8 +572,9 @@ public sealed class V8LoopbackOwnerCliTests
                     {
                         await using var file = File.OpenRead(path);
                         byte[] hash = await SHA256.HashDataAsync(file, stop);
-                        Assert.Equal(initial.LongLength, file.Length);
-                        Assert.Equal(SHA256.HashData(initial), hash);
+                        byte[] expectedBytes = acknowledged ? replacement : initial;
+                        Assert.Equal(expectedBytes.LongLength, file.Length);
+                        Assert.Equal(SHA256.HashData(expectedBytes), hash);
                         if (named)
                         {
                             var writeError = Record.Exception(() =>
