@@ -85,6 +85,13 @@ public partial class V8ReceiverSlotsView : UserControl
         });
     }
 
+    private async void ExportNamedFileClick(object? sender, RoutedEventArgs e)
+    {
+        if (DataContext is V8ReceiverSlotsViewModel model)
+            await model.ExportNamedReceivedFileAsync((name, open, ct) =>
+                CistaNAS.Mobile.Platform.V8LocalDocumentExport.SaveAsync(TopLevel.GetTopLevel(this), name, open, ct));
+    }
+
     private async void OpenPdfClick(object? sender, RoutedEventArgs e)
     {
         if (DataContext is not V8ReceiverSlotsViewModel model) return;
