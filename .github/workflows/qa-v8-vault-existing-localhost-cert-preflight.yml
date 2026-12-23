@@ -1,0 +1,26 @@
+name: Existing localhost HTTPS certificate preflight
+on:
+  push:
+    branches: [qa/v8-vault-existing-localhost-cert-preflight]
+    paths: ['.github/workflows/qa-v8-vault-existing-localhost-cert-preflight.yml']
+permissions:
+  contents: read
+jobs:
+  availability:
+    runs-on: windows-latest
+    timeout-minutes: 3
+    steps:
+      - name: Read existing certificate stores without modifying them
+        shell: pwsh
+        run: |
+          $now = Get-Date
+          $existing = @(Get-ChildItem Cert:\CurrentUser\My | Where-Object {
+            $_.HasPrivateKey -and $_.NotBefore -le $now -and $_.NotAfter -gt $now -and
+            $_.Subject -eq 'CN=localhost' -and
+            @($_.Extensions | Where-Object { $_.Oid.Value -eq '1.3.6.1.4.1.311.84.1.1' }).Count -gt 0
+          })
+          $roots = @(Get-ChildItem Cert:\CurrentUser\Root, Cert:\LocalMachine\Root)
+          $trusted = @($existing | Where-Object { $_.Thumbprint -in $roots.Thumbprint })
+          Write-Output "LOCALHOST_CERT_PREFLIGHT validExisting=$($existing.Count) trustedExisting=$($trusted.Count)"
+          if ($trusted.Count -gt 0) { Write-Output "LOCALHOST_HTTPS_EXISTING_TRUST yes" }
+          else { Write-Output "LOCALHOST_HTTPS_EXISTING_TRUST no" }
