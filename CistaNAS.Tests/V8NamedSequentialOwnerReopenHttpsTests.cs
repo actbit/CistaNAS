@@ -36,12 +36,18 @@ namespace CistaNAS.Tests;
 public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
 {
     [Fact]
-    public async Task OwnerOrdinaryPinnedReopensNamedSequentialFileAfterRestart()
+    public Task OwnerOrdinaryPinnedReopensNamedSequentialFileAfterRestart() => VerifyAsync(second: false);
+
+    [Fact]
+    public Task OwnerOrdinaryPinnedReopensSecondNamedSequentialFileAfterRestart() => VerifyAsync(second: true);
+
+    private async Task VerifyAsync(bool second)
     {
         bool native = Environment.GetEnvironmentVariable("CISTANAS_QA_SEQ_KERNEL") == "1";
         const string owner = "named-sequential-owner", receiver = "named-sequential-receiver", filename = "received-large.bin";
         const string fixturePassword = "Synthetic-seq-Pass-17!";
-        const long length = 5 * 1024 * 1024 + 19;
+        const long length = 5 * 1024 * 1024 + 19, nextLength = 5 * 1024 * 1024 + 37;
+        long finalLength = second ? nextLength : length;
         Guid deployment = Guid.NewGuid(), volume = Guid.NewGuid(), slot = Guid.NewGuid();
         var root = Directory.CreateTempSubdirectory("qa-named-sequential-receiver-");
         using var cert = CreateHttpsCertificate();
@@ -128,7 +134,7 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                 {
                     if (native)
                         await NativeSequentialWriteAsync(ownerClient, ownerSession, state, ownerEnrollment.Card, filename,
-                            expected, operation, volumePass, phrase, group, length, wire, login.Token);
+                            expected, operation, volumePass, phrase, group, length, wire, login.Token, checkAbandoned: !second);
                     else
                     {
                         using var next = new GeneratedBytes(length);
@@ -158,6 +164,54 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                 }
                 finally { CryptographicOperations.ZeroMemory(group); }
             }
+            if (second)
+            {
+                // A second fresh listener grants only the exact next named generation;
+                // the offline recipient's existing delivery remains unchanged.
+                var g3 = new V8PinnedReadScope(expected.File, 3);
+                await using var writing = BuildHttps(g3, enableSecondNamedReplacement: true);
+                await writing.StartAsync();
+                using var wire = new LoseNamedFinalize(TrustLoopback());
+                using var ownerClient = new CistaNasV8SigningIdentityClient(Origin(writing), await LoginAsync(writing, owner), wire);
+                var ownerSession = ownerClient.BindOwnerVolumes(Assert.IsType<V8OwnSigningIdentity>(await ownerClient.GetOwnAsync()),
+                    deployment, ownerPin);
+                var state = Assert.IsType<V8OwnOwnerVolume>(await ownerClient.ReadOwnOwnerVolumeAsync(ownerSession, volume));
+                using var groupKey = V8OwnerPasswordBootstrap.Open(state.Scope, state.PasswordWrap, volumePass);
+                byte[] group = groupKey.Borrow().ToArray();
+                Guid operation = Guid.NewGuid();
+                try
+                {
+                    if (native)
+                        await NativeSequentialWriteAsync(ownerClient, ownerSession, state, ownerEnrollment.Card, filename,
+                            g3, operation, volumePass, phrase, group, nextLength, wire, login.Token,
+                            checkAbandoned: false, previousLength: length);
+                    else
+                    {
+                        using var next = new GeneratedBytes(nextLength);
+                        Assert.Equal(g3, await ownerClient.ReplacePrivateSequentialOwnerFileAsync(ownerSession, g3, operation,
+                            nextLength, next, group, phrase, login.Token));
+                    }
+                    Assert.Equal(6, wire.Stages);
+                    Assert.Equal(2, wire.FinalSuccesses);
+                    Assert.Equal(1, wire.Dropped);
+                    Assert.InRange(wire.MaxStageBody, 1024 * 1024, 1024 * 1024 + 44);
+                    var persisted = Assert.IsType<V8VerifiedNamespace>(await ownerClient.ListVerifiedOwnerNamespaceAsync(
+                        ownerSession, ownerEnrollment.Card, volume, 1, group, login.Token));
+                    var item = Assert.Single(persisted.Entries);
+                    Assert.Equal(g3, item.FileScope);
+                    Assert.Equal(originalName, Assert.IsType<V8AuthenticatedNamespaceRecord>(item.AuthenticatedName).Mutation);
+                    await using var durable = Open();
+                    Assert.Equal(2, await durable.Set<V8SequentialAdmissionRecord>().CountAsync());
+                    var receipts = await durable.Set<V8SaveOperationReceipt>().AsNoTracking().ToArrayAsync();
+                    Assert.Equal(3, receipts.Length);
+                    Assert.Equal(originalName.OperationId, Assert.Single(receipts.Where(r => r.CompletedGeneration == 1)).SaveId);
+                    Assert.Single(receipts.Where(r => r.CompletedGeneration == 2));
+                    Assert.Equal(operation, Assert.Single(receipts.Where(r => r.CompletedGeneration == 3)).SaveId);
+                    expected = g3;
+                    Console.WriteLine("V8_SEQ_NAMED_G3_HTTPS_FINALIZE_REPLAY");
+                }
+                finally { CryptographicOperations.ZeroMemory(group); }
+            }
             {
                 await using var restarted = BuildHttps();
                 await restarted.StartAsync();
@@ -174,7 +228,7 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                     try
                     {
                         if (native) await NativeSequentialReadbackAsync(freshOwner, clientScope, ownerVolume,
-                            ownerEnrollment.Card, filename, volumePass, length, login.Token);
+                            ownerEnrollment.Card, filename, volumePass, finalLength, login.Token);
                         var ownerListing = Assert.IsType<V8VerifiedNamespace>(await freshOwner.ListVerifiedOwnerNamespaceAsync(
                             clientScope, ownerEnrollment.Card, volume, 1, group, login.Token));
                         var ownerEntry = Assert.Single(ownerListing.Entries);
@@ -182,7 +236,7 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                         Assert.Equal(originalName, Assert.IsType<V8AuthenticatedNamespaceRecord>(ownerEntry.AuthenticatedName).Mutation);
                         using var ownerReader = await freshOwner.OpenVerifiedOwnerPinnedFileAsync(clientScope, expected,
                             ownerEntry.VerifiedMetadata!, group, login.Token, allowAuthenticatedRamCache: true);
-                        Assert.Equal(length, ownerReader.Length);
+                        Assert.Equal(finalLength, ownerReader.Length);
                         using var ownerSha = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
                         byte[] bytes = new byte[64 * 1024];
                         try
@@ -194,11 +248,11 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                                 ownerSha.AppendData(bytes.AsSpan(0, got));
                                 at += got;
                             }
-                            using var generated = new GeneratedBytes(length);
+                            using var generated = new GeneratedBytes(finalLength);
                             byte[] observed = ownerSha.GetHashAndReset();
                             Assert.Equal(SHA256.HashData(generated), observed);
                             Assert.True(count.Gets >= 6);
-                            Console.WriteLine($"V8_SEQ_OWNER_ORDINARY_REOPEN_FULL_SHA {Convert.ToHexString(observed)} OWNER_GETS {count.Gets}");
+                            Console.WriteLine($"V8_SEQ_OWNER_ORDINARY_REOPEN_FULL_SHA {Convert.ToHexString(observed)} OWNER_GETS {count.Gets} G{expected.ContentGeneration}");
                         }
                         finally { CryptographicOperations.ZeroMemory(bytes); }
                     }
@@ -220,7 +274,7 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                 Assert.Equal(originalName, Assert.IsType<V8AuthenticatedNamespaceRecord>(item.AuthenticatedName).Mutation);
                 using var reader = await client.OpenRecipientPinnedFileAsync(receiverScope, received,
                     expected, item.VerifiedMetadata!, slotPass, login.Token);
-                Assert.Equal(length, reader.Length);
+                Assert.Equal(finalLength, reader.Length);
                 using var sha = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
                 byte[] window = new byte[64 * 1024];
                 try
@@ -232,11 +286,11 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                         sha.AppendData(window.AsSpan(0, got));
                         at += got;
                     }
-                    Assert.Equal(0, await reader.ReadAsync(length, window));
-                    using var source = new GeneratedBytes(length);
+                    Assert.Equal(0, await reader.ReadAsync(finalLength, window));
+                    using var source = new GeneratedBytes(finalLength);
                     byte[] observed = sha.GetHashAndReset();
                     Assert.Equal(SHA256.HashData(source), observed);
-                    Console.WriteLine($"V8_SEQ_NAMED_OWNER_TO_RECIPIENT_RESTART_FULL_SHA {Convert.ToHexString(observed)}");
+                    Console.WriteLine($"V8_SEQ_NAMED_OWNER_TO_RECIPIENT_RESTART_FULL_SHA {Convert.ToHexString(observed)} G{expected.ContentGeneration}");
                 }
                 finally { CryptographicOperations.ZeroMemory(window); }
             }
@@ -251,7 +305,7 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
             root.Delete(recursive: true);
         }
 
-        WebApplication BuildHttps(V8PinnedReadScope? namedTarget = null)
+        WebApplication BuildHttps(V8PinnedReadScope? namedTarget = null, bool enableSecondNamedReplacement = false)
         {
             const string issuer = "sequential-commit-fixture";
             const string audience = "sequential-commit-loopback-client";
@@ -315,7 +369,8 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
             app.MapV8NamedAdmittedFileWrites(deployment, storage);
             if (native) app.MapV8SignedAdmittedFileWrites(deployment, storage);
             if (namedTarget is not null)
-                app.MapPrivateNamedSequentialReplacement(namedTarget, ownerPin, Open, storage, explicitlyEnabled: true);
+                app.MapPrivateNamedSequentialReplacement(namedTarget, ownerPin, Open, storage, explicitlyEnabled: true,
+                    enableSecondNamedReplacement: enableSecondNamedReplacement);
             return app;
         }
 
