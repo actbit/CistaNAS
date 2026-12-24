@@ -582,6 +582,8 @@ public sealed partial class V8SignedNamespaceRestoreTests
             Assert.Equal(0L, retained.AbandonedCatalogRevision);
             Assert.Null(retained.AbsenceObservedCatalogRevision);
             Assert.Null(retained.AbsenceObservedReferenceSetSha256);
+            Assert.Null(retained.AdmissionOnlyCreditCatalogRevision);
+            Assert.Null(retained.AdmissionOnlyCreditPriorSetSha256);
             Console.WriteLine($"V8_ABSENCE_MIGRATION_UPGRADE_{(pg ? "PG" : "SQLITE")} RETAINED_ADMISSION_V1");
         }
 
@@ -815,6 +817,40 @@ public sealed partial class V8SignedNamespaceRestoreTests
                 Assert.Equal(2, await live.Set<V8SequentialOrdinalRecord>().CountAsync());
                 Console.WriteLine($"V8_STOPPED_CREDIT_REVIEW_{(pg ? "PG" : "SQLITE")} RETAINED={credit.RetainedCiphertextBytes} CANDIDATE={credit.CandidateCiphertextBytes} PROJECTED={credit.ProjectedBytesAfterCredit} NO_CREDIT");
 
+                Task<V8OfflineSequentialAbandonment.CreditResult> RecordCredit(
+                    AppDbContext currentDb, IStorageProvider currentProvider, V8SequentialReservation target,
+                    bool drained = true, bool retained = true)
+                    => V8OfflineSequentialAbandonment.RecordAdmissionOnlyCreditAsync(live, srcObjects,
+                        restoredPrior, priorObjects, priorCut, currentDb, currentProvider, liveCut, pin, target, drained, retained);
+                Assert.Equal(V8OfflineSequentialAbandonment.CreditResult.Refused,
+                    await RecordCredit(observedRestore, observedObjects, admissionOnly, retained: false));
+                Assert.Equal(V8OfflineSequentialAbandonment.CreditResult.Refused,
+                    await RecordCredit(restoredCurrent, newObjects, admissionOnly));
+                Assert.Equal(V8OfflineSequentialAbandonment.CreditResult.Refused,
+                    await RecordCredit(observedRestore, observedObjects, reservation));
+                // An absence observation alone does not authorize the new
+                // stopped accounting admission.
+                var provisional = admissionOnly with { SaveId = Guid.NewGuid() };
+                await Assert.ThrowsAsync<InvalidDataException>(() => unchanged.CreateAfterStoppedAdmissionOnlyCreditAsync(
+                    provisional, admissionOnly, restoredPrior, priorObjects, priorCut, observedRestore,
+                    observedObjects, liveCut, pin, true, true));
+                Assert.Equal(V8OfflineSequentialAbandonment.CreditResult.Recorded,
+                    await RecordCredit(observedRestore, observedObjects, admissionOnly));
+                var recordedCredit = await live.Set<V8SequentialAdmissionRecord>().AsNoTracking()
+                    .SingleAsync(a => a.SaveId == admissionOnly.SaveId);
+                Assert.Equal(4L, recordedCredit.AdmissionOnlyCreditCatalogRevision);
+                Assert.Equal(Convert.FromHexString(credit.VerifiedPriorReferenceSetSha256),
+                    recordedCredit.AdmissionOnlyCreditPriorSetSha256);
+                Assert.Equal(observed.ReservedCiphertextBytes, recordedCredit.ReservedCiphertextBytes);
+                Assert.Null((await observedRestore.Set<V8SequentialAdmissionRecord>().AsNoTracking()
+                    .SingleAsync(a => a.SaveId == admissionOnly.SaveId)).AdmissionOnlyCreditCatalogRevision);
+                Assert.Equal(V8OfflineSequentialAbandonment.CreditResult.Refused,
+                    await RecordCredit(observedRestore, observedObjects, admissionOnly));
+                await Assert.ThrowsAsync<InvalidDataException>(() => unchanged.CreateAfterStoppedAdmissionOnlyCreditAsync(
+                    provisional, admissionOnly, restoredPrior, priorObjects, priorCut, observedRestore,
+                    observedObjects, liveCut, pin, true, true));
+                await Assert.ThrowsAsync<InvalidDataException>(() => unchanged.CreateAsync(provisional));
+
                 // A body with no ordinal binding is not eligible for classification.
                 // This extra object exists only in the disposable source fixture.
                 string unknownKey = V8SequentialStagingService.ObjectKey(reservation, 2);
@@ -828,6 +864,66 @@ public sealed partial class V8SignedNamespaceRestoreTests
                     (await live.Set<V8SequentialAdmissionRecord>().AsNoTracking().SingleAsync(x => x.SaveId == reservation.SaveId)).ReservedCiphertextBytes);
                 Assert.Equal(2, await live.Set<V8SequentialOrdinalRecord>().CountAsync());
                 Console.WriteLine($"V8_STOPPED_INVENTORY_{(pg ? "PG" : "SQLITE")} UNBOUND_PRESENT_REFUSED");
+            }
+            // Independently preserve and verify the new marker before allowing
+            // a single additional reservation. Never remove any historical row,
+            // staged body, or prior/current committed object.
+            var creditedObjects = pg ? await CaptureAndRestorePostgreSqlPairAsyncForFixture("seq_credit_recorded", 4)
+                : await CaptureAndRestoreSqlitePairAsync("seq_credit_recorded", 4);
+            await using var creditedRestore = Open("seq_credit_recorded");
+            await OpenPairAsync(creditedRestore, creditedObjects, g2, 2);
+            var next = admissionOnly with { SaveId = Guid.NewGuid() };
+            await using (var live = Open("src"))
+            {
+                var persisted = await creditedRestore.Set<V8SequentialAdmissionRecord>().AsNoTracking()
+                    .SingleAsync(a => a.SaveId == admissionOnly.SaveId);
+                Assert.Equal(4L, persisted.AdmissionOnlyCreditCatalogRevision);
+                Assert.Equal(32, persisted.AdmissionOnlyCreditPriorSetSha256!.Length);
+                Assert.Equal(V8OfflineSequentialAbandonment.CreditResult.AlreadyRecorded,
+                    await V8OfflineSequentialAbandonment.RecordAdmissionOnlyCreditAsync(live, srcObjects,
+                        restoredPrior, priorObjects, priorCut, creditedRestore, creditedObjects, liveCut, pin,
+                        admissionOnly, true, true));
+                var staging = new V8SequentialStagingService(live, srcObjects, owner);
+                await Assert.ThrowsAsync<InvalidDataException>(() => staging.CreateAsync(next));
+                await Assert.ThrowsAsync<InvalidDataException>(() => staging.CreateAsync(admissionOnly));
+                await staging.CreateAfterStoppedAdmissionOnlyCreditAsync(next, admissionOnly,
+                    restoredPrior, priorObjects, priorCut, creditedRestore, creditedObjects, liveCut, pin, true, true);
+                Assert.Equal(3, await live.Set<V8SequentialAdmissionRecord>().CountAsync());
+                Assert.Equal(2, await live.Set<V8SequentialOrdinalRecord>().CountAsync());
+                Assert.Equal(3, await live.Set<V8SaveOperationReceipt>().CountAsync());
+                var extra = await live.Set<V8SequentialAdmissionRecord>().AsNoTracking()
+                    .SingleAsync(a => a.SaveId == next.SaveId);
+                Assert.Equal(persisted.ReservedCiphertextBytes, extra.ReservedCiphertextBytes);
+                Assert.Null(extra.AdmissionOnlyCreditCatalogRevision);
+                Assert.Equal(1, await live.Set<V8SequentialAdmissionRecord>()
+                    .CountAsync(a => a.AdmissionOnlyCreditCatalogRevision != null));
+                Assert.False(await srcObjects.ExistsAsync(V8SequentialStagingService.ObjectKey(next, 0)));
+                Assert.False(await srcObjects.ExistsAsync(V8SequentialStagingService.ObjectKey(next, 1)));
+                Assert.True(await srcObjects.ExistsAsync(stagedKey));
+                Assert.Equal(V8OfflineSequentialAbandonment.Result.Certified,
+                    await V8OfflineSequentialAbandonment.CertifyAsync(live, restoredPrior, priorObjects, priorCut,
+                        liveCut, pin, next, true));
+                await Assert.ThrowsAsync<InvalidDataException>(() => staging.CreateAsync(next with { SaveId = Guid.NewGuid() }));
+            }
+            var finalObjects = pg ? await CaptureAndRestorePostgreSqlPairAsyncForFixture("seq_credit_used", 4)
+                : await CaptureAndRestoreSqlitePairAsync("seq_credit_used", 4);
+            await using var finalRestore = Open("seq_credit_used");
+            await OpenPairAsync(finalRestore, finalObjects, g2, 2);
+            await using (var live = Open("src"))
+            {
+                var rows = await finalRestore.Set<V8SequentialAdmissionRecord>().AsNoTracking().ToArrayAsync();
+                Assert.Equal(3, rows.Length);
+                Assert.Equal(1, rows.Count(a => a.AdmissionOnlyCreditCatalogRevision != null));
+                Assert.Equal(3_145_974L, rows.Where(a => a.AdmissionOnlyCreditCatalogRevision == null)
+                    .Sum(a => a.ReservedCiphertextBytes));
+                Assert.Equal(4_194_659L, rows.Sum(a => a.ReservedCiphertextBytes));
+                Assert.Equal(3, await finalRestore.Set<V8SaveOperationReceipt>().CountAsync());
+                Assert.Equal(2, await finalRestore.Set<V8SequentialOrdinalRecord>().CountAsync());
+                var staging = new V8SequentialStagingService(live, srcObjects, owner);
+                await Assert.ThrowsAsync<InvalidDataException>(() => staging.CreateAfterStoppedAdmissionOnlyCreditAsync(
+                    next with { SaveId = Guid.NewGuid() }, admissionOnly, restoredPrior, priorObjects, priorCut,
+                    finalRestore, finalObjects, liveCut, pin, true, true));
+                Console.WriteLine($"V8_STOPPED_CREDIT_USED_{(pg ? "PG" : "SQLITE")} RETAINED=3 CHARGED=2 CHARGED_BYTES=3145974 HISTORICAL_BYTES=4194659 FRESH_RESTORE_MATCH");
             }
             Console.WriteLine($"SEQUENTIAL_NONREADY_STOPPED_PAIRED_SHA old={Convert.ToHexString(SHA256.HashData(g1))} current={Convert.ToHexString(SHA256.HashData(g2))} receiptCount=3 stagedObjectRetained");
         }

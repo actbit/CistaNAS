@@ -304,6 +304,8 @@ jobs:
           grep -E 'V8_STOPPED_ABSENCE_OBSERVED_SQLITE CUT=4 RESERVED=[0-9]+ FRESH_RESTORE_MATCH NO_CREDIT' artifacts/test-results/storage.trx
           grep -E 'V8_STOPPED_CREDIT_REVIEW_PG RETAINED=3145974 CANDIDATE=1048685 PROJECTED=2097289 NO_CREDIT' artifacts/test-results/stopped-inventory-pg.trx
           grep -E 'V8_STOPPED_CREDIT_REVIEW_SQLITE RETAINED=3145974 CANDIDATE=1048685 PROJECTED=2097289 NO_CREDIT' artifacts/test-results/storage.trx
+          grep -F 'V8_STOPPED_CREDIT_USED_PG RETAINED=3 CHARGED=2 CHARGED_BYTES=3145974 HISTORICAL_BYTES=4194659 FRESH_RESTORE_MATCH' artifacts/test-results/stopped-inventory-pg.trx
+          grep -F 'V8_STOPPED_CREDIT_USED_SQLITE RETAINED=3 CHARGED=2 CHARGED_BYTES=3145974 HISTORICAL_BYTES=4194659 FRESH_RESTORE_MATCH' artifacts/test-results/storage.trx
           grep -F 'V8_ABSENCE_MIGRATION_UPGRADE_PG RETAINED_ADMISSION_V1' artifacts/test-results/stopped-inventory-pg.trx
           grep -F 'V8_ABSENCE_MIGRATION_UPGRADE_SQLITE RETAINED_ADMISSION_V1' artifacts/test-results/storage.trx
       - name: Container diagnostics

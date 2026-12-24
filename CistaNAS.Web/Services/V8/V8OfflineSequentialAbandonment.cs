@@ -113,7 +113,8 @@ internal static class V8OfflineSequentialAbandonment
             || row.AbandonedCatalogRevision != copy.AbandonedCatalogRevision
             || row.AbandonedPriorRevision != copy.AbandonedPriorRevision
             || row.AbsenceObservedCatalogRevision != copy.AbsenceObservedCatalogRevision
-            || !SameNullableDigest(row.AbsenceObservedReferenceSetSha256, copy.AbsenceObservedReferenceSetSha256)) return null;
+            || !SameNullableDigest(row.AbsenceObservedReferenceSetSha256, copy.AbsenceObservedReferenceSetSha256)
+            || !SameCreditMarker(row, copy)) return null;
 
         int count = (int)Math.Max(1L, (request.Length + request.PlainChunkBytes - 1) / request.PlainChunkBytes);
         var bound = await ReadOrdinalsAsync(live);
@@ -215,6 +216,7 @@ internal static class V8OfflineSequentialAbandonment
             || row.AbandonedPriorRevision != copy.AbandonedPriorRevision
             || row.AbsenceObservedCatalogRevision != copy.AbsenceObservedCatalogRevision
             || !SameNullableDigest(row.AbsenceObservedReferenceSetSha256, copy.AbsenceObservedReferenceSetSha256)
+            || !SameCreditMarker(row, copy)
             || await HasOrdinalsAsync(live, row, stop) || await HasOrdinalsAsync(independentlyRestoredCurrent, copy, stop)
             || await live.Set<V8SaveOperationReceipt>().AnyAsync(r => r.DeploymentId == file.DeploymentId
                 && r.VolumeId == file.VolumeId && r.FileId == file.FileId && r.SaveId == request.SaveId, stop))
@@ -296,7 +298,8 @@ internal static class V8OfflineSequentialAbandonment
                 || a.AbandonedCatalogRevision != b.AbandonedCatalogRevision || a.AbandonedPriorRevision != b.AbandonedPriorRevision
                 || a.AbsenceObservedCatalogRevision != b.AbsenceObservedCatalogRevision
                 || !SameNullableDigest(a.ReadyCommitSha256, b.ReadyCommitSha256)
-                || !SameNullableDigest(a.AbsenceObservedReferenceSetSha256, b.AbsenceObservedReferenceSetSha256))
+                || !SameNullableDigest(a.AbsenceObservedReferenceSetSha256, b.AbsenceObservedReferenceSetSha256)
+                || !SameCreditMarker(a, b))
                 return null;
         }
         long retainedBytes = retained.Sum(a => a.ReservedCiphertextBytes);
@@ -310,6 +313,79 @@ internal static class V8OfflineSequentialAbandonment
                 .Where(a => a.DeploymentId == current.DeploymentId && a.VolumeId == current.VolumeId)
                 .Take(3).ToArrayAsync(stop);
     }
+
+    internal enum CreditResult { Recorded, AlreadyRecorded, Refused }
+
+    /// <summary>Private stopped accounting marker for one never-bound admission.
+    /// No object is removed, no historical row is removed, and default admission
+    /// accounting is unchanged. A new independent post-credit restore is required
+    /// before the separately bounded stopped admission operation can use it.</summary>
+    internal static async Task<CreditResult> RecordAdmissionOnlyCreditAsync(
+        AppDbContext live, IStorageProvider liveObjects,
+        AppDbContext independentlyRestoredPrior, IStorageProvider priorObjects, V8ExpectedSnapshot prior,
+        AppDbContext independentlyRestoredCurrent, IStorageProvider restoredObjects, V8ExpectedSnapshot current,
+        V8SlotSignerPin pin, V8SequentialReservation request, bool operatorConfirmedAllWritersStoppedAndProviderDrained,
+        bool operatorConfirmedBothBackupPairsRetained, CancellationToken ct = default)
+    {
+        var review = await ReviewAdmissionOnlyCreditAsync(live, liveObjects, independentlyRestoredPrior,
+            priorObjects, prior, independentlyRestoredCurrent, restoredObjects, current, pin, request,
+            operatorConfirmedAllWritersStoppedAndProviderDrained, operatorConfirmedBothBackupPairsRetained, ct);
+        if (review is null) return CreditResult.Refused;
+        byte[] priorDigest = Convert.FromHexString(review.VerifiedPriorReferenceSetSha256);
+        byte[] currentDigest = Convert.FromHexString(review.VerifiedCurrentReferenceSetSha256);
+        var file = request.Target.File;
+        await using var tx = await live.Database.BeginTransactionAsync(ct);
+        var authority = live.V8VolumeAuthorities.Where(v => v.DeploymentId == current.DeploymentId
+            && v.VolumeId == current.VolumeId && v.OwnerId == pin.UserId && v.KeyEpoch == current.KeyEpoch
+            && !v.IsRetired && v.ProtocolVersion == V8VolumeBootstrap.ProtocolVersion
+            && v.CatalogRevision == current.CatalogRevision);
+        if (await authority.ExecuteUpdateAsync(u => u.SetProperty(v => v.CatalogRevision, v => v.CatalogRevision), ct) != 1)
+            return CreditResult.Refused;
+        var volumeRows = live.Set<V8SequentialAdmissionRecord>().AsNoTracking().Where(a =>
+            a.DeploymentId == file.DeploymentId && a.VolumeId == file.VolumeId);
+        var rows = volumeRows.Where(a => a.FileId == file.FileId && a.SaveId == request.SaveId);
+        var row = await rows.SingleOrDefaultAsync(ct);
+        var copy = await V8SequentialCommitBinding.FindAdmissionAsync(independentlyRestoredCurrent, file, request.SaveId, ct);
+        if (row is null || copy is null || !ValidAnchor(row, pin.UserId, current) || !ValidAnchor(copy, pin.UserId, current)
+            || !IsCertified(row, current) || !IsCertified(copy, current)
+            || row.ExpectedGeneration != request.PreviousGeneration || copy.ExpectedGeneration != request.PreviousGeneration
+            || row.ExpectedPlaintextLength != request.Length || copy.ExpectedPlaintextLength != request.Length
+            || row.ReservedCiphertextBytes != review.CandidateCiphertextBytes || copy.ReservedCiphertextBytes != row.ReservedCiphertextBytes
+            || row.AbandonedPriorRevision != prior.CatalogRevision || copy.AbandonedPriorRevision != prior.CatalogRevision
+            || row.AbandonedCatalogRevision != copy.AbandonedCatalogRevision
+            || row.AbsenceObservedCatalogRevision != current.CatalogRevision || copy.AbsenceObservedCatalogRevision != current.CatalogRevision
+            || !SameNullableDigest(row.AbsenceObservedReferenceSetSha256, currentDigest)
+            || !SameNullableDigest(copy.AbsenceObservedReferenceSetSha256, currentDigest) || !SameCreditMarker(row, copy)
+            || await HasOrdinalsAsync(live, row, ct) || await HasOrdinalsAsync(independentlyRestoredCurrent, copy, ct)
+            || await live.Set<V8SaveOperationReceipt>().AnyAsync(r => r.DeploymentId == file.DeploymentId
+                && r.VolumeId == file.VolumeId && r.FileId == file.FileId && r.SaveId == request.SaveId, ct)
+            || await volumeRows.CountAsync(ct) != review.RetainedReservations
+            || await volumeRows.SumAsync(a => a.ReservedCiphertextBytes, ct) != review.RetainedCiphertextBytes
+            || await volumeRows.AnyAsync(a => (a.FileId != file.FileId || a.SaveId != request.SaveId)
+                && (a.AdmissionOnlyCreditCatalogRevision != null || a.AdmissionOnlyCreditPriorSetSha256 != null), ct))
+            return CreditResult.Refused;
+        if (row.AdmissionOnlyCreditCatalogRevision is not null || row.AdmissionOnlyCreditPriorSetSha256 is not null)
+            return HasValidAdmissionOnlyCredit(row, current) && SameNullableDigest(row.AdmissionOnlyCreditPriorSetSha256, priorDigest)
+                ? CreditResult.AlreadyRecorded : CreditResult.Refused;
+        if (await rows.Where(a => a.AdmissionOnlyCreditCatalogRevision == null && a.AdmissionOnlyCreditPriorSetSha256 == null
+                && a.AbsenceObservedCatalogRevision == current.CatalogRevision && a.ReadyCommitSha256 == null
+                && a.AbandonedPriorRevision == prior.CatalogRevision && a.AbandonedCatalogRevision == row.AbandonedCatalogRevision)
+            .ExecuteUpdateAsync(u => u.SetProperty(a => a.AdmissionOnlyCreditCatalogRevision, current.CatalogRevision)
+                .SetProperty(a => a.AdmissionOnlyCreditPriorSetSha256, priorDigest), ct) != 1)
+            return CreditResult.Refused;
+        await tx.CommitAsync(ct);
+        return CreditResult.Recorded;
+    }
+
+    internal static bool HasValidAdmissionOnlyCredit(V8SequentialAdmissionRecord row, V8ExpectedSnapshot expected)
+        => IsCertified(row, expected) && row.AdmissionOnlyCreditCatalogRevision is long cut
+            && row.AbsenceObservedCatalogRevision == cut && cut >= row.AbandonedCatalogRevision!.Value
+            && cut <= expected.CatalogRevision && row.AbsenceObservedReferenceSetSha256 is { Length: 32 }
+            && row.AdmissionOnlyCreditPriorSetSha256 is { Length: 32 };
+
+    private static bool SameCreditMarker(V8SequentialAdmissionRecord first, V8SequentialAdmissionRecord second)
+        => first.AdmissionOnlyCreditCatalogRevision == second.AdmissionOnlyCreditCatalogRevision
+            && SameNullableDigest(first.AdmissionOnlyCreditPriorSetSha256, second.AdmissionOnlyCreditPriorSetSha256);
 
     private static bool DistinctProviders(IStorageProvider first, IStorageProvider second)
         => !ReferenceEquals(first, second) && !string.IsNullOrWhiteSpace(first.RecoveryIdentity)
@@ -332,8 +408,8 @@ internal static class V8OfflineSequentialAbandonment
         var observed = await db.Set<V8SequentialAdmissionRecord>().AsNoTracking().Where(a =>
             a.DeploymentId == expected.DeploymentId && a.VolumeId == expected.VolumeId
             && a.AbsenceObservedCatalogRevision == expected.CatalogRevision)
-            .Select(a => a.AbsenceObservedReferenceSetSha256).Take(3).ToArrayAsync(ct);
-        return observed.Length <= 2 && observed.All(x => SameNullableDigest(x, digest));
+            .Select(a => a.AbsenceObservedReferenceSetSha256).Take(4).ToArrayAsync(ct);
+        return observed.Length <= 3 && observed.All(x => SameNullableDigest(x, digest));
     }
 
     // A list or existence observation alone is not sufficient; attempt the
@@ -350,11 +426,12 @@ internal static class V8OfflineSequentialAbandonment
     internal static async Task<bool> VerifySequentialStateAsync(AppDbContext db, V8ExpectedSnapshot expected,
         string owner, IReadOnlyList<V8SaveOperationReceipt> receipts, CancellationToken ct)
     {
-        // The current reservation admission permits at most two retained rows per volume.
+        // At most two charged reservations plus one stopped admission-only credit tombstone.
         var rows = await db.Set<V8SequentialAdmissionRecord>().AsNoTracking()
             .Where(a => a.DeploymentId == expected.DeploymentId && a.VolumeId == expected.VolumeId)
-            .Take(3).ToListAsync(ct);
-        if (rows.Count > 2) return false;
+            .Take(4).ToListAsync(ct);
+        if (rows.Count > 3) return false;
+        int credits = 0;
         foreach (var row in rows)
         {
             if (!ValidAnchor(row, owner, expected)) return false;
@@ -363,6 +440,11 @@ internal static class V8OfflineSequentialAbandonment
                 if (!IsCertified(row, expected) || row.AbsenceObservedCatalogRevision is not long observed
                     || observed < row.AbandonedCatalogRevision!.Value || observed > expected.CatalogRevision
                     || row.AbsenceObservedReferenceSetSha256 is not { Length: 32 }
+                    || await HasOrdinalsAsync(db, row, ct)) return false;
+            }
+            if (row.AdmissionOnlyCreditCatalogRevision is not null || row.AdmissionOnlyCreditPriorSetSha256 is not null)
+            {
+                if (!HasValidAdmissionOnlyCredit(row, expected) || ++credits > 1
                     || await HasOrdinalsAsync(db, row, ct)) return false;
             }
             var receipt = receipts.SingleOrDefault(r => r.FileId == row.FileId && r.SaveId == row.SaveId);
@@ -376,7 +458,7 @@ internal static class V8OfflineSequentialAbandonment
                 || receipt.CompletedGeneration != row.ExpectedGeneration + 1)
                 return false;
         }
-        return true;
+        return rows.Count - credits <= 2;
     }
 
     private static bool IsCertified(V8SequentialAdmissionRecord row, V8ExpectedSnapshot expected)

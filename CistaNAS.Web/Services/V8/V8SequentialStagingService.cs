@@ -17,7 +17,34 @@ internal sealed class V8SequentialStagingService(AppDbContext db, IStorageProvid
         + V8SequentialSavePreparation.MaxObjects * E2eeCrypto.ChunkOverhead + E2eeCrypto.SaltSize);
     private const int MaxIntentBytes = 128 * 1024;
 
-    internal async Task CreateAsync(V8SequentialReservation request, CancellationToken ct = default)
+    internal Task CreateAsync(V8SequentialReservation request, CancellationToken ct = default)
+        => CreateCoreAsync(request, null, ct);
+
+    private sealed record StoppedCreditUse(V8ExpectedSnapshot Cut, V8SequentialReservation Credited,
+        V8OfflineSequentialAbandonment.AdmissionOnlyCreditAssessment Review);
+
+    /// <summary>One bounded stopped admission after independently restoring the
+    /// durable credit marker. Not registered in any runtime route. Every normal
+    /// CreateAsync still charges every retained reservation.</summary>
+    internal async Task CreateAfterStoppedAdmissionOnlyCreditAsync(V8SequentialReservation request,
+        V8SequentialReservation credited, AppDbContext independentlyRestoredPrior, IStorageProvider priorObjects,
+        V8ExpectedSnapshot prior, AppDbContext independentlyRestoredCurrent, IStorageProvider restoredObjects,
+        V8ExpectedSnapshot current, V8SlotSignerPin pin, bool operatorConfirmedAllWritersStoppedAndProviderDrained,
+        bool operatorConfirmedBothBackupPairsRetained, CancellationToken ct = default)
+    {
+        var file = Shape(request).File;
+        if (pin.UserId != owner || file.DeploymentId != current.DeploymentId || file.VolumeId != current.VolumeId
+            || file.KeyEpoch != current.KeyEpoch || request.SaveId == credited.SaveId)
+            throw new InvalidDataException("The stopped credit admission is out of scope.");
+        var review = await V8OfflineSequentialAbandonment.ReviewAdmissionOnlyCreditAsync(db, storage,
+            independentlyRestoredPrior, priorObjects, prior, independentlyRestoredCurrent, restoredObjects,
+            current, pin, credited, operatorConfirmedAllWritersStoppedAndProviderDrained,
+            operatorConfirmedBothBackupPairsRetained, ct);
+        if (review is null) throw new InvalidDataException("The independently restored stopped credit does not match.");
+        await CreateCoreAsync(request, new(current, credited, review), ct);
+    }
+
+    private async Task CreateCoreAsync(V8SequentialReservation request, StoppedCreditUse? credit, CancellationToken ct)
     {
         var bounded = Shape(request);
         RequireStandalone();
@@ -31,9 +58,44 @@ internal sealed class V8SequentialStagingService(AppDbContext db, IStorageProvid
         }
         var byVolume = db.Set<V8SequentialAdmissionRecord>().AsNoTracking()
             .Where(r => r.DeploymentId == bounded.File.DeploymentId && r.VolumeId == bounded.File.VolumeId);
-        // No expiry/reaping yet: every retained reservation consumes quota.
-        if (await byVolume.CountAsync(ct) >= MaxReservationsPerVolume
-            || await byVolume.SumAsync(r => r.ReservedCiphertextBytes, ct) > MaxReservedBytesPerVolume - bounded.Reserved)
+        int charged = await byVolume.CountAsync(ct);
+        long chargedBytes = await byVolume.SumAsync(r => r.ReservedCiphertextBytes, ct);
+        // Default still charges every retained row. The isolated stopped path
+        // permits only one additional admission while retaining the tombstone.
+        if (credit is not null)
+        {
+            var cut = credit.Cut;
+            var target = credit.Credited.Target.File;
+            var review = credit.Review;
+            var marker = await byVolume.SingleOrDefaultAsync(a => a.FileId == target.FileId
+                && a.SaveId == credit.Credited.SaveId, ct);
+            if (charged != MaxReservationsPerVolume || charged != review.RetainedReservations
+                || chargedBytes != review.RetainedCiphertextBytes
+                || !await db.V8VolumeAuthorities.AsNoTracking().AnyAsync(v => v.DeploymentId == cut.DeploymentId
+                    && v.VolumeId == cut.VolumeId && v.KeyEpoch == cut.KeyEpoch && v.OwnerId == owner
+                    && !v.IsRetired && v.CatalogRevision == cut.CatalogRevision, ct)
+                || marker is null || marker.OwnerId != owner || marker.KeyEpoch != cut.KeyEpoch
+                || !V8OfflineSequentialAbandonment.HasValidAdmissionOnlyCredit(marker, cut)
+                || marker.AdmissionOnlyCreditCatalogRevision != cut.CatalogRevision
+                || marker.AbandonedPriorRevision != review.PriorRevision || marker.SaveId != review.SaveId
+                || marker.ExpectedGeneration != credit.Credited.PreviousGeneration
+                || marker.ExpectedPlaintextLength != credit.Credited.Length
+                || marker.ReservedCiphertextBytes != review.CandidateCiphertextBytes
+                || !CryptographicOperations.FixedTimeEquals(marker.AdmissionOnlyCreditPriorSetSha256!,
+                    Convert.FromHexString(review.VerifiedPriorReferenceSetSha256))
+                || !CryptographicOperations.FixedTimeEquals(marker.AbsenceObservedReferenceSetSha256!,
+                    Convert.FromHexString(review.VerifiedCurrentReferenceSetSha256))
+                || await byVolume.AnyAsync(a => (a.FileId != marker.FileId || a.SaveId != marker.SaveId)
+                    && (a.AdmissionOnlyCreditCatalogRevision != null || a.AdmissionOnlyCreditPriorSetSha256 != null), ct)
+                || await db.Set<V8SequentialOrdinalRecord>().AnyAsync(a => a.DeploymentId == marker.DeploymentId
+                    && a.VolumeId == marker.VolumeId && a.FileId == marker.FileId && a.SaveId == marker.SaveId, ct)
+                || await db.Set<V8SaveOperationReceipt>().AnyAsync(a => a.DeploymentId == marker.DeploymentId
+                    && a.VolumeId == marker.VolumeId && a.FileId == marker.FileId && a.SaveId == marker.SaveId, ct))
+                throw new InvalidDataException("The stopped admission-only credit marker does not authorize this reservation.");
+            charged = review.ProjectedCountAfterCredit;
+            chargedBytes = review.ProjectedBytesAfterCredit;
+        }
+        if (charged >= MaxReservationsPerVolume || chargedBytes > MaxReservedBytesPerVolume - bounded.Reserved)
             throw new InvalidDataException("The retained sequential reservation quota is exhausted.");
         db.Add(new V8SequentialAdmissionRecord
         {
