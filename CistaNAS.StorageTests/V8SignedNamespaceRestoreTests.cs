@@ -76,6 +76,7 @@ public sealed partial class V8SignedNamespaceRestoreTests
         var pgPublished = new List<(string Dump, byte[] Sha256)>();
         try
         {
+            if (checkStoppedAbandonment) await CheckAbsenceMigrationUpgradeAsync();
             V8StagedObjectManifest initial, emptyManifest;
             await using (var source = Open("src"))
             {
@@ -545,6 +546,43 @@ public sealed partial class V8SignedNamespaceRestoreTests
                 Assert.Equal(clear.Length, await reader.ReadAsync(0, actual));
                 Assert.Equal(SHA256.HashData(clear), SHA256.HashData(actual));
             }
+        }
+
+        async Task CheckAbsenceMigrationUpgradeAsync()
+        {
+            const string phase = "absence_upgrade";
+            if (pg) await ContainerAsync(null, null, "createdb", "-U", "fixture", DbName(phase));
+            await using var old = Open(phase);
+            await old.Database.MigrateAsync(pg ? "20261222175343_V8SequentialStoppedAbandonment"
+                : "20261222175330_V8SequentialStoppedAbandonment");
+            old.Users.Add(new() { Id = owner, UserName = owner, NormalizedUserName = owner.ToUpperInvariant() });
+            await old.SaveChangesAsync();
+            old.ChangeTracker.Clear();
+            Guid migrationVolume = Guid.NewGuid(), migrationFile = Guid.NewGuid(), migrationSave = Guid.NewGuid();
+            var wrap = new V8OwnerPasswordWrap("password", new("argon2id", 600_000, 65_536, 4, 4, new byte[16]),
+                new("aes-256-gcm", new byte[12], new byte[32], new byte[16]));
+            Assert.Equal(V8BootstrapResult.Created, await new V8VolumeBootstrap(old)
+                .CreateAsync(deployment, owner, migrationVolume, wrap));
+            // Simulate an actual legacy-schema terminal admission in this detached
+            // upgrade-only fixture, before the new nullable columns exist.
+            Assert.Equal(1, await old.Database.ExecuteSqlInterpolatedAsync($"""
+                INSERT INTO "V8SequentialAdmissions"
+                  ("DeploymentId", "VolumeId", "FileId", "SaveId", "OwnerId", "FormatVersion", "KeyEpoch",
+                   "ExpectedGeneration", "ExpectedPlaintextLength", "ReservedCiphertextBytes",
+                   "AbandonedCatalogRevision", "AbandonedPriorRevision")
+                VALUES ({deployment}, {migrationVolume}, {migrationFile}, {migrationSave}, {owner}, 1, 1, 0, 0, 44, 0, 0)
+                """));
+            old.ChangeTracker.Clear();
+            await old.Database.MigrateAsync();
+            Assert.Empty(await old.Database.GetPendingMigrationsAsync());
+            var retained = await old.Set<V8SequentialAdmissionRecord>().AsNoTracking().SingleAsync();
+            Assert.Equal((deployment, migrationVolume, migrationFile, migrationSave),
+                (retained.DeploymentId, retained.VolumeId, retained.FileId, retained.SaveId));
+            Assert.Equal(44L, retained.ReservedCiphertextBytes);
+            Assert.Equal(0L, retained.AbandonedCatalogRevision);
+            Assert.Null(retained.AbsenceObservedCatalogRevision);
+            Assert.Null(retained.AbsenceObservedReferenceSetSha256);
+            Console.WriteLine($"V8_ABSENCE_MIGRATION_UPGRADE_{(pg ? "PG" : "SQLITE")} RETAINED_ADMISSION_V1");
         }
 
         async Task CheckStoppedAbandonmentAsync(LocalStorageProvider priorObjects)
