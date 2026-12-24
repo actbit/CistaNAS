@@ -67,7 +67,8 @@ public sealed class V8LoopbackOwnerCliTests
         string caPem = Path.Combine(root.FullName, "fixture-public-ca.pem");
         using var cert = CreateServerCertificate(caPem);
         string trustDir = root.CreateSubdirectory("isolated-trust").FullName;
-        string mount = root.CreateSubdirectory("mount").FullName;
+        // The desktop UI must preserve the exact folder name chosen by the user.
+        string mount = root.CreateSubdirectory(managedBridge ? "mount with space " : "mount").FullName;
         File.SetUnixFileMode(mount, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
         string path = Path.Combine(mount, filename);
         byte[] jwtKey = RandomNumberGenerator.GetBytes(32),
@@ -712,6 +713,22 @@ public sealed class V8LoopbackOwnerCliTests
                     await WaitForUiAsync(() => window.FindControl<TextBlock>("Status")!.Text == "読み取り専用でマウントしました。",
                         deadline.Token);
                     Assert.Equal(0, await MountToolAsync("mountpoint", "-q", mount));
+                    // Ordinary owner-list refresh must not hide or change the actual mounted volume.
+                    var expectedMountStatus = $"読み取り専用: {mount}\nボリューム: {volume:D}";
+                    await Dispatcher.UIThread.InvokeAsync(() =>
+                    {
+                        Assert.Equal(expectedMountStatus, window.FindControl<SelectableTextBlock>("LinuxMountStatus")!.Text);
+                        Assert.False(window.FindControl<Button>("PickLinuxMountFolder")!.IsEffectivelyEnabled);
+                        Click(window, "Refresh");
+                    });
+                    await WaitForUiAsync(() => window.FindControl<StackPanel>("Panel")!.IsEnabled, deadline.Token);
+                    await Dispatcher.UIThread.InvokeAsync(() =>
+                    {
+                        Assert.Equal(expectedMountStatus, window.FindControl<SelectableTextBlock>("LinuxMountStatus")!.Text);
+                        Assert.False(window.FindControl<Button>("PickLinuxMountFolder")!.IsEffectivelyEnabled);
+                        Assert.True(window.FindControl<Button>("UnmountLinux")!.IsEffectivelyEnabled);
+                    });
+                    Assert.Equal(0, await MountToolAsync("mountpoint", "-q", mount));
                     Console.WriteLine($"V8_LINUX_UI_NATIVE_READY {iteration}");
                     await use(deadline.Token).WaitAsync(deadline.Token);
                     if (iteration == 0)
@@ -719,6 +736,29 @@ public sealed class V8LoopbackOwnerCliTests
                         await Dispatcher.UIThread.InvokeAsync(() => Click(window, "UnmountLinux"));
                         await WaitForUiAsync(() => window.FindControl<TextBlock>("Status")!.Text == "読み取り専用マウントを解除しました。",
                             deadline.Token);
+                        await WaitForUiAsync(() => window.FindControl<Button>("PickLinuxMountFolder")!.IsEffectivelyEnabled,
+                            deadline.Token);
+                        await Dispatcher.UIThread.InvokeAsync(() =>
+                            Assert.Equal("マウント処理を終了しました。", window.FindControl<SelectableTextBlock>("LinuxMountStatus")!.Text));
+
+                        // Exercise an ordinary OS-driven unmount too. The product must notice
+                        // that the native loop exited without a UI or login cancellation.
+                        using var externalDeadline = new CancellationTokenSource(TimeSpan.FromSeconds(24));
+                        await Dispatcher.UIThread.InvokeAsync(() =>
+                        {
+                            window.FindControl<TextBox>("LinuxMountPassword")!.Text = volumeSecret;
+                            Click(window, "MountLinux");
+                        });
+                        await WaitForUiAsync(() => window.FindControl<TextBlock>("Status")!.Text == "読み取り専用でマウントしました。",
+                            externalDeadline.Token);
+                        Assert.Equal(0, await MountToolAsync("mountpoint", "-q", mount));
+                        Assert.Equal(0, await MountToolAsync("fusermount3", "-u", mount));
+                        await WaitForUiAsync(() => window.FindControl<SelectableTextBlock>("LinuxMountStatus")!.Text == $"状態を確認できません: {mount}"
+                            && window.FindControl<Button>("PickLinuxMountFolder")!.IsEffectivelyEnabled
+                            && !window.FindControl<Button>("UnmountLinux")!.IsEffectivelyEnabled, externalDeadline.Token);
+                        Assert.Equal(32, await MountToolAsync("mountpoint", "-q", mount));
+                        Assert.False(mountedLogin.IsCancellationRequested);
+                        Console.WriteLine("V8_LINUX_UI_EXTERNAL_DETACH_OBSERVED");
                     }
                     else
                     {

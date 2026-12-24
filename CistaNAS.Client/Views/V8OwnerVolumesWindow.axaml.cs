@@ -3,6 +3,7 @@ using System.Security.Cryptography;
 using System.Text;
 using Avalonia.Controls;
 using Avalonia.Interactivity;
+using Avalonia.Platform.Storage;
 using Avalonia.Threading;
 using CistaNAS.Client.Api;
 using CistaNAS.Client.Services;
@@ -87,12 +88,14 @@ public partial class V8OwnerVolumesWindow : Window
     private async Task LoadPage(Guid? after, Guid? include = null)
     {
         if (_session is not { } session || _owner is not { } owner) return;
+        // Keep the user's selected volume only if it is still in the refreshed page.
+        Guid? selected = include ?? (VolumeIds.SelectedItem is Guid current ? current : null);
         var page = await session.Client.ListOwnerVolumesAsync(owner, after, ct: _stop);
         _stop.ThrowIfCancellationRequested();
         var ids = page?.VolumeIds.ToList() ?? [];
         if (include is { } id && !ids.Contains(id)) ids.Insert(0, id);
         VolumeIds.ItemsSource = ids;
-        VolumeIds.SelectedItem = include;
+        VolumeIds.SelectedItem = selected is { } retained && ids.Contains(retained) ? retained : null;
         _cursor = page?.NextAfter;
         Next.IsEnabled = _cursor.HasValue;
         Status.Text = page is null ? "一覧を取得できませんでした。"
@@ -205,16 +208,19 @@ public partial class V8OwnerVolumesWindow : Window
             }
             var volume = await session.Client.ReadOwnOwnerVolumeAsync(owner, id, _stop);
             if (volume is null) { Status.Text = "選んだボリュームを確認できません。"; return; }
+            DriveMountStatus.Text = $"準備中: {letter}";
             await _v8Drives.MountV8OwnerReadOnlyAsync(key, letter, session.Client, owner, volume,
                 enrolled.Card, password, _stop);
             _stop.ThrowIfCancellationRequested();
             _mountedV8Key = key;
             Status.Text = $"{letter} に読み取り専用でマウントしました。この画面を閉じると解除されます。";
+            DriveMountStatus.Text = $"読み取り専用: {letter}\nボリューム: {id:D}";
             SetDraftState();
         }
         catch (Exception) when (!_stop.IsCancellationRequested)
         {
             Status.Text = "読み取り専用ドライブを開始できません。空きドライブ文字、Dokan、ローカル接続を確認してください。";
+            DriveMountStatus.Text = "ドライブの状態を確認できません。";
         }
         finally { CryptographicOperations.ZeroMemory(password); }
     });
@@ -222,10 +228,51 @@ public partial class V8OwnerVolumesWindow : Window
     private async void UnmountDriveClick(object? sender, RoutedEventArgs e) => await Run(async () =>
     {
         if (_mountedV8Key is not { } key) return;
-        await _v8Drives.UnmountAsync(key);
+        DriveMountStatus.Text = "解除中…";
+        try { await _v8Drives.UnmountAsync(key); }
+        catch
+        {
+            if (!_stop.IsCancellationRequested) DriveMountStatus.Text = "ドライブの解除を確認できません。";
+            throw;
+        }
         _mountedV8Key = null;
         SetDraftState();
         Status.Text = "ドライブのマウントを解除しました。";
+        DriveMountStatus.Text = "解除処理を終了しました。";
+    });
+
+    private async void PickLinuxMountFolderClick(object? sender, RoutedEventArgs e) => await Run(async () =>
+    {
+        if (!LinuxMountActions.IsVisible || _linuxStop is not null) return;
+        try
+        {
+            if (!StorageProvider.CanPickFolder)
+            {
+                Status.Text = "フォルダ選択を利用できません。絶対パスを入力してください。";
+                return;
+            }
+            var folders = await StorageProvider.OpenFolderPickerAsync(new FolderPickerOpenOptions
+            {
+                AllowMultiple = false, Title = "空の非公開マウント先フォルダを選択"
+            });
+            using var folder = folders.Count == 1 ? folders[0] : null;
+            if (folder is null || _stop.IsCancellationRequested) return;
+            var path = folder.TryGetLocalPath();
+            if (string.IsNullOrWhiteSpace(path) || !Path.IsPathFullyQualified(path))
+            {
+                Status.Text = "ローカルフォルダを選択するか、絶対パスを入力してください。";
+                return;
+            }
+            // Selecting a directory does not mount, create, or alter it.
+            // The existing mount helper independently validates the selected directory.
+            LinuxMountFolder.Text = path;
+            Status.Text = "フォルダを選択しました。ボリュームパスワードを入力してマウントしてください。";
+        }
+        catch (Exception)
+        {
+            if (!_stop.IsCancellationRequested)
+                Status.Text = "フォルダを選択できません。絶対パスを入力してください。";
+        }
     });
 
     private async void MountLinuxClick(object? sender, RoutedEventArgs e)
@@ -233,7 +280,8 @@ public partial class V8OwnerVolumesWindow : Window
         if (_busy || _stop.IsCancellationRequested || _linuxStop is not null
             || _session?.LinuxMount is not { } helper || _owner is not { } owner
             || _pending is not null || VolumeIds.SelectedItem is not Guid volume) return;
-        string folder = LinuxMountFolder.Text?.Trim() ?? "";
+        // Preserve the literal local path: trailing spaces are valid in Linux directory names.
+        string folder = LinuxMountFolder.Text ?? "";
         byte[]? secret = Utf8.GetBytes(LinuxMountPassword.Text ?? "");
         LinuxMountPassword.Text = "";
         if (!Path.IsPathFullyQualified(folder) || secret.Length == 0)
@@ -246,6 +294,7 @@ public partial class V8OwnerVolumesWindow : Window
         _linuxStop = stop;
         SetDraftState();
         Status.Text = "読み取り専用マウントを準備しています。";
+        LinuxMountStatus.Text = $"準備中: {folder}";
         try
         {
             await helper.RunAsync(owner, volume, folder, ct =>
@@ -258,19 +307,30 @@ public partial class V8OwnerVolumesWindow : Window
                 await Dispatcher.UIThread.InvokeAsync(() =>
                 {
                     if (!ct.IsCancellationRequested && !_stop.IsCancellationRequested)
+                    {
                         Status.Text = "読み取り専用でマウントしました。";
+                        LinuxMountStatus.Text = $"読み取り専用: {folder}\nボリューム: {volume:D}";
+                    }
                 });
                 await Task.Delay(Timeout.InfiniteTimeSpan, ct);
             }, stop.Token);
+            if (!_stop.IsCancellationRequested) LinuxMountStatus.Text = "マウント処理を終了しました。";
         }
         catch (OperationCanceledException) when (stop.IsCancellationRequested)
         {
-            if (!_stop.IsCancellationRequested) Status.Text = "読み取り専用マウントを解除しました。";
+            if (!_stop.IsCancellationRequested)
+            {
+                Status.Text = "読み取り専用マウントを解除しました。";
+                LinuxMountStatus.Text = "マウント処理を終了しました。";
+            }
         }
         catch (Exception failure)
         {
             if (!_stop.IsCancellationRequested)
+            {
                 Status.Text = "マウントまたは解除を確認できません。フォルダ、localhost、FUSE を確認してください。";
+                LinuxMountStatus.Text = $"状態を確認できません: {folder}";
+            }
             else
                 System.Diagnostics.Trace.TraceWarning("V8 Linux mount cleanup failed: {0}", failure.GetType().Name);
         }
@@ -287,6 +347,7 @@ public partial class V8OwnerVolumesWindow : Window
     {
         if (_linuxStop is not { } stop || stop.IsCancellationRequested) return;
         Status.Text = "マウントを解除しています。";
+        LinuxMountStatus.Text = "解除中…";
         stop.Cancel();
     }
 
@@ -331,8 +392,9 @@ public partial class V8OwnerVolumesWindow : Window
         Commit.IsEnabled = !canPrepare;
         MountDrive.IsEnabled = OpenSave.IsEnabled && _mountedV8Key is null;
         UnmountDrive.IsEnabled = _mountedV8Key is not null;
+        DriveLetter.IsEnabled = DriveVolumePassword.IsEnabled = _mountedV8Key is null;
         MountLinux.IsEnabled = OpenSave.IsEnabled && _linuxStop is null;
         UnmountLinux.IsEnabled = _linuxStop is not null;
-        LinuxMountFolder.IsEnabled = LinuxMountPassword.IsEnabled = _linuxStop is null;
+        LinuxMountFolder.IsEnabled = LinuxMountPassword.IsEnabled = PickLinuxMountFolder.IsEnabled = _linuxStop is null;
     }
 }
