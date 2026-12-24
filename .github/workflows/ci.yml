@@ -243,6 +243,8 @@ jobs:
           dotnet test CistaNAS.StorageTests/CistaNAS.StorageTests.csproj
           --logger "console;verbosity=normal"
           --logger "trx;LogFileName=storage.trx" --results-directory artifacts/test-results
+        env:
+          CISTANAS_QA_V8_PAIR_PROGRAM_DLL: ${{ github.workspace }}/CistaNAS.Web/bin/Debug/net10.0/CistaNAS.Web.dll
       - name: Verify the SeaweedFS Compose bucket survives container replacement
         env:
           SEAWEEDFS_ACCESS_KEY: cistanas-compose-access
@@ -309,6 +311,7 @@ jobs:
           grep -F 'V8_ORDINARY_BACKUP_GUARD_PG AUTHORITY_WITH_NO_OBJECTS REFUSED_NO_SNAPSHOT' artifacts/test-results/stopped-inventory-pg.trx
           grep -F 'V8_ORDINARY_BACKUP_GUARD_SQLITE AUTHORITY_WITH_NO_OBJECTS REFUSED_NO_SNAPSHOT' artifacts/test-results/storage.trx
           grep -E 'V8_STOPPED_MULTI_SQLITE_PAIR VOLUMES=2 OBJECTS=5 FIRST_SHA=[0-9A-F]{64} SECOND_SHA=[0-9A-F]{64} MISSING_AND_WRONG_CUT_REFUSED' artifacts/test-results/storage.trx
+          grep -F 'V8_STOPPED_MULTI_SQLITE_OPERATOR_ACTUAL_PROGRAM STOP_REQUIRED COMPLETE_PAIR VOLUMES=2 OBJECTS=5' artifacts/test-results/storage.trx
           grep -E 'V8_STOPPED_CREDIT_SAVED_PG BYTES=1048613 FULL_SHA=[0-9A-F]{64} REVISION=5' artifacts/test-results/stopped-inventory-pg.trx
           grep -E 'V8_STOPPED_CREDIT_SAVED_SQLITE BYTES=1048613 FULL_SHA=[0-9A-F]{64} REVISION=5' artifacts/test-results/storage.trx
           grep -F 'V8_ABSENCE_MIGRATION_UPGRADE_PG RETAINED_ADMISSION_V1' artifacts/test-results/stopped-inventory-pg.trx

@@ -595,9 +595,70 @@ public sealed partial class V8SignedNamespaceRestoreTests
                         Path.Combine(captured, V8QuiescedLocalPair.DatabaseFile),
                         Path.Combine(captured, V8QuiescedLocalPair.ObjectsDirectory), restored, [first, second]);
                     Assert.Equal(capture, recovery);
-                    objects = new LocalStorageProvider(Path.Combine(restored, V8QuiescedLocalPair.ObjectsDirectory));
+                    // Exercise the actual stopped operator entry with independently
+                    // supplied public cuts, then independently restore its output.
+                    string cutsFile = Path.Combine(root.FullName, "operator-public-cuts.json");
+                    await File.WriteAllTextAsync(cutsFile, JsonSerializer.Serialize(new[] { first, second }.Select(c => new
+                    {
+                        deploymentId = c.Expected.DeploymentId.ToString("D"), volumeId = c.Expected.VolumeId.ToString("D"),
+                        keyEpoch = c.Expected.KeyEpoch, catalogRevision = c.Expected.CatalogRevision,
+                        ownerId = c.IndependentlyPinnedOwner.UserId, ownerFingerprint = c.IndependentlyPinnedOwner.Fingerprint,
+                    })));
+                    string operatorPair = Path.Combine(root.FullName, "operator-published");
+                    string[] argv = [V8StoppedBackupPairCommand.Name, "--database", SqlitePath("src"),
+                        "--objects-root", sourceRoot, "--output", operatorPair, "--cuts-json", cutsFile];
+                    string? program = Environment.GetEnvironmentVariable("CISTANAS_QA_V8_PAIR_PROGRAM_DLL");
+                    if (program is not null)
+                    {
+                        Assert.True(Path.IsPathFullyQualified(program) && File.Exists(program));
+                        await RunOperatorAsync(argv, 3);
+                        Assert.False(Directory.Exists(operatorPair));
+                        string result = await RunOperatorAsync([.. argv, "--confirm-stopped-and-drained"], 0);
+                        using var output = JsonDocument.Parse(result);
+                        Assert.True(output.RootElement.GetProperty("verified").GetBoolean());
+                        Assert.Equal(2, output.RootElement.GetProperty("volumes").GetInt32());
+                        Assert.Equal(5, output.RootElement.GetProperty("objects").GetInt32());
+                        Console.WriteLine("V8_STOPPED_MULTI_SQLITE_OPERATOR_ACTUAL_PROGRAM STOP_REQUIRED COMPLETE_PAIR VOLUMES=2 OBJECTS=5");
+                    }
+                    else
+                    {
+                        Assert.Equal(3, await V8StoppedBackupPairCommand.RunAsync(argv));
+                        Assert.False(Directory.Exists(operatorPair));
+                        Assert.Equal(0, await V8StoppedBackupPairCommand.RunAsync([.. argv, "--confirm-stopped-and-drained"]));
+                    }
+                    string operatorRestore = Path.Combine(root.FullName, "operator-independent-restore");
+                    var operatorReports = await V8QuiescedLocalPair.CopyManyAsync(
+                        Path.Combine(operatorPair, V8QuiescedLocalPair.DatabaseFile),
+                        Path.Combine(operatorPair, V8QuiescedLocalPair.ObjectsDirectory),
+                        operatorRestore, [first, second]);
+                    Assert.Equal(recovery, operatorReports);
+                    objects = new LocalStorageProvider(Path.Combine(operatorRestore, V8QuiescedLocalPair.ObjectsDirectory));
                     recoveredDb = new AppDbContext(new DbContextOptionsBuilder<AppDbContext>()
-                        .UseSqlite($"Data Source={Path.Combine(restored, V8QuiescedLocalPair.DatabaseFile)};Mode=ReadOnly;Pooling=False").Options);
+                        .UseSqlite($"Data Source={Path.Combine(operatorRestore, V8QuiescedLocalPair.DatabaseFile)};Mode=ReadOnly;Pooling=False").Options);
+
+                    async Task<string> RunOperatorAsync(string[] arguments, int exitCode)
+                    {
+                        var start = new ProcessStartInfo("dotnet")
+                        {
+                            UseShellExecute = false, RedirectStandardOutput = true, RedirectStandardError = true
+                        };
+                        start.ArgumentList.Add(program!);
+                        foreach (string value in arguments) start.ArgumentList.Add(value);
+                        using var cancel = new CancellationTokenSource(TimeSpan.FromSeconds(60));
+                        using var process = Process.Start(start) ?? throw new IOException("Could not launch the detached backup operator fixture.");
+                        try
+                        {
+                            Task<string> stdout = process.StandardOutput.ReadToEndAsync(cancel.Token);
+                            Task<string> stderr = process.StandardError.ReadToEndAsync(cancel.Token);
+                            await Task.WhenAll(process.WaitForExitAsync(cancel.Token), stdout, stderr);
+                            Assert.Equal(exitCode, process.ExitCode);
+                            return await stdout;
+                        }
+                        finally
+                        {
+                            if (!process.HasExited) { process.Kill(entireProcessTree: true); await process.WaitForExitAsync(); }
+                        }
+                    }
                 }
                 else
                 {

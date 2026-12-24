@@ -20,6 +20,12 @@ using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Options;
 using Microsoft.IdentityModel.Tokens;
 
+if (args.Contains(V8StoppedBackupPairCommand.Name, StringComparer.Ordinal))
+{
+    Environment.ExitCode = await V8StoppedBackupPairCommand.RunAsync(args);
+    return;
+}
+
 if (args.Contains(V8StoppedIndexedStatusCommand.Name, StringComparer.Ordinal))
 {
     Environment.ExitCode = await V8StoppedIndexedStatusCommand.RunAsync(args);
