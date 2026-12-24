@@ -340,7 +340,7 @@ internal static class V8PairedSnapshotVerifier
 
     // Canonical, bounded reference inventory independent of DB ordering and provider paths.
     // Frame the UTF-8 key and the ciphertext length before the exact 32-byte SHA.
-    private static string ComputeReferenceSetDigest(List<(string Key, int Length, byte[] Sha256)> objects)
+    internal static string ComputeReferenceSetDigest(List<(string Key, int Length, byte[] Sha256)> objects)
     {
         using var digest = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
         digest.AppendData("CistaNAS/v8/paired-current-reference-set/v1"u8);
