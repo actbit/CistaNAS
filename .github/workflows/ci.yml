@@ -69,6 +69,14 @@ jobs:
           dotnet test CistaNAS.Tests/CistaNAS.Tests.csproj --no-build
           --filter "FullyQualifiedName~RealHttpsOwnerSharesToOfflineRecipientWhoReturnsAndOpensTheSameGroupKey"
           --logger "trx;LogFileName=windows-v8-recipient.trx" --results-directory artifacts/test-results
+      - name: Require isolated mobile owner text preview evidence
+        shell: pwsh
+        run: |
+          $report = 'artifacts/test-results/windows-v8-recipient.trx'
+          if (-not (Select-String -Path $report -Pattern 'V8_MOBILE_OWNER_TEXT_PREVIEW_HTTPS FULL_SHA [0-9A-F]{64} GENERATION=2 NO_PREVIEW_WRITES' -Quiet)) {
+            throw 'Missing mobile owner preview readback evidence.'
+          }
+          Select-String -Path $report -Pattern 'V8_MOBILE_OWNER_TEXT_PREVIEW_HTTPS FULL_SHA [0-9A-F]{64} GENERATION=2 NO_PREVIEW_WRITES'
       - name: Service and client regressions
         env:
           CISTANAS_PR_PATCH_TESTS: ${{ github.event_name == 'pull_request' && '1' || '0' }}
