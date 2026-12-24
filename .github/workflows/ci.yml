@@ -328,6 +328,8 @@ jobs:
           dotnet test CistaNAS.StorageTests/CistaNAS.StorageTests.csproj
           --logger "console;verbosity=normal"
           --logger "trx;LogFileName=storage.trx" --results-directory artifacts/test-results
+        env:
+          CISTANAS_QA_V8_PAIR_PROGRAM_DLL: ${{ github.workspace }}/CistaNAS.Web/bin/Debug/net10.0/CistaNAS.Web.dll
       - name: Verify the SeaweedFS Compose bucket survives container replacement
         env:
           SEAWEEDFS_ACCESS_KEY: cistanas-compose-access
@@ -358,6 +360,101 @@ jobs:
           --filter "FullyQualifiedName~RustFsStorageE2ETests"
           --logger "console;verbosity=normal"
           --logger "trx;LogFileName=seaweedfs.trx" --results-directory artifacts/test-results
+      - name: Verify stopped V8 reservation inventory with isolated PostgreSQL
+        shell: bash
+        run: |
+          set -euo pipefail
+          password="$(openssl rand -hex 24)"
+          echo "::add-mask::$password"
+          container="$(docker run -d --rm -p 127.0.0.1::5432 \
+            -e POSTGRES_USER=fixture -e POSTGRES_DB=backup_src \
+            -e POSTGRES_PASSWORD="$password" postgres:17-alpine)"
+          trap 'docker rm -f "$container" >/dev/null 2>&1 || true' EXIT
+          for attempt in {1..30}; do
+            if docker exec "$container" pg_isready -h 127.0.0.1 -U fixture -d backup_src >/dev/null 2>&1; then break; fi
+            sleep 1
+          done
+          docker exec "$container" pg_isready -h 127.0.0.1 -U fixture -d backup_src
+          port="$(docker port "$container" 5432/tcp | cut -d: -f2)"
+          [[ "$port" =~ ^[0-9]+$ ]]
+          export CISTANAS_QA_PAIRED_PG="Host=127.0.0.1;Port=$port;Database=backup_src;Username=fixture;Password=$password;Pooling=false"
+          export CISTANAS_QA_PAIRED_PG_CONTAINER="$container"
+          dotnet test CistaNAS.StorageTests/CistaNAS.StorageTests.csproj --no-build \
+            --filter "FullyQualifiedName=CistaNAS.StorageTests.V8SignedNamespaceRestoreTests.PostgreSqlStoppedSequentialAbandonmentPreservesPairs" \
+            --logger 'console;verbosity=normal' --logger 'trx;LogFileName=stopped-inventory-pg.trx' --results-directory artifacts/test-results
+          grep -F 'V8_STOPPED_INVENTORY_PG PRESENT=1 BOUND_ABSENT=1 UNSTAGED_ABSENT=1' artifacts/test-results/stopped-inventory-pg.trx
+          grep -E 'V8_STOPPED_REFERENCE_SET_PG MATCHED [0-9A-F]{64}' artifacts/test-results/stopped-inventory-pg.trx
+          grep -E 'V8_STOPPED_REFERENCE_SET_SQLITE MATCHED [0-9A-F]{64}' artifacts/test-results/storage.trx
+          grep -E 'V8_STOPPED_ALL_ABSENT_PG ORDINALS=2 RESERVED=[0-9]+ NO_OBJECT_PUT' artifacts/test-results/stopped-inventory-pg.trx
+          grep -E 'V8_STOPPED_ALL_ABSENT_SQLITE ORDINALS=2 RESERVED=[0-9]+ NO_OBJECT_PUT' artifacts/test-results/storage.trx
+          grep -E 'V8_STOPPED_ABSENCE_OBSERVED_PG CUT=4 RESERVED=[0-9]+ FRESH_RESTORE_MATCH NO_CREDIT' artifacts/test-results/stopped-inventory-pg.trx
+          grep -E 'V8_STOPPED_ABSENCE_OBSERVED_SQLITE CUT=4 RESERVED=[0-9]+ FRESH_RESTORE_MATCH NO_CREDIT' artifacts/test-results/storage.trx
+          grep -E 'V8_STOPPED_CREDIT_REVIEW_PG RETAINED=3145974 CANDIDATE=1048685 PROJECTED=2097289 NO_CREDIT' artifacts/test-results/stopped-inventory-pg.trx
+          grep -E 'V8_STOPPED_CREDIT_REVIEW_SQLITE RETAINED=3145974 CANDIDATE=1048685 PROJECTED=2097289 NO_CREDIT' artifacts/test-results/storage.trx
+          grep -F 'V8_STOPPED_CREDIT_USED_PG RETAINED=3 CHARGED=2 CHARGED_BYTES=3145974 HISTORICAL_BYTES=4194659 FRESH_RESTORE_MATCH' artifacts/test-results/stopped-inventory-pg.trx
+          grep -F 'V8_STOPPED_CREDIT_USED_SQLITE RETAINED=3 CHARGED=2 CHARGED_BYTES=3145974 HISTORICAL_BYTES=4194659 FRESH_RESTORE_MATCH' artifacts/test-results/storage.trx
+          grep -F 'V8_ORDINARY_BACKUP_GUARD_PG AUTHORITY_WITH_NO_OBJECTS REFUSED_NO_SNAPSHOT' artifacts/test-results/stopped-inventory-pg.trx
+          grep -F 'V8_ORDINARY_BACKUP_GUARD_SQLITE AUTHORITY_WITH_NO_OBJECTS REFUSED_NO_SNAPSHOT' artifacts/test-results/storage.trx
+          grep -E 'V8_STOPPED_MULTI_SQLITE_PAIR VOLUMES=2 OBJECTS=5 FIRST_SHA=[0-9A-F]{64} SECOND_SHA=[0-9A-F]{64} MISSING_AND_WRONG_CUT_REFUSED' artifacts/test-results/storage.trx
+          grep -F 'V8_STOPPED_MULTI_SQLITE_OPERATOR_ACTUAL_PROGRAM STOP_REQUIRED COMPLETE_PAIR VOLUMES=2 OBJECTS=5' artifacts/test-results/storage.trx
+          grep -E 'V8_STOPPED_CREDIT_SAVED_PG BYTES=1048613 FULL_SHA=[0-9A-F]{64} REVISION=5' artifacts/test-results/stopped-inventory-pg.trx
+          grep -E 'V8_STOPPED_CREDIT_SAVED_SQLITE BYTES=1048613 FULL_SHA=[0-9A-F]{64} REVISION=5' artifacts/test-results/storage.trx
+          grep -F 'V8_ABSENCE_MIGRATION_UPGRADE_PG RETAINED_ADMISSION_V1' artifacts/test-results/stopped-inventory-pg.trx
+          grep -F 'V8_ABSENCE_MIGRATION_UPGRADE_SQLITE RETAINED_ADMISSION_V1' artifacts/test-results/storage.trx
+      - name: Verify stopped multi-volume PostgreSQL and SeaweedFS pair
+        shell: bash
+        run: |
+          set -euo pipefail
+          pg="" seaweed=""
+          cleanup() {
+            if [ -n "$pg" ]; then docker rm -f "$pg" >/dev/null 2>&1 || true; fi
+            if [ -n "$seaweed" ]; then docker rm -f "$seaweed" >/dev/null 2>&1 || true; fi
+          }
+          trap cleanup EXIT
+          password="$(openssl rand -hex 24)"
+          access="fixture-$(openssl rand -hex 12)"
+          secret="fixture-$(openssl rand -hex 24)"
+          echo "::add-mask::$password"
+          echo "::add-mask::$access"
+          echo "::add-mask::$secret"
+          pg="$(docker run -d --rm -p 127.0.0.1::5432 \
+            -e POSTGRES_USER=fixture -e POSTGRES_DB=backup_src \
+            -e POSTGRES_PASSWORD="$password" postgres:17-alpine)"
+          seaweed="$(docker run -d --rm -p 127.0.0.1::8333 \
+            -e AWS_ACCESS_KEY_ID="$access" -e AWS_SECRET_ACCESS_KEY="$secret" \
+            chrislusf/seaweedfs:4.58@sha256:f26673b1a6c7545d8b68f70513ebe07b71d2c5d1173357039e5b679bcb5ea168 \
+            mini -dir=/data -s3.port=8333 -bucket=paired-multi-fixture -s3.autoCreateBucket=false)"
+          for attempt in {1..30}; do
+            if docker exec "$pg" pg_isready -h 127.0.0.1 -U fixture -d backup_src >/dev/null 2>&1; then
+              break
+            fi
+            sleep 1
+          done
+          docker exec "$pg" pg_isready -h 127.0.0.1 -U fixture -d backup_src
+          probe() {
+            docker run --rm --network "container:$seaweed" \
+              -e AWS_ACCESS_KEY_ID="$access" -e AWS_SECRET_ACCESS_KEY="$secret" \
+              -e AWS_DEFAULT_REGION=us-east-1 -e AWS_MAX_ATTEMPTS=1 \
+              amazon/aws-cli:2.44.3 --endpoint-url http://127.0.0.1:8333 \
+              --cli-connect-timeout 2 --cli-read-timeout 3 s3api head-bucket --bucket paired-multi-fixture
+          }
+          for attempt in {1..30}; do
+            if probe; then break; fi
+            sleep 2
+          done
+          probe
+          pg_port="$(docker port "$pg" 5432/tcp | cut -d: -f2)"
+          s3_port="$(docker port "$seaweed" 8333/tcp | cut -d: -f2)"
+          [[ "$pg_port" =~ ^[0-9]+$ && "$s3_port" =~ ^[0-9]+$ ]]
+          export CISTANAS_QA_PAIRED_PG="Host=127.0.0.1;Port=$pg_port;Database=backup_src;Username=fixture;Password=$password;Pooling=false"
+          export CISTANAS_QA_PAIRED_PG_CONTAINER="$pg"
+          export CISTANAS_QA_PAIRED_SEAWEED="http://127.0.0.1:$s3_port/"
+          export CISTANAS_QA_PAIRED_SEAWEED_ACCESS="$access" CISTANAS_QA_PAIRED_SEAWEED_SECRET="$secret"
+          dotnet test CistaNAS.StorageTests/CistaNAS.StorageTests.csproj --no-build \
+            --filter "FullyQualifiedName=CistaNAS.StorageTests.V8SignedNamespaceRestoreTests.PostgreSqlSeaweedStoppedPairIncludesEveryIndependentlyPinnedVolume" \
+            --logger "console;verbosity=normal" --logger "trx;LogFileName=multi-pg-seaweed.trx" \
+            --results-directory artifacts/test-results
+          grep -E 'V8_STOPPED_MULTI_PG_SEAWEED_PAIR VOLUMES=2 OBJECTS=5 FIRST_SHA=[0-9A-F]{64} SECOND_SHA=[0-9A-F]{64} MISSING_AND_WRONG_CUT_REFUSED' artifacts/test-results/multi-pg-seaweed.trx
       - name: Container diagnostics
         if: failure()
         run: docker ps --all
@@ -365,7 +462,7 @@ jobs:
         if: success()
         shell: pwsh
         run: |
-          foreach ($file in @('storage.trx', 'seaweedfs.trx')) {
+          foreach ($file in @('storage.trx', 'seaweedfs.trx', 'stopped-inventory-pg.trx', 'multi-pg-seaweed.trx')) {
             [xml]$results = Get-Content "artifacts/test-results/$file"
             $counters = $results.TestRun.ResultSummary.Counters
             if ([int]$counters.executed -le 0 -or [int]$counters.notExecuted -gt 0) {

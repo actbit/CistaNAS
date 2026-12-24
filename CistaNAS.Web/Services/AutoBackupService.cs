@@ -1,6 +1,9 @@
 using System.Security.Cryptography;
 using System.Text.Json;
 using CistaNAS.Web.Configuration;
+using CistaNAS.Web.Identity;
+using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.DependencyInjection;
 using CistaNAS.Web.Storage;
 using Microsoft.Data.Sqlite;
 using Microsoft.Extensions.Hosting;
@@ -22,6 +25,12 @@ public sealed class AutoBackupService : BackgroundService
     private const int ManifestVersion = 1;
     private const string BackupLockName = ".backup";
     private const string TemporaryPrefix = ".in-progress-";
+    private const string V8PairRequiredMessage =
+        "V8のボリュームデータには停止状態で検証したDB・オブジェクトのペアが必要です。通常バックアップは未完了です。";
+    private sealed class V8PairRequiredException : InvalidOperationException
+    {
+        internal V8PairRequiredException() : base(V8PairRequiredMessage) { }
+    }
     private static readonly JsonSerializerOptions JsonOptions = new() { WriteIndented = true };
 
     private readonly IStorageProvider _storage;
@@ -39,6 +48,7 @@ public sealed class AutoBackupService : BackgroundService
     private readonly string? _volumeDataSourcePrefix;
     private readonly TimeSpan _interval;
     private readonly E2eeCatalogDbRouter? _dbCatalog;
+    private readonly IServiceScopeFactory? _scopeFactory;
 
     private DateTimeOffset? _lastAttemptAt;
     private DateTimeOffset? _lastSuccessfulBackupAt;
@@ -61,6 +71,7 @@ public sealed class AutoBackupService : BackgroundService
         _cloudSqliteSync = services.GetService(typeof(CloudSqliteSync)) as CloudSqliteSync;
         _volumeService = services.GetService(typeof(VolumeService)) as VolumeService;
         _dbCatalog = services.GetService(typeof(E2eeCatalogDbRouter)) as E2eeCatalogDbRouter;
+        _scopeFactory = services.GetService<IServiceScopeFactory>();
         _logger = logger;
 
         _dataRoot = Path.GetFullPath(_options.DataRoot);
@@ -123,9 +134,9 @@ public sealed class AutoBackupService : BackgroundService
                 SetSuccess(DateTimeOffset.UtcNow, result);
                 return GetStatus();
             }
-            catch
+            catch (Exception error)
             {
-                SetFailure(DateTimeOffset.UtcNow);
+                SetFailure(DateTimeOffset.UtcNow, error is V8PairRequiredException ? V8PairRequiredMessage : null);
                 throw;
             }
         }
@@ -212,6 +223,10 @@ public sealed class AutoBackupService : BackgroundService
                 : await _volumeService.AcquireBackupLockAsync(ct);
             using var backupLock = await _storage.AcquireLockAsync(BackupLockName, ct);
             IReadOnlyList<string> blobs = await _storage.ListAsync(ct: ct);
+            // Ordinary snapshots have no V8 paired-recovery receipt. Refuse
+            // to publish or prune when either reference authority or ciphertext
+            // exists, even for IncludeDatabase=false or an orphan/pending save.
+            await RequireNoUnpairedV8Async(blobs, ct);
             if (blobs.Any(path => NormalizeBlobPath(path).EndsWith("/" + E2eeCatalogDbCutover.MarkerName,
                     StringComparison.Ordinal)))
                 throw new InvalidOperationException("A DB E2EE catalog requires a verified database/object backup pair.");
@@ -302,6 +317,29 @@ public sealed class AutoBackupService : BackgroundService
                 catch (Exception ex) { _logger.LogWarning(ex, "失敗した自動バックアップの一時領域を削除できません。"); }
             }
         }
+    }
+
+    private async Task RequireNoUnpairedV8Async(IReadOnlyList<string> blobs, CancellationToken ct)
+    {
+        foreach (string raw in blobs)
+        {
+            string key = NormalizeBlobPath(raw);
+            if (key == "v8/objects" || key.StartsWith("v8/objects/", StringComparison.Ordinal)
+                || key == "v8/sequential-objects" || key.StartsWith("v8/sequential-objects/", StringComparison.Ordinal))
+                throw new V8PairRequiredException();
+        }
+        // Normal startup registers a scoped AppDbContext. Some storage-only
+        // callers have no DB; their object-prefix guard still applies.
+        // Check all authorities (even empty or retired) rather than infer
+        // safety from a provider listing or the enrollment/consent flags.
+        if (_scopeFactory is null) return;
+        await using var scope = _scopeFactory.CreateAsyncScope();
+        var db = scope.ServiceProvider.GetService<AppDbContext>();
+        if (db is not null && await db.V8VolumeAuthorities.AsNoTracking().AnyAsync(ct))
+            throw new V8PairRequiredException();
+        // This is a fail-closed ordinary-backup guard, NOT a live writer fence.
+        // A future V8 backup must establish independent paired verification and
+        // all-writer quiescence instead of relying on this point-in-time check.
     }
 
     private async Task<BackupFileEntry?> CreateLocalDatabaseSnapshotAsync(
@@ -662,12 +700,12 @@ public sealed class AutoBackupService : BackgroundService
             result.SnapshotName, result.ObjectCount, result.TotalBytes);
     }
 
-    private void SetFailure(DateTimeOffset timestamp)
+    private void SetFailure(DateTimeOffset timestamp, string? safeReason)
     {
         lock (_statusLock)
         {
             _lastFailureAt = timestamp;
-            _lastError = "自動バックアップに失敗しました。ログを確認してください。";
+            _lastError = safeReason ?? "自動バックアップに失敗しました。ログを確認してください。";
             _consecutiveFailures++;
             PersistStatusLocked();
         }
