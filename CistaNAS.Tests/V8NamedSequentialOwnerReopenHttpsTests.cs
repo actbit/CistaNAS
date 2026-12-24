@@ -179,7 +179,7 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                     }
                     if (native)
                         await NativeSequentialWriteAsync(ownerClient, ownerSession, state, ownerEnrollment.Card, filename,
-                            expected, operation, volumePass, phrase, group, length, wire, login.Token, checkAbandoned: !second);
+                            expected, operation, volumePass, phrase, length, wire, login.Token, checkAbandoned: !second);
                     else
                     {
                         using var next = new GeneratedBytes(length);
@@ -280,7 +280,7 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                 {
                     if (native)
                         await NativeSequentialWriteAsync(ownerClient, ownerSession, state, ownerEnrollment.Card, filename,
-                            g3, operation, volumePass, phrase, group, nextLength, wire, login.Token,
+                            g3, operation, volumePass, phrase, nextLength, wire, login.Token,
                             checkAbandoned: false, previousLength: length);
                     else
                     {
@@ -338,7 +338,7 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                 {
                     if (native)
                         await NativeSequentialWriteAsync(ownerClient, ownerSession, state, ownerEnrollment.Card, filename,
-                            g4, operation, volumePass, phrase, group, fourthLength, wire, login.Token,
+                            g4, operation, volumePass, phrase, fourthLength, wire, login.Token,
                             checkAbandoned: false, previousLength: nextLength);
                     else
                     {

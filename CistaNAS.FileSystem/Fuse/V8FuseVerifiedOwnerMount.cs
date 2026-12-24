@@ -19,13 +19,23 @@ internal sealed class V8FuseVerifiedOwnerMount(
         CancellationToken loginLifetime, CancellationToken ct = default, bool allowRootCreate = false, bool allowRootMkdir = false,
         bool allowRootRenameWithoutReplacement = false, bool allowRootUnlink = false, bool allowRootChildCreate = false,
         bool allowRootChildMkdir = false, bool allowDeeperFileCreate = false, bool readOnly = false,
-        E2eeFusePlatform platform = E2eeFusePlatform.LinuxFuse3)
+        E2eeFusePlatform platform = E2eeFusePlatform.LinuxFuse3, V8PinnedReadScope? knownLengthTarget = null,
+        Func<Guid>? allocateKnownLengthOperation = null)
     {
         bool supported = platform == E2eeFusePlatform.LinuxFuse3 && OperatingSystem.IsLinux()
             || platform == E2eeFusePlatform.MacFuse && OperatingSystem.IsMacOS() && readOnly;
         if (!supported || !confirmedPrivateDirectIo || !Path.IsPathFullyQualified(mountPoint)
             || !loginLifetime.CanBeCanceled)
             throw new NotSupportedException("An explicitly private Linux mount and live login are required.");
+        // Existing server capability is private and pins a single file/next
+        // generation. Never infer this mode from a pathname or ordinary read
+        // capability, and keep all default mount behavior unchanged.
+        if (knownLengthTarget is not null && (readOnly || !client.IsNumericLoopbackSession
+            || knownLengthTarget.ContentGeneration < 2 || knownLengthTarget.File.DeploymentId != owner.DeploymentId
+            || knownLengthTarget.File.VolumeId != volume.Scope.VolumeId
+            || knownLengthTarget.File.KeyEpoch != volume.Scope.KeyEpoch)
+            || knownLengthTarget is null && allocateKnownLengthOperation is not null)
+            throw new ArgumentException("The exact private loopback next generation is required.");
         var mount = new DirectoryInfo(mountPoint);
         if (!mount.Exists || mount.LinkTarget is not null || mount.EnumerateFileSystemInfos().Any()
             || (mount.UnixFileMode & (UnixFileMode.GroupRead | UnixFileMode.GroupWrite | UnixFileMode.GroupExecute
@@ -80,7 +90,8 @@ internal sealed class V8FuseVerifiedOwnerMount(
                 allowRootChildMkdir ? MkdirChildAsync : null,
                 allowDeeperFileCreate ? CreateDeeperAsync : null,
                 openRead: (prior, token) => OpenPinnedReadAsync(prior, token, allowAuthenticatedRamCache: true),
-                readOnly: readOnly, platform: platform), group, logout);
+                readOnly: readOnly, platform: platform, knownLengthTarget: knownLengthTarget,
+                openKnownLength: knownLengthTarget is null ? null : OpenKnownLengthAsync), group, logout);
 
             async Task<V8VerifiedNamespace> RequireSnapshot(long minimum, CancellationToken token)
                 => await client.ListVerifiedOwnerNamespaceAsync(owner, pinnedOwner, scope.VolumeId, scope.KeyEpoch,
@@ -262,6 +273,32 @@ internal sealed class V8FuseVerifiedOwnerMount(
                     return reader;
                 }
                 catch { reader.Dispose(); throw; }
+            }
+
+            async Task<V8FuseKnownLengthWriteSession> OpenKnownLengthAsync(V8FuseNamedProjection.VerifiedState prior,
+                CancellationToken token)
+            {
+                using var verified = await OpenPinnedReadAsync(prior, token);
+                var current = verified.Scope;
+                var target = knownLengthTarget ?? throw new InvalidOperationException("Missing private sequential target.");
+                if (target.File != current.File || target.ContentGeneration - 1 != current.ContentGeneration)
+                    throw new E2eeConflictException("The verified prior generation no longer matches the private sequential capability.");
+                Guid operation = allocateKnownLengthOperation?.Invoke() ?? Guid.NewGuid();
+                if (operation == Guid.Empty) throw new InvalidDataException("A stable save operation ID is required.");
+                return new V8FuseKnownLengthWriteSession(target, async (body, length, stop) =>
+                {
+                    byte[] communication = await readOwnedCommunicationPassword(stop);
+                    try
+                    {
+                        var published = await client.ReplacePrivateSequentialOwnerFileAsync(owner, target,
+                            operation, length, body, group, communication, loginLifetime, stop);
+                        if (published != target)
+                            throw new InvalidDataException("The private sequential writer did not confirm the exact target.");
+                        cache[current.File.FileId] = new(published, length);
+                        return published;
+                    }
+                    finally { CryptographicOperations.ZeroMemory(communication); }
+                }, loginLifetime);
             }
 
             async Task<V8FuseWriteCoordinator> OpenFileAsync(V8FuseNamedProjection.VerifiedState prior, CancellationToken token)

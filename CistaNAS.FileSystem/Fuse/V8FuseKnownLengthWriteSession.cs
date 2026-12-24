@@ -38,6 +38,7 @@ internal sealed class V8FuseKnownLengthWriteSession : IAsyncDisposable
         _token = _stop.Token;
     }
 
+    internal V8PinnedReadScope Target => _target;
     internal long DeclaredLength => Interlocked.Read(ref _length);
 
     internal async Task DeclareLengthAsync(long length, CancellationToken ct)

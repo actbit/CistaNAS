@@ -13,16 +13,19 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
 {
     private static async Task NativeSequentialWriteAsync(CistaNasV8SigningIdentityClient client, V8OwnerVolumesSession owner,
         V8OwnOwnerVolume volume, V8ContactIdentityCard card, string name, V8PinnedReadScope next, Guid committedOperation,
-        byte[] volumePassword, byte[] communication, byte[] groupKey, long length, LoseNamedFinalize wire, CancellationToken login,
+        byte[] volumePassword, byte[] communication, long length, LoseNamedFinalize wire, CancellationToken login,
         bool checkAbandoned = true, long previousLength = 4133)
     {
+        int opens = 0;
+        Guid AllocateExact()
+        {
+            int index = Interlocked.Increment(ref opens);
+            return checkAbandoned && index == 1 ? Guid.NewGuid() : committedOperation;
+        }
         await WithNativeMountAsync(client, owner, volume, card, name, volumePassword, login,
             async (projection, mount, path) =>
             {
-                var backend = new KnownLengthFixtureBackend(projection, name, next,
-                    (index, input, size, ct) => client.ReplacePrivateSequentialOwnerFileAsync(owner, next,
-                        checkAbandoned && index == 1 ? Guid.NewGuid() : committedOperation, size, input, groupKey, communication, login, ct), login);
-                await RunKernelAsync(mount, () => LinuxE2eeFuseMountHost.RunKnownLengthFixtureForeground(backend), async () =>
+                await RunKernelAsync(mount, () => LinuxE2eeFuseMountHost.RunV8OwnerForeground(projection), async () =>
                 {
                     byte[] part = new byte[64 * 1024];
                     try
@@ -34,7 +37,7 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                                 Assert.Equal(0, NativeSequentialFtruncate(abandoned, length));
                                 RandomAccess.Write(abandoned, part, 0);
                             } // libfuse Flush/Release must not initiate a commit.
-                            await WaitNoHandlesAsync(() => backend.HasActiveWrite);
+                            await WaitNoHandlesAsync(() => projection.HasActiveHandle);
                         }
                         Assert.Equal(0, wire.FinalSuccesses);
                         using (var old = File.OpenRead(path))
@@ -59,13 +62,14 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                             Assert.Equal(0, wire.FinalSuccesses);
                             Assert.Equal(0, NativeSequentialFsync(handle));
                         }
-                        await WaitNoHandlesAsync(() => backend.HasActiveWrite);
-                        Assert.Equal(checkAbandoned ? 2 : 1, backend.TotalWriteOpens);
+                        await WaitNoHandlesAsync(() => projection.HasActiveHandle);
+                        Assert.Equal(checkAbandoned ? 2 : 1, Volatile.Read(ref opens));
                         Console.WriteLine($"V8_SEQ_NATIVE_O_WRONLY_FTRUNCATE_WRITE_FSYNC G{next.ContentGeneration}");
+                        Console.WriteLine($"V8_SEQ_ACTUAL_OWNER_PROJECTION_WRITE G{next.ContentGeneration}");
                     }
                     finally { CryptographicOperations.ZeroMemory(part); }
                 });
-            });
+            }, knownLengthTarget: next, knownLengthCommunication: communication, allocateKnownLengthOperation: AllocateExact);
     }
 
     private static Task NativeSequentialReadbackAsync(CistaNasV8SigningIdentityClient client, V8OwnerVolumesSession owner,
@@ -89,7 +93,9 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
 
     private static async Task WithNativeMountAsync(CistaNasV8SigningIdentityClient client, V8OwnerVolumesSession owner,
         V8OwnOwnerVolume volume, V8ContactIdentityCard card, string name, byte[] volumePassword, CancellationToken login,
-        Func<V8FuseNamedProjection, string, string, Task> run, bool readOnly = false)
+        Func<V8FuseNamedProjection, string, string, Task> run, bool readOnly = false,
+        V8PinnedReadScope? knownLengthTarget = null, byte[]? knownLengthCommunication = null,
+        Func<Guid>? allocateKnownLengthOperation = null)
     {
         Assert.True(OperatingSystem.IsLinux() && File.Exists("/dev/fuse"));
         string runnerTemp = Environment.GetEnvironmentVariable("RUNNER_TEMP") ?? throw new InvalidOperationException();
@@ -100,7 +106,10 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
         {
             await using var adapter = await V8FuseVerifiedOwnerMount.OpenAsync(mount.FullName, true, client, owner, volume,
                 card, _ => ValueTask.FromResult(volumePassword.ToArray()),
-                _ => throw new IOException("An ordinary legacy write was not expected on this isolated mount."), login, readOnly: readOnly);
+                _ => knownLengthCommunication is null
+                    ? throw new IOException("An ordinary legacy write was not expected on this isolated mount.")
+                    : ValueTask.FromResult(knownLengthCommunication.ToArray()), login, readOnly: readOnly,
+                knownLengthTarget: knownLengthTarget, allocateKnownLengthOperation: allocateKnownLengthOperation);
             await run(adapter.Projection, mount.FullName, Path.Combine(mount.FullName, name));
         }
         finally
@@ -151,77 +160,4 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
     [DllImport("libc", EntryPoint = "fsync", SetLastError = true)]
     private static extern int NativeSequentialFsync(SafeFileHandle handle);
 
-    // The existing signed projection remains the sole path/read authority. This
-    // opt-in synthetic wrapper gives only one exact existing name a write-only handle.
-    private sealed class KnownLengthFixtureBackend(V8FuseNamedProjection projection, string name, V8PinnedReadScope target,
-        Func<int, Stream, long, CancellationToken, Task<V8PinnedReadScope>> publish, CancellationToken login)
-        : ILinuxFuseBackend, ILinuxFuseExactExistingAccess
-    {
-        private const ulong Writer = ulong.MaxValue;
-        private volatile V8FuseKnownLengthWriteSession? _write;
-        private int _opens;
-        internal int TotalWriteOpens => Volatile.Read(ref _opens);
-        internal bool HasActiveWrite => _write is not null;
-        public E2eeFuseMountOptions Options => projection.Options;
-        public Task<E2eeFuseStat> GetAttrAsync(string path, CancellationToken ct = default) => projection.GetAttrAsync(path, ct);
-        public E2eeFuseStat GetOpenFileAttr(ulong handle)
-        {
-            if (handle != Writer) return projection.GetOpenFileAttr(handle);
-            var current = projection.GetAttrAsync(name).GetAwaiter().GetResult();
-            return WriterSession().DeclaredLength < 0 ? current : current with { Length = WriterSession().DeclaredLength };
-        }
-        public Task<IReadOnlyList<E2eeFuseDirectoryEntry>> ReadDirAsync(string path, CancellationToken ct = default)
-            => projection.ReadDirAsync(path, ct);
-        public Task<ulong> OpenAsync(string path, bool write, bool create, bool truncate,
-            CancellationToken ct = default, bool exclusive = false)
-            => write || create || truncate ? throw new NotSupportedException("Fixture path-truncation and general writes are disabled.")
-                : projection.OpenAsync(path, false, false, false, ct, exclusive);
-
-        public async Task<ulong> OpenExistingAsync(string path, bool write, bool writeOnly, bool truncate,
-            CancellationToken ct = default)
-        {
-            if (!write) return await OpenAsync(path, false, false, truncate, ct);
-            if (!writeOnly || truncate || !string.Equals(path.Trim('/'), name, StringComparison.Ordinal))
-                throw new NotSupportedException("Only the exact pre-sized, non-append O_WRONLY pathname is admitted.");
-            var stat = await projection.GetAttrAsync(path, ct);
-            if (stat.IsDirectory) throw new UnauthorizedAccessException();
-            var pending = new V8FuseKnownLengthWriteSession(target,
-                (body, length, stop) => publish(TotalWriteOpens, body, length, stop), login);
-            if (Interlocked.CompareExchange(ref _write, pending, null) is not null)
-            {
-                await pending.DisposeAsync();
-                throw new IOException("The isolated sequential write handle is already open.");
-            }
-            Interlocked.Increment(ref _opens);
-            return Writer;
-        }
-        public Task<int> ReadAsync(ulong handle, Memory<byte> buffer, long offset, CancellationToken ct = default)
-            => handle == Writer ? throw new UnauthorizedAccessException() : projection.ReadAsync(handle, buffer, offset, ct);
-        public Task WriteAsync(ulong handle, ReadOnlyMemory<byte> buffer, long offset, CancellationToken ct = default)
-            => handle == Writer ? WriterSession().WriteAsync(buffer, offset, ct) : throw new UnauthorizedAccessException();
-        public Task FlushAsync(ulong handle, CancellationToken ct = default)
-            => handle == Writer ? Task.CompletedTask : projection.FlushAsync(handle, ct);
-        public async Task FsyncAsync(ulong handle, CancellationToken ct = default)
-        {
-            if (handle == Writer) await WriterSession().FsyncAsync(ct);
-            else await projection.FsyncAsync(handle, ct);
-        }
-        public Task TruncateAsync(ulong handle, long length, CancellationToken ct = default)
-            => handle == Writer ? WriterSession().DeclareLengthAsync(length, ct) : throw new UnauthorizedAccessException();
-        public async Task ReleaseAsync(ulong handle)
-        {
-            if (handle != Writer) { await projection.ReleaseAsync(handle); return; }
-            if (_write is { } pending)
-            {
-                await pending.DisposeAsync();
-                Interlocked.CompareExchange(ref _write, null, pending);
-            }
-        }
-        public Task MkdirAsync(string path, CancellationToken ct = default) => throw new NotSupportedException();
-        public Task RmdirAsync(string path, CancellationToken ct = default) => throw new NotSupportedException();
-        public Task UnlinkAsync(string path, CancellationToken ct = default) => throw new NotSupportedException();
-        public Task RenameAsync(string sourcePath, string destinationPath, bool replace, CancellationToken ct = default)
-            => throw new NotSupportedException();
-        private V8FuseKnownLengthWriteSession WriterSession() => _write ?? throw new ObjectDisposedException(nameof(_write));
-    }
 }
