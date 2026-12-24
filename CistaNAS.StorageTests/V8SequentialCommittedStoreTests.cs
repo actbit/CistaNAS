@@ -1,3 +1,5 @@
+using Amazon.S3;
+using CistaNAS.Web.Configuration;
 using System.Data.Common;
 using System.Diagnostics;
 using Microsoft.Data.Sqlite;
@@ -24,6 +26,16 @@ public sealed class V8SequentialCommittedPostgreSqlFactAttribute : FactAttribute
     }
 }
 
+public sealed class V8SequentialCommittedSeaweedFactAttribute : FactAttribute
+{
+    public V8SequentialCommittedSeaweedFactAttribute()
+    {
+        if (Environment.GetEnvironmentVariable("CISTANAS_QA_SEQUENTIAL_PG") is null
+            || Environment.GetEnvironmentVariable("CISTANAS_QA_SEQUENTIAL_SEAWEED") is null)
+            Skip = "Requires disposable sequential PostgreSQL and SeaweedFS fixture services.";
+    }
+}
+
 public sealed class V8SequentialCommittedStoreTests
 {
     [Fact] public Task SqliteAtomicSwitchAndRestorePreserveBothGenerations() => VerifyAsync(false);
@@ -32,7 +44,10 @@ public sealed class V8SequentialCommittedStoreTests
     [Fact] public Task SqliteNamedAtomicSwitchAndRestore() => VerifyAsync(false, named: true);
     [V8SequentialCommittedPostgreSqlFact] public Task PostgreSqlNamedAtomicSwitchAndRestore() => VerifyAsync(true, named: true);
 
-    private static async Task VerifyAsync(bool pg, bool named = false)
+    [V8SequentialCommittedSeaweedFact] public Task PostgreSqlSeaweedNamedAtomicSwitchAndRestore() =>
+        VerifyAsync(true, named: true, seaweed: true);
+
+    private static async Task VerifyAsync(bool pg, bool named = false, bool seaweed = false)
     {
         const string owner = "qa-sequential-store-owner";
         var root = Directory.CreateTempSubdirectory("qa-v8-sequential-commit-");
@@ -41,13 +56,16 @@ public sealed class V8SequentialCommittedStoreTests
         var enrollment = V8CommunicationIdentity.CreateEnrollment(communication,
             V8CommunicationIdentity.CreateSalt(), 1, scope.DeploymentId, owner);
         var pin = new V8SlotSignerPin(owner, enrollment.Card.Fingerprint);
-        var storage = new LocalStorageProvider(Path.Combine(root.FullName, "authoritative-objects"), enableImmutableCreate: true);
+        await using var sourceS3 = seaweed ? OpenSeaweedFixture() : null;
+        IStorageProvider storage = sourceS3 is not null ? sourceS3 :
+            new LocalStorageProvider(Path.Combine(root.FullName, "authoritative-objects"), enableImmutableCreate: true);
         const string originalName = "measured-large-file.bin";
         byte[] old = Enumerable.Range(0, 4133).Select(i => (byte)(i * 17 + 3)).ToArray();
         using var login = new CancellationTokenSource();
         var abort = new RejectReadyCommit();
         try
         {
+            if (seaweed) Assert.Empty(await storage.ListAsync());
             await using (var setup = Open())
             {
                 await setup.Database.MigrateAsync();
@@ -216,7 +234,26 @@ public sealed class V8SequentialCommittedStoreTests
                         V8SequentialStagingService.ObjectKey(request, item.Ordinal), default));
                     Assert.Equal(item.CiphertextSha256, Convert.ToHexString(SHA256.HashData(retained)));
                 }
-                Console.WriteLine($"V8_SEQ_NAMED_G3_{(pg ? "PG" : "SQLITE")}_RESTORED_FULL_SHA {Convert.ToHexString(finalSha)}");
+                foreach (var item in retainedOld.Chunks)
+                {
+                    byte[] retained = Assert.IsType<byte[]>(await storage.ReadAsync(retainedOld.Key(scope, item.Ordinal)));
+                    Assert.Equal(item.Sha256, SHA256.HashData(retained));
+                }
+                if (seaweed)
+                {
+                    // The disposable source prefix still contains all three immutable
+                    // generations; independently restored pairs are local copies.
+                    var expectedKeys = retainedOld.Chunks.Select(item => retainedOld.Key(scope, item.Ordinal))
+                        .Concat(sealedIntent.Objects.Select(item => V8SequentialStagingService.ObjectKey(request, item.Ordinal)))
+                        .Concat(final.Objects.Select(item => V8SequentialStagingService.ObjectKey(next, item.Ordinal)))
+                        .OrderBy(key => key, StringComparer.Ordinal).ToArray();
+                    var actualKeys = (await storage.ListAsync()).OrderBy(key => key, StringComparer.Ordinal).ToArray();
+                    Assert.Equal(11, expectedKeys.Length);
+                    Assert.Equal(expectedKeys, actualKeys);
+                    Console.WriteLine($"V8_SEQ_NAMED_G3_PG_SEAWEED_SOURCE_LOCAL_RESTORES_FULL_SHA {Convert.ToHexString(finalSha)} RETAINED {actualKeys.Length}");
+                }
+                else
+                    Console.WriteLine($"V8_SEQ_NAMED_G3_{(pg ? "PG" : "SQLITE")}_RESTORED_FULL_SHA {Convert.ToHexString(finalSha)}");
             }
         }
         finally
@@ -224,6 +261,30 @@ public sealed class V8SequentialCommittedStoreTests
             CryptographicOperations.ZeroMemory(group);
             CryptographicOperations.ZeroMemory(communication);
             root.Delete(recursive: true);
+        }
+
+        S3StorageProvider OpenSeaweedFixture()
+        {
+            // This constructor's isolated fixture option is intentionally restricted
+            // to disposable test storage, not a compatible-endpoint product opt-in.
+            var endpoint = new Uri(Environment.GetEnvironmentVariable("CISTANAS_QA_SEQUENTIAL_SEAWEED")!);
+            Assert.Equal("http", endpoint.Scheme);
+            Assert.Equal("127.0.0.1", endpoint.Host);
+            Assert.Equal("/", endpoint.AbsolutePath);
+            Assert.True(endpoint.Port > 1024 && string.IsNullOrEmpty(endpoint.UserInfo)
+                && string.IsNullOrEmpty(endpoint.Query) && string.IsNullOrEmpty(endpoint.Fragment));
+            string access = Environment.GetEnvironmentVariable("CISTANAS_QA_SEQUENTIAL_SEAWEED_ACCESS")!;
+            string secret = Environment.GetEnvironmentVariable("CISTANAS_QA_SEQUENTIAL_SEAWEED_SECRET")!;
+            Assert.StartsWith("fixture-", access);
+            Assert.StartsWith("fixture-", secret);
+            var client = new AmazonS3Client(access, secret, new AmazonS3Config
+            {
+                RegionEndpoint = Amazon.RegionEndpoint.USEast1,
+                ServiceURL = endpoint.AbsoluteUri, ForcePathStyle = true
+            });
+            return new S3StorageProvider("sequential-fixture", "us-east-1", endpoint.AbsoluteUri,
+                "sequential/" + scope.DeploymentId.ToString("N"), client,
+                new S3ConditionalRequestOptions(), enableImmutableCreate: true, isolatedImmutableFixture: true);
         }
 
         AppDbContext Open(bool addAbort = false, string phase = "src")
