@@ -10,7 +10,8 @@ namespace CistaNAS.Web.Services.V8;
 
 /// <summary>Private v1 durable sequential readiness proof. No HTTP registration,
 /// file descriptor switch, legacy writer change, reclamation, or general read route.</summary>
-internal sealed class V8SequentialStagingService(AppDbContext db, IStorageProvider storage, string owner)
+internal sealed class V8SequentialStagingService(AppDbContext db, IStorageProvider storage, string owner,
+    bool enableSecondNamedReplacement = false)
 {
     private const int MaxReservationsPerVolume = 2;
     private const long MaxReservedBytesPerVolume = 2L * (V8SequentialSavePreparation.MaxPlainLength
@@ -211,7 +212,13 @@ internal sealed class V8SequentialStagingService(AppDbContext db, IStorageProvid
                 throw new InvalidDataException("The target already exists.");
         }
         else if (await descriptors.ReadCommittedOwnAsync(file, owner, request.PreviousGeneration, ct) is null)
-            throw new InvalidDataException("The expected old generation is no longer current.");
+        {
+            // Explicit bounded internal G2 predecessor only; no route or quota change.
+            if (!enableSecondNamedReplacement || request.PreviousGeneration != 2
+                || await V8SequentialCommittedReadService.ReadNamedUnderSnapshotAsync(
+                    db, new(file, 2), owner, ct) is null)
+                throw new InvalidDataException("The expected old generation is no longer current.");
+        }
     }
 
     private void RequireStandalone()
