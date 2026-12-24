@@ -70,9 +70,9 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
 
     private static Task NativeSequentialReadbackAsync(CistaNasV8SigningIdentityClient client, V8OwnerVolumesSession owner,
         V8OwnOwnerVolume volume, V8ContactIdentityCard card, string name, byte[] volumePassword, long expectedLength,
-        CancellationToken login)
+        CancellationToken login, bool readOnly = false)
         => WithNativeMountAsync(client, owner, volume, card, name, volumePassword, login, (projection, mount, path)
-            => RunKernelAsync(mount, () => LinuxE2eeFuseMountHost.RunWritableForeground(projection), async () =>
+            => RunKernelAsync(mount, () => LinuxE2eeFuseMountHost.RunV8OwnerForeground(projection), async () =>
             {
                 await using var reader = File.OpenRead(path);
                 Assert.Equal(expectedLength, reader.Length);
@@ -80,11 +80,16 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                 byte[] sha = await SHA256.HashDataAsync(reader, login);
                 Assert.Equal(SHA256.HashData(generated), sha);
                 Console.WriteLine($"V8_SEQ_NATIVE_KERNEL_REMOUNT_FULL_SHA {Convert.ToHexString(sha)}");
-            }));
+                if (readOnly)
+                {
+                    Assert.True(projection.Options.ReadOnly);
+                    Console.WriteLine($"V8_SEQ_NATIVE_INDEPENDENT_PAIR_RO_FULL_SHA {Convert.ToHexString(sha)}");
+                }
+            }), readOnly: readOnly);
 
     private static async Task WithNativeMountAsync(CistaNasV8SigningIdentityClient client, V8OwnerVolumesSession owner,
         V8OwnOwnerVolume volume, V8ContactIdentityCard card, string name, byte[] volumePassword, CancellationToken login,
-        Func<V8FuseNamedProjection, string, string, Task> run)
+        Func<V8FuseNamedProjection, string, string, Task> run, bool readOnly = false)
     {
         Assert.True(OperatingSystem.IsLinux() && File.Exists("/dev/fuse"));
         string runnerTemp = Environment.GetEnvironmentVariable("RUNNER_TEMP") ?? throw new InvalidOperationException();
@@ -95,7 +100,7 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
         {
             await using var adapter = await V8FuseVerifiedOwnerMount.OpenAsync(mount.FullName, true, client, owner, volume,
                 card, _ => ValueTask.FromResult(volumePassword.ToArray()),
-                _ => throw new IOException("An ordinary legacy write was not expected on this isolated mount."), login);
+                _ => throw new IOException("An ordinary legacy write was not expected on this isolated mount."), login, readOnly: readOnly);
             await run(adapter.Projection, mount.FullName, Path.Combine(mount.FullName, name));
         }
         finally

@@ -98,6 +98,7 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
             V8PinnedReadScope expected;
             string firstReceiverToken;
             V8NamespaceMutation originalName;
+            long firstCut = 0, finalCut = 0;
             {
                 await using var server = BuildHttps();
                 await using (var setup = server.Services.CreateAsyncScope())
@@ -224,6 +225,7 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                     Assert.InRange(wire.MaxStageBody, 1024 * 1024, 1024 * 1024 + 44);
                     var persisted = Assert.IsType<V8VerifiedNamespace>(await ownerClient.ListVerifiedOwnerNamespaceAsync(
                         ownerSession, ownerEnrollment.Card, volume, 1, group, login.Token));
+                    firstCut = finalCut = persisted.CatalogRevision;
                     var item = Assert.Single(persisted.Entries);
                     Assert.Equal(expected, item.FileScope);
                     Assert.Equal(originalName, Assert.IsType<V8AuthenticatedNamespaceRecord>(item.AuthenticatedName).Mutation);
@@ -245,8 +247,16 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                 }
                 finally { CryptographicOperations.ZeroMemory(group); }
             }
+            string? previousPair = null;
+            V8PairedSnapshotReport? previousReport = null;
             if (second)
             {
+                // The first writer host is disposed and the shared writer
+                // fence already drained. Retain a separate verified G2 pair
+                // before reopening the original source for the next save.
+                previousPair = Path.Combine(root.FullName, "verified-g2-pair");
+                previousReport = await CaptureStoppedPairAsync(previousPair, firstCut);
+                Console.WriteLine($"V8_SEQ_STOPPED_PAIRED_CAPTURE GENERATION=2 CUT={firstCut} OBJECTS={previousReport.Objects}");
                 // A second fresh listener grants only the exact next named generation;
                 // the offline recipient's existing delivery remains unchanged.
                 var g3 = new V8PinnedReadScope(expected.File, 3);
@@ -279,6 +289,7 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                     Assert.InRange(wire.MaxStageBody, 1024 * 1024, 1024 * 1024 + 44);
                     var persisted = Assert.IsType<V8VerifiedNamespace>(await ownerClient.ListVerifiedOwnerNamespaceAsync(
                         ownerSession, ownerEnrollment.Card, volume, 1, group, login.Token));
+                    finalCut = persisted.CatalogRevision;
                     var item = Assert.Single(persisted.Entries);
                     Assert.Equal(g3, item.FileScope);
                     Assert.Equal(originalName, Assert.IsType<V8AuthenticatedNamespaceRecord>(item.AuthenticatedName).Mutation);
@@ -296,8 +307,38 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                 }
                 finally { CryptographicOperations.ZeroMemory(group); }
             }
+            string? restoredDatabase = null;
+            IStorageProvider? restoredReadObjects = null;
+            string? finalPair = null;
+            if (second)
             {
-                await using var restarted = BuildHttps();
+                // Both real writer hosts have ended. The existing offline
+                // primitive copies the exact committed SQLite + ciphertext
+                // reference set, then verifies an independent working restore.
+                finalPair = Path.Combine(root.FullName, "verified-g3-pair");
+                var report = await CaptureStoppedPairAsync(finalPair, finalCut);
+                string work = Path.Combine(root.FullName, "independent-read-work");
+                var restored = await V8QuiescedLocalPair.CopyAsync(
+                    Path.Combine(finalPair, V8QuiescedLocalPair.DatabaseFile),
+                    Path.Combine(finalPair, V8QuiescedLocalPair.ObjectsDirectory), work,
+                    new(deployment, volume, 1, finalCut), ownerPin, login.Token);
+                Assert.Equal(report, restored);
+                restoredDatabase = Path.Combine(work, V8QuiescedLocalPair.DatabaseFile);
+                restoredReadObjects = new LocalStorageProvider(Path.Combine(work, V8QuiescedLocalPair.ObjectsDirectory));
+                Assert.NotEqual(storage.RecoveryIdentity, restoredReadObjects.RecoveryIdentity);
+                Assert.NotEqual(Path.Combine(root.FullName, "src.sqlite"), restoredDatabase);
+                // Independently retained G2 remains verifiable after publishing G3.
+                Assert.NotNull(previousPair);
+                Assert.NotNull(previousReport);
+                await using var old = new AppDbContext(new DbContextOptionsBuilder<AppDbContext>()
+                    .UseSqlite($"Data Source={Path.Combine(previousPair, V8QuiescedLocalPair.DatabaseFile)};Mode=ReadOnly;Pooling=False").Options);
+                var oldObjects = new LocalStorageProvider(Path.Combine(previousPair, V8QuiescedLocalPair.ObjectsDirectory));
+                Assert.Equal(previousReport, await V8PairedSnapshotVerifier.VerifySignedNamespaceAsync(old, oldObjects,
+                    new(deployment, volume, 1, firstCut), ownerPin, login.Token));
+                Console.WriteLine($"V8_SEQ_STOPPED_PAIRED_RESTORED GENERATION=3 CUT={finalCut} OBJECTS={report.Objects} PRIOR_G2_VERIFIED");
+            }
+            {
+                await using var restarted = BuildHttps(restoredDatabase: restoredDatabase, restoredReadObjects: restoredReadObjects);
                 await restarted.StartAsync();
                 // Neither prior writer client nor private writer routes exist here.
                 using (var count = new CountOrdinaryOwnerBodyGets(TrustLoopback()))
@@ -312,7 +353,9 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                     try
                     {
                         if (native) await NativeSequentialReadbackAsync(freshOwner, clientScope, ownerVolume,
-                            ownerEnrollment.Card, filename, volumePass, finalLength, login.Token);
+                            ownerEnrollment.Card, filename, volumePass, finalLength, login.Token, readOnly: second);
+                        if (second)
+                            Assert.False(await freshOwner.IsSignedOwnerFileSaveAvailableAsync(clientScope, login.Token));
                         var ownerListing = Assert.IsType<V8VerifiedNamespace>(await freshOwner.ListVerifiedOwnerNamespaceAsync(
                             clientScope, ownerEnrollment.Card, volume, 1, group, login.Token));
                         var ownerEntry = Assert.Single(ownerListing.Entries);
@@ -375,6 +418,8 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                     byte[] observed = sha.GetHashAndReset();
                     Assert.Equal(SHA256.HashData(source), observed);
                     Console.WriteLine($"V8_SEQ_NAMED_OWNER_TO_RECIPIENT_RESTART_FULL_SHA {Convert.ToHexString(observed)} G{expected.ContentGeneration}");
+                    if (second)
+                        Console.WriteLine($"V8_SEQ_INDEPENDENT_PAIRED_RESTORE_RECIPIENT_SHA {Convert.ToHexString(observed)} CUT={finalCut}");
                 }
                 finally { CryptographicOperations.ZeroMemory(window); }
             }
@@ -388,6 +433,10 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
             CryptographicOperations.ZeroMemory(volumePass);
             root.Delete(recursive: true);
         }
+
+        Task<V8PairedSnapshotReport> CaptureStoppedPairAsync(string directory, long revision)
+            => V8QuiescedLocalPair.CopyAsync(Path.Combine(root.FullName, "src.sqlite"), Path.Combine(root.FullName, "objects"),
+                directory, new(deployment, volume, 1, revision), ownerPin, login.Token);
 
         async Task VerifyClosedWriterAsync(WebApplication host, V8SequentialWriterDrain drain,
             V8PinnedReadScope target, long length, int receiptCount,
@@ -519,8 +568,12 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
         }
 
         WebApplication BuildHttps(V8PinnedReadScope? namedTarget = null, bool enableSecondNamedReplacement = false,
-            V8SequentialWriterDrain? writerDrain = null, IStorageProvider? sequentialObjects = null)
+            V8SequentialWriterDrain? writerDrain = null, IStorageProvider? sequentialObjects = null,
+            string? restoredDatabase = null, IStorageProvider? restoredReadObjects = null)
         {
+            bool restoredReadOnly = restoredDatabase is not null;
+            if (restoredReadOnly != (restoredReadObjects is not null) || restoredReadOnly && namedTarget is not null)
+                throw new ArgumentException("Use only the detached working restore in the restored read host.");
             const string issuer = "sequential-commit-fixture";
             const string audience = "sequential-commit-loopback-client";
             var builder = WebApplication.CreateBuilder(new WebApplicationOptions { Args = [] });
@@ -530,7 +583,7 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                 o.Limits.MaxRequestBodySize = 2L * 1024 * 1024;
                 o.Listen(IPAddress.Loopback, 0, l => l.UseHttps(cert!));
             });
-            string path = Path.Combine(root.FullName, "src.sqlite");
+            string path = restoredDatabase ?? Path.Combine(root.FullName, "src.sqlite");
             var options = new CistaNasOptions
             {
                 DataRoot = root.FullName,
@@ -574,17 +627,20 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
             app.UseAuthentication();
             app.UseAuthorization();
             app.UseRateLimiter();
-            app.MapCistaNasApi(app.MapGroup("/api/v1"));
+            if (restoredReadOnly) ApiEndpoints.MapLogin(app.MapGroup("/api/v1"));
+            else app.MapCistaNasApi(app.MapGroup("/api/v1"));
             var sharedDrain = writerDrain ?? new V8SequentialWriterDrain();
-            app.MapV8SigningIdentity(deployment, writerDrain: sharedDrain);
-            app.MapV8OwnerVolumes(deployment, writerDrain: sharedDrain);
+            if (restoredReadOnly) sharedDrain.StopAccepting();
+            app.MapV8SigningIdentity(deployment, readOnly: restoredReadOnly, writerDrain: sharedDrain);
+            app.MapV8OwnerVolumes(deployment, readOnly: restoredReadOnly, writerDrain: sharedDrain);
             app.MapV8ReceiverSlots(deployment, sharedDrain);
             app.MapV8SlotDelivery(deployment, sharedDrain);
             app.MapConfiguredV8PasswordVault(options.V8, sharedDrain);
-            app.MapV8NamespaceReads(deployment, storage);
-            app.MapV8PinnedFileReads(deployment, storage);
-            app.MapV8NamedAdmittedFileWrites(deployment, storage, sharedDrain);
-            if (native || writerDrain is not null) app.MapV8SignedAdmittedFileWrites(deployment, storage, sharedDrain);
+            app.MapV8NamespaceReads(deployment, restoredReadObjects ?? storage);
+            app.MapV8PinnedFileReads(deployment, restoredReadObjects ?? storage);
+            if (!restoredReadOnly) app.MapV8NamedAdmittedFileWrites(deployment, storage, sharedDrain);
+            if (!restoredReadOnly && (native || writerDrain is not null))
+                app.MapV8SignedAdmittedFileWrites(deployment, storage, sharedDrain);
             if (writerDrain is not null)
             {
                 // Explicit isolated mappings of all currently supported owner
