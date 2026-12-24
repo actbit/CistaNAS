@@ -26,13 +26,14 @@ internal static class V8PinnedFileReadEndpoints
     internal sealed record Descriptor(V8PinnedReadScope Scope, byte[] EncryptedMetadata,
         V8FileDekRecord Dek, ChunkDeclaration[] Chunks);
 
-    internal static void MapV8PinnedFileReads(this IEndpointRouteBuilder app, Guid deploymentId, IStorageProvider storage, bool ownerOnlyReadOnly = false)
+    internal static void MapV8PinnedFileReads(this IEndpointRouteBuilder app, Guid deploymentId, IStorageProvider storage, bool ownerOnlyReadOnly = false, V8SequentialWriterDrain? writerDrain = null)
     {
         if (deploymentId == Guid.Empty) throw new ArgumentException("A deployment identity is required.", nameof(deploymentId));
         if (!storage.SupportsImmutableCreate) throw new ArgumentException("An immutable fixture store is required.", nameof(storage));
         const string file = "/volumes/{volumeId:guid}/files/{fileId:guid}";
         var routes = app.MapGroup("/api/v8").RequireRateLimiting("api")
             .RequireAuthorization(new AuthorizeAttribute { AuthenticationSchemes = JwtBearerDefaults.AuthenticationScheme });
+        if (!ownerOnlyReadOnly) V8OwnerWriteLifecycle.GuardMutations(routes, V8OwnerWriteLifecycle.Bind(app, writerDrain));
 
         if (!ownerOnlyReadOnly) routes.MapGet("/receiver-slots/{slotId:guid}/volumes/{volumeId:guid}/files", async (
             Guid slotId, Guid volumeId, int epoch, int? offset, int? limit, HttpContext ctx,

@@ -324,7 +324,11 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                     new(deployment, volume, 1, finalCut), ownerPin, login.Token);
                 Assert.Equal(report, restored);
                 restoredDatabase = Path.Combine(work, V8QuiescedLocalPair.DatabaseFile);
-                restoredReadObjects = new LocalStorageProvider(Path.Combine(work, V8QuiescedLocalPair.ObjectsDirectory));
+                // Existing read endpoint bindings require an immutable-capable
+                // fixture provider. The isolated *working copy* supports it but
+                // the restored host maps no file writer and its drain is closed.
+                restoredReadObjects = new LocalStorageProvider(Path.Combine(work, V8QuiescedLocalPair.ObjectsDirectory),
+                    enableImmutableCreate: true);
                 Assert.NotEqual(storage.RecoveryIdentity, restoredReadObjects.RecoveryIdentity);
                 Assert.NotEqual(Path.Combine(root.FullName, "src.sqlite"), restoredDatabase);
                 // Independently retained G2 remains verifiable after publishing G3.
@@ -460,6 +464,12 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
             await using var check = Open();
             Assert.False(await check.Set<V8SequentialAdmissionRecord>().AnyAsync(a => a.SaveId == newSave));
             Assert.Equal(receiptCount, await check.Set<V8SaveOperationReceipt>().CountAsync());
+            var committedProof = Assert.IsType<V8SequentialCommitIntent>(
+                await new V8SequentialCommittedReadService(check).DescribeNamedOwnAsync(target, ownerPin));
+            using var proofWrite = await http.PutAsJsonAsync($"/api/v8/owner/volumes/{volume:D}/files/{target.File.FileId:D}/owner-proof?epoch=1&generation={target.ContentGeneration}",
+                committedProof.OwnerProof, login.Token);
+            Assert.Equal(HttpStatusCode.ServiceUnavailable, proofWrite.StatusCode);
+            Console.WriteLine($"V8_OWNER_PROOF_DRAIN GENERATION={target.ContentGeneration} PROOF_PUT=503");
 
             // The same host drain also fences the ordinary bounded save and
             // namespace bindings, not just the private sequential endpoint.
@@ -637,7 +647,7 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
             app.MapV8SlotDelivery(deployment, sharedDrain);
             app.MapConfiguredV8PasswordVault(options.V8, sharedDrain);
             app.MapV8NamespaceReads(deployment, restoredReadObjects ?? storage);
-            app.MapV8PinnedFileReads(deployment, restoredReadObjects ?? storage);
+            app.MapV8PinnedFileReads(deployment, restoredReadObjects ?? storage, writerDrain: sharedDrain);
             if (!restoredReadOnly) app.MapV8NamedAdmittedFileWrites(deployment, storage, sharedDrain);
             if (!restoredReadOnly && (native || writerDrain is not null))
                 app.MapV8SignedAdmittedFileWrites(deployment, storage, sharedDrain);
