@@ -189,6 +189,65 @@ jobs:
         env:
           CISTANAS_TEST_KERNEL_FUSE: "1"
         run: dotnet test CistaNAS.Fuse.Tests/CistaNAS.Fuse.Tests.csproj
+      - name: Verify the V8 desktop mount and external detach
+        shell: bash
+        run: |
+          set -euo pipefail
+          command -v xvfb-run
+          root="$(mktemp -d)"
+          trap 'rm -rf "$root" QaV8OwnerCli' EXIT
+          # Disposable certificate only for this generated localhost fixture.
+          # No change to the runner's trust store or application TLS rules.
+          openssl req -x509 -newkey rsa:2048 -nodes -keyout "$root/qa-ca.key" -out "$root/qa-ca.pem" \
+            -days 1 -subj '/CN=CistaNAS disposable loopback QA CA' \
+            -addext 'basicConstraints=critical,CA:TRUE' -addext 'keyUsage=critical,keyCertSign,cRLSign' 2>/dev/null
+          openssl req -newkey rsa:2048 -nodes -keyout "$root/qa-leaf.key" -out "$root/qa-leaf.csr" \
+            -subj '/CN=localhost' 2>/dev/null
+          printf 'subjectAltName=DNS:localhost\nextendedKeyUsage=serverAuth\nbasicConstraints=critical,CA:FALSE\n' > "$root/qa-leaf.ext"
+          openssl x509 -req -in "$root/qa-leaf.csr" -CA "$root/qa-ca.pem" -CAkey "$root/qa-ca.key" \
+            -CAcreateserial -out "$root/qa-leaf.pem" -days 1 -extfile "$root/qa-leaf.ext" 2>/dev/null
+          openssl pkcs12 -export -out "$root/qa-server.pfx" -inkey "$root/qa-leaf.key" \
+            -in "$root/qa-leaf.pem" -certfile "$root/qa-ca.pem" -passout pass:
+          dotnet build CistaNAS.Fuse -c Release -m:1 -p:BuildInParallel=false
+          dotnet build CistaNAS.Web -c Release -m:1 -p:BuildInParallel=false
+          mkdir QaV8OwnerCli
+          cat > QaV8OwnerCli/QaV8OwnerCli.csproj <<'EOF'
+          <Project Sdk="Microsoft.NET.Sdk">
+            <PropertyGroup><TargetFramework>net10.0</TargetFramework><Nullable>enable</Nullable><ImplicitUsings>enable</ImplicitUsings><AssemblyName>CistaNAS.Tests</AssemblyName></PropertyGroup>
+            <ItemGroup>
+              <ProjectReference Include="../CistaNAS.Web/CistaNAS.Web.csproj" />
+              <ProjectReference Include="../CistaNAS.Api.Client/CistaNAS.Api.Client.csproj" />
+              <ProjectReference Include="../CistaNAS.FileSystem/CistaNAS.FileSystem.csproj" />
+              <ProjectReference Include="../CistaNAS.Client.Viewer/CistaNAS.Client.Viewer.csproj" />
+              <Compile Include="../CistaNAS.Tests/V8LoopbackOwnerCliTests.cs" />
+              <PackageReference Include="Microsoft.NET.Test.Sdk" Version="18.13.0" />
+              <PackageReference Include="xunit" Version="2.9.3" />
+              <PackageReference Include="xunit.runner.visualstudio" Version="3.1.5" />
+            </ItemGroup>
+          </Project>
+          EOF
+          dotnet build QaV8OwnerCli -c Release -m:1 -p:BuildInParallel=false
+          cp -a "$RUNNER_TEMP/v8-fuse-artifact/runtimes" QaV8OwnerCli/bin/Release/net10.0/
+          export CISTANAS_QA_V8_NAMED_LOOPBACK=1 CISTANAS_QA_V8_MULTI=1 CISTANAS_QA_V8_PROGRAM_PACKAGED_BRIDGE=1
+          export CISTANAS_QA_V8_PACKAGED_TLS_PFX="$root/qa-server.pfx"
+          export CISTANAS_QA_V8_PROGRAM_DLL="$PWD/CistaNAS.Web/bin/Release/net10.0/CistaNAS.Web.dll"
+          export CISTANAS_QA_V8_CLI_DLL="$PWD/CistaNAS.Fuse/bin/Release/net10.0/cistanas-fuse.dll"
+          test -f "$CISTANAS_QA_V8_PROGRAM_DLL"
+          test -f "$CISTANAS_QA_V8_CLI_DLL"
+          mkdir -p artifacts/test-results
+          SSL_CERT_FILE="$root/qa-ca.pem" xvfb-run -a dotnet test QaV8OwnerCli --no-build -c Release -m:1 -p:BuildInParallel=false \
+            --filter FullyQualifiedName~V8LoopbackOwnerCliTests --logger 'console;verbosity=normal' \
+            --logger 'trx;LogFileName=v8-desktop-mount.trx' --results-directory "$PWD/artifacts/test-results"
+          report=artifacts/test-results/v8-desktop-mount.trx
+          for i in 0 1; do
+            grep -F "V8_LINUX_UI_NATIVE_READY $i" "$report"
+            grep -F "V8_LINUX_UI_NATIVE_CLEAN $i" "$report"
+            grep -F "V8_REAL_PROGRAM_KERNEL_PAIR_SHA $i" "$report"
+          done
+          grep -F 'V8_LINUX_UI_EXTERNAL_DETACH_OBSERVED' "$report"
+          grep -F 'V8_PACKAGED_PRE_ATTACH_CANCEL_CLEAN' "$report"
+          grep -F 'V8_PACKAGED_ATTACH_BOUNDARY_CANCEL_CLEAN' "$report"
+          test "$(grep -c 'V8_NATIVE_MULTI_SHA' "$report")" -eq 4
       - name: Package the standalone command
         run: |
           dotnet publish CistaNAS.Fuse/CistaNAS.Fuse.csproj -c Release -r linux-x64 \
