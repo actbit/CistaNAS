@@ -11,11 +11,12 @@ namespace CistaNAS.Web.Api;
 /// <summary>Self-service initial enrollment. Contact trust is confirmed separately on clients.</summary>
 internal static class V8SigningIdentityEndpoints
 {
-    internal static void MapV8SigningIdentity(this IEndpointRouteBuilder app, Guid deploymentId, bool readOnly = false)
+    internal static void MapV8SigningIdentity(this IEndpointRouteBuilder app, Guid deploymentId, bool readOnly = false, V8SequentialWriterDrain? writerDrain = null)
     {
         var routes = app.MapGroup("/api/v8/signing-identity")
             .RequireAuthorization(new AuthorizeAttribute { AuthenticationSchemes = JwtBearerDefaults.AuthenticationScheme })
             .RequireRateLimiting("api");
+        if (!readOnly) V8OwnerWriteLifecycle.GuardMutations(routes, V8OwnerWriteLifecycle.Bind(app, writerDrain));
 
         routes.MapGet("", async (UserManager<ApplicationUser> accounts, V8SigningIdentityRegistry registry, HttpContext ctx) =>
         {

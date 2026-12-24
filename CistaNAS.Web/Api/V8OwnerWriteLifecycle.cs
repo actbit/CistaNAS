@@ -4,10 +4,9 @@ using Microsoft.Extensions.Hosting;
 
 namespace CistaNAS.Web.Api;
 
-/// <summary>Explicit fixture-only composition of the existing owner mutation
-/// routes. Share one drain across all bindings in the isolated host. Does not
-/// register routes, stop an external process, cover account/slot/vault/legacy
-/// writes, or certify a paired backup.</summary>
+/// <summary>Shared in-process drain for explicitly mapped V8 mutation routes.
+/// Does not register new routes, stop an external process, cover legacy or
+/// non-route writes, or certify a paired backup.</summary>
 internal static class V8OwnerWriteLifecycle
 {
     internal static V8SequentialWriterDrain Bind(IEndpointRouteBuilder app, V8SequentialWriterDrain? supplied)

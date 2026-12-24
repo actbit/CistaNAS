@@ -11,11 +11,12 @@ namespace CistaNAS.Web.Api;
 // in the product until the V8 data path and paired recovery gate are in place.
 internal static class V8SlotDeliveryEndpoints
 {
-    internal static void MapV8SlotDelivery(this IEndpointRouteBuilder app, Guid deploymentId)
+    internal static void MapV8SlotDelivery(this IEndpointRouteBuilder app, Guid deploymentId, V8SequentialWriterDrain? writerDrain = null)
     {
         if (deploymentId == Guid.Empty) throw new ArgumentException("V8 deployment identity is required.", nameof(deploymentId));
         var routes = app.MapGroup("/api/v8").RequireRateLimiting("api")
             .RequireAuthorization(new AuthorizeAttribute { AuthenticationSchemes = JwtBearerDefaults.AuthenticationScheme });
+        V8OwnerWriteLifecycle.GuardMutations(routes, V8OwnerWriteLifecycle.Bind(app, writerDrain));
         routes.MapGet("/share-targets/{slotId:guid}", async (Guid slotId, string? recipientId, HttpContext ctx,
             UserManager<ApplicationUser> accounts, V8SignedAttachmentService service) =>
         {

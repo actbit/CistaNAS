@@ -14,16 +14,17 @@ internal static class V8PasswordVaultConsentEndpoints
 {
     internal const string Path = "/api/v8/password-vault/consent";
 
-    internal static void MapConfiguredV8PasswordVault(this IEndpointRouteBuilder app, V8Options options)
+    internal static void MapConfiguredV8PasswordVault(this IEndpointRouteBuilder app, V8Options options, V8SequentialWriterDrain? writerDrain = null)
     {
         if (!options.PasswordVaultEnabled)
             return;
 
-        app.MapV8PasswordVaultConsent(options.DeploymentId);
-        app.MapV8PasswordVaultEnvelope(options.DeploymentId);
+        var shared = writerDrain ?? new V8SequentialWriterDrain();
+        app.MapV8PasswordVaultConsent(options.DeploymentId, shared);
+        app.MapV8PasswordVaultEnvelope(options.DeploymentId, shared);
     }
 
-    private static void MapV8PasswordVaultConsent(this IEndpointRouteBuilder app, Guid deploymentId)
+    private static void MapV8PasswordVaultConsent(this IEndpointRouteBuilder app, Guid deploymentId, V8SequentialWriterDrain writerDrain)
     {
         if (deploymentId == Guid.Empty)
             throw new ArgumentException("A configured V8 deployment is required.", nameof(deploymentId));
@@ -31,6 +32,7 @@ internal static class V8PasswordVaultConsentEndpoints
         var routes = app.MapGroup(Path)
             .RequireAuthorization(new AuthorizeAttribute { AuthenticationSchemes = JwtBearerDefaults.AuthenticationScheme })
             .RequireRateLimiting("api");
+        V8OwnerWriteLifecycle.GuardMutations(routes, V8OwnerWriteLifecycle.Bind(app, writerDrain));
 
         routes.MapGet("", async (HttpContext ctx, UserManager<ApplicationUser> users, V8PasswordVaultStore store) =>
         {

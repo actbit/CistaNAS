@@ -90,6 +90,9 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
         byte[] slotKey = V8SlotIdentity.DerivePublicKey(slotPass, slotSalt, 1, slot, receiver);
         var policy = new V8SlotPolicy(deployment, slot, receiver, SHA256.HashData(slotKey), slotSalt, 1, 1, 1, [ownerPin]);
         var expectedKey = new V8SlotGroupKeyScope(deployment, slot, volume, owner, 1, 1, V8SlotSignatures.GetPolicyDigest(policy));
+        var slotProof = V8CommunicationIdentity.SignPolicy(receiverPhrase, receiverEnrollment.Salt, 1,
+            deployment, recipientPin, policy);
+        var registration = new V8ReceiverSlotRegistration(policy, slotProof.Signature, slotKey, slotProof.UserSet);
         try
         {
             V8PinnedReadScope expected;
@@ -114,10 +117,7 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                 {
                     var scope = installingClient.BindReceiverSlots(Assert.IsType<V8OwnSigningIdentity>(await installingClient.GetOwnAsync()),
                         deployment, recipientPin);
-                    var proof = V8CommunicationIdentity.SignPolicy(receiverPhrase, receiverEnrollment.Salt, 1,
-                        deployment, recipientPin, policy);
-                    Assert.Equal(V8ReceiverSlotCreation.Created, await installingClient.CreateReceiverSlotAsync(scope,
-                        new(policy, proof.Signature, slotKey, proof.UserSet)));
+                    Assert.Equal(V8ReceiverSlotCreation.Created, await installingClient.CreateReceiverSlotAsync(scope, registration));
                 } // Receiver has no client running while owner creates, updates, and shares.
                 using var ownerClient = new CistaNasV8SigningIdentityClient(Origin(server), await LoginAsync(server, owner), TrustLoopback());
                 var ownerSession = ownerClient.BindOwnerVolumes(Assert.IsType<V8OwnSigningIdentity>(await ownerClient.GetOwnAsync()),
@@ -160,6 +160,17 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                 Guid operation = Guid.NewGuid();
                 try
                 {
+                    // The provider-drain variant stops *all* V8 mutation
+                    // bindings during finalize. Establish the recipient's share
+                    // first so later readback uses that existing signed delivery.
+                    if (drainPublication)
+                    {
+                        var beforeTarget = Assert.IsType<CistaNasV8SigningIdentityClient.V8VerifiedShareTarget>(
+                            await ownerClient.ReadShareTargetAsync(ownerSession, slot, recipientPin));
+                        var beforeDelivery = ownerClient.PreparePasswordOwnerDelivery(ownerSession, volume, state,
+                            beforeTarget, volumePass, phrase, login.Token);
+                        Assert.Equal(V8OwnerDeliveryResult.Shared, await ownerClient.SendOwnerDeliveryAsync(ownerSession, beforeDelivery));
+                    }
                     if (native)
                         await NativeSequentialWriteAsync(ownerClient, ownerSession, state, ownerEnrollment.Card, filename,
                             expected, operation, volumePass, phrase, group, length, wire, login.Token, checkAbandoned: !second);
@@ -221,11 +232,14 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                     Assert.Equal(2, receipts.Length);
                     Assert.Equal(originalName.OperationId, Assert.Single(receipts.Where(r => r.CompletedGeneration == 1)).SaveId);
                     Assert.Equal(operation, Assert.Single(receipts.Where(r => r.CompletedGeneration == 2)).SaveId);
-                    var target = Assert.IsType<CistaNasV8SigningIdentityClient.V8VerifiedShareTarget>(
-                        await ownerClient.ReadShareTargetAsync(ownerSession, slot, recipientPin));
-                    var delivery = ownerClient.PreparePasswordOwnerDelivery(ownerSession, volume, state, target,
-                        volumePass, phrase, login.Token);
-                    Assert.Equal(V8OwnerDeliveryResult.Shared, await ownerClient.SendOwnerDeliveryAsync(ownerSession, delivery));
+                    if (!drainPublication)
+                    {
+                        var target = Assert.IsType<CistaNasV8SigningIdentityClient.V8VerifiedShareTarget>(
+                            await ownerClient.ReadShareTargetAsync(ownerSession, slot, recipientPin));
+                        var delivery = ownerClient.PreparePasswordOwnerDelivery(ownerSession, volume, state, target,
+                            volumePass, phrase, login.Token);
+                        Assert.Equal(V8OwnerDeliveryResult.Shared, await ownerClient.SendOwnerDeliveryAsync(ownerSession, delivery));
+                    }
                     await VerifyClosedWriterAsync(writing, writerDrain, expected, length, receipts.Length,
                         ownerClient, ownerSession, state, group);
                 }
@@ -445,6 +459,50 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
             Assert.Equal(HttpStatusCode.ServiceUnavailable, createVolume.StatusCode);
             using var readVolume = await http.GetAsync(volumeRoute, login.Token);
             Assert.Equal(HttpStatusCode.OK, readVolume.StatusCode);
+
+            // The already enabled control-plane binding also shares this host's
+            // stop. Read-back remains available and no new consent, enrollment,
+            // slot or delivery can be committed.
+            using var enrollmentWrite = await http.PutAsJsonAsync("/api/v8/signing-identity", ownerEnrollment, login.Token);
+            Assert.Equal(HttpStatusCode.ServiceUnavailable, enrollmentWrite.StatusCode);
+            var enrolled = Assert.IsType<V8OwnSigningIdentity>(await ownerClient.GetOwnAsync());
+            Assert.Equal(ownerPin.Fingerprint, enrolled.Enrollment!.Card.Fingerprint);
+            using (var receiverHttp = new HttpClient(TrustLoopback()) { BaseAddress = Origin(host) })
+            {
+                receiverHttp.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", await LoginAsync(host, receiver));
+                using var slotWrite = await receiverHttp.PostAsJsonAsync("/api/v8/receiver-slots", registration, login.Token);
+                Assert.Equal(HttpStatusCode.ServiceUnavailable, slotWrite.StatusCode);
+                using var slotRead = await receiverHttp.GetAsync("/api/v8/receiver-slots", login.Token);
+                Assert.Equal(HttpStatusCode.OK, slotRead.StatusCode);
+            }
+            var shareTarget = Assert.IsType<CistaNasV8SigningIdentityClient.V8VerifiedShareTarget>(
+                await ownerClient.ReadShareTargetAsync(ownerSession, slot, recipientPin));
+            var stoppedDelivery = ownerClient.PreparePasswordOwnerDelivery(ownerSession, volume, state, shareTarget,
+                volumePass, phrase, login.Token);
+            using var delivery = await http.PutAsync(volumeRoute + $"/recipients/{slot:D}", stoppedDelivery.CreateContent(), login.Token);
+            Assert.Equal(HttpStatusCode.ServiceUnavailable, delivery.StatusCode);
+            using var consentBefore = await http.GetAsync(V8PasswordVaultConsentEndpoints.Path, login.Token);
+            Assert.Equal(HttpStatusCode.OK, consentBefore.StatusCode);
+            var consent = Assert.IsType<V8PasswordVaultConsentEndpoints.ConsentResponse>(
+                await consentBefore.Content.ReadFromJsonAsync<V8PasswordVaultConsentEndpoints.ConsentResponse>(login.Token));
+            Assert.False(consent.Enabled);
+            using var consentWrite = await http.PutAsJsonAsync(V8PasswordVaultConsentEndpoints.Path,
+                new V8PasswordVaultConsentEndpoints.ConsentUpdate(consent.Revision, true), login.Token);
+            Assert.Equal(HttpStatusCode.ServiceUnavailable, consentWrite.StatusCode);
+            using var envelope = new HttpRequestMessage(HttpMethod.Put,
+                V8PasswordVaultEnvelopeEndpoints.Path + "?consentRevision=1&expectedRevision=0")
+            {
+                Content = new ByteArrayContent(new byte[16])
+            };
+            envelope.Content.Headers.ContentType = new MediaTypeHeaderValue("application/octet-stream");
+            envelope.Headers.Add("X-CistaNAS-Vault-Deployment", deployment.ToString("D"));
+            envelope.Headers.Add("X-CistaNAS-Vault-Account", Convert.ToBase64String(System.Text.Encoding.UTF8.GetBytes(owner)));
+            using var envelopeWrite = await http.SendAsync(envelope, login.Token);
+            Assert.Equal(HttpStatusCode.ServiceUnavailable, envelopeWrite.StatusCode);
+            using var consentAfter = await http.GetAsync(V8PasswordVaultConsentEndpoints.Path, login.Token);
+            Assert.Equal(HttpStatusCode.OK, consentAfter.StatusCode);
+            Assert.Equal(consent, await consentAfter.Content.ReadFromJsonAsync<V8PasswordVaultConsentEndpoints.ConsentResponse>(login.Token));
+            Console.WriteLine($"V8_CONTROL_SHARED_DRAIN GENERATION={target.ContentGeneration} ENROLLMENT=503 SLOT=503 DELIVERY=503 VAULT_CONSENT=503 ENVELOPE=503 READS_OK DEFAULT_OFF");
             var listing = Assert.IsType<V8VerifiedNamespace>(await ownerClient.ListVerifiedOwnerNamespaceAsync(
                 ownerSession, ownerEnrollment.Card, volume, 1, group, login.Token));
             Assert.Equal(target, Assert.Single(listing.Entries).FileScope);
@@ -484,6 +542,7 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
             options.Jwt.AccessTokenMinutes = 5;
             options.V8.EnrollmentEnabled = true;
             options.V8.ReceiverSlotManagementEnabled = true;
+            options.V8.PasswordVaultEnabled = true;
             builder.Services.AddSingleton(Microsoft.Extensions.Options.Options.Create(options));
             builder.Services.AddSingleton(new JwtSigningKey(jwtKey));
             builder.Services.AddCistaNasServices(options);
@@ -517,10 +576,11 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
             app.UseRateLimiter();
             app.MapCistaNasApi(app.MapGroup("/api/v1"));
             var sharedDrain = writerDrain ?? new V8SequentialWriterDrain();
-            app.MapV8SigningIdentity(deployment);
+            app.MapV8SigningIdentity(deployment, writerDrain: sharedDrain);
             app.MapV8OwnerVolumes(deployment, writerDrain: sharedDrain);
-            app.MapV8ReceiverSlots(deployment);
-            app.MapV8SlotDelivery(deployment);
+            app.MapV8ReceiverSlots(deployment, sharedDrain);
+            app.MapV8SlotDelivery(deployment, sharedDrain);
+            app.MapConfiguredV8PasswordVault(options.V8, sharedDrain);
             app.MapV8NamespaceReads(deployment, storage);
             app.MapV8PinnedFileReads(deployment, storage);
             app.MapV8NamedAdmittedFileWrites(deployment, storage, sharedDrain);
