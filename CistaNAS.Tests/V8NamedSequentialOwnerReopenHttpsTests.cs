@@ -63,9 +63,13 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
         Assert.Null(gate.TryEnter());
     }
 
-    private async Task VerifyAsync(bool second)
+    [Fact]
+    public Task ActiveProviderOperationFinishesBeforeStoppedWriterDrainCompletes()
+        => VerifyAsync(second: false, drainPublication: true);
+
+    private async Task VerifyAsync(bool second, bool drainPublication = false)
     {
-        bool native = Environment.GetEnvironmentVariable("CISTANAS_QA_SEQ_KERNEL") == "1";
+        bool native = !drainPublication && Environment.GetEnvironmentVariable("CISTANAS_QA_SEQ_KERNEL") == "1";
         const string owner = "named-sequential-owner", receiver = "named-sequential-receiver", filename = "received-large.bin";
         const string fixturePassword = "Synthetic-seq-Pass-17!";
         const long length = 5 * 1024 * 1024 + 19, nextLength = 5 * 1024 * 1024 + 37;
@@ -143,9 +147,10 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                 // Only the exact named file and prior generation are configured;
                 // the live owner client chooses save ID and length after listener startup.
                 var writerDrain = new V8SequentialWriterDrain();
-                await using var writing = BuildHttps(expected, writerDrain: writerDrain);
+                var delayedProvider = drainPublication ? new DelayedFinalizeReadStorage(storage) : null;
+                await using var writing = BuildHttps(expected, writerDrain: writerDrain, sequentialObjects: delayedProvider);
                 await writing.StartAsync();
-                using var wire = new LoseNamedFinalize(TrustLoopback());
+                using var wire = new LoseNamedFinalize(TrustLoopback(), dropAck: !drainPublication);
                 using var ownerClient = new CistaNasV8SigningIdentityClient(Origin(writing), await LoginAsync(writing, owner), wire);
                 var ownerSession = ownerClient.BindOwnerVolumes(Assert.IsType<V8OwnSigningIdentity>(await ownerClient.GetOwnAsync()),
                     deployment, ownerPin);
@@ -161,13 +166,44 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                     else
                     {
                         using var next = new GeneratedBytes(length);
-                        var published = await ownerClient.ReplacePrivateSequentialOwnerFileAsync(ownerSession, expected, operation,
+                        var pending = ownerClient.ReplacePrivateSequentialOwnerFileAsync(ownerSession, expected, operation,
                             length, next, group, phrase, login.Token);
-                        Assert.Equal(expected, published);
+                        if (delayedProvider is not null)
+                        {
+                            Task? draining = null;
+                            try
+                            {
+                                await delayedProvider.Entered.WaitAsync(TimeSpan.FromSeconds(30), login.Token);
+                                draining = writerDrain.StopAndDrainAsync(login.Token);
+                                Assert.False(draining.IsCompleted);
+                                Assert.False(pending.IsCompleted);
+                                // The old generation is still authoritative while the
+                                // real finalize waits on its deliberately delayed
+                                // provider read. New mutations cannot enter.
+                                using var http = new HttpClient(TrustLoopback()) { BaseAddress = Origin(writing) };
+                                http.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", await LoginAsync(writing, owner));
+                                Guid declinedSave = Guid.NewGuid();
+                                using var refused = await http.PostAsJsonAsync(V8SequentialReplacementHttp.Route + "/begin",
+                                    new V8SequentialReservation(expected, declinedSave, length,
+                                        V8SequentialSavePreparation.PlainChunkLimit), login.Token);
+                                Assert.Equal(HttpStatusCode.ServiceUnavailable, refused.StatusCode);
+                                await using var before = Open();
+                                Assert.NotNull(await new V8FileDescriptorStore(before).ReadCommittedOwnAsync(
+                                    expected.File, owner, 1, login.Token));
+                                Assert.Equal(1, await before.Set<V8SaveOperationReceipt>().CountAsync());
+                                Assert.False(await before.Set<V8SequentialAdmissionRecord>().AnyAsync(a => a.SaveId == declinedSave));
+                                Assert.False(draining.IsCompleted);
+                            }
+                            finally { delayedProvider.Release(); }
+                            Assert.Equal(expected, await pending);
+                            await draining!.WaitAsync(TimeSpan.FromSeconds(30), login.Token);
+                            Console.WriteLine("V8_SEQ_WRITER_DRAIN_ACTIVE_PROVIDER WAITED OLD_VISIBLE NEW_BEGIN=503 FINAL_COMMITTED");
+                        }
+                        else Assert.Equal(expected, await pending);
                     }
                     Assert.Equal(6, wire.Stages);
-                    Assert.Equal(2, wire.FinalSuccesses);
-                    Assert.Equal(1, wire.Dropped);
+                    Assert.Equal(drainPublication ? 1 : 2, wire.FinalSuccesses);
+                    Assert.Equal(drainPublication ? 0 : 1, wire.Dropped);
                     Assert.InRange(wire.MaxStageBody, 1024 * 1024, 1024 * 1024 + 44);
                     var persisted = Assert.IsType<V8VerifiedNamespace>(await ownerClient.ListVerifiedOwnerNamespaceAsync(
                         ownerSession, ownerEnrollment.Card, volume, 1, group, login.Token));
@@ -355,7 +391,7 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
         }
 
         WebApplication BuildHttps(V8PinnedReadScope? namedTarget = null, bool enableSecondNamedReplacement = false,
-            V8SequentialWriterDrain? writerDrain = null)
+            V8SequentialWriterDrain? writerDrain = null, IStorageProvider? sequentialObjects = null)
         {
             const string issuer = "sequential-commit-fixture";
             const string audience = "sequential-commit-loopback-client";
@@ -419,7 +455,7 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
             app.MapV8NamedAdmittedFileWrites(deployment, storage);
             if (native) app.MapV8SignedAdmittedFileWrites(deployment, storage);
             if (namedTarget is not null)
-                app.MapPrivateNamedSequentialReplacement(namedTarget, ownerPin, Open, storage, explicitlyEnabled: true,
+                app.MapPrivateNamedSequentialReplacement(namedTarget, ownerPin, Open, sequentialObjects ?? storage, explicitlyEnabled: true,
                     enableSecondNamedReplacement: enableSecondNamedReplacement, writerDrain: writerDrain);
             return app;
         }
@@ -483,7 +519,7 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
         }
     }
 
-    private sealed class LoseNamedFinalize(HttpMessageHandler inner) : DelegatingHandler(inner)
+    private sealed class LoseNamedFinalize(HttpMessageHandler inner, bool dropAck = true) : DelegatingHandler(inner)
     {
         internal int Stages;
         internal int FinalSuccesses;
@@ -502,7 +538,7 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
             if (path == V8SequentialReplacementHttp.Route + "/final")
             {
                 FinalSuccesses++;
-                if (Dropped == 0)
+                if (dropAck && Dropped == 0)
                 {
                     Dropped++;
                     response.Dispose();
@@ -511,6 +547,38 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
             }
             return response;
         }
+    }
+
+    // Only the private sequential binding uses this fixture provider. Its first
+    // ready-verification read pauses before forwarding to the real local store;
+    // no production provider/driver is changed.
+    private sealed class DelayedFinalizeReadStorage(IStorageProvider inner) : IStorageProvider
+    {
+        private readonly TaskCompletionSource _entered = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private readonly TaskCompletionSource _release = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private int _once;
+        internal Task Entered => _entered.Task;
+        internal void Release() => _release.TrySetResult();
+        public string RecoveryIdentity => inner.RecoveryIdentity;
+        public bool SupportsImmutableCreate => inner.SupportsImmutableCreate;
+        public async Task<bool> CopyToAsync(string key, Stream destination, CancellationToken ct = default)
+        {
+            if (Interlocked.Exchange(ref _once, 1) == 0)
+            {
+                _entered.TrySetResult();
+                await _release.Task.WaitAsync(ct);
+            }
+            return await inner.CopyToAsync(key, destination, ct);
+        }
+        public Task<bool> TryCreateImmutableAsync(string key, Stream body, CancellationToken ct = default) => inner.TryCreateImmutableAsync(key, body, ct);
+        public Task<byte[]?> ReadAsync(string key, CancellationToken ct = default) => inner.ReadAsync(key, ct);
+        public Task WriteAsync(string key, Stream body, CancellationToken ct = default) => inner.WriteAsync(key, body, ct);
+        public Task WriteAtomicAsync(string key, Stream body, CancellationToken ct = default) => inner.WriteAtomicAsync(key, body, ct);
+        public Task DeleteAsync(string key, CancellationToken ct = default) => throw new NotSupportedException();
+        public Task<bool> ExistsAsync(string key, CancellationToken ct = default) => inner.ExistsAsync(key, ct);
+        public Task<IReadOnlyList<string>> ListAsync(string? prefix = null, CancellationToken ct = default) => inner.ListAsync(prefix, ct);
+        public Task<IDisposable> AcquireLockAsync(string key, CancellationToken ct = default) => inner.AcquireLockAsync(key, ct);
+        public void RemoveLock(string key) => inner.RemoveLock(key);
     }
 
     private sealed class GeneratedBytes(long length) : Stream
