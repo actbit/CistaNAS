@@ -189,6 +189,39 @@ jobs:
         env:
           CISTANAS_TEST_KERNEL_FUSE: "1"
         run: dotnet test CistaNAS.Fuse.Tests/CistaNAS.Fuse.Tests.csproj
+      - name: Verify bounded consecutive native V8 sequential saves over localhost HTTPS
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir QaV8NamedSequential
+          trap 'rm -rf QaV8NamedSequential' EXIT
+          cat > QaV8NamedSequential/QaV8NamedSequential.csproj <<'EOF'
+          <Project Sdk="Microsoft.NET.Sdk">
+            <PropertyGroup><TargetFramework>net10.0</TargetFramework><Nullable>enable</Nullable><ImplicitUsings>enable</ImplicitUsings><AssemblyName>CistaNAS.Tests</AssemblyName></PropertyGroup>
+            <ItemGroup>
+              <ProjectReference Include="../CistaNAS.Web/CistaNAS.Web.csproj" />
+              <ProjectReference Include="../CistaNAS.Api.Client/CistaNAS.Api.Client.csproj" />
+              <ProjectReference Include="../CistaNAS.FileSystem/CistaNAS.FileSystem.csproj" />
+              <Compile Include="../CistaNAS.Tests/V8NamedSequentialOwnerReopenHttpsTests.cs" />
+              <Compile Include="../CistaNAS.Tests/V8NamedSequentialKnownLengthKernelFixture.cs" />
+              <PackageReference Include="Microsoft.NET.Test.Sdk" Version="18.13.0" />
+              <PackageReference Include="xunit" Version="2.9.3" />
+              <PackageReference Include="xunit.runner.visualstudio" Version="3.1.5" />
+            </ItemGroup>
+          </Project>
+          EOF
+          mkdir -p artifacts/test-results
+          CISTANAS_QA_SEQ_KERNEL=1 dotnet test QaV8NamedSequential -c Release -m:1 -p:BuildInParallel=false \
+            --filter "FullyQualifiedName=CistaNAS.Tests.V8NamedSequentialOwnerReopenHttpsTests.OwnerOrdinaryPinnedReopensSecondNamedSequentialFileAfterRestart" \
+            --logger 'console;verbosity=normal' --logger 'trx;LogFileName=v8-sequential-kernel.trx' \
+            --results-directory "$PWD/artifacts/test-results"
+          report=artifacts/test-results/v8-sequential-kernel.trx
+          grep -F 'V8_SEQ_NATIVE_O_WRONLY_FTRUNCATE_WRITE_FSYNC G2' "$report"
+          grep -F 'V8_SEQ_NATIVE_O_WRONLY_FTRUNCATE_WRITE_FSYNC G3' "$report"
+          grep -F 'V8_SEQ_NAMED_G3_HTTPS_FINALIZE_REPLAY' "$report"
+          grep -F 'V8_SEQ_NATIVE_KERNEL_REMOUNT_FULL_SHA' "$report"
+          grep -E 'V8_SEQ_OWNER_ORDINARY_REOPEN_FULL_SHA .* G3' "$report"
+          grep -E 'V8_SEQ_NAMED_OWNER_TO_RECIPIENT_RESTART_FULL_SHA .* G3' "$report"
       - name: Package the standalone command
         run: |
           dotnet publish CistaNAS.Fuse/CistaNAS.Fuse.csproj -c Release -r linux-x64 \
