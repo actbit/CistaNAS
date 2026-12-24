@@ -567,6 +567,10 @@ public sealed partial class V8SignedNamespaceRestoreTests
             finally { CryptographicOperations.ZeroMemory(key); CryptographicOperations.ZeroMemory(body); }
             var reservation = new V8SequentialReservation(new(main, 3), Guid.NewGuid(), reservedLength,
                 V8SequentialSavePreparation.PlainChunkLimit);
+            // Independent admission-only save: no ordinal has ever been bound
+            // and no object PUT is requested. Keep both retained reservations.
+            var admissionOnly = new V8SequentialReservation(new(main, 3), Guid.NewGuid(), chunkBytes + 37L,
+                V8SequentialSavePreparation.PlainChunkLimit);
             var digest = SHA256.HashData(ciphertext);
             var item = new V8SequentialObject(0, ciphertext.Length, Convert.ToHexString(digest));
             string stagedKey = V8SequentialStagingService.ObjectKey(reservation, 0);
@@ -577,6 +581,7 @@ public sealed partial class V8SignedNamespaceRestoreTests
             {
                 var staging = new V8SequentialStagingService(writer, srcObjects, owner);
                 await staging.CreateAsync(reservation);
+                await staging.CreateAsync(admissionOnly);
                 await staging.StageAsync(reservation, item, ciphertext);
                 var interrupted = new V8SequentialStagingService(writer, new RejectNextImmutableWrite(srcObjects), owner);
                 await Assert.ThrowsAsync<IOException>(() => interrupted.StageAsync(reservation, absent, unavailable));
@@ -598,10 +603,11 @@ public sealed partial class V8SignedNamespaceRestoreTests
                     await FinishAsync(true, reservation with { Length = reservedLength - 1 }));
                 Assert.Equal(V8OfflineSequentialAbandonment.Result.Certified, await FinishAsync(true, reservation));
                 Assert.Equal(V8OfflineSequentialAbandonment.Result.AlreadyCertified, await FinishAsync(true, reservation));
+                Assert.Equal(V8OfflineSequentialAbandonment.Result.Certified, await FinishAsync(true, admissionOnly));
                 var stage = new V8SequentialStagingService(source, srcObjects, owner);
                 await Assert.ThrowsAsync<InvalidDataException>(() => stage.CreateAsync(reservation));
                 await Assert.ThrowsAsync<InvalidDataException>(() => stage.StageAsync(reservation, item, ciphertext));
-                var terminal = await source.Set<V8SequentialAdmissionRecord>().AsNoTracking().SingleAsync();
+                var terminal = await source.Set<V8SequentialAdmissionRecord>().AsNoTracking().SingleAsync(x => x.SaveId == reservation.SaveId);
                 Assert.Equal(4L, terminal.AbandonedCatalogRevision);
                 Assert.Equal(3L, terminal.AbandonedPriorRevision);
                 Assert.Equal(reservedLength + 3L * E2eeCrypto.ChunkOverhead + E2eeCrypto.SaltSize, terminal.ReservedCiphertextBytes);
@@ -624,7 +630,7 @@ public sealed partial class V8SignedNamespaceRestoreTests
             await OpenPairAsync(restoredPrior, priorObjects, g1, 1);
             await OpenPairAsync(restoredCurrent, newObjects, g2, 2);
             Assert.Equal(3, await restoredCurrent.Set<V8SaveOperationReceipt>().CountAsync());
-            Assert.NotNull((await restoredCurrent.Set<V8SequentialAdmissionRecord>().SingleAsync()).AbandonedCatalogRevision);
+            Assert.NotNull((await restoredCurrent.Set<V8SequentialAdmissionRecord>().SingleAsync(x => x.SaveId == reservation.SaveId)).AbandonedCatalogRevision);
             await using (var live = Open("src"))
             {
                 var priorReport = await V8PairedSnapshotVerifier.VerifySignedNamespaceAsync(restoredPrior, priorObjects, priorCut, pin);
@@ -642,6 +648,8 @@ public sealed partial class V8SignedNamespaceRestoreTests
                 var inventory = Assert.IsType<V8OfflineSequentialAbandonment.Inventory>(await Inspect(true, newObjects));
                 var entries = inventory.Ordinals;
                 Assert.Equal(3, entries.Count);
+                Assert.False(inventory.AllOrdinalsAbsent);
+                Assert.Equal(currentReport.ReferencedCiphertextSetSha256, inventory.VerifiedCurrentReferenceSetSha256);
                 Assert.Equal(V8OfflineSequentialAbandonment.InventoryState.VerifiedPresent, entries[0].State);
                 Assert.Equal(stagedKey, entries[0].ObjectKey);
                 Assert.Equal(Convert.ToHexString(digest), entries[0].BoundCiphertextSha256);
@@ -653,12 +661,33 @@ public sealed partial class V8SignedNamespaceRestoreTests
                 Assert.Null(entries[2].BoundCiphertextSha256);
                 Assert.Equal(reservedLength + 3L * E2eeCrypto.ChunkOverhead + E2eeCrypto.SaltSize, inventory.StillReservedCiphertextBytes);
                 Assert.Equal(inventory.StillReservedCiphertextBytes,
-                    (await live.Set<V8SequentialAdmissionRecord>().AsNoTracking().SingleAsync()).ReservedCiphertextBytes);
+                    (await live.Set<V8SequentialAdmissionRecord>().AsNoTracking().SingleAsync(x => x.SaveId == reservation.SaveId)).ReservedCiphertextBytes);
                 Assert.Equal(2, await live.Set<V8SequentialOrdinalRecord>().CountAsync());
                 Assert.True(await srcObjects.ExistsAsync(stagedKey));
                 Assert.False(await srcObjects.ExistsAsync(absentKey));
                 Assert.False(await srcObjects.ExistsAsync(entries[2].ObjectKey));
                 Console.WriteLine($"V8_STOPPED_INVENTORY_{(pg ? "PG" : "SQLITE")} PRESENT=1 BOUND_ABSENT=1 UNSTAGED_ABSENT=1 RESERVED={inventory.StillReservedCiphertextBytes}");
+                // Empty prefix, no durable ordinal binding, and independent exact
+                // read-absence of every expected key in both verified providers.
+                var emptyInventory = Assert.IsType<V8OfflineSequentialAbandonment.Inventory>(
+                    await V8OfflineSequentialAbandonment.InspectCertifiedAsync(live, srcObjects, restoredCurrent,
+                        newObjects, liveCut, pin, admissionOnly, true));
+                Assert.True(emptyInventory.AllOrdinalsAbsent);
+                Assert.Equal(currentReport.ReferencedCiphertextSetSha256, emptyInventory.VerifiedCurrentReferenceSetSha256);
+                Assert.Equal(2, emptyInventory.Ordinals.Count);
+                Assert.All(emptyInventory.Ordinals, entry =>
+                {
+                    Assert.Equal(V8OfflineSequentialAbandonment.InventoryState.UnstagedAbsent, entry.State);
+                    Assert.Null(entry.BoundCiphertextLength);
+                    Assert.Null(entry.BoundCiphertextSha256);
+                });
+                Assert.Equal(chunkBytes + 37L + 2L * E2eeCrypto.ChunkOverhead + E2eeCrypto.SaltSize,
+                    emptyInventory.StillReservedCiphertextBytes);
+                Assert.Equal(2, await live.Set<V8SequentialAdmissionRecord>().CountAsync());
+                Assert.Equal(inventory.StillReservedCiphertextBytes + emptyInventory.StillReservedCiphertextBytes,
+                    await live.Set<V8SequentialAdmissionRecord>().SumAsync(a => a.ReservedCiphertextBytes));
+                Assert.Equal(2, await restoredCurrent.Set<V8SequentialAdmissionRecord>().CountAsync());
+                Console.WriteLine($"V8_STOPPED_ALL_ABSENT_{(pg ? "PG" : "SQLITE")} ORDINALS=2 RESERVED={emptyInventory.StillReservedCiphertextBytes} NO_OBJECT_PUT");
                 // A body with no ordinal binding is not eligible for classification.
                 // This extra object exists only in the disposable source fixture.
                 using var unknown = new MemoryStream(new byte[] { 1, 2, 3 });
@@ -667,7 +696,7 @@ public sealed partial class V8SignedNamespaceRestoreTests
                 Assert.True(await srcObjects.ExistsAsync(entries[2].ObjectKey));
                 Assert.True(await srcObjects.ExistsAsync(stagedKey));
                 Assert.Equal(inventory.StillReservedCiphertextBytes,
-                    (await live.Set<V8SequentialAdmissionRecord>().AsNoTracking().SingleAsync()).ReservedCiphertextBytes);
+                    (await live.Set<V8SequentialAdmissionRecord>().AsNoTracking().SingleAsync(x => x.SaveId == reservation.SaveId)).ReservedCiphertextBytes);
                 Assert.Equal(2, await live.Set<V8SequentialOrdinalRecord>().CountAsync());
                 Console.WriteLine($"V8_STOPPED_INVENTORY_{(pg ? "PG" : "SQLITE")} UNBOUND_PRESENT_REFUSED");
             }
