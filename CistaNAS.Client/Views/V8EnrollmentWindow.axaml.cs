@@ -5,6 +5,7 @@ using Avalonia.Controls;
 using Avalonia.Interactivity;
 using Avalonia.Input.Platform;
 using Avalonia.Threading;
+using CistaNAS.Client.Services;
 using CistaNAS.Client.ViewModels;
 using CistaNAS.Shared.Crypto.V8;
 
@@ -125,6 +126,30 @@ public partial class V8EnrollmentWindow : Window
         catch (Exception e) when (e is InvalidOperationException or System.Runtime.InteropServices.ExternalException)
         {
             if (IsCurrent) Result.Text = "公開カードをコピーできませんでした。";
+        }
+    }
+
+    private async void ExportQrClick(object? sender, RoutedEventArgs args)
+    {
+        if (_busy || !IsCurrent || _session is not { } session || _published is not { } card) return;
+        _busy = true;
+        IdentityDetails.IsEnabled = false;
+        try
+        {
+            using var stop = CancellationTokenSource.CreateLinkedTokenSource(_cancel, session.Lifetime);
+            if (await V8ContactQrFiles.ExportAsync(this, card, stop.Token) && IsCurrent)
+                Result.Text = "署名指紋 QR を保存しました。";
+        }
+        catch (OperationCanceledException) when (!IsCurrent) { }
+        catch (Exception e) when (MainViewModel.IsV8SessionFailure(e)
+            || e is IOException or UnauthorizedAccessException or System.Runtime.InteropServices.ExternalException)
+        {
+            if (IsCurrent) Result.Text = "署名指紋 QR を保存できませんでした。";
+        }
+        finally
+        {
+            _busy = false;
+            if (IsCurrent) IdentityDetails.IsEnabled = true;
         }
     }
 

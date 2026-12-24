@@ -27,14 +27,17 @@
                              Watermark="ボリュームパスワード" />
                     <Button x:Name="MountDrive" Content="読み取り専用ドライブを開く" Click="MountDriveClick" IsEnabled="False" />
                     <Button x:Name="UnmountDrive" Content="ドライブを解除" Click="UnmountDriveClick" IsEnabled="False" />
+                    <SelectableTextBlock x:Name="DriveMountStatus" Text="未マウント" TextWrapping="Wrap" />
                 </StackPanel>
                 <StackPanel x:Name="LinuxMountActions" IsVisible="False" Spacing="8">
                     <TextBlock Text="Linux V8: localhost HTTPS・読み取り専用（書き込み・リモート非対応）" TextWrapping="Wrap" />
                     <TextBox x:Name="LinuxMountFolder" Watermark="空の非公開フォルダの絶対パス" />
+                    <Button x:Name="PickLinuxMountFolder" Content="マウント先フォルダを選択" Click="PickLinuxMountFolderClick" />
                     <TextBox x:Name="LinuxMountPassword" PasswordChar="*" MaxLength="1024" IsUndoEnabled="False"
                              Watermark="ボリュームパスワード" />
                     <Button x:Name="MountLinux" Content="読み取り専用でマウント" Click="MountLinuxClick" IsEnabled="False" />
                     <Button x:Name="UnmountLinux" Content="マウントを解除" Click="UnmountLinuxClick" IsEnabled="False" />
+                    <SelectableTextBlock x:Name="LinuxMountStatus" Text="未マウント" TextWrapping="Wrap" />
                 </StackPanel>
                 <Separator />
                 <TextBlock FontWeight="Bold" Text="新規ボリューム" />

@@ -48,11 +48,40 @@ public sealed class MobileV8EnrollmentPublicCardTests
         Assert.Equal(1, wire.Requests);
         Assert.Contains("コピー", vm.Status);
 
+        int exports = 0;
+        await vm.ExportPublicCardQrAsync((card, ct) =>
+        {
+            ct.ThrowIfCancellationRequested();
+            AssertCard(registration.Card, card);
+            exports++;
+            return Task.FromResult(false);
+        });
+        Assert.Equal(1, exports);
+        Assert.Contains("キャンセル", vm.Status);
+        await vm.ExportPublicCardQrAsync((card, ct) =>
+        {
+            ct.ThrowIfCancellationRequested();
+            AssertCard(registration.Card, card);
+            var pixels = V8ContactQr.Encode(card);
+            var decoded = V8ContactQr.Decode(pixels.Pixels, pixels.Width, pixels.Height);
+            Assert.Equal(deployment, decoded.DeploymentId);
+            Assert.Equal(Account, decoded.AccountId);
+            Assert.Equal(64, decoded.Fingerprint.Length);
+            Assert.Equal(registration.Card.Fingerprint, decoded.Fingerprint);
+            exports++;
+            return Task.FromResult(true);
+        });
+        Assert.Equal(2, exports);
+        Assert.Contains("保存しました", vm.Status);
+        Assert.Equal(1, wire.Requests);
+
         vm.OnNavigatedFrom();
         Assert.False(vm.HasPublicCard);
         Assert.Empty(vm.Fingerprint);
         await vm.CopyPublicCardAsync((_, _) => { copies++; return Task.FromResult(true); });
+        await vm.ExportPublicCardQrAsync((_, _) => { exports++; return Task.FromResult(true); });
         Assert.Equal(1, copies);
+        Assert.Equal(2, exports);
         Assert.Equal(1, wire.Requests);
     }
 
@@ -68,6 +97,9 @@ public sealed class MobileV8EnrollmentPublicCardTests
         int copies = 0;
         await vm.CopyPublicCardAsync((_, _) => { copies++; return Task.FromResult(true); });
         Assert.Equal(0, copies);
+        int exports = 0;
+        await vm.ExportPublicCardQrAsync((_, _) => { exports++; return Task.FromResult(true); });
+        Assert.Equal(0, exports);
         Assert.Equal(1, wire.Requests);
         vm.Passphrase = vm.ConfirmPassphrase = "generated-new-enrollment-password";
         await vm.EnrollCommand.ExecuteAsync(null);
@@ -85,10 +117,21 @@ public sealed class MobileV8EnrollmentPublicCardTests
             return Task.FromResult(true);
         });
         Assert.Equal(1, copies);
+        await vm.ExportPublicCardQrAsync((card, ct) =>
+        {
+            ct.ThrowIfCancellationRequested();
+            AssertCard(registered.Card, card);
+            exports++;
+            return Task.FromResult(true);
+        });
+        Assert.Equal(1, exports);
         Assert.Equal(2, wire.Requests);
         app.ClearSession();
         await ReadyAsync(vm, () => !vm.HasPublicCard);
         Assert.Empty(vm.Fingerprint);
+        await vm.ExportPublicCardQrAsync((_, _) => { exports++; return Task.FromResult(true); });
+        Assert.Equal(1, exports);
+        Assert.Equal(2, wire.Requests);
     }
 
     private static void AssertCard(V8ContactIdentityCard expected, V8ContactIdentityCard actual)

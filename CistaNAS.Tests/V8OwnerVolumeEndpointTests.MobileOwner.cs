@@ -162,9 +162,141 @@ public sealed partial class V8OwnerVolumeEndpointTests
         }
         finally { CryptographicOperations.ZeroMemory(readPassword); }
         Console.WriteLine("Mobile V8 owner file save: cancel, no early writes, commit-only retry, full byte readback.");
+        // Owner-side ordinary preview uses the same real HTTPS namespace and
+        // pinned descriptor/chunk reader, without needing a writer capability.
+        const string noteName = "mobile-owner-note.txt";
+        const string noteText = "V8 owner preview: generated local note.\n署名付きの内容";
+        byte[] note = System.Text.Encoding.UTF8.GetBytes(noteText);
+        byte[] ownerPassword = System.Text.Encoding.UTF8.GetBytes(password);
+        using var previewLife = new CancellationTokenSource(TimeSpan.FromSeconds(60));
+        try
+        {
+            using var body = new MemoryStream(note, writable: false);
+            var noteDraft = await independent.PrepareNamedOwnerRootFileAsync(bound, volume,
+                noteName, body, note.Length, ownerPassword, communicationPassword, previewLife.Token);
+            await independent.BeginOwnerFileSaveAsync(bound, noteDraft, previewLife.Token);
+            for (int ordinal = 0; ordinal < noteDraft.ChunkCount; ordinal++)
+                await independent.StageOwnerFileChunkAsync(bound, noteDraft, ordinal, previewLife.Token);
+            Assert.Equal(1L, (await independent.CommitOwnerFileSaveAsync(bound, noteDraft, previewLife.Token)).Generation);
+
+            observed.HideSaveCapability = true;
+            vm.FilePassword = password;
+            await vm.ListExistingFilesCommand.ExecuteAsync(null);
+            Assert.Empty(vm.FilePassword);
+            var noteChoice = Assert.Single(vm.ExistingFiles, x => x.Path == noteName);
+            var largeChoice = Assert.Single(vm.ExistingFiles, x => x.Path == selectedName);
+            Assert.Equal(1, noteChoice.Scope.ContentGeneration);
+            vm.SelectedExistingFile = largeChoice;
+            vm.OwnerPreviewPassword = password;
+            await vm.OpenOwnerPreviewCommand.ExecuteAsync(null);
+            Assert.False(vm.HasOwnerPreview);
+            Assert.Contains("64 KiB", vm.OwnerPreviewStatus);
+            Assert.Empty(vm.OwnerPreviewPassword);
+
+            vm.SelectedExistingFile = noteChoice;
+            vm.OwnerPreviewPassword = password;
+            await vm.OpenOwnerPreviewCommand.ExecuteAsync(null);
+            Assert.True(vm.HasOwnerPreview, vm.OwnerPreviewStatus);
+            Assert.Equal(noteText, vm.OwnerPreview);
+            Assert.Equal(SHA256.HashData(note), SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(vm.OwnerPreview)));
+            Assert.Empty(vm.OwnerPreviewPassword);
+            vm.ClearOwnerPreviewCommand.Execute(null);
+            Assert.False(vm.HasOwnerPreview);
+            Assert.Empty(vm.OwnerPreview);
+
+            vm.OwnerPreviewPassword = password;
+            await vm.OpenOwnerPreviewCommand.ExecuteAsync(null);
+            Assert.True(vm.HasOwnerPreview, vm.OwnerPreviewStatus);
+            vm.SelectedExistingFile = largeChoice;
+            Assert.False(vm.HasOwnerPreview);
+            Assert.Empty(vm.OwnerPreview);
+            vm.SelectedExistingFile = noteChoice;
+
+            // An ordinary save in a separate client creates a new generation.
+            // The old selection must not silently follow it.
+            byte[] latest = "generated second owner note"u8.ToArray();
+            using var latestBody = new MemoryStream(latest, writable: false);
+            var replacement = await independent.PrepareOwnerFileFromStreamAsync(bound, volume, noteDraft.File,
+                Guid.NewGuid(), 1, latestBody, latest.Length, ownerPassword, previewLife.Token);
+            replacement = independent.SignPreparedOwnerFileSave(bound, replacement, communicationPassword, previewLife.Token);
+            await independent.BeginOwnerFileSaveAsync(bound, replacement, previewLife.Token);
+            for (int ordinal = 0; ordinal < replacement.ChunkCount; ordinal++)
+                await independent.StageOwnerFileChunkAsync(bound, replacement, ordinal, previewLife.Token);
+            Assert.Equal(2L, (await independent.CommitOwnerFileSaveAsync(bound, replacement, previewLife.Token)).Generation);
+            vm.OwnerPreviewPassword = password;
+            await vm.OpenOwnerPreviewCommand.ExecuteAsync(null);
+            Assert.False(vm.HasOwnerPreview);
+            Assert.Empty(vm.OwnerPreview);
+            Assert.Contains("一覧を再取得", vm.OwnerPreviewStatus);
+            vm.FilePassword = password;
+            await vm.ListExistingFilesCommand.ExecuteAsync(null);
+            vm.SelectedExistingFile = Assert.Single(vm.ExistingFiles, x => x.Path == noteName);
+            Assert.Equal(2L, vm.SelectedExistingFile.Scope.ContentGeneration);
+            vm.OwnerPreviewPassword = password;
+            await vm.OpenOwnerPreviewCommand.ExecuteAsync(null);
+            Assert.True(vm.HasOwnerPreview, vm.OwnerPreviewStatus);
+            Assert.Equal("generated second owner note", vm.OwnerPreview);
+            Assert.Equal((1, 2, 2), (observed.Admissions, observed.Chunks, observed.Commits));
+            Console.WriteLine($"V8_MOBILE_OWNER_TEXT_PREVIEW_HTTPS FULL_SHA {Convert.ToHexString(SHA256.HashData(latest))} GENERATION=2 NO_PREVIEW_WRITES");
+
+            // Generated PNG uses the same signed owner list and real pinned HTTPS
+            // bytes. The Android view uses the existing bounded product decoder;
+            // this hosted mobile-core fixture verifies byte and decode hand-off.
+            const string imageName = "mobile-owner-image.png";
+            using var generated = new SkiaSharp.SKBitmap(13, 7);
+            generated.Erase(SkiaSharp.SKColors.Teal);
+            using var encoded = generated.Encode(SkiaSharp.SKEncodedImageFormat.Png, 100);
+            byte[] png = encoded.ToArray();
+            using var imageBody = new MemoryStream(png, writable: false);
+            var imageDraft = await independent.PrepareNamedOwnerRootFileAsync(bound, volume,
+                imageName, imageBody, png.Length, ownerPassword, communicationPassword, previewLife.Token);
+            await independent.BeginOwnerFileSaveAsync(bound, imageDraft, previewLife.Token);
+            for (int ordinal = 0; ordinal < imageDraft.ChunkCount; ordinal++)
+                await independent.StageOwnerFileChunkAsync(bound, imageDraft, ordinal, previewLife.Token);
+            Assert.Equal(1L, (await independent.CommitOwnerFileSaveAsync(bound, imageDraft, previewLife.Token)).Generation);
+
+            vm.FilePassword = password;
+            await vm.ListExistingFilesCommand.ExecuteAsync(null);
+            var imageChoice = Assert.Single(vm.ExistingFiles, x => x.Path == imageName);
+            vm.SelectedExistingFile = imageChoice;
+            Assert.True(vm.HasNamedOwnerImage);
+            vm.OwnerPreviewPassword = password;
+            SkiaSharp.SKBitmap? visible = null;
+            try
+            {
+                await vm.OpenOwnerImagePreviewAsync(bytes =>
+                {
+                    Assert.Equal(SHA256.HashData(png), SHA256.HashData(bytes));
+                    return Assert.IsType<SkiaSharp.SKBitmap>(SkiaSharp.SKBitmap.Decode(bytes));
+                }, image => visible = Assert.IsType<SkiaSharp.SKBitmap>(image));
+                Assert.True(vm.HasOwnerImage, vm.OwnerPreviewStatus);
+                Assert.False(vm.HasOwnerPreview);
+                Assert.Empty(vm.OwnerPreviewPassword);
+                Assert.NotNull(visible);
+                Assert.Equal((13, 7), (visible.Width, visible.Height));
+                Assert.Equal(SkiaSharp.SKColors.Teal, visible.GetPixel(0, 0));
+                vm.SelectedExistingFile = Assert.Single(vm.ExistingFiles, x => x.Path == noteName);
+                Assert.False(vm.HasNamedOwnerImage);
+                Assert.False(vm.HasOwnerImage);
+                Assert.Empty(vm.OwnerPreviewPassword);
+                Assert.Equal((1, 2, 2), (observed.Admissions, observed.Chunks, observed.Commits));
+                Console.WriteLine($"V8_MOBILE_OWNER_IMAGE_PREVIEW_HTTPS FULL_SHA {Convert.ToHexString(SHA256.HashData(png))} SIZE=13x7 SELECTION_CLEARED");
+            }
+            finally { visible?.Dispose(); }
+
+        }
+        finally
+        {
+            CryptographicOperations.ZeroMemory(ownerPassword);
+            observed.HideSaveCapability = false;
+        }
         await VerifyZeroLengthOwnerFileAsync(independent, bound, volume, password, independentFiles);
         mobile.Navigation.NavigateToRoot(new ConnectViewModel(mobile));
         Assert.Empty(vm.FileStatus);
+        Assert.False(vm.HasOwnerPreview);
+        Assert.False(vm.HasOwnerImage);
+        Assert.Empty(vm.OwnerPreview);
+        Assert.Empty(vm.OwnerPreviewPassword);
         Assert.Empty(vm.VolumeIds);
         Assert.Empty(vm.Fingerprint);
         Assert.Null(vm.SelectedId);
@@ -245,7 +377,8 @@ public sealed partial class V8OwnerVolumeEndpointTests
         {
             var path = request.RequestUri?.AbsolutePath;
             if (HideSaveCapability && request.Method == HttpMethod.Head
-                && path?.EndsWith("/named-file-save-capability", StringComparison.Ordinal) == true)
+                && (path?.EndsWith("/named-file-save-capability", StringComparison.Ordinal) == true
+                    || path?.EndsWith("/signed-file-save-capability", StringComparison.Ordinal) == true))
                 return new HttpResponseMessage(HttpStatusCode.NotFound);
             if (path?.Contains("/named-saves/", StringComparison.Ordinal) == true)
             {
