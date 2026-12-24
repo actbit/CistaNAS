@@ -516,14 +516,52 @@ public sealed partial class V8SignedNamespaceRestoreTests
         }
 
         async Task OpenPairAsync(AppDbContext db, LocalStorageProvider objects, byte[] expected, long generation,
-            string mainName = "survey.bin")
+            string mainName = "survey.bin", byte[]? sequentialEmptyReplacement = null)
         {
             var ns = Assert.IsType<V8NamespaceSnapshot>(await new V8NamespaceReadService(db, objects)
                 .ListAsync(deployment, volume, 1, owner, null, default));
             var projected = V8NamespaceProjection.Open(ns, deployment, volume, 1, pin, enrollment.Card, group);
             Assert.Null(Assert.Single(projected.Entries.Where(x => x.RelativePath == "empty-directory")).FileScope);
             await ReadFileAsync(mainName, expected, generation);
-            await ReadFileAsync("no-bytes.bin", Array.Empty<byte>(), 1);
+            if (sequentialEmptyReplacement is null)
+                await ReadFileAsync("no-bytes.bin", Array.Empty<byte>(), 1);
+            else
+            {
+                var entry = Assert.Single(projected.Entries.Where(x => x.RelativePath == "no-bytes.bin"));
+                var scope = Assert.IsType<V8PinnedReadScope>(entry.FileScope);
+                Assert.Equal(2L, scope.ContentGeneration);
+                var service = new V8SequentialCommittedReadService(db);
+                var intent = Assert.IsType<V8SequentialCommitIntent>(await service.DescribeNamedOwnAsync(scope, pin));
+                Assert.Null(await service.DescribeNamedOwnAsync(new(scope.File, 1), pin));
+                var verified = V8ConferredFileVerification.VerifyMetadata(scope, pin, enrollment.Card,
+                    intent.OwnerProof, intent.EncryptedMetadata);
+                Assert.NotNull(verified);
+                var layout = V8ReadManifestCommitment.OpenVerifiedLayout(scope, verified, intent.Dek, group,
+                    intent.Objects.Select(item => new V8PinnedChunkMetadata(item.Ordinal, 0, item.CiphertextSha256)).ToArray());
+                using var reader = V8PinnedFileReader.Open(scope, layout, group, async (request, dst, ct) =>
+                {
+                    byte[] encrypted = Assert.IsType<byte[]>(await objects.ReadAsync(
+                        V8SequentialStagingService.ObjectKey(intent.Reservation, request.Ordinal), ct));
+                    encrypted.AsSpan().CopyTo(dst.Span);
+                    return new(request, encrypted.Length);
+                }, liveRead.Token);
+                Assert.Equal(sequentialEmptyReplacement.Length, reader.Length);
+                using var sha = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+                byte[] window = new byte[64 * 1024];
+                long total = 0;
+                while (total < reader.Length)
+                {
+                    int count = await reader.ReadAsync(total, window);
+                    Assert.True(count > 0);
+                    sha.AppendData(window.AsSpan(0, count));
+                    total += count;
+                }
+                var digest = sha.GetHashAndReset();
+                Assert.Equal(sequentialEmptyReplacement.Length, total);
+                Assert.Equal(SHA256.HashData(sequentialEmptyReplacement), digest);
+                Assert.Equal(5L, (await db.V8VolumeAuthorities.AsNoTracking().SingleAsync()).CatalogRevision);
+                Console.WriteLine($"V8_STOPPED_CREDIT_SAVED_{(pg ? "PG" : "SQLITE")} BYTES={total} FULL_SHA={Convert.ToHexString(digest)} REVISION=5");
+            }
 
             async Task ReadFileAsync(string name, byte[] clear, long contentGeneration)
             {
@@ -872,7 +910,12 @@ public sealed partial class V8SignedNamespaceRestoreTests
                 : await CaptureAndRestoreSqlitePairAsync("seq_credit_recorded", 4);
             await using var creditedRestore = Open("seq_credit_recorded");
             await OpenPairAsync(creditedRestore, creditedObjects, g2, 2);
-            var next = admissionOnly with { SaveId = Guid.NewGuid() };
+            // Use the released slot to replace a different signed G1 named file
+            // through the existing real sequential publisher, not an extra
+            // synthetic admission or a new public route.
+            var next = new V8SequentialReservation(new(empty, 2), Guid.NewGuid(), admissionOnly.Length,
+                V8SequentialSavePreparation.PlainChunkLimit);
+            byte[] replacement = Enumerable.Range(0, (int)next.Length).Select(i => (byte)(i * 29 + 17)).ToArray();
             await using (var live = Open("src"))
             {
                 var persisted = await creditedRestore.Set<V8SequentialAdmissionRecord>().AsNoTracking()
@@ -900,15 +943,38 @@ public sealed partial class V8SignedNamespaceRestoreTests
                 Assert.False(await srcObjects.ExistsAsync(V8SequentialStagingService.ObjectKey(next, 0)));
                 Assert.False(await srcObjects.ExistsAsync(V8SequentialStagingService.ObjectKey(next, 1)));
                 Assert.True(await srcObjects.ExistsAsync(stagedKey));
-                Assert.Equal(V8OfflineSequentialAbandonment.Result.Certified,
-                    await V8OfflineSequentialAbandonment.CertifyAsync(live, restoredPrior, priorObjects, priorCut,
-                        liveCut, pin, next, true));
                 await Assert.ThrowsAsync<InvalidDataException>(() => staging.CreateAsync(next with { SaveId = Guid.NewGuid() }));
             }
-            var finalObjects = pg ? await CaptureAndRestorePostgreSqlPairAsyncForFixture("seq_credit_used", 4)
-                : await CaptureAndRestoreSqlitePairAsync("seq_credit_used", 4);
+            var transport = new StoppedCreditFixtureTransport(() => Open("src"), srcObjects, owner, pin, next);
+            using (var newSource = new MemoryStream(replacement, writable: false))
+            {
+                var published = await V8SequentialSavePreparation.SaveAsync(next, newSource, group, pin,
+                    phrase, enrollment.Salt, 1, transport);
+                Assert.Equal(next.Target, published.Published);
+                Assert.Equal(2, transport.PublishAttempts);
+            }
+            await using (var source = Open("src"))
+            {
+                Assert.Equal(5L, (await source.V8VolumeAuthorities.AsNoTracking().SingleAsync()).CatalogRevision);
+                Assert.Equal(4, await source.Set<V8SaveOperationReceipt>().CountAsync());
+                Assert.Equal(4, await source.Set<V8SequentialOrdinalRecord>().CountAsync());
+                Assert.True(await srcObjects.ExistsAsync(stagedKey));
+                Assert.False(await srcObjects.ExistsAsync(absentKey));
+                var historical = await source.Set<V8SequentialAdmissionRecord>().AsNoTracking()
+                    .SingleAsync(a => a.SaveId == admissionOnly.SaveId);
+                Assert.Equal(4L, historical.AdmissionOnlyCreditCatalogRevision);
+                Assert.Equal(1_048_685L, historical.ReservedCiphertextBytes);
+                Assert.NotNull((await source.Set<V8SequentialAdmissionRecord>().AsNoTracking()
+                    .SingleAsync(a => a.SaveId == next.SaveId)).ReadyCommitSha256);
+            }
+            var publishedCut = liveCut with { CatalogRevision = 5 };
+            var finalObjects = pg ? await CaptureAndRestorePostgreSqlPairAsyncForFixture("seq_credit_used", 5)
+                : await CaptureAndRestoreSqlitePairAsync("seq_credit_used", 5);
             await using var finalRestore = Open("seq_credit_used");
-            await OpenPairAsync(finalRestore, finalObjects, g2, 2);
+            await OpenPairAsync(finalRestore, finalObjects, g2, 2, sequentialEmptyReplacement: replacement);
+            // The independently restored previous cut remains on both originals.
+            await OpenPairAsync(creditedRestore, creditedObjects, g2, 2);
+            await OpenPairAsync(restoredPrior, priorObjects, g1, 1);
             await using (var live = Open("src"))
             {
                 var rows = await finalRestore.Set<V8SequentialAdmissionRecord>().AsNoTracking().ToArrayAsync();
@@ -917,15 +983,17 @@ public sealed partial class V8SignedNamespaceRestoreTests
                 Assert.Equal(3_145_974L, rows.Where(a => a.AdmissionOnlyCreditCatalogRevision == null)
                     .Sum(a => a.ReservedCiphertextBytes));
                 Assert.Equal(4_194_659L, rows.Sum(a => a.ReservedCiphertextBytes));
-                Assert.Equal(3, await finalRestore.Set<V8SaveOperationReceipt>().CountAsync());
-                Assert.Equal(2, await finalRestore.Set<V8SequentialOrdinalRecord>().CountAsync());
+                Assert.Equal(4, await finalRestore.Set<V8SaveOperationReceipt>().CountAsync());
+                Assert.Equal(4, await finalRestore.Set<V8SequentialOrdinalRecord>().CountAsync());
+                Assert.NotNull(rows.Single(a => a.SaveId == next.SaveId).ReadyCommitSha256);
+                Assert.NotNull(rows.Single(a => a.SaveId == admissionOnly.SaveId).AdmissionOnlyCreditPriorSetSha256);
                 var staging = new V8SequentialStagingService(live, srcObjects, owner);
                 await Assert.ThrowsAsync<InvalidDataException>(() => staging.CreateAfterStoppedAdmissionOnlyCreditAsync(
                     next with { SaveId = Guid.NewGuid() }, admissionOnly, restoredPrior, priorObjects, priorCut,
-                    finalRestore, finalObjects, liveCut, pin, true, true));
+                    finalRestore, finalObjects, publishedCut, pin, true, true));
                 Console.WriteLine($"V8_STOPPED_CREDIT_USED_{(pg ? "PG" : "SQLITE")} RETAINED=3 CHARGED=2 CHARGED_BYTES=3145974 HISTORICAL_BYTES=4194659 FRESH_RESTORE_MATCH");
             }
-            Console.WriteLine($"SEQUENTIAL_NONREADY_STOPPED_PAIRED_SHA old={Convert.ToHexString(SHA256.HashData(g1))} current={Convert.ToHexString(SHA256.HashData(g2))} receiptCount=3 stagedObjectRetained");
+            Console.WriteLine($"SEQUENTIAL_NONREADY_STOPPED_PAIRED_SHA old={Convert.ToHexString(SHA256.HashData(g1))} current={Convert.ToHexString(SHA256.HashData(g2))} receiptCount=4 stagedObjectRetained");
         }
 
         async Task<LocalStorageProvider> CaptureAndRestoreSqlitePairAsync(string phase, long revision)
@@ -991,6 +1059,59 @@ public sealed partial class V8SignedNamespaceRestoreTests
             Assert.True(process.ExitCode == 0, "Disposable PostgreSQL backup/restore command failed.");
         }
     }
+    // Positive synthetic saved-file transport uses the existing private staging,
+    // verification, and publication implementations in fresh actual DB contexts.
+    private sealed class StoppedCreditFixtureTransport(Func<AppDbContext> open, IStorageProvider objects,
+        string owner, V8SlotSignerPin pin, V8SequentialReservation admitted) : IV8SequentialSaveTransport
+    {
+        internal int PublishAttempts;
+
+        public async Task BeginAsync(V8SequentialReservation request, CancellationToken ct)
+        {
+            Assert.Equal(admitted, request);
+            await using var db = open();
+            // The default path accepts only an exact replay of this existing
+            // reservation; it does not admit another reservation on credit.
+            await new V8SequentialStagingService(db, objects, owner).CreateAsync(request, ct);
+        }
+
+        public async Task<V8SequentialStageReceipt> StageAsync(V8SequentialReservation request,
+            V8SequentialObject item, ReadOnlyMemory<byte> payload, CancellationToken ct)
+        {
+            Assert.Equal(admitted, request);
+            await using var db = open();
+            Assert.NotNull(await new V8FileDescriptorStore(db).ReadCommittedOwnAsync(
+                request.Target.File, owner, request.PreviousGeneration, ct));
+            Assert.Null(await new V8SequentialCommittedReadService(db).DescribeNamedOwnAsync(request.Target, pin, ct));
+            return await new V8SequentialStagingService(db, objects, owner).StageAsync(request, item, payload, ct);
+        }
+
+        public async Task<V8SequentialCommitReceipt> CommitAsync(V8SequentialCommitIntent intent, CancellationToken ct)
+        {
+            Assert.Equal(admitted, intent.Reservation);
+            if (PublishAttempts++ == 0)
+            {
+                await using (var ready = open())
+                    await new V8SequentialStagingService(ready, objects, owner).VerifyAndMarkReadyAsync(intent, ct);
+                await using (var before = open())
+                {
+                    Assert.NotNull(await new V8FileDescriptorStore(before).ReadCommittedOwnAsync(
+                        admitted.Target.File, owner, admitted.PreviousGeneration, ct));
+                    Assert.Null(await new V8SequentialCommittedReadService(before).DescribeNamedOwnAsync(admitted.Target, pin, ct));
+                    Assert.Equal(4L, (await before.V8VolumeAuthorities.AsNoTracking().SingleAsync(ct)).CatalogRevision);
+                    Assert.Equal(3, await before.Set<V8SaveOperationReceipt>().CountAsync(ct));
+                }
+                await using var published = open();
+                await new V8SequentialCommittedStore(published, owner).PublishNamedReplacementAsync(intent, ct);
+                // Exercise the existing exact-operation retry after an
+                // otherwise successful publication without its acknowledgement.
+                throw new V8SequentialUnknownResultException();
+            }
+            await using var replay = open();
+            return await new V8SequentialCommittedStore(replay, owner).PublishNamedReplacementAsync(intent, ct);
+        }
+    }
+
     private sealed class UnlinkFixtureTransactionAborted : IOException { }
 
     private sealed class AbortTombstoneCommit : SaveChangesInterceptor
