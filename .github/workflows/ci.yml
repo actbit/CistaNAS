@@ -298,6 +298,8 @@ jobs:
           grep -F 'V8_STOPPED_INVENTORY_PG PRESENT=1 BOUND_ABSENT=1 UNSTAGED_ABSENT=1' artifacts/test-results/stopped-inventory-pg.trx
           grep -E 'V8_STOPPED_REFERENCE_SET_PG MATCHED [0-9A-F]{64}' artifacts/test-results/stopped-inventory-pg.trx
           grep -E 'V8_STOPPED_REFERENCE_SET_SQLITE MATCHED [0-9A-F]{64}' artifacts/test-results/storage.trx
+          grep -E 'V8_STOPPED_ALL_ABSENT_PG ORDINALS=2 RESERVED=[0-9]+ NO_OBJECT_PUT' artifacts/test-results/stopped-inventory-pg.trx
+          grep -E 'V8_STOPPED_ALL_ABSENT_SQLITE ORDINALS=2 RESERVED=[0-9]+ NO_OBJECT_PUT' artifacts/test-results/storage.trx
       - name: Container diagnostics
         if: failure()
         run: docker ps --all
