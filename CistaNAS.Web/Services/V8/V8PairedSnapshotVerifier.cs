@@ -1,4 +1,6 @@
+using System.Buffers.Binary;
 using System.Security.Cryptography;
+using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using CistaNAS.Shared.Crypto.V8;
@@ -16,6 +18,8 @@ internal sealed record V8PairedSnapshotReport(long CatalogRevision, int Files, i
     internal int NamedFiles { get; init; }
     internal int RootFileRenames { get; init; }
     internal int TerminalUnlinks { get; init; }
+    // Exact set of verified current ciphertext references, not a database identity or retention certificate.
+    internal string? ReferencedCiphertextSetSha256 { get; init; }
 }
 
 /// <summary>Checks a single already isolated, quiesced restored V8 pair. Does not establish
@@ -323,6 +327,10 @@ internal static class V8PairedSnapshotVerifier
         }
 
         ct.ThrowIfCancellationRequested();
+        string? referenceSetDigest = pinnedOwner is null ? null : ComputeReferenceSetDigest(objects);
+        if (referenceSetDigest is not null && !await V8OfflineSequentialAbandonment.VerifyAbsenceObservationsAtCurrentCutAsync(
+                db, expected, referenceSetDigest, ct))
+            throw new SnapshotRejection("V8 snapshot absence observation does not bind its exact current reference set.");
         return new(expected.CatalogRevision, files.Count, receipts.Count, objects.Count, bytes)
         {
             ImmutableRootDirectories = directories,
@@ -330,7 +338,34 @@ internal static class V8PairedSnapshotVerifier
             NamedFiles = pinnedOwner is null ? 0 : files.Count(f => f.InitialNameSaveId != null),
             RootFileRenames = changes,
             TerminalUnlinks = unlinks,
+            ReferencedCiphertextSetSha256 = referenceSetDigest,
         };
+    }
+
+    // Canonical, bounded reference inventory independent of DB ordering and provider paths.
+    // Frame the UTF-8 key and the ciphertext length before the exact 32-byte SHA.
+    internal static string ComputeReferenceSetDigest(List<(string Key, int Length, byte[] Sha256)> objects)
+    {
+        using var digest = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+        digest.AppendData("CistaNAS/v8/paired-current-reference-set/v1"u8);
+        Span<byte> number = stackalloc byte[4];
+        BinaryPrimitives.WriteInt32BigEndian(number, objects.Count);
+        digest.AppendData(number);
+        string? previous = null;
+        foreach (var entry in objects.OrderBy(x => x.Key, StringComparer.Ordinal))
+        {
+            if (string.Equals(previous, entry.Key, StringComparison.Ordinal) || entry.Sha256.Length != 32)
+                throw new SnapshotRejection("V8 snapshot contains duplicate or malformed ciphertext references.");
+            previous = entry.Key;
+            byte[] key = Encoding.UTF8.GetBytes(entry.Key);
+            BinaryPrimitives.WriteInt32BigEndian(number, key.Length);
+            digest.AppendData(number);
+            digest.AppendData(key);
+            BinaryPrimitives.WriteInt32BigEndian(number, entry.Length);
+            digest.AppendData(number);
+            digest.AppendData(entry.Sha256);
+        }
+        return Convert.ToHexString(digest.GetHashAndReset());
     }
 
     // Immutable root directories and one child directory level only. A renamed file's initial anchor and new

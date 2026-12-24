@@ -65,7 +65,7 @@ internal static class V8LinuxPackagedReadOnlySession
             // Observation is managed-side only; no exception can cross the native callback.
             attachedObservation?.Invoke();
             lifetime.Token.ThrowIfCancellationRequested();
-            await mounted(lifetime.Token).ConfigureAwait(false);
+            await ObserveMountedAsync(worker, mounted, lifetime).ConfigureAwait(false);
         }
         finally
         {
@@ -75,6 +75,29 @@ internal static class V8LinuxPackagedReadOnlySession
             if (await worker.ConfigureAwait(false) != 0)
                 throw new IOException("The qualified V8 native session did not exit normally.");
         }
+    }
+
+    // An external unmount or native-loop failure can end the worker without cancelling the
+    // login or UI request. Stop the managed mount consumer before releasing native resources.
+    internal static async Task ObserveMountedAsync(Task<int> worker, Func<CancellationToken, Task> mounted,
+        CancellationTokenSource lifetime)
+    {
+        lifetime.Token.ThrowIfCancellationRequested();
+        if (worker.IsCompleted)
+            throw new IOException("The native V8 session ended before application use.");
+
+        Task consumer = mounted(lifetime.Token);
+        if (await Task.WhenAny(consumer, worker).ConfigureAwait(false) == worker && !consumer.IsCompleted)
+        {
+            bool expectedStop = lifetime.IsCancellationRequested;
+            lifetime.Cancel();
+            try { await consumer.ConfigureAwait(false); }
+            catch (OperationCanceledException) when (lifetime.IsCancellationRequested) { }
+            if (!expectedStop)
+                throw new IOException("The native V8 session ended while mounted.");
+            lifetime.Token.ThrowIfCancellationRequested();
+        }
+        await consumer.ConfigureAwait(false);
     }
 
     [DllImport("libc", EntryPoint = "eventfd")]

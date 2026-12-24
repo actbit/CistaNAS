@@ -118,6 +118,14 @@ public sealed partial class V8EnrollmentViewModel : SessionViewModelBase
 
     /// <summary>Explicit local copy only; the callback receives only the existing public card.</summary>
     public Task CopyPublicCardAsync(Func<V8ContactIdentityCard, CancellationToken, Task<bool>> copy)
+        => UsePublicCardAsync(copy, "公開カードだけをコピーしました。", "クリップボードを利用できません。");
+
+    /// <summary>Explicit public fingerprint QR export; does not access passwords or the server.</summary>
+    public Task ExportPublicCardQrAsync(Func<V8ContactIdentityCard, CancellationToken, Task<bool>> export)
+        => UsePublicCardAsync(export, "署名指紋 QR を保存しました。", "QR の保存をキャンセルしました。");
+
+    private Task UsePublicCardAsync(Func<V8ContactIdentityCard, CancellationToken, Task<bool>> action,
+        string success, string unsuccessful)
         => RunSessionBusyAsync(async () =>
         {
             if (_scope is not { } scope || _publicCard is not { } card || !HasPublicCard) return;
@@ -125,11 +133,11 @@ public sealed partial class V8EnrollmentViewModel : SessionViewModelBase
             using var stop = CancellationTokenSource.CreateLinkedTokenSource(operation.Cancellation, scope.Cancellation);
             scope.EnsureCurrent();
             operation.EnsureCurrent();
-            bool copied = await copy(card, stop.Token);
+            bool completed = await action(card, stop.Token);
             operation.Commit(() =>
             {
                 scope.EnsureCurrent();
-                Status = copied ? "公開カードだけをコピーしました。" : "クリップボードを利用できません。";
+                Status = completed ? success : unsuccessful;
             });
         });
 

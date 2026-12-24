@@ -645,6 +645,20 @@ namespace CistaNAS.Web.Migrations.Sqlite.Migrations
                     b.Property<long?>("AbandonedPriorRevision")
                         .HasColumnType("INTEGER");
 
+                    b.Property<long?>("AbsenceObservedCatalogRevision")
+                        .HasColumnType("INTEGER");
+
+                    b.Property<byte[]>("AbsenceObservedReferenceSetSha256")
+                        .HasMaxLength(32)
+                        .HasColumnType("BLOB");
+
+                    b.Property<long?>("AdmissionOnlyCreditCatalogRevision")
+                        .HasColumnType("INTEGER");
+
+                    b.Property<byte[]>("AdmissionOnlyCreditPriorSetSha256")
+                        .HasMaxLength(32)
+                        .HasColumnType("BLOB");
+
                     b.Property<long>("ExpectedGeneration")
                         .HasColumnType("INTEGER");
 
@@ -674,6 +688,10 @@ namespace CistaNAS.Web.Migrations.Sqlite.Migrations
                     b.ToTable("V8SequentialAdmissions", null, t =>
                         {
                             t.HasCheckConstraint("CK_V8SequentialAdmissions_Abandonment", "(\"AbandonedCatalogRevision\" IS NULL AND \"AbandonedPriorRevision\" IS NULL) OR (\"AbandonedCatalogRevision\" IS NOT NULL AND \"AbandonedPriorRevision\" IS NOT NULL AND \"AbandonedPriorRevision\" >= 0 AND \"AbandonedPriorRevision\" <= \"AbandonedCatalogRevision\" AND \"ReadyCommitSha256\" IS NULL)");
+
+                            t.HasCheckConstraint("CK_V8SequentialAdmissions_AbsenceObservation", "(\"AbsenceObservedCatalogRevision\" IS NULL AND \"AbsenceObservedReferenceSetSha256\" IS NULL) OR (\"AbsenceObservedCatalogRevision\" IS NOT NULL AND \"AbsenceObservedReferenceSetSha256\" IS NOT NULL AND length(\"AbsenceObservedReferenceSetSha256\") = 32 AND \"AbandonedCatalogRevision\" IS NOT NULL AND \"AbsenceObservedCatalogRevision\" >= \"AbandonedCatalogRevision\" AND \"ReadyCommitSha256\" IS NULL)");
+
+                            t.HasCheckConstraint("CK_V8SequentialAdmissions_AdmissionOnlyCredit", "(\"AdmissionOnlyCreditCatalogRevision\" IS NULL AND \"AdmissionOnlyCreditPriorSetSha256\" IS NULL) OR (\"AdmissionOnlyCreditCatalogRevision\" IS NOT NULL AND \"AdmissionOnlyCreditPriorSetSha256\" IS NOT NULL AND length(\"AdmissionOnlyCreditPriorSetSha256\") = 32 AND \"AbsenceObservedCatalogRevision\" IS NOT NULL AND \"AbsenceObservedReferenceSetSha256\" IS NOT NULL AND \"AdmissionOnlyCreditCatalogRevision\" = \"AbsenceObservedCatalogRevision\" AND \"ReadyCommitSha256\" IS NULL)");
 
                             t.HasCheckConstraint("CK_V8SequentialAdmissions_Length", "\"ExpectedPlaintextLength\" BETWEEN 0 AND 16777216 AND \"ReservedCiphertextBytes\" BETWEEN 44 AND 16777680");
 

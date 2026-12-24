@@ -2,6 +2,10 @@ using System.Security.Cryptography;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using CistaNAS.Web.Configuration;
+using CistaNAS.Shared.Crypto.V8;
+using CistaNAS.Web.Identity;
+using CistaNAS.Web.Services.V8;
+using Microsoft.EntityFrameworkCore;
 using CistaNAS.Web.Services;
 using CistaNAS.Web.Storage;
 using Microsoft.Data.Sqlite;
@@ -13,6 +17,92 @@ namespace CistaNAS.Tests;
 
 public sealed class AutoBackupServiceTests
 {
+    [Theory]
+    [InlineData("v8/objects/fixture/retained")]
+    [InlineData("v8/sequential-objects/fixture/retained")]
+    public async Task RunOnce_RefusesUnpairedV8ObjectsWithoutPruningPreviousSnapshot(string v8Key)
+    {
+        string root = CreateTempDirectory();
+        try
+        {
+            string data = Path.Combine(root, "data"), backups = Path.Combine(root, "backups");
+            var storage = new LocalStorageProvider(data);
+            using var provider = new ServiceCollection().BuildServiceProvider();
+            using var backup = new AutoBackupService(storage, Options.Create(new CistaNasOptions
+            {
+                DataRoot = data, Storage = new StorageOptions { Provider = "local" },
+                Backup = new BackupOptions { Enabled = true, DestinationPath = backups, IncludeDatabase = false, RetentionCount = 1 },
+            }), provider, NullLogger<AutoBackupService>.Instance);
+            byte[] legacy = "fixture legacy backup"u8.ToArray(), retained = "generated opaque test bytes"u8.ToArray();
+            await storage.WriteAtomicAsync("marker.txt", new MemoryStream(legacy));
+            var first = await backup.RunOnceAsync();
+            string previous = Assert.Single(Directory.GetDirectories(backups));
+            byte[] manifest = await File.ReadAllBytesAsync(Path.Combine(previous, "manifest.json"));
+            await storage.WriteAtomicAsync(v8Key, new MemoryStream(retained));
+            var failure = await Assert.ThrowsAnyAsync<InvalidOperationException>(() => backup.RunOnceAsync());
+            Assert.Contains("V8", failure.Message);
+            var status = backup.GetStatus();
+            Assert.Equal(first.LastSuccessfulBackupAt, status.LastSuccessfulBackupAt);
+            Assert.Equal(1, status.SnapshotCount);
+            Assert.Equal(1, status.ConsecutiveFailures);
+            Assert.Contains("V8", status.LastError);
+            Assert.Equal(previous, Assert.Single(Directory.GetDirectories(backups)));
+            Assert.Equal(manifest, await File.ReadAllBytesAsync(Path.Combine(previous, "manifest.json")));
+            Assert.Equal(legacy, await File.ReadAllBytesAsync(Path.Combine(previous, "objects", "marker.txt")));
+            Assert.Equal(retained, await storage.ReadAsync(v8Key));
+        }
+        finally { DeleteDirectory(root); }
+    }
+
+    [Fact]
+    public async Task RunOnce_RefusesUnpairedV8AuthorityBeforeAnyObjectExists()
+    {
+        string root = CreateTempDirectory();
+        try
+        {
+            string data = Path.Combine(root, "data"), backups = Path.Combine(root, "backups");
+            var storage = new LocalStorageProvider(data);
+            await storage.WriteAtomicAsync("marker.txt", new MemoryStream("legacy fixture"u8.ToArray()));
+            using var provider = new ServiceCollection().AddDbContext<AppDbContext>(o =>
+                o.UseSqlite($"Data Source={Path.Combine(data, "cista.db")};Pooling=False",
+                    m => m.MigrationsAssembly("CistaNAS.Web.Migrations.Sqlite"))).BuildServiceProvider();
+            const string owner = "backup-guard-fixture-owner";
+            Guid deployment = Guid.NewGuid(), volume = Guid.NewGuid();
+            await using (var setup = provider.CreateAsyncScope())
+            {
+                var db = setup.ServiceProvider.GetRequiredService<AppDbContext>();
+                await db.Database.MigrateAsync();
+                db.Users.Add(new() { Id = owner, UserName = owner, NormalizedUserName = owner.ToUpperInvariant() });
+                await db.SaveChangesAsync();
+            }
+            using var backup = new AutoBackupService(storage, Options.Create(new CistaNasOptions
+            {
+                DataRoot = data, Storage = new StorageOptions { Provider = "local" },
+                Database = new DatabaseOptions { Provider = "sqlite", ConnectionString = Path.Combine(data, "cista.db") },
+                Backup = new BackupOptions { Enabled = true, DestinationPath = backups, IncludeDatabase = false, RetentionCount = 1 },
+            }), provider, NullLogger<AutoBackupService>.Instance);
+            var first = await backup.RunOnceAsync();
+            string previous = Assert.Single(Directory.GetDirectories(backups));
+            var wrap = new V8OwnerPasswordWrap("password", new("argon2id", 600_000, 65_536, 4, 4, new byte[16]),
+                new("aes-256-gcm", new byte[12], new byte[32], new byte[16]));
+            await using (var setup = provider.CreateAsyncScope())
+            {
+                var db = setup.ServiceProvider.GetRequiredService<AppDbContext>();
+                Assert.Equal(V8BootstrapResult.Created, await new V8VolumeBootstrap(db).CreateAsync(deployment, owner, volume, wrap));
+            }
+            Assert.Empty(await storage.ListAsync("v8/"));
+            await Assert.ThrowsAnyAsync<InvalidOperationException>(() => backup.RunOnceAsync());
+            var status = backup.GetStatus();
+            Assert.Equal(first.LastSuccessfulBackupAt, status.LastSuccessfulBackupAt);
+            Assert.Contains("V8", status.LastError);
+            Assert.Equal(previous, Assert.Single(Directory.GetDirectories(backups)));
+            await using var verify = provider.CreateAsyncScope();
+            Assert.Single(await verify.ServiceProvider.GetRequiredService<AppDbContext>()
+                .V8VolumeAuthorities.AsNoTracking().ToArrayAsync());
+        }
+        finally { DeleteDirectory(root); }
+    }
+
     [Fact]
     public async Task RunOnce_CreatesVerifiedSnapshotIncludingSqliteBackup()
     {

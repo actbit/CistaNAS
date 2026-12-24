@@ -12,7 +12,7 @@ public sealed partial class V8SignedNamespaceRestoreTests
 {
     private delegate Task PgFixtureCommand(Stream? input, Stream? output, params string[] command);
     private static async Task<LocalStorageProvider> CaptureAndRestorePostgreSqlPairAsync(
-        DirectoryInfo root, LocalStorageProvider srcObjects, string phase, V8ExpectedSnapshot expected,
+        DirectoryInfo root, IStorageProvider srcObjects, string phase, V8ExpectedSnapshot expected,
         V8SlotSignerPin pin, Func<string, AppDbContext> open, PgFixtureCommand container,
         List<(string Dump, byte[] Sha256)> pgPublished)
     {
