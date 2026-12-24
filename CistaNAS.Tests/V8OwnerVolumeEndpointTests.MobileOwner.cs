@@ -162,9 +162,93 @@ public sealed partial class V8OwnerVolumeEndpointTests
         }
         finally { CryptographicOperations.ZeroMemory(readPassword); }
         Console.WriteLine("Mobile V8 owner file save: cancel, no early writes, commit-only retry, full byte readback.");
+        // Owner-side ordinary preview uses the same real HTTPS namespace and
+        // pinned descriptor/chunk reader, without needing a writer capability.
+        const string noteName = "mobile-owner-note.txt";
+        const string noteText = "V8 owner preview: generated local note.\n署名付きの内容";
+        byte[] note = System.Text.Encoding.UTF8.GetBytes(noteText);
+        byte[] ownerPassword = System.Text.Encoding.UTF8.GetBytes(password);
+        try
+        {
+            using var body = new MemoryStream(note, writable: false);
+            var noteDraft = await independent.PrepareNamedOwnerRootFileAsync(bound, volume,
+                noteName, body, note.Length, ownerPassword, communicationPassword, CancellationToken.None);
+            await independent.BeginOwnerFileSaveAsync(bound, noteDraft);
+            for (int ordinal = 0; ordinal < noteDraft.ChunkCount; ordinal++)
+                await independent.StageOwnerFileChunkAsync(bound, noteDraft, ordinal);
+            Assert.Equal(1L, (await independent.CommitOwnerFileSaveAsync(bound, noteDraft)).Generation);
+
+            observed.HideSaveCapability = true;
+            vm.FilePassword = password;
+            await vm.ListExistingFilesCommand.ExecuteAsync(null);
+            Assert.Empty(vm.FilePassword);
+            var noteChoice = Assert.Single(vm.ExistingFiles.Where(x => x.Path == noteName));
+            var largeChoice = Assert.Single(vm.ExistingFiles.Where(x => x.Path == selectedName));
+            Assert.Equal(1, noteChoice.Scope.ContentGeneration);
+            vm.SelectedExistingFile = largeChoice;
+            vm.OwnerPreviewPassword = password;
+            await vm.OpenOwnerPreviewCommand.ExecuteAsync(null);
+            Assert.False(vm.HasOwnerPreview);
+            Assert.Contains("64 KiB", vm.OwnerPreviewStatus);
+            Assert.Empty(vm.OwnerPreviewPassword);
+
+            vm.SelectedExistingFile = noteChoice;
+            vm.OwnerPreviewPassword = password;
+            await vm.OpenOwnerPreviewCommand.ExecuteAsync(null);
+            Assert.True(vm.HasOwnerPreview, vm.OwnerPreviewStatus);
+            Assert.Equal(noteText, vm.OwnerPreview);
+            Assert.Equal(SHA256.HashData(note), SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(vm.OwnerPreview)));
+            Assert.Empty(vm.OwnerPreviewPassword);
+            vm.ClearOwnerPreviewCommand.Execute(null);
+            Assert.False(vm.HasOwnerPreview);
+            Assert.Empty(vm.OwnerPreview);
+
+            vm.OwnerPreviewPassword = password;
+            await vm.OpenOwnerPreviewCommand.ExecuteAsync(null);
+            Assert.True(vm.HasOwnerPreview, vm.OwnerPreviewStatus);
+            vm.SelectedExistingFile = largeChoice;
+            Assert.False(vm.HasOwnerPreview);
+            Assert.Empty(vm.OwnerPreview);
+            vm.SelectedExistingFile = noteChoice;
+
+            // An ordinary save in a separate client creates a new generation.
+            // The old selection must not silently follow it.
+            byte[] latest = "generated second owner note"u8.ToArray();
+            using var latestBody = new MemoryStream(latest, writable: false);
+            var replacement = await independent.PrepareOwnerFileFromStreamAsync(bound, volume, noteDraft.File,
+                Guid.NewGuid(), 1, latestBody, latest.Length, ownerPassword, CancellationToken.None);
+            replacement = independent.SignPreparedOwnerFileSave(bound, replacement, communicationPassword, CancellationToken.None);
+            await independent.BeginOwnerFileSaveAsync(bound, replacement);
+            for (int ordinal = 0; ordinal < replacement.ChunkCount; ordinal++)
+                await independent.StageOwnerFileChunkAsync(bound, replacement, ordinal);
+            Assert.Equal(2L, (await independent.CommitOwnerFileSaveAsync(bound, replacement)).Generation);
+            vm.OwnerPreviewPassword = password;
+            await vm.OpenOwnerPreviewCommand.ExecuteAsync(null);
+            Assert.False(vm.HasOwnerPreview);
+            Assert.Empty(vm.OwnerPreview);
+            Assert.Contains("一覧を再取得", vm.OwnerPreviewStatus);
+            vm.FilePassword = password;
+            await vm.ListExistingFilesCommand.ExecuteAsync(null);
+            vm.SelectedExistingFile = Assert.Single(vm.ExistingFiles.Where(x => x.Path == noteName));
+            Assert.Equal(2L, vm.SelectedExistingFile.Scope.ContentGeneration);
+            vm.OwnerPreviewPassword = password;
+            await vm.OpenOwnerPreviewCommand.ExecuteAsync(null);
+            Assert.True(vm.HasOwnerPreview, vm.OwnerPreviewStatus);
+            Assert.Equal("generated second owner note", vm.OwnerPreview);
+            Assert.Equal((1, 2, 2), (observed.Admissions, observed.Chunks, observed.Commits));
+            Console.WriteLine($"V8_MOBILE_OWNER_TEXT_PREVIEW_HTTPS FULL_SHA {Convert.ToHexString(SHA256.HashData(latest))} GENERATION=2 NO_PREVIEW_WRITES");
+        }
+        finally
+        {
+            CryptographicOperations.ZeroMemory(ownerPassword);
+            observed.HideSaveCapability = false;
+        }
         await VerifyZeroLengthOwnerFileAsync(independent, bound, volume, password, independentFiles);
         mobile.Navigation.NavigateToRoot(new ConnectViewModel(mobile));
         Assert.Empty(vm.FileStatus);
+        Assert.False(vm.HasOwnerPreview);
+        Assert.Empty(vm.OwnerPreview);
+        Assert.Empty(vm.OwnerPreviewPassword);
         Assert.Empty(vm.VolumeIds);
         Assert.Empty(vm.Fingerprint);
         Assert.Null(vm.SelectedId);
@@ -245,7 +329,8 @@ public sealed partial class V8OwnerVolumeEndpointTests
         {
             var path = request.RequestUri?.AbsolutePath;
             if (HideSaveCapability && request.Method == HttpMethod.Head
-                && path?.EndsWith("/named-file-save-capability", StringComparison.Ordinal) == true)
+                && (path?.EndsWith("/named-file-save-capability", StringComparison.Ordinal) == true
+                    || path?.EndsWith("/signed-file-save-capability", StringComparison.Ordinal) == true))
                 return new HttpResponseMessage(HttpStatusCode.NotFound);
             if (path?.Contains("/named-saves/", StringComparison.Ordinal) == true)
             {
