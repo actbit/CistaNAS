@@ -1,5 +1,5 @@
 using System.ComponentModel;
-using Android.App;
+using Application = Android.App.Application;
 using Avalonia;
 using Avalonia.Media.Imaging;
 using Avalonia.Threading;
