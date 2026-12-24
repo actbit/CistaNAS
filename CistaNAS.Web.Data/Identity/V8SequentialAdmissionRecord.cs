@@ -20,6 +20,10 @@ public sealed class V8SequentialAdmissionRecord
     // non-ready reservation unpublished. Neither bytes nor capacity are reclaimed.
     public long? AbandonedCatalogRevision { get; set; }
     public long? AbandonedPriorRevision { get; set; }
+    // Stopped, independently verified admission-only absence observation.
+    // This is not a retention certificate or reservation credit.
+    public long? AbsenceObservedCatalogRevision { get; set; }
+    public byte[]? AbsenceObservedReferenceSetSha256 { get; set; }
     public V8VolumeAuthorityRecord Volume { get; set; } = null!;
 
     internal static void Configure(ModelBuilder builder)
@@ -35,6 +39,11 @@ public sealed class V8SequentialAdmissionRecord
                     + "(\"AbandonedCatalogRevision\" IS NOT NULL AND \"AbandonedPriorRevision\" IS NOT NULL "
                     + "AND \"AbandonedPriorRevision\" >= 0 AND \"AbandonedPriorRevision\" <= \"AbandonedCatalogRevision\" "
                     + "AND \"ReadyCommitSha256\" IS NULL)");
+                table.HasCheckConstraint("CK_V8SequentialAdmissions_AbsenceObservation",
+                    "(\"AbsenceObservedCatalogRevision\" IS NULL AND \"AbsenceObservedReferenceSetSha256\" IS NULL) OR "
+                    + "(\"AbsenceObservedCatalogRevision\" IS NOT NULL AND \"AbsenceObservedReferenceSetSha256\" IS NOT NULL "
+                    + "AND length(\"AbsenceObservedReferenceSetSha256\") = 32 AND \"AbandonedCatalogRevision\" IS NOT NULL "
+                    + "AND \"AbsenceObservedCatalogRevision\" >= \"AbandonedCatalogRevision\" AND \"ReadyCommitSha256\" IS NULL)");
                 table.HasCheckConstraint("CK_V8SequentialAdmissions_Length",
                     "\"ExpectedPlaintextLength\" BETWEEN 0 AND 16777216 AND \"ReservedCiphertextBytes\" BETWEEN 44 AND 16777680");
             });
@@ -43,6 +52,7 @@ public sealed class V8SequentialAdmissionRecord
                 .OnDelete(DeleteBehavior.Restrict);
             row.Property(r => r.OwnerId).IsRequired().HasMaxLength(256);
             row.Property(r => r.ReadyCommitSha256).HasMaxLength(32);
+            row.Property(r => r.AbsenceObservedReferenceSetSha256).HasMaxLength(32);
         });
         builder.Entity<V8SequentialOrdinalRecord>(row =>
         {
