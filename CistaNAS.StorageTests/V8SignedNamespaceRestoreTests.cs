@@ -35,6 +35,7 @@ public sealed partial class V8SignedNamespaceRestoreTests
     [V8PairedPostgreSqlFact] public Task PostgreSqlSignedPairRestoresFullFileAndEmptyName() => RunAsync(true);
 
     [Fact] public Task SqliteStoppedSequentialAbandonmentPreservesPairs() => RunAsync(false, true);
+    [Fact] public Task SqliteStoppedPairIncludesEveryIndependentlyPinnedVolume() => RunAsync(false, checkMultipleVolumes: true);
     [V8PairedPostgreSqlFact] public Task PostgreSqlStoppedSequentialAbandonmentPreservesPairs() => RunAsync(true, true);
 
     [Fact]
@@ -55,7 +56,7 @@ public sealed partial class V8SignedNamespaceRestoreTests
             [("fixture/a", 2, a), ("fixture/b", 4, b)]));
     }
 
-    private static async Task RunAsync(bool pg, bool checkStoppedAbandonment = false)
+    private static async Task RunAsync(bool pg, bool checkStoppedAbandonment = false, bool checkMultipleVolumes = false)
     {
         var root = Directory.CreateTempSubdirectory("qa-v8-signed-pair-");
         byte[] phrase = "synthetic fixture signed snapshot backup"u8.ToArray();
@@ -110,6 +111,11 @@ public sealed partial class V8SignedNamespaceRestoreTests
                     pin, phrase, enrollment.Salt, 1);
                 Assert.Equal(V8DescriptorWriteResult.Written, await new V8NamespaceDirectoryStore(source)
                     .CreateRootAsync(deployment, volume, 1, owner, mkdir));
+            }
+            if (checkMultipleVolumes)
+            {
+                await VerifyMultipleVolumesAsync();
+                return;
             }
             // No HTTP server, writer, maintenance job, or GC exists in this isolated capture.
             LocalStorageProvider firstObjects;
@@ -460,8 +466,10 @@ public sealed partial class V8SignedNamespaceRestoreTests
         }
 
         async Task<V8StagedObjectManifest> CommitAsync(AppDbContext db, V8FileDekContext file, long expected,
-            byte[] bytes, string? name, bool mustRefuseTombstone = false, Guid? parent = null, int? nameParentDepth = null)
+            byte[] bytes, string? name, bool mustRefuseTombstone = false, Guid? parent = null, int? nameParentDepth = null,
+            byte[]? volumeGroup = null)
         {
+            byte[] fileGroup = volumeGroup ?? group;
             const int chunkSize = 4096;
             Guid save = Guid.NewGuid();
             byte[] dekBytes = E2eeCrypto.GenerateMasterKey();
@@ -485,11 +493,11 @@ public sealed partial class V8SignedNamespaceRestoreTests
                 byte[] opaque = E2eeCrypto.EncryptChunk(JsonSerializer.SerializeToUtf8Bytes(layout), dekBytes,
                     int.MaxValue, [], false, algorithm: "chacha20-poly1305");
                 var signed = V8CommunicationIdentity.SignFileProof(phrase, enrollment.Salt, 1, deployment, pin, scope, opaque);
-                var named = name is null ? null : V8NamespaceRecords.Seal(name, group,
-                    new(deployment, volume, Guid.NewGuid(), parent, file.FileId, 1, 1, 1, save),
+                var named = name is null ? null : V8NamespaceRecords.Seal(name, fileGroup,
+                    new(deployment, file.VolumeId, Guid.NewGuid(), parent, file.FileId, 1, 1, 1, save),
                     pin, phrase, enrollment.Salt, 1);
                 var draft = new V8AdmissionPlan(file, save, expected, refs.Select(x => x.Length).ToArray(), opaque,
-                    V8FileDekRecords.Wrap(dekBytes, group, file), signed, named, nameParentDepth);
+                    V8FileDekRecords.Wrap(dekBytes, fileGroup, file), signed, named, nameParentDepth);
                 var staging = new V8AdmittedObjectStaging(new(db), new(db), srcObjects);
                 var admitted = await staging.BeginAsync(draft, owner);
                 if (mustRefuseTombstone)
@@ -506,6 +514,80 @@ public sealed partial class V8SignedNamespaceRestoreTests
                 return manifest;
             }
             finally { CryptographicOperations.ZeroMemory(dekBytes); }
+        }
+
+        async Task VerifyMultipleVolumesAsync()
+        {
+            Assert.False(pg);
+            Guid otherVolume = Guid.NewGuid();
+            var otherFile = new V8FileDekContext(deployment, otherVolume, Guid.NewGuid(), 1);
+            byte[] otherBytes = Enumerable.Range(0, 8193).Select(i => (byte)(i * 43 + 13)).ToArray();
+            byte[] otherGroup = RandomNumberGenerator.GetBytes(32);
+            try
+            {
+                await using (var source = Open("src"))
+                {
+                    var wrap = new V8OwnerPasswordWrap("password", new("argon2id", 600_000, 65_536, 4, 4, new byte[16]),
+                        new("aes-256-gcm", new byte[12], new byte[32], new byte[16]));
+                    Assert.Equal(V8BootstrapResult.Created,
+                        await new V8VolumeBootstrap(source).CreateAsync(deployment, owner, otherVolume, wrap));
+                    await CommitAsync(source, otherFile, 0, otherBytes, "other-volume.bin", volumeGroup: otherGroup);
+                }
+                // No active writer/provider or host exists. One actual database
+                // cut must name both independently pinned volume authorities.
+                var first = new V8QuiescedLocalPair.VolumeCut(new(deployment, volume, 1, 3), pin);
+                var second = new V8QuiescedLocalPair.VolumeCut(new(deployment, otherVolume, 1, 1), pin);
+                string sourceRoot = Path.Combine(root.FullName, "src");
+                string omitted = Path.Combine(root.FullName, "multi-omitted");
+                await Assert.ThrowsAsync<InvalidDataException>(() => V8QuiescedLocalPair.CopyManyAsync(
+                    SqlitePath("src"), sourceRoot, omitted, [first]));
+                Assert.False(Directory.Exists(omitted));
+                string wrong = Path.Combine(root.FullName, "multi-wrong-cut");
+                await Assert.ThrowsAsync<InvalidDataException>(() => V8QuiescedLocalPair.CopyManyAsync(
+                    SqlitePath("src"), sourceRoot, wrong, [first, second with { Expected = second.Expected with { CatalogRevision = 2 } }]));
+                Assert.False(Directory.Exists(wrong));
+                Assert.Empty(Directory.EnumerateDirectories(root.FullName, ".v8-pair-tmp-*"));
+                string captured = Path.Combine(root.FullName, "multi-captured");
+                string restored = Path.Combine(root.FullName, "multi-restored");
+                var capture = await V8QuiescedLocalPair.CopyManyAsync(SqlitePath("src"), sourceRoot,
+                    captured, [first, second]);
+                var recovery = await V8QuiescedLocalPair.CopyManyAsync(
+                    Path.Combine(captured, V8QuiescedLocalPair.DatabaseFile),
+                    Path.Combine(captured, V8QuiescedLocalPair.ObjectsDirectory), restored, [first, second]);
+                Assert.Equal(capture, recovery);
+                Assert.Equal(2, recovery.Length);
+                Assert.Equal(5, recovery.Sum(x => x.Report.Objects));
+                Assert.All(recovery, x => Assert.Equal(64, x.Report.ReferencedCiphertextSetSha256!.Length));
+                var objects = new LocalStorageProvider(Path.Combine(restored, V8QuiescedLocalPair.ObjectsDirectory));
+                Assert.Equal(5, (await objects.ListAsync()).Count);
+                await using var db = new AppDbContext(new DbContextOptionsBuilder<AppDbContext>()
+                    .UseSqlite($"Data Source={Path.Combine(restored, V8QuiescedLocalPair.DatabaseFile)};Mode=ReadOnly;Pooling=False").Options);
+                await OpenPairAsync(db, objects, g1, 1);
+                var snapshot = Assert.IsType<V8NamespaceSnapshot>(await new V8NamespaceReadService(db, objects)
+                    .ListAsync(deployment, otherVolume, 1, owner, null, default));
+                var listing = V8NamespaceProjection.Open(snapshot, deployment, otherVolume, 1, pin, enrollment.Card, otherGroup);
+                var entry = Assert.Single(listing.Entries);
+                Assert.Equal("other-volume.bin", entry.RelativePath);
+                var scope = Assert.IsType<V8PinnedReadScope>(entry.FileScope);
+                Assert.Equal(new V8PinnedReadScope(otherFile, 1), scope);
+                var descriptor = Assert.IsType<V8FileDescriptor>(await new V8FileDescriptorStore(db)
+                    .ReadCommittedOwnAsync(scope.File, owner, 1));
+                var manifest = descriptor.Manifest!;
+                var layout = V8ReadManifestCommitment.OpenVerifiedLayout(scope, entry.VerifiedMetadata!, descriptor.Dek,
+                    otherGroup, manifest.Chunks.Select(c => new V8PinnedChunkMetadata(c.Ordinal, 0, Convert.ToHexString(c.Sha256))).ToArray());
+                using var reader = V8PinnedFileReader.Open(scope, layout, otherGroup, async (request, dst, ct) =>
+                {
+                    byte[] encrypted = Assert.IsType<byte[]>(await objects.ReadAsync(manifest.Key(scope.File, request.Ordinal), ct));
+                    encrypted.AsSpan().CopyTo(dst.Span);
+                    return new(request, encrypted.Length);
+                }, liveRead.Token);
+                byte[] observed = new byte[otherBytes.Length];
+                Assert.Equal(otherBytes.Length, reader.Length);
+                Assert.Equal(otherBytes.Length, await reader.ReadAsync(0, observed));
+                Assert.Equal(SHA256.HashData(otherBytes), SHA256.HashData(observed));
+                Console.WriteLine($"V8_STOPPED_MULTI_SQLITE_PAIR VOLUMES=2 OBJECTS=5 FIRST_SHA={Convert.ToHexString(SHA256.HashData(g1))} SECOND_SHA={Convert.ToHexString(SHA256.HashData(observed))} MISSING_AND_WRONG_CUT_REFUSED");
+            }
+            finally { CryptographicOperations.ZeroMemory(otherGroup); }
         }
 
         async Task CopyObjectsAsync(LocalStorageProvider target,
