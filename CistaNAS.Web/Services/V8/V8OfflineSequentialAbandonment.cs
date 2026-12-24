@@ -233,6 +233,89 @@ internal static class V8OfflineSequentialAbandonment
         return ObservationResult.Observed;
     }
 
+    internal sealed record AdmissionOnlyCreditAssessment(Guid SaveId, long PriorRevision, long CurrentRevision,
+        string VerifiedPriorReferenceSetSha256, string VerifiedCurrentReferenceSetSha256,
+        int RetainedReservations, long RetainedCiphertextBytes, long CandidateCiphertextBytes)
+    {
+        // A preview of arithmetic only; historical records and the actual quota
+        // remain unchanged. This result must never authorize releasing a reservation.
+        internal int ProjectedCountAfterCredit => RetainedReservations - 1;
+        internal long ProjectedBytesAfterCredit => RetainedCiphertextBytes - CandidateCiphertextBytes;
+    }
+
+    /// <summary>Read-only accounting review for exactly one never-bound reservation.
+    /// Independently verify both the prior cut and a fresh post-observation current
+    /// cut while all writers and provider operations remain stopped. Retention is
+    /// an explicit operator prerequisite, not guaranteed by this method. No durable
+    /// credit, object modification, or admission quota change is performed.</summary>
+    internal static async Task<AdmissionOnlyCreditAssessment?> ReviewAdmissionOnlyCreditAsync(
+        AppDbContext live, IStorageProvider liveObjects,
+        AppDbContext independentlyRestoredPrior, IStorageProvider priorObjects, V8ExpectedSnapshot prior,
+        AppDbContext independentlyRestoredCurrent, IStorageProvider restoredObjects, V8ExpectedSnapshot current,
+        V8SlotSignerPin pin, V8SequentialReservation request, bool operatorConfirmedAllWritersStoppedAndProviderDrained,
+        bool operatorConfirmedBothBackupPairsRetained, CancellationToken ct = default)
+    {
+        if (!operatorConfirmedAllWritersStoppedAndProviderDrained || !operatorConfirmedBothBackupPairsRetained
+            || !DistinctIndependentDatabase(live, independentlyRestoredPrior)
+            || !DistinctIndependentDatabase(independentlyRestoredCurrent, independentlyRestoredPrior)
+            || prior.DeploymentId != current.DeploymentId || prior.VolumeId != current.VolumeId
+            || prior.KeyEpoch != current.KeyEpoch || prior.CatalogRevision > current.CatalogRevision
+            || !DistinctProviders(liveObjects, priorObjects) || !DistinctProviders(restoredObjects, priorObjects))
+            return null;
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        deadline.CancelAfter(TimeSpan.FromMinutes(3));
+        var stop = deadline.Token;
+        var inventory = await InspectCertifiedAsync(live, liveObjects, independentlyRestoredCurrent,
+            restoredObjects, current, pin, request, operatorConfirmedAllWritersStoppedAndProviderDrained, stop);
+        if (inventory is null || !inventory.AllOrdinalsAbsent
+            || inventory.Ordinals.Any(o => o.State != InventoryState.UnstagedAbsent)) return null;
+        var file = request.Target.File;
+        var row = await V8SequentialCommitBinding.FindAdmissionAsync(live, file, request.SaveId, stop);
+        if (row is null || row.AbandonedPriorRevision != prior.CatalogRevision
+            || row.AbsenceObservedCatalogRevision != current.CatalogRevision
+            || !SameNullableDigest(row.AbsenceObservedReferenceSetSha256,
+                Convert.FromHexString(inventory.VerifiedCurrentReferenceSetSha256)))
+            return null;
+        var priorReport = await V8PairedSnapshotVerifier.VerifySignedNamespaceAsync(independentlyRestoredPrior,
+            priorObjects, prior, pin, stop);
+        string? priorDigest = priorReport.ReferencedCiphertextSetSha256;
+        if (priorDigest is not { Length: 64 }) return null;
+
+        var retained = await ReadReservations(live);
+        var restored = await ReadReservations(independentlyRestoredCurrent);
+        if (retained.Length is < 1 or > 2 || retained.Length != restored.Length
+            || !retained.Any(a => a.FileId == file.FileId && a.SaveId == request.SaveId))
+            return null;
+        for (int i = 0; i < retained.Length; i++)
+        {
+            var a = retained[i];
+            var b = restored.SingleOrDefault(x => x.FileId == a.FileId && x.SaveId == a.SaveId);
+            if (b is null || !ValidAnchor(a, pin.UserId, current) || !ValidAnchor(b, pin.UserId, current)
+                || a.ExpectedGeneration != b.ExpectedGeneration || a.ExpectedPlaintextLength != b.ExpectedPlaintextLength
+                || a.ReservedCiphertextBytes != b.ReservedCiphertextBytes
+                || a.AbandonedCatalogRevision != b.AbandonedCatalogRevision || a.AbandonedPriorRevision != b.AbandonedPriorRevision
+                || a.AbsenceObservedCatalogRevision != b.AbsenceObservedCatalogRevision
+                || !SameNullableDigest(a.ReadyCommitSha256, b.ReadyCommitSha256)
+                || !SameNullableDigest(a.AbsenceObservedReferenceSetSha256, b.AbsenceObservedReferenceSetSha256))
+                return null;
+        }
+        long retainedBytes = retained.Sum(a => a.ReservedCiphertextBytes);
+        if (inventory.StillReservedCiphertextBytes != row.ReservedCiphertextBytes
+            || retainedBytes < row.ReservedCiphertextBytes) return null;
+        return new(request.SaveId, prior.CatalogRevision, current.CatalogRevision, priorDigest,
+            inventory.VerifiedCurrentReferenceSetSha256, retained.Length, retainedBytes, row.ReservedCiphertextBytes);
+
+        Task<V8SequentialAdmissionRecord[]> ReadReservations(AppDbContext db) =>
+            db.Set<V8SequentialAdmissionRecord>().AsNoTracking()
+                .Where(a => a.DeploymentId == current.DeploymentId && a.VolumeId == current.VolumeId)
+                .Take(3).ToArrayAsync(stop);
+    }
+
+    private static bool DistinctProviders(IStorageProvider first, IStorageProvider second)
+        => !ReferenceEquals(first, second) && !string.IsNullOrWhiteSpace(first.RecoveryIdentity)
+            && !string.IsNullOrWhiteSpace(second.RecoveryIdentity)
+            && !string.Equals(first.RecoveryIdentity, second.RecoveryIdentity, StringComparison.Ordinal);
+
     private static Task<bool> HasOrdinalsAsync(AppDbContext db, V8SequentialAdmissionRecord row, CancellationToken ct)
         => db.Set<V8SequentialOrdinalRecord>().AsNoTracking().AnyAsync(a =>
             a.DeploymentId == row.DeploymentId && a.VolumeId == row.VolumeId && a.FileId == row.FileId
