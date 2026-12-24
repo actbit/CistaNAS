@@ -168,11 +168,12 @@ public sealed partial class V8OwnerVolumeEndpointTests
         const string noteText = "V8 owner preview: generated local note.\n署名付きの内容";
         byte[] note = System.Text.Encoding.UTF8.GetBytes(noteText);
         byte[] ownerPassword = System.Text.Encoding.UTF8.GetBytes(password);
+        using var previewLife = new CancellationTokenSource(TimeSpan.FromSeconds(60));
         try
         {
             using var body = new MemoryStream(note, writable: false);
             var noteDraft = await independent.PrepareNamedOwnerRootFileAsync(bound, volume,
-                noteName, body, note.Length, ownerPassword, communicationPassword, CancellationToken.None);
+                noteName, body, note.Length, ownerPassword, communicationPassword, previewLife.Token);
             await independent.BeginOwnerFileSaveAsync(bound, noteDraft);
             for (int ordinal = 0; ordinal < noteDraft.ChunkCount; ordinal++)
                 await independent.StageOwnerFileChunkAsync(bound, noteDraft, ordinal);
@@ -216,8 +217,8 @@ public sealed partial class V8OwnerVolumeEndpointTests
             byte[] latest = "generated second owner note"u8.ToArray();
             using var latestBody = new MemoryStream(latest, writable: false);
             var replacement = await independent.PrepareOwnerFileFromStreamAsync(bound, volume, noteDraft.File,
-                Guid.NewGuid(), 1, latestBody, latest.Length, ownerPassword, CancellationToken.None);
-            replacement = independent.SignPreparedOwnerFileSave(bound, replacement, communicationPassword, CancellationToken.None);
+                Guid.NewGuid(), 1, latestBody, latest.Length, ownerPassword, previewLife.Token);
+            replacement = independent.SignPreparedOwnerFileSave(bound, replacement, communicationPassword, previewLife.Token);
             await independent.BeginOwnerFileSaveAsync(bound, replacement);
             for (int ordinal = 0; ordinal < replacement.ChunkCount; ordinal++)
                 await independent.StageOwnerFileChunkAsync(bound, replacement, ordinal);
