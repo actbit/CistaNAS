@@ -740,6 +740,25 @@ public sealed class V8LoopbackOwnerCliTests
                             deadline.Token);
                         await Dispatcher.UIThread.InvokeAsync(() =>
                             Assert.Equal("マウント処理を終了しました。", window.FindControl<SelectableTextBlock>("LinuxMountStatus")!.Text));
+
+                        // Exercise an ordinary OS-driven unmount too. The product must notice
+                        // that the native loop exited without a UI or login cancellation.
+                        using var externalDeadline = new CancellationTokenSource(TimeSpan.FromSeconds(24));
+                        await Dispatcher.UIThread.InvokeAsync(() =>
+                        {
+                            window.FindControl<TextBox>("LinuxMountPassword")!.Text = volumeSecret;
+                            Click(window, "MountLinux");
+                        });
+                        await WaitForUiAsync(() => window.FindControl<TextBlock>("Status")!.Text == "読み取り専用でマウントしました。",
+                            externalDeadline.Token);
+                        Assert.Equal(0, await MountToolAsync("mountpoint", "-q", mount));
+                        Assert.Equal(0, await MountToolAsync("fusermount3", "-u", mount));
+                        await WaitForUiAsync(() => window.FindControl<SelectableTextBlock>("LinuxMountStatus")!.Text == $"状態を確認できません: {mount}"
+                            && window.FindControl<Button>("PickLinuxMountFolder")!.IsEffectivelyEnabled
+                            && !window.FindControl<Button>("UnmountLinux")!.IsEffectivelyEnabled, externalDeadline.Token);
+                        Assert.Equal(32, await MountToolAsync("mountpoint", "-q", mount));
+                        Assert.False(mountedLogin.IsCancellationRequested);
+                        Console.WriteLine("V8_LINUX_UI_EXTERNAL_DETACH_OBSERVED");
                     }
                     else
                     {
