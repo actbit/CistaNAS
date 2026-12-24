@@ -42,6 +42,10 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
     public Task OwnerOrdinaryPinnedReopensSecondNamedSequentialFileAfterRestart() => VerifyAsync(second: true);
 
     [Fact]
+    public Task OwnerOrdinaryPinnedReopensThirdNamedSequentialFileAfterRestart()
+        => VerifyAsync(second: true, third: true);
+
+    [Fact]
     public async Task SequentialWriterDrainWaitsForEveryLeaseAndCannotReopen()
     {
         var gate = new V8SequentialWriterDrain();
@@ -67,13 +71,14 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
     public Task ActiveProviderOperationFinishesBeforeStoppedWriterDrainCompletes()
         => VerifyAsync(second: false, drainPublication: true);
 
-    private async Task VerifyAsync(bool second, bool drainPublication = false)
+    private async Task VerifyAsync(bool second, bool drainPublication = false, bool third = false)
     {
         bool native = !drainPublication && Environment.GetEnvironmentVariable("CISTANAS_QA_SEQ_KERNEL") == "1";
         const string owner = "named-sequential-owner", receiver = "named-sequential-receiver", filename = "received-large.bin";
         const string fixturePassword = "Synthetic-seq-Pass-17!";
         const long length = 5 * 1024 * 1024 + 19, nextLength = 5 * 1024 * 1024 + 37;
-        long finalLength = second ? nextLength : length;
+        long fourthLength = V8SequentialSavePreparation.MaxPlainLength;
+        long finalLength = third ? fourthLength : second ? nextLength : length;
         Guid deployment = Guid.NewGuid(), volume = Guid.NewGuid(), slot = Guid.NewGuid();
         var root = Directory.CreateTempSubdirectory("qa-named-sequential-receiver-");
         using var cert = CreateHttpsCertificate();
@@ -307,6 +312,67 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                 }
                 finally { CryptographicOperations.ZeroMemory(group); }
             }
+            string? g3Pair = null;
+            V8PairedSnapshotReport? g3Report = null;
+            long g3Cut = finalCut;
+            if (third)
+            {
+                // Both bounded predecessors are independently retained before
+                // the explicitly named later generation on a new writer host.
+                g3Pair = Path.Combine(root.FullName, "verified-g3-prior");
+                g3Report = await CaptureStoppedPairAsync(g3Pair, g3Cut);
+                Console.WriteLine($"V8_SEQ_STOPPED_PAIRED_CAPTURE GENERATION=3 CUT={g3Cut} OBJECTS={g3Report.Objects}");
+                var g4 = new V8PinnedReadScope(expected.File, 4);
+                var writerDrain = new V8SequentialWriterDrain();
+                await using var writing = BuildHttps(g4, writerDrain: writerDrain, enableBoundedNamedHistory: true);
+                await writing.StartAsync();
+                using var wire = new LoseNamedFinalize(TrustLoopback());
+                using var ownerClient = new CistaNasV8SigningIdentityClient(Origin(writing), await LoginAsync(writing, owner), wire);
+                var ownerSession = ownerClient.BindOwnerVolumes(Assert.IsType<V8OwnSigningIdentity>(await ownerClient.GetOwnAsync()),
+                    deployment, ownerPin);
+                var state = Assert.IsType<V8OwnOwnerVolume>(await ownerClient.ReadOwnOwnerVolumeAsync(ownerSession, volume));
+                using var groupKey = V8OwnerPasswordBootstrap.Open(state.Scope, state.PasswordWrap, volumePass);
+                byte[] group = groupKey.Borrow().ToArray();
+                Guid operation = Guid.NewGuid();
+                try
+                {
+                    if (native)
+                        await NativeSequentialWriteAsync(ownerClient, ownerSession, state, ownerEnrollment.Card, filename,
+                            g4, operation, volumePass, phrase, group, fourthLength, wire, login.Token,
+                            checkAbandoned: false, previousLength: nextLength);
+                    else
+                    {
+                        using var next = new GeneratedBytes(fourthLength);
+                        Assert.Equal(g4, await ownerClient.ReplacePrivateSequentialOwnerFileAsync(ownerSession, g4,
+                            operation, fourthLength, next, group, phrase, login.Token));
+                    }
+                    Assert.Equal(V8SequentialSavePreparation.MaxObjects, wire.Stages);
+                    Assert.Equal(2, wire.FinalSuccesses);
+                    Assert.Equal(1, wire.Dropped);
+                    Assert.InRange(wire.MaxStageBody, 1024 * 1024, 1024 * 1024 + 44);
+                    var persisted = Assert.IsType<V8VerifiedNamespace>(await ownerClient.ListVerifiedOwnerNamespaceAsync(
+                        ownerSession, ownerEnrollment.Card, volume, 1, group, login.Token));
+                    finalCut = persisted.CatalogRevision;
+                    var item = Assert.Single(persisted.Entries);
+                    Assert.Equal(g4, item.FileScope);
+                    Assert.Equal(originalName, Assert.IsType<V8AuthenticatedNamespaceRecord>(item.AuthenticatedName).Mutation);
+                    await using var durable = Open();
+                    Assert.Equal(3, await durable.Set<V8SequentialAdmissionRecord>().CountAsync());
+                    var receipts = await durable.Set<V8SaveOperationReceipt>().AsNoTracking().ToArrayAsync();
+                    Assert.Equal(4, receipts.Length);
+                    Assert.Equal(originalName.OperationId, Assert.Single(receipts.Where(r => r.CompletedGeneration == 1)).SaveId);
+                    Assert.Single(receipts.Where(r => r.CompletedGeneration == 2));
+                    Assert.Single(receipts.Where(r => r.CompletedGeneration == 3));
+                    Assert.Equal(operation, Assert.Single(receipts.Where(r => r.CompletedGeneration == 4)).SaveId);
+                    Assert.Equal(V8SequentialSavePreparation.MaxObjects, await durable.Set<V8SequentialOrdinalRecord>()
+                        .CountAsync(a => a.SaveId == operation));
+                    await VerifyClosedWriterAsync(writing, writerDrain, g4, fourthLength, receipts.Length,
+                        ownerClient, ownerSession, state, group);
+                    expected = g4;
+                    Console.WriteLine("V8_SEQ_NAMED_G4_HTTPS_FINALIZE_REPLAY");
+                }
+                finally { CryptographicOperations.ZeroMemory(group); }
+            }
             string? restoredDatabase = null;
             IStorageProvider? restoredReadObjects = null;
             string? finalPair = null;
@@ -315,7 +381,7 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                 // Both real writer hosts have ended. The existing offline
                 // primitive copies the exact committed SQLite + ciphertext
                 // reference set, then verifies an independent working restore.
-                finalPair = Path.Combine(root.FullName, "verified-g3-pair");
+                finalPair = Path.Combine(root.FullName, third ? "verified-g4-pair" : "verified-g3-pair");
                 var report = await CaptureStoppedPairAsync(finalPair, finalCut);
                 string work = Path.Combine(root.FullName, "independent-read-work");
                 var restored = await V8QuiescedLocalPair.CopyAsync(
@@ -339,7 +405,18 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                 var oldObjects = new LocalStorageProvider(Path.Combine(previousPair, V8QuiescedLocalPair.ObjectsDirectory));
                 Assert.Equal(previousReport, await V8PairedSnapshotVerifier.VerifySignedNamespaceAsync(old, oldObjects,
                     new(deployment, volume, 1, firstCut), ownerPin, login.Token));
-                Console.WriteLine($"V8_SEQ_STOPPED_PAIRED_RESTORED GENERATION=3 CUT={finalCut} OBJECTS={report.Objects} PRIOR_G2_VERIFIED");
+                if (third)
+                {
+                    Assert.NotNull(g3Pair);
+                    Assert.NotNull(g3Report);
+                    await using var priorG3 = new AppDbContext(new DbContextOptionsBuilder<AppDbContext>()
+                        .UseSqlite($"Data Source={Path.Combine(g3Pair, V8QuiescedLocalPair.DatabaseFile)};Mode=ReadOnly;Pooling=False").Options);
+                    var priorG3Objects = new LocalStorageProvider(Path.Combine(g3Pair, V8QuiescedLocalPair.ObjectsDirectory));
+                    Assert.Equal(g3Report, await V8PairedSnapshotVerifier.VerifySignedNamespaceAsync(priorG3, priorG3Objects,
+                        new(deployment, volume, 1, g3Cut), ownerPin, login.Token));
+                    Console.WriteLine($"V8_SEQ_STOPPED_PAIRED_RESTORED GENERATION=4 CUT={finalCut} OBJECTS={report.Objects} PRIOR_G2_G3_VERIFIED");
+                }
+                else Console.WriteLine($"V8_SEQ_STOPPED_PAIRED_RESTORED GENERATION=3 CUT={finalCut} OBJECTS={report.Objects} PRIOR_G2_VERIFIED");
             }
             {
                 await using var restarted = BuildHttps(restoredDatabase: restoredDatabase, restoredReadObjects: restoredReadObjects);
@@ -579,7 +656,8 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
 
         WebApplication BuildHttps(V8PinnedReadScope? namedTarget = null, bool enableSecondNamedReplacement = false,
             V8SequentialWriterDrain? writerDrain = null, IStorageProvider? sequentialObjects = null,
-            string? restoredDatabase = null, IStorageProvider? restoredReadObjects = null)
+            string? restoredDatabase = null, IStorageProvider? restoredReadObjects = null,
+            bool enableBoundedNamedHistory = false)
         {
             bool restoredReadOnly = restoredDatabase is not null;
             if (restoredReadOnly != (restoredReadObjects is not null) || restoredReadOnly && namedTarget is not null)
@@ -665,7 +743,8 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
             }
             if (namedTarget is not null)
                 app.MapPrivateNamedSequentialReplacement(namedTarget, ownerPin, Open, sequentialObjects ?? storage, explicitlyEnabled: true,
-                    enableSecondNamedReplacement: enableSecondNamedReplacement, writerDrain: sharedDrain);
+                    enableSecondNamedReplacement: enableSecondNamedReplacement, writerDrain: sharedDrain,
+                    enableBoundedNamedHistory: enableBoundedNamedHistory);
             return app;
         }
 
