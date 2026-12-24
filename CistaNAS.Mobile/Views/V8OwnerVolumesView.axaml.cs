@@ -1,4 +1,10 @@
+using System.ComponentModel;
 using Android.App;
+using Avalonia;
+using Avalonia.Media.Imaging;
+using Avalonia.Threading;
+using Avalonia.VisualTree;
+using CistaNAS.Client.Services;
 using Android.Provider;
 using Avalonia.Controls;
 using Avalonia.Interactivity;
@@ -10,6 +16,73 @@ namespace CistaNAS.Mobile.Views;
 public partial class V8OwnerVolumesView : UserControl
 {
     public V8OwnerVolumesView() => InitializeComponent();
+
+    private Bitmap? _ownerImage;
+    private V8OwnerVolumesViewModel? _imageModel;
+
+    protected override void OnAttachedToVisualTree(VisualTreeAttachmentEventArgs e)
+    {
+        base.OnAttachedToVisualTree(e);
+        BindImageModel(DataContext as V8OwnerVolumesViewModel);
+    }
+
+    protected override void OnDetachedFromVisualTree(VisualTreeAttachmentEventArgs e)
+    {
+        BindImageModel(null);
+        base.OnDetachedFromVisualTree(e);
+    }
+
+    protected override void OnDataContextChanged(EventArgs e)
+    {
+        BindImageModel(this.IsAttachedToVisualTree() ? DataContext as V8OwnerVolumesViewModel : null);
+        base.OnDataContextChanged(e);
+    }
+
+    private void BindImageModel(V8OwnerVolumesViewModel? model)
+    {
+        if (ReferenceEquals(_imageModel, model)) return;
+        if (_imageModel is { } previous)
+        {
+            previous.PropertyChanged -= OnImageStateChanged;
+            previous.ClearOwnerPreviewCommand.Execute(null);
+        }
+        ClearImage();
+        _imageModel = model;
+        if (model is not null) model.PropertyChanged += OnImageStateChanged;
+    }
+
+    private void OnImageStateChanged(object? sender, PropertyChangedEventArgs e)
+    {
+        if (e.PropertyName != nameof(V8OwnerVolumesViewModel.HasOwnerImage)
+            || sender is not V8OwnerVolumesViewModel model) return;
+        void ClearIfCurrent()
+        {
+            if (ReferenceEquals(_imageModel, model) && !model.HasOwnerImage) ClearImage();
+        }
+        if (Dispatcher.UIThread.CheckAccess()) ClearIfCurrent();
+        else Dispatcher.UIThread.Post(ClearIfCurrent);
+    }
+
+    private void ClearImage()
+    {
+        if (OwnerPreviewImage is not null)
+            OwnerPreviewImage.Source = null;
+        _ownerImage?.Dispose();
+        _ownerImage = null;
+    }
+
+    private async void OpenOwnerImageClick(object? sender, RoutedEventArgs e)
+    {
+        if (DataContext is not V8OwnerVolumesViewModel model) return;
+        await model.OpenOwnerImagePreviewAsync(ImagePreviewDecoder.DecodeV8, decoded =>
+        {
+            if (!ReferenceEquals(_imageModel, model) || !this.IsAttachedToVisualTree())
+                throw new OperationCanceledException();
+            ClearImage();
+            _ownerImage = (Bitmap)decoded;
+            OwnerPreviewImage.Source = _ownerImage;
+        });
+    }
 
     private async void PrepareFileClick(object? sender, RoutedEventArgs e)
     {
