@@ -4,6 +4,11 @@ using System.Text.Json;
 using CistaNAS.Shared.Crypto;
 using CistaNAS.Shared.Crypto.V8;
 using CistaNAS.Web.Identity;
+using CistaNAS.Web.Configuration;
+using CistaNAS.Web.Services;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Logging.Abstractions;
+using Microsoft.Extensions.Options;
 using CistaNAS.Web.Services.V8;
 using CistaNAS.Web.Storage;
 using Microsoft.Data.Sqlite;
@@ -627,6 +632,29 @@ public sealed partial class V8SignedNamespaceRestoreTests
 
         async Task CheckStoppedAbandonmentAsync(LocalStorageProvider priorObjects)
         {
+            // The standard backup service must not publish a storage-only
+            // snapshot merely because the selected provider has no V8 bytes.
+            // Its separate, real source DB still contains the V8 authority.
+            string guardRoot = Path.Combine(root.FullName, "ordinary-backup-guard-source");
+            string guardDestination = Path.Combine(root.FullName, "ordinary-backup-guard-destination");
+            var emptyStore = new LocalStorageProvider(guardRoot);
+            await emptyStore.WriteAtomicAsync("legacy-marker.txt", new MemoryStream("synthetic ordinary marker"u8.ToArray()));
+            using (var services = new ServiceCollection().AddScoped<AppDbContext>(_ => Open("src")).BuildServiceProvider())
+            using (var ordinary = new AutoBackupService(emptyStore, Options.Create(new CistaNasOptions
+            {
+                DataRoot = guardRoot, Storage = new StorageOptions { Provider = "local" },
+                Database = new DatabaseOptions { Provider = pg ? "postgresql" : "sqlite" },
+                Backup = new BackupOptions { Enabled = true, DestinationPath = guardDestination, IncludeDatabase = false },
+            }), services, NullLogger<AutoBackupService>.Instance))
+            {
+                Assert.Empty(await emptyStore.ListAsync("v8/"));
+                await Assert.ThrowsAnyAsync<InvalidOperationException>(() => ordinary.RunOnceAsync());
+                Assert.Contains("V8", ordinary.GetStatus().LastError);
+                Assert.Null(ordinary.GetStatus().LastSuccessfulBackupAt);
+                Assert.Empty(Directory.GetDirectories(guardDestination));
+                Assert.NotNull(await emptyStore.ReadAsync("legacy-marker.txt"));
+                Console.WriteLine($"V8_ORDINARY_BACKUP_GUARD_{(pg ? "PG" : "SQLITE")} AUTHORITY_WITH_NO_OBJECTS REFUSED_NO_SNAPSHOT");
+            }
             var priorCut = new V8ExpectedSnapshot(deployment, volume, 1, 3);
             var liveCut = priorCut with { CatalogRevision = 4 };
             int chunkBytes = V8SequentialSavePreparation.PlainChunkLimit;
