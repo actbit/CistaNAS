@@ -30,6 +30,11 @@
               <TextBox Text="{Binding OwnerPreviewPassword}" PasswordChar="*" IsUndoEnabled="False" MaxLength="1024"
                        Watermark="閲覧用のボリュームパスワード"/>
               <Button Content="選択したファイルをテキストとして開く（64 KiBまで）" Command="{Binding OpenOwnerPreviewCommand}"/>
+              <Button Content="選択した画像を開く（PNG/JPEG、8 MiBまで）" IsVisible="{Binding HasNamedOwnerImage}" Click="OpenOwnerImageClick"/>
+              <StackPanel IsVisible="{Binding HasOwnerImage}" Spacing="6">
+                <Image x:Name="OwnerPreviewImage" MaxHeight="320" Stretch="Uniform"/>
+                <Button Content="画像を閉じる" Command="{Binding ClearOwnerPreviewCommand}"/>
+              </StackPanel>
               <StackPanel IsVisible="{Binding HasOwnerPreview}" Spacing="6">
                 <TextBlock Text="{Binding OwnerPreview}" TextWrapping="Wrap" FontFamily="monospace"/>
                 <Button Content="プレビューを閉じる" Command="{Binding ClearOwnerPreviewCommand}"/>
