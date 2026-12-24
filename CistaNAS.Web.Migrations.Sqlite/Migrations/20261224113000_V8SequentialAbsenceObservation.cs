@@ -16,17 +16,10 @@ namespace CistaNAS.Web.Migrations.Sqlite.Migrations
                 type: "INTEGER",
                 nullable: true);
 
-            migrationBuilder.AddColumn<byte[]>(
-                name: "AbsenceObservedReferenceSetSha256",
-                table: "V8SequentialAdmissions",
-                type: "BLOB",
-                maxLength: 32,
-                nullable: true);
-
-            migrationBuilder.AddCheckConstraint(
-                name: "CK_V8SequentialAdmissions_AbsenceObservation",
-                table: "V8SequentialAdmissions",
-                sql: "(\"AbsenceObservedCatalogRevision\" IS NULL AND \"AbsenceObservedReferenceSetSha256\" IS NULL) OR (\"AbsenceObservedCatalogRevision\" IS NOT NULL AND \"AbsenceObservedReferenceSetSha256\" IS NOT NULL AND length(\"AbsenceObservedReferenceSetSha256\") = 32 AND \"AbandonedCatalogRevision\" IS NOT NULL AND \"AbsenceObservedCatalogRevision\" >= \"AbandonedCatalogRevision\" AND \"ReadyCommitSha256\" IS NULL)");
+            // SQLite supports a CHECK on the new nullable column. Add it in
+            // the same transaction instead of rebuilding this existing table
+            // (EF AddCheckConstraint would introduce a nontransactional PRAGMA).
+            migrationBuilder.Sql("ALTER TABLE \"V8SequentialAdmissions\" ADD COLUMN \"AbsenceObservedReferenceSetSha256\" BLOB CONSTRAINT \"CK_V8SequentialAdmissions_AbsenceObservation\" CHECK ((\"AbsenceObservedCatalogRevision\" IS NULL AND \"AbsenceObservedReferenceSetSha256\" IS NULL) OR (\"AbsenceObservedCatalogRevision\" IS NOT NULL AND \"AbsenceObservedReferenceSetSha256\" IS NOT NULL AND length(\"AbsenceObservedReferenceSetSha256\") = 32 AND \"AbandonedCatalogRevision\" IS NOT NULL AND \"AbsenceObservedCatalogRevision\" >= \"AbandonedCatalogRevision\" AND \"ReadyCommitSha256\" IS NULL));");
         }
 
         /// <inheritdoc />
