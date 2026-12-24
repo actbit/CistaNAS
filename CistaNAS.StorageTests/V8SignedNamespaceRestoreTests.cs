@@ -32,6 +32,24 @@ public sealed partial class V8SignedNamespaceRestoreTests
     [Fact] public Task SqliteStoppedSequentialAbandonmentPreservesPairs() => RunAsync(false, true);
     [V8PairedPostgreSqlFact] public Task PostgreSqlStoppedSequentialAbandonmentPreservesPairs() => RunAsync(true, true);
 
+    [Fact]
+    public void SignedPairReferenceSetFingerprintIsOrderIndependentAndBindsExactReferences()
+    {
+        byte[] a = SHA256.HashData(new byte[] { 1, 2, 3 });
+        byte[] b = SHA256.HashData(new byte[] { 4, 5, 6 });
+        string fingerprint = V8PairedSnapshotVerifier.ComputeReferenceSetDigest(
+            [("fixture/a", 3, a), ("fixture/b", 3, b)]);
+        Assert.Equal(64, fingerprint.Length);
+        Assert.Equal(fingerprint, V8PairedSnapshotVerifier.ComputeReferenceSetDigest(
+            [("fixture/b", 3, b), ("fixture/a", 3, a)]));
+        Assert.NotEqual(fingerprint, V8PairedSnapshotVerifier.ComputeReferenceSetDigest(
+            [("fixture/a", 3, a), ("fixture/c", 3, b)]));
+        Assert.NotEqual(fingerprint, V8PairedSnapshotVerifier.ComputeReferenceSetDigest(
+            [("fixture/a", 3, b), ("fixture/b", 3, a)]));
+        Assert.NotEqual(fingerprint, V8PairedSnapshotVerifier.ComputeReferenceSetDigest(
+            [("fixture/a", 2, a), ("fixture/b", 4, b)]));
+    }
+
     private static async Task RunAsync(bool pg, bool checkStoppedAbandonment = false)
     {
         var root = Directory.CreateTempSubdirectory("qa-v8-signed-pair-");
@@ -609,6 +627,13 @@ public sealed partial class V8SignedNamespaceRestoreTests
             Assert.NotNull((await restoredCurrent.Set<V8SequentialAdmissionRecord>().SingleAsync()).AbandonedCatalogRevision);
             await using (var live = Open("src"))
             {
+                var priorReport = await V8PairedSnapshotVerifier.VerifySignedNamespaceAsync(restoredPrior, priorObjects, priorCut, pin);
+                var currentReport = await V8PairedSnapshotVerifier.VerifySignedNamespaceAsync(restoredCurrent, newObjects, liveCut, pin);
+                var sourceReport = await V8PairedSnapshotVerifier.VerifySignedNamespaceAsync(live, srcObjects, liveCut, pin);
+                Assert.Equal(64, Assert.IsType<string>(currentReport.ReferencedCiphertextSetSha256).Length);
+                Assert.Equal(currentReport.ReferencedCiphertextSetSha256, sourceReport.ReferencedCiphertextSetSha256);
+                Assert.NotEqual(priorReport.ReferencedCiphertextSetSha256, currentReport.ReferencedCiphertextSetSha256);
+                Console.WriteLine($"V8_STOPPED_REFERENCE_SET_{(pg ? "PG" : "SQLITE")} MATCHED {currentReport.ReferencedCiphertextSetSha256}");
                 Task<V8OfflineSequentialAbandonment.Inventory?> Inspect(bool drained, IStorageProvider restoredObjects) =>
                     V8OfflineSequentialAbandonment.InspectCertifiedAsync(live, srcObjects, restoredCurrent,
                         restoredObjects, liveCut, pin, reservation, drained);
