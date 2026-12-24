@@ -60,6 +60,29 @@ internal static class V8SequentialReplacementEndpoints
             catch (Exception e) when (e is InvalidDataException or System.Text.Json.JsonException or EndOfStreamException)
             { return Results.Conflict(); }
         });
+        // Read-only hint for the already explicitly bound private named writer.
+        // It is not a reservation, a new authority, or a normal Program route.
+        if (named) api.MapGet("/capability", async Task<IResult> (Guid volume, CancellationToken ct) =>
+        {
+            if (volume != target.File.VolumeId) return Results.NotFound();
+            if (!drain.IsAccepting) return Results.StatusCode(StatusCodes.Status503ServiceUnavailable);
+            await using var db = open();
+            var card = await V8SequentialNamedLineage.ReadOwnerCardAsync(db, target.File.DeploymentId, pin.UserId, ct);
+            if (card is null || !string.Equals(card.Fingerprint, pin.Fingerprint, StringComparison.OrdinalIgnoreCase))
+                return Results.NotFound();
+            var previous = new V8PinnedReadScope(target.File, target.ContentGeneration - 1);
+            if (previous.ContentGeneration == 1)
+            {
+                var descriptor = await new V8FileDescriptorStore(db).ReadCommittedOwnAsync(previous.File,
+                    pin.UserId, 1, ct);
+                if (descriptor is not { HasAtomicOwnerProof: true } || descriptor.Manifest?.HasAnyNameLineage != true)
+                    return Results.NotFound();
+            }
+            else if (await new V8SequentialCommittedReadService(db).DescribeNamedOwnAsync(previous, pin, ct) is null)
+                return Results.NotFound();
+            return Results.Ok(new V8PrivateSequentialCapability(V8SequentialReplacementHttp.NamedCapabilityVersion,
+                target, V8SequentialSavePreparation.MaxPlainLength));
+        });
         api.MapPost("/begin", async Task<IResult> (HttpContext http, CancellationToken ct) =>
         {
             if (http.Request.ContentLength is not (> 0 and <= 4096))

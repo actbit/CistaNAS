@@ -5,9 +5,12 @@ namespace CistaNAS.Shared.Crypto.V8;
 /// <summary>Typed wire binding for the separately authorized versioned sequential
 /// replacement protocol. The caller supplies its current fixed-origin HTTPS session
 /// dispatcher, which must not follow redirects or persist bodies. No API is mapped by this type.</summary>
+public sealed record V8PrivateSequentialCapability(string Protocol, V8PinnedReadScope Target, long MaxPlainLength);
+
 public static class V8SequentialReplacementHttp
 {
     public const string Route = "/api/v8/private/sequential-v1";
+    public const string NamedCapabilityVersion = "private-sequential-named-v1";
 
     public static async Task<V8PinnedReadScope> ReplaceAsync(V8PinnedReadScope exactTarget, Guid operationId,
         long plaintextLength, Stream plaintext, byte[] groupKey, V8SlotSignerPin pinnedOwner,

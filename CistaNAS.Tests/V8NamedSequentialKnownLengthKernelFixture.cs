@@ -16,6 +16,11 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
         byte[] volumePassword, byte[] communication, long length, LoseNamedFinalize wire, CancellationToken login,
         bool checkAbandoned = true, long previousLength = 4133)
     {
+        var discovered = Assert.IsType<V8PinnedReadScope>(
+            await client.ReadPrivateNamedSequentialCapabilityAsync(owner, volume.Scope.VolumeId, login));
+        Assert.Equal(next, discovered);
+        Assert.Null(await client.ReadPrivateNamedSequentialCapabilityAsync(owner, Guid.NewGuid(), login));
+        Console.WriteLine($"V8_SEQ_DISCOVERED_EXACT_MOUNT_TARGET G{discovered.ContentGeneration}");
         int opens = 0;
         Guid AllocateExact()
         {
@@ -69,7 +74,7 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                     }
                     finally { CryptographicOperations.ZeroMemory(part); }
                 });
-            }, knownLengthTarget: next, knownLengthCommunication: communication, allocateKnownLengthOperation: AllocateExact);
+            }, knownLengthTarget: discovered, knownLengthCommunication: communication, allocateKnownLengthOperation: AllocateExact);
     }
 
     private static Task NativeSequentialReadbackAsync(CistaNasV8SigningIdentityClient client, V8OwnerVolumesSession owner,

@@ -436,7 +436,10 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                         if (native) await NativeSequentialReadbackAsync(freshOwner, clientScope, ownerVolume,
                             ownerEnrollment.Card, filename, volumePass, finalLength, login.Token, readOnly: second);
                         if (second)
+                        {
                             Assert.False(await freshOwner.IsSignedOwnerFileSaveAvailableAsync(clientScope, login.Token));
+                            Assert.Null(await freshOwner.ReadPrivateNamedSequentialCapabilityAsync(clientScope, volume, login.Token));
+                        }
                         var ownerListing = Assert.IsType<V8VerifiedNamespace>(await freshOwner.ListVerifiedOwnerNamespaceAsync(
                             clientScope, ownerEnrollment.Card, volume, 1, group, login.Token));
                         var ownerEntry = Assert.Single(ownerListing.Entries);
@@ -526,6 +529,9 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
         {
             await drain.StopAndDrainAsync(login.Token);
             Assert.Null(drain.TryEnter());
+            await Assert.ThrowsAsync<InvalidOperationException>(() => ownerClient.ReadPrivateNamedSequentialCapabilityAsync(
+                ownerSession, volume, login.Token));
+            Console.WriteLine($"V8_SEQ_PRIVATE_CAPABILITY_STOPPED G{target.ContentGeneration}");
             using var http = new HttpClient(TrustLoopback()) { BaseAddress = Origin(host), Timeout = TimeSpan.FromSeconds(45) };
             http.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", await LoginAsync(host, owner));
             // The exact authorized owner can still read this committed target.

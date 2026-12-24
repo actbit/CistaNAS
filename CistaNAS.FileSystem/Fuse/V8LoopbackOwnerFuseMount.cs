@@ -36,10 +36,16 @@ public static class V8LoopbackOwnerFuseMount
         var card = own.Enrollment?.Card ?? throw new NotSupportedException("The V8 owner is not enrolled.");
         var volume = await client.ReadOwnOwnerVolumeAsync(owner, volumeId, login.Token)
             ?? throw new NotSupportedException("The exact V8 owner volume is unavailable.");
+        // Only an explicitly writable numeric-loopback mount probes the
+        // configured private exact-file writer. The mount verifies the signed
+        // namespace/previous generation again; read-only never probes it.
+        var knownLengthTarget = writable
+            ? await client.ReadPrivateNamedSequentialCapabilityAsync(owner, volumeId, login.Token)
+            : null;
         await using var mount = await V8FuseVerifiedOwnerMount.OpenAsync(privateEmptyMountPoint,
             confirmedPrivateDirectIo: true, client, owner, volume, card, readOwnedVolumePassword,
             readOwnedCommunicationPassword ?? (_ => throw new UnauthorizedAccessException("The V8 owner mount is read-only.")),
-            login.Token, readOnly: !writable);
+            login.Token, readOnly: !writable, knownLengthTarget: knownLengthTarget);
         try { LinuxE2eeFuseMountHost.RunV8OwnerForeground(mount.Projection); }
         finally { login.Cancel(); }
     }

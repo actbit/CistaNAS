@@ -78,6 +78,9 @@ internal sealed class V8FuseVerifiedOwnerMount(
                 using var verified = await ReadDescriptor(entry, starting.Token);
                 cache[verified.Scope.File.FileId] = new(verified.Scope, verified.Length);
             }
+            if (knownLengthTarget is not null && (!cache.TryGetValue(knownLengthTarget.File.FileId, out var prior)
+                || prior.Scope.File != knownLengthTarget.File || prior.Scope.ContentGeneration != knownLengthTarget.ContentGeneration - 1))
+                throw new InvalidDataException("The private sequential hint is not the next generation of a verified mounted file.");
             var bindings = fileEntries.Select(x => new V8FuseNamedProjection.Binding(x.RelativePath, x.FileScope!)).ToArray();
             return new(new V8FuseNamedProjection(mountPoint, true, bindings,
                 b => cache.GetValueOrDefault(b.MinimumScope.File.FileId), OpenFileAsync, loginLifetime,
