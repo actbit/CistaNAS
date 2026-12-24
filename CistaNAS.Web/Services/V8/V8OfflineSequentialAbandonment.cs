@@ -62,7 +62,12 @@ internal static class V8OfflineSequentialAbandonment
     internal enum InventoryState { VerifiedPresent, BoundAbsent, UnstagedAbsent }
     internal sealed record InventoryOrdinal(int Ordinal, string ObjectKey, InventoryState State,
         int? BoundCiphertextLength, string? BoundCiphertextSha256);
-    internal sealed record Inventory(IReadOnlyList<InventoryOrdinal> Ordinals, long StillReservedCiphertextBytes);
+    internal sealed record Inventory(IReadOnlyList<InventoryOrdinal> Ordinals, long StillReservedCiphertextBytes,
+        string VerifiedCurrentReferenceSetSha256)
+    {
+        internal bool AllOrdinalsAbsent => Ordinals.Count > 0
+            && Ordinals.All(o => o.State is InventoryState.BoundAbsent or InventoryState.UnstagedAbsent);
+    }
 
     /// <summary>Read-only stopped-writer inventory, not an object deletion plan or capacity
     /// credit. Require a freshly independently restored current pair and the same certified
@@ -136,7 +141,8 @@ internal static class V8OfflineSequentialAbandonment
         {
             string key = keys[ordinal];
             bool exists = await liveObjects.ExistsAsync(key, stop);
-            if (exists != present.Contains(key) || await restoredObjects.ExistsAsync(key, stop)) return null;
+            if (exists != present.Contains(key) || !await ObserveAbsentAsync(restoredObjects, key, stop)
+                || !exists && !await ObserveAbsentAsync(liveObjects, key, stop)) return null;
             var anchor = bound.SingleOrDefault(x => x.Ordinal == ordinal);
             if (exists)
             {
@@ -150,13 +156,29 @@ internal static class V8OfflineSequentialAbandonment
                 anchor?.CiphertextLength, anchor is null ? null : Convert.ToHexString(anchor.CiphertextSha256)));
         }
 
+        // Reconcile a fresh listing after individual existence/read observations.
+        // The caller must still keep all writers and provider operations drained.
+        var after = await liveObjects.ListAsync(prefix, stop);
+        if (after.Count != present.Count || !present.SetEquals(after)
+            || (await restoredObjects.ListAsync(prefix, stop)).Count != 0) return null;
         // Absence and verification are observations only. Every reservation and
         // bound ordinal remains retained; there is no credit, deletion or transition.
-        return new(entries.AsReadOnly(), row.ReservedCiphertextBytes);
+        return new(entries.AsReadOnly(), row.ReservedCiphertextBytes, liveReport.ReferencedCiphertextSetSha256!);
 
         Task<V8SequentialOrdinalRecord[]> ReadOrdinalsAsync(AppDbContext db) => db.Set<V8SequentialOrdinalRecord>().AsNoTracking()
             .Where(a => a.DeploymentId == file.DeploymentId && a.VolumeId == file.VolumeId && a.FileId == file.FileId
                 && a.SaveId == request.SaveId).OrderBy(a => a.Ordinal).Take(count + 1).ToArrayAsync(stop);
+    }
+
+    // A list or existence observation alone is not sufficient; attempt the
+    // exact read as well. A zero-capacity sink cannot consume a present body.
+    // Provider errors or nonempty bodies never become an absence certificate.
+    private static async Task<bool> ObserveAbsentAsync(IStorageProvider storage, string key, CancellationToken ct)
+    {
+        if (await storage.ExistsAsync(key, ct)) return false;
+        using var noBody = new MemoryStream(Array.Empty<byte>(), writable: true);
+        try { return !await storage.CopyToAsync(key, noBody, ct); }
+        catch (NotSupportedException) { return false; }
     }
 
     internal static async Task<bool> VerifySequentialStateAsync(AppDbContext db, V8ExpectedSnapshot expected,
