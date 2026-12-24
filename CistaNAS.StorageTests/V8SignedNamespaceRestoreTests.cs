@@ -773,6 +773,48 @@ public sealed partial class V8SignedNamespaceRestoreTests
                         observedObjects, liveCut, pin, admissionOnly, true));
                 Console.WriteLine($"V8_STOPPED_ABSENCE_OBSERVED_{(pg ? "PG" : "SQLITE")} CUT=4 RESERVED={observed.ReservedCiphertextBytes} FRESH_RESTORE_MATCH NO_CREDIT");
 
+                // Separate read-only accounting review requires both independently
+                // restored cuts and an explicit retention prerequisite. It is not
+                // itself a retention fence or a credit transition.
+                Task<V8OfflineSequentialAbandonment.AdmissionOnlyCreditAssessment?> Review(
+                    AppDbContext priorDb, IStorageProvider priorProvider, V8ExpectedSnapshot expectedPrior,
+                    AppDbContext currentDb, IStorageProvider currentProvider, V8SequentialReservation target,
+                    bool drained = true, bool retained = true)
+                    => V8OfflineSequentialAbandonment.ReviewAdmissionOnlyCreditAsync(live, srcObjects,
+                        priorDb, priorProvider, expectedPrior, currentDb, currentProvider, liveCut, pin, target, drained, retained);
+                Assert.Null(await Review(restoredPrior, priorObjects, priorCut, observedRestore, observedObjects,
+                    admissionOnly, drained: false));
+                Assert.Null(await Review(restoredPrior, priorObjects, priorCut, observedRestore, observedObjects,
+                    admissionOnly, retained: false));
+                Assert.Null(await Review(observedRestore, observedObjects, priorCut, observedRestore, observedObjects,
+                    admissionOnly));
+                Assert.Null(await Review(restoredPrior, priorObjects, priorCut, restoredCurrent, newObjects,
+                    admissionOnly));
+                Assert.Null(await Review(restoredPrior, priorObjects, liveCut, observedRestore, observedObjects, admissionOnly));
+                Assert.Null(await Review(restoredPrior, priorObjects, priorCut, observedRestore, observedObjects, reservation));
+                var credit = Assert.IsType<V8OfflineSequentialAbandonment.AdmissionOnlyCreditAssessment>(
+                    await Review(restoredPrior, priorObjects, priorCut, observedRestore, observedObjects, admissionOnly));
+                Assert.Equal(admissionOnly.SaveId, credit.SaveId);
+                Assert.Equal(3L, credit.PriorRevision);
+                Assert.Equal(4L, credit.CurrentRevision);
+                Assert.Equal((await V8PairedSnapshotVerifier.VerifySignedNamespaceAsync(restoredPrior,
+                    priorObjects, priorCut, pin)).ReferencedCiphertextSetSha256, credit.VerifiedPriorReferenceSetSha256);
+                Assert.Equal(inventory.VerifiedCurrentReferenceSetSha256, credit.VerifiedCurrentReferenceSetSha256);
+                Assert.Equal(2, credit.RetainedReservations);
+                Assert.Equal(1, credit.ProjectedCountAfterCredit);
+                Assert.Equal(observed.ReservedCiphertextBytes, credit.CandidateCiphertextBytes);
+                Assert.Equal(await live.Set<V8SequentialAdmissionRecord>().SumAsync(a => a.ReservedCiphertextBytes),
+                    credit.RetainedCiphertextBytes);
+                Assert.Equal(reservedLength + 3L * E2eeCrypto.ChunkOverhead + E2eeCrypto.SaltSize,
+                    credit.ProjectedBytesAfterCredit);
+                var unchanged = new V8SequentialStagingService(live, srcObjects, owner);
+                await Assert.ThrowsAsync<InvalidDataException>(() => unchanged.CreateAsync(admissionOnly));
+                await Assert.ThrowsAsync<InvalidDataException>(() =>
+                    unchanged.CreateAsync(admissionOnly with { SaveId = Guid.NewGuid() }));
+                Assert.Equal(2, await live.Set<V8SequentialAdmissionRecord>().CountAsync());
+                Assert.Equal(2, await live.Set<V8SequentialOrdinalRecord>().CountAsync());
+                Console.WriteLine($"V8_STOPPED_CREDIT_REVIEW_{(pg ? "PG" : "SQLITE")} RETAINED={credit.RetainedCiphertextBytes} CANDIDATE={credit.CandidateCiphertextBytes} PROJECTED={credit.ProjectedBytesAfterCredit} NO_CREDIT");
+
                 // A body with no ordinal binding is not eligible for classification.
                 // This extra object exists only in the disposable source fixture.
                 string unknownKey = V8SequentialStagingService.ObjectKey(reservation, 2);
