@@ -327,6 +327,10 @@ internal static class V8PairedSnapshotVerifier
         }
 
         ct.ThrowIfCancellationRequested();
+        string? referenceSetDigest = pinnedOwner is null ? null : ComputeReferenceSetDigest(objects);
+        if (referenceSetDigest is not null && !await V8OfflineSequentialAbandonment.VerifyAbsenceObservationsAtCurrentCutAsync(
+                db, expected, referenceSetDigest, ct))
+            throw new SnapshotRejection("V8 snapshot absence observation does not bind its exact current reference set.");
         return new(expected.CatalogRevision, files.Count, receipts.Count, objects.Count, bytes)
         {
             ImmutableRootDirectories = directories,
@@ -334,7 +338,7 @@ internal static class V8PairedSnapshotVerifier
             NamedFiles = pinnedOwner is null ? 0 : files.Count(f => f.InitialNameSaveId != null),
             RootFileRenames = changes,
             TerminalUnlinks = unlinks,
-            ReferencedCiphertextSetSha256 = pinnedOwner is null ? null : ComputeReferenceSetDigest(objects),
+            ReferencedCiphertextSetSha256 = referenceSetDigest,
         };
     }
 
