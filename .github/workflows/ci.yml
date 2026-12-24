@@ -195,6 +195,10 @@ jobs:
         env:
           CISTANAS_TEST_KERNEL_FUSE: "1"
         run: dotnet test CistaNAS.Fuse.Tests/CistaNAS.Fuse.Tests.csproj
+      - name: Build standalone CLI for real write fixture
+        run: |
+          dotnet publish CistaNAS.Fuse/CistaNAS.Fuse.csproj -c Release -r linux-x64 \
+            --self-contained false -o artifacts/fuse
       - name: Verify bounded consecutive native V8 sequential saves over localhost HTTPS
         shell: bash
         run: |
@@ -217,8 +221,9 @@ jobs:
           </Project>
           EOF
           mkdir -p artifacts/test-results
-          CISTANAS_QA_SEQ_KERNEL=1 dotnet test QaV8NamedSequential -c Release -m:1 -p:BuildInParallel=false \
-            --filter "FullyQualifiedName=CistaNAS.Tests.V8NamedSequentialOwnerReopenHttpsTests.OwnerOrdinaryPinnedReopensThirdNamedSequentialFileAfterRestart" \
+          CISTANAS_QA_SEQ_KERNEL=1 CISTANAS_QA_SEQ_CLI_DLL="$PWD/artifacts/fuse/cistanas-fuse.dll" \
+            dotnet test QaV8NamedSequential -c Release -m:1 -p:BuildInParallel=false \
+            --filter "FullyQualifiedName=CistaNAS.Tests.V8NamedSequentialOwnerReopenHttpsTests.OwnerOrdinaryPinnedReopensThirdNamedSequentialFileAfterRestart|FullyQualifiedName=CistaNAS.Tests.V8NamedSequentialOwnerReopenHttpsTests.StandaloneCliDiscoversNamedSequentialWriterAndReopensIndependentPair" \
             --logger 'console;verbosity=normal' --logger 'trx;LogFileName=v8-sequential-kernel.trx' \
             --results-directory "$PWD/artifacts/test-results"
           report=artifacts/test-results/v8-sequential-kernel.trx
@@ -255,11 +260,12 @@ jobs:
           grep -E 'V8_SEQ_NATIVE_INDEPENDENT_PAIR_RO_FULL_SHA [0-9A-F]{64}' "$report"
           grep -E 'V8_SEQ_INDEPENDENT_PAIRED_RESTORE_RECIPIENT_SHA [0-9A-F]{64} CUT=[0-9]+' "$report"
           grep -E 'V8_SEQ_OWNER_ORDINARY_REOPEN_FULL_SHA .* G4' "$report"
+          grep -F 'V8_SEQ_STANDALONE_CLI_WRITE_FSYNC BYTES=5242899' "$report"
+          grep -F 'V8_SEQ_CLI_STOPPED_PAIR_RESTORED CUT=2 OBJECTS=6' "$report"
+          grep -E 'V8_SEQ_STANDALONE_CLI_RESTORE_SHA [0-9A-F]{64} BYTES=5242899' "$report"
           grep -E 'V8_SEQ_NAMED_OWNER_TO_RECIPIENT_RESTART_FULL_SHA .* G4' "$report"
       - name: Package the standalone command
         run: |
-          dotnet publish CistaNAS.Fuse/CistaNAS.Fuse.csproj -c Release -r linux-x64 \
-            --self-contained false -o artifacts/fuse
           artifacts/fuse/cistanas-fuse --help
           tar -czf artifacts/cistanas-fuse-linux-x64.tar.gz -C artifacts/fuse .
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1

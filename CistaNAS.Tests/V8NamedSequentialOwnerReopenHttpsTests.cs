@@ -1,4 +1,5 @@
 using Microsoft.Data.Sqlite;
+using Microsoft.Win32.SafeHandles;
 using System.Security.Cryptography;
 using System.Text.Json;
 using CistaNAS.Shared.Crypto;
@@ -71,7 +72,12 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
     public Task ActiveProviderOperationFinishesBeforeStoppedWriterDrainCompletes()
         => VerifyAsync(second: false, drainPublication: true);
 
-    private async Task VerifyAsync(bool second, bool drainPublication = false, bool third = false)
+    [Fact]
+    public Task StandaloneCliDiscoversNamedSequentialWriterAndReopensIndependentPair()
+        => Environment.GetEnvironmentVariable("CISTANAS_QA_SEQ_CLI_DLL") is { Length: > 0 }
+            ? VerifyAsync(second: false, standaloneCli: true) : Task.CompletedTask;
+
+    private async Task VerifyAsync(bool second, bool drainPublication = false, bool third = false, bool standaloneCli = false)
     {
         bool native = !drainPublication && Environment.GetEnvironmentVariable("CISTANAS_QA_SEQ_KERNEL") == "1";
         const string owner = "named-sequential-owner", receiver = "named-sequential-receiver", filename = "received-large.bin";
@@ -81,7 +87,8 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
         long finalLength = third ? fourthLength : second ? nextLength : length;
         Guid deployment = Guid.NewGuid(), volume = Guid.NewGuid(), slot = Guid.NewGuid();
         var root = Directory.CreateTempSubdirectory("qa-named-sequential-receiver-");
-        using var cert = CreateHttpsCertificate();
+        string fixtureCa = Path.Combine(root.FullName, "private-cli-fixture-ca.pem");
+        using var cert = standaloneCli ? CreateStandaloneCliCertificate(fixtureCa) : CreateHttpsCertificate();
         using var login = new CancellationTokenSource();
         byte[] jwtKey = RandomNumberGenerator.GetBytes(32), phrase = "synthetic sequential owner"u8.ToArray(),
             receiverPhrase = "synthetic sequential receiver"u8.ToArray(),
@@ -177,7 +184,9 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                             beforeTarget, volumePass, phrase, login.Token);
                         Assert.Equal(V8OwnerDeliveryResult.Shared, await ownerClient.SendOwnerDeliveryAsync(ownerSession, beforeDelivery));
                     }
-                    if (native)
+                    if (standaloneCli)
+                        await RunStandaloneCliMountAsync(Origin(writing), writable: true, length, write: true);
+                    else if (native)
                         await NativeSequentialWriteAsync(ownerClient, ownerSession, state, ownerEnrollment.Card, filename,
                             expected, operation, volumePass, phrase, length, wire, login.Token, checkAbandoned: !second);
                     else
@@ -224,10 +233,13 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                         }
                         else Assert.Equal(expected, await pending);
                     }
-                    Assert.Equal(6, wire.Stages);
-                    Assert.Equal(drainPublication ? 1 : 2, wire.FinalSuccesses);
-                    Assert.Equal(drainPublication ? 0 : 1, wire.Dropped);
-                    Assert.InRange(wire.MaxStageBody, 1024 * 1024, 1024 * 1024 + 44);
+                    if (!standaloneCli)
+                    {
+                        Assert.Equal(6, wire.Stages);
+                        Assert.Equal(drainPublication ? 1 : 2, wire.FinalSuccesses);
+                        Assert.Equal(drainPublication ? 0 : 1, wire.Dropped);
+                        Assert.InRange(wire.MaxStageBody, 1024 * 1024, 1024 * 1024 + 44);
+                    }
                     var persisted = Assert.IsType<V8VerifiedNamespace>(await ownerClient.ListVerifiedOwnerNamespaceAsync(
                         ownerSession, ownerEnrollment.Card, volume, 1, group, login.Token));
                     firstCut = finalCut = persisted.CatalogRevision;
@@ -238,7 +250,9 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                     var receipts = await durable.Set<V8SaveOperationReceipt>().AsNoTracking().ToArrayAsync();
                     Assert.Equal(2, receipts.Length);
                     Assert.Equal(originalName.OperationId, Assert.Single(receipts.Where(r => r.CompletedGeneration == 1)).SaveId);
-                    Assert.Equal(operation, Assert.Single(receipts.Where(r => r.CompletedGeneration == 2)).SaveId);
+                    var committed = Assert.Single(receipts.Where(r => r.CompletedGeneration == 2));
+                    if (standaloneCli) Assert.NotEqual(Guid.Empty, committed.SaveId);
+                    else Assert.Equal(operation, committed.SaveId);
                     if (!drainPublication)
                     {
                         var target = Assert.IsType<CistaNasV8SigningIdentityClient.V8VerifiedShareTarget>(
@@ -376,12 +390,12 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
             string? restoredDatabase = null;
             IStorageProvider? restoredReadObjects = null;
             string? finalPair = null;
-            if (second)
+            if (second || standaloneCli)
             {
-                // Both real writer hosts have ended. The existing offline
+                // Real writer hosts have ended. The existing offline
                 // primitive copies the exact committed SQLite + ciphertext
                 // reference set, then verifies an independent working restore.
-                finalPair = Path.Combine(root.FullName, third ? "verified-g4-pair" : "verified-g3-pair");
+                finalPair = Path.Combine(root.FullName, standaloneCli ? "verified-cli-g2-pair" : third ? "verified-g4-pair" : "verified-g3-pair");
                 var report = await CaptureStoppedPairAsync(finalPair, finalCut);
                 string work = Path.Combine(root.FullName, "independent-read-work");
                 var restored = await V8QuiescedLocalPair.CopyAsync(
@@ -397,6 +411,8 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                     enableImmutableCreate: true);
                 Assert.NotEqual(storage.RecoveryIdentity, restoredReadObjects.RecoveryIdentity);
                 Assert.NotEqual(Path.Combine(root.FullName, "src.sqlite"), restoredDatabase);
+                if (second)
+                {
                 // Independently retained G2 remains verifiable after publishing G3.
                 Assert.NotNull(previousPair);
                 Assert.NotNull(previousReport);
@@ -417,6 +433,8 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                     Console.WriteLine($"V8_SEQ_STOPPED_PAIRED_RESTORED GENERATION=4 CUT={finalCut} OBJECTS={report.Objects} PRIOR_G2_G3_VERIFIED");
                 }
                 else Console.WriteLine($"V8_SEQ_STOPPED_PAIRED_RESTORED GENERATION=3 CUT={finalCut} OBJECTS={report.Objects} PRIOR_G2_VERIFIED");
+                }
+                else Console.WriteLine($"V8_SEQ_CLI_STOPPED_PAIR_RESTORED CUT={finalCut} OBJECTS={report.Objects}");
             }
             {
                 await using var restarted = BuildHttps(restoredDatabase: restoredDatabase, restoredReadObjects: restoredReadObjects);
@@ -433,9 +451,11 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                     byte[] group = groupKey.Borrow().ToArray();
                     try
                     {
-                        if (native) await NativeSequentialReadbackAsync(freshOwner, clientScope, ownerVolume,
+                        if (standaloneCli)
+                            await RunStandaloneCliMountAsync(Origin(restarted), writable: false, finalLength, write: false);
+                        else if (native) await NativeSequentialReadbackAsync(freshOwner, clientScope, ownerVolume,
                             ownerEnrollment.Card, filename, volumePass, finalLength, login.Token, readOnly: second);
-                        if (second)
+                        if (second || standaloneCli)
                         {
                             Assert.False(await freshOwner.IsSignedOwnerFileSaveAvailableAsync(clientScope, login.Token));
                             Assert.Null(await freshOwner.ReadPrivateNamedSequentialCapabilityAsync(clientScope, volume, login.Token));
@@ -516,6 +536,150 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
             CryptographicOperations.ZeroMemory(slotPass);
             CryptographicOperations.ZeroMemory(volumePass);
             root.Delete(recursive: true);
+        }
+
+        async Task RunStandaloneCliMountAsync(Uri origin, bool writable, long bytes, bool write)
+        {
+            string dll = Environment.GetEnvironmentVariable("CISTANAS_QA_SEQ_CLI_DLL")!;
+            Assert.True(OperatingSystem.IsLinux() && Path.IsPathFullyQualified(dll) && File.Exists(dll));
+            string mount = root.CreateSubdirectory("standalone-cli-mount-" + Guid.NewGuid().ToString("N")).FullName;
+            File.SetUnixFileMode(mount, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+            string trust = root.CreateSubdirectory("standalone-cli-trust-" + Guid.NewGuid().ToString("N")).FullName;
+            string path = Path.Combine(mount, filename);
+            string[] argv = ["dotnet", dll, writable ? "--v8-owner-read-write" : "--v8-owner",
+                origin.AbsoluteUri, owner, deployment.ToString("D"), volume.ToString("D"), ownerPin.Fingerprint, mount];
+            var spec = new System.Diagnostics.ProcessStartInfo("script")
+            {
+                RedirectStandardInput = true, RedirectStandardOutput = true, RedirectStandardError = true, UseShellExecute = false
+            };
+            foreach (string argument in new[] { "-q", "-e", "-f", "-E", "never", "-c",
+                string.Join(" ", argv.Select(Quote)), "/dev/null" }) spec.ArgumentList.Add(argument);
+            // Only this synthetic CLI process uses the public generated fixture
+            // CA. The OS/user trust stores and TLS validation remain unchanged.
+            spec.Environment["SSL_CERT_FILE"] = fixtureCa;
+            spec.Environment["SSL_CERT_DIR"] = trust;
+            using var deadline = CancellationTokenSource.CreateLinkedTokenSource(login.Token);
+            deadline.CancelAfter(TimeSpan.FromSeconds(120));
+            using var child = System.Diagnostics.Process.Start(spec) ?? throw new IOException("Could not launch standalone CLI fixture.");
+            try
+            {
+                await PromptAsync("Account password: ", fixturePassword);
+                await PromptAsync("V8 volume password: ", System.Text.Encoding.UTF8.GetString(volumePass));
+                while (await MountToolAsync("mountpoint", "-q", mount) != 0)
+                {
+                    if (child.HasExited) throw new IOException($"Standalone CLI exited before mounting ({child.ExitCode}).");
+                    await Task.Delay(50, deadline.Token);
+                }
+                if (write)
+                {
+                    var operation = Task.Run(async () =>
+                    {
+                        await using (var old = File.OpenRead(path))
+                        using (var expected = new GeneratedBytes(4133))
+                            Assert.Equal(SHA256.HashData(expected), await SHA256.HashDataAsync(old, deadline.Token));
+                        SafeFileHandle? handle = null;
+                        for (int attempt = 0; handle is null; attempt++)
+                        {
+                            deadline.Token.ThrowIfCancellationRequested();
+                            try { handle = File.OpenHandle(path, FileMode.Open, FileAccess.Write, FileShare.None); }
+                            catch (IOException) when (attempt < 39) { await Task.Delay(25, deadline.Token); }
+                        }
+                        using (handle)
+                        using (var input = new GeneratedBytes(bytes))
+                        {
+                            Assert.Equal(0, NativeSequentialFtruncate(handle, bytes));
+                            byte[] part = new byte[64 * 1024];
+                            try
+                            {
+                                for (long offset = 0; offset < bytes;)
+                                {
+                                    int n = (int)Math.Min(part.Length, bytes - offset);
+                                    input.ReadExactly(part.AsSpan(0, n));
+                                    RandomAccess.Write(handle, part.AsSpan(0, n), offset);
+                                    offset += n;
+                                }
+                                Assert.Equal(0, NativeSequentialFsync(handle));
+                            }
+                            finally { CryptographicOperations.ZeroMemory(part); }
+                        }
+                    }, deadline.Token);
+                    // The ordinary CLI discovered the exact sequential target,
+                    // retains its unlocked group for this mount, and prompts
+                    // for the communication secret only for this explicit save.
+                    Task prompt = PromptAsync("V8 communication password: ", System.Text.Encoding.UTF8.GetString(phrase));
+                    await Task.WhenAny(operation, prompt);
+                    if (operation.IsCompleted && !prompt.IsCompleted)
+                    {
+                        await operation;
+                        throw new IOException("The exact sequential CLI save did not prompt as expected.");
+                    }
+                    await prompt;
+                    await operation.WaitAsync(deadline.Token);
+                    Console.WriteLine($"V8_SEQ_STANDALONE_CLI_WRITE_FSYNC BYTES={bytes}");
+                }
+                else
+                {
+                    await using var file = File.OpenRead(path);
+                    Assert.Equal(bytes, file.Length);
+                    byte[] actual = await SHA256.HashDataAsync(file, deadline.Token);
+                    using var expected = new GeneratedBytes(bytes);
+                    Assert.Equal(SHA256.HashData(expected), actual);
+                    Console.WriteLine($"V8_SEQ_STANDALONE_CLI_RESTORE_SHA {Convert.ToHexString(actual)} BYTES={bytes}");
+                }
+                Assert.Equal(0, await MountToolAsync("fusermount3", "-u", mount));
+                await child.WaitForExitAsync(deadline.Token);
+                Assert.Equal(0, child.ExitCode);
+            }
+            finally
+            {
+                deadline.Cancel();
+                if (await MountToolAsync("mountpoint", "-q", mount) == 0)
+                    await MountToolAsync("fusermount3", "-u", mount);
+                if (!child.HasExited) { child.Kill(entireProcessTree: true); await child.WaitForExitAsync(); }
+            }
+
+            async Task PromptAsync(string label, string secret)
+            {
+                var tail = new System.Text.StringBuilder();
+                char[] one = new char[1];
+                while (true)
+                {
+                    if (await child.StandardOutput.ReadAsync(one.AsMemory(), deadline.Token) == 0)
+                        throw new IOException("The standalone CLI closed before its expected prompt.");
+                    tail.Append(one[0]);
+                    if (tail.Length > label.Length * 2) tail.Remove(0, tail.Length - label.Length * 2);
+                    if (tail.ToString().EndsWith(label, StringComparison.Ordinal)) break;
+                }
+                await child.StandardInput.WriteLineAsync(secret.AsMemory(), deadline.Token);
+                await child.StandardInput.FlushAsync(deadline.Token);
+            }
+
+            static string Quote(string value) => "'" + value.Replace("'", "'\\''", StringComparison.Ordinal) + "'";
+        }
+
+        static X509Certificate2 CreateStandaloneCliCertificate(string caPath)
+        {
+            using var caKey = RSA.Create(2048);
+            var caRequest = new CertificateRequest("CN=CistaNAS standalone CLI fixture CA", caKey, HashAlgorithmName.SHA256, RSASignaturePadding.Pkcs1);
+            caRequest.CertificateExtensions.Add(new X509BasicConstraintsExtension(true, false, 0, true));
+            caRequest.CertificateExtensions.Add(new X509KeyUsageExtension(X509KeyUsageFlags.KeyCertSign | X509KeyUsageFlags.CrlSign, true));
+            caRequest.CertificateExtensions.Add(new X509SubjectKeyIdentifierExtension(caRequest.PublicKey, false));
+            var now = DateTimeOffset.UtcNow;
+            using var ca = caRequest.CreateSelfSigned(now.AddMinutes(-2), now.AddMinutes(30));
+            File.WriteAllText(caPath, ca.ExportCertificatePem());
+            using var key = RSA.Create(2048);
+            var leaf = new CertificateRequest("CN=127.0.0.1", key, HashAlgorithmName.SHA256, RSASignaturePadding.Pkcs1);
+            var names = new SubjectAlternativeNameBuilder();
+            names.AddIpAddress(IPAddress.Loopback);
+            leaf.CertificateExtensions.Add(names.Build());
+            leaf.CertificateExtensions.Add(new X509BasicConstraintsExtension(false, false, 0, true));
+            leaf.CertificateExtensions.Add(new X509KeyUsageExtension(X509KeyUsageFlags.DigitalSignature, true));
+            leaf.CertificateExtensions.Add(new X509EnhancedKeyUsageExtension(new OidCollection { new("1.3.6.1.5.5.7.3.1") }, false));
+            using var publicLeaf = leaf.Create(ca, now.AddMinutes(-1), now.AddMinutes(20), RandomNumberGenerator.GetBytes(16));
+            using var linked = publicLeaf.CopyWithPrivateKey(key);
+            byte[] pfx = linked.Export(X509ContentType.Pkcs12);
+            try { return X509CertificateLoader.LoadPkcs12(pfx, string.Empty); }
+            finally { CryptographicOperations.ZeroMemory(pfx); }
         }
 
         Task<V8PairedSnapshotReport> CaptureStoppedPairAsync(string directory, long revision)
