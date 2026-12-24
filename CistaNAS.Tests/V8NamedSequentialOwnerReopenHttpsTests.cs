@@ -41,6 +41,28 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
     [Fact]
     public Task OwnerOrdinaryPinnedReopensSecondNamedSequentialFileAfterRestart() => VerifyAsync(second: true);
 
+    [Fact]
+    public async Task SequentialWriterDrainWaitsForEveryLeaseAndCannotReopen()
+    {
+        var gate = new V8SequentialWriterDrain();
+        var first = Assert.IsAssignableFrom<IDisposable>(gate.TryEnter());
+        var second = Assert.IsAssignableFrom<IDisposable>(gate.TryEnter());
+        Task drained = gate.StopAndDrainAsync();
+        Assert.False(drained.IsCompleted);
+        Assert.Null(gate.TryEnter());
+        using var cancelWait = new CancellationTokenSource();
+        cancelWait.Cancel();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => gate.StopAndDrainAsync(cancelWait.Token));
+        Assert.Null(gate.TryEnter());
+        first.Dispose();
+        first.Dispose();
+        Assert.False(drained.IsCompleted);
+        second.Dispose();
+        await drained.WaitAsync(TimeSpan.FromSeconds(5));
+        await gate.StopAndDrainAsync();
+        Assert.Null(gate.TryEnter());
+    }
+
     private async Task VerifyAsync(bool second)
     {
         bool native = Environment.GetEnvironmentVariable("CISTANAS_QA_SEQ_KERNEL") == "1";
@@ -120,7 +142,8 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
             {
                 // Only the exact named file and prior generation are configured;
                 // the live owner client chooses save ID and length after listener startup.
-                await using var writing = BuildHttps(expected);
+                var writerDrain = new V8SequentialWriterDrain();
+                await using var writing = BuildHttps(expected, writerDrain: writerDrain);
                 await writing.StartAsync();
                 using var wire = new LoseNamedFinalize(TrustLoopback());
                 using var ownerClient = new CistaNasV8SigningIdentityClient(Origin(writing), await LoginAsync(writing, owner), wire);
@@ -161,6 +184,7 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                     var delivery = ownerClient.PreparePasswordOwnerDelivery(ownerSession, volume, state, target,
                         volumePass, phrase, login.Token);
                     Assert.Equal(V8OwnerDeliveryResult.Shared, await ownerClient.SendOwnerDeliveryAsync(ownerSession, delivery));
+                    await VerifyClosedWriterAsync(writing, writerDrain, expected, length, receipts.Length);
                 }
                 finally { CryptographicOperations.ZeroMemory(group); }
             }
@@ -169,7 +193,8 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                 // A second fresh listener grants only the exact next named generation;
                 // the offline recipient's existing delivery remains unchanged.
                 var g3 = new V8PinnedReadScope(expected.File, 3);
-                await using var writing = BuildHttps(g3, enableSecondNamedReplacement: true);
+                var writerDrain = new V8SequentialWriterDrain();
+                await using var writing = BuildHttps(g3, enableSecondNamedReplacement: true, writerDrain: writerDrain);
                 await writing.StartAsync();
                 using var wire = new LoseNamedFinalize(TrustLoopback());
                 using var ownerClient = new CistaNasV8SigningIdentityClient(Origin(writing), await LoginAsync(writing, owner), wire);
@@ -207,6 +232,7 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                     Assert.Equal(originalName.OperationId, Assert.Single(receipts.Where(r => r.CompletedGeneration == 1)).SaveId);
                     Assert.Single(receipts.Where(r => r.CompletedGeneration == 2));
                     Assert.Equal(operation, Assert.Single(receipts.Where(r => r.CompletedGeneration == 3)).SaveId);
+                    await VerifyClosedWriterAsync(writing, writerDrain, g3, nextLength, receipts.Length);
                     expected = g3;
                     Console.WriteLine("V8_SEQ_NAMED_G3_HTTPS_FINALIZE_REPLAY");
                 }
@@ -305,7 +331,31 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
             root.Delete(recursive: true);
         }
 
-        WebApplication BuildHttps(V8PinnedReadScope? namedTarget = null, bool enableSecondNamedReplacement = false)
+        async Task VerifyClosedWriterAsync(WebApplication host, V8SequentialWriterDrain drain,
+            V8PinnedReadScope target, long length, int receiptCount)
+        {
+            await drain.StopAndDrainAsync(login.Token);
+            Assert.Null(drain.TryEnter());
+            using var http = new HttpClient(TrustLoopback()) { BaseAddress = Origin(host), Timeout = TimeSpan.FromSeconds(45) };
+            http.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", await LoginAsync(host, owner));
+            // The exact authorized owner can still read this committed target.
+            using var read = await http.GetAsync(V8SequentialReplacementHttp.Route + "/current", login.Token);
+            Assert.Equal(HttpStatusCode.OK, read.StatusCode);
+            // A closed writer cannot enter a new begin operation even before
+            // provider I/O. Do not create a reservation on the closed host.
+            Guid newSave = Guid.NewGuid();
+            using var declined = await http.PostAsJsonAsync(V8SequentialReplacementHttp.Route + "/begin",
+                new V8SequentialReservation(target, newSave, length, V8SequentialSavePreparation.PlainChunkLimit), login.Token);
+            Assert.Equal(HttpStatusCode.ServiceUnavailable, declined.StatusCode);
+            Assert.True(declined.Headers.CacheControl?.NoStore);
+            await using var check = Open();
+            Assert.False(await check.Set<V8SequentialAdmissionRecord>().AnyAsync(a => a.SaveId == newSave));
+            Assert.Equal(receiptCount, await check.Set<V8SaveOperationReceipt>().CountAsync());
+            Console.WriteLine($"V8_SEQ_WRITER_DRAIN_HTTPS GENERATION={target.ContentGeneration} READ=200 NEW_BEGIN=503 RECEIPTS={receiptCount}");
+        }
+
+        WebApplication BuildHttps(V8PinnedReadScope? namedTarget = null, bool enableSecondNamedReplacement = false,
+            V8SequentialWriterDrain? writerDrain = null)
         {
             const string issuer = "sequential-commit-fixture";
             const string audience = "sequential-commit-loopback-client";
@@ -370,7 +420,7 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
             if (native) app.MapV8SignedAdmittedFileWrites(deployment, storage);
             if (namedTarget is not null)
                 app.MapPrivateNamedSequentialReplacement(namedTarget, ownerPin, Open, storage, explicitlyEnabled: true,
-                    enableSecondNamedReplacement: enableSecondNamedReplacement);
+                    enableSecondNamedReplacement: enableSecondNamedReplacement, writerDrain: writerDrain);
             return app;
         }
 

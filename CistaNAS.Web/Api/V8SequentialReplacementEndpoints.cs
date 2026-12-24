@@ -7,6 +7,8 @@ using CistaNAS.Web.Services.V8;
 using CistaNAS.Web.Storage;
 using Microsoft.AspNetCore.Authentication.JwtBearer;
 using Microsoft.AspNetCore.Authorization;
+using Microsoft.Extensions.Hosting;
+using Microsoft.Extensions.DependencyInjection;
 
 namespace CistaNAS.Web.Api;
 
@@ -15,16 +17,17 @@ namespace CistaNAS.Web.Api;
 internal static class V8SequentialReplacementEndpoints
 {
     internal static void MapPrivateSequentialReplacement(this IEndpointRouteBuilder app, V8PinnedReadScope target, V8SlotSignerPin pin,
-        Func<AppDbContext> open, IStorageProvider objects, bool explicitlyEnabled)
-        => MapCore(app, target, pin, open, objects, explicitlyEnabled, named: false);
+        Func<AppDbContext> open, IStorageProvider objects, bool explicitlyEnabled, V8SequentialWriterDrain? writerDrain = null)
+        => MapCore(app, target, pin, open, objects, explicitlyEnabled, named: false, writerDrain: writerDrain);
 
     internal static void MapPrivateNamedSequentialReplacement(this IEndpointRouteBuilder app, V8PinnedReadScope target,
         V8SlotSignerPin pin, Func<AppDbContext> open, IStorageProvider objects, bool explicitlyEnabled,
-        bool enableSecondNamedReplacement = false)
-        => MapCore(app, target, pin, open, objects, explicitlyEnabled, named: true, enableSecondNamedReplacement: enableSecondNamedReplacement);
+        bool enableSecondNamedReplacement = false, V8SequentialWriterDrain? writerDrain = null)
+        => MapCore(app, target, pin, open, objects, explicitlyEnabled, named: true,
+            enableSecondNamedReplacement: enableSecondNamedReplacement, writerDrain: writerDrain);
 
     private static void MapCore(IEndpointRouteBuilder app, V8PinnedReadScope target, V8SlotSignerPin pin,
-        Func<AppDbContext> open, IStorageProvider objects, bool explicitlyEnabled, bool named, bool enableSecondNamedReplacement = false)
+        Func<AppDbContext> open, IStorageProvider objects, bool explicitlyEnabled, bool named, bool enableSecondNamedReplacement = false, V8SequentialWriterDrain? writerDrain = null)
     {
         if (!explicitlyEnabled) return;
         if (target is not { ContentGeneration: >= 2, File: { } file }
@@ -33,6 +36,11 @@ internal static class V8SequentialReplacementEndpoints
             throw new ArgumentException("A single authorized existing-file capability is required.", nameof(target));
         if (enableSecondNamedReplacement && (!named || target.ContentGeneration != 3))
             throw new ArgumentException("The second named replacement requires the exact G3 target.", nameof(target));
+        // The host may supply one shared lifecycle object when binding these
+        // routes. Closing it permanently stops new mutation requests, including
+        // retries, while existing requests retain their leases through provider I/O.
+        var drain = writerDrain ?? new V8SequentialWriterDrain();
+        app.ServiceProvider.GetService<IHostApplicationLifetime>()?.ApplicationStopping.Register(drain.StopAccepting);
         var api = app.MapGroup(V8SequentialReplacementHttp.Route)
             .RequireAuthorization(new AuthorizeAttribute { AuthenticationSchemes = JwtBearerDefaults.AuthenticationScheme });
         api.AddEndpointFilter(async (context, next) =>
@@ -42,6 +50,9 @@ internal static class V8SequentialReplacementEndpoints
             if (!http.Request.IsHttps || !IPAddress.IsLoopback(http.Connection.RemoteIpAddress ?? IPAddress.None)
                 || http.User.FindFirstValue(ClaimTypes.NameIdentifier) != pin.UserId)
                 return Results.NotFound();
+            bool mutating = !HttpMethods.IsGet(http.Request.Method);
+            using var lease = mutating ? drain.TryEnter() : null;
+            if (mutating && lease is null) return Results.StatusCode(StatusCodes.Status503ServiceUnavailable);
             try { return await next(context); }
             catch (Exception e) when (e is InvalidDataException or System.Text.Json.JsonException or EndOfStreamException)
             { return Results.Conflict(); }
