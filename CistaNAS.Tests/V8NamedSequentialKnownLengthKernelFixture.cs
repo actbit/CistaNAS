@@ -13,30 +13,34 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
 {
     private static async Task NativeSequentialWriteAsync(CistaNasV8SigningIdentityClient client, V8OwnerVolumesSession owner,
         V8OwnOwnerVolume volume, V8ContactIdentityCard card, string name, V8PinnedReadScope next, Guid committedOperation,
-        byte[] volumePassword, byte[] communication, byte[] groupKey, long length, LoseNamedFinalize wire, CancellationToken login)
+        byte[] volumePassword, byte[] communication, byte[] groupKey, long length, LoseNamedFinalize wire, CancellationToken login,
+        bool checkAbandoned = true, long previousLength = 4133)
     {
         await WithNativeMountAsync(client, owner, volume, card, name, volumePassword, login,
             async (projection, mount, path) =>
             {
                 var backend = new KnownLengthFixtureBackend(projection, name, next,
                     (index, input, size, ct) => client.ReplacePrivateSequentialOwnerFileAsync(owner, next,
-                        index == 1 ? Guid.NewGuid() : committedOperation, size, input, groupKey, communication, login, ct), login);
+                        checkAbandoned && index == 1 ? Guid.NewGuid() : committedOperation, size, input, groupKey, communication, login, ct), login);
                 await RunKernelAsync(mount, () => LinuxE2eeFuseMountHost.RunKnownLengthFixtureForeground(backend), async () =>
                 {
                     byte[] part = new byte[64 * 1024];
                     try
                     {
-                        using (var abandoned = File.OpenHandle(path, FileMode.Open, FileAccess.Write, FileShare.None))
+                        if (checkAbandoned)
                         {
-                            Assert.Equal(0, NativeSequentialFtruncate(abandoned, length));
-                            RandomAccess.Write(abandoned, part, 0);
-                        } // libfuse Flush/Release must not initiate a commit.
-                        await WaitNoHandlesAsync(() => backend.HasActiveWrite);
+                            using (var abandoned = File.OpenHandle(path, FileMode.Open, FileAccess.Write, FileShare.None))
+                            {
+                                Assert.Equal(0, NativeSequentialFtruncate(abandoned, length));
+                                RandomAccess.Write(abandoned, part, 0);
+                            } // libfuse Flush/Release must not initiate a commit.
+                            await WaitNoHandlesAsync(() => backend.HasActiveWrite);
+                        }
                         Assert.Equal(0, wire.FinalSuccesses);
                         using (var old = File.OpenRead(path))
-                        using (var oldGenerated = new GeneratedBytes(4133))
+                        using (var oldGenerated = new GeneratedBytes(previousLength))
                         {
-                            Assert.Equal(4133, old.Length);
+                            Assert.Equal(previousLength, old.Length);
                             Assert.Equal(SHA256.HashData(oldGenerated), SHA256.HashData(old));
                         }
                         await WaitNoHandlesAsync(() => projection.HasActiveHandle);
@@ -56,8 +60,8 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                             Assert.Equal(0, NativeSequentialFsync(handle));
                         }
                         await WaitNoHandlesAsync(() => backend.HasActiveWrite);
-                        Assert.Equal(2, backend.TotalWriteOpens);
-                        Console.WriteLine("V8_SEQ_NATIVE_O_WRONLY_FTRUNCATE_WRITE_FSYNC");
+                        Assert.Equal(checkAbandoned ? 2 : 1, backend.TotalWriteOpens);
+                        Console.WriteLine($"V8_SEQ_NATIVE_O_WRONLY_FTRUNCATE_WRITE_FSYNC G{next.ContentGeneration}");
                     }
                     finally { CryptographicOperations.ZeroMemory(part); }
                 });
