@@ -59,6 +59,105 @@ internal static class V8OfflineSequentialAbandonment
         return Result.Certified;
     }
 
+    internal enum InventoryState { VerifiedPresent, BoundAbsent, UnstagedAbsent }
+    internal sealed record InventoryOrdinal(int Ordinal, string ObjectKey, InventoryState State,
+        int? BoundCiphertextLength, string? BoundCiphertextSha256);
+    internal sealed record Inventory(IReadOnlyList<InventoryOrdinal> Ordinals, long StillReservedCiphertextBytes);
+
+    /// <summary>Read-only stopped-writer inventory, not an object deletion plan or capacity
+    /// credit. Require a freshly independently restored current pair and the same certified
+    /// admission/ordinal metadata. Refuse unfamiliar keys or unbound present bodies.</summary>
+    internal static async Task<Inventory?> InspectCertifiedAsync(AppDbContext live, IStorageProvider liveObjects,
+        AppDbContext independentlyRestoredCurrent, IStorageProvider restoredObjects, V8ExpectedSnapshot expected,
+        V8SlotSignerPin pin, V8SequentialReservation request, bool operatorConfirmedAllWritersStoppedAndProviderDrained,
+        CancellationToken ct = default)
+    {
+        if (!operatorConfirmedAllWritersStoppedAndProviderDrained || ReferenceEquals(live, independentlyRestoredCurrent)
+            || ReferenceEquals(liveObjects, restoredObjects) || !DistinctIndependentDatabase(live, independentlyRestoredCurrent)
+            || live.ChangeTracker.HasChanges() || independentlyRestoredCurrent.ChangeTracker.HasChanges()
+            || live.Database.CurrentTransaction is not null || independentlyRestoredCurrent.Database.CurrentTransaction is not null
+            || System.Transactions.Transaction.Current is not null
+            || request.Target is not { ContentGeneration: >= 1, File: { } file }
+            || file.DeploymentId != expected.DeploymentId || file.VolumeId != expected.VolumeId || file.KeyEpoch != expected.KeyEpoch
+            || file.FileId == Guid.Empty || request.SaveId == Guid.Empty
+            || request.Length is < 0 or > V8SequentialSavePreparation.MaxPlainLength
+            || request.PlainChunkBytes != V8SequentialSavePreparation.PlainChunkLimit)
+            return null;
+
+        string sourceIdentity = liveObjects.RecoveryIdentity, backupIdentity = restoredObjects.RecoveryIdentity;
+        if (string.IsNullOrWhiteSpace(sourceIdentity) || string.IsNullOrWhiteSpace(backupIdentity)
+            || string.Equals(sourceIdentity, backupIdentity, StringComparison.Ordinal)) return null;
+
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        deadline.CancelAfter(TimeSpan.FromMinutes(2));
+        var stop = deadline.Token;
+        var liveReport = await V8PairedSnapshotVerifier.VerifySignedNamespaceAsync(live, liveObjects, expected, pin, stop);
+        var restoredReport = await V8PairedSnapshotVerifier.VerifySignedNamespaceAsync(independentlyRestoredCurrent,
+            restoredObjects, expected, pin, stop);
+        if (liveReport != restoredReport) return null;
+
+        var row = await V8SequentialCommitBinding.FindAdmissionAsync(live, file, request.SaveId, stop);
+        var copy = await V8SequentialCommitBinding.FindAdmissionAsync(independentlyRestoredCurrent, file, request.SaveId, stop);
+        if (row is null || copy is null || !ValidAnchor(row, pin.UserId, expected) || !ValidAnchor(copy, pin.UserId, expected)
+            || !IsCertified(row, expected) || !IsCertified(copy, expected)
+            || row.ExpectedPlaintextLength != request.Length || copy.ExpectedPlaintextLength != request.Length
+            || row.ExpectedGeneration != request.PreviousGeneration || copy.ExpectedGeneration != request.PreviousGeneration
+            || row.ReservedCiphertextBytes != copy.ReservedCiphertextBytes
+            || row.AbandonedCatalogRevision != copy.AbandonedCatalogRevision
+            || row.AbandonedPriorRevision != copy.AbandonedPriorRevision) return null;
+
+        int count = (int)Math.Max(1L, (request.Length + request.PlainChunkBytes - 1) / request.PlainChunkBytes);
+        var bound = await ReadOrdinalsAsync(live);
+        var restored = await ReadOrdinalsAsync(independentlyRestoredCurrent);
+        if (bound.Length > count || bound.Length != restored.Length) return null;
+        for (int i = 0; i < bound.Length; i++)
+        {
+            var a = bound[i];
+            var b = restored[i];
+            if (a.Ordinal < 0 || a.Ordinal >= count || a.Ordinal != b.Ordinal
+                || i > 0 && a.Ordinal <= bound[i - 1].Ordinal
+                || a.CiphertextSha256 is not { Length: 32 } || b.CiphertextSha256 is not { Length: 32 }
+                || !a.CiphertextSha256.AsSpan().SequenceEqual(b.CiphertextSha256)
+                || a.CiphertextLength != b.CiphertextLength) return null;
+            long plain = Math.Min(request.PlainChunkBytes, request.Length - (long)a.Ordinal * request.PlainChunkBytes);
+            if (a.CiphertextLength != plain + E2eeCrypto.ChunkOverhead + (a.Ordinal == 0 ? E2eeCrypto.SaltSize : 0))
+                return null;
+        }
+
+        string[] keys = Enumerable.Range(0, count).Select(i => V8SequentialStagingService.ObjectKey(request, i)).ToArray();
+        string prefix = keys[0][..(keys[0].LastIndexOf('/') + 1)];
+        var listed = await liveObjects.ListAsync(prefix, stop);
+        var present = listed.ToHashSet(StringComparer.Ordinal);
+        if (listed.Count != present.Count || present.Any(k => !keys.Contains(k, StringComparer.Ordinal))
+            || (await restoredObjects.ListAsync(prefix, stop)).Count != 0) return null;
+        var entries = new List<InventoryOrdinal>(count);
+        for (int ordinal = 0; ordinal < count; ordinal++)
+        {
+            string key = keys[ordinal];
+            bool exists = await liveObjects.ExistsAsync(key, stop);
+            if (exists != present.Contains(key) || await restoredObjects.ExistsAsync(key, stop)) return null;
+            var anchor = bound.SingleOrDefault(x => x.Ordinal == ordinal);
+            if (exists)
+            {
+                if (anchor is null) return null;
+                byte[] verified = await V8EncryptedObjectStaging.ReadVerifiedChunkAsync(liveObjects, key,
+                    new(ordinal, anchor.CiphertextLength, anchor.CiphertextSha256), stop);
+                System.Security.Cryptography.CryptographicOperations.ZeroMemory(verified);
+            }
+            entries.Add(new(ordinal, key, exists ? InventoryState.VerifiedPresent
+                : anchor is null ? InventoryState.UnstagedAbsent : InventoryState.BoundAbsent,
+                anchor?.CiphertextLength, anchor is null ? null : Convert.ToHexString(anchor.CiphertextSha256)));
+        }
+
+        // Absence and verification are observations only. Every reservation and
+        // bound ordinal remains retained; there is no credit, deletion or transition.
+        return new(entries.AsReadOnly(), row.ReservedCiphertextBytes);
+
+        Task<V8SequentialOrdinalRecord[]> ReadOrdinalsAsync(AppDbContext db) => db.Set<V8SequentialOrdinalRecord>().AsNoTracking()
+            .Where(a => a.DeploymentId == file.DeploymentId && a.VolumeId == file.VolumeId && a.FileId == file.FileId
+                && a.SaveId == request.SaveId).OrderBy(a => a.Ordinal).Take(count + 1).ToArrayAsync(stop);
+    }
+
     internal static async Task<bool> VerifySequentialStateAsync(AppDbContext db, V8ExpectedSnapshot expected,
         string owner, IReadOnlyList<V8SaveOperationReceipt> receipts, CancellationToken ct)
     {
