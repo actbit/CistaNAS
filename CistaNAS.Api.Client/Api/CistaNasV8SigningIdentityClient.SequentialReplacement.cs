@@ -30,7 +30,7 @@ public sealed partial class CistaNasV8SigningIdentityClient
         var capability = await ReadReceiverJsonAsync<V8PrivateSequentialCapability>(response, 4096, deadline.Token)
             .ConfigureAwait(false);
         if (capability.Protocol != V8SequentialReplacementHttp.NamedCapabilityVersion
-            || capability.MaxPlainLength != V8SequentialSavePreparation.MaxPlainLength
+            || capability.MaxPlainLength != V8SequentialReplacementHttp.MaxPrivatePlainLength
             || capability.Target is not { ContentGeneration: >= 2, File: { } file }
             || file.DeploymentId != expected.DeploymentId || file.VolumeId != expected.VolumeId
             || file.KeyEpoch != expected.KeyEpoch || file.FileId == Guid.Empty)

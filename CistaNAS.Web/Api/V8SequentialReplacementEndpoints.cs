@@ -81,7 +81,7 @@ internal static class V8SequentialReplacementEndpoints
             else if (await new V8SequentialCommittedReadService(db).DescribeNamedOwnAsync(previous, pin, ct) is null)
                 return Results.NotFound();
             return Results.Ok(new V8PrivateSequentialCapability(V8SequentialReplacementHttp.NamedCapabilityVersion,
-                target, V8SequentialSavePreparation.MaxPlainLength));
+                target, V8SequentialReplacementHttp.MaxPrivatePlainLength));
         });
         api.MapPost("/begin", async Task<IResult> (HttpContext http, CancellationToken ct) =>
         {

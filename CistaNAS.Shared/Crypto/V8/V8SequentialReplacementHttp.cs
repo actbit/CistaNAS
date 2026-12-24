@@ -11,6 +11,7 @@ public static class V8SequentialReplacementHttp
 {
     public const string Route = "/api/v8/private/sequential-v1";
     public const string NamedCapabilityVersion = "private-sequential-named-v1";
+    public const int MaxPrivatePlainLength = V8SequentialSavePreparation.MaxPlainLength;
 
     public static async Task<V8PinnedReadScope> ReplaceAsync(V8PinnedReadScope exactTarget, Guid operationId,
         long plaintextLength, Stream plaintext, byte[] groupKey, V8SlotSignerPin pinnedOwner,
