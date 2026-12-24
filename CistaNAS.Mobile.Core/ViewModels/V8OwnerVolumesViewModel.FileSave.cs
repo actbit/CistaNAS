@@ -21,7 +21,7 @@ public sealed partial class V8OwnerVolumesViewModel
     }
     private CistaNasV8SigningIdentityClient.OwnerFileSaveDraft? _fileDraft;
     private ExistingFileChoice? _replacement;
-    public sealed record ExistingFileChoice(string Path, V8PinnedReadScope Scope)
+    public sealed record ExistingFileChoice(string Path, V8PinnedReadScope Scope, long CatalogRevision)
     {
         public override string ToString() => $"{Path}（世代 {Scope.ContentGeneration}）";
     }
@@ -32,6 +32,7 @@ public sealed partial class V8OwnerVolumesViewModel
 
     private void ClearExistingFiles()
     {
+        ClearOwnerPreview();
         SelectedExistingFile = null;
         ExistingFiles.Clear();
         HasExistingFiles = false;
@@ -49,7 +50,8 @@ public sealed partial class V8OwnerVolumesViewModel
 
 
     private async Task<V8VerifiedNamespace?> ReadExistingNamesAsync(V8EnrollmentSession scope,
-        V8OwnerVolumesSession owner, V8OwnOwnerVolume volume, byte[] password, CancellationToken stop)
+        V8OwnerVolumesSession owner, V8OwnOwnerVolume volume, byte[] password, CancellationToken stop,
+        long minimumCatalogRevision = 0)
     {
         if (_identity?.Enrollment?.Card is not { } card) return null;
         byte[] group = await Task.Run(() =>
@@ -60,7 +62,7 @@ public sealed partial class V8OwnerVolumesViewModel
         try
         {
             return await scope.Client.ListVerifiedOwnerNamespaceAsync(owner, card, volume.Scope.VolumeId,
-                volume.Scope.KeyEpoch, group, scope.Cancellation, ct: stop);
+                volume.Scope.KeyEpoch, group, scope.Cancellation, minimumCatalogRevision, ct: stop);
         }
         finally { CryptographicOperations.ZeroMemory(group); }
     }
@@ -79,8 +81,6 @@ public sealed partial class V8OwnerVolumesViewModel
             entered = "";
             if (password.Length == 0)
             { op.Commit(() => FileStatus = "ボリュームパスワードを入力してください。"); return; }
-            if (!await scope.Client.IsSignedOwnerFileSaveAvailableAsync(owner, stop))
-            { op.Commit(() => FileStatus = "この接続先では署名付き置換を利用できません。"); return; }
             var volume = await scope.Client.ReadOwnOwnerVolumeAsync(owner, volumeId, stop);
             var names = volume is null ? null : await ReadExistingNamesAsync(scope, owner, volume, password, stop);
             op.Commit(() =>
@@ -89,9 +89,9 @@ public sealed partial class V8OwnerVolumesViewModel
                 if (SelectedId != volumeId) return;
                 foreach (var entry in names?.Entries ?? [])
                     if (entry is { FileScope: { } file, VerifiedMetadata: not null })
-                        ExistingFiles.Add(new(entry.RelativePath, file));
+                        ExistingFiles.Add(new(entry.RelativePath, file, names!.CatalogRevision));
                 HasExistingFiles = ExistingFiles.Count > 0;
-                FileStatus = HasExistingFiles ? "置換先を選び、二つのパスワードを入力してください。"
+                FileStatus = HasExistingFiles ? "ファイルを選んで閲覧するか、置換を準備してください。"
                     : "照合できるファイルはありません。";
             });
         }
@@ -135,7 +135,7 @@ public sealed partial class V8OwnerVolumesViewModel
                     ?? throw new InvalidOperationException();
                 if (target is not null)
                 {
-                    var names = await ReadExistingNamesAsync(scope, owner, volume, secret, stop);
+                    var names = await ReadExistingNamesAsync(scope, owner, volume, secret, stop, target.CatalogRevision);
                     if (names?.Entries.Any(e => e.FileScope == target.Scope && e.VerifiedMetadata is not null
                         && string.Equals(e.RelativePath, target.Path, StringComparison.Ordinal)) != true)
                     {
