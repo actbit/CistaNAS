@@ -112,6 +112,7 @@ public sealed partial class V8OwnerVolumesViewModel
         {
             if (_owner is not { } owner || SelectedId is not { } volumeId || !CanPrepareFile
                 || (target is not null && (target.Scope.File.VolumeId != volumeId || SelectedExistingFile != target))) return;
+            ClearOwnerPreview();
             byte[] secret = [], signing = [];
             try
             {
