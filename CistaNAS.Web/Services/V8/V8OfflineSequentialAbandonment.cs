@@ -94,7 +94,8 @@ internal static class V8OfflineSequentialAbandonment
         var liveReport = await V8PairedSnapshotVerifier.VerifySignedNamespaceAsync(live, liveObjects, expected, pin, stop);
         var restoredReport = await V8PairedSnapshotVerifier.VerifySignedNamespaceAsync(independentlyRestoredCurrent,
             restoredObjects, expected, pin, stop);
-        if (liveReport != restoredReport) return null;
+        if (string.IsNullOrEmpty(liveReport.ReferencedCiphertextSetSha256)
+            || liveReport != restoredReport) return null;
 
         var row = await V8SequentialCommitBinding.FindAdmissionAsync(live, file, request.SaveId, stop);
         var copy = await V8SequentialCommitBinding.FindAdmissionAsync(independentlyRestoredCurrent, file, request.SaveId, stop);
