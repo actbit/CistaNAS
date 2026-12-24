@@ -67,7 +67,8 @@ public sealed class V8LoopbackOwnerCliTests
         string caPem = Path.Combine(root.FullName, "fixture-public-ca.pem");
         using var cert = CreateServerCertificate(caPem);
         string trustDir = root.CreateSubdirectory("isolated-trust").FullName;
-        string mount = root.CreateSubdirectory("mount").FullName;
+        // The desktop UI must preserve the exact folder name chosen by the user.
+        string mount = root.CreateSubdirectory(managedBridge ? "mount with space " : "mount").FullName;
         File.SetUnixFileMode(mount, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
         string path = Path.Combine(mount, filename);
         byte[] jwtKey = RandomNumberGenerator.GetBytes(32),
