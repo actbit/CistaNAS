@@ -42,6 +42,26 @@ internal static class V8SequentialNamedLineage
         return original;
     }
 
+    // A bounded second sequential replacement retains its predecessor receipt and
+    // verified-ready admission. This is historical metadata evidence, not a
+    // substitute for independently restoring the previous generation's objects.
+    internal static async Task<bool> VerifyRetainedG2Async(AppDbContext db, V8FileDekContext file,
+        V8InitialNameLineage initial, string owner, CancellationToken ct)
+    {
+        if (initial.Generation != 1) return false;
+        var receipts = await db.Set<V8SaveOperationReceipt>().AsNoTracking().Where(r =>
+            r.DeploymentId == file.DeploymentId && r.VolumeId == file.VolumeId && r.FileId == file.FileId
+            && r.CompletedGeneration == 2).Take(2).ToArrayAsync(ct);
+        if (receipts is not [var receipt] || receipt.SaveId == Guid.Empty) return false;
+        var prior = await V8SequentialCommitBinding.FindAdmissionAsync(db, file, receipt.SaveId, ct);
+        if (prior is not { ReadyCommitSha256: { Length: 32 } readyDigest } || prior.ExpectedPlaintextLength is < 0 or > V8SequentialSavePreparation.MaxPlainLength)
+            return false;
+        var exact = new V8SequentialReservation(new(file, 2), receipt.SaveId, prior.ExpectedPlaintextLength,
+            V8SequentialSavePreparation.PlainChunkLimit);
+        return V8SequentialCommitBinding.Matches(prior, exact, owner, readyDigest)
+            && V8SequentialCommitBinding.Matches(receipt, exact, owner, BindReceipt(readyDigest, initial));
+    }
+
     // The ready anchor remains the unchanged exact signed descriptor+ordinals
     // digest. A distinct final receipt binds that digest to the retained name lineage.
     internal static byte[] BindReceipt(byte[] readyDigest, V8InitialNameLineage initial)
