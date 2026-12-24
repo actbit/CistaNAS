@@ -19,17 +19,20 @@ internal static class V8SequentialReplacementEndpoints
         => MapCore(app, target, pin, open, objects, explicitlyEnabled, named: false);
 
     internal static void MapPrivateNamedSequentialReplacement(this IEndpointRouteBuilder app, V8PinnedReadScope target,
-        V8SlotSignerPin pin, Func<AppDbContext> open, IStorageProvider objects, bool explicitlyEnabled)
-        => MapCore(app, target, pin, open, objects, explicitlyEnabled, named: true);
+        V8SlotSignerPin pin, Func<AppDbContext> open, IStorageProvider objects, bool explicitlyEnabled,
+        bool enableSecondNamedReplacement = false)
+        => MapCore(app, target, pin, open, objects, explicitlyEnabled, named: true, enableSecondNamedReplacement: enableSecondNamedReplacement);
 
     private static void MapCore(IEndpointRouteBuilder app, V8PinnedReadScope target, V8SlotSignerPin pin,
-        Func<AppDbContext> open, IStorageProvider objects, bool explicitlyEnabled, bool named)
+        Func<AppDbContext> open, IStorageProvider objects, bool explicitlyEnabled, bool named, bool enableSecondNamedReplacement = false)
     {
         if (!explicitlyEnabled) return;
         if (target is not { ContentGeneration: >= 2, File: { } file }
             || file.DeploymentId == Guid.Empty || file.VolumeId == Guid.Empty || file.FileId == Guid.Empty
             || file.KeyEpoch < 1 || string.IsNullOrWhiteSpace(pin.UserId))
             throw new ArgumentException("A single authorized existing-file capability is required.", nameof(target));
+        if (enableSecondNamedReplacement && (!named || target.ContentGeneration != 3))
+            throw new ArgumentException("The second named replacement requires the exact G3 target.", nameof(target));
         var api = app.MapGroup(V8SequentialReplacementHttp.Route)
             .RequireAuthorization(new AuthorizeAttribute { AuthenticationSchemes = JwtBearerDefaults.AuthenticationScheme });
         api.AddEndpointFilter(async (context, next) =>
@@ -50,7 +53,7 @@ internal static class V8SequentialReplacementEndpoints
             var request = await http.Request.ReadFromJsonAsync<V8SequentialReservation>(ct);
             if (request?.Target != target) return Results.NotFound();
             await using var db = open();
-            await new V8SequentialStagingService(db, objects, pin.UserId).CreateAsync(request, ct);
+            await new V8SequentialStagingService(db, objects, pin.UserId, enableSecondNamedReplacement).CreateAsync(request, ct);
             return Results.NoContent();
         });
         api.MapPost("/stage/{save:guid}/{ordinal:int}", async Task<IResult> (
@@ -70,7 +73,7 @@ internal static class V8SequentialReplacementEndpoints
             try
             {
                 await http.Request.Body.ReadExactlyAsync(payload, ct);
-                return Results.Ok(await new V8SequentialStagingService(db, objects, pin.UserId)
+                return Results.Ok(await new V8SequentialStagingService(db, objects, pin.UserId, enableSecondNamedReplacement)
                     .StageAsync(binding, item, payload, ct));
             }
             finally { CryptographicOperations.ZeroMemory(payload); }
@@ -89,17 +92,17 @@ internal static class V8SequentialReplacementEndpoints
                 try
                 {
                     await using var ready = open();
-                    await new V8SequentialStagingService(ready, objects, pin.UserId).VerifyAndMarkReadyAsync(intent, ct);
+                    await new V8SequentialStagingService(ready, objects, pin.UserId, enableSecondNamedReplacement).VerifyAndMarkReadyAsync(intent, ct);
                 }
                 catch (InvalidDataException) when (!ct.IsCancellationRequested)
                 {
-                    // Readiness only accepts G1. Allow a simultaneous exact finalize to finish;
+                    // Readiness accepts only the configured predecessor. Allow a simultaneous exact finalize to finish;
                     // a different or unauthorized receipt is never used as a substitute.
                     if (!await HasExactCommittedAsync(intent, ct)) throw;
                 }
             }
             await using var db = open();
-            var publisher = new V8SequentialCommittedStore(db, pin.UserId);
+            var publisher = new V8SequentialCommittedStore(db, pin.UserId, enableSecondNamedReplacement);
             return Results.Ok(named ? await publisher.PublishNamedReplacementAsync(intent, ct)
                 : await publisher.PublishUnnamedReplacementAsync(intent, ct));
         });
