@@ -278,7 +278,8 @@ public partial class V8OwnerVolumesWindow : Window
         if (_busy || _stop.IsCancellationRequested || _linuxStop is not null
             || _session?.LinuxMount is not { } helper || _owner is not { } owner
             || _pending is not null || VolumeIds.SelectedItem is not Guid volume) return;
-        string folder = LinuxMountFolder.Text?.Trim() ?? "";
+        // Preserve the literal local path: trailing spaces are valid in Linux directory names.
+        string folder = LinuxMountFolder.Text ?? "";
         byte[]? secret = Utf8.GetBytes(LinuxMountPassword.Text ?? "");
         LinuxMountPassword.Text = "";
         if (!Path.IsPathFullyQualified(folder) || secret.Length == 0)
