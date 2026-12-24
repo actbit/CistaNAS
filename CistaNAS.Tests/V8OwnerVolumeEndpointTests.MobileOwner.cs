@@ -174,17 +174,17 @@ public sealed partial class V8OwnerVolumeEndpointTests
             using var body = new MemoryStream(note, writable: false);
             var noteDraft = await independent.PrepareNamedOwnerRootFileAsync(bound, volume,
                 noteName, body, note.Length, ownerPassword, communicationPassword, previewLife.Token);
-            await independent.BeginOwnerFileSaveAsync(bound, noteDraft);
+            await independent.BeginOwnerFileSaveAsync(bound, noteDraft, previewLife.Token);
             for (int ordinal = 0; ordinal < noteDraft.ChunkCount; ordinal++)
-                await independent.StageOwnerFileChunkAsync(bound, noteDraft, ordinal);
-            Assert.Equal(1L, (await independent.CommitOwnerFileSaveAsync(bound, noteDraft)).Generation);
+                await independent.StageOwnerFileChunkAsync(bound, noteDraft, ordinal, previewLife.Token);
+            Assert.Equal(1L, (await independent.CommitOwnerFileSaveAsync(bound, noteDraft, previewLife.Token)).Generation);
 
             observed.HideSaveCapability = true;
             vm.FilePassword = password;
             await vm.ListExistingFilesCommand.ExecuteAsync(null);
             Assert.Empty(vm.FilePassword);
-            var noteChoice = Assert.Single(vm.ExistingFiles.Where(x => x.Path == noteName));
-            var largeChoice = Assert.Single(vm.ExistingFiles.Where(x => x.Path == selectedName));
+            var noteChoice = Assert.Single(vm.ExistingFiles, x => x.Path == noteName);
+            var largeChoice = Assert.Single(vm.ExistingFiles, x => x.Path == selectedName);
             Assert.Equal(1, noteChoice.Scope.ContentGeneration);
             vm.SelectedExistingFile = largeChoice;
             vm.OwnerPreviewPassword = password;
@@ -219,10 +219,10 @@ public sealed partial class V8OwnerVolumeEndpointTests
             var replacement = await independent.PrepareOwnerFileFromStreamAsync(bound, volume, noteDraft.File,
                 Guid.NewGuid(), 1, latestBody, latest.Length, ownerPassword, previewLife.Token);
             replacement = independent.SignPreparedOwnerFileSave(bound, replacement, communicationPassword, previewLife.Token);
-            await independent.BeginOwnerFileSaveAsync(bound, replacement);
+            await independent.BeginOwnerFileSaveAsync(bound, replacement, previewLife.Token);
             for (int ordinal = 0; ordinal < replacement.ChunkCount; ordinal++)
-                await independent.StageOwnerFileChunkAsync(bound, replacement, ordinal);
-            Assert.Equal(2L, (await independent.CommitOwnerFileSaveAsync(bound, replacement)).Generation);
+                await independent.StageOwnerFileChunkAsync(bound, replacement, ordinal, previewLife.Token);
+            Assert.Equal(2L, (await independent.CommitOwnerFileSaveAsync(bound, replacement, previewLife.Token)).Generation);
             vm.OwnerPreviewPassword = password;
             await vm.OpenOwnerPreviewCommand.ExecuteAsync(null);
             Assert.False(vm.HasOwnerPreview);
@@ -230,7 +230,7 @@ public sealed partial class V8OwnerVolumeEndpointTests
             Assert.Contains("一覧を再取得", vm.OwnerPreviewStatus);
             vm.FilePassword = password;
             await vm.ListExistingFilesCommand.ExecuteAsync(null);
-            vm.SelectedExistingFile = Assert.Single(vm.ExistingFiles.Where(x => x.Path == noteName));
+            vm.SelectedExistingFile = Assert.Single(vm.ExistingFiles, x => x.Path == noteName);
             Assert.Equal(2L, vm.SelectedExistingFile.Scope.ContentGeneration);
             vm.OwnerPreviewPassword = password;
             await vm.OpenOwnerPreviewCommand.ExecuteAsync(null);
