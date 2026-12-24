@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using Amazon.S3;
 using System.Security.Cryptography;
 using System.Text.Json;
 using CistaNAS.Shared.Crypto;
@@ -29,6 +30,17 @@ public sealed class V8PairedPostgreSqlFactAttribute : FactAttribute
     }
 }
 
+public sealed class V8PairedSeaweedMultiFactAttribute : FactAttribute
+{
+    public V8PairedSeaweedMultiFactAttribute()
+    {
+        if (Environment.GetEnvironmentVariable("CISTANAS_QA_PAIRED_SEAWEED") is null
+            || Environment.GetEnvironmentVariable("CISTANAS_QA_PAIRED_PG") is null
+            || Environment.GetEnvironmentVariable("CISTANAS_QA_PAIRED_PG_CONTAINER") is null)
+            Skip = "Requires the isolated multi-volume SeaweedFS source fixture.";
+    }
+}
+
 public sealed partial class V8SignedNamespaceRestoreTests
 {
     [Fact] public Task SqliteSignedPairRestoresFullFileAndEmptyName() => RunAsync(false);
@@ -36,6 +48,8 @@ public sealed partial class V8SignedNamespaceRestoreTests
 
     [Fact] public Task SqliteStoppedSequentialAbandonmentPreservesPairs() => RunAsync(false, true);
     [Fact] public Task SqliteStoppedPairIncludesEveryIndependentlyPinnedVolume() => RunAsync(false, checkMultipleVolumes: true);
+    [V8PairedSeaweedMultiFact] public Task PostgreSqlSeaweedStoppedPairIncludesEveryIndependentlyPinnedVolume()
+        => RunAsync(true, checkMultipleVolumes: true, seaweed: true);
     [V8PairedPostgreSqlFact] public Task PostgreSqlStoppedSequentialAbandonmentPreservesPairs() => RunAsync(true, true);
 
     [Fact]
@@ -56,7 +70,7 @@ public sealed partial class V8SignedNamespaceRestoreTests
             [("fixture/a", 2, a), ("fixture/b", 4, b)]));
     }
 
-    private static async Task RunAsync(bool pg, bool checkStoppedAbandonment = false, bool checkMultipleVolumes = false)
+    private static async Task RunAsync(bool pg, bool checkStoppedAbandonment = false, bool checkMultipleVolumes = false, bool seaweed = false)
     {
         var root = Directory.CreateTempSubdirectory("qa-v8-signed-pair-");
         byte[] phrase = "synthetic fixture signed snapshot backup"u8.ToArray();
@@ -69,7 +83,8 @@ public sealed partial class V8SignedNamespaceRestoreTests
             ? Path.Combine(root.FullName, "restore-" + phase, V8QuiescedLocalPair.DatabaseFile)
             : Path.Combine(root.FullName, phase + ".sqlite");
         string DbName(string phase) => "backup_" + phase;
-        var srcObjects = Provider("src");
+        await using var sourceS3 = seaweed ? OpenMultiSeaweedFixture() : null;
+        IStorageProvider srcObjects = sourceS3 is not null ? sourceS3 : Provider("src");
         var secondObjects = Provider("objects2");
         byte[] g1 = Enumerable.Range(0, 37).Select(i => (byte)(i * 17 + 2)).ToArray();
         byte[] g2 = Enumerable.Range(0, 4133).Select(i => (byte)(i * 31 + 7)).ToArray();
@@ -444,6 +459,27 @@ public sealed partial class V8SignedNamespaceRestoreTests
             root.Delete(recursive: true);
         }
 
+        S3StorageProvider OpenMultiSeaweedFixture()
+        {
+            var endpoint = new Uri(Environment.GetEnvironmentVariable("CISTANAS_QA_PAIRED_SEAWEED")!);
+            Assert.Equal("http", endpoint.Scheme);
+            Assert.Equal("127.0.0.1", endpoint.Host);
+            Assert.Equal("/", endpoint.AbsolutePath);
+            Assert.True(endpoint.Port > 1024 && string.IsNullOrEmpty(endpoint.UserInfo)
+                && string.IsNullOrEmpty(endpoint.Query) && string.IsNullOrEmpty(endpoint.Fragment));
+            string access = Environment.GetEnvironmentVariable("CISTANAS_QA_PAIRED_SEAWEED_ACCESS")!;
+            string secret = Environment.GetEnvironmentVariable("CISTANAS_QA_PAIRED_SEAWEED_SECRET")!;
+            Assert.StartsWith("fixture-", access);
+            Assert.StartsWith("fixture-", secret);
+            var client = new AmazonS3Client(access, secret, new AmazonS3Config
+            {
+                RegionEndpoint = Amazon.RegionEndpoint.USEast1, ServiceURL = endpoint.AbsoluteUri, ForcePathStyle = true
+            });
+            return new S3StorageProvider("paired-multi-fixture", "us-east-1", endpoint.AbsoluteUri,
+                "paired-multi/" + deployment.ToString("N"), client,
+                new S3ConditionalRequestOptions(), enableImmutableCreate: true, isolatedImmutableFixture: true);
+        }
+
         LocalStorageProvider Provider(string name) => new(Path.Combine(root.FullName, name), enableImmutableCreate: true);
 
         AppDbContext Open(string phase, SaveChangesInterceptor? interceptor = null)
@@ -518,7 +554,7 @@ public sealed partial class V8SignedNamespaceRestoreTests
 
         async Task VerifyMultipleVolumesAsync()
         {
-            Assert.False(pg);
+            Assert.Equal(pg, seaweed);
             Guid otherVolume = Guid.NewGuid();
             var otherFile = new V8FileDekContext(deployment, otherVolume, Guid.NewGuid(), 1);
             byte[] otherBytes = Enumerable.Range(0, 8193).Select(i => (byte)(i * 43 + 13)).ToArray();
@@ -539,29 +575,97 @@ public sealed partial class V8SignedNamespaceRestoreTests
                 var second = new V8QuiescedLocalPair.VolumeCut(new(deployment, otherVolume, 1, 1), pin);
                 string sourceRoot = Path.Combine(root.FullName, "src");
                 string omitted = Path.Combine(root.FullName, "multi-omitted");
-                await Assert.ThrowsAsync<InvalidDataException>(() => V8QuiescedLocalPair.CopyManyAsync(
-                    SqlitePath("src"), sourceRoot, omitted, [first]));
-                Assert.False(Directory.Exists(omitted));
                 string wrong = Path.Combine(root.FullName, "multi-wrong-cut");
-                await Assert.ThrowsAsync<InvalidDataException>(() => V8QuiescedLocalPair.CopyManyAsync(
-                    SqlitePath("src"), sourceRoot, wrong, [first, second with { Expected = second.Expected with { CatalogRevision = 2 } }]));
-                Assert.False(Directory.Exists(wrong));
-                Assert.Empty(Directory.EnumerateDirectories(root.FullName, ".v8-pair-tmp-*"));
                 string captured = Path.Combine(root.FullName, "multi-captured");
                 string restored = Path.Combine(root.FullName, "multi-restored");
-                var capture = await V8QuiescedLocalPair.CopyManyAsync(SqlitePath("src"), sourceRoot,
-                    captured, [first, second]);
-                var recovery = await V8QuiescedLocalPair.CopyManyAsync(
-                    Path.Combine(captured, V8QuiescedLocalPair.DatabaseFile),
-                    Path.Combine(captured, V8QuiescedLocalPair.ObjectsDirectory), restored, [first, second]);
-                Assert.Equal(capture, recovery);
+                var wrongCut = second with { Expected = second.Expected with { CatalogRevision = 2 } };
+                V8QuiescedLocalPair.VolumeReport[] recovery;
+                AppDbContext recoveredDb;
+                LocalStorageProvider objects;
+                if (!pg)
+                {
+                    await Assert.ThrowsAsync<InvalidDataException>(() => V8QuiescedLocalPair.CopyManyAsync(
+                        SqlitePath("src"), sourceRoot, omitted, [first]));
+                    await Assert.ThrowsAsync<InvalidDataException>(() => V8QuiescedLocalPair.CopyManyAsync(
+                        SqlitePath("src"), sourceRoot, wrong, [first, wrongCut]));
+                    Assert.Empty(Directory.EnumerateDirectories(root.FullName, ".v8-pair-tmp-*"));
+                    var capture = await V8QuiescedLocalPair.CopyManyAsync(SqlitePath("src"), sourceRoot,
+                        captured, [first, second]);
+                    recovery = await V8QuiescedLocalPair.CopyManyAsync(
+                        Path.Combine(captured, V8QuiescedLocalPair.DatabaseFile),
+                        Path.Combine(captured, V8QuiescedLocalPair.ObjectsDirectory), restored, [first, second]);
+                    Assert.Equal(capture, recovery);
+                    objects = new LocalStorageProvider(Path.Combine(restored, V8QuiescedLocalPair.ObjectsDirectory));
+                    recoveredDb = new AppDbContext(new DbContextOptionsBuilder<AppDbContext>()
+                        .UseSqlite($"Data Source={Path.Combine(restored, V8QuiescedLocalPair.DatabaseFile)};Mode=ReadOnly;Pooling=False").Options);
+                }
+                else
+                {
+                    // Only the disposable PG/Seaweed fixture is in scope; no
+                    // other client connections or provider writes remain.
+                    var control = new NpgsqlConnectionStringBuilder(Environment.GetEnvironmentVariable("CISTANAS_QA_PAIRED_PG"));
+                    Assert.Equal("127.0.0.1", control.Host);
+                    Assert.Equal("backup_src", control.Database);
+                    Assert.Equal("fixture", control.Username);
+                    control.Database = "postgres";
+                    control.Pooling = false;
+                    await using (var check = new NpgsqlConnection(control.ConnectionString))
+                    {
+                        await check.OpenAsync();
+                        await using var cmd = check.CreateCommand();
+                        cmd.CommandText = "SELECT count(*) FROM pg_stat_activity WHERE datname = 'backup_src' AND backend_type = 'client backend'";
+                        Assert.Equal(0L, (long)(await cmd.ExecuteScalarAsync())!);
+                    }
+                    string spool = Path.Combine(root.FullName, "multi-input.dump");
+                    await using (var output = File.Create(spool))
+                        await ContainerAsync(null, output, "pg_dump", "-U", "fixture", "-Fc", "--no-owner",
+                            "--no-privileges", "-d", "backup_src");
+                    async Task<AppDbContext> RestoreMulti(Stream dump, string phase, CancellationToken ct)
+                    {
+                        ct.ThrowIfCancellationRequested();
+                        await ContainerAsync(null, null, "createdb", "-U", "fixture", DbName(phase));
+                        await ContainerAsync(dump, null, "pg_restore", "-U", "fixture", "-d", DbName(phase),
+                            "--exit-on-error", "--single-transaction", "--no-owner", "--no-privileges");
+                        ct.ThrowIfCancellationRequested();
+                        return Open(phase);
+                    }
+                    await using (var input = File.OpenRead(spool))
+                        await Assert.ThrowsAsync<InvalidDataException>(() => V8QuiescedPostgreSqlPair.CaptureManyAsync(
+                            input, srcObjects, omitted, (dump, ct) => RestoreMulti(dump, "multi_omitted", ct), [first]));
+                    await using (var input = File.OpenRead(spool))
+                        await Assert.ThrowsAsync<InvalidDataException>(() => V8QuiescedPostgreSqlPair.CaptureManyAsync(
+                            input, srcObjects, wrong, (dump, ct) => RestoreMulti(dump, "multi_wrong", ct), [first, wrongCut]));
+                    Assert.Empty(Directory.EnumerateDirectories(root.FullName, ".v8-pg-pair-tmp-*"));
+                    V8PostgreSqlMultiPairCapture capture;
+                    await using (var input = File.OpenRead(spool))
+                        capture = await V8QuiescedPostgreSqlPair.CaptureManyAsync(input, srcObjects, captured,
+                            (dump, ct) => RestoreMulti(dump, "multi_verified", ct), [first, second]);
+                    string publishedDump = Path.Combine(captured, V8QuiescedPostgreSqlPair.DumpFile);
+                    await using (var published = File.OpenRead(publishedDump))
+                    {
+                        Assert.Equal(capture.DumpSha256, Convert.ToHexString(await SHA256.HashDataAsync(published)));
+                        published.Position = 0;
+                        recoveredDb = await RestoreMulti(published, "multi_independent", default);
+                    }
+                    objects = new LocalStorageProvider(Path.Combine(restored, V8QuiescedLocalPair.ObjectsDirectory),
+                        enableImmutableCreate: true);
+                    var publishedObjects = new LocalStorageProvider(Path.Combine(captured, V8QuiescedLocalPair.ObjectsDirectory));
+                    try
+                    {
+                        recovery = await V8QuiescedLocalPair.CopyVerifiedVolumeSetAsync(recoveredDb, publishedObjects,
+                            objects, [first, second], default);
+                        Assert.Equal(capture.Verified, recovery);
+                        Assert.Equal(5, (await srcObjects.ListAsync(null)).Count);
+                    }
+                    catch { await recoveredDb.DisposeAsync(); throw; }
+                }
+                Assert.False(Directory.Exists(omitted));
+                Assert.False(Directory.Exists(wrong));
                 Assert.Equal(2, recovery.Length);
                 Assert.Equal(5, recovery.Sum(x => x.Report.Objects));
                 Assert.All(recovery, x => Assert.Equal(64, x.Report.ReferencedCiphertextSetSha256!.Length));
-                var objects = new LocalStorageProvider(Path.Combine(restored, V8QuiescedLocalPair.ObjectsDirectory));
                 Assert.Equal(5, (await objects.ListAsync(null)).Count);
-                await using var db = new AppDbContext(new DbContextOptionsBuilder<AppDbContext>()
-                    .UseSqlite($"Data Source={Path.Combine(restored, V8QuiescedLocalPair.DatabaseFile)};Mode=ReadOnly;Pooling=False").Options);
+                await using var db = recoveredDb;
                 await OpenPairAsync(db, objects, g1, 1);
                 var snapshot = Assert.IsType<V8NamespaceSnapshot>(await new V8NamespaceReadService(db, objects)
                     .ListAsync(deployment, otherVolume, 1, owner, null, default));
@@ -585,7 +689,7 @@ public sealed partial class V8SignedNamespaceRestoreTests
                 Assert.Equal(otherBytes.Length, reader.Length);
                 Assert.Equal(otherBytes.Length, await reader.ReadAsync(0, observed));
                 Assert.Equal(SHA256.HashData(otherBytes), SHA256.HashData(observed));
-                Console.WriteLine($"V8_STOPPED_MULTI_SQLITE_PAIR VOLUMES=2 OBJECTS=5 FIRST_SHA={Convert.ToHexString(SHA256.HashData(g1))} SECOND_SHA={Convert.ToHexString(SHA256.HashData(observed))} MISSING_AND_WRONG_CUT_REFUSED");
+                Console.WriteLine($"V8_STOPPED_MULTI_{(pg ? "PG_SEAWEED" : "SQLITE")}_PAIR VOLUMES=2 OBJECTS=5 FIRST_SHA={Convert.ToHexString(SHA256.HashData(g1))} SECOND_SHA={Convert.ToHexString(SHA256.HashData(observed))} MISSING_AND_WRONG_CUT_REFUSED");
             }
             finally { CryptographicOperations.ZeroMemory(otherGroup); }
         }

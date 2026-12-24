@@ -8,6 +8,7 @@ using Microsoft.EntityFrameworkCore;
 namespace CistaNAS.Web.Services.V8;
 
 internal sealed record V8PostgreSqlPairCapture(V8PairedSnapshotReport Verified, string DumpSha256);
+internal sealed record V8PostgreSqlMultiPairCapture(V8QuiescedLocalPair.VolumeReport[] Verified, string DumpSha256);
 
 /// <summary>
 /// Offline staging for an official PostgreSQL custom dump and its same-cut signed V8
@@ -26,11 +27,20 @@ internal static class V8QuiescedPostgreSqlPair
         Func<Stream, CancellationToken, Task<AppDbContext>> restoreExactDumpIntoDisposablePostgreSql,
         V8ExpectedSnapshot expected, V8SlotSignerPin independentlyPinnedOwner, CancellationToken ct = default)
     {
+        var capture = await CaptureManyAsync(officialCustomDump, quiescedSource, newPairDirectory,
+            restoreExactDumpIntoDisposablePostgreSql, [new(expected, independentlyPinnedOwner)], ct);
+        return new(capture.Verified[0].Report, capture.DumpSha256);
+    }
+
+    internal static async Task<V8PostgreSqlMultiPairCapture> CaptureManyAsync(
+        Stream officialCustomDump, IStorageProvider quiescedSource, string newPairDirectory,
+        Func<Stream, CancellationToken, Task<AppDbContext>> restoreExactDumpIntoDisposablePostgreSql,
+        IReadOnlyList<V8QuiescedLocalPair.VolumeCut> expected, CancellationToken ct = default)
+    {
         ArgumentNullException.ThrowIfNull(officialCustomDump);
         ArgumentNullException.ThrowIfNull(quiescedSource);
         ArgumentNullException.ThrowIfNull(restoreExactDumpIntoDisposablePostgreSql);
-        ArgumentNullException.ThrowIfNull(expected);
-        ArgumentNullException.ThrowIfNull(independentlyPinnedOwner);
+        var cuts = V8QuiescedLocalPair.FreezeCuts(expected);
         if (!officialCustomDump.CanRead || !officialCustomDump.CanSeek || officialCustomDump.Position != 0
             || officialCustomDump.Length is < 5 or > MaxDumpBytes)
             throw new ArgumentException("Provide a bounded complete custom PostgreSQL dump.", nameof(officialCustomDump));
@@ -77,7 +87,7 @@ internal static class V8QuiescedPostgreSqlPair
             }
 
             string digest;
-            V8PairedSnapshotReport verified;
+            V8QuiescedLocalPair.VolumeReport[] verified;
             // The callback receives precisely the staged bytes, not the original path
             // or an independently provided database. Input is read-only, bounded and private.
             await using (var exact = new FileStream(dump, FileMode.Open, FileAccess.Read, FileShare.Read,
@@ -86,23 +96,29 @@ internal static class V8QuiescedPostgreSqlPair
                 digest = Convert.ToHexString(await SHA256.HashDataAsync(exact, ct));
                 exact.Position = 0;
                 await using var db = await restoreExactDumpIntoDisposablePostgreSql(exact, ct);
-                if (exact.Position != length || !db.Database.IsNpgsql()
-                    || await db.V8VolumeAuthorities.AsNoTracking().Take(2).CountAsync(ct) != 1)
-                    throw new InvalidDataException("A complete isolated single-volume PostgreSQL restoration is required.");
+                if (exact.Position != length || !db.Database.IsNpgsql())
+                    throw new InvalidDataException("A complete isolated PostgreSQL restoration is required.");
 
                 var objects = new LocalStorageProvider(Path.Combine(stage, V8QuiescedLocalPair.ObjectsDirectory),
                     enableImmutableCreate: true);
-                verified = await V8PairedSnapshotVerifier.CopyVerifiedSignedNamespaceAsync(
-                    db, quiescedSource, objects, expected, independentlyPinnedOwner, ct);
-                if (verified != await V8PairedSnapshotVerifier.VerifySignedNamespaceAsync(
-                    db, objects, expected, independentlyPinnedOwner, ct))
-                    throw new InvalidDataException("The staged PostgreSQL pair does not match the exact signed snapshot.");
+                verified = await V8QuiescedLocalPair.CopyVerifiedVolumeSetAsync(
+                    db, quiescedSource, objects, cuts, ct);
             }
 
-            await File.WriteAllTextAsync(Path.Combine(stage, V8QuiescedLocalPair.ReceiptFile),
-                JsonSerializer.Serialize(new { format = "isolated-v8-postgresql-pair-v1", expected.DeploymentId,
-                    expected.VolumeId, expected.KeyEpoch, expected.CatalogRevision, DumpSha256 = digest,
-                    verified.Files, verified.Objects, verified.CiphertextBytes }), ct);
+            string informational;
+            if (cuts.Length == 1)
+            {
+                var expectedCut = cuts[0].Expected;
+                var report = verified[0].Report;
+                informational = JsonSerializer.Serialize(new { format = "isolated-v8-postgresql-pair-v1",
+                    expectedCut.DeploymentId, expectedCut.VolumeId, expectedCut.KeyEpoch, expectedCut.CatalogRevision,
+                    DumpSha256 = digest, report.Files, report.Objects, report.CiphertextBytes });
+            }
+            else informational = JsonSerializer.Serialize(new { format = "isolated-v8-postgresql-multi-pair-v1",
+                DumpSha256 = digest, volumes = verified.Select(r => new { r.Expected.DeploymentId,
+                    r.Expected.VolumeId, r.Expected.KeyEpoch, r.Expected.CatalogRevision, r.Report.Files,
+                    r.Report.Objects, r.Report.CiphertextBytes, r.Report.ReferencedCiphertextSetSha256 }).ToArray() });
+            await File.WriteAllTextAsync(Path.Combine(stage, V8QuiescedLocalPair.ReceiptFile), informational, ct);
             ct.ThrowIfCancellationRequested();
             Directory.Move(stage, pair); // visibility, not a power-loss guarantee
             return new(verified, digest);

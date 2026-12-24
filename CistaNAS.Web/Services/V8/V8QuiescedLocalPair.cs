@@ -50,13 +50,9 @@ internal static class V8QuiescedLocalPair
         string detachedDatabase, string detachedObjectRoot, string newPairDirectory,
         IReadOnlyList<VolumeCut> expected, bool dedicatedWork, CancellationToken ct)
     {
-        ArgumentNullException.ThrowIfNull(expected);
-        if (expected.Count is < 1 or > MaxPairedVolumes || dedicatedWork && expected.Count != 1)
-            throw new ArgumentException("An exact bounded set of independent V8 volume cuts is required.");
-        var cuts = expected.ToArray();
-        if (cuts.Any(c => c is null || c.Expected is null || c.IndependentlyPinnedOwner is null)
-            || cuts.Select(c => (c.Expected.DeploymentId, c.Expected.VolumeId)).Distinct().Count() != cuts.Length)
-            throw new ArgumentException("Each V8 volume and independent owner pin must be supplied exactly once.");
+        var cuts = FreezeCuts(expected);
+        if (dedicatedWork && cuts.Length != 1)
+            throw new ArgumentException("A dedicated working restore requires exactly one cut.");
         string database = Path.GetFullPath(detachedDatabase);
         string objects = Path.GetFullPath(detachedObjectRoot);
         string pair = Path.TrimEndingDirectorySeparator(Path.GetFullPath(newPairDirectory));
@@ -97,56 +93,9 @@ internal static class V8QuiescedLocalPair
             var destination = new LocalStorageProvider(Path.Combine(stage, ObjectsDirectory), enableImmutableCreate: true);
             var options = new DbContextOptionsBuilder<AppDbContext>()
                 .UseSqlite(ConnectionString(stagedDb, SqliteOpenMode.ReadOnly)).Options;
-            var reports = new List<VolumeReport>(cuts.Length);
+            VolumeReport[] reports;
             await using (var db = new AppDbContext(options))
-            {
-                var authorities = await db.V8VolumeAuthorities.AsNoTracking().Select(v => new
-                {
-                    v.DeploymentId, v.VolumeId, v.KeyEpoch, v.OwnerId, v.CatalogRevision
-                }).Take(MaxPairedVolumes + 1).ToArrayAsync(ct);
-                if (authorities.Length != cuts.Length || cuts.Any(c => !authorities.Any(v =>
-                    v.DeploymentId == c.Expected.DeploymentId && v.VolumeId == c.Expected.VolumeId
-                    && v.KeyEpoch == c.Expected.KeyEpoch && v.OwnerId == c.IndependentlyPinnedOwner.UserId
-                    && v.CatalogRevision == c.Expected.CatalogRevision)))
-                    throw new InvalidDataException("The supplied cuts do not exactly cover the detached V8 volume authorities.");
-
-                // Pre-verify every scope before copying in the multi-volume
-                // case; enforce the original aggregate bound without growing
-                // a partial staged set beyond that bound.
-                if (cuts.Length > 1)
-                {
-                    long bytes = 0;
-                    foreach (var cut in cuts)
-                    {
-                        var verified = await V8PairedSnapshotVerifier.VerifySignedNamespaceAsync(
-                            db, source, cut.Expected, cut.IndependentlyPinnedOwner, ct);
-                        bytes = checked(bytes + verified.CiphertextBytes);
-                        if (bytes > V8PairedSnapshotVerifier.MaxCiphertextBytes)
-                            throw new InvalidDataException("The complete isolated V8 pair exceeds the ciphertext byte bound.");
-                        reports.Add(new(cut.Expected, verified));
-                    }
-                }
-                for (int i = 0; i < cuts.Length; i++)
-                {
-                    var cut = cuts[i];
-                    var report = await V8PairedSnapshotVerifier.CopyVerifiedSignedNamespaceAsync(
-                        db, source, destination, cut.Expected, cut.IndependentlyPinnedOwner, ct);
-                    if (cuts.Length > 1 && reports[i].Report != report)
-                        throw new InvalidDataException("A detached source scope no longer matches its verified cut.");
-                    if (cuts.Length == 1) reports.Add(new(cut.Expected, report));
-                    var copied = await V8PairedSnapshotVerifier.VerifySignedNamespaceAsync(
-                        db, destination, cut.Expected, cut.IndependentlyPinnedOwner, ct);
-                    if (copied != report)
-                        throw new InvalidDataException("The staged pair did not verify against the exact source snapshot.");
-                }
-                if (cuts.Length > 1)
-                {
-                    var objectsInStage = await destination.ListAsync(prefix: null, ct: ct);
-                    if (objectsInStage.Count != reports.Sum(r => r.Report.Objects)
-                        || objectsInStage.Distinct(StringComparer.Ordinal).Count() != objectsInStage.Count)
-                        throw new InvalidDataException("The staged object union is not the complete exact referenced set.");
-                }
-            }
+                reports = await CopyVerifiedVolumeSetAsync(db, source, destination, cuts, ct);
 
             // Informational only: the expected revisions and owner pins are
             // still supplied independently. Keep single-pair format unchanged.
@@ -176,7 +125,7 @@ internal static class V8QuiescedLocalPair
             }
             ct.ThrowIfCancellationRequested();
             Directory.Move(stage, pair);
-            return reports.ToArray();
+            return reports;
         }
         finally
         {
@@ -187,6 +136,76 @@ internal static class V8QuiescedLocalPair
                 catch (UnauthorizedAccessException) { }
             }
         }
+    }
+
+    internal static VolumeCut[] FreezeCuts(IReadOnlyList<VolumeCut> expected)
+    {
+        ArgumentNullException.ThrowIfNull(expected);
+        if (expected.Count is < 1 or > MaxPairedVolumes)
+            throw new ArgumentException("An exact bounded set of independent V8 volume cuts is required.");
+        var cuts = expected.ToArray();
+        if (cuts.Any(c => c is null || c.Expected is null || c.IndependentlyPinnedOwner is null)
+            || cuts.Select(c => (c.Expected.DeploymentId, c.Expected.VolumeId)).Distinct().Count() != cuts.Length)
+            throw new ArgumentException("Each V8 volume and independent owner pin must be supplied exactly once.");
+        return cuts;
+    }
+
+    /// <summary>Shared stopped-volume-set verification for a detached SQLite or
+    /// independently restored PostgreSQL DB. All scopes use the same database
+    /// cut and exact object union, with the original aggregate byte bound.</summary>
+    internal static async Task<VolumeReport[]> CopyVerifiedVolumeSetAsync(AppDbContext db,
+        IStorageProvider source, IStorageProvider destination, IReadOnlyList<VolumeCut> expected, CancellationToken ct)
+    {
+        var cuts = FreezeCuts(expected);
+        var reports = new List<VolumeReport>(cuts.Length);
+        var authorities = await db.V8VolumeAuthorities.AsNoTracking().Select(v => new
+        {
+            v.DeploymentId, v.VolumeId, v.KeyEpoch, v.OwnerId, v.CatalogRevision
+        }).Take(MaxPairedVolumes + 1).ToArrayAsync(ct);
+        if (authorities.Length != cuts.Length || cuts.Any(c => !authorities.Any(v =>
+            v.DeploymentId == c.Expected.DeploymentId && v.VolumeId == c.Expected.VolumeId
+            && v.KeyEpoch == c.Expected.KeyEpoch && v.OwnerId == c.IndependentlyPinnedOwner.UserId
+            && v.CatalogRevision == c.Expected.CatalogRevision)))
+            throw new InvalidDataException("The supplied cuts do not exactly cover the detached V8 volume authorities.");
+
+        // Pre-verify every scope before copying in the multi-volume
+        // case; enforce the original aggregate bound without growing
+        // a partial staged set beyond that bound.
+        if (cuts.Length > 1)
+        {
+            long bytes = 0;
+            foreach (var cut in cuts)
+            {
+                var verified = await V8PairedSnapshotVerifier.VerifySignedNamespaceAsync(
+                    db, source, cut.Expected, cut.IndependentlyPinnedOwner, ct);
+                bytes = checked(bytes + verified.CiphertextBytes);
+                if (bytes > V8PairedSnapshotVerifier.MaxCiphertextBytes)
+                    throw new InvalidDataException("The complete isolated V8 pair exceeds the ciphertext byte bound.");
+                reports.Add(new(cut.Expected, verified));
+            }
+        }
+        for (int i = 0; i < cuts.Length; i++)
+        {
+            var cut = cuts[i];
+            var report = await V8PairedSnapshotVerifier.CopyVerifiedSignedNamespaceAsync(
+                db, source, destination, cut.Expected, cut.IndependentlyPinnedOwner, ct);
+            if (cuts.Length > 1 && reports[i].Report != report)
+                throw new InvalidDataException("A detached source scope no longer matches its verified cut.");
+            if (cuts.Length == 1) reports.Add(new(cut.Expected, report));
+            var copied = await V8PairedSnapshotVerifier.VerifySignedNamespaceAsync(
+                db, destination, cut.Expected, cut.IndependentlyPinnedOwner, ct);
+            if (copied != report)
+                throw new InvalidDataException("The staged pair did not verify against the exact source snapshot.");
+        }
+        if (cuts.Length > 1)
+        {
+            var objectsInStage = await destination.ListAsync(prefix: null, ct: ct);
+            if (objectsInStage.Count != reports.Sum(r => r.Report.Objects)
+                || objectsInStage.Distinct(StringComparer.Ordinal).Count() != objectsInStage.Count)
+                throw new InvalidDataException("The staged object union is not the complete exact referenced set.");
+        }
+
+        return reports.ToArray();
     }
 
     private static string ConnectionString(string path, SqliteOpenMode mode) =>
