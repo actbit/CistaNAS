@@ -238,6 +238,52 @@ public sealed partial class V8OwnerVolumeEndpointTests
             Assert.Equal("generated second owner note", vm.OwnerPreview);
             Assert.Equal((1, 2, 2), (observed.Admissions, observed.Chunks, observed.Commits));
             Console.WriteLine($"V8_MOBILE_OWNER_TEXT_PREVIEW_HTTPS FULL_SHA {Convert.ToHexString(SHA256.HashData(latest))} GENERATION=2 NO_PREVIEW_WRITES");
+
+            // Generated PNG uses the same signed owner list and real pinned HTTPS
+            // bytes. The Android view uses the existing bounded product decoder;
+            // this hosted mobile-core fixture verifies byte and decode hand-off.
+            const string imageName = "mobile-owner-image.png";
+            using var generated = new SkiaSharp.SKBitmap(13, 7);
+            generated.Erase(SkiaSharp.SKColors.Teal);
+            using var encoded = generated.Encode(SkiaSharp.SKEncodedImageFormat.Png, 100);
+            byte[] png = encoded.ToArray();
+            using var imageBody = new MemoryStream(png, writable: false);
+            var imageDraft = await independent.PrepareNamedOwnerRootFileAsync(bound, volume,
+                imageName, imageBody, png.Length, ownerPassword, communicationPassword, previewLife.Token);
+            await independent.BeginOwnerFileSaveAsync(bound, imageDraft, previewLife.Token);
+            for (int ordinal = 0; ordinal < imageDraft.ChunkCount; ordinal++)
+                await independent.StageOwnerFileChunkAsync(bound, imageDraft, ordinal, previewLife.Token);
+            Assert.Equal(1L, (await independent.CommitOwnerFileSaveAsync(bound, imageDraft, previewLife.Token)).Generation);
+
+            vm.FilePassword = password;
+            await vm.ListExistingFilesCommand.ExecuteAsync(null);
+            var imageChoice = Assert.Single(vm.ExistingFiles, x => x.Path == imageName);
+            vm.SelectedExistingFile = imageChoice;
+            Assert.True(vm.HasNamedOwnerImage);
+            vm.OwnerPreviewPassword = password;
+            SkiaSharp.SKBitmap? visible = null;
+            try
+            {
+                await vm.OpenOwnerImagePreviewAsync(bytes =>
+                {
+                    Assert.Equal(SHA256.HashData(png), SHA256.HashData(bytes));
+                    return Assert.IsType<SkiaSharp.SKBitmap>(SkiaSharp.SKBitmap.Decode(bytes));
+                }, image => visible = Assert.IsType<SkiaSharp.SKBitmap>(image));
+                Assert.True(vm.HasOwnerImage, vm.OwnerPreviewStatus);
+                Assert.False(vm.HasOwnerPreview);
+                Assert.Empty(vm.OwnerPreviewPassword);
+                Assert.NotNull(visible);
+                Assert.Equal((13, 7), (visible.Width, visible.Height));
+                Assert.Equal(SkiaSharp.SKColors.Teal, visible.GetPixel(0, 0));
+                vm.SelectedExistingFile = Assert.Single(vm.ExistingFiles, x => x.Path == noteName);
+                Assert.False(vm.HasNamedOwnerImage);
+                Assert.False(vm.HasOwnerImage);
+                Assert.Empty(vm.OwnerPreviewPassword);
+                Assert.Equal((1, 2, 2), (observed.Admissions, observed.Chunks, observed.Commits));
+                Console.WriteLine($"V8_MOBILE_OWNER_IMAGE_PREVIEW_HTTPS FULL_SHA {Convert.ToHexString(SHA256.HashData(png))} SIZE=13x7 SELECTION_CLEARED");
+            }
+            finally { visible?.Dispose(); }
+
         }
         finally
         {
@@ -248,6 +294,7 @@ public sealed partial class V8OwnerVolumeEndpointTests
         mobile.Navigation.NavigateToRoot(new ConnectViewModel(mobile));
         Assert.Empty(vm.FileStatus);
         Assert.False(vm.HasOwnerPreview);
+        Assert.False(vm.HasOwnerImage);
         Assert.Empty(vm.OwnerPreview);
         Assert.Empty(vm.OwnerPreviewPassword);
         Assert.Empty(vm.VolumeIds);
