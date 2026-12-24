@@ -634,6 +634,17 @@ public sealed partial class V8SignedNamespaceRestoreTests
                 Assert.False(await srcObjects.ExistsAsync(absentKey));
                 Assert.False(await srcObjects.ExistsAsync(entries[2].ObjectKey));
                 Console.WriteLine($"V8_STOPPED_INVENTORY_{(pg ? "PG" : "SQLITE")} PRESENT=1 BOUND_ABSENT=1 UNSTAGED_ABSENT=1 RESERVED={inventory.StillReservedCiphertextBytes}");
+                // A body with no ordinal binding is not eligible for classification.
+                // This extra object exists only in the disposable source fixture.
+                using var unknown = new MemoryStream(new byte[] { 1, 2, 3 });
+                Assert.True(await srcObjects.TryCreateImmutableAsync(entries[2].ObjectKey, unknown));
+                Assert.Null(await Inspect(true, newObjects));
+                Assert.True(await srcObjects.ExistsAsync(entries[2].ObjectKey));
+                Assert.True(await srcObjects.ExistsAsync(stagedKey));
+                Assert.Equal(inventory.StillReservedCiphertextBytes,
+                    (await live.Set<V8SequentialAdmissionRecord>().AsNoTracking().SingleAsync()).ReservedCiphertextBytes);
+                Assert.Equal(2, await live.Set<V8SequentialOrdinalRecord>().CountAsync());
+                Console.WriteLine($"V8_STOPPED_INVENTORY_{(pg ? "PG" : "SQLITE")} UNBOUND_PRESENT_REFUSED");
             }
             Console.WriteLine($"SEQUENTIAL_NONREADY_STOPPED_PAIRED_SHA old={Convert.ToHexString(SHA256.HashData(g1))} current={Convert.ToHexString(SHA256.HashData(g2))} receiptCount=3 stagedObjectRetained");
         }
