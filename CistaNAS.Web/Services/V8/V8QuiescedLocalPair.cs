@@ -141,7 +141,7 @@ internal static class V8QuiescedLocalPair
                 }
                 if (cuts.Length > 1)
                 {
-                    var objectsInStage = await destination.ListAsync(ct: ct);
+                    var objectsInStage = await destination.ListAsync(prefix: null, ct: ct);
                     if (objectsInStage.Count != reports.Sum(r => r.Report.Objects)
                         || objectsInStage.Distinct(StringComparer.Ordinal).Count() != objectsInStage.Count)
                         throw new InvalidDataException("The staged object union is not the complete exact referenced set.");

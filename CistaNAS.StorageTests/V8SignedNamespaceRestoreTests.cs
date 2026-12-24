@@ -559,7 +559,7 @@ public sealed partial class V8SignedNamespaceRestoreTests
                 Assert.Equal(5, recovery.Sum(x => x.Report.Objects));
                 Assert.All(recovery, x => Assert.Equal(64, x.Report.ReferencedCiphertextSetSha256!.Length));
                 var objects = new LocalStorageProvider(Path.Combine(restored, V8QuiescedLocalPair.ObjectsDirectory));
-                Assert.Equal(5, (await objects.ListAsync()).Count);
+                Assert.Equal(5, (await objects.ListAsync(null)).Count);
                 await using var db = new AppDbContext(new DbContextOptionsBuilder<AppDbContext>()
                     .UseSqlite($"Data Source={Path.Combine(restored, V8QuiescedLocalPair.DatabaseFile)};Mode=ReadOnly;Pooling=False").Options);
                 await OpenPairAsync(db, objects, g1, 1);
