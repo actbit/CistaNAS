@@ -42,9 +42,10 @@ using CistaNAS.Client.Api;
 public sealed class V8DokanManagedReadOnlyTests
 {
     [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public async Task ExistingOwnerSessionServesManagedCallbacksWithoutLoadingDokan(bool write)
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public async Task ExistingOwnerSessionServesManagedCallbacksWithoutLoadingDokan(bool write, bool sequential)
     {
         const string owner = "v8-dokan-synthetic-owner", name = "dokan-ro-note.bin", pw = "Synthetic-dokan-Fixture-18!";
         using var lifecycle = new CancellationTokenSource();
@@ -58,6 +59,7 @@ public sealed class V8DokanManagedReadOnlyTests
         var enrollment = V8CommunicationIdentity.CreateEnrollment(phrase, V8CommunicationIdentity.CreateSalt(), 1, deployment, owner);
         var ownerPin = new V8SlotSignerPin(owner, enrollment.Card.Fingerprint);
         var storage = new LocalStorageProvider(Path.Combine(root.FullName, "objects"), enableImmutableCreate: true);
+        V8PinnedReadScope? seededTarget = null;
         try
         {
             {
@@ -83,9 +85,10 @@ public sealed class V8DokanManagedReadOnlyTests
                 await client.BeginOwnerFileSaveAsync(scope, draft, lifecycle.Token);
                 for (int i = 0; i < draft.ChunkCount; i++) await client.StageOwnerFileChunkAsync(scope, draft, i, lifecycle.Token);
                 Assert.Equal(1, (await client.CommitOwnerFileSaveAsync(scope, draft, lifecycle.Token)).Generation);
+                seededTarget = new(draft.File, 2);
                 await setupHost.StopAsync();
             }
-            if (write)
+            if (write && !sequential)
             {
                 // Two separate signed path projections. Cleanup never publishes; only the explicit flush does.
                 byte[] next = original[..^17].Select((b, offset) => (byte)(b ^ (offset % 211))).ToArray();
@@ -144,6 +147,79 @@ public sealed class V8DokanManagedReadOnlyTests
                     Assert.Equal(SHA256.HashData(next), SHA256.HashData(sameSessionBytes));
                     commit.CloseFile(mountedPath, reopened);
                     Console.WriteLine($"V8_DOKAN_REFRESHED_LIST_AND_REOPEN_SHA {freshCount} {Convert.ToHexString(SHA256.HashData(sameSessionBytes))}");
+                    await writing.StopAsync();
+                }
+                original = next;
+            }
+            if (sequential)
+            {
+                // Real authenticated private sequential route, genuine managed
+                // Dokan callbacks only. Never load/install the native driver.
+                var target = Assert.IsType<V8PinnedReadScope>(seededTarget);
+                byte[] next = Enumerable.Range(0, 5 * 1024 * 1024 + 19).Select(i => (byte)(i * 31 + 17)).ToArray();
+                string mountedPath = "\\" + name;
+                await using (var writing = BuildHttps(writes: true, sequentialTarget: target))
+                {
+                    await writing.StartAsync();
+                    using var client = await LoginOwnerAsync(writing);
+                    var scope = client.BindOwnerVolumes(Assert.IsType<V8OwnSigningIdentity>(await client.GetOwnAsync()), deployment, ownerPin);
+                    var vol = Assert.IsType<V8OwnOwnerVolume>(await client.ReadOwnOwnerVolumeAsync(scope, volume));
+                    var mode = DokanFileAccess.WriteData;
+                    using (var abandoned = await V8DokanReadOnlyFileSystem.OpenPrivateSequentialWriteFixtureAsync(
+                        client, scope, vol, enrollment.Card, volumePass, _ => ValueTask.FromResult(phrase.ToArray()), lifecycle.Token))
+                    {
+                        var edit = new CallbackInfo();
+                        Assert.Equal(DokanResult.Success, abandoned.CreateFile(mountedPath, mode, FileShare.None,
+                            FileMode.Open, FileOptions.None, FileAttributes.Normal, edit));
+                        Assert.Equal(DokanResult.Success, abandoned.SetEndOfFile(mountedPath, next.Length, edit));
+                        Assert.Equal(DokanResult.Success, abandoned.WriteFile(mountedPath, next[..65536], out int written, 0, edit));
+                        Assert.Equal(65536, written);
+                        abandoned.Cleanup(mountedPath, edit);
+                        abandoned.CloseFile(mountedPath, edit);
+                        var previous = new CallbackInfo();
+                        Assert.Equal(DokanResult.Success, abandoned.CreateFile(mountedPath, DokanFileAccess.GenericRead, FileShare.Read,
+                            FileMode.Open, FileOptions.None, FileAttributes.Normal, previous));
+                        var old = new byte[original.Length];
+                        Assert.Equal(DokanResult.Success, abandoned.ReadFile(mountedPath, old, out int read, 0, previous));
+                        Assert.Equal(original.Length, read);
+                        Assert.Equal(SHA256.HashData(original), SHA256.HashData(old));
+                        abandoned.CloseFile(mountedPath, previous);
+                    }
+                    using var commit = await V8DokanReadOnlyFileSystem.OpenPrivateSequentialWriteFixtureAsync(
+                        client, scope, vol, enrollment.Card, volumePass, _ => ValueTask.FromResult(phrase.ToArray()), lifecycle.Token);
+                    Assert.Equal(DokanResult.AccessDenied, commit.CreateFile(mountedPath,
+                        DokanFileAccess.ReadData | DokanFileAccess.WriteData, FileShare.None,
+                        FileMode.Open, FileOptions.None, FileAttributes.Normal, new CallbackInfo()));
+                    var writer = new CallbackInfo();
+                    Assert.Equal(DokanResult.Success, commit.CreateFile(mountedPath, mode, FileShare.None,
+                        FileMode.Open, FileOptions.None, FileAttributes.Normal, writer));
+                    Assert.Equal(DokanResult.Success, commit.SetEndOfFile(mountedPath, next.Length, writer));
+                    for (int offset = 0; offset < next.Length;)
+                    {
+                        int n = Math.Min(65536, next.Length - offset);
+                        Assert.Equal(DokanResult.Success, commit.WriteFile(mountedPath, next.AsSpan(offset, n).ToArray(),
+                            out int written, offset, writer));
+                        Assert.Equal(n, written);
+                        offset += n;
+                    }
+                    Assert.Equal(DokanResult.Success, commit.FlushFileBuffers(mountedPath, writer));
+                    Assert.Equal(DokanResult.Success, commit.FlushFileBuffers(mountedPath, writer));
+                    Assert.Equal(DokanResult.Success, commit.GetFileInformation(mountedPath, out var stat, new CallbackInfo()));
+                    Assert.Equal(next.LongLength, stat.Length);
+                    commit.Cleanup(mountedPath, writer);
+                    var readHandle = new CallbackInfo();
+                    Assert.Equal(DokanResult.Success, commit.CreateFile(mountedPath, DokanFileAccess.GenericRead, FileShare.Read,
+                        FileMode.Open, FileOptions.None, FileAttributes.Normal, readHandle));
+                    byte[] observed = new byte[next.Length];
+                    Assert.Equal(DokanResult.Success, commit.ReadFile(mountedPath, observed, out int total, 0, readHandle));
+                    Assert.Equal(next.Length, total);
+                    Assert.Equal(SHA256.HashData(next), SHA256.HashData(observed));
+                    commit.CloseFile(mountedPath, readHandle);
+                    await using var verify = writing.Services.CreateAsyncScope();
+                    var db = verify.ServiceProvider.GetRequiredService<AppDbContext>();
+                    Assert.Equal(2, await db.Set<V8SaveOperationReceipt>().CountAsync());
+                    Assert.Equal(2L, (await db.V8VolumeAuthorities.AsNoTracking().SingleAsync()).CatalogRevision);
+                    Console.WriteLine($"V8_DOKAN_PRIVATE_SEQUENTIAL_MANAGED_SHA BYTES={total} SHA={Convert.ToHexString(SHA256.HashData(observed))} CLEANUP_UNPUBLISHED FLUSH_ONCE");
                     await writing.StopAsync();
                 }
                 original = next;
@@ -224,7 +300,7 @@ public sealed class V8DokanManagedReadOnlyTests
                 peer is not null && (errors & ~SslPolicyErrors.RemoteCertificateChainErrors) == SslPolicyErrors.None
                 && CryptographicOperations.FixedTimeEquals(peer.GetCertHash(HashAlgorithmName.SHA256), cert.GetCertHash(HashAlgorithmName.SHA256))
         };
-        WebApplication BuildHttps(bool writes, bool createNamed = false)
+        WebApplication BuildHttps(bool writes, bool createNamed = false, V8PinnedReadScope? sequentialTarget = null)
         {
             const string issuer = "sequential-commit-fixture";
             const string audience = "sequential-commit-loopback-client";
@@ -286,6 +362,12 @@ public sealed class V8DokanManagedReadOnlyTests
             app.MapV8PinnedFileReads(deployment, storage);
             if (createNamed) app.MapV8NamedAdmittedFileWrites(deployment, storage);
             if (writes) app.MapV8SignedAdmittedFileWrites(deployment, storage);
+            if (sequentialTarget is not null)
+                app.MapPrivateNamedSequentialReplacement(sequentialTarget, ownerPin,
+                    () => new AppDbContext(new DbContextOptionsBuilder<AppDbContext>()
+                        .UseSqlite($"Data Source={dbPath};Pooling=False",
+                            sqlite => sqlite.MigrationsAssembly("CistaNAS.Web.Migrations.Sqlite")).Options),
+                    storage, explicitlyEnabled: true);
             return app;
         }
 

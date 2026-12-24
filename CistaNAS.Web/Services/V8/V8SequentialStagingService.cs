@@ -10,10 +10,11 @@ namespace CistaNAS.Web.Services.V8;
 
 /// <summary>Private v1 durable sequential readiness proof. No HTTP registration,
 /// file descriptor switch, legacy writer change, reclamation, or general read route.</summary>
-internal sealed class V8SequentialStagingService(AppDbContext db, IStorageProvider storage, string owner)
+internal sealed class V8SequentialStagingService(AppDbContext db, IStorageProvider storage, string owner,
+    bool enableSecondNamedReplacement = false, bool enableBoundedNamedHistory = false)
 {
     private const int MaxReservationsPerVolume = 2;
-    private const long MaxReservedBytesPerVolume = 2L * (V8SequentialSavePreparation.MaxPlainLength
+    internal const long MaxReservedBytesPerVolume = 2L * (V8SequentialSavePreparation.MaxPlainLength
         + V8SequentialSavePreparation.MaxObjects * E2eeCrypto.ChunkOverhead + E2eeCrypto.SaltSize);
     private const int MaxIntentBytes = 128 * 1024;
 
@@ -95,8 +96,38 @@ internal sealed class V8SequentialStagingService(AppDbContext db, IStorageProvid
             charged = review.ProjectedCountAfterCredit;
             chargedBytes = review.ProjectedBytesAfterCredit;
         }
-        if (charged >= MaxReservationsPerVolume || chargedBytes > MaxReservedBytesPerVolume - bounded.Reserved)
-            throw new InvalidDataException("The retained sequential reservation quota is exhausted.");
+        if (credit is not null)
+        {
+            // The stopped admission-only credit and named history allowances are
+            // separate. Never combine credit with extended retained history.
+            if (charged >= MaxReservationsPerVolume || chargedBytes > MaxReservedBytesPerVolume - bounded.Reserved)
+                throw new InvalidDataException("The retained sequential reservation quota is exhausted.");
+        }
+        else
+        {
+            // Ordinary admission charges all retained bytes, including tombstones.
+            if (charged >= V8SequentialNamedLineage.MaxNamedContentGeneration
+                || charged >= MaxReservationsPerVolume && (!enableBoundedNamedHistory
+                    || request.PreviousGeneration is < 3 or >= V8SequentialNamedLineage.MaxNamedContentGeneration
+                    || charged != request.PreviousGeneration - 1))
+                throw new InvalidDataException("The retained sequential reservation quota is exhausted.");
+            if (chargedBytes > MaxReservedBytesPerVolume - bounded.Reserved)
+                throw new InvalidDataException("The retained sequential byte quota is exhausted.");
+            if (charged >= MaxReservationsPerVolume)
+            {
+                var history = await byVolume.OrderBy(r => r.ExpectedGeneration)
+                    .Take(V8SequentialNamedLineage.MaxNamedContentGeneration).ToArrayAsync(ct);
+                if (history.Length != charged || history.Where((r, i) => r.FileId != bounded.File.FileId
+                    || r.OwnerId != owner || r.KeyEpoch != bounded.File.KeyEpoch || r.ExpectedGeneration != i + 1L
+                    || r.ReadyCommitSha256 is not { Length: 32 } || r.AbandonedCatalogRevision is not null
+                    || r.AbandonedPriorRevision is not null || r.AbsenceObservedCatalogRevision is not null
+                    || r.AbsenceObservedReferenceSetSha256 is not null || r.AdmissionOnlyCreditCatalogRevision is not null
+                    || r.AdmissionOnlyCreditPriorSetSha256 is not null).Any())
+                    throw new InvalidDataException("Only the exact retained completed named lineage may use this bounded history.");
+                // LockCurrentAsync already verifies the live named predecessor
+                // and historical receipts under the same authority transaction.
+            }
+        }
         db.Add(new V8SequentialAdmissionRecord
         {
             DeploymentId = bounded.File.DeploymentId, VolumeId = bounded.File.VolumeId, FileId = bounded.File.FileId,
@@ -272,8 +303,19 @@ internal sealed class V8SequentialStagingService(AppDbContext db, IStorageProvid
                     r.DeploymentId == file.DeploymentId && r.VolumeId == file.VolumeId && r.FileId == file.FileId, ct))
                 throw new InvalidDataException("The target already exists.");
         }
+        else if (enableBoundedNamedHistory && request.PreviousGeneration is >= 3 and < V8SequentialNamedLineage.MaxNamedContentGeneration)
+        {
+            if (await V8SequentialCommittedReadService.ReadNamedUnderSnapshotAsync(
+                    db, new(file, request.PreviousGeneration), owner, ct) is null)
+                throw new InvalidDataException("The bounded named predecessor is not the exact signed committed generation.");
+        }
         else if (await descriptors.ReadCommittedOwnAsync(file, owner, request.PreviousGeneration, ct) is null)
-            throw new InvalidDataException("The expected old generation is no longer current.");
+        {
+            if (!enableSecondNamedReplacement || request.PreviousGeneration != 2
+                || await V8SequentialCommittedReadService.ReadNamedUnderSnapshotAsync(
+                    db, new(file, 2), owner, ct) is null)
+                throw new InvalidDataException("The expected old generation is no longer current.");
+        }
     }
 
     private void RequireStandalone()

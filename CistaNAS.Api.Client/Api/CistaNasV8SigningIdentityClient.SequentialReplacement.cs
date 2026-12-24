@@ -1,11 +1,45 @@
+using System.Net;
 using CistaNAS.Shared.Crypto.V8;
 
 namespace CistaNAS.Client.Api;
 
 public sealed partial class CistaNasV8SigningIdentityClient
 {
-    // Dormant owner-only adapter. No UI, startup discovery, ordinary filesystem
-    // route, receiver access, or legacy write fallback is wired to this protocol.
+    /// <summary>Probe only the numeric-loopback bound named writer. This
+    /// returns a hint that the caller must independently match to its signed
+    /// path/generation before opening a write handle. Absence preserves the
+    /// old bounded writer; a stopped or invalid response fails closed.</summary>
+    internal async Task<V8PinnedReadScope?> ReadPrivateNamedSequentialCapabilityAsync(
+        V8OwnerVolumesSession login, Guid volumeId, CancellationToken ct = default)
+    {
+        RequireOwnerVolumesSession(login);
+        var expected = GetExpectedOwnerScope(login, volumeId);
+        if (!IsNumericLoopbackSession) return null;
+        using var deadline = ReceiverDeadline(ct);
+        using var request = CreateRequest(HttpMethod.Get,
+            V8SequentialReplacementHttp.Route + $"/capability?volume={volumeId:D}");
+        using var response = await _http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead,
+            deadline.Token).ConfigureAwait(false);
+        if (response.StatusCode == HttpStatusCode.NotFound
+            || response.StatusCode == HttpStatusCode.OK && response.Content.Headers.ContentType?.MediaType == "text/html")
+            return null;
+        if (response.StatusCode == HttpStatusCode.ServiceUnavailable)
+            throw new InvalidOperationException("The private V8 sequential writer is stopped.");
+        if (response.StatusCode != HttpStatusCode.OK || response.Headers.CacheControl?.NoStore != true)
+            throw new InvalidDataException("The private V8 sequential capability response is invalid.");
+        var capability = await ReadReceiverJsonAsync<V8PrivateSequentialCapability>(response, 4096, deadline.Token)
+            .ConfigureAwait(false);
+        if (capability.Protocol != V8SequentialReplacementHttp.NamedCapabilityVersion
+            || capability.MaxPlainLength != V8SequentialReplacementHttp.MaxPrivatePlainLength
+            || capability.Target is not { ContentGeneration: >= 2, File: { } file }
+            || file.DeploymentId != expected.DeploymentId || file.VolumeId != expected.VolumeId
+            || file.KeyEpoch != expected.KeyEpoch || file.FileId == Guid.Empty)
+            throw new InvalidDataException("The private sequential hint does not match the selected verified owner volume.");
+        return capability.Target;
+    }
+
+    // Private owner-only adapter; the exact independently verified target is
+    // still required. No public normal writer route or receiver access.
     internal async Task<V8PinnedReadScope> ReplacePrivateSequentialOwnerFileAsync(
         V8OwnerVolumesSession login, V8PinnedReadScope exactTarget, Guid operationId,
         long length, Stream plaintext, byte[] groupKey, ReadOnlyMemory<byte> communicationPassphrase,

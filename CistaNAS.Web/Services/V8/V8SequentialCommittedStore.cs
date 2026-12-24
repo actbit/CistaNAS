@@ -39,7 +39,8 @@ internal static class V8SequentialMarker
 
 /// <summary>Optional isolated publisher only after all immutable objects were
 /// verified and the exact ready receipt committed. No route or general writer.</summary>
-internal sealed class V8SequentialCommittedStore(AppDbContext db, string owner)
+internal sealed class V8SequentialCommittedStore(AppDbContext db, string owner,
+    bool enableSecondNamedReplacement = false, bool enableBoundedNamedHistory = false)
 {
     internal Task<V8SequentialCommitReceipt> PublishUnnamedReplacementAsync(V8SequentialCommitIntent supplied,
         CancellationToken ct = default) => PublishAsync(supplied, named: false, ct);
@@ -72,6 +73,8 @@ internal sealed class V8SequentialCommittedStore(AppDbContext db, string owner)
         var replay = await receipts.SingleOrDefaultAsync(r => r.SaveId == request.SaveId, ct);
         byte[] receiptDigest = digest;
         V8InitialNameLineage? initial = null;
+        bool laterNamed = named && (enableSecondNamedReplacement && request.PreviousGeneration == 2
+            || enableBoundedNamedHistory && request.PreviousGeneration is >= 3 and < V8SequentialNamedLineage.MaxNamedContentGeneration);
         if (named)
         {
             long generation = replay is null ? request.PreviousGeneration : request.Target.ContentGeneration;
@@ -79,9 +82,10 @@ internal sealed class V8SequentialCommittedStore(AppDbContext db, string owner)
                 x.DeploymentId == scope.DeploymentId && x.VolumeId == scope.VolumeId && x.FileId == scope.FileId
                 && x.KeyEpoch == scope.KeyEpoch && x.Generation == generation, ct);
             var card = await V8SequentialNamedLineage.ReadOwnerCardAsync(db, scope.DeploymentId, owner, ct);
-            if (request.PreviousGeneration != 1 || row is null || card is null
+            if ((request.PreviousGeneration != 1 && !laterNamed) || row is null || card is null
                 || !V8InitialNameLineage.TryRead(row, out initial) || initial is null
-                || await V8SequentialNamedLineage.VerifyInitialAsync(db, scope, initial, card, ct) is null)
+                || await V8SequentialNamedLineage.VerifyInitialAsync(db, scope, initial, card, ct) is null
+                || laterNamed && !await V8SequentialNamedLineage.VerifyRetainedThroughAsync(db, scope, initial, owner, request.PreviousGeneration, ct))
                 throw new InvalidDataException("The exact live initial signed name and completed receipt are required.");
             receiptDigest = V8SequentialNamedLineage.BindReceipt(digest, initial);
             if (replay is not null && (!V8SequentialMarker.IsNamed(row.ObjectManifest)
@@ -97,9 +101,16 @@ internal sealed class V8SequentialCommittedStore(AppDbContext db, string owner)
             return new(request.SaveId, request.Target);
         }
 
-        var current = await descriptors.ReadCommittedOwnAsync(scope, owner, request.PreviousGeneration, ct);
-        if (current is not { HasAtomicOwnerProof: true } || current.Manifest?.HasAnyNameLineage != named
-            || await receipts.AnyAsync(r => r.CompletedGeneration == null, ct)
+        bool validCurrent;
+        if (laterNamed)
+            validCurrent = await V8SequentialCommittedReadService.ReadNamedUnderSnapshotAsync(
+                db, new(scope, request.PreviousGeneration), owner, ct) is not null;
+        else
+        {
+            var current = await descriptors.ReadCommittedOwnAsync(scope, owner, request.PreviousGeneration, ct);
+            validCurrent = current is { HasAtomicOwnerProof: true } && current.Manifest?.HasAnyNameLineage == named;
+        }
+        if (!validCurrent || await receipts.AnyAsync(r => r.CompletedGeneration == null, ct)
             || await db.Set<V8UploadAdmissionRecord>().AsNoTracking().AnyAsync(a =>
                 a.DeploymentId == scope.DeploymentId && a.VolumeId == scope.VolumeId && a.FileId == scope.FileId
                 && !receipts.Any(r => r.SaveId == a.SaveId && r.OwnerId == a.OwnerId

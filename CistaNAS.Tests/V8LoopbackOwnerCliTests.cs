@@ -764,8 +764,17 @@ public sealed class V8LoopbackOwnerCliTests
                     {
                         mountedLogin.Cancel();
                         await WaitForUiAsync(() => !window.IsVisible, deadline.Token);
-                        while (await MountToolAsync("mountpoint", "-q", mount) == 0)
+                        // A nonzero mountpoint exit is not necessarily an unmounted
+                        // directory (e.g. transient stat failure during native teardown).
+                        // Wait only for the documented unmounted exit code, bounded by
+                        // the existing deadline, then verify the directory remains.
+                        int result;
+                        while ((result = await MountToolAsync("mountpoint", "-q", mount)) != 32)
+                        {
+                            Assert.Contains(result, new[] { 0, 1 });
                             await Task.Delay(25, deadline.Token);
+                        }
+                        Assert.True(Directory.Exists(mount));
                     }
                     Assert.Equal(32, await MountToolAsync("mountpoint", "-q", mount));
                     Console.WriteLine($"V8_LINUX_UI_NATIVE_CLEAN {iteration}");

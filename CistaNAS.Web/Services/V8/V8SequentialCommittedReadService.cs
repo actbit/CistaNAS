@@ -38,38 +38,43 @@ internal sealed class V8SequentialCommittedReadService(AppDbContext db)
                 await using var read = sqlite.BeginTransaction(IsolationLevel.Serializable, deferred: true);
                 await using var enlisted = await db.Database.UseTransactionAsync(read, ct)
                     ?? throw new InvalidOperationException("Could not enlist sequential owner read snapshot.");
-                var found = await ReadNamedAsync();
+                var found = await ReadNamedUnderSnapshotAsync(db, expected, authenticatedOwner, ct);
                 await enlisted.CommitAsync(ct);
                 return found;
             }
             finally { await db.Database.CloseConnectionAsync(); }
         }
         await using var tx = await db.Database.BeginTransactionAsync(IsolationLevel.RepeatableRead, ct);
-        var result = await ReadNamedAsync();
+        var result = await ReadNamedUnderSnapshotAsync(db, expected, authenticatedOwner, ct);
         await tx.CommitAsync(ct);
         return result;
+    }
 
-        async Task<V8SequentialCommitIntent?> ReadNamedAsync()
-        {
-            var row = await db.Set<V8FileDescriptorRecord>().AsNoTracking().SingleOrDefaultAsync(f =>
-                f.DeploymentId == file.DeploymentId && f.VolumeId == file.VolumeId && f.FileId == file.FileId
-                && f.KeyEpoch == file.KeyEpoch && f.Generation == expected.ContentGeneration
-                && db.V8VolumeAuthorities.Any(v => v.DeploymentId == file.DeploymentId && v.VolumeId == file.VolumeId
-                    && v.OwnerId == authenticatedOwner && v.KeyEpoch == file.KeyEpoch && !v.IsRetired
-                    && v.ProtocolVersion == V8VolumeBootstrap.ProtocolVersion && v.CatalogRevision.HasValue
-                    && v.OwnerPasswordWrappedGroupKey != null)
-                && !db.Set<V8NamespaceFileTombstoneRecord>().Any(t => t.DeploymentId == file.DeploymentId
-                    && t.VolumeId == file.VolumeId && t.FileId == file.FileId), ct);
-            if (row is null || !V8SequentialMarker.IsNamed(row.ObjectManifest)
-                || !V8SequentialMarker.TryRead(row.ObjectManifest, out Guid save, out _, out _)) return null;
-            var receipt = await db.Set<V8SaveOperationReceipt>().AsNoTracking().SingleOrDefaultAsync(r =>
-                r.DeploymentId == file.DeploymentId && r.VolumeId == file.VolumeId && r.FileId == file.FileId
-                && r.SaveId == save, ct);
-            var card = await V8SequentialNamedLineage.ReadOwnerCardAsync(db, file.DeploymentId, authenticatedOwner, ct);
-            if (receipt is null || card is null) return null;
-            return await ValidateCommittedAsync(db, row, receipt, expected, new(authenticatedOwner, card.Fingerprint),
-                card, ct, allowNamed: true);
-        }
+    // Existing short read snapshot or catalog-fenced writer only. This validates
+    // the exact current named descriptor using the same owner and lineage checks.
+    internal static async Task<V8SequentialCommitIntent?> ReadNamedUnderSnapshotAsync(AppDbContext db,
+        V8PinnedReadScope expected, string authenticatedOwner, CancellationToken ct)
+    {
+        if (db.Database.CurrentTransaction is null || expected is not { ContentGeneration: >= 2, File: { } file }
+            || string.IsNullOrWhiteSpace(authenticatedOwner) || authenticatedOwner.Length > 256) return null;
+        var row = await db.Set<V8FileDescriptorRecord>().AsNoTracking().SingleOrDefaultAsync(f =>
+            f.DeploymentId == file.DeploymentId && f.VolumeId == file.VolumeId && f.FileId == file.FileId
+            && f.KeyEpoch == file.KeyEpoch && f.Generation == expected.ContentGeneration
+            && db.V8VolumeAuthorities.Any(v => v.DeploymentId == file.DeploymentId && v.VolumeId == file.VolumeId
+                && v.OwnerId == authenticatedOwner && v.KeyEpoch == file.KeyEpoch && !v.IsRetired
+                && v.ProtocolVersion == V8VolumeBootstrap.ProtocolVersion && v.CatalogRevision.HasValue
+                && v.OwnerPasswordWrappedGroupKey != null)
+            && !db.Set<V8NamespaceFileTombstoneRecord>().Any(t => t.DeploymentId == file.DeploymentId
+                && t.VolumeId == file.VolumeId && t.FileId == file.FileId), ct);
+        if (row is null || !V8SequentialMarker.IsNamed(row.ObjectManifest)
+            || !V8SequentialMarker.TryRead(row.ObjectManifest, out Guid save, out _, out _)) return null;
+        var receipt = await db.Set<V8SaveOperationReceipt>().AsNoTracking().SingleOrDefaultAsync(r =>
+            r.DeploymentId == file.DeploymentId && r.VolumeId == file.VolumeId && r.FileId == file.FileId
+            && r.SaveId == save, ct);
+        var card = await V8SequentialNamedLineage.ReadOwnerCardAsync(db, file.DeploymentId, authenticatedOwner, ct);
+        if (receipt is null || card is null) return null;
+        return await ValidateCommittedAsync(db, row, receipt, expected, new(authenticatedOwner, card.Fingerprint),
+            card, ct, allowNamed: true);
     }
 
     private async Task<V8SequentialCommitIntent?> DescribeCoreAsync(V8PinnedReadScope expected,
@@ -113,7 +118,8 @@ internal sealed class V8SequentialCommittedReadService(AppDbContext db)
     {
         var file = expected.File;
         bool named = V8SequentialMarker.IsNamed(row.ObjectManifest);
-        if (named != allowNamed || !V8InitialNameLineage.TryRead(row, out var initial)
+        if (named != allowNamed || named && expected.ContentGeneration > V8SequentialNamedLineage.MaxNamedContentGeneration
+            || !V8InitialNameLineage.TryRead(row, out var initial)
             || named != (initial is not null)) return null;
         if (row.DeploymentId != file.DeploymentId || row.VolumeId != file.VolumeId || row.FileId != file.FileId
             || row.KeyEpoch != file.KeyEpoch || row.Generation != expected.ContentGeneration
@@ -127,7 +133,8 @@ internal sealed class V8SequentialCommittedReadService(AppDbContext db)
         if (ready is null) return null;
         var r = new V8SequentialReservation(expected, save, ready.ExpectedPlaintextLength, V8SequentialSavePreparation.PlainChunkLimit);
         if (ready.ReadyCommitSha256 is not { Length: 32 } readyDigest
-            || initial is not null && (r.PreviousGeneration != 1
+            || initial is not null && (!await V8SequentialNamedLineage.VerifyRetainedThroughAsync(
+                    db, file, initial, pin.UserId, r.PreviousGeneration, ct)
                 || await V8SequentialNamedLineage.VerifyInitialAsync(db, file, initial, card, ct) is null)
             || !CryptographicOperations.FixedTimeEquals(digest, initial is null ? readyDigest
                 : V8SequentialNamedLineage.BindReceipt(readyDigest, initial))

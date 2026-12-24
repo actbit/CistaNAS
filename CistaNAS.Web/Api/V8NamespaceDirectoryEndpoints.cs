@@ -19,17 +19,20 @@ internal static class V8NamespaceDirectoryEndpoints
         UnmappedMemberHandling = JsonUnmappedMemberHandling.Disallow,
     };
 
-    internal static void MapV8NamespaceDirectories(this IEndpointRouteBuilder app, Guid deployment)
-        => MapDirectories(app, deployment, directChild: false);
+    internal static void MapV8NamespaceDirectories(this IEndpointRouteBuilder app, Guid deployment,
+        V8SequentialWriterDrain? writerDrain = null)
+        => MapDirectories(app, deployment, directChild: false, writerDrain: writerDrain);
 
-    internal static void MapV8NamespaceChildDirectories(this IEndpointRouteBuilder app, Guid deployment)
-        => MapDirectories(app, deployment, directChild: true);
+    internal static void MapV8NamespaceChildDirectories(this IEndpointRouteBuilder app, Guid deployment,
+        V8SequentialWriterDrain? writerDrain = null)
+        => MapDirectories(app, deployment, directChild: true, writerDrain: writerDrain);
 
-    private static void MapDirectories(IEndpointRouteBuilder app, Guid deployment, bool directChild)
+    private static void MapDirectories(IEndpointRouteBuilder app, Guid deployment, bool directChild, V8SequentialWriterDrain? writerDrain)
     {
         if (deployment == Guid.Empty) throw new ArgumentException("V8 deployment identity required.");
         var routes = app.MapGroup("/api/v8/owner/volumes").RequireRateLimiting("api")
             .RequireAuthorization(new AuthorizeAttribute { AuthenticationSchemes = JwtBearerDefaults.AuthenticationScheme });
+        V8OwnerWriteLifecycle.GuardMutations(routes, V8OwnerWriteLifecycle.Bind(app, writerDrain));
         routes.MapPost("/{volume:guid}/namespace/" + (directChild ? "root-child-directories" : "root-directories"), async (Guid volume, int epoch, HttpContext ctx,
             UserManager<ApplicationUser> users, AppDbContext db) =>
         {
