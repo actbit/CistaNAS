@@ -28,6 +28,7 @@ internal sealed class V8DokanReadOnlyFileSystem : IDokanOperations, IDisposable
     private string? _writablePath;
     private Func<CancellationToken, Task<ComputerView>>? _refresh;
     private Func<Entry, CancellationToken, Task<V8FuseWriteCoordinator>>? _openWriter;
+    private Func<Entry, CancellationToken, Task<V8FuseKnownLengthWriteSession>>? _openSequential;
     private bool _refreshRequired;
 
     private sealed record Entry(string Path, V8VerifiedNamespaceEntry? Signed, long Length);
@@ -40,9 +41,14 @@ internal sealed class V8DokanReadOnlyFileSystem : IDokanOperations, IDisposable
         internal bool WantsWrite { get; } = wantsWrite;
         internal readonly object Io = new();
         internal V8FuseWriteCoordinator? Writer { get; set; }
+        internal V8FuseKnownLengthWriteSession? Sequential { get; set; }
         internal V8PinnedFileReader? Reader { get; set; }
         public void Dispose()
         {
+            // Cancel an unsealed sequential stream before waiting on the
+            // callback lock, so a write blocked by backpressure can unwind.
+            // A sealed explicit flush still owns its outcome.
+            if (Sequential is { } sequential) sequential.DisposeAsync().AsTask().GetAwaiter().GetResult();
             lock (Io)
             {
                 Reader?.Dispose();
@@ -158,6 +164,49 @@ internal sealed class V8DokanReadOnlyFileSystem : IDokanOperations, IDisposable
         catch { adapter.Dispose(); throw; }
     }
 
+    /// <summary>Managed-callback-only opt-in for the existing exact private
+    /// named sequential writer. Does not mount a Dokan driver or advertise
+    /// ordinary writable mount capability.</summary>
+    internal static async Task<V8DokanReadOnlyFileSystem> OpenPrivateSequentialWriteFixtureAsync(
+        CistaNasV8SigningIdentityClient client, V8OwnerVolumesSession owner, V8OwnOwnerVolume volume,
+        V8ContactIdentityCard independentlyPinnedCard, ReadOnlyMemory<byte> volumePassword,
+        Func<CancellationToken, ValueTask<byte[]>> readCommunicationPassphrase,
+        CancellationToken loginLifetime, CancellationToken ct = default)
+    {
+        ArgumentNullException.ThrowIfNull(readCommunicationPassphrase);
+        var target = await client.ReadPrivateNamedSequentialCapabilityAsync(owner, volume.Scope.VolumeId, ct)
+            ?? throw new NotSupportedException("The private named sequential writer is unavailable.");
+        var adapter = await OpenAsync(client, owner, volume, independentlyPinnedCard, volumePassword, loginLifetime, ct);
+        try
+        {
+            var entry = adapter._view.Paths.Values.SingleOrDefault(e => e.Signed?.FileScope?.File == target.File);
+            if (entry?.Signed?.FileScope is not { } prior || prior.ContentGeneration != target.ContentGeneration - 1)
+                throw new InvalidDataException("The sequential capability is not the next independently verified mounted file generation.");
+            adapter._writablePath = entry.Path;
+            adapter._refresh = token => LoadViewAsync(client, owner, volume, independentlyPinnedCard,
+                adapter._group, adapter._session.Token, token);
+            adapter._openSequential = async (candidate, token) =>
+            {
+                using var baseline = await adapter._open(candidate, token);
+                if (baseline.Scope != prior || baseline.Scope.File != target.File)
+                    throw new InvalidDataException("The private sequential predecessor has changed.");
+                Guid operation = Guid.NewGuid();
+                return new V8FuseKnownLengthWriteSession(target, async (body, length, stop) =>
+                {
+                    byte[] communication = await readCommunicationPassphrase(stop);
+                    try
+                    {
+                        return await client.ReplacePrivateSequentialOwnerFileAsync(owner, target, operation,
+                            length, body, adapter._group, communication, adapter._session.Token, stop);
+                    }
+                    finally { CryptographicOperations.ZeroMemory(communication); }
+                }, adapter._session.Token);
+            };
+            return adapter;
+        }
+        catch { adapter.Dispose(); throw; }
+    }
+
     public NtStatus CreateFile(string fileName, DokanFileAccess access, FileShare share,
         FileMode mode, FileOptions options, FileAttributes attributes, IDokanFileInfo info)
     {
@@ -167,7 +216,9 @@ internal sealed class V8DokanReadOnlyFileSystem : IDokanOperations, IDisposable
         const DokanFileAccess writeBits = DokanFileAccess.WriteData | DokanFileAccess.GenericWrite;
         bool wantsWrite = (access & writeBits) != 0;
         if (mode != FileMode.Open || (access & ~(readBits | writeBits)) != 0
-            || (wantsWrite && (_openWriter is null || share != FileShare.None || options != FileOptions.None))
+            || (wantsWrite && ((_openWriter is null && _openSequential is null)
+                || share != FileShare.None || options != FileOptions.None
+                || _openSequential is not null && (access & (DokanFileAccess.ReadData | DokanFileAccess.GenericRead)) != 0))
             || info.DeletePending
             || (options & FileOptions.DeleteOnClose) != 0)
             return DokanResult.AccessDenied;
@@ -193,15 +244,19 @@ internal sealed class V8DokanReadOnlyFileSystem : IDokanOperations, IDisposable
             }
             V8PinnedFileReader? reader = null;
             V8FuseWriteCoordinator? writer = null;
+            V8FuseKnownLengthWriteSession? sequential = null;
             try
             {
-                if (wantsWrite) writer = _openWriter!(node, _session.Token).GetAwaiter().GetResult();
+                if (wantsWrite && _openSequential is not null) sequential = _openSequential(node, _session.Token).GetAwaiter().GetResult();
+                else if (wantsWrite) writer = _openWriter!(node, _session.Token).GetAwaiter().GetResult();
                 else if (wantsRead) reader = _open(node, _session.Token).GetAwaiter().GetResult();
                 lock (_state)
                 {
                     _session.Token.ThrowIfCancellationRequested();
                     handle.Writer = writer;
                     writer = null;
+                    handle.Sequential = sequential;
+                    sequential = null;
                     handle.Reader = reader;
                     reader = null;
                     info.IsDirectory = directory;
@@ -218,6 +273,7 @@ internal sealed class V8DokanReadOnlyFileSystem : IDokanOperations, IDisposable
             {
                 reader?.Dispose();
                 if (writer is not null) writer.DisposeAsync().AsTask().GetAwaiter().GetResult();
+                if (sequential is not null) sequential.DisposeAsync().AsTask().GetAwaiter().GetResult();
             }
         });
     }
@@ -299,6 +355,17 @@ internal sealed class V8DokanReadOnlyFileSystem : IDokanOperations, IDisposable
     {
         if (info.Context is Handle handle)
         {
+            if (handle.Sequential is not null)
+            {
+                // Detach first; cancellation of backpressure must not wait for
+                // the writer's callback lock. The session's own close order
+                // decides whether an already sealed flush completes.
+                bool detached;
+                lock (_state) detached = _handles.TryRemove(handle, out _);
+                if (detached) handle.Dispose();
+                info.Context = null;
+                return;
+            }
             lock (handle.Io)
             {
                 bool removed;
@@ -310,38 +377,71 @@ internal sealed class V8DokanReadOnlyFileSystem : IDokanOperations, IDisposable
     }
     public NtStatus WriteFile(string fileName, byte[] buffer, out int bytesWritten, long offset, IDokanFileInfo info)
     {
-        var result = WithWriter(fileName, info, (h, writer) =>
-        {
-            if (offset < 0 || info.PagingIo || info.WriteToEndOfFile) return DokanResult.AccessDenied;
-            writer.WriteAsync(buffer, offset, _session.Token).GetAwaiter().GetResult();
-            return DokanResult.Success;
-        });
+        var result = info.Context is Handle { Sequential: not null }
+            ? WithSequentialWriter(fileName, info, (_, writer) =>
+            {
+                if (offset < 0 || info.PagingIo || info.WriteToEndOfFile) return DokanResult.AccessDenied;
+                writer.WriteAsync(buffer, offset, _session.Token).GetAwaiter().GetResult();
+                return DokanResult.Success;
+            })
+            : WithWriter(fileName, info, (h, writer) =>
+            {
+                if (offset < 0 || info.PagingIo || info.WriteToEndOfFile) return DokanResult.AccessDenied;
+                writer.WriteAsync(buffer, offset, _session.Token).GetAwaiter().GetResult();
+                return DokanResult.Success;
+            });
         bytesWritten = result == DokanResult.Success ? buffer.Length : 0;
         return result;
     }
     public NtStatus FlushFileBuffers(string fileName, IDokanFileInfo info)
         => info.Context is not Handle { WantsWrite: true }
             ? Run(() => DokanResult.Success)
-            : WithWriter(fileName, info, (h, writer) =>
-            {
-                // A failed call may have reached commit. Refuse stale metadata until the
-                // exact generation and length are independently verified in the signed catalog.
-                lock (_state) _refreshRequired = true;
-                long generation = writer.FlushAsync(_session.Token).GetAwaiter().GetResult();
-                int length = writer.GetLengthAsync(_session.Token).GetAwaiter().GetResult();
-                var fresh = _refresh!(_session.Token).GetAwaiter().GetResult();
-                if (!fresh.Paths.TryGetValue(h.Entry.Path, out var current)
-                    || current.Signed?.FileScope is not { } scope || h.Entry.Signed?.FileScope is not { } previous
-                    || scope.File != previous.File || scope.ContentGeneration != generation || current.Length != length)
-                    return DokanResult.Error;
-                lock (_state)
+            : info.Context is Handle { Sequential: not null }
+                ? WithSequentialWriter(fileName, info, (h, writer) =>
                 {
-                    _session.Token.ThrowIfCancellationRequested();
-                    _view = fresh;
-                    _refreshRequired = false;
-                }
-                return DokanResult.Success;
-            });
+                    lock (_state) _refreshRequired = true;
+                    var published = writer.FsyncAsync(_session.Token).GetAwaiter().GetResult();
+                    return RefreshConfirmed(h, published.ContentGeneration, writer.DeclaredLength);
+                })
+                : WithWriter(fileName, info, (h, writer) =>
+                {
+                    // A failed call may have reached commit. Refuse stale metadata
+                    // until exact generation and length are independently verified.
+                    lock (_state) _refreshRequired = true;
+                    long generation = writer.FlushAsync(_session.Token).GetAwaiter().GetResult();
+                    int length = writer.GetLengthAsync(_session.Token).GetAwaiter().GetResult();
+                    return RefreshConfirmed(h, generation, length);
+                });
+
+    private NtStatus RefreshConfirmed(Handle h, long generation, long length)
+    {
+        var fresh = _refresh!(_session.Token).GetAwaiter().GetResult();
+        if (!fresh.Paths.TryGetValue(h.Entry.Path, out var current)
+            || current.Signed?.FileScope is not { } scope || h.Entry.Signed?.FileScope is not { } previous
+            || scope.File != previous.File || scope.ContentGeneration != generation || current.Length != length)
+            return DokanResult.Error;
+        lock (_state)
+        {
+            _session.Token.ThrowIfCancellationRequested();
+            _view = fresh;
+            _refreshRequired = false;
+        }
+        return DokanResult.Success;
+    }
+
+    private NtStatus WithSequentialWriter(string path, IDokanFileInfo info,
+        Func<Handle, V8FuseKnownLengthWriteSession, NtStatus> action)
+        => _openSequential is null ? DokanResult.AccessDenied : Run(() =>
+        {
+            if (info.Context is not Handle { Sequential: { } writer } h || info.DeletePending
+                || !string.Equals(Normalize(path), h.Entry.Path, StringComparison.OrdinalIgnoreCase))
+                return DokanResult.AccessDenied;
+            lock (h.Io)
+            {
+                if (!_handles.ContainsKey(h)) return DokanResult.InvalidHandle;
+                return action(h, writer);
+            }
+        });
 
     private bool IsWritable(Entry entry) => string.Equals(entry.Path, _writablePath, StringComparison.OrdinalIgnoreCase);
 
@@ -361,12 +461,19 @@ internal sealed class V8DokanReadOnlyFileSystem : IDokanOperations, IDisposable
     public NtStatus DeleteDirectory(string fileName, IDokanFileInfo info) => DokanResult.AccessDenied;
     public NtStatus MoveFile(string oldName, string newName, bool replace, IDokanFileInfo info) => DokanResult.AccessDenied;
     public NtStatus SetEndOfFile(string fileName, long length, IDokanFileInfo info)
-        => WithWriter(fileName, info, (_, writer) =>
-        {
-            if (length < 0 || info.PagingIo) return DokanResult.AccessDenied;
-            writer.SetLengthAsync(length, _session.Token).GetAwaiter().GetResult();
-            return DokanResult.Success;
-        });
+        => info.Context is Handle { Sequential: not null }
+            ? WithSequentialWriter(fileName, info, (_, writer) =>
+            {
+                if (length < 0 || info.PagingIo) return DokanResult.AccessDenied;
+                writer.DeclareLengthAsync(length, _session.Token).GetAwaiter().GetResult();
+                return DokanResult.Success;
+            })
+            : WithWriter(fileName, info, (_, writer) =>
+            {
+                if (length < 0 || info.PagingIo) return DokanResult.AccessDenied;
+                writer.SetLengthAsync(length, _session.Token).GetAwaiter().GetResult();
+                return DokanResult.Success;
+            });
     public NtStatus SetAllocationSize(string fileName, long length, IDokanFileInfo info) => DokanResult.AccessDenied;
     public NtStatus SetFileAttributes(string fileName, FileAttributes attributes, IDokanFileInfo info) => DokanResult.AccessDenied;
     public NtStatus SetFileTime(string fileName, DateTime? creationTime, DateTime? lastAccessTime,

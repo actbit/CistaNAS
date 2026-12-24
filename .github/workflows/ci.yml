@@ -82,6 +82,9 @@ jobs:
           if (-not (Select-String -Path artifacts/test-results/windows.trx -SimpleMatch 'V8_SEQ_WRITER_DRAIN_ACTIVE_PROVIDER WAITED OLD_VISIBLE NEW_BEGIN=503 FINAL_COMMITTED')) {
             throw 'Stopped sequential provider-drain fixture did not execute.'
           }
+          if (-not (Select-String -Path artifacts/test-results/windows.trx -SimpleMatch 'V8_DOKAN_PRIVATE_SEQUENTIAL_MANAGED_SHA BYTES=5242899')) {
+            throw 'Managed Dokan sequential fixture did not execute.'
+          }
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         if: always()
         with:
