@@ -1,3 +1,4 @@
+using System.Security.Cryptography;
 using CistaNAS.Shared.Crypto;
 using CistaNAS.Shared.Crypto.V8;
 using CistaNAS.Web.Identity;
@@ -110,7 +111,9 @@ internal static class V8OfflineSequentialAbandonment
             || row.ExpectedGeneration != request.PreviousGeneration || copy.ExpectedGeneration != request.PreviousGeneration
             || row.ReservedCiphertextBytes != copy.ReservedCiphertextBytes
             || row.AbandonedCatalogRevision != copy.AbandonedCatalogRevision
-            || row.AbandonedPriorRevision != copy.AbandonedPriorRevision) return null;
+            || row.AbandonedPriorRevision != copy.AbandonedPriorRevision
+            || row.AbsenceObservedCatalogRevision != copy.AbsenceObservedCatalogRevision
+            || !SameNullableDigest(row.AbsenceObservedReferenceSetSha256, copy.AbsenceObservedReferenceSetSha256)) return null;
 
         int count = (int)Math.Max(1L, (request.Length + request.PlainChunkBytes - 1) / request.PlainChunkBytes);
         var bound = await ReadOrdinalsAsync(live);
@@ -170,6 +173,86 @@ internal static class V8OfflineSequentialAbandonment
                 && a.SaveId == request.SaveId).OrderBy(a => a.Ordinal).Take(count + 1).ToArrayAsync(stop);
     }
 
+    internal enum ObservationResult { Observed, AlreadyObserved, Refused }
+
+    /// <summary>Persist the verified absence of an admission-only terminal save.
+    /// All writers and provider I/O must stay stopped through the transaction.
+    /// The marker is not a credit or a retention certificate. A new, independent
+    /// restore taken after the marker is required for any later accounting step.</summary>
+    internal static async Task<ObservationResult> RecordAdmissionOnlyAbsenceAsync(AppDbContext live,
+        IStorageProvider liveObjects, AppDbContext independentlyRestoredCurrent, IStorageProvider restoredObjects,
+        V8ExpectedSnapshot expected, V8SlotSignerPin pin, V8SequentialReservation request,
+        bool operatorConfirmedAllWritersStoppedAndProviderDrained, CancellationToken ct = default)
+    {
+        var inventory = await InspectCertifiedAsync(live, liveObjects, independentlyRestoredCurrent, restoredObjects,
+            expected, pin, request, operatorConfirmedAllWritersStoppedAndProviderDrained, ct);
+        if (inventory is null || !inventory.AllOrdinalsAbsent
+            || inventory.Ordinals.Any(o => o.State != InventoryState.UnstagedAbsent)) return ObservationResult.Refused;
+        byte[] digest = Convert.FromHexString(inventory.VerifiedCurrentReferenceSetSha256);
+        if (digest.Length != 32) return ObservationResult.Refused;
+        var file = request.Target.File;
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        deadline.CancelAfter(TimeSpan.FromMinutes(1));
+        var stop = deadline.Token;
+        await using var tx = await live.Database.BeginTransactionAsync(stop);
+        var authority = live.V8VolumeAuthorities.Where(v => v.DeploymentId == expected.DeploymentId
+            && v.VolumeId == expected.VolumeId && v.OwnerId == pin.UserId && v.KeyEpoch == expected.KeyEpoch
+            && !v.IsRetired && v.ProtocolVersion == V8VolumeBootstrap.ProtocolVersion
+            && v.CatalogRevision == expected.CatalogRevision);
+        if (await authority.ExecuteUpdateAsync(u => u.SetProperty(v => v.CatalogRevision, v => v.CatalogRevision), stop) != 1)
+            return ObservationResult.Refused;
+        var rows = live.Set<V8SequentialAdmissionRecord>().Where(a => a.DeploymentId == file.DeploymentId
+            && a.VolumeId == file.VolumeId && a.FileId == file.FileId && a.SaveId == request.SaveId);
+        var row = await rows.AsNoTracking().SingleOrDefaultAsync(stop);
+        var copy = await V8SequentialCommitBinding.FindAdmissionAsync(independentlyRestoredCurrent, file, request.SaveId, stop);
+        if (row is null || copy is null || !ValidAnchor(row, pin.UserId, expected) || !ValidAnchor(copy, pin.UserId, expected)
+            || !IsCertified(row, expected) || !IsCertified(copy, expected)
+            || row.ExpectedGeneration != request.PreviousGeneration || copy.ExpectedGeneration != request.PreviousGeneration
+            || row.ExpectedPlaintextLength != request.Length || copy.ExpectedPlaintextLength != request.Length
+            || row.ReservedCiphertextBytes != inventory.StillReservedCiphertextBytes
+            || row.ReservedCiphertextBytes != copy.ReservedCiphertextBytes
+            || row.AbandonedCatalogRevision != copy.AbandonedCatalogRevision
+            || row.AbandonedPriorRevision != copy.AbandonedPriorRevision
+            || row.AbsenceObservedCatalogRevision != copy.AbsenceObservedCatalogRevision
+            || !SameNullableDigest(row.AbsenceObservedReferenceSetSha256, copy.AbsenceObservedReferenceSetSha256)
+            || await HasOrdinalsAsync(live, row, stop) || await HasOrdinalsAsync(independentlyRestoredCurrent, copy, stop)
+            || await live.Set<V8SaveOperationReceipt>().AnyAsync(r => r.DeploymentId == file.DeploymentId
+                && r.VolumeId == file.VolumeId && r.FileId == file.FileId && r.SaveId == request.SaveId, stop))
+            return ObservationResult.Refused;
+        if (row.AbsenceObservedCatalogRevision is not null || row.AbsenceObservedReferenceSetSha256 is not null)
+            return row.AbsenceObservedCatalogRevision == expected.CatalogRevision
+                && SameNullableDigest(row.AbsenceObservedReferenceSetSha256, digest)
+                ? ObservationResult.AlreadyObserved : ObservationResult.Refused;
+        if (await rows.Where(a => a.AbsenceObservedCatalogRevision == null && a.AbsenceObservedReferenceSetSha256 == null
+                && a.ReadyCommitSha256 == null && a.AbandonedCatalogRevision == row.AbandonedCatalogRevision
+                && a.AbandonedPriorRevision == row.AbandonedPriorRevision)
+            .ExecuteUpdateAsync(u => u.SetProperty(a => a.AbsenceObservedCatalogRevision, expected.CatalogRevision)
+                .SetProperty(a => a.AbsenceObservedReferenceSetSha256, digest), stop) != 1)
+            return ObservationResult.Refused;
+        await tx.CommitAsync(stop);
+        return ObservationResult.Observed;
+    }
+
+    private static Task<bool> HasOrdinalsAsync(AppDbContext db, V8SequentialAdmissionRecord row, CancellationToken ct)
+        => db.Set<V8SequentialOrdinalRecord>().AsNoTracking().AnyAsync(a =>
+            a.DeploymentId == row.DeploymentId && a.VolumeId == row.VolumeId && a.FileId == row.FileId
+            && a.SaveId == row.SaveId, ct);
+
+    private static bool SameNullableDigest(byte[]? first, byte[]? second)
+        => first is null ? second is null : second is not null
+            && CryptographicOperations.FixedTimeEquals(first, second);
+
+    internal static async Task<bool> VerifyAbsenceObservationsAtCurrentCutAsync(AppDbContext db,
+        V8ExpectedSnapshot expected, string currentReferenceSetSha256, CancellationToken ct)
+    {
+        byte[] digest = Convert.FromHexString(currentReferenceSetSha256);
+        var observed = await db.Set<V8SequentialAdmissionRecord>().AsNoTracking().Where(a =>
+            a.DeploymentId == expected.DeploymentId && a.VolumeId == expected.VolumeId
+            && a.AbsenceObservedCatalogRevision == expected.CatalogRevision)
+            .Select(a => a.AbsenceObservedReferenceSetSha256).Take(3).ToArrayAsync(ct);
+        return observed.Length <= 2 && observed.All(x => SameNullableDigest(x, digest));
+    }
+
     // A list or existence observation alone is not sufficient; attempt the
     // exact read as well. A zero-capacity sink cannot consume a present body.
     // Provider errors or nonempty bodies never become an absence certificate.
@@ -192,6 +275,13 @@ internal static class V8OfflineSequentialAbandonment
         foreach (var row in rows)
         {
             if (!ValidAnchor(row, owner, expected)) return false;
+            if (row.AbsenceObservedCatalogRevision is not null || row.AbsenceObservedReferenceSetSha256 is not null)
+            {
+                if (!IsCertified(row, expected) || row.AbsenceObservedCatalogRevision is not long observed
+                    || observed < row.AbandonedCatalogRevision!.Value || observed > expected.CatalogRevision
+                    || row.AbsenceObservedReferenceSetSha256 is not { Length: 32 }
+                    || await HasOrdinalsAsync(db, row, ct)) return false;
+            }
             var receipt = receipts.SingleOrDefault(r => r.FileId == row.FileId && r.SaveId == row.SaveId);
             if (row.AbandonedCatalogRevision is not null || row.AbandonedPriorRevision is not null)
             {
