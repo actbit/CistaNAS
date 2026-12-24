@@ -88,12 +88,14 @@ public partial class V8OwnerVolumesWindow : Window
     private async Task LoadPage(Guid? after, Guid? include = null)
     {
         if (_session is not { } session || _owner is not { } owner) return;
+        // Keep the user's selected volume only if it is still in the refreshed page.
+        Guid? selected = include ?? (VolumeIds.SelectedItem is Guid current ? current : null);
         var page = await session.Client.ListOwnerVolumesAsync(owner, after, ct: _stop);
         _stop.ThrowIfCancellationRequested();
         var ids = page?.VolumeIds.ToList() ?? [];
         if (include is { } id && !ids.Contains(id)) ids.Insert(0, id);
         VolumeIds.ItemsSource = ids;
-        VolumeIds.SelectedItem = include;
+        VolumeIds.SelectedItem = selected is { } retained && ids.Contains(retained) ? retained : null;
         _cursor = page?.NextAfter;
         Next.IsEnabled = _cursor.HasValue;
         Status.Text = page is null ? "一覧を取得できませんでした。"
