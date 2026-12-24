@@ -83,6 +83,18 @@ jobs:
           foreach ($marker in @('V8_NATIVE_VAULT_WINDOWS_EXPLICIT_SAVE', 'V8_NATIVE_VAULT_MOBILE_CORE_MANUAL_UNLOCK_AND_SAVE', 'V8_NATIVE_VAULT_WINDOWS_RELOGIN_BOTH_ENTRIES_VERIFIED', 'V8_NATIVE_VAULT_DISABLE_SYNC_AND_LOGOUT_CLEAR')) {
             if (-not (Select-String -Path $report -SimpleMatch $marker -Quiet)) { throw "Missing native vault qualification: $marker" }
           }
+      - name: Require isolated mobile owner text and image preview evidence
+        shell: pwsh
+        run: |
+          $report = 'artifacts/test-results/windows-v8-recipient.trx'
+          if (-not (Select-String -Path $report -Pattern 'V8_MOBILE_OWNER_TEXT_PREVIEW_HTTPS FULL_SHA [0-9A-F]{64} GENERATION=2 NO_PREVIEW_WRITES' -Quiet)) {
+            throw 'Missing mobile owner preview readback evidence.'
+          }
+          Select-String -Path $report -Pattern 'V8_MOBILE_OWNER_TEXT_PREVIEW_HTTPS FULL_SHA [0-9A-F]{64} GENERATION=2 NO_PREVIEW_WRITES'
+          if (-not (Select-String -Path $report -Pattern 'V8_MOBILE_OWNER_IMAGE_PREVIEW_HTTPS FULL_SHA [0-9A-F]{64} SIZE=13x7 SELECTION_CLEARED' -Quiet)) {
+            throw 'Missing mobile owner image preview byte/decode evidence.'
+          }
+          Select-String -Path $report -Pattern 'V8_MOBILE_OWNER_IMAGE_PREVIEW_HTTPS FULL_SHA [0-9A-F]{64} SIZE=13x7 SELECTION_CLEARED'
       - name: Service and client regressions
         env:
           CISTANAS_PR_PATCH_TESTS: ${{ github.event_name == 'pull_request' && '1' || '0' }}
