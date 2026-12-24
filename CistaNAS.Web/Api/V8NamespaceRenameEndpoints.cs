@@ -21,11 +21,12 @@ internal static class V8NamespaceRenameEndpoints
 
     private sealed record RenameRequest(V8AuthenticatedNamespaceRecord Previous, V8AuthenticatedNamespaceRecord Proposed);
 
-    internal static void MapV8NamespaceRenames(this IEndpointRouteBuilder app, Guid deployment)
+    internal static void MapV8NamespaceRenames(this IEndpointRouteBuilder app, Guid deployment, V8SequentialWriterDrain? writerDrain = null)
     {
         if (deployment == Guid.Empty) throw new ArgumentException("V8 deployment identity required.");
         var routes = app.MapGroup("/api/v8/owner/volumes").RequireRateLimiting("api")
             .RequireAuthorization(new AuthorizeAttribute { AuthenticationSchemes = JwtBearerDefaults.AuthenticationScheme });
+        V8OwnerWriteLifecycle.GuardMutations(routes, V8OwnerWriteLifecycle.Bind(app, writerDrain));
         routes.MapPost("/{volume:guid}/namespace/root-renames", async (Guid volume, int epoch, HttpContext ctx,
             UserManager<ApplicationUser> users, AppDbContext db) =>
         {

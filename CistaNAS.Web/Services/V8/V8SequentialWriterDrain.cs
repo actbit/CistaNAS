@@ -11,6 +11,11 @@ internal sealed class V8SequentialWriterDrain
     private bool _stopped;
     private int _active;
 
+    internal bool IsAccepting
+    {
+        get { lock (_sync) return !_stopped; }
+    }
+
     internal IDisposable? TryEnter()
     {
         lock (_sync)

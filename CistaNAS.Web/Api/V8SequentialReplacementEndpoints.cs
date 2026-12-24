@@ -7,8 +7,6 @@ using CistaNAS.Web.Services.V8;
 using CistaNAS.Web.Storage;
 using Microsoft.AspNetCore.Authentication.JwtBearer;
 using Microsoft.AspNetCore.Authorization;
-using Microsoft.Extensions.Hosting;
-using Microsoft.Extensions.DependencyInjection;
 
 namespace CistaNAS.Web.Api;
 
@@ -39,8 +37,7 @@ internal static class V8SequentialReplacementEndpoints
         // The host may supply one shared lifecycle object when binding these
         // routes. Closing it permanently stops new mutation requests, including
         // retries, while existing requests retain their leases through provider I/O.
-        var drain = writerDrain ?? new V8SequentialWriterDrain();
-        app.ServiceProvider.GetService<IHostApplicationLifetime>()?.ApplicationStopping.Register(drain.StopAccepting);
+        var drain = V8OwnerWriteLifecycle.Bind(app, writerDrain);
         var api = app.MapGroup(V8SequentialReplacementHttp.Route)
             .RequireAuthorization(new AuthorizeAttribute { AuthenticationSchemes = JwtBearerDefaults.AuthenticationScheme });
         api.AddEndpointFilter(async (context, next) =>

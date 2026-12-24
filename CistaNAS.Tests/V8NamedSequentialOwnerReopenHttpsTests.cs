@@ -187,6 +187,12 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                                     new V8SequentialReservation(expected, declinedSave, length,
                                         V8SequentialSavePreparation.PlainChunkLimit), login.Token);
                                 Assert.Equal(HttpStatusCode.ServiceUnavailable, refused.StatusCode);
+                                using var capability = new HttpRequestMessage(HttpMethod.Head, "/api/v8/owner/volumes/named-file-save-capability");
+                                using var capabilityResult = await http.SendAsync(capability, login.Token);
+                                Assert.Equal(HttpStatusCode.ServiceUnavailable, capabilityResult.StatusCode);
+                                using var ownerMutation = await http.PutAsJsonAsync($"/api/v8/owner/volumes/{Guid.NewGuid():D}",
+                                    new V8OwnerVolumeEndpoints.CreateOwnerVolume(state.PasswordWrap), login.Token);
+                                Assert.Equal(HttpStatusCode.ServiceUnavailable, ownerMutation.StatusCode);
                                 await using var before = Open();
                                 Assert.NotNull(await new V8FileDescriptorStore(before).ReadCommittedOwnAsync(
                                     expected.File, owner, 1, login.Token));
@@ -220,7 +226,8 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                     var delivery = ownerClient.PreparePasswordOwnerDelivery(ownerSession, volume, state, target,
                         volumePass, phrase, login.Token);
                     Assert.Equal(V8OwnerDeliveryResult.Shared, await ownerClient.SendOwnerDeliveryAsync(ownerSession, delivery));
-                    await VerifyClosedWriterAsync(writing, writerDrain, expected, length, receipts.Length);
+                    await VerifyClosedWriterAsync(writing, writerDrain, expected, length, receipts.Length,
+                        ownerClient, ownerSession, state, group);
                 }
                 finally { CryptographicOperations.ZeroMemory(group); }
             }
@@ -268,7 +275,8 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                     Assert.Equal(originalName.OperationId, Assert.Single(receipts.Where(r => r.CompletedGeneration == 1)).SaveId);
                     Assert.Single(receipts.Where(r => r.CompletedGeneration == 2));
                     Assert.Equal(operation, Assert.Single(receipts.Where(r => r.CompletedGeneration == 3)).SaveId);
-                    await VerifyClosedWriterAsync(writing, writerDrain, g3, nextLength, receipts.Length);
+                    await VerifyClosedWriterAsync(writing, writerDrain, g3, nextLength, receipts.Length,
+                        ownerClient, ownerSession, state, group);
                     expected = g3;
                     Console.WriteLine("V8_SEQ_NAMED_G3_HTTPS_FINALIZE_REPLAY");
                 }
@@ -368,7 +376,9 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
         }
 
         async Task VerifyClosedWriterAsync(WebApplication host, V8SequentialWriterDrain drain,
-            V8PinnedReadScope target, long length, int receiptCount)
+            V8PinnedReadScope target, long length, int receiptCount,
+            CistaNasV8SigningIdentityClient ownerClient, V8OwnerVolumesSession ownerSession,
+            V8OwnOwnerVolume state, byte[] group)
         {
             await drain.StopAndDrainAsync(login.Token);
             Assert.Null(drain.TryEnter());
@@ -387,6 +397,66 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
             await using var check = Open();
             Assert.False(await check.Set<V8SequentialAdmissionRecord>().AnyAsync(a => a.SaveId == newSave));
             Assert.Equal(receiptCount, await check.Set<V8SaveOperationReceipt>().CountAsync());
+
+            // The same host drain also fences the ordinary bounded save and
+            // namespace bindings, not just the private sequential endpoint.
+            long? cut = (await check.V8VolumeAuthorities.AsNoTracking().SingleAsync()).CatalogRevision;
+            int admissions = await check.Set<V8UploadAdmissionRecord>().CountAsync();
+            int names = await check.Set<V8NamespaceNodeRecord>().CountAsync();
+            int descriptors = await check.Set<V8FileDescriptorRecord>().CountAsync();
+            int sequential = await check.Set<V8SequentialAdmissionRecord>().CountAsync();
+            int volumes = await check.V8VolumeAuthorities.CountAsync();
+            string volumeRoute = $"/api/v8/owner/volumes/{volume:D}";
+            using var closedInput = new MemoryStream(new byte[] { 7, 13, 19 }, writable: false);
+            var draft = await ownerClient.PrepareNamedOwnerRootFileAsync(ownerSession, state,
+                "stopped-write.bin", closedInput, closedInput.Length, volumePass, phrase, login.Token, chunkSize: 4096);
+            string[] variants = ["saves", "signed-saves", "named-saves", "named-child-saves", "named-deeper-saves"];
+            string[] capabilities = ["file-save-capability", "signed-file-save-capability", "named-file-save-capability",
+                "named-child-file-save-capability", "named-deeper-file-save-capability"];
+            for (int i = 0; i < variants.Length; i++)
+            {
+                using var head = new HttpRequestMessage(HttpMethod.Head, "/api/v8/owner/volumes/" + capabilities[i]);
+                using var capability = await http.SendAsync(head, login.Token);
+                Assert.Equal(HttpStatusCode.ServiceUnavailable, capability.StatusCode);
+                Assert.False(capability.Headers.Contains("X-CistaNAS-V8-Owner-Save-Capability"));
+                // The named variant carries the exact locally prepared signed
+                // save body. Other route forms exercise the common pre-handler
+                // lifecycle filter using the same synthetic request.
+                string saveRoute = $"{volumeRoute}/files/{draft.File.FileId:D}/{variants[i]}/{draft.SaveId:D}";
+                using var admission = await http.PutAsync(saveRoute + "/admission?epoch=1", draft.Admission(), login.Token);
+                Assert.Equal(HttpStatusCode.ServiceUnavailable, admission.StatusCode);
+                using var chunk = await http.PutAsync(saveRoute + "/chunks/0?epoch=1&sha256=" + draft.Digest(0),
+                    draft.Chunk(0), login.Token);
+                Assert.Equal(HttpStatusCode.ServiceUnavailable, chunk.StatusCode);
+                using var commit = await http.PostAsync(saveRoute + "/commit?epoch=1", draft.Commit(), login.Token);
+                Assert.Equal(HttpStatusCode.ServiceUnavailable, commit.StatusCode);
+            }
+            Guid node = Guid.NewGuid();
+            var directory = V8NamespaceRecords.Seal("stopped-directory", group,
+                new(deployment, volume, node, null, null, 1, 1, 0, node), ownerPin, phrase, ownerEnrollment.Salt, 1);
+            foreach (string op in new[] { "root-directories", "root-child-directories", "root-renames", "root-unlinks" })
+            {
+                using var request = await http.PostAsJsonAsync(volumeRoute + "/namespace/" + op + "?epoch=1",
+                    directory, login.Token);
+                Assert.Equal(HttpStatusCode.ServiceUnavailable, request.StatusCode);
+            }
+            using var createVolume = await http.PutAsJsonAsync($"/api/v8/owner/volumes/{Guid.NewGuid():D}",
+                new V8OwnerVolumeEndpoints.CreateOwnerVolume(state.PasswordWrap), login.Token);
+            Assert.Equal(HttpStatusCode.ServiceUnavailable, createVolume.StatusCode);
+            using var readVolume = await http.GetAsync(volumeRoute, login.Token);
+            Assert.Equal(HttpStatusCode.OK, readVolume.StatusCode);
+            var listing = Assert.IsType<V8VerifiedNamespace>(await ownerClient.ListVerifiedOwnerNamespaceAsync(
+                ownerSession, ownerEnrollment.Card, volume, 1, group, login.Token));
+            Assert.Equal(target, Assert.Single(listing.Entries).FileScope);
+            await using var after = Open();
+            Assert.Equal(cut, (await after.V8VolumeAuthorities.AsNoTracking().SingleAsync()).CatalogRevision);
+            Assert.Equal(admissions, await after.Set<V8UploadAdmissionRecord>().CountAsync());
+            Assert.Equal(names, await after.Set<V8NamespaceNodeRecord>().CountAsync());
+            Assert.Equal(descriptors, await after.Set<V8FileDescriptorRecord>().CountAsync());
+            Assert.Equal(sequential, await after.Set<V8SequentialAdmissionRecord>().CountAsync());
+            Assert.Equal(volumes, await after.V8VolumeAuthorities.CountAsync());
+            Assert.Equal(receiptCount, await after.Set<V8SaveOperationReceipt>().CountAsync());
+            Console.WriteLine($"V8_OWNER_SHARED_DRAIN GENERATION={target.ContentGeneration} CAPABILITIES=5 SAVE_ROUTES=15 NAMESPACE=4 BOOTSTRAP=1 READS_OK UNCHANGED_CUT");
             Console.WriteLine($"V8_SEQ_WRITER_DRAIN_HTTPS GENERATION={target.ContentGeneration} READ=200 NEW_BEGIN=503 RECEIPTS={receiptCount}");
         }
 
@@ -446,17 +516,30 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
             app.UseAuthorization();
             app.UseRateLimiter();
             app.MapCistaNasApi(app.MapGroup("/api/v1"));
+            var sharedDrain = writerDrain ?? new V8SequentialWriterDrain();
             app.MapV8SigningIdentity(deployment);
-            app.MapV8OwnerVolumes(deployment);
+            app.MapV8OwnerVolumes(deployment, writerDrain: sharedDrain);
             app.MapV8ReceiverSlots(deployment);
             app.MapV8SlotDelivery(deployment);
             app.MapV8NamespaceReads(deployment, storage);
             app.MapV8PinnedFileReads(deployment, storage);
-            app.MapV8NamedAdmittedFileWrites(deployment, storage);
-            if (native) app.MapV8SignedAdmittedFileWrites(deployment, storage);
+            app.MapV8NamedAdmittedFileWrites(deployment, storage, sharedDrain);
+            if (native || writerDrain is not null) app.MapV8SignedAdmittedFileWrites(deployment, storage, sharedDrain);
+            if (writerDrain is not null)
+            {
+                // Explicit isolated mappings of all currently supported owner
+                // save and namespace variants; normal Program remains untouched.
+                app.MapV8AdmittedFileWrites(deployment, storage, sharedDrain);
+                app.MapV8NamedChildAdmittedFileWrites(deployment, storage, sharedDrain);
+                app.MapV8NamedDeeperAdmittedFileWrites(deployment, storage, sharedDrain);
+                app.MapV8NamespaceDirectories(deployment, sharedDrain);
+                app.MapV8NamespaceChildDirectories(deployment, sharedDrain);
+                app.MapV8NamespaceRenames(deployment, sharedDrain);
+                app.MapV8NamespaceUnlinks(deployment, sharedDrain);
+            }
             if (namedTarget is not null)
                 app.MapPrivateNamedSequentialReplacement(namedTarget, ownerPin, Open, sequentialObjects ?? storage, explicitlyEnabled: true,
-                    enableSecondNamedReplacement: enableSecondNamedReplacement, writerDrain: writerDrain);
+                    enableSecondNamedReplacement: enableSecondNamedReplacement, writerDrain: sharedDrain);
             return app;
         }
 
