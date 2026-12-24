@@ -118,7 +118,8 @@ internal sealed class V8SequentialCommittedReadService(AppDbContext db)
     {
         var file = expected.File;
         bool named = V8SequentialMarker.IsNamed(row.ObjectManifest);
-        if (named != allowNamed || !V8InitialNameLineage.TryRead(row, out var initial)
+        if (named != allowNamed || named && expected.ContentGeneration > V8SequentialNamedLineage.MaxNamedContentGeneration
+            || !V8InitialNameLineage.TryRead(row, out var initial)
             || named != (initial is not null)) return null;
         if (row.DeploymentId != file.DeploymentId || row.VolumeId != file.VolumeId || row.FileId != file.FileId
             || row.KeyEpoch != file.KeyEpoch || row.Generation != expected.ContentGeneration
@@ -132,9 +133,8 @@ internal sealed class V8SequentialCommittedReadService(AppDbContext db)
         if (ready is null) return null;
         var r = new V8SequentialReservation(expected, save, ready.ExpectedPlaintextLength, V8SequentialSavePreparation.PlainChunkLimit);
         if (ready.ReadyCommitSha256 is not { Length: 32 } readyDigest
-            || initial is not null && ((r.PreviousGeneration != 1
-                    && (r.PreviousGeneration != 2 || !await V8SequentialNamedLineage.VerifyRetainedG2Async(
-                        db, file, initial, pin.UserId, ct)))
+            || initial is not null && (!await V8SequentialNamedLineage.VerifyRetainedThroughAsync(
+                    db, file, initial, pin.UserId, r.PreviousGeneration, ct)
                 || await V8SequentialNamedLineage.VerifyInitialAsync(db, file, initial, card, ct) is null)
             || !CryptographicOperations.FixedTimeEquals(digest, initial is null ? readyDigest
                 : V8SequentialNamedLineage.BindReceipt(readyDigest, initial))

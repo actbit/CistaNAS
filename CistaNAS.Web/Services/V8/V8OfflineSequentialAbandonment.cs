@@ -62,11 +62,28 @@ internal static class V8OfflineSequentialAbandonment
     internal static async Task<bool> VerifySequentialStateAsync(AppDbContext db, V8ExpectedSnapshot expected,
         string owner, IReadOnlyList<V8SaveOperationReceipt> receipts, CancellationToken ct)
     {
-        // The current reservation admission permits at most two retained rows per volume.
+        // Preserve the original two-row rule except for the explicitly bounded
+        // consecutive named lineage. All retained reservations are still charged.
         var rows = await db.Set<V8SequentialAdmissionRecord>().AsNoTracking()
             .Where(a => a.DeploymentId == expected.DeploymentId && a.VolumeId == expected.VolumeId)
-            .Take(3).ToListAsync(ct);
-        if (rows.Count > 2) return false;
+            .OrderBy(a => a.ExpectedGeneration).Take(V8SequentialNamedLineage.MaxNamedContentGeneration).ToListAsync(ct);
+        if (rows.Count >= V8SequentialNamedLineage.MaxNamedContentGeneration) return false;
+        if (rows.Count > 2)
+        {
+            Guid file = rows[0].FileId;
+            if (rows.Where((a, index) => a.FileId != file || a.ExpectedGeneration != index + 1L).Any()
+                || rows.Sum(a => a.ReservedCiphertextBytes) > V8SequentialStagingService.MaxReservedBytesPerVolume
+                || rows.Take(rows.Count - 1).Any(a => a.AbandonedCatalogRevision is not null || a.AbandonedPriorRevision is not null))
+                return false;
+            long generation = rows[^1].AbandonedCatalogRevision is null ? rows.Count + 1L : rows.Count;
+            var current = await db.Set<V8FileDescriptorRecord>().AsNoTracking().SingleOrDefaultAsync(r =>
+                r.DeploymentId == expected.DeploymentId && r.VolumeId == expected.VolumeId && r.FileId == file
+                && r.KeyEpoch == expected.KeyEpoch && r.Generation == generation, ct);
+            // Full signed lineage and current body verification follows in the
+            // paired verifier; this check binds the retained history bound to
+            // its one current named descriptor rather than arbitrary rows.
+            if (current is null || !V8SequentialMarker.IsNamed(current.ObjectManifest)) return false;
+        }
         foreach (var row in rows)
         {
             if (!ValidAnchor(row, owner, expected)) return false;

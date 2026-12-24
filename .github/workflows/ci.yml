@@ -320,6 +320,8 @@ jobs:
             --filter "FullyQualifiedName=CistaNAS.StorageTests.V8SequentialCommittedStoreTests.PostgreSqlNamedAtomicSwitchAndRestore" \
             --logger "console;verbosity=normal" --logger "trx;LogFileName=sequential-pg.trx" \
             --results-directory artifacts/test-results
+          grep -E 'V8_SEQ_NAMED_G4_PG_RESTORED_FULL_SHA [0-9A-F]{64} RETAINED=27 NO_BYTE_CREDIT OVER_BUDGET_REFUSED' artifacts/test-results/sequential-pg.trx
+          grep -E 'V8_SEQ_NAMED_G4_SQLITE_RESTORED_FULL_SHA [0-9A-F]{64} RETAINED=27 NO_BYTE_CREDIT OVER_BUDGET_REFUSED' artifacts/test-results/storage.trx
       - name: Verify V8 named sequential saves with isolated PostgreSQL and SeaweedFS
         shell: bash
         run: |
@@ -374,6 +376,7 @@ jobs:
             --logger "console;verbosity=normal" --logger "trx;LogFileName=sequential-pg-seaweed.trx" \
             --results-directory artifacts/test-results
           grep -F 'V8_SEQ_NAMED_G3_PG_SEAWEED_SOURCE_LOCAL_RESTORES_FULL_SHA' artifacts/test-results/sequential-pg-seaweed.trx
+          grep -E 'V8_SEQ_NAMED_G4_PG_SEAWEED_RESTORED_FULL_SHA [0-9A-F]{64} RETAINED=27 NO_BYTE_CREDIT OVER_BUDGET_REFUSED' artifacts/test-results/sequential-pg-seaweed.trx
       - name: Verify the SeaweedFS Compose bucket survives container replacement
         env:
           SEAWEEDFS_ACCESS_KEY: cistanas-compose-access

@@ -254,6 +254,87 @@ public sealed class V8SequentialCommittedStoreTests
                 }
                 else
                     Console.WriteLine($"V8_SEQ_NAMED_G3_{(pg ? "PG" : "SQLITE")}_RESTORED_FULL_SHA {Convert.ToHexString(finalSha)}");
+
+                // A further replacement exercises the bounded completed-lineage
+                // accounting without releasing old physical bytes or changing
+                // the default two-reservation rule.
+                var fourth = new V8SequentialReservation(new(scope, 4), Guid.NewGuid(),
+                    V8SequentialSavePreparation.MaxPlainLength, V8SequentialSavePreparation.PlainChunkLimit);
+                await using (var unchanged = Open())
+                {
+                    await Assert.ThrowsAsync<InvalidDataException>(() =>
+                        new V8SequentialStagingService(unchanged, storage, owner).CreateAsync(fourth));
+                    Assert.Equal(2, await unchanged.Set<V8SequentialAdmissionRecord>().CountAsync());
+                }
+                var extended = new TestTransport(addAbort => Open(addAbort), storage, owner, scope, pin,
+                    named: true, enableBoundedNamedHistory: true);
+                using var fourthSource = new GeneratedBytes(fourth.Length, seed: 97);
+                var fourthResult = await V8SequentialSavePreparation.SaveAsync(fourth, fourthSource, group,
+                    pin, communication, enrollment.Salt, 1, extended);
+                Assert.Equal(fourth.Target, fourthResult.Published);
+                Assert.True(extended.AbortVerified);
+                Assert.Equal(2, extended.RetryCount);
+                await using (var fresh = Open())
+                {
+                    var all = await fresh.Set<V8SequentialAdmissionRecord>().AsNoTracking().OrderBy(a => a.ExpectedGeneration).ToArrayAsync();
+                    Assert.Equal(3, all.Length);
+                    Assert.Equal(new long[] { 1, 2, 3 }, all.Select(a => a.ExpectedGeneration));
+                    Assert.All(all, a => Assert.NotNull(a.ReadyCommitSha256));
+                    Assert.Equal(all.Sum(a => a.ExpectedPlaintextLength + Math.Max(1,
+                        (a.ExpectedPlaintextLength + V8SequentialSavePreparation.PlainChunkLimit - 1) /
+                            V8SequentialSavePreparation.PlainChunkLimit) * E2eeCrypto.ChunkOverhead + E2eeCrypto.SaltSize),
+                        all.Sum(a => a.ReservedCiphertextBytes));
+                    Assert.True(all.Sum(a => a.ReservedCiphertextBytes) <= V8SequentialStagingService.MaxReservedBytesPerVolume);
+                    Assert.Equal(4, await fresh.Set<V8SaveOperationReceipt>().CountAsync());
+                    Assert.Equal(4L, (await fresh.V8VolumeAuthorities.AsNoTracking().SingleAsync()).CatalogRevision);
+                    Assert.NotNull(await new V8SequentialCommittedReadService(fresh).DescribeNamedOwnAsync(fourth.Target, pin));
+                    // A second maximum-size body would exceed the unchanged
+                    // original retained byte quota. It cannot reserve capacity,
+                    // even with the explicit bounded lineage flag.
+                    var overBudget = new V8SequentialReservation(new(scope, 5), Guid.NewGuid(),
+                        V8SequentialSavePreparation.MaxPlainLength, V8SequentialSavePreparation.PlainChunkLimit);
+                    await Assert.ThrowsAsync<InvalidDataException>(() =>
+                        new V8SequentialStagingService(fresh, storage, owner, enableBoundedNamedHistory: true).CreateAsync(overBudget));
+                    Assert.Equal(3, await fresh.Set<V8SequentialAdmissionRecord>().CountAsync());
+                }
+                await RestoreCopyAsync("fourth");
+                var fourthObjects = new LocalStorageProvider(Path.Combine(root.FullName, "restore-fourth-objects"), enableImmutableCreate: true);
+                for (int ordinal = 0; ordinal < V8SequentialSavePreparation.MaxObjects; ordinal++)
+                    await CopyObjectAsync(V8SequentialStagingService.ObjectKey(fourth, ordinal), fourthObjects);
+                await using var fourthPair = Open(phase: "fourth");
+                Assert.Equal(V8SequentialSavePreparation.MaxObjects, (await V8PairedSnapshotVerifier.VerifySignedNamespaceAsync(fourthPair, fourthObjects,
+                    new(scope.DeploymentId, scope.VolumeId, 1, 4), pin)).Objects);
+                Assert.Equal(V8AtomicNamedCreate.Digest(g1Name),
+                    V8AtomicNamedCreate.Digest(await VerifyListedNameAsync(fourthPair, fourthObjects, 4)));
+                var sealedFourth = Assert.IsType<V8SequentialCommitIntent>(
+                    await new V8SequentialCommittedReadService(fourthPair).DescribeNamedOwnAsync(fourth.Target, pin));
+                var fourthVerified = V8ConferredFileVerification.VerifyMetadata(fourth.Target, pin, enrollment.Card,
+                    sealedFourth.OwnerProof, sealedFourth.EncryptedMetadata);
+                Assert.NotNull(fourthVerified);
+                var fourthLayout = V8ReadManifestCommitment.OpenVerifiedLayout(fourth.Target, fourthVerified,
+                    sealedFourth.Dek, group, sealedFourth.Objects.Select(item => new V8PinnedChunkMetadata(item.Ordinal,
+                        0, item.CiphertextSha256)).ToArray());
+                byte[] fourthSha = await ReadShaAsync(fourthLayout,
+                    ix => V8SequentialStagingService.ObjectKey(fourth, ix), fourthObjects);
+                using var fourthExpected = new GeneratedBytes(fourth.Length, seed: 97);
+                Assert.Equal(SHA256.HashData(fourthExpected), fourthSha);
+                Assert.Equal(finalSha, await ReadShaAsync(finalLayout,
+                    ix => V8SequentialStagingService.ObjectKey(next, ix), thirdObjects));
+                Assert.Equal(sha, await ReadShaAsync(layout,
+                    ix => V8SequentialStagingService.ObjectKey(request, ix), afterObjects));
+                Assert.Equal(SHA256.HashData(old), await ReadShaAsync(oldLayout,
+                    ix => retainedOld.Key(scope, ix), beforeObjects));
+                var allKeys = retainedOld.Chunks.Select(item => retainedOld.Key(scope, item.Ordinal))
+                    .Concat(sealedIntent.Objects.Select(item => V8SequentialStagingService.ObjectKey(request, item.Ordinal)))
+                    .Concat(final.Objects.Select(item => V8SequentialStagingService.ObjectKey(next, item.Ordinal)))
+                    .Concat(sealedFourth.Objects.Select(item => V8SequentialStagingService.ObjectKey(fourth, item.Ordinal)))
+                    .OrderBy(key => key, StringComparer.Ordinal).ToArray();
+                Assert.Equal(27, allKeys.Length);
+                if (seaweed)
+                    Assert.Equal(allKeys, (await storage.ListAsync()).OrderBy(key => key, StringComparer.Ordinal).ToArray());
+                else
+                    foreach (string objectKey in allKeys) Assert.True(await storage.ExistsAsync(objectKey));
+                Console.WriteLine($"V8_SEQ_NAMED_G4_{(seaweed ? "PG_SEAWEED" : pg ? "PG" : "SQLITE")}_RESTORED_FULL_SHA {Convert.ToHexString(fourthSha)} RETAINED=27 NO_BYTE_CREDIT OVER_BUDGET_REFUSED");
             }
         }
         finally
@@ -436,7 +517,7 @@ public sealed class V8SequentialCommittedStoreTests
 
     private sealed class TestTransport(Func<bool, AppDbContext> open, IStorageProvider objects, string owner,
         V8FileDekContext file, V8SlotSignerPin pinnedOwner, bool named,
-        bool enableSecondNamedReplacement = false) : IV8SequentialSaveTransport
+        bool enableSecondNamedReplacement = false, bool enableBoundedNamedHistory = false) : IV8SequentialSaveTransport
     {
         internal bool AbortVerified;
         internal int RetryCount;
@@ -445,9 +526,9 @@ public sealed class V8SequentialCommittedStoreTests
         public async Task BeginAsync(V8SequentialReservation request, CancellationToken ct)
         {
             await using (var first = open(false))
-                await new V8SequentialStagingService(first, objects, owner, enableSecondNamedReplacement).CreateAsync(request, ct);
+                await new V8SequentialStagingService(first, objects, owner, enableSecondNamedReplacement, enableBoundedNamedHistory).CreateAsync(request, ct);
             await using var after = open(false);
-            await new V8SequentialStagingService(after, objects, owner, enableSecondNamedReplacement).CreateAsync(request, ct);
+            await new V8SequentialStagingService(after, objects, owner, enableSecondNamedReplacement, enableBoundedNamedHistory).CreateAsync(request, ct);
         }
 
         public async Task<V8SequentialStageReceipt> StageAsync(V8SequentialReservation request, V8SequentialObject item,
@@ -455,7 +536,7 @@ public sealed class V8SequentialCommittedStoreTests
         {
             await using var independent = open(false);
             await AssertPriorAsync(independent, request, ct);
-            var result = await new V8SequentialStagingService(independent, objects, owner, enableSecondNamedReplacement)
+            var result = await new V8SequentialStagingService(independent, objects, owner, enableSecondNamedReplacement, enableBoundedNamedHistory)
                 .StageAsync(request, item, payload, ct);
             if (item.Ordinal == 1 && RetryCount == 0)
             {
@@ -471,7 +552,7 @@ public sealed class V8SequentialCommittedStoreTests
             if (!AbortVerified)
             {
                 await using (var ready = open(false))
-                    await new V8SequentialStagingService(ready, objects, owner, enableSecondNamedReplacement)
+                    await new V8SequentialStagingService(ready, objects, owner, enableSecondNamedReplacement, enableBoundedNamedHistory)
                         .VerifyAndMarkReadyAsync(intent, ct);
                 await using (var failing = open(true))
                     await Assert.ThrowsAsync<DoNotCommitFixture>(() =>
@@ -498,10 +579,11 @@ public sealed class V8SequentialCommittedStoreTests
 
         private async Task AssertPriorAsync(AppDbContext db, V8SequentialReservation request, CancellationToken ct)
         {
-            if (enableSecondNamedReplacement)
+            if (enableSecondNamedReplacement || enableBoundedNamedHistory)
             {
                 Assert.True(named);
-                Assert.Equal(2, request.PreviousGeneration);
+                if (enableSecondNamedReplacement) Assert.Equal(2, request.PreviousGeneration);
+                else Assert.InRange(request.PreviousGeneration, 3, V8SequentialNamedLineage.MaxNamedContentGeneration - 1);
                 Assert.NotNull(await new V8SequentialCommittedReadService(db)
                     .DescribeNamedOwnAsync(new(file, request.PreviousGeneration), pinnedOwner, ct));
             }
@@ -512,7 +594,7 @@ public sealed class V8SequentialCommittedStoreTests
 
         private Task<V8SequentialCommitReceipt> PublishAsync(AppDbContext db, V8SequentialCommitIntent intent, CancellationToken ct)
         {
-            var store = new V8SequentialCommittedStore(db, owner, enableSecondNamedReplacement);
+            var store = new V8SequentialCommittedStore(db, owner, enableSecondNamedReplacement, enableBoundedNamedHistory);
             return named ? store.PublishNamedReplacementAsync(intent, ct) : store.PublishUnnamedReplacementAsync(intent, ct);
         }
     }
