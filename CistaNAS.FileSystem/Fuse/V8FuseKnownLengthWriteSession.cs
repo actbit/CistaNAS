@@ -14,6 +14,8 @@ internal sealed class V8FuseKnownLengthWriteSession : IAsyncDisposable
     private readonly Func<Stream, long, CancellationToken, Task<V8PinnedReadScope>> _publish;
     private readonly V8PinnedReadScope _target;
     private readonly CancellationTokenSource _stop;
+    private readonly CancellationToken _token;
+    private readonly TaskCompletionSource _closed = new(TaskCreationOptions.RunContinuationsAsynchronously);
     private readonly SemaphoreSlim _serial = new(1, 1);
     private readonly Channel<byte[]> _queue = Channel.CreateBounded<byte[]>(new BoundedChannelOptions(1)
     {
@@ -21,7 +23,9 @@ internal sealed class V8FuseKnownLengthWriteSession : IAsyncDisposable
     });
     private Task<V8PinnedReadScope>? _worker;
     private long _length = -1, _written;
-    private bool _sealed, _disposed;
+    // 0 = writing, 1 = explicit fsync authorized EOF, 2 = closing before fsync,
+    // 3 = closing after fsync. Close must cancel backpressure before waiting for _serial.
+    private int _state;
 
     internal V8FuseKnownLengthWriteSession(V8PinnedReadScope target,
         Func<Stream, long, CancellationToken, Task<V8PinnedReadScope>> publish, CancellationToken login)
@@ -31,18 +35,19 @@ internal sealed class V8FuseKnownLengthWriteSession : IAsyncDisposable
         _target = target;
         _publish = publish;
         _stop = CancellationTokenSource.CreateLinkedTokenSource(login);
+        _token = _stop.Token;
     }
 
     internal long DeclaredLength => Interlocked.Read(ref _length);
 
     internal async Task DeclareLengthAsync(long length, CancellationToken ct)
     {
-        using var op = CancellationTokenSource.CreateLinkedTokenSource(ct, _stop.Token);
+        using var op = CancellationTokenSource.CreateLinkedTokenSource(ct, _token);
         await _serial.WaitAsync(op.Token);
         try
         {
-            ObjectDisposedException.ThrowIf(_disposed, this);
-            if (_length == length && !_sealed && _written == 0) return;
+            ObjectDisposedException.ThrowIf(Volatile.Read(ref _state) >= 2, this);
+            if (_length == length && Volatile.Read(ref _state) == 0 && _written == 0) return;
             if (_length >= 0) throw new NotSupportedException("A declared sequential length is immutable.");
             if (length is < 0 or > MaxWirePlainBytes) throw new V8FuseWriteLimitException();
             Interlocked.Exchange(ref _length, length);
@@ -53,13 +58,13 @@ internal sealed class V8FuseKnownLengthWriteSession : IAsyncDisposable
 
     internal async Task WriteAsync(ReadOnlyMemory<byte> source, long offset, CancellationToken ct)
     {
-        using var op = CancellationTokenSource.CreateLinkedTokenSource(ct, _stop.Token);
+        using var op = CancellationTokenSource.CreateLinkedTokenSource(ct, _token);
         await _serial.WaitAsync(op.Token);
         try
         {
-            ObjectDisposedException.ThrowIf(_disposed, this);
+            ObjectDisposedException.ThrowIf(Volatile.Read(ref _state) >= 2, this);
             if (_worker is { IsCompleted: true }) await _worker;
-            if (_length < 0 || _sealed || offset != _written || source.Length > MaxWriteBytes
+            if (_length < 0 || Volatile.Read(ref _state) != 0 || offset != _written || source.Length > MaxWriteBytes
                 || source.Length > _length - _written)
                 throw new NotSupportedException("Only declared-size sequential writes at the current offset are supported.");
             if (source.IsEmpty) return;
@@ -77,20 +82,20 @@ internal sealed class V8FuseKnownLengthWriteSession : IAsyncDisposable
 
     internal async Task<V8PinnedReadScope> FsyncAsync(CancellationToken ct)
     {
-        using var op = CancellationTokenSource.CreateLinkedTokenSource(ct, _stop.Token);
+        using var op = CancellationTokenSource.CreateLinkedTokenSource(ct, _token);
         await _serial.WaitAsync(op.Token);
         try
         {
-            ObjectDisposedException.ThrowIf(_disposed, this);
+            ObjectDisposedException.ThrowIf(Volatile.Read(ref _state) >= 2, this);
             if (_worker is null || _written != _length)
                 throw new InvalidDataException("Cannot publish incomplete sequential bytes.");
             // Once fsync authorizes EOF, observe its outcome before allowing
             // another handle action. This cancellation does not start a save.
-            if (!_sealed)
-            {
-                _sealed = true;
-                _queue.Writer.TryComplete();
-            }
+            // Atomically decide whether explicit fsync or Release won. If
+            // Release won, the body cannot be completed as a normal EOF.
+            int before = Interlocked.CompareExchange(ref _state, 1, 0);
+            ObjectDisposedException.ThrowIf(before >= 2, this);
+            if (before == 0) _queue.Writer.TryComplete();
             return await _worker.WaitAsync(op.Token);
         }
         finally { _serial.Release(); }
@@ -101,7 +106,7 @@ internal sealed class V8FuseKnownLengthWriteSession : IAsyncDisposable
         using var input = new QueueStream(_queue.Reader);
         try
         {
-            var result = await _publish(input, _length, _stop.Token);
+            var result = await _publish(input, _length, _token);
             if (result != _target) throw new InvalidDataException("The completed receipt did not pin the exact generation.");
             return result;
         }
@@ -116,21 +121,45 @@ internal sealed class V8FuseKnownLengthWriteSession : IAsyncDisposable
 
     public async ValueTask DisposeAsync()
     {
-        await _serial.WaitAsync();
+        int before;
+        do
+        {
+            before = Volatile.Read(ref _state);
+            if (before >= 2)
+            {
+                await _closed.Task;
+                return;
+            }
+        }
+        while (Interlocked.CompareExchange(ref _state, before + 2, before) != before);
+
         try
         {
-            if (_disposed) return;
-            _disposed = true;
-            if (!_sealed) _stop.Cancel(); // Never exposes a normal EOF on close.
-            if (_worker is not null)
+            // A write may own _serial while waiting on the bounded queue and
+            // the consumer may be awaiting the wire. Cancel that wait first,
+            // but do not cancel an already authorized fsync merely on Release.
+            try
             {
-                try { await _worker; }
-                catch (Exception) { } // The original write/fsync owns reported failures, not Release.
+                if (before == 0) _stop.Cancel();
             }
-            while (_queue.Reader.TryRead(out byte[]? abandoned)) CryptographicOperations.ZeroMemory(abandoned);
-            _stop.Dispose();
+            finally
+            {
+                await _serial.WaitAsync();
+                try
+                {
+                    if (_worker is not null)
+                    {
+                        try { await _worker; }
+                        catch (Exception) { } // The original write/fsync owns reported failures, not Release.
+                    }
+                    _queue.Writer.TryComplete();
+                    while (_queue.Reader.TryRead(out byte[]? abandoned)) CryptographicOperations.ZeroMemory(abandoned);
+                    _stop.Dispose();
+                }
+                finally { _serial.Release(); }
+            }
         }
-        finally { _serial.Release(); }
+        finally { _closed.TrySetResult(); }
     }
 
     private sealed class QueueStream(ChannelReader<byte[]> reader) : Stream
