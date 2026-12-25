@@ -1,0 +1,210 @@
+using System.Text.Json;
+using Avalonia.Automation.Peers;
+using Avalonia.Controls;
+using Avalonia.VisualTree;
+using CistaNAS.Client.ViewModels;
+using CistaNAS.Client.Views;
+using CistaNAS.Shared.Crypto.V8;
+
+namespace CistaNAS.Tests;
+
+internal static class NativeV8ReceivedSharesFixture
+{
+    public static async Task RunAsync(Window owner, DesktopV8ReceiverSession session, Guid slotId, Guid volume,
+        V8ContactIdentityCard ownerCard, Guid fileId, string password, string exactText, Func<int[]> chunkRequests, Guid imageFileId, Guid? videoFileId)
+    {
+        using var lifetime = CancellationTokenSource.CreateLinkedTokenSource(session.Lifetime);
+        var dialog = new V8ReceivedSharesWindow(session with { Lifetime = lifetime.Token });
+        var checkedDialog = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        dialog.Opened += async (_, _) =>
+        {
+            try
+            {
+                await CheckAsync(dialog, session.State.Enrollment!.Card, slotId, volume, ownerCard, fileId, password, exactText, chunkRequests, imageFileId, videoFileId);
+                lifetime.Cancel();
+                checkedDialog.TrySetResult();
+            }
+            catch (Exception error)
+            {
+                checkedDialog.TrySetException(error);
+                dialog.Close();
+            }
+        };
+        var closed = dialog.ShowDialog(owner);
+        try
+        {
+            await checkedDialog.Task.WaitAsync(TimeSpan.FromSeconds(55));
+            await closed.WaitAsync(TimeSpan.FromSeconds(3));
+            Assert.False(dialog.IsVisible);
+            Assert.Empty(dialog.FindControl<ListBox>("VolumeRows")!.Items);
+            Assert.Empty(dialog.FindControl<SelectableTextBlock>("VerifiedSummary")!.Text ?? "");
+            Assert.Empty(dialog.FindControl<TextBlock>("PreviewText")!.Text ?? "");
+            Assert.Empty(dialog.FindControl<TextBox>("PreviewPassword")!.Text ?? "");
+            Assert.Null(dialog.FindControl<Image>("PreviewImage")!.Source);
+            Assert.Null(dialog.FindControl<VideoPreview>("PreviewVideo")!.Input);
+            Console.WriteLine("V8_DESKTOP_SIGNED_INLINE_LOGOUT_CLEARED");
+        }
+        finally { if (dialog.IsVisible) dialog.Close(); }
+    }
+
+    private static async Task CheckAsync(V8ReceivedSharesWindow dialog, V8ContactIdentityCard self,
+        Guid slotId, Guid volume, V8ContactIdentityCard owner, Guid fileId, string password, string exactText, Func<int[]> chunkRequests, Guid imageFileId, Guid? videoFileId)
+    {
+        Assert.True(dialog.TryGetPlatformHandle()?.Handle is { } handle && handle != IntPtr.Zero);
+        T Find<T>(string name) where T : Control => Assert.IsType<T>(dialog.FindControl<T>(name));
+        var panel = Find<StackPanel>("ReceivedPanel");
+        var status = Find<TextBlock>("Status");
+        var summary = Find<SelectableTextBlock>("VerifiedSummary");
+        var rows = Find<ListBox>("VolumeRows");
+        void Click(string label)
+        {
+            var button = Assert.Single(dialog.GetVisualDescendants().OfType<Button>().Where(x => x.Content is string s && s == label));
+            Assert.True(button.IsEffectivelyEnabled && button.IsEffectivelyVisible, label);
+            button.BringIntoView();
+            new ButtonAutomationPeer(button).Invoke();
+        }
+
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(48));
+        async Task IdleAsync()
+        {
+            while (!panel.IsEnabled) await Task.Delay(25, deadline.Token);
+        }
+
+        Assert.Empty(rows.Items);
+        Assert.False(Find<Button>("Certify").IsEnabled);
+        Find<TextBox>("Deployment").Text = self.DeploymentId.ToString("D");
+        Find<TextBox>("SelfId").Text = self.UserId;
+        Find<TextBox>("SelfFingerprint").Text = self.Fingerprint;
+        Find<TextBox>("SlotId").Text = Guid.NewGuid().ToString("D");
+        Click("受信候補を更新");
+        await IdleAsync();
+        Assert.Contains("利用できません", status.Text!);
+        Assert.Empty(rows.Items);
+
+        Find<TextBox>("SlotId").Text = slotId.ToString("D");
+        Click("受信候補を更新");
+        await IdleAsync();
+        Assert.Contains("未照合", status.Text!);
+        Assert.Contains(volume.ToString("D"), Assert.Single(rows.Items)!.ToString()!);
+        Assert.Empty(summary.Text ?? "");
+        rows.SelectedIndex = 0;
+        Find<TextBox>("OwnerId").Text = owner.UserId;
+        Find<TextBox>("OwnerFingerprint").Text = new string('A', 64);
+        Find<TextBox>("OwnerCard").Text = JsonSerializer.Serialize(owner, new JsonSerializerOptions(JsonSerializerDefaults.Web));
+        Click("選んだ候補の署名を照合");
+        await IdleAsync();
+        Assert.Contains("一致しません", status.Text!);
+        Assert.Empty(summary.Text ?? "");
+
+        Find<TextBox>("OwnerFingerprint").Text = owner.Fingerprint;
+        Click("選んだ候補の署名を照合");
+        await IdleAsync();
+        Assert.Contains("署名を照合しました", status.Text!);
+        Assert.Contains("未解錠", summary.Text!);
+        Assert.Contains(volume.ToString("D"), summary.Text!);
+        Assert.Contains(owner.UserId, summary.Text!);
+
+        Click("共有ファイル候補を表示");
+        await IdleAsync();
+        var files = Find<ListBox>("FileRows");
+        var fileRow = Assert.Single(files.Items, x => x!.ToString()!.Contains(fileId.ToString("D"), StringComparison.Ordinal));
+        Assert.Contains("世代 2", fileRow!.ToString());
+        files.SelectedItem = fileRow;
+        var passwordBox = Find<TextBox>("PreviewPassword");
+        var text = Find<TextBlock>("PreviewText");
+        var scroll = Find<ScrollViewer>("PreviewScroll");
+        Assert.False(passwordBox.IsUndoEnabled);
+        Assert.Equal('●', passwordBox.PasswordChar);
+
+        Assert.Empty(chunkRequests());
+        async Task OpenAsync(string attempted, bool expectRead)
+        {
+            int before = chunkRequests().Length;
+            passwordBox.Text = attempted;
+            Click("署名を照合してテキストを開く");
+            await IdleAsync();
+            Assert.Empty(passwordBox.Text ?? "");
+            Assert.Equal(expectRead ? new[] { 0, 1 } : Array.Empty<int>(), chunkRequests().Skip(before));
+        }
+        void Cleared()
+        {
+            Assert.Empty(text.Text ?? "");
+            Assert.False(scroll.IsVisible);
+            Assert.False(text.IsVisible);
+            Assert.False(text.IsEffectivelyVisible);
+            Assert.Empty(passwordBox.Text ?? "");
+        }
+        await OpenAsync(password + "!", expectRead: false);
+        Cleared();
+        Assert.Contains("開けませんでした", Find<TextBlock>("PreviewStatus").Text);
+        await OpenAsync(password, expectRead: true);
+        Assert.Equal(exactText, text.Text);
+        Assert.True(scroll.IsEffectivelyVisible);
+        Assert.True(text.IsEffectivelyVisible);
+        Assert.Contains("署名を照合済み", Find<TextBlock>("PreviewStatus").Text);
+
+        Click("表示を消す");
+        Cleared();
+        await OpenAsync(password, expectRead: true);
+        Assert.Equal(exactText, text.Text);
+        files.SelectedIndex = -1;
+        Cleared();
+        files.SelectedItem = fileRow;
+        await OpenAsync(password, expectRead: true);
+        Assert.Equal(exactText, text.Text);
+        var image = Find<Image>("PreviewImage");
+        files.SelectedItem = Assert.Single(files.Items, x => x!.ToString()!.Contains(imageFileId.ToString("D"), StringComparison.Ordinal));
+        Cleared();
+        passwordBox.Text = password;
+        Click("署名を照合して画像を開く");
+        await IdleAsync();
+        var bitmap = Assert.IsAssignableFrom<Avalonia.Media.Imaging.Bitmap>(image.Source);
+        Assert.Equal(new Avalonia.PixelSize(13, 7), bitmap.PixelSize);
+        Assert.True(image.IsEffectivelyVisible);
+        Assert.Empty(text.Text ?? "");
+        Assert.Empty(passwordBox.Text ?? "");
+        Console.WriteLine("V8_DESKTOP_SIGNED_IMAGE_WIN32: authenticated PNG visible, 13 x 7.");
+        Assert.Equal(new[] { 0, 1, 0, 1, 0, 1, 0 }, chunkRequests());
+
+        if (videoFileId is Guid videoId)
+        {
+            var video = Find<VideoPreview>("PreviewVideo");
+            video.ConfigureSmokePlayback = player => player.Mute = true;
+            var imageRow = files.SelectedItem;
+            files.SelectedItem = Assert.Single(files.Items, row => row!.ToString()!.Contains(videoId.ToString("D"), StringComparison.Ordinal));
+            Assert.Null(image.Source);
+            passwordBox.Text = password;
+            Click("MP4を開く");
+            await IdleAsync();
+            Assert.True(video.Input is not null, Find<TextBlock>("PreviewStatus").Text ?? "No playback status");
+            Stream stream = Assert.IsAssignableFrom<Stream>(video.Input);
+            while (video.ObservePlayback() is not { HasNativeSurface: true, IsSeekable: true, DisplayedPictures: > 0, Position: > 0 })
+                await Task.Delay(50, deadline.Token);
+            Assert.Empty(passwordBox.Text ?? "");
+            Assert.True(chunkRequests().Length > 7);
+            Click("再生 / 一時停止");
+            while (video.ObservePlayback() is not { State: LibVLCSharp.Shared.VLCState.Paused })
+                await Task.Delay(50, deadline.Token);
+            long before = video.ObservePlayback()!.Value.Position;
+            Click("10秒進む");
+            Click("再生 / 一時停止");
+            while (video.ObservePlayback() is not { Position: var position } || position < before + 6_000)
+                await Task.Delay(50, deadline.Token);
+            Click("表示を消す");
+            await video.NativePlaybackStopped.WaitAsync(deadline.Token);
+            Assert.Null(video.Input);
+            Assert.Null(video.ObservePlayback());
+            Assert.False(stream.CanRead);
+            int stopped = chunkRequests().Length;
+            files.SelectedItem = imageRow;
+            passwordBox.Text = password;
+            Click("署名を照合して画像を開く");
+            await IdleAsync();
+            Assert.IsAssignableFrom<Avalonia.Media.Imaging.Bitmap>(image.Source);
+            Assert.Equal(new[] { 0 }, chunkRequests().Skip(stopped));
+            Console.WriteLine("V8_DESKTOP_SIGNED_MP4_WIN32: authenticated upload and playback, native frames, pause, seek, stop.");
+        }
+        // The caller now cancels the real session and ensures that the dialog and content clear.
+        Console.WriteLine("V8_DESKTOP_SIGNED_INLINE_WIN32: exact text visible; wrong password, close and selection cleared.");
+    }
+}

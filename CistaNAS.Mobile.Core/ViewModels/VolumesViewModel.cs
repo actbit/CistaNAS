@@ -12,6 +12,7 @@ public sealed partial class VolumesViewModel(AppServices app) : SessionViewModel
 {
     [ObservableProperty] private bool _hasV8SigningIdentity;
     [ObservableProperty] private bool _hasV8ReceiverSlots;
+    [ObservableProperty] private bool _hasV8OwnerVolumes;
 
     private async Task CheckV8SigningIdentityAsync()
     {
@@ -27,6 +28,8 @@ public sealed partial class VolumesViewModel(AppServices app) : SessionViewModel
             {
                 bool slots = await scope.Client.IsReceiverSlotManagementAvailableAsync(identity, cancellation.Token);
                 operation.Commit(() => { scope.EnsureCurrent(); HasV8ReceiverSlots = slots; });
+                bool ownerVolumes = await scope.Client.IsOwnerVolumeManagementAvailableAsync(identity, cancellation.Token);
+                operation.Commit(() => { scope.EnsureCurrent(); HasV8OwnerVolumes = ownerVolumes; });
             }
         }
         // Optional feature probing must not affect access to the volume list.
@@ -38,6 +41,12 @@ public sealed partial class VolumesViewModel(AppServices app) : SessionViewModel
     private void OpenV8SigningIdentity()
     {
         if (HasV8SigningIdentity) app.Navigation.NavigateTo(new V8EnrollmentViewModel(app));
+    }
+
+    [RelayCommand]
+    private void OpenV8OwnerVolumes()
+    {
+        if (HasV8OwnerVolumes) app.Navigation.NavigateTo(new V8OwnerVolumesViewModel(app));
     }
 
     [RelayCommand]
@@ -93,7 +102,7 @@ public sealed partial class VolumesViewModel(AppServices app) : SessionViewModel
     {
         base.OnNavigatedFrom();
         CancelMount();
-        HasV8SigningIdentity = HasV8ReceiverSlots = false;
+        HasV8SigningIdentity = HasV8ReceiverSlots = HasV8OwnerVolumes = false;
         Volumes.Clear();
         OnPropertyChanged(nameof(HasVolumes));
     }

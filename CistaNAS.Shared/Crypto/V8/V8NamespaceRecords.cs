@@ -1,0 +1,239 @@
+using System.Globalization;
+using System.Security.Cryptography;
+using System.Text;
+using CistaNAS.Shared.Crypto.V7;
+
+namespace CistaNAS.Shared.Crypto.V8;
+
+/// <summary>The exact namespace mutation, not a claim about the current file generation.
+/// A later content-only save does not invalidate a previously committed name.</summary>
+public sealed record V8NamespaceMutation(Guid DeploymentId, Guid VolumeId, Guid NodeId,
+    Guid? ParentNodeId, Guid? FileId, int KeyEpoch, long NodeRevision,
+    long ContentGeneration, Guid OperationId);
+
+/// <summary>Opaque storage representation. A null FileId denotes a directory.</summary>
+public sealed record V8AuthenticatedNamespaceRecord(V8NamespaceMutation Mutation, string OwnerId,
+    string NameLookupToken, byte[] EncryptedName, byte[] Signature);
+
+public sealed record V8RootFileUnlinkProof(V8AuthenticatedNamespaceRecord PreviousName,
+    long ObservedContentGeneration, Guid OperationId, byte[] Signature);
+
+public static class V8NamespaceRecords
+{
+    private static readonly UTF8Encoding Utf8 = new(false, true);
+    private static ReadOnlySpan<byte> Header => "C8N\x01"u8;
+    private const int SaltBytes = 32, NonceBytes = 12, TagBytes = 16, MaxNameBytes = 255;
+    private const int Overhead = 4 + SaltBytes + NonceBytes + TagBytes;
+
+    public static V8AuthenticatedNamespaceRecord Seal(string name, byte[] groupKey,
+        V8NamespaceMutation mutation, V8SlotSignerPin enrolledOwner, ReadOnlySpan<byte> communicationPassphrase,
+        ReadOnlySpan<byte> signingSalt, int signingVersion)
+    {
+        if (!Valid(mutation) || groupKey is not { Length: 32 })
+            throw new ArgumentException("A complete V8 mutation and volume key are required.");
+        ArgumentNullException.ThrowIfNull(enrolledOwner);
+        ValidateName(name);
+        string token = LookupToken(name, groupKey, mutation);
+        byte[] aad = Statement("CistaNAS/v8/namespace-aead/v1", mutation, enrolledOwner.UserId, token);
+        byte[] salt = RandomNumberGenerator.GetBytes(SaltBytes);
+        byte[] nonce = RandomNumberGenerator.GetBytes(NonceBytes);
+        byte[] key = new byte[32];
+        byte[] clear = Utf8.GetBytes(name);
+        byte[] encrypted;
+        try
+        {
+            HKDF.DeriveKey(HashAlgorithmName.SHA256, groupKey, key, salt, aad);
+            var (_, ciphertext, tag) = ChaCha20Poly1305.Encrypt(clear, key, nonce, aad);
+            encrypted = [.. Header, .. salt, .. nonce, .. ciphertext, .. tag];
+        }
+        finally
+        {
+            CryptographicOperations.ZeroMemory(clear);
+            CryptographicOperations.ZeroMemory(key);
+        }
+        var signature = V8CommunicationIdentity.SignNamespaceRecord(communicationPassphrase, signingSalt,
+            signingVersion, enrolledOwner, mutation.DeploymentId,
+            SignatureMessage(mutation, enrolledOwner.UserId, token, encrypted));
+        return new(mutation, enrolledOwner.UserId, token, encrypted, signature);
+    }
+
+    /// <summary>Verifies against an independently expected mutation and owner pin. Does not
+    /// grant access or establish freshness. The caller must enforce authoritative CAS and authorization.</summary>
+    public static bool Verify(V8NamespaceMutation expected, V8SlotSignerPin pinnedOwner,
+        V8ContactIdentityCard? ownerCard, V8AuthenticatedNamespaceRecord? record)
+        => VerifiedSnapshot(expected, pinnedOwner, ownerCard, record) is not null;
+
+    public static string Open(V8NamespaceMutation expected, V8SlotSignerPin pinnedOwner,
+        V8ContactIdentityCard? ownerCard, V8AuthenticatedNamespaceRecord? record, byte[] groupKey)
+    {
+        if (groupKey is not { Length: 32 }) throw new ArgumentException("A V8 volume key is required.", nameof(groupKey));
+        byte[] encrypted = VerifiedSnapshot(expected, pinnedOwner, ownerCard, record)
+            ?? throw new InvalidDataException("The V8 namespace record did not match its expected owner and mutation.");
+        // Strings and the immutable mutation are stable across verification and decryption.
+        string token = record!.NameLookupToken;
+        var aad = Statement("CistaNAS/v8/namespace-aead/v1", expected, pinnedOwner.UserId, token);
+        byte[] key = new byte[32];
+        try
+        {
+            HKDF.DeriveKey(HashAlgorithmName.SHA256, groupKey, key,
+                encrypted.AsSpan(Header.Length, SaltBytes), aad);
+            byte[] clear = ChaCha20Poly1305.DecryptStrict(
+                encrypted.AsSpan(Header.Length + SaltBytes + NonceBytes, encrypted.Length - Overhead).ToArray(),
+                encrypted[^TagBytes..], encrypted.AsSpan(Header.Length + SaltBytes, NonceBytes).ToArray(), key, aad);
+            try
+            {
+                string name = Utf8.GetString(clear);
+                ValidateName(name);
+                if (!string.Equals(token, LookupToken(name, groupKey, expected), StringComparison.Ordinal))
+                    throw new InvalidDataException("The authenticated V8 name does not match its lookup token.");
+                return name;
+            }
+            finally { CryptographicOperations.ZeroMemory(clear); }
+        }
+        finally { CryptographicOperations.ZeroMemory(key); }
+    }
+
+    private static byte[]? VerifiedSnapshot(V8NamespaceMutation expected, V8SlotSignerPin? pinnedOwner,
+        V8ContactIdentityCard? card, V8AuthenticatedNamespaceRecord? record)
+    {
+        if (!Valid(expected) || pinnedOwner is null || record is null || record.Mutation != expected
+            || !string.Equals(pinnedOwner.UserId, record.OwnerId, StringComparison.Ordinal)
+            || record.NameLookupToken is not { Length: 64 } token
+            || token.Any(c => !(c is >= '0' and <= '9' or >= 'A' and <= 'F'))
+            || record.EncryptedName is not { Length: > Overhead and <= Overhead + MaxNameBytes }
+            || record.Signature?.Length != V8SlotSignatures.SignatureLength
+            || card?.SigningPublicKey?.Length != V8SlotSignatures.PublicKeyLength)
+            return null;
+        var ownedCard = card with { SigningPublicKey = card.SigningPublicKey.ToArray() };
+        byte[] encrypted = record.EncryptedName.ToArray();
+        byte[] signature = record.Signature.ToArray();
+        if (!encrypted.AsSpan().StartsWith(Header)
+            || !V8ContactIdentity.TryConfirmPin(ownedCard, expected.DeploymentId,
+                pinnedOwner.UserId, pinnedOwner.Fingerprint, out _)) return null;
+        try
+        {
+            return V8SlotSignatures.Verify(SignatureMessage(expected, record.OwnerId, token, encrypted),
+                signature, ownedCard.SigningPublicKey) ? encrypted : null;
+        }
+        catch (ArgumentException) { return null; }
+    }
+
+    public static V8RootFileUnlinkProof SealRootUnlink(V8AuthenticatedNamespaceRecord previous,
+        long observedContentGeneration, Guid operationId, V8SlotSignerPin owner,
+        ReadOnlySpan<byte> communicationPassphrase, ReadOnlySpan<byte> signingSalt, int signingVersion)
+    {
+        ArgumentNullException.ThrowIfNull(previous);
+        ArgumentNullException.ThrowIfNull(owner);
+        if (!ValidRootUnlink(previous, observedContentGeneration, operationId)
+            || !string.Equals(previous.OwnerId, owner.UserId, StringComparison.Ordinal))
+            throw new ArgumentException("An exact initial signed root file and fresh unlink operation are required.");
+        var snapshot = previous with
+        {
+            EncryptedName = previous.EncryptedName.ToArray(), Signature = previous.Signature.ToArray(),
+        };
+        var statement = RootUnlinkStatement(snapshot, observedContentGeneration, operationId);
+        byte[] signature = V8CommunicationIdentity.SignNamespaceRecord(communicationPassphrase,
+            signingSalt, signingVersion, owner, snapshot.Mutation.DeploymentId, statement);
+        return new(snapshot, observedContentGeneration, operationId, signature);
+    }
+
+    public static bool VerifyRootUnlink(V8RootFileUnlinkProof? proof, V8SlotSignerPin owner,
+        V8ContactIdentityCard card)
+    {
+        if (proof is not { PreviousName: { Mutation: { } m } prior, Signature.Length: V8SlotSignatures.SignatureLength }
+            || !ValidRootUnlink(prior, proof.ObservedContentGeneration, proof.OperationId)
+            || card?.SigningPublicKey?.Length != V8SlotSignatures.PublicKeyLength)
+            return false;
+        var verifiedCard = card with { SigningPublicKey = card.SigningPublicKey.ToArray() };
+        if (!V8ContactIdentity.TryConfirmPin(verifiedCard, m.DeploymentId, owner.UserId, owner.Fingerprint, out _))
+            return false;
+        var owned = prior with { EncryptedName = prior.EncryptedName.ToArray(), Signature = prior.Signature.ToArray() };
+        return Verify(m, owner, verifiedCard, owned)
+            && V8SlotSignatures.Verify(RootUnlinkStatement(owned, proof.ObservedContentGeneration, proof.OperationId),
+                proof.Signature.ToArray(), verifiedCard.SigningPublicKey);
+    }
+
+    private static bool ValidRootUnlink(V8AuthenticatedNamespaceRecord? previous, long observed, Guid operation)
+        => previous is { Mutation: { ParentNodeId: null, FileId: { } file, NodeRevision: 1, ContentGeneration: 1 } m,
+            EncryptedName.Length: > 60 and <= 315, Signature.Length: V8SlotSignatures.SignatureLength, NameLookupToken.Length: 64 }
+            && Valid(m) && file != Guid.Empty && observed > 0 && operation != Guid.Empty && operation != m.OperationId;
+
+    private static byte[] RootUnlinkStatement(V8AuthenticatedNamespaceRecord previous, long observed, Guid operation)
+        => V7BinaryEncoding.EncodeDomain("CistaNAS/v8/root-file-unlink/v1",
+            V7ContextField.Bytes("previous", SignatureMessage(previous.Mutation, previous.OwnerId,
+                previous.NameLookupToken, previous.EncryptedName)),
+            V7ContextField.Bytes("previous-signature", previous.Signature),
+            V7ContextField.String("generation", observed.ToString(CultureInfo.InvariantCulture)),
+            V7ContextField.String("unlink-operation", operation.ToString("N")));
+
+    private static byte[] SignatureMessage(V8NamespaceMutation m, string owner, string token, byte[] encrypted)
+        => V7BinaryEncoding.EncodeDomain("CistaNAS/v8/namespace-signature/v1",
+            V7ContextField.Bytes("binding", Statement("CistaNAS/v8/namespace-statement/v1", m, owner, token)),
+            V7ContextField.Bytes("ciphertext", encrypted));
+
+    private static byte[] Statement(string domain, V8NamespaceMutation m, string owner, string token)
+        => V7BinaryEncoding.EncodeDomain(domain,
+            V7ContextField.String("owner", owner),
+            V7ContextField.String("deployment", m.DeploymentId.ToString("N")),
+            V7ContextField.String("volume", m.VolumeId.ToString("N")),
+            V7ContextField.String("node", m.NodeId.ToString("N")),
+            V7ContextField.String("parent", m.ParentNodeId?.ToString("N") ?? ""),
+            V7ContextField.String("file", m.FileId?.ToString("N") ?? ""),
+            V7ContextField.Int32("epoch", m.KeyEpoch),
+            V7ContextField.String("revision", m.NodeRevision.ToString(CultureInfo.InvariantCulture)),
+            V7ContextField.String("generation", m.ContentGeneration.ToString(CultureInfo.InvariantCulture)),
+            V7ContextField.String("operation", m.OperationId.ToString("N")),
+            V7ContextField.String("lookup", token));
+
+    private static string LookupToken(string name, byte[] groupKey, V8NamespaceMutation m)
+    {
+        byte[] info = V7BinaryEncoding.EncodeDomain("CistaNAS/v8/namespace-lookup/v1",
+            V7ContextField.String("deployment", m.DeploymentId.ToString("N")),
+            V7ContextField.String("volume", m.VolumeId.ToString("N")),
+            V7ContextField.String("parent", m.ParentNodeId?.ToString("N") ?? ""),
+            V7ContextField.Int32("epoch", m.KeyEpoch));
+        byte[] key = new byte[32];
+        byte[] folded = Utf8.GetBytes(name.ToUpperInvariant().Normalize(NormalizationForm.FormC));
+        try
+        {
+            HKDF.DeriveKey(HashAlgorithmName.SHA256, groupKey, key, ReadOnlySpan<byte>.Empty, info);
+            return Convert.ToHexString(HMACSHA256.HashData(key, folded));
+        }
+        finally
+        {
+            CryptographicOperations.ZeroMemory(folded);
+            CryptographicOperations.ZeroMemory(key);
+        }
+    }
+
+    private static bool Valid(V8NamespaceMutation? m) => m is { KeyEpoch: > 0, NodeRevision: > 0 }
+        && m.DeploymentId != Guid.Empty && m.VolumeId != Guid.Empty && m.NodeId != Guid.Empty
+        && m.OperationId != Guid.Empty && m.ParentNodeId != Guid.Empty && m.ParentNodeId != m.NodeId
+        && m.FileId != Guid.Empty && (m.FileId is null ? m.ContentGeneration == 0 : m.ContentGeneration > 0);
+
+    private static void ValidateName(string? name)
+    {
+        if (string.IsNullOrWhiteSpace(name) || name.Length > MaxNameBytes || name is "." or ".."
+            || !name.IsNormalized(NormalizationForm.FormC) || Utf8.GetByteCount(name) > MaxNameBytes
+            || name[^1] is '.' or ' ' || name.Any(char.IsControl)
+            || name.IndexOfAny(['/', '\\', ':', '<', '>', '|', '"', '?', '*']) >= 0)
+            throw new ArgumentException("The V8 name must be one portable canonical component.", nameof(name));
+        string stem = name.Split('.')[0].TrimEnd().ToUpperInvariant();
+        if (stem is "CON" or "PRN" or "AUX" or "NUL" or "CONIN$" or "CONOUT$"
+            || (stem.Length == 4 && (stem.StartsWith("COM", StringComparison.Ordinal)
+                || stem.StartsWith("LPT", StringComparison.Ordinal))
+                && (char.IsDigit(stem[3]) || stem[3] is '¹' or '²' or '³')))
+            throw new ArgumentException("The V8 name is reserved on a portable client.", nameof(name));
+    }
+}
+
+public static partial class V8CommunicationIdentity
+{
+    internal static byte[] SignNamespaceRecord(ReadOnlySpan<byte> passphrase, ReadOnlySpan<byte> salt,
+        int version, V8SlotSignerPin enrolledOwner, Guid deployment, byte[] message)
+    {
+        var key = DerivePrivateKey(passphrase, salt, version, deployment, enrolledOwner.UserId);
+        RequireEnrolledKey(key, enrolledOwner);
+        return V8SlotSignatures.Sign(message, key);
+    }
+}

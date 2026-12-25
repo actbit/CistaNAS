@@ -192,7 +192,8 @@ public sealed partial class CistaNasV8SigningIdentityClient
             || (response.StatusCode == HttpStatusCode.OK
                 && string.Equals(response.Content.Headers.ContentType?.MediaType, "text/html", StringComparison.OrdinalIgnoreCase));
 
-    private static async Task<T> ReadReceiverJsonAsync<T>(HttpResponseMessage response, int limit, CancellationToken ct)
+    private static async Task<T> ReadReceiverJsonAsync<T>(HttpResponseMessage response, int limit, CancellationToken ct,
+        JsonSerializerOptions? options = null)
         where T : class
     {
         if (!string.Equals(response.Content.Headers.ContentType?.MediaType, "application/json", StringComparison.OrdinalIgnoreCase)
@@ -207,7 +208,7 @@ public sealed partial class CistaNasV8SigningIdentityClient
                 false, ct).ConfigureAwait(false);
             if (length > limit)
                 throw new InvalidDataException("The V8 receiver-slot response exceeds its body limit.");
-            return JsonSerializer.Deserialize<T>(buffer.AsSpan(0, length), ReceiverSlotJson)
+            return JsonSerializer.Deserialize<T>(buffer.AsSpan(0, length), options ?? ReceiverSlotJson)
                 ?? throw new InvalidDataException("The V8 receiver-slot response is empty.");
         }
         catch (JsonException ex)

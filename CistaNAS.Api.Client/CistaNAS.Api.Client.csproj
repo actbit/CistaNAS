@@ -9,8 +9,11 @@
   </PropertyGroup>
 
   <ItemGroup>
+    <PackageReference Include="ZXing.Net" Version="0.16.11" />
     <InternalsVisibleTo Include="CistaNAS.Tests" />
     <InternalsVisibleTo Include="CistaNAS.FileSystem" />
+    <InternalsVisibleTo Include="CistaNAS.Client" />
+    <InternalsVisibleTo Include="CistaNAS.Mobile.Core" />
     <ProjectReference Include="..\CistaNAS.Shared\CistaNAS.Shared.csproj" />
   </ItemGroup>
 

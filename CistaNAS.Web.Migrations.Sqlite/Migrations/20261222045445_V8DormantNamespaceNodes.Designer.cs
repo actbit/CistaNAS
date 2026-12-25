@@ -11,8 +11,8 @@ using Microsoft.EntityFrameworkCore.Storage.ValueConversion;
 namespace CistaNAS.Web.Migrations.Sqlite.Migrations
 {
     [DbContext(typeof(AppDbContext))]
-    [Migration("20261221151050_StoreServerVolumePasswordWraps")]
-    partial class StoreServerVolumePasswordWraps
+    [Migration("20261222045445_V8DormantNamespaceNodes")]
+    partial class V8DormantNamespaceNodes
     {
         /// <inheritdoc />
         protected override void BuildTargetModel(ModelBuilder modelBuilder)
@@ -319,31 +319,6 @@ namespace CistaNAS.Web.Migrations.Sqlite.Migrations
                     b.ToTable("GroupMembers", (string)null);
                 });
 
-            modelBuilder.Entity("CistaNAS.Web.Identity.ServerVolumePasswordWrapRecord", b =>
-                {
-                    b.Property<Guid>("VolumeId")
-                        .HasColumnType("TEXT");
-
-                    b.Property<string>("AccountId")
-                        .HasMaxLength(256)
-                        .HasColumnType("TEXT");
-
-                    b.Property<byte[]>("EncodedWrap")
-                        .IsRequired()
-                        .HasMaxLength(65536)
-                        .HasColumnType("BLOB");
-
-                    b.Property<Guid>("Version")
-                        .IsConcurrencyToken()
-                        .HasColumnType("TEXT");
-
-                    b.HasKey("VolumeId", "AccountId");
-
-                    b.HasIndex("AccountId");
-
-                    b.ToTable("ServerVolumePasswordWraps", (string)null);
-                });
-
             modelBuilder.Entity("CistaNAS.Web.Identity.V8FileDescriptorRecord", b =>
                 {
                     b.Property<Guid>("DeploymentId")
@@ -380,9 +355,78 @@ namespace CistaNAS.Web.Migrations.Sqlite.Migrations
                         .HasMaxLength(1024)
                         .HasColumnType("BLOB");
 
+                    b.Property<byte[]>("OwnerProofSignature")
+                        .HasMaxLength(3309)
+                        .HasColumnType("BLOB");
+
                     b.HasKey("DeploymentId", "VolumeId", "FileId");
 
                     b.ToTable("V8FileDescriptors", (string)null);
+                });
+
+            modelBuilder.Entity("CistaNAS.Web.Identity.V8NamespaceNodeRecord", b =>
+                {
+                    b.Property<Guid>("DeploymentId")
+                        .HasColumnType("TEXT");
+
+                    b.Property<Guid>("VolumeId")
+                        .HasColumnType("TEXT");
+
+                    b.Property<Guid>("NodeId")
+                        .HasColumnType("TEXT");
+
+                    b.Property<byte[]>("EncryptedName")
+                        .IsRequired()
+                        .HasMaxLength(1024)
+                        .HasColumnType("BLOB");
+
+                    b.Property<Guid?>("FileId")
+                        .HasColumnType("TEXT");
+
+                    b.Property<int>("KeyEpoch")
+                        .HasColumnType("INTEGER");
+
+                    b.Property<string>("NameLookupToken")
+                        .IsRequired()
+                        .HasMaxLength(64)
+                        .HasColumnType("TEXT");
+
+                    b.Property<long>("NodeRevision")
+                        .HasColumnType("INTEGER");
+
+                    b.Property<byte[]>("OwnerNameSignature")
+                        .IsRequired()
+                        .HasMaxLength(3309)
+                        .HasColumnType("BLOB");
+
+                    b.Property<Guid>("ParentCollisionKey")
+                        .HasColumnType("TEXT");
+
+                    b.Property<Guid?>("ParentNodeId")
+                        .HasColumnType("TEXT");
+
+                    b.HasKey("DeploymentId", "VolumeId", "NodeId");
+
+                    b.HasIndex("DeploymentId", "VolumeId", "FileId")
+                        .IsUnique();
+
+                    b.HasIndex("DeploymentId", "VolumeId", "ParentNodeId");
+
+                    b.HasIndex("DeploymentId", "VolumeId", "ParentCollisionKey", "NameLookupToken")
+                        .IsUnique();
+
+                    b.ToTable("V8NamespaceNodes", null, t =>
+                        {
+                            t.HasCheckConstraint("CK_V8NamespaceNodes_KeyEpoch", "\"KeyEpoch\" >= 1");
+
+                            t.HasCheckConstraint("CK_V8NamespaceNodes_NodeRevision", "\"NodeRevision\" >= 1");
+
+                            t.HasCheckConstraint("CK_V8NamespaceNodes_NonemptyNodeId", "\"NodeId\" <> '00000000-0000-0000-0000-000000000000'");
+
+                            t.HasCheckConstraint("CK_V8NamespaceNodes_NotItsOwnParent", "\"ParentNodeId\" IS NULL OR \"ParentNodeId\" <> \"NodeId\"");
+
+                            t.HasCheckConstraint("CK_V8NamespaceNodes_ParentCollisionKey", "\"ParentCollisionKey\" = COALESCE(\"ParentNodeId\", '00000000-0000-0000-0000-000000000000')");
+                        });
                 });
 
             modelBuilder.Entity("CistaNAS.Web.Identity.V8PasswordVaultConsentRecord", b =>
@@ -872,15 +916,6 @@ namespace CistaNAS.Web.Migrations.Sqlite.Migrations
                     b.Navigation("Group");
                 });
 
-            modelBuilder.Entity("CistaNAS.Web.Identity.ServerVolumePasswordWrapRecord", b =>
-                {
-                    b.HasOne("CistaNAS.Web.Identity.ApplicationUser", null)
-                        .WithMany()
-                        .HasForeignKey("AccountId")
-                        .OnDelete(DeleteBehavior.Restrict)
-                        .IsRequired();
-                });
-
             modelBuilder.Entity("CistaNAS.Web.Identity.V8FileDescriptorRecord", b =>
                 {
                     b.HasOne("CistaNAS.Web.Identity.V8VolumeAuthorityRecord", "Volume")
@@ -888,6 +923,31 @@ namespace CistaNAS.Web.Migrations.Sqlite.Migrations
                         .HasForeignKey("DeploymentId", "VolumeId")
                         .OnDelete(DeleteBehavior.Restrict)
                         .IsRequired();
+
+                    b.Navigation("Volume");
+                });
+
+            modelBuilder.Entity("CistaNAS.Web.Identity.V8NamespaceNodeRecord", b =>
+                {
+                    b.HasOne("CistaNAS.Web.Identity.V8VolumeAuthorityRecord", "Volume")
+                        .WithMany()
+                        .HasForeignKey("DeploymentId", "VolumeId")
+                        .OnDelete(DeleteBehavior.Restrict)
+                        .IsRequired();
+
+                    b.HasOne("CistaNAS.Web.Identity.V8FileDescriptorRecord", "File")
+                        .WithMany()
+                        .HasForeignKey("DeploymentId", "VolumeId", "FileId")
+                        .OnDelete(DeleteBehavior.Restrict);
+
+                    b.HasOne("CistaNAS.Web.Identity.V8NamespaceNodeRecord", "Parent")
+                        .WithMany()
+                        .HasForeignKey("DeploymentId", "VolumeId", "ParentNodeId")
+                        .OnDelete(DeleteBehavior.Restrict);
+
+                    b.Navigation("File");
+
+                    b.Navigation("Parent");
 
                     b.Navigation("Volume");
                 });

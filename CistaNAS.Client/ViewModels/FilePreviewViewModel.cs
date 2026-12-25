@@ -89,12 +89,13 @@ public sealed partial class FilePreviewViewModel(IMountedFilePreviewService file
             }
             using var bytes = await files.ReadAsync(item.RelativePath, ct);
             Bitmap? image = null;
+            bool firstFrameOnly = false;
             string text = "";
             await Task.Run(() =>
             {
                 if (MountedFilePreviewService.IsImage(item.Name))
                 {
-                    image = ImagePreviewDecoder.Decode(bytes.Buffer);
+                    image = ImagePreviewDecoder.Decode(bytes.Buffer, out firstFrameOnly);
                 }
                 else
                 {
@@ -106,7 +107,7 @@ public sealed partial class FilePreviewViewModel(IMountedFilePreviewService file
             if (ct.IsCancellationRequested || _disposed) { image?.Dispose(); return; }
             Image = image;
             Text = text;
-            Status = item.Name;
+            Status = firstFrameOnly ? $"{item.Name}（アニメーション非対応。最初のフレームを表示）" : item.Name;
         }
         catch (OperationCanceledException) { }
         catch (Exception ex) { if (!ct.IsCancellationRequested && !_disposed) Status = ex.Message; }

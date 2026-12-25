@@ -1,0 +1,77 @@
+<UserControl xmlns="https://github.com/avaloniaui"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             xmlns:vm="using:CistaNAS.Mobile.Core.ViewModels"
+             x:Class="CistaNAS.Mobile.Views.V8OwnerVolumesView"
+             x:DataType="vm:V8OwnerVolumesViewModel">
+  <ScrollViewer>
+    <StackPanel Margin="14" Spacing="8">
+      <TextBlock Text="V8 所有ボリューム" FontWeight="Bold"/>
+      <TextBlock TextWrapping="Wrap" Text="受け取りスロットではなく、自分が所有するボリュームの作成・選択です。"/>
+      <StackPanel IsVisible="{Binding Available}" IsEnabled="{Binding !IsBusy}" Spacing="8">
+        <StackPanel IsVisible="{Binding !IsBound}" Spacing="8">
+          <TextBox Text="{Binding Deployment}" MaxLength="36" Watermark="控えてある導入 ID"/>
+          <TextBox Text="{Binding Fingerprint}" MaxLength="64" Watermark="控えてある自分の署名指紋"/>
+          <Button Content="署名指紋を照合" Command="{Binding ConfirmPinCommand}"/>
+        </StackPanel>
+        <StackPanel IsVisible="{Binding IsBound}" Spacing="8">
+          <Button Content="一覧を更新" Command="{Binding RefreshCommand}"/>
+          <Button Content="次のページ" IsVisible="{Binding HasNextPage}" Command="{Binding MoreCommand}"/>
+          <ListBox ItemsSource="{Binding VolumeIds}" SelectedItem="{Binding SelectedId}" Height="120"/>
+          <Button Content="選択したボリュームを確認" Command="{Binding VerifySelectedCommand}"/>
+          <TextBlock Text="選択したボリュームのファイル閲覧・追加・置換" FontWeight="Bold"/>
+          <StackPanel IsVisible="{Binding CanPrepareFile}" Spacing="8">
+            <TextBox Text="{Binding FilePassword}" PasswordChar="*" IsUndoEnabled="False" MaxLength="1024" Watermark="選択したボリュームのパスワード"/>
+            <TextBox Text="{Binding FileSigningPassword}" PasswordChar="*" IsUndoEnabled="False"
+                     MaxLength="1024" Watermark="V8 通信用パスワード（署名用）"/>
+            <Button Content="ファイルを選択して準備" Click="PrepareFileClick"/>
+            <Button Content="署名付きファイル一覧を表示" Command="{Binding ListExistingFilesCommand}"/>
+            <StackPanel IsVisible="{Binding HasExistingFiles}" Spacing="8">
+              <ListBox ItemsSource="{Binding ExistingFiles}" SelectedItem="{Binding SelectedExistingFile}" Height="120"/>
+              <TextBox Text="{Binding OwnerPreviewPassword}" PasswordChar="*" IsUndoEnabled="False" MaxLength="1024"
+                       Watermark="閲覧用のボリュームパスワード"/>
+              <Button Content="選択したファイルをテキストとして開く（64 KiBまで）" Command="{Binding OpenOwnerPreviewCommand}"/>
+              <Button Content="選択した画像を開く（PNG/JPEG、8 MiBまで）" IsVisible="{Binding HasNamedOwnerImage}" Click="OpenOwnerImageClick"/>
+              <StackPanel IsVisible="{Binding HasOwnerImage}" Spacing="6">
+                <Image x:Name="OwnerPreviewImage" MaxHeight="320" Stretch="Uniform"/>
+                <Button Content="画像を閉じる" Command="{Binding ClearOwnerPreviewCommand}"/>
+              </StackPanel>
+              <StackPanel IsVisible="{Binding HasOwnerPreview}" Spacing="6">
+                <TextBlock Text="{Binding OwnerPreview}" TextWrapping="Wrap" FontFamily="monospace"/>
+                <Button Content="プレビューを閉じる" Command="{Binding ClearOwnerPreviewCommand}"/>
+              </StackPanel>
+              <TextBlock Text="{Binding OwnerPreviewStatus}" TextWrapping="Wrap"/>
+              <Button Content="選択した既存ファイルの置換を準備（未送信）" Click="PrepareReplacementClick"/>
+            </StackPanel>
+          </StackPanel>
+          <TextBlock Text="{Binding FilePrepared}" TextWrapping="Wrap"/>
+          <Button Content="確認してファイルを保存・再試行" IsVisible="{Binding HasFileDraft}" Command="{Binding SaveFileCommand}"/>
+          <TextBlock Text="{Binding FileStatus}" TextWrapping="Wrap"/>
+          <TextBlock Text="選択したボリュームを共有" FontWeight="Bold"/>
+          <TextBox Text="{Binding ShareSlot}" MaxLength="36" Watermark="受信スロット ID"/>
+          <TextBox Text="{Binding ShareRecipient}" MaxLength="256" Watermark="受信者 ID"/>
+          <TextBox Text="{Binding ShareFingerprint}" MaxLength="64" Watermark="別経路で確認した受信者の完全な署名指紋"/>
+          <Button Content="選択先と受信スロットを照合" Command="{Binding VerifyShareCommand}"/>
+          <StackPanel IsVisible="{Binding CanPrepareShare}" Spacing="8">
+            <TextBox Text="{Binding SharePassword}" PasswordChar="*" IsUndoEnabled="False" MaxLength="1024" Watermark="ボリュームパスワード"/>
+            <TextBox Text="{Binding ShareSigningPassword}" PasswordChar="*" IsUndoEnabled="False" MaxLength="1024" Watermark="V8 通信用パスワード（署名用）"/>
+            <Button Content="共有を準備" Command="{Binding PrepareShareCommand}"/>
+          </StackPanel>
+          <TextBlock Text="{Binding SharePrepared}" TextWrapping="Wrap"/>
+          <Button Content="確認して共有を送信" IsVisible="{Binding CanSendShare}" Command="{Binding SendShareCommand}"/>
+          <Button Content="同じ共有を再送" IsVisible="{Binding CanRetryShare}" Command="{Binding SendShareCommand}"/>
+          <TextBlock Text="{Binding ShareStatus}" TextWrapping="Wrap"/>
+          <TextBlock Text="新規ボリューム" FontWeight="Bold"/>
+          <StackPanel IsVisible="{Binding !HasDraft}" Spacing="8">
+            <TextBox Text="{Binding Password}" PasswordChar="*" MaxLength="1024" Watermark="新しいボリュームパスワード"/>
+            <TextBox Text="{Binding Confirmation}" PasswordChar="*" MaxLength="1024" Watermark="同じパスワードをもう一度入力"/>
+            <Button Content="作成を準備" Command="{Binding PrepareCommand}"/>
+          </StackPanel>
+          <TextBlock Text="{Binding Prepared}" TextWrapping="Wrap"/>
+          <Button Content="確認して作成・再試行" IsVisible="{Binding HasDraft}" Command="{Binding CreateCommand}"/>
+        </StackPanel>
+      </StackPanel>
+      <TextBlock Text="{Binding Status}" TextWrapping="Wrap"/>
+      <TextBlock Text="{Binding Error}" TextWrapping="Wrap"/>
+    </StackPanel>
+  </ScrollViewer>
+</UserControl>

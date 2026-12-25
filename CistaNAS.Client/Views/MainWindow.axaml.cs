@@ -43,10 +43,22 @@ public partial class MainWindow : Window
         await new V8EnrollmentWindow(model, session).ShowDialog(this);
     }
 
+    private async void OpenV8OwnerVolumes(object? sender, RoutedEventArgs e)
+    {
+        if (_viewerModel?.CurrentV8OwnerSession is not { } session || session.Lifetime.IsCancellationRequested) return;
+        await new V8OwnerVolumesWindow(session).ShowDialog(this);
+    }
+
     private async void OpenV8ReceiverSlots(object? sender, RoutedEventArgs e)
     {
         if (_viewerModel?.CurrentV8ReceiverSession is not { } session) return;
         await new V8ReceiverSlotsWindow(session).ShowDialog(this);
+    }
+
+    private async void OpenV8ReceivedShares(object? sender, RoutedEventArgs e)
+    {
+        if (_viewerModel?.CurrentV8ReceiverSession is not { } session) return;
+        await new V8ReceivedSharesWindow(session).ShowDialog(this);
     }
 
     private async void OpenV8PasswordVault(object? sender, RoutedEventArgs e)

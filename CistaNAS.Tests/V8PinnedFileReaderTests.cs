@@ -159,6 +159,61 @@ public sealed class V8PinnedFileReaderTests
             await Assert.ThrowsAsync<ObjectDisposedException>(() => reader.ReadAsync(0, output).AsTask());
     }
 
+    [Fact]
+    public async Task ZeroLengthFirstReadAuthenticatesExistingTaggedCiphertextOnce()
+    {
+        using var sample = new Fixture(empty: true);
+        using var login = new CancellationTokenSource();
+        int fetched = 0;
+        using var reader = sample.Open((r, target, _) =>
+        {
+            Assert.Equal(0, r.Ordinal);
+            Assert.Equal(E2eeCrypto.SaltSize + E2eeCrypto.ChunkOverhead, r.BodyLength);
+            fetched++;
+            return sample.Fetch(r, target);
+        }, login.Token);
+        Assert.Equal(0, await reader.ReadAsync(0, Memory<byte>.Empty));
+        byte[] unchanged = [61];
+        Assert.Equal(0, await reader.ReadAsync(0, unchanged));
+        Assert.Equal(new byte[] { 61 }, unchanged);
+        Assert.Equal(1, fetched);
+
+        // Pinned digest alone is not an AEAD validation. Here the expected hash
+        // describes a damaged test chunk, so the tag check must still fail.
+        sample.Bodies[0][^1] ^= 1;
+        var damaged = sample.Descriptor with
+        {
+            Chunks = [new(0, 2, Convert.ToHexString(SHA256.HashData(sample.Bodies[0])))]
+        };
+        using var invalid = V8PinnedFileReader.Open(sample.Scope, damaged, sample.GroupKey,
+            (r, target, _) => sample.Fetch(r, target), login.Token);
+        await Assert.ThrowsAnyAsync<CryptographicException>(async () => { _ = await invalid.ReadAsync(0, unchanged); });
+        Assert.Equal(new byte[] { 61 }, unchanged);
+    }
+
+    [Fact]
+    public async Task OneOptInAuthenticatedCacheChunkClearsOnLogout()
+    {
+        using var fixture = new Fixture();
+        using var login = new CancellationTokenSource();
+        int fetchCount = 0;
+        using var reader = V8PinnedFileReader.Open(fixture.Scope, fixture.Descriptor, fixture.GroupKey,
+            (request, target, _) =>
+            {
+                fetchCount++;
+                return fixture.Fetch(request, target);
+            }, login.Token, allowAuthenticatedRamCache: true);
+        var output = new byte[37];
+        Assert.Equal(output.Length, await reader.ReadAsync(10, output));
+        Assert.InRange(reader.RetainedAuthenticatedCacheBytes, output.Length, 1024 * 1024);
+        Assert.Equal(output.Length, await reader.ReadAsync(10, output));
+        Assert.Equal(1, fetchCount);
+        login.Cancel();
+        Assert.Equal(0, reader.RetainedAuthenticatedCacheBytes);
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => reader.ReadAsync(10, output).AsTask());
+        Assert.Equal(1, fetchCount);
+    }
+
     private sealed class Fixture : IDisposable
     {
         private readonly byte[] _salt = E2eeCrypto.GenerateFileSalt();
@@ -171,12 +226,12 @@ public sealed class V8PinnedFileReaderTests
         public V8PinnedChunkMetadata[] Chunks { get; }
         public V8AuthenticatedFileReadDescriptor Descriptor { get; }
 
-        public Fixture(int chunkSize = 4096)
+        public Fixture(int chunkSize = 4096, bool empty = false)
         {
             ChunkSize = chunkSize;
-            Plain = Enumerable.Range(0, chunkSize + 117).Select(i => (byte)((i * 131 + i / 256 + 1) % 256)).ToArray();
-            Bodies = [Encode(Plain[..chunkSize], 0, 2), Encode(Plain[chunkSize..], 1, 3)];
-            Chunks = [Stamp(0, 2), Stamp(1, 3)];
+            Plain = empty ? [] : Enumerable.Range(0, chunkSize + 117).Select(i => (byte)((i * 131 + i / 256 + 1) % 256)).ToArray();
+            Bodies = empty ? [Encode([], 0, 2)] : [Encode(Plain[..chunkSize], 0, 2), Encode(Plain[chunkSize..], 1, 3)];
+            Chunks = empty ? [Stamp(0, 2)] : [Stamp(0, 2), Stamp(1, 3)];
             Descriptor = new(Scope, V8FileDekRecords.Wrap(_dek, GroupKey, Scope.File), Plain.Length, chunkSize,
                 Convert.ToHexString(_salt), Chunks);
         }

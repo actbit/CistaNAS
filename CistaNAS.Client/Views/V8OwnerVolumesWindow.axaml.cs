@@ -1,0 +1,400 @@
+using System.Net;
+using System.Security.Cryptography;
+using System.Text;
+using Avalonia.Controls;
+using Avalonia.Interactivity;
+using Avalonia.Platform.Storage;
+using Avalonia.Threading;
+using CistaNAS.Client.Api;
+using CistaNAS.Client.Services;
+using CistaNAS.Client.ViewModels;
+using CistaNAS.Shared.Crypto.V8;
+
+namespace CistaNAS.Client.Views;
+
+public partial class V8OwnerVolumesWindow : Window
+{
+    private static readonly UTF8Encoding Utf8 = new(false, true);
+    private readonly DesktopV8ReceiverSession? _session;
+    private readonly CancellationTokenSource _closed = new();
+    private readonly CancellationTokenSource? _linked;
+    private readonly CancellationTokenRegistration _logout;
+    private readonly CancellationToken _stop;
+    private V8OwnerVolumesSession? _owner;
+    private V8OwnerVolumeDraft? _pending;
+    private Guid? _cursor;
+    private bool _busy;
+    private readonly MountService _v8Drives = new();
+    private string? _mountedV8Key;
+    private CancellationTokenSource? _linuxStop;
+
+    public V8OwnerVolumesWindow()
+    {
+        InitializeComponent();
+        _stop = _closed.Token;
+    }
+
+    internal V8OwnerVolumesWindow(DesktopV8ReceiverSession session) : this()
+    {
+        session.Lifetime.ThrowIfCancellationRequested();
+        _session = session;
+        LinuxMountActions.IsVisible = session.LinuxMount is not null;
+        DriveActions.IsVisible = MountService.SupportsDriveMount && session.Client.IsNumericLoopbackSession;
+        _linked = CancellationTokenSource.CreateLinkedTokenSource(_stop, session.Lifetime);
+        _stop = _linked.Token;
+        _logout = session.Lifetime.Register(() => Dispatcher.UIThread.Post(() => { if (IsVisible) Close(); }));
+    }
+
+    protected override void OnClosed(EventArgs e)
+    {
+        _closed.Cancel();
+        _pending = null;
+        _owner = null;
+        _cursor = null;
+        ClearPasswords();
+        DriveVolumePassword.Text = "";
+        LinuxMountPassword.Text = "";
+        _ = UnmountOnCloseAsync();
+        VolumeIds.ItemsSource = null;
+        Fingerprint.Text = Deployment.Text = Prepared.Text = Status.Text = "";
+        _logout.Dispose();
+        _linked?.Dispose();
+        _closed.Dispose();
+        base.OnClosed(e);
+    }
+
+    private async void CheckPin(object? sender, RoutedEventArgs e) => await Run(async () =>
+    {
+        if (_session is not { } session || session.State.Enrollment is not { } enrollment) return;
+        if (!Guid.TryParseExact(Deployment.Text?.Trim(), "D", out Guid id)
+            || id != session.State.DeploymentId
+            || !V8ContactIdentity.TryConfirmPin(enrollment.Card, id, session.State.UserId,
+                Fingerprint.Text?.Trim() ?? "", out var pin))
+        {
+            Status.Text = "導入 ID または署名指紋が一致しません。";
+            return;
+        }
+        _owner = session.Client.BindOwnerVolumes(session.State, id, pin!);
+        Fingerprint.Text = Deployment.Text = "";
+        TrustFields.IsVisible = false;
+        OwnerActions.IsVisible = true;
+        await LoadPage(null);
+    });
+
+    private async void Reload(object? sender, RoutedEventArgs e) => await Run(() => LoadPage(null));
+    private async void More(object? sender, RoutedEventArgs e) => await Run(() =>
+        _cursor is { } after ? LoadPage(after) : Task.CompletedTask);
+
+    private async Task LoadPage(Guid? after, Guid? include = null)
+    {
+        if (_session is not { } session || _owner is not { } owner) return;
+        // Keep the user's selected volume only if it is still in the refreshed page.
+        Guid? selected = include ?? (VolumeIds.SelectedItem is Guid current ? current : null);
+        var page = await session.Client.ListOwnerVolumesAsync(owner, after, ct: _stop);
+        _stop.ThrowIfCancellationRequested();
+        var ids = page?.VolumeIds.ToList() ?? [];
+        if (include is { } id && !ids.Contains(id)) ids.Insert(0, id);
+        VolumeIds.ItemsSource = ids;
+        VolumeIds.SelectedItem = selected is { } retained && ids.Contains(retained) ? retained : null;
+        _cursor = page?.NextAfter;
+        Next.IsEnabled = _cursor.HasValue;
+        Status.Text = page is null ? "一覧を取得できませんでした。"
+            : ids.Count == 0 ? "所有ボリュームはありません。" : "";
+    }
+
+    private async void PrepareClick(object? sender, RoutedEventArgs e) => await Run(async () =>
+    {
+        if (_session is not { } session || _owner is not { } owner || _pending is not null) return;
+        byte[] secret = [], check = [];
+        try
+        {
+            secret = Utf8.GetBytes(NewPassword.Text ?? "");
+            check = Utf8.GetBytes(ConfirmPassword.Text ?? "");
+            ClearPasswords();
+            if (secret.Length == 0 || !CryptographicOperations.FixedTimeEquals(secret, check))
+            {
+                Status.Text = "パスワードを2回、同じ内容で入力してください。";
+                return;
+            }
+            var draft = await Task.Run(() => session.Client.PrepareOwnerVolume(owner, Guid.NewGuid(), secret), _stop);
+            _stop.ThrowIfCancellationRequested();
+            _pending = draft;
+            Prepared.Text = $"未作成のボリューム ID: {draft.VolumeId:D}";
+            Commit.Content = "確認して作成";
+            Status.Text = "この時点ではサーバーに送信していません。";
+            SetDraftState();
+        }
+        finally
+        {
+            if (!_stop.IsCancellationRequested) ClearPasswords();
+            CryptographicOperations.ZeroMemory(secret);
+            CryptographicOperations.ZeroMemory(check);
+        }
+    });
+
+    private async void CommitClick(object? sender, RoutedEventArgs e) => await Run(async () =>
+    {
+        if (_session is not { } session || _owner is not { } owner || _pending is not { } draft) return;
+        var result = await session.Client.CreateOwnerVolumeAsync(owner, draft, _stop);
+        _stop.ThrowIfCancellationRequested();
+        if (result == V8OwnerVolumeCreation.Conflict)
+        {
+            _pending = null;
+            Prepared.Text = "";
+            Status.Text = "作成が拒否されました。アカウントと接続先を確認してください。";
+            SetDraftState();
+            return;
+        }
+        await session.Client.ConfirmCreatedOwnerVolumeAsync(owner, draft, _stop);
+        _stop.ThrowIfCancellationRequested();
+        _pending = null;
+        Prepared.Text = $"作成済みボリューム ID: {draft.VolumeId:D}";
+        SetDraftState();
+        try { await LoadPage(null, draft.VolumeId); }
+        catch (Exception e) when (MainViewModel.IsV8SessionFailure(e) && !_stop.IsCancellationRequested)
+        {
+            // Confirmed independently. Don't re-submit the create just to refresh discovery.
+            VolumeIds.ItemsSource = new[] { draft.VolumeId };
+            VolumeIds.SelectedItem = draft.VolumeId;
+            _cursor = null;
+            Next.IsEnabled = false;
+        }
+        _stop.ThrowIfCancellationRequested();
+        Status.Text = "作成と読み戻しを確認しました。";
+    });
+
+    private void SelectedVolumeChanged(object? sender, SelectionChangedEventArgs e) => SetDraftState();
+
+    private async void ShareSelected(object? sender, RoutedEventArgs e) => await Run(async () =>
+    {
+        if (_session is not { } session || _owner is not { } owner
+            || VolumeIds.SelectedItem is not Guid id || _pending is not null) return;
+        _stop.ThrowIfCancellationRequested();
+        // Only carry the already confirmed public owner scope and explicitly chosen volume.
+        // The share dialog still independently verifies the recipient and re-prompts both passwords.
+        await new V8OwnerShareWindow(session.Client, session.State, _stop, owner, id).ShowDialog(this);
+    });
+
+    private async void OpenSelected(object? sender, RoutedEventArgs e) => await Run(async () =>
+    {
+        if (_session is not { } session || _owner is not { } owner
+            || VolumeIds.SelectedItem is not Guid id || _pending is not null) return;
+        var volume = await session.Client.ReadOwnOwnerVolumeAsync(owner, id, _stop);
+        _stop.ThrowIfCancellationRequested();
+        if (volume is null)
+        {
+            Status.Text = "利用できないボリュームです。一覧を更新してください。";
+            return;
+        }
+        // The password is not carried between windows. Opening this dialog does not unlock the volume.
+        await new V8OwnerSaveWindow(session.Client, owner, volume, _stop).ShowDialog(this);
+    });
+
+    private async void MountDriveClick(object? sender, RoutedEventArgs e) => await Run(async () =>
+    {
+        if (!DriveActions.IsVisible || _session is not { } session || _owner is not { } owner
+            || session.State.Enrollment is not { } enrolled || VolumeIds.SelectedItem is not Guid id
+            || _pending is not null || _mountedV8Key is not null) return;
+        string letter = (DriveLetter.Text ?? "").Trim().ToUpperInvariant();
+        byte[] password = Utf8.GetBytes(DriveVolumePassword.Text ?? "");
+        DriveVolumePassword.Text = "";
+        string key = $"v8-owner/{owner.DeploymentId:D}/{id:D}";
+        try
+        {
+            if (letter.Length != 2 || letter[0] is < 'A' or > 'Z' || letter[1] != ':' || password.Length == 0)
+            {
+                Status.Text = "空きドライブ文字（例: X:）とボリュームパスワードを入力してください。";
+                return;
+            }
+            var volume = await session.Client.ReadOwnOwnerVolumeAsync(owner, id, _stop);
+            if (volume is null) { Status.Text = "選んだボリュームを確認できません。"; return; }
+            DriveMountStatus.Text = $"準備中: {letter}";
+            await _v8Drives.MountV8OwnerReadOnlyAsync(key, letter, session.Client, owner, volume,
+                enrolled.Card, password, _stop);
+            _stop.ThrowIfCancellationRequested();
+            _mountedV8Key = key;
+            Status.Text = $"{letter} に読み取り専用でマウントしました。この画面を閉じると解除されます。";
+            DriveMountStatus.Text = $"読み取り専用: {letter}\nボリューム: {id:D}";
+            SetDraftState();
+        }
+        catch (Exception) when (!_stop.IsCancellationRequested)
+        {
+            Status.Text = "読み取り専用ドライブを開始できません。空きドライブ文字、Dokan、ローカル接続を確認してください。";
+            DriveMountStatus.Text = "ドライブの状態を確認できません。";
+        }
+        finally { CryptographicOperations.ZeroMemory(password); }
+    });
+
+    private async void UnmountDriveClick(object? sender, RoutedEventArgs e) => await Run(async () =>
+    {
+        if (_mountedV8Key is not { } key) return;
+        DriveMountStatus.Text = "解除中…";
+        try { await _v8Drives.UnmountAsync(key); }
+        catch
+        {
+            if (!_stop.IsCancellationRequested) DriveMountStatus.Text = "ドライブの解除を確認できません。";
+            throw;
+        }
+        _mountedV8Key = null;
+        SetDraftState();
+        Status.Text = "ドライブのマウントを解除しました。";
+        DriveMountStatus.Text = "解除処理を終了しました。";
+    });
+
+    private async void PickLinuxMountFolderClick(object? sender, RoutedEventArgs e) => await Run(async () =>
+    {
+        if (!LinuxMountActions.IsVisible || _linuxStop is not null) return;
+        try
+        {
+            if (!StorageProvider.CanPickFolder)
+            {
+                Status.Text = "フォルダ選択を利用できません。絶対パスを入力してください。";
+                return;
+            }
+            var folders = await StorageProvider.OpenFolderPickerAsync(new FolderPickerOpenOptions
+            {
+                AllowMultiple = false, Title = "空の非公開マウント先フォルダを選択"
+            });
+            using var folder = folders.Count == 1 ? folders[0] : null;
+            if (folder is null || _stop.IsCancellationRequested) return;
+            var path = folder.TryGetLocalPath();
+            if (string.IsNullOrWhiteSpace(path) || !Path.IsPathFullyQualified(path))
+            {
+                Status.Text = "ローカルフォルダを選択するか、絶対パスを入力してください。";
+                return;
+            }
+            // Selecting a directory does not mount, create, or alter it.
+            // The existing mount helper independently validates the selected directory.
+            LinuxMountFolder.Text = path;
+            Status.Text = "フォルダを選択しました。ボリュームパスワードを入力してマウントしてください。";
+        }
+        catch (Exception)
+        {
+            if (!_stop.IsCancellationRequested)
+                Status.Text = "フォルダを選択できません。絶対パスを入力してください。";
+        }
+    });
+
+    private async void MountLinuxClick(object? sender, RoutedEventArgs e)
+    {
+        if (_busy || _stop.IsCancellationRequested || _linuxStop is not null
+            || _session?.LinuxMount is not { } helper || _owner is not { } owner
+            || _pending is not null || VolumeIds.SelectedItem is not Guid volume) return;
+        // Preserve the literal local path: trailing spaces are valid in Linux directory names.
+        string folder = LinuxMountFolder.Text ?? "";
+        byte[]? secret = Utf8.GetBytes(LinuxMountPassword.Text ?? "");
+        LinuxMountPassword.Text = "";
+        if (!Path.IsPathFullyQualified(folder) || secret.Length == 0)
+        {
+            CryptographicOperations.ZeroMemory(secret);
+            Status.Text = "空の非公開フォルダの絶対パスとボリュームパスワードを入力してください。";
+            return;
+        }
+        using var stop = CancellationTokenSource.CreateLinkedTokenSource(_stop);
+        _linuxStop = stop;
+        SetDraftState();
+        Status.Text = "読み取り専用マウントを準備しています。";
+        LinuxMountStatus.Text = $"準備中: {folder}";
+        try
+        {
+            await helper.RunAsync(owner, volume, folder, ct =>
+            {
+                ct.ThrowIfCancellationRequested();
+                return ValueTask.FromResult(Interlocked.Exchange(ref secret, null)
+                    ?? throw new InvalidOperationException("One manual mount password is required."));
+            }, async ct =>
+            {
+                await Dispatcher.UIThread.InvokeAsync(() =>
+                {
+                    if (!ct.IsCancellationRequested && !_stop.IsCancellationRequested)
+                    {
+                        Status.Text = "読み取り専用でマウントしました。";
+                        LinuxMountStatus.Text = $"読み取り専用: {folder}\nボリューム: {volume:D}";
+                    }
+                });
+                await Task.Delay(Timeout.InfiniteTimeSpan, ct);
+            }, stop.Token);
+            if (!_stop.IsCancellationRequested) LinuxMountStatus.Text = "マウント処理を終了しました。";
+        }
+        catch (OperationCanceledException) when (stop.IsCancellationRequested)
+        {
+            if (!_stop.IsCancellationRequested)
+            {
+                Status.Text = "読み取り専用マウントを解除しました。";
+                LinuxMountStatus.Text = "マウント処理を終了しました。";
+            }
+        }
+        catch (Exception failure)
+        {
+            if (!_stop.IsCancellationRequested)
+            {
+                Status.Text = "マウントまたは解除を確認できません。フォルダ、localhost、FUSE を確認してください。";
+                LinuxMountStatus.Text = $"状態を確認できません: {folder}";
+            }
+            else
+                System.Diagnostics.Trace.TraceWarning("V8 Linux mount cleanup failed: {0}", failure.GetType().Name);
+        }
+        finally
+        {
+            if (Interlocked.Exchange(ref secret, null) is { } remaining)
+                CryptographicOperations.ZeroMemory(remaining);
+            _linuxStop = null;
+            if (!_stop.IsCancellationRequested) SetDraftState();
+        }
+    }
+
+    private void UnmountLinuxClick(object? sender, RoutedEventArgs e)
+    {
+        if (_linuxStop is not { } stop || stop.IsCancellationRequested) return;
+        Status.Text = "マウントを解除しています。";
+        LinuxMountStatus.Text = "解除中…";
+        stop.Cancel();
+    }
+
+    private async Task UnmountOnCloseAsync()
+    {
+        try { await _v8Drives.UnmountAllAsync(); }
+        catch (Exception e) { System.Diagnostics.Trace.TraceWarning("V8 drive cleanup failed: {0}", e.GetType().Name); }
+    }
+
+    private async Task Run(Func<Task> action)
+    {
+        if (_busy || _stop.IsCancellationRequested || _session is null) return;
+        _busy = true;
+        Panel.IsEnabled = false;
+        try { await action(); }
+        catch (Exception e) when (MainViewModel.IsV8SessionFailure(e))
+        {
+            if (!_stop.IsCancellationRequested)
+            {
+                if (_pending is not null)
+                {
+                    Commit.Content = "同じ作成を再試行";
+                    Status.Text = "結果を確認できません。同じボリューム ID と内容だけを再送できます。";
+                }
+                else Status.Text = "操作を完了できませんでした。接続とログインを確認してください。";
+            }
+        }
+        finally
+        {
+            _busy = false;
+            if (!_stop.IsCancellationRequested) Panel.IsEnabled = true;
+        }
+    }
+
+    private void ClearPasswords() => NewPassword.Text = ConfirmPassword.Text = "";
+
+    private void SetDraftState()
+    {
+        bool canPrepare = _pending is null;
+        Prepare.IsEnabled = NewPassword.IsEnabled = ConfirmPassword.IsEnabled = canPrepare;
+        OpenSave.IsEnabled = OpenShare.IsEnabled = canPrepare && _owner is not null && VolumeIds.SelectedItem is Guid;
+        Commit.IsEnabled = !canPrepare;
+        MountDrive.IsEnabled = OpenSave.IsEnabled && _mountedV8Key is null;
+        UnmountDrive.IsEnabled = _mountedV8Key is not null;
+        DriveLetter.IsEnabled = DriveVolumePassword.IsEnabled = _mountedV8Key is null;
+        MountLinux.IsEnabled = OpenSave.IsEnabled && _linuxStop is null;
+        UnmountLinux.IsEnabled = _linuxStop is not null;
+        LinuxMountFolder.IsEnabled = LinuxMountPassword.IsEnabled = PickLinuxMountFolder.IsEnabled = _linuxStop is null;
+    }
+}

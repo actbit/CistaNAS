@@ -1,4 +1,5 @@
 using System.Security.Cryptography;
+using System.Text.Json.Serialization;
 using Amazon.S3;
 using CistaNAS.Shared.Crypto.V8;
 using CistaNAS.Web.Storage;
@@ -9,12 +10,26 @@ internal sealed record V8EncryptedChunk(byte[] Ciphertext, int Length, byte[] Sh
 internal sealed record V8StagedObjectReference(int Ordinal, int Length, byte[] Sha256);
 internal sealed record V8StagedObjectManifest(Guid SaveId, V8StagedObjectReference[] Chunks)
 {
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public byte[]? NamedCreateSha256 { get; init; }
+
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public Guid? InitialNameSaveId { get; init; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public long? InitialNameGeneration { get; init; }
+
+    internal bool HasAnyNameLineage =>
+        NamedCreateSha256 is not null || InitialNameSaveId is not null || InitialNameGeneration is not null;
+
     internal const int MaxChunks = 4;
     internal const int MaxChunkBytes = 1024 * 1024;
 
     internal static bool IsValid(V8StagedObjectManifest? manifest)
     {
-        if (manifest is not { SaveId: var saveId, Chunks.Length: >= 1 and <= MaxChunks } || saveId == Guid.Empty)
+        if (manifest is not { SaveId: var saveId, Chunks.Length: >= 1 and <= MaxChunks } || saveId == Guid.Empty
+            || (manifest.HasAnyNameLineage && (manifest.NamedCreateSha256 is not { Length: 32 }
+                || manifest.InitialNameSaveId is null || manifest.InitialNameSaveId == Guid.Empty
+                || manifest.InitialNameGeneration != 1)))
             return false;
 
         for (int i = 0; i < manifest.Chunks.Length; i++)

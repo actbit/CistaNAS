@@ -54,6 +54,16 @@ internal sealed class ServerVolumePasswordPublisher(IServiceScopeFactory scopes)
                     || replacement.ExpectedVersion != row.Version))
                 return Outcome.StaleSnapshot;
 
+            // Every replacement must belong to a volume whose canonical import
+            // marker is present in this same database transaction. An orphan row
+            // must not accidentally become the active credential authority.
+            foreach (Guid[] batch in payloads.Keys.Chunk(128))
+            {
+                int marked = await db.Set<ServerVolumePasswordWrapImportMarker>()
+                    .CountAsync(marker => batch.Contains(marker.VolumeId), ct);
+                if (marked != batch.Length) return Outcome.StaleSnapshot;
+            }
+
             // Identity updates via the same AppDbContext instance in this scope.
             var result = await identity.ChangePasswordAsync(account, oldPassword, newPassword);
             if (!result.Succeeded)

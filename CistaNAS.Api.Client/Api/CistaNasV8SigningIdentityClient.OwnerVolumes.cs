@@ -36,6 +36,7 @@ public sealed class V8OwnerVolumeDraft
 
     internal V8OwnerVolumesSession Session { get; }
     public Guid VolumeId { get; }
+    internal bool MatchesCanonicalBody(byte[] candidate) => _body.AsSpan().SequenceEqual(candidate);
     internal HttpContent CreateContent()
     {
         var content = new ByteArrayContent(_body.ToArray());
@@ -43,6 +44,8 @@ public sealed class V8OwnerVolumeDraft
         return content;
     }
 }
+
+public sealed record V8OwnerVolumePage(IReadOnlyList<Guid> VolumeIds, Guid? NextAfter);
 
 public sealed record V8OwnOwnerVolume(V8OwnerBootstrapScope Scope, V8OwnerPasswordWrap PasswordWrap);
 
@@ -58,6 +61,20 @@ public sealed partial class CistaNasV8SigningIdentityClient
         UnmappedMemberHandling = JsonUnmappedMemberHandling.Disallow,
         AllowDuplicateProperties = false,
     };
+
+    /// <summary>Tests route support only; it does not establish trust or return any volume data.</summary>
+    public async Task<bool> IsOwnerVolumeManagementAvailableAsync(V8OwnSigningIdentity state, CancellationToken ct = default)
+    {
+        RequireCurrentState(state);
+        if (state.Enrollment is null) return false;
+        using var deadline = ReceiverDeadline(ct);
+        using var request = CreateRequest(HttpMethod.Head, OwnerVolumesPath + "capability");
+        using var response = await _http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead,
+            deadline.Token).ConfigureAwait(false);
+        return response.StatusCode == HttpStatusCode.NoContent
+            && response.Headers.TryGetValues("X-CistaNAS-V8-Owner-Capability", out var values)
+            && values.SequenceEqual(["owner-volumes-v1"], StringComparer.Ordinal);
+    }
 
     /// <summary>Checks this login's public enrollment against the independently known
     /// deployment and self fingerprint. Never pin a fingerprint merely because GET returns it.</summary>
@@ -126,6 +143,19 @@ public sealed partial class CistaNasV8SigningIdentityClient
         throw UnexpectedStatus(response.StatusCode);
     }
 
+    public async Task<V8OwnOwnerVolume> ConfirmCreatedOwnerVolumeAsync(V8OwnerVolumesSession scope,
+        V8OwnerVolumeDraft draft, CancellationToken ct = default)
+    {
+        ArgumentNullException.ThrowIfNull(draft);
+        if (!ReferenceEquals(scope, draft.Session))
+            throw new ArgumentException("The V8 owner volume draft belongs to another login.", nameof(draft));
+        var volume = await ReadOwnOwnerVolumeAsync(scope, draft.VolumeId, ct).ConfigureAwait(false);
+        if (volume is null || !draft.MatchesCanonicalBody(
+                JsonSerializer.SerializeToUtf8Bytes(new OwnerVolumePut(volume.PasswordWrap), OwnerVolumeJson)))
+            throw new InvalidDataException("The returned V8 owner volume does not match the locally prepared envelope.");
+        return volume;
+    }
+
     /// <summary>Reads the initial wrap for the exact expected login and volume. Shape and scope
     /// checks are not cryptographic authentication; use the local password bootstrap helper to open it.</summary>
     public async Task<V8OwnOwnerVolume?> ReadOwnOwnerVolumeAsync(V8OwnerVolumesSession scope,
@@ -143,6 +173,38 @@ public sealed partial class CistaNasV8SigningIdentityClient
             throw new InvalidDataException("The V8 owner volume response has an invalid scope or envelope.");
         return result;
     }
+
+    /// <summary>Reads only owner volume IDs, not keys or authority to open a volume.
+    /// A selected ID must still be read and unlocked under this bound login.</summary>
+    public async Task<V8OwnerVolumePage?> ListOwnerVolumesAsync(V8OwnerVolumesSession scope, Guid? after = null,
+        int limit = 64, CancellationToken ct = default)
+    {
+        RequireOwnerVolumesSession(scope);
+        if (after == Guid.Empty || limit is < 1 or > 64)
+            throw new ArgumentException("Invalid V8 owner volume page.");
+        string path = FormattableString.Invariant($"{OwnerVolumesPath.TrimEnd('/')}?limit={limit}");
+        if (after.HasValue) path += $"&after={after.Value:D}";
+        using var deadline = ReceiverDeadline(ct);
+        using var request = CreateRequest(HttpMethod.Get, path);
+        using var response = await _http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead,
+            deadline.Token).ConfigureAwait(false);
+        if (ReceiverUnavailable(response)) return null;
+        if (response.StatusCode != HttpStatusCode.OK) throw UnexpectedStatus(response.StatusCode);
+        var page = await ReadOwnerVolumeJsonAsync<OwnerVolumePageWire>(response, deadline.Token).ConfigureAwait(false);
+        if (page.DeploymentId != scope.DeploymentId || !string.Equals(page.OwnerId, scope.OwnerId, StringComparison.Ordinal)
+            || page.VolumeIds is not { } ids || ids.Length > limit
+            || (page.NextAfter.HasValue && (ids.Length != limit || page.NextAfter.Value != ids[^1])))
+            throw new InvalidDataException("Invalid V8 owner volume page.");
+        var previous = after ?? Guid.Empty;
+        foreach (var id in ids)
+        {
+            if (id.CompareTo(previous) <= 0) throw new InvalidDataException("Invalid V8 owner volume ID order.");
+            previous = id;
+        }
+        return new V8OwnerVolumePage(Array.AsReadOnly(ids), page.NextAfter);
+    }
+
+    private sealed record OwnerVolumePageWire(Guid DeploymentId, string OwnerId, Guid[] VolumeIds, Guid? NextAfter);
 
     private V8OwnerBootstrapScope GetExpectedOwnerScope(V8OwnerVolumesSession scope, Guid volumeId)
     {

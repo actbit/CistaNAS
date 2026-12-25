@@ -45,6 +45,10 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           dotnet run --project CistaNAS.Viewer.SmokeTests -c Release -- $clip
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $v8Clip = Join-Path $env:RUNNER_TEMP 'v8-received-smoke.mp4'
+          ffmpeg -hide_banner -loglevel error -y -f lavfi -i 'testsrc2=size=160x90:rate=12' -f lavfi -i 'sine=frequency=440:sample_rate=44100' -t 22 -map_metadata -1 -fflags +bitexact -flags:v +bitexact -flags:a +bitexact -c:v libx264 -pix_fmt yuv420p -g 12 -c:a aac -movflags +faststart $v8Clip
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          "CISTANAS_V8_MP4_FIXTURE=$v8Clip" >> $env:GITHUB_ENV
           $app = Resolve-Path 'CistaNAS.Client/bin/Release/net10.0-windows/win-x64/CistaNAS.Client.exe'
           $image = [Text.Encoding]::UTF8.GetString([IO.File]::ReadAllBytes($app.Path))
           if (-not $image.Contains('8e0f7a12-bfb3-4fe8-b9a5-48fd50a15a9a')) {
@@ -57,6 +61,40 @@ jobs:
           dotnet test CistaNAS.Tests/CistaNAS.Tests.csproj -m:1 -p:BuildInParallel=false
           --filter "FullyQualifiedName~RemoteFilePreviewTests|FullyQualifiedName~PdfPreviewRendersTheRequestedPageWithBoundedDimensions"
           --logger "trx;LogFileName=windows-viewer.trx" --results-directory artifacts/test-results
+      - name: Open an offline recipient's V8 file in the native Windows viewer (isolated fixture)
+        timeout-minutes: 5
+        env:
+          CISTANAS_V8_NATIVE_RECIPIENT_FIXTURE: "1"
+        run: >-
+          dotnet test CistaNAS.Tests/CistaNAS.Tests.csproj --no-build
+          --filter "FullyQualifiedName~RealHttpsOwnerSharesToOfflineRecipientWhoReturnsAndOpensTheSameGroupKey"
+          --logger "trx;LogFileName=windows-v8-recipient.trx" --results-directory artifacts/test-results
+      - name: Verify native Windows V8 vault and independent mobile-core synchronization
+        timeout-minutes: 5
+        shell: pwsh
+        env:
+          CISTANAS_QA_NATIVE_VAULT_WINDOWS: "1"
+        run: |
+          dotnet test CistaNAS.Tests/CistaNAS.Tests.csproj --no-build `
+            --filter "FullyQualifiedName=CistaNAS.Tests.V8OwnerVolumeEndpointTests.NativeWindowsVaultSynchronizesWithMobileCoreOverHttps" `
+            --logger "console;verbosity=normal" --logger "trx;LogFileName=windows-v8-vault.trx" --results-directory artifacts/test-results
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $report = 'artifacts/test-results/windows-v8-vault.trx'
+          foreach ($marker in @('V8_NATIVE_VAULT_WINDOWS_EXPLICIT_SAVE', 'V8_NATIVE_VAULT_MOBILE_CORE_MANUAL_UNLOCK_AND_SAVE', 'V8_NATIVE_VAULT_WINDOWS_RELOGIN_BOTH_ENTRIES_VERIFIED', 'V8_NATIVE_VAULT_DISABLE_SYNC_AND_LOGOUT_CLEAR')) {
+            if (-not (Select-String -Path $report -SimpleMatch $marker -Quiet)) { throw "Missing native vault qualification: $marker" }
+          }
+      - name: Require isolated mobile owner text and image preview evidence
+        shell: pwsh
+        run: |
+          $report = 'artifacts/test-results/windows-v8-recipient.trx'
+          if (-not (Select-String -Path $report -Pattern 'V8_MOBILE_OWNER_TEXT_PREVIEW_HTTPS FULL_SHA [0-9A-F]{64} GENERATION=2 NO_PREVIEW_WRITES' -Quiet)) {
+            throw 'Missing mobile owner preview readback evidence.'
+          }
+          Select-String -Path $report -Pattern 'V8_MOBILE_OWNER_TEXT_PREVIEW_HTTPS FULL_SHA [0-9A-F]{64} GENERATION=2 NO_PREVIEW_WRITES'
+          if (-not (Select-String -Path $report -Pattern 'V8_MOBILE_OWNER_IMAGE_PREVIEW_HTTPS FULL_SHA [0-9A-F]{64} SIZE=13x7 SELECTION_CLEARED' -Quiet)) {
+            throw 'Missing mobile owner image preview byte/decode evidence.'
+          }
+          Select-String -Path $report -Pattern 'V8_MOBILE_OWNER_IMAGE_PREVIEW_HTTPS FULL_SHA [0-9A-F]{64} SIZE=13x7 SELECTION_CLEARED'
       - name: Service and client regressions
         env:
           CISTANAS_PR_PATCH_TESTS: ${{ github.event_name == 'pull_request' && '1' || '0' }}
@@ -64,6 +102,15 @@ jobs:
           dotnet test CistaNAS.Tests/CistaNAS.Tests.csproj --no-build
           --filter "Category!=RequiresDokan&FullyQualifiedName!~RustFsStorageE2ETests&FullyQualifiedName!~PostgreSqlMigrationTests"
           --logger "trx;LogFileName=windows.trx" --results-directory artifacts/test-results
+      - name: Require real stopped writer provider-drain result
+        shell: pwsh
+        run: |
+          if (-not (Select-String -Path artifacts/test-results/windows.trx -SimpleMatch 'V8_SEQ_WRITER_DRAIN_ACTIVE_PROVIDER WAITED OLD_VISIBLE NEW_BEGIN=503 FINAL_COMMITTED')) {
+            throw 'Stopped sequential provider-drain fixture did not execute.'
+          }
+          if (-not (Select-String -Path artifacts/test-results/windows.trx -SimpleMatch 'V8_DOKAN_PRIVATE_SEQUENTIAL_MANAGED_SHA BYTES=5242899')) {
+            throw 'Managed Dokan sequential fixture did not execute.'
+          }
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         if: always()
         with:
@@ -112,6 +159,19 @@ jobs:
             -t 30 -c:v libx264 -pix_fmt yuv420p -g 15 -c:a aac \
             -movflags +faststart "$RUNNER_TEMP/viewer-smoke.mp4"
           dotnet run --project CistaNAS.Viewer.SmokeTests -c Release -- --software-video "$RUNNER_TEMP/viewer-smoke.mp4"
+      - name: Exercise delayed Linux viewer seek waiting and close
+        if: runner.os == 'Linux'
+        timeout-minutes: 5
+        shell: bash
+        run: |
+          command -v ffmpeg >/dev/null || (sudo apt-get update -qq && sudo apt-get install -y ffmpeg)
+          clip="$RUNNER_TEMP/viewer-delayed-seek.mp4"
+          ffmpeg -hide_banner -loglevel error -y -f lavfi -i testsrc2=size=640x360:rate=25 \
+            -t 45 -an -c:v libx264 -preset ultrafast -crf 16 -g 25 -pix_fmt yuv420p -movflags +faststart "$clip"
+          dotnet build CistaNAS.Viewer.SmokeTests -c Release
+          for mode in single burst paused close-pending; do
+            xvfb-run -a dotnet run --no-build --project CistaNAS.Viewer.SmokeTests -c Release -- --delayed-seek-notice "$clip" "$mode"
+          done
       - name: Package framework-dependent viewer
         run: |
           dotnet publish CistaNAS.Client.Viewer/CistaNAS.Client.Viewer.csproj -c Release -r ${{ matrix.rid }} \
@@ -154,14 +214,146 @@ jobs:
           sudo apt-get "${apt_options[@]}" install -y fuse3 libfuse3-dev
           if [ ! -c /dev/fuse ]; then sudo modprobe fuse; fi
           test -c /dev/fuse
+      - name: Build qualified Linux-x64 managed read-only FUSE artifact
+        run: |
+          sh CistaNAS.FileSystem/Fuse/Native/publish-v8-fuse314-linux-x64.sh "$RUNNER_TEMP/v8-fuse-artifact"
+          qualified="$RUNNER_TEMP/v8-fuse-artifact/runtimes/linux-x64/native/v8-fuse314-linux-x64.so"
+          test -f "$qualified"
+          ldd "$qualified" | grep -E 'libfuse3\.so\.3'
       - name: Test real non-root mount, encrypted reads and unmount
         env:
           CISTANAS_TEST_KERNEL_FUSE: "1"
         run: dotnet test CistaNAS.Fuse.Tests/CistaNAS.Fuse.Tests.csproj
-      - name: Package the standalone command
+      - name: Verify the V8 desktop mount and external detach
+        shell: bash
+        run: |
+          set -euo pipefail
+          command -v xvfb-run
+          root="$(mktemp -d)"
+          trap 'rm -rf "$root" QaV8OwnerCli' EXIT
+          # Disposable certificate only for this generated localhost fixture.
+          # No change to the runner's trust store or application TLS rules.
+          openssl req -x509 -newkey rsa:2048 -nodes -keyout "$root/qa-ca.key" -out "$root/qa-ca.pem" \
+            -days 1 -subj '/CN=CistaNAS disposable loopback QA CA' \
+            -addext 'basicConstraints=critical,CA:TRUE' -addext 'keyUsage=critical,keyCertSign,cRLSign' 2>/dev/null
+          openssl req -newkey rsa:2048 -nodes -keyout "$root/qa-leaf.key" -out "$root/qa-leaf.csr" \
+            -subj '/CN=localhost' 2>/dev/null
+          printf 'subjectAltName=DNS:localhost\nextendedKeyUsage=serverAuth\nbasicConstraints=critical,CA:FALSE\n' > "$root/qa-leaf.ext"
+          openssl x509 -req -in "$root/qa-leaf.csr" -CA "$root/qa-ca.pem" -CAkey "$root/qa-ca.key" \
+            -CAcreateserial -out "$root/qa-leaf.pem" -days 1 -extfile "$root/qa-leaf.ext" 2>/dev/null
+          openssl pkcs12 -export -out "$root/qa-server.pfx" -inkey "$root/qa-leaf.key" \
+            -in "$root/qa-leaf.pem" -certfile "$root/qa-ca.pem" -passout pass:
+          dotnet build CistaNAS.Fuse -c Release -m:1 -p:BuildInParallel=false
+          dotnet build CistaNAS.Web -c Release -m:1 -p:BuildInParallel=false
+          mkdir QaV8OwnerCli
+          cat > QaV8OwnerCli/QaV8OwnerCli.csproj <<'EOF'
+          <Project Sdk="Microsoft.NET.Sdk">
+            <PropertyGroup><TargetFramework>net10.0</TargetFramework><Nullable>enable</Nullable><ImplicitUsings>enable</ImplicitUsings><AssemblyName>CistaNAS.Tests</AssemblyName></PropertyGroup>
+            <ItemGroup>
+              <ProjectReference Include="../CistaNAS.Web/CistaNAS.Web.csproj" />
+              <ProjectReference Include="../CistaNAS.Api.Client/CistaNAS.Api.Client.csproj" />
+              <ProjectReference Include="../CistaNAS.FileSystem/CistaNAS.FileSystem.csproj" />
+              <ProjectReference Include="../CistaNAS.Client.Viewer/CistaNAS.Client.Viewer.csproj" />
+              <Compile Include="../CistaNAS.Tests/V8LoopbackOwnerCliTests.cs" />
+              <PackageReference Include="Microsoft.NET.Test.Sdk" Version="18.13.0" />
+              <PackageReference Include="xunit" Version="2.9.3" />
+              <PackageReference Include="xunit.runner.visualstudio" Version="3.1.5" />
+            </ItemGroup>
+          </Project>
+          EOF
+          dotnet build QaV8OwnerCli -c Release -m:1 -p:BuildInParallel=false
+          cp -a "$RUNNER_TEMP/v8-fuse-artifact/runtimes" QaV8OwnerCli/bin/Release/net10.0/
+          export CISTANAS_QA_V8_NAMED_LOOPBACK=1 CISTANAS_QA_V8_MULTI=1 CISTANAS_QA_V8_PROGRAM_PACKAGED_BRIDGE=1
+          export CISTANAS_QA_V8_PACKAGED_TLS_PFX="$root/qa-server.pfx"
+          export CISTANAS_QA_V8_PROGRAM_DLL="$PWD/CistaNAS.Web/bin/Release/net10.0/CistaNAS.Web.dll"
+          export CISTANAS_QA_V8_CLI_DLL="$PWD/CistaNAS.Fuse/bin/Release/net10.0/cistanas-fuse.dll"
+          test -f "$CISTANAS_QA_V8_PROGRAM_DLL"
+          test -f "$CISTANAS_QA_V8_CLI_DLL"
+          mkdir -p artifacts/test-results
+          SSL_CERT_FILE="$root/qa-ca.pem" xvfb-run -a dotnet test QaV8OwnerCli --no-build -c Release -m:1 -p:BuildInParallel=false \
+            --filter FullyQualifiedName~V8LoopbackOwnerCliTests --logger 'console;verbosity=normal' \
+            --logger 'trx;LogFileName=v8-desktop-mount.trx' --results-directory "$PWD/artifacts/test-results"
+          report=artifacts/test-results/v8-desktop-mount.trx
+          for i in 0 1; do
+            grep -F "V8_LINUX_UI_NATIVE_READY $i" "$report"
+            grep -F "V8_LINUX_UI_NATIVE_CLEAN $i" "$report"
+            grep -F "V8_REAL_PROGRAM_KERNEL_PAIR_SHA $i" "$report"
+          done
+          grep -F 'V8_LINUX_UI_EXTERNAL_DETACH_OBSERVED' "$report"
+          grep -F 'V8_PACKAGED_PRE_ATTACH_CANCEL_CLEAN' "$report"
+          grep -F 'V8_PACKAGED_ATTACH_BOUNDARY_CANCEL_CLEAN' "$report"
+          test "$(grep -c 'V8_NATIVE_MULTI_SHA' "$report")" -eq 4
+      - name: Build standalone CLI for real write fixture
         run: |
           dotnet publish CistaNAS.Fuse/CistaNAS.Fuse.csproj -c Release -r linux-x64 \
             --self-contained false -o artifacts/fuse
+      - name: Verify bounded consecutive native V8 sequential saves over localhost HTTPS
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir QaV8NamedSequential
+          trap 'rm -rf QaV8NamedSequential' EXIT
+          cat > QaV8NamedSequential/QaV8NamedSequential.csproj <<'EOF'
+          <Project Sdk="Microsoft.NET.Sdk">
+            <PropertyGroup><TargetFramework>net10.0</TargetFramework><Nullable>enable</Nullable><ImplicitUsings>enable</ImplicitUsings><AssemblyName>CistaNAS.Tests</AssemblyName></PropertyGroup>
+            <ItemGroup>
+              <ProjectReference Include="../CistaNAS.Web/CistaNAS.Web.csproj" />
+              <ProjectReference Include="../CistaNAS.Api.Client/CistaNAS.Api.Client.csproj" />
+              <ProjectReference Include="../CistaNAS.FileSystem/CistaNAS.FileSystem.csproj" />
+              <Compile Include="../CistaNAS.Tests/V8NamedSequentialOwnerReopenHttpsTests.cs" />
+              <Compile Include="../CistaNAS.Tests/V8NamedSequentialKnownLengthKernelFixture.cs" />
+              <PackageReference Include="Microsoft.NET.Test.Sdk" Version="18.13.0" />
+              <PackageReference Include="xunit" Version="2.9.3" />
+              <PackageReference Include="xunit.runner.visualstudio" Version="3.1.5" />
+            </ItemGroup>
+          </Project>
+          EOF
+          mkdir -p artifacts/test-results
+          CISTANAS_QA_SEQ_KERNEL=1 CISTANAS_QA_SEQ_CLI_DLL="$PWD/artifacts/fuse/cistanas-fuse.dll" \
+            dotnet test QaV8NamedSequential -c Release -m:1 -p:BuildInParallel=false \
+            --filter "FullyQualifiedName=CistaNAS.Tests.V8NamedSequentialOwnerReopenHttpsTests.OwnerOrdinaryPinnedReopensThirdNamedSequentialFileAfterRestart|FullyQualifiedName=CistaNAS.Tests.V8NamedSequentialOwnerReopenHttpsTests.StandaloneCliDiscoversNamedSequentialWriterAndReopensIndependentPair" \
+            --logger 'console;verbosity=normal' --logger 'trx;LogFileName=v8-sequential-kernel.trx' \
+            --results-directory "$PWD/artifacts/test-results"
+          report=artifacts/test-results/v8-sequential-kernel.trx
+          grep -F 'V8_SEQ_NATIVE_O_WRONLY_FTRUNCATE_WRITE_FSYNC G2' "$report"
+          grep -F 'V8_SEQ_NATIVE_O_WRONLY_FTRUNCATE_WRITE_FSYNC G3' "$report"
+          grep -F 'V8_SEQ_NAMED_G3_HTTPS_FINALIZE_REPLAY' "$report"
+          grep -F 'V8_SEQ_NATIVE_O_WRONLY_FTRUNCATE_WRITE_FSYNC G4' "$report"
+          grep -F 'V8_SEQ_ACTUAL_OWNER_PROJECTION_WRITE G2' "$report"
+          grep -F 'V8_SEQ_ACTUAL_OWNER_PROJECTION_WRITE G3' "$report"
+          grep -F 'V8_SEQ_ACTUAL_OWNER_PROJECTION_WRITE G4' "$report"
+          grep -F 'V8_SEQ_DISCOVERED_EXACT_MOUNT_TARGET G2' "$report"
+          grep -F 'V8_SEQ_DISCOVERED_EXACT_MOUNT_TARGET G3' "$report"
+          grep -F 'V8_SEQ_DISCOVERED_EXACT_MOUNT_TARGET G4' "$report"
+          grep -F 'V8_SEQ_PRIVATE_CAPABILITY_STOPPED G2' "$report"
+          grep -F 'V8_SEQ_PRIVATE_CAPABILITY_STOPPED G3' "$report"
+          grep -F 'V8_SEQ_PRIVATE_CAPABILITY_STOPPED G4' "$report"
+          grep -F 'V8_SEQ_NAMED_G4_HTTPS_FINALIZE_REPLAY' "$report"
+          grep -F 'V8_SEQ_WRITER_DRAIN_HTTPS GENERATION=2 READ=200 NEW_BEGIN=503 RECEIPTS=2' "$report"
+          grep -F 'V8_SEQ_WRITER_DRAIN_HTTPS GENERATION=3 READ=200 NEW_BEGIN=503 RECEIPTS=3' "$report"
+          grep -F 'V8_OWNER_SHARED_DRAIN GENERATION=2 CAPABILITIES=5 SAVE_ROUTES=15 NAMESPACE=4 BOOTSTRAP=1 READS_OK UNCHANGED_CUT' "$report"
+          grep -F 'V8_OWNER_SHARED_DRAIN GENERATION=3 CAPABILITIES=5 SAVE_ROUTES=15 NAMESPACE=4 BOOTSTRAP=1 READS_OK UNCHANGED_CUT' "$report"
+          grep -F 'V8_CONTROL_SHARED_DRAIN GENERATION=2 ENROLLMENT=503 SLOT=503 DELIVERY=503 VAULT_CONSENT=503 ENVELOPE=503 READS_OK DEFAULT_OFF' "$report"
+          grep -F 'V8_CONTROL_SHARED_DRAIN GENERATION=3 ENROLLMENT=503 SLOT=503 DELIVERY=503 VAULT_CONSENT=503 ENVELOPE=503 READS_OK DEFAULT_OFF' "$report"
+          grep -F 'V8_OWNER_PROOF_DRAIN GENERATION=2 PROOF_PUT=503' "$report"
+          grep -F 'V8_OWNER_PROOF_DRAIN GENERATION=3 PROOF_PUT=503' "$report"
+          grep -F 'V8_SEQ_NATIVE_KERNEL_REMOUNT_FULL_SHA' "$report"
+          grep -E 'V8_SEQ_STOPPED_PAIRED_CAPTURE GENERATION=2 CUT=[0-9]+ OBJECTS=[0-9]+' "$report"
+          grep -E 'V8_SEQ_STOPPED_PAIRED_CAPTURE GENERATION=3 CUT=[0-9]+ OBJECTS=[0-9]+' "$report"
+          grep -E 'V8_SEQ_STOPPED_PAIRED_RESTORED GENERATION=4 CUT=[0-9]+ OBJECTS=16 PRIOR_G2_G3_VERIFIED' "$report"
+          grep -F 'V8_SEQ_WRITER_DRAIN_HTTPS GENERATION=4 READ=200 NEW_BEGIN=503 RECEIPTS=4' "$report"
+          grep -F 'V8_OWNER_SHARED_DRAIN GENERATION=4 CAPABILITIES=5 SAVE_ROUTES=15 NAMESPACE=4 BOOTSTRAP=1 READS_OK UNCHANGED_CUT' "$report"
+          grep -F 'V8_CONTROL_SHARED_DRAIN GENERATION=4 ENROLLMENT=503 SLOT=503 DELIVERY=503 VAULT_CONSENT=503 ENVELOPE=503 READS_OK DEFAULT_OFF' "$report"
+          grep -F 'V8_OWNER_PROOF_DRAIN GENERATION=4 PROOF_PUT=503' "$report"
+          grep -E 'V8_SEQ_NATIVE_INDEPENDENT_PAIR_RO_FULL_SHA [0-9A-F]{64}' "$report"
+          grep -E 'V8_SEQ_INDEPENDENT_PAIRED_RESTORE_RECIPIENT_SHA [0-9A-F]{64} CUT=[0-9]+' "$report"
+          grep -E 'V8_SEQ_OWNER_ORDINARY_REOPEN_FULL_SHA .* G4' "$report"
+          grep -F 'V8_SEQ_STANDALONE_CLI_WRITE_FSYNC BYTES=5242899' "$report"
+          grep -F 'V8_SEQ_CLI_STOPPED_PAIR_RESTORED CUT=2 OBJECTS=6' "$report"
+          grep -E 'V8_SEQ_STANDALONE_CLI_RESTORE_SHA [0-9A-F]{64} BYTES=5242899' "$report"
+          grep -E 'V8_SEQ_NAMED_OWNER_TO_RECIPIENT_RESTART_FULL_SHA .* G4' "$report"
+      - name: Package the standalone command
+        run: |
           artifacts/fuse/cistanas-fuse --help
           tar -czf artifacts/cistanas-fuse-linux-x64.tar.gz -C artifacts/fuse .
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
@@ -212,6 +404,91 @@ jobs:
           dotnet test CistaNAS.StorageTests/CistaNAS.StorageTests.csproj
           --logger "console;verbosity=normal"
           --logger "trx;LogFileName=storage.trx" --results-directory artifacts/test-results
+        env:
+          CISTANAS_QA_V8_PAIR_PROGRAM_DLL: ${{ github.workspace }}/CistaNAS.Web/bin/Debug/net10.0/CistaNAS.Web.dll
+      - name: Verify the isolated V8 named sequential PostgreSQL restore
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Use the already-pulled PostgreSQL image, one disposable local fixture.
+          password="$(openssl rand -hex 24)"
+          echo "::add-mask::$password"
+          container="$(docker run -d --rm -p 127.0.0.1::5432 \
+            -e POSTGRES_USER=fixture -e POSTGRES_DB=sequential_store_fixture \
+            -e POSTGRES_PASSWORD="$password" postgres:17-alpine)"
+          trap 'docker rm -f "$container" >/dev/null 2>&1 || true' EXIT
+          for attempt in {1..30}; do
+            if docker exec "$container" pg_isready -h 127.0.0.1 -U fixture -d sequential_store_fixture >/dev/null 2>&1; then
+              break
+            fi
+            sleep 1
+          done
+          docker exec "$container" pg_isready -h 127.0.0.1 -U fixture -d sequential_store_fixture
+          port="$(docker port "$container" 5432/tcp | cut -d: -f2)"
+          [[ "$port" =~ ^[0-9]+$ ]]
+          export CISTANAS_QA_SEQUENTIAL_PG="Host=127.0.0.1;Port=$port;Database=sequential_store_fixture;Username=fixture;Password=$password;Pooling=false"
+          export CISTANAS_QA_SEQUENTIAL_PG_CONTAINER="$container"
+          dotnet test CistaNAS.StorageTests/CistaNAS.StorageTests.csproj --no-build \
+            --filter "FullyQualifiedName=CistaNAS.StorageTests.V8SequentialCommittedStoreTests.PostgreSqlNamedAtomicSwitchAndRestore" \
+            --logger "console;verbosity=normal" --logger "trx;LogFileName=sequential-pg.trx" \
+            --results-directory artifacts/test-results
+          grep -E 'V8_SEQ_NAMED_G4_PG_RESTORED_FULL_SHA [0-9A-F]{64} RETAINED=27 NO_BYTE_CREDIT OVER_BUDGET_REFUSED' artifacts/test-results/sequential-pg.trx
+          grep -E 'V8_SEQ_NAMED_G4_SQLITE_RESTORED_FULL_SHA [0-9A-F]{64} RETAINED=27 NO_BYTE_CREDIT OVER_BUDGET_REFUSED' artifacts/test-results/storage.trx
+      - name: Verify V8 named sequential saves with isolated PostgreSQL and SeaweedFS
+        shell: bash
+        run: |
+          set -euo pipefail
+          pg="" seaweed=""
+          cleanup() {
+            if [ -n "$pg" ]; then docker rm -f "$pg" >/dev/null 2>&1 || true; fi
+            if [ -n "$seaweed" ]; then docker rm -f "$seaweed" >/dev/null 2>&1 || true; fi
+          }
+          trap cleanup EXIT
+          password="$(openssl rand -hex 24)"
+          access="fixture-$(openssl rand -hex 12)"
+          secret="fixture-$(openssl rand -hex 24)"
+          echo "::add-mask::$password"
+          echo "::add-mask::$access"
+          echo "::add-mask::$secret"
+          pg="$(docker run -d --rm -p 127.0.0.1::5432 \
+            -e POSTGRES_USER=fixture -e POSTGRES_DB=sequential_store_fixture \
+            -e POSTGRES_PASSWORD="$password" postgres:17-alpine)"
+          seaweed="$(docker run -d --rm -p 127.0.0.1::8333 \
+            -e AWS_ACCESS_KEY_ID="$access" -e AWS_SECRET_ACCESS_KEY="$secret" \
+            chrislusf/seaweedfs:4.58@sha256:f26673b1a6c7545d8b68f70513ebe07b71d2c5d1173357039e5b679bcb5ea168 \
+            mini -dir=/data -s3.port=8333 -bucket=sequential-fixture -s3.autoCreateBucket=false)"
+          for attempt in {1..30}; do
+            if docker exec "$pg" pg_isready -h 127.0.0.1 -U fixture -d sequential_store_fixture >/dev/null 2>&1; then
+              break
+            fi
+            sleep 1
+          done
+          docker exec "$pg" pg_isready -h 127.0.0.1 -U fixture -d sequential_store_fixture
+          probe() {
+            docker run --rm --network "container:$seaweed" \
+              -e AWS_ACCESS_KEY_ID="$access" -e AWS_SECRET_ACCESS_KEY="$secret" \
+              -e AWS_DEFAULT_REGION=us-east-1 -e AWS_MAX_ATTEMPTS=1 \
+              amazon/aws-cli:2.44.3 --endpoint-url http://127.0.0.1:8333 \
+              --cli-connect-timeout 2 --cli-read-timeout 3 s3api head-bucket --bucket sequential-fixture
+          }
+          for attempt in {1..30}; do
+            if probe; then break; fi
+            sleep 2
+          done
+          probe
+          pg_port="$(docker port "$pg" 5432/tcp | cut -d: -f2)"
+          s3_port="$(docker port "$seaweed" 8333/tcp | cut -d: -f2)"
+          [[ "$pg_port" =~ ^[0-9]+$ && "$s3_port" =~ ^[0-9]+$ ]]
+          export CISTANAS_QA_SEQUENTIAL_PG="Host=127.0.0.1;Port=$pg_port;Database=sequential_store_fixture;Username=fixture;Password=$password;Pooling=false"
+          export CISTANAS_QA_SEQUENTIAL_PG_CONTAINER="$pg"
+          export CISTANAS_QA_SEQUENTIAL_SEAWEED="http://127.0.0.1:$s3_port/"
+          export CISTANAS_QA_SEQUENTIAL_SEAWEED_ACCESS="$access" CISTANAS_QA_SEQUENTIAL_SEAWEED_SECRET="$secret"
+          dotnet test CistaNAS.StorageTests/CistaNAS.StorageTests.csproj --no-build \
+            --filter "FullyQualifiedName=CistaNAS.StorageTests.V8SequentialCommittedStoreTests.PostgreSqlSeaweedNamedAtomicSwitchAndRestore" \
+            --logger "console;verbosity=normal" --logger "trx;LogFileName=sequential-pg-seaweed.trx" \
+            --results-directory artifacts/test-results
+          grep -F 'V8_SEQ_NAMED_G3_PG_SEAWEED_SOURCE_LOCAL_RESTORES_FULL_SHA' artifacts/test-results/sequential-pg-seaweed.trx
+          grep -E 'V8_SEQ_NAMED_G4_PG_SEAWEED_RESTORED_FULL_SHA [0-9A-F]{64} RETAINED=27 NO_BYTE_CREDIT OVER_BUDGET_REFUSED' artifacts/test-results/sequential-pg-seaweed.trx
       - name: Verify the SeaweedFS Compose bucket survives container replacement
         env:
           SEAWEEDFS_ACCESS_KEY: cistanas-compose-access
@@ -242,6 +519,101 @@ jobs:
           --filter "FullyQualifiedName~RustFsStorageE2ETests"
           --logger "console;verbosity=normal"
           --logger "trx;LogFileName=seaweedfs.trx" --results-directory artifacts/test-results
+      - name: Verify stopped V8 reservation inventory with isolated PostgreSQL
+        shell: bash
+        run: |
+          set -euo pipefail
+          password="$(openssl rand -hex 24)"
+          echo "::add-mask::$password"
+          container="$(docker run -d --rm -p 127.0.0.1::5432 \
+            -e POSTGRES_USER=fixture -e POSTGRES_DB=backup_src \
+            -e POSTGRES_PASSWORD="$password" postgres:17-alpine)"
+          trap 'docker rm -f "$container" >/dev/null 2>&1 || true' EXIT
+          for attempt in {1..30}; do
+            if docker exec "$container" pg_isready -h 127.0.0.1 -U fixture -d backup_src >/dev/null 2>&1; then break; fi
+            sleep 1
+          done
+          docker exec "$container" pg_isready -h 127.0.0.1 -U fixture -d backup_src
+          port="$(docker port "$container" 5432/tcp | cut -d: -f2)"
+          [[ "$port" =~ ^[0-9]+$ ]]
+          export CISTANAS_QA_PAIRED_PG="Host=127.0.0.1;Port=$port;Database=backup_src;Username=fixture;Password=$password;Pooling=false"
+          export CISTANAS_QA_PAIRED_PG_CONTAINER="$container"
+          dotnet test CistaNAS.StorageTests/CistaNAS.StorageTests.csproj --no-build \
+            --filter "FullyQualifiedName=CistaNAS.StorageTests.V8SignedNamespaceRestoreTests.PostgreSqlStoppedSequentialAbandonmentPreservesPairs" \
+            --logger 'console;verbosity=normal' --logger 'trx;LogFileName=stopped-inventory-pg.trx' --results-directory artifacts/test-results
+          grep -F 'V8_STOPPED_INVENTORY_PG PRESENT=1 BOUND_ABSENT=1 UNSTAGED_ABSENT=1' artifacts/test-results/stopped-inventory-pg.trx
+          grep -E 'V8_STOPPED_REFERENCE_SET_PG MATCHED [0-9A-F]{64}' artifacts/test-results/stopped-inventory-pg.trx
+          grep -E 'V8_STOPPED_REFERENCE_SET_SQLITE MATCHED [0-9A-F]{64}' artifacts/test-results/storage.trx
+          grep -E 'V8_STOPPED_ALL_ABSENT_PG ORDINALS=2 RESERVED=[0-9]+ NO_OBJECT_PUT' artifacts/test-results/stopped-inventory-pg.trx
+          grep -E 'V8_STOPPED_ALL_ABSENT_SQLITE ORDINALS=2 RESERVED=[0-9]+ NO_OBJECT_PUT' artifacts/test-results/storage.trx
+          grep -E 'V8_STOPPED_ABSENCE_OBSERVED_PG CUT=4 RESERVED=[0-9]+ FRESH_RESTORE_MATCH NO_CREDIT' artifacts/test-results/stopped-inventory-pg.trx
+          grep -E 'V8_STOPPED_ABSENCE_OBSERVED_SQLITE CUT=4 RESERVED=[0-9]+ FRESH_RESTORE_MATCH NO_CREDIT' artifacts/test-results/storage.trx
+          grep -E 'V8_STOPPED_CREDIT_REVIEW_PG RETAINED=3145974 CANDIDATE=1048685 PROJECTED=2097289 NO_CREDIT' artifacts/test-results/stopped-inventory-pg.trx
+          grep -E 'V8_STOPPED_CREDIT_REVIEW_SQLITE RETAINED=3145974 CANDIDATE=1048685 PROJECTED=2097289 NO_CREDIT' artifacts/test-results/storage.trx
+          grep -F 'V8_STOPPED_CREDIT_USED_PG RETAINED=3 CHARGED=2 CHARGED_BYTES=3145974 HISTORICAL_BYTES=4194659 FRESH_RESTORE_MATCH' artifacts/test-results/stopped-inventory-pg.trx
+          grep -F 'V8_STOPPED_CREDIT_USED_SQLITE RETAINED=3 CHARGED=2 CHARGED_BYTES=3145974 HISTORICAL_BYTES=4194659 FRESH_RESTORE_MATCH' artifacts/test-results/storage.trx
+          grep -F 'V8_ORDINARY_BACKUP_GUARD_PG AUTHORITY_WITH_NO_OBJECTS REFUSED_NO_SNAPSHOT' artifacts/test-results/stopped-inventory-pg.trx
+          grep -F 'V8_ORDINARY_BACKUP_GUARD_SQLITE AUTHORITY_WITH_NO_OBJECTS REFUSED_NO_SNAPSHOT' artifacts/test-results/storage.trx
+          grep -E 'V8_STOPPED_MULTI_SQLITE_PAIR VOLUMES=2 OBJECTS=5 FIRST_SHA=[0-9A-F]{64} SECOND_SHA=[0-9A-F]{64} MISSING_AND_WRONG_CUT_REFUSED' artifacts/test-results/storage.trx
+          grep -F 'V8_STOPPED_MULTI_SQLITE_OPERATOR_ACTUAL_PROGRAM STOP_REQUIRED COMPLETE_PAIR VOLUMES=2 OBJECTS=5' artifacts/test-results/storage.trx
+          grep -E 'V8_STOPPED_CREDIT_SAVED_PG BYTES=1048613 FULL_SHA=[0-9A-F]{64} REVISION=5' artifacts/test-results/stopped-inventory-pg.trx
+          grep -E 'V8_STOPPED_CREDIT_SAVED_SQLITE BYTES=1048613 FULL_SHA=[0-9A-F]{64} REVISION=5' artifacts/test-results/storage.trx
+          grep -F 'V8_ABSENCE_MIGRATION_UPGRADE_PG RETAINED_ADMISSION_V1' artifacts/test-results/stopped-inventory-pg.trx
+          grep -F 'V8_ABSENCE_MIGRATION_UPGRADE_SQLITE RETAINED_ADMISSION_V1' artifacts/test-results/storage.trx
+      - name: Verify stopped multi-volume PostgreSQL and SeaweedFS pair
+        shell: bash
+        run: |
+          set -euo pipefail
+          pg="" seaweed=""
+          cleanup() {
+            if [ -n "$pg" ]; then docker rm -f "$pg" >/dev/null 2>&1 || true; fi
+            if [ -n "$seaweed" ]; then docker rm -f "$seaweed" >/dev/null 2>&1 || true; fi
+          }
+          trap cleanup EXIT
+          password="$(openssl rand -hex 24)"
+          access="fixture-$(openssl rand -hex 12)"
+          secret="fixture-$(openssl rand -hex 24)"
+          echo "::add-mask::$password"
+          echo "::add-mask::$access"
+          echo "::add-mask::$secret"
+          pg="$(docker run -d --rm -p 127.0.0.1::5432 \
+            -e POSTGRES_USER=fixture -e POSTGRES_DB=backup_src \
+            -e POSTGRES_PASSWORD="$password" postgres:17-alpine)"
+          seaweed="$(docker run -d --rm -p 127.0.0.1::8333 \
+            -e AWS_ACCESS_KEY_ID="$access" -e AWS_SECRET_ACCESS_KEY="$secret" \
+            chrislusf/seaweedfs:4.58@sha256:f26673b1a6c7545d8b68f70513ebe07b71d2c5d1173357039e5b679bcb5ea168 \
+            mini -dir=/data -s3.port=8333 -bucket=paired-multi-fixture -s3.autoCreateBucket=false)"
+          for attempt in {1..30}; do
+            if docker exec "$pg" pg_isready -h 127.0.0.1 -U fixture -d backup_src >/dev/null 2>&1; then
+              break
+            fi
+            sleep 1
+          done
+          docker exec "$pg" pg_isready -h 127.0.0.1 -U fixture -d backup_src
+          probe() {
+            docker run --rm --network "container:$seaweed" \
+              -e AWS_ACCESS_KEY_ID="$access" -e AWS_SECRET_ACCESS_KEY="$secret" \
+              -e AWS_DEFAULT_REGION=us-east-1 -e AWS_MAX_ATTEMPTS=1 \
+              amazon/aws-cli:2.44.3 --endpoint-url http://127.0.0.1:8333 \
+              --cli-connect-timeout 2 --cli-read-timeout 3 s3api head-bucket --bucket paired-multi-fixture
+          }
+          for attempt in {1..30}; do
+            if probe; then break; fi
+            sleep 2
+          done
+          probe
+          pg_port="$(docker port "$pg" 5432/tcp | cut -d: -f2)"
+          s3_port="$(docker port "$seaweed" 8333/tcp | cut -d: -f2)"
+          [[ "$pg_port" =~ ^[0-9]+$ && "$s3_port" =~ ^[0-9]+$ ]]
+          export CISTANAS_QA_PAIRED_PG="Host=127.0.0.1;Port=$pg_port;Database=backup_src;Username=fixture;Password=$password;Pooling=false"
+          export CISTANAS_QA_PAIRED_PG_CONTAINER="$pg"
+          export CISTANAS_QA_PAIRED_SEAWEED="http://127.0.0.1:$s3_port/"
+          export CISTANAS_QA_PAIRED_SEAWEED_ACCESS="$access" CISTANAS_QA_PAIRED_SEAWEED_SECRET="$secret"
+          dotnet test CistaNAS.StorageTests/CistaNAS.StorageTests.csproj --no-build \
+            --filter "FullyQualifiedName=CistaNAS.StorageTests.V8SignedNamespaceRestoreTests.PostgreSqlSeaweedStoppedPairIncludesEveryIndependentlyPinnedVolume" \
+            --logger "console;verbosity=normal" --logger "trx;LogFileName=multi-pg-seaweed.trx" \
+            --results-directory artifacts/test-results
+          grep -E 'V8_STOPPED_MULTI_PG_SEAWEED_PAIR VOLUMES=2 OBJECTS=5 FIRST_SHA=[0-9A-F]{64} SECOND_SHA=[0-9A-F]{64} MISSING_AND_WRONG_CUT_REFUSED' artifacts/test-results/multi-pg-seaweed.trx
       - name: Container diagnostics
         if: failure()
         run: docker ps --all
@@ -249,7 +621,7 @@ jobs:
         if: success()
         shell: pwsh
         run: |
-          foreach ($file in @('storage.trx', 'seaweedfs.trx')) {
+          foreach ($file in @('storage.trx', 'seaweedfs.trx', 'stopped-inventory-pg.trx', 'multi-pg-seaweed.trx', 'sequential-pg.trx', 'sequential-pg-seaweed.trx')) {
             [xml]$results = Get-Content "artifacts/test-results/$file"
             $counters = $results.TestRun.ResultSummary.Counters
             if ([int]$counters.executed -le 0 -or [int]$counters.notExecuted -gt 0) {

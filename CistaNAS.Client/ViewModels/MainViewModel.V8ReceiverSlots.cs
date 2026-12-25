@@ -1,3 +1,4 @@
+using CistaNAS.FileSystem.Fuse;
 using CistaNAS.Client.Api;
 using CistaNAS.Shared.Crypto.V8;
 using CommunityToolkit.Mvvm.ComponentModel;
@@ -7,6 +8,8 @@ namespace CistaNAS.Client.ViewModels;
 public partial class MainViewModel
 {
     [ObservableProperty] private bool _canManageV8ReceiverSlots;
+    [ObservableProperty] private bool _canManageV8OwnerVolumes;
+    internal DesktopV8ReceiverSession? CurrentV8OwnerSession => CanManageV8OwnerVolumes ? _v8Session : null;
     [ObservableProperty] private bool _canEnrollV8Signer;
     [ObservableProperty] private bool _canOpenV8PasswordVault;
     internal DesktopV8VaultSession? CurrentV8VaultSession => CanOpenV8PasswordVault ? _v8VaultSession : null;
@@ -41,11 +44,11 @@ public partial class MainViewModel
             if (state is null || lifetime.IsCancellationRequested || !IsLoggedIn || !ReferenceEquals(_api, session)
                 || !ReferenceEquals(_v8VaultSession, vault))
                 return;
-            var current = new DesktopV8ReceiverSession(vault.Client, state, lifetime);
+            var current = new DesktopV8ReceiverSession(vault.Client, state, lifetime, DesktopV8LinuxMount.TryBind(origin, token, lifetime));
             _v8Session = current;
             CanEnrollV8Signer = state.Enrollment is null;
             if (state.Enrollment is not null)
-                await ProbeV8ReceiverRouteAsync(current);
+                await Task.WhenAll(ProbeV8ReceiverRouteAsync(current), ProbeV8OwnerRouteAsync(current));
         }
         catch (Exception e) when (IsV8SessionFailure(e))
         {
@@ -60,6 +63,17 @@ public partial class MainViewModel
                 stop.Dispose();
             }
         }
+    }
+
+    private async Task ProbeV8OwnerRouteAsync(DesktopV8ReceiverSession session)
+    {
+        try
+        {
+            bool available = await session.Client.IsOwnerVolumeManagementAvailableAsync(session.State, session.Lifetime);
+            if (!session.Lifetime.IsCancellationRequested && ReferenceEquals(_v8Session, session) && IsLoggedIn)
+                CanManageV8OwnerVolumes = available;
+        }
+        catch (Exception e) when (IsV8SessionFailure(e)) { }
     }
 
     private async Task ProbeV8ReceiverRouteAsync(DesktopV8ReceiverSession session)
@@ -100,7 +114,7 @@ public partial class MainViewModel
         var current = session with { State = state };
         _v8Session = current;
         CanEnrollV8Signer = false;
-        _ = ProbeV8ReceiverRouteAsync(current);
+        _ = Task.WhenAll(ProbeV8ReceiverRouteAsync(current), ProbeV8OwnerRouteAsync(current));
         return same ? prepared.Card : null; // Different valid enrollment: no replacement or trusted display.
     }
 
@@ -124,6 +138,7 @@ public partial class MainViewModel
         _v8VaultSession = null;
         _v8Session = null;
         CanManageV8ReceiverSlots = false;
+        CanManageV8OwnerVolumes = false;
         CanEnrollV8Signer = false;
         CanOpenV8PasswordVault = false;
         stop?.Cancel();
@@ -133,6 +148,30 @@ public partial class MainViewModel
 }
 
 internal sealed record DesktopV8ReceiverSession(CistaNasV8SigningIdentityClient Client,
-    V8OwnSigningIdentity State, CancellationToken Lifetime);
+    V8OwnSigningIdentity State, CancellationToken Lifetime, DesktopV8LinuxMount? LinuxMount = null);
 
 internal sealed record DesktopV8VaultSession(CistaNasV8SigningIdentityClient Client, Uri Origin, CancellationToken Lifetime);
+
+internal sealed class DesktopV8LinuxMount
+{
+    private readonly Uri _origin;
+    private readonly string _token;
+    private readonly CancellationToken _login;
+
+    private DesktopV8LinuxMount(Uri origin, string token, CancellationToken login)
+        => (_origin, _token, _login) = (origin, token, login);
+
+    internal static DesktopV8LinuxMount? TryBind(Uri origin, string token, CancellationToken login)
+    {
+        if (!V8LinuxPackagedReadOnlySession.HasQualifiedPackagedBridge
+            || !login.CanBeCanceled || login.IsCancellationRequested) return null;
+        try { V8LoopbackOwnerFuseMount.ValidateOrigin(origin, useLoopbackHostname: true); }
+        catch (ArgumentException) { return null; }
+        return new(origin, token, login);
+    }
+
+    internal Task RunAsync(V8OwnerVolumesSession owner, Guid volume, string folder,
+        Func<CancellationToken, ValueTask<byte[]>> password, Func<CancellationToken, Task> ready, CancellationToken stop)
+        => V8LinuxPackagedReadOnlySession.RunAsync(folder, _origin, _token, owner.DeploymentId,
+            volume, owner.Pin, password, _login, ready, stop);
+}

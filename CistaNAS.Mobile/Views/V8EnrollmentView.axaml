@@ -16,6 +16,8 @@
       </StackPanel>
       <TextBlock Text="自分の署名鍵のフィンガープリント" IsVisible="{Binding Fingerprint, Converter={x:Static StringConverters.IsNotNullOrEmpty}}" />
       <SelectableTextBlock Text="{Binding Fingerprint}" TextWrapping="Wrap" FontFamily="monospace" />
+      <Button Content="自分の公開カードをコピー" IsVisible="{Binding HasPublicCard}" IsEnabled="{Binding !IsBusy}" Click="CopyPublicCardClick" />
+      <Button Content="自分の署名指紋 QR を PNG 保存" IsVisible="{Binding HasPublicCard}" IsEnabled="{Binding !IsBusy}" Click="ExportPublicCardQrClick" />
       <ProgressBar IsIndeterminate="True" IsVisible="{Binding IsBusy}" Height="4" />
       <TextBlock Text="{Binding Error}" Foreground="Crimson" TextWrapping="Wrap" />
     </StackPanel>

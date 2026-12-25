@@ -198,6 +198,107 @@ public sealed class V8ReceiverSlotWorkspaceTests
         Assert.Equal(3, handler.Calls);
     }
 
+    [Fact]
+    public async Task VaultSlotCreationUsesOnlyScopedCommunicationEntryAndRechecksConsentBeforePosting()
+    {
+        var identity = Identity();
+        var owner = Confirm("owner-a");
+        byte[]? envelope = null;
+        long revision = 1;
+        bool enabled = false;
+        bool otherAccount = false;
+        int vaultReads = 0, posted = 0;
+        using var handler = new Fake(identity, async (request, ct) =>
+        {
+            var path = request.RequestUri!.AbsolutePath;
+            if (path == "/api/v8/password-vault/consent")
+            {
+                Assert.Equal(HttpMethod.Get, request.Method);
+                var consent = Json(new { deploymentId = Deployment, userId = otherAccount ? "different-account" : Self, revision, enabled });
+                consent.Headers.CacheControl = new System.Net.Http.Headers.CacheControlHeaderValue { NoStore = true };
+                return consent;
+            }
+            if (path == "/api/v8/password-vault/envelope")
+            {
+                Assert.Contains($"consentRevision={revision}", request.RequestUri.Query);
+                if (request.Method == HttpMethod.Put)
+                {
+                    envelope = await request.Content!.ReadAsByteArrayAsync(ct);
+                    return new HttpResponseMessage(HttpStatusCode.NoContent);
+                }
+
+                Assert.Equal(HttpMethod.Get, request.Method);
+                vaultReads++;
+                if (envelope is null) return new HttpResponseMessage(HttpStatusCode.NotFound);
+                var response = new HttpResponseMessage(HttpStatusCode.OK) { Content = new ByteArrayContent(envelope) };
+                response.Content.Headers.ContentType = new("application/octet-stream");
+                response.Headers.CacheControl = new System.Net.Http.Headers.CacheControlHeaderValue { NoStore = true };
+                response.Headers.Add("X-CistaNAS-Vault-Deployment", Deployment.ToString("D"));
+                response.Headers.Add("X-CistaNAS-Vault-Account", Convert.ToBase64String(System.Text.Encoding.UTF8.GetBytes(Self)));
+                response.Headers.Add("X-CistaNAS-Vault-Revision", "1");
+                return response;
+            }
+
+            Assert.Equal(HttpMethod.Post, request.Method);
+            Assert.Equal("/api/v8/receiver-slots", path);
+            string body = await request.Content!.ReadAsStringAsync(ct);
+            Assert.DoesNotContain("synthetic separate communication phrase", body, StringComparison.Ordinal);
+            Assert.DoesNotContain("vault fixture passphrase", body, StringComparison.Ordinal);
+            Assert.DoesNotContain(Convert.ToBase64String(CommunicationPhrase), body, StringComparison.Ordinal);
+            Assert.DoesNotContain(Convert.ToBase64String(SlotPhrase), body, StringComparison.Ordinal);
+            posted++;
+            var slot = Parse(body);
+            Assert.True(V8SlotSignatures.VerifyPolicy(slot.Policy, slot.PolicySignature, Pin(identity),
+                identity.Card.SigningPublicKey, Deployment, slot.Policy.SlotId, 1));
+            return Json(new { slotId = slot.Policy.SlotId }, HttpStatusCode.Created);
+        });
+        using var lifetime = new CancellationTokenSource();
+        using var client = new CistaNasV8SigningIdentityClient(Origin, "synthetic-login-token", handler);
+        using var workspace = new V8ReceiverSlotWorkspace(client, (await client.GetOwnAsync())!, Deployment,
+            Pin(identity), lifetime.Token);
+        var vaultPhrase = "vault fixture passphrase"u8.ToArray();
+        var slotPhrase = SlotPhrase.ToArray();
+        var communication = CommunicationPhrase.ToArray();
+        try
+        {
+            Task<V8PreparedReceiverSlot> FromVault() => workspace.PrepareCreateWithVaultAsync([owner], 1, slotPhrase, vaultPhrase);
+            await Assert.ThrowsAsync<V8SlotVaultUnavailableException>(FromVault);
+            enabled = true;
+            otherAccount = true;
+            await Assert.ThrowsAsync<InvalidDataException>(FromVault);
+            otherAccount = false;
+            Assert.Equal(0, vaultReads);
+            await Assert.ThrowsAsync<V8SlotVaultUnavailableException>(FromVault); // No saved vault.
+            var state = (await client.GetVaultConsentAsync(Deployment, Self))!;
+            Assert.Equal(V8VaultEnvelopeWrite.Written, await client.SaveLocalVaultAsync(state, 0, vaultPhrase,
+                [new(V8VaultSecretKind.Slot, Guid.NewGuid(), slotPhrase)]));
+            await Assert.ThrowsAsync<V8SlotVaultUnavailableException>(FromVault); // Do not use a slot entry.
+            Assert.Equal(V8VaultEnvelopeWrite.Written, await client.SaveLocalVaultAsync(state, 0, vaultPhrase,
+                [new(V8VaultSecretKind.Communication, Guid.Empty, communication)]));
+            await Assert.ThrowsAnyAsync<CryptographicException>(() =>
+                workspace.PrepareCreateWithVaultAsync([owner], 1, slotPhrase, "wrong fixture password"u8.ToArray()));
+
+            var stale = await FromVault();
+            Assert.Equal(0, posted);
+            revision += 2; // Disabled then enabled elsewhere.
+            await Assert.ThrowsAsync<V8SlotVaultUnavailableException>(() => workspace.SubmitAsync(stale));
+            Assert.Equal(0, posted);
+
+            var current = await FromVault();
+            Assert.Equal(V8ReceiverSlotCreation.Created, await workspace.SubmitAsync(current));
+            Assert.Equal(1, posted);
+            lifetime.Cancel();
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(FromVault);
+            Assert.Equal(1, posted);
+        }
+        finally
+        {
+            CryptographicOperations.ZeroMemory(vaultPhrase);
+            CryptographicOperations.ZeroMemory(slotPhrase);
+            CryptographicOperations.ZeroMemory(communication);
+        }
+    }
+
     private static V8ReceiverSlotRegistration Parse(string body)
         => JsonSerializer.Deserialize<V8ReceiverSlotRegistration>(body, new JsonSerializerOptions(JsonSerializerDefaults.Web))!;
 

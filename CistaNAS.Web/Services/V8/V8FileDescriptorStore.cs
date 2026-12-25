@@ -6,7 +6,10 @@ using Microsoft.EntityFrameworkCore;
 namespace CistaNAS.Web.Services.V8;
 
 internal enum V8DescriptorWriteResult { Written, AlreadyWritten, Denied, Conflict, Invalid }
-internal sealed record V8FileDescriptor(long Generation, byte[] EncryptedMetadata, V8FileDekRecord Dek, V8StagedObjectManifest? Manifest);
+internal sealed record V8FileDescriptor(long Generation, byte[] EncryptedMetadata, V8FileDekRecord Dek, V8StagedObjectManifest? Manifest, V8ConferredFileProof? OwnerProof = null)
+{
+    internal bool HasAtomicOwnerProof { get; init; }
+}
 
 /// <summary>Dormant owner-only V8 catalog. Scope and owner must be obtained from trusted server context.</summary>
 internal sealed class V8FileDescriptorStore(AppDbContext db)
@@ -22,7 +25,9 @@ internal sealed class V8FileDescriptorStore(AppDbContext db)
             && r.Volume.OwnerId == authenticatedOwner && !r.Volume.IsRetired
             && r.Volume.ProtocolVersion == V8VolumeBootstrap.ProtocolVersion
             && r.Volume.CatalogRevision.HasValue && r.Volume.OwnerPasswordWrappedGroupKey != null
-            && r.Volume.KeyEpoch == scope.KeyEpoch).SingleOrDefaultAsync(ct);
+            && r.Volume.KeyEpoch == scope.KeyEpoch
+            && !db.Set<V8NamespaceFileTombstoneRecord>().Any(t => t.DeploymentId == scope.DeploymentId
+                && t.VolumeId == scope.VolumeId && t.FileId == scope.FileId)).SingleOrDefaultAsync(ct);
         if (row is null) return null;
         var dek = new V8FileDekRecord(row.DekFormat, row.DeploymentId, row.VolumeId, row.FileId,
             row.KeyEpoch, row.EncodedDek);
@@ -43,7 +48,9 @@ internal sealed class V8FileDescriptorStore(AppDbContext db)
             join receipt in db.Set<V8SaveOperationReceipt>()
                 on new { file.DeploymentId, file.VolumeId, file.FileId, CompletedGeneration = (long?)file.Generation }
                 equals new { receipt.DeploymentId, receipt.VolumeId, receipt.FileId, receipt.CompletedGeneration }
-            where file.KeyEpoch == scope.KeyEpoch && authority.KeyEpoch == scope.KeyEpoch
+            where !db.Set<V8NamespaceFileTombstoneRecord>().Any(t => t.DeploymentId == scope.DeploymentId
+                && t.VolumeId == scope.VolumeId && t.FileId == scope.FileId)
+                && file.KeyEpoch == scope.KeyEpoch && authority.KeyEpoch == scope.KeyEpoch
                 && file.Generation == expectedGeneration && file.ObjectManifest != null
                 && receipt.OwnerId == authority.OwnerId && receipt.KeyEpoch == scope.KeyEpoch
                 && receipt.ExpectedGeneration == expectedGeneration - 1
@@ -55,6 +62,40 @@ internal sealed class V8FileDescriptorStore(AppDbContext db)
             row.File, row.SaveId, row.IntentSha256);
     }
 
+    internal async Task<V8DescriptorWriteResult> StoreOwnerProofAsync(V8FileDekContext scope, long generation,
+        string authenticatedOwner, V8ConferredFileProof proof, CancellationToken ct)
+    {
+        if (!ValidScope(scope, authenticatedOwner) || generation < 1 || proof.Scope != new V8PinnedReadScope(scope, generation)
+            || proof.OwnerId != authenticatedOwner || proof.Signature is not { Length: 3309 }
+            || proof.EncryptedMetadataSha256 is not { Length: 32 })
+            return V8DescriptorWriteResult.Invalid;
+        var owned = proof with { Signature = proof.Signature.ToArray(), EncryptedMetadataSha256 = proof.EncryptedMetadataSha256.ToArray() };
+        RequireStandalone();
+        await using var tx = await db.Database.BeginTransactionAsync(ct);
+        var authority = await LockAuthorityAsync(scope, authenticatedOwner, ct);
+        if (authority != V8DescriptorWriteResult.Written) return authority;
+        var committed = await ReadCommittedOwnAsync(scope, authenticatedOwner, generation, ct);
+        if (committed is null) return V8DescriptorWriteResult.Conflict;
+        var row = await db.V8SigningIdentities.AsNoTracking().SingleOrDefaultAsync(
+            x => x.DeploymentId == scope.DeploymentId && x.UserId == authenticatedOwner, ct);
+        if (row is null) return V8DescriptorWriteResult.Denied;
+        var card = new V8ContactIdentityCard(row.DeploymentId, row.UserId, row.SigningPublicKey, row.Fingerprint);
+        var enrollment = new V8IdentityEnrollment(card, row.DerivationVersion, row.Salt, row.EnrollmentSignature);
+        if (!V8IdentityEnrollmentProof.Verify(enrollment, scope.DeploymentId, authenticatedOwner)
+            || V8ConferredFileVerification.VerifyMetadata(owned.Scope, new(authenticatedOwner, row.Fingerprint),
+                card, owned, committed.EncryptedMetadata) is null)
+            return V8DescriptorWriteResult.Invalid;
+        if (committed.OwnerProof is { } prior)
+            return prior.Signature.AsSpan().SequenceEqual(owned.Signature)
+                ? V8DescriptorWriteResult.AlreadyWritten : V8DescriptorWriteResult.Conflict;
+        int updated = await File(scope).Where(x => x.KeyEpoch == scope.KeyEpoch
+            && x.Generation == generation && x.OwnerProofSignature == null)
+            .ExecuteUpdateAsync(set => set.SetProperty(x => x.OwnerProofSignature, owned.Signature), ct);
+        if (updated != 1) return V8DescriptorWriteResult.Conflict;
+        await tx.CommitAsync(ct);
+        return V8DescriptorWriteResult.Written;
+    }
+
     internal Task<V8DescriptorWriteResult> WriteOwnAsync(V8FileDekContext scope, string authenticatedOwner,
         long expectedGeneration, byte[]? encryptedMetadata, V8FileDekRecord? dek, CancellationToken ct = default)
         => WriteCoreAsync(scope, authenticatedOwner, expectedGeneration, encryptedMetadata, dek, null, null, ct);
@@ -64,7 +105,8 @@ internal sealed class V8FileDescriptorStore(AppDbContext db)
         long expectedGeneration, byte[] encryptedMetadata, V8FileDekRecord dek, V8StagedObjectManifest manifest,
         CancellationToken ct)
     {
-        if (!V8StagedObjectManifest.IsValid(manifest)) return Task.FromResult(V8DescriptorWriteResult.Invalid);
+        if (!V8StagedObjectManifest.IsValid(manifest) || manifest.HasAnyNameLineage)
+            return Task.FromResult(V8DescriptorWriteResult.Invalid);
         byte[] serialized = JsonSerializer.SerializeToUtf8Bytes(manifest);
         if (serialized.Length > 1024) return Task.FromResult(V8DescriptorWriteResult.Invalid);
         var intent = V8SaveOperationIntent.Create(scope, authenticatedOwner, expectedGeneration,
@@ -77,13 +119,15 @@ internal sealed class V8FileDescriptorStore(AppDbContext db)
     {
         if (!ValidScope(plan.Scope, owner) || plan.ExpectedGeneration is < 0 or long.MaxValue)
             return V8DescriptorWriteResult.Invalid;
-        var intent = V8SaveOperationIntent.Create(plan.Scope, owner, plan.ExpectedGeneration,
-            plan.EncryptedMetadata, plan.Dek, manifest);
         RequireStandalone();
         await using var tx = await db.Database.BeginTransactionAsync(ct);
         var authority = await LockAuthorityAsync(plan.Scope, owner, ct);
         if (authority != V8DescriptorWriteResult.Written) return authority;
-        var (status, expired) = await CheckAdmittedLockedAsync(admission, plan, manifest, intent, ct);
+        var lineage = await StampAdmittedManifestAsync(plan, manifest, ct);
+        if (lineage is null) return V8DescriptorWriteResult.Conflict;
+        var intent = V8SaveOperationIntent.Create(plan.Scope, owner, plan.ExpectedGeneration,
+            plan.EncryptedMetadata, plan.Dek, lineage, plan.OwnerProof?.Signature);
+        var (status, expired) = await CheckAdmittedLockedAsync(admission, plan, lineage, intent, ct);
         if (expired) await tx.CommitAsync(ct);
         if (status != V8DescriptorWriteResult.Written) return status;
         return await CheckWriteOwnAsync(plan.Scope, owner, plan.ExpectedGeneration, ct);
@@ -93,13 +137,21 @@ internal sealed class V8FileDescriptorStore(AppDbContext db)
         string owner, V8AdmittedObjectStaging.VerifiedObjects verified, CancellationToken ct)
     {
         var plan = verified.Plan;
-        var manifest = verified.Manifest;
-        byte[] serialized = JsonSerializer.SerializeToUtf8Bytes(manifest);
-        if (serialized.Length > 1024) return Task.FromResult(V8DescriptorWriteResult.Invalid);
-        var intent = V8SaveOperationIntent.Create(plan.Scope, owner, plan.ExpectedGeneration,
-            plan.EncryptedMetadata, plan.Dek, manifest);
         return WriteCoreAsync(plan.Scope, owner, plan.ExpectedGeneration, plan.EncryptedMetadata,
-            plan.Dek, serialized, intent, ct, new(admission, plan, manifest));
+            plan.Dek, null, null, ct, new(admission, plan, verified.Manifest));
+    }
+
+    // Compute the committed receipt under the same authority lock as the descriptor.
+    // The upload plan and supplied object manifest are never a source of inherited lineage.
+    private async Task<V8StagedObjectManifest?> StampAdmittedManifestAsync(V8AdmissionPlan plan,
+        V8StagedObjectManifest manifest, CancellationToken ct)
+    {
+        if (manifest.HasAnyNameLineage) return null;
+        if (plan.NamespaceRecord is { } named)
+            return new V8InitialNameLineage(plan.SaveId, 1, V8AtomicNamedCreate.Digest(named)).Stamp(manifest);
+        var current = await File(plan.Scope).AsNoTracking().SingleOrDefaultAsync(ct);
+        if (!V8InitialNameLineage.TryRead(current, out var initial)) return null;
+        return initial is null ? manifest : initial.Stamp(manifest);
     }
 
     private sealed record AdmittedPublication(V8DurableUploadAdmission Admission, V8AdmissionPlan Plan,
@@ -140,10 +192,17 @@ internal sealed class V8FileDescriptorStore(AppDbContext db)
         if (authority != V8DescriptorWriteResult.Written) return authority;
         var current = OwnedAuthority(scope, authenticatedOwner).Where(v => v.KeyEpoch == scope.KeyEpoch);
 
-        if (intent is not null && admitted is not null)
+        V8StagedObjectManifest? committedManifest = null;
+        if (admitted is not null)
         {
+            committedManifest = await StampAdmittedManifestAsync(admitted.Plan, admitted.Manifest, ct);
+            if (committedManifest is null) return V8DescriptorWriteResult.Conflict;
+            manifest = JsonSerializer.SerializeToUtf8Bytes(committedManifest);
+            if (manifest.Length > 1024) return V8DescriptorWriteResult.Invalid;
+            intent = V8SaveOperationIntent.Create(scope, authenticatedOwner, expectedGeneration,
+                encryptedMetadata, dek, committedManifest, admitted.Plan.OwnerProof?.Signature);
             var (status, expired) = await CheckAdmittedLockedAsync(admitted.Admission, admitted.Plan,
-                admitted.Manifest, intent, ct);
+                committedManifest, intent, ct);
             if (expired) await tx.CommitAsync(ct);
             if (status != V8DescriptorWriteResult.Written) return status;
         }
@@ -155,6 +214,21 @@ internal sealed class V8FileDescriptorStore(AppDbContext db)
             if (reservation.CompletedGeneration is not null)
                 return reservation.CompletedGeneration == expectedGeneration + 1
                     ? V8DescriptorWriteResult.AlreadyWritten : V8DescriptorWriteResult.Conflict;
+        }
+
+        byte[]? ownerSignature = null;
+        if (admitted?.Plan.OwnerProof is { } proof)
+        {
+            if (!await V8AtomicOwnerProof.VerifyAsync(db, admitted.Plan, authenticatedOwner, ct))
+                return V8DescriptorWriteResult.Invalid;
+            ownerSignature = proof.Signature;
+        }
+
+        var namespaceRecord = admitted?.Plan.NamespaceRecord;
+        if (namespaceRecord is not null)
+        {
+            var namespaceStatus = await V8AtomicNamedCreate.CheckAsync(db, admitted!.Plan, authenticatedOwner, ct);
+            if (namespaceStatus != V8DescriptorWriteResult.Written) return namespaceStatus;
         }
 
         var file = File(scope);
@@ -172,10 +246,19 @@ internal sealed class V8FileDescriptorStore(AppDbContext db)
                 && previous.EncryptedMetadata.AsSpan().SequenceEqual(encryptedMetadata))
                 return V8DescriptorWriteResult.AlreadyWritten;
             if (previous.Generation != expectedGeneration) return V8DescriptorWriteResult.Conflict;
+            if (previous.ObjectManifest is not null)
+            {
+                // Do not let a legacy writer replace an atomic signed generation, including
+                // old reservations. If the prior receipt is inconsistent, refuse any advance.
+                var committed = await ReadCommittedOwnAsync(scope, authenticatedOwner, expectedGeneration, ct);
+                if (committed is null || (committed.HasAtomicOwnerProof && ownerSignature is null))
+                    return V8DescriptorWriteResult.Conflict;
+            }
 
             if (await file.Where(r => r.Generation == expectedGeneration && r.KeyEpoch == scope.KeyEpoch)
                 .ExecuteUpdateAsync(u => u.SetProperty(r => r.Generation, nextGeneration)
                     .SetProperty(r => r.EncryptedMetadata, encryptedMetadata)
+                    .SetProperty(r => r.OwnerProofSignature, ownerSignature)
                     .SetProperty(r => r.DekFormat, dek.Format)
                     .SetProperty(r => r.EncodedDek, dek.EncodedEnvelope)
                     .SetProperty(r => r.ObjectManifest, manifest), ct) != 1)
@@ -191,14 +274,27 @@ internal sealed class V8FileDescriptorStore(AppDbContext db)
                     VALUES ({scope.DeploymentId}, {scope.VolumeId}, {scope.FileId}, {scope.KeyEpoch}, {nextGeneration},
                             {encryptedMetadata}, {dek.Format}, {dek.EncodedEnvelope})
                     """, ct);
-            else
+            else if (ownerSignature is null)
                 await db.Database.ExecuteSqlInterpolatedAsync($"""
                 INSERT INTO "V8FileDescriptors"
                     ("DeploymentId", "VolumeId", "FileId", "KeyEpoch", "Generation", "EncryptedMetadata", "DekFormat", "EncodedDek", "ObjectManifest")
                 VALUES ({scope.DeploymentId}, {scope.VolumeId}, {scope.FileId}, {scope.KeyEpoch}, {nextGeneration},
                         {encryptedMetadata}, {dek.Format}, {dek.EncodedEnvelope}, {manifest})
                 """, ct);
+            else
+                await db.Database.ExecuteSqlInterpolatedAsync($"""
+                INSERT INTO "V8FileDescriptors"
+                    ("DeploymentId", "VolumeId", "FileId", "KeyEpoch", "Generation", "EncryptedMetadata", "DekFormat", "EncodedDek",
+                     "ObjectManifest", "OwnerProofSignature", "InitialNameSaveId", "InitialNameGeneration", "InitialNameSha256")
+                VALUES ({scope.DeploymentId}, {scope.VolumeId}, {scope.FileId}, {scope.KeyEpoch}, {nextGeneration},
+                        {encryptedMetadata}, {dek.Format}, {dek.EncodedEnvelope}, {manifest}, {ownerSignature},
+                        {committedManifest?.InitialNameSaveId}, {committedManifest?.InitialNameGeneration},
+                        {committedManifest?.NamedCreateSha256})
+                """, ct);
         }
+
+        if (namespaceRecord is not null && await V8AtomicNamedCreate.InsertAsync(db, namespaceRecord, ct) != 1)
+            return V8DescriptorWriteResult.Conflict;
 
         if (await current.Where(v => v.CatalogRevision < long.MaxValue)
             .ExecuteUpdateAsync(u => u.SetProperty(v => v.CatalogRevision, v => v.CatalogRevision + 1), ct) != 1)
@@ -241,6 +337,11 @@ internal sealed class V8FileDescriptorStore(AppDbContext db)
         }
         if (await CheckWriteOwnAsync(scope, intent.Owner, intent.ExpectedGeneration, ct) != V8DescriptorWriteResult.Written)
             return V8DescriptorWriteResult.Conflict;
+        if (intent.ExpectedGeneration > 0)
+        {
+            var prior = await ReadCommittedOwnAsync(scope, intent.Owner, intent.ExpectedGeneration, ct);
+            if (prior is null || prior.HasAtomicOwnerProof) return V8DescriptorWriteResult.Conflict;
+        }
 
         if (reservation is null)
             await db.Database.ExecuteSqlInterpolatedAsync($"""
@@ -257,15 +358,28 @@ internal sealed class V8FileDescriptorStore(AppDbContext db)
     private async Task<V8DescriptorWriteResult> LockAuthorityAsync(V8FileDekContext scope, string authenticatedOwner,
         CancellationToken ct)
     {
-        var owned = OwnedAuthority(scope, authenticatedOwner);
-        if (await owned.Where(v => v.KeyEpoch == scope.KeyEpoch)
+        var authority = await LockCatalogAuthorityAsync(scope.DeploymentId, scope.VolumeId, scope.KeyEpoch,
+            authenticatedOwner, ct);
+        if (authority != V8DescriptorWriteResult.Written) return authority;
+        return await V8RootUnlinkVisibility.ExistsAsync(db, scope, ct)
+            ? V8DescriptorWriteResult.Conflict : V8DescriptorWriteResult.Written;
+    }
+
+    internal async Task<V8DescriptorWriteResult> LockCatalogAuthorityAsync(Guid deploymentId, Guid volumeId,
+        int epoch, string authenticatedOwner, CancellationToken ct)
+    {
+        var owned = OwnedCatalog(deploymentId, volumeId, authenticatedOwner);
+        if (await owned.Where(v => v.KeyEpoch == epoch)
             .ExecuteUpdateAsync(u => u.SetProperty(v => v.CatalogRevision, v => v.CatalogRevision), ct) == 1)
             return V8DescriptorWriteResult.Written;
         return await owned.AnyAsync(ct) ? V8DescriptorWriteResult.Conflict : V8DescriptorWriteResult.Denied;
     }
 
-    private IQueryable<V8VolumeAuthorityRecord> OwnedAuthority(V8FileDekContext scope, string owner) =>
-        db.V8VolumeAuthorities.Where(v => v.DeploymentId == scope.DeploymentId && v.VolumeId == scope.VolumeId
+    private IQueryable<V8VolumeAuthorityRecord> OwnedAuthority(V8FileDekContext scope, string owner)
+        => OwnedCatalog(scope.DeploymentId, scope.VolumeId, owner);
+
+    internal IQueryable<V8VolumeAuthorityRecord> OwnedCatalog(Guid deploymentId, Guid volumeId, string owner) =>
+        db.V8VolumeAuthorities.Where(v => v.DeploymentId == deploymentId && v.VolumeId == volumeId
             && v.OwnerId == owner && !v.IsRetired && v.ProtocolVersion == V8VolumeBootstrap.ProtocolVersion
             && v.CatalogRevision.HasValue && v.OwnerPasswordWrappedGroupKey != null);
 

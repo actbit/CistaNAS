@@ -10,6 +10,7 @@
         <Button Content="更新" Command="{Binding RefreshCommand}" Margin="0,0,8,8" />
         <Button Content="作成..." Command="{Binding CreateVolumeCommand}" Margin="0,0,8,8" />
         <Button Content="ログアウト" Command="{Binding LogoutCommand}" Margin="0,0,8,8" />
+        <Button Content="V8 所有ボリューム" Command="{Binding OpenV8OwnerVolumesCommand}" IsVisible="{Binding HasV8OwnerVolumes}" Margin="0,0,8,8" />
         <Button Content="V8 受け取りスロット" Command="{Binding OpenV8ReceiverSlotsCommand}" IsVisible="{Binding HasV8ReceiverSlots}" Margin="0,0,8,8" />
         <Button Content="V8 署名 ID" Command="{Binding OpenV8SigningIdentityCommand}" IsVisible="{Binding HasV8SigningIdentity}" Margin="0,0,8,8" />
         <Button Content="V8 保管庫の利用設定" Command="{Binding OpenV8PasswordVaultCommand}" Margin="0,0,8,8" />

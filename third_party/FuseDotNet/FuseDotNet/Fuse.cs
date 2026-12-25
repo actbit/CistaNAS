@@ -84,9 +84,27 @@ public static class Fuse
     {
         logger ??= new NullLogger();
 
+        var fuseOperations = CreateCallbackTable(operations, logger);
+
+        var utf8args = args.Select(StringToCoTaskMemUTF8).ToArray();
+
+        var status = NativeMethods.fuse_main_real(utf8args.Length, utf8args, fuseOperations, Marshal.SizeOf(fuseOperations), 0);
+
+        Array.ForEach(utf8args, FreeCoTaskMemUTF8);
+
+        GC.KeepAlive(fuseOperations);
+
+        if (status != PosixResult.Success)
+        {
+            throw new PosixException(status);
+        }
+    }
+
+    private static FuseOperations CreateCallbackTable(IFuseOperations operations, ILogger logger)
+    {
         var fuseOperationProxy = new FuseOperationProxy(operations, logger);
 
-        var fuseOperations = new FuseOperations
+        return new FuseOperations
         {
             getattr = fuseOperationProxy.getattr,
             readlink = fuseOperationProxy.readlink,
@@ -131,18 +149,38 @@ public static class Fuse
             copy_file_range = null, // fuseOperationProxy.copy_file_range
             lseek = null, // fuseOperationProxy.lseek
         };
+    }
 
-        var utf8args = args.Select(StringToCoTaskMemUTF8).ToArray();
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+    private delegate void Attached();
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+    private delegate int HeaderDerivedSession(FuseOperations callbacks, nuint callbacksSize,
+        [MarshalAs(UnmanagedType.LPUTF8Str)] string mountPoint, int stopFd, Attached attached);
 
-        var status = NativeMethods.fuse_main_real(utf8args.Length, utf8args, fuseOperations, Marshal.SizeOf(fuseOperations), 0);
-
-        Array.ForEach(utf8args, FreeCoTaskMemUTF8);
-
-        GC.KeepAlive(fuseOperations);
-
-        if (status != PosixResult.Success)
+    // Internal C-header-defined Linux lifecycle; foreground CLI still uses Mount above.
+    internal static int RunHeaderDerivedReadOnly(IFuseOperations operations, string exactBridge,
+        string mountPoint, int stopFd, Action attached)
+    {
+        if (!OperatingSystem.IsLinux() || RuntimeInformation.ProcessArchitecture != Architecture.X64
+            || !System.IO.Path.IsPathFullyQualified(exactBridge) || !System.IO.Path.IsPathFullyQualified(mountPoint))
+            throw new PlatformNotSupportedException();
+        var callbacks = CreateCallbackTable(operations, new NullLogger());
+        Attached ready = () => attached();
+        nuint size = (nuint)Marshal.SizeOf<FuseOperations>();
+        nint bridge = NativeLibrary.Load(exactBridge);
+        try
         {
-            throw new PosixException(status);
+            var run = Marshal.GetDelegateForFunctionPointer<HeaderDerivedSession>(
+                NativeLibrary.GetExport(bridge, "cistanas_fuse_ro_session_314"));
+            int result = run(callbacks, size, mountPoint, stopFd, ready);
+            return result;
+        }
+        finally
+        {
+            // The C bridge is synchronous through fuse_destroy.
+            GC.KeepAlive(ready);
+            GC.KeepAlive(callbacks);
+            NativeLibrary.Free(bridge);
         }
     }
 

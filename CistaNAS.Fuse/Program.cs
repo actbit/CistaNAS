@@ -1,6 +1,7 @@
 using System.Globalization;
 using System.Security.Cryptography;
 using System.Runtime.InteropServices;
+using System.Text;
 using CistaNAS.Client.Api;
 using CistaNAS.Client.Services;
 using CistaNAS.FileSystem;
@@ -12,11 +13,15 @@ internal static class Program
 {
     private const string Usage = "Usage: cistanas-fuse [--direct-io | --read-write | --ordinary-read-write] <server-url> <username> <volume> <empty-mount-directory>";
 
+    private const string V8Usage = "Usage: cistanas-fuse --v8-owner | --v8-owner-read-write | --v8-owner-loopback-hostname <loopback-https-origin> <username> <deployment-guid> <volume-guid> <owner-fingerprint> <empty-private-mount-directory>";
+
     public static async Task<int> Main(string[] args)
     {
         if (args is ["--help"] or ["-h"])
         {
             Console.WriteLine(Usage);
+            Console.WriteLine(V8Usage);
+            Console.WriteLine("V8 owner mode is explicit, HTTPS loopback only and read-only unless requested; bounded existing-file writes require server support.");
             Console.WriteLine("Linux FUSE3; read-only by default. Passwords are prompted without echo.");
             Console.WriteLine("--direct-io bypasses the Linux page cache but may prevent shared mmap.");
             Console.WriteLine("--read-write enables private E2EE file writes with direct I/O.");
@@ -25,12 +30,13 @@ internal static class Program
             return 0;
         }
 
+        bool v8 = args.Length > 0 && args[0] is "--v8-owner" or "--v8-owner-read-write" or "--v8-owner-loopback-hostname";
         bool directIo = args is ["--direct-io", _, _, _, _];
         bool readWrite = args is ["--read-write", _, _, _, _];
         bool ordinaryWrite = args is ["--ordinary-read-write", _, _, _, _];
-        if (!directIo && !readWrite && !ordinaryWrite && args.Length != 4)
+        if (v8 ? args.Length != 7 : !directIo && !readWrite && !ordinaryWrite && args.Length != 4)
         {
-            Console.Error.WriteLine(Usage);
+            Console.Error.WriteLine(v8 ? V8Usage : Usage);
             return 2;
         }
 
@@ -38,11 +44,12 @@ internal static class Program
         {
             if (!OperatingSystem.IsLinux())
                 throw new PlatformNotSupportedException("This command requires Linux and FUSE3.");
-            var options = MountArguments.Parse(directIo || readWrite || ordinaryWrite ? args[1..] : args);
             if (!File.Exists("/dev/fuse"))
                 throw new IOException("Linux FUSE device /dev/fuse is unavailable.");
             if (Console.IsInputRedirected)
                 throw new InvalidOperationException("An interactive terminal is required to enter credentials.");
+            if (v8) return await RunLoopbackV8OwnerAsync(args);
+            var options = MountArguments.Parse(directIo || readWrite || ordinaryWrite ? args[1..] : args);
 
             var authorization = new MountAuthorizationHandler(
                 new HttpClientHandler { AllowAutoRedirect = false }, Console.Error.WriteLine);
@@ -105,6 +112,88 @@ internal static class Program
         }
     }
 
+    private static async Task<int> RunLoopbackV8OwnerAsync(string[] args)
+    {
+        if (!Uri.TryCreate(args[1], UriKind.Absolute, out Uri? origin) || string.IsNullOrWhiteSpace(args[2])
+            || !Guid.TryParseExact(args[3], "D", out Guid deployment) || deployment == Guid.Empty
+            || !Guid.TryParseExact(args[4], "D", out Guid volume) || volume == Guid.Empty
+            || args[5].Length != 64 || !args[5].All(Uri.IsHexDigit))
+            throw new ArgumentException(V8Usage);
+        bool namedLoopback = args[0] == "--v8-owner-loopback-hostname";
+        V8LoopbackOwnerFuseMount.ValidateOrigin(origin, namedLoopback);
+        if (!Path.IsPathFullyQualified(args[6])) throw new ArgumentException("The V8 mount directory must be absolute.");
+        string path = Path.GetFullPath(args[6]);
+        MountArguments.ValidateMountPoint(path);
+        var directory = new DirectoryInfo(path);
+        if (directory.LinkTarget is not null || (directory.UnixFileMode
+            & (UnixFileMode.GroupRead | UnixFileMode.GroupWrite | UnixFileMode.GroupExecute
+                | UnixFileMode.OtherRead | UnixFileMode.OtherWrite | UnixFileMode.OtherExecute)) != 0)
+            throw new ArgumentException("A private, empty, non-symlink V8 mount directory is required.");
+        bool writable = args[0] == "--v8-owner-read-write";
+        using var http = new HttpClient(namedLoopback ? V8LoopbackOwnerFuseMount.CreateLoopbackHostnameHandler(origin)
+            : new HttpClientHandler { AllowAutoRedirect = false, UseCookies = false, UseProxy = false })
+        {
+            BaseAddress = origin,
+            Timeout = TimeSpan.FromSeconds(30),
+        };
+        var api = new CistaNasApiClient(http);
+        string token = await api.LoginAsync(args[2], ReadPassword("Account password: "));
+        MountArguments.ValidateMountPoint(path);
+        ConfigureV8LinuxFuseRuntime();
+        await V8LoopbackOwnerFuseMount.RunAsync(origin, token, deployment, volume, args[5], path, writable,
+            ct => PromptBytes("V8 volume password: ", ct),
+            writable ? ct => PromptBytes("V8 communication password: ", ct) : null, useLoopbackHostname: namedLoopback);
+        return 0;
+    }
+
+    private static void ConfigureV8LinuxFuseRuntime()
+    {
+        if (!OperatingSystem.IsLinux()) throw new PlatformNotSupportedException("V8 owner mounting requires Linux.");
+        // This process explicitly selected V8. Do not change the legacy mount loader.
+        NativeLibrary.SetDllImportResolver(typeof(FuseDotNet.FuseService).Assembly, (name, _, _) =>
+        {
+            if (!string.Equals(name, "fuse3", StringComparison.Ordinal)) return IntPtr.Zero;
+            string? multiarch = RuntimeInformation.ProcessArchitecture switch
+            {
+                Architecture.X64 => "x86_64-linux-gnu",
+                Architecture.Arm64 => "aarch64-linux-gnu",
+                Architecture.X86 => "i386-linux-gnu",
+                Architecture.Arm => "arm-linux-gnueabihf",
+                _ => null,
+            };
+            // Use only absolute standard OS library paths. Never consult the current directory,
+            // application directory, environment search lists, user paths or alternate ABI names.
+            string[] locations = multiarch is null
+                ? ["/usr/lib64/libfuse3.so.3", "/lib64/libfuse3.so.3", "/usr/lib/libfuse3.so.3", "/lib/libfuse3.so.3"]
+                : [$"/usr/lib/{multiarch}/libfuse3.so.3", $"/lib/{multiarch}/libfuse3.so.3",
+                    "/usr/lib64/libfuse3.so.3", "/lib64/libfuse3.so.3", "/usr/lib/libfuse3.so.3", "/lib/libfuse3.so.3"];
+            foreach (string path in locations)
+            {
+                if (!NativeLibrary.TryLoad(path, out IntPtr library)) continue;
+                if (NativeLibrary.TryGetExport(library, "fuse_main_real", out _)) return library;
+                NativeLibrary.Free(library);
+            }
+            throw new DllNotFoundException("The system FUSE3 runtime ABI (libfuse3.so.3) is unavailable.");
+        });
+    }
+
+    private static ValueTask<byte[]> PromptBytes(string label, CancellationToken ct)
+    {
+        ct.ThrowIfCancellationRequested();
+        byte[] bytes = ReadSecret(label, static chars =>
+        {
+            byte[] result = new byte[Encoding.UTF8.GetByteCount(chars)];
+            Encoding.UTF8.GetBytes(chars, result);
+            return result;
+        });
+        if (ct.IsCancellationRequested)
+        {
+            CryptographicOperations.ZeroMemory(bytes);
+            ct.ThrowIfCancellationRequested();
+        }
+        return ValueTask.FromResult(bytes);
+    }
+
     private static async Task<E2eeFileSystem> OpenVolumeAsync(CistaNasApiClient api, MountArguments options)
     {
         string accountPassword = ReadPassword("Account password: ");
@@ -122,7 +211,11 @@ internal static class Program
             volumePassword.Length == 0 ? accountPassword : volumePassword, sharingPassword);
     }
 
-    private static string ReadPassword(string prompt)
+    private static string ReadPassword(string prompt) => ReadSecret(prompt, static chars => new string(chars));
+
+    private delegate T SecretConsumer<T>(ReadOnlySpan<char> characters);
+
+    private static T ReadSecret<T>(string prompt, SecretConsumer<T> consume)
     {
         Console.Error.Write(prompt);
         var buffer = new char[1024];
@@ -132,7 +225,7 @@ internal static class Program
             for (;;)
             {
                 var key = Console.ReadKey(intercept: true);
-                if (key.Key == ConsoleKey.Enter) return new string(buffer, 0, length);
+                if (key.Key == ConsoleKey.Enter) return consume(buffer.AsSpan(0, length));
                 if (key.Key == ConsoleKey.Backspace)
                 {
                     if (length > 0) buffer[--length] = '\0';

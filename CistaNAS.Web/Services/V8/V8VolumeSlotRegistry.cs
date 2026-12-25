@@ -6,6 +6,12 @@ using Microsoft.EntityFrameworkCore;
 
 namespace CistaNAS.Web.Services.V8;
 
+internal sealed record V8ReceivedVolumeHint(Guid VolumeId, string OwnerId, int KeyEpoch);
+internal sealed record V8ReceivedVolumeHintPage(V8ReceivedVolumeHint[] Items, int? NextOffset);
+
+internal sealed record V8ReceivedFileHint(Guid FileId, long ContentGeneration);
+internal sealed record V8ReceivedFileHintPage(V8ReceivedFileHint[] Items, int? NextOffset);
+
 internal enum V8AttachResult { Added, AlreadyAttached, Denied, LimitReached, Conflict }
 
 /// <summary>Internal recipient slot registry. Does not expose HTTP routes.</summary>
@@ -163,23 +169,72 @@ internal sealed class V8VolumeSlotRegistry(AppDbContext db)
         return true;
     }
 
+    internal async Task<V8ReceivedVolumeHintPage> ListReceivedHintsAsync(Guid deploymentId,
+        string authenticatedRecipientId, Guid slotId, int offset, int limit, CancellationToken ct)
+    {
+        RequireIdentity(authenticatedRecipientId);
+        if (deploymentId == Guid.Empty || slotId == Guid.Empty || offset is < 0 or > 1024 || limit is < 1 or > 64)
+            throw new ArgumentException("Invalid V8 received-volume page.");
+        var rows = await ReadableReceivedAttachments(deploymentId, authenticatedRecipientId, slotId)
+            .OrderBy(v => v.VolumeId).Skip(offset).Take(limit + 1)
+            .Select(v => new V8ReceivedVolumeHint(v.VolumeId, v.OwnerId, v.Epoch))
+            .ToArrayAsync(ct);
+        return new(rows.Take(limit).ToArray(), rows.Length > limit && offset + limit <= 1024 ? offset + limit : null);
+    }
+
+    internal const int MaxFileHintOffset = 65_536;
+
+    /// <summary>One bounded page of coordinates, not authorization to read. Only current
+    /// published file generations with a matching completion receipt are eligible;
+    /// no calls to object storage and no path, metadata, or key data in the projection.</summary>
+    internal async Task<V8ReceivedFileHintPage> ListReceivedFileHintsAsync(Guid deploymentId,
+        string authenticatedRecipientId, Guid slotId, Guid volumeId, int expectedEpoch, int offset,
+        int limit, CancellationToken ct)
+    {
+        RequireIdentity(authenticatedRecipientId);
+        if (deploymentId == Guid.Empty || slotId == Guid.Empty || volumeId == Guid.Empty || expectedEpoch < 1
+            || offset is < 0 or > MaxFileHintOffset || limit is < 1 or > 64)
+            throw new ArgumentException("Invalid V8 received-file page.");
+
+        // One database snapshot for the live slot, volume, receipt and current descriptor.
+        // Another page can see a later snapshot; a hint never authorizes a descriptor or a chunk.
+        var grants = ReadableReceivedAttachments(deploymentId, authenticatedRecipientId, slotId)
+            .Where(g => g.VolumeId == volumeId && g.Epoch == expectedEpoch);
+        var files = db.Set<V8FileDescriptorRecord>().AsNoTracking()
+            .Where(f => f.DeploymentId == deploymentId && f.VolumeId == volumeId
+                && f.KeyEpoch == expectedEpoch && f.Generation >= 1 && f.ObjectManifest != null
+                && grants.Any(g => db.Set<V8SaveOperationReceipt>().Any(receipt =>
+                    receipt.DeploymentId == f.DeploymentId && receipt.VolumeId == f.VolumeId
+                    && receipt.FileId == f.FileId && receipt.KeyEpoch == f.KeyEpoch
+                    && receipt.OwnerId == g.OwnerId && receipt.CompletedGeneration == f.Generation
+                    && receipt.ExpectedGeneration == f.Generation - 1)));
+        var rows = await files.OrderBy(f => f.FileId).Skip(offset).Take(limit + 1)
+            .Select(f => new V8ReceivedFileHint(f.FileId, f.Generation)).ToArrayAsync(ct);
+        return new(rows.Take(limit).ToArray(),
+            rows.Length > limit && offset + limit <= MaxFileHintOffset ? offset + limit : null);
+    }
+
     internal async Task<byte[]?> ReadEnvelopeAsync(Guid deploymentId, string authenticatedRecipientId, Guid slotId,
         Guid volumeId, int expectedEpoch, CancellationToken ct = default)
     {
         RequireIdentity(authenticatedRecipientId);
         if (expectedEpoch < 1) return null;
-        return await (
-            from slot in db.V8VolumeSlots
-            from volume in slot.Volumes
-            join authority in db.V8VolumeAuthorities
-                on new { slot.DeploymentId, volume.VolumeId } equals new { authority.DeploymentId, authority.VolumeId }
-            where slot.DeploymentId == deploymentId && slot.SlotId == slotId && slot.RecipientId == authenticatedRecipientId
-                && volume.VolumeId == volumeId && volume.Epoch == expectedEpoch && !volume.IsRevoked
-                && !authority.IsRetired && authority.KeyEpoch == expectedEpoch && authority.OwnerId == volume.OwnerId
-                && authority.ProtocolVersion == V8VolumeBootstrap.ProtocolVersion && authority.CatalogRevision.HasValue
-                && authority.OwnerPasswordWrappedGroupKey != null
-            select volume.SignedEnvelope).SingleOrDefaultAsync(ct);
+        return await ReadableReceivedAttachments(deploymentId, authenticatedRecipientId, slotId)
+            .Where(v => v.VolumeId == volumeId && v.Epoch == expectedEpoch)
+            .Select(v => v.SignedEnvelope).SingleOrDefaultAsync(ct);
     }
+
+    private IQueryable<V8SlotVolume> ReadableReceivedAttachments(Guid deploymentId, string recipient, Guid slotId)
+        => from slot in db.V8VolumeSlots.AsNoTracking()
+           from volume in slot.Volumes
+           join authority in db.V8VolumeAuthorities
+               on new { slot.DeploymentId, volume.VolumeId } equals new { authority.DeploymentId, authority.VolumeId }
+           where slot.DeploymentId == deploymentId && slot.SlotId == slotId && slot.RecipientId == recipient
+               && volume.Epoch >= 1 && !volume.IsRevoked && volume.SignedEnvelope != null
+               && !authority.IsRetired && authority.KeyEpoch == volume.Epoch && authority.OwnerId == volume.OwnerId
+               && authority.ProtocolVersion == V8VolumeBootstrap.ProtocolVersion && authority.CatalogRevision.HasValue
+               && authority.OwnerPasswordWrappedGroupKey != null
+           select volume;
 
     private static V8AttachResult Replay(V8SlotVolume row, string owner, int epoch, byte[] envelope)
         => !row.IsRevoked && row.OwnerId == owner && row.Epoch == epoch && row.SignedEnvelope.AsSpan().SequenceEqual(envelope)

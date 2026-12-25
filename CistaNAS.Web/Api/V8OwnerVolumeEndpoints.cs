@@ -18,15 +18,46 @@ internal static class V8OwnerVolumeEndpoints
     [JsonUnmappedMemberHandling(JsonUnmappedMemberHandling.Disallow)]
     internal sealed record CreateOwnerVolume(V8OwnerPasswordWrap PasswordWrap);
 
-    internal static void MapV8OwnerVolumes(this IEndpointRouteBuilder app, Guid deploymentId)
+    internal static void MapV8OwnerVolumes(this IEndpointRouteBuilder app, Guid deploymentId, bool readOnly = false, V8SequentialWriterDrain? writerDrain = null)
     {
         if (deploymentId == Guid.Empty)
             throw new ArgumentException("A stable V8 deployment identity is required.", nameof(deploymentId));
         var routes = app.MapGroup(Route)
             .RequireAuthorization(new AuthorizeAttribute { AuthenticationSchemes = JwtBearerDefaults.AuthenticationScheme })
             .RequireRateLimiting("api");
+        if (!readOnly) V8OwnerWriteLifecycle.GuardMutations(routes, V8OwnerWriteLifecycle.Bind(app, writerDrain));
 
-        routes.MapPut("/{volumeId:guid}", async (Guid volumeId, CreateOwnerVolume? request,
+        routes.MapMethods("/capability", [HttpMethods.Head], async (UserManager<ApplicationUser> accounts,
+            V8SigningIdentityRegistry signing, HttpContext ctx) =>
+        {
+            ctx.Response.Headers.CacheControl = "no-store";
+            if (!ctx.Request.IsHttps) return Results.BadRequest();
+            var owner = await V8SigningIdentityEndpoints.ResolveCurrentAccountAsync(accounts, ctx);
+            if (owner is null) return Results.Unauthorized();
+            if (await signing.ReadOwnAsync(deploymentId, owner.Id, ctx.RequestAborted) is null)
+                return Results.NotFound();
+            ctx.Response.Headers["X-CistaNAS-V8-Owner-Capability"] = "owner-volumes-v1";
+            return Results.NoContent();
+        });
+
+        // Discovery IDs are hints only; selecting an ID still requires a scoped read and local unlock.
+        routes.MapGet("", async (Guid? after, int? limit, UserManager<ApplicationUser> accounts,
+            V8SigningIdentityRegistry signing, V8VolumeBootstrap bootstrap, HttpContext ctx) =>
+        {
+            ctx.Response.Headers.CacheControl = "no-store";
+            if (!ctx.Request.IsHttps) return Results.BadRequest(new { code = "v8_https_required" });
+            var owner = await V8SigningIdentityEndpoints.ResolveCurrentAccountAsync(accounts, ctx);
+            if (owner is null) return Results.Unauthorized();
+            if (after == Guid.Empty || limit is < 1 or > V8VolumeBootstrap.OwnerPageLimit)
+                return Results.BadRequest(new { code = "v8_invalid_owner_volume_page" });
+            if (await signing.ReadOwnAsync(deploymentId, owner.Id, ctx.RequestAborted) is null)
+                return Results.NotFound();
+            var page = await bootstrap.ListOwnAsync(deploymentId, owner.Id, after,
+                limit ?? V8VolumeBootstrap.OwnerPageLimit, ctx.RequestAborted);
+            return Results.Ok(new { deploymentId, ownerId = owner.Id, volumeIds = page.VolumeIds, nextAfter = page.NextAfter });
+        });
+
+        if (!readOnly) routes.MapPut("/{volumeId:guid}", async (Guid volumeId, CreateOwnerVolume? request,
             UserManager<ApplicationUser> accounts, V8SigningIdentityRegistry signing,
             V8VolumeBootstrap bootstrap, HttpContext ctx) =>
         {

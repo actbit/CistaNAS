@@ -7,6 +7,8 @@ using CistaNAS.Web.Identity;
 using Microsoft.AspNetCore.Identity;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Diagnostics;
+using Microsoft.EntityFrameworkCore.Infrastructure;
+using Microsoft.EntityFrameworkCore.Migrations;
 using Microsoft.Extensions.DependencyInjection;
 using Xunit;
 
@@ -40,7 +42,14 @@ public sealed class ServerVolumePasswordPublisherTests
             await using (var setup = container.CreateAsyncScope())
             {
                 var db = setup.ServiceProvider.GetRequiredService<AppDbContext>();
+                var migrator = db.GetService<IMigrator>();
+                // Upgrade the actual last merged V8 schema, rather than testing only
+                // a fresh database. Both new additive migrations must coexist.
+                await migrator.MigrateAsync("20261224123000_V8AdmissionOnlyCredit");
                 await db.Database.MigrateAsync();
+                Assert.False(db.Database.HasPendingModelChanges());
+                Assert.Contains("20261225040100_StoreServerVolumePasswordWraps", await db.Database.GetAppliedMigrationsAsync());
+                Assert.Contains("20261225040200_TrackServerVolumePasswordWrapImports", await db.Database.GetAppliedMigrationsAsync());
                 var identity = setup.ServiceProvider.GetRequiredService<UserManager<ApplicationUser>>();
                 var user = new ApplicationUser { UserName = username };
                 Assert.True((await identity.CreateAsync(user, oldPassword)).Succeeded);
@@ -63,6 +72,15 @@ public sealed class ServerVolumePasswordPublisherTests
                 replacements = rows.Select(row => ServerVolumePasswordWrapPreparation.Prepare(
                     row, id, username, oldPassword, newPassword, fixtureKdf)).ToArray();
                 volumeIds = rows.Select(row => row.VolumeId).ToArray();
+            }
+
+            Assert.Equal(ServerVolumePasswordPublisher.Outcome.StaleSnapshot,
+                await publisher.PublishAsync(id, stamp, oldPassword, newPassword, replacements, default));
+            await using (var import = container.CreateAsyncScope())
+            {
+                var db = import.ServiceProvider.GetRequiredService<AppDbContext>();
+                db.AddRange(volumeIds.Select(volumeId => new ServerVolumePasswordWrapImportMarker { VolumeId = volumeId }));
+                await db.SaveChangesAsync();
             }
 
             var outdated = replacements.ToArray();

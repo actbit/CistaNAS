@@ -111,7 +111,12 @@ internal sealed class LinuxE2eeFuseOperations : IFuseOperations, IFuseRenameWith
             bool write = flags.HasFlag(PosixOpenFlags.Write) || flags.HasFlag(PosixOpenFlags.ReadWrite);
             bool truncate = flags.HasFlag(PosixOpenFlags.Truncate);
             if (_adapter.Options.ReadOnly && (write || truncate)) return PosixResult.EROFS;
-            ulong handle = Wait(_adapter.OpenAsync(PathOf(path), write, create: false, truncate));
+            string name = PathOf(path);
+            bool writeOnly = flags.HasFlag(PosixOpenFlags.Write) && !flags.HasFlag(PosixOpenFlags.ReadWrite)
+                && !flags.HasFlag(PosixOpenFlags.Append);
+            ulong handle = _adapter is ILinuxFuseExactExistingAccess capability
+                ? Wait(capability.OpenExistingAsync(name, write, writeOnly, truncate))
+                : Wait(_adapter.OpenAsync(name, write, create: false, truncate));
             currentInfo.Context = handle;
             return PosixResult.Success;
         });
@@ -272,8 +277,15 @@ internal sealed class LinuxE2eeFuseOperations : IFuseOperations, IFuseRenameWith
             string destination = PathOf(to);
             if (flags.HasFlag(FuseRenameFlags.Exchange)) return PosixResult.ENOTSUP;
             bool replace = !flags.HasFlag(FuseRenameFlags.NoReplace);
-            if (!replace && Wait(_adapter.GetAttrAsync(destination)) is not null)
-                return PosixResult.EEXIST;
+            if (!replace)
+            {
+                try
+                {
+                    if (Wait(_adapter.GetAttrAsync(destination)) is not null) return PosixResult.EEXIST;
+                }
+                catch (FileNotFoundException) { } // An absent destination permits no-replace rename.
+                catch (DirectoryNotFoundException) { } // The backend still validates the actual parent.
+            }
             Wait(_adapter.RenameAsync(source, destination, replace));
             return PosixResult.Success;
         });
@@ -413,7 +425,7 @@ internal sealed class LinuxE2eeFuseOperations : IFuseOperations, IFuseRenameWith
         {
             FileNotFoundException or DirectoryNotFoundException => PosixResult.ENOENT,
             E2eeFileExistsException => PosixResult.EEXIST,
-            OrdinaryFuseLimitException => PosixResult.EFBIG,
+            OrdinaryFuseLimitException or V8FuseWriteLimitException => PosixResult.EFBIG,
             PathTooLongException => PosixResult.ENAMETOOLONG,
             NotSupportedException => PosixResult.ENOTSUP,
             HttpRequestException { StatusCode: System.Net.HttpStatusCode.PreconditionFailed } => PosixResult.EBUSY,
@@ -469,6 +481,29 @@ public sealed class LinuxE2eeFuseMountHost : IE2eeFuseMountHost, IDisposable
     public static void RunWritableForeground(E2eeFuseAdapter adapter) => RunWritable(adapter);
 
     public static void RunWritableForeground(OrdinaryFuseAdapter adapter) => RunWritable(adapter);
+
+    internal static void RunWritableForeground(V8FuseFixtureBackend adapter) => RunWritable(adapter);
+
+    internal static void RunWritableForeground(V8FuseNamedProjection adapter) => RunWritable(adapter);
+
+    internal static void RunV8OwnerForeground(V8FuseNamedProjection adapter)
+    {
+        if (!adapter.Options.ReadOnly)
+        {
+            RunWritable(adapter);
+            return;
+        }
+        using var operations = new LinuxE2eeFuseOperations(adapter, directIo: true);
+        operations.Mount(["cistanas-v8-owner", "-f", "-o", "ro,nodev,nosuid,noexec,attr_timeout=0", adapter.Options.MountPoint]);
+    }
+
+    internal static void RunKnownLengthFixtureForeground(ILinuxFuseBackend adapter)
+    {
+        if (adapter is not ILinuxFuseExactExistingAccess || !OperatingSystem.IsLinux()
+            || adapter.Options.CommitOnRelease || adapter.Options.AllowOther)
+            throw new ArgumentException("An explicit private exact-access mount with no release commit is required.", nameof(adapter));
+        RunWritable(adapter);
+    }
 
     private static void RunWritable(ILinuxFuseBackend adapter)
     {

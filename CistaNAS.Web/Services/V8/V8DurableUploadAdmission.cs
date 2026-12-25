@@ -8,7 +8,8 @@ using Microsoft.EntityFrameworkCore;
 namespace CistaNAS.Web.Services.V8;
 
 internal sealed record V8AdmissionPlan(V8FileDekContext Scope, Guid SaveId, long ExpectedGeneration,
-    IReadOnlyList<int> CiphertextLengths, byte[] EncryptedMetadata, V8FileDekRecord Dek);
+    IReadOnlyList<int> CiphertextLengths, byte[] EncryptedMetadata, V8FileDekRecord Dek, V8ConferredFileProof? OwnerProof = null,
+    V8AuthenticatedNamespaceRecord? NamespaceRecord = null, int? NameParentDepth = null);
 internal sealed record V8AdmissionOrdinal(V8FileDekContext Scope, Guid SaveId, int Ordinal, int Length, byte[] Sha256);
 internal enum V8AdmissionResult { Bound, AlreadyBound, Invalid, Denied, StaleGeneration, Conflict, Expired, Capacity }
 internal sealed record V8AdmissionLimits(int ActiveCount, long ActiveBytes, int RetainedCount, long RetainedBytes)
@@ -48,6 +49,16 @@ internal sealed class V8DurableUploadAdmission
             || plan.CiphertextLengths is null || plan.CiphertextLengths.Count is < 1 or > V8StagedObjectManifest.MaxChunks)
             return V8AdmissionResult.Invalid;
 
+        if (plan.OwnerProof is { } proof)
+        {
+            if (!V8AtomicOwnerProof.IsBound(plan, owner)) return V8AdmissionResult.Invalid;
+            plan = plan with { OwnerProof = V8AtomicOwnerProof.Copy(proof), EncryptedMetadata = plan.EncryptedMetadata.ToArray() };
+        }
+        if (plan.NamespaceRecord is { } name)
+        {
+            if (!V8AtomicNamedCreate.IsBound(plan, owner)) return V8AdmissionResult.Invalid;
+            plan = plan with { NamespaceRecord = V8AtomicNamedCreate.Copy(name) };
+        }
         int count = plan.CiphertextLengths.Count;
         byte[] layout = new byte[count * sizeof(int)];
         long bytes = 0;
@@ -63,8 +74,23 @@ internal sealed class V8DurableUploadAdmission
         RequireStandalone();
         await using var transaction = await _db.Database.BeginTransactionAsync(ct);
         if (!await LockCanonicalAuthorityAsync(plan.Scope, owner, ct)) return V8AdmissionResult.Denied;
+        if (plan.OwnerProof is not null && !await V8AtomicOwnerProof.VerifyAsync(_db, plan, owner, ct))
+            return V8AdmissionResult.Invalid;
+        if (plan.NamespaceRecord is not null)
+        {
+            var namespaceStatus = await V8AtomicNamedCreate.CheckAsync(_db, plan, owner, ct);
+            if (namespaceStatus != V8DescriptorWriteResult.Written)
+                return namespaceStatus == V8DescriptorWriteResult.Invalid ? V8AdmissionResult.Invalid : V8AdmissionResult.Conflict;
+        }
         long now = _clock.GetUtcNow().ToUnixTimeMilliseconds();
         if (!await IsCurrentGenerationAsync(plan.Scope, plan.ExpectedGeneration, ct)) return V8AdmissionResult.StaleGeneration;
+        if (plan.ExpectedGeneration > 0)
+        {
+            var prior = await new V8FileDescriptorStore(_db).ReadCommittedOwnAsync(plan.Scope, owner,
+                plan.ExpectedGeneration, ct);
+            if (prior is null || (prior.HasAtomicOwnerProof && plan.OwnerProof is null))
+                return V8AdmissionResult.Conflict;
+        }
 
         var all = Volume(plan.Scope);
         int tombstones = await all.Where(x => !x.IsExpired && x.ExpiresAtUnixMilliseconds <= now)
@@ -223,9 +249,24 @@ internal sealed class V8DurableUploadAdmission
             && x.VolumeId == intent.Scope.VolumeId && x.FileId == intent.Scope.FileId && x.SaveId == intent.SaveId, ct);
 
     private static byte[] IntentDigest(V8AdmissionPlan plan)
-        => SHA256.HashData(JsonSerializer.SerializeToUtf8Bytes(new Intent(
-            "cista-v8-upload-admission/1", plan.EncryptedMetadata.ToArray(),
-            plan.Dek with { EncodedEnvelope = plan.Dek.EncodedEnvelope.ToArray() })));
+    {
+        var dek = plan.Dek with { EncodedEnvelope = plan.Dek.EncodedEnvelope.ToArray() };
+        if (plan.NamespaceRecord is { } named)
+            return SHA256.HashData(JsonSerializer.SerializeToUtf8Bytes(new SignedNamedIntent(
+                "cista-v8-upload-admission/3", plan.EncryptedMetadata.ToArray(), dek, plan.OwnerProof!,
+                V8AtomicNamedCreate.Digest(named))));
+        return SHA256.HashData(plan.OwnerProof is { } proof
+            ? JsonSerializer.SerializeToUtf8Bytes(new SignedIntent(
+                "cista-v8-upload-admission/2", plan.EncryptedMetadata.ToArray(), dek, proof))
+            : JsonSerializer.SerializeToUtf8Bytes(new Intent(
+                "cista-v8-upload-admission/1", plan.EncryptedMetadata.ToArray(), dek)));
+    }
+
+    private sealed record SignedNamedIntent(string Format, byte[] EncryptedMetadata, V8FileDekRecord Dek,
+        V8ConferredFileProof OwnerProof, byte[] NamespaceDigest);
+
+    private sealed record SignedIntent(string Format, byte[] EncryptedMetadata, V8FileDekRecord Dek,
+        V8ConferredFileProof OwnerProof);
 
     // First statement in the transaction: same canonical authority row fence as descriptor
     // publication. Never put any S3/local provider operation inside this transaction.
@@ -234,7 +275,8 @@ internal sealed class V8DurableUploadAdmission
             && x.OwnerId == owner && x.KeyEpoch == s.KeyEpoch && !x.IsRetired
             && x.ProtocolVersion == V8VolumeBootstrap.ProtocolVersion && x.CatalogRevision.HasValue
             && x.OwnerPasswordWrappedGroupKey != null)
-            .ExecuteUpdateAsync(u => u.SetProperty(x => x.CatalogRevision, x => x.CatalogRevision), ct) == 1;
+            .ExecuteUpdateAsync(u => u.SetProperty(x => x.CatalogRevision, x => x.CatalogRevision), ct) == 1
+            && !await V8RootUnlinkVisibility.ExistsAsync(_db, s, ct);
 
     private async Task<bool> IsCurrentGenerationAsync(V8FileDekContext scope, long generation, CancellationToken ct)
     {
