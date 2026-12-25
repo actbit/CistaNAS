@@ -14,6 +14,8 @@ using CistaNAS.Client.Api;
 using CistaNAS.Mobile.Core.Services;
 using CistaNAS.Mobile.Platform;
 using CistaNAS.Shared.Crypto;
+using CistaNAS.Shared.Crypto.V8;
+using CistaNAS.Shared.Media;
 using Encoding = System.Text.Encoding;
 
 namespace CistaNAS.Mobile.Testing;
@@ -24,6 +26,7 @@ public sealed class StreamingSmokeActivity : Activity
 {
     private LinearLayout _layout = null!;
     private Fixture? _viewerFixture;
+    private bool _smokeResumed;
     protected override async void OnCreate(Bundle? state)
     {
         base.OnCreate(state);
@@ -33,6 +36,12 @@ public sealed class StreamingSmokeActivity : Activity
         SetContentView(_layout);
         try
         {
+            if (Intent?.GetBooleanExtra("v8-video", false) == true)
+            {
+                await TestV8RepeatedNativeViewerAsync();
+                status.Text = "PASS V8 native video";
+                return;
+            }
             if (Intent?.GetStringExtra("viewer") is string mode)
             {
                 byte[] fixture = mode == "pdf" ? MakePdf() : mode == "audio" ? MakeWave() : await LoadVideoAsync();
@@ -58,9 +67,9 @@ public sealed class StreamingSmokeActivity : Activity
         catch (Exception ex) { Log.Error("CistaNASSmoke", "FAIL " + ex); status.Text = "FAIL " + ex.Message; }
     }
 
-    private async Task<byte[]> LoadVideoAsync()
+    private async Task<byte[]> LoadVideoAsync(string assetName = "viewer-video.enc")
     {
-        using var asset = Assets!.Open("viewer-video.enc");
+        using var asset = Assets!.Open(assetName);
         using var encrypted = new MemoryStream();
         await asset.CopyToAsync(encrypted);
         byte[] packed = encrypted.ToArray();
@@ -68,6 +77,18 @@ public sealed class StreamingSmokeActivity : Activity
         using var aes = new AesGcm(new byte[32], 16);
         aes.Decrypt(packed.AsSpan(0, 12), packed.AsSpan(28), packed.AsSpan(12, 16), video);
         return video;
+    }
+
+    protected override void OnResume()
+    {
+        base.OnResume();
+        _smokeResumed = true;
+    }
+
+    protected override void OnPause()
+    {
+        _smokeResumed = false;
+        base.OnPause();
     }
 
     protected override void OnDestroy()
@@ -312,6 +333,119 @@ public sealed class StreamingSmokeActivity : Activity
             renderer.Close();
         });
         Log.Info("CistaNASSmoke", $"PASS PDF reverse page render, encrypted chunk requests={fixture.Requests}");
+    }
+
+    // Debug-only isolated proof of two real native viewer Activity lifetimes.
+    // Signed recipient HTTPS selection is separately exercised by the desktop CI
+    // fixture; here the generated pinned descriptor and ciphertext isolate Android.
+    private async Task TestV8RepeatedNativeViewerAsync()
+    {
+        byte[] plain = await LoadVideoAsync("viewer-v8-video.enc");
+        string expectedHash = Convert.ToHexString(SHA256.HashData(plain));
+        byte[] groupKey = RandomNumberGenerator.GetBytes(32), dek = RandomNumberGenerator.GetBytes(32);
+        byte[] salt = E2eeCrypto.GenerateFileSalt();
+        const int chunkSize = 64 * 1024;
+        var scope = new V8PinnedReadScope(new(Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(), 1), 1);
+        byte[][] bodies = new byte[(plain.Length + chunkSize - 1) / chunkSize][];
+        for (int i = 0; i < bodies.Length; i++)
+        {
+            byte[] part = plain.AsSpan(i * chunkSize, Math.Min(chunkSize, plain.Length - i * chunkSize)).ToArray();
+            try { bodies[i] = E2eeCrypto.EncryptChunk(part, dek, i, salt, i == 0, 1, "chacha20-poly1305"); }
+            finally { CryptographicOperations.ZeroMemory(part); }
+        }
+        var descriptor = new V8AuthenticatedFileReadDescriptor(scope, V8FileDekRecords.Wrap(dek, groupKey, scope.File),
+            plain.LongLength, chunkSize, Convert.ToHexString(salt),
+            bodies.Select((body, i) => new V8PinnedChunkMetadata(i, 1, Convert.ToHexString(SHA256.HashData(body)))).ToArray());
+        CryptographicOperations.ZeroMemory(plain);
+        CryptographicOperations.ZeroMemory(dek);
+        var before = Directory.GetFiles(Application.Context.CacheDir!.AbsolutePath, "*", SearchOption.AllDirectories).ToHashSet();
+        int pid = Android.OS.Process.MyPid();
+        using var observer = new ViewerObserver(Application!);
+        try
+        {
+            for (int attempt = 1; attempt <= 2; attempt++)
+            {
+                await WaitUntilAsync(() => _smokeResumed);
+                using var login = new CancellationTokenSource();
+                int requests = 0;
+                using var reader = V8PinnedFileReader.Open(scope, descriptor, groupKey, (request, target, ct) =>
+                {
+                    ct.ThrowIfCancellationRequested();
+                    if (request.Scope != scope || request.Revision != 1 || request.BodyLength != bodies[request.Ordinal].Length)
+                        throw new IOException("Unexpected V8 pinned request");
+                    Interlocked.Increment(ref requests);
+                    bodies[request.Ordinal].AsMemory().CopyTo(target);
+                    return ValueTask.FromResult(new V8PinnedChunkReceipt(request, target.Length));
+                }, login.Token, allowAuthenticatedRamCache: true);
+                // Use the exact internal mobile adapter, without changing access to it
+                // in ordinary builds. Reflection is confined to this Debug-only fixture.
+                var adapter = typeof(ReadOnlyFileContent).Assembly.GetType("CistaNAS.Mobile.Core.Services.V8ReadOnlyFileContent", throwOnError: true)!;
+                using var content = (ReadOnlyFileContent)Activator.CreateInstance(adapter,
+                    BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic, null,
+                    new object[] { "verified-fixture.mp4", reader }, null)!;
+                await V8SelfContainedMp4.VerifyAsync(content.Length, content.ReadAsync, login.Token);
+                using (var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256))
+                {
+                    byte[] buffer = new byte[ReadOnlyFileContent.MaxReadBytes];
+                    try
+                    {
+                        for (long offset = 0; offset < content.Length;)
+                        {
+                            int count = await content.ReadAsync(offset, buffer, login.Token);
+                            if (count <= 0) throw new EndOfStreamException("V8 fixture ended early");
+                            hash.AppendData(buffer, 0, count);
+                            offset += count;
+                        }
+                        if (Convert.ToHexString(hash.GetHashAndReset()) != expectedHash)
+                            throw new IOException("V8 fixture full digest differs");
+                    }
+                    finally { CryptographicOperations.ZeroMemory(buffer); }
+                }
+                var viewer = await observer.OpenAsync(content);
+                string id = Field<string>(viewer, "_id");
+                try
+                {
+                    await WaitUntilAsync(() => Field<bool>(viewer, "_prepared") && Field<bool>(viewer, "_videoRenderingStarted"));
+                    var player = Field<MediaPlayer>(viewer, "_player");
+                    await WaitUntilAsync(() => player.CurrentPosition > 250);
+                    player.Pause();
+                    await WaitUntilAsync(() => !player.IsPlaying);
+                    int target = player.Duration * 2 / 3;
+                    if (target < 1000) throw new IOException("V8 fixture duration too short");
+                    var seeked = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                    player.SeekComplete += (_, _) => seeked.TrySetResult();
+                    player.SeekTo(target);
+                    await seeked.Task.WaitAsync(TimeSpan.FromSeconds(10));
+                    int reached = player.CurrentPosition;
+                    player.Start();
+                    await WaitUntilAsync(() => player.IsPlaying && player.CurrentPosition > reached + 100);
+                    if (Field<bool>(viewer, "_mediaFailed") || requests == 0 || Android.OS.Process.MyPid() != pid)
+                        throw new IOException("V8 native viewer failed or process replaced");
+                    Log.Info("CistaNASSmoke", $"V8_NATIVE_REPEAT_OPEN={attempt} FIRST_FRAME PAUSE SEEK RESUME PID={pid}");
+                }
+                finally
+                {
+                    viewer.Finish();
+                    await observer.Destroyed.Task.WaitAsync(TimeSpan.FromSeconds(10));
+                }
+                if (!content.Cancellation.IsCancellationRequested || reader.RetainedAuthenticatedCacheBytes != 0)
+                    throw new IOException("V8 close retained reader/cache");
+                try
+                {
+                    _ = AndroidFileViewerLauncher.Files.Get(id);
+                    throw new IOException("V8 close retained native registry entry");
+                }
+                catch (FileNotFoundException) { }
+            }
+            if (Directory.GetFiles(Application.Context.CacheDir!.AbsolutePath, "*", SearchOption.AllDirectories).Any(p => !before.Contains(p)))
+                throw new IOException("V8 native viewer created a cache file");
+            Log.Info("CistaNASSmoke", $"V8_NATIVE_REPEAT_PASS OPENS=2 FULL_SHA={expectedHash} SAME_PID={pid} CACHE_CLEAR");
+        }
+        finally
+        {
+            CryptographicOperations.ZeroMemory(groupKey);
+            foreach (var body in bodies) CryptographicOperations.ZeroMemory(body);
+        }
     }
 
     private async Task TestViewerLifecycleAsync()

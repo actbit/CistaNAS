@@ -8,7 +8,8 @@ $repoRoot = Split-Path (Split-Path $PSScriptRoot -Parent) -Parent
 $mobileRoot = Join-Path $repoRoot 'CistaNAS.Mobile'
 $project = Join-Path $mobileRoot 'CistaNAS.Mobile.csproj'
 $fixture = Join-Path $repoRoot 'CistaNAS.Tests/TestResults/viewer-video.enc'
-if (-not (Test-Path -LiteralPath $fixture)) {
+$v8Fixture = Join-Path $repoRoot 'CistaNAS.Tests/TestResults/viewer-v8-video.enc'
+if (-not (Test-Path -LiteralPath $fixture) -or -not (Test-Path -LiteralPath $v8Fixture)) {
     & (Join-Path $PSScriptRoot 'GenerateVideoFixture.ps1')
 }
 
@@ -27,7 +28,8 @@ function Assert-Package([bool]$Smoke) {
     $archive = [System.IO.Compression.ZipFile]::OpenRead($package)
     try {
         $hasFixture = $null -ne $archive.GetEntry('assets/viewer-video.enc')
-        if ($hasFixture -ne $Smoke) { throw "Unexpected fixture inclusion: $package" }
+        $hasV8Fixture = $null -ne $archive.GetEntry('assets/viewer-v8-video.enc')
+        if ($hasFixture -ne $Smoke -or $hasV8Fixture -ne $Smoke) { throw "Unexpected fixture inclusion: $package" }
     }
     finally { $archive.Dispose() }
     [xml]$manifest = Get-Content (Join-Path $mobileRoot "obj/$relative/android/AndroidManifest.xml") -Raw

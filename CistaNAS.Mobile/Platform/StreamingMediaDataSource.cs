@@ -19,7 +19,7 @@ internal sealed class StreamingMediaDataSource(ReadOnlyFileContent content, Acti
         {
             // Closing or replacing a viewer is intentional cancellation, not a decoder failure.
             // Do not dispatch Reset/Error against a native player which is being released.
-            return -1;
+            throw new Java.IO.IOException("表示が終了しました。");
         }
         catch (Exception)
         {

@@ -23,6 +23,7 @@ public sealed class StreamingViewerActivity : Activity
     private bool _prepared;
     private bool _resumed;
     private bool _mediaFailed;
+    private bool _videoRenderingStarted;
     private SurfaceView? _videoSurface;
     private SurfaceCallbacks? _surfaceCallbacks;
     private PdfRenderer? _pdf;
@@ -108,6 +109,14 @@ public sealed class StreamingViewerActivity : Activity
                 _positionHandler = new Handler(Looper.MainLooper!);
                 UpdatePosition();
             });
+        };
+        _player.Info += (_, e) =>
+        {
+            if (!_destroyed && !_mediaFailed && (int)e.What == 3) // MEDIA_INFO_VIDEO_RENDERING_START
+            {
+                _videoRenderingStarted = true;
+                Android.Util.Log.Debug("CistaNAS", "Native media viewer first frame");
+            }
         };
         _player.Completion += (_, _) => { if (!_destroyed) _play.Text = "再生"; };
         _player.Error += (_, e) =>

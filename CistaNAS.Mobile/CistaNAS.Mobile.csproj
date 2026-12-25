@@ -41,6 +41,8 @@
     <Compile Include="Testing\**\*.cs" Condition="'$(EnableAndroidSmokeTests)' == 'true' And '$(Configuration)' == 'Debug'" />
     <AndroidAsset Include="..\CistaNAS.Tests\TestResults\viewer-video.enc"
                   Link="viewer-video.enc" Condition="'$(EnableAndroidSmokeTests)' == 'true' And '$(Configuration)' == 'Debug'" />
+    <AndroidAsset Include="..\CistaNAS.Tests\TestResults\viewer-v8-video.enc"
+                  Link="viewer-v8-video.enc" Condition="'$(EnableAndroidSmokeTests)' == 'true' And '$(Configuration)' == 'Debug'" />
   </ItemGroup>
   <Target Name="RejectReleaseSmokeTests" BeforeTargets="PrepareForBuild"
           Condition="'$(EnableAndroidSmokeTests)' == 'true' And '$(Configuration)' != 'Debug'">
