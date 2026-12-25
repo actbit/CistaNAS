@@ -130,12 +130,8 @@ public sealed class ServerVolumeCanonicalMountQualificationTests
                     await publisher.PublishAsync(account.Id, stamp, oldPassword, newPassword, replacements[..1], default));
                 // The actual account service refuses a partial legacy/canonical
                 // mixture without changing Identity or either wrapped key.
-                var auth = scope.ServiceProvider.GetRequiredService<AuthService>();
-                Assert.False(await auth.ChangePasswordAsync(user, oldPassword, newPassword));
-                Assert.True(await accounts.CheckPasswordAsync(account, oldPassword));
-                Assert.False(await accounts.CheckPasswordAsync(account, newPassword));
-                await volumes.DeleteVolumeAsync(blocker, user);
-                Assert.True(await auth.ChangePasswordAsync(user, oldPassword, newPassword));
+                await CanonicalPasswordHttpsFixture.ExerciseAsync(provider, user, oldPassword, newPassword,
+                    () => volumes.DeleteVolumeAsync(blocker, user));
 
                 // New canonical volume through the actual create/write and
                 // delete entry points. Simulate a stopped retirement before
