@@ -32,6 +32,9 @@ jobs:
           cache-dependency-path: |
             **/*.csproj
             global.json
+      - name: Verify native Windows Japanese fallback glyphs
+        timeout-minutes: 5
+        run: dotnet run --project CistaNAS.Viewer.SmokeTests -c Release -- --japanese-font
       - name: Exercise the Windows viewer window and playback controls
         shell: pwsh
         timeout-minutes: 5
