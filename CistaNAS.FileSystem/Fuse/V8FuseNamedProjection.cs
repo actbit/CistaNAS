@@ -33,6 +33,7 @@ internal sealed class V8FuseNamedProjection : ILinuxFuseBackend, ILinuxFuseExact
     private readonly Func<VerifiedState, CancellationToken, Task<V8PinnedFileReader>>? _openRead;
     private readonly V8PinnedReadScope? _knownLengthTarget;
     private readonly Func<VerifiedState, CancellationToken, Task<V8FuseKnownLengthWriteSession>>? _openKnownLength;
+    private readonly Func<VerifiedState, CancellationToken, Task<V8FuseRandomWriteSession>>? _openRandom;
     // Only the verified read-only projection supports independently open readers.
     // Writable and legacy fixture projections keep the original single-handle lifecycle.
     private const int MaxReadOnlyHandles = 16;
@@ -53,7 +54,8 @@ internal sealed class V8FuseNamedProjection : ILinuxFuseBackend, ILinuxFuseExact
         Func<string, string, CancellationToken, Task<NewFile>>? createDeeper = null,
         Func<VerifiedState, CancellationToken, Task<V8PinnedFileReader>>? openRead = null, bool readOnly = false,
         E2eeFusePlatform platform = E2eeFusePlatform.LinuxFuse3, V8PinnedReadScope? knownLengthTarget = null,
-        Func<VerifiedState, CancellationToken, Task<V8FuseKnownLengthWriteSession>>? openKnownLength = null)
+        Func<VerifiedState, CancellationToken, Task<V8FuseKnownLengthWriteSession>>? openKnownLength = null,
+        Func<VerifiedState, CancellationToken, Task<V8FuseRandomWriteSession>>? openRandom = null)
     {
         bool supported = platform == E2eeFusePlatform.LinuxFuse3 && OperatingSystem.IsLinux()
             || platform == E2eeFusePlatform.MacFuse && OperatingSystem.IsMacOS() && readOnly;
@@ -74,6 +76,8 @@ internal sealed class V8FuseNamedProjection : ILinuxFuseBackend, ILinuxFuseExact
         if ((knownLengthTarget is null) != (openKnownLength is null) || knownLengthTarget is not null
             && (readOnly || platform != E2eeFusePlatform.LinuxFuse3 || knownLengthTarget.ContentGeneration < 2))
             throw new ArgumentException("An explicitly writable Linux target and its exact known-length factory are required.");
+        if (openRandom is not null && knownLengthTarget is null) throw new ArgumentException("A random writer requires the exact private target.");
+        _openRandom = openRandom;
         _knownLengthTarget = knownLengthTarget;
         _openKnownLength = openKnownLength;
         if (independentlyAuthenticatedNames.Count > MaxFiles
@@ -154,6 +158,7 @@ internal sealed class V8FuseNamedProjection : ILinuxFuseBackend, ILinuxFuseExact
     public E2eeFuseStat GetOpenFileAttr(ulong handle)
     {
         var active = Get(handle);
+        if (active.Random is { } random) return Stat(active.Path, false, random.Length);
         if (active.Sequential is { } sequential)
             return Stat(active.Path, false, sequential.DeclaredLength >= 0 ? sequential.DeclaredLength : Resolve(active.Path).Length);
         return Stat(active.Path, false, active.ReadOnly?.Length ?? active.Writer!.GetLengthAsync().GetAwaiter().GetResult());
@@ -261,7 +266,7 @@ internal sealed class V8FuseNamedProjection : ILinuxFuseBackend, ILinuxFuseExact
     }
 
     public async Task<ulong> OpenExistingAsync(string path, bool write, bool writeOnly, bool truncate,
-        CancellationToken ct = default)
+        CancellationToken ct = default, bool append = false)
     {
         if (!write || _knownLengthTarget is null)
             return await OpenAsync(path, write, create: false, truncate, ct);
@@ -270,7 +275,9 @@ internal sealed class V8FuseNamedProjection : ILinuxFuseBackend, ILinuxFuseExact
         lock (_stateGate)
             selected = _files.TryGetValue(name, out var binding) && binding.MinimumScope.File == _knownLengthTarget.File;
         if (!selected) return await OpenAsync(path, write, create: false, truncate, ct);
-        if (!writeOnly || truncate)
+        if (append) throw new NotSupportedException("The private replacement does not yet support append-mode handles.");
+        bool useRandom = _openRandom is not null && (!writeOnly || truncate);
+        if (!useRandom && (!writeOnly || truncate))
             throw new NotSupportedException("Sequential replacement requires non-append O_WRONLY and explicit ftruncate.");
         await _lifecycle.WaitAsync(ct);
         try
@@ -283,6 +290,19 @@ internal sealed class V8FuseNamedProjection : ILinuxFuseBackend, ILinuxFuseExact
             if (before.Scope.File != _knownLengthTarget.File
                 || before.Scope.ContentGeneration != _knownLengthTarget.ContentGeneration - 1)
                 throw new E2eeConflictException("The exact existing sequential generation changed.");
+            if (useRandom)
+            {
+                var random = await _openRandom!(before, ct);
+                try
+                {
+                    if (random.Target != _knownLengthTarget) throw new InvalidDataException("Wrong private random target.");
+                    if (truncate) await random.SetLengthAsync(0, ct);
+                    ct.ThrowIfCancellationRequested();
+                    _loginLifetime.ThrowIfCancellationRequested();
+                    return (_active = new(checked(++_next), name, true, null, null, Random: random)).Id;
+                }
+                catch { await random.DisposeAsync(); throw; }
+            }
             var writer = await _openKnownLength!(before, ct);
             try
             {
@@ -301,25 +321,29 @@ internal sealed class V8FuseNamedProjection : ILinuxFuseBackend, ILinuxFuseExact
     {
         var active = Get(handle);
         if (active.Sequential is not null) throw new UnauthorizedAccessException();
+        if (active.Random is { } random) return random.ReadAsync(buffer, offset, ct);
         return active.ReadOnly is { } reader ? reader.ReadAsync(offset, buffer, ct).AsTask()
             : active.Writer!.ReadAsync(buffer, offset, ct);
     }
     public Task WriteAsync(ulong handle, ReadOnlyMemory<byte> buffer, long offset, CancellationToken ct = default)
-        => Get(handle).Sequential is { } sequential ? sequential.WriteAsync(buffer, offset, ct)
+        => Get(handle).Random is { } random ? random.WriteAsync(buffer, offset, ct)
+            : Get(handle).Sequential is { } sequential ? sequential.WriteAsync(buffer, offset, ct)
             : RequireWrite(handle).WriteAsync(buffer, offset, ct);
     public Task TruncateAsync(ulong handle, long length, CancellationToken ct = default)
-        => Get(handle).Sequential is { } sequential ? sequential.DeclareLengthAsync(length, ct)
+        => Get(handle).Random is { } random ? random.SetLengthAsync(length, ct)
+            : Get(handle).Sequential is { } sequential ? sequential.DeclareLengthAsync(length, ct)
             : RequireWrite(handle).SetLengthAsync(length, ct);
     public async Task FsyncAsync(ulong handle, CancellationToken ct = default)
     {
-        if (Get(handle).Sequential is { } sequential) await sequential.FsyncAsync(ct);
+        if (Get(handle).Random is { } random) await random.FsyncAsync(ct);
+        else if (Get(handle).Sequential is { } sequential) await sequential.FsyncAsync(ct);
         else await FlushAsync(handle, ct);
     }
 
     public async Task FlushAsync(ulong handle, CancellationToken ct = default)
     {
         var active = Get(handle);
-        if (!active.Write || active.Sequential is not null) return;
+        if (!active.Write || active.Sequential is not null || active.Random is not null) return;
         long generation = await active.Writer!.FlushAsync(ct);
         if (active.NewIdentity is { } file)
         {
@@ -353,6 +377,7 @@ internal sealed class V8FuseNamedProjection : ILinuxFuseBackend, ILinuxFuseExact
             if (value.ReadOnly is { } reader) reader.Dispose();
             if (value.Writer is { } writer) await writer.DisposeAsync();
             if (value.Sequential is { } sequential) await sequential.DisposeAsync();
+            if (value.Random is { } random) await random.DisposeAsync();
         }
         finally { _lifecycle.Release(); }
     }
@@ -370,6 +395,7 @@ internal sealed class V8FuseNamedProjection : ILinuxFuseBackend, ILinuxFuseExact
             if (value.ReadOnly is { } reader) reader.Dispose();
             if (value.Writer is { } writer) await writer.DisposeAsync();
             if (value.Sequential is { } sequential) await sequential.DisposeAsync();
+            if (value.Random is { } random) await random.DisposeAsync();
         }
         finally { _lifecycle.Release(); }
     }
@@ -528,5 +554,5 @@ internal sealed class V8FuseNamedProjection : ILinuxFuseBackend, ILinuxFuseExact
             directory ? 0x41C0u : 0x8180u);
 
     private sealed record OpenHandle(ulong Id, string Path, bool Write, V8FuseWriteCoordinator? Writer,
-        V8FileDekContext? NewIdentity, V8PinnedFileReader? ReadOnly = null, V8FuseKnownLengthWriteSession? Sequential = null);
+        V8FileDekContext? NewIdentity, V8PinnedFileReader? ReadOnly = null, V8FuseKnownLengthWriteSession? Sequential = null, V8FuseRandomWriteSession? Random = null);
 }

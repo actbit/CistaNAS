@@ -342,10 +342,11 @@ jobs:
           mkdir -p artifacts/test-results
           CISTANAS_QA_SEQ_KERNEL=1 CISTANAS_QA_SEQ_CLI_DLL="$PWD/artifacts/fuse/cistanas-fuse.dll" \
             dotnet test QaV8NamedSequential -c Release -m:1 -p:BuildInParallel=false \
-            --filter "FullyQualifiedName=CistaNAS.Tests.V8NamedSequentialOwnerReopenHttpsTests.OwnerOrdinaryPinnedReopensThirdNamedSequentialFileAfterRestart|FullyQualifiedName=CistaNAS.Tests.V8NamedSequentialOwnerReopenHttpsTests.StandaloneCliDiscoversNamedSequentialWriterAndReopensIndependentPair" \
+            --filter "FullyQualifiedName=CistaNAS.Tests.V8NamedSequentialOwnerReopenHttpsTests.OwnerOrdinaryPinnedReopensThirdNamedSequentialFileAfterRestart|FullyQualifiedName=CistaNAS.Tests.V8NamedSequentialOwnerReopenHttpsTests.StandaloneCliDiscoversNamedSequentialWriterAndReopensIndependentPair|FullyQualifiedName=CistaNAS.Tests.V8NamedSequentialOwnerReopenHttpsTests.OwnerOrdinaryPinnedReopensBoundedRandomThirdFileAfterRestart" \
             --logger 'console;verbosity=normal' --logger 'trx;LogFileName=v8-sequential-kernel.trx' \
             --results-directory "$PWD/artifacts/test-results"
           report=artifacts/test-results/v8-sequential-kernel.trx
+          grep -F 'V8_NATIVE_BOUNDED_RANDOM_RDWR_CROSS_CHUNK_TRUNCATE_ZERO_EXTEND_FSYNC_FULL_SHA G3' "$report"
           grep -F 'V8_SEQ_NATIVE_O_WRONLY_FTRUNCATE_WRITE_FSYNC G2' "$report"
           grep -F 'V8_SEQ_NATIVE_O_WRONLY_FTRUNCATE_WRITE_FSYNC G3' "$report"
           grep -F 'V8_SEQ_NAMED_G3_HTTPS_FINALIZE_REPLAY' "$report"

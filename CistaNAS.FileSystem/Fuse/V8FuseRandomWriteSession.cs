@@ -1,0 +1,314 @@
+using System.Security.Cryptography;
+using CistaNAS.Shared.Crypto.V8;
+
+namespace CistaNAS.FileSystem.Fuse;
+
+/// <summary>Private exact-generation random-write handle over an authenticated baseline.
+/// Only changed pages occupy retained RAM. A single explicit fsync freezes the
+/// logical image and streams it to the existing immutable sequential publisher.
+/// No disk staging, implicit close publication, or retry with changed ciphertext.
+/// The current private wire and its exact next-generation capability remain bounded.</summary>
+internal sealed class V8FuseRandomWriteSession : IAsyncDisposable
+{
+    internal const int PageBytes = 1024 * 1024;
+    internal const int MaxDirtyPages = 4;
+    internal const long MaxLength = V8SequentialReplacementHttp.MaxPrivatePlainLength;
+
+    private readonly V8PinnedReadScope _target;
+    private readonly Func<long, Memory<byte>, CancellationToken, ValueTask<int>> _readBaseline;
+    private readonly Action _releaseBaseline;
+    private readonly Func<Stream, long, CancellationToken, Task<V8PinnedReadScope>> _publish;
+    private readonly Dictionary<long, byte[]> _dirty = new();
+    private readonly SemaphoreSlim _gate = new(1, 1);
+    private readonly CancellationTokenSource _stop;
+    private readonly CancellationToken _token;
+    private readonly CancellationTokenRegistration _logout;
+    private readonly TaskCompletionSource _closed = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    private long _length, _baselineEnd;
+    private bool _changed;
+    private Task<V8PinnedReadScope>? _commit;
+    // 0=mutable, 1=explicit fsync authorized, 2=closing uncommitted, 3=closing after fsync.
+    private int _state, _baselineReleased;
+
+    internal V8FuseRandomWriteSession(V8PinnedReadScope target, V8PinnedReadScope baselineScope, long baselineLength,
+        Func<long, Memory<byte>, CancellationToken, ValueTask<int>> readBaseline, Action releaseBaseline,
+        Func<Stream, long, CancellationToken, Task<V8PinnedReadScope>> publish, CancellationToken login)
+    {
+        if (target.File != baselineScope.File || target.ContentGeneration < 2
+            || baselineScope.ContentGeneration != target.ContentGeneration - 1
+            || baselineLength is < 0 or > MaxLength || !login.CanBeCanceled)
+            throw new ArgumentException("An exact bounded next-generation target and its authenticated baseline are required.");
+        ArgumentNullException.ThrowIfNull(readBaseline);
+        ArgumentNullException.ThrowIfNull(releaseBaseline);
+        ArgumentNullException.ThrowIfNull(publish);
+        login.ThrowIfCancellationRequested();
+        (_target, _length, _baselineEnd, _readBaseline, _releaseBaseline, _publish) =
+            (target, baselineLength, baselineLength, readBaseline, releaseBaseline, publish);
+        _stop = CancellationTokenSource.CreateLinkedTokenSource(login);
+        _token = _stop.Token;
+        _logout = _token.Register(ClearIfIdle);
+    }
+
+    internal V8PinnedReadScope Target => _target;
+    internal long Length => Interlocked.Read(ref _length);
+    internal int RetainedDirtyBytes => _dirty.Count * PageBytes; // Inspect only while the handle is idle.
+
+    internal Task WriteAsync(ReadOnlyMemory<byte> source, long offset, CancellationToken ct = default)
+        => RunAsync(async token =>
+        {
+            RequireMutable();
+            ArgumentOutOfRangeException.ThrowIfNegative(offset);
+            if (source.Length > PageBytes || offset > MaxLength || source.Length > MaxLength - offset)
+                throw new V8FuseWriteLimitException();
+            if (source.IsEmpty) return 0;
+
+            long first = offset / PageBytes, last = (offset + source.Length - 1) / PageBytes;
+            int missing = 0;
+            for (long page = first; page <= last; page++) if (!_dirty.ContainsKey(page)) missing++;
+            // Fail before any local mutation if the entire request cannot fit.
+            if (_dirty.Count + missing > MaxDirtyPages) throw new V8FuseWriteLimitException();
+            _dirty.EnsureCapacity(_dirty.Count + missing);
+            var prepared = new Dictionary<long, byte[]>();
+            try
+            {
+                for (long page = first; page <= last; page++)
+                {
+                    if (_dirty.ContainsKey(page)) continue;
+                    var bytes = new byte[PageBytes];
+                    prepared.Add(page, bytes);
+                    long start = page * PageBytes;
+                    if (offset <= start && offset + source.Length >= start + PageBytes) continue;
+                    await ReadBaselineExactlyAsync(start, bytes, token).ConfigureAwait(false);
+                }
+                token.ThrowIfCancellationRequested();
+                foreach (var page in prepared) _dirty.Add(page.Key, page.Value);
+                prepared.Clear();
+                int copied = 0;
+                while (copied < source.Length)
+                {
+                    long at = offset + copied;
+                    int within = (int)(at % PageBytes);
+                    int take = Math.Min(source.Length - copied, PageBytes - within);
+                    source.Span.Slice(copied, take).CopyTo(_dirty[at / PageBytes].AsSpan(within, take));
+                    copied += take;
+                }
+                Interlocked.Exchange(ref _length, Math.Max(_length, offset + source.Length));
+                _changed = true;
+                return 0;
+            }
+            finally
+            {
+                foreach (var page in prepared.Values) CryptographicOperations.ZeroMemory(page);
+            }
+        }, ct);
+
+    internal Task SetLengthAsync(long length, CancellationToken ct = default)
+        => RunAsync(token =>
+        {
+            RequireMutable();
+            ArgumentOutOfRangeException.ThrowIfNegative(length);
+            if (length > MaxLength) throw new V8FuseWriteLimitException();
+            token.ThrowIfCancellationRequested();
+            if (length == _length) return Task.FromResult(0);
+            if (length < _length)
+            {
+                // A discarded baseline suffix cannot reappear after a later extension.
+                _baselineEnd = Math.Min(_baselineEnd, length);
+                foreach (long page in _dirty.Keys.ToArray())
+                {
+                    long start = page * PageBytes;
+                    if (start >= length)
+                    {
+                        CryptographicOperations.ZeroMemory(_dirty[page]);
+                        _dirty.Remove(page);
+                    }
+                    else if (start + PageBytes > length)
+                        CryptographicOperations.ZeroMemory(_dirty[page].AsSpan((int)(length - start)));
+                }
+            }
+            Interlocked.Exchange(ref _length, length);
+            _changed = true;
+            return Task.FromResult(0);
+        }, ct);
+
+    internal Task<int> ReadAsync(Memory<byte> target, long offset, CancellationToken ct = default)
+        => RunAsync(async token =>
+        {
+            RequireMutable(); // The private capability authorizes one publication only.
+            ArgumentOutOfRangeException.ThrowIfNegative(offset);
+            int n = (int)Math.Min(Math.Min(target.Length, PageBytes), Math.Max(0L, _length - offset));
+            if (n == 0) return 0;
+            // Do not expose a partially verified result if a later baseline range fails.
+            byte[] scratch = new byte[n];
+            try
+            {
+                await ReadLogicalAsync(offset, scratch, token).ConfigureAwait(false);
+                token.ThrowIfCancellationRequested();
+                scratch.AsMemory().CopyTo(target);
+                return n;
+            }
+            finally { CryptographicOperations.ZeroMemory(scratch); }
+        }, ct);
+
+    internal Task<V8PinnedReadScope> FsyncAsync(CancellationToken ct = default)
+        => RunAsync(async token =>
+        {
+            // A clean fsync does not allocate an operation ID or send a save.
+            if (!_changed && _commit is null) return new(_target.File, _target.ContentGeneration - 1);
+            // Once an authorized publish starts, keep its one task/result. Do not
+            // call a fresh encryptor with the same operation ID on ambiguous failure.
+            if (_commit is null)
+            {
+                if (Interlocked.CompareExchange(ref _state, 1, 0) != 0)
+                    throw new ObjectDisposedException(nameof(V8FuseRandomWriteSession));
+                _commit = PublishAsync();
+            }
+            return await _commit.WaitAsync(token).ConfigureAwait(false);
+        }, ct);
+
+    private async Task<V8PinnedReadScope> PublishAsync()
+    {
+        try
+        {
+            using var stream = new FrozenStream(this, _length);
+            var result = await _publish(stream, _length, _token).ConfigureAwait(false);
+            if (result != _target) throw new InvalidDataException("The confirmed receipt was not the exact next generation.");
+            return result;
+        }
+        finally
+        {
+            // No more reads or writes can start once fsync freezes this handle.
+            // If its caller stopped waiting, the publisher still owns the pages
+            // until this finally. Clear even when the handle remains open.
+            Clear();
+        }
+    }
+
+    private async Task ReadBaselineExactlyAsync(long start, Memory<byte> target, CancellationToken ct)
+    {
+        int count = (int)Math.Min(target.Length, Math.Max(0L, _baselineEnd - start));
+        int offset = 0;
+        while (offset < count)
+        {
+            ct.ThrowIfCancellationRequested();
+            int n = await _readBaseline(start + offset, target.Slice(offset, count - offset), ct).ConfigureAwait(false);
+            if (n <= 0 || n > count - offset) throw new EndOfStreamException("The pinned baseline changed length.");
+            offset += n;
+        }
+        target.Span[count..].Clear();
+    }
+
+    // Called only under _gate or by the frozen stream while the publication owns the handle.
+    private async Task ReadLogicalAsync(long offset, Memory<byte> target, CancellationToken ct)
+    {
+        int copied = 0;
+        while (copied < target.Length)
+        {
+            ct.ThrowIfCancellationRequested();
+            long at = offset + copied;
+            int within = (int)(at % PageBytes);
+            int take = Math.Min(target.Length - copied, PageBytes - within);
+            var range = target.Slice(copied, take);
+            if (_dirty.TryGetValue(at / PageBytes, out var page))
+                page.AsMemory(within, take).CopyTo(range);
+            else await ReadBaselineExactlyAsync(at, range, ct).ConfigureAwait(false);
+            copied += take;
+        }
+    }
+
+    private void RequireMutable()
+    {
+        if (Volatile.Read(ref _state) != 0) throw new IOException("This private V8 generation has been frozen; close and reopen.");
+    }
+
+    private async Task<T> RunAsync<T>(Func<CancellationToken, Task<T>> action, CancellationToken ct)
+    {
+        ObjectDisposedException.ThrowIf(Volatile.Read(ref _state) >= 2, this);
+        using var linked = CancellationTokenSource.CreateLinkedTokenSource(ct, _token);
+        await _gate.WaitAsync(linked.Token).ConfigureAwait(false);
+        try
+        {
+            ObjectDisposedException.ThrowIf(Volatile.Read(ref _state) >= 2, this);
+            linked.Token.ThrowIfCancellationRequested();
+            return await action(linked.Token).ConfigureAwait(false);
+        }
+        finally
+        {
+            _gate.Release();
+            if (_token.IsCancellationRequested) ClearIfIdle();
+        }
+    }
+
+    private void ClearIfIdle()
+    {
+        if (!_gate.Wait(0)) return;
+        try
+        {
+            // Cancellation of a caller's wait must not wipe borrowed buffers
+            // while the explicit publication is still running.
+            if (_commit is { IsCompleted: false }) return;
+            Clear();
+        }
+        finally { _gate.Release(); }
+    }
+
+    private void Clear()
+    {
+        foreach (var page in _dirty.Values) CryptographicOperations.ZeroMemory(page);
+        _dirty.Clear();
+        if (Interlocked.Exchange(ref _baselineReleased, 1) == 0) _releaseBaseline();
+    }
+
+    public async ValueTask DisposeAsync()
+    {
+        int before;
+        do
+        {
+            before = Volatile.Read(ref _state);
+            if (before >= 2) { await _closed.Task.ConfigureAwait(false); return; }
+        }
+        while (Interlocked.CompareExchange(ref _state, before + 2, before) != before);
+        try
+        {
+            // Release cancels uncommitted reads/writes, but waits for a save
+            // that explicit fsync already authorized (login can still cancel it).
+            if (before == 0) _stop.Cancel();
+            await _gate.WaitAsync().ConfigureAwait(false);
+            try
+            {
+                if (_commit is not null)
+                    try { await _commit.ConfigureAwait(false); } catch (Exception) { }
+                Clear();
+            }
+            finally { _gate.Release(); }
+        }
+        finally { _logout.Dispose(); _stop.Dispose(); _closed.TrySetResult(); }
+    }
+
+    private sealed class FrozenStream(V8FuseRandomWriteSession session, long length) : Stream
+    {
+        private long _position;
+        private bool _disposed;
+        public override bool CanRead => !_disposed;
+        public override bool CanSeek => false;
+        public override bool CanWrite => false;
+        public override long Length => length;
+        public override long Position { get => _position; set => throw new NotSupportedException(); }
+        public override async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken ct = default)
+        {
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            ct.ThrowIfCancellationRequested();
+            int count = (int)Math.Min(Math.Min(buffer.Length, PageBytes), length - _position);
+            if (count == 0) return 0;
+            await session.ReadLogicalAsync(_position, buffer[..count], ct).ConfigureAwait(false);
+            _position += count;
+            return count;
+        }
+        public override int Read(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+        public override void Flush() => throw new NotSupportedException();
+        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+        public override void SetLength(long value) => throw new NotSupportedException();
+        public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+        protected override void Dispose(bool disposing) { _disposed = true; base.Dispose(disposing); }
+    }
+}

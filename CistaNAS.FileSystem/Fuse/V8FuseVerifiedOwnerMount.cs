@@ -20,7 +20,7 @@ internal sealed class V8FuseVerifiedOwnerMount(
         bool allowRootRenameWithoutReplacement = false, bool allowRootUnlink = false, bool allowRootChildCreate = false,
         bool allowRootChildMkdir = false, bool allowDeeperFileCreate = false, bool readOnly = false,
         E2eeFusePlatform platform = E2eeFusePlatform.LinuxFuse3, V8PinnedReadScope? knownLengthTarget = null,
-        Func<Guid>? allocateKnownLengthOperation = null)
+        Func<Guid>? allocateKnownLengthOperation = null, bool allowBoundedRandomReplacement = false)
     {
         bool supported = platform == E2eeFusePlatform.LinuxFuse3 && OperatingSystem.IsLinux()
             || platform == E2eeFusePlatform.MacFuse && OperatingSystem.IsMacOS() && readOnly;
@@ -34,7 +34,7 @@ internal sealed class V8FuseVerifiedOwnerMount(
             || knownLengthTarget.ContentGeneration < 2 || knownLengthTarget.File.DeploymentId != owner.DeploymentId
             || knownLengthTarget.File.VolumeId != volume.Scope.VolumeId
             || knownLengthTarget.File.KeyEpoch != volume.Scope.KeyEpoch)
-            || knownLengthTarget is null && allocateKnownLengthOperation is not null)
+            || knownLengthTarget is null && (allocateKnownLengthOperation is not null || allowBoundedRandomReplacement))
             throw new ArgumentException("The exact private loopback next generation is required.");
         var mount = new DirectoryInfo(mountPoint);
         if (!mount.Exists || mount.LinkTarget is not null || mount.EnumerateFileSystemInfos().Any()
@@ -94,7 +94,8 @@ internal sealed class V8FuseVerifiedOwnerMount(
                 allowDeeperFileCreate ? CreateDeeperAsync : null,
                 openRead: (prior, token) => OpenPinnedReadAsync(prior, token, allowAuthenticatedRamCache: true),
                 readOnly: readOnly, platform: platform, knownLengthTarget: knownLengthTarget,
-                openKnownLength: knownLengthTarget is null ? null : OpenKnownLengthAsync), group, logout);
+                openKnownLength: knownLengthTarget is null ? null : OpenKnownLengthAsync,
+                openRandom: allowBoundedRandomReplacement ? OpenRandomAsync : null), group, logout);
 
             async Task<V8VerifiedNamespace> RequireSnapshot(long minimum, CancellationToken token)
                 => await client.ListVerifiedOwnerNamespaceAsync(owner, pinnedOwner, scope.VolumeId, scope.KeyEpoch,
@@ -302,6 +303,39 @@ internal sealed class V8FuseVerifiedOwnerMount(
                     }
                     finally { CryptographicOperations.ZeroMemory(communication); }
                 }, loginLifetime);
+            }
+
+            async Task<V8FuseRandomWriteSession> OpenRandomAsync(V8FuseNamedProjection.VerifiedState prior,
+                CancellationToken token)
+            {
+                var verified = await OpenPinnedReadAsync(prior, token);
+                try
+                {
+                    var current = verified.Scope;
+                    var target = knownLengthTarget ?? throw new InvalidOperationException("Missing private target.");
+                    if (target.File != current.File || target.ContentGeneration - 1 != current.ContentGeneration)
+                        throw new E2eeConflictException("The verified prior generation no longer matches the private target.");
+                    // Empty files still have one authenticated ciphertext object.
+                    if (verified.Length == 0) await verified.ReadAsync(0, Memory<byte>.Empty, token);
+                    Guid operation = allocateKnownLengthOperation?.Invoke() ?? Guid.NewGuid();
+                    if (operation == Guid.Empty) throw new InvalidDataException("A stable save operation ID is required.");
+                    return new V8FuseRandomWriteSession(target, current, verified.Length,
+                        (offset, bytes, ct) => verified.ReadAsync(offset, bytes, ct), verified.Dispose,
+                        async (body, length, stop) =>
+                        {
+                            byte[] communication = await readOwnedCommunicationPassword(stop);
+                            try
+                            {
+                                var published = await client.ReplacePrivateSequentialOwnerFileAsync(owner, target,
+                                    operation, length, body, group, communication, loginLifetime, stop);
+                                if (published != target) throw new InvalidDataException("Wrong confirmed random replacement.");
+                                cache[current.File.FileId] = new(published, length);
+                                return published;
+                            }
+                            finally { CryptographicOperations.ZeroMemory(communication); }
+                        }, loginLifetime);
+                }
+                catch { verified.Dispose(); throw; }
             }
 
             async Task<V8FuseWriteCoordinator> OpenFileAsync(V8FuseNamedProjection.VerifiedState prior, CancellationToken token)

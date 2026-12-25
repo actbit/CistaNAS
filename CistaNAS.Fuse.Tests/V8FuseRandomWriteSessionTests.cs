@@ -1,0 +1,194 @@
+using CistaNAS.FileSystem.Fuse;
+using CistaNAS.Shared.Crypto.V8;
+
+namespace CistaNAS.Fuse.Tests;
+
+public sealed class V8FuseRandomWriteSessionTests
+{
+    private const int Page = V8FuseRandomWriteSession.PageBytes;
+    private static V8PinnedReadScope Prior() => new(new(Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(), 1), 2);
+    private static byte[] Baseline(int length) => Enumerable.Range(0, length).Select(i => unchecked((byte)(i * 53 + 11))).ToArray();
+
+    private static V8FuseRandomWriteSession Open(V8PinnedReadScope prior, byte[] data, CancellationToken lifetime,
+        Func<Stream, long, CancellationToken, Task<V8PinnedReadScope>> publish, Action? release = null,
+        Action? read = null) => new(new(prior.File, prior.ContentGeneration + 1), prior, data.Length,
+        (offset, destination, ct) =>
+        {
+            ct.ThrowIfCancellationRequested();
+            read?.Invoke();
+            int n = Math.Min(destination.Length, Math.Min(8192, data.Length - (int)offset));
+            data.AsMemory((int)offset, n).CopyTo(destination);
+            return ValueTask.FromResult(n);
+        }, release ?? (() => { }), publish, lifetime);
+
+    [Fact]
+    public async Task RandomPartialWritesAcrossPagesAndTruncateExtensionPublishExactImage()
+    {
+        using var login = new CancellationTokenSource();
+        var prior = Prior();
+        byte[] data = Baseline(5 * Page + 19);
+        var expected = new byte[5 * Page + 37];
+        data.AsSpan(0, 5 * Page + 9).CopyTo(expected);
+        byte[] cross = [0x71, 0x62, 0x53, 0x44];
+        cross.CopyTo(expected, Page - 2);
+        byte[] tail = [0x31, 0x22, 0x13];
+        tail.CopyTo(expected, 5 * Page + 35 - 1);
+        int publications = 0, releases = 0;
+        await using var session = Open(prior, data, login.Token, async (body, length, ct) =>
+        {
+            publications++;
+            Assert.Equal(expected.LongLength, length);
+            byte[] actual = new byte[expected.Length];
+            await body.ReadExactlyAsync(actual, ct);
+            Assert.Equal(expected, actual);
+            Assert.Equal(0, await body.ReadAsync(new byte[1], ct));
+            return new(prior.File, prior.ContentGeneration + 1);
+        }, () => releases++);
+
+        Assert.Equal(0, session.RetainedDirtyBytes);
+        await session.WriteAsync(cross, Page - 2);
+        Assert.Equal(2 * Page, session.RetainedDirtyBytes);
+        byte[] observed = new byte[4];
+        Assert.Equal(4, await session.ReadAsync(observed, Page - 2));
+        Assert.Equal(cross, observed);
+        await session.SetLengthAsync(5 * Page + 9);
+        await session.SetLengthAsync(expected.Length);
+        byte[] discarded = new byte[28];
+        Assert.Equal(28, await session.ReadAsync(discarded, 5 * Page + 9));
+        Assert.All(discarded, b => Assert.Equal(0, b));
+        await session.WriteAsync(tail, 5 * Page + 34);
+        Assert.Equal(3 * Page, session.RetainedDirtyBytes);
+        Assert.Equal(0, publications);
+        var result = await session.FsyncAsync();
+        Assert.Equal(new V8PinnedReadScope(prior.File, 3), result);
+        Assert.Equal(result, await session.FsyncAsync());
+        Assert.Equal(1, publications);
+        Assert.Equal(0, session.RetainedDirtyBytes);
+        Assert.Equal(1, releases);
+        await Assert.ThrowsAsync<IOException>(() => session.WriteAsync(new byte[1], 0));
+    }
+
+    [Fact]
+    public async Task DirtyPageLimitRejectsWholeRequestAndReleaseNeverPublishes()
+    {
+        using var login = new CancellationTokenSource();
+        var prior = Prior();
+        byte[] data = Baseline(6 * Page);
+        int reads = 0, calls = 0;
+        await using var session = Open(prior, data, login.Token, (_, _, _) =>
+        {
+            calls++;
+            return Task.FromResult(new V8PinnedReadScope(prior.File, 3));
+        }, read: () => reads++);
+        for (int i = 0; i < V8FuseRandomWriteSession.MaxDirtyPages; i++)
+            await session.WriteAsync(new byte[] { 0xa5 }, i * Page);
+        int before = reads;
+        await Assert.ThrowsAsync<V8FuseWriteLimitException>(() => session.WriteAsync(new byte[] { 77, 88 }, 4 * Page - 1));
+        Assert.Equal(before, reads);
+        byte[] originalTail = new byte[2];
+        Assert.Equal(2, await session.ReadAsync(originalTail, 4 * Page - 1));
+        Assert.Equal(data.AsSpan(4 * Page - 1, 2).ToArray(), originalTail);
+        await session.DisposeAsync();
+        Assert.Equal(0, calls);
+        Assert.Equal(0, session.RetainedDirtyBytes);
+    }
+
+    [Fact]
+    public async Task FailedPublicationCannotReencryptOrMutateFrozenGeneration()
+    {
+        using var login = new CancellationTokenSource();
+        var prior = Prior();
+        int calls = 0;
+        await using var session = Open(prior, Baseline(64), login.Token, (_, _, _) =>
+        {
+            calls++;
+            return Task.FromException<V8PinnedReadScope>(new IOException("Unconfirmed save."));
+        });
+        await session.WriteAsync(new byte[] { 8, 9 }, 3);
+        await Assert.ThrowsAsync<IOException>(() => session.FsyncAsync());
+        await Assert.ThrowsAsync<IOException>(() => session.FsyncAsync());
+        Assert.Equal(1, calls);
+        Assert.Equal(0, session.RetainedDirtyBytes);
+        await Assert.ThrowsAsync<IOException>(() => session.SetLengthAsync(0));
+    }
+
+    [Fact]
+    public async Task CancellationOfFsyncWaitDoesNotWipeStreamBeforeExplicitPublicationEnds()
+    {
+        using var login = new CancellationTokenSource();
+        using var request = new CancellationTokenSource();
+        var prior = Prior();
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var allow = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        await using var session = Open(prior, Baseline(2), login.Token, async (body, length, ct) =>
+        {
+            entered.TrySetResult();
+            await allow.Task.WaitAsync(ct);
+            byte[] actual = new byte[(int)length];
+            await body.ReadExactlyAsync(actual, ct);
+            Assert.Equal(new byte[] { 7, 64 }, actual);
+            return new(prior.File, 3);
+        });
+        await session.WriteAsync(new byte[] { 7 }, 0);
+        Task<V8PinnedReadScope> first = session.FsyncAsync(request.Token);
+        await entered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        request.Cancel();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => first);
+        Assert.Equal(Page, session.RetainedDirtyBytes);
+        allow.TrySetResult();
+        Assert.Equal(new V8PinnedReadScope(prior.File, 3), await session.FsyncAsync());
+        Assert.Equal(0, session.RetainedDirtyBytes);
+    }
+    [Fact]
+    public async Task LogoutClearsUnpublishedPagesAndReleasesBaselineExactlyOnce()
+    {
+        using var login = new CancellationTokenSource();
+        var prior = Prior();
+        int calls = 0, releases = 0;
+        await using var session = Open(prior, Baseline(64), login.Token, (_, _, _) =>
+        {
+            calls++;
+            return Task.FromResult(new V8PinnedReadScope(prior.File, 3));
+        }, () => releases++);
+        await session.WriteAsync(new byte[] { 0xaa }, 1);
+        Assert.Equal(Page, session.RetainedDirtyBytes);
+        login.Cancel();
+        Assert.Equal(0, session.RetainedDirtyBytes);
+        Assert.Equal(1, releases);
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => session.FsyncAsync());
+        await session.DisposeAsync();
+        Assert.Equal(1, releases);
+        Assert.Equal(0, calls);
+    }
+
+    [Fact]
+    public async Task ReleaseAfterAuthorizedFsyncWaitsForFrozenStreamAndDoesNotCancel()
+    {
+        using var login = new CancellationTokenSource();
+        var prior = Prior();
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var allow = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        int calls = 0;
+        await using var session = Open(prior, Baseline(3), login.Token, async (body, length, ct) =>
+        {
+            calls++;
+            entered.TrySetResult();
+            await allow.Task.WaitAsync(ct);
+            byte[] actual = new byte[(int)length];
+            await body.ReadExactlyAsync(actual, ct);
+            Assert.Equal(new byte[] { 11, 78, 117 }, actual);
+            return new(prior.File, 3);
+        });
+        await session.WriteAsync(new byte[] { 78 }, 1);
+        var commit = session.FsyncAsync();
+        await entered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        var close = session.DisposeAsync().AsTask();
+        Assert.False(close.IsCompleted);
+        allow.TrySetResult();
+        Assert.Equal(new V8PinnedReadScope(prior.File, 3), await commit);
+        await close.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.Equal(1, calls);
+        Assert.Equal(0, session.RetainedDirtyBytes);
+    }
+
+}

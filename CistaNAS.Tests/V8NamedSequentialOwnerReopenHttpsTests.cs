@@ -47,6 +47,10 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
         => VerifyAsync(second: true, third: true);
 
     [Fact]
+    public Task OwnerOrdinaryPinnedReopensBoundedRandomThirdFileAfterRestart()
+        => VerifyAsync(second: true, randomSecond: true);
+
+    [Fact]
     public async Task SequentialWriterDrainWaitsForEveryLeaseAndCannotReopen()
     {
         var gate = new V8SequentialWriterDrain();
@@ -77,7 +81,7 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
         => Environment.GetEnvironmentVariable("CISTANAS_QA_SEQ_CLI_DLL") is { Length: > 0 }
             ? VerifyAsync(second: false, standaloneCli: true) : Task.CompletedTask;
 
-    private async Task VerifyAsync(bool second, bool drainPublication = false, bool third = false, bool standaloneCli = false)
+    private async Task VerifyAsync(bool second, bool drainPublication = false, bool third = false, bool standaloneCli = false, bool randomSecond = false)
     {
         bool native = !drainPublication && Environment.GetEnvironmentVariable("CISTANAS_QA_SEQ_KERNEL") == "1";
         const string owner = "named-sequential-owner", receiver = "named-sequential-receiver", filename = "received-large.bin";
@@ -292,7 +296,13 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                 Guid operation = Guid.NewGuid();
                 try
                 {
-                    if (native)
+                    if (native && randomSecond)
+                        await NativeRandomWriteAsync(ownerClient, ownerSession, state, ownerEnrollment.Card, filename,
+                            g3, operation, volumePass, phrase, length, nextLength, wire, login.Token);
+                    else if (randomSecond && OperatingSystem.IsLinux())
+                        await ManagedRandomWriteAsync(ownerClient, ownerSession, state, ownerEnrollment.Card, filename,
+                            g3, operation, volumePass, phrase, length, nextLength, wire, login.Token);
+                    else if (native)
                         await NativeSequentialWriteAsync(ownerClient, ownerSession, state, ownerEnrollment.Card, filename,
                             g3, operation, volumePass, phrase, nextLength, wire, login.Token,
                             checkAbandoned: false, previousLength: length);
