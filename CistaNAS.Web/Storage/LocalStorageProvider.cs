@@ -122,6 +122,52 @@ public sealed class LocalStorageProvider : IStorageProvider
         await content.CopyToAsync(fs, ct);
     }
 
+    // A stable lock file is never unlinked; FileShare.None is held only
+    // during the bounded read/replace. Admission itself persists after the
+    // handle closes, and is never deleted or released by a timeout.
+    internal async Task<bool> CompareExchangeCanonicalAdmissionAsync(byte[]? expected,
+        byte[] replacement, CancellationToken ct)
+    {
+        ct.ThrowIfCancellationRequested();
+        string statePath = ToFullPath(CanonicalStorageAdmission.Key);
+        string lockPath = statePath + ".lock";
+        if (new FileInfo(statePath).LinkTarget is not null || new FileInfo(lockPath).LinkTarget is not null)
+            throw new InvalidDataException("Linked canonical admission objects are not accepted.");
+        FileStream gate;
+        try
+        {
+            gate = new FileStream(lockPath, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
+        }
+        catch (IOException)
+        {
+            return false; // busy or unavailable, never infer admission
+        }
+        await using (gate)
+        {
+            byte[]? current = null;
+            if (new FileInfo(statePath).LinkTarget is not null)
+                throw new InvalidDataException("Linked canonical admission objects are not accepted.");
+            FileStream? opened = null;
+            try { opened = new FileStream(statePath, FileMode.Open, FileAccess.Read, FileShare.Read); }
+            catch (FileNotFoundException) { } // only exact not-found means absent
+            if (opened is not null)
+            {
+                await using var input = opened;
+                if (input.Length is < 1 or > CanonicalStorageAdmission.MaxBytes)
+                    throw new InvalidDataException("Canonical storage admission has an invalid length.");
+                current = new byte[(int)input.Length];
+                await input.ReadExactlyAsync(current, ct);
+                if (input.ReadByte() != -1) throw new InvalidDataException("Canonical admission changed during read.");
+            }
+            if (expected is null ? current is not null
+                : current is null || !current.AsSpan().SequenceEqual(expected))
+                return false;
+            using var output = new MemoryStream(replacement, writable: false);
+            await WriteAtomicAsync(CanonicalStorageAdmission.Key, output, ct);
+            return true;
+        }
+    }
+
     public async Task WriteAtomicAsync(string blobPath, Stream content, CancellationToken ct = default)
     {
         string fullPath = ToFullPath(blobPath);

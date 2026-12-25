@@ -132,6 +132,10 @@ public sealed class AccountService(
             throw new InvalidOperationException(
                 $"ユーザー '{username}' がオーナーのボリュームが残っています: {string.Join(", ", ownedVolumes)}。削除または移管後に再度実行してください。");
 
+        if (volumeService.CanonicalWrapReadQualification
+            && await db.Set<ServerVolumePasswordWrapRecord>().AsNoTracking().AnyAsync(row => row.AccountId == user.Id))
+            throw new InvalidOperationException("正規鍵管理ボリュームの共有権限を解除してからユーザーを削除してください。");
+
         // グループから除去
         // ユーザー削除より先にメンバーシップを除去する。削除後のベストエフォート処理に
         // すると、失敗時に同名ユーザーを再作成した際、旧グループ経由でボリュームへ
@@ -324,51 +328,50 @@ public sealed class AccountService(
         var user = await userManager.FindByNameAsync(username);
         if (user is null) return false;
 
-        if (!await userManager.CheckPasswordAsync(user, oldPassword))
+        // Authenticate without an opportunistic Identity rehash before
+        // checking whether this rotation can be published safely.
+        if (user.PasswordHash is null || userManager.PasswordHasher.VerifyHashedPassword(
+            user, user.PasswordHash, oldPassword) == PasswordVerificationResult.Failed)
             return false;
 
-        // 先に Identity 側のパスワードを変更（失敗時は KEK 再ラップをスキップ）。
-        // Identity の ChangePasswordAsync は SecurityStamp を更新するため、
-        // この時点で既発行 JWT は全て無効化される（OnTokenValidated で検査）。
-        var result = await userManager.ChangePasswordAsync(user, oldPassword, newPassword);
-        if (!result.Succeeded)
-            return false;
-
-        // WebDAV Basic 認証の資格情報キャッシュを失効させる（TTL 残存での旧パスワード利用を防ぐ）
-        WebDav.BasicAuthHandler.InvalidateUser(username);
-        jwtSecurityStampCache?.Invalidate(username);
-
-        // KEK 再ラップ（二相コミット: 失敗時は処理済みボリュームが旧ラップへ復元されるため、
-        // Identity 側のパスワードを旧値へロールバックすれば全ボリュームが旧パスワードで開ける） (H-5)
-        try
+        // The canonical authority is selected only by the isolated fixture
+        // or explicit stock Program after both durable runtime admissions.
+        // There is no fallback to legacy headers after canonical selection.
+        await using var volumeScope = scopeFactory.CreateAsyncScope();
+        var candidate = volumeScope.ServiceProvider.GetService<VolumeService>();
+        if (candidate is { CanonicalWrapReadQualification: true })
         {
-            await using var scope = scopeFactory.CreateAsyncScope();
-            var volumeService = scope.ServiceProvider.GetRequiredService<VolumeService>();
-            await volumeService.RewrapAllForUserAsync(username, oldPassword, newPassword);
-        }
-        catch (Exception ex)
-        {
-            logger.LogError(ex, "パスワード変更後の KEK 再ラップに失敗しました（ユーザー: {Username}）。Identity パスワードを旧値にロールバックします。", username);
             try
             {
-                // 二相コミットにより全ボリュームが旧ラップ（または Previous 退避）へ復元済みのため、
-                // Identity パスワードを旧値に戻せば一貫した状態に戻る。
-                var rollbackResult = await userManager.ChangePasswordAsync(user, newPassword, oldPassword);
-                if (!rollbackResult.Succeeded)
-                {
-                    logger.LogCritical(
-                        "Identity パスワードのロールバックにも失敗しました（ユーザー: {Username}）。手動復旧が必要です: {Errors}",
-                        username, string.Join(", ", rollbackResult.Errors));
-                }
+                var outcome = await candidate.PublishQualifiedCanonicalPasswordAsync(user.Id,
+                    username, user.SecurityStamp ?? "", oldPassword, newPassword);
+                if (outcome != ServerVolumePasswordPublisher.Outcome.Committed) return false;
             }
-            catch (Exception rollbackEx)
+            catch (Exception ex) when (ex is InvalidDataException or VolumeException
+                or System.Security.Cryptography.CryptographicException or DbUpdateException)
             {
-                logger.LogCritical(rollbackEx,
-                    "Identity パスワードのロールバック中に例外（ユーザー: {Username}）。手動復旧が必要です。", username);
+                logger.LogWarning("Canonical password publication refused; no legacy fallback.");
+                return false;
             }
-            return false;  // 一貫性が壊れている可能性があるため失敗を返す
+            // The authoritative publisher used its own committed DB scope.
+            // Do not retain a stale credential entity for a subsequent
+            // password change or identity operation in this caller scope.
+            db.Entry(user).State = EntityState.Detached;
+            WebDav.BasicAuthHandler.InvalidateUser(username);
+            jwtSecurityStampCache?.Invalidate(username);
+            return true;
         }
 
+        // Account-only legacy rotation does not write volume headers. An
+        // affected server password wrap requires a stopped verified canonical
+        // migration rather than the old Identity-first crash window.
+        if (candidate is null) return false;
+        var result = await candidate.ChangeLegacyAccountOnlyPasswordAsync(username,
+            () => userManager.ChangePasswordAsync(user, oldPassword, newPassword));
+        if (!result.Succeeded) return false;
+
+        WebDav.BasicAuthHandler.InvalidateUser(username);
+        jwtSecurityStampCache?.Invalidate(username);
         return true;
     }
 

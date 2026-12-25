@@ -119,6 +119,26 @@ public static class ApiEndpoints
     }
 
 
+    internal static void MapChangePassword(IEndpointRouteBuilder api)
+    {
+        api.MapPost("/auth/change-password", async (ChangePasswordRequest req, HttpContext ctx, AuthService auth) =>
+        {
+            string? username = ctx.User.Identity?.Name;
+            if (string.IsNullOrEmpty(username)) return Results.Unauthorized();
+            try
+            {
+                bool ok = await auth.ChangePasswordAsync(username, req.OldPassword, req.NewPassword);
+                return ok ? Results.Ok() : Results.BadRequest(new { error = "認証に失敗しました。" });
+            }
+            catch (PasswordRotationBlockedException ex)
+            {
+                return Results.Conflict(new { code = ex.Code, error = ex.Message });
+            }
+        })
+        .RequireRateLimiting("auth")
+        .WithName("ChangePassword");
+    }
+
     private const string EntryConditionHeader = "X-Cista-Entry-Id";
 
     private static bool ParseEntryCondition(HttpContext ctx, out Guid? expected)
@@ -289,15 +309,7 @@ public static class ApiEndpoints
 
         MapLogin(api);
 
-        api.MapPost("/auth/change-password", async (ChangePasswordRequest req, HttpContext ctx, AuthService auth) =>
-        {
-            string? username = ctx.User.Identity?.Name;
-            if (string.IsNullOrEmpty(username)) return Results.Unauthorized();
-            bool ok = await auth.ChangePasswordAsync(username, req.OldPassword, req.NewPassword);
-            return ok ? Results.Ok() : Results.BadRequest(new { error = "認証に失敗しました。" });
-        })
-        .RequireRateLimiting("auth")
-        .WithName("ChangePassword");
+        MapChangePassword(api);
 
         // ---- ボリューム ----
         var volumes = api.MapGroup("/volumes")

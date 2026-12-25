@@ -18,6 +18,8 @@ using Microsoft.AspNetCore.Identity;
 using Microsoft.AspNetCore.HttpOverrides;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Options;
+using Microsoft.Extensions.DependencyInjection.Extensions;
+using Microsoft.Extensions.Hosting;
 using Microsoft.IdentityModel.Tokens;
 
 if (args.Contains(V8StoppedBackupPairCommand.Name, StringComparer.Ordinal))
@@ -61,6 +63,26 @@ builder.Services.AddOptions<CistaNasOptions>()
 var cista = builder.Configuration.GetSection(CistaNasOptions.SectionName)
     .Get<CistaNasOptions>() ?? new CistaNasOptions();
 
+
+// Refuse invalid or overlapping stopped candidate configurations before
+// creating storage providers, initializing any DB, or preparing another profile.
+bool canonicalCandidate = builder.Configuration[ServerVolumeCanonicalOperatorCommand.CommandKey] is not null;
+bool canonicalServing = cista.Database.CanonicalServerPasswordWrapsEnabled;
+bool canonicalAdmitted = false;
+ServerVolumeCanonicalRuntimeAdmission? canonicalAdmission = null;
+ServerVolumeCanonicalDatabaseAdmission.Claim? canonicalClaim = null;
+IStorageProvider? canonicalStorage = null;
+var canonicalRequests = canonicalServing ? new V8SequentialWriterDrain() : null;
+if (canonicalCandidate)
+    ServerVolumeCanonicalOperatorCommand.ValidateConfiguration(builder.Configuration, cista);
+if (canonicalServing)
+{
+    if (canonicalCandidate || builder.Configuration.GetSection("PrivateV8OwnerPair").Exists()
+        || builder.Configuration.AsEnumerable().Any(x => x.Key.StartsWith("e2ee-catalog-", StringComparison.OrdinalIgnoreCase) && x.Value is not null)
+        || builder.Configuration.GetValue<bool>("v7-restore-keys"))
+        throw new InvalidOperationException("Canonical normal serving cannot be combined with an offline command or private profile.");
+    ServerVolumeCanonicalOperatorCommand.ValidateServingConfiguration(cista);
+}
 
 // This distinct profile has no legacy data lifecycle, hosted writers or mutation routes.
 await using var pairedOwner = await V8DedicatedOwnerPair.TryPrepareAsync(builder.Configuration, cista);
@@ -313,6 +335,19 @@ if (pairedOwner is null)
 {
     builder.Services.AddCistaNasServices(cista);
     builder.Services.AddSingleton(new V8SequentialWriterDrain());
+    if (canonicalServing)
+    {
+        // Only stock Program can select the canonical constructor, and no
+        // volume service is available until both durable claims are admitted.
+        builder.Services.Replace(ServiceDescriptor.Singleton<VolumeService>(sp =>
+        {
+            if (!canonicalAdmitted) throw new InvalidOperationException("Canonical writer admission has not completed.");
+            return new VolumeService(sp.GetRequiredService<IOptions<CistaNasOptions>>(),
+                sp.GetRequiredService<IServiceScopeFactory>(), sp.GetRequiredService<VolumeMetadataStore>(),
+                sp.GetRequiredService<IChunkStore>(), sp.GetRequiredService<ILogger<VolumeService>>(),
+                sp.GetService<E2eeCatalogDbRouter>(), canonicalWrapReadQualification: true);
+        }));
+    }
 }
 else builder.Services.AddDedicatedV8OwnerReads(cista, pairedOwner.Storage);
 
@@ -369,6 +404,11 @@ if (pairedOwner is not null)
     await app.RunAsync();
     return;
 }
+// A storage-side canonical marker must reject ordinary/legacy startup
+// even if the configured DB is a stale or different empty authority.
+if (!canonicalCandidate && !canonicalServing)
+    await ServerVolumeCanonicalRuntimeAdmission.RequireOrdinaryStorageEmptyAsync(
+        app.Services.GetRequiredService<IStorageProvider>(), CancellationToken.None);
 var catalogRouter = app.Services.GetRequiredService<E2eeCatalogDbRouter>();
 
 if (string.IsNullOrWhiteSpace(cista.Jwt.SigningKey))
@@ -382,6 +422,18 @@ using (var initScope = app.Services.CreateAsyncScope())
 {
     var dbOpts = initScope.ServiceProvider.GetRequiredService<IOptions<CistaNasOptions>>().Value;
     var db = initScope.ServiceProvider.GetRequiredService<AppDbContext>();
+
+    // The explicit stopped command must not implicitly migrate either pair.
+    // The independently prepared DB copies must already have the current schema.
+    if (canonicalCandidate)
+    {
+        if (initScope.ServiceProvider.GetService<CloudSqliteSync>() is not null)
+            throw new InvalidOperationException("Canonical stopped import requires local SQLite or PostgreSQL.");
+        await ServerVolumeCanonicalOperatorCommand.RunAsync(builder.Configuration, db,
+            initScope.ServiceProvider.GetRequiredService<IStorageProvider>(),
+            app.Services.GetRequiredService<IServiceScopeFactory>(), CancellationToken.None);
+        return;
+    }
 
     // オブジェクトストレージ上の SQLite: 起動時にダウンロード（マイグレーションの前）
     var cloudSync = initScope.ServiceProvider.GetService<CloudSqliteSync>();
@@ -400,10 +452,39 @@ using (var initScope = app.Services.CreateAsyncScope())
         Directory.CreateDirectory(Path.GetDirectoryName(Path.GetFullPath(dbPath)) ?? dbOpts.DataRoot);
     }
 
-    // 構成プロバイダ (sqlite / postgresql) に応じた EF マイグレーションを適用。
-    // EnsureCreated 由来のレガシー DB は InitialCreate をベースライン登録してから差分を適用
-    var dbLogger = initScope.ServiceProvider.GetRequiredService<ILoggerFactory>().CreateLogger("DatabaseInitializer");
-    await DatabaseInitializer.InitializeAsync(db, dbLogger);
+    if (canonicalServing)
+    {
+        if (cloudSync is not null || (await db.Database.GetPendingMigrationsAsync()).Any())
+            throw new InvalidOperationException("Canonical serving requires a separately prepared current-schema database.");
+        canonicalStorage = initScope.ServiceProvider.GetRequiredService<IStorageProvider>();
+        if (dbOpts.Storage.Provider.Equals("s3", StringComparison.OrdinalIgnoreCase))
+        {
+            initScope.ServiceProvider.GetRequiredService<EncryptionSettingsService>().LoadFromDiskIfExists();
+            if (dbOpts.Volume.ChunkStorage != "auto")
+                throw new InvalidOperationException("Persisted settings require incompatible storage for canonical S3 serving.");
+        }
+        var binding = await ServerVolumeCanonicalRuntimeAdmission.ReadReadyBindingAsync(db, canonicalStorage, CancellationToken.None,
+            dbOpts.Storage.CanonicalAdmissionCompatibleEndpointOptIn);
+        if (canonicalStorage is S3StorageProvider { SupportsCanonicalAdmission: true, SupportsImmutableCreate: false })
+            app.Logger.LogInformation("CANONICAL_WRAP_COMPATIBLE_ADMISSION_PROBE_QUALIFIED V8_IMMUTABLE_DISABLED");
+        var preflightJournal = initScope.ServiceProvider.GetRequiredService<JournalService>();
+        foreach (string volume in await initScope.ServiceProvider.GetRequiredService<VolumeMetadataStore>().ListVolumeNamesAsync())
+            if (await preflightJournal.HasPendingAsync(volume))
+                throw new InvalidOperationException("Canonical serving requires a stopped pair with no pending volume journal.");
+        canonicalAdmission = new ServerVolumeCanonicalRuntimeAdmission(app.Services.GetRequiredService<IServiceScopeFactory>());
+        canonicalClaim = await canonicalAdmission.TryAcquireAsync(binding, canonicalStorage, CancellationToken.None)
+            ?? throw new InvalidOperationException("Canonical writer admission is refused.");
+        canonicalAdmitted = true;
+        app.Logger.LogInformation("CANONICAL_WRAP_RUNTIME_ADMITTED");
+    }
+    else
+    {
+        // Ordinary legacy initialization is unchanged; no canonical history
+        // is allowed to fall back to volume.json password authority.
+        var dbLogger = initScope.ServiceProvider.GetRequiredService<ILoggerFactory>().CreateLogger("DatabaseInitializer");
+        await DatabaseInitializer.InitializeAsync(db, dbLogger);
+        await ServerVolumePasswordWrapLifecycle.RequireOrdinaryStartupEmptyAsync(db, CancellationToken.None);
+    }
     await catalogRouter.ValidateServingConfigurationAsync(CancellationToken.None);
 
     if (builder.Configuration["e2ee-catalog-record-rehearsal-cutover"] is { } cutoverVolume)
@@ -506,13 +587,17 @@ using (var initScope = app.Services.CreateAsyncScope())
     // users.json / groups.json → DB 移行
     var storage = initScope.ServiceProvider.GetRequiredService<IStorageProvider>();
     var logger = initScope.ServiceProvider.GetRequiredService<ILoggerFactory>().CreateLogger("DataMigration");
-    await DataMigrationService.MigrateIfNeededAsync(storage, db, logger);
+    if (!canonicalServing)
+        await DataMigrationService.MigrateIfNeededAsync(storage, db, logger);
 
     // 暗号化設定（VolumeOptions / AuthOptions）を DataRoot/cista-settings.json から読み込み
     // 旧: Pages/Settings.razor が appsettings.json を直接書き換えていた
     // 新: 専用ファイルで永続化、起動時に自動ロード (H-6)
     var settingsSvc = initScope.ServiceProvider.GetRequiredService<EncryptionSettingsService>();
     settingsSvc.LoadFromDiskIfExists();
+    if (canonicalServing && dbOpts.Storage.Provider.Equals("s3", StringComparison.OrdinalIgnoreCase)
+        && dbOpts.Volume.ChunkStorage != "auto")
+        throw new InvalidOperationException("Persisted settings require incompatible storage for canonical S3 serving.");
 
     // ジャーナル復旧: 前回クラッシュで未コミットになったエントリを警告ログ出力
     var journalService = initScope.ServiceProvider.GetRequiredService<JournalService>();
@@ -525,6 +610,8 @@ using (var initScope = app.Services.CreateAsyncScope())
         {
             if (await journalService.HasPendingAsync(volName))
             {
+                if (canonicalServing)
+                    throw new InvalidOperationException("Canonical serving requires a stopped pair with no pending volume journal.");
                 var pending = await journalService.RecoverAsync(volName);
                 journalLogger.LogWarning(
                     "ボリューム '{Volume}' に未コミットジャーナル {Count} 件を検出。前回クラッシュの可能性があります。",
@@ -545,8 +632,23 @@ using (var initScope = app.Services.CreateAsyncScope())
     }
     catch (Exception ex)
     {
+        if (canonicalServing)
+            throw new InvalidOperationException("Canonical serving journal readiness failed; preserve the admitted pair for stopped recovery.", ex);
         journalLogger.LogError(ex, "ジャーナル復旧に失敗しました。");
     }
+}
+
+// Every ordinary HTTP request (including auth, files, WebDAV, and
+// streaming) holds an in-process lease until its handler returns.
+if (canonicalRequests is not null)
+{
+    app.Lifetime.ApplicationStopping.Register(canonicalRequests.StopAccepting);
+    app.Use(async (context, next) =>
+    {
+        using var lease = canonicalRequests.TryEnter();
+        if (lease is null) { context.Response.StatusCode = StatusCodes.Status503ServiceUnavailable; return; }
+        await next();
+    });
 }
 
 // ---- CloudSqliteSync のシャットダウン処理は IHostedService.StopAsync で実行 ----
@@ -696,4 +798,40 @@ dav.MapMethods("{*path}", ["MKCOL"],
 
 app.MapDefaultEndpoints();
 
-app.Run();
+if (!canonicalServing)
+{
+    app.Run();
+}
+else
+{
+    // An incomplete startup/stop (including a forced host timeout or a
+    // lost acknowledgement) must never auto-clear either durable claim.
+    try
+    {
+        await app.StartAsync();
+        await app.WaitForShutdownAsync();
+        using var drainDeadline = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+        var ct = drainDeadline.Token;
+        await canonicalRequests!.StopAndDrainAsync(ct);
+        await v8WriterDrain.StopAndDrainAsync(ct);
+        foreach (var background in app.Services.GetServices<IHostedService>().OfType<BackgroundService>())
+        {
+            if (background.ExecuteTask is not { } task) continue;
+            if (!task.IsCompleted)
+            {
+                try { await task.WaitAsync(ct); }
+                catch (OperationCanceledException) when (task.IsCanceled && !ct.IsCancellationRequested) { }
+            }
+            if (!task.IsCompleted || task.IsFaulted)
+                throw new InvalidOperationException("A canonical hosted writer has not stopped cleanly.");
+        }
+        await app.Services.GetRequiredService<VolumeService>().DisposeAsync().AsTask().WaitAsync(ct);
+        if (!await canonicalAdmission!.ReleaseAsync(canonicalClaim!, canonicalStorage!, writersDrained: true, ct))
+            throw new InvalidOperationException("Canonical stopped writer release is incomplete; preserve the pair for recovery.");
+        app.Logger.LogInformation("CANONICAL_WRAP_RUNTIME_DRAIN_RELEASE");
+    }
+    finally
+    {
+        await app.DisposeAsync();
+    }
+}

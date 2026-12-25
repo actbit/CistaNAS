@@ -74,6 +74,12 @@ public sealed class VolumeHeader
     /// </summary>
     public string? VolumeId { get; set; }
 
+    // A matching DB marker is mandatory once the offline cutover has removed
+    // password wraps from this header. An older DB must not restore legacy authority.
+    public const string CanonicalServerPasswordWraps = "canonical-db-v1";
+    [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+    public string? ServerPasswordWrapAuthority { get; set; }
+
     /// <summary>
     /// 共有 E2EE の GroupKey epoch。0 = v1（共有なしの単独 E2EE、masterKey 直使用）、
     /// ≥ 1 = 共有 v2 モード（GroupKey + per-file DEK）。
@@ -360,6 +366,8 @@ public sealed class VolumeHeader
             CipherAlgorithm = cipherAlgorithm,
             KeySize = GetKeySize(cipherAlgorithm),
         };
+        // Assign identity at creation; existing volumes keep their original metadata until a controlled import.
+        header.EnsureVolumeId();
         header.AddUserWrap(username, password, master, kdf);
         return (header, master);
     }
