@@ -24,7 +24,8 @@ function Build-Package([bool]$Smoke, [bool]$Rebuild = $false) {
 function Assert-Package([bool]$Smoke) {
     $mode = if ($Smoke) { 'Debug/smoke' } else { 'Debug' }
     $relative = "$mode/net10.0-android/$RuntimeIdentifier"
-    $package = Join-Path $mobileRoot "bin/$relative/com.cistanas.mobile-Signed.apk"
+    $applicationId = if ($Smoke) { 'com.cistanas.mobile.smoke' } else { 'com.cistanas.mobile' }
+    $package = Join-Path $mobileRoot "bin/$relative/$applicationId-Signed.apk"
     $archive = [System.IO.Compression.ZipFile]::OpenRead($package)
     try {
         $hasFixture = $null -ne $archive.GetEntry('assets/viewer-video.enc')
@@ -33,6 +34,7 @@ function Assert-Package([bool]$Smoke) {
     }
     finally { $archive.Dispose() }
     [xml]$manifest = Get-Content (Join-Path $mobileRoot "obj/$relative/android/AndroidManifest.xml") -Raw
+    if ($manifest.manifest.package -ne $applicationId) { throw 'Unexpected application ID; smoke must not replace ordinary APK.' }
     $ns = 'http://schemas.android.com/apk/res/android'
     $hasSmoke = @($manifest.manifest.application.activity | Where-Object {
         $_.GetAttribute('name', $ns) -eq 'com.cistanas.mobile.StreamingSmokeActivity'

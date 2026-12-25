@@ -1,5 +1,5 @@
 Native adapters require an Android device or emulator (API 26+ for PDF).
-Ordinary APKs exclude the smoke Activity and its encrypted fixture. Release builds reject the test switch.
+Ordinary APKs exclude the smoke Activity and its encrypted fixtures. Debug smoke uses the separate application ID `com.cistanas.mobile.smoke` and cannot replace the ordinary APK. Release builds reject the test switch.
 Smoke APKs and intermediate packages use separate `bin/Debug/smoke` and `obj/Debug/smoke`
 directories so switching the test flag cannot leave fixture assets in the ordinary incremental APK.
 Run `./CistaNAS.Mobile/Testing/TestPackageIsolation.ps1` to build an ordinary APK, a smoke APK,
@@ -10,11 +10,20 @@ From the repository root with PowerShell 7, .NET Android and ffmpeg installed:
 ```powershell
 ./CistaNAS.Mobile/Testing/GenerateVideoFixture.ps1
 dotnet build CistaNAS.Mobile -p:RuntimeIdentifier=android-x64 -p:EmbedAssembliesIntoApk=true -p:EnableAndroidSmokeTests=true
-adb install -r CistaNAS.Mobile/bin/Debug/smoke/net10.0-android/android-x64/com.cistanas.mobile-Signed.apk
+adb install -r CistaNAS.Mobile/bin/Debug/smoke/net10.0-android/android-x64/com.cistanas.mobile.smoke-Signed.apk
 adb logcat -c
-adb shell am start -n com.cistanas.mobile/.StreamingSmokeActivity
+adb shell am start -n com.cistanas.mobile.smoke/com.cistanas.mobile.StreamingSmokeActivity
 adb logcat -s CistaNASSmoke
 ```
+
+For the V8 synthetic same-process repeat fixture, run on an approved isolated target:
+
+```powershell
+adb -s SERIAL shell am start -W -n com.cistanas.mobile.smoke/com.cistanas.mobile.StreamingSmokeActivity --ez v8-video true
+adb -s SERIAL logcat -d -s CistaNASSmoke:I AndroidRuntime:E
+```
+
+Require both first-frame/pause/seek/resume markers and `V8_NATIVE_REPEAT_PASS OPENS=2 ... SAME_PID=... CACHE_CLEAR`. This uses an independently generated pinned reader, not a signed HTTPS session or user data.
 
 To exercise the actual private viewer UI, use `am start -W -S` with `--es viewer pdf`,
 `--es viewer video` or `--es viewer audio` (this resets the test process between fixtures).
@@ -35,7 +44,7 @@ checks that failed playback disables controls, exercises PDF page-button orderin
 and closes the PDF viewer while holding its render lock to verify the UI does not wait.
 The render-lock simulation uses reflection only in this opt-in Debug test Activity.
 
-After testing, build without EnableAndroidSmokeTests and reinstall the ordinary APK from
+After testing, build without EnableAndroidSmokeTests and install the ordinary APK from
 `bin/Debug/net10.0-android/android-x64`. When upgrading from a version that did not isolate smoke
 outputs, use `-t:Rebuild` once to discard the old incremental package. Verify that
 the smoke Activity is absent, and start the resolved launcher Activity three times in succession.

@@ -8,6 +8,7 @@
     <Nullable>enable</Nullable>
     <SupportedOSPlatformVersion>24</SupportedOSPlatformVersion>
     <ApplicationId>com.cistanas.mobile</ApplicationId>
+    <ApplicationId Condition="'$(EnableAndroidSmokeTests)' == 'true'">com.cistanas.mobile.smoke</ApplicationId>
     <ApplicationVersion>1</ApplicationVersion>
     <ApplicationDisplayVersion>1.0.0</ApplicationDisplayVersion>
     <AndroidManifest>AndroidManifest.xml</AndroidManifest>
