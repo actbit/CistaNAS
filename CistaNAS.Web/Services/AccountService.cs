@@ -132,6 +132,10 @@ public sealed class AccountService(
             throw new InvalidOperationException(
                 $"ユーザー '{username}' がオーナーのボリュームが残っています: {string.Join(", ", ownedVolumes)}。削除または移管後に再度実行してください。");
 
+        if (volumeService.CanonicalWrapReadQualification
+            && await db.Set<ServerVolumePasswordWrapRecord>().AsNoTracking().AnyAsync(row => row.AccountId == user.Id))
+            throw new InvalidOperationException("正規鍵管理ボリュームの共有権限を解除してからユーザーを削除してください。");
+
         // グループから除去
         // ユーザー削除より先にメンバーシップを除去する。削除後のベストエフォート処理に
         // すると、失敗時に同名ユーザーを再作成した際、旧グループ経由でボリュームへ

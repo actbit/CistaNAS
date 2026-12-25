@@ -90,8 +90,21 @@ public sealed partial class VolumeService
             header.CatalogInitialized = true;
 
             Directory.CreateDirectory(VolumeDir(name));
-            await _metaStore.SaveAsync(name, header);
-            await CatalogStorage.InitializeEmptyAsync(_metaStore.Storage, name, e2ee: false);
+            try
+            {
+                if (_canonicalWrapReadQualification && shouldEncrypt)
+                    await CreateQualifiedCanonicalStorageAsync(name, header);
+                else
+                {
+                    await _metaStore.SaveAsync(name, header);
+                    await CatalogStorage.InitializeEmptyAsync(_metaStore.Storage, name, e2ee: false);
+                }
+            }
+            catch
+            {
+                if (masterKey is not null) CryptographicOperations.ZeroMemory(masterKey);
+                throw;
+            }
 
             if (chunkMode)
             {
@@ -247,8 +260,14 @@ public sealed partial class VolumeService
         return UnderMountGateAsync(async () =>
         {
             VolumeHeader? existingHeader = null;
+            ServerVolumePasswordWrapLifecycle.Retirement? retirement = null;
+            using var canonicalLock = _canonicalWrapReadQualification
+                ? await _metaStore.Storage.AcquireLockAsync("canonical-wrap-qualification") : null;
+            if (_canonicalWrapReadQualification)
+                (retirement, existingHeader) = await BeginQualifiedRetirementAsync(name, username, isAdmin);
             // 認可: username が指定されている場合はオーナーまたは admin に限定
-            if (username is not null && !isAdmin)
+            if (retirement is not null) { /* Exact stable owner already confirmed against DB. */ }
+            else if (username is not null && !isAdmin)
             {
                 existingHeader = await LoadHeaderOrThrowAsync(name);
                 if (existingHeader.OwnerUser != username)
@@ -261,7 +280,7 @@ public sealed partial class VolumeService
                 existingHeader = await LoadHeaderIfExistsAsync(name);
             }
             // 新規 I/O の受付を停止してから TryRemove（レースによる use-after-dispose 防止）
-            if (existingHeader?.ServerPasswordWrapAuthority is not null)
+            if (retirement is null && existingHeader?.ServerPasswordWrapAuthority is not null)
                 throw new VolumeException("正規鍵管理ボリュームの削除は未検証です。");
             if (existingHeader is { IsE2ee: true } && _dbCatalog is not null)
                 await _dbCatalog.RequireLegacyCatalogForDeletionAsync(name, existingHeader);
@@ -319,6 +338,14 @@ public sealed partial class VolumeService
                 e2eeFs.CleanupVolumeGates(name);
             }
             catch (Exception ex) { _logger.LogWarning(ex, "ボリューム '{Volume}' のリソース解放に失敗しました。", name); }
+
+            if (retirement is not null)
+            {
+                bool absent = !File.Exists(GetDataPath(name)) && !await _metaStore.ExistsAsync(name)
+                    && (await _metaStore.Storage.ListAsync(name + "/")).Count == 0;
+                await new ServerVolumePasswordWrapLifecycle(_scopeFactory)
+                    .CompleteRetiringAsync(retirement, absent, default);
+            }
         });
     }
 }

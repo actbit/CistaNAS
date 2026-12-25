@@ -60,7 +60,9 @@ internal sealed class ServerVolumePasswordPublisher(IServiceScopeFactory scopes)
             foreach (Guid[] batch in payloads.Keys.Chunk(128))
             {
                 int marked = await db.Set<ServerVolumePasswordWrapImportMarker>()
-                    .CountAsync(marker => batch.Contains(marker.VolumeId), ct);
+                    .CountAsync(marker => batch.Contains(marker.VolumeId)
+                        && marker.LifecycleState == ServerVolumePasswordWrapImportMarker.Active
+                        && marker.Revision != Guid.Empty && marker.VolumeName != null && marker.OwnerAccountId != null, ct);
                 if (marked != batch.Length) return Outcome.StaleSnapshot;
             }
 

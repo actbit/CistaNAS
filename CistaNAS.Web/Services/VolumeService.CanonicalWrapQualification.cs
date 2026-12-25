@@ -128,4 +128,83 @@ public sealed partial class VolumeService
         finally { if (encoded is not null) CryptographicOperations.ZeroMemory(encoded); }
         RefreshMountedHeader(name, await LoadHeaderOrThrowAsync(name));
     }
+
+    private async Task CreateQualifiedCanonicalStorageAsync(string name, VolumeHeader header)
+    {
+        using var storageLock = await _metaStore.Storage.AcquireLockAsync("canonical-wrap-qualification");
+        await using var scope = _scopeFactory.CreateAsyncScope();
+        var accounts = scope.ServiceProvider.GetRequiredService<UserManager<ApplicationUser>>();
+        if (await _metaStore.ExistsAsync(name))
+            throw new VolumeException("ボリュームが既に存在します。");
+        var plan = await ServerVolumePasswordWrapImportPlan.PlanAsync(accounts, [header], default);
+        var lifecycle = new ServerVolumePasswordWrapLifecycle(_scopeFactory);
+        Guid prepared = await lifecycle.PrepareBoundAsync(header, plan, default);
+        var effective = header.UserKeys;
+        header.ServerPasswordWrapAuthority = VolumeHeader.CanonicalServerPasswordWraps;
+        header.UserKeys = effective.Where(p => p.Value.WrapType == "ecdh")
+            .ToDictionary(p => p.Key, p => p.Value, StringComparer.Ordinal);
+        await _metaStore.SaveAsync(name, header);
+        await CistaNAS.Web.Storage.CatalogStorage.InitializeEmptyAsync(_metaStore.Storage, name, e2ee: false);
+        var persisted = await _metaStore.LoadAsync(name)
+            ?? throw new InvalidDataException("The prepared canonical header did not persist.");
+        byte[] catalog = await _metaStore.Storage.ReadAsync($"{name}/catalog.json")
+            ?? throw new InvalidDataException("The prepared canonical catalog did not persist.");
+        using var json = JsonDocument.Parse(catalog);
+        if (!persisted.CatalogInitialized || !json.RootElement.TryGetProperty("Files", out var files)
+            || files.ValueKind != JsonValueKind.Object || files.EnumerateObject().Any())
+            throw new InvalidDataException("The prepared canonical empty catalog differs.");
+        await lifecycle.ActivatePreparedAsync(persisted, prepared, default);
+        // Only the in-memory mounted header may retain projected password wraps.
+        header.UserKeys = effective;
+    }
+
+    private async Task<(ServerVolumePasswordWrapLifecycle.Retirement? Retirement, VolumeHeader? Raw)>
+        BeginQualifiedRetirementAsync(string name, string? username, bool isAdmin)
+    {
+        var raw = await _metaStore.LoadAsync(name);
+        await using var scope = _scopeFactory.CreateAsyncScope();
+        var accounts = scope.ServiceProvider.GetRequiredService<UserManager<ApplicationUser>>();
+        var user = username is null ? null : await accounts.FindByNameAsync(username);
+        string ownerId = user?.UserName == username && !isAdmin ? user?.Id ?? "" : "";
+        var lifecycle = new ServerVolumePasswordWrapLifecycle(_scopeFactory);
+        if (raw?.ServerPasswordWrapAuthority is not null)
+        {
+            if (string.IsNullOrEmpty(ownerId) || raw.OwnerUser != username)
+                throw new VolumeException("正規鍵管理ボリュームは所有者だけが削除できます。");
+            var retirement = await lifecycle.BeginRetiringAsync(raw, ownerId, default);
+            return (retirement, raw);
+        }
+        // A resumed deletion is allowed only by the same stable owner and
+        // only if the original raw header is absent.
+        var resumed = await lifecycle.ReadRetiringAsync(name, ownerId, default);
+        if (resumed is not null && raw is not null)
+            throw new InvalidDataException("A retiring canonical name has an unrelated raw header.");
+        return (resumed, raw);
+    }
+
+    private async Task SaveQualifiedHeaderMetadataAsync(string name, VolumeHeader effective)
+    {
+        if (effective.ServerPasswordWrapAuthority is null)
+        {
+            await _metaStore.SaveAsync(name, effective);
+            return;
+        }
+        if (!_canonicalWrapReadQualification)
+            throw new VolumeException("正規鍵管理のメタデータ更新は未検証です。");
+        using var storageLock = await _metaStore.Storage.AcquireLockAsync("canonical-wrap-qualification");
+        var current = await _metaStore.LoadAsync(name);
+        if (current is null || current.VolumeId != effective.VolumeId
+            || current.ServerPasswordWrapAuthority != effective.ServerPasswordWrapAuthority)
+            throw new InvalidDataException("The canonical metadata identity changed.");
+        var wraps = effective.UserKeys;
+        effective.UserKeys = wraps.Where(pair => pair.Value.WrapType == "ecdh")
+            .ToDictionary(pair => pair.Key, pair => pair.Value, StringComparer.Ordinal);
+        try
+        {
+            _ = await new ServerVolumePasswordWrapAuthority(_scopeFactory).ReadCanonicalVolumeAsync(effective, default)
+                ?? throw new InvalidDataException("The canonical metadata authority disappeared.");
+            await _metaStore.SaveAsync(name, effective);
+        }
+        finally { effective.UserKeys = wraps; }
+    }
 }

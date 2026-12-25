@@ -111,7 +111,7 @@ jobs:
           if (-not (Select-String -Path artifacts/test-results/windows.trx -SimpleMatch 'V8_DOKAN_PRIVATE_SEQUENTIAL_MANAGED_SHA BYTES=5242899')) {
             throw 'Managed Dokan sequential fixture did not execute.'
           }
-          if (-not (Select-String -Path artifacts/test-results/windows.trx -SimpleMatch 'CANONICAL_WRAP_SQLITE_REAL_VOLUME_REOPEN VOLUMES=2 FILES=4 FULL_SHA OLD_REJECTED INDEPENDENT_PAIR ACCOUNT_ENTRY LEGACY_MIX_REFUSED GRANT_REVOKE')) {
+          if (-not (Select-String -Path artifacts/test-results/windows.trx -SimpleMatch 'CANONICAL_WRAP_SQLITE_REAL_VOLUME_REOPEN VOLUMES=2 FILES=4 FULL_SHA OLD_REJECTED INDEPENDENT_PAIR ACCOUNT_ENTRY LEGACY_MIX_REFUSED GRANT_REVOKE CREATE_RETIRE_REPLAY')) {
             throw 'Canonical SQLIte real volume reopen fixture did not execute.'
           }
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
@@ -624,7 +624,7 @@ jobs:
           dotnet test CistaNAS.StorageTests/CistaNAS.StorageTests.csproj --no-build \
             --filter "FullyQualifiedName=CistaNAS.StorageTests.ServerVolumeCanonicalPostgreSqlSeaweedQualificationTests.RealPostgreSqlSeaweedPairReopensWithPublishedPassword" \
             --logger 'console;verbosity=normal' --logger 'trx;LogFileName=canonical-wrap-pg-seaweed.trx' --results-directory artifacts/test-results
-          grep -F 'CANONICAL_WRAP_PG_SEAWEED_REAL_VOLUME_REOPEN VOLUMES=2 FILES=4 FULL_SHA OLD_REJECTED INDEPENDENT_PAIR ACCOUNT_ENTRY LEGACY_MIX_REFUSED GRANT_REVOKE' artifacts/test-results/canonical-wrap-pg-seaweed.trx
+          grep -F 'CANONICAL_WRAP_PG_SEAWEED_REAL_VOLUME_REOPEN VOLUMES=2 FILES=4 FULL_SHA OLD_REJECTED INDEPENDENT_PAIR ACCOUNT_ENTRY LEGACY_MIX_REFUSED GRANT_REVOKE CREATE_RETIRE_REPLAY' artifacts/test-results/canonical-wrap-pg-seaweed.trx
       - name: Container diagnostics
         if: failure()
         run: docker ps --all

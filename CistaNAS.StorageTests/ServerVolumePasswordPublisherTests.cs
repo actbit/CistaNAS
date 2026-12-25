@@ -89,6 +89,7 @@ public sealed class ServerVolumePasswordPublisherTests
                 await db.Database.MigrateAsync();
                 Assert.False(db.Database.HasPendingModelChanges());
                 var applied = await db.Database.GetAppliedMigrationsAsync();
+                Assert.Contains(postgres is null ? "20261225043000_BindCanonicalServerVolumeLifecycle" : "20261225043001_BindCanonicalServerVolumeLifecycle", applied);
                 Assert.Contains(postgres is null ? "20261225040100_StoreServerVolumePasswordWraps" : "20261225040101_StoreServerVolumePasswordWraps", applied);
                 Assert.Contains(postgres is null ? "20261225040200_TrackServerVolumePasswordWrapImports" : "20261225040201_TrackServerVolumePasswordWrapImports", applied);
                 var identity = setup.ServiceProvider.GetRequiredService<UserManager<ApplicationUser>>();
@@ -120,7 +121,11 @@ public sealed class ServerVolumePasswordPublisherTests
             await using (var import = container.CreateAsyncScope())
             {
                 var db = import.ServiceProvider.GetRequiredService<AppDbContext>();
-                db.AddRange(volumeIds.Select(volumeId => new ServerVolumePasswordWrapImportMarker { VolumeId = volumeId }));
+                db.AddRange(volumeIds.Select((volumeId, index) => new ServerVolumePasswordWrapImportMarker
+                {
+                    VolumeId = volumeId, VolumeName = "fixture-" + index, OwnerAccountId = id,
+                    LifecycleState = ServerVolumePasswordWrapImportMarker.Active, Revision = Guid.NewGuid()
+                }));
                 await db.SaveChangesAsync();
             }
 

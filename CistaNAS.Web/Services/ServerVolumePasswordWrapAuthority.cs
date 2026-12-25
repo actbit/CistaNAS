@@ -55,15 +55,17 @@ internal sealed class ServerVolumePasswordWrapAuthority(IServiceScopeFactory sco
         var db = scope.ServiceProvider.GetRequiredService<AppDbContext>();
         // Marker, membership and account names belong to the same DB snapshot.
         await using var tx = await db.Database.BeginTransactionAsync(IsolationLevel.Serializable, ct);
-        bool marked = await db.Set<ServerVolumePasswordWrapImportMarker>().AsNoTracking()
-            .AnyAsync(m => m.VolumeId == volumeId, ct);
-        if (!marked && !declared)
+        var marker = await db.Set<ServerVolumePasswordWrapImportMarker>().AsNoTracking()
+            .SingleOrDefaultAsync(m => m.VolumeId == volumeId, ct);
+        if (marker is null && !declared)
         {
             if (await db.Set<ServerVolumePasswordWrapRecord>().AsNoTracking().AnyAsync(r => r.VolumeId == volumeId, ct))
                 throw new InvalidDataException("An orphan canonical password-wrap record requires recovery.");
             return null;
         }
-        if (!marked || header.ServerPasswordWrapAuthority != VolumeHeader.CanonicalServerPasswordWraps
+        if (marker is null || marker.LifecycleState != ServerVolumePasswordWrapImportMarker.Active
+            || marker.Revision == Guid.Empty || marker.VolumeName != header.Name || string.IsNullOrWhiteSpace(marker.OwnerAccountId)
+            || header.ServerPasswordWrapAuthority != VolumeHeader.CanonicalServerPasswordWraps
             || !header.Encrypted || header.IsE2ee || header.EncryptionMode != "server" || header.StorageMode != "chunk"
             || string.IsNullOrWhiteSpace(header.OwnerUser)
             || header.UserKeys.Any(pair => pair.Value.WrapType != "ecdh"))
@@ -85,7 +87,7 @@ internal sealed class ServerVolumePasswordWrapAuthority(IServiceScopeFactory sco
                     ServerVolumePasswordWrapPreparation.ReadCurrent(row.wrap.EncodedWrap, row.UserName).UserKeys[row.UserName]))
                 throw new InvalidDataException("Canonical password-wrap membership does not match exact accounts.");
         }
-        if (!result.ContainsKey(header.OwnerUser))
+        if (!rows.Any(row => row.UserName == header.OwnerUser && row.wrap.AccountId == marker.OwnerAccountId))
             throw new InvalidDataException("The canonical volume owner has no password wrap.");
         return result;
     }

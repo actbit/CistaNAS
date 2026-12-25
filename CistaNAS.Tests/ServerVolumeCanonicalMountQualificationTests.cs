@@ -24,6 +24,7 @@ public sealed class ServerVolumeCanonicalMountQualificationTests
         string providerName)
     {
         const string user = "canonical-fixture", oldPassword = "fixture-old9!", newPassword = "fixture-new9!";
+        const string blocker = "legacy-wrap-blocker";
         string[] names = ["wrap-a", "wrap-b"];
         var files = names.Select((volume, i) => (
             Volume: volume,
@@ -52,6 +53,8 @@ public sealed class ServerVolumeCanonicalMountQualificationTests
                     await AssertFilesAsync(service, row.Volume, row.Content);
                     await volumes.LockAsync(row.Volume, user);
                 }
+                await volumes.CreateAsync(blocker, user, oldPassword, encrypted: true);
+                await volumes.LockAsync(blocker, user);
             }
 
             // Stopped isolated fixture, not a runtime import entry point. The
@@ -69,11 +72,15 @@ public sealed class ServerVolumeCanonicalMountQualificationTests
                 Assert.Equal(2, plan.Count);
                 await new ServerVolumePasswordWrapImportWriter(provider.GetRequiredService<IServiceScopeFactory>())
                     .ImportAsync(plan, default);
+                var lifecycle = new ServerVolumePasswordWrapLifecycle(provider.GetRequiredService<IServiceScopeFactory>());
                 foreach (var header in headers)
                 {
+                    Guid prepared = await lifecycle.BindPreparedAsync(header, default);
                     header.ServerPasswordWrapAuthority = VolumeHeader.CanonicalServerPasswordWraps;
                     header.UserKeys.Clear();
                     await metadata.SaveAsync(header.Name, header);
+                    var persisted = Assert.IsType<VolumeHeader>(await metadata.LoadAsync(header.Name));
+                    await lifecycle.ActivatePreparedAsync(persisted, prepared, default);
                 }
                 await Assert.ThrowsAsync<VolumeException>(() =>
                     provider.GetRequiredService<VolumeService>().MountAsync(names[0], user, oldPassword));
@@ -103,6 +110,10 @@ public sealed class ServerVolumeCanonicalMountQualificationTests
                 await volumes.MountAsync(names[0], "canonical-guest", "fixture-guest9!");
                 await AssertFilesAsync(service, names[0], files[0].Content);
                 await volumes.LockAsync(names[0], user);
+                await volumes.SetUserQuotaAsync(names[0], user, "canonical-guest", 1024 * 1024);
+                var quotaRaw = Assert.IsType<VolumeHeader>(await provider.GetRequiredService<VolumeMetadataStore>().LoadAsync(names[0]));
+                Assert.Equal(1024L * 1024, quotaRaw.UserQuotas["canonical-guest"]);
+                Assert.Empty(quotaRaw.UserKeys);
                 await volumes.RevokeAccessAsync(names[0], user, "canonical-guest");
                 await Assert.ThrowsAsync<VolumeException>(() => volumes.MountAsync(names[0], "canonical-guest", "fixture-guest9!"));
                 var accounts = scope.ServiceProvider.GetRequiredService<UserManager<ApplicationUser>>();
@@ -120,14 +131,40 @@ public sealed class ServerVolumeCanonicalMountQualificationTests
                 // The actual account service refuses a partial legacy/canonical
                 // mixture without changing Identity or either wrapped key.
                 var auth = scope.ServiceProvider.GetRequiredService<AuthService>();
-                const string blocker = "legacy-wrap-blocker";
-                await volumes.CreateAsync(blocker, user, oldPassword, encrypted: true);
-                await volumes.LockAsync(blocker, user);
                 Assert.False(await auth.ChangePasswordAsync(user, oldPassword, newPassword));
                 Assert.True(await accounts.CheckPasswordAsync(account, oldPassword));
                 Assert.False(await accounts.CheckPasswordAsync(account, newPassword));
                 await volumes.DeleteVolumeAsync(blocker, user);
                 Assert.True(await auth.ChangePasswordAsync(user, oldPassword, newPassword));
+
+                // New canonical volume through the actual create/write and
+                // delete entry points. Simulate a stopped retirement before
+                // deletion, then resume without losing the identity tombstone.
+                const string created = "canonical-created-fixture";
+                await volumes.CreateAsync(created, user, newPassword, encrypted: true);
+                byte[] extra = Bytes(131109, 888);
+                using (var source = new MemoryStream(extra, writable: false))
+                    await service.UploadAsync(created, "fixture-0.bin", source, source.Length);
+                await volumes.LockAsync(created, user);
+                await volumes.MountAsync(created, user, newPassword);
+                await AssertFilesAsync(service, created, [extra]);
+                await volumes.LockAsync(created, user);
+                var metadata = provider.GetRequiredService<VolumeMetadataStore>();
+                var rawCreated = Assert.IsType<VolumeHeader>(await metadata.LoadAsync(created));
+                Assert.Empty(rawCreated.UserKeys);
+                Guid createdId = Guid.Parse(rawCreated.VolumeId!);
+                var lifecycle = new ServerVolumePasswordWrapLifecycle(provider.GetRequiredService<IServiceScopeFactory>());
+                var retiring = await lifecycle.BeginRetiringAsync(rawCreated, account.Id, default);
+                await Assert.ThrowsAsync<InvalidDataException>(() => lifecycle.CompleteRetiringAsync(retiring, false, default));
+                await Assert.ThrowsAsync<InvalidDataException>(() => volumes.MountAsync(created, user, newPassword));
+                Assert.True(await metadata.ExistsAsync(created));
+                await volumes.DeleteVolumeAsync(created, user);
+                Assert.False(await metadata.ExistsAsync(created));
+                var tombstone = await db.Set<ServerVolumePasswordWrapImportMarker>().AsNoTracking()
+                    .SingleAsync(m => m.VolumeId == createdId);
+                Assert.Equal(ServerVolumePasswordWrapImportMarker.Retired, tombstone.LifecycleState);
+                Assert.Empty(await db.Set<ServerVolumePasswordWrapRecord>().AsNoTracking()
+                    .Where(r => r.VolumeId == createdId).ToArrayAsync());
             }
 
             // All fixture writers and DB contexts are stopped before this independently
@@ -155,7 +192,7 @@ public sealed class ServerVolumeCanonicalMountQualificationTests
                     await volumes.LockAsync(row.Volume, user);
                 }
             }
-            Console.WriteLine($"CANONICAL_WRAP_{providerName}_REAL_VOLUME_REOPEN VOLUMES=2 FILES=4 FULL_SHA OLD_REJECTED INDEPENDENT_PAIR ACCOUNT_ENTRY LEGACY_MIX_REFUSED GRANT_REVOKE");
+            Console.WriteLine($"CANONICAL_WRAP_{providerName}_REAL_VOLUME_REOPEN VOLUMES=2 FILES=4 FULL_SHA OLD_REJECTED INDEPENDENT_PAIR ACCOUNT_ENTRY LEGACY_MIX_REFUSED GRANT_REVOKE CREATE_RETIRE_REPLAY");
         }
         finally
         {

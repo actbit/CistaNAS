@@ -52,6 +52,7 @@ public sealed class ServerVolumePasswordWrapAuthorityTests
         await using var setup = root.CreateAsyncScope();
         var ctx = setup.ServiceProvider.GetRequiredService<AppDbContext>();
         await ctx.Database.EnsureCreatedAsync();
+        await ServerVolumePasswordWrapLifecycle.RequireOrdinaryStartupEmptyAsync(ctx, default);
         var accounts = setup.ServiceProvider.GetRequiredService<UserManager<ApplicationUser>>();
         const string user = "canonical-fixture", pass = "Fixture-only9!";
         var account = new ApplicationUser { UserName = user };
@@ -62,7 +63,7 @@ public sealed class ServerVolumePasswordWrapAuthorityTests
         try
         {
             var header = new VolumeHeader { EncryptionMode = "server", Encrypted = true,
-                StorageMode = "chunk", OwnerUser = user, VolumeId = volume.ToString("N") };
+                StorageMode = "chunk", OwnerUser = user, VolumeId = volume.ToString("N"), Name = "canonical-fixture-volume" };
             header.AddUserWrap(user, pass, masterKey, KdfSpec.LegacyPbkdf2(1000));
             Assert.Null(await authority.ReadCanonicalVolumeAsync(header, default));
             await importer.ImportAsync([new ServerVolumePasswordWrapRecord
@@ -73,9 +74,16 @@ public sealed class ServerVolumePasswordWrapAuthorityTests
 
             // A crash across cutover or an older database is not a legacy fallback.
             await Assert.ThrowsAsync<InvalidDataException>(() => authority.ReadCanonicalVolumeAsync(header, default));
+            await Assert.ThrowsAsync<InvalidOperationException>(() =>
+                ServerVolumePasswordWrapLifecycle.RequireOrdinaryStartupEmptyAsync(ctx, default));
+            var lifecycle = new ServerVolumePasswordWrapLifecycle(scopes);
+            Guid prepared = await lifecycle.BindPreparedAsync(header, default);
             header.ServerPasswordWrapAuthority = VolumeHeader.CanonicalServerPasswordWraps;
             await Assert.ThrowsAsync<InvalidDataException>(() => authority.ReadCanonicalVolumeAsync(header, default));
             header.UserKeys.Clear();
+            await Assert.ThrowsAsync<InvalidDataException>(() => authority.ReadCanonicalVolumeAsync(header, default));
+            await Assert.ThrowsAsync<InvalidDataException>(() => lifecycle.ActivatePreparedAsync(header, Guid.NewGuid(), default));
+            await lifecycle.ActivatePreparedAsync(header, prepared, default);
             var canonical = Assert.IsAssignableFrom<IReadOnlyDictionary<string, VolumeHeader.UserWrappedKey>>(
                 await authority.ReadCanonicalVolumeAsync(header, default));
             Assert.Single(canonical);

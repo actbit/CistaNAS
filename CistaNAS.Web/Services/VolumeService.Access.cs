@@ -231,7 +231,7 @@ public sealed partial class VolumeService
                 throw new VolumeException($"グループ '{groupName}' が見つかりません。");
 
             header.AuthorizedGroups.Add(groupName);
-            await _metaStore.SaveAsync(volumeName, header);
+            await SaveQualifiedHeaderMetadataAsync(volumeName, header);
             RefreshMountedHeader(volumeName, header);
         });
     }
@@ -246,7 +246,7 @@ public sealed partial class VolumeService
             if (!header.AuthorizedGroups.Remove(groupName))
                 throw new VolumeException($"グループ '{groupName}' はこのボリュームにアクセス権がありません。");
 
-            await _metaStore.SaveAsync(volumeName, header);
+            await SaveQualifiedHeaderMetadataAsync(volumeName, header);
             RefreshMountedHeader(volumeName, header);
         });
     }
@@ -264,7 +264,7 @@ public sealed partial class VolumeService
                 if (header is null) continue;
                 if (header.AuthorizedGroups.Remove(groupName))
                 {
-                    await _metaStore.SaveAsync(name, header);
+                    await SaveQualifiedHeaderMetadataAsync(name, header);
                     RefreshMountedHeader(name, header);
                 }
             }
@@ -285,7 +285,7 @@ public sealed partial class VolumeService
             if (header.OwnerUser != requesterUsername)
                 throw new VolumeException("オーナーのみがクオータを設定できます。");
             header.UserQuotas[targetUsername] = maxBytes;
-            await _metaStore.SaveAsync(volumeName, header);
+            await SaveQualifiedHeaderMetadataAsync(volumeName, header);
 
             // マウント済みの場合、RefreshMountedHeader で全体を置換して
             // 他のスレッドからの読み取りとの競合を防ぐ

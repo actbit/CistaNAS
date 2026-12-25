@@ -23,7 +23,8 @@ internal sealed class ServerVolumePasswordWrapMembership(IServiceScopeFactory sc
         await using var scope = scopes.CreateAsyncScope();
         var db = scope.ServiceProvider.GetRequiredService<AppDbContext>();
         await using var tx = await db.Database.BeginTransactionAsync(IsolationLevel.Serializable, ct);
-        if (!await db.Set<ServerVolumePasswordWrapImportMarker>().AsNoTracking().AnyAsync(m => m.VolumeId == volumeId, ct)
+        if (!await db.Set<ServerVolumePasswordWrapImportMarker>().AsNoTracking().AnyAsync(m => m.VolumeId == volumeId && m.LifecycleState == ServerVolumePasswordWrapImportMarker.Active
+                && m.OwnerAccountId == ownerId && m.Revision != Guid.Empty && m.VolumeName != null, ct)
             || !await db.Users.AsNoTracking().AnyAsync(u => u.Id == targetId && u.UserName == targetUsername, ct))
             return false;
         var rows = db.Set<ServerVolumePasswordWrapRecord>().Where(r => r.VolumeId == volumeId);

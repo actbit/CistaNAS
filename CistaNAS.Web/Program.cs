@@ -404,6 +404,9 @@ using (var initScope = app.Services.CreateAsyncScope())
     // EnsureCreated 由来のレガシー DB は InitialCreate をベースライン登録してから差分を適用
     var dbLogger = initScope.ServiceProvider.GetRequiredService<ILoggerFactory>().CreateLogger("DatabaseInitializer");
     await DatabaseInitializer.InitializeAsync(db, dbLogger);
+    // Until canonical lifecycle activation is qualified, never serve old
+    // volume.json credentials from a DB that has canonical history.
+    await ServerVolumePasswordWrapLifecycle.RequireOrdinaryStartupEmptyAsync(db, CancellationToken.None);
     await catalogRouter.ValidateServingConfigurationAsync(CancellationToken.None);
 
     if (builder.Configuration["e2ee-catalog-record-rehearsal-cutover"] is { } cutoverVolume)
