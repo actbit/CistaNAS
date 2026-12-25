@@ -47,7 +47,11 @@ public sealed class V8SequentialCommittedStoreTests
     [V8SequentialCommittedSeaweedFact] public Task PostgreSqlSeaweedNamedAtomicSwitchAndRestore() =>
         VerifyAsync(true, named: true, seaweed: true);
 
-    private static async Task VerifyAsync(bool pg, bool named = false, bool seaweed = false)
+    [Fact] public Task SqliteNamedDifferentialReferencesAndAtomicRestore() => VerifyAsync(false, named: true, differential: true);
+    [V8SequentialCommittedSeaweedFact] public Task PostgreSqlSeaweedNamedDifferentialReferencesAndAtomicRestore() =>
+        VerifyAsync(true, named: true, seaweed: true, differential: true);
+
+    private static async Task VerifyAsync(bool pg, bool named = false, bool seaweed = false, bool differential = false)
     {
         const string owner = "qa-sequential-store-owner";
         var root = Directory.CreateTempSubdirectory("qa-v8-sequential-commit-");
@@ -69,6 +73,7 @@ public sealed class V8SequentialCommittedStoreTests
             await using (var setup = Open())
             {
                 await setup.Database.MigrateAsync();
+                Assert.False(setup.Database.HasPendingModelChanges());
                 setup.Users.Add(new() { Id = owner, UserName = owner, NormalizedUserName = owner.ToUpperInvariant() });
                 await setup.SaveChangesAsync();
                 setup.ChangeTracker.Clear();
@@ -168,7 +173,118 @@ public sealed class V8SequentialCommittedStoreTests
             Assert.Equal(SHA256.HashData(expected), sha);
             Console.WriteLine($"V8_SEQ_{(named ? "NAMED" : "COMMITTED")}_{(pg ? "PG" : "SQLITE")}_RESTORED_FULL_SHA {Convert.ToHexString(sha)}");
 
-            if (named)
+            if (differential)
+            {
+                // Keep four immutable G2 objects, modify one existing chunk,
+                // and extend through the old 16 MiB logical wire ceiling.
+                const long finalLength = 17L * 1024 * 1024 + 37;
+                int size = V8DeltaSavePreparation.ChunkBytes;
+                int count = V8DeltaSavePreparation.ChunkCount(finalLength);
+                int[] changed = new[] { 1 }.Concat(Enumerable.Range(5, count - 5)).ToArray();
+                byte[] Pattern(int ordinal, int length)
+                {
+                    byte[] bytes = new byte[length];
+                    long start = (long)ordinal * size;
+                    for (int i = 0; i < bytes.Length; i++)
+                        bytes[i] = unchecked((byte)((start + i) * 53 + 11));
+                    if (ordinal == 1) bytes.AsSpan(13, 4).Fill(0xa5);
+                    return bytes;
+                }
+                using var draft = await V8DeltaSavePreparation.PrepareAsync(layout, request.SaveId, Guid.NewGuid(),
+                    finalLength, changed, (ordinal, length, _) => ValueTask.FromResult(Pattern(ordinal, length)),
+                    group, pin, communication, enrollment.Salt, 1, login.Token);
+                Assert.Equal(4, draft.Intent.Chunks.Count(c => !c.Changed));
+                Assert.Equal(14, draft.Intent.Chunks.Count(c => c.Changed));
+                Assert.Equal(1, draft.Intent.Chunks[1].Revision);
+                Assert.Equal(1, draft.Intent.Chunks[5].Revision);
+                Assert.Equal(0, draft.Intent.Chunks[6].Revision);
+                Assert.True(draft.Intent.Length > V8SequentialSavePreparation.MaxPlainLength);
+                Assert.Equal(layout.FileDek.EncodedEnvelope, draft.Intent.Dek.EncodedEnvelope);
+
+                // Abort the final transaction after all immutable objects have
+                // been staged. Its admission is retained, but no descriptor,
+                // visible generation, revision increment or receipt may leak.
+                var failFinalize = new RejectDeltaFinalize();
+                await using (var failing = Open(interceptor: failFinalize))
+                    await Assert.ThrowsAsync<DoNotCommitFixture>(() =>
+                        new V8DeltaCommittedStore(failing, storage, pin).StageAndPublishAsync(draft, login.Token));
+                await using (var beforeCommit = Open())
+                {
+                    Assert.Equal(2L, (await beforeCommit.V8VolumeAuthorities.AsNoTracking().SingleAsync()).CatalogRevision);
+                    Assert.Equal(2, await beforeCommit.Set<V8SaveOperationReceipt>().CountAsync());
+                    Assert.False((await beforeCommit.Set<V8DeltaAdmissionRecord>().AsNoTracking().SingleAsync()).Committed);
+                    Assert.NotNull(await new V8SequentialCommittedReadService(beforeCommit).DescribeNamedOwnAsync(request.Target, pin));
+                    Assert.Null(await new V8DeltaCommittedStore(beforeCommit, storage, pin).DescribeOwnAsync(draft.Intent.Target));
+                    await Assert.ThrowsAsync<InvalidDataException>(() => V8PairedSnapshotVerifier.VerifySignedNamespaceAsync(
+                        beforeCommit, storage, new(scope.DeploymentId, scope.VolumeId, 1, 2), pin));
+                }
+
+                // Retry the SAME operation and already staged ciphertext, then
+                // replay the completed receipt without advancing it again.
+                var keysBeforeRetry = (await storage.ListAsync()).OrderBy(k => k, StringComparer.Ordinal).ToArray();
+                await using (var retry = Open())
+                {
+                    var service = new V8DeltaCommittedStore(retry, storage, pin);
+                    Assert.Equal(draft.Intent.Target, await service.StageAndPublishAsync(draft, login.Token));
+                    Assert.Equal(draft.Intent.Target, await service.StageAndPublishAsync(draft, login.Token));
+                }
+                Assert.Equal(keysBeforeRetry, (await storage.ListAsync()).OrderBy(k => k, StringComparer.Ordinal));
+                await using var committedDb = Open();
+                Assert.Equal(3L, (await committedDb.V8VolumeAuthorities.AsNoTracking().SingleAsync()).CatalogRevision);
+                Assert.Equal(3, await committedDb.Set<V8SaveOperationReceipt>().CountAsync());
+                var anchor = await committedDb.Set<V8DeltaAdmissionRecord>().AsNoTracking().SingleAsync();
+                Assert.True(anchor.Committed);
+                Assert.Equal(draft.Intent.SaveId, anchor.SaveId);
+                var rows = await committedDb.Set<V8DeltaChunkRecord>().AsNoTracking().OrderBy(r => r.Ordinal).ToArrayAsync();
+                Assert.Equal(count, rows.Length);
+                Assert.All(rows.Where(r => r.OriginKind == 1), r => Assert.Equal(request.SaveId, r.OriginSaveId));
+                Assert.All(rows.Where(r => r.OriginKind == 2), r => Assert.Equal(draft.Intent.SaveId, r.OriginSaveId));
+
+                var sourceStore = new V8DeltaCommittedStore(committedDb, storage, pin);
+                var current = Assert.IsType<V8DeltaCommitted>(await sourceStore.DescribeOwnAsync(draft.Intent.Target));
+                Assert.Null(await sourceStore.ReadOwnChunkAsync(draft.Intent.Target, 1, 0));
+                byte[] changedRead = Assert.IsType<byte[]>(await sourceStore.ReadOwnChunkAsync(draft.Intent.Target, 1, 1));
+                Assert.Equal(draft.Intent.Chunks[1].CiphertextSha256, Convert.ToHexString(SHA256.HashData(changedRead)));
+                Assert.Null(await sourceStore.DescribeOwnAsync(request.Target));
+                Assert.Equal(V8AtomicNamedCreate.Digest(await VerifyListedNameAsync(afterPair, afterObjects, 2)),
+                    V8AtomicNamedCreate.Digest(await VerifyListedNameAsync(committedDb, storage, 3)));
+
+                await RestoreCopyAsync("delta");
+                var finalObjects = new LocalStorageProvider(Path.Combine(root.FullName, "restore-delta-objects"), enableImmutableCreate: true);
+                // Exercise the real signed paired inventory/copy, not a
+                // synthetic list of object keys supplied by the test.
+                var copied = await V8PairedSnapshotVerifier.CopyVerifiedSignedNamespaceAsync(committedDb, storage,
+                    finalObjects, new(scope.DeploymentId, scope.VolumeId, 1, 3), pin, login.Token);
+                Assert.Equal(count, copied.Objects);
+                await using var finalPair = Open(phase: "delta");
+                var report = await V8PairedSnapshotVerifier.VerifySignedNamespaceAsync(finalPair, finalObjects,
+                    new(scope.DeploymentId, scope.VolumeId, 1, 3), pin);
+                Assert.Equal(count, report.Objects);
+                Assert.Equal(copied.ReferencedCiphertextSetSha256, report.ReferencedCiphertextSetSha256);
+                var restored = Assert.IsType<V8DeltaCommitted>(
+                    await new V8DeltaCommittedStore(finalPair, finalObjects, pin).DescribeOwnAsync(draft.Intent.Target));
+                byte[] finalVerified = Assert.IsType<byte[]>(V8ConferredFileVerification.VerifyMetadata(
+                    draft.Intent.Target, pin, enrollment.Card, restored.Intent.OwnerProof, restored.Intent.EncryptedMetadata));
+                var finalLayout = V8ReadManifestCommitment.OpenVerifiedLayout(draft.Intent.Target, finalVerified,
+                    restored.Intent.Dek, group, restored.Objects.Select(c => new V8PinnedChunkMetadata(c.Ordinal, c.Revision, c.Sha256)).ToArray());
+                byte[] finalSha = await ReadShaAsync(finalLayout, ordinal => restored.Objects[ordinal].Key, finalObjects);
+                using var expectedSha = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+                for (int ordinal = 0; ordinal < count; ordinal++)
+                    expectedSha.AppendData(Pattern(ordinal, V8DeltaSavePreparation.PlainLength(finalLength, ordinal)));
+                Assert.Equal(expectedSha.GetHashAndReset(), finalSha);
+                Assert.Equal(sha, await ReadShaAsync(layout, ordinal => V8SequentialStagingService.ObjectKey(request, ordinal), afterObjects));
+                Assert.Equal(SHA256.HashData(old), await ReadShaAsync(oldLayout, ordinal => retainedOld.Key(scope, ordinal), beforeObjects));
+                Assert.Equal(keysBeforeRetry, (await storage.ListAsync()).OrderBy(k => k, StringComparer.Ordinal));
+                // Tamper only with the disposable independent restore. A valid
+                // signed manifest cannot be redirected to a different origin.
+                await finalPair.Set<V8DeltaChunkRecord>().Where(r => r.Ordinal == 0)
+                    .ExecuteUpdateAsync(u => u.SetProperty(r => r.OriginSaveId, Guid.NewGuid()));
+                Assert.Null(await new V8DeltaCommittedStore(finalPair, finalObjects, pin).DescribeOwnAsync(draft.Intent.Target));
+                await Assert.ThrowsAsync<InvalidDataException>(() => V8PairedSnapshotVerifier.VerifySignedNamespaceAsync(
+                    finalPair, finalObjects, new(scope.DeploymentId, scope.VolumeId, 1, 3), pin));
+                Console.WriteLine($"V8_DELTA_{(seaweed ? "PG_SEAWEED" : "SQLITE")}_ATOMIC_REPLAY_PAIRED_FULL_SHA {Convert.ToHexString(finalSha)} BYTES={finalLength} REUSED=4 CHANGED=14 PRIOR_G2_VERIFIED");
+            }
+            else if (named)
             {
                 // The second private sequential replacement uses the exact
                 // previous signed G2 marker, without relaxing retained quota.
@@ -368,7 +484,7 @@ public sealed class V8SequentialCommittedStoreTests
                 new S3ConditionalRequestOptions(), enableImmutableCreate: true, isolatedImmutableFixture: true);
         }
 
-        AppDbContext Open(bool addAbort = false, string phase = "src")
+        AppDbContext Open(bool addAbort = false, string phase = "src", DbTransactionInterceptor? interceptor = null)
         {
             var options = new DbContextOptionsBuilder<AppDbContext>();
             if (pg)
@@ -383,6 +499,7 @@ public sealed class V8SequentialCommittedStoreTests
             else options.UseSqlite($"Data Source={Path.Combine(root.FullName, phase + ".sqlite")};Pooling=False",
                 b => b.MigrationsAssembly("CistaNAS.Web.Migrations.Sqlite"));
             if (addAbort) options.AddInterceptors(abort);
+            if (interceptor is not null) options.AddInterceptors(interceptor);
             return new AppDbContext(options.Options);
         }
 
@@ -507,6 +624,18 @@ public sealed class V8SequentialCommittedStoreTests
     }
 
     private sealed class DoNotCommitFixture : IOException { }
+
+    private sealed class RejectDeltaFinalize : DbTransactionInterceptor
+    {
+        private int _commits;
+        public override ValueTask<InterceptionResult> TransactionCommittingAsync(
+            DbTransaction transaction, TransactionEventData eventData, InterceptionResult result,
+            CancellationToken cancellationToken = default)
+        {
+            if (Interlocked.Increment(ref _commits) == 2) throw new DoNotCommitFixture();
+            return ValueTask.FromResult(result);
+        }
+    }
 
     private sealed class RejectReadyCommit : DbTransactionInterceptor
     {

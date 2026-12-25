@@ -367,7 +367,6 @@ namespace CistaNAS.Web.Migrations.PostgreSql.Migrations
                         .ValueGeneratedOnAdd()
                         .HasColumnType("uuid");
 
-
                     b.Property<string>("LifecycleState")
                         .IsRequired()
                         .HasMaxLength(24)
@@ -413,6 +412,143 @@ namespace CistaNAS.Web.Migrations.PostgreSql.Migrations
                     b.HasIndex("AccountId");
 
                     b.ToTable("ServerVolumePasswordWraps", (string)null);
+                });
+
+            modelBuilder.Entity("CistaNAS.Web.Identity.V8DeltaAdmissionRecord", b =>
+                {
+                    b.Property<Guid>("DeploymentId")
+                        .HasColumnType("uuid");
+
+                    b.Property<Guid>("VolumeId")
+                        .HasColumnType("uuid");
+
+                    b.Property<Guid>("FileId")
+                        .HasColumnType("uuid");
+
+                    b.Property<Guid>("SaveId")
+                        .HasColumnType("uuid");
+
+                    b.Property<byte[]>("BaselineEncryptedMetadata")
+                        .IsRequired()
+                        .HasMaxLength(4096)
+                        .HasColumnType("bytea");
+
+                    b.Property<byte[]>("BaselineOwnerProofSignature")
+                        .IsRequired()
+                        .HasMaxLength(3309)
+                        .HasColumnType("bytea");
+
+                    b.Property<Guid>("BaselineSaveId")
+                        .HasColumnType("uuid");
+
+                    b.Property<int>("ChunkBytes")
+                        .HasColumnType("integer");
+
+                    b.Property<bool>("Committed")
+                        .HasColumnType("boolean");
+
+                    b.Property<string>("DekFormat")
+                        .IsRequired()
+                        .HasMaxLength(32)
+                        .HasColumnType("character varying(32)");
+
+                    b.Property<byte[]>("EncodedDek")
+                        .IsRequired()
+                        .HasMaxLength(128)
+                        .HasColumnType("bytea");
+
+                    b.Property<byte[]>("EncryptedMetadata")
+                        .IsRequired()
+                        .HasMaxLength(4096)
+                        .HasColumnType("bytea");
+
+                    b.Property<long>("ExpectedGeneration")
+                        .HasColumnType("bigint");
+
+                    b.Property<int>("FormatVersion")
+                        .HasColumnType("integer");
+
+                    b.Property<byte[]>("IntentSha256")
+                        .IsRequired()
+                        .HasMaxLength(32)
+                        .HasColumnType("bytea");
+
+                    b.Property<int>("KeyEpoch")
+                        .HasColumnType("integer");
+
+                    b.Property<string>("OwnerId")
+                        .IsRequired()
+                        .HasMaxLength(256)
+                        .HasColumnType("character varying(256)");
+
+                    b.Property<byte[]>("OwnerProofSignature")
+                        .IsRequired()
+                        .HasMaxLength(3309)
+                        .HasColumnType("bytea");
+
+                    b.Property<long>("PlaintextLength")
+                        .HasColumnType("bigint");
+
+                    b.Property<long>("ReservedCiphertextBytes")
+                        .HasColumnType("bigint");
+
+                    b.HasKey("DeploymentId", "VolumeId", "FileId", "SaveId");
+
+                    b.HasIndex("DeploymentId", "VolumeId", "FileId", "ExpectedGeneration")
+                        .IsUnique();
+
+                    b.ToTable("V8DeltaAdmissions", null, t =>
+                        {
+                            t.HasCheckConstraint("CK_V8DeltaAdmissions_Bounds", "\"PlaintextLength\" BETWEEN 0 AND 33554432 AND \"ChunkBytes\" = 1048576 AND \"ReservedCiphertextBytes\" BETWEEN 0 AND 16777680");
+
+                            t.HasCheckConstraint("CK_V8DeltaAdmissions_DigestLength", "length(\"IntentSha256\") = 32");
+
+                            t.HasCheckConstraint("CK_V8DeltaAdmissions_V1", "\"FormatVersion\" = 1 AND \"KeyEpoch\" >= 1 AND \"ExpectedGeneration\" = 2");
+                        });
+                });
+
+            modelBuilder.Entity("CistaNAS.Web.Identity.V8DeltaChunkRecord", b =>
+                {
+                    b.Property<Guid>("DeploymentId")
+                        .HasColumnType("uuid");
+
+                    b.Property<Guid>("VolumeId")
+                        .HasColumnType("uuid");
+
+                    b.Property<Guid>("FileId")
+                        .HasColumnType("uuid");
+
+                    b.Property<Guid>("SaveId")
+                        .HasColumnType("uuid");
+
+                    b.Property<int>("Ordinal")
+                        .HasColumnType("integer");
+
+                    b.Property<int>("CiphertextLength")
+                        .HasColumnType("integer");
+
+                    b.Property<byte[]>("CiphertextSha256")
+                        .IsRequired()
+                        .HasMaxLength(32)
+                        .HasColumnType("bytea");
+
+                    b.Property<int>("OriginKind")
+                        .HasColumnType("integer");
+
+                    b.Property<Guid>("OriginSaveId")
+                        .HasColumnType("uuid");
+
+                    b.Property<int>("Revision")
+                        .HasColumnType("integer");
+
+                    b.HasKey("DeploymentId", "VolumeId", "FileId", "SaveId", "Ordinal");
+
+                    b.ToTable("V8DeltaChunks", null, t =>
+                        {
+                            t.HasCheckConstraint("CK_V8DeltaChunks_Bounds", "\"Ordinal\" BETWEEN 0 AND 31 AND \"Revision\" BETWEEN 0 AND 1 AND \"CiphertextLength\" BETWEEN 28 AND 1048620 AND length(\"CiphertextSha256\") = 32");
+
+                            t.HasCheckConstraint("CK_V8DeltaChunks_Origin", "(\"OriginKind\" = 1 AND \"Revision\" = 0 AND \"OriginSaveId\" <> \"SaveId\") OR (\"OriginKind\" = 2 AND \"OriginSaveId\" = \"SaveId\")");
+                        });
                 });
 
             modelBuilder.Entity("CistaNAS.Web.Identity.V8FileDescriptorRecord", b =>
@@ -1251,6 +1387,28 @@ namespace CistaNAS.Web.Migrations.PostgreSql.Migrations
                         .HasForeignKey("AccountId")
                         .OnDelete(DeleteBehavior.Restrict)
                         .IsRequired();
+                });
+
+            modelBuilder.Entity("CistaNAS.Web.Identity.V8DeltaAdmissionRecord", b =>
+                {
+                    b.HasOne("CistaNAS.Web.Identity.V8VolumeAuthorityRecord", "Volume")
+                        .WithMany()
+                        .HasForeignKey("DeploymentId", "VolumeId")
+                        .OnDelete(DeleteBehavior.Restrict)
+                        .IsRequired();
+
+                    b.Navigation("Volume");
+                });
+
+            modelBuilder.Entity("CistaNAS.Web.Identity.V8DeltaChunkRecord", b =>
+                {
+                    b.HasOne("CistaNAS.Web.Identity.V8DeltaAdmissionRecord", "Admission")
+                        .WithMany()
+                        .HasForeignKey("DeploymentId", "VolumeId", "FileId", "SaveId")
+                        .OnDelete(DeleteBehavior.Restrict)
+                        .IsRequired();
+
+                    b.Navigation("Admission");
                 });
 
             modelBuilder.Entity("CistaNAS.Web.Identity.V8FileDescriptorRecord", b =>

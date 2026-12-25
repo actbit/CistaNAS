@@ -90,7 +90,7 @@ internal sealed class V8NamespaceReadService(AppDbContext db, IStorageProvider s
             return null;
         var history = renamed.ToDictionary(r => r.NodeId);
         V8ContactIdentityCard? historyOwner = null;
-        if (history.Count > 0 || unlinked.Length > 0 || expected.Any(f => V8SequentialMarker.IsNamed(f.ObjectManifest)))
+        if (history.Count > 0 || unlinked.Length > 0 || expected.Any(f => V8SequentialMarker.IsNamed(f.ObjectManifest) || V8DeltaMarker.TryRead(f.ObjectManifest, out _, out _, out _)))
         {
             var identity = await db.V8SigningIdentities.AsNoTracking().SingleOrDefaultAsync(
                 i => i.DeploymentId == deployment && i.UserId == volumeScope.OwnerId, ct);
@@ -152,6 +152,24 @@ internal sealed class V8NamespaceReadService(AppDbContext db, IStorageProvider s
                     && r.OwnerId == volumeScope.OwnerId && r.SaveId == m.OperationId
                     && r.CompletedGeneration == m.ContentGeneration && r.ExpectedGeneration == m.ContentGeneration - 1, ct))
                 return null;
+            if (V8DeltaMarker.TryRead(initial.ObjectManifest, out _, out long deltaGeneration, out _))
+            {
+                if (historyOwner is null || record.Mutation.NodeRevision != 1 || deltaGeneration != generation)
+                    return null;
+                V8DeltaCommitted? delta;
+                if (receiverSlot is { } deltaSlot)
+                {
+                    delta = await recipient.DescribeNamedDeltaAsync(scope, caller, deltaSlot, generation, ct);
+                    if (delta is null) return null;
+                    verifiedRecipient = true;
+                }
+                else
+                    delta = await V8DeltaCommittedStore.ReadNamedOwnInSnapshotAsync(db,
+                        new(scope, generation), volumeScope.OwnerId, ct);
+                if (delta is null) return null;
+                entries.Add(new(record, delta.Intent.OwnerProof, delta.Intent.EncryptedMetadata));
+                continue;
+            }
             if (V8SequentialMarker.IsNamed(initial.ObjectManifest))
             {
                 // Keep the complete slot authorization and current named receipt

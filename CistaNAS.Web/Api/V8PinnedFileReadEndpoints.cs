@@ -14,7 +14,8 @@ namespace CistaNAS.Web.Api;
 // Dormant fixture adapter. Do not map from product startup: the staged write, retention and recovery gates are separate.
 internal static class V8PinnedFileReadEndpoints
 {
-    internal sealed record ChunkDeclaration(int Ordinal, int CiphertextLength, string CiphertextSha256);
+    internal sealed record ChunkDeclaration(int Ordinal, int CiphertextLength, string CiphertextSha256,
+        [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)] int Revision = 0);
     private const int MaxFileProofBytes = 8192;
     private static readonly JsonSerializerOptions ProofJson = new(JsonSerializerDefaults.Web)
     {
@@ -102,6 +103,8 @@ internal static class V8PinnedFileReadEndpoints
             if (account is null) return Results.Unauthorized();
             var selected = await new V8RecipientFileReadService(db, storage).DescribeCurrentAsync(
                 new(deploymentId, volumeId, fileId, epoch), account.Id, slotId, generation, ctx.RequestAborted);
+            if (selected?.Delta is { } delta)
+                return Results.Ok(new OwnerProofReply(delta.Intent.OwnerProof, delta.Intent.EncryptedMetadata));
             if (selected?.Sequential is { } sequential)
                 return Results.Ok(new OwnerProofReply(sequential.OwnerProof, sequential.EncryptedMetadata));
             return selected?.Legacy is { OwnerProof: { } proof } legacy
@@ -116,7 +119,7 @@ internal static class V8PinnedFileReadEndpoints
             if (!ctx.Request.IsHttps) return Results.BadRequest(new { code = "v8_https_required" });
             var account = await V8SigningIdentityEndpoints.ResolveCurrentAccountAsync(users, ctx);
             if (account is null) return Results.Unauthorized();
-            if (scope.KeyEpoch < 1 || generation < 1 || ordinal is < 0 or >= V8SequentialSavePreparation.MaxObjects)
+            if (scope.KeyEpoch < 1 || generation < 1 || ordinal is < 0 or >= V8DeltaSavePreparation.MaxChunks)
                 return Results.NotFound();
             var ct = ctx.RequestAborted;
 
@@ -130,6 +133,23 @@ internal static class V8PinnedFileReadEndpoints
             if (!slotId.HasValue && legacy is null)
                 sequential = await new V8SequentialCommittedReadService(db)
                     .DescribeNamedOwnForAccountAsync(new(scope, generation), account.Id, ct);
+            var delta = selection?.Delta;
+            if (!slotId.HasValue && legacy is null && sequential is null)
+                delta = await V8DeltaCommittedStore.DescribeNamedOwnForAccountAsync(db, new(scope, generation), account.Id, ct);
+            if (delta is not null)
+            {
+                if (!ordinal.HasValue)
+                    return Results.Ok(new Descriptor(new(scope, generation), delta.Intent.EncryptedMetadata, delta.Intent.Dek,
+                        delta.Objects.Select(c => new ChunkDeclaration(c.Ordinal, c.Length, c.Sha256, c.Revision)).ToArray()));
+                if (ordinal.Value >= delta.Objects.Count) return Results.NotFound();
+                var reference = delta.Objects[ordinal.Value];
+                byte[] body = await V8EncryptedObjectStaging.ReadVerifiedChunkAsync(storage, reference.Key,
+                    new(reference.Ordinal, reference.Length, Convert.FromHexString(reference.Sha256)), ct);
+                ctx.Response.Headers["X-Cista-V8-Generation"] = generation.ToString(CultureInfo.InvariantCulture);
+                ctx.Response.Headers["X-Cista-V8-Ordinal"] = ordinal.Value.ToString(CultureInfo.InvariantCulture);
+                ctx.Response.Headers["X-Cista-V8-Revision"] = reference.Revision.ToString(CultureInfo.InvariantCulture);
+                return Results.File(body, "application/octet-stream");
+            }
             if (sequential is not null)
             {
                 if (!ordinal.HasValue)
