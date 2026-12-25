@@ -16,6 +16,25 @@ internal static class ServerVolumeCanonicalOperatorCommand
 {
     internal const string CommandKey = "canonical-wrap-candidate-command";
 
+    internal static void ValidateLocalServingConfiguration(CistaNasOptions options)
+    {
+        // First ordinary serving qualification is local object storage with
+        // a separately prepared SQLite or PostgreSQL database. Other storage
+        // providers remain disabled even when a test fixture proved CAS.
+        if (options.Storage.Provider.ToLowerInvariant() != "local"
+            || options.Database.Provider.ToLowerInvariant() is not ("sqlite" or "postgresql"))
+            throw new InvalidOperationException("Canonical ordinary serving currently requires local object storage and SQLite or PostgreSQL.");
+        string root = RequireDirectory(options.DataRoot);
+        if (options.Storage.VolumeDataPath is { } dataPath && !SamePath(root, RequireDirectory(dataPath)))
+            throw new InvalidOperationException("Canonical ordinary serving requires the verified local data root, not a separate volume data path.");
+        if (options.Database.Provider.ToLowerInvariant() == "sqlite")
+            _ = RequireFile(options.Database.ConnectionString ?? Path.Combine(root, "cista.db"));
+        else if (string.IsNullOrWhiteSpace(options.Database.ConnectionString))
+            throw new InvalidOperationException("An explicit bound PostgreSQL database is required.");
+        if (options.Backup.Enabled)
+            throw new InvalidOperationException("Automatic backup is not permitted for canonical serving; use independently verified stopped pairs.");
+    }
+
     internal static void ValidateConfiguration(IConfiguration configuration, CistaNasOptions candidate)
     {
         string command = configuration[CommandKey] ?? "";

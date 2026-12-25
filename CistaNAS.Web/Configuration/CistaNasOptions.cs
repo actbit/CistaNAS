@@ -101,6 +101,9 @@ public sealed class E2eeAuthorityVolumeOptions
 
 public sealed class DatabaseOptions
 {
+    /// <summary>Explicit stopped, independently verified canonical server password-wrap deployment.
+    /// Never implicitly enables or imports legacy password authority.</summary>
+    public bool CanonicalServerPasswordWrapsEnabled { get; set; }
     public List<E2eeAuthorityVolumeOptions> E2eeAuthoritativeVolumes { get; set; } = [];
     public bool E2eeManualPairedBackups { get; set; }
     public bool E2eeAutoSelectPreparedCatalogs { get; set; } = true;

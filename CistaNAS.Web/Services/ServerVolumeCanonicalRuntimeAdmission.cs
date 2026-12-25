@@ -1,3 +1,4 @@
+using Microsoft.EntityFrameworkCore;
 using System.Text.Json;
 using CistaNAS.Web.Storage;
 using Microsoft.Extensions.DependencyInjection;
@@ -28,6 +29,20 @@ internal sealed class ServerVolumeCanonicalRuntimeAdmission(IServiceScopeFactory
             || !Matches(await ReadAsync(candidate, ct), encoded))
             throw new InvalidDataException("Canonical deployment preparation is incomplete; ordinary serving remains refused.");
         return binding;
+    }
+
+    internal static async Task<ServerVolumeCanonicalDatabaseAdmission.Binding> ReadReadyBindingAsync(
+        AppDbContext db, IStorageProvider storage, CancellationToken ct)
+    {
+        if (!CanonicalStorageAdmission.IsSupported(storage))
+            throw new InvalidOperationException("Canonical serving storage admission is unsupported.");
+        _ = await ServerVolumeCanonicalPairVerifier.ValidateCanonicalServingStateAsync(db, storage, ct);
+        var state = await db.Set<ServerVolumeCanonicalDeploymentRecord>().AsNoTracking()
+            .SingleOrDefaultAsync(x => x.Key == ServerVolumeCanonicalDeploymentRecord.PrimaryKey, ct)
+            ?? throw new InvalidOperationException("Canonical serving requires a prepared independent bound pair.");
+        if (state.WriterId is not null || state.StorageIdentitySha256 != ServerVolumeCanonicalDatabaseAdmission.StorageIdentityDigest(storage))
+            throw new InvalidOperationException("Canonical serving is not bound to this stopped storage.");
+        return new(state.DeploymentId, state.StorageIdentitySha256);
     }
 
     internal async Task<ServerVolumeCanonicalDatabaseAdmission.Claim?> TryAcquireAsync(

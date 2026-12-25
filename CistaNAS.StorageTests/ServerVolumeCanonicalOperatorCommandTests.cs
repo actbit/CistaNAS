@@ -34,6 +34,8 @@ public sealed class ServerVolumeCanonicalOperatorCommandTests
                 using var scope = provider.CreateScope();
                 var users = scope.ServiceProvider.GetRequiredService<UserManager<ApplicationUser>>();
                 Assert.True((await users.CreateAsync(new ApplicationUser { UserName = user }, password)).Succeeded);
+                Assert.True((await users.CreateAsync(new ApplicationUser { UserName = CanonicalStockRuntimeFixture.Guest },
+                    CanonicalStockRuntimeFixture.GuestPassword)).Succeeded);
                 var volumes = provider.GetRequiredService<VolumeService>();
                 var files = scope.ServiceProvider.GetRequiredService<FileService>();
                 await volumes.CreateAsync(volume, user, password, encrypted: true);
@@ -161,6 +163,7 @@ public sealed class ServerVolumeCanonicalOperatorCommandTests
             Assert.False(File.Exists(Path.Combine(boundCopy, "test.db-wal")));
             Assert.False(File.Exists(Path.Combine(boundCopy, "test.db-shm")));
             Console.WriteLine("CANONICAL_WRAP_ACTUAL_PROGRAM_CANDIDATE STOP_REQUIRED VERIFY IMPORT OLD_SOURCE_UNCHANGED FULL_SHA ORDINARY_REFUSED ALIASED_ROOT_DB_REFUSED CANONICAL_PAIR_READY LEGACY_PAIR_REFUSED PREPARED_BINDING_WRONG_DB_REFUSED BOUND_PAIR_MARKER_VERIFIED");
+            await CanonicalStockRuntimeFixture.ExerciseAsync(program, candidate, user, password, volume, original);
         }
         finally
         {

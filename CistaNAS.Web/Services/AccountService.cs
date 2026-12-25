@@ -331,9 +331,9 @@ public sealed class AccountService(
         if (!await userManager.CheckPasswordAsync(user, oldPassword))
             return false;
 
-        // The canonical qualification fixture is deliberately separate from
-        // ordinary DI. Exercise the actual account entry point without
-        // silently enabling a partially implemented authority in production.
+        // The canonical authority is selected only by the isolated fixture
+        // or explicit stock Program after both durable runtime admissions.
+        // There is no fallback to legacy headers after canonical selection.
         await using var volumeScope = scopeFactory.CreateAsyncScope();
         var candidate = volumeScope.ServiceProvider.GetService<VolumeService>();
         if (candidate is { CanonicalWrapReadQualification: true })

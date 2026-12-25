@@ -79,8 +79,8 @@ public sealed partial class VolumeService : IAsyncDisposable
         ILogger<VolumeService> logger, E2eeCatalogDbRouter? dbCatalog = null)
         : this(options, scopeFactory, metaStore, chunkStore, logger, dbCatalog, false) { }
 
-    // Internal isolated qualification only. Ordinary DI still cannot activate
-    // canonical storage until the complete writer/cutover/recovery contract exists.
+    // Internal canonical constructor. Stock Program selects it only after a
+    // prepared independent binding and both durable runtime admissions.
     internal VolumeService(
         IOptions<CistaNasOptions> options, IServiceScopeFactory scopeFactory,
         VolumeMetadataStore metaStore, IChunkStore chunkStore,
