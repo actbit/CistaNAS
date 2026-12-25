@@ -21,7 +21,7 @@ public static class TestHelper
     public static (IServiceProvider sp, string dataRoot) BuildTestServices(
         VolumeOptions? volOpts = null, StorageOptions? storageOpts = null,
         Func<string, IStorageProvider>? storageFactory = null,
-        string? existingDataRoot = null, TimeProvider? clock = null)
+        string? existingDataRoot = null, TimeProvider? clock = null, bool canonicalWrapReadQualification = false, string? postgresConnection = null, bool applySqliteMigrations = false)
     {
         var dataRoot = existingDataRoot
             ?? Path.Combine(Path.GetTempPath(), "cista-test-" + Guid.NewGuid().ToString("N"));
@@ -39,7 +39,15 @@ public static class TestHelper
         // DB: SQLite ファイル（テストごとにユニークパス）
         var dbPath = Path.Combine(dataRoot, "test.db");
         var connStr = $"Data Source={dbPath};Mode=ReadWriteCreate;Cache=Shared;Pooling=False";
-        services.AddDbContext<AppDbContext>(o => o.UseSqlite(connStr));
+        services.AddDbContext<AppDbContext>(o =>
+        {
+            if (postgresConnection is null)
+            {
+                if (applySqliteMigrations) o.UseSqlite(connStr, m => m.MigrationsAssembly("CistaNAS.Web.Migrations.Sqlite"));
+                else o.UseSqlite(connStr);
+            }
+            else o.UseNpgsql(postgresConnection, m => m.MigrationsAssembly("CistaNAS.Web.Migrations.PostgreSql"));
+        });
 
         // Identity
         services.AddIdentity<ApplicationUser, ApplicationRole>(o =>
@@ -83,7 +91,12 @@ public static class TestHelper
         services.AddSingleton<InvitationService>();
         services.AddSingleton(new JwtSigningKey(new byte[32]));
         services.AddSingleton<VolumeMetadataStore>();
-        services.AddSingleton<VolumeService>();
+        if (canonicalWrapReadQualification)
+            services.AddSingleton<VolumeService>(sp => new VolumeService(io,
+                sp.GetRequiredService<IServiceScopeFactory>(), sp.GetRequiredService<VolumeMetadataStore>(),
+                sp.GetRequiredService<IChunkStore>(), sp.GetRequiredService<ILogger<VolumeService>>(),
+                null, canonicalWrapReadQualification: true));
+        else services.AddSingleton<VolumeService>();
         services.AddScoped<JournalService>();
         services.AddScoped<FileService>();
         services.AddScoped<E2eeFileService>();
@@ -101,7 +114,8 @@ public static class TestHelper
         using (var scope = sp.CreateAsyncScope())
         {
             var db = scope.ServiceProvider.GetRequiredService<AppDbContext>();
-            db.Database.EnsureCreated();
+            if (postgresConnection is null && !applySqliteMigrations) db.Database.EnsureCreated();
+            else db.Database.Migrate();
         }
 
         return (sp, dataRoot);

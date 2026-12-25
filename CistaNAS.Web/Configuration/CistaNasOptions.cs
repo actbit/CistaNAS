@@ -101,6 +101,9 @@ public sealed class E2eeAuthorityVolumeOptions
 
 public sealed class DatabaseOptions
 {
+    /// <summary>Explicit stopped, independently verified canonical server password-wrap deployment.
+    /// Never implicitly enables or imports legacy password authority.</summary>
+    public bool CanonicalServerPasswordWrapsEnabled { get; set; }
     public List<E2eeAuthorityVolumeOptions> E2eeAuthoritativeVolumes { get; set; } = [];
     public bool E2eeManualPairedBackups { get; set; }
     public bool E2eeAutoSelectPreparedCatalogs { get; set; } = true;
@@ -181,6 +184,11 @@ public sealed class StorageOptions
 
     /// <summary>Opt in to immutable writes on supported local filesystems or canonical AWS S3 only.</summary>
     public bool EnableImmutableCreate { get; set; }
+
+    /// <summary>Explicitly allow a compatible endpoint to prove the dedicated
+    /// canonical admission CAS on one bounded generated probe at startup.
+    /// Does not enable V8 immutable writes, and fails closed on any mismatch.</summary>
+    public bool CanonicalAdmissionCompatibleEndpointOptIn { get; set; }
 
     /// <summary>
     /// ローカルデータおよびクラウドSQLite復旧DBのローカルパス。null の場合は DataRoot を使用。

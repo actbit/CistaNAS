@@ -80,6 +80,13 @@ public sealed partial class VolumeService
             if (header.OwnerUser != granterUsername)
                 throw new VolumeException("オーナーのみがアクセス権を付与できます。");
 
+            if (header.ServerPasswordWrapAuthority is not null)
+            {
+                await ChangeQualifiedMembershipAsync(volumeName, header, granterUsername, targetUsername,
+                    granterPassword, targetPassword, revoke: false);
+                return;
+            }
+
             byte[]? masterKey = header.UnwrapMasterKey(granterUsername, granterPassword)
                 ?? throw new VolumeException("付与者の認証情報が正しくありません。");
 
@@ -109,6 +116,12 @@ public sealed partial class VolumeService
 
             if (header.RequiresGroupTransport && header.KeyEpoch > 0)
                 throw new VolumeException("共有 v2 のアクセス剥奪には GroupKey の更新が必要です。");
+            if (header.ServerPasswordWrapAuthority is not null)
+            {
+                await ChangeQualifiedMembershipAsync(volumeName, header, revokerUsername, targetUsername,
+                    null, null, revoke: true);
+                return;
+            }
             header.RemoveUserWrap(targetUsername);
             await _metaStore.SaveAsync(volumeName, header);
             RefreshMountedHeader(volumeName, header);
@@ -218,7 +231,7 @@ public sealed partial class VolumeService
                 throw new VolumeException($"グループ '{groupName}' が見つかりません。");
 
             header.AuthorizedGroups.Add(groupName);
-            await _metaStore.SaveAsync(volumeName, header);
+            await SaveQualifiedHeaderMetadataAsync(volumeName, header);
             RefreshMountedHeader(volumeName, header);
         });
     }
@@ -233,7 +246,7 @@ public sealed partial class VolumeService
             if (!header.AuthorizedGroups.Remove(groupName))
                 throw new VolumeException($"グループ '{groupName}' はこのボリュームにアクセス権がありません。");
 
-            await _metaStore.SaveAsync(volumeName, header);
+            await SaveQualifiedHeaderMetadataAsync(volumeName, header);
             RefreshMountedHeader(volumeName, header);
         });
     }
@@ -251,7 +264,7 @@ public sealed partial class VolumeService
                 if (header is null) continue;
                 if (header.AuthorizedGroups.Remove(groupName))
                 {
-                    await _metaStore.SaveAsync(name, header);
+                    await SaveQualifiedHeaderMetadataAsync(name, header);
                     RefreshMountedHeader(name, header);
                 }
             }
@@ -272,7 +285,7 @@ public sealed partial class VolumeService
             if (header.OwnerUser != requesterUsername)
                 throw new VolumeException("オーナーのみがクオータを設定できます。");
             header.UserQuotas[targetUsername] = maxBytes;
-            await _metaStore.SaveAsync(volumeName, header);
+            await SaveQualifiedHeaderMetadataAsync(volumeName, header);
 
             // マウント済みの場合、RefreshMountedHeader で全体を置換して
             // 他のスレッドからの読み取りとの競合を防ぐ

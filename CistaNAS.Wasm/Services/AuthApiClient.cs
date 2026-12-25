@@ -1,3 +1,5 @@
+using System.Text.Json;
+using CistaNAS.Shared;
 using System.Net.Http.Json;
 using CistaNAS.Wasm.Models;
 
@@ -36,8 +38,19 @@ public sealed class AuthApiClient
     /// <summary>パスワード変更。</summary>
     public async Task<bool> ChangePasswordAsync(string oldPassword, string newPassword)
     {
-        var response = await _http.PostAsJsonAsync("/api/v1/auth/change-password",
+        using var response = await _http.PostAsJsonAsync("/api/v1/auth/change-password",
             new ChangePasswordRequest(oldPassword, newPassword));
+        if (response.StatusCode == System.Net.HttpStatusCode.Conflict)
+        {
+            try
+            {
+                var json = await response.Content.ReadFromJsonAsync<JsonElement>();
+                if (json.ValueKind == JsonValueKind.Object && json.TryGetProperty("code", out var code)
+                    && code.ValueKind == JsonValueKind.String && PasswordRotationErrors.MessageFor(code.GetString()) is { } message)
+                    throw new PasswordRotationClientBlockedException(message);
+            }
+            catch (JsonException) { }
+        }
         return response.IsSuccessStatusCode;
     }
 
@@ -60,3 +73,5 @@ public sealed class AuthApiClient
 
     private sealed record HasUsersResponse(bool HasUsers);
 }
+
+internal sealed class PasswordRotationClientBlockedException(string message) : InvalidOperationException(message) { }

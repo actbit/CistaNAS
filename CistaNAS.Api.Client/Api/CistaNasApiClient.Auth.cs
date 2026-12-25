@@ -1,3 +1,4 @@
+using CistaNAS.Shared;
 using System.Net.Http.Json;
 using System.Text.Json;
 
@@ -30,7 +31,18 @@ public static class CistaNasApiClientAuth
     {
         var http = client._http;
         var req = new { oldPassword = oldPassword, newPassword = newPassword };
-        var res = await http.PostAsJsonAsync("/api/v1/auth/change-password", req, JsonOpts);
+        using var res = await http.PostAsJsonAsync("/api/v1/auth/change-password", req, JsonOpts);
+        if (res.StatusCode == System.Net.HttpStatusCode.Conflict)
+        {
+            try
+            {
+                var json = await res.Content.ReadFromJsonAsync<JsonElement>();
+                if (json.ValueKind == JsonValueKind.Object && json.TryGetProperty("code", out var code)
+                    && code.ValueKind == JsonValueKind.String && PasswordRotationErrors.MessageFor(code.GetString()) is { } message)
+                    throw new HttpRequestException(message, null, res.StatusCode);
+            }
+            catch (JsonException) { }
+        }
         res.EnsureSuccessStatusCode();
     }
 }

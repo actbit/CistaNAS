@@ -103,6 +103,96 @@ public sealed class AutoBackupServiceTests
         finally { DeleteDirectory(root); }
     }
 
+    [Theory]
+    [InlineData(true, false)]
+    [InlineData(false, false)]
+    [InlineData(true, true)]
+    [InlineData(false, true)]
+    public async Task RunOnce_RefusesUnpairedCanonicalServerWraps(bool marker, bool includeDatabase)
+    {
+        string root = CreateTempDirectory();
+        try
+        {
+            string data = Path.Combine(root, "data"), backups = Path.Combine(root, "backups");
+            var storage = new LocalStorageProvider(data);
+            await storage.WriteAtomicAsync("marker.txt", new MemoryStream("legacy fixture"u8.ToArray()));
+            using var provider = new ServiceCollection().AddDbContext<AppDbContext>(o =>
+                o.UseSqlite($"Data Source={Path.Combine(data, "cista.db")};Pooling=False",
+                    m => m.MigrationsAssembly("CistaNAS.Web.Migrations.Sqlite"))).BuildServiceProvider();
+            const string account = "canonical-backup-test";
+            await using (var setup = provider.CreateAsyncScope())
+            {
+                var db = setup.ServiceProvider.GetRequiredService<AppDbContext>();
+                await db.Database.MigrateAsync();
+                db.Users.Add(new() { Id = account, UserName = account, NormalizedUserName = account.ToUpperInvariant() });
+                await db.SaveChangesAsync();
+            }
+            using var backup = new AutoBackupService(storage, Options.Create(new CistaNasOptions
+            {
+                DataRoot = data, Storage = new StorageOptions { Provider = "local" },
+                Database = new DatabaseOptions { Provider = "sqlite", ConnectionString = Path.Combine(data, "cista.db") },
+                Backup = new BackupOptions { Enabled = true, DestinationPath = backups, IncludeDatabase = includeDatabase, RetentionCount = 1 },
+            }), provider, NullLogger<AutoBackupService>.Instance);
+            var first = await backup.RunOnceAsync();
+            string previous = Assert.Single(Directory.GetDirectories(backups));
+            byte[] manifest = await File.ReadAllBytesAsync(Path.Combine(previous, "manifest.json"));
+            await using (var setup = provider.CreateAsyncScope())
+            {
+                var db = setup.ServiceProvider.GetRequiredService<AppDbContext>();
+                if (marker)
+                    db.Add(new ServerVolumePasswordWrapImportMarker { VolumeId = Guid.NewGuid() });
+                else
+                    db.Add(new ServerVolumePasswordWrapRecord
+                    {
+                        VolumeId = Guid.NewGuid(), AccountId = account, Version = Guid.NewGuid(),
+                        EncodedWrap = "opaque synthetic record"u8.ToArray()
+                    });
+                await db.SaveChangesAsync();
+            }
+            var failure = await Assert.ThrowsAnyAsync<InvalidOperationException>(() => backup.RunOnceAsync());
+            Assert.Contains("サーバー暗号化", failure.Message);
+            var status = backup.GetStatus();
+            Assert.Equal(first.LastSuccessfulBackupAt, status.LastSuccessfulBackupAt);
+            Assert.Contains("サーバー暗号化", status.LastError);
+            Assert.Equal(previous, Assert.Single(Directory.GetDirectories(backups)));
+            Assert.Equal(manifest, await File.ReadAllBytesAsync(Path.Combine(previous, "manifest.json")));
+        }
+        finally { DeleteDirectory(root); }
+    }
+
+    [Fact]
+    public async Task RunOnce_RefusesStorageOnlyCanonicalAdmissionEvenWithoutDatabase()
+    {
+        string root = CreateTempDirectory();
+        try
+        {
+            string data = Path.Combine(root, "data"), backups = Path.Combine(root, "backups");
+            var storage = new LocalStorageProvider(data);
+            await storage.WriteAtomicAsync("marker.txt", new MemoryStream("ordinary synthetic data"u8.ToArray()));
+            using var provider = new ServiceCollection().BuildServiceProvider();
+            using var backup = new AutoBackupService(storage, Options.Create(new CistaNasOptions
+            {
+                DataRoot = data, Storage = new StorageOptions { Provider = "local" },
+                Database = new DatabaseOptions { Provider = "postgresql" },
+                Backup = new BackupOptions { Enabled = true, DestinationPath = backups, IncludeDatabase = false, RetentionCount = 1 },
+            }), provider, NullLogger<AutoBackupService>.Instance);
+            var first = await backup.RunOnceAsync();
+            string previous = Assert.Single(Directory.GetDirectories(backups));
+            byte[] manifest = await File.ReadAllBytesAsync(Path.Combine(previous, "manifest.json"));
+            byte[] admission = JsonSerializer.SerializeToUtf8Bytes(new ServerVolumeCanonicalRuntimeAdmission.StorageState(
+                Guid.NewGuid(), new string('A', 64), null, Guid.NewGuid()));
+            using (var input = new MemoryStream(admission, writable: false))
+                await storage.WriteAtomicAsync(CanonicalStorageAdmission.Key, input);
+            var failure = await Assert.ThrowsAnyAsync<InvalidOperationException>(() => backup.RunOnceAsync());
+            Assert.Contains("サーバー暗号化", failure.Message);
+            Assert.Equal(first.LastSuccessfulBackupAt, backup.GetStatus().LastSuccessfulBackupAt);
+            Assert.Equal(previous, Assert.Single(Directory.GetDirectories(backups)));
+            Assert.Equal(manifest, await File.ReadAllBytesAsync(Path.Combine(previous, "manifest.json")));
+            Assert.Equal(admission, await storage.ReadAsync(CanonicalStorageAdmission.Key));
+        }
+        finally { DeleteDirectory(root); }
+    }
+
     [Fact]
     public async Task RunOnce_CreatesVerifiedSnapshotIncludingSqliteBackup()
     {
@@ -405,6 +495,7 @@ public sealed class AutoBackupServiceTests
 
         public async Task<bool> CopyToAsync(string blobPath, Stream destination, CancellationToken ct = default)
         {
+            if (blobPath == CanonicalStorageAdmission.Key) return false; // exact missing marker, not buffered data
             Assert.Equal("catalog.bin", blobPath);
             var bytes = new byte[BufferSize];
             Array.Fill(bytes, (byte)37);

@@ -676,6 +676,7 @@ else
             if (ok) _pwSuccess = true;
             else _pwError = "現在のパスワードが正しくありません。";
         }
+        catch (CistaNAS.Wasm.Services.PasswordRotationClientBlockedException ex) { _pwError = ex.Message; }
         catch { _pwError = "パスワード変更に失敗しました。"; }
         finally { _pwLoading = false; }
     }
