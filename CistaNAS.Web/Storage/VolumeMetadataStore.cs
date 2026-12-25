@@ -20,6 +20,10 @@ public sealed class VolumeMetadataStore(IStorageProvider storage)
 
     public async Task SaveAsync(string volumeName, VolumeHeader header, CancellationToken ct = default)
     {
+        // A RAM projection of canonical DB password wraps must never be
+        // serialized into legacy volume.json by an unrelated metadata edit.
+        if (header.ServerPasswordWrapAuthority is not null && header.UserKeys.Any(p => p.Value.WrapType != "ecdh"))
+            throw new InvalidOperationException("Canonical password wraps cannot be written into volume.json.");
         using var ms = new MemoryStream();
         JsonSerializer.Serialize(ms, header, JsonOptions);
         ms.Position = 0;

@@ -3,6 +3,7 @@ using System.Security.Cryptography;
 using CistaNAS.Shared.Crypto;
 using CistaNAS.Web.Configuration;
 using CistaNAS.Web.Models;
+using CistaNAS.Web.Identity;
 using CistaNAS.Web.Storage;
 using CistaNAS.Web.Volume;
 using Microsoft.Extensions.DependencyInjection;
@@ -27,6 +28,7 @@ public sealed partial class VolumeService : IAsyncDisposable
     private readonly IChunkStore _chunkStore;
     private readonly ILogger<VolumeService> _logger;
     private readonly E2eeCatalogDbRouter? _dbCatalog;
+    private readonly bool _canonicalWrapReadQualification;
 
     private readonly ConcurrentDictionary<string, MountedVolume> _mounted = new();
     private readonly SemaphoreSlim _mountGate = new(1, 1);
@@ -75,7 +77,17 @@ public sealed partial class VolumeService : IAsyncDisposable
         VolumeMetadataStore metaStore,
         IChunkStore chunkStore,
         ILogger<VolumeService> logger, E2eeCatalogDbRouter? dbCatalog = null)
+        : this(options, scopeFactory, metaStore, chunkStore, logger, dbCatalog, false) { }
+
+    // Internal isolated qualification only. Ordinary DI still cannot activate
+    // canonical storage until the complete writer/cutover/recovery contract exists.
+    internal VolumeService(
+        IOptions<CistaNasOptions> options, IServiceScopeFactory scopeFactory,
+        VolumeMetadataStore metaStore, IChunkStore chunkStore,
+        ILogger<VolumeService> logger, E2eeCatalogDbRouter? dbCatalog,
+        bool canonicalWrapReadQualification)
     {
+        _canonicalWrapReadQualification = canonicalWrapReadQualification;
         _options = options;
         _volumeDataPath = options.Value.Storage.VolumeDataPath ?? options.Value.DataRoot;
         _scopeFactory = scopeFactory;
@@ -327,12 +339,28 @@ public sealed partial class VolumeService : IAsyncDisposable
 
     private async Task<VolumeHeader> LoadHeaderOrThrowAsync(string name)
     {
-        return (await _metaStore.LoadAsync(name))
+        return (await LoadHeaderIfExistsAsync(name))
             ?? throw new VolumeException($"ボリューム '{name}' が見つかりません。");
     }
 
     private async Task<VolumeHeader?> LoadHeaderIfExistsAsync(string name)
-        => await _metaStore.LoadAsync(name);
+    {
+        var header = await _metaStore.LoadAsync(name);
+        if (header is null) return null;
+        if (!_canonicalWrapReadQualification)
+        {
+            if (header.ServerPasswordWrapAuthority is not null)
+                throw new VolumeException("このボリュームの正規鍵管理はまだ検証済みの通常経路で利用できません。");
+            return header;
+        }
+        // Only the isolated qualification fixture projects the DB's current
+        // password membership into a freshly read in-memory header.
+        var wraps = await new ServerVolumePasswordWrapAuthority(_scopeFactory)
+            .ReadCanonicalVolumeAsync(header, CancellationToken.None);
+        if (wraps is not null)
+            foreach (var pair in wraps) header.UserKeys.Add(pair.Key, pair.Value);
+        return header;
+    }
 
     private void RefreshMountedHeader(string name, VolumeHeader updated)
     {

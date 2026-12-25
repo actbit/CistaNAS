@@ -26,6 +26,8 @@
     <Compile Include="..\CistaNAS.Tests\CloudSqliteSyncTests.cs" Link="CloudSqliteSyncTests.cs" />
     <Compile Include="..\CistaNAS.Tests\CloudSqliteIsolationTests.cs" Link="CloudSqliteIsolationTests.cs" />
     <Compile Include="..\CistaNAS.Tests\StorageRecoveryIdentityTests.cs" Link="StorageRecoveryIdentityTests.cs" />
+    <Compile Include="..\CistaNAS.Tests\TestHelper.cs" Link="TestHelper.cs" />
+    <Compile Include="..\CistaNAS.Tests\ServerVolumeCanonicalMountQualificationTests.cs" Link="ServerVolumeCanonicalMountQualificationTests.cs" />
     <Compile Include="..\CistaNAS.Tests\GcsStorageProviderTests.cs" Link="GcsStorageProviderTests.cs" />
     <Using Include="System.Net" />
     <Using Include="Microsoft.Extensions.DependencyInjection" />

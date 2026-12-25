@@ -111,6 +111,9 @@ jobs:
           if (-not (Select-String -Path artifacts/test-results/windows.trx -SimpleMatch 'V8_DOKAN_PRIVATE_SEQUENTIAL_MANAGED_SHA BYTES=5242899')) {
             throw 'Managed Dokan sequential fixture did not execute.'
           }
+          if (-not (Select-String -Path artifacts/test-results/windows.trx -SimpleMatch 'CANONICAL_WRAP_SQLITE_REAL_VOLUME_REOPEN VOLUMES=2 FILES=4 FULL_SHA OLD_REJECTED INDEPENDENT_PAIR')) {
+            throw 'Canonical SQLIte real volume reopen fixture did not execute.'
+          }
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         if: always()
         with:
@@ -618,6 +621,10 @@ jobs:
             --logger "console;verbosity=normal" --logger "trx;LogFileName=multi-pg-seaweed.trx" \
             --results-directory artifacts/test-results
           grep -E 'V8_STOPPED_MULTI_PG_SEAWEED_PAIR VOLUMES=2 OBJECTS=5 FIRST_SHA=[0-9A-F]{64} SECOND_SHA=[0-9A-F]{64} MISSING_AND_WRONG_CUT_REFUSED' artifacts/test-results/multi-pg-seaweed.trx
+          dotnet test CistaNAS.StorageTests/CistaNAS.StorageTests.csproj --no-build \
+            --filter "FullyQualifiedName=CistaNAS.StorageTests.ServerVolumeCanonicalPostgreSqlSeaweedQualificationTests.RealPostgreSqlSeaweedPairReopensWithPublishedPassword" \
+            --logger 'console;verbosity=normal' --logger 'trx;LogFileName=canonical-wrap-pg-seaweed.trx' --results-directory artifacts/test-results
+          grep -F 'CANONICAL_WRAP_PG_SEAWEED_REAL_VOLUME_REOPEN VOLUMES=2 FILES=4 FULL_SHA OLD_REJECTED INDEPENDENT_PAIR' artifacts/test-results/canonical-wrap-pg-seaweed.trx
       - name: Container diagnostics
         if: failure()
         run: docker ps --all
@@ -625,7 +632,7 @@ jobs:
         if: success()
         shell: pwsh
         run: |
-          foreach ($file in @('storage.trx', 'seaweedfs.trx', 'stopped-inventory-pg.trx', 'multi-pg-seaweed.trx', 'sequential-pg.trx', 'sequential-pg-seaweed.trx', 'canonical-wrap-pg.trx')) {
+          foreach ($file in @('storage.trx', 'seaweedfs.trx', 'stopped-inventory-pg.trx', 'multi-pg-seaweed.trx', 'sequential-pg.trx', 'sequential-pg-seaweed.trx', 'canonical-wrap-pg.trx', 'canonical-wrap-pg-seaweed.trx')) {
             [xml]$results = Get-Content "artifacts/test-results/$file"
             $counters = $results.TestRun.ResultSummary.Counters
             if ([int]$counters.executed -le 0 -or [int]$counters.notExecuted -gt 0) {

@@ -1,0 +1,184 @@
+using System.Security.Cryptography;
+using CistaNAS.Shared.Crypto;
+using CistaNAS.Web.Identity;
+using CistaNAS.Web.Models;
+using CistaNAS.Web.Services;
+using CistaNAS.Web.Storage;
+using CistaNAS.Web.Volume;
+using Microsoft.AspNetCore.Identity;
+using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.DependencyInjection;
+
+namespace CistaNAS.Tests;
+
+public sealed class ServerVolumeCanonicalMountQualificationTests
+{
+    [Fact]
+    public Task TwoRealVolumesReopenWithOnlyPublishedAccountGeneration()
+        => VerifyAsync((root, qualified) => TestHelper.BuildTestServices(existingDataRoot: root,
+            canonicalWrapReadQualification: qualified), CaptureLocalPairAsync, "SQLITE");
+
+    internal static async Task VerifyAsync(
+        Func<string?, bool, (IServiceProvider sp, string dataRoot)> buildLive,
+        Func<string, Task<(IServiceProvider sp, string dataRoot)>> captureRestore,
+        string providerName)
+    {
+        const string user = "canonical-fixture", oldPassword = "fixture-old9!", newPassword = "fixture-new9!";
+        string[] names = ["wrap-a", "wrap-b"];
+        var files = names.Select((volume, i) => (
+            Volume: volume,
+            Content: new[] { Bytes(5 * 1024 * 1024 + 37, 100 + i), Bytes(4133, 200 + i) })).ToArray();
+        var start = buildLive(null, false);
+        string root = start.dataRoot;
+        string? restoredRoot = null;
+        try
+        {
+            await using (var provider = (ServiceProvider)start.sp)
+            {
+                using var scope = provider.CreateScope();
+                var accounts = scope.ServiceProvider.GetRequiredService<UserManager<ApplicationUser>>();
+                Assert.True((await accounts.CreateAsync(new ApplicationUser { UserName = user }, oldPassword)).Succeeded);
+                var volumes = provider.GetRequiredService<VolumeService>();
+                var service = scope.ServiceProvider.GetRequiredService<FileService>();
+                foreach (var row in files)
+                {
+                    await volumes.CreateAsync(row.Volume, user, oldPassword, encrypted: true);
+                    for (int i = 0; i < row.Content.Length; i++)
+                    {
+                        using var source = new MemoryStream(row.Content[i], writable: false);
+                        await service.UploadAsync(row.Volume, $"fixture-{i}.bin", source, source.Length);
+                    }
+                    await AssertFilesAsync(service, row.Volume, row.Content);
+                    await volumes.LockAsync(row.Volume, user);
+                }
+            }
+
+            // Stopped isolated fixture, not a runtime import entry point. The
+            // fresh provider sees exactly the same local objects and DB.
+            var cut = buildLive(root, false);
+            await using (var provider = (ServiceProvider)cut.sp)
+            {
+                using var scope = provider.CreateScope();
+                var accounts = scope.ServiceProvider.GetRequiredService<UserManager<ApplicationUser>>();
+                var metadata = provider.GetRequiredService<VolumeMetadataStore>();
+                var headers = new List<VolumeHeader>();
+                foreach (string name in names)
+                    headers.Add(Assert.IsType<VolumeHeader>(await metadata.LoadAsync(name)));
+                var plan = await ServerVolumePasswordWrapImportPlan.PlanAsync(accounts, headers, default);
+                Assert.Equal(2, plan.Count);
+                await new ServerVolumePasswordWrapImportWriter(provider.GetRequiredService<IServiceScopeFactory>())
+                    .ImportAsync(plan, default);
+                foreach (var header in headers)
+                {
+                    header.ServerPasswordWrapAuthority = VolumeHeader.CanonicalServerPasswordWraps;
+                    header.UserKeys.Clear();
+                    await metadata.SaveAsync(header.Name, header);
+                }
+                await Assert.ThrowsAsync<VolumeException>(() =>
+                    provider.GetRequiredService<VolumeService>().MountAsync(names[0], user, oldPassword));
+            }
+
+            var active = buildLive(root, true);
+            await using (var provider = (ServiceProvider)active.sp)
+            {
+                using var scope = provider.CreateScope();
+                var volumes = provider.GetRequiredService<VolumeService>();
+                var service = scope.ServiceProvider.GetRequiredService<FileService>();
+                foreach (var row in files)
+                {
+                    await volumes.MountAsync(row.Volume, user, oldPassword);
+                    await AssertFilesAsync(service, row.Volume, row.Content);
+                    // An effective RAM header cannot be written back as a
+                    // legacy password authority by any metadata save.
+                    var projected = await volumes.GetVolumeHeaderAsync(row.Volume);
+                    Assert.True(projected.HasUserAccess(user));
+                    await Assert.ThrowsAsync<InvalidOperationException>(() =>
+                        provider.GetRequiredService<VolumeMetadataStore>().SaveAsync(row.Volume, projected));
+                    await volumes.LockAsync(row.Volume, user);
+                }
+                var accounts = scope.ServiceProvider.GetRequiredService<UserManager<ApplicationUser>>();
+                var account = Assert.IsType<ApplicationUser>(await accounts.FindByNameAsync(user));
+                var db = scope.ServiceProvider.GetRequiredService<AppDbContext>();
+                var rows = await db.Set<ServerVolumePasswordWrapRecord>().AsNoTracking()
+                    .Where(r => r.AccountId == account.Id).ToArrayAsync();
+                Assert.Equal(2, rows.Length);
+                var replacements = rows.Select(row => ServerVolumePasswordWrapPreparation.Prepare(row,
+                    account.Id, user, oldPassword, newPassword, KdfSpec.LegacyPbkdf2(10_000))).ToArray();
+                var publisher = new ServerVolumePasswordPublisher(provider.GetRequiredService<IServiceScopeFactory>());
+                var stamp = Assert.IsType<string>(account.SecurityStamp);
+                Assert.Equal(ServerVolumePasswordPublisher.Outcome.StaleSnapshot,
+                    await publisher.PublishAsync(account.Id, stamp, oldPassword, newPassword, replacements[..1], default));
+                Assert.Equal(ServerVolumePasswordPublisher.Outcome.Committed,
+                    await publisher.PublishAsync(account.Id, stamp, oldPassword, newPassword, replacements, default));
+            }
+
+            // All fixture writers and DB contexts are stopped before this independently
+            // restored pair is handed to an entirely new service provider.
+            var reopened = await captureRestore(root);
+            restoredRoot = reopened.dataRoot;
+            await using (var provider = (ServiceProvider)reopened.sp)
+            {
+                using var scope = provider.CreateScope();
+                var accounts = scope.ServiceProvider.GetRequiredService<UserManager<ApplicationUser>>();
+                var account = Assert.IsType<ApplicationUser>(await accounts.FindByNameAsync(user));
+                Assert.False(await accounts.CheckPasswordAsync(account, oldPassword));
+                Assert.True(await accounts.CheckPasswordAsync(account, newPassword));
+                var volumes = provider.GetRequiredService<VolumeService>();
+                var service = scope.ServiceProvider.GetRequiredService<FileService>();
+                var metadata = provider.GetRequiredService<VolumeMetadataStore>();
+                foreach (var row in files)
+                {
+                    await Assert.ThrowsAsync<VolumeException>(() => volumes.MountAsync(row.Volume, user, oldPassword));
+                    await volumes.MountAsync(row.Volume, user, newPassword);
+                    await AssertFilesAsync(service, row.Volume, row.Content);
+                    var raw = Assert.IsType<VolumeHeader>(await metadata.LoadAsync(row.Volume));
+                    Assert.Empty(raw.UserKeys);
+                    Assert.Equal(VolumeHeader.CanonicalServerPasswordWraps, raw.ServerPasswordWrapAuthority);
+                    await volumes.LockAsync(row.Volume, user);
+                }
+            }
+            Console.WriteLine($"CANONICAL_WRAP_{providerName}_REAL_VOLUME_REOPEN VOLUMES=2 FILES=4 FULL_SHA OLD_REJECTED INDEPENDENT_PAIR");
+        }
+        finally
+        {
+            if (restoredRoot is not null && Directory.Exists(restoredRoot)) Directory.Delete(restoredRoot, true);
+            if (Directory.Exists(root)) Directory.Delete(root, true);
+        }
+
+        static byte[] Bytes(int count, int seed)
+        {
+            byte[] result = new byte[count];
+            new Random(seed).NextBytes(result);
+            return result;
+        }
+        static async Task AssertFilesAsync(FileService service, string volume, byte[][] contents)
+        {
+            for (int i = 0; i < contents.Length; i++)
+            {
+                var downloaded = await service.DownloadAsync(volume, $"fixture-{i}.bin");
+                using var stream = downloaded.Stream;
+                Assert.Equal(contents[i].LongLength, downloaded.Length);
+                Assert.Equal(SHA256.HashData(contents[i]), await SHA256.HashDataAsync(stream));
+            }
+        }
+    }
+
+    private static async Task<(IServiceProvider sp, string dataRoot)> CaptureLocalPairAsync(string root)
+    {
+        string restoredRoot = Directory.CreateTempSubdirectory("cista-canonical-restored-").FullName;
+        try
+        {
+            foreach (string source in Directory.EnumerateFiles(root, "*", SearchOption.AllDirectories))
+            {
+                string target = Path.Combine(restoredRoot, Path.GetRelativePath(root, source));
+                Directory.CreateDirectory(Path.GetDirectoryName(target)!);
+                File.Copy(source, target);
+                using var original = File.OpenRead(source);
+                using var copied = File.OpenRead(target);
+                Assert.Equal(await SHA256.HashDataAsync(original), await SHA256.HashDataAsync(copied));
+            }
+            return TestHelper.BuildTestServices(existingDataRoot: restoredRoot, canonicalWrapReadQualification: true);
+        }
+        catch { Directory.Delete(restoredRoot, true); throw; }
+    }
+}

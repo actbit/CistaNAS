@@ -261,6 +261,8 @@ public sealed partial class VolumeService
                 existingHeader = await LoadHeaderIfExistsAsync(name);
             }
             // 新規 I/O の受付を停止してから TryRemove（レースによる use-after-dispose 防止）
+            if (existingHeader?.ServerPasswordWrapAuthority is not null)
+                throw new VolumeException("正規鍵管理ボリュームの削除は未検証です。");
             if (existingHeader is { IsE2ee: true } && _dbCatalog is not null)
                 await _dbCatalog.RequireLegacyCatalogForDeletionAsync(name, existingHeader);
 
