@@ -6,6 +6,7 @@ using Avalonia.Media.Imaging;
 using CistaNAS.Client.Services;
 using CistaNAS.Client.Api;
 using CistaNAS.Shared.Crypto.V8;
+using CistaNAS.Shared.Media;
 using static CistaNAS.Client.Api.CistaNasV8SigningIdentityClient;
 
 namespace CistaNAS.Client.Views;

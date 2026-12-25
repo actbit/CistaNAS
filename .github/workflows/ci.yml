@@ -32,6 +32,9 @@ jobs:
           cache-dependency-path: |
             **/*.csproj
             global.json
+      - name: Verify native Windows Japanese fallback glyphs
+        timeout-minutes: 5
+        run: dotnet run --project CistaNAS.Viewer.SmokeTests -c Release -- --japanese-font
       - name: Exercise the Windows viewer window and playback controls
         shell: pwsh
         timeout-minutes: 5
@@ -95,6 +98,13 @@ jobs:
             throw 'Missing mobile owner image preview byte/decode evidence.'
           }
           Select-String -Path $report -Pattern 'V8_MOBILE_OWNER_IMAGE_PREVIEW_HTTPS FULL_SHA [0-9A-F]{64} SIZE=13x7 SELECTION_CLEARED'
+      - name: Require two isolated mobile V8 MP4 handoffs
+        shell: pwsh
+        run: |
+          if (-not (Select-String -Path artifacts/test-results/windows-v8-recipient.trx -Pattern 'V8_MOBILE_VIDEO_MANAGED_REOPEN FULL_SHA=[0-9A-F]{64} OPENS=2 CLOSED' -Quiet)) {
+            throw 'Missing repeat mobile V8 MP4 handoff evidence.'
+          }
+          Select-String -Path artifacts/test-results/windows-v8-recipient.trx -Pattern 'V8_MOBILE_VIDEO_MANAGED_REOPEN FULL_SHA=[0-9A-F]{64} OPENS=2 CLOSED'
       - name: Service and client regressions
         env:
           CISTANAS_PR_PATCH_TESTS: ${{ github.event_name == 'pull_request' && '1' || '0' }}
@@ -779,3 +789,88 @@ jobs:
           -c ${{ matrix.configuration }} -r ${{ matrix.runtime }}
           -p:AndroidSdkDirectory="$ANDROID_HOME" -p:JavaSdkDirectory="$JAVA_HOME"
           -p:AcceptAndroidSdkLicenses=true
+      - name: Compile isolated Debug smoke APK and check fixture isolation
+        shell: bash
+        run: |
+          set -euo pipefail
+          if ! command -v ffmpeg >/dev/null; then
+            sudo apt-get update
+            sudo apt-get install -y ffmpeg
+          fi
+          pwsh -NoProfile -File CistaNAS.Mobile/Testing/GenerateVideoFixture.ps1
+          if [ "${{ matrix.configuration }}" != Debug ]; then
+            dotnet build CistaNAS.Mobile/CistaNAS.Mobile.csproj -c Debug -r ${{ matrix.runtime }} \
+              -p:AndroidSdkDirectory="$ANDROID_HOME" -p:JavaSdkDirectory="$JAVA_HOME" \
+              -p:EmbedAssembliesIntoApk=true
+          fi
+          dotnet build CistaNAS.Mobile/CistaNAS.Mobile.csproj -c Debug -r ${{ matrix.runtime }} \
+            -p:AndroidSdkDirectory="$ANDROID_HOME" -p:JavaSdkDirectory="$JAVA_HOME" \
+            -p:EmbedAssembliesIntoApk=true -p:EnableAndroidSmokeTests=true
+          ordinary=CistaNAS.Mobile/bin/Debug/net10.0-android/${{ matrix.runtime }}/com.cistanas.mobile-Signed.apk
+          smoke=CistaNAS.Mobile/bin/Debug/smoke/net10.0-android/${{ matrix.runtime }}/com.cistanas.mobile.smoke-Signed.apk
+          test -f "$ordinary" && test -f "$smoke"
+          if unzip -Z1 "$ordinary" | grep -E 'assets/viewer(-v8)?-video.enc'; then exit 1; fi
+          unzip -Z1 "$smoke" | grep -Fx 'assets/viewer-v8-video.enc'
+          # Verify both the mobile-head runner and the core transport seam are absent from ordinary builds.
+          ordinary_core=CistaNAS.Mobile.Core/bin/Debug/net10.0/CistaNAS.Mobile.Core.dll
+          smoke_core=CistaNAS.Mobile.Core/bin/Debug/smoke/net10.0/CistaNAS.Mobile.Core.dll
+          ordinary_head=CistaNAS.Mobile/bin/Debug/net10.0-android/${{ matrix.runtime }}/CistaNAS.Mobile.dll
+          smoke_head=CistaNAS.Mobile/bin/Debug/smoke/net10.0-android/${{ matrix.runtime }}/CistaNAS.Mobile.dll
+          test -f "$ordinary_core" && test -f "$smoke_core" && test -f "$ordinary_head" && test -f "$smoke_head"
+          if grep -aFq 'SmokeV8HandlerFactory' "$ordinary_core" || grep -aFq 'AndroidUiFixture' "$ordinary_head"; then exit 1; fi
+          grep -aFq 'SmokeV8HandlerFactory' "$smoke_core"
+          grep -aFq 'AndroidUiFixture' "$smoke_head"
+          echo 'ANDROID_UI_TEST_BUILD_ISOLATION_PASS'
+          aapt=$(find "$ANDROID_HOME/build-tools" -type f -name aapt | sort -V | tail -n1)
+          test -x "$aapt"
+          "$aapt" dump badging "$ordinary" | grep -F "package: name='com.cistanas.mobile'"
+          "$aapt" dump badging "$smoke" | grep -F "package: name='com.cistanas.mobile.smoke'"
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: v8-native-smoke-${{ matrix.runtime }}
+          path: CistaNAS.Mobile/bin/Debug/smoke/net10.0-android/${{ matrix.runtime }}/com.cistanas.mobile.smoke-Signed.apk
+          retention-days: 7
+      - name: Attempt repeated native V8 video only with preauthorized emulator
+        if: matrix.runtime == 'android-x64'
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ ! -r /dev/kvm ] || [ ! -w /dev/kvm ]; then
+            echo 'V8_NATIVE_ANDROID_BLOCKED existing KVM access unavailable; no native pass claimed'
+            exit 0
+          fi
+          emulator="$ANDROID_HOME/emulator/emulator"
+          avdmanager="$ANDROID_HOME/cmdline-tools/latest/bin/avdmanager"
+          sdkmanager="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          adb="$ANDROID_HOME/platform-tools/adb"
+          if ! [ -x "$emulator" ] || ! [ -x "$avdmanager" ] || ! [ -x "$sdkmanager" ] || ! [ -x "$adb" ]; then
+            echo 'V8_NATIVE_ANDROID_BLOCKED emulator tools unavailable; no native pass claimed'
+            exit 0
+          fi
+          if "$adb" devices | tail -n+2 | grep -q '[^[:space:]]'; then
+            echo 'V8_NATIVE_ANDROID_BLOCKED preexisting device; no device touched'
+            exit 0
+          fi
+          image='system-images;android-35;google_apis;x86_64'
+          "$sdkmanager" "$image"
+          echo no | "$avdmanager" create avd -n cista-v8-repeat-fixture -k "$image" --force
+          "$emulator" -avd cista-v8-repeat-fixture -port 5554 -no-window -no-audio -no-boot-anim -gpu swiftshader_indirect -accel on > /tmp/cista-v8-emulator.log 2>&1 &
+          emulator_pid=$!
+          trap 'kill "$emulator_pid" >/dev/null 2>&1 || true; wait "$emulator_pid" || true' EXIT
+          timeout 180 "$adb" -s emulator-5554 wait-for-device
+          for attempt in {1..90}; do
+            if [ "$("$adb" -s emulator-5554 shell getprop sys.boot_completed | tr -d '\r')" = '1' ]; then break; fi
+            sleep 2
+          done
+          test "$("$adb" -s emulator-5554 shell getprop sys.boot_completed | tr -d '\r')" = '1'
+          "$adb" -s emulator-5554 install CistaNAS.Mobile/bin/Debug/smoke/net10.0-android/android-x64/com.cistanas.mobile.smoke-Signed.apk
+          "$adb" -s emulator-5554 logcat -c
+          "$adb" -s emulator-5554 shell am start -W -n com.cistanas.mobile.smoke/com.cistanas.mobile.StreamingSmokeActivity --ez v8-video true
+          for attempt in {1..100}; do
+            "$adb" -s emulator-5554 logcat -d -s CistaNASSmoke:I AndroidRuntime:E > /tmp/cista-v8-repeat.log
+            if grep -E 'V8_NATIVE_REPEAT_PASS OPENS=2 FULL_SHA=[0-9A-F]{64} SAME_PID=[0-9]+ CACHE_CLEAR' /tmp/cista-v8-repeat.log; then exit 0; fi
+            if grep -E 'CistaNASSmoke.*FAIL|FATAL EXCEPTION' /tmp/cista-v8-repeat.log; then exit 1; fi
+            sleep 2
+          done
+          cat /tmp/cista-v8-repeat.log
+          exit 1

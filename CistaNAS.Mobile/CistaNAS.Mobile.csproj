@@ -8,6 +8,7 @@
     <Nullable>enable</Nullable>
     <SupportedOSPlatformVersion>24</SupportedOSPlatformVersion>
     <ApplicationId>com.cistanas.mobile</ApplicationId>
+    <ApplicationId Condition="'$(EnableAndroidSmokeTests)' == 'true'">com.cistanas.mobile.smoke</ApplicationId>
     <ApplicationVersion>1</ApplicationVersion>
     <ApplicationDisplayVersion>1.0.0</ApplicationDisplayVersion>
     <AndroidManifest>AndroidManifest.xml</AndroidManifest>
@@ -24,9 +25,9 @@
   </PropertyGroup>
 
   <ItemGroup>
-    <PackageReference Include="Avalonia" Version="12.0.5" />
-    <PackageReference Include="Avalonia.Android" Version="12.0.5" />
-    <PackageReference Include="Avalonia.Themes.Fluent" Version="12.0.5" />
+    <PackageReference Include="Avalonia" Version="12.2.2" />
+    <PackageReference Include="Avalonia.Android" Version="12.2.2" />
+    <PackageReference Include="Avalonia.Themes.Fluent" Version="12.2.2" />
   </ItemGroup>
 
   <ItemGroup>
@@ -35,12 +36,18 @@
     <Compile Include="..\CistaNAS.Client\Services\ImagePreviewDecoder.cs" Link="Views\ImagePreviewDecoder.cs" />
   </ItemGroup>
 
+  <PropertyGroup Condition="'$(EnableAndroidSmokeTests)' == 'true' And '$(Configuration)' == 'Debug'">
+    <DefineConstants>$(DefineConstants);CISTANAS_ANDROID_SMOKE</DefineConstants>
+  </PropertyGroup>
+
   <!-- Native test entry points are absent from ordinary and release APKs. -->
   <ItemGroup>
     <Compile Remove="Testing\**\*.cs" />
     <Compile Include="Testing\**\*.cs" Condition="'$(EnableAndroidSmokeTests)' == 'true' And '$(Configuration)' == 'Debug'" />
     <AndroidAsset Include="..\CistaNAS.Tests\TestResults\viewer-video.enc"
                   Link="viewer-video.enc" Condition="'$(EnableAndroidSmokeTests)' == 'true' And '$(Configuration)' == 'Debug'" />
+    <AndroidAsset Include="..\CistaNAS.Tests\TestResults\viewer-v8-video.enc"
+                  Link="viewer-v8-video.enc" Condition="'$(EnableAndroidSmokeTests)' == 'true' And '$(Configuration)' == 'Debug'" />
   </ItemGroup>
   <Target Name="RejectReleaseSmokeTests" BeforeTargets="PrepareForBuild"
           Condition="'$(EnableAndroidSmokeTests)' == 'true' And '$(Configuration)' != 'Debug'">

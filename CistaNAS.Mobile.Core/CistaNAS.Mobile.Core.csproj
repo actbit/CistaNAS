@@ -7,6 +7,15 @@
     <Nullable>enable</Nullable>
   </PropertyGroup>
 
+  <PropertyGroup Condition="'$(EnableAndroidSmokeTests)' == 'true' And '$(Configuration)' == 'Debug'">
+    <DefineConstants>$(DefineConstants);CISTANAS_ANDROID_SMOKE</DefineConstants>
+    <IntermediateOutputPath>obj\$(Configuration)\smoke\</IntermediateOutputPath>
+    <OutputPath>bin\$(Configuration)\smoke\</OutputPath>
+  </PropertyGroup>
+  <ItemGroup Condition="'$(EnableAndroidSmokeTests)' == 'true' And '$(Configuration)' == 'Debug'">
+    <InternalsVisibleTo Include="CistaNAS.Mobile" />
+  </ItemGroup>
+
   <ItemGroup>
     <PackageReference Include="CommunityToolkit.Mvvm" Version="8.4.2" />
   </ItemGroup>

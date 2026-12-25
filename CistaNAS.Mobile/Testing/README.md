@@ -1,5 +1,5 @@
 Native adapters require an Android device or emulator (API 26+ for PDF).
-Ordinary APKs exclude the smoke Activity and its encrypted fixture. Release builds reject the test switch.
+Ordinary APKs exclude the smoke Activity and its encrypted fixtures. Debug smoke uses the separate application ID `com.cistanas.mobile.smoke` and cannot replace the ordinary APK. Release builds reject the test switch.
 Smoke APKs and intermediate packages use separate `bin/Debug/smoke` and `obj/Debug/smoke`
 directories so switching the test flag cannot leave fixture assets in the ordinary incremental APK.
 Run `./CistaNAS.Mobile/Testing/TestPackageIsolation.ps1` to build an ordinary APK, a smoke APK,
@@ -10,11 +10,20 @@ From the repository root with PowerShell 7, .NET Android and ffmpeg installed:
 ```powershell
 ./CistaNAS.Mobile/Testing/GenerateVideoFixture.ps1
 dotnet build CistaNAS.Mobile -p:RuntimeIdentifier=android-x64 -p:EmbedAssembliesIntoApk=true -p:EnableAndroidSmokeTests=true
-adb install -r CistaNAS.Mobile/bin/Debug/smoke/net10.0-android/android-x64/com.cistanas.mobile-Signed.apk
+adb install -r CistaNAS.Mobile/bin/Debug/smoke/net10.0-android/android-x64/com.cistanas.mobile.smoke-Signed.apk
 adb logcat -c
-adb shell am start -n com.cistanas.mobile/.StreamingSmokeActivity
+adb shell am start -n com.cistanas.mobile.smoke/com.cistanas.mobile.StreamingSmokeActivity
 adb logcat -s CistaNASSmoke
 ```
+
+For the V8 synthetic same-process repeat fixture, run on an approved isolated target:
+
+```powershell
+adb -s SERIAL shell am start -W -n com.cistanas.mobile.smoke/com.cistanas.mobile.StreamingSmokeActivity --ez v8-video true
+adb -s SERIAL logcat -d -s CistaNASSmoke:I AndroidRuntime:E
+```
+
+Require both first-frame/pause/seek/resume markers and `V8_NATIVE_REPEAT_PASS OPENS=2 ... SAME_PID=... CACHE_CLEAR`. This uses an independently generated pinned reader, not a signed HTTPS session or user data.
 
 To exercise the actual private viewer UI, use `am start -W -S` with `--es viewer pdf`,
 `--es viewer video` or `--es viewer audio` (this resets the test process between fixtures).
@@ -35,9 +44,18 @@ checks that failed playback disables controls, exercises PDF page-button orderin
 and closes the PDF viewer while holding its render lock to verify the UI does not wait.
 The render-lock simulation uses reflection only in this opt-in Debug test Activity.
 
-After testing, build without EnableAndroidSmokeTests and reinstall the ordinary APK from
+After testing, build without EnableAndroidSmokeTests and install the ordinary APK from
 `bin/Debug/net10.0-android/android-x64`. When upgrading from a version that did not isolate smoke
 outputs, use `-t:Rebuild` once to discard the old incremental package. Verify that
 the smoke Activity is absent, and start the resolved launcher Activity three times in succession.
 It should stay alive as one MainActivity instance (the Avalonia single-view root cannot be attached
 to multiple Activities). Also check returning from the private viewer to the main screen.
+
+## Ordinary Android UI over generated HTTPS
+
+The opt-in Debug smoke APK can exercise the actual Connect, Login, Volumes, and received-share screens using a disposable localhost HTTPS server. It does not preinstall a JWT, bypass signed identity confirmation, install a certificate in the OS, use real user files, or disable FLAG_SECURE. The test-only transport checks the exact loopback origin and generated certificate and uses private custom-root trust; the ordinary build contains neither the transport seam nor this runner.
+
+1. In a fresh ignored TestResults subdirectory, generate a small strict self-contained H.264 MP4 with FFmpeg (test input only). Set CISTANAS_ANDROID_UI_FIXTURE_DIR to that absolute directory and CISTANAS_V8_MP4_FIXTURE to the generated MP4; leave CISTANAS_V8_NATIVE_RECIPIENT_FIXTURE unset. Run only V8OwnerVolumeEndpointTests.RealHttpsOwnerSharesToOfflineRecipientWhoReturnsAndOpensTheSameGroupKey. It publishes the signed fixture, verifies the existing managed handoff, and atomically writes android-ui-ready.json; the listener stays loopback-only and waits at most five minutes.
+2. Use only an explicitly authorized dedicated emulator, verify the APK is com.cistanas.mobile.smoke, and install it fresh in that test environment. Read the loopback port from the generated configuration, ensure that port is not already mapped, then use adb reverse for that exact port. Stream the generated JSON into files/android-ui-ready.json under run-as com.cistanas.mobile.smoke (a Debug-only package-private file), then launch its ordinary MainActivity. Do not log the configuration or use production credentials. The app reads and deletes the one-shot fixture input.
+3. Inspect only the smoke app process log tag CistaNASAndroidUi. Require CONNECT_PAGE_TO_LOGIN, LOGIN_TO_VOLUMES, INDEPENDENT_SELF_OWNER_CONFIRMED, CERTIFIED_VIDEO_SELECTED, two NATIVE_OPEN markers with first frame/playing/pause-resume/full SHA and same PID, then ANDROID_UI_PATH_PASS with CACHE_CLEAR and LOGOUT; reject any failure or different process. The test uses real UI controls and private native viewer lifetimes, not a preconstructed synthetic reader.
+4. Remove only the fixture's adb reverse mapping, create the android-ui-done marker in the test directory and wait for the server test to exit. The marker allows teardown; it is not native proof. Retain the app-only pass logs and scope. Do not claim the ordinary production Program has activated the candidate V8 routes; the server is an isolated existing test composition.

@@ -214,6 +214,34 @@ public sealed class V8PinnedFileReaderTests
         Assert.Equal(1, fetchCount);
     }
 
+    [Fact]
+    public async Task PlaybackCacheEvictsAcrossOrdinalAndDoesNotExtendFreshness()
+    {
+        using var fixture = new Fixture(1024 * 1024);
+        using var login = new CancellationTokenSource();
+        List<int> fetched = [];
+        using var reader = V8PinnedFileReader.Open(fixture.Scope, fixture.Descriptor, fixture.GroupKey,
+            (request, target, _) =>
+            {
+                fetched.Add(request.Ordinal);
+                return fixture.Fetch(request, target);
+            }, login.Token, allowAuthenticatedRamCache: true);
+        byte[] output = new byte[37];
+        Assert.Equal(37, await reader.ReadAsync(0, output));
+        Assert.Equal(37, await reader.ReadAsync(10, output));
+        Assert.Equal(new[] { 0 }, fetched);
+        Assert.Equal(37, await reader.ReadAsync(fixture.ChunkSize, output));
+        Assert.Equal(37, await reader.ReadAsync(0, output));
+        Assert.Equal(new[] { 0, 1, 0 }, fetched);
+        await Task.Delay(500);
+        Assert.Equal(37, await reader.ReadAsync(10, output));
+        Assert.Equal(new[] { 0, 1, 0 }, fetched);
+        await Task.Delay(1700);
+        Assert.Equal(37, await reader.ReadAsync(10, output));
+        Assert.Equal(new[] { 0, 1, 0, 0 }, fetched);
+        Assert.Equal(fixture.Plain.AsSpan(10, output.Length).ToArray(), output);
+    }
+
     private sealed class Fixture : IDisposable
     {
         private readonly byte[] _salt = E2eeCrypto.GenerateFileSalt();

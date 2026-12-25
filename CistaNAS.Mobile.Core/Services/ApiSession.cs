@@ -10,6 +10,9 @@ public sealed class ApiSession : IDisposable
 {
     private readonly AuthHeaderHandler _authHandler;
     private readonly HttpClient _http;
+#if CISTANAS_ANDROID_SMOKE
+    internal Func<HttpMessageHandler>? SmokeV8HandlerFactory { get; set; }
+#endif
     // The destination and its credential must be observed as one state. Separate
     // reads could send a new server's token to the old destination during a switch.
     private sealed record AuthorizationState(Uri? Server, string? Token, long Version);
@@ -77,7 +80,13 @@ public sealed class ApiSession : IDisposable
         var state = Volatile.Read(ref _authorization);
         if (state.Server is not { Scheme: "https" } origin || string.IsNullOrWhiteSpace(state.Token))
             return null;
+#if CISTANAS_ANDROID_SMOKE
+        var session = SmokeV8HandlerFactory is { } factory
+            ? new V8EnrollmentSession(this, origin, state.Version, new CistaNasV8SigningIdentityClient(origin, state.Token, factory()))
+            : new V8EnrollmentSession(this, origin, state.Token, state.Version);
+#else
         var session = new V8EnrollmentSession(this, origin, state.Token, state.Version);
+#endif
         if (!session.IsCurrent)
         {
             session.Dispose();

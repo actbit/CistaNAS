@@ -15,6 +15,12 @@ internal sealed class StreamingMediaDataSource(ReadOnlyFileContent content, Acti
             int read = content.ReadAsync(position, buffer.AsMemory(offset, size)).AsTask().GetAwaiter().GetResult();
             return read == 0 && size > 0 ? -1 : read;
         }
+        catch (Exception) when (content.Cancellation.IsCancellationRequested)
+        {
+            // Closing or replacing a viewer is intentional cancellation, not a decoder failure.
+            // Do not dispatch Reset/Error against a native player which is being released.
+            throw new Java.IO.IOException("表示が終了しました。");
+        }
         catch (Exception)
         {
             // Some native decoders treat a failed read as EOF and do not send an

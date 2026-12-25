@@ -8,7 +8,8 @@ $repoRoot = Split-Path (Split-Path $PSScriptRoot -Parent) -Parent
 $mobileRoot = Join-Path $repoRoot 'CistaNAS.Mobile'
 $project = Join-Path $mobileRoot 'CistaNAS.Mobile.csproj'
 $fixture = Join-Path $repoRoot 'CistaNAS.Tests/TestResults/viewer-video.enc'
-if (-not (Test-Path -LiteralPath $fixture)) {
+$v8Fixture = Join-Path $repoRoot 'CistaNAS.Tests/TestResults/viewer-v8-video.enc'
+if (-not (Test-Path -LiteralPath $fixture) -or -not (Test-Path -LiteralPath $v8Fixture)) {
     & (Join-Path $PSScriptRoot 'GenerateVideoFixture.ps1')
 }
 
@@ -23,14 +24,17 @@ function Build-Package([bool]$Smoke, [bool]$Rebuild = $false) {
 function Assert-Package([bool]$Smoke) {
     $mode = if ($Smoke) { 'Debug/smoke' } else { 'Debug' }
     $relative = "$mode/net10.0-android/$RuntimeIdentifier"
-    $package = Join-Path $mobileRoot "bin/$relative/com.cistanas.mobile-Signed.apk"
+    $applicationId = if ($Smoke) { 'com.cistanas.mobile.smoke' } else { 'com.cistanas.mobile' }
+    $package = Join-Path $mobileRoot "bin/$relative/$applicationId-Signed.apk"
     $archive = [System.IO.Compression.ZipFile]::OpenRead($package)
     try {
         $hasFixture = $null -ne $archive.GetEntry('assets/viewer-video.enc')
-        if ($hasFixture -ne $Smoke) { throw "Unexpected fixture inclusion: $package" }
+        $hasV8Fixture = $null -ne $archive.GetEntry('assets/viewer-v8-video.enc')
+        if ($hasFixture -ne $Smoke -or $hasV8Fixture -ne $Smoke) { throw "Unexpected fixture inclusion: $package" }
     }
     finally { $archive.Dispose() }
     [xml]$manifest = Get-Content (Join-Path $mobileRoot "obj/$relative/android/AndroidManifest.xml") -Raw
+    if ($manifest.manifest.package -ne $applicationId) { throw 'Unexpected application ID; smoke must not replace ordinary APK.' }
     $ns = 'http://schemas.android.com/apk/res/android'
     $hasSmoke = @($manifest.manifest.application.activity | Where-Object {
         $_.GetAttribute('name', $ns) -eq 'com.cistanas.mobile.StreamingSmokeActivity'

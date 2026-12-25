@@ -3,6 +3,7 @@ using System.Text;
 using CistaNAS.Client.Api;
 using CistaNAS.Mobile.Core.Services;
 using CistaNAS.Shared.Crypto.V8;
+using CistaNAS.Shared.Media;
 using CommunityToolkit.Mvvm.ComponentModel;
 using CommunityToolkit.Mvvm.Input;
 
@@ -14,6 +15,8 @@ public sealed partial class V8ReceiverSlotsViewModel
     private const int ReceivedImageLimit = 8 * 1024 * 1024;
     private CancellationTokenSource? _previewStop;
     private V8ReadOnlyFileContent? _openReceivedPdf;
+    private V8ReadOnlyFileContent? _openReceivedVideo;
+    [ObservableProperty] private bool _hasReceivedVideoCandidate;
     [ObservableProperty] private bool _hasNamedReceivedPdf;
     [ObservableProperty] private bool _hasNamedReceivedExport;
     [ObservableProperty] private string _receivedExportWarning = "";
@@ -29,6 +32,7 @@ public sealed partial class V8ReceiverSlotsViewModel
     partial void OnSelectedReceivedFileChanged(V8ReceivedFileCandidateRow? value)
     {
         HasSelectedReceivedFile = value is not null;
+        HasReceivedVideoCandidate = value is { VerifiedName: null };
         HasNamedReceivedExport = value?.VerifiedName is not null;
         HasNamedReceivedPdf = value?.VerifiedName is { } named
             && string.Equals(Path.GetExtension(named.RelativePath), ".pdf", StringComparison.OrdinalIgnoreCase);
@@ -49,6 +53,9 @@ public sealed partial class V8ReceiverSlotsViewModel
         var pdf = _openReceivedPdf;
         _openReceivedPdf = null;
         pdf?.Dispose();
+        var video = _openReceivedVideo;
+        _openReceivedVideo = null;
+        video?.Dispose();
         ReceivedPreviewPassword = ReceivedPreviewVaultPassphrase = "";
         HasReceivedPreview = HasReceivedImage = false;
         ReceivedPreview = ReceivedPreviewStatus = "";
@@ -68,6 +75,81 @@ public sealed partial class V8ReceiverSlotsViewModel
         ArgumentNullException.ThrowIfNull(show);
         return OpenPreviewCoreAsync(decode, show, false, ct);
     }
+
+    [RelayCommand]
+    private Task OpenReceivedVideoAsync(CancellationToken ct) => RunSessionBusyAsync(async () =>
+    {
+        if (_scope is not { } scope || _discovery is not { } discovery || !IsBound
+            || _certifiedSelection is not { } volume || _certifiedOwner is not { } owner
+            || SelectedReceivedFile is not { VerifiedName: null } selected
+            || !ReceivedFiles.Contains(selected)) return;
+        using var operation = BeginOperation(app, ct);
+        using var stop = CancellationTokenSource.CreateLinkedTokenSource(operation.Cancellation, scope.Cancellation);
+        long revision = _receivedInputRevision;
+        byte[] password = [];
+        V8PinnedFileReader? reader = null;
+        V8ReadOnlyFileContent? local = null;
+        try
+        {
+            try
+            {
+                if (ReceivedPreviewPassword.Length is > 0 and <= 256)
+                    password = Encoding.UTF8.GetBytes(ReceivedPreviewPassword);
+            }
+            finally { ClearReceivedPreview(); }
+            _previewStop = stop;
+            if (password.Length == 0) throw new InvalidDataException();
+            var hint = new CistaNasV8SigningIdentityClient.V8ReceivedFileHint(selected.FileId, selected.Generation);
+            reader = await discovery.OpenCertifiedVolumeFileAsync(volume, owner, hint, password,
+                stop.Token, allowAuthenticatedRamCache: true) ?? throw new InvalidDataException();
+            CryptographicOperations.ZeroMemory(password);
+            if (!IsCurrent()) return;
+            local = new V8ReadOnlyFileContent(selected.FileId.ToString("D") + ".mp4", reader);
+            reader = null;
+            try { await V8SelfContainedMp4.VerifyAsync(local.Length, local.ReadAsync, stop.Token); }
+            catch (InvalidDataException ex)
+            {
+                Publish(() => ReceivedPreviewStatus = ex.Message);
+                return;
+            }
+            if (!IsCurrent()) return;
+            if (!await app.Viewer.LaunchAsync(local))
+            {
+                Publish(() => ReceivedPreviewStatus = "この端末では MP4 をアプリ内表示できません。");
+                return;
+            }
+            if (!IsCurrent()) return;
+            var opened = local;
+            Publish(() =>
+            {
+                _openReceivedVideo = opened;
+                local = null;
+                ReceivedPreviewStatus = "所有者の署名を照合済み: " + selected.Label;
+            });
+        }
+        catch (OperationCanceledException) { }
+        catch (Exception ex) when (ex is InvalidDataException or ArgumentException or CryptographicException
+            or HttpRequestException or IOException or InvalidOperationException or NotSupportedException)
+        {
+            Publish(() => ReceivedPreviewStatus = "MP4を開けませんでした。署名・世代・受け取り用パスワードを確認してください。");
+        }
+        finally
+        {
+            if (ReferenceEquals(_previewStop, stop)) _previewStop = null;
+            local?.Dispose();
+            reader?.Dispose();
+            CryptographicOperations.ZeroMemory(password);
+        }
+
+        bool IsCurrent() => !stop.IsCancellationRequested && scope.IsCurrent
+            && ReferenceEquals(_previewStop, stop) && ReferenceEquals(_discovery, discovery)
+            && revision == _receivedInputRevision && ReferenceEquals(SelectedReceivedFile, selected);
+
+        void Publish(Action update) => operation.Commit(() =>
+        {
+            if (IsCurrent()) update();
+        });
+    });
 
     public enum ReceivedExportResult { Saved, Cancelled, Failed, CleanupFailed }
 

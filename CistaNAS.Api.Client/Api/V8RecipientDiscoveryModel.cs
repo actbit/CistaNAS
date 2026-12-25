@@ -116,7 +116,7 @@ public sealed class V8RecipientDiscoveryModel : IDisposable
     /// a statement signed by the independently pinned owner. The hint is not proof of freshness.</summary>
     internal async Task<V8PinnedFileReader?> OpenCertifiedVolumeFileAsync(
         V8CertifiedRecipientVolume selected, V8VerifiedSlotOwner owner, V8ReceivedFileHint hint,
-        ReadOnlyMemory<byte> slotPassphrase, CancellationToken ct)
+        ReadOnlyMemory<byte> slotPassphrase, CancellationToken ct, bool allowAuthenticatedRamCache = false)
     {
         if (hint.FileId == Guid.Empty || hint.ContentGeneration < 1)
             throw new ArgumentException("Choose an exact file ID and generation.", nameof(hint));
@@ -127,7 +127,7 @@ public sealed class V8RecipientDiscoveryModel : IDisposable
             new V8FileDekContext(_scope.DeploymentId, selected.VolumeId, hint.FileId, selected.KeyEpoch),
             hint.ContentGeneration);
         var reader = await _client.OpenDeliveredRecipientFileAsync(_scope, attachment.Key, hint, expected,
-            slotPassphrase, _login, op.Token).ConfigureAwait(false);
+            slotPassphrase, _login, op.Token, allowAuthenticatedRamCache).ConfigureAwait(false);
         try
         {
             lock (_gate)

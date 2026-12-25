@@ -23,6 +23,7 @@ public sealed class StreamingViewerActivity : Activity
     private bool _prepared;
     private bool _resumed;
     private bool _mediaFailed;
+    private bool _videoRenderingStarted;
     private SurfaceView? _videoSurface;
     private SurfaceCallbacks? _surfaceCallbacks;
     private PdfRenderer? _pdf;
@@ -68,6 +69,7 @@ public sealed class StreamingViewerActivity : Activity
 
     private void OpenMedia(LinearLayout layout)
     {
+        Android.Util.Log.Debug("CistaNAS", "Native media viewer created");
         _player = new MediaPlayer();
         _media = new StreamingMediaDataSource(_content!, () => RunOnUiThread(() =>
             MediaFailed(new IOException("ファイルを読み取れませんでした。接続を確認してください。"))));
@@ -97,6 +99,7 @@ public sealed class StreamingViewerActivity : Activity
         {
             if (_destroyed || _mediaFailed) return;
             _prepared = true;
+            Android.Util.Log.Debug("CistaNAS", "Native media viewer prepared");
             _play.Enabled = true;
             _status.Text = _content!.Name;
             RunMediaAction(() =>
@@ -106,6 +109,14 @@ public sealed class StreamingViewerActivity : Activity
                 _positionHandler = new Handler(Looper.MainLooper!);
                 UpdatePosition();
             });
+        };
+        _player.Info += (_, e) =>
+        {
+            if (!_destroyed && !_mediaFailed && (int)e.What == 3) // MEDIA_INFO_VIDEO_RENDERING_START
+            {
+                _videoRenderingStarted = true;
+                Android.Util.Log.Debug("CistaNAS", "Native media viewer first frame");
+            }
         };
         _player.Completion += (_, _) => { if (!_destroyed) _play.Text = "再生"; };
         _player.Error += (_, e) =>
@@ -147,6 +158,7 @@ public sealed class StreamingViewerActivity : Activity
     {
         if (_destroyed || _mediaFailed) return;
         _mediaFailed = true;
+        Android.Util.Log.Warn("CistaNAS", "Native media viewer failed");
         _prepared = false;
         _positionHandler?.RemoveCallbacksAndMessages(null);
         if (_play is not null) _play.Enabled = false;
@@ -271,6 +283,7 @@ public sealed class StreamingViewerActivity : Activity
             () => _surfaceCallbacks?.Dispose(),
             () => _positionHandler?.Dispose());
         if (failures > 0) Android.Util.Log.Warn("CistaNAS", "Native viewer resource cleanup failed.");
+        else if (_player is not null) Android.Util.Log.Debug("CistaNAS", "Native media viewer released");
     }
 
     private async Task DisposePdfAsync()
