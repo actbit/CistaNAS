@@ -340,50 +340,86 @@ jobs:
           </Project>
           EOF
           mkdir -p artifacts/test-results
+          test_exit=0
+          console=artifacts/test-results/v8-sequential-kernel.log
           CISTANAS_QA_SEQ_KERNEL=1 CISTANAS_QA_SEQ_CLI_DLL="$PWD/artifacts/fuse/cistanas-fuse.dll" \
             dotnet test QaV8NamedSequential -c Release -m:1 -p:BuildInParallel=false \
             --filter "FullyQualifiedName=CistaNAS.Tests.V8NamedSequentialOwnerReopenHttpsTests.OwnerOrdinaryPinnedReopensThirdNamedSequentialFileAfterRestart|FullyQualifiedName=CistaNAS.Tests.V8NamedSequentialOwnerReopenHttpsTests.StandaloneCliDiscoversNamedSequentialWriterAndReopensIndependentPair|FullyQualifiedName=CistaNAS.Tests.V8NamedSequentialOwnerReopenHttpsTests.OwnerOrdinaryPinnedReopensBoundedRandomThirdFileAfterRestart" \
-            --logger 'console;verbosity=normal' --logger 'trx;LogFileName=v8-sequential-kernel.trx' \
-            --results-directory "$PWD/artifacts/test-results"
+            --logger 'console;verbosity=minimal' --logger 'trx;LogFileName=v8-sequential-kernel.trx' \
+            --results-directory "$PWD/artifacts/test-results" > "$console" 2>&1 || test_exit=$?
+          # Keep complete test evidence on failure, but avoid sending tens of
+          # thousands of SQL lines to the job log. The actual test status and
+          # all mandatory kernel assertions below still gate this job.
+          tail -n 20 "$console" | cut -c1-600
+          if [ "$test_exit" -ne 0 ]; then
+            python3 - <<'PYDIAG'
+          import pathlib, xml.etree.ElementTree as ET
+          report = pathlib.Path("artifacts/test-results/v8-sequential-kernel.trx")
+          if not report.exists():
+              print("No TRX was produced; consult the preserved console log.")
+          else:
+              root = ET.parse(report).getroot()
+              for result in root.findall(".//{*}UnitTestResult"):
+                  print("KERNEL_TEST", result.get("testName"), result.get("outcome"))
+                  if result.get("outcome") != "Passed":
+                      for field in ("Message", "StackTrace"):
+                          for node in result.findall(".//{*}" + field):
+                              print(field, (node.text or "")[:6000])
+                      for node in result.findall(".//{*}StdOut"):
+                          for line in (node.text or "").splitlines():
+                              if "V8_NATIVE_RANDOM_STAGE" in line:
+                                  print(line[:500])
+          PYDIAG
+            exit "$test_exit"
+          fi
           report=artifacts/test-results/v8-sequential-kernel.trx
-          grep -F 'V8_NATIVE_BOUNDED_RANDOM_RDWR_CROSS_CHUNK_TRUNCATE_ZERO_EXTEND_FSYNC_FULL_SHA G3' "$report"
-          grep -F 'V8_SEQ_NATIVE_O_WRONLY_FTRUNCATE_WRITE_FSYNC G2' "$report"
-          grep -F 'V8_SEQ_NATIVE_O_WRONLY_FTRUNCATE_WRITE_FSYNC G3' "$report"
-          grep -F 'V8_SEQ_NAMED_G3_HTTPS_FINALIZE_REPLAY' "$report"
-          grep -F 'V8_SEQ_NATIVE_O_WRONLY_FTRUNCATE_WRITE_FSYNC G4' "$report"
-          grep -F 'V8_SEQ_ACTUAL_OWNER_PROJECTION_WRITE G2' "$report"
-          grep -F 'V8_SEQ_ACTUAL_OWNER_PROJECTION_WRITE G3' "$report"
-          grep -F 'V8_SEQ_ACTUAL_OWNER_PROJECTION_WRITE G4' "$report"
-          grep -F 'V8_SEQ_DISCOVERED_EXACT_MOUNT_TARGET G2' "$report"
-          grep -F 'V8_SEQ_DISCOVERED_EXACT_MOUNT_TARGET G3' "$report"
-          grep -F 'V8_SEQ_DISCOVERED_EXACT_MOUNT_TARGET G4' "$report"
-          grep -F 'V8_SEQ_PRIVATE_CAPABILITY_STOPPED G2' "$report"
-          grep -F 'V8_SEQ_PRIVATE_CAPABILITY_STOPPED G3' "$report"
-          grep -F 'V8_SEQ_PRIVATE_CAPABILITY_STOPPED G4' "$report"
-          grep -F 'V8_SEQ_NAMED_G4_HTTPS_FINALIZE_REPLAY' "$report"
-          grep -F 'V8_SEQ_WRITER_DRAIN_HTTPS GENERATION=2 READ=200 NEW_BEGIN=503 RECEIPTS=2' "$report"
-          grep -F 'V8_SEQ_WRITER_DRAIN_HTTPS GENERATION=3 READ=200 NEW_BEGIN=503 RECEIPTS=3' "$report"
-          grep -F 'V8_OWNER_SHARED_DRAIN GENERATION=2 CAPABILITIES=5 SAVE_ROUTES=15 NAMESPACE=4 BOOTSTRAP=1 READS_OK UNCHANGED_CUT' "$report"
-          grep -F 'V8_OWNER_SHARED_DRAIN GENERATION=3 CAPABILITIES=5 SAVE_ROUTES=15 NAMESPACE=4 BOOTSTRAP=1 READS_OK UNCHANGED_CUT' "$report"
-          grep -F 'V8_CONTROL_SHARED_DRAIN GENERATION=2 ENROLLMENT=503 SLOT=503 DELIVERY=503 VAULT_CONSENT=503 ENVELOPE=503 READS_OK DEFAULT_OFF' "$report"
-          grep -F 'V8_CONTROL_SHARED_DRAIN GENERATION=3 ENROLLMENT=503 SLOT=503 DELIVERY=503 VAULT_CONSENT=503 ENVELOPE=503 READS_OK DEFAULT_OFF' "$report"
-          grep -F 'V8_OWNER_PROOF_DRAIN GENERATION=2 PROOF_PUT=503' "$report"
-          grep -F 'V8_OWNER_PROOF_DRAIN GENERATION=3 PROOF_PUT=503' "$report"
-          grep -F 'V8_SEQ_NATIVE_KERNEL_REMOUNT_FULL_SHA' "$report"
-          grep -E 'V8_SEQ_STOPPED_PAIRED_CAPTURE GENERATION=2 CUT=[0-9]+ OBJECTS=[0-9]+' "$report"
-          grep -E 'V8_SEQ_STOPPED_PAIRED_CAPTURE GENERATION=3 CUT=[0-9]+ OBJECTS=[0-9]+' "$report"
-          grep -E 'V8_SEQ_STOPPED_PAIRED_RESTORED GENERATION=4 CUT=[0-9]+ OBJECTS=16 PRIOR_G2_G3_VERIFIED' "$report"
-          grep -F 'V8_SEQ_WRITER_DRAIN_HTTPS GENERATION=4 READ=200 NEW_BEGIN=503 RECEIPTS=4' "$report"
-          grep -F 'V8_OWNER_SHARED_DRAIN GENERATION=4 CAPABILITIES=5 SAVE_ROUTES=15 NAMESPACE=4 BOOTSTRAP=1 READS_OK UNCHANGED_CUT' "$report"
-          grep -F 'V8_CONTROL_SHARED_DRAIN GENERATION=4 ENROLLMENT=503 SLOT=503 DELIVERY=503 VAULT_CONSENT=503 ENVELOPE=503 READS_OK DEFAULT_OFF' "$report"
-          grep -F 'V8_OWNER_PROOF_DRAIN GENERATION=4 PROOF_PUT=503' "$report"
-          grep -E 'V8_SEQ_NATIVE_INDEPENDENT_PAIR_RO_FULL_SHA [0-9A-F]{64}' "$report"
-          grep -E 'V8_SEQ_INDEPENDENT_PAIRED_RESTORE_RECIPIENT_SHA [0-9A-F]{64} CUT=[0-9]+' "$report"
-          grep -E 'V8_SEQ_OWNER_ORDINARY_REOPEN_FULL_SHA .* G4' "$report"
-          grep -F 'V8_SEQ_STANDALONE_CLI_WRITE_FSYNC BYTES=5242899' "$report"
-          grep -F 'V8_SEQ_CLI_STOPPED_PAIR_RESTORED CUT=2 OBJECTS=6' "$report"
-          grep -E 'V8_SEQ_STANDALONE_CLI_RESTORE_SHA [0-9A-F]{64} BYTES=5242899' "$report"
-          grep -E 'V8_SEQ_NAMED_OWNER_TO_RECIPIENT_RESTART_FULL_SHA .* G4' "$report"
+          grep -oF 'V8_NATIVE_BOUNDED_RANDOM_RDWR_CROSS_CHUNK_TRUNCATE_ZERO_EXTEND_FSYNC_FULL_SHA G3' "$report"
+          grep -oF 'V8_SEQ_NATIVE_O_WRONLY_FTRUNCATE_WRITE_FSYNC G2' "$report"
+          grep -oF 'V8_SEQ_NATIVE_O_WRONLY_FTRUNCATE_WRITE_FSYNC G3' "$report"
+          grep -oF 'V8_SEQ_NAMED_G3_HTTPS_FINALIZE_REPLAY' "$report"
+          grep -oF 'V8_SEQ_NATIVE_O_WRONLY_FTRUNCATE_WRITE_FSYNC G4' "$report"
+          grep -oF 'V8_SEQ_ACTUAL_OWNER_PROJECTION_WRITE G2' "$report"
+          grep -oF 'V8_SEQ_ACTUAL_OWNER_PROJECTION_WRITE G3' "$report"
+          grep -oF 'V8_SEQ_ACTUAL_OWNER_PROJECTION_WRITE G4' "$report"
+          grep -oF 'V8_SEQ_DISCOVERED_EXACT_MOUNT_TARGET G2' "$report"
+          grep -oF 'V8_SEQ_DISCOVERED_EXACT_MOUNT_TARGET G3' "$report"
+          grep -oF 'V8_SEQ_DISCOVERED_EXACT_MOUNT_TARGET G4' "$report"
+          grep -oF 'V8_SEQ_PRIVATE_CAPABILITY_STOPPED G2' "$report"
+          grep -oF 'V8_SEQ_PRIVATE_CAPABILITY_STOPPED G3' "$report"
+          grep -oF 'V8_SEQ_PRIVATE_CAPABILITY_STOPPED G4' "$report"
+          grep -oF 'V8_SEQ_NAMED_G4_HTTPS_FINALIZE_REPLAY' "$report"
+          grep -oF 'V8_SEQ_WRITER_DRAIN_HTTPS GENERATION=2 READ=200 NEW_BEGIN=503 RECEIPTS=2' "$report"
+          grep -oF 'V8_SEQ_WRITER_DRAIN_HTTPS GENERATION=3 READ=200 NEW_BEGIN=503 RECEIPTS=3' "$report"
+          grep -oF 'V8_OWNER_SHARED_DRAIN GENERATION=2 CAPABILITIES=5 SAVE_ROUTES=15 NAMESPACE=4 BOOTSTRAP=1 READS_OK UNCHANGED_CUT' "$report"
+          grep -oF 'V8_OWNER_SHARED_DRAIN GENERATION=3 CAPABILITIES=5 SAVE_ROUTES=15 NAMESPACE=4 BOOTSTRAP=1 READS_OK UNCHANGED_CUT' "$report"
+          grep -oF 'V8_CONTROL_SHARED_DRAIN GENERATION=2 ENROLLMENT=503 SLOT=503 DELIVERY=503 VAULT_CONSENT=503 ENVELOPE=503 READS_OK DEFAULT_OFF' "$report"
+          grep -oF 'V8_CONTROL_SHARED_DRAIN GENERATION=3 ENROLLMENT=503 SLOT=503 DELIVERY=503 VAULT_CONSENT=503 ENVELOPE=503 READS_OK DEFAULT_OFF' "$report"
+          grep -oF 'V8_OWNER_PROOF_DRAIN GENERATION=2 PROOF_PUT=503' "$report"
+          grep -oF 'V8_OWNER_PROOF_DRAIN GENERATION=3 PROOF_PUT=503' "$report"
+          grep -oF 'V8_SEQ_NATIVE_KERNEL_REMOUNT_FULL_SHA' "$report"
+          grep -oE 'V8_SEQ_STOPPED_PAIRED_CAPTURE GENERATION=2 CUT=[0-9]+ OBJECTS=[0-9]+' "$report"
+          grep -oE 'V8_SEQ_STOPPED_PAIRED_CAPTURE GENERATION=3 CUT=[0-9]+ OBJECTS=[0-9]+' "$report"
+          grep -oE 'V8_SEQ_STOPPED_PAIRED_RESTORED GENERATION=4 CUT=[0-9]+ OBJECTS=16 PRIOR_G2_G3_VERIFIED' "$report"
+          grep -oF 'V8_SEQ_WRITER_DRAIN_HTTPS GENERATION=4 READ=200 NEW_BEGIN=503 RECEIPTS=4' "$report"
+          grep -oF 'V8_OWNER_SHARED_DRAIN GENERATION=4 CAPABILITIES=5 SAVE_ROUTES=15 NAMESPACE=4 BOOTSTRAP=1 READS_OK UNCHANGED_CUT' "$report"
+          grep -oF 'V8_CONTROL_SHARED_DRAIN GENERATION=4 ENROLLMENT=503 SLOT=503 DELIVERY=503 VAULT_CONSENT=503 ENVELOPE=503 READS_OK DEFAULT_OFF' "$report"
+          grep -oF 'V8_OWNER_PROOF_DRAIN GENERATION=4 PROOF_PUT=503' "$report"
+          grep -oE 'V8_SEQ_NATIVE_INDEPENDENT_PAIR_RO_FULL_SHA [0-9A-F]{64}' "$report"
+          grep -oE 'V8_SEQ_INDEPENDENT_PAIRED_RESTORE_RECIPIENT_SHA [0-9A-F]{64} CUT=[0-9]+' "$report"
+          grep -oE 'V8_SEQ_OWNER_ORDINARY_REOPEN_FULL_SHA .* G4' "$report"
+          grep -oF 'V8_SEQ_STANDALONE_CLI_WRITE_FSYNC BYTES=5242899' "$report"
+          grep -oF 'V8_SEQ_CLI_STOPPED_PAIR_RESTORED CUT=2 OBJECTS=6' "$report"
+          grep -oE 'V8_SEQ_STANDALONE_CLI_RESTORE_SHA [0-9A-F]{64} BYTES=5242899' "$report"
+          grep -oE 'V8_SEQ_NAMED_OWNER_TO_RECIPIENT_RESTART_FULL_SHA .* G4' "$report"
+      - name: Preserve sequential and random kernel test evidence
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: v8-sequential-kernel-results
+          path: |
+            artifacts/test-results/v8-sequential-kernel.trx
+            artifacts/test-results/v8-sequential-kernel.log
+          if-no-files-found: warn
       - name: Package the standalone command
         run: |
           artifacts/fuse/cistanas-fuse --help

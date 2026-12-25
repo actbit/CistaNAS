@@ -92,16 +92,20 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
             {
                 await RunKernelAsync(mount, () => LinuxE2eeFuseMountHost.RunV8OwnerForeground(projection), async () =>
                 {
+                    Console.WriteLine("V8_NATIVE_RANDOM_STAGE OPEN_RDWR");
                     using (var handle = File.OpenHandle(path, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
                     {
+                        Console.WriteLine("V8_NATIVE_RANDOM_STAGE BASELINE_LENGTH");
                         Assert.Equal(previousLength, RandomAccess.GetLength(handle));
                         // Clean fsync never begins a replacement.
+                        Console.WriteLine("V8_NATIVE_RANDOM_STAGE CLEAN_FSYNC");
                         Assert.Equal(0, NativeSequentialFsync(handle));
                         Assert.Equal(0, wire.FinalSuccesses);
                         const long cross = 1024 * 1024 - 2, later = 3 * 1024 * 1024 + 7;
                         byte[] patch = [0xff, 0xee, 0xdd, 0xcc];
                         byte[] observed = new byte[4];
                         // Two disjoint writes, a chunk-crossing write and an out-of-order correction.
+                        Console.WriteLine("V8_NATIVE_RANDOM_STAGE CROSS_AND_DISJOINT_WRITE");
                         RandomAccess.Write(handle, patch, later);
                         RandomAccess.Write(handle, patch, cross);
                         Assert.Equal(4, RandomAccess.Read(handle, observed, cross));
@@ -110,6 +114,7 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                         Assert.Equal(patch, observed);
                         RandomAccess.Write(handle, Pattern(cross, 4), cross);
                         RandomAccess.Write(handle, Pattern(later, 4), later);
+                        Console.WriteLine("V8_NATIVE_RANDOM_STAGE SHRINK_EXTEND_ZERO");
                         long retained = previousLength - 10;
                         Assert.Equal(0, NativeSequentialFtruncate(handle, retained));
                         Assert.Equal(retained, RandomAccess.GetLength(handle));
@@ -120,11 +125,14 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                         Assert.All(hole, x => Assert.Equal(0, x));
                         // Extension bytes are written tail first: a streaming
                         // O_WRONLY writer would reject these offsets.
+                        Console.WriteLine("V8_NATIVE_RANDOM_STAGE REVERSE_ORDER_EXTENSION");
                         RandomAccess.Write(handle, Pattern(length - 4, 4), length - 4);
                         RandomAccess.Write(handle, Pattern(retained, hole.Length - 4), retained);
                         Assert.Equal(0, wire.FinalSuccesses);
+                        Console.WriteLine("V8_NATIVE_RANDOM_STAGE DIRTY_FSYNC");
                         Assert.Equal(0, NativeSequentialFsync(handle));
                     }
+                    Console.WriteLine("V8_NATIVE_RANDOM_STAGE RELEASE_REOPEN");
                     await WaitNoHandlesAsync(() => projection.HasActiveHandle);
                     using var reopened = File.OpenRead(path);
                     Assert.Equal(length, reopened.Length);
