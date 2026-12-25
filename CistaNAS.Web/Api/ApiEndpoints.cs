@@ -125,8 +125,15 @@ public static class ApiEndpoints
         {
             string? username = ctx.User.Identity?.Name;
             if (string.IsNullOrEmpty(username)) return Results.Unauthorized();
-            bool ok = await auth.ChangePasswordAsync(username, req.OldPassword, req.NewPassword);
-            return ok ? Results.Ok() : Results.BadRequest(new { error = "認証に失敗しました。" });
+            try
+            {
+                bool ok = await auth.ChangePasswordAsync(username, req.OldPassword, req.NewPassword);
+                return ok ? Results.Ok() : Results.BadRequest(new { error = "認証に失敗しました。" });
+            }
+            catch (PasswordRotationBlockedException ex)
+            {
+                return Results.Conflict(new { code = ex.Code, error = ex.Message });
+            }
         })
         .RequireRateLimiting("auth")
         .WithName("ChangePassword");

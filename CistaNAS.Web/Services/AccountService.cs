@@ -355,48 +355,16 @@ public sealed class AccountService(
             return true;
         }
 
-        // 先に Identity 側のパスワードを変更（失敗時は KEK 再ラップをスキップ）。
-        // Identity の ChangePasswordAsync は SecurityStamp を更新するため、
-        // この時点で既発行 JWT は全て無効化される（OnTokenValidated で検査）。
-        var result = await userManager.ChangePasswordAsync(user, oldPassword, newPassword);
-        if (!result.Succeeded)
-            return false;
+        // Account-only legacy rotation does not write volume headers. An
+        // affected server password wrap requires a stopped verified canonical
+        // migration rather than the old Identity-first crash window.
+        if (candidate is null) return false;
+        var result = await candidate.ChangeLegacyAccountOnlyPasswordAsync(username,
+            () => userManager.ChangePasswordAsync(user, oldPassword, newPassword));
+        if (!result.Succeeded) return false;
 
-        // WebDAV Basic 認証の資格情報キャッシュを失効させる（TTL 残存での旧パスワード利用を防ぐ）
         WebDav.BasicAuthHandler.InvalidateUser(username);
         jwtSecurityStampCache?.Invalidate(username);
-
-        // KEK 再ラップ（二相コミット: 失敗時は処理済みボリュームが旧ラップへ復元されるため、
-        // Identity 側のパスワードを旧値へロールバックすれば全ボリュームが旧パスワードで開ける） (H-5)
-        try
-        {
-            await using var scope = scopeFactory.CreateAsyncScope();
-            var volumeService = scope.ServiceProvider.GetRequiredService<VolumeService>();
-            await volumeService.RewrapAllForUserAsync(username, oldPassword, newPassword);
-        }
-        catch (Exception ex)
-        {
-            logger.LogError(ex, "パスワード変更後の KEK 再ラップに失敗しました（ユーザー: {Username}）。Identity パスワードを旧値にロールバックします。", username);
-            try
-            {
-                // 二相コミットにより全ボリュームが旧ラップ（または Previous 退避）へ復元済みのため、
-                // Identity パスワードを旧値に戻せば一貫した状態に戻る。
-                var rollbackResult = await userManager.ChangePasswordAsync(user, newPassword, oldPassword);
-                if (!rollbackResult.Succeeded)
-                {
-                    logger.LogCritical(
-                        "Identity パスワードのロールバックにも失敗しました（ユーザー: {Username}）。手動復旧が必要です: {Errors}",
-                        username, string.Join(", ", rollbackResult.Errors));
-                }
-            }
-            catch (Exception rollbackEx)
-            {
-                logger.LogCritical(rollbackEx,
-                    "Identity パスワードのロールバック中に例外（ユーザー: {Username}）。手動復旧が必要です。", username);
-            }
-            return false;  // 一貫性が壊れている可能性があるため失敗を返す
-        }
-
         return true;
     }
 

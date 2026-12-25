@@ -656,6 +656,9 @@ jobs:
           grep -F 'CANONICAL_WRAP_ACTUAL_STOCK_RUNTIME HTTPS OLD_JWT_LOGIN_WRAP_REFUSED NEW_LOGIN_FULL_SHA CREATE_WRITE GRANT_REVOKE SECOND_PROCESS_REFUSED DRAIN_RESTART_FULL_SHA' artifacts/test-results/storage.trx
           grep -F 'CANONICAL_WRAP_ACTUAL_STOCK_REBOUND_RESTORE NEW_STORAGE_NEW_DEPLOYMENT HTTPS LOGIN TWO_FILES_FULL_SHA DRAIN_RELEASE' artifacts/test-results/storage.trx
           grep -F 'CANONICAL_WRAP_REBOUND_ORIGINAL_ALL_FILES_UNCHANGED' artifacts/test-results/storage.trx
+          grep -F 'CANONICAL_WRAP_ACTUAL_LEGACY_GUARD HTTPS MIGRATION_REQUIRED_409 OLD_JWT_LOGIN_WRAP_RETAINED NEW_LOGIN_REFUSED FULL_SHA' artifacts/test-results/storage.trx
+          grep -F 'CANONICAL_WRAP_LEGACY_ACCOUNT_ONLY_E2EE_UNCHANGED' artifacts/test-results/storage.trx
+          grep -F 'CANONICAL_WRAP_LEGACY_SERVER_HEADER_UNCHANGED' artifacts/test-results/storage.trx
       - name: Container diagnostics
         if: failure()
         run: docker ps --all

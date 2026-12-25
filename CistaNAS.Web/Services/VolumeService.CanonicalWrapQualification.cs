@@ -1,3 +1,4 @@
+using CistaNAS.Shared;
 using System.Security.Cryptography;
 using System.Text.Json;
 using CistaNAS.Web.Identity;
@@ -55,7 +56,7 @@ public sealed partial class VolumeService
                     return ServerVolumePasswordPublisher.Outcome.StaleSnapshot;
                 if (!canonical.ContainsKey(username)) continue;
                 if (_mounted.ContainsKey(name))
-                    return ServerVolumePasswordPublisher.Outcome.StaleSnapshot;
+                    throw new PasswordRotationBlockedException(PasswordRotationErrors.LockRequired);
                 expected.Add(volumeId);
             }
 
@@ -81,6 +82,29 @@ public sealed partial class VolumeService
                 foreach (var replacement in replacements)
                     System.Security.Cryptography.CryptographicOperations.ZeroMemory(replacement.EncodedWrap);
             }
+        });
+
+    // Legacy account-only changes are safe only when no existing server
+    // password wrap needs to be changed. Never commit Identity first and
+    // attempt nontransactional volume.json publication afterwards.
+    internal Task<IdentityResult> ChangeLegacyAccountOnlyPasswordAsync(string username,
+        Func<Task<IdentityResult>> changeIdentity)
+        => UnderMountGateAsync(async () =>
+        {
+            foreach (string name in await _metaStore.ListVolumeNamesAsync())
+            {
+                var raw = await _metaStore.LoadAsync(name);
+                if (raw is null || !string.Equals(raw.Name, name, StringComparison.Ordinal))
+                    throw new InvalidDataException("Legacy password rotation volume inventory is incomplete.");
+                if (raw.ServerPasswordWrapAuthority is not null)
+                    throw new PasswordRotationBlockedException(PasswordRotationErrors.MigrationRequired);
+                if (!raw.Encrypted || raw.IsE2ee || raw.RequiresGroupTransport) continue;
+                if (!string.Equals(raw.EncryptionMode, "server", StringComparison.Ordinal)
+                    || raw.UserKeys.TryGetValue(username, out var wrap) && wrap.WrapType != "ecdh"
+                    || string.Equals(raw.OwnerUser, username, StringComparison.Ordinal) && !raw.UserKeys.ContainsKey(username))
+                    throw new PasswordRotationBlockedException(PasswordRotationErrors.MigrationRequired);
+            }
+            return await changeIdentity();
         });
 
     private async Task ChangeQualifiedMembershipAsync(string name, VolumeHeader header, string ownerName,

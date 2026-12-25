@@ -23,7 +23,7 @@ public class EcdhRewrapNoLossTests : IAsyncDisposable
 
     public EcdhRewrapNoLossTests()
     {
-        (_sp, _dataRoot) = TestHelper.BuildTestServices();
+        (_sp, _dataRoot) = TestHelper.BuildTestServices(canonicalWrapReadQualification: true);
         _vs = _sp.GetRequiredService<VolumeService>();
     }
 
@@ -500,6 +500,7 @@ public class EcdhRewrapNoLossTests : IAsyncDisposable
             await _vs.CreateAsync(privateVol, "bob", "bob-old-pw", encrypted: true);
             var privateHeader = await _vs.GetVolumeHeaderAsync(privateVol);
             byte[] masterKeyPrivate = privateHeader.UnwrapMasterKey("bob", "bob-old-pw")!;
+            await _vs.LockAsync(privateVol, "bob");
 
             return new Setup(masterKeyB, priv, masterKeyPrivate, sharedVol, privateVol);
         }

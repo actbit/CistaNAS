@@ -1,3 +1,4 @@
+using CistaNAS.Shared;
 using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Net;
@@ -23,7 +24,8 @@ internal static class CanonicalStockRuntimeFixture
     internal const string GuestPassword = "Operator-guest9!";
     internal static async Task ExerciseAsync(string program, string root, string user,
         string oldPassword, string volume, byte[] original, Func<Task<string>>? rebindCopy = null,
-        string? postgresConnection = null, string filename = "fixture.bin", string guest = Guest, string guestPassword = GuestPassword)
+        string? postgresConnection = null, string filename = "fixture.bin", string guest = Guest, string guestPassword = GuestPassword,
+        bool legacyGuardOnly = false)
     {
         string activeRoot = root;
         Assert.True(OperatingSystem.IsLinux());
@@ -55,6 +57,27 @@ internal static class CanonicalStockRuntimeFixture
         string signing = Convert.ToBase64String(RandomNumberGenerator.GetBytes(48));
         try
         {
+            if (legacyGuardOnly)
+            {
+                await using var legacy = await StartAsync();
+                using var client = Client(legacy.Origin);
+                string token = await LoginAsync(client, user, oldPassword, HttpStatusCode.OK)
+                    ?? throw new IOException("No legacy fixture login token.");
+                await MountAsync(client, token, volume, user, oldPassword, HttpStatusCode.OK);
+                await AssertFileAsync(client, token, volume, filename, original);
+                await PostAsync(client, token, $"/api/v1/volumes/{volume}/lock", null, HttpStatusCode.NoContent);
+                await AssertBlockedAsync(client, token, oldPassword, next, PasswordRotationErrors.MigrationRequired);
+                using (var unchanged = await SendAsync(client, HttpMethod.Get, "/api/v1/volumes", token, null))
+                    Assert.Equal(HttpStatusCode.OK, unchanged.StatusCode);
+                Assert.Null(await LoginAsync(client, user, next, HttpStatusCode.Unauthorized));
+                string oldStillWorks = await LoginAsync(client, user, oldPassword, HttpStatusCode.OK)
+                    ?? throw new IOException("Legacy original login was not retained.");
+                await MountAsync(client, oldStillWorks, volume, user, oldPassword, HttpStatusCode.OK);
+                await AssertFileAsync(client, oldStillWorks, volume, filename, original);
+                await legacy.StopAsync(expectCanonical: false);
+                Console.WriteLine("CANONICAL_WRAP_ACTUAL_LEGACY_GUARD HTTPS MIGRATION_REQUIRED_409 OLD_JWT_LOGIN_WRAP_RETAINED NEW_LOGIN_REFUSED FULL_SHA");
+                return;
+            }
             await using (var first = await StartAsync())
             {
                 await AssertDuplicateRefusedAsync();
@@ -63,6 +86,7 @@ internal static class CanonicalStockRuntimeFixture
                     ?? throw new IOException("No fixture token.");
                 await MountAsync(client, oldToken, volume, user, oldPassword, HttpStatusCode.OK);
                 await AssertFileAsync(client, oldToken, volume, filename, original);
+                await AssertBlockedAsync(client, oldToken, oldPassword, next, PasswordRotationErrors.LockRequired);
                 await PostAsync(client, oldToken, $"/api/v1/volumes/{volume}/lock", null, HttpStatusCode.NoContent);
                 await PostAsync(client, oldToken, "/api/v1/auth/change-password", new { oldPassword, newPassword = next }, HttpStatusCode.OK);
                 using (var stale = await SendAsync(client, HttpMethod.Get, "/api/v1/volumes", oldToken, null))
@@ -140,7 +164,7 @@ internal static class CanonicalStockRuntimeFixture
             start.Environment["CistaNas__DataRoot"] = activeRoot;
             start.Environment["CistaNas__Database__Provider"] = postgresConnection is null ? "sqlite" : "postgresql";
             start.Environment["CistaNas__Database__ConnectionString"] = postgresConnection ?? Path.Combine(activeRoot, "test.db");
-            start.Environment["CistaNas__Database__CanonicalServerPasswordWrapsEnabled"] = "true";
+            start.Environment["CistaNas__Database__CanonicalServerPasswordWrapsEnabled"] = legacyGuardOnly ? "false" : "true";
             start.Environment["CistaNas__Storage__Provider"] = "local";
             start.Environment["CistaNas__Backup__Enabled"] = "false";
             start.Environment["CistaNas__Jwt__SigningKey"] = signing;
@@ -249,6 +273,17 @@ internal static class CanonicalStockRuntimeFixture
         return json.RootElement.GetProperty("accessToken").GetString();
     }
 
+    private static async Task AssertBlockedAsync(HttpClient client, string token, string oldPassword,
+        string newPassword, string code)
+    {
+        using var response = await SendAsync(client, HttpMethod.Post, "/api/v1/auth/change-password", token,
+            JsonContent.Create(new { oldPassword, newPassword }));
+        Assert.Equal(HttpStatusCode.Conflict, response.StatusCode);
+        using var json = JsonDocument.Parse(await response.Content.ReadAsByteArrayAsync());
+        Assert.Equal(code, json.RootElement.GetProperty("code").GetString());
+        Assert.Equal(PasswordRotationErrors.MessageFor(code), json.RootElement.GetProperty("error").GetString());
+    }
+
     private static Task MountAsync(HttpClient client, string token, string name, string username,
         string password, HttpStatusCode expected)
         => PostAsync(client, token, $"/api/v1/volumes/{name}/mount", new { name, username, password }, expected);
@@ -277,7 +312,7 @@ internal static class CanonicalStockRuntimeFixture
     private sealed class StockProcess(Process process, ConcurrentQueue<string> logs, Uri origin) : IAsyncDisposable
     {
         internal Uri Origin => origin;
-        internal async Task StopAsync()
+        internal async Task StopAsync(bool expectCanonical = true)
         {
             Assert.False(process.HasExited);
             var start = new ProcessStartInfo("kill") { UseShellExecute = false };
@@ -288,7 +323,8 @@ internal static class CanonicalStockRuntimeFixture
             await process.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(60));
             process.WaitForExit(); // drain async output
             Assert.Equal(0, process.ExitCode);
-            Assert.Contains(logs, line => line.Contains("CANONICAL_WRAP_RUNTIME_DRAIN_RELEASE", StringComparison.Ordinal));
+            if (expectCanonical)
+                Assert.Contains(logs, line => line.Contains("CANONICAL_WRAP_RUNTIME_DRAIN_RELEASE", StringComparison.Ordinal));
         }
 
         public async ValueTask DisposeAsync()
