@@ -32,25 +32,22 @@ public sealed class ServerVolumeCanonicalPostgreSqlSeaweedQualificationTests
             ?? throw new InvalidOperationException("Missing isolated PostgreSQL container.");
         Assert.Matches("^[0-9a-f]{12,64}$", container);
         string suffix = Guid.NewGuid().ToString("N");
-        string live = "canonical_live_" + suffix, restored = "canonical_restore_" + suffix;
+        string live = "canonical_live_" + suffix;
+        var restoredDatabases = new List<string>();
         string prefix = "canonical-fixture-" + suffix;
         db.Pooling = false;
         var admin = new NpgsqlConnectionStringBuilder(db.ConnectionString) { Database = "postgres" };
         var liveConnection = new NpgsqlConnectionStringBuilder(db.ConnectionString) { Database = live };
-        var restoredConnection = new NpgsqlConnectionStringBuilder(db.ConnectionString) { Database = restored };
-        await using var control = new NpgsqlConnection(admin.ConnectionString);
+         await using var control = new NpgsqlConnection(admin.ConnectionString);
         await control.OpenAsync();
 
-        bool liveCreated = false, restoredCreated = false;
+        bool liveCreated = false;
         try
         {
             await using (var create = new NpgsqlCommand($"CREATE DATABASE {live}", control))
                 await create.ExecuteNonQueryAsync();
             liveCreated = true;
-            await using (var create = new NpgsqlCommand($"CREATE DATABASE {restored}", control))
-                await create.ExecuteNonQueryAsync();
-            restoredCreated = true;
-
+ 
             await ServerVolumeCanonicalMountQualificationTests.VerifyAsync(
                 (root, qualified) => TestHelper.BuildTestServices(
                     storageOpts: new StorageOptions { Provider = "s3" }, storageFactory: _ => OpenSource(),
@@ -59,7 +56,7 @@ public sealed class ServerVolumeCanonicalPostgreSqlSeaweedQualificationTests
         }
         finally
         {
-            if (restoredCreated)
+            foreach (string restored in restoredDatabases)
             {
                 await using var drop = new NpgsqlCommand($"DROP DATABASE {restored}", control);
                 await drop.ExecuteNonQueryAsync();
@@ -88,8 +85,13 @@ public sealed class ServerVolumeCanonicalPostgreSqlSeaweedQualificationTests
                 count.Parameters.AddWithValue("db", live);
                 Assert.Equal(0L, (long)(await count.ExecuteScalarAsync())!);
             }
+            string restored = "canonical_restore_" + Guid.NewGuid().ToString("N");
+            var restoredConnection = new NpgsqlConnectionStringBuilder(db.ConnectionString) { Database = restored };
+            await using (var create = new NpgsqlCommand($"CREATE DATABASE {restored}", control))
+                await create.ExecuteNonQueryAsync();
+            restoredDatabases.Add(restored);
             string copyRoot = Directory.CreateTempSubdirectory("canonical-pg-seaweed-restore-").FullName;
-            string dump = Path.Combine(root, "canonical-pair.dump");
+            string dump = Path.Combine(root, restored + ".dump");
             try
             {
                 await using (var output = File.Create(dump))

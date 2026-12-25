@@ -31,7 +31,7 @@ public sealed class ServerVolumeCanonicalMountQualificationTests
             Content: new[] { Bytes(5 * 1024 * 1024 + 37, 100 + i), Bytes(4133, 200 + i) })).ToArray();
         var start = buildLive(null, false);
         string root = start.dataRoot;
-        string? restoredRoot = null;
+        string? restoredRoot = null, priorRoot = null;
         try
         {
             await using (var provider = (ServiceProvider)start.sp)
@@ -53,35 +53,55 @@ public sealed class ServerVolumeCanonicalMountQualificationTests
                     await AssertFilesAsync(service, row.Volume, row.Content);
                     await volumes.LockAsync(row.Volume, user);
                 }
-                await volumes.CreateAsync(blocker, user, oldPassword, encrypted: true);
-                await volumes.LockAsync(blocker, user);
+                // Rehearse an older server-encrypted header without a stable
+                // volume ID; assignment on the independent candidate must not
+                // change any existing file ciphertext or plaintext.
+                var metadata = provider.GetRequiredService<VolumeMetadataStore>();
+                var oldHeader = Assert.IsType<VolumeHeader>(await metadata.LoadAsync(names[0]));
+                oldHeader.VolumeId = null;
+                await metadata.SaveAsync(names[0], oldHeader);
+                await volumes.MountAsync(names[0], user, oldPassword);
+                await AssertFilesAsync(service, names[0], files[0].Content);
+                await volumes.LockAsync(names[0], user);
             }
 
-            // Stopped isolated fixture, not a runtime import entry point. The
-            // fresh provider sees exactly the same local objects and DB.
+            // Take a genuinely independent prior pair before importing any
+            // wrap. Preserve the prior copied objects and DB until the fixture ends.
+            var prior = await captureRestore(root);
+            priorRoot = prior.dataRoot;
+            // Stopped isolated fixture, not a runtime import entry point.
             var cut = buildLive(root, false);
             await using (var provider = (ServiceProvider)cut.sp)
             {
-                using var scope = provider.CreateScope();
-                var accounts = scope.ServiceProvider.GetRequiredService<UserManager<ApplicationUser>>();
-                var metadata = provider.GetRequiredService<VolumeMetadataStore>();
-                var headers = new List<VolumeHeader>();
-                foreach (string name in names)
-                    headers.Add(Assert.IsType<VolumeHeader>(await metadata.LoadAsync(name)));
-                var plan = await ServerVolumePasswordWrapImportPlan.PlanAsync(accounts, headers, default);
-                Assert.Equal(2, plan.Count);
-                await new ServerVolumePasswordWrapImportWriter(provider.GetRequiredService<IServiceScopeFactory>())
-                    .ImportAsync(plan, default);
-                var lifecycle = new ServerVolumePasswordWrapLifecycle(provider.GetRequiredService<IServiceScopeFactory>());
-                foreach (var header in headers)
+                await using (var priorProvider = (ServiceProvider)prior.sp)
                 {
-                    Guid prepared = await lifecycle.BindPreparedAsync(header, default);
-                    header.ServerPasswordWrapAuthority = VolumeHeader.CanonicalServerPasswordWraps;
-                    header.UserKeys.Clear();
-                    await metadata.SaveAsync(header.Name, header);
-                    var persisted = Assert.IsType<VolumeHeader>(await metadata.LoadAsync(header.Name));
-                    await lifecycle.ActivatePreparedAsync(persisted, prepared, default);
+                    await using var liveScope = provider.CreateAsyncScope();
+                    await using var priorScope = priorProvider.CreateAsyncScope();
+                    var retainedDb = priorScope.ServiceProvider.GetRequiredService<AppDbContext>();
+                    var retainedStorage = priorProvider.GetRequiredService<IStorageProvider>();
+                    var candidateDb = liveScope.ServiceProvider.GetRequiredService<AppDbContext>();
+                    var candidateStorage = provider.GetRequiredService<IStorageProvider>();
+                    var priorReport = await ServerVolumeCanonicalPairVerifier.VerifyAsync(retainedDb, retainedStorage,
+                        candidateDb, candidateStorage, true);
+                    Assert.Equal(2, priorReport.Volumes);
+                    Console.WriteLine($"CANONICAL_WRAP_{providerName}_PRIOR_PAIR VOLUMES=2 OBJECTS={priorReport.Objects} AUTHORITY={priorReport.AuthoritySha256} OBJECT_SET={priorReport.ObjectSetSha256} RETAINED");
+                    var cutover = await ServerVolumeCanonicalStoppedCutover.ImportCandidateAsync(
+                        retainedDb, retainedStorage, candidateDb, candidateStorage,
+                        provider.GetRequiredService<IServiceScopeFactory>(), true, default);
+                    Assert.Equal(2, cutover.Volumes);
+                    Assert.Equal(priorReport.AuthoritySha256, cutover.OriginalAuthoritySha256);
+                    Assert.NotEqual(cutover.OriginalAuthoritySha256, cutover.CandidateAuthoritySha256);
+                    Assert.Null(Assert.IsType<VolumeHeader>(await new VolumeMetadataStore(retainedStorage)
+                        .LoadAsync(names[0])).VolumeId);
+                    Assert.NotNull(Assert.IsType<VolumeHeader>(await new VolumeMetadataStore(candidateStorage)
+                        .LoadAsync(names[0])).VolumeId);
+                    Console.WriteLine($"CANONICAL_WRAP_{providerName}_CANDIDATE_CUTOVER VOLUMES=2 DATA_OBJECTS={cutover.DataObjects} UNCHANGED_DATA={cutover.UnchangedDataSha256} OLD_ID_ASSIGNED SOURCE_RETAINED");
                 }
+                // Deliberately introduce a synthetic legacy blocker in the
+                // independent candidate to test refusal of mixed authority.
+                var legacy = provider.GetRequiredService<VolumeService>();
+                await legacy.CreateAsync(blocker, user, oldPassword, encrypted: true);
+                await legacy.LockAsync(blocker, user);
                 await Assert.ThrowsAsync<VolumeException>(() =>
                     provider.GetRequiredService<VolumeService>().MountAsync(names[0], user, oldPassword));
             }
@@ -169,6 +189,42 @@ public sealed class ServerVolumeCanonicalMountQualificationTests
             restoredRoot = reopened.dataRoot;
             await using (var provider = (ServiceProvider)reopened.sp)
             {
+                // The reversible fixture-only copy is independently verified
+                // before opening any restored volume. Real source is retained.
+                var src = buildLive(root, false);
+                await using (var sourceProvider = (ServiceProvider)src.sp)
+                {
+                    await using var sourceScope = sourceProvider.CreateAsyncScope();
+                    await using var restoreScope = provider.CreateAsyncScope();
+                    var sourceDb = sourceScope.ServiceProvider.GetRequiredService<AppDbContext>();
+                    var restoredDb = restoreScope.ServiceProvider.GetRequiredService<AppDbContext>();
+                    var sourceStorage = sourceProvider.GetRequiredService<IStorageProvider>();
+                    var restoredStorage = provider.GetRequiredService<IStorageProvider>();
+                    var report = await ServerVolumeCanonicalPairVerifier.VerifyAsync(sourceDb, sourceStorage,
+                        restoredDb, restoredStorage, true);
+                    Assert.Equal(2, report.Volumes);
+                    Assert.True(report.Objects > 0);
+                    await Assert.ThrowsAsync<InvalidDataException>(() => ServerVolumeCanonicalPairVerifier.VerifyAsync(
+                        sourceDb, sourceStorage, sourceDb, sourceStorage, true));
+                    const string key = "wrap-a/catalog.json";
+                    byte[] intact = Assert.IsType<byte[]>(await restoredStorage.ReadAsync(key));
+                    try
+                    {
+                        byte[] changed = [.. intact, (byte)' '];
+                        using var changedInput = new MemoryStream(changed, writable: false);
+                        await restoredStorage.WriteAtomicAsync(key, changedInput);
+                        await Assert.ThrowsAsync<InvalidDataException>(() => ServerVolumeCanonicalPairVerifier.VerifyAsync(
+                            sourceDb, sourceStorage, restoredDb, restoredStorage, true));
+                    }
+                    finally
+                    {
+                        using var back = new MemoryStream(intact, writable: false);
+                        await restoredStorage.WriteAtomicAsync(key, back);
+                    }
+                    Assert.Equal(report, await ServerVolumeCanonicalPairVerifier.VerifyAsync(sourceDb, sourceStorage,
+                        restoredDb, restoredStorage, true));
+                    Console.WriteLine($"CANONICAL_WRAP_{providerName}_PAIR_VERIFIER VOLUMES={report.Volumes} OBJECTS={report.Objects} AUTHORITY={report.AuthoritySha256} OBJECT_SET={report.ObjectSetSha256} WRONG_PAIR_REFUSED");
+                }
                 using var scope = provider.CreateScope();
                 var accounts = scope.ServiceProvider.GetRequiredService<UserManager<ApplicationUser>>();
                 var account = Assert.IsType<ApplicationUser>(await accounts.FindByNameAsync(user));
@@ -193,6 +249,7 @@ public sealed class ServerVolumeCanonicalMountQualificationTests
         finally
         {
             if (restoredRoot is not null && Directory.Exists(restoredRoot)) Directory.Delete(restoredRoot, true);
+            if (priorRoot is not null && Directory.Exists(priorRoot)) Directory.Delete(priorRoot, true);
             if (Directory.Exists(root)) Directory.Delete(root, true);
         }
 
