@@ -152,7 +152,7 @@ internal sealed class V8FuseNamedProjection : ILinuxFuseBackend, ILinuxFuseExact
         string name = Validate(path);
         lock (_stateGate)
             return Task.FromResult(_children.ContainsKey(name)
-                ? Stat(name, true, 0) : Stat(name, false, Resolve(name).Length));
+                ? Stat(name, true, 0) : Stat(name, false, VisibleLocalLength(name)));
     }
 
     public E2eeFuseStat GetOpenFileAttr(ulong handle)
@@ -176,7 +176,7 @@ internal sealed class V8FuseNamedProjection : ILinuxFuseBackend, ILinuxFuseExact
             {
                 ct.ThrowIfCancellationRequested();
                 string full = parent.Length == 0 ? entry.Name : parent + "/" + entry.Name;
-                result.Add(new(entry.Name, entry.Directory, entry.Directory ? 0 : Resolve(full).Length,
+                result.Add(new(entry.Name, entry.Directory, entry.Directory ? 0 : VisibleLocalLength(full),
                     DateTimeOffset.UnixEpoch, DateTimeOffset.UnixEpoch));
             }
             return Task.FromResult<IReadOnlyList<E2eeFuseDirectoryEntry>>(result.AsReadOnly());
@@ -491,6 +491,19 @@ internal sealed class V8FuseNamedProjection : ILinuxFuseBackend, ILinuxFuseExact
             }
         }
         finally { _lifecycle.Release(); }
+    }
+
+    // libfuse can request path-based attributes after ftruncate even for
+    // an open descriptor. Expose the one local private random handle's
+    // current logical size to this mount, without replacing the signed
+    // catalog state or advancing the generation before confirmed fsync.
+    // Release discards the overlay; path stat then returns the verified size.
+    private long VisibleLocalLength(string path)
+    {
+        var committed = Resolve(path);
+        var active = _active;
+        return active?.Random is { } random && string.Equals(active.Path, path, StringComparison.Ordinal)
+            ? random.Length : committed.Length;
     }
 
     private VerifiedState Resolve(string path)

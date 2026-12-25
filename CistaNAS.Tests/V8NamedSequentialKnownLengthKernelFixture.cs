@@ -117,9 +117,13 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                         Console.WriteLine("V8_NATIVE_RANDOM_STAGE SHRINK_EXTEND_ZERO");
                         long retained = previousLength - 10;
                         Assert.Equal(0, NativeSequentialFtruncate(handle, retained));
+                        Assert.Equal(retained, (await projection.GetAttrAsync(name, login)).Length);
                         Assert.Equal(retained, RandomAccess.GetLength(handle));
+                        Assert.Equal(retained, new FileInfo(path).Length);
                         Assert.Equal(0, NativeSequentialFtruncate(handle, length));
+                        Assert.Equal(length, (await projection.GetAttrAsync(name, login)).Length);
                         Assert.Equal(length, RandomAccess.GetLength(handle));
+                        Assert.Equal(length, new FileInfo(path).Length);
                         byte[] hole = new byte[checked((int)(length - retained))];
                         Assert.Equal(hole.Length, RandomAccess.Read(handle, hole, retained));
                         Assert.All(hole, x => Assert.Equal(0, x));
@@ -174,7 +178,13 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                     await projection.WriteAsync(handle, Pattern(later, 4), later, login);
                     long retained = previousLength - 10;
                     await projection.TruncateAsync(handle, retained, login);
+                    Assert.Equal(retained, projection.GetOpenFileAttr(handle).Length);
+                    Assert.Equal(retained, (await projection.GetAttrAsync(name, login)).Length);
+                    Assert.Equal(retained, Assert.Single(await projection.ReadDirAsync("/", login)).Length);
                     await projection.TruncateAsync(handle, length, login);
+                    Assert.Equal(length, projection.GetOpenFileAttr(handle).Length);
+                    Assert.Equal(length, (await projection.GetAttrAsync(name, login)).Length);
+                    Assert.Equal(length, Assert.Single(await projection.ReadDirAsync("/", login)).Length);
                     byte[] hole = new byte[checked((int)(length - retained))];
                     Assert.Equal(hole.Length, await projection.ReadAsync(handle, hole, retained, login));
                     Assert.All(hole, b => Assert.Equal(0, b));

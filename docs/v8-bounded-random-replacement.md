@@ -9,7 +9,10 @@ pages, fetching only the authenticated baseline bytes needed to complete a chang
 four dirty pages (4 MiB) are held per single active private writer. A request that cannot fit all
 its pages is rejected before modifying any page. Partial reads use a bounded staging buffer.
 Truncating clears the dirty suffix and lowers the visible baseline end, so extending after a
-truncate always returns zeros, not discarded content. An explicit fsync freezes the logical
+truncate always returns zeros, not discarded content. Handle and path-based attributes, including
+directory entry length, report the active local random handle size only inside this private mount;
+they do not advance the authenticated catalog generation. Closing without fsync restores the
+committed size. An explicit fsync freezes the logical
 image and streams it forward through the existing immutable, exact-generation sequential
 publisher. No disk spool, close-time upload, or new background job is introduced.
 
