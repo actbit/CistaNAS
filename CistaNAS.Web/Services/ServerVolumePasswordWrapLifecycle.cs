@@ -14,7 +14,8 @@ internal sealed class ServerVolumePasswordWrapLifecycle(IServiceScopeFactory sco
     internal static async Task RequireOrdinaryStartupEmptyAsync(AppDbContext db, CancellationToken ct)
     {
         if (await db.Set<ServerVolumePasswordWrapImportMarker>().AsNoTracking().AnyAsync(ct)
-            || await db.Set<ServerVolumePasswordWrapRecord>().AsNoTracking().AnyAsync(ct))
+            || await db.Set<ServerVolumePasswordWrapRecord>().AsNoTracking().AnyAsync(ct)
+            || await db.Set<ServerVolumeCanonicalDeploymentRecord>().AsNoTracking().AnyAsync(ct))
             throw new InvalidOperationException("Canonical server-volume credentials require the verified canonical lifecycle; ordinary startup is refused.");
     }
 

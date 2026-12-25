@@ -181,7 +181,9 @@ internal static class ServerVolumeCanonicalPairVerifier
     private sealed record Account(string Id, string? Name, string? Stamp, string? PasswordHash);
     private sealed record Marker(Guid VolumeId, string State, string? Name, string? OwnerId, Guid Revision);
     private sealed record Wrap(Guid VolumeId, string AccountId, Guid Version, byte[] Encoded);
-    private sealed record Authority(Account[] Accounts, Marker[] Markers, Wrap[] Wraps);
+    private sealed record Deployment(string Key, Guid DeploymentId, string StorageIdentitySha256,
+        string VerifiedAuthoritySha256, string VerifiedObjectSetSha256, Guid? WriterId, Guid Revision);
+    private sealed record Authority(Account[] Accounts, Marker[] Markers, Wrap[] Wraps, Deployment[] Deployments);
 
     private static async Task<Authority> SnapshotAsync(AppDbContext db, CancellationToken ct)
     {
@@ -195,11 +197,21 @@ internal static class ServerVolumeCanonicalPairVerifier
         var wraps = await db.Set<ServerVolumePasswordWrapRecord>().AsNoTracking()
             .OrderBy(r => r.VolumeId).ThenBy(r => r.AccountId).Take(MaxRows + 1)
             .Select(r => new Wrap(r.VolumeId, r.AccountId, r.Version, r.EncodedWrap)).ToArrayAsync(ct);
+        var deployments = await db.Set<ServerVolumeCanonicalDeploymentRecord>().AsNoTracking()
+            .Take(2).Select(x => new Deployment(x.Key, x.DeploymentId, x.StorageIdentitySha256,
+                x.VerifiedAuthoritySha256, x.VerifiedObjectSetSha256, x.WriterId, x.Revision)).ToArrayAsync(ct);
+        if (deployments.Length > 1 || deployments.Any(x => x.Key != ServerVolumeCanonicalDeploymentRecord.PrimaryKey
+            || x.DeploymentId == Guid.Empty || x.Revision == Guid.Empty || x.WriterId is not null
+            || !ServerVolumeCanonicalDatabaseAdmission.IsDigest(x.StorageIdentitySha256)
+            || !ServerVolumeCanonicalDatabaseAdmission.IsDigest(x.VerifiedAuthoritySha256)
+            || !ServerVolumeCanonicalDatabaseAdmission.IsDigest(x.VerifiedObjectSetSha256)))
+            throw new InvalidDataException("A stopped pair requires valid canonical deployment history and no admitted writer.");
         if (accounts.Length > MaxRows || markers.Length > MaxVolumes || wraps.Length > MaxRows)
             throw new InvalidDataException("The password authority exceeds the bounded pair verifier.");
         return new(accounts.OrderBy(a => a.Id, StringComparer.Ordinal).ToArray(),
             markers.OrderBy(m => m.VolumeId).ToArray(),
-            wraps.OrderBy(w => w.VolumeId).ThenBy(w => w.AccountId, StringComparer.Ordinal).ToArray());
+            wraps.OrderBy(w => w.VolumeId).ThenBy(w => w.AccountId, StringComparer.Ordinal).ToArray(),
+            deployments);
     }
 
     private static string Digest(Authority authority)

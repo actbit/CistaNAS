@@ -362,7 +362,8 @@ public sealed class AutoBackupService : BackgroundService
         await using var scope = _scopeFactory.CreateAsyncScope();
         var db = scope.ServiceProvider.GetService<AppDbContext>();
         if (db is not null && (await db.Set<ServerVolumePasswordWrapImportMarker>().AsNoTracking().AnyAsync(ct)
-            || await db.Set<ServerVolumePasswordWrapRecord>().AsNoTracking().AnyAsync(ct)))
+            || await db.Set<ServerVolumePasswordWrapRecord>().AsNoTracking().AnyAsync(ct)
+            || await db.Set<ServerVolumeCanonicalDeploymentRecord>().AsNoTracking().AnyAsync(ct)))
             throw new CanonicalWrapPairRequiredException();
     }
 

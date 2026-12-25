@@ -635,10 +635,12 @@ jobs:
           grep -F 'CANONICAL_WRAP_REAL_HTTPS_ACCOUNT LEGACY_MIX=400 COMMIT=200 OLD_JWT=401 OLD_LOGIN=401 NEW_LOGIN=200' artifacts/test-results/canonical-wrap-pg-seaweed.trx
           grep -F 'CANONICAL_WRAP_HTTPS_ZERO_MEMBERSHIP COMMIT=200 OLD_JWT=401 OLD_LOGIN=401 NEW_LOGIN=200' artifacts/test-results/canonical-wrap-pg-seaweed.trx
           grep -F 'CANONICAL_WRAP_PG_SEAWEED_SERVING_STATE VOLUMES=2 LEGACY_REFUSED READY_PAIR' artifacts/test-results/canonical-wrap-pg-seaweed.trx
+          grep -F 'CANONICAL_WRAP_PG_SEAWEED_DB_ADMISSION WRONG_BINDING_REFUSED SECOND_REFUSED STOPPED_VERIFY_REFUSED STALE_RELEASE_REFUSED DRAIN_RELEASE FULL_SHA' artifacts/test-results/canonical-wrap-pg-seaweed.trx
           grep -F 'CANONICAL_WRAP_ACTUAL_PROGRAM_PG_SEAWEED LEGACY_VERIFY LEGACY_READY_REFUSED CANONICAL_PAIR_READY' artifacts/test-results/canonical-wrap-pg-seaweed.trx
           grep -F 'CANONICAL_WRAP_REAL_HTTPS_ACCOUNT LEGACY_MIX=400 COMMIT=200 OLD_JWT=401 OLD_LOGIN=401 NEW_LOGIN=200' artifacts/test-results/storage.trx
           grep -F 'CANONICAL_WRAP_HTTPS_ZERO_MEMBERSHIP COMMIT=200 OLD_JWT=401 OLD_LOGIN=401 NEW_LOGIN=200' artifacts/test-results/storage.trx
           grep -F 'CANONICAL_WRAP_SQLITE_SERVING_STATE VOLUMES=2 LEGACY_REFUSED READY_PAIR' artifacts/test-results/storage.trx
+          grep -F 'CANONICAL_WRAP_SQLITE_DB_ADMISSION WRONG_BINDING_REFUSED SECOND_REFUSED STOPPED_VERIFY_REFUSED STALE_RELEASE_REFUSED DRAIN_RELEASE FULL_SHA' artifacts/test-results/storage.trx
           grep -E 'CANONICAL_WRAP_PG_SEAWEED_PAIR_VERIFIER VOLUMES=2 OBJECTS=[0-9]+ AUTHORITY=[0-9A-F]{64} OBJECT_SET=[0-9A-F]{64} WRONG_PAIR_REFUSED' artifacts/test-results/canonical-wrap-pg-seaweed.trx
           grep -E 'CANONICAL_WRAP_PG_SEAWEED_PRIOR_PAIR VOLUMES=2 OBJECTS=[0-9]+ AUTHORITY=[0-9A-F]{64} OBJECT_SET=[0-9A-F]{64} RETAINED' artifacts/test-results/canonical-wrap-pg-seaweed.trx
           grep -E 'CANONICAL_WRAP_SQLITE_PRIOR_PAIR VOLUMES=2 OBJECTS=[0-9]+ AUTHORITY=[0-9A-F]{64} OBJECT_SET=[0-9A-F]{64} RETAINED' artifacts/test-results/storage.trx

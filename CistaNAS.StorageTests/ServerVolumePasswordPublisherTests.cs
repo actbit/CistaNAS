@@ -90,6 +90,7 @@ public sealed class ServerVolumePasswordPublisherTests
                 Assert.False(db.Database.HasPendingModelChanges());
                 var applied = await db.Database.GetAppliedMigrationsAsync();
                 Assert.Contains(postgres is null ? "20261225043000_BindCanonicalServerVolumeLifecycle" : "20261225043001_BindCanonicalServerVolumeLifecycle", applied);
+                Assert.Contains(postgres is null ? "20261225052000_TrackCanonicalDatabaseWriterAdmission" : "20261225052001_TrackCanonicalDatabaseWriterAdmission", applied);
                 Assert.Contains(postgres is null ? "20261225040100_StoreServerVolumePasswordWraps" : "20261225040101_StoreServerVolumePasswordWraps", applied);
                 Assert.Contains(postgres is null ? "20261225040200_TrackServerVolumePasswordWrapImports" : "20261225040201_TrackServerVolumePasswordWrapImports", applied);
                 var identity = setup.ServiceProvider.GetRequiredService<UserManager<ApplicationUser>>();
