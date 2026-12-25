@@ -25,7 +25,9 @@ internal sealed class V8FileDescriptorStore(AppDbContext db)
             && r.Volume.OwnerId == authenticatedOwner && !r.Volume.IsRetired
             && r.Volume.ProtocolVersion == V8VolumeBootstrap.ProtocolVersion
             && r.Volume.CatalogRevision.HasValue && r.Volume.OwnerPasswordWrappedGroupKey != null
-            && r.Volume.KeyEpoch == scope.KeyEpoch).SingleOrDefaultAsync(ct);
+            && r.Volume.KeyEpoch == scope.KeyEpoch
+            && !db.Set<V8NamespaceFileTombstoneRecord>().Any(t => t.DeploymentId == scope.DeploymentId
+                && t.VolumeId == scope.VolumeId && t.FileId == scope.FileId)).SingleOrDefaultAsync(ct);
         if (row is null) return null;
         var dek = new V8FileDekRecord(row.DekFormat, row.DeploymentId, row.VolumeId, row.FileId,
             row.KeyEpoch, row.EncodedDek);
@@ -46,7 +48,9 @@ internal sealed class V8FileDescriptorStore(AppDbContext db)
             join receipt in db.Set<V8SaveOperationReceipt>()
                 on new { file.DeploymentId, file.VolumeId, file.FileId, CompletedGeneration = (long?)file.Generation }
                 equals new { receipt.DeploymentId, receipt.VolumeId, receipt.FileId, receipt.CompletedGeneration }
-            where file.KeyEpoch == scope.KeyEpoch && authority.KeyEpoch == scope.KeyEpoch
+            where !db.Set<V8NamespaceFileTombstoneRecord>().Any(t => t.DeploymentId == scope.DeploymentId
+                && t.VolumeId == scope.VolumeId && t.FileId == scope.FileId)
+                && file.KeyEpoch == scope.KeyEpoch && authority.KeyEpoch == scope.KeyEpoch
                 && file.Generation == expectedGeneration && file.ObjectManifest != null
                 && receipt.OwnerId == authority.OwnerId && receipt.KeyEpoch == scope.KeyEpoch
                 && receipt.ExpectedGeneration == expectedGeneration - 1
@@ -351,9 +355,15 @@ internal sealed class V8FileDescriptorStore(AppDbContext db)
         return V8DescriptorWriteResult.Written;
     }
 
-    private Task<V8DescriptorWriteResult> LockAuthorityAsync(V8FileDekContext scope, string authenticatedOwner,
-        CancellationToken ct) => LockCatalogAuthorityAsync(scope.DeploymentId, scope.VolumeId, scope.KeyEpoch,
+    private async Task<V8DescriptorWriteResult> LockAuthorityAsync(V8FileDekContext scope, string authenticatedOwner,
+        CancellationToken ct)
+    {
+        var authority = await LockCatalogAuthorityAsync(scope.DeploymentId, scope.VolumeId, scope.KeyEpoch,
             authenticatedOwner, ct);
+        if (authority != V8DescriptorWriteResult.Written) return authority;
+        return await V8RootUnlinkVisibility.ExistsAsync(db, scope, ct)
+            ? V8DescriptorWriteResult.Conflict : V8DescriptorWriteResult.Written;
+    }
 
     internal async Task<V8DescriptorWriteResult> LockCatalogAuthorityAsync(Guid deploymentId, Guid volumeId,
         int epoch, string authenticatedOwner, CancellationToken ct)

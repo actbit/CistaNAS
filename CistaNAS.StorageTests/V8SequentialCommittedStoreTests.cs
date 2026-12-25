@@ -1,0 +1,628 @@
+using Amazon.S3;
+using CistaNAS.Web.Configuration;
+using System.Data.Common;
+using System.Diagnostics;
+using Microsoft.Data.Sqlite;
+using System.Security.Cryptography;
+using System.Text.Json;
+using CistaNAS.Shared.Crypto;
+using CistaNAS.Shared.Crypto.V8;
+using CistaNAS.Web.Identity;
+using CistaNAS.Web.Services.V8;
+using CistaNAS.Web.Storage;
+using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.Diagnostics;
+using Npgsql;
+using Xunit;
+
+namespace CistaNAS.StorageTests;
+
+public sealed class V8SequentialCommittedPostgreSqlFactAttribute : FactAttribute
+{
+    public V8SequentialCommittedPostgreSqlFactAttribute()
+    {
+        if (Environment.GetEnvironmentVariable("CISTANAS_QA_SEQUENTIAL_PG") is null)
+            Skip = "Requires the isolated sequential PostgreSQL fixture service.";
+    }
+}
+
+public sealed class V8SequentialCommittedSeaweedFactAttribute : FactAttribute
+{
+    public V8SequentialCommittedSeaweedFactAttribute()
+    {
+        if (Environment.GetEnvironmentVariable("CISTANAS_QA_SEQUENTIAL_PG") is null
+            || Environment.GetEnvironmentVariable("CISTANAS_QA_SEQUENTIAL_SEAWEED") is null)
+            Skip = "Requires disposable sequential PostgreSQL and SeaweedFS fixture services.";
+    }
+}
+
+public sealed class V8SequentialCommittedStoreTests
+{
+    [Fact] public Task SqliteAtomicSwitchAndRestorePreserveBothGenerations() => VerifyAsync(false);
+    [V8SequentialCommittedPostgreSqlFact] public Task PostgreSqlAtomicSwitchAndRestorePreserveBothGenerations() => VerifyAsync(true);
+
+    [Fact] public Task SqliteNamedAtomicSwitchAndRestore() => VerifyAsync(false, named: true);
+    [V8SequentialCommittedPostgreSqlFact] public Task PostgreSqlNamedAtomicSwitchAndRestore() => VerifyAsync(true, named: true);
+
+    [V8SequentialCommittedSeaweedFact] public Task PostgreSqlSeaweedNamedAtomicSwitchAndRestore() =>
+        VerifyAsync(true, named: true, seaweed: true);
+
+    private static async Task VerifyAsync(bool pg, bool named = false, bool seaweed = false)
+    {
+        const string owner = "qa-sequential-store-owner";
+        var root = Directory.CreateTempSubdirectory("qa-v8-sequential-commit-");
+        byte[] group = RandomNumberGenerator.GetBytes(32), communication = "synthetic sequential durable storage"u8.ToArray();
+        var scope = new V8FileDekContext(Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(), 1);
+        var enrollment = V8CommunicationIdentity.CreateEnrollment(communication,
+            V8CommunicationIdentity.CreateSalt(), 1, scope.DeploymentId, owner);
+        var pin = new V8SlotSignerPin(owner, enrollment.Card.Fingerprint);
+        await using var sourceS3 = seaweed ? OpenSeaweedFixture() : null;
+        IStorageProvider storage = sourceS3 is not null ? sourceS3 :
+            new LocalStorageProvider(Path.Combine(root.FullName, "authoritative-objects"), enableImmutableCreate: true);
+        const string originalName = "measured-large-file.bin";
+        byte[] old = Enumerable.Range(0, 4133).Select(i => (byte)(i * 17 + 3)).ToArray();
+        using var login = new CancellationTokenSource();
+        var abort = new RejectReadyCommit();
+        try
+        {
+            if (seaweed) Assert.Empty(await storage.ListAsync());
+            await using (var setup = Open())
+            {
+                await setup.Database.MigrateAsync();
+                setup.Users.Add(new() { Id = owner, UserName = owner, NormalizedUserName = owner.ToUpperInvariant() });
+                await setup.SaveChangesAsync();
+                setup.ChangeTracker.Clear();
+                var wrap = new V8OwnerPasswordWrap("password", new("argon2id", 600_000, 65_536, 4, 4, new byte[16]),
+                    new("aes-256-gcm", new byte[12], new byte[32], new byte[16]));
+                Assert.Equal(V8BootstrapResult.Created,
+                    await new V8VolumeBootstrap(setup).CreateAsync(scope.DeploymentId, owner, scope.VolumeId, wrap));
+                Assert.Equal(V8EnrollmentResult.Created, await new V8SigningIdentityRegistry(setup)
+                    .RegisterOwnAsync(scope.DeploymentId, owner, enrollment, default));
+                await PublishOldAsync(setup);
+            }
+
+            var priorScope = new V8PinnedReadScope(scope, 1);
+            var beforeObjects = new LocalStorageProvider(Path.Combine(root.FullName, "restore-before-objects"), enableImmutableCreate: true);
+            V8StagedObjectManifest retainedOld;
+            await using (var sourceDb = Open())
+            {
+                var before = Assert.IsType<V8FileDescriptor>(await new V8FileDescriptorStore(sourceDb)
+                    .ReadCommittedOwnAsync(scope, owner, 1));
+                retainedOld = before.Manifest!;
+            }
+            await RestoreCopyAsync("before");
+            foreach (var item in retainedOld.Chunks)
+                await CopyObjectAsync(retainedOld.Key(scope, item.Ordinal), beforeObjects);
+
+            var request = new V8SequentialReservation(new(scope, 2), Guid.NewGuid(),
+                5 * 1024 * 1024 + 19, V8SequentialSavePreparation.PlainChunkLimit);
+            var real = new TestTransport(addAbort => Open(addAbort), storage, owner, scope, pin, named);
+            using var source = new GeneratedBytes(request.Length);
+            var published = await V8SequentialSavePreparation.SaveAsync(request,
+                source, group, pin, communication, enrollment.Salt, 1, real);
+            Assert.Equal(request.Target, published.Published);
+            Assert.True(real.AbortVerified);
+            Assert.Equal(2, real.RetryCount);
+
+            await using (var fresh = Open())
+            {
+                var anchor = await fresh.Set<V8SequentialAdmissionRecord>().AsNoTracking().SingleAsync();
+                Assert.Equal(request.SaveId, anchor.SaveId);
+                Assert.Equal(32, anchor.ReadyCommitSha256!.Length);
+                Assert.Equal(6, await fresh.Set<V8SequentialOrdinalRecord>().CountAsync());
+                Assert.Equal(2L, (await fresh.V8VolumeAuthorities.AsNoTracking().SingleAsync()).CatalogRevision);
+                Assert.Equal(2, await fresh.Set<V8SaveOperationReceipt>().CountAsync());
+                Assert.Null(await new V8FileDescriptorStore(fresh).ReadCommittedOwnAsync(scope, owner, 1));
+                Assert.Null(await new V8FileDescriptorStore(fresh).ReadCommittedOwnAsync(scope, owner, 2));
+            }
+
+            await RestoreCopyAsync("after");
+            var afterObjects = new LocalStorageProvider(Path.Combine(root.FullName, "restore-after-objects"), enableImmutableCreate: true);
+            for (int ordinal = 0; ordinal < 6; ordinal++)
+                await CopyObjectAsync(V8SequentialStagingService.ObjectKey(request, ordinal), afterObjects);
+            await using var beforePair = Open(phase: "before");
+            await using var afterPair = Open(phase: "after");
+            Assert.Equal(2, (await V8PairedSnapshotVerifier.VerifySignedNamespaceAsync(beforePair, beforeObjects,
+                new(scope.DeploymentId, scope.VolumeId, 1, 1), pin)).Objects);
+            Assert.Equal(6, (await V8PairedSnapshotVerifier.VerifySignedNamespaceAsync(afterPair, afterObjects,
+                new(scope.DeploymentId, scope.VolumeId, 1, 2), pin)).Objects);
+            if (named)
+            {
+                var beforeName = await VerifyListedNameAsync(beforePair, beforeObjects, 1);
+                var afterName = await VerifyListedNameAsync(afterPair, afterObjects, 2);
+                Assert.Equal(beforeName.Mutation, afterName.Mutation);
+                Assert.Equal(V8AtomicNamedCreate.Digest(beforeName), V8AtomicNamedCreate.Digest(afterName));
+                Assert.Equal(beforeName.Signature, afterName.Signature);
+                Assert.Equal(beforeName.EncryptedName, afterName.EncryptedName);
+                Assert.Null(await new V8SequentialCommittedReadService(afterPair).DescribeOwnAsync(request.Target, pin));
+            }
+            var stillOld = Assert.IsType<V8FileDescriptor>(await new V8FileDescriptorStore(beforePair)
+                .ReadCommittedOwnAsync(scope, owner, 1));
+            var oldLayout = V8ReadManifestCommitment.OpenVerifiedLayout(priorScope,
+                stillOld.EncryptedMetadata, stillOld.Dek, group,
+                retainedOld.Chunks.Select(item => new V8PinnedChunkMetadata(item.Ordinal, 0,
+                    Convert.ToHexString(item.Sha256))).ToArray());
+            Assert.Equal(SHA256.HashData(old),
+                await ReadShaAsync(oldLayout, ix => retainedOld.Key(scope, ix), beforeObjects));
+            foreach (var chunk in retainedOld.Chunks)
+            {
+                byte[] still = Assert.IsType<byte[]>(await storage.ReadAsync(retainedOld.Key(scope, chunk.Ordinal), default));
+                Assert.Equal(chunk.Sha256, SHA256.HashData(still));
+            }
+
+            // New authorized ordinary pinned handle discovers the committed marker
+            // and independently verifies its exact descriptor before using any body.
+            var readerService = new V8SequentialCommittedReadService(afterPair);
+            var sealedIntent = Assert.IsType<V8SequentialCommitIntent>(named
+                ? await readerService.DescribeNamedOwnAsync(request.Target, pin)
+                : await readerService.DescribeOwnAsync(request.Target, pin));
+            if (named) Assert.Null(await readerService.DescribeNamedOwnAsync(priorScope, pin));
+            Assert.Null(await new V8SequentialCommittedReadService(afterPair).DescribeOwnAsync(priorScope, pin));
+            var verified = V8ConferredFileVerification.VerifyMetadata(request.Target, pin, enrollment.Card,
+                sealedIntent.OwnerProof, sealedIntent.EncryptedMetadata);
+            Assert.NotNull(verified);
+            var layout = V8ReadManifestCommitment.OpenVerifiedLayout(request.Target, verified, sealedIntent.Dek,
+                group, sealedIntent.Objects.Select(item => new V8PinnedChunkMetadata(item.Ordinal, 0, item.CiphertextSha256)).ToArray());
+            byte[] sha = await ReadShaAsync(layout, ix => V8SequentialStagingService.ObjectKey(request, ix), afterObjects);
+            using var expected = new GeneratedBytes(request.Length);
+            Assert.Equal(SHA256.HashData(expected), sha);
+            Console.WriteLine($"V8_SEQ_{(named ? "NAMED" : "COMMITTED")}_{(pg ? "PG" : "SQLITE")}_RESTORED_FULL_SHA {Convert.ToHexString(sha)}");
+
+            if (named)
+            {
+                // The second private sequential replacement uses the exact
+                // previous signed G2 marker, without relaxing retained quota.
+                var next = new V8SequentialReservation(new(scope, 3), Guid.NewGuid(),
+                    2 * 1024 * 1024 + 37, V8SequentialSavePreparation.PlainChunkLimit);
+                var second = new TestTransport(addAbort => Open(addAbort), storage, owner, scope, pin,
+                    named: true, enableSecondNamedReplacement: true);
+                using var nextSource = new GeneratedBytes(next.Length, seed: 73);
+                var completed = await V8SequentialSavePreparation.SaveAsync(next, nextSource, group,
+                    pin, communication, enrollment.Salt, 1, second);
+                Assert.Equal(next.Target, completed.Published);
+                Assert.True(second.AbortVerified);
+                Assert.Equal(2, second.RetryCount);
+
+                await using (var fresh = Open())
+                {
+                    Assert.Equal(2, await fresh.Set<V8SequentialAdmissionRecord>().CountAsync());
+                    Assert.Equal(3, await fresh.Set<V8SaveOperationReceipt>().CountAsync());
+                    Assert.Equal(3L, (await fresh.V8VolumeAuthorities.AsNoTracking().SingleAsync()).CatalogRevision);
+                    var current = new V8SequentialCommittedReadService(fresh);
+                    Assert.IsType<V8SequentialCommitIntent>(await current.DescribeNamedOwnAsync(next.Target, pin));
+                    Assert.Equal(next.Target, Assert.IsType<V8SequentialCommitIntent>(
+                        await current.DescribeNamedOwnForAccountAsync(next.Target, owner)).Reservation.Target);
+                    Assert.Equal(3, (await fresh.Set<V8SequentialOrdinalRecord>().CountAsync(x => x.SaveId == next.SaveId)));
+                }
+
+                await RestoreCopyAsync("third");
+                var thirdObjects = new LocalStorageProvider(Path.Combine(root.FullName, "restore-third-objects"),
+                    enableImmutableCreate: true);
+                for (int ordinal = 0; ordinal < 3; ordinal++)
+                    await CopyObjectAsync(V8SequentialStagingService.ObjectKey(next, ordinal), thirdObjects);
+                await using var thirdPair = Open(phase: "third");
+                Assert.Equal(3, (await V8PairedSnapshotVerifier.VerifySignedNamespaceAsync(thirdPair, thirdObjects,
+                    new(scope.DeploymentId, scope.VolumeId, 1, 3), pin)).Objects);
+                var g1Name = await VerifyListedNameAsync(beforePair, beforeObjects, 1);
+                var g2Name = await VerifyListedNameAsync(afterPair, afterObjects, 2);
+                var g3Name = await VerifyListedNameAsync(thirdPair, thirdObjects, 3);
+                Assert.Equal(V8AtomicNamedCreate.Digest(g1Name), V8AtomicNamedCreate.Digest(g3Name));
+                Assert.Equal(V8AtomicNamedCreate.Digest(g2Name), V8AtomicNamedCreate.Digest(g3Name));
+                var final = Assert.IsType<V8SequentialCommitIntent>(
+                    await new V8SequentialCommittedReadService(thirdPair).DescribeNamedOwnAsync(next.Target, pin));
+                var finalVerified = V8ConferredFileVerification.VerifyMetadata(next.Target, pin, enrollment.Card,
+                    final.OwnerProof, final.EncryptedMetadata);
+                Assert.NotNull(finalVerified);
+                var finalLayout = V8ReadManifestCommitment.OpenVerifiedLayout(next.Target, finalVerified,
+                    final.Dek, group, final.Objects.Select(item => new V8PinnedChunkMetadata(item.Ordinal, 0,
+                        item.CiphertextSha256)).ToArray());
+                byte[] finalSha = await ReadShaAsync(finalLayout,
+                    ix => V8SequentialStagingService.ObjectKey(next, ix), thirdObjects);
+                using var finalExpected = new GeneratedBytes(next.Length, seed: 73);
+                Assert.Equal(SHA256.HashData(finalExpected), finalSha);
+                Assert.NotEqual(sha, finalSha);
+
+                // Previously restored G1 and G2 remain independently readable;
+                // old source ciphertext objects also remain byte-for-byte intact.
+                Assert.Equal(SHA256.HashData(old),
+                    await ReadShaAsync(oldLayout, ix => retainedOld.Key(scope, ix), beforeObjects));
+                Assert.Equal(sha, await ReadShaAsync(layout,
+                    ix => V8SequentialStagingService.ObjectKey(request, ix), afterObjects));
+                foreach (var item in sealedIntent.Objects)
+                {
+                    byte[] retained = Assert.IsType<byte[]>(await storage.ReadAsync(
+                        V8SequentialStagingService.ObjectKey(request, item.Ordinal), default));
+                    Assert.Equal(item.CiphertextSha256, Convert.ToHexString(SHA256.HashData(retained)));
+                }
+                foreach (var item in retainedOld.Chunks)
+                {
+                    byte[] retained = Assert.IsType<byte[]>(await storage.ReadAsync(retainedOld.Key(scope, item.Ordinal)));
+                    Assert.Equal(item.Sha256, SHA256.HashData(retained));
+                }
+                if (seaweed)
+                {
+                    // The disposable source prefix still contains all three immutable
+                    // generations; independently restored pairs are local copies.
+                    var expectedKeys = retainedOld.Chunks.Select(item => retainedOld.Key(scope, item.Ordinal))
+                        .Concat(sealedIntent.Objects.Select(item => V8SequentialStagingService.ObjectKey(request, item.Ordinal)))
+                        .Concat(final.Objects.Select(item => V8SequentialStagingService.ObjectKey(next, item.Ordinal)))
+                        .OrderBy(key => key, StringComparer.Ordinal).ToArray();
+                    var actualKeys = (await storage.ListAsync()).OrderBy(key => key, StringComparer.Ordinal).ToArray();
+                    Assert.Equal(11, expectedKeys.Length);
+                    Assert.Equal(expectedKeys, actualKeys);
+                    Console.WriteLine($"V8_SEQ_NAMED_G3_PG_SEAWEED_SOURCE_LOCAL_RESTORES_FULL_SHA {Convert.ToHexString(finalSha)} RETAINED {actualKeys.Length}");
+                }
+                else
+                    Console.WriteLine($"V8_SEQ_NAMED_G3_{(pg ? "PG" : "SQLITE")}_RESTORED_FULL_SHA {Convert.ToHexString(finalSha)}");
+
+                // A further replacement exercises the bounded completed-lineage
+                // accounting without releasing old physical bytes or changing
+                // the default two-reservation rule.
+                var fourth = new V8SequentialReservation(new(scope, 4), Guid.NewGuid(),
+                    V8SequentialSavePreparation.MaxPlainLength, V8SequentialSavePreparation.PlainChunkLimit);
+                await using (var unchanged = Open())
+                {
+                    await Assert.ThrowsAsync<InvalidDataException>(() =>
+                        new V8SequentialStagingService(unchanged, storage, owner).CreateAsync(fourth));
+                    Assert.Equal(2, await unchanged.Set<V8SequentialAdmissionRecord>().CountAsync());
+                }
+                var extended = new TestTransport(addAbort => Open(addAbort), storage, owner, scope, pin,
+                    named: true, enableBoundedNamedHistory: true);
+                using var fourthSource = new GeneratedBytes(fourth.Length, seed: 97);
+                var fourthResult = await V8SequentialSavePreparation.SaveAsync(fourth, fourthSource, group,
+                    pin, communication, enrollment.Salt, 1, extended);
+                Assert.Equal(fourth.Target, fourthResult.Published);
+                Assert.True(extended.AbortVerified);
+                Assert.Equal(2, extended.RetryCount);
+                await using (var fresh = Open())
+                {
+                    var all = await fresh.Set<V8SequentialAdmissionRecord>().AsNoTracking().OrderBy(a => a.ExpectedGeneration).ToArrayAsync();
+                    Assert.Equal(3, all.Length);
+                    Assert.Equal(new long[] { 1, 2, 3 }, all.Select(a => a.ExpectedGeneration));
+                    Assert.All(all, a => Assert.NotNull(a.ReadyCommitSha256));
+                    Assert.Equal(all.Sum(a => a.ExpectedPlaintextLength + Math.Max(1,
+                        (a.ExpectedPlaintextLength + V8SequentialSavePreparation.PlainChunkLimit - 1) /
+                            V8SequentialSavePreparation.PlainChunkLimit) * E2eeCrypto.ChunkOverhead + E2eeCrypto.SaltSize),
+                        all.Sum(a => a.ReservedCiphertextBytes));
+                    Assert.True(all.Sum(a => a.ReservedCiphertextBytes) <= V8SequentialStagingService.MaxReservedBytesPerVolume);
+                    Assert.Equal(4, await fresh.Set<V8SaveOperationReceipt>().CountAsync());
+                    Assert.Equal(4L, (await fresh.V8VolumeAuthorities.AsNoTracking().SingleAsync()).CatalogRevision);
+                    Assert.NotNull(await new V8SequentialCommittedReadService(fresh).DescribeNamedOwnAsync(fourth.Target, pin));
+                    // A second maximum-size body would exceed the unchanged
+                    // original retained byte quota. It cannot reserve capacity,
+                    // even with the explicit bounded lineage flag.
+                    var overBudget = new V8SequentialReservation(new(scope, 5), Guid.NewGuid(),
+                        V8SequentialSavePreparation.MaxPlainLength, V8SequentialSavePreparation.PlainChunkLimit);
+                    await Assert.ThrowsAsync<InvalidDataException>(() =>
+                        new V8SequentialStagingService(fresh, storage, owner, enableBoundedNamedHistory: true).CreateAsync(overBudget));
+                    Assert.Equal(3, await fresh.Set<V8SequentialAdmissionRecord>().CountAsync());
+                }
+                await RestoreCopyAsync("fourth");
+                var fourthObjects = new LocalStorageProvider(Path.Combine(root.FullName, "restore-fourth-objects"), enableImmutableCreate: true);
+                for (int ordinal = 0; ordinal < V8SequentialSavePreparation.MaxObjects; ordinal++)
+                    await CopyObjectAsync(V8SequentialStagingService.ObjectKey(fourth, ordinal), fourthObjects);
+                await using var fourthPair = Open(phase: "fourth");
+                Assert.Equal(V8SequentialSavePreparation.MaxObjects, (await V8PairedSnapshotVerifier.VerifySignedNamespaceAsync(fourthPair, fourthObjects,
+                    new(scope.DeploymentId, scope.VolumeId, 1, 4), pin)).Objects);
+                Assert.Equal(V8AtomicNamedCreate.Digest(g1Name),
+                    V8AtomicNamedCreate.Digest(await VerifyListedNameAsync(fourthPair, fourthObjects, 4)));
+                var sealedFourth = Assert.IsType<V8SequentialCommitIntent>(
+                    await new V8SequentialCommittedReadService(fourthPair).DescribeNamedOwnAsync(fourth.Target, pin));
+                var fourthVerified = V8ConferredFileVerification.VerifyMetadata(fourth.Target, pin, enrollment.Card,
+                    sealedFourth.OwnerProof, sealedFourth.EncryptedMetadata);
+                Assert.NotNull(fourthVerified);
+                var fourthLayout = V8ReadManifestCommitment.OpenVerifiedLayout(fourth.Target, fourthVerified,
+                    sealedFourth.Dek, group, sealedFourth.Objects.Select(item => new V8PinnedChunkMetadata(item.Ordinal,
+                        0, item.CiphertextSha256)).ToArray());
+                byte[] fourthSha = await ReadShaAsync(fourthLayout,
+                    ix => V8SequentialStagingService.ObjectKey(fourth, ix), fourthObjects);
+                using var fourthExpected = new GeneratedBytes(fourth.Length, seed: 97);
+                Assert.Equal(SHA256.HashData(fourthExpected), fourthSha);
+                Assert.Equal(finalSha, await ReadShaAsync(finalLayout,
+                    ix => V8SequentialStagingService.ObjectKey(next, ix), thirdObjects));
+                Assert.Equal(sha, await ReadShaAsync(layout,
+                    ix => V8SequentialStagingService.ObjectKey(request, ix), afterObjects));
+                Assert.Equal(SHA256.HashData(old), await ReadShaAsync(oldLayout,
+                    ix => retainedOld.Key(scope, ix), beforeObjects));
+                var allKeys = retainedOld.Chunks.Select(item => retainedOld.Key(scope, item.Ordinal))
+                    .Concat(sealedIntent.Objects.Select(item => V8SequentialStagingService.ObjectKey(request, item.Ordinal)))
+                    .Concat(final.Objects.Select(item => V8SequentialStagingService.ObjectKey(next, item.Ordinal)))
+                    .Concat(sealedFourth.Objects.Select(item => V8SequentialStagingService.ObjectKey(fourth, item.Ordinal)))
+                    .OrderBy(key => key, StringComparer.Ordinal).ToArray();
+                Assert.Equal(27, allKeys.Length);
+                if (seaweed)
+                    Assert.Equal(allKeys, (await storage.ListAsync()).OrderBy(key => key, StringComparer.Ordinal).ToArray());
+                else
+                    foreach (string objectKey in allKeys) Assert.True(await storage.ExistsAsync(objectKey));
+                Console.WriteLine($"V8_SEQ_NAMED_G4_{(seaweed ? "PG_SEAWEED" : pg ? "PG" : "SQLITE")}_RESTORED_FULL_SHA {Convert.ToHexString(fourthSha)} RETAINED=27 NO_BYTE_CREDIT OVER_BUDGET_REFUSED");
+            }
+        }
+        finally
+        {
+            CryptographicOperations.ZeroMemory(group);
+            CryptographicOperations.ZeroMemory(communication);
+            root.Delete(recursive: true);
+        }
+
+        S3StorageProvider OpenSeaweedFixture()
+        {
+            // This constructor's isolated fixture option is intentionally restricted
+            // to disposable test storage, not a compatible-endpoint product opt-in.
+            var endpoint = new Uri(Environment.GetEnvironmentVariable("CISTANAS_QA_SEQUENTIAL_SEAWEED")!);
+            Assert.Equal("http", endpoint.Scheme);
+            Assert.Equal("127.0.0.1", endpoint.Host);
+            Assert.Equal("/", endpoint.AbsolutePath);
+            Assert.True(endpoint.Port > 1024 && string.IsNullOrEmpty(endpoint.UserInfo)
+                && string.IsNullOrEmpty(endpoint.Query) && string.IsNullOrEmpty(endpoint.Fragment));
+            string access = Environment.GetEnvironmentVariable("CISTANAS_QA_SEQUENTIAL_SEAWEED_ACCESS")!;
+            string secret = Environment.GetEnvironmentVariable("CISTANAS_QA_SEQUENTIAL_SEAWEED_SECRET")!;
+            Assert.StartsWith("fixture-", access);
+            Assert.StartsWith("fixture-", secret);
+            var client = new AmazonS3Client(access, secret, new AmazonS3Config
+            {
+                RegionEndpoint = Amazon.RegionEndpoint.USEast1,
+                ServiceURL = endpoint.AbsoluteUri, ForcePathStyle = true
+            });
+            return new S3StorageProvider("sequential-fixture", "us-east-1", endpoint.AbsoluteUri,
+                "sequential/" + scope.DeploymentId.ToString("N"), client,
+                new S3ConditionalRequestOptions(), enableImmutableCreate: true, isolatedImmutableFixture: true);
+        }
+
+        AppDbContext Open(bool addAbort = false, string phase = "src")
+        {
+            var options = new DbContextOptionsBuilder<AppDbContext>();
+            if (pg)
+            {
+                var cs = new NpgsqlConnectionStringBuilder(Environment.GetEnvironmentVariable("CISTANAS_QA_SEQUENTIAL_PG"));
+                Assert.Equal("127.0.0.1", cs.Host);
+                Assert.Equal("sequential_store_fixture", cs.Database);
+                Assert.Equal("fixture", cs.Username);
+                if (phase != "src") cs.Database += "_" + phase;
+                options.UseNpgsql(cs.ConnectionString, b => b.MigrationsAssembly("CistaNAS.Web.Migrations.PostgreSql"));
+            }
+            else options.UseSqlite($"Data Source={Path.Combine(root.FullName, phase + ".sqlite")};Pooling=False",
+                b => b.MigrationsAssembly("CistaNAS.Web.Migrations.Sqlite"));
+            if (addAbort) options.AddInterceptors(abort);
+            return new AppDbContext(options.Options);
+        }
+
+        async Task CopyObjectAsync(string key, LocalStorageProvider target)
+        {
+            using var body = new MemoryStream(Assert.IsType<byte[]>(await storage.ReadAsync(key, default)));
+            Assert.True(await target.TryCreateImmutableAsync(key, body, default));
+        }
+
+        async Task RestoreCopyAsync(string phase)
+        {
+            if (!pg)
+            {
+                using var from = new SqliteConnection($"Data Source={Path.Combine(root.FullName, "src.sqlite")};Mode=ReadOnly;Pooling=False");
+                using var to = new SqliteConnection($"Data Source={Path.Combine(root.FullName, phase + ".sqlite")};Pooling=False");
+                from.Open(); to.Open(); from.BackupDatabase(to);
+                return;
+            }
+            string container = Environment.GetEnvironmentVariable("CISTANAS_QA_SEQUENTIAL_PG_CONTAINER")!;
+            Assert.Matches("^[0-9a-f]{12,64}$", container);
+            string destination = "sequential_store_fixture_" + phase;
+            string archive = Path.Combine(root.FullName, phase + ".dump");
+            await using (var output = File.Create(archive))
+                await RunContainerAsync(null, output, "pg_dump", "-U", "fixture", "-Fc", "--no-owner",
+                    "--no-privileges", "-d", "sequential_store_fixture");
+            await RunContainerAsync(null, null, "createdb", "-U", "fixture", destination);
+            await using var input = File.OpenRead(archive);
+            await RunContainerAsync(input, null, "pg_restore", "-U", "fixture", "-d", destination,
+                "--exit-on-error", "--single-transaction", "--no-owner", "--no-privileges");
+
+            async Task RunContainerAsync(Stream? input, Stream? output, params string[] args)
+            {
+                var info = new ProcessStartInfo("docker") { UseShellExecute = false,
+                    RedirectStandardInput = input is not null, RedirectStandardOutput = true, RedirectStandardError = true };
+                info.ArgumentList.Add("exec");
+                if (input is not null) info.ArgumentList.Add("-i");
+                info.ArgumentList.Add(container);
+                foreach (var arg in args) info.ArgumentList.Add(arg);
+                using var process = Process.Start(info) ?? throw new IOException("Could not start a disposable PG fixture process.");
+                using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+                var stderr = process.StandardError.ReadToEndAsync(timeout.Token);
+                var stdout = process.StandardOutput.BaseStream.CopyToAsync(output ?? Stream.Null, timeout.Token);
+                if (input is not null)
+                {
+                    await input.CopyToAsync(process.StandardInput.BaseStream, timeout.Token);
+                    process.StandardInput.Close();
+                }
+                await Task.WhenAll(stdout, process.WaitForExitAsync(timeout.Token));
+                Assert.True(process.ExitCode == 0, await stderr);
+            }
+        }
+
+        async Task<V8AuthenticatedNamespaceRecord> VerifyListedNameAsync(AppDbContext db, IStorageProvider objects, long generation)
+        {
+            var snapshot = Assert.IsType<V8NamespaceSnapshot>(await new V8NamespaceReadService(db, objects)
+                .ListAsync(scope.DeploymentId, scope.VolumeId, scope.KeyEpoch, owner, null, default));
+            Assert.Equal(generation, snapshot.CatalogRevision);
+            var verified = Assert.IsType<V8VerifiedNamespace>(V8NamespaceProjection.Open(snapshot,
+                scope.DeploymentId, scope.VolumeId, scope.KeyEpoch, pin, enrollment.Card, group));
+            var entry = Assert.Single(verified.Entries);
+            Assert.Equal(originalName, entry.RelativePath);
+            Assert.Equal(new V8PinnedReadScope(scope, generation), entry.FileScope);
+            return Assert.IsType<V8AuthenticatedNamespaceRecord>(entry.AuthenticatedName);
+        }
+
+        async Task PublishOldAsync(AppDbContext db)
+        {
+            const int size = 4096;
+            var oldScope = new V8PinnedReadScope(scope, 1);
+            byte[] key = E2eeCrypto.GenerateMasterKey(), salt = E2eeCrypto.GenerateFileSalt();
+            try
+            {
+                byte[][] chunks =
+                [
+                    E2eeCrypto.EncryptChunk(old.AsSpan(0, size).ToArray(), key, 0, salt, true, algorithm: "chacha20-poly1305"),
+                    E2eeCrypto.EncryptChunk(old.AsSpan(size).ToArray(), key, 1, salt, false, algorithm: "chacha20-poly1305")
+                ];
+                var refs = chunks.Select((body, ordinal) => new V8StagedObjectReference(ordinal, body.Length, SHA256.HashData(body))).ToArray();
+                var layout = V8ReadManifestCommitment.Create(oldScope, old.Length, size, Convert.ToHexString(salt),
+                    refs.Select(x => new V8PinnedChunkMetadata(x.Ordinal, 0, Convert.ToHexString(x.Sha256))).ToArray());
+                var opaque = E2eeCrypto.EncryptChunk(JsonSerializer.SerializeToUtf8Bytes(layout), key,
+                    int.MaxValue, [], false, algorithm: "chacha20-poly1305");
+                var proof = V8CommunicationIdentity.SignFileProof(communication, enrollment.Salt, 1,
+                    scope.DeploymentId, pin, oldScope, opaque);
+                Guid save = Guid.NewGuid();
+                var name = !named ? null : V8NamespaceRecords.Seal(originalName, group,
+                    new(scope.DeploymentId, scope.VolumeId, Guid.NewGuid(), null, scope.FileId, scope.KeyEpoch, 1, 1, save),
+                    pin, communication, enrollment.Salt, 1);
+                var draft = new V8AdmissionPlan(scope, save, 0, refs.Select(x => x.Length).ToArray(), opaque,
+                    V8FileDekRecords.Wrap(key, group, scope), proof, name);
+                var staging = new V8AdmittedObjectStaging(new(db), new(db), storage);
+                Assert.Equal(V8AdmissionResult.Bound, await staging.BeginAsync(draft, owner));
+                foreach (var item in refs)
+                    Assert.Equal(V8AdmissionResult.Bound, await staging.StageOrdinalAsync(
+                        new(scope, save, item.Ordinal, item.Length, item.Sha256), owner, chunks[item.Ordinal]));
+                Assert.Equal(V8DescriptorWriteResult.Written,
+                    (await staging.PublishAsync(draft, owner, new(save, refs))).Status);
+            }
+            finally { CryptographicOperations.ZeroMemory(key); }
+        }
+
+        async Task<byte[]> ReadShaAsync(V8AuthenticatedFileReadDescriptor descriptor, Func<int, string> key, LocalStorageProvider source)
+        {
+            using var reader = V8PinnedFileReader.Open(descriptor.Scope, descriptor, group, async (chunk, dst, ct) =>
+            {
+                byte[] body = Assert.IsType<byte[]>(await source.ReadAsync(key(chunk.Ordinal), ct));
+                body.AsSpan().CopyTo(dst.Span);
+                return new(chunk, body.Length);
+            }, login.Token);
+            using var sha = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+            byte[] window = new byte[64 * 1024];
+            for (long offset = 0; offset < reader.Length;)
+            {
+                int n = await reader.ReadAsync(offset, window);
+                Assert.True(n > 0);
+                sha.AppendData(window.AsSpan(0, n));
+                offset += n;
+            }
+            CryptographicOperations.ZeroMemory(window);
+            return sha.GetHashAndReset();
+        }
+    }
+
+    private sealed class DoNotCommitFixture : IOException { }
+
+    private sealed class RejectReadyCommit : DbTransactionInterceptor
+    {
+        public override ValueTask<InterceptionResult> TransactionCommittingAsync(
+            DbTransaction transaction, TransactionEventData eventData, InterceptionResult result,
+            CancellationToken cancellationToken = default) => throw new DoNotCommitFixture();
+    }
+
+    private sealed class TestTransport(Func<bool, AppDbContext> open, IStorageProvider objects, string owner,
+        V8FileDekContext file, V8SlotSignerPin pinnedOwner, bool named,
+        bool enableSecondNamedReplacement = false, bool enableBoundedNamedHistory = false) : IV8SequentialSaveTransport
+    {
+        internal bool AbortVerified;
+        internal int RetryCount;
+        internal V8SequentialCommitIntent? LastIntent;
+
+        public async Task BeginAsync(V8SequentialReservation request, CancellationToken ct)
+        {
+            await using (var first = open(false))
+                await new V8SequentialStagingService(first, objects, owner, enableSecondNamedReplacement, enableBoundedNamedHistory).CreateAsync(request, ct);
+            await using var after = open(false);
+            await new V8SequentialStagingService(after, objects, owner, enableSecondNamedReplacement, enableBoundedNamedHistory).CreateAsync(request, ct);
+        }
+
+        public async Task<V8SequentialStageReceipt> StageAsync(V8SequentialReservation request, V8SequentialObject item,
+            ReadOnlyMemory<byte> payload, CancellationToken ct)
+        {
+            await using var independent = open(false);
+            await AssertPriorAsync(independent, request, ct);
+            var result = await new V8SequentialStagingService(independent, objects, owner, enableSecondNamedReplacement, enableBoundedNamedHistory)
+                .StageAsync(request, item, payload, ct);
+            if (item.Ordinal == 1 && RetryCount == 0)
+            {
+                RetryCount++;
+                throw new V8SequentialUnknownResultException();
+            }
+            return result;
+        }
+
+        public async Task<V8SequentialCommitReceipt> CommitAsync(V8SequentialCommitIntent intent, CancellationToken ct)
+        {
+            LastIntent = intent;
+            if (!AbortVerified)
+            {
+                await using (var ready = open(false))
+                    await new V8SequentialStagingService(ready, objects, owner, enableSecondNamedReplacement, enableBoundedNamedHistory)
+                        .VerifyAndMarkReadyAsync(intent, ct);
+                await using (var failing = open(true))
+                    await Assert.ThrowsAsync<DoNotCommitFixture>(() =>
+                        PublishAsync(failing, intent, ct));
+                await using (var oldDb = open(false))
+                {
+                    await AssertPriorAsync(oldDb, intent.Reservation, ct);
+                    var pending = new V8SequentialCommittedReadService(oldDb);
+                    Assert.Null(named ? await pending.DescribeNamedOwnAsync(intent.Reservation.Target, pinnedOwner, ct)
+                        : await pending.DescribeOwnAsync(intent.Reservation.Target, pinnedOwner, ct));
+                    Assert.Equal(intent.Reservation.PreviousGeneration,
+                        (await oldDb.V8VolumeAuthorities.AsNoTracking().SingleAsync(ct)).CatalogRevision);
+                    Assert.Equal(intent.Reservation.PreviousGeneration, await oldDb.Set<V8SaveOperationReceipt>().LongCountAsync(ct));
+                }
+                AbortVerified = true;
+                await using var succeed = open(false);
+                await PublishAsync(succeed, intent, ct);
+                RetryCount++;
+                throw new V8SequentialUnknownResultException();
+            }
+            await using var replay = open(false);
+            return await PublishAsync(replay, intent, ct);
+        }
+
+        private async Task AssertPriorAsync(AppDbContext db, V8SequentialReservation request, CancellationToken ct)
+        {
+            if (enableSecondNamedReplacement || enableBoundedNamedHistory)
+            {
+                Assert.True(named);
+                if (enableSecondNamedReplacement) Assert.Equal(2, request.PreviousGeneration);
+                else Assert.InRange(request.PreviousGeneration, 3, V8SequentialNamedLineage.MaxNamedContentGeneration - 1);
+                Assert.NotNull(await new V8SequentialCommittedReadService(db)
+                    .DescribeNamedOwnAsync(new(file, request.PreviousGeneration), pinnedOwner, ct));
+            }
+            else
+                Assert.NotNull(await new V8FileDescriptorStore(db)
+                    .ReadCommittedOwnAsync(file, owner, request.PreviousGeneration, ct));
+        }
+
+        private Task<V8SequentialCommitReceipt> PublishAsync(AppDbContext db, V8SequentialCommitIntent intent, CancellationToken ct)
+        {
+            var store = new V8SequentialCommittedStore(db, owner, enableSecondNamedReplacement, enableBoundedNamedHistory);
+            return named ? store.PublishNamedReplacementAsync(intent, ct) : store.PublishUnnamedReplacementAsync(intent, ct);
+        }
+    }
+
+    private sealed class GeneratedBytes(long length, byte seed = 11) : Stream
+    {
+        private long _offset;
+        public override bool CanRead => true;
+        public override bool CanSeek => false;
+        public override bool CanWrite => false;
+        public override long Length => length;
+        public override long Position { get => _offset; set => throw new NotSupportedException(); }
+        public override int Read(byte[] buffer, int offset, int count) => Read(buffer.AsSpan(offset, count));
+        public override int Read(Span<byte> destination)
+        {
+            int n = (int)Math.Min(destination.Length, length - _offset);
+            for (int i = 0; i < n; i++) destination[i] = unchecked((byte)((_offset + i) * 53 + seed));
+            _offset += n;
+            return n;
+        }
+        public override ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken ct = default)
+        {
+            ct.ThrowIfCancellationRequested();
+            return ValueTask.FromResult(Read(buffer.Span));
+        }
+        public override void Flush() => throw new NotSupportedException();
+        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+        public override void SetLength(long length) => throw new NotSupportedException();
+        public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+    }
+}

@@ -2,21 +2,28 @@ using System.Security.Cryptography;
 using System.Text;
 using CistaNAS.Client.Api;
 using CistaNAS.Mobile.Core.Services;
+using CistaNAS.Shared.Crypto.V8;
 using CommunityToolkit.Mvvm.ComponentModel;
 using CommunityToolkit.Mvvm.Input;
 
 namespace CistaNAS.Mobile.Core.ViewModels;
 
-public sealed partial class V8EnrollmentViewModel(AppServices app) : SessionViewModelBase
+public sealed partial class V8EnrollmentViewModel : SessionViewModelBase
 {
+    private readonly AppServices app;
+    private readonly Func<V8EnrollmentSession?> _open;
+    public V8EnrollmentViewModel(AppServices app) : this(app, app.Session.OpenV8EnrollmentSession) { }
+    internal V8EnrollmentViewModel(AppServices app, Func<V8EnrollmentSession?> open) => (this.app, _open) = (app, open);
     private static readonly UTF8Encoding StrictUtf8 = new(false, true);
     private V8EnrollmentSession? _scope;
     private V8OwnSigningIdentity? _state;
+    private V8ContactIdentityCard? _publicCard;
     private CancellationTokenRegistration _scopeEnded;
 
     [ObservableProperty] private string _passphrase = "";
     [ObservableProperty] private string _confirmPassphrase = "";
     [ObservableProperty] private string _fingerprint = "";
+    [ObservableProperty] private bool _hasPublicCard;
     [ObservableProperty] private bool _canEnroll;
     [ObservableProperty] private string _status = "";
     [ObservableProperty] private string _serverAddress = "";
@@ -28,7 +35,7 @@ public sealed partial class V8EnrollmentViewModel(AppServices app) : SessionView
         await RunSessionBusyAsync(async () =>
         {
             using var operation = BeginOperation(app, CancellationToken.None);
-            if (app.Session.OpenV8EnrollmentSession() is not { } scope)
+            if (_open() is not { } scope)
             {
                 Status = "V8 署名 ID は利用できません。";
                 return;
@@ -42,8 +49,9 @@ public sealed partial class V8EnrollmentViewModel(AppServices app) : SessionView
                 {
                     if (!ReferenceEquals(_scope, scope)) return;
                     _state = null;
+                    SetPublicCard(null);
                     CanEnroll = false;
-                    Passphrase = ConfirmPassphrase = Fingerprint = ServerAddress = "";
+                    Passphrase = ConfirmPassphrase = ServerAddress = "";
                     Status = "ログイン状態が変更されました。";
                 }
 
@@ -58,7 +66,7 @@ public sealed partial class V8EnrollmentViewModel(AppServices app) : SessionView
                 scope.EnsureCurrent();
                 _state = state;
                 CanEnroll = state is not null && state.Enrollment is null;
-                Fingerprint = state?.Enrollment?.Card.Fingerprint ?? "";
+                SetPublicCard(state?.Enrollment?.Card);
                 if (state is null) Status = "V8 署名 ID は利用できません。";
             });
         });
@@ -92,11 +100,46 @@ public sealed partial class V8EnrollmentViewModel(AppServices app) : SessionView
             scope.EnsureCurrent();
             CanEnroll = false;
             if (result == V8SigningIdentityRegistration.Conflict)
+            {
+                SetPublicCard(null);
                 Status = "別の署名 ID が登録されています。画面を開き直して確認してください。";
+            }
             else
-                Fingerprint = enrollment.Card.Fingerprint;
+                SetPublicCard(enrollment.Card);
         });
     });
+
+    private void SetPublicCard(V8ContactIdentityCard? card)
+    {
+        _publicCard = card;
+        Fingerprint = card?.Fingerprint ?? "";
+        HasPublicCard = card is not null;
+    }
+
+    /// <summary>Explicit local copy only; the callback receives only the existing public card.</summary>
+    public Task CopyPublicCardAsync(Func<V8ContactIdentityCard, CancellationToken, Task<bool>> copy)
+        => UsePublicCardAsync(copy, "公開カードだけをコピーしました。", "クリップボードを利用できません。");
+
+    /// <summary>Explicit public fingerprint QR export; does not access passwords or the server.</summary>
+    public Task ExportPublicCardQrAsync(Func<V8ContactIdentityCard, CancellationToken, Task<bool>> export)
+        => UsePublicCardAsync(export, "署名指紋 QR を保存しました。", "QR の保存をキャンセルしました。");
+
+    private Task UsePublicCardAsync(Func<V8ContactIdentityCard, CancellationToken, Task<bool>> action,
+        string success, string unsuccessful)
+        => RunSessionBusyAsync(async () =>
+        {
+            if (_scope is not { } scope || _publicCard is not { } card || !HasPublicCard) return;
+            using var operation = BeginOperation(app, CancellationToken.None);
+            using var stop = CancellationTokenSource.CreateLinkedTokenSource(operation.Cancellation, scope.Cancellation);
+            scope.EnsureCurrent();
+            operation.EnsureCurrent();
+            bool completed = await action(card, stop.Token);
+            operation.Commit(() =>
+            {
+                scope.EnsureCurrent();
+                Status = completed ? success : unsuccessful;
+            });
+        });
 
     public override void OnNavigatedFrom()
     {
@@ -105,7 +148,8 @@ public sealed partial class V8EnrollmentViewModel(AppServices app) : SessionView
         _scope?.Dispose();
         _scope = null;
         _state = null;
-        Passphrase = ConfirmPassphrase = Fingerprint = Status = ServerAddress = "";
+        SetPublicCard(null);
+        Passphrase = ConfirmPassphrase = Status = ServerAddress = "";
         CanEnroll = false;
     }
 }

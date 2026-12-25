@@ -1,0 +1,70 @@
+using System.Net;
+using CistaNAS.Shared.Crypto.V8;
+
+namespace CistaNAS.Client.Api;
+
+public sealed partial class CistaNasV8SigningIdentityClient
+{
+    /// <summary>Probe only the numeric-loopback bound named writer. This
+    /// returns a hint that the caller must independently match to its signed
+    /// path/generation before opening a write handle. Absence preserves the
+    /// old bounded writer; a stopped or invalid response fails closed.</summary>
+    internal async Task<V8PinnedReadScope?> ReadPrivateNamedSequentialCapabilityAsync(
+        V8OwnerVolumesSession login, Guid volumeId, CancellationToken ct = default)
+    {
+        RequireOwnerVolumesSession(login);
+        var expected = GetExpectedOwnerScope(login, volumeId);
+        if (!IsNumericLoopbackSession) return null;
+        using var deadline = ReceiverDeadline(ct);
+        using var request = CreateRequest(HttpMethod.Get,
+            V8SequentialReplacementHttp.Route + $"/capability?volume={volumeId:D}");
+        using var response = await _http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead,
+            deadline.Token).ConfigureAwait(false);
+        if (response.StatusCode == HttpStatusCode.NotFound
+            || response.StatusCode == HttpStatusCode.OK && response.Content.Headers.ContentType?.MediaType == "text/html")
+            return null;
+        if (response.StatusCode == HttpStatusCode.ServiceUnavailable)
+            throw new InvalidOperationException("The private V8 sequential writer is stopped.");
+        if (response.StatusCode != HttpStatusCode.OK || response.Headers.CacheControl?.NoStore != true)
+            throw new InvalidDataException("The private V8 sequential capability response is invalid.");
+        var capability = await ReadReceiverJsonAsync<V8PrivateSequentialCapability>(response, 4096, deadline.Token)
+            .ConfigureAwait(false);
+        if (capability.Protocol != V8SequentialReplacementHttp.NamedCapabilityVersion
+            || capability.MaxPlainLength != V8SequentialReplacementHttp.MaxPrivatePlainLength
+            || capability.Target is not { ContentGeneration: >= 2, File: { } file }
+            || file.DeploymentId != expected.DeploymentId || file.VolumeId != expected.VolumeId
+            || file.KeyEpoch != expected.KeyEpoch || file.FileId == Guid.Empty)
+            throw new InvalidDataException("The private sequential hint does not match the selected verified owner volume.");
+        return capability.Target;
+    }
+
+    // Private owner-only adapter; the exact independently verified target is
+    // still required. No public normal writer route or receiver access.
+    internal async Task<V8PinnedReadScope> ReplacePrivateSequentialOwnerFileAsync(
+        V8OwnerVolumesSession login, V8PinnedReadScope exactTarget, Guid operationId,
+        long length, Stream plaintext, byte[] groupKey, ReadOnlyMemory<byte> communicationPassphrase,
+        CancellationToken loginLifetime, CancellationToken ct = default)
+    {
+        RequireOwnerVolumesSession(login);
+        if (!loginLifetime.CanBeCanceled || exactTarget?.File.DeploymentId != login.DeploymentId)
+            throw new ArgumentException("The exact replacement must belong to this live owner login.", nameof(exactTarget));
+
+        using var linked = CancellationTokenSource.CreateLinkedTokenSource(loginLifetime, ct);
+        return await V8SequentialReplacementHttp.ReplaceAsync(exactTarget, operationId, length,
+            plaintext, groupKey, login.Pin, communicationPassphrase, login.SigningSalt, login.SigningDerivationVersion,
+            async (message, requestCt) =>
+            {
+                linked.Token.ThrowIfCancellationRequested();
+                RequireOwnerVolumesSession(login);
+                Uri uri = message.RequestUri ?? throw new InvalidDataException("Missing sequential endpoint.");
+                if (uri.IsAbsoluteUri || !uri.OriginalString.StartsWith(V8SequentialReplacementHttp.Route + "/", StringComparison.Ordinal))
+                    throw new InvalidDataException("The private sequential transport cannot leave its own API.");
+                using var authorized = CreateRequest(message.Method, uri.OriginalString);
+                message.RequestUri = authorized.RequestUri;
+                message.Headers.Authorization = authorized.Headers.Authorization;
+                message.Headers.CacheControl = authorized.Headers.CacheControl;
+                foreach (var format in authorized.Headers.Accept) message.Headers.Accept.Add(format);
+                return await _http.SendAsync(message, HttpCompletionOption.ResponseHeadersRead, requestCt).ConfigureAwait(false);
+            }, linked.Token).ConfigureAwait(false);
+    }
+}

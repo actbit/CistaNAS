@@ -118,10 +118,14 @@ public sealed partial class V8OwnerVolumeEndpointTests
         app.MapV8SlotDelivery(deployment);
         app.MapV8NamespaceReads(deployment, storage);
         app.MapV8NamespaceDirectories(deployment);
+        app.MapV8NamespaceChildDirectories(deployment);
         app.MapV8NamespaceRenames(deployment);
+        app.MapV8NamespaceUnlinks(deployment);
         app.MapV8PinnedFileReads(deployment, storage);
         app.MapV8SignedAdmittedFileWrites(deployment, storage);
         app.MapV8NamedAdmittedFileWrites(deployment, storage);
+        app.MapV8NamedChildAdmittedFileWrites(deployment, storage);
+        app.MapV8NamedDeeperAdmittedFileWrites(deployment, storage);
         byte[] ownerPass = "synthetic owner communication phrase"u8.ToArray();
         byte[] recipientPass = "synthetic receiver communication phrase"u8.ToArray();
         byte[] volumePass = "synthetic owner volume password"u8.ToArray();
@@ -406,6 +410,38 @@ public sealed partial class V8OwnerVolumeEndpointTests
                         volumeState, volumePass, ownerPass, changed, lifetime.Token);
                 if (pg is null && Environment.GetEnvironmentVariable("CISTANAS_QA_NATIVE_NAMED_RENAME") == "1")
                     await VerifyActualNamedKernelRenameAsync(origin, ownerToken, Handler, ownerEnrollment.Card, ownerPin,
+                        volumeState, volumePass, ownerPass, lifetime.Token);
+                if (pg is null && Environment.GetEnvironmentVariable("CISTANAS_QA_NATIVE_NAMED_UNLINK") == "1")
+                {
+                    await VerifyActualNamedKernelUnlinkAsync(origin, ownerToken, Handler, ownerEnrollment.Card, ownerPin,
+                        volumeState, volumePass, ownerPass, changed, lifetime.Token);
+                    await using var audit = app.Services.CreateAsyncScope();
+                    var ctx = audit.ServiceProvider.GetRequiredService<AppDbContext>();
+                    var terminal = await ctx.Set<V8NamespaceFileTombstoneRecord>().AsNoTracking().SingleAsync();
+                    var descriptor = await ctx.Set<V8FileDescriptorRecord>().AsNoTracking()
+                        .SingleAsync(d => d.FileId == terminal.FileId);
+                    var retained = Assert.IsType<V8StagedObjectManifest>(
+                        JsonSerializer.Deserialize<V8StagedObjectManifest>(descriptor.ObjectManifest!));
+                    var retainedScope = new V8FileDekContext(deployment, volume, terminal.FileId, 1);
+                    foreach (var chunk in retained.Chunks)
+                    {
+                        var bytes = Assert.IsType<byte[]>(await storage.ReadAsync(retained.Key(retainedScope, chunk.Ordinal), default));
+                        Assert.Equal(chunk.Length, bytes.Length);
+                        Assert.Equal(chunk.Sha256, SHA256.HashData(bytes));
+                    }
+                    Console.WriteLine("QA_UNLINK_NATIVE_RETAINED_EXACT_OLD_CIPHERTEXT");
+                }
+                if (pg is null && Environment.GetEnvironmentVariable("CISTANAS_QA_NATIVE_NAMED_CHILD") == "1")
+                    await VerifyActualNamedKernelChildAsync(origin, ownerToken, Handler, ownerEnrollment.Card, ownerPin,
+                        volumeState, volumePass, ownerPass, lifetime.Token);
+                if (pg is null && Environment.GetEnvironmentVariable("CISTANAS_QA_NATIVE_NAMED_CHILD_MKDIR") == "1")
+                    await VerifyActualNamedKernelChildMkdirAsync(origin, ownerToken, Handler, ownerEnrollment.Card, ownerPin,
+                        volumeState, volumePass, ownerPass, changed, lifetime.Token);
+                if (pg is null && Environment.GetEnvironmentVariable("CISTANAS_QA_NATIVE_NAMED_DEEPER_FILE") == "1")
+                    await VerifyActualNamedKernelDeeperFileAsync(origin, ownerToken, Handler, ownerEnrollment.Card, ownerPin,
+                        volumeState, volumePass, ownerPass, lifetime.Token);
+                if (pg is null && Environment.GetEnvironmentVariable("CISTANAS_QA_NATIVE_PINNED_READ") == "1")
+                    await VerifyActualKernelPinnedReadAsync(origin, ownerToken, Handler, ownerEnrollment.Card, ownerPin,
                         volumeState, volumePass, ownerPass, lifetime.Token);
                 // Exercise the same immutable mkdir request on either provider, even without kernel FUSE.
                 Guid directoryOp = Guid.NewGuid();

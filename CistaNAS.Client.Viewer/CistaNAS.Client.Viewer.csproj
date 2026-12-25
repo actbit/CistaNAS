@@ -8,7 +8,7 @@
   <ItemGroup>
     <InternalsVisibleTo Include="CistaNAS.Viewer.SmokeTests" />
     <Compile Include="../CistaNAS.Client/**/*.cs"
-             Exclude="../CistaNAS.Client/obj/**;../CistaNAS.Client/bin/**;../CistaNAS.Client/CistaNasE2eeDokanFileSystem.cs;../CistaNAS.Client/CistaNasFileSystem.cs;../CistaNAS.Client/Services/MountService.Windows.cs"
+             Exclude="../CistaNAS.Client/obj/**;../CistaNAS.Client/bin/**;../CistaNAS.Client/CistaNasE2eeDokanFileSystem.cs;../CistaNAS.Client/V8DokanReadOnlyFileSystem.cs;../CistaNAS.Client/CistaNasFileSystem.cs;../CistaNAS.Client/Services/MountService.Windows.cs"
              LinkBase="" />
     <AvaloniaXaml Include="../CistaNAS.Client/**/*.axaml" LinkBase="" />
     <AvaloniaXaml Update="../CistaNAS.Client/**/*.axaml" Link="%(RecursiveDir)%(Filename)%(Extension)" />

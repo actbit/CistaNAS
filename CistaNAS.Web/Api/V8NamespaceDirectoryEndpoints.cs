@@ -19,12 +19,21 @@ internal static class V8NamespaceDirectoryEndpoints
         UnmappedMemberHandling = JsonUnmappedMemberHandling.Disallow,
     };
 
-    internal static void MapV8NamespaceDirectories(this IEndpointRouteBuilder app, Guid deployment)
+    internal static void MapV8NamespaceDirectories(this IEndpointRouteBuilder app, Guid deployment,
+        V8SequentialWriterDrain? writerDrain = null)
+        => MapDirectories(app, deployment, directChild: false, writerDrain: writerDrain);
+
+    internal static void MapV8NamespaceChildDirectories(this IEndpointRouteBuilder app, Guid deployment,
+        V8SequentialWriterDrain? writerDrain = null)
+        => MapDirectories(app, deployment, directChild: true, writerDrain: writerDrain);
+
+    private static void MapDirectories(IEndpointRouteBuilder app, Guid deployment, bool directChild, V8SequentialWriterDrain? writerDrain)
     {
         if (deployment == Guid.Empty) throw new ArgumentException("V8 deployment identity required.");
         var routes = app.MapGroup("/api/v8/owner/volumes").RequireRateLimiting("api")
             .RequireAuthorization(new AuthorizeAttribute { AuthenticationSchemes = JwtBearerDefaults.AuthenticationScheme });
-        routes.MapPost("/{volume:guid}/namespace/root-directories", async (Guid volume, int epoch, HttpContext ctx,
+        V8OwnerWriteLifecycle.GuardMutations(routes, V8OwnerWriteLifecycle.Bind(app, writerDrain));
+        routes.MapPost("/{volume:guid}/namespace/" + (directChild ? "root-child-directories" : "root-directories"), async (Guid volume, int epoch, HttpContext ctx,
             UserManager<ApplicationUser> users, AppDbContext db) =>
         {
             ctx.Response.Headers.CacheControl = "no-store";
@@ -40,7 +49,11 @@ internal static class V8NamespaceDirectoryEndpoints
             V8AuthenticatedNamespaceRecord? request;
             try { request = JsonSerializer.Deserialize<V8AuthenticatedNamespaceRecord>(body.AsSpan(0, length), Wire); }
             catch (JsonException) { return Results.BadRequest(); }
-            return (await new V8NamespaceDirectoryStore(db).CreateRootAsync(deployment, volume, epoch, account.Id, request, ct)) switch
+
+            var store = new V8NamespaceDirectoryStore(db);
+            return (directChild
+                ? await store.CreateRootChildAsync(deployment, volume, epoch, account.Id, request, ct)
+                : await store.CreateRootAsync(deployment, volume, epoch, account.Id, request, ct)) switch
             {
                 V8DescriptorWriteResult.Written => Results.StatusCode(StatusCodes.Status201Created),
                 V8DescriptorWriteResult.AlreadyWritten => Results.NoContent(),

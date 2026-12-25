@@ -192,51 +192,54 @@ public sealed class V8PinnedFileReaderTests
     }
 
     [Fact]
-    public async Task PlaybackReusesOneVerifiedChunkAndEvictsAcrossAnOrdinalChange()
+    public async Task OneOptInAuthenticatedCacheChunkClearsOnLogout()
     {
-        using var f = new Fixture(1024 * 1024);
+        using var fixture = new Fixture();
         using var login = new CancellationTokenSource();
-        List<V8PinnedChunkRequest> requests = [];
-        using var reader = f.Open((r, m, _) => { requests.Add(r); return f.Fetch(r, m); }, login.Token);
-        reader.EnableShortLivedPlaybackChunkCache();
-        byte[] target = new byte[42];
-        for (int offset = 0; offset < 50; offset += 7)
-        {
-            Assert.Equal(target.Length, await reader.ReadAsync(offset, target));
-            Assert.Equal(f.Plain.AsSpan(offset, target.Length).ToArray(), target);
-        }
-        Assert.Equal(0, Assert.Single(requests).Ordinal);
-        Assert.Equal(target.Length, await reader.ReadAsync(f.ChunkSize, target));
-        Assert.Equal(f.Plain.AsSpan(f.ChunkSize, target.Length).ToArray(), target);
-        Assert.Equal(target.Length, await reader.ReadAsync(0, target));
-        Assert.Equal(new[] { 0, 1, 0 }, requests.Select(x => x.Ordinal));
-        Assert.All(requests, x => Assert.Equal(f.Scope, x.Scope));
+        int fetchCount = 0;
+        using var reader = V8PinnedFileReader.Open(fixture.Scope, fixture.Descriptor, fixture.GroupKey,
+            (request, target, _) =>
+            {
+                fetchCount++;
+                return fixture.Fetch(request, target);
+            }, login.Token, allowAuthenticatedRamCache: true);
+        var output = new byte[37];
+        Assert.Equal(output.Length, await reader.ReadAsync(10, output));
+        Assert.InRange(reader.RetainedAuthenticatedCacheBytes, output.Length, 1024 * 1024);
+        Assert.Equal(output.Length, await reader.ReadAsync(10, output));
+        Assert.Equal(1, fetchCount);
         login.Cancel();
-        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => reader.ReadAsync(0, target).AsTask());
-        Assert.Equal(3, requests.Count);
+        Assert.Equal(0, reader.RetainedAuthenticatedCacheBytes);
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => reader.ReadAsync(10, output).AsTask());
+        Assert.Equal(1, fetchCount);
     }
 
     [Fact]
-    public async Task PlaybackFreshnessIsNotExtendedByHitsAndStopsWhenServerRefusesNextRead()
+    public async Task PlaybackCacheEvictsAcrossOrdinalAndDoesNotExtendFreshness()
     {
-        using var f = new Fixture();
+        using var fixture = new Fixture(1024 * 1024);
         using var login = new CancellationTokenSource();
-        int fetched = 0;
-        using var reader = f.Open((r, m, _) =>
-        {
-            if (++fetched != 1) throw new IOException("This test source is no longer available.");
-            return f.Fetch(r, m);
-        }, login.Token);
-        reader.EnableShortLivedPlaybackChunkCache();
-        byte[] target = new byte[32];
-        Assert.Equal(32, await reader.ReadAsync(0, target));
-        Assert.Equal(32, await reader.ReadAsync(48, target));
-        Assert.Equal(1, fetched);
-        await Task.Delay(TimeSpan.FromMilliseconds(1050));
-        Array.Fill(target, (byte)0x55);
-        await Assert.ThrowsAsync<IOException>(() => reader.ReadAsync(48, target).AsTask());
-        Assert.Equal(2, fetched);
-        Assert.All(target, b => Assert.Equal((byte)0x55, b));
+        List<int> fetched = [];
+        using var reader = V8PinnedFileReader.Open(fixture.Scope, fixture.Descriptor, fixture.GroupKey,
+            (request, target, _) =>
+            {
+                fetched.Add(request.Ordinal);
+                return fixture.Fetch(request, target);
+            }, login.Token, allowAuthenticatedRamCache: true);
+        byte[] output = new byte[37];
+        Assert.Equal(37, await reader.ReadAsync(0, output));
+        Assert.Equal(37, await reader.ReadAsync(10, output));
+        Assert.Equal(new[] { 0 }, fetched);
+        Assert.Equal(37, await reader.ReadAsync(fixture.ChunkSize, output));
+        Assert.Equal(37, await reader.ReadAsync(0, output));
+        Assert.Equal(new[] { 0, 1, 0 }, fetched);
+        await Task.Delay(500);
+        Assert.Equal(37, await reader.ReadAsync(10, output));
+        Assert.Equal(new[] { 0, 1, 0 }, fetched);
+        await Task.Delay(1700);
+        Assert.Equal(37, await reader.ReadAsync(10, output));
+        Assert.Equal(new[] { 0, 1, 0, 0 }, fetched);
+        Assert.Equal(fixture.Plain.AsSpan(10, output.Length).ToArray(), output);
     }
 
     private sealed class Fixture : IDisposable

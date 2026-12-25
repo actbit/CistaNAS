@@ -70,7 +70,7 @@ public sealed partial class CistaNasV8SigningIdentityClient
     internal Task<V8PinnedFileReader> OpenOwnerSignedRecipientFileAsync(V8ReceiverSlotsSession login,
         V8ReceivedKey received, V8ReceivedFileHint selected, V8PinnedReadScope independentlyVerifiedScope,
         V8ConferredFileProof proof, ReadOnlyMemory<byte> candidateEncryptedMetadata, ReadOnlySpan<byte> slotPassphrase,
-        CancellationToken loginLifetime, CancellationToken ct = default)
+        CancellationToken loginLifetime, CancellationToken ct = default, bool allowAuthenticatedRamCache = false)
     {
         RequireReceiverScope(login);
         ArgumentNullException.ThrowIfNull(received);
@@ -89,7 +89,7 @@ public sealed partial class CistaNasV8SigningIdentityClient
             new(owner.UserId, owner.Fingerprint), owner, proof, candidateEncryptedMetadata.Span)
             ?? throw new InvalidDataException("The V8 file proof or encrypted metadata did not authenticate.");
         return OpenSelectedRecipientFileAsync(login, received, selected, independentlyVerifiedScope,
-            verified, slotPassphrase, loginLifetime, ct);
+            verified, slotPassphrase, loginLifetime, ct, allowAuthenticatedRamCache);
     }
 
     private sealed record OwnerProofDelivery(V8ConferredFileProof Proof, byte[] EncryptedMetadata);
@@ -99,7 +99,7 @@ public sealed partial class CistaNasV8SigningIdentityClient
     /// and exact independently selected file coordinates before local unlock or content reads.</summary>
     internal async Task<V8PinnedFileReader> OpenDeliveredRecipientFileAsync(V8ReceiverSlotsSession login,
         V8ReceivedKey received, V8ReceivedFileHint selected, V8PinnedReadScope expected,
-        ReadOnlyMemory<byte> slotPassphrase, CancellationToken loginLifetime, CancellationToken ct = default)
+        ReadOnlyMemory<byte> slotPassphrase, CancellationToken loginLifetime, CancellationToken ct = default, bool allowAuthenticatedRamCache = false)
     {
         RequireReceiverScope(login);
         if (received is null || selected is null || !ReferenceEquals(received.Login, login)
@@ -125,20 +125,20 @@ public sealed partial class CistaNasV8SigningIdentityClient
             throw new InvalidDataException("The V8 owner proof response is incomplete.");
         deadline.Token.ThrowIfCancellationRequested();
         return await OpenOwnerSignedRecipientFileAsync(login, received, selected, expected,
-            reply.Proof, reply.EncryptedMetadata, slotPassphrase.Span, loginLifetime, linked.Token).ConfigureAwait(false);
+            reply.Proof, reply.EncryptedMetadata, slotPassphrase.Span, loginLifetime, linked.Token, allowAuthenticatedRamCache).ConfigureAwait(false);
     }
 
     internal Task<V8PinnedFileReader> OpenSelectedRecipientFileAsync(V8ReceiverSlotsSession login,
         V8ReceivedKey received, V8ReceivedFileHint selected, V8PinnedReadScope independentlyVerifiedScope,
         ReadOnlyMemory<byte> verifiedEncryptedMetadata, ReadOnlySpan<byte> slotPassphrase,
-        CancellationToken loginLifetime, CancellationToken ct = default)
+        CancellationToken loginLifetime, CancellationToken ct = default, bool allowAuthenticatedRamCache = false)
     {
         ArgumentNullException.ThrowIfNull(selected);
         if (independentlyVerifiedScope?.File is not { } file || file.FileId != selected.FileId
             || independentlyVerifiedScope.ContentGeneration != selected.ContentGeneration)
             throw new ArgumentException("The selection does not match the independently verified file.");
         return OpenRecipientPinnedFileAsync(login, received, independentlyVerifiedScope, verifiedEncryptedMetadata,
-            slotPassphrase, loginLifetime, ct);
+            slotPassphrase, loginLifetime, ct, allowAuthenticatedRamCache);
     }
 
     /// <summary>Known-file, full-replacement adapter for the bounded V8 HTTPS read path.
@@ -147,7 +147,7 @@ public sealed partial class CistaNasV8SigningIdentityClient
     /// descriptor response. The login lifetime must cover all reads.</summary>
     internal Task<V8PinnedFileReader> OpenRecipientPinnedFileAsync(V8ReceiverSlotsSession login,
         V8ReceivedKey received, V8PinnedReadScope expected, ReadOnlyMemory<byte> verifiedEncryptedMetadata,
-        ReadOnlySpan<byte> slotPassphrase, CancellationToken loginLifetime, CancellationToken ct = default)
+        ReadOnlySpan<byte> slotPassphrase, CancellationToken loginLifetime, CancellationToken ct = default, bool allowAuthenticatedRamCache = false)
     {
         RequireReceiverScope(login);
         ArgumentNullException.ThrowIfNull(received);
@@ -162,12 +162,39 @@ public sealed partial class CistaNasV8SigningIdentityClient
         byte[] metadata = verifiedEncryptedMetadata.ToArray();
         byte[] key = OpenReceivedKey(login, received, slotPassphrase);
         string path = $"{ReceiverSlotsPath}/{received.Expected.SlotId:D}/volumes/{file.VolumeId:D}/files/{file.FileId:D}";
-        return OpenPinnedPathAsync(path, () => RequireReceiverScope(login), expected, metadata, key, loginLifetime, ct);
+        return OpenPinnedPathAsync(path, () => RequireReceiverScope(login), expected, metadata, key, loginLifetime, ct, allowAuthenticatedRamCache);
+    }
+
+    internal async Task<bool> RevalidateRecipientPinnedDescriptorAsync(V8ReceiverSlotsSession login,
+        V8ReceivedKey received, V8PinnedReadScope expected, ReadOnlyMemory<byte> verifiedEncryptedMetadata,
+        CancellationToken loginLifetime, CancellationToken ct)
+    {
+        RequireReceiverScope(login);
+        var file = expected.File;
+        if (!loginLifetime.CanBeCanceled || verifiedEncryptedMetadata.Length is < 1 or > V8SignedMetadataLimit
+            || file.FileId == Guid.Empty || expected.ContentGeneration < 1 || !ReferenceEquals(received.Login, login)
+            || file.DeploymentId != login.DeploymentId || file.VolumeId != received.VolumeId || file.KeyEpoch != received.KeyEpoch)
+            return false;
+
+        using var linked = CancellationTokenSource.CreateLinkedTokenSource(ct, loginLifetime);
+        using var deadline = ReceiverDeadline(linked.Token);
+        string path = FormattableString.Invariant(
+            $"{ReceiverSlotsPath}/{received.Expected.SlotId:D}/volumes/{file.VolumeId:D}/files/{file.FileId:D}?epoch={file.KeyEpoch}&generation={expected.ContentGeneration}");
+        using var request = CreateRequest(HttpMethod.Get, path);
+        using var response = await _http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead,
+            deadline.Token).ConfigureAwait(false);
+        if (response.StatusCode != HttpStatusCode.OK || response.Headers.CacheControl?.NoStore != true)
+            return false;
+        var wire = await ReadReceiverJsonAsync<V8PinnedDescriptorWire>(response, V8PinnedDescriptorLimit,
+            deadline.Token, V8PinnedDescriptorJson).ConfigureAwait(false);
+        deadline.Token.ThrowIfCancellationRequested();
+        return wire.Scope == expected && wire.EncryptedMetadata is { } encrypted
+            && CryptographicOperations.FixedTimeEquals(encrypted, verifiedEncryptedMetadata.Span);
     }
 
     internal Task<V8PinnedFileReader> OpenVerifiedOwnerPinnedFileAsync(V8OwnerVolumesSession login,
         V8PinnedReadScope expected, ReadOnlyMemory<byte> verifiedEncryptedMetadata, ReadOnlyMemory<byte> unlockedGroupKey,
-        CancellationToken loginLifetime, CancellationToken ct = default)
+        CancellationToken loginLifetime, CancellationToken ct = default, bool allowAuthenticatedRamCache = false)
     {
         RequireOwnerVolumesSession(login);
         if (expected?.File is not { } file || file.DeploymentId != login.DeploymentId
@@ -180,12 +207,12 @@ public sealed partial class CistaNasV8SigningIdentityClient
         loginLifetime.ThrowIfCancellationRequested();
         string path = $"{OwnerVolumesPath}{file.VolumeId:D}/files/{file.FileId:D}";
         return OpenPinnedPathAsync(path, () => RequireOwnerVolumesSession(login), expected,
-            verifiedEncryptedMetadata.ToArray(), unlockedGroupKey.ToArray(), loginLifetime, ct);
+            verifiedEncryptedMetadata.ToArray(), unlockedGroupKey.ToArray(), loginLifetime, ct, allowAuthenticatedRamCache);
     }
 
     private async Task<V8PinnedFileReader> OpenPinnedPathAsync(string path, Action requireLogin,
         V8PinnedReadScope expected, byte[] metadata, byte[] groupKey, CancellationToken loginLifetime,
-        CancellationToken ct)
+        CancellationToken ct, bool allowAuthenticatedRamCache = false)
     {
         try
         {
@@ -211,7 +238,7 @@ public sealed partial class CistaNasV8SigningIdentityClient
             var descriptor = V8ReadManifestCommitment.OpenVerifiedLayout(expected, encrypted, wire.Dek, groupKey,
                 chunks.Select(c => new V8PinnedChunkMetadata(c.Ordinal, 0, c.CiphertextSha256)).ToArray());
             deadline.Token.ThrowIfCancellationRequested();
-            var reader = V8PinnedFileReader.Open(expected, descriptor, groupKey, FetchAsync, loginLifetime);
+            var reader = V8PinnedFileReader.Open(expected, descriptor, groupKey, FetchAsync, loginLifetime, allowAuthenticatedRamCache);
             try
             {
                 // A caller may show an empty document without ever requesting bytes.

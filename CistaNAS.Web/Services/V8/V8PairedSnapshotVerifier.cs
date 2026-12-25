@@ -1,4 +1,6 @@
+using System.Buffers.Binary;
 using System.Security.Cryptography;
+using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using CistaNAS.Shared.Crypto.V8;
@@ -12,7 +14,12 @@ internal sealed record V8ExpectedSnapshot(Guid DeploymentId, Guid VolumeId, int 
 internal sealed record V8PairedSnapshotReport(long CatalogRevision, int Files, int CompletedReceipts, int Objects, long CiphertextBytes)
 {
     internal int ImmutableRootDirectories { get; init; }
+    internal int ImmutableChildDirectories { get; init; }
     internal int NamedFiles { get; init; }
+    internal int RootFileRenames { get; init; }
+    internal int TerminalUnlinks { get; init; }
+    // Exact set of verified current ciphertext references, not a database identity or retention certificate.
+    internal string? ReferencedCiphertextSetSha256 { get; init; }
 }
 
 /// <summary>Checks a single already isolated, quiesced restored V8 pair. Does not establish
@@ -31,18 +38,31 @@ internal static class V8PairedSnapshotVerifier
 
     internal static Task<V8PairedSnapshotReport> VerifyAsync(AppDbContext db, IStorageProvider storage,
         V8ExpectedSnapshot expected, CancellationToken ct = default)
-        => VerifyCoreBoundaryAsync(db, storage, expected, null, ct);
+        => VerifyCoreBoundaryAsync(db, storage, expected, null, null, ct);
 
     internal static Task<V8PairedSnapshotReport> VerifySignedNamespaceAsync(AppDbContext db,
         IStorageProvider storage, V8ExpectedSnapshot expected, V8SlotSignerPin independentlyPinnedOwner,
         CancellationToken ct = default)
     {
         ArgumentNullException.ThrowIfNull(independentlyPinnedOwner);
-        return VerifyCoreBoundaryAsync(db, storage, expected, independentlyPinnedOwner, ct);
+        return VerifyCoreBoundaryAsync(db, storage, expected, independentlyPinnedOwner, null, ct);
+    }
+
+    /// <summary>Copies supported ciphertext only after its exact durable reference and bytes verify.
+    /// The destination is trusted caller-owned staging; an exception may leave a partial stage.</summary>
+    internal static Task<V8PairedSnapshotReport> CopyVerifiedSignedNamespaceAsync(AppDbContext db,
+        IStorageProvider storage, IStorageProvider staging, V8ExpectedSnapshot expected,
+        V8SlotSignerPin independentlyPinnedOwner, CancellationToken ct)
+    {
+        ArgumentNullException.ThrowIfNull(independentlyPinnedOwner);
+        ArgumentNullException.ThrowIfNull(staging);
+        if (ReferenceEquals(storage, staging) || !staging.SupportsImmutableCreate)
+            throw new ArgumentException("An independent immutable staging provider is required.", nameof(staging));
+        return VerifyCoreBoundaryAsync(db, storage, expected, independentlyPinnedOwner, staging, ct);
     }
 
     private static async Task<V8PairedSnapshotReport> VerifyCoreBoundaryAsync(AppDbContext db, IStorageProvider storage,
-        V8ExpectedSnapshot expected, V8SlotSignerPin? pinnedOwner, CancellationToken ct)
+        V8ExpectedSnapshot expected, V8SlotSignerPin? pinnedOwner, IStorageProvider? staging, CancellationToken ct)
     {
         ArgumentNullException.ThrowIfNull(db);
         ArgumentNullException.ThrowIfNull(storage);
@@ -58,7 +78,7 @@ internal static class V8PairedSnapshotVerifier
         timeout.CancelAfter(TimeSpan.FromMinutes(1));
         try
         {
-            return await VerifyCoreAsync(db, storage, expected, pinnedOwner, timeout.Token);
+            return await VerifyCoreAsync(db, storage, expected, pinnedOwner, staging, timeout.Token);
         }
         catch (SnapshotRejection rejected)
         {
@@ -81,7 +101,7 @@ internal static class V8PairedSnapshotVerifier
     }
 
     private static async Task<V8PairedSnapshotReport> VerifyCoreAsync(AppDbContext db, IStorageProvider storage,
-        V8ExpectedSnapshot expected, V8SlotSignerPin? pinnedOwner, CancellationToken ct)
+        V8ExpectedSnapshot expected, V8SlotSignerPin? pinnedOwner, IStorageProvider? staging, CancellationToken ct)
     {
         ct.ThrowIfCancellationRequested();
         var authority = await db.V8VolumeAuthorities.AsNoTracking().Where(a =>
@@ -96,7 +116,9 @@ internal static class V8PairedSnapshotVerifier
             throw new SnapshotRejection("V8 snapshot authority or bootstrap envelope does not match.");
 
         V8ContactIdentityCard? card = null;
-        int directories = 0;
+        int directories = 0, childDirectories = 0, changes = 0, unlinks = 0;
+        var removed = new Dictionary<Guid, V8NamespaceFileTombstoneRecord>();
+        var renames = new Dictionary<Guid, V8NamespaceRenameReceiptRecord>();
         var names = new Dictionary<Guid, V8AuthenticatedNamespaceRecord>();
         if (pinnedOwner is not null)
         {
@@ -110,7 +132,33 @@ internal static class V8PairedSnapshotVerifier
                 || !V8IdentityEnrollmentProof.Verify(new(card, signing.DerivationVersion, signing.Salt,
                     signing.EnrollmentSignature), expected.DeploymentId, authority.OwnerId))
                 throw new SnapshotRejection("V8 backup owner enrollment does not match.");
-            (directories, names) = await ReadSignedNamesAsync(db, expected, pinnedOwner, card, ct);
+            (directories, childDirectories, names) = await ReadSignedNamesAsync(db, expected, pinnedOwner, card, ct);
+            var rows = await db.Set<V8NamespaceRenameReceiptRecord>().AsNoTracking()
+                .Where(r => r.DeploymentId == expected.DeploymentId && r.VolumeId == expected.VolumeId)
+                .Take(V8NamespaceProjection.MaxEntries + 1).ToArrayAsync(ct);
+            if (rows.Length > V8NamespaceProjection.MaxEntries || rows.Any(r => r.KeyEpoch != expected.KeyEpoch
+                || r.NodeRevision != 2 || r.OperationId == Guid.Empty || r.ObservedContentGeneration is < 1 or > MaxReceipts
+                || r.CatalogRevision <= r.ObservedContentGeneration || r.CatalogRevision > expected.CatalogRevision)
+                || rows.Select(r => r.CatalogRevision).Distinct().Count() != rows.Length)
+                throw new SnapshotRejection("V8 snapshot contains unsupported rename receipt coordinates.");
+            foreach (var row in rows)
+                if (!renames.TryAdd(row.NodeId, row))
+                    throw new SnapshotRejection("V8 snapshot has overlapping rename receipts.");
+            changes = renames.Count;
+            var terminal = await db.Set<V8NamespaceFileTombstoneRecord>().AsNoTracking()
+                .Where(r => r.DeploymentId == expected.DeploymentId && r.VolumeId == expected.VolumeId)
+                .Take(V8NamespaceProjection.MaxEntries + 1).ToArrayAsync(ct);
+            var revisions = rows.Select(r => r.CatalogRevision).ToHashSet();
+            var nodes = rows.Select(r => r.NodeId).ToHashSet();
+            if (terminal.Length > V8NamespaceProjection.MaxEntries || terminal.Any(r => r.KeyEpoch != expected.KeyEpoch
+                || r.CatalogRevision <= r.ObservedContentGeneration || r.CatalogRevision > expected.CatalogRevision
+                || r.ObservedContentGeneration is < 1 or > MaxReceipts || r.OperationId == Guid.Empty
+                || !revisions.Add(r.CatalogRevision) || !nodes.Add(r.NodeId)))
+                throw new SnapshotRejection("V8 snapshot contains unsupported terminal unlink coordinates.");
+            foreach (var row in terminal)
+                if (!removed.TryAdd(row.FileId, row))
+                    throw new SnapshotRejection("V8 snapshot has conflicting unlink receipts.");
+            unlinks = removed.Count;
         }
         var filesQuery = db.Set<V8FileDescriptorRecord>().AsNoTracking().Where(f =>
             f.DeploymentId == expected.DeploymentId && f.VolumeId == expected.VolumeId);
@@ -131,9 +179,9 @@ internal static class V8PairedSnapshotVerifier
         var receipts = await receiptQuery.OrderBy(r => r.FileId).ThenBy(r => r.ExpectedGeneration)
             .Take(MaxReceipts + 1).ToListAsync(ct);
 
-        // The initial protocol increments both generation and catalog revision once per staged save.
-        // No history, replacement envelope or descriptor-only write is reconstructed here.
-        if (receipts.Count > MaxReceipts || receipts.Count + directories != expected.CatalogRevision)
+        // Each successful save and supported namespace mutation accounts for exactly
+        // one revision; a rename or unlink never changes content generation.
+        if (receipts.Count > MaxReceipts || receipts.Count + directories + childDirectories + changes + unlinks != expected.CatalogRevision)
             throw new SnapshotRejection("V8 snapshot receipt count does not match the exact catalog revision.");
         var canonical = files.ToDictionary(f => f.FileId);
         var generations = new Dictionary<(Guid FileId, long Generation), V8SaveOperationReceipt>();
@@ -152,8 +200,11 @@ internal static class V8PairedSnapshotVerifier
             && !receiptQuery.Any(r => r.FileId == a.FileId && r.SaveId == a.SaveId
                 && r.OwnerId == a.OwnerId && r.KeyEpoch == a.KeyEpoch && r.CompletedGeneration == a.ExpectedGeneration + 1), ct))
             throw new SnapshotRejection("V8 restore contains an unfinished admitted save.");
+        if (pinnedOwner is not null && !await V8OfflineSequentialAbandonment.VerifySequentialStateAsync(
+                db, expected, pinnedOwner.UserId, receipts, ct))
+            throw new SnapshotRejection("V8 restore contains an unpublished sequential reservation.");
 
-        var objects = new List<(string Key, V8StagedObjectReference Reference)>();
+        var objects = new List<(string Key, int Length, byte[] Sha256)>();
         long bytes = 0, fileGenerations = 0;
         foreach (var file in files)
         {
@@ -162,6 +213,27 @@ internal static class V8PairedSnapshotVerifier
                 throw new SnapshotRejection("V8 snapshot descriptor scope or generation is invalid.");
             fileGenerations += file.Generation;
             var scope = new V8FileDekContext(expected.DeploymentId, expected.VolumeId, file.FileId, expected.KeyEpoch);
+            if (V8SequentialMarker.TryRead(file.ObjectManifest, out _, out _, out _))
+            {
+                // Only the independently pinned signed verifier understands this exact marker.
+                // No reinterpretation as legacy metadata and no skipping missing object references.
+                bool named = V8SequentialMarker.IsNamed(file.ObjectManifest);
+                if (pinnedOwner is null || card is null || named != names.ContainsKey(file.FileId) || removed.ContainsKey(file.FileId)
+                    || !generations.TryGetValue((file.FileId, file.Generation), out var sequentialReceipt)
+                    || await V8SequentialCommittedReadService.ValidateCommittedAsync(db, file, sequentialReceipt,
+                        new(scope, file.Generation), pinnedOwner, card, ct, allowNamed: named) is not { } sequential)
+                    throw new SnapshotRejection("V8 sequential descriptor does not match its committed ready receipt.");
+                if (named) names.Remove(file.FileId); // exact signed original verified under the same snapshot above
+                foreach (var reference in sequential.Objects)
+                {
+                    bytes += reference.CiphertextLength;
+                    if (bytes > MaxCiphertextBytes)
+                        throw new SnapshotRejection("V8 snapshot ciphertext byte limit exceeded.");
+                    objects.Add((V8SequentialStagingService.ObjectKey(sequential.Reservation, reference.Ordinal),
+                        reference.CiphertextLength, Convert.FromHexString(reference.CiphertextSha256)));
+                }
+                continue;
+            }
             var dek = new V8FileDekRecord(file.DekFormat, scope.DeploymentId, scope.VolumeId, scope.FileId,
                 scope.KeyEpoch, file.EncodedDek);
             var manifest = Parse<V8StagedObjectManifest>(file.ObjectManifest!);
@@ -188,78 +260,148 @@ internal static class V8PairedSnapshotVerifier
                     throw new SnapshotRejection("V8 snapshot signed file proof does not match its owner.");
                 if (initial is null)
                 {
-                    if (names.ContainsKey(file.FileId))
+                    if (names.ContainsKey(file.FileId) || removed.ContainsKey(file.FileId))
                         throw new SnapshotRejection("V8 namespace file has no immutable initial lineage.");
                 }
-                else if (!valid.HasAtomicOwnerProof || !names.Remove(file.FileId, out var name)
-                    || name.Mutation.OperationId != initial.SaveId || name.Mutation.ContentGeneration != initial.Generation
-                    || !generations.TryGetValue((file.FileId, initial.Generation), out var original)
-                    || original.SaveId != initial.SaveId
-                    || !CryptographicOperations.FixedTimeEquals(initial.Sha256, V8AtomicNamedCreate.Digest(name)))
-                    throw new SnapshotRejection("V8 snapshot initial name or its receipt does not match.");
+                else
+                {
+                    if (!valid.HasAtomicOwnerProof)
+                        throw new SnapshotRejection("V8 snapshot named descriptor lacks its owner proof.");
+                    V8AuthenticatedNamespaceRecord name;
+                    if (removed.Remove(file.FileId, out var tombstone))
+                    {
+                        if (names.ContainsKey(file.FileId) || card is null
+                            || tombstone.ObservedContentGeneration != file.Generation
+                            || V8RootUnlinkVisibility.Verify(tombstone, card) is not { } removedName)
+                            throw new SnapshotRejection("V8 snapshot terminal file lacks authenticated unlink history.");
+                        name = removedName;
+                    }
+                    else
+                    {
+                        if (!names.Remove(file.FileId, out var currentName))
+                            throw new SnapshotRejection("V8 snapshot named descriptor lacks its authenticated name.");
+                        name = currentName;
+                    }
+                    if (name.Mutation.NodeRevision == 2)
+                    {
+                        if (!renames.Remove(name.Mutation.NodeId, out var rename) || card is null
+                            || V8RootRenameReadProof.Verify(name, rename, card, file.Generation) is not { } originalName)
+                            throw new SnapshotRejection("V8 snapshot root rename is missing its exact signed history.");
+                        name = originalName;
+                    }
+                    if (name.Mutation.NodeRevision != 1 || name.Mutation.OperationId != initial.SaveId
+                        || name.Mutation.ContentGeneration != initial.Generation
+                        || !generations.TryGetValue((file.FileId, initial.Generation), out var original)
+                        || original.SaveId != initial.SaveId
+                        || !CryptographicOperations.FixedTimeEquals(initial.Sha256, V8AtomicNamedCreate.Digest(name)))
+                        throw new SnapshotRejection("V8 snapshot initial name or its receipt does not match.");
+                }
             }
             foreach (var reference in manifest.Chunks)
             {
                 bytes += reference.Length;
                 if (bytes > MaxCiphertextBytes)
                     throw new SnapshotRejection("V8 snapshot ciphertext byte limit exceeded.");
-                objects.Add((manifest.Key(scope, reference.Ordinal), reference));
+                objects.Add((manifest.Key(scope, reference.Ordinal), reference.Length, reference.Sha256));
             }
         }
 
-        if (names.Count != 0 || fileGenerations + directories != expected.CatalogRevision)
+        if (names.Count != 0 || renames.Count != 0 || removed.Count != 0 || fileGenerations + directories + childDirectories + changes + unlinks != expected.CatalogRevision)
             throw new SnapshotRejection("V8 snapshot descriptor history does not cover the required catalog revision.");
 
-        foreach (var (key, reference) in objects)
+        foreach (var (key, length, sha256) in objects)
         {
             ct.ThrowIfCancellationRequested();
-            byte[] buffer = new byte[reference.Length];
+            byte[] buffer = new byte[length];
             using var output = new MemoryStream(buffer, writable: true);
             output.SetLength(0);
-            if (!await storage.CopyToAsync(key, output, ct) || output.Length != reference.Length
-                || !CryptographicOperations.FixedTimeEquals(SHA256.HashData(buffer), reference.Sha256))
+            if (!await storage.CopyToAsync(key, output, ct) || output.Length != length
+                || !CryptographicOperations.FixedTimeEquals(SHA256.HashData(buffer), sha256))
                 throw new SnapshotRejection("V8 snapshot is missing matching committed ciphertext.");
+            if (staging is not null)
+            {
+                output.Position = 0;
+                if (!await staging.TryCreateImmutableAsync(key, output, ct))
+                    throw new SnapshotRejection("V8 snapshot ciphertext could not be staged independently.");
+            }
         }
 
         ct.ThrowIfCancellationRequested();
+        string? referenceSetDigest = pinnedOwner is null ? null : ComputeReferenceSetDigest(objects);
+        if (referenceSetDigest is not null && !await V8OfflineSequentialAbandonment.VerifyAbsenceObservationsAtCurrentCutAsync(
+                db, expected, referenceSetDigest, ct))
+            throw new SnapshotRejection("V8 snapshot absence observation does not bind its exact current reference set.");
         return new(expected.CatalogRevision, files.Count, receipts.Count, objects.Count, bytes)
         {
             ImmutableRootDirectories = directories,
+            ImmutableChildDirectories = childDirectories,
             NamedFiles = pinnedOwner is null ? 0 : files.Count(f => f.InitialNameSaveId != null),
+            RootFileRenames = changes,
+            TerminalUnlinks = unlinks,
+            ReferencedCiphertextSetSha256 = referenceSetDigest,
         };
     }
 
-    // Only immutable root directory creates are supported. Future namespace mutations
-    // need their own durable receipt history and must not merely change this count.
-    private static async Task<(int, Dictionary<Guid, V8AuthenticatedNamespaceRecord>)> ReadSignedNamesAsync(
+    // Canonical, bounded reference inventory independent of DB ordering and provider paths.
+    // Frame the UTF-8 key and the ciphertext length before the exact 32-byte SHA.
+    internal static string ComputeReferenceSetDigest(List<(string Key, int Length, byte[] Sha256)> objects)
+    {
+        using var digest = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+        digest.AppendData("CistaNAS/v8/paired-current-reference-set/v1"u8);
+        Span<byte> number = stackalloc byte[4];
+        BinaryPrimitives.WriteInt32BigEndian(number, objects.Count);
+        digest.AppendData(number);
+        string? previous = null;
+        foreach (var entry in objects.OrderBy(x => x.Key, StringComparer.Ordinal))
+        {
+            if (string.Equals(previous, entry.Key, StringComparison.Ordinal) || entry.Sha256.Length != 32)
+                throw new SnapshotRejection("V8 snapshot contains duplicate or malformed ciphertext references.");
+            previous = entry.Key;
+            byte[] key = Encoding.UTF8.GetBytes(entry.Key);
+            BinaryPrimitives.WriteInt32BigEndian(number, key.Length);
+            digest.AppendData(number);
+            digest.AppendData(key);
+            BinaryPrimitives.WriteInt32BigEndian(number, entry.Length);
+            digest.AppendData(number);
+            digest.AppendData(entry.Sha256);
+        }
+        return Convert.ToHexString(digest.GetHashAndReset());
+    }
+
+    // Immutable root directories and one child directory level only. A renamed file's initial anchor and new
+    // signed frame are checked separately against its exact durable receipt.
+    private static async Task<(int, int, Dictionary<Guid, V8AuthenticatedNamespaceRecord>)> ReadSignedNamesAsync(
         AppDbContext db, V8ExpectedSnapshot expected, V8SlotSignerPin pin, V8ContactIdentityCard card, CancellationToken ct)
     {
         var rows = await db.Set<V8NamespaceNodeRecord>().AsNoTracking().Where(n => n.DeploymentId == expected.DeploymentId
             && n.VolumeId == expected.VolumeId).OrderBy(n => n.NodeId).Take(V8NamespaceProjection.MaxEntries + 1).ToArrayAsync(ct);
         if (rows.Length > V8NamespaceProjection.MaxEntries)
             throw new SnapshotRejection("V8 snapshot namespace exceeds its bound.");
-        var dirs = rows.Where(n => n.FileId is null).Select(n => n.NodeId).ToHashSet();
+        var dirs = rows.Where(n => n.FileId is null).ToDictionary(n => n.NodeId);
+        var rootDirectories = dirs.Values.Where(n => n.ParentNodeId is null).Select(n => n.NodeId).ToHashSet();
         var names = new Dictionary<Guid, V8AuthenticatedNamespaceRecord>();
         var siblingKeys = new HashSet<(Guid?, string)>();
         foreach (var row in rows)
         {
             var name = V8AtomicNamedCreate.Unpack(row, pin.UserId);
-            if (name is null || row.KeyEpoch != expected.KeyEpoch || row.NodeRevision != 1
+            if (name is null || row.KeyEpoch != expected.KeyEpoch || row.NodeRevision is < 1 or > 2
                 || (row.ParentNodeId ?? Guid.Empty) != row.ParentCollisionKey
                 || !V8NamespaceRecords.Verify(name.Mutation, pin, card, name)
                 || !siblingKeys.Add((row.ParentNodeId, name.NameLookupToken)))
                 throw new SnapshotRejection("V8 snapshot contains an invalid signed name.");
             if (row.FileId is { } file)
             {
-                if (name.Mutation.ContentGeneration != 1 || (row.ParentNodeId is { } parent && !dirs.Contains(parent))
+                if ((row.NodeRevision == 1 && name.Mutation.ContentGeneration != 1)
+                    || (row.NodeRevision == 2 && (name.Mutation.ContentGeneration < 1 || row.ParentNodeId is not null))
+                    || (row.ParentNodeId is { } parent && !dirs.ContainsKey(parent))
                     || !names.TryAdd(file, name))
                     throw new SnapshotRejection("V8 snapshot name does not resolve to one initial file.");
             }
-            else if (row.ParentNodeId is not null || name.Mutation.ContentGeneration != 0
-                || row.NodeId != name.Mutation.OperationId)
+            else if (row.NodeRevision != 1 || name.Mutation.ContentGeneration != 0 || row.NodeId != name.Mutation.OperationId
+                || row.ParentNodeId is { } directoryParent && !rootDirectories.Contains(directoryParent))
                 throw new SnapshotRejection("V8 snapshot contains an unsupported directory operation.");
         }
-        return (dirs.Count, names);
+        return (rootDirectories.Count, dirs.Count - rootDirectories.Count, names);
     }
 
     private static T? Parse<T>(byte[] json)

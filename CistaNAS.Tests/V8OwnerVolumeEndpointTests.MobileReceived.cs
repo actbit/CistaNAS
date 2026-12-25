@@ -105,10 +105,12 @@ public sealed partial class V8OwnerVolumeEndpointTests
 
     private static async Task VerifyMobileReceivedPreviewAsync(Uri origin, string token, Guid deployment,
         V8SlotSignerPin recipient, V8SlotSignerPin owner, V8ContactIdentityCard ownerCard,
-        Guid slotId, Guid fileId, Guid unsignedFileId, string password, byte[] expected, Func<HttpMessageHandler> transport)
+        Guid slotId, Guid fileId, Guid unsignedFileId, string password, byte[] expected, Func<HttpMessageHandler> transport,
+        Guid? videoFileId = null, string? mp4Fixture = null)
     {
         using var heldProof = new HoldMobileReceivedProof(transport());
-        using var mobile = new AppServices(new MemorySecureKeyStore(), new MemoryAppSettings(), new RecordingFileViewer());
+        var viewer = new RecordingFileViewer();
+        using var mobile = new AppServices(new MemorySecureKeyStore(), new MemoryAppSettings(), viewer);
         mobile.Session.ConfigureServer(origin.AbsoluteUri);
         mobile.Session.SetToken(token);
         using var vm = new V8ReceiverSlotsViewModel(mobile, () =>
@@ -164,9 +166,100 @@ public sealed partial class V8OwnerVolumeEndpointTests
         Assert.False(vm.HasReceivedPreview);
         Assert.Empty(vm.ReceivedPreview);
 
+        // Storing a slot item in an optional vault never unlocks preview by itself.
+        using var vaultSession = new CistaNasV8SigningIdentityClient(origin, token, transport());
+        const string vaultPassphrase = "isolated-mobile-preview-vault-passphrase";
+        vm.ReceivedPreviewVaultPassphrase = vaultPassphrase;
+        await vm.OpenReceivedPreviewWithVaultCommand.ExecuteAsync(null);
+        Assert.False(vm.HasReceivedPreview);
+        Assert.Empty(vm.ReceivedPreviewVaultPassphrase);
+        Assert.Equal(2, heldProof.ChunkRequests);
+
+        var disabled = Assert.IsType<V8VaultConsentSnapshot>(
+            await vaultSession.GetVaultConsentAsync(deployment, recipient.UserId));
+        Assert.False(disabled.Enabled);
+        var consent = Assert.IsType<V8VaultConsentSnapshot>(
+            await vaultSession.SetAndVerifyVaultConsentAsync(disabled, true));
+        byte[] vaultPassword = System.Text.Encoding.UTF8.GetBytes(vaultPassphrase);
+        byte[] slotSecret = System.Text.Encoding.UTF8.GetBytes(password);
+        try
+        {
+            Assert.Equal(V8VaultEnvelopeWrite.Written, await vaultSession.SaveVaultEntryAsync(consent, vaultPassword,
+                new(V8VaultSecretKind.Slot, Guid.NewGuid(), slotSecret), false));
+            vm.ReceivedPreviewVaultPassphrase = vaultPassphrase;
+            await vm.OpenReceivedPreviewWithVaultCommand.ExecuteAsync(null);
+            Assert.False(vm.HasReceivedPreview);
+            Assert.Empty(vm.ReceivedPreviewVaultPassphrase);
+            Assert.Equal(2, heldProof.ChunkRequests);
+
+            Assert.Equal(V8VaultEnvelopeWrite.Written, await vaultSession.SaveVaultEntryAsync(consent, vaultPassword,
+                new(V8VaultSecretKind.Slot, slotId, slotSecret), false));
+        }
+        finally
+        {
+            System.Security.Cryptography.CryptographicOperations.ZeroMemory(vaultPassword);
+            System.Security.Cryptography.CryptographicOperations.ZeroMemory(slotSecret);
+        }
+
+        vm.ReceivedPreviewVaultPassphrase = vaultPassphrase + "!";
+        await vm.OpenReceivedPreviewWithVaultCommand.ExecuteAsync(null);
+        Assert.False(vm.HasReceivedPreview);
+        Assert.Empty(vm.ReceivedPreviewVaultPassphrase);
+        Assert.Equal(2, heldProof.ChunkRequests);
+
+        vm.ReceivedPreviewVaultPassphrase = vaultPassphrase;
+        await vm.OpenReceivedPreviewWithVaultCommand.ExecuteAsync(null);
+        Assert.True(vm.HasReceivedPreview, vm.Error ?? vm.ReceivedPreviewStatus);
+        Assert.Equal(System.Text.Encoding.UTF8.GetString(expected), vm.ReceivedPreview);
+        Assert.Empty(vm.ReceivedPreviewVaultPassphrase);
+        Assert.Empty(vm.ReceivedPreviewPassword);
+        Assert.Equal(4, heldProof.ChunkRequests);
+
+        if (videoFileId is Guid videoId && mp4Fixture is not null)
+        {
+            var videoRow = Assert.Single(vm.ReceivedFiles, candidate => candidate.FileId == videoId);
+            byte[] expectedVideo = await File.ReadAllBytesAsync(mp4Fixture);
+            vm.SelectedReceivedFile = videoRow;
+            Assert.True(vm.HasReceivedVideoCandidate);
+            vm.ReceivedPreviewPassword = password + "!";
+            await vm.OpenReceivedVideoCommand.ExecuteAsync(null);
+            Assert.Empty(viewer.Launched);
+            Assert.Empty(vm.ReceivedPreviewPassword);
+
+            for (int attempt = 0; attempt < 2; attempt++)
+            {
+                vm.ReceivedPreviewPassword = password;
+                await vm.OpenReceivedVideoCommand.ExecuteAsync(null);
+                Assert.Equal(attempt + 1, viewer.Launched.Count);
+                Assert.Contains("署名を照合済み", vm.ReceivedPreviewStatus);
+                Assert.Empty(vm.ReceivedPreviewPassword);
+                var content = viewer.Launched[attempt];
+                Assert.Equal("video/mp4", content.MimeType);
+                Assert.Equal(expectedVideo.LongLength, content.Length);
+                byte[] actual = new byte[expectedVideo.Length];
+                for (int offset = 0; offset < actual.Length;)
+                {
+                    int count = await content.ReadAsync(offset, actual.AsMemory(offset));
+                    Assert.True(count > 0);
+                    offset += count;
+                }
+                Assert.Equal(System.Security.Cryptography.SHA256.HashData(expectedVideo),
+                    System.Security.Cryptography.SHA256.HashData(actual));
+                byte[] back = new byte[64];
+                Assert.Equal(64, await content.ReadAsync(0, back));
+                Assert.Equal(expectedVideo[..64], back);
+                if (attempt == 0) content.Dispose(); // native viewer owns close
+                else vm.ClearReceivedPreviewCommand.Execute(null);
+                Assert.True(content.Cancellation.IsCancellationRequested);
+                await Assert.ThrowsAnyAsync<OperationCanceledException>(() => content.ReadAsync(0, back).AsTask());
+            }
+            Console.WriteLine($"V8_MOBILE_VIDEO_MANAGED_REOPEN FULL_SHA={Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(expectedVideo))} OPENS=2 CLOSED");
+            vm.SelectedReceivedFile = row;
+        }
+        int chunksBeforeStale = heldProof.ChunkRequests;
         heldProof.HoldNext = true;
-        vm.ReceivedPreviewPassword = password;
-        var stale = vm.OpenReceivedPreviewCommand.ExecuteAsync(null);
+        vm.ReceivedPreviewVaultPassphrase = vaultPassphrase;
+        var stale = vm.OpenReceivedPreviewWithVaultCommand.ExecuteAsync(null);
         try
         {
             await heldProof.Entered.Task.WaitAsync(TimeSpan.FromSeconds(15));
@@ -174,10 +267,11 @@ public sealed partial class V8OwnerVolumeEndpointTests
         }
         finally { heldProof.Release.TrySetResult(); }
         await stale;
-        Assert.Equal(2, heldProof.ChunkRequests);
+        Assert.Equal(chunksBeforeStale, heldProof.ChunkRequests);
         Assert.False(vm.HasReceivedPreview);
         Assert.Empty(vm.ReceivedPreview);
         Assert.Empty(vm.ReceivedPreviewPassword);
+        Assert.Empty(vm.ReceivedPreviewVaultPassphrase);
         Assert.Null(vm.SelectedReceivedFile);
     }
 

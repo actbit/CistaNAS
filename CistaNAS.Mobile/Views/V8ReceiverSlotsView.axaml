@@ -63,6 +63,9 @@
             <Button Content="受信候補の署名を照合" Command="{Binding CertifyReceivedVolumeCommand}" />
             <SelectableTextBlock Text="{Binding CertifiedReceivedVolume}" TextWrapping="Wrap" />
             <StackPanel Spacing="6" IsVisible="{Binding HasCertifiedSelection}">
+              <TextBox Text="{Binding ReceivedNamePassword}" PasswordChar="●" MaxLength="256" IsUndoEnabled="False"
+                       IsEnabled="{Binding !IsBusy}" PlaceholderText="受け取り専用パスワード（署名付きファイル名）" />
+              <Button Content="解錠して署名付きファイル名を表示" Command="{Binding LoadVerifiedReceivedNamesCommand}" IsEnabled="{Binding !IsBusy}" />
               <Button Content="共有ファイル候補を表示" Command="{Binding RefreshReceivedFilesCommand}" />
               <ListBox ItemsSource="{Binding ReceivedFiles}" SelectedItem="{Binding SelectedReceivedFile}" MaxHeight="180">
                 <ListBox.ItemTemplate>
@@ -77,15 +80,22 @@
                 <Button Content="署名を照合してテキストを開く" Command="{Binding OpenReceivedPreviewCommand}"
                         IsEnabled="{Binding !IsBusy}" />
                 <Button Content="署名を照合して画像を開く" Click="OpenImageClick" IsEnabled="{Binding !IsBusy}" />
-                <Button Content="MP4を開く" Command="{Binding OpenReceivedVideoCommand}" IsEnabled="{Binding !IsBusy}" />
+                <Button Content="署名を照合してMP4を開く" Command="{Binding OpenReceivedVideoCommand}" IsVisible="{Binding HasReceivedVideoCandidate}" IsEnabled="{Binding !IsBusy}" />
+                <TextBox Text="{Binding ReceivedPreviewVaultPassphrase}" PasswordChar="●" MaxLength="1024"
+                         IsUndoEnabled="False" IsEnabled="{Binding !IsBusy}" PlaceholderText="保管庫パスフレーズ" />
+                <Button Content="保管庫の受け取り用項目でテキストを開く" Command="{Binding OpenReceivedPreviewWithVaultCommand}"
+                        IsEnabled="{Binding !IsBusy}" />
                 <Button Content="表示を消す" Command="{Binding ClearReceivedPreviewCommand}" />
                 <TextBlock Text="{Binding ReceivedPreviewStatus}" TextWrapping="Wrap" />
                 <ScrollViewer IsVisible="{Binding HasReceivedPreview}" MaxHeight="360">
                   <TextBlock Text="{Binding ReceivedPreview}" TextWrapping="Wrap" />
                 </ScrollViewer>
+                <Button Content="端末内のフォルダーに新規保存" Click="ExportNamedFileClick" IsVisible="{Binding HasNamedReceivedExport}" IsEnabled="{Binding !IsBusy}" />
+                <Button Content="署名を照合してPDFを開く" Click="OpenPdfClick" IsVisible="{Binding HasNamedReceivedPdf}" IsEnabled="{Binding !IsBusy}" />
                 <Image x:Name="PreviewImage" IsVisible="False" Stretch="Uniform" MaxHeight="360" />
               </StackPanel>
               <Button Content="ファイル候補の次のページ" Command="{Binding NextReceivedFilePageCommand}" IsVisible="{Binding HasNextReceivedFilePage}" />
+              <TextBlock Text="{Binding ReceivedExportWarning}" TextWrapping="Wrap" />
               <TextBlock Text="{Binding ReceivedFileStatus}" TextWrapping="Wrap" />
             </StackPanel>
           </StackPanel>

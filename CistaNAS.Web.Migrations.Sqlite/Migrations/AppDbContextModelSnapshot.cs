@@ -374,6 +374,58 @@ namespace CistaNAS.Web.Migrations.Sqlite.Migrations
                         });
                 });
 
+            modelBuilder.Entity("CistaNAS.Web.Identity.V8NamespaceFileTombstoneRecord", b =>
+                {
+                    b.Property<Guid>("DeploymentId")
+                        .HasColumnType("TEXT");
+
+                    b.Property<Guid>("VolumeId")
+                        .HasColumnType("TEXT");
+
+                    b.Property<Guid>("FileId")
+                        .HasColumnType("TEXT");
+
+                    b.Property<long>("CatalogRevision")
+                        .HasColumnType("INTEGER");
+
+                    b.Property<int>("KeyEpoch")
+                        .HasColumnType("INTEGER");
+
+                    b.Property<Guid>("NodeId")
+                        .HasColumnType("TEXT");
+
+                    b.Property<long>("ObservedContentGeneration")
+                        .HasColumnType("INTEGER");
+
+                    b.Property<Guid>("OperationId")
+                        .HasColumnType("TEXT");
+
+                    b.Property<byte[]>("OwnerUnlinkSignature")
+                        .IsRequired()
+                        .HasMaxLength(3309)
+                        .HasColumnType("BLOB");
+
+                    b.Property<byte[]>("PreviousAuthenticatedName")
+                        .IsRequired()
+                        .HasMaxLength(8192)
+                        .HasColumnType("BLOB");
+
+                    b.HasKey("DeploymentId", "VolumeId", "FileId");
+
+                    b.HasIndex("DeploymentId", "VolumeId", "KeyEpoch", "CatalogRevision")
+                        .IsUnique();
+
+                    b.HasIndex("DeploymentId", "VolumeId", "KeyEpoch", "OperationId")
+                        .IsUnique();
+
+                    b.ToTable("V8NamespaceFileTombstones", null, t =>
+                        {
+                            t.HasCheckConstraint("CK_V8NamespaceFileTombstones_Coordinates", "\"KeyEpoch\" >= 1 AND \"ObservedContentGeneration\" >= 1 AND \"CatalogRevision\" > \"ObservedContentGeneration\"");
+
+                            t.HasCheckConstraint("CK_V8NamespaceFileTombstones_Identities", "\"OperationId\" <> '00000000-0000-0000-0000-000000000000' AND \"NodeId\" <> '00000000-0000-0000-0000-000000000000'");
+                        });
+                });
+
             modelBuilder.Entity("CistaNAS.Web.Identity.V8NamespaceNodeRecord", b =>
                 {
                     b.Property<Guid>("DeploymentId")
@@ -571,6 +623,115 @@ namespace CistaNAS.Web.Migrations.Sqlite.Migrations
                     b.HasKey("DeploymentId", "VolumeId", "FileId", "SaveId");
 
                     b.ToTable("V8SaveOperationReceipts", (string)null);
+                });
+
+            modelBuilder.Entity("CistaNAS.Web.Identity.V8SequentialAdmissionRecord", b =>
+                {
+                    b.Property<Guid>("DeploymentId")
+                        .HasColumnType("TEXT");
+
+                    b.Property<Guid>("VolumeId")
+                        .HasColumnType("TEXT");
+
+                    b.Property<Guid>("FileId")
+                        .HasColumnType("TEXT");
+
+                    b.Property<Guid>("SaveId")
+                        .HasColumnType("TEXT");
+
+                    b.Property<long?>("AbandonedCatalogRevision")
+                        .HasColumnType("INTEGER");
+
+                    b.Property<long?>("AbandonedPriorRevision")
+                        .HasColumnType("INTEGER");
+
+                    b.Property<long?>("AbsenceObservedCatalogRevision")
+                        .HasColumnType("INTEGER");
+
+                    b.Property<byte[]>("AbsenceObservedReferenceSetSha256")
+                        .HasMaxLength(32)
+                        .HasColumnType("BLOB");
+
+                    b.Property<long?>("AdmissionOnlyCreditCatalogRevision")
+                        .HasColumnType("INTEGER");
+
+                    b.Property<byte[]>("AdmissionOnlyCreditPriorSetSha256")
+                        .HasMaxLength(32)
+                        .HasColumnType("BLOB");
+
+                    b.Property<long>("ExpectedGeneration")
+                        .HasColumnType("INTEGER");
+
+                    b.Property<long>("ExpectedPlaintextLength")
+                        .HasColumnType("INTEGER");
+
+                    b.Property<int>("FormatVersion")
+                        .HasColumnType("INTEGER");
+
+                    b.Property<int>("KeyEpoch")
+                        .HasColumnType("INTEGER");
+
+                    b.Property<string>("OwnerId")
+                        .IsRequired()
+                        .HasMaxLength(256)
+                        .HasColumnType("TEXT");
+
+                    b.Property<byte[]>("ReadyCommitSha256")
+                        .HasMaxLength(32)
+                        .HasColumnType("BLOB");
+
+                    b.Property<long>("ReservedCiphertextBytes")
+                        .HasColumnType("INTEGER");
+
+                    b.HasKey("DeploymentId", "VolumeId", "FileId", "SaveId");
+
+                    b.ToTable("V8SequentialAdmissions", null, t =>
+                        {
+                            t.HasCheckConstraint("CK_V8SequentialAdmissions_Abandonment", "(\"AbandonedCatalogRevision\" IS NULL AND \"AbandonedPriorRevision\" IS NULL) OR (\"AbandonedCatalogRevision\" IS NOT NULL AND \"AbandonedPriorRevision\" IS NOT NULL AND \"AbandonedPriorRevision\" >= 0 AND \"AbandonedPriorRevision\" <= \"AbandonedCatalogRevision\" AND \"ReadyCommitSha256\" IS NULL)");
+
+                            t.HasCheckConstraint("CK_V8SequentialAdmissions_AbsenceObservation", "(\"AbsenceObservedCatalogRevision\" IS NULL AND \"AbsenceObservedReferenceSetSha256\" IS NULL) OR (\"AbsenceObservedCatalogRevision\" IS NOT NULL AND \"AbsenceObservedReferenceSetSha256\" IS NOT NULL AND length(\"AbsenceObservedReferenceSetSha256\") = 32 AND \"AbandonedCatalogRevision\" IS NOT NULL AND \"AbsenceObservedCatalogRevision\" >= \"AbandonedCatalogRevision\" AND \"ReadyCommitSha256\" IS NULL)");
+
+                            t.HasCheckConstraint("CK_V8SequentialAdmissions_AdmissionOnlyCredit", "(\"AdmissionOnlyCreditCatalogRevision\" IS NULL AND \"AdmissionOnlyCreditPriorSetSha256\" IS NULL) OR (\"AdmissionOnlyCreditCatalogRevision\" IS NOT NULL AND \"AdmissionOnlyCreditPriorSetSha256\" IS NOT NULL AND length(\"AdmissionOnlyCreditPriorSetSha256\") = 32 AND \"AbsenceObservedCatalogRevision\" IS NOT NULL AND \"AbsenceObservedReferenceSetSha256\" IS NOT NULL AND \"AdmissionOnlyCreditCatalogRevision\" = \"AbsenceObservedCatalogRevision\" AND \"ReadyCommitSha256\" IS NULL)");
+
+                            t.HasCheckConstraint("CK_V8SequentialAdmissions_Length", "\"ExpectedPlaintextLength\" BETWEEN 0 AND 16777216 AND \"ReservedCiphertextBytes\" BETWEEN 44 AND 16777680");
+
+                            t.HasCheckConstraint("CK_V8SequentialAdmissions_Scope", "\"KeyEpoch\" >= 1 AND \"ExpectedGeneration\" >= 0");
+
+                            t.HasCheckConstraint("CK_V8SequentialAdmissions_Version", "\"FormatVersion\" = 1");
+                        });
+                });
+
+            modelBuilder.Entity("CistaNAS.Web.Identity.V8SequentialOrdinalRecord", b =>
+                {
+                    b.Property<Guid>("DeploymentId")
+                        .HasColumnType("TEXT");
+
+                    b.Property<Guid>("VolumeId")
+                        .HasColumnType("TEXT");
+
+                    b.Property<Guid>("FileId")
+                        .HasColumnType("TEXT");
+
+                    b.Property<Guid>("SaveId")
+                        .HasColumnType("TEXT");
+
+                    b.Property<int>("Ordinal")
+                        .HasColumnType("INTEGER");
+
+                    b.Property<int>("CiphertextLength")
+                        .HasColumnType("INTEGER");
+
+                    b.Property<byte[]>("CiphertextSha256")
+                        .IsRequired()
+                        .HasMaxLength(32)
+                        .HasColumnType("BLOB");
+
+                    b.HasKey("DeploymentId", "VolumeId", "FileId", "SaveId", "Ordinal");
+
+                    b.ToTable("V8SequentialOrdinals", null, t =>
+                        {
+                            t.HasCheckConstraint("CK_V8SequentialOrdinals_Bounds", "\"Ordinal\" BETWEEN 0 AND 15 AND \"CiphertextLength\" BETWEEN 28 AND 1048620");
+                        });
                 });
 
             modelBuilder.Entity("CistaNAS.Web.Identity.V8SigningIdentityRecord", b =>
@@ -991,6 +1152,17 @@ namespace CistaNAS.Web.Migrations.Sqlite.Migrations
                     b.Navigation("Volume");
                 });
 
+            modelBuilder.Entity("CistaNAS.Web.Identity.V8NamespaceFileTombstoneRecord", b =>
+                {
+                    b.HasOne("CistaNAS.Web.Identity.V8FileDescriptorRecord", "File")
+                        .WithMany()
+                        .HasForeignKey("DeploymentId", "VolumeId", "FileId")
+                        .OnDelete(DeleteBehavior.Restrict)
+                        .IsRequired();
+
+                    b.Navigation("File");
+                });
+
             modelBuilder.Entity("CistaNAS.Web.Identity.V8NamespaceNodeRecord", b =>
                 {
                     b.HasOne("CistaNAS.Web.Identity.V8VolumeAuthorityRecord", "Volume")
@@ -1036,6 +1208,28 @@ namespace CistaNAS.Web.Migrations.Sqlite.Migrations
                         .IsRequired();
 
                     b.Navigation("Volume");
+                });
+
+            modelBuilder.Entity("CistaNAS.Web.Identity.V8SequentialAdmissionRecord", b =>
+                {
+                    b.HasOne("CistaNAS.Web.Identity.V8VolumeAuthorityRecord", "Volume")
+                        .WithMany()
+                        .HasForeignKey("DeploymentId", "VolumeId")
+                        .OnDelete(DeleteBehavior.Restrict)
+                        .IsRequired();
+
+                    b.Navigation("Volume");
+                });
+
+            modelBuilder.Entity("CistaNAS.Web.Identity.V8SequentialOrdinalRecord", b =>
+                {
+                    b.HasOne("CistaNAS.Web.Identity.V8SequentialAdmissionRecord", "Admission")
+                        .WithMany()
+                        .HasForeignKey("DeploymentId", "VolumeId", "FileId", "SaveId")
+                        .OnDelete(DeleteBehavior.Restrict)
+                        .IsRequired();
+
+                    b.Navigation("Admission");
                 });
 
             modelBuilder.Entity("CistaNAS.Web.Identity.V8SigningIdentityRecord", b =>

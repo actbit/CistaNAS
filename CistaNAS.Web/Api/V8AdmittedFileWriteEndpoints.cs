@@ -42,10 +42,11 @@ internal static class V8AdmittedFileWriteEndpoints
         byte[] EncryptedMetadata, V8FileDekRecord Dek, V8ConferredFileProof OwnerProof,
         V8AuthenticatedNamespaceRecord NamespaceRecord)
     {
-        internal V8AdmissionPlan? Bind(V8FileDekContext scope, Guid saveId)
-            => OwnerProof is null || NamespaceRecord?.Mutation is not { ParentNodeId: null }
+        internal V8AdmissionPlan? Bind(V8FileDekContext scope, Guid saveId, int nameParentDepth)
+            => OwnerProof is null || NamespaceRecord?.Mutation is not { } name
+                || (nameParentDepth > 0 ? name.ParentNodeId is null : name.ParentNodeId is not null)
                 ? null : new(scope, saveId, ExpectedGeneration, CiphertextLengths,
-                    EncryptedMetadata, Dek, OwnerProof, NamespaceRecord);
+                    EncryptedMetadata, Dek, OwnerProof, NamespaceRecord, nameParentDepth);
     }
 
     private sealed record NamedCommitRequest(NamedSavePlan Plan, V8StagedObjectReference[] Chunks);
@@ -53,42 +54,56 @@ internal static class V8AdmittedFileWriteEndpoints
     internal sealed record CommitRequest(SavePlan Plan, V8StagedObjectReference[] Chunks);
     internal sealed record CommitReceipt(long Generation, bool Replay);
 
-    internal static void MapV8AdmittedFileWrites(this IEndpointRouteBuilder app, Guid deploymentId, IStorageProvider storage)
-        => MapAdmittedWrites(app, deploymentId, storage, signed: false);
+    internal static void MapV8AdmittedFileWrites(this IEndpointRouteBuilder app, Guid deploymentId, IStorageProvider storage,
+        V8SequentialWriterDrain? writerDrain = null)
+        => MapAdmittedWrites(app, deploymentId, storage, signed: false, writerDrain: writerDrain);
 
-    internal static void MapV8SignedAdmittedFileWrites(this IEndpointRouteBuilder app, Guid deploymentId, IStorageProvider storage)
-        => MapAdmittedWrites(app, deploymentId, storage, signed: true);
+    internal static void MapV8SignedAdmittedFileWrites(this IEndpointRouteBuilder app, Guid deploymentId, IStorageProvider storage,
+        V8SequentialWriterDrain? writerDrain = null)
+        => MapAdmittedWrites(app, deploymentId, storage, signed: true, writerDrain: writerDrain);
 
-    internal static void MapV8NamedAdmittedFileWrites(this IEndpointRouteBuilder app, Guid deploymentId, IStorageProvider storage)
-        => MapAdmittedWrites(app, deploymentId, storage, signed: true, named: true);
+    internal static void MapV8NamedAdmittedFileWrites(this IEndpointRouteBuilder app, Guid deploymentId, IStorageProvider storage,
+        V8SequentialWriterDrain? writerDrain = null)
+        => MapAdmittedWrites(app, deploymentId, storage, signed: true, named: true, writerDrain: writerDrain);
+
+    internal static void MapV8NamedChildAdmittedFileWrites(this IEndpointRouteBuilder app, Guid deploymentId, IStorageProvider storage,
+        V8SequentialWriterDrain? writerDrain = null)
+        => MapAdmittedWrites(app, deploymentId, storage, signed: true, named: true, nameParentDepth: 1, writerDrain: writerDrain);
+
+    internal static void MapV8NamedDeeperAdmittedFileWrites(this IEndpointRouteBuilder app, Guid deploymentId, IStorageProvider storage,
+        V8SequentialWriterDrain? writerDrain = null)
+        => MapAdmittedWrites(app, deploymentId, storage, signed: true, named: true, nameParentDepth: 2, writerDrain: writerDrain);
 
     private static void MapAdmittedWrites(IEndpointRouteBuilder app, Guid deploymentId, IStorageProvider storage,
-        bool signed, bool named = false)
+        bool signed, bool named = false, int nameParentDepth = 0, V8SequentialWriterDrain? writerDrain = null)
     {
         if (deploymentId == Guid.Empty || !storage.SupportsImmutableCreate)
             throw new ArgumentException("A V8 deployment and immutable store are required.");
-        app.MapMethods("/api/v8/owner/volumes/" + (named ? "named-file-save-capability" : signed ? "signed-file-save-capability" : "file-save-capability"),
+        var drain = V8OwnerWriteLifecycle.Bind(app, writerDrain);
+        app.MapMethods("/api/v8/owner/volumes/" + (nameParentDepth == 2 ? "named-deeper-file-save-capability" : nameParentDepth == 1 ? "named-child-file-save-capability" : named ? "named-file-save-capability" : signed ? "signed-file-save-capability" : "file-save-capability"),
             [HttpMethods.Head], (HttpContext ctx) =>
         {
             ctx.Response.Headers.CacheControl = "no-store";
             if (signed && !ctx.Request.IsHttps) return Results.BadRequest();
-            ctx.Response.Headers["X-CistaNAS-V8-Owner-Save-Capability"] = named ? "owner-save-v3-named-root" : signed ? "owner-save-v2-signed" : "owner-save-v1";
+            if (!drain.IsAccepting) return Results.StatusCode(StatusCodes.Status503ServiceUnavailable);
+            ctx.Response.Headers["X-CistaNAS-V8-Owner-Save-Capability"] = nameParentDepth == 2 ? "owner-save-v5-named-child-directory-file" : nameParentDepth == 1 ? "owner-save-v4-named-root-child" : named ? "owner-save-v3-named-root" : signed ? "owner-save-v2-signed" : "owner-save-v1";
             return Results.NoContent();
         })
             .RequireAuthorization(new AuthorizeAttribute { AuthenticationSchemes = JwtBearerDefaults.AuthenticationScheme })
             .RequireRateLimiting("api");
 
         var routes = app.MapGroup("/api/v8/owner/volumes/{volumeId:guid}/files/{fileId:guid}/"
-            + (named ? "named-saves" : signed ? "signed-saves" : "saves") + "/{saveId:guid}")
+            + (nameParentDepth == 2 ? "named-deeper-saves" : nameParentDepth == 1 ? "named-child-saves" : named ? "named-saves" : signed ? "signed-saves" : "saves") + "/{saveId:guid}")
             .RequireAuthorization(new AuthorizeAttribute { AuthenticationSchemes = JwtBearerDefaults.AuthenticationScheme })
             .RequireRateLimiting("api");
+        V8OwnerWriteLifecycle.GuardMutations(routes, drain);
 
         routes.MapPut("/admission", (Guid volumeId, Guid fileId, Guid saveId, int epoch,
             HttpContext ctx, UserManager<ApplicationUser> users, AppDbContext db) =>
             RunAsync(ctx, users, db, new(deploymentId, volumeId, fileId, epoch), saveId, async (writer, owner, scope, ct) =>
             {
                 var plan = named
-                    ? (await ReadJsonAsync<NamedSavePlan>(ctx.Request, ct))?.Bind(scope, saveId)
+                    ? (await ReadJsonAsync<NamedSavePlan>(ctx.Request, ct))?.Bind(scope, saveId, nameParentDepth)
                     : signed ? (await ReadJsonAsync<SignedSavePlan>(ctx.Request, ct))?.Bind(scope, saveId)
                     : (await ReadJsonAsync<SavePlan>(ctx.Request, ct))?.Bind(scope, saveId);
                 return plan is null ? Results.BadRequest()
@@ -120,7 +135,7 @@ internal static class V8AdmittedFileWriteEndpoints
                 if (named)
                 {
                     var request = await ReadJsonAsync<NamedCommitRequest>(ctx.Request, ct);
-                    plan = request?.Plan?.Bind(scope, saveId);
+                    plan = request?.Plan?.Bind(scope, saveId, nameParentDepth);
                     chunks = request?.Chunks;
                 }
                 else if (signed)

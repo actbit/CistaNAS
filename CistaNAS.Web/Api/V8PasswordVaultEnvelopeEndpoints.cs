@@ -15,13 +15,14 @@ internal static class V8PasswordVaultEnvelopeEndpoints
     internal const string Path = "/api/v8/password-vault/envelope";
     private const string Binary = "application/octet-stream";
 
-    internal static void MapV8PasswordVaultEnvelope(this IEndpointRouteBuilder app, Guid deploymentId)
+    internal static void MapV8PasswordVaultEnvelope(this IEndpointRouteBuilder app, Guid deploymentId, V8SequentialWriterDrain? writerDrain = null)
     {
         if (deploymentId == Guid.Empty)
             throw new ArgumentException("A configured V8 deployment is required.", nameof(deploymentId));
         var routes = app.MapGroup(Path)
             .RequireAuthorization(new AuthorizeAttribute { AuthenticationSchemes = JwtBearerDefaults.AuthenticationScheme })
             .RequireRateLimiting("api");
+        V8OwnerWriteLifecycle.GuardMutations(routes, V8OwnerWriteLifecycle.Bind(app, writerDrain));
 
         routes.MapGet("", async (long consentRevision, HttpContext ctx, UserManager<ApplicationUser> users,
             V8PasswordVaultStore store) =>

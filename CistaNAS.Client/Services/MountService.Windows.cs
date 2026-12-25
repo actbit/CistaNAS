@@ -1,6 +1,7 @@
 using System.Collections.Concurrent;
 using CistaNAS.Client.Api;
 using DokanNet;
+using CistaNAS.Shared.Crypto.V8;
 
 namespace CistaNAS.Client.Services;
 
@@ -62,7 +63,32 @@ public sealed partial class MountService
         await MountDokanAsync(volumeName, driveLetter, fs);
     }
 
-    private async Task MountDokanAsync<T>(string volumeName, string driveLetter, T fs)
+    internal async Task MountV8OwnerReadOnlyAsync(string mountKey, string driveLetter,
+        CistaNasV8SigningIdentityClient client, V8OwnerVolumesSession owner, V8OwnOwnerVolume volume,
+        V8ContactIdentityCard card, ReadOnlyMemory<byte> volumePassword, CancellationToken loginLifetime)
+    {
+        if (!client.IsNumericLoopbackSession || !loginLifetime.CanBeCanceled)
+            throw new NotSupportedException("This V8 drive mode explicitly requires a live numeric HTTPS loopback login.");
+        if (driveLetter.Length != 2 || driveLetter[0] is < 'A' or > 'Z' || driveLetter[1] != ':'
+            || DriveInfo.GetDrives().Any(d => d.Name.StartsWith(driveLetter, StringComparison.OrdinalIgnoreCase)))
+            throw new ArgumentException("Choose an unused drive letter.");
+        if (_mounted.ContainsKey(mountKey)) throw new InvalidOperationException("The owner volume is already mounted.");
+        var fs = await V8DokanReadOnlyFileSystem.OpenAsync(client, owner, volume, card, volumePassword,
+            loginLifetime, loginLifetime);
+        if (loginLifetime.IsCancellationRequested)
+        {
+            fs.Dispose();
+            loginLifetime.ThrowIfCancellationRequested();
+        }
+        await MountDokanAsync(mountKey, driveLetter, fs, writeProtected: true);
+        if (loginLifetime.IsCancellationRequested)
+        {
+            await UnmountAsync(mountKey);
+            loginLifetime.ThrowIfCancellationRequested();
+        }
+    }
+
+    private async Task MountDokanAsync<T>(string volumeName, string driveLetter, T fs, bool writeProtected = false)
         where T : class, IDokanOperations, IDisposable
     {
         // Do not report a mounted volume (or a timeout) until native creation
@@ -75,6 +101,7 @@ public sealed partial class MountService
                 {
                     options.MountPoint = driveLetter;
                     options.Options = DokanOptions.FixedDrive | DokanOptions.MountManager;
+                    if (writeProtected) options.Options |= DokanOptions.WriteProtection;
                     options.TimeOut = TimeSpan.FromMilliseconds(10000);
                     options.Version = DokanInstanceBuilder.DOKAN_VERSION;
                 }).Build(fs);

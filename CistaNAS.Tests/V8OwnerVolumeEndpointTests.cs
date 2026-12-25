@@ -40,7 +40,14 @@ public sealed partial class V8OwnerVolumeEndpointTests
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
-    public async Task RealHttpsConfiguredVaultSyncAndLocalUnlockAcrossLogins(bool featureEnabled)
+    public Task RealHttpsConfiguredVaultSyncAndLocalUnlockAcrossLogins(bool featureEnabled) =>
+        VerifyConfiguredVaultAsync(featureEnabled, nativeDesktop: false);
+
+    [V8VaultNativeDesktopFact]
+    public Task NativeWindowsVaultSynchronizesWithMobileCoreOverHttps() =>
+        VerifyConfiguredVaultAsync(featureEnabled: true, nativeDesktop: true);
+
+    private async Task VerifyConfiguredVaultAsync(bool featureEnabled, bool nativeDesktop)
     {
         using var cert = CreateLocalCertificate();
         var root = Directory.CreateTempSubdirectory("cista-v8-vault-consent-");
@@ -153,6 +160,21 @@ public sealed partial class V8OwnerVolumeEndpointTests
                 using var response = await client.PutAsJsonAsync(route, new { expectedRevision = revision, enabled });
                 Assert.True(response.Headers.CacheControl?.NoStore);
                 return response.StatusCode;
+            }
+            if (nativeDesktop)
+            {
+                string desktopToken = await Login("vault-owner-fixture");
+                string mobileToken = await Login("vault-owner-fixture");
+                string desktopRelogin = await Login("vault-owner-fixture");
+                Assert.Equal(3, new[] { desktopToken, mobileToken, desktopRelogin }.Distinct().Count());
+                await NativeV8VaultFixtureApp.RunAsync(origin, deployment, ownerId,
+                    desktopToken, mobileToken, desktopRelogin, TrustedHandler);
+                using var checkedDesktop = Open(desktopRelogin);
+                Assert.Equal(new V8PasswordVaultConsentEndpoints.ConsentResponse(deployment, ownerId, 2, false),
+                    await Read(checkedDesktop));
+                using var independent = Open(await Login("vault-other-fixture"));
+                Assert.Equal(new V8PasswordVaultConsentEndpoints.ConsentResponse(deployment, otherId, 0, false), await Read(independent));
+                return;
             }
             if (!featureEnabled)
             {
@@ -365,6 +387,8 @@ public sealed partial class V8OwnerVolumeEndpointTests
             DataRoot = root.FullName,
             Database = new DatabaseOptions { Provider = "sqlite", ConnectionString = path },
         };
+        productOptions.V8.PasswordVaultEnabled = true;
+        productOptions.V8.DeploymentId = deployment;
         productOptions.Jwt.Issuer = issuer;
         productOptions.Jwt.Audience = audience;
         productOptions.Jwt.AccessTokenMinutes = 5;
@@ -412,6 +436,7 @@ public sealed partial class V8OwnerVolumeEndpointTests
         app.MapV8SignedAdmittedFileWrites(deployment, storage); // Explicitly test-only.
         app.MapV8NamedAdmittedFileWrites(deployment, storage);
         app.MapV8NamespaceReads(deployment, storage);
+        app.MapConfiguredV8PasswordVault(productOptions.V8);
         using var loginLifetime = new CancellationTokenSource();
         var serverKey = MLDsaPrivateKeyParameters.FromSeed(MLDsaParameters.ml_dsa_65, RandomNumberGenerator.GetBytes(32));
         var serverCard = V8ContactIdentity.CreateCard(deployment, "fixture-server", serverKey.GetPublicKey().GetEncoded());
@@ -1052,7 +1077,9 @@ public sealed partial class V8OwnerVolumeEndpointTests
                         }
                         await VerifyMobileReceivedPreviewAsync(origin, otherToken, deployment, recipientPin, ownerPin,
                             ownerEnrollment.Card, slotId, file.FileId, anotherFile.FileId,
-                            System.Text.Encoding.UTF8.GetString(slotPassword), second, NewHandler);
+                            System.Text.Encoding.UTF8.GetString(slotPassword), second, NewHandler,
+                            nativeFixture && mp4Fixture is not null ? videoFile.FileId : null,
+                            nativeFixture ? mp4Fixture : null);
                         byte[] otherMetadata = verifiedBytes.ToArray();
                         otherMetadata[0] ^= 1;
                         await Assert.ThrowsAsync<InvalidDataException>(() => receiverSession.OpenRecipientPinnedFileAsync(

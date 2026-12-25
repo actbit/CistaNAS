@@ -116,7 +116,7 @@ public sealed class V8RecipientDiscoveryModel : IDisposable
     /// a statement signed by the independently pinned owner. The hint is not proof of freshness.</summary>
     internal async Task<V8PinnedFileReader?> OpenCertifiedVolumeFileAsync(
         V8CertifiedRecipientVolume selected, V8VerifiedSlotOwner owner, V8ReceivedFileHint hint,
-        ReadOnlyMemory<byte> slotPassphrase, CancellationToken ct)
+        ReadOnlyMemory<byte> slotPassphrase, CancellationToken ct, bool allowAuthenticatedRamCache = false)
     {
         if (hint.FileId == Guid.Empty || hint.ContentGeneration < 1)
             throw new ArgumentException("Choose an exact file ID and generation.", nameof(hint));
@@ -127,7 +127,7 @@ public sealed class V8RecipientDiscoveryModel : IDisposable
             new V8FileDekContext(_scope.DeploymentId, selected.VolumeId, hint.FileId, selected.KeyEpoch),
             hint.ContentGeneration);
         var reader = await _client.OpenDeliveredRecipientFileAsync(_scope, attachment.Key, hint, expected,
-            slotPassphrase, _login, op.Token).ConfigureAwait(false);
+            slotPassphrase, _login, op.Token, allowAuthenticatedRamCache).ConfigureAwait(false);
         try
         {
             lock (_gate)
@@ -139,6 +139,78 @@ public sealed class V8RecipientDiscoveryModel : IDisposable
         catch { reader.Dispose(); throw; }
         reader.Dispose();
         return null;
+    }
+
+    // Filename labels are never taken from the hint endpoint. A fresh trusted attachment and
+    // local slot unlock are required before exposing the signed namespace.
+    internal async Task<V8VerifiedNamespace?> ListCertifiedVolumeNamesAsync(
+        V8CertifiedRecipientVolume selected, V8VerifiedSlotOwner owner, ReadOnlyMemory<byte> slotPassphrase,
+        long minimumCatalogRevision, CancellationToken ct)
+    {
+        using var op = BeginOperation(ct);
+        var attachment = await ReadVerifiedAttachmentAsync(selected.VolumeId, owner, op.Token).ConfigureAwait(false);
+        if (attachment is null || attachment.Volume != selected) return null;
+        var names = await _client.ListVerifiedReceiverNamespaceAsync(_scope, attachment.Key,
+            slotPassphrase.Span, _login, minimumCatalogRevision, op.Token).ConfigureAwait(false);
+        lock (_gate)
+        {
+            op.Token.ThrowIfCancellationRequested();
+            return _disposed || attachment.Revision != _revision ? null : names;
+        }
+    }
+
+    internal async Task<V8PinnedFileReader?> OpenCertifiedNamedVolumeFileAsync(
+        V8CertifiedRecipientVolume selected, V8VerifiedSlotOwner owner, V8VerifiedNamespaceEntry entry,
+        long minimumCatalogRevision, ReadOnlyMemory<byte> slotPassphrase, CancellationToken ct)
+    {
+        if (entry.FileScope is not { } expected || entry.VerifiedMetadata is not { } metadata
+            || expected.File.DeploymentId != _scope.DeploymentId || expected.File.VolumeId != selected.VolumeId
+            || expected.File.KeyEpoch != selected.KeyEpoch)
+            throw new ArgumentException("Choose a file from this verified namespace.", nameof(entry));
+        using var op = BeginOperation(ct);
+        var attachment = await ReadVerifiedAttachmentAsync(selected.VolumeId, owner, op.Token).ConfigureAwait(false);
+        if (attachment is null || attachment.Volume != selected) return null;
+        var names = await _client.ListVerifiedReceiverNamespaceAsync(_scope, attachment.Key,
+            slotPassphrase.Span, _login, minimumCatalogRevision, op.Token).ConfigureAwait(false);
+        var current = names?.Entries.SingleOrDefault(x => x.FileScope == expected
+            && string.Equals(x.RelativePath, entry.RelativePath, StringComparison.Ordinal));
+        if (current?.VerifiedMetadata is not { } confirmed || !confirmed.AsSpan().SequenceEqual(metadata))
+            return null;
+        var reader = await _client.OpenRecipientPinnedFileAsync(_scope, attachment.Key, expected,
+            confirmed, slotPassphrase.Span, _login, op.Token).ConfigureAwait(false);
+        try
+        {
+            lock (_gate)
+            {
+                op.Token.ThrowIfCancellationRequested();
+                if (!_disposed && attachment.Revision == _revision) return reader;
+            }
+        }
+        catch { reader.Dispose(); throw; }
+        reader.Dispose();
+        return null;
+    }
+
+    /// <summary>Recheck a still-selected open document without retaining any passphrase or key.
+    /// Opening a different row still requires full name and file verification.</summary>
+    internal async Task<bool> RevalidateOpenedNamedVolumeFileAsync(
+        V8CertifiedRecipientVolume selected, V8VerifiedSlotOwner owner, V8VerifiedNamespaceEntry entry,
+        CancellationToken ct)
+    {
+        if (entry.FileScope is not { } expected || entry.VerifiedMetadata is not { } metadata
+            || expected.File.DeploymentId != _scope.DeploymentId || expected.File.VolumeId != selected.VolumeId
+            || expected.File.KeyEpoch != selected.KeyEpoch)
+            return false;
+        using var op = BeginOperation(ct);
+        var attachment = await ReadVerifiedAttachmentAsync(selected.VolumeId, owner, op.Token).ConfigureAwait(false);
+        if (attachment is null || attachment.Volume != selected) return false;
+        bool current = await _client.RevalidateRecipientPinnedDescriptorAsync(_scope, attachment.Key, expected,
+            metadata, _login, op.Token).ConfigureAwait(false);
+        lock (_gate)
+        {
+            op.Token.ThrowIfCancellationRequested();
+            return current && !_disposed && attachment.Revision == _revision;
+        }
     }
 
     private sealed record VerifiedAttachment(V8CertifiedRecipientVolume Volume, V8ReceivedKey Key, long Revision);

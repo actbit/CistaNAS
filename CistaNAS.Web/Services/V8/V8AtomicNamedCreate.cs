@@ -14,6 +14,8 @@ internal static class V8AtomicNamedCreate
         => plan.NamespaceRecord is { Mutation: { } m, EncryptedName.Length: > 60 and <= 315,
                 Signature.Length: 3309, NameLookupToken.Length: 64 } record
             && plan.ExpectedGeneration == 0 && V8AtomicOwnerProof.IsBound(plan, owner)
+            && (plan.NameParentDepth switch { null => true, 0 => m.ParentNodeId is null,
+                1 or 2 => m.ParentNodeId is not null, _ => false })
             && record.OwnerId == owner && m.DeploymentId == plan.Scope.DeploymentId && m.VolumeId == plan.Scope.VolumeId
             && m.FileId == plan.Scope.FileId && m.KeyEpoch == plan.Scope.KeyEpoch && m.OperationId == plan.SaveId
             && m.NodeRevision == 1 && m.ContentGeneration == 1;
@@ -45,9 +47,27 @@ internal static class V8AtomicNamedCreate
         // No namespace epoch migration yet; mixing epochs would bypass sibling token uniqueness.
         if (await names.AnyAsync(n => n.KeyEpoch != m.KeyEpoch, ct))
             return V8DescriptorWriteResult.Conflict;
-        if (m.ParentNodeId is { } parent &&
-            !await names.AnyAsync(n => n.NodeId == parent && n.FileId == null, ct))
-            return V8DescriptorWriteResult.Conflict;
+        if (m.ParentNodeId is { } parent)
+        {
+            var row = await names.SingleOrDefaultAsync(n => n.NodeId == parent && n.FileId == null
+                && n.NodeRevision == 1, ct);
+            if (row is null || (row.ParentNodeId ?? Guid.Empty) != row.ParentCollisionKey
+                || Unpack(row, owner) is not { Mutation: { ContentGeneration: 0 } dir } directory
+                || !V8NamespaceRecords.Verify(dir, new(owner, card.Fingerprint), card, directory))
+                return V8DescriptorWriteResult.Conflict;
+            if (plan.NameParentDepth == 2)
+            {
+                if (dir.ParentNodeId is not { } ancestor || dir.OperationId != dir.NodeId)
+                    return V8DescriptorWriteResult.Conflict;
+                var root = await names.SingleOrDefaultAsync(n => n.NodeId == ancestor && n.FileId == null
+                    && n.NodeRevision == 1 && n.ParentNodeId == null && n.ParentCollisionKey == Guid.Empty, ct);
+                if (root is null || Unpack(root, owner) is not { Mutation: { ContentGeneration: 0 } origin } signedRoot
+                    || origin.OperationId != origin.NodeId
+                    || !V8NamespaceRecords.Verify(origin, new(owner, card.Fingerprint), card, signedRoot))
+                    return V8DescriptorWriteResult.Conflict;
+            }
+            else if (dir.ParentNodeId is not null) return V8DescriptorWriteResult.Conflict;
+        }
         Guid collisionParent = m.ParentNodeId ?? Guid.Empty;
         if (await names.AnyAsync(n => n.NodeId == m.NodeId || n.FileId == m.FileId
             || n.ParentCollisionKey == collisionParent && n.NameLookupToken == record.NameLookupToken, ct))

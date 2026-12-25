@@ -1,4 +1,6 @@
+using System.Data;
 using System.Text.Json;
+using Microsoft.Data.Sqlite;
 using CistaNAS.Shared.Crypto.V8;
 using CistaNAS.Web.Identity;
 using CistaNAS.Web.Storage;
@@ -10,8 +12,73 @@ namespace CistaNAS.Web.Services.V8;
 /// saved read grant, or manifest from the caller. Authority is evaluated at the database snapshot.</summary>
 internal sealed class V8RecipientFileReadService(AppDbContext db, IStorageProvider storage)
 {
+    private sealed record Authorized(V8FileDescriptorRecord File, V8SaveOperationReceipt Receipt,
+        V8ContactIdentityCard Owner);
+
     internal async Task<V8FileDescriptor?> DescribeAsync(V8FileDekContext scope, string authenticatedRecipient,
         Guid slotId, long expectedGeneration, CancellationToken ct = default)
+    {
+        var current = await AuthorizeExactAsync(scope, authenticatedRecipient, slotId, expectedGeneration, ct);
+        return current is null ? null : V8CommittedDescriptorValidation.Validate(scope, current.Owner.UserId,
+            expectedGeneration, current.File, current.Receipt.SaveId, current.Receipt.IntentSha256);
+    }
+
+    internal sealed record CurrentRead(V8FileDescriptor? Legacy, V8SequentialCommitIntent? Sequential);
+
+    internal async Task<CurrentRead?> DescribeCurrentAsync(V8FileDekContext scope, string authenticatedRecipient,
+        Guid slotId, long expectedGeneration, CancellationToken ct = default)
+    {
+        var current = await AuthorizeExactAsync(scope, authenticatedRecipient, slotId, expectedGeneration, ct);
+        if (current is null) return null;
+        if (V8SequentialMarker.IsNamed(current.File.ObjectManifest))
+        {
+            // Re-evaluate this one format and all grant/receipt/object coordinates
+            // together inside the repeatable snapshot; the first query just chooses the format.
+            var sequential = await DescribeNamedSequentialAsync(scope, authenticatedRecipient, slotId, expectedGeneration, ct);
+            return sequential is null ? null : new(null, sequential);
+        }
+        var legacy = V8CommittedDescriptorValidation.Validate(scope, current.Owner.UserId,
+            expectedGeneration, current.File, current.Receipt.SaveId, current.Receipt.IntentSha256);
+        return legacy is null ? null : new(legacy, null);
+    }
+
+    internal async Task<V8SequentialCommitIntent?> DescribeNamedSequentialAsync(V8FileDekContext scope,
+        string authenticatedRecipient, Guid slotId, long expectedGeneration, CancellationToken ct = default)
+    {
+        // Namespace listing has already opened a single consistent read snapshot.
+        if (db.Database.CurrentTransaction is not null)
+            return await ReadInSnapshotAsync();
+        if (db.Database.IsSqlite() && db.Database.GetDbConnection() is SqliteConnection sqlite)
+        {
+            await db.Database.OpenConnectionAsync(ct);
+            try
+            {
+                await using var read = sqlite.BeginTransaction(IsolationLevel.Serializable, deferred: true);
+                await using var enlisted = await db.Database.UseTransactionAsync(read, ct)
+                    ?? throw new InvalidOperationException("Could not enlist sequential recipient read snapshot.");
+                var result = await ReadInSnapshotAsync();
+                await enlisted.CommitAsync(ct);
+                return result;
+            }
+            finally { await db.Database.CloseConnectionAsync(); }
+        }
+        await using var tx = await db.Database.BeginTransactionAsync(IsolationLevel.RepeatableRead, ct);
+        var snapshot = await ReadInSnapshotAsync();
+        await tx.CommitAsync(ct);
+        return snapshot;
+
+        async Task<V8SequentialCommitIntent?> ReadInSnapshotAsync()
+        {
+            var current = await AuthorizeExactAsync(scope, authenticatedRecipient, slotId, expectedGeneration, ct);
+            if (current is null || !V8SequentialMarker.IsNamed(current.File.ObjectManifest)) return null;
+            var pin = new V8SlotSignerPin(current.Owner.UserId, current.Owner.Fingerprint);
+            return await V8SequentialCommittedReadService.ValidateCommittedAsync(db, current.File, current.Receipt,
+                new(scope, expectedGeneration), pin, current.Owner, ct, allowNamed: true);
+        }
+    }
+
+    private async Task<Authorized?> AuthorizeExactAsync(V8FileDekContext scope, string authenticatedRecipient,
+        Guid slotId, long expectedGeneration, CancellationToken ct)
     {
         if (scope is null || scope.DeploymentId == Guid.Empty || scope.VolumeId == Guid.Empty
             || scope.FileId == Guid.Empty || scope.KeyEpoch < 1 || slotId == Guid.Empty
@@ -38,7 +105,9 @@ internal sealed class V8RecipientFileReadService(AppDbContext db, IStorageProvid
                 on new { file.DeploymentId, file.VolumeId, file.FileId, CompletedGeneration = (long?)file.Generation }
                 equals new { receipt.DeploymentId, receipt.VolumeId, receipt.FileId, receipt.CompletedGeneration }
             from member in slot.AllowedOwners
-            where file.DeploymentId == scope.DeploymentId && file.VolumeId == scope.VolumeId && file.FileId == scope.FileId
+            where !db.Set<V8NamespaceFileTombstoneRecord>().Any(t => t.DeploymentId == scope.DeploymentId
+                && t.VolumeId == scope.VolumeId && t.FileId == scope.FileId)
+                && file.DeploymentId == scope.DeploymentId && file.VolumeId == scope.VolumeId && file.FileId == scope.FileId
                 && file.KeyEpoch == scope.KeyEpoch && file.Generation == expectedGeneration && file.ObjectManifest != null
                 && authority.KeyEpoch == scope.KeyEpoch && !authority.IsRetired
                 && authority.ProtocolVersion == V8VolumeBootstrap.ProtocolVersion && authority.CatalogRevision.HasValue
@@ -56,14 +125,14 @@ internal sealed class V8RecipientFileReadService(AppDbContext db, IStorageProvid
                 slot.PolicySignature, slot.PolicyGeneration, slot.MaxVolumes, slot.Salt, slot.DerivationVersion,
                 SlotPublicKey = slot.PublicKey, SlotFingerprint = slot.PublicKeyFingerprint,
                 Owner = owner, Recipient = recipient, Member = member,
-                receipt.SaveId, receipt.IntentSha256
+                Receipt = receipt
             }).Take(65).ToListAsync(ct);
 
         if (candidates.Count is < 1 or > 64) return null;
         var entry = candidates[0];
         if (entry.GrantEnvelope.Length is < 1 or > 65536
             || entry.SlotFingerprint is not { Length: 64 } || !entry.SlotFingerprint.All(Uri.IsHexDigit)
-            || candidates.Any(row => row.SaveId != entry.SaveId))
+            || candidates.Any(row => row.Receipt.SaveId != entry.Receipt.SaveId))
             return null;
 
         var members = candidates.Select(c => new V8SignedUserSetEntry(c.Member.OwnerId, c.Member.SigningFingerprint,
@@ -96,8 +165,7 @@ internal sealed class V8RecipientFileReadService(AppDbContext db, IStorageProvid
                 || members.Any(m => !V8SlotSignatures.VerifyUserSetEntry(policy, m, pinnedRecipient, recipient.Card.SigningPublicKey)))
                 return null;
 
-            return V8CommittedDescriptorValidation.Validate(scope, entry.Owner.UserId, expectedGeneration,
-                entry.File, entry.SaveId, entry.IntentSha256);
+            return new(entry.File, entry.Receipt, owner.Card);
         }
         catch (JsonException) { return null; }
         catch (ArgumentException) { return null; }

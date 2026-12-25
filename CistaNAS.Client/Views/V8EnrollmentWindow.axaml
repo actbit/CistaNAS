@@ -24,6 +24,7 @@
                 <TextBlock Text="署名公開鍵の指紋 (64 桁)" />
                 <TextBox x:Name="Fingerprint" IsReadOnly="True" />
                 <Button Content="公開カード JSON をコピー" Click="CopyCardClick" />
+                <Button Content="署名指紋 QR を PNG 保存" Click="ExportQrClick" />
             </StackPanel>
             <TextBlock x:Name="Result" TextWrapping="Wrap" />
         </StackPanel>

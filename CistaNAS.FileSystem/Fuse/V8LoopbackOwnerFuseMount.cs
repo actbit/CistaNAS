@@ -1,0 +1,97 @@
+using System.Net;
+using System.Net.Sockets;
+using CistaNAS.Client.Api;
+using CistaNAS.Shared.Crypto.V8;
+
+namespace CistaNAS.FileSystem.Fuse;
+
+/// <summary>Explicit foreground Linux owner mount against a configured loopback
+/// V8 test/development server. No implicit legacy fallback, no automatic login,
+/// and ordinary read-only semantics unless bounded writes are expressly selected.</summary>
+public static class V8LoopbackOwnerFuseMount
+{
+    public static async Task RunAsync(Uri origin, string accessToken, Guid deploymentId, Guid volumeId,
+        string independentlyConfirmedOwnerFingerprint, string privateEmptyMountPoint, bool writable,
+        Func<CancellationToken, ValueTask<byte[]>> readOwnedVolumePassword,
+        Func<CancellationToken, ValueTask<byte[]>>? readOwnedCommunicationPassword = null,
+        bool useLoopbackHostname = false)
+    {
+        ValidateOrigin(origin, useLoopbackHostname);
+        if (useLoopbackHostname && writable)
+            throw new ArgumentException("The loopback hostname mode is read-only.");
+        if (!OperatingSystem.IsLinux() || !File.Exists("/dev/fuse"))
+            throw new PlatformNotSupportedException("V8 loopback owner mounting requires Linux and FUSE3.");
+        if (deploymentId == Guid.Empty || volumeId == Guid.Empty
+            || independentlyConfirmedOwnerFingerprint is not { Length: 64 }
+            || !independentlyConfirmedOwnerFingerprint.All(Uri.IsHexDigit)
+            || writable && readOwnedCommunicationPassword is null)
+            throw new ArgumentException("The exact deployment, volume and independently confirmed owner fingerprint are required.");
+        using var login = new CancellationTokenSource();
+        using var client = new CistaNasV8SigningIdentityClient(origin, accessToken,
+            useLoopbackHostname ? CreateLoopbackHostnameHandler(origin)
+                : new HttpClientHandler { AllowAutoRedirect = false, UseCookies = false, UseProxy = false });
+        var own = await client.GetOwnAsync(login.Token) ?? throw new NotSupportedException("V8 owner identity is unavailable.");
+        var pin = new V8SlotSignerPin(own.UserId, independentlyConfirmedOwnerFingerprint.ToUpperInvariant());
+        var owner = client.BindOwnerVolumes(own, deploymentId, pin);
+        var card = own.Enrollment?.Card ?? throw new NotSupportedException("The V8 owner is not enrolled.");
+        var volume = await client.ReadOwnOwnerVolumeAsync(owner, volumeId, login.Token)
+            ?? throw new NotSupportedException("The exact V8 owner volume is unavailable.");
+        // Only an explicitly writable numeric-loopback mount probes the
+        // configured private exact-file writer. The mount verifies the signed
+        // namespace/previous generation again; read-only never probes it.
+        var knownLengthTarget = writable
+            ? await client.ReadPrivateNamedSequentialCapabilityAsync(owner, volumeId, login.Token)
+            : null;
+        await using var mount = await V8FuseVerifiedOwnerMount.OpenAsync(privateEmptyMountPoint,
+            confirmedPrivateDirectIo: true, client, owner, volume, card, readOwnedVolumePassword,
+            readOwnedCommunicationPassword ?? (_ => throw new UnauthorizedAccessException("The V8 owner mount is read-only.")),
+            login.Token, readOnly: !writable, knownLengthTarget: knownLengthTarget);
+        try { LinuxE2eeFuseMountHost.RunV8OwnerForeground(mount.Projection); }
+        finally { login.Cancel(); }
+    }
+
+    public static void ValidateOrigin(Uri origin, bool useLoopbackHostname = false)
+    {
+        if (origin is null || !origin.IsAbsoluteUri || origin.Scheme != Uri.UriSchemeHttps
+            || origin.VersionedPathIsNotRoot()
+            || (useLoopbackHostname
+                ? !string.Equals(origin.IdnHost, "localhost", StringComparison.OrdinalIgnoreCase)
+                : !IPAddress.TryParse(origin.DnsSafeHost, out IPAddress? address) || !IPAddress.IsLoopback(address)))
+            throw new ArgumentException(useLoopbackHostname
+                ? "V8 owner hostname mode requires exactly a localhost HTTPS origin."
+                : "V8 owner mount mode requires a numeric loopback HTTPS origin.");
+    }
+
+    public static HttpMessageHandler CreateLoopbackHostnameHandler(Uri origin)
+    {
+        ValidateOrigin(origin, useLoopbackHostname: true);
+        return new SocketsHttpHandler
+        {
+            AllowAutoRedirect = false,
+            UseCookies = false,
+            UseProxy = false,
+            // Pin only the network destination to the local listener. The HTTP
+            // request retains localhost so .NET performs ordinary TLS SAN validation.
+            ConnectCallback = async (context, ct) =>
+            {
+                if (!string.Equals(context.DnsEndPoint.Host, "localhost", StringComparison.OrdinalIgnoreCase)
+                    || context.DnsEndPoint.Port != origin.Port)
+                    throw new HttpRequestException("The destination changed from the confirmed loopback origin.");
+                var socket = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp);
+                try
+                {
+                    await socket.ConnectAsync(new IPEndPoint(IPAddress.Loopback, origin.Port), ct);
+                    return new NetworkStream(socket, ownsSocket: true);
+                }
+                catch
+                {
+                    socket.Dispose();
+                    throw;
+                }
+            },
+        };
+    }
+
+    private static bool VersionedPathIsNotRoot(this Uri origin) => origin.AbsolutePath != "/"
+        || origin.UserInfo.Length != 0 || origin.Query.Length != 0 || origin.Fragment.Length != 0;
+}

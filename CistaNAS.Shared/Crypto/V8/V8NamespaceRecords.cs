@@ -15,6 +15,9 @@ public sealed record V8NamespaceMutation(Guid DeploymentId, Guid VolumeId, Guid 
 public sealed record V8AuthenticatedNamespaceRecord(V8NamespaceMutation Mutation, string OwnerId,
     string NameLookupToken, byte[] EncryptedName, byte[] Signature);
 
+public sealed record V8RootFileUnlinkProof(V8AuthenticatedNamespaceRecord PreviousName,
+    long ObservedContentGeneration, Guid OperationId, byte[] Signature);
+
 public static class V8NamespaceRecords
 {
     private static readonly UTF8Encoding Utf8 = new(false, true);
@@ -114,6 +117,54 @@ public static class V8NamespaceRecords
         }
         catch (ArgumentException) { return null; }
     }
+
+    public static V8RootFileUnlinkProof SealRootUnlink(V8AuthenticatedNamespaceRecord previous,
+        long observedContentGeneration, Guid operationId, V8SlotSignerPin owner,
+        ReadOnlySpan<byte> communicationPassphrase, ReadOnlySpan<byte> signingSalt, int signingVersion)
+    {
+        ArgumentNullException.ThrowIfNull(previous);
+        ArgumentNullException.ThrowIfNull(owner);
+        if (!ValidRootUnlink(previous, observedContentGeneration, operationId)
+            || !string.Equals(previous.OwnerId, owner.UserId, StringComparison.Ordinal))
+            throw new ArgumentException("An exact initial signed root file and fresh unlink operation are required.");
+        var snapshot = previous with
+        {
+            EncryptedName = previous.EncryptedName.ToArray(), Signature = previous.Signature.ToArray(),
+        };
+        var statement = RootUnlinkStatement(snapshot, observedContentGeneration, operationId);
+        byte[] signature = V8CommunicationIdentity.SignNamespaceRecord(communicationPassphrase,
+            signingSalt, signingVersion, owner, snapshot.Mutation.DeploymentId, statement);
+        return new(snapshot, observedContentGeneration, operationId, signature);
+    }
+
+    public static bool VerifyRootUnlink(V8RootFileUnlinkProof? proof, V8SlotSignerPin owner,
+        V8ContactIdentityCard card)
+    {
+        if (proof is not { PreviousName: { Mutation: { } m } prior, Signature.Length: V8SlotSignatures.SignatureLength }
+            || !ValidRootUnlink(prior, proof.ObservedContentGeneration, proof.OperationId)
+            || card?.SigningPublicKey?.Length != V8SlotSignatures.PublicKeyLength)
+            return false;
+        var verifiedCard = card with { SigningPublicKey = card.SigningPublicKey.ToArray() };
+        if (!V8ContactIdentity.TryConfirmPin(verifiedCard, m.DeploymentId, owner.UserId, owner.Fingerprint, out _))
+            return false;
+        var owned = prior with { EncryptedName = prior.EncryptedName.ToArray(), Signature = prior.Signature.ToArray() };
+        return Verify(m, owner, verifiedCard, owned)
+            && V8SlotSignatures.Verify(RootUnlinkStatement(owned, proof.ObservedContentGeneration, proof.OperationId),
+                proof.Signature.ToArray(), verifiedCard.SigningPublicKey);
+    }
+
+    private static bool ValidRootUnlink(V8AuthenticatedNamespaceRecord? previous, long observed, Guid operation)
+        => previous is { Mutation: { ParentNodeId: null, FileId: { } file, NodeRevision: 1, ContentGeneration: 1 } m,
+            EncryptedName.Length: > 60 and <= 315, Signature.Length: V8SlotSignatures.SignatureLength, NameLookupToken.Length: 64 }
+            && Valid(m) && file != Guid.Empty && observed > 0 && operation != Guid.Empty && operation != m.OperationId;
+
+    private static byte[] RootUnlinkStatement(V8AuthenticatedNamespaceRecord previous, long observed, Guid operation)
+        => V7BinaryEncoding.EncodeDomain("CistaNAS/v8/root-file-unlink/v1",
+            V7ContextField.Bytes("previous", SignatureMessage(previous.Mutation, previous.OwnerId,
+                previous.NameLookupToken, previous.EncryptedName)),
+            V7ContextField.Bytes("previous-signature", previous.Signature),
+            V7ContextField.String("generation", observed.ToString(CultureInfo.InvariantCulture)),
+            V7ContextField.String("unlink-operation", operation.ToString("N")));
 
     private static byte[] SignatureMessage(V8NamespaceMutation m, string owner, string token, byte[] encrypted)
         => V7BinaryEncoding.EncodeDomain("CistaNAS/v8/namespace-signature/v1",

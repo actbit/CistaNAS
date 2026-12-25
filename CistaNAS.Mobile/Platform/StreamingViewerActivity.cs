@@ -68,6 +68,7 @@ public sealed class StreamingViewerActivity : Activity
 
     private void OpenMedia(LinearLayout layout)
     {
+        Android.Util.Log.Debug("CistaNAS", "Native media viewer created");
         _player = new MediaPlayer();
         _media = new StreamingMediaDataSource(_content!, () => RunOnUiThread(() =>
             MediaFailed(new IOException("ファイルを読み取れませんでした。接続を確認してください。"))));
@@ -97,6 +98,7 @@ public sealed class StreamingViewerActivity : Activity
         {
             if (_destroyed || _mediaFailed) return;
             _prepared = true;
+            Android.Util.Log.Debug("CistaNAS", "Native media viewer prepared");
             _play.Enabled = true;
             _status.Text = _content!.Name;
             RunMediaAction(() =>
@@ -147,6 +149,7 @@ public sealed class StreamingViewerActivity : Activity
     {
         if (_destroyed || _mediaFailed) return;
         _mediaFailed = true;
+        Android.Util.Log.Warn("CistaNAS", "Native media viewer failed");
         _prepared = false;
         _positionHandler?.RemoveCallbacksAndMessages(null);
         if (_play is not null) _play.Enabled = false;
@@ -253,23 +256,25 @@ public sealed class StreamingViewerActivity : Activity
     protected override void OnDestroy()
     {
         _destroyed = true;
-        _positionHandler?.RemoveCallbacksAndMessages(null);
-        _closedRegistration.Dispose();
-        if (_id is not null) AndroidFileViewerLauncher.Files.Remove(_id);
-        if (_surfaceCallbacks is not null) _videoSurface?.Holder?.RemoveCallback(_surfaceCallbacks);
-        _player?.Release();
-        _player?.Dispose();
-        _media?.Dispose();
-        _pageImage?.SetImageBitmap(null);
-        _pageBitmap?.Recycle();
-        _pageBitmap?.Dispose();
-        _pageBitmap = null;
-        // Native PDF rendering is not cancellable. Waiting for it on the main
-        // thread would freeze closing/navigation; release resources off-thread.
-        _ = Task.Run(DisposePdfAsync);
-        _surfaceCallbacks?.Dispose();
-        _positionHandler?.Dispose();
-        base.OnDestroy();
+        int failures = NativeViewerTeardown.Complete(
+            () => base.OnDestroy(),
+            () => _positionHandler?.RemoveCallbacksAndMessages(null),
+            () => _closedRegistration.Dispose(),
+            () => { if (_id is not null) AndroidFileViewerLauncher.Files.Remove(_id); },
+            () => { if (_surfaceCallbacks is not null) _videoSurface?.Holder?.RemoveCallback(_surfaceCallbacks); },
+            () => _player?.Release(),
+            () => _player?.Dispose(),
+            () => _media?.Dispose(),
+            () => _pageImage?.SetImageBitmap(null),
+            () => _pageBitmap?.Recycle(),
+            () => _pageBitmap?.Dispose(),
+            () => _pageBitmap = null,
+            // A pending native PDF render must not block Android navigation.
+            () => _ = Task.Run(DisposePdfAsync),
+            () => _surfaceCallbacks?.Dispose(),
+            () => _positionHandler?.Dispose());
+        if (failures > 0) Android.Util.Log.Warn("CistaNAS", "Native viewer resource cleanup failed.");
+        else if (_player is not null) Android.Util.Log.Debug("CistaNAS", "Native media viewer released");
     }
 
     private async Task DisposePdfAsync()

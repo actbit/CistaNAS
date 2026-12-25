@@ -9,7 +9,7 @@ namespace CistaNAS.Web.Services.V8;
 
 internal sealed record V8AdmissionPlan(V8FileDekContext Scope, Guid SaveId, long ExpectedGeneration,
     IReadOnlyList<int> CiphertextLengths, byte[] EncryptedMetadata, V8FileDekRecord Dek, V8ConferredFileProof? OwnerProof = null,
-    V8AuthenticatedNamespaceRecord? NamespaceRecord = null);
+    V8AuthenticatedNamespaceRecord? NamespaceRecord = null, int? NameParentDepth = null);
 internal sealed record V8AdmissionOrdinal(V8FileDekContext Scope, Guid SaveId, int Ordinal, int Length, byte[] Sha256);
 internal enum V8AdmissionResult { Bound, AlreadyBound, Invalid, Denied, StaleGeneration, Conflict, Expired, Capacity }
 internal sealed record V8AdmissionLimits(int ActiveCount, long ActiveBytes, int RetainedCount, long RetainedBytes)
@@ -275,7 +275,8 @@ internal sealed class V8DurableUploadAdmission
             && x.OwnerId == owner && x.KeyEpoch == s.KeyEpoch && !x.IsRetired
             && x.ProtocolVersion == V8VolumeBootstrap.ProtocolVersion && x.CatalogRevision.HasValue
             && x.OwnerPasswordWrappedGroupKey != null)
-            .ExecuteUpdateAsync(u => u.SetProperty(x => x.CatalogRevision, x => x.CatalogRevision), ct) == 1;
+            .ExecuteUpdateAsync(u => u.SetProperty(x => x.CatalogRevision, x => x.CatalogRevision), ct) == 1
+            && !await V8RootUnlinkVisibility.ExistsAsync(_db, s, ct);
 
     private async Task<bool> IsCurrentGenerationAsync(V8FileDekContext scope, long generation, CancellationToken ct)
     {

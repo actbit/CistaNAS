@@ -27,7 +27,10 @@ name proof does not attest to whole-snapshot freshness against rollback.
 
 The read snapshot validates both the original name and the new owner signature
 while independently pinning the current file descriptor generation. The
-current offline paired-backup verifier deliberately refuses snapshots with a
-rename receipt because it does not yet understand rename history. Do not
-enable this private route in any environment relying on automated backup or
-restore. No background worker is added.
+offline paired-backup verifier can validate this first root rename in an
+already-restored, quiesced database/object pair. It checks both owner-signed
+name frames, preserves the immutable original name and save receipt, and
+counts the rename as a catalog change, not as a new content generation.
+Unsupported namespace mutations remain refused. This does not enable or
+provide normal automatic backup capture or restore, and adds no worker or
+schema changes.
