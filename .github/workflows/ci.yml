@@ -614,6 +614,8 @@ jobs:
             --results-directory artifacts/test-results
           grep -oE 'V8_DELTA_PG_SEAWEED_ATOMIC_REPLAY_PAIRED_FULL_SHA [0-9A-F]{64} BYTES=17825829 REUSED=4 CHANGED=14 PRIOR_G2_VERIFIED' artifacts/test-results/delta-pg-seaweed.trx
           grep -oE 'V8_DELTA_SQLITE_ATOMIC_REPLAY_PAIRED_FULL_SHA [0-9A-F]{64} BYTES=17825829 REUSED=4 CHANGED=14 PRIOR_G2_VERIFIED' artifacts/test-results/storage.trx
+          grep -oE 'V8_DELTA_PG_SEAWEED_STREAM_STAGE_RESTART_FULL_SHA [0-9A-F]{64} BYTES=17825829 CHANGED=14' artifacts/test-results/delta-pg-seaweed.trx
+          grep -oE 'V8_DELTA_SQLITE_STREAM_STAGE_RESTART_FULL_SHA [0-9A-F]{64} BYTES=17825829 CHANGED=14' artifacts/test-results/storage.trx
       - name: Verify the SeaweedFS Compose bucket survives container replacement
         env:
           SEAWEEDFS_ACCESS_KEY: cistanas-compose-access

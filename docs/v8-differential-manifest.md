@@ -21,6 +21,17 @@ writable mounts.
   revision and operation receipt after checking the old generation and the
   exact admission. The same operation ID and intent can replay; a different
   intent cannot reuse that ID.
+- The internal write service separates durable intent admission, individually
+  streamed changed ciphertext ordinals, and finalization. Each stage request
+  reads no more than the reserved chunk length plus one trailing-byte probe,
+  rejects short, overlong or different content, and acknowledges only exact
+  immutable readback. Independent database contexts can retry an acknowledged
+  chunk or finalize the same operation. Missing chunks fail finalization without
+  changing the visible generation. Publication rechecks all exact referenced
+  bytes and the preserved file salt. The compatibility in-process writer
+  uses the same staging primitives. This is server-side bounded staging;
+  the current client preparation still retains bounded changed ciphertext and
+  no new HTTP upload endpoint is exposed.
 - The private owner and recipient HTTPS read paths use the signed generation
   and actual chunk revisions. Existing non-differential reads remain compatible.
 - SQLite and PostgreSQL migrations add the same reference schema. The paired

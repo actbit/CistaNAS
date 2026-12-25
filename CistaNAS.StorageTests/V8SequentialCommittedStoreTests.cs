@@ -201,13 +201,61 @@ public sealed class V8SequentialCommittedStoreTests
                 Assert.True(draft.Intent.Length > V8SequentialSavePreparation.MaxPlainLength);
                 Assert.Equal(layout.FileDek.EncodedEnvelope, draft.Intent.Dek.EncodedEnvelope);
 
+                // Durable intent then independent, bounded per-ordinal streams.
+                // The first request is acknowledged independently; a new context
+                // resumes it without a new operation ID or a complete upload body.
+                await using (var begin = Open())
+                    await new V8DeltaCommittedStore(begin, storage, pin).BeginAsync(draft.Intent, login.Token);
+                int first = changed[0];
+                byte[] firstBody = draft.ChangedCiphertext[first];
+                await using (var stage = Open())
+                {
+                    var service = new V8DeltaCommittedStore(stage, storage, pin);
+                    using var shortBody = new MemoryStream(firstBody, 0, firstBody.Length - 1, writable: false);
+                    await Assert.ThrowsAsync<EndOfStreamException>(() => service.StageChunkAsync(draft.Intent, first, shortBody, login.Token));
+                    using var overlong = new MemoryStream(firstBody.Concat(new byte[] { 0 }).ToArray(), writable: false);
+                    await Assert.ThrowsAsync<InvalidDataException>(() => service.StageChunkAsync(draft.Intent, first, overlong, login.Token));
+                    byte[] different = firstBody.ToArray();
+                    different[^1] ^= 1;
+                    using var mismatched = new MemoryStream(different, writable: false);
+                    await Assert.ThrowsAsync<InvalidDataException>(() => service.StageChunkAsync(draft.Intent, first, mismatched, login.Token));
+                    using var unchanged = new MemoryStream(firstBody, writable: false);
+                    await Assert.ThrowsAsync<InvalidDataException>(() => service.StageChunkAsync(draft.Intent, 0, unchanged, login.Token));
+                    Assert.Equal(0, unchanged.Position);
+                    using var stream = new FragmentedCiphertext(firstBody);
+                    await service.StageChunkAsync(draft.Intent, first, stream, login.Token);
+                    Assert.Equal(firstBody.Length, stream.Consumed);
+                    Assert.True(stream.ReadCalls > 1);
+                }
+                var firstKeys = (await storage.ListAsync()).OrderBy(k => k, StringComparer.Ordinal).ToArray();
+                await using (var incomplete = Open())
+                {
+                    var service = new V8DeltaCommittedStore(incomplete, storage, pin);
+                    await Assert.ThrowsAsync<IOException>(() => service.FinalizeAsync(draft.Intent, login.Token));
+                    Assert.NotNull(await new V8SequentialCommittedReadService(incomplete).DescribeNamedOwnAsync(request.Target, pin));
+                    Assert.Null(await service.DescribeOwnAsync(draft.Intent.Target));
+                }
+                await using (var resume = Open())
+                {
+                    var service = new V8DeltaCommittedStore(resume, storage, pin);
+                    using var duplicate = new MemoryStream(firstBody, writable: false);
+                    await service.StageChunkAsync(draft.Intent, first, duplicate, login.Token);
+                    Assert.Equal(firstKeys, (await storage.ListAsync()).OrderBy(k => k, StringComparer.Ordinal));
+                }
+                foreach (int ordinal in changed.Skip(1))
+                {
+                    await using var stage = Open();
+                    using var stream = new MemoryStream(draft.ChangedCiphertext[ordinal], writable: false);
+                    await new V8DeltaCommittedStore(stage, storage, pin).StageChunkAsync(draft.Intent, ordinal, stream, login.Token);
+                }
+
                 // Abort the final transaction after all immutable objects have
                 // been staged. Its admission is retained, but no descriptor,
                 // visible generation, revision increment or receipt may leak.
                 var failFinalize = new RejectDeltaFinalize();
                 await using (var failing = Open(interceptor: failFinalize))
                     await Assert.ThrowsAsync<DoNotCommitFixture>(() =>
-                        new V8DeltaCommittedStore(failing, storage, pin).StageAndPublishAsync(draft, login.Token));
+                        new V8DeltaCommittedStore(failing, storage, pin).FinalizeAsync(draft.Intent, login.Token));
                 await using (var beforeCommit = Open())
                 {
                     Assert.Equal(2L, (await beforeCommit.V8VolumeAuthorities.AsNoTracking().SingleAsync()).CatalogRevision);
@@ -225,8 +273,8 @@ public sealed class V8SequentialCommittedStoreTests
                 await using (var retry = Open())
                 {
                     var service = new V8DeltaCommittedStore(retry, storage, pin);
-                    Assert.Equal(draft.Intent.Target, await service.StageAndPublishAsync(draft, login.Token));
-                    Assert.Equal(draft.Intent.Target, await service.StageAndPublishAsync(draft, login.Token));
+                    Assert.Equal(draft.Intent.Target, await service.FinalizeAsync(draft.Intent, login.Token));
+                    Assert.Equal(draft.Intent.Target, await service.FinalizeAsync(draft.Intent, login.Token));
                 }
                 Assert.Equal(keysBeforeRetry, (await storage.ListAsync()).OrderBy(k => k, StringComparer.Ordinal));
                 await using var committedDb = Open();
@@ -282,6 +330,7 @@ public sealed class V8SequentialCommittedStoreTests
                 Assert.Null(await new V8DeltaCommittedStore(finalPair, finalObjects, pin).DescribeOwnAsync(draft.Intent.Target));
                 await Assert.ThrowsAsync<InvalidDataException>(() => V8PairedSnapshotVerifier.VerifySignedNamespaceAsync(
                     finalPair, finalObjects, new(scope.DeploymentId, scope.VolumeId, 1, 3), pin));
+                Console.WriteLine($"V8_DELTA_{(seaweed ? "PG_SEAWEED" : "SQLITE")}_STREAM_STAGE_RESTART_FULL_SHA {Convert.ToHexString(finalSha)} BYTES={finalLength} CHANGED=14");
                 Console.WriteLine($"V8_DELTA_{(seaweed ? "PG_SEAWEED" : "SQLITE")}_ATOMIC_REPLAY_PAIRED_FULL_SHA {Convert.ToHexString(finalSha)} BYTES={finalLength} REUSED=4 CHANGED=14 PRIOR_G2_VERIFIED");
             }
             else if (named)
@@ -726,6 +775,32 @@ public sealed class V8SequentialCommittedStoreTests
             var store = new V8SequentialCommittedStore(db, owner, enableSecondNamedReplacement, enableBoundedNamedHistory);
             return named ? store.PublishNamedReplacementAsync(intent, ct) : store.PublishUnnamedReplacementAsync(intent, ct);
         }
+    }
+
+    // Models partial network reads with no seek or length support.
+    private sealed class FragmentedCiphertext(byte[] bytes) : Stream
+    {
+        public int Consumed { get; private set; }
+        public int ReadCalls { get; private set; }
+        public override bool CanRead => true;
+        public override bool CanSeek => false;
+        public override bool CanWrite => false;
+        public override long Length => throw new NotSupportedException();
+        public override long Position { get => throw new NotSupportedException(); set => throw new NotSupportedException(); }
+        public override int Read(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+        public override ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            ReadCalls++;
+            int n = Math.Min(4096, Math.Min(buffer.Length, bytes.Length - Consumed));
+            bytes.AsSpan(Consumed, n).CopyTo(buffer.Span);
+            Consumed += n;
+            return ValueTask.FromResult(n);
+        }
+        public override void Flush() => throw new NotSupportedException();
+        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+        public override void SetLength(long value) => throw new NotSupportedException();
+        public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
     }
 
     private sealed class GeneratedBytes(long length, byte seed = 11) : Stream

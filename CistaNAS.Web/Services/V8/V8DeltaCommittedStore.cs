@@ -63,50 +63,118 @@ internal sealed class V8DeltaCommittedStore(AppDbContext db, IStorageProvider st
         var admitted = await ReserveAsync(intent, digest, ct);
         if (admitted.Committed) return intent.Target;
 
-        // No provider or filesystem I/O is performed under the authority lock.
+        // Legacy bounded in-process caller stays compatible. The same immutable
+        // staging and publication primitives also support individual chunk requests.
+        foreach (var plan in changed)
+        {
+            ct.ThrowIfCancellationRequested();
+            byte[] body = supplied.ChangedCiphertext[plan.Ordinal].ToArray();
+            try { await StageVerifiedBodyAsync(admitted, plan.Ordinal, body, ct); }
+            finally { CryptographicOperations.ZeroMemory(body); }
+        }
+
+        await VerifyAllAndPublishAsync(intent, digest, admitted, ct);
+        return intent.Target;
+    }
+
+    /// <summary>Durably binds the signed intent before any external object I/O.
+    /// A process restart needs only the same intent and operation ID.</summary>
+    internal async Task BeginAsync(V8DeltaIntent supplied, CancellationToken ct = default)
+    {
+        if (!storage.SupportsImmutableCreate) throw new NotSupportedException("Immutable staging is required.");
+        var intent = Snapshot(supplied);
+        _ = await ReserveAsync(intent, Digest(intent), ct);
+    }
+
+    /// <summary>Accepts precisely one reserved changed ciphertext body. The
+    /// caller owns the stream; the store holds at most one bounded chunk plus
+    /// bounded verification readback, never the complete upload.</summary>
+    internal async Task StageChunkAsync(V8DeltaIntent supplied, int ordinal, Stream source,
+        CancellationToken ct = default)
+    {
+        ArgumentNullException.ThrowIfNull(source);
+        if (!storage.SupportsImmutableCreate) throw new NotSupportedException("Immutable staging is required.");
+        var intent = Snapshot(supplied);
+        if (ordinal < 0 || ordinal >= intent.Chunks.Count || !intent.Chunks[ordinal].Changed)
+            throw new InvalidDataException("The ordinal is not a reserved changed chunk.");
+        // Reserve also validates the current authority and exact intent before
+        // reading a potentially slow source. No SQL transaction spans this read.
+        var admitted = await ReserveAsync(intent, Digest(intent), ct);
+        var plan = intent.Chunks[ordinal];
+        byte[] body = new byte[plan.CiphertextLength];
+        byte[] extra = new byte[1];
+        try
+        {
+            await source.ReadExactlyAsync(body.AsMemory(), ct);
+            if (await source.ReadAsync(extra.AsMemory(), ct) != 0 || !MatchesHash(body, plan.CiphertextSha256))
+                throw new InvalidDataException("The streamed body does not match the reserved length and hash.");
+            if (!admitted.Committed) await StageVerifiedBodyAsync(admitted, ordinal, body, ct);
+        }
+        finally
+        {
+            CryptographicOperations.ZeroMemory(body);
+            CryptographicOperations.ZeroMemory(extra);
+        }
+    }
+
+    /// <summary>Verify every exact immutable object, including reused chunks,
+    /// before short publication. A missing chunk never publishes a descriptor.</summary>
+    internal async Task<V8PinnedReadScope> FinalizeAsync(V8DeltaIntent supplied, CancellationToken ct = default)
+    {
+        if (!storage.SupportsImmutableCreate) throw new NotSupportedException("Immutable staging is required.");
+        var intent = Snapshot(supplied);
+        var digest = Digest(intent);
+        var admitted = await ReserveAsync(intent, digest, ct);
+        if (!admitted.Committed) await VerifyAllAndPublishAsync(intent, digest, admitted, ct);
+        return intent.Target;
+    }
+
+    private async Task StageVerifiedBodyAsync(Reserved admitted, int ordinal, byte[] body, CancellationToken ct)
+    {
+        var row = admitted.Objects[ordinal];
+        if (body.Length != row.Length || !MatchesHash(body, row.Sha256))
+            throw new InvalidDataException("Changed ciphertext did not match its reserved bytes.");
+        if (ordinal == 0) await VerifyPreservedSaltAsync(admitted, body, ct);
+        using var source = new MemoryStream(body, writable: false);
+        try { _ = await storage.TryCreateImmutableAsync(row.Key, source, ct); }
+        catch (Exception ex) when (!ct.IsCancellationRequested && ex is IOException or HttpRequestException or AmazonS3Exception)
+        {
+            // Exact immutable readback is the only acknowledgement after an
+            // uncertain provider write.
+        }
+        byte[] readback = await ReadVerifiedAsync(row, ct);
+        CryptographicOperations.ZeroMemory(readback);
+    }
+
+    private async Task VerifyPreservedSaltAsync(Reserved admitted, byte[] body, CancellationToken ct)
+    {
+        var before = admitted.Baseline.Objects[0];
+        byte[] oldFirst = await ReadVerifiedAsync(
+            new(0, 0, before.CiphertextLength, before.CiphertextSha256,
+                V8SequentialStagingService.ObjectKey(admitted.Baseline.Reservation, 0)), ct);
+        try
+        {
+            if (!CryptographicOperations.FixedTimeEquals(oldFirst.AsSpan(0, E2eeCrypto.SaltSize),
+                    body.AsSpan(0, E2eeCrypto.SaltSize)))
+                throw new InvalidDataException("A differential replacement must preserve the baseline file salt.");
+        }
+        finally { CryptographicOperations.ZeroMemory(oldFirst); }
+    }
+
+    private async Task VerifyAllAndPublishAsync(V8DeltaIntent intent, byte[] digest, Reserved admitted, CancellationToken ct)
+    {
         foreach (var row in admitted.Objects)
         {
             ct.ThrowIfCancellationRequested();
-            var plan = intent.Chunks[row.Ordinal];
-            if (plan.Changed)
-            {
-                byte[] body = supplied.ChangedCiphertext[row.Ordinal].ToArray();
-                try
-                {
-                    if (body.Length != row.Length || !MatchesHash(body, row.Sha256))
-                        throw new InvalidDataException("Changed ciphertext did not match its reserved bytes.");
-                    if (row.Ordinal == 0)
-                    {
-                        var before = admitted.Baseline.Objects[0];
-                        byte[] oldFirst = await ReadVerifiedAsync(
-                            new(0, 0, before.CiphertextLength, before.CiphertextSha256,
-                                V8SequentialStagingService.ObjectKey(admitted.Baseline.Reservation, 0)), ct);
-                        try
-                        {
-                            if (!CryptographicOperations.FixedTimeEquals(oldFirst.AsSpan(0, E2eeCrypto.SaltSize),
-                                    body.AsSpan(0, E2eeCrypto.SaltSize)))
-                                throw new InvalidDataException("A differential replacement must preserve the baseline file salt.");
-                        }
-                        finally { CryptographicOperations.ZeroMemory(oldFirst); }
-                    }
-                    using var source = new MemoryStream(body, writable: false);
-                    try { _ = await storage.TryCreateImmutableAsync(row.Key, source, ct); }
-                    catch (Exception ex) when (!ct.IsCancellationRequested && ex is IOException or HttpRequestException or AmazonS3Exception)
-                    {
-                        // The following exact immutable readback is the only
-                        // way an uncertain provider write can be acknowledged.
-                    }
-                }
-                finally { CryptographicOperations.ZeroMemory(body); }
-            }
-            // Includes every unchanged object: never publish a reference which
-            // did not exist with the exact retained hash and length.
             byte[] verified = await ReadVerifiedAsync(row, ct);
-            CryptographicOperations.ZeroMemory(verified);
+            try
+            {
+                if (row.Ordinal == 0 && intent.Chunks[0].Changed)
+                    await VerifyPreservedSaltAsync(admitted, verified, ct);
+            }
+            finally { CryptographicOperations.ZeroMemory(verified); }
         }
-
         await PublishAsync(intent, digest, ct);
-        return intent.Target;
     }
 
     private sealed record Reserved(bool Committed, V8SequentialCommitIntent Baseline, V8DeltaObject[] Objects);
