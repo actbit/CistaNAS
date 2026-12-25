@@ -295,16 +295,26 @@ internal static class ServerVolumeCanonicalPairVerifier
         if (ReferenceEquals(x, y)) return false;
         if (a.Database.IsSqlite())
         {
-            if (!Path.IsPathFullyQualified(x.DataSource) || !Path.IsPathFullyQualified(y.DataSource)
-                || !File.Exists(x.DataSource) || !File.Exists(y.DataSource)
-                || new FileInfo(x.DataSource).LinkTarget is not null || new FileInfo(y.DataSource).LinkTarget is not null)
+            string? xPath = SqliteFilePath(x.DataSource), yPath = SqliteFilePath(y.DataSource);
+            if (xPath is null || yPath is null || !File.Exists(xPath) || !File.Exists(yPath)
+                || new FileInfo(xPath).LinkTarget is not null || new FileInfo(yPath).LinkTarget is not null)
                 return false;
-            return !string.Equals(Path.GetFullPath(x.DataSource), Path.GetFullPath(y.DataSource),
+            return !string.Equals(Path.GetFullPath(xPath), Path.GetFullPath(yPath),
                 OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal);
         }
         return a.Database.ProviderName == "Npgsql.EntityFrameworkCore.PostgreSQL"
             && !string.IsNullOrWhiteSpace(x.Database) && !string.IsNullOrWhiteSpace(y.Database)
             && !string.Equals(x.Database, y.Database, StringComparison.Ordinal);
+    }
+
+    private static string? SqliteFilePath(string value)
+    {
+        if (Path.IsPathFullyQualified(value)) return value;
+        // The offline operator constructs only this immutable file URI from
+        // an absolute verified path. Do not accept arbitrary query modes.
+        return Uri.TryCreate(value, UriKind.Absolute, out var uri) && uri.IsFile
+            && uri.Query == "?immutable=1" && string.IsNullOrEmpty(uri.Fragment)
+            && Path.IsPathFullyQualified(uri.LocalPath) ? uri.LocalPath : null;
     }
 
     private sealed class BoundedHeaderStream : MemoryStream

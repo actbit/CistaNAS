@@ -62,6 +62,12 @@ var cista = builder.Configuration.GetSection(CistaNasOptions.SectionName)
     .Get<CistaNasOptions>() ?? new CistaNasOptions();
 
 
+// Refuse invalid or overlapping stopped candidate configurations before
+// creating storage providers, initializing any DB, or preparing another profile.
+bool canonicalCandidate = builder.Configuration[ServerVolumeCanonicalOperatorCommand.CommandKey] is not null;
+if (canonicalCandidate)
+    ServerVolumeCanonicalOperatorCommand.ValidateConfiguration(builder.Configuration, cista);
+
 // This distinct profile has no legacy data lifecycle, hosted writers or mutation routes.
 await using var pairedOwner = await V8DedicatedOwnerPair.TryPrepareAsync(builder.Configuration, cista);
 if (pairedOwner is not null)
@@ -383,6 +389,18 @@ using (var initScope = app.Services.CreateAsyncScope())
     var dbOpts = initScope.ServiceProvider.GetRequiredService<IOptions<CistaNasOptions>>().Value;
     var db = initScope.ServiceProvider.GetRequiredService<AppDbContext>();
 
+    // The explicit stopped command must not implicitly migrate either pair.
+    // The independently prepared DB copies must already have the current schema.
+    if (canonicalCandidate)
+    {
+        if (initScope.ServiceProvider.GetService<CloudSqliteSync>() is not null)
+            throw new InvalidOperationException("Canonical stopped import requires local SQLite or PostgreSQL.");
+        await ServerVolumeCanonicalOperatorCommand.RunAsync(builder.Configuration, db,
+            initScope.ServiceProvider.GetRequiredService<IStorageProvider>(),
+            app.Services.GetRequiredService<IServiceScopeFactory>(), CancellationToken.None);
+        return;
+    }
+
     // オブジェクトストレージ上の SQLite: 起動時にダウンロード（マイグレーションの前）
     var cloudSync = initScope.ServiceProvider.GetService<CloudSqliteSync>();
     if (cloudSync is not null && builder.Configuration["e2ee-catalog-shadow-import"] is not null)
@@ -404,15 +422,6 @@ using (var initScope = app.Services.CreateAsyncScope())
     // EnsureCreated 由来のレガシー DB は InitialCreate をベースライン登録してから差分を適用
     var dbLogger = initScope.ServiceProvider.GetRequiredService<ILoggerFactory>().CreateLogger("DatabaseInitializer");
     await DatabaseInitializer.InitializeAsync(db, dbLogger);
-    if (builder.Configuration[ServerVolumeCanonicalOperatorCommand.CommandKey] is not null)
-    {
-        if (cloudSync is not null)
-            throw new InvalidOperationException("Canonical stopped import requires an independently restored local SQLite or PostgreSQL database.");
-        await ServerVolumeCanonicalOperatorCommand.RunAsync(builder.Configuration, db,
-            initScope.ServiceProvider.GetRequiredService<IStorageProvider>(),
-            app.Services.GetRequiredService<IServiceScopeFactory>(), CancellationToken.None);
-        return;
-    }
     // Until canonical lifecycle activation is qualified, never serve old
     // volume.json credentials from a DB that has canonical history.
     await ServerVolumePasswordWrapLifecycle.RequireOrdinaryStartupEmptyAsync(db, CancellationToken.None);

@@ -57,6 +57,12 @@ public sealed class ServerVolumeCanonicalOperatorCommandTests
             var refused = await RunAsync("import", confirmed: false);
             Assert.NotEqual(0, refused.ExitCode);
             Assert.Contains("explicit operator confirmation", refused.Text);
+            var sameRoot = await RunAsync("import", confirmed: true, configuredRoot: root);
+            Assert.NotEqual(0, sameRoot.ExitCode);
+            Assert.Contains("independent and non-overlapping", sameRoot.Text);
+            var sameDb = await RunAsync("import", confirmed: true, configuredDb: Path.Combine(root, "test.db"));
+            Assert.NotEqual(0, sameDb.ExitCode);
+            Assert.Contains("candidate DB overlaps", sameDb.Text);
             var verified = await RunAsync("verify", confirmed: true);
             Assert.Equal(0, verified.ExitCode);
             Assert.Contains("CANONICAL_WRAP_OPERATOR_VERIFIED VOLUMES=1", verified.Text);
@@ -93,7 +99,7 @@ public sealed class ServerVolumeCanonicalOperatorCommandTests
                 }
                 await volumes.LockAsync(volume, user);
             }
-            Console.WriteLine("CANONICAL_WRAP_ACTUAL_PROGRAM_CANDIDATE STOP_REQUIRED VERIFY IMPORT OLD_SOURCE_UNCHANGED FULL_SHA ORDINARY_REFUSED");
+            Console.WriteLine("CANONICAL_WRAP_ACTUAL_PROGRAM_CANDIDATE STOP_REQUIRED VERIFY IMPORT OLD_SOURCE_UNCHANGED FULL_SHA ORDINARY_REFUSED ALIASED_ROOT_DB_REFUSED");
         }
         finally
         {
@@ -101,7 +107,8 @@ public sealed class ServerVolumeCanonicalOperatorCommandTests
             Directory.Delete(root, true);
         }
 
-        async Task<(int ExitCode, string Text)> RunAsync(string? command, bool confirmed)
+        async Task<(int ExitCode, string Text)> RunAsync(string? command, bool confirmed,
+            string? configuredRoot = null, string? configuredDb = null)
         {
             var start = new ProcessStartInfo("dotnet")
             {
@@ -118,9 +125,9 @@ public sealed class ServerVolumeCanonicalOperatorCommandTests
             }
             start.Environment["ASPNETCORE_URLS"] = "http://127.0.0.1:0";
             start.Environment["CistaNas__Network__SchemeMode"] = "http";
-            start.Environment["CistaNas__DataRoot"] = candidate;
+            start.Environment["CistaNas__DataRoot"] = configuredRoot ?? candidate;
             start.Environment["CistaNas__Database__Provider"] = "sqlite";
-            start.Environment["CistaNas__Database__ConnectionString"] = Path.Combine(candidate, "test.db");
+            start.Environment["CistaNas__Database__ConnectionString"] = configuredDb ?? Path.Combine(configuredRoot ?? candidate, "test.db");
             start.Environment["CistaNas__Storage__Provider"] = "local";
             start.Environment["CistaNas__Backup__Enabled"] = "false";
             start.Environment["CistaNas__Jwt__SigningKey"] = Convert.ToBase64String(RandomNumberGenerator.GetBytes(48));

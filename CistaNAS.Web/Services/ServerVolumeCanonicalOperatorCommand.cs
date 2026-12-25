@@ -1,5 +1,6 @@
 using System.Text.Json;
 using CistaNAS.Web.Storage;
+using CistaNAS.Web.Configuration;
 using Microsoft.Data.Sqlite;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Configuration;
@@ -14,6 +15,45 @@ namespace CistaNAS.Web.Identity;
 internal static class ServerVolumeCanonicalOperatorCommand
 {
     internal const string CommandKey = "canonical-wrap-candidate-command";
+
+    internal static void ValidateConfiguration(IConfiguration configuration, CistaNasOptions candidate)
+    {
+        string command = configuration[CommandKey] ?? "";
+        if (command is not ("verify" or "import")
+            || !bool.TryParse(configuration["canonical-wrap-confirm-stopped-retained"], out bool stopped) || !stopped)
+            throw new InvalidOperationException("Use verify or import with explicit operator confirmation of stopped writers and retained prior pair.");
+        if (configuration.GetSection("PrivateV8OwnerPair").Exists())
+            throw new InvalidOperationException("The stopped canonical command is exclusive of the dedicated V8 profile.");
+        string priorRoot = RequireDirectory(configuration["canonical-wrap-prior-storage-root"]);
+        string candidateRoot = RequireDirectory(candidate.DataRoot);
+        RequireDisjoint(priorRoot, candidateRoot);
+        string provider = configuration["canonical-wrap-prior-provider"] ?? "";
+        string priorConnection = configuration["canonical-wrap-prior-connection"]
+            ?? throw new InvalidOperationException("An independent retained database connection is required.");
+        if (candidate.Storage.Provider.ToLowerInvariant() is not ("local" or "s3"))
+            throw new InvalidOperationException("Only independently prepared local or S3-compatible candidate storage is supported.");
+        if (provider != candidate.Database.Provider.ToLowerInvariant())
+            throw new InvalidOperationException("The candidate and prior DB providers must match.");
+        if (provider == "sqlite")
+        {
+            string sourceFile = RequireFile(new SqliteConnectionStringBuilder(priorConnection).DataSource);
+            string candidateFile = RequireFile(candidate.Database.ConnectionString
+                ?? Path.Combine(candidateRoot, "cista.db"));
+            if (SamePath(sourceFile, candidateFile) || IsWithin(sourceFile, candidateRoot)
+                || IsWithin(candidateFile, priorRoot))
+                throw new InvalidOperationException("The candidate DB overlaps the retained source.");
+        }
+        else if (provider == "postgresql")
+        {
+            var source = new NpgsqlConnectionStringBuilder(priorConnection);
+            var target = new NpgsqlConnectionStringBuilder(candidate.Database.ConnectionString
+                ?? throw new InvalidOperationException("An independent candidate connection is required."));
+            if (string.IsNullOrWhiteSpace(source.Database) || string.IsNullOrWhiteSpace(target.Database)
+                || string.Equals(source.Database, target.Database, StringComparison.Ordinal))
+                throw new InvalidOperationException("Explicit distinct retained and candidate database names are required.");
+        }
+        else throw new InvalidOperationException("The retained DB provider must be sqlite or postgresql.");
+    }
 
     internal static async Task RunAsync(IConfiguration configuration, AppDbContext candidateDb,
         IStorageProvider candidateStorage, IServiceScopeFactory candidateScopes, CancellationToken ct)
@@ -49,7 +89,13 @@ internal static class ServerVolumeCanonicalOperatorCommand
             string candidateFile = RequireFile(candidateDb.Database.GetDbConnection().DataSource);
             if (IsWithin(candidateFile, priorRoot) || SamePath(candidateFile, sourceDb))
                 throw new InvalidOperationException("The candidate DB overlaps the retained source.");
-            prior.DataSource = sourceDb;
+            // ReadOnly alone may still create SQLite WAL/shm files. Use a
+            // stopped, fully checkpointed immutable backup with no sidecars.
+            // Refuse rather than ignore any potentially uncheckpointed journal.
+            if (File.Exists(sourceDb + "-wal") || File.Exists(sourceDb + "-shm")
+                || File.Exists(sourceDb + "-journal"))
+                throw new InvalidOperationException("The retained SQLite backup must be stopped and checkpointed with no journal sidecars.");
+            prior.DataSource = new Uri(sourceDb).AbsoluteUri + "?immutable=1";
             prior.Mode = SqliteOpenMode.ReadOnly;
             prior.Pooling = false;
             options.UseSqlite(prior.ConnectionString, m => m.MigrationsAssembly("CistaNAS.Web.Migrations.Sqlite"));
@@ -69,7 +115,11 @@ internal static class ServerVolumeCanonicalOperatorCommand
         else throw new InvalidOperationException("The retained DB provider must be sqlite or postgresql.");
 
         await using var priorDb = new AppDbContext(options.Options);
-        // No migration or initialization is ever applied to the retained DB.
+        // No migration or initialization is ever applied to either DB by
+        // this command. Require separately prepared current-schema copies.
+        if ((await priorDb.Database.GetPendingMigrationsAsync(ct)).Any()
+            || (await candidateDb.Database.GetPendingMigrationsAsync(ct)).Any())
+            throw new InvalidOperationException("Both independent verification copies must already have the current database schema.");
         var source = new ReadOnlyStorage(new LocalStorageProvider(priorRoot));
         if (command == "verify")
         {
