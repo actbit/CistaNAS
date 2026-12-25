@@ -31,6 +31,12 @@ public sealed class AutoBackupService : BackgroundService
     {
         internal V8PairRequiredException() : base(V8PairRequiredMessage) { }
     }
+    private const string CanonicalWrapPairRequiredMessage =
+        "サーバー暗号化の鍵管理には停止状態で検証したDB・ボリュームのペアが必要です。通常バックアップは未完了です。";
+    private sealed class CanonicalWrapPairRequiredException : InvalidOperationException
+    {
+        internal CanonicalWrapPairRequiredException() : base(CanonicalWrapPairRequiredMessage) { }
+    }
     private static readonly JsonSerializerOptions JsonOptions = new() { WriteIndented = true };
 
     private readonly IStorageProvider _storage;
@@ -136,7 +142,12 @@ public sealed class AutoBackupService : BackgroundService
             }
             catch (Exception error)
             {
-                SetFailure(DateTimeOffset.UtcNow, error is V8PairRequiredException ? V8PairRequiredMessage : null);
+                SetFailure(DateTimeOffset.UtcNow, error switch
+                {
+                    V8PairRequiredException => V8PairRequiredMessage,
+                    CanonicalWrapPairRequiredException => CanonicalWrapPairRequiredMessage,
+                    _ => null
+                });
                 throw;
             }
         }
@@ -227,6 +238,7 @@ public sealed class AutoBackupService : BackgroundService
             // to publish or prune when either reference authority or ciphertext
             // exists, even for IncludeDatabase=false or an orphan/pending save.
             await RequireNoUnpairedV8Async(blobs, ct);
+            await RequireNoUnpairedServerVolumeWrapsAsync(ct);
             if (blobs.Any(path => NormalizeBlobPath(path).EndsWith("/" + E2eeCatalogDbCutover.MarkerName,
                     StringComparison.Ordinal)))
                 throw new InvalidOperationException("A DB E2EE catalog requires a verified database/object backup pair.");
@@ -340,6 +352,18 @@ public sealed class AutoBackupService : BackgroundService
         // This is a fail-closed ordinary-backup guard, NOT a live writer fence.
         // A future V8 backup must establish independent paired verification and
         // all-writer quiescence instead of relying on this point-in-time check.
+    }
+
+    // The ordinary backup does not prove a matching canonical wrap DB/storage cut.
+    // Even an orphan record or a marker with no corresponding object must block it.
+    private async Task RequireNoUnpairedServerVolumeWrapsAsync(CancellationToken ct)
+    {
+        if (_scopeFactory is null) return;
+        await using var scope = _scopeFactory.CreateAsyncScope();
+        var db = scope.ServiceProvider.GetService<AppDbContext>();
+        if (db is not null && (await db.Set<ServerVolumePasswordWrapImportMarker>().AsNoTracking().AnyAsync(ct)
+            || await db.Set<ServerVolumePasswordWrapRecord>().AsNoTracking().AnyAsync(ct)))
+            throw new CanonicalWrapPairRequiredException();
     }
 
     private async Task<BackupFileEntry?> CreateLocalDatabaseSnapshotAsync(

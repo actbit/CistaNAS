@@ -560,6 +560,10 @@ jobs:
           grep -E 'V8_STOPPED_CREDIT_SAVED_SQLITE BYTES=1048613 FULL_SHA=[0-9A-F]{64} REVISION=5' artifacts/test-results/storage.trx
           grep -F 'V8_ABSENCE_MIGRATION_UPGRADE_PG RETAINED_ADMISSION_V1' artifacts/test-results/stopped-inventory-pg.trx
           grep -F 'V8_ABSENCE_MIGRATION_UPGRADE_SQLITE RETAINED_ADMISSION_V1' artifacts/test-results/storage.trx
+          dotnet test CistaNAS.StorageTests/CistaNAS.StorageTests.csproj --no-build \
+            --filter "FullyQualifiedName=CistaNAS.StorageTests.ServerVolumePasswordPublisherTests.PostgreSqlCurrentSchemaAndAtomicPublication" \
+            --logger 'console;verbosity=normal' --logger 'trx;LogFileName=canonical-wrap-pg.trx' --results-directory artifacts/test-results
+          grep -F 'CANONICAL_WRAP_PG_CURRENT_SCHEMA_ATOMIC_PUBLICATION' artifacts/test-results/canonical-wrap-pg.trx
       - name: Verify stopped multi-volume PostgreSQL and SeaweedFS pair
         shell: bash
         run: |
@@ -621,7 +625,7 @@ jobs:
         if: success()
         shell: pwsh
         run: |
-          foreach ($file in @('storage.trx', 'seaweedfs.trx', 'stopped-inventory-pg.trx', 'multi-pg-seaweed.trx', 'sequential-pg.trx', 'sequential-pg-seaweed.trx')) {
+          foreach ($file in @('storage.trx', 'seaweedfs.trx', 'stopped-inventory-pg.trx', 'multi-pg-seaweed.trx', 'sequential-pg.trx', 'sequential-pg-seaweed.trx', 'canonical-wrap-pg.trx')) {
             [xml]$results = Get-Content "artifacts/test-results/$file"
             $counters = $results.TestRun.ResultSummary.Counters
             if ([int]$counters.executed -le 0 -or [int]$counters.notExecuted -gt 0) {

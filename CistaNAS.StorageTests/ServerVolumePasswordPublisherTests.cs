@@ -11,13 +11,47 @@ using Microsoft.EntityFrameworkCore.Infrastructure;
 using Microsoft.EntityFrameworkCore.Migrations;
 using Microsoft.Extensions.DependencyInjection;
 using Xunit;
+using Npgsql;
 
 namespace CistaNAS.StorageTests;
 
 public sealed class ServerVolumePasswordPublisherTests
 {
     [Fact]
-    public async Task PublicationRejectsStaleOrIncompleteInputAndRollsBackIdentityAndAllRows()
+    public Task PublicationRejectsStaleOrIncompleteInputAndRollsBackIdentityAndAllRows()
+        => VerifyPublicationAsync(null);
+
+    [Fact]
+    public async Task PostgreSqlCurrentSchemaAndAtomicPublication()
+    {
+        string? connection = Environment.GetEnvironmentVariable("CISTANAS_QA_PAIRED_PG");
+        if (connection is null) return; // explicitly required by the disposable container CI step
+        var source = new NpgsqlConnectionStringBuilder(connection);
+        Assert.Equal("127.0.0.1", source.Host);
+        Assert.Equal("fixture", source.Username);
+        Assert.Equal("backup_src", source.Database);
+        source.Pooling = false;
+        string database = "wrap_fixture_" + Guid.NewGuid().ToString("N");
+        var admin = new NpgsqlConnectionStringBuilder(source.ConnectionString) { Database = "postgres" };
+        await using var control = new NpgsqlConnection(admin.ConnectionString);
+        await control.OpenAsync();
+        // Only this generated, disposable fixture DB is created/dropped.
+        await using (var create = new NpgsqlCommand($"CREATE DATABASE {database}", control))
+            await create.ExecuteNonQueryAsync();
+        try
+        {
+            source.Database = database;
+            await VerifyPublicationAsync(source.ConnectionString);
+            Console.WriteLine("CANONICAL_WRAP_PG_CURRENT_SCHEMA_ATOMIC_PUBLICATION");
+        }
+        finally
+        {
+            await using var drop = new NpgsqlCommand($"DROP DATABASE {database}", control);
+            await drop.ExecuteNonQueryAsync();
+        }
+    }
+
+    private static async Task VerifyPublicationAsync(string? postgres)
     {
         var root = Directory.CreateTempSubdirectory("cista-wrap-publish-");
         try
@@ -29,9 +63,15 @@ public sealed class ServerVolumePasswordPublisherTests
             const string newPassword = "Fixture-only-new9!";
             var failure = new RejectCommit();
             var services = new ServiceCollection().AddLogging();
-            services.AddDbContext<AppDbContext>(db => db.UseSqlite(
-                $"Data Source={Path.Combine(root.FullName, "atomic.db")};Pooling=False",
-                cfg => cfg.MigrationsAssembly("CistaNAS.Web.Migrations.Sqlite")).AddInterceptors(failure));
+            services.AddDbContext<AppDbContext>(db =>
+            {
+                if (postgres is null)
+                    db.UseSqlite($"Data Source={Path.Combine(root.FullName, "atomic.db")};Pooling=False",
+                        cfg => cfg.MigrationsAssembly("CistaNAS.Web.Migrations.Sqlite"));
+                else
+                    db.UseNpgsql(postgres, cfg => cfg.MigrationsAssembly("CistaNAS.Web.Migrations.PostgreSql"));
+                db.AddInterceptors(failure);
+            });
             services.AddIdentityCore<ApplicationUser>().AddEntityFrameworkStores<AppDbContext>();
             await using var container = services.BuildServiceProvider();
             var publisher = new ServerVolumePasswordPublisher(container.GetRequiredService<IServiceScopeFactory>());
@@ -45,11 +85,12 @@ public sealed class ServerVolumePasswordPublisherTests
                 var migrator = db.GetService<IMigrator>();
                 // Upgrade the actual last merged V8 schema, rather than testing only
                 // a fresh database. Both new additive migrations must coexist.
-                await migrator.MigrateAsync("20261224123000_V8AdmissionOnlyCredit");
+                await migrator.MigrateAsync(postgres is null ? "20261224123000_V8AdmissionOnlyCredit" : "20261224123001_V8AdmissionOnlyCredit");
                 await db.Database.MigrateAsync();
                 Assert.False(db.Database.HasPendingModelChanges());
-                Assert.Contains("20261225040100_StoreServerVolumePasswordWraps", await db.Database.GetAppliedMigrationsAsync());
-                Assert.Contains("20261225040200_TrackServerVolumePasswordWrapImports", await db.Database.GetAppliedMigrationsAsync());
+                var applied = await db.Database.GetAppliedMigrationsAsync();
+                Assert.Contains(postgres is null ? "20261225040100_StoreServerVolumePasswordWraps" : "20261225040101_StoreServerVolumePasswordWraps", applied);
+                Assert.Contains(postgres is null ? "20261225040200_TrackServerVolumePasswordWrapImports" : "20261225040201_TrackServerVolumePasswordWrapImports", applied);
                 var identity = setup.ServiceProvider.GetRequiredService<UserManager<ApplicationUser>>();
                 var user = new ApplicationUser { UserName = username };
                 Assert.True((await identity.CreateAsync(user, oldPassword)).Succeeded);

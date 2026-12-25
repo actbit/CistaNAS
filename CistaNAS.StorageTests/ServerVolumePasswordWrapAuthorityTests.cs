@@ -61,13 +61,30 @@ public sealed class ServerVolumePasswordWrapAuthorityTests
         var masterKey = RandomNumberGenerator.GetBytes(32);
         try
         {
-            var header = new VolumeHeader { EncryptionMode = "server", Encrypted = true };
+            var header = new VolumeHeader { EncryptionMode = "server", Encrypted = true,
+                StorageMode = "chunk", OwnerUser = user, VolumeId = volume.ToString("N") };
             header.AddUserWrap(user, pass, masterKey, KdfSpec.LegacyPbkdf2(1000));
+            Assert.Null(await authority.ReadCanonicalVolumeAsync(header, default));
             await importer.ImportAsync([new ServerVolumePasswordWrapRecord
             {
                 VolumeId = volume, AccountId = account.Id, Version = Guid.NewGuid(),
                 EncodedWrap = JsonSerializer.SerializeToUtf8Bytes(header.UserKeys[user]),
             }], default);
+
+            // A crash across cutover or an older database is not a legacy fallback.
+            await Assert.ThrowsAsync<InvalidDataException>(() => authority.ReadCanonicalVolumeAsync(header, default));
+            header.ServerPasswordWrapAuthority = VolumeHeader.CanonicalServerPasswordWraps;
+            await Assert.ThrowsAsync<InvalidDataException>(() => authority.ReadCanonicalVolumeAsync(header, default));
+            header.UserKeys.Clear();
+            var canonical = Assert.IsAssignableFrom<IReadOnlyDictionary<string, VolumeHeader.UserWrappedKey>>(
+                await authority.ReadCanonicalVolumeAsync(header, default));
+            Assert.Single(canonical);
+            Assert.Empty(header.UserKeys); // do not project DB wraps back to disk
+            header.UserKeys.Add(user, canonical[user]);
+            byte[]? projected = header.UnwrapMasterKey(user, pass);
+            try { Assert.Equal(masterKey, projected); }
+            finally { if (projected is not null) CryptographicOperations.ZeroMemory(projected); }
+            header.UserKeys.Clear();
 
             var other = await authority.ReadAsync(volume, "different-id", default);
             Assert.Equal(ServerVolumePasswordWrapAuthority.Source.CanonicalMissing, other.Authority);
@@ -83,6 +100,9 @@ public sealed class ServerVolumePasswordWrapAuthorityTests
             var retired = await authority.ReadAsync(volume, account.Id, default);
             Assert.Equal(ServerVolumePasswordWrapAuthority.Source.CanonicalMissing, retired.Authority);
             Assert.Null(retired.Wrap);
+            await Assert.ThrowsAsync<InvalidDataException>(() => authority.ReadCanonicalVolumeAsync(header, default));
+            await ctx.Set<ServerVolumePasswordWrapImportMarker>().Where(row => row.VolumeId == volume).ExecuteDeleteAsync();
+            await Assert.ThrowsAsync<InvalidDataException>(() => authority.ReadCanonicalVolumeAsync(header, default));
         }
         finally { CryptographicOperations.ZeroMemory(masterKey); }
     }
