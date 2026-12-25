@@ -27,6 +27,10 @@ public sealed class ServerVolumeCanonicalOperatorCommandTests
         string boundCopy = Directory.CreateTempSubdirectory("canonical-operator-bound-copy-").FullName;
         string reboundCopy = Directory.CreateTempSubdirectory("canonical-operator-rebound-copy-").FullName;
         Dictionary<string, byte[]>? retainedRuntimeHashes = null;
+        Dictionary<string, byte[]>? crashedOriginalHashes = null, crashedRetainedHashes = null;
+        string? crashedOriginalRoot = null;
+        string crashedRetained = Directory.CreateTempSubdirectory("canonical-operator-crashed-retained-").FullName;
+        string crashedCandidate = Directory.CreateTempSubdirectory("canonical-operator-crashed-candidate-").FullName;
         byte[] original = new byte[1024 * 1024 + 37];
         new Random(105).NextBytes(original);
         try
@@ -191,7 +195,44 @@ public sealed class ServerVolumeCanonicalOperatorCommandTests
                 Assert.NotEqual(retainedState.State.StorageIdentitySha256, reboundState.State.StorageIdentitySha256);
                 Assert.Null(reboundState.State.WriterId);
                 return reboundCopy;
+            }, crashRecoveryCopy: async (crashedRoot, claim) =>
+            {
+                // The exact fixture child has exited. Never checkpoint or
+                // repair the crashed original DB or storage; copy its stopped
+                // DB and WAL together, checkpoint only an independent copy.
+                crashedOriginalRoot = crashedRoot;
+                crashedOriginalHashes = await CopyAndHashAsync(crashedRoot, crashedRetained);
+                await CheckpointCandidateAsync(crashedRetained);
+                crashedRetainedHashes = await CopyAndHashAsync(crashedRetained, crashedCandidate);
+                var refused = await RunAsync("verify-canonical", confirmed: true, configuredRoot: crashedCandidate,
+                    configuredPriorRoot: crashedRetained);
+                Assert.NotEqual(0, refused.ExitCode);
+                Assert.Contains("no admitted writer", refused.Text, StringComparison.OrdinalIgnoreCase);
+                var noTakeover = await RunAsync(null, confirmed: false, configuredRoot: crashedCandidate, canonicalServing: true);
+                Assert.NotEqual(0, noTakeover.ExitCode);
+                Assert.Contains("no admitted writer", noTakeover.Text, StringComparison.OrdinalIgnoreCase);
+                var wrong = await RunAsync("recover-crashed-candidate", confirmed: true, configuredRoot: crashedCandidate,
+                    configuredPriorRoot: crashedRetained, recoveryClaim: claim with { WriterId = Guid.NewGuid() });
+                Assert.NotEqual(0, wrong.ExitCode);
+                Assert.Contains("exact separately confirmed recovery claim", wrong.Text, StringComparison.OrdinalIgnoreCase);
+                var recovered = await RunAsync("recover-crashed-candidate", confirmed: true, configuredRoot: crashedCandidate,
+                    configuredPriorRoot: crashedRetained, recoveryClaim: claim);
+                Assert.Equal(0, recovered.ExitCode);
+                Assert.Contains("CANONICAL_WRAP_OPERATOR_RECOVERED_CRASHED_CANDIDATE", recovered.Text);
+                var oldState = await ServerVolumeCanonicalRuntimeAdmission.ReadAsync(new LocalStorageProvider(crashedRetained), default);
+                var newState = await ServerVolumeCanonicalRuntimeAdmission.ReadAsync(new LocalStorageProvider(crashedCandidate), default);
+                Assert.NotNull(oldState); Assert.NotNull(newState);
+                Assert.Equal(claim.WriterId, oldState!.State.WriterId);
+                Assert.NotEqual(claim.DeploymentId, newState!.State.DeploymentId);
+                Assert.Null(newState.State.WriterId);
+                return crashedCandidate;
             });
+            Assert.NotNull(crashedOriginalRoot);
+            Assert.NotNull(crashedOriginalHashes);
+            Assert.NotNull(crashedRetainedHashes);
+            await AssertUnchangedAsync(crashedOriginalRoot!, crashedOriginalHashes!);
+            await AssertUnchangedAsync(crashedRetained, crashedRetainedHashes!);
+            Console.WriteLine("CANONICAL_WRAP_CRASH_ORIGINAL_ALL_FILES_UNCHANGED EXACT_WRONG_CLAIM_REFUSED NO_AUTO_TAKEOVER");
             Assert.NotNull(retainedRuntimeHashes);
             Assert.Equal(retainedRuntimeHashes!.Keys.Order(StringComparer.Ordinal),
                 Directory.EnumerateFiles(candidate, "*", SearchOption.AllDirectories).Select(p => Path.GetRelativePath(candidate, p)).Order(StringComparer.Ordinal));
@@ -204,6 +245,8 @@ public sealed class ServerVolumeCanonicalOperatorCommandTests
         }
         finally
         {
+            Directory.Delete(crashedCandidate, true);
+            Directory.Delete(crashedRetained, true);
             Directory.Delete(reboundCopy, true);
             Directory.Delete(boundCopy, true);
             Directory.Delete(readyCopy, true);
@@ -211,11 +254,12 @@ public sealed class ServerVolumeCanonicalOperatorCommandTests
             Directory.Delete(root, true);
         }
 
-        async Task CheckpointCandidateAsync()
+        async Task CheckpointCandidateAsync(string? checkpointRoot = null)
         {
+            string targetRoot = checkpointRoot ?? candidate;
             using (var sqlite = new Microsoft.Data.Sqlite.SqliteConnection(
                 new Microsoft.Data.Sqlite.SqliteConnectionStringBuilder
-                { DataSource = Path.Combine(candidate, "test.db"), Pooling = false }.ConnectionString))
+                { DataSource = Path.Combine(targetRoot, "test.db"), Pooling = false }.ConnectionString))
             {
                 await sqlite.OpenAsync();
                 using var checkpoint = sqlite.CreateCommand();
@@ -224,12 +268,40 @@ public sealed class ServerVolumeCanonicalOperatorCommandTests
                 Assert.True(await result.ReadAsync());
                 Assert.Equal(0L, result.GetInt64(0));
             }
-            Assert.False(File.Exists(Path.Combine(candidate, "test.db-wal")));
-            Assert.False(File.Exists(Path.Combine(candidate, "test.db-shm")));
+            Assert.False(File.Exists(Path.Combine(targetRoot, "test.db-wal")));
+            Assert.False(File.Exists(Path.Combine(targetRoot, "test.db-shm")));
+        }
+
+        static async Task<Dictionary<string, byte[]>> CopyAndHashAsync(string sourcePath, string targetPath)
+        {
+            var hashes = new Dictionary<string, byte[]>();
+            foreach (string path in Directory.EnumerateFiles(sourcePath, "*", SearchOption.AllDirectories))
+            {
+                string relative = Path.GetRelativePath(sourcePath, path);
+                string target = Path.Combine(targetPath, relative);
+                Directory.CreateDirectory(Path.GetDirectoryName(target)!);
+                File.Copy(path, target);
+                using var input = File.OpenRead(path);
+                hashes.Add(relative, await SHA256.HashDataAsync(input));
+            }
+            return hashes;
+        }
+
+        static async Task AssertUnchangedAsync(string sourcePath, Dictionary<string, byte[]> hashes)
+        {
+            Assert.Equal(hashes.Keys.Order(StringComparer.Ordinal),
+                Directory.EnumerateFiles(sourcePath, "*", SearchOption.AllDirectories)
+                    .Select(p => Path.GetRelativePath(sourcePath, p)).Order(StringComparer.Ordinal));
+            foreach (var (relative, hash) in hashes)
+            {
+                using var input = File.OpenRead(Path.Combine(sourcePath, relative));
+                Assert.Equal(hash, await SHA256.HashDataAsync(input));
+            }
         }
 
         async Task<(int ExitCode, string Text)> RunAsync(string? command, bool confirmed,
-            string? configuredRoot = null, string? configuredDb = null, string? configuredPriorRoot = null)
+            string? configuredRoot = null, string? configuredDb = null, string? configuredPriorRoot = null,
+            ServerVolumeCanonicalPairVerifier.CrashedClaim? recoveryClaim = null, bool canonicalServing = false)
         {
             var start = new ProcessStartInfo("dotnet")
             {
@@ -244,11 +316,18 @@ public sealed class ServerVolumeCanonicalOperatorCommandTests
                 string priorPath = configuredPriorRoot ?? root;
                 start.ArgumentList.Add("--canonical-wrap-prior-storage-root=" + priorPath);
                 start.ArgumentList.Add("--canonical-wrap-prior-connection=Data Source=" + Path.Combine(priorPath, "test.db"));
+                if (recoveryClaim is not null)
+                {
+                    start.ArgumentList.Add("--canonical-wrap-recovery-deployment=" + recoveryClaim.DeploymentId.ToString("N"));
+                    start.ArgumentList.Add("--canonical-wrap-recovery-writer=" + recoveryClaim.WriterId.ToString("N"));
+                    start.ArgumentList.Add("--canonical-wrap-recovery-revision=" + recoveryClaim.Revision.ToString("N"));
+                }
             }
             start.Environment["ASPNETCORE_URLS"] = "http://127.0.0.1:0";
             start.Environment["CistaNas__Network__SchemeMode"] = "http";
             start.Environment["CistaNas__DataRoot"] = configuredRoot ?? candidate;
             start.Environment["CistaNas__Database__Provider"] = "sqlite";
+            start.Environment["CistaNas__Database__CanonicalServerPasswordWrapsEnabled"] = canonicalServing ? "true" : "false";
             start.Environment["CistaNas__Database__ConnectionString"] = configuredDb ?? Path.Combine(configuredRoot ?? candidate, "test.db");
             start.Environment["CistaNas__Storage__Provider"] = "local";
             start.Environment["CistaNas__Backup__Enabled"] = "false";

@@ -20,7 +20,13 @@ internal static class ServerVolumeCanonicalPairVerifier
     internal static Task<Report> VerifyAsync(AppDbContext sourceDb, IStorageProvider source,
         AppDbContext restoredDb, IStorageProvider restored, bool operatorConfirmedStoppedAndDrained,
         CancellationToken ct = default)
-        => VerifyCoreAsync(sourceDb, source, restoredDb, restored, operatorConfirmedStoppedAndDrained, null, ct);
+        => VerifyCoreAsync(sourceDb, source, restoredDb, restored, operatorConfirmedStoppedAndDrained, null, null, ct);
+
+    internal sealed record CrashedClaim(Guid DeploymentId, Guid WriterId, Guid Revision);
+
+    internal static Task<Report> VerifyCrashedPairAsync(AppDbContext sourceDb, IStorageProvider source,
+        AppDbContext candidateDb, IStorageProvider candidate, CrashedClaim claim, bool stoppedAndRetained, CancellationToken ct)
+        => VerifyCoreAsync(sourceDb, source, candidateDb, candidate, stoppedAndRetained, null, claim, ct);
 
     private sealed record RebindCheck(Report Prior, Guid PreviousDeployment,
         ServerVolumeCanonicalDatabaseAdmission.Binding Next);
@@ -31,11 +37,17 @@ internal static class ServerVolumeCanonicalPairVerifier
         AppDbContext candidateDb, IStorageProvider candidate, Report prior, Guid previousDeployment,
         ServerVolumeCanonicalDatabaseAdmission.Binding next, bool stoppedAndRetained, CancellationToken ct)
         => VerifyCoreAsync(sourceDb, source, candidateDb, candidate, stoppedAndRetained,
-            new RebindCheck(prior, previousDeployment, next), ct);
+            new RebindCheck(prior, previousDeployment, next), null, ct);
+
+    internal static Task<Report> VerifyRecoveredPairAsync(AppDbContext sourceDb, IStorageProvider source,
+        AppDbContext candidateDb, IStorageProvider candidate, Report prior, CrashedClaim claim,
+        ServerVolumeCanonicalDatabaseAdmission.Binding next, bool stoppedAndRetained, CancellationToken ct)
+        => VerifyCoreAsync(sourceDb, source, candidateDb, candidate, stoppedAndRetained,
+            new RebindCheck(prior, claim.DeploymentId, next), claim, ct);
 
     private static async Task<Report> VerifyCoreAsync(AppDbContext sourceDb, IStorageProvider source,
         AppDbContext restoredDb, IStorageProvider restored, bool operatorConfirmedStoppedAndDrained,
-        RebindCheck? rebind, CancellationToken ct)
+        RebindCheck? rebind, CrashedClaim? crashed, CancellationToken ct)
     {
         if (!operatorConfirmedStoppedAndDrained || !DistinctDatabase(sourceDb, restoredDb)
             || ReferenceEquals(source, restored) || string.IsNullOrWhiteSpace(source.RecoveryIdentity)
@@ -43,8 +55,11 @@ internal static class ServerVolumeCanonicalPairVerifier
             || string.Equals(source.RecoveryIdentity, restored.RecoveryIdentity, StringComparison.Ordinal))
             throw new InvalidDataException("A stopped, independently restored password authority pair is required.");
 
-        var a = await SnapshotAsync(sourceDb, ct);
-        var b = await SnapshotAsync(restoredDb, ct);
+        if (crashed is not null && (crashed.DeploymentId == Guid.Empty || crashed.WriterId == Guid.Empty || crashed.Revision == Guid.Empty))
+            throw new InvalidDataException("Explicit exact crashed claim identity is required.");
+        CrashedClaim? restoredCrashed = rebind is null ? crashed : null;
+        var a = await SnapshotAsync(sourceDb, ct, crashed);
+        var b = await SnapshotAsync(restoredDb, ct, restoredCrashed);
         string authority = Digest(a), restoredAuthority = Digest(b);
         if (rebind is null)
         {
@@ -69,8 +84,19 @@ internal static class ServerVolumeCanonicalPairVerifier
             throw new InvalidDataException("The restored server-volume set differs.");
         ValidateAuthority(a, original);
         ValidateAuthority(b, copy);
-        byte[]? sourceAdmission = await ValidateStorageAdmissionAsync(a, source, ct);
-        byte[]? restoredAdmission = await ValidateStorageAdmissionAsync(b, restored, ct);
+        if (crashed is not null && (original.Values.Any(h => h.ServerPasswordWrapAuthority != VolumeHeader.CanonicalServerPasswordWraps)
+            || copy.Values.Any(h => h.ServerPasswordWrapAuthority != VolumeHeader.CanonicalServerPasswordWraps)))
+            throw new InvalidDataException("Recovery requires complete canonical active volumes, not a legacy or unfinished cut.");
+        if (crashed is not null)
+        {
+            var sourceJournal = new CistaNAS.Web.Services.JournalService(source);
+            var restoredJournal = new CistaNAS.Web.Services.JournalService(restored);
+            foreach (string volume in original.Keys)
+                if (await sourceJournal.HasPendingAsync(volume) || await restoredJournal.HasPendingAsync(volume))
+                    throw new InvalidDataException("Crashed candidate recovery requires a committed cut with no pending volume journal.");
+        }
+        byte[]? sourceAdmission = await ValidateStorageAdmissionAsync(a, source, ct, crashed);
+        byte[]? restoredAdmission = await ValidateStorageAdmissionAsync(b, restored, ct, restoredCrashed);
         if (rebind is null ? !SameAdmission(sourceAdmission, restoredAdmission)
             : sourceAdmission is null || restoredAdmission is null)
             throw new InvalidDataException("The restored canonical storage admission differs.");
@@ -125,9 +151,9 @@ internal static class ServerVolumeCanonicalPairVerifier
         var final = await ServerHeadersAsync(source, ct);
         if (!original.Keys.Order(StringComparer.Ordinal).SequenceEqual(final.Keys.Order(StringComparer.Ordinal)))
             throw new InvalidDataException("The source volume set changed during verification.");
-        if (Digest(await SnapshotAsync(sourceDb, ct)) != authority || Digest(await SnapshotAsync(restoredDb, ct)) != restoredAuthority
-            || !SameAdmission(sourceAdmission, await ValidateStorageAdmissionAsync(a, source, ct))
-            || !SameAdmission(restoredAdmission, await ValidateStorageAdmissionAsync(b, restored, ct)))
+        if (Digest(await SnapshotAsync(sourceDb, ct, crashed)) != authority || Digest(await SnapshotAsync(restoredDb, ct, restoredCrashed)) != restoredAuthority
+            || !SameAdmission(sourceAdmission, await ValidateStorageAdmissionAsync(a, source, ct, crashed))
+            || !SameAdmission(restoredAdmission, await ValidateStorageAdmissionAsync(b, restored, ct, restoredCrashed)))
             throw new InvalidDataException("The password authority changed during verification.");
         var sourceReport = new Report(original.Count, objects, total, authority, Convert.ToHexString(setHash.GetHashAndReset()));
         var restoredReport = new Report(copy.Count, objects, restoredTotal, restoredAuthority,
@@ -251,7 +277,7 @@ internal static class ServerVolumeCanonicalPairVerifier
         string VerifiedAuthoritySha256, string VerifiedObjectSetSha256, Guid? WriterId, Guid Revision);
     private sealed record Authority(Account[] Accounts, Marker[] Markers, Wrap[] Wraps, Deployment[] Deployments);
 
-    private static async Task<Authority> SnapshotAsync(AppDbContext db, CancellationToken ct)
+    private static async Task<Authority> SnapshotAsync(AppDbContext db, CancellationToken ct, CrashedClaim? crashed = null)
     {
         // This is a stopped/drained source, including SQLite opened read-only.
         // VerifyAsync rechecks both complete authority digests after object reads.
@@ -267,11 +293,15 @@ internal static class ServerVolumeCanonicalPairVerifier
             .Take(2).Select(x => new Deployment(x.Key, x.DeploymentId, x.StorageIdentitySha256,
                 x.VerifiedAuthoritySha256, x.VerifiedObjectSetSha256, x.WriterId, x.Revision)).ToArrayAsync(ct);
         if (deployments.Length > 1 || deployments.Any(x => x.Key != ServerVolumeCanonicalDeploymentRecord.PrimaryKey
-            || x.DeploymentId == Guid.Empty || x.Revision == Guid.Empty || x.WriterId is not null
+            || x.DeploymentId == Guid.Empty || x.Revision == Guid.Empty
             || !ServerVolumeCanonicalDatabaseAdmission.IsDigest(x.StorageIdentitySha256)
             || !ServerVolumeCanonicalDatabaseAdmission.IsDigest(x.VerifiedAuthoritySha256)
             || !ServerVolumeCanonicalDatabaseAdmission.IsDigest(x.VerifiedObjectSetSha256)))
-            throw new InvalidDataException("A stopped pair requires valid canonical deployment history and no admitted writer.");
+            throw new InvalidDataException("The canonical deployment authority is malformed.");
+        if (crashed is null ? deployments.Any(x => x.WriterId is not null)
+            : deployments.Length != 1 || deployments[0].DeploymentId != crashed.DeploymentId
+                || deployments[0].WriterId != crashed.WriterId || deployments[0].Revision != crashed.Revision)
+            throw new InvalidDataException("A stopped pair requires valid canonical deployment history and no admitted writer, except the exact separately confirmed recovery claim.");
         if (accounts.Length > MaxRows || markers.Length > MaxVolumes || wraps.Length > MaxRows)
             throw new InvalidDataException("The password authority exceeds the bounded pair verifier.");
         return new(accounts.OrderBy(a => a.Id, StringComparer.Ordinal).ToArray(),
@@ -281,7 +311,7 @@ internal static class ServerVolumeCanonicalPairVerifier
     }
 
     private static async Task<byte[]?> ValidateStorageAdmissionAsync(Authority authority,
-        IStorageProvider storage, CancellationToken ct)
+        IStorageProvider storage, CancellationToken ct, CrashedClaim? crashed = null)
     {
         var marker = await ServerVolumeCanonicalRuntimeAdmission.ReadAsync(storage, ct);
         if (authority.Deployments.Length == 0)
@@ -292,7 +322,8 @@ internal static class ServerVolumeCanonicalPairVerifier
         var db = authority.Deployments.Single();
         if (marker is null || marker.State.DeploymentId != db.DeploymentId
             || marker.State.StorageIdentitySha256 != db.StorageIdentitySha256
-            || marker.State.WriterId is not null)
+            || (crashed is null ? marker.State.WriterId is not null
+                : marker.State.WriterId != crashed.WriterId || marker.State.Revision != crashed.Revision))
             throw new InvalidDataException("Canonical storage and database admissions do not match a stopped deployment.");
         return marker.Encoded;
     }

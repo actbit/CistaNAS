@@ -10,6 +10,15 @@ internal static class CanonicalStorageAdmission
     internal static bool IsSupported(IStorageProvider storage) => storage is LocalStorageProvider
         || storage is S3StorageProvider { SupportsCanonicalAdmission: true };
 
+    internal static async Task QualifyIfNeededAsync(IStorageProvider storage, bool allowCompatible, CancellationToken ct)
+    {
+        if (IsSupported(storage)) return;
+        if (allowCompatible && storage is S3StorageProvider compatible)
+            await compatible.QualifyCompatibleCanonicalAdmissionAsync(ct);
+        if (!IsSupported(storage))
+            throw new NotSupportedException("Canonical storage admission is not explicitly qualified on this provider.");
+    }
+
     internal static Task<bool> CompareExchangeAsync(IStorageProvider storage, byte[]? expected,
         byte[] replacement, CancellationToken ct)
     {

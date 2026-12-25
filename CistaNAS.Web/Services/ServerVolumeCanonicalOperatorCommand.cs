@@ -16,14 +16,21 @@ internal static class ServerVolumeCanonicalOperatorCommand
 {
     internal const string CommandKey = "canonical-wrap-candidate-command";
 
-    internal static void ValidateLocalServingConfiguration(CistaNasOptions options)
+    internal static void ValidateServingConfiguration(CistaNasOptions options)
     {
-        // First ordinary serving qualification is local object storage with
-        // a separately prepared SQLite or PostgreSQL database. Other storage
-        // providers remain disabled even when a test fixture proved CAS.
-        if (options.Storage.Provider.ToLowerInvariant() != "local"
-            || options.Database.Provider.ToLowerInvariant() is not ("sqlite" or "postgresql"))
-            throw new InvalidOperationException("Canonical ordinary serving currently requires local object storage and SQLite or PostgreSQL.");
+        string provider = options.Storage.Provider.ToLowerInvariant();
+        string db = options.Database.Provider.ToLowerInvariant();
+        if (provider is not ("local" or "s3") || db is not ("sqlite" or "postgresql")
+            || provider == "s3" && db != "postgresql")
+            throw new InvalidOperationException("Canonical ordinary serving requires local SQLite/PostgreSQL or S3-compatible storage with PostgreSQL.");
+        if (provider == "s3")
+        {
+            if (options.Volume.ChunkStorage != "auto")
+                throw new InvalidOperationException("Canonical S3 serving requires chunk storage for newly created volumes.");
+            if (!string.IsNullOrWhiteSpace(options.Storage.EndpointOverride)
+                && !options.Storage.CanonicalAdmissionCompatibleEndpointOptIn)
+                throw new InvalidOperationException("Compatible S3 canonical admission requires explicit opt-in and a live conditional probe.");
+        }
         string root = RequireDirectory(options.DataRoot);
         if (options.Storage.VolumeDataPath is { } dataPath && !SamePath(root, RequireDirectory(dataPath)))
             throw new InvalidOperationException("Canonical ordinary serving requires the verified local data root, not a separate volume data path.");
@@ -38,9 +45,9 @@ internal static class ServerVolumeCanonicalOperatorCommand
     internal static void ValidateConfiguration(IConfiguration configuration, CistaNasOptions candidate)
     {
         string command = configuration[CommandKey] ?? "";
-        if (command is not ("verify" or "import" or "verify-canonical" or "prepare-serving" or "rebind-serving-candidate")
+        if (command is not ("verify" or "import" or "verify-canonical" or "prepare-serving" or "rebind-serving-candidate" or "recover-crashed-candidate")
             || !bool.TryParse(configuration["canonical-wrap-confirm-stopped-retained"], out bool stopped) || !stopped)
-            throw new InvalidOperationException("Use verify, import, verify-canonical, prepare-serving or rebind-serving-candidate with explicit operator confirmation of stopped writers and retained prior pair.");
+            throw new InvalidOperationException("Use verify, import, verify-canonical, prepare-serving, rebind-serving-candidate or recover-crashed-candidate with explicit operator confirmation of stopped writers and retained prior pair.");
         if (configuration.GetSection("PrivateV8OwnerPair").Exists())
             throw new InvalidOperationException("The stopped canonical command is exclusive of the dedicated V8 profile.");
         string priorRoot = RequireDirectory(configuration["canonical-wrap-prior-storage-root"]);
@@ -78,9 +85,9 @@ internal static class ServerVolumeCanonicalOperatorCommand
         IStorageProvider candidateStorage, IServiceScopeFactory candidateScopes, CancellationToken ct)
     {
         string command = configuration[CommandKey] ?? "";
-        if (command is not ("verify" or "import" or "verify-canonical" or "prepare-serving" or "rebind-serving-candidate")
+        if (command is not ("verify" or "import" or "verify-canonical" or "prepare-serving" or "rebind-serving-candidate" or "recover-crashed-candidate")
             || !bool.TryParse(configuration["canonical-wrap-confirm-stopped-retained"], out bool stopped) || !stopped)
-            throw new InvalidOperationException("Use verify, import, verify-canonical, prepare-serving or rebind-serving-candidate with explicit operator confirmation of stopped writers and retained prior pair.");
+            throw new InvalidOperationException("Use verify, import, verify-canonical, prepare-serving, rebind-serving-candidate or recover-crashed-candidate with explicit operator confirmation of stopped writers and retained prior pair.");
         string priorRoot = RequireDirectory(configuration["canonical-wrap-prior-storage-root"]);
         string provider = configuration["canonical-wrap-prior-provider"] ?? "";
         string connection = configuration["canonical-wrap-prior-connection"]
@@ -140,6 +147,7 @@ internal static class ServerVolumeCanonicalOperatorCommand
             || (await candidateDb.Database.GetPendingMigrationsAsync(ct)).Any())
             throw new InvalidOperationException("Both independent verification copies must already have the current database schema.");
         var source = new ReadOnlyStorage(new LocalStorageProvider(priorRoot));
+        bool allowCompatible = configuration.GetValue<bool>("CistaNas:Storage:CanonicalAdmissionCompatibleEndpointOptIn");
         if (command is "verify" or "verify-canonical")
         {
             var report = await ServerVolumeCanonicalPairVerifier.VerifyAsync(priorDb, source,
@@ -154,16 +162,28 @@ internal static class ServerVolumeCanonicalOperatorCommand
             }
             else Console.WriteLine($"CANONICAL_WRAP_OPERATOR_VERIFIED VOLUMES={report.Volumes} OBJECTS={report.Objects} BYTES={report.Bytes} AUTHORITY={report.AuthoritySha256} OBJECT_SET={report.ObjectSetSha256}");
         }
+        else if (command == "recover-crashed-candidate")
+        {
+            if (!Guid.TryParseExact(configuration["canonical-wrap-recovery-deployment"], "N", out Guid deployment)
+                || !Guid.TryParseExact(configuration["canonical-wrap-recovery-writer"], "N", out Guid writer)
+                || !Guid.TryParseExact(configuration["canonical-wrap-recovery-revision"], "N", out Guid revision)
+                || deployment == Guid.Empty || writer == Guid.Empty || revision == Guid.Empty)
+                throw new InvalidOperationException("The exact stopped crashed deployment, writer and revision IDs are required.");
+            var claim = new ServerVolumeCanonicalPairVerifier.CrashedClaim(deployment, writer, revision);
+            var recovered = await ServerVolumeCanonicalRuntimeAdmission.RecoverCrashedCandidateAsync(priorDb, source,
+                candidateDb, candidateStorage, claim, true, ct, allowCompatible);
+            Console.WriteLine($"CANONICAL_WRAP_OPERATOR_RECOVERED_CRASHED_CANDIDATE DEPLOYMENT={recovered.Binding.DeploymentId:N} VOLUMES={recovered.Verified.Volumes} OBJECTS={recovered.Verified.Objects} SOURCE_RETAINED NO_LISTENER");
+        }
         else if (command == "rebind-serving-candidate")
         {
             var rebound = await ServerVolumeCanonicalRuntimeAdmission.RebindStoppedCandidateAsync(priorDb, source,
-                candidateDb, candidateStorage, true, ct);
+                candidateDb, candidateStorage, true, ct, allowCompatible);
             Console.WriteLine($"CANONICAL_WRAP_OPERATOR_REBOUND_CANDIDATE DEPLOYMENT={rebound.Binding.DeploymentId:N} VOLUMES={rebound.Verified.Volumes} OBJECTS={rebound.Verified.Objects} SOURCE_RETAINED NO_LISTENER");
         }
         else if (command == "prepare-serving")
         {
             var binding = await ServerVolumeCanonicalRuntimeAdmission.PrepareAsync(priorDb, source,
-                candidateDb, candidateStorage, true, ct);
+                candidateDb, candidateStorage, true, ct, allowCompatible);
             Console.WriteLine($"CANONICAL_WRAP_OPERATOR_PREPARED_SERVING DEPLOYMENT={binding.DeploymentId:N} STORAGE={binding.StorageIdentitySha256} NO_LISTENER");
         }
         else

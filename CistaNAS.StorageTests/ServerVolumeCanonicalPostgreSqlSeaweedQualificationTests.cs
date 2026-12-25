@@ -57,10 +57,11 @@ public sealed class ServerVolumeCanonicalPostgreSqlSeaweedQualificationTests
                 (root, qualified) => TestHelper.BuildTestServices(
                     storageOpts: new StorageOptions { Provider = "s3" }, storageFactory: _ => OpenSource(),
                     existingDataRoot: root, canonicalWrapReadQualification: qualified,
-                    postgresConnection: liveConnection.ConnectionString), CaptureRestoreAsync, "PG_SEAWEED",
+                    postgresConnection: liveConnection.ConnectionString), root => CaptureRestoreAsync(root, verifyStock: true), "PG_SEAWEED",
                 (restoredRoot, username, password, volume, original) => CanonicalStockRuntimeFixture.ExerciseAsync(
                     program, restoredRoot, username, password, volume, original, postgresConnection: restoredConnections[restoredRoot],
-                    filename: "fixture-0.bin", guest: "canonical-guest", guestPassword: "fixture-guest-new9!"));
+                    filename: "fixture-0.bin", guest: "canonical-guest", guestPassword: "fixture-guest-new9!",
+                    additionalFiles: AdditionalOriginalFiles()));
 
             // Independent generated prefix, never the verified volume pair.
             // The compatible endpoint fixture may exercise conditional
@@ -72,6 +73,57 @@ public sealed class ServerVolumeCanonicalPostgreSqlSeaweedQualificationTests
             await using var second = OpenAdmission(qualified: true);
             await CanonicalStorageAdmissionTests.ExerciseAsync(first, second);
             Console.WriteLine("CANONICAL_WRAP_PG_SEAWEED_STORAGE_ADMISSION SINGLE_CREATE SINGLE_EXCHANGE STALE_REFUSED PERSISTED ORDINARY_DISABLED");
+
+            // The original generated live S3 source remained unbound
+            // throughout the independent PG/local serving rehearsal above.
+            // Take a fresh stopped retained pair and now qualify the actual
+            // stock S3 ordinary path with its separate, per-process probe.
+            string runtimeRoot = Directory.CreateTempSubdirectory("canonical-stock-seaweed-").FullName;
+            string? retainedRoot = null;
+            try
+            {
+                var retainedPair = await CaptureRestoreAsync(runtimeRoot, verifyStock: false);
+                retainedRoot = retainedPair.dataRoot;
+                await ((ServiceProvider)retainedPair.sp).DisposeAsync();
+                var priorHashes = new Dictionary<string, byte[]>();
+                foreach (string path in Directory.EnumerateFiles(retainedRoot, "*", SearchOption.AllDirectories))
+                {
+                    using var input = File.OpenRead(path);
+                    priorHashes.Add(Path.GetRelativePath(retainedRoot, path), await SHA256.HashDataAsync(input));
+                }
+                await using var liveStorage = OpenSource();
+                Assert.False(liveStorage.SupportsImmutableCreate);
+                Assert.False(CanonicalStorageAdmission.IsSupported(liveStorage));
+                var prepared = await StockVerifyAsync("prepare-serving", retainedRoot, runtimeRoot,
+                    restoredConnections[retainedRoot], compatibleOptIn: true);
+                Assert.Equal(0, prepared.ExitCode);
+                Assert.Contains("CANONICAL_WRAP_OPERATOR_PREPARED_SERVING", prepared.Text);
+                byte[] content = new byte[5 * 1024 * 1024 + 37];
+                new Random(100).NextBytes(content);
+                await CanonicalStockRuntimeFixture.ExerciseAsync(program, runtimeRoot, "canonical-fixture",
+                    "fixture-new9!", "wrap-a", content, postgresConnection: liveConnection.ConnectionString,
+                    filename: "fixture-0.bin", guest: "canonical-guest", guestPassword: "fixture-guest-new9!",
+                    configureStorage: ConfigureCompatibleStorage, runtimeStorage: liveStorage,
+                    runtimeMarker: "CANONICAL_WRAP_ACTUAL_STOCK_RUNTIME_PG_SEAWEED", additionalFiles: AdditionalOriginalFiles());
+                Assert.False(liveStorage.SupportsImmutableCreate);
+                Assert.False(CanonicalStorageAdmission.IsSupported(liveStorage));
+                byte[] probe = Assert.IsType<byte[]>(await liveStorage.ReadAsync(".canonical-server-admission.probe"));
+                Assert.Equal(20, probe.Length);
+                Assert.Equal(priorHashes.Keys.Order(StringComparer.Ordinal),
+                    Directory.EnumerateFiles(retainedRoot, "*", SearchOption.AllDirectories)
+                        .Select(p => Path.GetRelativePath(retainedRoot, p)).Order(StringComparer.Ordinal));
+                foreach (var (relative, hash) in priorHashes)
+                {
+                    using var input = File.OpenRead(Path.Combine(retainedRoot, relative));
+                    Assert.Equal(hash, await SHA256.HashDataAsync(input));
+                }
+                Console.WriteLine("CANONICAL_WRAP_ACTUAL_PG_SEAWEED_COMPATIBLE_PROBE PERSISTED NO_V8_IMMUTABLE_ENABLE RETAINED_SOURCE_SHA");
+            }
+            finally
+            {
+                if (retainedRoot is not null) Directory.Delete(retainedRoot, true);
+                Directory.Delete(runtimeRoot, true);
+            }
         }
         finally
         {
@@ -100,7 +152,7 @@ public sealed class ServerVolumeCanonicalPostgreSqlSeaweedQualificationTests
                 ServiceURL = endpoint, ForcePathStyle = true, AuthenticationRegion = "us-east-1"
             }), new S3ConditionalRequestOptions(), enableImmutableCreate: qualified, isolatedImmutableFixture: qualified);
 
-        async Task<(IServiceProvider sp, string dataRoot)> CaptureRestoreAsync(string root)
+        async Task<(IServiceProvider sp, string dataRoot)> CaptureRestoreAsync(string root, bool verifyStock)
         {
             // The common fixture has disposed every writer, mount and DB scope.
             // Prove there is no live database client before taking the paired cut.
@@ -153,9 +205,9 @@ public sealed class ServerVolumeCanonicalPostgreSqlSeaweedQualificationTests
                 // with distinct DB names and disjoint object roots. Exercise
                 // the actual stock operator using its PostgreSQL read-only
                 // source session, not just the in-process verifier.
-                captures++;
-                Assert.InRange(captures, 1, 2);
-                if (captures == 1)
+                if (verifyStock) captures++;
+                if (verifyStock) Assert.InRange(captures, 1, 2);
+                if (verifyStock && captures == 1)
                 {
                     var verify = await StockVerifyAsync("verify", copyRoot, root, restoredConnection.ConnectionString);
                     Assert.Equal(0, verify.ExitCode);
@@ -164,7 +216,7 @@ public sealed class ServerVolumeCanonicalPostgreSqlSeaweedQualificationTests
                     Assert.NotEqual(0, refused.ExitCode);
                     Assert.Contains("legacy server password volume remains", refused.Text);
                 }
-                else
+                else if (verifyStock)
                 {
                     var ready = await StockVerifyAsync("verify-canonical", copyRoot, root, restoredConnection.ConnectionString);
                     Assert.Equal(0, ready.ExitCode);
@@ -179,7 +231,7 @@ public sealed class ServerVolumeCanonicalPostgreSqlSeaweedQualificationTests
         }
 
         async Task<(int ExitCode, string Text)> StockVerifyAsync(string command, string priorRoot,
-            string candidateRoot, string retainedConnection)
+            string candidateRoot, string retainedConnection, bool compatibleOptIn = false)
         {
             var start = new ProcessStartInfo("dotnet")
             {
@@ -207,6 +259,7 @@ public sealed class ServerVolumeCanonicalPostgreSqlSeaweedQualificationTests
             start.Environment["AWS_ACCESS_KEY_ID"] = access;
             start.Environment["AWS_SECRET_ACCESS_KEY"] = secret;
             start.Environment["AWS_REGION"] = "us-east-1";
+            if (compatibleOptIn) ConfigureCompatibleStorage(start);
             using var child = Process.Start(start) ?? throw new IOException("Could not start stock canonical verification.");
             using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(90));
             var stdout = child.StandardOutput.ReadToEndAsync(deadline.Token);
@@ -217,6 +270,28 @@ public sealed class ServerVolumeCanonicalPostgreSqlSeaweedQualificationTests
                 return (child.ExitCode, (await stdout) + (await stderr));
             }
             finally { if (!child.HasExited) child.Kill(entireProcessTree: true); }
+        }
+
+        static (string Volume, string Filename, byte[] Content)[] AdditionalOriginalFiles()
+        {
+            static byte[] Bytes(int size, int seed) { byte[] data = new byte[size]; new Random(seed).NextBytes(data); return data; }
+            return [("wrap-a", "fixture-1.bin", Bytes(4133, 200)),
+                ("wrap-b", "fixture-0.bin", Bytes(5 * 1024 * 1024 + 37, 101)),
+                ("wrap-b", "fixture-1.bin", Bytes(4133, 201))];
+        }
+
+        void ConfigureCompatibleStorage(ProcessStartInfo start)
+        {
+            start.Environment["CistaNas__Storage__Provider"] = "s3";
+            start.Environment["CistaNas__Storage__BucketOrContainer"] = "paired-multi-fixture";
+            start.Environment["CistaNas__Storage__RegionOrConnectionString"] = "us-east-1";
+            start.Environment["CistaNas__Storage__EndpointOverride"] = endpoint;
+            start.Environment["CistaNas__Storage__PathPrefix"] = prefix;
+            start.Environment["CistaNas__Storage__CanonicalAdmissionCompatibleEndpointOptIn"] = "true";
+            start.Environment["CistaNas__Volume__ChunkStorage"] = "auto";
+            start.Environment["AWS_ACCESS_KEY_ID"] = access;
+            start.Environment["AWS_SECRET_ACCESS_KEY"] = secret;
+            start.Environment["AWS_REGION"] = "us-east-1";
         }
 
         async Task DockerAsync(Stream? input, Stream output, params string[] args)

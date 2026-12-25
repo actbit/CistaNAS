@@ -25,7 +25,9 @@ internal static class CanonicalStockRuntimeFixture
     internal static async Task ExerciseAsync(string program, string root, string user,
         string oldPassword, string volume, byte[] original, Func<Task<string>>? rebindCopy = null,
         string? postgresConnection = null, string filename = "fixture.bin", string guest = Guest, string guestPassword = GuestPassword,
-        bool legacyGuardOnly = false)
+        bool legacyGuardOnly = false, Func<string, ServerVolumeCanonicalPairVerifier.CrashedClaim, Task<string>>? crashRecoveryCopy = null,
+        Action<ProcessStartInfo>? configureStorage = null, IStorageProvider? runtimeStorage = null, string? runtimeMarker = null,
+        IReadOnlyList<(string Volume, string Filename, byte[] Content)>? additionalFiles = null)
     {
         string activeRoot = root;
         Assert.True(OperatingSystem.IsLinux());
@@ -96,6 +98,7 @@ internal static class CanonicalStockRuntimeFixture
                 await MountAsync(client, token, volume, user, oldPassword, HttpStatusCode.BadRequest);
                 await MountAsync(client, token, volume, user, next, HttpStatusCode.OK);
                 await AssertFileAsync(client, token, volume, filename, original);
+                await AssertAdditionalAsync(client, token);
 
                 await PostAsync(client, token, "/api/v1/volumes", new { name = created, username = user, password = next, encrypted = true }, HttpStatusCode.Created);
                 using (var written = await SendAsync(client, HttpMethod.Post, $"/api/v1/files/{created}/fixture.bin", token, new ByteArrayContent(second)))
@@ -126,11 +129,14 @@ internal static class CanonicalStockRuntimeFixture
                 await MountAsync(client, token, created, user, next, HttpStatusCode.OK);
                 await AssertFileAsync(client, token, volume, filename, original);
                 await AssertFileAsync(client, token, created, "fixture.bin", second);
+                await AssertAdditionalAsync(client, token);
                 await reopened.StopAsync();
             }
             await AssertClosedAsync();
-            string providerMarker = postgresConnection is null ? "CANONICAL_WRAP_ACTUAL_STOCK_RUNTIME" : "CANONICAL_WRAP_ACTUAL_STOCK_RUNTIME_PG_LOCAL";
+            string providerMarker = runtimeMarker ?? (postgresConnection is null ? "CANONICAL_WRAP_ACTUAL_STOCK_RUNTIME" : "CANONICAL_WRAP_ACTUAL_STOCK_RUNTIME_PG_LOCAL");
             Console.WriteLine(providerMarker + " HTTPS OLD_JWT_LOGIN_WRAP_REFUSED NEW_LOGIN_FULL_SHA CREATE_WRITE GRANT_REVOKE SECOND_PROCESS_REFUSED DRAIN_RESTART_FULL_SHA");
+            if (additionalFiles is { Count: 3 })
+                Console.WriteLine(providerMarker + " FOUR_ORIGINAL_FILES_FULL_SHA ROTATION_AND_RESTART");
             if (rebindCopy is null) return;
             activeRoot = await rebindCopy();
             await AssertClosedAsync();
@@ -147,6 +153,41 @@ internal static class CanonicalStockRuntimeFixture
             }
             await AssertClosedAsync();
             Console.WriteLine("CANONICAL_WRAP_ACTUAL_STOCK_REBOUND_RESTORE NEW_STORAGE_NEW_DEPLOYMENT HTTPS LOGIN TWO_FILES_FULL_SHA DRAIN_RELEASE");
+            if (crashRecoveryCopy is null) return;
+            byte[] committed = new byte[8193];
+            new Random(177).NextBytes(committed);
+            await using (var crashing = await StartAsync())
+            {
+                using var client = Client(crashing.Origin);
+                string token = await LoginAsync(client, user, next, HttpStatusCode.OK)
+                    ?? throw new IOException("No crash-fixture login token.");
+                await MountAsync(client, token, created, user, next, HttpStatusCode.OK);
+                using (var write = await SendAsync(client, HttpMethod.Post,
+                    $"/api/v1/files/{created}/committed-before-crash.bin", token, new ByteArrayContent(committed)))
+                    write.EnsureSuccessStatusCode();
+                await AssertFileAsync(client, token, created, "committed-before-crash.bin", committed);
+                await crashing.CrashAsync();
+            }
+            var abandoned = await ServerVolumeCanonicalRuntimeAdmission.ReadAsync(new LocalStorageProvider(activeRoot), default);
+            Assert.NotNull(abandoned);
+            Guid writer = Assert.IsType<Guid>(abandoned!.State.WriterId);
+            var crashedClaim = new ServerVolumeCanonicalPairVerifier.CrashedClaim(abandoned.State.DeploymentId, writer, abandoned.State.Revision);
+            activeRoot = await crashRecoveryCopy(activeRoot, crashedClaim);
+            await AssertClosedAsync();
+            await using (var recovered = await StartAsync())
+            {
+                using var client = Client(recovered.Origin);
+                string token = await LoginAsync(client, user, next, HttpStatusCode.OK)
+                    ?? throw new IOException("No independently recovered login token.");
+                await MountAsync(client, token, volume, user, next, HttpStatusCode.OK);
+                await MountAsync(client, token, created, user, next, HttpStatusCode.OK);
+                await AssertFileAsync(client, token, volume, filename, original);
+                await AssertFileAsync(client, token, created, "fixture.bin", second);
+                await AssertFileAsync(client, token, created, "committed-before-crash.bin", committed);
+                await recovered.StopAsync();
+            }
+            await AssertClosedAsync();
+            Console.WriteLine("CANONICAL_WRAP_ACTUAL_STOCK_CRASH_RECOVERY COMMITTED_SAVE THREE_FILES_FULL_SHA NEW_DEPLOYMENT DRAIN_RELEASE");
         }
         finally { Directory.Delete(certRoot, true); }
 
@@ -171,6 +212,7 @@ internal static class CanonicalStockRuntimeFixture
             // Keep the test focused on actual auth behavior without depending
             // on elapsed wall-clock time across requests from one loopback IP.
             start.Environment["CistaNas__Auth__AuthRateLimitPerMinute"] = "30";
+            configureStorage?.Invoke(start);
             return start;
         }
 
@@ -199,6 +241,8 @@ internal static class CanonicalStockRuntimeFixture
                 Assert.True(started);
                 process.BeginOutputReadLine(); process.BeginErrorReadLine();
                 var uri = await ready.Task.WaitAsync(TimeSpan.FromSeconds(90));
+                if (runtimeMarker == "CANONICAL_WRAP_ACTUAL_STOCK_RUNTIME_PG_SEAWEED")
+                    Assert.Contains(logs, line => line.Contains("CANONICAL_WRAP_COMPATIBLE_ADMISSION_PROBE_QUALIFIED V8_IMMUTABLE_DISABLED", StringComparison.Ordinal));
                 return new StockProcess(process, logs, uri);
             }
             catch
@@ -225,6 +269,16 @@ internal static class CanonicalStockRuntimeFixture
             finally { if (!child.HasExited) child.Kill(entireProcessTree: true); }
         }
 
+        async Task AssertAdditionalAsync(HttpClient client, string token)
+        {
+            if (additionalFiles is null) return;
+            foreach (string extraVolume in additionalFiles.Select(x => x.Volume).Distinct(StringComparer.Ordinal))
+                if (extraVolume != volume)
+                    await MountAsync(client, token, extraVolume, user, next, HttpStatusCode.OK);
+            foreach (var row in additionalFiles)
+                await AssertFileAsync(client, token, row.Volume, row.Filename, row.Content);
+        }
+
         HttpClient Client(Uri origin)
         {
             var policy = new X509ChainPolicy
@@ -241,7 +295,7 @@ internal static class CanonicalStockRuntimeFixture
 
         async Task AssertClosedAsync()
         {
-            var storage = new LocalStorageProvider(activeRoot);
+            IStorageProvider storage = runtimeStorage ?? new LocalStorageProvider(activeRoot);
             var state = await ServerVolumeCanonicalRuntimeAdmission.ReadAsync(storage, default);
             Assert.NotNull(state);
             Assert.Null(state!.State.WriterId);
@@ -325,6 +379,16 @@ internal static class CanonicalStockRuntimeFixture
             Assert.Equal(0, process.ExitCode);
             if (expectCanonical)
                 Assert.Contains(logs, line => line.Contains("CANONICAL_WRAP_RUNTIME_DRAIN_RELEASE", StringComparison.Ordinal));
+        }
+
+        internal async Task CrashAsync()
+        {
+            Assert.False(process.HasExited);
+            process.Kill(entireProcessTree: true);
+            await process.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(30));
+            process.WaitForExit();
+            Assert.NotEqual(0, process.ExitCode);
+            Assert.DoesNotContain(logs, line => line.Contains("CANONICAL_WRAP_RUNTIME_DRAIN_RELEASE", StringComparison.Ordinal));
         }
 
         public async ValueTask DisposeAsync()

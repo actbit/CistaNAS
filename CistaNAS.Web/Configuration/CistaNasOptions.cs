@@ -185,6 +185,11 @@ public sealed class StorageOptions
     /// <summary>Opt in to immutable writes on supported local filesystems or canonical AWS S3 only.</summary>
     public bool EnableImmutableCreate { get; set; }
 
+    /// <summary>Explicitly allow a compatible endpoint to prove the dedicated
+    /// canonical admission CAS on one bounded generated probe at startup.
+    /// Does not enable V8 immutable writes, and fails closed on any mismatch.</summary>
+    public bool CanonicalAdmissionCompatibleEndpointOptIn { get; set; }
+
     /// <summary>
     /// ローカルデータおよびクラウドSQLite復旧DBのローカルパス。null の場合は DataRoot を使用。
     /// クラウドDBデプロイでは永続ボリュームマウントパス（例: /app/data）を必ず指定。

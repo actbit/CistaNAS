@@ -15,12 +15,20 @@ internal sealed class ServerVolumeCanonicalRuntimeAdmission(IServiceScopeFactory
     private readonly ServerVolumeCanonicalDatabaseAdmission database = new(scopes);
 
     internal static async Task<ServerVolumeCanonicalDatabaseAdmission.Binding> PrepareAsync(AppDbContext retainedDb,
-        IStorageProvider retained, AppDbContext candidateDb, IStorageProvider candidate, bool stoppedAndRetained, CancellationToken ct)
+        IStorageProvider retained, AppDbContext candidateDb, IStorageProvider candidate, bool stoppedAndRetained, CancellationToken ct,
+        bool allowCompatible = false)
     {
-        if (!CanonicalStorageAdmission.IsSupported(candidate))
-            throw new NotSupportedException("Canonical storage admission is not qualified for this candidate.");
         if (await ReadAsync(candidate, ct) is not null || await ReadAsync(retained, ct) is not null)
             throw new InvalidDataException("An existing storage admission requires explicit verified recovery.");
+        if (!CanonicalStorageAdmission.IsSupported(candidate))
+        {
+            var checkedPair = await ServerVolumeCanonicalPairVerifier.VerifyAsync(retainedDb, retained,
+                candidateDb, candidate, stoppedAndRetained, ct);
+            if (await ServerVolumeCanonicalPairVerifier.ValidateCanonicalServingStateAsync(retainedDb, retained, ct) != checkedPair.Volumes
+                || await ServerVolumeCanonicalPairVerifier.ValidateCanonicalServingStateAsync(candidateDb, candidate, ct) != checkedPair.Volumes)
+                throw new InvalidDataException("The candidate is not an independent canonical ready pair.");
+            await CanonicalStorageAdmission.QualifyIfNeededAsync(candidate, allowCompatible, ct);
+        }
         var binding = await ServerVolumeCanonicalDatabaseAdmission.PrepareAsync(retainedDb, retained,
             candidateDb, candidate, stoppedAndRetained, ct);
         var closed = new StorageState(binding.DeploymentId, binding.StorageIdentitySha256, null, Guid.NewGuid());
@@ -34,16 +42,26 @@ internal sealed class ServerVolumeCanonicalRuntimeAdmission(IServiceScopeFactory
     internal sealed record ReboundCandidate(ServerVolumeCanonicalDatabaseAdmission.Binding Binding,
         ServerVolumeCanonicalPairVerifier.Report Verified);
 
-    internal static async Task<ReboundCandidate> RebindStoppedCandidateAsync(AppDbContext retainedDb,
+    internal static Task<ReboundCandidate> RebindStoppedCandidateAsync(AppDbContext retainedDb,
         IStorageProvider retained, AppDbContext candidateDb, IStorageProvider candidate,
-        bool stoppedAndRetained, CancellationToken ct)
+        bool stoppedAndRetained, CancellationToken ct, bool allowCompatible = false)
+        => RebindCandidateAsync(retainedDb, retained, candidateDb, candidate, stoppedAndRetained, null, ct, allowCompatible);
+
+    internal static Task<ReboundCandidate> RecoverCrashedCandidateAsync(AppDbContext retainedDb,
+        IStorageProvider retained, AppDbContext candidateDb, IStorageProvider candidate,
+        ServerVolumeCanonicalPairVerifier.CrashedClaim crashed, bool stoppedAndRetained, CancellationToken ct,
+        bool allowCompatible = false)
+        => RebindCandidateAsync(retainedDb, retained, candidateDb, candidate, stoppedAndRetained, crashed, ct, allowCompatible);
+
+    private static async Task<ReboundCandidate> RebindCandidateAsync(AppDbContext retainedDb,
+        IStorageProvider retained, AppDbContext candidateDb, IStorageProvider candidate,
+        bool stoppedAndRetained, ServerVolumeCanonicalPairVerifier.CrashedClaim? crashed, CancellationToken ct, bool allowCompatible)
     {
-        if (!CanonicalStorageAdmission.IsSupported(candidate))
-            throw new NotSupportedException("Canonical recovery storage admission is not qualified for this candidate.");
-        var prior = await ServerVolumeCanonicalPairVerifier.VerifyAsync(retainedDb, retained,
-            candidateDb, candidate, stoppedAndRetained, ct);
-        if (await ServerVolumeCanonicalPairVerifier.ValidateCanonicalServingStateAsync(retainedDb, retained, ct) != prior.Volumes
-            || await ServerVolumeCanonicalPairVerifier.ValidateCanonicalServingStateAsync(candidateDb, candidate, ct) != prior.Volumes)
+        var prior = crashed is null
+            ? await ServerVolumeCanonicalPairVerifier.VerifyAsync(retainedDb, retained, candidateDb, candidate, stoppedAndRetained, ct)
+            : await ServerVolumeCanonicalPairVerifier.VerifyCrashedPairAsync(retainedDb, retained, candidateDb, candidate, crashed, stoppedAndRetained, ct);
+        if (crashed is null && (await ServerVolumeCanonicalPairVerifier.ValidateCanonicalServingStateAsync(retainedDb, retained, ct) != prior.Volumes
+            || await ServerVolumeCanonicalPairVerifier.ValidateCanonicalServingStateAsync(candidateDb, candidate, ct) != prior.Volumes))
             throw new InvalidDataException("The independent stopped canonical copy differs from its serving inventory.");
         var state = await candidateDb.Set<ServerVolumeCanonicalDeploymentRecord>().AsNoTracking()
             .SingleOrDefaultAsync(x => x.Key == ServerVolumeCanonicalDeploymentRecord.PrimaryKey, ct)
@@ -51,15 +69,18 @@ internal sealed class ServerVolumeCanonicalRuntimeAdmission(IServiceScopeFactory
         var oldMarker = await ReadAsync(candidate, ct)
             ?? throw new InvalidDataException("The retained pair has no closed canonical storage marker.");
         string identity = ServerVolumeCanonicalDatabaseAdmission.StorageIdentityDigest(candidate);
-        if (state.WriterId is not null || oldMarker.State.WriterId is not null
+        Guid? expectedWriter = crashed?.WriterId;
+        if (state.WriterId != expectedWriter || oldMarker.State.WriterId != expectedWriter
             || identity == state.StorageIdentitySha256)
-            throw new InvalidDataException("Rebinding requires a closed deployment restored to a new independent storage identity.");
+            throw new InvalidDataException("Rebinding or crashed recovery requires the exact deployment restored to a new independent storage identity.");
+        await CanonicalStorageAdmission.QualifyIfNeededAsync(candidate, allowCompatible, ct);
         var binding = new ServerVolumeCanonicalDatabaseAdmission.Binding(Guid.NewGuid(), identity);
         Guid revision = Guid.NewGuid();
         int updated = await candidateDb.Set<ServerVolumeCanonicalDeploymentRecord>()
             .Where(x => x.Key == state.Key && x.DeploymentId == state.DeploymentId
-                && x.Revision == state.Revision && x.WriterId == null)
+                && x.Revision == state.Revision && x.WriterId == expectedWriter)
             .ExecuteUpdateAsync(set => set.SetProperty(x => x.DeploymentId, binding.DeploymentId)
+                .SetProperty(x => x.WriterId, (Guid?)null)
                 .SetProperty(x => x.StorageIdentitySha256, identity)
                 .SetProperty(x => x.VerifiedAuthoritySha256, prior.AuthoritySha256)
                 .SetProperty(x => x.VerifiedObjectSetSha256, prior.ObjectSetSha256)
@@ -69,22 +90,24 @@ internal sealed class ServerVolumeCanonicalRuntimeAdmission(IServiceScopeFactory
         if (!await CanonicalStorageAdmission.CompareExchangeAsync(candidate, oldMarker.Encoded, encoded, ct)
             || !Matches(await ReadAsync(candidate, ct), encoded))
             throw new InvalidDataException("The candidate rebinding is incomplete; serving remains refused.");
-        var verified = await ServerVolumeCanonicalPairVerifier.VerifyReboundPairAsync(retainedDb, retained,
-            candidateDb, candidate, prior, state.DeploymentId, binding, stoppedAndRetained, ct);
+        var verified = crashed is null
+            ? await ServerVolumeCanonicalPairVerifier.VerifyReboundPairAsync(retainedDb, retained, candidateDb, candidate,
+                prior, state.DeploymentId, binding, stoppedAndRetained, ct)
+            : await ServerVolumeCanonicalPairVerifier.VerifyRecoveredPairAsync(retainedDb, retained, candidateDb, candidate,
+                prior, crashed, binding, stoppedAndRetained, ct);
         return new(binding, verified);
     }
 
     internal static async Task<ServerVolumeCanonicalDatabaseAdmission.Binding> ReadReadyBindingAsync(
-        AppDbContext db, IStorageProvider storage, CancellationToken ct)
+        AppDbContext db, IStorageProvider storage, CancellationToken ct, bool allowCompatible = false)
     {
-        if (!CanonicalStorageAdmission.IsSupported(storage))
-            throw new InvalidOperationException("Canonical serving storage admission is unsupported.");
         _ = await ServerVolumeCanonicalPairVerifier.ValidateCanonicalServingStateAsync(db, storage, ct);
         var state = await db.Set<ServerVolumeCanonicalDeploymentRecord>().AsNoTracking()
             .SingleOrDefaultAsync(x => x.Key == ServerVolumeCanonicalDeploymentRecord.PrimaryKey, ct)
             ?? throw new InvalidOperationException("Canonical serving requires a prepared independent bound pair.");
         if (state.WriterId is not null || state.StorageIdentitySha256 != ServerVolumeCanonicalDatabaseAdmission.StorageIdentityDigest(storage))
             throw new InvalidOperationException("Canonical serving is not bound to this stopped storage.");
+        await CanonicalStorageAdmission.QualifyIfNeededAsync(storage, allowCompatible, ct);
         return new(state.DeploymentId, state.StorageIdentitySha256);
     }
 

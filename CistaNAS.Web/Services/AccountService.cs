@@ -328,7 +328,10 @@ public sealed class AccountService(
         var user = await userManager.FindByNameAsync(username);
         if (user is null) return false;
 
-        if (!await userManager.CheckPasswordAsync(user, oldPassword))
+        // Authenticate without an opportunistic Identity rehash before
+        // checking whether this rotation can be published safely.
+        if (user.PasswordHash is null || userManager.PasswordHasher.VerifyHashedPassword(
+            user, user.PasswordHash, oldPassword) == PasswordVerificationResult.Failed)
             return false;
 
         // The canonical authority is selected only by the isolated fixture
@@ -350,6 +353,10 @@ public sealed class AccountService(
                 logger.LogWarning("Canonical password publication refused; no legacy fallback.");
                 return false;
             }
+            // The authoritative publisher used its own committed DB scope.
+            // Do not retain a stale credential entity for a subsequent
+            // password change or identity operation in this caller scope.
+            db.Entry(user).State = EntityState.Detached;
             WebDav.BasicAuthHandler.InvalidateUser(username);
             jwtSecurityStampCache?.Invalidate(username);
             return true;

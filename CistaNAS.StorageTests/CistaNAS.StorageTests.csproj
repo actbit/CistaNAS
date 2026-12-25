@@ -29,6 +29,7 @@
     <Compile Include="..\CistaNAS.Tests\TestHelper.cs" Link="TestHelper.cs" />
     <Compile Include="..\CistaNAS.Tests\ServerVolumeCanonicalMountQualificationTests.cs" Link="ServerVolumeCanonicalMountQualificationTests.cs" />
     <Compile Include="..\CistaNAS.Tests\CanonicalPasswordHttpsFixture.cs" Link="CanonicalPasswordHttpsFixture.cs" />
+    <Compile Include="..\CistaNAS.Tests\EcdhRewrapNoLossTests.cs" Link="EcdhRewrapNoLossTests.cs" />
     <Compile Include="..\CistaNAS.Tests\GcsStorageProviderTests.cs" Link="GcsStorageProviderTests.cs" />
     <Using Include="System.Net" />
     <Using Include="Microsoft.Extensions.DependencyInjection" />

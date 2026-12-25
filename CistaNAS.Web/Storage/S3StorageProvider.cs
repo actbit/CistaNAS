@@ -16,6 +16,8 @@ public sealed class S3StorageProvider : IStorageProvider, IAsyncDisposable
     private readonly string _bucket;
     private readonly string _prefix;
     private readonly S3ConditionalRequestOptions _conditionalRequests;
+    private readonly bool _hasCompatibleEndpoint;
+    private volatile bool _canonicalAdmissionProved;
     public string RecoveryIdentity { get; }
     public bool SupportsImmutableCreate { get; }
     private static readonly TimeSpan LockLease = TimeSpan.FromMinutes(5);
@@ -42,6 +44,7 @@ public sealed class S3StorageProvider : IStorageProvider, IAsyncDisposable
         _bucket = bucket;
         _prefix = NormalizePrefix(pathPrefix);
         _conditionalRequests = conditionalRequests ?? new S3ConditionalRequestOptions();
+        _hasCompatibleEndpoint = !string.IsNullOrEmpty(endpointOverride);
 
         var config = new AmazonS3Config
         {
@@ -138,8 +141,54 @@ public sealed class S3StorageProvider : IStorageProvider, IAsyncDisposable
     // Use only the existing qualified immutable-provider gate, plus the
     // explicitly supported conditional replacement capability. Compatible
     // endpoints do not gain production eligibility from this fixture.
-    internal bool SupportsCanonicalAdmission => SupportsImmutableCreate
+    internal bool SupportsCanonicalAdmission => (SupportsImmutableCreate || _canonicalAdmissionProved)
         && _conditionalRequests.PutIfNoneMatch && _conditionalRequests.PutIfMatch;
+
+    // Compatible endpoints have a separate explicit, per-instance bounded
+    // admission qualification. This never changes the V8 immutable-object
+    // capability, uses one fixed generated probe rather than user data,
+    // and refuses any ambiguous or ignored conditional response.
+    internal async Task QualifyCompatibleCanonicalAdmissionAsync(CancellationToken ct)
+    {
+        if (SupportsCanonicalAdmission) return;
+        if (!_hasCompatibleEndpoint || !_conditionalRequests.PutIfNoneMatch || !_conditionalRequests.PutIfMatch)
+            throw new NotSupportedException("Compatible canonical admission requires explicit conditional create and replace support.");
+        string key = FullPath(".canonical-server-admission.probe");
+        var initial = await ReadAdmissionObjectAsync(key, ct);
+        byte[] a = NewProbe(), b = NewProbe();
+        var creates = await Task.WhenAll(PutAdmissionObjectAsync(key, null, a, ct),
+            PutAdmissionObjectAsync(key, null, b, ct));
+        var current = await ReadAdmissionObjectAsync(key, ct)
+            ?? throw new InvalidDataException("Compatible canonical admission probe disappeared.");
+        if (!IsProbe(current.Body) || (initial is null
+            ? creates.Count(x => x) != 1 || !current.Body.AsSpan().SequenceEqual(creates[0] ? a : b)
+            : creates.Any(x => x) || !IsProbe(initial.Body) || initial.ETag != current.ETag
+                || !initial.Body.AsSpan().SequenceEqual(current.Body)))
+            throw new InvalidDataException("Compatible endpoint failed the canonical conditional-create probe.");
+        byte[] c = NewProbe(), d = NewProbe();
+        var exchanges = await Task.WhenAll(PutAdmissionObjectAsync(key, current.ETag, c, ct),
+            PutAdmissionObjectAsync(key, current.ETag, d, ct));
+        var exchanged = await ReadAdmissionObjectAsync(key, ct)
+            ?? throw new InvalidDataException("Compatible canonical admission probe disappeared.");
+        if (exchanges.Count(x => x) != 1 || exchanged.ETag == current.ETag
+            || !exchanged.Body.AsSpan().SequenceEqual(exchanges[0] ? c : d)
+            || await PutAdmissionObjectAsync(key, current.ETag, NewProbe(), ct))
+            throw new InvalidDataException("Compatible endpoint failed the canonical conditional-replace probe.");
+        var final = await ReadAdmissionObjectAsync(key, ct);
+        if (final is null || final.ETag != exchanged.ETag || !final.Body.AsSpan().SequenceEqual(exchanged.Body))
+            throw new InvalidDataException("Compatible admission probe outcome changed.");
+        _canonicalAdmissionProved = true;
+    }
+
+    private static byte[] NewProbe()
+    {
+        byte[] result = new byte[20];
+        "CSP1"u8.CopyTo(result);
+        Guid.NewGuid().TryWriteBytes(result.AsSpan(4));
+        return result;
+    }
+    private static bool IsProbe(byte[] body) => body.Length == 20
+        && body.AsSpan(0, 4).SequenceEqual("CSP1"u8) && new Guid(body.AsSpan(4)) != Guid.Empty;
 
     internal async Task<bool> CompareExchangeCanonicalAdmissionAsync(byte[]? expected,
         byte[] replacement, CancellationToken ct)
@@ -150,31 +199,41 @@ public sealed class S3StorageProvider : IStorageProvider, IAsyncDisposable
         string? etag = null;
         if (expected is not null)
         {
-            try
-            {
-                using var response = await _client.GetObjectAsync(_bucket, key, ct);
-                if (response.ContentLength is < 1 or > CanonicalStorageAdmission.MaxBytes
-                    || string.IsNullOrWhiteSpace(response.ETag))
-                    throw new InvalidDataException("Canonical storage admission has an invalid length or ETag.");
-                byte[] current = new byte[(int)response.ContentLength];
-                await response.ResponseStream.ReadExactlyAsync(current, ct);
-                if (response.ResponseStream.ReadByte() != -1)
-                    throw new InvalidDataException("Canonical admission changed during read.");
-                if (!current.AsSpan().SequenceEqual(expected)) return false;
-                etag = response.ETag;
-            }
-            catch (AmazonS3Exception ex) when (ex.StatusCode == System.Net.HttpStatusCode.NotFound)
-            { return false; }
+            var current = await ReadAdmissionObjectAsync(key, ct);
+            if (current is null || !current.Body.AsSpan().SequenceEqual(expected)) return false;
+            etag = current.ETag;
         }
+        return await PutAdmissionObjectAsync(key, etag, replacement, ct);
+    }
 
+    private sealed record AdmissionObject(byte[] Body, string ETag);
+    private async Task<AdmissionObject?> ReadAdmissionObjectAsync(string key, CancellationToken ct)
+    {
+        try
+        {
+            using var response = await _client.GetObjectAsync(_bucket, key, ct);
+            if (response.ContentLength is < 1 or > CanonicalStorageAdmission.MaxBytes
+                || string.IsNullOrWhiteSpace(response.ETag))
+                throw new InvalidDataException("Canonical storage admission has an invalid length or ETag.");
+            byte[] current = new byte[(int)response.ContentLength];
+            await response.ResponseStream.ReadExactlyAsync(current, ct);
+            if (response.ResponseStream.ReadByte() != -1)
+                throw new InvalidDataException("Canonical admission changed during read.");
+            return new(current, response.ETag);
+        }
+        catch (AmazonS3Exception ex) when (ex.StatusCode == System.Net.HttpStatusCode.NotFound)
+        { return null; }
+    }
+
+    private async Task<bool> PutAdmissionObjectAsync(string key, string? etag, byte[] replacement, CancellationToken ct)
+    {
         using var input = new MemoryStream(replacement, writable: false);
         try
         {
             var response = await _client.PutObjectAsync(new PutObjectRequest
             {
                 BucketName = _bucket, Key = key, InputStream = input,
-                IfNoneMatch = expected is null ? "*" : null,
-                IfMatch = etag,
+                IfNoneMatch = etag is null ? "*" : null, IfMatch = etag,
                 AutoCloseStream = false, AutoResetStreamPosition = true
             }, ct);
             if (response.HttpStatusCode != System.Net.HttpStatusCode.OK)

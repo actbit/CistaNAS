@@ -81,7 +81,7 @@ if (canonicalServing)
         || builder.Configuration.AsEnumerable().Any(x => x.Key.StartsWith("e2ee-catalog-", StringComparison.OrdinalIgnoreCase) && x.Value is not null)
         || builder.Configuration.GetValue<bool>("v7-restore-keys"))
         throw new InvalidOperationException("Canonical normal serving cannot be combined with an offline command or private profile.");
-    ServerVolumeCanonicalOperatorCommand.ValidateLocalServingConfiguration(cista);
+    ServerVolumeCanonicalOperatorCommand.ValidateServingConfiguration(cista);
 }
 
 // This distinct profile has no legacy data lifecycle, hosted writers or mutation routes.
@@ -457,7 +457,16 @@ using (var initScope = app.Services.CreateAsyncScope())
         if (cloudSync is not null || (await db.Database.GetPendingMigrationsAsync()).Any())
             throw new InvalidOperationException("Canonical serving requires a separately prepared current-schema database.");
         canonicalStorage = initScope.ServiceProvider.GetRequiredService<IStorageProvider>();
-        var binding = await ServerVolumeCanonicalRuntimeAdmission.ReadReadyBindingAsync(db, canonicalStorage, CancellationToken.None);
+        if (dbOpts.Storage.Provider.Equals("s3", StringComparison.OrdinalIgnoreCase))
+        {
+            initScope.ServiceProvider.GetRequiredService<EncryptionSettingsService>().LoadFromDiskIfExists();
+            if (dbOpts.Volume.ChunkStorage != "auto")
+                throw new InvalidOperationException("Persisted settings require incompatible storage for canonical S3 serving.");
+        }
+        var binding = await ServerVolumeCanonicalRuntimeAdmission.ReadReadyBindingAsync(db, canonicalStorage, CancellationToken.None,
+            dbOpts.Storage.CanonicalAdmissionCompatibleEndpointOptIn);
+        if (canonicalStorage is S3StorageProvider { SupportsCanonicalAdmission: true, SupportsImmutableCreate: false })
+            app.Logger.LogInformation("CANONICAL_WRAP_COMPATIBLE_ADMISSION_PROBE_QUALIFIED V8_IMMUTABLE_DISABLED");
         var preflightJournal = initScope.ServiceProvider.GetRequiredService<JournalService>();
         foreach (string volume in await initScope.ServiceProvider.GetRequiredService<VolumeMetadataStore>().ListVolumeNamesAsync())
             if (await preflightJournal.HasPendingAsync(volume))
@@ -586,6 +595,9 @@ using (var initScope = app.Services.CreateAsyncScope())
     // 新: 専用ファイルで永続化、起動時に自動ロード (H-6)
     var settingsSvc = initScope.ServiceProvider.GetRequiredService<EncryptionSettingsService>();
     settingsSvc.LoadFromDiskIfExists();
+    if (canonicalServing && dbOpts.Storage.Provider.Equals("s3", StringComparison.OrdinalIgnoreCase)
+        && dbOpts.Volume.ChunkStorage != "auto")
+        throw new InvalidOperationException("Persisted settings require incompatible storage for canonical S3 serving.");
 
     // ジャーナル復旧: 前回クラッシュで未コミットになったエントリを警告ログ出力
     var journalService = initScope.ServiceProvider.GetRequiredService<JournalService>();

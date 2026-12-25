@@ -50,12 +50,27 @@ internal static class CanonicalPasswordHttpsFixture
         leafRequest.CertificateExtensions.Add(new X509EnhancedKeyUsageExtension(eku, false));
         using var unsignedLeaf = leafRequest.Create(ca, DateTimeOffset.UtcNow.AddMinutes(-2),
             DateTimeOffset.UtcNow.AddHours(1), RandomNumberGenerator.GetBytes(16));
-        using var leaf = unsignedLeaf.CopyWithPrivateKey(leafKey);
+        using var generatedLeaf = unsignedLeaf.CopyWithPrivateKey(leafKey);
+        // Windows Schannel performs the TLS handshake outside this process
+        // and cannot use a purely in-memory RSA private key. Import only the
+        // disposable test identity with a temporary user key handle; never
+        // install the CA or change OS trust. Dispose removes the temporary key.
+        string pfxPassword = Convert.ToHexString(RandomNumberGenerator.GetBytes(24));
+        byte[] pfx = generatedLeaf.Export(X509ContentType.Pfx, pfxPassword);
+        X509Certificate2 loaded;
+        try
+        {
+            loaded = X509CertificateLoader.LoadPkcs12(pfx, pfxPassword,
+                OperatingSystem.IsWindows() ? X509KeyStorageFlags.UserKeySet : X509KeyStorageFlags.EphemeralKeySet);
+        }
+        finally { CryptographicOperations.ZeroMemory(pfx); }
+        using var leaf = loaded;
 
         var builder = WebApplication.CreateBuilder();
         builder.Logging.ClearProviders();
         builder.Logging.AddSimpleConsole();
         builder.Logging.AddFilter("Microsoft.AspNetCore.Http.RequestDelegateFactory", LogLevel.Debug);
+        builder.Logging.AddFilter("Microsoft.AspNetCore.Server.Kestrel.Https", LogLevel.Debug);
         builder.Configuration["AllowedHosts"] = "127.0.0.1";
         builder.WebHost.ConfigureKestrel(k => k.Listen(IPAddress.Loopback, 0, o => o.UseHttps(leaf)));
         builder.Services.AddScoped(_ => new Bridge(product.CreateAsyncScope()));
