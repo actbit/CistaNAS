@@ -17,9 +17,25 @@ internal static class ServerVolumeCanonicalPairVerifier
     private const long MaxTotalBytes = 1L << 40;
     internal sealed record Report(int Volumes, int Objects, long Bytes, string AuthoritySha256, string ObjectSetSha256);
 
-    internal static async Task<Report> VerifyAsync(AppDbContext sourceDb, IStorageProvider source,
+    internal static Task<Report> VerifyAsync(AppDbContext sourceDb, IStorageProvider source,
         AppDbContext restoredDb, IStorageProvider restored, bool operatorConfirmedStoppedAndDrained,
         CancellationToken ct = default)
+        => VerifyCoreAsync(sourceDb, source, restoredDb, restored, operatorConfirmedStoppedAndDrained, null, ct);
+
+    private sealed record RebindCheck(Report Prior, Guid PreviousDeployment,
+        ServerVolumeCanonicalDatabaseAdmission.Binding Next);
+
+    // The only non-identical pair shape accepted is the exact closed
+    // deployment-binding replacement on an independent stopped candidate.
+    internal static Task<Report> VerifyReboundPairAsync(AppDbContext sourceDb, IStorageProvider source,
+        AppDbContext candidateDb, IStorageProvider candidate, Report prior, Guid previousDeployment,
+        ServerVolumeCanonicalDatabaseAdmission.Binding next, bool stoppedAndRetained, CancellationToken ct)
+        => VerifyCoreAsync(sourceDb, source, candidateDb, candidate, stoppedAndRetained,
+            new RebindCheck(prior, previousDeployment, next), ct);
+
+    private static async Task<Report> VerifyCoreAsync(AppDbContext sourceDb, IStorageProvider source,
+        AppDbContext restoredDb, IStorageProvider restored, bool operatorConfirmedStoppedAndDrained,
+        RebindCheck? rebind, CancellationToken ct)
     {
         if (!operatorConfirmedStoppedAndDrained || !DistinctDatabase(sourceDb, restoredDb)
             || ReferenceEquals(source, restored) || string.IsNullOrWhiteSpace(source.RecoveryIdentity)
@@ -29,8 +45,24 @@ internal static class ServerVolumeCanonicalPairVerifier
 
         var a = await SnapshotAsync(sourceDb, ct);
         var b = await SnapshotAsync(restoredDb, ct);
-        string authority = Digest(a);
-        if (authority != Digest(b)) throw new InvalidDataException("The restored password authority differs from the stopped source.");
+        string authority = Digest(a), restoredAuthority = Digest(b);
+        if (rebind is null)
+        {
+            if (authority != restoredAuthority)
+                throw new InvalidDataException("The restored password authority differs from the stopped source.");
+        }
+        else
+        {
+            if (authority != rebind.Prior.AuthoritySha256 || a.Deployments.Length != 1 || b.Deployments.Length != 1
+                || a.Deployments[0].DeploymentId != rebind.PreviousDeployment
+                || rebind.Next.DeploymentId == rebind.PreviousDeployment
+                || b.Deployments[0].DeploymentId != rebind.Next.DeploymentId
+                || b.Deployments[0].StorageIdentitySha256 != rebind.Next.StorageIdentitySha256
+                || b.Deployments[0].VerifiedAuthoritySha256 != rebind.Prior.AuthoritySha256
+                || b.Deployments[0].VerifiedObjectSetSha256 != rebind.Prior.ObjectSetSha256
+                || Digest(a with { Deployments = [] }) != Digest(b with { Deployments = [] }))
+                throw new InvalidDataException("The rebound candidate differs outside its exact stopped deployment binding.");
+        }
         var original = await ServerHeadersAsync(source, ct);
         var copy = await ServerHeadersAsync(restored, ct);
         if (!original.Keys.Order(StringComparer.Ordinal).SequenceEqual(copy.Keys.Order(StringComparer.Ordinal)))
@@ -39,17 +71,21 @@ internal static class ServerVolumeCanonicalPairVerifier
         ValidateAuthority(b, copy);
         byte[]? sourceAdmission = await ValidateStorageAdmissionAsync(a, source, ct);
         byte[]? restoredAdmission = await ValidateStorageAdmissionAsync(b, restored, ct);
-        if (!SameAdmission(sourceAdmission, restoredAdmission))
+        if (rebind is null ? !SameAdmission(sourceAdmission, restoredAdmission)
+            : sourceAdmission is null || restoredAdmission is null)
             throw new InvalidDataException("The restored canonical storage admission differs.");
 
         int objects = 0;
-        long total = 0;
+        long total = 0, restoredTotal = 0;
         using var setHash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
-        if (sourceAdmission is not null)
+        using var restoredSetHash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+        if (sourceAdmission is not null && restoredAdmission is not null)
         {
             objects++;
             total = sourceAdmission.LongLength;
+            restoredTotal = restoredAdmission.LongLength;
             AppendObject(setHash, CanonicalStorageAdmission.Key, sourceAdmission.LongLength, SHA256.HashData(sourceAdmission));
+            AppendObject(restoredSetHash, CanonicalStorageAdmission.Key, restoredAdmission.LongLength, SHA256.HashData(restoredAdmission));
         }
         foreach (string name in original.Keys.Order(StringComparer.Ordinal))
         {
@@ -67,7 +103,7 @@ internal static class ServerVolumeCanonicalPairVerifier
                     || key.Split('/').Any(p => p is "" or "." or "..") || ++objects > MaxObjects)
                     throw new InvalidDataException("The scoped object set exceeds its verified shape.");
                 using var left = new HashingSink(MaxTotalBytes - total);
-                using var right = new HashingSink(MaxTotalBytes - total);
+                using var right = new HashingSink(MaxTotalBytes - restoredTotal);
                 if (!await source.CopyToAsync(key, left, ct) || !await restored.CopyToAsync(key, right, ct)
                     || left.Length != right.Length)
                     throw new InvalidDataException("A required stored object is missing or has a different length.");
@@ -76,7 +112,9 @@ internal static class ServerVolumeCanonicalPairVerifier
                 if (!CryptographicOperations.FixedTimeEquals(lDigest, rDigest))
                     throw new InvalidDataException("A required stored object digest differs.");
                 total = checked(total + left.Length);
+                restoredTotal = checked(restoredTotal + right.Length);
                 AppendObject(setHash, key, left.Length, lDigest);
+                AppendObject(restoredSetHash, key, right.Length, rDigest);
             }
             if (!(await source.ListAsync(name + "/", ct)).Order(StringComparer.Ordinal).SequenceEqual(ordered)
                 || !(await restored.ListAsync(name + "/", ct)).Order(StringComparer.Ordinal).SequenceEqual(ordered))
@@ -87,11 +125,21 @@ internal static class ServerVolumeCanonicalPairVerifier
         var final = await ServerHeadersAsync(source, ct);
         if (!original.Keys.Order(StringComparer.Ordinal).SequenceEqual(final.Keys.Order(StringComparer.Ordinal)))
             throw new InvalidDataException("The source volume set changed during verification.");
-        if (Digest(await SnapshotAsync(sourceDb, ct)) != authority || Digest(await SnapshotAsync(restoredDb, ct)) != authority
+        if (Digest(await SnapshotAsync(sourceDb, ct)) != authority || Digest(await SnapshotAsync(restoredDb, ct)) != restoredAuthority
             || !SameAdmission(sourceAdmission, await ValidateStorageAdmissionAsync(a, source, ct))
             || !SameAdmission(restoredAdmission, await ValidateStorageAdmissionAsync(b, restored, ct)))
             throw new InvalidDataException("The password authority changed during verification.");
-        return new(original.Count, objects, total, authority, Convert.ToHexString(setHash.GetHashAndReset()));
+        var sourceReport = new Report(original.Count, objects, total, authority, Convert.ToHexString(setHash.GetHashAndReset()));
+        var restoredReport = new Report(copy.Count, objects, restoredTotal, restoredAuthority,
+            Convert.ToHexString(restoredSetHash.GetHashAndReset()));
+        if (rebind is null)
+        {
+            if (sourceReport != restoredReport) throw new InvalidDataException("The stopped pair digest differs.");
+            return sourceReport;
+        }
+        if (sourceReport != rebind.Prior)
+            throw new InvalidDataException("The retained original changed during candidate rebinding.");
+        return restoredReport;
     }
 
     // Serving readiness is a separate, strict condition from pair equality:
@@ -284,8 +332,9 @@ internal static class ServerVolumeCanonicalPairVerifier
             bool hasStableId = Guid.TryParse(header.VolumeId, out Guid id) && id != Guid.Empty;
             bool legacyMissingId = string.IsNullOrEmpty(header.VolumeId) && header.ServerPasswordWrapAuthority is null;
             if (header.Name != name || header.EncryptionMode != "server" || header.StorageMode != "chunk"
+                || header.EffectiveCipherAlgorithm == CistaNAS.Shared.Crypto.CipherAlgorithm.Aes256Xts
                 || !hasStableId && !legacyMissingId)
-                throw new InvalidDataException("Server volume has no verified chunk identity.");
+                throw new InvalidDataException("Unsupported legacy encrypted format or unverifiable server chunk identity.");
             result.Add(name, header);
         }
         return result;

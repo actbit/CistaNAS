@@ -192,6 +192,7 @@ internal sealed class ServerVolumePasswordWrapLifecycle(IServiceScopeFactory sco
     private static Guid RequireVolume(VolumeHeader header, bool canonical)
     {
         if (!header.Encrypted || header.IsE2ee || header.EncryptionMode != "server" || header.StorageMode != "chunk"
+            || header.EffectiveCipherAlgorithm == CistaNAS.Shared.Crypto.CipherAlgorithm.Aes256Xts
             || !Guid.TryParse(header.VolumeId, out Guid id) || id == Guid.Empty
             || string.IsNullOrWhiteSpace(header.Name) || header.Name.Length > 128
             || string.IsNullOrWhiteSpace(header.OwnerUser)

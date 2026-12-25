@@ -67,6 +67,7 @@ internal sealed class ServerVolumePasswordWrapAuthority(IServiceScopeFactory sco
             || marker.Revision == Guid.Empty || marker.VolumeName != header.Name || string.IsNullOrWhiteSpace(marker.OwnerAccountId)
             || header.ServerPasswordWrapAuthority != VolumeHeader.CanonicalServerPasswordWraps
             || !header.Encrypted || header.IsE2ee || header.EncryptionMode != "server" || header.StorageMode != "chunk"
+            || header.EffectiveCipherAlgorithm == CistaNAS.Shared.Crypto.CipherAlgorithm.Aes256Xts
             || string.IsNullOrWhiteSpace(header.OwnerUser)
             || header.UserKeys.Any(pair => pair.Value.WrapType != "ecdh"))
             throw new InvalidDataException("The canonical password-wrap header and DB marker do not match.");

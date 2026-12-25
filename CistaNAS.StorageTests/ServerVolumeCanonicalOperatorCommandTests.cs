@@ -25,6 +25,8 @@ public sealed class ServerVolumeCanonicalOperatorCommandTests
         string candidate = Directory.CreateTempSubdirectory("canonical-operator-candidate-").FullName;
         string readyCopy = Directory.CreateTempSubdirectory("canonical-operator-ready-copy-").FullName;
         string boundCopy = Directory.CreateTempSubdirectory("canonical-operator-bound-copy-").FullName;
+        string reboundCopy = Directory.CreateTempSubdirectory("canonical-operator-rebound-copy-").FullName;
+        Dictionary<string, byte[]>? retainedRuntimeHashes = null;
         byte[] original = new byte[1024 * 1024 + 37];
         new Random(105).NextBytes(original);
         try
@@ -163,10 +165,46 @@ public sealed class ServerVolumeCanonicalOperatorCommandTests
             Assert.False(File.Exists(Path.Combine(boundCopy, "test.db-wal")));
             Assert.False(File.Exists(Path.Combine(boundCopy, "test.db-shm")));
             Console.WriteLine("CANONICAL_WRAP_ACTUAL_PROGRAM_CANDIDATE STOP_REQUIRED VERIFY IMPORT OLD_SOURCE_UNCHANGED FULL_SHA ORDINARY_REFUSED ALIASED_ROOT_DB_REFUSED CANONICAL_PAIR_READY LEGACY_PAIR_REFUSED PREPARED_BINDING_WRONG_DB_REFUSED BOUND_PAIR_MARKER_VERIFIED");
-            await CanonicalStockRuntimeFixture.ExerciseAsync(program, candidate, user, password, volume, original);
+            await CanonicalStockRuntimeFixture.ExerciseAsync(program, candidate, user, password, volume, original, async () =>
+            {
+                await CheckpointCandidateAsync();
+                var retainedState = await ServerVolumeCanonicalRuntimeAdmission.ReadAsync(new LocalStorageProvider(candidate), default);
+                Assert.NotNull(retainedState);
+                Assert.Null(retainedState!.State.WriterId);
+                retainedRuntimeHashes = new Dictionary<string, byte[]>();
+                foreach (string path in Directory.EnumerateFiles(candidate, "*", SearchOption.AllDirectories))
+                {
+                    string relative = Path.GetRelativePath(candidate, path);
+                    string target = Path.Combine(reboundCopy, relative);
+                    Directory.CreateDirectory(Path.GetDirectoryName(target)!);
+                    File.Copy(path, target);
+                    using var input = File.OpenRead(path);
+                    retainedRuntimeHashes.Add(relative, await SHA256.HashDataAsync(input));
+                }
+                var rebound = await RunAsync("rebind-serving-candidate", confirmed: true,
+                    configuredRoot: reboundCopy, configuredPriorRoot: candidate);
+                Assert.Equal(0, rebound.ExitCode);
+                Assert.Contains("CANONICAL_WRAP_OPERATOR_REBOUND_CANDIDATE", rebound.Text);
+                var reboundState = await ServerVolumeCanonicalRuntimeAdmission.ReadAsync(new LocalStorageProvider(reboundCopy), default);
+                Assert.NotNull(reboundState);
+                Assert.NotEqual(retainedState.State.DeploymentId, reboundState!.State.DeploymentId);
+                Assert.NotEqual(retainedState.State.StorageIdentitySha256, reboundState.State.StorageIdentitySha256);
+                Assert.Null(reboundState.State.WriterId);
+                return reboundCopy;
+            });
+            Assert.NotNull(retainedRuntimeHashes);
+            Assert.Equal(retainedRuntimeHashes!.Keys.Order(StringComparer.Ordinal),
+                Directory.EnumerateFiles(candidate, "*", SearchOption.AllDirectories).Select(p => Path.GetRelativePath(candidate, p)).Order(StringComparer.Ordinal));
+            foreach (var (relative, hash) in retainedRuntimeHashes)
+            {
+                using var input = File.OpenRead(Path.Combine(candidate, relative));
+                Assert.Equal(hash, await SHA256.HashDataAsync(input));
+            }
+            Console.WriteLine("CANONICAL_WRAP_REBOUND_ORIGINAL_ALL_FILES_UNCHANGED");
         }
         finally
         {
+            Directory.Delete(reboundCopy, true);
             Directory.Delete(boundCopy, true);
             Directory.Delete(readyCopy, true);
             Directory.Delete(candidate, true);

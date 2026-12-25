@@ -34,6 +34,7 @@ public sealed class ServerVolumeCanonicalPostgreSqlSeaweedQualificationTests
         string suffix = Guid.NewGuid().ToString("N");
         string live = "canonical_live_" + suffix;
         var restoredDatabases = new List<string>();
+        var restoredConnections = new Dictionary<string, string>(StringComparer.Ordinal);
         string prefix = "canonical-fixture-" + suffix;
         db.Pooling = false;
         var admin = new NpgsqlConnectionStringBuilder(db.ConnectionString) { Database = "postgres" };
@@ -56,7 +57,10 @@ public sealed class ServerVolumeCanonicalPostgreSqlSeaweedQualificationTests
                 (root, qualified) => TestHelper.BuildTestServices(
                     storageOpts: new StorageOptions { Provider = "s3" }, storageFactory: _ => OpenSource(),
                     existingDataRoot: root, canonicalWrapReadQualification: qualified,
-                    postgresConnection: liveConnection.ConnectionString), CaptureRestoreAsync, "PG_SEAWEED");
+                    postgresConnection: liveConnection.ConnectionString), CaptureRestoreAsync, "PG_SEAWEED",
+                (restoredRoot, username, password, volume, original) => CanonicalStockRuntimeFixture.ExerciseAsync(
+                    program, restoredRoot, username, password, volume, original, postgresConnection: restoredConnections[restoredRoot],
+                    filename: "fixture-0.bin", guest: "canonical-guest", guestPassword: "fixture-guest-new9!"));
 
             // Independent generated prefix, never the verified volume pair.
             // The compatible endpoint fixture may exercise conditional
@@ -167,6 +171,7 @@ public sealed class ServerVolumeCanonicalPostgreSqlSeaweedQualificationTests
                     Assert.Contains("CANONICAL_WRAP_OPERATOR_CANONICAL_PAIR_READY VOLUMES=2", ready.Text);
                     Console.WriteLine("CANONICAL_WRAP_ACTUAL_PROGRAM_PG_SEAWEED LEGACY_VERIFY LEGACY_READY_REFUSED CANONICAL_PAIR_READY");
                 }
+                restoredConnections.Add(copyRoot, restoredConnection.ConnectionString);
                 return TestHelper.BuildTestServices(existingDataRoot: copyRoot, canonicalWrapReadQualification: true,
                     postgresConnection: restoredConnection.ConnectionString);
             }

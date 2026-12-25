@@ -21,7 +21,7 @@ public sealed class ServerVolumeCanonicalMountQualificationTests
     internal static async Task VerifyAsync(
         Func<string?, bool, (IServiceProvider sp, string dataRoot)> buildLive,
         Func<string, Task<(IServiceProvider sp, string dataRoot)>> captureRestore,
-        string providerName)
+        string providerName, Func<string, string, string, string, byte[], Task>? exerciseStock = null)
     {
         const string user = "canonical-fixture", oldPassword = "fixture-old9!", newPassword = "fixture-new9!";
         const string blocker = "legacy-wrap-blocker";
@@ -287,6 +287,10 @@ public sealed class ServerVolumeCanonicalMountQualificationTests
                 Console.WriteLine($"CANONICAL_WRAP_{providerName}_DB_ADMISSION WRONG_BINDING_REFUSED SECOND_REFUSED STOPPED_VERIFY_REFUSED STALE_RELEASE_REFUSED DRAIN_RELEASE FULL_SHA");
                 Console.WriteLine($"CANONICAL_WRAP_{providerName}_COMBINED_ADMISSION STORAGE_DB_MATCH SECOND_REFUSED WRONG_STORAGE_REFUSED DRAIN_RELEASE FULL_SHA");
             }
+            // All restored provider scopes are stopped and both claims
+            // released before the real stock subprocess opens this pair.
+            if (exerciseStock is not null)
+                await exerciseStock(restoredRoot!, user, newPassword, names[0], files[0].Content[0]);
             Console.WriteLine($"CANONICAL_WRAP_{providerName}_REAL_VOLUME_REOPEN VOLUMES=2 FILES=4 FULL_SHA OLD_REJECTED INDEPENDENT_PAIR ACCOUNT_ENTRY LEGACY_MIX_REFUSED GRANT_REVOKE CREATE_RETIRE_REPLAY");
         }
         finally

@@ -27,6 +27,7 @@ internal static class ServerVolumePasswordWrapImportPlan
             if (!header.Encrypted || header.IsE2ee) continue;
             if (!string.Equals(header.EncryptionMode, "server", StringComparison.Ordinal)
                 || !string.Equals(header.StorageMode, "chunk", StringComparison.Ordinal)
+                || header.EffectiveCipherAlgorithm == CistaNAS.Shared.Crypto.CipherAlgorithm.Aes256Xts
                 || !Guid.TryParse(header.VolumeId, out Guid volumeId) || volumeId == Guid.Empty
                 || !volumes.Add(volumeId) || !header.UserKeys.TryGetValue(header.OwnerUser, out var owner)
                 || !string.Equals(owner.WrapType, "password", StringComparison.Ordinal))

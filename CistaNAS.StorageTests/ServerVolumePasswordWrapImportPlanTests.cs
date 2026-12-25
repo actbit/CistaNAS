@@ -17,6 +17,8 @@ public sealed class ServerVolumePasswordWrapImportPlanTests
     [InlineData("pending")]
     [InlineData("duplicate")]
     [InlineData("unknown-account")]
+    [InlineData("legacy-file")]
+    [InlineData("legacy-xts")]
     public async Task PlansOnlyExclusivelyRecoverableServerWrapsAndNeverWrites(string fixture)
     {
         await using var connection = new SqliteConnection("Data Source=:memory:");
@@ -42,6 +44,8 @@ public sealed class ServerVolumePasswordWrapImportPlanTests
                 Encrypted = true, EncryptionMode = "server", StorageMode = "chunk", VolumeId = id.ToString("N"),
                 OwnerUser = fixture == "unknown-account" ? "missing-fixture" : owner,
             };
+            if (fixture == "legacy-file") server.StorageMode = "local";
+            if (fixture == "legacy-xts") server.CipherAlgorithm = "";
             var kdf = KdfSpec.LegacyPbkdf2(1000);
             server.AddUserWrap(server.OwnerUser, password, expected, kdf);
             if (fixture == "pending") server.BeginRewrapUser(owner, password, "Fixture-other9!", kdf);

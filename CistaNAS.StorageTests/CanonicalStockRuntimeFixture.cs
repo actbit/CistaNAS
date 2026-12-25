@@ -9,6 +9,7 @@ using System.Text.Json;
 using CistaNAS.Web.Identity;
 using CistaNAS.Web.Storage;
 using Microsoft.Data.Sqlite;
+using Npgsql;
 using Xunit;
 
 namespace CistaNAS.StorageTests;
@@ -21,8 +22,10 @@ internal static class CanonicalStockRuntimeFixture
     internal const string Guest = "operator-guest";
     internal const string GuestPassword = "Operator-guest9!";
     internal static async Task ExerciseAsync(string program, string root, string user,
-        string oldPassword, string volume, byte[] original)
+        string oldPassword, string volume, byte[] original, Func<Task<string>>? rebindCopy = null,
+        string? postgresConnection = null, string filename = "fixture.bin", string guest = Guest, string guestPassword = GuestPassword)
     {
+        string activeRoot = root;
         Assert.True(OperatingSystem.IsLinux());
         const string next = "Operator-new-generation9!", created = "operator-runtime-created";
         byte[] second = new byte[4133];
@@ -59,7 +62,7 @@ internal static class CanonicalStockRuntimeFixture
                 string oldToken = await LoginAsync(client, user, oldPassword, HttpStatusCode.OK)
                     ?? throw new IOException("No fixture token.");
                 await MountAsync(client, oldToken, volume, user, oldPassword, HttpStatusCode.OK);
-                await AssertFileAsync(client, oldToken, volume, "fixture.bin", original);
+                await AssertFileAsync(client, oldToken, volume, filename, original);
                 await PostAsync(client, oldToken, $"/api/v1/volumes/{volume}/lock", null, HttpStatusCode.NoContent);
                 await PostAsync(client, oldToken, "/api/v1/auth/change-password", new { oldPassword, newPassword = next }, HttpStatusCode.OK);
                 using (var stale = await SendAsync(client, HttpMethod.Get, "/api/v1/volumes", oldToken, null))
@@ -68,7 +71,7 @@ internal static class CanonicalStockRuntimeFixture
                 string token = await LoginAsync(client, user, next, HttpStatusCode.OK) ?? throw new IOException("No new token.");
                 await MountAsync(client, token, volume, user, oldPassword, HttpStatusCode.BadRequest);
                 await MountAsync(client, token, volume, user, next, HttpStatusCode.OK);
-                await AssertFileAsync(client, token, volume, "fixture.bin", original);
+                await AssertFileAsync(client, token, volume, filename, original);
 
                 await PostAsync(client, token, "/api/v1/volumes", new { name = created, username = user, password = next, encrypted = true }, HttpStatusCode.Created);
                 using (var written = await SendAsync(client, HttpMethod.Post, $"/api/v1/files/{created}/fixture.bin", token, new ByteArrayContent(second)))
@@ -76,13 +79,13 @@ internal static class CanonicalStockRuntimeFixture
                 await AssertFileAsync(client, token, created, "fixture.bin", second);
                 await PostAsync(client, token, $"/api/v1/volumes/{created}/lock", null, HttpStatusCode.NoContent);
                 await PostAsync(client, token, $"/api/v1/volumes/{created}/grant",
-                    new { targetUsername = Guest, targetPassword = GuestPassword, granterPassword = next }, HttpStatusCode.OK);
-                string guestToken = await LoginAsync(client, Guest, GuestPassword, HttpStatusCode.OK)
+                    new { targetUsername = guest, targetPassword = guestPassword, granterPassword = next }, HttpStatusCode.OK);
+                string guestToken = await LoginAsync(client, guest, guestPassword, HttpStatusCode.OK)
                     ?? throw new IOException("No guest token.");
-                await MountAsync(client, guestToken, created, Guest, GuestPassword, HttpStatusCode.OK);
+                await MountAsync(client, guestToken, created, guest, guestPassword, HttpStatusCode.OK);
                 await AssertFileAsync(client, guestToken, created, "fixture.bin", second);
                 await PostAsync(client, token, $"/api/v1/volumes/{created}/lock", null, HttpStatusCode.NoContent);
-                await PostAsync(client, token, $"/api/v1/volumes/{created}/revoke", new { targetUsername = Guest }, HttpStatusCode.OK);
+                await PostAsync(client, token, $"/api/v1/volumes/{created}/revoke", new { targetUsername = guest }, HttpStatusCode.OK);
                 using (var revoked = await SendAsync(client, HttpMethod.Get, $"/api/v1/files/{created}/fixture.bin", guestToken, null))
                     Assert.Equal(HttpStatusCode.Forbidden, revoked.StatusCode);
                 // First volume remains mounted; stock shutdown must drain
@@ -97,12 +100,29 @@ internal static class CanonicalStockRuntimeFixture
                 var token = await LoginAsync(client, user, next, HttpStatusCode.OK) ?? throw new IOException("No restart token.");
                 await MountAsync(client, token, volume, user, next, HttpStatusCode.OK);
                 await MountAsync(client, token, created, user, next, HttpStatusCode.OK);
-                await AssertFileAsync(client, token, volume, "fixture.bin", original);
+                await AssertFileAsync(client, token, volume, filename, original);
                 await AssertFileAsync(client, token, created, "fixture.bin", second);
                 await reopened.StopAsync();
             }
             await AssertClosedAsync();
-            Console.WriteLine("CANONICAL_WRAP_ACTUAL_STOCK_RUNTIME HTTPS OLD_JWT_LOGIN_WRAP_REFUSED NEW_LOGIN_FULL_SHA CREATE_WRITE GRANT_REVOKE SECOND_PROCESS_REFUSED DRAIN_RESTART_FULL_SHA");
+            string providerMarker = postgresConnection is null ? "CANONICAL_WRAP_ACTUAL_STOCK_RUNTIME" : "CANONICAL_WRAP_ACTUAL_STOCK_RUNTIME_PG_LOCAL";
+            Console.WriteLine(providerMarker + " HTTPS OLD_JWT_LOGIN_WRAP_REFUSED NEW_LOGIN_FULL_SHA CREATE_WRITE GRANT_REVOKE SECOND_PROCESS_REFUSED DRAIN_RESTART_FULL_SHA");
+            if (rebindCopy is null) return;
+            activeRoot = await rebindCopy();
+            await AssertClosedAsync();
+            await using (var restored = await StartAsync())
+            {
+                using var client = Client(restored.Origin);
+                string token = await LoginAsync(client, user, next, HttpStatusCode.OK)
+                    ?? throw new IOException("No independently restored login token.");
+                await MountAsync(client, token, volume, user, next, HttpStatusCode.OK);
+                await MountAsync(client, token, created, user, next, HttpStatusCode.OK);
+                await AssertFileAsync(client, token, volume, filename, original);
+                await AssertFileAsync(client, token, created, "fixture.bin", second);
+                await restored.StopAsync();
+            }
+            await AssertClosedAsync();
+            Console.WriteLine("CANONICAL_WRAP_ACTUAL_STOCK_REBOUND_RESTORE NEW_STORAGE_NEW_DEPLOYMENT HTTPS LOGIN TWO_FILES_FULL_SHA DRAIN_RELEASE");
         }
         finally { Directory.Delete(certRoot, true); }
 
@@ -117,9 +137,9 @@ internal static class CanonicalStockRuntimeFixture
             start.Environment["Kestrel__Certificates__Default__Path"] = certPath;
             start.Environment["Kestrel__Certificates__Default__Password"] = certPassword;
             start.Environment["CistaNas__Network__SchemeMode"] = "https-redirect";
-            start.Environment["CistaNas__DataRoot"] = root;
-            start.Environment["CistaNas__Database__Provider"] = "sqlite";
-            start.Environment["CistaNas__Database__ConnectionString"] = Path.Combine(root, "test.db");
+            start.Environment["CistaNas__DataRoot"] = activeRoot;
+            start.Environment["CistaNas__Database__Provider"] = postgresConnection is null ? "sqlite" : "postgresql";
+            start.Environment["CistaNas__Database__ConnectionString"] = postgresConnection ?? Path.Combine(activeRoot, "test.db");
             start.Environment["CistaNas__Database__CanonicalServerPasswordWrapsEnabled"] = "true";
             start.Environment["CistaNas__Storage__Provider"] = "local";
             start.Environment["CistaNas__Backup__Enabled"] = "false";
@@ -197,16 +217,26 @@ internal static class CanonicalStockRuntimeFixture
 
         async Task AssertClosedAsync()
         {
-            var storage = new LocalStorageProvider(root);
+            var storage = new LocalStorageProvider(activeRoot);
             var state = await ServerVolumeCanonicalRuntimeAdmission.ReadAsync(storage, default);
             Assert.NotNull(state);
             Assert.Null(state!.State.WriterId);
-            await using var sqlite = new SqliteConnection(new SqliteConnectionStringBuilder
-            { DataSource = Path.Combine(root, "test.db"), Mode = SqliteOpenMode.ReadOnly, Pooling = false }.ConnectionString);
-            await sqlite.OpenAsync();
-            await using var query = sqlite.CreateCommand();
-            query.CommandText = "SELECT COUNT(*) FROM ServerVolumeCanonicalDeployments WHERE WriterId IS NULL";
-            Assert.Equal(1L, await query.ExecuteScalarAsync());
+            if (postgresConnection is null)
+            {
+                await using var sqlite = new SqliteConnection(new SqliteConnectionStringBuilder
+                { DataSource = Path.Combine(activeRoot, "test.db"), Mode = SqliteOpenMode.ReadOnly, Pooling = false }.ConnectionString);
+                await sqlite.OpenAsync();
+                await using var query = sqlite.CreateCommand();
+                query.CommandText = "SELECT COUNT(*) FROM ServerVolumeCanonicalDeployments WHERE WriterId IS NULL";
+                Assert.Equal(1L, await query.ExecuteScalarAsync());
+            }
+            else
+            {
+                await using var pg = new NpgsqlConnection(new NpgsqlConnectionStringBuilder(postgresConnection) { Pooling = false }.ConnectionString);
+                await pg.OpenAsync();
+                await using var query = new NpgsqlCommand("SELECT COUNT(*) FROM \"ServerVolumeCanonicalDeployments\" WHERE \"WriterId\" IS NULL", pg);
+                Assert.Equal(1L, await query.ExecuteScalarAsync());
+            }
         }
     }
 
