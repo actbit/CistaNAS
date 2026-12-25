@@ -3,6 +3,8 @@ using System.Net.Http.Headers;
 using System.Net.Http.Json;
 using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
+using System.Text;
+using System.Text.Json;
 using CistaNAS.Web.Api;
 using CistaNAS.Web.Configuration;
 using CistaNAS.Web.Identity;
@@ -52,6 +54,9 @@ internal static class CanonicalPasswordHttpsFixture
 
         var builder = WebApplication.CreateBuilder();
         builder.Logging.ClearProviders();
+        builder.Logging.AddSimpleConsole();
+        builder.Logging.AddFilter("Microsoft.AspNetCore.Http.RequestDelegateFactory", LogLevel.Debug);
+        builder.Configuration["AllowedHosts"] = "127.0.0.1";
         builder.WebHost.ConfigureKestrel(k => k.Listen(IPAddress.Loopback, 0, o => o.UseHttps(leaf)));
         builder.Services.AddScoped(_ => new Bridge(product.CreateAsyncScope()));
         builder.Services.AddScoped(sp => sp.GetRequiredService<Bridge>().Services.GetRequiredService<AuthService>());
@@ -112,7 +117,7 @@ internal static class CanonicalPasswordHttpsFixture
                 VerificationFlags = X509VerificationFlags.NoFlag
             };
             policy.CustomTrustStore.Add(ca);
-            using var handler = new SocketsHttpHandler();
+            using var handler = new SocketsHttpHandler { UseProxy = false };
             handler.SslOptions.CertificateChainPolicy = policy;
             using var client = new HttpClient(handler) { BaseAddress = origin };
 
@@ -130,8 +135,15 @@ internal static class CanonicalPasswordHttpsFixture
 
             async Task<string?> LoginAsync(string password, HttpStatusCode expected)
             {
-                using var response = await client.PostAsJsonAsync("/api/v1/auth/login",
-                    new LoginRequest(user, password), deadline.Token);
+                using var body = new StringContent(JsonSerializer.Serialize(new { username = user, password }),
+                    Encoding.UTF8, "application/json");
+                using var response = await client.PostAsync("/api/v1/auth/login", body, deadline.Token);
+                if (response.StatusCode != expected)
+                {
+                    string diagnostic = await response.Content.ReadAsStringAsync(deadline.Token);
+                    // Only generated fixture requests are sent to this listener.
+                    Console.WriteLine($"CANONICAL_FIXTURE_LOGIN_STATUS {(int)response.StatusCode} TYPE={response.Content.Headers.ContentType} BODY={diagnostic[..Math.Min(500, diagnostic.Length)]}");
+                }
                 Assert.Equal(expected, response.StatusCode);
                 if (expected != HttpStatusCode.OK) return null;
                 return (await response.Content.ReadFromJsonAsync<LoginResponse>(cancellationToken: deadline.Token))?.AccessToken;
@@ -140,7 +152,8 @@ internal static class CanonicalPasswordHttpsFixture
             {
                 using var request = new HttpRequestMessage(HttpMethod.Post, "/api/v1/auth/change-password")
                 {
-                    Content = JsonContent.Create(new { oldPassword = old, newPassword = next })
+                    Content = new StringContent(JsonSerializer.Serialize(new { oldPassword = old, newPassword = next }),
+                        Encoding.UTF8, "application/json")
                 };
                 request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", token);
                 using var response = await client.SendAsync(request, deadline.Token);
