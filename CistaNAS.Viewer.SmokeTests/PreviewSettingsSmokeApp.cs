@@ -30,7 +30,7 @@ public sealed class PreviewSettingsSmokeApp : Application
             try
             {
                 await Task.Delay(100);
-                if (window.TryGetPlatformHandle()?.Handle == IntPtr.Zero) throw new InvalidOperationException("native window");
+                if (window.TryGetPlatformHandle()?.Handle is not { } handle || handle == IntPtr.Zero) throw new InvalidOperationException("native window");
                 var boxes = window.GetVisualDescendants().OfType<TextBox>().ToArray();
                 if (boxes.Length != 4) throw new InvalidOperationException("settings inputs");
                 void Click(string label)

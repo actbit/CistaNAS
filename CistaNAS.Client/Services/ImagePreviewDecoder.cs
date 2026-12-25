@@ -68,7 +68,10 @@ public static class ImagePreviewDecoder
             throw new InvalidDataException("PNG または JPEG の画像を選んでください。");
         int width = codec.Info.Width, height = codec.Info.Height;
         if ((long)width * height > maxPixels)
+        {
+            if (reserve is not null) throw new BufferedPreviewLimitException("画像の画素数が表示上限を超えています。");
             throw new InvalidDataException("画像の画素数が表示上限を超えています。");
+        }
         reserve?.Invoke(width, height);
         firstFrameOnly = inspectAnimation && codec.EncodedFormat == SKEncodedImageFormat.Webp
             && codec.FrameCount > 1;

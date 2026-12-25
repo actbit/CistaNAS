@@ -353,15 +353,16 @@ public sealed partial class V8ReceiverSlotsViewModel
                 : await discovery.OpenCertifiedVolumeFileAsync(volume, owner, hint, password, stop.Token))
                 ?? throw new InvalidDataException();
             CryptographicOperations.ZeroMemory(password);
-            BufferedPreviewBudget.Lease? fileReservation = PreviewBudget.ReserveFile(reader.Length, decode is not null, v8: true);
-            // The typed reader is scoped to an exact generation and authenticates empty files too.
+            // Retain the existing stage-until-current reader wrapper for buffered previews.
+            using var content = new V8ReadOnlyFileContent(selected.FileId.ToString("D") + ".txt", reader);
+            BufferedPreviewBudget.Lease? fileReservation = PreviewBudget.ReserveFile(content.Length, decode is not null, v8: true);
             byte[] bytes = [];
             try
             {
-                bytes = new byte[checked((int)reader.Length)];
+                bytes = new byte[checked((int)content.Length)];
                 for (int offset = 0; offset < bytes.Length;)
-                    {
-                    int count = await reader.ReadAsync(offset, bytes.AsMemory(offset), stop.Token);
+                {
+                    int count = await content.ReadAsync(offset, bytes.AsMemory(offset), stop.Token);
                     if (count <= 0) throw new EndOfStreamException();
                     offset += count;
                 }
