@@ -20,7 +20,7 @@ internal sealed class ServerVolumePasswordPublisher(IServiceScopeFactory scopes)
         IReadOnlyCollection<Replacement> replacements, CancellationToken ct)
     {
         if (string.IsNullOrWhiteSpace(accountId) || string.IsNullOrWhiteSpace(expectedStamp)
-            || replacements.Count is < 1 or > 1024)
+            || replacements.Count > 1024)
             return Outcome.StaleSnapshot;
 
         var payloads = new Dictionary<Guid, Replacement>(replacements.Count);

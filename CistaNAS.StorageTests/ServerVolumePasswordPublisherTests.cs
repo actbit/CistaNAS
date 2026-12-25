@@ -135,6 +135,8 @@ public sealed class ServerVolumePasswordPublisherTests
                 await publisher.PublishAsync(id, stamp, oldPassword, newPassword, outdated, default));
             Assert.Equal(ServerVolumePasswordPublisher.Outcome.StaleSnapshot,
                 await publisher.PublishAsync(id, stamp, oldPassword, newPassword, replacements[..1], default));
+            Assert.Equal(ServerVolumePasswordPublisher.Outcome.StaleSnapshot,
+                await publisher.PublishAsync(id, stamp, oldPassword, newPassword, [], default));
             Assert.Equal(ServerVolumePasswordPublisher.Outcome.CredentialsRejected,
                 await publisher.PublishAsync(id, stamp, "wrong-fixture9!", newPassword, replacements, default));
 

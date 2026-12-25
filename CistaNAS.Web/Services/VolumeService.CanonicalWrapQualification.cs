@@ -63,7 +63,7 @@ public sealed partial class VolumeService
             var db = scope.ServiceProvider.GetRequiredService<AppDbContext>();
             var rows = await db.Set<ServerVolumePasswordWrapRecord>().AsNoTracking()
                 .Where(row => row.AccountId == accountId).Take(1025).ToArrayAsync();
-            if (rows.Length is < 1 or > 1024 || !expected.SetEquals(rows.Select(row => row.VolumeId)))
+            if (rows.Length > 1024 || !expected.SetEquals(rows.Select(row => row.VolumeId)))
                 return ServerVolumePasswordPublisher.Outcome.StaleSnapshot;
 
             // Preparation changes no tracked row and no storage object. The

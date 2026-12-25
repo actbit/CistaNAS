@@ -133,9 +133,20 @@ internal static class CanonicalPasswordHttpsFixture
             Assert.NotNull(await LoginAsync(newPassword, HttpStatusCode.OK));
             Console.WriteLine("CANONICAL_WRAP_REAL_HTTPS_ACCOUNT LEGACY_MIX=400 COMMIT=200 OLD_JWT=401 OLD_LOGIN=401 NEW_LOGIN=200");
 
-            async Task<string?> LoginAsync(string password, HttpStatusCode expected)
+            // This account has no remaining server password wraps after
+            // revocation. Its account-only password change must remain usable.
+            const string guest = "canonical-guest", guestOld = "fixture-guest9!", guestNew = "fixture-guest-new9!";
+            string guestToken = await LoginAsync(guestOld, HttpStatusCode.OK, guest)
+                ?? throw new IOException("No guest login token");
+            Assert.Equal(HttpStatusCode.OK, await ChangeAsync(guestToken, guestOld, guestNew));
+            Assert.Equal(HttpStatusCode.Unauthorized, await ChangeAsync(guestToken, guestNew, guestOld));
+            Assert.Null(await LoginAsync(guestOld, HttpStatusCode.Unauthorized, guest));
+            Assert.NotNull(await LoginAsync(guestNew, HttpStatusCode.OK, guest));
+            Console.WriteLine("CANONICAL_WRAP_HTTPS_ZERO_MEMBERSHIP COMMIT=200 OLD_JWT=401 OLD_LOGIN=401 NEW_LOGIN=200");
+
+            async Task<string?> LoginAsync(string password, HttpStatusCode expected, string? username = null)
             {
-                using var body = new StringContent(JsonSerializer.Serialize(new { username = user, password }),
+                using var body = new StringContent(JsonSerializer.Serialize(new { username = username ?? user, password }),
                     Encoding.UTF8, "application/json");
                 using var response = await client.PostAsync("/api/v1/auth/login", body, deadline.Token);
                 if (response.StatusCode != expected)

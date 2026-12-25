@@ -632,7 +632,9 @@ jobs:
             --logger 'console;verbosity=normal' --logger 'trx;LogFileName=canonical-wrap-pg-seaweed.trx' --results-directory artifacts/test-results
           grep -F 'CANONICAL_WRAP_PG_SEAWEED_REAL_VOLUME_REOPEN VOLUMES=2 FILES=4 FULL_SHA OLD_REJECTED INDEPENDENT_PAIR ACCOUNT_ENTRY LEGACY_MIX_REFUSED GRANT_REVOKE CREATE_RETIRE_REPLAY' artifacts/test-results/canonical-wrap-pg-seaweed.trx
           grep -F 'CANONICAL_WRAP_REAL_HTTPS_ACCOUNT LEGACY_MIX=400 COMMIT=200 OLD_JWT=401 OLD_LOGIN=401 NEW_LOGIN=200' artifacts/test-results/canonical-wrap-pg-seaweed.trx
+          grep -F 'CANONICAL_WRAP_HTTPS_ZERO_MEMBERSHIP COMMIT=200 OLD_JWT=401 OLD_LOGIN=401 NEW_LOGIN=200' artifacts/test-results/canonical-wrap-pg-seaweed.trx
           grep -F 'CANONICAL_WRAP_REAL_HTTPS_ACCOUNT LEGACY_MIX=400 COMMIT=200 OLD_JWT=401 OLD_LOGIN=401 NEW_LOGIN=200' artifacts/test-results/storage.trx
+          grep -F 'CANONICAL_WRAP_HTTPS_ZERO_MEMBERSHIP COMMIT=200 OLD_JWT=401 OLD_LOGIN=401 NEW_LOGIN=200' artifacts/test-results/storage.trx
           grep -E 'CANONICAL_WRAP_PG_SEAWEED_PAIR_VERIFIER VOLUMES=2 OBJECTS=[0-9]+ AUTHORITY=[0-9A-F]{64} OBJECT_SET=[0-9A-F]{64} WRONG_PAIR_REFUSED' artifacts/test-results/canonical-wrap-pg-seaweed.trx
           grep -E 'CANONICAL_WRAP_PG_SEAWEED_PRIOR_PAIR VOLUMES=2 OBJECTS=[0-9]+ AUTHORITY=[0-9A-F]{64} OBJECT_SET=[0-9A-F]{64} RETAINED' artifacts/test-results/canonical-wrap-pg-seaweed.trx
           grep -E 'CANONICAL_WRAP_SQLITE_PRIOR_PAIR VOLUMES=2 OBJECTS=[0-9]+ AUTHORITY=[0-9A-F]{64} OBJECT_SET=[0-9A-F]{64} RETAINED' artifacts/test-results/storage.trx
