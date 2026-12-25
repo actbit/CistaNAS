@@ -80,6 +80,13 @@ public sealed partial class VolumeService
             if (header.OwnerUser != granterUsername)
                 throw new VolumeException("オーナーのみがアクセス権を付与できます。");
 
+            if (header.ServerPasswordWrapAuthority is not null)
+            {
+                await ChangeQualifiedMembershipAsync(volumeName, header, granterUsername, targetUsername,
+                    granterPassword, targetPassword, revoke: false);
+                return;
+            }
+
             byte[]? masterKey = header.UnwrapMasterKey(granterUsername, granterPassword)
                 ?? throw new VolumeException("付与者の認証情報が正しくありません。");
 
@@ -109,6 +116,12 @@ public sealed partial class VolumeService
 
             if (header.RequiresGroupTransport && header.KeyEpoch > 0)
                 throw new VolumeException("共有 v2 のアクセス剥奪には GroupKey の更新が必要です。");
+            if (header.ServerPasswordWrapAuthority is not null)
+            {
+                await ChangeQualifiedMembershipAsync(volumeName, header, revokerUsername, targetUsername,
+                    null, null, revoke: true);
+                return;
+            }
             header.RemoveUserWrap(targetUsername);
             await _metaStore.SaveAsync(volumeName, header);
             RefreshMountedHeader(volumeName, header);

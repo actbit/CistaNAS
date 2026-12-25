@@ -327,6 +327,30 @@ public sealed class AccountService(
         if (!await userManager.CheckPasswordAsync(user, oldPassword))
             return false;
 
+        // The canonical qualification fixture is deliberately separate from
+        // ordinary DI. Exercise the actual account entry point without
+        // silently enabling a partially implemented authority in production.
+        await using var volumeScope = scopeFactory.CreateAsyncScope();
+        var candidate = volumeScope.ServiceProvider.GetService<VolumeService>();
+        if (candidate is { CanonicalWrapReadQualification: true })
+        {
+            try
+            {
+                var outcome = await candidate.PublishQualifiedCanonicalPasswordAsync(user.Id,
+                    username, user.SecurityStamp ?? "", oldPassword, newPassword);
+                if (outcome != ServerVolumePasswordPublisher.Outcome.Committed) return false;
+            }
+            catch (Exception ex) when (ex is InvalidDataException or VolumeException
+                or System.Security.Cryptography.CryptographicException or DbUpdateException)
+            {
+                logger.LogWarning("Canonical password publication refused; no legacy fallback.");
+                return false;
+            }
+            WebDav.BasicAuthHandler.InvalidateUser(username);
+            jwtSecurityStampCache?.Invalidate(username);
+            return true;
+        }
+
         // 先に Identity 側のパスワードを変更（失敗時は KEK 再ラップをスキップ）。
         // Identity の ChangePasswordAsync は SecurityStamp を更新するため、
         // この時点で既発行 JWT は全て無効化される（OnTokenValidated で検査）。

@@ -38,6 +38,7 @@ public sealed class ServerVolumeCanonicalMountQualificationTests
                 using var scope = provider.CreateScope();
                 var accounts = scope.ServiceProvider.GetRequiredService<UserManager<ApplicationUser>>();
                 Assert.True((await accounts.CreateAsync(new ApplicationUser { UserName = user }, oldPassword)).Succeeded);
+                Assert.True((await accounts.CreateAsync(new ApplicationUser { UserName = "canonical-guest" }, "fixture-guest9!")).Succeeded);
                 var volumes = provider.GetRequiredService<VolumeService>();
                 var service = scope.ServiceProvider.GetRequiredService<FileService>();
                 foreach (var row in files)
@@ -96,6 +97,14 @@ public sealed class ServerVolumeCanonicalMountQualificationTests
                         provider.GetRequiredService<VolumeMetadataStore>().SaveAsync(row.Volume, projected));
                     await volumes.LockAsync(row.Volume, user);
                 }
+                await Assert.ThrowsAsync<VolumeException>(() => volumes.GrantAccessAsync(names[0], user,
+                    oldPassword + "!", "canonical-guest", "fixture-guest9!"));
+                await volumes.GrantAccessAsync(names[0], user, oldPassword, "canonical-guest", "fixture-guest9!");
+                await volumes.MountAsync(names[0], "canonical-guest", "fixture-guest9!");
+                await AssertFilesAsync(service, names[0], files[0].Content);
+                await volumes.LockAsync(names[0], user);
+                await volumes.RevokeAccessAsync(names[0], user, "canonical-guest");
+                await Assert.ThrowsAsync<VolumeException>(() => volumes.MountAsync(names[0], "canonical-guest", "fixture-guest9!"));
                 var accounts = scope.ServiceProvider.GetRequiredService<UserManager<ApplicationUser>>();
                 var account = Assert.IsType<ApplicationUser>(await accounts.FindByNameAsync(user));
                 var db = scope.ServiceProvider.GetRequiredService<AppDbContext>();
@@ -108,8 +117,17 @@ public sealed class ServerVolumeCanonicalMountQualificationTests
                 var stamp = Assert.IsType<string>(account.SecurityStamp);
                 Assert.Equal(ServerVolumePasswordPublisher.Outcome.StaleSnapshot,
                     await publisher.PublishAsync(account.Id, stamp, oldPassword, newPassword, replacements[..1], default));
-                Assert.Equal(ServerVolumePasswordPublisher.Outcome.Committed,
-                    await publisher.PublishAsync(account.Id, stamp, oldPassword, newPassword, replacements, default));
+                // The actual account service refuses a partial legacy/canonical
+                // mixture without changing Identity or either wrapped key.
+                var auth = scope.ServiceProvider.GetRequiredService<AuthService>();
+                const string blocker = "legacy-wrap-blocker";
+                await volumes.CreateAsync(blocker, user, oldPassword, encrypted: true);
+                await volumes.LockAsync(blocker, user);
+                Assert.False(await auth.ChangePasswordAsync(user, oldPassword, newPassword));
+                Assert.True(await accounts.CheckPasswordAsync(account, oldPassword));
+                Assert.False(await accounts.CheckPasswordAsync(account, newPassword));
+                await volumes.DeleteVolumeAsync(blocker, user);
+                Assert.True(await auth.ChangePasswordAsync(user, oldPassword, newPassword));
             }
 
             // All fixture writers and DB contexts are stopped before this independently
@@ -137,7 +155,7 @@ public sealed class ServerVolumeCanonicalMountQualificationTests
                     await volumes.LockAsync(row.Volume, user);
                 }
             }
-            Console.WriteLine($"CANONICAL_WRAP_{providerName}_REAL_VOLUME_REOPEN VOLUMES=2 FILES=4 FULL_SHA OLD_REJECTED INDEPENDENT_PAIR");
+            Console.WriteLine($"CANONICAL_WRAP_{providerName}_REAL_VOLUME_REOPEN VOLUMES=2 FILES=4 FULL_SHA OLD_REJECTED INDEPENDENT_PAIR ACCOUNT_ENTRY LEGACY_MIX_REFUSED GRANT_REVOKE");
         }
         finally
         {
