@@ -81,7 +81,8 @@ public sealed partial class VolumeService
                 foreach (var replacement in replacements)
                     System.Security.Cryptography.CryptographicOperations.ZeroMemory(replacement.EncodedWrap);
             }
-        
+        });
+
     private async Task ChangeQualifiedMembershipAsync(string name, VolumeHeader header, string ownerName,
         string targetName, string? ownerPassword, string? targetPassword, bool revoke)
     {
