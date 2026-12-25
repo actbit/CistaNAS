@@ -135,6 +135,55 @@ public sealed class S3StorageProvider : IStorageProvider, IAsyncDisposable
         // the existing object with its own expected digest before advancing metadata.
     }
 
+    // Use only the existing qualified immutable-provider gate, plus the
+    // explicitly supported conditional replacement capability. Compatible
+    // endpoints do not gain production eligibility from this fixture.
+    internal async Task<bool> CompareExchangeCanonicalAdmissionAsync(byte[]? expected,
+        byte[] replacement, CancellationToken ct)
+    {
+        if (!SupportsImmutableCreate || !_conditionalRequests.PutIfNoneMatch || !_conditionalRequests.PutIfMatch)
+            throw new NotSupportedException("Conditional canonical storage admission is not qualified on this provider.");
+        string key = FullPath(CanonicalStorageAdmission.Key);
+        string? etag = null;
+        if (expected is not null)
+        {
+            try
+            {
+                using var response = await _client.GetObjectAsync(_bucket, key, ct);
+                if (response.ContentLength is < 1 or > CanonicalStorageAdmission.MaxBytes
+                    || string.IsNullOrWhiteSpace(response.ETag))
+                    throw new InvalidDataException("Canonical storage admission has an invalid length or ETag.");
+                byte[] current = new byte[(int)response.ContentLength];
+                await response.ResponseStream.ReadExactlyAsync(current, ct);
+                if (response.ResponseStream.ReadByte() != -1)
+                    throw new InvalidDataException("Canonical admission changed during read.");
+                if (!current.AsSpan().SequenceEqual(expected)) return false;
+                etag = response.ETag;
+            }
+            catch (AmazonS3Exception ex) when (ex.StatusCode == System.Net.HttpStatusCode.NotFound)
+            { return false; }
+        }
+
+        using var input = new MemoryStream(replacement, writable: false);
+        try
+        {
+            var response = await _client.PutObjectAsync(new PutObjectRequest
+            {
+                BucketName = _bucket, Key = key, InputStream = input,
+                IfNoneMatch = expected is null ? "*" : null,
+                IfMatch = etag,
+                AutoCloseStream = false, AutoResetStreamPosition = true
+            }, ct);
+            if (response.HttpStatusCode != System.Net.HttpStatusCode.OK)
+                throw new IOException("Conditional canonical admission gave an unknown response.");
+            return true;
+        }
+        catch (AmazonS3Exception ex) when (ex.StatusCode == System.Net.HttpStatusCode.PreconditionFailed)
+        { return false; }
+        // Conflict or lost acknowledgement leaves outcome unknown, never
+        // attempt an unconditional write, expiration or delete.
+    }
+
     public async Task WriteAsync(string blobPath, Stream content, CancellationToken ct = default)
     {
         // 呼び出し側が正しい Position を設定済みの前提。

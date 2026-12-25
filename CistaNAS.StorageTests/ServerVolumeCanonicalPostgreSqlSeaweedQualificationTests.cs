@@ -57,6 +57,17 @@ public sealed class ServerVolumeCanonicalPostgreSqlSeaweedQualificationTests
                     storageOpts: new StorageOptions { Provider = "s3" }, storageFactory: _ => OpenSource(),
                     existingDataRoot: root, canonicalWrapReadQualification: qualified,
                     postgresConnection: liveConnection.ConnectionString), CaptureRestoreAsync, "PG_SEAWEED");
+
+            // Independent generated prefix, never the verified volume pair.
+            // The compatible endpoint fixture may exercise conditional
+            // semantics; ordinary provider configuration remains disabled.
+            await using var ordinary = OpenAdmission(qualified: false);
+            await Assert.ThrowsAsync<NotSupportedException>(() => CanonicalStorageAdmission.CompareExchangeAsync(
+                ordinary, null, Guid.NewGuid().ToByteArray(), default));
+            await using var first = OpenAdmission(qualified: true);
+            await using var second = OpenAdmission(qualified: true);
+            await CanonicalStorageAdmissionTests.ExerciseAsync(first, second);
+            Console.WriteLine("CANONICAL_WRAP_PG_SEAWEED_STORAGE_ADMISSION SINGLE_CREATE SINGLE_EXCHANGE STALE_REFUSED PERSISTED ORDINARY_DISABLED");
         }
         finally
         {
@@ -78,6 +89,12 @@ public sealed class ServerVolumeCanonicalPostgreSqlSeaweedQualificationTests
             {
                 ServiceURL = endpoint, ForcePathStyle = true, AuthenticationRegion = "us-east-1"
             }));
+
+        S3StorageProvider OpenAdmission(bool qualified) => new("paired-multi-fixture", "us-east-1", endpoint,
+            prefix + "-admission", new AmazonS3Client(access, secret, new AmazonS3Config
+            {
+                ServiceURL = endpoint, ForcePathStyle = true, AuthenticationRegion = "us-east-1"
+            }), new S3ConditionalRequestOptions(), enableImmutableCreate: qualified, isolatedImmutableFixture: qualified);
 
         async Task<(IServiceProvider sp, string dataRoot)> CaptureRestoreAsync(string root)
         {
