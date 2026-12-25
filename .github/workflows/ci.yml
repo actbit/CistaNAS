@@ -811,6 +811,16 @@ jobs:
           test -f "$ordinary" && test -f "$smoke"
           if unzip -Z1 "$ordinary" | grep -E 'assets/viewer(-v8)?-video.enc'; then exit 1; fi
           unzip -Z1 "$smoke" | grep -Fx 'assets/viewer-v8-video.enc'
+          # Verify both the mobile-head runner and the core transport seam are absent from ordinary builds.
+          ordinary_core=CistaNAS.Mobile.Core/bin/Debug/net10.0/CistaNAS.Mobile.Core.dll
+          smoke_core=CistaNAS.Mobile.Core/bin/Debug/smoke/net10.0/CistaNAS.Mobile.Core.dll
+          ordinary_head=CistaNAS.Mobile/bin/Debug/net10.0-android/${{ matrix.runtime }}/CistaNAS.Mobile.dll
+          smoke_head=CistaNAS.Mobile/bin/Debug/smoke/net10.0-android/${{ matrix.runtime }}/CistaNAS.Mobile.dll
+          test -f "$ordinary_core" && test -f "$smoke_core" && test -f "$ordinary_head" && test -f "$smoke_head"
+          if grep -aFq 'SmokeV8HandlerFactory' "$ordinary_core" || grep -aFq 'AndroidUiFixture' "$ordinary_head"; then exit 1; fi
+          grep -aFq 'SmokeV8HandlerFactory' "$smoke_core"
+          grep -aFq 'AndroidUiFixture' "$smoke_head"
+          echo 'ANDROID_UI_TEST_BUILD_ISOLATION_PASS'
           aapt=$(find "$ANDROID_HOME/build-tools" -type f -name aapt | sort -V | tail -n1)
           test -x "$aapt"
           "$aapt" dump badging "$ordinary" | grep -F "package: name='com.cistanas.mobile'"

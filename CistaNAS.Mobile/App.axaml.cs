@@ -21,6 +21,10 @@ public class App : Avalonia.Application
     public override void OnFrameworkInitializationCompleted()
     {
         DeleteLegacyViewerCache();
+#if CISTANAS_ANDROID_SMOKE
+        var uiFixture = Testing.AndroidUiFixture.TryLoad();
+        Services ??= uiFixture?.CreateServices();
+#endif
         Services ??= new AppServices(
             new AndroidSecureKeyStore(),
             new AndroidAppSettings(),
@@ -29,7 +33,8 @@ public class App : Avalonia.Application
         if (ApplicationLifetime is ISingleViewApplicationLifetime single)
         {
             var shell = new ShellViewModel(Services.Navigation);
-            single.MainView = new ShellView { DataContext = shell };
+            var shellView = new ShellView { DataContext = shell };
+            single.MainView = shellView;
 
             // 401 検知 → ログイン画面へ戻す
             Services.SessionExpired += () =>
@@ -45,6 +50,10 @@ public class App : Avalonia.Application
 
             // 初期画面: サーバー URL 入力 (設定済みならプリフィル)
             Services.Navigation.NavigateTo(new ConnectViewModel(Services));
+#if CISTANAS_ANDROID_SMOKE
+            if (uiFixture is not null)
+                Avalonia.Threading.Dispatcher.UIThread.Post(async () => await uiFixture.RunAsync(shellView, Services));
+#endif
         }
 
         base.OnFrameworkInitializationCompleted();

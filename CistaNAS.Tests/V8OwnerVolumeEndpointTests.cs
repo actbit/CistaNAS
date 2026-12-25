@@ -947,13 +947,17 @@ public sealed partial class V8OwnerVolumeEndpointTests
                     await ReadExactAsync(ownerFiles, ownerFile, file, 2, key, second);
                     await ReadExactAsync(recipientFiles, recipientFile, file, 2, key, second);
                     bool nativeFixture = Environment.GetEnvironmentVariable("CISTANAS_V8_NATIVE_RECIPIENT_FIXTURE") == "1";
+                    string? androidUiDirectory = Environment.GetEnvironmentVariable("CISTANAS_ANDROID_UI_FIXTURE_DIR");
+                    bool androidUiFixture = !string.IsNullOrWhiteSpace(androidUiDirectory);
+                    if (nativeFixture && androidUiFixture) throw new InvalidOperationException("Select one native fixture.");
                     var imageFile = new V8FileDekContext(deployment, volume, Guid.NewGuid(), 1);
                     var videoFile = new V8FileDekContext(deployment, volume, Guid.NewGuid(), 1);
                     string? mp4Fixture = Environment.GetEnvironmentVariable("CISTANAS_V8_MP4_FIXTURE");
                     // Publish the PNG before capturing the canonical catalog revision for the
                     // later multi-login fixture. A real extra file commit advances that revision.
-                    if (nativeFixture)
+                    if (nativeFixture || androidUiFixture)
                     {
+                        if (androidUiFixture && mp4Fixture is null) throw new InvalidOperationException("Android UI fixture MP4 required.");
                         // A tiny genuine PNG lives only in this synthetic owner/recipient fixture.
                         using (var raster = new SkiaSharp.SKBitmap(13, 7))
                         {
@@ -1078,8 +1082,15 @@ public sealed partial class V8OwnerVolumeEndpointTests
                         await VerifyMobileReceivedPreviewAsync(origin, otherToken, deployment, recipientPin, ownerPin,
                             ownerEnrollment.Card, slotId, file.FileId, anotherFile.FileId,
                             System.Text.Encoding.UTF8.GetString(slotPassword), second, NewHandler,
-                            nativeFixture && mp4Fixture is not null ? videoFile.FileId : null,
-                            nativeFixture ? mp4Fixture : null);
+                            (nativeFixture || androidUiFixture) && mp4Fixture is not null ? videoFile.FileId : null,
+                            (nativeFixture || androidUiFixture) ? mp4Fixture : null);
+                        if (androidUiFixture)
+                        {
+                            await HoldForAndroidUiAsync(androidUiDirectory!, origin, cert, deployment, recipientPin, ownerPin,
+                                ownerEnrollment.Card, slotId, volume, videoFile.FileId,
+                                System.Text.Encoding.UTF8.GetString(slotPassword), mp4Fixture!);
+                            return;
+                        }
                         byte[] otherMetadata = verifiedBytes.ToArray();
                         otherMetadata[0] ^= 1;
                         await Assert.ThrowsAsync<InvalidDataException>(() => receiverSession.OpenRecipientPinnedFileAsync(

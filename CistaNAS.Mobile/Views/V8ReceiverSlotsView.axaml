@@ -44,7 +44,7 @@
             </ItemsControl.ItemTemplate>
           </ItemsControl>
           <TextBlock Text="{Binding ReceivedStatus}" TextWrapping="Wrap" />
-          <ListBox ItemsSource="{Binding ReceivedVolumes}" SelectedItem="{Binding SelectedReceivedVolume}" MaxHeight="220">
+          <ListBox x:Name="ReceivedVolumeList" ItemsSource="{Binding ReceivedVolumes}" SelectedItem="{Binding SelectedReceivedVolume}" MaxHeight="220">
             <ListBox.ItemTemplate>
               <DataTemplate x:DataType="vm:V8ReceivedVolumeRow">
                 <StackPanel>
@@ -57,9 +57,9 @@
           <Button Content="受信候補の次のページ" Command="{Binding NextReceivedPageCommand}" IsVisible="{Binding HasNextReceivedPage}" />
           <StackPanel Spacing="8" IsVisible="{Binding HasSelectedReceivedVolume}">
             <TextBlock Text="所有者の公開カードと、別経路で確認した ID・完全な署名指紋を入力してください。" TextWrapping="Wrap" />
-            <TextBox Text="{Binding ReceivedOwnerCard}" PlaceholderText="所有者の公開カード（JSON）" AcceptsReturn="True" MaxLength="16000" MaxHeight="120" />
-            <TextBox Text="{Binding ReceivedOwnerAccount}" PlaceholderText="別経路で確認済みの所有者 ID" MaxLength="256" />
-            <TextBox Text="{Binding ReceivedOwnerFingerprint}" PlaceholderText="別経路で確認済みの署名指紋" MaxLength="64" />
+            <TextBox x:Name="ReceivedOwnerCardInput" Text="{Binding ReceivedOwnerCard}" PlaceholderText="所有者の公開カード（JSON）" AcceptsReturn="True" MaxLength="16000" MaxHeight="120" />
+            <TextBox x:Name="ReceivedOwnerAccountInput" Text="{Binding ReceivedOwnerAccount}" PlaceholderText="別経路で確認済みの所有者 ID" MaxLength="256" />
+            <TextBox x:Name="ReceivedOwnerFingerprintInput" Text="{Binding ReceivedOwnerFingerprint}" PlaceholderText="別経路で確認済みの署名指紋" MaxLength="64" />
             <Button Content="受信候補の署名を照合" Command="{Binding CertifyReceivedVolumeCommand}" />
             <SelectableTextBlock Text="{Binding CertifiedReceivedVolume}" TextWrapping="Wrap" />
             <StackPanel Spacing="6" IsVisible="{Binding HasCertifiedSelection}">
@@ -67,7 +67,7 @@
                        IsEnabled="{Binding !IsBusy}" PlaceholderText="受け取り専用パスワード（署名付きファイル名）" />
               <Button Content="解錠して署名付きファイル名を表示" Command="{Binding LoadVerifiedReceivedNamesCommand}" IsEnabled="{Binding !IsBusy}" />
               <Button Content="共有ファイル候補を表示" Command="{Binding RefreshReceivedFilesCommand}" />
-              <ListBox ItemsSource="{Binding ReceivedFiles}" SelectedItem="{Binding SelectedReceivedFile}" MaxHeight="180">
+              <ListBox x:Name="ReceivedFileList" ItemsSource="{Binding ReceivedFiles}" SelectedItem="{Binding SelectedReceivedFile}" MaxHeight="180">
                 <ListBox.ItemTemplate>
                   <DataTemplate DataType="vm:V8ReceivedFileCandidateRow">
                     <TextBlock Text="{Binding Label}" TextWrapping="Wrap" />
@@ -75,7 +75,7 @@
                 </ListBox.ItemTemplate>
               </ListBox>
               <StackPanel Spacing="6" IsVisible="{Binding HasSelectedReceivedFile}">
-                <TextBox Text="{Binding ReceivedPreviewPassword}" PasswordChar="●" MaxLength="256"
+                <TextBox x:Name="ReceivedPreviewPasswordInput" Text="{Binding ReceivedPreviewPassword}" PasswordChar="●" MaxLength="256"
                          IsUndoEnabled="False" IsEnabled="{Binding !IsBusy}" PlaceholderText="受け取り専用パスワード" />
                 <Button Content="署名を照合してテキストを開く" Command="{Binding OpenReceivedPreviewCommand}"
                         IsEnabled="{Binding !IsBusy}" />

@@ -36,6 +36,10 @@
     <Compile Include="..\CistaNAS.Client\Services\ImagePreviewDecoder.cs" Link="Views\ImagePreviewDecoder.cs" />
   </ItemGroup>
 
+  <PropertyGroup Condition="'$(EnableAndroidSmokeTests)' == 'true' And '$(Configuration)' == 'Debug'">
+    <DefineConstants>$(DefineConstants);CISTANAS_ANDROID_SMOKE</DefineConstants>
+  </PropertyGroup>
+
   <!-- Native test entry points are absent from ordinary and release APKs. -->
   <ItemGroup>
     <Compile Remove="Testing\**\*.cs" />
