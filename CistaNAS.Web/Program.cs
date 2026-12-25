@@ -404,6 +404,15 @@ using (var initScope = app.Services.CreateAsyncScope())
     // EnsureCreated 由来のレガシー DB は InitialCreate をベースライン登録してから差分を適用
     var dbLogger = initScope.ServiceProvider.GetRequiredService<ILoggerFactory>().CreateLogger("DatabaseInitializer");
     await DatabaseInitializer.InitializeAsync(db, dbLogger);
+    if (builder.Configuration[ServerVolumeCanonicalOperatorCommand.CommandKey] is not null)
+    {
+        if (cloudSync is not null)
+            throw new InvalidOperationException("Canonical stopped import requires an independently restored local SQLite or PostgreSQL database.");
+        await ServerVolumeCanonicalOperatorCommand.RunAsync(builder.Configuration, db,
+            initScope.ServiceProvider.GetRequiredService<IStorageProvider>(),
+            app.Services.GetRequiredService<IServiceScopeFactory>(), CancellationToken.None);
+        return;
+    }
     // Until canonical lifecycle activation is qualified, never serve old
     // volume.json credentials from a DB that has canonical history.
     await ServerVolumePasswordWrapLifecycle.RequireOrdinaryStartupEmptyAsync(db, CancellationToken.None);

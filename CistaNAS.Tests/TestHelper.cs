@@ -21,7 +21,7 @@ public static class TestHelper
     public static (IServiceProvider sp, string dataRoot) BuildTestServices(
         VolumeOptions? volOpts = null, StorageOptions? storageOpts = null,
         Func<string, IStorageProvider>? storageFactory = null,
-        string? existingDataRoot = null, TimeProvider? clock = null, bool canonicalWrapReadQualification = false, string? postgresConnection = null)
+        string? existingDataRoot = null, TimeProvider? clock = null, bool canonicalWrapReadQualification = false, string? postgresConnection = null, bool applySqliteMigrations = false)
     {
         var dataRoot = existingDataRoot
             ?? Path.Combine(Path.GetTempPath(), "cista-test-" + Guid.NewGuid().ToString("N"));
@@ -41,7 +41,11 @@ public static class TestHelper
         var connStr = $"Data Source={dbPath};Mode=ReadWriteCreate;Cache=Shared;Pooling=False";
         services.AddDbContext<AppDbContext>(o =>
         {
-            if (postgresConnection is null) o.UseSqlite(connStr);
+            if (postgresConnection is null)
+            {
+                if (applySqliteMigrations) o.UseSqlite(connStr, m => m.MigrationsAssembly("CistaNAS.Web.Migrations.Sqlite"));
+                else o.UseSqlite(connStr);
+            }
             else o.UseNpgsql(postgresConnection, m => m.MigrationsAssembly("CistaNAS.Web.Migrations.PostgreSql"));
         });
 
@@ -110,7 +114,7 @@ public static class TestHelper
         using (var scope = sp.CreateAsyncScope())
         {
             var db = scope.ServiceProvider.GetRequiredService<AppDbContext>();
-            if (postgresConnection is null) db.Database.EnsureCreated();
+            if (postgresConnection is null && !applySqliteMigrations) db.Database.EnsureCreated();
             else db.Database.Migrate();
         }
 

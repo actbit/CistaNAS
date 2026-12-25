@@ -639,6 +639,7 @@ jobs:
           grep -E 'CANONICAL_WRAP_PG_SEAWEED_CANDIDATE_CUTOVER VOLUMES=2 DATA_OBJECTS=[0-9]+ UNCHANGED_DATA=[0-9A-F]{64} OLD_ID_ASSIGNED SOURCE_RETAINED' artifacts/test-results/canonical-wrap-pg-seaweed.trx
           grep -E 'CANONICAL_WRAP_SQLITE_CANDIDATE_CUTOVER VOLUMES=2 DATA_OBJECTS=[0-9]+ UNCHANGED_DATA=[0-9A-F]{64} OLD_ID_ASSIGNED SOURCE_RETAINED' artifacts/test-results/storage.trx
           grep -E 'CANONICAL_WRAP_SQLITE_PAIR_VERIFIER VOLUMES=2 OBJECTS=[0-9]+ AUTHORITY=[0-9A-F]{64} OBJECT_SET=[0-9A-F]{64} WRONG_PAIR_REFUSED' artifacts/test-results/storage.trx
+          grep -F 'CANONICAL_WRAP_ACTUAL_PROGRAM_CANDIDATE STOP_REQUIRED VERIFY IMPORT OLD_SOURCE_UNCHANGED FULL_SHA ORDINARY_REFUSED' artifacts/test-results/storage.trx
       - name: Container diagnostics
         if: failure()
         run: docker ps --all

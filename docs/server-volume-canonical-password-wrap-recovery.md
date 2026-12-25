@@ -1,0 +1,30 @@
+# Server-volume password-wrap recovery qualification
+
+This draft keeps canonical password-wrap lifecycle work out of ordinary serving until the writer and recovery contract is qualified. It does not change E2EE keys or V8 owner volumes. Do not use this candidate workflow against production data until the release gate is complete.
+
+## Stopped, independent candidate workflow
+
+1. Stop and drain every writer and storage operation. Retain a verified source DB/object pair, including any unrelated V8 or E2EE backup required by that deployment.
+2. Restore an independent candidate using separate database and storage identities. The candidate DB must have the current schema. The retained database must be an independently readable same-schema copy; the stopped operator does not migrate it.
+3. The normally configured `CistaNas` data root / database / storage identify **only the candidate**. The retained source is a separate existing local object-copy directory and a separate SQLite file or PostgreSQL database. The operator opens the retained SQLite read-only and requests read-only PostgreSQL transactions.
+4. Use the stock Program's explicit offline configuration:
+
+```text
+--canonical-wrap-candidate-command=verify
+--canonical-wrap-confirm-stopped-retained=true
+--canonical-wrap-prior-provider=sqlite
+--canonical-wrap-prior-storage-root=<absolute-retained-copy-directory>
+--canonical-wrap-prior-connection=<retained-DB-connection-string>
+```
+
+For PostgreSQL, use `postgresql` and supply the independently restored, read-only database connection through secret configuration rather than logging a credential on a command line. The candidate storage may be local or the qualified S3-compatible provider; the retained object copy is local.
+
+Only after verification, the same explicit command with `--canonical-wrap-candidate-command=import` imports legacy server password wraps into the candidate. It writes DB preparations before stripped headers, validates the exact stable owner and membership, and activates each completed lifecycle. Old server headers missing a stable ID are assigned one only in the independent candidate. All non-header ciphertext/catalog object digests must remain identical, and the retained source must still match the verified prior authority and object set.
+
+A failure leaves an unqualified candidate; do not automatically overwrite, delete, or promote it. The retained original pair is not modified. Recreate a fresh independent candidate from the retained pair if necessary. Ordinary startup refuses canonical history until the serving gate is implemented and verified.
+
+## What the verifier proves
+
+The bounded verifier compares exact scoped server-volume object sets and SHA-256 digests, owner and account IDs, password-wrap records and versions, lifecycle markers, and the account credential authority snapshot. Incomplete/retiring or divergent records are refused. It is not a live writer fence, a general-purpose backup command, a guarantee for unrelated V8/E2EE content, or a substitute for independently restoring the complete database dump and testing real file reads. Ordinary automatic backup stays fail-closed when canonical password authority exists.
+
+For acceptance, require independently restored SQLite/local and PostgreSQL/SeaweedFS-source fixture evidence, old and new credential results over HTTPS, all file digest matches, grant/revoke, create and interrupted-retirement replay, and eventually stock normal-serving startup/restore and cross-process writer fencing.
