@@ -25,7 +25,7 @@ internal sealed class ServerVolumeCanonicalDatabaseAdmission(IServiceScopeFactor
             throw new InvalidDataException("The independent canonical pair differs from its ready inventory.");
         if (await retainedDb.Set<ServerVolumeCanonicalDeploymentRecord>().AsNoTracking().AnyAsync(ct))
             throw new InvalidDataException("An already bound deployment requires explicit verified recovery, not a fresh binding.");
-        string identity = HashStorage(candidate);
+        string identity = StorageIdentityDigest(candidate);
         await using var tx = await candidateDb.Database.BeginTransactionAsync(IsolationLevel.Serializable, ct);
         if (await candidateDb.Set<ServerVolumeCanonicalDeploymentRecord>().AnyAsync(ct))
             throw new InvalidDataException("The candidate already has canonical deployment history.");
@@ -46,7 +46,7 @@ internal sealed class ServerVolumeCanonicalDatabaseAdmission(IServiceScopeFactor
     internal async Task<Claim?> TryAcquireAsync(Guid deploymentId, IStorageProvider storage, CancellationToken ct)
     {
         if (deploymentId == Guid.Empty) return null;
-        string identity = HashStorage(storage);
+        string identity = StorageIdentityDigest(storage);
         await using var scope = scopes.CreateAsyncScope();
         var db = scope.ServiceProvider.GetRequiredService<AppDbContext>();
         var rows = db.Set<ServerVolumeCanonicalDeploymentRecord>();
@@ -86,7 +86,7 @@ internal sealed class ServerVolumeCanonicalDatabaseAdmission(IServiceScopeFactor
     internal static bool IsDigest(string value) => value.Length == 64
         && value.All(c => c is >= '0' and <= '9' or >= 'A' and <= 'F');
 
-    private static string HashStorage(IStorageProvider storage)
+    internal static string StorageIdentityDigest(IStorageProvider storage)
     {
         if (string.IsNullOrWhiteSpace(storage.RecoveryIdentity))
             throw new InvalidDataException("The candidate storage binding is unavailable.");

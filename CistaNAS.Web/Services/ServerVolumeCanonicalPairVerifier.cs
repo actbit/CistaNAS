@@ -37,10 +37,20 @@ internal static class ServerVolumeCanonicalPairVerifier
             throw new InvalidDataException("The restored server-volume set differs.");
         ValidateAuthority(a, original);
         ValidateAuthority(b, copy);
+        byte[]? sourceAdmission = await ValidateStorageAdmissionAsync(a, source, ct);
+        byte[]? restoredAdmission = await ValidateStorageAdmissionAsync(b, restored, ct);
+        if (!SameAdmission(sourceAdmission, restoredAdmission))
+            throw new InvalidDataException("The restored canonical storage admission differs.");
 
         int objects = 0;
         long total = 0;
         using var setHash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+        if (sourceAdmission is not null)
+        {
+            objects++;
+            total = sourceAdmission.LongLength;
+            AppendObject(setHash, CanonicalStorageAdmission.Key, sourceAdmission.LongLength, SHA256.HashData(sourceAdmission));
+        }
         foreach (string name in original.Keys.Order(StringComparer.Ordinal))
         {
             var keys = await source.ListAsync(name + "/", ct);
@@ -77,7 +87,9 @@ internal static class ServerVolumeCanonicalPairVerifier
         var final = await ServerHeadersAsync(source, ct);
         if (!original.Keys.Order(StringComparer.Ordinal).SequenceEqual(final.Keys.Order(StringComparer.Ordinal)))
             throw new InvalidDataException("The source volume set changed during verification.");
-        if (Digest(await SnapshotAsync(sourceDb, ct)) != authority || Digest(await SnapshotAsync(restoredDb, ct)) != authority)
+        if (Digest(await SnapshotAsync(sourceDb, ct)) != authority || Digest(await SnapshotAsync(restoredDb, ct)) != authority
+            || !SameAdmission(sourceAdmission, await ValidateStorageAdmissionAsync(a, source, ct))
+            || !SameAdmission(restoredAdmission, await ValidateStorageAdmissionAsync(b, restored, ct)))
             throw new InvalidDataException("The password authority changed during verification.");
         return new(original.Count, objects, total, authority, Convert.ToHexString(setHash.GetHashAndReset()));
     }
@@ -93,11 +105,13 @@ internal static class ServerVolumeCanonicalPairVerifier
         if (headers.Values.Any(h => h.ServerPasswordWrapAuthority != VolumeHeader.CanonicalServerPasswordWraps))
             throw new InvalidDataException("A legacy server password volume remains; canonical serving is refused.");
         ValidateAuthority(snapshot, headers);
+        byte[]? admission = await ValidateStorageAdmissionAsync(snapshot, storage, ct);
         var current = await ServerHeadersAsync(storage, ct);
         if (!headers.Keys.Order(StringComparer.Ordinal).SequenceEqual(current.Keys.Order(StringComparer.Ordinal))
             || headers.Any(p => !JsonSerializer.SerializeToUtf8Bytes(p.Value)
                 .AsSpan().SequenceEqual(JsonSerializer.SerializeToUtf8Bytes(current[p.Key])))
-            || Digest(await SnapshotAsync(db, ct)) != Digest(snapshot))
+            || Digest(await SnapshotAsync(db, ct)) != Digest(snapshot)
+            || !SameAdmission(admission, await ValidateStorageAdmissionAsync(snapshot, storage, ct)))
             throw new InvalidDataException("Canonical serving authority changed during the stopped readiness check.");
         return headers.Count;
     }
@@ -117,6 +131,10 @@ internal static class ServerVolumeCanonicalPairVerifier
             throw new InvalidDataException("Cutover verification requires an independent candidate and retained stopped source.");
         var originalAuth = await SnapshotAsync(sourceDb, ct);
         var candidateAuth = await SnapshotAsync(candidateDb, ct);
+        if (originalAuth.Deployments.Length != 0 || candidateAuth.Deployments.Length != 0
+            || await ValidateStorageAdmissionAsync(originalAuth, source, ct) is not null
+            || await ValidateStorageAdmissionAsync(candidateAuth, candidate, ct) is not null)
+            throw new InvalidDataException("Legacy candidate cutover cannot modify an existing deployment admission.");
         string originalDigest = Digest(originalAuth);
         if (originalDigest != prior.AuthoritySha256)
             throw new InvalidDataException("The retained source authority differs from its verified prior cut.");
@@ -213,6 +231,26 @@ internal static class ServerVolumeCanonicalPairVerifier
             wraps.OrderBy(w => w.VolumeId).ThenBy(w => w.AccountId, StringComparer.Ordinal).ToArray(),
             deployments);
     }
+
+    private static async Task<byte[]?> ValidateStorageAdmissionAsync(Authority authority,
+        IStorageProvider storage, CancellationToken ct)
+    {
+        var marker = await ServerVolumeCanonicalRuntimeAdmission.ReadAsync(storage, ct);
+        if (authority.Deployments.Length == 0)
+        {
+            if (marker is not null) throw new InvalidDataException("Canonical storage admission has no matching DB deployment.");
+            return null;
+        }
+        var db = authority.Deployments.Single();
+        if (marker is null || marker.State.DeploymentId != db.DeploymentId
+            || marker.State.StorageIdentitySha256 != db.StorageIdentitySha256
+            || marker.State.WriterId is not null)
+            throw new InvalidDataException("Canonical storage and database admissions do not match a stopped deployment.");
+        return marker.Encoded;
+    }
+
+    private static bool SameAdmission(byte[]? a, byte[]? b) => a is null ? b is null
+        : b is not null && a.AsSpan().SequenceEqual(b);
 
     private static string Digest(Authority authority)
     {

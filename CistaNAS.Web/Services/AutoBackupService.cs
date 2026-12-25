@@ -358,6 +358,8 @@ public sealed class AutoBackupService : BackgroundService
     // Even an orphan record or a marker with no corresponding object must block it.
     private async Task RequireNoUnpairedServerVolumeWrapsAsync(CancellationToken ct)
     {
+        if (await ServerVolumeCanonicalRuntimeAdmission.ReadAsync(_storage, ct) is not null)
+            throw new CanonicalWrapPairRequiredException();
         if (_scopeFactory is null) return;
         await using var scope = _scopeFactory.CreateAsyncScope();
         var db = scope.ServiceProvider.GetService<AppDbContext>();

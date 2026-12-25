@@ -24,6 +24,7 @@ public sealed class ServerVolumeCanonicalOperatorCommandTests
         string root = source.dataRoot;
         string candidate = Directory.CreateTempSubdirectory("canonical-operator-candidate-").FullName;
         string readyCopy = Directory.CreateTempSubdirectory("canonical-operator-ready-copy-").FullName;
+        string boundCopy = Directory.CreateTempSubdirectory("canonical-operator-bound-copy-").FullName;
         byte[] original = new byte[1024 * 1024 + 37];
         new Random(105).NextBytes(original);
         try
@@ -105,19 +106,7 @@ public sealed class ServerVolumeCanonicalOperatorCommandTests
             }
             // Prepare and retain a second independent canonical pair after
             // the actual stopped import and full file remount check.
-            using (var sqlite = new Microsoft.Data.Sqlite.SqliteConnection(
-                new Microsoft.Data.Sqlite.SqliteConnectionStringBuilder
-                { DataSource = Path.Combine(candidate, "test.db"), Pooling = false }.ConnectionString))
-            {
-                await sqlite.OpenAsync();
-                using var checkpoint = sqlite.CreateCommand();
-                checkpoint.CommandText = "PRAGMA wal_checkpoint(TRUNCATE)";
-                using var result = await checkpoint.ExecuteReaderAsync();
-                Assert.True(await result.ReadAsync());
-                Assert.Equal(0L, result.GetInt64(0));
-            }
-            Assert.False(File.Exists(Path.Combine(candidate, "test.db-wal")));
-            Assert.False(File.Exists(Path.Combine(candidate, "test.db-shm")));
+            await CheckpointCandidateAsync();
             var readyHashes = new Dictionary<string, byte[]>();
             foreach (string path in Directory.EnumerateFiles(candidate, "*", SearchOption.AllDirectories))
             {
@@ -131,6 +120,14 @@ public sealed class ServerVolumeCanonicalOperatorCommandTests
             var ready = await RunAsync("verify-canonical", confirmed: true, configuredPriorRoot: readyCopy);
             Assert.Equal(0, ready.ExitCode);
             Assert.Contains("CANONICAL_WRAP_OPERATOR_CANONICAL_PAIR_READY VOLUMES=1", ready.Text);
+            var prepared = await RunAsync("prepare-serving", confirmed: true, configuredPriorRoot: readyCopy);
+            Assert.Equal(0, prepared.ExitCode);
+            Assert.Contains("CANONICAL_WRAP_OPERATOR_PREPARED_SERVING DEPLOYMENT=", prepared.Text);
+            // Even a different unbound DB cannot start legacy serving on
+            // storage with the prepared canonical admission marker.
+            var misbound = await RunAsync(null, confirmed: false, configuredDb: Path.Combine(readyCopy, "test.db"));
+            Assert.NotEqual(0, misbound.ExitCode);
+            Assert.Contains("Canonical storage admission requires the verified canonical lifecycle", misbound.Text);
             Assert.Equal(readyHashes.Keys.Order(StringComparer.Ordinal),
                 Directory.EnumerateFiles(readyCopy, "*", SearchOption.AllDirectories).Select(p => Path.GetRelativePath(readyCopy, p)).Order(StringComparer.Ordinal));
             foreach (var (relative, hash) in readyHashes)
@@ -138,13 +135,56 @@ public sealed class ServerVolumeCanonicalOperatorCommandTests
                 using var input = File.OpenRead(Path.Combine(readyCopy, relative));
                 Assert.Equal(hash, await SHA256.HashDataAsync(input));
             }
-            Console.WriteLine("CANONICAL_WRAP_ACTUAL_PROGRAM_CANDIDATE STOP_REQUIRED VERIFY IMPORT OLD_SOURCE_UNCHANGED FULL_SHA ORDINARY_REFUSED ALIASED_ROOT_DB_REFUSED CANONICAL_PAIR_READY LEGACY_PAIR_REFUSED");
+            // A second stopped restore now includes the exact durable DB
+            // binding and closed storage marker, not just volume objects.
+            await CheckpointCandidateAsync();
+            foreach (string path in Directory.EnumerateFiles(candidate, "*", SearchOption.AllDirectories))
+            {
+                string target = Path.Combine(boundCopy, Path.GetRelativePath(candidate, path));
+                Directory.CreateDirectory(Path.GetDirectoryName(target)!);
+                File.Copy(path, target);
+            }
+            string marker = Path.Combine(boundCopy, CanonicalStorageAdmission.Key);
+            byte[] markerBytes = await File.ReadAllBytesAsync(marker);
+            try
+            {
+                await File.WriteAllBytesAsync(marker, [.. markerBytes, (byte)' ']);
+                var badMarker = await RunAsync("verify-canonical", confirmed: true, configuredPriorRoot: boundCopy);
+                Assert.NotEqual(0, badMarker.ExitCode);
+                Assert.Contains("canonical storage admission", badMarker.Text, StringComparison.OrdinalIgnoreCase);
+            }
+            finally { await File.WriteAllBytesAsync(marker, markerBytes); }
+            var boundReady = await RunAsync("verify-canonical", confirmed: true, configuredPriorRoot: boundCopy);
+            Assert.Equal(0, boundReady.ExitCode);
+            Assert.Contains("CANONICAL_WRAP_OPERATOR_CANONICAL_PAIR_READY VOLUMES=1", boundReady.Text);
+            Assert.Equal(markerBytes, await File.ReadAllBytesAsync(marker));
+            Assert.False(File.Exists(Path.Combine(boundCopy, "test.db-wal")));
+            Assert.False(File.Exists(Path.Combine(boundCopy, "test.db-shm")));
+            Console.WriteLine("CANONICAL_WRAP_ACTUAL_PROGRAM_CANDIDATE STOP_REQUIRED VERIFY IMPORT OLD_SOURCE_UNCHANGED FULL_SHA ORDINARY_REFUSED ALIASED_ROOT_DB_REFUSED CANONICAL_PAIR_READY LEGACY_PAIR_REFUSED PREPARED_BINDING_WRONG_DB_REFUSED BOUND_PAIR_MARKER_VERIFIED");
         }
         finally
         {
+            Directory.Delete(boundCopy, true);
             Directory.Delete(readyCopy, true);
             Directory.Delete(candidate, true);
             Directory.Delete(root, true);
+        }
+
+        async Task CheckpointCandidateAsync()
+        {
+            using (var sqlite = new Microsoft.Data.Sqlite.SqliteConnection(
+                new Microsoft.Data.Sqlite.SqliteConnectionStringBuilder
+                { DataSource = Path.Combine(candidate, "test.db"), Pooling = false }.ConnectionString))
+            {
+                await sqlite.OpenAsync();
+                using var checkpoint = sqlite.CreateCommand();
+                checkpoint.CommandText = "PRAGMA wal_checkpoint(TRUNCATE)";
+                using var result = await checkpoint.ExecuteReaderAsync();
+                Assert.True(await result.ReadAsync());
+                Assert.Equal(0L, result.GetInt64(0));
+            }
+            Assert.False(File.Exists(Path.Combine(candidate, "test.db-wal")));
+            Assert.False(File.Exists(Path.Combine(candidate, "test.db-shm")));
         }
 
         async Task<(int ExitCode, string Text)> RunAsync(string? command, bool confirmed,

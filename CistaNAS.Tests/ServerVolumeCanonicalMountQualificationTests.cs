@@ -193,7 +193,7 @@ public sealed class ServerVolumeCanonicalMountQualificationTests
             {
                 ServerVolumeCanonicalDatabaseAdmission.Binding? binding = null;
                 ServerVolumeCanonicalDatabaseAdmission.Claim? claim = null;
-                var admission = new ServerVolumeCanonicalDatabaseAdmission(provider.GetRequiredService<IServiceScopeFactory>());
+                var admission = new ServerVolumeCanonicalRuntimeAdmission(provider.GetRequiredService<IServiceScopeFactory>());
                 // The reversible fixture-only copy is independently verified
                 // before opening any restored volume. Real source is retained.
                 var src = buildLive(root, false);
@@ -232,16 +232,22 @@ public sealed class ServerVolumeCanonicalMountQualificationTests
                     Assert.Equal(report, await ServerVolumeCanonicalPairVerifier.VerifyAsync(sourceDb, sourceStorage,
                         restoredDb, restoredStorage, true));
                     Console.WriteLine($"CANONICAL_WRAP_{providerName}_PAIR_VERIFIER VOLUMES={report.Volumes} OBJECTS={report.Objects} AUTHORITY={report.AuthoritySha256} OBJECT_SET={report.ObjectSetSha256} WRONG_PAIR_REFUSED");
-                    binding = await ServerVolumeCanonicalDatabaseAdmission.PrepareAsync(sourceDb, sourceStorage,
+                    binding = await ServerVolumeCanonicalRuntimeAdmission.PrepareAsync(sourceDb, sourceStorage,
                         restoredDb, restoredStorage, true, default);
                     Assert.False(await sourceDb.Set<ServerVolumeCanonicalDeploymentRecord>().AnyAsync());
-                    Assert.Null(await admission.TryAcquireAsync(binding.DeploymentId, sourceStorage, default));
-                    Assert.Null(await admission.TryAcquireAsync(Guid.NewGuid(), restoredStorage, default));
+                    await ServerVolumeCanonicalRuntimeAdmission.RequireOrdinaryStorageEmptyAsync(sourceStorage, default);
+                    await Assert.ThrowsAsync<InvalidOperationException>(() =>
+                        ServerVolumeCanonicalRuntimeAdmission.RequireOrdinaryStorageEmptyAsync(restoredStorage, default));
+                    Assert.Null(await admission.TryAcquireAsync(binding, sourceStorage, default));
+                    Assert.Null(await admission.TryAcquireAsync(binding with { DeploymentId = Guid.NewGuid() }, restoredStorage, default));
                     claim = Assert.IsType<ServerVolumeCanonicalDatabaseAdmission.Claim>(
-                        await admission.TryAcquireAsync(binding.DeploymentId, restoredStorage, default));
-                    var second = new ServerVolumeCanonicalDatabaseAdmission(provider.GetRequiredService<IServiceScopeFactory>());
-                    Assert.Null(await second.TryAcquireAsync(binding.DeploymentId, restoredStorage, default));
-                    Assert.False(await second.ReleaseAsync(claim, writersDrained: false, default));
+                        await admission.TryAcquireAsync(binding, restoredStorage, default));
+                    var second = new ServerVolumeCanonicalRuntimeAdmission(provider.GetRequiredService<IServiceScopeFactory>());
+                    Assert.Null(await second.TryAcquireAsync(binding, restoredStorage, default));
+                    var directDatabase = new ServerVolumeCanonicalDatabaseAdmission(provider.GetRequiredService<IServiceScopeFactory>());
+                    Assert.Null(await directDatabase.TryAcquireAsync(binding.DeploymentId, restoredStorage, default));
+                    Assert.False(await second.ReleaseAsync(claim, sourceStorage, writersDrained: true, default));
+                    Assert.False(await second.ReleaseAsync(claim, restoredStorage, writersDrained: false, default));
                     await Assert.ThrowsAsync<InvalidDataException>(() =>
                         ServerVolumeCanonicalPairVerifier.ValidateCanonicalServingStateAsync(restoredDb, restoredStorage, default));
                 }
@@ -265,20 +271,21 @@ public sealed class ServerVolumeCanonicalMountQualificationTests
                 }
                 // New independent DB scopes cannot take an interrupted
                 // claim just because the original service invocation ended.
-                var after = new ServerVolumeCanonicalDatabaseAdmission(provider.GetRequiredService<IServiceScopeFactory>());
+                var after = new ServerVolumeCanonicalRuntimeAdmission(provider.GetRequiredService<IServiceScopeFactory>());
                 var restoredStorageForAdmission = provider.GetRequiredService<IStorageProvider>();
                 Assert.NotNull(binding);
                 Assert.NotNull(claim);
-                Assert.Null(await after.TryAcquireAsync(binding!.DeploymentId, restoredStorageForAdmission, default));
-                Assert.True(await after.ReleaseAsync(claim!, writersDrained: true, default));
+                Assert.Null(await after.TryAcquireAsync(binding!, restoredStorageForAdmission, default));
+                Assert.True(await after.ReleaseAsync(claim!, restoredStorageForAdmission, writersDrained: true, default));
                 var next = Assert.IsType<ServerVolumeCanonicalDatabaseAdmission.Claim>(
-                    await after.TryAcquireAsync(binding.DeploymentId, restoredStorageForAdmission, default));
+                    await after.TryAcquireAsync(binding, restoredStorageForAdmission, default));
                 Assert.NotEqual(claim!.WriterId, next.WriterId);
-                Assert.False(await after.ReleaseAsync(claim, writersDrained: true, default));
-                Assert.True(await after.ReleaseAsync(next, writersDrained: true, default));
+                Assert.False(await after.ReleaseAsync(claim, restoredStorageForAdmission, writersDrained: true, default));
+                Assert.True(await after.ReleaseAsync(next, restoredStorageForAdmission, writersDrained: true, default));
                 Assert.Equal(2, await ServerVolumeCanonicalPairVerifier.ValidateCanonicalServingStateAsync(
                     scope.ServiceProvider.GetRequiredService<AppDbContext>(), restoredStorageForAdmission, default));
                 Console.WriteLine($"CANONICAL_WRAP_{providerName}_DB_ADMISSION WRONG_BINDING_REFUSED SECOND_REFUSED STOPPED_VERIFY_REFUSED STALE_RELEASE_REFUSED DRAIN_RELEASE FULL_SHA");
+                Console.WriteLine($"CANONICAL_WRAP_{providerName}_COMBINED_ADMISSION STORAGE_DB_MATCH SECOND_REFUSED WRONG_STORAGE_REFUSED DRAIN_RELEASE FULL_SHA");
             }
             Console.WriteLine($"CANONICAL_WRAP_{providerName}_REAL_VOLUME_REOPEN VOLUMES=2 FILES=4 FULL_SHA OLD_REJECTED INDEPENDENT_PAIR ACCOUNT_ENTRY LEGACY_MIX_REFUSED GRANT_REVOKE CREATE_RETIRE_REPLAY");
         }

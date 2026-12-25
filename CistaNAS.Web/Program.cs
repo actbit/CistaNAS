@@ -375,6 +375,11 @@ if (pairedOwner is not null)
     await app.RunAsync();
     return;
 }
+// A storage-side canonical marker must reject ordinary/legacy startup
+// even if the configured DB is a stale or different empty authority.
+if (!canonicalCandidate)
+    await ServerVolumeCanonicalRuntimeAdmission.RequireOrdinaryStorageEmptyAsync(
+        app.Services.GetRequiredService<IStorageProvider>(), CancellationToken.None);
 var catalogRouter = app.Services.GetRequiredService<E2eeCatalogDbRouter>();
 
 if (string.IsNullOrWhiteSpace(cista.Jwt.SigningKey))

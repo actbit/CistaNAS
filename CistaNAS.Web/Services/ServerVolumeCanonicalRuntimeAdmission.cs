@@ -1,0 +1,113 @@
+using System.Text.Json;
+using CistaNAS.Web.Storage;
+using Microsoft.Extensions.DependencyInjection;
+
+namespace CistaNAS.Web.Identity;
+
+/// <summary>Joins the non-expiring storage and database admissions. An
+/// interrupted transition deliberately leaves a blocked pair for explicit
+/// stopped recovery. Never auto-clear or reacquire an abandoned claim.</summary>
+internal sealed class ServerVolumeCanonicalRuntimeAdmission(IServiceScopeFactory scopes)
+{
+    internal sealed record StorageState(Guid DeploymentId, string StorageIdentitySha256, Guid? WriterId, Guid Revision);
+    internal sealed record StoredState(StorageState State, byte[] Encoded);
+    private readonly ServerVolumeCanonicalDatabaseAdmission database = new(scopes);
+
+    internal static async Task<ServerVolumeCanonicalDatabaseAdmission.Binding> PrepareAsync(AppDbContext retainedDb,
+        IStorageProvider retained, AppDbContext candidateDb, IStorageProvider candidate, bool stoppedAndRetained, CancellationToken ct)
+    {
+        if (!CanonicalStorageAdmission.IsSupported(candidate))
+            throw new NotSupportedException("Canonical storage admission is not qualified for this candidate.");
+        if (await ReadAsync(candidate, ct) is not null || await ReadAsync(retained, ct) is not null)
+            throw new InvalidDataException("An existing storage admission requires explicit verified recovery.");
+        var binding = await ServerVolumeCanonicalDatabaseAdmission.PrepareAsync(retainedDb, retained,
+            candidateDb, candidate, stoppedAndRetained, ct);
+        var closed = new StorageState(binding.DeploymentId, binding.StorageIdentitySha256, null, Guid.NewGuid());
+        byte[] encoded = Encode(closed);
+        if (!await CanonicalStorageAdmission.CompareExchangeAsync(candidate, null, encoded, ct)
+            || !Matches(await ReadAsync(candidate, ct), encoded))
+            throw new InvalidDataException("Canonical deployment preparation is incomplete; ordinary serving remains refused.");
+        return binding;
+    }
+
+    internal async Task<ServerVolumeCanonicalDatabaseAdmission.Claim?> TryAcquireAsync(
+        ServerVolumeCanonicalDatabaseAdmission.Binding binding, IStorageProvider storage, CancellationToken ct)
+    {
+        if (!CanonicalStorageAdmission.IsSupported(storage)) return null;
+        var initial = await ReadAsync(storage, ct);
+        if (initial is null || initial.State.DeploymentId != binding.DeploymentId
+            || initial.State.StorageIdentitySha256 != binding.StorageIdentitySha256 || initial.State.WriterId is not null)
+            return null;
+        var claim = await database.TryAcquireAsync(binding.DeploymentId, storage, ct);
+        if (claim is null) return null;
+        var opened = initial.State with { WriterId = claim.WriterId, Revision = claim.Revision };
+        byte[] encoded = Encode(opened);
+        if (!await CanonicalStorageAdmission.CompareExchangeAsync(storage, initial.Encoded, encoded, ct)
+            || !Matches(await ReadAsync(storage, ct), encoded))
+            throw new InvalidDataException("Canonical storage admission outcome is incomplete; keep the database claim blocked.");
+        return claim;
+    }
+
+    internal async Task<bool> ReleaseAsync(ServerVolumeCanonicalDatabaseAdmission.Claim claim,
+        IStorageProvider storage, bool writersDrained, CancellationToken ct)
+    {
+        if (!writersDrained || !CanonicalStorageAdmission.IsSupported(storage)) return false;
+        var current = await ReadAsync(storage, ct);
+        if (current is null || current.State.DeploymentId != claim.DeploymentId
+            || current.State.WriterId != claim.WriterId || current.State.Revision != claim.Revision
+            || current.State.StorageIdentitySha256 != ServerVolumeCanonicalDatabaseAdmission.StorageIdentityDigest(storage))
+            return false;
+        var closed = current.State with { WriterId = null, Revision = Guid.NewGuid() };
+        byte[] encoded = Encode(closed);
+        if (!await CanonicalStorageAdmission.CompareExchangeAsync(storage, current.Encoded, encoded, ct)
+            || !Matches(await ReadAsync(storage, ct), encoded))
+            return false; // database remains non-expiring and claimed
+        return await database.ReleaseAsync(claim, writersDrained: true, ct);
+    }
+
+    internal static async Task<StoredState?> ReadAsync(IStorageProvider storage, CancellationToken ct)
+    {
+        using var buffer = new BoundedAdmissionStream();
+        if (!await storage.CopyToAsync(CanonicalStorageAdmission.Key, buffer, ct)) return null;
+        byte[] bytes = buffer.ToArray();
+        StorageState state;
+        try { state = JsonSerializer.Deserialize<StorageState>(bytes)
+            ?? throw new InvalidDataException("Canonical storage admission is invalid."); }
+        catch (JsonException ex) { throw new InvalidDataException("Canonical storage admission is invalid.", ex); }
+        if (state.DeploymentId == Guid.Empty || state.Revision == Guid.Empty
+            || state.WriterId == Guid.Empty || string.IsNullOrWhiteSpace(state.StorageIdentitySha256)
+            || !ServerVolumeCanonicalDatabaseAdmission.IsDigest(state.StorageIdentitySha256)
+            || !bytes.AsSpan().SequenceEqual(Encode(state)))
+            throw new InvalidDataException("Canonical storage admission is not in its exact bound shape.");
+        return new(state, bytes);
+    }
+
+    internal static async Task RequireOrdinaryStorageEmptyAsync(IStorageProvider storage, CancellationToken ct)
+    {
+        if (await ReadAsync(storage, ct) is not null)
+            throw new InvalidOperationException("Canonical storage admission requires the verified canonical lifecycle; ordinary startup is refused.");
+    }
+
+    private static byte[] Encode(StorageState state) => JsonSerializer.SerializeToUtf8Bytes(state);
+    private static bool Matches(StoredState? state, byte[] encoded) => state is not null
+        && state.Encoded.AsSpan().SequenceEqual(encoded);
+
+    private sealed class BoundedAdmissionStream : MemoryStream
+    {
+        private void Check(int count)
+        {
+            if (count < 0 || Position > CanonicalStorageAdmission.MaxBytes - count)
+                throw new InvalidDataException("Canonical storage admission exceeds its bounded shape.");
+        }
+        public override void Write(byte[] buffer, int offset, int count)
+        { Check(count); base.Write(buffer, offset, count); }
+        public override void Write(ReadOnlySpan<byte> buffer)
+        { Check(buffer.Length); base.Write(buffer); }
+        public override Task WriteAsync(byte[] buffer, int offset, int count, CancellationToken ct)
+        { Check(count); return base.WriteAsync(buffer, offset, count, ct); }
+        public override ValueTask WriteAsync(ReadOnlyMemory<byte> buffer, CancellationToken ct = default)
+        { Check(buffer.Length); return base.WriteAsync(buffer, ct); }
+        public override void WriteByte(byte value)
+        { Check(1); base.WriteByte(value); }
+    }
+}

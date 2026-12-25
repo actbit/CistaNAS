@@ -19,9 +19,9 @@ internal static class ServerVolumeCanonicalOperatorCommand
     internal static void ValidateConfiguration(IConfiguration configuration, CistaNasOptions candidate)
     {
         string command = configuration[CommandKey] ?? "";
-        if (command is not ("verify" or "import" or "verify-canonical")
+        if (command is not ("verify" or "import" or "verify-canonical" or "prepare-serving")
             || !bool.TryParse(configuration["canonical-wrap-confirm-stopped-retained"], out bool stopped) || !stopped)
-            throw new InvalidOperationException("Use verify, import or verify-canonical with explicit operator confirmation of stopped writers and retained prior pair.");
+            throw new InvalidOperationException("Use verify, import, verify-canonical or prepare-serving with explicit operator confirmation of stopped writers and retained prior pair.");
         if (configuration.GetSection("PrivateV8OwnerPair").Exists())
             throw new InvalidOperationException("The stopped canonical command is exclusive of the dedicated V8 profile.");
         string priorRoot = RequireDirectory(configuration["canonical-wrap-prior-storage-root"]);
@@ -59,9 +59,9 @@ internal static class ServerVolumeCanonicalOperatorCommand
         IStorageProvider candidateStorage, IServiceScopeFactory candidateScopes, CancellationToken ct)
     {
         string command = configuration[CommandKey] ?? "";
-        if (command is not ("verify" or "import" or "verify-canonical")
+        if (command is not ("verify" or "import" or "verify-canonical" or "prepare-serving")
             || !bool.TryParse(configuration["canonical-wrap-confirm-stopped-retained"], out bool stopped) || !stopped)
-            throw new InvalidOperationException("Use verify, import or verify-canonical with explicit operator confirmation of stopped writers and retained prior pair.");
+            throw new InvalidOperationException("Use verify, import, verify-canonical or prepare-serving with explicit operator confirmation of stopped writers and retained prior pair.");
         string priorRoot = RequireDirectory(configuration["canonical-wrap-prior-storage-root"]);
         string provider = configuration["canonical-wrap-prior-provider"] ?? "";
         string connection = configuration["canonical-wrap-prior-connection"]
@@ -134,6 +134,12 @@ internal static class ServerVolumeCanonicalOperatorCommand
                 Console.WriteLine($"CANONICAL_WRAP_OPERATOR_CANONICAL_PAIR_READY VOLUMES={report.Volumes} OBJECTS={report.Objects} AUTHORITY={report.AuthoritySha256} OBJECT_SET={report.ObjectSetSha256}");
             }
             else Console.WriteLine($"CANONICAL_WRAP_OPERATOR_VERIFIED VOLUMES={report.Volumes} OBJECTS={report.Objects} BYTES={report.Bytes} AUTHORITY={report.AuthoritySha256} OBJECT_SET={report.ObjectSetSha256}");
+        }
+        else if (command == "prepare-serving")
+        {
+            var binding = await ServerVolumeCanonicalRuntimeAdmission.PrepareAsync(priorDb, source,
+                candidateDb, candidateStorage, true, ct);
+            Console.WriteLine($"CANONICAL_WRAP_OPERATOR_PREPARED_SERVING DEPLOYMENT={binding.DeploymentId:N} STORAGE={binding.StorageIdentitySha256} NO_LISTENER");
         }
         else
         {

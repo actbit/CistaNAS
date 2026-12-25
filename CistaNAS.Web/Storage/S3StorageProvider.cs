@@ -138,10 +138,13 @@ public sealed class S3StorageProvider : IStorageProvider, IAsyncDisposable
     // Use only the existing qualified immutable-provider gate, plus the
     // explicitly supported conditional replacement capability. Compatible
     // endpoints do not gain production eligibility from this fixture.
+    internal bool SupportsCanonicalAdmission => SupportsImmutableCreate
+        && _conditionalRequests.PutIfNoneMatch && _conditionalRequests.PutIfMatch;
+
     internal async Task<bool> CompareExchangeCanonicalAdmissionAsync(byte[]? expected,
         byte[] replacement, CancellationToken ct)
     {
-        if (!SupportsImmutableCreate || !_conditionalRequests.PutIfNoneMatch || !_conditionalRequests.PutIfMatch)
+        if (!SupportsCanonicalAdmission)
             throw new NotSupportedException("Conditional canonical storage admission is not qualified on this provider.");
         string key = FullPath(CanonicalStorageAdmission.Key);
         string? etag = null;
