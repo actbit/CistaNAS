@@ -23,6 +23,7 @@ public sealed class ServerVolumeCanonicalOperatorCommandTests
         var source = TestHelper.BuildTestServices(applySqliteMigrations: true);
         string root = source.dataRoot;
         string candidate = Directory.CreateTempSubdirectory("canonical-operator-candidate-").FullName;
+        string readyCopy = Directory.CreateTempSubdirectory("canonical-operator-ready-copy-").FullName;
         byte[] original = new byte[1024 * 1024 + 37];
         new Random(105).NextBytes(original);
         try
@@ -66,6 +67,9 @@ public sealed class ServerVolumeCanonicalOperatorCommandTests
             var verified = await RunAsync("verify", confirmed: true);
             Assert.Equal(0, verified.ExitCode);
             Assert.Contains("CANONICAL_WRAP_OPERATOR_VERIFIED VOLUMES=1", verified.Text);
+            var legacyReady = await RunAsync("verify-canonical", confirmed: true);
+            Assert.NotEqual(0, legacyReady.ExitCode);
+            Assert.Contains("legacy server password volume remains", legacyReady.Text);
             var imported = await RunAsync("import", confirmed: true);
             Assert.Equal(0, imported.ExitCode);
             Assert.Contains("CANONICAL_WRAP_OPERATOR_IMPORTED_CANDIDATE VOLUMES=1", imported.Text);
@@ -99,16 +103,52 @@ public sealed class ServerVolumeCanonicalOperatorCommandTests
                 }
                 await volumes.LockAsync(volume, user);
             }
-            Console.WriteLine("CANONICAL_WRAP_ACTUAL_PROGRAM_CANDIDATE STOP_REQUIRED VERIFY IMPORT OLD_SOURCE_UNCHANGED FULL_SHA ORDINARY_REFUSED ALIASED_ROOT_DB_REFUSED");
+            // Prepare and retain a second independent canonical pair after
+            // the actual stopped import and full file remount check.
+            using (var sqlite = new Microsoft.Data.Sqlite.SqliteConnection(
+                new Microsoft.Data.Sqlite.SqliteConnectionStringBuilder
+                { DataSource = Path.Combine(candidate, "test.db"), Pooling = false }.ConnectionString))
+            {
+                await sqlite.OpenAsync();
+                using var checkpoint = sqlite.CreateCommand();
+                checkpoint.CommandText = "PRAGMA wal_checkpoint(TRUNCATE)";
+                using var result = await checkpoint.ExecuteReaderAsync();
+                Assert.True(await result.ReadAsync());
+                Assert.Equal(0L, result.GetInt64(0));
+            }
+            Assert.False(File.Exists(Path.Combine(candidate, "test.db-wal")));
+            Assert.False(File.Exists(Path.Combine(candidate, "test.db-shm")));
+            var readyHashes = new Dictionary<string, byte[]>();
+            foreach (string path in Directory.EnumerateFiles(candidate, "*", SearchOption.AllDirectories))
+            {
+                string relative = Path.GetRelativePath(candidate, path);
+                string target = Path.Combine(readyCopy, relative);
+                Directory.CreateDirectory(Path.GetDirectoryName(target)!);
+                File.Copy(path, target);
+                using var input = File.OpenRead(target);
+                readyHashes.Add(relative, await SHA256.HashDataAsync(input));
+            }
+            var ready = await RunAsync("verify-canonical", confirmed: true, configuredPriorRoot: readyCopy);
+            Assert.Equal(0, ready.ExitCode);
+            Assert.Contains("CANONICAL_WRAP_OPERATOR_CANONICAL_PAIR_READY VOLUMES=1", ready.Text);
+            Assert.Equal(readyHashes.Keys.Order(StringComparer.Ordinal),
+                Directory.EnumerateFiles(readyCopy, "*", SearchOption.AllDirectories).Select(p => Path.GetRelativePath(readyCopy, p)).Order(StringComparer.Ordinal));
+            foreach (var (relative, hash) in readyHashes)
+            {
+                using var input = File.OpenRead(Path.Combine(readyCopy, relative));
+                Assert.Equal(hash, await SHA256.HashDataAsync(input));
+            }
+            Console.WriteLine("CANONICAL_WRAP_ACTUAL_PROGRAM_CANDIDATE STOP_REQUIRED VERIFY IMPORT OLD_SOURCE_UNCHANGED FULL_SHA ORDINARY_REFUSED ALIASED_ROOT_DB_REFUSED CANONICAL_PAIR_READY LEGACY_PAIR_REFUSED");
         }
         finally
         {
+            Directory.Delete(readyCopy, true);
             Directory.Delete(candidate, true);
             Directory.Delete(root, true);
         }
 
         async Task<(int ExitCode, string Text)> RunAsync(string? command, bool confirmed,
-            string? configuredRoot = null, string? configuredDb = null)
+            string? configuredRoot = null, string? configuredDb = null, string? configuredPriorRoot = null)
         {
             var start = new ProcessStartInfo("dotnet")
             {
@@ -120,8 +160,9 @@ public sealed class ServerVolumeCanonicalOperatorCommandTests
                 start.ArgumentList.Add("--canonical-wrap-candidate-command=" + command);
                 start.ArgumentList.Add("--canonical-wrap-confirm-stopped-retained=" + (confirmed ? "true" : "false"));
                 start.ArgumentList.Add("--canonical-wrap-prior-provider=sqlite");
-                start.ArgumentList.Add("--canonical-wrap-prior-storage-root=" + root);
-                start.ArgumentList.Add("--canonical-wrap-prior-connection=Data Source=" + Path.Combine(root, "test.db"));
+                string priorPath = configuredPriorRoot ?? root;
+                start.ArgumentList.Add("--canonical-wrap-prior-storage-root=" + priorPath);
+                start.ArgumentList.Add("--canonical-wrap-prior-connection=Data Source=" + Path.Combine(priorPath, "test.db"));
             }
             start.Environment["ASPNETCORE_URLS"] = "http://127.0.0.1:0";
             start.Environment["CistaNas__Network__SchemeMode"] = "http";

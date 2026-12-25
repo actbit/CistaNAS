@@ -84,6 +84,8 @@ public sealed class ServerVolumeCanonicalMountQualificationTests
                     var priorReport = await ServerVolumeCanonicalPairVerifier.VerifyAsync(retainedDb, retainedStorage,
                         candidateDb, candidateStorage, true);
                     Assert.Equal(2, priorReport.Volumes);
+                    await Assert.ThrowsAsync<InvalidDataException>(() =>
+                        ServerVolumeCanonicalPairVerifier.ValidateCanonicalServingStateAsync(retainedDb, retainedStorage, default));
                     Console.WriteLine($"CANONICAL_WRAP_{providerName}_PRIOR_PAIR VOLUMES=2 OBJECTS={priorReport.Objects} AUTHORITY={priorReport.AuthoritySha256} OBJECT_SET={priorReport.ObjectSetSha256} RETAINED");
                     var cutover = await ServerVolumeCanonicalStoppedCutover.ImportCandidateAsync(
                         retainedDb, retainedStorage, candidateDb, candidateStorage,
@@ -204,6 +206,9 @@ public sealed class ServerVolumeCanonicalMountQualificationTests
                         restoredDb, restoredStorage, true);
                     Assert.Equal(2, report.Volumes);
                     Assert.True(report.Objects > 0);
+                    Assert.Equal(2, await ServerVolumeCanonicalPairVerifier.ValidateCanonicalServingStateAsync(sourceDb, sourceStorage, default));
+                    Assert.Equal(2, await ServerVolumeCanonicalPairVerifier.ValidateCanonicalServingStateAsync(restoredDb, restoredStorage, default));
+                    Console.WriteLine($"CANONICAL_WRAP_{providerName}_SERVING_STATE VOLUMES=2 LEGACY_REFUSED READY_PAIR");
                     await Assert.ThrowsAsync<InvalidDataException>(() => ServerVolumeCanonicalPairVerifier.VerifyAsync(
                         sourceDb, sourceStorage, sourceDb, sourceStorage, true));
                     const string key = "wrap-a/catalog.json";

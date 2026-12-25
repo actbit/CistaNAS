@@ -82,6 +82,26 @@ internal static class ServerVolumeCanonicalPairVerifier
         return new(original.Count, objects, total, authority, Convert.ToHexString(setHash.GetHashAndReset()));
     }
 
+    // Serving readiness is a separate, strict condition from pair equality:
+    // a matching pair of legacy headers is a valid prior backup, never a
+    // ready canonical authority. Caller must already hold the writer fence.
+    internal static async Task<int> ValidateCanonicalServingStateAsync(AppDbContext db,
+        IStorageProvider storage, CancellationToken ct)
+    {
+        var snapshot = await SnapshotAsync(db, ct);
+        var headers = await ServerHeadersAsync(storage, ct);
+        if (headers.Values.Any(h => h.ServerPasswordWrapAuthority != VolumeHeader.CanonicalServerPasswordWraps))
+            throw new InvalidDataException("A legacy server password volume remains; canonical serving is refused.");
+        ValidateAuthority(snapshot, headers);
+        var current = await ServerHeadersAsync(storage, ct);
+        if (!headers.Keys.Order(StringComparer.Ordinal).SequenceEqual(current.Keys.Order(StringComparer.Ordinal))
+            || headers.Any(p => !JsonSerializer.SerializeToUtf8Bytes(p.Value)
+                .AsSpan().SequenceEqual(JsonSerializer.SerializeToUtf8Bytes(current[p.Key])))
+            || Digest(await SnapshotAsync(db, ct)) != Digest(snapshot))
+            throw new InvalidDataException("Canonical serving authority changed during the stopped readiness check.");
+        return headers.Count;
+    }
+
     internal sealed record CutoverReport(int Volumes, int DataObjects, long DataBytes,
         string OriginalAuthoritySha256, string CandidateAuthoritySha256, string UnchangedDataSha256);
 

@@ -42,6 +42,10 @@ public sealed class ServerVolumeCanonicalPostgreSqlSeaweedQualificationTests
         await control.OpenAsync();
 
         bool liveCreated = false;
+        int captures = 0;
+        string program = Environment.GetEnvironmentVariable("CISTANAS_QA_V8_PAIR_PROGRAM_DLL")
+            ?? throw new InvalidOperationException("Stock Program binary is required for disposable canonical pair verification.");
+        Assert.True(Path.IsPathFullyQualified(program) && File.Exists(program));
         try
         {
             await using (var create = new NpgsqlCommand($"CREATE DATABASE {live}", control))
@@ -124,10 +128,73 @@ public sealed class ServerVolumeCanonicalPostgreSqlSeaweedQualificationTests
                 Assert.Equal(objects.OrderBy(x => x, StringComparer.Ordinal),
                     (await target.ListAsync(null)).OrderBy(x => x, StringComparer.Ordinal));
                 Console.WriteLine($"CANONICAL_WRAP_PG_SEAWEED_PAIRED_COPY OBJECTS={objects.Count} BYTES={copiedBytes}");
+                // The live source and independently restored pair are stopped,
+                // with distinct DB names and disjoint object roots. Exercise
+                // the actual stock operator using its PostgreSQL read-only
+                // source session, not just the in-process verifier.
+                captures++;
+                Assert.InRange(captures, 1, 2);
+                if (captures == 1)
+                {
+                    var verify = await StockVerifyAsync("verify", copyRoot, root, restoredConnection.ConnectionString);
+                    Assert.Equal(0, verify.ExitCode);
+                    Assert.Contains("CANONICAL_WRAP_OPERATOR_VERIFIED VOLUMES=2", verify.Text);
+                    var refused = await StockVerifyAsync("verify-canonical", copyRoot, root, restoredConnection.ConnectionString);
+                    Assert.NotEqual(0, refused.ExitCode);
+                    Assert.Contains("legacy server password volume remains", refused.Text);
+                }
+                else
+                {
+                    var ready = await StockVerifyAsync("verify-canonical", copyRoot, root, restoredConnection.ConnectionString);
+                    Assert.Equal(0, ready.ExitCode);
+                    Assert.Contains("CANONICAL_WRAP_OPERATOR_CANONICAL_PAIR_READY VOLUMES=2", ready.Text);
+                    Console.WriteLine("CANONICAL_WRAP_ACTUAL_PROGRAM_PG_SEAWEED LEGACY_VERIFY LEGACY_READY_REFUSED CANONICAL_PAIR_READY");
+                }
                 return TestHelper.BuildTestServices(existingDataRoot: copyRoot, canonicalWrapReadQualification: true,
                     postgresConnection: restoredConnection.ConnectionString);
             }
             catch { Directory.Delete(copyRoot, true); throw; }
+        }
+
+        async Task<(int ExitCode, string Text)> StockVerifyAsync(string command, string priorRoot,
+            string candidateRoot, string retainedConnection)
+        {
+            var start = new ProcessStartInfo("dotnet")
+            {
+                UseShellExecute = false, RedirectStandardOutput = true, RedirectStandardError = true
+            };
+            start.ArgumentList.Add(program);
+            start.ArgumentList.Add("--canonical-wrap-candidate-command=" + command);
+            start.ArgumentList.Add("--canonical-wrap-confirm-stopped-retained=true");
+            start.ArgumentList.Add("--canonical-wrap-prior-provider=postgresql");
+            start.ArgumentList.Add("--canonical-wrap-prior-storage-root=" + priorRoot);
+            // Keep generated fixture credentials out of command arguments.
+            start.Environment["canonical-wrap-prior-connection"] = retainedConnection;
+            start.Environment["ASPNETCORE_URLS"] = "http://127.0.0.1:0";
+            start.Environment["CistaNas__Network__SchemeMode"] = "http";
+            start.Environment["CistaNas__DataRoot"] = candidateRoot;
+            start.Environment["CistaNas__Database__Provider"] = "postgresql";
+            start.Environment["CistaNas__Database__ConnectionString"] = liveConnection.ConnectionString;
+            start.Environment["CistaNas__Storage__Provider"] = "s3";
+            start.Environment["CistaNas__Storage__BucketOrContainer"] = "paired-multi-fixture";
+            start.Environment["CistaNas__Storage__RegionOrConnectionString"] = "us-east-1";
+            start.Environment["CistaNas__Storage__EndpointOverride"] = endpoint;
+            start.Environment["CistaNas__Storage__PathPrefix"] = prefix;
+            start.Environment["CistaNas__Backup__Enabled"] = "false";
+            start.Environment["CistaNas__Jwt__SigningKey"] = Convert.ToBase64String(RandomNumberGenerator.GetBytes(48));
+            start.Environment["AWS_ACCESS_KEY_ID"] = access;
+            start.Environment["AWS_SECRET_ACCESS_KEY"] = secret;
+            start.Environment["AWS_REGION"] = "us-east-1";
+            using var child = Process.Start(start) ?? throw new IOException("Could not start stock canonical verification.");
+            using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(90));
+            var stdout = child.StandardOutput.ReadToEndAsync(deadline.Token);
+            var stderr = child.StandardError.ReadToEndAsync(deadline.Token);
+            try
+            {
+                await child.WaitForExitAsync(deadline.Token);
+                return (child.ExitCode, (await stdout) + (await stderr));
+            }
+            finally { if (!child.HasExited) child.Kill(entireProcessTree: true); }
         }
 
         async Task DockerAsync(Stream? input, Stream output, params string[] args)

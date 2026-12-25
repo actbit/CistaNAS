@@ -627,21 +627,25 @@ jobs:
             --logger "console;verbosity=normal" --logger "trx;LogFileName=multi-pg-seaweed.trx" \
             --results-directory artifacts/test-results
           grep -E 'V8_STOPPED_MULTI_PG_SEAWEED_PAIR VOLUMES=2 OBJECTS=5 FIRST_SHA=[0-9A-F]{64} SECOND_SHA=[0-9A-F]{64} MISSING_AND_WRONG_CUT_REFUSED' artifacts/test-results/multi-pg-seaweed.trx
+          export CISTANAS_QA_V8_PAIR_PROGRAM_DLL="$GITHUB_WORKSPACE/CistaNAS.Web/bin/Debug/net10.0/CistaNAS.Web.dll"
           dotnet test CistaNAS.StorageTests/CistaNAS.StorageTests.csproj --no-build \
             --filter "FullyQualifiedName=CistaNAS.StorageTests.ServerVolumeCanonicalPostgreSqlSeaweedQualificationTests.RealPostgreSqlSeaweedPairReopensWithPublishedPassword" \
             --logger 'console;verbosity=normal' --logger 'trx;LogFileName=canonical-wrap-pg-seaweed.trx' --results-directory artifacts/test-results
           grep -F 'CANONICAL_WRAP_PG_SEAWEED_REAL_VOLUME_REOPEN VOLUMES=2 FILES=4 FULL_SHA OLD_REJECTED INDEPENDENT_PAIR ACCOUNT_ENTRY LEGACY_MIX_REFUSED GRANT_REVOKE CREATE_RETIRE_REPLAY' artifacts/test-results/canonical-wrap-pg-seaweed.trx
           grep -F 'CANONICAL_WRAP_REAL_HTTPS_ACCOUNT LEGACY_MIX=400 COMMIT=200 OLD_JWT=401 OLD_LOGIN=401 NEW_LOGIN=200' artifacts/test-results/canonical-wrap-pg-seaweed.trx
           grep -F 'CANONICAL_WRAP_HTTPS_ZERO_MEMBERSHIP COMMIT=200 OLD_JWT=401 OLD_LOGIN=401 NEW_LOGIN=200' artifacts/test-results/canonical-wrap-pg-seaweed.trx
+          grep -F 'CANONICAL_WRAP_PG_SEAWEED_SERVING_STATE VOLUMES=2 LEGACY_REFUSED READY_PAIR' artifacts/test-results/canonical-wrap-pg-seaweed.trx
+          grep -F 'CANONICAL_WRAP_ACTUAL_PROGRAM_PG_SEAWEED LEGACY_VERIFY LEGACY_READY_REFUSED CANONICAL_PAIR_READY' artifacts/test-results/canonical-wrap-pg-seaweed.trx
           grep -F 'CANONICAL_WRAP_REAL_HTTPS_ACCOUNT LEGACY_MIX=400 COMMIT=200 OLD_JWT=401 OLD_LOGIN=401 NEW_LOGIN=200' artifacts/test-results/storage.trx
           grep -F 'CANONICAL_WRAP_HTTPS_ZERO_MEMBERSHIP COMMIT=200 OLD_JWT=401 OLD_LOGIN=401 NEW_LOGIN=200' artifacts/test-results/storage.trx
+          grep -F 'CANONICAL_WRAP_SQLITE_SERVING_STATE VOLUMES=2 LEGACY_REFUSED READY_PAIR' artifacts/test-results/storage.trx
           grep -E 'CANONICAL_WRAP_PG_SEAWEED_PAIR_VERIFIER VOLUMES=2 OBJECTS=[0-9]+ AUTHORITY=[0-9A-F]{64} OBJECT_SET=[0-9A-F]{64} WRONG_PAIR_REFUSED' artifacts/test-results/canonical-wrap-pg-seaweed.trx
           grep -E 'CANONICAL_WRAP_PG_SEAWEED_PRIOR_PAIR VOLUMES=2 OBJECTS=[0-9]+ AUTHORITY=[0-9A-F]{64} OBJECT_SET=[0-9A-F]{64} RETAINED' artifacts/test-results/canonical-wrap-pg-seaweed.trx
           grep -E 'CANONICAL_WRAP_SQLITE_PRIOR_PAIR VOLUMES=2 OBJECTS=[0-9]+ AUTHORITY=[0-9A-F]{64} OBJECT_SET=[0-9A-F]{64} RETAINED' artifacts/test-results/storage.trx
           grep -E 'CANONICAL_WRAP_PG_SEAWEED_CANDIDATE_CUTOVER VOLUMES=2 DATA_OBJECTS=[0-9]+ UNCHANGED_DATA=[0-9A-F]{64} OLD_ID_ASSIGNED SOURCE_RETAINED' artifacts/test-results/canonical-wrap-pg-seaweed.trx
           grep -E 'CANONICAL_WRAP_SQLITE_CANDIDATE_CUTOVER VOLUMES=2 DATA_OBJECTS=[0-9]+ UNCHANGED_DATA=[0-9A-F]{64} OLD_ID_ASSIGNED SOURCE_RETAINED' artifacts/test-results/storage.trx
           grep -E 'CANONICAL_WRAP_SQLITE_PAIR_VERIFIER VOLUMES=2 OBJECTS=[0-9]+ AUTHORITY=[0-9A-F]{64} OBJECT_SET=[0-9A-F]{64} WRONG_PAIR_REFUSED' artifacts/test-results/storage.trx
-          grep -F 'CANONICAL_WRAP_ACTUAL_PROGRAM_CANDIDATE STOP_REQUIRED VERIFY IMPORT OLD_SOURCE_UNCHANGED FULL_SHA ORDINARY_REFUSED ALIASED_ROOT_DB_REFUSED' artifacts/test-results/storage.trx
+          grep -F 'CANONICAL_WRAP_ACTUAL_PROGRAM_CANDIDATE STOP_REQUIRED VERIFY IMPORT OLD_SOURCE_UNCHANGED FULL_SHA ORDINARY_REFUSED ALIASED_ROOT_DB_REFUSED CANONICAL_PAIR_READY LEGACY_PAIR_REFUSED' artifacts/test-results/storage.trx
       - name: Container diagnostics
         if: failure()
         run: docker ps --all
