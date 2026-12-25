@@ -231,12 +231,13 @@ public sealed partial class CistaNasV8SigningIdentityClient
             if (wire.Scope != expected || wire.EncryptedMetadata is not { } encrypted
                 || !CryptographicOperations.FixedTimeEquals(encrypted, metadata)
                 || wire.Chunks is not { Length: > 0 } chunks
-                || chunks.Any(c => c is null || c.CiphertextLength < 1))
+                || chunks.Any(c => c is null || c.CiphertextLength < 1 || c.Revision < 0))
                 throw new InvalidDataException("The V8 descriptor does not match verified metadata.");
-            // The current bounded full-save wire does not carry a revision; it supports revision zero only.
-            // Non-zero revisions require authenticated revision metadata in a different wire version.
+            // Legacy full saves omit revision (zero). A differential descriptor
+            // carries it explicitly; the independently authenticated layout digest
+            // binds every revision before any body is consumed.
             var descriptor = V8ReadManifestCommitment.OpenVerifiedLayout(expected, encrypted, wire.Dek, groupKey,
-                chunks.Select(c => new V8PinnedChunkMetadata(c.Ordinal, 0, c.CiphertextSha256)).ToArray());
+                chunks.Select(c => new V8PinnedChunkMetadata(c.Ordinal, c.Revision, c.CiphertextSha256)).ToArray());
             deadline.Token.ThrowIfCancellationRequested();
             var reader = V8PinnedFileReader.Open(expected, descriptor, groupKey, FetchAsync, loginLifetime, allowAuthenticatedRamCache);
             try
@@ -252,8 +253,9 @@ public sealed partial class CistaNasV8SigningIdentityClient
                 CancellationToken stop)
             {
                 requireLogin();
-                if (selection.Scope != expected || selection.Revision != 0
+                if (selection.Scope != expected
                     || selection.Ordinal < 0 || selection.Ordinal >= chunks.Length
+                    || selection.Revision != chunks[selection.Ordinal].Revision
                     || body.Length != selection.BodyLength || chunks[selection.Ordinal].CiphertextLength != body.Length)
                     throw new InvalidDataException("The V8 chunk request does not match the descriptor.");
                 string ordinal = selection.Ordinal.ToString(CultureInfo.InvariantCulture);
@@ -270,7 +272,9 @@ public sealed partial class CistaNasV8SigningIdentityClient
                     || !string.Equals(reply.Content.Headers.ContentType?.MediaType, "application/octet-stream",
                         StringComparison.OrdinalIgnoreCase)
                     || !HasSingleHeader(reply, "X-Cista-V8-Generation", generation)
-                    || !HasSingleHeader(reply, "X-Cista-V8-Ordinal", ordinal))
+                    || !HasSingleHeader(reply, "X-Cista-V8-Ordinal", ordinal)
+                    || (selection.Revision != 0 || reply.Headers.Contains("X-Cista-V8-Revision"))
+                        && !HasSingleHeader(reply, "X-Cista-V8-Revision", selection.Revision.ToString(CultureInfo.InvariantCulture)))
                     throw new InvalidDataException("The V8 chunk response has incorrect scope or length.");
                 await using var stream = await reply.Content.ReadAsStreamAsync(chunkDeadline.Token).ConfigureAwait(false);
                 await stream.ReadExactlyAsync(body, chunkDeadline.Token).ConfigureAwait(false);
@@ -288,5 +292,5 @@ public sealed partial class CistaNasV8SigningIdentityClient
 
     private sealed record V8PinnedDescriptorWire(V8PinnedReadScope Scope, byte[] EncryptedMetadata,
         V8FileDekRecord Dek, V8PinnedChunkWire[] Chunks);
-    private sealed record V8PinnedChunkWire(int Ordinal, int CiphertextLength, string CiphertextSha256);
+    private sealed record V8PinnedChunkWire(int Ordinal, int CiphertextLength, string CiphertextSha256, int Revision = 0);
 }

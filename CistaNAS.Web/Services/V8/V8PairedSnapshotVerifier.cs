@@ -204,6 +204,17 @@ internal static class V8PairedSnapshotVerifier
                 db, expected, pinnedOwner.UserId, receipts, ct))
             throw new SnapshotRejection("V8 restore contains an unpublished sequential reservation.");
 
+        // A pending or orphaned differential reservation is not a backup
+        // recovery certificate. Never ignore it as an old-format empty row.
+        var deltaAnchors = await db.Set<V8DeltaAdmissionRecord>().AsNoTracking()
+            .Where(a => a.DeploymentId == expected.DeploymentId && a.VolumeId == expected.VolumeId)
+            .Take(3).ToArrayAsync(ct);
+        if (deltaAnchors.Length > 2 || deltaAnchors.Any(a => !a.Committed || a.KeyEpoch != expected.KeyEpoch
+            || a.OwnerId != authority.OwnerId || a.SaveId == Guid.Empty)
+            || pinnedOwner is null && deltaAnchors.Length != 0)
+            throw new SnapshotRejection("V8 restore contains an unpublished or unverified differential reservation.");
+        var deltaSaves = deltaAnchors.Select(a => (a.FileId, a.SaveId)).ToHashSet();
+
         var objects = new List<(string Key, int Length, byte[] Sha256)>();
         long bytes = 0, fileGenerations = 0;
         foreach (var file in files)
@@ -213,6 +224,22 @@ internal static class V8PairedSnapshotVerifier
                 throw new SnapshotRejection("V8 snapshot descriptor scope or generation is invalid.");
             fileGenerations += file.Generation;
             var scope = new V8FileDekContext(expected.DeploymentId, expected.VolumeId, file.FileId, expected.KeyEpoch);
+            if (V8DeltaMarker.TryRead(file.ObjectManifest, out var deltaSave, out _, out _))
+            {
+                if (pinnedOwner is null || card is null || !names.ContainsKey(file.FileId)
+                    || removed.ContainsKey(file.FileId) || !deltaSaves.Remove((file.FileId, deltaSave))
+                    || await V8DeltaCommittedStore.ValidateCommittedAsync(db, file,
+                        new(scope, file.Generation), pinnedOwner, ct) is not { } delta)
+                    throw new SnapshotRejection("V8 differential descriptor lacks its exact signed manifest and receipt.");
+                names.Remove(file.FileId);
+                foreach (var reference in delta.Objects)
+                {
+                    bytes += reference.Length;
+                    if (bytes > MaxCiphertextBytes) throw new SnapshotRejection("V8 snapshot ciphertext byte limit exceeded.");
+                    objects.Add((reference.Key, reference.Length, Convert.FromHexString(reference.Sha256)));
+                }
+                continue;
+            }
             if (V8SequentialMarker.TryRead(file.ObjectManifest, out _, out _, out _))
             {
                 // Only the independently pinned signed verifier understands this exact marker.
@@ -306,7 +333,7 @@ internal static class V8PairedSnapshotVerifier
             }
         }
 
-        if (names.Count != 0 || renames.Count != 0 || removed.Count != 0 || fileGenerations + directories + childDirectories + changes + unlinks != expected.CatalogRevision)
+        if (deltaSaves.Count != 0 || names.Count != 0 || renames.Count != 0 || removed.Count != 0 || fileGenerations + directories + childDirectories + changes + unlinks != expected.CatalogRevision)
             throw new SnapshotRejection("V8 snapshot descriptor history does not cover the required catalog revision.");
 
         foreach (var (key, length, sha256) in objects)

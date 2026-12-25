@@ -23,13 +23,18 @@ internal sealed class V8RecipientFileReadService(AppDbContext db, IStorageProvid
             expectedGeneration, current.File, current.Receipt.SaveId, current.Receipt.IntentSha256);
     }
 
-    internal sealed record CurrentRead(V8FileDescriptor? Legacy, V8SequentialCommitIntent? Sequential);
+    internal sealed record CurrentRead(V8FileDescriptor? Legacy, V8SequentialCommitIntent? Sequential, V8DeltaCommitted? Delta = null);
 
     internal async Task<CurrentRead?> DescribeCurrentAsync(V8FileDekContext scope, string authenticatedRecipient,
         Guid slotId, long expectedGeneration, CancellationToken ct = default)
     {
         var current = await AuthorizeExactAsync(scope, authenticatedRecipient, slotId, expectedGeneration, ct);
         if (current is null) return null;
+        if (V8DeltaMarker.TryRead(current.File.ObjectManifest, out _, out _, out _))
+        {
+            var delta = await DescribeNamedDeltaAsync(scope, authenticatedRecipient, slotId, expectedGeneration, ct);
+            return delta is null ? null : new(null, null, delta);
+        }
         if (V8SequentialMarker.IsNamed(current.File.ObjectManifest))
         {
             // Re-evaluate this one format and all grant/receipt/object coordinates
@@ -41,6 +46,17 @@ internal sealed class V8RecipientFileReadService(AppDbContext db, IStorageProvid
             expectedGeneration, current.File, current.Receipt.SaveId, current.Receipt.IntentSha256);
         return legacy is null ? null : new(legacy, null);
     }
+
+    internal Task<V8DeltaCommitted?> DescribeNamedDeltaAsync(V8FileDekContext scope,
+        string authenticatedRecipient, Guid slotId, long expectedGeneration, CancellationToken ct = default)
+        => V8DeltaCommittedStore.InReadSnapshotAsync<V8DeltaCommitted?>(db, async () =>
+        {
+            var current = await AuthorizeExactAsync(scope, authenticatedRecipient, slotId, expectedGeneration, ct);
+            if (current is null || !V8DeltaMarker.TryRead(current.File.ObjectManifest, out _, out _, out _))
+                return null;
+            return await V8DeltaCommittedStore.ValidateCommittedAsync(db, current.File, new(scope, expectedGeneration),
+                new(current.Owner.UserId, current.Owner.Fingerprint), ct);
+        }, ct);
 
     internal async Task<V8SequentialCommitIntent?> DescribeNamedSequentialAsync(V8FileDekContext scope,
         string authenticatedRecipient, Guid slotId, long expectedGeneration, CancellationToken ct = default)

@@ -20,6 +20,7 @@ public sealed class AutoBackupServiceTests
     [Theory]
     [InlineData("v8/objects/fixture/retained")]
     [InlineData("v8/sequential-objects/fixture/retained")]
+    [InlineData("v8/delta-objects/fixture/retained")]
     public async Task RunOnce_RefusesUnpairedV8ObjectsWithoutPruningPreviousSnapshot(string v8Key)
     {
         string root = CreateTempDirectory();

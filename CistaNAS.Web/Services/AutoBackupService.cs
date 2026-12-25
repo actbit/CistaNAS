@@ -337,7 +337,8 @@ public sealed class AutoBackupService : BackgroundService
         {
             string key = NormalizeBlobPath(raw);
             if (key == "v8/objects" || key.StartsWith("v8/objects/", StringComparison.Ordinal)
-                || key == "v8/sequential-objects" || key.StartsWith("v8/sequential-objects/", StringComparison.Ordinal))
+                || key == "v8/sequential-objects" || key.StartsWith("v8/sequential-objects/", StringComparison.Ordinal)
+                || key == "v8/delta-objects" || key.StartsWith("v8/delta-objects/", StringComparison.Ordinal))
                 throw new V8PairRequiredException();
         }
         // Normal startup registers a scoped AppDbContext. Some storage-only
