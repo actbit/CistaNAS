@@ -26,5 +26,5 @@ internal interface ILinuxFuseBackend
 internal interface ILinuxFuseExactExistingAccess
 {
     Task<ulong> OpenExistingAsync(string path, bool write, bool writeOnly, bool truncate,
-        CancellationToken ct = default);
+        CancellationToken ct = default, bool append = false);
 }

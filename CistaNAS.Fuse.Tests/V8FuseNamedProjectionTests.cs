@@ -138,6 +138,61 @@ public sealed class V8FuseNamedProjectionTests
         await Assert.ThrowsAsync<CistaNAS.FileSystem.E2eeFileExistsException>(() => projection.MkdirAsync("/NEW"));
     }
 
+    [Fact]
+    public async Task ActiveRandomResizeIsVisibleInLocalPathStatsButNotCommittedUntilFsync()
+    {
+        if (!OperatingSystem.IsLinux()) return;
+        using var login = new CancellationTokenSource();
+        var file = new V8FileDekContext(Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(), 1);
+        var prior = new V8PinnedReadScope(file, 2);
+        var target = new V8PinnedReadScope(file, 3);
+        var committed = new V8FuseNamedProjection.VerifiedState(prior, 4);
+        int publications = 0;
+        await using var projection = new V8FuseNamedProjection(Path.GetTempPath(), true,
+            [new("note.bin", prior)], _ => committed,
+            (_, _) => throw new InvalidOperationException("The private random path must be selected."), login.Token,
+            knownLengthTarget: target, openKnownLength: (_, _) => throw new InvalidOperationException(),
+            openRandom: (state, _) => Task.FromResult(new V8FuseRandomWriteSession(target, state.Scope,
+                state.Length, (offset, bytes, _) =>
+                {
+                    bytes.Span.Clear();
+                    return ValueTask.FromResult(bytes.Length);
+                }, () => { }, async (body, length, ct) =>
+                {
+                    byte[] result = new byte[checked((int)length)];
+                    await body.ReadExactlyAsync(result, ct);
+                    publications++;
+                    committed = new(target, length);
+                    return target;
+                }, login.Token)));
+
+        ulong abandoned = await projection.OpenExistingAsync("note.bin", true, false, false);
+        await projection.TruncateAsync(abandoned, 2);
+        Assert.Equal(2, projection.GetOpenFileAttr(abandoned).Length);
+        Assert.Equal(2, (await projection.GetAttrAsync("note.bin")).Length);
+        Assert.Equal(2, Assert.Single(await projection.ReadDirAsync("/")).Length);
+        Assert.Equal(4, committed.Length);
+        Assert.Equal(2, committed.Scope.ContentGeneration);
+        await projection.ReleaseAsync(abandoned);
+        Assert.Equal(4, (await projection.GetAttrAsync("note.bin")).Length);
+        Assert.Equal(4, Assert.Single(await projection.ReadDirAsync("/")).Length);
+        Assert.Equal(0, publications);
+
+        ulong handle = await projection.OpenExistingAsync("note.bin", true, false, false);
+        await projection.TruncateAsync(handle, 1);
+        await projection.TruncateAsync(handle, 7);
+        Assert.Equal(7, projection.GetOpenFileAttr(handle).Length);
+        Assert.Equal(7, (await projection.GetAttrAsync("note.bin")).Length);
+        Assert.Equal(7, Assert.Single(await projection.ReadDirAsync("/")).Length);
+        Assert.Equal(4, committed.Length);
+        await projection.FsyncAsync(handle);
+        Assert.Equal(1, publications);
+        Assert.Equal(target, committed.Scope);
+        Assert.Equal(7, committed.Length);
+        await projection.ReleaseAsync(handle);
+        Assert.Equal(7, (await projection.GetAttrAsync("note.bin")).Length);
+    }
+
     [KernelFuseFact]
     [Trait("Category", "RequiresKernelFuse")]
     public async Task KernelKeepsEqualLeafNamesInSeparateDirectoriesAcrossOverwriteAndRemount()

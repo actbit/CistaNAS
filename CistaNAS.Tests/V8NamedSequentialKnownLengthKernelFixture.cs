@@ -77,6 +77,145 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
             }, knownLengthTarget: discovered, knownLengthCommunication: communication, allocateKnownLengthOperation: AllocateExact);
     }
 
+    private static async Task NativeRandomWriteAsync(CistaNasV8SigningIdentityClient client,
+        V8OwnerVolumesSession owner, V8OwnOwnerVolume volume, V8ContactIdentityCard card, string name,
+        V8PinnedReadScope next, Guid operation, byte[] volumePassword, byte[] communication,
+        long previousLength, long length, LoseNamedFinalize wire, CancellationToken login)
+    {
+        var discovered = Assert.IsType<V8PinnedReadScope>(
+            await client.ReadPrivateNamedSequentialCapabilityAsync(owner, volume.Scope.VolumeId, login));
+        Assert.Equal(next, discovered);
+        byte[] Pattern(long offset, int count) => Enumerable.Range(0, count)
+            .Select(i => unchecked((byte)((offset + i) * 53 + 11))).ToArray();
+        await WithNativeMountAsync(client, owner, volume, card, name, volumePassword, login,
+            async (projection, mount, path) =>
+            {
+                await RunKernelAsync(mount, () => LinuxE2eeFuseMountHost.RunV8OwnerForeground(projection), async () =>
+                {
+                    Console.WriteLine("V8_NATIVE_RANDOM_STAGE OPEN_RDWR");
+                    using (var handle = File.OpenHandle(path, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+                    {
+                        Console.WriteLine("V8_NATIVE_RANDOM_STAGE BASELINE_LENGTH");
+                        Assert.Equal(previousLength, RandomAccess.GetLength(handle));
+                        // Clean fsync never begins a replacement.
+                        Console.WriteLine("V8_NATIVE_RANDOM_STAGE CLEAN_FSYNC");
+                        Assert.Equal(0, NativeSequentialFsync(handle));
+                        Assert.Equal(0, wire.FinalSuccesses);
+                        const long cross = 1024 * 1024 - 2, later = 3 * 1024 * 1024 + 7;
+                        byte[] patch = [0xff, 0xee, 0xdd, 0xcc];
+                        byte[] observed = new byte[4];
+                        // Two disjoint writes, a chunk-crossing write and an out-of-order correction.
+                        Console.WriteLine("V8_NATIVE_RANDOM_STAGE CROSS_AND_DISJOINT_WRITE");
+                        RandomAccess.Write(handle, patch, later);
+                        RandomAccess.Write(handle, patch, cross);
+                        Assert.Equal(4, RandomAccess.Read(handle, observed, cross));
+                        Assert.Equal(patch, observed);
+                        Assert.Equal(4, RandomAccess.Read(handle, observed, later));
+                        Assert.Equal(patch, observed);
+                        RandomAccess.Write(handle, Pattern(cross, 4), cross);
+                        RandomAccess.Write(handle, Pattern(later, 4), later);
+                        Console.WriteLine("V8_NATIVE_RANDOM_STAGE SHRINK_EXTEND_ZERO");
+                        long retained = previousLength - 10;
+                        Assert.Equal(0, NativeSequentialFtruncate(handle, retained));
+                        Assert.Equal(retained, (await projection.GetAttrAsync(name, login)).Length);
+                        Assert.Equal(retained, RandomAccess.GetLength(handle));
+                        Assert.Equal(retained, new FileInfo(path).Length);
+                        Assert.Equal(0, NativeSequentialFtruncate(handle, length));
+                        Assert.Equal(length, (await projection.GetAttrAsync(name, login)).Length);
+                        Assert.Equal(length, RandomAccess.GetLength(handle));
+                        Assert.Equal(length, new FileInfo(path).Length);
+                        byte[] hole = new byte[checked((int)(length - retained))];
+                        Assert.Equal(hole.Length, RandomAccess.Read(handle, hole, retained));
+                        Assert.All(hole, x => Assert.Equal(0, x));
+                        // Extension bytes are written tail first: a streaming
+                        // O_WRONLY writer would reject these offsets.
+                        Console.WriteLine("V8_NATIVE_RANDOM_STAGE REVERSE_ORDER_EXTENSION");
+                        RandomAccess.Write(handle, Pattern(length - 4, 4), length - 4);
+                        RandomAccess.Write(handle, Pattern(retained, hole.Length - 4), retained);
+                        Assert.Equal(0, wire.FinalSuccesses);
+                        Console.WriteLine("V8_NATIVE_RANDOM_STAGE DIRTY_FSYNC");
+                        Assert.Equal(0, NativeSequentialFsync(handle));
+                    }
+                    Console.WriteLine("V8_NATIVE_RANDOM_STAGE RELEASE_REOPEN");
+                    await WaitNoHandlesAsync(() => projection.HasActiveHandle);
+                    using var reopened = File.OpenRead(path);
+                    Assert.Equal(length, reopened.Length);
+                    using var generated = new GeneratedBytes(length);
+                    Assert.Equal(SHA256.HashData(generated), SHA256.HashData(reopened));
+                    Console.WriteLine($"V8_NATIVE_BOUNDED_RANDOM_RDWR_CROSS_CHUNK_TRUNCATE_ZERO_EXTEND_FSYNC_FULL_SHA G{next.ContentGeneration}");
+                    Console.WriteLine($"V8_SEQ_ACTUAL_OWNER_PROJECTION_WRITE G{next.ContentGeneration}");
+                });
+            }, knownLengthTarget: discovered, knownLengthCommunication: communication,
+            allocateKnownLengthOperation: () => operation, allowBoundedRandomReplacement: true);
+    }
+
+    private static async Task ManagedRandomWriteAsync(CistaNasV8SigningIdentityClient client,
+        V8OwnerVolumesSession owner, V8OwnOwnerVolume volume, V8ContactIdentityCard card, string name,
+        V8PinnedReadScope next, Guid operation, byte[] volumePassword, byte[] communication,
+        long previousLength, long length, LoseNamedFinalize wire, CancellationToken login)
+    {
+        var discovered = Assert.IsType<V8PinnedReadScope>(
+            await client.ReadPrivateNamedSequentialCapabilityAsync(owner, volume.Scope.VolumeId, login));
+        Assert.Equal(next, discovered);
+        byte[] Pattern(long offset, int count) => Enumerable.Range(0, count)
+            .Select(i => unchecked((byte)((offset + i) * 53 + 11))).ToArray();
+        await WithNativeMountAsync(client, owner, volume, card, name, volumePassword, login,
+            async (projection, _, _) =>
+            {
+                ulong handle = await projection.OpenExistingAsync(name, true, false, false, login);
+                try
+                {
+                    Assert.Equal(previousLength, projection.GetOpenFileAttr(handle).Length);
+                    await projection.FsyncAsync(handle, login);
+                    Assert.Equal(0, wire.FinalSuccesses);
+                    const long cross = 1024 * 1024 - 2, later = 3 * 1024 * 1024 + 7;
+                    byte[] patch = [0xff, 0xee, 0xdd, 0xcc], observed = new byte[4];
+                    await projection.WriteAsync(handle, patch, later, login);
+                    await projection.WriteAsync(handle, patch, cross, login);
+                    Assert.Equal(4, await projection.ReadAsync(handle, observed, cross, login));
+                    Assert.Equal(patch, observed);
+                    await projection.WriteAsync(handle, Pattern(cross, 4), cross, login);
+                    await projection.WriteAsync(handle, Pattern(later, 4), later, login);
+                    long retained = previousLength - 10;
+                    await projection.TruncateAsync(handle, retained, login);
+                    Assert.Equal(retained, projection.GetOpenFileAttr(handle).Length);
+                    Assert.Equal(retained, (await projection.GetAttrAsync(name, login)).Length);
+                    Assert.Equal(retained, Assert.Single(await projection.ReadDirAsync("/", login)).Length);
+                    await projection.TruncateAsync(handle, length, login);
+                    Assert.Equal(length, projection.GetOpenFileAttr(handle).Length);
+                    Assert.Equal(length, (await projection.GetAttrAsync(name, login)).Length);
+                    Assert.Equal(length, Assert.Single(await projection.ReadDirAsync("/", login)).Length);
+                    byte[] hole = new byte[checked((int)(length - retained))];
+                    Assert.Equal(hole.Length, await projection.ReadAsync(handle, hole, retained, login));
+                    Assert.All(hole, b => Assert.Equal(0, b));
+                    await projection.WriteAsync(handle, Pattern(length - 4, 4), length - 4, login);
+                    await projection.WriteAsync(handle, Pattern(retained, hole.Length - 4), retained, login);
+                    await projection.FlushAsync(handle, login);
+                    Assert.Equal(0, wire.FinalSuccesses);
+                    await projection.FsyncAsync(handle, login);
+                }
+                finally { await projection.ReleaseAsync(handle); }
+                ulong reopened = await projection.OpenAsync(name, false, false, false, login);
+                try
+                {
+                    using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+                    byte[] bytes = new byte[64 * 1024];
+                    for (long offset = 0; offset < length;)
+                    {
+                        int n = await projection.ReadAsync(reopened, bytes, offset, login);
+                        Assert.True(n > 0);
+                        hash.AppendData(bytes.AsSpan(0, n));
+                        offset += n;
+                    }
+                    using var generated = new GeneratedBytes(length);
+                    Assert.Equal(SHA256.HashData(generated), hash.GetHashAndReset());
+                }
+                finally { await projection.ReleaseAsync(reopened); }
+                Console.WriteLine($"V8_MANAGED_BOUNDED_RANDOM_SIGNED_HTTPS_FSYNCDATA_FULL_SHA G{next.ContentGeneration}");
+            }, knownLengthTarget: discovered, knownLengthCommunication: communication,
+            allocateKnownLengthOperation: () => operation, allowBoundedRandomReplacement: true, requireKernel: false);
+    }
+
     private static Task NativeSequentialReadbackAsync(CistaNasV8SigningIdentityClient client, V8OwnerVolumesSession owner,
         V8OwnOwnerVolume volume, V8ContactIdentityCard card, string name, byte[] volumePassword, long expectedLength,
         CancellationToken login, bool readOnly = false)
@@ -100,10 +239,11 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
         V8OwnOwnerVolume volume, V8ContactIdentityCard card, string name, byte[] volumePassword, CancellationToken login,
         Func<V8FuseNamedProjection, string, string, Task> run, bool readOnly = false,
         V8PinnedReadScope? knownLengthTarget = null, byte[]? knownLengthCommunication = null,
-        Func<Guid>? allocateKnownLengthOperation = null)
+        Func<Guid>? allocateKnownLengthOperation = null, bool allowBoundedRandomReplacement = false, bool requireKernel = true)
     {
-        Assert.True(OperatingSystem.IsLinux() && File.Exists("/dev/fuse"));
-        string runnerTemp = Environment.GetEnvironmentVariable("RUNNER_TEMP") ?? throw new InvalidOperationException();
+        Assert.True(OperatingSystem.IsLinux() && (!requireKernel || File.Exists("/dev/fuse")));
+        string runnerTemp = Environment.GetEnvironmentVariable("RUNNER_TEMP")
+            ?? (requireKernel ? throw new InvalidOperationException() : Path.GetTempPath());
         var state = Directory.CreateDirectory(Path.Combine(runnerTemp, "qa-v8-seq-fuse-" + Guid.NewGuid().ToString("N")));
         var mount = state.CreateSubdirectory("mount");
         mount.UnixFileMode = UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute;
@@ -114,12 +254,13 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                 _ => knownLengthCommunication is null
                     ? throw new IOException("An ordinary legacy write was not expected on this isolated mount.")
                     : ValueTask.FromResult(knownLengthCommunication.ToArray()), login, readOnly: readOnly,
-                knownLengthTarget: knownLengthTarget, allocateKnownLengthOperation: allocateKnownLengthOperation);
+                knownLengthTarget: knownLengthTarget, allocateKnownLengthOperation: allocateKnownLengthOperation,
+                allowBoundedRandomReplacement: allowBoundedRandomReplacement);
             await run(adapter.Projection, mount.FullName, Path.Combine(mount.FullName, name));
         }
         finally
         {
-            if (await MountToolAsync("mountpoint", "-q", mount.FullName) != 0) state.Delete(recursive: true);
+            if (!requireKernel || await MountToolAsync("mountpoint", "-q", mount.FullName) != 0) state.Delete(recursive: true);
         }
     }
 

@@ -115,7 +115,7 @@ internal sealed class LinuxE2eeFuseOperations : IFuseOperations, IFuseRenameWith
             bool writeOnly = flags.HasFlag(PosixOpenFlags.Write) && !flags.HasFlag(PosixOpenFlags.ReadWrite)
                 && !flags.HasFlag(PosixOpenFlags.Append);
             ulong handle = _adapter is ILinuxFuseExactExistingAccess capability
-                ? Wait(capability.OpenExistingAsync(name, write, writeOnly, truncate))
+                ? Wait(capability.OpenExistingAsync(name, write, writeOnly, truncate, append: flags.HasFlag(PosixOpenFlags.Append)))
                 : Wait(_adapter.OpenAsync(name, write, create: false, truncate));
             currentInfo.Context = handle;
             return PosixResult.Success;
