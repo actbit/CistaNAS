@@ -4,13 +4,15 @@ using CistaNAS.Client.Api;
 using CistaNAS.Client.Security;
 using CistaNAS.FileSystem;
 using CistaNAS.Shared.Crypto.V8;
+using CistaNAS.Shared.Media;
 
 namespace CistaNAS.Client.Services;
 
 /// <summary>A read-only preview session. The volume is never mounted as a Windows drive.</summary>
-internal sealed class RemoteFilePreviewService(CistaNasApiClient api, string volume, E2eeFileSystem? e2ee)
+internal sealed class RemoteFilePreviewService(CistaNasApiClient api, string volume, E2eeFileSystem? e2ee, BufferedPreviewBudget? budget = null)
     : IMountedFilePreviewService, IDisposable
 {
+    internal BufferedPreviewBudget Budget { get; } = budget ?? DesktopPreviewSettings.Budget;
     private bool _disposed;
     private const int RangeSize = 512 * 1024;
     public const int PdfLimit = 32 * 1024 * 1024;
@@ -75,12 +77,16 @@ internal sealed class RemoteFilePreviewService(CistaNasApiClient api, string vol
 
     public async Task<SecureBuffer> ReadAsync(string relative, CancellationToken ct)
     {
-        int limit = MountedFilePreviewService.IsImage(relative) ? MountedFilePreviewService.ImageLimit
-            : MountedFilePreviewService.IsText(relative) ? MountedFilePreviewService.TextLimit
-            : IsPdf(relative) ? PdfLimit : throw new NotSupportedException("このファイル形式はプレビューできません。");
+        bool image = MountedFilePreviewService.IsImage(relative), pdf = IsPdf(relative);
+        if (!image && !pdf && !MountedFilePreviewService.IsText(relative))
+            throw new NotSupportedException("このファイル形式はプレビューできません。");
         using Stream stream = await OpenStreamAsync(relative, ct);
-        if (stream.Length > limit) throw new IOException($"プレビュー上限は {limit / 1024 / 1024} MiB です。");
-        var result = new SecureBuffer(new byte[checked((int)stream.Length)]);
+        long length = stream.Length;
+        if (pdf && (length < 0 || length > PdfLimit)) throw new IOException("PDFプレビュー上限は 32 MiB です。");
+        var lease = pdf ? null : Budget.ReserveFile(length, image, v8: false);
+        SecureBuffer result;
+        try { result = new SecureBuffer(new byte[checked((int)length)], lease); }
+        catch { lease?.Dispose(); throw; }
         try
         {
             await stream.ReadExactlyAsync(result.Buffer, ct);

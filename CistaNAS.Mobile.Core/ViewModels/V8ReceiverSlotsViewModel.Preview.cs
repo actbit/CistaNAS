@@ -12,8 +12,10 @@ namespace CistaNAS.Mobile.Core.ViewModels;
 public sealed partial class V8ReceiverSlotsViewModel
 {
     internal const int ReceivedPreviewLimit = 64 * 1024;
-    private const int ReceivedImageLimit = 8 * 1024 * 1024;
+    private const int ReceivedPdfLimit = 8 * 1024 * 1024;
     private CancellationTokenSource? _previewStop;
+    private BufferedPreviewBudget.Lease? _receivedPreviewReservation;
+    public BufferedPreviewBudget PreviewBudget => app.PreviewBudget;
     private V8ReadOnlyFileContent? _openReceivedPdf;
     private V8ReadOnlyFileContent? _openReceivedVideo;
     [ObservableProperty] private bool _hasReceivedVideoCandidate;
@@ -59,6 +61,7 @@ public sealed partial class V8ReceiverSlotsViewModel
         ReceivedPreviewPassword = ReceivedPreviewVaultPassphrase = "";
         HasReceivedPreview = HasReceivedImage = false;
         ReceivedPreview = ReceivedPreviewStatus = "";
+        Interlocked.Exchange(ref _receivedPreviewReservation, null)?.Dispose();
     }
 
     [RelayCommand]
@@ -262,7 +265,7 @@ public sealed partial class V8ReceiverSlotsViewModel
                 selected.CatalogRevision, password, stop.Token) ?? throw new InvalidDataException();
             CryptographicOperations.ZeroMemory(password);
             if (!IsCurrent()) return;
-            if (reader.Length > ReceivedImageLimit)
+            if (reader.Length > ReceivedPdfLimit)
             {
                 Publish(() => ReceivedPreviewStatus = "PDFプレビューの上限は 8 MiB です。");
                 return;
@@ -350,19 +353,19 @@ public sealed partial class V8ReceiverSlotsViewModel
                 : await discovery.OpenCertifiedVolumeFileAsync(volume, owner, hint, password, stop.Token))
                 ?? throw new InvalidDataException();
             CryptographicOperations.ZeroMemory(password);
-            if (reader.Length > (decode is null ? ReceivedPreviewLimit : ReceivedImageLimit))
-            {
-                Publish(() => ReceivedPreviewStatus = decode is null ? "テキストプレビューの上限は 64 KiB です。" : "画像プレビューの上限は 8 MiB です。");
-                return;
-            }
-
-            // The typed reader is already scoped to an exact generation and authenticates empty files too.
+            // Retain the existing stage-until-current reader wrapper for buffered previews.
             using var content = new V8ReadOnlyFileContent(selected.FileId.ToString("D") + ".txt", reader);
-            byte[] bytes = new byte[checked((int)content.Length)];
+            BufferedPreviewBudget.Lease? fileReservation = PreviewBudget.ReserveFile(content.Length, decode is not null, v8: true);
+            byte[] bytes = [];
             try
             {
+                bytes = new byte[checked((int)content.Length)];
                 for (int offset = 0; offset < bytes.Length;)
-                    offset += await content.ReadAsync(offset, bytes.AsMemory(offset), stop.Token);
+                {
+                    int count = await content.ReadAsync(offset, bytes.AsMemory(offset), stop.Token);
+                    if (count <= 0) throw new EndOfStreamException();
+                    offset += count;
+                }
                 if (decode is not null)
                 {
                     IDisposable? bitmap;
@@ -392,18 +395,21 @@ public sealed partial class V8ReceiverSlotsViewModel
                         if (current is not { Enabled: true } || current.Revision != used.Revision)
                             throw new InvalidDataException();
                     }
-                    string preview = DecodeReceivedPreview(bytes);
+                    string preview = DecodeReceivedPreview(bytes, bytes.Length);
                     Publish(() =>
                     {
+                        _receivedPreviewReservation = fileReservation;
+                        fileReservation = null;
                         ReceivedPreview = preview;
                         HasReceivedPreview = true;
                         ReceivedPreviewStatus = "所有者の署名を照合済み: " + selected.Label;
                     });
                 }
             }
-            finally { CryptographicOperations.ZeroMemory(bytes); }
+            finally { CryptographicOperations.ZeroMemory(bytes); fileReservation?.Dispose(); }
         }
         catch (OperationCanceledException) { }
+        catch (BufferedPreviewLimitException ex) { Publish(() => ReceivedPreviewStatus = ex.Message); }
         catch (Exception ex) when (ex is InvalidDataException or ArgumentException or CryptographicException
             or HttpRequestException or IOException or InvalidOperationException)
         {
@@ -427,9 +433,9 @@ public sealed partial class V8ReceiverSlotsViewModel
         });
     });
 
-    internal static string DecodeReceivedPreview(ReadOnlySpan<byte> bytes)
+    internal static string DecodeReceivedPreview(ReadOnlySpan<byte> bytes, int limit = ReceivedPreviewLimit)
     {
-        if (bytes.Length > ReceivedPreviewLimit) throw new InvalidDataException();
+        if (bytes.Length > limit) throw new InvalidDataException();
         if (bytes.StartsWith(new byte[] { 0xef, 0xbb, 0xbf })) bytes = bytes[3..];
         string text = new UTF8Encoding(false, true).GetString(bytes);
         if (text.Any(c => char.IsControl(c) && c is not ('\r' or '\n' or '\t'))) throw new InvalidDataException();

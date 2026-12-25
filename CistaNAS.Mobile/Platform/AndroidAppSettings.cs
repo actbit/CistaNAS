@@ -39,6 +39,17 @@ public sealed class AndroidAppSettings : IAppSettings
         }
     }
 
+    public string? PreviewLimitsJson
+    {
+        get => Prefs.GetString("preview_limits_v1", null);
+        set
+        {
+            using var editor = Prefs.Edit()!;
+            editor.PutString("preview_limits_v1", value);
+            if (!editor.Commit()) throw new IOException("設定を保存できませんでした。");
+        }
+    }
+
     public string? Username { get; set; }
 
     private static void Apply(string key, string? value)

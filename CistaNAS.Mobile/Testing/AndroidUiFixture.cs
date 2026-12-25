@@ -112,6 +112,26 @@ internal sealed class AndroidUiFixture
         try
         {
             await WaitAsync(() => services.Navigation.Current is ConnectViewModel, ct);
+            stage = "preview-settings";
+            await ClickAsync(root, "RAMプレビュー設定", ct);
+            await WaitAsync(() => services.Navigation.Current is PreviewSettingsViewModel, ct);
+            await FillNamedAsync(root, "ImageFileInput", "16", ct);
+            await FillNamedAsync(root, "ImageDecodedInput", "64", ct);
+            await FillNamedAsync(root, "TextSizeInput", "256", ct);
+            await FillNamedAsync(root, "TotalInput", "128", ct);
+            await ClickAsync(root, "保存", ct, b => b.DataContext is PreviewSettingsViewModel);
+            if (services.PreviewBudget.Limits != new CistaNAS.Shared.Media.BufferedPreviewLimits(16, 64, 256, 128)
+                || CistaNAS.Shared.Media.BufferedPreviewLimits.Load(new AndroidAppSettings().PreviewLimitsJson,
+                    CistaNAS.Shared.Media.BufferedPreviewLimits.MobileDefault) != services.PreviewBudget.Limits)
+                throw new InvalidOperationException("Android settings save");
+            await ClickAsync(root, "既定値に戻す", ct, b => b.DataContext is PreviewSettingsViewModel);
+            if (services.PreviewBudget.Limits != CistaNAS.Shared.Media.BufferedPreviewLimits.MobileDefault)
+                throw new InvalidOperationException("Android settings reset");
+            if (!services.Navigation.GoBack()) throw new InvalidOperationException("settings return");
+            await WaitAsync(() => services.Navigation.Current is ConnectViewModel, ct);
+            Log("ANDROID_PREVIEW_SETTINGS_UI_SAVE_RESET_PASS");
+            stage = "connect";
+
             await FillAsync(root, "\u63a5\u7d9a\u5148\u306e\u540d\u524d\uff08\u4efb\u610f\uff09", "Android UI fixture", ct);
             await FillAsync(root, "https://nas.example.com", _config.Origin, ct);
             await ClickAsync(root, "\u63a5\u7d9a", ct);

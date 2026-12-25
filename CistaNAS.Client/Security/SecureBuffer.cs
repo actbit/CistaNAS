@@ -14,11 +14,13 @@ public sealed class SecureBuffer : IDisposable
     private GCHandle _handle;
     private bool _disposed;
     private readonly bool _locked;
+    private IDisposable? _reservation;
 
-    public SecureBuffer(byte[] data)
+    public SecureBuffer(byte[] data, IDisposable? reservation = null)
     {
         ArgumentNullException.ThrowIfNull(data);
         _buffer = data;
+        _reservation = reservation;
         _handle = GCHandle.Alloc(_buffer, GCHandleType.Pinned);
         // ページング退避防止。権限不足/上限で失敗しうるがベストエフォート（ゼロクリアは Dispose で確実）。
         if (_buffer.Length == 0) return;
@@ -55,6 +57,8 @@ public sealed class SecureBuffer : IDisposable
 
     public int Length => _buffer.Length;
 
+    internal IDisposable? TakeReservation() => Interlocked.Exchange(ref _reservation, null);
+
     public void Dispose()
     {
         if (_disposed) return;
@@ -67,6 +71,7 @@ public sealed class SecureBuffer : IDisposable
         }
         _handle.Free();
         _disposed = true;
+        TakeReservation()?.Dispose();
     }
 
     [DllImport("/usr/lib/libSystem.B.dylib", EntryPoint = "mlock")]

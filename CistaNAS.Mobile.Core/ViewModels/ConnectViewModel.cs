@@ -92,6 +92,9 @@ public sealed partial class ConnectViewModel : SessionViewModelBase
         });
     });
 
+    [RelayCommand]
+    private void OpenPreviewSettings() => _app.Navigation.NavigateTo(new PreviewSettingsViewModel(_app));
+
     private string ValidateUrl() => ServerProfiles.TryNormalize(ServerUrl, out string url)
         ? url : throw new ArgumentException("http:// または https:// で始まるサーバーのアドレスを入力してください。パスや認証情報は指定できません。");
 

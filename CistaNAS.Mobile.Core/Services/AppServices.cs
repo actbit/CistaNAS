@@ -1,4 +1,5 @@
 using CistaNAS.Mobile.Core.Abstractions;
+using CistaNAS.Shared.Media;
 
 namespace CistaNAS.Mobile.Core.Services;
 
@@ -17,6 +18,7 @@ public sealed class AppServices : IDisposable
     {
         KeyStore = keyStore;
         Settings = settings;
+        PreviewBudget = new(BufferedPreviewLimits.Load(settings.PreviewLimitsJson, BufferedPreviewLimits.MobileDefault));
         Viewer = viewer;
         Viewer.Clear();
         EcdhKeys = new EcdhKeyManager();
@@ -33,6 +35,14 @@ public sealed class AppServices : IDisposable
 
     public ISecureKeyStore KeyStore { get; }
     public IAppSettings Settings { get; }
+    public BufferedPreviewBudget PreviewBudget { get; }
+
+    public void SavePreviewLimits(BufferedPreviewLimits limits)
+    {
+        Settings.PreviewLimitsJson = limits.Serialize();
+        Settings.Save();
+        PreviewBudget.SetLimits(limits);
+    }
     public IFileViewerLauncher Viewer { get; }
     public ApiSession Session { get; }
     public E2eeSession E2ee { get; } = new();

@@ -37,7 +37,7 @@ public sealed class MountedFilePreviewServiceTests
     public async Task OversizedAndUnsupportedFiles_AreRejectedBeforeReading()
     {
         var service = new MountedFilePreviewService("X:\\", _ => new OversizedStream());
-        await Assert.ThrowsAsync<IOException>(() => service.ReadAsync("huge.txt", default));
+        await Assert.ThrowsAsync<CistaNAS.Shared.Media.BufferedPreviewLimitException>(() => service.ReadAsync("huge.txt", default));
         await Assert.ThrowsAsync<NotSupportedException>(() => service.ReadAsync("clip.mp4", default));
     }
 

@@ -13,8 +13,9 @@ namespace CistaNAS.Client.Views;
 
 public partial class V8ReceivedSharesWindow
 {
-    private const int PreviewLimit = 64 * 1024;
-    private const int ImagePreviewLimit = 8 * 1024 * 1024;
+    private const int PdfPreviewLimit = 8 * 1024 * 1024;
+    private IDisposable? _textReservation;
+    private ImagePreviewDecoder.OwnedPreviewBitmap? _ownedPreviewBitmap;
     private Bitmap? _previewBitmap;
     private sealed record PdfPages(FileRow Row, byte[] Bytes, int Count)
     {
@@ -52,6 +53,8 @@ public partial class V8ReceivedSharesWindow
         _previewOperation?.Cancel();
         _previewOperation = null;
         PreviewPassword.Text = NamedVaultPassphrase.Text = PreviewText.Text = PreviewStatus.Text = "";
+        _textReservation?.Dispose();
+        _textReservation = null;
         // Hide the content itself as well as its scroll host. A content presenter can
         // detach the TextBlock from the visual tree when the scroll host is hidden.
         var video = _previewVideo;
@@ -74,7 +77,9 @@ public partial class V8ReceivedSharesWindow
     {
         PreviewImage.Source = null;
         PreviewImage.IsVisible = false;
-        _previewBitmap?.Dispose();
+        if (_ownedPreviewBitmap is { } owned) owned.Dispose();
+        else _previewBitmap?.Dispose();
+        _ownedPreviewBitmap = null;
         _previewBitmap = null;
     }
 
@@ -296,15 +301,18 @@ public partial class V8ReceivedSharesWindow
             bool pdf = kind == PreviewKind.Pdf;
             bool image = kind == PreviewKind.Image || pdf;
             int pageCount = 0;
-            if (reader.Length > (image ? ImagePreviewLimit : PreviewLimit))
+            if (pdf && (reader.Length < 0 || reader.Length > PdfPreviewLimit))
             {
-                if (CanShow()) PreviewStatus.Text = image ? "画像・PDFプレビューの上限は 8 MiB です。" : "テキストプレビューの上限は 64 KiB です。";
+                if (CanShow()) PreviewStatus.Text = "PDFプレビューの上限は 8 MiB です。";
                 return;
             }
-            byte[] bytes = new byte[checked((int)reader.Length)];
+            BufferedPreviewBudget.Lease? fileReservation = pdf ? null
+                : DesktopPreviewSettings.Budget.ReserveFile(reader.Length, image, v8: true);
+            byte[] bytes = [];
             bool retainPdf = false;
             try
             {
+                bytes = new byte[checked((int)reader.Length)];
                 for (int offset = 0; offset < bytes.Length;)
                 {
                     int count = await reader.ReadAsync(offset, bytes.AsMemory(offset), stop.Token);
@@ -315,6 +323,7 @@ public partial class V8ReceivedSharesWindow
                 if (image)
                 {
                     Bitmap? bitmap;
+                    ImagePreviewDecoder.OwnedPreviewBitmap? owned = null;
                     try
                     {
                         if (pdf)
@@ -323,14 +332,20 @@ public partial class V8ReceivedSharesWindow
                             bitmap = page.Image;
                             pageCount = page.Count;
                         }
-                        else bitmap = await Task.Run(() => ImagePreviewDecoder.DecodeV8(bytes), stop.Token);
+                        else
+                        {
+                            owned = await Task.Run(() => ImagePreviewDecoder.DecodeOwned(bytes,
+                                DesktopPreviewSettings.Budget, true, out _), stop.Token);
+                            bitmap = owned.Bitmap;
+                        }
                     }
                     catch (Exception ex) when (ex is ArgumentException or InvalidDataException or InvalidOperationException or NotSupportedException)
                     {
                         if (CanShow()) PreviewStatus.Text = pdf ? "PDFの先頭ページを表示できません。" : "画像を表示できません。PNG/JPEG と画像サイズを確認してください。";
                         return;
                     }
-                    if (!CanShow()) { bitmap.Dispose(); return; }
+                    if (!CanShow()) { if (owned is not null) owned.Dispose(); else bitmap.Dispose(); return; }
+                    _ownedPreviewBitmap = owned;
                     _previewBitmap = bitmap;
                     PreviewImage.Source = bitmap;
                     PreviewImage.IsVisible = true;
@@ -345,6 +360,8 @@ public partial class V8ReceivedSharesWindow
                     }
                     string text = DecodeText(bytes);
                     if (!CanShow()) return;
+                    _textReservation = fileReservation;
+                    fileReservation = null;
                     PreviewText.Text = text;
                     PreviewText.IsVisible = true;
                 }
@@ -358,9 +375,10 @@ public partial class V8ReceivedSharesWindow
                 }
                 PreviewStatus.Text = "所有者の署名を照合済み: " + selected;
             }
-            finally { if (!retainPdf) CryptographicOperations.ZeroMemory(bytes); }
+            finally { if (!retainPdf) CryptographicOperations.ZeroMemory(bytes); fileReservation?.Dispose(); }
         }
         catch (OperationCanceledException) { }
+        catch (BufferedPreviewLimitException ex) { if (CanShow()) PreviewStatus.Text = ex.Message; }
         catch (Exception ex) when (ex is InvalidDataException or ArgumentException or CryptographicException
             or HttpRequestException or IOException or InvalidOperationException)
         {

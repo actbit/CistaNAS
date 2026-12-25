@@ -1,0 +1,24 @@
+<UserControl xmlns="https://github.com/avaloniaui"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             xmlns:vm="using:CistaNAS.Mobile.Core.ViewModels"
+             x:Class="CistaNAS.Mobile.Views.PreviewSettingsView" x:DataType="vm:PreviewSettingsViewModel">
+  <ScrollViewer Padding="16">
+    <StackPanel Spacing="8">
+      <TextBlock Text="RAMプレビュー設定（この端末のみ）" FontSize="20" FontWeight="SemiBold" TextWrapping="Wrap"/>
+      <TextBlock Text="画像ファイル上限（MiB、0=既定、1〜128）" TextWrapping="Wrap"/>
+      <TextBox x:Name="ImageFileInput" Text="{Binding ImageFile}"/>
+      <TextBlock Text="画像の展開後メモリ上限（MiB、1〜256）" TextWrapping="Wrap"/>
+      <TextBox x:Name="ImageDecodedInput" Text="{Binding ImageDecoded}"/>
+      <TextBlock Text="テキストサイズ上限（KiB、0=既定、1〜16384）" TextWrapping="Wrap"/>
+      <TextBox x:Name="TextSizeInput" Text="{Binding TextSize}"/>
+      <TextBlock Text="同時プレビュー合計RAM（MiB、8〜1024）" TextWrapping="Wrap"/>
+      <TextBox x:Name="TotalInput" Text="{Binding Total}"/>
+      <TextBlock Text="0の場合：通常画像32 MiB・テキスト2 MiB、V8画像8 MiB・テキスト64 KiB。上限超過は表示せず、ディスクに自動保存しません。動画・PDFには適用しません。" TextWrapping="Wrap"/>
+      <WrapPanel>
+        <Button Content="保存" Command="{Binding SaveCommand}" Margin="0,0,8,0"/>
+        <Button Content="既定値に戻す" Command="{Binding ResetCommand}"/>
+      </WrapPanel>
+      <TextBlock Text="{Binding Status}" TextWrapping="Wrap"/>
+    </StackPanel>
+  </ScrollViewer>
+</UserControl>

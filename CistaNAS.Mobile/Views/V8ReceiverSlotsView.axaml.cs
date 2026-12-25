@@ -12,7 +12,7 @@ namespace CistaNAS.Mobile.Views;
 
 public partial class V8ReceiverSlotsView : UserControl
 {
-    private Bitmap? _image;
+    private ImagePreviewDecoder.OwnedPreviewBitmap? _image;
     private V8ReceiverSlotsViewModel? _imageModel;
 
     public V8ReceiverSlotsView() => InitializeComponent();
@@ -74,13 +74,13 @@ public partial class V8ReceiverSlotsView : UserControl
     private async void OpenImageClick(object? sender, RoutedEventArgs e)
     {
         if (DataContext is not V8ReceiverSlotsViewModel model) return;
-        await model.OpenReceivedImagePreviewAsync(ImagePreviewDecoder.DecodeV8, decoded =>
+        await model.OpenReceivedImagePreviewAsync(bytes => ImagePreviewDecoder.DecodeOwned(bytes, model.PreviewBudget, true, out _), decoded =>
         {
             if (!ReferenceEquals(_imageModel, model) || !this.IsAttachedToVisualTree())
                 throw new OperationCanceledException();
             ClearImage();
-            _image = (Bitmap)decoded;
-            PreviewImage.Source = _image;
+            _image = (ImagePreviewDecoder.OwnedPreviewBitmap)decoded;
+            PreviewImage.Source = _image.Bitmap;
             PreviewImage.IsVisible = true;
         });
     }

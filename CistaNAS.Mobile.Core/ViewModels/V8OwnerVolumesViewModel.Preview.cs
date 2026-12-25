@@ -1,3 +1,4 @@
+using CistaNAS.Shared.Media;
 using System.Security.Cryptography;
 using CistaNAS.Client.Api;
 using CistaNAS.Shared.Crypto.V8;
@@ -8,8 +9,10 @@ namespace CistaNAS.Mobile.Core.ViewModels;
 
 public sealed partial class V8OwnerVolumesViewModel
 {
-    private const int OwnerImageLimit = 8 * 1024 * 1024;
+
     private CancellationTokenSource? _ownerPreviewStop;
+    private BufferedPreviewBudget.Lease? _ownerPreviewReservation;
+    public BufferedPreviewBudget PreviewBudget => _app.PreviewBudget;
     [ObservableProperty] private string _ownerPreviewPassword = "";
     [ObservableProperty] private bool _hasOwnerPreview;
     [ObservableProperty] private bool _hasOwnerImage;
@@ -32,6 +35,7 @@ public sealed partial class V8OwnerVolumesViewModel
         _ownerPreviewStop = null;
         OwnerPreviewPassword = OwnerPreview = OwnerPreviewStatus = "";
         HasOwnerPreview = HasOwnerImage = false;
+        Interlocked.Exchange(ref _ownerPreviewReservation, null)?.Dispose();
     }
 
     [RelayCommand]
@@ -89,14 +93,11 @@ public sealed partial class V8OwnerVolumesViewModel
             using var reader = await scope.Client.OpenVerifiedOwnerPinnedFileAsync(owner, selected.Scope, metadata,
                 group, scope.Cancellation, stop.Token);
             CryptographicOperations.ZeroMemory(group);
-            if (reader.Length > (decode is null ? V8ReceiverSlotsViewModel.ReceivedPreviewLimit : OwnerImageLimit))
-            {
-                Publish(() => OwnerPreviewStatus = decode is null ? "テキストプレビューの上限は 64 KiB です。" : "画像プレビューの上限は 8 MiB です。");
-                return;
-            }
-            byte[] bytes = new byte[checked((int)reader.Length)];
+            BufferedPreviewBudget.Lease? fileReservation = PreviewBudget.ReserveFile(reader.Length, decode is not null, v8: true);
+            byte[] bytes = [];
             try
             {
+                bytes = new byte[checked((int)reader.Length)];
                 for (int offset = 0; offset < bytes.Length;)
                 {
                     int count = await reader.ReadAsync(offset, bytes.AsMemory(offset), stop.Token);
@@ -120,18 +121,21 @@ public sealed partial class V8OwnerVolumesViewModel
                 }
                 else
                 {
-                    string text = V8ReceiverSlotsViewModel.DecodeReceivedPreview(bytes);
+                    string text = V8ReceiverSlotsViewModel.DecodeReceivedPreview(bytes, bytes.Length);
                     Publish(() =>
                     {
+                        _ownerPreviewReservation = fileReservation;
+                        fileReservation = null;
                         OwnerPreview = text;
                         HasOwnerPreview = true;
                         OwnerPreviewStatus = "署名・世代を照合済み: " + selected.Path;
                     });
                 }
             }
-            finally { CryptographicOperations.ZeroMemory(bytes); }
+            finally { CryptographicOperations.ZeroMemory(bytes); fileReservation?.Dispose(); }
         }
         catch (OperationCanceledException) { }
+        catch (BufferedPreviewLimitException ex) { Publish(() => OwnerPreviewStatus = ex.Message); }
         catch (Exception ex) when (ex is HttpRequestException or IOException or InvalidDataException
             or ArgumentException or InvalidOperationException or CryptographicException or NotSupportedException)
         {

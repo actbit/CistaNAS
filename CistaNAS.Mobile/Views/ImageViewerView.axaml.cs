@@ -14,7 +14,7 @@ public partial class ImageViewerView : UserControl
     private const double BaseWidth = 800;
     private double _zoom = 1.0;
     private ImageViewerViewModel? _viewModel;
-    private Bitmap? _bitmap;
+    private ImagePreviewDecoder.OwnedPreviewBitmap? _bitmap;
 
     public ImageViewerView()
     {
@@ -57,8 +57,8 @@ public partial class ImageViewerView : UserControl
         if (_viewModel?.ImageData is not { Length: > 0 } bytes) return;
         try
         {
-            _bitmap = ImagePreviewDecoder.Decode(bytes);
-            ViewerImage.Source = _bitmap;
+            _bitmap = ImagePreviewDecoder.DecodeOwned(bytes, _viewModel.PreviewBudget, false, out _);
+            ViewerImage.Source = _bitmap.Bitmap;
         }
         catch (Exception ex) { _viewModel.Error = ex.Message; }
     }

@@ -17,7 +17,7 @@ public partial class V8OwnerVolumesView : UserControl
 {
     public V8OwnerVolumesView() => InitializeComponent();
 
-    private Bitmap? _ownerImage;
+    private ImagePreviewDecoder.OwnedPreviewBitmap? _ownerImage;
     private V8OwnerVolumesViewModel? _imageModel;
 
     protected override void OnAttachedToVisualTree(VisualTreeAttachmentEventArgs e)
@@ -74,13 +74,13 @@ public partial class V8OwnerVolumesView : UserControl
     private async void OpenOwnerImageClick(object? sender, RoutedEventArgs e)
     {
         if (DataContext is not V8OwnerVolumesViewModel model) return;
-        await model.OpenOwnerImagePreviewAsync(ImagePreviewDecoder.DecodeV8, decoded =>
+        await model.OpenOwnerImagePreviewAsync(bytes => ImagePreviewDecoder.DecodeOwned(bytes, model.PreviewBudget, true, out _), decoded =>
         {
             if (!ReferenceEquals(_imageModel, model) || !this.IsAttachedToVisualTree())
                 throw new OperationCanceledException();
             ClearImage();
-            _ownerImage = (Bitmap)decoded;
-            OwnerPreviewImage.Source = _ownerImage;
+            _ownerImage = (ImagePreviewDecoder.OwnedPreviewBitmap)decoded;
+            OwnerPreviewImage.Source = _ownerImage.Bitmap;
         });
     }
 

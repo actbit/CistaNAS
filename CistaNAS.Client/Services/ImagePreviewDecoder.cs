@@ -1,5 +1,6 @@
 using Avalonia.Media.Imaging;
 using SkiaSharp;
+using CistaNAS.Shared.Media;
 
 namespace CistaNAS.Client.Services;
 
@@ -22,7 +23,42 @@ public static class ImagePreviewDecoder
         return DecodeCore(bytes, restrictV8: true, inspectAnimation: false, out _);
     }
 
-    private static Bitmap DecodeCore(byte[] bytes, bool restrictV8, bool inspectAnimation, out bool firstFrameOnly)
+    public sealed class OwnedPreviewBitmap(Bitmap bitmap, BufferedPreviewBudget.Lease reservation) : IDisposable
+    {
+        private int _disposed;
+        public Bitmap Bitmap { get; } = bitmap;
+        public void Dispose()
+        {
+            if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
+            try { Bitmap.Dispose(); }
+            finally { reservation.Dispose(); }
+        }
+    }
+
+    public static OwnedPreviewBitmap DecodeOwned(byte[] bytes, BufferedPreviewBudget budget, bool v8,
+        out bool firstFrameOnly)
+    {
+        BufferedPreviewBudget.Lease? reservation = null;
+        try
+        {
+            // Callers have a file reservation. Reserve conservative raster working memory
+            // before decoding; the view owns this separately until its bitmap is cleared.
+            Bitmap bitmap = DecodeCore(bytes, v8, !v8, out firstFrameOnly, (w, h) =>
+            {
+                long source = checked((long)w * h * 4);
+                double scale = Math.Min(1d, MaxSide / (double)Math.Max(w, h));
+                long target = checked((long)Math.Max(1, (int)Math.Ceiling(w * scale)) *
+                    Math.Max(1, (int)Math.Ceiling(h * scale)) * 4);
+                reservation = budget.ReserveImage(source, checked(source + target * 4));
+            }, maxPixels: 64L * 1024 * 1024);
+            var owned = new OwnedPreviewBitmap(bitmap, reservation!);
+            reservation = null;
+            return owned;
+        }
+        finally { reservation?.Dispose(); }
+    }
+
+    private static Bitmap DecodeCore(byte[] bytes, bool restrictV8, bool inspectAnimation, out bool firstFrameOnly, Action<int, int>? reserve = null, long maxPixels = MaxPixels)
     {
         using var probe = new MemoryStream(bytes, writable: false);
         using var codec = SKCodec.Create(probe);
@@ -31,8 +67,12 @@ public static class ImagePreviewDecoder
         if (restrictV8 && codec.EncodedFormat is not (SKEncodedImageFormat.Png or SKEncodedImageFormat.Jpeg))
             throw new InvalidDataException("PNG または JPEG の画像を選んでください。");
         int width = codec.Info.Width, height = codec.Info.Height;
-        if ((long)width * height > MaxPixels)
+        if ((long)width * height > maxPixels)
+        {
+            if (reserve is not null) throw new BufferedPreviewLimitException("画像の画素数が表示上限を超えています。");
             throw new InvalidDataException("画像の画素数が表示上限を超えています。");
+        }
+        reserve?.Invoke(width, height);
         firstFrameOnly = inspectAnimation && codec.EncodedFormat == SKEncodedImageFormat.Webp
             && codec.FrameCount > 1;
         if (codec.EncodedFormat == SKEncodedImageFormat.Jpeg && codec.EncodedOrigin != SKEncodedOrigin.TopLeft)
