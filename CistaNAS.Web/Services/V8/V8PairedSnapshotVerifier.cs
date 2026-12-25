@@ -208,8 +208,8 @@ internal static class V8PairedSnapshotVerifier
         // recovery certificate. Never ignore it as an old-format empty row.
         var deltaAnchors = await db.Set<V8DeltaAdmissionRecord>().AsNoTracking()
             .Where(a => a.DeploymentId == expected.DeploymentId && a.VolumeId == expected.VolumeId)
-            .Take(3).ToArrayAsync(ct);
-        if (deltaAnchors.Length > 2 || deltaAnchors.Any(a => !a.Committed || a.KeyEpoch != expected.KeyEpoch
+            .Take(V8DeltaSavePreparation.MaxRetainedAdmissions + 1).ToArrayAsync(ct);
+        if (deltaAnchors.Length > V8DeltaSavePreparation.MaxRetainedAdmissions || deltaAnchors.Any(a => !a.Committed || a.KeyEpoch != expected.KeyEpoch
             || a.OwnerId != authority.OwnerId || a.SaveId == Guid.Empty)
             || pinnedOwner is null && deltaAnchors.Length != 0)
             throw new SnapshotRejection("V8 restore contains an unpublished or unverified differential reservation.");
@@ -227,9 +227,10 @@ internal static class V8PairedSnapshotVerifier
             if (V8DeltaMarker.TryRead(file.ObjectManifest, out var deltaSave, out _, out _))
             {
                 if (pinnedOwner is null || card is null || !names.ContainsKey(file.FileId)
-                    || removed.ContainsKey(file.FileId) || !deltaSaves.Remove((file.FileId, deltaSave))
+                    || removed.ContainsKey(file.FileId) || !deltaSaves.Contains((file.FileId, deltaSave))
                     || await V8DeltaCommittedStore.ValidateCommittedAsync(db, file,
-                        new(scope, file.Generation), pinnedOwner, ct) is not { } delta)
+                        new(scope, file.Generation), pinnedOwner, ct) is not { } delta
+                    || delta.History.Any(step => !deltaSaves.Remove((file.FileId, step.SaveId))))
                     throw new SnapshotRejection("V8 differential descriptor lacks its exact signed manifest and receipt.");
                 names.Remove(file.FileId);
                 foreach (var reference in delta.Objects)

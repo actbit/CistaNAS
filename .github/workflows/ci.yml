@@ -376,6 +376,8 @@ jobs:
           grep -oF 'V8_NATIVE_BOUNDED_RANDOM_RDWR_CROSS_CHUNK_TRUNCATE_ZERO_EXTEND_FSYNC_FULL_SHA G3' "$report"
           grep -oE 'V8_DELTA_ORDINARY_OWNER_HTTPS_RESTORE_SHA [0-9A-F]{64} BYTES=17825829' "$report"
           grep -oE 'V8_DELTA_ORDINARY_RECIPIENT_HTTPS_RESTORE_SHA [0-9A-F]{64} BYTES=17825829' "$report"
+          grep -oE 'V8_DELTA_G5_OWNER_HTTPS_RESTORE_SHA [0-9A-F]{64} BYTES=17825829 GENERATION=5' "$report"
+          grep -oE 'V8_DELTA_G5_RECIPIENT_HTTPS_RESTORE_SHA [0-9A-F]{64} BYTES=17825829 GENERATION=5' "$report"
           grep -oF 'V8_SEQ_NATIVE_O_WRONLY_FTRUNCATE_WRITE_FSYNC G2' "$report"
           grep -oF 'V8_SEQ_NATIVE_O_WRONLY_FTRUNCATE_WRITE_FSYNC G3' "$report"
           grep -oF 'V8_SEQ_NAMED_G3_HTTPS_FINALIZE_REPLAY' "$report"
@@ -616,6 +618,8 @@ jobs:
           grep -oE 'V8_DELTA_SQLITE_ATOMIC_REPLAY_PAIRED_FULL_SHA [0-9A-F]{64} BYTES=17825829 REUSED=4 CHANGED=14 PRIOR_G2_VERIFIED' artifacts/test-results/storage.trx
           grep -oE 'V8_DELTA_PG_SEAWEED_STREAM_STAGE_RESTART_FULL_SHA [0-9A-F]{64} BYTES=17825829 CHANGED=14' artifacts/test-results/delta-pg-seaweed.trx
           grep -oE 'V8_DELTA_SQLITE_STREAM_STAGE_RESTART_FULL_SHA [0-9A-F]{64} BYTES=17825829 CHANGED=14' artifacts/test-results/storage.trx
+          grep -oE 'V8_DELTA_PG_SEAWEED_REPEATED_G5_RESTORED_FULL_SHA [0-9A-F]{64} BYTES=17825829 REMOVED=2 REINTRODUCED=2 REVISION=3 PRIOR_G3_VERIFIED' artifacts/test-results/delta-pg-seaweed.trx
+          grep -oE 'V8_DELTA_SQLITE_REPEATED_G5_RESTORED_FULL_SHA [0-9A-F]{64} BYTES=17825829 REMOVED=2 REINTRODUCED=2 REVISION=3 PRIOR_G3_VERIFIED' artifacts/test-results/storage.trx
       - name: Verify the SeaweedFS Compose bucket survives container replacement
         env:
           SEAWEEDFS_ACCESS_KEY: cistanas-compose-access

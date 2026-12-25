@@ -3,7 +3,7 @@ using System.Text.Json;
 
 namespace CistaNAS.Shared.Crypto.V8;
 
-/// <summary>Private first differential replacement of a verified G2 sequential
+/// <summary>Private bounded differential replacement of a verified consecutive
 /// layout. The client never supplies a storage key. Only changed ciphertext is
 /// retained in this bounded draft; unchanged hashes/revisions are copied from
 /// the authenticated baseline. Not a normal wire or public writer yet.</summary>
@@ -24,8 +24,13 @@ internal static class V8DeltaSavePreparation
 {
     internal const int ChunkBytes = 1024 * 1024;
     internal const int MaxChunks = 32;
+    internal const int MaxRetainedAdmissions = 32;
+    internal const long MaxGeneration = 2 + MaxRetainedAdmissions;
     internal const long MaxLength = (long)ChunkBytes * MaxChunks;
     internal const long MaxChangedCiphertextBytes = 16L * ChunkBytes + 16 * E2eeCrypto.ChunkOverhead + E2eeCrypto.SaltSize;
+
+    internal static int RevisionForChange(long targetGeneration, bool existed)
+        => targetGeneration == 3 ? (existed ? 1 : 0) : checked((int)(targetGeneration - 2));
 
     internal static int ChunkCount(long length) => checked((int)Math.Max(1L, (length + ChunkBytes - 1) / ChunkBytes));
     internal static int PlainLength(long length, int ordinal)
@@ -42,12 +47,12 @@ internal static class V8DeltaSavePreparation
         ArgumentNullException.ThrowIfNull(baseline);
         ArgumentNullException.ThrowIfNull(changedOrdinals);
         ArgumentNullException.ThrowIfNull(readChangedPlaintext);
-        if (baseline.Scope.ContentGeneration != 2 || baselineSaveId == Guid.Empty || saveId == Guid.Empty
+        if (baseline.Scope.ContentGeneration is < 2 or >= MaxGeneration || baselineSaveId == Guid.Empty || saveId == Guid.Empty
             || saveId == baselineSaveId || baseline.ChunkSize != ChunkBytes
-            || baseline.PlaintextLength is < 0 or > V8SequentialSavePreparation.MaxPlainLength
+            || baseline.PlaintextLength is < 0 or > MaxLength
             || length is < 0 or > MaxLength || baseline.Chunks.Count != ChunkCount(baseline.PlaintextLength)
-            || baseline.Chunks.Where((r, i) => r.Ordinal != i || r.Revision != 0).Any())
-            throw new ArgumentException("The v1 differential candidate requires an authenticated G2 sequential layout.");
+            || baseline.Chunks.Where((r, i) => r.Ordinal != i || r.Revision < 0 || r.Revision > baseline.Scope.ContentGeneration - 2).Any())
+            throw new ArgumentException("A bounded differential candidate requires an authenticated previous layout.");
         var changed = changedOrdinals.ToHashSet();
         int count = ChunkCount(length);
         if (changed.Count != changedOrdinals.Count || changed.Any(x => x < 0 || x >= count)
@@ -60,7 +65,7 @@ internal static class V8DeltaSavePreparation
                 || PlainLength(length, i) != PlainLength(baseline.PlaintextLength, i)))
                 throw new InvalidDataException("A new or boundary-resized ordinal requires explicit changed plaintext.");
 
-        var target = new V8PinnedReadScope(baseline.Scope.File, 3);
+        var target = new V8PinnedReadScope(baseline.Scope.File, checked(baseline.Scope.ContentGeneration + 1));
         byte[] salt = Convert.FromHexString(baseline.FileSaltHex);
         byte[] dek = V8FileDekRecords.Unwrap(baseline.FileDek, groupKey, target.File);
         var bodies = new Dictionary<int, byte[]>();
@@ -77,9 +82,10 @@ internal static class V8DeltaSavePreparation
                     chunks[ordinal] = new(ordinal, prior.Revision, BodyLength(length, ordinal), prior.CiphertextSha256, false);
                     continue;
                 }
-                // G2 uses a fresh DEK and all revisions are zero. This private
-                // single successor does not reintroduce removed historical ordinals.
-                int revision = ordinal < baseline.Chunks.Count ? 1 : 0;
+                // Preserve G3's established format. Thereafter a generation-derived
+                // revision floor advances even when an ordinal was removed and later
+                // reintroduced; it cannot reuse a historical ordinal revision.
+                int revision = RevisionForChange(target.ContentGeneration, ordinal < baseline.Chunks.Count);
                 int required = PlainLength(length, ordinal);
                 byte[] plain = await readChangedPlaintext(ordinal, required, ct).ConfigureAwait(false);
                 try
