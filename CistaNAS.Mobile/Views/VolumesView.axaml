@@ -7,6 +7,7 @@
   <Panel>
     <Grid RowDefinitions="Auto,*,Auto" Margin="12">
       <WrapPanel Grid.Row="0" Margin="0,0,0,8">
+        <Button Content="RAMプレビュー設定" Command="{Binding OpenPreviewSettingsCommand}" Margin="0,0,8,8"/>
         <Button Content="更新" Command="{Binding RefreshCommand}" Margin="0,0,8,8" />
         <Button Content="作成..." Command="{Binding CreateVolumeCommand}" Margin="0,0,8,8" />
         <Button Content="ログアウト" Command="{Binding LogoutCommand}" Margin="0,0,8,8" />

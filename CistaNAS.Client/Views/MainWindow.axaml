@@ -14,6 +14,7 @@
         <!-- ============================================================ -->
         <StackPanel Grid.Row="0" IsVisible="{Binding !IsLoggedIn}" Spacing="8">
             <TextBlock Text="CistaNAS Client" FontSize="24" FontWeight="Bold" Margin="0,0,0,8"/>
+            <Button Content="RAMプレビュー設定" Click="OpenPreviewSettings" />
             <TextBox Text="{Binding ServerUrl}" PlaceholderText="サーバー URL" />
             <Button Content="接続確認" Command="{Binding InitializeCommand}" HorizontalAlignment="Left" />
 
@@ -210,6 +211,7 @@
                 <TabItem Header="設定">
                     <ScrollViewer Margin="4">
                         <StackPanel Spacing="16">
+                            <Button Content="RAMプレビュー設定" Click="OpenPreviewSettings"/>
                             <!-- パスワード変更 -->
                             <Border BorderBrush="{DynamicResource SystemControlForegroundBaseMediumLowBrush}"
                                     BorderThickness="1" CornerRadius="4" Padding="12">

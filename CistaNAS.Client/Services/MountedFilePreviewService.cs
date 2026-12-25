@@ -1,4 +1,5 @@
 using CistaNAS.Client.Security;
+using CistaNAS.Shared.Media;
 
 namespace CistaNAS.Client.Services;
 
@@ -15,11 +16,13 @@ public sealed class MountedFilePreviewService : IMountedFilePreviewService
     public const int TextLimit = 2 * 1024 * 1024;
     private readonly string _root;
     private readonly Func<string, Stream> _open;
-    public MountedFilePreviewService(string mountPoint, Func<string, Stream>? open = null)
+    internal BufferedPreviewBudget Budget { get; }
+    public MountedFilePreviewService(string mountPoint, Func<string, Stream>? open = null, BufferedPreviewBudget? budget = null)
     {
         if (mountPoint.Length is < 2 or > 3 || !char.IsAsciiLetter(mountPoint[0]) || mountPoint[1] != ':' ||
             (mountPoint.Length == 3 && mountPoint[2] != '\\'))
             throw new ArgumentException("A mounted drive letter is required.", nameof(mountPoint));
+        Budget = budget ?? DesktopPreviewSettings.Budget;
         _root = Path.GetFullPath(mountPoint.TrimEnd('\\') + "\\");
         _open = open ?? (path => new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read,
             4096, FileOptions.Asynchronous));
@@ -56,12 +59,15 @@ public sealed class MountedFilePreviewService : IMountedFilePreviewService
 
     public Task<SecureBuffer> ReadAsync(string relative, CancellationToken ct) => Task.Run(async () =>
     {
-        int limit = IsImage(relative) ? ImageLimit : IsText(relative) ? TextLimit
-            : throw new NotSupportedException("組み込みViewerは画像・テキストに対応しています。");
+        bool image = IsImage(relative);
+        if (!image && !IsText(relative)) throw new NotSupportedException("組み込みViewerは画像・テキストに対応しています。");
         ct.ThrowIfCancellationRequested();
         using Stream source = _open(Resolve(relative));
-        if (source.Length > limit) throw new IOException($"表示できるサイズの上限は {limit / 1024 / 1024} MiB です。");
-        var buffer = new SecureBuffer(new byte[checked((int)source.Length)]);
+        long length = source.Length;
+        var lease = Budget.ReserveFile(length, image, v8: false);
+        SecureBuffer buffer;
+        try { buffer = new SecureBuffer(new byte[checked((int)length)], lease); }
+        catch { lease.Dispose(); throw; }
         try
         {
             await source.ReadExactlyAsync(buffer.Buffer, ct).ConfigureAwait(false);

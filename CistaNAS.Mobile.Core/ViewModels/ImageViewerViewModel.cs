@@ -6,7 +6,7 @@ namespace CistaNAS.Mobile.Core.ViewModels;
 
 /// <summary>画像ビューア。復号済みバイト列を View 側で Bitmap 化して表示する。</summary>
 public sealed partial class ImageViewerViewModel(AppServices app, FileBrowserViewModel browser, FileItem item)
-    : BufferedViewerViewModel(app, browser, item, BufferedFileService.ImageLimit)
+    : BufferedViewerViewModel(app, browser, item, image: true)
 {
     [ObservableProperty]
     private byte[]? _imageData;

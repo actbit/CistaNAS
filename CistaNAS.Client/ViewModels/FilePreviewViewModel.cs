@@ -3,6 +3,7 @@ using System.Text;
 using CistaNAS.Client.Security;
 using Avalonia.Media.Imaging;
 using CistaNAS.Client.Services;
+using CistaNAS.Shared.Media;
 using CommunityToolkit.Mvvm.ComponentModel;
 using CommunityToolkit.Mvvm.Input;
 
@@ -16,6 +17,14 @@ public sealed partial class FilePreviewViewModel(IMountedFilePreviewService file
     private string _folder = "";
     private bool _disposed;
     private SecureBuffer? _pdf;
+    private ImagePreviewDecoder.OwnedPreviewBitmap? _ownedImage;
+    private IDisposable? _textReservation;
+    private BufferedPreviewBudget Budget => files switch
+    {
+        MountedFilePreviewService mounted => mounted.Budget,
+        RemoteFilePreviewService remote => remote.Budget,
+        _ => DesktopPreviewSettings.Budget
+    };
     [ObservableProperty] private ObservableCollection<PreviewEntry> _items = [];
     [ObservableProperty] private PreviewEntry? _selectedItem;
     [ObservableProperty] private string _location = "/";
@@ -88,14 +97,14 @@ public sealed partial class FilePreviewViewModel(IMountedFilePreviewService file
                 return;
             }
             using var bytes = await files.ReadAsync(item.RelativePath, ct);
-            Bitmap? image = null;
+            ImagePreviewDecoder.OwnedPreviewBitmap? image = null;
             bool firstFrameOnly = false;
             string text = "";
             await Task.Run(() =>
             {
                 if (MountedFilePreviewService.IsImage(item.Name))
                 {
-                    image = ImagePreviewDecoder.Decode(bytes.Buffer, out firstFrameOnly);
+                    image = ImagePreviewDecoder.DecodeOwned(bytes.Buffer, Budget, false, out firstFrameOnly);
                 }
                 else
                 {
@@ -105,7 +114,9 @@ public sealed partial class FilePreviewViewModel(IMountedFilePreviewService file
                 }
             }, ct);
             if (ct.IsCancellationRequested || _disposed) { image?.Dispose(); return; }
-            Image = image;
+            _ownedImage = image;
+            Image = image?.Bitmap;
+            if (image is null) _textReservation = bytes.TakeReservation();
             Text = text;
             Status = firstFrameOnly ? $"{item.Name}（アニメーション非対応。最初のフレームを表示）" : item.Name;
         }
@@ -154,9 +165,14 @@ public sealed partial class FilePreviewViewModel(IMountedFilePreviewService file
         _pdf = null;
         _page = _pageCount = 0;
         PageLabel = "";
-        Image?.Dispose();
+        var image = Image;
         Image = null;
+        if (_ownedImage is { } owned) owned.Dispose();
+        else image?.Dispose();
+        _ownedImage = null;
         Text = "";
+        _textReservation?.Dispose();
+        _textReservation = null;
     }
     public void Dispose()
     {

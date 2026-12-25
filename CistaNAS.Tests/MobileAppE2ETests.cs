@@ -16,6 +16,7 @@ internal sealed class MemoryAppSettings : IAppSettings
 {
     public string? ServerUrl { get; set; }
     public string? ServerProfilesJson { get; set; }
+    public string? PreviewLimitsJson { get; set; }
     public string? Username { get; set; }
     public int SaveCount { get; private set; }
     public void Save() => SaveCount++;

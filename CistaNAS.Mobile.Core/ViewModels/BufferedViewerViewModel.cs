@@ -1,16 +1,20 @@
 using System.Security.Cryptography;
 using CistaNAS.Mobile.Core.Services;
+using CistaNAS.Shared.Media;
 
 namespace CistaNAS.Mobile.Core.ViewModels;
 
 /// <summary>戻る・ログアウトで読み取りを止め、遅れた結果を破棄するRAM表示画面。</summary>
-public abstract class BufferedViewerViewModel(AppServices app, FileBrowserViewModel browser, FileItem item, int limit)
+public abstract class BufferedViewerViewModel(AppServices app, FileBrowserViewModel browser, FileItem item, bool image)
     : BusyViewModelBase, IDisposable
 {
     private CancellationTokenSource? _load;
     private CancellationTokenRegistration _clearOnCancel;
     private long _version;
     private bool _disposed;
+    private readonly object _previewGate = new();
+    private BufferedPreviewBudget.Lease? _lease;
+    public BufferedPreviewBudget PreviewBudget => app.PreviewBudget;
     public string FileName => item.Name;
     public override string Title => item.Name;
 
@@ -21,28 +25,32 @@ public abstract class BufferedViewerViewModel(AppServices app, FileBrowserViewMo
         long version = ++_version;
         _load = CancellationTokenSource.CreateLinkedTokenSource(app.SessionCancellation);
         var ct = _load.Token;
-        _clearOnCancel = ct.Register(ClearContent);
+        _clearOnCancel = ct.Register(ClearAndRelease);
         IsBusy = true;
         Error = null;
         try
         {
-            byte[] bytes = await app.BufferedFiles.ReadAsync(browser.VolumeName, item.Name, item.FullPath,
-                browser.IsE2ee, item.ServerMeta, item.E2eeEntry, limit, ct);
-            bool transferred = false;
+            var (bytes, reservation) = await app.BufferedFiles.ReadForPreviewAsync(browser.VolumeName, item.Name, item.FullPath,
+                browser.IsE2ee, item.ServerMeta, item.E2eeEntry, app.PreviewBudget, image, ct);
+            bool transferred = false, retained = false;
             try
             {
-                ct.ThrowIfCancellationRequested();
-                if (_disposed || version != _version) return;
-                transferred = ShowContent(bytes);
-                // Cancellation can run on the HTTP thread between the check and
-                // publication. Never leave content published after that clear.
-                if (ct.IsCancellationRequested)
+                lock (_previewGate)
                 {
-                    CryptographicOperations.ZeroMemory(bytes);
-                    if (version == _version) ClearContent();
+                    ct.ThrowIfCancellationRequested();
+                    if (_disposed || version != _version) return;
+                    _lease = reservation;
+                    retained = true;
+                    try { transferred = ShowContent(bytes); }
+                    catch { ClearAndRelease(); throw; }
+                    if (ct.IsCancellationRequested) ClearAndRelease();
                 }
             }
-            finally { if (!transferred) CryptographicOperations.ZeroMemory(bytes); }
+            finally
+            {
+                if (!transferred) CryptographicOperations.ZeroMemory(bytes);
+                if (!retained) reservation.Dispose();
+            }
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested) { }
         catch (Exception ex) { if (!_disposed && !ct.IsCancellationRequested && version == _version) Error = FriendlyError(ex); }
@@ -59,7 +67,17 @@ public abstract class BufferedViewerViewModel(AppServices app, FileBrowserViewMo
         _clearOnCancel.Dispose();
         _load?.Dispose();
         _load = null;
-        ClearContent();
+        ClearAndRelease();
+    }
+
+    private void ClearAndRelease()
+    {
+        lock (_previewGate)
+        {
+            ClearContent();
+            _lease?.Dispose();
+            _lease = null;
+        }
     }
 
     public override void OnNavigatedFrom()

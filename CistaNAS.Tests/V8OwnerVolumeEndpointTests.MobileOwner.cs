@@ -194,15 +194,19 @@ public sealed partial class V8OwnerVolumeEndpointTests
             Assert.Empty(vm.OwnerPreviewPassword);
 
             vm.SelectedExistingFile = noteChoice;
+            vm.PreviewBudget.SetLimits(new CistaNAS.Shared.Media.BufferedPreviewLimits(TextKiB: 1));
             vm.OwnerPreviewPassword = password;
             await vm.OpenOwnerPreviewCommand.ExecuteAsync(null);
             Assert.True(vm.HasOwnerPreview, vm.OwnerPreviewStatus);
             Assert.Equal(noteText, vm.OwnerPreview);
+            Assert.Equal(note.Length * 5L, vm.PreviewBudget.ReservedBytes);
             Assert.Equal(SHA256.HashData(note), SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(vm.OwnerPreview)));
             Assert.Empty(vm.OwnerPreviewPassword);
             vm.ClearOwnerPreviewCommand.Execute(null);
             Assert.False(vm.HasOwnerPreview);
             Assert.Empty(vm.OwnerPreview);
+            Assert.Equal(0L, vm.PreviewBudget.ReservedBytes);
+            vm.PreviewBudget.SetLimits(CistaNAS.Shared.Media.BufferedPreviewLimits.MobileDefault);
 
             vm.OwnerPreviewPassword = password;
             await vm.OpenOwnerPreviewCommand.ExecuteAsync(null);

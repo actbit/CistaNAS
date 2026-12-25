@@ -8,6 +8,7 @@
     <StackPanel Spacing="16" MaxWidth="480" HorizontalAlignment="Stretch">
       <TextBlock Text="CistaNAS サーバーに接続" FontSize="22" FontWeight="SemiBold" />
       <StackPanel Spacing="12" IsEnabled="{Binding !IsBusy}">
+        <Button Content="RAMプレビュー設定" Command="{Binding OpenPreviewSettingsCommand}"/>
         <TextBlock Text="保存済みの接続先" />
         <ComboBox ItemsSource="{Binding Profiles}" SelectedItem="{Binding SelectedProfile}"
                   PlaceholderText="接続先を選択" HorizontalAlignment="Stretch">

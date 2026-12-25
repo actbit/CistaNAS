@@ -54,6 +54,22 @@ public sealed class ImagePreviewDecoderTests
     }
 
     [Fact]
+    public void OwnedRasterReservationSurvivesUntilActualBitmapDisposal()
+    {
+        using var source = new SKBitmap(13, 7);
+        using var encoded = source.Encode(SKEncodedImageFormat.Png, 100);
+        byte[] bytes = encoded.ToArray();
+        var budget = new CistaNAS.Shared.Media.BufferedPreviewBudget(new(1, 1, 64, 8));
+        using var file = budget.ReserveFile(bytes.Length, true, true);
+        using var owned = ImagePreviewDecoder.DecodeOwned(bytes, budget, true, out _);
+        Assert.Equal(new PixelSize(13, 7), owned.Bitmap.PixelSize);
+        file.Dispose();
+        Assert.True(budget.ReservedBytes > 0);
+        owned.Dispose();
+        Assert.Equal(0L, budget.ReservedBytes);
+    }
+
+    [Fact]
     public void V8RejectsWrongTypeAndOversizeBeforeRendering()
     {
         using var source = new SKBitmap(13, 7);

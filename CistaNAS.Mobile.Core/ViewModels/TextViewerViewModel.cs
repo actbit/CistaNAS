@@ -6,7 +6,7 @@ namespace CistaNAS.Mobile.Core.ViewModels;
 
 /// <summary>テキストドキュメント (TXT/MD/JSON/XML/CSV 等) のビューア。</summary>
 public sealed partial class TextViewerViewModel(AppServices app, FileBrowserViewModel browser, FileItem item)
-    : BufferedViewerViewModel(app, browser, item, BufferedFileService.TextLimit)
+    : BufferedViewerViewModel(app, browser, item, image: false)
 {
     [ObservableProperty]
     private string _content = "";

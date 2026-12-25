@@ -25,6 +25,7 @@ public sealed class NativeViewerSmokeApp : Application
     [STAThread]
     public static int Main(string[] args)
     {
+        if (args is ["--preview-settings"]) return PreviewSettingsSmokeApp.Run();
         if (args is ["--japanese-font"]) return JapaneseFontSmokeApp.Run();
         if (args is ["--delayed-seek-notice", ..]) return DelayedSeekNoticeSmokeApp.Run(args[1..]);
         _software = args is ["--software-video", _];

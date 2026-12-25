@@ -1,5 +1,6 @@
 using System.Security.Cryptography;
 using CistaNAS.Client.Api;
+using CistaNAS.Shared.Media;
 
 namespace CistaNAS.Mobile.Core.Services;
 
@@ -8,6 +9,24 @@ public sealed class BufferedFileService(StreamingFileService files)
 {
     public const int ImageLimit = 32 * 1024 * 1024;
     public const int TextLimit = 2 * 1024 * 1024;
+
+    public async Task<(byte[] Bytes, BufferedPreviewBudget.Lease Lease)> ReadForPreviewAsync(
+        string volume, string name, string path, bool e2ee, FileMetadata? metadata,
+        E2eeFileEntry? entry, BufferedPreviewBudget budget, bool image, CancellationToken ct)
+    {
+        ct.ThrowIfCancellationRequested();
+        long length = e2ee
+            ? E2eeFileTransferService.ComputePlainLength(entry ?? throw new InvalidDataException())
+            : (metadata ?? throw new InvalidDataException()).Length;
+        var lease = budget.ReserveFile(length, image, v8: false);
+        try
+        {
+            // The length has already been checked against the reservation's snapshot.
+            var bytes = await ReadAsync(volume, name, path, e2ee, metadata, entry, checked((int)length), ct);
+            return (bytes, lease);
+        }
+        catch { lease.Dispose(); throw; }
+    }
 
     public async Task<byte[]> ReadAsync(string volume, string name, string path, bool e2ee,
         FileMetadata? metadata, E2eeFileEntry? entry, int limit, CancellationToken ct)

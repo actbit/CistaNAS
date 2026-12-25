@@ -37,6 +37,9 @@ public partial class MainWindow : Window
         base.OnClosed(e);
     }
 
+    private async void OpenPreviewSettings(object? sender, RoutedEventArgs e)
+        => await new PreviewSettingsWindow().ShowDialog(this);
+
     private async void OpenV8Enrollment(object? sender, RoutedEventArgs e)
     {
         if (_viewerModel is not { } model || model.CurrentV8EnrollmentSession is not { } session) return;
