@@ -120,7 +120,7 @@ public sealed class ServerVolumeCanonicalPostgreSqlSeaweedQualificationTests
                     Assert.Equal(SHA256.HashData(body), SHA256.HashData(Assert.IsType<byte[]>(await target.ReadAsync(key))));
                 }
                 Assert.Equal(objects.OrderBy(x => x, StringComparer.Ordinal),
-                    (await target.ListAsync()).OrderBy(x => x, StringComparer.Ordinal));
+                    (await target.ListAsync(null)).OrderBy(x => x, StringComparer.Ordinal));
                 Console.WriteLine($"CANONICAL_WRAP_PG_SEAWEED_PAIRED_COPY OBJECTS={objects.Count} BYTES={copiedBytes}");
                 return TestHelper.BuildTestServices(existingDataRoot: copyRoot, canonicalWrapReadQualification: true,
                     postgresConnection: restoredConnection.ConnectionString);
