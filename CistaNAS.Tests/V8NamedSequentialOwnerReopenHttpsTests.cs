@@ -1553,6 +1553,9 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                                         }
                                         await projection.TruncateAsync(file, page + 17, login.Token);
                                         await projection.TruncateAsync(file, streamLength - editedBytes.Length, login.Token);
+                                        Assert.Equal(streamLength - editedBytes.Length, projection.GetOpenFileAttr(file).Length);
+                                        Assert.Equal(streamLength - editedBytes.Length, (await projection.GetAttrAsync(streamPath, login.Token)).Length);
+                                        Assert.DoesNotContain(await projection.ReadDirAsync("stream-parent", login.Token), entry => entry.Name == "large-initial.bin");
                                         await projection.WriteAsync(file, editedBytes, streamLength - editedBytes.Length, login.Token);
                                         byte[] check = new byte[4];
                                         Assert.Equal(4, await projection.ReadAsync(file, check, page + 15, login.Token));

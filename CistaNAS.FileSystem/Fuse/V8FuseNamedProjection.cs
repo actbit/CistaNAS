@@ -790,8 +790,14 @@ internal sealed class V8FuseNamedProjection : ILinuxFuseBackend, ILinuxFuseExact
     // Release discards the overlay; path stat then returns the verified size.
     private long VisibleLocalLength(string path)
     {
-        var committed = Resolve(path);
         var active = _handles.Values.SingleOrDefault(h => h.Random is not null && string.Equals(h.Path, path, StringComparison.Ordinal));
+        // An initial random handle has reserved this exact local name but
+        // is deliberately absent from the signed catalog until publication.
+        // Some kernels resolve fstat via a path-only getattr; expose only
+        // its volatile size here, never a new signed binding or list entry.
+        if (!_files.ContainsKey(path) && active is { NewIdentity: not null, Random: { } initial })
+            return initial.Length;
+        var committed = Resolve(path);
         return active?.Random is { } random ? random.Length : committed.Length;
     }
 
