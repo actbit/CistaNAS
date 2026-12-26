@@ -29,6 +29,7 @@
             <StackPanel IsVisible="{Binding IsNormalWriter}" Spacing="6">
               <TextBlock Text="ファイル・フォルダー操作" FontWeight="Bold"/>
               <ListBox x:Name="OwnerNamespaceList" ItemsSource="{Binding NamespaceEntries}" SelectedItem="{Binding SelectedNamespaceEntry}" Height="150"/>
+              <Button Content="選択フォルダーにファイルを追加" IsEnabled="{Binding CanPrepareFileInFolder}" Click="PrepareFileInFolderClick"/>
               <TextBox x:Name="OwnerNamespaceDestination" Text="{Binding NamespaceDestination}" PlaceholderText="新しい名前または相対パス (例: 写真/旅行)" MaxLength="1024"/>
               <Button Content="フォルダー作成を準備" Command="{Binding PrepareDirectoryCommand}"/>
               <Button Content="選択項目の移動・名前変更を準備" Command="{Binding PrepareMoveCommand}"/>

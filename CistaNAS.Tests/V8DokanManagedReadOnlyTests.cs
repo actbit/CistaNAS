@@ -109,10 +109,14 @@ public sealed class V8DokanManagedReadOnlyTests
     public Task NormalResolvedOwnerSessionMobileNamespaceMovesAndRemoves()
         => RunFixtureAsync(write: false, sequential: false, normalWritable: true, mobileNamespace: true);
 
+    [V8WindowsDokanFact]
+    public Task NormalResolvedOwnerSessionMobileUploadsDirectlyToNestedFolder()
+        => RunFixtureAsync(write: false, sequential: false, normalWritable: true, mobileFolderUpload: true);
+
     private sealed class WriterFixtureApplication : Application { }
 
     private async Task RunFixtureAsync(bool write, bool sequential, bool normalWritable, bool nativeDokan = false,
-        bool nativeGui = false, bool mainGui = false, string? androidUiDirectory = null, bool mobileNamespace = false, bool androidNamespace = false)
+        bool nativeGui = false, bool mainGui = false, string? androidUiDirectory = null, bool mobileNamespace = false, bool androidNamespace = false, bool mobileFolderUpload = false)
     {
         const string owner = "v8-dokan-synthetic-owner", name = "dokan-ro-note.bin", pw = "Synthetic-dokan-Fixture-18!";
         using var lifecycle = new CancellationTokenSource();
@@ -169,6 +173,11 @@ public sealed class V8DokanManagedReadOnlyTests
             {
                 if (androidNamespace) await VerifyAndroidNamespaceUiAsync(androidUiDirectory);
                 else await VerifyAndroidOwnerUiAsync(androidUiDirectory);
+                return;
+            }
+            if (mobileFolderUpload)
+            {
+                await VerifyMobileFolderUploadAsync();
                 return;
             }
             if (mobileNamespace)
@@ -432,7 +441,7 @@ public sealed class V8DokanManagedReadOnlyTests
             vm.SelectedNamespaceEntry = Assert.Single(vm.NamespaceEntries.Where(e => e.Path == "Archive"));
             Passwords(); await vm.PrepareRemoveCommand.ExecuteAsync(null);
             Assert.False(vm.HasNamespaceDraft); // Nonempty subtree may not be recursively removed.
-            Assert.StartsWith("操作を準備できません", vm.FileStatus); // Refusal must appear in the operation UI, not a generic error.
+            Assert.StartsWith("操作を準備できません", vm.FileStatus);
             Assert.Empty(vm.FilePassword); Assert.Empty(vm.FileSigningPassword);
             Assert.Contains(vm.NamespaceEntries, e => e.Path == moved.Path);
             await MoveAsync(moved.Path, "Archive/work/Rename.bin");
@@ -490,6 +499,120 @@ public sealed class V8DokanManagedReadOnlyTests
                 vm.SelectedNamespaceEntry = Assert.Single(vm.NamespaceEntries.Where(e => e.Path == path));
                 Passwords(); await vm.PrepareRemoveCommand.ExecuteAsync(null);
                 await ConfirmAsync(); Assert.DoesNotContain(vm.NamespaceEntries, e => e.Path == path);
+            }
+        }
+
+        async Task VerifyMobileFolderUploadAsync()
+        {
+            const string destination = "docs/work/dokan-ro-note.bin";
+            long revision = 0;
+            V8PinnedReadScope? current = null;
+            byte[] final = [];
+            await using (var writing = BuildHttps(writes: true, normalWriter: true))
+            {
+                await writing.StartAsync(lifecycle.Token);
+                var origin = new UriBuilder(new Uri(Assert.Single(writing.Services.GetRequiredService<IServer>().Features
+                    .Get<IServerAddressesFeature>()!.Addresses))) { Host = "localhost" }.Uri;
+                using var auth = new HttpClient(PinFixture()) { BaseAddress = origin };
+                using var logged = await auth.PostAsJsonAsync("/api/v1/auth/login", new LoginRequest(owner, pw)); logged.EnsureSuccessStatusCode();
+                var reply = Assert.IsType<LoginResponse>(await logged.Content.ReadFromJsonAsync<LoginResponse>());
+                using var mobile = new AppServices(new MemorySecureKeyStore(), new MemoryAppSettings(), new RecordingFileViewer());
+                mobile.Session.ConfigureServer(origin.AbsoluteUri); mobile.Session.SetToken(reply.AccessToken);
+                using var vm = new V8OwnerVolumesViewModel(mobile, () => new V8EnrollmentSession(mobile.Session, origin,
+                    mobile.Session.AuthenticationVersion, new CistaNasV8SigningIdentityClient(origin, reply.AccessToken, PinFixture())));
+                var ready = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                vm.PropertyChanged += (_, args) => { if (args.PropertyName == nameof(vm.IsBusy) && !vm.IsBusy) ready.TrySetResult(); };
+                mobile.Navigation.NavigateToRoot(vm); await ready.Task.WaitAsync(TimeSpan.FromSeconds(30), lifecycle.Token);
+                Assert.True(vm.IsNormalWriter, vm.Error);
+                vm.Deployment = deployment.ToString("D"); vm.Fingerprint = enrollment.Card.Fingerprint;
+                await vm.ConfirmPinCommand.ExecuteAsync(null); Assert.True(vm.IsBound, vm.Error); vm.SelectedId = volume;
+                await RefreshAsync();
+                foreach (string folder in new[] { "docs", "docs/work" })
+                {
+                    vm.NamespaceDestination = folder; Passwords(); await vm.PrepareDirectoryCommand.ExecuteAsync(null);
+                    Assert.True(vm.HasNamespaceDraft, vm.FileStatus); await vm.ConfirmNamespaceCommand.ExecuteAsync(null);
+                    Assert.Contains("操作を確認しました", vm.FileStatus); await RefreshAsync();
+                }
+                using var independent = await LoginOwnerAsync(writing, normalWriter: true);
+                for (int generation = 1; generation <= 3; generation++)
+                {
+                    final = Enumerable.Range(0, (generation == 2 ? 7 : generation == 1 ? 6 : 5) * 1024 * 1024 + generation)
+                        .Select(i => (byte)(i * 17 + generation)).ToArray();
+                    var data = new MemoryStream(final, writable: false);
+                    Task<V8OwnerVolumesViewModel.FileSource?> Pick(CancellationToken _) => Task.FromResult<V8OwnerVolumesViewModel.FileSource?>(new(data, final.Length, name));
+                    Passwords();
+                    if (generation == 1)
+                    {
+                        vm.SelectedNamespaceEntry = Assert.Single(vm.NamespaceEntries.Where(e => e.Path == "docs/work"));
+                        await vm.PrepareFileInFolderAsync(Pick);
+                        Assert.Contains(destination, vm.FilePrepared);
+                    }
+                    else
+                    {
+                        vm.SelectedExistingFile = Assert.Single(vm.ExistingFiles.Where(e => e.Path == destination));
+                        await vm.PrepareReplacementAsync(Pick);
+                    }
+                    Assert.True(vm.HasFileDraft, vm.FileStatus); Assert.Empty(vm.FilePassword); Assert.Empty(vm.FileSigningPassword);
+                    await vm.SaveFileCommand.ExecuteAsync(null); Assert.False(vm.HasFileDraft, vm.FileStatus);
+                    await RefreshAsync();
+                    var observed = Assert.Single(vm.ExistingFiles.Where(e => e.Path == destination)).Scope;
+                    Assert.Equal(generation, observed.ContentGeneration);
+                    if (current is not null) Assert.Equal(current.File, observed.File);
+                    current = observed;
+                    revision = await VerifyAsync(independent, observed, final);
+                    Console.WriteLine($"V8_MOBILE_NESTED_STREAM_G{generation}_SHA {Convert.ToHexString(SHA256.HashData(final))} BYTES={final.Length} ROOT_SAME_NAME_UNCHANGED");
+                }
+                // A sibling collision is rejected during preparation without reading or replacing input.
+                vm.SelectedNamespaceEntry = Assert.Single(vm.NamespaceEntries.Where(e => e.Path == "docs/work"));
+                Passwords(); using var duplicate = new MemoryStream(final, writable: false);
+                await vm.PrepareFileInFolderAsync(_ => Task.FromResult<V8OwnerVolumesViewModel.FileSource?>(new(duplicate, final.Length, name)));
+                Assert.False(vm.HasFileDraft); Assert.False(duplicate.CanRead);
+                Assert.Equal(revision, await VerifyAsync(independent, current!, final));
+                mobile.ClearSession(); await writing.StopAsync(lifecycle.Token);
+                void Passwords() { vm.FilePassword = Encoding.UTF8.GetString(volumePass); vm.FileSigningPassword = Encoding.UTF8.GetString(phrase); }
+                async Task RefreshAsync() { vm.FilePassword = Encoding.UTF8.GetString(volumePass); await vm.ListExistingFilesCommand.ExecuteAsync(null); }
+            }
+            string pair = Path.Combine(root.FullName, "independent-mobile-nested-upload-pair");
+            await V8QuiescedLocalPair.CopyAsync(dbPath, Path.Combine(root.FullName, "objects"), pair,
+                new V8ExpectedSnapshot(deployment, volume, 1, revision), ownerPin, lifecycle.Token);
+            dbPath = Path.Combine(pair, V8QuiescedLocalPair.DatabaseFile);
+            storage = new LocalStorageProvider(Path.Combine(pair, V8QuiescedLocalPair.ObjectsDirectory), enableImmutableCreate: true);
+            await using (var reopened = BuildHttps(writes: false))
+            {
+                await reopened.StartAsync(lifecycle.Token); using var independent = await LoginOwnerAsync(reopened);
+                Assert.Equal(revision, await VerifyAsync(independent, current!, final));
+                Console.WriteLine($"V8_MOBILE_NESTED_STREAM_INDEPENDENT_G3_SHA {Convert.ToHexString(SHA256.HashData(final))} BYTES={final.Length}");
+                await reopened.StopAsync(lifecycle.Token);
+            }
+            async Task<long> VerifyAsync(CistaNasV8SigningIdentityClient client, V8PinnedReadScope expected, byte[] body)
+            {
+                var bound = client.BindOwnerVolumes(Assert.IsType<V8OwnSigningIdentity>(await client.GetOwnAsync()), deployment, ownerPin);
+                var vol = Assert.IsType<V8OwnOwnerVolume>(await client.ReadOwnOwnerVolumeAsync(bound, volume));
+                using var unlocked = V8OwnerPasswordBootstrap.Open(vol.Scope, vol.PasswordWrap, volumePass);
+                byte[] group = unlocked.Borrow().ToArray();
+                try
+                {
+                    var list = Assert.IsType<V8VerifiedNamespace>(await client.ListVerifiedOwnerNamespaceAsync(bound, enrollment.Card, volume, 1, group, lifecycle.Token));
+                    var rootEntry = Assert.Single(list.Entries.Where(e => e.RelativePath == name));
+                    var nested = Assert.Single(list.Entries.Where(e => e.RelativePath == destination));
+                    Assert.Equal(seededTarget!.File, rootEntry.FileScope!.File); Assert.Equal(1, rootEntry.FileScope.ContentGeneration);
+                    Assert.Equal(expected, nested.FileScope);
+                    await CheckAsync(rootEntry, original); await CheckAsync(nested, body);
+                    return list.CatalogRevision;
+                    async Task CheckAsync(V8VerifiedNamespaceEntry entry, byte[] oracle)
+                    {
+                        using var reader = await client.OpenVerifiedOwnerPinnedFileAsync(bound, entry.FileScope!, entry.VerifiedMetadata!, group, lifecycle.Token);
+                        Assert.Equal(oracle.Length, reader.Length); using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+                        byte[] chunk = new byte[V8PinnedFileReader.MaxReadBytes];
+                        for (long at = 0; at < reader.Length;)
+                        {
+                            int count = await reader.ReadAsync(at, chunk.AsMemory(0, (int)Math.Min(chunk.Length, reader.Length - at)));
+                            Assert.True(count > 0); hash.AppendData(chunk, 0, count); at += count;
+                        }
+                        Assert.Equal(SHA256.HashData(oracle), hash.GetHashAndReset()); CryptographicOperations.ZeroMemory(chunk);
+                    }
+                }
+                finally { CryptographicOperations.ZeroMemory(group); }
             }
         }
 

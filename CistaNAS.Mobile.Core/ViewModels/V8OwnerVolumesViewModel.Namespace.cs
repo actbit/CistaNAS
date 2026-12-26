@@ -14,11 +14,11 @@ public sealed partial class V8OwnerVolumesViewModel
         public override string ToString() => FileScope is null ? $"[フォルダー] {Path}" : $"[ファイル] {Path}（世代 {FileScope.ContentGeneration}）";
     }
     public ObservableCollection<NamespaceChoice> NamespaceEntries { get; } = [];
-    [ObservableProperty] private NamespaceChoice? _selectedNamespaceEntry;
-    [ObservableProperty] private bool _isNormalWriter;
+    [ObservableProperty, NotifyPropertyChangedFor(nameof(CanPrepareFileInFolder))] private NamespaceChoice? _selectedNamespaceEntry;
+    [ObservableProperty, NotifyPropertyChangedFor(nameof(CanPrepareFileInFolder))] private bool _isNormalWriter;
     [ObservableProperty] private string _namespaceDestination = "";
     [ObservableProperty] private string _namespacePrepared = "";
-    [ObservableProperty, NotifyPropertyChangedFor(nameof(CanPrepareFile)), NotifyPropertyChangedFor(nameof(CanCancelNamespace))]
+    [ObservableProperty, NotifyPropertyChangedFor(nameof(CanPrepareFile)), NotifyPropertyChangedFor(nameof(CanPrepareFileInFolder)), NotifyPropertyChangedFor(nameof(CanCancelNamespace))]
     private bool _hasNamespaceDraft;
     [ObservableProperty, NotifyPropertyChangedFor(nameof(CanCancelNamespace))] private bool _namespaceSent;
     public bool CanCancelNamespace => HasNamespaceDraft && !NamespaceSent;

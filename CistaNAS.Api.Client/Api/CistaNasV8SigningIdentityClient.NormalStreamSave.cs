@@ -14,12 +14,13 @@ public sealed partial class CistaNasV8SigningIdentityClient
         V8OwnOwnerVolume volume, V8ContactIdentityCard card, string sourceName, long length,
         string? replacementPath, V8PinnedReadScope? replacementScope, long minimumCatalogRevision,
         ReadOnlyMemory<byte> volumePassword, ReadOnlyMemory<byte> communicationPassword,
-        CancellationToken loginLifetime, CancellationToken ct)
+        CancellationToken loginLifetime, CancellationToken ct, NormalNamespaceSelection? destinationDirectory = null)
     {
         RequireOwnerVolumesSession(login);
         if (!loginLifetime.CanBeCanceled || volume.Scope != GetExpectedOwnerScope(login, volume.Scope.VolumeId)
             || length < 0 || length > V8SequentialReplacementHttp.MaxSupportedPlainLength
-            || (replacementPath is null) != (replacementScope is null) || communicationPassword.Length is < 1 or > 4096)
+            || (replacementPath is null) != (replacementScope is null) || replacementScope is not null && destinationDirectory is not null
+            || communicationPassword.Length is < 1 or > 4096)
             throw new ArgumentException("One exact live normal V8 owner source is required.");
         using var linked = CancellationTokenSource.CreateLinkedTokenSource(loginLifetime, ct);
         var stop = linked.Token;
@@ -44,8 +45,9 @@ public sealed partial class CistaNasV8SigningIdentityClient
             {
                 var file = new V8FileDekContext(volume.Scope.DeploymentId, volume.Scope.VolumeId, Guid.NewGuid(), volume.Scope.KeyEpoch);
                 target = new(file, 1);
+                Guid? parentId = destinationDirectory is null ? null : RequireInitialDirectory(names, destinationDirectory, sourceName);
                 name = V8NamespaceRecords.Seal(sourceName, group,
-                    new(file.DeploymentId, file.VolumeId, Guid.NewGuid(), null, file.FileId, file.KeyEpoch, 1, 1, operation),
+                    new(file.DeploymentId, file.VolumeId, Guid.NewGuid(), parentId, file.FileId, file.KeyEpoch, 1, 1, operation),
                     login.Pin, communication, login.SigningSalt, login.SigningDerivationVersion);
                 RequireFreeInitialName(names, name);
                 var capacity = await ReadNormalWriterInitialCapacityAsync(login, volume.Scope.VolumeId, stop).ConfigureAwait(false);
@@ -62,7 +64,7 @@ public sealed partial class CistaNasV8SigningIdentityClient
             }
             stop.ThrowIfCancellationRequested();
             var draft = new NormalOwnerStreamDraft(this, login, volume, card, group, communication, sourceName, length,
-                replacementPath, replacementScope, target, operation, name, names.CatalogRevision, loginLifetime);
+                replacementPath, replacementScope, target, operation, name, names.CatalogRevision, loginLifetime, destinationDirectory);
             group = communication = [];
             return draft;
         }
@@ -75,9 +77,22 @@ public sealed partial class CistaNasV8SigningIdentityClient
 
     private static void RequireFreeInitialName(V8VerifiedNamespace names, V8AuthenticatedNamespaceRecord proposed)
     {
-        if (names.Entries.Any(e => e.AuthenticatedName is { Mutation.ParentNodeId: null } known
+        if (names.Entries.Count >= V8NamespaceProjection.MaxEntries || names.Entries.Any(e => e.AuthenticatedName is { } known
+            && known.Mutation.ParentNodeId == proposed.Mutation.ParentNodeId
             && string.Equals(known.NameLookupToken, proposed.NameLookupToken, StringComparison.Ordinal)))
-            throw new InvalidDataException("The selected root name already exists.");
+            throw new InvalidDataException("The selected sibling name already exists or the namespace is full.");
+    }
+
+    private static Guid RequireInitialDirectory(V8VerifiedNamespace names, NormalNamespaceSelection choice, string leaf)
+    {
+        if (choice.FileScope is not null || choice.NodeId == Guid.Empty || names.CatalogRevision < choice.CatalogRevision
+            || choice.Path.Split('/').Length >= V8NamespaceProjection.MaxDepth
+            || System.Text.Encoding.UTF8.GetByteCount(choice.Path + "/" + leaf) > 1024)
+            throw new InvalidDataException("A verified destination folder within the namespace bounds is required.");
+        var entry = names.Entries.SingleOrDefault(e => e.RelativePath == choice.Path && e.FileScope is null
+            && e.AuthenticatedName?.Mutation is { FileId: null, ContentGeneration: 0 } m
+            && m.NodeId == choice.NodeId && m.NodeRevision == choice.NodeRevision);
+        return entry is not null ? choice.NodeId : throw new InvalidDataException("The selected destination folder changed. Refresh the list.");
     }
 
     private static V8VerifiedNamespaceEntry RequireExistingStreamTarget(V8VerifiedNamespace names,
@@ -95,6 +110,7 @@ public sealed partial class CistaNasV8SigningIdentityClient
         private readonly string? replacementPath;
         private readonly V8PinnedReadScope? prior;
         private readonly V8AuthenticatedNamespaceRecord? initialName;
+        private readonly NormalNamespaceSelection? destinationDirectory;
         private readonly long revision;
         private readonly CancellationToken lifetime;
         private byte[]? group;
@@ -106,16 +122,17 @@ public sealed partial class CistaNasV8SigningIdentityClient
         internal Guid Operation { get; }
         internal long Length { get; }
         internal string SourceName { get; }
+        internal string DestinationPath => replacementPath ?? (destinationDirectory is null ? SourceName : destinationDirectory.Path + "/" + SourceName);
         internal bool CanConfirmFinal => Volatile.Read(ref sequentialFinal) is not null || Volatile.Read(ref differentialFinal) is not null;
 
         internal NormalOwnerStreamDraft(CistaNasV8SigningIdentityClient client, V8OwnerVolumesSession login,
             V8OwnOwnerVolume volume, V8ContactIdentityCard card, byte[] group, byte[] communication,
             string sourceName, long length, string? replacementPath, V8PinnedReadScope? prior, V8PinnedReadScope target,
-            Guid operation, V8AuthenticatedNamespaceRecord? name, long revision, CancellationToken lifetime)
+            Guid operation, V8AuthenticatedNamespaceRecord? name, long revision, CancellationToken lifetime, NormalNamespaceSelection? directory)
             => (this.client, this.login, this.volume, this.card, this.group, this.communication, SourceName, Length,
-                this.replacementPath, this.prior, Target, Operation, initialName, this.revision, this.lifetime)
+                this.replacementPath, this.prior, Target, Operation, initialName, this.revision, this.lifetime, destinationDirectory)
                 = (client, login, volume, card, group, communication, sourceName, length, replacementPath, prior,
-                    target, operation, name, revision, lifetime);
+                    target, operation, name, revision, lifetime, directory);
 
         internal async Task<V8PinnedReadScope> SaveAsync(Stream? source, CancellationToken ct)
         {
@@ -143,7 +160,12 @@ public sealed partial class CistaNasV8SigningIdentityClient
                         volume.Scope.KeyEpoch, key, lifetime, revision, stop).ConfigureAwait(false)
                         ?? throw new InvalidDataException("The current verified owner namespace is unavailable.");
                     var entry = prior is null ? null : RequireExistingStreamTarget(names, replacementPath!, prior);
-                    if (initialName is not null) RequireFreeInitialName(names, initialName);
+                    if (initialName is not null)
+                    {
+                        if (destinationDirectory is not null && RequireInitialDirectory(names, destinationDirectory, SourceName) != initialName.Mutation.ParentNodeId)
+                            throw new InvalidDataException("The signed destination folder changed.");
+                        RequireFreeInitialName(names, initialName);
+                    }
                     if (Target.ContentGeneration <= 2)
                     {
                         long max;
