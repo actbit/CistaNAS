@@ -85,6 +85,10 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
         => VerifyAsync(second: false, initialStream: true, initialOverlay: true, initialSameMount: true, initialCloseOnly: true,
             resolvedStreams: true, normalReadProgram: true);
 
+    [V8SameMountLinuxFact] public Task StoppedV8LocalWriterAdmissionRequiresMatchingDurableClaimsAndDrain()
+        => VerifyAsync(second: false, initialStream: true, initialOverlay: true, initialSameMount: true, initialCloseOnly: true,
+            resolvedStreams: true, localWriterClaim: true);
+
     [V8SameMountLinuxFact] public Task OwnersResolveLiveInitialAndContinuationScopesThroughG3()
         => VerifyAsync(second: false, initialStream: true, initialOverlay: true, initialSameMount: true, initialCloseOnly: true, resolvedStreams: true);
 
@@ -192,7 +196,7 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
         => Environment.GetEnvironmentVariable("CISTANAS_QA_SEQ_CLI_DLL") is { Length: > 0 }
             ? VerifyAsync(second: false, standaloneCli: true) : Task.CompletedTask;
 
-    private async Task VerifyAsync(bool second, bool drainPublication = false, bool third = false, bool standaloneCli = false, bool randomSecond = false, bool deltaSecond = false, bool deltaAppend = false, bool deltaRename = false, bool deltaUnlink = false, bool largeSequential = false, bool largeDifferential = false, bool largeOverlay = false, bool expandedChanged = false, bool multiDifferential = false, bool bootstrapMulti = false, bool nestedHierarchy = false, bool hierarchyMoves = false, bool abandonedSequential = false, bool hierarchyUnlinks = false, bool hierarchyDirectories = false, bool hierarchyReplace = false, bool initialStream = false, bool initialContinuation = false, bool initialDelta = false, bool multiInitial = false, bool initialOverlay = false, bool initialSameMount = false, bool initialCloseOnly = false, bool initialMultiOverlay = false, bool resolvedStreams = false, bool normalReadProgram = false)
+    private async Task VerifyAsync(bool second, bool drainPublication = false, bool third = false, bool standaloneCli = false, bool randomSecond = false, bool deltaSecond = false, bool deltaAppend = false, bool deltaRename = false, bool deltaUnlink = false, bool largeSequential = false, bool largeDifferential = false, bool largeOverlay = false, bool expandedChanged = false, bool multiDifferential = false, bool bootstrapMulti = false, bool nestedHierarchy = false, bool hierarchyMoves = false, bool abandonedSequential = false, bool hierarchyUnlinks = false, bool hierarchyDirectories = false, bool hierarchyReplace = false, bool initialStream = false, bool initialContinuation = false, bool initialDelta = false, bool multiInitial = false, bool initialOverlay = false, bool initialSameMount = false, bool initialCloseOnly = false, bool initialMultiOverlay = false, bool resolvedStreams = false, bool normalReadProgram = false, bool localWriterClaim = false)
     {
         bool native = !drainPublication && !deltaSecond && Environment.GetEnvironmentVariable("CISTANAS_QA_SEQ_KERNEL") == "1";
         const string owner = "named-sequential-owner", receiver = "named-sequential-receiver", filename = "received-large.bin";
@@ -2185,6 +2189,8 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
             if (normalReadProgram)
                 await VerifyNormalProgramAsync(pair, work, finalTarget, finalCut, otherResolvedVolume, otherPin!, otherEnrollment!.Card,
                     otherLogin, overlayOracle!);
+            if (localWriterClaim)
+                await VerifyLocalWriterAdmissionAsync(pair, finalCut, otherResolvedVolume, otherPin!);
             await using var restored = BuildHttps(restoredDatabase: Path.Combine(work, V8QuiescedLocalPair.DatabaseFile),
                 restoredReadObjects: new LocalStorageProvider(Path.Combine(work, V8QuiescedLocalPair.ObjectsDirectory), enableImmutableCreate: true));
             await restored.StartAsync();
@@ -2259,6 +2265,56 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                         }), readOnly: true);
             }
             finally { CryptographicOperations.ZeroMemory(ownerGroup); }
+            async Task VerifyLocalWriterAdmissionAsync(string sourcePair, long revision, Guid otherVolume, V8SlotSignerPin secondPin)
+            {
+                var cuts = new V8QuiescedLocalPair.VolumeCut[]
+                {
+                    new(new(deployment, volume, 1, revision), ownerPin),
+                    new(new(deployment, otherVolume, 1, 0), secondPin),
+                };
+                string candidate = Path.Combine(root.FullName, "writer-admission-candidate");
+                var budget = V8PairVerificationBudget.Default;
+                await V8QuiescedLocalPair.CopyManyAsync(Path.Combine(sourcePair, V8QuiescedLocalPair.DatabaseFile),
+                    Path.Combine(sourcePair, V8QuiescedLocalPair.ObjectsDirectory), candidate, cuts, login.Token, budget);
+                await Assert.ThrowsAsync<InvalidOperationException>(() => V8LocalWriterAdmission.PrepareStoppedAsync(sourcePair,
+                    candidate, cuts, false, budget, login.Token));
+                await V8LocalWriterAdmission.PrepareStoppedAsync(sourcePair, candidate, cuts, true, budget, login.Token);
+                Assert.True(File.Exists(Path.Combine(candidate, V8LocalWriterAdmission.RoleMarker)));
+                var ordinary = new CistaNasOptions { DataRoot = candidate };
+                ordinary.Database.Provider = "sqlite";
+                ordinary.Database.ConnectionString = Path.Combine(candidate, V8QuiescedLocalPair.DatabaseFile);
+                Assert.Throws<InvalidOperationException>(() => V8LocalWriterAdmission.RefuseOrdinaryStartup(ordinary));
+                Assert.Null(await V8LocalWriterAdmission.TryAcquireStoppedAsync(candidate, cuts, false, budget, login.Token));
+                var claim = Assert.IsType<V8LocalWriterAdmission.Claim>(await V8LocalWriterAdmission.TryAcquireStoppedAsync(candidate, cuts, true, budget, login.Token));
+                Assert.NotNull(claim.Active.WriterId);
+                Assert.Null(await V8LocalWriterAdmission.TryAcquireStoppedAsync(candidate, cuts, true, budget, login.Token));
+                var providerOperation = Assert.IsAssignableFrom<IDisposable>(claim.Drain.TryEnter());
+                Task<bool> closing;
+                try
+                {
+                    closing = V8LocalWriterAdmission.TryCloseAfterDrainingAsync(claim, cuts, budget, login.Token);
+                    Assert.False(closing.IsCompleted);
+                    Assert.Null(claim.Drain.TryEnter());
+                }
+                finally { providerOperation.Dispose(); }
+                Assert.True(await closing);
+                Assert.False(await V8LocalWriterAdmission.TryCloseAfterDrainingAsync(claim, cuts, budget, login.Token));
+                var restarted = Assert.IsType<V8LocalWriterAdmission.Claim>(await V8LocalWriterAdmission.TryAcquireStoppedAsync(candidate, cuts, true, budget, login.Token));
+                Assert.NotEqual(claim.Active.WriterId, restarted.Active.WriterId);
+                Assert.NotEqual(claim.Active.Revision, restarted.Active.Revision);
+                // Simulate interruption by intentionally leaving the new exact
+                // claim durable. No timeout, disposal, or ordinary startup can clear it.
+                Assert.Null(await V8LocalWriterAdmission.TryAcquireStoppedAsync(candidate, cuts, true, budget, login.Token));
+                string copied = Path.Combine(root.FullName, "writer-claim-copied-database");
+                await V8QuiescedLocalPair.CopyManyAsync(Path.Combine(candidate, V8QuiescedLocalPair.DatabaseFile),
+                    Path.Combine(candidate, V8QuiescedLocalPair.ObjectsDirectory), copied, cuts, login.Token, budget);
+                Assert.False(File.Exists(Path.Combine(copied, V8LocalWriterAdmission.RoleMarker)));
+                ordinary.DataRoot = copied;
+                ordinary.Database.ConnectionString = Path.Combine(copied, V8QuiescedLocalPair.DatabaseFile);
+                Assert.Throws<InvalidOperationException>(() => V8LocalWriterAdmission.RefuseOrdinaryStartup(ordinary));
+                Console.WriteLine("V8_LOCAL_WRITER_DUAL_CLAIM_DRAIN_RESTART_CRASH_COPY_REFUSED");
+            }
+
             async Task VerifyNormalProgramAsync(string sourcePair, string workPair, V8PinnedReadScope main,
                 long revision, Guid otherVolume, V8SlotSignerPin secondPin, V8ContactIdentityCard secondCard,
                 string secondLogin, byte[] oracle)

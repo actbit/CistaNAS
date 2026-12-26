@@ -405,6 +405,42 @@ namespace CistaNAS.Web.Migrations.Sqlite.Migrations
                     b.ToTable("ServerVolumePasswordWraps", (string)null);
                 });
 
+            modelBuilder.Entity("CistaNAS.Web.Identity.V8LocalWriterAdmissionRecord", b =>
+                {
+                    b.Property<string>("Key")
+                        .HasMaxLength(16)
+                        .HasColumnType("TEXT");
+
+                    b.Property<Guid>("DeploymentId")
+                        .HasColumnType("TEXT");
+
+                    b.Property<Guid>("Revision")
+                        .IsConcurrencyToken()
+                        .HasColumnType("TEXT");
+
+                    b.Property<string>("StorageIdentitySha256")
+                        .IsRequired()
+                        .HasMaxLength(64)
+                        .HasColumnType("TEXT");
+
+                    b.Property<string>("VerifiedCutSha256")
+                        .IsRequired()
+                        .HasMaxLength(64)
+                        .HasColumnType("TEXT");
+
+                    b.Property<string>("VerifiedOwnerSetSha256")
+                        .IsRequired()
+                        .HasMaxLength(64)
+                        .HasColumnType("TEXT");
+
+                    b.Property<Guid?>("WriterId")
+                        .HasColumnType("TEXT");
+
+                    b.HasKey("Key");
+
+                    b.ToTable("V8LocalWriterAdmissions", (string)null);
+                });
+
             modelBuilder.Entity("CistaNAS.Web.Identity.V8DeltaAdmissionRecord", b =>
                 {
                     b.Property<Guid>("DeploymentId")

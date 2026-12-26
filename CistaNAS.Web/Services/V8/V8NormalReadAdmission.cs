@@ -96,7 +96,7 @@ internal sealed class V8NormalReadAdmission(FileStream lease, Guid deploymentId,
             new(deployment, v.VolumeId, v.Epoch, v.CatalogRevision), new(v.OwnerId, v.OwnerFingerprint.ToUpperInvariant()))).ToArray();
     }
 
-    private static async Task<V8QuiescedLocalPair.VolumeReport[]> VerifyPairAsync(string root,
+    internal static async Task<V8QuiescedLocalPair.VolumeReport[]> VerifyPairAsync(string root,
         V8QuiescedLocalPair.VolumeCut[] cuts, V8PairVerificationBudget budget, CancellationToken ct)
     {
         string database = Path.Combine(root, V8QuiescedLocalPair.DatabaseFile);
@@ -131,10 +131,10 @@ internal sealed class V8NormalReadAdmission(FileStream lease, Guid deploymentId,
     }
 
     private static StringComparison PathComparison => OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
-    private static bool Within(string path, string other) => path.Equals(other, PathComparison)
+    internal static bool Within(string path, string other) => path.Equals(other, PathComparison)
         || path.StartsWith(Path.TrimEndingDirectorySeparator(other) + Path.DirectorySeparatorChar, PathComparison);
 
-    private static string RequireDirectory(string path)
+    internal static string RequireDirectory(string path)
     {
         if (string.IsNullOrWhiteSpace(path) || !Path.IsPathFullyQualified(path)) throw new InvalidDataException("An absolute pair directory is required.");
         string full = Path.TrimEndingDirectorySeparator(Path.GetFullPath(path));
@@ -144,7 +144,7 @@ internal sealed class V8NormalReadAdmission(FileStream lease, Guid deploymentId,
         return full;
     }
 
-    private static void RejectLink(string path)
+    internal static void RejectLink(string path)
     {
         var entry = Directory.Exists(path) ? (FileSystemInfo)new DirectoryInfo(path) : new FileInfo(path);
         if (entry.LinkTarget is not null || entry.Exists && (entry.Attributes & FileAttributes.ReparsePoint) != 0)

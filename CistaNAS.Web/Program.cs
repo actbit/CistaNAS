@@ -84,6 +84,9 @@ if (canonicalServing)
     ServerVolumeCanonicalOperatorCommand.ValidateServingConfiguration(cista);
 }
 
+// A durable V8 writer role is never activated by an ordinary startup.
+V8LocalWriterAdmission.RefuseOrdinaryStartup(cista);
+
 // Explicit normal read serving verifies two existing independent pairs before
 // starting the normal listener. Neither read profile starts legacy data writers.
 await using var normalRead = await V8NormalReadAdmission.TryPrepareAsync(builder.Configuration, cista);

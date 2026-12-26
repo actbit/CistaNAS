@@ -125,11 +125,28 @@ public sealed class LocalStorageProvider : IStorageProvider
     // A stable lock file is never unlinked; FileShare.None is held only
     // during the bounded read/replace. Admission itself persists after the
     // handle closes, and is never deleted or released by a timeout.
-    internal async Task<bool> CompareExchangeCanonicalAdmissionAsync(byte[]? expected,
+    internal Task<bool> CompareExchangeCanonicalAdmissionAsync(byte[]? expected,
         byte[] replacement, CancellationToken ct)
+        => CompareExchangeLocalAdmissionAsync(CanonicalStorageAdmission.Key, CanonicalStorageAdmission.MaxBytes,
+            expected, replacement, ct);
+
+    // This distinct key is reserved for the local V8 authority, never for legacy admission.
+    internal const string V8WriterAdmissionKey = ".v8-local-writer-admission.json";
+    internal const int V8WriterAdmissionMaxBytes = 4096;
+    internal Task<bool> CompareExchangeV8WriterAdmissionAsync(byte[]? expected, byte[] replacement, CancellationToken ct)
+        => CompareExchangeLocalAdmissionAsync(V8WriterAdmissionKey, V8WriterAdmissionMaxBytes,
+            expected, replacement, ct);
+
+    internal Task<byte[]?> ReadV8WriterAdmissionAsync(CancellationToken ct)
+        => ReadBoundedLocalAdmissionAsync(ToFullPath(V8WriterAdmissionKey), V8WriterAdmissionMaxBytes, ct);
+
+    private async Task<bool> CompareExchangeLocalAdmissionAsync(string reservedKey, int maxBytes,
+        byte[]? expected, byte[] replacement, CancellationToken ct)
     {
         ct.ThrowIfCancellationRequested();
-        string statePath = ToFullPath(CanonicalStorageAdmission.Key);
+        if (replacement.Length < 1 || replacement.Length > maxBytes || expected is not null &&
+            (expected.Length < 1 || expected.Length > maxBytes)) throw new ArgumentException("Invalid admission length.");
+        string statePath = ToFullPath(reservedKey);
         string lockPath = statePath + ".lock";
         if (new FileInfo(statePath).LinkTarget is not null || new FileInfo(lockPath).LinkTarget is not null)
             throw new InvalidDataException("Linked canonical admission objects are not accepted.");
@@ -144,28 +161,30 @@ public sealed class LocalStorageProvider : IStorageProvider
         }
         await using (gate)
         {
-            byte[]? current = null;
-            if (new FileInfo(statePath).LinkTarget is not null)
-                throw new InvalidDataException("Linked canonical admission objects are not accepted.");
-            FileStream? opened = null;
-            try { opened = new FileStream(statePath, FileMode.Open, FileAccess.Read, FileShare.Read); }
-            catch (FileNotFoundException) { } // only exact not-found means absent
-            if (opened is not null)
-            {
-                await using var input = opened;
-                if (input.Length is < 1 or > CanonicalStorageAdmission.MaxBytes)
-                    throw new InvalidDataException("Canonical storage admission has an invalid length.");
-                current = new byte[(int)input.Length];
-                await input.ReadExactlyAsync(current, ct);
-                if (input.ReadByte() != -1) throw new InvalidDataException("Canonical admission changed during read.");
-            }
+            byte[]? current = await ReadBoundedLocalAdmissionAsync(statePath, maxBytes, ct);
             if (expected is null ? current is not null
                 : current is null || !current.AsSpan().SequenceEqual(expected))
                 return false;
             using var output = new MemoryStream(replacement, writable: false);
-            await WriteAtomicAsync(CanonicalStorageAdmission.Key, output, ct);
+            await WriteAtomicAsync(reservedKey, output, ct);
             return true;
         }
+    }
+
+    private static async Task<byte[]?> ReadBoundedLocalAdmissionAsync(string statePath, int maxBytes, CancellationToken ct)
+    {
+        if (new FileInfo(statePath).LinkTarget is not null)
+            throw new InvalidDataException("Linked local admission objects are not accepted.");
+        FileStream opened;
+        try { opened = new FileStream(statePath, FileMode.Open, FileAccess.Read, FileShare.Read); }
+        catch (FileNotFoundException) { return null; } // only exact not-found is absence
+        await using var input = opened;
+        if (input.Length < 1 || input.Length > maxBytes)
+            throw new InvalidDataException("Local storage admission has an invalid length.");
+        byte[] current = new byte[(int)input.Length];
+        await input.ReadExactlyAsync(current, ct);
+        if (input.ReadByte() != -1) throw new InvalidDataException("Local admission changed during read.");
+        return current;
     }
 
     public async Task WriteAtomicAsync(string blobPath, Stream content, CancellationToken ct = default)

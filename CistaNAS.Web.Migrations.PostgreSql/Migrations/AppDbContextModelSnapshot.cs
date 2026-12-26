@@ -414,6 +414,42 @@ namespace CistaNAS.Web.Migrations.PostgreSql.Migrations
                     b.ToTable("ServerVolumePasswordWraps", (string)null);
                 });
 
+            modelBuilder.Entity("CistaNAS.Web.Identity.V8LocalWriterAdmissionRecord", b =>
+                {
+                    b.Property<string>("Key")
+                        .HasMaxLength(16)
+                        .HasColumnType("character varying(16)");
+
+                    b.Property<Guid>("DeploymentId")
+                        .HasColumnType("uuid");
+
+                    b.Property<Guid>("Revision")
+                        .IsConcurrencyToken()
+                        .HasColumnType("uuid");
+
+                    b.Property<string>("StorageIdentitySha256")
+                        .IsRequired()
+                        .HasMaxLength(64)
+                        .HasColumnType("character varying(64)");
+
+                    b.Property<string>("VerifiedCutSha256")
+                        .IsRequired()
+                        .HasMaxLength(64)
+                        .HasColumnType("character varying(64)");
+
+                    b.Property<string>("VerifiedOwnerSetSha256")
+                        .IsRequired()
+                        .HasMaxLength(64)
+                        .HasColumnType("character varying(64)");
+
+                    b.Property<Guid?>("WriterId")
+                        .HasColumnType("uuid");
+
+                    b.HasKey("Key");
+
+                    b.ToTable("V8LocalWriterAdmissions", (string)null);
+                });
+
             modelBuilder.Entity("CistaNAS.Web.Identity.V8DeltaAdmissionRecord", b =>
                 {
                     b.Property<Guid>("DeploymentId")
