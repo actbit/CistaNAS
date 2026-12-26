@@ -62,10 +62,13 @@ internal sealed class V8DedicatedOwnerPair(FileStream lease, int port, string ce
             var expected = new V8ExpectedSnapshot(options.V8.DeploymentId, volume, 1,
                 profile.GetValue<long>("CatalogRevision"));
             var pin = new V8SlotSignerPin(owner, fingerprint.ToUpperInvariant());
+            var budget = new V8PairVerificationBudget(
+                profile.GetValue<long?>("VerificationMaxCiphertextBytes") ?? V8PairVerificationBudget.Default.MaxCiphertextBytes,
+                TimeSpan.FromSeconds(profile.GetValue<int?>("VerificationTimeoutSeconds") ?? 60));
             if (!Directory.Exists(work))
             {
                 await V8QuiescedLocalPair.CopyDedicatedWorkAsync(Path.Combine(source, V8QuiescedLocalPair.DatabaseFile),
-                    Path.Combine(source, V8QuiescedLocalPair.ObjectsDirectory), work, expected, pin);
+                    Path.Combine(source, V8QuiescedLocalPair.ObjectsDirectory), work, expected, pin, budget: budget);
             }
             else if (!File.Exists(Path.Combine(work, Marker)) || IsLink(Path.Combine(work, Marker)))
                 throw new InvalidOperationException("Refusing a pre-existing unrecognized working directory.");
@@ -81,7 +84,7 @@ internal sealed class V8DedicatedOwnerPair(FileStream lease, int port, string ce
                 if (await db.Users.CountAsync() != 1 || !await db.Users.AnyAsync(x => x.Id == owner)
                     || await db.V8VolumeAuthorities.CountAsync() != 1)
                     throw new InvalidOperationException("Dedicated working pair is not a single owner and volume.");
-                await V8PairedSnapshotVerifier.VerifySignedNamespaceAsync(db, bytes, expected, pin);
+                await V8PairedSnapshotVerifier.VerifySignedNamespaceAsync(db, bytes, expected, pin, budget: budget);
             }
             options.DataRoot = work;
             options.Database.ConnectionString = database;

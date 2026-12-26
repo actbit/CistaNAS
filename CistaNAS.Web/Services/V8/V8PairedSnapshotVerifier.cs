@@ -22,6 +22,25 @@ internal sealed record V8PairedSnapshotReport(long CatalogRevision, int Files, i
     internal string? ReferencedCiphertextSetSha256 { get; init; }
 }
 
+/// <summary>Explicit trusted resource ceiling for stopped verification, independent of the source or receipt.</summary>
+internal sealed record V8PairVerificationBudget
+{
+    internal long MaxCiphertextBytes { get; }
+    internal TimeSpan PerVerificationTimeout { get; }
+    internal static V8PairVerificationBudget Default { get; } = new(V8PairedSnapshotVerifier.MaxCiphertextBytes, TimeSpan.FromMinutes(1));
+
+    // Trusted offline operator budget, not file metadata or a client-supplied
+    // entitlement. Geometry and receipt/object verification remain unchanged.
+    internal V8PairVerificationBudget(long maxCiphertextBytes, TimeSpan perVerificationTimeout)
+    {
+        if (maxCiphertextBytes <= 0 || maxCiphertextBytes > (1L << 40)
+            || perVerificationTimeout <= TimeSpan.Zero || perVerificationTimeout > TimeSpan.FromHours(24))
+            throw new ArgumentOutOfRangeException(nameof(maxCiphertextBytes), "Invalid bounded stopped pair verification budget.");
+        MaxCiphertextBytes = maxCiphertextBytes;
+        PerVerificationTimeout = perVerificationTimeout;
+    }
+}
+
 /// <summary>Checks a single already isolated, quiesced restored V8 pair. Does not establish
 /// quiescence, copy backups, restore, validate access grants, or open any E2EE envelope.</summary>
 internal static class V8PairedSnapshotVerifier
@@ -38,31 +57,31 @@ internal static class V8PairedSnapshotVerifier
 
     internal static Task<V8PairedSnapshotReport> VerifyAsync(AppDbContext db, IStorageProvider storage,
         V8ExpectedSnapshot expected, CancellationToken ct = default)
-        => VerifyCoreBoundaryAsync(db, storage, expected, null, null, ct);
+        => VerifyCoreBoundaryAsync(db, storage, expected, null, null, V8PairVerificationBudget.Default, ct);
 
     internal static Task<V8PairedSnapshotReport> VerifySignedNamespaceAsync(AppDbContext db,
         IStorageProvider storage, V8ExpectedSnapshot expected, V8SlotSignerPin independentlyPinnedOwner,
-        CancellationToken ct = default)
+        CancellationToken ct = default, V8PairVerificationBudget? budget = null)
     {
         ArgumentNullException.ThrowIfNull(independentlyPinnedOwner);
-        return VerifyCoreBoundaryAsync(db, storage, expected, independentlyPinnedOwner, null, ct);
+        return VerifyCoreBoundaryAsync(db, storage, expected, independentlyPinnedOwner, null, budget ?? V8PairVerificationBudget.Default, ct);
     }
 
     /// <summary>Copies supported ciphertext only after its exact durable reference and bytes verify.
     /// The destination is trusted caller-owned staging; an exception may leave a partial stage.</summary>
     internal static Task<V8PairedSnapshotReport> CopyVerifiedSignedNamespaceAsync(AppDbContext db,
         IStorageProvider storage, IStorageProvider staging, V8ExpectedSnapshot expected,
-        V8SlotSignerPin independentlyPinnedOwner, CancellationToken ct)
+        V8SlotSignerPin independentlyPinnedOwner, CancellationToken ct, V8PairVerificationBudget? budget = null)
     {
         ArgumentNullException.ThrowIfNull(independentlyPinnedOwner);
         ArgumentNullException.ThrowIfNull(staging);
         if (ReferenceEquals(storage, staging) || !staging.SupportsImmutableCreate)
             throw new ArgumentException("An independent immutable staging provider is required.", nameof(staging));
-        return VerifyCoreBoundaryAsync(db, storage, expected, independentlyPinnedOwner, staging, ct);
+        return VerifyCoreBoundaryAsync(db, storage, expected, independentlyPinnedOwner, staging, budget ?? V8PairVerificationBudget.Default, ct);
     }
 
     private static async Task<V8PairedSnapshotReport> VerifyCoreBoundaryAsync(AppDbContext db, IStorageProvider storage,
-        V8ExpectedSnapshot expected, V8SlotSignerPin? pinnedOwner, IStorageProvider? staging, CancellationToken ct)
+        V8ExpectedSnapshot expected, V8SlotSignerPin? pinnedOwner, IStorageProvider? staging, V8PairVerificationBudget budget, CancellationToken ct)
     {
         ArgumentNullException.ThrowIfNull(db);
         ArgumentNullException.ThrowIfNull(storage);
@@ -75,10 +94,10 @@ internal static class V8PairedSnapshotVerifier
             throw new InvalidOperationException("Use a clean, isolated V8 restore database context.");
 
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
-        timeout.CancelAfter(TimeSpan.FromMinutes(1));
+        timeout.CancelAfter(budget.PerVerificationTimeout);
         try
         {
-            return await VerifyCoreAsync(db, storage, expected, pinnedOwner, staging, timeout.Token);
+            return await VerifyCoreAsync(db, storage, expected, pinnedOwner, staging, budget, timeout.Token);
         }
         catch (SnapshotRejection rejected)
         {
@@ -101,7 +120,7 @@ internal static class V8PairedSnapshotVerifier
     }
 
     private static async Task<V8PairedSnapshotReport> VerifyCoreAsync(AppDbContext db, IStorageProvider storage,
-        V8ExpectedSnapshot expected, V8SlotSignerPin? pinnedOwner, IStorageProvider? staging, CancellationToken ct)
+        V8ExpectedSnapshot expected, V8SlotSignerPin? pinnedOwner, IStorageProvider? staging, V8PairVerificationBudget budget, CancellationToken ct)
     {
         ct.ThrowIfCancellationRequested();
         var authority = await db.V8VolumeAuthorities.AsNoTracking().Where(a =>
@@ -262,7 +281,7 @@ internal static class V8PairedSnapshotVerifier
                 foreach (var reference in delta.Objects)
                 {
                     bytes += reference.Length;
-                    if (bytes > MaxCiphertextBytes) throw new SnapshotRejection("V8 snapshot ciphertext byte limit exceeded.");
+                    if (bytes > budget.MaxCiphertextBytes) throw new SnapshotRejection("V8 snapshot ciphertext byte limit exceeded.");
                     objects.Add((reference.Key, reference.Length, Convert.FromHexString(reference.Sha256)));
                 }
                 continue;
@@ -281,7 +300,7 @@ internal static class V8PairedSnapshotVerifier
                 foreach (var reference in sequential.Objects)
                 {
                     bytes += reference.CiphertextLength;
-                    if (bytes > MaxCiphertextBytes)
+                    if (bytes > budget.MaxCiphertextBytes)
                         throw new SnapshotRejection("V8 snapshot ciphertext byte limit exceeded.");
                     objects.Add((V8SequentialStagingService.ObjectKey(sequential.Reservation, reference.Ordinal),
                         reference.CiphertextLength, Convert.FromHexString(reference.CiphertextSha256)));
@@ -355,7 +374,7 @@ internal static class V8PairedSnapshotVerifier
             foreach (var reference in manifest.Chunks)
             {
                 bytes += reference.Length;
-                if (bytes > MaxCiphertextBytes)
+                if (bytes > budget.MaxCiphertextBytes)
                     throw new SnapshotRejection("V8 snapshot ciphertext byte limit exceeded.");
                 objects.Add((manifest.Key(scope, reference.Ordinal), reference.Length, reference.Sha256));
             }
