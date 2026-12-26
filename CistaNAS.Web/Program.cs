@@ -226,7 +226,7 @@ builder.Services.AddAuthorization(options =>
 });
 
 // 認可ハンドラ — VolumeService（Singleton）に依存するため Singleton 登録
-if (pairedOwner is null)
+if (pairedOwner is null && normalRead is null)
     builder.Services.AddSingleton<IAuthorizationHandler, CistaAuthorizationHandler>();
 builder.Services.AddCascadingAuthenticationState();
 

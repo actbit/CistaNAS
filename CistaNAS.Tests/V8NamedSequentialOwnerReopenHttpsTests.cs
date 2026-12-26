@@ -2409,7 +2409,9 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                     finally
                     {
                         if (!process.HasExited) { process.Kill(entireProcessTree: true); await process.WaitForExitAsync(); }
-                        await normal.StdOut; await normal.StdErr;
+                        string diagnostics = (await normal.StdOut) + (await normal.StdErr);
+                        if (diagnostics.Contains("Unhandled exception", StringComparison.OrdinalIgnoreCase))
+                            Console.WriteLine(diagnostics[^Math.Min(diagnostics.Length, 8192)..]);
                     }
                 }
                 Assert.True(File.Exists(Path.Combine(workPair, V8NormalReadAdmission.Marker)));
