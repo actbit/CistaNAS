@@ -41,6 +41,12 @@ public partial class V8OwnerVolumesWindow : Window
         session.Lifetime.ThrowIfCancellationRequested();
         _session = session;
         LinuxMountActions.IsVisible = session.LinuxMount is not null;
+        if (session.LinuxMount is { IsWritable: true })
+        {
+            LinuxMountModeDescription.Text = "Linux V8: 検証済みHTTPS・読み書き（明示的にマウントした所有ボリュームのみ）";
+            LinuxMountCommunication.IsVisible = true;
+            MountLinux.Content = "読み書きでマウント";
+        }
         bool writableDrive = session.Client.IsVerifiedNormalWriterSession || session.Client.IsVerifiedNormalLocalWriterSession;
         DriveActions.IsVisible = MountService.SupportsDriveMount && (writableDrive || session.Client.IsNumericLoopbackSession
             || session.Client.IsVerifiedNormalReadOnlySession);
@@ -90,6 +96,7 @@ public partial class V8OwnerVolumesWindow : Window
         DriveVolumePassword.Text = "";
         DriveCommunicationPassword.Text = "";
         LinuxMountPassword.Text = "";
+        LinuxMountCommunication.Text = "";
         _ = UnmountOnCloseAsync();
         VolumeIds.ItemsSource = null;
         Fingerprint.Text = Deployment.Text = Prepared.Text = Status.Text = "";
@@ -374,18 +381,25 @@ public partial class V8OwnerVolumesWindow : Window
             || _pending is not null || VolumeIds.SelectedItem is not Guid volume) return;
         // Preserve the literal local path: trailing spaces are valid in Linux directory names.
         string folder = LinuxMountFolder.Text ?? "";
+        bool writable = helper.IsWritable;
+        string mode = writable ? "読み書き" : "読み取り専用";
         byte[]? secret = Utf8.GetBytes(LinuxMountPassword.Text ?? "");
+        byte[]? communication = writable ? Utf8.GetBytes(LinuxMountCommunication.Text ?? "") : null;
         LinuxMountPassword.Text = "";
-        if (!Path.IsPathFullyQualified(folder) || secret.Length == 0)
+        LinuxMountCommunication.Text = "";
+        if (!Path.IsPathFullyQualified(folder) || secret.Length == 0 || writable && communication is not { Length: > 0 })
         {
             CryptographicOperations.ZeroMemory(secret);
-            Status.Text = "空の非公開フォルダの絶対パスとボリュームパスワードを入力してください。";
+            if (communication is not null) CryptographicOperations.ZeroMemory(communication);
+            Status.Text = writable
+                ? "空の非公開フォルダ、ボリュームパスワードと通信署名パスワードを入力してください。"
+                : "空の非公開フォルダの絶対パスとボリュームパスワードを入力してください。";
             return;
         }
         using var stop = CancellationTokenSource.CreateLinkedTokenSource(_stop);
         _linuxStop = stop;
         SetDraftState();
-        Status.Text = "読み取り専用マウントを準備しています。";
+        Status.Text = $"{mode}マウントを準備しています。";
         LinuxMountStatus.Text = $"準備中: {folder}";
         try
         {
@@ -400,19 +414,24 @@ public partial class V8OwnerVolumesWindow : Window
                 {
                     if (!ct.IsCancellationRequested && !_stop.IsCancellationRequested)
                     {
-                        Status.Text = "読み取り専用でマウントしました。";
-                        LinuxMountStatus.Text = $"読み取り専用: {folder}\nボリューム: {volume:D}";
+                        Status.Text = $"{mode}でマウントしました。";
+                        LinuxMountStatus.Text = $"{mode}: {folder}\nボリューム: {volume:D}";
                     }
                 });
                 await Task.Delay(Timeout.InfiniteTimeSpan, ct);
-            }, stop.Token);
+            }, stop.Token, writable ? ct =>
+            {
+                ct.ThrowIfCancellationRequested();
+                return ValueTask.FromResult(Interlocked.Exchange(ref communication, null)
+                    ?? throw new InvalidOperationException("One manual communication password is required."));
+            } : null);
             if (!_stop.IsCancellationRequested) LinuxMountStatus.Text = "マウント処理を終了しました。";
         }
         catch (OperationCanceledException) when (stop.IsCancellationRequested)
         {
             if (!_stop.IsCancellationRequested)
             {
-                Status.Text = "読み取り専用マウントを解除しました。";
+                Status.Text = $"{mode}マウントを解除しました。";
                 LinuxMountStatus.Text = "マウント処理を終了しました。";
             }
         }
@@ -420,7 +439,7 @@ public partial class V8OwnerVolumesWindow : Window
         {
             if (!_stop.IsCancellationRequested)
             {
-                Status.Text = "マウントまたは解除を確認できません。フォルダ、localhost、FUSE を確認してください。";
+                Status.Text = "マウントまたは解除を確認できません。フォルダ、HTTPS接続、FUSE を確認してください。";
                 LinuxMountStatus.Text = $"状態を確認できません: {folder}";
             }
             else
@@ -430,6 +449,8 @@ public partial class V8OwnerVolumesWindow : Window
         {
             if (Interlocked.Exchange(ref secret, null) is { } remaining)
                 CryptographicOperations.ZeroMemory(remaining);
+            if (Interlocked.Exchange(ref communication, null) is { } remainingCommunication)
+                CryptographicOperations.ZeroMemory(remainingCommunication);
             _linuxStop = null;
             if (!_stop.IsCancellationRequested) SetDraftState();
         }
@@ -491,6 +512,6 @@ public partial class V8OwnerVolumesWindow : Window
         DriveLetter.IsEnabled = DriveVolumePassword.IsEnabled = DriveCommunicationPassword.IsEnabled = _mountedV8Key is null;
         MountLinux.IsEnabled = canSelect && _linuxStop is null;
         UnmountLinux.IsEnabled = _linuxStop is not null;
-        LinuxMountFolder.IsEnabled = LinuxMountPassword.IsEnabled = PickLinuxMountFolder.IsEnabled = _linuxStop is null;
+        LinuxMountFolder.IsEnabled = LinuxMountPassword.IsEnabled = LinuxMountCommunication.IsEnabled = PickLinuxMountFolder.IsEnabled = _linuxStop is null;
     }
 }

@@ -160,6 +160,14 @@ public static class Fuse
     // Internal C-header-defined Linux lifecycle; foreground CLI still uses Mount above.
     internal static int RunHeaderDerivedReadOnly(IFuseOperations operations, string exactBridge,
         string mountPoint, int stopFd, Action attached)
+        => RunHeaderDerivedSession(operations, exactBridge, mountPoint, stopFd, attached, writable: false);
+
+    internal static int RunHeaderDerivedWritable(IFuseOperations operations, string exactBridge,
+        string mountPoint, int stopFd, Action attached)
+        => RunHeaderDerivedSession(operations, exactBridge, mountPoint, stopFd, attached, writable: true);
+
+    private static int RunHeaderDerivedSession(IFuseOperations operations, string exactBridge,
+        string mountPoint, int stopFd, Action attached, bool writable)
     {
         if (!OperatingSystem.IsLinux() || RuntimeInformation.ProcessArchitecture != Architecture.X64
             || !System.IO.Path.IsPathFullyQualified(exactBridge) || !System.IO.Path.IsPathFullyQualified(mountPoint))
@@ -171,7 +179,7 @@ public static class Fuse
         try
         {
             var run = Marshal.GetDelegateForFunctionPointer<HeaderDerivedSession>(
-                NativeLibrary.GetExport(bridge, "cistanas_fuse_ro_session_314"));
+                NativeLibrary.GetExport(bridge, writable ? "cistanas_fuse_rw_session_314" : "cistanas_fuse_ro_session_314"));
             int result = run(callbacks, size, mountPoint, stopFd, ready);
             return result;
         }

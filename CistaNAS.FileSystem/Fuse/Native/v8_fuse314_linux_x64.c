@@ -34,18 +34,20 @@ static void *initialize(struct fuse_conn_info *conn,struct fuse_config *cfg) {
     conn->want &= ~FUSE_CAP_SPLICE_READ;
     return managed_init ? managed_init(conn,cfg) : NULL;
 }
-int cistanas_fuse_ro_session_314(const struct fuse_operations *input,size_t size,
-                                const char *mount,int stop,void(*ready)(void)) {
+static int run_session(const struct fuse_operations *input,size_t size,
+                       const char *mount,int stop,void(*ready)(void),int writable) {
     if (fuse_version()!=314 || size!=sizeof(*input) || !input || !ready
         || !input->getattr || !input->open || !input->read || !input->release
         || !input->init || !input->destroy || !input->opendir || !input->readdir
         || !input->releasedir || !input->flush || !input->access || !input->statfs || !input->fsync)
          return -EINVAL;
-    if (stop<0) return -EINVAL;
+    if (stop<0 || (writable && (!input->write || !input->create || !input->truncate
+        || !input->mkdir || !input->rename || !input->unlink || !input->rmdir))) return -EINVAL;
     struct fuse_operations ops=*input;
     managed_init=ops.init;
     ops.init=initialize;
-    char *av[]={"cistanas-v8-readonly","-o","ro,nodev,nosuid,noexec,attr_timeout=0"};
+    char *av[]={writable ? "cistanas-v8-verified-writer" : "cistanas-v8-readonly",
+        "-o", writable ? "rw,nodev,nosuid,noexec,attr_timeout=0" : "ro,nodev,nosuid,noexec,attr_timeout=0"};
     struct fuse_args args=FUSE_ARGS_INIT(3,av);
     struct fuse *f=fuse_new(&args,&ops,sizeof(ops),NULL);
     fuse_opt_free_args(&args);
@@ -62,4 +64,14 @@ destroy:
     fuse_destroy(f);
     managed_init=NULL;
     return result;
+}
+
+/* Separate exported modes: the existing read-only entry cannot select rw. */
+int cistanas_fuse_ro_session_314(const struct fuse_operations *input,size_t size,
+                                const char *mount,int stop,void(*ready)(void)) {
+    return run_session(input,size,mount,stop,ready,0);
+}
+int cistanas_fuse_rw_session_314(const struct fuse_operations *input,size_t size,
+                                const char *mount,int stop,void(*ready)(void)) {
+    return run_session(input,size,mount,stop,ready,1);
 }

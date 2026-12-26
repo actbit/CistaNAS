@@ -46,7 +46,8 @@ public partial class MainViewModel
             if (state is null || lifetime.IsCancellationRequested || !IsLoggedIn || !ReferenceEquals(_api, session)
                 || !ReferenceEquals(_v8VaultSession, vault))
                 return;
-            var current = new DesktopV8ReceiverSession(vault.Client, state, lifetime, DesktopV8LinuxMount.TryBind(origin, token, lifetime, vault.Client.IsVerifiedNormalReadOnlySession));
+            var current = new DesktopV8ReceiverSession(vault.Client, state, lifetime, DesktopV8LinuxMount.TryBind(origin, token, lifetime, vault.Client.IsVerifiedNormalReadOnlySession,
+                vault.Client.IsVerifiedNormalWriterSession || vault.Client.IsVerifiedNormalLocalWriterSession));
             _v8Session = current;
             IsV8NormalReadOnly = vault.Client.IsVerifiedNormalReadOnlySession;
             IsV8LimitedControlPlane = vault.Client.IsNormalControlPlaneReadOnly;
@@ -164,25 +165,36 @@ internal sealed class DesktopV8LinuxMount
     private readonly string _token;
     private readonly CancellationToken _login;
     private readonly bool _normalReadOnly;
+    internal bool IsWritable { get; }
 
-    private DesktopV8LinuxMount(Uri origin, string token, CancellationToken login, bool normalReadOnly)
-        => (_origin, _token, _login, _normalReadOnly) = (origin, token, login, normalReadOnly);
+    private DesktopV8LinuxMount(Uri origin, string token, CancellationToken login, bool normalReadOnly, bool normalWritable)
+        => (_origin, _token, _login, _normalReadOnly, IsWritable) = (origin, token, login, normalReadOnly, normalWritable);
 
-    internal static DesktopV8LinuxMount? TryBind(Uri origin, string token, CancellationToken login, bool normalReadOnly = false)
+    internal static DesktopV8LinuxMount? TryBind(Uri origin, string token, CancellationToken login, bool normalReadOnly = false,
+        bool normalWritable = false)
     {
-        if (!V8LinuxPackagedReadOnlySession.HasQualifiedPackagedBridge
+        if (normalReadOnly && normalWritable || !V8LinuxPackagedReadOnlySession.HasQualifiedPackagedBridge
+            || normalWritable && !V8LinuxPackagedReadOnlySession.HasQualifiedPackagedWriterBridge
             || !login.CanBeCanceled || login.IsCancellationRequested) return null;
         try
         {
-            if (normalReadOnly) V8LoopbackOwnerFuseMount.ValidateNormalReadOrigin(origin);
+            if (normalReadOnly || normalWritable) V8LoopbackOwnerFuseMount.ValidateNormalReadOrigin(origin);
             else V8LoopbackOwnerFuseMount.ValidateOrigin(origin, useLoopbackHostname: true);
         }
         catch (ArgumentException) { return null; }
-        return new(origin, token, login, normalReadOnly);
+        return new(origin, token, login, normalReadOnly, normalWritable);
     }
 
     internal Task RunAsync(V8OwnerVolumesSession owner, Guid volume, string folder,
-        Func<CancellationToken, ValueTask<byte[]>> password, Func<CancellationToken, Task> ready, CancellationToken stop)
-        => V8LinuxPackagedReadOnlySession.RunAsync(folder, _origin, _token, owner.DeploymentId,
+        Func<CancellationToken, ValueTask<byte[]>> password, Func<CancellationToken, Task> ready, CancellationToken stop,
+        Func<CancellationToken, ValueTask<byte[]>>? communication = null)
+    {
+        if (IsWritable)
+            return V8LinuxPackagedReadOnlySession.RunNormalWriterAsync(folder, _origin, _token, owner.DeploymentId,
+                volume, owner.Pin, password, communication ?? throw new ArgumentException("Manual communication password required."),
+                _login, ready, stop);
+        if (communication is not null) throw new ArgumentException("Read-only mount has no communication password.");
+        return V8LinuxPackagedReadOnlySession.RunAsync(folder, _origin, _token, owner.DeploymentId,
             volume, owner.Pin, password, _login, ready, stop, useNormalReadOnly: _normalReadOnly);
+    }
 }
