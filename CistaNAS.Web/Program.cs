@@ -96,7 +96,7 @@ var normalWriter = await V8NormalLocalWriteServing.TryPrepareAsync(builder.Confi
 // Explicit verified read serving may consume a detached backup copy with a
 // historical writer DB record, never the actual marked writer root. All other
 // ordinary profiles still refuse either durable marker or DB record.
-if (normalWriter is null && !cista.V8.NormalReadServing.Enabled) V8LocalWriterAdmission.RefuseOrdinaryStartup(cista);
+if (normalWriter is null && !cista.V8.NormalReadServing.Enabled) V8LocalWriterAdmission.RefuseOrdinaryRootMarkers(cista);
 await using var normalRead = normalWriter is null ? await V8NormalReadAdmission.TryPrepareAsync(builder.Configuration, cista) : null;
 await using var pairedOwner = normalWriter is null && normalRead is null
     ? await V8DedicatedOwnerPair.TryPrepareAsync(builder.Configuration, cista) : null;
@@ -503,6 +503,9 @@ if (pairedOwner is not null)
 if (!canonicalCandidate && !canonicalServing)
     await ServerVolumeCanonicalRuntimeAdmission.RequireOrdinaryStorageEmptyAsync(
         app.Services.GetRequiredService<IStorageProvider>(), CancellationToken.None);
+// The existing storage-side guard takes precedence: rejected misbound DBs
+// must remain untouched, including their SQLite WAL coordination files.
+V8LocalWriterAdmission.RefuseOrdinaryDatabaseClaim(cista);
 var catalogRouter = app.Services.GetRequiredService<E2eeCatalogDbRouter>();
 
 if (string.IsNullOrWhiteSpace(cista.Jwt.SigningKey))

@@ -661,13 +661,15 @@ jobs:
           export CISTANAS_QA_SEQUENTIAL_PG="Host=127.0.0.1;Port=$port;Database=sequential_store_fixture;Username=fixture;Password=$password;Pooling=false"
           export CISTANAS_QA_SEQUENTIAL_PG_CONTAINER="$container"
           dotnet test CistaNAS.StorageTests/CistaNAS.StorageTests.csproj --no-build \
-            --filter "FullyQualifiedName=CistaNAS.StorageTests.V8SequentialCommittedStoreTests.PostgreSqlNamedAtomicSwitchAndRestore" \
+            --filter "FullyQualifiedName=CistaNAS.StorageTests.V8SequentialCommittedStoreTests.PostgreSqlNamedAtomicSwitchAndRestore|FullyQualifiedName=CistaNAS.StorageTests.V8LocalWriterAdmissionMigrationTests.PostgreSqlEmptyUpgradeAndDurableClaimDowngradeGuard" \
             --logger "console;verbosity=normal" --logger "trx;LogFileName=sequential-pg.trx" \
             --results-directory artifacts/test-results
           grep -E 'V8_SEQ_NAMED_G4_PG_RESTORED_FULL_SHA [0-9A-F]{64} RETAINED=27 NO_BYTE_CREDIT OVER_BUDGET_REFUSED' artifacts/test-results/sequential-pg.trx
           grep -E 'V8_SEQ_NAMED_G4_SQLITE_RESTORED_FULL_SHA [0-9A-F]{64} RETAINED=27 NO_BYTE_CREDIT OVER_BUDGET_REFUSED' artifacts/test-results/storage.trx
           grep -F 'V8_SEQ_COMPACT_FINAL_RECONSTRUCTED EXACT_REPLAY MISMATCH_DENIED LEGACY_DIGEST_UNCHANGED' artifacts/test-results/storage.trx
           grep -F 'V8_SEQ_COMPACT_FINAL_RECONSTRUCTED EXACT_REPLAY MISMATCH_DENIED LEGACY_DIGEST_UNCHANGED' artifacts/test-results/sequential-pg.trx
+          grep -F 'V8_LOCAL_WRITER_MIGRATION_DOWNGRADE_GUARD SQLITE' artifacts/test-results/storage.trx
+          grep -F 'V8_LOCAL_WRITER_MIGRATION_DOWNGRADE_GUARD PG' artifacts/test-results/sequential-pg.trx
       - name: Verify V8 named sequential saves with isolated PostgreSQL and SeaweedFS
         shell: bash
         run: |

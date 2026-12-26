@@ -198,10 +198,27 @@ internal static class V8LocalWriterAdmission
     // An old schema without the admission table is not a prepared V8 writer.
     internal static void RefuseOrdinaryStartup(CistaNasOptions options)
     {
+        RefuseOrdinaryRootMarkers(options);
+        RefuseOrdinaryDatabaseClaim(options);
+    }
+
+    // Cheap role checks before any other operator/profile admission. In particular,
+    // do not open a SQLite WAL database just to reject an already misbound store:
+    // even SQLite read-only opens may create coordination sidecars.
+    internal static void RefuseOrdinaryRootMarkers(CistaNasOptions options)
+    {
         RefuseWriterRootMarker(options.DataRoot);
+        if (string.Equals(options.Database.Provider, "sqlite", StringComparison.OrdinalIgnoreCase))
+            RefuseWriterRootMarker(Path.GetDirectoryName(Path.GetFullPath(options.Database.ConnectionString
+                ?? Path.Combine(options.DataRoot, "cista.db")))!);
+    }
+
+    // Call only after the existing storage-side admission checks, but before
+    // starting any ordinary database initialization or mutating service.
+    internal static void RefuseOrdinaryDatabaseClaim(CistaNasOptions options)
+    {
         if (!string.Equals(options.Database.Provider, "sqlite", StringComparison.OrdinalIgnoreCase)) return;
         string path = Path.GetFullPath(options.Database.ConnectionString ?? Path.Combine(options.DataRoot, "cista.db"));
-        RefuseWriterRootMarker(Path.GetDirectoryName(path)!);
         if (!File.Exists(path)) return;
         using var connection = new SqliteConnection(ConnectionString(path, readOnly: true));
         connection.Open();
