@@ -120,6 +120,14 @@ original name, first rename, terminal signature and ordered catalog revisions.
 Downgrade is refused while a retained rename receipt has no live node. No
 ciphertext deletion, capacity credit, repeated rename or directory move is added.
 
+The compact draft final request sends the exact target and signed encrypted
+layout header without an ordinal array. The server reconstructs unchanged
+references from the independently verified predecessor and changed references
+from its durable declarations, then rechecks the identical signed admission
+under the catalog fence. A lost final response reuses the same signed header;
+a changed header cannot reuse the operation ID. The full-intent wire remains
+compatible. Current file and manifest limits remain unchanged.
+
 Remaining work includes larger file/manifest geometry and revision history
 with safe retention, terminal abandonment and capacity reclamation, ordinary
 client mount integration and arbitrary file operations.

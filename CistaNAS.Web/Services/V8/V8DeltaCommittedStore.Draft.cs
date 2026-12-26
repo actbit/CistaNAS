@@ -129,6 +129,84 @@ internal sealed partial class V8DeltaCommittedStore
         return intent.Target;
     }
 
+    internal async Task<V8PinnedReadScope> FinalizeCompactDraftAsync(V8DeltaDraftFinalHeader header,
+        CancellationToken ct = default)
+    {
+        if (!DraftImmutableCreate) throw new NotSupportedException("Immutable staging is required.");
+        RequireStandalone();
+        if (header?.Target is not { File: { } file } || header.Target.ContentGeneration is < 3 or > V8DeltaSavePreparation.MaxGeneration
+            || file.DeploymentId == Guid.Empty || file.VolumeId == Guid.Empty || file.FileId == Guid.Empty || file.KeyEpoch < 1
+            || header.SaveId == Guid.Empty || header.BaselineSaveId == Guid.Empty || header.SaveId == header.BaselineSaveId
+            || header.Length is < 0 or > V8DeltaSavePreparation.MaxLength || header.ChunkBytes != V8DeltaSavePreparation.ChunkBytes
+            || !V8FileDekRecords.MatchesForStorage(header.Dek, file)
+            || header.EncryptedMetadata is not { Length: >= 1 and <= V8ConferredFileVerification.MaxEncryptedMetadataBytes }
+            || header.OwnerProof is not { Signature.Length: 3309, EncryptedMetadataSha256.Length: 32 }
+            || header.OwnerProof.Scope != header.Target || header.OwnerProof.OwnerId != Owner)
+            throw new InvalidDataException("Invalid compact differential final statement.");
+
+        // Freeze caller-owned arrays before crossing an await. The eventual
+        // authority transaction still independently validates the exact intent.
+        header = header with
+        {
+            Dek = header.Dek with { EncodedEnvelope = header.Dek.EncodedEnvelope.ToArray() },
+            EncryptedMetadata = header.EncryptedMetadata.ToArray(),
+            OwnerProof = header.OwnerProof with { Signature = header.OwnerProof.Signature.ToArray(),
+                EncryptedMetadataSha256 = header.OwnerProof.EncryptedMetadataSha256.ToArray() }
+        };
+        var intent = await InReadSnapshotAsync(DraftDb, async () =>
+        {
+            await RequireDraftOwnerAsync(file, ct);
+            // Conversion may already have happened before the response was lost.
+            // Reconstruct the original admitted intent and accept only the exact
+            // same compact statement; never choose a newer predecessor.
+            if (await LoadBoundIntentAsync(header.Target, header.SaveId, ct) is { } admitted)
+            {
+                if (!MatchesCompactHeader(header, admitted))
+                    throw new InvalidDataException("The compact differential operation already has a different statement.");
+                return admitted;
+            }
+            var draft = await Drafts(file).AsNoTracking().SingleOrDefaultAsync(ct)
+                ?? throw new InvalidDataException("The differential draft was not reserved.");
+            var baseline = await RequireCurrentBaselineAsync(header.Target, header.BaselineSaveId, header.Dek, ct);
+            var (plan, declarations) = await ValidateDraftAsync(draft, baseline, header.Target, header.SaveId, ct);
+            if (plan.Length != header.Length || plan.ChunkBytes != header.ChunkBytes
+                || declarations.Any(d => d.CiphertextSha256 is not { Length: 32 }))
+                throw new InvalidDataException("The compact differential draft is incomplete or changed geometry.");
+            var changed = declarations.ToDictionary(r => r.Ordinal);
+            var chunks = new V8DeltaChunk[V8DeltaSavePreparation.ChunkCount(header.Length)];
+            for (int i = 0; i < chunks.Length; i++)
+            {
+                if (changed.TryGetValue(i, out var row))
+                    chunks[i] = new(i, row.Revision, row.CiphertextLength, Convert.ToHexString(row.CiphertextSha256!), true);
+                else
+                {
+                    var prior = baseline.Objects[i];
+                    chunks[i] = new(i, prior.Revision, prior.Length, prior.Sha256, false);
+                }
+            }
+
+            // Same v1 signed admission digest and origin binding as the full
+            // intent protocol, with no client-supplied unchanged references.
+            return Snapshot(new(header.Target, header.SaveId, header.BaselineSaveId, header.Length,
+                header.ChunkBytes, header.Dek, header.EncryptedMetadata, header.OwnerProof, chunks));
+        }, ct);
+
+        // No write or object I/O in the preceding read snapshot. Reserve again
+        // under the existing catalog fence: exact declaration/receipt, generation,
+        // owner proof and refs are all checked anew before conversion/publication.
+        return await FinalizeDraftAsync(intent, ct);
+    }
+
+    private static bool MatchesCompactHeader(V8DeltaDraftFinalHeader header, V8DeltaIntent admitted)
+        => header.Target == admitted.Target && header.SaveId == admitted.SaveId && header.BaselineSaveId == admitted.BaselineSaveId
+            && header.Length == admitted.Length && header.ChunkBytes == admitted.ChunkBytes
+            && header.Dek.Format == admitted.Dek.Format
+            && CryptographicOperations.FixedTimeEquals(header.Dek.EncodedEnvelope, admitted.Dek.EncodedEnvelope)
+            && CryptographicOperations.FixedTimeEquals(header.EncryptedMetadata, admitted.EncryptedMetadata)
+            && header.OwnerProof.Scope == admitted.OwnerProof.Scope && header.OwnerProof.OwnerId == admitted.OwnerProof.OwnerId
+            && CryptographicOperations.FixedTimeEquals(header.OwnerProof.EncryptedMetadataSha256, admitted.OwnerProof.EncryptedMetadataSha256)
+            && CryptographicOperations.FixedTimeEquals(header.OwnerProof.Signature, admitted.OwnerProof.Signature);
+
     private async Task RequireDraftOwnerAsync(V8FileDekContext file, CancellationToken ct)
     {
         var card = await V8SequentialNamedLineage.ReadOwnerCardAsync(DraftDb, file.DeploymentId, Owner, ct);

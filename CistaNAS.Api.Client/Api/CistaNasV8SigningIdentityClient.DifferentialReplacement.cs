@@ -72,7 +72,7 @@ public sealed partial class CistaNasV8SigningIdentityClient
                 finally { CryptographicOperations.ZeroMemory(json); }
             });
         if (intent.Target != target) throw new InvalidDataException("Wrong prepared differential target.");
-        return await ConfirmPrivateDifferentialAsync(login, intent, "/draft/final", linked.Token);
+        return await ConfirmPrivateDifferentialAsync(login, intent, "/draft/final-compact", linked.Token, compact: true);
     }
 
     // Only the ordinary independently verified namespace entry is accepted
@@ -159,9 +159,12 @@ public sealed partial class CistaNasV8SigningIdentityClient
     }
 
     private async Task<V8PinnedReadScope> ConfirmPrivateDifferentialAsync(V8OwnerVolumesSession login, V8DeltaIntent intent,
-        string path, CancellationToken token)
+        string path, CancellationToken token, bool compact = false)
     {
-        byte[] json = JsonSerializer.SerializeToUtf8Bytes(intent, new JsonSerializerOptions(JsonSerializerDefaults.Web));
+        var wireJson = new JsonSerializerOptions(JsonSerializerDefaults.Web);
+        byte[] json = compact
+            ? JsonSerializer.SerializeToUtf8Bytes(V8DeltaDraftFinalHeader.FromIntent(intent), wireJson)
+            : JsonSerializer.SerializeToUtf8Bytes(intent, wireJson);
         try
         {
             if (json.Length > V8PrivateDifferentialHttp.MaxIntentBytes)

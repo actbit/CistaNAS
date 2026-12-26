@@ -514,13 +514,25 @@ public sealed class V8SequentialCommittedStoreTests
                         ? c with { CiphertextSha256 = new string('0', 64) } : c).ToArray();
                     await Assert.ThrowsAsync<InvalidDataException>(() => new V8DeltaCommittedStore(preConversion, storage, pin)
                         .FinalizeDraftAsync(grown with { Chunks = changedHash }, login.Token));
+                    var compact = V8DeltaDraftFinalHeader.FromIntent(grown);
+                    await Assert.ThrowsAsync<InvalidDataException>(() => new V8DeltaCommittedStore(preConversion, storage, pin)
+                        .FinalizeCompactDraftAsync(compact with { BaselineSaveId = Guid.NewGuid() }, login.Token));
+                    byte[] altered = compact.EncryptedMetadata.ToArray();
+                    altered[^1] ^= 1;
+                    await Assert.ThrowsAsync<InvalidDataException>(() => new V8DeltaCommittedStore(preConversion, storage, pin)
+                        .FinalizeCompactDraftAsync(compact with { EncryptedMetadata = altered }, login.Token));
                     Assert.Equal(1, await preConversion.Set<V8DeltaDraftRecord>().CountAsync());
                 }
                 Console.WriteLine("V8_DELTA_DURABLE_DRAFT_STAGE_REPLAY ONE_AT_A_TIME CONFLICT_DENIED PAIR_BLOCKED DOWNGRADE_DENIED RENAME_UNLINK_DENIED");
                 await using (var commitG5 = Open())
                 {
                     var service = new V8DeltaCommittedStore(commitG5, storage, pin);
-                    Assert.Equal(grown.Target, await service.FinalizeDraftAsync(grown, login.Token));
+                    var compact = V8DeltaDraftFinalHeader.FromIntent(grown);
+                    Assert.Equal(grown.Target, await service.FinalizeCompactDraftAsync(compact, login.Token));
+                    Assert.Equal(grown.Target, await service.FinalizeCompactDraftAsync(compact, login.Token));
+                    await Assert.ThrowsAsync<InvalidDataException>(() => service.FinalizeCompactDraftAsync(
+                        compact with { Length = compact.Length - 1 }, login.Token));
+                    Console.WriteLine("V8_DELTA_COMPACT_FINAL_RECONSTRUCTED EXACT_REPLAY MISMATCH_DENIED");
                     // Retrying old operation IDs returns their historical exact
                     // result, not a new publication or the current generation.
                     Assert.Equal(draft.Intent.Target, await service.FinalizeAsync(draft.Intent, login.Token));
