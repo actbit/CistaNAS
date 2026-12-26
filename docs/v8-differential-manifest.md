@@ -96,7 +96,12 @@ rename receipt, and leaves file bytes/keys/generation untouched. A later
 differential publication validates that exact name history; ordinary owner and
 recipient namespace projection and paired restoration verify the renamed
 file. This does not enable arbitrary moves, rename replacement, recursive
-directory mutation, terminal unlink after rename, or object reclamation.
+directory mutation, terminal unlink after rename, or object reclamation. The first root unlink of
+an unrenamed differential file is a signed terminal tombstone: it rejects a
+pending admission, removes only the live namespace entry and retains every
+ciphertext object and receipt. Only the stopped paired verifier can verify
+the hidden terminal file's original lineage; ordinary owner and recipient
+reads remain denied.
 
 Remaining work includes unbounded revision history with safe retention,
 client-side streaming and durable network retries, capacity/reclamation

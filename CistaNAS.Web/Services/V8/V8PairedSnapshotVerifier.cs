@@ -226,12 +226,23 @@ internal static class V8PairedSnapshotVerifier
             var scope = new V8FileDekContext(expected.DeploymentId, expected.VolumeId, file.FileId, expected.KeyEpoch);
             if (V8DeltaMarker.TryRead(file.ObjectManifest, out var deltaSave, out _, out _))
             {
-                if (pinnedOwner is null || card is null || !names.ContainsKey(file.FileId)
-                    || removed.ContainsKey(file.FileId) || !deltaSaves.Contains((file.FileId, deltaSave))
+                bool terminal = removed.ContainsKey(file.FileId);
+                if (pinnedOwner is null || card is null || names.ContainsKey(file.FileId) == terminal
+                    || !deltaSaves.Contains((file.FileId, deltaSave))
                     || await V8DeltaCommittedStore.ValidateCommittedAsync(db, file,
-                        new(scope, file.Generation), pinnedOwner, ct) is not { } delta
+                        new(scope, file.Generation), pinnedOwner, ct, allowTerminalUnlinkedForPair: terminal) is not { } delta
                     || delta.History.Any(step => !deltaSaves.Remove((file.FileId, step.SaveId))))
                     throw new SnapshotRejection("V8 differential descriptor lacks its exact signed manifest and receipt.");
+                if (terminal)
+                {
+                    if (!removed.Remove(file.FileId, out var tombstone)
+                        || tombstone.ObservedContentGeneration != file.Generation
+                        || V8RootUnlinkVisibility.Verify(tombstone, card) is null
+                        || renames.ContainsKey(tombstone.NodeId))
+                        throw new SnapshotRejection("V8 differential snapshot lacks its exact terminal unlink proof.");
+                }
+                else
+                {
                 var currentName = names[file.FileId];
                 if (currentName.Mutation.NodeRevision == 2)
                 {
@@ -242,6 +253,7 @@ internal static class V8PairedSnapshotVerifier
                 else if (currentName.Mutation.NodeRevision != 1 || renames.ContainsKey(currentName.Mutation.NodeId))
                     throw new SnapshotRejection("V8 differential snapshot has unexpected name history.");
                 names.Remove(file.FileId);
+                }
                 foreach (var reference in delta.Objects)
                 {
                     bytes += reference.Length;

@@ -23,12 +23,32 @@ internal static class V8SequentialNamedLineage
     // Keep the exact original signed name and G1 receipt. The first sequential
     // replacement does not change the name, parent, save ID, or namespace revision.
     internal static async Task<V8AuthenticatedNamespaceRecord?> VerifyInitialAsync(AppDbContext db, V8FileDekContext file,
-        V8InitialNameLineage initial, V8ContactIdentityCard card, CancellationToken ct, long? allowFirstRenameAtGeneration = null)
+        V8InitialNameLineage initial, V8ContactIdentityCard card, CancellationToken ct, long? allowFirstRenameAtGeneration = null, long? allowTerminalUnlinkAtGeneration = null)
     {
         var row = await db.Set<V8NamespaceNodeRecord>().AsNoTracking().SingleOrDefaultAsync(x =>
             x.DeploymentId == file.DeploymentId && x.VolumeId == file.VolumeId && x.FileId == file.FileId, ct);
-        if (row is null || row.KeyEpoch != file.KeyEpoch
-            || row.ParentCollisionKey != (row.ParentNodeId ?? Guid.Empty)
+        if (row is null)
+        {
+            // Only the signed offline paired verifier may reconstruct an
+            // unlinked file. Ordinary read/write callers never opt into this.
+            if (allowTerminalUnlinkAtGeneration is not long unlinkGeneration) return null;
+            var tombstone = await db.Set<V8NamespaceFileTombstoneRecord>().AsNoTracking().SingleOrDefaultAsync(t =>
+                t.DeploymentId == file.DeploymentId && t.VolumeId == file.VolumeId && t.FileId == file.FileId
+                && t.KeyEpoch == file.KeyEpoch, ct);
+            if (tombstone is null || tombstone.ObservedContentGeneration != unlinkGeneration
+                || V8RootUnlinkVisibility.Verify(tombstone, card) is not { } terminal
+                || terminal.Mutation.OperationId != initial.SaveId || terminal.Mutation.ContentGeneration != initial.Generation
+                || !CryptographicOperations.FixedTimeEquals(initial.Sha256, V8AtomicNamedCreate.Digest(terminal))
+                || await db.Set<V8NamespaceRenameReceiptRecord>().AsNoTracking().AnyAsync(r =>
+                    r.DeploymentId == file.DeploymentId && r.VolumeId == file.VolumeId && r.NodeId == tombstone.NodeId, ct)
+                || !await db.Set<V8SaveOperationReceipt>().AsNoTracking().AnyAsync(r =>
+                    r.DeploymentId == file.DeploymentId && r.VolumeId == file.VolumeId && r.FileId == file.FileId
+                    && r.KeyEpoch == file.KeyEpoch && r.OwnerId == card.UserId && r.SaveId == initial.SaveId
+                    && r.ExpectedGeneration == 0 && r.CompletedGeneration == initial.Generation, ct))
+                return null;
+            return terminal;
+        }
+        if (row.KeyEpoch != file.KeyEpoch || row.ParentCollisionKey != (row.ParentNodeId ?? Guid.Empty)
             || V8AtomicNamedCreate.Unpack(row, card.UserId) is not { } current)
             return null;
         var rename = await db.Set<V8NamespaceRenameReceiptRecord>().AsNoTracking().SingleOrDefaultAsync(x =>

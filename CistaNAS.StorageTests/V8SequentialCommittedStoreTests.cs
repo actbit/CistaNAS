@@ -410,6 +410,32 @@ public sealed class V8SequentialCommittedStoreTests
                 // immutable file generation or bytes. A later differential save
                 // must preserve that rename and verify the original signed anchor.
                 var oldName = await VerifyListedNameAsync(latestDb, storage, 5);
+                // Independent G5 terminal unlink keeps all committed objects
+                // and history for the stopped paired verifier but hides the path.
+                await RestoreCopyAsync("deltaunlink");
+                var unlink = V8NamespaceRecords.SealRootUnlink(oldName, 5, Guid.NewGuid(), pin,
+                    communication, enrollment.Salt, 1);
+                var unlinkKeys = (await latestObjects.ListAsync(null)).OrderBy(k => k, StringComparer.Ordinal).ToArray();
+                await using (var deleting = Open(phase: "deltaunlink"))
+                    Assert.Equal(V8DescriptorWriteResult.Written, await new V8RootFileUnlinkStore(deleting).UnlinkAsync(owner, unlink));
+                await using (var replayUnlink = Open(phase: "deltaunlink"))
+                    Assert.Equal(V8DescriptorWriteResult.AlreadyWritten, await new V8RootFileUnlinkStore(replayUnlink).UnlinkAsync(owner, unlink));
+                await using (var terminalDb = Open(phase: "deltaunlink"))
+                {
+                    Assert.Null(await new V8DeltaCommittedStore(terminalDb, latestObjects, pin).DescribeOwnAsync(grown.Intent.Target));
+                    var hidden = Assert.IsType<V8NamespaceSnapshot>(await new V8NamespaceReadService(terminalDb, latestObjects)
+                        .ListAsync(scope.DeploymentId, scope.VolumeId, scope.KeyEpoch, owner, null, login.Token));
+                    Assert.Empty(hidden.Entries);
+                    Assert.Equal(6, hidden.CatalogRevision);
+                    Assert.Equal(unlinkKeys, (await latestObjects.ListAsync(null)).OrderBy(k => k, StringComparer.Ordinal));
+                    var terminalObjects = new LocalStorageProvider(Path.Combine(root.FullName, "restore-terminal-objects"), enableImmutableCreate: true);
+                    var terminalCopy = await V8PairedSnapshotVerifier.CopyVerifiedSignedNamespaceAsync(terminalDb, latestObjects,
+                        terminalObjects, new(scope.DeploymentId, scope.VolumeId, 1, 6), pin, login.Token);
+                    Assert.Equal(terminalCopy, await V8PairedSnapshotVerifier.VerifySignedNamespaceAsync(terminalDb, terminalObjects,
+                        new(scope.DeploymentId, scope.VolumeId, 1, 6), pin));
+                    Assert.Equal(latestCopy.ReferencedCiphertextSetSha256, terminalCopy.ReferencedCiphertextSetSha256);
+                    Console.WriteLine($"V8_DELTA_{(seaweed ? "PG_SEAWEED" : "SQLITE")}_TERMINAL_UNLINK_PAIR_RETAINED OBJECTS={terminalCopy.Objects} G5 HIDDEN=1");
+                }
                 var proposed = V8NamespaceRecords.Seal("renamed-differential.bin", group, oldName.Mutation with
                 {
                     NodeRevision = 2, ContentGeneration = 5, OperationId = Guid.NewGuid()
