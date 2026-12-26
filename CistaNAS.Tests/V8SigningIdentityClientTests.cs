@@ -85,6 +85,65 @@ public sealed class V8SigningIdentityClientTests
     }
 
     [Fact]
+    public async Task VerifiedNormalReadOnlyModeRejectsMutationBeforeTransportAndRejectsMissingCapabilityMode()
+    {
+        var enrollment = V8CommunicationIdentity.CreateEnrollment("synthetic read-only phrase"u8,
+            V8CommunicationIdentity.CreateSalt(), V8CommunicationIdentity.DerivationVersion, Deployment, UserId);
+        bool advertiseCapabilityMode = true;
+        using var handler = new Stub((request, _) =>
+        {
+            HttpResponseMessage response;
+            if (request.Method == HttpMethod.Get)
+                response = new(HttpStatusCode.OK) { Content = JsonContent.Create(new
+                    { deploymentId = Deployment, userId = UserId, enrollment }) };
+            else
+            {
+                Assert.Equal(HttpMethod.Head, request.Method);
+                Assert.Equal("/api/v8/owner/volumes/capability", request.RequestUri!.AbsolutePath);
+                response = new(HttpStatusCode.NoContent);
+                response.Headers.Add("X-CistaNAS-V8-Owner-Capability", "owner-volumes-v1");
+            }
+            response.Headers.CacheControl = new() { NoStore = true };
+            if (request.Method == HttpMethod.Get || advertiseCapabilityMode)
+                response.Headers.Add("X-CistaNAS-V8-Owner-Mode", "verified-normal-read-only-v1");
+            return Task.FromResult(response);
+        });
+        using var client = new CistaNasV8SigningIdentityClient(Origin, Token, handler);
+        var own = Assert.IsType<V8OwnSigningIdentity>(await client.GetOwnAsync());
+        Assert.True(client.IsVerifiedNormalReadOnlySession);
+        var session = client.BindOwnerVolumes(own, Deployment, new V8SlotSignerPin(UserId, enrollment.Card.Fingerprint));
+        await client.ConfirmNormalReadModeAsync(session);
+        await Assert.ThrowsAsync<NotSupportedException>(() => client.PutOwnAsync(own, enrollment));
+        Assert.Throws<NotSupportedException>(() => client.PrepareOwnerVolume(session, Guid.NewGuid(), "volume passphrase"u8));
+        Assert.Equal(2, handler.Calls);
+        advertiseCapabilityMode = false;
+        await Assert.ThrowsAsync<InvalidDataException>(() => client.ConfirmNormalReadModeAsync(session));
+        Assert.False(client.IsVerifiedNormalReadOnlySession);
+        await Assert.ThrowsAsync<InvalidDataException>(() => client.GetOwnAsync());
+        await Assert.ThrowsAsync<InvalidDataException>(() => client.PutOwnAsync(own, enrollment));
+        Assert.Equal(3, handler.Calls);
+    }
+
+    [Theory]
+    [InlineData("future-mode-v99", true)]
+    [InlineData("verified-normal-read-only-v1", false)]
+    public async Task UnrecognizedOrCacheableNormalModeInvalidatesTheLogin(string mode, bool noStore)
+    {
+        using var handler = new Stub((_, _) =>
+        {
+            var response = new HttpResponseMessage(HttpStatusCode.OK) { Content = JsonContent.Create(new
+                { deploymentId = Deployment, userId = UserId, enrollment = (object?)null }) };
+            response.Headers.CacheControl = new() { NoStore = noStore };
+            response.Headers.Add("X-CistaNAS-V8-Owner-Mode", mode);
+            return Task.FromResult(response);
+        });
+        using var client = new CistaNasV8SigningIdentityClient(Origin, Token, handler);
+        await Assert.ThrowsAsync<InvalidDataException>(() => client.GetOwnAsync());
+        await Assert.ThrowsAsync<InvalidDataException>(() => client.GetOwnAsync());
+        Assert.Equal(1, handler.Calls);
+    }
+
+    [Fact]
     public async Task ValidReadbackPreservesProofButDoesNotConfirmContactOrReenroll()
     {
         var enrollment = V8CommunicationIdentity.CreateEnrollment("synthetic portable phrase"u8,
