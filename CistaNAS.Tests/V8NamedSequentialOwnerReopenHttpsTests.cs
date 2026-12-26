@@ -2487,6 +2487,11 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                         var session = client.BindOwnerVolumes(identity, deployment, ownerPin);
                         Assert.Null(await client.ReadOwnOwnerVolumeAsync(session, otherVolume, deadline.Token));
                         var state = Assert.IsType<V8OwnOwnerVolume>(await client.ReadOwnOwnerVolumeAsync(session, volume, deadline.Token));
+                        var capacityBefore = Assert.IsType<V8OwnerWriterInitialCapacity>(
+                            await client.ReadNormalWriterInitialCapacityAsync(session, volume, deadline.Token));
+                        Assert.Equal(4, capacityBefore.InitialRootLimit);
+                        Assert.Equal(phase == 1 && normalHttpsWriterProgram ? 1 : 3, capacityBefore.AvailableInitialRoots);
+                        Assert.Null(await client.ReadNormalWriterInitialCapacityAsync(session, otherVolume, deadline.Token));
                         if (phase == 0 && normalHttpsWriterProgram && native)
                             await RunStandaloneCliMountAsync(origin, writable: true, initial.Length, write: true, relativeFile: streamPath,
                                 expectedSha: digest, normalResolvedWriter: true, randomPatch: patch, patchOffset: position,
@@ -2554,6 +2559,10 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                                 allowRootCreate: true, allowFileMove: true, allowFileUnlink: true, allowFileReplace: true,
                                 allowInitialOverlayCreate: true, resolvedStreams: true);
                         }
+                        var capacityAfter = Assert.IsType<V8OwnerWriterInitialCapacity>(
+                            await client.ReadNormalWriterInitialCapacityAsync(session, volume, deadline.Token));
+                        Assert.Equal(normalHttpsWriterProgram ? 1 : 3, capacityAfter.AvailableInitialRoots);
+                        Console.WriteLine($"V8_NORMAL_WRITER_INITIAL_CAPACITY_RETAINED SLOTS={capacityAfter.AvailableInitialRoots} PHASE={phase} NORMAL={normalHttpsWriterProgram}");
                         using var key = V8OwnerPasswordBootstrap.Open(state.Scope, state.PasswordWrap, volumePass);
                         byte[] group = key.Borrow().ToArray();
                         try
@@ -2849,6 +2858,7 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                         await normalOwner.ConfirmNormalReadModeAsync(ownerSession, deadline.Token);
                         Assert.Throws<NotSupportedException>(() => normalOwner.PrepareOwnerVolume(ownerSession, Guid.NewGuid(), volumePass));
                         Assert.False(await normalOwner.IsOwnerFileReplaceAvailableAsync(ownerSession, deadline.Token));
+                        Assert.Null(await normalOwner.ReadNormalWriterInitialCapacityAsync(ownerSession, volume, deadline.Token));
                         Assert.Null(await normalOwner.ReadOwnOwnerVolumeAsync(ownerSession, otherVolume));
                         var state = Assert.IsType<V8OwnOwnerVolume>(await normalOwner.ReadOwnOwnerVolumeAsync(ownerSession, volume));
                         using var key = V8OwnerPasswordBootstrap.Open(state.Scope, state.PasswordWrap, volumePass);

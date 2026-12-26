@@ -103,6 +103,56 @@ internal sealed class V8InitialOverlayStore(AppDbContext db, IStorageProvider st
         db.ChangeTracker.Clear();
     }
 
+    // A conservative snapshot of new-root admission capacity. This does not
+    // reserve anything, advance authority, release history, or promise that
+    // a later name/signature/provider write will be accepted.
+    internal async Task<int> ReadAvailableInitialRootsAsync(V8FileDekContext scope,
+        V8SequentialWriteLimits sequential, CancellationToken ct)
+    {
+        RequireStandalone();
+        if (scope.FileId != Guid.Empty || scope.DeploymentId == Guid.Empty || scope.VolumeId == Guid.Empty
+            || scope.KeyEpoch < 1 || policy.MaxPlainLength > sequential.MaxPlainLength
+            || policy.MaxDrafts > sequential.MaxStreamedInitialRoots)
+            throw new InvalidDataException("The exact current owner-volume admission scope is required.");
+        // Use a short consistent read transaction; unlike Begin/Freeze there
+        // is no authority lock, DB write, staged object, or credit.
+        await using var snapshot = await db.Database.BeginTransactionAsync(System.Data.IsolationLevel.Serializable, ct);
+        var card = await V8SequentialNamedLineage.ReadOwnerCardAsync(db, scope.DeploymentId, Owner, ct);
+        if (card is null || !V8ContactIdentity.TryConfirmPin(card, scope.DeploymentId, Owner, pin.Fingerprint, out _)
+            || !await new V8FileDescriptorStore(db).OwnedCatalog(scope.DeploymentId, scope.VolumeId, Owner)
+                .AnyAsync(v => v.KeyEpoch == scope.KeyEpoch, ct))
+            throw new InvalidDataException("The exact live owner authority is unavailable.");
+        var rows = await Drafts(db, scope.DeploymentId, scope.VolumeId)
+            .Take(V8SequentialWriteLimits.MaxSupportedStreamedInitialRoots + 1).ToArrayAsync(ct);
+        if (rows.Length >= policy.MaxDrafts || rows.Any(r => !ValidRow(r) || !r.Completed)
+            || await V8SequentialInitialNameBinding.HasPendingAsync(db, scope.DeploymentId, scope.VolumeId, ct)
+            || await V8SequentialInitialNameBinding.HasPendingOrdinaryAsync(db, scope.DeploymentId, scope.VolumeId, ct)
+            || await db.Set<V8SaveOperationReceipt>().AsNoTracking().AnyAsync(r =>
+                r.DeploymentId == scope.DeploymentId && r.VolumeId == scope.VolumeId && r.CompletedGeneration == null, ct)
+            || !await VerifyPriorCompletedOverlaysAsync(scope, rows, ct))
+            return 0;
+        var admissions = await db.Set<V8SequentialAdmissionRecord>().AsNoTracking()
+            .Where(r => r.DeploymentId == scope.DeploymentId && r.VolumeId == scope.VolumeId)
+            .Take(V8SequentialWriteLimits.MaxSupportedInitialNamedRoots + 1).ToArrayAsync(ct);
+        if (admissions.Length > V8SequentialWriteLimits.MaxSupportedInitialNamedRoots
+            || admissions.Any(r => r.FormatVersion != 1 || r.ExpectedPlaintextLength < 0
+                || r.ExpectedPlaintextLength > V8SequentialSavePreparation.MaxSupportedPlainLength
+                || r.ReservedCiphertextBytes != E2eeCrypto.ComputeEncryptedLength(r.ExpectedPlaintextLength,
+                    V8SequentialSavePreparation.PlainChunkLimit)))
+            return 0;
+        long overlayCharge = V8InitialOverlayWriteLimits.Charge(policy.MaxPlainLength, policy.MaxCandidates);
+        long canonicalCharge = E2eeCrypto.ComputeEncryptedLength(policy.MaxPlainLength,
+            V8SequentialSavePreparation.PlainChunkLimit);
+        long overlayRemaining = Math.Max(0, policy.MaxRetainedBytes - rows.Sum(r => r.ReservedCiphertextBytes));
+        long sequentialRemaining = Math.Max(0, sequential.MaxRetainedCiphertextBytes - admissions.Sum(r => r.ReservedCiphertextBytes));
+        long available = Math.Min(policy.MaxDrafts - rows.Length,
+            sequential.MaxStreamedInitialRoots - admissions.Select(r => r.FileId).Distinct().Count());
+        available = Math.Min(available, Math.Max(0, 2 * sequential.MaxStreamedInitialRoots - admissions.Length));
+        available = Math.Min(available, overlayRemaining / overlayCharge);
+        available = Math.Min(available, sequentialRemaining / canonicalCharge);
+        return (int)Math.Max(0, available);
+    }
+
     private async Task<bool> VerifyPriorCompletedOverlaysAsync(V8FileDekContext file,
         IReadOnlyList<V8InitialOverlayDraftRecord> priorDrafts, CancellationToken ct)
     {

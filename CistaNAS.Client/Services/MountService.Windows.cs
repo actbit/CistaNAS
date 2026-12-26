@@ -2,6 +2,7 @@ using System.Collections.Concurrent;
 using CistaNAS.Client.Api;
 using DokanNet;
 using CistaNAS.Shared.Crypto.V8;
+using CistaNAS.FileSystem.Fuse;
 
 namespace CistaNAS.Client.Services;
 
@@ -13,6 +14,7 @@ public sealed partial class MountService
     // when closing one volume while another remains mounted.
     private static readonly Lazy<DokanNet.Dokan> Library = new(() => new DokanNet.Dokan(logger: null!));
     private readonly ConcurrentDictionary<string, MountedVolume> _mounted = new(StringComparer.Ordinal);
+    private readonly SemaphoreSlim v8WriterAdmission = new(1, 1);
 
     /// <summary>
     /// E2EE ボリュームをマウントする。サーバー側マウント + クライアント側で鍵復号。
@@ -89,7 +91,45 @@ public sealed partial class MountService
         }
     }
 
-    private async Task MountDokanAsync<T>(string volumeName, string driveLetter, T fs, bool writeProtected = false)
+    internal async Task<V8DriveObservation> MountV8OwnerWritableAsync(string mountKey, string driveLetter,
+        CistaNasV8SigningIdentityClient client, V8OwnSigningIdentity identity, V8OwnerVolumesSession owner,
+        V8OwnOwnerVolume volume, V8ContactIdentityCard card, ReadOnlyMemory<byte> volumePassword,
+        ReadOnlyMemory<byte> communicationPassword, CancellationToken loginLifetime)
+    {
+        if ((!client.IsVerifiedNormalWriterSession && !client.IsVerifiedNormalLocalWriterSession)
+            || !loginLifetime.CanBeCanceled || volumePassword.IsEmpty || communicationPassword.IsEmpty)
+            throw new NotSupportedException("An explicit verified V8 writer and both manual unlock passwords are required.");
+        await v8WriterAdmission.WaitAsync(loginLifetime);
+        try
+        {
+            if (driveLetter.Length != 2 || driveLetter[0] is < 'A' or > 'Z' || driveLetter[1] != ':'
+                || DriveInfo.GetDrives().Any(d => d.Name.StartsWith(driveLetter, StringComparison.OrdinalIgnoreCase)))
+                throw new ArgumentException("Choose an unused drive letter.");
+            if (_mounted.ContainsKey(mountKey)) throw new InvalidOperationException("The owner volume is already mounted.");
+            // Refuse unqualified endpoints instead of exposing an invented drive
+            // capacity or falling back to a different server protocol.
+            if (await client.ReadNormalWriterInitialCapacityAsync(owner, volume.Scope.VolumeId, loginLifetime) is null)
+                throw new NotSupportedException("The explicit owner writer admission-capacity capability is unavailable.");
+            var projection = await V8DokanProjectionSession.OpenAsync(client, identity, owner, volume, card,
+                volumePassword, communicationPassword, loginLifetime, loginLifetime);
+            var fs = new V8DokanWritableFileSystem(projection);
+            if (loginLifetime.IsCancellationRequested)
+            {
+                fs.Dispose();
+                loginLifetime.ThrowIfCancellationRequested();
+            }
+            var mounted = await MountDokanAsync(mountKey, driveLetter, fs);
+            if (loginLifetime.IsCancellationRequested)
+            {
+                await CloseMountAsync(mountKey, mounted, force: true);
+                loginLifetime.ThrowIfCancellationRequested();
+            }
+            return new(mounted.Closed, fs.CloseFailure);
+        }
+        finally { v8WriterAdmission.Release(); }
+    }
+
+    private async Task<MountedVolume> MountDokanAsync<T>(string volumeName, string driveLetter, T fs, bool writeProtected = false)
         where T : class, IDokanOperations, IDisposable
     {
         // Do not report a mounted volume (or a timeout) until native creation
@@ -101,9 +141,13 @@ public sealed partial class MountService
                 var instance = new DokanInstanceBuilder(Library.Value).ConfigureOptions(options =>
                 {
                     options.MountPoint = driveLetter;
-                    options.Options = DokanOptions.FixedDrive | DokanOptions.MountManager;
+                    // The verified V8 writer uses the private, non-persistent
+                    // FixedDrive mode already qualified by the native fixture.
+                    options.Options = fs is V8DokanWritableFileSystem ? DokanOptions.FixedDrive
+                        : DokanOptions.FixedDrive | DokanOptions.MountManager;
                     if (writeProtected) options.Options |= DokanOptions.WriteProtection;
-                    options.TimeOut = TimeSpan.FromMilliseconds(10000);
+                    options.TimeOut = fs is V8DokanWritableFileSystem ? TimeSpan.FromSeconds(60)
+                        : TimeSpan.FromMilliseconds(10000);
                     options.Version = DokanInstanceBuilder.DOKAN_VERSION;
                 }).Build(fs);
                 return new MountedVolume(driveLetter, instance, fs);
@@ -117,17 +161,27 @@ public sealed partial class MountService
 
         if (!_mounted.TryAdd(volumeName, mount))
         {
-            await Task.Run(mount.Dispose);
+            if (mount.Writer is not null) await CloseMountAsync(volumeName, mount, force: true);
+            else await Task.Run(mount.Dispose);
             throw new InvalidOperationException($"ボリューム '{volumeName}' は既にマウントされています。");
         }
         _ = WatchUnmountAsync(volumeName, mount);
+        return mount;
     }
 
     private async Task WatchUnmountAsync(string name, MountedVolume mount)
     {
         try
         {
-            if (await mount.Instance.WaitForFileSystemClosedAsync(uint.MaxValue).ConfigureAwait(false))
+            if (mount.Writer is { } writer)
+            {
+                // Native callback plus the login cancellation prevent leaving a
+                // detached or revoked writer in the mount registry.
+                var revoked = Task.Delay(Timeout.InfiniteTimeSpan, writer.Lifetime);
+                await Task.WhenAny(writer.NativeDetached, revoked).ConfigureAwait(false);
+                await CloseMountAsync(name, mount, force: true).ConfigureAwait(false);
+            }
+            else if (await mount.Instance.WaitForFileSystemClosedAsync(uint.MaxValue).ConfigureAwait(false))
                 await CloseMountAsync(name, mount).ConfigureAwait(false);
         }
         catch (Exception ex)
@@ -136,13 +190,18 @@ public sealed partial class MountService
         }
     }
 
-    private async Task CloseMountAsync(string name, MountedVolume mount)
+    private async Task CloseMountAsync(string name, MountedVolume mount, bool force = false)
     {
-        try { await Task.Run(mount.Dispose).ConfigureAwait(false); }
+        try
+        {
+            if (mount.Writer is not null) await mount.CloseWriterAsync(force).ConfigureAwait(false);
+            else await Task.Run(mount.Dispose).ConfigureAwait(false);
+        }
         finally
         {
-            // A late native callback must not remove a newer instance of the same volume.
-            _mounted.TryRemove(new KeyValuePair<string, MountedVolume>(name, mount));
+            // Failed/busy explicit detach remains visible and retryable. A late
+            // native callback must not remove a newer instance of this volume.
+            if (mount.IsClosed) _mounted.TryRemove(new KeyValuePair<string, MountedVolume>(name, mount));
         }
     }
 
@@ -151,7 +210,7 @@ public sealed partial class MountService
             : Task.FromException(new InvalidOperationException($"ボリューム '{volumeName}' はマウントされていません。"));
 
     public Task UnmountAllAsync()
-        => Task.WhenAll(_mounted.ToArray().Select(item => CloseMountAsync(item.Key, item.Value)));
+        => Task.WhenAll(_mounted.ToArray().Select(item => CloseMountAsync(item.Key, item.Value, force: true)));
 
     public bool IsMounted(string volumeName) => _mounted.ContainsKey(volumeName);
 
@@ -163,8 +222,57 @@ public sealed partial class MountService
     {
         private readonly object _closeGate = new();
         private bool _closed;
+        private Task? writerClosing;
+        private readonly TaskCompletionSource<bool> closedSignal = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private readonly Task<uint>? writerNativeWait = fs is V8DokanWritableFileSystem
+            ? Task.Factory.StartNew(() => instance.WaitForFileSystemClosed(uint.MaxValue),
+                CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default)
+            : null;
         public string DriveLetter { get; } = driveLetter;
         public DokanInstance Instance { get; } = instance;
+        public V8DokanWritableFileSystem? Writer => fs as V8DokanWritableFileSystem;
+        public Task<bool> Closed => closedSignal.Task;
+        public bool IsClosed { get { lock (_closeGate) return _closed; } }
+
+        public Task CloseWriterAsync(bool force)
+        {
+            lock (_closeGate)
+            {
+                if (_closed) return Task.CompletedTask;
+                if (writerClosing is { IsCompleted: false }) return writerClosing;
+                var writer = Writer ?? throw new InvalidOperationException("Not a V8 writer.");
+                if (!force && !writer.NativeDetached.IsCompleted && !writer.TryBeginDetach())
+                    throw new InvalidOperationException("Close all active files and directories before detaching the writable drive.");
+                return writerClosing = Task.Run(async () =>
+                {
+                    bool requested = writer.NativeDetached.IsCompleted;
+                    try
+                    {
+                        if (!requested)
+                        {
+                            requested = Library.Value.RemoveMountPoint(DriveLetter + "\\");
+                            if (!requested && !writer.NativeDetached.IsCompleted)
+                                throw new IOException("The native driver refused the exact unmount request.");
+                        }
+                        await writer.NativeDetached.WaitAsync(TimeSpan.FromSeconds(30)).ConfigureAwait(false);
+                        uint result = await writerNativeWait!.WaitAsync(TimeSpan.FromSeconds(30)).ConfigureAwait(false);
+                        if (result != 0) throw new IOException("The native driver did not confirm closure.");
+                        Dispose();
+                    }
+                    catch
+                    {
+                        // Only resume an unaccepted explicit unmount, never
+                        // after a successful removal with uncertain closure.
+                        if (!requested && !force) writer.ResumeAfterRejectedDetach();
+                        // Logout must not retain keys or accept new operations.
+                        // Dispose this exact native instance; still report the
+                        // verification failure to the caller.
+                        if (force) Dispose();
+                        throw;
+                    }
+                });
+            }
+        }
 
         public void Dispose()
         {
@@ -172,10 +280,16 @@ public sealed partial class MountService
             {
                 if (_closed) return;
                 _closed = true;
+                bool failed = false;
                 // DokanCloseHandle detaches this exact instance and waits for native
                 // callbacks before the managed filesystem and its keys are released.
-                try { Instance.Dispose(); }
-                finally { fs.Dispose(); }
+                try
+                {
+                    try { Instance.Dispose(); }
+                    finally { fs.Dispose(); }
+                }
+                catch { failed = true; throw; }
+                finally { closedSignal.TrySetResult(failed || Writer?.HasCloseFailure == true); }
             }
         }
     }

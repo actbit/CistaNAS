@@ -11,14 +11,20 @@ namespace CistaNAS.FileSystem.Fuse;
 internal sealed class V8DokanProjectionSession : IAsyncDisposable
 {
     private readonly V8FuseVerifiedOwnerMount mount;
+    private readonly CistaNasV8SigningIdentityClient client;
+    private readonly V8OwnerVolumesSession owner;
+    private readonly Guid volumeId;
     private readonly DirectoryInfo emptyWorkspace;
     private readonly byte[] communication;
     private readonly byte[] volumeSecret;
     private readonly CancellationTokenSource lifetime;
     private readonly CancellationTokenRegistration wipeOnLogout;
     private int _disposed;
-    private V8DokanProjectionSession(V8FuseVerifiedOwnerMount mount, DirectoryInfo emptyWorkspace, byte[] communication, byte[] volumeSecret, CancellationTokenSource lifetime)
+    private V8DokanProjectionSession(V8FuseVerifiedOwnerMount mount, DirectoryInfo emptyWorkspace, byte[] communication,
+        byte[] volumeSecret, CancellationTokenSource lifetime, CistaNasV8SigningIdentityClient client,
+        V8OwnerVolumesSession owner, Guid volumeId)
     {
+        this.client = client; this.owner = owner; this.volumeId = volumeId;
         this.mount = mount; this.emptyWorkspace = emptyWorkspace; this.communication = communication; this.volumeSecret = volumeSecret; this.lifetime = lifetime;
         wipeOnLogout = lifetime.Token.Register(() =>
         {
@@ -28,6 +34,8 @@ internal sealed class V8DokanProjectionSession : IAsyncDisposable
     }
     internal V8FuseNamedProjection Projection => mount.Projection;
     internal CancellationToken Lifetime => lifetime.Token;
+    internal Task<V8OwnerWriterInitialCapacity?> ReadInitialCapacityAsync(CancellationToken ct)
+        => client.ReadNormalWriterInitialCapacityAsync(owner, volumeId, ct);
 
     internal static async Task<V8DokanProjectionSession> OpenAsync(CistaNasV8SigningIdentityClient client,
         V8OwnSigningIdentity identity, V8OwnerVolumesSession owner, V8OwnOwnerVolume volume, V8ContactIdentityCard card,
@@ -62,7 +70,7 @@ internal sealed class V8DokanProjectionSession : IAsyncDisposable
                 allowFileMove: true, allowFileUnlink: true, allowDirectoryMutation: true, allowFileReplace: true,
                 allowBoundedRandomReplacement: true, allowPrivateDifferentialReplacement: true,
                 allowVolumeDifferentialReplacement: true, allowInitialOverlayCreate: true, resolvedStreams: true);
-            return new(mount, workspace, secret, password, lifetime);
+            return new(mount, workspace, secret, password, lifetime, client, owner, volume.Scope.VolumeId);
         }
         catch
         {

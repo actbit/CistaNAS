@@ -130,6 +130,12 @@ jobs:
           if (-not (Select-String -Path artifacts/test-results/windows.trx -SimpleMatch 'V8_DOKAN_NORMAL_MANAGED_RANDOM_CREATE_APPEND_RENAME_DELETE_SHA BYTES=5242902 SHA=48CD916DE35B3043CBF59AAF8136B2FB2235FC60E556643CDEB78BC575D34777')) {
             throw 'Verified normal HTTPS managed Dokan random/name fixture did not execute.'
           }
+          if (-not (Select-String -Path artifacts/test-results/windows.trx -SimpleMatch 'V8_DOKAN_CLOSE_FAILURE_SIGNAL_NO_PUBLISH')) {
+            throw 'V8 Dokan close failure signal and discarded unsaved edit proof missing.'
+          }
+          if (-not (Select-String -Path artifacts/test-results/windows.trx -SimpleMatch 'V8_DOKAN_INITIAL_CAPACITY_RETAINED_NO_CREDIT')) {
+            throw 'Verified V8 writer capacity retention proof is missing.'
+          }
           if (-not (Select-String -Path artifacts/test-results/windows.trx -SimpleMatch 'V8_DOKAN_NORMAL_MANAGED_ATOMIC_REPLACE_VERIFIED')) {
             throw 'Verified normal HTTPS managed Dokan atomic replacement is missing.'
           }
@@ -543,6 +549,10 @@ jobs:
           grep -oF 'V8_NORMAL_HTTPS_STOCK_ATOMIC_REPLACE_SHA F9EBBC015836D80EC728893E692A88060B91F52D92496DFD9779B353756A2D2F PHASE=0 BYTES=8193' "$report"
           grep -oF 'V8_NORMAL_HTTPS_STOCK_ATOMIC_REPLACE_SHA F9EBBC015836D80EC728893E692A88060B91F52D92496DFD9779B353756A2D2F PHASE=1 BYTES=8193' "$report"
           grep -oF 'V8_NORMAL_PROGRAM_ATOMIC_REPLACE_RESTORED_SHA F9EBBC015836D80EC728893E692A88060B91F52D92496DFD9779B353756A2D2F BYTES=8193' "$report"
+          grep -oF 'V8_NORMAL_WRITER_INITIAL_CAPACITY_RETAINED SLOTS=1 PHASE=0 NORMAL=True' "$report"
+          grep -oF 'V8_NORMAL_WRITER_INITIAL_CAPACITY_RETAINED SLOTS=1 PHASE=1 NORMAL=True' "$report"
+          grep -oF 'V8_NORMAL_WRITER_INITIAL_CAPACITY_RETAINED SLOTS=3 PHASE=0 NORMAL=False' "$report"
+          grep -oF 'V8_NORMAL_WRITER_INITIAL_CAPACITY_RETAINED SLOTS=3 PHASE=1 NORMAL=False' "$report"
           grep -oF 'V8_NORMAL_PROGRAM_NATIVE_CLI_READONLY_SHA B947F5DB3230498111E4785FFCD5C1DC932F7478AA0BB263D2D8A73812CF087B BYTES=9437221' "$report"
           grep -oF 'V8_MULTI_OVERLAY_NATIVE_TWO_FILES_G3_G2_THIRD_DENIED' "$report"
           grep -oF 'V8_MULTI_OVERLAY_NATIVE_INDEPENDENT_READONLY_TWO_SHA' "$report"

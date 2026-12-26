@@ -486,6 +486,7 @@ if (normalRead is not null || normalWriter is not null)
         app.MapV8NamespaceFileUnlinks(deployment, drain);
         app.MapV8NamespaceFileReplacements(deployment, drain);
         app.MapV8DirectoryMutations(deployment, drain);
+        app.MapNormalWriterInitialCapacity(deployment, normalWriter.Open, objects, drain, normalWriter.IsNormalHttps);
         if (normalWriter.IsNormalHttps)
         {
             app.MapNormalResolvedSequentialStreams(deployment, normalWriter.Open, objects, explicitlyEnabled: true, writerDrain: drain,

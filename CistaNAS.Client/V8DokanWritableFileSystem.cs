@@ -22,6 +22,8 @@ internal sealed class V8DokanWritableFileSystem : IDokanOperations, IDisposable
     private readonly HashSet<Handle> handles = [];
     private int closed;
     private bool closeFailed;
+    private bool detaching;
+    private readonly TaskCompletionSource closeFailure = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
     private sealed class Handle(string path, bool directory, bool read, bool write, bool delete, FileShare share)
     {
@@ -52,6 +54,29 @@ internal sealed class V8DokanWritableFileSystem : IDokanOperations, IDisposable
 
     // Caller must surface this in user-visible mount status, before enabling the adapter.
     internal bool HasCloseFailure { get { lock (gate) return closeFailed; } }
+    internal Task CloseFailure => closeFailure.Task;
+    internal CancellationToken Lifetime => lifetime;
+    private void MarkCloseFailed()
+    {
+        closeFailed = true;
+        closeFailure.TrySetResult();
+    }
+    // User-requested unmount does not silently discard a live writer or
+    // a pending delete. Once accepted, prevent new opens before native detach.
+    internal bool TryBeginDetach()
+    {
+        lock (gate)
+        {
+            if (handles.Count != 0) return false;
+            detaching = true;
+            return true;
+        }
+    }
+    internal void ResumeAfterRejectedDetach()
+    {
+        lock (gate)
+            if (closed == 0 && !nativeDetached.Task.IsCompleted) detaching = false;
+    }
     private static string Normalize(string name)
     {
         string path = name.Replace('\\', '/').Trim('/');
@@ -111,7 +136,7 @@ internal sealed class V8DokanWritableFileSystem : IDokanOperations, IDisposable
     {
         lock (gate)
         {
-            if (closed != 0 || lifetime.IsCancellationRequested || closeFailed) return DokanResult.NotReady;
+            if (closed != 0 || lifetime.IsCancellationRequested || closeFailed || detaching) return DokanResult.NotReady;
             try { return action(); }
             catch (Exception error) { return Status(error); }
         }
@@ -329,18 +354,20 @@ internal sealed class V8DokanWritableFileSystem : IDokanOperations, IDisposable
                         Await(h.Directory ? projection.RmdirAsync(h.Path, lifetime) : projection.UnlinkAsync(h.Path, lifetime));
                     }
                 }
+                else if (h.Write || info.DeletePending && h.DeleteApproved)
+                    MarkCloseFailed(); // an unconfirmed edit/delete was discarded, not saved
             }
             catch (Exception)
             {
                 // Cleanup cannot return an NTSTATUS. Stop further writes until
                 // unmount and surface the failure to the user; no blind retry.
-                closeFailed = true;
+                MarkCloseFailed();
             }
             finally
             {
                 if (h.Id is ulong id)
                     try { Await(projection.ReleaseAsync(id)); }
-                    catch { closeFailed = true; }
+                    catch { MarkCloseFailed(); }
             }
         }
     }
@@ -353,15 +380,26 @@ internal sealed class V8DokanWritableFileSystem : IDokanOperations, IDisposable
             info.Context = null;
             if (h.Id is ulong id)
                 try { Await(projection.ReleaseAsync(id)); }
-                catch { closeFailed = true; }
-            if (h.Write) closeFailed = true;
+                catch { MarkCloseFailed(); }
+            if (h.Write || info.DeletePending && h.DeleteApproved) MarkCloseFailed();
         }
     }
     public NtStatus GetDiskFreeSpace(out long freeBytesAvailable, out long totalNumberOfBytes, out long totalNumberOfFreeBytes, IDokanFileInfo info)
     {
-        // Until authoritative quota reporting is wired, don't invent a capacity.
-        freeBytesAvailable = totalNumberOfBytes = totalNumberOfFreeBytes = 0;
-        return DokanResult.NotImplemented;
+        long free = 0, total = 0;
+        var status = Run(() =>
+        {
+            // This is a conservative virtual INITIAL reservation capacity,
+            // not underlying host disk free and not a write guarantee.
+            var hint = Await(session.ReadInitialCapacityAsync(lifetime));
+            if (hint is null) return DokanResult.NotImplemented;
+            total = hint.TotalPlainBytes;
+            free = hint.AvailablePlainBytes;
+            return DokanResult.Success;
+        });
+        freeBytesAvailable = totalNumberOfFreeBytes = free;
+        totalNumberOfBytes = total;
+        return status;
     }
     public NtStatus GetVolumeInformation(out string volumeName, out FileSystemFeatures features, out string fileSystemName,
         out uint maximumComponentLength, IDokanFileInfo info)
@@ -393,6 +431,7 @@ internal sealed class V8DokanWritableFileSystem : IDokanOperations, IDisposable
         if (Interlocked.Exchange(ref closed, 1) != 0) return;
         lock (gate)
         {
+            if (handles.Any(h => h.Write || h.DeleteApproved)) MarkCloseFailed();
             handles.Clear();
             session.DisposeAsync().AsTask().GetAwaiter().GetResult();
         }
