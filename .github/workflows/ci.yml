@@ -719,6 +719,8 @@ jobs:
           grep -F 'V8_ORDINARY_BACKUP_GUARD_SQLITE AUTHORITY_WITH_NO_OBJECTS REFUSED_NO_SNAPSHOT' artifacts/test-results/storage.trx
           grep -E 'V8_STOPPED_MULTI_SQLITE_PAIR VOLUMES=2 OBJECTS=5 FIRST_SHA=[0-9A-F]{64} SECOND_SHA=[0-9A-F]{64} MISSING_AND_WRONG_CUT_REFUSED' artifacts/test-results/storage.trx
           grep -F 'V8_STOPPED_MULTI_SQLITE_OPERATOR_ACTUAL_PROGRAM STOP_REQUIRED COMPLETE_PAIR VOLUMES=2 OBJECTS=5' artifacts/test-results/storage.trx
+          grep -E 'V8_STOPPED_LARGE_BUDGET_SQLITE BYTES=[0-9]+ FILES=20 FULL_SHA DEFAULT_DENIED INDEPENDENT_RESTORE' artifacts/test-results/storage.trx
+          grep -F 'V8_STOPPED_LARGE_BUDGET_SQLITE_ACTUAL_PROGRAM EXPLICIT_LIMIT OBJECTS=85' artifacts/test-results/storage.trx
           grep -E 'V8_STOPPED_CREDIT_SAVED_PG BYTES=1048613 FULL_SHA=[0-9A-F]{64} REVISION=5' artifacts/test-results/stopped-inventory-pg.trx
           grep -E 'V8_STOPPED_CREDIT_SAVED_SQLITE BYTES=1048613 FULL_SHA=[0-9A-F]{64} REVISION=5' artifacts/test-results/storage.trx
           grep -F 'V8_ABSENCE_MIGRATION_UPGRADE_PG RETAINED_ADMISSION_V1' artifacts/test-results/stopped-inventory-pg.trx
@@ -781,6 +783,7 @@ jobs:
             --logger "console;verbosity=normal" --logger "trx;LogFileName=multi-pg-seaweed.trx" \
             --results-directory artifacts/test-results
           grep -E 'V8_STOPPED_MULTI_PG_SEAWEED_PAIR VOLUMES=2 OBJECTS=5 FIRST_SHA=[0-9A-F]{64} SECOND_SHA=[0-9A-F]{64} MISSING_AND_WRONG_CUT_REFUSED' artifacts/test-results/multi-pg-seaweed.trx
+          grep -E 'V8_STOPPED_LARGE_BUDGET_PG_SEAWEED BYTES=[0-9]+ FILES=20 FULL_SHA DEFAULT_DENIED INDEPENDENT_RESTORE' artifacts/test-results/multi-pg-seaweed.trx
           export CISTANAS_QA_V8_PAIR_PROGRAM_DLL="$GITHUB_WORKSPACE/CistaNAS.Web/bin/Debug/net10.0/CistaNAS.Web.dll"
           dotnet test CistaNAS.StorageTests/CistaNAS.StorageTests.csproj --no-build \
             --filter "FullyQualifiedName=CistaNAS.StorageTests.ServerVolumeCanonicalPostgreSqlSeaweedQualificationTests.RealPostgreSqlSeaweedPairReopensWithPublishedPassword" \

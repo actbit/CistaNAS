@@ -503,10 +503,9 @@ public sealed partial class V8SignedNamespaceRestoreTests
 
         async Task<V8StagedObjectManifest> CommitAsync(AppDbContext db, V8FileDekContext file, long expected,
             byte[] bytes, string? name, bool mustRefuseTombstone = false, Guid? parent = null, int? nameParentDepth = null,
-            byte[]? volumeGroup = null)
+            byte[]? volumeGroup = null, int chunkSize = 4096)
         {
             byte[] fileGroup = volumeGroup ?? group;
-            const int chunkSize = 4096;
             Guid save = Guid.NewGuid();
             byte[] dekBytes = E2eeCrypto.GenerateMasterKey();
             try
@@ -751,8 +750,184 @@ public sealed partial class V8SignedNamespaceRestoreTests
                 Assert.Equal(otherBytes.Length, await reader.ReadAsync(0, observed));
                 Assert.Equal(SHA256.HashData(otherBytes), SHA256.HashData(observed));
                 Console.WriteLine($"V8_STOPPED_MULTI_{(pg ? "PG_SEAWEED" : "SQLITE")}_PAIR VOLUMES=2 OBJECTS=5 FIRST_SHA={Convert.ToHexString(SHA256.HashData(g1))} SECOND_SHA={Convert.ToHexString(SHA256.HashData(observed))} MISSING_AND_WRONG_CUT_REFUSED");
+                await VerifyLargeBudgetAsync(otherVolume, otherGroup);
+
             }
             finally { CryptographicOperations.ZeroMemory(otherGroup); }
+        }
+
+        async Task VerifyLargeBudgetAsync(Guid otherVolume, byte[] otherGroup)
+        {
+            const int length = 3 * 1024 * 1024 + 512 * 1024 + 37;
+            const int chunkBytes = 1024 * 1024 - 44;
+            var expectedFiles = new List<(V8FileDekContext File, byte[] Sha)>();
+            // Real authenticated ciphertext, within each existing writer's tiny
+            // geometry/capacity, but the aggregate stopped cut exceeds 64 MiB.
+            await using (var source = Open("src"))
+            {
+                foreach (var vol in new[] { volume, otherVolume })
+                    for (int i = 0; i < 10; i++)
+                    {
+                        var file = new V8FileDekContext(deployment, vol, Guid.NewGuid(), 1);
+                        var bytes = new byte[length];
+                        for (int j = 0; j < bytes.Length; j++) bytes[j] = (byte)((j * 37 + i * 17) ^ (j >> 11));
+                        try
+                        {
+                            await CommitAsync(source, file, 0, bytes, $"large-pair-{i}.bin",
+                                volumeGroup: vol == volume ? group : otherGroup, chunkSize: chunkBytes);
+                            expectedFiles.Add((file, SHA256.HashData(bytes)));
+                        }
+                        finally { CryptographicOperations.ZeroMemory(bytes); }
+                    }
+            }
+            var cuts = new[] { new V8QuiescedLocalPair.VolumeCut(new(deployment, volume, 1, 13), pin),
+                new V8QuiescedLocalPair.VolumeCut(new(deployment, otherVolume, 1, 11), pin) };
+            var budget = new V8PairVerificationBudget(80L * 1024 * 1024, TimeSpan.FromMinutes(5));
+            string denied = Path.Combine(root.FullName, "large-budget-default-denied");
+            string captured = Path.Combine(root.FullName, "large-budget-captured");
+            string restored = Path.Combine(root.FullName, "large-budget-restored");
+            V8QuiescedLocalPair.VolumeReport[] reports;
+            AppDbContext restoredDb;
+            LocalStorageProvider restoredObjects;
+            using var cancel = new CancellationTokenSource(TimeSpan.FromMinutes(10));
+            if (!pg)
+            {
+                string sourceRoot = Path.Combine(root.FullName, "src");
+                await Assert.ThrowsAsync<InvalidDataException>(() => V8QuiescedLocalPair.CopyManyAsync(
+                    SqlitePath("src"), sourceRoot, denied, cuts, cancel.Token));
+                Assert.False(Directory.Exists(denied));
+                Assert.Empty(Directory.EnumerateDirectories(root.FullName, ".v8-pair-tmp-*"));
+                string cutsFile = Path.Combine(root.FullName, "large-budget-public-cuts.json");
+                await File.WriteAllTextAsync(cutsFile, JsonSerializer.Serialize(cuts.Select(c => new
+                {
+                    deploymentId = c.Expected.DeploymentId.ToString("D"), volumeId = c.Expected.VolumeId.ToString("D"),
+                    keyEpoch = c.Expected.KeyEpoch, catalogRevision = c.Expected.CatalogRevision,
+                    ownerId = c.IndependentlyPinnedOwner.UserId, ownerFingerprint = c.IndependentlyPinnedOwner.Fingerprint,
+                })), cancel.Token);
+                string[] argv = [V8StoppedBackupPairCommand.Name, "--database", SqlitePath("src"), "--objects-root", sourceRoot,
+                    "--output", captured, "--cuts-json", cutsFile, "--confirm-stopped-and-drained"];
+                await RunOperatorAsync([.. argv, "--max-ciphertext-bytes", "83886080"], 2);
+                Assert.False(Directory.Exists(captured));
+                await RunOperatorAsync([.. argv, "--max-ciphertext-bytes", "83886080", "--verification-timeout-seconds", "300"], 0);
+
+                async Task RunOperatorAsync(string[] arguments, int expectedExit)
+                {
+                    string? program = Environment.GetEnvironmentVariable("CISTANAS_QA_V8_PAIR_PROGRAM_DLL");
+                    if (program is null)
+                    {
+                        Assert.Equal(expectedExit, await V8StoppedBackupPairCommand.RunAsync(arguments));
+                        return;
+                    }
+                    Assert.True(Path.IsPathFullyQualified(program) && File.Exists(program));
+                    var start = new ProcessStartInfo("dotnet") { UseShellExecute = false, RedirectStandardOutput = true, RedirectStandardError = true };
+                    start.ArgumentList.Add(program);
+                    foreach (string value in arguments) start.ArgumentList.Add(value);
+                    using var process = Process.Start(start) ?? throw new IOException("Could not launch the stopped pair operator.");
+                    try
+                    {
+                        Task<string> stdout = process.StandardOutput.ReadToEndAsync(cancel.Token);
+                        Task<string> stderr = process.StandardError.ReadToEndAsync(cancel.Token);
+                        await Task.WhenAll(process.WaitForExitAsync(cancel.Token), stdout, stderr);
+                        Assert.Equal(expectedExit, process.ExitCode);
+                        if (expectedExit == 0)
+                        {
+                            using var output = JsonDocument.Parse(await stdout);
+                            Assert.True(output.RootElement.GetProperty("verified").GetBoolean());
+                            Assert.Equal(85, output.RootElement.GetProperty("objects").GetInt32());
+                            Console.WriteLine("V8_STOPPED_LARGE_BUDGET_SQLITE_ACTUAL_PROGRAM EXPLICIT_LIMIT OBJECTS=85");
+                        }
+                    }
+                    finally { if (!process.HasExited) { process.Kill(entireProcessTree: true); await process.WaitForExitAsync(); } }
+                }
+                reports = await V8QuiescedLocalPair.CopyManyAsync(Path.Combine(captured, V8QuiescedLocalPair.DatabaseFile),
+                    Path.Combine(captured, V8QuiescedLocalPair.ObjectsDirectory), restored, cuts, cancel.Token, budget);
+                restoredObjects = new LocalStorageProvider(Path.Combine(restored, V8QuiescedLocalPair.ObjectsDirectory));
+                restoredDb = new AppDbContext(new DbContextOptionsBuilder<AppDbContext>().UseSqlite(
+                    $"Data Source={Path.Combine(restored, V8QuiescedLocalPair.DatabaseFile)};Mode=ReadOnly;Pooling=False").Options);
+            }
+            else
+            {
+                // A new cut, independent disposable restore, exact staged dump;
+                // no existing live service or reused previous dump is consulted.
+                string spool = Path.Combine(root.FullName, "large-budget-input.dump");
+                await using (var output = File.Create(spool))
+                    await ContainerAsync(null, output, "pg_dump", "-U", "fixture", "-Fc", "--no-owner", "--no-privileges", "-d", "backup_src");
+                async Task<AppDbContext> Restore(Stream dump, string phase, CancellationToken ct)
+                {
+                    ct.ThrowIfCancellationRequested();
+                    await ContainerAsync(null, null, "createdb", "-U", "fixture", DbName(phase));
+                    await ContainerAsync(dump, null, "pg_restore", "-U", "fixture", "-d", DbName(phase), "--exit-on-error", "--single-transaction", "--no-owner", "--no-privileges");
+                    ct.ThrowIfCancellationRequested();
+                    return Open(phase);
+                }
+                await using (var input = File.OpenRead(spool))
+                    await Assert.ThrowsAsync<InvalidDataException>(() => V8QuiescedPostgreSqlPair.CaptureManyAsync(input, srcObjects,
+                        denied, (dump, ct) => Restore(dump, "large_budget_denied", ct), cuts, cancel.Token));
+                Assert.False(Directory.Exists(denied));
+                Assert.Empty(Directory.EnumerateDirectories(root.FullName, ".v8-pg-pair-tmp-*"));
+                V8PostgreSqlMultiPairCapture capture;
+                await using (var input = File.OpenRead(spool))
+                    capture = await V8QuiescedPostgreSqlPair.CaptureManyAsync(input, srcObjects, captured,
+                        (dump, ct) => Restore(dump, "large_budget_verified", ct), cuts, cancel.Token, budget);
+                await using (var published = File.OpenRead(Path.Combine(captured, V8QuiescedPostgreSqlPair.DumpFile)))
+                {
+                    Assert.Equal(capture.DumpSha256, Convert.ToHexString(await SHA256.HashDataAsync(published, cancel.Token)));
+                    published.Position = 0;
+                    restoredDb = await Restore(published, "large_budget_independent", cancel.Token);
+                }
+                restoredObjects = new LocalStorageProvider(Path.Combine(restored, V8QuiescedLocalPair.ObjectsDirectory), enableImmutableCreate: true);
+                var publishedObjects = new LocalStorageProvider(Path.Combine(captured, V8QuiescedLocalPair.ObjectsDirectory));
+                try
+                {
+                    reports = await V8QuiescedLocalPair.CopyVerifiedVolumeSetAsync(restoredDb, publishedObjects,
+                        restoredObjects, cuts, cancel.Token, budget);
+                    Assert.Equal(capture.Verified, reports);
+                }
+                catch { await restoredDb.DisposeAsync(); throw; }
+            }
+            await using var independent = restoredDb;
+            long ciphertext = reports.Sum(r => r.Report.CiphertextBytes);
+            Assert.InRange(ciphertext, 64L * 1024 * 1024 + 1, budget.MaxCiphertextBytes);
+            Assert.Equal(85, reports.Sum(r => r.Report.Objects));
+            Assert.Equal(85, (await restoredObjects.ListAsync(null, cancel.Token)).Count);
+            foreach (var vol in cuts)
+                Assert.Equal(reports.Single(r => r.Expected == vol.Expected).Report,
+                    await V8PairedSnapshotVerifier.VerifySignedNamespaceAsync(independent, restoredObjects,
+                        vol.Expected, pin, cancel.Token, budget));
+            byte[] window = new byte[64 * 1024];
+            try
+            {
+                foreach (var item in expectedFiles)
+                {
+                    var scope = new V8PinnedReadScope(item.File, 1);
+                    var descriptor = Assert.IsType<V8FileDescriptor>(await new V8FileDescriptorStore(independent)
+                        .ReadCommittedOwnAsync(item.File, owner, 1, cancel.Token));
+                    var verified = V8ConferredFileVerification.VerifyMetadata(scope, pin, enrollment.Card,
+                        descriptor.OwnerProof, descriptor.EncryptedMetadata);
+                    Assert.NotNull(verified);
+                    var manifest = descriptor.Manifest!;
+                    byte[] key = item.File.VolumeId == volume ? group : otherGroup;
+                    var layout = V8ReadManifestCommitment.OpenVerifiedLayout(scope, verified!, descriptor.Dek, key,
+                        manifest.Chunks.Select(c => new V8PinnedChunkMetadata(c.Ordinal, 0, Convert.ToHexString(c.Sha256))).ToArray());
+                    using var reader = V8PinnedFileReader.Open(scope, layout, key, async (request, dst, ct) =>
+                    {
+                        byte[] encrypted = Assert.IsType<byte[]>(await restoredObjects.ReadAsync(manifest.Key(item.File, request.Ordinal), ct));
+                        encrypted.AsSpan().CopyTo(dst.Span);
+                        return new(request, encrypted.Length);
+                    }, cancel.Token, allowAuthenticatedRamCache: true);
+                    using var sha = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+                    Assert.Equal(length, reader.Length);
+                    for (long at = 0; at < reader.Length;)
+                    {
+                        int got = await reader.ReadAsync(at, window, cancel.Token);
+                        Assert.True(got > 0);
+                        sha.AppendData(window.AsSpan(0, got)); at += got;
+                    }
+                    Assert.Equal(item.Sha, sha.GetHashAndReset());
+                }
+            }
+            finally { CryptographicOperations.ZeroMemory(window); }
+            Console.WriteLine($"V8_STOPPED_LARGE_BUDGET_{(pg ? "PG_SEAWEED" : "SQLITE")} BYTES={ciphertext} FILES=20 FULL_SHA DEFAULT_DENIED INDEPENDENT_RESTORE");
         }
 
         async Task CopyObjectsAsync(LocalStorageProvider target,

@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using CistaNAS.Shared.Crypto.V8;
@@ -14,6 +15,7 @@ internal static class V8StoppedBackupPairCommand
     internal const string Name = "--v8-backup-stopped-sqlite-pair";
     private const string Drain = "--confirm-stopped-and-drained";
     private static readonly string[] Fields = ["--database", "--objects-root", "--output", "--cuts-json"];
+    private const string MaxCiphertext = "--max-ciphertext-bytes", VerifySeconds = "--verification-timeout-seconds";
     private const int MaxCutBytes = 16 * 1024;
     private sealed record CutWire(string? DeploymentId, string? VolumeId, int? KeyEpoch,
         long? CatalogRevision, string? OwnerId, string? OwnerFingerprint);
@@ -27,7 +29,7 @@ internal static class V8StoppedBackupPairCommand
     {
         if (args is [Name, "--help"])
         {
-            Console.WriteLine($"{Name} {string.Join(" ", Fields.Select(x => x + " <absolute-path>"))} {Drain}");
+            Console.WriteLine($"{Name} {string.Join(" ", Fields.Select(x => x + " <absolute-path>"))} {Drain} [{MaxCiphertext} <bytes> {VerifySeconds} <seconds>]");
             Console.WriteLine("cuts-json: JSON array of deploymentId, volumeId, keyEpoch, catalogRevision, ownerId, ownerFingerprint. Supply every independently pinned volume.");
             return 0;
         }
@@ -38,13 +40,23 @@ internal static class V8StoppedBackupPairCommand
         {
             if (args[i] == Drain && !drained) { drained = true; continue; }
             string key = args[i];
-            if (!Fields.Contains(key, StringComparer.Ordinal) || ++i >= args.Length
+            if ((!Fields.Contains(key, StringComparer.Ordinal) && key != MaxCiphertext && key != VerifySeconds) || ++i >= args.Length
                 || args[i].Length == 0 || args[i].StartsWith("--", StringComparison.Ordinal)
                 || !input.TryAdd(key, args[i])) return Refuse("InvalidArguments", 2);
         }
         if (!drained) return Refuse("OperatorNotStoppedAndDrained", 3);
-        if (input.Count != Fields.Length || input.Values.Any(p => !Path.IsPathFullyQualified(p)))
+        if (Fields.Any(f => !input.TryGetValue(f, out string? path) || !Path.IsPathFullyQualified(path)))
             return Refuse("InvalidArguments", 2);
+        V8PairVerificationBudget budget = V8PairVerificationBudget.Default;
+        if (input.ContainsKey(MaxCiphertext) || input.ContainsKey(VerifySeconds))
+        {
+            if (!input.TryGetValue(MaxCiphertext, out string? max) || !input.TryGetValue(VerifySeconds, out string? seconds)
+                || !long.TryParse(max, NumberStyles.None, CultureInfo.InvariantCulture, out long bytes)
+                || !int.TryParse(seconds, NumberStyles.None, CultureInfo.InvariantCulture, out int limit)
+                || bytes <= 0 || bytes > (1L << 40) || limit is < 1 or > 86400)
+                return Refuse("InvalidArguments", 2);
+            budget = new(bytes, TimeSpan.FromSeconds(limit));
+        }
 
         using var cancel = new CancellationTokenSource();
         ConsoleCancelEventHandler stop = (_, e) => { e.Cancel = true; cancel.Cancel(); };
@@ -84,7 +96,7 @@ internal static class V8StoppedBackupPairCommand
             }
             if (cuts.Select(c => (c.Expected.DeploymentId, c.Expected.VolumeId)).Distinct().Count() != cuts.Count)
                 return Refuse("InvalidCuts", 2);
-            var report = await V8QuiescedLocalPair.CopyManyAsync(database, objects, output, cuts, cancel.Token);
+            var report = await V8QuiescedLocalPair.CopyManyAsync(database, objects, output, cuts, cancel.Token, budget);
             Console.WriteLine(JsonSerializer.Serialize(new
             {
                 verified = true, volumes = report.Length, objects = report.Sum(r => r.Report.Objects),

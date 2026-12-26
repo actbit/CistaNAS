@@ -29,26 +29,26 @@ internal static class V8QuiescedLocalPair
 
     internal static async Task<V8PairedSnapshotReport> CopyAsync(
         string detachedDatabase, string detachedObjectRoot, string newPairDirectory,
-        V8ExpectedSnapshot expected, V8SlotSignerPin independentlyPinnedOwner, CancellationToken ct = default)
+        V8ExpectedSnapshot expected, V8SlotSignerPin independentlyPinnedOwner, CancellationToken ct = default, V8PairVerificationBudget? budget = null)
         => (await CopyCoreAsync(detachedDatabase, detachedObjectRoot, newPairDirectory,
-            [new(expected, independentlyPinnedOwner)], dedicatedWork: false, ct))[0].Report;
+            [new(expected, independentlyPinnedOwner)], dedicatedWork: false, ct, budget))[0].Report;
 
     internal static async Task<V8PairedSnapshotReport> CopyDedicatedWorkAsync(
         string detachedDatabase, string detachedObjectRoot, string newPairDirectory,
-        V8ExpectedSnapshot expected, V8SlotSignerPin independentlyPinnedOwner, CancellationToken ct = default)
+        V8ExpectedSnapshot expected, V8SlotSignerPin independentlyPinnedOwner, CancellationToken ct = default, V8PairVerificationBudget? budget = null)
         => (await CopyCoreAsync(detachedDatabase, detachedObjectRoot, newPairDirectory,
-            [new(expected, independentlyPinnedOwner)], dedicatedWork: true, ct))[0].Report;
+            [new(expected, independentlyPinnedOwner)], dedicatedWork: true, ct, budget))[0].Report;
 
     /// <summary>One stopped SQLite snapshot for the complete, independently
     /// supplied bounded set of volume authorities. No published partial pair and
     /// no implicit inclusion/exclusion of an authority at this DB cut.</summary>
     internal static Task<VolumeReport[]> CopyManyAsync(string detachedDatabase, string detachedObjectRoot,
-        string newPairDirectory, IReadOnlyList<VolumeCut> expected, CancellationToken ct = default)
-        => CopyCoreAsync(detachedDatabase, detachedObjectRoot, newPairDirectory, expected, dedicatedWork: false, ct);
+        string newPairDirectory, IReadOnlyList<VolumeCut> expected, CancellationToken ct = default, V8PairVerificationBudget? budget = null)
+        => CopyCoreAsync(detachedDatabase, detachedObjectRoot, newPairDirectory, expected, dedicatedWork: false, ct, budget);
 
     private static async Task<VolumeReport[]> CopyCoreAsync(
         string detachedDatabase, string detachedObjectRoot, string newPairDirectory,
-        IReadOnlyList<VolumeCut> expected, bool dedicatedWork, CancellationToken ct)
+        IReadOnlyList<VolumeCut> expected, bool dedicatedWork, CancellationToken ct, V8PairVerificationBudget? budget)
     {
         var cuts = FreezeCuts(expected);
         if (dedicatedWork && cuts.Length != 1)
@@ -95,7 +95,7 @@ internal static class V8QuiescedLocalPair
                 .UseSqlite(ConnectionString(stagedDb, SqliteOpenMode.ReadOnly)).Options;
             VolumeReport[] reports;
             await using (var db = new AppDbContext(options))
-                reports = await CopyVerifiedVolumeSetAsync(db, source, destination, cuts, ct);
+                reports = await CopyVerifiedVolumeSetAsync(db, source, destination, cuts, ct, budget);
 
             // Informational only: the expected revisions and owner pins are
             // still supplied independently. Keep single-pair format unchanged.
@@ -152,10 +152,12 @@ internal static class V8QuiescedLocalPair
 
     /// <summary>Shared stopped-volume-set verification for a detached SQLite or
     /// independently restored PostgreSQL DB. All scopes use the same database
-    /// cut and exact object union, with the original aggregate byte bound.</summary>
+    /// cut and exact object union, with the explicit operator aggregate byte bound (default unchanged).</summary>
     internal static async Task<VolumeReport[]> CopyVerifiedVolumeSetAsync(AppDbContext db,
-        IStorageProvider source, IStorageProvider destination, IReadOnlyList<VolumeCut> expected, CancellationToken ct)
+        IStorageProvider source, IStorageProvider destination, IReadOnlyList<VolumeCut> expected, CancellationToken ct,
+        V8PairVerificationBudget? budget = null)
     {
+        budget ??= V8PairVerificationBudget.Default;
         var cuts = FreezeCuts(expected);
         var reports = new List<VolumeReport>(cuts.Length);
         var authorities = await db.V8VolumeAuthorities.AsNoTracking().Select(v => new
@@ -169,7 +171,7 @@ internal static class V8QuiescedLocalPair
             throw new InvalidDataException("The supplied cuts do not exactly cover the detached V8 volume authorities.");
 
         // Pre-verify every scope before copying in the multi-volume
-        // case; enforce the original aggregate bound without growing
+        // case; enforce the supplied aggregate bound without growing
         // a partial staged set beyond that bound.
         if (cuts.Length > 1)
         {
@@ -177,9 +179,9 @@ internal static class V8QuiescedLocalPair
             foreach (var cut in cuts)
             {
                 var verified = await V8PairedSnapshotVerifier.VerifySignedNamespaceAsync(
-                    db, source, cut.Expected, cut.IndependentlyPinnedOwner, ct);
+                    db, source, cut.Expected, cut.IndependentlyPinnedOwner, ct, budget);
                 bytes = checked(bytes + verified.CiphertextBytes);
-                if (bytes > V8PairedSnapshotVerifier.MaxCiphertextBytes)
+                if (bytes > budget.MaxCiphertextBytes)
                     throw new InvalidDataException("The complete isolated V8 pair exceeds the ciphertext byte bound.");
                 reports.Add(new(cut.Expected, verified));
             }
@@ -187,13 +189,25 @@ internal static class V8QuiescedLocalPair
         for (int i = 0; i < cuts.Length; i++)
         {
             var cut = cuts[i];
-            var report = await V8PairedSnapshotVerifier.CopyVerifiedSignedNamespaceAsync(
-                db, source, destination, cut.Expected, cut.IndependentlyPinnedOwner, ct);
+            // In a multi-volume cut every preverified byte count is a ceiling
+            // for that copy, not a fresh budget. A changed source cannot grow
+            // a partial staged set beyond the preverified aggregate.
+            V8PairedSnapshotReport report;
+            if (cuts.Length > 1 && reports[i].Report.CiphertextBytes == 0)
+                report = await V8PairedSnapshotVerifier.VerifySignedNamespaceAsync(db, source,
+                    cut.Expected, cut.IndependentlyPinnedOwner, ct, budget);
+            else
+            {
+                var copyBudget = cuts.Length > 1
+                    ? new V8PairVerificationBudget(reports[i].Report.CiphertextBytes, budget.PerVerificationTimeout) : budget;
+                report = await V8PairedSnapshotVerifier.CopyVerifiedSignedNamespaceAsync(
+                    db, source, destination, cut.Expected, cut.IndependentlyPinnedOwner, ct, copyBudget);
+            }
             if (cuts.Length > 1 && reports[i].Report != report)
                 throw new InvalidDataException("A detached source scope no longer matches its verified cut.");
             if (cuts.Length == 1) reports.Add(new(cut.Expected, report));
             var copied = await V8PairedSnapshotVerifier.VerifySignedNamespaceAsync(
-                db, destination, cut.Expected, cut.IndependentlyPinnedOwner, ct);
+                db, destination, cut.Expected, cut.IndependentlyPinnedOwner, ct, budget);
             if (copied != report)
                 throw new InvalidDataException("The staged pair did not verify against the exact source snapshot.");
         }

@@ -25,17 +25,17 @@ internal static class V8QuiescedPostgreSqlPair
     internal static async Task<V8PostgreSqlPairCapture> CaptureAsync(
         Stream officialCustomDump, IStorageProvider quiescedSource, string newPairDirectory,
         Func<Stream, CancellationToken, Task<AppDbContext>> restoreExactDumpIntoDisposablePostgreSql,
-        V8ExpectedSnapshot expected, V8SlotSignerPin independentlyPinnedOwner, CancellationToken ct = default)
+        V8ExpectedSnapshot expected, V8SlotSignerPin independentlyPinnedOwner, CancellationToken ct = default, V8PairVerificationBudget? budget = null)
     {
         var capture = await CaptureManyAsync(officialCustomDump, quiescedSource, newPairDirectory,
-            restoreExactDumpIntoDisposablePostgreSql, [new(expected, independentlyPinnedOwner)], ct);
+            restoreExactDumpIntoDisposablePostgreSql, [new(expected, independentlyPinnedOwner)], ct, budget);
         return new(capture.Verified[0].Report, capture.DumpSha256);
     }
 
     internal static async Task<V8PostgreSqlMultiPairCapture> CaptureManyAsync(
         Stream officialCustomDump, IStorageProvider quiescedSource, string newPairDirectory,
         Func<Stream, CancellationToken, Task<AppDbContext>> restoreExactDumpIntoDisposablePostgreSql,
-        IReadOnlyList<V8QuiescedLocalPair.VolumeCut> expected, CancellationToken ct = default)
+        IReadOnlyList<V8QuiescedLocalPair.VolumeCut> expected, CancellationToken ct = default, V8PairVerificationBudget? budget = null)
     {
         ArgumentNullException.ThrowIfNull(officialCustomDump);
         ArgumentNullException.ThrowIfNull(quiescedSource);
@@ -102,7 +102,7 @@ internal static class V8QuiescedPostgreSqlPair
                 var objects = new LocalStorageProvider(Path.Combine(stage, V8QuiescedLocalPair.ObjectsDirectory),
                     enableImmutableCreate: true);
                 verified = await V8QuiescedLocalPair.CopyVerifiedVolumeSetAsync(
-                    db, quiescedSource, objects, cuts, ct);
+                    db, quiescedSource, objects, cuts, ct, budget);
             }
 
             string informational;
