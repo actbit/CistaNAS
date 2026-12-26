@@ -1539,8 +1539,12 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                                 otherPin!, otherPhrase, otherEnrollment!.Salt, 1);
                             var body = new V8InitialOverlayReservation(new(otherFile, 1), Guid.NewGuid(), otherSave,
                                 V8SequentialSavePreparation.MaxPlainLength, otherName);
-                            using (var crossBody = await http.PostAsJsonAsync(InitialPath(otherFile with { FileId = Guid.NewGuid() }) + "/overlay-begin", body, login.Token))
+                            using (var content = new ByteArrayContent(JsonSerializer.SerializeToUtf8Bytes(body, new JsonSerializerOptions(JsonSerializerDefaults.Web))))
+                            {
+                                content.Headers.ContentType = new("application/json");
+                                using var crossBody = await http.PostAsync(InitialPath(otherFile with { FileId = Guid.NewGuid() }) + "/overlay-begin", content, login.Token);
                                 Assert.Equal(HttpStatusCode.NotFound, crossBody.StatusCode);
+                            }
                             using (var wrongEpoch = await http.GetAsync(InitialPath(otherFile with { KeyEpoch = 2 }) + "/overlay-capability", login.Token))
                                 Assert.Equal(HttpStatusCode.NotFound, wrongEpoch.StatusCode);
                             using (var wrongDeployment = await http.GetAsync(InitialPath(otherFile with { DeploymentId = Guid.NewGuid() }) + "/overlay-capability", login.Token))
