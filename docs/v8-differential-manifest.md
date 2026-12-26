@@ -369,3 +369,29 @@ owner and recipient reads. A separate SQLite/PostgreSQL+SeaweedFS paired
 storage fixture exercises the same two-file lineage and exact retained
 receipts. Existing sequential baseline quotas still limit how many G2
 roots can be created; this does not claim unrestricted file creation.
+
+### Scoped first-generation bootstrap and distinct retained roots
+
+An explicitly configured private volume may map named sequential G2
+bootstrap requests by file ID alongside its differential routes. The client
+independently verifies the G1 name and pinned descriptor, streams the full
+logical file and bounded dirty pages on the first explicit fsync, and uses
+the confirmed G2 as the ordinary differential predecessor on the next
+mutation. The same open handle can rebase after an acknowledged new G1
+creation without an unscoped ordinary G2 replacement. Root creation uses
+the existing bounded native creation coordinator; first bootstrap edits keep
+four dirty pages and do not evict to new staging storage until G2. Append
+chooses EOF under the same gate, and truncate/re-extension cannot revive
+discarded bytes. Missing scoped capability fails closed; old fixed routes
+are unchanged.
+
+The trusted sequential policy keeps its default of two retained roots and
+has a separate explicit maximum of 32 distinct initial named G2 roots
+(namespace bound). All prior roots must be exact completed, independently
+named anchors with owner/epoch, receipt and current canonical lineage;
+no combination with stopped credit or the older same-file history mode is
+allowed. Retained ciphertext-byte budget remains independent; exact pending
+retries stay charged, and the paired verifier checks every signed manifest
+and object in the independently restored set. This adds no deletion,
+capacity release, unbounded history, ordinary Program binding, or
+simultaneous writable handles.

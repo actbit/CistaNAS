@@ -19,6 +19,7 @@ internal sealed class V8FuseNamedProjection : ILinuxFuseBackend, ILinuxFuseExact
     private readonly Dictionary<string, VerifiedState> _seen = new(StringComparer.Ordinal);
     private readonly object _stateGate = new();
     private readonly SemaphoreSlim _lifecycle = new(1, 1);
+    private readonly SemaphoreSlim _volumeMutation = new(1, 1);
     private readonly Func<Binding, VerifiedState?> _getVerifiedState;
     private readonly CancellationToken _loginLifetime;
     private readonly Func<string, CancellationToken, Task<NewFile>>? _createRoot;
@@ -314,7 +315,7 @@ internal sealed class V8FuseNamedProjection : ILinuxFuseBackend, ILinuxFuseExact
             if (_active is not null || !_readHandles.IsEmpty)
                 throw new E2eeConflictException("The bounded V8 open-handle limit was reached.");
             var before = Resolve(name);
-            if (_allowVolumeDifferential ? before.Scope.ContentGeneration < 2
+            if (_allowVolumeDifferential ? before.Scope.ContentGeneration < 1
                 : before.Scope.File != _knownLengthTarget!.File
                     || (_allowConsecutiveDifferential
                         ? before.Scope.ContentGeneration < _knownLengthTarget.ContentGeneration - 1
@@ -362,24 +363,78 @@ internal sealed class V8FuseNamedProjection : ILinuxFuseBackend, ILinuxFuseExact
             : active.Writer!.ReadAsync(buffer, offset, ct);
     }
     public Task WriteAsync(ulong handle, ReadOnlyMemory<byte> buffer, long offset, CancellationToken ct = default)
-    {
-        var active = Get(handle);
-        return active.Random is { } random ? (active.Append ? random.AppendAsync(buffer, ct) : random.WriteAsync(buffer, offset, ct))
-            : active.Sequential is { } sequential ? sequential.WriteAsync(buffer, offset, ct)
-            : RequireWrite(handle).WriteAsync(buffer, offset, ct);
-    }
+        => WithVolumeMutationAsync(async () =>
+        {
+            var active = await RebaseCreatedFileForMutationAsync(handle, ct);
+            await (active.Random is { } random ? (active.Append ? random.AppendAsync(buffer, ct) : random.WriteAsync(buffer, offset, ct))
+                : active.Sequential is { } sequential ? sequential.WriteAsync(buffer, offset, ct)
+                : RequireWrite(handle).WriteAsync(buffer, offset, ct));
+        }, ct);
+
     public Task TruncateAsync(ulong handle, long length, CancellationToken ct = default)
-        => Get(handle).Random is { } random ? random.SetLengthAsync(length, ct)
-            : Get(handle).Sequential is { } sequential ? sequential.DeclareLengthAsync(length, ct)
-            : RequireWrite(handle).SetLengthAsync(length, ct);
-    public async Task FsyncAsync(ulong handle, CancellationToken ct = default)
+        => WithVolumeMutationAsync(async () =>
+        {
+            var active = await RebaseCreatedFileForMutationAsync(handle, ct);
+            await (active.Random is { } random ? random.SetLengthAsync(length, ct)
+                : active.Sequential is { } sequential ? sequential.DeclareLengthAsync(length, ct)
+                : RequireWrite(handle).SetLengthAsync(length, ct));
+        }, ct);
+
+    private async Task WithVolumeMutationAsync(Func<Task> action, CancellationToken ct)
     {
-        if (Get(handle).Random is { } random) await random.FsyncAsync(ct);
-        else if (Get(handle).Sequential is { } sequential) await sequential.FsyncAsync(ct);
-        else await FlushAsync(handle, ct);
+        if (!_allowVolumeDifferential) { await action(); return; }
+        // No queued mutation may slip between the confirmed G1 creation
+        // and the first scoped bootstrap/rebase of that same OS handle.
+        await _volumeMutation.WaitAsync(ct);
+        try { await action(); }
+        finally { _volumeMutation.Release(); }
     }
 
-    public async Task FlushAsync(ulong handle, CancellationToken ct = default)
+    // A newly created G1 file may stay open across fsync. Rebase only
+    // when another mutation needs it, never fail an already acknowledged
+    // create because an independent bootstrap capability is unavailable.
+    private async Task<OpenHandle> RebaseCreatedFileForMutationAsync(ulong handle, CancellationToken ct)
+    {
+        var active = Get(handle);
+        if (!_allowVolumeDifferential || active.NewIdentity is null) return active;
+        lock (_stateGate)
+            if (!_files.ContainsKey(active.Path)) return active;
+        await _lifecycle.WaitAsync(ct);
+        try
+        {
+            active = Get(handle);
+            if (active.NewIdentity is null) return active;
+            var prior = Resolve(active.Path);
+            if (prior.Scope.File != active.NewIdentity || prior.Scope.ContentGeneration != 1 || active.Writer is null)
+                throw new E2eeConflictException("The acknowledged initial creation is no longer the exact G1 file.");
+            var next = await _openRandom!(prior, ct);
+            try
+            {
+                if (next.Target != new V8PinnedReadScope(prior.Scope.File, 2))
+                    throw new InvalidDataException("Wrong scoped initial bootstrap target.");
+                ct.ThrowIfCancellationRequested();
+                _loginLifetime.ThrowIfCancellationRequested();
+                await active.Writer.DisposeAsync();
+                var consecutive = new V8FuseConsecutiveRandomHandle(next,
+                    (scope, length, token) => _openRandom!(new(scope, length), token), _loginLifetime);
+                return _active = active with { Writer = null, NewIdentity = null, Random = consecutive };
+            }
+            catch { await next.DisposeAsync(); throw; }
+        }
+        finally { _lifecycle.Release(); }
+    }
+    public Task FsyncAsync(ulong handle, CancellationToken ct = default)
+        => WithVolumeMutationAsync(async () =>
+        {
+            if (Get(handle).Random is { } random) await random.FsyncAsync(ct);
+            else if (Get(handle).Sequential is { } sequential) await sequential.FsyncAsync(ct);
+            else await FlushCoreAsync(handle, ct);
+        }, ct);
+
+    public Task FlushAsync(ulong handle, CancellationToken ct = default)
+        => WithVolumeMutationAsync(() => FlushCoreAsync(handle, ct), ct);
+
+    private async Task FlushCoreAsync(ulong handle, CancellationToken ct)
     {
         var active = Get(handle);
         if (!active.Write || active.Sequential is not null || active.Random is not null) return;

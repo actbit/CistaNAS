@@ -49,6 +49,7 @@ public static class V8LoopbackOwnerFuseMount
             confirmedPrivateDirectIo: true, client, owner, volume, card, readOwnedVolumePassword,
             readOwnedCommunicationPassword ?? (_ => throw new UnauthorizedAccessException("The V8 owner mount is read-only.")),
             login.Token, readOnly: !writable, knownLengthTarget: knownLengthTarget,
+            allowRootCreate: volumeDifferential && await client.IsNamedOwnerRootSaveAvailableAsync(owner, login.Token),
             allowBoundedRandomReplacement: differentialTarget is not null || volumeDifferential,
             allowPrivateDifferentialReplacement: differentialTarget is not null || volumeDifferential,
             allowVolumeDifferentialReplacement: volumeDifferential);

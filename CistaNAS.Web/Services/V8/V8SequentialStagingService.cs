@@ -15,16 +15,21 @@ internal sealed record V8SequentialWriteLimits
 {
     internal long MaxPlainLength { get; }
     internal long MaxRetainedCiphertextBytes { get; }
+    internal int MaxInitialNamedRoots { get; }
+    internal const int MaxSupportedInitialNamedRoots = V8NamespaceProjection.MaxEntries;
+    internal const long MaxSupportedRetainedCiphertextBytes = 4 * V8SequentialSavePreparation.MaxSupportedReservedBytes;
     internal static V8SequentialWriteLimits Default { get; } = new(V8SequentialSavePreparation.MaxPlainLength,
         V8SequentialStagingService.MaxReservedBytesPerVolume);
-    internal V8SequentialWriteLimits(long maxPlainLength, long maxRetainedCiphertextBytes)
+    internal V8SequentialWriteLimits(long maxPlainLength, long maxRetainedCiphertextBytes, int maxInitialNamedRoots = 2)
     {
         if (maxPlainLength is <= 0 or > V8SequentialSavePreparation.MaxSupportedPlainLength
             || maxRetainedCiphertextBytes < E2eeCrypto.ComputeEncryptedLength(maxPlainLength, V8SequentialSavePreparation.PlainChunkLimit)
-            || maxRetainedCiphertextBytes > 4 * V8SequentialSavePreparation.MaxSupportedReservedBytes)
+            || maxRetainedCiphertextBytes > MaxSupportedRetainedCiphertextBytes
+            || maxInitialNamedRoots is < 2 or > MaxSupportedInitialNamedRoots)
             throw new ArgumentOutOfRangeException(nameof(maxPlainLength), "Invalid explicit sequential admission limits.");
         MaxPlainLength = maxPlainLength;
         MaxRetainedCiphertextBytes = maxRetainedCiphertextBytes;
+        MaxInitialNamedRoots = maxInitialNamedRoots;
     }
 }
 
@@ -83,8 +88,8 @@ internal sealed class V8SequentialStagingService(AppDbContext db, IStorageProvid
             throw new InvalidDataException("The scoped sequential admission limit does not admit this reservation.");
         var byVolume = db.Set<V8SequentialAdmissionRecord>().AsNoTracking()
             .Where(r => r.DeploymentId == bounded.File.DeploymentId && r.VolumeId == bounded.File.VolumeId);
-        var chargedRows = await byVolume.Take(V8SequentialNamedLineage.MaxNamedContentGeneration + 1).ToArrayAsync(ct);
-        if (chargedRows.Length > V8SequentialNamedLineage.MaxNamedContentGeneration
+        var chargedRows = await byVolume.Take(V8SequentialWriteLimits.MaxSupportedInitialNamedRoots + 1).ToArrayAsync(ct);
+        if (chargedRows.Length > V8SequentialWriteLimits.MaxSupportedInitialNamedRoots
             || chargedRows.Any(r => r.FormatVersion != 1 || r.ExpectedPlaintextLength is < 0 or > V8SequentialSavePreparation.MaxSupportedPlainLength
                 || r.ReservedCiphertextBytes != E2eeCrypto.ComputeEncryptedLength(r.ExpectedPlaintextLength, V8SequentialSavePreparation.PlainChunkLimit)))
             throw new InvalidDataException("The retained sequential charge is inconsistent with durable geometry.");
@@ -131,6 +136,21 @@ internal sealed class V8SequentialStagingService(AppDbContext db, IStorageProvid
             // separate. Never combine credit with extended retained history.
             if (charged >= MaxReservationsPerVolume || chargedBytes > Policy.MaxRetainedCiphertextBytes - bounded.Reserved)
                 throw new InvalidDataException("The retained sequential reservation quota is exhausted.");
+        }
+        else if (Policy.MaxInitialNamedRoots > MaxReservationsPerVolume)
+        {
+            // This independently configured allowance is for distinct signed
+            // first replacements only. It never combines with credit or the
+            // old same-file sequential history mode, and never releases bytes.
+            if (enableSecondNamedReplacement || enableBoundedNamedHistory || request.PreviousGeneration != 1
+                || charged >= Policy.MaxInitialNamedRoots || chargedRows.Any(r => r.FileId == bounded.File.FileId)
+                || chargedBytes > Policy.MaxRetainedCiphertextBytes - bounded.Reserved
+                || !await V8SequentialNamedLineage.VerifyCompletedInitialRootAnchorsAsync(db, bounded.File,
+                    owner, chargedRows, ct))
+                throw new InvalidDataException("The retained initial named root quota or exact completed roots do not permit this reservation.");
+            var predecessor = await new V8FileDescriptorStore(db).ReadCommittedOwnAsync(bounded.File, owner, 1, ct);
+            if (predecessor is not { HasAtomicOwnerProof: true } || predecessor.Manifest?.HasAnyNameLineage != true)
+                throw new InvalidDataException("A scoped initial named replacement requires its exact signed predecessor.");
         }
         else
         {

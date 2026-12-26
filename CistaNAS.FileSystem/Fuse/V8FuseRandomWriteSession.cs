@@ -24,6 +24,7 @@ internal sealed class V8FuseRandomWriteSession : IV8FuseRandomWriteHandle
         Func<int, int, CancellationToken, ValueTask<byte[]>> readChanged, CancellationToken ct);
     private readonly PublishDifferential? _publishDifferential;
     private readonly long _maxLength, _originalLength;
+    private readonly bool _scopedBootstrap;
     private readonly int _maxChangedChunks;
     private readonly Dictionary<long, byte[]> _dirty = new();
     private readonly V8PrivateOverlaySession? _overlay;
@@ -44,12 +45,15 @@ internal sealed class V8FuseRandomWriteSession : IV8FuseRandomWriteHandle
         Func<long, Memory<byte>, CancellationToken, ValueTask<int>> readBaseline, Action releaseBaseline,
         Func<Stream, long, CancellationToken, Task<V8PinnedReadScope>>? publish, CancellationToken login,
         PublishDifferential? publishDifferential = null, long? maxDifferentialLength = null, V8PrivateOverlaySession? overlay = null,
-        int maxChangedChunks = CistaNasV8SigningIdentityClient.PrivateDifferentialMaxChangedChunks)
+        int maxChangedChunks = CistaNasV8SigningIdentityClient.PrivateDifferentialMaxChangedChunks, long? maxScopedBootstrapLength = null)
     {
-        _maxLength = publishDifferential is null ? MaxLength
+        _scopedBootstrap = maxScopedBootstrapLength is not null;
+        _maxLength = publishDifferential is null ? maxScopedBootstrapLength ?? MaxLength
             : maxDifferentialLength ?? CistaNasV8SigningIdentityClient.PrivateDifferentialMaxLength;
         if (_maxLength is <= 0 or > CistaNasV8SigningIdentityClient.PrivateDifferentialMaxSupportedLength
             || maxChangedChunks is < 1 or > CistaNasV8SigningIdentityClient.PrivateDifferentialMaxSupportedChangedChunks
+            || _scopedBootstrap && (publishDifferential is not null || target.ContentGeneration != 2
+                || maxScopedBootstrapLength > V8SequentialReplacementHttp.MaxSupportedPlainLength)
             || publishDifferential is null && (maxDifferentialLength is not null || overlay is not null || maxChangedChunks != CistaNasV8SigningIdentityClient.PrivateDifferentialMaxChangedChunks))
             throw new ArgumentException("Invalid negotiated differential length.");
         if (target.File != baselineScope.File || target.ContentGeneration < 2
@@ -82,7 +86,7 @@ internal sealed class V8FuseRandomWriteSession : IV8FuseRandomWriteHandle
     // not from a possibly stale kernel-provided offset.
     public Task AppendAsync(ReadOnlyMemory<byte> source, CancellationToken ct = default)
     {
-        if (_publishDifferential is null) throw new NotSupportedException("Append requires the private differential writer.");
+        if (_publishDifferential is null && !_scopedBootstrap) throw new NotSupportedException("Append requires the private differential or scoped bootstrap writer.");
         return WriteCoreAsync(source, 0, append: true, ct);
     }
 

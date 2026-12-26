@@ -752,7 +752,7 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
         Func<V8FuseNamedProjection, string, string, Task> run, bool readOnly = false,
         V8PinnedReadScope? knownLengthTarget = null, byte[]? knownLengthCommunication = null,
         Func<Guid>? allocateKnownLengthOperation = null, bool allowBoundedRandomReplacement = false, bool requireKernel = true,
-        bool allowPrivateDifferentialReplacement = false, bool allowRootRename = false, bool allowRootUnlink = false, bool allowVolumeDifferentialReplacement = false)
+        bool allowPrivateDifferentialReplacement = false, bool allowRootRename = false, bool allowRootUnlink = false, bool allowVolumeDifferentialReplacement = false, bool allowRootCreate = false)
     {
         Assert.True(OperatingSystem.IsLinux() && (!requireKernel || File.Exists("/dev/fuse")));
         string runnerTemp = Environment.GetEnvironmentVariable("RUNNER_TEMP")
@@ -770,7 +770,7 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                 knownLengthTarget: knownLengthTarget, allocateKnownLengthOperation: allocateKnownLengthOperation,
                 allowBoundedRandomReplacement: allowBoundedRandomReplacement,
                 allowPrivateDifferentialReplacement: allowPrivateDifferentialReplacement,
-                allowVolumeDifferentialReplacement: allowVolumeDifferentialReplacement,
+                allowVolumeDifferentialReplacement: allowVolumeDifferentialReplacement, allowRootCreate: allowRootCreate,
                 allowRootRenameWithoutReplacement: allowRootRename, allowRootUnlink: allowRootUnlink);
             await run(adapter.Projection, mount.FullName, Path.Combine(mount.FullName, name));
         }
