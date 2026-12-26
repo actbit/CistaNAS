@@ -1,4 +1,9 @@
 using Microsoft.Data.Sqlite;
+using Avalonia;
+using Avalonia.Controls;
+using Avalonia.Interactivity;
+using Avalonia.Threading;
+using System.Text;
 using System.Security.Cryptography;
 using System.Text.Json;
 using CistaNAS.Shared.Crypto;
@@ -38,6 +43,17 @@ using DokanNet;
 using DokanFileAccess = DokanNet.FileAccess;
 using CistaNAS.Client;
 using CistaNAS.Client.Api;
+using CistaNAS.FileSystem.Fuse;
+using CistaNAS.Client.ViewModels;
+using CistaNAS.Client.Views;
+
+public sealed class V8WindowsDokanFactAttribute : FactAttribute
+{
+    public V8WindowsDokanFactAttribute()
+    {
+        if (!OperatingSystem.IsWindows()) Skip = "Requires the Windows verified projection.";
+    }
+}
 
 public sealed class V8DokanManagedReadOnlyTests
 {
@@ -45,7 +61,26 @@ public sealed class V8DokanManagedReadOnlyTests
     [InlineData(false, false)]
     [InlineData(true, false)]
     [InlineData(true, true)]
-    public async Task ExistingOwnerSessionServesManagedCallbacksWithoutLoadingDokan(bool write, bool sequential)
+    public Task ExistingOwnerSessionServesManagedCallbacksWithoutLoadingDokan(bool write, bool sequential)
+        => RunFixtureAsync(write, sequential, normalWritable: false);
+
+    [V8WindowsDokanFact]
+    public Task NormalResolvedOwnerSessionManagedRandomCreateMoveDeleteAndReopen()
+        => RunFixtureAsync(write: false, sequential: false, normalWritable: true);
+
+    [V8WindowsDokanFact]
+    [Trait("Category", "RequiresDokan")]
+    public Task NormalResolvedOwnerSessionNativeDriverRandomCreateMoveDeleteAndReopen()
+        => RunFixtureAsync(write: false, sequential: false, normalWritable: true, nativeDokan: true);
+
+    [V8WindowsDokanFact]
+    [Trait("Category", "RequiresDokan")]
+    public Task NormalResolvedOwnerSessionWindowsGuiMountsEditsDetachesAndReopens()
+        => RunFixtureAsync(write: false, sequential: false, normalWritable: true, nativeGui: true);
+
+    private sealed class WriterFixtureApplication : Application { }
+
+    private async Task RunFixtureAsync(bool write, bool sequential, bool normalWritable, bool nativeDokan = false, bool nativeGui = false)
     {
         const string owner = "v8-dokan-synthetic-owner", name = "dokan-ro-note.bin", pw = "Synthetic-dokan-Fixture-18!";
         using var lifecycle = new CancellationTokenSource();
@@ -87,6 +122,11 @@ public sealed class V8DokanManagedReadOnlyTests
                 Assert.Equal(1, (await client.CommitOwnerFileSaveAsync(scope, draft, lifecycle.Token)).Generation);
                 seededTarget = new(draft.File, 2);
                 await setupHost.StopAsync();
+            }
+            if (normalWritable)
+            {
+                await VerifyNormalWritableAsync();
+                return;
             }
             if (write && !sequential)
             {
@@ -282,10 +322,417 @@ public sealed class V8DokanManagedReadOnlyTests
             root.Delete(recursive: true);
         }
 
-        async Task<CistaNasV8SigningIdentityClient> LoginOwnerAsync(WebApplication host)
+        async Task VerifyNormalWritableAsync()
+        {
+            const string directory = @"\Documents";
+            const string nested = @"\Documents\Work";
+            const string path = @"\Documents\Work\large.bin";
+            const string renamed = @"\Documents\Work\Renamed.bin";
+            const string temp = @"\Documents\Work\temp.bin";
+            byte[] expected = new byte[5 * 1024 * 1024 + 19];
+            byte[] body = Enumerable.Range(0, 3 * 1024 * 1024 + 7).Select(i => (byte)(i * 71 + 9)).ToArray();
+            body.CopyTo(expected, 1024 * 1024 - 3);
+            await using (var writing = BuildHttps(writes: true, normalWriter: true))
+            {
+                await writing.StartAsync();
+                using var client = await LoginOwnerAsync(writing, normalWriter: true);
+                var identity = Assert.IsType<V8OwnSigningIdentity>(await client.GetOwnAsync());
+                Assert.True(client.IsVerifiedNormalWriterSession);
+                Assert.False(client.IsNumericLoopbackSession);
+                var scope = client.BindOwnerVolumes(identity, deployment, ownerPin);
+                var vol = Assert.IsType<V8OwnOwnerVolume>(await client.ReadOwnOwnerVolumeAsync(scope, volume));
+                if (nativeGui)
+                    expected = await UseGuiAsync(client, identity, expected, body);
+                else
+                {
+                var projection = await V8DokanProjectionSession.OpenAsync(client, identity, scope, vol,
+                    enrollment.Card, volumePass, phrase, lifecycle.Token, lifecycle.Token);
+                using var fs = new V8DokanWritableFileSystem(projection);
+                var cap = Assert.IsType<V8OwnerWriterInitialCapacity>(await client.ReadNormalWriterInitialCapacityAsync(scope, volume, lifecycle.Token));
+                Assert.Equal(4, cap.InitialRootLimit);
+                Assert.Equal(4, cap.AvailableInitialRoots);
+                Assert.Null(await client.ReadNormalWriterInitialCapacityAsync(scope, Guid.NewGuid(), lifecycle.Token));
+                Assert.Equal(DokanResult.Success, fs.GetDiskFreeSpace(out long free, out long capacityTotal, out long totalFree, new CallbackInfo()));
+                Assert.Equal(cap.TotalPlainBytes, capacityTotal);
+                Assert.Equal(cap.AvailablePlainBytes, free);
+                Assert.Equal(free, totalFree);
+                if (nativeDokan)
+                {
+                    // Only a dedicated unused drive letter; never touch or unlock
+                    // existing user volumes. The actual driver must already exist.
+                    var occupied = DriveInfo.GetDrives().Select(d => d.Name[..1]).ToHashSet(StringComparer.OrdinalIgnoreCase);
+                    string letter = Enumerable.Range('T', 'Z' - 'T' + 1).Reverse()
+                        .Select(c => ((char)c).ToString()).First(c => !occupied.Contains(c));
+                    string mount = letter + @":\";
+                    using var dokan = new DokanNet.Dokan(logger: null!);
+                    using var instance = new DokanInstanceBuilder(dokan).ConfigureOptions(o =>
+                    {
+                        o.MountPoint = mount;
+                        o.Options = DokanOptions.FixedDrive;
+                        o.TimeOut = TimeSpan.FromSeconds(60);
+                        o.Version = DokanInstanceBuilder.DOKAN_VERSION;
+                    }).Build(fs);
+                    // Register before requesting unmount; registration after
+                    // the driver closed the context can lose the close signal.
+                    var detached = Task.Run(() => instance.WaitForFileSystemClosed(uint.MaxValue));
+                    Console.WriteLine($"V8_DOKAN_NATIVE_FIXTURE_MOUNT {mount}");
+                    try
+                    {
+                        using var wait = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+                        while (!Directory.Exists(mount)) await Task.Delay(100, wait.Token);
+                        Assert.Equal("CistaNAS V8", new DriveInfo(letter).VolumeLabel);
+                        string folderPath = Path.Combine(mount, @"Documents\Work");
+                        Directory.CreateDirectory(folderPath);
+                        string filePath = Path.Combine(folderPath, "large.bin");
+                        using (var stream = new FileStream(filePath, FileMode.CreateNew, System.IO.FileAccess.ReadWrite, FileShare.None))
+                        {
+                            stream.SetLength(expected.Length);
+                            stream.Position = 1024 * 1024 - 3;
+                            stream.Write(body);
+                            stream.Flush(flushToDisk: true);
+                            byte[] patch = [0x65, 0x12, 0x29, 0x41];
+                            patch.CopyTo(expected, 4 * 1024 * 1024 - 1);
+                            stream.Position = 4 * 1024 * 1024 - 1;
+                            stream.Write(patch);
+                            stream.SetLength(expected.Length - 7);
+                            stream.SetLength(expected.Length);
+                            stream.Position = stream.Length;
+                            byte[] append = [0x70, 0x33, 0x17];
+                            stream.Write(append);
+                            expected = [.. expected, .. append];
+                        }
+                        Assert.Equal(SHA256.HashData(expected), SHA256.HashData(File.ReadAllBytes(filePath)));
+                        string destination = Path.Combine(folderPath, "Renamed.bin");
+                        File.Move(filePath, destination);
+                        string temporaryPath = Path.Combine(folderPath, "temp.bin");
+                        File.WriteAllBytes(temporaryPath, [0x31, 0x23]);
+                        string replacementPath = Path.Combine(folderPath, "replace-target.bin");
+                        File.WriteAllBytes(replacementPath, [0x22]);
+                        File.Move(temporaryPath, replacementPath, overwrite: true);
+                        Assert.False(File.Exists(temporaryPath));
+                        Assert.Equal(new byte[] { 0x31, 0x23 }, File.ReadAllBytes(replacementPath));
+                        Console.WriteLine("V8_DOKAN_NORMAL_NATIVE_ATOMIC_REPLACE_VERIFIED");
+                        File.Delete(replacementPath);
+                        Assert.False(File.Exists(replacementPath));
+                        Assert.False(File.Exists(temporaryPath));
+                        Assert.False(File.Exists(filePath));
+                        Assert.Equal(SHA256.HashData(expected), SHA256.HashData(File.ReadAllBytes(destination)));
+                        Assert.False(fs.HasCloseFailure);
+                        Console.WriteLine($"V8_DOKAN_NORMAL_NATIVE_RANDOM_CREATE_APPEND_RENAME_DELETE_SHA BYTES={expected.Length} SHA={Convert.ToHexString(SHA256.HashData(expected))}");
+                    }
+                    finally
+                    {
+                        Assert.True(dokan.RemoveMountPoint(mount), "Native unmount request failed.");
+                        await fs.NativeDetached.WaitAsync(TimeSpan.FromSeconds(30));
+                        uint waitResult = await detached.WaitAsync(TimeSpan.FromSeconds(30));
+                        Assert.Equal(0u, waitResult);
+                        using var gone = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+                        while (Directory.Exists(mount)) await Task.Delay(100, gone.Token);
+                        Console.WriteLine("V8_DOKAN_NORMAL_NATIVE_DETACHED");
+                    }
+                }
+                else
+                {
+                var access = DokanFileAccess.GenericRead | DokanFileAccess.GenericWrite;
+                foreach (string folder in new[] { directory, nested })
+                {
+                    var d = new CallbackInfo { IsDirectory = true };
+                    Assert.Equal(DokanResult.Success, fs.CreateFile(folder, access, FileShare.None,
+                        FileMode.CreateNew, FileOptions.None, FileAttributes.Directory, d));
+                    fs.Cleanup(folder, d);
+                }
+
+                var h = new CallbackInfo();
+                Assert.Equal(DokanResult.Success, fs.CreateFile(path, access, FileShare.None,
+                    FileMode.CreateNew, FileOptions.None, FileAttributes.Normal, h));
+                Assert.Equal(DokanResult.Success, fs.SetEndOfFile(path, expected.Length, h));
+                Assert.Equal(DokanResult.Success, fs.WriteFile(path, body, out int n, 1024 * 1024 - 3, h));
+                Assert.Equal(body.Length, n);
+                Assert.Equal(DokanResult.Success, fs.FlushFileBuffers(path, h));
+                byte[] changed = [0x65, 0x12, 0x29, 0x41];
+                changed.CopyTo(expected, 4 * 1024 * 1024 - 1);
+                Assert.Equal(DokanResult.Success, fs.WriteFile(path, changed, out n, 4 * 1024 * 1024 - 1, h));
+                Assert.Equal(changed.Length, n);
+                Assert.Equal(DokanResult.Success, fs.SetEndOfFile(path, expected.Length - 7, h));
+                Assert.Equal(DokanResult.Success, fs.SetEndOfFile(path, expected.Length, h));
+                var appended = new byte[] { 0x70, 0x33, 0x17 };
+                Assert.Equal(DokanResult.Success, fs.WriteFile(path, appended, out n, -1, h));
+                Assert.Equal(appended.Length, n);
+                expected = [.. expected, .. appended];
+                // Ordinary close (no extra explicit fsync) publishes the next verified generation.
+                fs.Cleanup(path, h);
+                fs.CloseFile(path, h);
+                Assert.False(fs.HasCloseFailure);
+
+                var read = new CallbackInfo();
+                Assert.Equal(DokanResult.Success, fs.CreateFile(path.ToUpperInvariant(), DokanFileAccess.GenericRead,
+                    FileShare.Read, FileMode.Open, FileOptions.None, FileAttributes.Normal, read));
+                Assert.Equal(DokanResult.SharingViolation, fs.CreateFile(path, access, FileShare.None,
+                    FileMode.Open, FileOptions.None, FileAttributes.Normal, new CallbackInfo()));
+                var observed = new byte[expected.Length];
+                Assert.Equal(DokanResult.Success, fs.ReadFile(path, observed, out int bytes, 0, read));
+                Assert.Equal(expected.Length, bytes);
+                Assert.Equal(SHA256.HashData(expected), SHA256.HashData(observed));
+                fs.Cleanup(path, read);
+
+                var move = new CallbackInfo();
+                Assert.Equal(DokanResult.Success, fs.CreateFile(path, DokanFileAccess.Delete, FileShare.None,
+                    FileMode.Open, FileOptions.None, FileAttributes.Normal, move));
+                Assert.Equal(DokanResult.Success, fs.MoveFile(path, renamed, false, move));
+                fs.Cleanup(renamed, move);
+                Assert.Equal(DokanResult.FileNotFound, fs.GetFileInformation(path, out _, new CallbackInfo()));
+
+                // An independent initial file and a revoked or completed delete.
+                var temporary = new CallbackInfo();
+                Assert.Equal(DokanResult.Success, fs.CreateFile(temp, access, FileShare.None,
+                    FileMode.CreateNew, FileOptions.None, FileAttributes.Normal, temporary));
+                Assert.Equal(DokanResult.Success, fs.WriteFile(temp, [0x31, 0x23], out n, 0, temporary));
+                fs.Cleanup(temp, temporary);
+                Assert.False(fs.HasCloseFailure);
+                // A common editor's atomic temporary-file replacement must
+                // keep the source bytes and retire the exact previous target.
+                string replaceTarget = Path.Combine(nested, "replace-target.bin");
+                var oldTarget = new CallbackInfo();
+                Assert.Equal(DokanResult.Success, fs.CreateFile(replaceTarget, access, FileShare.None,
+                    FileMode.CreateNew, FileOptions.None, FileAttributes.Normal, oldTarget));
+                Assert.Equal(DokanResult.Success, fs.WriteFile(replaceTarget, [0x22], out n, 0, oldTarget));
+                fs.Cleanup(replaceTarget, oldTarget);
+                Assert.False(fs.HasCloseFailure);
+                var replace = new CallbackInfo();
+                Assert.Equal(DokanResult.Success, fs.CreateFile(temp, DokanFileAccess.Delete, FileShare.None,
+                    FileMode.Open, FileOptions.None, FileAttributes.Normal, replace));
+                Assert.Equal(DokanResult.Success, fs.MoveFile(temp, replaceTarget, true, replace));
+                fs.Cleanup(replaceTarget, replace);
+                Assert.Equal(DokanResult.FileNotFound, fs.GetFileInformation(temp, out _, new CallbackInfo()));
+                var replaced = new CallbackInfo();
+                Assert.Equal(DokanResult.Success, fs.CreateFile(replaceTarget, DokanFileAccess.GenericRead, FileShare.Read,
+                    FileMode.Open, FileOptions.None, FileAttributes.Normal, replaced));
+                byte[] replacementBytes = new byte[2];
+                Assert.Equal(DokanResult.Success, fs.ReadFile(replaceTarget, replacementBytes, out int replacedCount, 0, replaced));
+                Assert.Equal(2, replacedCount);
+                Assert.Equal(new byte[] { 0x31, 0x23 }, replacementBytes);
+                fs.Cleanup(replaceTarget, replaced);
+                Console.WriteLine("V8_DOKAN_NORMAL_MANAGED_ATOMIC_REPLACE_VERIFIED");
+                var remove = new CallbackInfo();
+                Assert.Equal(DokanResult.Success, fs.CreateFile(replaceTarget, DokanFileAccess.Delete, FileShare.None,
+                    FileMode.Open, FileOptions.None, FileAttributes.Normal, remove));
+                Assert.Equal(DokanResult.Success, fs.DeleteFile(replaceTarget, remove));
+                fs.Cleanup(replaceTarget, remove); // caller did not set DeletePending
+                Assert.Equal(DokanResult.Success, fs.GetFileInformation(replaceTarget, out _, new CallbackInfo()));
+                var confirmed = new CallbackInfo();
+                Assert.Equal(DokanResult.Success, fs.CreateFile(replaceTarget, DokanFileAccess.Delete, FileShare.None,
+                    FileMode.Open, FileOptions.None, FileAttributes.Normal, confirmed));
+                Assert.Equal(DokanResult.Success, fs.DeleteFile(replaceTarget, confirmed));
+                confirmed.DeletePending = true;
+                fs.Cleanup(replaceTarget, confirmed);
+                Assert.False(fs.HasCloseFailure);
+                Assert.Equal(DokanResult.FileNotFound, fs.GetFileInformation(replaceTarget, out _, new CallbackInfo()));
+                var after = Assert.IsType<V8OwnerWriterInitialCapacity>(await client.ReadNormalWriterInitialCapacityAsync(scope, volume, lifecycle.Token));
+                Assert.Equal(1, after.AvailableInitialRoots); // replacement/unlink does not credit retained drafts
+                Assert.Equal(DokanResult.Success, fs.GetDiskFreeSpace(out free, out capacityTotal, out totalFree, new CallbackInfo()));
+                Assert.Equal(after.AvailablePlainBytes, free);
+                Assert.Equal(after.TotalPlainBytes, capacityTotal);
+                Assert.Equal(free, totalFree);
+                Console.WriteLine($"V8_DOKAN_INITIAL_CAPACITY_RETAINED_NO_CREDIT TOTAL={capacityTotal} FREE={free}");
+                Console.WriteLine($"V8_DOKAN_NORMAL_MANAGED_RANDOM_CREATE_APPEND_RENAME_DELETE_SHA BYTES={bytes} SHA={Convert.ToHexString(SHA256.HashData(observed))}");
+                // A vanished handle without Cleanup must discard the unflushed
+                // edit, latch a status for UI, and stop later writes. Restart
+                // verification below must still return the confirmed bytes.
+                var lost = new CallbackInfo();
+                Assert.Equal(DokanResult.Success, fs.CreateFile(renamed, access, FileShare.None,
+                    FileMode.Open, FileOptions.None, FileAttributes.Normal, lost));
+                Assert.Equal(DokanResult.Success, fs.WriteFile(renamed, [0x7e], out int unsaved, 0, lost));
+                Assert.Equal(1, unsaved);
+                fs.CloseFile(renamed, lost);
+                Assert.True(fs.HasCloseFailure);
+                Assert.True(fs.CloseFailure.IsCompletedSuccessfully);
+                Console.WriteLine("V8_DOKAN_CLOSE_FAILURE_SIGNAL_NO_PUBLISH");
+                }
+                fs.Dispose();
+                }
+                await writing.StopAsync();
+            }
+
+            // Restart the ordinary fixture without write endpoints, use the existing
+            // signed read-only callback path, and verify every byte again.
+            await using var reopened = BuildHttps(writes: false);
+            await reopened.StartAsync();
+            using var readerClient = await LoginOwnerAsync(reopened);
+            var readerScope = readerClient.BindOwnerVolumes(Assert.IsType<V8OwnSigningIdentity>(await readerClient.GetOwnAsync()), deployment, ownerPin);
+            var readerVolume = Assert.IsType<V8OwnOwnerVolume>(await readerClient.ReadOwnOwnerVolumeAsync(readerScope, volume));
+            using var readOnly = await V8DokanReadOnlyFileSystem.OpenAsync(readerClient, readerScope, readerVolume,
+                enrollment.Card, volumePass, lifecycle.Token);
+            var final = new CallbackInfo();
+            Assert.Equal(DokanResult.Success, readOnly.CreateFile(renamed, DokanFileAccess.GenericRead,
+                FileShare.Read, FileMode.Open, FileOptions.None, FileAttributes.Normal, final));
+            var finalBytes = new byte[expected.Length];
+            Assert.Equal(DokanResult.Success, readOnly.ReadFile(renamed, finalBytes, out int total, 0, final));
+            Assert.Equal(expected.Length, total);
+            Assert.Equal(SHA256.HashData(expected), SHA256.HashData(finalBytes));
+            readOnly.Cleanup(renamed, final);
+            Console.WriteLine($"V8_DOKAN_NORMAL_{(nativeGui ? "GUI" : nativeDokan ? "NATIVE" : "MANAGED")}_RESTART_SHA BYTES={total} SHA={Convert.ToHexString(SHA256.HashData(finalBytes))}");
+            await reopened.StopAsync();
+        }
+
+        async Task<byte[]> UseGuiAsync(CistaNasV8SigningIdentityClient client, V8OwnSigningIdentity identity,
+            byte[] expected, byte[] body)
+        {
+            // Only an unused T-Z drive that the actual native service mounted.
+            var occupied = DriveInfo.GetDrives().Select(d => d.Name[..1]).ToHashSet(StringComparer.OrdinalIgnoreCase);
+            string letter = Enumerable.Range('T', 'Z' - 'T' + 1).Reverse()
+                .Select(c => ((char)c).ToString()).First(c => !occupied.Contains(c));
+            string mount = letter + @":\";
+            using var uiDone = new CancellationTokenSource();
+            using var guiLogin = CancellationTokenSource.CreateLinkedTokenSource(lifecycle.Token);
+            var ready = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var ui = new Thread(() =>
+            {
+                try
+                {
+                    AppBuilder.Configure<WriterFixtureApplication>().UsePlatformDetect().SetupWithoutStarting();
+                    ready.TrySetResult();
+                    Dispatcher.UIThread.MainLoop(uiDone.Token);
+                }
+                catch (Exception error) { ready.TrySetException(error); }
+            }) { IsBackground = true };
+            ui.SetApartmentState(ApartmentState.STA);
+            ui.Start();
+            V8OwnerVolumesWindow? window = null;
+            try
+            {
+                await ready.Task.WaitAsync(TimeSpan.FromSeconds(20), lifecycle.Token);
+                window = await Dispatcher.UIThread.InvokeAsync(() =>
+                {
+                    var view = new V8OwnerVolumesWindow(new DesktopV8ReceiverSession(client, identity, guiLogin.Token));
+                    view.Show();
+                    view.FindControl<TextBox>("Deployment")!.Text = deployment.ToString("D");
+                    view.FindControl<TextBox>("Fingerprint")!.Text = ownerPin.Fingerprint;
+                    Click(view, "Verify");
+                    return view;
+                });
+                await WaitUiAsync("volume list", () => window.FindControl<ListBox>("VolumeIds")!.ItemsSource?
+                    .Cast<object>().Contains(volume) == true);
+                async Task AttachAsync()
+                {
+                    await Dispatcher.UIThread.InvokeAsync(() =>
+                    {
+                        window.FindControl<ListBox>("VolumeIds")!.SelectedItem = volume;
+                        window.FindControl<TextBox>("DriveLetter")!.Text = letter + ":";
+                        var password = window.FindControl<TextBox>("DriveVolumePassword")!;
+                        var communication = window.FindControl<TextBox>("DriveCommunicationPassword")!;
+                        Assert.True(communication.IsVisible);
+                        Assert.Equal('*', password.PasswordChar);
+                        Assert.Equal('*', communication.PasswordChar);
+                        password.Text = Encoding.UTF8.GetString(volumePass);
+                        communication.Text = Encoding.UTF8.GetString(phrase);
+                        Assert.Equal("読み書きドライブを開く", window.FindControl<Button>("MountDrive")!.Content);
+                        Click(window, "MountDrive");
+                        Assert.True(string.IsNullOrEmpty(password.Text));
+                        Assert.True(string.IsNullOrEmpty(communication.Text));
+                    });
+                    await WaitUiAsync("Dokan writable attach", () =>
+                        window.FindControl<SelectableTextBlock>("DriveMountStatus")!.Text?.StartsWith("読み書き:", StringComparison.Ordinal) == true);
+                    Assert.Equal("CistaNAS V8", new DriveInfo(letter).VolumeLabel);
+                }
+                await AttachAsync();
+                string folder = Path.Combine(mount, @"Documents\Work");
+                Directory.CreateDirectory(folder);
+                string file = Path.Combine(folder, "large.bin");
+                using (var stream = new FileStream(file, FileMode.CreateNew, System.IO.FileAccess.ReadWrite, FileShare.None))
+                {
+                    stream.SetLength(expected.Length);
+                    stream.Position = 1024 * 1024 - 3;
+                    stream.Write(body);
+                    stream.Flush(flushToDisk: true);
+                    byte[] patch = [0x65, 0x12, 0x29, 0x41];
+                    patch.CopyTo(expected, 4 * 1024 * 1024 - 1);
+                    stream.Position = 4 * 1024 * 1024 - 1;
+                    stream.Write(patch);
+                    stream.SetLength(expected.Length - 7);
+                    stream.SetLength(expected.Length);
+                    stream.Position = stream.Length;
+                    byte[] append = [0x70, 0x33, 0x17];
+                    stream.Write(append);
+                    expected = [.. expected, .. append];
+                }
+                string destination = Path.Combine(folder, "Renamed.bin");
+                File.Move(file, destination);
+                string temp = Path.Combine(folder, "temp.bin"), replace = Path.Combine(folder, "replacement.bin");
+                File.WriteAllBytes(temp, [0x31, 0x23]);
+                File.WriteAllBytes(replace, [0x22]);
+                File.Move(temp, replace, overwrite: true);
+                Assert.Equal(new byte[] { 0x31, 0x23 }, File.ReadAllBytes(replace));
+                File.Delete(replace);
+                Assert.False(File.Exists(temp));
+                Assert.False(File.Exists(replace));
+                using (var live = File.OpenRead(destination))
+                {
+                    Assert.Equal(SHA256.HashData(expected), await SHA256.HashDataAsync(live, lifecycle.Token));
+                    // An active file must not be silently discarded by explicit
+                    // GUI detach. Close it and retry the ordinary user action.
+                    await Dispatcher.UIThread.InvokeAsync(() => Click(window, "UnmountDrive"));
+                    await WaitUiAsync("busy unmount refused", () =>
+                        window.FindControl<SelectableTextBlock>("DriveMountStatus")!.Text == "解除未確認");
+                    Assert.True(Directory.Exists(mount));
+                }
+                await Dispatcher.UIThread.InvokeAsync(() => Click(window, "UnmountDrive"));
+                await WaitUiAsync("explicit detach", () =>
+                    window.FindControl<SelectableTextBlock>("DriveMountStatus")!.Text == "解除処理を終了しました。");
+                Assert.False(Directory.Exists(mount));
+                Console.WriteLine("V8_DOKAN_GUI_EXPLICIT_DETACH");
+                await AttachAsync();
+                Assert.Equal(SHA256.HashData(expected), SHA256.HashData(File.ReadAllBytes(destination)));
+                Assert.Equal(expected.Length, new FileInfo(destination).Length);
+                Console.WriteLine($"V8_DOKAN_GUI_NATIVE_REMOUNT_SHA BYTES={expected.Length} SHA={Convert.ToHexString(SHA256.HashData(expected))}");
+                guiLogin.Cancel();
+                await WaitUiAsync("logout closes owner window", () => !window.IsVisible);
+                using (var gone = new CancellationTokenSource(TimeSpan.FromSeconds(30)))
+                    while (Directory.Exists(mount)) await Task.Delay(100, gone.Token);
+                Console.WriteLine("V8_DOKAN_GUI_NATIVE_LOGOUT_DETACH");
+                return expected;
+            }
+            finally
+            {
+                try
+                {
+                    guiLogin.Cancel();
+                    if (window is not null)
+                        await Dispatcher.UIThread.InvokeAsync(() => { if (window.IsVisible) window.Close(); });
+                    // Verify the exact test drive was removed; do not manually
+                    // unmount any other volume or recursively delete a mount.
+                    using var gone = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+                    while (Directory.Exists(mount)) await Task.Delay(100, gone.Token);
+                }
+                finally { uiDone.Cancel(); }
+            }
+
+            async Task WaitUiAsync(string step, Func<bool> predicate)
+            {
+                using var timeout = CancellationTokenSource.CreateLinkedTokenSource(lifecycle.Token);
+                timeout.CancelAfter(TimeSpan.FromSeconds(60));
+                try
+                {
+                    while (!await Dispatcher.UIThread.InvokeAsync(predicate)) await Task.Delay(25, timeout.Token);
+                }
+                catch (OperationCanceledException) when (!lifecycle.IsCancellationRequested)
+                {
+                    var status = await Dispatcher.UIThread.InvokeAsync(() => window?.FindControl<TextBlock>("Status")?.Text);
+                    throw new TimeoutException($"Windows GUI {step}: {status}");
+                }
+            }
+            static void Click(Window view, string name)
+            {
+                var button = view.FindControl<Button>(name)!;
+                Assert.True(button.IsEffectivelyEnabled);
+                button.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            }
+        }
+
+        async Task<CistaNasV8SigningIdentityClient> LoginOwnerAsync(WebApplication host, bool normalWriter = false)
         {
             var endpoint = new Uri(Assert.Single(host.Services.GetRequiredService<IServer>().Features
                 .Get<IServerAddressesFeature>()!.Addresses));
+            if (normalWriter) endpoint = new UriBuilder(endpoint) { Host = "localhost" }.Uri;
             using var http = new HttpClient(PinFixture()) { BaseAddress = endpoint };
             using var response = await http.PostAsJsonAsync("/api/v1/auth/login", new LoginRequest(owner, pw));
             response.EnsureSuccessStatusCode();
@@ -300,12 +747,12 @@ public sealed class V8DokanManagedReadOnlyTests
                 peer is not null && (errors & ~SslPolicyErrors.RemoteCertificateChainErrors) == SslPolicyErrors.None
                 && CryptographicOperations.FixedTimeEquals(peer.GetCertHash(HashAlgorithmName.SHA256), cert.GetCertHash(HashAlgorithmName.SHA256))
         };
-        WebApplication BuildHttps(bool writes, bool createNamed = false, V8PinnedReadScope? sequentialTarget = null)
+        WebApplication BuildHttps(bool writes, bool createNamed = false, V8PinnedReadScope? sequentialTarget = null, bool normalWriter = false)
         {
             const string issuer = "sequential-commit-fixture";
             const string audience = "sequential-commit-loopback-client";
             var builder = WebApplication.CreateBuilder(new WebApplicationOptions { Args = [] });
-            builder.Configuration["AllowedHosts"] = "127.0.0.1";
+            builder.Configuration["AllowedHosts"] = normalWriter ? "localhost" : "127.0.0.1";
             builder.WebHost.ConfigureKestrel(o =>
             {
                 o.Limits.MaxRequestBodySize = 2L * 1024 * 1024;
@@ -320,7 +767,7 @@ public sealed class V8DokanManagedReadOnlyTests
             options.V8.DeploymentId = deployment;
             options.Jwt.Issuer = issuer;
             options.Jwt.Audience = audience;
-            options.Jwt.AccessTokenMinutes = 5;
+            options.Jwt.AccessTokenMinutes = normalWriter ? 20 : 5;
             options.V8.EnrollmentEnabled = true;
             options.V8.ReceiverSlotManagementEnabled = true;
             builder.Services.AddSingleton(Microsoft.Extensions.Options.Options.Create(options));
@@ -348,6 +795,7 @@ public sealed class V8DokanManagedReadOnlyTests
             {
                 o.AddPolicy("api", _ => RateLimitPartition.GetNoLimiter("fixture"));
                 o.AddPolicy("auth", _ => RateLimitPartition.GetNoLimiter("fixture-auth"));
+                o.AddPolicy("v8-transfer", _ => RateLimitPartition.GetNoLimiter("isolated-fixture-transfer"));
             });
             var app = builder.Build();
             app.UseRouting();
@@ -355,9 +803,10 @@ public sealed class V8DokanManagedReadOnlyTests
             app.UseAuthorization();
             app.UseRateLimiter();
             app.MapCistaNasApi(app.MapGroup("/api/v1"));
-            app.MapV8SigningIdentity(deployment);
-            app.MapV8OwnerVolumes(deployment);
-            app.MapV8ReceiverSlots(deployment);
+            var drain = new V8SequentialWriterDrain();
+            app.MapV8SigningIdentity(deployment, readOnly: normalWriter, writerDrain: drain, normalResolvedWriter: normalWriter);
+            app.MapV8OwnerVolumes(deployment, readOnly: normalWriter, writerDrain: drain, normalResolvedWriter: normalWriter);
+            app.MapV8ReceiverSlots(deployment, readOnly: normalWriter);
             app.MapV8NamespaceReads(deployment, storage);
             app.MapV8PinnedFileReads(deployment, storage);
             if (createNamed) app.MapV8NamedAdmittedFileWrites(deployment, storage);
@@ -368,6 +817,29 @@ public sealed class V8DokanManagedReadOnlyTests
                         .UseSqlite($"Data Source={dbPath};Pooling=False",
                             sqlite => sqlite.MigrationsAssembly("CistaNAS.Web.Migrations.Sqlite")).Options),
                     storage, explicitlyEnabled: true);
+            if (normalWriter)
+            {
+                AppDbContext Open() => new(new DbContextOptionsBuilder<AppDbContext>()
+                    .UseSqlite($"Data Source={dbPath};Pooling=False",
+                        sqlite => sqlite.MigrationsAssembly("CistaNAS.Web.Migrations.Sqlite")).Options);
+                app.MapV8NamedAdmittedFileWrites(deployment, storage, drain);
+                app.MapV8NamedChildAdmittedFileWrites(deployment, storage, drain);
+                app.MapV8NamedDeeperAdmittedFileWrites(deployment, storage, drain);
+                app.MapV8NamedNestedAdmittedFileWrites(deployment, storage, drain);
+                app.MapV8NamespaceDirectories(deployment, drain);
+                app.MapV8NamespaceChildDirectories(deployment, drain);
+                app.MapV8NamespaceNestedDirectories(deployment, drain);
+                app.MapV8NamespaceRenames(deployment, drain);
+                app.MapV8NamespaceUnlinks(deployment, drain);
+                app.MapV8NamespaceFileMoves(deployment, drain);
+                app.MapV8NamespaceFileUnlinks(deployment, drain);
+                app.MapV8NamespaceFileReplacements(deployment, drain);
+                app.MapV8DirectoryMutations(deployment, drain);
+                app.MapNormalWriterInitialCapacity(deployment, Open, storage, drain, normalTransport: true);
+                app.MapNormalResolvedSequentialStreams(deployment, Open, storage, explicitlyEnabled: true, writerDrain: drain,
+                    writeLimits: V8NormalLocalWriteServing.SequentialLimits, initialOverlayLimits: V8NormalLocalWriteServing.InitialOverlayLimits);
+                app.MapNormalResolvedDifferentialReplacement(deployment, Open, storage, explicitlyEnabled: true, writerDrain: drain);
+            }
             return app;
         }
 
@@ -409,6 +881,7 @@ public sealed class V8DokanManagedReadOnlyTests
         var request = new CertificateRequest("CN=127.0.0.1", key, HashAlgorithmName.SHA256, RSASignaturePadding.Pkcs1);
         var names = new SubjectAlternativeNameBuilder();
         names.AddIpAddress(IPAddress.Loopback);
+        names.AddDnsName("localhost");
         request.CertificateExtensions.Add(names.Build());
         request.CertificateExtensions.Add(new X509BasicConstraintsExtension(false, false, 0, true));
         request.CertificateExtensions.Add(new X509KeyUsageExtension(X509KeyUsageFlags.DigitalSignature, true));

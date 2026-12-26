@@ -26,6 +26,8 @@ public partial class V8OwnerVolumesWindow : Window
     private bool _busy;
     private readonly MountService _v8Drives = new();
     private string? _mountedV8Key;
+    private V8DriveObservation? _driveObservation;
+    private bool _driveClosing;
     private CancellationTokenSource? _linuxStop;
 
     public V8OwnerVolumesWindow()
@@ -39,10 +41,49 @@ public partial class V8OwnerVolumesWindow : Window
         session.Lifetime.ThrowIfCancellationRequested();
         _session = session;
         LinuxMountActions.IsVisible = session.LinuxMount is not null;
-        DriveActions.IsVisible = MountService.SupportsDriveMount && (session.Client.IsNumericLoopbackSession || session.Client.IsVerifiedNormalReadOnlySession);
+        if (session.LinuxMount is { IsWritable: true })
+        {
+            LinuxMountModeDescription.Text = "Linux V8: 検証済みHTTPS・読み書き（明示的にマウントした所有ボリュームのみ）";
+            LinuxMountCommunication.IsVisible = true;
+            MountLinux.Content = "読み書きでマウント";
+        }
+        bool writableDrive = session.Client.IsVerifiedNormalWriterSession || session.Client.IsVerifiedNormalLocalWriterSession;
+        DriveActions.IsVisible = MountService.SupportsDriveMount && (writableDrive || session.Client.IsNumericLoopbackSession
+            || session.Client.IsVerifiedNormalReadOnlySession);
+        if (DriveActions.IsVisible && writableDrive)
+        {
+            DriveModeDescription.Text = "検証済みV8の読み書きドライブです。表示容量は新規ファイル予約枠の目安で、物理ディスク空き容量ではありません。解除前に開いているファイルを閉じてください。ログアウト時の未確定編集は公開しません。";
+            DriveCommunicationPassword.IsVisible = true;
+            MountDrive.Content = "読み書きドライブを開く";
+        }
         _linked = CancellationTokenSource.CreateLinkedTokenSource(_stop, session.Lifetime);
         _stop = _linked.Token;
         _logout = session.Lifetime.Register(() => Dispatcher.UIThread.Post(() => { if (IsVisible) Close(); }));
+    }
+
+    protected override void OnClosing(WindowClosingEventArgs e)
+    {
+        // Explicit window close waits for a clean writable detach. Logout
+        // cancels the session and forces discard of unconfirmed drafts instead.
+        if (_driveObservation is not null && _mountedV8Key is not null && !_stop.IsCancellationRequested)
+        {
+            e.Cancel = true;
+            if (!_driveClosing && !_busy) _ = CloseAfterWritableDriveAsync();
+        }
+        base.OnClosing(e);
+    }
+
+    private async Task CloseAfterWritableDriveAsync()
+    {
+        _driveClosing = true;
+        try
+        {
+            await Run(async () =>
+            {
+                if (await UnmountSelectedDriveAsync()) Close();
+            });
+        }
+        finally { _driveClosing = false; }
     }
 
     protected override void OnClosed(EventArgs e)
@@ -53,7 +94,9 @@ public partial class V8OwnerVolumesWindow : Window
         _cursor = null;
         ClearPasswords();
         DriveVolumePassword.Text = "";
+        DriveCommunicationPassword.Text = "";
         LinuxMountPassword.Text = "";
+        LinuxMountCommunication.Text = "";
         _ = UnmountOnCloseAsync();
         VolumeIds.ItemsSource = null;
         Fingerprint.Text = Deployment.Text = Prepared.Text = Status.Text = "";
@@ -196,50 +239,106 @@ public partial class V8OwnerVolumesWindow : Window
             || session.State.Enrollment is not { } enrolled || VolumeIds.SelectedItem is not Guid id
             || _pending is not null || _mountedV8Key is not null) return;
         string letter = (DriveLetter.Text ?? "").Trim().ToUpperInvariant();
+        bool writable = session.Client.IsVerifiedNormalWriterSession || session.Client.IsVerifiedNormalLocalWriterSession;
         byte[] password = Utf8.GetBytes(DriveVolumePassword.Text ?? "");
+        byte[] communication = writable ? Utf8.GetBytes(DriveCommunicationPassword.Text ?? "") : [];
         DriveVolumePassword.Text = "";
+        DriveCommunicationPassword.Text = "";
         string key = $"v8-owner/{owner.DeploymentId:D}/{id:D}";
         try
         {
-            if (letter.Length != 2 || letter[0] is < 'A' or > 'Z' || letter[1] != ':' || password.Length == 0)
+            if (letter.Length != 2 || letter[0] is < 'A' or > 'Z' || letter[1] != ':' || password.Length == 0
+                || writable && communication.Length == 0)
             {
-                Status.Text = "空きドライブ文字（例: X:）とボリュームパスワードを入力してください。";
+                Status.Text = writable ? "空きドライブ文字とボリューム、通信署名パスワードを入力してください。"
+                    : "空きドライブ文字（例: X:）とボリュームパスワードを入力してください。";
                 return;
             }
             var volume = await session.Client.ReadOwnOwnerVolumeAsync(owner, id, _stop);
             if (volume is null) { Status.Text = "選んだボリュームを確認できません。"; return; }
             DriveMountStatus.Text = $"準備中: {letter}";
-            await _v8Drives.MountV8OwnerReadOnlyAsync(key, letter, session.Client, owner, volume,
-                enrolled.Card, password, _stop);
+            V8DriveObservation? observation = null;
+            if (writable)
+                observation = await _v8Drives.MountV8OwnerWritableAsync(key, letter, session.Client, session.State,
+                    owner, volume, enrolled.Card, password, communication, _stop);
+            else
+                await _v8Drives.MountV8OwnerReadOnlyAsync(key, letter, session.Client, owner, volume,
+                    enrolled.Card, password, _stop);
             _stop.ThrowIfCancellationRequested();
             _mountedV8Key = key;
-            Status.Text = $"{letter} に読み取り専用でマウントしました。この画面を閉じると解除されます。";
-            DriveMountStatus.Text = $"読み取り専用: {letter}\nボリューム: {id:D}";
+            _driveObservation = observation;
+            string mode = writable ? "読み書き" : "読み取り専用";
+            Status.Text = $"{letter} に{mode}でマウントしました。この画面を閉じると解除されます。";
+            DriveMountStatus.Text = $"{mode}: {letter}\nボリューム: {id:D}";
             SetDraftState();
+            if (observation is not null) _ = WatchWritableDriveAsync(observation);
         }
         catch (Exception) when (!_stop.IsCancellationRequested)
         {
-            Status.Text = "読み取り専用ドライブを開始できません。空きドライブ文字、Dokan、ローカル接続を確認してください。";
+            Status.Text = writable ? "読み書きドライブを開始できません。空きドライブ、Dokan、HTTPS接続、書き込み対応を確認してください。"
+                : "読み取り専用ドライブを開始できません。空きドライブ文字、Dokan、ローカル接続を確認してください。";
             DriveMountStatus.Text = "ドライブの状態を確認できません。";
         }
-        finally { CryptographicOperations.ZeroMemory(password); }
+        finally
+        {
+            CryptographicOperations.ZeroMemory(password);
+            CryptographicOperations.ZeroMemory(communication);
+        }
     });
 
     private async void UnmountDriveClick(object? sender, RoutedEventArgs e) => await Run(async () =>
     {
-        if (_mountedV8Key is not { } key) return;
+        await UnmountSelectedDriveAsync();
+    });
+
+    private async Task<bool> UnmountSelectedDriveAsync()
+    {
+        if (_mountedV8Key is not { } key) return true;
+        var observation = _driveObservation;
         DriveMountStatus.Text = "解除中…";
         try { await _v8Drives.UnmountAsync(key); }
-        catch
+        catch (Exception) when (!_stop.IsCancellationRequested)
         {
-            if (!_stop.IsCancellationRequested) DriveMountStatus.Text = "ドライブの解除を確認できません。";
-            throw;
+            Status.Text = "ドライブの解除を確認できません。開いているファイルやフォルダを閉じて再試行してください。";
+            DriveMountStatus.Text = "解除未確認";
+            return false;
         }
-        _mountedV8Key = null;
-        SetDraftState();
-        Status.Text = "ドライブのマウントを解除しました。";
-        DriveMountStatus.Text = "解除処理を終了しました。";
-    });
+        bool uncertain = observation is not null && await observation.Closed;
+        if (_driveObservation == observation && _mountedV8Key == key)
+        {
+            _mountedV8Key = null;
+            _driveObservation = null;
+            SetDraftState();
+        }
+        Status.Text = uncertain ? "ドライブを解除しましたが、保存結果を確認できない操作があります。ファイルを再確認してください。"
+            : "ドライブのマウントを解除しました。";
+        DriveMountStatus.Text = uncertain ? "解除済み・保存結果未確認" : "解除処理を終了しました。";
+        return !uncertain;
+    }
+
+    private async Task WatchWritableDriveAsync(V8DriveObservation observation)
+    {
+        try
+        {
+            if (await Task.WhenAny(observation.Closed, observation.CloseFailure).WaitAsync(_stop) == observation.CloseFailure
+                && !observation.Closed.IsCompleted && _driveObservation == observation && !_stop.IsCancellationRequested)
+            {
+                Status.Text = "保存結果を確認できない操作があります。追加の書き込みを停止しました。ファイルを閉じて解除してください。";
+                DriveMountStatus.Text = "保存結果未確認・解除待ち";
+            }
+            bool uncertain = await observation.Closed.WaitAsync(_stop);
+            if (ReferenceEquals(_driveObservation, observation) && !_stop.IsCancellationRequested)
+            {
+                _mountedV8Key = null;
+                _driveObservation = null;
+                SetDraftState();
+                Status.Text = uncertain ? "ドライブを解除しましたが、保存結果を確認できない操作があります。ファイルを再確認してください。"
+                    : "ドライブのマウントを解除しました。";
+                DriveMountStatus.Text = uncertain ? "解除済み・保存結果未確認" : "解除処理を終了しました。";
+            }
+        }
+        catch (OperationCanceledException) when (_stop.IsCancellationRequested) { }
+    }
 
     private async void PickLinuxMountFolderClick(object? sender, RoutedEventArgs e) => await Run(async () =>
     {
@@ -282,18 +381,25 @@ public partial class V8OwnerVolumesWindow : Window
             || _pending is not null || VolumeIds.SelectedItem is not Guid volume) return;
         // Preserve the literal local path: trailing spaces are valid in Linux directory names.
         string folder = LinuxMountFolder.Text ?? "";
+        bool writable = helper.IsWritable;
+        string mode = writable ? "読み書き" : "読み取り専用";
         byte[]? secret = Utf8.GetBytes(LinuxMountPassword.Text ?? "");
+        byte[]? communication = writable ? Utf8.GetBytes(LinuxMountCommunication.Text ?? "") : null;
         LinuxMountPassword.Text = "";
-        if (!Path.IsPathFullyQualified(folder) || secret.Length == 0)
+        LinuxMountCommunication.Text = "";
+        if (!Path.IsPathFullyQualified(folder) || secret.Length == 0 || writable && communication is not { Length: > 0 })
         {
             CryptographicOperations.ZeroMemory(secret);
-            Status.Text = "空の非公開フォルダの絶対パスとボリュームパスワードを入力してください。";
+            if (communication is not null) CryptographicOperations.ZeroMemory(communication);
+            Status.Text = writable
+                ? "空の非公開フォルダ、ボリュームパスワードと通信署名パスワードを入力してください。"
+                : "空の非公開フォルダの絶対パスとボリュームパスワードを入力してください。";
             return;
         }
         using var stop = CancellationTokenSource.CreateLinkedTokenSource(_stop);
         _linuxStop = stop;
         SetDraftState();
-        Status.Text = "読み取り専用マウントを準備しています。";
+        Status.Text = $"{mode}マウントを準備しています。";
         LinuxMountStatus.Text = $"準備中: {folder}";
         try
         {
@@ -308,19 +414,24 @@ public partial class V8OwnerVolumesWindow : Window
                 {
                     if (!ct.IsCancellationRequested && !_stop.IsCancellationRequested)
                     {
-                        Status.Text = "読み取り専用でマウントしました。";
-                        LinuxMountStatus.Text = $"読み取り専用: {folder}\nボリューム: {volume:D}";
+                        Status.Text = $"{mode}でマウントしました。";
+                        LinuxMountStatus.Text = $"{mode}: {folder}\nボリューム: {volume:D}";
                     }
                 });
                 await Task.Delay(Timeout.InfiniteTimeSpan, ct);
-            }, stop.Token);
+            }, stop.Token, writable ? ct =>
+            {
+                ct.ThrowIfCancellationRequested();
+                return ValueTask.FromResult(Interlocked.Exchange(ref communication, null)
+                    ?? throw new InvalidOperationException("One manual communication password is required."));
+            } : null);
             if (!_stop.IsCancellationRequested) LinuxMountStatus.Text = "マウント処理を終了しました。";
         }
         catch (OperationCanceledException) when (stop.IsCancellationRequested)
         {
             if (!_stop.IsCancellationRequested)
             {
-                Status.Text = "読み取り専用マウントを解除しました。";
+                Status.Text = $"{mode}マウントを解除しました。";
                 LinuxMountStatus.Text = "マウント処理を終了しました。";
             }
         }
@@ -328,7 +439,7 @@ public partial class V8OwnerVolumesWindow : Window
         {
             if (!_stop.IsCancellationRequested)
             {
-                Status.Text = "マウントまたは解除を確認できません。フォルダ、localhost、FUSE を確認してください。";
+                Status.Text = "マウントまたは解除を確認できません。フォルダ、HTTPS接続、FUSE を確認してください。";
                 LinuxMountStatus.Text = $"状態を確認できません: {folder}";
             }
             else
@@ -338,6 +449,8 @@ public partial class V8OwnerVolumesWindow : Window
         {
             if (Interlocked.Exchange(ref secret, null) is { } remaining)
                 CryptographicOperations.ZeroMemory(remaining);
+            if (Interlocked.Exchange(ref communication, null) is { } remainingCommunication)
+                CryptographicOperations.ZeroMemory(remainingCommunication);
             _linuxStop = null;
             if (!_stop.IsCancellationRequested) SetDraftState();
         }
@@ -396,9 +509,9 @@ public partial class V8OwnerVolumesWindow : Window
         Commit.IsEnabled = _pending is not null && !controlReadOnly;
         MountDrive.IsEnabled = canSelect && _mountedV8Key is null;
         UnmountDrive.IsEnabled = _mountedV8Key is not null;
-        DriveLetter.IsEnabled = DriveVolumePassword.IsEnabled = _mountedV8Key is null;
+        DriveLetter.IsEnabled = DriveVolumePassword.IsEnabled = DriveCommunicationPassword.IsEnabled = _mountedV8Key is null;
         MountLinux.IsEnabled = canSelect && _linuxStop is null;
         UnmountLinux.IsEnabled = _linuxStop is not null;
-        LinuxMountFolder.IsEnabled = LinuxMountPassword.IsEnabled = PickLinuxMountFolder.IsEnabled = _linuxStop is null;
+        LinuxMountFolder.IsEnabled = LinuxMountPassword.IsEnabled = LinuxMountCommunication.IsEnabled = PickLinuxMountFolder.IsEnabled = _linuxStop is null;
     }
 }

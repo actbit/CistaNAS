@@ -18,6 +18,12 @@ public sealed partial class MountService
         V8ContactIdentityCard card, ReadOnlyMemory<byte> volumePassword, CancellationToken loginLifetime)
         => Unsupported();
 
+    internal Task<V8DriveObservation> MountV8OwnerWritableAsync(string mountKey, string driveLetter,
+        CistaNasV8SigningIdentityClient client, V8OwnSigningIdentity identity, V8OwnerVolumesSession owner,
+        V8OwnOwnerVolume volume, V8ContactIdentityCard card, ReadOnlyMemory<byte> volumePassword,
+        ReadOnlyMemory<byte> communicationPassword, CancellationToken loginLifetime)
+        => Task.FromException<V8DriveObservation>(new PlatformNotSupportedException("このビルドはアプリ内閲覧専用です。"));
+
     public Task UnmountAsync(string volumeName) => Unsupported();
     public Task UnmountAllAsync() => Task.CompletedTask;
     public bool IsMounted(string volumeName) => false;

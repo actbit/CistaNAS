@@ -95,7 +95,7 @@ public sealed partial class CistaNasV8SigningIdentityClient
     internal async Task ConfirmNormalResolvedWriterModeAsync(V8OwnerVolumesSession owner, CancellationToken ct = default)
     {
         RequireOwnerVolumesSession(owner);
-        if (!IsVerifiedNormalWriterSession) throw new InvalidOperationException("Verified normal V8 writer mode was not advertised.");
+        if (!IsVerifiedNormalWriterSession && !IsVerifiedNormalLocalWriterSession) throw new InvalidOperationException("Verified normal V8 writer mode was not advertised.");
         using var deadline = ReceiverDeadline(ct);
         using var request = CreateRequest(HttpMethod.Head, OwnerVolumesPath + "capability");
         using var response = await _http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, deadline.Token);

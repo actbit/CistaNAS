@@ -25,10 +25,13 @@ internal sealed class V8FuseVerifiedOwnerMount(
         bool allowNestedFileCreate = false, bool allowNestedMkdir = false, bool allowFileMove = false, bool allowFileUnlink = false, bool allowDirectoryMutation = false, bool allowFileReplace = false, bool allowInitialOverlayCreate = false, bool resolvedStreams = false)
     {
         bool supported = platform == E2eeFusePlatform.LinuxFuse3 && OperatingSystem.IsLinux()
-            || platform == E2eeFusePlatform.MacFuse && OperatingSystem.IsMacOS() && readOnly;
+            || platform == E2eeFusePlatform.MacFuse && OperatingSystem.IsMacOS() && readOnly
+            || platform == E2eeFusePlatform.WindowsDokan && OperatingSystem.IsWindows() && !readOnly
+                && allowVolumeDifferentialReplacement && resolvedStreams
+                && (client.IsVerifiedNormalWriterSession || client.IsVerifiedNormalLocalWriterSession);
         if (!supported || !confirmedPrivateDirectIo || !Path.IsPathFullyQualified(mountPoint)
             || !loginLifetime.CanBeCanceled)
-            throw new NotSupportedException("An explicitly private Linux mount and live login are required.");
+            throw new NotSupportedException("An explicitly qualified verified mount and live login are required.");
         // The legacy private capability pins a single exact file. The
         // explicit volume-scoped alternative negotiates each verified file at
         // open, never from an unchecked pathname or ordinary read capability.
@@ -51,8 +54,9 @@ internal sealed class V8FuseVerifiedOwnerMount(
             await client.ConfirmNormalResolvedWriterModeAsync(owner, ct);
         }
         var mount = new DirectoryInfo(mountPoint);
-        if (!mount.Exists || mount.LinkTarget is not null || mount.EnumerateFileSystemInfos().Any()
-            || (mount.UnixFileMode & (UnixFileMode.GroupRead | UnixFileMode.GroupWrite | UnixFileMode.GroupExecute
+        if (!mount.Exists || mount.LinkTarget is not null || (mount.Attributes & FileAttributes.ReparsePoint) != 0
+            || mount.EnumerateFileSystemInfos().Any()
+            || platform != E2eeFusePlatform.WindowsDokan && (mount.UnixFileMode & (UnixFileMode.GroupRead | UnixFileMode.GroupWrite | UnixFileMode.GroupExecute
                 | UnixFileMode.OtherRead | UnixFileMode.OtherWrite | UnixFileMode.OtherExecute)) != 0)
             throw new ArgumentException("Mount point must be an empty private directory.", nameof(mountPoint));
         using var starting = CancellationTokenSource.CreateLinkedTokenSource(ct, loginLifetime);

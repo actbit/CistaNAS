@@ -6,6 +6,10 @@ using CistaNAS.Shared.Crypto;
 
 namespace CistaNAS.Client.Services;
 
+// Observation belongs to one exact native writer instance, never a reused
+// mount key. Closed true means data/teardown outcome requires attention.
+internal sealed record V8DriveObservation(Task<bool> Closed, Task CloseFailure);
+
 public sealed partial class MountService
 {
     internal static async Task<E2eeFileSystem> OpenE2eeFileSystemAsync(string volumeName,

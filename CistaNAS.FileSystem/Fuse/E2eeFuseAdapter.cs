@@ -6,6 +6,8 @@ public enum E2eeFusePlatform
 {
     LinuxFuse3,
     MacFuse,
+    // Only the independently verified V8 projection may use this platform; not a legacy FUSE host.
+    WindowsDokan,
 }
 
 /// <summary>FUSE層へ渡すマウントポリシー。allow_otherは明示指定時だけ許可する。</summary>
@@ -276,6 +278,8 @@ public sealed class E2eeFuseAdapter : ILinuxFuseBackend, IAsyncDisposable
             throw new ArgumentException("FUSEマウントポイントは絶対パスで指定してください。", nameof(options));
         if (options.PinOpenFileVersions && !options.ReadOnly)
             throw new ArgumentException("Open-file version pinning requires a read-only mount.", nameof(options));
+        if (options.Platform is not (E2eeFusePlatform.LinuxFuse3 or E2eeFusePlatform.MacFuse))
+            throw new PlatformNotSupportedException("The ordinary FUSE adapter does not support Dokan.");
         if (options.Platform == E2eeFusePlatform.LinuxFuse3 && !OperatingSystem.IsLinux())
             throw new PlatformNotSupportedException("Linux FUSE3マウントはLinux上で実行してください。");
         if (options.Platform == E2eeFusePlatform.MacFuse && !OperatingSystem.IsMacOS())
