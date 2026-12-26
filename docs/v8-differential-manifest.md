@@ -131,3 +131,23 @@ compatible. Current file and manifest limits remain unchanged.
 Remaining work includes larger file/manifest geometry and revision history
 with safe retention, terminal abandonment and capacity reclamation, ordinary
 client mount integration and arbitrary file operations.
+
+### Compact pinned descriptor transport
+
+The existing authenticated owner and recipient pinned-read HTTPS route accepts
+`application/vnd.cistanas.v8-pinned-manifest` for a strict `C8PR` v1 frame. The
+bounded JSON header contains the existing exact scope, encrypted metadata and
+DEK record; the remaining ordered fixed-width 40-byte rows carry revision,
+ciphertext length and SHA-256 (ordinal is implicit). Header and record count
+are explicit, limited to 8 KiB and 65,536 respectively; the exact body length
+is known before parsing, with truncation, trailing data and invalid counts
+rejected. The old JSON response remains available and its 128 KiB client
+bound is unchanged. The compact descriptor is transport, not a new authority:
+the client still verifies the independently authenticated encrypted layout's
+ordered digest, exact generation and geometry before requesting any chunk;
+lengths also must agree with that authenticated geometry. Each chunk route
+still checks current access and exact generation and validates the stored
+object before sending. No file body is stored on disk by the client. The
+existing private writer/retention/geometry limitations are unchanged: a
+multi-GiB *declared* manifest codec test is not proof of multi-GiB storage or
+native write readiness.

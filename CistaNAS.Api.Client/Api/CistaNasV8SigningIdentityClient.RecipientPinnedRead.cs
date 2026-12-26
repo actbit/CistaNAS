@@ -180,13 +180,12 @@ public sealed partial class CistaNasV8SigningIdentityClient
         using var deadline = ReceiverDeadline(linked.Token);
         string path = FormattableString.Invariant(
             $"{ReceiverSlotsPath}/{received.Expected.SlotId:D}/volumes/{file.VolumeId:D}/files/{file.FileId:D}?epoch={file.KeyEpoch}&generation={expected.ContentGeneration}");
-        using var request = CreateRequest(HttpMethod.Get, path);
+        using var request = CreatePinnedDescriptorRequest(path);
         using var response = await _http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead,
             deadline.Token).ConfigureAwait(false);
         if (response.StatusCode != HttpStatusCode.OK || response.Headers.CacheControl?.NoStore != true)
             return false;
-        var wire = await ReadReceiverJsonAsync<V8PinnedDescriptorWire>(response, V8PinnedDescriptorLimit,
-            deadline.Token, V8PinnedDescriptorJson).ConfigureAwait(false);
+        var wire = await ReadPinnedDescriptorAsync(response, deadline.Token).ConfigureAwait(false);
         deadline.Token.ThrowIfCancellationRequested();
         return wire.Scope == expected && wire.EncryptedMetadata is { } encrypted
             && CryptographicOperations.FixedTimeEquals(encrypted, verifiedEncryptedMetadata.Span);
@@ -220,14 +219,13 @@ public sealed partial class CistaNasV8SigningIdentityClient
             using var deadline = ReceiverDeadline(linked.Token);
             var file = expected.File;
             string query = FormattableString.Invariant($"?epoch={file.KeyEpoch}&generation={expected.ContentGeneration}");
-            using var request = CreateRequest(HttpMethod.Get, path + query);
+            using var request = CreatePinnedDescriptorRequest(path + query);
             using var response = await _http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead,
                 deadline.Token).ConfigureAwait(false);
             if (response.StatusCode != HttpStatusCode.OK) throw UnexpectedStatus(response.StatusCode);
             if (response.Headers.CacheControl?.NoStore != true)
                 throw new InvalidDataException("The V8 descriptor response was not marked no-store.");
-            var wire = await ReadReceiverJsonAsync<V8PinnedDescriptorWire>(response, V8PinnedDescriptorLimit,
-                deadline.Token, V8PinnedDescriptorJson).ConfigureAwait(false);
+            var wire = await ReadPinnedDescriptorAsync(response, deadline.Token).ConfigureAwait(false);
             if (wire.Scope != expected || wire.EncryptedMetadata is not { } encrypted
                 || !CryptographicOperations.FixedTimeEquals(encrypted, metadata)
                 || wire.Chunks is not { Length: > 0 } chunks
@@ -238,6 +236,7 @@ public sealed partial class CistaNasV8SigningIdentityClient
             // binds every revision before any body is consumed.
             var descriptor = V8ReadManifestCommitment.OpenVerifiedLayout(expected, encrypted, wire.Dek, groupKey,
                 chunks.Select(c => new V8PinnedChunkMetadata(c.Ordinal, c.Revision, c.CiphertextSha256)).ToArray());
+            ValidatePinnedBodyLengths(descriptor, chunks);
             deadline.Token.ThrowIfCancellationRequested();
             var reader = V8PinnedFileReader.Open(expected, descriptor, groupKey, FetchAsync, loginLifetime, allowAuthenticatedRamCache);
             try
@@ -287,10 +286,40 @@ public sealed partial class CistaNasV8SigningIdentityClient
         finally { CryptographicOperations.ZeroMemory(groupKey); }
     }
 
+    private HttpRequestMessage CreatePinnedDescriptorRequest(string path)
+    {
+        var request = CreateRequest(HttpMethod.Get, path);
+        request.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue(V8CompactPinnedWire.MediaType));
+        return request;
+    }
+
+    private static async Task<V8PinnedDescriptorWire> ReadPinnedDescriptorAsync(HttpResponseMessage response, CancellationToken ct)
+    {
+        if (string.Equals(response.Content.Headers.ContentType?.MediaType, V8CompactPinnedWire.MediaType, StringComparison.OrdinalIgnoreCase))
+        {
+            using var stream = await response.Content.ReadAsStreamAsync(ct).ConfigureAwait(false);
+            var decoded = await V8CompactPinnedWire.ReadAsync(stream, response.Content.Headers.ContentLength, ct).ConfigureAwait(false);
+            return new(decoded.Header.Scope, decoded.Header.EncryptedMetadata, decoded.Header.Dek,
+                decoded.Rows);
+        }
+        // Compatibility with old JSON-only servers; do not relax the old wire bound.
+        return await ReadReceiverJsonAsync<V8PinnedDescriptorWire>(response, V8PinnedDescriptorLimit, ct, V8PinnedDescriptorJson).ConfigureAwait(false);
+    }
+
+    private static void ValidatePinnedBodyLengths(V8AuthenticatedFileReadDescriptor layout, V8CompactPinnedRow[] chunks)
+    {
+        for (int i = 0; i < chunks.Length; i++)
+        {
+            long plaintext = Math.Min(layout.ChunkSize, layout.PlaintextLength - (long)i * layout.ChunkSize);
+            long expected = plaintext + CistaNAS.Shared.Crypto.E2eeCrypto.ChunkOverhead + (i == 0 ? CistaNAS.Shared.Crypto.E2eeCrypto.SaltSize : 0);
+            if (chunks[i].CiphertextLength != expected)
+                throw new InvalidDataException("The V8 manifest ciphertext length disagrees with authenticated geometry.");
+        }
+    }
+
     private static bool HasSingleHeader(HttpResponseMessage response, string header, string expected)
         => response.Headers.TryGetValues(header, out var values) && values.SequenceEqual([expected], StringComparer.Ordinal);
 
     private sealed record V8PinnedDescriptorWire(V8PinnedReadScope Scope, byte[] EncryptedMetadata,
-        V8FileDekRecord Dek, V8PinnedChunkWire[] Chunks);
-    private sealed record V8PinnedChunkWire(int Ordinal, int CiphertextLength, string CiphertextSha256, int Revision = 0);
+        V8FileDekRecord Dek, V8CompactPinnedRow[] Chunks);
 }

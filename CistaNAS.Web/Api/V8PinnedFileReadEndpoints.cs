@@ -119,7 +119,7 @@ internal static class V8PinnedFileReadEndpoints
             if (!ctx.Request.IsHttps) return Results.BadRequest(new { code = "v8_https_required" });
             var account = await V8SigningIdentityEndpoints.ResolveCurrentAccountAsync(users, ctx);
             if (account is null) return Results.Unauthorized();
-            if (scope.KeyEpoch < 1 || generation < 1 || ordinal is < 0 or >= V8DeltaSavePreparation.MaxChunks)
+            if (scope.KeyEpoch < 1 || generation < 1 || ordinal is < 0 or >= V8PinnedFileReader.MaxManifestChunks)
                 return Results.NotFound();
             var ct = ctx.RequestAborted;
 
@@ -139,7 +139,7 @@ internal static class V8PinnedFileReadEndpoints
             if (delta is not null)
             {
                 if (!ordinal.HasValue)
-                    return Results.Ok(new Descriptor(new(scope, generation), delta.Intent.EncryptedMetadata, delta.Intent.Dek,
+                    return RespondDescriptor(ctx, new Descriptor(new(scope, generation), delta.Intent.EncryptedMetadata, delta.Intent.Dek,
                         delta.Objects.Select(c => new ChunkDeclaration(c.Ordinal, c.Length, c.Sha256, c.Revision)).ToArray()));
                 if (ordinal.Value >= delta.Objects.Count) return Results.NotFound();
                 var reference = delta.Objects[ordinal.Value];
@@ -153,7 +153,7 @@ internal static class V8PinnedFileReadEndpoints
             if (sequential is not null)
             {
                 if (!ordinal.HasValue)
-                    return Results.Ok(new Descriptor(new(scope, generation), sequential.EncryptedMetadata, sequential.Dek,
+                    return RespondDescriptor(ctx, new Descriptor(new(scope, generation), sequential.EncryptedMetadata, sequential.Dek,
                         sequential.Objects.Select(c => new ChunkDeclaration(c.Ordinal, c.CiphertextLength,
                             c.CiphertextSha256)).ToArray()));
                 if (ordinal.Value >= sequential.Objects.Count) return Results.NotFound();
@@ -169,7 +169,7 @@ internal static class V8PinnedFileReadEndpoints
             var selected = legacy;
             if (selected?.Manifest is not { } manifest) return Results.NotFound();
             if (!ordinal.HasValue)
-                return Results.Ok(new Descriptor(new(scope, selected.Generation), selected.EncryptedMetadata, selected.Dek,
+                return RespondDescriptor(ctx, new Descriptor(new(scope, selected.Generation), selected.EncryptedMetadata, selected.Dek,
                     manifest.Chunks.Select(c => new ChunkDeclaration(c.Ordinal, c.Length, Convert.ToHexString(c.Sha256))).ToArray()));
 
             if (ordinal.Value >= manifest.Chunks.Length) return Results.NotFound();
@@ -181,4 +181,18 @@ internal static class V8PinnedFileReadEndpoints
             return Results.File(ciphertext, "application/octet-stream");
         }
     }
+
+    private static IResult RespondDescriptor(HttpContext ctx, Descriptor descriptor)
+    {
+        ctx.Response.Headers.Vary = "Accept";
+        // Only explicitly requested compact transport; existing JSON consumers remain compatible.
+        if (!ctx.Request.GetTypedHeaders().Accept.Any(a => a.Quality.GetValueOrDefault(1) > 0
+            && string.Equals(a.MediaType.Value, V8CompactPinnedWire.MediaType, StringComparison.OrdinalIgnoreCase)))
+            return Results.Ok(descriptor);
+        var header = new V8CompactPinnedHeader(descriptor.Scope, descriptor.EncryptedMetadata, descriptor.Dek);
+        return Results.Bytes(V8CompactPinnedWire.Encode(header, descriptor.Chunks.Select(c =>
+            new V8CompactPinnedRow(c.Ordinal, c.CiphertextLength, c.CiphertextSha256, c.Revision)).ToArray()),
+            V8CompactPinnedWire.MediaType);
+    }
+
 }
