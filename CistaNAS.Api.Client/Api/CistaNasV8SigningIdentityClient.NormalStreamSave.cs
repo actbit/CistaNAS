@@ -1,0 +1,246 @@
+using System.Net;
+using System.Security.Cryptography;
+using CistaNAS.Shared.Crypto.V8;
+
+namespace CistaNAS.Client.Api;
+
+public sealed partial class CistaNasV8SigningIdentityClient
+{
+    /// <summary>One explicitly selected normal V8 file transfer. Preparation
+    /// reads authenticated metadata only; it never opens an upload reservation.
+    /// On confirmation the source is streamed forward once. An uncertain final
+    /// response can replay only the already signed final intent, not new bytes.</summary>
+    internal async Task<NormalOwnerStreamDraft> PrepareNormalOwnerStreamAsync(V8OwnerVolumesSession login,
+        V8OwnOwnerVolume volume, V8ContactIdentityCard card, string sourceName, long length,
+        string? replacementPath, V8PinnedReadScope? replacementScope, long minimumCatalogRevision,
+        ReadOnlyMemory<byte> volumePassword, ReadOnlyMemory<byte> communicationPassword,
+        CancellationToken loginLifetime, CancellationToken ct)
+    {
+        RequireOwnerVolumesSession(login);
+        if (!loginLifetime.CanBeCanceled || volume.Scope != GetExpectedOwnerScope(login, volume.Scope.VolumeId)
+            || length < 0 || length > V8SequentialReplacementHttp.MaxSupportedPlainLength
+            || (replacementPath is null) != (replacementScope is null) || communicationPassword.Length is < 1 or > 4096)
+            throw new ArgumentException("One exact live normal V8 owner source is required.");
+        using var linked = CancellationTokenSource.CreateLinkedTokenSource(loginLifetime, ct);
+        var stop = linked.Token;
+        await ConfirmNormalResolvedWriterModeAsync(login, stop).ConfigureAwait(false);
+        byte[] communication = communicationPassword.ToArray();
+        byte[] group = [];
+        try
+        {
+            using (var unlocked = V8OwnerPasswordBootstrap.Open(volume.Scope, volume.PasswordWrap, volumePassword.Span))
+                group = unlocked.Borrow().ToArray();
+            var publicKey = V8CommunicationIdentity.DerivePublicKey(communication, login.SigningSalt,
+                login.SigningDerivationVersion, login.DeploymentId, login.OwnerId);
+            if (!string.Equals(V8SlotSignatures.GetFingerprint(publicKey), login.Pin.Fingerprint, StringComparison.OrdinalIgnoreCase))
+                throw new CryptographicException("The communication password does not match the pinned owner.");
+            var names = await ListVerifiedOwnerNamespaceAsync(login, card, volume.Scope.VolumeId, volume.Scope.KeyEpoch,
+                group, loginLifetime, minimumCatalogRevision, stop).ConfigureAwait(false)
+                ?? throw new InvalidDataException("A current verified owner namespace is required.");
+            Guid operation = Guid.NewGuid();
+            V8AuthenticatedNamespaceRecord? name = null;
+            V8PinnedReadScope target;
+            if (replacementScope is null)
+            {
+                var file = new V8FileDekContext(volume.Scope.DeploymentId, volume.Scope.VolumeId, Guid.NewGuid(), volume.Scope.KeyEpoch);
+                target = new(file, 1);
+                name = V8NamespaceRecords.Seal(sourceName, group,
+                    new(file.DeploymentId, file.VolumeId, Guid.NewGuid(), null, file.FileId, file.KeyEpoch, 1, 1, operation),
+                    login.Pin, communication, login.SigningSalt, login.SigningDerivationVersion);
+                RequireFreeInitialName(names, name);
+                var capacity = await ReadNormalWriterInitialCapacityAsync(login, volume.Scope.VolumeId, stop).ConfigureAwait(false);
+                if (capacity is null || capacity.AvailableInitialRoots < 1 || length > capacity.MaxNewPlainLength)
+                    throw new InvalidDataException("The current new-file reservation budget cannot admit this source.");
+            }
+            else
+            {
+                RequireExistingStreamTarget(names, replacementPath!, replacementScope);
+                if (replacementScope.File.VolumeId != volume.Scope.VolumeId || replacementScope.ContentGeneration < 1
+                    || replacementScope.ContentGeneration >= V8DeltaSavePreparation.MaxGeneration)
+                    throw new InvalidDataException("The exact replacement does not belong to this owner volume.");
+                target = new(replacementScope.File, checked(replacementScope.ContentGeneration + 1));
+            }
+            stop.ThrowIfCancellationRequested();
+            var draft = new NormalOwnerStreamDraft(this, login, volume, card, group, communication, sourceName, length,
+                replacementPath, replacementScope, target, operation, name, names.CatalogRevision, loginLifetime);
+            group = communication = [];
+            return draft;
+        }
+        finally
+        {
+            CryptographicOperations.ZeroMemory(group);
+            CryptographicOperations.ZeroMemory(communication);
+        }
+    }
+
+    private static void RequireFreeInitialName(V8VerifiedNamespace names, V8AuthenticatedNamespaceRecord proposed)
+    {
+        if (names.Entries.Any(e => e.AuthenticatedName is { Mutation.ParentNodeId: null } known
+            && string.Equals(known.NameLookupToken, proposed.NameLookupToken, StringComparison.Ordinal)))
+            throw new InvalidDataException("The selected root name already exists.");
+    }
+
+    private static V8VerifiedNamespaceEntry RequireExistingStreamTarget(V8VerifiedNamespace names,
+        string path, V8PinnedReadScope prior)
+        => names.Entries.SingleOrDefault(e => e.FileScope == prior && e.VerifiedMetadata is not null
+            && e.AuthenticatedName is not null && string.Equals(e.RelativePath, path, StringComparison.Ordinal))
+            ?? throw new InvalidDataException("The selected file or generation has changed. Refresh the verified list.");
+
+    internal sealed class NormalOwnerStreamDraft : IDisposable
+    {
+        private readonly CistaNasV8SigningIdentityClient client;
+        private readonly V8OwnerVolumesSession login;
+        private readonly V8OwnOwnerVolume volume;
+        private readonly V8ContactIdentityCard card;
+        private readonly string? replacementPath;
+        private readonly V8PinnedReadScope? prior;
+        private readonly V8AuthenticatedNamespaceRecord? initialName;
+        private readonly long revision;
+        private readonly CancellationToken lifetime;
+        private byte[]? group;
+        private byte[]? communication;
+        private V8SequentialCommitIntent? sequentialFinal;
+        private V8DeltaIntent? differentialFinal;
+        private int active, started, disposed;
+        internal V8PinnedReadScope Target { get; }
+        internal Guid Operation { get; }
+        internal long Length { get; }
+        internal string SourceName { get; }
+        internal bool CanConfirmFinal => Volatile.Read(ref sequentialFinal) is not null || Volatile.Read(ref differentialFinal) is not null;
+
+        internal NormalOwnerStreamDraft(CistaNasV8SigningIdentityClient client, V8OwnerVolumesSession login,
+            V8OwnOwnerVolume volume, V8ContactIdentityCard card, byte[] group, byte[] communication,
+            string sourceName, long length, string? replacementPath, V8PinnedReadScope? prior, V8PinnedReadScope target,
+            Guid operation, V8AuthenticatedNamespaceRecord? name, long revision, CancellationToken lifetime)
+            => (this.client, this.login, this.volume, this.card, this.group, this.communication, SourceName, Length,
+                this.replacementPath, this.prior, Target, Operation, initialName, this.revision, this.lifetime)
+                = (client, login, volume, card, group, communication, sourceName, length, replacementPath, prior,
+                    target, operation, name, revision, lifetime);
+
+        internal async Task<V8PinnedReadScope> SaveAsync(Stream? source, CancellationToken ct)
+        {
+            ObjectDisposedException.ThrowIf(Volatile.Read(ref disposed) != 0, this);
+            if (Interlocked.Exchange(ref active, 1) != 0) throw new InvalidOperationException("The same transfer is already active.");
+            using var linked = CancellationTokenSource.CreateLinkedTokenSource(lifetime, ct);
+            var stop = linked.Token;
+            try
+            {
+                await client.ConfirmNormalResolvedWriterModeAsync(login, stop).ConfigureAwait(false);
+                if (Volatile.Read(ref sequentialFinal) is { } seq)
+                    return await V8SequentialReplacementHttp.ReplayResolvedStreamFinalAsync(seq, SendSequential, stop).ConfigureAwait(false);
+                if (Volatile.Read(ref differentialFinal) is { } delta)
+                    return await client.ConfirmPrivateDifferentialAsync(login, delta,
+                        V8PrivateDifferentialHttp.ResolvedFilePrefix(Target.File) + "/draft/final-compact", stop,
+                        compact: true, bindDigest: true, resolvedScope: true).ConfigureAwait(false);
+                if (Interlocked.Exchange(ref started, 1) != 0 || source is null || !source.CanRead)
+                    throw new InvalidOperationException("The forward source was already consumed; only an exact prepared final can be retried.");
+                byte[] key = Interlocked.Exchange(ref group, null) ?? throw new ObjectDisposedException(nameof(NormalOwnerStreamDraft));
+                byte[] phrase = Interlocked.Exchange(ref communication, null) ?? [];
+                try
+                {
+                    stop.ThrowIfCancellationRequested();
+                    var names = await client.ListVerifiedOwnerNamespaceAsync(login, card, volume.Scope.VolumeId,
+                        volume.Scope.KeyEpoch, key, lifetime, revision, stop).ConfigureAwait(false)
+                        ?? throw new InvalidDataException("The current verified owner namespace is unavailable.");
+                    var entry = prior is null ? null : RequireExistingStreamTarget(names, replacementPath!, prior);
+                    if (initialName is not null) RequireFreeInitialName(names, initialName);
+                    if (Target.ContentGeneration <= 2)
+                    {
+                        long max;
+                        if (initialName is not null)
+                        {
+                            var capacity = await client.ReadNormalWriterInitialCapacityAsync(login, Target.File.VolumeId, stop).ConfigureAwait(false);
+                            if (capacity is null || capacity.AvailableInitialRoots < 1 || Length > capacity.MaxNewPlainLength)
+                                throw new InvalidDataException("The new-file reservation budget changed.");
+                            max = await client.ReadNormalInitialStreamLengthAsync(login, Target, stop).ConfigureAwait(false);
+                        }
+                        else
+                        {
+                            var cap = await client.ReadPrivateNamedSequentialWriteCapabilityAsync(login, Target.File.VolumeId,
+                                stop, Target.File, initialContinuation: true, resolvedScope: true).ConfigureAwait(false);
+                            if (cap?.Target != Target) throw new InvalidDataException("The initial continuation generation changed.");
+                            max = cap.MaxPlainLength;
+                        }
+                        if (Length > max) throw new InvalidDataException("The source exceeds the scoped streaming length.");
+                        var reservation = new V8SequentialReservation(Target, Operation, Length,
+                            V8SequentialSavePreparation.PlainChunkLimit, initialName);
+                        return await V8SequentialReplacementHttp.SaveResolvedStreamAsync(reservation, source, key, login.Pin,
+                            phrase, login.SigningSalt, login.SigningDerivationVersion, SendSequential,
+                            intent => { stop.ThrowIfCancellationRequested(); ObjectDisposedException.ThrowIf(Volatile.Read(ref disposed) != 0, this); Volatile.Write(ref sequentialFinal, intent); }, stop, max).ConfigureAwait(false);
+                    }
+                    int count = V8DeltaSavePreparation.ChunkCount(Length);
+                    var capability = await client.ReadPrivateDifferentialWriteCapabilityAsync(login, Target.File.VolumeId, stop,
+                        Target.File, resolvedScope: true).ConfigureAwait(false);
+                    if (capability?.Target != Target || Length > capability.MaxPlainLength || count > capability.MaxChangedChunks)
+                        throw new InvalidDataException("The exact replacement exceeds the scoped changed-chunk budget.");
+                    int next = 0;
+                    return await client.ReplacePrivateDifferentialOwnerFileAsync(login, entry!, Target, Operation, Length,
+                        Enumerable.Range(0, count).ToArray(), async (ordinal, required, token) =>
+                        {
+                            if (ordinal != next++) throw new InvalidDataException("A sequential provider cannot be read out of order.");
+                            var plain = new byte[required];
+                            try
+                            {
+                                await source.ReadExactlyAsync(plain, token).ConfigureAwait(false);
+                                if (next == count)
+                                {
+                                    byte[] end = new byte[1];
+                                    try { if (await source.ReadAsync(end, token).ConfigureAwait(false) != 0)
+                                        throw new InvalidDataException("The provider length changed during the transfer."); }
+                                    finally { CryptographicOperations.ZeroMemory(end); }
+                                }
+                                return plain;
+                            }
+                            catch { CryptographicOperations.ZeroMemory(plain); throw; }
+                        }, key, phrase, lifetime, stop, fileScoped: true, resolvedScope: true,
+                        captureFinal: intent => { stop.ThrowIfCancellationRequested(); ObjectDisposedException.ThrowIf(Volatile.Read(ref disposed) != 0, this); Volatile.Write(ref differentialFinal, intent); }).ConfigureAwait(false);
+                }
+                finally { CryptographicOperations.ZeroMemory(key); CryptographicOperations.ZeroMemory(phrase); }
+            }
+            finally { Volatile.Write(ref active, 0); }
+        }
+
+        private async Task<HttpResponseMessage> SendSequential(HttpRequestMessage message, CancellationToken ct)
+        {
+            ct.ThrowIfCancellationRequested();
+            client.RequireOwnerVolumesSession(login);
+            string wire = initialName is null ? V8SequentialReplacementHttp.Route : V8SequentialReplacementHttp.InitialPath(Target.File);
+            string endpoint = initialName is null ? client.ResolvedContinuationWriterPath(Target.File) : client.ResolvedInitialWriterPath(Target.File);
+            Uri uri = message.RequestUri ?? throw new InvalidDataException("Missing sequential endpoint.");
+            if (uri.IsAbsoluteUri || !uri.OriginalString.StartsWith(wire + "/", StringComparison.Ordinal))
+                throw new InvalidDataException("The sequential transport cannot leave the exact owner file scope.");
+            using var authorized = client.CreateRequest(message.Method, endpoint + uri.OriginalString[wire.Length..]);
+            message.RequestUri = authorized.RequestUri;
+            message.Headers.Authorization = authorized.Headers.Authorization;
+            message.Headers.CacheControl = authorized.Headers.CacheControl;
+            foreach (var format in authorized.Headers.Accept) message.Headers.Accept.Add(format);
+            return await client._http.SendAsync(message, HttpCompletionOption.ResponseHeadersRead, ct).ConfigureAwait(false);
+        }
+
+        public void Dispose()
+        {
+            if (Interlocked.Exchange(ref disposed, 1) != 0) return;
+            if (Interlocked.Exchange(ref group, null) is { } key) CryptographicOperations.ZeroMemory(key);
+            if (Interlocked.Exchange(ref communication, null) is { } phrase) CryptographicOperations.ZeroMemory(phrase);
+            Volatile.Write(ref sequentialFinal, null);
+            Volatile.Write(ref differentialFinal, null);
+        }
+    }
+
+    private async Task<long> ReadNormalInitialStreamLengthAsync(V8OwnerVolumesSession login,
+        V8PinnedReadScope target, CancellationToken ct)
+    {
+        RequireOwnerVolumesSession(login);
+        await ConfirmNormalResolvedWriterModeAsync(login, ct).ConfigureAwait(false);
+        using var deadline = ReceiverDeadline(ct);
+        using var request = CreateRequest(HttpMethod.Get, ResolvedInitialWriterPath(target.File) + $"/capability?volume={target.File.VolumeId:D}");
+        using var response = await _http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, deadline.Token).ConfigureAwait(false);
+        if (response.StatusCode != HttpStatusCode.OK || response.Headers.CacheControl?.NoStore != true)
+            throw new InvalidDataException("The exact named initial stream capability is unavailable.");
+        var cap = await ReadReceiverJsonAsync<V8PrivateSequentialCapability>(response, 4096, deadline.Token).ConfigureAwait(false);
+        if (cap.Protocol != ResolvedInitialWriterProtocol || cap.Target != target
+            || cap.MaxPlainLength is <= 0 or > V8SequentialReplacementHttp.MaxSupportedPlainLength)
+            throw new InvalidDataException("The initial capability does not match the selected file.");
+        return cap.MaxPlainLength;
+    }
+}

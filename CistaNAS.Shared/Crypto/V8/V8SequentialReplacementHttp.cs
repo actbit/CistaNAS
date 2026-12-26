@@ -71,6 +71,40 @@ public static class V8SequentialReplacementHttp
             new Transport(send, InitialPath(reservation.Target.File)), ct, maxPlainLength).ConfigureAwait(false)).Published;
     }
 
+    // A forward-only resolved normal stream. An exact final intent is exposed
+    // only after all bounded ciphertext bodies have been acknowledged. No
+    // plaintext, DEK or whole-file image is needed to repeat confirmation.
+    internal static async Task<V8PinnedReadScope> SaveResolvedStreamAsync(V8SequentialReservation reservation,
+        Stream plaintext, byte[] groupKey, V8SlotSignerPin pinnedOwner, ReadOnlyMemory<byte> communicationPassphrase,
+        ReadOnlyMemory<byte> signingSalt, int signingVersion,
+        Func<HttpRequestMessage, CancellationToken, Task<HttpResponseMessage>> send,
+        Action<V8SequentialCommitIntent> captureFinal, CancellationToken ct, long maxPlainLength)
+    {
+        if (reservation.Target.ContentGeneration is not (1 or 2)
+            || reservation.Target.ContentGeneration == 1 && reservation.InitialName is null
+            || reservation.Target.ContentGeneration == 2 && reservation.InitialName is not null)
+            throw new ArgumentException("An exact initial or immediate continuation reservation is required.");
+        string route = reservation.InitialName is null ? Route : InitialPath(reservation.Target.File);
+        return (await V8SequentialSavePreparation.SaveAsync(reservation, plaintext, groupKey, pinnedOwner,
+            communicationPassphrase, signingSalt, signingVersion, new Transport(send, route), ct,
+            maxPlainLength, captureFinal).ConfigureAwait(false)).Published;
+    }
+
+    internal static async Task<V8PinnedReadScope> ReplayResolvedStreamFinalAsync(V8SequentialCommitIntent intent,
+        Func<HttpRequestMessage, CancellationToken, Task<HttpResponseMessage>> send, CancellationToken ct)
+    {
+        ArgumentNullException.ThrowIfNull(intent);
+        string route = intent.Reservation.InitialName is null ? Route : InitialPath(intent.Reservation.Target.File);
+        var transport = new Transport(send, route);
+        V8SequentialCommitReceipt exact;
+        try { exact = await transport.CommitAsync(intent, ct).ConfigureAwait(false); }
+        catch (V8SequentialUnknownResultException) when (!ct.IsCancellationRequested)
+        { exact = await transport.CommitAsync(intent, ct).ConfigureAwait(false); }
+        if (exact.SaveId != intent.Reservation.SaveId || exact.Published != intent.Reservation.Target)
+            throw new InvalidDataException("The peer did not confirm the exact committed generation.");
+        return exact.Published;
+    }
+
     private sealed class Transport(Func<HttpRequestMessage, CancellationToken, Task<HttpResponseMessage>> send, string route = Route)
         : IV8SequentialSaveTransport
     {

@@ -213,7 +213,12 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
         byte[] VolumePassword, byte[] CommunicationPassword, byte[] Patch, int Offset, byte[] ExpectedSha,
         int Size, CancellationToken Stop);
 
-    private async Task VerifyAsync(bool second, bool drainPublication = false, bool third = false, bool standaloneCli = false, bool randomSecond = false, bool deltaSecond = false, bool deltaAppend = false, bool deltaRename = false, bool deltaUnlink = false, bool largeSequential = false, bool largeDifferential = false, bool largeOverlay = false, bool expandedChanged = false, bool multiDifferential = false, bool bootstrapMulti = false, bool nestedHierarchy = false, bool hierarchyMoves = false, bool abandonedSequential = false, bool hierarchyUnlinks = false, bool hierarchyDirectories = false, bool hierarchyReplace = false, bool initialStream = false, bool initialContinuation = false, bool initialDelta = false, bool multiInitial = false, bool initialOverlay = false, bool initialSameMount = false, bool initialCloseOnly = false, bool initialMultiOverlay = false, bool resolvedStreams = false, bool normalReadProgram = false, bool localWriterClaim = false, bool normalLocalWriterProgram = false, bool normalResolvedWire = false, bool normalHttpsWriterProgram = false, Func<NormalGuiMountCase, Task>? normalGui = null)
+    private sealed record NormalMobileStreamCase(Uri Origin, string Token, Guid Deployment, Guid Volume,
+        V8SlotSignerPin Pin, byte[] VolumePassword, byte[] CommunicationPassword,
+        Func<HttpMessageHandler> Transport, CancellationToken Stop);
+    private sealed record NormalMobileStreamResult(string Name, V8PinnedReadScope Scope, byte[] Oracle);
+
+    private async Task VerifyAsync(bool second, bool drainPublication = false, bool third = false, bool standaloneCli = false, bool randomSecond = false, bool deltaSecond = false, bool deltaAppend = false, bool deltaRename = false, bool deltaUnlink = false, bool largeSequential = false, bool largeDifferential = false, bool largeOverlay = false, bool expandedChanged = false, bool multiDifferential = false, bool bootstrapMulti = false, bool nestedHierarchy = false, bool hierarchyMoves = false, bool abandonedSequential = false, bool hierarchyUnlinks = false, bool hierarchyDirectories = false, bool hierarchyReplace = false, bool initialStream = false, bool initialContinuation = false, bool initialDelta = false, bool multiInitial = false, bool initialOverlay = false, bool initialSameMount = false, bool initialCloseOnly = false, bool initialMultiOverlay = false, bool resolvedStreams = false, bool normalReadProgram = false, bool localWriterClaim = false, bool normalLocalWriterProgram = false, bool normalResolvedWire = false, bool normalHttpsWriterProgram = false, Func<NormalGuiMountCase, Task>? normalGui = null, Func<NormalMobileStreamCase, Task<NormalMobileStreamResult>>? normalMobile = null)
     {
         bool native = !drainPublication && !deltaSecond && Environment.GetEnvironmentVariable("CISTANAS_QA_SEQ_KERNEL") == "1";
         const string owner = "named-sequential-owner", receiver = "named-sequential-receiver", filename = "received-large.bin";
@@ -2401,7 +2406,8 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                 V8PinnedReadScope? replacementScope = null, replacedOldScope = null;
                 // Two initial publications and one atomic replacement with two
                 // signed namespace revisions, in addition to the existing G4.
-                long finalRevision = revision + (normalHttpsWriterProgram ? 5 : 1);
+                NormalMobileStreamResult? mobileResult = null;
+                long finalRevision = revision + (normalHttpsWriterProgram ? 5 : 1) + (normalMobile is null ? 0 : 3);
                 using var deadline = CancellationTokenSource.CreateLinkedTokenSource(login.Token);
                 deadline.CancelAfter(TimeSpan.FromMinutes(8));
                 for (int phase = 0; phase < 2; phase++)
@@ -2499,7 +2505,7 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                         var capacityBefore = Assert.IsType<V8OwnerWriterInitialCapacity>(
                             await client.ReadNormalWriterInitialCapacityAsync(session, volume, deadline.Token));
                         Assert.Equal(4, capacityBefore.InitialRootLimit);
-                        Assert.Equal(phase == 1 && normalHttpsWriterProgram ? 1 : 3, capacityBefore.AvailableInitialRoots);
+                        Assert.Equal(phase == 1 && normalHttpsWriterProgram ? (normalMobile is null ? 1 : 0) : 3, capacityBefore.AvailableInitialRoots);
                         Assert.Null(await client.ReadNormalWriterInitialCapacityAsync(session, otherVolume, deadline.Token));
                         if (phase == 0 && normalGui is not null)
                             await normalGui(new(origin, token!, client, identity, volume, ownerPin, streamPath,
@@ -2571,9 +2577,16 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                                 allowRootCreate: true, allowFileMove: true, allowFileUnlink: true, allowFileReplace: true,
                                 allowInitialOverlayCreate: true, resolvedStreams: true);
                         }
+                        if (phase == 0 && normalMobile is not null)
+                        {
+                            Assert.True(normalHttpsWriterProgram);
+                            mobileResult = await normalMobile(new(origin, token!, deployment, volume, ownerPin,
+                                volumePass, phrase, TrustLoopback, deadline.Token));
+                            Assert.Equal(3, mobileResult.Scope.ContentGeneration);
+                        }
                         var capacityAfter = Assert.IsType<V8OwnerWriterInitialCapacity>(
                             await client.ReadNormalWriterInitialCapacityAsync(session, volume, deadline.Token));
-                        Assert.Equal(normalHttpsWriterProgram ? 1 : 3, capacityAfter.AvailableInitialRoots);
+                        Assert.Equal(normalHttpsWriterProgram ? (normalMobile is null ? 1 : 0) : 3, capacityAfter.AvailableInitialRoots);
                         Console.WriteLine($"V8_NORMAL_WRITER_INITIAL_CAPACITY_RETAINED SLOTS={capacityAfter.AvailableInitialRoots} PHASE={phase} NORMAL={normalHttpsWriterProgram}");
                         using var key = V8OwnerPasswordBootstrap.Open(state.Scope, state.PasswordWrap, volumePass);
                         byte[] group = key.Borrow().ToArray();
@@ -2611,6 +2624,18 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                                 Assert.Equal(replacementSha, await HashReader(newOwnerReader));
                                 Assert.Equal(replacementSha, await HashReader(newRecipientReader));
                                 Console.WriteLine($"V8_NORMAL_HTTPS_STOCK_ATOMIC_REPLACE_SHA {Convert.ToHexString(replacementSha)} PHASE={phase} BYTES={replacementOracle.Length}");
+                            }
+                            if (mobileResult is { } savedMobile)
+                            {
+                                var aEntry = Assert.Single(view.Entries.Where(e => e.RelativePath == savedMobile.Name));
+                                var bEntry = Assert.Single(received.Entries.Where(e => e.RelativePath == savedMobile.Name));
+                                Assert.Equal(savedMobile.Scope, aEntry.FileScope);
+                                Assert.Equal(savedMobile.Scope, bEntry.FileScope);
+                                using var a = await client.OpenVerifiedOwnerPinnedFileAsync(session, savedMobile.Scope, aEntry.VerifiedMetadata!, group, deadline.Token);
+                                using var b = await recipientClient.OpenRecipientPinnedFileAsync(recipientSession, attachment, savedMobile.Scope, bEntry.VerifiedMetadata!, slotPass, deadline.Token);
+                                byte[] sha = SHA256.HashData(savedMobile.Oracle);
+                                Assert.Equal(sha, await HashReader(a)); Assert.Equal(sha, await HashReader(b));
+                                Console.WriteLine($"V8_NORMAL_MOBILE_STREAM_PHASE_SHA {Convert.ToHexString(sha)} PHASE={phase} BYTES={savedMobile.Oracle.Length}");
                             }
                         }
                         finally { CryptographicOperations.ZeroMemory(group); }
@@ -2655,7 +2680,7 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                 Assert.False(File.Exists(Path.Combine(independentWork, V8NormalReadAdmission.Marker)));
                 await VerifyNormalProgramAsync(independent, independentWork, next, finalRevision, otherVolume, otherOwnerPin,
                     secondCard, secondLogin, changed, replacementScope is null ? null
-                        : (sourceName, destinationName, replacementScope, replacedOldScope!, replacementOracle));
+                        : (sourceName, destinationName, replacementScope, replacedOldScope!, replacementOracle), mobileResult);
                 Console.WriteLine($"V8_{(normalHttpsWriterProgram ? "NORMAL_HTTPS_WRITER" : "NORMAL_LOCAL_WRITER")}_INDEPENDENT_STOCK_READ_G4_SHA {Convert.ToHexString(digest)} BYTES={changed.Length}");
             }
 
@@ -2745,7 +2770,8 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
             async Task VerifyNormalProgramAsync(string sourcePair, string workPair, V8PinnedReadScope main,
                 long revision, Guid otherVolume, V8SlotSignerPin secondPin, V8ContactIdentityCard secondCard,
                 string secondLogin, byte[] oracle,
-                (string Source, string Destination, V8PinnedReadScope Scope, V8PinnedReadScope OldScope, byte[] Oracle)? replacement = null)
+                (string Source, string Destination, V8PinnedReadScope Scope, V8PinnedReadScope OldScope, byte[] Oracle)? replacement = null,
+                NormalMobileStreamResult? mobileResult = null)
             {
                 string web = Environment.GetEnvironmentVariable("CISTANAS_QA_V8_PROGRAM_DLL")
                     ?? throw new InvalidOperationException("Stock Program artifact is required.");
@@ -2907,6 +2933,18 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                                 Assert.Equal(replacementSha, await HashReader(a));
                                 Assert.Equal(replacementSha, await HashReader(b));
                                 Console.WriteLine($"V8_NORMAL_PROGRAM_ATOMIC_REPLACE_RESTORED_SHA {Convert.ToHexString(replacementSha)} BYTES={saved.Oracle.Length}");
+                            }
+                            if (mobileResult is { } savedMobile)
+                            {
+                                var aEntry = Assert.Single(list.Entries.Where(e => e.RelativePath == savedMobile.Name));
+                                var bEntry = Assert.Single(shared.Entries.Where(e => e.RelativePath == savedMobile.Name));
+                                Assert.Equal(savedMobile.Scope, aEntry.FileScope);
+                                Assert.Equal(savedMobile.Scope, bEntry.FileScope);
+                                using var a = await normalOwner.OpenVerifiedOwnerPinnedFileAsync(ownerSession, savedMobile.Scope, aEntry.VerifiedMetadata!, group, deadline.Token);
+                                using var b = await receiverClient.OpenRecipientPinnedFileAsync(receiverSession, received, savedMobile.Scope, bEntry.VerifiedMetadata!, slotPass, deadline.Token);
+                                byte[] sha = SHA256.HashData(savedMobile.Oracle);
+                                Assert.Equal(sha, await HashReader(a)); Assert.Equal(sha, await HashReader(b));
+                                Console.WriteLine($"V8_NORMAL_MOBILE_STREAM_INDEPENDENT_SHA {Convert.ToHexString(sha)} BYTES={savedMobile.Oracle.Length}");
                             }
                             Console.WriteLine($"V8_NORMAL_PROGRAM_OWNER_RECIPIENT_FULL_SHA {Convert.ToHexString(digest)} BYTES={oracle.Length} G{main.ContentGeneration}");
                             if (native)
