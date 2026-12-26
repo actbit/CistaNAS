@@ -855,9 +855,16 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                     {
                         if (standaloneCli)
                             await RunStandaloneCliMountAsync(Origin(restarted), writable: false, finalLength, write: false);
-                        else if (native) await NativeSequentialReadbackAsync(freshOwner, clientScope, ownerVolume,
-                            ownerEnrollment.Card, filename, volumePass, finalLength, login.Token, readOnly: second);
-                        if (second || standaloneCli)
+                        else if (native)
+                        {
+                            // Independently restored pairs deliberately expose no writer routes.
+                            await NativeSequentialReadbackAsync(freshOwner, clientScope, ownerVolume,
+                                ownerEnrollment.Card, filename, volumePass, finalLength, login.Token,
+                                readOnly: second || largeSequential);
+                            if (largeSequential)
+                                Console.WriteLine($"V8_SEQ_LARGE_NATIVE_INDEPENDENT_PAIR_RO_FULL_SHA BYTES={finalLength}");
+                        }
+                        if (second || standaloneCli || largeSequential)
                         {
                             Assert.False(await freshOwner.IsSignedOwnerFileSaveAvailableAsync(clientScope, login.Token));
                             Assert.Null(await freshOwner.ReadPrivateNamedSequentialCapabilityAsync(clientScope, volume, login.Token));
