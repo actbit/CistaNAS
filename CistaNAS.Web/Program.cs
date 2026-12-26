@@ -449,7 +449,7 @@ if (normalRead is not null || normalWriter is not null)
     else
     {
         var drain = normalWriter.Drain;
-        app.MapV8PinnedFileReads(deployment, objects, writerDrain: drain);
+        app.MapV8PinnedFileReads(deployment, objects, writerDrain: drain, useFileReadRateLimit: true);
         app.MapV8SignedAdmittedFileWrites(deployment, objects, drain);
         app.MapV8NamedAdmittedFileWrites(deployment, objects, drain);
         app.MapV8NamedChildAdmittedFileWrites(deployment, objects, drain);
