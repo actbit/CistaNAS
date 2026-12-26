@@ -14,7 +14,7 @@ public sealed partial class CistaNasV8SigningIdentityClient
         => (await ReadPrivateNamedSequentialWriteCapabilityAsync(login, volumeId, ct).ConfigureAwait(false))?.Target;
 
     internal async Task<V8PrivateSequentialCapability?> ReadPrivateNamedSequentialWriteCapabilityAsync(
-        V8OwnerVolumesSession login, Guid volumeId, CancellationToken ct = default, V8FileDekContext? fileScope = null, bool initialContinuation = false)
+        V8OwnerVolumesSession login, Guid volumeId, CancellationToken ct = default, V8FileDekContext? fileScope = null, bool initialContinuation = false, bool resolvedScope = false)
     {
         RequireOwnerVolumesSession(login);
         var expected = GetExpectedOwnerScope(login, volumeId);
@@ -22,9 +22,12 @@ public sealed partial class CistaNasV8SigningIdentityClient
         if (fileScope is not null && (fileScope.DeploymentId != expected.DeploymentId || fileScope.VolumeId != expected.VolumeId
             || fileScope.KeyEpoch != expected.KeyEpoch || fileScope.FileId == Guid.Empty))
             throw new ArgumentException("The scoped sequential bootstrap file is outside the selected owner volume.");
+        if (resolvedScope && (!initialContinuation || fileScope is null))
+            throw new ArgumentException("The resolved sequential continuation requires an exact file.");
         if (initialContinuation && fileScope is null)
             throw new ArgumentException("A streamed initial continuation requires an exact volume and file.");
-        string prefix = initialContinuation ? V8SequentialReplacementHttp.InitialContinuationPath(fileScope!)
+        string prefix = resolvedScope ? V8SequentialReplacementHttp.ResolvedContinuationPath(fileScope!)
+            : initialContinuation ? V8SequentialReplacementHttp.InitialContinuationPath(fileScope!)
             : V8SequentialReplacementHttp.Route + (fileScope is null ? "" : V8PrivateDifferentialHttp.FilePath(fileScope.FileId));
         using var deadline = ReceiverDeadline(ct);
         using var request = CreateRequest(HttpMethod.Get,
@@ -40,7 +43,7 @@ public sealed partial class CistaNasV8SigningIdentityClient
             throw new InvalidDataException("The private V8 sequential capability response is invalid.");
         var capability = await ReadReceiverJsonAsync<V8PrivateSequentialCapability>(response, 4096, deadline.Token)
             .ConfigureAwait(false);
-        if (capability.Protocol != (initialContinuation ? V8SequentialReplacementHttp.InitialContinuationCapabilityVersion : V8SequentialReplacementHttp.NamedCapabilityVersion)
+        if (capability.Protocol != (resolvedScope ? V8SequentialReplacementHttp.ResolvedContinuationCapabilityVersion : initialContinuation ? V8SequentialReplacementHttp.InitialContinuationCapabilityVersion : V8SequentialReplacementHttp.NamedCapabilityVersion)
             || capability.MaxPlainLength is <= 0 or > V8SequentialReplacementHttp.MaxSupportedPlainLength
             || capability.Target is not { ContentGeneration: >= 2, File: { } file }
             || file.DeploymentId != expected.DeploymentId || file.VolumeId != expected.VolumeId
@@ -55,19 +58,20 @@ public sealed partial class CistaNasV8SigningIdentityClient
     internal async Task<V8PinnedReadScope> ReplacePrivateSequentialOwnerFileAsync(
         V8OwnerVolumesSession login, V8PinnedReadScope exactTarget, Guid operationId,
         long length, Stream plaintext, byte[] groupKey, ReadOnlyMemory<byte> communicationPassphrase,
-        CancellationToken loginLifetime, CancellationToken ct = default, bool fileScoped = false, bool initialContinuation = false)
+        CancellationToken loginLifetime, CancellationToken ct = default, bool fileScoped = false, bool initialContinuation = false, bool resolvedScope = false)
     {
         RequireOwnerVolumesSession(login);
         if (!loginLifetime.CanBeCanceled || exactTarget?.File.DeploymentId != login.DeploymentId)
             throw new ArgumentException("The exact replacement must belong to this live owner login.", nameof(exactTarget));
 
+        if (resolvedScope && !initialContinuation) throw new ArgumentException("A resolved G2 continuation must be explicitly selected.");
         if (initialContinuation && (!fileScoped || exactTarget.ContentGeneration != 2 || !IsNumericLoopbackSession))
             throw new ArgumentException("The streamed initial continuation requires a scoped G2 private writer.");
         using var linked = CancellationTokenSource.CreateLinkedTokenSource(loginLifetime, ct);
         long maxLength = V8SequentialReplacementHttp.MaxPrivatePlainLength;
         if (fileScoped || length > maxLength)
         {
-            var capability = await ReadPrivateNamedSequentialWriteCapabilityAsync(login, exactTarget.File.VolumeId, linked.Token, fileScoped ? exactTarget.File : null, initialContinuation);
+            var capability = await ReadPrivateNamedSequentialWriteCapabilityAsync(login, exactTarget.File.VolumeId, linked.Token, fileScoped ? exactTarget.File : null, initialContinuation, resolvedScope);
             if (capability?.Target != exactTarget || length > capability.MaxPlainLength)
                 throw new InvalidDataException("The exact private sequential capability does not authorize this file length.");
             maxLength = capability.MaxPlainLength;
@@ -81,7 +85,9 @@ public sealed partial class CistaNasV8SigningIdentityClient
                 Uri uri = message.RequestUri ?? throw new InvalidDataException("Missing sequential endpoint.");
                 if (uri.IsAbsoluteUri || !uri.OriginalString.StartsWith(V8SequentialReplacementHttp.Route + "/", StringComparison.Ordinal))
                     throw new InvalidDataException("The private sequential transport cannot leave its own API.");
-                string path = initialContinuation ? V8SequentialReplacementHttp.InitialContinuationPath(exactTarget.File)
+                string path = resolvedScope ? V8SequentialReplacementHttp.ResolvedContinuationPath(exactTarget.File)
+                    + uri.OriginalString[V8SequentialReplacementHttp.Route.Length..]
+                    : initialContinuation ? V8SequentialReplacementHttp.InitialContinuationPath(exactTarget.File)
                     + uri.OriginalString[V8SequentialReplacementHttp.Route.Length..]
                     : fileScoped ? V8SequentialReplacementHttp.Route + V8PrivateDifferentialHttp.FilePath(exactTarget.File.FileId)
                     + uri.OriginalString[V8SequentialReplacementHttp.Route.Length..] : uri.OriginalString;
@@ -98,7 +104,7 @@ public sealed partial class CistaNasV8SigningIdentityClient
     internal async Task<V8PinnedReadScope> CreatePrivateNamedSequentialInitialAsync(V8OwnerVolumesSession login,
         V8OwnOwnerVolume volume, V8AuthenticatedNamespaceRecord name, V8ContactIdentityCard pinnedCard,
         long length, Stream plaintext, byte[] groupKey, ReadOnlyMemory<byte> communicationPassphrase,
-        CancellationToken loginLifetime, CancellationToken ct = default)
+        CancellationToken loginLifetime, CancellationToken ct = default, bool resolvedScope = false)
     {
         RequireOwnerVolumesSession(login);
         var expected = GetExpectedOwnerScope(login, volume.Scope.VolumeId);
@@ -110,7 +116,8 @@ public sealed partial class CistaNasV8SigningIdentityClient
         var reservation = new V8SequentialReservation(new(new(m.DeploymentId, m.VolumeId, id, m.KeyEpoch), 1), m.OperationId,
             length, V8SequentialSavePreparation.PlainChunkLimit, name);
         if (!reservation.HasValidInitialNameShape) throw new ArgumentException("Invalid named initial stream coordinates.");
-        string prefix = V8SequentialReplacementHttp.InitialPath(reservation.Target.File);
+        string wirePrefix = V8SequentialReplacementHttp.InitialPath(reservation.Target.File);
+        string prefix = resolvedScope ? V8SequentialReplacementHttp.ResolvedInitialPath(reservation.Target.File) : wirePrefix;
         using var linked = CancellationTokenSource.CreateLinkedTokenSource(ct, loginLifetime);
         using var deadline = ReceiverDeadline(linked.Token);
         using var probe = CreateRequest(HttpMethod.Get, prefix + $"/capability?volume={m.VolumeId:D}");
@@ -118,7 +125,7 @@ public sealed partial class CistaNasV8SigningIdentityClient
         if (response.StatusCode != HttpStatusCode.OK || response.Headers.CacheControl?.NoStore != true)
             throw new InvalidDataException("The exact named initial streaming capability is unavailable.");
         var capability = await ReadReceiverJsonAsync<V8PrivateSequentialCapability>(response, 4096, deadline.Token);
-        if (capability.Protocol != V8SequentialReplacementHttp.InitialCapabilityVersion || capability.Target != reservation.Target
+        if (capability.Protocol != (resolvedScope ? V8SequentialReplacementHttp.ResolvedInitialCapabilityVersion : V8SequentialReplacementHttp.InitialCapabilityVersion) || capability.Target != reservation.Target
             || capability.MaxPlainLength is <= 0 or > V8SequentialReplacementHttp.MaxSupportedPlainLength || length > capability.MaxPlainLength)
             throw new InvalidDataException("The initial streaming capability does not match the exact new file.");
         return await V8SequentialReplacementHttp.CreateNamedInitialAsync(reservation, plaintext, groupKey, login.Pin,
@@ -128,9 +135,9 @@ public sealed partial class CistaNasV8SigningIdentityClient
                 linked.Token.ThrowIfCancellationRequested();
                 RequireOwnerVolumesSession(login);
                 var uri = message.RequestUri ?? throw new InvalidDataException("Missing initial streaming endpoint.");
-                if (uri.IsAbsoluteUri || !uri.OriginalString.StartsWith(prefix + "/", StringComparison.Ordinal))
+                if (uri.IsAbsoluteUri || !uri.OriginalString.StartsWith(wirePrefix + "/", StringComparison.Ordinal))
                     throw new InvalidDataException("The initial streaming transport cannot leave its exact API scope.");
-                using var authorized = CreateRequest(message.Method, uri.OriginalString);
+                using var authorized = CreateRequest(message.Method, prefix + uri.OriginalString[wirePrefix.Length..]);
                 message.RequestUri = authorized.RequestUri;
                 message.Headers.Authorization = authorized.Headers.Authorization;
                 message.Headers.CacheControl = authorized.Headers.CacheControl;

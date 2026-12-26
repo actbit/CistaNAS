@@ -22,7 +22,7 @@ internal sealed class V8FuseVerifiedOwnerMount(
         E2eeFusePlatform platform = E2eeFusePlatform.LinuxFuse3, V8PinnedReadScope? knownLengthTarget = null,
         Func<Guid>? allocateKnownLengthOperation = null, bool allowBoundedRandomReplacement = false,
         bool allowPrivateDifferentialReplacement = false, bool allowVolumeDifferentialReplacement = false,
-        bool allowNestedFileCreate = false, bool allowNestedMkdir = false, bool allowFileMove = false, bool allowFileUnlink = false, bool allowDirectoryMutation = false, bool allowFileReplace = false, bool allowInitialOverlayCreate = false)
+        bool allowNestedFileCreate = false, bool allowNestedMkdir = false, bool allowFileMove = false, bool allowFileUnlink = false, bool allowDirectoryMutation = false, bool allowFileReplace = false, bool allowInitialOverlayCreate = false, bool resolvedStreams = false)
     {
         bool supported = platform == E2eeFusePlatform.LinuxFuse3 && OperatingSystem.IsLinux()
             || platform == E2eeFusePlatform.MacFuse && OperatingSystem.IsMacOS() && readOnly;
@@ -47,6 +47,8 @@ internal sealed class V8FuseVerifiedOwnerMount(
             throw new ArgumentException("Mount point must be an empty private directory.", nameof(mountPoint));
         using var starting = CancellationTokenSource.CreateLinkedTokenSource(ct, loginLifetime);
         starting.Token.ThrowIfCancellationRequested();
+        if (resolvedStreams && (readOnly || !allowVolumeDifferentialReplacement || !client.IsNumericLoopbackSession))
+            throw new ArgumentException("Resolved streams require the explicit mutable private volume.");
         if (allowInitialOverlayCreate && (readOnly || !client.IsNumericLoopbackSession
             || !(allowRootCreate || allowRootChildCreate || allowDeeperFileCreate || allowNestedFileCreate)))
             throw new ArgumentException("The initial overlay writer requires explicit private file creation.");
@@ -451,7 +453,7 @@ internal sealed class V8FuseVerifiedOwnerMount(
                     }
                     finally { CryptographicOperations.ZeroMemory(communication); }
                     var overlay = await client.OpenPrivateInitialOverlaySessionAsync(owner, volume, signedName,
-                        pinnedOwner, loginLifetime, token);
+                        pinnedOwner, loginLifetime, token, resolvedScope: resolvedStreams);
                     try
                     {
                         var initial = new V8FuseRandomWriteSession(new(file, 1), new(file, 0), 0,
@@ -560,9 +562,10 @@ internal sealed class V8FuseVerifiedOwnerMount(
                         // scoped sequential G2 bootstrap. Full plaintext is
                         // streamed from the pinned source + bounded dirty pages;
                         // no publish occurs before explicit fsync.
-                        var bootstrap = await client.ReadPrivateNamedSequentialWriteCapabilityAsync(owner, scope.VolumeId, token, current.File, initialContinuation: true);
+                        var bootstrap = await client.ReadPrivateNamedSequentialWriteCapabilityAsync(owner, scope.VolumeId, token, current.File, initialContinuation: true, resolvedScope: resolvedStreams);
                         bool initialContinuation = bootstrap is not null;
-                        bootstrap ??= await client.ReadPrivateNamedSequentialWriteCapabilityAsync(owner, scope.VolumeId, token, current.File);
+                        if (!resolvedStreams)
+                            bootstrap ??= await client.ReadPrivateNamedSequentialWriteCapabilityAsync(owner, scope.VolumeId, token, current.File);
                         if (bootstrap?.Target != target)
                             throw new E2eeConflictException("The scoped initial sequential capability is unavailable.");
                         if (verified.Length == 0) await verified.ReadAsync(0, Memory<byte>.Empty, token);
@@ -576,7 +579,7 @@ internal sealed class V8FuseVerifiedOwnerMount(
                                 try
                                 {
                                     var published = await client.ReplacePrivateSequentialOwnerFileAsync(owner, target,
-                                        bootstrapOperation, length, body, group, communication, loginLifetime, stop, fileScoped: true, initialContinuation: initialContinuation);
+                                        bootstrapOperation, length, body, group, communication, loginLifetime, stop, fileScoped: true, initialContinuation: initialContinuation, resolvedScope: resolvedStreams);
                                     if (published != target) throw new InvalidDataException("Wrong confirmed scoped bootstrap generation.");
                                     cache[current.File.FileId] = new(published, length);
                                     return published;

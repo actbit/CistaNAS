@@ -17,6 +17,18 @@ public static class V8SequentialReplacementHttp
     internal const string InitialContinuationCapabilityVersion = "private-sequential-named-initial-continuation-v1";
     internal static string InitialContinuationPath(V8FileDekContext file) => InitialContinuationRoute + $"/volumes/{file.VolumeId:D}/files/{file.FileId:D}";
     internal static string InitialPath(V8FileDekContext file) => InitialRoute + $"/volumes/{file.VolumeId:D}/files/{file.FileId:D}";
+    internal const string ResolvedInitialCapabilityVersion = "private-resolved-sequential-initial-v1";
+    internal const string ResolvedContinuationCapabilityVersion = "private-resolved-sequential-continuation-v1";
+    internal const string ResolvedInitialOverlayCapabilityVersion = "private-resolved-initial-overlay-v1";
+    internal const string ResolvedInitialRoute = "/api/v8/private/resolved-sequential-initial-v1";
+    internal const string ResolvedContinuationRoute = "/api/v8/private/resolved-sequential-initial-continuation-v1";
+    internal const string ResolvedVolumeRoutePattern = "/deployments/{deploymentId:guid}/volumes/{volumeId:guid}/epochs/{epoch:int}";
+    internal static string ResolvedVolumePath(V8FileDekContext file)
+        => FormattableString.Invariant($"/deployments/{file.DeploymentId:D}/volumes/{file.VolumeId:D}/epochs/{file.KeyEpoch}");
+    internal static string ResolvedInitialPath(V8FileDekContext file)
+        => ResolvedInitialRoute + ResolvedVolumePath(file) + $"/files/{file.FileId:D}";
+    internal static string ResolvedContinuationPath(V8FileDekContext file)
+        => ResolvedContinuationRoute + ResolvedVolumePath(file) + $"/files/{file.FileId:D}";
     public const int MaxPrivatePlainLength = V8SequentialSavePreparation.MaxPlainLength;
     public const long MaxSupportedPlainLength = V8SequentialSavePreparation.MaxSupportedPlainLength;
 

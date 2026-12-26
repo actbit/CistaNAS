@@ -10,7 +10,7 @@ public sealed partial class CistaNasV8SigningIdentityClient
 {
     internal async Task<V8InitialOverlaySession> OpenPrivateInitialOverlaySessionAsync(V8OwnerVolumesSession login,
         V8OwnOwnerVolume volume, V8AuthenticatedNamespaceRecord name, V8ContactIdentityCard pinnedCard,
-        CancellationToken loginLifetime, CancellationToken ct = default)
+        CancellationToken loginLifetime, CancellationToken ct = default, bool resolvedScope = false)
     {
         RequireOwnerVolumesSession(login);
         var scope = GetExpectedOwnerScope(login, volume.Scope.VolumeId);
@@ -20,7 +20,7 @@ public sealed partial class CistaNasV8SigningIdentityClient
             || !V8NamespaceRecords.Verify(m, login.Pin, pinnedCard, name))
             throw new InvalidDataException("An explicit private owner volume and signed initial name are required.");
         var target = new V8PinnedReadScope(new(m.DeploymentId, m.VolumeId, fileId, m.KeyEpoch), 1);
-        string prefix = V8SequentialReplacementHttp.InitialPath(target.File);
+        string prefix = resolvedScope ? V8SequentialReplacementHttp.ResolvedInitialPath(target.File) : V8SequentialReplacementHttp.InitialPath(target.File);
         using var linked = CancellationTokenSource.CreateLinkedTokenSource(loginLifetime, ct);
         using var deadline = ReceiverDeadline(linked.Token);
         using var probe = CreateRequest(HttpMethod.Get, prefix + "/overlay-capability");
@@ -28,7 +28,7 @@ public sealed partial class CistaNasV8SigningIdentityClient
         if (response.StatusCode != HttpStatusCode.OK || response.Headers.CacheControl?.NoStore != true)
             throw new InvalidDataException("The exact initial overlay capability is not available.");
         var capability = await ReadReceiverJsonAsync<V8PrivateInitialOverlayCapability>(response, 4096, deadline.Token);
-        if (capability.Protocol != V8InitialOverlayHttp.CapabilityVersion || capability.Target != target
+        if (capability.Protocol != (resolvedScope ? V8SequentialReplacementHttp.ResolvedInitialOverlayCapabilityVersion : V8InitialOverlayHttp.CapabilityVersion) || capability.Target != target
             || capability.MaxPlainLength is <= 0 or > V8SequentialSavePreparation.MaxSupportedPlainLength
             || capability.MaxCandidates is < 1 or > V8InitialOverlayPage.MaxRetainedCandidates)
             throw new InvalidDataException("The negotiated initial overlay bounds differ from its exact scope.");
@@ -67,7 +67,7 @@ public sealed partial class CistaNasV8SigningIdentityClient
                 }
                 catch { CryptographicOperations.ZeroMemory(payload); throw; }
                 finally { CryptographicOperations.ZeroMemory(extra); }
-            });
+            }, resolvedScope: resolvedScope);
     }
 
     internal async Task<V8PinnedReadScope> PublishPrivateInitialOverlayAsync(V8OwnerVolumesSession login,
@@ -84,13 +84,13 @@ public sealed partial class CistaNasV8SigningIdentityClient
             || exact.Target.File.KeyEpoch != expected.KeyEpoch
             || !V8NamespaceRecords.Verify(reservation.InitialName.Mutation, login.Pin, pinnedCard, reservation.InitialName))
             throw new InvalidDataException("The exact initial overlay volume or signed name differs.");
-        string prefix = V8SequentialReplacementHttp.InitialPath(exact.Target.File);
+        string prefix = overlay.ResolvedScope ? V8SequentialReplacementHttp.ResolvedInitialPath(exact.Target.File) : V8SequentialReplacementHttp.InitialPath(exact.Target.File);
         using var linked = CancellationTokenSource.CreateLinkedTokenSource(loginLifetime, ct);
         await SendInitialOverlayMutationRetryAsync(login, HttpMethod.Post,
             prefix + V8InitialOverlayHttp.DraftPath(reservation) + $"/freeze?length={length}", ReadOnlyMemory<byte>.Empty,
             "application/octet-stream", null, linked.Token);
         return await CreatePrivateNamedSequentialInitialAsync(login, volume, reservation.InitialName, pinnedCard,
-            length, plaintext, groupKey, communicationPassphrase, loginLifetime, ct);
+            length, plaintext, groupKey, communicationPassphrase, loginLifetime, ct, resolvedScope: overlay.ResolvedScope);
     }
 
     private async Task SendInitialOverlayMutationRetryAsync(V8OwnerVolumesSession login, HttpMethod method,

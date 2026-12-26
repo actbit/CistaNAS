@@ -15,17 +15,19 @@ internal sealed class V8InitialOverlaySession : IDisposable
     private bool _disposed;
 
     internal V8InitialOverlayReservation Reservation { get; }
+    internal bool ResolvedScope { get; }
     internal V8PinnedReadScope Target => Reservation.Target;
     internal long MaxPlainLength => Reservation.MaxPlainLength;
 
     internal V8InitialOverlaySession(V8InitialOverlayReservation reservation,
         Func<V8InitialOverlayDeclaration, ReadOnlyMemory<byte>, CancellationToken, Task> stage,
-        Func<V8InitialOverlayDeclaration, CancellationToken, Task<byte[]>> read)
+        Func<V8InitialOverlayDeclaration, CancellationToken, Task<byte[]>> read, bool resolvedScope = false)
     {
         ArgumentNullException.ThrowIfNull(reservation);
         ArgumentNullException.ThrowIfNull(stage);
         ArgumentNullException.ThrowIfNull(read);
         if (!reservation.HasValidShape) throw new ArgumentException("An exact signed initial draft is required.", nameof(reservation));
+        ResolvedScope = resolvedScope;
         Reservation = reservation with { InitialName = reservation.Freeze(0).FreezeInitialName().InitialName! };
         (_stage, _read) = (stage, read);
         _temporaryKey = RandomNumberGenerator.GetBytes(32);
