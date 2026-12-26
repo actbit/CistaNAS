@@ -464,8 +464,8 @@ public sealed class V8SequentialCommittedStoreTests
                                     using var body = new MemoryStream(nextDelta.ChangedCiphertext[1], writable: false);
                                     await new V8DeltaCommittedStore(stage, storage, pin).StageChunkAsync(nextDelta.Intent, 1, body, login.Token);
                                 }
-                                await using (var abort = Open(interceptor: new RejectDeltaFinalize()))
-                                    await Assert.ThrowsAsync<DoNotCommitFixture>(() => new V8DeltaCommittedStore(abort, storage, pin).FinalizeAsync(nextDelta.Intent, login.Token));
+                                await using (var overlayAbort = Open(interceptor: new RejectDeltaFinalize()))
+                                    await Assert.ThrowsAsync<DoNotCommitFixture>(() => new V8DeltaCommittedStore(overlayAbort, storage, pin).FinalizeAsync(nextDelta.Intent, login.Token));
                                 await using (var stillG2 = Open())
                                 {
                                     Assert.NotNull(await new V8SequentialCommittedReadService(stillG2).DescribeNamedOwnAsync(overlayNext.Target, pin));
