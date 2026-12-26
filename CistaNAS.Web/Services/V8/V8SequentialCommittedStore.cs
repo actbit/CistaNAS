@@ -117,7 +117,7 @@ internal sealed class V8SequentialCommittedStore(AppDbContext db, string owner,
         }
         if (await rows.AnyAsync(ct) || await receipts.AnyAsync(ct)
             || await V8SequentialInitialNameBinding.HasPendingOrdinaryAsync(db, scope.DeploymentId, scope.VolumeId, ct)
-            || await V8AtomicNamedCreate.CheckExactNameAsync(db, name, owner, V8AtomicNamedCreate.AnyParentDepth, ct)
+            || await V8AtomicNamedCreate.CheckExactInitialStreamNameAsync(db, name, owner, ct)
                 != V8DescriptorWriteResult.Written)
             throw new InvalidDataException("The initial name or file has changed or collided before publication.");
         db.Add(new V8FileDescriptorRecord

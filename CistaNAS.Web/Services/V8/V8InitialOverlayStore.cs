@@ -87,7 +87,7 @@ internal sealed class V8InitialOverlayStore(AppDbContext db, IStorageProvider st
                 && r.VolumeId == file.VolumeId && r.FileId == file.FileId, ct)
             || await db.Set<V8SaveOperationReceipt>().AsNoTracking().AnyAsync(r => r.DeploymentId == file.DeploymentId
                 && r.VolumeId == file.VolumeId && (r.CompletedGeneration == null || r.FileId == file.FileId), ct)
-            || await V8AtomicNamedCreate.CheckExactNameAsync(db, request.InitialName, Owner, V8AtomicNamedCreate.AnyParentDepth, ct)
+            || await V8AtomicNamedCreate.CheckExactInitialStreamNameAsync(db, request.InitialName, Owner, ct)
                 != V8DescriptorWriteResult.Written)
             throw new InvalidDataException("The bounded initial draft or its exact signed new name is not admitted.");
         db.Add(new V8InitialOverlayDraftRecord
@@ -203,8 +203,7 @@ internal sealed class V8InitialOverlayStore(AppDbContext db, IStorageProvider st
             && r.VolumeId == file.VolumeId && r.FileId == file.FileId);
         if (row.FrozenPlaintextLength is null)
         {
-            if (await admissions.AnyAsync(ct) || await V8AtomicNamedCreate.CheckExactNameAsync(db, request.InitialName, Owner,
-                V8AtomicNamedCreate.AnyParentDepth, ct) != V8DescriptorWriteResult.Written
+            if (await admissions.AnyAsync(ct) || await V8AtomicNamedCreate.CheckExactInitialStreamNameAsync(db, request.InitialName, Owner, ct) != V8DescriptorWriteResult.Written
                 || await db.Set<V8InitialOverlayDraftRecord>().Where(r => r.DeploymentId == file.DeploymentId && r.VolumeId == file.VolumeId
                     && r.FileId == file.FileId && r.DraftId == request.DraftId && !r.Completed && r.FrozenPlaintextLength == null)
                     .ExecuteUpdateAsync(u => u.SetProperty(r => r.FrozenPlaintextLength, exactLength), ct) != 1)

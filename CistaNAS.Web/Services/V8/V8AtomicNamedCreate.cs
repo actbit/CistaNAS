@@ -39,6 +39,13 @@ internal static class V8AtomicNamedCreate
         return await CheckExactNameAsync(db, record, owner, plan.NameParentDepth, ct);
     }
 
+    // Initial streaming accepts a signed new name at the volume root or at an
+    // authenticated directory. Keep the ordinary nested-only route unchanged.
+    internal static Task<V8DescriptorWriteResult> CheckExactInitialStreamNameAsync(AppDbContext db,
+        V8AuthenticatedNamespaceRecord record, string owner, CancellationToken ct)
+        => CheckExactNameAsync(db, record, owner,
+            record.Mutation.ParentNodeId is null ? 0 : AnyParentDepth, ct);
+
     // Also used before the initial sequential file proof exists: independently
     // verify enrollment, exact signed name, live parent and namespace collision.
     internal static async Task<V8DescriptorWriteResult> CheckExactNameAsync(AppDbContext db,
