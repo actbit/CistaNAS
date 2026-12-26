@@ -738,3 +738,17 @@ introduced in this increment. The explicit private FUSE creation entry now alloc
 identity, opens the bounded random draft, and exposes the name only after G1
 fsync confirmation. Native write and independent read-only gates are required;
 ordinary runtime activation and G2 continuation remain separate.
+
+### Initial-overlay G2 continuation
+
+The explicit exact-target G2 writer may now advance a completed G1 unknown-length
+overlay file. Preserve its original compact signed G1 and retained overlay
+inventory proof before accepting the G2 admission. A distinct C8Q v6 marker and
+C8IOG21 receipt domain bind the G2 named receipt to the independently validated
+historical G1 overlay receipt; the ordinary streamed C8Q v4 domain is unchanged.
+Every current G2 read, exact replay and signed paired restore verifies the original
+G1 proof, charged draft and candidate metadata. The independent G2 pair includes
+all canonical G1 and G2 bodies; the prior independent G1 pair and old provider
+objects remain retained. This does not introduce deletion, quota credit, normal
+activation or overlay-origin G3. The differential capability and admission
+explicitly decline overlay lineages until their own G3 retention proof exists.
