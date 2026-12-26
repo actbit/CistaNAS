@@ -42,9 +42,11 @@ public sealed partial class CistaNasV8SigningIdentityClient : IDisposable
     private AuthenticationHeaderValue? _authorization;
     // One client is one authenticated origin/login. A changed or unknown
     // advertised mode must never silently become a legacy mutable session.
-    private int _servingMode = -1; // unknown, legacy=0, verified normal read-only=1, invalid=2
+    private int _servingMode = -1; // unknown, legacy=0, verified normal read-only=1, invalid=2, verified local writer=3
     internal bool IsVerifiedNormalReadOnlySession => Volatile.Read(ref _servingMode) == 1;
     private const string NormalReadOnlyMode = "verified-normal-read-only-v1";
+    private const string NormalLocalWriterMode = "verified-normal-local-writer-v1";
+    internal bool IsVerifiedNormalLocalWriterSession => Volatile.Read(ref _servingMode) == 3;
 
 
     public CistaNasV8SigningIdentityClient(Uri origin, string accessToken) : this(origin, accessToken, null) { }
@@ -162,13 +164,13 @@ public sealed partial class CistaNasV8SigningIdentityClient : IDisposable
         int mode = 0;
         if (response.Headers.TryGetValues("X-CistaNAS-V8-Owner-Mode", out var values))
         {
-            if (!values.SequenceEqual([NormalReadOnlyMode], StringComparer.Ordinal)
-                || response.Headers.CacheControl?.NoStore != true)
+            if (values.SequenceEqual([NormalReadOnlyMode], StringComparer.Ordinal)) mode = 1;
+            else if (values.SequenceEqual([NormalLocalWriterMode], StringComparer.Ordinal) && IsNumericLoopbackSession) mode = 3;
+            if (mode == 0 || response.Headers.CacheControl?.NoStore != true)
             {
                 Interlocked.Exchange(ref _servingMode, 2);
                 throw new InvalidDataException("Unsupported or unauthenticated V8 serving mode.");
             }
-            mode = 1;
         }
         int prior = Interlocked.CompareExchange(ref _servingMode, mode, -1);
         if (prior != -1 && prior != mode)

@@ -42,7 +42,11 @@ public static class V8LoopbackOwnerFuseMount
         // Only an explicitly writable numeric-loopback mount probes the
         // configured private volume or exact-file writer. The mount verifies
         // each signed namespace/previous generation; read-only never probes it.
-        bool volumeDifferential = writable && await client.IsPrivateVolumeDifferentialAvailableAsync(owner, volumeId, login.Token);
+        bool resolved = writable && client.IsVerifiedNormalLocalWriterSession;
+        if (resolved && !await client.IsOwnerVolumeManagementAvailableAsync(own, login.Token))
+            throw new InvalidDataException("The verified local writer capability is unavailable.");
+        bool volumeDifferential = writable && await client.IsPrivateVolumeDifferentialAvailableAsync(owner, volumeId, login.Token, resolvedScope: resolved);
+        if (resolved && !volumeDifferential) throw new NotSupportedException("The resolved local writer is unavailable; no private fallback is permitted.");
         var differentialTarget = writable && !volumeDifferential
             ? await client.ReadPrivateDifferentialCapabilityAsync(owner, volumeId, login.Token) : null;
         var knownLengthTarget = differentialTarget ?? (writable && !volumeDifferential
@@ -62,7 +66,7 @@ public static class V8LoopbackOwnerFuseMount
             allowFileReplace: volumeDifferential && await client.IsOwnerFileReplaceAvailableAsync(owner, login.Token),
             allowBoundedRandomReplacement: differentialTarget is not null || volumeDifferential,
             allowPrivateDifferentialReplacement: differentialTarget is not null || volumeDifferential,
-            allowVolumeDifferentialReplacement: volumeDifferential);
+            allowVolumeDifferentialReplacement: volumeDifferential, allowInitialOverlayCreate: resolved, resolvedStreams: resolved);
         try { LinuxE2eeFuseMountHost.RunV8OwnerForeground(mount.Projection); }
         finally { login.Cancel(); }
     }

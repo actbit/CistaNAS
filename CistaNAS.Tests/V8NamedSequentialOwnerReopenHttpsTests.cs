@@ -85,6 +85,10 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
         => VerifyAsync(second: false, initialStream: true, initialOverlay: true, initialSameMount: true, initialCloseOnly: true,
             resolvedStreams: true, normalReadProgram: true);
 
+    [V8NormalReadProgramFact] public Task NormalLocalWriterProgramEditsThenGracefullyReopensVerifiedG4()
+        => VerifyAsync(second: false, initialStream: true, initialOverlay: true, initialSameMount: true, initialCloseOnly: true,
+            resolvedStreams: true, normalLocalWriterProgram: true);
+
     [V8SameMountLinuxFact] public Task StoppedV8LocalWriterAdmissionRequiresMatchingDurableClaimsAndDrain()
         => VerifyAsync(second: false, initialStream: true, initialOverlay: true, initialSameMount: true, initialCloseOnly: true,
             resolvedStreams: true, localWriterClaim: true);
@@ -196,7 +200,7 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
         => Environment.GetEnvironmentVariable("CISTANAS_QA_SEQ_CLI_DLL") is { Length: > 0 }
             ? VerifyAsync(second: false, standaloneCli: true) : Task.CompletedTask;
 
-    private async Task VerifyAsync(bool second, bool drainPublication = false, bool third = false, bool standaloneCli = false, bool randomSecond = false, bool deltaSecond = false, bool deltaAppend = false, bool deltaRename = false, bool deltaUnlink = false, bool largeSequential = false, bool largeDifferential = false, bool largeOverlay = false, bool expandedChanged = false, bool multiDifferential = false, bool bootstrapMulti = false, bool nestedHierarchy = false, bool hierarchyMoves = false, bool abandonedSequential = false, bool hierarchyUnlinks = false, bool hierarchyDirectories = false, bool hierarchyReplace = false, bool initialStream = false, bool initialContinuation = false, bool initialDelta = false, bool multiInitial = false, bool initialOverlay = false, bool initialSameMount = false, bool initialCloseOnly = false, bool initialMultiOverlay = false, bool resolvedStreams = false, bool normalReadProgram = false, bool localWriterClaim = false)
+    private async Task VerifyAsync(bool second, bool drainPublication = false, bool third = false, bool standaloneCli = false, bool randomSecond = false, bool deltaSecond = false, bool deltaAppend = false, bool deltaRename = false, bool deltaUnlink = false, bool largeSequential = false, bool largeDifferential = false, bool largeOverlay = false, bool expandedChanged = false, bool multiDifferential = false, bool bootstrapMulti = false, bool nestedHierarchy = false, bool hierarchyMoves = false, bool abandonedSequential = false, bool hierarchyUnlinks = false, bool hierarchyDirectories = false, bool hierarchyReplace = false, bool initialStream = false, bool initialContinuation = false, bool initialDelta = false, bool multiInitial = false, bool initialOverlay = false, bool initialSameMount = false, bool initialCloseOnly = false, bool initialMultiOverlay = false, bool resolvedStreams = false, bool normalReadProgram = false, bool localWriterClaim = false, bool normalLocalWriterProgram = false)
     {
         bool native = !drainPublication && !deltaSecond && Environment.GetEnvironmentVariable("CISTANAS_QA_SEQ_KERNEL") == "1";
         const string owner = "named-sequential-owner", receiver = "named-sequential-receiver", filename = "received-large.bin";
@@ -2191,6 +2195,8 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                     otherLogin, overlayOracle!);
             if (localWriterClaim)
                 await VerifyLocalWriterAdmissionAsync(pair, finalCut, otherResolvedVolume, otherPin!);
+            if (normalLocalWriterProgram)
+                await VerifyNormalLocalWriterAsync(pair, finalTarget, finalCut, otherResolvedVolume, otherPin!, overlayOracle!);
             await using var restored = BuildHttps(restoredDatabase: Path.Combine(work, V8QuiescedLocalPair.DatabaseFile),
                 restoredReadObjects: new LocalStorageProvider(Path.Combine(work, V8QuiescedLocalPair.ObjectsDirectory), enableImmutableCreate: true));
             await restored.StartAsync();
@@ -2265,6 +2271,149 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                         }), readOnly: true);
             }
             finally { CryptographicOperations.ZeroMemory(ownerGroup); }
+            async Task VerifyNormalLocalWriterAsync(string sourcePair, V8PinnedReadScope prior, long revision,
+                Guid otherVolume, V8SlotSignerPin otherOwnerPin, byte[] initial)
+            {
+                string web = Environment.GetEnvironmentVariable("CISTANAS_QA_V8_PROGRAM_DLL")!;
+                Assert.True(Path.IsPathFullyQualified(web) && File.Exists(web));
+                var cuts = new V8QuiescedLocalPair.VolumeCut[] { new(new(deployment, volume, 1, revision), ownerPin),
+                    new(new(deployment, otherVolume, 1, 0), otherOwnerPin) };
+                string working = Path.Combine(root.FullName, "stock-local-writer-pair");
+                var budget = V8PairVerificationBudget.Default;
+                await V8QuiescedLocalPair.CopyManyAsync(Path.Combine(sourcePair, V8QuiescedLocalPair.DatabaseFile),
+                    Path.Combine(sourcePair, V8QuiescedLocalPair.ObjectsDirectory), working, cuts, login.Token, budget);
+                await V8LocalWriterAdmission.PrepareStoppedAsync(sourcePair, working, cuts, true, budget, login.Token);
+                string tls = Path.Combine(root.FullName, "local-writer-fixture.pfx");
+                const string tlsPassword = "synthetic-local-writer-fixture";
+                File.WriteAllBytes(tls, cert!.Export(X509ContentType.Pkcs12, tlsPassword));
+                byte[] changed = initial.ToArray();
+                const int position = 2 * 1024 * 1024 + 19;
+                byte[] patch = [0x6e, 0x24, 0x13, 0x67]; patch.CopyTo(changed, position);
+                byte[] digest = SHA256.HashData(changed);
+                var next = new V8PinnedReadScope(prior.File, prior.ContentGeneration + 1);
+                using var deadline = CancellationTokenSource.CreateLinkedTokenSource(login.Token);
+                deadline.CancelAfter(TimeSpan.FromMinutes(8));
+                for (int phase = 0; phase < 2; phase++)
+                {
+                    var listener = new System.Net.Sockets.TcpListener(IPAddress.Loopback, 0); listener.Start();
+                    int port = ((IPEndPoint)listener.LocalEndpoint).Port; listener.Stop();
+                    var origin = new Uri($"https://127.0.0.1:{port}/");
+                    var spec = new System.Diagnostics.ProcessStartInfo("dotnet")
+                    { UseShellExecute = false, RedirectStandardOutput = true, RedirectStandardError = true, WorkingDirectory = Path.GetDirectoryName(web)! };
+                    spec.ArgumentList.Add(web);
+                    spec.Environment["ASPNETCORE_ENVIRONMENT"] = "Production";
+                    spec.Environment["Logging__LogLevel__Default"] = "Warning";
+                    spec.Environment["Logging__LogLevel__Microsoft.Hosting.Lifetime"] = "Information";
+                    spec.Environment["AllowedHosts"] = "127.0.0.1";
+                    spec.Environment["CistaNas__Jwt__SigningKey"] = Convert.ToHexString(jwtKey);
+                    spec.Environment["CistaNas__DataRoot"] = working;
+                    spec.Environment["CistaNas__Database__Provider"] = "sqlite";
+                    spec.Environment["CistaNas__Database__ConnectionString"] = Path.Combine(working, V8QuiescedLocalPair.DatabaseFile);
+                    spec.Environment["CistaNas__Storage__Provider"] = "local";
+                    spec.Environment["CistaNas__Storage__EnableImmutableCreate"] = "true";
+                    spec.Environment["CistaNas__Backup__Enabled"] = "false";
+                    spec.Environment["CistaNas__V8__DeploymentId"] = deployment.ToString("D");
+                    string profile = "CistaNas__V8__NormalLocalWriteServing__";
+                    spec.Environment[profile + "Enabled"] = "true";
+                    spec.Environment[profile + "PreviousWritersStopped"] = "true";
+                    spec.Environment[profile + "LoopbackPort"] = port.ToString(System.Globalization.CultureInfo.InvariantCulture);
+                    spec.Environment[profile + "CertificatePath"] = tls;
+                    spec.Environment[profile + "CertificatePassword"] = tlsPassword;
+                    for (int i = 0; i < cuts.Length; i++)
+                    {
+                        var c = cuts[i]; string prefix = profile + $"Volumes__{i}__";
+                        spec.Environment[prefix + "VolumeId"] = c.Expected.VolumeId.ToString("D");
+                        spec.Environment[prefix + "Epoch"] = c.Expected.KeyEpoch.ToString(System.Globalization.CultureInfo.InvariantCulture);
+                        spec.Environment[prefix + "OwnerId"] = c.IndependentlyPinnedOwner.UserId;
+                        spec.Environment[prefix + "OwnerFingerprint"] = c.IndependentlyPinnedOwner.Fingerprint;
+                    }
+                    using var child = System.Diagnostics.Process.Start(spec)!;
+                    var stdout = child.StandardOutput.ReadToEndAsync(); var stderr = child.StandardError.ReadToEndAsync();
+                    try
+                    {
+                        async Task<string> LoginStock(string account)
+                        {
+                            using var transport = new HttpClient(TrustLoopback()) { BaseAddress = origin, Timeout = TimeSpan.FromSeconds(10) };
+                            var ordinary = new CistaNasApiClient(transport);
+                            return await ordinary.LoginAsync(account, fixturePassword, deadline.Token);
+                        }
+                        string? token = null;
+                        for (int i = 0; token is null && i < 100; i++)
+                        {
+                            if (child.HasExited) throw new InvalidOperationException("Stock local writer failed to start.");
+                            try { token = await LoginStock(owner); }
+                            catch (HttpRequestException ex) when (ex.HttpRequestError == HttpRequestError.ConnectionError) { await Task.Delay(200, deadline.Token); }
+                        }
+                        Assert.NotNull(token);
+                        using var client = new CistaNasV8SigningIdentityClient(origin, token!, TrustLoopback());
+                        var identity = Assert.IsType<V8OwnSigningIdentity>(await client.GetOwnAsync(deadline.Token));
+                        Assert.True(client.IsVerifiedNormalLocalWriterSession);
+                        Assert.True(await client.IsOwnerVolumeManagementAvailableAsync(identity, deadline.Token));
+                        var session = client.BindOwnerVolumes(identity, deployment, ownerPin);
+                        Assert.Null(await client.ReadOwnOwnerVolumeAsync(session, otherVolume, deadline.Token));
+                        var state = Assert.IsType<V8OwnOwnerVolume>(await client.ReadOwnOwnerVolumeAsync(session, volume, deadline.Token));
+                        if (phase == 0)
+                        {
+                            await WithNativeMountAsync(client, session, state, ownerEnrollment.Card, streamPath, volumePass, deadline.Token,
+                                async (projection, mount, path) =>
+                                {
+                                    if (native) await RunKernelAsync(mount, () => LinuxE2eeFuseMountHost.RunV8OwnerForeground(projection), async () =>
+                                    {
+                                        using (var handle = File.OpenHandle(path, FileMode.Open, FileAccess.ReadWrite, FileShare.ReadWrite))
+                                        { RandomAccess.Write(handle, patch, position); Assert.Equal(0, NativeSequentialFsync(handle)); }
+                                        await WaitNoHandlesAsync(() => projection.HasActiveHandle);
+                                    });
+                                    else
+                                    {
+                                        ulong handle = await projection.OpenExistingAsync(streamPath, true, false, false, deadline.Token);
+                                        try { await projection.WriteAsync(handle, patch, position, deadline.Token); await projection.FsyncAsync(handle, deadline.Token); }
+                                        finally { await projection.ReleaseAsync(handle); }
+                                    }
+                                }, knownLengthCommunication: phrase, requireKernel: native, allowBoundedRandomReplacement: true,
+                                allowPrivateDifferentialReplacement: true, allowVolumeDifferentialReplacement: true, resolvedStreams: true);
+                        }
+                        using var key = V8OwnerPasswordBootstrap.Open(state.Scope, state.PasswordWrap, volumePass);
+                        byte[] group = key.Borrow().ToArray();
+                        try
+                        {
+                            var view = Assert.IsType<V8VerifiedNamespace>(await client.ListVerifiedOwnerNamespaceAsync(session, ownerEnrollment.Card, volume, 1, group, deadline.Token));
+                            Assert.Equal(revision + 1, view.CatalogRevision);
+                            var entry = Assert.Single(view.Entries.Where(e => e.RelativePath == streamPath));
+                            Assert.Equal(next, entry.FileScope);
+                            using var reader = await client.OpenVerifiedOwnerPinnedFileAsync(session, next, entry.VerifiedMetadata!, group, deadline.Token);
+                            Assert.Equal(digest, await HashReader(reader));
+                            using var recipientClient = new CistaNasV8SigningIdentityClient(origin, await LoginStock(receiver), TrustLoopback());
+                            var recipientSession = recipientClient.BindReceiverSlots(Assert.IsType<V8OwnSigningIdentity>(await recipientClient.GetOwnAsync()), deployment, recipientPin);
+                            var registered = Assert.IsType<V8ReceiverSlotRegistration>(await recipientClient.ReadReceiverSlotAsync(recipientSession, slot));
+                            var attachment = Assert.IsType<CistaNasV8SigningIdentityClient.V8ReceivedKey>(await recipientClient.ReadReceivedKeyAsync(recipientSession, expectedKey, registered, ownerPin));
+                            var received = Assert.IsType<V8VerifiedNamespace>(await recipientClient.ListVerifiedReceiverNamespaceAsync(recipientSession, attachment, slotPass, deadline.Token));
+                            using var recipientReader = await recipientClient.OpenRecipientPinnedFileAsync(recipientSession, attachment, next,
+                                Assert.Single(received.Entries.Where(e => e.FileScope == next)).VerifiedMetadata!, slotPass, deadline.Token);
+                            Assert.Equal(digest, await HashReader(recipientReader));
+                        }
+                        finally { CryptographicOperations.ZeroMemory(group); }
+                        // SIGTERM to only the fixture-owned child requests graceful host stop and durable release.
+                        using var terminate = System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo("kill")
+                        { ArgumentList = { "-TERM", child.Id.ToString(System.Globalization.CultureInfo.InvariantCulture) }, UseShellExecute = false })!;
+                        await terminate.WaitForExitAsync(deadline.Token); Assert.Equal(0, terminate.ExitCode);
+                        await child.WaitForExitAsync(deadline.Token);
+                        Assert.Equal(0, child.ExitCode);
+                        Console.WriteLine($"V8_NORMAL_LOCAL_WRITER_{(native ? "NATIVE" : "HTTPS")}_G4_SHA {Convert.ToHexString(digest)} PHASE={phase} BYTES={changed.Length}");
+                    }
+                    finally
+                    {
+                        if (!child.HasExited) { child.Kill(entireProcessTree: true); await child.WaitForExitAsync(); }
+                        var diagnostics = (await stdout) + (await stderr);
+                        if (child.ExitCode != 0) Console.WriteLine(diagnostics[^Math.Min(diagnostics.Length, 8192)..]);
+                    }
+                }
+                string independent = Path.Combine(root.FullName, "stock-writer-g4-independent");
+                cuts[0] = cuts[0] with { Expected = cuts[0].Expected with { CatalogRevision = revision + 1 } };
+                await V8QuiescedLocalPair.CopyManyAsync(Path.Combine(working, V8QuiescedLocalPair.DatabaseFile),
+                    Path.Combine(working, V8QuiescedLocalPair.ObjectsDirectory), independent, cuts, deadline.Token, budget);
+                Console.WriteLine("V8_NORMAL_LOCAL_WRITER_GRACEFUL_RESTART_INDEPENDENT_G4_PAIR");
+            }
+
             async Task VerifyLocalWriterAdmissionAsync(string sourcePair, long revision, Guid otherVolume, V8SlotSignerPin secondPin)
             {
                 var cuts = new V8QuiescedLocalPair.VolumeCut[]

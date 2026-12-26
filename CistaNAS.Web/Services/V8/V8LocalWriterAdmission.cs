@@ -118,6 +118,25 @@ internal static class V8LocalWriterAdmission
             && await BothMatchAsync(db, storage, closed, ct);
     }
 
+    internal static async Task<V8QuiescedLocalPair.VolumeCut[]> ReadCurrentPinnedCutsAsync(string workRoot,
+        IReadOnlyList<V8QuiescedLocalPair.VolumeCut> pinnedOwners, CancellationToken ct)
+    {
+        string root = await RequireRoleAsync(workRoot, ct);
+        var pins = Freeze(pinnedOwners);
+        await using var db = Open(root, readOnly: true);
+        var actual = await db.V8VolumeAuthorities.AsNoTracking().Take(V8QuiescedLocalPair.MaxPairedVolumes + 1).ToArrayAsync(ct);
+        if (pins.Length != actual.Length) throw new InvalidDataException("The prepared local writer authority set changed.");
+        return pins.Select(pin =>
+        {
+            var scope = actual.SingleOrDefault(v => v.DeploymentId == pin.Expected.DeploymentId && v.VolumeId == pin.Expected.VolumeId
+                && v.OwnerId == pin.IndependentlyPinnedOwner.UserId && v.KeyEpoch == pin.Expected.KeyEpoch
+                && v.ProtocolVersion == 8 && !v.IsRetired);
+            if (scope?.CatalogRevision is not long revision || revision < 0 || revision > V8PairedSnapshotVerifier.MaxReceipts)
+                throw new InvalidDataException("The pinned local writer authority is unavailable.");
+            return pin with { Expected = pin.Expected with { CatalogRevision = revision } };
+        }).ToArray();
+    }
+
     // No generic ordinary profile may use a prepared/claimed local V8 writer root.
     // This guard performs a read-only probe of the configured existing local DB.
     // An old schema without the admission table is not a prepared V8 writer.
@@ -189,7 +208,7 @@ internal static class V8LocalWriterAdmission
     }
     private static LocalStorageProvider Storage(string root)
         => new(V8NormalReadAdmission.RequireDirectory(Path.Combine(root, V8QuiescedLocalPair.ObjectsDirectory)), enableImmutableCreate: true);
-    private static AppDbContext Open(string root, bool readOnly)
+    internal static AppDbContext Open(string root, bool readOnly)
     {
         string path = Path.Combine(root, V8QuiescedLocalPair.DatabaseFile);
         V8NormalReadAdmission.RejectLink(path);
