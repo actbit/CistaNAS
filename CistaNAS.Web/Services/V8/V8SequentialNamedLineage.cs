@@ -144,6 +144,17 @@ internal static class V8SequentialNamedLineage
         if (initial.Generation != 1 || throughGeneration is < 1 or > MaxNamedContentGeneration) return false;
         if (!await V8RetainedInitialStreamProof.VerifyIfExistsAsync(db, file, initial, owner, ct)) return false;
         if (throughGeneration == 1) return true;
+        byte[]? overlayInitialReceipt = null;
+        if (await V8RetainedInitialStreamProof.ExistsAsync(db, file, ct)
+            || await V8InitialOverlayStore.Drafts(db, file.DeploymentId, file.VolumeId).AnyAsync(r => r.FileId == file.FileId, ct))
+        {
+            var card = await ReadOwnerCardAsync(db, file.DeploymentId, owner, ct);
+            if (card is null) return false;
+            var anchor = await V8RetainedInitialStreamProof.ReadOverlayAnchorAsync(db, file, initial,
+                new(owner, card.Fingerprint), card, ct);
+            if (anchor is null) return false;
+            overlayInitialReceipt = anchor.Receipt;
+        }
         int count = checked((int)(throughGeneration - 1));
         var receipts = await db.Set<V8SaveOperationReceipt>().AsNoTracking().Where(r =>
             r.DeploymentId == file.DeploymentId && r.VolumeId == file.VolumeId && r.FileId == file.FileId
@@ -166,8 +177,11 @@ internal static class V8SequentialNamedLineage
                 || prior.ExpectedPlaintextLength is < 0 or > V8SequentialSavePreparation.MaxSupportedPlainLength) return false;
             var exact = new V8SequentialReservation(new(file, generation), receipt.SaveId,
                 prior.ExpectedPlaintextLength, V8SequentialSavePreparation.PlainChunkLimit);
+            byte[] namedReceipt = BindReceipt(digest, initial);
+            if (generation == 2 && overlayInitialReceipt is not null)
+                namedReceipt = V8InitialOverlayPublication.BindContinuationReceipt(namedReceipt, overlayInitialReceipt);
             if (!V8SequentialCommitBinding.Matches(prior, exact, owner, digest)
-                || !V8SequentialCommitBinding.Matches(receipt, exact, owner, BindReceipt(digest, initial))) return false;
+                || !V8SequentialCommitBinding.Matches(receipt, exact, owner, namedReceipt)) return false;
             long bytes = Math.Max(1L, (exact.Length + exact.PlainChunkBytes - 1) / exact.PlainChunkBytes);
             if (prior.ReservedCiphertextBytes != exact.Length + bytes * E2eeCrypto.ChunkOverhead + E2eeCrypto.SaltSize)
                 return false;

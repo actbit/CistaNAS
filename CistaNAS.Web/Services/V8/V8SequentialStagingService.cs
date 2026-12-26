@@ -445,7 +445,6 @@ internal sealed class V8SequentialStagingService(AppDbContext db, IStorageProvid
         else if (enableNamedInitialContinuation)
         {
             if (enableNamedInitial || enableSecondNamedReplacement || enableBoundedNamedHistory || request.PreviousGeneration != 1
-                || await V8InitialOverlayStore.Drafts(db, file.DeploymentId, file.VolumeId).AnyAsync(r => r.FileId == file.FileId, ct)
                 || await V8SequentialCommittedReadService.ReadNamedUnderSnapshotAsync(db, new(file, 1), owner, ct)
                     is not { Reservation.InitialName: not null } initial)
                 throw new InvalidDataException("The exact current named initial stream is required for G2.");

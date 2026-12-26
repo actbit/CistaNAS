@@ -463,6 +463,10 @@ internal sealed partial class V8DeltaCommittedStore(AppDbContext db, IStoragePro
             || !V8InitialNameLineage.TryRead(row, out var initial) || initial is null)
             return null;
         var file = expected.File;
+        // Overlay-origin G3 requires its own retained initial and G2 domain.
+        // Do not interpret it as a known-length streamed G1 delta yet.
+        if (await V8InitialOverlayStore.Drafts(db, file.DeploymentId, file.VolumeId).AnyAsync(r => r.FileId == file.FileId, ct))
+            return null;
         var card = await V8SequentialNamedLineage.ReadOwnerCardAsync(db, file.DeploymentId, pin.UserId, ct);
         if (card is null || !V8ContactIdentity.TryConfirmPin(card, file.DeploymentId, pin.UserId, pin.Fingerprint, out _)
             || await V8SequentialNamedLineage.VerifyInitialAsync(db, file, initial, card, ct, allowFirstRenameAtGeneration: generation,
@@ -779,8 +783,9 @@ internal sealed partial class V8DeltaCommittedStore(AppDbContext db, IStoragePro
         var store = new V8FileDescriptorStore(db);
         if (string.IsNullOrWhiteSpace(Owner) || Owner.Length > 256
             || await store.LockCatalogAuthorityAsync(file.DeploymentId, file.VolumeId, file.KeyEpoch, Owner, ct)
-                != V8DescriptorWriteResult.Written || await V8RootUnlinkVisibility.ExistsAsync(db, file, ct))
-            throw new InvalidDataException("The differential file scope is not authorized.");
+                != V8DescriptorWriteResult.Written || await V8RootUnlinkVisibility.ExistsAsync(db, file, ct)
+            || await V8InitialOverlayStore.Drafts(db, file.DeploymentId, file.VolumeId).AnyAsync(r => r.FileId == file.FileId, ct))
+            throw new InvalidDataException("The differential file scope or overlay-origin continuation is not authorized.");
         return store;
     }
 

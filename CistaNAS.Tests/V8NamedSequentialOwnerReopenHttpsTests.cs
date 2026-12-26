@@ -61,6 +61,9 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
     [Fact] public Task OwnerAndRecipientCannotReadNestedUnlinksAcrossGenerationsAfterIndependentRestart()
         => VerifyAsync(second: false, nestedHierarchy: true, hierarchyMoves: true, hierarchyUnlinks: true);
 
+    [Fact] public Task OwnerAndRecipientReopenUnknownLengthInitialOverlayContinuationAfterIndependentRestart()
+        => VerifyAsync(second: false, initialStream: true, initialOverlay: true, initialContinuation: true);
+
     [Fact] public Task OwnerAndRecipientReopenUnknownLengthInitialOverlayAfterIndependentRestart()
         => VerifyAsync(second: false, initialStream: true, initialOverlay: true);
 
@@ -1756,8 +1759,8 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                                             finally { await projection.ReleaseAsync(handle); }
                                         }
                                         await WaitNoHandlesAsync(() => projection.HasActiveHandle);
-                                        if (native) Console.WriteLine("V8_INITIAL_CONTINUATION_NATIVE_RANDOM_WRITE_G1_G2");
-                                        else Console.WriteLine("V8_INITIAL_CONTINUATION_MANAGED_RANDOM_WRITE_G1_G2");
+                                        if (native) Console.WriteLine(initialOverlay ? "V8_INITIAL_OVERLAY_CONTINUATION_NATIVE_RANDOM_WRITE_G1_G2" : "V8_INITIAL_CONTINUATION_NATIVE_RANDOM_WRITE_G1_G2");
+                                        else Console.WriteLine(initialOverlay ? "V8_INITIAL_OVERLAY_CONTINUATION_MANAGED_RANDOM_WRITE_G1_G2" : "V8_INITIAL_CONTINUATION_MANAGED_RANDOM_WRITE_G1_G2");
                                     }
                                     if (native) await RunKernelAsync(mount, () => LinuxE2eeFuseMountHost.RunV8OwnerForeground(projection), Edit);
                                     else await Edit();
@@ -1765,7 +1768,8 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                         }
                         else
                         {
-                            using var data = new GeneratedBytes(streamLength, editedOffset, edited);
+                            if (initialOverlay) edited.CopyTo(overlayOracle!, checked((int)editedOffset));
+                            using Stream data = initialOverlay ? new MemoryStream(overlayOracle!, writable: false) : new GeneratedBytes(streamLength, editedOffset, edited);
                             Assert.Equal(finalTarget, await client.ReplacePrivateSequentialOwnerFileAsync(loginSession, finalTarget,
                                 Guid.NewGuid(), data.Length, data, group, phrase, login.Token));
                         }
@@ -1781,6 +1785,7 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                     $"Data Source={Path.Combine(beforePair, V8QuiescedLocalPair.DatabaseFile)};Mode=ReadOnly;Pooling=False").Options);
                 Assert.Equal(beforeReport, await V8PairedSnapshotVerifier.VerifySignedNamespaceAsync(beforeDatabase,
                     new LocalStorageProvider(Path.Combine(beforePair, V8QuiescedLocalPair.ObjectsDirectory)), new(deployment, volume, 1, 3), ownerPin, login.Token));
+                if (initialOverlay) edited.CopyTo(overlayOracle!, checked((int)editedOffset));
                 finalCut = 4;
             }
             if (initialDelta)
@@ -1892,10 +1897,10 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                     Assert.Equal(readScope, b.FileScope);
                     using var aReader = await owned.OpenVerifiedOwnerPinnedFileAsync(ownerSession, readScope, a.VerifiedMetadata!, ownerGroup, login.Token);
                     using var bReader = await recipient.OpenRecipientPinnedFileAsync(recipientSession, received, readScope, b.VerifiedMetadata!, slotPass, login.Token);
-                    using Stream expectedData = initialOverlay && readScope == target ? new MemoryStream(overlayOracle!, writable: false) : (readScope == finalTarget && (initialContinuation || multiInitial) || readScope == extraStream) ? new GeneratedBytes(bytes, editedOffset, edited) : new GeneratedBytes(bytes);
+                    using Stream expectedData = initialOverlay && (readScope == target || readScope == finalTarget) ? new MemoryStream(overlayOracle!, writable: false) : (readScope == finalTarget && (initialContinuation || multiInitial) || readScope == extraStream) ? new GeneratedBytes(bytes, editedOffset, edited) : new GeneratedBytes(bytes);
                     byte[] hash = SHA256.HashData(expectedData);
                     Assert.Equal(hash, await HashReader(aReader)); Assert.Equal(hash, await HashReader(bReader));
-                    Console.WriteLine($"V8_{(initialOverlay ? "INITIAL_OVERLAY" : multiInitial ? "MULTI_INITIAL" : initialDelta ? "INITIAL_DELTA" : initialContinuation ? "INITIAL_CONTINUATION" : "INITIAL_STREAM")}_INDEPENDENT_OWNER_RECIPIENT_SHA {Convert.ToHexString(hash)} BYTES={bytes} G{readScope.ContentGeneration}");
+                    Console.WriteLine($"V8_{(initialOverlay && initialContinuation ? "INITIAL_OVERLAY_CONTINUATION" : initialOverlay ? "INITIAL_OVERLAY" : multiInitial ? "MULTI_INITIAL" : initialDelta ? "INITIAL_DELTA" : initialContinuation ? "INITIAL_CONTINUATION" : "INITIAL_STREAM")}_INDEPENDENT_OWNER_RECIPIENT_SHA {Convert.ToHexString(hash)} BYTES={bytes} G{readScope.ContentGeneration}");
                 }
                 if (native)
                     await WithNativeMountAsync(owned, ownerSession, volumeState, ownerEnrollment.Card, streamPath, volumePass, login.Token,
@@ -1911,7 +1916,7 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                                 Assert.Equal(SHA256.HashData(expectedExtra), SHA256.HashData(extraData));
                             }
                             await WaitNoHandlesAsync(() => projection.HasActiveHandle);
-                            Console.WriteLine(initialOverlay ? "V8_INITIAL_OVERLAY_NATIVE_INDEPENDENT_READONLY_FULL_SHA" : multiInitial ? "V8_MULTI_INITIAL_NATIVE_INDEPENDENT_READONLY_TWO_SHA" : initialDelta ? "V8_INITIAL_DELTA_NATIVE_INDEPENDENT_READONLY_FULL_SHA" : initialContinuation ? "V8_INITIAL_CONTINUATION_NATIVE_INDEPENDENT_READONLY_FULL_SHA" : "V8_INITIAL_STREAM_NATIVE_INDEPENDENT_READONLY_FULL_SHA");
+                            Console.WriteLine(initialOverlay && initialContinuation ? "V8_INITIAL_OVERLAY_CONTINUATION_NATIVE_INDEPENDENT_READONLY_FULL_SHA" : initialOverlay ? "V8_INITIAL_OVERLAY_NATIVE_INDEPENDENT_READONLY_FULL_SHA" : multiInitial ? "V8_MULTI_INITIAL_NATIVE_INDEPENDENT_READONLY_TWO_SHA" : initialDelta ? "V8_INITIAL_DELTA_NATIVE_INDEPENDENT_READONLY_FULL_SHA" : initialContinuation ? "V8_INITIAL_CONTINUATION_NATIVE_INDEPENDENT_READONLY_FULL_SHA" : "V8_INITIAL_STREAM_NATIVE_INDEPENDENT_READONLY_FULL_SHA");
                         }), readOnly: true);
             }
             finally { CryptographicOperations.ZeroMemory(ownerGroup); }

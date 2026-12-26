@@ -101,6 +101,29 @@ internal static class V8RetainedInitialStreamProof
         return card is not null && await ReadAsync(db, file, initial, new(owner, card.Fingerprint), card, ct) is not null;
     }
 
+    internal sealed record OverlayAnchor(byte[]? Receipt)
+    {
+        internal bool IsOverlay => Receipt is not null;
+    }
+
+    internal static async Task<OverlayAnchor?> ReadOverlayAnchorAsync(AppDbContext db, V8FileDekContext file,
+        V8InitialNameLineage initial, V8SlotSignerPin pin, V8ContactIdentityCard card, CancellationToken ct)
+    {
+        var rows = await InitialRows(db, file).Take(2).ToArrayAsync(ct);
+        if (rows.Length > 1) return null;
+        bool exists = await V8InitialOverlayStore.Drafts(db, file.DeploymentId, file.VolumeId)
+            .AnyAsync(r => r.FileId == file.FileId, ct);
+        // The canonical G1 admission's explicit draft ID and retained draft
+        // row must agree. Historical ordinary known-length streams keep their domain.
+        if (rows.Length == 0 || rows[0].InitialOverlayDraftId is null)
+            return exists ? null : new(null);
+        if (!exists || await ReadAsync(db, file, initial, pin, card, ct) is null) return null;
+        var row = rows[0];
+        var receipt = await db.Set<V8SaveOperationReceipt>().AsNoTracking().SingleOrDefaultAsync(r =>
+            r.DeploymentId == file.DeploymentId && r.VolumeId == file.VolumeId && r.FileId == file.FileId && r.SaveId == row.SaveId, ct);
+        return receipt?.IntentSha256 is { Length: 32 } digest ? new(digest.ToArray()) : null;
+    }
+
     internal static async Task<V8SequentialCommitIntent?> ReadAsync(AppDbContext db, V8FileDekContext file,
         V8InitialNameLineage initial, V8SlotSignerPin pin, V8ContactIdentityCard card, CancellationToken ct)
     {
@@ -119,7 +142,9 @@ internal static class V8RetainedInitialStreamProof
             || !CryptographicOperations.FixedTimeEquals(initial.Sha256, V8AtomicNamedCreate.Digest(name))) return null;
         var receipt = await db.Set<V8SaveOperationReceipt>().AsNoTracking().SingleOrDefaultAsync(r =>
             r.DeploymentId == file.DeploymentId && r.VolumeId == file.VolumeId && r.FileId == file.FileId && r.SaveId == row.SaveId, ct);
-        if (!V8SequentialCommitBinding.Matches(receipt, request, pin.UserId, V8SequentialNamedLineage.BindReceipt(ready, initial))) return null;
+        var binding = await V8InitialOverlayPublication.BindAsync(db, request, pin,
+            V8SequentialNamedLineage.BindReceipt(ready, initial), row.InitialOverlayDraftId, completed: true, ct);
+        if (binding is null || !V8SequentialCommitBinding.Matches(receipt, request, pin.UserId, binding.Digest)) return null;
         var count = (int)Math.Max(1L, (request.Length + request.PlainChunkBytes - 1) / request.PlainChunkBytes);
         if (count > V8SequentialSavePreparation.MaxSupportedObjects) return null;
         var ordinals = await db.Set<V8SequentialOrdinalRecord>().AsNoTracking().Where(r => r.DeploymentId == file.DeploymentId

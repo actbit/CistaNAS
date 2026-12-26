@@ -157,6 +157,14 @@ internal sealed class V8SequentialCommittedReadService(AppDbContext db)
             if (overlay is null || overlay.IsOverlay != V8SequentialMarker.IsOverlayInitial(row.ObjectManifest)) return null;
             expectedDigest = overlay.Digest;
         }
+        if (continuation)
+        {
+            if (initial is null) return null;
+            var anchor = await V8RetainedInitialStreamProof.ReadOverlayAnchorAsync(db, file, initial, pin, card, ct);
+            if (anchor is null || anchor.IsOverlay != V8SequentialMarker.IsOverlayContinuation(row.ObjectManifest)) return null;
+            if (anchor.Receipt is { } initialReceipt)
+                expectedDigest = V8InitialOverlayPublication.BindContinuationReceipt(expectedDigest, initialReceipt);
+        }
         if (!CryptographicOperations.FixedTimeEquals(digest, expectedDigest)) return null;
         if (r.Length is < 0 or > V8SequentialSavePreparation.MaxSupportedPlainLength) return null;
         int count = (int)Math.Max(1, (r.Length + r.PlainChunkBytes - 1L) / r.PlainChunkBytes);
