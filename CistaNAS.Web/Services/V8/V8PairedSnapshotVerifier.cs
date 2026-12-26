@@ -345,6 +345,19 @@ internal static class V8PairedSnapshotVerifier
                     throw new SnapshotRejection("V8 differential snapshot has unexpected name history.");
                 names.Remove(file.FileId);
                 }
+                if (V8DeltaMarker.HasRetainedInitial(file.ObjectManifest))
+                {
+                    if (!V8InitialNameLineage.TryRead(file, out var initial) || initial is null
+                        || await V8RetainedInitialStreamProof.ReadAsync(db, scope, initial, pinnedOwner, card, ct) is not { } historical)
+                        throw new SnapshotRejection("The differential snapshot lacks its verified historical G1 proof.");
+                    foreach (var old in historical.Objects)
+                    {
+                        bytes += old.CiphertextLength;
+                        if (bytes > budget.MaxCiphertextBytes) throw new SnapshotRejection("V8 snapshot ciphertext byte limit exceeded.");
+                        objects.Add((V8SequentialStagingService.ObjectKey(historical.Reservation, old.Ordinal),
+                            old.CiphertextLength, Convert.FromHexString(old.CiphertextSha256)));
+                    }
+                }
                 foreach (var reference in delta.Objects)
                 {
                     bytes += reference.Length;
