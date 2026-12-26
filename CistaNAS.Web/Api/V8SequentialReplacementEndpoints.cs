@@ -33,28 +33,41 @@ internal static class V8SequentialReplacementEndpoints
             enableSecondNamedReplacement: enableSecondNamedReplacement, writerDrain: writerDrain,
             enableBoundedNamedHistory: enableBoundedNamedHistory, writeLimits: writeLimits);
 
-    private static void MapCore(IEndpointRouteBuilder app, V8PinnedReadScope target, V8SlotSignerPin pin,
+    internal static void MapPrivateVolumeNamedSequentialBootstrap(this IEndpointRouteBuilder app,
+        V8OwnerBootstrapScope scope, V8SlotSignerPin pin, Func<AppDbContext> open, IStorageProvider objects,
+        bool explicitlyEnabled, V8SequentialWriterDrain? writerDrain = null, V8SequentialWriteLimits? writeLimits = null)
+    {
+        if (!explicitlyEnabled) return;
+        if (scope.ProtocolVersion != 8 || scope.OwnerId != pin.UserId)
+            throw new ArgumentException("The explicit private sequential bootstrap owner is required.");
+        MapCore(app, new(new(scope.DeploymentId, scope.VolumeId, Guid.Empty, scope.KeyEpoch), 2), pin,
+            open, objects, true, named: true, writerDrain: writerDrain, writeLimits: writeLimits, volumeScoped: true);
+    }
+
+    private static void MapCore(IEndpointRouteBuilder app, V8PinnedReadScope configured, V8SlotSignerPin pin,
         Func<AppDbContext> open, IStorageProvider objects, bool explicitlyEnabled, bool named, bool enableSecondNamedReplacement = false,
-        V8SequentialWriterDrain? writerDrain = null, bool enableBoundedNamedHistory = false, V8SequentialWriteLimits? writeLimits = null)
+        V8SequentialWriterDrain? writerDrain = null, bool enableBoundedNamedHistory = false, V8SequentialWriteLimits? writeLimits = null, bool volumeScoped = false)
     {
         if (!explicitlyEnabled) return;
         var policy = writeLimits ?? V8SequentialWriteLimits.Default;
-        if (target is not { ContentGeneration: >= 2, File: { } file }
-            || file.DeploymentId == Guid.Empty || file.VolumeId == Guid.Empty || file.FileId == Guid.Empty
+        if (configured is not { ContentGeneration: >= 2, File: { } file }
+            || file.DeploymentId == Guid.Empty || file.VolumeId == Guid.Empty || !volumeScoped && file.FileId == Guid.Empty
             || file.KeyEpoch < 1 || string.IsNullOrWhiteSpace(pin.UserId))
-            throw new ArgumentException("A single authorized existing-file capability is required.", nameof(target));
-        if (enableSecondNamedReplacement && (!named || target.ContentGeneration != 3))
-            throw new ArgumentException("The second named replacement requires the exact G3 target.", nameof(target));
+            throw new ArgumentException("A single authorized existing-file capability is required.", nameof(configured));
+        if (enableSecondNamedReplacement && (!named || configured.ContentGeneration != 3))
+            throw new ArgumentException("The second named replacement requires the exact G3 target.", nameof(configured));
         if (enableBoundedNamedHistory && (!named || enableSecondNamedReplacement
-            || target.ContentGeneration is < 4 or > V8SequentialNamedLineage.MaxNamedContentGeneration))
-            throw new ArgumentException("The private bounded named history requires an exact supported later target.", nameof(target));
+            || configured.ContentGeneration is < 4 or > V8SequentialNamedLineage.MaxNamedContentGeneration))
+            throw new ArgumentException("The private bounded named history requires an exact supported later target.", nameof(configured));
+        if (volumeScoped && (!named || configured.ContentGeneration != 2 || enableSecondNamedReplacement || enableBoundedNamedHistory))
+            throw new ArgumentException("A scoped sequential bootstrap may publish only G2.");
         // The host may supply one shared lifecycle object when binding these
         // routes. Closing it permanently stops new mutation requests, including
         // retries, while existing requests retain their leases through provider I/O.
         var drain = V8OwnerWriteLifecycle.Bind(app, writerDrain);
-        var api = app.MapGroup(V8SequentialReplacementHttp.Route)
+        var root = app.MapGroup(V8SequentialReplacementHttp.Route)
             .RequireAuthorization(new AuthorizeAttribute { AuthenticationSchemes = JwtBearerDefaults.AuthenticationScheme });
-        api.AddEndpointFilter(async (context, next) =>
+        root.AddEndpointFilter(async (context, next) =>
         {
             HttpContext http = context.HttpContext;
             http.Response.Headers.CacheControl = "no-store";
@@ -68,10 +81,19 @@ internal static class V8SequentialReplacementEndpoints
             catch (Exception e) when (e is InvalidDataException or System.Text.Json.JsonException or EndOfStreamException)
             { return Results.Conflict(); }
         });
+        var api = volumeScoped ? root.MapGroup("/files/{fileId:guid}") : root;
+        V8PinnedReadScope Target(HttpContext http)
+        {
+            if (!volumeScoped) return configured;
+            if (!Guid.TryParse(http.Request.RouteValues["fileId"]?.ToString(), out var id) || id == Guid.Empty)
+                throw new InvalidDataException("An exact file-scoped sequential bootstrap route is required.");
+            return new(new(configured.File.DeploymentId, configured.File.VolumeId, id, configured.File.KeyEpoch), 2);
+        }
         // Read-only hint for the already explicitly bound private named writer.
         // It is not a reservation, a new authority, or a normal Program route.
-        if (named) api.MapGet("/capability", async Task<IResult> (Guid volume, CancellationToken ct) =>
+        if (named) api.MapGet("/capability", async Task<IResult> (HttpContext http, Guid volume, CancellationToken ct) =>
         {
+            var target = Target(http);
             if (volume != target.File.VolumeId) return Results.NotFound();
             if (!drain.IsAccepting) return Results.StatusCode(StatusCodes.Status503ServiceUnavailable);
             await using var db = open();
@@ -96,7 +118,7 @@ internal static class V8SequentialReplacementEndpoints
             if (http.Request.ContentLength is not (> 0 and <= 4096))
                 return Results.BadRequest();
             var request = await http.Request.ReadFromJsonAsync<V8SequentialReservation>(ct);
-            if (request?.Target != target) return Results.NotFound();
+            if (request?.Target != Target(http)) return Results.NotFound();
             await using var db = open();
             await new V8SequentialStagingService(db, objects, pin.UserId, enableSecondNamedReplacement, enableBoundedNamedHistory, policy).CreateAsync(request, ct);
             return Results.NoContent();
@@ -110,7 +132,7 @@ internal static class V8SequentialReplacementEndpoints
                 || http.Request.Headers["X-Sequential-Cipher-Sha256"].Count != 1)
                 return Results.BadRequest();
             await using var db = open();
-            var binding = await LoadBoundAsync(db, save, ct);
+            var binding = await LoadBoundAsync(db, Target(http), save, ct);
             if (binding is null) return Results.NotFound();
             var item = new V8SequentialObject(ordinal, (int)http.Request.ContentLength.Value,
                 http.Request.Headers["X-Sequential-Cipher-Sha256"].ToString());
@@ -128,18 +150,18 @@ internal static class V8SequentialReplacementEndpoints
             // JSON may carry base64; the service still enforces the canonical 128 KiB intent.
             if (http.Request.ContentLength is not (> 0 and <= 192 * 1024)) return Results.BadRequest();
             var intent = await http.Request.ReadFromJsonAsync<V8SequentialCommitIntent>(ct);
-            if (intent?.Reservation?.Target != target) return Results.NotFound();
+            if (intent?.Reservation?.Target != Target(http)) return Results.NotFound();
             return await FinalizeAsync(intent, ct);
         });
         api.MapPost("/final-compact", async Task<IResult> (HttpContext http, CancellationToken ct) =>
         {
             if (http.Request.ContentLength is not (> 0 and <= 8192)) return Results.BadRequest();
             var header = await http.Request.ReadFromJsonAsync<V8SequentialCompactFinal>(CompactJson, ct);
-            if (header?.Reservation?.Target != target) return Results.NotFound();
+            if (header?.Reservation?.Target != Target(http)) return Results.NotFound();
             V8SequentialCommitIntent intent;
             await using (var binding = open())
             {
-                if (await LoadBoundAsync(binding, header.Reservation.SaveId, ct) != header.Reservation)
+                if (await LoadBoundAsync(binding, Target(http), header.Reservation.SaveId, ct) != header.Reservation)
                     return Results.NotFound();
                 intent = await new V8SequentialStagingService(binding, objects, pin.UserId,
                     enableSecondNamedReplacement, enableBoundedNamedHistory, policy).ReconstructCompactAsync(header, ct);
@@ -149,7 +171,7 @@ internal static class V8SequentialReplacementEndpoints
         async Task<IResult> FinalizeAsync(V8SequentialCommitIntent intent, CancellationToken ct, bool compact = false)
         {
             await using (var admission = open())
-                if (await LoadBoundAsync(admission, intent.Reservation.SaveId, ct) != intent.Reservation)
+                if (await LoadBoundAsync(admission, intent.Reservation.Target, intent.Reservation.SaveId, ct) != intent.Reservation)
                     return Results.NotFound();
             if (!await HasExactCommittedAsync(intent, ct))
             {
@@ -170,28 +192,28 @@ internal static class V8SequentialReplacementEndpoints
             return Results.Ok(named ? await publisher.PublishNamedReplacementAsync(intent, ct)
                 : await publisher.PublishUnnamedReplacementAsync(intent, ct));
         }
-        api.MapGet("/current", async Task<IResult> (CancellationToken ct) =>
+        api.MapGet("/current", async Task<IResult> (HttpContext http, CancellationToken ct) =>
         {
             await using var db = open();
-            var current = await DescribeCurrentAsync(db, ct);
+            var current = await DescribeCurrentAsync(db, Target(http), ct);
             return current is null ? Results.NotFound() : Results.Ok(current);
         });
-        api.MapGet("/current/{ordinal:int}", async Task<IResult> (int ordinal, CancellationToken ct) =>
+        api.MapGet("/current/{ordinal:int}", async Task<IResult> (HttpContext http, int ordinal, CancellationToken ct) =>
         {
             await using var db = open();
-            var current = await DescribeCurrentAsync(db, ct);
+            var current = await DescribeCurrentAsync(db, Target(http), ct);
             if (current is null || ordinal < 0 || ordinal >= current.Objects.Count) return Results.NotFound();
             var payload = await objects.ReadAsync(V8SequentialStagingService.ObjectKey(current.Reservation, ordinal), ct);
             return payload is null || payload.Length != current.Objects[ordinal].CiphertextLength
                 ? Results.NotFound() : Results.Bytes(payload, "application/octet-stream");
         });
-        Task<V8SequentialCommitIntent?> DescribeCurrentAsync(AppDbContext db, CancellationToken ct)
+        Task<V8SequentialCommitIntent?> DescribeCurrentAsync(AppDbContext db, V8PinnedReadScope target, CancellationToken ct)
         {
             var reader = new V8SequentialCommittedReadService(db);
             return named ? reader.DescribeNamedOwnAsync(target, pin, ct) : reader.DescribeOwnAsync(target, pin, ct);
         }
 
-        async Task<V8SequentialReservation?> LoadBoundAsync(AppDbContext db, Guid save, CancellationToken ct)
+        async Task<V8SequentialReservation?> LoadBoundAsync(AppDbContext db, V8PinnedReadScope target, Guid save, CancellationToken ct)
         {
             var row = await V8SequentialCommitBinding.FindAdmissionAsync(db, target.File, save, ct);
             if (row is null || row.OwnerId != pin.UserId || row.FormatVersion != 1
@@ -204,7 +226,7 @@ internal static class V8SequentialReplacementEndpoints
         async Task<bool> HasExactCommittedAsync(V8SequentialCommitIntent supplied, CancellationToken ct)
         {
             await using var db = open();
-            var current = await DescribeCurrentAsync(db, ct);
+            var current = await DescribeCurrentAsync(db, supplied.Reservation.Target, ct);
             return current is not null && CryptographicOperations.FixedTimeEquals(
                 V8SequentialCommitBinding.Digest(current),
                 V8SequentialCommitBinding.Digest(V8SequentialCommitBinding.Snapshot(supplied)));

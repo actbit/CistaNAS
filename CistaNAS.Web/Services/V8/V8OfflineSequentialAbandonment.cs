@@ -430,8 +430,8 @@ internal static class V8OfflineSequentialAbandonment
         // named lineage. These allowances cannot be combined.
         var rows = await db.Set<V8SequentialAdmissionRecord>().AsNoTracking()
             .Where(a => a.DeploymentId == expected.DeploymentId && a.VolumeId == expected.VolumeId)
-            .OrderBy(a => a.ExpectedGeneration).Take(V8SequentialNamedLineage.MaxNamedContentGeneration).ToListAsync(ct);
-        if (rows.Count >= V8SequentialNamedLineage.MaxNamedContentGeneration) return false;
+            .OrderBy(a => a.ExpectedGeneration).Take(V8SequentialWriteLimits.MaxSupportedInitialNamedRoots + 1).ToListAsync(ct);
+        if (rows.Count > V8SequentialWriteLimits.MaxSupportedInitialNamedRoots) return false;
         int credits = 0;
         foreach (var row in rows)
         {
@@ -461,6 +461,10 @@ internal static class V8OfflineSequentialAbandonment
         }
         if (credits != 0) return rows.Count <= 3 && rows.Count - credits <= 2;
         if (rows.Count <= 2) return true;
+        if (rows.All(r => r.ExpectedGeneration == 1) && rows.Select(r => r.FileId).Distinct().Count() == rows.Count)
+            return await V8SequentialNamedLineage.VerifyCompletedInitialRootAnchorsAsync(db,
+                new(expected.DeploymentId, expected.VolumeId, Guid.Empty, expected.KeyEpoch), owner, rows, ct);
+        if (rows.Count >= V8SequentialNamedLineage.MaxNamedContentGeneration) return false;
         Guid file = rows[0].FileId;
         if (rows.Where((a, index) => a.FileId != file || a.ExpectedGeneration != index + 1L).Any()
             || rows.Sum(a => a.ReservedCiphertextBytes) > V8SequentialStagingService.MaxReservedBytesPerVolume

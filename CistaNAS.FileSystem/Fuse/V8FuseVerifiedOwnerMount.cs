@@ -330,6 +330,34 @@ internal sealed class V8FuseVerifiedOwnerMount(
                     if (bound is not null && bound.File != current.File || current != prior.Scope
                         || target.ContentGeneration - 1 != current.ContentGeneration)
                         throw new E2eeConflictException("The verified prior generation no longer matches the private target.");
+                    if (allowVolumeDifferentialReplacement && current.ContentGeneration == 1)
+                    {
+                        // First write of a signed ordinary file uses the exact
+                        // scoped sequential G2 bootstrap. Full plaintext is
+                        // streamed from the pinned source + bounded dirty pages;
+                        // no publish occurs before explicit fsync.
+                        var bootstrap = await client.ReadPrivateNamedSequentialWriteCapabilityAsync(owner, scope.VolumeId, token, current.File);
+                        if (bootstrap?.Target != target)
+                            throw new E2eeConflictException("The scoped initial sequential capability is unavailable.");
+                        if (verified.Length == 0) await verified.ReadAsync(0, Memory<byte>.Empty, token);
+                        Guid bootstrapOperation = allocateKnownLengthOperation?.Invoke() ?? Guid.NewGuid();
+                        if (bootstrapOperation == Guid.Empty) throw new InvalidDataException("A stable bootstrap operation ID is required.");
+                        return new V8FuseRandomWriteSession(target, current, verified.Length,
+                            (offset, bytes, ct) => verified.ReadAsync(offset, bytes, ct), verified.Dispose,
+                            async (body, length, stop) =>
+                            {
+                                byte[] communication = await readOwnedCommunicationPassword(stop);
+                                try
+                                {
+                                    var published = await client.ReplacePrivateSequentialOwnerFileAsync(owner, target,
+                                        bootstrapOperation, length, body, group, communication, loginLifetime, stop, fileScoped: true);
+                                    if (published != target) throw new InvalidDataException("Wrong confirmed scoped bootstrap generation.");
+                                    cache[current.File.FileId] = new(published, length);
+                                    return published;
+                                }
+                                finally { CryptographicOperations.ZeroMemory(communication); }
+                            }, loginLifetime, maxScopedBootstrapLength: bootstrap.MaxPlainLength);
+                    }
                     var differentialCapability = allowPrivateDifferentialReplacement
                         ? await client.ReadPrivateDifferentialWriteCapabilityAsync(owner, scope.VolumeId, token, allowVolumeDifferentialReplacement ? current.File : null) : null;
                     if (allowPrivateDifferentialReplacement && differentialCapability?.Target != target)

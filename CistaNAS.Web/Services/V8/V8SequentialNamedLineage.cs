@@ -79,6 +79,57 @@ internal static class V8SequentialNamedLineage
         return original;
     }
 
+    // The separate initial-root allowance accepts only exact completed G2
+    // roots for distinct files. Validate the receipt/name anchors here (a
+    // short catalog transaction); the ordinary paired verifier independently
+    // validates full signed layouts and actual immutable object bodies.
+    internal static async Task<bool> VerifyCompletedInitialRootAnchorsAsync(AppDbContext db,
+        V8FileDekContext volume, string owner, IReadOnlyList<V8SequentialAdmissionRecord> rows, CancellationToken ct)
+    {
+        if (rows.Count > V8SequentialWriteLimits.MaxSupportedInitialNamedRoots
+            || rows.Select(r => r.FileId).Distinct().Count() != rows.Count
+            || rows.Any(r => r.DeploymentId != volume.DeploymentId || r.VolumeId != volume.VolumeId
+                || r.FileId == Guid.Empty || r.OwnerId != owner || r.KeyEpoch != volume.KeyEpoch
+                || r.FormatVersion != 1 || r.ExpectedGeneration != 1 || r.SaveId == Guid.Empty
+                || r.ExpectedPlaintextLength is < 0 or > V8SequentialSavePreparation.MaxSupportedPlainLength
+                || r.ReservedCiphertextBytes != E2eeCrypto.ComputeEncryptedLength(r.ExpectedPlaintextLength, V8SequentialSavePreparation.PlainChunkLimit)
+                || r.ReadyCommitSha256 is not { Length: 32 } || r.AbandonedCatalogRevision is not null
+                || r.AbandonedPriorRevision is not null || r.AbsenceObservedCatalogRevision is not null
+                || r.AbsenceObservedReferenceSetSha256 is not null || r.AdmissionOnlyCreditCatalogRevision is not null
+                || r.AdmissionOnlyCreditPriorSetSha256 is not null)
+            || rows.Sum(r => r.ReservedCiphertextBytes) > V8SequentialWriteLimits.MaxSupportedRetainedCiphertextBytes)
+            return false;
+        if (rows.Count == 0) return true;
+        var card = await ReadOwnerCardAsync(db, volume.DeploymentId, owner, ct);
+        if (card is null) return false;
+        foreach (var root in rows)
+        {
+            var file = new V8FileDekContext(volume.DeploymentId, volume.VolumeId, root.FileId, volume.KeyEpoch);
+            var current = await db.Set<V8FileDescriptorRecord>().AsNoTracking().SingleOrDefaultAsync(r =>
+                r.DeploymentId == file.DeploymentId && r.VolumeId == file.VolumeId && r.FileId == file.FileId
+                && r.KeyEpoch == file.KeyEpoch, ct);
+            if (current is not { Generation: >= 2 } || !V8InitialNameLineage.TryRead(current, out var initial) || initial is null
+                || initial.Generation != 1 || await VerifyInitialAsync(db, file, initial, card, ct,
+                    allowFirstRenameAtGeneration: current.Generation, allowTerminalUnlinkAtGeneration: current.Generation) is null)
+                return false;
+            var exact = new V8SequentialReservation(new(file, 2), root.SaveId, root.ExpectedPlaintextLength, V8SequentialSavePreparation.PlainChunkLimit);
+            byte[] digest = BindReceipt(root.ReadyCommitSha256!, initial);
+            var receipt = await db.Set<V8SaveOperationReceipt>().AsNoTracking().SingleOrDefaultAsync(r =>
+                r.DeploymentId == file.DeploymentId && r.VolumeId == file.VolumeId && r.FileId == file.FileId && r.SaveId == root.SaveId, ct);
+            if (!V8SequentialCommitBinding.Matches(receipt, exact, owner, digest)) return false;
+            if (current.Generation == 2)
+            {
+                if (!V8SequentialMarker.IsNamed(current.ObjectManifest)
+                    || !V8SequentialMarker.TryRead(current.ObjectManifest, out var save, out var generation, out var markerDigest)
+                    || save != root.SaveId || generation != 2 || !CryptographicOperations.FixedTimeEquals(digest, markerDigest))
+                    return false;
+            }
+            else if (!V8DeltaMarker.TryRead(current.ObjectManifest, out _, out var generation, out _) || generation != current.Generation)
+                return false;
+        }
+        return true;
+    }
+
     // Explicit private history bound. Total retained ciphertext budget is
     // unchanged; this is not reclamation, an indefinite write quota, or a live
     // backup certificate. The G1 signature/receipt is verified separately.
