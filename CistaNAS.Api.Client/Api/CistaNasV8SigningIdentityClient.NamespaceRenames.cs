@@ -9,16 +9,45 @@ public sealed partial class CistaNasV8SigningIdentityClient
 {
     private sealed record RenameRequest(V8AuthenticatedNamespaceRecord Previous, V8AuthenticatedNamespaceRecord Proposed);
 
-    internal async Task<bool> RenameFirstVerifiedOwnerRootFileAsync(V8OwnerVolumesSession login,
+    internal Task<bool> RenameFirstVerifiedOwnerRootFileAsync(V8OwnerVolumesSession login,
         V8AuthenticatedNamespaceRecord previous, V8AuthenticatedNamespaceRecord proposed, CancellationToken loginLifetime, CancellationToken ct = default)
+        => RenameVerifiedOwnerFileAsync(login, previous, proposed, loginLifetime, general: false, ct);
+
+    internal Task<bool> MoveVerifiedOwnerFileAsync(V8OwnerVolumesSession login,
+        V8AuthenticatedNamespaceRecord previous, V8AuthenticatedNamespaceRecord proposed, CancellationToken loginLifetime, CancellationToken ct = default)
+        => RenameVerifiedOwnerFileAsync(login, previous, proposed, loginLifetime, general: true, ct);
+
+    internal async Task<bool> IsOwnerFileMoveAvailableAsync(V8OwnerVolumesSession login, CancellationToken ct)
+    {
+        RequireOwnerVolumesSession(login);
+        using var deadline = ReceiverDeadline(ct);
+        using var request = CreateRequest(HttpMethod.Head, OwnerVolumesPath + "file-move-capability");
+        using var response = await _http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, deadline.Token);
+        if (response.StatusCode == HttpStatusCode.NotFound || response.StatusCode == HttpStatusCode.MethodNotAllowed
+            || response.StatusCode == HttpStatusCode.OK && response.Content.Headers.ContentType?.MediaType == "text/html")
+            return false;
+        if (response.StatusCode == HttpStatusCode.ServiceUnavailable)
+            throw new InvalidOperationException("The V8 namespace writer is stopped.");
+        if (response.StatusCode != HttpStatusCode.NoContent || response.Headers.CacheControl?.NoStore != true
+            || !response.Headers.TryGetValues("X-CistaNAS-V8-Move-Capability", out var capabilities)
+            || !capabilities.SequenceEqual(new[] { "owner-file-move-v1" }))
+            throw new InvalidDataException("The V8 move capability was not confirmed.");
+        return true;
+    }
+
+    private async Task<bool> RenameVerifiedOwnerFileAsync(V8OwnerVolumesSession login,
+        V8AuthenticatedNamespaceRecord previous, V8AuthenticatedNamespaceRecord proposed,
+        CancellationToken loginLifetime, bool general, CancellationToken ct)
     {
         RequireOwnerVolumesSession(login);
         if (!loginLifetime.CanBeCanceled || previous?.Mutation is not { } before || proposed?.Mutation is not { } m
             || m.DeploymentId != login.DeploymentId || m.VolumeId == Guid.Empty || m.KeyEpoch < 1
             || before.DeploymentId != m.DeploymentId || before.VolumeId != m.VolumeId || before.KeyEpoch != m.KeyEpoch
             || m.NodeId == Guid.Empty || before.NodeId != m.NodeId || m.OperationId == Guid.Empty
-            || m.NodeRevision != 2 || before.NodeRevision != 1 || m.ContentGeneration < 1
-            || m.ParentNodeId is not null || before.ParentNodeId is not null
+            || !general && (m.NodeRevision != 2 || before.NodeRevision != 1 || m.ParentNodeId is not null || before.ParentNodeId is not null)
+            || general && (before.NodeRevision < 1 || before.NodeRevision == long.MaxValue || m.NodeRevision != before.NodeRevision + 1
+                || m.PreviousNameSha256 != V8NamespaceRecords.PreviousNameDigest(previous))
+            || m.ContentGeneration < before.ContentGeneration || m.ContentGeneration < 1
             || m.FileId is null || before.FileId != m.FileId || previous.OwnerId != login.OwnerId
             || proposed.OwnerId != login.OwnerId)
             throw new ArgumentException("An exact locally signed first root rename and live login are required.");
@@ -30,7 +59,7 @@ public sealed partial class CistaNasV8SigningIdentityClient
         {
             deadline.Token.ThrowIfCancellationRequested();
             using var request = CreateRequest(HttpMethod.Post, FormattableString.Invariant(
-                $"{OwnerVolumesPath}{m.VolumeId:D}/namespace/root-renames?epoch={m.KeyEpoch}"));
+                $"{OwnerVolumesPath}{m.VolumeId:D}/namespace/{(general ? "file-moves" : "root-renames")}?epoch={m.KeyEpoch}"));
             request.Content = new ByteArrayContent(frozen);
             request.Content.Headers.ContentType = new MediaTypeHeaderValue("application/json");
             HttpResponseMessage response;

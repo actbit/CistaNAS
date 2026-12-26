@@ -45,15 +45,18 @@ public static class V8NamespaceProjection
             byte[]? metadata = null;
             if (m.FileId is { } file)
             {
-                if (m.NodeRevision == 2)
+                if (m.NodeRevision > 1)
                 {
                     var first = entry.InitialName;
                     if (first?.Mutation is not { } prior || prior.DeploymentId != deployment || prior.VolumeId != volume
                         || prior.KeyEpoch != epoch || prior.FileId != file || prior.NodeId != m.NodeId
-                        || prior.NodeRevision != 1 || prior.ContentGeneration != 1 || prior.ParentNodeId is not null
-                        || m.ParentNodeId is not null || prior.OperationId == m.OperationId
-                        || first.NameLookupToken == entry.Name.NameLookupToken
-                        || !V8NamespaceRecords.Verify(prior, pin, owner, first)) throw Invalid();
+                        || prior.NodeRevision != 1 || prior.ContentGeneration != 1
+                        || prior.OperationId == m.OperationId
+                        || !V8NamespaceRecords.Verify(prior, pin, owner, first)
+                        || m.NodeRevision == 2 && (prior.ParentNodeId == m.ParentNodeId && first.NameLookupToken == entry.Name.NameLookupToken
+                            || m.PreviousNameSha256 is null && (prior.ParentNodeId is not null || m.ParentNodeId is not null)
+                            || m.PreviousNameSha256 is not null && m.PreviousNameSha256 != V8NamespaceRecords.PreviousNameDigest(first))
+                        || m.NodeRevision > 2 && m.PreviousNameSha256 is null) throw Invalid();
                 }
                 else if (m.NodeRevision != 1 || entry.InitialName is not null) throw Invalid();
                 if (!files.Add(file) || entry.FileProof?.Scope is not { } candidate

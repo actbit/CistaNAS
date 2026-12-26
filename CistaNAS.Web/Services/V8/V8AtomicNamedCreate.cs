@@ -85,22 +85,28 @@ internal static class V8AtomicNamedCreate
     // mutation-time generation and operation ID. It does not hold a decrypted name.
     internal static byte[] Pack(V8AuthenticatedNamespaceRecord record)
     {
-        byte[] frame = new byte[28 + record.EncryptedName.Length];
-        "C8M\x01"u8.CopyTo(frame);
+        bool linked = record.Mutation.PreviousNameSha256 is not null;
+        int headerLength = linked ? 60 : 28;
+        byte[] frame = new byte[headerLength + record.EncryptedName.Length];
+        (linked ? "C8M\x02"u8 : "C8M\x01"u8).CopyTo(frame);
         BinaryPrimitives.WriteInt64BigEndian(frame.AsSpan(4, 8), record.Mutation.ContentGeneration);
         record.Mutation.OperationId.TryWriteBytes(frame.AsSpan(12, 16), true, out _);
-        record.EncryptedName.CopyTo(frame, 28);
+        if (linked) Convert.FromHexString(record.Mutation.PreviousNameSha256!).CopyTo(frame, 28);
+        record.EncryptedName.CopyTo(frame, headerLength);
         return frame;
     }
 
     internal static V8AuthenticatedNamespaceRecord? Unpack(V8NamespaceNodeRecord row, string owner)
     {
-        if (row.EncryptedName is not { Length: > 88 and <= 343 } frame
-            || !frame.AsSpan().StartsWith("C8M\x01"u8)) return null;
+        if (row.EncryptedName is not { Length: > 88 and <= 375 } frame) return null;
+        bool linked = frame.AsSpan().StartsWith("C8M\x02"u8);
+        if (linked ? frame.Length <= 120 || row.NodeRevision < 2 || row.FileId is null
+            : frame.Length > 343 || !frame.AsSpan().StartsWith("C8M\x01"u8)) return null;
         var mutation = new V8NamespaceMutation(row.DeploymentId, row.VolumeId, row.NodeId,
             row.ParentNodeId, row.FileId, row.KeyEpoch, row.NodeRevision,
-            BinaryPrimitives.ReadInt64BigEndian(frame.AsSpan(4, 8)), new Guid(frame.AsSpan(12, 16), true));
-        return new(mutation, owner, row.NameLookupToken, frame[28..], row.OwnerNameSignature.ToArray());
+            BinaryPrimitives.ReadInt64BigEndian(frame.AsSpan(4, 8)), new Guid(frame.AsSpan(12, 16), true),
+            linked ? Convert.ToHexString(frame.AsSpan(28, 32)) : null);
+        return new(mutation, owner, row.NameLookupToken, frame[(linked ? 60 : 28)..], row.OwnerNameSignature.ToArray());
     }
 
     internal static Task<int> InsertAsync(AppDbContext db, V8AuthenticatedNamespaceRecord record, CancellationToken ct)

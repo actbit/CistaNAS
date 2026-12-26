@@ -53,6 +53,7 @@ public static class V8LoopbackOwnerFuseMount
             login.Token, readOnly: !writable, knownLengthTarget: knownLengthTarget,
             allowRootCreate: volumeDifferential && await client.IsNamedOwnerRootSaveAvailableAsync(owner, login.Token),
             allowRootMkdir: nestedDirectories, allowNestedMkdir: nestedDirectories, allowNestedFileCreate: nestedFiles,
+            allowFileMove: volumeDifferential && await client.IsOwnerFileMoveAvailableAsync(owner, login.Token),
             allowBoundedRandomReplacement: differentialTarget is not null || volumeDifferential,
             allowPrivateDifferentialReplacement: differentialTarget is not null || volumeDifferential,
             allowVolumeDifferentialReplacement: volumeDifferential);

@@ -83,7 +83,7 @@ internal sealed class V8SequentialCommittedStore(AppDbContext db, string owner,
             var card = await V8SequentialNamedLineage.ReadOwnerCardAsync(db, scope.DeploymentId, owner, ct);
             if ((request.PreviousGeneration != 1 && !laterNamed) || row is null || card is null
                 || !V8InitialNameLineage.TryRead(row, out initial) || initial is null
-                || await V8SequentialNamedLineage.VerifyInitialAsync(db, scope, initial, card, ct) is null
+                || await V8SequentialNamedLineage.VerifyInitialAsync(db, scope, initial, card, ct, allowFirstRenameAtGeneration: generation) is null
                 || laterNamed && !await V8SequentialNamedLineage.VerifyRetainedThroughAsync(db, scope, initial, owner, request.PreviousGeneration, ct))
                 throw new InvalidDataException("The exact live initial signed name and completed receipt are required.");
             receiptDigest = V8SequentialNamedLineage.BindReceipt(digest, initial);

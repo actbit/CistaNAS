@@ -145,7 +145,7 @@ internal static class V8PairedSnapshotVerifier
         V8ContactIdentityCard? card = null;
         int directories = 0, childDirectories = 0, changes = 0, unlinks = 0;
         var removed = new Dictionary<Guid, V8NamespaceFileTombstoneRecord>();
-        var renames = new Dictionary<Guid, V8NamespaceRenameReceiptRecord>();
+        var renames = new Dictionary<Guid, V8NamespaceRenameReceiptRecord[]>();
         var names = new Dictionary<Guid, V8AuthenticatedNamespaceRecord>();
         if (pinnedOwner is not null)
         {
@@ -162,16 +162,14 @@ internal static class V8PairedSnapshotVerifier
             (directories, childDirectories, names) = await ReadSignedNamesAsync(db, expected, pinnedOwner, card, ct);
             var rows = await db.Set<V8NamespaceRenameReceiptRecord>().AsNoTracking()
                 .Where(r => r.DeploymentId == expected.DeploymentId && r.VolumeId == expected.VolumeId)
-                .Take(V8NamespaceProjection.MaxEntries + 1).ToArrayAsync(ct);
-            if (rows.Length > V8NamespaceProjection.MaxEntries || rows.Any(r => r.KeyEpoch != expected.KeyEpoch
-                || r.NodeRevision != 2 || r.OperationId == Guid.Empty || r.ObservedContentGeneration is < 1 or > MaxReceipts
+                .Take(MaxReceipts + 1).ToArrayAsync(ct);
+            if (rows.Length > MaxReceipts || rows.Any(r => r.KeyEpoch != expected.KeyEpoch
+                || r.NodeRevision < 2 || r.OperationId == Guid.Empty || r.ObservedContentGeneration is < 1 or > MaxReceipts
                 || r.CatalogRevision <= r.ObservedContentGeneration || r.CatalogRevision > expected.CatalogRevision)
                 || rows.Select(r => r.CatalogRevision).Distinct().Count() != rows.Length)
                 throw new SnapshotRejection("V8 snapshot contains unsupported rename receipt coordinates.");
-            foreach (var row in rows)
-                if (!renames.TryAdd(row.NodeId, row))
-                    throw new SnapshotRejection("V8 snapshot has overlapping rename receipts.");
-            changes = renames.Count;
+            renames = rows.GroupBy(r => r.NodeId).ToDictionary(g => g.Key, g => g.ToArray());
+            changes = rows.Length;
             var terminal = await db.Set<V8NamespaceFileTombstoneRecord>().AsNoTracking()
                 .Where(r => r.DeploymentId == expected.DeploymentId && r.VolumeId == expected.VolumeId)
                 .Take(V8NamespaceProjection.MaxEntries + 1).ToArrayAsync(ct);
@@ -324,7 +322,10 @@ internal static class V8PairedSnapshotVerifier
                     if (!removed.Remove(file.FileId, out var tombstone)
                         || tombstone.ObservedContentGeneration != file.Generation)
                         throw new SnapshotRejection("V8 differential snapshot lacks its exact terminal unlink proof.");
-                    renames.TryGetValue(tombstone.NodeId, out var terminalRename);
+                    renames.TryGetValue(tombstone.NodeId, out var terminalHistory);
+                    if (terminalHistory is { Length: > 1 })
+                        throw new SnapshotRejection("Unsupported general unlink history.");
+                    var terminalRename = terminalHistory?.SingleOrDefault();
                     if (V8RootUnlinkVisibility.VerifyOriginal(tombstone, card, terminalRename) is null)
                         throw new SnapshotRejection("V8 differential snapshot terminal rename/unlink lineage is invalid.");
                     if (terminalRename is not null) renames.Remove(tombstone.NodeId);
@@ -332,10 +333,10 @@ internal static class V8PairedSnapshotVerifier
                 else
                 {
                 var currentName = names[file.FileId];
-                if (currentName.Mutation.NodeRevision == 2)
+                if (currentName.Mutation.NodeRevision > 1)
                 {
                     if (!renames.Remove(currentName.Mutation.NodeId, out var rename)
-                        || V8RootRenameReadProof.Verify(currentName, rename, card, file.Generation) is null)
+                        || V8FileNameHistory.Verify(currentName, rename, card, file.Generation, expected.CatalogRevision) is null)
                         throw new SnapshotRejection("V8 differential snapshot root rename lacks its exact signed history.");
                 }
                 else if (currentName.Mutation.NodeRevision != 1 || renames.ContainsKey(currentName.Mutation.NodeId))
@@ -360,7 +361,19 @@ internal static class V8PairedSnapshotVerifier
                     || await V8SequentialCommittedReadService.ValidateCommittedAsync(db, file, sequentialReceipt,
                         new(scope, file.Generation), pinnedOwner, card, ct, allowNamed: named) is not { } sequential)
                     throw new SnapshotRejection("V8 sequential descriptor does not match its committed ready receipt.");
-                if (named) names.Remove(file.FileId); // exact signed original verified under the same snapshot above
+                if (named)
+                {
+                    var currentName = names[file.FileId];
+                    if (currentName.Mutation.NodeRevision > 1)
+                    {
+                        if (!renames.Remove(currentName.Mutation.NodeId, out var history)
+                            || V8FileNameHistory.Verify(currentName, history, card, file.Generation, expected.CatalogRevision) is null)
+                            throw new SnapshotRejection("V8 sequential snapshot lacks its exact signed name history.");
+                    }
+                    else if (renames.ContainsKey(currentName.Mutation.NodeId))
+                        throw new SnapshotRejection("V8 sequential snapshot contains an unexpected rename.");
+                    names.Remove(file.FileId);
+                }
                 foreach (var reference in sequential.Objects)
                 {
                     bytes += reference.CiphertextLength;
@@ -420,10 +433,10 @@ internal static class V8PairedSnapshotVerifier
                             throw new SnapshotRejection("V8 snapshot named descriptor lacks its authenticated name.");
                         name = currentName;
                     }
-                    if (name.Mutation.NodeRevision == 2)
+                    if (name.Mutation.NodeRevision > 1)
                     {
                         if (!renames.Remove(name.Mutation.NodeId, out var rename) || card is null
-                            || V8RootRenameReadProof.Verify(name, rename, card, file.Generation) is not { } originalName)
+                            || V8FileNameHistory.Verify(name, rename, card, file.Generation, expected.CatalogRevision) is not { } originalName)
                             throw new SnapshotRejection("V8 snapshot root rename is missing its exact signed history.");
                         name = originalName;
                     }
@@ -530,7 +543,7 @@ internal static class V8PairedSnapshotVerifier
         foreach (var row in rows)
         {
             var name = V8AtomicNamedCreate.Unpack(row, pin.UserId);
-            if (name is null || row.KeyEpoch != expected.KeyEpoch || row.NodeRevision is < 1 or > 2
+            if (name is null || row.KeyEpoch != expected.KeyEpoch || row.NodeRevision < 1 || row.NodeRevision > expected.CatalogRevision
                 || (row.ParentNodeId ?? Guid.Empty) != row.ParentCollisionKey
                 || !V8NamespaceRecords.Verify(name.Mutation, pin, card, name)
                 || !siblingKeys.Add((row.ParentNodeId, name.NameLookupToken))
@@ -539,7 +552,7 @@ internal static class V8PairedSnapshotVerifier
             if (row.FileId is { } file)
             {
                 if ((row.NodeRevision == 1 && name.Mutation.ContentGeneration != 1)
-                    || (row.NodeRevision == 2 && (name.Mutation.ContentGeneration < 1 || row.ParentNodeId is not null))
+                    || (row.NodeRevision > 1 && name.Mutation.ContentGeneration < 1)
                     || (row.ParentNodeId is { } parent && !dirs.ContainsKey(parent))
                     || !names.TryAdd(file, name))
                     throw new SnapshotRejection("V8 snapshot name does not resolve to one initial file.");

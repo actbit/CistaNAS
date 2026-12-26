@@ -434,3 +434,45 @@ checks the unchanged G1, completes a different save, checks the third
 begin is refused, and verifies that the incomplete pair cannot certify.
 The previous independent G1 pair remains verifiable. No quota exception
 or automatic abandonment credit is introduced.
+
+### Repeated file moves in the bounded namespace
+
+The opt-in private owner profile can advertise `owner-file-move-v1`
+and accept `namespace/file-moves`. The existing first-root rename route
+remains strict. No-replace file moves may change the leaf and/or the
+verified immutable directory parent, including moving back to the original
+path. An ordinary native rename to an unoccupied destination uses this
+operation; a destination already occupied (including a folded alias) is
+not overwritten. The file ID and content generation are preserved, and
+the name revision advances by one. A move is not publication of file
+content. An admitted unfinished save, a stale source frame or a missing
+destination parent conflicts under the same authority fence.
+
+The existing receipt key and unique node/revision index already permit
+multiple ordered receipts. No schema loosening is needed. Each new move also signs the full SHA-256 of the exact previous opaque
+name statement and signature, using a domain-separated linked name frame
+stored as C8M v2 in the existing opaque column. Legacy C8M v1 names retain
+their original bytes and signature domain. The earlier unlinked first-root
+rename is accepted only as the legacy root-to-root revision 2 transition.
+Each receipt retains the exact previous and next signed name, observed
+file generation, operation ID and catalog revision. Independent verification walks the full
+continuous per-file chain back to the G1 name hash and initial save receipt,
+with strictly increasing name and catalog revisions and nondecreasing
+content generations. A valid signature on a different historical frame
+does not substitute for the exact preceding frame. Snapshot accounting
+counts all receipts, not only renamed nodes. The bounded catalog history
+limit remains in force; safe compaction and indefinite mutation are not
+claimed. Clients verify the independently pinned current and initial
+signed names and canonical file proof; the server and paired verifier
+check every intervening receipt without expanding the namespace wire
+response with the whole history.
+
+Native qualification moves a G1 file, performs the first sequential G2
+write, moves it across siblings, writes G3, and moves back to its original
+path; it also moves an already-differential nested file twice. Independent
+pair restore verifies owner and recipient full-byte hashes, including
+read-only native remounts. Storage qualification independently restores a
+depth-16 file that traversed G1/G2/G3 moves and rejects substitution of a
+different valid signed intermediate frame. No overwrite, directory
+move, general nested unlink, physical reclamation or normal Program
+activation is included.

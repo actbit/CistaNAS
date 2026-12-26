@@ -22,12 +22,28 @@ internal static class V8NamespaceRenameEndpoints
     private sealed record RenameRequest(V8AuthenticatedNamespaceRecord Previous, V8AuthenticatedNamespaceRecord Proposed);
 
     internal static void MapV8NamespaceRenames(this IEndpointRouteBuilder app, Guid deployment, V8SequentialWriterDrain? writerDrain = null)
+        => MapRenames(app, deployment, general: false, writerDrain);
+
+    internal static void MapV8NamespaceFileMoves(this IEndpointRouteBuilder app, Guid deployment, V8SequentialWriterDrain? writerDrain = null)
+        => MapRenames(app, deployment, general: true, writerDrain);
+
+    private static void MapRenames(IEndpointRouteBuilder app, Guid deployment, bool general, V8SequentialWriterDrain? writerDrain)
     {
         if (deployment == Guid.Empty) throw new ArgumentException("V8 deployment identity required.");
         var routes = app.MapGroup("/api/v8/owner/volumes").RequireRateLimiting("api")
             .RequireAuthorization(new AuthorizeAttribute { AuthenticationSchemes = JwtBearerDefaults.AuthenticationScheme });
-        V8OwnerWriteLifecycle.GuardMutations(routes, V8OwnerWriteLifecycle.Bind(app, writerDrain));
-        routes.MapPost("/{volume:guid}/namespace/root-renames", async (Guid volume, int epoch, HttpContext ctx,
+        var drain = V8OwnerWriteLifecycle.Bind(app, writerDrain);
+        V8OwnerWriteLifecycle.GuardMutations(routes, drain);
+        if (general)
+            routes.MapMethods("/file-move-capability", [HttpMethods.Head], (HttpContext ctx) =>
+            {
+                ctx.Response.Headers.CacheControl = "no-store";
+                if (!ctx.Request.IsHttps) return Results.BadRequest();
+                if (!drain.IsAccepting) return Results.StatusCode(StatusCodes.Status503ServiceUnavailable);
+                ctx.Response.Headers["X-CistaNAS-V8-Move-Capability"] = "owner-file-move-v1";
+                return Results.NoContent();
+            });
+        routes.MapPost("/{volume:guid}/namespace/" + (general ? "file-moves" : "root-renames"), async (Guid volume, int epoch, HttpContext ctx,
             UserManager<ApplicationUser> users, AppDbContext db) =>
         {
             ctx.Response.Headers.CacheControl = "no-store";
@@ -47,8 +63,10 @@ internal static class V8NamespaceRenameEndpoints
                 || before.DeploymentId != deployment || before.VolumeId != volume || before.KeyEpoch != epoch
                 || after.DeploymentId != deployment || after.VolumeId != volume || after.KeyEpoch != epoch)
                 return Results.BadRequest();
-            return (await new V8RootNoReplaceRenameStore(db).RenameFirstRootFileAsync(
-                account.Id, request.Previous, request.Proposed, ct)) switch
+            var store = new V8RootNoReplaceRenameStore(db);
+            return (general
+                ? await store.MoveFileAsync(account.Id, request.Previous, request.Proposed, ct)
+                : await store.RenameFirstRootFileAsync(account.Id, request.Previous, request.Proposed, ct)) switch
             {
                 V8DescriptorWriteResult.Written => Results.StatusCode(StatusCodes.Status201Created),
                 V8DescriptorWriteResult.AlreadyWritten => Results.NoContent(),
