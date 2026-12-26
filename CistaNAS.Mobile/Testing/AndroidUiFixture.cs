@@ -29,22 +29,38 @@ internal sealed class AndroidUiFixture
     private sealed record Config(string Origin, string Certificate, string CertificateSha256, Guid Deployment,
         string RecipientAccount, string RecipientFingerprint, string OwnerAccount, string OwnerFingerprint,
         string OwnerCard, Guid SlotId, Guid VolumeId, Guid VideoFileId, string Username, string LoginPassword,
-        string SlotPassword, string ExpectedSha);
+        string SlotPassword, string ExpectedSha, string? Mode = null, string? RootCertificate = null,
+        string? VolumePassword = null, string? CommunicationPassword = null, string[]? OwnerFiles = null,
+        long[]? OwnerLengths = null);
     private readonly Config _config;
     private readonly Uri _origin;
     private readonly byte[] _certificate;
+    private readonly byte[] _trustCertificate;
+    private bool IsOwnerStream => _config.Mode == "normal-owner-stream";
     private AndroidUiFixture(Config config)
     {
         _config = config;
         _origin = new Uri(config.Origin, UriKind.Absolute);
         _certificate = Convert.FromBase64String(config.Certificate);
-        if (_origin.Scheme != Uri.UriSchemeHttps || _origin.Host != "127.0.0.1" ||
-            _origin.AbsolutePath != "/" || _origin.UserInfo.Length != 0 ||
-            _origin.Query.Length != 0 || _origin.Fragment.Length != 0 ||
-            _origin.Port < 1024 || config.Username != "other-fixture" ||
-            config.LoginPassword != "Synthetic-fixture-Password-8!" ||
-            config.SlotPassword != "recipient-slot-fixture-only" ||
-            Convert.ToHexString(SHA256.HashData(_certificate)) != config.CertificateSha256 ||
+        _trustCertificate = IsOwnerStream ? Convert.FromBase64String(config.RootCertificate ?? "") : _certificate;
+        bool ownerFixture = IsOwnerStream && _origin.Host == "localhost"
+            && config.Username == "v8-dokan-synthetic-owner" && config.OwnerAccount == config.Username
+            && config.LoginPassword == "Synthetic-dokan-Fixture-18!"
+            && config.VolumePassword == "synthetic separately entered volume password"
+            && config.CommunicationPassword == "synthetic owner phrase"
+            && config.OwnerFiles is { Length: 3 } files && config.OwnerLengths is { Length: 3 } lengths
+            && files.Distinct(StringComparer.Ordinal).Count() == 3
+            && files.Select((name, i) => System.Text.RegularExpressions.Regex.IsMatch(name,
+                $"^qa-v8-android-owner-g{i + 1}-[0-9a-f]{{12}}\\.bin$")).All(x => x)
+            && lengths.SequenceEqual(new long[] { 6L * 1024 * 1024 + 19, 7L * 1024 * 1024 + 38, 5L * 1024 * 1024 + 57 })
+            && config.VolumeId != Guid.Empty && config.Deployment != Guid.Empty && config.OwnerFingerprint.Length == 64
+            && _trustCertificate.Length > 0;
+        bool videoFixture = config.Mode is null && _origin.Host == "127.0.0.1"
+            && config.Username == "other-fixture" && config.LoginPassword == "Synthetic-fixture-Password-8!"
+            && config.SlotPassword == "recipient-slot-fixture-only";
+        if (_origin.Scheme != Uri.UriSchemeHttps || _origin.AbsolutePath != "/" || _origin.UserInfo.Length != 0 ||
+            _origin.Query.Length != 0 || _origin.Fragment.Length != 0 || _origin.Port < 1024 ||
+            !(ownerFixture || videoFixture) || Convert.ToHexString(SHA256.HashData(_certificate)) != config.CertificateSha256 ||
             config.ExpectedSha.Length != 64)
             throw new InvalidDataException("Invalid isolated Android fixture.");
     }
@@ -74,7 +90,7 @@ internal sealed class AndroidUiFixture
                 (errors & (SslPolicyErrors.RemoteCertificateNameMismatch | SslPolicyErrors.RemoteCertificateNotAvailable)) != 0 ||
                 !CryptographicOperations.FixedTimeEquals(peer.RawData, _certificate))
                 return false;
-            using var trust = X509CertificateLoader.LoadCertificate(_certificate);
+            using var trust = X509CertificateLoader.LoadCertificate(_trustCertificate);
             using var chain = new X509Chain();
             chain.ChainPolicy.TrustMode = X509ChainTrustMode.CustomRootTrust;
             chain.ChainPolicy.CustomTrustStore.Add(trust);
@@ -106,6 +122,7 @@ internal sealed class AndroidUiFixture
 
     public async Task RunAsync(ShellView root, AppServices services)
     {
+        if (IsOwnerStream) { await RunOwnerStreamAsync(root, services); return; }
         string stage = "connect";
         using var deadline = new CancellationTokenSource(TimeSpan.FromMinutes(3));
         var ct = deadline.Token;
@@ -182,6 +199,98 @@ internal sealed class AndroidUiFixture
         catch (Exception ex)
         {
             Android.Util.Log.Error(Tag, $"ANDROID_UI_PATH_FAIL STAGE={stage} TYPE={ex.GetType().Name} DETAIL={ex.Message}");
+            services.ClearSession();
+        }
+    }
+
+    // This is the real application view path, including the Android storage
+    // picker. The operator selects each generated Downloads file in the
+    // platform DocumentsUI. No picker/stream injection or preinstalled token.
+    private async Task RunOwnerStreamAsync(ShellView root, AppServices services)
+    {
+        string stage = "connect";
+        using var deadline = new CancellationTokenSource(TimeSpan.FromMinutes(8));
+        var ct = deadline.Token;
+        try
+        {
+            await WaitAsync(() => services.Navigation.Current is ConnectViewModel, ct);
+            await FillAsync(root, "接続先の名前（任意）", "Android owner UI fixture", ct);
+            await FillAsync(root, "https://nas.example.com", _config.Origin, ct);
+            await ClickAsync(root, "接続", ct);
+            await WaitAsync(() => services.Navigation.Current is LoginViewModel, ct);
+            Log("ANDROID_OWNER_CONNECT_PAGE_TO_LOGIN");
+            stage = "login";
+            await FillAsync(root, "ユーザー名", _config.Username, ct);
+            await FillAsync(root, "パスワード", _config.LoginPassword, ct);
+            await ClickAsync(root, "ログイン", ct);
+            await WaitAsync(() => services.Navigation.Current is VolumesViewModel { HasV8OwnerVolumes: true }, ct);
+            Log("ANDROID_OWNER_LOGIN_TO_VOLUMES");
+            stage = "owner-pin";
+            await ClickAsync(root, "V8 所有ボリューム", ct);
+            await WaitAsync(() => services.Navigation.Current is V8OwnerVolumesViewModel { Available: true, IsBusy: false }, ct);
+            var vm = (V8OwnerVolumesViewModel)services.Navigation.Current!;
+            if (vm.IsReadOnly || !vm.IsControlReadOnly) throw new InvalidOperationException("Expected explicit verified normal writer.");
+            await FillNamedAsync(root, "OwnerDeploymentInput", _config.Deployment.ToString("D"), ct);
+            await FillNamedAsync(root, "OwnerFingerprintInput", _config.OwnerFingerprint, ct);
+            await ClickAsync(root, "署名指紋を照合", ct);
+            await WaitAsync(() => vm.IsBound && vm.VolumeIds.Contains(_config.VolumeId) && !vm.IsBusy, ct);
+            var volumeList = await FindAsync<ListBox>(root, l => l.Name == "OwnerVolumeList", ct);
+            volumeList.SetCurrentValue(SelectingItemsControl.SelectedItemProperty, _config.VolumeId);
+            await WaitAsync(() => vm.SelectedId == _config.VolumeId, ct);
+            Log("ANDROID_OWNER_PIN_AND_VOLUME_CONFIRMED");
+            string initialName = _config.OwnerFiles![0];
+            V8PinnedReadScope? scope = null;
+            for (int index = 0; index < 3; index++)
+            {
+                stage = $"picker-g{index + 1}";
+                if (index > 0)
+                {
+                    var existing = await FindAsync<ListBox>(root, l => l.Name == "OwnerExistingFileList", ct);
+                    var previous = vm.ExistingFiles.Single(e => e.Path == initialName && e.Scope == scope);
+                    existing.SetCurrentValue(SelectingItemsControl.SelectedItemProperty, previous);
+                    await WaitAsync(() => vm.SelectedExistingFile == previous, ct);
+                }
+                await FillNamedAsync(root, "OwnerFilePasswordInput", _config.VolumePassword!, ct);
+                await FillNamedAsync(root, "OwnerFileSigningInput", _config.CommunicationPassword!, ct);
+                await ClickAsync(root, index == 0 ? "ファイルを選択して準備" : "選択した既存ファイルの置換を準備（未送信）", ct);
+                Log($"ANDROID_OWNER_PICK_G{index + 1} NAME={_config.OwnerFiles[index]}");
+                using (var picker = CancellationTokenSource.CreateLinkedTokenSource(ct))
+                {
+                    picker.CancelAfter(TimeSpan.FromSeconds(90));
+                    while (!vm.HasFileDraft || vm.IsBusy) await Task.Delay(50, picker.Token);
+                }
+                if (!vm.FilePrepared.Contains(_config.OwnerFiles[index], StringComparison.Ordinal)
+                    || !string.IsNullOrEmpty(vm.FilePassword) || !string.IsNullOrEmpty(vm.FileSigningPassword))
+                    throw new InvalidOperationException("Wrong picker name or retained password.");
+                Log($"ANDROID_OWNER_PREPARED_G{index + 1} PASSWORD_FIELDS_CLEARED");
+                stage = $"save-g{index + 1}";
+                await ClickAsync(root, "確認してファイルを保存・再試行", ct);
+                using (var save = CancellationTokenSource.CreateLinkedTokenSource(ct))
+                {
+                    save.CancelAfter(TimeSpan.FromSeconds(90));
+                    while (vm.HasFileDraft || vm.IsBusy) await Task.Delay(50, save.Token);
+                }
+                if (!vm.FileStatus.Contains(index == 0 ? "共有用署名の保存を確認" : "名前を変えずに置換しました", StringComparison.Ordinal))
+                    throw new InvalidOperationException("Save was not confirmed.");
+                await FillNamedAsync(root, "OwnerFilePasswordInput", _config.VolumePassword!, ct);
+                await ClickAsync(root, "署名付きファイル一覧を表示", ct);
+                await WaitAsync(() => !vm.IsBusy && vm.ExistingFiles.Any(e => e.Path == initialName), ct);
+                var current = vm.ExistingFiles.Single(e => e.Path == initialName).Scope;
+                if (current.ContentGeneration != index + 1 || scope is not null && current.File != scope.File)
+                    throw new InvalidOperationException("Unexpected saved filename, file ID, or generation.");
+                scope = current;
+                Log($"ANDROID_OWNER_SAVED_G{index + 1} FILE={current.File.FileId:D}");
+            }
+            stage = "logout";
+            await ClickAsync(root, "<", ct);
+            await WaitAsync(() => services.Navigation.Current is VolumesViewModel, ct);
+            await ClickAsync(root, "ログアウト", ct);
+            await WaitAsync(() => services.Navigation.Current is LoginViewModel or ConnectViewModel, ct);
+            Log($"ANDROID_OWNER_PATH_PASS G1_G2_G3 SAME_PID={Android.OS.Process.MyPid()} LOGOUT");
+        }
+        catch (Exception ex)
+        {
+            Android.Util.Log.Error(Tag, $"ANDROID_OWNER_PATH_FAIL STAGE={stage} TYPE={ex.GetType().Name}");
             services.ClearSession();
         }
     }

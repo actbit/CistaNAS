@@ -55,6 +55,15 @@ public sealed class V8WindowsDokanFactAttribute : FactAttribute
     }
 }
 
+public sealed class V8AndroidOwnerUiFactAttribute : FactAttribute
+{
+    public V8AndroidOwnerUiFactAttribute()
+    {
+        if (string.IsNullOrEmpty(Environment.GetEnvironmentVariable("CISTANAS_ANDROID_OWNER_UI_FIXTURE_DIR")))
+            Skip = "Requires an explicitly approved dedicated Android emulator and fresh fixture directory.";
+    }
+}
+
 public sealed class V8DokanManagedReadOnlyTests
 {
     [Theory]
@@ -78,9 +87,15 @@ public sealed class V8DokanManagedReadOnlyTests
     public Task NormalResolvedOwnerSessionWindowsGuiMountsEditsDetachesAndReopens()
         => RunFixtureAsync(write: false, sequential: false, normalWritable: true, nativeGui: true);
 
+    [V8AndroidOwnerUiFact]
+    public Task NormalResolvedAndroidOwnerUiUploadsAndReplacesThroughDocumentsUi()
+        => RunFixtureAsync(write: false, sequential: false, normalWritable: true,
+            androidUiDirectory: Environment.GetEnvironmentVariable("CISTANAS_ANDROID_OWNER_UI_FIXTURE_DIR"));
+
     private sealed class WriterFixtureApplication : Application { }
 
-    private async Task RunFixtureAsync(bool write, bool sequential, bool normalWritable, bool nativeDokan = false, bool nativeGui = false)
+    private async Task RunFixtureAsync(bool write, bool sequential, bool normalWritable, bool nativeDokan = false, bool nativeGui = false,
+        string? androidUiDirectory = null)
     {
         const string owner = "v8-dokan-synthetic-owner", name = "dokan-ro-note.bin", pw = "Synthetic-dokan-Fixture-18!";
         using var lifecycle = new CancellationTokenSource();
@@ -122,6 +137,11 @@ public sealed class V8DokanManagedReadOnlyTests
                 Assert.Equal(1, (await client.CommitOwnerFileSaveAsync(scope, draft, lifecycle.Token)).Generation);
                 seededTarget = new(draft.File, 2);
                 await setupHost.StopAsync();
+            }
+            if (androidUiDirectory is not null)
+            {
+                await VerifyAndroidOwnerUiAsync(androidUiDirectory);
+                return;
             }
             if (normalWritable)
             {
@@ -320,6 +340,132 @@ public sealed class V8DokanManagedReadOnlyTests
             CryptographicOperations.ZeroMemory(phrase);
             CryptographicOperations.ZeroMemory(volumePass);
             root.Delete(recursive: true);
+        }
+
+        async Task VerifyAndroidOwnerUiAsync(string directory)
+        {
+            if (!Path.IsPathFullyQualified(directory) || !Directory.Exists(directory)
+                || Directory.EnumerateFileSystemEntries(directory).Any())
+                throw new InvalidOperationException("Android owner UI fixture directory must be fresh, absolute and isolated.");
+            string unique = Guid.NewGuid().ToString("N")[..12];
+            string[] files = Enumerable.Range(1, 3).Select(g => $"qa-v8-android-owner-g{g}-{unique}.bin").ToArray();
+            long[] sizes = [6L * 1024 * 1024 + 19, 7L * 1024 * 1024 + 38, 5L * 1024 * 1024 + 57];
+            byte[][] shas = new byte[3][];
+            for (int index = 0; index < files.Length; index++)
+            {
+                int generation = index + 1;
+                byte[] oracle = Enumerable.Range(0, checked((int)sizes[index]))
+                    .Select(i => (byte)(i * (29 + generation * 2) + generation)).ToArray();
+                shas[index] = SHA256.HashData(oracle);
+                await using var output = new FileStream(Path.Combine(directory, files[index]), FileMode.CreateNew, FileAccess.Write, FileShare.None);
+                await output.WriteAsync(oracle, lifecycle.Token);
+            }
+            using var deadline = CancellationTokenSource.CreateLinkedTokenSource(lifecycle.Token);
+            deadline.CancelAfter(TimeSpan.FromMinutes(10));
+            V8PinnedReadScope? current = null;
+            long revision = 0;
+            await using (var writing = BuildHttps(writes: true, normalWriter: true))
+            {
+                await writing.StartAsync(deadline.Token);
+                var endpoint = new Uri(Assert.Single(writing.Services.GetRequiredService<IServer>().Features
+                    .Get<IServerAddressesFeature>()!.Addresses));
+                Assert.True(endpoint.IsLoopback);
+                using var ca = X509CertificateLoader.LoadCertificateFromFile(Path.Combine(root.FullName, "test-public-ca.pem"));
+                var config = new
+                {
+                    Mode = "normal-owner-stream",
+                    Origin = new UriBuilder(endpoint) { Host = "localhost" }.Uri.GetLeftPart(UriPartial.Authority),
+                    Certificate = Convert.ToBase64String(cert.RawData),
+                    RootCertificate = Convert.ToBase64String(ca.RawData),
+                    CertificateSha256 = cert.GetCertHashString(HashAlgorithmName.SHA256),
+                    Deployment = deployment, VolumeId = volume, OwnerAccount = owner, OwnerFingerprint = enrollment.Card.Fingerprint,
+                    Username = owner, LoginPassword = pw, VolumePassword = Encoding.UTF8.GetString(volumePass),
+                    CommunicationPassword = Encoding.UTF8.GetString(phrase), OwnerFiles = files, OwnerLengths = sizes,
+                    ExpectedSha = Convert.ToHexString(shas[2]),
+                    RecipientAccount = "", RecipientFingerprint = "", OwnerCard = "", SlotId = Guid.Empty,
+                    VideoFileId = Guid.Empty, SlotPassword = "",
+                };
+                string ready = Path.Combine(directory, "android-ui-ready.json");
+                await using (var output = new FileStream(ready + ".pending", FileMode.CreateNew, FileAccess.Write, FileShare.None))
+                    await JsonSerializer.SerializeAsync(output, config, cancellationToken: deadline.Token);
+                File.Move(ready + ".pending", ready);
+                Console.WriteLine("ANDROID_OWNER_UI_FIXTURE_READY LOOPBACK_HTTPS DOCUMENTS_UI THREE_GENERATIONS");
+                using var verifier = await LoginOwnerAsync(writing, normalWriter: true);
+                Assert.True((await verifier.GetOwnAsync()) is not null && verifier.IsVerifiedNormalWriterSession);
+                for (int index = 0; index < files.Length; index++)
+                {
+                    int generation = index + 1;
+                    // The operator observes the actual app saved marker, then
+                    // signals. The marker is not evidence: read every byte
+                    // with a separately authenticated pinned owner session.
+                    await WaitForMarkerAsync($"android-owner-g{generation}-done");
+                    var observed = await ReadGenerationAsync(verifier, generation, shas[index], sizes[index]);
+                    if (current is not null) Assert.Equal(current.File, observed.Scope.File);
+                    current = observed.Scope; revision = observed.Revision;
+                    Console.WriteLine($"ANDROID_OWNER_HOST_VERIFIED_G{generation} BYTES={sizes[index]} SHA={Convert.ToHexString(shas[index])}");
+                    await File.WriteAllTextAsync(Path.Combine(directory, $"android-owner-g{generation}-verified"), "verified", deadline.Token);
+                }
+                await WaitForMarkerAsync("android-ui-done");
+                await writing.StopAsync(deadline.Token);
+            }
+            // The host is stopped; independently copy the exact signed pair,
+            // then read from the new database/object root with a new login.
+            string pair = Path.Combine(root.FullName, "independent-android-owner-pair");
+            await V8QuiescedLocalPair.CopyAsync(dbPath, Path.Combine(root.FullName, "objects"), pair,
+                new V8ExpectedSnapshot(deployment, volume, 1, revision), ownerPin, deadline.Token);
+            dbPath = Path.Combine(pair, V8QuiescedLocalPair.DatabaseFile);
+            storage = new LocalStorageProvider(Path.Combine(pair, V8QuiescedLocalPair.ObjectsDirectory), enableImmutableCreate: true);
+            await using (var reopened = BuildHttps(writes: false))
+            {
+                await reopened.StartAsync(deadline.Token);
+                using var verifier = await LoginOwnerAsync(reopened);
+                var result = await ReadGenerationAsync(verifier, 3, shas[2], sizes[2]);
+                Assert.Equal(current, result.Scope);
+                Assert.Equal(revision, result.Revision);
+                Console.WriteLine($"ANDROID_OWNER_INDEPENDENT_RESTORE_G3 BYTES={sizes[2]} SHA={Convert.ToHexString(shas[2])}");
+                await reopened.StopAsync(deadline.Token);
+            }
+
+            async Task WaitForMarkerAsync(string marker)
+            {
+                while (!File.Exists(Path.Combine(directory, marker))) await Task.Delay(250, deadline.Token);
+            }
+            async Task<(V8PinnedReadScope Scope, long Revision)> ReadGenerationAsync(CistaNasV8SigningIdentityClient client,
+                int generation, byte[] sha, long size)
+            {
+                var identity = Assert.IsType<V8OwnSigningIdentity>(await client.GetOwnAsync(deadline.Token));
+                var bound = client.BindOwnerVolumes(identity, deployment, ownerPin);
+                var vol = Assert.IsType<V8OwnOwnerVolume>(await client.ReadOwnOwnerVolumeAsync(bound, volume, deadline.Token));
+                using var unlocked = V8OwnerPasswordBootstrap.Open(vol.Scope, vol.PasswordWrap, volumePass);
+                byte[] group = unlocked.Borrow().ToArray();
+                try
+                {
+                    var list = Assert.IsType<V8VerifiedNamespace>(await client.ListVerifiedOwnerNamespaceAsync(bound,
+                        enrollment.Card, volume, 1, group, lifecycle.Token, ct: deadline.Token));
+                    var entry = Assert.Single(list.Entries.Where(e => e.RelativePath == files[0]));
+                    var scope = Assert.IsType<V8PinnedReadScope>(entry.FileScope);
+                    Assert.Equal(generation, scope.ContentGeneration);
+                    using var reader = await client.OpenVerifiedOwnerPinnedFileAsync(bound, scope, entry.VerifiedMetadata!, group, deadline.Token);
+                    Assert.Equal(size, reader.Length);
+                    using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+                    byte[] buffer = new byte[V8PinnedFileReader.MaxReadBytes];
+                    try
+                    {
+                        for (long at = 0; at < reader.Length;)
+                        {
+                            int wanted = (int)Math.Min(buffer.Length, reader.Length - at);
+                            int count = await reader.ReadAsync(at, buffer.AsMemory(0, wanted), deadline.Token);
+                            Assert.Equal(wanted, count);
+                            hash.AppendData(buffer, 0, count);
+                            at += count;
+                        }
+                        Assert.Equal(sha, hash.GetHashAndReset());
+                    }
+                    finally { CryptographicOperations.ZeroMemory(buffer); }
+                    return (scope, list.CatalogRevision);
+                }
+                finally { CryptographicOperations.ZeroMemory(group); }
+            }
         }
 
         async Task VerifyNormalWritableAsync()
