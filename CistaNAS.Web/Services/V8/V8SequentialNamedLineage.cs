@@ -142,6 +142,7 @@ internal static class V8SequentialNamedLineage
         V8InitialNameLineage initial, string owner, long throughGeneration, CancellationToken ct)
     {
         if (initial.Generation != 1 || throughGeneration is < 1 or > MaxNamedContentGeneration) return false;
+        if (!await V8RetainedInitialStreamProof.VerifyIfExistsAsync(db, file, initial, owner, ct)) return false;
         if (throughGeneration == 1) return true;
         int count = checked((int)(throughGeneration - 1));
         var receipts = await db.Set<V8SaveOperationReceipt>().AsNoTracking().Where(r =>

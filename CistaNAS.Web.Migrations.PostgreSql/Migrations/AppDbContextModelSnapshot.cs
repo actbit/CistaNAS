@@ -1175,6 +1175,10 @@ namespace CistaNAS.Web.Migrations.PostgreSql.Migrations
                         .HasMaxLength(8192)
                         .HasColumnType("bytea");
 
+                    b.Property<byte[]>("InitialCommittedCompact")
+                        .HasMaxLength(131072)
+                        .HasColumnType("bytea");
+
                     b.Property<int>("KeyEpoch")
                         .HasColumnType("integer");
 

@@ -748,8 +748,9 @@ internal sealed partial class V8DeltaCommittedStore(AppDbContext db, IStoragePro
         var store = new V8FileDescriptorStore(db);
         if (string.IsNullOrWhiteSpace(Owner) || Owner.Length > 256
             || await store.LockCatalogAuthorityAsync(file.DeploymentId, file.VolumeId, file.KeyEpoch, Owner, ct)
-                != V8DescriptorWriteResult.Written || await V8RootUnlinkVisibility.ExistsAsync(db, file, ct))
-            throw new InvalidDataException("The differential file scope is not authorized.");
+                != V8DescriptorWriteResult.Written || await V8RootUnlinkVisibility.ExistsAsync(db, file, ct)
+            || await V8RetainedInitialStreamProof.ExistsAsync(db, file, ct))
+            throw new InvalidDataException("The differential file scope or initial-stream continuation is not authorized.");
         return store;
     }
 
