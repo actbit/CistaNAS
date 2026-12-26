@@ -684,6 +684,10 @@ public sealed class V8SequentialCommittedStoreTests
                         new(scope.DeploymentId, scope.VolumeId, 1, 8), pin));
                     Assert.Equal(named6Copy.ReferencedCiphertextSetSha256, terminal.ReferencedCiphertextSetSha256);
                     Assert.Equal(named6Copy.Objects, terminal.Objects);
+                    await using (var downgrade = Open(phase: "renamedunlink"))
+                        await Assert.ThrowsAnyAsync<DbException>(() => downgrade.Database.GetService<IMigrator>().MigrateAsync(
+                            pg ? "20261226013733_V8DifferentialDraftReservation" : "20261226013704_V8DifferentialDraftReservation", login.Token));
+                    Assert.Single(await renamedTerminalDb.Set<V8NamespaceRenameReceiptRecord>().ToArrayAsync());
                     Console.WriteLine($"V8_DELTA_{(seaweed ? "PG_SEAWEED" : "SQLITE")}_RENAMED_G6_TERMINAL_PAIR_RETAINED OBJECTS={terminal.Objects} HIDDEN=1 NAME_REVISION=2");
                     // An altered historical frame must invalidate the otherwise
                     // intact retired object's paired verification and listing.

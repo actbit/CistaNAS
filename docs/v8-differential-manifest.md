@@ -107,12 +107,18 @@ rename receipt, and leaves file bytes/keys/generation untouched. A later
 differential publication validates that exact name history; ordinary owner and
 recipient namespace projection and paired restoration verify the renamed
 file. This does not enable arbitrary moves, rename replacement, recursive
-directory mutation, terminal unlink after rename, or object reclamation. The first root unlink of
+directory mutation or object reclamation. The first root unlink of
 an unrenamed differential file is a signed terminal tombstone: it rejects a
 pending admission, removes only the live namespace entry and retains every
 ciphertext object and receipt. Only the stopped paired verifier can verify
 the hidden terminal file's original lineage; ordinary owner and recipient
-reads remain denied.
+reads remain denied. The first authenticated renamed differential root can also
+be terminally unlinked after a later content save: the earlier signed name and
+rename receipt remain retained under volume authority rather than the removed
+live node. Both namespace projection and paired verifier check the exact
+original name, first rename, terminal signature and ordered catalog revisions.
+Downgrade is refused while a retained rename receipt has no live node. No
+ciphertext deletion, capacity credit, repeated rename or directory move is added.
 
 Remaining work includes larger file/manifest geometry and revision history
 with safe retention, terminal abandonment and capacity reclamation, ordinary

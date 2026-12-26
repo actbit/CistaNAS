@@ -866,8 +866,6 @@ namespace CistaNAS.Web.Migrations.PostgreSql.Migrations
 
                     b.HasKey("DeploymentId", "VolumeId", "KeyEpoch", "OperationId");
 
-                    b.HasIndex("DeploymentId", "VolumeId", "NodeId");
-
                     b.HasIndex("DeploymentId", "VolumeId", "KeyEpoch", "CatalogRevision")
                         .IsUnique();
 
@@ -1584,13 +1582,13 @@ namespace CistaNAS.Web.Migrations.PostgreSql.Migrations
 
             modelBuilder.Entity("CistaNAS.Web.Identity.V8NamespaceRenameReceiptRecord", b =>
                 {
-                    b.HasOne("CistaNAS.Web.Identity.V8NamespaceNodeRecord", "Node")
+                    b.HasOne("CistaNAS.Web.Identity.V8VolumeAuthorityRecord", "Volume")
                         .WithMany()
-                        .HasForeignKey("DeploymentId", "VolumeId", "NodeId")
+                        .HasForeignKey("DeploymentId", "VolumeId")
                         .OnDelete(DeleteBehavior.Restrict)
                         .IsRequired();
 
-                    b.Navigation("Node");
+                    b.Navigation("Volume");
                 });
 
             modelBuilder.Entity("CistaNAS.Web.Identity.V8SaveOperationReceipt", b =>
