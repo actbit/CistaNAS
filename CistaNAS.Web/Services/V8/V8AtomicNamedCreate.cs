@@ -93,7 +93,7 @@ internal static class V8AtomicNamedCreate
         bool linked = record.Mutation.PreviousNameSha256 is not null;
         int headerLength = linked ? 60 : 28;
         byte[] frame = new byte[headerLength + record.EncryptedName.Length];
-        (linked ? "C8M\x02"u8 : "C8M\x01"u8).CopyTo(frame);
+        (record.Mutation.IsReplacement ? "C8M\x03"u8 : linked ? "C8M\x02"u8 : "C8M\x01"u8).CopyTo(frame);
         BinaryPrimitives.WriteInt64BigEndian(frame.AsSpan(4, 8), record.Mutation.ContentGeneration);
         record.Mutation.OperationId.TryWriteBytes(frame.AsSpan(12, 16), true, out _);
         if (linked) Convert.FromHexString(record.Mutation.PreviousNameSha256!).CopyTo(frame, 28);
@@ -104,13 +104,14 @@ internal static class V8AtomicNamedCreate
     internal static V8AuthenticatedNamespaceRecord? Unpack(V8NamespaceNodeRecord row, string owner)
     {
         if (row.EncryptedName is not { Length: > 88 and <= 375 } frame) return null;
-        bool linked = frame.AsSpan().StartsWith("C8M\x02"u8);
+        bool replacement = frame.AsSpan().StartsWith("C8M\x03"u8);
+        bool linked = replacement || frame.AsSpan().StartsWith("C8M\x02"u8);
         if (linked ? frame.Length <= 120 || row.NodeRevision < 2
             : frame.Length > 343 || !frame.AsSpan().StartsWith("C8M\x01"u8)) return null;
         var mutation = new V8NamespaceMutation(row.DeploymentId, row.VolumeId, row.NodeId,
             row.ParentNodeId, row.FileId, row.KeyEpoch, row.NodeRevision,
             BinaryPrimitives.ReadInt64BigEndian(frame.AsSpan(4, 8)), new Guid(frame.AsSpan(12, 16), true),
-            linked ? Convert.ToHexString(frame.AsSpan(28, 32)) : null);
+            linked ? Convert.ToHexString(frame.AsSpan(28, 32)) : null, replacement);
         return new(mutation, owner, row.NameLookupToken, frame[(linked ? 60 : 28)..], row.OwnerNameSignature.ToArray());
     }
 

@@ -22,7 +22,7 @@ internal sealed class V8FuseVerifiedOwnerMount(
         E2eeFusePlatform platform = E2eeFusePlatform.LinuxFuse3, V8PinnedReadScope? knownLengthTarget = null,
         Func<Guid>? allocateKnownLengthOperation = null, bool allowBoundedRandomReplacement = false,
         bool allowPrivateDifferentialReplacement = false, bool allowVolumeDifferentialReplacement = false,
-        bool allowNestedFileCreate = false, bool allowNestedMkdir = false, bool allowFileMove = false, bool allowFileUnlink = false, bool allowDirectoryMutation = false)
+        bool allowNestedFileCreate = false, bool allowNestedMkdir = false, bool allowFileMove = false, bool allowFileUnlink = false, bool allowDirectoryMutation = false, bool allowFileReplace = false)
     {
         bool supported = platform == E2eeFusePlatform.LinuxFuse3 && OperatingSystem.IsLinux()
             || platform == E2eeFusePlatform.MacFuse && OperatingSystem.IsMacOS() && readOnly;
@@ -48,7 +48,7 @@ internal sealed class V8FuseVerifiedOwnerMount(
         using var starting = CancellationTokenSource.CreateLinkedTokenSource(ct, loginLifetime);
         starting.Token.ThrowIfCancellationRequested();
         if (readOnly && (allowRootCreate || allowRootMkdir || allowRootRenameWithoutReplacement || allowRootUnlink
-            || allowRootChildCreate || allowRootChildMkdir || allowDeeperFileCreate || allowNestedFileCreate || allowNestedMkdir || allowFileMove || allowFileUnlink || allowDirectoryMutation))
+            || allowRootChildCreate || allowRootChildMkdir || allowDeeperFileCreate || allowNestedFileCreate || allowNestedMkdir || allowFileMove || allowFileUnlink || allowDirectoryMutation || allowFileReplace))
             throw new ArgumentException("A read-only mount cannot enable write capabilities.");
         if (allowVolumeDifferentialReplacement && !await client.IsPrivateVolumeDifferentialAvailableAsync(owner, volume.Scope.VolumeId, starting.Token))
             throw new NotSupportedException("The explicitly configured private volume differential writer is unavailable.");
@@ -68,6 +68,9 @@ internal sealed class V8FuseVerifiedOwnerMount(
             throw new NotSupportedException("The V8 file move capability is unavailable.");
         if (allowFileUnlink && !await client.IsOwnerFileUnlinkAvailableAsync(owner, starting.Token))
             throw new NotSupportedException("The V8 file unlink capability is unavailable.");
+        if (allowFileReplace && (!allowVolumeDifferentialReplacement || !allowFileMove || !allowFileUnlink
+            || !await client.IsOwnerFileReplaceAvailableAsync(owner, starting.Token)))
+            throw new NotSupportedException("The V8 atomic file replacement capability is unavailable.");
         if (allowDirectoryMutation && !await client.IsOwnerDirectoryMutationAvailableAsync(owner, starting.Token))
             throw new NotSupportedException("The V8 directory mutation capability is unavailable.");
         byte[] password = await readOwnedVolumePassword(starting.Token);
@@ -120,7 +123,8 @@ internal sealed class V8FuseVerifiedOwnerMount(
                 moveFile: allowFileMove ? MoveFileAsync : null,
                 unlinkFile: allowFileUnlink ? UnlinkFileAsync : null,
                 moveDirectory: allowDirectoryMutation ? MoveDirectoryAsync : null,
-                removeDirectory: allowDirectoryMutation ? RemoveDirectoryAsync : null), group, logout);
+                removeDirectory: allowDirectoryMutation ? RemoveDirectoryAsync : null,
+                replaceFile: allowFileReplace ? ReplaceFileAsync : null), group, logout);
 
             async Task<V8VerifiedNamespace> RequireSnapshot(long minimum, CancellationToken token)
                 => await client.ListVerifiedOwnerNamespaceAsync(owner, pinnedOwner, scope.VolumeId, scope.KeyEpoch,
@@ -231,12 +235,57 @@ internal sealed class V8FuseVerifiedOwnerMount(
                         ParentNodeId = parentId, NodeRevision = old.NodeRevision + 1,
                         ContentGeneration = current.ContentGeneration, OperationId = Guid.NewGuid(),
                         PreviousNameSha256 = V8NamespaceRecords.PreviousNameDigest(verifiedName),
+                        IsReplacement = false,
                     }, owner.Pin, communication, owner.SigningSalt, owner.SigningDerivationVersion);
                 }
                 finally { CryptographicOperations.ZeroMemory(communication); }
                 if (!await client.MoveVerifiedOwnerFileAsync(owner, verifiedName, proposed, loginLifetime, token))
                     throw new E2eeConflictException("The authenticated V8 file move conflicted.");
                 paths[current.File.FileId] = path;
+            }
+
+            async Task ReplaceFileAsync(V8FuseNamedProjection.Binding source, V8FuseNamedProjection.Binding destination,
+                CancellationToken token)
+            {
+                var latest = await RequireSnapshot(Volatile.Read(ref minimumRevision), token);
+                Interlocked.Exchange(ref minimumRevision, latest.CatalogRevision);
+                var from = latest.Entries.SingleOrDefault(e => e.RelativePath == source.Path && e.FileScope?.File == source.MinimumScope.File);
+                var to = latest.Entries.SingleOrDefault(e => e.RelativePath == destination.Path && e.FileScope?.File == destination.MinimumScope.File);
+                if (from?.FileScope is not { } current || to?.FileScope is not { } occupied
+                    || current.ContentGeneration < source.MinimumScope.ContentGeneration
+                    || occupied.ContentGeneration < destination.MinimumScope.ContentGeneration
+                    || from.AuthenticatedName is not { Mutation: { } old } fromName
+                    || to.AuthenticatedName is not { Mutation: { } target } toName || old.NodeRevision == long.MaxValue)
+                    throw new E2eeConflictException("The exact authenticated source or destination changed.");
+                // Reject changes since the local mount's last verified state, rather than
+                // silently overwriting a different generation newly visible at the path.
+                if (!cache.TryGetValue(current.File.FileId, out var expectedSource) || expectedSource.Scope != current
+                    || !cache.TryGetValue(occupied.File.FileId, out var expectedDestination) || expectedDestination.Scope != occupied)
+                    throw new E2eeConflictException("Reopen the mount to confirm the current replacement generations.");
+                string leaf = destination.Path[(destination.Path.LastIndexOf('/') + 1)..];
+                byte[] communication = await readOwnedCommunicationPassword(token);
+                V8FileReplaceProof proof;
+                try
+                {
+                    loginLifetime.ThrowIfCancellationRequested();
+                    token.ThrowIfCancellationRequested();
+                    var proposed = V8NamespaceRecords.Seal(leaf, group, old with
+                    {
+                        ParentNodeId = target.ParentNodeId, NodeRevision = old.NodeRevision + 1,
+                        ContentGeneration = current.ContentGeneration, OperationId = Guid.NewGuid(), IsReplacement = true,
+                        PreviousNameSha256 = V8NamespaceRecords.PreviousNameDigest(fromName)
+                    }, owner.Pin, communication, owner.SigningSalt, owner.SigningDerivationVersion);
+                    var terminal = V8NamespaceRecords.SealFileReplacementUnlink(toName, occupied.ContentGeneration,
+                        Guid.NewGuid(), proposed.Mutation.OperationId, owner.Pin, communication, owner.SigningSalt, owner.SigningDerivationVersion);
+                    proof = V8NamespaceRecords.SealFileReplace(fromName, proposed, terminal, owner.Pin, communication,
+                        owner.SigningSalt, owner.SigningDerivationVersion);
+                }
+                finally { CryptographicOperations.ZeroMemory(communication); }
+                if (!await client.ReplaceVerifiedOwnerFileNameAsync(owner, proof, pinnedOwner, loginLifetime, token))
+                    throw new E2eeConflictException("The authenticated V8 replacement conflicted.");
+                paths.TryRemove(occupied.File.FileId, out _);
+                cache.TryRemove(occupied.File.FileId, out _);
+                paths[current.File.FileId] = destination.Path;
             }
 
             async Task MoveDirectoryAsync(string source, string dest, CancellationToken token)

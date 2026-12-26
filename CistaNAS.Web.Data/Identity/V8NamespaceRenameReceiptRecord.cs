@@ -16,6 +16,8 @@ public sealed class V8NamespaceRenameReceiptRecord
     public long CatalogRevision { get; set; }
     public required byte[] PreviousAuthenticatedName { get; set; }
     public required byte[] NewAuthenticatedName { get; set; }
+    // Present only for a signed compound replacement.
+    public byte[]? ReplacementSignature { get; set; }
     // Historical receipts outlive the live namespace entry. Retain the volume
     // authority FK rather than a live-node FK that prevents terminal unlink.
     public V8VolumeAuthorityRecord Volume { get; set; } = null!;
@@ -39,6 +41,7 @@ public sealed class V8NamespaceRenameReceiptRecord
             receipt.HasIndex(r => new { r.DeploymentId, r.VolumeId, r.KeyEpoch, r.CatalogRevision }).IsUnique();
             receipt.Property(r => r.PreviousAuthenticatedName).HasMaxLength(8192).IsRequired();
             receipt.Property(r => r.NewAuthenticatedName).HasMaxLength(8192).IsRequired();
+            receipt.Property(r => r.ReplacementSignature).HasMaxLength(3309);
         });
     }
 }

@@ -908,6 +908,9 @@ namespace CistaNAS.Web.Migrations.PostgreSql.Migrations
                         .HasMaxLength(8192)
                         .HasColumnType("bytea");
 
+                    b.Property<Guid?>("ReplacementMoveOperationId")
+                        .HasColumnType("uuid");
+
                     b.HasKey("DeploymentId", "VolumeId", "FileId");
 
                     b.HasIndex("DeploymentId", "VolumeId", "KeyEpoch", "CatalogRevision")
@@ -1023,6 +1026,10 @@ namespace CistaNAS.Web.Migrations.PostgreSql.Migrations
                     b.Property<byte[]>("PreviousAuthenticatedName")
                         .IsRequired()
                         .HasMaxLength(8192)
+                        .HasColumnType("bytea");
+
+                    b.Property<byte[]>("ReplacementSignature")
+                        .HasMaxLength(3309)
                         .HasColumnType("bytea");
 
                     b.HasKey("DeploymentId", "VolumeId", "KeyEpoch", "OperationId");

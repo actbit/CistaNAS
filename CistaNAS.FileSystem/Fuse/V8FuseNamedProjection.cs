@@ -26,6 +26,7 @@ internal sealed class V8FuseNamedProjection : ILinuxFuseBackend, ILinuxFuseExact
     private readonly Func<string, string, CancellationToken, Task<NewFile>>? _createChild;
     private readonly Func<string, string, CancellationToken, Task<NewFile>>? _createDeeper, _createNested;
     private readonly Func<Binding, string, CancellationToken, Task>? _moveFile;
+    private readonly Func<Binding, Binding, CancellationToken, Task>? _replaceFile;
     private readonly Func<Binding, CancellationToken, Task>? _unlinkFile;
     private readonly Func<string, string, CancellationToken, Task>? _moveDirectory;
     private readonly Func<string, CancellationToken, Task>? _removeDirectory;
@@ -71,7 +72,8 @@ internal sealed class V8FuseNamedProjection : ILinuxFuseBackend, ILinuxFuseExact
         Func<Binding, string, CancellationToken, Task>? moveFile = null,
         Func<Binding, CancellationToken, Task>? unlinkFile = null,
         Func<string, string, CancellationToken, Task>? moveDirectory = null,
-        Func<string, CancellationToken, Task>? removeDirectory = null)
+        Func<string, CancellationToken, Task>? removeDirectory = null,
+        Func<Binding, Binding, CancellationToken, Task>? replaceFile = null)
     {
         bool supported = platform == E2eeFusePlatform.LinuxFuse3 && OperatingSystem.IsLinux()
             || platform == E2eeFusePlatform.MacFuse && OperatingSystem.IsMacOS() && readOnly;
@@ -88,6 +90,9 @@ internal sealed class V8FuseNamedProjection : ILinuxFuseBackend, ILinuxFuseExact
         _mkdirChild = mkdirChild;
         _renameRoot = renameRoot;
         _moveFile = moveFile;
+        _replaceFile = replaceFile;
+        if (replaceFile is not null && (readOnly || !allowVolumeDifferential || moveFile is null || unlinkFile is null))
+            throw new ArgumentException("A private writable volume with explicit replacement capability is required.");
         _unlinkRoot = unlinkRoot;
         _unlinkFile = unlinkFile;
         _moveDirectory = moveDirectory;
@@ -659,7 +664,7 @@ internal sealed class V8FuseNamedProjection : ILinuxFuseBackend, ILinuxFuseExact
         {
             ObjectDisposedException.ThrowIf(_disposed, this);
             _loginLifetime.ThrowIfCancellationRequested();
-            Binding? binding = null;
+            Binding? binding = null, replacement = null;
             string[] subtreeDirs = [], subtreeFiles = [];
             bool directory;
             string prefix = source + "/";
@@ -694,7 +699,12 @@ internal sealed class V8FuseNamedProjection : ILinuxFuseBackend, ILinuxFuseExact
                 bool linkedMove = directory ? _moveDirectory is not null : _moveFile is not null;
                 if (siblings.Any(e => string.Equals(e.Name, destLeaf, StringComparison.OrdinalIgnoreCase)
                         && !(linkedMove && sourceParent == destParent && e.Name == sourceLeaf)))
-                    throw new E2eeFileExistsException();
+                {
+                    // An explicit overwrite targets only the exact existing
+                    // verified file; aliases, directories and NOREPLACE are denied.
+                    if (directory || !replace || _replaceFile is null || !_files.TryGetValue(dest, out replacement))
+                        throw new E2eeFileExistsException();
+                }
             }
             if (directory)
             {
@@ -713,11 +723,18 @@ internal sealed class V8FuseNamedProjection : ILinuxFuseBackend, ILinuxFuseExact
             }
             else
             {
-                if (_moveFile is not null) await _moveFile(binding!, dest, ct);
+                if (replacement is not null) await _replaceFile!(binding!, replacement, ct);
+                else if (_moveFile is not null) await _moveFile(binding!, dest, ct);
                 else await _renameRoot!(binding!, dest, ct);
                 lock (_stateGate)
                 {
                     _files.Remove(source);
+                    if (replacement is not null)
+                    {
+                        _files.Remove(dest);
+                        _seen.Remove(dest);
+                        _children[destParent].Remove((destLeaf, false));
+                    }
                     _files.Add(dest, binding! with { Path = dest });
                     _seen.Remove(source);
                     _children[sourceParent].Remove((sourceLeaf, false));

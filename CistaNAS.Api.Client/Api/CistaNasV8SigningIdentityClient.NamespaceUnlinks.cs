@@ -42,7 +42,7 @@ public sealed partial class CistaNasV8SigningIdentityClient
             || !general && (m.ParentNodeId is not null || m.NodeRevision is not (1 or 2))
             || general && m.NodeRevision < 1
             || m.DeploymentId != login.DeploymentId || m.VolumeId == Guid.Empty || m.KeyEpoch < 1 || m.FileId is null
-            || proof.OperationId == Guid.Empty || proof.ObservedContentGeneration < m.ContentGeneration || previous.OwnerId != login.OwnerId)
+            || proof.ReplacementMoveOperationId is not null || proof.OperationId == Guid.Empty || proof.ObservedContentGeneration < m.ContentGeneration || previous.OwnerId != login.OwnerId)
             throw new ArgumentException("An exact locally signed root unlink and live login are required.");
         byte[] frozen = JsonSerializer.SerializeToUtf8Bytes(proof, V8PinnedDescriptorJson);
         if (frozen.Length > 16384) throw new InvalidDataException("The V8 unlink request exceeds its wire bound.");

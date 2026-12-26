@@ -16,6 +16,8 @@ public sealed class V8NamespaceFileTombstoneRecord
     public long CatalogRevision { get; set; }
     public required byte[] PreviousAuthenticatedName { get; set; }
     public required byte[] OwnerUnlinkSignature { get; set; }
+    // Distinct signature domain links this terminal proof to the paired move.
+    public Guid? ReplacementMoveOperationId { get; set; }
     public V8FileDescriptorRecord File { get; set; } = null!;
 
     internal static void Configure(ModelBuilder builder)

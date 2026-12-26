@@ -12,14 +12,18 @@ internal sealed class V8RootFileUnlinkStore(AppDbContext db)
 {
     internal Task<V8DescriptorWriteResult> UnlinkAsync(string owner,
         V8RootFileUnlinkProof? supplied, CancellationToken ct = default)
-        => UnlinkCoreAsync(owner, supplied, general: false, ct);
+        => UnlinkCoreAsync(owner, supplied, general: false, replacementMove: null, ct);
 
     internal Task<V8DescriptorWriteResult> UnlinkFileAsync(string owner,
         V8RootFileUnlinkProof? supplied, CancellationToken ct = default)
-        => UnlinkCoreAsync(owner, supplied, general: true, ct);
+        => UnlinkCoreAsync(owner, supplied, general: true, replacementMove: null, ct);
+
+    internal Task<V8DescriptorWriteResult> UnlinkReplacementUnderTransactionAsync(string owner,
+        V8FileReplaceProof proof, CancellationToken ct)
+        => UnlinkCoreAsync(owner, proof.Destination, general: true, proof.Proposed.Mutation.OperationId, ct);
 
     private async Task<V8DescriptorWriteResult> UnlinkCoreAsync(string owner,
-        V8RootFileUnlinkProof? supplied, bool general, CancellationToken ct)
+        V8RootFileUnlinkProof? supplied, bool general, Guid? replacementMove, CancellationToken ct)
     {
         if (string.IsNullOrWhiteSpace(owner) || owner.Length > 256
             || supplied is not { PreviousName: { Mutation: { FileId: { } file } m, EncryptedName.Length: > 60 and <= 315,
@@ -27,21 +31,22 @@ internal sealed class V8RootFileUnlinkStore(AppDbContext db)
             || !general && (m.ParentNodeId is not null || m.NodeRevision is not (1 or 2))
             || previous.OwnerId != owner || m.DeploymentId == Guid.Empty || m.VolumeId == Guid.Empty
             || m.KeyEpoch < 1 || m.NodeId == Guid.Empty || file == Guid.Empty
-            || supplied.ObservedContentGeneration < 1 || supplied.OperationId == Guid.Empty)
+            || supplied.ObservedContentGeneration < 1 || supplied.OperationId == Guid.Empty
+            || supplied.ReplacementMoveOperationId != replacementMove || replacementMove is not null && !general)
             return V8DescriptorWriteResult.Invalid;
 
         var proof = supplied with { PreviousName = V8AtomicNamedCreate.Copy(previous),
             Signature = supplied.Signature.ToArray() };
         byte[] originalBytes = JsonSerializer.SerializeToUtf8Bytes(proof.PreviousName);
         if (originalBytes.Length > 8192) return V8DescriptorWriteResult.Invalid;
-        if (db.ChangeTracker.HasChanges() || db.Database.CurrentTransaction is not null
+        if (db.ChangeTracker.HasChanges() || (db.Database.CurrentTransaction is null) != (replacementMove is null)
             || System.Transactions.Transaction.Current is not null)
             throw new InvalidOperationException("An isolated namespace write requires a standalone context.");
 
         Guid deployment = m.DeploymentId, volume = m.VolumeId;
         int epoch = m.KeyEpoch;
         var files = new V8FileDescriptorStore(db);
-        await using var tx = await db.Database.BeginTransactionAsync(ct);
+        await using var tx = replacementMove is null ? await db.Database.BeginTransactionAsync(ct) : null;
         var locked = await files.LockCatalogAuthorityAsync(deployment, volume, epoch, owner, ct);
         if (locked != V8DescriptorWriteResult.Written) return locked;
         var identity = await db.V8SigningIdentities.AsNoTracking()
@@ -50,7 +55,8 @@ internal sealed class V8RootFileUnlinkStore(AppDbContext db)
         var card = new V8ContactIdentityCard(deployment, owner, identity.SigningPublicKey, identity.Fingerprint);
         if (!V8IdentityEnrollmentProof.Verify(new(card, identity.DerivationVersion, identity.Salt,
                 identity.EnrollmentSignature), deployment, owner)
-            || !(general ? V8NamespaceRecords.VerifyFileUnlink(proof, new(owner, card.Fingerprint), card)
+            || !(replacementMove is { } move ? V8NamespaceRecords.VerifyFileReplacementUnlink(proof, move, new(owner, card.Fingerprint), card)
+                : general ? V8NamespaceRecords.VerifyFileUnlink(proof, new(owner, card.Fingerprint), card)
                 : V8NamespaceRecords.VerifyRootUnlink(proof, new(owner, card.Fingerprint), card)))
             return V8DescriptorWriteResult.Invalid;
 
@@ -61,6 +67,7 @@ internal sealed class V8RootFileUnlinkStore(AppDbContext db)
         {
             bool same = replay.KeyEpoch == epoch && replay.NodeId == m.NodeId && replay.OperationId == proof.OperationId
                 && replay.ObservedContentGeneration == proof.ObservedContentGeneration
+                && replay.ReplacementMoveOperationId == replacementMove
                 && replay.PreviousAuthenticatedName.AsSpan().SequenceEqual(originalBytes)
                 && replay.OwnerUnlinkSignature.AsSpan().SequenceEqual(proof.Signature);
             if (!same) return V8DescriptorWriteResult.Conflict;
@@ -71,7 +78,8 @@ internal sealed class V8RootFileUnlinkStore(AppDbContext db)
                 && r.Generation == proof.ObservedContentGeneration, ct);
             long? currentRevision = await files.OwnedCatalog(deployment, volume, owner).Where(v => v.KeyEpoch == epoch)
                 .Select(v => v.CatalogRevision).SingleOrDefaultAsync(ct);
-            return V8RootUnlinkVisibility.VerifyOriginal(replay, card, terminalHistory, out bool linkedUnlink) is { } replayOriginal
+            return await V8FileReplacementHistory.VerifyForFileAsync(db, deployment, volume, epoch, card, terminalHistory, replay, ct)
+                && V8RootUnlinkVisibility.VerifyOriginal(replay, card, terminalHistory, out bool linkedUnlink) is { } replayOriginal
                 && linkedUnlink && retained is not null && V8InitialNameLineage.TryRead(retained, out var anchor) && anchor is not null
                 && anchor.Generation == 1 && anchor.SaveId == replayOriginal.Mutation.OperationId
                 && CryptographicOperations.FixedTimeEquals(anchor.Sha256, V8AtomicNamedCreate.Digest(replayOriginal))
@@ -110,6 +118,7 @@ internal sealed class V8RootFileUnlinkStore(AppDbContext db)
         {
             if (m.ParentNodeId is not null && !await V8DirectoryParentChain.VerifyAsync(db, m, card, ct)
                 || V8FileNameHistory.Verify(proof.PreviousName, history, card, proof.ObservedContentGeneration, revision.Value) is not { } first
+                || !await V8FileReplacementHistory.VerifyForFileAsync(db, deployment, volume, epoch, card, history, null, ct)
                 || first.Mutation.OperationId == proof.OperationId)
                 return V8DescriptorWriteResult.Conflict;
             original = first;
@@ -191,10 +200,10 @@ internal sealed class V8RootFileUnlinkStore(AppDbContext db)
             DeploymentId = deployment, VolumeId = volume, FileId = file, KeyEpoch = epoch, NodeId = m.NodeId,
             OperationId = proof.OperationId, ObservedContentGeneration = proof.ObservedContentGeneration,
             CatalogRevision = revision.Value + 1, PreviousAuthenticatedName = originalBytes,
-            OwnerUnlinkSignature = proof.Signature,
+            OwnerUnlinkSignature = proof.Signature, ReplacementMoveOperationId = replacementMove,
         });
         await db.SaveChangesAsync(ct);
-        await tx.CommitAsync(ct);
+        if (tx is not null) await tx.CommitAsync(ct);
         return V8DescriptorWriteResult.Written;
     }
 }
