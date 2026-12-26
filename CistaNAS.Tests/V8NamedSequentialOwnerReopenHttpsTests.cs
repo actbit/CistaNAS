@@ -395,7 +395,7 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                             }
                         }
                         expected = deltaAppend ? new V8PinnedReadScope(next.File, 6) : next;
-                        var (verifiedG5, committedGrow) = await ReadCurrentBaselineAsync(next);
+                        var (verifiedG5, committedGrow) = await ReadCurrentBaselineAsync(expected);
                         Assert.Equal(growOperation, committedGrow);
                         if (deltaAppend)
                         {
