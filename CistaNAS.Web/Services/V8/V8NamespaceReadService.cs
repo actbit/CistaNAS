@@ -140,7 +140,7 @@ internal sealed class V8NamespaceReadService(AppDbContext db, IStorageProvider s
             if (row.FileId is not { } file)
             {
                 directoryHistory.Remove(row.NodeId, out var dirHistory);
-                if (historyOwner is null || V8DirectoryHistory.VerifyLive(record, dirHistory ?? [], historyOwner, volumeScope.Revision) is not { } initialDirectory)
+                if (historyOwner is null || V8DirectoryHistory.VerifyReadSnapshot(record, dirHistory ?? [], historyOwner, volumeScope.Revision) is not { } initialDirectory)
                     return null;
                 entries.Add(new(record, null, null, row.NodeRevision == 1 ? null : initialDirectory));
                 continue;

@@ -74,7 +74,10 @@ public static class V8NamespaceProjection
                 if (entry.FileProof is not null || entry.EncryptedFileMetadata is not null) throw Invalid();
                 if (m.NodeRevision == 1)
                 {
-                    if (entry.InitialName is not null || m.NodeId != m.OperationId) throw Invalid();
+                    // The original immutable read projection allowed a signed
+                    // revision-one directory with a separate operation ID.
+                    // It has no linked history and confers no mutation authority.
+                    if (entry.InitialName is not null) throw Invalid();
                 }
                 else
                 {

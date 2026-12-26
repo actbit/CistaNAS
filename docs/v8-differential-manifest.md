@@ -541,9 +541,12 @@ re-created; the old path may be created with a new node identity.
 
 The online namespace and independently restored pair verify each live
 directory's initial frame and every linked transition, and distinguish
-signed terminal histories from missing live nodes. All directory
-creations, moves and terminal removals count towards the same catalog
-cut. Native qualification moves a non-empty subtree repeatedly, writes
+signed terminal histories from missing live nodes. The online reading
+projection also preserves the original authenticated, immutable revision-one
+directory format with a distinct operation ID, only when it has no mutation
+history. It does not qualify as a canonical mutable directory, a new signed
+parent chain, or a paired restore. All directory creations, moves and
+terminal removals in a qualified pair count towards the same catalog cut. Native qualification moves a non-empty subtree repeatedly, writes
 an existing descendant and creates another under the moved parent,
 rejects self-descendant moves, stale frames, occupied destinations and
 non-empty deletion, removes/recreates empty directories, and restores

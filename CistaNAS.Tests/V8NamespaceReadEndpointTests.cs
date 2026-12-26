@@ -119,6 +119,7 @@ public sealed partial class V8OwnerVolumeEndpointTests
         app.MapV8NamespaceReads(deployment, storage);
         app.MapV8NamespaceDirectories(deployment);
         app.MapV8NamespaceChildDirectories(deployment);
+        app.MapV8DirectoryMutations(deployment);
         app.MapV8NamespaceRenames(deployment);
         app.MapV8NamespaceUnlinks(deployment);
         app.MapV8PinnedFileReads(deployment, storage);
@@ -266,10 +267,38 @@ public sealed partial class V8OwnerVolumeEndpointTests
                 var beforeCommit = Assert.IsType<V8VerifiedNamespace>(await ownerClient.ListVerifiedOwnerNamespaceAsync(
                     ownerBinding, ownerEnrollment.Card, volume, 1, group, lifetime.Token));
                 Assert.DoesNotContain(beforeCommit.Entries, e => e.RelativePath == selectedName);
+                Assert.NotEqual(folder.Mutation.NodeId, folder.Mutation.OperationId);
+                Assert.Null(Assert.Single(beforeCommit.Entries.Where(e => e.RelativePath == "資料")).FileScope);
+                Assert.Equal(new V8PinnedReadScope(file, 1), Assert.Single(beforeCommit.Entries.Where(e =>
+                    e.RelativePath == "資料/private-note.txt")).FileScope);
                 Assert.Equal(new CistaNasV8SigningIdentityClient.OwnerFileSaveReceipt(1, false),
                     await ownerClient.CommitOwnerFileSaveAsync(ownerBinding, signedDraft, lifetime.Token));
                 Assert.Equal(new CistaNasV8SigningIdentityClient.OwnerFileSaveReceipt(1, true),
                     await ownerClient.CommitOwnerFileSaveAsync(ownerBinding, signedDraft, lifetime.Token));
+                // The legacy signed directory remains readable, but must
+                // never become a canonical movable or removable directory.
+                // Check after G1 has completed so a pending admission does
+                // not explain a rejection.
+                var legacyMove = V8NamespaceRecords.Seal("legacy-moved", group,
+                    folder.Mutation with { NodeRevision = 2, OperationId = Guid.NewGuid(),
+                        PreviousNameSha256 = V8NamespaceRecords.PreviousNameDigest(folder) },
+                    ownerPin, ownerPass, ownerEnrollment.Salt, 1);
+                Assert.Null(V8DirectoryHistory.VerifyLive(folder, [], ownerEnrollment.Card, beforeCommit.CatalogRevision + 1));
+                Assert.NotNull(V8DirectoryHistory.VerifyReadSnapshot(folder, [], ownerEnrollment.Card, beforeCommit.CatalogRevision + 1));
+                Assert.False(await ownerClient.MoveVerifiedOwnerDirectoryAsync(ownerBinding, folder, legacyMove, lifetime.Token));
+                Assert.False(await ownerClient.UnlinkVerifiedOwnerDirectoryAsync(ownerBinding,
+                    V8NamespaceRecords.SealDirectoryUnlink(folder, Guid.NewGuid(), ownerPin, ownerPass, ownerEnrollment.Salt, 1),
+                    lifetime.Token));
+                await using (var unchanged = app.Services.CreateAsyncScope())
+                    Assert.Empty(await unchanged.ServiceProvider.GetRequiredService<AppDbContext>()
+                        .Set<V8DirectoryMutationReceiptRecord>().AsNoTracking().ToArrayAsync());
+                var legacyAfter = Assert.IsType<V8VerifiedNamespace>(await ownerClient.ListVerifiedOwnerNamespaceAsync(
+                    ownerBinding, ownerEnrollment.Card, volume, 1, group, lifetime.Token));
+                Assert.Equal(beforeCommit.CatalogRevision + 1, legacyAfter.CatalogRevision);
+                Assert.DoesNotContain(legacyAfter.Entries, e => e.RelativePath == "legacy-moved");
+                Assert.Equal(new V8PinnedReadScope(file, 1), Assert.Single(legacyAfter.Entries.Where(e =>
+                    e.RelativePath == "資料/private-note.txt")).FileScope);
+                Console.WriteLine("V8_DIRECTORY_LEGACY_SIGNED_IMMUTABLE_READ_MUTATION_DENIED");
                 byte[] wire;
                 using (var response = await ownerHttp.GetAsync(ownerUrl))
                 {
@@ -281,6 +310,17 @@ public sealed partial class V8OwnerVolumeEndpointTests
                 Assert.DoesNotContain(selectedName, System.Text.Encoding.UTF8.GetString(wire));
                 var snapshot = Assert.IsType<V8NamespaceSnapshot>(JsonSerializer.Deserialize<V8NamespaceSnapshot>(wire,
                     new JsonSerializerOptions(JsonSerializerDefaults.Web)));
+                Assert.Throws<InvalidDataException>(() => V8NamespaceProjection.Open(
+                    snapshot with { CatalogRevision = snapshot.CatalogRevision + 1,
+                        Entries = snapshot.Entries.Select(e => e.Name.Mutation.NodeId == parent
+                            ? new V8NamespaceSnapshotEntry(legacyMove, null, null, folder) : e).ToArray() },
+                    deployment, volume, 1, ownerPin, ownerEnrollment.Card, group));
+                byte[] damaged = folder.Signature.ToArray();
+                damaged[0] ^= 1;
+                Assert.Throws<InvalidDataException>(() => V8NamespaceProjection.Open(
+                    snapshot with { Entries = snapshot.Entries.Select(e => e.Name.Mutation.NodeId == parent
+                        ? e with { Name = folder with { Signature = damaged } } : e).ToArray() },
+                    deployment, volume, 1, ownerPin, ownerEnrollment.Card, group));
                 Assert.Throws<InvalidDataException>(() => V8NamespaceProjection.Open(
                     snapshot with { Entries = snapshot.Entries.Where(e => e.Name.Mutation.FileId is not null).ToArray() },
                     deployment, volume, 1, ownerPin, ownerEnrollment.Card, group));

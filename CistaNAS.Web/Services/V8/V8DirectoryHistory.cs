@@ -22,6 +22,19 @@ internal static class V8DirectoryHistory
 
     internal static V8AuthenticatedNamespaceRecord? VerifyLive(V8AuthenticatedNamespaceRecord? current,
         IReadOnlyList<V8DirectoryMutationReceiptRecord> history, V8ContactIdentityCard owner, long catalogRevision)
+        => VerifyLiveCore(current, history, owner, catalogRevision, allowLegacyImmutableInitial: false);
+
+    // The pre-directory-mutation namespace endpoint accepted an authenticated
+    // revision-one directory whose operation ID differs from its node ID.
+    // Preserve that exact immutable read format only. All mutation, parent,
+    // terminal and paired-snapshot checks keep the ordinary canonical rule.
+    internal static V8AuthenticatedNamespaceRecord? VerifyReadSnapshot(V8AuthenticatedNamespaceRecord? current,
+        IReadOnlyList<V8DirectoryMutationReceiptRecord> history, V8ContactIdentityCard owner, long catalogRevision)
+        => VerifyLiveCore(current, history, owner, catalogRevision, allowLegacyImmutableInitial: true);
+
+    private static V8AuthenticatedNamespaceRecord? VerifyLiveCore(V8AuthenticatedNamespaceRecord? current,
+        IReadOnlyList<V8DirectoryMutationReceiptRecord> history, V8ContactIdentityCard owner,
+        long catalogRevision, bool allowLegacyImmutableInitial)
     {
         if (current?.Mutation is not { FileId: null, ContentGeneration: 0 } final
             || final.DeploymentId != owner.DeploymentId || final.NodeRevision != history.Count + 1L
@@ -54,7 +67,8 @@ internal static class V8DirectoryHistory
             laterCatalog = r.CatalogRevision;
         }
         return current.Mutation is { NodeRevision: 1, ContentGeneration: 0, FileId: null } first
-            && first.NodeId == first.OperationId && !operations.Contains(first.OperationId) ? current : null;
+            && (first.NodeId == first.OperationId || allowLegacyImmutableInitial && history.Count == 0)
+            && !operations.Contains(first.OperationId) ? current : null;
     }
 
     internal static V8AuthenticatedNamespaceRecord? VerifyTerminal(IReadOnlyList<V8DirectoryMutationReceiptRecord> history,
