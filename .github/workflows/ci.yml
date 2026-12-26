@@ -250,7 +250,7 @@ jobs:
           sudo apt-get "${apt_options[@]}" install -y fuse3 libfuse3-dev
           if [ ! -c /dev/fuse ]; then sudo modprobe fuse; fi
           test -c /dev/fuse
-      - name: Build qualified Linux-x64 managed read-only FUSE artifact
+      - name: Build qualified Linux-x64 managed V8 FUSE artifact
         run: |
           sh CistaNAS.FileSystem/Fuse/Native/publish-v8-fuse314-linux-x64.sh "$RUNNER_TEMP/v8-fuse-artifact"
           qualified="$RUNNER_TEMP/v8-fuse-artifact/runtimes/linux-x64/native/v8-fuse314-linux-x64.so"
@@ -279,6 +279,16 @@ jobs:
             -CAcreateserial -out "$root/qa-leaf.pem" -days 1 -extfile "$root/qa-leaf.ext" 2>/dev/null
           openssl pkcs12 -export -out "$root/qa-server.pfx" -inkey "$root/qa-leaf.key" \
             -in "$root/qa-leaf.pem" -certfile "$root/qa-ca.pem" -passout pass:
+          # Separate writer fixture permits both loopback names, while the
+          # existing read-only fixture remains DNS-only and rejects numeric TLS.
+          openssl req -newkey rsa:2048 -nodes -keyout "$root/gui-writer.key" -out "$root/gui-writer.csr" \
+            -subj '/CN=localhost' 2>/dev/null
+          printf 'subjectAltName=DNS:localhost,IP:127.0.0.1\nextendedKeyUsage=serverAuth\nbasicConstraints=critical,CA:FALSE\n' > "$root/gui-writer.ext"
+          openssl x509 -req -in "$root/gui-writer.csr" -CA "$root/qa-ca.pem" -CAkey "$root/qa-ca.key" \
+            -CAserial "$root/qa-ca.srl" -days 1 -extfile "$root/gui-writer.ext" -out "$root/gui-writer.pem" 2>/dev/null
+          openssl pkcs12 -export -out "$root/gui-writer.pfx" -inkey "$root/gui-writer.key" \
+            -in "$root/gui-writer.pem" -certfile "$root/qa-ca.pem" -passout pass:
+
           dotnet build CistaNAS.Fuse -c Release -m:1 -p:BuildInParallel=false
           dotnet build CistaNAS.Web -c Release -m:1 -p:BuildInParallel=false
           mkdir QaV8OwnerCli
@@ -291,6 +301,9 @@ jobs:
               <ProjectReference Include="../CistaNAS.FileSystem/CistaNAS.FileSystem.csproj" />
               <ProjectReference Include="../CistaNAS.Client.Viewer/CistaNAS.Client.Viewer.csproj" />
               <Compile Include="../CistaNAS.Tests/V8LoopbackOwnerCliTests.cs" />
+              <Compile Include="../CistaNAS.Tests/V8NamedSequentialOwnerReopenHttpsTests.cs" />
+              <Compile Include="../CistaNAS.Tests/V8NamedSequentialKnownLengthKernelFixture.cs" />
+              <Compile Include="../CistaNAS.Tests/V8NamedSequentialOwnerReopenHttpsTests.Gui.cs" />
               <PackageReference Include="Microsoft.NET.Test.Sdk" Version="18.13.0" />
               <PackageReference Include="xunit" Version="2.9.3" />
               <PackageReference Include="xunit.runner.visualstudio" Version="3.1.5" />
@@ -319,6 +332,16 @@ jobs:
           grep -F 'V8_PACKAGED_PRE_ATTACH_CANCEL_CLEAN' "$report"
           grep -F 'V8_PACKAGED_ATTACH_BOUNDARY_CANCEL_CLEAN' "$report"
           test "$(grep -c 'V8_NATIVE_MULTI_SHA' "$report")" -eq 4
+          export CISTANAS_QA_V8_GUI_WRITER_TLS_PFX="$root/gui-writer.pfx"
+          SSL_CERT_FILE="$root/qa-ca.pem" xvfb-run -a dotnet test QaV8OwnerCli --no-build -c Release -m:1 -p:BuildInParallel=false \
+            --filter FullyQualifiedName~NormalHttpsWriterGuiMountsEditsUnmountsAndReopensVerifiedG4 \
+            --logger 'console;verbosity=minimal' --logger 'trx;LogFileName=v8-desktop-writer.trx' --results-directory "$PWD/artifacts/test-results"
+          report=artifacts/test-results/v8-desktop-writer.trx
+          for i in 0 1; do
+            grep -F "V8_NORMAL_GUI_NATIVE_G4_SHA F58FE88C5D452414BC3B8AAD2CC79B0DC0534933F7A3D12E3AEC41EDCA3C22B8 ITERATION=$i BYTES=9437221" "$report"
+            grep -F "V8_NORMAL_GUI_NATIVE_G4_DETACHED $i" "$report"
+          done
+          grep -F 'V8_NORMAL_HTTPS_WRITER_INDEPENDENT_STOCK_READ_G4_SHA F58FE88C5D452414BC3B8AAD2CC79B0DC0534933F7A3D12E3AEC41EDCA3C22B8 BYTES=9437221' "$report"
       - name: Build standalone CLI for real write fixture
         run: |
           dotnet publish CistaNAS.Fuse/CistaNAS.Fuse.csproj -c Release -r linux-x64 \
