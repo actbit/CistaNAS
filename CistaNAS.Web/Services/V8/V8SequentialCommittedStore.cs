@@ -29,14 +29,24 @@ internal static class V8SequentialMarker
         saveId = new(value.AsSpan(5, 16), true);
         generation = BinaryPrimitives.ReadInt64BigEndian(value.AsSpan(21, 8));
         intent = value.AsSpan(29, 32).ToArray();
-        return saveId != Guid.Empty && (IsNamedInitial(value) ? generation == 1 : generation >= 2);
+        return saveId != Guid.Empty && (IsNamedInitial(value) ? generation == 1 : IsNamedContinuation(value) ? generation == 2 : generation >= 2);
     }
 
     internal static bool IsNamed(byte[]? value)
-        => value is { Length: Size } && (value.AsSpan().StartsWith("C8Q\x02\x00"u8) || IsNamedInitial(value));
+        => value is { Length: Size } && (value.AsSpan().StartsWith("C8Q\x02\x00"u8) || IsNamedInitial(value) || IsNamedContinuation(value));
 
     internal static bool IsNamedInitial(byte[]? value)
         => value is { Length: Size } && value.AsSpan().StartsWith("C8Q\x03\x00"u8);
+
+    internal static bool IsNamedContinuation(byte[]? value)
+        => value is { Length: Size } && value.AsSpan().StartsWith("C8Q\x04\x00"u8);
+
+    internal static byte[] EncodeNamedContinuation(Guid saveId, byte[] intent)
+    {
+        byte[] marker = Encode(saveId, 2, intent, named: true);
+        "C8Q\x04\x00"u8.CopyTo(marker);
+        return marker;
+    }
 
     internal static byte[] EncodeNamedInitial(Guid saveId, byte[] intent)
     {
@@ -49,7 +59,7 @@ internal static class V8SequentialMarker
 /// <summary>Optional isolated publisher only after all immutable objects were
 /// verified and the exact ready receipt committed. No route or general writer.</summary>
 internal sealed class V8SequentialCommittedStore(AppDbContext db, string owner,
-    bool enableSecondNamedReplacement = false, bool enableBoundedNamedHistory = false)
+    bool enableSecondNamedReplacement = false, bool enableBoundedNamedHistory = false, bool enableNamedInitialContinuation = false)
 {
     internal Task<V8SequentialCommitReceipt> PublishUnnamedReplacementAsync(V8SequentialCommitIntent supplied,
         CancellationToken ct = default) => PublishAsync(supplied, named: false, ct);
@@ -128,7 +138,8 @@ internal sealed class V8SequentialCommittedStore(AppDbContext db, string owner,
         var frozen = V8SequentialCommitBinding.Snapshot(supplied);
         var request = frozen.Reservation;
         var scope = request.Target.File;
-        if (request.PreviousGeneration < 1 || frozen.OwnerProof.OwnerId != owner
+        if (request.PreviousGeneration < 1 || enableNamedInitialContinuation && (!named || request.PreviousGeneration != 1
+                || enableSecondNamedReplacement || enableBoundedNamedHistory) || frozen.OwnerProof.OwnerId != owner
             || string.IsNullOrWhiteSpace(owner) || owner.Length > 256 || db.ChangeTracker.HasChanges()
             || db.Database.CurrentTransaction is not null || System.Transactions.Transaction.Current is not null)
             throw new InvalidDataException("A standalone authorized sequential replacement is required.");
@@ -142,6 +153,8 @@ internal sealed class V8SequentialCommittedStore(AppDbContext db, string owner,
         var ready = await V8SequentialCommitBinding.FindAdmissionAsync(db, scope, request.SaveId, ct);
         if (!V8SequentialCommitBinding.Matches(ready, request, owner, digest))
             throw new InvalidDataException("No exact verified-ready receipt for this sequential save.");
+        if (enableNamedInitialContinuation != await V8RetainedInitialStreamProof.ExistsAsync(db, scope, ct))
+            throw new InvalidDataException("The named initial stream requires its own continuation publisher.");
         var receipts = db.Set<V8SaveOperationReceipt>().AsNoTracking().Where(r =>
             r.DeploymentId == scope.DeploymentId && r.VolumeId == scope.VolumeId && r.FileId == scope.FileId);
         var replay = await receipts.SingleOrDefaultAsync(r => r.SaveId == request.SaveId, ct);
@@ -159,10 +172,12 @@ internal sealed class V8SequentialCommittedStore(AppDbContext db, string owner,
             if ((request.PreviousGeneration != 1 && !laterNamed) || row is null || card is null
                 || !V8InitialNameLineage.TryRead(row, out initial) || initial is null
                 || await V8SequentialNamedLineage.VerifyInitialAsync(db, scope, initial, card, ct, allowFirstRenameAtGeneration: generation) is null
-                || laterNamed && !await V8SequentialNamedLineage.VerifyRetainedThroughAsync(db, scope, initial, owner, request.PreviousGeneration, ct))
+                || laterNamed && !await V8SequentialNamedLineage.VerifyRetainedThroughAsync(db, scope, initial, owner, request.PreviousGeneration, ct)
+                || enableNamedInitialContinuation && !await V8RetainedInitialStreamProof.VerifyIfExistsAsync(db, scope, initial, owner, ct))
                 throw new InvalidDataException("The exact live initial signed name and completed receipt are required.");
             receiptDigest = V8SequentialNamedLineage.BindReceipt(digest, initial);
             if (replay is not null && (!V8SequentialMarker.IsNamed(row.ObjectManifest)
+                || V8SequentialMarker.IsNamedContinuation(row.ObjectManifest) != enableNamedInitialContinuation
                 || !V8SequentialMarker.TryRead(row.ObjectManifest, out var markerSave, out long markerGeneration, out byte[] markerDigest)
                 || markerSave != request.SaveId || markerGeneration != request.Target.ContentGeneration
                 || !CryptographicOperations.FixedTimeEquals(receiptDigest, markerDigest)))
@@ -176,7 +191,11 @@ internal sealed class V8SequentialCommittedStore(AppDbContext db, string owner,
         }
 
         bool validCurrent;
-        if (laterNamed)
+        if (enableNamedInitialContinuation)
+            validCurrent = initial is not null && await V8SequentialCommittedReadService.ReadNamedUnderSnapshotAsync(db,
+                new(scope, 1), owner, ct) is { Reservation.InitialName: not null }
+                && await V8RetainedInitialStreamProof.VerifyIfExistsAsync(db, scope, initial, owner, ct);
+        else if (laterNamed)
             validCurrent = await V8SequentialCommittedReadService.ReadNamedUnderSnapshotAsync(
                 db, new(scope, request.PreviousGeneration), owner, ct) is not null;
         else
@@ -191,7 +210,8 @@ internal sealed class V8SequentialCommittedStore(AppDbContext db, string owner,
                     && r.KeyEpoch == a.KeyEpoch && r.CompletedGeneration == a.ExpectedGeneration + 1), ct))
             throw new InvalidDataException("The exact original is unavailable or has a pending ordinary save.");
 
-        byte[] marker = V8SequentialMarker.Encode(request.SaveId, request.Target.ContentGeneration, receiptDigest, named);
+        byte[] marker = enableNamedInitialContinuation ? V8SequentialMarker.EncodeNamedContinuation(request.SaveId, receiptDigest)
+            : V8SequentialMarker.Encode(request.SaveId, request.Target.ContentGeneration, receiptDigest, named);
         Guid? expectedNameSaveId = initial?.SaveId;
         // Atomic canonical pointer + exact generic receipt. The verified ready
         // reservation and immutable bound objects serve as additional layout state.

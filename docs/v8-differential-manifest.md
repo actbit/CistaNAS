@@ -653,3 +653,30 @@ paired restoration and safe stopped pending-reservation handling; no
 unsafe abandonment, new physical deletion or normal Program activation
 is included. The native qualification here is read-only remount of the
 independent G1 restore, not a native writable G1 creation claim.
+
+
+### Explicit G2 continuation of a streamed named G1
+
+Before the exact G2 continuation of a streamed G1 may reserve or stage
+bytes, the live independently verified G1 compact proof (signed metadata,
+DEK envelope, signed initial name and intent SHA) is preserved immutably
+under the same authority fence as the new reservation. Exact ciphertext
+ordinals already belong to the G1 durable admission and are not duplicated
+in the compact record. The previous four-MiB whole-image path is unchanged.
+A distinct C8Q v4 G2 marker declares this streamed initial lineage even
+if its historical admission fields are stripped or absent. The named G2
+publisher and ordinary pinned reader verify the full retained
+initial compact intent, original signed name hash and both receipts; a
+missing or altered historical proof fails closed. The independent G2 pair
+includes both the original streamed G1 ciphertext object set and the
+current G2 objects, while its earlier independent G1 pair remains readable.
+Downgrade cannot discard a retained historical proof.
+
+This explicitly configured existing-file G2 capability can use the
+previous private bounded random-write FUSE handle over the pinned G1
+baseline. Changed plaintext is limited to its existing dirty-page bound,
+and fsync streams the complete exact target to immutable staging. No
+ordinary G2 admission may reinterpret this lineage. G3 differential,
+unknown-length initial writes, wider initial dirty-page pressure and
+stopped abandonment of named initial reservations remain separate gates;
+no normal runtime activation or physical reclamation is included.

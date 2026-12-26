@@ -37,7 +37,7 @@ internal sealed record V8SequentialWriteLimits
 /// file descriptor switch, legacy writer change, reclamation, or general read route.</summary>
 internal sealed class V8SequentialStagingService(AppDbContext db, IStorageProvider storage, string owner,
     bool enableSecondNamedReplacement = false, bool enableBoundedNamedHistory = false, V8SequentialWriteLimits? limits = null,
-    bool enableNamedInitial = false)
+    bool enableNamedInitial = false, bool enableNamedInitialContinuation = false)
 {
     private const int MaxReservationsPerVolume = 2;
     internal const long MaxReservedBytesPerVolume = 2L * (V8SequentialSavePreparation.MaxPlainLength
@@ -102,7 +102,7 @@ internal sealed class V8SequentialStagingService(AppDbContext db, IStorageProvid
         // staging nor later replacement quotas can consume this new anchor.
         if (request.InitialName is { } initialName)
         {
-            if (!enableNamedInitial || enableSecondNamedReplacement || enableBoundedNamedHistory
+            if (!enableNamedInitial || enableNamedInitialContinuation || enableSecondNamedReplacement || enableBoundedNamedHistory
                 || Policy.MaxInitialNamedRoots != MaxReservationsPerVolume || credit is not null || charged != 0
                 || await V8SequentialInitialNameBinding.HasPendingOrdinaryAsync(db, bounded.File.DeploymentId, bounded.File.VolumeId, ct)
                 || await db.Set<V8SaveOperationReceipt>().AsNoTracking().AnyAsync(r =>
@@ -112,7 +112,19 @@ internal sealed class V8SequentialStagingService(AppDbContext db, IStorageProvid
                 throw new InvalidDataException("The signed initial sequential reservation is not permitted in this exact volume.");
         }
         else if (chargedRows.Any(r => r.InitialAuthenticatedName != null))
-            throw new InvalidDataException("The initial-stream lineage is not an ordinary sequential replacement quota.");
+        {
+            if (!enableNamedInitialContinuation || enableNamedInitial || enableSecondNamedReplacement || enableBoundedNamedHistory
+                || Policy.MaxInitialNamedRoots != MaxReservationsPerVolume || credit is not null || request.PreviousGeneration != 1
+                || chargedRows.Length != 1 || chargedRows[0].FileId != bounded.File.FileId || chargedRows[0].ExpectedGeneration != 0
+                || await V8SequentialCommittedReadService.ReadNamedUnderSnapshotAsync(db, new(bounded.File, 1), owner, ct)
+                    is not { Reservation.InitialName: not null } initial)
+                throw new InvalidDataException("The initial-stream lineage requires the exact explicitly enabled G2 continuation.");
+            // Preserve the full compact G1 proof under this same fence before
+            // a G2 admission can ever switch the one canonical descriptor.
+            await V8RetainedInitialStreamProof.PreserveAsync(db, initial, ct);
+        }
+        else if (enableNamedInitialContinuation)
+            throw new InvalidDataException("The initial-stream continuation requires its committed G1 anchor.");
         // Default still charges every retained row. The isolated stopped path
         // permits only one additional admission while retaining the tombstone.
         if (credit is not null)
@@ -411,6 +423,19 @@ internal sealed class V8SequentialStagingService(AppDbContext db, IStorageProvid
             if (await db.Set<V8FileDescriptorRecord>().AsNoTracking().AnyAsync(r =>
                     r.DeploymentId == file.DeploymentId && r.VolumeId == file.VolumeId && r.FileId == file.FileId, ct))
                 throw new InvalidDataException("The target already exists.");
+        }
+        else if (enableNamedInitialContinuation)
+        {
+            if (enableNamedInitial || enableSecondNamedReplacement || enableBoundedNamedHistory || request.PreviousGeneration != 1
+                || await V8SequentialCommittedReadService.ReadNamedUnderSnapshotAsync(db, new(file, 1), owner, ct)
+                    is not { Reservation.InitialName: not null } initial)
+                throw new InvalidDataException("The exact current named initial stream is required for G2.");
+            if (await Reservations(request).AnyAsync(ct))
+            {
+                var anchor = new V8InitialNameLineage(initial.Reservation.SaveId, 1, V8AtomicNamedCreate.Digest(initial.Reservation.InitialName!));
+                if (!await V8RetainedInitialStreamProof.VerifyIfExistsAsync(db, file, anchor, owner, ct))
+                    throw new InvalidDataException("The initial stream's historical proof was lost or altered.");
+            }
         }
         else if (enableBoundedNamedHistory && request.PreviousGeneration is >= 3 and < V8SequentialNamedLineage.MaxNamedContentGeneration)
         {

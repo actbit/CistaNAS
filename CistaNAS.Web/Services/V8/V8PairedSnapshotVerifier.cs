@@ -388,6 +388,22 @@ internal static class V8PairedSnapshotVerifier
                         throw new SnapshotRejection("V8 sequential snapshot contains an unexpected rename.");
                     names.Remove(file.FileId);
                 }
+                // The streamed G1 bytes remain a distinct retained history
+                // reference set after the G2 pointer switches. Verify its exact
+                // compact signed body proof and include every historical object.
+                if (V8SequentialMarker.IsNamedContinuation(file.ObjectManifest))
+                {
+                    if (!V8InitialNameLineage.TryRead(file, out var initial) || initial is null
+                        || await V8RetainedInitialStreamProof.ReadAsync(db, scope, initial, pinnedOwner!, card!, ct) is not { } historical)
+                        throw new SnapshotRejection("The retained initial streamed file proof is missing or inconsistent.");
+                    foreach (var old in historical.Objects)
+                    {
+                        bytes += old.CiphertextLength;
+                        if (bytes > budget.MaxCiphertextBytes) throw new SnapshotRejection("V8 snapshot ciphertext byte limit exceeded.");
+                        objects.Add((V8SequentialStagingService.ObjectKey(historical.Reservation, old.Ordinal),
+                            old.CiphertextLength, Convert.FromHexString(old.CiphertextSha256)));
+                    }
+                }
                 foreach (var reference in sequential.Objects)
                 {
                     bytes += reference.CiphertextLength;

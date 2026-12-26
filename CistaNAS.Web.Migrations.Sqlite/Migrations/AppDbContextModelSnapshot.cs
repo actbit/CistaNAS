@@ -1165,6 +1165,10 @@ namespace CistaNAS.Web.Migrations.Sqlite.Migrations
                         .HasMaxLength(8192)
                         .HasColumnType("BLOB");
 
+                    b.Property<byte[]>("InitialCommittedCompact")
+                        .HasMaxLength(131072)
+                        .HasColumnType("BLOB");
+
                     b.Property<int>("KeyEpoch")
                         .HasColumnType("INTEGER");
 

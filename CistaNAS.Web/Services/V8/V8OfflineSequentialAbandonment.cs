@@ -464,14 +464,18 @@ internal static class V8OfflineSequentialAbandonment
         // older replacement quota to treat their capacity as reusable.
         if (rows.Any(r => r.InitialAuthenticatedName is not null))
         {
-            if (rows.Count != 1 || credits != 0 || rows[0].ExpectedGeneration != 0
-                || rows[0].ReadyCommitSha256 is not { Length: 32 } || rows[0].AbandonedCatalogRevision is not null)
-                return false;
+            if (rows.Count is < 1 or > 2 || credits != 0 || rows[0].InitialAuthenticatedName is null
+                || rows[0].ExpectedGeneration != 0 || rows.Any(r => r.ReadyCommitSha256 is not { Length: 32 }
+                    || r.AbandonedCatalogRevision is not null || r.FileId != rows[0].FileId)) return false;
             var row = rows[0];
+            if (rows.Count == 1 && row.InitialCommittedCompact is not null || rows.Count == 2 &&
+                (rows[1].InitialAuthenticatedName is not null || rows[1].InitialCommittedCompact is not null
+                    || rows[1].ExpectedGeneration != 1 || row.InitialCommittedCompact is not { Length: > 0 and <= 131072 })) return false;
             var initialCurrent = await db.Set<V8FileDescriptorRecord>().AsNoTracking().SingleOrDefaultAsync(r =>
                 r.DeploymentId == expected.DeploymentId && r.VolumeId == expected.VolumeId && r.FileId == row.FileId
-                && r.KeyEpoch == expected.KeyEpoch && r.Generation == 1, ct);
-            return initialCurrent is not null && V8SequentialMarker.IsNamedInitial(initialCurrent.ObjectManifest);
+                && r.KeyEpoch == expected.KeyEpoch && r.Generation == rows.Count, ct);
+            return initialCurrent is not null && (rows.Count == 1 ? V8SequentialMarker.IsNamedInitial(initialCurrent.ObjectManifest)
+                : V8SequentialMarker.IsNamedContinuation(initialCurrent.ObjectManifest));
         }
         if (credits != 0) return rows.Count <= 3 && rows.Count - credits <= 2;
         if (rows.Count <= 2) return true;
@@ -506,6 +510,7 @@ internal static class V8OfflineSequentialAbandonment
             AbandonedCatalogRevision: null, AbandonedPriorRevision: null, AbsenceObservedCatalogRevision: null,
             AbsenceObservedReferenceSetSha256: null, AdmissionOnlyCreditCatalogRevision: null, AdmissionOnlyCreditPriorSetSha256: null }
             ? V8SequentialSavePreparation.MaxSupportedPlainLength : V8SequentialSavePreparation.MaxPlainLength;
+        if (row.InitialCommittedCompact is not null && row.InitialAuthenticatedName is null) return false;
         if (row.InitialAuthenticatedName is not null && (!allowExtendedCompleted || row.ExpectedGeneration != 0
             || row.ReadyCommitSha256 is not { Length: 32 } || row.AbandonedCatalogRevision is not null
             || row.AbsenceObservedCatalogRevision is not null || row.AdmissionOnlyCreditCatalogRevision is not null

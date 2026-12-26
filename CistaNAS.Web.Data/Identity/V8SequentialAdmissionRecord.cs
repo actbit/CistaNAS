@@ -18,6 +18,8 @@ public sealed class V8SequentialAdmissionRecord
     public byte[]? ReadyCommitSha256 { get; set; }
     // Exact enrolled signed opaque G1 name, bound before any object staging.
     public byte[]? InitialAuthenticatedName { get; set; }
+    // Preserved exact compact G1 proof before the canonical pointer may advance.
+    public byte[]? InitialCommittedCompact { get; set; }
     // Non-null only for a stopped operator's irreversible choice to leave this
     // non-ready reservation unpublished. Neither bytes nor capacity are reclaimed.
     public long? AbandonedCatalogRevision { get; set; }
@@ -61,6 +63,7 @@ public sealed class V8SequentialAdmissionRecord
             row.Property(r => r.OwnerId).IsRequired().HasMaxLength(256);
             row.Property(r => r.ReadyCommitSha256).HasMaxLength(32);
             row.Property(r => r.InitialAuthenticatedName).HasMaxLength(8192);
+            row.Property(r => r.InitialCommittedCompact).HasMaxLength(128 * 1024);
             row.Property(r => r.AbsenceObservedReferenceSetSha256).HasMaxLength(32);
             row.Property(r => r.AdmissionOnlyCreditPriorSetSha256).HasMaxLength(32);
         });
