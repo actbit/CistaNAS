@@ -471,11 +471,26 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                             Assert.Equal(expected, beforeEntry.FileScope);
                             var previous = Assert.IsType<V8AuthenticatedNamespaceRecord>(beforeEntry.AuthenticatedName);
                             restoredFilename = "renamed-differential.bin";
-                            var proposed = V8NamespaceRecords.Seal(restoredFilename, group, previous.Mutation with
+                            V8AuthenticatedNamespaceRecord proposed;
+                            if (OperatingSystem.IsLinux())
                             {
-                                NodeRevision = 2, ContentGeneration = expected.ContentGeneration, OperationId = Guid.NewGuid()
-                            }, ownerPin, phrase, ownerEnrollment.Salt, 1);
-                            Assert.True(await ownerClient.RenameFirstVerifiedOwnerRootFileAsync(ownerSession, previous, proposed, login.Token));
+                                await DifferentialRootRenameAsync(ownerClient, ownerSession, state, ownerEnrollment.Card, filename, restoredFilename,
+                                    volumePass, phrase, finalLength, login.Token,
+                                    native: Environment.GetEnvironmentVariable("CISTANAS_QA_SEQ_KERNEL") == "1");
+                                var observed = Assert.IsType<V8VerifiedNamespace>(await ownerClient.ListVerifiedOwnerNamespaceAsync(
+                                    ownerSession, ownerEnrollment.Card, volume, 1, group, login.Token));
+                                proposed = Assert.IsType<V8AuthenticatedNamespaceRecord>(Assert.Single(observed.Entries).AuthenticatedName);
+                                Assert.Equal(2, wire.RootRenameBodies.Count);
+                                Assert.Equal(wire.RootRenameBodies[0], wire.RootRenameBodies[1]);
+                            }
+                            else
+                            {
+                                proposed = V8NamespaceRecords.Seal(restoredFilename, group, previous.Mutation with
+                                {
+                                    NodeRevision = 2, ContentGeneration = expected.ContentGeneration, OperationId = Guid.NewGuid()
+                                }, ownerPin, phrase, ownerEnrollment.Salt, 1);
+                                Assert.True(await ownerClient.RenameFirstVerifiedOwnerRootFileAsync(ownerSession, previous, proposed, login.Token));
+                            }
                             Assert.True(await ownerClient.RenameFirstVerifiedOwnerRootFileAsync(ownerSession, previous, proposed, login.Token));
                             renamedName = proposed.Mutation;
                             var afterRename = Assert.IsType<V8VerifiedNamespace>(await ownerClient.ListVerifiedOwnerNamespaceAsync(
@@ -508,10 +523,23 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                             var entry = Assert.Single(before.Entries);
                             Assert.Equal(expected, entry.FileScope);
                             unlinkedMetadata = entry.VerifiedMetadata!.ToArray();
-                            var proof = V8NamespaceRecords.SealRootUnlink(entry.AuthenticatedName!, expected.ContentGeneration,
-                                Guid.NewGuid(), ownerPin, phrase, ownerEnrollment.Salt, 1);
                             var keys = (await storage.ListAsync(null)).OrderBy(k => k, StringComparer.Ordinal).ToArray();
-                            Assert.True(await ownerClient.UnlinkVerifiedOwnerRootFileAsync(ownerSession, proof, login.Token));
+                            V8RootFileUnlinkProof proof;
+                            if (OperatingSystem.IsLinux())
+                            {
+                                await DifferentialRootUnlinkAsync(ownerClient, ownerSession, state, ownerEnrollment.Card, filename,
+                                    volumePass, phrase, login.Token,
+                                    native: Environment.GetEnvironmentVariable("CISTANAS_QA_SEQ_KERNEL") == "1");
+                                Assert.Equal(2, wire.RootUnlinkBodies.Count);
+                                Assert.Equal(wire.RootUnlinkBodies[0], wire.RootUnlinkBodies[1]);
+                                proof = Assert.IsType<V8RootFileUnlinkProof>(wire.LastUnlinkProof);
+                            }
+                            else
+                            {
+                                proof = V8NamespaceRecords.SealRootUnlink(entry.AuthenticatedName!, expected.ContentGeneration,
+                                    Guid.NewGuid(), ownerPin, phrase, ownerEnrollment.Salt, 1);
+                                Assert.True(await ownerClient.UnlinkVerifiedOwnerRootFileAsync(ownerSession, proof, login.Token));
+                            }
                             Assert.True(await ownerClient.UnlinkVerifiedOwnerRootFileAsync(ownerSession, proof, login.Token));
                             var after = Assert.IsType<V8VerifiedNamespace>(await ownerClient.ListVerifiedOwnerNamespaceAsync(
                                 ownerSession, ownerEnrollment.Card, volume, 1, group, login.Token));
@@ -1320,9 +1348,31 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
         internal int DraftBegins, DraftStages, DraftFinals, DraftBeginDropped, DraftStageDropped, DraftFinalDropped;
         internal bool DraftExactStageRetry;
         private (string Path, string Hash, long Length)? lostDraftStage;
+        internal List<string> RootRenameBodies { get; } = [];
+        internal List<string> RootUnlinkBodies { get; } = [];
+        internal V8RootFileUnlinkProof? LastUnlinkProof { get; private set; }
         protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
         {
+            string? route = request.RequestUri?.AbsolutePath;
+            bool rename = request.Method == HttpMethod.Post && route?.EndsWith("/namespace/root-renames", StringComparison.Ordinal) == true;
+            bool unlink = request.Method == HttpMethod.Post && route?.EndsWith("/namespace/root-unlinks", StringComparison.Ordinal) == true;
+            if (rename || unlink)
+            {
+                byte[] body = await request.Content!.ReadAsByteArrayAsync(ct);
+                string digest = Convert.ToHexString(SHA256.HashData(body));
+                if (rename) RootRenameBodies.Add(digest);
+                else
+                {
+                    RootUnlinkBodies.Add(digest);
+                    LastUnlinkProof = JsonSerializer.Deserialize<V8RootFileUnlinkProof>(body, new JsonSerializerOptions(JsonSerializerDefaults.Web));
+                }
+            }
             var response = await base.SendAsync(request, ct);
+            if (response.IsSuccessStatusCode && dropAck && (rename && RootRenameBodies.Count == 1 || unlink && RootUnlinkBodies.Count == 1))
+            {
+                response.Dispose();
+                throw new HttpRequestException(HttpRequestError.ResponseEnded, "Synthetic lost root mutation response.");
+            }
             if (!response.IsSuccessStatusCode) return response;
             string? path = request.RequestUri?.AbsolutePath;
             if (path?.StartsWith(V8SequentialReplacementHttp.Route + "/stage/", StringComparison.Ordinal) == true)
