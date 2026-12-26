@@ -41,11 +41,13 @@ internal sealed class V8FuseNamedProjection : ILinuxFuseBackend, ILinuxFuseExact
     private readonly bool _allowConsecutiveDifferential, _allowVolumeDifferential;
     private readonly Func<VerifiedState, CancellationToken, Task<V8FuseKnownLengthWriteSession>>? _openKnownLength;
     private readonly Func<VerifiedState, CancellationToken, Task<V8FuseRandomWriteSession>>? _openRandom;
-    // Only the verified read-only projection supports independently open readers.
-    // Writable and legacy fixture projections keep the original single-handle lifecycle.
+    // Separate existing-file handles share a hard mount-wide bound. Each
+    // random writer retains at most four dirty MiB; two slots cap the
+    // simultaneous dirty pages at eight MiB. A pending initial creation
+    // retains its exclusive lifecycle until it is released or rebased.
     private const int MaxReadOnlyHandles = 16;
-    private readonly System.Collections.Concurrent.ConcurrentDictionary<ulong, OpenHandle> _readHandles = new();
-    private volatile OpenHandle? _active;
+    internal const int MaxVolumeHandles = 2;
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<ulong, OpenHandle> _handles = new();
     private ulong _next;
     private bool _disposed;
 
@@ -174,16 +176,47 @@ internal sealed class V8FuseNamedProjection : ILinuxFuseBackend, ILinuxFuseExact
     }
 
     public E2eeFuseMountOptions Options { get; }
-    internal bool HasActiveHandle => _active is not null || !_readHandles.IsEmpty;
+    internal bool HasActiveHandle => !_handles.IsEmpty;
     // Test/diagnostic measurement at completed kernel request boundaries.
-    internal int RetainedDirtyPageBytes => _active?.Random switch
+    internal int RetainedDirtyPageBytes => _handles.Values.Sum(h => h.Random switch
     {
         V8FuseRandomWriteSession s => s.RetainedDirtyBytes,
         V8FuseConsecutiveRandomHandle c => c.RetainedDirtyBytes,
         _ => 0
-    };
-    internal int RetainedAuthenticatedCacheBytes => (_active?.ReadOnly?.RetainedAuthenticatedCacheBytes ?? 0)
-        + _readHandles.Values.Sum(h => h.ReadOnly?.RetainedAuthenticatedCacheBytes ?? 0);
+    });
+    internal int RetainedAuthenticatedCacheBytes => _handles.Values.Sum(h => h.ReadOnly?.RetainedAuthenticatedCacheBytes ?? 0);
+
+    // Called with the lifecycle gate held, before any remote open or mutation.
+    // Never share uncommitted data between handles, even through a case alias.
+    private void CheckOpenCapacity(string name, bool write, bool create, bool concurrentReaders)
+    {
+        int max = _allowVolumeDifferential ? MaxVolumeHandles : concurrentReaders ? MaxReadOnlyHandles : 1;
+        if (_handles.Count >= max || _allowVolumeDifferential &&
+            (create && !_handles.IsEmpty || _handles.Values.Any(h => h.NewIdentity is not null
+                || string.Equals(h.Path, name, StringComparison.OrdinalIgnoreCase) && (write || h.Write))))
+            throw new E2eeConflictException("The bounded V8 open-handle or exclusive file limit was reached.");
+    }
+
+    private ulong Register(OpenHandle entry)
+    {
+        if (!_handles.TryAdd(entry.Id, entry)) throw new IOException("Duplicate V8 handle.");
+        return entry.Id;
+    }
+
+    // The lifecycle gate is always nested inside the volume mutation gate.
+    // This serializes catalog snapshots/open/close with publishing, but keeps
+    // separate open descriptors and their uncommitted buffers independent.
+    private async Task EnterLifecycleAsync(CancellationToken ct = default)
+    {
+        if (_allowVolumeDifferential) await _volumeMutation.WaitAsync(ct);
+        try { await _lifecycle.WaitAsync(ct); }
+        catch { if (_allowVolumeDifferential) _volumeMutation.Release(); throw; }
+    }
+    private void ExitLifecycle()
+    {
+        _lifecycle.Release();
+        if (_allowVolumeDifferential) _volumeMutation.Release();
+    }
 
     public Task<E2eeFuseStat> GetAttrAsync(string path, CancellationToken ct = default)
     {
@@ -226,7 +259,7 @@ internal sealed class V8FuseNamedProjection : ILinuxFuseBackend, ILinuxFuseExact
     public async Task<ulong> OpenAsync(string path, bool write, bool create, bool truncate,
         CancellationToken ct = default, bool exclusive = false)
     {
-        await _lifecycle.WaitAsync(ct);
+        await EnterLifecycleAsync(ct);
         try
         {
             ObjectDisposedException.ThrowIf(_disposed, this);
@@ -235,8 +268,7 @@ internal sealed class V8FuseNamedProjection : ILinuxFuseBackend, ILinuxFuseExact
             if (Options.ReadOnly && (write || create || truncate)) throw new UnauthorizedAccessException();
             if (truncate && !write) throw new UnauthorizedAccessException();
             bool concurrentReaders = Options.ReadOnly && Options.Platform == E2eeFusePlatform.LinuxFuse3 && _openRead is not null;
-            if (_active is not null || (concurrentReaders && _readHandles.Count >= MaxReadOnlyHandles))
-                throw new E2eeConflictException("The bounded V8 open-handle limit was reached.");
+            CheckOpenCapacity(name, write, create, concurrentReaders);
             int separator = name.LastIndexOf('/');
             string parent = separator < 0 ? "" : name[..separator];
             string leaf = separator < 0 ? name : name[(separator + 1)..];
@@ -270,12 +302,7 @@ internal sealed class V8FuseNamedProjection : ILinuxFuseBackend, ILinuxFuseExact
                     ct.ThrowIfCancellationRequested();
                     _loginLifetime.ThrowIfCancellationRequested();
                     var entry = new OpenHandle(checked(++_next), name, false, null, null, reader);
-                    if (concurrentReaders)
-                    {
-                        if (!_readHandles.TryAdd(entry.Id, entry)) throw new IOException("Duplicate V8 read handle.");
-                        return entry.Id;
-                    }
-                    return (_active = entry).Id;
+                    return Register(entry);
                 }
                 catch { reader.Dispose(); throw; }
             }
@@ -299,11 +326,11 @@ internal sealed class V8FuseNamedProjection : ILinuxFuseBackend, ILinuxFuseExact
             {
                 if (truncate) await opened.SetLengthAsync(0, ct);
                 ct.ThrowIfCancellationRequested();
-                return (_active = new(++_next, name, write, opened, created)).Id;
+                return Register(new(checked(++_next), name, write, opened, created));
             }
             catch { await opened.DisposeAsync(); throw; }
         }
-        finally { _lifecycle.Release(); }
+        finally { ExitLifecycle(); }
     }
 
     public async Task<ulong> OpenExistingAsync(string path, bool write, bool writeOnly, bool truncate,
@@ -325,13 +352,12 @@ internal sealed class V8FuseNamedProjection : ILinuxFuseBackend, ILinuxFuseExact
         bool useRandom = _openRandom is not null && (_allowConsecutiveDifferential || !writeOnly || truncate);
         if (!useRandom && (!writeOnly || truncate))
             throw new NotSupportedException("Sequential replacement requires non-append O_WRONLY and explicit ftruncate.");
-        await _lifecycle.WaitAsync(ct);
+        await EnterLifecycleAsync(ct);
         try
         {
             ObjectDisposedException.ThrowIf(_disposed, this);
             _loginLifetime.ThrowIfCancellationRequested();
-            if (_active is not null || !_readHandles.IsEmpty)
-                throw new E2eeConflictException("The bounded V8 open-handle limit was reached.");
+            CheckOpenCapacity(name, write: true, create: false, concurrentReaders: false);
             var before = Resolve(name);
             if (_allowVolumeDifferential ? before.Scope.ContentGeneration < 1
                 : before.Scope.File != _knownLengthTarget!.File
@@ -354,7 +380,7 @@ internal sealed class V8FuseNamedProjection : ILinuxFuseBackend, ILinuxFuseExact
                         ? new V8FuseConsecutiveRandomHandle(random,
                             (scope, length, token) => _openRandom!(new(scope, length), token), _loginLifetime)
                         : random;
-                    return (_active = new(checked(++_next), name, true, null, null, Random: handle, Append: append)).Id;
+                    return Register(new(checked(++_next), name, true, null, null, Random: handle, Append: append));
                 }
                 catch { await random.DisposeAsync(); throw; }
             }
@@ -365,20 +391,27 @@ internal sealed class V8FuseNamedProjection : ILinuxFuseBackend, ILinuxFuseExact
                 _loginLifetime.ThrowIfCancellationRequested();
                 if (writer.Target != _knownLengthTarget)
                     throw new InvalidDataException("The sequential session is not bound to the exact target.");
-                return (_active = new(checked(++_next), name, true, null, null, Sequential: writer)).Id;
+                return Register(new(checked(++_next), name, true, null, null, Sequential: writer));
             }
             catch { await writer.DisposeAsync(); throw; }
         }
-        finally { _lifecycle.Release(); }
+        finally { ExitLifecycle(); }
     }
 
-    public Task<int> ReadAsync(ulong handle, Memory<byte> buffer, long offset, CancellationToken ct = default)
+    public async Task<int> ReadAsync(ulong handle, Memory<byte> buffer, long offset, CancellationToken ct = default)
     {
-        var active = Get(handle);
-        if (active.Sequential is not null) throw new UnauthorizedAccessException();
-        if (active.Random is { } random) return random.ReadAsync(buffer, offset, ct);
-        return active.ReadOnly is { } reader ? reader.ReadAsync(offset, buffer, ct).AsTask()
-            : active.Writer!.ReadAsync(buffer, offset, ct);
+        // Reading a confirmed random handle can lazily rebase it using a
+        // fresh verified catalog; serialize that snapshot with other saves.
+        if (_allowVolumeDifferential) await _volumeMutation.WaitAsync(ct);
+        try
+        {
+            var active = Get(handle);
+            if (active.Sequential is not null) throw new UnauthorizedAccessException();
+            if (active.Random is { } random) return await random.ReadAsync(buffer, offset, ct);
+            return await (active.ReadOnly is { } reader ? reader.ReadAsync(offset, buffer, ct).AsTask()
+                : active.Writer!.ReadAsync(buffer, offset, ct));
+        }
+        finally { if (_allowVolumeDifferential) _volumeMutation.Release(); }
     }
     public Task WriteAsync(ulong handle, ReadOnlyMemory<byte> buffer, long offset, CancellationToken ct = default)
         => WithVolumeMutationAsync(async () =>
@@ -435,7 +468,7 @@ internal sealed class V8FuseNamedProjection : ILinuxFuseBackend, ILinuxFuseExact
                 await active.Writer.DisposeAsync();
                 var consecutive = new V8FuseConsecutiveRandomHandle(next,
                     (scope, length, token) => _openRandom!(new(scope, length), token), _loginLifetime);
-                return _active = active with { Writer = null, NewIdentity = null, Random = consecutive };
+                return _handles[handle] = active with { Writer = null, NewIdentity = null, Random = consecutive };
             }
             catch { await next.DisposeAsync(); throw; }
         }
@@ -474,42 +507,41 @@ internal sealed class V8FuseNamedProjection : ILinuxFuseBackend, ILinuxFuseExact
         }
     }
 
+    private static async ValueTask DisposeHandleAsync(OpenHandle value)
+    {
+        if (value.ReadOnly is { } reader) reader.Dispose();
+        if (value.Writer is { } writer) await writer.DisposeAsync();
+        if (value.Sequential is { } sequential) await sequential.DisposeAsync();
+        if (value.Random is { } random) await random.DisposeAsync();
+    }
+
     public async Task ReleaseAsync(ulong handle)
     {
-        await _lifecycle.WaitAsync();
+        await EnterLifecycleAsync();
         try
         {
-            if (_readHandles.TryRemove(handle, out var openedRead))
-            {
-                openedRead.ReadOnly!.Dispose();
-                return;
-            }
-            if (_active is not { } value || value.Id != handle) return;
-            _active = null;
-            if (value.ReadOnly is { } reader) reader.Dispose();
-            if (value.Writer is { } writer) await writer.DisposeAsync();
-            if (value.Sequential is { } sequential) await sequential.DisposeAsync();
-            if (value.Random is { } random) await random.DisposeAsync();
+            if (_handles.TryGetValue(handle, out var value))
+                try { await DisposeHandleAsync(value); }
+                finally { _handles.TryRemove(handle, out _); }
         }
-        finally { _lifecycle.Release(); }
+        finally { ExitLifecycle(); }
     }
 
     public async ValueTask DisposeAsync()
     {
-        await _lifecycle.WaitAsync();
+        await EnterLifecycleAsync();
         try
         {
             _disposed = true;
-            foreach (ulong id in _readHandles.Keys)
-                if (_readHandles.TryRemove(id, out var openedRead)) openedRead.ReadOnly!.Dispose();
-            if (_active is not { } value) return;
-            _active = null;
-            if (value.ReadOnly is { } reader) reader.Dispose();
-            if (value.Writer is { } writer) await writer.DisposeAsync();
-            if (value.Sequential is { } sequential) await sequential.DisposeAsync();
-            if (value.Random is { } random) await random.DisposeAsync();
+            // Dispose all independent handles even if one failed to close.
+            List<Exception> errors = [];
+            foreach (ulong id in _handles.Keys)
+                if (_handles.TryRemove(id, out var value))
+                    try { await DisposeHandleAsync(value); }
+                    catch (Exception error) { errors.Add(error); }
+            if (errors.Count > 0) throw new AggregateException(errors);
         }
-        finally { _lifecycle.Release(); }
+        finally { ExitLifecycle(); }
     }
 
     public async Task MkdirAsync(string path, CancellationToken ct = default)
@@ -521,7 +553,7 @@ internal sealed class V8FuseNamedProjection : ILinuxFuseBackend, ILinuxFuseExact
         string leaf = separator < 0 ? name : name[(separator + 1)..];
         if (leaf.Length == 0 || (separator < 0 ? _mkdirRoot is null : _mkdirNested is null && (_mkdirChild is null || parent.Contains('/'))))
             throw new NotSupportedException("Only explicitly enabled root or root-directory child mkdir is supported.");
-        await _lifecycle.WaitAsync(ct);
+        await EnterLifecycleAsync(ct);
         try
         {
             ObjectDisposedException.ThrowIf(_disposed, this);
@@ -530,7 +562,7 @@ internal sealed class V8FuseNamedProjection : ILinuxFuseBackend, ILinuxFuseExact
             {
                 if (!_children.TryGetValue(parent, out var entries)) throw new DirectoryNotFoundException();
                 if (entries.Any(e => string.Equals(e.Name, leaf, StringComparison.OrdinalIgnoreCase))
-                    || _active is { NewIdentity: not null } pending && string.Equals(pending.Path, name, StringComparison.OrdinalIgnoreCase))
+                    || _handles.Values.Any(pending => pending.NewIdentity is not null && string.Equals(pending.Path, name, StringComparison.OrdinalIgnoreCase)))
                     throw new E2eeFileExistsException();
             }
             if (separator < 0) await _mkdirRoot!(leaf, ct);
@@ -542,7 +574,7 @@ internal sealed class V8FuseNamedProjection : ILinuxFuseBackend, ILinuxFuseExact
                 _children[parent].Add((leaf, true));
             }
         }
-        finally { _lifecycle.Release(); }
+        finally { ExitLifecycle(); }
     }
     public async Task RmdirAsync(string path, CancellationToken ct = default)
     {
@@ -550,14 +582,14 @@ internal sealed class V8FuseNamedProjection : ILinuxFuseBackend, ILinuxFuseExact
         if (name.Length == 0 || _removeDirectory is null) throw new NotSupportedException("Directory removal is unavailable.");
         int split = name.LastIndexOf('/');
         string parent = split < 0 ? "" : name[..split], leaf = name[(split + 1)..];
-        await _lifecycle.WaitAsync(ct);
+        await EnterLifecycleAsync(ct);
         try
         {
             ObjectDisposedException.ThrowIf(_disposed, this);
             _loginLifetime.ThrowIfCancellationRequested();
             lock (_stateGate)
             {
-                if (_active is not null) throw new E2eeConflictException("Close the active file handle before directory removal.");
+                if (!_handles.IsEmpty) throw new E2eeConflictException("Close the active file handle before directory removal.");
                 if (!_children.TryGetValue(name, out var kids)) throw new DirectoryNotFoundException();
                 if (kids.Count != 0) throw new E2eeDirectoryNotEmptyException();
             }
@@ -568,7 +600,7 @@ internal sealed class V8FuseNamedProjection : ILinuxFuseBackend, ILinuxFuseExact
                 _children[parent].Remove((leaf, true));
             }
         }
-        finally { _lifecycle.Release(); }
+        finally { ExitLifecycle(); }
     }
     public async Task UnlinkAsync(string path, CancellationToken ct = default)
     {
@@ -577,7 +609,7 @@ internal sealed class V8FuseNamedProjection : ILinuxFuseBackend, ILinuxFuseExact
             throw new NotSupportedException("Only explicitly enabled file unlink is supported.");
         int split = name.LastIndexOf('/');
         string parent = split < 0 ? "" : name[..split], leaf = name[(split + 1)..];
-        await _lifecycle.WaitAsync(ct);
+        await EnterLifecycleAsync(ct);
         try
         {
             ObjectDisposedException.ThrowIf(_disposed, this);
@@ -585,7 +617,7 @@ internal sealed class V8FuseNamedProjection : ILinuxFuseBackend, ILinuxFuseExact
             Binding binding;
             lock (_stateGate)
             {
-                if (_active is not null) throw new E2eeConflictException("Close the active file handle before unlinking.");
+                if (!_handles.IsEmpty) throw new E2eeConflictException("Close the active file handle before unlinking.");
                 if (_children.ContainsKey(name)) throw new E2eePathIsDirectoryException();
                 if (!_files.TryGetValue(name, out var existing)) throw new FileNotFoundException();
                 binding = existing;
@@ -599,7 +631,7 @@ internal sealed class V8FuseNamedProjection : ILinuxFuseBackend, ILinuxFuseExact
                 _children[parent].Remove((leaf, false));
             }
         }
-        finally { _lifecycle.Release(); }
+        finally { ExitLifecycle(); }
     }
     public async Task RenameAsync(string sourcePath, string destinationPath, bool replace, CancellationToken ct = default)
     {
@@ -610,7 +642,7 @@ internal sealed class V8FuseNamedProjection : ILinuxFuseBackend, ILinuxFuseExact
         int sourceSplit = source.LastIndexOf('/'), destSplit = dest.LastIndexOf('/');
         string sourceParent = sourceSplit < 0 ? "" : source[..sourceSplit], sourceLeaf = source[(sourceSplit + 1)..];
         string destParent = destSplit < 0 ? "" : dest[..destSplit], destLeaf = dest[(destSplit + 1)..];
-        await _lifecycle.WaitAsync(ct);
+        await EnterLifecycleAsync(ct);
         try
         {
             ObjectDisposedException.ThrowIf(_disposed, this);
@@ -622,7 +654,7 @@ internal sealed class V8FuseNamedProjection : ILinuxFuseBackend, ILinuxFuseExact
             string Remap(string old) => dest + old[source.Length..];
             lock (_stateGate)
             {
-                if (_active is not null) throw new E2eeConflictException("Close the active file handle before renaming.");
+                if (!_handles.IsEmpty) throw new E2eeConflictException("Close the active file handle before renaming.");
                 directory = _children.ContainsKey(source);
                 if (directory)
                 {
@@ -679,20 +711,19 @@ internal sealed class V8FuseNamedProjection : ILinuxFuseBackend, ILinuxFuseExact
                 }
             }
         }
-        finally { _lifecycle.Release(); }
+        finally { ExitLifecycle(); }
     }
 
     // libfuse can request path-based attributes after ftruncate even for
-    // an open descriptor. Expose the one local private random handle's
+    // an open descriptor. Expose the corresponding local private random handle's
     // current logical size to this mount, without replacing the signed
     // catalog state or advancing the generation before confirmed fsync.
     // Release discards the overlay; path stat then returns the verified size.
     private long VisibleLocalLength(string path)
     {
         var committed = Resolve(path);
-        var active = _active;
-        return active?.Random is { } random && string.Equals(active.Path, path, StringComparison.Ordinal)
-            ? random.Length : committed.Length;
+        var active = _handles.Values.SingleOrDefault(h => h.Random is not null && string.Equals(h.Path, path, StringComparison.Ordinal));
+        return active?.Random is { } random ? random.Length : committed.Length;
     }
 
     private VerifiedState Resolve(string path)
@@ -717,8 +748,7 @@ internal sealed class V8FuseNamedProjection : ILinuxFuseBackend, ILinuxFuseExact
     private OpenHandle Get(ulong handle)
     {
         _loginLifetime.ThrowIfCancellationRequested();
-        if (_readHandles.TryGetValue(handle, out var read)) return read;
-        return _active is { } selected && selected.Id == handle ? selected : throw new IOException("Unknown fixture handle.");
+        return _handles.TryGetValue(handle, out var selected) ? selected : throw new IOException("Unknown fixture handle.");
     }
     private V8FuseWriteCoordinator RequireWrite(ulong handle)
         => Get(handle) is { Write: true, Writer: { } writer } ? writer : throw new UnauthorizedAccessException();
