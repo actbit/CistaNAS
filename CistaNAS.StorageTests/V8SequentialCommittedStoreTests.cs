@@ -108,6 +108,10 @@ public sealed class V8SequentialCommittedStoreTests
     [V8SequentialCommittedSeaweedFact] public Task PostgreSqlSeaweedAdmissionAbandonmentRestore() =>
         VerifyAsync(true, named: true, seaweed: true, largeSequential: true, largeDifferential: true, overlay: true, abandonAdmission: true);
 
+    [Fact] public Task SqliteNestedHierarchyRestore() => VerifyAsync(false, named: true, hierarchy: true);
+    [V8SequentialCommittedSeaweedFact] public Task PostgreSqlSeaweedNestedHierarchyRestore() =>
+        VerifyAsync(true, named: true, seaweed: true, hierarchy: true);
+
     [Fact] public Task SqliteFourInitialNamedRootsRestore() => VerifyAsync(false, named: true, multiDifferential: true, manyRoots: true);
     [V8SequentialCommittedSeaweedFact] public Task PostgreSqlSeaweedFourInitialNamedRootsRestore() =>
         VerifyAsync(true, named: true, seaweed: true, multiDifferential: true, manyRoots: true);
@@ -120,10 +124,10 @@ public sealed class V8SequentialCommittedStoreTests
     [V8SequentialCommittedSeaweedFact] public Task PostgreSqlSeaweedNamedDifferentialReferencesAndAtomicRestore() =>
         VerifyAsync(true, named: true, seaweed: true, differential: true);
 
-    private static async Task VerifyAsync(bool pg, bool named = false, bool seaweed = false, bool differential = false, bool largeSequential = false, bool largeDifferential = false, bool overlay = false, bool abandonOverlay = false, bool abandonDraft = false, bool abandonAdmission = false, bool expandedChanged = false, bool multiDifferential = false, bool manyRoots = false)
+    private static async Task VerifyAsync(bool pg, bool named = false, bool seaweed = false, bool differential = false, bool largeSequential = false, bool largeDifferential = false, bool overlay = false, bool abandonOverlay = false, bool abandonDraft = false, bool abandonAdmission = false, bool expandedChanged = false, bool multiDifferential = false, bool manyRoots = false, bool hierarchy = false)
     {
         const string owner = "qa-sequential-store-owner";
-        string fixtureDb = manyRoots ? "sequential_store_many_roots" : multiDifferential ? "sequential_store_multi_delta" : expandedChanged ? "sequential_store_expanded_changed" : abandonAdmission ? "sequential_store_abandon_admission" : abandonDraft ? "sequential_store_abandon_draft" : abandonOverlay ? "sequential_store_abandon_overlay" : overlay ? "sequential_store_fixture_overlay" : largeDifferential ? "sequential_store_fixture_delta_large" : largeSequential ? "sequential_store_fixture_large" : "sequential_store_fixture";
+        string fixtureDb = hierarchy ? "sequential_store_nested_hierarchy" : manyRoots ? "sequential_store_many_roots" : multiDifferential ? "sequential_store_multi_delta" : expandedChanged ? "sequential_store_expanded_changed" : abandonAdmission ? "sequential_store_abandon_admission" : abandonDraft ? "sequential_store_abandon_draft" : abandonOverlay ? "sequential_store_abandon_overlay" : overlay ? "sequential_store_fixture_overlay" : largeDifferential ? "sequential_store_fixture_delta_large" : largeSequential ? "sequential_store_fixture_large" : "sequential_store_fixture";
         var limits = largeSequential ? new V8SequentialWriteLimits(128L * 1024 * 1024, 160L * 1024 * 1024) : null;
         var backupBudget = largeSequential ? new V8PairVerificationBudget(128L * 1024 * 1024, TimeSpan.FromMinutes(5)) : null;
         var root = Directory.CreateTempSubdirectory("qa-v8-sequential-commit-");
@@ -251,6 +255,104 @@ public sealed class V8SequentialCommittedStoreTests
             using var expected = new GeneratedBytes(request.Length);
             Assert.Equal(SHA256.HashData(expected), sha);
             Console.WriteLine($"V8_SEQ_{(named ? "NAMED" : "COMMITTED")}_{(pg ? "PG" : "SQLITE")}_RESTORED_FULL_SHA {Convert.ToHexString(sha)}");
+
+            if (hierarchy)
+            {
+                var dirs = new List<Guid>();
+                V8AuthenticatedNamespaceRecord DirectoryRecord(Guid node, Guid? parent, string name) =>
+                    V8NamespaceRecords.Seal(name, group, new(scope.DeploymentId, scope.VolumeId, node, parent, null, 1, 1, 0, node),
+                        pin, communication, enrollment.Salt, 1);
+                for (int depth = 1; depth <= V8NamespaceProjection.MaxDepth; depth++)
+                {
+                    Guid node = Guid.NewGuid();
+                    var directory = DirectoryRecord(node, dirs.Count == 0 ? null : dirs[^1], $"dir{depth:D2}");
+                    await using var db = Open();
+                    var store = new V8NamespaceDirectoryStore(db);
+                    Assert.Equal(V8DescriptorWriteResult.Written, depth == 1
+                        ? await store.CreateRootAsync(scope.DeploymentId, scope.VolumeId, 1, owner, directory)
+                        : await store.CreateNestedAsync(scope.DeploymentId, scope.VolumeId, 1, owner, directory));
+                    if (depth > 1)
+                        Assert.Equal(V8DescriptorWriteResult.AlreadyWritten, await store.CreateNestedAsync(scope.DeploymentId, scope.VolumeId, 1, owner, directory));
+                    dirs.Add(node);
+                }
+                await using (var denied = Open())
+                {
+                    var store = new V8NamespaceDirectoryStore(denied);
+                    Assert.Equal(V8DescriptorWriteResult.Conflict, await store.CreateNestedAsync(scope.DeploymentId, scope.VolumeId, 1, owner,
+                        DirectoryRecord(Guid.NewGuid(), dirs[^1], "too-deep")));
+                    Assert.Equal(V8DescriptorWriteResult.Conflict, await store.CreateNestedAsync(scope.DeploymentId, scope.VolumeId, 1, owner,
+                        DirectoryRecord(Guid.NewGuid(), Guid.NewGuid(), "missing")));
+                    Assert.Equal(V8DescriptorWriteResult.Conflict, await store.CreateNestedAsync(scope.DeploymentId, scope.VolumeId, 1, owner,
+                        DirectoryRecord(Guid.NewGuid(), dirs[2], "DIR04")));
+                    Assert.Equal(V8DescriptorWriteResult.Conflict, await store.CreateRootChildAsync(scope.DeploymentId, scope.VolumeId, 1, owner,
+                        DirectoryRecord(Guid.NewGuid(), dirs[2], "old-route")));
+                    Assert.Equal(18, (await denied.V8VolumeAuthorities.AsNoTracking().SingleAsync()).CatalogRevision);
+                }
+                await using (var denied = Open())
+                    await PublishOldAsync(denied, new(scope.DeploymentId, scope.VolumeId, Guid.NewGuid(), 1), "too-deep.bin",
+                        dirs[^1], V8AtomicNamedCreate.AnyParentDepth, V8AdmissionResult.Conflict);
+                await using (var denied = Open())
+                    await PublishOldAsync(denied, new(scope.DeploymentId, scope.VolumeId, Guid.NewGuid(), 1), "old-depth.bin",
+                        dirs[14], 2, V8AdmissionResult.Conflict);
+                var nestedFile = new V8FileDekContext(scope.DeploymentId, scope.VolumeId, Guid.NewGuid(), 1);
+                await using (var db = Open())
+                    await PublishOldAsync(db, nestedFile, "leaf.bin", dirs[14], V8AtomicNamedCreate.AnyParentDepth);
+                var nestedSave = new V8SequentialReservation(new(nestedFile, 2), Guid.NewGuid(), 2L * 1024 * 1024 + 17, V8SequentialSavePreparation.PlainChunkLimit);
+                var nestedTransport = new TestTransport(addAbort => Open(addAbort), storage, owner, nestedFile, pin, named: true,
+                    expectedCatalogBefore: 19, expectedReceiptCountBefore: 3);
+                using (var input = new GeneratedBytes(nestedSave.Length))
+                    Assert.Equal(nestedSave.Target, (await V8SequentialSavePreparation.SaveAsync(nestedSave,
+                        input, group, pin, communication, enrollment.Salt, 1, nestedTransport)).Published);
+                V8AuthenticatedFileReadDescriptor nestedLayout;
+                await using (var db = Open())
+                {
+                    var intent = Assert.IsType<V8SequentialCommitIntent>(await new V8SequentialCommittedReadService(db).DescribeNamedOwnAsync(nestedSave.Target, pin));
+                    nestedLayout = V8ReadManifestCommitment.OpenVerifiedLayout(nestedSave.Target, intent.EncryptedMetadata, intent.Dek, group,
+                        intent.Objects.Select(c => new V8PinnedChunkMetadata(c.Ordinal, 0, c.CiphertextSha256)).ToArray());
+                }
+                byte[] nestedBytes = new byte[checked((int)nestedSave.Length)];
+                using (var input = new GeneratedBytes(nestedSave.Length)) input.ReadExactly(nestedBytes);
+                nestedBytes[123] = 0xAD;
+                using var prepared = await V8DeltaSavePreparation.PrepareAsync(nestedLayout, nestedSave.SaveId, Guid.NewGuid(),
+                    nestedBytes.Length, [0], (ordinal, len, _) => ValueTask.FromResult(nestedBytes.AsSpan(ordinal * 1024 * 1024, len).ToArray()),
+                    group, pin, communication, enrollment.Salt, 1, login.Token);
+                await using (var db = Open())
+                {
+                    var service = new V8DeltaCommittedStore(db, storage, pin);
+                    Assert.Equal(prepared.Intent.Target, await service.StageAndPublishAsync(prepared, login.Token));
+                }
+                await RestoreCopyAsync("nested_tree");
+                await using var treeDb = Open(phase: "nested_tree");
+                var treeObjects = new LocalStorageProvider(Path.Combine(root.FullName, "nested-tree-objects"), enableImmutableCreate: true);
+                var treeCut = new V8ExpectedSnapshot(scope.DeploymentId, scope.VolumeId, 1, 21);
+                var report = await V8PairedSnapshotVerifier.CopyVerifiedSignedNamespaceAsync(treeDb, storage, treeObjects, treeCut, pin, login.Token);
+                Assert.Equal(report, await V8PairedSnapshotVerifier.VerifySignedNamespaceAsync(treeDb, treeObjects, treeCut, pin, login.Token));
+                var listing = Assert.IsType<V8NamespaceSnapshot>(await new V8NamespaceReadService(treeDb, treeObjects)
+                    .ListAsync(scope.DeploymentId, scope.VolumeId, 1, owner, null, login.Token));
+                var opened = V8NamespaceProjection.Open(listing, scope.DeploymentId, scope.VolumeId, 1, pin, enrollment.Card, group);
+                string path = string.Join("/", Enumerable.Range(1, 15).Select(d => $"dir{d:D2}")) + "/leaf.bin";
+                Assert.Equal(prepared.Intent.Target, Assert.Single(opened.Entries.Where(e => e.RelativePath == path)).FileScope);
+                Assert.Equal(16, opened.Entries.Count(e => e.FileScope is null));
+                var final = Assert.IsType<V8DeltaCommitted>(await new V8DeltaCommittedStore(treeDb, treeObjects, pin).DescribeOwnAsync(prepared.Intent.Target));
+                var finalLayout = V8ReadManifestCommitment.OpenVerifiedLayout(final.Intent.Target, final.Intent.EncryptedMetadata, final.Intent.Dek, group,
+                    final.Intent.Chunks.Select(c => new V8PinnedChunkMetadata(c.Ordinal,c.Revision,c.CiphertextSha256)).ToArray());
+                byte[] full = await ReadShaAsync(finalLayout, i => final.Objects[i].Key, treeObjects);
+                Assert.Equal(SHA256.HashData(nestedBytes), full);
+                Assert.Equal(sha, await ReadShaAsync(layout, i => V8SequentialStagingService.ObjectKey(request, i), treeObjects));
+                Console.WriteLine($"V8_HIERARCHY_{(seaweed ? "PG_SEAWEED" : "SQLITE")}_DEPTH16_RESTORED_FULL_SHA {Convert.ToHexString(full)} BYTES={nestedBytes.Length} G3");
+                // Fully signed but cyclic topology in an independent restored
+                // database must be refused even though each signature is valid.
+                var cycle = DirectoryRecord(dirs[0], dirs[^1], "dir01");
+                byte[] packed = V8AtomicNamedCreate.Pack(cycle);
+                await treeDb.Set<V8NamespaceNodeRecord>().Where(n => n.DeploymentId == scope.DeploymentId && n.VolumeId == scope.VolumeId && n.NodeId == dirs[0])
+                    .ExecuteUpdateAsync(u => u.SetProperty(n => n.ParentNodeId, (Guid?)dirs[^1])
+                        .SetProperty(n => n.ParentCollisionKey, dirs[^1]).SetProperty(n => n.NameLookupToken, cycle.NameLookupToken)
+                        .SetProperty(n => n.EncryptedName, packed).SetProperty(n => n.OwnerNameSignature, cycle.Signature));
+                treeDb.ChangeTracker.Clear();
+                await Assert.ThrowsAsync<InvalidDataException>(() => V8PairedSnapshotVerifier.VerifySignedNamespaceAsync(treeDb, treeObjects, treeCut, pin, login.Token));
+                Console.WriteLine("V8_HIERARCHY_DEPTH17_MISSING_ALIAS_LEGACY_AND_SIGNED_CYCLE_DENIED");
+                return;
+            }
 
             if (multiDifferential)
             {
@@ -1871,7 +1973,8 @@ public sealed class V8SequentialCommittedStoreTests
             return Assert.IsType<V8AuthenticatedNamespaceRecord>(entry.AuthenticatedName);
         }
 
-        async Task PublishOldAsync(AppDbContext db, V8FileDekContext? alternate = null, string? alternateName = null)
+        async Task PublishOldAsync(AppDbContext db, V8FileDekContext? alternate = null, string? alternateName = null,
+            Guid? parent = null, int? parentMode = null, V8AdmissionResult expectedBegin = V8AdmissionResult.Bound)
         {
             const int size = 4096;
             var file = alternate ?? scope;
@@ -1893,12 +1996,13 @@ public sealed class V8SequentialCommittedStoreTests
                     file.DeploymentId, pin, oldScope, opaque);
                 Guid save = Guid.NewGuid();
                 var name = !named ? null : V8NamespaceRecords.Seal(alternateName ?? originalName, group,
-                    new(file.DeploymentId, file.VolumeId, Guid.NewGuid(), null, file.FileId, file.KeyEpoch, 1, 1, save),
+                    new(file.DeploymentId, file.VolumeId, Guid.NewGuid(), parent, file.FileId, file.KeyEpoch, 1, 1, save),
                     pin, communication, enrollment.Salt, 1);
                 var draft = new V8AdmissionPlan(file, save, 0, refs.Select(x => x.Length).ToArray(), opaque,
-                    V8FileDekRecords.Wrap(key, group, file), proof, name);
+                    V8FileDekRecords.Wrap(key, group, file), proof, name, parentMode);
                 var staging = new V8AdmittedObjectStaging(new(db), new(db), storage);
-                Assert.Equal(V8AdmissionResult.Bound, await staging.BeginAsync(draft, owner));
+                Assert.Equal(expectedBegin, await staging.BeginAsync(draft, owner));
+                if (expectedBegin != V8AdmissionResult.Bound) return;
                 foreach (var item in refs)
                     Assert.Equal(V8AdmissionResult.Bound, await staging.StageOrdinalAsync(
                         new(file, save, item.Ordinal, item.Length, item.Sha256), owner, chunks[item.Ordinal]));
@@ -1953,7 +2057,7 @@ public sealed class V8SequentialCommittedStoreTests
 
     private sealed class TestTransport(Func<bool, AppDbContext> open, IStorageProvider objects, string owner,
         V8FileDekContext file, V8SlotSignerPin pinnedOwner, bool named,
-        bool enableSecondNamedReplacement = false, bool enableBoundedNamedHistory = false, V8SequentialWriteLimits? limits = null, long? expectedCatalogBefore = null, bool retryWithDefaultPolicy = false) : IV8SequentialSaveTransport
+        bool enableSecondNamedReplacement = false, bool enableBoundedNamedHistory = false, V8SequentialWriteLimits? limits = null, long? expectedCatalogBefore = null, bool retryWithDefaultPolicy = false, long? expectedReceiptCountBefore = null) : IV8SequentialSaveTransport
     {
         internal bool AbortVerified;
         internal int RetryCount;
@@ -2012,7 +2116,7 @@ public sealed class V8SequentialCommittedStoreTests
                         : await pending.DescribeOwnAsync(intent.Reservation.Target, pinnedOwner, ct));
                     Assert.Equal(expectedCatalogBefore ?? intent.Reservation.PreviousGeneration,
                         (await oldDb.V8VolumeAuthorities.AsNoTracking().SingleAsync(ct)).CatalogRevision);
-                    Assert.Equal(expectedCatalogBefore ?? intent.Reservation.PreviousGeneration, await oldDb.Set<V8SaveOperationReceipt>().LongCountAsync(ct));
+                    Assert.Equal(expectedReceiptCountBefore ?? expectedCatalogBefore ?? intent.Reservation.PreviousGeneration, await oldDb.Set<V8SaveOperationReceipt>().LongCountAsync(ct));
                 }
                 AbortVerified = true;
                 await using var succeed = open(false);

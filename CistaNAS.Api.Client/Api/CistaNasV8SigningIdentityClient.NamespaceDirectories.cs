@@ -9,14 +9,36 @@ public sealed partial class CistaNasV8SigningIdentityClient
 {
     internal Task<bool> CreateVerifiedOwnerRootDirectoryAsync(V8OwnerVolumesSession login,
         V8AuthenticatedNamespaceRecord directory, CancellationToken loginLifetime, CancellationToken ct = default)
-        => CreateVerifiedOwnerDirectoryAsync(login, directory, directChild: false, loginLifetime, ct);
+        => CreateVerifiedOwnerDirectoryAsync(login, directory, directChild: false, loginLifetime, ct, nested: false);
 
     internal Task<bool> CreateVerifiedOwnerRootChildDirectoryAsync(V8OwnerVolumesSession login,
         V8AuthenticatedNamespaceRecord directory, CancellationToken loginLifetime, CancellationToken ct = default)
-        => CreateVerifiedOwnerDirectoryAsync(login, directory, directChild: true, loginLifetime, ct);
+        => CreateVerifiedOwnerDirectoryAsync(login, directory, directChild: true, loginLifetime, ct, nested: false);
+
+    internal Task<bool> CreateVerifiedOwnerNestedDirectoryAsync(V8OwnerVolumesSession login,
+        V8AuthenticatedNamespaceRecord directory, CancellationToken loginLifetime, CancellationToken ct = default)
+        => CreateVerifiedOwnerDirectoryAsync(login, directory, directChild: true, loginLifetime, ct, nested: true);
+
+    internal async Task<bool> IsNamedOwnerNestedDirectoryAvailableAsync(V8OwnerVolumesSession login, CancellationToken ct)
+    {
+        RequireOwnerVolumesSession(login);
+        using var deadline = ReceiverDeadline(ct);
+        using var request = CreateRequest(HttpMethod.Head, OwnerVolumesPath + "nested-directory-capability");
+        using var response = await _http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, deadline.Token);
+        if (response.StatusCode == HttpStatusCode.NotFound || response.StatusCode == HttpStatusCode.MethodNotAllowed
+            || response.StatusCode == HttpStatusCode.OK && response.Content.Headers.ContentType?.MediaType == "text/html")
+            return false;
+        if (response.StatusCode == HttpStatusCode.ServiceUnavailable)
+            throw new InvalidOperationException("The V8 directory writer is stopped.");
+        if (response.StatusCode != HttpStatusCode.NoContent || response.Headers.CacheControl?.NoStore != true
+            || !response.Headers.TryGetValues("X-CistaNAS-V8-Directory-Capability", out var values)
+            || !values.SequenceEqual(new[] { "owner-directory-v2-nested" }))
+            throw new InvalidDataException("The V8 nested directory capability is invalid.");
+        return true;
+    }
 
     private async Task<bool> CreateVerifiedOwnerDirectoryAsync(V8OwnerVolumesSession login,
-        V8AuthenticatedNamespaceRecord directory, bool directChild, CancellationToken loginLifetime, CancellationToken ct)
+        V8AuthenticatedNamespaceRecord directory, bool directChild, CancellationToken loginLifetime, CancellationToken ct, bool nested)
     {
         RequireOwnerVolumesSession(login);
         if (!loginLifetime.CanBeCanceled || directory?.Mutation is not { } m
@@ -33,7 +55,7 @@ public sealed partial class CistaNasV8SigningIdentityClient
         for (int attempt = 0; ; attempt++)
         {
             deadline.Token.ThrowIfCancellationRequested();
-            string family = directChild ? "root-child-directories" : "root-directories";
+            string family = nested ? "nested-directories" : directChild ? "root-child-directories" : "root-directories";
             using var request = CreateRequest(HttpMethod.Post, FormattableString.Invariant(
                 $"{OwnerVolumesPath}{m.VolumeId:D}/namespace/{family}?epoch={m.KeyEpoch}"));
             request.Content = new ByteArrayContent(frozen);

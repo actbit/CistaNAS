@@ -395,3 +395,24 @@ retries stay charged, and the paired verifier checks every signed manifest
 and object in the independently restored set. This adds no deletion,
 capacity release, unbounded history, ordinary Program binding, or
 simultaneous writable handles.
+
+### Bounded hierarchical creation
+
+The private named-write profile can explicitly advertise
+`owner-directory-v2-nested` and `owner-save-v6-named-nested`.
+These permit mkdir and named initial file creation at a verified parent
+within the existing 16-component namespace depth. Root and direct-child
+routes retain their original scope. The server validates the bounded,
+signed immutable parent-directory chain under the authority fence;
+missing, cyclic, aliased, non-directory or wrong-scope parents fail closed.
+The paired verifier applies the same topology rules to independently
+restored signed records. Directory names remain encrypted on the server;
+the FUSE projection resolves the canonical client-verified path.
+
+The native qualification creates siblings and nested directories in one
+mount, creates two files below them, and performs G1–G3 updates, followed
+by independent restored owner/recipient full-byte hash comparisons and a
+read-only remount. Storage tests exercise the depth-16 boundary and a
+signed cyclic catalog rejection. This does not implement general rename,
+move, directory deletion, concurrent mutable handles, capacity release
+or normal Program activation.

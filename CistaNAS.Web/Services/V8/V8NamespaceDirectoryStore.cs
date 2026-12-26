@@ -11,20 +11,24 @@ internal sealed class V8NamespaceDirectoryStore(AppDbContext db)
 {
     internal Task<V8DescriptorWriteResult> CreateRootAsync(Guid deployment, Guid volume, int epoch,
         string owner, V8AuthenticatedNamespaceRecord? supplied, CancellationToken ct = default)
-        => CreateAsync(deployment, volume, epoch, owner, supplied, directChild: false, ct);
+        => CreateAsync(deployment, volume, epoch, owner, supplied, parentMode: 0, ct);
 
     internal Task<V8DescriptorWriteResult> CreateRootChildAsync(Guid deployment, Guid volume, int epoch,
         string owner, V8AuthenticatedNamespaceRecord? supplied, CancellationToken ct = default)
-        => CreateAsync(deployment, volume, epoch, owner, supplied, directChild: true, ct);
+        => CreateAsync(deployment, volume, epoch, owner, supplied, parentMode: 1, ct);
+
+    internal Task<V8DescriptorWriteResult> CreateNestedAsync(Guid deployment, Guid volume, int epoch,
+        string owner, V8AuthenticatedNamespaceRecord? supplied, CancellationToken ct = default)
+        => CreateAsync(deployment, volume, epoch, owner, supplied, parentMode: 2, ct);
 
     private async Task<V8DescriptorWriteResult> CreateAsync(Guid deployment, Guid volume, int epoch,
-        string owner, V8AuthenticatedNamespaceRecord? supplied, bool directChild, CancellationToken ct)
+        string owner, V8AuthenticatedNamespaceRecord? supplied, int parentMode, CancellationToken ct)
     {
         if (deployment == Guid.Empty || volume == Guid.Empty || epoch < 1 || string.IsNullOrWhiteSpace(owner) || owner.Length > 256
             || supplied is not { Mutation: { } m, EncryptedName.Length: > 60 and <= 315, Signature.Length: 3309,
                 NameLookupToken.Length: 64 } || supplied.OwnerId != owner
             || m.DeploymentId != deployment || m.VolumeId != volume || m.KeyEpoch != epoch
-            || (directChild ? m.ParentNodeId is null || m.ParentNodeId == Guid.Empty : m.ParentNodeId is not null)
+            || (parentMode != 0 ? m.ParentNodeId is null || m.ParentNodeId == Guid.Empty : m.ParentNodeId is not null)
             || m.FileId is not null || m.NodeRevision != 1
             || m.ContentGeneration != 0 || m.NodeId == Guid.Empty || m.NodeId != m.OperationId)
             return V8DescriptorWriteResult.Invalid;
@@ -50,7 +54,11 @@ internal sealed class V8NamespaceDirectoryStore(AppDbContext db)
         var names = db.Set<V8NamespaceNodeRecord>().AsNoTracking().Where(n =>
             n.DeploymentId == deployment && n.VolumeId == volume);
         Guid collisionParent = m.ParentNodeId ?? Guid.Empty;
-        if (m.ParentNodeId is { } parent)
+        if (parentMode == 2)
+        {
+            if (!await V8DirectoryParentChain.VerifyAsync(db, m, card, ct)) return V8DescriptorWriteResult.Conflict;
+        }
+        else if (m.ParentNodeId is { } parent)
         {
             var root = await names.SingleOrDefaultAsync(n => n.NodeId == parent && n.KeyEpoch == epoch
                 && n.NodeRevision == 1 && n.ParentNodeId == null && n.ParentCollisionKey == Guid.Empty && n.FileId == null, ct);

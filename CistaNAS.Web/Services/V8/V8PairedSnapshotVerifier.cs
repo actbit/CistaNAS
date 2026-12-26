@@ -514,7 +514,7 @@ internal static class V8PairedSnapshotVerifier
         return Convert.ToHexString(digest.GetHashAndReset());
     }
 
-    // Immutable root directories and one child directory level only. A renamed file's initial anchor and new
+    // Bounded immutable directory trees. A renamed file's initial anchor and new
     // signed frame are checked separately against its exact durable receipt.
     private static async Task<(int, int, Dictionary<Guid, V8AuthenticatedNamespaceRecord>)> ReadSignedNamesAsync(
         AppDbContext db, V8ExpectedSnapshot expected, V8SlotSignerPin pin, V8ContactIdentityCard card, CancellationToken ct)
@@ -533,7 +533,8 @@ internal static class V8PairedSnapshotVerifier
             if (name is null || row.KeyEpoch != expected.KeyEpoch || row.NodeRevision is < 1 or > 2
                 || (row.ParentNodeId ?? Guid.Empty) != row.ParentCollisionKey
                 || !V8NamespaceRecords.Verify(name.Mutation, pin, card, name)
-                || !siblingKeys.Add((row.ParentNodeId, name.NameLookupToken)))
+                || !siblingKeys.Add((row.ParentNodeId, name.NameLookupToken))
+                || !V8DirectoryParentChain.TryDepth(dirs, expected.DeploymentId, expected.VolumeId, expected.KeyEpoch, row.NodeId, row.ParentNodeId, out _))
                 throw new SnapshotRejection("V8 snapshot contains an invalid signed name.");
             if (row.FileId is { } file)
             {
@@ -543,8 +544,7 @@ internal static class V8PairedSnapshotVerifier
                     || !names.TryAdd(file, name))
                     throw new SnapshotRejection("V8 snapshot name does not resolve to one initial file.");
             }
-            else if (row.NodeRevision != 1 || name.Mutation.ContentGeneration != 0 || row.NodeId != name.Mutation.OperationId
-                || row.ParentNodeId is { } directoryParent && !rootDirectories.Contains(directoryParent))
+            else if (row.NodeRevision != 1 || name.Mutation.ContentGeneration != 0 || row.NodeId != name.Mutation.OperationId)
                 throw new SnapshotRejection("V8 snapshot contains an unsupported directory operation.");
         }
         return (rootDirectories.Count, dirs.Count - rootDirectories.Count, names);

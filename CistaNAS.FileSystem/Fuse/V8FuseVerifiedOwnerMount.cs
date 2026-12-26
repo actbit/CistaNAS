@@ -21,7 +21,8 @@ internal sealed class V8FuseVerifiedOwnerMount(
         bool allowRootChildMkdir = false, bool allowDeeperFileCreate = false, bool readOnly = false,
         E2eeFusePlatform platform = E2eeFusePlatform.LinuxFuse3, V8PinnedReadScope? knownLengthTarget = null,
         Func<Guid>? allocateKnownLengthOperation = null, bool allowBoundedRandomReplacement = false,
-        bool allowPrivateDifferentialReplacement = false, bool allowVolumeDifferentialReplacement = false)
+        bool allowPrivateDifferentialReplacement = false, bool allowVolumeDifferentialReplacement = false,
+        bool allowNestedFileCreate = false, bool allowNestedMkdir = false)
     {
         bool supported = platform == E2eeFusePlatform.LinuxFuse3 && OperatingSystem.IsLinux()
             || platform == E2eeFusePlatform.MacFuse && OperatingSystem.IsMacOS() && readOnly;
@@ -47,7 +48,7 @@ internal sealed class V8FuseVerifiedOwnerMount(
         using var starting = CancellationTokenSource.CreateLinkedTokenSource(ct, loginLifetime);
         starting.Token.ThrowIfCancellationRequested();
         if (readOnly && (allowRootCreate || allowRootMkdir || allowRootRenameWithoutReplacement || allowRootUnlink
-            || allowRootChildCreate || allowRootChildMkdir || allowDeeperFileCreate))
+            || allowRootChildCreate || allowRootChildMkdir || allowDeeperFileCreate || allowNestedFileCreate || allowNestedMkdir))
             throw new ArgumentException("A read-only mount cannot enable write capabilities.");
         if (allowVolumeDifferentialReplacement && !await client.IsPrivateVolumeDifferentialAvailableAsync(owner, volume.Scope.VolumeId, starting.Token))
             throw new NotSupportedException("The explicitly configured private volume differential writer is unavailable.");
@@ -59,6 +60,10 @@ internal sealed class V8FuseVerifiedOwnerMount(
             throw new NotSupportedException("The private V8 named child-create capability is unavailable.");
         if (allowDeeperFileCreate && !await client.IsNamedOwnerDeeperSaveAvailableAsync(owner, starting.Token))
             throw new NotSupportedException("The private V8 nested directory file-create capability is unavailable.");
+        if (allowNestedFileCreate && !await client.IsNamedOwnerNestedSaveAvailableAsync(owner, starting.Token))
+            throw new NotSupportedException("The V8 nested file-create capability is unavailable.");
+        if (allowNestedMkdir && !await client.IsNamedOwnerNestedDirectoryAvailableAsync(owner, starting.Token))
+            throw new NotSupportedException("The V8 nested directory capability is unavailable.");
         byte[] password = await readOwnedVolumePassword(starting.Token);
         byte[] group;
         try
@@ -103,7 +108,9 @@ internal sealed class V8FuseVerifiedOwnerMount(
                 openRandom: allowBoundedRandomReplacement ? OpenRandomAsync : null,
                 allowConsecutiveDifferential: allowPrivateDifferentialReplacement,
                 allowVolumeDifferential: allowVolumeDifferentialReplacement,
-                allowVerifiedEmptyNamespace: snapshot.Entries.Count == 0), group, logout);
+                allowVerifiedEmptyNamespace: snapshot.Entries.Count == 0,
+                createNested: allowNestedFileCreate ? CreateNestedAsync : null,
+                mkdirNested: allowNestedMkdir ? MkdirNestedAsync : null), group, logout);
 
             async Task<V8VerifiedNamespace> RequireSnapshot(long minimum, CancellationToken token)
                 => await client.ListVerifiedOwnerNamespaceAsync(owner, pinnedOwner, scope.VolumeId, scope.KeyEpoch,
@@ -169,12 +176,15 @@ internal sealed class V8FuseVerifiedOwnerMount(
             }
 
             Task MkdirRootAsync(string leaf, CancellationToken token)
-                => MkdirNamedAsync(null, leaf, token);
+                => MkdirNamedAsync(null, leaf, token, nested: false);
 
             Task MkdirChildAsync(string parent, string leaf, CancellationToken token)
-                => MkdirNamedAsync(parent, leaf, token);
+                => MkdirNamedAsync(parent, leaf, token, nested: false);
 
-            async Task MkdirNamedAsync(string? parent, string leaf, CancellationToken token)
+            Task MkdirNestedAsync(string parent, string leaf, CancellationToken token)
+                => MkdirNamedAsync(parent, leaf, token, nested: true);
+
+            async Task MkdirNamedAsync(string? parent, string leaf, CancellationToken token, bool nested)
             {
                 var latest = await RequireSnapshot(Volatile.Read(ref minimumRevision), token);
                 Interlocked.Exchange(ref minimumRevision, latest.CatalogRevision);
@@ -186,10 +196,10 @@ internal sealed class V8FuseVerifiedOwnerMount(
                 if (parent is not null)
                 {
                     var resolved = latest.Entries.SingleOrDefault(x => x.RelativePath == parent && x.FileScope is null);
-                    if (resolved?.AuthenticatedName?.Mutation is not { ParentNodeId: null, FileId: null,
+                    if (resolved?.AuthenticatedName?.Mutation is not { FileId: null,
                             NodeRevision: 1, ContentGeneration: 0 } found || found.NodeId == Guid.Empty
-                        || found.NodeId != found.OperationId)
-                        throw new E2eeConflictException("The verified immutable root directory is unavailable.");
+                        || found.NodeId != found.OperationId || !nested && found.ParentNodeId is not null)
+                        throw new E2eeConflictException("The verified immutable parent directory is unavailable.");
                     parentId = found.NodeId;
                 }
                 byte[] communication = await readOwnedCommunicationPassword(token);
@@ -206,6 +216,7 @@ internal sealed class V8FuseVerifiedOwnerMount(
                 finally { CryptographicOperations.ZeroMemory(communication); }
                 bool written = parentId is null
                     ? await client.CreateVerifiedOwnerRootDirectoryAsync(owner, directory, loginLifetime, token)
+                    : nested ? await client.CreateVerifiedOwnerNestedDirectoryAsync(owner, directory, loginLifetime, token)
                     : await client.CreateVerifiedOwnerRootChildDirectoryAsync(owner, directory, loginLifetime, token);
                 if (!written) throw new E2eeConflictException("The authenticated V8 directory operation conflicted.");
             }
@@ -219,7 +230,10 @@ internal sealed class V8FuseVerifiedOwnerMount(
             Task<V8FuseNamedProjection.NewFile> CreateDeeperAsync(string parent, string leaf, CancellationToken token)
                 => CreateNamedAsync(parent, leaf, deeper: true, token);
 
-            async Task<V8FuseNamedProjection.NewFile> CreateNamedAsync(string? parent, string leaf, bool deeper, CancellationToken token)
+            Task<V8FuseNamedProjection.NewFile> CreateNestedAsync(string parent, string leaf, CancellationToken token)
+                => CreateNamedAsync(parent, leaf, deeper: false, token, nested: true);
+
+            async Task<V8FuseNamedProjection.NewFile> CreateNamedAsync(string? parent, string leaf, bool deeper, CancellationToken token, bool nested = false)
             {
                 var latest = await RequireSnapshot(Volatile.Read(ref minimumRevision), token);
                 Interlocked.Exchange(ref minimumRevision, latest.CatalogRevision);
@@ -234,7 +248,11 @@ internal sealed class V8FuseVerifiedOwnerMount(
                     if (directory?.AuthenticatedName?.Mutation is not { FileId: null,
                             NodeRevision: 1, ContentGeneration: 0 } m || m.NodeId == Guid.Empty)
                         throw new E2eeConflictException("The independently verified directory is unavailable.");
-                    if (deeper)
+                    if (nested)
+                    {
+                        if (m.NodeId != m.OperationId) throw new E2eeConflictException("The verified immutable parent identity is unavailable.");
+                    }
+                    else if (deeper)
                     {
                         int slash = parent.IndexOf('/');
                         if (slash <= 0 || slash != parent.LastIndexOf('/') || m.NodeId != m.OperationId
@@ -255,7 +273,7 @@ internal sealed class V8FuseVerifiedOwnerMount(
                     {
                         paths[file.FileId] = path;
                         cache[file.FileId] = new(new(file, generation), length);
-                    }, createRootName: leaf, createParentNodeId: parentId, createDeeper: deeper);
+                    }, createRootName: leaf, createParentNodeId: parentId, createDeeper: deeper, createNested: nested);
                 return new(file, writer);
             }
 
