@@ -465,14 +465,14 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                             unlinkedMetadata = entry.VerifiedMetadata!.ToArray();
                             var proof = V8NamespaceRecords.SealRootUnlink(entry.AuthenticatedName!, expected.ContentGeneration,
                                 Guid.NewGuid(), ownerPin, phrase, ownerEnrollment.Salt, 1);
-                            var keys = (await storage.ListAsync()).OrderBy(k => k, StringComparer.Ordinal).ToArray();
+                            var keys = (await storage.ListAsync(null)).OrderBy(k => k, StringComparer.Ordinal).ToArray();
                             Assert.True(await ownerClient.UnlinkVerifiedOwnerRootFileAsync(ownerSession, proof, login.Token));
                             Assert.True(await ownerClient.UnlinkVerifiedOwnerRootFileAsync(ownerSession, proof, login.Token));
                             var after = Assert.IsType<V8VerifiedNamespace>(await ownerClient.ListVerifiedOwnerNamespaceAsync(
                                 ownerSession, ownerEnrollment.Card, volume, 1, group, login.Token));
                             Assert.Empty(after.Entries);
                             Assert.Equal(before.CatalogRevision + 1, after.CatalogRevision);
-                            Assert.Equal(keys, (await storage.ListAsync()).OrderBy(k => k, StringComparer.Ordinal));
+                            Assert.Equal(keys, (await storage.ListAsync(null)).OrderBy(k => k, StringComparer.Ordinal));
                             Assert.Null(await ownerClient.ReadPrivateDifferentialCapabilityAsync(ownerSession, volume, login.Token));
                             Console.WriteLine("V8_DELTA_TERMINAL_UNLINK_HTTPS_REPLAY G5 HIDDEN=1 NO_OBJECT_DELETION");
                         }
@@ -693,9 +693,9 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                     finally { CryptographicOperations.ZeroMemory(hiddenKey); }
                     using var hiddenReceiver = new CistaNasV8SigningIdentityClient(Origin(restarted), await LoginAsync(restarted, receiver), TrustLoopback());
                     var hiddenReceiverScope = hiddenReceiver.BindReceiverSlots(Assert.IsType<V8OwnSigningIdentity>(await hiddenReceiver.GetOwnAsync()), deployment, recipientPin);
-                    var registration = Assert.IsType<V8ReceiverSlotRegistration>(await hiddenReceiver.ReadReceiverSlotAsync(hiddenReceiverScope, slot));
+                    var hiddenRegistration = Assert.IsType<V8ReceiverSlotRegistration>(await hiddenReceiver.ReadReceiverSlotAsync(hiddenReceiverScope, slot));
                     var key = Assert.IsType<CistaNasV8SigningIdentityClient.V8ReceivedKey>(
-                        await hiddenReceiver.ReadReceivedKeyAsync(hiddenReceiverScope, expectedKey, registration, ownerPin));
+                        await hiddenReceiver.ReadReceivedKeyAsync(hiddenReceiverScope, expectedKey, hiddenRegistration, ownerPin));
                     var hiddenShare = Assert.IsType<V8VerifiedNamespace>(await hiddenReceiver.ListVerifiedReceiverNamespaceAsync(
                         hiddenReceiverScope, key, slotPass, login.Token));
                     Assert.Empty(hiddenShare.Entries);
