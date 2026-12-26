@@ -896,6 +896,14 @@ jobs:
           for report in artifacts/test-results/initial-overlay-continuation-pg.trx artifacts/test-results/storage.trx; do
             grep -F 'V8_INITIAL_OVERLAY_CONTINUATION_G1_G2_REPLAY_HISTORY_TAMPER_DOWNGRADE_G3_DENIED' "$report"
           done
+          docker exec "$pg" createdb -U fixture sequential_store_initial_overlay_root
+          dotnet test CistaNAS.StorageTests/CistaNAS.StorageTests.csproj --no-build \
+            --filter "FullyQualifiedName=CistaNAS.StorageTests.V8SequentialCommittedStoreTests.PostgreSqlSeaweedRootUnknownLengthInitialOverlayContinuation" \
+            --logger "console;verbosity=normal" --logger "trx;LogFileName=initial-overlay-root-pg.trx" \
+            --results-directory artifacts/test-results
+          for report in artifacts/test-results/initial-overlay-root-pg.trx artifacts/test-results/storage.trx; do
+            grep -F 'V8_INITIAL_STREAM_ROOT_EXACT_SIGNATURE_AND_NESTED_ONLY_FENCE_G1_G2_RESTORE' "$report"
+          done
           grep -E 'V8_SEQ_NAMED_G4_PG_SEAWEED_RESTORED_FULL_SHA [0-9A-F]{64} RETAINED=27 NO_BYTE_CREDIT OVER_BUDGET_REFUSED' artifacts/test-results/sequential-pg-seaweed.trx
       - name: Verify V8 differential manifest atomicity and paired restore with isolated PostgreSQL and SeaweedFS
         shell: bash

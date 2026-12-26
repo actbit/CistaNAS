@@ -116,7 +116,7 @@ internal sealed class V8SequentialStagingService(AppDbContext db, IStorageProvid
                 || await V8SequentialInitialNameBinding.HasPendingOrdinaryAsync(db, bounded.File.DeploymentId, bounded.File.VolumeId, ct)
                 || await db.Set<V8SaveOperationReceipt>().AsNoTracking().AnyAsync(r =>
                     r.DeploymentId == bounded.File.DeploymentId && r.VolumeId == bounded.File.VolumeId && r.CompletedGeneration == null, ct)
-                || await V8AtomicNamedCreate.CheckExactNameAsync(db, initialName, owner, V8AtomicNamedCreate.AnyParentDepth, ct)
+                || await V8AtomicNamedCreate.CheckExactInitialStreamNameAsync(db, initialName, owner, ct)
                     != V8DescriptorWriteResult.Written)
                 throw new InvalidDataException("The signed initial sequential reservation is not permitted in this exact volume.");
         }
