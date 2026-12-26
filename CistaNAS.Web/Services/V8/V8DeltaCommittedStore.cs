@@ -86,6 +86,32 @@ internal sealed class V8DeltaCommittedStore(AppDbContext db, IStorageProvider st
         _ = await ReserveAsync(intent, Digest(intent), ct);
     }
 
+    // The private HTTP stage obtains the exact durable intent using only
+    // the already bound file, generation and save ID. The subsequent Stage
+    // revalidates authority, receipt and reference rows in its own transaction.
+    internal Task<V8DeltaIntent?> LoadBoundIntentAsync(V8PinnedReadScope target, Guid save, CancellationToken ct = default)
+        => InReadSnapshotAsync<V8DeltaIntent?>(db, async () =>
+        {
+            var file = target.File;
+            var row = await Admissions(file).AsNoTracking().SingleOrDefaultAsync(r => r.SaveId == save, ct);
+            if (row is null || row.OwnerId != Owner || row.KeyEpoch != file.KeyEpoch
+                || row.ExpectedGeneration != target.ContentGeneration - 1) return null;
+            var chunks = await db.Set<V8DeltaChunkRecord>().AsNoTracking().Where(r =>
+                r.DeploymentId == file.DeploymentId && r.VolumeId == file.VolumeId && r.FileId == file.FileId && r.SaveId == save)
+                .OrderBy(r => r.Ordinal).Take(V8DeltaSavePreparation.MaxChunks + 1).ToArrayAsync(ct);
+            try
+            {
+                var intent = Snapshot(new(target, save, row.BaselineSaveId, row.PlaintextLength, row.ChunkBytes,
+                    new(row.DekFormat, file.DeploymentId, file.VolumeId, file.FileId, file.KeyEpoch, row.EncodedDek),
+                    row.EncryptedMetadata, new(target, Owner, SHA256.HashData(row.EncryptedMetadata), row.OwnerProofSignature),
+                    chunks.Select(r => new V8DeltaChunk(r.Ordinal, r.Revision, r.CiphertextLength,
+                        Convert.ToHexString(r.CiphertextSha256), r.OriginKind == 2)).ToArray()));
+                return Matches(row, intent, Digest(intent), Owner) ? intent : null;
+            }
+            catch (InvalidDataException) { return null; }
+            catch (ArgumentException) { return null; }
+        }, ct);
+
     /// <summary>Accepts precisely one reserved changed ciphertext body. The
     /// caller owns the stream; the store holds at most one bounded chunk plus
     /// bounded verification readback, never the complete upload.</summary>
