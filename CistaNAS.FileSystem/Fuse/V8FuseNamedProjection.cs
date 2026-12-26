@@ -32,7 +32,7 @@ internal sealed class V8FuseNamedProjection : ILinuxFuseBackend, ILinuxFuseExact
     private readonly Func<VerifiedState, CancellationToken, Task<V8FuseWriteCoordinator>> _open;
     private readonly Func<VerifiedState, CancellationToken, Task<V8PinnedFileReader>>? _openRead;
     private readonly V8PinnedReadScope? _knownLengthTarget;
-    private readonly bool _allowConsecutiveDifferential;
+    private readonly bool _allowConsecutiveDifferential, _allowVolumeDifferential;
     private readonly Func<VerifiedState, CancellationToken, Task<V8FuseKnownLengthWriteSession>>? _openKnownLength;
     private readonly Func<VerifiedState, CancellationToken, Task<V8FuseRandomWriteSession>>? _openRandom;
     // Only the verified read-only projection supports independently open readers.
@@ -57,7 +57,7 @@ internal sealed class V8FuseNamedProjection : ILinuxFuseBackend, ILinuxFuseExact
         E2eeFusePlatform platform = E2eeFusePlatform.LinuxFuse3, V8PinnedReadScope? knownLengthTarget = null,
         Func<VerifiedState, CancellationToken, Task<V8FuseKnownLengthWriteSession>>? openKnownLength = null,
         Func<VerifiedState, CancellationToken, Task<V8FuseRandomWriteSession>>? openRandom = null,
-        bool allowConsecutiveDifferential = false, bool allowVerifiedEmptyNamespace = false)
+        bool allowConsecutiveDifferential = false, bool allowVerifiedEmptyNamespace = false, bool allowVolumeDifferential = false)
     {
         bool supported = platform == E2eeFusePlatform.LinuxFuse3 && OperatingSystem.IsLinux()
             || platform == E2eeFusePlatform.MacFuse && OperatingSystem.IsMacOS() && readOnly;
@@ -75,13 +75,16 @@ internal sealed class V8FuseNamedProjection : ILinuxFuseBackend, ILinuxFuseExact
         _getVerifiedState = getVerifiedState ?? throw new ArgumentNullException(nameof(getVerifiedState));
         _open = open ?? throw new ArgumentNullException(nameof(open));
         _openRead = openRead;
-        if (knownLengthTarget is null && (openKnownLength is not null || openRandom is not null || allowConsecutiveDifferential)
+        if (knownLengthTarget is null && !allowVolumeDifferential && (openKnownLength is not null || openRandom is not null || allowConsecutiveDifferential)
             || knownLengthTarget is not null && (readOnly || platform != E2eeFusePlatform.LinuxFuse3
                 || knownLengthTarget.ContentGeneration < 2 || openKnownLength is null && !allowConsecutiveDifferential)
-            || allowConsecutiveDifferential && (knownLengthTarget?.ContentGeneration < 3
-                || openKnownLength is not null || openRandom is null))
+            || allowConsecutiveDifferential && (!allowVolumeDifferential && knownLengthTarget?.ContentGeneration < 3
+                || openKnownLength is not null || openRandom is null)
+            || allowVolumeDifferential && (!allowConsecutiveDifferential || knownLengthTarget is not null || readOnly
+                || platform != E2eeFusePlatform.LinuxFuse3))
             throw new ArgumentException("An explicitly writable Linux target and its exact writer factory are required.");
         _allowConsecutiveDifferential = allowConsecutiveDifferential;
+        _allowVolumeDifferential = allowVolumeDifferential;
         _openRandom = openRandom;
         _knownLengthTarget = knownLengthTarget;
         _openKnownLength = openKnownLength;
@@ -228,7 +231,7 @@ internal sealed class V8FuseNamedProjection : ILinuxFuseBackend, ILinuxFuseExact
             {
                 if (_children.ContainsKey(name)) throw new E2eePathIsDirectoryException();
                 exists = _files.ContainsKey(name);
-                if (exists && write && _knownLengthTarget is not null && _files[name].MinimumScope.File == _knownLengthTarget.File)
+                if (exists && write && (_allowVolumeDifferential || _knownLengthTarget is not null && _files[name].MinimumScope.File == _knownLengthTarget.File))
                     throw new NotSupportedException("The selected sequential file requires its exact O_WRONLY existing access.");
                 if (exists && create && exclusive) throw new E2eeFileExistsException();
                 if (!exists && create && canCreate)
@@ -287,14 +290,14 @@ internal sealed class V8FuseNamedProjection : ILinuxFuseBackend, ILinuxFuseExact
     public async Task<ulong> OpenExistingAsync(string path, bool write, bool writeOnly, bool truncate,
         CancellationToken ct = default, bool append = false)
     {
-        if (write && append && (!_allowConsecutiveDifferential || _knownLengthTarget is null))
+        if (write && append && (!_allowConsecutiveDifferential || _knownLengthTarget is null && !_allowVolumeDifferential))
             throw new NotSupportedException("Append requires the explicitly bound private differential file.");
-        if (!write || _knownLengthTarget is null)
+        if (!write || _knownLengthTarget is null && !_allowVolumeDifferential)
             return await OpenAsync(path, write, create: false, truncate, ct);
         string name = Validate(path);
         bool selected;
         lock (_stateGate)
-            selected = _files.TryGetValue(name, out var binding) && binding.MinimumScope.File == _knownLengthTarget.File;
+            selected = _files.TryGetValue(name, out var binding) && (_allowVolumeDifferential || binding.MinimumScope.File == _knownLengthTarget!.File);
         if (!selected)
         {
             if (append) throw new NotSupportedException("Append requires the explicitly bound private differential file.");
@@ -311,13 +314,14 @@ internal sealed class V8FuseNamedProjection : ILinuxFuseBackend, ILinuxFuseExact
             if (_active is not null || !_readHandles.IsEmpty)
                 throw new E2eeConflictException("The bounded V8 open-handle limit was reached.");
             var before = Resolve(name);
-            if (before.Scope.File != _knownLengthTarget.File
-                || (_allowConsecutiveDifferential
-                    ? before.Scope.ContentGeneration < _knownLengthTarget.ContentGeneration - 1
-                    : before.Scope.ContentGeneration != _knownLengthTarget.ContentGeneration - 1))
+            if (_allowVolumeDifferential ? before.Scope.ContentGeneration < 2
+                : before.Scope.File != _knownLengthTarget!.File
+                    || (_allowConsecutiveDifferential
+                        ? before.Scope.ContentGeneration < _knownLengthTarget.ContentGeneration - 1
+                        : before.Scope.ContentGeneration != _knownLengthTarget.ContentGeneration - 1))
                 throw new E2eeConflictException("The exact existing generation changed.");
             var target = _allowConsecutiveDifferential
-                ? new V8PinnedReadScope(before.Scope.File, checked(before.Scope.ContentGeneration + 1)) : _knownLengthTarget;
+                ? new V8PinnedReadScope(before.Scope.File, checked(before.Scope.ContentGeneration + 1)) : _knownLengthTarget!;
             if (useRandom)
             {
                 var random = await _openRandom!(before, ct);

@@ -340,3 +340,32 @@ publication occurs merely due to memory pressure. Only the streaming
 preparation path may use the expanded limit; the buffered helper remains
 at 16. Both provider schemas bound the larger reservation and reject unsafe
 downgrades. No physical credit or normal activation is introduced.
+
+### Explicit private volume-scoped differential writer
+
+The isolated volume-scoped writer advertises its exact owner, deployment,
+volume and key epoch separately from the legacy fixed-file capability.
+Every capability, baseline, overlay, reservation, stage and final request
+uses the selected file ID in its route. The client has to independently
+verify its signed namespace entry and predecessor layout before selecting
+the next generation. The server still binds each operation ID, signed
+intent, candidate coordinate and immutable body to the exact file and
+generation; the route cannot supply a storage key. A file-scoped request
+never falls back to the ambiguous legacy volume-only file hint.
+
+An explicit writable numeric-loopback mount can select the volume-scoped
+writer; an ordinary read-only mount never probes it. Existing verified
+G2+ files can be edited in sequence through the same mount, with the
+same one-mutable-handle and four-dirty-page bounds. Missing capability,
+G1 without a differential baseline, or changed predecessor fail closed.
+This does not add simultaneous mutable handles, arbitrary nested namespace
+mutations, normal server activation, or remote mount access.
+
+The two-file fixture saves A→B→A in one mounted namespace, rejects A's
+reservation, staged body, overlay read/write and final statement on B's
+route, and checks both old generations before fsync. It independently
+restores both files (A G4, B G3) and compares every byte by SHA-256 via
+owner and recipient reads. A separate SQLite/PostgreSQL+SeaweedFS paired
+storage fixture exercises the same two-file lineage and exact retained
+receipts. Existing sequential baseline quotas still limit how many G2
+roots can be created; this does not claim unrestricted file creation.
