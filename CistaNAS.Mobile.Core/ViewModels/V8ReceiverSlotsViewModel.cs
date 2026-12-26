@@ -91,7 +91,7 @@ public sealed partial class V8ReceiverSlotsViewModel : SessionViewModelBase
                 scope.EnsureCurrent();
                 _identity = available ? state : null;
                 Available = available;
-                IsReadOnly = scope.Client.IsVerifiedNormalReadOnlySession;
+                IsReadOnly = scope.Client.IsNormalControlPlaneReadOnly;
                 ServerAddress = scope.Origin.GetLeftPart(UriPartial.Authority);
                 if (!available) Status = "この接続先では受け取りスロットを管理できません。";
             });

@@ -28,6 +28,7 @@ public sealed partial class V8OwnerVolumesViewModel : SessionViewModelBase
     public ObservableCollection<Guid> VolumeIds { get; } = [];
     [ObservableProperty] private bool _available;
     [ObservableProperty] private bool _isReadOnly;
+    [ObservableProperty] private bool _isControlReadOnly;
     [ObservableProperty] private bool _isBound;
     [ObservableProperty] private bool _hasDraft;
     [ObservableProperty] private bool _hasNextPage;
@@ -63,6 +64,7 @@ public sealed partial class V8OwnerVolumesViewModel : SessionViewModelBase
                 scope.EnsureCurrent();
                 Available = available;
                 IsReadOnly = scope.Client.IsVerifiedNormalReadOnlySession;
+                IsControlReadOnly = scope.Client.IsNormalControlPlaneReadOnly;
                 _identity = available ? identity : null;
                 if (!available) Status = "この接続先では所有ボリュームを操作できません。";
             });
@@ -114,7 +116,7 @@ public sealed partial class V8OwnerVolumesViewModel : SessionViewModelBase
     [RelayCommand]
     private Task PrepareAsync(CancellationToken ct) => Operate(ct, async (scope, op, stop) =>
     {
-        if (IsReadOnly || _owner is not { } owner || _draft is not null) return;
+        if (IsControlReadOnly || _owner is not { } owner || _draft is not null) return;
         byte[] secret = [], confirmation = [];
         try
         {
@@ -217,7 +219,7 @@ public sealed partial class V8OwnerVolumesViewModel : SessionViewModelBase
         _owner = null;
         _next = null;
         _draft = null;
-        Available = IsBound = HasDraft = HasNextPage = IsReadOnly = false;
+        Available = IsBound = HasDraft = HasNextPage = IsReadOnly = IsControlReadOnly = false;
         SelectedId = null;
         VolumeIds.Clear();
         Deployment = Fingerprint = Password = Confirmation = Prepared = Status = "";

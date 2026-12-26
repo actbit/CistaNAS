@@ -47,7 +47,7 @@
           <TextBlock Text="{Binding FilePrepared}" TextWrapping="Wrap"/>
           <Button Content="確認してファイルを保存・再試行" IsVisible="{Binding HasFileDraft}" Command="{Binding SaveFileCommand}"/>
           <TextBlock Text="{Binding FileStatus}" TextWrapping="Wrap"/>
-          <StackPanel IsVisible="{Binding !IsReadOnly}" Spacing="8">
+          <StackPanel IsVisible="{Binding !IsControlReadOnly}" Spacing="8">
           <TextBlock Text="選択したボリュームを共有" FontWeight="Bold"/>
           <TextBox Text="{Binding ShareSlot}" MaxLength="36" Watermark="受信スロット ID"/>
           <TextBox Text="{Binding ShareRecipient}" MaxLength="256" Watermark="受信者 ID"/>

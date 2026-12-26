@@ -48,6 +48,7 @@ public sealed partial class V8OwnerVolumesViewModel
     private Task VerifyShareAsync(CancellationToken ct) => Operate(ct, async (scope, op, stop) =>
     {
         ClearShare();
+        if (IsControlReadOnly) return;
         long revision = _shareRevision;
         if (_owner is not { } owner || SelectedId is not { } volume
             || !Guid.TryParseExact(ShareSlot.Trim(), "D", out var slot) || slot == Guid.Empty

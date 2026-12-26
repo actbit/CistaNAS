@@ -387,11 +387,13 @@ public partial class V8OwnerVolumesWindow : Window
     private void SetDraftState()
     {
         bool readOnly = _session?.Client.IsVerifiedNormalReadOnlySession == true;
-        bool canPrepare = _pending is null && !readOnly;
+        bool controlReadOnly = _session?.Client.IsNormalControlPlaneReadOnly == true;
+        bool canPrepare = _pending is null && !controlReadOnly;
         bool canSelect = _owner is not null && VolumeIds.SelectedItem is Guid && _pending is null;
         Prepare.IsEnabled = NewPassword.IsEnabled = ConfirmPassword.IsEnabled = canPrepare;
-        OpenSave.IsEnabled = OpenShare.IsEnabled = canSelect && !readOnly;
-        Commit.IsEnabled = _pending is not null && !readOnly;
+        OpenSave.IsEnabled = canSelect && !readOnly;
+        OpenShare.IsEnabled = canSelect && !controlReadOnly;
+        Commit.IsEnabled = _pending is not null && !controlReadOnly;
         MountDrive.IsEnabled = canSelect && _mountedV8Key is null;
         UnmountDrive.IsEnabled = _mountedV8Key is not null;
         DriveLetter.IsEnabled = DriveVolumePassword.IsEnabled = _mountedV8Key is null;
