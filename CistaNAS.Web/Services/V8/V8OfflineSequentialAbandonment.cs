@@ -435,7 +435,7 @@ internal static class V8OfflineSequentialAbandonment
         int credits = 0;
         foreach (var row in rows)
         {
-            if (!ValidAnchor(row, owner, expected)) return false;
+            if (!ValidAnchor(row, owner, expected, allowExtendedCompleted: true)) return false;
             if (row.AbsenceObservedCatalogRevision is not null || row.AbsenceObservedReferenceSetSha256 is not null)
             {
                 if (!IsCertified(row, expected) || row.AbsenceObservedCatalogRevision is not long observed
@@ -478,11 +478,19 @@ internal static class V8OfflineSequentialAbandonment
         => row.ReadyCommitSha256 is null && row.AbandonedCatalogRevision is long cut
             && row.AbandonedPriorRevision is long prior && prior >= 0 && prior <= cut && cut <= expected.CatalogRevision;
 
-    private static bool ValidAnchor(V8SequentialAdmissionRecord row, string owner, V8ExpectedSnapshot expected)
+    private static bool ValidAnchor(V8SequentialAdmissionRecord row, string owner, V8ExpectedSnapshot expected,
+        bool allowExtendedCompleted = false)
     {
+        // A signed paired restore may verify a completed larger admission. The
+        // offline abandonment/absence/credit workflows keep their old limits;
+        // this does not authorize credit or abandonment for extended geometry.
+        long maxLength = allowExtendedCompleted && row is { ReadyCommitSha256.Length: 32,
+            AbandonedCatalogRevision: null, AbandonedPriorRevision: null, AbsenceObservedCatalogRevision: null,
+            AbsenceObservedReferenceSetSha256: null, AdmissionOnlyCreditCatalogRevision: null, AdmissionOnlyCreditPriorSetSha256: null }
+            ? V8SequentialSavePreparation.MaxSupportedPlainLength : V8SequentialSavePreparation.MaxPlainLength;
         if (row.FormatVersion != 1 || row.FileId == Guid.Empty || row.SaveId == Guid.Empty || row.OwnerId != owner
             || row.KeyEpoch != expected.KeyEpoch || row.ExpectedGeneration is < 0 or long.MaxValue
-            || row.ExpectedPlaintextLength is < 0 or > V8SequentialSavePreparation.MaxPlainLength) return false;
+            || row.ExpectedPlaintextLength < 0 || row.ExpectedPlaintextLength > maxLength) return false;
         int chunk = V8SequentialSavePreparation.PlainChunkLimit;
         long count = Math.Max(1L, (row.ExpectedPlaintextLength + chunk - 1) / chunk);
         return row.ReservedCiphertextBytes == row.ExpectedPlaintextLength + count * E2eeCrypto.ChunkOverhead + E2eeCrypto.SaltSize;

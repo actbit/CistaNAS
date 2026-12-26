@@ -11,6 +11,10 @@ public sealed partial class CistaNasV8SigningIdentityClient
     /// old bounded writer; a stopped or invalid response fails closed.</summary>
     internal async Task<V8PinnedReadScope?> ReadPrivateNamedSequentialCapabilityAsync(
         V8OwnerVolumesSession login, Guid volumeId, CancellationToken ct = default)
+        => (await ReadPrivateNamedSequentialWriteCapabilityAsync(login, volumeId, ct).ConfigureAwait(false))?.Target;
+
+    internal async Task<V8PrivateSequentialCapability?> ReadPrivateNamedSequentialWriteCapabilityAsync(
+        V8OwnerVolumesSession login, Guid volumeId, CancellationToken ct = default)
     {
         RequireOwnerVolumesSession(login);
         var expected = GetExpectedOwnerScope(login, volumeId);
@@ -30,12 +34,12 @@ public sealed partial class CistaNasV8SigningIdentityClient
         var capability = await ReadReceiverJsonAsync<V8PrivateSequentialCapability>(response, 4096, deadline.Token)
             .ConfigureAwait(false);
         if (capability.Protocol != V8SequentialReplacementHttp.NamedCapabilityVersion
-            || capability.MaxPlainLength != V8SequentialReplacementHttp.MaxPrivatePlainLength
+            || capability.MaxPlainLength is <= 0 or > V8SequentialReplacementHttp.MaxSupportedPlainLength
             || capability.Target is not { ContentGeneration: >= 2, File: { } file }
             || file.DeploymentId != expected.DeploymentId || file.VolumeId != expected.VolumeId
             || file.KeyEpoch != expected.KeyEpoch || file.FileId == Guid.Empty)
             throw new InvalidDataException("The private sequential hint does not match the selected verified owner volume.");
-        return capability.Target;
+        return capability;
     }
 
     // Private owner-only adapter; the exact independently verified target is
@@ -50,6 +54,14 @@ public sealed partial class CistaNasV8SigningIdentityClient
             throw new ArgumentException("The exact replacement must belong to this live owner login.", nameof(exactTarget));
 
         using var linked = CancellationTokenSource.CreateLinkedTokenSource(loginLifetime, ct);
+        long maxLength = V8SequentialReplacementHttp.MaxPrivatePlainLength;
+        if (length > maxLength)
+        {
+            var capability = await ReadPrivateNamedSequentialWriteCapabilityAsync(login, exactTarget.File.VolumeId, linked.Token);
+            if (capability?.Target != exactTarget || length > capability.MaxPlainLength)
+                throw new InvalidDataException("The exact private sequential capability does not authorize this file length.");
+            maxLength = capability.MaxPlainLength;
+        }
         return await V8SequentialReplacementHttp.ReplaceAsync(exactTarget, operationId, length,
             plaintext, groupKey, login.Pin, communicationPassphrase, login.SigningSalt, login.SigningDerivationVersion,
             async (message, requestCt) =>
@@ -65,6 +77,6 @@ public sealed partial class CistaNasV8SigningIdentityClient
                 message.Headers.CacheControl = authorized.Headers.CacheControl;
                 foreach (var format in authorized.Headers.Accept) message.Headers.Accept.Add(format);
                 return await _http.SendAsync(message, HttpCompletionOption.ResponseHeadersRead, requestCt).ConfigureAwait(false);
-            }, linked.Token).ConfigureAwait(false);
+            }, linked.Token, maxLength).ConfigureAwait(false);
     }
 }

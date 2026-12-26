@@ -12,11 +12,13 @@ public static class V8SequentialReplacementHttp
     public const string Route = "/api/v8/private/sequential-v1";
     public const string NamedCapabilityVersion = "private-sequential-named-v1";
     public const int MaxPrivatePlainLength = V8SequentialSavePreparation.MaxPlainLength;
+    public const long MaxSupportedPlainLength = V8SequentialSavePreparation.MaxSupportedPlainLength;
 
     public static async Task<V8PinnedReadScope> ReplaceAsync(V8PinnedReadScope exactTarget, Guid operationId,
         long plaintextLength, Stream plaintext, byte[] groupKey, V8SlotSignerPin pinnedOwner,
         ReadOnlyMemory<byte> communicationPassphrase, ReadOnlyMemory<byte> signingSalt, int signingVersion,
-        Func<HttpRequestMessage, CancellationToken, Task<HttpResponseMessage>> send, CancellationToken ct = default)
+        Func<HttpRequestMessage, CancellationToken, Task<HttpResponseMessage>> send, CancellationToken ct = default,
+        long maxPlainLength = MaxPrivatePlainLength)
     {
         ArgumentNullException.ThrowIfNull(send);
         if (exactTarget is not { ContentGeneration: >= 2 })
@@ -24,7 +26,7 @@ public static class V8SequentialReplacementHttp
         var reservation = new V8SequentialReservation(exactTarget, operationId, plaintextLength,
             V8SequentialSavePreparation.PlainChunkLimit);
         return (await V8SequentialSavePreparation.SaveAsync(reservation, plaintext, groupKey, pinnedOwner,
-            communicationPassphrase, signingSalt, signingVersion, new Transport(send), ct).ConfigureAwait(false)).Published;
+            communicationPassphrase, signingSalt, signingVersion, new Transport(send), ct, maxPlainLength).ConfigureAwait(false)).Published;
     }
 
     private sealed class Transport(Func<HttpRequestMessage, CancellationToken, Task<HttpResponseMessage>> send)

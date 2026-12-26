@@ -174,8 +174,9 @@ internal sealed class V8DokanReadOnlyFileSystem : IDokanOperations, IDisposable
         CancellationToken loginLifetime, CancellationToken ct = default)
     {
         ArgumentNullException.ThrowIfNull(readCommunicationPassphrase);
-        var target = await client.ReadPrivateNamedSequentialCapabilityAsync(owner, volume.Scope.VolumeId, ct)
+        var capability = await client.ReadPrivateNamedSequentialWriteCapabilityAsync(owner, volume.Scope.VolumeId, ct)
             ?? throw new NotSupportedException("The private named sequential writer is unavailable.");
+        var target = capability.Target;
         var adapter = await OpenAsync(client, owner, volume, independentlyPinnedCard, volumePassword, loginLifetime, ct);
         try
         {
@@ -200,7 +201,7 @@ internal sealed class V8DokanReadOnlyFileSystem : IDokanOperations, IDisposable
                             length, body, adapter._group, communication, adapter._session.Token, stop);
                     }
                     finally { CryptographicOperations.ZeroMemory(communication); }
-                }, adapter._session.Token);
+                }, adapter._session.Token, capability.MaxPlainLength);
             };
             return adapter;
         }

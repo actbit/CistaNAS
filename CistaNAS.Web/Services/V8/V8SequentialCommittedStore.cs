@@ -152,9 +152,9 @@ internal static class V8SequentialCommitBinding
         ArgumentNullException.ThrowIfNull(supplied);
         if (supplied.Reservation?.Target is not { ContentGeneration: >= 2, File: { } file }
             || supplied.Reservation.SaveId == Guid.Empty || file.DeploymentId == Guid.Empty || file.VolumeId == Guid.Empty
-            || file.FileId == Guid.Empty || file.KeyEpoch < 1 || supplied.Reservation.Length is < 0 or > V8SequentialSavePreparation.MaxPlainLength
+            || file.FileId == Guid.Empty || file.KeyEpoch < 1 || supplied.Reservation.Length is < 0 or > V8SequentialSavePreparation.MaxSupportedPlainLength
             || supplied.Reservation.PlainChunkBytes != V8SequentialSavePreparation.PlainChunkLimit
-            || supplied.Objects is not { Count: >= 1 and <= V8SequentialSavePreparation.MaxObjects }
+            || supplied.Objects is not { Count: >= 1 and <= V8SequentialSavePreparation.MaxSupportedObjects }
             || supplied.EncryptedMetadata is not { Length: >= 1 and <= V8FileDescriptorStore.MaxEncryptedMetadataBytes }
             || supplied.OwnerProof is not { Signature.Length: 3309, EncryptedMetadataSha256.Length: 32 }
             || supplied.OwnerProof.Scope != supplied.Reservation.Target
@@ -162,7 +162,11 @@ internal static class V8SequentialCommitBinding
             || !V8FileDekRecords.MatchesForStorage(supplied.Dek, file))
             throw new InvalidDataException("Invalid bounded sequential committed intent.");
         var immutable = supplied.Objects.ToArray();
-        if (immutable.Where((x, i) => x is null || x.Ordinal != i || x.CiphertextLength is < 28 or > 1048620
+        var reservation = supplied.Reservation;
+        long count = Math.Max(1L, (reservation.Length + reservation.PlainChunkBytes - 1) / reservation.PlainChunkBytes);
+        if (immutable.LongLength != count || immutable.Where((x, i) => x is null || x.Ordinal != i
+            || x.CiphertextLength != Math.Min(reservation.PlainChunkBytes, reservation.Length - (long)i * reservation.PlainChunkBytes)
+                + CistaNAS.Shared.Crypto.E2eeCrypto.ChunkOverhead + (i == 0 ? CistaNAS.Shared.Crypto.E2eeCrypto.SaltSize : 0)
             || x.CiphertextSha256 is not { Length: 64 } hash
             || !hash.All(c => c is >= '0' and <= '9' or >= 'A' and <= 'F')).Any())
             throw new InvalidDataException("Sequential commitment requires canonical uppercase contiguous objects.");
@@ -186,6 +190,9 @@ internal static class V8SequentialCommitBinding
 
     internal static bool Matches(V8SequentialAdmissionRecord? row, V8SequentialReservation r, string owner, byte[] intent)
         => row is { FormatVersion: 1, ReadyCommitSha256.Length: 32, AbandonedCatalogRevision: null, AbandonedPriorRevision: null }
+            && r.Length is >= 0 and <= V8SequentialSavePreparation.MaxSupportedPlainLength
+            && r.PlainChunkBytes == V8SequentialSavePreparation.PlainChunkLimit
+            && row.ReservedCiphertextBytes == CistaNAS.Shared.Crypto.E2eeCrypto.ComputeEncryptedLength(r.Length, r.PlainChunkBytes)
             && row.OwnerId == owner && row.KeyEpoch == r.Target.File.KeyEpoch
             && row.ExpectedGeneration == r.PreviousGeneration && row.ExpectedPlaintextLength == r.Length
             && CryptographicOperations.FixedTimeEquals(row.ReadyCommitSha256, intent);

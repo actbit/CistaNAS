@@ -40,6 +40,10 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
     public Task OwnerOrdinaryPinnedReopensNamedSequentialFileAfterRestart() => VerifyAsync(second: false);
 
     [Fact]
+    public Task OwnerAndRecipientReopenLargeNamedSequentialFileAfterIndependentRestart()
+        => VerifyAsync(second: false, largeSequential: true);
+
+    [Fact]
     public Task OwnerOrdinaryPinnedReopensSecondNamedSequentialFileAfterRestart() => VerifyAsync(second: true);
 
     [Fact]
@@ -101,12 +105,15 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
         => Environment.GetEnvironmentVariable("CISTANAS_QA_SEQ_CLI_DLL") is { Length: > 0 }
             ? VerifyAsync(second: false, standaloneCli: true) : Task.CompletedTask;
 
-    private async Task VerifyAsync(bool second, bool drainPublication = false, bool third = false, bool standaloneCli = false, bool randomSecond = false, bool deltaSecond = false, bool deltaAppend = false, bool deltaRename = false, bool deltaUnlink = false)
+    private async Task VerifyAsync(bool second, bool drainPublication = false, bool third = false, bool standaloneCli = false, bool randomSecond = false, bool deltaSecond = false, bool deltaAppend = false, bool deltaRename = false, bool deltaUnlink = false, bool largeSequential = false)
     {
         bool native = !drainPublication && !deltaSecond && Environment.GetEnvironmentVariable("CISTANAS_QA_SEQ_KERNEL") == "1";
         const string owner = "named-sequential-owner", receiver = "named-sequential-receiver", filename = "received-large.bin";
         const string fixturePassword = "Synthetic-seq-Pass-17!";
-        const long length = 5 * 1024 * 1024 + 19, nextLength = 5 * 1024 * 1024 + 37;
+        long length = largeSequential ? 96L * 1024 * 1024 + 37 : 5 * 1024 * 1024 + 19;
+        const long nextLength = 5 * 1024 * 1024 + 37;
+        var largeLimits = new V8SequentialWriteLimits(128L * 1024 * 1024, 160L * 1024 * 1024);
+        var backupBudget = largeSequential ? new V8PairVerificationBudget(128L * 1024 * 1024, TimeSpan.FromMinutes(5)) : null;
         long fourthLength = V8SequentialSavePreparation.MaxPlainLength;
         long finalLength = deltaSecond ? 17L * 1024 * 1024 + 37 : third ? fourthLength : second ? nextLength : length;
         Guid deployment = Guid.NewGuid(), volume = Guid.NewGuid(), slot = Guid.NewGuid();
@@ -212,11 +219,21 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                             beforeTarget, volumePass, phrase, login.Token);
                         Assert.Equal(V8OwnerDeliveryResult.Shared, await ownerClient.SendOwnerDeliveryAsync(ownerSession, beforeDelivery));
                     }
+                    if (largeSequential)
+                    {
+                        var capability = Assert.IsType<V8PrivateSequentialCapability>(await ownerClient.ReadPrivateNamedSequentialWriteCapabilityAsync(ownerSession, volume, login.Token));
+                        Assert.Equal(expected, capability.Target);
+                        Assert.Equal(largeLimits.MaxPlainLength, capability.MaxPlainLength);
+                        await using var blocked = Open();
+                        var defaultDenied = new V8SequentialReservation(expected, Guid.NewGuid(), length, V8SequentialSavePreparation.PlainChunkLimit);
+                        await Assert.ThrowsAsync<InvalidDataException>(() => new V8SequentialStagingService(blocked, storage, owner).CreateAsync(defaultDenied, login.Token));
+                        Assert.Empty(await blocked.Set<V8SequentialAdmissionRecord>().ToArrayAsync(login.Token));
+                    }
                     if (standaloneCli)
                         await RunStandaloneCliMountAsync(Origin(writing), writable: true, length, write: true);
                     else if (native)
                         await NativeSequentialWriteAsync(ownerClient, ownerSession, state, ownerEnrollment.Card, filename,
-                            expected, operation, volumePass, phrase, length, wire, login.Token, checkAbandoned: !second);
+                            expected, operation, volumePass, phrase, length, wire, login.Token, checkAbandoned: !second && !largeSequential);
                     else
                     {
                         using var next = new GeneratedBytes(length);
@@ -263,7 +280,7 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                     }
                     if (!standaloneCli)
                     {
-                        Assert.Equal(6, wire.Stages);
+                        Assert.Equal(largeSequential ? 97 : 6, wire.Stages);
                         Assert.Equal(drainPublication ? 1 : 2, wire.FinalSuccesses);
                         Assert.Equal(drainPublication ? 0 : 1, wire.Dropped);
                         Assert.InRange(wire.MaxStageBody, 1024 * 1024, 1024 * 1024 + 44);
@@ -722,7 +739,7 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
             string? restoredDatabase = null;
             IStorageProvider? restoredReadObjects = null;
             string? finalPair = null;
-            if (second || standaloneCli)
+            if (second || standaloneCli || largeSequential)
             {
                 // Real writer hosts have ended. The existing offline
                 // primitive copies the exact committed SQLite + ciphertext
@@ -733,7 +750,7 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                 var restored = await V8QuiescedLocalPair.CopyAsync(
                     Path.Combine(finalPair, V8QuiescedLocalPair.DatabaseFile),
                     Path.Combine(finalPair, V8QuiescedLocalPair.ObjectsDirectory), work,
-                    new(deployment, volume, 1, finalCut), ownerPin, login.Token);
+                    new(deployment, volume, 1, finalCut), ownerPin, login.Token, backupBudget);
                 Assert.Equal(report, restored);
                 restoredDatabase = Path.Combine(work, V8QuiescedLocalPair.DatabaseFile);
                 // Existing read endpoint bindings require an immutable-capable
@@ -766,7 +783,19 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                 }
                 else Console.WriteLine($"V8_SEQ_STOPPED_PAIRED_RESTORED GENERATION={expected.ContentGeneration} CUT={finalCut} OBJECTS={report.Objects} PRIOR_G2_VERIFIED");
                 }
-                else Console.WriteLine($"V8_SEQ_CLI_STOPPED_PAIR_RESTORED CUT={finalCut} OBJECTS={report.Objects}");
+                else if (!largeSequential) Console.WriteLine($"V8_SEQ_CLI_STOPPED_PAIR_RESTORED CUT={finalCut} OBJECTS={report.Objects}");
+                else
+                {
+                    Assert.Equal(97, report.Objects);
+                    await using var live = Open();
+                    var newTarget = new V8PinnedReadScope(expected.File, 3);
+                    var chargeBefore = await live.Set<V8SequentialAdmissionRecord>().SumAsync(a => a.ReservedCiphertextBytes);
+                    await Assert.ThrowsAsync<InvalidDataException>(() => new V8SequentialStagingService(live, storage, owner,
+                        enableSecondNamedReplacement: true, limits: largeLimits).CreateAsync(
+                            new(newTarget, Guid.NewGuid(), length, V8SequentialSavePreparation.PlainChunkLimit), login.Token));
+                    Assert.Equal(chargeBefore, await live.Set<V8SequentialAdmissionRecord>().SumAsync(a => a.ReservedCiphertextBytes));
+                    Console.WriteLine($"V8_SEQ_LARGE_INDEPENDENT_PAIR CUT={finalCut} OBJECTS={report.Objects} RETAINED_OVER_BUDGET_DENIED");
+                }
             }
             {
                 await using var restarted = BuildHttps(restoredDatabase: restoredDatabase, restoredReadObjects: restoredReadObjects);
@@ -826,9 +855,16 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                     {
                         if (standaloneCli)
                             await RunStandaloneCliMountAsync(Origin(restarted), writable: false, finalLength, write: false);
-                        else if (native) await NativeSequentialReadbackAsync(freshOwner, clientScope, ownerVolume,
-                            ownerEnrollment.Card, filename, volumePass, finalLength, login.Token, readOnly: second);
-                        if (second || standaloneCli)
+                        else if (native)
+                        {
+                            // Independently restored pairs deliberately expose no writer routes.
+                            await NativeSequentialReadbackAsync(freshOwner, clientScope, ownerVolume,
+                                ownerEnrollment.Card, filename, volumePass, finalLength, login.Token,
+                                readOnly: second || largeSequential);
+                            if (largeSequential)
+                                Console.WriteLine($"V8_SEQ_LARGE_NATIVE_INDEPENDENT_PAIR_RO_FULL_SHA BYTES={finalLength}");
+                        }
+                        if (second || standaloneCli || largeSequential)
                         {
                             Assert.False(await freshOwner.IsSignedOwnerFileSaveAvailableAsync(clientScope, login.Token));
                             Assert.Null(await freshOwner.ReadPrivateNamedSequentialCapabilityAsync(clientScope, volume, login.Token));
@@ -897,7 +933,7 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                 Assert.Equal(expected, item.FileScope);
                 Assert.Equal(renamedName ?? originalName, Assert.IsType<V8AuthenticatedNamespaceRecord>(item.AuthenticatedName).Mutation);
                 using var reader = await client.OpenRecipientPinnedFileAsync(receiverScope, received,
-                    expected, item.VerifiedMetadata!, slotPass, login.Token);
+                    expected, item.VerifiedMetadata!, slotPass, login.Token, allowAuthenticatedRamCache: largeSequential);
                 Assert.Equal(finalLength, reader.Length);
                 using var sha = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
                 byte[] window = new byte[64 * 1024];
@@ -919,6 +955,8 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                     Console.WriteLine($"V8_SEQ_NAMED_OWNER_TO_RECIPIENT_RESTART_FULL_SHA {Convert.ToHexString(observed)} G{expected.ContentGeneration}");
                     if (second)
                         Console.WriteLine($"V8_SEQ_INDEPENDENT_PAIRED_RESTORE_RECIPIENT_SHA {Convert.ToHexString(observed)} CUT={finalCut}");
+                    if (largeSequential)
+                        Console.WriteLine($"V8_SEQ_LARGE_OWNER_RECIPIENT_RESTORE_FULL_SHA {Convert.ToHexString(observed)} BYTES={finalLength} G{expected.ContentGeneration}");
                     if (deltaSecond)
                     {
                         Console.WriteLine($"V8_DELTA_ORDINARY_RECIPIENT_HTTPS_RESTORE_SHA {Convert.ToHexString(observed)} BYTES={finalLength}");
@@ -1086,7 +1124,7 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
 
         Task<V8PairedSnapshotReport> CaptureStoppedPairAsync(string directory, long revision)
             => V8QuiescedLocalPair.CopyAsync(Path.Combine(root.FullName, "src.sqlite"), Path.Combine(root.FullName, "objects"),
-                directory, new(deployment, volume, 1, revision), ownerPin, login.Token);
+                directory, new(deployment, volume, 1, revision), ownerPin, login.Token, backupBudget);
 
         async Task VerifyClosedWriterAsync(WebApplication host, V8SequentialWriterDrain drain,
             V8PinnedReadScope target, long length, int receiptCount,
@@ -1252,7 +1290,7 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
             options.V8.DeploymentId = deployment;
             options.Jwt.Issuer = issuer;
             options.Jwt.Audience = audience;
-            options.Jwt.AccessTokenMinutes = 5;
+            options.Jwt.AccessTokenMinutes = largeSequential ? 20 : 5;
             options.V8.EnrollmentEnabled = true;
             options.V8.ReceiverSlotManagementEnabled = true;
             options.V8.PasswordVaultEnabled = true;
@@ -1319,7 +1357,7 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
             else if (namedTarget is not null)
                 app.MapPrivateNamedSequentialReplacement(namedTarget, ownerPin, Open, sequentialObjects ?? storage, explicitlyEnabled: true,
                     enableSecondNamedReplacement: enableSecondNamedReplacement, writerDrain: sharedDrain,
-                    enableBoundedNamedHistory: enableBoundedNamedHistory);
+                    enableBoundedNamedHistory: enableBoundedNamedHistory, writeLimits: largeSequential ? largeLimits : null);
             return app;
         }
 

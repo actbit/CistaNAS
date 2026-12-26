@@ -51,7 +51,7 @@ public sealed class V8SequentialAdmissionRecord
                 table.HasCheckConstraint("CK_V8SequentialAdmissions_AdmissionOnlyCredit",
                     "(\"AdmissionOnlyCreditCatalogRevision\" IS NULL AND \"AdmissionOnlyCreditPriorSetSha256\" IS NULL) OR (\"AdmissionOnlyCreditCatalogRevision\" IS NOT NULL AND \"AdmissionOnlyCreditPriorSetSha256\" IS NOT NULL AND length(\"AdmissionOnlyCreditPriorSetSha256\") = 32 AND \"AbsenceObservedCatalogRevision\" IS NOT NULL AND \"AbsenceObservedReferenceSetSha256\" IS NOT NULL AND \"AdmissionOnlyCreditCatalogRevision\" = \"AbsenceObservedCatalogRevision\" AND \"ReadyCommitSha256\" IS NULL)");
                 table.HasCheckConstraint("CK_V8SequentialAdmissions_Length",
-                    "\"ExpectedPlaintextLength\" BETWEEN 0 AND 16777216 AND \"ReservedCiphertextBytes\" BETWEEN 44 AND 16777680");
+                    "\"ExpectedPlaintextLength\" BETWEEN 0 AND 68719476736 AND \"ReservedCiphertextBytes\" BETWEEN 44 AND 68721311760");
             });
             row.HasKey(r => new { r.DeploymentId, r.VolumeId, r.FileId, r.SaveId });
             row.HasOne(r => r.Volume).WithMany().HasForeignKey(r => new { r.DeploymentId, r.VolumeId })
@@ -64,7 +64,7 @@ public sealed class V8SequentialAdmissionRecord
         builder.Entity<V8SequentialOrdinalRecord>(row =>
         {
             row.ToTable("V8SequentialOrdinals", table => table.HasCheckConstraint("CK_V8SequentialOrdinals_Bounds",
-                "\"Ordinal\" BETWEEN 0 AND 15 AND \"CiphertextLength\" BETWEEN 28 AND 1048620"));
+                "\"Ordinal\" BETWEEN 0 AND 65535 AND \"CiphertextLength\" BETWEEN 28 AND 1048620"));
             row.HasKey(r => new { r.DeploymentId, r.VolumeId, r.FileId, r.SaveId, r.Ordinal });
             row.HasOne(r => r.Admission).WithMany()
                 .HasForeignKey(r => new { r.DeploymentId, r.VolumeId, r.FileId, r.SaveId })

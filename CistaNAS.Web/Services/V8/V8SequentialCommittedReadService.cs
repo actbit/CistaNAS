@@ -141,11 +141,12 @@ internal sealed class V8SequentialCommittedReadService(AppDbContext db)
             || !V8SequentialCommitBinding.Matches(ready, r, pin.UserId, readyDigest)
             || !V8SequentialCommitBinding.Matches(receipt, r, pin.UserId, digest))
             return null;
+        if (r.Length is < 0 or > V8SequentialSavePreparation.MaxSupportedPlainLength) return null;
+        int count = (int)Math.Max(1, (r.Length + r.PlainChunkBytes - 1L) / r.PlainChunkBytes);
         var ordinals = await db.Set<V8SequentialOrdinalRecord>().AsNoTracking().Where(x => x.DeploymentId == file.DeploymentId
             && x.VolumeId == file.VolumeId && x.FileId == file.FileId && x.SaveId == save)
-            .OrderBy(x => x.Ordinal).Take(V8SequentialSavePreparation.MaxObjects + 1).ToArrayAsync(ct);
-        long count = Math.Max(1, (r.Length + r.PlainChunkBytes - 1L) / r.PlainChunkBytes);
-        if (r.Length is < 0 or > V8SequentialSavePreparation.MaxPlainLength || ordinals.Length != count
+            .OrderBy(x => x.Ordinal).Take(count + 1).ToArrayAsync(ct);
+        if (ordinals.Length != count
             || ordinals.Any(x => x.CiphertextSha256 is not { Length: 32 }))
             return null;
         var opaque = row.EncryptedMetadata.ToArray();

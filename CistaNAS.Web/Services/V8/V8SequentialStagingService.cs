@@ -8,15 +8,36 @@ using Microsoft.EntityFrameworkCore;
 
 namespace CistaNAS.Web.Services.V8;
 
+// This policy is supplied by the trusted private host, not the request or
+// a descriptor. It changes admission only; retained historical coordinates
+// remain readable and an exact already-charged reservation stays resumable.
+internal sealed record V8SequentialWriteLimits
+{
+    internal long MaxPlainLength { get; }
+    internal long MaxRetainedCiphertextBytes { get; }
+    internal static V8SequentialWriteLimits Default { get; } = new(V8SequentialSavePreparation.MaxPlainLength,
+        V8SequentialStagingService.MaxReservedBytesPerVolume);
+    internal V8SequentialWriteLimits(long maxPlainLength, long maxRetainedCiphertextBytes)
+    {
+        if (maxPlainLength is <= 0 or > V8SequentialSavePreparation.MaxSupportedPlainLength
+            || maxRetainedCiphertextBytes < E2eeCrypto.ComputeEncryptedLength(maxPlainLength, V8SequentialSavePreparation.PlainChunkLimit)
+            || maxRetainedCiphertextBytes > 4 * V8SequentialSavePreparation.MaxSupportedReservedBytes)
+            throw new ArgumentOutOfRangeException(nameof(maxPlainLength), "Invalid explicit sequential admission limits.");
+        MaxPlainLength = maxPlainLength;
+        MaxRetainedCiphertextBytes = maxRetainedCiphertextBytes;
+    }
+}
+
 /// <summary>Private v1 durable sequential readiness proof. No HTTP registration,
 /// file descriptor switch, legacy writer change, reclamation, or general read route.</summary>
 internal sealed class V8SequentialStagingService(AppDbContext db, IStorageProvider storage, string owner,
-    bool enableSecondNamedReplacement = false, bool enableBoundedNamedHistory = false)
+    bool enableSecondNamedReplacement = false, bool enableBoundedNamedHistory = false, V8SequentialWriteLimits? limits = null)
 {
     private const int MaxReservationsPerVolume = 2;
     internal const long MaxReservedBytesPerVolume = 2L * (V8SequentialSavePreparation.MaxPlainLength
         + V8SequentialSavePreparation.MaxObjects * E2eeCrypto.ChunkOverhead + E2eeCrypto.SaltSize);
     private const int MaxIntentBytes = 128 * 1024;
+    private V8SequentialWriteLimits Policy => limits ?? V8SequentialWriteLimits.Default;
 
     internal Task CreateAsync(V8SequentialReservation request, CancellationToken ct = default)
         => CreateCoreAsync(request, null, ct);
@@ -57,10 +78,18 @@ internal sealed class V8SequentialStagingService(AppDbContext db, IStorageProvid
             Match(request, earlier);
             return;
         }
+        if (request.Length > Policy.MaxPlainLength || bounded.Reserved > Policy.MaxRetainedCiphertextBytes
+            || credit is not null && Policy != V8SequentialWriteLimits.Default)
+            throw new InvalidDataException("The scoped sequential admission limit does not admit this reservation.");
         var byVolume = db.Set<V8SequentialAdmissionRecord>().AsNoTracking()
             .Where(r => r.DeploymentId == bounded.File.DeploymentId && r.VolumeId == bounded.File.VolumeId);
-        int charged = await byVolume.CountAsync(ct);
-        long chargedBytes = await byVolume.SumAsync(r => r.ReservedCiphertextBytes, ct);
+        var chargedRows = await byVolume.Take(V8SequentialNamedLineage.MaxNamedContentGeneration + 1).ToArrayAsync(ct);
+        if (chargedRows.Length > V8SequentialNamedLineage.MaxNamedContentGeneration
+            || chargedRows.Any(r => r.FormatVersion != 1 || r.ExpectedPlaintextLength is < 0 or > V8SequentialSavePreparation.MaxSupportedPlainLength
+                || r.ReservedCiphertextBytes != E2eeCrypto.ComputeEncryptedLength(r.ExpectedPlaintextLength, V8SequentialSavePreparation.PlainChunkLimit)))
+            throw new InvalidDataException("The retained sequential charge is inconsistent with durable geometry.");
+        int charged = chargedRows.Length;
+        long chargedBytes = chargedRows.Sum(r => r.ReservedCiphertextBytes);
         // Default still charges every retained row. The isolated stopped path
         // permits only one additional admission while retaining the tombstone.
         if (credit is not null)
@@ -100,18 +129,18 @@ internal sealed class V8SequentialStagingService(AppDbContext db, IStorageProvid
         {
             // The stopped admission-only credit and named history allowances are
             // separate. Never combine credit with extended retained history.
-            if (charged >= MaxReservationsPerVolume || chargedBytes > MaxReservedBytesPerVolume - bounded.Reserved)
+            if (charged >= MaxReservationsPerVolume || chargedBytes > Policy.MaxRetainedCiphertextBytes - bounded.Reserved)
                 throw new InvalidDataException("The retained sequential reservation quota is exhausted.");
         }
         else
         {
             // Ordinary admission charges all retained bytes, including tombstones.
             if (charged >= V8SequentialNamedLineage.MaxNamedContentGeneration
-                || charged >= MaxReservationsPerVolume && (!enableBoundedNamedHistory
+                || charged >= MaxReservationsPerVolume && (Policy != V8SequentialWriteLimits.Default || !enableBoundedNamedHistory
                     || request.PreviousGeneration is < 3 or >= V8SequentialNamedLineage.MaxNamedContentGeneration
                     || charged != request.PreviousGeneration - 1))
                 throw new InvalidDataException("The retained sequential reservation quota is exhausted.");
-            if (chargedBytes > MaxReservedBytesPerVolume - bounded.Reserved)
+            if (chargedBytes > Policy.MaxRetainedCiphertextBytes - bounded.Reserved)
                 throw new InvalidDataException("The retained sequential byte quota is exhausted.");
             if (charged >= MaxReservationsPerVolume)
             {
@@ -302,7 +331,7 @@ internal sealed class V8SequentialStagingService(AppDbContext db, IStorageProvid
         IReadOnlyList<byte[]> digests, CancellationToken ct)
     {
         var bound = await Ordinals(request).OrderBy(r => r.Ordinal)
-            .Take(V8SequentialSavePreparation.MaxObjects + 1).ToArrayAsync(ct);
+            .Take(objects.Count + 1).ToArrayAsync(ct);
         if (bound.Length != objects.Count || bound.Where((r, i) => !EqualsObject(r, objects[i], digests[i])).Any())
             throw new InvalidDataException("The sequential ready intent lacks a complete exact set of durable ordinals.");
     }
@@ -384,7 +413,7 @@ internal sealed class V8SequentialStagingService(AppDbContext db, IStorageProvid
     {
         if (r is not { Target: { ContentGeneration: > 0, File: { } file } } || file.DeploymentId == Guid.Empty
             || file.VolumeId == Guid.Empty || file.FileId == Guid.Empty || file.KeyEpoch < 1 || r.SaveId == Guid.Empty
-            || r.Length is < 0 or > V8SequentialSavePreparation.MaxPlainLength
+            || r.Length is < 0 or > V8SequentialSavePreparation.MaxSupportedPlainLength
             || r.PlainChunkBytes != V8SequentialSavePreparation.PlainChunkLimit)
             throw new InvalidDataException("Invalid private sequential reservation.");
         int count = (int)Math.Max(1, (r.Length + r.PlainChunkBytes - 1) / r.PlainChunkBytes);
