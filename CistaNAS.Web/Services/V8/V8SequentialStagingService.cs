@@ -36,7 +36,8 @@ internal sealed record V8SequentialWriteLimits
 /// <summary>Private v1 durable sequential readiness proof. No HTTP registration,
 /// file descriptor switch, legacy writer change, reclamation, or general read route.</summary>
 internal sealed class V8SequentialStagingService(AppDbContext db, IStorageProvider storage, string owner,
-    bool enableSecondNamedReplacement = false, bool enableBoundedNamedHistory = false, V8SequentialWriteLimits? limits = null)
+    bool enableSecondNamedReplacement = false, bool enableBoundedNamedHistory = false, V8SequentialWriteLimits? limits = null,
+    bool enableNamedInitial = false)
 {
     private const int MaxReservationsPerVolume = 2;
     internal const long MaxReservedBytesPerVolume = 2L * (V8SequentialSavePreparation.MaxPlainLength
@@ -74,6 +75,7 @@ internal sealed class V8SequentialStagingService(AppDbContext db, IStorageProvid
     private async Task CreateCoreAsync(V8SequentialReservation request, StoppedCreditUse? credit, CancellationToken ct)
     {
         var bounded = Shape(request);
+        request = request.FreezeInitialName();
         RequireStandalone();
         await using var tx = await db.Database.BeginTransactionAsync(ct);
         await LockCurrentAsync(request, ct);
@@ -95,6 +97,22 @@ internal sealed class V8SequentialStagingService(AppDbContext db, IStorageProvid
             throw new InvalidDataException("The retained sequential charge is inconsistent with durable geometry.");
         int charged = chargedRows.Length;
         long chargedBytes = chargedRows.Sum(r => r.ReservedCiphertextBytes);
+        // Initial streaming is a separate explicit policy, with one reserved
+        // new file in this first increment. Neither the old initial unnamed
+        // staging nor later replacement quotas can consume this new anchor.
+        if (request.InitialName is { } initialName)
+        {
+            if (!enableNamedInitial || enableSecondNamedReplacement || enableBoundedNamedHistory
+                || Policy.MaxInitialNamedRoots != MaxReservationsPerVolume || credit is not null || charged != 0
+                || await V8SequentialInitialNameBinding.HasPendingOrdinaryAsync(db, bounded.File.DeploymentId, bounded.File.VolumeId, ct)
+                || await db.Set<V8SaveOperationReceipt>().AsNoTracking().AnyAsync(r =>
+                    r.DeploymentId == bounded.File.DeploymentId && r.VolumeId == bounded.File.VolumeId && r.CompletedGeneration == null, ct)
+                || await V8AtomicNamedCreate.CheckExactNameAsync(db, initialName, owner, V8AtomicNamedCreate.AnyParentDepth, ct)
+                    != V8DescriptorWriteResult.Written)
+                throw new InvalidDataException("The signed initial sequential reservation is not permitted in this exact volume.");
+        }
+        else if (chargedRows.Any(r => r.InitialAuthenticatedName != null))
+            throw new InvalidDataException("The initial-stream lineage is not an ordinary sequential replacement quota.");
         // Default still charges every retained row. The isolated stopped path
         // permits only one additional admission while retaining the tombstone.
         if (credit is not null)
@@ -182,7 +200,7 @@ internal sealed class V8SequentialStagingService(AppDbContext db, IStorageProvid
             DeploymentId = bounded.File.DeploymentId, VolumeId = bounded.File.VolumeId, FileId = bounded.File.FileId,
             SaveId = request.SaveId, OwnerId = owner, FormatVersion = 1, KeyEpoch = bounded.File.KeyEpoch,
             ExpectedGeneration = request.PreviousGeneration, ExpectedPlaintextLength = request.Length,
-            ReservedCiphertextBytes = bounded.Reserved
+            ReservedCiphertextBytes = bounded.Reserved, InitialAuthenticatedName = V8SequentialInitialNameBinding.Encode(request)
         });
         await db.SaveChangesAsync(ct);
         await tx.CommitAsync(ct);
@@ -192,6 +210,7 @@ internal sealed class V8SequentialStagingService(AppDbContext db, IStorageProvid
         ReadOnlyMemory<byte> ciphertext, CancellationToken ct = default)
     {
         var bounded = Shape(request);
+        request = request.FreezeInitialName();
         var digest = ObjectDigest(request, item);
         if (ciphertext.Length != item.CiphertextLength) throw new InvalidDataException("Wrong sequential object length.");
         byte[] owned = ciphertext.ToArray();
@@ -239,8 +258,8 @@ internal sealed class V8SequentialStagingService(AppDbContext db, IStorageProvid
     internal async Task<V8SequentialCommitIntent> ReconstructCompactAsync(V8SequentialCompactFinal supplied, CancellationToken ct = default)
     {
         ArgumentNullException.ThrowIfNull(supplied);
-        var request = supplied.Reservation;
-        var bounds = Shape(request);
+        var bounds = Shape(supplied.Reservation);
+        var request = supplied.Reservation.FreezeInitialName();
         if (supplied.IntentSha256 is not { Length: 32 } || supplied.OwnerProof?.OwnerId != owner)
             throw new InvalidDataException("The compact sequential final is not bound to the owner and exact intent.");
         byte[] expected = supplied.IntentSha256.ToArray();
@@ -273,7 +292,7 @@ internal sealed class V8SequentialStagingService(AppDbContext db, IStorageProvid
             || supplied.OwnerProof is not { Signature.Length: 3309, EncryptedMetadataSha256.Length: 32 }
             || supplied.Dek?.EncodedEnvelope is not { Length: >= 1 and <= 128 })
             throw new InvalidDataException("The sequential ready intent is not bounded.");
-        var request = supplied.Reservation;
+        var request = supplied.Reservation.FreezeInitialName();
         var objects = supplied.Objects.ToArray();
         var proof = supplied.OwnerProof with
         {
@@ -282,7 +301,7 @@ internal sealed class V8SequentialStagingService(AppDbContext db, IStorageProvid
         };
         var stable = supplied with
         {
-            Objects = objects, OwnerProof = proof, EncryptedMetadata = supplied.EncryptedMetadata.ToArray(),
+            Reservation = request, Objects = objects, OwnerProof = proof, EncryptedMetadata = supplied.EncryptedMetadata.ToArray(),
             Dek = supplied.Dek with { EncodedEnvelope = supplied.Dek.EncodedEnvelope.ToArray() }
         };
         if (!V8FileDekRecords.MatchesForStorage(stable.Dek, bounds.File) || proof.Scope != request.Target
@@ -375,6 +394,9 @@ internal sealed class V8SequentialStagingService(AppDbContext db, IStorageProvid
     private async Task LockCurrentAsync(V8SequentialReservation request, CancellationToken ct)
     {
         var file = request.Target.File;
+        if (request.InitialName is not null && (!enableNamedInitial || enableSecondNamedReplacement || enableBoundedNamedHistory
+                || Policy.MaxInitialNamedRoots != MaxReservationsPerVolume || request.InitialName.OwnerId != owner))
+            throw new InvalidDataException("The named initial sequential writer is not enabled.");
         var descriptors = new V8FileDescriptorStore(db);
         if (await descriptors.LockCatalogAuthorityAsync(file.DeploymentId, file.VolumeId, file.KeyEpoch, owner, ct)
             != V8DescriptorWriteResult.Written || await V8RootUnlinkVisibility.ExistsAsync(db, file, ct)
@@ -384,6 +406,8 @@ internal sealed class V8SequentialStagingService(AppDbContext db, IStorageProvid
             throw new InvalidDataException("The current private V8 file authority does not permit staging.");
         if (request.PreviousGeneration == 0)
         {
+            if (request.InitialName is null && await V8SequentialInitialNameBinding.HasPendingAsync(db, file.DeploymentId, file.VolumeId, ct))
+                throw new InvalidDataException("A signed initial sequential name is pending in this volume.");
             if (await db.Set<V8FileDescriptorRecord>().AsNoTracking().AnyAsync(r =>
                     r.DeploymentId == file.DeploymentId && r.VolumeId == file.VolumeId && r.FileId == file.FileId, ct))
                 throw new InvalidDataException("The target already exists.");
@@ -424,7 +448,7 @@ internal sealed class V8SequentialStagingService(AppDbContext db, IStorageProvid
         var bounds = Shape(request);
         if (row is null || row.AbandonedCatalogRevision is not null || row.AbandonedPriorRevision is not null || row.OwnerId != owner || row.FormatVersion != 1 || row.KeyEpoch != bounds.File.KeyEpoch
             || row.ExpectedGeneration != request.PreviousGeneration || row.ExpectedPlaintextLength != request.Length
-            || row.ReservedCiphertextBytes != bounds.Reserved)
+            || row.ReservedCiphertextBytes != bounds.Reserved || !V8SequentialInitialNameBinding.Matches(row, request))
             throw new InvalidDataException("The exact immutable sequential reservation does not match.");
     }
 
@@ -437,7 +461,7 @@ internal sealed class V8SequentialStagingService(AppDbContext db, IStorageProvid
         if (r is not { Target: { ContentGeneration: > 0, File: { } file } } || file.DeploymentId == Guid.Empty
             || file.VolumeId == Guid.Empty || file.FileId == Guid.Empty || file.KeyEpoch < 1 || r.SaveId == Guid.Empty
             || r.Length is < 0 or > V8SequentialSavePreparation.MaxSupportedPlainLength
-            || r.PlainChunkBytes != V8SequentialSavePreparation.PlainChunkLimit)
+            || r.PlainChunkBytes != V8SequentialSavePreparation.PlainChunkLimit || !r.HasValidInitialNameShape)
             throw new InvalidDataException("Invalid private sequential reservation.");
         int count = (int)Math.Max(1, (r.Length + r.PlainChunkBytes - 1) / r.PlainChunkBytes);
         return (file, count, r.Length + count * E2eeCrypto.ChunkOverhead + E2eeCrypto.SaltSize);

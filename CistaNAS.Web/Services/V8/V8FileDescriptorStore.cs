@@ -191,6 +191,8 @@ internal sealed class V8FileDescriptorStore(AppDbContext db)
         var authority = await LockAuthorityAsync(scope, authenticatedOwner, ct);
         if (authority != V8DescriptorWriteResult.Written) return authority;
         var current = OwnedAuthority(scope, authenticatedOwner).Where(v => v.KeyEpoch == scope.KeyEpoch);
+        if (expectedGeneration == 0 && await V8SequentialInitialNameBinding.HasPendingAsync(db, scope.DeploymentId, scope.VolumeId, ct))
+            return V8DescriptorWriteResult.Conflict;
 
         V8StagedObjectManifest? committedManifest = null;
         if (admitted is not null)
@@ -362,6 +364,7 @@ internal sealed class V8FileDescriptorStore(AppDbContext db)
             authenticatedOwner, ct);
         if (authority != V8DescriptorWriteResult.Written) return authority;
         return await V8RootUnlinkVisibility.ExistsAsync(db, scope, ct)
+            || await V8SequentialInitialNameBinding.HasPendingAsync(db, scope.DeploymentId, scope.VolumeId, ct)
             || await V8DeltaCommittedStore.UncompletedOverlay(db, scope).AnyAsync(ct)
             || await V8DeltaCommittedStore.RetainedDrafts(db, scope).AnyAsync(ct)
             || await V8DeltaCommittedStore.RetainedAdmissions(db, scope).AnyAsync(r => !r.Committed, ct)

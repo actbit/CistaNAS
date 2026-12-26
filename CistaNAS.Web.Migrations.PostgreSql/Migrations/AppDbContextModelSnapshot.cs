@@ -1171,6 +1171,10 @@ namespace CistaNAS.Web.Migrations.PostgreSql.Migrations
                     b.Property<int>("FormatVersion")
                         .HasColumnType("integer");
 
+                    b.Property<byte[]>("InitialAuthenticatedName")
+                        .HasMaxLength(8192)
+                        .HasColumnType("bytea");
+
                     b.Property<int>("KeyEpoch")
                         .HasColumnType("integer");
 

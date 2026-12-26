@@ -25,7 +25,7 @@ internal sealed class V8SequentialCommittedReadService(AppDbContext db)
     internal async Task<V8SequentialCommitIntent?> DescribeNamedOwnForAccountAsync(V8PinnedReadScope expected,
         string authenticatedOwner, CancellationToken ct = default)
     {
-        if (expected is not { ContentGeneration: >= 2, File: { } file }
+        if (expected is not { ContentGeneration: >= 1, File: { } file }
             || db.Database.CurrentTransaction is not null || db.ChangeTracker.HasChanges()
             || string.IsNullOrWhiteSpace(authenticatedOwner) || authenticatedOwner.Length > 256)
             return null;
@@ -55,7 +55,7 @@ internal sealed class V8SequentialCommittedReadService(AppDbContext db)
     internal static async Task<V8SequentialCommitIntent?> ReadNamedUnderSnapshotAsync(AppDbContext db,
         V8PinnedReadScope expected, string authenticatedOwner, CancellationToken ct)
     {
-        if (db.Database.CurrentTransaction is null || expected is not { ContentGeneration: >= 2, File: { } file }
+        if (db.Database.CurrentTransaction is null || expected is not { ContentGeneration: >= 1, File: { } file }
             || string.IsNullOrWhiteSpace(authenticatedOwner) || authenticatedOwner.Length > 256) return null;
         var row = await db.Set<V8FileDescriptorRecord>().AsNoTracking().SingleOrDefaultAsync(f =>
             f.DeploymentId == file.DeploymentId && f.VolumeId == file.VolumeId && f.FileId == file.FileId
@@ -80,7 +80,7 @@ internal sealed class V8SequentialCommittedReadService(AppDbContext db)
     private async Task<V8SequentialCommitIntent?> DescribeCoreAsync(V8PinnedReadScope expected,
         V8SlotSignerPin independentlyPinnedOwner, bool named, CancellationToken ct)
     {
-        if (expected is not { ContentGeneration: >= 2, File: { } file }
+        if (expected is not { ContentGeneration: >= 1, File: { } file } || !named && expected.ContentGeneration == 1
             || db.ChangeTracker.HasChanges() || db.Database.CurrentTransaction is not null)
             return null;
         string owner = independentlyPinnedOwner.UserId;
@@ -131,9 +131,15 @@ internal sealed class V8SequentialCommittedReadService(AppDbContext db)
             return null;
         var ready = await V8SequentialCommitBinding.FindAdmissionAsync(db, file, save, ct);
         if (ready is null) return null;
-        var r = new V8SequentialReservation(expected, save, ready.ExpectedPlaintextLength, V8SequentialSavePreparation.PlainChunkLimit);
-        if (ready.ReadyCommitSha256 is not { Length: 32 } readyDigest
-            || initial is not null && (!await V8SequentialNamedLineage.VerifyRetainedThroughAsync(
+        bool streamingInitial = V8SequentialMarker.IsNamedInitial(row.ObjectManifest);
+        var reservedName = V8SequentialInitialNameBinding.Decode(ready.InitialAuthenticatedName);
+        if (streamingInitial != (reservedName is not null) || streamingInitial != (ready.InitialAuthenticatedName is not null)) return null;
+        var r = new V8SequentialReservation(expected, save, ready.ExpectedPlaintextLength, V8SequentialSavePreparation.PlainChunkLimit, reservedName);
+        if (!r.HasValidInitialNameShape || streamingInitial && (initial is null || initial.SaveId != save
+                || !V8NamespaceRecords.Verify(reservedName!.Mutation, pin, card, reservedName)
+                || !CryptographicOperations.FixedTimeEquals(initial.Sha256, V8AtomicNamedCreate.Digest(reservedName)))
+            || ready.ReadyCommitSha256 is not { Length: 32 } readyDigest
+            || initial is not null && (!streamingInitial && !await V8SequentialNamedLineage.VerifyRetainedThroughAsync(
                     db, file, initial, pin.UserId, r.PreviousGeneration, ct)
                 || await V8SequentialNamedLineage.VerifyInitialAsync(db, file, initial, card, ct, allowFirstRenameAtGeneration: generation,
                     allowTerminalUnlinkAtGeneration: allowTerminalUnlink ? generation : null) is null)

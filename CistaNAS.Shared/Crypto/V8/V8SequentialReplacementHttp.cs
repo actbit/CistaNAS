@@ -11,6 +11,9 @@ public static class V8SequentialReplacementHttp
 {
     public const string Route = "/api/v8/private/sequential-v1";
     public const string NamedCapabilityVersion = "private-sequential-named-v1";
+    internal const string InitialRoute = "/api/v8/private/sequential-initial-v1";
+    internal const string InitialCapabilityVersion = "private-sequential-named-initial-v1";
+    internal static string InitialPath(V8FileDekContext file) => InitialRoute + $"/volumes/{file.VolumeId:D}/files/{file.FileId:D}";
     public const int MaxPrivatePlainLength = V8SequentialSavePreparation.MaxPlainLength;
     public const long MaxSupportedPlainLength = V8SequentialSavePreparation.MaxSupportedPlainLength;
 
@@ -29,7 +32,21 @@ public static class V8SequentialReplacementHttp
             communicationPassphrase, signingSalt, signingVersion, new Transport(send), ct, maxPlainLength).ConfigureAwait(false)).Published;
     }
 
-    private sealed class Transport(Func<HttpRequestMessage, CancellationToken, Task<HttpResponseMessage>> send)
+    internal static async Task<V8PinnedReadScope> CreateNamedInitialAsync(V8SequentialReservation reservation,
+        Stream plaintext, byte[] groupKey, V8SlotSignerPin pinnedOwner, ReadOnlyMemory<byte> communicationPassphrase,
+        ReadOnlyMemory<byte> signingSalt, int signingVersion,
+        Func<HttpRequestMessage, CancellationToken, Task<HttpResponseMessage>> send, CancellationToken ct = default,
+        long maxPlainLength = MaxPrivatePlainLength)
+    {
+        ArgumentNullException.ThrowIfNull(send);
+        if (reservation.Target.ContentGeneration != 1 || reservation.InitialName is null || !reservation.HasValidInitialNameShape)
+            throw new ArgumentException("An exact signed named G1 sequential reservation is required.");
+        return (await V8SequentialSavePreparation.SaveAsync(reservation, plaintext, groupKey, pinnedOwner,
+            communicationPassphrase, signingSalt, signingVersion,
+            new Transport(send, InitialPath(reservation.Target.File)), ct, maxPlainLength).ConfigureAwait(false)).Published;
+    }
+
+    private sealed class Transport(Func<HttpRequestMessage, CancellationToken, Task<HttpResponseMessage>> send, string route = Route)
         : IV8SequentialSaveTransport
     {
         public async Task BeginAsync(V8SequentialReservation request, CancellationToken ct)
@@ -41,7 +58,7 @@ public static class V8SequentialReplacementHttp
         public async Task<V8SequentialStageReceipt> StageAsync(V8SequentialReservation request, V8SequentialObject item,
             ReadOnlyMemory<byte> ciphertext, CancellationToken ct)
         {
-            using var post = new HttpRequestMessage(HttpMethod.Post, Route + $"/stage/{request.SaveId:N}/{item.Ordinal}");
+            using var post = new HttpRequestMessage(HttpMethod.Post, route + $"/stage/{request.SaveId:N}/{item.Ordinal}");
             post.Content = new ReadOnlyMemoryContent(ciphertext);
             post.Content.Headers.ContentType = new("application/octet-stream");
             post.Headers.Add("X-Sequential-Cipher-Sha256", item.CiphertextSha256);
@@ -64,7 +81,7 @@ public static class V8SequentialReplacementHttp
             byte[] wire = JsonSerializer.SerializeToUtf8Bytes(value, new JsonSerializerOptions(JsonSerializerDefaults.Web));
             using var body = new ByteArrayContent(wire);
             body.Headers.ContentType = new("application/json");
-            using var request = new HttpRequestMessage(HttpMethod.Post, Route + path) { Content = body };
+            using var request = new HttpRequestMessage(HttpMethod.Post, route + path) { Content = body };
             return await send(request, ct);
         }
 

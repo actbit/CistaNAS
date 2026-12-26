@@ -74,6 +74,8 @@ internal sealed class V8DurableUploadAdmission
         RequireStandalone();
         await using var transaction = await _db.Database.BeginTransactionAsync(ct);
         if (!await LockCanonicalAuthorityAsync(plan.Scope, owner, ct)) return V8AdmissionResult.Denied;
+        if (plan.ExpectedGeneration == 0 && await V8SequentialInitialNameBinding.HasPendingAsync(_db, plan.Scope.DeploymentId, plan.Scope.VolumeId, ct))
+            return V8AdmissionResult.Conflict;
         if (plan.OwnerProof is not null && !await V8AtomicOwnerProof.VerifyAsync(_db, plan, owner, ct))
             return V8AdmissionResult.Invalid;
         if (plan.NamespaceRecord is not null)

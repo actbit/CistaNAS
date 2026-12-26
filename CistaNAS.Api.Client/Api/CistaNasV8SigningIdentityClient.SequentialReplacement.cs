@@ -86,4 +86,49 @@ public sealed partial class CistaNasV8SigningIdentityClient
                 return await _http.SendAsync(message, HttpCompletionOption.ResponseHeadersRead, requestCt).ConfigureAwait(false);
             }, linked.Token, maxLength).ConfigureAwait(false);
     }
+    // A separate opt-in known-length G1 creator, with an explicitly selected
+    // volume, file identity, and independently pinned owner signed filename.
+    internal async Task<V8PinnedReadScope> CreatePrivateNamedSequentialInitialAsync(V8OwnerVolumesSession login,
+        V8OwnOwnerVolume volume, V8AuthenticatedNamespaceRecord name, V8ContactIdentityCard pinnedCard,
+        long length, Stream plaintext, byte[] groupKey, ReadOnlyMemory<byte> communicationPassphrase,
+        CancellationToken loginLifetime, CancellationToken ct = default)
+    {
+        RequireOwnerVolumesSession(login);
+        var expected = GetExpectedOwnerScope(login, volume.Scope.VolumeId);
+        if (!IsNumericLoopbackSession || !loginLifetime.CanBeCanceled || volume.Scope != expected
+            || name.Mutation is not { FileId: { } id, ContentGeneration: 1, NodeRevision: 1 } m
+            || m.DeploymentId != expected.DeploymentId || m.VolumeId != expected.VolumeId || m.KeyEpoch != expected.KeyEpoch
+            || !V8NamespaceRecords.Verify(m, login.Pin, pinnedCard, name))
+            throw new ArgumentException("The named initial stream requires a private exact owner volume and signed filename.");
+        var reservation = new V8SequentialReservation(new(new(m.DeploymentId, m.VolumeId, id, m.KeyEpoch), 1), m.OperationId,
+            length, V8SequentialSavePreparation.PlainChunkLimit, name);
+        if (!reservation.HasValidInitialNameShape) throw new ArgumentException("Invalid named initial stream coordinates.");
+        string prefix = V8SequentialReplacementHttp.InitialPath(reservation.Target.File);
+        using var linked = CancellationTokenSource.CreateLinkedTokenSource(ct, loginLifetime);
+        using var deadline = ReceiverDeadline(linked.Token);
+        using var probe = CreateRequest(HttpMethod.Get, prefix + $"/capability?volume={m.VolumeId:D}");
+        using var response = await _http.SendAsync(probe, HttpCompletionOption.ResponseHeadersRead, deadline.Token);
+        if (response.StatusCode != HttpStatusCode.OK || response.Headers.CacheControl?.NoStore != true)
+            throw new InvalidDataException("The exact named initial streaming capability is unavailable.");
+        var capability = await ReadReceiverJsonAsync<V8PrivateSequentialCapability>(response, 4096, deadline.Token);
+        if (capability.Protocol != V8SequentialReplacementHttp.InitialCapabilityVersion || capability.Target != reservation.Target
+            || capability.MaxPlainLength is <= 0 or > V8SequentialReplacementHttp.MaxSupportedPlainLength || length > capability.MaxPlainLength)
+            throw new InvalidDataException("The initial streaming capability does not match the exact new file.");
+        return await V8SequentialReplacementHttp.CreateNamedInitialAsync(reservation, plaintext, groupKey, login.Pin,
+            communicationPassphrase, login.SigningSalt, login.SigningDerivationVersion,
+            async (message, requestCt) =>
+            {
+                linked.Token.ThrowIfCancellationRequested();
+                RequireOwnerVolumesSession(login);
+                var uri = message.RequestUri ?? throw new InvalidDataException("Missing initial streaming endpoint.");
+                if (uri.IsAbsoluteUri || !uri.OriginalString.StartsWith(prefix + "/", StringComparison.Ordinal))
+                    throw new InvalidDataException("The initial streaming transport cannot leave its exact API scope.");
+                using var authorized = CreateRequest(message.Method, uri.OriginalString);
+                message.RequestUri = authorized.RequestUri;
+                message.Headers.Authorization = authorized.Headers.Authorization;
+                message.Headers.CacheControl = authorized.Headers.CacheControl;
+                foreach (var format in authorized.Headers.Accept) message.Headers.Accept.Add(format);
+                return await _http.SendAsync(message, HttpCompletionOption.ResponseHeadersRead, requestCt);
+            }, linked.Token, capability.MaxPlainLength);
+    }
 }

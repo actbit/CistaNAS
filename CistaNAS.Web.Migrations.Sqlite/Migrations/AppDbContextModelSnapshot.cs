@@ -1161,6 +1161,10 @@ namespace CistaNAS.Web.Migrations.Sqlite.Migrations
                     b.Property<int>("FormatVersion")
                         .HasColumnType("INTEGER");
 
+                    b.Property<byte[]>("InitialAuthenticatedName")
+                        .HasMaxLength(8192)
+                        .HasColumnType("BLOB");
+
                     b.Property<int>("KeyEpoch")
                         .HasColumnType("INTEGER");
 

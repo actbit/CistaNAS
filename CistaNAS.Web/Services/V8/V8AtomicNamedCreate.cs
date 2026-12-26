@@ -34,13 +34,25 @@ internal static class V8AtomicNamedCreate
     {
         if (!IsBound(plan, owner) || plan.NamespaceRecord is not { Mutation: var m } record)
             return V8DescriptorWriteResult.Invalid;
+        if (await V8SequentialInitialNameBinding.HasPendingAsync(db, m.DeploymentId, m.VolumeId, ct))
+            return V8DescriptorWriteResult.Conflict;
+        return await CheckExactNameAsync(db, record, owner, plan.NameParentDepth, ct);
+    }
+
+    // Also used before the initial sequential file proof exists: independently
+    // verify enrollment, exact signed name, live parent and namespace collision.
+    internal static async Task<V8DescriptorWriteResult> CheckExactNameAsync(AppDbContext db,
+        V8AuthenticatedNamespaceRecord record, string owner, int? parentDepth, CancellationToken ct)
+    {
+        var m = record.Mutation;
         var identity = await db.V8SigningIdentities.AsNoTracking().SingleOrDefaultAsync(
             x => x.DeploymentId == m.DeploymentId && x.UserId == owner, ct);
         if (identity is null) return V8DescriptorWriteResult.Invalid;
         var card = new V8ContactIdentityCard(identity.DeploymentId, identity.UserId,
             identity.SigningPublicKey, identity.Fingerprint);
-        // File proof already verified the enrollment in this same transaction.
-        if (!V8NamespaceRecords.Verify(m, new(owner, identity.Fingerprint), card, record))
+        if (!V8IdentityEnrollmentProof.Verify(new(card, identity.DerivationVersion, identity.Salt,
+                identity.EnrollmentSignature), m.DeploymentId, owner)
+            || !V8NamespaceRecords.Verify(m, new(owner, identity.Fingerprint), card, record))
             return V8DescriptorWriteResult.Invalid;
 
         var names = db.Set<V8NamespaceNodeRecord>().AsNoTracking()
@@ -48,7 +60,7 @@ internal static class V8AtomicNamedCreate
         // No namespace epoch migration yet; mixing epochs would bypass sibling token uniqueness.
         if (await names.AnyAsync(n => n.KeyEpoch != m.KeyEpoch, ct))
             return V8DescriptorWriteResult.Conflict;
-        if (plan.NameParentDepth == AnyParentDepth)
+        if (parentDepth == AnyParentDepth)
         {
             if (!await V8DirectoryParentChain.VerifyAsync(db, m, card, ct)) return V8DescriptorWriteResult.Conflict;
         }
@@ -60,7 +72,7 @@ internal static class V8AtomicNamedCreate
                 || Unpack(row, owner) is not { Mutation: { ContentGeneration: 0 } dir } directory
                 || !V8NamespaceRecords.Verify(dir, new(owner, card.Fingerprint), card, directory))
                 return V8DescriptorWriteResult.Conflict;
-            if (plan.NameParentDepth == 2)
+            if (parentDepth == 2)
             {
                 if (dir.ParentNodeId is not { } ancestor || dir.OperationId != dir.NodeId)
                     return V8DescriptorWriteResult.Conflict;

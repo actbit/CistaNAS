@@ -1,13 +1,27 @@
 using System.Security.Cryptography;
 using System.Text.Json;
+using System.Text.Json.Serialization;
 
 namespace CistaNAS.Shared.Crypto.V8;
 
 // Draft contracts for a separately gated sequential save protocol. This is not a
 // mapped API and does not relax or call the existing four-object writer.
-internal sealed record V8SequentialReservation(V8PinnedReadScope Target, Guid SaveId, long Length, int PlainChunkBytes)
+internal sealed record V8SequentialReservation(V8PinnedReadScope Target, Guid SaveId, long Length, int PlainChunkBytes,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] V8AuthenticatedNamespaceRecord? InitialName = null)
 {
     internal long PreviousGeneration => Target.ContentGeneration - 1;
+
+    internal bool HasValidInitialNameShape => InitialName is null || (Target is { ContentGeneration: 1, File: { } file }
+        && InitialName is { Mutation: { } m, Signature.Length: V8SlotSignatures.SignatureLength,
+            EncryptedName.Length: > 60 and <= 315, NameLookupToken.Length: 64 }
+        && m.DeploymentId == file.DeploymentId && m.VolumeId == file.VolumeId && m.KeyEpoch == file.KeyEpoch
+        && m.FileId == file.FileId && m.NodeId != Guid.Empty && m.ContentGeneration == 1 && m.NodeRevision == 1
+        && m.OperationId == SaveId && !m.IsReplacement && m.PreviousNameSha256 is null);
+
+    internal V8SequentialReservation FreezeInitialName() => InitialName is null ? this : this with
+    {
+        InitialName = InitialName with { EncryptedName = InitialName.EncryptedName.ToArray(), Signature = InitialName.Signature.ToArray() }
+    };
 }
 
 internal sealed record V8SequentialObject(int Ordinal, int CiphertextLength, string CiphertextSha256);
@@ -81,11 +95,13 @@ internal static class V8SequentialSavePreparation
         if (reservation.Target is not { ContentGeneration: > 0, File: { } scope }
             || reservation.SaveId == Guid.Empty || scope.DeploymentId == Guid.Empty
             || scope.VolumeId == Guid.Empty || scope.FileId == Guid.Empty || scope.KeyEpoch < 1
+            || !reservation.HasValidInitialNameShape || reservation.InitialName is { } n && n.OwnerId != owner.UserId
             || reservation.PlainChunkBytes != PlainChunkLimit || maxPlainLength is <= 0 or > MaxSupportedPlainLength
             || reservation.Length < 0 || reservation.Length > maxPlainLength
             || !plaintext.CanRead || groupKey is not { Length: 32 }
             || communicationPassphrase.Length is < 1 or > 4096)
             throw new ArgumentException("One exact bounded named-free sequential V8 reservation is required.");
+        reservation = reservation.FreezeInitialName();
         ct.ThrowIfCancellationRequested();
         await RetryOnceAsync(async () =>
         {
