@@ -81,7 +81,7 @@ public sealed partial class CistaNasV8SigningIdentityClient
                 using var linked = CancellationTokenSource.CreateLinkedTokenSource(loginLifetime, token);
                 using var deadline = ReceiverDeadline(linked.Token);
                 RequireOwnerVolumesSession(login);
-                using var request = CreateRequest(HttpMethod.Get, (capability.ResolvedScope ? V8PrivateDifferentialHttp.ResolvedRoute : V8PrivateDifferentialHttp.Route) + prefix + OverlayPath(d));
+                using var request = CreateRequest(HttpMethod.Get, (capability.ResolvedScope ? ResolvedDifferentialWriterRoute : V8PrivateDifferentialHttp.Route) + prefix + OverlayPath(d));
                 request.Headers.Add(V8PrivateDifferentialHttp.HashHeader, d.CiphertextSha256);
                 using var response = await _http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, deadline.Token);
                 if (response.StatusCode != HttpStatusCode.OK || response.Headers.CacheControl?.NoStore != true

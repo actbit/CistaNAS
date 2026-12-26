@@ -48,11 +48,22 @@ internal static class V8PrivateDifferentialEndpoints
             true, writerDrain, writeLimits, volumeScoped: true, resolved: true);
     }
 
-    private static void Map(IEndpointRouteBuilder app, V8FileDekContext configured, V8SlotSignerPin? pin,
-        Func<AppDbContext> open, IStorageProvider objects, bool explicitlyEnabled,
-        V8SequentialWriterDrain? writerDrain, V8DeltaWriteLimits? writeLimits, bool volumeScoped, bool resolved = false)
+    internal static void MapNormalResolvedDifferentialReplacement(this IEndpointRouteBuilder app,
+        Guid deploymentId, Func<AppDbContext> open, IStorageProvider objects, bool explicitlyEnabled,
+        V8SequentialWriterDrain writerDrain, V8DeltaWriteLimits? writeLimits = null)
     {
         if (!explicitlyEnabled) return;
+        ArgumentNullException.ThrowIfNull(writerDrain);
+        Map(app, new(deploymentId, Guid.Empty, Guid.Empty, 1), null, open, objects,
+            true, writerDrain, writeLimits, volumeScoped: true, resolved: true, normalTransport: true);
+    }
+
+    private static void Map(IEndpointRouteBuilder app, V8FileDekContext configured, V8SlotSignerPin? pin,
+        Func<AppDbContext> open, IStorageProvider objects, bool explicitlyEnabled,
+        V8SequentialWriterDrain? writerDrain, V8DeltaWriteLimits? writeLimits, bool volumeScoped, bool resolved = false, bool normalTransport = false)
+    {
+        if (!explicitlyEnabled) return;
+        if (normalTransport && !resolved) throw new ArgumentException("Normal transport requires a resolved owner scope.");
         if (configured.DeploymentId == Guid.Empty || configured.KeyEpoch < 1 || !objects.SupportsImmutableCreate
             || resolved && (!volumeScoped || pin is not null)
             || !resolved && (configured.VolumeId == Guid.Empty || !volumeScoped && configured.FileId == Guid.Empty
@@ -60,14 +71,15 @@ internal static class V8PrivateDifferentialEndpoints
             throw new ArgumentException("An exact private immutable owner-file capability is required.");
         var policy = writeLimits ?? V8DeltaWriteLimits.Default;
         var drain = V8OwnerWriteLifecycle.Bind(app, writerDrain);
-        var root = app.MapGroup(resolved ? V8PrivateDifferentialHttp.ResolvedRoute + V8SequentialReplacementHttp.ResolvedVolumeRoutePattern
+        var root = app.MapGroup(resolved ? (normalTransport ? V8PrivateDifferentialHttp.NormalResolvedRoute : V8PrivateDifferentialHttp.ResolvedRoute) + V8SequentialReplacementHttp.ResolvedVolumeRoutePattern
             : V8PrivateDifferentialHttp.Route)
             .RequireAuthorization(new AuthorizeAttribute { AuthenticationSchemes = JwtBearerDefaults.AuthenticationScheme });
+        if (normalTransport) root.RequireRateLimiting("v8-transfer");
         root.AddEndpointFilter(async (context, next) =>
         {
             var http = context.HttpContext;
             http.Response.Headers.CacheControl = "no-store";
-            if (!http.Request.IsHttps || !IPAddress.IsLoopback(http.Connection.RemoteIpAddress ?? IPAddress.None))
+            if (!http.Request.IsHttps || !normalTransport && !IPAddress.IsLoopback(http.Connection.RemoteIpAddress ?? IPAddress.None))
                 return Results.NotFound();
             if (resolved)
             {
@@ -100,7 +112,7 @@ internal static class V8PrivateDifferentialEndpoints
                     && v.KeyEpoch == scope.KeyEpoch && v.ProtocolVersion == 8
                     && v.OwnerId == owner && !v.IsRetired, ct))
                     return Results.NotFound();
-                return Results.Ok(new V8PrivateDifferentialVolumeCapability(resolved ? V8PrivateDifferentialHttp.ResolvedVolumeCapabilityVersion
+                return Results.Ok(new V8PrivateDifferentialVolumeCapability(normalTransport ? V8PrivateDifferentialHttp.NormalResolvedVolumeCapabilityVersion : resolved ? V8PrivateDifferentialHttp.ResolvedVolumeCapabilityVersion
                     : V8PrivateDifferentialHttp.VolumeCapabilityVersion, new(scope.DeploymentId, scope.VolumeId, owner, 8, scope.KeyEpoch)));
             });
         }
@@ -140,7 +152,7 @@ internal static class V8PrivateDifferentialEndpoints
             if (length is null || length < 0 || length > maxLength) return Results.NotFound();
             var target = new V8PinnedReadScope(file, row.Generation + 1);
             return version >= 2
-                ? Results.Ok(new V8PrivateDifferentialCapability(resolved ? V8PrivateDifferentialHttp.ResolvedChangedCapabilityVersion
+                ? Results.Ok(new V8PrivateDifferentialCapability(normalTransport ? V8PrivateDifferentialHttp.NormalResolvedChangedCapabilityVersion : resolved ? V8PrivateDifferentialHttp.ResolvedChangedCapabilityVersion
                     : version == 3 ? V8PrivateDifferentialHttp.ChangedCapabilityVersion : V8PrivateDifferentialHttp.CapabilityVersion,
                     target, maxLength, policy.MaxOverlayCandidates, version == 3 ? policy.MaxChangedChunks : 0))
                 : Results.Ok(target);

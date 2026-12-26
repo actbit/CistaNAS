@@ -92,6 +92,19 @@ public sealed partial class CistaNasV8SigningIdentityClient
         ConfirmServingMode(response);
     }
 
+    internal async Task ConfirmNormalResolvedWriterModeAsync(V8OwnerVolumesSession owner, CancellationToken ct = default)
+    {
+        RequireOwnerVolumesSession(owner);
+        if (!IsVerifiedNormalWriterSession) throw new InvalidOperationException("Verified normal V8 writer mode was not advertised.");
+        using var deadline = ReceiverDeadline(ct);
+        using var request = CreateRequest(HttpMethod.Head, OwnerVolumesPath + "capability");
+        using var response = await _http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, deadline.Token);
+        if (response.StatusCode != HttpStatusCode.NoContent || !response.Headers.TryGetValues("X-CistaNAS-V8-Owner-Capability", out var values)
+            || !values.SequenceEqual(["owner-volumes-v1"], StringComparer.Ordinal))
+            throw new InvalidDataException("The exact normal owner writer capability is unavailable.");
+        ConfirmServingMode(response);
+    }
+
     /// <summary>Checks this login's public enrollment against the independently known
     /// deployment and self fingerprint. Never pin a fingerprint merely because GET returns it.</summary>
     public V8OwnerVolumesSession BindOwnerVolumes(V8OwnSigningIdentity state, Guid expectedDeploymentId,

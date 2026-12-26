@@ -47,7 +47,26 @@ public sealed partial class CistaNasV8SigningIdentityClient : IDisposable
     private const string NormalReadOnlyMode = "verified-normal-read-only-v1";
     private const string NormalLocalWriterMode = "verified-normal-local-writer-v1";
     internal bool IsVerifiedNormalLocalWriterSession => Volatile.Read(ref _servingMode) == 3;
-    internal bool IsNormalControlPlaneReadOnly => IsVerifiedNormalReadOnlySession || IsVerifiedNormalLocalWriterSession;
+    private const string NormalResolvedWriterMode = "verified-normal-writer-v1";
+    internal bool IsVerifiedNormalWriterSession => Volatile.Read(ref _servingMode) == 4;
+    internal bool IsNormalControlPlaneReadOnly => IsVerifiedNormalReadOnlySession || IsVerifiedNormalLocalWriterSession || IsVerifiedNormalWriterSession;
+    internal bool CanUseResolvedWriterTransport(bool resolvedScope) => IsVerifiedNormalWriterSession ? resolvedScope : IsNumericLoopbackSession;
+    private string ResolvedInitialWriterPath(V8FileDekContext file) => IsVerifiedNormalWriterSession
+        ? V8SequentialReplacementHttp.NormalResolvedInitialPath(file) : V8SequentialReplacementHttp.ResolvedInitialPath(file);
+    private string ResolvedContinuationWriterPath(V8FileDekContext file) => IsVerifiedNormalWriterSession
+        ? V8SequentialReplacementHttp.NormalResolvedContinuationPath(file) : V8SequentialReplacementHttp.ResolvedContinuationPath(file);
+    private string ResolvedDifferentialWriterRoute => IsVerifiedNormalWriterSession
+        ? V8PrivateDifferentialHttp.NormalResolvedRoute : V8PrivateDifferentialHttp.ResolvedRoute;
+    private string ResolvedInitialWriterProtocol => IsVerifiedNormalWriterSession
+        ? V8SequentialReplacementHttp.NormalResolvedInitialCapabilityVersion : V8SequentialReplacementHttp.ResolvedInitialCapabilityVersion;
+    private string ResolvedContinuationWriterProtocol => IsVerifiedNormalWriterSession
+        ? V8SequentialReplacementHttp.NormalResolvedContinuationCapabilityVersion : V8SequentialReplacementHttp.ResolvedContinuationCapabilityVersion;
+    private int ResolvedOverlayWriterProtocol => IsVerifiedNormalWriterSession
+        ? V8SequentialReplacementHttp.NormalResolvedInitialOverlayCapabilityVersion : V8SequentialReplacementHttp.ResolvedInitialOverlayCapabilityVersion;
+    private string ResolvedVolumeWriterProtocol => IsVerifiedNormalWriterSession
+        ? V8PrivateDifferentialHttp.NormalResolvedVolumeCapabilityVersion : V8PrivateDifferentialHttp.ResolvedVolumeCapabilityVersion;
+    private string ResolvedGeometryWriterProtocol => IsVerifiedNormalWriterSession
+        ? V8PrivateDifferentialHttp.NormalResolvedChangedCapabilityVersion : V8PrivateDifferentialHttp.ResolvedChangedCapabilityVersion;
 
 
     public CistaNasV8SigningIdentityClient(Uri origin, string accessToken) : this(origin, accessToken, null) { }
@@ -168,6 +187,7 @@ public sealed partial class CistaNasV8SigningIdentityClient : IDisposable
         {
             if (values.SequenceEqual([NormalReadOnlyMode], StringComparer.Ordinal)) mode = 1;
             else if (values.SequenceEqual([NormalLocalWriterMode], StringComparer.Ordinal) && IsNumericLoopbackSession) mode = 3;
+            else if (values.SequenceEqual([NormalResolvedWriterMode], StringComparer.Ordinal)) mode = 4;
             if (mode == 0 || response.Headers.CacheControl?.NoStore != true)
             {
                 Interlocked.Exchange(ref _servingMode, 2);
@@ -190,8 +210,10 @@ public sealed partial class CistaNasV8SigningIdentityClient : IDisposable
         if (servingMode == 2) throw new InvalidDataException("The V8 serving mode is no longer valid.");
         if (servingMode == 1 && method != HttpMethod.Get && method != HttpMethod.Head)
             throw new NotSupportedException("This V8 server is explicitly read-only.");
-        if (servingMode == 3 && method != HttpMethod.Get && method != HttpMethod.Head && !IsLocalWriterFileMutation(path))
-            throw new NotSupportedException("The local V8 writer permits only its explicitly scoped file mutations.");
+        if (servingMode == 4 && path.StartsWith("/api/v8/private/", StringComparison.Ordinal))
+            throw new NotSupportedException("The normal V8 writer cannot fall back to the private wire.");
+        if (servingMode is 3 or 4 && method != HttpMethod.Get && method != HttpMethod.Head && !IsScopedWriterFileMutation(path, servingMode == 4))
+            throw new NotSupportedException("The V8 writer permits only its explicitly scoped file mutations.");
         var endpoint = new Uri(_origin, path);
         if (!string.Equals(endpoint.GetLeftPart(UriPartial.Authority),
             _origin.GetLeftPart(UriPartial.Authority), StringComparison.OrdinalIgnoreCase)
@@ -204,13 +226,15 @@ public sealed partial class CistaNasV8SigningIdentityClient : IDisposable
         return request;
     }
 
-    private static bool IsLocalWriterFileMutation(string path)
+    private static bool IsScopedWriterFileMutation(string path, bool normal)
     {
         // The explicitly limited local writer has no enrollment, volume create,
         // receiver-slot/delivery, vault or old unsigned/fixed-file fallback.
         string route = path.Split('?', 2)[0];
-        if (new[] { V8SequentialReplacementHttp.ResolvedInitialRoute, V8SequentialReplacementHttp.ResolvedContinuationRoute,
-            V8PrivateDifferentialHttp.ResolvedRoute }.Any(prefix => route.StartsWith(prefix + "/deployments/", StringComparison.Ordinal))) return true;
+        string[] prefixes = normal ? [V8SequentialReplacementHttp.NormalResolvedInitialRoute,
+            V8SequentialReplacementHttp.NormalResolvedContinuationRoute, V8PrivateDifferentialHttp.NormalResolvedRoute]
+            : [V8SequentialReplacementHttp.ResolvedInitialRoute, V8SequentialReplacementHttp.ResolvedContinuationRoute, V8PrivateDifferentialHttp.ResolvedRoute];
+        if (prefixes.Any(prefix => route.StartsWith(prefix + "/deployments/", StringComparison.Ordinal))) return true;
         if (!route.StartsWith(OwnerVolumesPath, StringComparison.Ordinal)) return false;
         var parts = route[OwnerVolumesPath.Length..].Split('/');
         if (parts.Length < 3 || !Guid.TryParseExact(parts[0], "D", out var volume) || volume == Guid.Empty) return false;

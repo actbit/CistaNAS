@@ -45,6 +45,9 @@ internal static class V8PrivateDifferentialHttp
     internal static string FilePath(Guid fileId) => $"/files/{fileId:D}";
     internal const string Route = "/api/v8/private/differential-v1";
     internal const string ResolvedRoute = "/api/v8/private/resolved-differential-v1";
+    internal const string NormalResolvedRoute = "/api/v8/owner/resolved-differential-v1";
+    internal const string NormalResolvedVolumeCapabilityVersion = "owner-resolved-differential-volume-v1";
+    internal const string NormalResolvedChangedCapabilityVersion = "owner-resolved-differential-geometry-v3";
     internal const string ResolvedVolumeCapabilityVersion = "private-resolved-differential-volume-v1";
     internal const string ResolvedChangedCapabilityVersion = "private-resolved-differential-geometry-v3";
     internal static string ResolvedFilePrefix(V8FileDekContext file)

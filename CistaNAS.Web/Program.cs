@@ -101,7 +101,7 @@ await using var normalRead = normalWriter is null ? await V8NormalReadAdmission.
 await using var pairedOwner = normalWriter is null && normalRead is null
     ? await V8DedicatedOwnerPair.TryPrepareAsync(builder.Configuration, cista) : null;
 if (normalWriter is not null)
-    builder.WebHost.ConfigureKestrel(k => k.Listen(IPAddress.Loopback, normalWriter.Port,
+    builder.WebHost.ConfigureKestrel(k => k.Listen(normalWriter.Address, normalWriter.Port,
         listen => listen.UseHttps(normalWriter.CertificatePath, normalWriter.CertificatePassword)));
 if (pairedOwner is not null)
 {
@@ -297,6 +297,16 @@ builder.Services.AddRateLimiter(options =>
             QueueLimit = 128,
             QueueProcessingOrder = QueueProcessingOrder.OldestFirst,
         }));
+    // Isolated normal V8 writer uses a separate bounded transfer budget.
+    // Authentication runs first on that profile; anonymous traffic partitions by IP.
+    options.AddPolicy("v8-transfer", ctx => RateLimitPartition.GetTokenBucketLimiter(
+        ctx.User.Identity?.IsAuthenticated == true && !string.IsNullOrEmpty(ctx.User.Identity.Name)
+            ? "user:" + ctx.User.Identity.Name : "ip:" + (ctx.Connection.RemoteIpAddress?.ToString() ?? "unknown"),
+        _ => new TokenBucketRateLimiterOptions
+        {
+            TokenLimit = 128, TokensPerPeriod = 32, ReplenishmentPeriod = TimeSpan.FromMilliseconds(250),
+            AutoReplenishment = true, QueueLimit = 32, QueueProcessingOrder = QueueProcessingOrder.OldestFirst,
+        }));
     options.AddPolicy("v7-transfer", ctx => RateLimitPartition.GetTokenBucketLimiter(
         ctx.Connection.RemoteIpAddress?.ToString() ?? "unknown",
         _ => new TokenBucketRateLimiterOptions
@@ -416,7 +426,8 @@ if (normalRead is not null || normalWriter is not null)
     if (normalWriter is not null)
         app.Use(async (ctx, next) =>
         {
-            if (!ctx.Request.IsHttps || !IPAddress.IsLoopback(ctx.Connection.RemoteIpAddress ?? IPAddress.None))
+            if (!ctx.Request.IsHttps || !normalWriter.HostAllowed(ctx.Request.Host.Host)
+                || !normalWriter.IsNormalHttps && !IPAddress.IsLoopback(ctx.Connection.RemoteIpAddress ?? IPAddress.None))
             { ctx.Response.StatusCode = StatusCodes.Status404NotFound; return; }
             await next(ctx);
         });
@@ -424,8 +435,8 @@ if (normalRead is not null || normalWriter is not null)
     if (!app.Environment.IsDevelopment() && schemeMode == "https-redirect") app.UseHttpsRedirection();
     app.UseRouting();
     app.UseCors();
-    app.UseRateLimiter();
     app.UseAuthentication();
+    app.UseRateLimiter();
     app.UseAuthorization();
     var normalApi = app.MapGroup("/api/v1");
     ApiEndpoints.MapLogin(normalApi);
@@ -448,8 +459,10 @@ if (normalRead is not null || normalWriter is not null)
     IStorageProvider objects = normalWriter?.Storage ?? normalRead!.Storage;
     // A local writer can mutate files in existing independently pinned volumes;
     // enrollment, volume creation, receiver slots and delivery stay read-only.
-    app.MapV8SigningIdentity(deployment, readOnly: true, normalReadOnly: normalWriter is null, normalLocalWriter: normalWriter is not null);
-    app.MapV8OwnerVolumes(deployment, readOnly: true, normalReadOnly: normalWriter is null, normalLocalWriter: normalWriter is not null);
+    app.MapV8SigningIdentity(deployment, readOnly: true, normalReadOnly: normalWriter is null,
+        normalLocalWriter: normalWriter is { IsNormalHttps: false }, normalResolvedWriter: normalWriter is { IsNormalHttps: true });
+    app.MapV8OwnerVolumes(deployment, readOnly: true, normalReadOnly: normalWriter is null,
+        normalLocalWriter: normalWriter is { IsNormalHttps: false }, normalResolvedWriter: normalWriter is { IsNormalHttps: true });
     app.MapV8ReceiverSlots(deployment, readOnly: true);
     app.MapV8SlotDelivery(deployment, readOnly: true);
     app.MapV8NamespaceReads(deployment, objects);
@@ -473,8 +486,18 @@ if (normalRead is not null || normalWriter is not null)
         app.MapV8NamespaceFileUnlinks(deployment, drain);
         app.MapV8NamespaceFileReplacements(deployment, drain);
         app.MapV8DirectoryMutations(deployment, drain);
-        app.MapPrivateResolvedSequentialStreams(deployment, normalWriter.Open, objects, explicitlyEnabled: true, writerDrain: drain);
-        app.MapPrivateResolvedDifferentialReplacement(deployment, normalWriter.Open, objects, explicitlyEnabled: true, writerDrain: drain);
+        if (normalWriter.IsNormalHttps)
+        {
+            app.MapNormalResolvedSequentialStreams(deployment, normalWriter.Open, objects, explicitlyEnabled: true, writerDrain: drain,
+                writeLimits: V8NormalLocalWriteServing.SequentialLimits, initialOverlayLimits: V8NormalLocalWriteServing.InitialOverlayLimits);
+            app.MapNormalResolvedDifferentialReplacement(deployment, normalWriter.Open, objects, explicitlyEnabled: true, writerDrain: drain);
+        }
+        else
+        {
+            app.MapPrivateResolvedSequentialStreams(deployment, normalWriter.Open, objects, explicitlyEnabled: true, writerDrain: drain,
+                writeLimits: V8NormalLocalWriteServing.SequentialLimits, initialOverlayLimits: V8NormalLocalWriteServing.InitialOverlayLimits);
+            app.MapPrivateResolvedDifferentialReplacement(deployment, normalWriter.Open, objects, explicitlyEnabled: true, writerDrain: drain);
+        }
     }
     await app.RunAsync();
     if (normalWriter is not null)
