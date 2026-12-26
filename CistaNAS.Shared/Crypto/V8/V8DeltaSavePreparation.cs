@@ -9,6 +9,9 @@ namespace CistaNAS.Shared.Crypto.V8;
 /// the authenticated baseline. Not a normal wire or public writer yet.</summary>
 internal sealed record V8DeltaChunk(int Ordinal, int Revision, int CiphertextLength,
     string CiphertextSha256, bool Changed);
+// No per-chunk hashes are supplied at the capacity reservation step.
+internal sealed record V8DeltaDraftPlan(V8PinnedReadScope Target, Guid SaveId, Guid BaselineSaveId,
+    long Length, int ChunkBytes, IReadOnlyList<int> ChangedOrdinals, long ReservedCiphertextBytes);
 internal sealed record V8DeltaIntent(V8PinnedReadScope Target, Guid SaveId, Guid BaselineSaveId,
     long Length, int ChunkBytes, V8FileDekRecord Dek, byte[] EncryptedMetadata,
     V8ConferredFileProof OwnerProof, IReadOnlyList<V8DeltaChunk> Chunks);
@@ -38,12 +41,66 @@ internal static class V8DeltaSavePreparation
     internal static int BodyLength(long length, int ordinal)
         => PlainLength(length, ordinal) + E2eeCrypto.ChunkOverhead + (ordinal == 0 ? E2eeCrypto.SaltSize : 0);
 
+    internal static V8DeltaDraftPlan CreateDraftPlan(V8PinnedReadScope target, Guid baselineSaveId, Guid saveId,
+        long baselineLength, long length, IReadOnlyCollection<int> changedOrdinals)
+    {
+        ArgumentNullException.ThrowIfNull(changedOrdinals);
+        if (target is not { File: { } file } || target.ContentGeneration is < 3 or > MaxGeneration
+            || file.DeploymentId == Guid.Empty || file.VolumeId == Guid.Empty || file.FileId == Guid.Empty || file.KeyEpoch < 1
+            || baselineSaveId == Guid.Empty || saveId == Guid.Empty || saveId == baselineSaveId
+            || baselineLength is < 0 or > MaxLength || length is < 0 or > MaxLength
+            || changedOrdinals.Count > 16)
+            throw new InvalidDataException("Invalid bounded differential pre-admission geometry.");
+        var changed = changedOrdinals.ToHashSet();
+        int count = ChunkCount(length);
+        if (changed.Count != changedOrdinals.Count || changed.Any(x => x < 0 || x >= count)
+            || changed.Count > 16 || changed.Count == 0 && length == baselineLength)
+            throw new InvalidDataException("A bounded nonempty logical differential is required.");
+        long cost = changed.Sum(i => (long)BodyLength(length, i));
+        if (cost > MaxChangedCiphertextBytes) throw new InvalidDataException("Changed ciphertext exceeds the private bound.");
+        for (int ordinal = 0; ordinal < count; ordinal++)
+            if (!changed.Contains(ordinal) && (ordinal >= ChunkCount(baselineLength)
+                || PlainLength(length, ordinal) != PlainLength(baselineLength, ordinal)))
+                throw new InvalidDataException("A new or boundary-resized ordinal requires explicit changed plaintext.");
+        return new(target, saveId, baselineSaveId, length, ChunkBytes, Array.AsReadOnly(changed.Order().ToArray()), cost);
+    }
+
     internal static async Task<V8DeltaPreparedSave> PrepareAsync(V8AuthenticatedFileReadDescriptor baseline,
         Guid baselineSaveId, Guid saveId, long length, IReadOnlyCollection<int> changedOrdinals,
         Func<int, int, CancellationToken, ValueTask<byte[]>> readChangedPlaintext, byte[] groupKey,
         V8SlotSignerPin owner, ReadOnlyMemory<byte> communicationPassphrase, ReadOnlyMemory<byte> signingSalt,
         int signingVersion, CancellationToken ct = default)
     {
+        var bodies = new Dictionary<int, byte[]>();
+        try
+        {
+            var intent = await PrepareStreamingAsync(baseline, baselineSaveId, saveId, length, changedOrdinals,
+                readChangedPlaintext, (chunk, body, _) =>
+                {
+                    bodies.Add(chunk.Ordinal, body.ToArray());
+                    return ValueTask.CompletedTask;
+                }, groupKey, owner, communicationPassphrase, signingSalt, signingVersion, ct).ConfigureAwait(false);
+            return new(intent, new System.Collections.ObjectModel.ReadOnlyDictionary<int, byte[]>(bodies));
+        }
+        catch
+        {
+            foreach (var body in bodies.Values) CryptographicOperations.ZeroMemory(body);
+            throw;
+        }
+    }
+
+    // Finish each exact-body acknowledgement (including retries) before reading
+    // the next plaintext. An uncertain exhausted retry stops the draft; never
+    // re-encrypt under the same operation ID and a different fresh nonce.
+    internal static async Task<V8DeltaIntent> PrepareStreamingAsync(V8AuthenticatedFileReadDescriptor baseline,
+        Guid baselineSaveId, Guid saveId, long length, IReadOnlyCollection<int> changedOrdinals,
+        Func<int, int, CancellationToken, ValueTask<byte[]>> readChangedPlaintext,
+        Func<V8DeltaChunk, ReadOnlyMemory<byte>, CancellationToken, ValueTask> acknowledgeChangedCiphertext,
+        byte[] groupKey, V8SlotSignerPin owner, ReadOnlyMemory<byte> communicationPassphrase,
+        ReadOnlyMemory<byte> signingSalt, int signingVersion, CancellationToken ct = default,
+        Func<V8DeltaDraftPlan, CancellationToken, ValueTask>? reserve = null)
+    {
+        ArgumentNullException.ThrowIfNull(acknowledgeChangedCiphertext);
         ArgumentNullException.ThrowIfNull(baseline);
         ArgumentNullException.ThrowIfNull(changedOrdinals);
         ArgumentNullException.ThrowIfNull(readChangedPlaintext);
@@ -53,25 +110,25 @@ internal static class V8DeltaSavePreparation
             || length is < 0 or > MaxLength || baseline.Chunks.Count != ChunkCount(baseline.PlaintextLength)
             || baseline.Chunks.Where((r, i) => r.Ordinal != i || r.Revision < 0 || r.Revision > baseline.Scope.ContentGeneration - 2).Any())
             throw new ArgumentException("A bounded differential candidate requires an authenticated previous layout.");
-        var changed = changedOrdinals.ToHashSet();
-        int count = ChunkCount(length);
-        if (changed.Count != changedOrdinals.Count || changed.Any(x => x < 0 || x >= count)
-            || changed.Count > 16 || changed.Count == 0 && length == baseline.PlaintextLength)
-            throw new InvalidDataException("A bounded nonempty logical differential is required.");
-        long cost = changed.Sum(i => (long)BodyLength(length, i));
-        if (cost > MaxChangedCiphertextBytes) throw new InvalidDataException("Changed ciphertext exceeds the private RAM bound.");
-        for (int i = 0; i < count; i++)
-            if (!changed.Contains(i) && (i >= baseline.Chunks.Count
-                || PlainLength(length, i) != PlainLength(baseline.PlaintextLength, i)))
-                throw new InvalidDataException("A new or boundary-resized ordinal requires explicit changed plaintext.");
-
         var target = new V8PinnedReadScope(baseline.Scope.File, checked(baseline.Scope.ContentGeneration + 1));
+        var plan = CreateDraftPlan(target, baselineSaveId, saveId, baseline.PlaintextLength, length, changedOrdinals);
+        var changed = plan.ChangedOrdinals.ToHashSet();
+        int count = ChunkCount(length);
+        ct.ThrowIfCancellationRequested();
         byte[] salt = Convert.FromHexString(baseline.FileSaltHex);
         byte[] dek = V8FileDekRecords.Unwrap(baseline.FileDek, groupKey, target.File);
-        var bodies = new Dictionary<int, byte[]>();
-        bool transferred = false;
         try
         {
+            if (reserve is not null)
+            {
+                byte[] publicKey = V8CommunicationIdentity.DerivePublicKey(communicationPassphrase.Span,
+                    signingSalt.Span, signingVersion, target.File.DeploymentId, owner.UserId);
+                if (!string.Equals(V8SlotSignatures.GetFingerprint(publicKey), owner.Fingerprint, StringComparison.OrdinalIgnoreCase))
+                    throw new CryptographicException("The communication password does not match the enrolled owner.");
+                ct.ThrowIfCancellationRequested();
+                await reserve(plan, ct).ConfigureAwait(false);
+            }
+            ct.ThrowIfCancellationRequested();
             var chunks = new V8DeltaChunk[count];
             for (int ordinal = 0; ordinal < count; ordinal++)
             {
@@ -88,16 +145,25 @@ internal static class V8DeltaSavePreparation
                 int revision = RevisionForChange(target.ContentGeneration, ordinal < baseline.Chunks.Count);
                 int required = PlainLength(length, ordinal);
                 byte[] plain = await readChangedPlaintext(ordinal, required, ct).ConfigureAwait(false);
+                byte[] body;
                 try
                 {
                     if (plain.Length != required) throw new InvalidDataException("Changed plaintext length mismatch.");
-                    byte[] body = E2eeCrypto.EncryptChunk(plain, dek, ordinal, salt, ordinal == 0, revision,
+                    body = E2eeCrypto.EncryptChunk(plain, dek, ordinal, salt, ordinal == 0, revision,
                         algorithm: "chacha20-poly1305");
-                    bodies.Add(ordinal, body);
-                    chunks[ordinal] = new(ordinal, revision, body.Length, Convert.ToHexString(SHA256.HashData(body)), true);
                 }
                 finally { CryptographicOperations.ZeroMemory(plain); }
+                try
+                {
+                    var chunk = new V8DeltaChunk(ordinal, revision, body.Length, Convert.ToHexString(SHA256.HashData(body)), true);
+                    ct.ThrowIfCancellationRequested();
+                    await acknowledgeChangedCiphertext(chunk, body, ct).ConfigureAwait(false);
+                    ct.ThrowIfCancellationRequested();
+                    chunks[ordinal] = chunk;
+                }
+                finally { CryptographicOperations.ZeroMemory(body); }
             }
+            ct.ThrowIfCancellationRequested();
             var layout = V8ReadManifestCommitment.Create(target, length, ChunkBytes, baseline.FileSaltHex,
                 chunks.Select(c => new V8PinnedChunkMetadata(c.Ordinal, c.Revision, c.CiphertextSha256)).ToArray());
             byte[] clear = JsonSerializer.SerializeToUtf8Bytes(layout);
@@ -111,18 +177,14 @@ internal static class V8DeltaSavePreparation
             finally { CryptographicOperations.ZeroMemory(clear); }
             var proof = V8CommunicationIdentity.SignFileProof(communicationPassphrase.Span, signingSalt.Span,
                 signingVersion, target.File.DeploymentId, owner, target, metadata);
-            var intent = new V8DeltaIntent(target, saveId, baselineSaveId, length, ChunkBytes,
+            return new V8DeltaIntent(target, saveId, baselineSaveId, length, ChunkBytes,
                 baseline.FileDek with { EncodedEnvelope = baseline.FileDek.EncodedEnvelope.ToArray() }, metadata, proof,
                 Array.AsReadOnly(chunks));
-            var draft = new V8DeltaPreparedSave(intent, new System.Collections.ObjectModel.ReadOnlyDictionary<int, byte[]>(bodies));
-            transferred = true;
-            return draft;
         }
         finally
         {
             CryptographicOperations.ZeroMemory(dek);
             CryptographicOperations.ZeroMemory(salt);
-            if (!transferred) foreach (var body in bodies.Values) CryptographicOperations.ZeroMemory(body);
         }
     }
 }
