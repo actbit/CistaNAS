@@ -80,8 +80,16 @@ internal static class V8PairedSnapshotVerifier
         return VerifyCoreBoundaryAsync(db, storage, expected, independentlyPinnedOwner, staging, budget ?? V8PairVerificationBudget.Default, ct);
     }
 
+    // Prospective operator check only: no copying, no ordinary verifier bypass.
+    // The precise pending group must match the independently verified prior
+    // reference set, and all other normal checks still apply.
+    internal static Task<V8PairedSnapshotReport> VerifyProspectiveOverlayAbandonmentAsync(AppDbContext db,
+        IStorageProvider source, V8ExpectedSnapshot expected, V8SlotSignerPin pin,
+        V8OfflineOverlayAbandonment.Proposal proposal, CancellationToken ct, V8PairVerificationBudget? budget)
+        => VerifyCoreBoundaryAsync(db, source, expected, pin, null, budget ?? V8PairVerificationBudget.Default, ct, proposal);
+
     private static async Task<V8PairedSnapshotReport> VerifyCoreBoundaryAsync(AppDbContext db, IStorageProvider storage,
-        V8ExpectedSnapshot expected, V8SlotSignerPin? pinnedOwner, IStorageProvider? staging, V8PairVerificationBudget budget, CancellationToken ct)
+        V8ExpectedSnapshot expected, V8SlotSignerPin? pinnedOwner, IStorageProvider? staging, V8PairVerificationBudget budget, CancellationToken ct, V8OfflineOverlayAbandonment.Proposal? prospectiveOverlay = null)
     {
         ArgumentNullException.ThrowIfNull(db);
         ArgumentNullException.ThrowIfNull(storage);
@@ -97,7 +105,7 @@ internal static class V8PairedSnapshotVerifier
         timeout.CancelAfter(budget.PerVerificationTimeout);
         try
         {
-            return await VerifyCoreAsync(db, storage, expected, pinnedOwner, staging, budget, timeout.Token);
+            return await VerifyCoreAsync(db, storage, expected, pinnedOwner, staging, budget, timeout.Token, prospectiveOverlay);
         }
         catch (SnapshotRejection rejected)
         {
@@ -120,7 +128,7 @@ internal static class V8PairedSnapshotVerifier
     }
 
     private static async Task<V8PairedSnapshotReport> VerifyCoreAsync(AppDbContext db, IStorageProvider storage,
-        V8ExpectedSnapshot expected, V8SlotSignerPin? pinnedOwner, IStorageProvider? staging, V8PairVerificationBudget budget, CancellationToken ct)
+        V8ExpectedSnapshot expected, V8SlotSignerPin? pinnedOwner, IStorageProvider? staging, V8PairVerificationBudget budget, CancellationToken ct, V8OfflineOverlayAbandonment.Proposal? prospectiveOverlay = null)
     {
         ct.ThrowIfCancellationRequested();
         var authority = await db.V8VolumeAuthorities.AsNoTracking().Where(a =>
@@ -237,7 +245,8 @@ internal static class V8PairedSnapshotVerifier
             || pinnedOwner is null && deltaAnchors.Length != 0)
             throw new SnapshotRejection("V8 restore contains an unpublished or unverified differential reservation.");
         var deltaSaves = deltaAnchors.Select(a => (a.FileId, a.SaveId)).ToHashSet();
-        // Unpublished temporary candidates prevent a certified stopped pair.
+        // Pending temporary candidates prevent a certified stopped pair except
+        // a previously certified exact terminal group. No credit follows.
         // Completed candidates retain their charge, tied to the independently
         // verified canonical differential receipt below. They are not referenced
         // file objects and never authorize deletion or capacity credit.
@@ -245,12 +254,28 @@ internal static class V8PairedSnapshotVerifier
             .Where(a => a.DeploymentId == expected.DeploymentId && a.VolumeId == expected.VolumeId)
             .Take(V8DeltaOverlayPage.MaxRetainedCandidates + 1).ToArrayAsync(ct);
         if (overlayRows.Length > V8DeltaOverlayPage.MaxRetainedCandidates
-            || overlayRows.Any(a => !a.Completed || pinnedOwner is null || a.KeyEpoch != expected.KeyEpoch
+            || overlayRows.Any(a => pinnedOwner is null || a.KeyEpoch != expected.KeyEpoch
                 || a.OwnerId != authority.OwnerId || !string.Equals(a.OwnerFingerprint, pinnedOwner.Fingerprint, StringComparison.OrdinalIgnoreCase)
                 || !V8DeltaCommittedStore.ValidOverlayRow(a)
-                || !deltaAnchors.Any(d => d.FileId == a.FileId && d.SaveId == a.SaveId
-                    && d.BaselineSaveId == a.BaselineSaveId && d.ExpectedGeneration == a.ExpectedGeneration)))
+                || a.Completed && (!V8OfflineOverlayAbandonment.EmptyMarker(a)
+                    || !deltaAnchors.Any(d => d.FileId == a.FileId && d.SaveId == a.SaveId
+                        && d.BaselineSaveId == a.BaselineSaveId && d.ExpectedGeneration == a.ExpectedGeneration)))
+            || overlayRows.GroupBy(a => (a.FileId, a.SaveId)).Any(g => g.Any(a => !a.Completed)
+                && (pinnedOwner is null || !V8OfflineOverlayAbandonment.VerifyGroup(g.ToArray(), expected, pinnedOwner, receipts, prospectiveOverlay)))
+            || prospectiveOverlay is not null && (staging is not null || !overlayRows.Any(a => !a.Completed
+                && a.FileId == prospectiveOverlay.FileId && a.SaveId == prospectiveOverlay.SaveId && V8OfflineOverlayAbandonment.EmptyMarker(a))))
             throw new SnapshotRejection("V8 restore contains an unfinished or unbound overlay candidate.");
+
+        foreach (var g in overlayRows.Where(r => !r.Completed).GroupBy(r => (r.FileId, r.SaveId)))
+        {
+            var key = g.Key;
+            if (deltaAnchors.Any(a => a.FileId == key.FileId && a.SaveId == key.SaveId)
+                || await db.Set<V8SequentialAdmissionRecord>().AsNoTracking().AnyAsync(a => a.DeploymentId == expected.DeploymentId
+                    && a.VolumeId == expected.VolumeId && a.FileId == key.FileId && a.SaveId == key.SaveId, ct)
+                || await db.Set<V8UploadAdmissionRecord>().AsNoTracking().AnyAsync(a => a.DeploymentId == expected.DeploymentId
+                    && a.VolumeId == expected.VolumeId && a.FileId == key.FileId && a.SaveId == key.SaveId, ct))
+                throw new SnapshotRejection("V8 abandoned overlay conflicts with an admitted operation.");
+        }
 
         var objects = new List<(string Key, int Length, byte[] Sha256)>();
         long bytes = 0, fileGenerations = 0;
@@ -420,6 +445,10 @@ internal static class V8PairedSnapshotVerifier
         if (referenceSetDigest is not null && !await V8OfflineSequentialAbandonment.VerifyAbsenceObservationsAtCurrentCutAsync(
                 db, expected, referenceSetDigest, ct))
             throw new SnapshotRejection("V8 snapshot absence observation does not bind its exact current reference set.");
+        if (prospectiveOverlay is not null && referenceSetDigest != prospectiveOverlay.ReferenceSetSha256
+            || overlayRows.Any(a => a.AbandonedCatalogRevision == expected.CatalogRevision
+                && (referenceSetDigest is null || Convert.ToHexString(a.AbandonedReferenceSetSha256!) != referenceSetDigest)))
+            throw new SnapshotRejection("V8 overlay abandonment does not bind its exact same-cut reference set.");
         return new(expected.CatalogRevision, files.Count, receipts.Count, objects.Count, bytes)
         {
             ImmutableRootDirectories = directories,

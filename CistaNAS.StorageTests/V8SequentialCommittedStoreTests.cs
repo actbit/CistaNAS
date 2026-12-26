@@ -80,14 +80,19 @@ public sealed class V8SequentialCommittedStoreTests
     [V8SequentialCommittedSeaweedFact] public Task PostgreSqlSeaweedLargeOverlayRestore() =>
         VerifyAsync(true, named: true, seaweed: true, largeSequential: true, largeDifferential: true, overlay: true);
 
+    [Fact] public Task SqliteOverlayAbandonmentRestore() =>
+        VerifyAsync(false, named: true, largeSequential: true, largeDifferential: true, overlay: true, abandonOverlay: true);
+    [V8SequentialCommittedSeaweedFact] public Task PostgreSqlSeaweedOverlayAbandonmentRestore() =>
+        VerifyAsync(true, named: true, seaweed: true, largeSequential: true, largeDifferential: true, overlay: true, abandonOverlay: true);
+
     [Fact] public Task SqliteNamedDifferentialReferencesAndAtomicRestore() => VerifyAsync(false, named: true, differential: true);
     [V8SequentialCommittedSeaweedFact] public Task PostgreSqlSeaweedNamedDifferentialReferencesAndAtomicRestore() =>
         VerifyAsync(true, named: true, seaweed: true, differential: true);
 
-    private static async Task VerifyAsync(bool pg, bool named = false, bool seaweed = false, bool differential = false, bool largeSequential = false, bool largeDifferential = false, bool overlay = false)
+    private static async Task VerifyAsync(bool pg, bool named = false, bool seaweed = false, bool differential = false, bool largeSequential = false, bool largeDifferential = false, bool overlay = false, bool abandonOverlay = false)
     {
         const string owner = "qa-sequential-store-owner";
-        string fixtureDb = overlay ? "sequential_store_fixture_overlay" : largeDifferential ? "sequential_store_fixture_delta_large" : largeSequential ? "sequential_store_fixture_large" : "sequential_store_fixture";
+        string fixtureDb = abandonOverlay ? "sequential_store_abandon_overlay" : overlay ? "sequential_store_fixture_overlay" : largeDifferential ? "sequential_store_fixture_delta_large" : largeSequential ? "sequential_store_fixture_large" : "sequential_store_fixture";
         var limits = largeSequential ? new V8SequentialWriteLimits(128L * 1024 * 1024, 160L * 1024 * 1024) : null;
         var backupBudget = largeSequential ? new V8PairVerificationBudget(128L * 1024 * 1024, TimeSpan.FromMinutes(5)) : null;
         var root = Directory.CreateTempSubdirectory("qa-v8-sequential-commit-");
@@ -246,7 +251,7 @@ public sealed class V8SequentialCommittedStoreTests
                 Console.WriteLine($"V8_SEQ_LARGE_{(pg ? "PG_SEAWEED" : "SQLITE")}_RESTORED_FULL_SHA {Convert.ToHexString(sha)} BYTES={request.Length} ORDINALS={objectCount} DEFAULT_AND_QUOTA_DENIED DOWNGRADE_DENIED");
                 if (largeDifferential)
                 {
-                    var policy = new V8DeltaWriteLimits(100L * 1024 * 1024, 200, overlay ? 7 : 0);
+                    var policy = new V8DeltaWriteLimits(100L * 1024 * 1024, 200, overlay ? (abandonOverlay ? 9 : 7) : 0);
                     long shortened = 96L * 1024 * 1024 - 17, end = request.Length + 4;
                     long patchOffset = 80L * 1024 * 1024 - 2;
                     byte[] patch = [0x81, 0x42, 0x63, 0x94];
@@ -278,6 +283,74 @@ public sealed class V8SequentialCommittedStoreTests
                         if (overlay && priorLayout.Scope.ContentGeneration == 2)
                         {
                             var target = new V8PinnedReadScope(scope, 3);
+                            if (abandonOverlay)
+                            {
+                                Guid abandonedSave = Guid.NewGuid();
+                                var declarations = new List<V8DeltaOverlayDeclaration>();
+                                byte[] abandonedPlain = new byte[V8DeltaOverlayPage.PlainBytes];
+                                for (int a = 0; a < 2; a++)
+                                {
+                                    var coordinate = new V8DeltaOverlayCoordinate(target, priorSave, abandonedSave, Guid.NewGuid(), a + 1);
+                                    byte[] body = V8DeltaOverlayPage.Seal(coordinate, abandonedPlain, pageKey);
+                                    var declaration = new V8DeltaOverlayDeclaration(coordinate, Convert.ToHexString(SHA256.HashData(body)));
+                                    declarations.Add(declaration);
+                                    await using var interrupted = Open();
+                                    using var input = new MemoryStream(a == 0 ? body : Array.Empty<byte>(), writable: false);
+                                    var service = new V8DeltaCommittedStore(interrupted, storage, pin, policy);
+                                    if (a == 0) await service.StageOverlayPageAsync(declaration, input, login.Token);
+                                    else await Assert.ThrowsAsync<EndOfStreamException>(() => service.StageOverlayPageAsync(declaration, input, login.Token));
+                                    CryptographicOperations.ZeroMemory(body);
+                                }
+                                await using (var interrupted = Open())
+                                {
+                                    var rows = await interrupted.Set<V8DeltaOverlayPageRecord>().AsNoTracking().ToArrayAsync();
+                                    Assert.Equal(2, rows.Length);
+                                    Assert.Equal(1, (await storage.ListAsync("v8/delta-overlay/")).Count);
+                                    string digest = V8OfflineOverlayAbandonment.InventoryDigest(rows);
+                                    await Assert.ThrowsAsync<InvalidDataException>(() => V8PairedSnapshotVerifier.VerifySignedNamespaceAsync(
+                                        interrupted, storage, cut, pin, login.Token, backupBudget));
+                                    Task<V8OfflineOverlayAbandonment.Result> Certify(bool stopped, string exact, AppDbContext prior)
+                                        => V8OfflineOverlayAbandonment.CertifyAsync(interrupted, storage, prior, secondCopy, cut,
+                                            pin, target, priorSave, abandonedSave, exact, stopped, login.Token, backupBudget);
+                                    Assert.Equal(V8OfflineOverlayAbandonment.Result.Refused, await Certify(false, digest, afterPair));
+                                    Assert.Equal(V8OfflineOverlayAbandonment.Result.Refused, await Certify(true, digest, interrupted));
+                                    Assert.Equal(V8OfflineOverlayAbandonment.Result.Refused, await Certify(true, new string('0', 64), afterPair));
+                                    Assert.Equal(V8OfflineOverlayAbandonment.Result.Certified, await Certify(true, digest, afterPair));
+                                    Assert.Equal(V8OfflineOverlayAbandonment.Result.AlreadyCertified, await Certify(true, digest, afterPair));
+                                    var retained = await interrupted.Set<V8DeltaOverlayPageRecord>().AsNoTracking().ToArrayAsync();
+                                    Assert.Equal(2, retained.Length);
+                                    Assert.All(retained, r => { Assert.False(r.Completed); Assert.Equal(2L, r.AbandonedCatalogRevision); });
+                                    var service = new V8DeltaCommittedStore(interrupted, storage, pin, policy);
+                                    await Assert.ThrowsAsync<InvalidDataException>(() => service.ReadOverlayPageAsync(declarations[0], login.Token));
+                                    using var noRead = new MemoryStream(new byte[V8DeltaOverlayPage.CiphertextBytes]);
+                                    await Assert.ThrowsAsync<InvalidDataException>(() => service.StageOverlayPageAsync(declarations[0], noRead, login.Token));
+                                    await Assert.ThrowsAsync<InvalidDataException>(() => service.StageOverlayPageAsync(declarations[0] with {
+                                        Coordinate = declarations[0].Coordinate with { CandidateId = Guid.NewGuid() } }, noRead, login.Token));
+                                    Assert.Equal(0, noRead.Position);
+                                    var oldSave = V8DeltaSavePreparation.CreateDraftPlan(target, priorSave, abandonedSave,
+                                        request.Length, request.Length, [1], policy.MaxPlainLength);
+                                    await Assert.ThrowsAsync<InvalidDataException>(() => service.BeginDraftAsync(oldSave, login.Token));
+                                    Assert.Equal(report, await V8PairedSnapshotVerifier.VerifySignedNamespaceAsync(interrupted, storage, cut, pin, login.Token, backupBudget));
+                                }
+                                // Fresh independently restored DB and only canonical ciphertext,
+                                // still the exact old G2. The retained orphan never enters the pair.
+                                await RestoreCopyAsync("overlay_abandoned");
+                                await using var abandonedDb = Open(phase: "overlay_abandoned");
+                                var abandonedObjects = new LocalStorageProvider(Path.Combine(root.FullName, "overlay-abandoned-restore"), enableImmutableCreate: true);
+                                Assert.Equal(report, await V8PairedSnapshotVerifier.CopyVerifiedSignedNamespaceAsync(abandonedDb, storage, abandonedObjects, cut, pin, login.Token, backupBudget));
+                                Assert.Equal(report, await V8PairedSnapshotVerifier.VerifySignedNamespaceAsync(abandonedDb, abandonedObjects, cut, pin, login.Token, backupBudget));
+                                Assert.Equal(sha, await ReadShaAsync(layout, ix => V8SequentialStagingService.ObjectKey(request, ix), abandonedObjects));
+                                Assert.Empty(await abandonedObjects.ListAsync("v8/delta-overlay/"));
+                                Assert.Equal(2, await abandonedDb.Set<V8DeltaOverlayPageRecord>().CountAsync());
+                                // Independently tamper one restored row; ordinary verifier must fail closed.
+                                var altered = await abandonedDb.Set<V8DeltaOverlayPageRecord>().FirstAsync();
+                                altered.CiphertextSha256 = new byte[32];
+                                await abandonedDb.SaveChangesAsync();
+                                abandonedDb.ChangeTracker.Clear();
+                                await Assert.ThrowsAsync<InvalidDataException>(() => V8PairedSnapshotVerifier.VerifySignedNamespaceAsync(
+                                    abandonedDb, abandonedObjects, cut, pin, login.Token, backupBudget));
+                                Console.WriteLine("V8_OVERLAY_ABANDONMENT_G2_RESTORED_PRESENT_AND_BOUND_ABSENT_RETAINED_REPLAY_TAMPER_DENIED");
+                            }
                             for (int i = 0; i < 7; i++)
                             {
                                 int ordinal = i == 6 ? 10 : 10 + i;
@@ -296,7 +369,7 @@ public sealed class V8SequentialCommittedStoreTests
                                         await Assert.ThrowsAsync<InvalidDataException>(() => new V8DeltaCommittedStore(denied, storage, pin)
                                             .StageOverlayPageAsync(d, noRead, login.Token));
                                         Assert.Equal(0, noRead.Position);
-                                        Assert.Empty(await denied.Set<V8DeltaOverlayPageRecord>().ToArrayAsync());
+                                        Assert.Equal(abandonOverlay ? 2 : 0, await denied.Set<V8DeltaOverlayPageRecord>().CountAsync());
                                     }
                                     await using (var candidate = Open())
                                     {
@@ -317,7 +390,7 @@ public sealed class V8SequentialCommittedStoreTests
                                         var bad = d with { CiphertextSha256 = Convert.ToHexString(SHA256.HashData(different)) };
                                         await Assert.ThrowsAsync<InvalidDataException>(() => same.StageOverlayPageAsync(bad, conflict, login.Token));
                                         Assert.Equal(0, conflict.Position);
-                                        Assert.Equal(i + 1, await retry.Set<V8DeltaOverlayPageRecord>().CountAsync());
+                                        Assert.Equal(i + 1 + (abandonOverlay ? 2 : 0), await retry.Set<V8DeltaOverlayPageRecord>().CountAsync());
                                     }
                                     staged[ordinal] = d;
                                 }
@@ -424,11 +497,14 @@ public sealed class V8SequentialCommittedStoreTests
                     if (overlay)
                     {
                         var candidates = await largePair.Set<V8DeltaOverlayPageRecord>().ToArrayAsync();
-                        Assert.Equal(7, candidates.Length);
-                        Assert.All(candidates, c => Assert.True(c.Completed));
-                        Assert.Equal(7, (await storage.ListAsync("v8/delta-overlay/")).Count);
+                        Assert.Equal(abandonOverlay ? 9 : 7, candidates.Length);
+                        Assert.Equal(7, candidates.Count(c => c.Completed));
+                        Assert.Equal(abandonOverlay ? 2 : 0, candidates.Count(c => c.AbandonedCatalogRevision == 2));
+                        Assert.Equal(abandonOverlay ? 8 : 7, (await storage.ListAsync("v8/delta-overlay/")).Count);
                         Assert.Empty(await largeObjects.ListAsync("v8/delta-overlay/"));
-                        Console.WriteLine($"V8_DELTA_OVERLAY_{(seaweed ? "PG_SEAWEED" : "SQLITE")}_RESTORED_FULL_SHA {Convert.ToHexString(finalSha)} BYTES={end} CANDIDATES=7 CHANGED=11 NO_CREDIT DOWNGRADE_DENIED");
+                        if (abandonOverlay)
+                            Console.WriteLine($"V8_OVERLAY_ABANDONMENT_{(seaweed ? "PG_SEAWEED" : "SQLITE")}_SUCCESSOR_RESTORED_FULL_SHA {Convert.ToHexString(finalSha)} BYTES={end} TERMINAL=2 COMPLETED=7 NO_CREDIT");
+                        else Console.WriteLine($"V8_DELTA_OVERLAY_{(seaweed ? "PG_SEAWEED" : "SQLITE")}_RESTORED_FULL_SHA {Convert.ToHexString(finalSha)} BYTES={end} CANDIDATES=7 CHANGED=11 NO_CREDIT DOWNGRADE_DENIED");
                     }
                     else Console.WriteLine($"V8_DELTA_LARGE_{(seaweed ? "PG_SEAWEED" : "SQLITE")}_RESTORED_FULL_SHA {Convert.ToHexString(finalSha)} BYTES={end} ROWS=193 CHANGED=5 DEFAULT_AND_ROW_QUOTA_DENIED DIGEST_MISMATCH_DENIED DOWNGRADE_DENIED");
                 }

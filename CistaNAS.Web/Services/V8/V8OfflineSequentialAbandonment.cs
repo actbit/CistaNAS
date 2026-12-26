@@ -387,7 +387,7 @@ internal static class V8OfflineSequentialAbandonment
         => first.AdmissionOnlyCreditCatalogRevision == second.AdmissionOnlyCreditCatalogRevision
             && SameNullableDigest(first.AdmissionOnlyCreditPriorSetSha256, second.AdmissionOnlyCreditPriorSetSha256);
 
-    private static bool DistinctProviders(IStorageProvider first, IStorageProvider second)
+    internal static bool DistinctProviders(IStorageProvider first, IStorageProvider second)
         => !ReferenceEquals(first, second) && !string.IsNullOrWhiteSpace(first.RecoveryIdentity)
             && !string.IsNullOrWhiteSpace(second.RecoveryIdentity)
             && !string.Equals(first.RecoveryIdentity, second.RecoveryIdentity, StringComparison.Ordinal);
@@ -496,7 +496,7 @@ internal static class V8OfflineSequentialAbandonment
         return row.ReservedCiphertextBytes == row.ExpectedPlaintextLength + count * E2eeCrypto.ChunkOverhead + E2eeCrypto.SaltSize;
     }
 
-    private static bool DistinctIndependentDatabase(AppDbContext live, AppDbContext prior)
+    internal static bool DistinctIndependentDatabase(AppDbContext live, AppDbContext prior)
     {
         if (live.Database.ProviderName != prior.Database.ProviderName) return false;
         var a = live.Database.GetDbConnection();

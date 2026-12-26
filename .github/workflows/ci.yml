@@ -620,6 +620,15 @@ jobs:
           grep -F 'V8_DELTA_OVERLAY_DURABLE_EXACT_RETRY_CHANGED_DENIED_AAD_DENIED_QUOTA_DENIED_PENDING_PAIR_DENIED' artifacts/test-results/overlay-pg-seaweed.trx
           grep -E 'V8_DELTA_OVERLAY_PG_SEAWEED_RESTORED_FULL_SHA [0-9A-F]{64} BYTES=100663337 CANDIDATES=7 CHANGED=11 NO_CREDIT DOWNGRADE_DENIED' artifacts/test-results/overlay-pg-seaweed.trx
           grep -E 'V8_DELTA_OVERLAY_SQLITE_RESTORED_FULL_SHA [0-9A-F]{64} BYTES=100663337 CANDIDATES=7 CHANGED=11 NO_CREDIT DOWNGRADE_DENIED' artifacts/test-results/storage.trx
+          docker exec "$pg" createdb -U fixture sequential_store_abandon_overlay
+          dotnet test CistaNAS.StorageTests/CistaNAS.StorageTests.csproj --no-build \
+            --filter "FullyQualifiedName=CistaNAS.StorageTests.V8SequentialCommittedStoreTests.PostgreSqlSeaweedOverlayAbandonmentRestore" \
+            --logger "console;verbosity=normal" --logger "trx;LogFileName=overlay-abandon-pg.trx" \
+            --results-directory artifacts/test-results
+          grep -F 'V8_OVERLAY_ABANDONMENT_G2_RESTORED_PRESENT_AND_BOUND_ABSENT_RETAINED_REPLAY_TAMPER_DENIED' artifacts/test-results/overlay-abandon-pg.trx
+          grep -F 'V8_OVERLAY_ABANDONMENT_G2_RESTORED_PRESENT_AND_BOUND_ABSENT_RETAINED_REPLAY_TAMPER_DENIED' artifacts/test-results/storage.trx
+          grep -E 'V8_OVERLAY_ABANDONMENT_PG_SEAWEED_SUCCESSOR_RESTORED_FULL_SHA [0-9A-F]{64} BYTES=100663337 TERMINAL=2 COMPLETED=7 NO_CREDIT' artifacts/test-results/overlay-abandon-pg.trx
+          grep -E 'V8_OVERLAY_ABANDONMENT_SQLITE_SUCCESSOR_RESTORED_FULL_SHA [0-9A-F]{64} BYTES=100663337 TERMINAL=2 COMPLETED=7 NO_CREDIT' artifacts/test-results/storage.trx
           grep -E 'V8_SEQ_NAMED_G4_PG_SEAWEED_RESTORED_FULL_SHA [0-9A-F]{64} RETAINED=27 NO_BYTE_CREDIT OVER_BUDGET_REFUSED' artifacts/test-results/sequential-pg-seaweed.trx
       - name: Verify V8 differential manifest atomicity and paired restore with isolated PostgreSQL and SeaweedFS
         shell: bash

@@ -227,7 +227,8 @@ certification. A completed candidate remains represented in the independently
 verified DB pair and must bind its exact committed differential admission;
 the paired current file object set does not include temporary candidates.
 No physical removal, quota credit, or age-based terminal abandonment is
-implemented; a pre-fsync interrupted overlay remains pending and fails closed.
+implemented. A pre-fsync interrupted overlay remains pending until explicit
+stopped certification as described below.
 This is still a private fixture, not normal startup. The changed-ordinal
 ceiling remains 16 and the old changed-ciphertext quota remains unchanged.
 
@@ -236,3 +237,36 @@ rewrite, retained dirty RAM <=4 MiB, lost-response exact candidate retry,
 nonpublication before explicit fsync, prior G2 and G4 independent restores;
 default/row/overlay quota, identifier/hash/AAD and downgrade rejection are
 separate checks. No claim of general crash cleanup or unbounded writes.
+
+
+## Stopped overlay-only terminal certification
+
+This private operator cell is not a live close/cancel API. Stop all writers,
+drain provider IO, keep them stopped, and retain the independent prior
+DB/object pair. Verify the prior pair at the exact same catalog cut and
+independently verify the source canonical object set; the prospective
+check accepts only the proposed exact pending group and cannot copy a pair.
+Refuse a different predecessor, owner, cut, inventory, draft, admission or
+receipt for that save. The terminal marker records the cut, sorted exact
+candidate inventory digest and prior reference-set digest on every row in
+one authority-fenced transaction. Exact repeat at the same cut is idempotent.
+
+An ordinary verifier must validate all retained candidates against their
+terminal group, exact baseline receipt and absence of a matching admission
+or receipt. At the certification cut the canonical reference digest must
+match. A subsequent differential save at the same predecessor may proceed
+with a fresh save ID; the abandoned ID and all of its candidates remain
+permanently reserved and unreadable through the overlay API. Legacy or
+sequential publication is not newly enabled on this file. A candidate that
+was charged before a failed provider body transfer is also retained, not
+counted free. The independent paired restore excludes temporary ciphertext
+from the canonical file references, but includes all terminal metadata.
+Neither a certificate nor an absent object grants deletion or capacity credit.
+
+Qualification includes a staged present object and an interrupted exact
+reservation with no body, same-cut independent restored G2 SHA, repeated
+certification, wrong inventory and non-quiesced/same-database refusal,
+terminal read and retry rejection, restored marker tampering rejection,
+and a subsequent G3/G4 save and independent restore without releasing either
+terminal row. Pending differential draft/admission termination, online
+cancel, physical reclaim, general writes and normal activation remain separate.

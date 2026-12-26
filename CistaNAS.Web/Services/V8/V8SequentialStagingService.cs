@@ -358,7 +358,7 @@ internal sealed class V8SequentialStagingService(AppDbContext db, IStorageProvid
         var descriptors = new V8FileDescriptorStore(db);
         if (await descriptors.LockCatalogAuthorityAsync(file.DeploymentId, file.VolumeId, file.KeyEpoch, owner, ct)
             != V8DescriptorWriteResult.Written || await V8RootUnlinkVisibility.ExistsAsync(db, file, ct)
-            || await V8DeltaCommittedStore.PendingOverlay(db, file).AnyAsync(ct))
+            || await V8DeltaCommittedStore.UncompletedOverlay(db, file).AnyAsync(ct))
             throw new InvalidDataException("The current private V8 file authority does not permit staging.");
         if (request.PreviousGeneration == 0)
         {

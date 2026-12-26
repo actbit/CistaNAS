@@ -277,7 +277,7 @@ internal sealed class V8DurableUploadAdmission
             && x.OwnerPasswordWrappedGroupKey != null)
             .ExecuteUpdateAsync(u => u.SetProperty(x => x.CatalogRevision, x => x.CatalogRevision), ct) == 1
             && !await V8RootUnlinkVisibility.ExistsAsync(_db, s, ct)
-            && !await V8DeltaCommittedStore.PendingOverlay(_db, s).AnyAsync(ct);
+            && !await V8DeltaCommittedStore.UncompletedOverlay(_db, s).AnyAsync(ct);
 
     private async Task<bool> IsCurrentGenerationAsync(V8FileDekContext scope, long generation, CancellationToken ct)
     {
