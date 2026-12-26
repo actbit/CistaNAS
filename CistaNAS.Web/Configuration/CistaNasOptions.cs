@@ -80,6 +80,26 @@ public sealed class V8Options
     public bool PasswordVaultEnabled { get; set; }
     /// <summary>Stable operator-assigned deployment ID, shared by every node and preserved on recovery.</summary>
     public Guid DeploymentId { get; set; }
+    /// <summary>Explicitly verify a stopped local V8 pair for stock read-only serving.</summary>
+    public V8NormalReadServingOptions NormalReadServing { get; set; } = new();
+}
+
+public sealed class V8NormalReadServingOptions
+{
+    public bool Enabled { get; set; }
+    public string SourcePairDirectory { get; set; } = "";
+    public List<V8NormalReadVolumeCut> Volumes { get; set; } = [];
+    public long? VerificationMaxCiphertextBytes { get; set; }
+    public int VerificationTimeoutSeconds { get; set; } = 60;
+}
+
+public sealed class V8NormalReadVolumeCut
+{
+    public Guid VolumeId { get; set; }
+    public int Epoch { get; set; } = 1;
+    public long CatalogRevision { get; set; }
+    public string OwnerId { get; set; } = "";
+    public string OwnerFingerprint { get; set; } = "";
 }
 
 public sealed class NetworkOptions

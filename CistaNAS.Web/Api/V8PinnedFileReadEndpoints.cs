@@ -27,14 +27,14 @@ internal static class V8PinnedFileReadEndpoints
     internal sealed record Descriptor(V8PinnedReadScope Scope, byte[] EncryptedMetadata,
         V8FileDekRecord Dek, ChunkDeclaration[] Chunks);
 
-    internal static void MapV8PinnedFileReads(this IEndpointRouteBuilder app, Guid deploymentId, IStorageProvider storage, bool ownerOnlyReadOnly = false, V8SequentialWriterDrain? writerDrain = null)
+    internal static void MapV8PinnedFileReads(this IEndpointRouteBuilder app, Guid deploymentId, IStorageProvider storage, bool ownerOnlyReadOnly = false, V8SequentialWriterDrain? writerDrain = null, bool readOnly = false)
     {
         if (deploymentId == Guid.Empty) throw new ArgumentException("A deployment identity is required.", nameof(deploymentId));
         if (!storage.SupportsImmutableCreate) throw new ArgumentException("An immutable fixture store is required.", nameof(storage));
         const string file = "/volumes/{volumeId:guid}/files/{fileId:guid}";
         var routes = app.MapGroup("/api/v8").RequireRateLimiting("api")
             .RequireAuthorization(new AuthorizeAttribute { AuthenticationSchemes = JwtBearerDefaults.AuthenticationScheme });
-        if (!ownerOnlyReadOnly) V8OwnerWriteLifecycle.GuardMutations(routes, V8OwnerWriteLifecycle.Bind(app, writerDrain));
+        if (!ownerOnlyReadOnly && !readOnly) V8OwnerWriteLifecycle.GuardMutations(routes, V8OwnerWriteLifecycle.Bind(app, writerDrain));
 
         if (!ownerOnlyReadOnly) routes.MapGet("/receiver-slots/{slotId:guid}/volumes/{volumeId:guid}/files", async (
             Guid slotId, Guid volumeId, int epoch, int? offset, int? limit, HttpContext ctx,
@@ -58,15 +58,15 @@ internal static class V8PinnedFileReadEndpoints
             ReadAsync(ctx, users, db, new(deploymentId, volumeId, fileId, epoch), generation, null, null));
         routes.MapGet("/owner" + file + "/chunks/{ordinal:int}", (Guid volumeId, Guid fileId, int epoch, long generation,
                 int ordinal, HttpContext ctx, UserManager<ApplicationUser> users, AppDbContext db) =>
-            ReadAsync(ctx, users, db, new(deploymentId, volumeId, fileId, epoch), generation, null, ordinal));
+            ReadAsync(ctx, users, db, new(deploymentId, volumeId, fileId, epoch), generation, null, ordinal)).RequireRateLimiting(readOnly ? "file-read" : "api");
         if (!ownerOnlyReadOnly) routes.MapGet("/receiver-slots/{slotId:guid}" + file, (Guid slotId, Guid volumeId, Guid fileId, int epoch,
                 long generation, HttpContext ctx, UserManager<ApplicationUser> users, AppDbContext db) =>
             ReadAsync(ctx, users, db, new(deploymentId, volumeId, fileId, epoch), generation, slotId, null));
         if (!ownerOnlyReadOnly) routes.MapGet("/receiver-slots/{slotId:guid}" + file + "/chunks/{ordinal:int}", (Guid slotId, Guid volumeId,
                 Guid fileId, int epoch, long generation, int ordinal, HttpContext ctx, UserManager<ApplicationUser> users, AppDbContext db) =>
-            ReadAsync(ctx, users, db, new(deploymentId, volumeId, fileId, epoch), generation, slotId, ordinal));
+            ReadAsync(ctx, users, db, new(deploymentId, volumeId, fileId, epoch), generation, slotId, ordinal)).RequireRateLimiting(readOnly ? "file-read" : "api");
 
-        if (!ownerOnlyReadOnly) routes.MapPut("/owner" + file + "/owner-proof", async (Guid volumeId, Guid fileId, int epoch, long generation,
+        if (!ownerOnlyReadOnly && !readOnly) routes.MapPut("/owner" + file + "/owner-proof", async (Guid volumeId, Guid fileId, int epoch, long generation,
             HttpContext ctx, UserManager<ApplicationUser> users, AppDbContext db) =>
         {
             ctx.Response.Headers.CacheControl = "no-store";

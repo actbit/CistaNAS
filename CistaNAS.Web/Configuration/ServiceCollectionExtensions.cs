@@ -173,6 +173,15 @@ public static class ServiceCollectionExtensions
         return services;
     }
 
+    internal static IServiceCollection AddVerifiedV8NormalReadServices(this IServiceCollection services,
+        CistaNasOptions options, IStorageProvider storage)
+    {
+        services.AddDedicatedV8OwnerReads(options, storage);
+        services.AddScoped<CistaNAS.Web.Services.V8.V8VolumeSlotRegistry>();
+        services.AddScoped<CistaNAS.Web.Services.V8.V8SignedAttachmentService>();
+        return services;
+    }
+
     // プロバイダ別マイグレーションセット (1 つの DbContext に対して複数プロバイダの
     // マイグレーションは同一アセンブリに置けないため、プロバイダごとに別アセンブリ)
     private const string SqliteMigrationsAssembly = "CistaNAS.Web.Migrations.Sqlite";

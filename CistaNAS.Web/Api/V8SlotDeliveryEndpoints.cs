@@ -11,12 +11,12 @@ namespace CistaNAS.Web.Api;
 // in the product until the V8 data path and paired recovery gate are in place.
 internal static class V8SlotDeliveryEndpoints
 {
-    internal static void MapV8SlotDelivery(this IEndpointRouteBuilder app, Guid deploymentId, V8SequentialWriterDrain? writerDrain = null)
+    internal static void MapV8SlotDelivery(this IEndpointRouteBuilder app, Guid deploymentId, V8SequentialWriterDrain? writerDrain = null, bool readOnly = false)
     {
         if (deploymentId == Guid.Empty) throw new ArgumentException("V8 deployment identity is required.", nameof(deploymentId));
         var routes = app.MapGroup("/api/v8").RequireRateLimiting("api")
             .RequireAuthorization(new AuthorizeAttribute { AuthenticationSchemes = JwtBearerDefaults.AuthenticationScheme });
-        V8OwnerWriteLifecycle.GuardMutations(routes, V8OwnerWriteLifecycle.Bind(app, writerDrain));
+        if (!readOnly) V8OwnerWriteLifecycle.GuardMutations(routes, V8OwnerWriteLifecycle.Bind(app, writerDrain));
         routes.MapGet("/share-targets/{slotId:guid}", async (Guid slotId, string? recipientId, HttpContext ctx,
             UserManager<ApplicationUser> accounts, V8SignedAttachmentService service) =>
         {
@@ -28,7 +28,7 @@ internal static class V8SlotDeliveryEndpoints
             var target = await service.ReadTargetAsync(deploymentId, owner.Id, recipientId, slotId, ctx.RequestAborted);
             return target is null ? Results.NotFound() : Results.Ok(target);
         });
-        routes.MapPut("/owner/volumes/{volumeId:guid}/recipients/{slotId:guid}", async (Guid volumeId, Guid slotId,
+        if (!readOnly) routes.MapPut("/owner/volumes/{volumeId:guid}/recipients/{slotId:guid}", async (Guid volumeId, Guid slotId,
             V8SignedOwnerAttachment? request, HttpContext ctx, UserManager<ApplicationUser> accounts, V8SignedAttachmentService service) =>
         {
             ctx.Response.Headers.CacheControl = "no-store";
