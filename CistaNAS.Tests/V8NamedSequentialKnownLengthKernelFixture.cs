@@ -14,7 +14,7 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
     private static async Task NativeSequentialWriteAsync(CistaNasV8SigningIdentityClient client, V8OwnerVolumesSession owner,
         V8OwnOwnerVolume volume, V8ContactIdentityCard card, string name, V8PinnedReadScope next, Guid committedOperation,
         byte[] volumePassword, byte[] communication, long length, LoseNamedFinalize wire, CancellationToken login,
-        bool checkAbandoned = true, long previousLength = 4133)
+        long previousLength = 4133)
     {
         var discovered = Assert.IsType<V8PinnedReadScope>(
             await client.ReadPrivateNamedSequentialCapabilityAsync(owner, volume.Scope.VolumeId, login));
@@ -24,8 +24,8 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
         int opens = 0;
         Guid AllocateExact()
         {
-            int index = Interlocked.Increment(ref opens);
-            return checkAbandoned && index == 1 ? Guid.NewGuid() : committedOperation;
+            Interlocked.Increment(ref opens);
+            return committedOperation;
         }
         await WithNativeMountAsync(client, owner, volume, card, name, volumePassword, login,
             async (projection, mount, path) =>
@@ -35,15 +35,9 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                     byte[] part = new byte[64 * 1024];
                     try
                     {
-                        if (checkAbandoned)
-                        {
-                            using (var abandoned = File.OpenHandle(path, FileMode.Open, FileAccess.Write, FileShare.None))
-                            {
-                                Assert.Equal(0, NativeSequentialFtruncate(abandoned, length));
-                                RandomAccess.Write(abandoned, part, 0);
-                            } // libfuse Flush/Release must not initiate a commit.
-                            await WaitNoHandlesAsync(() => projection.HasActiveHandle);
-                        }
+                        // Abandonment with an acknowledged begin has a separate
+                        // deterministic fixture; a clean paired restore must
+                        // not mix an intentionally retained incomplete admission.
                         Assert.Equal(0, wire.FinalSuccesses);
                         using (var old = File.OpenRead(path))
                         using (var oldGenerated = new GeneratedBytes(previousLength))
@@ -68,7 +62,7 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                             Assert.Equal(0, NativeSequentialFsync(handle));
                         }
                         await WaitNoHandlesAsync(() => projection.HasActiveHandle);
-                        Assert.Equal(checkAbandoned ? 2 : 1, Volatile.Read(ref opens));
+                        Assert.Equal(1, Volatile.Read(ref opens));
                         Console.WriteLine($"V8_SEQ_NATIVE_O_WRONLY_FTRUNCATE_WRITE_FSYNC G{next.ContentGeneration}");
                         Console.WriteLine($"V8_SEQ_ACTUAL_OWNER_PROJECTION_WRITE G{next.ContentGeneration}");
                     }
@@ -752,7 +746,7 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
         Func<V8FuseNamedProjection, string, string, Task> run, bool readOnly = false,
         V8PinnedReadScope? knownLengthTarget = null, byte[]? knownLengthCommunication = null,
         Func<Guid>? allocateKnownLengthOperation = null, bool allowBoundedRandomReplacement = false, bool requireKernel = true,
-        bool allowPrivateDifferentialReplacement = false, bool allowRootRename = false, bool allowRootUnlink = false, bool allowVolumeDifferentialReplacement = false, bool allowRootCreate = false)
+        bool allowPrivateDifferentialReplacement = false, bool allowRootRename = false, bool allowRootUnlink = false, bool allowVolumeDifferentialReplacement = false, bool allowRootCreate = false, bool allowRootMkdir = false, bool allowNestedMkdir = false, bool allowNestedFileCreate = false)
     {
         Assert.True(OperatingSystem.IsLinux() && (!requireKernel || File.Exists("/dev/fuse")));
         string runnerTemp = Environment.GetEnvironmentVariable("RUNNER_TEMP")
@@ -771,6 +765,7 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                 allowBoundedRandomReplacement: allowBoundedRandomReplacement,
                 allowPrivateDifferentialReplacement: allowPrivateDifferentialReplacement,
                 allowVolumeDifferentialReplacement: allowVolumeDifferentialReplacement, allowRootCreate: allowRootCreate,
+                allowRootMkdir: allowRootMkdir, allowNestedMkdir: allowNestedMkdir, allowNestedFileCreate: allowNestedFileCreate,
                 allowRootRenameWithoutReplacement: allowRootRename, allowRootUnlink: allowRootUnlink);
             await run(adapter.Projection, mount.FullName, Path.Combine(mount.FullName, name));
         }

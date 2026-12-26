@@ -24,7 +24,8 @@ internal sealed class V8FuseNamedProjection : ILinuxFuseBackend, ILinuxFuseExact
     private readonly CancellationToken _loginLifetime;
     private readonly Func<string, CancellationToken, Task<NewFile>>? _createRoot;
     private readonly Func<string, string, CancellationToken, Task<NewFile>>? _createChild;
-    private readonly Func<string, string, CancellationToken, Task<NewFile>>? _createDeeper;
+    private readonly Func<string, string, CancellationToken, Task<NewFile>>? _createDeeper, _createNested;
+    private readonly Func<string, string, CancellationToken, Task>? _mkdirNested;
     private readonly Func<string, CancellationToken, Task>? _mkdirRoot;
     private readonly Func<string, string, CancellationToken, Task>? _mkdirChild;
     private readonly Func<Binding, string, CancellationToken, Task>? _renameRoot;
@@ -58,7 +59,9 @@ internal sealed class V8FuseNamedProjection : ILinuxFuseBackend, ILinuxFuseExact
         E2eeFusePlatform platform = E2eeFusePlatform.LinuxFuse3, V8PinnedReadScope? knownLengthTarget = null,
         Func<VerifiedState, CancellationToken, Task<V8FuseKnownLengthWriteSession>>? openKnownLength = null,
         Func<VerifiedState, CancellationToken, Task<V8FuseRandomWriteSession>>? openRandom = null,
-        bool allowConsecutiveDifferential = false, bool allowVerifiedEmptyNamespace = false, bool allowVolumeDifferential = false)
+        bool allowConsecutiveDifferential = false, bool allowVerifiedEmptyNamespace = false, bool allowVolumeDifferential = false,
+        Func<string, string, CancellationToken, Task<NewFile>>? createNested = null,
+        Func<string, string, CancellationToken, Task>? mkdirNested = null)
     {
         bool supported = platform == E2eeFusePlatform.LinuxFuse3 && OperatingSystem.IsLinux()
             || platform == E2eeFusePlatform.MacFuse && OperatingSystem.IsMacOS() && readOnly;
@@ -69,6 +72,8 @@ internal sealed class V8FuseNamedProjection : ILinuxFuseBackend, ILinuxFuseExact
         _createRoot = createRoot;
         _createChild = createChild;
         _createDeeper = createDeeper;
+        _createNested = createNested;
+        _mkdirNested = mkdirNested;
         _mkdirRoot = mkdirRoot;
         _mkdirChild = mkdirChild;
         _renameRoot = renameRoot;
@@ -226,7 +231,7 @@ internal sealed class V8FuseNamedProjection : ILinuxFuseBackend, ILinuxFuseExact
             int firstParentSeparator = parent.IndexOf('/');
             bool deeper = firstParentSeparator >= 0 && firstParentSeparator == parent.LastIndexOf('/');
             bool canCreate = leaf.Length > 0 && (separator < 0 ? _createRoot is not null
-                : firstParentSeparator < 0 ? _createChild is not null : deeper && _createDeeper is not null);
+                : _createNested is not null || (firstParentSeparator < 0 ? _createChild is not null : deeper && _createDeeper is not null));
             bool exists;
             lock (_stateGate)
             {
@@ -272,6 +277,7 @@ internal sealed class V8FuseNamedProjection : ILinuxFuseBackend, ILinuxFuseExact
                 if (!write) throw new UnauthorizedAccessException();
                 if (!canCreate) throw new NotSupportedException("Only explicitly enabled root or root-directory child names can be created.");
                 var pending = separator < 0 ? await _createRoot!(leaf, ct)
+                    : _createNested is not null ? await _createNested(parent, leaf, ct)
                     : deeper ? await _createDeeper!(parent, leaf, ct) : await _createChild!(parent, leaf, ct);
                 created = pending.File;
                 opened = pending.Writer;
@@ -501,7 +507,7 @@ internal sealed class V8FuseNamedProjection : ILinuxFuseBackend, ILinuxFuseExact
         int separator = name.LastIndexOf('/');
         string parent = separator < 0 ? "" : name[..separator];
         string leaf = separator < 0 ? name : name[(separator + 1)..];
-        if (leaf.Length == 0 || (separator < 0 ? _mkdirRoot is null : _mkdirChild is null || parent.Contains('/')))
+        if (leaf.Length == 0 || (separator < 0 ? _mkdirRoot is null : _mkdirNested is null && (_mkdirChild is null || parent.Contains('/'))))
             throw new NotSupportedException("Only explicitly enabled root or root-directory child mkdir is supported.");
         await _lifecycle.WaitAsync(ct);
         try
@@ -516,6 +522,7 @@ internal sealed class V8FuseNamedProjection : ILinuxFuseBackend, ILinuxFuseExact
                     throw new E2eeFileExistsException();
             }
             if (separator < 0) await _mkdirRoot!(leaf, ct);
+            else if (_mkdirNested is not null) await _mkdirNested(parent, leaf, ct);
             else await _mkdirChild!(parent, leaf, ct);
             lock (_stateGate)
             {

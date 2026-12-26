@@ -395,3 +395,42 @@ retries stay charged, and the paired verifier checks every signed manifest
 and object in the independently restored set. This adds no deletion,
 capacity release, unbounded history, ordinary Program binding, or
 simultaneous writable handles.
+
+### Bounded hierarchical creation
+
+The private named-write profile can explicitly advertise
+`owner-directory-v2-nested` and `owner-save-v6-named-nested`.
+These permit mkdir and named initial file creation at a verified parent
+within the existing 16-component namespace depth. Root and direct-child
+routes retain their original scope. The server validates the bounded,
+signed immutable parent-directory chain under the authority fence;
+missing, cyclic, aliased, non-directory or wrong-scope parents fail closed.
+The paired verifier applies the same topology rules to independently
+restored signed records. Directory names remain encrypted on the server;
+the FUSE projection resolves the canonical client-verified path.
+
+The native qualification creates siblings and nested directories in one
+mount, creates two files below them, and performs G1–G3 updates, followed
+by independent restored owner/recipient full-byte hash comparisons and a
+read-only remount. Storage tests exercise the depth-16 boundary and a
+signed cyclic catalog rejection. This does not implement general rename,
+move, directory deletion, concurrent mutable handles, capacity release
+or normal Program activation.
+
+### Separate an abandoned known-length write from a restorable pair
+
+Declaring a known length can start the sequential HTTP begin before an
+explicit fsync. Closing without fsync prevents publication, but it does
+not guarantee the server never admitted the save: cancellation and the
+durable begin may race. An acknowledged incomplete reservation remains
+charged. A later save can complete without erasing it, and the default
+two-reservation policy must refuse a third. A paired verifier must refuse
+an incomplete, unterminated reservation rather than treating it as free.
+
+The native qualification separates these cases: the ordinary two-file
+restore fixture requires two complete distinct roots; a separate native
+fixture deliberately waits for a durable begin, closes without fsync,
+checks the unchanged G1, completes a different save, checks the third
+begin is refused, and verifies that the incomplete pair cannot certify.
+The previous independent G1 pair remains verifiable. No quota exception
+or automatic abandonment credit is introduced.

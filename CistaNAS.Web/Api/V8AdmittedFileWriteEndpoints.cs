@@ -74,26 +74,30 @@ internal static class V8AdmittedFileWriteEndpoints
         V8SequentialWriterDrain? writerDrain = null)
         => MapAdmittedWrites(app, deploymentId, storage, signed: true, named: true, nameParentDepth: 2, writerDrain: writerDrain);
 
+    internal static void MapV8NamedNestedAdmittedFileWrites(this IEndpointRouteBuilder app, Guid deploymentId, IStorageProvider storage,
+        V8SequentialWriterDrain? writerDrain = null)
+        => MapAdmittedWrites(app, deploymentId, storage, signed: true, named: true, nameParentDepth: V8AtomicNamedCreate.AnyParentDepth, writerDrain: writerDrain);
+
     private static void MapAdmittedWrites(IEndpointRouteBuilder app, Guid deploymentId, IStorageProvider storage,
         bool signed, bool named = false, int nameParentDepth = 0, V8SequentialWriterDrain? writerDrain = null)
     {
         if (deploymentId == Guid.Empty || !storage.SupportsImmutableCreate)
             throw new ArgumentException("A V8 deployment and immutable store are required.");
         var drain = V8OwnerWriteLifecycle.Bind(app, writerDrain);
-        app.MapMethods("/api/v8/owner/volumes/" + (nameParentDepth == 2 ? "named-deeper-file-save-capability" : nameParentDepth == 1 ? "named-child-file-save-capability" : named ? "named-file-save-capability" : signed ? "signed-file-save-capability" : "file-save-capability"),
+        app.MapMethods("/api/v8/owner/volumes/" + (nameParentDepth == V8AtomicNamedCreate.AnyParentDepth ? "named-nested-file-save-capability" : nameParentDepth == 2 ? "named-deeper-file-save-capability" : nameParentDepth == 1 ? "named-child-file-save-capability" : named ? "named-file-save-capability" : signed ? "signed-file-save-capability" : "file-save-capability"),
             [HttpMethods.Head], (HttpContext ctx) =>
         {
             ctx.Response.Headers.CacheControl = "no-store";
             if (signed && !ctx.Request.IsHttps) return Results.BadRequest();
             if (!drain.IsAccepting) return Results.StatusCode(StatusCodes.Status503ServiceUnavailable);
-            ctx.Response.Headers["X-CistaNAS-V8-Owner-Save-Capability"] = nameParentDepth == 2 ? "owner-save-v5-named-child-directory-file" : nameParentDepth == 1 ? "owner-save-v4-named-root-child" : named ? "owner-save-v3-named-root" : signed ? "owner-save-v2-signed" : "owner-save-v1";
+            ctx.Response.Headers["X-CistaNAS-V8-Owner-Save-Capability"] = nameParentDepth == V8AtomicNamedCreate.AnyParentDepth ? "owner-save-v6-named-nested" : nameParentDepth == 2 ? "owner-save-v5-named-child-directory-file" : nameParentDepth == 1 ? "owner-save-v4-named-root-child" : named ? "owner-save-v3-named-root" : signed ? "owner-save-v2-signed" : "owner-save-v1";
             return Results.NoContent();
         })
             .RequireAuthorization(new AuthorizeAttribute { AuthenticationSchemes = JwtBearerDefaults.AuthenticationScheme })
             .RequireRateLimiting("api");
 
         var routes = app.MapGroup("/api/v8/owner/volumes/{volumeId:guid}/files/{fileId:guid}/"
-            + (nameParentDepth == 2 ? "named-deeper-saves" : nameParentDepth == 1 ? "named-child-saves" : named ? "named-saves" : signed ? "signed-saves" : "saves") + "/{saveId:guid}")
+            + (nameParentDepth == V8AtomicNamedCreate.AnyParentDepth ? "named-nested-saves" : nameParentDepth == 2 ? "named-deeper-saves" : nameParentDepth == 1 ? "named-child-saves" : named ? "named-saves" : signed ? "signed-saves" : "saves") + "/{saveId:guid}")
             .RequireAuthorization(new AuthorizeAttribute { AuthenticationSchemes = JwtBearerDefaults.AuthenticationScheme })
             .RequireRateLimiting("api");
         V8OwnerWriteLifecycle.GuardMutations(routes, drain);

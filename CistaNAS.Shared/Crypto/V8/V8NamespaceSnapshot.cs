@@ -18,7 +18,8 @@ public static class V8NamespaceProjection
 {
     public const int MaxEntries = 32;
     public const int MaxResponseBytes = 512 * 1024;
-    private const int MaxDepth = 16, MaxPathBytes = 1024;
+    public const int MaxDepth = 16;
+    private const int MaxPathBytes = 1024;
 
     public static V8VerifiedNamespace Open(V8NamespaceSnapshot snapshot, Guid deployment, Guid volume, int epoch,
         V8SlotSignerPin pin, V8ContactIdentityCard owner, byte[] groupKey, long minimumCatalogRevision = 0)

@@ -45,11 +45,14 @@ public static class V8LoopbackOwnerFuseMount
         var knownLengthTarget = differentialTarget ?? (writable && !volumeDifferential
             ? await client.ReadPrivateNamedSequentialCapabilityAsync(owner, volumeId, login.Token)
             : null);
+        bool nestedDirectories = volumeDifferential && await client.IsNamedOwnerNestedDirectoryAvailableAsync(owner, login.Token);
+        bool nestedFiles = volumeDifferential && await client.IsNamedOwnerNestedSaveAvailableAsync(owner, login.Token);
         await using var mount = await V8FuseVerifiedOwnerMount.OpenAsync(privateEmptyMountPoint,
             confirmedPrivateDirectIo: true, client, owner, volume, card, readOwnedVolumePassword,
             readOwnedCommunicationPassword ?? (_ => throw new UnauthorizedAccessException("The V8 owner mount is read-only.")),
             login.Token, readOnly: !writable, knownLengthTarget: knownLengthTarget,
             allowRootCreate: volumeDifferential && await client.IsNamedOwnerRootSaveAvailableAsync(owner, login.Token),
+            allowRootMkdir: nestedDirectories, allowNestedMkdir: nestedDirectories, allowNestedFileCreate: nestedFiles,
             allowBoundedRandomReplacement: differentialTarget is not null || volumeDifferential,
             allowPrivateDifferentialReplacement: differentialTarget is not null || volumeDifferential,
             allowVolumeDifferentialReplacement: volumeDifferential);
