@@ -415,7 +415,7 @@ public sealed class V8SequentialCommittedStoreTests
                 await RestoreCopyAsync("deltaunlink");
                 var unlink = V8NamespaceRecords.SealRootUnlink(oldName, 5, Guid.NewGuid(), pin,
                     communication, enrollment.Salt, 1);
-                var unlinkKeys = (await latestObjects.ListAsync()).OrderBy(k => k, StringComparer.Ordinal).ToArray();
+                var unlinkKeys = (await latestObjects.ListAsync(null)).OrderBy(k => k, StringComparer.Ordinal).ToArray();
                 await using (var deleting = Open(phase: "deltaunlink"))
                     Assert.Equal(V8DescriptorWriteResult.Written, await new V8RootFileUnlinkStore(deleting).UnlinkAsync(owner, unlink));
                 await using (var replayUnlink = Open(phase: "deltaunlink"))
@@ -427,7 +427,7 @@ public sealed class V8SequentialCommittedStoreTests
                         .ListAsync(scope.DeploymentId, scope.VolumeId, scope.KeyEpoch, owner, null, login.Token));
                     Assert.Empty(hidden.Entries);
                     Assert.Equal(6, hidden.CatalogRevision);
-                    Assert.Equal(unlinkKeys, (await latestObjects.ListAsync()).OrderBy(k => k, StringComparer.Ordinal));
+                    Assert.Equal(unlinkKeys, (await latestObjects.ListAsync(null)).OrderBy(k => k, StringComparer.Ordinal));
                     var terminalObjects = new LocalStorageProvider(Path.Combine(root.FullName, "restore-terminal-objects"), enableImmutableCreate: true);
                     var terminalCopy = await V8PairedSnapshotVerifier.CopyVerifiedSignedNamespaceAsync(terminalDb, latestObjects,
                         terminalObjects, new(scope.DeploymentId, scope.VolumeId, 1, 6), pin, login.Token);
