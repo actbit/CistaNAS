@@ -102,10 +102,11 @@ internal sealed class V8NamespaceReadService(AppDbContext db, IStorageProvider s
 
         foreach (var gone in unlinked)
         {
+            history.TryGetValue(gone.NodeId, out var terminalRename);
             if (historyOwner is null || !byFile.Remove(gone.FileId, out var retained)
                 || gone.ObservedContentGeneration != retained.Generation
-                || history.ContainsKey(gone.NodeId)
-                || V8RootUnlinkVisibility.Verify(gone, historyOwner) is not { } original
+                || terminalRename is not null && !V8DeltaMarker.TryRead(retained.ObjectManifest, out _, out _, out _)
+                || V8RootUnlinkVisibility.VerifyOriginal(gone, historyOwner, terminalRename) is not { } original
                 || original.Mutation.OperationId != retained.InitialNameSaveId
                 || original.Mutation.ContentGeneration != retained.InitialNameGeneration
                 || !CryptographicOperations.FixedTimeEquals(retained.InitialNameSha256!, V8AtomicNamedCreate.Digest(original))
@@ -114,6 +115,7 @@ internal sealed class V8NamespaceReadService(AppDbContext db, IStorageProvider s
                     && r.KeyEpoch == epoch && r.OwnerId == volumeScope.OwnerId
                     && r.SaveId == original.Mutation.OperationId && r.CompletedGeneration == 1 && r.ExpectedGeneration == 0, ct))
                 return null;
+            if (terminalRename is not null) history.Remove(gone.NodeId);
         }
         if (rows.Count(n => n.FileId is not null) != byFile.Count
             || rows.Any(n => n.FileId is { } fileId && !byFile.ContainsKey(fileId)))

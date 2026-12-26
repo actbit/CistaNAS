@@ -149,11 +149,11 @@ internal static class V8PairedSnapshotVerifier
                 .Where(r => r.DeploymentId == expected.DeploymentId && r.VolumeId == expected.VolumeId)
                 .Take(V8NamespaceProjection.MaxEntries + 1).ToArrayAsync(ct);
             var revisions = rows.Select(r => r.CatalogRevision).ToHashSet();
-            var nodes = rows.Select(r => r.NodeId).ToHashSet();
+            var terminalNodes = new HashSet<Guid>();
             if (terminal.Length > V8NamespaceProjection.MaxEntries || terminal.Any(r => r.KeyEpoch != expected.KeyEpoch
                 || r.CatalogRevision <= r.ObservedContentGeneration || r.CatalogRevision > expected.CatalogRevision
                 || r.ObservedContentGeneration is < 1 or > MaxReceipts || r.OperationId == Guid.Empty
-                || !revisions.Add(r.CatalogRevision) || !nodes.Add(r.NodeId)))
+                || !revisions.Add(r.CatalogRevision) || !terminalNodes.Add(r.NodeId)))
                 throw new SnapshotRejection("V8 snapshot contains unsupported terminal unlink coordinates.");
             foreach (var row in terminal)
                 if (!removed.TryAdd(row.FileId, row))
@@ -239,10 +239,12 @@ internal static class V8PairedSnapshotVerifier
                 if (terminal)
                 {
                     if (!removed.Remove(file.FileId, out var tombstone)
-                        || tombstone.ObservedContentGeneration != file.Generation
-                        || V8RootUnlinkVisibility.Verify(tombstone, card) is null
-                        || renames.ContainsKey(tombstone.NodeId))
+                        || tombstone.ObservedContentGeneration != file.Generation)
                         throw new SnapshotRejection("V8 differential snapshot lacks its exact terminal unlink proof.");
+                    renames.TryGetValue(tombstone.NodeId, out var terminalRename);
+                    if (V8RootUnlinkVisibility.VerifyOriginal(tombstone, card, terminalRename) is null)
+                        throw new SnapshotRejection("V8 differential snapshot terminal rename/unlink lineage is invalid.");
+                    if (terminalRename is not null) renames.Remove(tombstone.NodeId);
                 }
                 else
                 {
@@ -324,7 +326,8 @@ internal static class V8PairedSnapshotVerifier
                     {
                         if (names.ContainsKey(file.FileId) || card is null
                             || tombstone.ObservedContentGeneration != file.Generation
-                            || V8RootUnlinkVisibility.Verify(tombstone, card) is not { } removedName)
+                            || renames.ContainsKey(tombstone.NodeId)
+                            || V8RootUnlinkVisibility.Verify(tombstone, card) is not { Mutation.NodeRevision: 1 } removedName)
                             throw new SnapshotRejection("V8 snapshot terminal file lacks authenticated unlink history.");
                         name = removedName;
                     }

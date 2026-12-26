@@ -118,8 +118,8 @@ internal sealed class V8FuseVerifiedOwnerMount(
                 var entry = latest.Entries.SingleOrDefault(e => e.FileScope?.File == binding.MinimumScope.File
                     && e.RelativePath == binding.Path);
                 if (entry?.FileScope is not { } current || current.ContentGeneration < binding.MinimumScope.ContentGeneration
-                    || entry.AuthenticatedName is not { Mutation: { NodeRevision: 1, ParentNodeId: null } } old)
-                    throw new E2eeConflictException("The authenticated root name changed or has been renamed.");
+                    || entry.AuthenticatedName is not { Mutation: { NodeRevision: 1 or 2, ParentNodeId: null } } old)
+                    throw new E2eeConflictException("The authenticated root name changed.");
                 byte[] communication = await readOwnedCommunicationPassword(token);
                 V8RootFileUnlinkProof proof;
                 try

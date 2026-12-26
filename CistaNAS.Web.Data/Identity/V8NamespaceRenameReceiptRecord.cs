@@ -16,7 +16,9 @@ public sealed class V8NamespaceRenameReceiptRecord
     public long CatalogRevision { get; set; }
     public required byte[] PreviousAuthenticatedName { get; set; }
     public required byte[] NewAuthenticatedName { get; set; }
-    public V8NamespaceNodeRecord Node { get; set; } = null!;
+    // Historical receipts outlive the live namespace entry. Retain the volume
+    // authority FK rather than a live-node FK that prevents terminal unlink.
+    public V8VolumeAuthorityRecord Volume { get; set; } = null!;
 
     internal static void Configure(ModelBuilder builder)
     {
@@ -30,8 +32,8 @@ public sealed class V8NamespaceRenameReceiptRecord
                     "\"OperationId\" <> '00000000-0000-0000-0000-000000000000'");
             });
             receipt.HasKey(r => new { r.DeploymentId, r.VolumeId, r.KeyEpoch, r.OperationId });
-            receipt.HasOne(r => r.Node).WithMany()
-                .HasForeignKey(r => new { r.DeploymentId, r.VolumeId, r.NodeId })
+            receipt.HasOne(r => r.Volume).WithMany()
+                .HasForeignKey(r => new { r.DeploymentId, r.VolumeId })
                 .OnDelete(DeleteBehavior.Restrict);
             receipt.HasIndex(r => new { r.DeploymentId, r.VolumeId, r.KeyEpoch, r.NodeId, r.NodeRevision }).IsUnique();
             receipt.HasIndex(r => new { r.DeploymentId, r.VolumeId, r.KeyEpoch, r.CatalogRevision }).IsUnique();
