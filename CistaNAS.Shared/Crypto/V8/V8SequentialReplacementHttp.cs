@@ -19,7 +19,7 @@ public static class V8SequentialReplacementHttp
     internal static string InitialPath(V8FileDekContext file) => InitialRoute + $"/volumes/{file.VolumeId:D}/files/{file.FileId:D}";
     internal const string ResolvedInitialCapabilityVersion = "private-resolved-sequential-initial-v1";
     internal const string ResolvedContinuationCapabilityVersion = "private-resolved-sequential-continuation-v1";
-    internal const string ResolvedInitialOverlayCapabilityVersion = "private-resolved-initial-overlay-v1";
+    internal const int ResolvedInitialOverlayCapabilityVersion = 2;
     internal const string ResolvedInitialRoute = "/api/v8/private/resolved-sequential-initial-v1";
     internal const string ResolvedContinuationRoute = "/api/v8/private/resolved-sequential-initial-continuation-v1";
     internal const string ResolvedVolumeRoutePattern = "/deployments/{deploymentId:guid}/volumes/{volumeId:guid}/epochs/{epoch:int}";
