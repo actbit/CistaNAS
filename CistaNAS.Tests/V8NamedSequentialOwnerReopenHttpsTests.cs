@@ -839,6 +839,16 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                         Assert.Equal(expected, ownerEntry.FileScope);
                         Assert.Equal(renamedName ?? originalName, Assert.IsType<V8AuthenticatedNamespaceRecord>(ownerEntry.AuthenticatedName).Mutation);
                         Assert.Equal(restoredFilename, ownerEntry.RelativePath);
+                        if (deltaSecond)
+                        {
+                            int priorBodyGets = count.Gets;
+                            count.CorruptNextDescriptor = true;
+                            await Assert.ThrowsAsync<InvalidDataException>(() => freshOwner.OpenVerifiedOwnerPinnedFileAsync(
+                                clientScope, expected, ownerEntry.VerifiedMetadata!, group, login.Token));
+                            Assert.False(count.CorruptNextDescriptor);
+                            Assert.Equal(priorBodyGets, count.Gets);
+                            Console.WriteLine("V8_COMPACT_PINNED_HTTPS_TAMPERED_DIGEST_DENIED BEFORE_CHUNK_GET");
+                        }
                         using var ownerReader = await freshOwner.OpenVerifiedOwnerPinnedFileAsync(clientScope, expected,
                             ownerEntry.VerifiedMetadata!, group, login.Token, allowAuthenticatedRamCache: true);
                         Assert.Equal(finalLength, ownerReader.Length);
@@ -857,6 +867,7 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                             byte[] observed = ownerSha.GetHashAndReset();
                             Assert.Equal(SHA256.HashData(generated), observed);
                             Assert.True(count.Gets >= 6);
+                            Assert.True(count.CompactDescriptors > 0);
                             Console.WriteLine($"V8_SEQ_OWNER_ORDINARY_REOPEN_FULL_SHA {Convert.ToHexString(observed)} OWNER_GETS {count.Gets} G{expected.ContentGeneration}");
                             if (deltaSecond)
                             {
@@ -872,7 +883,8 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                 }
                 string currentToken = await LoginAsync(restarted, receiver);
                 Assert.NotEqual(firstReceiverToken, currentToken);
-                using var client = new CistaNasV8SigningIdentityClient(Origin(restarted), currentToken, TrustLoopback());
+                using var recipientWire = new CountOrdinaryOwnerBodyGets(TrustLoopback());
+                using var client = new CistaNasV8SigningIdentityClient(Origin(restarted), currentToken, recipientWire);
                 var receiverScope = client.BindReceiverSlots(Assert.IsType<V8OwnSigningIdentity>(await client.GetOwnAsync()),
                     deployment, recipientPin);
                 var registered = Assert.IsType<V8ReceiverSlotRegistration>(await client.ReadReceiverSlotAsync(receiverScope, slot));
@@ -902,6 +914,8 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                     using var source = new GeneratedBytes(finalLength);
                     byte[] observed = sha.GetHashAndReset();
                     Assert.Equal(SHA256.HashData(source), observed);
+                    Assert.True(recipientWire.CompactDescriptors > 0);
+                    Console.WriteLine("V8_COMPACT_PINNED_HTTPS_OWNER_RECIPIENT FULL_SHA EXACT_GENERATION");
                     Console.WriteLine($"V8_SEQ_NAMED_OWNER_TO_RECIPIENT_RESTART_FULL_SHA {Convert.ToHexString(observed)} G{expected.ContentGeneration}");
                     if (second)
                         Console.WriteLine($"V8_SEQ_INDEPENDENT_PAIRED_RESTORE_RECIPIENT_SHA {Convert.ToHexString(observed)} CUT={finalCut}");
@@ -1359,12 +1373,30 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
 
     private sealed class CountOrdinaryOwnerBodyGets(HttpMessageHandler inner) : DelegatingHandler(inner)
     {
-        internal int Gets;
-        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
+        internal int Gets, CompactDescriptors;
+        internal bool CorruptNextDescriptor;
+        protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
         {
             if (request.Method == HttpMethod.Get && request.RequestUri?.AbsolutePath.Contains("/chunks/", StringComparison.Ordinal) == true)
                 Gets++;
-            return base.SendAsync(request, ct);
+            var response = await base.SendAsync(request, ct);
+            if (request.Headers.Accept.Any(a => a.MediaType == V8CompactPinnedWire.MediaType) && response.IsSuccessStatusCode)
+            {
+                Assert.Equal(V8CompactPinnedWire.MediaType, response.Content.Headers.ContentType?.MediaType);
+                Assert.True(response.Headers.CacheControl?.NoStore);
+                Assert.InRange(response.Content.Headers.ContentLength!.Value, 1L, (long)V8CompactPinnedWire.MaxBytes);
+                CompactDescriptors++;
+                if (CorruptNextDescriptor)
+                {
+                    CorruptNextDescriptor = false;
+                    var body = await response.Content.ReadAsByteArrayAsync(ct);
+                    body[^1] ^= 1; // Valid frame, wrong ordered digest.
+                    response.Content.Dispose();
+                    response.Content = new ByteArrayContent(body);
+                    response.Content.Headers.ContentType = new(V8CompactPinnedWire.MediaType);
+                }
+            }
+            return response;
         }
     }
 

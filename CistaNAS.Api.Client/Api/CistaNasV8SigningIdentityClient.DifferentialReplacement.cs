@@ -93,18 +93,18 @@ public sealed partial class CistaNasV8SigningIdentityClient
         using var linked = CancellationTokenSource.CreateLinkedTokenSource(loginLifetime, ct);
         using var deadline = ReceiverDeadline(linked.Token);
         string path = $"{OwnerVolumesPath}{file.VolumeId:D}/files/{file.FileId:D}?epoch={file.KeyEpoch}&generation={expected.ContentGeneration}";
-        using var descriptorRequest = CreateRequest(HttpMethod.Get, path);
+        using var descriptorRequest = CreatePinnedDescriptorRequest(path);
         using var descriptorResponse = await _http.SendAsync(descriptorRequest, HttpCompletionOption.ResponseHeadersRead, deadline.Token);
         if (descriptorResponse.StatusCode != HttpStatusCode.OK || descriptorResponse.Headers.CacheControl?.NoStore != true)
             throw new InvalidDataException("The current pinned owner descriptor is unavailable.");
-        var wire = await ReadReceiverJsonAsync<V8PinnedDescriptorWire>(descriptorResponse, V8PinnedDescriptorLimit,
-            deadline.Token, V8PinnedDescriptorJson);
+        var wire = await ReadPinnedDescriptorAsync(descriptorResponse, deadline.Token);
         if (wire.Scope != expected || wire.EncryptedMetadata is not { } encrypted
             || !CryptographicOperations.FixedTimeEquals(encrypted, metadata)
             || wire.Chunks is not { Length: > 0 } chunks || chunks.Any(c => c is null || c.Revision < 0 || c.CiphertextLength < 1))
             throw new InvalidDataException("The differential predecessor does not match the verified owner metadata.");
         var layout = V8ReadManifestCommitment.OpenVerifiedLayout(expected, encrypted, wire.Dek, groupKey,
             chunks.Select(c => new V8PinnedChunkMetadata(c.Ordinal, c.Revision, c.CiphertextSha256)).ToArray());
+        ValidatePinnedBodyLengths(layout, chunks);
         using var hintRequest = CreateRequest(HttpMethod.Get,
             V8PrivateDifferentialHttp.Route + $"/baseline/{expected.ContentGeneration}");
         using var hintResponse = await _http.SendAsync(hintRequest, HttpCompletionOption.ResponseHeadersRead, deadline.Token);
