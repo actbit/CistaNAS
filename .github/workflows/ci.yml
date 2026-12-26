@@ -653,6 +653,8 @@ jobs:
             --results-directory artifacts/test-results
           grep -E 'V8_SEQ_LARGE_PG_SEAWEED_RESTORED_FULL_SHA [0-9A-F]{64} BYTES=100663333 ORDINALS=97 DEFAULT_AND_QUOTA_DENIED DOWNGRADE_DENIED' artifacts/test-results/sequential-large-pg-seaweed.trx
           grep -E 'V8_SEQ_LARGE_SQLITE_RESTORED_FULL_SHA [0-9A-F]{64} BYTES=100663333 ORDINALS=97 DEFAULT_AND_QUOTA_DENIED DOWNGRADE_DENIED' artifacts/test-results/storage.trx
+          grep -F 'V8_DIRECTORY_LEGACY_DOWNGRADE_GUARD_PRESERVED_REUPGRADE PG' artifacts/test-results/sequential-large-pg-seaweed.trx
+          grep -F 'V8_DIRECTORY_LEGACY_DOWNGRADE_GUARD_PRESERVED_REUPGRADE SQLITE' artifacts/test-results/storage.trx
           docker exec "$pg" createdb -U fixture sequential_store_fixture_delta_large
           dotnet test CistaNAS.StorageTests/CistaNAS.StorageTests.csproj --no-build \
             --filter "FullyQualifiedName=CistaNAS.StorageTests.V8SequentialCommittedStoreTests.PostgreSqlSeaweedLargeNamedDifferentialRestore" \

@@ -769,8 +769,7 @@ public sealed class V8SequentialCommittedStoreTests
                 // ordinal. Refuse the downgrade before changing the schema.
                 await using (var downgrade = Open(phase: "after"))
                 {
-                    await Assert.ThrowsAnyAsync<DbException>(() => downgrade.Database.GetService<IMigrator>().MigrateAsync(
-                        pg ? "20261226015805_V8RetainedRenameReceiptAuthority" : "20261226015737_V8RetainedRenameReceiptAuthority"));
+                    await VerifyLegacyDowngradeDeniedAsync(downgrade, pg ? "20261226015805_V8RetainedRenameReceiptAuthority" : "20261226015737_V8RetainedRenameReceiptAuthority");
                 }
                 Assert.Empty(await afterPair.Database.GetPendingMigrationsAsync());
                 Assert.Equal(objectCount, await afterPair.Set<V8SequentialOrdinalRecord>().CountAsync());
@@ -905,8 +904,7 @@ public sealed class V8SequentialCommittedStoreTests
                                 Assert.Equal(hash.GetHashAndReset(), await ReadShaAsync(priorLayout, ix => stable.Objects[ix].Key, restoredObjects));
                             }
                             await using (var downgrade = Open(phase: restoredPhase))
-                                await Assert.ThrowsAnyAsync<DbException>(() => downgrade.Database.GetService<IMigrator>().MigrateAsync(
-                                    pg ? "20261226063444_V8DraftTerminalAbandonment" : "20261226063426_V8DraftTerminalAbandonment"));
+                                await VerifyLegacyDowngradeDeniedAsync(downgrade, pg ? "20261226063444_V8DraftTerminalAbandonment" : "20261226063426_V8DraftTerminalAbandonment");
                             Assert.Empty(await restoredDb.Database.GetPendingMigrationsAsync());
                             var altered = await restoredDb.Set<V8DeltaChunkRecord>().SingleAsync(r => r.SaveId == stoppedSave && r.Ordinal == 1);
                             altered.CiphertextSha256 = new byte[32];
@@ -980,8 +978,7 @@ public sealed class V8SequentialCommittedStoreTests
                                 Assert.Single(await draftPair.Set<V8DeltaDraftRecord>().AsNoTracking().ToArrayAsync());
                                 Assert.Equal(2, await draftPair.Set<V8DeltaDraftChunkRecord>().CountAsync());
                                 await using (var downgrade = Open(phase: "draft_abandoned"))
-                                    await Assert.ThrowsAnyAsync<DbException>(() => downgrade.Database.GetService<IMigrator>().MigrateAsync(
-                                        pg ? "20261226060755_V8OverlayTerminalAbandonment" : "20261226060736_V8OverlayTerminalAbandonment"));
+                                    await VerifyLegacyDowngradeDeniedAsync(downgrade, pg ? "20261226060755_V8OverlayTerminalAbandonment" : "20261226060736_V8OverlayTerminalAbandonment");
                                 Assert.Empty(await draftPair.Database.GetPendingMigrationsAsync());
                                 Console.WriteLine("V8_DRAFT_ABANDON_STANDALONE_G2_RESTORE_BOUND_AND_UNBOUND_RETAINED");
                             }
@@ -1301,8 +1298,7 @@ public sealed class V8SequentialCommittedStoreTests
                     Assert.Equal(expectedHash.GetHashAndReset(), finalSha);
                     Assert.Equal(sha, await ReadShaAsync(layout, ix => V8SequentialStagingService.ObjectKey(request, ix), afterObjects));
                     await using (var downgrade = Open(phase: "delta_large"))
-                        await Assert.ThrowsAnyAsync<DbException>(() => downgrade.Database.GetService<IMigrator>().MigrateAsync(
-                            pg ? "20261226040611_V8SequentialExtendedGeometry" : "20261226040554_V8SequentialExtendedGeometry"));
+                        await VerifyLegacyDowngradeDeniedAsync(downgrade, pg ? "20261226040611_V8SequentialExtendedGeometry" : "20261226040554_V8SequentialExtendedGeometry");
                     Assert.Empty(await largePair.Database.GetPendingMigrationsAsync());
                     Assert.Equal(abandonAdmission ? 386 : 193, await largePair.Set<V8DeltaChunkRecord>().CountAsync());
                     if (overlay)
@@ -1665,8 +1661,7 @@ public sealed class V8SequentialCommittedStoreTests
                         Assert.Equal(3, await resumed.Set<V8DeltaDraftChunkRecord>().CountAsync(token));
                         Assert.Equal(0, await resumed.Set<V8DeltaAdmissionRecord>().CountAsync(r => r.SaveId == plan.SaveId, token));
                         await using (var rollbackAttempt = Open())
-                            await Assert.ThrowsAnyAsync<DbException>(() => rollbackAttempt.Database.GetService<IMigrator>().MigrateAsync(
-                                pg ? "20261225233959_V8RepeatedDifferentialManifest" : "20261225233955_V8RepeatedDifferentialManifest", token));
+                            await VerifyLegacyDowngradeDeniedAsync(rollbackAttempt, pg ? "20261225233959_V8RepeatedDifferentialManifest" : "20261225233955_V8RepeatedDifferentialManifest", token);
                         Assert.Equal(1, await resumed.Set<V8DeltaDraftRecord>().CountAsync(token));
                         Assert.Empty(await resumed.Database.GetPendingMigrationsAsync(token));
                         Assert.Equal(4L, (await resumed.V8VolumeAuthorities.AsNoTracking().SingleAsync(token)).CatalogRevision);
@@ -1885,8 +1880,7 @@ public sealed class V8SequentialCommittedStoreTests
                     Assert.Equal(named6Copy.ReferencedCiphertextSetSha256, terminal.ReferencedCiphertextSetSha256);
                     Assert.Equal(named6Copy.Objects, terminal.Objects);
                     await using (var downgrade = Open(phase: "renamedunlink"))
-                        await Assert.ThrowsAnyAsync<DbException>(() => downgrade.Database.GetService<IMigrator>().MigrateAsync(
-                            pg ? "20261226013733_V8DifferentialDraftReservation" : "20261226013704_V8DifferentialDraftReservation", login.Token));
+                        await VerifyLegacyDowngradeDeniedAsync(downgrade, pg ? "20261226013733_V8DifferentialDraftReservation" : "20261226013704_V8DifferentialDraftReservation", login.Token);
                     Assert.Single(await renamedTerminalDb.Set<V8NamespaceRenameReceiptRecord>().ToArrayAsync());
                     Console.WriteLine($"V8_DELTA_{(seaweed ? "PG_SEAWEED" : "SQLITE")}_RENAMED_G6_TERMINAL_PAIR_RETAINED OBJECTS={terminal.Objects} HIDDEN=1 NAME_REVISION=2");
                     // An altered historical frame must invalidate the otherwise
@@ -2128,6 +2122,28 @@ public sealed class V8SequentialCommittedStoreTests
             return new S3StorageProvider("sequential-fixture", "us-east-1", endpoint.AbsoluteUri,
                 "sequential/" + scope.DeploymentId.ToString("N"), client,
                 new S3ConditionalRequestOptions(), enableImmutableCreate: true, isolatedImmutableFixture: true);
+        }
+
+        async Task VerifyLegacyDowngradeDeniedAsync(AppDbContext db, string target, CancellationToken ct = default)
+        {
+            // EF can commit a successful Down of the newest, empty additive
+            // table before an older migration's downgrade guard is reached.
+            // Exercise the old guard from its previous latest schema, and
+            // verify no other migration was removed before it refused.
+            string previousLatest = pg ? "20261226073701_V8DifferentialChangedCapacity"
+                : "20261226073700_V8DifferentialChangedCapacity";
+            string directoryMigration = pg ? "20261226101117_V8DirectoryMutationReceipts"
+                : "20261226101112_V8DirectoryMutationReceipts";
+            Assert.Empty(await db.Set<V8DirectoryMutationReceiptRecord>().AsNoTracking().ToArrayAsync(ct));
+            var migrator = db.Database.GetService<IMigrator>();
+            await migrator.MigrateAsync(previousLatest, ct);
+            Assert.Equal(new[] { directoryMigration }, await db.Database.GetPendingMigrationsAsync(ct));
+            await Assert.ThrowsAnyAsync<DbException>(() => migrator.MigrateAsync(target, ct));
+            Assert.Equal(new[] { directoryMigration }, await db.Database.GetPendingMigrationsAsync(ct));
+            await db.Database.MigrateAsync(ct);
+            Assert.Empty(await db.Database.GetPendingMigrationsAsync(ct));
+            Assert.Empty(await db.Set<V8DirectoryMutationReceiptRecord>().AsNoTracking().ToArrayAsync(ct));
+            Console.WriteLine($"V8_DIRECTORY_LEGACY_DOWNGRADE_GUARD_PRESERVED_REUPGRADE {(pg ? "PG" : "SQLITE")}");
         }
 
         AppDbContext Open(bool addAbort = false, string phase = "src", DbTransactionInterceptor? interceptor = null)
