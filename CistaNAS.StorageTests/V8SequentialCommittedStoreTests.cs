@@ -428,10 +428,43 @@ public sealed class V8SequentialCommittedStoreTests
                     var extra = new V8FileDekContext(scope.DeploymentId, scope.VolumeId, Guid.NewGuid(), 1);
                     await using (var db = Open())
                         await PublishOldAsync(db, extra, "after-move.bin", dirs[2], V8AtomicNamedCreate.AnyParentDepth);
+                    // Case-only transitions use exactly the same signed
+                    // parent/token, never replace another node or change data.
+                    var directoryBeforeCase = await Name(dirs[2]);
+                    await Move(dirs[2], dirs[0], "MOVED");
+                    var directoryAfterCase = await Name(dirs[2]);
+                    Assert.Equal(directoryBeforeCase.NameLookupToken, directoryAfterCase.NameLookupToken);
+                    Assert.Equal(directoryBeforeCase.Mutation.NodeId, directoryAfterCase.Mutation.NodeId);
+                    await Move(dirs[2], dirs[0], "moved");
+                    // The original first-root rename API is deliberately
+                    // still not authorized to keep its own lookup token.
+                    await using (var legacy = Open())
+                    {
+                        var rootRow = await legacy.Set<V8NamespaceNodeRecord>().AsNoTracking().SingleAsync(r => r.FileId == scope.FileId);
+                        var rootName = V8AtomicNamedCreate.Unpack(rootRow, owner)!;
+                        var legacyCase = V8NamespaceRecords.Seal(originalName.ToUpperInvariant(), group,
+                            rootName.Mutation with { NodeRevision = 2, ContentGeneration = 2, OperationId = Guid.NewGuid() },
+                            pin, communication, enrollment.Salt, 1);
+                        Assert.Equal(rootName.NameLookupToken, legacyCase.NameLookupToken);
+                        Assert.Equal(V8DescriptorWriteResult.Invalid, await new V8RootNoReplaceRenameStore(legacy)
+                            .RenameFirstRootFileAsync(owner, rootName, legacyCase));
+                    }
+                    var beforeFileCase = await ReadCaseFileNameAsync();
+                    await MoveNested(dirs[14], "LEAF.BIN", 3);
+                    var afterFileCase = await ReadCaseFileNameAsync();
+                    Assert.Equal(beforeFileCase.NameLookupToken, afterFileCase.NameLookupToken);
+                    Assert.Equal(beforeFileCase.Mutation.FileId, afterFileCase.Mutation.FileId);
+                    await MoveNested(dirs[14], "leaf.bin", 3);
+                    async Task<V8AuthenticatedNamespaceRecord> ReadCaseFileNameAsync()
+                    {
+                        await using var db = Open();
+                        var fileNode = await db.Set<V8NamespaceNodeRecord>().AsNoTracking().SingleAsync(r => r.FileId == nestedFile.FileId);
+                        return V8AtomicNamedCreate.Unpack(fileNode, owner)!;
+                    }
                     await RestoreCopyAsync("directory_mutations");
                     await using var restored = Open(phase: "directory_mutations");
                     var objects = new LocalStorageProvider(Path.Combine(root.FullName, "directory-mutations-objects"), enableImmutableCreate: true);
-                    var cut = new V8ExpectedSnapshot(scope.DeploymentId, scope.VolumeId, 1, 30);
+                    var cut = new V8ExpectedSnapshot(scope.DeploymentId, scope.VolumeId, 1, 34);
                     var proof = await V8PairedSnapshotVerifier.CopyVerifiedSignedNamespaceAsync(restored, storage, objects, cut, pin, login.Token);
                     Assert.Equal(proof, await V8PairedSnapshotVerifier.VerifySignedNamespaceAsync(restored, objects, cut, pin, login.Token));
                     await Assert.ThrowsAnyAsync<DbException>(() => restored.Database.GetService<IMigrator>().MigrateAsync(priorSchema));
@@ -451,6 +484,7 @@ public sealed class V8SequentialCommittedStoreTests
                     byte[] finalHash = await ReadShaAsync(resultLayout, i => dirFinal.Objects[i].Key, objects);
                     Assert.Equal(SHA256.HashData(nestedBytes), finalHash);
                     Console.WriteLine($"V8_DIRECTORY_{(seaweed ? "PG_SEAWEED" : "SQLITE")}_RESTORED_FULL_SHA {Convert.ToHexString(finalHash)} BYTES={nestedBytes.Length} G3");
+                    Console.WriteLine($"V8_CASE_RENAME_{(seaweed ? "PG_SEAWEED" : "SQLITE")}_SIGNED_HISTORY_RESTORED");
                     // Use a separate restored working DB so the admitted-only
                     // negative does not mask the later signed-terminal tamper check.
                     await RestoreCopyAsync("directory_pending");
@@ -467,7 +501,7 @@ public sealed class V8SequentialCommittedStoreTests
                             .SingleAsync(r => r.NodeId == dirs[1]), owner)!;
                         Assert.Equal(V8DescriptorWriteResult.Conflict, await mover.RemoveAsync(owner,
                             V8NamespaceRecords.SealDirectoryUnlink(unused, Guid.NewGuid(), pin, communication, enrollment.Salt, 1)));
-                        Assert.Equal(30, (await pending.V8VolumeAuthorities.AsNoTracking().SingleAsync()).CatalogRevision);
+                        Assert.Equal(34, (await pending.V8VolumeAuthorities.AsNoTracking().SingleAsync()).CatalogRevision);
                         Assert.False(await pending.Set<V8FileDescriptorRecord>().AnyAsync(r => r.FileId == pendingFile.FileId));
                     }
                     Console.WriteLine("V8_DIRECTORY_PENDING_INITIAL_ADMISSION_DENIED");

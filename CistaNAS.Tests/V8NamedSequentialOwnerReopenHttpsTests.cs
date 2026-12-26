@@ -1556,6 +1556,8 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                         var occupied = SignMove(old, "side.bin", await Parent(dirs[4]), current.FileScope!.ContentGeneration);
                         var missing = SignMove(old, "missing.bin", Guid.NewGuid(), current.FileScope.ContentGeneration);
                         Assert.False(await client.MoveVerifiedOwnerFileAsync(session, old, occupied, login.Token));
+                        var occupiedAlias = SignMove(old, "SIDE.BIN", await Parent(dirs[4]), current.FileScope.ContentGeneration);
+                        Assert.False(await client.MoveVerifiedOwnerFileAsync(session, old, occupiedAlias, login.Token));
                         Assert.False(await client.MoveVerifiedOwnerFileAsync(session, old, missing, login.Token));
                         await using var check = Open();
                         var history = await check.Set<V8NamespaceRenameReceiptRecord>().AsNoTracking().Where(r =>
@@ -1590,7 +1592,18 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                                 new { Previous = old, Proposed = wrongLink }, login.Token);
                             Assert.Equal(HttpStatusCode.BadRequest, linkedDenied.StatusCode);
                         }
-                        Assert.Equal(19, (await Listing()).CatalogRevision);
+                        // The same signed node may change its own spelling
+                        // without claiming any other sibling's lookup token.
+                        string originalCase = files[1], upperCase = dirs[4] + "/SIDE.BIN";
+                        var beforeCase = Assert.Single((await Listing()).Entries.Where(e => e.RelativePath == originalCase));
+                        await Move(originalCase, upperCase);
+                        var afterCase = Assert.Single((await Listing()).Entries.Where(e => e.RelativePath == upperCase));
+                        Assert.Equal(beforeCase.AuthenticatedName!.NameLookupToken, afterCase.AuthenticatedName!.NameLookupToken);
+                        Assert.Equal(beforeCase.FileScope, afterCase.FileScope);
+                        await Move(upperCase, originalCase);
+                        if (native) Console.WriteLine("V8_FILE_NATIVE_LINKED_CASE_RENAME_SAME_TOKEN_SAME_FILE");
+                        Console.WriteLine("V8_FILE_LINKED_CASE_RENAME_SAME_TOKEN_SAME_FILE");
+                        Assert.Equal(21, (await Listing()).CatalogRevision);
                         if (native) Console.WriteLine("V8_MOVES_NATIVE_G1_G2_G3_RENAME_REPEAT_CROSS_PARENT");
                         Console.WriteLine("V8_MOVES_COLLISION_MISSING_STALE_RECEIVER_LEGACY_LINK_DENIED_EXACT_REPLAY");
                     }
@@ -1709,7 +1722,7 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                         }
                         await Create(g1Path, MakeBytes(4103));
                         Assert.NotEqual(deletedFiles[0].Scope.File, expectedFiles[g1Path].Scope.File);
-                        Assert.Equal(27, (await Listing()).CatalogRevision);
+                        Assert.Equal(29, (await Listing()).CatalogRevision);
                         if (native) Console.WriteLine("V8_UNLINK_NATIVE_NESTED_G1_G2_G3_RECREATE_NEW_ID");
                         Console.WriteLine("V8_UNLINK_STALE_RECEIVER_LEGACY_DENIED_EXACT_REPLAY_RETAINED_3");
                     }
@@ -1787,6 +1800,15 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                             Assert.True(await client.UnlinkVerifiedOwnerDirectoryAsync(session,
                                 new(signed, terminal.OperationId, terminal.TerminalSignature!), login.Token));
                         }
+                        var initialCase = await Dir(dirs[2]);
+                        await MoveDir(dirs[2], "alpha/beta/GAMMA");
+                        var caseDir = await Dir("alpha/beta/GAMMA");
+                        Assert.Equal(initialCase.NameLookupToken, caseDir.NameLookupToken);
+                        Assert.Equal(initialCase.Mutation.NodeId, caseDir.Mutation.NodeId);
+                        Assert.Contains((await Listing()).Entries, e => e.RelativePath == "alpha/beta/GAMMA/delta/deep.bin");
+                        await MoveDir("alpha/beta/GAMMA", dirs[2]);
+                        if (native) Console.WriteLine("V8_DIRECTORY_NATIVE_LINKED_CASE_RENAME_SAME_TOKEN_SUBTREE");
+                        Console.WriteLine("V8_DIRECTORY_LINKED_CASE_RENAME_SAME_TOKEN_SUBTREE");
                         var original = await Dir(dirs[2]);
                         await MoveDir(dirs[2], "alpha/gamma2");
                         await MoveDir("alpha/gamma2", "gamma-root");
@@ -1797,6 +1819,7 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                         Assert.False(await client.MoveVerifiedOwnerDirectoryAsync(session, original, stale, login.Token));
                         var occupied = Sign(current, "alpha", null);
                         Assert.False(await client.MoveVerifiedOwnerDirectoryAsync(session, current, occupied, login.Token));
+                        Assert.False(await client.MoveVerifiedOwnerDirectoryAsync(session, current, Sign(current, "ALPHA", null), login.Token));
                         using (var http = new HttpClient(TrustLoopback()) { BaseAddress = Origin(writing) })
                         {
                             http.DefaultRequestHeaders.Authorization = new("Bearer", await LoginAsync(writing, receiver));
@@ -1893,7 +1916,7 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                                 group, phrase, login.Token, login.Token, fileScoped: true));
                         }
                         Advance(edited, prior.Data);
-                        Assert.Equal(23, (await Listing()).CatalogRevision);
+                        Assert.Equal(25, (await Listing()).CatalogRevision);
                         if (native) Console.WriteLine("V8_DIRECTORY_NATIVE_SUBTREE_MOVE_REPEAT_RMDIR_RECREATE_WRITE");
                         Console.WriteLine("V8_DIRECTORY_CYCLE_STALE_COLLISION_NONEMPTY_RECEIVER_DENIED_EXACT_REPLAY");
                     }
@@ -2133,7 +2156,7 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                         if (hierarchyDirectories) await DirectoryScenarios(null, null);
                     }
                     var final = await Listing();
-                    Assert.Equal(hierarchyDirectories ? 23 : hierarchyUnlinks ? 27 : hierarchyMoves ? 19 : 12, final.CatalogRevision);
+                    Assert.Equal(hierarchyDirectories ? 25 : hierarchyUnlinks ? 29 : hierarchyMoves ? 21 : 12, final.CatalogRevision);
                     Assert.Equal(expectedDirectories.Order(), final.Entries.Where(e => e.FileScope is null).Select(e => e.RelativePath).Order());
                     foreach (var (name, expected) in expectedFiles)
                     {
@@ -2152,7 +2175,7 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                 .UseSqlite($"Data Source={Path.Combine(prior, V8QuiescedLocalPair.DatabaseFile)};Mode=ReadOnly;Pooling=False").Options))
                 Assert.Equal(before, await V8PairedSnapshotVerifier.VerifySignedNamespaceAsync(old,
                     new LocalStorageProvider(Path.Combine(prior, V8QuiescedLocalPair.ObjectsDirectory)), new(deployment, volume, 1, 1), ownerPin, login.Token));
-            long finalCut = hierarchyDirectories ? 23 : hierarchyUnlinks ? 27 : hierarchyMoves ? 19 : 12;
+            long finalCut = hierarchyDirectories ? 25 : hierarchyUnlinks ? 29 : hierarchyMoves ? 21 : 12;
             var report = await CaptureStoppedPairAsync(pair, finalCut);
             Assert.Equal(report, await V8QuiescedLocalPair.CopyAsync(Path.Combine(pair, V8QuiescedLocalPair.DatabaseFile),
                 Path.Combine(pair, V8QuiescedLocalPair.ObjectsDirectory), work, new(deployment, volume, 1, finalCut), ownerPin, login.Token));

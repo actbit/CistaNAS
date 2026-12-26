@@ -201,7 +201,10 @@ internal sealed class V8FuseVerifiedOwnerMount(
             {
                 var latest = await RequireSnapshot(Volatile.Read(ref minimumRevision), token);
                 Interlocked.Exchange(ref minimumRevision, latest.CatalogRevision);
-                if (latest.Entries.Any(e => string.Equals(e.RelativePath, path, StringComparison.OrdinalIgnoreCase)))
+                // The exact source node may keep its own case-folded
+                // lookup token; no other path may claim the destination.
+                if (latest.Entries.Any(e => e.RelativePath != binding.Path
+                        && string.Equals(e.RelativePath, path, StringComparison.OrdinalIgnoreCase)))
                     throw new E2eeFileExistsException();
                 var entry = latest.Entries.SingleOrDefault(e => e.FileScope?.File == binding.MinimumScope.File && e.RelativePath == binding.Path);
                 if (entry?.FileScope is not { } current || current.ContentGeneration < binding.MinimumScope.ContentGeneration

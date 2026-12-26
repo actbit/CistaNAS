@@ -60,7 +60,8 @@ internal static class V8FileNameHistory
                 || old.KeyEpoch != final.KeyEpoch || old.NodeId != final.NodeId || old.FileId != file
                 || old.NodeRevision != i + 1 || old.ContentGeneration < 1
                 || old.ContentGeneration > next.ContentGeneration || old.OperationId == next.OperationId
-                || old.ParentNodeId == next.ParentNodeId && prior.NameLookupToken == previous.NameLookupToken
+                || next.PreviousNameSha256 is null && old.ParentNodeId == next.ParentNodeId
+                    && prior.NameLookupToken == previous.NameLookupToken
                 || !JsonSerializer.SerializeToUtf8Bytes(prior).AsSpan().SequenceEqual(row.PreviousAuthenticatedName)
                 || !V8NamespaceRecords.Verify(old, pin, owner, prior))
                 return null;

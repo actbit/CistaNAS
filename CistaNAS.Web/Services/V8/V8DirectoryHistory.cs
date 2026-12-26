@@ -59,7 +59,6 @@ internal static class V8DirectoryHistory
             if (prior?.Mutation is not { FileId: null, ContentGeneration: 0 } old
                 || old.DeploymentId != final.DeploymentId || old.VolumeId != final.VolumeId || old.KeyEpoch != final.KeyEpoch
                 || old.NodeId != final.NodeId || old.NodeRevision != i + 1 || old.OperationId == next.OperationId
-                || old.ParentNodeId == next.ParentNodeId && prior.NameLookupToken == current.NameLookupToken
                 || !V8NamespaceRecords.Verify(old, pin, owner, prior)
                 || next.PreviousNameSha256 != V8NamespaceRecords.PreviousNameDigest(prior))
                 return null;
