@@ -27,6 +27,8 @@ internal sealed class V8FuseNamedProjection : ILinuxFuseBackend, ILinuxFuseExact
     private readonly Func<string, string, CancellationToken, Task<NewFile>>? _createDeeper, _createNested;
     private readonly Func<Binding, string, CancellationToken, Task>? _moveFile;
     private readonly Func<Binding, CancellationToken, Task>? _unlinkFile;
+    private readonly Func<string, string, CancellationToken, Task>? _moveDirectory;
+    private readonly Func<string, CancellationToken, Task>? _removeDirectory;
     private readonly Func<string, string, CancellationToken, Task>? _mkdirNested;
     private readonly Func<string, CancellationToken, Task>? _mkdirRoot;
     private readonly Func<string, string, CancellationToken, Task>? _mkdirChild;
@@ -65,7 +67,9 @@ internal sealed class V8FuseNamedProjection : ILinuxFuseBackend, ILinuxFuseExact
         Func<string, string, CancellationToken, Task<NewFile>>? createNested = null,
         Func<string, string, CancellationToken, Task>? mkdirNested = null,
         Func<Binding, string, CancellationToken, Task>? moveFile = null,
-        Func<Binding, CancellationToken, Task>? unlinkFile = null)
+        Func<Binding, CancellationToken, Task>? unlinkFile = null,
+        Func<string, string, CancellationToken, Task>? moveDirectory = null,
+        Func<string, CancellationToken, Task>? removeDirectory = null)
     {
         bool supported = platform == E2eeFusePlatform.LinuxFuse3 && OperatingSystem.IsLinux()
             || platform == E2eeFusePlatform.MacFuse && OperatingSystem.IsMacOS() && readOnly;
@@ -84,6 +88,8 @@ internal sealed class V8FuseNamedProjection : ILinuxFuseBackend, ILinuxFuseExact
         _moveFile = moveFile;
         _unlinkRoot = unlinkRoot;
         _unlinkFile = unlinkFile;
+        _moveDirectory = moveDirectory;
+        _removeDirectory = removeDirectory;
         _getVerifiedState = getVerifiedState ?? throw new ArgumentNullException(nameof(getVerifiedState));
         _open = open ?? throw new ArgumentNullException(nameof(open));
         _openRead = openRead;
@@ -538,7 +544,32 @@ internal sealed class V8FuseNamedProjection : ILinuxFuseBackend, ILinuxFuseExact
         }
         finally { _lifecycle.Release(); }
     }
-    public Task RmdirAsync(string path, CancellationToken ct = default) => throw new NotSupportedException();
+    public async Task RmdirAsync(string path, CancellationToken ct = default)
+    {
+        string name = Validate(path);
+        if (name.Length == 0 || _removeDirectory is null) throw new NotSupportedException("Directory removal is unavailable.");
+        int split = name.LastIndexOf('/');
+        string parent = split < 0 ? "" : name[..split], leaf = name[(split + 1)..];
+        await _lifecycle.WaitAsync(ct);
+        try
+        {
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            _loginLifetime.ThrowIfCancellationRequested();
+            lock (_stateGate)
+            {
+                if (_active is not null) throw new E2eeConflictException("Close the active file handle before directory removal.");
+                if (!_children.TryGetValue(name, out var kids)) throw new DirectoryNotFoundException();
+                if (kids.Count != 0) throw new E2eeDirectoryNotEmptyException();
+            }
+            await _removeDirectory(name, ct);
+            lock (_stateGate)
+            {
+                _children.Remove(name);
+                _children[parent].Remove((leaf, true));
+            }
+        }
+        finally { _lifecycle.Release(); }
+    }
     public async Task UnlinkAsync(string path, CancellationToken ct = default)
     {
         string name = Validate(path);
@@ -573,9 +604,9 @@ internal sealed class V8FuseNamedProjection : ILinuxFuseBackend, ILinuxFuseExact
     public async Task RenameAsync(string sourcePath, string destinationPath, bool replace, CancellationToken ct = default)
     {
         string source = Validate(sourcePath), dest = Validate(destinationPath);
-        if (source.Length == 0 || dest.Length == 0 || _moveFile is null && (_renameRoot is null || replace
-            || source.Contains('/') || dest.Contains('/')))
-            throw new NotSupportedException("Only explicitly enabled file rename without replacement is supported.");
+        if (source.Length == 0 || dest.Length == 0 || _moveDirectory is null && _moveFile is null
+            && (_renameRoot is null || replace || source.Contains('/') || dest.Contains('/')))
+            throw new NotSupportedException("Only explicitly enabled rename without replacement is supported.");
         int sourceSplit = source.LastIndexOf('/'), destSplit = dest.LastIndexOf('/');
         string sourceParent = sourceSplit < 0 ? "" : source[..sourceSplit], sourceLeaf = source[(sourceSplit + 1)..];
         string destParent = destSplit < 0 ? "" : dest[..destSplit], destLeaf = dest[(destSplit + 1)..];
@@ -584,26 +615,68 @@ internal sealed class V8FuseNamedProjection : ILinuxFuseBackend, ILinuxFuseExact
         {
             ObjectDisposedException.ThrowIf(_disposed, this);
             _loginLifetime.ThrowIfCancellationRequested();
-            Binding binding;
+            Binding? binding = null;
+            string[] subtreeDirs = [], subtreeFiles = [];
+            bool directory;
+            string prefix = source + "/";
+            string Remap(string old) => dest + old[source.Length..];
             lock (_stateGate)
             {
                 if (_active is not null) throw new E2eeConflictException("Close the active file handle before renaming.");
-                if (!_files.TryGetValue(source, out var existing)) throw new FileNotFoundException();
-                binding = existing;
-                if (_moveFile is not null && source == dest) return;
+                directory = _children.ContainsKey(source);
+                if (directory)
+                {
+                    if (_moveDirectory is null) throw new NotSupportedException("Directory moves are unavailable.");
+                    if (source == dest) return;
+                    if (dest.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
+                        throw new ArgumentException("Cannot move a directory into its own subtree.");
+                    subtreeDirs = _children.Keys.Where(k => k == source || k.StartsWith(prefix, StringComparison.Ordinal)).ToArray();
+                    subtreeFiles = _files.Keys.Where(k => k.StartsWith(prefix, StringComparison.Ordinal)).ToArray();
+                    // Validate every resulting path, not merely the moved node.
+                    var movedKeys = subtreeDirs.Concat(subtreeFiles).ToHashSet(StringComparer.Ordinal);
+                    var untouched = _children.Keys.Concat(_files.Keys).Where(k => !movedKeys.Contains(k))
+                        .ToHashSet(StringComparer.OrdinalIgnoreCase);
+                    foreach (var k in movedKeys)
+                        if (!untouched.Add(Validate(Remap(k)))) throw new E2eeFileExistsException();
+                }
+                else
+                {
+                    if (!_files.TryGetValue(source, out binding)) throw new FileNotFoundException();
+                    if (_moveFile is null && (_renameRoot is null || replace || source.Contains('/') || dest.Contains('/')))
+                        throw new NotSupportedException("File moves are unavailable.");
+                    if (_moveFile is not null && source == dest) return;
+                }
                 if (!_children.TryGetValue(destParent, out var siblings)) throw new DirectoryNotFoundException();
                 if (siblings.Any(e => string.Equals(e.Name, destLeaf, StringComparison.OrdinalIgnoreCase)))
                     throw new E2eeFileExistsException();
             }
-            if (_moveFile is not null) await _moveFile(binding, dest, ct);
-            else await _renameRoot!(binding, dest, ct);
-            lock (_stateGate)
+            if (directory)
             {
-                _files.Remove(source);
-                _files.Add(dest, binding with { Path = dest });
-                _seen.Remove(source);
-                _children[sourceParent].Remove((sourceLeaf, false));
-                _children[destParent].Add((destLeaf, false));
+                await _moveDirectory!(source, dest, ct);
+                lock (_stateGate)
+                {
+                    _children[sourceParent].Remove((sourceLeaf, true));
+                    _children[destParent].Add((destLeaf, true));
+                    var lists = subtreeDirs.Select(k => (Path: Remap(k), Children: _children[k])).ToArray();
+                    var files = subtreeFiles.Select(k => _files[k] with { Path = Remap(k) }).ToArray();
+                    foreach (var k in subtreeDirs) _children.Remove(k);
+                    foreach (var k in subtreeFiles) { _files.Remove(k); _seen.Remove(k); }
+                    foreach (var item in lists) _children.Add(item.Path, item.Children);
+                    foreach (var item in files) _files.Add(item.Path, item);
+                }
+            }
+            else
+            {
+                if (_moveFile is not null) await _moveFile(binding!, dest, ct);
+                else await _renameRoot!(binding!, dest, ct);
+                lock (_stateGate)
+                {
+                    _files.Remove(source);
+                    _files.Add(dest, binding! with { Path = dest });
+                    _seen.Remove(source);
+                    _children[sourceParent].Remove((sourceLeaf, false));
+                    _children[destParent].Add((destLeaf, false));
+                }
             }
         }
         finally { _lifecycle.Release(); }

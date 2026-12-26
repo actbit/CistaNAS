@@ -22,7 +22,7 @@ internal sealed class V8FuseVerifiedOwnerMount(
         E2eeFusePlatform platform = E2eeFusePlatform.LinuxFuse3, V8PinnedReadScope? knownLengthTarget = null,
         Func<Guid>? allocateKnownLengthOperation = null, bool allowBoundedRandomReplacement = false,
         bool allowPrivateDifferentialReplacement = false, bool allowVolumeDifferentialReplacement = false,
-        bool allowNestedFileCreate = false, bool allowNestedMkdir = false, bool allowFileMove = false, bool allowFileUnlink = false)
+        bool allowNestedFileCreate = false, bool allowNestedMkdir = false, bool allowFileMove = false, bool allowFileUnlink = false, bool allowDirectoryMutation = false)
     {
         bool supported = platform == E2eeFusePlatform.LinuxFuse3 && OperatingSystem.IsLinux()
             || platform == E2eeFusePlatform.MacFuse && OperatingSystem.IsMacOS() && readOnly;
@@ -48,7 +48,7 @@ internal sealed class V8FuseVerifiedOwnerMount(
         using var starting = CancellationTokenSource.CreateLinkedTokenSource(ct, loginLifetime);
         starting.Token.ThrowIfCancellationRequested();
         if (readOnly && (allowRootCreate || allowRootMkdir || allowRootRenameWithoutReplacement || allowRootUnlink
-            || allowRootChildCreate || allowRootChildMkdir || allowDeeperFileCreate || allowNestedFileCreate || allowNestedMkdir || allowFileMove || allowFileUnlink))
+            || allowRootChildCreate || allowRootChildMkdir || allowDeeperFileCreate || allowNestedFileCreate || allowNestedMkdir || allowFileMove || allowFileUnlink || allowDirectoryMutation))
             throw new ArgumentException("A read-only mount cannot enable write capabilities.");
         if (allowVolumeDifferentialReplacement && !await client.IsPrivateVolumeDifferentialAvailableAsync(owner, volume.Scope.VolumeId, starting.Token))
             throw new NotSupportedException("The explicitly configured private volume differential writer is unavailable.");
@@ -68,6 +68,8 @@ internal sealed class V8FuseVerifiedOwnerMount(
             throw new NotSupportedException("The V8 file move capability is unavailable.");
         if (allowFileUnlink && !await client.IsOwnerFileUnlinkAvailableAsync(owner, starting.Token))
             throw new NotSupportedException("The V8 file unlink capability is unavailable.");
+        if (allowDirectoryMutation && !await client.IsOwnerDirectoryMutationAvailableAsync(owner, starting.Token))
+            throw new NotSupportedException("The V8 directory mutation capability is unavailable.");
         byte[] password = await readOwnedVolumePassword(starting.Token);
         byte[] group;
         try
@@ -116,7 +118,9 @@ internal sealed class V8FuseVerifiedOwnerMount(
                 createNested: allowNestedFileCreate ? CreateNestedAsync : null,
                 mkdirNested: allowNestedMkdir ? MkdirNestedAsync : null,
                 moveFile: allowFileMove ? MoveFileAsync : null,
-                unlinkFile: allowFileUnlink ? UnlinkFileAsync : null), group, logout);
+                unlinkFile: allowFileUnlink ? UnlinkFileAsync : null,
+                moveDirectory: allowDirectoryMutation ? MoveDirectoryAsync : null,
+                removeDirectory: allowDirectoryMutation ? RemoveDirectoryAsync : null), group, logout);
 
             async Task<V8VerifiedNamespace> RequireSnapshot(long minimum, CancellationToken token)
                 => await client.ListVerifiedOwnerNamespaceAsync(owner, pinnedOwner, scope.VolumeId, scope.KeyEpoch,
@@ -208,8 +212,8 @@ internal sealed class V8FuseVerifiedOwnerMount(
                 if (slash >= 0)
                 {
                     var parent = latest.Entries.SingleOrDefault(e => e.RelativePath == path[..slash] && e.FileScope is null);
-                    if (parent?.AuthenticatedName?.Mutation is not { FileId: null, NodeRevision: 1, ContentGeneration: 0 } directory
-                        || directory.NodeId != directory.OperationId)
+                    if (parent?.AuthenticatedName?.Mutation is not { FileId: null, ContentGeneration: 0 } directory
+                        || !allowDirectoryMutation && (directory.NodeRevision != 1 || directory.NodeId != directory.OperationId))
                         throw new DirectoryNotFoundException("The authenticated destination directory is unavailable.");
                     parentId = directory.NodeId;
                 }
@@ -230,6 +234,59 @@ internal sealed class V8FuseVerifiedOwnerMount(
                 if (!await client.MoveVerifiedOwnerFileAsync(owner, verifiedName, proposed, loginLifetime, token))
                     throw new E2eeConflictException("The authenticated V8 file move conflicted.");
                 paths[current.File.FileId] = path;
+            }
+
+            async Task MoveDirectoryAsync(string source, string dest, CancellationToken token)
+            {
+                var snapshot = await RequireSnapshot(Volatile.Read(ref minimumRevision), token);
+                Interlocked.Exchange(ref minimumRevision, snapshot.CatalogRevision);
+                var old = snapshot.Entries.SingleOrDefault(e => e.RelativePath == source && e.FileScope is null)?.AuthenticatedName
+                    ?? throw new DirectoryNotFoundException();
+                int slash = dest.LastIndexOf('/');
+                Guid? parent = slash < 0 ? null : snapshot.Entries.SingleOrDefault(e =>
+                    e.RelativePath == dest[..slash] && e.FileScope is null)?.AuthenticatedName?.Mutation.NodeId
+                    ?? throw new DirectoryNotFoundException();
+                byte[] phrase = await readOwnedCommunicationPassword(token);
+                V8AuthenticatedNamespaceRecord proposed;
+                try
+                {
+                    loginLifetime.ThrowIfCancellationRequested();
+                    token.ThrowIfCancellationRequested();
+                    proposed = V8NamespaceRecords.Seal(dest[(slash + 1)..], group, old.Mutation with
+                    {
+                        ParentNodeId = parent, NodeRevision = checked(old.Mutation.NodeRevision + 1), OperationId = Guid.NewGuid(),
+                        PreviousNameSha256 = V8NamespaceRecords.PreviousNameDigest(old)
+                    }, owner.Pin, phrase, owner.SigningSalt, owner.SigningDerivationVersion);
+                }
+                finally { CryptographicOperations.ZeroMemory(phrase); }
+                if (!await client.MoveVerifiedOwnerDirectoryAsync(owner, old, proposed, loginLifetime, token))
+                    throw new E2eeConflictException("The authenticated V8 directory move conflicted.");
+                string prefix = source + "/";
+                foreach (var path in paths.ToArray())
+                    if (path.Value.StartsWith(prefix, StringComparison.Ordinal))
+                        paths[path.Key] = dest + path.Value[source.Length..];
+            }
+
+            async Task RemoveDirectoryAsync(string path, CancellationToken token)
+            {
+                var snapshot = await RequireSnapshot(Volatile.Read(ref minimumRevision), token);
+                Interlocked.Exchange(ref minimumRevision, snapshot.CatalogRevision);
+                var old = snapshot.Entries.SingleOrDefault(e => e.RelativePath == path && e.FileScope is null)?.AuthenticatedName
+                    ?? throw new DirectoryNotFoundException();
+                if (snapshot.Entries.Any(e => e.RelativePath.StartsWith(path + "/", StringComparison.Ordinal)))
+                    throw new E2eeDirectoryNotEmptyException();
+                byte[] phrase = await readOwnedCommunicationPassword(token);
+                V8DirectoryUnlinkProof proof;
+                try
+                {
+                    loginLifetime.ThrowIfCancellationRequested();
+                    token.ThrowIfCancellationRequested();
+                    proof = V8NamespaceRecords.SealDirectoryUnlink(old, Guid.NewGuid(), owner.Pin, phrase,
+                        owner.SigningSalt, owner.SigningDerivationVersion);
+                }
+                finally { CryptographicOperations.ZeroMemory(phrase); }
+                if (!await client.UnlinkVerifiedOwnerDirectoryAsync(owner, proof, loginLifetime, token))
+                    throw new E2eeConflictException("The authenticated V8 directory removal conflicted.");
             }
 
             Task MkdirRootAsync(string leaf, CancellationToken token)
@@ -254,8 +311,9 @@ internal sealed class V8FuseVerifiedOwnerMount(
                 {
                     var resolved = latest.Entries.SingleOrDefault(x => x.RelativePath == parent && x.FileScope is null);
                     if (resolved?.AuthenticatedName?.Mutation is not { FileId: null,
-                            NodeRevision: 1, ContentGeneration: 0 } found || found.NodeId == Guid.Empty
-                        || found.NodeId != found.OperationId || !nested && found.ParentNodeId is not null)
+                            ContentGeneration: 0 } found || found.NodeId == Guid.Empty
+                        || (!nested || !allowDirectoryMutation) && (found.NodeRevision != 1 || found.NodeId != found.OperationId)
+                        || !nested && found.ParentNodeId is not null)
                         throw new E2eeConflictException("The verified immutable parent directory is unavailable.");
                     parentId = found.NodeId;
                 }
@@ -303,11 +361,12 @@ internal sealed class V8FuseVerifiedOwnerMount(
                 {
                     var directory = latest.Entries.SingleOrDefault(e => e.RelativePath == parent && e.FileScope is null);
                     if (directory?.AuthenticatedName?.Mutation is not { FileId: null,
-                            NodeRevision: 1, ContentGeneration: 0 } m || m.NodeId == Guid.Empty)
+                            ContentGeneration: 0 } m || m.NodeId == Guid.Empty
+                            || (!nested || !allowDirectoryMutation) && m.NodeRevision != 1)
                         throw new E2eeConflictException("The independently verified directory is unavailable.");
                     if (nested)
                     {
-                        if (m.NodeId != m.OperationId) throw new E2eeConflictException("The verified immutable parent identity is unavailable.");
+                        if (!allowDirectoryMutation && m.NodeId != m.OperationId) throw new E2eeConflictException("The verified parent identity is unavailable.");
                     }
                     else if (deeper)
                     {

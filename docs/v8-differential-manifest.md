@@ -509,3 +509,46 @@ unlink and reject substituted terminal signed frames.
 This is not recursive directory deletion, physical object reclamation,
 capacity credit, POSIX persistence of already-open reads after unlink,
 or ordinary Program activation.
+
+### Directory moves and empty-directory terminal removal
+
+An explicit private `owner-directory-mutation-v1` capability permits
+no-replace rename/move of an existing directory, including its subtree,
+and separately signed removal of an empty directory. Directory identity
+is stable and content generation remains zero. A move signs the complete
+predecessor digest and advances the name revision; terminal removal has
+its own signed previous frame, operation ID and terminal revision.
+File-content receipts are not overloaded: the SQLite and PostgreSQL
+migration adds a separate bounded, append-only directory mutation
+receipt table. Upgrading an old schema preserves its existing namespace;
+downgrade is refused once any new receipt exists.
+
+The volume catalog authority fence checks exact current signed name
+history, destination sibling token and the entire resulting graph,
+including all descendant directory and file depths. A destination
+inside its own subtree, a depth-17 descendant, a stale signed frame or
+a non-empty removal is refused. The server cannot search the opaque
+parent inside an unfinished initial file admission, so directory
+mutations conservatively conflict while any initial admission in the
+volume lacks its completed receipt. This does not release that charge.
+
+FUSE validates all resulting canonical path lengths and aliases, updates
+descendant directory/file paths and the verified file-ID map after the
+confirmed receipt, and returns ENOTEMPTY for non-empty rmdir. Nested
+creation and file moves use the verified current directory identity,
+including moved ancestors. A removed directory identity cannot be
+re-created; the old path may be created with a new node identity.
+
+The online namespace and independently restored pair verify each live
+directory's initial frame and every linked transition, and distinguish
+signed terminal histories from missing live nodes. All directory
+creations, moves and terminal removals count towards the same catalog
+cut. Native qualification moves a non-empty subtree repeatedly, writes
+an existing descendant and creates another under the moved parent,
+rejects self-descendant moves, stale frames, occupied destinations and
+non-empty deletion, removes/recreates empty directories, and restores
+four file hashes. Storage qualification refuses a depth-overflow
+descendant move, checks actual upgraded SQLite and PostgreSQL pairs,
+and rejects tampered terminal signatures. No recursive directory
+deletion, object credit, unbounded history or ordinary Program
+activation is included.

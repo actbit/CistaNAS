@@ -89,8 +89,15 @@ internal sealed class V8NamespaceReadService(AppDbContext db, IStorageProvider s
             || renamed.Select(r => r.CatalogRevision).Distinct().Count() != renamed.Length)
             return null;
         var history = renamed.GroupBy(r => r.NodeId).ToDictionary(g => g.Key, g => g.ToArray());
+        var directoryHistory = await V8DirectoryHistory.ReadAsync(db, deployment, volume, epoch, ct);
+        if (directoryHistory is null) return null;
+        var directories = rows.Where(r => r.FileId is null).ToDictionary(r => r.NodeId);
+        foreach (var row in rows)
+            if (row.ParentCollisionKey != (row.ParentNodeId ?? Guid.Empty)
+                || !V8DirectoryParentChain.TryDepth(directories, deployment, volume, epoch, row.NodeId, row.ParentNodeId, out _))
+                return null;
         V8ContactIdentityCard? historyOwner = null;
-        if (history.Count > 0 || unlinked.Length > 0 || expected.Any(f => V8SequentialMarker.IsNamed(f.ObjectManifest) || V8DeltaMarker.TryRead(f.ObjectManifest, out _, out _, out _)))
+        if (directories.Count > 0 || directoryHistory.Count > 0 || history.Count > 0 || unlinked.Length > 0 || expected.Any(f => V8SequentialMarker.IsNamed(f.ObjectManifest) || V8DeltaMarker.TryRead(f.ObjectManifest, out _, out _, out _)))
         {
             var identity = await db.V8SigningIdentities.AsNoTracking().SingleOrDefaultAsync(
                 i => i.DeploymentId == deployment && i.UserId == volumeScope.OwnerId, ct);
@@ -132,7 +139,10 @@ internal sealed class V8NamespaceReadService(AppDbContext db, IStorageProvider s
                 return null;
             if (row.FileId is not { } file)
             {
-                entries.Add(new(record, null, null));
+                directoryHistory.Remove(row.NodeId, out var dirHistory);
+                if (historyOwner is null || V8DirectoryHistory.VerifyLive(record, dirHistory ?? [], historyOwner, volumeScope.Revision) is not { } initialDirectory)
+                    return null;
+                entries.Add(new(record, null, null, row.NodeRevision == 1 ? null : initialDirectory));
                 continue;
             }
             var scope = new V8FileDekContext(deployment, volume, file, epoch);
@@ -221,6 +231,12 @@ internal sealed class V8NamespaceReadService(AppDbContext db, IStorageProvider s
                 return null;
             entries.Add(new(record, proof, descriptor.EncryptedMetadata,
                 ReferenceEquals(initialName, record) ? null : initialName));
+        }
+        foreach (var removedDirectory in directoryHistory)
+        {
+            if (historyOwner is null || rows.Any(r => r.NodeId == removedDirectory.Key)
+                || V8DirectoryHistory.VerifyTerminal(removedDirectory.Value, historyOwner, volumeScope.Revision) is null)
+                return null;
         }
         // Do not expose a directory-only snapshot to a receiver until a reusable verified
         // recipient-grant service is factored out. Empty means no data to reveal.

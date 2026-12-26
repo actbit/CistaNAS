@@ -109,6 +109,24 @@ public sealed class V8NamespaceRecordsTests
         Assert.False(V8NamespaceRecords.VerifyRootUnlink(rootNew, pin, card));
     }
 
+    [Fact]
+    public void DirectoryMoveAndTerminalProofUseDistinctIdentityAndLinkedStatement()
+    {
+        var (fileScope, key, salt, card, pin) = Fixture();
+        var initial = fileScope with { FileId = null, ContentGeneration = 0, OperationId = fileScope.NodeId };
+        var first = V8NamespaceRecords.Seal("directory", key, initial, pin, "synthetic test password"u8, salt, 1);
+        var moved = initial with { NodeRevision = 2, ParentNodeId = Guid.NewGuid(), OperationId = Guid.NewGuid(),
+            PreviousNameSha256 = V8NamespaceRecords.PreviousNameDigest(first) };
+        var second = V8NamespaceRecords.Seal("moved", key, moved, pin, "synthetic test password"u8, salt, 1);
+        Assert.Equal("moved", V8NamespaceRecords.Open(moved, pin, card, second, key));
+        var terminal = V8NamespaceRecords.SealDirectoryUnlink(second, Guid.NewGuid(), pin, "synthetic test password"u8, salt, 1);
+        Assert.True(V8NamespaceRecords.VerifyDirectoryUnlink(terminal, pin, card));
+        Assert.False(V8NamespaceRecords.VerifyDirectoryUnlink(terminal with { PreviousName = first }, pin, card));
+        Assert.False(V8NamespaceRecords.VerifyDirectoryUnlink(terminal with { OperationId = moved.OperationId }, pin, card));
+        Assert.Throws<ArgumentException>(() => V8NamespaceRecords.SealFileUnlink(second, 1, Guid.NewGuid(),
+            pin, "synthetic test password"u8, salt, 1));
+    }
+
     private static (V8NamespaceMutation, byte[], byte[], V8ContactIdentityCard, V8SlotSignerPin) Fixture()
     {
         var deployment = Guid.NewGuid();

@@ -759,6 +759,61 @@ namespace CistaNAS.Web.Migrations.PostgreSql.Migrations
                         });
                 });
 
+            modelBuilder.Entity("CistaNAS.Web.Identity.V8DirectoryMutationReceiptRecord", b =>
+                {
+                    b.Property<Guid>("DeploymentId")
+                        .HasColumnType("uuid");
+
+                    b.Property<Guid>("VolumeId")
+                        .HasColumnType("uuid");
+
+                    b.Property<int>("KeyEpoch")
+                        .HasColumnType("integer");
+
+                    b.Property<Guid>("OperationId")
+                        .HasColumnType("uuid");
+
+                    b.Property<long>("CatalogRevision")
+                        .HasColumnType("bigint");
+
+                    b.Property<byte[]>("NewAuthenticatedName")
+                        .HasMaxLength(8192)
+                        .HasColumnType("bytea");
+
+                    b.Property<Guid>("NodeId")
+                        .HasColumnType("uuid");
+
+                    b.Property<long>("NodeRevision")
+                        .HasColumnType("bigint");
+
+                    b.Property<byte[]>("PreviousAuthenticatedName")
+                        .IsRequired()
+                        .HasMaxLength(8192)
+                        .HasColumnType("bytea");
+
+                    b.Property<byte[]>("TerminalSignature")
+                        .HasMaxLength(3309)
+                        .HasColumnType("bytea");
+
+                    b.HasKey("DeploymentId", "VolumeId", "KeyEpoch", "OperationId");
+
+                    b.HasIndex("DeploymentId", "VolumeId", "KeyEpoch", "CatalogRevision")
+                        .IsUnique();
+
+                    b.HasIndex("DeploymentId", "VolumeId", "KeyEpoch", "NodeId", "NodeRevision")
+                        .IsUnique()
+                        .HasDatabaseName("IX_V8DirectoryMutationReceipts_DeploymentId_VolumeId_KeyEpoch~1");
+
+                    b.ToTable("V8DirectoryMutationReceipts", null, t =>
+                        {
+                            t.HasCheckConstraint("CK_V8DirectoryMutationReceipts_Coordinates", "\"KeyEpoch\" >= 1 AND \"NodeRevision\" >= 2 AND \"CatalogRevision\" >= 2");
+
+                            t.HasCheckConstraint("CK_V8DirectoryMutationReceipts_OneProof", "(\"NewAuthenticatedName\" IS NOT NULL AND \"TerminalSignature\" IS NULL) OR (\"NewAuthenticatedName\" IS NULL AND \"TerminalSignature\" IS NOT NULL)");
+
+                            t.HasCheckConstraint("CK_V8DirectoryMutationReceipts_Operation", "\"OperationId\" <> '00000000-0000-0000-0000-000000000000' AND \"NodeId\" <> '00000000-0000-0000-0000-000000000000'");
+                        });
+                });
+
             modelBuilder.Entity("CistaNAS.Web.Identity.V8FileDescriptorRecord", b =>
                 {
                     b.Property<Guid>("DeploymentId")
@@ -1640,6 +1695,17 @@ namespace CistaNAS.Web.Migrations.PostgreSql.Migrations
                 });
 
             modelBuilder.Entity("CistaNAS.Web.Identity.V8DeltaOverlayPageRecord", b =>
+                {
+                    b.HasOne("CistaNAS.Web.Identity.V8VolumeAuthorityRecord", "Volume")
+                        .WithMany()
+                        .HasForeignKey("DeploymentId", "VolumeId")
+                        .OnDelete(DeleteBehavior.Restrict)
+                        .IsRequired();
+
+                    b.Navigation("Volume");
+                });
+
+            modelBuilder.Entity("CistaNAS.Web.Identity.V8DirectoryMutationReceiptRecord", b =>
                 {
                     b.HasOne("CistaNAS.Web.Identity.V8VolumeAuthorityRecord", "Volume")
                         .WithMany()
