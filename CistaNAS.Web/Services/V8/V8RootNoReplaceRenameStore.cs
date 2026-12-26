@@ -85,8 +85,10 @@ internal sealed class V8RootNoReplaceRenameStore(AppDbContext db)
         var scope = new V8FileDekContext(deployment, volume, file, epoch);
         // Do not mutate the name while a differential transfer is admitted
         // and not yet published. The same catalog authority lock fences both.
-        if (await db.Set<V8DeltaAdmissionRecord>().AsNoTracking().AnyAsync(r =>
-            r.DeploymentId == deployment && r.VolumeId == volume && r.FileId == file && !r.Committed, ct))
+        if (await db.Set<V8DeltaDraftRecord>().AsNoTracking().AnyAsync(r =>
+                r.DeploymentId == deployment && r.VolumeId == volume && r.FileId == file, ct)
+            || await db.Set<V8DeltaAdmissionRecord>().AsNoTracking().AnyAsync(r =>
+                r.DeploymentId == deployment && r.VolumeId == volume && r.FileId == file && !r.Committed, ct))
             return V8DescriptorWriteResult.Conflict;
         var canonical = await db.Set<V8FileDescriptorRecord>().AsNoTracking().SingleOrDefaultAsync(r =>
             r.DeploymentId == deployment && r.VolumeId == volume && r.FileId == file && r.KeyEpoch == epoch

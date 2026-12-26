@@ -44,11 +44,14 @@ internal sealed record V8DeltaCommitted(V8DeltaIntent Intent, IReadOnlyList<V8De
 /// <summary>Scoped bounded consecutive named differential publisher. Actual immutable
 /// storage and DB CAS, exact stable operation receipt, separately verified predecessor
 /// chain, no ordinary runtime registration or reclamation.</summary>
-internal sealed class V8DeltaCommittedStore(AppDbContext db, IStorageProvider storage, V8SlotSignerPin pin)
+internal sealed partial class V8DeltaCommittedStore(AppDbContext db, IStorageProvider storage, V8SlotSignerPin pin)
 {
     private const int MaxAdmissionsPerVolume = V8DeltaSavePreparation.MaxRetainedAdmissions;
     private const long MaxRetainedChangedBytes = 2 * V8DeltaSavePreparation.MaxChangedCiphertextBytes;
     private string Owner => pin.UserId;
+    private AppDbContext DraftDb => db;
+    private V8SlotSignerPin DraftPin => pin;
+    private bool DraftImmutableCreate => storage.SupportsImmutableCreate;
 
     internal async Task<V8PinnedReadScope> StageAndPublishAsync(V8DeltaPreparedSave supplied, CancellationToken ct = default)
     {
@@ -155,12 +158,14 @@ internal sealed class V8DeltaCommittedStore(AppDbContext db, IStorageProvider st
         return intent.Target;
     }
 
-    private async Task StageVerifiedBodyAsync(Reserved admitted, int ordinal, byte[] body, CancellationToken ct)
+    private Task StageVerifiedBodyAsync(Reserved admitted, int ordinal, byte[] body, CancellationToken ct)
+        => StageVerifiedBodyAsync(admitted.Baseline, admitted.Objects[ordinal], body, ct);
+
+    private async Task StageVerifiedBodyAsync(Baseline baseline, V8DeltaObject row, byte[] body, CancellationToken ct)
     {
-        var row = admitted.Objects[ordinal];
         if (body.Length != row.Length || !MatchesHash(body, row.Sha256))
             throw new InvalidDataException("Changed ciphertext did not match its reserved bytes.");
-        if (ordinal == 0) await VerifyPreservedSaltAsync(admitted, body, ct);
+        if (row.Ordinal == 0) await VerifyPreservedSaltAsync(baseline, body, ct);
         using var source = new MemoryStream(body, writable: false);
         try { _ = await storage.TryCreateImmutableAsync(row.Key, source, ct); }
         catch (Exception ex) when (!ct.IsCancellationRequested && ex is IOException or HttpRequestException or AmazonS3Exception)
@@ -172,9 +177,9 @@ internal sealed class V8DeltaCommittedStore(AppDbContext db, IStorageProvider st
         CryptographicOperations.ZeroMemory(readback);
     }
 
-    private async Task VerifyPreservedSaltAsync(Reserved admitted, byte[] body, CancellationToken ct)
+    private async Task VerifyPreservedSaltAsync(Baseline baseline, byte[] body, CancellationToken ct)
     {
-        byte[] oldFirst = await ReadVerifiedAsync(admitted.Baseline.Objects[0], ct);
+        byte[] oldFirst = await ReadVerifiedAsync(baseline.Objects[0], ct);
         try
         {
             if (!CryptographicOperations.FixedTimeEquals(oldFirst.AsSpan(0, E2eeCrypto.SaltSize),
@@ -193,7 +198,7 @@ internal sealed class V8DeltaCommittedStore(AppDbContext db, IStorageProvider st
             try
             {
                 if (row.Ordinal == 0 && intent.Chunks[0].Changed)
-                    await VerifyPreservedSaltAsync(admitted, verified, ct);
+                    await VerifyPreservedSaltAsync(admitted.Baseline, verified, ct);
             }
             finally { CryptographicOperations.ZeroMemory(verified); }
         }
@@ -204,7 +209,8 @@ internal sealed class V8DeltaCommittedStore(AppDbContext db, IStorageProvider st
         V8FileDekRecord Dek, byte[] EncryptedMetadata, V8ConferredFileProof OwnerProof, V8DeltaObject[] Objects);
     private sealed record Reserved(bool Committed, Baseline Baseline, V8DeltaObject[] Objects);
 
-    private async Task<Reserved> ReserveAsync(V8DeltaIntent intent, byte[] digest, CancellationToken ct)
+    private async Task<Reserved> ReserveAsync(V8DeltaIntent intent, byte[] digest, CancellationToken ct,
+        bool requireDraftOrExisting = false)
     {
         RequireStandalone();
         var file = intent.Target.File;
@@ -233,12 +239,15 @@ internal sealed class V8DeltaCommittedStore(AppDbContext db, IStorageProvider st
         {
             if (await Admissions(file).AnyAsync(r => !r.Committed || r.ExpectedGeneration == intent.Target.ContentGeneration - 1, ct))
                 throw new InvalidDataException("The private target already has another pending or same-generation reservation.");
-            var all = db.Set<V8DeltaAdmissionRecord>().Where(r => r.DeploymentId == file.DeploymentId
-                && r.VolumeId == file.VolumeId);
             long changedBytes = intent.Chunks.Where(c => c.Changed).Sum(c => (long)c.CiphertextLength);
-            if (await all.CountAsync(ct) >= MaxAdmissionsPerVolume
-                || await all.SumAsync(r => r.ReservedCiphertextBytes, ct) > MaxRetainedChangedBytes - changedBytes)
-                throw new InvalidDataException("The retained private differential byte budget is exhausted.");
+            var draft = await Drafts(file).SingleOrDefaultAsync(ct);
+            if (draft is null)
+            {
+                if (requireDraftOrExisting) throw new InvalidDataException("The differential draft was not reserved.");
+                await CheckDraftAndAdmissionBudgetAsync(file, changedBytes, ct);
+            }
+            else
+                await ConvertExactDraftAsync(intent, baseline, draft, ct);
             // The original admission and its bytes remain retained. This is an
             // additional bounded budget, not a credit or reclamation mechanism.
             db.Add(new V8DeltaAdmissionRecord
@@ -521,10 +530,14 @@ internal sealed class V8DeltaCommittedStore(AppDbContext db, IStorageProvider st
         => new(prior.SaveId, rootSaveId, prior.Target.ContentGeneration, prior.Length, prior.Dek,
             prior.EncryptedMetadata, prior.OwnerProof, refs);
 
-    private async Task<Baseline> RequireCurrentBaselineAsync(V8DeltaIntent intent, CancellationToken ct)
+    private Task<Baseline> RequireCurrentBaselineAsync(V8DeltaIntent intent, CancellationToken ct)
+        => RequireCurrentBaselineAsync(intent.Target, intent.BaselineSaveId, intent.Dek, ct);
+
+    private async Task<Baseline> RequireCurrentBaselineAsync(V8PinnedReadScope target, Guid baselineSave,
+        V8FileDekRecord? dek, CancellationToken ct)
     {
-        var file = intent.Target.File;
-        long generation = intent.Target.ContentGeneration - 1;
+        var file = target.File;
+        long generation = target.ContentGeneration - 1;
         Baseline? baseline;
         if (generation == 2)
         {
@@ -537,9 +550,9 @@ internal sealed class V8DeltaCommittedStore(AppDbContext db, IStorageProvider st
             var previous = await ValidateCommittedAsync(db, row, new(file, generation), pin, ct);
             baseline = previous is null ? null : FromDelta(previous.Intent, previous.Objects.ToArray(), previous.History[0].BaselineSaveId);
         }
-        if (baseline is null || baseline.SaveId != intent.BaselineSaveId
-            || baseline.Dek.Format != intent.Dek.Format
-            || !CryptographicOperations.FixedTimeEquals(baseline.Dek.EncodedEnvelope, intent.Dek.EncodedEnvelope))
+        if (baseline is null || baseline.SaveId != baselineSave
+            || dek is not null && (baseline.Dek.Format != dek.Format
+                || !CryptographicOperations.FixedTimeEquals(baseline.Dek.EncodedEnvelope, dek.EncodedEnvelope)))
             throw new InvalidDataException("The differential target must use the exact current file key and receipt.");
         var receipts = db.Set<V8SaveOperationReceipt>().AsNoTracking().Where(r => r.DeploymentId == file.DeploymentId
             && r.VolumeId == file.VolumeId && r.FileId == file.FileId);

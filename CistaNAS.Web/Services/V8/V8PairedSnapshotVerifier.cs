@@ -206,6 +206,9 @@ internal static class V8PairedSnapshotVerifier
 
         // A pending or orphaned differential reservation is not a backup
         // recovery certificate. Never ignore it as an old-format empty row.
+        if (await db.Set<V8DeltaDraftRecord>().AsNoTracking().AnyAsync(a =>
+                a.DeploymentId == expected.DeploymentId && a.VolumeId == expected.VolumeId, ct))
+            throw new SnapshotRejection("V8 restore contains an unfinished differential pre-admission.");
         var deltaAnchors = await db.Set<V8DeltaAdmissionRecord>().AsNoTracking()
             .Where(a => a.DeploymentId == expected.DeploymentId && a.VolumeId == expected.VolumeId)
             .Take(V8DeltaSavePreparation.MaxRetainedAdmissions + 1).ToArrayAsync(ct);
