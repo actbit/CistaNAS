@@ -7,6 +7,50 @@ namespace CistaNAS.Client.Api;
 
 public sealed partial class CistaNasV8SigningIdentityClient
 {
+    internal const long PrivateDifferentialMaxLength = V8DeltaSavePreparation.MaxLength;
+    internal const int PrivateDifferentialMaxChangedChunks = 16;
+
+    // A private file capability is only a hint. The mount must independently
+    // verify the selected signed name and exact predecessor before accepting writes.
+    internal async Task<V8PinnedReadScope?> ReadPrivateDifferentialCapabilityAsync(V8OwnerVolumesSession login,
+        Guid volumeId, CancellationToken ct = default)
+    {
+        var expected = GetExpectedOwnerScope(login, volumeId);
+        if (!IsNumericLoopbackSession) return null;
+        using var deadline = ReceiverDeadline(ct);
+        using var request = CreateRequest(HttpMethod.Get, V8PrivateDifferentialHttp.Route + $"/capability?volume={volumeId:D}");
+        using var response = await _http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, deadline.Token);
+        if (response.StatusCode == HttpStatusCode.NotFound
+            || response.StatusCode == HttpStatusCode.OK && response.Content.Headers.ContentType?.MediaType == "text/html")
+            return null;
+        if (response.StatusCode == HttpStatusCode.ServiceUnavailable)
+            throw new InvalidOperationException("The private V8 differential writer is stopped.");
+        if (response.StatusCode != HttpStatusCode.OK || response.Headers.CacheControl?.NoStore != true)
+            throw new InvalidDataException("The private V8 differential capability is invalid.");
+        var target = await ReadReceiverJsonAsync<V8PinnedReadScope>(response, 4096, deadline.Token);
+        if (target.ContentGeneration is < 3 or > V8DeltaSavePreparation.MaxGeneration
+            || target.File is not { } file || file.DeploymentId != expected.DeploymentId || file.VolumeId != expected.VolumeId
+            || file.KeyEpoch != expected.KeyEpoch || file.FileId == Guid.Empty)
+            throw new InvalidDataException("The private differential hint does not match the selected owner volume.");
+        return target;
+    }
+
+    internal async Task<V8PinnedReadScope> ReplacePrivateDifferentialOwnerFileAsync(V8OwnerVolumesSession login,
+        V8VerifiedNamespaceEntry entry, V8PinnedReadScope target, Guid operation, long length,
+        IReadOnlyCollection<int> changed, Func<int, int, CancellationToken, ValueTask<byte[]>> readChanged,
+        byte[] groupKey, ReadOnlyMemory<byte> communication, CancellationToken loginLifetime, CancellationToken ct)
+    {
+        RequireOwnerVolumesSession(login);
+        using var linked = CancellationTokenSource.CreateLinkedTokenSource(loginLifetime, ct);
+        var (layout, save) = await ReadPrivateDifferentialBaselineAsync(login, entry, groupKey, loginLifetime, linked.Token);
+        if (layout.Scope.File != target.File || layout.Scope.ContentGeneration != target.ContentGeneration - 1)
+            throw new InvalidDataException("The verified differential predecessor changed.");
+        using var draft = await V8DeltaSavePreparation.PrepareAsync(layout, save, operation, length, changed,
+            readChanged, groupKey, login.Pin, communication, login.SigningSalt, login.SigningDerivationVersion, linked.Token);
+        if (draft.Intent.Target != target) throw new InvalidDataException("Wrong prepared differential target.");
+        return await PublishPrivateDifferentialOwnerFileAsync(login, draft, loginLifetime, linked.Token);
+    }
+
     // Only the ordinary independently verified namespace entry is accepted
     // as authority for the encrypted layout. The private save-ID hint cannot
     // substitute for that metadata or the authenticated chunk commitment.

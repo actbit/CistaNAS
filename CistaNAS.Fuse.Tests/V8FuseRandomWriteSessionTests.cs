@@ -69,6 +69,78 @@ public sealed class V8FuseRandomWriteSessionTests
     }
 
     [Fact]
+    public async Task DifferentialFreezeReadsOnlyDirtyAndShrunkRegrownOrdinals()
+    {
+        using var login = new CancellationTokenSource();
+        var prior = new V8PinnedReadScope(Prior().File, 4);
+        const int original = 20 * Page + 19, retained = 18 * Page + 7, grown = 20 * Page + 37;
+        var readPages = new HashSet<long>();
+        int calls = 0;
+        await using var session = new V8FuseRandomWriteSession(new(prior.File, 5), prior, original,
+            (offset, destination, ct) =>
+            {
+                ct.ThrowIfCancellationRequested();
+                readPages.Add(offset / Page);
+                for (int i = 0; i < destination.Length; i++) destination.Span[i] = unchecked((byte)((offset + i) * 53 + 11));
+                return ValueTask.FromResult(destination.Length);
+            }, () => { }, publish: null, login: login.Token,
+            publishDifferential: async (length, changed, read, ct) =>
+            {
+                calls++;
+                Assert.Equal(grown, length);
+                Assert.Equal(new[] { 2, 18, 19, 20 }, changed);
+                foreach (int ordinal in changed)
+                {
+                    int n = Math.Min(Page, grown - ordinal * Page);
+                    byte[] body = await read(ordinal, n, ct);
+                    try
+                    {
+                        byte[] expected = new byte[n];
+                        for (int i = 0; i < n && ordinal * Page + i < retained; i++)
+                            expected[i] = unchecked((byte)(((long)ordinal * Page + i) * 53 + 11));
+                        if (ordinal == 2) expected[11] = 0x7a;
+                        Assert.Equal(expected, body);
+                    }
+                    finally { System.Security.Cryptography.CryptographicOperations.ZeroMemory(body); }
+                }
+                return new(prior.File, 5);
+            });
+        await session.WriteAsync(new byte[] { 0x7a }, 2 * Page + 11);
+        await session.SetLengthAsync(retained);
+        await session.SetLengthAsync(grown);
+        Assert.Equal(Page, session.RetainedDirtyBytes);
+        Assert.Equal(0, calls);
+        Assert.Equal(new V8PinnedReadScope(prior.File, 5), await session.FsyncAsync());
+        Assert.Equal(1, calls);
+        Assert.Equal(0, session.RetainedDirtyBytes);
+        Assert.Equal(new long[] { 2, 18 }, readPages.Order());
+    }
+
+    [Fact]
+    public async Task DifferentialChangedOrdinalBoundFailsBeforePublicationAndAllowsSmallerRetry()
+    {
+        using var login = new CancellationTokenSource();
+        var prior = Prior();
+        int calls = 0;
+        await using var session = new V8FuseRandomWriteSession(new(prior.File, 3), prior, Page,
+            (_, _, _) => throw new InvalidOperationException("No unchanged baseline bytes needed."), () => { },
+            publish: null, login: login.Token, publishDifferential: async (length, changed, read, ct) =>
+            {
+                calls++;
+                Assert.Equal(2L * Page, length);
+                Assert.Equal(new[] { 1 }, changed);
+                Assert.All(await read(1, Page, ct), value => Assert.Equal(0, value));
+                return new(prior.File, 3);
+            });
+        await session.SetLengthAsync(20L * Page);
+        await Assert.ThrowsAsync<V8FuseWriteLimitException>(() => session.FsyncAsync());
+        Assert.Equal(0, calls);
+        await session.SetLengthAsync(2L * Page);
+        Assert.Equal(new V8PinnedReadScope(prior.File, 3), await session.FsyncAsync());
+        Assert.Equal(1, calls);
+    }
+
+    [Fact]
     public async Task DirtyPageLimitRejectsWholeRequestAndReleaseNeverPublishes()
     {
         using var login = new CancellationTokenSource();

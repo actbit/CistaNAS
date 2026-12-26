@@ -360,17 +360,29 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                         Assert.Equal(15, wire.DeltaStages);
                         var (g4Layout, g4Save) = await ReadCurrentBaselineAsync(smaller.Intent.Target);
                         Assert.Equal(smaller.Intent.SaveId, g4Save);
-                        using var grown = await V8DeltaSavePreparation.PrepareAsync(g4Layout, g4Save, Guid.NewGuid(), finalLength,
-                            [0, 16, 17], Generate, group, ownerPin, phrase, ownerEnrollment.Salt, 1, login.Token);
-                        Assert.All(grown.Intent.Chunks.Where(c => c.Changed), c => Assert.Equal(3, c.Revision));
-                        Assert.Equal(grown.Intent.Target, await ownerClient.PublishPrivateDifferentialOwnerFileAsync(ownerSession, grown, login.Token));
-                        expected = grown.Intent.Target;
+                        var next = new V8PinnedReadScope(smaller.Intent.Target.File, 5);
+                        Guid growOperation = Guid.NewGuid();
+                        if (OperatingSystem.IsLinux())
+                            await DifferentialRandomWriteAsync(ownerClient, ownerSession, state, ownerEnrollment.Card, filename,
+                                next, growOperation, volumePass, phrase, g4Layout.PlaintextLength, finalLength, wire, login.Token,
+                                native: Environment.GetEnvironmentVariable("CISTANAS_QA_SEQ_KERNEL") == "1");
+                        else
+                        {
+                            using var grown = await V8DeltaSavePreparation.PrepareAsync(g4Layout, g4Save, growOperation, finalLength,
+                                [0, 16, 17], Generate, group, ownerPin, phrase, ownerEnrollment.Salt, 1, login.Token);
+                            Assert.All(grown.Intent.Chunks.Where(c => c.Changed), c => Assert.Equal(3, c.Revision));
+                            Assert.Equal(next, await ownerClient.PublishPrivateDifferentialOwnerFileAsync(ownerSession, grown, login.Token));
+                        }
+                        expected = next;
+                        var (verifiedG5, committedGrow) = await ReadCurrentBaselineAsync(next);
+                        Assert.Equal(growOperation, committedGrow);
+                        Assert.All(new[] { 0, 16, 17 }, ordinal => Assert.Equal(3, verifiedG5.Chunks[ordinal].Revision));
                         Assert.Equal(18, wire.DeltaStages);
                         Assert.Equal(4, wire.DeltaFinalSuccesses);
                         Assert.InRange(wire.MaxDeltaStageBody, 1024 * 1024, 1024 * 1024 + 44);
                         await writerDrain.StopAndDrainAsync(login.Token);
                         var stopped = await Assert.ThrowsAsync<HttpRequestException>(() =>
-                            ownerClient.PublishPrivateDifferentialOwnerFileAsync(ownerSession, grown, login.Token));
+                            ownerClient.PublishPrivateDifferentialOwnerFileAsync(ownerSession, draft, login.Token));
                         Assert.Equal(HttpStatusCode.ServiceUnavailable, stopped.StatusCode);
                         Console.WriteLine($"V8_DELTA_PRIVATE_HTTPS_G5_STAGE_FINAL_REPLAY STAGES={wire.DeltaStages} FINAL={wire.DeltaFinalSuccesses} STAGE_LOSS={wire.DeltaStageDropped} FINAL_LOSS={wire.DeltaFinalDropped} MAX_BODY={wire.MaxDeltaStageBody} RECEIVER_AND_SCOPE_DENIED DRAIN_STOPPED");
 

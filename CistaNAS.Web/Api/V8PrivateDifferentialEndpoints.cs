@@ -9,6 +9,7 @@ using CistaNAS.Web.Services.V8;
 using CistaNAS.Web.Storage;
 using Microsoft.AspNetCore.Authentication.JwtBearer;
 using Microsoft.AspNetCore.Authorization;
+using Microsoft.EntityFrameworkCore;
 
 namespace CistaNAS.Web.Api;
 
@@ -48,6 +49,23 @@ internal static class V8PrivateDifferentialEndpoints
             catch (Exception ex) when (!http.RequestAborted.IsCancellationRequested
                 && ex is IOException or HttpRequestException or AmazonS3Exception)
             { return Results.StatusCode(StatusCodes.Status503ServiceUnavailable); }
+        });
+
+        api.MapGet("/capability", async Task<IResult> (Guid volume, CancellationToken ct) =>
+        {
+            if (volume != file.VolumeId) return Results.NotFound();
+            await using var db = open();
+            var row = await db.Set<V8FileDescriptorRecord>().AsNoTracking().SingleOrDefaultAsync(r =>
+                r.DeploymentId == file.DeploymentId && r.VolumeId == file.VolumeId && r.FileId == file.FileId
+                && r.KeyEpoch == file.KeyEpoch, ct);
+            if (row is null || row.Generation is < 2 or >= V8DeltaSavePreparation.MaxGeneration)
+                return Results.NotFound();
+            var current = new V8PinnedReadScope(file, row.Generation);
+            Guid? save = row.Generation == 2
+                ? (await new V8SequentialCommittedReadService(db).DescribeNamedOwnAsync(current, pin, ct))?.Reservation.SaveId
+                : (await new V8DeltaCommittedStore(db, objects, pin).DescribeOwnAsync(current, ct))?.Intent.SaveId;
+            return save is { } id && id != Guid.Empty
+                ? Results.Ok(new V8PinnedReadScope(file, row.Generation + 1)) : Results.NotFound();
         });
 
         // A private hint identifies the current predecessor's operation ID.
