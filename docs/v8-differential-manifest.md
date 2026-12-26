@@ -151,3 +151,18 @@ object before sending. No file body is stored on disk by the client. The
 existing private writer/retention/geometry limitations are unchanged: a
 multi-GiB *declared* manifest codec test is not proof of multi-GiB storage or
 native write readiness.
+
+### Compact sequential final
+
+The private sequential writer now sends a bounded final header rather than
+repeating every staged object declaration. It carries the exact reservation,
+DEK envelope, encrypted layout, owner proof and SHA-256 of the original full
+canonical sequential intent. The server reconstructs the full intent from
+immutable, contiguous durable ordinal declarations, compares the client's
+exact digest, then uses the established readiness/provider verification and
+short authority-fenced publication. A lost reply uses the same header; a
+mismatching digest cannot publish. The previous full-intent final remains
+supported and uses the unchanged canonical receipt digest. The digest can now
+be computed by streaming the same JSON into SHA-256, without allocating a
+second full JSON buffer. No geometry, retained capacity, file visibility, or
+ordinary startup changes are included in this transport step.

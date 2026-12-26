@@ -14,6 +14,30 @@ internal sealed record V8SequentialObject(int Ordinal, int CiphertextLength, str
 internal sealed record V8SequentialStageReceipt(Guid SaveId, V8SequentialObject Object);
 internal sealed record V8SequentialCommitIntent(V8SequentialReservation Reservation, V8FileDekRecord Dek,
     byte[] EncryptedMetadata, V8ConferredFileProof OwnerProof, IReadOnlyList<V8SequentialObject> Objects);
+// The same original canonical intent digest, not a new receipt/signature format.
+// A client supplies the digest of the exact object list it prepared, while the
+// receiver reconstructs the list from durable immutable ordinal declarations.
+internal sealed record V8SequentialCompactFinal(V8SequentialReservation Reservation, V8FileDekRecord Dek,
+    byte[] EncryptedMetadata, V8ConferredFileProof OwnerProof, byte[] IntentSha256)
+{
+    internal static V8SequentialCompactFinal From(V8SequentialCommitIntent intent) =>
+        new(intent.Reservation, intent.Dek, intent.EncryptedMetadata, intent.OwnerProof, V8SequentialIntentDigest.Compute(intent));
+}
+
+internal static class V8SequentialIntentDigest
+{
+    // Preserve SHA256(JsonSerializer.SerializeToUtf8Bytes(intent)) byte-for-byte
+    // without retaining a second complete JSON manifest in memory.
+    internal static byte[] Compute(V8SequentialCommitIntent intent)
+    {
+        using var sha = SHA256.Create();
+        using var sink = new CryptoStream(Stream.Null, sha, CryptoStreamMode.Write, leaveOpen: true);
+        JsonSerializer.Serialize(sink, intent);
+        sink.FlushFinalBlock();
+        return sha.Hash ?? throw new InvalidDataException("Missing sequential intent digest.");
+    }
+}
+
 internal sealed record V8SequentialCommitReceipt(Guid SaveId, V8PinnedReadScope Published);
 
 /// <summary>Use only for transport loss that leaves it unknown whether the peer

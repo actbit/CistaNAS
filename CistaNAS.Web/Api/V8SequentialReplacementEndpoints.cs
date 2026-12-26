@@ -1,6 +1,8 @@
 using System.Net;
 using System.Security.Claims;
 using System.Security.Cryptography;
+using System.Text.Json;
+using System.Text.Json.Serialization;
 using CistaNAS.Shared.Crypto.V8;
 using CistaNAS.Web.Identity;
 using CistaNAS.Web.Services.V8;
@@ -14,6 +16,11 @@ namespace CistaNAS.Web.Api;
 // independently established single-file authority; never infer it from body fields.
 internal static class V8SequentialReplacementEndpoints
 {
+    private static readonly JsonSerializerOptions CompactJson = new(JsonSerializerDefaults.Web)
+    {
+        MaxDepth = 12, PropertyNameCaseInsensitive = false,
+        UnmappedMemberHandling = JsonUnmappedMemberHandling.Disallow, AllowDuplicateProperties = false, NumberHandling = JsonNumberHandling.Strict,
+    };
     internal static void MapPrivateSequentialReplacement(this IEndpointRouteBuilder app, V8PinnedReadScope target, V8SlotSignerPin pin,
         Func<AppDbContext> open, IStorageProvider objects, bool explicitlyEnabled, V8SequentialWriterDrain? writerDrain = null)
         => MapCore(app, target, pin, open, objects, explicitlyEnabled, named: false, writerDrain: writerDrain);
@@ -121,6 +128,25 @@ internal static class V8SequentialReplacementEndpoints
             if (http.Request.ContentLength is not (> 0 and <= 192 * 1024)) return Results.BadRequest();
             var intent = await http.Request.ReadFromJsonAsync<V8SequentialCommitIntent>(ct);
             if (intent?.Reservation?.Target != target) return Results.NotFound();
+            return await FinalizeAsync(intent, ct);
+        });
+        api.MapPost("/final-compact", async Task<IResult> (HttpContext http, CancellationToken ct) =>
+        {
+            if (http.Request.ContentLength is not (> 0 and <= 8192)) return Results.BadRequest();
+            var header = await http.Request.ReadFromJsonAsync<V8SequentialCompactFinal>(CompactJson, ct);
+            if (header?.Reservation?.Target != target) return Results.NotFound();
+            V8SequentialCommitIntent intent;
+            await using (var binding = open())
+            {
+                if (await LoadBoundAsync(binding, header.Reservation.SaveId, ct) != header.Reservation)
+                    return Results.NotFound();
+                intent = await new V8SequentialStagingService(binding, objects, pin.UserId,
+                    enableSecondNamedReplacement, enableBoundedNamedHistory).ReconstructCompactAsync(header, ct);
+            }
+            return await FinalizeAsync(intent, ct, compact: true);
+        });
+        async Task<IResult> FinalizeAsync(V8SequentialCommitIntent intent, CancellationToken ct, bool compact = false)
+        {
             await using (var admission = open())
                 if (await LoadBoundAsync(admission, intent.Reservation.SaveId, ct) != intent.Reservation)
                     return Results.NotFound();
@@ -129,7 +155,7 @@ internal static class V8SequentialReplacementEndpoints
                 try
                 {
                     await using var ready = open();
-                    await new V8SequentialStagingService(ready, objects, pin.UserId, enableSecondNamedReplacement, enableBoundedNamedHistory).VerifyAndMarkReadyAsync(intent, ct);
+                    await new V8SequentialStagingService(ready, objects, pin.UserId, enableSecondNamedReplacement, enableBoundedNamedHistory).VerifyAndMarkReadyAsync(intent, ct, compact);
                 }
                 catch (InvalidDataException) when (!ct.IsCancellationRequested)
                 {
@@ -142,7 +168,7 @@ internal static class V8SequentialReplacementEndpoints
             var publisher = new V8SequentialCommittedStore(db, pin.UserId, enableSecondNamedReplacement, enableBoundedNamedHistory);
             return Results.Ok(named ? await publisher.PublishNamedReplacementAsync(intent, ct)
                 : await publisher.PublishUnnamedReplacementAsync(intent, ct));
-        });
+        }
         api.MapGet("/current", async Task<IResult> (CancellationToken ct) =>
         {
             await using var db = open();

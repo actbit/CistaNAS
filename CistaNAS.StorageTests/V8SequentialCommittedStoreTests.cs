@@ -1140,11 +1140,21 @@ public sealed class V8SequentialCommittedStoreTests
         public async Task<V8SequentialCommitReceipt> CommitAsync(V8SequentialCommitIntent intent, CancellationToken ct)
         {
             LastIntent = intent;
+            var header = V8SequentialCompactFinal.From(intent);
+            Assert.Equal(SHA256.HashData(JsonSerializer.SerializeToUtf8Bytes(intent)), header.IntentSha256);
+            byte[] wrong = header.IntentSha256.ToArray(); wrong[0] ^= 1;
+            await using (var binding = open(false))
+            {
+                var service = new V8SequentialStagingService(binding, objects, owner, enableSecondNamedReplacement, enableBoundedNamedHistory);
+                await Assert.ThrowsAsync<InvalidDataException>(() => service.ReconstructCompactAsync(header with { IntentSha256 = wrong }, ct));
+                intent = await service.ReconstructCompactAsync(header, ct);
+                Assert.Equal(header.IntentSha256, V8SequentialCommitBinding.Digest(intent));
+            }
             if (!AbortVerified)
             {
                 await using (var ready = open(false))
                     await new V8SequentialStagingService(ready, objects, owner, enableSecondNamedReplacement, enableBoundedNamedHistory)
-                        .VerifyAndMarkReadyAsync(intent, ct);
+                        .VerifyAndMarkReadyAsync(intent, ct, compact: true);
                 await using (var failing = open(true))
                     await Assert.ThrowsAsync<DoNotCommitFixture>(() =>
                         PublishAsync(failing, intent, ct));
@@ -1165,7 +1175,9 @@ public sealed class V8SequentialCommittedStoreTests
                 throw new V8SequentialUnknownResultException();
             }
             await using var replay = open(false);
-            return await PublishAsync(replay, intent, ct);
+            var result = await PublishAsync(replay, intent, ct);
+            Console.WriteLine("V8_SEQ_COMPACT_FINAL_RECONSTRUCTED EXACT_REPLAY MISMATCH_DENIED LEGACY_DIGEST_UNCHANGED");
+            return result;
         }
 
         private async Task AssertPriorAsync(AppDbContext db, V8SequentialReservation request, CancellationToken ct)

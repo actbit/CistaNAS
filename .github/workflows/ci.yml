@@ -403,6 +403,7 @@ jobs:
           grep -oF 'V8_SEQ_NATIVE_O_WRONLY_FTRUNCATE_WRITE_FSYNC G2' "$report"
           grep -oF 'V8_SEQ_NATIVE_O_WRONLY_FTRUNCATE_WRITE_FSYNC G3' "$report"
           grep -oF 'V8_SEQ_NAMED_G3_HTTPS_FINALIZE_REPLAY' "$report"
+          grep -oE 'V8_SEQ_COMPACT_FINAL_NATIVE_HTTPS EXACT_REPLAY NO_OBJECT_ARRAY BYTES=[0-9]+' "$report"
           grep -oF 'V8_SEQ_NATIVE_O_WRONLY_FTRUNCATE_WRITE_FSYNC G4' "$report"
           grep -oF 'V8_SEQ_ACTUAL_OWNER_PROJECTION_WRITE G2' "$report"
           grep -oF 'V8_SEQ_ACTUAL_OWNER_PROJECTION_WRITE G3' "$report"
@@ -528,6 +529,8 @@ jobs:
             --results-directory artifacts/test-results
           grep -E 'V8_SEQ_NAMED_G4_PG_RESTORED_FULL_SHA [0-9A-F]{64} RETAINED=27 NO_BYTE_CREDIT OVER_BUDGET_REFUSED' artifacts/test-results/sequential-pg.trx
           grep -E 'V8_SEQ_NAMED_G4_SQLITE_RESTORED_FULL_SHA [0-9A-F]{64} RETAINED=27 NO_BYTE_CREDIT OVER_BUDGET_REFUSED' artifacts/test-results/storage.trx
+          grep -F 'V8_SEQ_COMPACT_FINAL_RECONSTRUCTED EXACT_REPLAY MISMATCH_DENIED LEGACY_DIGEST_UNCHANGED' artifacts/test-results/storage.trx
+          grep -F 'V8_SEQ_COMPACT_FINAL_RECONSTRUCTED EXACT_REPLAY MISMATCH_DENIED LEGACY_DIGEST_UNCHANGED' artifacts/test-results/sequential-pg.trx
       - name: Verify V8 named sequential saves with isolated PostgreSQL and SeaweedFS
         shell: bash
         run: |
@@ -582,6 +585,7 @@ jobs:
             --logger "console;verbosity=normal" --logger "trx;LogFileName=sequential-pg-seaweed.trx" \
             --results-directory artifacts/test-results
           grep -F 'V8_SEQ_NAMED_G3_PG_SEAWEED_SOURCE_LOCAL_RESTORES_FULL_SHA' artifacts/test-results/sequential-pg-seaweed.trx
+          grep -F 'V8_SEQ_COMPACT_FINAL_RECONSTRUCTED EXACT_REPLAY MISMATCH_DENIED LEGACY_DIGEST_UNCHANGED' artifacts/test-results/sequential-pg-seaweed.trx
           grep -E 'V8_SEQ_NAMED_G4_PG_SEAWEED_RESTORED_FULL_SHA [0-9A-F]{64} RETAINED=27 NO_BYTE_CREDIT OVER_BUDGET_REFUSED' artifacts/test-results/sequential-pg-seaweed.trx
       - name: Verify V8 differential manifest atomicity and paired restore with isolated PostgreSQL and SeaweedFS
         shell: bash

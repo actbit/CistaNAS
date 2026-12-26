@@ -187,7 +187,35 @@ internal sealed class V8SequentialStagingService(AppDbContext db, IStorageProvid
         finally { CryptographicOperations.ZeroMemory(owned); }
     }
 
-    internal async Task VerifyAndMarkReadyAsync(V8SequentialCommitIntent supplied, CancellationToken ct = default)
+    internal async Task<V8SequentialCommitIntent> ReconstructCompactAsync(V8SequentialCompactFinal supplied, CancellationToken ct = default)
+    {
+        ArgumentNullException.ThrowIfNull(supplied);
+        var request = supplied.Reservation;
+        var bounds = Shape(request);
+        if (supplied.IntentSha256 is not { Length: 32 } || supplied.OwnerProof?.OwnerId != owner)
+            throw new InvalidDataException("The compact sequential final is not bound to the owner and exact intent.");
+        byte[] expected = supplied.IntentSha256.ToArray();
+        RequireStandalone();
+        // No provider I/O or publication here. The append-only durable
+        // declarations must reconstruct precisely the client's original intent.
+        // VerifyAndMarkReadyAsync and PublishAsync recheck the catalog fence.
+        var admission = await Reservations(request).SingleOrDefaultAsync(ct);
+        Match(request, admission);
+        var rows = await Ordinals(request).OrderBy(r => r.Ordinal).Take(bounds.Count + 1).ToArrayAsync(ct);
+        if (rows.Length != bounds.Count || rows.Where((r, i) => r.Ordinal != i || r.CiphertextSha256 is not { Length: 32 }).Any())
+            throw new InvalidDataException("The compact sequential final is incomplete or invalid.");
+        var objects = rows.Select(r => new V8SequentialObject(r.Ordinal, r.CiphertextLength,
+            Convert.ToHexString(r.CiphertextSha256))).ToArray();
+        var intent = V8SequentialCommitBinding.Snapshot(new(request, supplied.Dek, supplied.EncryptedMetadata,
+            supplied.OwnerProof, objects));
+        for (int i = 0; i < objects.Length; i++) _ = ObjectDigest(request, objects[i]);
+        if (!CryptographicOperations.FixedTimeEquals(expected, V8SequentialCommitBinding.Digest(intent))
+            || admission!.ReadyCommitSha256 is { } prior && !CryptographicOperations.FixedTimeEquals(prior, expected))
+            throw new InvalidDataException("The compact sequential final does not match the exact durable intent.");
+        return intent;
+    }
+
+    internal async Task VerifyAndMarkReadyAsync(V8SequentialCommitIntent supplied, CancellationToken ct = default, bool compact = false)
     {
         ArgumentNullException.ThrowIfNull(supplied);
         var bounds = Shape(supplied.Reservation);
@@ -216,9 +244,14 @@ internal sealed class V8SequentialStagingService(AppDbContext db, IStorageProvid
             if (objects[i]?.Ordinal != i) throw new InvalidDataException("Sequential objects must be contiguous.");
             digests[i] = ObjectDigest(request, objects[i]);
         }
-        byte[] wire = JsonSerializer.SerializeToUtf8Bytes(stable);
-        if (wire.Length > MaxIntentBytes) throw new InvalidDataException("Sequential ready intent exceeds its wire bound.");
-        byte[] intent = SHA256.HashData(wire);
+        byte[] intent;
+        if (compact) intent = V8SequentialIntentDigest.Compute(stable);
+        else
+        {
+            byte[] wire = JsonSerializer.SerializeToUtf8Bytes(stable);
+            if (wire.Length > MaxIntentBytes) throw new InvalidDataException("Sequential ready intent exceeds its wire bound.");
+            intent = SHA256.HashData(wire);
+        }
 
         RequireStandalone();
         await using (var guard = await db.Database.BeginTransactionAsync(ct))
