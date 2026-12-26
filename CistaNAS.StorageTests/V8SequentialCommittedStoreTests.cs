@@ -665,6 +665,9 @@ public sealed class V8SequentialCommittedStoreTests
                 await using (var replayDeleted = Open(phase: "renamedunlink"))
                     Assert.Equal(V8DescriptorWriteResult.AlreadyWritten,
                         await new V8RootFileUnlinkStore(replayDeleted).UnlinkAsync(owner, renamedProof));
+                await using (var historicalRename = Open(phase: "renamedunlink"))
+                    Assert.Equal(V8DescriptorWriteResult.AlreadyWritten,
+                        await new V8RootNoReplaceRenameStore(historicalRename).RenameFirstRootFileAsync(owner, oldName, proposed));
                 await using (var renamedTerminalDb = Open(phase: "renamedunlink"))
                 {
                     Assert.Empty(await renamedTerminalDb.Set<V8NamespaceNodeRecord>().ToArrayAsync());

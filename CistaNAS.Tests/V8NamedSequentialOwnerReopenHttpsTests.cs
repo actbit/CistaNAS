@@ -138,6 +138,7 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
             string restoredFilename = filename;
             byte[]? unlinkedMetadata = null;
             long firstCut = 0, finalCut = 0;
+            V8AuthenticatedNamespaceRecord? originalRenameProof = null, renamedProof = null;
             {
                 await using var server = BuildHttps();
                 await using (var setup = server.Services.CreateAsyncScope())
@@ -497,6 +498,8 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                             }
                             Assert.True(await ownerClient.RenameFirstVerifiedOwnerRootFileAsync(ownerSession, previous, proposed, login.Token));
                             renamedName = proposed.Mutation;
+                            originalRenameProof = previous;
+                            renamedProof = proposed;
                             var afterRename = Assert.IsType<V8VerifiedNamespace>(await ownerClient.ListVerifiedOwnerNamespaceAsync(
                                 ownerSession, ownerEnrollment.Card, volume, 1, group, login.Token));
                             Assert.Equal(beforeRename.CatalogRevision + 1, afterRename.CatalogRevision);
@@ -546,6 +549,10 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                                 Assert.True(await ownerClient.UnlinkVerifiedOwnerRootFileAsync(ownerSession, proof, login.Token));
                             }
                             Assert.True(await ownerClient.UnlinkVerifiedOwnerRootFileAsync(ownerSession, proof, login.Token));
+                            if (deltaRename)
+                                Assert.True(await ownerClient.RenameFirstVerifiedOwnerRootFileAsync(ownerSession,
+                                    Assert.IsType<V8AuthenticatedNamespaceRecord>(originalRenameProof),
+                                    Assert.IsType<V8AuthenticatedNamespaceRecord>(renamedProof), login.Token));
                             var after = Assert.IsType<V8VerifiedNamespace>(await ownerClient.ListVerifiedOwnerNamespaceAsync(
                                 ownerSession, ownerEnrollment.Card, volume, 1, group, login.Token));
                             Assert.Empty(after.Entries);

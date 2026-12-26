@@ -62,21 +62,48 @@ internal sealed class V8RootNoReplaceRenameStore(AppDbContext db)
         var names = db.Set<V8NamespaceNodeRecord>().AsNoTracking().Where(n => n.DeploymentId == deployment && n.VolumeId == volume);
         var row = await names.SingleOrDefaultAsync(n => n.NodeId == before.NodeId, ct);
         var actual = row is null ? null : V8AtomicNamedCreate.Unpack(row, owner);
-        if (actual is null) return V8DescriptorWriteResult.Conflict;
         var priorReplay = await db.Set<V8NamespaceRenameReceiptRecord>().AsNoTracking().SingleOrDefaultAsync(
             r => r.DeploymentId == deployment && r.VolumeId == volume && r.KeyEpoch == epoch
                 && r.OperationId == after.OperationId, ct);
         if (priorReplay is not null)
-            return priorReplay.NodeId == before.NodeId
-                && priorReplay.NodeRevision == after.NodeRevision
-                && priorReplay.ObservedContentGeneration == after.ContentGeneration
-                && priorReplay.PreviousAuthenticatedName.AsSpan().SequenceEqual(previousBytes)
-                && priorReplay.NewAuthenticatedName.AsSpan().SequenceEqual(proposedBytes)
-                && CryptographicOperations.FixedTimeEquals(V8AtomicNamedCreate.Digest(actual),
+        {
+            if (priorReplay.NodeId != before.NodeId || priorReplay.NodeRevision != after.NodeRevision
+                || priorReplay.ObservedContentGeneration != after.ContentGeneration
+                || !priorReplay.PreviousAuthenticatedName.AsSpan().SequenceEqual(previousBytes)
+                || !priorReplay.NewAuthenticatedName.AsSpan().SequenceEqual(proposedBytes))
+                return V8DescriptorWriteResult.Conflict;
+            if (actual is not null)
+                return CryptographicOperations.FixedTimeEquals(V8AtomicNamedCreate.Digest(actual),
                     V8AtomicNamedCreate.Digest(proposed))
-                ? V8DescriptorWriteResult.AlreadyWritten : V8DescriptorWriteResult.Conflict;
+                    ? V8DescriptorWriteResult.AlreadyWritten : V8DescriptorWriteResult.Conflict;
 
-        if (!CryptographicOperations.FixedTimeEquals(V8AtomicNamedCreate.Digest(actual),
+            // A terminally unlinked renamed differential has no live node,
+            // but its exact signed historical rename can still be acknowledged.
+            // Do not resurrect the name or increment the catalog.
+            if (row is not null || await names.AnyAsync(n => n.FileId == file, ct))
+                return V8DescriptorWriteResult.Conflict;
+            var terminal = await db.Set<V8NamespaceFileTombstoneRecord>().AsNoTracking().SingleOrDefaultAsync(r =>
+                r.DeploymentId == deployment && r.VolumeId == volume && r.KeyEpoch == epoch
+                && r.FileId == file && r.NodeId == before.NodeId, ct);
+            if (terminal is null || !terminal.PreviousAuthenticatedName.AsSpan().SequenceEqual(proposedBytes)
+                || V8RootUnlinkVisibility.VerifyOriginal(terminal, card, priorReplay) is not { } initial
+                || !CryptographicOperations.FixedTimeEquals(V8AtomicNamedCreate.Digest(initial),
+                    V8AtomicNamedCreate.Digest(previous)))
+                return V8DescriptorWriteResult.Conflict;
+            var retained = await db.Set<V8FileDescriptorRecord>().AsNoTracking().SingleOrDefaultAsync(r =>
+                r.DeploymentId == deployment && r.VolumeId == volume && r.FileId == file && r.KeyEpoch == epoch
+                && r.Generation == terminal.ObservedContentGeneration, ct);
+            long? catalogRevision = await files.OwnedCatalog(deployment, volume, owner)
+                .Where(r => r.KeyEpoch == epoch).Select(r => r.CatalogRevision).SingleOrDefaultAsync(ct);
+            return retained is not null && V8DeltaMarker.TryRead(retained.ObjectManifest, out _, out _, out _)
+                && V8InitialNameLineage.TryRead(retained, out var anchor) && anchor is not null
+                && anchor.SaveId == before.OperationId && anchor.Generation == 1
+                && CryptographicOperations.FixedTimeEquals(anchor.Sha256, V8AtomicNamedCreate.Digest(initial))
+                && catalogRevision >= terminal.CatalogRevision
+                ? V8DescriptorWriteResult.AlreadyWritten : V8DescriptorWriteResult.Conflict;
+        }
+
+        if (actual is null || !CryptographicOperations.FixedTimeEquals(V8AtomicNamedCreate.Digest(actual),
                 V8AtomicNamedCreate.Digest(previous))
             || await names.AnyAsync(n => n.KeyEpoch != epoch || n.ParentCollisionKey == Guid.Empty
                 && n.NameLookupToken == proposed.NameLookupToken, ct))
