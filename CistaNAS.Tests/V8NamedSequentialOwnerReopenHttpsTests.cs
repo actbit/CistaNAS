@@ -2369,6 +2369,9 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                         }
                         using var normalOwner = new CistaNasV8SigningIdentityClient(origin, ownerToken!, TrustLoopback());
                         var ownerSession = normalOwner.BindOwnerVolumes(Assert.IsType<V8OwnSigningIdentity>(await normalOwner.GetOwnAsync()), deployment, ownerPin);
+                        Assert.True(normalOwner.IsVerifiedNormalReadOnlySession);
+                        await normalOwner.ConfirmNormalReadModeAsync(ownerSession, deadline.Token);
+                        Assert.Throws<NotSupportedException>(() => normalOwner.PrepareOwnerVolume(ownerSession, Guid.NewGuid(), volumePass));
                         Assert.Null(await normalOwner.ReadOwnOwnerVolumeAsync(ownerSession, otherVolume));
                         var state = Assert.IsType<V8OwnOwnerVolume>(await normalOwner.ReadOwnOwnerVolumeAsync(ownerSession, volume));
                         using var key = V8OwnerPasswordBootstrap.Open(state.Scope, state.PasswordWrap, volumePass);
@@ -2409,7 +2412,9 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                     finally
                     {
                         if (!process.HasExited) { process.Kill(entireProcessTree: true); await process.WaitForExitAsync(); }
-                        await normal.StdOut; await normal.StdErr;
+                        string diagnostics = (await normal.StdOut) + (await normal.StdErr);
+                        if (diagnostics.Contains("Unhandled exception", StringComparison.OrdinalIgnoreCase))
+                            Console.WriteLine(diagnostics[^Math.Min(diagnostics.Length, 8192)..]);
                     }
                 }
                 Assert.True(File.Exists(Path.Combine(workPair, V8NormalReadAdmission.Marker)));

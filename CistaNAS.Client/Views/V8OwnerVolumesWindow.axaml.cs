@@ -39,7 +39,7 @@ public partial class V8OwnerVolumesWindow : Window
         session.Lifetime.ThrowIfCancellationRequested();
         _session = session;
         LinuxMountActions.IsVisible = session.LinuxMount is not null;
-        DriveActions.IsVisible = MountService.SupportsDriveMount && session.Client.IsNumericLoopbackSession;
+        DriveActions.IsVisible = MountService.SupportsDriveMount && (session.Client.IsNumericLoopbackSession || session.Client.IsVerifiedNormalReadOnlySession);
         _linked = CancellationTokenSource.CreateLinkedTokenSource(_stop, session.Lifetime);
         _stop = _linked.Token;
         _logout = session.Lifetime.Register(() => Dispatcher.UIThread.Post(() => { if (IsVisible) Close(); }));
@@ -386,14 +386,16 @@ public partial class V8OwnerVolumesWindow : Window
 
     private void SetDraftState()
     {
-        bool canPrepare = _pending is null;
+        bool readOnly = _session?.Client.IsVerifiedNormalReadOnlySession == true;
+        bool canPrepare = _pending is null && !readOnly;
+        bool canSelect = _owner is not null && VolumeIds.SelectedItem is Guid && _pending is null;
         Prepare.IsEnabled = NewPassword.IsEnabled = ConfirmPassword.IsEnabled = canPrepare;
-        OpenSave.IsEnabled = OpenShare.IsEnabled = canPrepare && _owner is not null && VolumeIds.SelectedItem is Guid;
-        Commit.IsEnabled = !canPrepare;
-        MountDrive.IsEnabled = OpenSave.IsEnabled && _mountedV8Key is null;
+        OpenSave.IsEnabled = OpenShare.IsEnabled = canSelect && !readOnly;
+        Commit.IsEnabled = _pending is not null && !readOnly;
+        MountDrive.IsEnabled = canSelect && _mountedV8Key is null;
         UnmountDrive.IsEnabled = _mountedV8Key is not null;
         DriveLetter.IsEnabled = DriveVolumePassword.IsEnabled = _mountedV8Key is null;
-        MountLinux.IsEnabled = OpenSave.IsEnabled && _linuxStop is null;
+        MountLinux.IsEnabled = canSelect && _linuxStop is null;
         UnmountLinux.IsEnabled = _linuxStop is not null;
         LinuxMountFolder.IsEnabled = LinuxMountPassword.IsEnabled = PickLinuxMountFolder.IsEnabled = _linuxStop is null;
     }

@@ -40,6 +40,12 @@ public sealed partial class CistaNasV8SigningIdentityClient : IDisposable
     private readonly Uri _origin;
     private readonly HttpClient _http;
     private AuthenticationHeaderValue? _authorization;
+    // One client is one authenticated origin/login. A changed or unknown
+    // advertised mode must never silently become a legacy mutable session.
+    private int _servingMode = -1; // unknown, legacy=0, verified normal read-only=1, invalid=2
+    internal bool IsVerifiedNormalReadOnlySession => Volatile.Read(ref _servingMode) == 1;
+    private const string NormalReadOnlyMode = "verified-normal-read-only-v1";
+
 
     public CistaNasV8SigningIdentityClient(Uri origin, string accessToken) : this(origin, accessToken, null) { }
 
@@ -92,6 +98,7 @@ public sealed partial class CistaNasV8SigningIdentityClient : IDisposable
                 !V8IdentityEnrollmentProof.Verify(payload.Enrollment, payload.DeploymentId, payload.UserId)))
             throw new InvalidDataException("Invalid V8 signing identity response.");
 
+        ConfirmServingMode(response);
         return new V8OwnSigningIdentity(_session, payload.DeploymentId, payload.UserId!, payload.Enrollment);
     }
 
@@ -150,10 +157,35 @@ public sealed partial class CistaNasV8SigningIdentityClient : IDisposable
             throw new ArgumentException("The V8 identity state belongs to another login session.", nameof(state));
     }
 
+    private void ConfirmServingMode(HttpResponseMessage response)
+    {
+        int mode = 0;
+        if (response.Headers.TryGetValues("X-CistaNAS-V8-Owner-Mode", out var values))
+        {
+            if (!values.SequenceEqual([NormalReadOnlyMode], StringComparer.Ordinal)
+                || response.Headers.CacheControl?.NoStore != true)
+            {
+                Interlocked.Exchange(ref _servingMode, 2);
+                throw new InvalidDataException("Unsupported or unauthenticated V8 serving mode.");
+            }
+            mode = 1;
+        }
+        int prior = Interlocked.CompareExchange(ref _servingMode, mode, -1);
+        if (prior != -1 && prior != mode)
+        {
+            Interlocked.Exchange(ref _servingMode, 2);
+            throw new InvalidDataException("V8 serving mode changed within this login. Reconnect explicitly.");
+        }
+    }
+
     private HttpRequestMessage CreateRequest(HttpMethod method, string path = Path)
     {
         var authorization = Volatile.Read(ref _authorization);
         ObjectDisposedException.ThrowIf(authorization is null, this);
+        int servingMode = Volatile.Read(ref _servingMode);
+        if (servingMode == 2) throw new InvalidDataException("The V8 serving mode is no longer valid.");
+        if (servingMode == 1 && method != HttpMethod.Get && method != HttpMethod.Head)
+            throw new NotSupportedException("This V8 server is explicitly read-only.");
         var endpoint = new Uri(_origin, path);
         if (!string.Equals(endpoint.GetLeftPart(UriPartial.Authority),
             _origin.GetLeftPart(UriPartial.Authority), StringComparison.OrdinalIgnoreCase)

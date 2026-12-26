@@ -67,8 +67,9 @@ public sealed partial class MountService
         CistaNasV8SigningIdentityClient client, V8OwnerVolumesSession owner, V8OwnOwnerVolume volume,
         V8ContactIdentityCard card, ReadOnlyMemory<byte> volumePassword, CancellationToken loginLifetime)
     {
-        if (!client.IsNumericLoopbackSession || !loginLifetime.CanBeCanceled)
-            throw new NotSupportedException("This V8 drive mode explicitly requires a live numeric HTTPS loopback login.");
+        if ((!client.IsNumericLoopbackSession && !client.IsVerifiedNormalReadOnlySession) || !loginLifetime.CanBeCanceled)
+            throw new NotSupportedException("This V8 drive mode requires a live private or verified normal read login.");
+        if (client.IsVerifiedNormalReadOnlySession) await client.ConfirmNormalReadModeAsync(owner, loginLifetime);
         if (driveLetter.Length != 2 || driveLetter[0] is < 'A' or > 'Z' || driveLetter[1] != ':'
             || DriveInfo.GetDrives().Any(d => d.Name.StartsWith(driveLetter, StringComparison.OrdinalIgnoreCase)))
             throw new ArgumentException("Choose an unused drive letter.");

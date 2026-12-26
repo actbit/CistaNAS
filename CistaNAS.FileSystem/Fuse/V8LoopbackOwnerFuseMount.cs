@@ -14,9 +14,11 @@ public static class V8LoopbackOwnerFuseMount
         string independentlyConfirmedOwnerFingerprint, string privateEmptyMountPoint, bool writable,
         Func<CancellationToken, ValueTask<byte[]>> readOwnedVolumePassword,
         Func<CancellationToken, ValueTask<byte[]>>? readOwnedCommunicationPassword = null,
-        bool useLoopbackHostname = false)
+        bool useLoopbackHostname = false, bool useNormalReadOnly = false)
     {
-        ValidateOrigin(origin, useLoopbackHostname);
+        if (useNormalReadOnly) ValidateNormalReadOrigin(origin);
+        else ValidateOrigin(origin, useLoopbackHostname);
+        if (useNormalReadOnly && (writable || useLoopbackHostname)) throw new ArgumentException("Normal V8 read mode is explicitly read-only.");
         if (useLoopbackHostname && writable)
             throw new ArgumentException("The loopback hostname mode is read-only.");
         if (!OperatingSystem.IsLinux() || !File.Exists("/dev/fuse"))
@@ -33,6 +35,7 @@ public static class V8LoopbackOwnerFuseMount
         var own = await client.GetOwnAsync(login.Token) ?? throw new NotSupportedException("V8 owner identity is unavailable.");
         var pin = new V8SlotSignerPin(own.UserId, independentlyConfirmedOwnerFingerprint.ToUpperInvariant());
         var owner = client.BindOwnerVolumes(own, deploymentId, pin);
+        if (useNormalReadOnly) await client.ConfirmNormalReadModeAsync(owner, login.Token);
         var card = own.Enrollment?.Card ?? throw new NotSupportedException("The V8 owner is not enrolled.");
         var volume = await client.ReadOwnOwnerVolumeAsync(owner, volumeId, login.Token)
             ?? throw new NotSupportedException("The exact V8 owner volume is unavailable.");
@@ -62,6 +65,13 @@ public static class V8LoopbackOwnerFuseMount
             allowVolumeDifferentialReplacement: volumeDifferential);
         try { LinuxE2eeFuseMountHost.RunV8OwnerForeground(mount.Projection); }
         finally { login.Cancel(); }
+    }
+
+    public static void ValidateNormalReadOrigin(Uri origin)
+    {
+        if (origin is null || !origin.IsAbsoluteUri || origin.Scheme != Uri.UriSchemeHttps
+            || origin.Host.Length == 0 || origin.VersionedPathIsNotRoot())
+            throw new ArgumentException("The normal V8 read mount requires an exact HTTPS origin.");
     }
 
     public static void ValidateOrigin(Uri origin, bool useLoopbackHostname = false)

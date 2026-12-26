@@ -40,6 +40,11 @@ internal sealed class V8FuseVerifiedOwnerMount(
             || allowPrivateDifferentialReplacement && (!allowBoundedRandomReplacement || !allowVolumeDifferentialReplacement && knownLengthTarget?.ContentGeneration < 3)
             || allowVolumeDifferentialReplacement && (knownLengthTarget is not null || readOnly || !client.IsNumericLoopbackSession || !allowPrivateDifferentialReplacement))
             throw new ArgumentException("The exact private loopback next generation is required.");
+        if (client.IsVerifiedNormalReadOnlySession)
+        {
+            if (!readOnly) throw new NotSupportedException("The verified normal V8 profile does not permit writes.");
+            await client.ConfirmNormalReadModeAsync(owner, ct);
+        }
         var mount = new DirectoryInfo(mountPoint);
         if (!mount.Exists || mount.LinkTarget is not null || mount.EnumerateFileSystemInfos().Any()
             || (mount.UnixFileMode & (UnixFileMode.GroupRead | UnixFileMode.GroupWrite | UnixFileMode.GroupExecute
