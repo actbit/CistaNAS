@@ -270,3 +270,29 @@ terminal read and retry rejection, restored marker tampering rejection,
 and a subsequent G3/G4 save and independent restore without releasing either
 terminal row. Pending differential draft/admission termination, online
 cancel, physical reclaim, general writes and normal activation remain separate.
+
+### Stopped draft pre-admission termination
+
+The same stopped certification cell also accepts an explicit draft inventory
+digest (never inferred from an ordinary overlay request). Reconstruct the
+exact reserved plan from the authenticated predecessor's retained length,
+validate every changed ordinal, revision, charged length and bound or unbound
+hash, and bind any same-save overlay inventory. The draft and overlay terminal
+markers are installed in the same authority-fenced transaction; the old
+catalog generation is unchanged. No matching signed admission or save receipt
+may exist. The active draft unique index applies only to unterminated rows,
+while all terminated plans and chunk rows continue to count against retained
+byte, manifest and admission budgets.
+
+The normal paired verifier independently revalidates retained draft geometry,
+exact baseline receipt, immutable inventory and any associated overlay group.
+The prior reference-set digest must agree at the terminal cut; a later
+committed generation still retains every terminal row. An old save ID cannot
+be restaged, thawed or finalized. A fresh differential operation can reserve
+the same predecessor only with remaining trusted capacity. The fixture
+covers one draft without overlay, another with overlay, bound present and
+unbound absent declarations, stopped certification/independent restore,
+replay and inventory tamper rejection, retained quota denial and a successor
+G4 SHA match. The restored pair never uses the abandoned ciphertext as file
+references. No deletion/credit, signed admission termination, normal online
+cancel, or ordinary activation is introduced.

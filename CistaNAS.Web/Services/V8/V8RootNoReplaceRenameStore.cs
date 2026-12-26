@@ -114,7 +114,7 @@ internal sealed class V8RootNoReplaceRenameStore(AppDbContext db)
         // and not yet published. The same catalog authority lock fences both.
         if (await V8DeltaCommittedStore.PendingOverlay(db, new(deployment, volume, file, epoch)).AnyAsync(ct)
             || await db.Set<V8DeltaDraftRecord>().AsNoTracking().AnyAsync(r =>
-                r.DeploymentId == deployment && r.VolumeId == volume && r.FileId == file, ct)
+                r.DeploymentId == deployment && r.VolumeId == volume && r.FileId == file && r.AbandonedCatalogRevision == null, ct)
             || await db.Set<V8DeltaAdmissionRecord>().AsNoTracking().AnyAsync(r =>
                 r.DeploymentId == deployment && r.VolumeId == volume && r.FileId == file && !r.Committed, ct))
             return V8DescriptorWriteResult.Conflict;

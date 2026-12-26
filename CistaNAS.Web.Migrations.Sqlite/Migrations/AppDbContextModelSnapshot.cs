@@ -593,6 +593,17 @@ namespace CistaNAS.Web.Migrations.Sqlite.Migrations
                     b.Property<Guid>("SaveId")
                         .HasColumnType("TEXT");
 
+                    b.Property<long?>("AbandonedCatalogRevision")
+                        .HasColumnType("INTEGER");
+
+                    b.Property<byte[]>("AbandonedInventorySha256")
+                        .HasMaxLength(32)
+                        .HasColumnType("BLOB");
+
+                    b.Property<byte[]>("AbandonedReferenceSetSha256")
+                        .HasMaxLength(32)
+                        .HasColumnType("BLOB");
+
                     b.Property<Guid>("BaselineSaveId")
                         .HasColumnType("TEXT");
 
@@ -632,13 +643,16 @@ namespace CistaNAS.Web.Migrations.Sqlite.Migrations
                     b.HasKey("DeploymentId", "VolumeId", "FileId", "SaveId");
 
                     b.HasIndex("DeploymentId", "VolumeId", "FileId")
-                        .IsUnique();
+                        .IsUnique()
+                        .HasFilter("\"AbandonedCatalogRevision\" IS NULL");
 
                     b.ToTable("V8DeltaDrafts", null, t =>
                         {
                             t.HasCheckConstraint("CK_V8DeltaDrafts_Bounds", "\"PlaintextLength\" BETWEEN 0 AND 68719476736 AND \"ChunkBytes\" = 1048576 AND \"ReservedCiphertextBytes\" BETWEEN 0 AND 16777680");
 
                             t.HasCheckConstraint("CK_V8DeltaDrafts_DigestLength", "length(\"PlanSha256\") = 32 AND length(\"OwnerFingerprint\") = 64");
+
+                            t.HasCheckConstraint("CK_V8DeltaDrafts_Terminal", "(\"AbandonedCatalogRevision\" IS NULL AND \"AbandonedInventorySha256\" IS NULL AND \"AbandonedReferenceSetSha256\" IS NULL)\nOR (\"AbandonedCatalogRevision\" IS NOT NULL AND \"AbandonedCatalogRevision\" >= \"ExpectedGeneration\"\n    AND \"AbandonedInventorySha256\" IS NOT NULL AND length(\"AbandonedInventorySha256\") = 32\n    AND \"AbandonedReferenceSetSha256\" IS NOT NULL AND length(\"AbandonedReferenceSetSha256\") = 32)");
 
                             t.HasCheckConstraint("CK_V8DeltaDrafts_V1", "\"FormatVersion\" = 1 AND \"KeyEpoch\" >= 1 AND \"ExpectedGeneration\" BETWEEN 2 AND 33");
                         });
