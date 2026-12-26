@@ -55,7 +55,7 @@ internal sealed class V8FuseVerifiedOwnerMount(
         if (readOnly && (allowRootCreate || allowRootMkdir || allowRootRenameWithoutReplacement || allowRootUnlink
             || allowRootChildCreate || allowRootChildMkdir || allowDeeperFileCreate || allowNestedFileCreate || allowNestedMkdir || allowFileMove || allowFileUnlink || allowDirectoryMutation || allowFileReplace))
             throw new ArgumentException("A read-only mount cannot enable write capabilities.");
-        if (allowVolumeDifferentialReplacement && !await client.IsPrivateVolumeDifferentialAvailableAsync(owner, volume.Scope.VolumeId, starting.Token))
+        if (allowVolumeDifferentialReplacement && !await client.IsPrivateVolumeDifferentialAvailableAsync(owner, volume.Scope.VolumeId, starting.Token, resolvedScope: resolvedStreams))
             throw new NotSupportedException("The explicitly configured private volume differential writer is unavailable.");
         if (!readOnly && !await client.IsSignedOwnerFileSaveAvailableAsync(owner, starting.Token))
             throw new NotSupportedException("The signed V8 writer is unavailable.");
@@ -588,7 +588,7 @@ internal sealed class V8FuseVerifiedOwnerMount(
                             }, loginLifetime, maxScopedBootstrapLength: bootstrap.MaxPlainLength);
                     }
                     var differentialCapability = allowPrivateDifferentialReplacement
-                        ? await client.ReadPrivateDifferentialWriteCapabilityAsync(owner, scope.VolumeId, token, allowVolumeDifferentialReplacement ? current.File : null) : null;
+                        ? await client.ReadPrivateDifferentialWriteCapabilityAsync(owner, scope.VolumeId, token, allowVolumeDifferentialReplacement ? current.File : null, resolvedScope: resolvedStreams) : null;
                     if (allowPrivateDifferentialReplacement && differentialCapability?.Target != target)
                         throw new E2eeConflictException("The private differential capability changed.");
                     // Empty files still have one authenticated ciphertext object.
@@ -612,7 +612,7 @@ internal sealed class V8FuseVerifiedOwnerMount(
                                     try
                                     {
                                         var published = await client.ReplacePrivateDifferentialOwnerFileAsync(owner, entry, target,
-                                            operation, length, changed, readChanged, group, communication, loginLifetime, stop, allowVolumeDifferentialReplacement);
+                                            operation, length, changed, readChanged, group, communication, loginLifetime, stop, allowVolumeDifferentialReplacement, resolvedScope: resolvedStreams);
                                         if (published != target) throw new InvalidDataException("Wrong confirmed differential replacement.");
                                         cache[current.File.FileId] = new(published, length);
                                         return published;

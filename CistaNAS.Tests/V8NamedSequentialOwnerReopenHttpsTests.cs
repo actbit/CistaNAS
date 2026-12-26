@@ -1533,6 +1533,13 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                                 Assert.Equal(new V8PinnedReadScope(otherFile, 1),
                                     (await ownCapability.Content.ReadFromJsonAsync<V8PrivateInitialOverlayCapability>(login.Token))?.Target);
                             }
+                            using (var volumeCap = await http.GetAsync(V8PrivateDifferentialHttp.ResolvedRoute
+                                + V8SequentialReplacementHttp.ResolvedVolumePath(otherFile) + $"/volume-capability?volume={otherResolvedVolume:D}", login.Token))
+                            {
+                                Assert.Equal(HttpStatusCode.OK, volumeCap.StatusCode);
+                                var resolvedVolume = Assert.IsType<V8PrivateDifferentialVolumeCapability>(await volumeCap.Content.ReadFromJsonAsync<V8PrivateDifferentialVolumeCapability>(login.Token));
+                                Assert.Equal(otherState.Scope, resolvedVolume.Scope);
+                            }
                             var otherSave = Guid.NewGuid();
                             var otherName = V8NamespaceRecords.Seal("not-created.bin", otherGroup,
                                 new(deployment, otherResolvedVolume, Guid.NewGuid(), null, otherFile.FileId, 1, 1, 1, otherSave),
@@ -1548,6 +1555,9 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                             http.DefaultRequestHeaders.Authorization = new("Bearer", await LoginAsync(writing, owner));
                             using (var foreign = await http.GetAsync(otherPath + "/overlay-capability", login.Token))
                                 Assert.Equal(HttpStatusCode.NotFound, foreign.StatusCode);
+                            using (var foreignVolume = await http.GetAsync(V8PrivateDifferentialHttp.ResolvedRoute
+                                + V8SequentialReplacementHttp.ResolvedVolumePath(otherFile) + $"/volume-capability?volume={otherResolvedVolume:D}", login.Token))
+                                Assert.Equal(HttpStatusCode.NotFound, foreignVolume.StatusCode);
                             using (var own = await http.GetAsync(path + "/overlay-capability", login.Token))
                                 Assert.Equal(HttpStatusCode.OK, own.StatusCode);
                             await using (var setup = writing.Services.CreateAsyncScope())
@@ -1620,6 +1630,23 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                             Assert.Equal(generation + 2, listing.CatalogRevision);
                             Assert.Equal(new V8PinnedReadScope(target.File, generation),
                                 Assert.Single(listing.Entries.Where(e => e.RelativePath == streamPath)).FileScope);
+                            if (generation == 2 && resolvedStreams)
+                            {
+                                var g3Cap = await client.ReadPrivateDifferentialWriteCapabilityAsync(session, volume, login.Token, target.File, resolvedScope: true);
+                                Assert.Equal(new V8PinnedReadScope(target.File, 3), g3Cap?.Target);
+                                string DifferentialPath(V8FileDekContext file) => V8PrivateDifferentialHttp.ResolvedRoute
+                                    + V8PrivateDifferentialHttp.ResolvedFilePrefix(file) + $"/capability-v3?volume={volume:D}";
+                                using var probe = new HttpClient(TrustLoopback()) { BaseAddress = Origin(writing) };
+                                probe.DefaultRequestHeaders.Authorization = new("Bearer", await LoginAsync(writing, receiver));
+                                using (var wrongOwner = await probe.GetAsync(DifferentialPath(target.File), login.Token))
+                                    Assert.Equal(HttpStatusCode.NotFound, wrongOwner.StatusCode);
+                                probe.DefaultRequestHeaders.Authorization = new("Bearer", await LoginAsync(writing, owner));
+                                foreach (var wrongFile in new[] { target.File with { VolumeId = Guid.NewGuid() },
+                                    target.File with { KeyEpoch = 2 }, target.File with { FileId = Guid.NewGuid() } })
+                                    using (var missing = await probe.GetAsync(DifferentialPath(wrongFile), login.Token))
+                                        Assert.Equal(HttpStatusCode.NotFound, missing.StatusCode);
+                                Console.WriteLine("V8_RESOLVED_DELTA_ROUTE_VOLUME_EPOCH_FILE_RECEIVER_DENIED");
+                            }
                             if (generation != 1) return;
                             var capability = await client.ReadPrivateNamedSequentialWriteCapabilityAsync(session, volume, login.Token,
                                 target.File, initialContinuation: true, resolvedScope: resolvedStreams);
@@ -4313,7 +4340,11 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                     sequentialObjects ?? storage, explicitlyEnabled: true, writerDrain: sharedDrain,
                     writeLimits: initialMultiOverlay ? new V8SequentialWriteLimits(V8SequentialSavePreparation.MaxPlainLength,
                         64L * 1024 * 1024, maxStreamedInitialRoots: 2) : null);
-            if (volumeDifferential)
+            if (volumeDifferential && resolveStreams)
+                app.MapPrivateResolvedDifferentialReplacement(deployment, Open, sequentialObjects ?? storage,
+                    explicitlyEnabled: true, writerDrain: sharedDrain,
+                    writeLimits: new V8DeltaWriteLimits(V8DeltaSavePreparation.MaxLength, V8DeltaSavePreparation.DefaultRetainedManifestRows, 8));
+            else if (volumeDifferential)
                 app.MapPrivateVolumeDifferentialReplacement(new(deployment, volume, owner, 8, 1),
                     ownerPin, Open, sequentialObjects ?? storage, explicitlyEnabled: true, writerDrain: sharedDrain,
                     writeLimits: new V8DeltaWriteLimits(V8DeltaSavePreparation.MaxLength, V8DeltaSavePreparation.DefaultRetainedManifestRows, 8));
