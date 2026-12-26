@@ -241,11 +241,11 @@ internal static class V8PairedSnapshotVerifier
             .Take(V8DeltaSavePreparation.MaxRetainedAdmissions + 1).ToArrayAsync(ct);
         if (deltaAnchors.Length + draftRows.Length > V8DeltaSavePreparation.MaxRetainedAdmissions
             || !V8DeltaSavePreparation.ValidRetainedGeometry(deltaAnchors.Select(a => a.PlaintextLength).Concat(draftRows.Select(a => a.PlaintextLength)))
-            || deltaAnchors.Sum(a => a.ReservedCiphertextBytes) + draftRows.Sum(a => a.ReservedCiphertextBytes) > 2 * V8DeltaSavePreparation.MaxChangedCiphertextBytes || deltaAnchors.Any(a => !a.Committed || a.KeyEpoch != expected.KeyEpoch
+            || deltaAnchors.Sum(a => a.ReservedCiphertextBytes) + draftRows.Sum(a => a.ReservedCiphertextBytes) > 2 * V8DeltaSavePreparation.MaxChangedCiphertextBytes || deltaAnchors.Any(a => a.Committed && !V8OfflineAdmissionAbandonment.EmptyMarker(a) || a.KeyEpoch != expected.KeyEpoch
             || a.OwnerId != authority.OwnerId || a.SaveId == Guid.Empty)
             || pinnedOwner is null && (deltaAnchors.Length != 0 || draftRows.Length != 0))
             throw new SnapshotRejection("V8 restore contains an unpublished or unverified differential reservation.");
-        var deltaSaves = deltaAnchors.Select(a => (a.FileId, a.SaveId)).ToHashSet();
+        var deltaSaves = deltaAnchors.Where(a => a.Committed).Select(a => (a.FileId, a.SaveId)).ToHashSet();
         // Pending temporary candidates prevent a certified stopped pair except
         // a previously certified exact terminal group. No credit follows.
         // Completed candidates retain their charge, tied to the independently
@@ -259,11 +259,14 @@ internal static class V8PairedSnapshotVerifier
                 || a.OwnerId != authority.OwnerId || !string.Equals(a.OwnerFingerprint, pinnedOwner.Fingerprint, StringComparison.OrdinalIgnoreCase)
                 || !V8DeltaCommittedStore.ValidOverlayRow(a)
                 || a.Completed && (!V8OfflineOverlayAbandonment.EmptyMarker(a)
-                    || !deltaAnchors.Any(d => d.FileId == a.FileId && d.SaveId == a.SaveId
+                    || !deltaAnchors.Any(d => d.Committed && d.FileId == a.FileId && d.SaveId == a.SaveId
                         && d.BaselineSaveId == a.BaselineSaveId && d.ExpectedGeneration == a.ExpectedGeneration)))
             || overlayRows.GroupBy(a => (a.FileId, a.SaveId)).Any(g => g.Any(a => !a.Completed)
                 && (pinnedOwner is null || !V8OfflineOverlayAbandonment.VerifyGroup(g.ToArray(), expected, pinnedOwner, receipts, prospectiveOverlay)))
-            || prospectiveOverlay is not null && (staging is not null || (prospectiveOverlay.DraftInventorySha256 is null
+            || prospectiveOverlay is not null && (staging is not null || (prospectiveOverlay.AdmissionInventorySha256 is not null
+                ? !deltaAnchors.Any(a => !a.Committed && a.FileId == prospectiveOverlay.FileId && a.SaveId == prospectiveOverlay.SaveId
+                    && V8OfflineAdmissionAbandonment.EmptyMarker(a))
+                : prospectiveOverlay.DraftInventorySha256 is null
                 ? !overlayRows.Any(a => !a.Completed && a.FileId == prospectiveOverlay.FileId && a.SaveId == prospectiveOverlay.SaveId
                     && V8OfflineOverlayAbandonment.EmptyMarker(a))
                 : !draftRows.Any(a => a.FileId == prospectiveOverlay.FileId && a.SaveId == prospectiveOverlay.SaveId
@@ -273,7 +276,7 @@ internal static class V8PairedSnapshotVerifier
         foreach (var g in overlayRows.Where(r => !r.Completed).GroupBy(r => (r.FileId, r.SaveId)))
         {
             var key = g.Key;
-            if (deltaAnchors.Any(a => a.FileId == key.FileId && a.SaveId == key.SaveId)
+            if (deltaAnchors.Any(a => a.Committed && a.FileId == key.FileId && a.SaveId == key.SaveId)
                 || await db.Set<V8SequentialAdmissionRecord>().AsNoTracking().AnyAsync(a => a.DeploymentId == expected.DeploymentId
                     && a.VolumeId == expected.VolumeId && a.FileId == key.FileId && a.SaveId == key.SaveId, ct)
                 || await db.Set<V8UploadAdmissionRecord>().AsNoTracking().AnyAsync(a => a.DeploymentId == expected.DeploymentId
@@ -288,6 +291,14 @@ internal static class V8PairedSnapshotVerifier
             if (pinnedOwner is null || !await V8OfflineDraftAbandonment.VerifyAsync(db, inventory, expected,
                 pinnedOwner, receipts, prospectiveOverlay, ct))
                 throw new SnapshotRejection("V8 restore contains an unfinished or inconsistent differential pre-admission.");
+        }
+
+        foreach (var admission in deltaAnchors.Where(a => !a.Committed))
+        {
+            var inventory = await V8OfflineAdmissionAbandonment.LoadAsync(db, admission,
+                overlayRows.Where(r => r.FileId == admission.FileId && r.SaveId == admission.SaveId).ToArray(), ct);
+            if (pinnedOwner is null || !await V8OfflineAdmissionAbandonment.VerifyAsync(db, inventory, expected, pinnedOwner, receipts, prospectiveOverlay, ct))
+                throw new SnapshotRejection("V8 restore contains an unpublished or inconsistent signed admission.");
         }
 
         var objects = new List<(string Key, int Length, byte[] Sha256)>();
@@ -462,6 +473,8 @@ internal static class V8PairedSnapshotVerifier
             || overlayRows.Any(a => a.AbandonedCatalogRevision == expected.CatalogRevision
                 && (referenceSetDigest is null || Convert.ToHexString(a.AbandonedReferenceSetSha256!) != referenceSetDigest))
             || draftRows.Any(a => a.AbandonedCatalogRevision == expected.CatalogRevision
+                && (referenceSetDigest is null || Convert.ToHexString(a.AbandonedReferenceSetSha256!) != referenceSetDigest))
+            || deltaAnchors.Any(a => a.AbandonedCatalogRevision == expected.CatalogRevision
                 && (referenceSetDigest is null || Convert.ToHexString(a.AbandonedReferenceSetSha256!) != referenceSetDigest)))
             throw new SnapshotRejection("V8 overlay abandonment does not bind its exact same-cut reference set.");
         return new(expected.CatalogRevision, files.Count, receipts.Count, objects.Count, bytes)

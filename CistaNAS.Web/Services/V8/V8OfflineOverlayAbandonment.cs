@@ -7,14 +7,14 @@ using Microsoft.EntityFrameworkCore;
 
 namespace CistaNAS.Web.Services.V8;
 
-/// <summary>Overlay and exact draft termination in an externally quiesced private volume.
-/// No signed admission or receipt of this save may exist. No publication,
+/// <summary>Overlay, exact draft and signed admission termination in an externally quiesced private volume.
+/// Only the explicitly selected unpublished reservation may exist; no receipt. No publication,
 /// deletion, credit, or automatic expiry. Keep source and prior pair retained.</summary>
 internal static class V8OfflineOverlayAbandonment
 {
     internal enum Result { Certified, AlreadyCertified, Refused }
     internal sealed record Proposal(Guid FileId, Guid SaveId, Guid BaselineSaveId, long Generation,
-        string InventorySha256, string ReferenceSetSha256, string? DraftInventorySha256 = null);
+        string InventorySha256, string ReferenceSetSha256, string? DraftInventorySha256 = null, string? AdmissionInventorySha256 = null);
 
     // Stable sorted fixed-coordinate inventory, including every charged row.
     // No provider list, expiry, or plaintext is sufficient to establish it.
@@ -70,7 +70,7 @@ internal static class V8OfflineOverlayAbandonment
         AppDbContext independentlyRestoredPrior, IStorageProvider priorObjects, V8ExpectedSnapshot expected,
         V8SlotSignerPin pin, V8PinnedReadScope next, Guid baselineSave, Guid save, string exactInventorySha256,
         bool allWritersStoppedAndProviderDrained, CancellationToken ct = default, V8PairVerificationBudget? budget = null,
-        string? exactDraftInventorySha256 = null)
+        string? exactDraftInventorySha256 = null, string? exactAdmissionInventorySha256 = null)
     {
         var f = next.File;
         if (!allWritersStoppedAndProviderDrained || f.DeploymentId != expected.DeploymentId
@@ -89,7 +89,19 @@ internal static class V8OfflineOverlayAbandonment
         var drafts = V8DeltaCommittedStore.RetainedDrafts(live, f);
         var draftQuery = drafts.Where(r => r.SaveId == save);
         var draft = await draftQuery.AsNoTracking().SingleOrDefaultAsync(ct);
-        if (exactDraftInventorySha256 is null ? draft is not null || rows.Length == 0 : draft is null)
+        var admissions = V8DeltaCommittedStore.RetainedAdmissions(live, f);
+        var admissionQuery = admissions.Where(r => r.SaveId == save);
+        var admission = await admissionQuery.AsNoTracking().SingleOrDefaultAsync(ct);
+        if (exactDraftInventorySha256 is not null && exactAdmissionInventorySha256 is not null
+            || (draft is null) != (exactDraftInventorySha256 is null)
+            || (admission is null) != (exactAdmissionInventorySha256 is null)
+            || admission is { Committed: true }
+            || draft is null && admission is null && rows.Length == 0)
+            return Result.Refused;
+        var admittedInventory = admission is null ? null : await V8OfflineAdmissionAbandonment.LoadAsync(live, admission, rows, ct);
+        if (admittedInventory is not null && (admission!.ExpectedGeneration != next.ContentGeneration - 1
+            || admission.BaselineSaveId != baselineSave || admission.IntentSha256 is not { Length: 32 }
+            || V8OfflineAdmissionAbandonment.Digest(admittedInventory) != exactAdmissionInventorySha256))
             return Result.Refused;
         var inventory = draft is null ? null : await V8OfflineDraftAbandonment.LoadAsync(live, draft, rows, ct);
         if (rows.Length > V8DeltaOverlayPage.MaxRetainedCandidates
@@ -113,8 +125,9 @@ internal static class V8OfflineOverlayAbandonment
         if (priorReceipt is null || priorDescriptor is null || priorReceipt.OwnerId != pin.UserId
             || priorReceipt.KeyEpoch != f.KeyEpoch || priorReceipt.IntentSha256 is not { Length: 32 })
             return Result.Refused;
-        var proposed = new Proposal(f.FileId, save, baselineSave, next.ContentGeneration - 1, exactInventorySha256, reference, exactDraftInventorySha256);
-        bool terminal = rows.Any(r => !EmptyMarker(r)) || draft is not null && !V8OfflineDraftAbandonment.EmptyMarker(draft);
+        var proposed = new Proposal(f.FileId, save, baselineSave, next.ContentGeneration - 1, exactInventorySha256, reference, exactDraftInventorySha256, exactAdmissionInventorySha256);
+        bool terminal = rows.Any(r => !EmptyMarker(r)) || draft is not null && !V8OfflineDraftAbandonment.EmptyMarker(draft)
+            || admission is not null && !V8OfflineAdmissionAbandonment.EmptyMarker(admission);
         // Verify actual source canonical bytes too, using a strictly scoped prospective
         // check (not a backup/copy certificate). Normal verifier never ignores pending rows.
         var source = terminal
@@ -137,6 +150,8 @@ internal static class V8OfflineOverlayAbandonment
             && r.KeyEpoch == f.KeyEpoch && r.Generation == next.ContentGeneration - 1, ct);
         var rereadDraft = await draftQuery.AsNoTracking().SingleOrDefaultAsync(ct);
         var rereadInventory = rereadDraft is null ? null : await V8OfflineDraftAbandonment.LoadAsync(live, rereadDraft, reread, ct);
+        var rereadAdmission = await admissionQuery.AsNoTracking().SingleOrDefaultAsync(ct);
+        var rereadAdmittedInventory = rereadAdmission is null ? null : await V8OfflineAdmissionAbandonment.LoadAsync(live, rereadAdmission, reread, ct);
         if (liveReceipt is null || liveDescriptor is null
             || !SameDigest(liveReceipt.IntentSha256, priorReceipt.IntentSha256)
             || liveDescriptor.DekFormat != priorDescriptor.DekFormat
@@ -152,19 +167,23 @@ internal static class V8OfflineOverlayAbandonment
             || (rereadInventory is null) != (inventory is null)
             || rereadInventory is not null && (!await V8OfflineDraftAbandonment.VerifyAsync(live, rereadInventory, expected, pin, receipts, terminal ? null : proposed, ct)
                 || V8OfflineDraftAbandonment.Digest(rereadInventory) != exactDraftInventorySha256)
+            || (rereadAdmittedInventory is null) != (admittedInventory is null)
+            || rereadAdmittedInventory is not null && (!await V8OfflineAdmissionAbandonment.VerifyAsync(live, rereadAdmittedInventory, expected, pin, receipts, terminal ? null : proposed, ct)
+                || V8OfflineAdmissionAbandonment.Digest(rereadAdmittedInventory) != exactAdmissionInventorySha256)
             || InventoryDigest(reread) != exactInventorySha256
             || await V8RootUnlinkVisibility.ExistsAsync(live, f, ct)
             || await live.Set<V8SequentialAdmissionRecord>().AnyAsync(r => r.DeploymentId == f.DeploymentId && r.VolumeId == f.VolumeId && r.FileId == f.FileId && r.SaveId == save, ct)
             || await live.Set<V8UploadAdmissionRecord>().AnyAsync(r => r.DeploymentId == f.DeploymentId && r.VolumeId == f.VolumeId && r.FileId == f.FileId && r.SaveId == save, ct)
             || await drafts.AnyAsync(r => r.SaveId != save && r.AbandonedCatalogRevision == null, ct)
-            || await live.Set<V8DeltaAdmissionRecord>().AnyAsync(r => r.DeploymentId == f.DeploymentId && r.VolumeId == f.VolumeId
-                && r.FileId == f.FileId && (!r.Committed || r.SaveId == save), ct))
+            || await admissions.AnyAsync(r => r.SaveId != save && !r.Committed && r.AbandonedCatalogRevision == null, ct))
             return Result.Refused;
         if (terminal)
             return reread.All(r => r.AbandonedCatalogRevision == expected.CatalogRevision
                 && Convert.ToHexString(r.AbandonedReferenceSetSha256!) == reference)
                 && (rereadDraft is null || rereadDraft.AbandonedCatalogRevision == expected.CatalogRevision
                     && Convert.ToHexString(rereadDraft.AbandonedReferenceSetSha256!) == reference)
+                && (rereadAdmission is null || rereadAdmission.AbandonedCatalogRevision == expected.CatalogRevision
+                    && Convert.ToHexString(rereadAdmission.AbandonedReferenceSetSha256!) == reference)
                 ? Result.AlreadyCertified : Result.Refused;
         int changed = await query.Where(r => !r.Completed && r.AbandonedCatalogRevision == null
                 && r.AbandonedInventorySha256 == null && r.AbandonedReferenceSetSha256 == null)
@@ -176,6 +195,12 @@ internal static class V8OfflineOverlayAbandonment
                 && r.AbandonedInventorySha256 == null && r.AbandonedReferenceSetSha256 == null)
             .ExecuteUpdateAsync(u => u.SetProperty(r => r.AbandonedCatalogRevision, expected.CatalogRevision)
                 .SetProperty(r => r.AbandonedInventorySha256, Convert.FromHexString(exactDraftInventorySha256!))
+                .SetProperty(r => r.AbandonedReferenceSetSha256, Convert.FromHexString(reference)), ct) != 1)
+            return Result.Refused;
+        if (rereadAdmission is not null && await admissionQuery.Where(r => !r.Committed && r.AbandonedCatalogRevision == null
+                && r.AbandonedInventorySha256 == null && r.AbandonedReferenceSetSha256 == null)
+            .ExecuteUpdateAsync(u => u.SetProperty(r => r.AbandonedCatalogRevision, expected.CatalogRevision)
+                .SetProperty(r => r.AbandonedInventorySha256, Convert.FromHexString(exactAdmissionInventorySha256!))
                 .SetProperty(r => r.AbandonedReferenceSetSha256, Convert.FromHexString(reference)), ct) != 1)
             return Result.Refused;
         await tx.CommitAsync(ct);

@@ -278,7 +278,8 @@ internal sealed class V8DurableUploadAdmission
             .ExecuteUpdateAsync(u => u.SetProperty(x => x.CatalogRevision, x => x.CatalogRevision), ct) == 1
             && !await V8RootUnlinkVisibility.ExistsAsync(_db, s, ct)
             && !await V8DeltaCommittedStore.UncompletedOverlay(_db, s).AnyAsync(ct)
-            && !await V8DeltaCommittedStore.RetainedDrafts(_db, s).AnyAsync(ct);
+            && !await V8DeltaCommittedStore.RetainedDrafts(_db, s).AnyAsync(ct)
+            && !await V8DeltaCommittedStore.RetainedAdmissions(_db, s).AnyAsync(r => !r.Committed, ct);
 
     private async Task<bool> IsCurrentGenerationAsync(V8FileDekContext scope, long generation, CancellationToken ct)
     {

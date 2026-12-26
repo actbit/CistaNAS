@@ -296,3 +296,29 @@ replay and inventory tamper rejection, retained quota denial and a successor
 G4 SHA match. The restored pair never uses the abandoned ciphertext as file
 references. No deletion/credit, signed admission termination, normal online
 cancel, or ordinary activation is introduced.
+
+### Stopped signed admission termination
+
+A signed differential admission with no completed receipt is a separate
+terminal candidate. The stopped authority cell requires an explicit digest
+of its exact retained signed intent and all ordinal origins, revisions,
+lengths and hashes, plus optional same-save overlay inventory. Independently
+verify the authenticated predecessor, including a historical G3+ step
+captured from the complete verified committed lineage, and reconstruct and
+verify the signed pending intent and exact origin references. Only the
+proposed unpublished group can be checked prospectively; no normal backup
+can omit pending rows. The same-cut prior and source proof, exact current
+descriptor and absent receipt are prerequisites. Mark the admission and
+overlay together; never mark a committed receipt abandoned.
+
+Only nonterminal admissions participate in the unique predecessor index and
+active staging paths. Every retained admission, including terminal ones,
+continues to charge the volume's row and changed byte budgets. A terminal
+save ID cannot load, stage, finalize, or be recycled; committed replay
+remains separate. Ordinary paired verification validates terminal intent
+and history separately from committed file references. No physical deletion,
+capacity credit, automatic expiry, or normal online cancellation has been
+introduced. Tests interrupt actual publication at a missing changed object
+after standalone G2 admission and after G3 draft conversion with overlay,
+verify independent old generations and successor full SHA, preserve all
+retained source objects and reject altered restored metadata.
