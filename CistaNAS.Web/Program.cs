@@ -313,6 +313,18 @@ builder.Services.AddRateLimiter(options =>
             TokenLimit = 128, TokensPerPeriod = 32, ReplenishmentPeriod = TimeSpan.FromMilliseconds(250),
             AutoReplenishment = true, QueueLimit = 32, QueueProcessingOrder = QueueProcessingOrder.OldestFirst,
         }));
+    // A normal V8 mount revalidates authenticated descriptors and namespaces
+    // on open/reopen. Keep that bounded traffic out of the unrelated general
+    // IP API window without sharing a permit bucket with encrypted bodies or
+    // mutation routes. Authentication runs first in the explicit normal profile.
+    options.AddPolicy("v8-metadata-read", ctx => RateLimitPartition.GetTokenBucketLimiter(
+        ctx.User.Identity?.IsAuthenticated == true && !string.IsNullOrEmpty(ctx.User.Identity.Name)
+            ? "user:" + ctx.User.Identity.Name : "ip:" + (ctx.Connection.RemoteIpAddress?.ToString() ?? "unknown"),
+        _ => new TokenBucketRateLimiterOptions
+        {
+            TokenLimit = 64, TokensPerPeriod = 8, ReplenishmentPeriod = TimeSpan.FromMilliseconds(250),
+            AutoReplenishment = true, QueueLimit = 16, QueueProcessingOrder = QueueProcessingOrder.OldestFirst,
+        }));
     options.AddPolicy("v7-transfer", ctx => RateLimitPartition.GetTokenBucketLimiter(
         ctx.Connection.RemoteIpAddress?.ToString() ?? "unknown",
         _ => new TokenBucketRateLimiterOptions
@@ -471,13 +483,13 @@ if (normalRead is not null || normalWriter is not null)
         normalLocalWriter: normalWriter is { IsNormalHttps: false }, normalResolvedWriter: normalWriter is { IsNormalHttps: true });
     app.MapV8ReceiverSlots(deployment, readOnly: true);
     app.MapV8SlotDelivery(deployment, readOnly: true);
-    app.MapV8NamespaceReads(deployment, objects);
+    app.MapV8NamespaceReads(deployment, objects, useMetadataReadRateLimit: true);
     if (normalWriter is null)
-        app.MapV8PinnedFileReads(deployment, objects, readOnly: true);
+        app.MapV8PinnedFileReads(deployment, objects, readOnly: true, useMetadataReadRateLimit: true);
     else
     {
         var drain = normalWriter.Drain;
-        app.MapV8PinnedFileReads(deployment, objects, writerDrain: drain, useFileReadRateLimit: true);
+        app.MapV8PinnedFileReads(deployment, objects, writerDrain: drain, useFileReadRateLimit: true, useMetadataReadRateLimit: true);
         app.MapV8SignedAdmittedFileWrites(deployment, objects, drain);
         app.MapV8NamedAdmittedFileWrites(deployment, objects, drain);
         app.MapV8NamedChildAdmittedFileWrites(deployment, objects, drain);
