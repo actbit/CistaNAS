@@ -78,6 +78,17 @@ internal static class V8InitialOverlayPublication
         }
     }
 
+    internal static byte[] BindContinuationReceipt(byte[] namedReceipt, byte[] originalOverlayReceipt)
+    {
+        if (namedReceipt.Length != 32 || originalOverlayReceipt.Length != 32)
+            throw new InvalidDataException("Exact G1 and G2 receipt digests are required.");
+        Span<byte> bytes = stackalloc byte[7 + 32 + 32];
+        "C8IOG21"u8.CopyTo(bytes);
+        namedReceipt.CopyTo(bytes[7..39]);
+        originalOverlayReceipt.CopyTo(bytes[39..]);
+        return SHA256.HashData(bytes);
+    }
+
     internal static async Task CompleteAsync(AppDbContext db, V8InitialOverlayDraftRecord draft, CancellationToken ct)
     {
         if (db.Database.CurrentTransaction is null ||
@@ -100,7 +111,9 @@ internal static class V8InitialOverlayPublication
             var descriptor = await db.Set<V8FileDescriptorRecord>().AsNoTracking().SingleOrDefaultAsync(r =>
                 r.DeploymentId == expected.DeploymentId && r.VolumeId == expected.VolumeId && r.FileId == row.FileId
                 && r.KeyEpoch == expected.KeyEpoch, ct);
-            if (descriptor is null || descriptor.Generation != 1 || !V8SequentialMarker.IsOverlayInitial(descriptor.ObjectManifest))
+            if (descriptor is null || (descriptor.Generation == 1
+                ? !V8SequentialMarker.IsOverlayInitial(descriptor.ObjectManifest)
+                : descriptor.Generation != 2 || !V8SequentialMarker.IsOverlayContinuation(descriptor.ObjectManifest)))
                 return false;
         }
         // Full G1 marker/receipt/body and owner proof are validated by the

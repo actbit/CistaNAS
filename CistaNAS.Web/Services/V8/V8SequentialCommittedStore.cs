@@ -42,12 +42,15 @@ internal static class V8SequentialMarker
         => value is { Length: Size } && value.AsSpan().StartsWith("C8Q\x05\x00"u8);
 
     internal static bool IsNamedContinuation(byte[]? value)
-        => value is { Length: Size } && value.AsSpan().StartsWith("C8Q\x04\x00"u8);
+        => value is { Length: Size } && (value.AsSpan().StartsWith("C8Q\x04\x00"u8) || IsOverlayContinuation(value));
 
-    internal static byte[] EncodeNamedContinuation(Guid saveId, byte[] intent)
+    internal static bool IsOverlayContinuation(byte[]? value)
+        => value is { Length: Size } && value.AsSpan().StartsWith("C8Q\x06\x00"u8);
+
+    internal static byte[] EncodeNamedContinuation(Guid saveId, byte[] intent, bool overlay = false)
     {
         byte[] marker = Encode(saveId, 2, intent, named: true);
-        "C8Q\x04\x00"u8.CopyTo(marker);
+        (overlay ? "C8Q\x06\x00"u8 : "C8Q\x04\x00"u8).CopyTo(marker);
         return marker;
     }
 
@@ -169,6 +172,7 @@ internal sealed class V8SequentialCommittedStore(AppDbContext db, string owner,
         var replay = await receipts.SingleOrDefaultAsync(r => r.SaveId == request.SaveId, ct);
         byte[] receiptDigest = digest;
         V8InitialNameLineage? initial = null;
+        bool overlayContinuation = false;
         bool laterNamed = named && (enableSecondNamedReplacement && request.PreviousGeneration == 2
             || enableBoundedNamedHistory && request.PreviousGeneration is >= 3 and < V8SequentialNamedLineage.MaxNamedContentGeneration);
         if (named)
@@ -185,6 +189,16 @@ internal sealed class V8SequentialCommittedStore(AppDbContext db, string owner,
                 || enableNamedInitialContinuation && !await V8RetainedInitialStreamProof.VerifyIfExistsAsync(db, scope, initial, owner, ct))
                 throw new InvalidDataException("The exact live initial signed name and completed receipt are required.");
             receiptDigest = V8SequentialNamedLineage.BindReceipt(digest, initial);
+            if (enableNamedInitialContinuation)
+            {
+                var anchor = await V8RetainedInitialStreamProof.ReadOverlayAnchorAsync(db, scope, initial, new(owner, card.Fingerprint), card, ct);
+                if (anchor is null || anchor.IsOverlay != (replay is null
+                    ? V8SequentialMarker.IsOverlayInitial(row.ObjectManifest) : V8SequentialMarker.IsOverlayContinuation(row.ObjectManifest)))
+                    throw new InvalidDataException("The exact historical overlay initial receipt is missing.");
+                overlayContinuation = anchor.IsOverlay;
+                if (anchor.Receipt is { } initialReceipt)
+                    receiptDigest = V8InitialOverlayPublication.BindContinuationReceipt(receiptDigest, initialReceipt);
+            }
             if (replay is not null && (!V8SequentialMarker.IsNamed(row.ObjectManifest)
                 || V8SequentialMarker.IsNamedContinuation(row.ObjectManifest) != enableNamedInitialContinuation
                 || !V8SequentialMarker.TryRead(row.ObjectManifest, out var markerSave, out long markerGeneration, out byte[] markerDigest)
@@ -219,7 +233,7 @@ internal sealed class V8SequentialCommittedStore(AppDbContext db, string owner,
                     && r.KeyEpoch == a.KeyEpoch && r.CompletedGeneration == a.ExpectedGeneration + 1), ct))
             throw new InvalidDataException("The exact original is unavailable or has a pending ordinary save.");
 
-        byte[] marker = enableNamedInitialContinuation ? V8SequentialMarker.EncodeNamedContinuation(request.SaveId, receiptDigest)
+        byte[] marker = enableNamedInitialContinuation ? V8SequentialMarker.EncodeNamedContinuation(request.SaveId, receiptDigest, overlayContinuation)
             : V8SequentialMarker.Encode(request.SaveId, request.Target.ContentGeneration, receiptDigest, named);
         Guid? expectedNameSaveId = initial?.SaveId;
         // Atomic canonical pointer + exact generic receipt. The verified ready

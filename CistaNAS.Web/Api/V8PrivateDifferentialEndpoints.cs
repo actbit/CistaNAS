@@ -101,6 +101,8 @@ internal static class V8PrivateDifferentialEndpoints
             var file = File(http);
             if (volume != file.VolumeId) return Results.NotFound();
             await using var db = open();
+            if (await V8InitialOverlayStore.Drafts(db, file.DeploymentId, file.VolumeId).AnyAsync(r => r.FileId == file.FileId, ct))
+                return Results.NotFound();
             var row = await db.Set<V8FileDescriptorRecord>().AsNoTracking().SingleOrDefaultAsync(r =>
                 r.DeploymentId == file.DeploymentId && r.VolumeId == file.VolumeId && r.FileId == file.FileId
                 && r.KeyEpoch == file.KeyEpoch, ct);
@@ -127,6 +129,8 @@ internal static class V8PrivateDifferentialEndpoints
             if (generation is < 2 or >= V8DeltaSavePreparation.MaxGeneration) return Results.NotFound();
             var scope = new V8PinnedReadScope(File(http), generation);
             await using var db = open();
+            if (await V8InitialOverlayStore.Drafts(db, scope.File.DeploymentId, scope.File.VolumeId)
+                .AnyAsync(r => r.FileId == scope.File.FileId, ct)) return Results.NotFound();
             Guid? save = generation == 2
                 ? (await new V8SequentialCommittedReadService(db).DescribeNamedOwnAsync(scope, pin, ct))?.Reservation.SaveId
                 : (await new V8DeltaCommittedStore(db, objects, pin, policy).DescribeOwnAsync(scope, ct))?.Intent.SaveId;

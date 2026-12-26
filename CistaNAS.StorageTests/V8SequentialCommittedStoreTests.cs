@@ -43,6 +43,10 @@ public sealed class V8SequentialCommittedStoreTests
     [Fact] public Task SqliteAtomicSwitchAndRestorePreserveBothGenerations() => VerifyAsync(false);
     [V8SequentialCommittedPostgreSqlFact] public Task PostgreSqlAtomicSwitchAndRestorePreserveBothGenerations() => VerifyAsync(true);
 
+    [Fact] public Task SqliteUnknownLengthInitialOverlayContinuation() => VerifyAsync(false, named: true, initialStreaming: true, initialOverlayDraft: true, initialOverlayPublish: true, initialOverlayContinuation: true);
+    [V8SequentialCommittedSeaweedFact] public Task PostgreSqlSeaweedUnknownLengthInitialOverlayContinuation() =>
+        VerifyAsync(true, named: true, seaweed: true, initialStreaming: true, initialOverlayDraft: true, initialOverlayPublish: true, initialOverlayContinuation: true);
+
     [Fact] public Task SqliteUnknownLengthInitialOverlayPublication() => VerifyAsync(false, named: true, initialStreaming: true, initialOverlayDraft: true, initialOverlayPublish: true);
     [V8SequentialCommittedSeaweedFact] public Task PostgreSqlSeaweedUnknownLengthInitialOverlayPublication() =>
         VerifyAsync(true, named: true, seaweed: true, initialStreaming: true, initialOverlayDraft: true, initialOverlayPublish: true);
@@ -164,10 +168,10 @@ public sealed class V8SequentialCommittedStoreTests
     [V8SequentialCommittedSeaweedFact] public Task PostgreSqlSeaweedNamedDifferentialReferencesAndAtomicRestore() =>
         VerifyAsync(true, named: true, seaweed: true, differential: true);
 
-    private static async Task VerifyAsync(bool pg, bool named = false, bool seaweed = false, bool differential = false, bool largeSequential = false, bool largeDifferential = false, bool overlay = false, bool abandonOverlay = false, bool abandonDraft = false, bool abandonAdmission = false, bool expandedChanged = false, bool multiDifferential = false, bool manyRoots = false, bool hierarchy = false, bool hierarchyMoves = false, bool hierarchyUnlinks = false, bool directoryMutations = false, bool atomicReplacement = false, bool initialStreaming = false, bool initialContinuation = false, bool initialDelta = false, bool multiInitial = false, bool initialOverlayDraft = false, bool initialOverlayPublish = false)
+    private static async Task VerifyAsync(bool pg, bool named = false, bool seaweed = false, bool differential = false, bool largeSequential = false, bool largeDifferential = false, bool overlay = false, bool abandonOverlay = false, bool abandonDraft = false, bool abandonAdmission = false, bool expandedChanged = false, bool multiDifferential = false, bool manyRoots = false, bool hierarchy = false, bool hierarchyMoves = false, bool hierarchyUnlinks = false, bool directoryMutations = false, bool atomicReplacement = false, bool initialStreaming = false, bool initialContinuation = false, bool initialDelta = false, bool multiInitial = false, bool initialOverlayDraft = false, bool initialOverlayPublish = false, bool initialOverlayContinuation = false)
     {
         const string owner = "qa-sequential-store-owner";
-        string fixtureDb = initialOverlayPublish ? "sequential_store_initial_overlay_publish" : initialOverlayDraft ? "sequential_store_initial_overlay" : multiInitial ? "sequential_store_initial_multi" : initialDelta ? "sequential_store_initial_delta" : initialContinuation ? "sequential_store_initial_continuation" : initialStreaming ? "sequential_store_initial_stream" : atomicReplacement ? "sequential_store_atomic_replace" : directoryMutations ? "sequential_store_directory_mutations" : hierarchyUnlinks ? "sequential_store_file_unlinks" : hierarchyMoves ? "sequential_store_file_moves" : hierarchy ? "sequential_store_nested_hierarchy" : manyRoots ? "sequential_store_many_roots" : multiDifferential ? "sequential_store_multi_delta" : expandedChanged ? "sequential_store_expanded_changed" : abandonAdmission ? "sequential_store_abandon_admission" : abandonDraft ? "sequential_store_abandon_draft" : abandonOverlay ? "sequential_store_abandon_overlay" : overlay ? "sequential_store_fixture_overlay" : largeDifferential ? "sequential_store_fixture_delta_large" : largeSequential ? "sequential_store_fixture_large" : "sequential_store_fixture";
+        string fixtureDb = initialOverlayContinuation ? "sequential_store_initial_overlay_continuation" : initialOverlayPublish ? "sequential_store_initial_overlay_publish" : initialOverlayDraft ? "sequential_store_initial_overlay" : multiInitial ? "sequential_store_initial_multi" : initialDelta ? "sequential_store_initial_delta" : initialContinuation ? "sequential_store_initial_continuation" : initialStreaming ? "sequential_store_initial_stream" : atomicReplacement ? "sequential_store_atomic_replace" : directoryMutations ? "sequential_store_directory_mutations" : hierarchyUnlinks ? "sequential_store_file_unlinks" : hierarchyMoves ? "sequential_store_file_moves" : hierarchy ? "sequential_store_nested_hierarchy" : manyRoots ? "sequential_store_many_roots" : multiDifferential ? "sequential_store_multi_delta" : expandedChanged ? "sequential_store_expanded_changed" : abandonAdmission ? "sequential_store_abandon_admission" : abandonDraft ? "sequential_store_abandon_draft" : abandonOverlay ? "sequential_store_abandon_overlay" : overlay ? "sequential_store_fixture_overlay" : largeDifferential ? "sequential_store_fixture_delta_large" : largeSequential ? "sequential_store_fixture_large" : "sequential_store_fixture";
         var limits = largeSequential ? new V8SequentialWriteLimits(128L * 1024 * 1024, 160L * 1024 * 1024) : null;
         var backupBudget = largeSequential ? new V8PairVerificationBudget(128L * 1024 * 1024, TimeSpan.FromMinutes(5)) : null;
         var root = Directory.CreateTempSubdirectory("qa-v8-sequential-commit-");
@@ -362,8 +366,7 @@ public sealed class V8SequentialCommittedStoreTests
                                 Assert.Equal(3, await live.Set<V8InitialOverlayCandidateRecord>().CountAsync());
                                 await Assert.ThrowsAsync<InvalidDataException>(() => new V8InitialOverlayStore(live, storage, pin, draftPolicy)
                                     .ReadAsync(initialDraft, firstDecl));
-                                await Assert.ThrowsAsync<InvalidDataException>(() => new V8SequentialStagingService(live, storage, owner,
-                                    enableNamedInitialContinuation: true).CreateAsync(new(new(streamFile, 2), Guid.NewGuid(), exactLength, V8SequentialSavePreparation.PlainChunkLimit)));
+                                await Assert.ThrowsAsync<InvalidDataException>(() => new V8SequentialStagingService(live, storage, owner).CreateAsync(new(new(streamFile, 2), Guid.NewGuid(), exactLength, V8SequentialSavePreparation.PlainChunkLimit)));
                             }
                             await RestoreCopyAsync("initial_overlay_published");
                             await using var publishedDb = Open(phase: "initial_overlay_published");
@@ -382,6 +385,72 @@ public sealed class V8SequentialCommittedStoreTests
                             Assert.Equal(SHA256.HashData(expectedInitial), overlayFullHash);
                             Assert.DoesNotContain(V8InitialOverlayStore.ObjectKey(firstDecl.Coordinate), await publishedObjects.ListAsync(null, login.Token));
                             Assert.Contains(V8InitialOverlayStore.ObjectKey(firstDecl.Coordinate), await storage.ListAsync());
+                            if (initialOverlayContinuation)
+                            {
+                                var overlayNext = new V8SequentialReservation(new(streamFile, 2), Guid.NewGuid(), exactLength + 17,
+                                    V8SequentialSavePreparation.PlainChunkLimit);
+                                byte[] overlayNextBytes = new byte[checked((int)overlayNext.Length)];
+                                expectedInitial.CopyTo(overlayNextBytes, 0);
+                                overlayNextBytes[2 * V8InitialOverlayPage.PlainBytes + 5] = 0xAB;
+                                overlayNextBytes[^1] = 0xCD;
+                                var afterG1Keys = (await storage.ListAsync()).ToHashSet(StringComparer.Ordinal);
+                                var continuationTransport = new TestTransport(addAbort => Open(addAbort), storage, owner, streamFile, pin,
+                                    named: true, expectedCatalogBefore: 3, expectedReceiptCountBefore: 2, enableInitialContinuation: true);
+                                using (var nextSource = new MemoryStream(overlayNextBytes, writable: false))
+                                    Assert.Equal(overlayNext.Target, (await V8SequentialSavePreparation.SaveAsync(overlayNext, nextSource, group,
+                                        pin, communication, enrollment.Salt, 1, continuationTransport)).Published);
+                                Assert.True(continuationTransport.AbortVerified); Assert.Equal(2, continuationTransport.RetryCount);
+                                Assert.True(afterG1Keys.IsSubsetOf(await storage.ListAsync()));
+                                await RestoreCopyAsync("initial_overlay_continuation");
+                                await using var overlayG2Db = Open(phase: "initial_overlay_continuation");
+                                var overlayG2Objects = new LocalStorageProvider(Path.Combine(root.FullName, "initial-overlay-g2-objects"), enableImmutableCreate: true);
+                                var overlayG2Cut = new V8ExpectedSnapshot(scope.DeploymentId, scope.VolumeId, 1, 4);
+                                var overlayG2Report = await V8PairedSnapshotVerifier.CopyVerifiedSignedNamespaceAsync(overlayG2Db,
+                                    storage, overlayG2Objects, overlayG2Cut, pin, login.Token);
+                                Assert.Equal(14, overlayG2Report.Objects); // ordinary root + 6 G1 + 6 G2
+                                Assert.Equal(overlayG2Report, await V8PairedSnapshotVerifier.VerifySignedNamespaceAsync(overlayG2Db,
+                                    overlayG2Objects, overlayG2Cut, pin, login.Token));
+                                Assert.Equal(publishedReport, await V8PairedSnapshotVerifier.VerifySignedNamespaceAsync(publishedDb,
+                                    publishedObjects, publishedCut, pin, login.Token));
+                                var overlayG2 = Assert.IsType<V8SequentialCommitIntent>(await new V8SequentialCommittedReadService(overlayG2Db)
+                                    .DescribeNamedOwnAsync(overlayNext.Target, pin));
+                                var overlayG2Layout = V8ReadManifestCommitment.OpenVerifiedLayout(overlayNext.Target, overlayG2.EncryptedMetadata, overlayG2.Dek, group,
+                                    overlayG2.Objects.Select(c => new V8PinnedChunkMetadata(c.Ordinal, 0, c.CiphertextSha256)).ToArray());
+                                byte[] overlayG2Sha = await ReadShaAsync(overlayG2Layout, i => V8SequentialStagingService.ObjectKey(overlayNext, i), overlayG2Objects);
+                                Assert.Equal(SHA256.HashData(overlayNextBytes), overlayG2Sha);
+                                var overlayG2Descriptor = await overlayG2Db.Set<V8FileDescriptorRecord>().AsNoTracking().SingleAsync(r => r.FileId == streamFile.FileId);
+                                Assert.True(V8SequentialMarker.IsOverlayContinuation(overlayG2Descriptor.ObjectManifest));
+                                Assert.True(V8InitialNameLineage.TryRead(overlayG2Descriptor, out var overlayLineage));
+                                var historicalG1 = Assert.IsType<V8SequentialCommitIntent>(await V8RetainedInitialStreamProof.ReadAsync(overlayG2Db,
+                                    streamFile, overlayLineage!, pin, enrollment.Card, login.Token));
+                                var historicalG1Layout = V8ReadManifestCommitment.OpenVerifiedLayout(initialExact.Target, historicalG1.EncryptedMetadata,
+                                    historicalG1.Dek, group, historicalG1.Objects.Select(c => new V8PinnedChunkMetadata(c.Ordinal, 0, c.CiphertextSha256)).ToArray());
+                                Assert.Equal(overlayFullHash, await ReadShaAsync(historicalG1Layout,
+                                    i => V8SequentialStagingService.ObjectKey(initialExact, i), overlayG2Objects));
+                                Assert.Equal(3, await overlayG2Db.Set<V8InitialOverlayCandidateRecord>().CountAsync());
+                                var completed = Assert.Single(await overlayG2Db.Set<V8InitialOverlayDraftRecord>().AsNoTracking().ToArrayAsync());
+                                Assert.True(completed.Completed);
+                                Assert.Equal(V8InitialOverlayWriteLimits.Charge(streamLength, 3), completed.ReservedCiphertextBytes);
+                                using var nextDelta = await V8DeltaSavePreparation.PrepareAsync(overlayG2Layout, overlayNext.SaveId, Guid.NewGuid(),
+                                    overlayNext.Length, [0], (_, len, _) => ValueTask.FromResult(new byte[len]),
+                                    group, pin, communication, enrollment.Salt, 1, login.Token);
+                                await using (var blocked = Open())
+                                    await Assert.ThrowsAsync<InvalidDataException>(() => new V8DeltaCommittedStore(blocked, storage, pin)
+                                        .BeginAsync(nextDelta.Intent, login.Token));
+                                byte[] exactG2Marker = overlayG2Descriptor.ObjectManifest!.ToArray(), oldG2Marker = exactG2Marker.ToArray();
+                                oldG2Marker[3] = 4;
+                                await overlayG2Db.Set<V8FileDescriptorRecord>().Where(r => r.FileId == streamFile.FileId)
+                                    .ExecuteUpdateAsync(u => u.SetProperty(r => r.ObjectManifest, oldG2Marker));
+                                Assert.Null(await new V8SequentialCommittedReadService(overlayG2Db).DescribeNamedOwnAsync(overlayNext.Target, pin));
+                                await Assert.ThrowsAsync<InvalidDataException>(() => V8PairedSnapshotVerifier.VerifySignedNamespaceAsync(overlayG2Db, overlayG2Objects, overlayG2Cut, pin));
+                                await overlayG2Db.Set<V8FileDescriptorRecord>().Where(r => r.FileId == streamFile.FileId)
+                                    .ExecuteUpdateAsync(u => u.SetProperty(r => r.ObjectManifest, exactG2Marker));
+                                await overlayG2Db.Set<V8InitialOverlayCandidateRecord>().Where(r => r.CandidateId == firstDecl.Coordinate.CandidateId).ExecuteDeleteAsync();
+                                Assert.Null(await new V8SequentialCommittedReadService(overlayG2Db).DescribeNamedOwnAsync(overlayNext.Target, pin));
+                                await Assert.ThrowsAsync<InvalidDataException>(() => V8PairedSnapshotVerifier.VerifySignedNamespaceAsync(overlayG2Db, overlayG2Objects, overlayG2Cut, pin));
+                                Console.WriteLine($"V8_INITIAL_OVERLAY_CONTINUATION_{(seaweed ? "PG_SEAWEED" : "SQLITE")}_RESTORED_FULL_SHA {Convert.ToHexString(overlayG2Sha)} BYTES={overlayNext.Length} G2 RETAINED_G1={Convert.ToHexString(overlayFullHash)}");
+                                Console.WriteLine("V8_INITIAL_OVERLAY_CONTINUATION_G1_G2_REPLAY_HISTORY_TAMPER_DOWNGRADE_G3_DENIED");
+                            }
                             var canonicalOverlay = await publishedDb.Set<V8FileDescriptorRecord>().AsNoTracking().SingleAsync(r => r.FileId == streamFile.FileId);
                             Assert.True(V8SequentialMarker.IsOverlayInitial(canonicalOverlay.ObjectManifest));
                             byte[] overlayMarker = canonicalOverlay.ObjectManifest!.ToArray(), olderMarker = overlayMarker.ToArray();
