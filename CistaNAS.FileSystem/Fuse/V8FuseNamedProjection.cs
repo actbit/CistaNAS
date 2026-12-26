@@ -57,7 +57,7 @@ internal sealed class V8FuseNamedProjection : ILinuxFuseBackend, ILinuxFuseExact
         E2eeFusePlatform platform = E2eeFusePlatform.LinuxFuse3, V8PinnedReadScope? knownLengthTarget = null,
         Func<VerifiedState, CancellationToken, Task<V8FuseKnownLengthWriteSession>>? openKnownLength = null,
         Func<VerifiedState, CancellationToken, Task<V8FuseRandomWriteSession>>? openRandom = null,
-        bool allowConsecutiveDifferential = false)
+        bool allowConsecutiveDifferential = false, bool allowVerifiedEmptyNamespace = false)
     {
         bool supported = platform == E2eeFusePlatform.LinuxFuse3 && OperatingSystem.IsLinux()
             || platform == E2eeFusePlatform.MacFuse && OperatingSystem.IsMacOS() && readOnly;
@@ -85,9 +85,16 @@ internal sealed class V8FuseNamedProjection : ILinuxFuseBackend, ILinuxFuseExact
         _openRandom = openRandom;
         _knownLengthTarget = knownLengthTarget;
         _openKnownLength = openKnownLength;
+        // A verified, genuinely empty catalog is a valid mount after unlinking
+        // its final file. Only the authenticated owner-mount adapter opts in,
+        // never an unchecked or incomplete name map.
+        if (allowVerifiedEmptyNamespace && (independentlyAuthenticatedNames.Count != 0
+            || authenticatedDirectories is { Count: > 0 } || !loginLifetime.CanBeCanceled || openRead is null
+            || knownLengthTarget is not null))
+            throw new ArgumentException("An authenticated empty namespace and live read session are required.");
         if (independentlyAuthenticatedNames.Count > MaxFiles
             || independentlyAuthenticatedNames.Count == 0 && createRoot is null && mkdirRoot is null
-                && authenticatedDirectories is not { Count: > 0 }
+                && authenticatedDirectories is not { Count: > 0 } && !allowVerifiedEmptyNamespace
             || authenticatedDirectories is { Count: > MaxFiles })
             throw new ArgumentException("The fixture name map exceeds its bounded size.");
         var aliases = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);

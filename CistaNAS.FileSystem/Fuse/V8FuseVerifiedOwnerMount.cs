@@ -98,7 +98,8 @@ internal sealed class V8FuseVerifiedOwnerMount(
                 readOnly: readOnly, platform: platform, knownLengthTarget: knownLengthTarget,
                 openKnownLength: knownLengthTarget is null || allowPrivateDifferentialReplacement ? null : OpenKnownLengthAsync,
                 openRandom: allowBoundedRandomReplacement ? OpenRandomAsync : null,
-                allowConsecutiveDifferential: allowPrivateDifferentialReplacement), group, logout);
+                allowConsecutiveDifferential: allowPrivateDifferentialReplacement,
+                allowVerifiedEmptyNamespace: snapshot.Entries.Count == 0), group, logout);
 
             async Task<V8VerifiedNamespace> RequireSnapshot(long minimum, CancellationToken token)
                 => await client.ListVerifiedOwnerNamespaceAsync(owner, pinnedOwner, scope.VolumeId, scope.KeyEpoch,

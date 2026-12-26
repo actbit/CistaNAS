@@ -435,12 +435,100 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                 }
             }), readOnly: readOnly);
 
+    private static Task DifferentialRootRenameAsync(CistaNasV8SigningIdentityClient client, V8OwnerVolumesSession owner,
+        V8OwnOwnerVolume volume, V8ContactIdentityCard card, string source, string destination,
+        byte[] volumePassword, byte[] communication, long length, CancellationToken login, bool native)
+        => WithNativeMountAsync(client, owner, volume, card, source, volumePassword, login,
+            async (projection, mount, path) =>
+            {
+                if (native)
+                {
+                    await RunKernelAsync(mount, () => LinuxE2eeFuseMountHost.RunV8OwnerForeground(projection), async () =>
+                    {
+                        string renamed = Path.Combine(mount, destination);
+                        Assert.True(File.Exists(path));
+                        Assert.False(File.Exists(renamed));
+                        Assert.Equal(0, NativeDifferentialRenameAt2(-100, path, -100, renamed, 1));
+                        Assert.False(File.Exists(path));
+                        using (var reopened = File.OpenRead(renamed))
+                        using (var generated = new GeneratedBytes(length))
+                        {
+                            Assert.Equal(length, reopened.Length);
+                            Assert.Equal(SHA256.HashData(generated), SHA256.HashData(reopened));
+                        }
+                        await WaitNoHandlesAsync(() => projection.HasActiveHandle);
+                        Console.WriteLine($"V8_NATIVE_DIFFERENTIAL_ROOT_RENAME_G5 FULL_SHA BYTES={length} NO_REPLACE");
+                    });
+                }
+                else
+                {
+                    await projection.RenameAsync(source, destination, replace: false, login);
+                    Assert.Equal(destination, Assert.Single(await projection.ReadDirAsync("", login)).Name);
+                    Console.WriteLine("V8_MANAGED_DIFFERENTIAL_ROOT_RENAME_G5");
+                }
+            }, knownLengthCommunication: communication, requireKernel: native, allowRootRename: true);
+
+    private static async Task DifferentialRootUnlinkAsync(CistaNasV8SigningIdentityClient client, V8OwnerVolumesSession owner,
+        V8OwnOwnerVolume volume, V8ContactIdentityCard card, string name, byte[] volumePassword,
+        byte[] communication, CancellationToken login, bool native)
+    {
+        await WithNativeMountAsync(client, owner, volume, card, name, volumePassword, login,
+            async (projection, mount, path) =>
+            {
+                if (native)
+                {
+                    await RunKernelAsync(mount, () => LinuxE2eeFuseMountHost.RunV8OwnerForeground(projection), () =>
+                    {
+                        Assert.True(File.Exists(path));
+                        Assert.Equal(0, NativeDifferentialUnlink(path));
+                        Assert.False(File.Exists(path));
+                        Assert.Equal(-1, NativeDifferentialUnlink(path));
+                        Assert.Equal(2, Marshal.GetLastPInvokeError()); // ENOENT
+                        return Task.CompletedTask;
+                    });
+                }
+                else
+                {
+                    await projection.UnlinkAsync(name, login);
+                    Assert.Empty(await projection.ReadDirAsync("", login));
+                    await Assert.ThrowsAsync<FileNotFoundException>(() => projection.UnlinkAsync(name, login));
+                }
+            }, knownLengthCommunication: communication, requireKernel: native, allowRootUnlink: true);
+        // New independently acquired namespace projection, not a cached local removal.
+        await WithNativeMountAsync(client, owner, volume, card, name, volumePassword, login,
+            async (projection, mount, path) =>
+            {
+                if (native)
+                {
+                    await RunKernelAsync(mount, () => LinuxE2eeFuseMountHost.RunV8OwnerForeground(projection), () =>
+                    {
+                        Assert.False(File.Exists(path));
+                        Assert.Empty(Directory.GetFileSystemEntries(mount));
+                        Console.WriteLine("V8_NATIVE_DIFFERENTIAL_ROOT_UNLINK_G5 REMOUNT_NO_PATH ENOENT");
+                        return Task.CompletedTask;
+                    });
+                }
+                else
+                {
+                    Assert.Empty(await projection.ReadDirAsync("", login));
+                    Console.WriteLine("V8_MANAGED_DIFFERENTIAL_ROOT_UNLINK_G5 REMOUNT_NO_PATH");
+                }
+            }, readOnly: true, requireKernel: native);
+    }
+
+    [DllImport("libc", EntryPoint = "renameat2", SetLastError = true)]
+    private static extern int NativeDifferentialRenameAt2(int olddirfd, [MarshalAs(UnmanagedType.LPUTF8Str)] string oldpath,
+        int newdirfd, [MarshalAs(UnmanagedType.LPUTF8Str)] string newpath, uint flags);
+
+    [DllImport("libc", EntryPoint = "unlink", SetLastError = true)]
+    private static extern int NativeDifferentialUnlink([MarshalAs(UnmanagedType.LPUTF8Str)] string path);
+
     private static async Task WithNativeMountAsync(CistaNasV8SigningIdentityClient client, V8OwnerVolumesSession owner,
         V8OwnOwnerVolume volume, V8ContactIdentityCard card, string name, byte[] volumePassword, CancellationToken login,
         Func<V8FuseNamedProjection, string, string, Task> run, bool readOnly = false,
         V8PinnedReadScope? knownLengthTarget = null, byte[]? knownLengthCommunication = null,
         Func<Guid>? allocateKnownLengthOperation = null, bool allowBoundedRandomReplacement = false, bool requireKernel = true,
-        bool allowPrivateDifferentialReplacement = false)
+        bool allowPrivateDifferentialReplacement = false, bool allowRootRename = false, bool allowRootUnlink = false)
     {
         Assert.True(OperatingSystem.IsLinux() && (!requireKernel || File.Exists("/dev/fuse")));
         string runnerTemp = Environment.GetEnvironmentVariable("RUNNER_TEMP")
@@ -457,7 +545,8 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                     : ValueTask.FromResult(knownLengthCommunication.ToArray()), login, readOnly: readOnly,
                 knownLengthTarget: knownLengthTarget, allocateKnownLengthOperation: allocateKnownLengthOperation,
                 allowBoundedRandomReplacement: allowBoundedRandomReplacement,
-                allowPrivateDifferentialReplacement: allowPrivateDifferentialReplacement);
+                allowPrivateDifferentialReplacement: allowPrivateDifferentialReplacement,
+                allowRootRenameWithoutReplacement: allowRootRename, allowRootUnlink: allowRootUnlink);
             await run(adapter.Projection, mount.FullName, Path.Combine(mount.FullName, name));
         }
         finally
