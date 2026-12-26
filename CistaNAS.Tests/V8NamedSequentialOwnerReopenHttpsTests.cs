@@ -55,6 +55,10 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
         => VerifyAsync(second: true, deltaSecond: true);
 
     [Fact]
+    public Task OwnerAndRecipientReopenDifferentialAppendAfterIndependentRestart()
+        => VerifyAsync(second: true, deltaSecond: true, deltaAppend: true);
+
+    [Fact]
     public async Task SequentialWriterDrainWaitsForEveryLeaseAndCannotReopen()
     {
         var gate = new V8SequentialWriterDrain();
@@ -85,7 +89,7 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
         => Environment.GetEnvironmentVariable("CISTANAS_QA_SEQ_CLI_DLL") is { Length: > 0 }
             ? VerifyAsync(second: false, standaloneCli: true) : Task.CompletedTask;
 
-    private async Task VerifyAsync(bool second, bool drainPublication = false, bool third = false, bool standaloneCli = false, bool randomSecond = false, bool deltaSecond = false)
+    private async Task VerifyAsync(bool second, bool drainPublication = false, bool third = false, bool standaloneCli = false, bool randomSecond = false, bool deltaSecond = false, bool deltaAppend = false)
     {
         bool native = !drainPublication && !deltaSecond && Environment.GetEnvironmentVariable("CISTANAS_QA_SEQ_KERNEL") == "1";
         const string owner = "named-sequential-owner", receiver = "named-sequential-receiver", filename = "received-large.bin";
@@ -362,29 +366,52 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                         Assert.Equal(smaller.Intent.SaveId, g4Save);
                         var next = new V8PinnedReadScope(smaller.Intent.Target.File, 5);
                         Guid growOperation = Guid.NewGuid();
-                        if (OperatingSystem.IsLinux())
+                        if (OperatingSystem.IsLinux() && deltaAppend)
+                            await DifferentialAppendAsync(ownerClient, ownerSession, state, ownerEnrollment.Card, filename,
+                                next, growOperation, volumePass, phrase, g4Layout.PlaintextLength, finalLength, wire, login.Token,
+                                native: Environment.GetEnvironmentVariable("CISTANAS_QA_SEQ_KERNEL") == "1");
+                        else if (OperatingSystem.IsLinux())
                             await DifferentialRandomWriteAsync(ownerClient, ownerSession, state, ownerEnrollment.Card, filename,
                                 next, growOperation, volumePass, phrase, g4Layout.PlaintextLength, finalLength, wire, login.Token,
                                 native: Environment.GetEnvironmentVariable("CISTANAS_QA_SEQ_KERNEL") == "1");
                         else
                         {
-                            using var grown = await V8DeltaSavePreparation.PrepareAsync(g4Layout, g4Save, growOperation, finalLength,
-                                [0, 16, 17], Generate, group, ownerPin, phrase, ownerEnrollment.Salt, 1, login.Token);
-                            Assert.All(grown.Intent.Chunks.Where(c => c.Changed), c => Assert.Equal(3, c.Revision));
-                            Assert.Equal(next, await ownerClient.PublishPrivateDifferentialOwnerFileAsync(ownerSession, grown, login.Token));
+                            if (deltaAppend)
+                            {
+                                using var firstAppend = await V8DeltaSavePreparation.PrepareAsync(g4Layout, g4Save, Guid.NewGuid(),
+                                    17L * 1024 * 1024, [16], Generate, group, ownerPin, phrase, ownerEnrollment.Salt, 1, login.Token);
+                                Assert.Equal(next, await ownerClient.PublishPrivateDifferentialOwnerFileAsync(ownerSession, firstAppend, login.Token));
+                                var (middleLayout, middleSave) = await ReadCurrentBaselineAsync(next);
+                                using var secondAppend = await V8DeltaSavePreparation.PrepareAsync(middleLayout, middleSave, growOperation,
+                                    finalLength, [17], Generate, group, ownerPin, phrase, ownerEnrollment.Salt, 1, login.Token);
+                                Assert.Equal(new V8PinnedReadScope(next.File, 6), await ownerClient.PublishPrivateDifferentialOwnerFileAsync(ownerSession, secondAppend, login.Token));
+                            }
+                            else
+                            {
+                                using var grown = await V8DeltaSavePreparation.PrepareAsync(g4Layout, g4Save, growOperation, finalLength,
+                                    [0, 16, 17], Generate, group, ownerPin, phrase, ownerEnrollment.Salt, 1, login.Token);
+                                Assert.All(grown.Intent.Chunks.Where(c => c.Changed), c => Assert.Equal(3, c.Revision));
+                                Assert.Equal(next, await ownerClient.PublishPrivateDifferentialOwnerFileAsync(ownerSession, grown, login.Token));
+                            }
                         }
-                        expected = next;
-                        var (verifiedG5, committedGrow) = await ReadCurrentBaselineAsync(next);
+                        expected = deltaAppend ? new V8PinnedReadScope(next.File, 6) : next;
+                        var (verifiedG5, committedGrow) = await ReadCurrentBaselineAsync(expected);
                         Assert.Equal(growOperation, committedGrow);
-                        Assert.All(new[] { 0, 16, 17 }, ordinal => Assert.Equal(3, verifiedG5.Chunks[ordinal].Revision));
-                        Assert.Equal(18, wire.DeltaStages);
-                        Assert.Equal(4, wire.DeltaFinalSuccesses);
+                        if (deltaAppend)
+                        {
+                            Assert.Equal(0, verifiedG5.Chunks[0].Revision);
+                            Assert.Equal(3, verifiedG5.Chunks[16].Revision);
+                            Assert.Equal(4, verifiedG5.Chunks[17].Revision);
+                        }
+                        else Assert.All(new[] { 0, 16, 17 }, ordinal => Assert.Equal(3, verifiedG5.Chunks[ordinal].Revision));
+                        Assert.Equal(deltaAppend ? 17 : 18, wire.DeltaStages);
+                        Assert.Equal(deltaAppend ? 5 : 4, wire.DeltaFinalSuccesses);
                         Assert.InRange(wire.MaxDeltaStageBody, 1024 * 1024, 1024 * 1024 + 44);
                         await writerDrain.StopAndDrainAsync(login.Token);
                         var stopped = await Assert.ThrowsAsync<HttpRequestException>(() =>
                             ownerClient.PublishPrivateDifferentialOwnerFileAsync(ownerSession, draft, login.Token));
                         Assert.Equal(HttpStatusCode.ServiceUnavailable, stopped.StatusCode);
-                        Console.WriteLine($"V8_DELTA_PRIVATE_HTTPS_G5_STAGE_FINAL_REPLAY STAGES={wire.DeltaStages} FINAL={wire.DeltaFinalSuccesses} STAGE_LOSS={wire.DeltaStageDropped} FINAL_LOSS={wire.DeltaFinalDropped} MAX_BODY={wire.MaxDeltaStageBody} RECEIVER_AND_SCOPE_DENIED DRAIN_STOPPED");
+                        Console.WriteLine($"{(deltaAppend ? "V8_DELTA_PRIVATE_HTTPS_APPEND_G6_STAGE_FINAL_REPLAY" : "V8_DELTA_PRIVATE_HTTPS_G5_STAGE_FINAL_REPLAY")} STAGES={wire.DeltaStages} FINAL={wire.DeltaFinalSuccesses} STAGE_LOSS={wire.DeltaStageDropped} FINAL_LOSS={wire.DeltaFinalDropped} MAX_BODY={wire.MaxDeltaStageBody} RECEIVER_AND_SCOPE_DENIED DRAIN_STOPPED");
 
                         async Task<(V8AuthenticatedFileReadDescriptor, Guid)> ReadCurrentBaselineAsync(V8PinnedReadScope scope)
                         {
@@ -435,9 +462,9 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                     Assert.Equal(originalName, Assert.IsType<V8AuthenticatedNamespaceRecord>(item.AuthenticatedName).Mutation);
                     await using var durable = Open();
                     Assert.Equal(deltaSecond ? 1 : 2, await durable.Set<V8SequentialAdmissionRecord>().CountAsync());
-                    if (deltaSecond) Assert.Equal(3, await durable.Set<V8DeltaAdmissionRecord>().CountAsync());
+                    if (deltaSecond) Assert.Equal(deltaAppend ? 4 : 3, await durable.Set<V8DeltaAdmissionRecord>().CountAsync());
                     var receipts = await durable.Set<V8SaveOperationReceipt>().AsNoTracking().ToArrayAsync();
-                    Assert.Equal(deltaSecond ? 5 : 3, receipts.Length);
+                    Assert.Equal(deltaAppend ? 6 : deltaSecond ? 5 : 3, receipts.Length);
                     Assert.Equal(originalName.OperationId, Assert.Single(receipts.Where(r => r.CompletedGeneration == 1)).SaveId);
                     Assert.Single(receipts.Where(r => r.CompletedGeneration == 2));
                     Assert.Equal(operation, Assert.Single(receipts.Where(r => r.CompletedGeneration == 3)).SaveId);
@@ -522,7 +549,7 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                 // Real writer hosts have ended. The existing offline
                 // primitive copies the exact committed SQLite + ciphertext
                 // reference set, then verifies an independent working restore.
-                finalPair = Path.Combine(root.FullName, standaloneCli ? "verified-cli-g2-pair" : third ? "verified-g4-pair" : "verified-g3-pair");
+                finalPair = Path.Combine(root.FullName, standaloneCli ? "verified-cli-g2-pair" : third ? "verified-g4-pair" : deltaAppend ? "verified-append-g6-pair" : deltaSecond ? "verified-delta-g5-pair" : "verified-g3-pair");
                 var report = await CaptureStoppedPairAsync(finalPair, finalCut);
                 string work = Path.Combine(root.FullName, "independent-read-work");
                 var restored = await V8QuiescedLocalPair.CopyAsync(
@@ -621,7 +648,8 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                             if (deltaSecond)
                             {
                                 Console.WriteLine($"V8_DELTA_ORDINARY_OWNER_HTTPS_RESTORE_SHA {Convert.ToHexString(observed)} BYTES={finalLength}");
-                                Console.WriteLine($"V8_DELTA_G5_OWNER_HTTPS_RESTORE_SHA {Convert.ToHexString(observed)} BYTES={finalLength} GENERATION={expected.ContentGeneration}");
+                                if (!deltaAppend) Console.WriteLine($"V8_DELTA_G5_OWNER_HTTPS_RESTORE_SHA {Convert.ToHexString(observed)} BYTES={finalLength} GENERATION={expected.ContentGeneration}");
+                                if (deltaAppend) Console.WriteLine($"V8_DELTA_APPEND_OWNER_RESTORE_SHA {Convert.ToHexString(observed)} BYTES={finalLength} GENERATION={expected.ContentGeneration}");
                             }
                         }
                         finally { CryptographicOperations.ZeroMemory(bytes); }
@@ -666,7 +694,8 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                     if (deltaSecond)
                     {
                         Console.WriteLine($"V8_DELTA_ORDINARY_RECIPIENT_HTTPS_RESTORE_SHA {Convert.ToHexString(observed)} BYTES={finalLength}");
-                        Console.WriteLine($"V8_DELTA_G5_RECIPIENT_HTTPS_RESTORE_SHA {Convert.ToHexString(observed)} BYTES={finalLength} GENERATION={expected.ContentGeneration}");
+                        if (!deltaAppend) Console.WriteLine($"V8_DELTA_G5_RECIPIENT_HTTPS_RESTORE_SHA {Convert.ToHexString(observed)} BYTES={finalLength} GENERATION={expected.ContentGeneration}");
+                        if (deltaAppend) Console.WriteLine($"V8_DELTA_APPEND_RECIPIENT_RESTORE_SHA {Convert.ToHexString(observed)} BYTES={finalLength} GENERATION={expected.ContentGeneration}");
                     }
                 }
                 finally { CryptographicOperations.ZeroMemory(window); }

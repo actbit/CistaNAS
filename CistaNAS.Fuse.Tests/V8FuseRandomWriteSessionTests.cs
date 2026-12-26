@@ -69,6 +69,156 @@ public sealed class V8FuseRandomWriteSessionTests
     }
 
     [Fact]
+    public async Task ConsecutiveHandleReopensOnlyAfterAcknowledgedFsyncAndRebasesSameHandle()
+    {
+        using var login = new CancellationTokenSource();
+        var prior = Prior();
+        byte[] committed = [1, 2, 3];
+        int publications = 0, reopens = 0;
+        V8FuseRandomWriteSession OpenGeneration(V8PinnedReadScope baseline)
+        {
+            byte[] snapshot = committed.ToArray();
+            var target = new V8PinnedReadScope(baseline.File, baseline.ContentGeneration + 1);
+            return new(target, baseline, snapshot.Length,
+                (offset, destination, ct) =>
+                {
+                    int n = Math.Min(destination.Length, snapshot.Length - (int)offset);
+                    snapshot.AsMemory((int)offset, n).CopyTo(destination);
+                    return ValueTask.FromResult(n);
+                }, () => { }, publish: null, login: login.Token,
+                publishDifferential: async (length, changed, read, ct) =>
+                {
+                    Assert.Equal(new[] { 0 }, changed);
+                    committed = await read(0, (int)length, ct);
+                    publications++;
+                    return target;
+                });
+        }
+        await using var handle = new V8FuseConsecutiveRandomHandle(OpenGeneration(prior), (scope, length, _) =>
+        {
+            Assert.Equal(committed.Length, length);
+            reopens++;
+            return Task.FromResult(OpenGeneration(scope));
+        }, login.Token);
+        await handle.AppendAsync(new byte[] { 4 });
+        var g3 = await handle.FsyncAsync();
+        Assert.Equal(3, g3.ContentGeneration);
+        Assert.Equal(g3, await handle.FsyncAsync());
+        Assert.Equal(0, reopens);
+        await handle.AppendAsync(new byte[] { 5 });
+        Assert.Equal(1, reopens);
+        Assert.Equal(5, handle.Length);
+        var g4 = await handle.FsyncAsync();
+        Assert.Equal(4, g4.ContentGeneration);
+        Assert.Equal(2, publications);
+        Assert.Equal(new byte[] { 1, 2, 3, 4, 5 }, committed);
+        byte[] result = new byte[5];
+        Assert.Equal(5, await handle.ReadAsync(result, 0));
+        Assert.Equal(committed, result);
+        Assert.Equal(2, reopens);
+        Assert.Equal(g4, await handle.FsyncAsync());
+        Assert.Equal(2, publications);
+    }
+
+    [Fact]
+    public async Task ConsecutiveCanceledFsyncWaitRejoinsOriginalCommitBeforeRebase()
+    {
+        using var login = new CancellationTokenSource();
+        using var request = new CancellationTokenSource();
+        var prior = Prior();
+        int publications = 0, reopens = 0;
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var complete = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        await using var handle = new V8FuseConsecutiveRandomHandle(
+            new(new(prior.File, 3), prior, 0, (_, _, _) => ValueTask.FromResult(0), () => { },
+                publish: null, login: login.Token, publishDifferential: async (_, _, read, ct) =>
+                {
+                    publications++;
+                    entered.TrySetResult();
+                    await complete.Task.WaitAsync(ct);
+                    Assert.Equal(new byte[] { 1 }, await read(0, 1, ct));
+                    return new(prior.File, 3);
+                }), (scope, length, _) =>
+                {
+                    reopens++;
+                    Assert.Equal(1, length);
+                    return Task.FromResult(new V8FuseRandomWriteSession(new(scope.File, 4), scope, 1,
+                        (_, destination, _) => { destination.Span[0] = 1; return ValueTask.FromResult(1); },
+                        () => { }, publish: null, login: login.Token,
+                        publishDifferential: (_, _, _, _) => throw new InvalidOperationException("No second fsync expected.")));
+                }, login.Token);
+        await handle.AppendAsync(new byte[] { 1 });
+        var waiting = handle.FsyncAsync(request.Token);
+        await entered.Task;
+        request.Cancel();
+        try { await Assert.ThrowsAnyAsync<OperationCanceledException>(() => waiting); }
+        finally { complete.TrySetResult(); }
+        Assert.Equal(0, reopens);
+        Assert.Equal(new V8PinnedReadScope(prior.File, 3), await handle.FsyncAsync());
+        Assert.Equal(1, publications);
+        await handle.AppendAsync(new byte[] { 2 });
+        Assert.Equal(1, reopens);
+        Assert.Equal(2, handle.Length);
+    }
+
+    [Fact]
+    public async Task ConsecutiveHandleNeverRebasesUnconfirmedFrozenPublication()
+    {
+        using var login = new CancellationTokenSource();
+        var prior = Prior();
+        int calls = 0, reopens = 0;
+        await using var handle = new V8FuseConsecutiveRandomHandle(
+            new(new(prior.File, 3), prior, 0, (_, _, _) => ValueTask.FromResult(0), () => { },
+                publish: null, login: login.Token, publishDifferential: (_, _, _, _) =>
+                {
+                    calls++;
+                    return Task.FromException<V8PinnedReadScope>(new IOException("Unconfirmed."));
+                }),
+            (_, _, _) =>
+            {
+                reopens++;
+                throw new InvalidOperationException("An ambiguous publication cannot be rebased.");
+            }, login.Token);
+        await handle.AppendAsync(new byte[] { 1 });
+        await Assert.ThrowsAsync<IOException>(() => handle.FsyncAsync());
+        await Assert.ThrowsAsync<IOException>(() => handle.FsyncAsync());
+        await Assert.ThrowsAsync<IOException>(() => handle.AppendAsync(new byte[] { 2 }));
+        Assert.Equal(1, calls);
+        Assert.Equal(0, reopens);
+    }
+
+    [Fact]
+    public async Task DifferentialAppendSelectsCurrentEofUnderGateAndSurvivesTruncate()
+    {
+        using var login = new CancellationTokenSource();
+        var prior = Prior();
+        byte[] initial = Baseline(8);
+        await using var session = new V8FuseRandomWriteSession(new(prior.File, 3), prior, initial.Length,
+            (offset, destination, ct) =>
+            {
+                ct.ThrowIfCancellationRequested();
+                int n = Math.Min(destination.Length, initial.Length - (int)offset);
+                initial.AsMemory((int)offset, n).CopyTo(destination);
+                return ValueTask.FromResult(n);
+            }, () => { }, publish: null, login: login.Token,
+            publishDifferential: async (length, changed, read, ct) =>
+            {
+                Assert.Equal(6, length);
+                Assert.Equal(new[] { 0 }, changed);
+                var body = await read(0, (int)length, ct);
+                Assert.Equal(new byte[] { initial[0], initial[1], initial[2], 0x44, 0x55, 0x66 }, body);
+                return new(prior.File, 3);
+            });
+        await session.AppendAsync(new byte[] { 0x11, 0x22 });
+        Assert.Equal(10, session.Length);
+        await session.SetLengthAsync(3);
+        await session.AppendAsync(new byte[] { 0x44, 0x55 });
+        await session.AppendAsync(new byte[] { 0x66 });
+        Assert.Equal(6, session.Length);
+        Assert.Equal(new V8PinnedReadScope(prior.File, 3), await session.FsyncAsync());
+    }
+
+    [Fact]
     public async Task DifferentialFreezeReadsOnlyDirtyAndShrunkRegrownOrdinals()
     {
         using var login = new CancellationTokenSource();

@@ -75,8 +75,13 @@ It prepares only dirty, new, resized or discarded-then-reintroduced ordinals;
 unchanged chunks are not read and resubmitted as a full sequential replacement.
 Its file-size cap is 32 MiB, dirty-page cap 4 MiB, and changed ordinal cap 16
 per save. The selected file can be reopened for its next verified generation;
-this is not yet repeated dirty fsync on one handle, append mode or general
-multi-file production mounting.
+O_APPEND on this selected private file chooses the current EOF under the
+same handle gate as mutation and truncate, and publishes only on explicit
+fsync. Once an explicit fsync is positively confirmed, the same open handle can
+reacquire the independently verified next baseline and perform a second dirty
+fsync with a new operation ID. A clean fsync is a no-op; an ambiguous result
+stays frozen instead of rebasing or re-encrypting. Concurrent append handles
+and general multi-file production mounting are not enabled.
 
 The isolated product client publishes G3, G4 and G5 through real HTTPS,
 including an intentionally lost stage response and final response; it

@@ -273,14 +273,19 @@ internal sealed class V8FuseNamedProjection : ILinuxFuseBackend, ILinuxFuseExact
     public async Task<ulong> OpenExistingAsync(string path, bool write, bool writeOnly, bool truncate,
         CancellationToken ct = default, bool append = false)
     {
+        if (write && append && (!_allowConsecutiveDifferential || _knownLengthTarget is null))
+            throw new NotSupportedException("Append requires the explicitly bound private differential file.");
         if (!write || _knownLengthTarget is null)
             return await OpenAsync(path, write, create: false, truncate, ct);
         string name = Validate(path);
         bool selected;
         lock (_stateGate)
             selected = _files.TryGetValue(name, out var binding) && binding.MinimumScope.File == _knownLengthTarget.File;
-        if (!selected) return await OpenAsync(path, write, create: false, truncate, ct);
-        if (append) throw new NotSupportedException("The private replacement does not yet support append-mode handles.");
+        if (!selected)
+        {
+            if (append) throw new NotSupportedException("Append requires the explicitly bound private differential file.");
+            return await OpenAsync(path, write, create: false, truncate, ct);
+        }
         bool useRandom = _openRandom is not null && (_allowConsecutiveDifferential || !writeOnly || truncate);
         if (!useRandom && (!writeOnly || truncate))
             throw new NotSupportedException("Sequential replacement requires non-append O_WRONLY and explicit ftruncate.");
@@ -308,7 +313,11 @@ internal sealed class V8FuseNamedProjection : ILinuxFuseBackend, ILinuxFuseExact
                     if (truncate) await random.SetLengthAsync(0, ct);
                     ct.ThrowIfCancellationRequested();
                     _loginLifetime.ThrowIfCancellationRequested();
-                    return (_active = new(checked(++_next), name, true, null, null, Random: random)).Id;
+                    IV8FuseRandomWriteHandle handle = _allowConsecutiveDifferential
+                        ? new V8FuseConsecutiveRandomHandle(random,
+                            (scope, length, token) => _openRandom!(new(scope, length), token), _loginLifetime)
+                        : random;
+                    return (_active = new(checked(++_next), name, true, null, null, Random: handle, Append: append)).Id;
                 }
                 catch { await random.DisposeAsync(); throw; }
             }
@@ -335,9 +344,12 @@ internal sealed class V8FuseNamedProjection : ILinuxFuseBackend, ILinuxFuseExact
             : active.Writer!.ReadAsync(buffer, offset, ct);
     }
     public Task WriteAsync(ulong handle, ReadOnlyMemory<byte> buffer, long offset, CancellationToken ct = default)
-        => Get(handle).Random is { } random ? random.WriteAsync(buffer, offset, ct)
-            : Get(handle).Sequential is { } sequential ? sequential.WriteAsync(buffer, offset, ct)
+    {
+        var active = Get(handle);
+        return active.Random is { } random ? (active.Append ? random.AppendAsync(buffer, ct) : random.WriteAsync(buffer, offset, ct))
+            : active.Sequential is { } sequential ? sequential.WriteAsync(buffer, offset, ct)
             : RequireWrite(handle).WriteAsync(buffer, offset, ct);
+    }
     public Task TruncateAsync(ulong handle, long length, CancellationToken ct = default)
         => Get(handle).Random is { } random ? random.SetLengthAsync(length, ct)
             : Get(handle).Sequential is { } sequential ? sequential.DeclareLengthAsync(length, ct)
@@ -576,5 +588,5 @@ internal sealed class V8FuseNamedProjection : ILinuxFuseBackend, ILinuxFuseExact
             directory ? 0x41C0u : 0x8180u);
 
     private sealed record OpenHandle(ulong Id, string Path, bool Write, V8FuseWriteCoordinator? Writer,
-        V8FileDekContext? NewIdentity, V8PinnedFileReader? ReadOnly = null, V8FuseKnownLengthWriteSession? Sequential = null, V8FuseRandomWriteSession? Random = null);
+        V8FileDekContext? NewIdentity, V8PinnedFileReader? ReadOnly = null, V8FuseKnownLengthWriteSession? Sequential = null, IV8FuseRandomWriteHandle? Random = null, bool Append = false);
 }
