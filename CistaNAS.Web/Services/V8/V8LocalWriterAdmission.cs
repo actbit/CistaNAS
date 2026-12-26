@@ -264,6 +264,8 @@ internal static class V8LocalWriterAdmission
         await using var modelDb = Open(root, readOnly: true);
         await using var connection = new SqliteConnection(ConnectionString(path, readOnly: true));
         await connection.OpenAsync(ct);
+        // One consistent read-only SQLite snapshot for every logical table.
+        await using var transaction = connection.BeginTransaction(deferred: true);
         using var digest = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
         long total = 0;
         foreach (var entity in modelDb.Model.GetEntityTypes().Where(e => e.GetTableName() is { } n
@@ -277,6 +279,7 @@ internal static class V8LocalWriterAdmission
             Field(1, Encoding.UTF8.GetBytes(table));
             foreach (string column in columns) Field(2, Encoding.UTF8.GetBytes(column));
             await using var command = connection.CreateCommand();
+            command.Transaction = transaction;
             command.CommandText = $"SELECT {string.Join(',', columns.Select(Quote))} FROM {Quote(table)} ORDER BY {string.Join(',', keys.Select(Quote))}";
             await using var reader = await command.ExecuteReaderAsync(ct);
             while (await reader.ReadAsync(ct))

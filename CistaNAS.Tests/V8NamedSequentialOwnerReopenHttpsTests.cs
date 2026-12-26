@@ -2313,6 +2313,17 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                 ordinary.Database.ConnectionString = Path.Combine(copied, V8QuiescedLocalPair.DatabaseFile);
                 Assert.Throws<InvalidOperationException>(() => V8LocalWriterAdmission.RefuseOrdinaryStartup(ordinary));
                 Console.WriteLine("V8_LOCAL_WRITER_DUAL_CLAIM_DRAIN_RESTART_CRASH_COPY_REFUSED");
+                // Fault injection only in the generated disposable candidate:
+                // lose one side of the durable release, without clearing the DB claim.
+                // A closed-looking storage marker cannot authorize use or release.
+                var markerStorage = new LocalStorageProvider(Path.Combine(candidate, V8QuiescedLocalPair.ObjectsDirectory), enableImmutableCreate: true);
+                byte[] oldMarker = Assert.IsType<byte[]>(await markerStorage.ReadV8WriterAdmissionAsync(login.Token));
+                var inconsistent = restarted.Active with { WriterId = null, Revision = Guid.NewGuid() };
+                Assert.True(await markerStorage.CompareExchangeV8WriterAdmissionAsync(oldMarker,
+                    JsonSerializer.SerializeToUtf8Bytes(inconsistent), login.Token));
+                Assert.False(await V8LocalWriterAdmission.TryCloseAfterDrainingAsync(restarted, cuts, budget, login.Token));
+                Assert.Null(await V8LocalWriterAdmission.TryAcquireStoppedAsync(candidate, cuts, true, budget, login.Token));
+                Console.WriteLine("V8_LOCAL_WRITER_PARTIAL_RELEASE_MISMATCH_REFUSED");
             }
 
             async Task VerifyNormalProgramAsync(string sourcePair, string workPair, V8PinnedReadScope main,
