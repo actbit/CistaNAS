@@ -210,7 +210,7 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
         Guid deployment = Guid.NewGuid(), volume = Guid.NewGuid(), slot = Guid.NewGuid();
         var root = Directory.CreateTempSubdirectory("qa-named-sequential-receiver-");
         string fixtureCa = Path.Combine(root.FullName, "private-cli-fixture-ca.pem");
-        using var cert = standaloneCli ? CreateStandaloneCliCertificate(fixtureCa) : CreateHttpsCertificate();
+        using var cert = standaloneCli || (normalReadProgram && native) ? CreateStandaloneCliCertificate(fixtureCa) : CreateHttpsCertificate();
         using var login = new CancellationTokenSource();
         byte[] jwtKey = RandomNumberGenerator.GetBytes(32), phrase = "synthetic sequential owner"u8.ToArray(),
             receiverPhrase = "synthetic sequential receiver"u8.ToArray(),
@@ -2393,6 +2393,9 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                             Assert.Equal(digest, await HashReader(ownerReader));
                             Assert.Equal(digest, await HashReader(recipientReader));
                             Console.WriteLine($"V8_NORMAL_PROGRAM_OWNER_RECIPIENT_FULL_SHA {Convert.ToHexString(digest)} BYTES={oracle.Length} G{main.ContentGeneration}");
+                            if (native)
+                                await RunStandaloneCliMountAsync(origin, writable: false, oracle.Length, write: false,
+                                    normalReadOnly: true, relativeFile: streamPath, expectedSha: digest);
                             using var second = new CistaNasV8SigningIdentityClient(origin, await TokenAsync(secondLogin), TrustLoopback());
                             var secondSession = second.BindOwnerVolumes(Assert.IsType<V8OwnSigningIdentity>(await second.GetOwnAsync()), deployment, secondPin);
                             Assert.Null(await second.ReadOwnOwnerVolumeAsync(secondSession, volume));
@@ -4119,15 +4122,17 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
             }
         }
 
-        async Task RunStandaloneCliMountAsync(Uri origin, bool writable, long bytes, bool write)
+        async Task RunStandaloneCliMountAsync(Uri origin, bool writable, long bytes, bool write,
+            bool normalReadOnly = false, string? relativeFile = null, byte[]? expectedSha = null)
         {
             string dll = Environment.GetEnvironmentVariable("CISTANAS_QA_SEQ_CLI_DLL")!;
             Assert.True(OperatingSystem.IsLinux() && Path.IsPathFullyQualified(dll) && File.Exists(dll));
             string mount = root.CreateSubdirectory("standalone-cli-mount-" + Guid.NewGuid().ToString("N")).FullName;
             File.SetUnixFileMode(mount, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
             string trust = root.CreateSubdirectory("standalone-cli-trust-" + Guid.NewGuid().ToString("N")).FullName;
-            string path = Path.Combine(mount, filename);
-            string[] argv = ["dotnet", dll, writable ? "--v8-owner-read-write" : "--v8-owner",
+            string path = Path.Combine(mount, relativeFile ?? filename);
+            Assert.False(normalReadOnly && (writable || write || expectedSha is null || relativeFile is null));
+            string[] argv = ["dotnet", dll, normalReadOnly ? "--v8-owner-normal-read-only" : writable ? "--v8-owner-read-write" : "--v8-owner",
                 origin.AbsoluteUri, owner, deployment.ToString("D"), volume.ToString("D"), ownerPin.Fingerprint, mount];
             var spec = new System.Diagnostics.ProcessStartInfo("script")
             {
@@ -4204,8 +4209,14 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                     Assert.Equal(bytes, file.Length);
                     byte[] actual = await SHA256.HashDataAsync(file, deadline.Token);
                     using var expected = new GeneratedBytes(bytes);
-                    Assert.Equal(SHA256.HashData(expected), actual);
-                    Console.WriteLine($"V8_SEQ_STANDALONE_CLI_RESTORE_SHA {Convert.ToHexString(actual)} BYTES={bytes}");
+                    Assert.Equal(expectedSha ?? SHA256.HashData(expected), actual);
+                    if (normalReadOnly)
+                    {
+                        var error = Record.Exception(() => { using var handle = File.OpenHandle(path, FileMode.Open, FileAccess.Write); });
+                        Assert.True(error is UnauthorizedAccessException or IOException, "The normal read-only mount must reject write opens.");
+                        Console.WriteLine($"V8_NORMAL_PROGRAM_NATIVE_CLI_READONLY_SHA {Convert.ToHexString(actual)} BYTES={bytes}");
+                    }
+                    else Console.WriteLine($"V8_SEQ_STANDALONE_CLI_RESTORE_SHA {Convert.ToHexString(actual)} BYTES={bytes}");
                 }
                 Assert.Equal(0, await MountToolAsync("fusermount3", "-u", mount));
                 await child.WaitForExitAsync(deadline.Token);
