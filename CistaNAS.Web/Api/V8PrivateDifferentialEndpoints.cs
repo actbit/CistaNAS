@@ -1,0 +1,113 @@
+using System.Net;
+using System.Security.Claims;
+using System.Text.Json;
+using System.Text.Json.Serialization;
+using Amazon.S3;
+using CistaNAS.Shared.Crypto.V8;
+using CistaNAS.Web.Identity;
+using CistaNAS.Web.Services.V8;
+using CistaNAS.Web.Storage;
+using Microsoft.AspNetCore.Authentication.JwtBearer;
+using Microsoft.AspNetCore.Authorization;
+
+namespace CistaNAS.Web.Api;
+
+/// <summary>Explicitly selected private owner file capability. It is not
+/// registered by normal Program or exposed to receivers.</summary>
+internal static class V8PrivateDifferentialEndpoints
+{
+    private static readonly JsonSerializerOptions IntentJson = new(JsonSerializerDefaults.Web)
+    {
+        MaxDepth = 12, PropertyNameCaseInsensitive = false,
+        UnmappedMemberHandling = JsonUnmappedMemberHandling.Disallow,
+        AllowDuplicateProperties = false, NumberHandling = JsonNumberHandling.Strict,
+    };
+    internal static void MapPrivateNamedDifferentialReplacement(this IEndpointRouteBuilder app,
+        V8FileDekContext file, V8SlotSignerPin pin, Func<AppDbContext> open, IStorageProvider objects,
+        bool explicitlyEnabled, V8SequentialWriterDrain? writerDrain = null)
+    {
+        if (!explicitlyEnabled) return;
+        if (file.DeploymentId == Guid.Empty || file.VolumeId == Guid.Empty || file.FileId == Guid.Empty
+            || file.KeyEpoch < 1 || string.IsNullOrWhiteSpace(pin.UserId) || !objects.SupportsImmutableCreate)
+            throw new ArgumentException("An exact private immutable owner-file capability is required.");
+        var drain = V8OwnerWriteLifecycle.Bind(app, writerDrain);
+        var api = app.MapGroup(V8PrivateDifferentialHttp.Route)
+            .RequireAuthorization(new AuthorizeAttribute { AuthenticationSchemes = JwtBearerDefaults.AuthenticationScheme });
+        api.AddEndpointFilter(async (context, next) =>
+        {
+            var http = context.HttpContext;
+            http.Response.Headers.CacheControl = "no-store";
+            if (!http.Request.IsHttps || !IPAddress.IsLoopback(http.Connection.RemoteIpAddress ?? IPAddress.None)
+                || http.User.FindFirstValue(ClaimTypes.NameIdentifier) != pin.UserId)
+                return Results.NotFound();
+            using var lease = drain.TryEnter();
+            if (lease is null) return Results.StatusCode(StatusCodes.Status503ServiceUnavailable);
+            try { return await next(context); }
+            catch (Exception ex) when (ex is InvalidDataException or JsonException or EndOfStreamException)
+            { return Results.Conflict(); }
+            catch (Exception ex) when (!http.RequestAborted.IsCancellationRequested
+                && ex is IOException or HttpRequestException or AmazonS3Exception)
+            { return Results.StatusCode(StatusCodes.Status503ServiceUnavailable); }
+        });
+
+        // A private hint identifies the current predecessor's operation ID.
+        // The client must verify the ordinary signed namespace and layout
+        // independently; admission will recheck this exact predecessor.
+        api.MapGet("/baseline/{generation:long}", async Task<IResult> (long generation, CancellationToken ct) =>
+        {
+            if (generation is < 2 or >= V8DeltaSavePreparation.MaxGeneration) return Results.NotFound();
+            var scope = new V8PinnedReadScope(file, generation);
+            await using var db = open();
+            Guid? save = generation == 2
+                ? (await new V8SequentialCommittedReadService(db).DescribeNamedOwnAsync(scope, pin, ct))?.Reservation.SaveId
+                : (await new V8DeltaCommittedStore(db, objects, pin).DescribeOwnAsync(scope, ct))?.Intent.SaveId;
+            return save is { } id && id != Guid.Empty
+                ? Results.Ok(new V8PrivateDifferentialBaseline(scope, id)) : Results.NotFound();
+        });
+
+        api.MapPost("/begin", async Task<IResult> (HttpContext http, CancellationToken ct) =>
+        {
+            if (!ValidJson(http)) return Results.BadRequest();
+            var intent = await http.Request.ReadFromJsonAsync<V8DeltaIntent>(IntentJson, ct);
+            if (!Matches(intent)) return Results.NotFound();
+            await using var db = open();
+            await new V8DeltaCommittedStore(db, objects, pin).BeginAsync(intent!, ct);
+            return Results.NoContent();
+        });
+
+        api.MapPost("/stage/{generation:long}/{save:guid}/{ordinal:int}", async Task<IResult> (
+            HttpContext http, long generation, Guid save, int ordinal, CancellationToken ct) =>
+        {
+            if (generation is < 3 or > V8DeltaSavePreparation.MaxGeneration || save == Guid.Empty
+                || ordinal is < 0 or >= V8DeltaSavePreparation.MaxChunks
+                || http.Request.ContentLength is not (> 0 and <= V8PrivateDifferentialHttp.MaxChunkBody)
+                || !string.Equals(http.Request.ContentType, "application/octet-stream", StringComparison.OrdinalIgnoreCase))
+                return Results.BadRequest();
+            await using var db = open();
+            var service = new V8DeltaCommittedStore(db, objects, pin);
+            var intent = await service.LoadBoundIntentAsync(new(file, generation), save, ct);
+            if (intent is null || ordinal >= intent.Chunks.Count || !intent.Chunks[ordinal].Changed)
+                return Results.NotFound();
+            if (http.Request.ContentLength != intent.Chunks[ordinal].CiphertextLength) return Results.Conflict();
+            await service.StageChunkAsync(intent, ordinal, http.Request.Body, ct);
+            return Results.NoContent();
+        });
+
+        api.MapPost("/final", async Task<IResult> (HttpContext http, CancellationToken ct) =>
+        {
+            if (!ValidJson(http)) return Results.BadRequest();
+            var intent = await http.Request.ReadFromJsonAsync<V8DeltaIntent>(IntentJson, ct);
+            if (!Matches(intent)) return Results.NotFound();
+            await using var db = open();
+            var service = new V8DeltaCommittedStore(db, objects, pin);
+            if (await service.LoadBoundIntentAsync(intent!.Target, intent.SaveId, ct) is null)
+                return Results.NotFound();
+            return Results.Ok(await service.FinalizeAsync(intent, ct));
+        });
+
+        bool Matches(V8DeltaIntent? intent) => intent?.Target is { } target && target.File == file
+            && target.ContentGeneration is >= 3 and <= V8DeltaSavePreparation.MaxGeneration;
+        static bool ValidJson(HttpContext http) => http.Request.ContentLength is (> 0 and <= V8PrivateDifferentialHttp.MaxIntentBytes)
+            && http.Request.HasJsonContentType();
+    }
+}

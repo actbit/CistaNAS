@@ -302,71 +302,93 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                 {
                     if (deltaSecond)
                     {
-                        var prior = Assert.IsType<V8VerifiedNamespace>(await ownerClient.ListVerifiedOwnerNamespaceAsync(
-                            ownerSession, ownerEnrollment.Card, volume, 1, group, login.Token));
-                        var priorEntry = Assert.Single(prior.Entries);
-                        Assert.Equal(expected, priorEntry.FileScope);
-                        await using var deltaDb = Open();
-                        var baseIntent = Assert.IsType<V8SequentialCommitIntent>(
-                            await new V8SequentialCommittedReadService(deltaDb).DescribeNamedOwnAsync(expected, ownerPin, login.Token));
-                        Assert.Equal(baseIntent.EncryptedMetadata, priorEntry.VerifiedMetadata);
-                        var signed = Assert.IsType<byte[]>(V8ConferredFileVerification.VerifyMetadata(expected, ownerPin,
-                            ownerEnrollment.Card, baseIntent.OwnerProof, baseIntent.EncryptedMetadata));
-                        var layout = V8ReadManifestCommitment.OpenVerifiedLayout(expected, signed, baseIntent.Dek, group,
-                            baseIntent.Objects.Select(c => new V8PinnedChunkMetadata(c.Ordinal, 0, c.CiphertextSha256)).ToArray());
+                        var (layout, baselineId) = await ReadCurrentBaselineAsync(expected);
                         int[] changed = new[] { 1 }.Concat(Enumerable.Range(5, V8DeltaSavePreparation.ChunkCount(finalLength) - 5)).ToArray();
-                        using var draft = await V8DeltaSavePreparation.PrepareAsync(layout, baseIntent.Reservation.SaveId,
-                            operation, finalLength, changed, (ordinal, size, _) =>
-                            {
-                                byte[] bytes = new byte[size];
-                                long start = (long)ordinal * V8DeltaSavePreparation.ChunkBytes;
-                                for (int i = 0; i < size; i++) bytes[i] = unchecked((byte)((start + i) * 53 + 11));
-                                return ValueTask.FromResult(bytes);
-                            }, group, ownerPin, phrase, ownerEnrollment.Salt, 1, login.Token);
-                        // Explicit isolated internal publish, not a newly exposed write route.
-                        Assert.Equal(g3, await new V8DeltaCommittedStore(deltaDb, storage, ownerPin)
-                            .StageAndPublishAsync(draft, login.Token));
-                        Console.WriteLine("V8_DELTA_SIGNED_INTERNAL_PUBLISH REUSED=4 CHANGED=14");
-                        // Independently reopened contexts: shrink then re-extend
-                        // through signed consecutive differential generations.
-                        var g3Entry = Assert.IsType<V8DeltaCommitted>(await new V8DeltaCommittedStore(deltaDb, storage, ownerPin)
-                            .DescribeOwnAsync(g3, login.Token));
-                        using var smaller = await V8DeltaSavePreparation.PrepareAsync(OpenDelta(g3Entry), draft.Intent.SaveId,
-                            Guid.NewGuid(), 16L * 1024 * 1024, [], (_, _, _) => throw new InvalidOperationException(),
-                            group, ownerPin, phrase, ownerEnrollment.Salt, 1, login.Token);
-                        await using (var shrinking = Open())
-                            Assert.Equal(smaller.Intent.Target, await new V8DeltaCommittedStore(shrinking, storage, ownerPin)
-                                .FinalizeAsync(smaller.Intent, login.Token));
-                        await using var shrinkingRead = Open();
-                        var g4Entry = Assert.IsType<V8DeltaCommitted>(await new V8DeltaCommittedStore(shrinkingRead, storage, ownerPin)
-                            .DescribeOwnAsync(smaller.Intent.Target, login.Token));
-                        using var grown = await V8DeltaSavePreparation.PrepareAsync(OpenDelta(g4Entry), smaller.Intent.SaveId,
-                            Guid.NewGuid(), finalLength, [0, 16, 17], (ordinal, size, _) =>
-                            {
-                                byte[] bytes = new byte[size];
-                                long start = (long)ordinal * V8DeltaSavePreparation.ChunkBytes;
-                                for (int i = 0; i < size; i++) bytes[i] = unchecked((byte)((start + i) * 53 + 11));
-                                return ValueTask.FromResult(bytes);
-                            }, group, ownerPin, phrase, ownerEnrollment.Salt, 1, login.Token);
-                        foreach (var chunk in grown.Intent.Chunks.Where(c => c.Changed))
-                        {
-                            Assert.Equal(3, chunk.Revision);
-                            await using var staging = Open();
-                            using var body = new MemoryStream(grown.ChangedCiphertext[chunk.Ordinal], writable: false);
-                            await new V8DeltaCommittedStore(staging, storage, ownerPin).StageChunkAsync(grown.Intent, chunk.Ordinal, body, login.Token);
-                        }
-                        await using (var finalizing = Open())
-                            Assert.Equal(grown.Intent.Target, await new V8DeltaCommittedStore(finalizing, storage, ownerPin)
-                                .FinalizeAsync(grown.Intent, login.Token));
-                        expected = grown.Intent.Target;
-                        Console.WriteLine("V8_DELTA_SIGNED_INTERNAL_REPEATED_PUBLISH G5 REINTRODUCED=2 REVISION=3");
+                        using var draft = await V8DeltaSavePreparation.PrepareAsync(layout, baselineId, operation,
+                            finalLength, changed, Generate, group, ownerPin, phrase, ownerEnrollment.Salt, 1, login.Token);
 
-                        V8AuthenticatedFileReadDescriptor OpenDelta(V8DeltaCommitted entry)
+                        // An authenticated receiver and a different selected file
+                        // cannot use the private owner binding. These are synthetic
+                        // isolated fixture principals, not production accounts.
+                        using (var receiverHttp = new HttpClient(TrustLoopback()) { BaseAddress = Origin(writing) })
                         {
-                            var clear = Assert.IsType<byte[]>(V8ConferredFileVerification.VerifyMetadata(entry.Intent.Target,
-                                ownerPin, ownerEnrollment.Card, entry.Intent.OwnerProof, entry.Intent.EncryptedMetadata));
-                            return V8ReadManifestCommitment.OpenVerifiedLayout(entry.Intent.Target, clear, entry.Intent.Dek, group,
-                                entry.Objects.Select(c => new V8PinnedChunkMetadata(c.Ordinal, c.Revision, c.Sha256)).ToArray());
+                            receiverHttp.DefaultRequestHeaders.Authorization = new("Bearer", await LoginAsync(writing, receiver));
+                            using var body = new ByteArrayContent(JsonSerializer.SerializeToUtf8Bytes(draft.Intent, new JsonSerializerOptions(JsonSerializerDefaults.Web)));
+                            body.Headers.ContentType = new("application/json");
+                            using var denied = await receiverHttp.PostAsync(V8PrivateDifferentialHttp.Route + "/begin", body, login.Token);
+                            Assert.Equal(HttpStatusCode.NotFound, denied.StatusCode);
+                        }
+                        using (var otherHttp = new HttpClient(TrustLoopback()) { BaseAddress = Origin(writing) })
+                        {
+                            otherHttp.DefaultRequestHeaders.Authorization = new("Bearer", await LoginAsync(writing, owner));
+                            var firstChunk = draft.Intent.Chunks.First(c => c.Changed);
+                            using (var early = new ByteArrayContent(draft.ChangedCiphertext[firstChunk.Ordinal]))
+                            {
+                                early.Headers.ContentType = new("application/octet-stream");
+                                using var unadmitted = await otherHttp.PostAsync(
+                                    V8PrivateDifferentialHttp.Route + $"/stage/3/{draft.Intent.SaveId:N}/{firstChunk.Ordinal}", early, login.Token);
+                                Assert.Equal(HttpStatusCode.NotFound, unadmitted.StatusCode);
+                            }
+                            using (var duplicateProperty = new StringContent("{\"saveId\":\"00000000-0000-0000-0000-000000000000\",\"saveId\":\"00000000-0000-0000-0000-000000000000\"}",
+                                    System.Text.Encoding.UTF8, "application/json"))
+                            {
+                                using var malformed = await otherHttp.PostAsync(V8PrivateDifferentialHttp.Route + "/begin", duplicateProperty, login.Token);
+                                Assert.Equal(HttpStatusCode.Conflict, malformed.StatusCode);
+                            }
+                            var other = draft.Intent with { Target = new(draft.Intent.Target.File with { FileId = Guid.NewGuid() }, 3) };
+                            using var body = new ByteArrayContent(JsonSerializer.SerializeToUtf8Bytes(other, new JsonSerializerOptions(JsonSerializerDefaults.Web)));
+                            body.Headers.ContentType = new("application/json");
+                            using var denied = await otherHttp.PostAsync(V8PrivateDifferentialHttp.Route + "/begin", body, login.Token);
+                            Assert.Equal(HttpStatusCode.NotFound, denied.StatusCode);
+                        }
+                        Assert.Equal(g3, await ownerClient.PublishPrivateDifferentialOwnerFileAsync(ownerSession, draft, login.Token));
+                        Assert.Equal(15, wire.DeltaStages);
+                        Assert.Equal(2, wire.DeltaFinalSuccesses);
+                        Assert.Equal(1, wire.DeltaStageDropped);
+                        Assert.Equal(1, wire.DeltaFinalDropped);
+                        Console.WriteLine("V8_DELTA_SIGNED_HTTPS_PUBLISH REUSED=4 CHANGED=14");
+
+                        // The real client reacquires each signed namespace and
+                        // authenticated pinned descriptor through HTTPS; no database
+                        // metadata or direct internal writer is used by the client.
+                        var (g3Layout, g3Save) = await ReadCurrentBaselineAsync(g3);
+                        Assert.Equal(draft.Intent.SaveId, g3Save);
+                        using var smaller = await V8DeltaSavePreparation.PrepareAsync(g3Layout, g3Save, Guid.NewGuid(),
+                            16L * 1024 * 1024, [], (_, _, _) => throw new InvalidOperationException(),
+                            group, ownerPin, phrase, ownerEnrollment.Salt, 1, login.Token);
+                        Assert.Equal(smaller.Intent.Target, await ownerClient.PublishPrivateDifferentialOwnerFileAsync(ownerSession, smaller, login.Token));
+                        Assert.Equal(15, wire.DeltaStages);
+                        var (g4Layout, g4Save) = await ReadCurrentBaselineAsync(smaller.Intent.Target);
+                        Assert.Equal(smaller.Intent.SaveId, g4Save);
+                        using var grown = await V8DeltaSavePreparation.PrepareAsync(g4Layout, g4Save, Guid.NewGuid(), finalLength,
+                            [0, 16, 17], Generate, group, ownerPin, phrase, ownerEnrollment.Salt, 1, login.Token);
+                        Assert.All(grown.Intent.Chunks.Where(c => c.Changed), c => Assert.Equal(3, c.Revision));
+                        Assert.Equal(grown.Intent.Target, await ownerClient.PublishPrivateDifferentialOwnerFileAsync(ownerSession, grown, login.Token));
+                        expected = grown.Intent.Target;
+                        Assert.Equal(18, wire.DeltaStages);
+                        Assert.Equal(4, wire.DeltaFinalSuccesses);
+                        Assert.InRange(wire.MaxDeltaStageBody, 1024 * 1024, 1024 * 1024 + 44);
+                        await writerDrain.StopAndDrainAsync(login.Token);
+                        var stopped = await Assert.ThrowsAsync<HttpRequestException>(() =>
+                            ownerClient.PublishPrivateDifferentialOwnerFileAsync(ownerSession, grown, login.Token));
+                        Assert.Equal(HttpStatusCode.ServiceUnavailable, stopped.StatusCode);
+                        Console.WriteLine($"V8_DELTA_PRIVATE_HTTPS_G5_STAGE_FINAL_REPLAY STAGES={wire.DeltaStages} FINAL={wire.DeltaFinalSuccesses} STAGE_LOSS={wire.DeltaStageDropped} FINAL_LOSS={wire.DeltaFinalDropped} MAX_BODY={wire.MaxDeltaStageBody} RECEIVER_AND_SCOPE_DENIED DRAIN_STOPPED");
+
+                        async Task<(V8AuthenticatedFileReadDescriptor, Guid)> ReadCurrentBaselineAsync(V8PinnedReadScope scope)
+                        {
+                            var prior = Assert.IsType<V8VerifiedNamespace>(await ownerClient.ListVerifiedOwnerNamespaceAsync(
+                                ownerSession, ownerEnrollment.Card, volume, 1, group, login.Token));
+                            var priorEntry = Assert.Single(prior.Entries);
+                            Assert.Equal(scope, priorEntry.FileScope);
+                            return await ownerClient.ReadPrivateDifferentialBaselineAsync(ownerSession, priorEntry, group, login.Token);
+                        }
+                        static ValueTask<byte[]> Generate(int ordinal, int size, CancellationToken ct)
+                        {
+                            ct.ThrowIfCancellationRequested();
+                            byte[] bytes = new byte[size];
+                            long start = (long)ordinal * V8DeltaSavePreparation.ChunkBytes;
+                            for (int i = 0; i < size; i++) bytes[i] = unchecked((byte)((start + i) * 53 + 11));
+                            return ValueTask.FromResult(bytes);
                         }
                     }
                     else if (native && randomSecond)
@@ -532,6 +554,13 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
             {
                 await using var restarted = BuildHttps(restoredDatabase: restoredDatabase, restoredReadObjects: restoredReadObjects);
                 await restarted.StartAsync();
+                if (deltaSecond)
+                {
+                    using var restoredProbe = new HttpClient(TrustLoopback()) { BaseAddress = Origin(restarted) };
+                    restoredProbe.DefaultRequestHeaders.Authorization = new("Bearer", await LoginAsync(restarted, owner));
+                    using var absent = await restoredProbe.GetAsync(V8PrivateDifferentialHttp.Route + "/baseline/5", login.Token);
+                    Assert.Equal(HttpStatusCode.NotFound, absent.StatusCode);
+                }
                 // Neither prior writer client nor private writer routes exist here.
                 using (var count = new CountOrdinaryOwnerBodyGets(TrustLoopback()))
                 using (var freshOwner = new CistaNasV8SigningIdentityClient(Origin(restarted),
@@ -1014,7 +1043,10 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                 app.MapV8NamespaceRenames(deployment, sharedDrain);
                 app.MapV8NamespaceUnlinks(deployment, sharedDrain);
             }
-            if (namedTarget is not null)
+            if (deltaSecond && namedTarget is { ContentGeneration: >= 3 })
+                app.MapPrivateNamedDifferentialReplacement(namedTarget.File, ownerPin, Open, sequentialObjects ?? storage,
+                    explicitlyEnabled: true, writerDrain: sharedDrain);
+            else if (namedTarget is not null)
                 app.MapPrivateNamedSequentialReplacement(namedTarget, ownerPin, Open, sequentialObjects ?? storage, explicitlyEnabled: true,
                     enableSecondNamedReplacement: enableSecondNamedReplacement, writerDrain: sharedDrain,
                     enableBoundedNamedHistory: enableBoundedNamedHistory);
@@ -1086,6 +1118,11 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
         internal int FinalSuccesses;
         internal int Dropped;
         internal int MaxStageBody;
+        internal int DeltaStages;
+        internal int DeltaFinalSuccesses;
+        internal int DeltaStageDropped;
+        internal int DeltaFinalDropped;
+        internal int MaxDeltaStageBody;
         protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
         {
             var response = await base.SendAsync(request, ct);
@@ -1095,6 +1132,27 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
             {
                 Stages++;
                 MaxStageBody = Math.Max(MaxStageBody, checked((int)request.Content!.Headers.ContentLength!.Value));
+            }
+            if (path?.StartsWith(V8PrivateDifferentialHttp.Route + "/stage/", StringComparison.Ordinal) == true)
+            {
+                DeltaStages++;
+                MaxDeltaStageBody = Math.Max(MaxDeltaStageBody, checked((int)request.Content!.Headers.ContentLength!.Value));
+                if (dropAck && DeltaStageDropped == 0)
+                {
+                    DeltaStageDropped++;
+                    response.Dispose();
+                    throw new HttpRequestException(HttpRequestError.ResponseEnded, "Synthetic lost stage response.");
+                }
+            }
+            if (path == V8PrivateDifferentialHttp.Route + "/final")
+            {
+                DeltaFinalSuccesses++;
+                if (dropAck && DeltaFinalDropped == 0)
+                {
+                    DeltaFinalDropped++;
+                    response.Dispose();
+                    throw new HttpRequestException(HttpRequestError.ResponseEnded, "Synthetic lost final response.");
+                }
             }
             if (path == V8SequentialReplacementHttp.Route + "/final")
             {

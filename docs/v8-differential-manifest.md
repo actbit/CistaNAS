@@ -1,9 +1,9 @@
 # V8 bounded differential manifest (private integration stage)
 
 This stage introduces immutable per-chunk references for one named file's
-consecutive transitions originating at generation 2. It does not activate a general
-differential writer endpoint, change the default protocol, or enable production
-writable mounts.
+consecutive transitions originating at generation 2. It provides an explicitly bound private HTTPS writer for one existing owner
+file. It does not register it in normal Program, change the default protocol,
+or enable production writable mounts.
 
 - The current descriptor points to an exact signed generation. Each manifest
   row binds ordinal, revision, immutable server-derived origin, ciphertext
@@ -33,8 +33,16 @@ writable mounts.
   changing the visible generation. Publication rechecks all exact referenced
   bytes and the preserved file salt. The compatibility in-process writer
   uses the same staging primitives. This is server-side bounded staging;
-  the current client preparation still retains bounded changed ciphertext and
-  no new HTTP upload endpoint is exposed.
+  the current client preparation still retains bounded changed ciphertext.
+  A separate explicit numeric-loopback HTTPS owner binding exposes bounded
+  intent admission, one raw ciphertext body per stage, and finalization.
+  The actual client independently verifies its ordinary signed namespace and
+  pinned layout before requesting the predecessor operation-ID hint; the
+  server rechecks the exact current predecessor on admission. The private route
+  binds the selected owner and file, rejects receiver/mismatched scopes, and
+  shares the writer drain. No normal Program registration is introduced.
+  Lost stage and final acknowledgements repeat identical operations, not
+  new encryption. The detached restored read host does not map the writer.
 - The private owner and recipient HTTPS read paths use the signed generation
   and actual chunk revisions. Existing non-differential reads remain compatible.
 - Each consecutive transition retains the previous signed metadata, exact
@@ -61,8 +69,11 @@ both owner and recipient through the actual client and private server.
 The repeated fixture upgrades a populated G3 database, shrinks G4 by two
 ordinals without replacing unchanged ciphertext, then grows G5 and verifies
 reintroduced ordinals at revision 3. Both G3 and G5 independent paired copies
-are fully readable. G5 private owner and recipient HTTPS reads verify the
-same full file hash.
+are fully readable. The isolated product client publishes G3, G4 and G5 through real HTTPS,
+including an intentionally lost stage response and final response; it
+reacquires the signed current namespace and pinned layout between saves.
+G5 private owner and recipient HTTPS reads verify the same full file hash
+after independent stopped-pair restoration.
 
 Remaining work includes unbounded revision history with safe retention,
 client-side streaming and durable network retries, capacity/reclamation
