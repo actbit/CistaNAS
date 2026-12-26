@@ -84,6 +84,8 @@ public sealed class V8Options
     public V8NormalReadServingOptions NormalReadServing { get; set; } = new();
     /// <summary>Explicit, prepared local writer qualification. Never enables legacy or remote writer routes.</summary>
     public V8NormalLocalWriteServingOptions NormalLocalWriteServing { get; set; } = new();
+    /// <summary>Explicit prepared direct HTTPS writer with an exact listening address and host allowlist.</summary>
+    public V8NormalLocalWriteServingOptions NormalHttpsWriteServing { get; set; } = new();
 }
 
 public sealed class V8NormalReadServingOptions
@@ -100,6 +102,8 @@ public sealed class V8NormalLocalWriteServingOptions
     public bool Enabled { get; set; }
     public bool PreviousWritersStopped { get; set; }
     public int LoopbackPort { get; set; }
+    public string ListenAddress { get; set; } = "";
+    public int ListenPort { get; set; }
     public string CertificatePath { get; set; } = "";
     public string? CertificatePassword { get; set; }
     // Only immutable owner/deployment/volume/epoch pins are configuration.

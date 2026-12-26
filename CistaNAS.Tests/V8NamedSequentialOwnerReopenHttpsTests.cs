@@ -85,6 +85,10 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
         => VerifyAsync(second: false, initialStream: true, initialOverlay: true, initialSameMount: true, initialCloseOnly: true,
             resolvedStreams: true, normalReadProgram: true);
 
+    [V8NormalReadProgramFact] public Task NormalHttpsWriterProgramEditsThenGracefullyReopensVerifiedG4()
+        => VerifyAsync(second: false, initialStream: true, initialOverlay: true, initialSameMount: true, initialCloseOnly: true,
+            resolvedStreams: true, normalHttpsWriterProgram: true);
+
     [V8NormalReadProgramFact] public Task NormalLocalWriterProgramEditsThenGracefullyReopensVerifiedG4()
         => VerifyAsync(second: false, initialStream: true, initialOverlay: true, initialSameMount: true, initialCloseOnly: true,
             resolvedStreams: true, normalLocalWriterProgram: true);
@@ -204,7 +208,7 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
         => Environment.GetEnvironmentVariable("CISTANAS_QA_SEQ_CLI_DLL") is { Length: > 0 }
             ? VerifyAsync(second: false, standaloneCli: true) : Task.CompletedTask;
 
-    private async Task VerifyAsync(bool second, bool drainPublication = false, bool third = false, bool standaloneCli = false, bool randomSecond = false, bool deltaSecond = false, bool deltaAppend = false, bool deltaRename = false, bool deltaUnlink = false, bool largeSequential = false, bool largeDifferential = false, bool largeOverlay = false, bool expandedChanged = false, bool multiDifferential = false, bool bootstrapMulti = false, bool nestedHierarchy = false, bool hierarchyMoves = false, bool abandonedSequential = false, bool hierarchyUnlinks = false, bool hierarchyDirectories = false, bool hierarchyReplace = false, bool initialStream = false, bool initialContinuation = false, bool initialDelta = false, bool multiInitial = false, bool initialOverlay = false, bool initialSameMount = false, bool initialCloseOnly = false, bool initialMultiOverlay = false, bool resolvedStreams = false, bool normalReadProgram = false, bool localWriterClaim = false, bool normalLocalWriterProgram = false, bool normalResolvedWire = false)
+    private async Task VerifyAsync(bool second, bool drainPublication = false, bool third = false, bool standaloneCli = false, bool randomSecond = false, bool deltaSecond = false, bool deltaAppend = false, bool deltaRename = false, bool deltaUnlink = false, bool largeSequential = false, bool largeDifferential = false, bool largeOverlay = false, bool expandedChanged = false, bool multiDifferential = false, bool bootstrapMulti = false, bool nestedHierarchy = false, bool hierarchyMoves = false, bool abandonedSequential = false, bool hierarchyUnlinks = false, bool hierarchyDirectories = false, bool hierarchyReplace = false, bool initialStream = false, bool initialContinuation = false, bool initialDelta = false, bool multiInitial = false, bool initialOverlay = false, bool initialSameMount = false, bool initialCloseOnly = false, bool initialMultiOverlay = false, bool resolvedStreams = false, bool normalReadProgram = false, bool localWriterClaim = false, bool normalLocalWriterProgram = false, bool normalResolvedWire = false, bool normalHttpsWriterProgram = false)
     {
         bool native = !drainPublication && !deltaSecond && Environment.GetEnvironmentVariable("CISTANAS_QA_SEQ_KERNEL") == "1";
         const string owner = "named-sequential-owner", receiver = "named-sequential-receiver", filename = "received-large.bin";
@@ -222,7 +226,7 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
         Guid deployment = Guid.NewGuid(), volume = Guid.NewGuid(), slot = Guid.NewGuid();
         var root = Directory.CreateTempSubdirectory("qa-named-sequential-receiver-");
         string fixtureCa = Path.Combine(root.FullName, "private-cli-fixture-ca.pem");
-        using var cert = standaloneCli || ((normalReadProgram || normalLocalWriterProgram) && native) ? CreateStandaloneCliCertificate(fixtureCa) : CreateHttpsCertificate();
+        using var cert = standaloneCli || ((normalReadProgram || normalLocalWriterProgram || normalHttpsWriterProgram) && native) ? CreateStandaloneCliCertificate(fixtureCa) : CreateHttpsCertificate();
         using var login = new CancellationTokenSource();
         byte[] jwtKey = RandomNumberGenerator.GetBytes(32), phrase = "synthetic sequential owner"u8.ToArray(),
             receiverPhrase = "synthetic sequential receiver"u8.ToArray(),
@@ -2262,7 +2266,7 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                     otherLogin, overlayOracle!);
             if (localWriterClaim)
                 await VerifyLocalWriterAdmissionAsync(pair, finalCut, otherResolvedVolume, otherPin!);
-            if (normalLocalWriterProgram)
+            if (normalLocalWriterProgram || normalHttpsWriterProgram)
                 await VerifyNormalLocalWriterAsync(pair, finalTarget, finalCut, otherResolvedVolume, otherPin!, otherEnrollment!.Card, otherLogin, overlayOracle!);
             await using var restored = BuildHttps(restoredDatabase: Path.Combine(work, V8QuiescedLocalPair.DatabaseFile),
                 restoredReadObjects: new LocalStorageProvider(Path.Combine(work, V8QuiescedLocalPair.ObjectsDirectory), enableImmutableCreate: true));
@@ -2389,14 +2393,14 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                 {
                     var listener = new System.Net.Sockets.TcpListener(IPAddress.Loopback, 0); listener.Start();
                     int port = ((IPEndPoint)listener.LocalEndpoint).Port; listener.Stop();
-                    var origin = new Uri($"https://127.0.0.1:{port}/");
+                    var origin = new Uri($"https://{(normalHttpsWriterProgram ? "localhost" : "127.0.0.1")}:{port}/");
                     var spec = new System.Diagnostics.ProcessStartInfo("dotnet")
                     { UseShellExecute = false, RedirectStandardOutput = true, RedirectStandardError = true, WorkingDirectory = Path.GetDirectoryName(web)! };
                     spec.ArgumentList.Add(web);
                     spec.Environment["ASPNETCORE_ENVIRONMENT"] = "Production";
                     spec.Environment["Logging__LogLevel__Default"] = "Warning";
                     spec.Environment["Logging__LogLevel__Microsoft.Hosting.Lifetime"] = "Information";
-                    spec.Environment["AllowedHosts"] = "127.0.0.1";
+                    spec.Environment["AllowedHosts"] = normalHttpsWriterProgram ? "localhost" : "127.0.0.1";
                     spec.Environment["CistaNas__Jwt__SigningKey"] = Convert.ToHexString(jwtKey);
                     spec.Environment["CistaNas__DataRoot"] = working;
                     spec.Environment["CistaNas__Database__Provider"] = "sqlite";
@@ -2405,10 +2409,11 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                     spec.Environment["CistaNas__Storage__EnableImmutableCreate"] = "true";
                     spec.Environment["CistaNas__Backup__Enabled"] = "false";
                     spec.Environment["CistaNas__V8__DeploymentId"] = deployment.ToString("D");
-                    string profile = "CistaNas__V8__NormalLocalWriteServing__";
+                    string profile = normalHttpsWriterProgram ? "CistaNas__V8__NormalHttpsWriteServing__" : "CistaNas__V8__NormalLocalWriteServing__";
                     spec.Environment[profile + "Enabled"] = "true";
                     spec.Environment[profile + "PreviousWritersStopped"] = "true";
-                    spec.Environment[profile + "LoopbackPort"] = port.ToString(System.Globalization.CultureInfo.InvariantCulture);
+                    spec.Environment[profile + (normalHttpsWriterProgram ? "ListenPort" : "LoopbackPort")] = port.ToString(System.Globalization.CultureInfo.InvariantCulture);
+                    if (normalHttpsWriterProgram) spec.Environment[profile + "ListenAddress"] = "127.0.0.1";
                     spec.Environment[profile + "CertificatePath"] = tls;
                     spec.Environment[profile + "CertificatePassword"] = tlsPassword;
                     for (int i = 0; i < cuts.Length; i++)
@@ -2439,12 +2444,31 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                         Assert.NotNull(token);
                         using var client = new CistaNasV8SigningIdentityClient(origin, token!, TrustLoopback());
                         var identity = Assert.IsType<V8OwnSigningIdentity>(await client.GetOwnAsync(deadline.Token));
-                        Assert.True(client.IsVerifiedNormalLocalWriterSession);
+                        Assert.True(normalHttpsWriterProgram ? client.IsVerifiedNormalWriterSession : client.IsVerifiedNormalLocalWriterSession);
+                        if (normalHttpsWriterProgram)
+                        {
+                            Assert.False(client.IsNumericLoopbackSession);
+                            using var boundary = new HttpClient(TrustLoopback()) { BaseAddress = origin };
+                            boundary.DefaultRequestHeaders.Authorization = new("Bearer", token);
+                            using (var wrongHostRequest = new HttpRequestMessage(HttpMethod.Get, "/api/v1/auth/has-users"))
+                            {
+                                wrongHostRequest.Headers.Host = "wrong-host.example.test";
+                                using var wrongHost = await boundary.SendAsync(wrongHostRequest, deadline.Token);
+                                Assert.True(wrongHost.StatusCode is HttpStatusCode.BadRequest or HttpStatusCode.NotFound);
+                            }
+                            using var privateRoute = await boundary.GetAsync(V8PrivateDifferentialHttp.ResolvedRoute
+                                + V8SequentialReplacementHttp.ResolvedVolumePath(prior.File) + $"/volume-capability?volume={volume:D}", deadline.Token);
+                            Assert.Equal(HttpStatusCode.NotFound, privateRoute.StatusCode);
+                        }
                         Assert.True(await client.IsOwnerVolumeManagementAvailableAsync(identity, deadline.Token));
                         var session = client.BindOwnerVolumes(identity, deployment, ownerPin);
                         Assert.Null(await client.ReadOwnOwnerVolumeAsync(session, otherVolume, deadline.Token));
                         var state = Assert.IsType<V8OwnOwnerVolume>(await client.ReadOwnOwnerVolumeAsync(session, volume, deadline.Token));
-                        if (phase == 0)
+                        if (phase == 0 && normalHttpsWriterProgram && native)
+                            await RunStandaloneCliMountAsync(origin, writable: true, initial.Length, write: true, relativeFile: streamPath,
+                                expectedSha: digest, normalResolvedWriter: true, randomPatch: patch, patchOffset: position,
+                                priorSha: SHA256.HashData(initial));
+                        else if (phase == 0)
                         {
                             await WithNativeMountAsync(client, session, state, ownerEnrollment.Card, streamPath, volumePass, deadline.Token,
                                 async (projection, mount, path) =>
@@ -2490,7 +2514,7 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                         await terminate.WaitForExitAsync(deadline.Token); Assert.Equal(0, terminate.ExitCode);
                         await child.WaitForExitAsync(deadline.Token);
                         Assert.Equal(0, child.ExitCode);
-                        Console.WriteLine($"V8_NORMAL_LOCAL_WRITER_{(native ? "NATIVE" : "HTTPS")}_G4_SHA {Convert.ToHexString(digest)} PHASE={phase} BYTES={changed.Length}");
+                        Console.WriteLine($"V8_{(normalHttpsWriterProgram ? "NORMAL_HTTPS_WRITER" : "NORMAL_LOCAL_WRITER")}_{(native ? "NATIVE" : "HTTPS")}_G4_SHA {Convert.ToHexString(digest)} PHASE={phase} BYTES={changed.Length}");
                     }
                     finally
                     {
@@ -2525,7 +2549,7 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                 Assert.False(File.Exists(Path.Combine(independentWork, V8NormalReadAdmission.Marker)));
                 await VerifyNormalProgramAsync(independent, independentWork, next, revision + 1, otherVolume, otherOwnerPin,
                     secondCard, secondLogin, changed);
-                Console.WriteLine($"V8_NORMAL_LOCAL_WRITER_INDEPENDENT_STOCK_READ_G4_SHA {Convert.ToHexString(digest)} BYTES={changed.Length}");
+                Console.WriteLine($"V8_{(normalHttpsWriterProgram ? "NORMAL_HTTPS_WRITER" : "NORMAL_LOCAL_WRITER")}_INDEPENDENT_STOCK_READ_G4_SHA {Convert.ToHexString(digest)} BYTES={changed.Length}");
             }
 
             async Task VerifyLocalWriterAdmissionAsync(string sourcePair, long revision, Guid otherVolume, V8SlotSignerPin secondPin)
@@ -4488,7 +4512,8 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
         }
 
         async Task RunStandaloneCliMountAsync(Uri origin, bool writable, long bytes, bool write,
-            bool normalReadOnly = false, string? relativeFile = null, byte[]? expectedSha = null)
+            bool normalReadOnly = false, string? relativeFile = null, byte[]? expectedSha = null,
+            bool normalResolvedWriter = false, byte[]? randomPatch = null, long patchOffset = 0, byte[]? priorSha = null)
         {
             string dll = Environment.GetEnvironmentVariable("CISTANAS_QA_SEQ_CLI_DLL")!;
             Assert.True(OperatingSystem.IsLinux() && Path.IsPathFullyQualified(dll) && File.Exists(dll));
@@ -4497,7 +4522,8 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
             string trust = root.CreateSubdirectory("standalone-cli-trust-" + Guid.NewGuid().ToString("N")).FullName;
             string path = Path.Combine(mount, relativeFile ?? filename);
             Assert.False(normalReadOnly && (writable || write || expectedSha is null || relativeFile is null));
-            string[] argv = ["dotnet", dll, normalReadOnly ? "--v8-owner-normal-read-only" : writable ? "--v8-owner-read-write" : "--v8-owner",
+            Assert.False(normalResolvedWriter && (!writable || !write || normalReadOnly || randomPatch is null || priorSha is null || expectedSha is null || relativeFile is null));
+            string[] argv = ["dotnet", dll, normalResolvedWriter ? "--v8-owner-normal-read-write" : normalReadOnly ? "--v8-owner-normal-read-only" : writable ? "--v8-owner-read-write" : "--v8-owner",
                 origin.AbsoluteUri, owner, deployment.ToString("D"), volume.ToString("D"), ownerPin.Fingerprint, mount];
             var spec = new System.Diagnostics.ProcessStartInfo("script")
             {
@@ -4527,7 +4553,7 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                     {
                         await using (var old = File.OpenRead(path))
                         using (var expected = new GeneratedBytes(4133))
-                            Assert.Equal(SHA256.HashData(expected), await SHA256.HashDataAsync(old, deadline.Token));
+                            Assert.Equal(priorSha ?? SHA256.HashData(expected), await SHA256.HashDataAsync(old, deadline.Token));
                         SafeFileHandle? handle = null;
                         for (int attempt = 0; handle is null; attempt++)
                         {
@@ -4538,6 +4564,12 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                         using (handle)
                         using (var input = new GeneratedBytes(bytes))
                         {
+                            if (normalResolvedWriter)
+                            {
+                                RandomAccess.Write(handle, randomPatch!, patchOffset);
+                                Assert.Equal(0, NativeSequentialFsync(handle));
+                                return;
+                            }
                             Assert.Equal(0, NativeSequentialFtruncate(handle, bytes));
                             byte[] part = new byte[64 * 1024];
                             try
@@ -4566,7 +4598,14 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                     }
                     await prompt;
                     await operation.WaitAsync(deadline.Token);
-                    Console.WriteLine($"V8_SEQ_STANDALONE_CLI_WRITE_FSYNC BYTES={bytes}");
+                    if (normalResolvedWriter)
+                    {
+                        await using var loaded = File.OpenRead(path);
+                        byte[] actual = await SHA256.HashDataAsync(loaded, deadline.Token);
+                        Assert.Equal(expectedSha, actual);
+                        Console.WriteLine($"V8_NORMAL_HTTPS_WRITER_NATIVE_CLI_G4_SHA {Convert.ToHexString(actual)} BYTES={bytes}");
+                    }
+                    else Console.WriteLine($"V8_SEQ_STANDALONE_CLI_WRITE_FSYNC BYTES={bytes}");
                 }
                 else
                 {
@@ -4628,6 +4667,7 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
             var leaf = new CertificateRequest("CN=127.0.0.1", key, HashAlgorithmName.SHA256, RSASignaturePadding.Pkcs1);
             var names = new SubjectAlternativeNameBuilder();
             names.AddIpAddress(IPAddress.Loopback);
+            names.AddDnsName("localhost");
             leaf.CertificateExtensions.Add(names.Build());
             leaf.CertificateExtensions.Add(new X509BasicConstraintsExtension(false, false, 0, true));
             leaf.CertificateExtensions.Add(new X509KeyUsageExtension(X509KeyUsageFlags.DigitalSignature, true));
