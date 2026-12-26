@@ -51,7 +51,7 @@ public static class V8SequentialReplacementHttp
 
         public async Task<V8SequentialCommitReceipt> CommitAsync(V8SequentialCommitIntent intent, CancellationToken ct)
         {
-            using var response = await SendAsync(() => PostJsonAsync("/final", intent, ct));
+            using var response = await SendAsync(() => PostJsonAsync("/final-compact", V8SequentialCompactFinal.From(intent), ct));
             response.EnsureSuccessStatusCode();
             return await ReadSmallJsonAsync<V8SequentialCommitReceipt>(response, ct)
                 ?? throw new InvalidDataException("Missing exact sequential commit receipt.");
