@@ -166,3 +166,35 @@ supported and uses the unchanged canonical receipt digest. The digest can now
 be computed by streaming the same JSON into SHA-256, without allocating a
 second full JSON buffer. No geometry, retained capacity, file visibility, or
 ordinary startup changes are included in this transport step.
+
+
+## Explicit private extended logical geometry
+
+The existing default remains 32 MiB logical length, 16 changed ordinals,
+4 MiB dirty FUSE RAM, 32 retained admissions and the original changed-body
+quota. A trusted private host may explicitly admit files up to 64 GiB of
+1 MiB authenticated ordinals (65,536). It must independently set a retained
+manifest-row budget, at most 131,072 logical rows across retained admissions
+and pre-admissions in the volume. The default is 1,024 rows. No capacity is
+credited or reclaimed by this change. Existing exact reserved operations
+retain their binding even if new admissions use a lower policy.
+
+The isolated capability v2 returns its exact target and configured length;
+the mount checks the signed predecessor independently. Old capability clients
+remain at the old size bound. The compact final statement has an optional
+canonical intent SHA-256 binding, required for new extended drafts; the server
+reconstructs the entire ordered intent from immutable references and exact
+declared hashes, checks that digest before converting the draft, and preserves
+the existing canonical receipt digest. Legacy compact statements remain valid
+for default-size geometry. Committed lineage keeps lightweight receipt
+anchors rather than every earlier full manifest in memory; each retained step
+is verified in order before the next. The SQLite and PostgreSQL migrations
+extend only logical lengths and ordinals, guard incompatible downgrade before
+schema changes, and preserve existing changed-body/revision constraints.
+
+Extended geometry is still private single-file scope, not ordinary startup,
+unbounded write staging, multi-file write admission, reclamation or a claim
+that a 64 GiB file has been transferred. The qualification fixture writes a
+96 MiB file, performs random cross-ordinal editing near 80 MiB, removes a
+tail ordinal via truncate, appends it again, and checks exact independent
+restore, retained-row limit and compact digest mismatch rejection.

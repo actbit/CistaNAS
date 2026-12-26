@@ -29,11 +29,28 @@ internal static class V8DeltaSavePreparation
     internal const int MaxChunks = 32;
     internal const int MaxRetainedAdmissions = 32;
     internal const long MaxGeneration = 2 + MaxRetainedAdmissions;
-    internal const long MaxLength = (long)ChunkBytes * MaxChunks;
+    internal const long MaxLength = (long)ChunkBytes * MaxChunks; // Existing admission default.
+    internal const int MaxSupportedChunks = V8PinnedFileReader.MaxManifestChunks;
+    internal const long MaxSupportedLength = (long)ChunkBytes * MaxSupportedChunks;
+    internal const int DefaultRetainedManifestRows = MaxChunks * MaxRetainedAdmissions;
+    internal const int MaxRetainedManifestRows = 2 * MaxSupportedChunks;
     internal const long MaxChangedCiphertextBytes = 16L * ChunkBytes + 16 * E2eeCrypto.ChunkOverhead + E2eeCrypto.SaltSize;
 
     internal static int RevisionForChange(long targetGeneration, bool existed)
         => targetGeneration == 3 ? (existed ? 1 : 0) : checked((int)(targetGeneration - 2));
+
+    internal static bool ValidRetainedGeometry(IEnumerable<long> lengths, int maxRows = MaxRetainedManifestRows)
+    {
+        if (maxRows < 0 || maxRows > MaxRetainedManifestRows) return false;
+        long total = 0;
+        foreach (long length in lengths)
+        {
+            if (length is < 0 or > MaxSupportedLength) return false;
+            total += ChunkCount(length);
+            if (total > maxRows) return false;
+        }
+        return true;
+    }
 
     internal static int ChunkCount(long length) => checked((int)Math.Max(1L, (length + ChunkBytes - 1) / ChunkBytes));
     internal static int PlainLength(long length, int ordinal)
@@ -42,13 +59,14 @@ internal static class V8DeltaSavePreparation
         => PlainLength(length, ordinal) + E2eeCrypto.ChunkOverhead + (ordinal == 0 ? E2eeCrypto.SaltSize : 0);
 
     internal static V8DeltaDraftPlan CreateDraftPlan(V8PinnedReadScope target, Guid baselineSaveId, Guid saveId,
-        long baselineLength, long length, IReadOnlyCollection<int> changedOrdinals)
+        long baselineLength, long length, IReadOnlyCollection<int> changedOrdinals, long maxLength = MaxLength)
     {
         ArgumentNullException.ThrowIfNull(changedOrdinals);
         if (target is not { File: { } file } || target.ContentGeneration is < 3 or > MaxGeneration
             || file.DeploymentId == Guid.Empty || file.VolumeId == Guid.Empty || file.FileId == Guid.Empty || file.KeyEpoch < 1
             || baselineSaveId == Guid.Empty || saveId == Guid.Empty || saveId == baselineSaveId
-            || baselineLength is < 0 or > MaxLength || length is < 0 or > MaxLength
+            || maxLength is <= 0 or > MaxSupportedLength
+            || baselineLength < 0 || baselineLength > maxLength || length < 0 || length > maxLength
             || changedOrdinals.Count > 16)
             throw new InvalidDataException("Invalid bounded differential pre-admission geometry.");
         var changed = changedOrdinals.ToHashSet();
@@ -69,7 +87,7 @@ internal static class V8DeltaSavePreparation
         Guid baselineSaveId, Guid saveId, long length, IReadOnlyCollection<int> changedOrdinals,
         Func<int, int, CancellationToken, ValueTask<byte[]>> readChangedPlaintext, byte[] groupKey,
         V8SlotSignerPin owner, ReadOnlyMemory<byte> communicationPassphrase, ReadOnlyMemory<byte> signingSalt,
-        int signingVersion, CancellationToken ct = default)
+        int signingVersion, CancellationToken ct = default, long maxLength = MaxLength)
     {
         var bodies = new Dictionary<int, byte[]>();
         try
@@ -79,7 +97,7 @@ internal static class V8DeltaSavePreparation
                 {
                     bodies.Add(chunk.Ordinal, body.ToArray());
                     return ValueTask.CompletedTask;
-                }, groupKey, owner, communicationPassphrase, signingSalt, signingVersion, ct).ConfigureAwait(false);
+                }, groupKey, owner, communicationPassphrase, signingSalt, signingVersion, ct, maxLength: maxLength).ConfigureAwait(false);
             return new(intent, new System.Collections.ObjectModel.ReadOnlyDictionary<int, byte[]>(bodies));
         }
         catch
@@ -98,7 +116,7 @@ internal static class V8DeltaSavePreparation
         Func<V8DeltaChunk, ReadOnlyMemory<byte>, CancellationToken, ValueTask> acknowledgeChangedCiphertext,
         byte[] groupKey, V8SlotSignerPin owner, ReadOnlyMemory<byte> communicationPassphrase,
         ReadOnlyMemory<byte> signingSalt, int signingVersion, CancellationToken ct = default,
-        Func<V8DeltaDraftPlan, CancellationToken, ValueTask>? reserve = null)
+        Func<V8DeltaDraftPlan, CancellationToken, ValueTask>? reserve = null, long maxLength = MaxLength)
     {
         ArgumentNullException.ThrowIfNull(acknowledgeChangedCiphertext);
         ArgumentNullException.ThrowIfNull(baseline);
@@ -106,12 +124,13 @@ internal static class V8DeltaSavePreparation
         ArgumentNullException.ThrowIfNull(readChangedPlaintext);
         if (baseline.Scope.ContentGeneration is < 2 or >= MaxGeneration || baselineSaveId == Guid.Empty || saveId == Guid.Empty
             || saveId == baselineSaveId || baseline.ChunkSize != ChunkBytes
-            || baseline.PlaintextLength is < 0 or > MaxLength
-            || length is < 0 or > MaxLength || baseline.Chunks.Count != ChunkCount(baseline.PlaintextLength)
+            || maxLength is <= 0 or > MaxSupportedLength
+            || baseline.PlaintextLength < 0 || baseline.PlaintextLength > maxLength
+            || length < 0 || length > maxLength || baseline.Chunks.Count != ChunkCount(baseline.PlaintextLength)
             || baseline.Chunks.Where((r, i) => r.Ordinal != i || r.Revision < 0 || r.Revision > baseline.Scope.ContentGeneration - 2).Any())
             throw new ArgumentException("A bounded differential candidate requires an authenticated previous layout.");
         var target = new V8PinnedReadScope(baseline.Scope.File, checked(baseline.Scope.ContentGeneration + 1));
-        var plan = CreateDraftPlan(target, baselineSaveId, saveId, baseline.PlaintextLength, length, changedOrdinals);
+        var plan = CreateDraftPlan(target, baselineSaveId, saveId, baseline.PlaintextLength, length, changedOrdinals, maxLength);
         var changed = plan.ChangedOrdinals.ToHashSet();
         int count = ChunkCount(length);
         ct.ThrowIfCancellationRequested();

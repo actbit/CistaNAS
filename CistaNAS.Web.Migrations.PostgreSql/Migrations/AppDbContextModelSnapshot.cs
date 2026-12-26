@@ -499,7 +499,7 @@ namespace CistaNAS.Web.Migrations.PostgreSql.Migrations
 
                     b.ToTable("V8DeltaAdmissions", null, t =>
                         {
-                            t.HasCheckConstraint("CK_V8DeltaAdmissions_Bounds", "\"PlaintextLength\" BETWEEN 0 AND 33554432 AND \"ChunkBytes\" = 1048576 AND \"ReservedCiphertextBytes\" BETWEEN 0 AND 16777680");
+                            t.HasCheckConstraint("CK_V8DeltaAdmissions_Bounds", "\"PlaintextLength\" BETWEEN 0 AND 68719476736 AND \"ChunkBytes\" = 1048576 AND \"ReservedCiphertextBytes\" BETWEEN 0 AND 16777680");
 
                             t.HasCheckConstraint("CK_V8DeltaAdmissions_DigestLength", "length(\"IntentSha256\") = 32");
 
@@ -545,7 +545,7 @@ namespace CistaNAS.Web.Migrations.PostgreSql.Migrations
 
                     b.ToTable("V8DeltaChunks", null, t =>
                         {
-                            t.HasCheckConstraint("CK_V8DeltaChunks_Bounds", "\"Ordinal\" BETWEEN 0 AND 31 AND \"Revision\" BETWEEN 0 AND 32 AND \"CiphertextLength\" BETWEEN 28 AND 1048620 AND length(\"CiphertextSha256\") = 32");
+                            t.HasCheckConstraint("CK_V8DeltaChunks_Bounds", "\"Ordinal\" BETWEEN 0 AND 65535 AND \"Revision\" BETWEEN 0 AND 32 AND \"CiphertextLength\" BETWEEN 28 AND 1048620 AND length(\"CiphertextSha256\") = 32");
 
                             t.HasCheckConstraint("CK_V8DeltaChunks_Origin", "(\"OriginKind\" = 1 AND \"Revision\" = 0 AND \"OriginSaveId\" <> \"SaveId\") OR (\"OriginKind\" = 2 AND \"OriginSaveId\" = \"SaveId\") OR (\"OriginKind\" = 3 AND \"OriginSaveId\" <> \"SaveId\")");
                         });
@@ -582,7 +582,7 @@ namespace CistaNAS.Web.Migrations.PostgreSql.Migrations
 
                     b.ToTable("V8DeltaDraftChunks", null, t =>
                         {
-                            t.HasCheckConstraint("CK_V8DeltaDraftChunks_Bounds", "\"Ordinal\" BETWEEN 0 AND 31 AND \"Revision\" BETWEEN 0 AND 32 AND \"CiphertextLength\" BETWEEN 28 AND 1048620");
+                            t.HasCheckConstraint("CK_V8DeltaDraftChunks_Bounds", "\"Ordinal\" BETWEEN 0 AND 65535 AND \"Revision\" BETWEEN 0 AND 32 AND \"CiphertextLength\" BETWEEN 28 AND 1048620");
 
                             t.HasCheckConstraint("CK_V8DeltaDraftChunks_Declaration", "\"CiphertextSha256\" IS NULL OR length(\"CiphertextSha256\") = 32");
                         });
@@ -645,7 +645,7 @@ namespace CistaNAS.Web.Migrations.PostgreSql.Migrations
 
                     b.ToTable("V8DeltaDrafts", null, t =>
                         {
-                            t.HasCheckConstraint("CK_V8DeltaDrafts_Bounds", "\"PlaintextLength\" BETWEEN 0 AND 33554432 AND \"ChunkBytes\" = 1048576 AND \"ReservedCiphertextBytes\" BETWEEN 0 AND 16777680");
+                            t.HasCheckConstraint("CK_V8DeltaDrafts_Bounds", "\"PlaintextLength\" BETWEEN 0 AND 68719476736 AND \"ChunkBytes\" = 1048576 AND \"ReservedCiphertextBytes\" BETWEEN 0 AND 16777680");
 
                             t.HasCheckConstraint("CK_V8DeltaDrafts_DigestLength", "length(\"PlanSha256\") = 32 AND length(\"OwnerFingerprint\") = 64");
 

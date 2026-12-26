@@ -39,15 +39,35 @@ internal static class V8DeltaMarker
 // Private server result; the storage address is derived exclusively from durable
 // authenticated scope and origin rows and is not accepted from a client.
 internal sealed record V8DeltaObject(int Ordinal, int Revision, int Length, string Sha256, string Key, int OriginKind, Guid OriginSaveId);
-internal sealed record V8DeltaCommitted(V8DeltaIntent Intent, IReadOnlyList<V8DeltaObject> Objects, IReadOnlyList<V8DeltaIntent> History);
+internal sealed record V8DeltaHistoryAnchor(V8PinnedReadScope Target, Guid SaveId, Guid BaselineSaveId, byte[] Digest);
+internal sealed record V8DeltaCommitted(V8DeltaIntent Intent, IReadOnlyList<V8DeltaObject> Objects, IReadOnlyList<V8DeltaHistoryAnchor> History);
+
+// Explicit trusted host policy, not request metadata. Retained changed body
+// budget and ordinal history budget are independent of logical file size.
+internal sealed record V8DeltaWriteLimits
+{
+    internal long MaxPlainLength { get; }
+    internal int RetainedManifestRows { get; }
+    internal static V8DeltaWriteLimits Default { get; } =
+        new(V8DeltaSavePreparation.MaxLength, V8DeltaSavePreparation.DefaultRetainedManifestRows);
+    internal V8DeltaWriteLimits(long maxPlainLength, int retainedManifestRows)
+    {
+        if (maxPlainLength is <= 0 or > V8DeltaSavePreparation.MaxSupportedLength
+            || retainedManifestRows < V8DeltaSavePreparation.ChunkCount(maxPlainLength)
+            || retainedManifestRows > V8DeltaSavePreparation.MaxRetainedManifestRows)
+            throw new ArgumentOutOfRangeException(nameof(maxPlainLength));
+        (MaxPlainLength, RetainedManifestRows) = (maxPlainLength, retainedManifestRows);
+    }
+}
 
 /// <summary>Scoped bounded consecutive named differential publisher. Actual immutable
 /// storage and DB CAS, exact stable operation receipt, separately verified predecessor
 /// chain, no ordinary runtime registration or reclamation.</summary>
-internal sealed partial class V8DeltaCommittedStore(AppDbContext db, IStorageProvider storage, V8SlotSignerPin pin)
+internal sealed partial class V8DeltaCommittedStore(AppDbContext db, IStorageProvider storage, V8SlotSignerPin pin, V8DeltaWriteLimits? limits = null)
 {
     private const int MaxAdmissionsPerVolume = V8DeltaSavePreparation.MaxRetainedAdmissions;
     private const long MaxRetainedChangedBytes = 2 * V8DeltaSavePreparation.MaxChangedCiphertextBytes;
+    private V8DeltaWriteLimits Policy => limits ?? V8DeltaWriteLimits.Default;
     private string Owner => pin.UserId;
     private AppDbContext DraftDb => db;
     private V8SlotSignerPin DraftPin => pin;
@@ -98,10 +118,11 @@ internal sealed partial class V8DeltaCommittedStore(AppDbContext db, IStoragePro
             var file = target.File;
             var row = await Admissions(file).AsNoTracking().SingleOrDefaultAsync(r => r.SaveId == save, ct);
             if (row is null || row.OwnerId != Owner || row.KeyEpoch != file.KeyEpoch
-                || row.ExpectedGeneration != target.ContentGeneration - 1) return null;
+                || row.ExpectedGeneration != target.ContentGeneration - 1
+                || row.PlaintextLength is < 0 or > V8DeltaSavePreparation.MaxSupportedLength) return null;
             var chunks = await db.Set<V8DeltaChunkRecord>().AsNoTracking().Where(r =>
                 r.DeploymentId == file.DeploymentId && r.VolumeId == file.VolumeId && r.FileId == file.FileId && r.SaveId == save)
-                .OrderBy(r => r.Ordinal).Take(V8DeltaSavePreparation.MaxChunks + 1).ToArrayAsync(ct);
+                .OrderBy(r => r.Ordinal).Take(V8DeltaSavePreparation.ChunkCount(row.PlaintextLength) + 1).ToArrayAsync(ct);
             try
             {
                 var intent = Snapshot(new(target, save, row.BaselineSaveId, row.PlaintextLength, row.ChunkBytes,
@@ -244,7 +265,8 @@ internal sealed partial class V8DeltaCommittedStore(AppDbContext db, IStoragePro
             if (draft is null)
             {
                 if (requireDraftOrExisting) throw new InvalidDataException("The differential draft was not reserved.");
-                await CheckDraftAndAdmissionBudgetAsync(file, changedBytes, ct);
+                RequireNewGeometry(baseline.Length, intent.Length);
+                await CheckDraftAndAdmissionBudgetAsync(file, changedBytes, intent.Chunks.Count, ct);
             }
             else
                 await ConvertExactDraftAsync(intent, baseline, draft, ct);
@@ -425,8 +447,10 @@ internal sealed partial class V8DeltaCommittedStore(AppDbContext db, IStoragePro
         var anchors = await db.Set<V8DeltaAdmissionRecord>().AsNoTracking().Where(r =>
             r.DeploymentId == file.DeploymentId && r.VolumeId == file.VolumeId && r.FileId == file.FileId && r.Committed)
             .OrderBy(r => r.ExpectedGeneration).Take(MaxAdmissionsPerVolume + 1).ToArrayAsync(ct);
-        if (anchors.Length != generation - 2 || anchors[^1].SaveId != save) return null;
-        var history = new List<V8DeltaIntent>(anchors.Length);
+        if (anchors.Length != generation - 2 || anchors[^1].SaveId != save
+            || !V8DeltaSavePreparation.ValidRetainedGeometry(anchors.Select(a => a.PlaintextLength))) return null;
+        var history = new List<V8DeltaHistoryAnchor>(anchors.Length);
+        V8DeltaIntent? latest = null;
         Baseline? baseline = null;
         try
         {
@@ -438,7 +462,7 @@ internal sealed partial class V8DeltaCommittedStore(AppDbContext db, IStoragePro
                 var target = new V8PinnedReadScope(file, targetGeneration);
                 var rows = await db.Set<V8DeltaChunkRecord>().AsNoTracking().Where(r => r.DeploymentId == file.DeploymentId
                     && r.VolumeId == file.VolumeId && r.FileId == file.FileId && r.SaveId == admission.SaveId)
-                    .OrderBy(r => r.Ordinal).Take(V8DeltaSavePreparation.MaxChunks + 1).ToArrayAsync(ct);
+                    .OrderBy(r => r.Ordinal).Take(V8DeltaSavePreparation.ChunkCount(admission.PlaintextLength) + 1).ToArrayAsync(ct);
                 var dek = new V8FileDekRecord(admission.DekFormat, file.DeploymentId, file.VolumeId, file.FileId,
                     file.KeyEpoch, admission.EncodedDek);
                 var exact = Snapshot(new(target, admission.SaveId, admission.BaselineSaveId, admission.PlaintextLength,
@@ -467,7 +491,8 @@ internal sealed partial class V8DeltaCommittedStore(AppDbContext db, IStoragePro
                 var refs = BindObjects(exact, baseline);
                 CheckRows(exact, baseline, admission, rows);
                 baseline = FromDelta(exact, refs, baseline.RootSaveId);
-                history.Add(exact);
+                history.Add(new(exact.Target, exact.SaveId, exact.BaselineSaveId, digest));
+                latest = exact;
                 if (targetGeneration == generation &&
                     (!CryptographicOperations.FixedTimeEquals(receiptDigest, bound)
                     || row.DekFormat != exact.Dek.Format || !row.EncodedDek.AsSpan().SequenceEqual(exact.Dek.EncodedEnvelope)
@@ -475,7 +500,7 @@ internal sealed partial class V8DeltaCommittedStore(AppDbContext db, IStoragePro
                     || row.OwnerProofSignature is null || !row.OwnerProofSignature.AsSpan().SequenceEqual(exact.OwnerProof.Signature)))
                     return null;
             }
-            return baseline is null ? null : new(history[^1], Array.AsReadOnly(baseline.Objects), history.AsReadOnly());
+            return baseline is null || latest is null ? null : new(latest, Array.AsReadOnly(baseline.Objects), history.AsReadOnly());
         }
         catch (InvalidDataException) { return null; }
         catch (ArgumentException) { return null; }
@@ -490,7 +515,7 @@ internal sealed partial class V8DeltaCommittedStore(AppDbContext db, IStoragePro
         if (current is null || current.Generation < intent.Target.ContentGeneration) return false;
         var verified = await ValidateCommittedAsync(db, current, new(file, current.Generation), pin, ct);
         return verified?.History.SingleOrDefault(h => h.SaveId == intent.SaveId) is { } exact
-            && exact.Target == intent.Target && CryptographicOperations.FixedTimeEquals(Digest(exact), digest);
+            && exact.Target == intent.Target && CryptographicOperations.FixedTimeEquals(exact.Digest, digest);
     }
 
     private static async Task<V8SequentialCommitIntent?> ReadRetainedBaselineAsync(AppDbContext db,
@@ -499,11 +524,11 @@ internal sealed partial class V8DeltaCommittedStore(AppDbContext db, IStoragePro
     {
         var file = exact.Target.File;
         var prior = await V8SequentialCommitBinding.FindAdmissionAsync(db, file, exact.BaselineSaveId, ct);
-        if (prior is not { ExpectedGeneration: 1, ReadyCommitSha256.Length: 32, ExpectedPlaintextLength: >= 0 and <= V8DeltaSavePreparation.MaxLength }) return null;
+        if (prior is not { ExpectedGeneration: 1, ReadyCommitSha256.Length: 32, ExpectedPlaintextLength: >= 0 and <= V8DeltaSavePreparation.MaxSupportedLength }) return null;
         var reservation = new V8SequentialReservation(new(file, 2), prior.SaveId, prior.ExpectedPlaintextLength, V8DeltaSavePreparation.ChunkBytes);
         var ordinals = await db.Set<V8SequentialOrdinalRecord>().AsNoTracking().Where(r =>
             r.DeploymentId == file.DeploymentId && r.VolumeId == file.VolumeId && r.FileId == file.FileId && r.SaveId == prior.SaveId)
-            .OrderBy(r => r.Ordinal).Take(V8DeltaSavePreparation.MaxChunks + 1).ToArrayAsync(ct);
+            .OrderBy(r => r.Ordinal).Take(V8DeltaSavePreparation.ChunkCount(prior.ExpectedPlaintextLength) + 1).ToArrayAsync(ct);
         var proof = new V8ConferredFileProof(reservation.Target, pin.UserId,
             SHA256.HashData(admission.BaselineEncryptedMetadata), admission.BaselineOwnerProofSignature);
         if (V8ConferredFileVerification.VerifyMetadata(reservation.Target, pin, card, proof, admission.BaselineEncryptedMetadata) is null)
@@ -604,7 +629,7 @@ internal sealed partial class V8DeltaCommittedStore(AppDbContext db, IStoragePro
         var file = intent.Target.File;
         var rows = await db.Set<V8DeltaChunkRecord>().AsNoTracking().Where(r => r.DeploymentId == file.DeploymentId
             && r.VolumeId == file.VolumeId && r.FileId == file.FileId && r.SaveId == intent.SaveId)
-            .OrderBy(r => r.Ordinal).Take(V8DeltaSavePreparation.MaxChunks + 1).ToArrayAsync(ct);
+            .OrderBy(r => r.Ordinal).Take(intent.Chunks.Count + 1).ToArrayAsync(ct);
         CheckRows(intent, baseline, anchor, rows);
     }
 
@@ -635,7 +660,7 @@ internal sealed partial class V8DeltaCommittedStore(AppDbContext db, IStoragePro
             || supplied.Target.ContentGeneration is < 3 or > V8DeltaSavePreparation.MaxGeneration
             || file.DeploymentId == Guid.Empty || file.VolumeId == Guid.Empty || file.FileId == Guid.Empty || file.KeyEpoch < 1
             || supplied.SaveId == Guid.Empty || supplied.BaselineSaveId == Guid.Empty || supplied.SaveId == supplied.BaselineSaveId
-            || supplied.Length is < 0 or > V8DeltaSavePreparation.MaxLength
+            || supplied.Length is < 0 or > V8DeltaSavePreparation.MaxSupportedLength
             || supplied.ChunkBytes != V8DeltaSavePreparation.ChunkBytes
             || supplied.Chunks is null || supplied.Chunks.Count != V8DeltaSavePreparation.ChunkCount(supplied.Length)
             || !V8FileDekRecords.MatchesForStorage(supplied.Dek, file)
@@ -657,7 +682,7 @@ internal sealed partial class V8DeltaCommittedStore(AppDbContext db, IStoragePro
                 EncryptedMetadataSha256 = supplied.OwnerProof.EncryptedMetadataSha256.ToArray() } };
     }
 
-    private static byte[] Digest(V8DeltaIntent intent) => SHA256.HashData(JsonSerializer.SerializeToUtf8Bytes(intent));
+    private static byte[] Digest(V8DeltaIntent intent) => V8DeltaIntentDigest.Compute(intent);
 
     private static byte[] BindReceipt(byte[] digest, V8InitialNameLineage initial)
     {
