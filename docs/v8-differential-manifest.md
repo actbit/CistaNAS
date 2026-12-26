@@ -711,3 +711,30 @@ in place. The paired verifier groups exact file identities and verifies each
 signed lineage independently, including historical G1 and current G2 or delta.
 The fixed private G2 capability is still per file, not simultaneous writers
 or a normal production mount. No expiry, deletion or credit is introduced.
+
+### Unknown-length initial G1 draft and temporary pages
+
+An explicitly enabled private owner/file/volume HTTPS capability reserves a signed
+initial name, bounded maximum length, bounded candidate count and the full maximum
+canonical/candidate ciphertext charge before provider I/O. Temporary pages use a
+separate G1 draft key domain, independent from the final file DEK, binding draft,
+save, candidate ID, ordinal, epoch and file. Rewrites create immutable new
+candidate identities; retry uses the same authenticated declaration and bytes.
+The reusable client random-write handle retains at most four dirty MiB, supports
+holes, append and truncate/reextend without reviving discarded bytes, and freezes
+the exact canonical length only at explicit fsync. No plaintext disk spool.
+
+Freezing reserves the exact sequential G1 geometry and also leaves the original
+maximum draft charge retained. The atomic publisher binds its exact signed-name
+receipt to the retained candidate inventory under the C8Q v5 / C8IODR1 domain;
+the draft terminal state, descriptor, name and receipt are committed in one
+authority transaction. A pending draft denies a signed pair; a completed G1 can be
+paired independently, copying only canonical bodies while preserving candidate
+metadata and source provider objects. Downgrade with draft rows or a bound
+admission is denied. An unrelated ordinary sequential initial and ordinary
+namespace mutation remain fenced during the pending draft. No physical deletion,
+capacity release, normal runtime activation or overlay-G1→G2 continuation is
+introduced in this increment. The explicit private FUSE creation entry now allocates and signs its own file
+identity, opens the bounded random draft, and exposes the name only after G1
+fsync confirmation. Native write and independent read-only gates are required;
+ordinary runtime activation and G2 continuation remain separate.
