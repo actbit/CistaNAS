@@ -528,19 +528,19 @@ public sealed class V8SequentialCommittedStoreTests
                                         Assert.Equal(2, await otherDb.Set<V8InitialOverlayDraftRecord>().CountAsync());
                                     }
                                     byte[] otherBytes = new byte[otherLength];
-                                    using (var source = new GeneratedBytes(otherLength, 91)) source.ReadExactly(otherBytes);
+                                    using (var secondOverlaySource = new GeneratedBytes(otherLength, 91)) secondOverlaySource.ReadExactly(otherBytes);
                                     var otherTransport = new TestTransport(addAbort => Open(addAbort), storage, owner, other, pin,
                                         named: true, expectedCatalogBefore: 5, expectedReceiptCountBefore: 4, enableNamedInitial: true, limits: sequentialPolicy);
-                                    using (var source = new MemoryStream(otherBytes, writable: false))
-                                        Assert.Equal(otherExact.Target, (await V8SequentialSavePreparation.SaveAsync(otherExact, source, group,
+                                    using (var secondOverlaySource = new MemoryStream(otherBytes, writable: false))
+                                        Assert.Equal(otherExact.Target, (await V8SequentialSavePreparation.SaveAsync(otherExact, secondOverlaySource, group,
                                             pin, communication, enrollment.Salt, 1, otherTransport)).Published);
                                     byte[] otherG1Sha = SHA256.HashData(otherBytes);
                                     otherBytes[12345] ^= 0x71;
                                     var otherNext = new V8SequentialReservation(new(other, 2), Guid.NewGuid(), otherLength, V8SequentialSavePreparation.PlainChunkLimit);
                                     var otherContinuation = new TestTransport(addAbort => Open(addAbort), storage, owner, other, pin,
                                         named: true, expectedCatalogBefore: 6, expectedReceiptCountBefore: 5, enableInitialContinuation: true, limits: sequentialPolicy);
-                                    using (var source = new MemoryStream(otherBytes, writable: false))
-                                        Assert.Equal(otherNext.Target, (await V8SequentialSavePreparation.SaveAsync(otherNext, source, group,
+                                    using (var secondOverlaySource = new MemoryStream(otherBytes, writable: false))
+                                        Assert.Equal(otherNext.Target, (await V8SequentialSavePreparation.SaveAsync(otherNext, secondOverlaySource, group,
                                             pin, communication, enrollment.Salt, 1, otherContinuation)).Published);
                                     await using (var limited = Open())
                                     {
