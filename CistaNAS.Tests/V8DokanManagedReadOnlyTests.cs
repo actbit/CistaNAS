@@ -354,7 +354,7 @@ public sealed class V8DokanManagedReadOnlyTests
                         string folderPath = Path.Combine(mount, @"Documents\Work");
                         Directory.CreateDirectory(folderPath);
                         string filePath = Path.Combine(folderPath, "large.bin");
-                        using (var stream = new FileStream(filePath, FileMode.CreateNew, FileAccess.ReadWrite, FileShare.None))
+                        using (var stream = new FileStream(filePath, FileMode.CreateNew, System.IO.FileAccess.ReadWrite, FileShare.None))
                         {
                             stream.SetLength(expected.Length);
                             stream.Position = 1024 * 1024 - 3;
