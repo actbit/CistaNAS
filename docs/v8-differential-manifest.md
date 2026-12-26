@@ -697,3 +697,17 @@ remains retained. The source provider retains prior objects, not storage credit.
 The fixed private geometry and per-save RAM/changed-page limits do not change.
 No normal runtime activation, unknown-length initial creation, physical deletion,
 or live backup/retention guarantee is implied.
+
+### Explicit multiple completed streamed roots
+
+The private trusted policy may opt into two or more completed streamed initial
+roots (default one; bounded by half the namespace-entry limit). It does not
+share the older inline bootstrap allowance. Each file retains exactly its own
+G1 and, if advanced, its G2 compact/receipt anchor. New starts verify each
+completed canonical lineage; unrelated or pending sequential anchors cannot
+be treated as another completed root. A pending signed initial still fences
+other starts and namespace mutations, and the full retained byte charge stays
+in place. The paired verifier groups exact file identities and verifies each
+signed lineage independently, including historical G1 and current G2 or delta.
+The fixed private G2 capability is still per file, not simultaneous writers
+or a normal production mount. No expiry, deletion or credit is introduced.
