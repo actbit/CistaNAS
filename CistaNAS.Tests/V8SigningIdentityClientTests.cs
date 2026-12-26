@@ -157,6 +157,40 @@ public sealed class V8SigningIdentityClientTests
         Assert.Equal(3, handler.Calls);
     }
 
+    [Fact]
+    public async Task NormalResolvedWriterNegotiatesOnlyItsScopedWireOnNonNumericHttpsOrigin()
+    {
+        var enrollment = V8CommunicationIdentity.CreateEnrollment("synthetic normal writer"u8,
+            V8CommunicationIdentity.CreateSalt(), V8CommunicationIdentity.DerivationVersion, Deployment, UserId);
+        string mode = "verified-normal-writer-v1";
+        using var handler = new Stub((request, _) =>
+        {
+            var response = request.Method == HttpMethod.Get
+                ? new HttpResponseMessage(HttpStatusCode.OK) { Content = JsonContent.Create(new { deploymentId = Deployment, userId = UserId, enrollment }) }
+                : new HttpResponseMessage(HttpStatusCode.NoContent);
+            if (request.Method == HttpMethod.Head) response.Headers.Add("X-CistaNAS-V8-Owner-Capability", "owner-volumes-v1");
+            else Assert.Equal(HttpMethod.Get, request.Method);
+            response.Headers.CacheControl = new() { NoStore = true };
+            response.Headers.Add("X-CistaNAS-V8-Owner-Mode", mode);
+            return Task.FromResult(response);
+        });
+        using var client = new CistaNasV8SigningIdentityClient(Origin, Token, handler);
+        var own = Assert.IsType<V8OwnSigningIdentity>(await client.GetOwnAsync());
+        Assert.True(client.IsVerifiedNormalWriterSession);
+        Assert.False(client.IsNumericLoopbackSession);
+        Assert.False(client.CanUseResolvedWriterTransport(false));
+        Assert.True(client.CanUseResolvedWriterTransport(true));
+        var bound = client.BindOwnerVolumes(own, Deployment, new V8SlotSignerPin(UserId, enrollment.Card.Fingerprint));
+        await client.ConfirmNormalResolvedWriterModeAsync(bound);
+        Assert.False(await client.IsPrivateVolumeDifferentialAvailableAsync(bound, Guid.NewGuid()));
+        await Assert.ThrowsAsync<NotSupportedException>(() => client.PutOwnAsync(own, enrollment));
+        Assert.Equal(2, handler.Calls);
+        mode = "verified-normal-local-writer-v1";
+        await Assert.ThrowsAsync<InvalidDataException>(() => client.ConfirmNormalResolvedWriterModeAsync(bound));
+        await Assert.ThrowsAsync<InvalidDataException>(() => client.GetOwnAsync());
+        Assert.Equal(3, handler.Calls);
+    }
+
     [Theory]
     [InlineData("future-mode-v99", true)]
     [InlineData("verified-normal-read-only-v1", false)]

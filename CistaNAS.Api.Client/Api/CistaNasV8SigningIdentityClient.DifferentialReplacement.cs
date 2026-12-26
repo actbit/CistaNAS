@@ -25,16 +25,16 @@ public sealed partial class CistaNasV8SigningIdentityClient
         Guid volumeId, CancellationToken ct = default, bool resolvedScope = false)
     {
         var expected = GetExpectedOwnerScope(login, volumeId);
-        if (!IsNumericLoopbackSession) return false;
+        if (!CanUseResolvedWriterTransport(resolvedScope)) return false;
         using var deadline = ReceiverDeadline(ct);
-        string route = resolvedScope ? V8PrivateDifferentialHttp.ResolvedRoute + V8SequentialReplacementHttp.ResolvedVolumePath(
+        string route = resolvedScope ? ResolvedDifferentialWriterRoute + V8SequentialReplacementHttp.ResolvedVolumePath(
             new(expected.DeploymentId, expected.VolumeId, Guid.Empty, expected.KeyEpoch)) : V8PrivateDifferentialHttp.Route;
         using var request = CreateRequest(HttpMethod.Get, route + $"/volume-capability?volume={volumeId:D}");
         using var response = await _http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, deadline.Token);
         if (Missing(response)) return false;
         RequireCapabilityResponse(response);
         var capability = await ReadReceiverJsonAsync<V8PrivateDifferentialVolumeCapability>(response, 4096, deadline.Token);
-        if (capability.Protocol != (resolvedScope ? V8PrivateDifferentialHttp.ResolvedVolumeCapabilityVersion : V8PrivateDifferentialHttp.VolumeCapabilityVersion) || capability.Scope != expected)
+        if (capability.Protocol != (resolvedScope ? ResolvedVolumeWriterProtocol : V8PrivateDifferentialHttp.VolumeCapabilityVersion) || capability.Scope != expected)
             throw new InvalidDataException("The private differential volume capability does not match the selected owner volume.");
         return true;
     }
@@ -43,12 +43,12 @@ public sealed partial class CistaNasV8SigningIdentityClient
         V8OwnerVolumesSession login, Guid volumeId, CancellationToken ct = default, V8FileDekContext? fileScope = null, bool resolvedScope = false)
     {
         var expected = GetExpectedOwnerScope(login, volumeId);
-        if (!IsNumericLoopbackSession) return null;
+        if (!CanUseResolvedWriterTransport(resolvedScope)) return null;
         if (fileScope is not null && (fileScope.DeploymentId != expected.DeploymentId || fileScope.VolumeId != expected.VolumeId
             || fileScope.KeyEpoch != expected.KeyEpoch || fileScope.FileId == Guid.Empty))
             throw new ArgumentException("The scoped differential file is outside the verified owner volume.");
         if (resolvedScope && fileScope is null) throw new ArgumentException("A resolved differential hint requires the exact file.");
-        string route = resolvedScope ? V8PrivateDifferentialHttp.ResolvedRoute : V8PrivateDifferentialHttp.Route;
+        string route = resolvedScope ? ResolvedDifferentialWriterRoute : V8PrivateDifferentialHttp.Route;
         string prefix = resolvedScope ? V8PrivateDifferentialHttp.ResolvedFilePrefix(fileScope!)
             : fileScope is null ? "" : V8PrivateDifferentialHttp.FilePath(fileScope.FileId);
         using var deadline = ReceiverDeadline(ct);
@@ -63,7 +63,7 @@ public sealed partial class CistaNasV8SigningIdentityClient
                 {
                     RequireCapabilityResponse(response);
                     capability = await ReadReceiverJsonAsync<V8PrivateDifferentialCapability>(response, 4096, deadline.Token);
-                    if (capability.Protocol != (resolvedScope ? V8PrivateDifferentialHttp.ResolvedChangedCapabilityVersion : version == 3 ? V8PrivateDifferentialHttp.ChangedCapabilityVersion : V8PrivateDifferentialHttp.CapabilityVersion)
+                    if (capability.Protocol != (resolvedScope ? ResolvedGeometryWriterProtocol : version == 3 ? V8PrivateDifferentialHttp.ChangedCapabilityVersion : V8PrivateDifferentialHttp.CapabilityVersion)
                         || version == 3 && (capability.MaxChangedChunks is < 1 or > V8DeltaSavePreparation.MaxSupportedChangedChunks)
                         || version == 2 && capability.MaxChangedChunks != 0)
                         throw new InvalidDataException("Unknown private differential capability.");
@@ -91,7 +91,7 @@ public sealed partial class CistaNasV8SigningIdentityClient
             || file.KeyEpoch != expected.KeyEpoch || file.FileId == Guid.Empty || fileScope is not null && file != fileScope)
             throw new InvalidDataException("The private differential hint does not match the selected owner volume.");
         return new(capability.Protocol, target, capability.MaxPlainLength, capability.MaxOverlayCandidates,
-            capability.Protocol is V8PrivateDifferentialHttp.ChangedCapabilityVersion or V8PrivateDifferentialHttp.ResolvedChangedCapabilityVersion ? capability.MaxChangedChunks : V8DeltaSavePreparation.DefaultChangedChunks,
+            capability.Protocol is V8PrivateDifferentialHttp.ChangedCapabilityVersion or V8PrivateDifferentialHttp.ResolvedChangedCapabilityVersion or V8PrivateDifferentialHttp.NormalResolvedChangedCapabilityVersion ? capability.MaxChangedChunks : V8DeltaSavePreparation.DefaultChangedChunks,
             FileScoped: fileScope is not null, ResolvedScope: resolvedScope);
     }
 
@@ -146,7 +146,7 @@ public sealed partial class CistaNasV8SigningIdentityClient
                 finally { CryptographicOperations.ZeroMemory(json); }
             }, maxLength: capability.MaxPlainLength, maxChangedChunks: capability.MaxChangedChunks);
         if (intent.Target != target) throw new InvalidDataException("Wrong prepared differential target.");
-        return await ConfirmPrivateDifferentialAsync(login, intent, prefix + "/draft/final-compact", linked.Token, compact: true, bindDigest: capability.Protocol is V8PrivateDifferentialHttp.CapabilityVersion or V8PrivateDifferentialHttp.ChangedCapabilityVersion or V8PrivateDifferentialHttp.ResolvedChangedCapabilityVersion, resolvedScope: resolvedScope);
+        return await ConfirmPrivateDifferentialAsync(login, intent, prefix + "/draft/final-compact", linked.Token, compact: true, bindDigest: capability.Protocol is V8PrivateDifferentialHttp.CapabilityVersion or V8PrivateDifferentialHttp.ChangedCapabilityVersion or V8PrivateDifferentialHttp.ResolvedChangedCapabilityVersion or V8PrivateDifferentialHttp.NormalResolvedChangedCapabilityVersion, resolvedScope: resolvedScope);
     }
 
     // Only the ordinary independently verified namespace entry is accepted
@@ -158,7 +158,7 @@ public sealed partial class CistaNasV8SigningIdentityClient
     {
         RequireOwnerVolumesSession(login);
         ArgumentNullException.ThrowIfNull(entry);
-        if (!IsNumericLoopbackSession || !loginLifetime.CanBeCanceled || groupKey is not { Length: 32 }
+        if (!CanUseResolvedWriterTransport(resolvedScope) || !loginLifetime.CanBeCanceled || groupKey is not { Length: 32 }
             || entry.FileScope is not { File: { } file } expected || entry.AuthenticatedName is null
             || entry.VerifiedMetadata is not { Length: > 0 and <= V8SignedMetadataLimit } metadata
             || expected.ContentGeneration is < 2 or >= V8DeltaSavePreparation.MaxGeneration
@@ -181,7 +181,7 @@ public sealed partial class CistaNasV8SigningIdentityClient
         ValidatePinnedBodyLengths(layout, chunks);
         if (resolvedScope && !fileScoped) throw new ArgumentException("A resolved baseline requires an exact file.");
         using var hintRequest = CreateRequest(HttpMethod.Get,
-            (resolvedScope ? V8PrivateDifferentialHttp.ResolvedRoute + V8PrivateDifferentialHttp.ResolvedFilePrefix(file)
+            (resolvedScope ? ResolvedDifferentialWriterRoute + V8PrivateDifferentialHttp.ResolvedFilePrefix(file)
                 : V8PrivateDifferentialHttp.Route + (fileScoped ? V8PrivateDifferentialHttp.FilePath(file.FileId) : "")) + $"/baseline/{expected.ContentGeneration}");
         using var hintResponse = await _http.SendAsync(hintRequest, HttpCompletionOption.ResponseHeadersRead, deadline.Token);
         if (hintResponse.StatusCode != HttpStatusCode.OK || hintResponse.Headers.CacheControl?.NoStore != true)
@@ -203,7 +203,7 @@ public sealed partial class CistaNasV8SigningIdentityClient
         ArgumentNullException.ThrowIfNull(draft);
         var intent = draft.Intent;
         var expected = GetExpectedOwnerScope(login, intent.Target.File.VolumeId);
-        if (!IsNumericLoopbackSession || !loginLifetime.CanBeCanceled
+        if (!IsNumericLoopbackSession || IsVerifiedNormalWriterSession || !loginLifetime.CanBeCanceled
             || intent.Target.File.FileId == Guid.Empty || intent.Target.File.DeploymentId != expected.DeploymentId
             || intent.Target.File.KeyEpoch != expected.KeyEpoch
             || intent.OwnerProof.OwnerId != login.OwnerId
@@ -271,7 +271,7 @@ public sealed partial class CistaNasV8SigningIdentityClient
         {
             token.ThrowIfCancellationRequested();
             RequireOwnerVolumesSession(login);
-            using var request = CreateRequest(HttpMethod.Post, (resolvedScope ? V8PrivateDifferentialHttp.ResolvedRoute : V8PrivateDifferentialHttp.Route) + path);
+            using var request = CreateRequest(HttpMethod.Post, (resolvedScope ? ResolvedDifferentialWriterRoute : V8PrivateDifferentialHttp.Route) + path);
             request.Content = new ReadOnlyMemoryContent(payload);
             request.Content.Headers.ContentType = new(contentType);
             if (ciphertextHash is not null) request.Headers.Add(V8PrivateDifferentialHttp.HashHeader, ciphertextHash);

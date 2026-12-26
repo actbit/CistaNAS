@@ -38,12 +38,17 @@ internal sealed class V8FuseVerifiedOwnerMount(
             || knownLengthTarget.File.KeyEpoch != volume.Scope.KeyEpoch)
             || knownLengthTarget is null && !allowVolumeDifferentialReplacement && (allocateKnownLengthOperation is not null || allowBoundedRandomReplacement)
             || allowPrivateDifferentialReplacement && (!allowBoundedRandomReplacement || !allowVolumeDifferentialReplacement && knownLengthTarget?.ContentGeneration < 3)
-            || allowVolumeDifferentialReplacement && (knownLengthTarget is not null || readOnly || !client.IsNumericLoopbackSession || !allowPrivateDifferentialReplacement))
+            || allowVolumeDifferentialReplacement && (knownLengthTarget is not null || readOnly || !client.CanUseResolvedWriterTransport(resolvedStreams) || !allowPrivateDifferentialReplacement))
             throw new ArgumentException("The exact private loopback next generation is required.");
         if (client.IsVerifiedNormalReadOnlySession)
         {
             if (!readOnly) throw new NotSupportedException("The verified normal V8 profile does not permit writes.");
             await client.ConfirmNormalReadModeAsync(owner, ct);
+        }
+        if (client.IsVerifiedNormalWriterSession && !readOnly)
+        {
+            if (!resolvedStreams) throw new NotSupportedException("Normal V8 writes require the distinct resolved transport.");
+            await client.ConfirmNormalResolvedWriterModeAsync(owner, ct);
         }
         var mount = new DirectoryInfo(mountPoint);
         if (!mount.Exists || mount.LinkTarget is not null || mount.EnumerateFileSystemInfos().Any()
@@ -52,9 +57,9 @@ internal sealed class V8FuseVerifiedOwnerMount(
             throw new ArgumentException("Mount point must be an empty private directory.", nameof(mountPoint));
         using var starting = CancellationTokenSource.CreateLinkedTokenSource(ct, loginLifetime);
         starting.Token.ThrowIfCancellationRequested();
-        if (resolvedStreams && (readOnly || !allowVolumeDifferentialReplacement || !client.IsNumericLoopbackSession))
+        if (resolvedStreams && (readOnly || !allowVolumeDifferentialReplacement || !client.CanUseResolvedWriterTransport(resolvedStreams)))
             throw new ArgumentException("Resolved streams require the explicit mutable private volume.");
-        if (allowInitialOverlayCreate && (readOnly || !client.IsNumericLoopbackSession
+        if (allowInitialOverlayCreate && (readOnly || !client.CanUseResolvedWriterTransport(resolvedStreams)
             || !(allowRootCreate || allowRootChildCreate || allowDeeperFileCreate || allowNestedFileCreate)))
             throw new ArgumentException("The initial overlay writer requires explicit private file creation.");
         if (readOnly && (allowRootCreate || allowRootMkdir || allowRootRenameWithoutReplacement || allowRootUnlink

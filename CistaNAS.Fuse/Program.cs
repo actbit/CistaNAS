@@ -13,7 +13,7 @@ internal static class Program
 {
     private const string Usage = "Usage: cistanas-fuse [--direct-io | --read-write | --ordinary-read-write] <server-url> <username> <volume> <empty-mount-directory>";
 
-    private const string V8Usage = "Usage: cistanas-fuse --v8-owner | --v8-owner-read-write | --v8-owner-loopback-hostname | --v8-owner-normal-read-only <https-origin> <username> <deployment-guid> <volume-guid> <owner-fingerprint> <empty-private-mount-directory>";
+    private const string V8Usage = "Usage: cistanas-fuse --v8-owner | --v8-owner-read-write | --v8-owner-loopback-hostname | --v8-owner-normal-read-only | --v8-owner-normal-read-write <https-origin> <username> <deployment-guid> <volume-guid> <owner-fingerprint> <empty-private-mount-directory>";
 
     public static async Task<int> Main(string[] args)
     {
@@ -21,7 +21,7 @@ internal static class Program
         {
             Console.WriteLine(Usage);
             Console.WriteLine(V8Usage);
-            Console.WriteLine("V8 owner mode is explicit, HTTPS loopback only and read-only unless requested; bounded existing-file writes require server support.");
+            Console.WriteLine("V8 owner modes are explicit. Private modes are HTTPS loopback only; normal modes require the matching authenticated server capability.");
             Console.WriteLine("Linux FUSE3; read-only by default. Passwords are prompted without echo.");
             Console.WriteLine("--direct-io bypasses the Linux page cache but may prevent shared mmap.");
             Console.WriteLine("--read-write enables private E2EE file writes with direct I/O.");
@@ -30,7 +30,7 @@ internal static class Program
             return 0;
         }
 
-        bool v8 = args.Length > 0 && args[0] is "--v8-owner" or "--v8-owner-read-write" or "--v8-owner-loopback-hostname" or "--v8-owner-normal-read-only";
+        bool v8 = args.Length > 0 && args[0] is "--v8-owner" or "--v8-owner-read-write" or "--v8-owner-loopback-hostname" or "--v8-owner-normal-read-only" or "--v8-owner-normal-read-write";
         bool directIo = args is ["--direct-io", _, _, _, _];
         bool readWrite = args is ["--read-write", _, _, _, _];
         bool ordinaryWrite = args is ["--ordinary-read-write", _, _, _, _];
@@ -121,7 +121,8 @@ internal static class Program
             throw new ArgumentException(V8Usage);
         bool namedLoopback = args[0] == "--v8-owner-loopback-hostname";
         bool normalReadOnly = args[0] == "--v8-owner-normal-read-only";
-        if (normalReadOnly) V8LoopbackOwnerFuseMount.ValidateNormalReadOrigin(origin);
+        bool normalWrite = args[0] == "--v8-owner-normal-read-write";
+        if (normalReadOnly || normalWrite) V8LoopbackOwnerFuseMount.ValidateNormalReadOrigin(origin);
         else V8LoopbackOwnerFuseMount.ValidateOrigin(origin, namedLoopback);
         if (!Path.IsPathFullyQualified(args[6])) throw new ArgumentException("The V8 mount directory must be absolute.");
         string path = Path.GetFullPath(args[6]);
@@ -131,7 +132,7 @@ internal static class Program
             & (UnixFileMode.GroupRead | UnixFileMode.GroupWrite | UnixFileMode.GroupExecute
                 | UnixFileMode.OtherRead | UnixFileMode.OtherWrite | UnixFileMode.OtherExecute)) != 0)
             throw new ArgumentException("A private, empty, non-symlink V8 mount directory is required.");
-        bool writable = args[0] == "--v8-owner-read-write";
+        bool writable = args[0] == "--v8-owner-read-write" || normalWrite;
         using var http = new HttpClient(namedLoopback ? V8LoopbackOwnerFuseMount.CreateLoopbackHostnameHandler(origin)
             : new HttpClientHandler { AllowAutoRedirect = false, UseCookies = false, UseProxy = false })
         {
@@ -144,7 +145,7 @@ internal static class Program
         ConfigureV8LinuxFuseRuntime();
         await V8LoopbackOwnerFuseMount.RunAsync(origin, token, deployment, volume, args[5], path, writable,
             ct => PromptBytes("V8 volume password: ", ct),
-            writable ? ct => PromptBytes("V8 communication password: ", ct) : null, useLoopbackHostname: namedLoopback, useNormalReadOnly: normalReadOnly);
+            writable ? ct => PromptBytes("V8 communication password: ", ct) : null, useLoopbackHostname: namedLoopback, useNormalReadOnly: normalReadOnly, useNormalResolvedWriter: normalWrite);
         return 0;
     }
 

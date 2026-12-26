@@ -14,10 +14,12 @@ public static class V8LoopbackOwnerFuseMount
         string independentlyConfirmedOwnerFingerprint, string privateEmptyMountPoint, bool writable,
         Func<CancellationToken, ValueTask<byte[]>> readOwnedVolumePassword,
         Func<CancellationToken, ValueTask<byte[]>>? readOwnedCommunicationPassword = null,
-        bool useLoopbackHostname = false, bool useNormalReadOnly = false)
+        bool useLoopbackHostname = false, bool useNormalReadOnly = false, bool useNormalResolvedWriter = false)
     {
-        if (useNormalReadOnly) ValidateNormalReadOrigin(origin);
+        if (useNormalReadOnly || useNormalResolvedWriter) ValidateNormalReadOrigin(origin);
         else ValidateOrigin(origin, useLoopbackHostname);
+        if (useNormalResolvedWriter && (!writable || useNormalReadOnly || useLoopbackHostname))
+            throw new ArgumentException("The normal resolved writer requires its explicit writable HTTPS mode.");
         if (useNormalReadOnly && (writable || useLoopbackHostname)) throw new ArgumentException("Normal V8 read mode is explicitly read-only.");
         if (useLoopbackHostname && writable)
             throw new ArgumentException("The loopback hostname mode is read-only.");
@@ -36,17 +38,20 @@ public static class V8LoopbackOwnerFuseMount
         var pin = new V8SlotSignerPin(own.UserId, independentlyConfirmedOwnerFingerprint.ToUpperInvariant());
         var owner = client.BindOwnerVolumes(own, deploymentId, pin);
         if (useNormalReadOnly) await client.ConfirmNormalReadModeAsync(owner, login.Token);
+        if (useNormalResolvedWriter) await client.ConfirmNormalResolvedWriterModeAsync(owner, login.Token);
+        if (client.IsVerifiedNormalWriterSession && writable && !useNormalResolvedWriter)
+            throw new NotSupportedException("Select the explicit normal resolved writer mode, not the private mount.");
         var card = own.Enrollment?.Card ?? throw new NotSupportedException("The V8 owner is not enrolled.");
         var volume = await client.ReadOwnOwnerVolumeAsync(owner, volumeId, login.Token)
             ?? throw new NotSupportedException("The exact V8 owner volume is unavailable.");
         // Only an explicitly writable numeric-loopback mount probes the
         // configured private volume or exact-file writer. The mount verifies
         // each signed namespace/previous generation; read-only never probes it.
-        bool resolved = writable && client.IsVerifiedNormalLocalWriterSession;
+        bool resolved = writable && (client.IsVerifiedNormalLocalWriterSession || useNormalResolvedWriter);
         if (resolved && !await client.IsOwnerVolumeManagementAvailableAsync(own, login.Token))
-            throw new InvalidDataException("The verified local writer capability is unavailable.");
+            throw new InvalidDataException("The verified writer capability is unavailable.");
         bool volumeDifferential = writable && await client.IsPrivateVolumeDifferentialAvailableAsync(owner, volumeId, login.Token, resolvedScope: resolved);
-        if (resolved && !volumeDifferential) throw new NotSupportedException("The resolved local writer is unavailable; no private fallback is permitted.");
+        if (resolved && !volumeDifferential) throw new NotSupportedException("The resolved writer is unavailable; no private fallback is permitted.");
         var differentialTarget = writable && !volumeDifferential
             ? await client.ReadPrivateDifferentialCapabilityAsync(owner, volumeId, login.Token) : null;
         var knownLengthTarget = differentialTarget ?? (writable && !volumeDifferential
