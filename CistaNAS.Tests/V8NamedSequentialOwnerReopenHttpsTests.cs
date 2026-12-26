@@ -218,7 +218,7 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
         Guid deployment = Guid.NewGuid(), volume = Guid.NewGuid(), slot = Guid.NewGuid();
         var root = Directory.CreateTempSubdirectory("qa-named-sequential-receiver-");
         string fixtureCa = Path.Combine(root.FullName, "private-cli-fixture-ca.pem");
-        using var cert = standaloneCli || (normalReadProgram && native) ? CreateStandaloneCliCertificate(fixtureCa) : CreateHttpsCertificate();
+        using var cert = standaloneCli || ((normalReadProgram || normalLocalWriterProgram) && native) ? CreateStandaloneCliCertificate(fixtureCa) : CreateHttpsCertificate();
         using var login = new CancellationTokenSource();
         byte[] jwtKey = RandomNumberGenerator.GetBytes(32), phrase = "synthetic sequential owner"u8.ToArray(),
             receiverPhrase = "synthetic sequential receiver"u8.ToArray(),
@@ -2196,7 +2196,7 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
             if (localWriterClaim)
                 await VerifyLocalWriterAdmissionAsync(pair, finalCut, otherResolvedVolume, otherPin!);
             if (normalLocalWriterProgram)
-                await VerifyNormalLocalWriterAsync(pair, finalTarget, finalCut, otherResolvedVolume, otherPin!, overlayOracle!);
+                await VerifyNormalLocalWriterAsync(pair, finalTarget, finalCut, otherResolvedVolume, otherPin!, otherEnrollment!.Card, otherLogin, overlayOracle!);
             await using var restored = BuildHttps(restoredDatabase: Path.Combine(work, V8QuiescedLocalPair.DatabaseFile),
                 restoredReadObjects: new LocalStorageProvider(Path.Combine(work, V8QuiescedLocalPair.ObjectsDirectory), enableImmutableCreate: true));
             await restored.StartAsync();
@@ -2272,7 +2272,7 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
             }
             finally { CryptographicOperations.ZeroMemory(ownerGroup); }
             async Task VerifyNormalLocalWriterAsync(string sourcePair, V8PinnedReadScope prior, long revision,
-                Guid otherVolume, V8SlotSignerPin otherOwnerPin, byte[] initial)
+                Guid otherVolume, V8SlotSignerPin otherOwnerPin, V8ContactIdentityCard secondCard, string secondLogin, byte[] initial)
             {
                 string web = Environment.GetEnvironmentVariable("CISTANAS_QA_V8_PROGRAM_DLL")!;
                 Assert.True(Path.IsPathFullyQualified(web) && File.Exists(web));
@@ -2437,6 +2437,28 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                 await V8QuiescedLocalPair.CopyManyAsync(Path.Combine(working, V8QuiescedLocalPair.DatabaseFile),
                     Path.Combine(working, V8QuiescedLocalPair.ObjectsDirectory), independent, cuts, deadline.Token, budget);
                 Console.WriteLine("V8_NORMAL_LOCAL_WRITER_GRACEFUL_RESTART_INDEPENDENT_G4_PAIR");
+                string independentWork = Path.Combine(root.FullName, "stock-writer-g4-independent-read-work");
+                await V8QuiescedLocalPair.CopyManyAsync(Path.Combine(independent, V8QuiescedLocalPair.DatabaseFile),
+                    Path.Combine(independent, V8QuiescedLocalPair.ObjectsDirectory), independentWork, cuts, deadline.Token, budget);
+                // A detached copy may retain the historical closed DB claim;
+                // it must never activate an ordinary writer. Only the explicit
+                // independently verified read profile can serve this copy.
+                Assert.False(File.Exists(Path.Combine(independent, V8LocalWriterAdmission.RoleMarker)));
+                Assert.False(File.Exists(Path.Combine(independentWork, V8LocalWriterAdmission.RoleMarker)));
+                var wrongRead = new CistaNasOptions { DataRoot = independentWork,
+                    Database = new DatabaseOptions { Provider = "sqlite", ConnectionString = Path.Combine(independentWork, V8QuiescedLocalPair.DatabaseFile) } };
+                wrongRead.Storage.Provider = "local"; wrongRead.Storage.EnableImmutableCreate = true; wrongRead.Backup.Enabled = false;
+                wrongRead.V8.DeploymentId = deployment; wrongRead.V8.NormalReadServing.Enabled = true;
+                wrongRead.V8.NormalReadServing.SourcePairDirectory = working;
+                foreach (var c in cuts) wrongRead.V8.NormalReadServing.Volumes.Add(new V8NormalReadVolumeCut
+                { VolumeId = c.Expected.VolumeId, Epoch = c.Expected.KeyEpoch, CatalogRevision = c.Expected.CatalogRevision,
+                    OwnerId = c.IndependentlyPinnedOwner.UserId, OwnerFingerprint = c.IndependentlyPinnedOwner.Fingerprint });
+                await Assert.ThrowsAsync<InvalidOperationException>(() => V8NormalReadAdmission.TryPrepareAsync(
+                    new Microsoft.Extensions.Configuration.ConfigurationBuilder().Build(), wrongRead, deadline.Token));
+                Assert.False(File.Exists(Path.Combine(independentWork, V8NormalReadAdmission.Marker)));
+                await VerifyNormalProgramAsync(independent, independentWork, next, revision + 1, otherVolume, otherOwnerPin,
+                    secondCard, secondLogin, changed);
+                Console.WriteLine($"V8_NORMAL_LOCAL_WRITER_INDEPENDENT_STOCK_READ_G4_SHA {Convert.ToHexString(digest)} BYTES={changed.Length}");
             }
 
             async Task VerifyLocalWriterAdmissionAsync(string sourcePair, long revision, Guid otherVolume, V8SlotSignerPin secondPin)
@@ -2640,7 +2662,7 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                             Assert.Equal(V8NormalReadAdmission.OwnerMode, Assert.Single(signing.Headers.GetValues("X-CistaNAS-V8-Owner-Mode")));
                             using var blocked = await http.PutAsJsonAsync($"/api/v8/owner/volumes/{Guid.NewGuid():D}", new { }, deadline.Token);
                             Assert.True(blocked.StatusCode is HttpStatusCode.NotFound or HttpStatusCode.MethodNotAllowed);
-                            using var blockedProof = await http.PutAsJsonAsync($"/api/v8/owner/volumes/{volume:D}/files/{main.File.FileId:D}/owner-proof?epoch=1&generation=3", new { }, deadline.Token);
+                            using var blockedProof = await http.PutAsJsonAsync($"/api/v8/owner/volumes/{volume:D}/files/{main.File.FileId:D}/owner-proof?epoch=1&generation={main.ContentGeneration}", new { }, deadline.Token);
                             Assert.True(blockedProof.StatusCode is HttpStatusCode.NotFound or HttpStatusCode.MethodNotAllowed);
                         }
                         using var normalOwner = new CistaNasV8SigningIdentityClient(origin, ownerToken!, TrustLoopback());

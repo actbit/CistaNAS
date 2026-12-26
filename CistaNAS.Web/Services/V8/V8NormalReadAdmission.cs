@@ -48,6 +48,11 @@ internal sealed class V8NormalReadAdmission(FileStream lease, Guid deploymentId,
             TimeSpan.FromSeconds(mode.VerificationTimeoutSeconds));
         string source = RequireDirectory(mode.SourcePairDirectory);
         string work = RequireDirectory(options.DataRoot);
+        // A detached verified database copy can retain historical admission
+        // metadata. Neither the retained source nor working read copy may be
+        // the actual marked writer root or carry its storage admission marker.
+        V8LocalWriterAdmission.RefuseWriterRootMarker(source);
+        V8LocalWriterAdmission.RefuseWriterRootMarker(work);
         if (Within(source, work) || Within(work, source)
             || File.Exists(Path.Combine(source, Marker)) || File.Exists(Path.Combine(source, V8QuiescedLocalPair.DedicatedWorkMarker))
             || File.Exists(Path.Combine(work, V8QuiescedLocalPair.DedicatedWorkMarker)))

@@ -198,10 +198,10 @@ internal static class V8LocalWriterAdmission
     // An old schema without the admission table is not a prepared V8 writer.
     internal static void RefuseOrdinaryStartup(CistaNasOptions options)
     {
-        RefuseMarker(options.DataRoot);
+        RefuseWriterRootMarker(options.DataRoot);
         if (!string.Equals(options.Database.Provider, "sqlite", StringComparison.OrdinalIgnoreCase)) return;
         string path = Path.GetFullPath(options.Database.ConnectionString ?? Path.Combine(options.DataRoot, "cista.db"));
-        RefuseMarker(Path.GetDirectoryName(path)!);
+        RefuseWriterRootMarker(Path.GetDirectoryName(path)!);
         if (!File.Exists(path)) return;
         using var connection = new SqliteConnection(ConnectionString(path, readOnly: true));
         connection.Open();
@@ -213,7 +213,7 @@ internal static class V8LocalWriterAdmission
             throw new InvalidOperationException("An existing durable V8 writer claim requires explicit writer admission or verified recovery.");
     }
 
-    private static void RefuseMarker(string root)
+    internal static void RefuseWriterRootMarker(string root)
     {
         string marker = Path.Combine(Path.GetFullPath(root), RoleMarker);
         V8NormalReadAdmission.RejectLink(marker);
@@ -224,7 +224,7 @@ internal static class V8LocalWriterAdmission
     }
     private static void RefuseExistingRole(string root)
     {
-        RefuseMarker(root);
+        RefuseWriterRootMarker(root);
         foreach (string name in new[] { V8NormalReadAdmission.Marker, V8QuiescedLocalPair.DedicatedWorkMarker })
         {
             string path = Path.Combine(root, name);

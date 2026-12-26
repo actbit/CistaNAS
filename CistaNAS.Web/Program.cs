@@ -93,7 +93,10 @@ if (canonicalServing)
 // A prepared durable writer is never activated by ordinary startup. Only
 // the explicitly qualified isolated local writer profile can acquire it.
 var normalWriter = await V8NormalLocalWriteServing.TryPrepareAsync(builder.Configuration, cista);
-if (normalWriter is null) V8LocalWriterAdmission.RefuseOrdinaryStartup(cista);
+// Explicit verified read serving may consume a detached backup copy with a
+// historical writer DB record, never the actual marked writer root. All other
+// ordinary profiles still refuse either durable marker or DB record.
+if (normalWriter is null && !cista.V8.NormalReadServing.Enabled) V8LocalWriterAdmission.RefuseOrdinaryStartup(cista);
 await using var normalRead = normalWriter is null ? await V8NormalReadAdmission.TryPrepareAsync(builder.Configuration, cista) : null;
 await using var pairedOwner = normalWriter is null && normalRead is null
     ? await V8DedicatedOwnerPair.TryPrepareAsync(builder.Configuration, cista) : null;
