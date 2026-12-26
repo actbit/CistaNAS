@@ -65,6 +65,7 @@ public sealed partial class V8OwnerVolumesViewModel : SessionViewModelBase
                 Available = available;
                 IsReadOnly = scope.Client.IsVerifiedNormalReadOnlySession;
                 IsControlReadOnly = scope.Client.IsNormalControlPlaneReadOnly;
+                IsNormalWriter = scope.Client.IsVerifiedNormalWriterSession || scope.Client.IsVerifiedNormalLocalWriterSession;
                 _identity = available ? identity : null;
                 if (!available) Status = "この接続先では所有ボリュームを操作できません。";
             });
@@ -213,6 +214,8 @@ public sealed partial class V8OwnerVolumesViewModel : SessionViewModelBase
     private void Reset()
     {
         ResetFileSave();
+        ResetNamespaceDraft();
+        IsNormalWriter = false;
         ResetShare();
         FilePassword = FileStatus = "";
         _identity = null;

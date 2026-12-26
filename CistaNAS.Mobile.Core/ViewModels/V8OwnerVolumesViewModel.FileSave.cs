@@ -52,13 +52,15 @@ public sealed partial class V8OwnerVolumesViewModel
         SelectedExistingFile = null;
         ExistingFiles.Clear();
         HasExistingFiles = false;
+        SelectedNamespaceEntry = null;
+        NamespaceEntries.Clear();
     }
 
     private bool _admittedFile;
     private int _nextFileChunk;
     private bool _commitAttempted;
     [ObservableProperty] private string _fileSigningPassword = "";
-    public bool CanPrepareFile => !HasFileDraft;
+    public bool CanPrepareFile => !HasFileDraft && !HasNamespaceDraft;
     [ObservableProperty] private string _filePassword = "";
     [ObservableProperty] private string _filePrepared = "";
     [ObservableProperty] private string _fileStatus = "";
@@ -86,7 +88,7 @@ public sealed partial class V8OwnerVolumesViewModel
     [RelayCommand]
     private Task ListExistingFilesAsync(CancellationToken ct) => Operate(ct, async (scope, op, stop) =>
     {
-        if (_owner is not { } owner || SelectedId is not { } volumeId || HasFileDraft) return;
+        if (_owner is not { } owner || SelectedId is not { } volumeId || !CanPrepareFile) return;
         ClearExistingFiles();
         byte[] password = [];
         string entered = FilePassword;
@@ -106,6 +108,10 @@ public sealed partial class V8OwnerVolumesViewModel
                 foreach (var entry in names?.Entries ?? [])
                     if (entry is { FileScope: { } file, VerifiedMetadata: not null })
                         ExistingFiles.Add(new(entry.RelativePath, file, names!.CatalogRevision));
+                if (IsNormalWriter && names is not null)
+                    foreach (var entry in names.Entries)
+                        if (entry.AuthenticatedName?.Mutation is { } mutation)
+                            NamespaceEntries.Add(new(entry.RelativePath, mutation.NodeId, mutation.NodeRevision, entry.FileScope, names.CatalogRevision));
                 HasExistingFiles = ExistingFiles.Count > 0;
                 FileStatus = HasExistingFiles ? (IsReadOnly ? "ファイルを選んで閲覧してください。" : "ファイルを選んで閲覧するか、置換を準備してください。")
                     : "照合できるファイルはありません。";

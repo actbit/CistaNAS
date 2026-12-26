@@ -26,6 +26,14 @@
                      MaxLength="1024" Watermark="V8 通信用パスワード（署名用）"/>
             <Button IsVisible="{Binding !IsReadOnly}" Content="ファイルを選択して準備" Click="PrepareFileClick"/>
             <Button Content="署名付きファイル一覧を表示" Command="{Binding ListExistingFilesCommand}"/>
+            <StackPanel IsVisible="{Binding IsNormalWriter}" Spacing="6">
+              <TextBlock Text="ファイル・フォルダー操作" FontWeight="Bold"/>
+              <ListBox x:Name="OwnerNamespaceList" ItemsSource="{Binding NamespaceEntries}" SelectedItem="{Binding SelectedNamespaceEntry}" Height="150"/>
+              <TextBox x:Name="OwnerNamespaceDestination" Text="{Binding NamespaceDestination}" PlaceholderText="新しい名前または相対パス (例: 写真/旅行)" MaxLength="1024"/>
+              <Button Content="フォルダー作成を準備" Command="{Binding PrepareDirectoryCommand}"/>
+              <Button Content="選択項目の移動・名前変更を準備" Command="{Binding PrepareMoveCommand}"/>
+              <Button Content="選択項目の削除を準備（空フォルダーのみ）" Command="{Binding PrepareRemoveCommand}"/>
+            </StackPanel>
             <StackPanel IsVisible="{Binding HasExistingFiles}" Spacing="8">
               <ListBox x:Name="OwnerExistingFileList" ItemsSource="{Binding ExistingFiles}" SelectedItem="{Binding SelectedExistingFile}" Height="120"/>
               <TextBox Text="{Binding OwnerPreviewPassword}" PasswordChar="*" IsUndoEnabled="False" MaxLength="1024"
@@ -46,6 +54,11 @@
           </StackPanel>
           <TextBlock Text="{Binding FilePrepared}" TextWrapping="Wrap"/>
           <Button Content="確認してファイルを保存・再試行" IsVisible="{Binding HasFileDraft}" Command="{Binding SaveFileCommand}"/>
+          <StackPanel IsVisible="{Binding HasNamespaceDraft}" Spacing="6">
+            <TextBlock Text="{Binding NamespacePrepared}" TextWrapping="Wrap"/>
+            <Button Content="確認して操作・同じ操作を再確認" Command="{Binding ConfirmNamespaceCommand}"/>
+            <Button IsVisible="{Binding CanCancelNamespace}" Content="未送信の操作を取り消す" Command="{Binding CancelNamespaceCommand}"/>
+          </StackPanel>
           <TextBlock Text="{Binding FileStatus}" TextWrapping="Wrap"/>
           <StackPanel IsVisible="{Binding !IsControlReadOnly}" Spacing="8">
           <TextBlock Text="選択したボリュームを共有" FontWeight="Bold"/>
