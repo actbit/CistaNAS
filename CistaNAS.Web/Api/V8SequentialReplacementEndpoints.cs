@@ -89,11 +89,28 @@ internal static class V8SequentialReplacementEndpoints
             volumeScoped: true, initialContinuation: true, resolved: true);
     }
 
-    private static void MapCore(IEndpointRouteBuilder app, V8PinnedReadScope configured, V8SlotSignerPin? pin,
-        Func<AppDbContext> open, IStorageProvider objects, bool explicitlyEnabled, bool named, bool enableSecondNamedReplacement = false,
-        V8SequentialWriterDrain? writerDrain = null, bool enableBoundedNamedHistory = false, V8SequentialWriteLimits? writeLimits = null, bool volumeScoped = false, bool initialNamed = false, bool initialContinuation = false, V8InitialOverlayWriteLimits? initialOverlayLimits = null, bool resolved = false)
+    // Candidate normal wire: only a caller with an admitted writer lifecycle
+    // may explicitly map these routes. Not registered by stock Program yet.
+    internal static void MapNormalResolvedSequentialStreams(this IEndpointRouteBuilder app, Guid deploymentId,
+        Func<AppDbContext> open, IStorageProvider objects, bool explicitlyEnabled, V8SequentialWriterDrain writerDrain,
+        V8SequentialWriteLimits? writeLimits = null, V8InitialOverlayWriteLimits? initialOverlayLimits = null)
     {
         if (!explicitlyEnabled) return;
+        ArgumentNullException.ThrowIfNull(writerDrain);
+        MapCore(app, new(new(deploymentId, Guid.Empty, Guid.Empty, 1), 1), null,
+            open, objects, true, named: true, writerDrain: writerDrain, writeLimits: writeLimits,
+            volumeScoped: true, initialNamed: true, initialOverlayLimits: initialOverlayLimits, resolved: true, normalTransport: true);
+        MapCore(app, new(new(deploymentId, Guid.Empty, Guid.Empty, 1), 2), null,
+            open, objects, true, named: true, writerDrain: writerDrain, writeLimits: writeLimits,
+            volumeScoped: true, initialContinuation: true, resolved: true, normalTransport: true);
+    }
+
+    private static void MapCore(IEndpointRouteBuilder app, V8PinnedReadScope configured, V8SlotSignerPin? pin,
+        Func<AppDbContext> open, IStorageProvider objects, bool explicitlyEnabled, bool named, bool enableSecondNamedReplacement = false,
+        V8SequentialWriterDrain? writerDrain = null, bool enableBoundedNamedHistory = false, V8SequentialWriteLimits? writeLimits = null, bool volumeScoped = false, bool initialNamed = false, bool initialContinuation = false, V8InitialOverlayWriteLimits? initialOverlayLimits = null, bool resolved = false, bool normalTransport = false)
+    {
+        if (!explicitlyEnabled) return;
+        if (normalTransport && !resolved) throw new ArgumentException("Normal transport requires a resolved owner scope.");
         var policy = writeLimits ?? V8SequentialWriteLimits.Default;
         if (initialOverlayLimits is not null && (!initialNamed || initialOverlayLimits.MaxPlainLength > policy.MaxPlainLength
             || initialOverlayLimits.MaxDrafts > policy.MaxStreamedInitialRoots))
@@ -121,17 +138,19 @@ internal static class V8SequentialReplacementEndpoints
         var drain = V8OwnerWriteLifecycle.Bind(app, writerDrain);
         bool volumePath = initialNamed || initialContinuation && volumeScoped;
         var root = app.MapGroup(resolved
-            ? (initialNamed ? V8SequentialReplacementHttp.ResolvedInitialRoute : V8SequentialReplacementHttp.ResolvedContinuationRoute)
+            ? (normalTransport ? (initialNamed ? V8SequentialReplacementHttp.NormalResolvedInitialRoute : V8SequentialReplacementHttp.NormalResolvedContinuationRoute)
+                : (initialNamed ? V8SequentialReplacementHttp.ResolvedInitialRoute : V8SequentialReplacementHttp.ResolvedContinuationRoute))
                 + V8SequentialReplacementHttp.ResolvedVolumeRoutePattern
             : initialNamed ? V8SequentialReplacementHttp.InitialRoute + "/volumes/{volumeId:guid}"
             : volumePath ? V8SequentialReplacementHttp.InitialContinuationRoute + "/volumes/{volumeId:guid}"
             : V8SequentialReplacementHttp.Route)
             .RequireAuthorization(new AuthorizeAttribute { AuthenticationSchemes = JwtBearerDefaults.AuthenticationScheme });
+        if (normalTransport) root.RequireRateLimiting("v8-transfer");
         root.AddEndpointFilter(async (context, next) =>
         {
             HttpContext http = context.HttpContext;
             http.Response.Headers.CacheControl = "no-store";
-            if (!http.Request.IsHttps || !IPAddress.IsLoopback(http.Connection.RemoteIpAddress ?? IPAddress.None))
+            if (!http.Request.IsHttps || !normalTransport && !IPAddress.IsLoopback(http.Connection.RemoteIpAddress ?? IPAddress.None))
                 return Results.NotFound();
             if (resolved)
             {
@@ -187,7 +206,7 @@ internal static class V8SequentialReplacementEndpoints
                     || await db.Set<V8FileDescriptorRecord>().AsNoTracking().AnyAsync(r => r.DeploymentId == target.File.DeploymentId
                         && r.VolumeId == target.File.VolumeId && r.FileId == target.File.FileId, ct))
                     return Results.NotFound();
-                return Results.Ok(new V8PrivateInitialOverlayCapability(resolved ? V8SequentialReplacementHttp.ResolvedInitialOverlayCapabilityVersion : V8InitialOverlayHttp.CapabilityVersion, target,
+                return Results.Ok(new V8PrivateInitialOverlayCapability(normalTransport ? V8SequentialReplacementHttp.NormalResolvedInitialOverlayCapabilityVersion : resolved ? V8SequentialReplacementHttp.ResolvedInitialOverlayCapabilityVersion : V8InitialOverlayHttp.CapabilityVersion, target,
                     overlays.MaxPlainLength, overlays.MaxCandidates));
             });
             api.MapPost("/overlay-begin", async Task<IResult> (HttpContext http, CancellationToken ct) =>
@@ -258,7 +277,7 @@ internal static class V8SequentialReplacementEndpoints
                         Pin(http).UserId).AnyAsync(v => v.KeyEpoch == target.File.KeyEpoch, ct)
                     || await db.Set<V8FileDescriptorRecord>().AsNoTracking().AnyAsync(f => f.DeploymentId == target.File.DeploymentId
                         && f.VolumeId == target.File.VolumeId && f.FileId == target.File.FileId, ct)) return Results.NotFound();
-                return Results.Ok(new V8PrivateSequentialCapability(resolved ? V8SequentialReplacementHttp.ResolvedInitialCapabilityVersion : V8SequentialReplacementHttp.InitialCapabilityVersion,
+                return Results.Ok(new V8PrivateSequentialCapability(normalTransport ? V8SequentialReplacementHttp.NormalResolvedInitialCapabilityVersion : resolved ? V8SequentialReplacementHttp.ResolvedInitialCapabilityVersion : V8SequentialReplacementHttp.InitialCapabilityVersion,
                     target, policy.MaxPlainLength));
             }
             var previous = new V8PinnedReadScope(target.File, target.ContentGeneration - 1);
@@ -276,7 +295,7 @@ internal static class V8SequentialReplacementEndpoints
             }
             else if (await new V8SequentialCommittedReadService(db).DescribeNamedOwnAsync(previous, Pin(http), ct) is null)
                 return Results.NotFound();
-            return Results.Ok(new V8PrivateSequentialCapability(resolved ? V8SequentialReplacementHttp.ResolvedContinuationCapabilityVersion : initialContinuation && volumeScoped
+            return Results.Ok(new V8PrivateSequentialCapability(normalTransport ? V8SequentialReplacementHttp.NormalResolvedContinuationCapabilityVersion : resolved ? V8SequentialReplacementHttp.ResolvedContinuationCapabilityVersion : initialContinuation && volumeScoped
                 ? V8SequentialReplacementHttp.InitialContinuationCapabilityVersion : V8SequentialReplacementHttp.NamedCapabilityVersion,
                 target, policy.MaxPlainLength));
         });

@@ -22,6 +22,16 @@ public static class V8SequentialReplacementHttp
     internal const int ResolvedInitialOverlayCapabilityVersion = 2;
     internal const string ResolvedInitialRoute = "/api/v8/private/resolved-sequential-initial-v1";
     internal const string ResolvedContinuationRoute = "/api/v8/private/resolved-sequential-initial-continuation-v1";
+    // Normal HTTPS owner protocol is distinct from the private loopback wire.
+    internal const string NormalResolvedInitialRoute = "/api/v8/owner/resolved-sequential-initial-v1";
+    internal const string NormalResolvedContinuationRoute = "/api/v8/owner/resolved-sequential-continuation-v1";
+    internal const string NormalResolvedInitialCapabilityVersion = "owner-resolved-sequential-initial-v1";
+    internal const string NormalResolvedContinuationCapabilityVersion = "owner-resolved-sequential-continuation-v1";
+    internal const int NormalResolvedInitialOverlayCapabilityVersion = 3;
+    internal static string NormalResolvedInitialPath(V8FileDekContext file)
+        => NormalResolvedInitialRoute + ResolvedVolumePath(file) + $"/files/{file.FileId:D}";
+    internal static string NormalResolvedContinuationPath(V8FileDekContext file)
+        => NormalResolvedContinuationRoute + ResolvedVolumePath(file) + $"/files/{file.FileId:D}";
     internal const string ResolvedVolumeRoutePattern = "/deployments/{deploymentId:guid}/volumes/{volumeId:guid}/epochs/{epoch:int}";
     internal static string ResolvedVolumePath(V8FileDekContext file)
         => FormattableString.Invariant($"/deployments/{file.DeploymentId:D}/volumes/{file.VolumeId:D}/epochs/{file.KeyEpoch}");

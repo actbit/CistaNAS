@@ -1561,6 +1561,36 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                                 var resolvedVolume = Assert.IsType<V8PrivateDifferentialVolumeCapability>(await volumeCap.Content.ReadFromJsonAsync<V8PrivateDifferentialVolumeCapability>(login.Token));
                                 Assert.Equal(otherState.Scope, resolvedVolume.Scope);
                             }
+                            string normalInitial = V8SequentialReplacementHttp.NormalResolvedInitialPath(otherFile);
+                            string normalVolume = V8PrivateDifferentialHttp.NormalResolvedRoute + V8SequentialReplacementHttp.ResolvedVolumePath(otherFile);
+                            using (var normalCap = await http.GetAsync(normalInitial + "/overlay-capability", login.Token))
+                            {
+                                Assert.Equal(HttpStatusCode.OK, normalCap.StatusCode);
+                                Assert.True(normalCap.Headers.CacheControl?.NoStore);
+                                var cap = Assert.IsType<V8PrivateInitialOverlayCapability>(await normalCap.Content.ReadFromJsonAsync<V8PrivateInitialOverlayCapability>(login.Token));
+                                Assert.Equal(V8SequentialReplacementHttp.NormalResolvedInitialOverlayCapabilityVersion, cap.Protocol);
+                                Assert.Equal(new V8PinnedReadScope(otherFile, 1), cap.Target);
+                            }
+                            using (var normalCap = await http.GetAsync(normalVolume + $"/volume-capability?volume={otherResolvedVolume:D}", login.Token))
+                            {
+                                Assert.Equal(HttpStatusCode.OK, normalCap.StatusCode);
+                                var cap = Assert.IsType<V8PrivateDifferentialVolumeCapability>(await normalCap.Content.ReadFromJsonAsync<V8PrivateDifferentialVolumeCapability>(login.Token));
+                                Assert.Equal(V8PrivateDifferentialHttp.NormalResolvedVolumeCapabilityVersion, cap.Protocol);
+                                Assert.Equal(otherState.Scope, cap.Scope);
+                            }
+                            http.DefaultRequestHeaders.Authorization = null;
+                            using (var anonymous = await http.GetAsync(normalInitial + "/overlay-capability", login.Token))
+                                Assert.Equal(HttpStatusCode.Unauthorized, anonymous.StatusCode);
+                            http.DefaultRequestHeaders.Authorization = new("Bearer", await LoginAsync(writing, receiver));
+                            using (var receiverDenied = await http.GetAsync(normalInitial + "/overlay-capability", login.Token))
+                                Assert.Equal(HttpStatusCode.NotFound, receiverDenied.StatusCode);
+                            using (var receiverDenied = await http.GetAsync(normalVolume + $"/volume-capability?volume={otherResolvedVolume:D}", login.Token))
+                                Assert.Equal(HttpStatusCode.NotFound, receiverDenied.StatusCode);
+                            http.DefaultRequestHeaders.Authorization = new("Bearer", staleToken);
+                            using (var wrong = await http.GetAsync(V8SequentialReplacementHttp.NormalResolvedInitialPath(otherFile with { DeploymentId = Guid.NewGuid() })
+                                + "/overlay-capability", login.Token)) Assert.Equal(HttpStatusCode.NotFound, wrong.StatusCode);
+                            using (var wrong = await http.GetAsync(V8SequentialReplacementHttp.NormalResolvedInitialPath(otherFile with { KeyEpoch = 2 })
+                                + "/overlay-capability", login.Token)) Assert.Equal(HttpStatusCode.NotFound, wrong.StatusCode);
                             var otherSave = Guid.NewGuid();
                             var otherName = V8NamespaceRecords.Seal("not-created.bin", otherGroup,
                                 new(deployment, otherResolvedVolume, Guid.NewGuid(), null, otherFile.FileId, 1, 1, 1, otherSave),
@@ -1594,12 +1624,15 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                             http.DefaultRequestHeaders.Authorization = new("Bearer", staleToken);
                             using (var stale = await http.GetAsync(otherPath + "/overlay-capability", login.Token))
                                 Assert.Equal(HttpStatusCode.NotFound, stale.StatusCode);
+                            using (var stale = await http.GetAsync(normalInitial + "/overlay-capability", login.Token))
+                                Assert.Equal(HttpStatusCode.NotFound, stale.StatusCode);
                             http.DefaultRequestHeaders.Authorization = new("Bearer", await LoginAsync(writing, otherLogin));
                             using (var fresh = await http.GetAsync(otherPath + "/overlay-capability", login.Token))
                                 Assert.Equal(HttpStatusCode.OK, fresh.StatusCode);
                             await using var checkedDb = Open();
                             Assert.Empty(await checkedDb.Set<V8InitialOverlayDraftRecord>().AsNoTracking().ToArrayAsync());
                             Console.WriteLine("V8_RESOLVED_OWNER_TWO_VOLUMES_CROSS_BODY_STALE_STAMP_DENIED");
+                            Console.WriteLine("V8_NORMAL_RESOLVED_DISTINCT_CAPABILITIES_AUTHORITY_AND_STAMP_VERIFIED");
                         }
                         finally { CryptographicOperations.ZeroMemory(otherGroup); }
                     }
@@ -4769,6 +4802,9 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
             {
                 o.AddPolicy("api", _ => RateLimitPartition.GetNoLimiter("fixture"));
                 o.AddPolicy("auth", _ => RateLimitPartition.GetNoLimiter("fixture-auth"));
+                o.AddPolicy("v8-transfer", context => RateLimitPartition.GetTokenBucketLimiter(
+                    context.Connection.RemoteIpAddress?.ToString() ?? "fixture", _ => new TokenBucketRateLimiterOptions
+                    { TokenLimit = 128, TokensPerPeriod = 32, ReplenishmentPeriod = TimeSpan.FromMilliseconds(250), AutoReplenishment = true, QueueLimit = 32 }));
             });
             var app = builder.Build();
             app.UseRouting();
@@ -4824,18 +4860,28 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                     writeLimits: new V8SequentialWriteLimits(V8SequentialSavePreparation.MaxPlainLength,
                         V8SequentialStagingService.MaxReservedBytesPerVolume, maxInitialNamedRoots: 4));
             if (resolveStreams)
+            {
                 app.MapPrivateResolvedSequentialStreams(deployment, Open, sequentialObjects ?? storage, explicitlyEnabled: true,
                     writerDrain: sharedDrain, initialOverlayLimits: new V8InitialOverlayWriteLimits(
                         V8SequentialSavePreparation.MaxPlainLength, 16, 64L * 1024 * 1024));
+                app.MapNormalResolvedSequentialStreams(deployment, Open, sequentialObjects ?? storage, explicitlyEnabled: true,
+                    writerDrain: sharedDrain, initialOverlayLimits: new V8InitialOverlayWriteLimits(
+                        V8SequentialSavePreparation.MaxPlainLength, 16, 64L * 1024 * 1024));
+            }
             if (volumeInitialContinuation)
                 app.MapPrivateVolumeNamedInitialStreamContinuation(new(deployment, volume, owner, 8, 1), ownerPin, Open,
                     sequentialObjects ?? storage, explicitlyEnabled: true, writerDrain: sharedDrain,
                     writeLimits: initialMultiOverlay ? new V8SequentialWriteLimits(V8SequentialSavePreparation.MaxPlainLength,
                         64L * 1024 * 1024, maxStreamedInitialRoots: 2) : null);
             if (volumeDifferential && resolveStreams)
+            {
                 app.MapPrivateResolvedDifferentialReplacement(deployment, Open, sequentialObjects ?? storage,
                     explicitlyEnabled: true, writerDrain: sharedDrain,
                     writeLimits: new V8DeltaWriteLimits(V8DeltaSavePreparation.MaxLength, V8DeltaSavePreparation.DefaultRetainedManifestRows, 8));
+                app.MapNormalResolvedDifferentialReplacement(deployment, Open, sequentialObjects ?? storage,
+                    explicitlyEnabled: true, writerDrain: sharedDrain,
+                    writeLimits: new V8DeltaWriteLimits(V8DeltaSavePreparation.MaxLength, V8DeltaSavePreparation.DefaultRetainedManifestRows, 8));
+            }
             else if (volumeDifferential)
                 app.MapPrivateVolumeDifferentialReplacement(new(deployment, volume, owner, 8, 1),
                     ownerPin, Open, sequentialObjects ?? storage, explicitlyEnabled: true, writerDrain: sharedDrain,
