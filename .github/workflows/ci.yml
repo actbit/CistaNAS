@@ -344,7 +344,7 @@ jobs:
           console=artifacts/test-results/v8-sequential-kernel.log
           CISTANAS_QA_SEQ_KERNEL=1 CISTANAS_QA_SEQ_CLI_DLL="$PWD/artifacts/fuse/cistanas-fuse.dll" \
             dotnet test QaV8NamedSequential -c Release -m:1 -p:BuildInParallel=false \
-            --filter "FullyQualifiedName=CistaNAS.Tests.V8NamedSequentialOwnerReopenHttpsTests.OwnerOrdinaryPinnedReopensThirdNamedSequentialFileAfterRestart|FullyQualifiedName=CistaNAS.Tests.V8NamedSequentialOwnerReopenHttpsTests.StandaloneCliDiscoversNamedSequentialWriterAndReopensIndependentPair|FullyQualifiedName=CistaNAS.Tests.V8NamedSequentialOwnerReopenHttpsTests.OwnerOrdinaryPinnedReopensBoundedRandomThirdFileAfterRestart|FullyQualifiedName=CistaNAS.Tests.V8NamedSequentialOwnerReopenHttpsTests.OwnerAndRecipientPinnedReadDifferentialAfterIndependentRestart|FullyQualifiedName=CistaNAS.Tests.V8NamedSequentialOwnerReopenHttpsTests.OwnerAndRecipientReopenDifferentialAppendAfterIndependentRestart|FullyQualifiedName=CistaNAS.Tests.V8NamedSequentialOwnerReopenHttpsTests.OwnerAndRecipientReopenRenamedDifferentialAfterIndependentRestart|FullyQualifiedName=CistaNAS.Tests.V8NamedSequentialOwnerReopenHttpsTests.OwnerAndRecipientCannotReadTerminalUnlinkedDifferentialAfterIndependentRestart" \
+            --filter "FullyQualifiedName=CistaNAS.Tests.V8NamedSequentialOwnerReopenHttpsTests.OwnerOrdinaryPinnedReopensThirdNamedSequentialFileAfterRestart|FullyQualifiedName=CistaNAS.Tests.V8NamedSequentialOwnerReopenHttpsTests.StandaloneCliDiscoversNamedSequentialWriterAndReopensIndependentPair|FullyQualifiedName=CistaNAS.Tests.V8NamedSequentialOwnerReopenHttpsTests.OwnerOrdinaryPinnedReopensBoundedRandomThirdFileAfterRestart|FullyQualifiedName=CistaNAS.Tests.V8NamedSequentialOwnerReopenHttpsTests.OwnerAndRecipientPinnedReadDifferentialAfterIndependentRestart|FullyQualifiedName=CistaNAS.Tests.V8NamedSequentialOwnerReopenHttpsTests.OwnerAndRecipientReopenDifferentialAppendAfterIndependentRestart|FullyQualifiedName=CistaNAS.Tests.V8NamedSequentialOwnerReopenHttpsTests.OwnerAndRecipientReopenRenamedDifferentialAfterIndependentRestart|FullyQualifiedName=CistaNAS.Tests.V8NamedSequentialOwnerReopenHttpsTests.OwnerAndRecipientCannotReadTerminalUnlinkedDifferentialAfterIndependentRestart|FullyQualifiedName=CistaNAS.Tests.V8NamedSequentialOwnerReopenHttpsTests.OwnerAndRecipientCannotReadRenamedThenUnlinkedDifferentialAfterIndependentRestart" \
             --logger 'console;verbosity=minimal' --logger 'trx;LogFileName=v8-sequential-kernel.trx' \
             --results-directory "$PWD/artifacts/test-results" > "$console" 2>&1 || test_exit=$?
           # Keep complete test evidence on failure, but avoid sending tens of
@@ -392,6 +392,9 @@ jobs:
           grep -oF 'V8_DELTA_FIRST_ROOT_RENAME_HTTPS_REPLAY_WRITE_AFTER G6 NAME_REVISION=2' "$report"
           grep -oF 'V8_DELTA_TERMINAL_UNLINK_HTTPS_REPLAY G5 HIDDEN=1 NO_OBJECT_DELETION' "$report"
           grep -oF 'V8_DELTA_TERMINAL_UNLINK_INDEPENDENT_RESTORE OWNER_HIDDEN=1 RECEIVER_HIDDEN=1 PINNED_DENIED=2' "$report"
+          grep -oF 'V8_NATIVE_DIFFERENTIAL_ROOT_UNLINK_G6 REMOUNT_NO_PATH ENOENT' "$report"
+          grep -oF 'V8_DELTA_RENAMED_TERMINAL_UNLINK_HTTPS_REPLAY G6 HIDDEN=1 NO_OBJECT_DELETION NAME_REVISION=2' "$report"
+          grep -oF 'V8_DELTA_RENAMED_TERMINAL_UNLINK_INDEPENDENT_RESTORE G6 OWNER_HIDDEN=1 RECEIVER_HIDDEN=1 PINNED_DENIED=2' "$report"
           grep -oE 'V8_DELTA_RENAME_OWNER_RESTORE_SHA [0-9A-F]{64} BYTES=17825829 GENERATION=6' "$report"
           grep -oE 'V8_DELTA_RENAME_RECIPIENT_RESTORE_SHA [0-9A-F]{64} BYTES=17825829 GENERATION=6' "$report"
           grep -oF 'V8_SEQ_NATIVE_O_WRONLY_FTRUNCATE_WRITE_FSYNC G2' "$report"
@@ -638,6 +641,8 @@ jobs:
           grep -oF 'V8_DELTA_DURABLE_DRAFT_STAGE_REPLAY ONE_AT_A_TIME CONFLICT_DENIED PAIR_BLOCKED DOWNGRADE_DENIED RENAME_UNLINK_DENIED' artifacts/test-results/storage.trx
           grep -oE 'V8_DELTA_PG_SEAWEED_REPEATED_G5_RESTORED_FULL_SHA [0-9A-F]{64} BYTES=17825829 REMOVED=2 REINTRODUCED=2 REVISION=3 PRIOR_G3_VERIFIED' artifacts/test-results/delta-pg-seaweed.trx
           grep -oE 'V8_DELTA_SQLITE_REPEATED_G5_RESTORED_FULL_SHA [0-9A-F]{64} BYTES=17825829 REMOVED=2 REINTRODUCED=2 REVISION=3 PRIOR_G3_VERIFIED' artifacts/test-results/storage.trx
+          grep -oE 'V8_DELTA_PG_SEAWEED_RENAMED_G6_TERMINAL_PAIR_RETAINED OBJECTS=[0-9]+ HIDDEN=1 NAME_REVISION=2' artifacts/test-results/delta-pg-seaweed.trx
+          grep -oE 'V8_DELTA_SQLITE_RENAMED_G6_TERMINAL_PAIR_RETAINED OBJECTS=[0-9]+ HIDDEN=1 NAME_REVISION=2' artifacts/test-results/storage.trx
           grep -oE 'V8_DELTA_PG_SEAWEED_RENAMED_G6_RESTORE_FULL_SHA [0-9A-F]{64} BYTES=17825829 NAME_REVISION=2 PRIOR_G5_VERIFIED' artifacts/test-results/delta-pg-seaweed.trx
           grep -oE 'V8_DELTA_SQLITE_RENAMED_G6_RESTORE_FULL_SHA [0-9A-F]{64} BYTES=17825829 NAME_REVISION=2 PRIOR_G5_VERIFIED' artifacts/test-results/storage.trx
           grep -oE 'V8_DELTA_PG_SEAWEED_TERMINAL_UNLINK_PAIR_RETAINED OBJECTS=18 G5 HIDDEN=1' artifacts/test-results/delta-pg-seaweed.trx

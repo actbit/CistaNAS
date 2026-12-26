@@ -470,7 +470,7 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
 
     private static async Task DifferentialRootUnlinkAsync(CistaNasV8SigningIdentityClient client, V8OwnerVolumesSession owner,
         V8OwnOwnerVolume volume, V8ContactIdentityCard card, string name, byte[] volumePassword,
-        byte[] communication, CancellationToken login, bool native)
+        byte[] communication, CancellationToken login, bool native, long generation = 5)
     {
         await WithNativeMountAsync(client, owner, volume, card, name, volumePassword, login,
             async (projection, mount, path) =>
@@ -504,14 +504,14 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                     {
                         Assert.False(File.Exists(path));
                         Assert.Empty(Directory.GetFileSystemEntries(mount));
-                        Console.WriteLine("V8_NATIVE_DIFFERENTIAL_ROOT_UNLINK_G5 REMOUNT_NO_PATH ENOENT");
+                        Console.WriteLine($"V8_NATIVE_DIFFERENTIAL_ROOT_UNLINK_G{generation} REMOUNT_NO_PATH ENOENT");
                         return Task.CompletedTask;
                     });
                 }
                 else
                 {
                     Assert.Empty(await projection.ReadDirAsync("", login));
-                    Console.WriteLine("V8_MANAGED_DIFFERENTIAL_ROOT_UNLINK_G5 REMOUNT_NO_PATH");
+                    Console.WriteLine($"V8_MANAGED_DIFFERENTIAL_ROOT_UNLINK_G{generation} REMOUNT_NO_PATH");
                 }
             }, readOnly: true, requireKernel: native);
     }

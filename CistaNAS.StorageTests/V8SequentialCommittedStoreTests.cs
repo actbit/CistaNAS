@@ -643,6 +643,58 @@ public sealed class V8SequentialCommittedStoreTests
                     new(scope.DeploymentId, scope.VolumeId, 1, 5), pin));
                 Console.WriteLine($"V8_DELTA_{(seaweed ? "PG_SEAWEED" : "SQLITE")}_RENAMED_G6_RESTORE_FULL_SHA {Convert.ToHexString(finalSha)} BYTES={finalLength} NAME_REVISION=2 PRIOR_G5_VERIFIED");
 
+                // Delete after a verified rename and a later G6 publication.
+                // The exact initial G1 anchor and the first signed rename must
+                // outlive the live node, and every paired object remains retained.
+                await RestoreCopyAsync("renamedunlink");
+                var renamedProof = V8NamespaceRecords.SealRootUnlink(proposed, 6, Guid.NewGuid(), pin,
+                    communication, enrollment.Salt, 1);
+                var obsoleteProof = V8NamespaceRecords.SealRootUnlink(proposed, 5, Guid.NewGuid(), pin,
+                    communication, enrollment.Salt, 1);
+                var oldNameProof = V8NamespaceRecords.SealRootUnlink(oldName, 6, Guid.NewGuid(), pin,
+                    communication, enrollment.Salt, 1);
+                var renamedUnlinkKeys = (await named6Objects.ListAsync(null)).OrderBy(k => k, StringComparer.Ordinal).ToArray();
+                await using (var deletingRenamed = Open(phase: "renamedunlink"))
+                {
+                    var unlinkStore = new V8RootFileUnlinkStore(deletingRenamed);
+                    Assert.Equal(V8DescriptorWriteResult.Conflict, await unlinkStore.UnlinkAsync(owner, obsoleteProof));
+                    Assert.Equal(V8DescriptorWriteResult.Conflict, await unlinkStore.UnlinkAsync(owner, oldNameProof));
+                    Assert.Equal(V8DescriptorWriteResult.Written, await unlinkStore.UnlinkAsync(owner, renamedProof));
+                }
+                await using (var replayDeleted = Open(phase: "renamedunlink"))
+                    Assert.Equal(V8DescriptorWriteResult.AlreadyWritten,
+                        await new V8RootFileUnlinkStore(replayDeleted).UnlinkAsync(owner, renamedProof));
+                await using (var renamedTerminalDb = Open(phase: "renamedunlink"))
+                {
+                    Assert.Empty(await renamedTerminalDb.Set<V8NamespaceNodeRecord>().ToArrayAsync());
+                    Assert.Single(await renamedTerminalDb.Set<V8NamespaceRenameReceiptRecord>().ToArrayAsync());
+                    Assert.Single(await renamedTerminalDb.Set<V8NamespaceFileTombstoneRecord>().ToArrayAsync());
+                    Assert.Null(await new V8DeltaCommittedStore(renamedTerminalDb, named6Objects, pin)
+                        .DescribeOwnAsync(afterRenameSave.Intent.Target));
+                    var hidden = Assert.IsType<V8NamespaceSnapshot>(await new V8NamespaceReadService(renamedTerminalDb, named6Objects)
+                        .ListAsync(scope.DeploymentId, scope.VolumeId, scope.KeyEpoch, owner, null, login.Token));
+                    Assert.Empty(hidden.Entries);
+                    Assert.Equal(8L, hidden.CatalogRevision);
+                    Assert.Equal(renamedUnlinkKeys, (await named6Objects.ListAsync(null)).OrderBy(k => k, StringComparer.Ordinal));
+                    var terminalObjects = new LocalStorageProvider(Path.Combine(root.FullName, "restore-renamed-terminal-objects"),
+                        enableImmutableCreate: true);
+                    var terminal = await V8PairedSnapshotVerifier.CopyVerifiedSignedNamespaceAsync(renamedTerminalDb, named6Objects, terminalObjects,
+                        new(scope.DeploymentId, scope.VolumeId, 1, 8), pin, login.Token);
+                    Assert.Equal(terminal, await V8PairedSnapshotVerifier.VerifySignedNamespaceAsync(renamedTerminalDb, terminalObjects,
+                        new(scope.DeploymentId, scope.VolumeId, 1, 8), pin));
+                    Assert.Equal(named6Copy.ReferencedCiphertextSetSha256, terminal.ReferencedCiphertextSetSha256);
+                    Assert.Equal(named6Copy.Objects, terminal.Objects);
+                    Console.WriteLine($"V8_DELTA_{(seaweed ? "PG_SEAWEED" : "SQLITE")}_RENAMED_G6_TERMINAL_PAIR_RETAINED OBJECTS={terminal.Objects} HIDDEN=1 NAME_REVISION=2");
+                    // An altered historical frame must invalidate the otherwise
+                    // intact retired object's paired verification and listing.
+                    await renamedTerminalDb.Set<V8NamespaceRenameReceiptRecord>().ExecuteUpdateAsync(
+                        u => u.SetProperty(r => r.NewAuthenticatedName, r => r.PreviousAuthenticatedName));
+                    Assert.Null(await new V8NamespaceReadService(renamedTerminalDb, terminalObjects)
+                        .ListAsync(scope.DeploymentId, scope.VolumeId, scope.KeyEpoch, owner, null, login.Token));
+                    await Assert.ThrowsAsync<InvalidDataException>(() => V8PairedSnapshotVerifier.VerifySignedNamespaceAsync(
+                        renamedTerminalDb, terminalObjects, new(scope.DeploymentId, scope.VolumeId, 1, 8), pin));
+                }
+
                 // A disposable copy with inconsistent historical reference
                 // metadata is not a verified signed pair, even if its current
                 // generation's referenced objects remain complete.
