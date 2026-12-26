@@ -250,6 +250,12 @@ builder.Services.AddRateLimiter(options =>
     options.RejectionStatusCode = StatusCodes.Status429TooManyRequests;
     options.OnRejected = (context, _) =>
     {
+        if (Environment.GetEnvironmentVariable("CISTANAS_QA_V8_FUSE_DIAGNOSTICS") == "1")
+        {
+            // Route templates only, never the actual URL, query, identity or body.
+            var template = (context.HttpContext.GetEndpoint() as Microsoft.AspNetCore.Routing.RouteEndpoint)?.RoutePattern.RawText;
+            Console.Error.WriteLine($"V8_QA_RATE_LIMIT_REJECTED ROUTE={template ?? "unknown"}");
+        }
         if (context.Lease.TryGetMetadata(MetadataName.RetryAfter, out var retryAfter)
             && retryAfter > TimeSpan.Zero)
         {

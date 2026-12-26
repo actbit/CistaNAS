@@ -348,9 +348,24 @@ jobs:
           grep -F 'V8_PACKAGED_ATTACH_BOUNDARY_CANCEL_CLEAN' "$report"
           test "$(grep -c 'V8_NATIVE_MULTI_SHA' "$report")" -eq 4
           export CISTANAS_QA_V8_GUI_WRITER_TLS_PFX="$root/gui-writer.pfx"
-          SSL_CERT_FILE="$root/qa-ca.pem" xvfb-run -a dotnet test QaV8OwnerCli --no-build -c Release -m:1 -p:BuildInParallel=false \
+          GUI_RESULT=0
+          CISTANAS_QA_V8_FUSE_DIAGNOSTICS=1 SSL_CERT_FILE="$root/qa-ca.pem" xvfb-run -a dotnet test QaV8OwnerCli --no-build -c Release -m:1 -p:BuildInParallel=false \
             --filter FullyQualifiedName~NormalHttpsWriterGuiMountsEditsUnmountsAndReopensVerifiedG4 \
-            --logger 'console;verbosity=minimal' --logger 'trx;LogFileName=v8-desktop-writer.trx' --results-directory "$PWD/artifacts/test-results"
+            --logger 'console;verbosity=minimal' --logger 'trx;LogFileName=v8-desktop-writer.trx' --results-directory "$PWD/artifacts/test-results" || GUI_RESULT=$?
+          if [ "$GUI_RESULT" -ne 0 ]; then
+            python3 - <<'PYDIAG'
+          import xml.etree.ElementTree as ET, pathlib
+          report = pathlib.Path("artifacts/test-results/v8-desktop-writer.trx")
+          if report.exists():
+              tree = ET.parse(report)
+              for element in tree.iter():
+                  if element.tag.endswith(("StdOut", "StdErr")):
+                      for line in (element.text or "").splitlines():
+                          if line.startswith(("V8_QA_", "V8_NORMAL_MAIN_", "V8_NORMAL_GUI_NATIVE_")):
+                              print(line[:400])
+          PYDIAG
+            exit "$GUI_RESULT"
+          fi
           report=artifacts/test-results/v8-desktop-writer.trx
           grep -F 'V8_NORMAL_MAIN_CONNECT_LOGIN_OWNER_DIALOG VERIFIED_HTTPS' "$report"
           grep -F 'V8_NORMAL_MAIN_DIALOG_CLOSE_LOGOUT_NATIVE_DETACH' "$report"
