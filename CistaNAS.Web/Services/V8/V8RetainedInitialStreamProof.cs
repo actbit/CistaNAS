@@ -23,6 +23,54 @@ internal static class V8RetainedInitialStreamProof
     internal static Task<bool> ExistsAsync(AppDbContext db, V8FileDekContext file, CancellationToken ct)
         => InitialRows(db, file).AnyAsync(ct);
 
+    // Only the explicit streamed-root policy may coexist with other completed
+    // streamed roots. A pending admission, unmatched receipt, unrelated legacy
+    // lineage or unauthenticated canonical descriptor denies every new start.
+    internal static async Task<bool> VerifyCompletedStreamedRootsAsync(AppDbContext db,
+        V8FileDekContext volume, string owner, IReadOnlyList<V8SequentialAdmissionRecord> rows, CancellationToken ct)
+    {
+        if (rows.Count == 0) return true;
+        if (rows.Count > V8SequentialWriteLimits.MaxSupportedInitialNamedRoots) return false;
+        var card = await V8SequentialNamedLineage.ReadOwnerCardAsync(db, volume.DeploymentId, owner, ct);
+        if (card is null) return false;
+        var pin = new V8SlotSignerPin(owner, card.Fingerprint);
+        foreach (var grouped in rows.GroupBy(r => r.FileId))
+        {
+            var file = new V8FileDekContext(volume.DeploymentId, volume.VolumeId, grouped.Key, volume.KeyEpoch);
+            var ordered = grouped.OrderBy(r => r.ExpectedGeneration).ToArray();
+            if (ordered.Length is < 1 or > 2 || ordered[0].ExpectedGeneration != 0
+                || ordered[0].InitialAuthenticatedName is null
+                || ordered.Length == 1 && ordered[0].InitialCommittedCompact is not null
+                || ordered.Length == 2 && (ordered[1].ExpectedGeneration != 1 || ordered[1].InitialAuthenticatedName is not null
+                    || ordered[1].InitialCommittedCompact is not null || ordered[0].InitialCommittedCompact is not { Length: > 0 and <= MaxCompactBytes })
+                || ordered.Any(r => r.DeploymentId != volume.DeploymentId || r.VolumeId != volume.VolumeId
+                    || r.FileId == Guid.Empty || r.OwnerId != owner || r.KeyEpoch != volume.KeyEpoch
+                    || r.ReadyCommitSha256 is not { Length: 32 } || r.AbandonedCatalogRevision is not null
+                    || r.AbandonedPriorRevision is not null || r.AbsenceObservedCatalogRevision is not null
+                    || r.AbsenceObservedReferenceSetSha256 is not null || r.AdmissionOnlyCreditCatalogRevision is not null
+                    || r.AdmissionOnlyCreditPriorSetSha256 is not null)) return false;
+            var current = await db.Set<V8FileDescriptorRecord>().AsNoTracking().SingleOrDefaultAsync(r =>
+                r.DeploymentId == file.DeploymentId && r.VolumeId == file.VolumeId && r.FileId == file.FileId && r.KeyEpoch == file.KeyEpoch, ct);
+            if (current is null || (ordered.Length == 1 ? current.Generation != 1 : current.Generation < 2)) return false;
+            var scope = new V8PinnedReadScope(file, current.Generation);
+            if (current.Generation <= 2)
+            {
+                if (current.Generation == 1 ? !V8SequentialMarker.IsNamedInitial(current.ObjectManifest)
+                    : !V8SequentialMarker.IsNamedContinuation(current.ObjectManifest)) return false;
+                Guid latestSave = ordered[^1].SaveId;
+                var receipt = await db.Set<V8SaveOperationReceipt>().AsNoTracking().SingleOrDefaultAsync(r =>
+                    r.DeploymentId == file.DeploymentId && r.VolumeId == file.VolumeId && r.FileId == file.FileId
+                    && r.SaveId == latestSave, ct);
+                if (receipt is null || await V8SequentialCommittedReadService.ValidateCommittedAsync(db, current, receipt, scope,
+                    pin, card, ct, allowNamed: true, allowTerminalUnlink: true) is null) return false;
+            }
+            else if (!V8DeltaMarker.HasRetainedInitial(current.ObjectManifest)
+                || await V8DeltaCommittedStore.ValidateCommittedAsync(db, current, scope, pin, ct,
+                    allowTerminalUnlinkedForPair: true) is null) return false;
+        }
+        return true;
+    }
+
     internal static async Task PreserveAsync(AppDbContext db, V8SequentialCommitIntent exact, CancellationToken ct)
     {
         var request = exact.Reservation;
