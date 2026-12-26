@@ -15,20 +15,23 @@ namespace CistaNAS.Web.Services.V8;
 internal static class V8DeltaMarker
 {
     private const int Size = 5 + 16 + 8 + 32;
-    internal static byte[] Encode(Guid save, long generation, byte[] digest)
+    internal static byte[] Encode(Guid save, long generation, byte[] digest, bool retainedInitial = false)
     {
         var bytes = new byte[Size];
-        "C8D\x01\x00"u8.CopyTo(bytes);
+        (retainedInitial ? "C8D\x02\x00"u8 : "C8D\x01\x00"u8).CopyTo(bytes);
         save.TryWriteBytes(bytes.AsSpan(5, 16), true, out _);
         BinaryPrimitives.WriteInt64BigEndian(bytes.AsSpan(21, 8), generation);
         digest.CopyTo(bytes, 29);
         return bytes;
     }
 
+    internal static bool HasRetainedInitial(byte[]? bytes)
+        => bytes is { Length: Size } && bytes.AsSpan().StartsWith("C8D\x02\x00"u8);
+
     internal static bool TryRead(byte[]? bytes, out Guid save, out long generation, out byte[] digest)
     {
         save = Guid.Empty; generation = 0; digest = [];
-        if (bytes is not { Length: Size } || !bytes.AsSpan().StartsWith("C8D\x01\x00"u8)) return false;
+        if (bytes is not { Length: Size } || (!bytes.AsSpan().StartsWith("C8D\x01\x00"u8) && !HasRetainedInitial(bytes))) return false;
         save = new Guid(bytes.AsSpan(5, 16), true);
         generation = BinaryPrimitives.ReadInt64BigEndian(bytes.AsSpan(21, 8));
         digest = bytes.AsSpan(29, 32).ToArray();
@@ -339,8 +342,16 @@ internal sealed partial class V8DeltaCommittedStore(AppDbContext db, IStoragePro
         var previous = await ReadCanonicalAsync(file, generation - 1, ct);
         if (!V8InitialNameLineage.TryRead(previous, out var initial) || initial is null)
             throw new InvalidDataException("The exact initial name anchor is missing.");
-        byte[] receiptDigest = BindReceipt(digest, initial);
-        byte[] marker = V8DeltaMarker.Encode(intent.SaveId, generation, receiptDigest);
+        bool retainedInitial = await V8RetainedInitialStreamProof.ExistsAsync(db, file, ct);
+        byte[]? initialProof = null;
+        if (retainedInitial)
+        {
+            var historical = await V8RetainedInitialStreamProof.ReadAsync(db, file, initial, pin, card, ct)
+                ?? throw new InvalidDataException("The retained streamed initial proof is missing.");
+            initialProof = V8SequentialCommitBinding.Digest(historical);
+        }
+        byte[] receiptDigest = BindReceipt(digest, initial, initialProof);
+        byte[] marker = V8DeltaMarker.Encode(intent.SaveId, generation, receiptDigest, retainedInitial);
         // One short transaction publishes the canonical pointer and receipt.
         // The exact immutable origin rows and baseline metadata already exist.
         if (await db.Set<V8FileDescriptorRecord>().Where(r =>
@@ -458,6 +469,15 @@ internal sealed partial class V8DeltaCommittedStore(AppDbContext db, IStoragePro
                 allowTerminalUnlinkAtGeneration: allowTerminalUnlinkedForPair ? generation : null) is null
             || !await V8SequentialNamedLineage.VerifyRetainedThroughAsync(db, file, initial, pin.UserId, 2, ct))
             return null;
+        bool retainedInitial = V8DeltaMarker.HasRetainedInitial(row.ObjectManifest);
+        if (retainedInitial != await V8RetainedInitialStreamProof.ExistsAsync(db, file, ct)) return null;
+        byte[]? initialProof = null;
+        if (retainedInitial)
+        {
+            var historical = await V8RetainedInitialStreamProof.ReadAsync(db, file, initial, pin, card, ct);
+            if (historical is null) return null;
+            initialProof = V8SequentialCommitBinding.Digest(historical);
+        }
         // Reconstruct and verify each committed step, not merely the last
         // reference row. A pending successor is invisible to current readers.
         var anchors = await db.Set<V8DeltaAdmissionRecord>().AsNoTracking().Where(r =>
@@ -487,7 +507,7 @@ internal sealed partial class V8DeltaCommittedStore(AppDbContext db, IStoragePro
                     rows.Select(r => new V8DeltaChunk(r.Ordinal, r.Revision, r.CiphertextLength,
                         Convert.ToHexString(r.CiphertextSha256), r.OriginKind == 2)).ToArray()));
                 var digest = Digest(exact);
-                var bound = BindReceipt(digest, initial);
+                var bound = BindReceipt(digest, initial, initialProof);
                 if (!Matches(admission, exact, digest, pin.UserId)
                     || V8ConferredFileVerification.VerifyMetadata(target, pin, card, exact.OwnerProof, exact.EncryptedMetadata) is null)
                     return null;
@@ -598,12 +618,16 @@ internal sealed partial class V8DeltaCommittedStore(AppDbContext db, IStoragePro
             throw new InvalidDataException("The differential target must use the exact current file key and receipt.");
         var receipts = db.Set<V8SaveOperationReceipt>().AsNoTracking().Where(r => r.DeploymentId == file.DeploymentId
             && r.VolumeId == file.VolumeId && r.FileId == file.FileId);
+        // The only additional sequential admission permitted is the exact G1
+        // authenticated streamed anchor already verified by the current reader.
+        var streamedInitial = V8RetainedInitialStreamProof.InitialRows(db, file);
         if (await receipts.AnyAsync(r => r.CompletedGeneration == null, ct)
             || await db.Set<V8UploadAdmissionRecord>().AsNoTracking().AnyAsync(a => a.DeploymentId == file.DeploymentId
                 && a.VolumeId == file.VolumeId && a.FileId == file.FileId && !receipts.Any(r => r.SaveId == a.SaveId
                     && r.OwnerId == a.OwnerId && r.KeyEpoch == a.KeyEpoch && r.CompletedGeneration == a.ExpectedGeneration + 1), ct)
             || await db.Set<V8SequentialAdmissionRecord>().AsNoTracking().AnyAsync(a => a.DeploymentId == file.DeploymentId
-                && a.VolumeId == file.VolumeId && a.FileId == file.FileId && a.SaveId != baseline.RootSaveId, ct))
+                && a.VolumeId == file.VolumeId && a.FileId == file.FileId && a.SaveId != baseline.RootSaveId
+                    && !streamedInitial.Any(i => i.SaveId == a.SaveId && i.ExpectedGeneration == 0), ct))
             throw new InvalidDataException("Another retained operation prevents the private differential replacement.");
         return baseline;
     }
@@ -701,7 +725,7 @@ internal sealed partial class V8DeltaCommittedStore(AppDbContext db, IStoragePro
 
     private static byte[] Digest(V8DeltaIntent intent) => V8DeltaIntentDigest.Compute(intent);
 
-    private static byte[] BindReceipt(byte[] digest, V8InitialNameLineage initial)
+    private static byte[] BindReceipt(byte[] digest, V8InitialNameLineage initial, byte[]? initialProof = null)
     {
         Span<byte> input = stackalloc byte[7 + 32 + 16 + 8 + 32];
         "C8NDLT1"u8.CopyTo(input);
@@ -709,7 +733,14 @@ internal sealed partial class V8DeltaCommittedStore(AppDbContext db, IStoragePro
         initial.SaveId.TryWriteBytes(input[39..55], true, out _);
         BinaryPrimitives.WriteInt64BigEndian(input[55..63], initial.Generation);
         initial.Sha256.CopyTo(input[63..]);
-        return SHA256.HashData(input);
+        if (initialProof is null) return SHA256.HashData(input);
+        // A separate receipt domain commits the differential intent to the
+        // verified historical G1 ready digest. Old C8D v1 receipts are unchanged.
+        Span<byte> bound = stackalloc byte[7 + 32 + 32];
+        "C8IDLT1"u8.CopyTo(bound);
+        SHA256.HashData(input).CopyTo(bound[7..39]);
+        initialProof.CopyTo(bound[39..]);
+        return SHA256.HashData(bound);
     }
 
     private static bool Matches(V8DeltaAdmissionRecord row, V8DeltaIntent intent, byte[] digest, string owner)
@@ -748,9 +779,8 @@ internal sealed partial class V8DeltaCommittedStore(AppDbContext db, IStoragePro
         var store = new V8FileDescriptorStore(db);
         if (string.IsNullOrWhiteSpace(Owner) || Owner.Length > 256
             || await store.LockCatalogAuthorityAsync(file.DeploymentId, file.VolumeId, file.KeyEpoch, Owner, ct)
-                != V8DescriptorWriteResult.Written || await V8RootUnlinkVisibility.ExistsAsync(db, file, ct)
-            || await V8RetainedInitialStreamProof.ExistsAsync(db, file, ct))
-            throw new InvalidDataException("The differential file scope or initial-stream continuation is not authorized.");
+                != V8DescriptorWriteResult.Written || await V8RootUnlinkVisibility.ExistsAsync(db, file, ct))
+            throw new InvalidDataException("The differential file scope is not authorized.");
         return store;
     }
 

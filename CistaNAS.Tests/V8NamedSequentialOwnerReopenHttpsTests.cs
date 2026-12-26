@@ -61,6 +61,9 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
     [Fact] public Task OwnerAndRecipientCannotReadNestedUnlinksAcrossGenerationsAfterIndependentRestart()
         => VerifyAsync(second: false, nestedHierarchy: true, hierarchyMoves: true, hierarchyUnlinks: true);
 
+    [Fact] public Task OwnerAndRecipientReopenLargeInitialStreamDeltaAfterIndependentRestart()
+        => VerifyAsync(second: false, initialStream: true, initialContinuation: true, initialDelta: true);
+
     [Fact] public Task OwnerAndRecipientReopenLargeInitialStreamContinuationAfterIndependentRestart()
         => VerifyAsync(second: false, initialStream: true, initialContinuation: true);
 
@@ -144,7 +147,7 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
         => Environment.GetEnvironmentVariable("CISTANAS_QA_SEQ_CLI_DLL") is { Length: > 0 }
             ? VerifyAsync(second: false, standaloneCli: true) : Task.CompletedTask;
 
-    private async Task VerifyAsync(bool second, bool drainPublication = false, bool third = false, bool standaloneCli = false, bool randomSecond = false, bool deltaSecond = false, bool deltaAppend = false, bool deltaRename = false, bool deltaUnlink = false, bool largeSequential = false, bool largeDifferential = false, bool largeOverlay = false, bool expandedChanged = false, bool multiDifferential = false, bool bootstrapMulti = false, bool nestedHierarchy = false, bool hierarchyMoves = false, bool abandonedSequential = false, bool hierarchyUnlinks = false, bool hierarchyDirectories = false, bool hierarchyReplace = false, bool initialStream = false, bool initialContinuation = false)
+    private async Task VerifyAsync(bool second, bool drainPublication = false, bool third = false, bool standaloneCli = false, bool randomSecond = false, bool deltaSecond = false, bool deltaAppend = false, bool deltaRename = false, bool deltaUnlink = false, bool largeSequential = false, bool largeDifferential = false, bool largeOverlay = false, bool expandedChanged = false, bool multiDifferential = false, bool bootstrapMulti = false, bool nestedHierarchy = false, bool hierarchyMoves = false, bool abandonedSequential = false, bool hierarchyUnlinks = false, bool hierarchyDirectories = false, bool hierarchyReplace = false, bool initialStream = false, bool initialContinuation = false, bool initialDelta = false)
     {
         bool native = !drainPublication && !deltaSecond && Environment.GetEnvironmentVariable("CISTANAS_QA_SEQ_KERNEL") == "1";
         const string owner = "named-sequential-owner", receiver = "named-sequential-receiver", filename = "received-large.bin";
@@ -1555,6 +1558,84 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                     new LocalStorageProvider(Path.Combine(beforePair, V8QuiescedLocalPair.ObjectsDirectory)), new(deployment, volume, 1, 3), ownerPin, login.Token));
                 finalCut = 4;
             }
+            if (initialDelta)
+            {
+                string g2Pair = Path.Combine(root.FullName, "initial-stream-g2-before-delta");
+                var g2Report = await CaptureStoppedPairAsync(g2Pair, 4);
+                var targetG3 = new V8PinnedReadScope(target.File, 3);
+                edited = [0xB5, 0x64, 0xD1];
+                var deltaDrain = new V8SequentialWriterDrain();
+                await using (var writing = BuildHttps(writerDrain: deltaDrain, volumeDifferential: true))
+                {
+                    await writing.StartAsync();
+                    using var client = new CistaNasV8SigningIdentityClient(Origin(writing), await LoginAsync(writing, owner), TrustLoopback());
+                    var session = client.BindOwnerVolumes(Assert.IsType<V8OwnSigningIdentity>(await client.GetOwnAsync()), deployment, ownerPin);
+                    var state = Assert.IsType<V8OwnOwnerVolume>(await client.ReadOwnOwnerVolumeAsync(session, volume));
+                    using var key = V8OwnerPasswordBootstrap.Open(state.Scope, state.PasswordWrap, volumePass);
+                    byte[] group = key.Borrow().ToArray();
+                    try
+                    {
+                        using (var forbidden = new HttpClient(TrustLoopback()) { BaseAddress = Origin(writing) })
+                        {
+                            forbidden.DefaultRequestHeaders.Authorization = new System.Net.Http.Headers.AuthenticationHeaderValue("Bearer", await LoginAsync(writing, receiver));
+                            using var capability = await forbidden.GetAsync(V8PrivateDifferentialHttp.Route + V8PrivateDifferentialHttp.FilePath(target.File.FileId) + $"/capability-v3?volume={volume:D}", login.Token);
+                            Assert.Equal(HttpStatusCode.NotFound, capability.StatusCode);
+                        }
+                        if (OperatingSystem.IsLinux())
+                        {
+                            await WithNativeMountAsync(client, session, state, ownerEnrollment.Card, streamPath, volumePass, login.Token,
+                                async (projection, mount, path) =>
+                                {
+                                    async Task Save()
+                                    {
+                                        if (native)
+                                        {
+                                            using var handle = File.OpenHandle(path, FileMode.Open, FileAccess.ReadWrite, FileShare.None);
+                                            RandomAccess.Write(handle, edited, editedOffset);
+                                            Assert.Equal(0, NativeSequentialFsync(handle));
+                                        }
+                                        else
+                                        {
+                                            ulong handle = await projection.OpenExistingAsync(streamPath, true, false, false, login.Token);
+                                            try { await projection.WriteAsync(handle, edited, editedOffset, login.Token); await projection.FsyncAsync(handle, login.Token); }
+                                            finally { await projection.ReleaseAsync(handle); }
+                                        }
+                                        await WaitNoHandlesAsync(() => projection.HasActiveHandle);
+                                        Console.WriteLine(native ? "V8_INITIAL_DELTA_NATIVE_RANDOM_WRITE_G2_G3" : "V8_INITIAL_DELTA_MANAGED_RANDOM_WRITE_G2_G3");
+                                    }
+                                    if (native) await RunKernelAsync(mount, () => LinuxE2eeFuseMountHost.RunV8OwnerForeground(projection), Save);
+                                    else await Save();
+                                }, knownLengthCommunication: phrase, allowBoundedRandomReplacement: true,
+                                allowPrivateDifferentialReplacement: true, allowVolumeDifferentialReplacement: true, requireKernel: native);
+                        }
+                        else
+                        {
+                            var current = Assert.IsType<V8VerifiedNamespace>(await client.ListVerifiedOwnerNamespaceAsync(session,
+                                ownerEnrollment.Card, volume, 1, group, login.Token));
+                            var entry = Assert.Single(current.Entries.Where(e => e.RelativePath == streamPath));
+                            byte[] expected = new byte[checked((int)streamLength)];
+                            using (var input = new GeneratedBytes(streamLength, editedOffset, edited)) input.ReadExactly(expected);
+                            Assert.Equal(targetG3, await client.ReplacePrivateDifferentialOwnerFileAsync(session, entry,
+                                targetG3, Guid.NewGuid(), streamLength, [1],
+                                (ordinal, len, _) => ValueTask.FromResult(expected.AsSpan(ordinal * 1024 * 1024, len).ToArray()),
+                                group, phrase, login.Token, login.Token, fileScoped: true));
+                        }
+                        var list = Assert.IsType<V8VerifiedNamespace>(await client.ListVerifiedOwnerNamespaceAsync(session,
+                            ownerEnrollment.Card, volume, 1, group, login.Token));
+                        Assert.Equal(5, list.CatalogRevision);
+                        Assert.Equal(targetG3, Assert.Single(list.Entries.Where(e => e.RelativePath == streamPath)).FileScope);
+                    }
+                    finally { CryptographicOperations.ZeroMemory(group); }
+                    await deltaDrain.StopAndDrainAsync(login.Token);
+                }
+                await using var g2Database = new AppDbContext(new DbContextOptionsBuilder<AppDbContext>().UseSqlite(
+                    $"Data Source={Path.Combine(g2Pair, V8QuiescedLocalPair.DatabaseFile)};Mode=ReadOnly;Pooling=False").Options);
+                Assert.Equal(g2Report, await V8PairedSnapshotVerifier.VerifySignedNamespaceAsync(g2Database,
+                    new LocalStorageProvider(Path.Combine(g2Pair, V8QuiescedLocalPair.ObjectsDirectory)),
+                    new(deployment, volume, 1, 4), ownerPin, login.Token));
+                finalTarget = targetG3;
+                finalCut = 5;
+            }
             string pair = Path.Combine(root.FullName, "initial-stream-pair"), work = Path.Combine(root.FullName, "initial-stream-work");
             var report = await CaptureStoppedPairAsync(pair, finalCut);
             Assert.Equal(report, await V8QuiescedLocalPair.CopyAsync(Path.Combine(pair, V8QuiescedLocalPair.DatabaseFile),
@@ -1587,7 +1668,7 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                     using var expectedData = readScope == finalTarget && initialContinuation ? new GeneratedBytes(bytes, editedOffset, edited) : new GeneratedBytes(bytes);
                     byte[] hash = SHA256.HashData(expectedData);
                     Assert.Equal(hash, await HashReader(aReader)); Assert.Equal(hash, await HashReader(bReader));
-                    Console.WriteLine($"V8_{(initialContinuation ? "INITIAL_CONTINUATION" : "INITIAL_STREAM")}_INDEPENDENT_OWNER_RECIPIENT_SHA {Convert.ToHexString(hash)} BYTES={bytes} G{readScope.ContentGeneration}");
+                    Console.WriteLine($"V8_{(initialDelta ? "INITIAL_DELTA" : initialContinuation ? "INITIAL_CONTINUATION" : "INITIAL_STREAM")}_INDEPENDENT_OWNER_RECIPIENT_SHA {Convert.ToHexString(hash)} BYTES={bytes} G{readScope.ContentGeneration}");
                 }
                 if (native)
                     await WithNativeMountAsync(owned, ownerSession, volumeState, ownerEnrollment.Card, streamPath, volumePass, login.Token,
@@ -1596,7 +1677,7 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                             using (var data = File.OpenRead(Path.Combine(mount, streamPath)))
                             using (var input = initialContinuation ? new GeneratedBytes(streamLength, editedOffset, edited) : new GeneratedBytes(streamLength)) Assert.Equal(SHA256.HashData(input), SHA256.HashData(data));
                             await WaitNoHandlesAsync(() => projection.HasActiveHandle);
-                            Console.WriteLine(initialContinuation ? "V8_INITIAL_CONTINUATION_NATIVE_INDEPENDENT_READONLY_FULL_SHA" : "V8_INITIAL_STREAM_NATIVE_INDEPENDENT_READONLY_FULL_SHA");
+                            Console.WriteLine(initialDelta ? "V8_INITIAL_DELTA_NATIVE_INDEPENDENT_READONLY_FULL_SHA" : initialContinuation ? "V8_INITIAL_CONTINUATION_NATIVE_INDEPENDENT_READONLY_FULL_SHA" : "V8_INITIAL_STREAM_NATIVE_INDEPENDENT_READONLY_FULL_SHA");
                         }), readOnly: true);
             }
             finally { CryptographicOperations.ZeroMemory(ownerGroup); }

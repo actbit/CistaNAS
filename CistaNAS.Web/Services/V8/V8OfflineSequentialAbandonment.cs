@@ -473,9 +473,11 @@ internal static class V8OfflineSequentialAbandonment
                     || rows[1].ExpectedGeneration != 1 || row.InitialCommittedCompact is not { Length: > 0 and <= 131072 })) return false;
             var initialCurrent = await db.Set<V8FileDescriptorRecord>().AsNoTracking().SingleOrDefaultAsync(r =>
                 r.DeploymentId == expected.DeploymentId && r.VolumeId == expected.VolumeId && r.FileId == row.FileId
-                && r.KeyEpoch == expected.KeyEpoch && r.Generation == rows.Count, ct);
-            return initialCurrent is not null && (rows.Count == 1 ? V8SequentialMarker.IsNamedInitial(initialCurrent.ObjectManifest)
-                : V8SequentialMarker.IsNamedContinuation(initialCurrent.ObjectManifest));
+                && r.KeyEpoch == expected.KeyEpoch, ct);
+            return initialCurrent is not null && (rows.Count == 1
+                ? initialCurrent.Generation == 1 && V8SequentialMarker.IsNamedInitial(initialCurrent.ObjectManifest)
+                : initialCurrent.Generation == 2 && V8SequentialMarker.IsNamedContinuation(initialCurrent.ObjectManifest)
+                    || initialCurrent.Generation >= 3 && V8DeltaMarker.HasRetainedInitial(initialCurrent.ObjectManifest));
         }
         if (credits != 0) return rows.Count <= 3 && rows.Count - credits <= 2;
         if (rows.Count <= 2) return true;
