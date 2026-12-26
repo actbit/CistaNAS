@@ -406,6 +406,68 @@ public sealed class V8SequentialCommittedStoreTests
                 var latestRestored = Assert.IsType<V8DeltaCommitted>(
                     await new V8DeltaCommittedStore(latestPair, latestObjects, pin).DescribeOwnAsync(grown.Intent.Target));
                 Assert.Equal(finalSha, await ReadShaAsync(OpenDeltaLayout(latestRestored), i => latestRestored.Objects[i].Key, latestObjects));
+                // A first root rename updates only the signed namespace, not the
+                // immutable file generation or bytes. A later differential save
+                // must preserve that rename and verify the original signed anchor.
+                var oldName = await VerifyListedNameAsync(latestDb, storage, 5);
+                var proposed = V8NamespaceRecords.Seal("renamed-differential.bin", group, oldName.Mutation with
+                {
+                    NodeRevision = 2, ContentGeneration = 5, OperationId = Guid.NewGuid()
+                }, pin, communication, enrollment.Salt, 1);
+                int beforeRenameCount = (await storage.ListAsync()).Count;
+                // A disposable G5 copy with admitted but unfinished next save
+                // refuses the rename; no catalog revision or objects change.
+                await RestoreCopyAsync("renamepending");
+                await using (var pending = Open(phase: "renamepending"))
+                {
+                    using var pendingSave = await V8DeltaSavePreparation.PrepareAsync(OpenDeltaLayout(newest), grown.Intent.SaveId,
+                        Guid.NewGuid(), finalLength, [0], (ordinal, length, _) => ValueTask.FromResult(Pattern(ordinal, length)),
+                        group, pin, communication, enrollment.Salt, 1, login.Token);
+                    await new V8DeltaCommittedStore(pending, latestObjects, pin).BeginAsync(pendingSave.Intent, login.Token);
+                    Assert.Equal(V8DescriptorWriteResult.Conflict,
+                        await new V8RootNoReplaceRenameStore(pending).RenameFirstRootFileAsync(owner, oldName, proposed));
+                    Assert.Equal(5L, (await pending.V8VolumeAuthorities.AsNoTracking().SingleAsync()).CatalogRevision);
+                }
+                await using (var renaming = Open())
+                    Assert.Equal(V8DescriptorWriteResult.Written,
+                        await new V8RootNoReplaceRenameStore(renaming).RenameFirstRootFileAsync(owner, oldName, proposed));
+                await using (var replay = Open())
+                    Assert.Equal(V8DescriptorWriteResult.AlreadyWritten,
+                        await new V8RootNoReplaceRenameStore(replay).RenameFirstRootFileAsync(owner, oldName, proposed));
+                Assert.Equal(beforeRenameCount, (await storage.ListAsync()).Count);
+                await using var renamedDb = Open();
+                var renamed = Assert.IsType<V8DeltaCommitted>(await new V8DeltaCommittedStore(renamedDb, storage, pin).DescribeOwnAsync(grown.Intent.Target));
+                using var afterRenameSave = await V8DeltaSavePreparation.PrepareAsync(OpenDeltaLayout(renamed), grown.Intent.SaveId, Guid.NewGuid(),
+                    finalLength, [0], (ordinal, length, _) => ValueTask.FromResult(Pattern(ordinal, length)), group, pin, communication,
+                    enrollment.Salt, 1, login.Token);
+                await using (var savingRenamed = Open())
+                    Assert.Equal(afterRenameSave.Intent.Target, await new V8DeltaCommittedStore(savingRenamed, storage, pin)
+                        .StageAndPublishAsync(afterRenameSave, login.Token));
+                await using var named6Db = Open();
+                var named6 = Assert.IsType<V8DeltaCommitted>(await new V8DeltaCommittedStore(named6Db, storage, pin).DescribeOwnAsync(afterRenameSave.Intent.Target));
+                Assert.Equal(finalSha, await ReadShaAsync(OpenDeltaLayout(named6), i => named6.Objects[i].Key, storage));
+                await RestoreCopyAsync("renameddelta");
+                var named6Objects = new LocalStorageProvider(Path.Combine(root.FullName, "restore-renameddelta-objects"), enableImmutableCreate: true);
+                var named6Copy = await V8PairedSnapshotVerifier.CopyVerifiedSignedNamespaceAsync(named6Db, storage,
+                    named6Objects, new(scope.DeploymentId, scope.VolumeId, 1, 7), pin, login.Token);
+                await using var named6Pair = Open(phase: "renameddelta");
+                Assert.Equal(named6Copy, await V8PairedSnapshotVerifier.VerifySignedNamespaceAsync(named6Pair, named6Objects,
+                    new(scope.DeploymentId, scope.VolumeId, 1, 7), pin));
+                var renamedSnapshot = Assert.IsType<V8NamespaceSnapshot>(await new V8NamespaceReadService(named6Pair, named6Objects)
+                    .ListAsync(scope.DeploymentId, scope.VolumeId, scope.KeyEpoch, owner, null, login.Token));
+                var renamedListing = V8NamespaceProjection.Open(renamedSnapshot, scope.DeploymentId, scope.VolumeId, scope.KeyEpoch,
+                    pin, enrollment.Card, group);
+                var renamedEntry = Assert.Single(renamedListing.Entries);
+                Assert.Equal("renamed-differential.bin", renamedEntry.RelativePath);
+                Assert.Equal(afterRenameSave.Intent.Target, renamedEntry.FileScope);
+                Assert.Equal(proposed.Mutation, renamedEntry.AuthenticatedName!.Mutation);
+                var renamedRestored = Assert.IsType<V8DeltaCommitted>(await new V8DeltaCommittedStore(named6Pair, named6Objects, pin)
+                    .DescribeOwnAsync(afterRenameSave.Intent.Target));
+                Assert.Equal(finalSha, await ReadShaAsync(OpenDeltaLayout(renamedRestored), i => renamedRestored.Objects[i].Key, named6Objects));
+                Assert.Equal(latestCopy, await V8PairedSnapshotVerifier.VerifySignedNamespaceAsync(latestPair, latestObjects,
+                    new(scope.DeploymentId, scope.VolumeId, 1, 5), pin));
+                Console.WriteLine($"V8_DELTA_{(seaweed ? "PG_SEAWEED" : "SQLITE")}_RENAMED_G6_RESTORE_FULL_SHA {Convert.ToHexString(finalSha)} BYTES={finalLength} NAME_REVISION=2 PRIOR_G5_VERIFIED");
+
                 // A disposable copy with inconsistent historical reference
                 // metadata is not a verified signed pair, even if its current
                 // generation's referenced objects remain complete.

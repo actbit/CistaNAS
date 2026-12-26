@@ -89,6 +89,15 @@ reacquires the signed current namespace and pinned layout between saves.
 G5 private owner and recipient HTTPS reads verify the same full file hash
 after independent stopped-pair restoration.
 
+The first no-replacement root rename now validates the complete signed
+differential lineage under the catalog authority lock, rejects pending
+differential admissions, retains the exact original G1 signed name and
+rename receipt, and leaves file bytes/keys/generation untouched. A later
+differential publication validates that exact name history; ordinary owner and
+recipient namespace projection and paired restoration verify the renamed
+file. This does not enable arbitrary moves, rename replacement, recursive
+directory mutation, terminal unlink after rename, or object reclamation.
+
 Remaining work includes unbounded revision history with safe retention,
 client-side streaming and durable network retries, capacity/reclamation
 lifecycle, ordinary client mount integration and arbitrary file operations.

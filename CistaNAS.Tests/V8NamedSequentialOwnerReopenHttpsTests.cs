@@ -55,6 +55,10 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
         => VerifyAsync(second: true, deltaSecond: true);
 
     [Fact]
+    public Task OwnerAndRecipientReopenRenamedDifferentialAfterIndependentRestart()
+        => VerifyAsync(second: true, deltaSecond: true, deltaRename: true);
+
+    [Fact]
     public Task OwnerAndRecipientReopenDifferentialAppendAfterIndependentRestart()
         => VerifyAsync(second: true, deltaSecond: true, deltaAppend: true);
 
@@ -89,7 +93,7 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
         => Environment.GetEnvironmentVariable("CISTANAS_QA_SEQ_CLI_DLL") is { Length: > 0 }
             ? VerifyAsync(second: false, standaloneCli: true) : Task.CompletedTask;
 
-    private async Task VerifyAsync(bool second, bool drainPublication = false, bool third = false, bool standaloneCli = false, bool randomSecond = false, bool deltaSecond = false, bool deltaAppend = false)
+    private async Task VerifyAsync(bool second, bool drainPublication = false, bool third = false, bool standaloneCli = false, bool randomSecond = false, bool deltaSecond = false, bool deltaAppend = false, bool deltaRename = false)
     {
         bool native = !drainPublication && !deltaSecond && Environment.GetEnvironmentVariable("CISTANAS_QA_SEQ_KERNEL") == "1";
         const string owner = "named-sequential-owner", receiver = "named-sequential-receiver", filename = "received-large.bin";
@@ -122,6 +126,8 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
             V8PinnedReadScope expected;
             string firstReceiverToken;
             V8NamespaceMutation originalName;
+            V8NamespaceMutation? renamedName = null;
+            string restoredFilename = filename;
             long firstCut = 0, finalCut = 0;
             {
                 await using var server = BuildHttps();
@@ -407,11 +413,49 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                         Assert.Equal(deltaAppend ? 17 : 18, wire.DeltaStages);
                         Assert.Equal(deltaAppend ? 5 : 4, wire.DeltaFinalSuccesses);
                         Assert.InRange(wire.MaxDeltaStageBody, 1024 * 1024, 1024 * 1024 + 44);
+                        if (deltaRename)
+                        {
+                            var beforeRename = Assert.IsType<V8VerifiedNamespace>(await ownerClient.ListVerifiedOwnerNamespaceAsync(
+                                ownerSession, ownerEnrollment.Card, volume, 1, group, login.Token));
+                            var beforeEntry = Assert.Single(beforeRename.Entries);
+                            Assert.Equal(expected, beforeEntry.FileScope);
+                            var previous = Assert.IsType<V8AuthenticatedNamespaceRecord>(beforeEntry.AuthenticatedName);
+                            restoredFilename = "renamed-differential.bin";
+                            var proposed = V8NamespaceRecords.Seal(restoredFilename, group, previous.Mutation with
+                            {
+                                NodeRevision = 2, ContentGeneration = expected.ContentGeneration, OperationId = Guid.NewGuid()
+                            }, ownerPin, phrase, ownerEnrollment.Salt, 1);
+                            Assert.True(await ownerClient.RenameFirstVerifiedOwnerRootFileAsync(ownerSession, previous, proposed, login.Token));
+                            Assert.True(await ownerClient.RenameFirstVerifiedOwnerRootFileAsync(ownerSession, previous, proposed, login.Token));
+                            renamedName = proposed.Mutation;
+                            var afterRename = Assert.IsType<V8VerifiedNamespace>(await ownerClient.ListVerifiedOwnerNamespaceAsync(
+                                ownerSession, ownerEnrollment.Card, volume, 1, group, login.Token));
+                            Assert.Equal(beforeRename.CatalogRevision + 1, afterRename.CatalogRevision);
+                            var renamedEntry = Assert.Single(afterRename.Entries);
+                            Assert.Equal(restoredFilename, renamedEntry.RelativePath);
+                            Assert.Equal(expected, renamedEntry.FileScope);
+                            Assert.Equal(renamedName, renamedEntry.AuthenticatedName!.Mutation);
+                            // A later exact differential write keeps the new signed name
+                            // while still validating the original G1 lineage.
+                            var (renamedLayout, renamedSave) = await ReadCurrentBaselineAsync(expected);
+                            using var replacement = await V8DeltaSavePreparation.PrepareAsync(renamedLayout, renamedSave,
+                                Guid.NewGuid(), finalLength, [0], Generate, group, ownerPin, phrase, ownerEnrollment.Salt, 1, login.Token);
+                            expected = replacement.Intent.Target;
+                            Assert.Equal(expected, await ownerClient.PublishPrivateDifferentialOwnerFileAsync(ownerSession, replacement, login.Token));
+                            Assert.Equal(19, wire.DeltaStages);
+                            Assert.Equal(5, wire.DeltaFinalSuccesses);
+                            Assert.True(await ownerClient.RenameFirstVerifiedOwnerRootFileAsync(ownerSession, previous, proposed, login.Token));
+                            var finalRenamed = Assert.IsType<V8VerifiedNamespace>(await ownerClient.ListVerifiedOwnerNamespaceAsync(
+                                ownerSession, ownerEnrollment.Card, volume, 1, group, login.Token));
+                            Assert.Equal(afterRename.CatalogRevision + 1, finalRenamed.CatalogRevision);
+                            Assert.Equal(restoredFilename, Assert.Single(finalRenamed.Entries).RelativePath);
+                            Console.WriteLine("V8_DELTA_FIRST_ROOT_RENAME_HTTPS_REPLAY_WRITE_AFTER G6 NAME_REVISION=2");
+                        }
                         await writerDrain.StopAndDrainAsync(login.Token);
                         var stopped = await Assert.ThrowsAsync<HttpRequestException>(() =>
                             ownerClient.PublishPrivateDifferentialOwnerFileAsync(ownerSession, draft, login.Token));
                         Assert.Equal(HttpStatusCode.ServiceUnavailable, stopped.StatusCode);
-                        Console.WriteLine($"{(deltaAppend ? "V8_DELTA_PRIVATE_HTTPS_APPEND_G6_STAGE_FINAL_REPLAY" : "V8_DELTA_PRIVATE_HTTPS_G5_STAGE_FINAL_REPLAY")} STAGES={wire.DeltaStages} FINAL={wire.DeltaFinalSuccesses} STAGE_LOSS={wire.DeltaStageDropped} FINAL_LOSS={wire.DeltaFinalDropped} MAX_BODY={wire.MaxDeltaStageBody} RECEIVER_AND_SCOPE_DENIED DRAIN_STOPPED");
+                        Console.WriteLine($"{(deltaAppend ? "V8_DELTA_PRIVATE_HTTPS_APPEND_G6_STAGE_FINAL_REPLAY" : deltaRename ? "V8_DELTA_PRIVATE_HTTPS_RENAME_G6_STAGE_FINAL_REPLAY" : "V8_DELTA_PRIVATE_HTTPS_G5_STAGE_FINAL_REPLAY")} STAGES={wire.DeltaStages} FINAL={wire.DeltaFinalSuccesses} STAGE_LOSS={wire.DeltaStageDropped} FINAL_LOSS={wire.DeltaFinalDropped} MAX_BODY={wire.MaxDeltaStageBody} RECEIVER_AND_SCOPE_DENIED DRAIN_STOPPED");
 
                         async Task<(V8AuthenticatedFileReadDescriptor, Guid)> ReadCurrentBaselineAsync(V8PinnedReadScope scope)
                         {
@@ -459,12 +503,12 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                     finalCut = persisted.CatalogRevision;
                     var item = Assert.Single(persisted.Entries);
                     Assert.Equal(deltaSecond ? expected : g3, item.FileScope);
-                    Assert.Equal(originalName, Assert.IsType<V8AuthenticatedNamespaceRecord>(item.AuthenticatedName).Mutation);
+                    Assert.Equal(renamedName ?? originalName, Assert.IsType<V8AuthenticatedNamespaceRecord>(item.AuthenticatedName).Mutation);
                     await using var durable = Open();
                     Assert.Equal(deltaSecond ? 1 : 2, await durable.Set<V8SequentialAdmissionRecord>().CountAsync());
-                    if (deltaSecond) Assert.Equal(deltaAppend ? 4 : 3, await durable.Set<V8DeltaAdmissionRecord>().CountAsync());
+                    if (deltaSecond) Assert.Equal(deltaAppend || deltaRename ? 4 : 3, await durable.Set<V8DeltaAdmissionRecord>().CountAsync());
                     var receipts = await durable.Set<V8SaveOperationReceipt>().AsNoTracking().ToArrayAsync();
-                    Assert.Equal(deltaAppend ? 6 : deltaSecond ? 5 : 3, receipts.Length);
+                    Assert.Equal(deltaAppend || deltaRename ? 6 : deltaSecond ? 5 : 3, receipts.Length);
                     Assert.Equal(originalName.OperationId, Assert.Single(receipts.Where(r => r.CompletedGeneration == 1)).SaveId);
                     Assert.Single(receipts.Where(r => r.CompletedGeneration == 2));
                     Assert.Equal(operation, Assert.Single(receipts.Where(r => r.CompletedGeneration == 3)).SaveId);
@@ -625,7 +669,8 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                             clientScope, ownerEnrollment.Card, volume, 1, group, login.Token));
                         var ownerEntry = Assert.Single(ownerListing.Entries);
                         Assert.Equal(expected, ownerEntry.FileScope);
-                        Assert.Equal(originalName, Assert.IsType<V8AuthenticatedNamespaceRecord>(ownerEntry.AuthenticatedName).Mutation);
+                        Assert.Equal(renamedName ?? originalName, Assert.IsType<V8AuthenticatedNamespaceRecord>(ownerEntry.AuthenticatedName).Mutation);
+                        Assert.Equal(restoredFilename, ownerEntry.RelativePath);
                         using var ownerReader = await freshOwner.OpenVerifiedOwnerPinnedFileAsync(clientScope, expected,
                             ownerEntry.VerifiedMetadata!, group, login.Token, allowAuthenticatedRamCache: true);
                         Assert.Equal(finalLength, ownerReader.Length);
@@ -648,8 +693,9 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                             if (deltaSecond)
                             {
                                 Console.WriteLine($"V8_DELTA_ORDINARY_OWNER_HTTPS_RESTORE_SHA {Convert.ToHexString(observed)} BYTES={finalLength}");
-                                if (!deltaAppend) Console.WriteLine($"V8_DELTA_G5_OWNER_HTTPS_RESTORE_SHA {Convert.ToHexString(observed)} BYTES={finalLength} GENERATION={expected.ContentGeneration}");
+                                if (!deltaAppend && !deltaRename) Console.WriteLine($"V8_DELTA_G5_OWNER_HTTPS_RESTORE_SHA {Convert.ToHexString(observed)} BYTES={finalLength} GENERATION={expected.ContentGeneration}");
                                 if (deltaAppend) Console.WriteLine($"V8_DELTA_APPEND_OWNER_RESTORE_SHA {Convert.ToHexString(observed)} BYTES={finalLength} GENERATION={expected.ContentGeneration}");
+                                if (deltaRename) Console.WriteLine($"V8_DELTA_RENAME_OWNER_RESTORE_SHA {Convert.ToHexString(observed)} BYTES={finalLength} GENERATION={expected.ContentGeneration}");
                             }
                         }
                         finally { CryptographicOperations.ZeroMemory(bytes); }
@@ -667,9 +713,9 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                 var listing = Assert.IsType<V8VerifiedNamespace>(await client.ListVerifiedReceiverNamespaceAsync(
                     receiverScope, received, slotPass, login.Token));
                 var item = Assert.Single(listing.Entries);
-                Assert.Equal(filename, item.RelativePath);
+                Assert.Equal(restoredFilename, item.RelativePath);
                 Assert.Equal(expected, item.FileScope);
-                Assert.Equal(originalName, Assert.IsType<V8AuthenticatedNamespaceRecord>(item.AuthenticatedName).Mutation);
+                Assert.Equal(renamedName ?? originalName, Assert.IsType<V8AuthenticatedNamespaceRecord>(item.AuthenticatedName).Mutation);
                 using var reader = await client.OpenRecipientPinnedFileAsync(receiverScope, received,
                     expected, item.VerifiedMetadata!, slotPass, login.Token);
                 Assert.Equal(finalLength, reader.Length);
@@ -694,8 +740,9 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                     if (deltaSecond)
                     {
                         Console.WriteLine($"V8_DELTA_ORDINARY_RECIPIENT_HTTPS_RESTORE_SHA {Convert.ToHexString(observed)} BYTES={finalLength}");
-                        if (!deltaAppend) Console.WriteLine($"V8_DELTA_G5_RECIPIENT_HTTPS_RESTORE_SHA {Convert.ToHexString(observed)} BYTES={finalLength} GENERATION={expected.ContentGeneration}");
+                        if (!deltaAppend && !deltaRename) Console.WriteLine($"V8_DELTA_G5_RECIPIENT_HTTPS_RESTORE_SHA {Convert.ToHexString(observed)} BYTES={finalLength} GENERATION={expected.ContentGeneration}");
                         if (deltaAppend) Console.WriteLine($"V8_DELTA_APPEND_RECIPIENT_RESTORE_SHA {Convert.ToHexString(observed)} BYTES={finalLength} GENERATION={expected.ContentGeneration}");
+                        if (deltaRename) Console.WriteLine($"V8_DELTA_RENAME_RECIPIENT_RESTORE_SHA {Convert.ToHexString(observed)} BYTES={finalLength} GENERATION={expected.ContentGeneration}");
                     }
                 }
                 finally { CryptographicOperations.ZeroMemory(window); }

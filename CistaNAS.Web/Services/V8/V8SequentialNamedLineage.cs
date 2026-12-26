@@ -23,16 +23,32 @@ internal static class V8SequentialNamedLineage
     // Keep the exact original signed name and G1 receipt. The first sequential
     // replacement does not change the name, parent, save ID, or namespace revision.
     internal static async Task<V8AuthenticatedNamespaceRecord?> VerifyInitialAsync(AppDbContext db, V8FileDekContext file,
-        V8InitialNameLineage initial, V8ContactIdentityCard card, CancellationToken ct)
+        V8InitialNameLineage initial, V8ContactIdentityCard card, CancellationToken ct, long? allowFirstRenameAtGeneration = null)
     {
         var row = await db.Set<V8NamespaceNodeRecord>().AsNoTracking().SingleOrDefaultAsync(x =>
             x.DeploymentId == file.DeploymentId && x.VolumeId == file.VolumeId && x.FileId == file.FileId, ct);
-        if (row is null || row.KeyEpoch != file.KeyEpoch || row.NodeRevision != 1
+        if (row is null || row.KeyEpoch != file.KeyEpoch
             || row.ParentCollisionKey != (row.ParentNodeId ?? Guid.Empty)
-            || await db.Set<V8NamespaceRenameReceiptRecord>().AsNoTracking().AnyAsync(x =>
-                x.DeploymentId == file.DeploymentId && x.VolumeId == file.VolumeId && x.NodeId == row.NodeId, ct)
-            || V8AtomicNamedCreate.Unpack(row, card.UserId) is not { Mutation: { } m } original
-            || m.ContentGeneration != initial.Generation || m.OperationId != initial.SaveId
+            || V8AtomicNamedCreate.Unpack(row, card.UserId) is not { } current)
+            return null;
+        var rename = await db.Set<V8NamespaceRenameReceiptRecord>().AsNoTracking().SingleOrDefaultAsync(x =>
+            x.DeploymentId == file.DeploymentId && x.VolumeId == file.VolumeId && x.NodeId == row.NodeId, ct);
+        V8AuthenticatedNamespaceRecord original;
+        if (row.NodeRevision == 1 && rename is null) original = current;
+        else if (allowFirstRenameAtGeneration is long generation && rename is not null
+            && V8RootRenameReadProof.Verify(current, rename, card, generation) is { } prior)
+        {
+            long? revision = await db.V8VolumeAuthorities.AsNoTracking().Where(v =>
+                v.DeploymentId == file.DeploymentId && v.VolumeId == file.VolumeId
+                && v.KeyEpoch == file.KeyEpoch && v.OwnerId == card.UserId && !v.IsRetired)
+                .Select(v => v.CatalogRevision).SingleOrDefaultAsync(ct);
+            if (revision is null || rename.CatalogRevision <= rename.ObservedContentGeneration
+                || rename.CatalogRevision > revision.Value) return null;
+            original = prior;
+        }
+        else return null;
+        var m = original.Mutation;
+        if (m.ContentGeneration != initial.Generation || m.OperationId != initial.SaveId
             || !V8NamespaceRecords.Verify(m, new(card.UserId, card.Fingerprint), card, original)
             || !CryptographicOperations.FixedTimeEquals(initial.Sha256, V8AtomicNamedCreate.Digest(original))
             || !await db.Set<V8SaveOperationReceipt>().AsNoTracking().AnyAsync(r =>

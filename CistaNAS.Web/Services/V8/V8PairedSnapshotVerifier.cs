@@ -232,6 +232,15 @@ internal static class V8PairedSnapshotVerifier
                         new(scope, file.Generation), pinnedOwner, ct) is not { } delta
                     || delta.History.Any(step => !deltaSaves.Remove((file.FileId, step.SaveId))))
                     throw new SnapshotRejection("V8 differential descriptor lacks its exact signed manifest and receipt.");
+                var currentName = names[file.FileId];
+                if (currentName.Mutation.NodeRevision == 2)
+                {
+                    if (!renames.Remove(currentName.Mutation.NodeId, out var rename)
+                        || V8RootRenameReadProof.Verify(currentName, rename, card, file.Generation) is null)
+                        throw new SnapshotRejection("V8 differential snapshot root rename lacks its exact signed history.");
+                }
+                else if (currentName.Mutation.NodeRevision != 1 || renames.ContainsKey(currentName.Mutation.NodeId))
+                    throw new SnapshotRejection("V8 differential snapshot has unexpected name history.");
                 names.Remove(file.FileId);
                 foreach (var reference in delta.Objects)
                 {
