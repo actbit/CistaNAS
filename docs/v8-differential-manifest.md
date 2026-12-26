@@ -680,3 +680,20 @@ ordinary G2 admission may reinterpret this lineage. G3 differential,
 unknown-length initial writes, wider initial dirty-page pressure and
 stopped abandonment of named initial reservations remain separate gates;
 no normal runtime activation or physical reclamation is included.
+
+### Differential continuation of a streamed initial file
+
+A completed G1 stream and G2 continuation may enter the bounded private differential
+path. The current G2 reader must first authenticate the retained compact G1
+proof and exact receipt. The differential C8D v2 marker and separate C8IDLT1
+receipt domain bind the ready digest of the signed historical G1 to the usual
+named differential intent; legacy C8D v1 receipts remain unchanged. Every
+differential read or replay re-verifies the historical proof and marker version.
+An ordinary extra sequential admission is still denied.
+
+A signed independent G3 pair includes all current G3 objects plus every
+historical G1 streamed ordinal; the already independently verified G2 pair
+remains retained. The source provider retains prior objects, not storage credit.
+The fixed private geometry and per-save RAM/changed-page limits do not change.
+No normal runtime activation, unknown-length initial creation, physical deletion,
+or live backup/retention guarantee is implied.
