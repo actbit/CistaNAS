@@ -337,21 +337,28 @@ internal sealed class V8FuseVerifiedOwnerMount(
                     {
                         var (entry, confirmed) = await LatestEntryAsync(prior, token);
                         if (confirmed != current) throw new E2eeConflictException("The differential source changed.");
-                        return new V8FuseRandomWriteSession(target, current, verified.Length,
-                            (offset, bytes, ct) => verified.ReadAsync(offset, bytes, ct), verified.Dispose,
-                            publish: null, login: loginLifetime, publishDifferential: async (length, changed, readChanged, stop) =>
-                            {
-                                byte[] communication = await readOwnedCommunicationPassword(stop);
-                                try
+                        var overlay = differentialCapability!.MaxOverlayCandidates > 0
+                            ? await client.OpenPrivateOverlaySessionAsync(owner, entry, differentialCapability, operation,
+                                group, loginLifetime, token) : null;
+                        try
+                        {
+                            return new V8FuseRandomWriteSession(target, current, verified.Length,
+                                (offset, bytes, ct) => verified.ReadAsync(offset, bytes, ct), verified.Dispose,
+                                publish: null, login: loginLifetime, publishDifferential: async (length, changed, readChanged, stop) =>
                                 {
-                                    var published = await client.ReplacePrivateDifferentialOwnerFileAsync(owner, entry, target,
-                                        operation, length, changed, readChanged, group, communication, loginLifetime, stop);
-                                    if (published != target) throw new InvalidDataException("Wrong confirmed differential replacement.");
-                                    cache[current.File.FileId] = new(published, length);
-                                    return published;
-                                }
-                                finally { CryptographicOperations.ZeroMemory(communication); }
-                            }, maxDifferentialLength: differentialCapability!.MaxPlainLength);
+                                    byte[] communication = await readOwnedCommunicationPassword(stop);
+                                    try
+                                    {
+                                        var published = await client.ReplacePrivateDifferentialOwnerFileAsync(owner, entry, target,
+                                            operation, length, changed, readChanged, group, communication, loginLifetime, stop);
+                                        if (published != target) throw new InvalidDataException("Wrong confirmed differential replacement.");
+                                        cache[current.File.FileId] = new(published, length);
+                                        return published;
+                                    }
+                                    finally { CryptographicOperations.ZeroMemory(communication); }
+                                }, maxDifferentialLength: differentialCapability.MaxPlainLength, overlay: overlay);
+                        }
+                        catch { overlay?.Dispose(); throw; }
                     }
                     return new V8FuseRandomWriteSession(target, current, verified.Length,
                         (offset, bytes, ct) => verified.ReadAsync(offset, bytes, ct), verified.Dispose,

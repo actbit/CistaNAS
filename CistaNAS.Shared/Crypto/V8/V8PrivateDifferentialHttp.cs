@@ -7,7 +7,8 @@ namespace CistaNAS.Shared.Crypto.V8;
 /// <summary>Explicit isolated owner writer wire constants; no normal route is
 /// enabled by referencing this type.</summary>
 internal sealed record V8PrivateDifferentialBaseline(V8PinnedReadScope Scope, Guid SaveId);
-internal sealed record V8PrivateDifferentialCapability(string Protocol, V8PinnedReadScope Target, long MaxPlainLength);
+internal sealed record V8PrivateDifferentialCapability(string Protocol, V8PinnedReadScope Target, long MaxPlainLength,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)] int MaxOverlayCandidates = 0);
 
 internal static class V8DeltaIntentDigest
 {

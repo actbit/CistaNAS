@@ -154,6 +154,13 @@ internal sealed class V8FuseNamedProjection : ILinuxFuseBackend, ILinuxFuseExact
 
     public E2eeFuseMountOptions Options { get; }
     internal bool HasActiveHandle => _active is not null || !_readHandles.IsEmpty;
+    // Test/diagnostic measurement at completed kernel request boundaries.
+    internal int RetainedDirtyPageBytes => _active?.Random switch
+    {
+        V8FuseRandomWriteSession s => s.RetainedDirtyBytes,
+        V8FuseConsecutiveRandomHandle c => c.RetainedDirtyBytes,
+        _ => 0
+    };
     internal int RetainedAuthenticatedCacheBytes => (_active?.ReadOnly?.RetainedAuthenticatedCacheBytes ?? 0)
         + _readHandles.Values.Sum(h => h.ReadOnly?.RetainedAuthenticatedCacheBytes ?? 0);
 

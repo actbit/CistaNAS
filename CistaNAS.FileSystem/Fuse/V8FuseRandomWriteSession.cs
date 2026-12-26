@@ -25,6 +25,9 @@ internal sealed class V8FuseRandomWriteSession : IV8FuseRandomWriteHandle
     private readonly PublishDifferential? _publishDifferential;
     private readonly long _maxLength, _originalLength;
     private readonly Dictionary<long, byte[]> _dirty = new();
+    private readonly V8PrivateOverlaySession? _overlay;
+    private sealed record StagedPage(V8PrivateOverlayPageHandle Handle, int ValidPrefix);
+    private readonly Dictionary<long, StagedPage> _staged = new();
     private readonly SemaphoreSlim _gate = new(1, 1);
     private readonly CancellationTokenSource _stop;
     private readonly CancellationToken _token;
@@ -39,12 +42,12 @@ internal sealed class V8FuseRandomWriteSession : IV8FuseRandomWriteHandle
     internal V8FuseRandomWriteSession(V8PinnedReadScope target, V8PinnedReadScope baselineScope, long baselineLength,
         Func<long, Memory<byte>, CancellationToken, ValueTask<int>> readBaseline, Action releaseBaseline,
         Func<Stream, long, CancellationToken, Task<V8PinnedReadScope>>? publish, CancellationToken login,
-        PublishDifferential? publishDifferential = null, long? maxDifferentialLength = null)
+        PublishDifferential? publishDifferential = null, long? maxDifferentialLength = null, V8PrivateOverlaySession? overlay = null)
     {
         _maxLength = publishDifferential is null ? MaxLength
             : maxDifferentialLength ?? CistaNasV8SigningIdentityClient.PrivateDifferentialMaxLength;
         if (_maxLength is <= 0 or > CistaNasV8SigningIdentityClient.PrivateDifferentialMaxSupportedLength
-            || publishDifferential is null && maxDifferentialLength is not null)
+            || publishDifferential is null && (maxDifferentialLength is not null || overlay is not null))
             throw new ArgumentException("Invalid negotiated differential length.");
         if (target.File != baselineScope.File || target.ContentGeneration < 2
             || baselineScope.ContentGeneration != target.ContentGeneration - 1
@@ -55,6 +58,7 @@ internal sealed class V8FuseRandomWriteSession : IV8FuseRandomWriteHandle
         ArgumentNullException.ThrowIfNull(releaseBaseline);
         login.ThrowIfCancellationRequested();
         _publishDifferential = publishDifferential;
+        _overlay = overlay;
         _originalLength = baselineLength;
         (_target, _length, _baselineEnd, _readBaseline, _releaseBaseline, _publish) =
             (target, baselineLength, baselineLength, readBaseline, releaseBaseline, publish);
@@ -89,10 +93,28 @@ internal sealed class V8FuseRandomWriteSession : IV8FuseRandomWriteHandle
             if (source.IsEmpty) return 0;
 
             long first = offset / PageBytes, last = (offset + source.Length - 1) / PageBytes;
+            // Overlay eviction is not permission to accept a write that the
+            // current bounded differential publication can never represent.
+            if (_overlay is not null && ChangedOrdinals(Math.Max(_length, offset + source.Length),
+                    _baselineEnd, first, last).Length > CistaNasV8SigningIdentityClient.PrivateDifferentialMaxChangedChunks)
+                throw new V8FuseWriteLimitException();
             int missing = 0;
             for (long page = first; page <= last; page++) if (!_dirty.ContainsKey(page)) missing++;
-            // Fail before any local mutation if the entire request cannot fit.
-            if (_dirty.Count + missing > MaxDirtyPages) throw new V8FuseWriteLimitException();
+            // Staging an eviction does not mutate the logical image or publish
+            // a generation. A failed stage leaves that dirty page in RAM and
+            // the current write request has not applied any new bytes.
+            while (_dirty.Count + missing > MaxDirtyPages)
+            {
+                if (_overlay is null) throw new V8FuseWriteLimitException();
+                long evict = _dirty.Keys.Where(p => p < first || p > last).DefaultIfEmpty(-1).Min();
+                if (evict < 0) throw new V8FuseWriteLimitException();
+                var body = _dirty[evict];
+                _staged.EnsureCapacity(_staged.Count + 1);
+                var handle = await _overlay.StageAsync(checked((int)evict), body, token).ConfigureAwait(false);
+                _staged[evict] = new(handle, PageBytes);
+                _dirty.Remove(evict);
+                CryptographicOperations.ZeroMemory(body);
+            }
             _dirty.EnsureCapacity(_dirty.Count + missing);
             var prepared = new Dictionary<long, byte[]>();
             try
@@ -104,10 +126,16 @@ internal sealed class V8FuseRandomWriteSession : IV8FuseRandomWriteHandle
                     prepared.Add(page, bytes);
                     long start = page * PageBytes;
                     if (offset <= start && offset + source.Length >= start + PageBytes) continue;
-                    await ReadBaselineExactlyAsync(start, bytes, token).ConfigureAwait(false);
+                    if (_staged.TryGetValue(page, out var candidate))
+                        await CopyStagedAsync(candidate, 0, bytes, token).ConfigureAwait(false);
+                    else await ReadBaselineExactlyAsync(start, bytes, token).ConfigureAwait(false);
                 }
                 token.ThrowIfCancellationRequested();
-                foreach (var page in prepared) _dirty.Add(page.Key, page.Value);
+                foreach (var page in prepared)
+                {
+                    _dirty.Add(page.Key, page.Value);
+                    _staged.Remove(page.Key); // prior immutable candidate stays charged server-side
+                }
                 prepared.Clear();
                 int copied = 0;
                 while (copied < source.Length)
@@ -136,10 +164,23 @@ internal sealed class V8FuseRandomWriteSession : IV8FuseRandomWriteHandle
             if (length > _maxLength) throw new V8FuseWriteLimitException();
             token.ThrowIfCancellationRequested();
             if (length == _length) return Task.FromResult(0);
+            if (_overlay is not null && ChangedOrdinals(length, Math.Min(_baselineEnd, length)).Length
+                    > CistaNasV8SigningIdentityClient.PrivateDifferentialMaxChangedChunks)
+                throw new V8FuseWriteLimitException();
             if (length < _length)
             {
                 // A discarded baseline suffix cannot reappear after a later extension.
                 _baselineEnd = Math.Min(_baselineEnd, length);
+                foreach (long page in _staged.Keys.ToArray())
+                {
+                    long start = page * PageBytes;
+                    if (start >= length) _staged.Remove(page);
+                    else if (start + PageBytes > length)
+                    {
+                        var candidate = _staged[page];
+                        _staged[page] = candidate with { ValidPrefix = Math.Min(candidate.ValidPrefix, (int)(length - start)) };
+                    }
+                }
                 foreach (long page in _dirty.Keys.ToArray())
                 {
                     long start = page * PageBytes;
@@ -202,16 +243,18 @@ internal sealed class V8FuseRandomWriteSession : IV8FuseRandomWriteHandle
 
     // Geometry changes and discarded-then-reintroduced suffixes require
     // new authenticated ciphertext even when no dirty page exists for them.
-    private int[] ChangedOrdinals()
+    private int[] ChangedOrdinals() => ChangedOrdinals(_length, _baselineEnd);
+
+    private int[] ChangedOrdinals(long length, long baselineEnd, long first = -1, long last = -1)
     {
         var result = new List<int>();
-        int count = checked((int)Math.Max(1L, (_length + PageBytes - 1) / PageBytes));
+        int count = checked((int)Math.Max(1L, (length + PageBytes - 1) / PageBytes));
         for (int i = 0; i < count; i++)
         {
             long start = (long)i * PageBytes;
             long before = Math.Clamp(_originalLength - start, 0, PageBytes);
-            long after = Math.Clamp(_length - start, 0, PageBytes);
-            if (_dirty.ContainsKey(i) || before != after || after > 0 && start + after > _baselineEnd)
+            long after = Math.Clamp(length - start, 0, PageBytes);
+            if (_dirty.ContainsKey(i) || _staged.ContainsKey(i) || i >= first && i <= last || before != after || after > 0 && start + after > baselineEnd)
                 result.Add(i);
         }
         return result.ToArray();
@@ -278,9 +321,24 @@ internal sealed class V8FuseRandomWriteSession : IV8FuseRandomWriteHandle
             var range = target.Slice(copied, take);
             if (_dirty.TryGetValue(at / PageBytes, out var page))
                 page.AsMemory(within, take).CopyTo(range);
+            else if (_staged.TryGetValue(at / PageBytes, out var candidate))
+                await CopyStagedAsync(candidate, within, range, ct).ConfigureAwait(false);
             else await ReadBaselineExactlyAsync(at, range, ct).ConfigureAwait(false);
             copied += take;
         }
+    }
+
+    private async Task CopyStagedAsync(StagedPage candidate, int offset, Memory<byte> target, CancellationToken ct)
+    {
+        int count = Math.Max(0, Math.Min(target.Length, candidate.ValidPrefix - offset));
+        if (count > 0)
+        {
+            var page = await (_overlay ?? throw new InvalidOperationException("Missing overlay session."))
+                .ReadAsync(candidate.Handle, ct).ConfigureAwait(false);
+            try { page.AsMemory(offset, count).CopyTo(target); }
+            finally { CryptographicOperations.ZeroMemory(page); }
+        }
+        target.Span[count..].Clear();
     }
 
     private void RequireMutable()
@@ -323,6 +381,8 @@ internal sealed class V8FuseRandomWriteSession : IV8FuseRandomWriteHandle
     {
         foreach (var page in _dirty.Values) CryptographicOperations.ZeroMemory(page);
         _dirty.Clear();
+        _staged.Clear();
+        _overlay?.Dispose();
         if (Interlocked.Exchange(ref _baselineReleased, 1) == 0) _releaseBaseline();
     }
 

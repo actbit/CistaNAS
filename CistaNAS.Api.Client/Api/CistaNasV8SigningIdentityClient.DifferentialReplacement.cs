@@ -5,7 +5,7 @@ using CistaNAS.Shared.Crypto.V8;
 
 namespace CistaNAS.Client.Api;
 
-internal sealed record V8PrivateDifferentialWriteCapability(string Protocol, V8PinnedReadScope Target, long MaxPlainLength);
+internal sealed record V8PrivateDifferentialWriteCapability(string Protocol, V8PinnedReadScope Target, long MaxPlainLength, int MaxOverlayCandidates = 0);
 
 public sealed partial class CistaNasV8SigningIdentityClient
 {
@@ -49,13 +49,14 @@ public sealed partial class CistaNasV8SigningIdentityClient
                 await ReadReceiverJsonAsync<V8PinnedReadScope>(response, 4096, deadline.Token), V8DeltaSavePreparation.MaxLength);
         }
         var target = capability.Target;
-        if (capability.MaxPlainLength is <= 0 or > V8DeltaSavePreparation.MaxSupportedLength)
+        if (capability.MaxPlainLength is <= 0 or > V8DeltaSavePreparation.MaxSupportedLength
+            || capability.MaxOverlayCandidates is < 0 or > V8DeltaOverlayPage.MaxRetainedCandidates)
             throw new InvalidDataException("Invalid private differential logical capacity.");
         if (target.ContentGeneration is < 3 or > V8DeltaSavePreparation.MaxGeneration
             || target.File is not { } file || file.DeploymentId != expected.DeploymentId || file.VolumeId != expected.VolumeId
             || file.KeyEpoch != expected.KeyEpoch || file.FileId == Guid.Empty)
             throw new InvalidDataException("The private differential hint does not match the selected owner volume.");
-        return new(capability.Protocol, target, capability.MaxPlainLength);
+        return new(capability.Protocol, target, capability.MaxPlainLength, capability.MaxOverlayCandidates);
 
         static bool Missing(HttpResponseMessage response) => response.StatusCode == HttpStatusCode.NotFound
             || response.StatusCode == HttpStatusCode.OK && response.Content.Headers.ContentType?.MediaType == "text/html";
