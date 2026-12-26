@@ -77,8 +77,10 @@ internal sealed class V8RootFileUnlinkStore(AppDbContext db)
                     && r.CompletedGeneration == a.ExpectedGeneration + 1), ct))
             return V8DescriptorWriteResult.Conflict;
 
-        if (await db.Set<V8DeltaAdmissionRecord>().AsNoTracking().AnyAsync(r => r.DeploymentId == deployment
-            && r.VolumeId == volume && r.FileId == file && !r.Committed, ct))
+        if (await db.Set<V8DeltaDraftRecord>().AsNoTracking().AnyAsync(r => r.DeploymentId == deployment
+                && r.VolumeId == volume && r.FileId == file, ct)
+            || await db.Set<V8DeltaAdmissionRecord>().AsNoTracking().AnyAsync(r => r.DeploymentId == deployment
+                && r.VolumeId == volume && r.FileId == file && !r.Committed, ct))
             return V8DescriptorWriteResult.Conflict;
         var scope = new V8FileDekContext(deployment, volume, file, epoch);
         var canonical = await db.Set<V8FileDescriptorRecord>().AsNoTracking().SingleOrDefaultAsync(r =>

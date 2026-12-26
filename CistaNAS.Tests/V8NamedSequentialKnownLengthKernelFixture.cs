@@ -226,6 +226,7 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
         Assert.Equal(next, discovered);
         Assert.Null(await client.ReadPrivateDifferentialCapabilityAsync(owner, Guid.NewGuid(), login));
         int stageBefore = wire.DeltaStages, finalsBefore = wire.DeltaFinalSuccesses;
+        int draftStageLossBefore = wire.DraftStageDropped, draftFinalLossBefore = wire.DraftFinalDropped;
         int opens = 0;
         Guid Allocate() => Interlocked.Increment(ref opens) == 1 ? operation : Guid.NewGuid();
         byte[] Pattern(long at, int count) => Enumerable.Range(0, count)
@@ -321,8 +322,8 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                     Assert.Equal(2, opens);
                     Console.WriteLine($"V8_MANAGED_DIFFERENTIAL_RDWR_GROW_CROSS_CHUNK_FSYNC G{next.ContentGeneration} BYTES={length} CHANGED=3 REOPEN_NEXT");
                 }
-                Assert.Equal(stageBefore + 3, wire.DeltaStages);
-                Assert.Equal(finalsBefore + 1, wire.DeltaFinalSuccesses);
+                Assert.Equal(stageBefore + 3 + wire.DraftStageDropped - draftStageLossBefore, wire.DeltaStages);
+                Assert.Equal(finalsBefore + 1 + wire.DraftFinalDropped - draftFinalLossBefore, wire.DeltaFinalSuccesses);
             }, knownLengthTarget: discovered, knownLengthCommunication: communication,
             allocateKnownLengthOperation: Allocate, allowBoundedRandomReplacement: true,
             requireKernel: native, allowPrivateDifferentialReplacement: true);
@@ -337,6 +338,7 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
             await client.ReadPrivateDifferentialCapabilityAsync(owner, volume.Scope.VolumeId, login));
         Assert.Equal(next, discovered);
         int stages = wire.DeltaStages, finals = wire.DeltaFinalSuccesses, opens = 0;
+        int draftStageLossBefore = wire.DraftStageDropped, draftFinalLossBefore = wire.DraftFinalDropped;
         long middle = previousLength + 1024 * 1024;
         Guid Allocate() => Interlocked.Increment(ref opens) == 1 ? Guid.NewGuid() : operation;
         byte[] Pattern(long at, int count) => Enumerable.Range(0, count)
@@ -364,11 +366,11 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                             Assert.Equal(middle, RandomAccess.GetLength(handle));
                             Assert.Equal(finals, wire.DeltaFinalSuccesses);
                             Assert.Equal(0, NativeSequentialFsync(handle));
-                            Assert.Equal(stages + 1, wire.DeltaStages);
+                            Assert.Equal(stages + 1 + wire.DraftStageDropped - draftStageLossBefore, wire.DeltaStages);
                             Assert.Equal(0, NativeSequentialFsync(handle)); // clean, no new operation
                             RandomAccess.Write(handle, Pattern(middle, checked((int)(length - middle))), 0);
                             Assert.Equal(length, RandomAccess.GetLength(handle));
-                            Assert.Equal(finals + 1, wire.DeltaFinalSuccesses);
+                            Assert.Equal(finals + 1 + wire.DraftFinalDropped - draftFinalLossBefore, wire.DeltaFinalSuccesses);
                             Assert.Equal(0, NativeSequentialFsync(handle));
                         }
                         await WaitNoHandlesAsync(() => projection.HasActiveHandle);
@@ -393,18 +395,18 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                         Assert.Equal(middle, projection.GetOpenFileAttr(handle).Length);
                         Assert.Equal(finals, wire.DeltaFinalSuccesses);
                         await projection.FsyncAsync(handle, login);
-                        Assert.Equal(stages + 1, wire.DeltaStages);
+                        Assert.Equal(stages + 1 + wire.DraftStageDropped - draftStageLossBefore, wire.DeltaStages);
                         await projection.FsyncAsync(handle, login);
                         await projection.WriteAsync(handle, Pattern(middle, checked((int)(length - middle))), 0, login);
                         Assert.Equal(length, projection.GetOpenFileAttr(handle).Length);
-                        Assert.Equal(finals + 1, wire.DeltaFinalSuccesses);
+                        Assert.Equal(finals + 1 + wire.DraftFinalDropped - draftFinalLossBefore, wire.DeltaFinalSuccesses);
                         await projection.FsyncAsync(handle, login);
                     }
                     finally { await projection.ReleaseAsync(handle); }
                     Console.WriteLine($"V8_MANAGED_DIFFERENTIAL_O_APPEND_TWO_FSYNC G{next.ContentGeneration + 1} BYTES={length} CHANGED=2 SAME_HANDLE");
                 }
-                Assert.Equal(stages + 2, wire.DeltaStages);
-                Assert.Equal(finals + 2, wire.DeltaFinalSuccesses);
+                Assert.Equal(stages + 2 + wire.DraftStageDropped - draftStageLossBefore, wire.DeltaStages);
+                Assert.Equal(finals + 2 + wire.DraftFinalDropped - draftFinalLossBefore, wire.DeltaFinalSuccesses);
                 Assert.Equal(2, opens);
             }, knownLengthTarget: discovered, knownLengthCommunication: communication,
             allocateKnownLengthOperation: Allocate, allowBoundedRandomReplacement: true,

@@ -45,10 +45,34 @@ public sealed partial class CistaNasV8SigningIdentityClient
         var (layout, save) = await ReadPrivateDifferentialBaselineAsync(login, entry, groupKey, loginLifetime, linked.Token);
         if (layout.Scope.File != target.File || layout.Scope.ContentGeneration != target.ContentGeneration - 1)
             throw new InvalidDataException("The verified differential predecessor changed.");
-        using var draft = await V8DeltaSavePreparation.PrepareAsync(layout, save, operation, length, changed,
-            readChanged, groupKey, login.Pin, communication, login.SigningSalt, login.SigningDerivationVersion, linked.Token);
-        if (draft.Intent.Target != target) throw new InvalidDataException("Wrong prepared differential target.");
-        return await PublishPrivateDifferentialOwnerFileAsync(login, draft, loginLifetime, linked.Token);
+        // Reserve only the geometry before reading plaintext; acknowledge and
+        // wipe each ciphertext body before reading the next changed ordinal.
+        var intent = await V8DeltaSavePreparation.PrepareStreamingAsync(layout, save, operation, length, changed,
+            readChanged, async (chunk, body, token) =>
+            {
+                using var stage = await SendPrivateDifferentialExactAsync(login,
+                    $"/draft/stage/{target.ContentGeneration}/{operation:N}/{chunk.Ordinal}/{chunk.Revision}",
+                    body, "application/octet-stream", token, chunk.CiphertextSha256);
+                if (stage.StatusCode != HttpStatusCode.NoContent)
+                    throw new InvalidDataException("Unexpected differential draft stage response.");
+            }, groupKey, login.Pin, communication, login.SigningSalt, login.SigningDerivationVersion, linked.Token,
+            async (plan, token) =>
+            {
+                if (plan.Target != target || plan.SaveId != operation)
+                    throw new InvalidDataException("Wrong differential draft target.");
+                byte[] json = JsonSerializer.SerializeToUtf8Bytes(plan, new JsonSerializerOptions(JsonSerializerDefaults.Web));
+                try
+                {
+                    if (json.Length > V8PrivateDifferentialHttp.MaxIntentBytes)
+                        throw new InvalidDataException("The differential draft exceeds its wire bound.");
+                    using var begin = await SendPrivateDifferentialExactAsync(login, "/draft/begin", json, "application/json", token);
+                    if (begin.StatusCode != HttpStatusCode.NoContent)
+                        throw new InvalidDataException("Unexpected differential draft reservation response.");
+                }
+                finally { CryptographicOperations.ZeroMemory(json); }
+            });
+        if (intent.Target != target) throw new InvalidDataException("Wrong prepared differential target.");
+        return await ConfirmPrivateDifferentialAsync(login, intent, "/draft/final", linked.Token);
     }
 
     // Only the ordinary independently verified namespace entry is accepted
@@ -121,69 +145,83 @@ public sealed partial class CistaNasV8SigningIdentityClient
             throw new InvalidDataException("The private differential intent exceeds its wire bound.");
         try
         {
-            using (var begin = await SendExactAsync("/begin", json, "application/json", linked.Token))
+            using (var begin = await SendPrivateDifferentialExactAsync(login, "/begin", json, "application/json", linked.Token))
                 if (begin.StatusCode != HttpStatusCode.NoContent) throw new InvalidDataException("Unexpected differential admission response.");
             foreach (var chunk in changed)
             {
-                using var stage = await SendExactAsync($"/stage/{intent.Target.ContentGeneration}/{intent.SaveId:N}/{chunk.Ordinal}",
+                using var stage = await SendPrivateDifferentialExactAsync(login, $"/stage/{intent.Target.ContentGeneration}/{intent.SaveId:N}/{chunk.Ordinal}",
                     draft.ChangedCiphertext[chunk.Ordinal], "application/octet-stream", linked.Token);
                 if (stage.StatusCode != HttpStatusCode.NoContent) throw new InvalidDataException("Unexpected differential stage response.");
             }
-            // A response can also be interrupted after its headers; repeat
-            // only the identical final request, and never on a protocol mismatch.
+            return await ConfirmPrivateDifferentialAsync(login, intent, "/final", linked.Token);
+        }
+        finally { CryptographicOperations.ZeroMemory(json); }
+    }
+
+    private async Task<V8PinnedReadScope> ConfirmPrivateDifferentialAsync(V8OwnerVolumesSession login, V8DeltaIntent intent,
+        string path, CancellationToken token)
+    {
+        byte[] json = JsonSerializer.SerializeToUtf8Bytes(intent, new JsonSerializerOptions(JsonSerializerDefaults.Web));
+        try
+        {
+            if (json.Length > V8PrivateDifferentialHttp.MaxIntentBytes)
+                throw new InvalidDataException("The private differential intent exceeds its wire bound.");
+            // An interrupted response repeats the identical final request.
             for (int attempt = 0; ; attempt++)
             {
-                using var deadline = ReceiverDeadline(linked.Token);
-                using var final = await SendExactAsync("/final", json, "application/json", deadline.Token);
+                using var deadline = ReceiverDeadline(token);
+                using var final = await SendPrivateDifferentialExactAsync(login, path, json, "application/json", deadline.Token);
                 if (final.StatusCode != HttpStatusCode.OK)
                     throw new InvalidDataException("Unexpected differential completion response.");
                 V8PinnedReadScope completed;
                 try { completed = await ReadReceiverJsonAsync<V8PinnedReadScope>(final, 4096, deadline.Token).ConfigureAwait(false); }
-                catch (IOException) when (attempt == 0 && !linked.IsCancellationRequested) { continue; }
-                catch (HttpRequestException ex) when (attempt == 0 && !linked.IsCancellationRequested
+                catch (IOException) when (attempt == 0 && !token.IsCancellationRequested) { continue; }
+                catch (HttpRequestException ex) when (attempt == 0 && !token.IsCancellationRequested
                     && ex.HttpRequestError == HttpRequestError.ResponseEnded) { continue; }
                 if (completed != intent.Target) throw new InvalidDataException("The differential completion does not match the requested generation.");
                 return completed;
             }
         }
         finally { CryptographicOperations.ZeroMemory(json); }
+    }
 
-        async Task<HttpResponseMessage> SendExactAsync(string path, byte[] payload, string contentType, CancellationToken token)
+    private async Task<HttpResponseMessage> SendPrivateDifferentialExactAsync(V8OwnerVolumesSession login,
+        string path, ReadOnlyMemory<byte> payload, string contentType, CancellationToken token, string? ciphertextHash = null)
+    {
+        for (int attempt = 0; ; attempt++)
         {
-            for (int attempt = 0; ; attempt++)
+            token.ThrowIfCancellationRequested();
+            RequireOwnerVolumesSession(login);
+            using var request = CreateRequest(HttpMethod.Post, V8PrivateDifferentialHttp.Route + path);
+            request.Content = new ReadOnlyMemoryContent(payload);
+            request.Content.Headers.ContentType = new(contentType);
+            if (ciphertextHash is not null) request.Headers.Add(V8PrivateDifferentialHttp.HashHeader, ciphertextHash);
+            HttpResponseMessage response;
+            try { response = await _http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, token).ConfigureAwait(false); }
+            catch (HttpRequestException ex) when (attempt == 0 && !token.IsCancellationRequested
+                && ex.HttpRequestError is HttpRequestError.ResponseEnded or HttpRequestError.ConnectionError)
+            { continue; }
+            catch (OperationCanceledException) when (attempt == 0 && !token.IsCancellationRequested)
+            { continue; }
+            // Retry only an uncertain transient response, never conflict,
+            // authentication failure, redirect, or the stopped-writer policy.
+            if (response.StatusCode is HttpStatusCode.BadGateway or HttpStatusCode.GatewayTimeout && attempt == 0)
             {
-                token.ThrowIfCancellationRequested();
-                RequireOwnerVolumesSession(login);
-                using var request = CreateRequest(HttpMethod.Post, V8PrivateDifferentialHttp.Route + path);
-                request.Content = new ByteArrayContent(payload);
-                request.Content.Headers.ContentType = new(contentType);
-                HttpResponseMessage response;
-                try { response = await _http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, token).ConfigureAwait(false); }
-                catch (HttpRequestException ex) when (attempt == 0 && !token.IsCancellationRequested
-                    && ex.HttpRequestError is HttpRequestError.ResponseEnded or HttpRequestError.ConnectionError)
-                { continue; }
-                catch (OperationCanceledException) when (attempt == 0 && !token.IsCancellationRequested)
-                { continue; }
-                // Retry only an uncertain transient response, never conflict,
-                // authentication failure, redirect, or the stopped-writer policy.
-                if (response.StatusCode is HttpStatusCode.BadGateway or HttpStatusCode.GatewayTimeout && attempt == 0)
-                {
-                    response.Dispose();
-                    continue;
-                }
-                if (response.Headers.CacheControl?.NoStore != true)
-                {
-                    response.Dispose();
-                    throw new InvalidDataException("The private differential response is not explicitly non-cacheable.");
-                }
-                if (!response.IsSuccessStatusCode)
-                {
-                    var status = response.StatusCode;
-                    response.Dispose();
-                    throw new HttpRequestException("The private differential request was rejected.", null, status);
-                }
-                return response;
+                response.Dispose();
+                continue;
             }
+            if (response.Headers.CacheControl?.NoStore != true)
+            {
+                response.Dispose();
+                throw new InvalidDataException("The private differential response is not explicitly non-cacheable.");
+            }
+            if (!response.IsSuccessStatusCode)
+            {
+                var status = response.StatusCode;
+                response.Dispose();
+                throw new HttpRequestException("The private differential request was rejected.", null, status);
+            }
+            return response;
         }
     }
 }

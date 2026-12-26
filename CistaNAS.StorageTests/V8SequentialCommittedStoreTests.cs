@@ -74,10 +74,7 @@ public sealed class V8SequentialCommittedStoreTests
             if (seaweed) Assert.Empty(await storage.ListAsync());
             await using (var setup = Open())
             {
-                if (differential)
-                    await setup.Database.GetService<IMigrator>().MigrateAsync(pg
-                        ? "20261225230543_V8DifferentialManifest" : "20261225230519_V8DifferentialManifest");
-                else await setup.Database.MigrateAsync();
+                await setup.Database.MigrateAsync();
                 Assert.False(setup.Database.HasPendingModelChanges());
                 setup.Users.Add(new() { Id = owner, UserName = owner, NormalizedUserName = owner.ToUpperInvariant() });
                 await setup.SaveChangesAsync();
@@ -195,6 +192,74 @@ public sealed class V8SequentialCommittedStoreTests
                     if (ordinal == 1) bytes.AsSpan(13, 4).Fill(0xa5);
                     return bytes;
                 }
+                ReadOnlyMemory<byte> priorBody = default;
+                byte[]? priorPlain = null;
+                var seen = new List<V8DeltaChunk>();
+                V8DeltaDraftPlan? reservedPlan = null;
+                var streaming = await V8DeltaSavePreparation.PrepareStreamingAsync(layout, request.SaveId, Guid.NewGuid(),
+                    finalLength, changed, (ordinal, length, _) =>
+                    {
+                        Assert.NotNull(reservedPlan);
+                        Assert.True(priorBody.Span.IndexOfAnyExcept((byte)0) < 0);
+                        priorPlain = Pattern(ordinal, length);
+                        return ValueTask.FromResult(priorPlain);
+                    }, async (chunk, body, token) =>
+                    {
+                        Assert.NotNull(priorPlain);
+                        Assert.True(priorPlain.AsSpan().IndexOfAnyExcept((byte)0) < 0);
+                        Assert.Equal(chunk.CiphertextLength, body.Length);
+                        Assert.Equal(chunk.CiphertextSha256, Convert.ToHexString(SHA256.HashData(body.Span)));
+                        await Task.Yield();
+                        token.ThrowIfCancellationRequested();
+                        Assert.Equal(chunk.CiphertextSha256, Convert.ToHexString(SHA256.HashData(body.Span)));
+                        priorBody = body;
+                        seen.Add(chunk);
+                    }, group, pin, communication, enrollment.Salt, 1, login.Token, (plan, token) =>
+                    {
+                        token.ThrowIfCancellationRequested();
+                        Assert.Null(priorPlain);
+                        Assert.Empty(seen);
+                        Assert.Equal(changed, plan.ChangedOrdinals);
+                        Assert.Equal(finalLength, plan.Length);
+                        Assert.Equal(request.SaveId, plan.BaselineSaveId);
+                        Assert.Equal(changed.Sum(i => (long)V8DeltaSavePreparation.BodyLength(finalLength, i)), plan.ReservedCiphertextBytes);
+                        reservedPlan = plan;
+                        return ValueTask.CompletedTask;
+                    });
+                Assert.Equal(reservedPlan!.Target, streaming.Target);
+                Assert.Equal(reservedPlan.SaveId, streaming.SaveId);
+                Assert.Equal(changed, seen.Select(c => c.Ordinal));
+                Assert.Equal(seen, streaming.Chunks.Where(c => c.Changed));
+                Assert.True(priorBody.Span.IndexOfAnyExcept((byte)0) < 0);
+                Assert.NotNull(V8ConferredFileVerification.VerifyMetadata(streaming.Target, pin, enrollment.Card,
+                    streaming.OwnerProof, streaming.EncryptedMetadata));
+                int failedReads = 0;
+                await Assert.ThrowsAsync<IOException>(() => V8DeltaSavePreparation.PrepareStreamingAsync(layout,
+                    request.SaveId, Guid.NewGuid(), finalLength, changed, (ordinal, length, _) =>
+                    {
+                        failedReads++;
+                        return ValueTask.FromResult(Pattern(ordinal, length));
+                    }, (_, body, _) =>
+                    {
+                        priorBody = body;
+                        throw new IOException("synthetic acknowledgement loss");
+                    }, group, pin, communication, enrollment.Salt, 1, login.Token));
+                Assert.Equal(1, failedReads);
+                Assert.True(priorBody.Span.IndexOfAnyExcept((byte)0) < 0);
+                await Assert.ThrowsAsync<IOException>(() => V8DeltaSavePreparation.PrepareStreamingAsync(layout,
+                    request.SaveId, Guid.NewGuid(), finalLength, changed, (_, _, _) =>
+                        throw new InvalidOperationException("A denied reservation must not read plaintext."),
+                    (_, _, _) => throw new InvalidOperationException("A denied reservation must not encrypt a body."),
+                    group, pin, communication, enrollment.Salt, 1, login.Token,
+                    (_, _) => throw new IOException("synthetic reservation denial")));
+                await Assert.ThrowsAsync<CryptographicException>(() => V8DeltaSavePreparation.PrepareStreamingAsync(layout,
+                    request.SaveId, Guid.NewGuid(), finalLength, changed,
+                    (_, _, _) => throw new InvalidOperationException("Wrong password must not read plaintext."),
+                    (_, _, _) => throw new InvalidOperationException("Wrong password must not encrypt a body."),
+                    group, pin, "wrong synthetic communication password"u8.ToArray(), enrollment.Salt, 1, login.Token,
+                    (_, _) => throw new InvalidOperationException("Wrong password must not reserve capacity.")));
+                Console.WriteLine("V8_DELTA_STREAM_PREPARATION_ACK_THEN_WIPE ONE_BODY FAILED_ACK_STOPS RESERVE_BEFORE_READ WRONG_PASSWORD_NO_RESERVE");
+
                 using var draft = await V8DeltaSavePreparation.PrepareAsync(layout, request.SaveId, Guid.NewGuid(),
                     finalLength, changed, (ordinal, length, _) => ValueTask.FromResult(Pattern(ordinal, length)),
                     group, pin, communication, enrollment.Salt, 1, login.Token);
@@ -332,6 +397,9 @@ public sealed class V8SequentialCommittedStoreTests
                 // signed admission/ordinal rows and the independent prior pair.
                 await using (var upgrade = Open())
                 {
+                    // Exercise a populated synthetic G3 old schema, then upgrade it.
+                    await upgrade.Database.GetService<IMigrator>().MigrateAsync(pg
+                        ? "20261225230543_V8DifferentialManifest" : "20261225230519_V8DifferentialManifest");
                     await upgrade.Database.MigrateAsync();
                     Assert.Empty(await upgrade.Database.GetPendingMigrationsAsync());
                     var migrated = Assert.IsType<V8DeltaCommitted>(await new V8DeltaCommittedStore(upgrade, storage, pin)
@@ -361,37 +429,118 @@ public sealed class V8SequentialCommittedStoreTests
                 Assert.Equal(3, shrunk.Objects[1].OriginKind);
                 Assert.Equal(draft.Intent.SaveId, shrunk.Objects[1].OriginSaveId);
                 var shrunkLayout = OpenDeltaLayout(shrunk);
-                using var grown = await V8DeltaSavePreparation.PrepareAsync(shrunkLayout, smaller.Intent.SaveId, Guid.NewGuid(),
+                V8DeltaDraftPlan? growPlan = null;
+                int stageCount = 0;
+                var grown = await V8DeltaSavePreparation.PrepareStreamingAsync(shrunkLayout, smaller.Intent.SaveId, Guid.NewGuid(),
                     finalLength, [0, 16, 17], (ordinal, length, _) => ValueTask.FromResult(Pattern(ordinal, length)),
-                    group, pin, communication, enrollment.Salt, 1, login.Token);
-                Assert.All(grown.Intent.Chunks.Where(c => c.Changed), c => Assert.Equal(3, c.Revision));
-                foreach (var chunk in grown.Intent.Chunks.Where(c => c.Changed))
+                    async (chunk, body, token) =>
+                    {
+                        Assert.NotNull(growPlan);
+                        Assert.Equal(3, chunk.Revision);
+                        byte[] exact = body.ToArray();
+                        try
+                        {
+                            await using var stageDb = Open();
+                            var service = new V8DeltaCommittedStore(stageDb, storage, pin);
+                            if (stageCount == 0)
+                            {
+                                using var misSized = new MemoryStream(exact, writable: false);
+                                await Assert.ThrowsAsync<InvalidDataException>(() => service.StageDraftChunkAsync(growPlan.Target,
+                                    growPlan.SaveId, chunk with { CiphertextLength = chunk.CiphertextLength - 1 }, misSized, token));
+                                Assert.Equal(0, misSized.Position);
+                                using var shortBody = new MemoryStream(exact, 0, exact.Length - 1, writable: false);
+                                await Assert.ThrowsAsync<EndOfStreamException>(() => service.StageDraftChunkAsync(growPlan.Target,
+                                    growPlan.SaveId, chunk, shortBody, token));
+                                using var conflicting = new MemoryStream(exact, writable: false);
+                                await Assert.ThrowsAsync<InvalidDataException>(() => service.StageDraftChunkAsync(growPlan.Target,
+                                    growPlan.SaveId, chunk with { CiphertextSha256 = new string('0', 64) }, conflicting, token));
+                                Assert.Equal(0, conflicting.Position);
+                            }
+                            using var stream = new FragmentedCiphertext(exact);
+                            await service.StageDraftChunkAsync(growPlan.Target, growPlan.SaveId, chunk, stream, token);
+                            Assert.Equal(exact.Length, stream.Consumed);
+                            var keys = (await storage.ListAsync()).OrderBy(k => k, StringComparer.Ordinal).ToArray();
+                            await using var restarted = Open();
+                            using var retryBody = new MemoryStream(exact, writable: false);
+                            await new V8DeltaCommittedStore(restarted, storage, pin).StageDraftChunkAsync(growPlan.Target,
+                                growPlan.SaveId, chunk, retryBody, token);
+                            Assert.Equal(keys, (await storage.ListAsync()).OrderBy(k => k, StringComparer.Ordinal));
+                            stageCount++;
+                        }
+                        finally { CryptographicOperations.ZeroMemory(exact); }
+                    }, group, pin, communication, enrollment.Salt, 1, login.Token, async (plan, token) =>
+                    {
+                        growPlan = plan;
+                        await using (var firstDraftDb = Open())
+                            await new V8DeltaCommittedStore(firstDraftDb, storage, pin).BeginDraftAsync(plan, token);
+                        await using var resumed = Open();
+                        var service = new V8DeltaCommittedStore(resumed, storage, pin);
+                        await service.BeginDraftAsync(plan, token);
+                        await Assert.ThrowsAsync<InvalidDataException>(() => service.BeginDraftAsync(plan with { SaveId = Guid.NewGuid() }, token));
+                        Assert.Equal(1, await resumed.Set<V8DeltaDraftRecord>().CountAsync(token));
+                        Assert.Equal(3, await resumed.Set<V8DeltaDraftChunkRecord>().CountAsync(token));
+                        Assert.Equal(0, await resumed.Set<V8DeltaAdmissionRecord>().CountAsync(r => r.SaveId == plan.SaveId, token));
+                        await using (var rollbackAttempt = Open())
+                            await Assert.ThrowsAnyAsync<DbException>(() => rollbackAttempt.Database.GetService<IMigrator>().MigrateAsync(
+                                pg ? "20261225233959_V8RepeatedDifferentialManifest" : "20261225233955_V8RepeatedDifferentialManifest", token));
+                        Assert.Equal(1, await resumed.Set<V8DeltaDraftRecord>().CountAsync(token));
+                        Assert.Equal(4L, (await resumed.V8VolumeAuthorities.AsNoTracking().SingleAsync(token)).CatalogRevision);
+                        Assert.NotNull(await service.DescribeOwnAsync(smaller.Intent.Target, token));
+                        Assert.Null(await service.DescribeOwnAsync(plan.Target, token));
+                        var visibleName = await VerifyListedNameAsync(resumed, storage, 4);
+                        var blockedRename = V8NamespaceRecords.Seal("draft-blocked-rename.bin", group, visibleName.Mutation with
+                        {
+                            NodeRevision = 2, ContentGeneration = 4, OperationId = Guid.NewGuid()
+                        }, pin, communication, enrollment.Salt, 1);
+                        var blockedUnlink = V8NamespaceRecords.SealRootUnlink(visibleName, 4, Guid.NewGuid(), pin,
+                            communication, enrollment.Salt, 1);
+                        await using (var attempt = Open())
+                            Assert.Equal(V8DescriptorWriteResult.Conflict, await new V8RootNoReplaceRenameStore(attempt)
+                                .RenameFirstRootFileAsync(owner, visibleName, blockedRename, token));
+                        await using (var attempt = Open())
+                            Assert.Equal(V8DescriptorWriteResult.Conflict, await new V8RootFileUnlinkStore(attempt)
+                                .UnlinkAsync(owner, blockedUnlink, token));
+                        await Assert.ThrowsAsync<InvalidDataException>(() => V8PairedSnapshotVerifier.VerifySignedNamespaceAsync(
+                            resumed, storage, new(scope.DeploymentId, scope.VolumeId, 1, 4), pin, token));
+                    });
+                Assert.Equal(3, stageCount);
+                Assert.All(grown.Chunks.Where(c => c.Changed), c => Assert.Equal(3, c.Revision));
+                await using (var preConversion = Open())
                 {
-                    await using var stageDb = Open();
-                    using var stream = new FragmentedCiphertext(grown.ChangedCiphertext[chunk.Ordinal]);
-                    await new V8DeltaCommittedStore(stageDb, storage, pin).StageChunkAsync(grown.Intent, chunk.Ordinal, stream, login.Token);
+                    Assert.Equal(3, await preConversion.Set<V8DeltaDraftChunkRecord>().CountAsync(r => r.CiphertextSha256 != null));
+                    Assert.Equal(0, await preConversion.Set<V8DeltaAdmissionRecord>().CountAsync(r => r.SaveId == grown.SaveId));
+                    var changedHash = grown.Chunks.Select(c => c.Ordinal == 0
+                        ? c with { CiphertextSha256 = new string('0', 64) } : c).ToArray();
+                    await Assert.ThrowsAsync<InvalidDataException>(() => new V8DeltaCommittedStore(preConversion, storage, pin)
+                        .FinalizeDraftAsync(grown with { Chunks = changedHash }, login.Token));
+                    Assert.Equal(1, await preConversion.Set<V8DeltaDraftRecord>().CountAsync());
                 }
+                Console.WriteLine("V8_DELTA_DURABLE_DRAFT_STAGE_REPLAY ONE_AT_A_TIME CONFLICT_DENIED PAIR_BLOCKED DOWNGRADE_DENIED RENAME_UNLINK_DENIED");
                 await using (var commitG5 = Open())
                 {
                     var service = new V8DeltaCommittedStore(commitG5, storage, pin);
-                    Assert.Equal(grown.Intent.Target, await service.FinalizeAsync(grown.Intent, login.Token));
+                    Assert.Equal(grown.Target, await service.FinalizeDraftAsync(grown, login.Token));
                     // Retrying old operation IDs returns their historical exact
                     // result, not a new publication or the current generation.
                     Assert.Equal(draft.Intent.Target, await service.FinalizeAsync(draft.Intent, login.Token));
                     Assert.Equal(smaller.Intent.Target, await service.FinalizeAsync(smaller.Intent, login.Token));
                 }
                 await using var latestDb = Open();
+                Assert.Empty(await latestDb.Set<V8DeltaDraftRecord>().ToArrayAsync());
+                Assert.Empty(await latestDb.Set<V8DeltaDraftChunkRecord>().ToArrayAsync());
+                Assert.Equal(growPlan!.ReservedCiphertextBytes,
+                    (await latestDb.Set<V8DeltaAdmissionRecord>().SingleAsync(r => r.SaveId == grown.SaveId)).ReservedCiphertextBytes);
                 Assert.Equal(5, await latestDb.Set<V8SaveOperationReceipt>().CountAsync());
                 Assert.Equal(5L, (await latestDb.V8VolumeAuthorities.AsNoTracking().SingleAsync()).CatalogRevision);
                 var latestStore = new V8DeltaCommittedStore(latestDb, storage, pin);
                 Assert.Null(await latestStore.DescribeOwnAsync(smaller.Intent.Target));
-                var newest = Assert.IsType<V8DeltaCommitted>(await latestStore.DescribeOwnAsync(grown.Intent.Target));
+                var newest = Assert.IsType<V8DeltaCommitted>(await latestStore.DescribeOwnAsync(grown.Target));
                 Assert.Equal(3, newest.History.Count);
                 Assert.Equal(3, newest.Objects[16].Revision);
                 Assert.Equal(3, newest.Objects[17].Revision);
                 Assert.Equal(1, newest.Objects[1].Revision);
                 Assert.Equal(draft.Intent.SaveId, newest.Objects[1].OriginSaveId);
-                Assert.Null(await latestStore.ReadOwnChunkAsync(grown.Intent.Target, 16, 0));
+                Assert.Null(await latestStore.ReadOwnChunkAsync(grown.Target, 16, 0));
                 Assert.Equal(keysBeforeRetry.Length + 3, (await storage.ListAsync()).Count);
                 Assert.Equal(finalSha, await ReadShaAsync(OpenDeltaLayout(newest), i => newest.Objects[i].Key, storage));
                 Assert.Equal(V8AtomicNamedCreate.Digest(await VerifyListedNameAsync(afterPair, afterObjects, 2)),
@@ -404,7 +553,7 @@ public sealed class V8SequentialCommittedStoreTests
                 Assert.Equal(latestCopy, await V8PairedSnapshotVerifier.VerifySignedNamespaceAsync(latestPair, latestObjects,
                     new(scope.DeploymentId, scope.VolumeId, 1, 5), pin));
                 var latestRestored = Assert.IsType<V8DeltaCommitted>(
-                    await new V8DeltaCommittedStore(latestPair, latestObjects, pin).DescribeOwnAsync(grown.Intent.Target));
+                    await new V8DeltaCommittedStore(latestPair, latestObjects, pin).DescribeOwnAsync(grown.Target));
                 Assert.Equal(finalSha, await ReadShaAsync(OpenDeltaLayout(latestRestored), i => latestRestored.Objects[i].Key, latestObjects));
                 // A first root rename updates only the signed namespace, not the
                 // immutable file generation or bytes. A later differential save
@@ -422,7 +571,7 @@ public sealed class V8SequentialCommittedStoreTests
                     Assert.Equal(V8DescriptorWriteResult.AlreadyWritten, await new V8RootFileUnlinkStore(replayUnlink).UnlinkAsync(owner, unlink));
                 await using (var terminalDb = Open(phase: "deltaunlink"))
                 {
-                    Assert.Null(await new V8DeltaCommittedStore(terminalDb, latestObjects, pin).DescribeOwnAsync(grown.Intent.Target));
+                    Assert.Null(await new V8DeltaCommittedStore(terminalDb, latestObjects, pin).DescribeOwnAsync(grown.Target));
                     var hidden = Assert.IsType<V8NamespaceSnapshot>(await new V8NamespaceReadService(terminalDb, latestObjects)
                         .ListAsync(scope.DeploymentId, scope.VolumeId, scope.KeyEpoch, owner, null, login.Token));
                     Assert.Empty(hidden.Entries);
@@ -446,7 +595,7 @@ public sealed class V8SequentialCommittedStoreTests
                 await RestoreCopyAsync("renamepending");
                 await using (var pending = Open(phase: "renamepending"))
                 {
-                    using var pendingSave = await V8DeltaSavePreparation.PrepareAsync(OpenDeltaLayout(newest), grown.Intent.SaveId,
+                    using var pendingSave = await V8DeltaSavePreparation.PrepareAsync(OpenDeltaLayout(newest), grown.SaveId,
                         Guid.NewGuid(), finalLength, [0], (ordinal, length, _) => ValueTask.FromResult(Pattern(ordinal, length)),
                         group, pin, communication, enrollment.Salt, 1, login.Token);
                     await new V8DeltaCommittedStore(pending, latestObjects, pin).BeginAsync(pendingSave.Intent, login.Token);
@@ -462,8 +611,8 @@ public sealed class V8SequentialCommittedStoreTests
                         await new V8RootNoReplaceRenameStore(replay).RenameFirstRootFileAsync(owner, oldName, proposed));
                 Assert.Equal(beforeRenameCount, (await storage.ListAsync()).Count);
                 await using var renamedDb = Open();
-                var renamed = Assert.IsType<V8DeltaCommitted>(await new V8DeltaCommittedStore(renamedDb, storage, pin).DescribeOwnAsync(grown.Intent.Target));
-                using var afterRenameSave = await V8DeltaSavePreparation.PrepareAsync(OpenDeltaLayout(renamed), grown.Intent.SaveId, Guid.NewGuid(),
+                var renamed = Assert.IsType<V8DeltaCommitted>(await new V8DeltaCommittedStore(renamedDb, storage, pin).DescribeOwnAsync(grown.Target));
+                using var afterRenameSave = await V8DeltaSavePreparation.PrepareAsync(OpenDeltaLayout(renamed), grown.SaveId, Guid.NewGuid(),
                     finalLength, [0], (ordinal, length, _) => ValueTask.FromResult(Pattern(ordinal, length)), group, pin, communication,
                     enrollment.Salt, 1, login.Token);
                 await using (var savingRenamed = Open())
@@ -499,7 +648,7 @@ public sealed class V8SequentialCommittedStoreTests
                 // generation's referenced objects remain complete.
                 await latestPair.Set<V8DeltaChunkRecord>().Where(r => r.SaveId == draft.Intent.SaveId && r.Ordinal == 16)
                     .ExecuteUpdateAsync(u => u.SetProperty(r => r.CiphertextSha256, new byte[32]));
-                Assert.Null(await new V8DeltaCommittedStore(latestPair, latestObjects, pin).DescribeOwnAsync(grown.Intent.Target));
+                Assert.Null(await new V8DeltaCommittedStore(latestPair, latestObjects, pin).DescribeOwnAsync(grown.Target));
                 await Assert.ThrowsAsync<InvalidDataException>(() => V8PairedSnapshotVerifier.VerifySignedNamespaceAsync(
                     latestPair, latestObjects, new(scope.DeploymentId, scope.VolumeId, 1, 5), pin));
                 Assert.Equal(report, await V8PairedSnapshotVerifier.VerifySignedNamespaceAsync(finalPair, finalObjects,

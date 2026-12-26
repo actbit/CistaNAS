@@ -83,6 +83,43 @@ internal static class V8PrivateDifferentialEndpoints
                 ? Results.Ok(new V8PrivateDifferentialBaseline(scope, id)) : Results.NotFound();
         });
 
+        api.MapPost("/draft/begin", async Task<IResult> (HttpContext http, CancellationToken ct) =>
+        {
+            if (!ValidJson(http)) return Results.BadRequest();
+            var plan = await http.Request.ReadFromJsonAsync<V8DeltaDraftPlan>(IntentJson, ct);
+            if (plan?.Target is not { } target || target.File != file
+                || target.ContentGeneration is < 3 or > V8DeltaSavePreparation.MaxGeneration)
+                return Results.NotFound();
+            await using var db = open();
+            await new V8DeltaCommittedStore(db, objects, pin).BeginDraftAsync(plan, ct);
+            return Results.NoContent();
+        });
+
+        api.MapPost("/draft/stage/{generation:long}/{save:guid}/{ordinal:int}/{revision:int}", async Task<IResult> (
+            HttpContext http, long generation, Guid save, int ordinal, int revision, CancellationToken ct) =>
+        {
+            if (generation is < 3 or > V8DeltaSavePreparation.MaxGeneration || save == Guid.Empty
+                || ordinal is < 0 or >= V8DeltaSavePreparation.MaxChunks || revision is < 0 or > 32
+                || http.Request.ContentLength is not (> 0 and <= V8PrivateDifferentialHttp.MaxChunkBody)
+                || !string.Equals(http.Request.ContentType, "application/octet-stream", StringComparison.OrdinalIgnoreCase)
+                || !http.Request.Headers.TryGetValue(V8PrivateDifferentialHttp.HashHeader, out var header)
+                || header.Count != 1 || header[0] is not { Length: 64 } hash)
+                return Results.BadRequest();
+            await using var db = open();
+            await new V8DeltaCommittedStore(db, objects, pin).StageDraftChunkAsync(new(file, generation), save,
+                new(ordinal, revision, (int)http.Request.ContentLength.Value, hash, true), http.Request.Body, ct);
+            return Results.NoContent();
+        });
+
+        api.MapPost("/draft/final", async Task<IResult> (HttpContext http, CancellationToken ct) =>
+        {
+            if (!ValidJson(http)) return Results.BadRequest();
+            var intent = await http.Request.ReadFromJsonAsync<V8DeltaIntent>(IntentJson, ct);
+            if (!Matches(intent)) return Results.NotFound();
+            await using var db = open();
+            return Results.Ok(await new V8DeltaCommittedStore(db, objects, pin).FinalizeDraftAsync(intent!, ct));
+        });
+
         api.MapPost("/begin", async Task<IResult> (HttpContext http, CancellationToken ct) =>
         {
             if (!ValidJson(http)) return Results.BadRequest();

@@ -1,0 +1,201 @@
+using System.Security.Cryptography;
+using System.Text.Json;
+using CistaNAS.Shared.Crypto.V8;
+using CistaNAS.Web.Identity;
+using Microsoft.EntityFrameworkCore;
+
+namespace CistaNAS.Web.Services.V8;
+
+internal sealed partial class V8DeltaCommittedStore
+{
+    internal async Task BeginDraftAsync(V8DeltaDraftPlan supplied, CancellationToken ct = default)
+    {
+        if (!DraftImmutableCreate) throw new NotSupportedException("Immutable staging is required.");
+        if (supplied?.Target is not { File: { } file } || supplied.ChangedOrdinals is null
+            || supplied.ChangedOrdinals.Count > 16 || supplied.Target.ContentGeneration is < 3 or > V8DeltaSavePreparation.MaxGeneration
+            || file.DeploymentId == Guid.Empty || file.VolumeId == Guid.Empty || file.FileId == Guid.Empty || file.KeyEpoch < 1)
+            throw new InvalidDataException("Invalid differential draft scope.");
+        var changed = supplied.ChangedOrdinals.ToArray();
+        RequireStandalone();
+        await using var tx = await DraftDb.Database.BeginTransactionAsync(ct);
+        _ = await LockAsync(file, ct);
+        await RequireDraftOwnerAsync(file, ct);
+        var baseline = await RequireCurrentBaselineAsync(supplied.Target, supplied.BaselineSaveId, null, ct);
+        var plan = V8DeltaSavePreparation.CreateDraftPlan(supplied.Target, supplied.BaselineSaveId, supplied.SaveId,
+            baseline.Length, supplied.Length, changed);
+        if (supplied.ChunkBytes != plan.ChunkBytes || supplied.ReservedCiphertextBytes != plan.ReservedCiphertextBytes)
+            throw new InvalidDataException("Draft geometry and reservation bytes do not match.");
+        var digest = DraftDigest(plan);
+        var existing = await Drafts(file).AsNoTracking().SingleOrDefaultAsync(ct);
+        if (existing is not null)
+        {
+            var (bound, _) = await ValidateDraftAsync(existing, baseline, plan.Target, plan.SaveId, ct);
+            if (!CryptographicOperations.FixedTimeEquals(DraftDigest(bound), digest))
+                throw new InvalidDataException("A differential draft already has a different plan.");
+            await tx.CommitAsync(ct);
+            return;
+        }
+        if (await Admissions(file).AnyAsync(r => !r.Committed || r.SaveId == plan.SaveId
+                || r.ExpectedGeneration == plan.Target.ContentGeneration - 1, ct)
+            || await DraftDb.Set<V8SaveOperationReceipt>().AsNoTracking().AnyAsync(r =>
+                r.DeploymentId == file.DeploymentId && r.VolumeId == file.VolumeId && r.FileId == file.FileId
+                && r.SaveId == plan.SaveId, ct))
+            throw new InvalidDataException("Another operation already reserved this file or save ID.");
+        await CheckDraftAndAdmissionBudgetAsync(file, plan.ReservedCiphertextBytes, ct);
+        DraftDb.Add(new V8DeltaDraftRecord
+        {
+            DeploymentId = file.DeploymentId, VolumeId = file.VolumeId, FileId = file.FileId, SaveId = plan.SaveId,
+            FormatVersion = 1, KeyEpoch = file.KeyEpoch, OwnerId = Owner, OwnerFingerprint = DraftPin.Fingerprint.ToUpperInvariant(),
+            ExpectedGeneration = plan.Target.ContentGeneration - 1, BaselineSaveId = plan.BaselineSaveId,
+            PlaintextLength = plan.Length, ChunkBytes = plan.ChunkBytes,
+            ReservedCiphertextBytes = plan.ReservedCiphertextBytes, PlanSha256 = digest
+        });
+        foreach (int ordinal in plan.ChangedOrdinals)
+            DraftDb.Add(new V8DeltaDraftChunkRecord
+            {
+                DeploymentId = file.DeploymentId, VolumeId = file.VolumeId, FileId = file.FileId, SaveId = plan.SaveId,
+                Ordinal = ordinal, Revision = V8DeltaSavePreparation.RevisionForChange(plan.Target.ContentGeneration,
+                    ordinal < baseline.Objects.Length),
+                CiphertextLength = V8DeltaSavePreparation.BodyLength(plan.Length, ordinal)
+            });
+        await DraftDb.SaveChangesAsync(ct);
+        await tx.CommitAsync(ct);
+        DraftDb.ChangeTracker.Clear();
+    }
+
+    // Bind the exact declaration in a short authority transaction, then immutable
+    // create and verified readback outside the transaction. Only identical
+    // ciphertext may retry following an uncertain response.
+    internal async Task StageDraftChunkAsync(V8PinnedReadScope target, Guid saveId, V8DeltaChunk declaration,
+        Stream source, CancellationToken ct = default)
+    {
+        ArgumentNullException.ThrowIfNull(source);
+        if (!DraftImmutableCreate) throw new NotSupportedException("Immutable staging is required.");
+        if (target is not { File: { } file } || target.ContentGeneration is < 3 or > V8DeltaSavePreparation.MaxGeneration
+            || file.DeploymentId == Guid.Empty || file.VolumeId == Guid.Empty || file.FileId == Guid.Empty || file.KeyEpoch < 1
+            || saveId == Guid.Empty || declaration is not { Changed: true, CiphertextSha256.Length: 64 }
+            || !declaration.CiphertextSha256.All(c => c is >= '0' and <= '9' or >= 'A' and <= 'F'))
+            throw new InvalidDataException("Invalid differential draft declaration.");
+        var hash = Convert.FromHexString(declaration.CiphertextSha256);
+        Baseline baseline;
+        V8DeltaObject item;
+        RequireStandalone();
+        await using (var tx = await DraftDb.Database.BeginTransactionAsync(ct))
+        {
+            _ = await LockAsync(file, ct);
+            await RequireDraftOwnerAsync(file, ct);
+            var draft = await Drafts(file).AsNoTracking().SingleOrDefaultAsync(ct)
+                ?? throw new InvalidDataException("The differential draft was not reserved.");
+            baseline = await RequireCurrentBaselineAsync(target, draft.BaselineSaveId, null, ct);
+            var (_, rows) = await ValidateDraftAsync(draft, baseline, target, saveId, ct);
+            var declared = rows.SingleOrDefault(r => r.Ordinal == declaration.Ordinal)
+                ?? throw new InvalidDataException("The ordinal is not a reserved changed draft chunk.");
+            if (declared.Revision != declaration.Revision || declared.CiphertextLength != declaration.CiphertextLength)
+                throw new InvalidDataException("The declaration changed reserved ordinal geometry.");
+            if (declared.CiphertextSha256 is null)
+            {
+                if (await DraftChunks(file, saveId).Where(r => r.Ordinal == declaration.Ordinal && r.CiphertextSha256 == null)
+                    .ExecuteUpdateAsync(u => u.SetProperty(r => r.CiphertextSha256, hash), ct) != 1)
+                    throw new InvalidDataException("The exact draft declaration was not applied.");
+            }
+            else if (!CryptographicOperations.FixedTimeEquals(declared.CiphertextSha256, hash))
+                throw new InvalidDataException("A draft ordinal was already bound to different ciphertext.");
+            item = new(declaration.Ordinal, declaration.Revision, declaration.CiphertextLength, declaration.CiphertextSha256,
+                ChangedKey(file, saveId, declaration.Ordinal), 2, saveId);
+            await tx.CommitAsync(ct);
+        }
+        byte[] body = new byte[item.Length], extra = new byte[1];
+        try
+        {
+            await source.ReadExactlyAsync(body.AsMemory(), ct);
+            if (await source.ReadAsync(extra.AsMemory(), ct) != 0 || !MatchesHash(body, item.Sha256))
+                throw new InvalidDataException("The draft body does not match the bound declaration.");
+            await StageVerifiedBodyAsync(baseline, item, body, ct);
+        }
+        finally
+        {
+            CryptographicOperations.ZeroMemory(body);
+            CryptographicOperations.ZeroMemory(extra);
+        }
+    }
+
+    internal async Task<V8PinnedReadScope> FinalizeDraftAsync(V8DeltaIntent supplied, CancellationToken ct = default)
+    {
+        if (!DraftImmutableCreate) throw new NotSupportedException("Immutable staging is required.");
+        var intent = Snapshot(supplied);
+        var digest = Digest(intent);
+        var admitted = await ReserveAsync(intent, digest, ct, requireDraftOrExisting: true);
+        if (!admitted.Committed) await VerifyAllAndPublishAsync(intent, digest, admitted, ct);
+        return intent.Target;
+    }
+
+    private async Task RequireDraftOwnerAsync(V8FileDekContext file, CancellationToken ct)
+    {
+        var card = await V8SequentialNamedLineage.ReadOwnerCardAsync(DraftDb, file.DeploymentId, Owner, ct);
+        if (card is null || !V8ContactIdentity.TryConfirmPin(card, file.DeploymentId, Owner, DraftPin.Fingerprint, out _))
+            throw new InvalidDataException("The differential draft owner pin does not match.");
+    }
+
+    private async Task<(V8DeltaDraftPlan Plan, V8DeltaDraftChunkRecord[] Rows)> ValidateDraftAsync(
+        V8DeltaDraftRecord row, Baseline baseline, V8PinnedReadScope target, Guid saveId, CancellationToken ct)
+    {
+        var file = target.File;
+        if (row.FormatVersion != 1 || row.DeploymentId != file.DeploymentId || row.VolumeId != file.VolumeId
+            || row.FileId != file.FileId || row.KeyEpoch != file.KeyEpoch || row.OwnerId != Owner
+            || !string.Equals(row.OwnerFingerprint, DraftPin.Fingerprint, StringComparison.OrdinalIgnoreCase)
+            || row.ExpectedGeneration != target.ContentGeneration - 1 || row.SaveId != saveId
+            || row.BaselineSaveId != baseline.SaveId || baseline.Generation != row.ExpectedGeneration)
+            throw new InvalidDataException("The differential draft is not bound to this predecessor and owner.");
+        var rows = await DraftChunks(file, saveId).AsNoTracking().OrderBy(r => r.Ordinal).Take(17).ToArrayAsync(ct);
+        var plan = V8DeltaSavePreparation.CreateDraftPlan(target, row.BaselineSaveId, saveId, baseline.Length,
+            row.PlaintextLength, rows.Select(r => r.Ordinal).ToArray());
+        if (row.ChunkBytes != plan.ChunkBytes || row.ReservedCiphertextBytes != plan.ReservedCiphertextBytes
+            || row.PlanSha256 is not { Length: 32 }
+            || !CryptographicOperations.FixedTimeEquals(row.PlanSha256, DraftDigest(plan))
+            || rows.Any(r => r.Revision != V8DeltaSavePreparation.RevisionForChange(target.ContentGeneration,
+                r.Ordinal < baseline.Objects.Length)
+                || r.CiphertextLength != V8DeltaSavePreparation.BodyLength(plan.Length, r.Ordinal)
+                || r.CiphertextSha256 is not null and not { Length: 32 }))
+            throw new InvalidDataException("The durable differential draft geometry changed.");
+        return (plan, rows);
+    }
+
+    // Conversion inserts the existing exact signed admission in the same
+    // transaction, retaining the charge and all immutable storage objects.
+    private async Task ConvertExactDraftAsync(V8DeltaIntent intent, Baseline baseline,
+        V8DeltaDraftRecord draft, CancellationToken ct)
+    {
+        var (plan, rows) = await ValidateDraftAsync(draft, baseline, intent.Target, intent.SaveId, ct);
+        var changed = intent.Chunks.Where(c => c.Changed).ToArray();
+        if (plan.Length != intent.Length || plan.ChunkBytes != intent.ChunkBytes
+            || changed.Length != rows.Length || rows.Where((r, i) => r.Ordinal != changed[i].Ordinal
+                || r.Revision != changed[i].Revision || r.CiphertextLength != changed[i].CiphertextLength
+                || r.CiphertextSha256 is not { Length: 32 }
+                || Convert.ToHexString(r.CiphertextSha256) != changed[i].CiphertextSha256).Any())
+            throw new InvalidDataException("The final signed differential does not match every durable declaration.");
+        DraftDb.RemoveRange(rows);
+        DraftDb.Remove(draft);
+    }
+
+    private async Task CheckDraftAndAdmissionBudgetAsync(V8FileDekContext file, long bytes, CancellationToken ct)
+    {
+        var admissions = DraftDb.Set<V8DeltaAdmissionRecord>().Where(r => r.DeploymentId == file.DeploymentId
+            && r.VolumeId == file.VolumeId);
+        var drafts = DraftDb.Set<V8DeltaDraftRecord>().Where(r => r.DeploymentId == file.DeploymentId && r.VolumeId == file.VolumeId);
+        long count = (long)await admissions.CountAsync(ct) + await drafts.CountAsync(ct);
+        long used = checked(await admissions.SumAsync(r => r.ReservedCiphertextBytes, ct)
+            + await drafts.SumAsync(r => r.ReservedCiphertextBytes, ct));
+        if (count >= MaxAdmissionsPerVolume || used > MaxRetainedChangedBytes - bytes)
+            throw new InvalidDataException("The retained private differential byte budget is exhausted.");
+    }
+
+    private IQueryable<V8DeltaDraftRecord> Drafts(V8FileDekContext file)
+        => DraftDb.Set<V8DeltaDraftRecord>().Where(r => r.DeploymentId == file.DeploymentId
+            && r.VolumeId == file.VolumeId && r.FileId == file.FileId);
+
+    private IQueryable<V8DeltaDraftChunkRecord> DraftChunks(V8FileDekContext file, Guid saveId)
+        => DraftDb.Set<V8DeltaDraftChunkRecord>().Where(r => r.DeploymentId == file.DeploymentId
+            && r.VolumeId == file.VolumeId && r.FileId == file.FileId && r.SaveId == saveId);
+
+    private static byte[] DraftDigest(V8DeltaDraftPlan plan) => SHA256.HashData(JsonSerializer.SerializeToUtf8Bytes(plan));
+}
