@@ -20,6 +20,22 @@ public sealed partial class V8OwnerVolumesViewModel
         }
     }
     private CistaNasV8SigningIdentityClient.OwnerFileSaveDraft? _fileDraft;
+    private NormalPendingStream? _normalStream;
+    private sealed class NormalPendingStream(CistaNasV8SigningIdentityClient.NormalOwnerStreamDraft draft, FileSource source) : IDisposable
+    {
+        private FileSource? _source = source;
+        internal CistaNasV8SigningIdentityClient.NormalOwnerStreamDraft Draft { get; } = draft;
+        internal FileSource? TakeSource() => Interlocked.Exchange(ref _source, null);
+        public void Dispose()
+        {
+            Draft.Dispose();
+            if (TakeSource() is { } unused)
+            {
+                try { unused.Stream.Dispose(); }
+                finally { unused.PickerFile?.Dispose(); }
+            }
+        }
+    }
     private ExistingFileChoice? _replacement;
     public sealed record ExistingFileChoice(string Path, V8PinnedReadScope Scope, long CatalogRevision)
     {
@@ -70,7 +86,7 @@ public sealed partial class V8OwnerVolumesViewModel
     [RelayCommand]
     private Task ListExistingFilesAsync(CancellationToken ct) => Operate(ct, async (scope, op, stop) =>
     {
-        if (_owner is not { } owner || SelectedId is not { } volumeId || _fileDraft is not null) return;
+        if (_owner is not { } owner || SelectedId is not { } volumeId || HasFileDraft) return;
         ClearExistingFiles();
         byte[] password = [];
         string entered = FilePassword;
@@ -126,7 +142,8 @@ public sealed partial class V8OwnerVolumesViewModel
                     op.Commit(() => FileStatus = "ボリュームと署名用のパスワードを入力してください。");
                     return;
                 }
-                if (!(target is null ? await scope.Client.IsNamedOwnerRootSaveAvailableAsync(owner, stop)
+                bool normalStreaming = scope.Client.IsVerifiedNormalWriterSession || scope.Client.IsVerifiedNormalLocalWriterSession;
+                if (!normalStreaming && !(target is null ? await scope.Client.IsNamedOwnerRootSaveAvailableAsync(owner, stop)
                     : await scope.Client.IsSignedOwnerFileSaveAvailableAsync(owner, stop)))
                 {
                     op.Commit(() => FileStatus = "この接続先ではV8ファイル保存を利用できません。");
@@ -134,6 +151,11 @@ public sealed partial class V8OwnerVolumesViewModel
                 }
                 var volume = await scope.Client.ReadOwnOwnerVolumeAsync(owner, volumeId, stop)
                     ?? throw new InvalidOperationException();
+                if (normalStreaming)
+                {
+                    await PrepareNormalStreamAsync(scope, op, stop, owner, volume, target, pick, secret, signing);
+                    return;
+                }
                 if (target is not null)
                 {
                     var names = await ReadExistingNamesAsync(scope, owner, volume, secret, stop, target.CatalogRevision);
@@ -189,10 +211,97 @@ public sealed partial class V8OwnerVolumesViewModel
             }
         });
 
+    private async Task PrepareNormalStreamAsync(V8EnrollmentSession scope, ClientSessionOperation op,
+        CancellationToken stop, V8OwnerVolumesSession owner, V8OwnOwnerVolume volume, ExistingFileChoice? existing,
+        Func<CancellationToken, Task<FileSource?>> pick, byte[] volumePassword, byte[] communication)
+    {
+        if (_identity?.Enrollment?.Card is not { } card) throw new InvalidOperationException("Missing verified identity.");
+        FileSource? source = await pick(stop);
+        if (source is null) { op.Commit(() => FileStatus = "ファイル選択を取り消しました。"); return; }
+        CistaNasV8SigningIdentityClient.NormalOwnerStreamDraft? draft = null;
+        try
+        {
+            var chosen = source;
+            draft = await scope.Client.PrepareNormalOwnerStreamAsync(owner, volume, card, chosen.DisplayName, chosen.Length,
+                existing?.Path, existing?.Scope, existing?.CatalogRevision ?? 0, volumePassword, communication,
+                scope.Cancellation, stop);
+            var prepared = draft;
+            op.Commit(() =>
+            {
+                scope.EnsureCurrent();
+                if (SelectedId != volume.Scope.VolumeId || !CanPrepareFile || stop.IsCancellationRequested) return;
+                _normalStream = new(prepared, chosen);
+                _replacement = existing;
+                HasFileDraft = true;
+                FilePrepared = existing is null
+                    ? $"未送信: {chosen.DisplayName}（{chosen.Length:N0} バイト）\n保存先ルート: {volume.Scope.VolumeId:D}、ファイル ID {prepared.Target.File.FileId:D}"
+                    : $"未送信: {existing.Path}（世代 {existing.Scope.ContentGeneration}）の内容を置換\n入力: {chosen.DisplayName}（{chosen.Length:N0} バイト）\n保存先の名前は変わりません。";
+                FileStatus = "保存先を確認してください。確認後に選択ファイルを順次読み込み、暗号化して保存します。";
+                source = null;
+                draft = null;
+            });
+        }
+        finally
+        {
+            draft?.Dispose();
+            if (source is not null) await source.DisposeAsync();
+        }
+    }
+
+    private async Task SaveNormalStreamAsync(V8EnrollmentSession scope, ClientSessionOperation op,
+        CancellationToken stop, NormalPendingStream pending)
+    {
+        var target = pending.Draft.Target;
+        if (SelectedId != target.File.VolumeId)
+        { op.Commit(() => FileStatus = "準備済みの保存先ボリュームを選んでください。"); return; }
+        var replacement = _replacement;
+        var source = pending.TakeSource();
+        try
+        {
+            op.Commit(() => FileStatus = pending.Draft.CanConfirmFinal ? "同じ確定要求の結果を確認中です。" : "ファイルを暗号化しながら保存中です。");
+            var confirmed = await pending.Draft.SaveAsync(source?.Stream, stop);
+            if (confirmed != target) throw new InvalidDataException("Wrong confirmed owner file generation.");
+            op.Commit(() =>
+            {
+                scope.EnsureCurrent();
+                if (!ReferenceEquals(_normalStream, pending)) return;
+                ResetFileSave();
+                FileStatus = replacement is null
+                    ? $"ファイル名、内容、共有用署名の保存を確認しました。ファイル ID: {target.File.FileId:D}、世代: {target.ContentGeneration}"
+                    : $"名前を変えずに置換しました。{replacement.Path}、世代: {target.ContentGeneration}";
+            });
+        }
+        catch (Exception ex) when (ex is IOException or HttpRequestException or OperationCanceledException
+            or CryptographicException or InvalidDataException or InvalidOperationException or ArgumentException or NotSupportedException)
+        {
+            if (stop.IsCancellationRequested) return;
+            op.Commit(() =>
+            {
+                scope.EnsureCurrent();
+                if (!ReferenceEquals(_normalStream, pending)) return;
+                if (ex is HttpRequestException { StatusCode: HttpStatusCode.Conflict })
+                {
+                    ResetFileSave();
+                    FileStatus = "保存先または世代が変更されたため保存できませんでした。一覧を再取得してください。";
+                }
+                else if (pending.Draft.CanConfirmFinal)
+                    FileStatus = "保存結果を確認できません。同じ確定要求だけを再確認できます。ファイルは再送しません。";
+                else
+                {
+                    ResetFileSave();
+                    FileStatus = "保存を確定する前に中断しました。確保済みの予約枠は保持されます。一覧を再取得し、接続・容量を確認してください。";
+                }
+            });
+        }
+        finally { if (source is not null) await source.DisposeAsync(); }
+    }
+
     [RelayCommand]
     private Task SaveFileAsync(CancellationToken ct) => Operate(ct, async (scope, op, stop) =>
     {
-        if (_owner is not { } owner || _fileDraft is not { } draft) return;
+        if (_owner is not { } owner) return;
+        if (_normalStream is { } stream) { await SaveNormalStreamAsync(scope, op, stop, stream); return; }
+        if (_fileDraft is not { } draft) return;
         var replacement = _replacement;
         if (!draft.IsAtomicSigned || (replacement is null ? !draft.IsNamed : draft.IsNamed
             || draft.File != replacement.Scope.File || draft.ExpectedGeneration != replacement.Scope.ContentGeneration)) return;
@@ -253,6 +362,12 @@ public sealed partial class V8OwnerVolumesViewModel
     private void ResetFileSave()
     {
         FileSigningPassword = "";
+        var pending = Interlocked.Exchange(ref _normalStream, null);
+        if (pending is not null)
+        {
+            try { pending.Dispose(); }
+            catch (Exception ex) when (ex is IOException or ObjectDisposedException) { }
+        }
         _fileDraft = null;
         _replacement = null;
         ClearExistingFiles();

@@ -87,7 +87,8 @@ internal static class V8SequentialSavePreparation
         V8SequentialReservation reservation, Stream plaintext, byte[] groupKey,
         V8SlotSignerPin owner, ReadOnlyMemory<byte> communicationPassphrase,
         ReadOnlyMemory<byte> signingSalt, int signingVersion,
-        IV8SequentialSaveTransport transport, CancellationToken ct = default, long maxPlainLength = MaxPlainLength)
+        IV8SequentialSaveTransport transport, CancellationToken ct = default, long maxPlainLength = MaxPlainLength,
+        Action<V8SequentialCommitIntent>? captureFinal = null)
     {
         ArgumentNullException.ThrowIfNull(reservation);
         ArgumentNullException.ThrowIfNull(plaintext);
@@ -168,6 +169,9 @@ internal static class V8SequentialSavePreparation
                 signingVersion, scope.DeploymentId, owner, reservation.Target, encryptedMetadata);
             var intent = new V8SequentialCommitIntent(reservation, dek, encryptedMetadata, proof,
                 Array.AsReadOnly(objects));
+            // The caller can retain only the exact final intent for a later
+            // confirmation retry. Never re-encrypt a staged operation.
+            captureFinal?.Invoke(intent);
             var result = await RetryOnceAsync(() => transport.CommitAsync(intent, ct), ct).ConfigureAwait(false);
             if (result is not { } exact || exact.SaveId != reservation.SaveId || exact.Published != reservation.Target)
                 throw new InvalidDataException("The peer did not confirm the exact committed generation.");
