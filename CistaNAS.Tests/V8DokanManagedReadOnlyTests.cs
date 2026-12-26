@@ -357,7 +357,7 @@ public sealed class V8DokanManagedReadOnlyTests
                 byte[] oracle = Enumerable.Range(0, checked((int)sizes[index]))
                     .Select(i => (byte)(i * (29 + generation * 2) + generation)).ToArray();
                 shas[index] = SHA256.HashData(oracle);
-                await using var output = new FileStream(Path.Combine(directory, files[index]), FileMode.CreateNew, FileAccess.Write, FileShare.None);
+                await using var output = new FileStream(Path.Combine(directory, files[index]), FileMode.CreateNew, System.IO.FileAccess.Write, FileShare.None);
                 await output.WriteAsync(oracle, lifecycle.Token);
             }
             using var deadline = CancellationTokenSource.CreateLinkedTokenSource(lifecycle.Token);
@@ -386,7 +386,7 @@ public sealed class V8DokanManagedReadOnlyTests
                     VideoFileId = Guid.Empty, SlotPassword = "",
                 };
                 string ready = Path.Combine(directory, "android-ui-ready.json");
-                await using (var output = new FileStream(ready + ".pending", FileMode.CreateNew, FileAccess.Write, FileShare.None))
+                await using (var output = new FileStream(ready + ".pending", FileMode.CreateNew, System.IO.FileAccess.Write, FileShare.None))
                     await JsonSerializer.SerializeAsync(output, config, cancellationToken: deadline.Token);
                 File.Move(ready + ".pending", ready);
                 Console.WriteLine("ANDROID_OWNER_UI_FIXTURE_READY LOOPBACK_HTTPS DOCUMENTS_UI THREE_GENERATIONS");
