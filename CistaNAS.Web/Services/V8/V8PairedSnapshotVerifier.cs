@@ -254,6 +254,8 @@ internal static class V8PairedSnapshotVerifier
         // Completed candidates retain their charge, tied to the independently
         // verified canonical differential receipt below. They are not referenced
         // file objects and never authorize deletion or capacity credit.
+        if (!await V8InitialOverlayPublication.VerifyPairDraftsAsync(db, expected, ct))
+            throw new SnapshotRejection("V8 restore contains an uncertified initial overlay draft.");
         var overlayRows = await db.Set<V8DeltaOverlayPageRecord>().AsNoTracking()
             .Where(a => a.DeploymentId == expected.DeploymentId && a.VolumeId == expected.VolumeId)
             .Take(V8DeltaOverlayPage.MaxRetainedCandidates + 1).ToArrayAsync(ct);

@@ -35,7 +35,7 @@ internal sealed class V8FuseNamedProjection : ILinuxFuseBackend, ILinuxFuseExact
     private readonly Func<string, string, CancellationToken, Task>? _mkdirChild;
     private readonly Func<Binding, string, CancellationToken, Task>? _renameRoot;
     private readonly Func<Binding, CancellationToken, Task>? _unlinkRoot;
-    internal sealed record NewFile(V8FileDekContext File, V8FuseWriteCoordinator Writer);
+    internal sealed record NewFile(V8FileDekContext File, V8FuseWriteCoordinator? Writer, IV8FuseRandomWriteHandle? Random = null);
     private readonly Func<VerifiedState, CancellationToken, Task<V8FuseWriteCoordinator>> _open;
     private readonly Func<VerifiedState, CancellationToken, Task<V8PinnedFileReader>>? _openRead;
     private readonly V8PinnedReadScope? _knownLengthTarget;
@@ -272,8 +272,16 @@ internal sealed class V8FuseNamedProjection : ILinuxFuseBackend, ILinuxFuseExact
         }
     }
 
-    public async Task<ulong> OpenAsync(string path, bool write, bool create, bool truncate,
+    public Task<ulong> OpenAsync(string path, bool write, bool create, bool truncate,
         CancellationToken ct = default, bool exclusive = false)
+        => OpenCoreAsync(path, write, create, truncate, ct, exclusive, append: false);
+
+    internal Task<ulong> OpenCreatedAsync(string path, bool truncate, bool exclusive, bool append,
+        CancellationToken ct = default)
+        => OpenCoreAsync(path, true, true, truncate, ct, exclusive, append);
+
+    private async Task<ulong> OpenCoreAsync(string path, bool write, bool create, bool truncate,
+        CancellationToken ct, bool exclusive, bool append)
     {
         await EnterLifecycleAsync(ct);
         try
@@ -335,7 +343,20 @@ internal sealed class V8FuseNamedProjection : ILinuxFuseBackend, ILinuxFuseExact
                     : _createNested is not null ? await _createNested(parent, leaf, ct)
                     : deeper ? await _createDeeper!(parent, leaf, ct) : await _createChild!(parent, leaf, ct);
                 created = pending.File;
-                opened = pending.Writer;
+                if (pending.Random is { } initial)
+                {
+                    try
+                    {
+                        if (pending.Writer is not null || initial.Target != new V8PinnedReadScope(pending.File, 1))
+                            throw new InvalidDataException("The new random handle is not the exact initial file.");
+                        if (truncate) await initial.SetLengthAsync(0, ct);
+                        ct.ThrowIfCancellationRequested();
+                        _loginLifetime.ThrowIfCancellationRequested();
+                        return Register(new(checked(++_next), name, write, null, created, Random: initial, Append: append));
+                    }
+                    catch { await initial.DisposeAsync(); throw; }
+                }
+                opened = pending.Writer ?? throw new InvalidDataException("The initial file has no authorized writer.");
             }
             else opened = await _open(Resolve(name), ct);
             try
@@ -471,6 +492,8 @@ internal sealed class V8FuseNamedProjection : ILinuxFuseBackend, ILinuxFuseExact
         {
             active = Get(handle);
             if (active.NewIdentity is null) return active;
+            if (active.Random is not null)
+                throw new NotSupportedException("The confirmed initial overlay lineage needs its own G2 continuation.");
             var prior = Resolve(active.Path);
             if (prior.Scope.File != active.NewIdentity || prior.Scope.ContentGeneration != 1 || active.Writer is null)
                 throw new E2eeConflictException("The acknowledged initial creation is no longer the exact G1 file.");
@@ -493,8 +516,18 @@ internal sealed class V8FuseNamedProjection : ILinuxFuseBackend, ILinuxFuseExact
     public Task FsyncAsync(ulong handle, CancellationToken ct = default)
         => WithVolumeMutationAsync(async () =>
         {
-            if (Get(handle).Random is { } random) await random.FsyncAsync(ct);
-            else if (Get(handle).Sequential is { } sequential) await sequential.FsyncAsync(ct);
+            var active = Get(handle);
+            if (active.Random is { } random)
+            {
+                var confirmed = await random.FsyncAsync(ct);
+                if (active.NewIdentity is { } created)
+                {
+                    if (confirmed != new V8PinnedReadScope(created, 1))
+                        throw new InvalidDataException("An initial random file requires the exact G1 receipt.");
+                    RegisterCreatedFile(active, created);
+                }
+            }
+            else if (active.Sequential is { } sequential) await sequential.FsyncAsync(ct);
             else await FlushCoreAsync(handle, ct);
         }, ct);
 
@@ -509,16 +542,21 @@ internal sealed class V8FuseNamedProjection : ILinuxFuseBackend, ILinuxFuseExact
         if (active.NewIdentity is { } file)
         {
             if (generation < 1) throw new InvalidDataException("A new path requires a confirmed generation.");
-            lock (_stateGate)
+            RegisterCreatedFile(active, file);
+        }
+    }
+
+    private void RegisterCreatedFile(OpenHandle active, V8FileDekContext file)
+    {
+        lock (_stateGate)
+        {
+            // Only after an owner-signed receipt: readers never see an unconfirmed path.
+            if (_files.TryAdd(active.Path, new(active.Path, new(file, 1))))
             {
-                // Only after an owner-signed receipt: readers never see an unconfirmed path.
-                if (_files.TryAdd(active.Path, new(active.Path, new(file, 1))))
-                {
-                    int separator = active.Path.LastIndexOf('/');
-                    string parent = separator < 0 ? "" : active.Path[..separator];
-                    string leaf = separator < 0 ? active.Path : active.Path[(separator + 1)..];
-                    _children[parent].Add((leaf, false));
-                }
+                int separator = active.Path.LastIndexOf('/');
+                string parent = separator < 0 ? "" : active.Path[..separator];
+                string leaf = separator < 0 ? active.Path : active.Path[(separator + 1)..];
+                _children[parent].Add((leaf, false));
             }
         }
     }

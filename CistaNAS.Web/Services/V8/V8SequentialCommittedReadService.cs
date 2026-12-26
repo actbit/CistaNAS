@@ -147,11 +147,17 @@ internal sealed class V8SequentialCommittedReadService(AppDbContext db)
                     db, file, initial, pin.UserId, r.PreviousGeneration, ct)
                 || await V8SequentialNamedLineage.VerifyInitialAsync(db, file, initial, card, ct, allowFirstRenameAtGeneration: generation,
                     allowTerminalUnlinkAtGeneration: allowTerminalUnlink ? generation : null) is null)
-            || !CryptographicOperations.FixedTimeEquals(digest, initial is null ? readyDigest
-                : V8SequentialNamedLineage.BindReceipt(readyDigest, initial))
             || !V8SequentialCommitBinding.Matches(ready, r, pin.UserId, readyDigest)
             || !V8SequentialCommitBinding.Matches(receipt, r, pin.UserId, digest))
             return null;
+        byte[] expectedDigest = initial is null ? readyDigest : V8SequentialNamedLineage.BindReceipt(readyDigest, initial);
+        if (streamingInitial)
+        {
+            var overlay = await V8InitialOverlayPublication.BindAsync(db, r, pin, expectedDigest, ready.InitialOverlayDraftId, completed: true, ct);
+            if (overlay is null || overlay.IsOverlay != V8SequentialMarker.IsOverlayInitial(row.ObjectManifest)) return null;
+            expectedDigest = overlay.Digest;
+        }
+        if (!CryptographicOperations.FixedTimeEquals(digest, expectedDigest)) return null;
         if (r.Length is < 0 or > V8SequentialSavePreparation.MaxSupportedPlainLength) return null;
         int count = (int)Math.Max(1, (r.Length + r.PlainChunkBytes - 1L) / r.PlainChunkBytes);
         var ordinals = await db.Set<V8SequentialOrdinalRecord>().AsNoTracking().Where(x => x.DeploymentId == file.DeploymentId
