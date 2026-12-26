@@ -75,6 +75,13 @@ internal sealed class V8NamespaceDirectoryStore(AppDbContext db)
                 V8AtomicNamedCreate.Digest(prior), V8AtomicNamedCreate.Digest(record))
                 ? V8DescriptorWriteResult.AlreadyWritten : V8DescriptorWriteResult.Conflict;
         }
+        // A terminal or moved directory identity is never reused as an initial
+        // creation, even after its original name becomes available again.
+        if (await db.Set<V8DirectoryMutationReceiptRecord>().AsNoTracking().AnyAsync(r => r.DeploymentId == deployment
+            && r.VolumeId == volume && r.NodeId == m.NodeId, ct)
+            || await db.Set<V8NamespaceFileTombstoneRecord>().AsNoTracking().AnyAsync(r => r.DeploymentId == deployment
+                && r.VolumeId == volume && r.NodeId == m.NodeId, ct))
+            return V8DescriptorWriteResult.Conflict;
         if (await names.AnyAsync(n => n.KeyEpoch != epoch || n.ParentCollisionKey == collisionParent
                 && n.NameLookupToken == record.NameLookupToken, ct)
             || await names.CountAsync(ct) >= V8NamespaceProjection.MaxEntries)

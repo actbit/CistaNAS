@@ -425,6 +425,7 @@ internal sealed class LinuxE2eeFuseOperations : IFuseOperations, IFuseRenameWith
         {
             FileNotFoundException or DirectoryNotFoundException => PosixResult.ENOENT,
             E2eeFileExistsException => PosixResult.EEXIST,
+            E2eeDirectoryNotEmptyException => PosixResult.ENOTEMPTY,
             OrdinaryFuseLimitException or V8FuseWriteLimitException => PosixResult.EFBIG,
             PathTooLongException => PosixResult.ENAMETOOLONG,
             NotSupportedException => PosixResult.ENOTSUP,

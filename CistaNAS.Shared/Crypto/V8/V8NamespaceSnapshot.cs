@@ -69,7 +69,25 @@ public static class V8NamespaceProjection
                     entry.EncryptedFileMetadata) ?? throw Invalid();
                 scope = candidate;
             }
-            else if (entry.FileProof is not null || entry.EncryptedFileMetadata is not null || entry.InitialName is not null) throw Invalid();
+            else
+            {
+                if (entry.FileProof is not null || entry.EncryptedFileMetadata is not null) throw Invalid();
+                if (m.NodeRevision == 1)
+                {
+                    if (entry.InitialName is not null || m.NodeId != m.OperationId) throw Invalid();
+                }
+                else
+                {
+                    var first = entry.InitialName;
+                    if (first?.Mutation is not { FileId: null, NodeRevision: 1, ContentGeneration: 0 } prior
+                        || prior.DeploymentId != deployment || prior.VolumeId != volume || prior.KeyEpoch != epoch
+                        || prior.NodeId != m.NodeId || prior.OperationId != prior.NodeId || prior.OperationId == m.OperationId
+                        || m.PreviousNameSha256 is null || !V8NamespaceRecords.Verify(prior, pin, owner, first)
+                        || m.NodeRevision == 2 && (m.PreviousNameSha256 != V8NamespaceRecords.PreviousNameDigest(first)
+                            || prior.ParentNodeId == m.ParentNodeId && first.NameLookupToken == entry.Name.NameLookupToken))
+                        throw Invalid();
+                }
+            }
             if (!nodes.TryAdd(m.NodeId, (m, name, scope, metadata, entry.Name))) throw Invalid();
         }
 

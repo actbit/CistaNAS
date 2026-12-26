@@ -58,6 +58,7 @@ public sealed class E2eeConflictException(string message, Exception? inner = nul
     : IOException(message, inner);
 
 internal sealed class E2eeFileExistsException() : IOException("The file already exists.");
+internal sealed class E2eeDirectoryNotEmptyException() : IOException("The directory is not empty.");
 
 internal sealed class E2eePathIsDirectoryException() : IOException("フォルダはファイルとして開けません。");
 
