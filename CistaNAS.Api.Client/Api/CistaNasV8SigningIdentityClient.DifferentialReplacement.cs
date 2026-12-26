@@ -5,13 +5,15 @@ using CistaNAS.Shared.Crypto.V8;
 
 namespace CistaNAS.Client.Api;
 
-internal sealed record V8PrivateDifferentialWriteCapability(string Protocol, V8PinnedReadScope Target, long MaxPlainLength, int MaxOverlayCandidates = 0);
+internal sealed record V8PrivateDifferentialWriteCapability(string Protocol, V8PinnedReadScope Target, long MaxPlainLength, int MaxOverlayCandidates = 0,
+    int MaxChangedChunks = V8DeltaSavePreparation.DefaultChangedChunks);
 
 public sealed partial class CistaNasV8SigningIdentityClient
 {
     internal const long PrivateDifferentialMaxLength = V8DeltaSavePreparation.MaxLength;
     internal const long PrivateDifferentialMaxSupportedLength = V8DeltaSavePreparation.MaxSupportedLength;
-    internal const int PrivateDifferentialMaxChangedChunks = 16;
+    internal const int PrivateDifferentialMaxChangedChunks = V8DeltaSavePreparation.DefaultChangedChunks;
+    internal const int PrivateDifferentialMaxSupportedChangedChunks = V8DeltaSavePreparation.MaxSupportedChangedChunks;
 
     // A private file capability is only a hint. The mount must independently
     // verify the selected signed name and exact predecessor before accepting writes.
@@ -25,18 +27,24 @@ public sealed partial class CistaNasV8SigningIdentityClient
         var expected = GetExpectedOwnerScope(login, volumeId);
         if (!IsNumericLoopbackSession) return null;
         using var deadline = ReceiverDeadline(ct);
-        V8PrivateDifferentialCapability? capability;
-        using (var request = CreateRequest(HttpMethod.Get, V8PrivateDifferentialHttp.Route + $"/capability-v2?volume={volumeId:D}"))
-        using (var response = await _http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, deadline.Token))
+        V8PrivateDifferentialCapability? capability = null;
+        foreach (int version in new[] { 3, 2 })
         {
-            if (Missing(response)) capability = null;
-            else
+            using (var request = CreateRequest(HttpMethod.Get, V8PrivateDifferentialHttp.Route + $"/capability-v{version}?volume={volumeId:D}"))
+            using (var response = await _http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, deadline.Token))
             {
-                RequireCapabilityResponse(response);
-                capability = await ReadReceiverJsonAsync<V8PrivateDifferentialCapability>(response, 4096, deadline.Token);
-                if (capability.Protocol != V8PrivateDifferentialHttp.CapabilityVersion)
-                    throw new InvalidDataException("Unknown private differential capability.");
+                if (Missing(response)) capability = null;
+                else
+                {
+                    RequireCapabilityResponse(response);
+                    capability = await ReadReceiverJsonAsync<V8PrivateDifferentialCapability>(response, 4096, deadline.Token);
+                    if (capability.Protocol != (version == 3 ? V8PrivateDifferentialHttp.ChangedCapabilityVersion : V8PrivateDifferentialHttp.CapabilityVersion)
+                        || version == 3 && (capability.MaxChangedChunks is < 1 or > V8DeltaSavePreparation.MaxSupportedChangedChunks)
+                        || version == 2 && capability.MaxChangedChunks != 0)
+                        throw new InvalidDataException("Unknown private differential capability.");
+                }
             }
+            if (capability is not null) break;
         }
         // Old private hosts retain their original bounded capability.
         if (capability is null)
@@ -56,7 +64,8 @@ public sealed partial class CistaNasV8SigningIdentityClient
             || target.File is not { } file || file.DeploymentId != expected.DeploymentId || file.VolumeId != expected.VolumeId
             || file.KeyEpoch != expected.KeyEpoch || file.FileId == Guid.Empty)
             throw new InvalidDataException("The private differential hint does not match the selected owner volume.");
-        return new(capability.Protocol, target, capability.MaxPlainLength, capability.MaxOverlayCandidates);
+        return new(capability.Protocol, target, capability.MaxPlainLength, capability.MaxOverlayCandidates,
+            capability.Protocol == V8PrivateDifferentialHttp.ChangedCapabilityVersion ? capability.MaxChangedChunks : V8DeltaSavePreparation.DefaultChangedChunks);
 
         static bool Missing(HttpResponseMessage response) => response.StatusCode == HttpStatusCode.NotFound
             || response.StatusCode == HttpStatusCode.OK && response.Content.Headers.ContentType?.MediaType == "text/html";
@@ -77,7 +86,7 @@ public sealed partial class CistaNasV8SigningIdentityClient
         RequireOwnerVolumesSession(login);
         using var linked = CancellationTokenSource.CreateLinkedTokenSource(loginLifetime, ct);
         var capability = await ReadPrivateDifferentialWriteCapabilityAsync(login, target.File.VolumeId, linked.Token);
-        if (capability?.Target != target || length < 0 || length > capability.MaxPlainLength)
+        if (capability?.Target != target || length < 0 || length > capability.MaxPlainLength || changed.Count > capability.MaxChangedChunks)
             throw new InvalidDataException("The exact private differential capability does not authorize this file length.");
         var (layout, save) = await ReadPrivateDifferentialBaselineAsync(login, entry, groupKey, loginLifetime, linked.Token);
         if (layout.Scope.File != target.File || layout.Scope.ContentGeneration != target.ContentGeneration - 1)
@@ -107,9 +116,9 @@ public sealed partial class CistaNasV8SigningIdentityClient
                         throw new InvalidDataException("Unexpected differential draft reservation response.");
                 }
                 finally { CryptographicOperations.ZeroMemory(json); }
-            }, maxLength: capability.MaxPlainLength);
+            }, maxLength: capability.MaxPlainLength, maxChangedChunks: capability.MaxChangedChunks);
         if (intent.Target != target) throw new InvalidDataException("Wrong prepared differential target.");
-        return await ConfirmPrivateDifferentialAsync(login, intent, "/draft/final-compact", linked.Token, compact: true, bindDigest: capability.Protocol == V8PrivateDifferentialHttp.CapabilityVersion);
+        return await ConfirmPrivateDifferentialAsync(login, intent, "/draft/final-compact", linked.Token, compact: true, bindDigest: capability.Protocol is V8PrivateDifferentialHttp.CapabilityVersion or V8PrivateDifferentialHttp.ChangedCapabilityVersion);
     }
 
     // Only the ordinary independently verified namespace entry is accepted

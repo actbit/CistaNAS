@@ -49,16 +49,24 @@ internal sealed record V8DeltaWriteLimits
     internal long MaxPlainLength { get; }
     internal int RetainedManifestRows { get; }
     internal int MaxOverlayCandidates { get; }
+    internal int MaxChangedChunks { get; }
+    internal long RetainedChangedBytes { get; }
     internal static V8DeltaWriteLimits Default { get; } =
         new(V8DeltaSavePreparation.MaxLength, V8DeltaSavePreparation.DefaultRetainedManifestRows);
-    internal V8DeltaWriteLimits(long maxPlainLength, int retainedManifestRows, int maxOverlayCandidates = 0)
+    internal V8DeltaWriteLimits(long maxPlainLength, int retainedManifestRows, int maxOverlayCandidates = 0,
+        int maxChangedChunks = V8DeltaSavePreparation.DefaultChangedChunks,
+        long retainedChangedBytes = V8DeltaSavePreparation.DefaultRetainedChangedBytes)
     {
         if (maxPlainLength is <= 0 or > V8DeltaSavePreparation.MaxSupportedLength
             || retainedManifestRows < V8DeltaSavePreparation.ChunkCount(maxPlainLength)
             || retainedManifestRows > V8DeltaSavePreparation.MaxRetainedManifestRows
-            || maxOverlayCandidates is < 0 or > V8DeltaOverlayPage.MaxRetainedCandidates)
+            || maxOverlayCandidates is < 0 or > V8DeltaOverlayPage.MaxRetainedCandidates
+            || maxChangedChunks is < 1 or > V8DeltaSavePreparation.MaxSupportedChangedChunks
+            || retainedChangedBytes < (long)maxChangedChunks * (V8DeltaSavePreparation.ChunkBytes + E2eeCrypto.ChunkOverhead) + E2eeCrypto.SaltSize
+            || retainedChangedBytes > V8DeltaSavePreparation.MaxRetainedChangedBytes)
             throw new ArgumentOutOfRangeException(nameof(maxPlainLength));
-        (MaxPlainLength, RetainedManifestRows, MaxOverlayCandidates) = (maxPlainLength, retainedManifestRows, maxOverlayCandidates);
+        (MaxPlainLength, RetainedManifestRows, MaxOverlayCandidates, MaxChangedChunks, RetainedChangedBytes) =
+            (maxPlainLength, retainedManifestRows, maxOverlayCandidates, maxChangedChunks, retainedChangedBytes);
     }
 }
 
@@ -68,7 +76,6 @@ internal sealed record V8DeltaWriteLimits
 internal sealed partial class V8DeltaCommittedStore(AppDbContext db, IStorageProvider storage, V8SlotSignerPin pin, V8DeltaWriteLimits? limits = null)
 {
     private const int MaxAdmissionsPerVolume = V8DeltaSavePreparation.MaxRetainedAdmissions;
-    private const long MaxRetainedChangedBytes = 2 * V8DeltaSavePreparation.MaxChangedCiphertextBytes;
     private V8DeltaWriteLimits Policy => limits ?? V8DeltaWriteLimits.Default;
     private string Owner => pin.UserId;
     private AppDbContext DraftDb => db;
@@ -270,7 +277,7 @@ internal sealed partial class V8DeltaCommittedStore(AppDbContext db, IStoragePro
             if (draft is null)
             {
                 if (requireDraftOrExisting) throw new InvalidDataException("The differential draft was not reserved.");
-                RequireNewGeometry(baseline.Length, intent.Length);
+                RequireNewGeometry(baseline.Length, intent.Length, intent.Chunks.Count(c => c.Changed));
                 await CheckDraftAndAdmissionBudgetAsync(file, changedBytes, intent.Chunks.Count, ct);
             }
             else
@@ -682,8 +689,8 @@ internal sealed partial class V8DeltaCommittedStore(AppDbContext db, IStoragePro
         if (chunks.Where((r, i) => r is null || r.Ordinal != i || r.Revision < 0 || r.Revision > supplied.Target.ContentGeneration - 2
             || r.CiphertextLength != V8DeltaSavePreparation.BodyLength(supplied.Length, i)
             || r.CiphertextSha256 is not { Length: 64 } hash || !hash.All(c => c is >= '0' and <= '9' or >= 'A' and <= 'F')).Any()
-            || chunks.Count(c => c.Changed) > 16
-            || chunks.Where(c => c.Changed).Sum(c => (long)c.CiphertextLength) > V8DeltaSavePreparation.MaxChangedCiphertextBytes)
+            || chunks.Count(c => c.Changed) > V8DeltaSavePreparation.MaxSupportedChangedChunks
+            || chunks.Where(c => c.Changed).Sum(c => (long)c.CiphertextLength) > V8DeltaSavePreparation.MaxSupportedChangedCiphertextBytes)
             throw new InvalidDataException("Invalid differential ordinal geometry or changed byte bound.");
         return supplied with { Chunks = Array.AsReadOnly(chunks),
             Dek = supplied.Dek with { EncodedEnvelope = supplied.Dek.EncodedEnvelope.ToArray() },

@@ -356,7 +356,7 @@ internal sealed class V8FuseVerifiedOwnerMount(
                                         return published;
                                     }
                                     finally { CryptographicOperations.ZeroMemory(communication); }
-                                }, maxDifferentialLength: differentialCapability.MaxPlainLength, overlay: overlay);
+                                }, maxDifferentialLength: differentialCapability.MaxPlainLength, overlay: overlay, maxChangedChunks: differentialCapability.MaxChangedChunks);
                         }
                         catch { overlay?.Dispose(); throw; }
                     }

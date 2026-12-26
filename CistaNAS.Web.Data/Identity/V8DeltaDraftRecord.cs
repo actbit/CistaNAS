@@ -35,7 +35,7 @@ public sealed class V8DeltaDraftRecord
                 table.HasCheckConstraint("CK_V8DeltaDrafts_V1",
                     "\"FormatVersion\" = 1 AND \"KeyEpoch\" >= 1 AND \"ExpectedGeneration\" BETWEEN 2 AND 33");
                 table.HasCheckConstraint("CK_V8DeltaDrafts_Bounds",
-                    "\"PlaintextLength\" BETWEEN 0 AND 68719476736 AND \"ChunkBytes\" = 1048576 AND \"ReservedCiphertextBytes\" BETWEEN 0 AND 16777680");
+                    "\"PlaintextLength\" BETWEEN 0 AND 68719476736 AND \"ChunkBytes\" = 1048576 AND \"ReservedCiphertextBytes\" BETWEEN 0 AND 134221328");
                 table.HasCheckConstraint("CK_V8DeltaDrafts_Terminal",
                     """
                     ("AbandonedCatalogRevision" IS NULL AND "AbandonedInventorySha256" IS NULL AND "AbandonedReferenceSetSha256" IS NULL)

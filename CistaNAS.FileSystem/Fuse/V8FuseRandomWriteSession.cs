@@ -24,6 +24,7 @@ internal sealed class V8FuseRandomWriteSession : IV8FuseRandomWriteHandle
         Func<int, int, CancellationToken, ValueTask<byte[]>> readChanged, CancellationToken ct);
     private readonly PublishDifferential? _publishDifferential;
     private readonly long _maxLength, _originalLength;
+    private readonly int _maxChangedChunks;
     private readonly Dictionary<long, byte[]> _dirty = new();
     private readonly V8PrivateOverlaySession? _overlay;
     private sealed record StagedPage(V8PrivateOverlayPageHandle Handle, int ValidPrefix);
@@ -42,12 +43,14 @@ internal sealed class V8FuseRandomWriteSession : IV8FuseRandomWriteHandle
     internal V8FuseRandomWriteSession(V8PinnedReadScope target, V8PinnedReadScope baselineScope, long baselineLength,
         Func<long, Memory<byte>, CancellationToken, ValueTask<int>> readBaseline, Action releaseBaseline,
         Func<Stream, long, CancellationToken, Task<V8PinnedReadScope>>? publish, CancellationToken login,
-        PublishDifferential? publishDifferential = null, long? maxDifferentialLength = null, V8PrivateOverlaySession? overlay = null)
+        PublishDifferential? publishDifferential = null, long? maxDifferentialLength = null, V8PrivateOverlaySession? overlay = null,
+        int maxChangedChunks = CistaNasV8SigningIdentityClient.PrivateDifferentialMaxChangedChunks)
     {
         _maxLength = publishDifferential is null ? MaxLength
             : maxDifferentialLength ?? CistaNasV8SigningIdentityClient.PrivateDifferentialMaxLength;
         if (_maxLength is <= 0 or > CistaNasV8SigningIdentityClient.PrivateDifferentialMaxSupportedLength
-            || publishDifferential is null && (maxDifferentialLength is not null || overlay is not null))
+            || maxChangedChunks is < 1 or > CistaNasV8SigningIdentityClient.PrivateDifferentialMaxSupportedChangedChunks
+            || publishDifferential is null && (maxDifferentialLength is not null || overlay is not null || maxChangedChunks != CistaNasV8SigningIdentityClient.PrivateDifferentialMaxChangedChunks))
             throw new ArgumentException("Invalid negotiated differential length.");
         if (target.File != baselineScope.File || target.ContentGeneration < 2
             || baselineScope.ContentGeneration != target.ContentGeneration - 1
@@ -58,6 +61,7 @@ internal sealed class V8FuseRandomWriteSession : IV8FuseRandomWriteHandle
         ArgumentNullException.ThrowIfNull(releaseBaseline);
         login.ThrowIfCancellationRequested();
         _publishDifferential = publishDifferential;
+        _maxChangedChunks = maxChangedChunks;
         _overlay = overlay;
         _originalLength = baselineLength;
         (_target, _length, _baselineEnd, _readBaseline, _releaseBaseline, _publish) =
@@ -96,7 +100,7 @@ internal sealed class V8FuseRandomWriteSession : IV8FuseRandomWriteHandle
             // Overlay eviction is not permission to accept a write that the
             // current bounded differential publication can never represent.
             if (_overlay is not null && ChangedOrdinals(Math.Max(_length, offset + source.Length),
-                    _baselineEnd, first, last).Length > CistaNasV8SigningIdentityClient.PrivateDifferentialMaxChangedChunks)
+                    _baselineEnd, first, last).Length > _maxChangedChunks)
                 throw new V8FuseWriteLimitException();
             int missing = 0;
             for (long page = first; page <= last; page++) if (!_dirty.ContainsKey(page)) missing++;
@@ -165,7 +169,7 @@ internal sealed class V8FuseRandomWriteSession : IV8FuseRandomWriteHandle
             token.ThrowIfCancellationRequested();
             if (length == _length) return Task.FromResult(0);
             if (_overlay is not null && ChangedOrdinals(length, Math.Min(_baselineEnd, length)).Length
-                    > CistaNasV8SigningIdentityClient.PrivateDifferentialMaxChangedChunks)
+                    > _maxChangedChunks)
                 throw new V8FuseWriteLimitException();
             if (length < _length)
             {
@@ -232,7 +236,7 @@ internal sealed class V8FuseRandomWriteSession : IV8FuseRandomWriteHandle
                     _changed = false;
                     return new(_target.File, _target.ContentGeneration - 1);
                 }
-                if (changed is not null && changed.Length > CistaNasV8SigningIdentityClient.PrivateDifferentialMaxChangedChunks)
+                if (changed is not null && changed.Length > _maxChangedChunks)
                     throw new V8FuseWriteLimitException();
                 if (Interlocked.CompareExchange(ref _state, 1, 0) != 0)
                     throw new ObjectDisposedException(nameof(V8FuseRandomWriteSession));
