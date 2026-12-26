@@ -11,6 +11,9 @@ namespace CistaNAS.Mobile.Core.ViewModels;
 public sealed partial class VolumesViewModel(AppServices app) : SessionViewModelBase
 {
     [ObservableProperty] private bool _hasV8SigningIdentity;
+    [ObservableProperty, NotifyPropertyChangedFor(nameof(EmptyVolumeMessage))] private bool _isV8NormalReadOnly;
+    [ObservableProperty, NotifyPropertyChangedFor(nameof(EmptyVolumeMessage))] private bool _isV8LimitedControlPlane;
+    public string EmptyVolumeMessage => IsV8LimitedControlPlane && !IsV8NormalReadOnly ? "V8 専用です。所有・受け取りボリュームを選んでください。" : IsV8NormalReadOnly ? "V8 読み取り専用です。所有・受け取りボリュームを選んでください。" : "ボリュームがありません。「作成」から追加してください。";
     [ObservableProperty] private bool _hasV8ReceiverSlots;
     [ObservableProperty] private bool _hasV8OwnerVolumes;
 
@@ -23,7 +26,8 @@ public sealed partial class VolumesViewModel(AppServices app) : SessionViewModel
         try
         {
             var identity = await scope.Client.GetOwnAsync(cancellation.Token);
-            operation.Commit(() => { scope.EnsureCurrent(); HasV8SigningIdentity = identity is not null; });
+            operation.Commit(() => { scope.EnsureCurrent(); IsV8NormalReadOnly = scope.Client.IsVerifiedNormalReadOnlySession;
+                IsV8LimitedControlPlane = scope.Client.IsNormalControlPlaneReadOnly; HasV8SigningIdentity = identity is not null && !IsV8LimitedControlPlane; });
             if (identity?.Enrollment is not null)
             {
                 bool slots = await scope.Client.IsReceiverSlotManagementAvailableAsync(identity, cancellation.Token);
@@ -56,7 +60,7 @@ public sealed partial class VolumesViewModel(AppServices app) : SessionViewModel
     }
 
     [RelayCommand]
-    private void OpenV8PasswordVault() => app.Navigation.NavigateTo(new V8PasswordVaultViewModel(app));
+    private void OpenV8PasswordVault() { if (!IsV8LimitedControlPlane) app.Navigation.NavigateTo(new V8PasswordVaultViewModel(app)); }
 
     [RelayCommand]
     private void OpenPreviewSettings() => app.Navigation.NavigateTo(new PreviewSettingsViewModel(app));
@@ -106,6 +110,7 @@ public sealed partial class VolumesViewModel(AppServices app) : SessionViewModel
         base.OnNavigatedFrom();
         CancelMount();
         HasV8SigningIdentity = HasV8ReceiverSlots = HasV8OwnerVolumes = false;
+        IsV8NormalReadOnly = IsV8LimitedControlPlane = false;
         Volumes.Clear();
         OnPropertyChanged(nameof(HasVolumes));
     }
@@ -381,7 +386,7 @@ public sealed partial class VolumesViewModel(AppServices app) : SessionViewModel
     }
 
     [RelayCommand]
-    private void CreateVolume() => app.Navigation.NavigateTo(new CreateVolumeViewModel(app));
+    private void CreateVolume() { if (!IsV8LimitedControlPlane) app.Navigation.NavigateTo(new CreateVolumeViewModel(app)); }
 
     /// <summary>ログアウト: トークンと E2EE 鍵を破棄してログイン画面へ。</summary>
     [RelayCommand]

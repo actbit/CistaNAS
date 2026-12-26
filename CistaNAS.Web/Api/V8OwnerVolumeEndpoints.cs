@@ -18,7 +18,7 @@ internal static class V8OwnerVolumeEndpoints
     [JsonUnmappedMemberHandling(JsonUnmappedMemberHandling.Disallow)]
     internal sealed record CreateOwnerVolume(V8OwnerPasswordWrap PasswordWrap);
 
-    internal static void MapV8OwnerVolumes(this IEndpointRouteBuilder app, Guid deploymentId, bool readOnly = false, V8SequentialWriterDrain? writerDrain = null, bool normalReadOnly = false)
+    internal static void MapV8OwnerVolumes(this IEndpointRouteBuilder app, Guid deploymentId, bool readOnly = false, V8SequentialWriterDrain? writerDrain = null, bool normalReadOnly = false, bool normalLocalWriter = false)
     {
         if (deploymentId == Guid.Empty)
             throw new ArgumentException("A stable V8 deployment identity is required.", nameof(deploymentId));
@@ -38,6 +38,7 @@ internal static class V8OwnerVolumeEndpoints
                 return Results.NotFound();
             ctx.Response.Headers["X-CistaNAS-V8-Owner-Capability"] = "owner-volumes-v1";
             if (normalReadOnly) ctx.Response.Headers["X-CistaNAS-V8-Owner-Mode"] = V8NormalReadAdmission.OwnerMode;
+            else if (normalLocalWriter) ctx.Response.Headers["X-CistaNAS-V8-Owner-Mode"] = V8NormalLocalWriteServing.OwnerMode;
             return Results.NoContent();
         });
 

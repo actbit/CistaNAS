@@ -42,9 +42,11 @@ public sealed partial class V8ReceiverSlotsViewModel : SessionViewModelBase
     public ObservableCollection<V8VerifiedSlotOwner> Owners { get; } = [];
     public ObservableCollection<V8ReceiverSlotSummary> Slots { get; } = [];
     [ObservableProperty] private bool _available;
+    [ObservableProperty, NotifyPropertyChangedFor(nameof(CanCreateSlot))] private bool _isReadOnly;
+    public bool CanCreateSlot => !IsReadOnly && !HasDraft;
     [ObservableProperty] private bool _isBound;
     [ObservableProperty] private bool _slotListReady;
-    [ObservableProperty] private bool _hasDraft;
+    [ObservableProperty, NotifyPropertyChangedFor(nameof(CanCreateSlot))] private bool _hasDraft;
     [ObservableProperty] private bool _hasNextPage;
     [ObservableProperty] private string _serverAddress = "";
     [ObservableProperty] private string _selfDeployment = "";
@@ -89,6 +91,7 @@ public sealed partial class V8ReceiverSlotsViewModel : SessionViewModelBase
                 scope.EnsureCurrent();
                 _identity = available ? state : null;
                 Available = available;
+                IsReadOnly = scope.Client.IsNormalControlPlaneReadOnly;
                 ServerAddress = scope.Origin.GetLeftPart(UriPartial.Authority);
                 if (!available) Status = "この接続先では受け取りスロットを管理できません。";
             });
@@ -148,7 +151,7 @@ public sealed partial class V8ReceiverSlotsViewModel : SessionViewModelBase
 
     private Task CreateSlotCoreAsync(bool useVault, CancellationToken ct) => RunSessionBusyAsync(async () =>
     {
-        if (_scope is not { } scope || _workspace is not { } workspace || HasDraft) return;
+        if (IsReadOnly || _scope is not { } scope || _workspace is not { } workspace || HasDraft) return;
         using var operation = BeginOperation(app, ct);
         using var stop = CancellationTokenSource.CreateLinkedTokenSource(operation.Cancellation, scope.Cancellation);
         string slot = SlotPassphrase, signingInput = useVault ? VaultPassphrase : CommunicationPassphrase;
@@ -274,7 +277,7 @@ public sealed partial class V8ReceiverSlotsViewModel : SessionViewModelBase
         _draft = null;
         _offset = 0;
         _nextOffset = null;
-        Available = IsBound = SlotListReady = HasDraft = HasNextPage = false;
+        Available = IsBound = SlotListReady = HasDraft = HasNextPage = IsReadOnly = false;
         ClearOwnerQr();
         SelfDeployment = SelfAccount = SelfFingerprint = ServerAddress = Status = "";
         OwnerCard = OwnerAccount = OwnerFingerprint = "";

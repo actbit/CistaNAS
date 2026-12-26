@@ -11,7 +11,7 @@ namespace CistaNAS.Web.Api;
 /// <summary>Self-service initial enrollment. Contact trust is confirmed separately on clients.</summary>
 internal static class V8SigningIdentityEndpoints
 {
-    internal static void MapV8SigningIdentity(this IEndpointRouteBuilder app, Guid deploymentId, bool readOnly = false, V8SequentialWriterDrain? writerDrain = null, bool normalReadOnly = false)
+    internal static void MapV8SigningIdentity(this IEndpointRouteBuilder app, Guid deploymentId, bool readOnly = false, V8SequentialWriterDrain? writerDrain = null, bool normalReadOnly = false, bool normalLocalWriter = false)
     {
         var routes = app.MapGroup("/api/v8/signing-identity")
             .RequireAuthorization(new AuthorizeAttribute { AuthenticationSchemes = JwtBearerDefaults.AuthenticationScheme })
@@ -26,6 +26,7 @@ internal static class V8SigningIdentityEndpoints
             if (user is null) return Results.Unauthorized();
             var enrollment = await registry.ReadOwnAsync(deploymentId, user.Id, ctx.RequestAborted);
             if (normalReadOnly) ctx.Response.Headers["X-CistaNAS-V8-Owner-Mode"] = V8NormalReadAdmission.OwnerMode;
+            else if (normalLocalWriter) ctx.Response.Headers["X-CistaNAS-V8-Owner-Mode"] = V8NormalLocalWriteServing.OwnerMode;
             return Results.Ok(new { deploymentId, userId = user.Id, enrollment });
         });
 

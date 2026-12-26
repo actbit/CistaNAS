@@ -1,0 +1,89 @@
+using System.Data.Common;
+using CistaNAS.Web.Identity;
+using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.Infrastructure;
+using Microsoft.EntityFrameworkCore.Migrations;
+using Npgsql;
+using Xunit;
+
+namespace CistaNAS.StorageTests;
+
+public sealed class V8LocalWriterAdmissionMigrationTests
+{
+    [Fact]
+    public async Task SqliteEmptyUpgradeAndDurableClaimDowngradeGuard()
+    {
+        var root = Directory.CreateTempSubdirectory("v8-writer-migration-fixture-");
+        try
+        {
+            var options = new DbContextOptionsBuilder<AppDbContext>().UseSqlite(
+                $"Data Source={Path.Combine(root.FullName, "test.db")};Pooling=False",
+                b => b.MigrationsAssembly("CistaNAS.Web.Migrations.Sqlite")).Options;
+            await VerifyAsync(options, pg: false);
+        }
+        finally { root.Delete(recursive: true); }
+    }
+
+    [V8SequentialCommittedPostgreSqlFact]
+    public async Task PostgreSqlEmptyUpgradeAndDurableClaimDowngradeGuard()
+    {
+        var fixture = new NpgsqlConnectionStringBuilder(Environment.GetEnvironmentVariable("CISTANAS_QA_SEQUENTIAL_PG"));
+        Assert.Equal("127.0.0.1", fixture.Host);
+        Assert.Equal("fixture", fixture.Username);
+        Assert.Equal("sequential_store_fixture", fixture.Database);
+        fixture.Pooling = false;
+        string database = "v8_writer_migration_" + Guid.NewGuid().ToString("N");
+        var admin = new NpgsqlConnectionStringBuilder(fixture.ConnectionString) { Database = "postgres" };
+        await using var control = new NpgsqlConnection(admin.ConnectionString);
+        await control.OpenAsync();
+        // Only the generated disposable test database is ever created/dropped.
+        await using (var create = new NpgsqlCommand($"CREATE DATABASE {database}", control))
+            await create.ExecuteNonQueryAsync();
+        try
+        {
+            fixture.Database = database;
+            var options = new DbContextOptionsBuilder<AppDbContext>().UseNpgsql(fixture.ConnectionString,
+                b => b.MigrationsAssembly("CistaNAS.Web.Migrations.PostgreSql")).Options;
+            await VerifyAsync(options, pg: true);
+        }
+        finally
+        {
+            await using var drop = new NpgsqlCommand($"DROP DATABASE {database}", control);
+            await drop.ExecuteNonQueryAsync();
+        }
+    }
+
+    private static async Task VerifyAsync(DbContextOptions<AppDbContext> options, bool pg)
+    {
+        string prior = pg ? "20261226134148_V8InitialOverlayDrafts" : "20261226134127_V8InitialOverlayDrafts";
+        string latest = pg ? "20261227044001_V8LocalWriterAdmission" : "20261227044000_V8LocalWriterAdmission";
+        await using var db = new AppDbContext(options);
+        await db.Database.MigrateAsync();
+        Assert.Empty(await db.Database.GetPendingMigrationsAsync());
+        var migrator = db.GetService<IMigrator>();
+        await migrator.MigrateAsync(prior);
+        Assert.Equal(new[] { latest }, await db.Database.GetPendingMigrationsAsync());
+        await db.Database.MigrateAsync();
+        Assert.Empty(await db.Database.GetPendingMigrationsAsync());
+        Guid deployment = Guid.NewGuid(), writer = Guid.NewGuid(), revision = Guid.NewGuid();
+        db.Set<V8LocalWriterAdmissionRecord>().Add(new()
+        {
+            DeploymentId = deployment, WriterId = writer, Revision = revision,
+            StorageIdentitySha256 = new string('A', 64), VerifiedOwnerSetSha256 = new string('B', 64),
+            VerifiedCutSha256 = new string('C', 64),
+        });
+        await db.SaveChangesAsync();
+        var applied = (await db.Database.GetAppliedMigrationsAsync()).ToArray();
+        await Assert.ThrowsAnyAsync<DbException>(() => migrator.MigrateAsync(prior));
+        Assert.Equal(applied, await db.Database.GetAppliedMigrationsAsync());
+        Assert.Empty(await db.Database.GetPendingMigrationsAsync());
+        var claim = await db.Set<V8LocalWriterAdmissionRecord>().AsNoTracking().SingleAsync();
+        Assert.Equal(deployment, claim.DeploymentId);
+        Assert.Equal(writer, claim.WriterId);
+        Assert.Equal(revision, claim.Revision);
+        Assert.Equal(new string('A', 64), claim.StorageIdentitySha256);
+        Assert.Equal(new string('B', 64), claim.VerifiedOwnerSetSha256);
+        Assert.Equal(new string('C', 64), claim.VerifiedCutSha256);
+        Console.WriteLine($"V8_LOCAL_WRITER_MIGRATION_DOWNGRADE_GUARD {(pg ? "PG" : "SQLITE")}");
+    }
+}

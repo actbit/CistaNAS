@@ -22,6 +22,12 @@ using Microsoft.Extensions.DependencyInjection.Extensions;
 using Microsoft.Extensions.Hosting;
 using Microsoft.IdentityModel.Tokens;
 
+if (args.Any(V8LocalWriterOperatorCommand.IsCommand))
+{
+    Environment.ExitCode = await V8LocalWriterOperatorCommand.RunAsync(args);
+    return;
+}
+
 if (args.Contains(V8StoppedBackupPairCommand.Name, StringComparer.Ordinal))
 {
     Environment.ExitCode = await V8StoppedBackupPairCommand.RunAsync(args);
@@ -84,11 +90,19 @@ if (canonicalServing)
     ServerVolumeCanonicalOperatorCommand.ValidateServingConfiguration(cista);
 }
 
-// Explicit normal read serving verifies two existing independent pairs before
-// starting the normal listener. Neither read profile starts legacy data writers.
-await using var normalRead = await V8NormalReadAdmission.TryPrepareAsync(builder.Configuration, cista);
-await using var pairedOwner = normalRead is null
+// A prepared durable writer is never activated by ordinary startup. Only
+// the explicitly qualified isolated local writer profile can acquire it.
+var normalWriter = await V8NormalLocalWriteServing.TryPrepareAsync(builder.Configuration, cista);
+// Explicit verified read serving may consume a detached backup copy with a
+// historical writer DB record, never the actual marked writer root. All other
+// ordinary profiles still refuse either durable marker or DB record.
+if (normalWriter is null && !cista.V8.NormalReadServing.Enabled) V8LocalWriterAdmission.RefuseOrdinaryRootMarkers(cista);
+await using var normalRead = normalWriter is null ? await V8NormalReadAdmission.TryPrepareAsync(builder.Configuration, cista) : null;
+await using var pairedOwner = normalWriter is null && normalRead is null
     ? await V8DedicatedOwnerPair.TryPrepareAsync(builder.Configuration, cista) : null;
+if (normalWriter is not null)
+    builder.WebHost.ConfigureKestrel(k => k.Listen(IPAddress.Loopback, normalWriter.Port,
+        listen => listen.UseHttps(normalWriter.CertificatePath, normalWriter.CertificatePassword)));
 if (pairedOwner is not null)
 {
     builder.WebHost.ConfigureKestrel(k => k.Listen(IPAddress.Loopback, pairedOwner.Port,
@@ -226,7 +240,7 @@ builder.Services.AddAuthorization(options =>
 });
 
 // 認可ハンドラ — VolumeService（Singleton）に依存するため Singleton 登録
-if (pairedOwner is null && normalRead is null)
+if (pairedOwner is null && normalRead is null && normalWriter is null)
     builder.Services.AddSingleton<IAuthorizationHandler, CistaAuthorizationHandler>();
 builder.Services.AddCascadingAuthenticationState();
 
@@ -334,7 +348,9 @@ builder.Services.Configure<ForwardedHeadersOptions>(forwarded =>
 });
 
 // ---- Service 層 DI 登録 ----
-if (normalRead is not null)
+if (normalWriter is not null)
+    builder.Services.AddVerifiedV8NormalReadServices(cista, normalWriter.Storage);
+else if (normalRead is not null)
     builder.Services.AddVerifiedV8NormalReadServices(cista, normalRead.Storage);
 else if (pairedOwner is null)
 {
@@ -395,23 +411,77 @@ builder.Services.AddCors(options =>
 });
 
 var app = builder.Build();
-if (normalRead is not null)
+if (normalRead is not null || normalWriter is not null)
 {
-    app.UseForwardedHeaders();
+    if (normalWriter is not null)
+        app.Use(async (ctx, next) =>
+        {
+            if (!ctx.Request.IsHttps || !IPAddress.IsLoopback(ctx.Connection.RemoteIpAddress ?? IPAddress.None))
+            { ctx.Response.StatusCode = StatusCodes.Status404NotFound; return; }
+            await next(ctx);
+        });
+    else app.UseForwardedHeaders();
     if (!app.Environment.IsDevelopment() && schemeMode == "https-redirect") app.UseHttpsRedirection();
     app.UseRouting();
     app.UseCors();
     app.UseRateLimiter();
     app.UseAuthentication();
     app.UseAuthorization();
-    ApiEndpoints.MapLogin(app.MapGroup("/api/v1"));
-    app.MapV8SigningIdentity(normalRead.DeploymentId, readOnly: true, normalReadOnly: true);
-    app.MapV8OwnerVolumes(normalRead.DeploymentId, readOnly: true, normalReadOnly: true);
-    app.MapV8ReceiverSlots(normalRead.DeploymentId, readOnly: true);
-    app.MapV8SlotDelivery(normalRead.DeploymentId, readOnly: true);
-    app.MapV8NamespaceReads(normalRead.DeploymentId, normalRead.Storage);
-    app.MapV8PinnedFileReads(normalRead.DeploymentId, normalRead.Storage, readOnly: true);
+    var normalApi = app.MapGroup("/api/v1");
+    ApiEndpoints.MapLogin(normalApi);
+    // Normal clients probe setup before login and the legacy list after login.
+    // This isolated V8 profile intentionally publishes no legacy volume or setup mutation.
+    normalApi.MapGet("/auth/has-users", async (AccountService accounts, HttpContext ctx) =>
+    {
+        ctx.Response.Headers.CacheControl = "no-store";
+        return ctx.Request.IsHttps ? Results.Ok(new { hasUsers = await accounts.HasAnyUsersAsync() }) : Results.BadRequest();
+    }).AllowAnonymous().RequireRateLimiting("auth");
+    normalApi.MapGet("/volumes", async (UserManager<ApplicationUser> accounts, HttpContext ctx) =>
+    {
+        ctx.Response.Headers.CacheControl = "no-store";
+        if (!ctx.Request.IsHttps) return Results.BadRequest();
+        if (await V8SigningIdentityEndpoints.ResolveCurrentAccountAsync(accounts, ctx) is null) return Results.Unauthorized();
+        return Results.Ok(Array.Empty<object>());
+    }).RequireAuthorization(new AuthorizeAttribute { AuthenticationSchemes = JwtBearerDefaults.AuthenticationScheme })
+      .RequireRateLimiting("api");
+    Guid deployment = normalWriter?.DeploymentId ?? normalRead!.DeploymentId;
+    IStorageProvider objects = normalWriter?.Storage ?? normalRead!.Storage;
+    // A local writer can mutate files in existing independently pinned volumes;
+    // enrollment, volume creation, receiver slots and delivery stay read-only.
+    app.MapV8SigningIdentity(deployment, readOnly: true, normalReadOnly: normalWriter is null, normalLocalWriter: normalWriter is not null);
+    app.MapV8OwnerVolumes(deployment, readOnly: true, normalReadOnly: normalWriter is null, normalLocalWriter: normalWriter is not null);
+    app.MapV8ReceiverSlots(deployment, readOnly: true);
+    app.MapV8SlotDelivery(deployment, readOnly: true);
+    app.MapV8NamespaceReads(deployment, objects);
+    if (normalWriter is null)
+        app.MapV8PinnedFileReads(deployment, objects, readOnly: true);
+    else
+    {
+        var drain = normalWriter.Drain;
+        app.MapV8PinnedFileReads(deployment, objects, writerDrain: drain, useFileReadRateLimit: true);
+        app.MapV8SignedAdmittedFileWrites(deployment, objects, drain);
+        app.MapV8NamedAdmittedFileWrites(deployment, objects, drain);
+        app.MapV8NamedChildAdmittedFileWrites(deployment, objects, drain);
+        app.MapV8NamedDeeperAdmittedFileWrites(deployment, objects, drain);
+        app.MapV8NamedNestedAdmittedFileWrites(deployment, objects, drain);
+        app.MapV8NamespaceDirectories(deployment, drain);
+        app.MapV8NamespaceChildDirectories(deployment, drain);
+        app.MapV8NamespaceNestedDirectories(deployment, drain);
+        app.MapV8NamespaceRenames(deployment, drain);
+        app.MapV8NamespaceUnlinks(deployment, drain);
+        app.MapV8NamespaceFileMoves(deployment, drain);
+        app.MapV8NamespaceFileUnlinks(deployment, drain);
+        app.MapV8NamespaceFileReplacements(deployment, drain);
+        app.MapV8DirectoryMutations(deployment, drain);
+        app.MapPrivateResolvedSequentialStreams(deployment, normalWriter.Open, objects, explicitlyEnabled: true, writerDrain: drain);
+        app.MapPrivateResolvedDifferentialReplacement(deployment, normalWriter.Open, objects, explicitlyEnabled: true, writerDrain: drain);
+    }
     await app.RunAsync();
+    if (normalWriter is not null)
+    {
+        using var stop = new CancellationTokenSource(TimeSpan.FromMinutes(15));
+        await normalWriter.CloseAfterHostStoppedAsync(stop.Token);
+    }
     return;
 }
 if (pairedOwner is not null)
@@ -433,6 +503,9 @@ if (pairedOwner is not null)
 if (!canonicalCandidate && !canonicalServing)
     await ServerVolumeCanonicalRuntimeAdmission.RequireOrdinaryStorageEmptyAsync(
         app.Services.GetRequiredService<IStorageProvider>(), CancellationToken.None);
+// The existing storage-side guard takes precedence: rejected misbound DBs
+// must remain untouched, including their SQLite WAL coordination files.
+V8LocalWriterAdmission.RefuseOrdinaryDatabaseClaim(cista);
 var catalogRouter = app.Services.GetRequiredService<E2eeCatalogDbRouter>();
 
 if (string.IsNullOrWhiteSpace(cista.Jwt.SigningKey))

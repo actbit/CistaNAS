@@ -42,9 +42,12 @@ public sealed partial class CistaNasV8SigningIdentityClient : IDisposable
     private AuthenticationHeaderValue? _authorization;
     // One client is one authenticated origin/login. A changed or unknown
     // advertised mode must never silently become a legacy mutable session.
-    private int _servingMode = -1; // unknown, legacy=0, verified normal read-only=1, invalid=2
+    private int _servingMode = -1; // unknown, legacy=0, verified normal read-only=1, invalid=2, verified local writer=3
     internal bool IsVerifiedNormalReadOnlySession => Volatile.Read(ref _servingMode) == 1;
     private const string NormalReadOnlyMode = "verified-normal-read-only-v1";
+    private const string NormalLocalWriterMode = "verified-normal-local-writer-v1";
+    internal bool IsVerifiedNormalLocalWriterSession => Volatile.Read(ref _servingMode) == 3;
+    internal bool IsNormalControlPlaneReadOnly => IsVerifiedNormalReadOnlySession || IsVerifiedNormalLocalWriterSession;
 
 
     public CistaNasV8SigningIdentityClient(Uri origin, string accessToken) : this(origin, accessToken, null) { }
@@ -107,6 +110,7 @@ public sealed partial class CistaNasV8SigningIdentityClient : IDisposable
     public V8IdentityEnrollment PrepareEnrollment(V8OwnSigningIdentity state, ReadOnlySpan<byte> passphraseUtf8)
     {
         RequireCurrentState(state);
+        if (IsNormalControlPlaneReadOnly) throw new NotSupportedException("The V8 control plane is explicitly read-only.");
         if (state.Enrollment is not null)
             throw new InvalidOperationException("The V8 signing identity is already enrolled and cannot be replaced.");
         return V8CommunicationIdentity.CreateEnrollment(passphraseUtf8, V8CommunicationIdentity.CreateSalt(),
@@ -162,13 +166,13 @@ public sealed partial class CistaNasV8SigningIdentityClient : IDisposable
         int mode = 0;
         if (response.Headers.TryGetValues("X-CistaNAS-V8-Owner-Mode", out var values))
         {
-            if (!values.SequenceEqual([NormalReadOnlyMode], StringComparer.Ordinal)
-                || response.Headers.CacheControl?.NoStore != true)
+            if (values.SequenceEqual([NormalReadOnlyMode], StringComparer.Ordinal)) mode = 1;
+            else if (values.SequenceEqual([NormalLocalWriterMode], StringComparer.Ordinal) && IsNumericLoopbackSession) mode = 3;
+            if (mode == 0 || response.Headers.CacheControl?.NoStore != true)
             {
                 Interlocked.Exchange(ref _servingMode, 2);
                 throw new InvalidDataException("Unsupported or unauthenticated V8 serving mode.");
             }
-            mode = 1;
         }
         int prior = Interlocked.CompareExchange(ref _servingMode, mode, -1);
         if (prior != -1 && prior != mode)
@@ -186,6 +190,8 @@ public sealed partial class CistaNasV8SigningIdentityClient : IDisposable
         if (servingMode == 2) throw new InvalidDataException("The V8 serving mode is no longer valid.");
         if (servingMode == 1 && method != HttpMethod.Get && method != HttpMethod.Head)
             throw new NotSupportedException("This V8 server is explicitly read-only.");
+        if (servingMode == 3 && method != HttpMethod.Get && method != HttpMethod.Head && !IsLocalWriterFileMutation(path))
+            throw new NotSupportedException("The local V8 writer permits only its explicitly scoped file mutations.");
         var endpoint = new Uri(_origin, path);
         if (!string.Equals(endpoint.GetLeftPart(UriPartial.Authority),
             _origin.GetLeftPart(UriPartial.Authority), StringComparison.OrdinalIgnoreCase)
@@ -196,6 +202,23 @@ public sealed partial class CistaNasV8SigningIdentityClient : IDisposable
         request.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("application/json"));
         request.Headers.CacheControl = new CacheControlHeaderValue { NoStore = true };
         return request;
+    }
+
+    private static bool IsLocalWriterFileMutation(string path)
+    {
+        // The explicitly limited local writer has no enrollment, volume create,
+        // receiver-slot/delivery, vault or old unsigned/fixed-file fallback.
+        string route = path.Split('?', 2)[0];
+        if (new[] { V8SequentialReplacementHttp.ResolvedInitialRoute, V8SequentialReplacementHttp.ResolvedContinuationRoute,
+            V8PrivateDifferentialHttp.ResolvedRoute }.Any(prefix => route.StartsWith(prefix + "/deployments/", StringComparison.Ordinal))) return true;
+        if (!route.StartsWith(OwnerVolumesPath, StringComparison.Ordinal)) return false;
+        var parts = route[OwnerVolumesPath.Length..].Split('/');
+        if (parts.Length < 3 || !Guid.TryParseExact(parts[0], "D", out var volume) || volume == Guid.Empty) return false;
+        if (parts[1] == "namespace") return parts.Length == 3 && parts[2] is "root-directories" or "root-child-directories"
+            or "nested-directories" or "root-renames" or "root-unlinks" or "file-moves" or "file-unlinks"
+            or "file-replacements" or "directory-moves" or "directory-unlinks";
+        return parts.Length >= 4 && parts[1] == "files" && Guid.TryParseExact(parts[2], "D", out var file) && file != Guid.Empty
+            && parts[3] is "owner-proof" or "signed-saves" or "named-saves" or "named-child-saves" or "named-deeper-saves" or "named-nested-saves";
     }
 
     private static bool IsUserId(string? userId)

@@ -119,7 +119,7 @@ public sealed partial class CistaNasV8SigningIdentityClient
     public V8OwnerVolumeDraft PrepareOwnerVolume(V8OwnerVolumesSession scope, Guid volumeId,
         ReadOnlySpan<byte> passphraseUtf8)
     {
-        if (IsVerifiedNormalReadOnlySession) throw new NotSupportedException("This V8 server is explicitly read-only.");
+        if (IsNormalControlPlaneReadOnly) throw new NotSupportedException("The V8 control plane is explicitly read-only.");
         var expected = GetExpectedOwnerScope(scope, volumeId);
         using var material = V8OwnerPasswordBootstrap.Create(expected, passphraseUtf8);
         byte[] json = JsonSerializer.SerializeToUtf8Bytes(new OwnerVolumePut(material.PasswordWrap), OwnerVolumeJson);

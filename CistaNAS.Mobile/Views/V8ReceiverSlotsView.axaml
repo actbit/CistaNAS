@@ -99,7 +99,7 @@
               <TextBlock Text="{Binding ReceivedFileStatus}" TextWrapping="Wrap" />
             </StackPanel>
           </StackPanel>
-          <StackPanel Spacing="8" IsVisible="{Binding !HasDraft}">
+          <StackPanel Spacing="8" IsVisible="{Binding CanCreateSlot}">
             <TextBlock Text="新しい受け取りスロット" FontWeight="SemiBold" />
             <TextBlock Text="所有者の公開連絡先カードを貼り付け、カードとは別の信頼できる経路で確認したアカウント ID と完全なフィンガープリントを入力してください。" TextWrapping="Wrap" />
             <TextBlock TextWrapping="Wrap" Text="QR を使う場合は、本人から直接受け取った QR 画像だけ選び、別に受け取った公開カードを貼り付けて照合してください。QR を読み込むだけでは追加されません。" />

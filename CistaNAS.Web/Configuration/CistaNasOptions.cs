@@ -82,12 +82,28 @@ public sealed class V8Options
     public Guid DeploymentId { get; set; }
     /// <summary>Explicitly verify a stopped local V8 pair for stock read-only serving.</summary>
     public V8NormalReadServingOptions NormalReadServing { get; set; } = new();
+    /// <summary>Explicit, prepared local writer qualification. Never enables legacy or remote writer routes.</summary>
+    public V8NormalLocalWriteServingOptions NormalLocalWriteServing { get; set; } = new();
 }
 
 public sealed class V8NormalReadServingOptions
 {
     public bool Enabled { get; set; }
     public string SourcePairDirectory { get; set; } = "";
+    public List<V8NormalReadVolumeCut> Volumes { get; set; } = [];
+    public long? VerificationMaxCiphertextBytes { get; set; }
+    public int VerificationTimeoutSeconds { get; set; } = 60;
+}
+
+public sealed class V8NormalLocalWriteServingOptions
+{
+    public bool Enabled { get; set; }
+    public bool PreviousWritersStopped { get; set; }
+    public int LoopbackPort { get; set; }
+    public string CertificatePath { get; set; } = "";
+    public string? CertificatePassword { get; set; }
+    // Only immutable owner/deployment/volume/epoch pins are configuration.
+    // The current verified revision is read from the durable closed pair.
     public List<V8NormalReadVolumeCut> Volumes { get; set; } = [];
     public long? VerificationMaxCiphertextBytes { get; set; }
     public int VerificationTimeoutSeconds { get; set; } = 60;
