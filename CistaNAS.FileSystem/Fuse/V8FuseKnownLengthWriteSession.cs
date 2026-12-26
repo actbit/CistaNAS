@@ -13,6 +13,7 @@ internal sealed class V8FuseKnownLengthWriteSession : IAsyncDisposable
     private const int MaxWriteBytes = 1024 * 1024;
     private readonly Func<Stream, long, CancellationToken, Task<V8PinnedReadScope>> _publish;
     private readonly V8PinnedReadScope _target;
+    private readonly long _maxLength;
     private readonly CancellationTokenSource _stop;
     private readonly CancellationToken _token;
     private readonly TaskCompletionSource _closed = new(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -28,11 +29,14 @@ internal sealed class V8FuseKnownLengthWriteSession : IAsyncDisposable
     private int _state;
 
     internal V8FuseKnownLengthWriteSession(V8PinnedReadScope target,
-        Func<Stream, long, CancellationToken, Task<V8PinnedReadScope>> publish, CancellationToken login)
+        Func<Stream, long, CancellationToken, Task<V8PinnedReadScope>> publish, CancellationToken login,
+        long maxLength = MaxWirePlainBytes)
     {
-        if (target.ContentGeneration < 2 || !login.CanBeCanceled)
+        if (target.ContentGeneration < 2 || !login.CanBeCanceled
+            || maxLength is <= 0 or > V8SequentialReplacementHttp.MaxSupportedPlainLength)
             throw new ArgumentException("A live login and exact replacement target are required.");
         _target = target;
+        _maxLength = maxLength;
         _publish = publish;
         _stop = CancellationTokenSource.CreateLinkedTokenSource(login);
         _token = _stop.Token;
@@ -50,7 +54,7 @@ internal sealed class V8FuseKnownLengthWriteSession : IAsyncDisposable
             ObjectDisposedException.ThrowIf(Volatile.Read(ref _state) >= 2, this);
             if (_length == length && Volatile.Read(ref _state) == 0 && _written == 0) return;
             if (_length >= 0) throw new NotSupportedException("A declared sequential length is immutable.");
-            if (length is < 0 or > MaxWirePlainBytes) throw new V8FuseWriteLimitException();
+            if (length < 0 || length > _maxLength) throw new V8FuseWriteLimitException();
             Interlocked.Exchange(ref _length, length);
             _worker = PublishAsync();
         }

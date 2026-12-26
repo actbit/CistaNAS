@@ -104,10 +104,7 @@ internal static class V8SequentialNamedLineage
         var rows = await db.Set<V8SequentialAdmissionRecord>().AsNoTracking().Where(a =>
             a.DeploymentId == file.DeploymentId && a.VolumeId == file.VolumeId && a.FileId == file.FileId
             && saves.Contains(a.SaveId)).Take(count + 1).ToArrayAsync(ct);
-        var ordinals = await db.Set<V8SequentialOrdinalRecord>().AsNoTracking().Where(a =>
-            a.DeploymentId == file.DeploymentId && a.VolumeId == file.VolumeId && a.FileId == file.FileId
-            && saves.Contains(a.SaveId)).Take(count * V8SequentialSavePreparation.MaxObjects + 1).ToArrayAsync(ct);
-        if (rows.Length != count || ordinals.Length > count * V8SequentialSavePreparation.MaxObjects) return false;
+        if (rows.Length != count) return false;
         for (int i = 0; i < count; i++)
         {
             long generation = i + 2;
@@ -115,7 +112,7 @@ internal static class V8SequentialNamedLineage
             if (receipt.CompletedGeneration != generation || receipt.ExpectedGeneration != generation - 1) return false;
             var prior = rows.SingleOrDefault(a => a.SaveId == receipt.SaveId);
             if (prior is not { ReadyCommitSha256: { Length: 32 } digest }
-                || prior.ExpectedPlaintextLength is < 0 or > V8SequentialSavePreparation.MaxPlainLength) return false;
+                || prior.ExpectedPlaintextLength is < 0 or > V8SequentialSavePreparation.MaxSupportedPlainLength) return false;
             var exact = new V8SequentialReservation(new(file, generation), receipt.SaveId,
                 prior.ExpectedPlaintextLength, V8SequentialSavePreparation.PlainChunkLimit);
             if (!V8SequentialCommitBinding.Matches(prior, exact, owner, digest)
@@ -123,7 +120,11 @@ internal static class V8SequentialNamedLineage
             long bytes = Math.Max(1L, (exact.Length + exact.PlainChunkBytes - 1) / exact.PlainChunkBytes);
             if (prior.ReservedCiphertextBytes != exact.Length + bytes * E2eeCrypto.ChunkOverhead + E2eeCrypto.SaltSize)
                 return false;
-            var bound = ordinals.Where(a => a.SaveId == receipt.SaveId).OrderBy(a => a.Ordinal).ToArray();
+            // Keep at most one exact historical manifest in RAM, not a list
+            // proportional to the number of retained large generations.
+            var bound = await db.Set<V8SequentialOrdinalRecord>().AsNoTracking().Where(a =>
+                a.DeploymentId == file.DeploymentId && a.VolumeId == file.VolumeId && a.FileId == file.FileId
+                && a.SaveId == receipt.SaveId).OrderBy(a => a.Ordinal).Take(checked((int)bytes + 1)).ToArrayAsync(ct);
             if (bound.Length != bytes) return false;
             for (int ordinal = 0; ordinal < bound.Length; ordinal++)
             {

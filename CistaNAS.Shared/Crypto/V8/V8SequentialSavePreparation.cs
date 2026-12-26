@@ -63,13 +63,17 @@ internal static class V8SequentialSavePreparation
 {
     internal const int PlainChunkLimit = 1024 * 1024;
     internal const int MaxPlainLength = 16 * PlainChunkLimit;
-    internal const int MaxObjects = 16;
+    internal const int MaxObjects = 16; // Existing private default, not protocol geometry.
+    internal const int MaxSupportedObjects = V8PinnedFileReader.MaxManifestChunks;
+    internal const long MaxSupportedPlainLength = (long)MaxSupportedObjects * PlainChunkLimit;
+    internal const long MaxSupportedReservedBytes = MaxSupportedPlainLength
+        + (long)MaxSupportedObjects * E2eeCrypto.ChunkOverhead + E2eeCrypto.SaltSize;
 
     internal static async Task<V8SequentialCommitReceipt> SaveAsync(
         V8SequentialReservation reservation, Stream plaintext, byte[] groupKey,
         V8SlotSignerPin owner, ReadOnlyMemory<byte> communicationPassphrase,
         ReadOnlyMemory<byte> signingSalt, int signingVersion,
-        IV8SequentialSaveTransport transport, CancellationToken ct = default)
+        IV8SequentialSaveTransport transport, CancellationToken ct = default, long maxPlainLength = MaxPlainLength)
     {
         ArgumentNullException.ThrowIfNull(reservation);
         ArgumentNullException.ThrowIfNull(plaintext);
@@ -77,7 +81,8 @@ internal static class V8SequentialSavePreparation
         if (reservation.Target is not { ContentGeneration: > 0, File: { } scope }
             || reservation.SaveId == Guid.Empty || scope.DeploymentId == Guid.Empty
             || scope.VolumeId == Guid.Empty || scope.FileId == Guid.Empty || scope.KeyEpoch < 1
-            || reservation.PlainChunkBytes != PlainChunkLimit || reservation.Length is < 0 or > MaxPlainLength
+            || reservation.PlainChunkBytes != PlainChunkLimit || maxPlainLength is <= 0 or > MaxSupportedPlainLength
+            || reservation.Length < 0 || reservation.Length > maxPlainLength
             || !plaintext.CanRead || groupKey is not { Length: 32 }
             || communicationPassphrase.Length is < 1 or > 4096)
             throw new ArgumentException("One exact bounded named-free sequential V8 reservation is required.");
@@ -94,7 +99,7 @@ internal static class V8SequentialSavePreparation
         {
             var dek = V8FileDekRecords.Wrap(dekBytes, groupKey, scope);
             int count = (int)Math.Max(1L, (reservation.Length + PlainChunkLimit - 1) / PlainChunkLimit);
-            if (count > MaxObjects) throw new InvalidDataException("Too many sequential staged objects.");
+            if (count > MaxSupportedObjects) throw new InvalidDataException("Too many sequential staged objects.");
             var objects = new V8SequentialObject[count];
             var metadata = new V8PinnedChunkMetadata[count];
             long left = reservation.Length;

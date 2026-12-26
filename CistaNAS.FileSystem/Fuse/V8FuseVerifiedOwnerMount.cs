@@ -291,6 +291,9 @@ internal sealed class V8FuseVerifiedOwnerMount(
                 var target = knownLengthTarget ?? throw new InvalidOperationException("Missing private sequential target.");
                 if (target.File != current.File || target.ContentGeneration - 1 != current.ContentGeneration)
                     throw new E2eeConflictException("The verified prior generation no longer matches the private sequential capability.");
+                var capability = await client.ReadPrivateNamedSequentialWriteCapabilityAsync(owner, volume.Scope.VolumeId, token);
+                if (capability?.Target != target)
+                    throw new E2eeConflictException("The current private sequential capability no longer matches the verified target.");
                 Guid operation = allocateKnownLengthOperation?.Invoke() ?? Guid.NewGuid();
                 if (operation == Guid.Empty) throw new InvalidDataException("A stable save operation ID is required.");
                 return new V8FuseKnownLengthWriteSession(target, async (body, length, stop) =>
@@ -306,7 +309,7 @@ internal sealed class V8FuseVerifiedOwnerMount(
                         return published;
                     }
                     finally { CryptographicOperations.ZeroMemory(communication); }
-                }, loginLifetime);
+                }, loginLifetime, capability.MaxPlainLength);
             }
 
             async Task<V8FuseRandomWriteSession> OpenRandomAsync(V8FuseNamedProjection.VerifiedState prior,

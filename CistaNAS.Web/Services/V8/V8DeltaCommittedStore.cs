@@ -499,11 +499,11 @@ internal sealed partial class V8DeltaCommittedStore(AppDbContext db, IStoragePro
     {
         var file = exact.Target.File;
         var prior = await V8SequentialCommitBinding.FindAdmissionAsync(db, file, exact.BaselineSaveId, ct);
-        if (prior is not { ExpectedGeneration: 1, ReadyCommitSha256.Length: 32 }) return null;
+        if (prior is not { ExpectedGeneration: 1, ReadyCommitSha256.Length: 32, ExpectedPlaintextLength: >= 0 and <= V8DeltaSavePreparation.MaxLength }) return null;
         var reservation = new V8SequentialReservation(new(file, 2), prior.SaveId, prior.ExpectedPlaintextLength, V8DeltaSavePreparation.ChunkBytes);
         var ordinals = await db.Set<V8SequentialOrdinalRecord>().AsNoTracking().Where(r =>
             r.DeploymentId == file.DeploymentId && r.VolumeId == file.VolumeId && r.FileId == file.FileId && r.SaveId == prior.SaveId)
-            .OrderBy(r => r.Ordinal).Take(V8SequentialSavePreparation.MaxObjects + 1).ToArrayAsync(ct);
+            .OrderBy(r => r.Ordinal).Take(V8DeltaSavePreparation.MaxChunks + 1).ToArrayAsync(ct);
         var proof = new V8ConferredFileProof(reservation.Target, pin.UserId,
             SHA256.HashData(admission.BaselineEncryptedMetadata), admission.BaselineOwnerProofSignature);
         if (V8ConferredFileVerification.VerifyMetadata(reservation.Target, pin, card, proof, admission.BaselineEncryptedMetadata) is null)

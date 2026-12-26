@@ -22,22 +22,23 @@ internal static class V8SequentialReplacementEndpoints
         UnmappedMemberHandling = JsonUnmappedMemberHandling.Disallow, AllowDuplicateProperties = false, NumberHandling = JsonNumberHandling.Strict,
     };
     internal static void MapPrivateSequentialReplacement(this IEndpointRouteBuilder app, V8PinnedReadScope target, V8SlotSignerPin pin,
-        Func<AppDbContext> open, IStorageProvider objects, bool explicitlyEnabled, V8SequentialWriterDrain? writerDrain = null)
-        => MapCore(app, target, pin, open, objects, explicitlyEnabled, named: false, writerDrain: writerDrain);
+        Func<AppDbContext> open, IStorageProvider objects, bool explicitlyEnabled, V8SequentialWriterDrain? writerDrain = null, V8SequentialWriteLimits? writeLimits = null)
+        => MapCore(app, target, pin, open, objects, explicitlyEnabled, named: false, writerDrain: writerDrain, writeLimits: writeLimits);
 
     internal static void MapPrivateNamedSequentialReplacement(this IEndpointRouteBuilder app, V8PinnedReadScope target,
         V8SlotSignerPin pin, Func<AppDbContext> open, IStorageProvider objects, bool explicitlyEnabled,
         bool enableSecondNamedReplacement = false, V8SequentialWriterDrain? writerDrain = null,
-        bool enableBoundedNamedHistory = false)
+        bool enableBoundedNamedHistory = false, V8SequentialWriteLimits? writeLimits = null)
         => MapCore(app, target, pin, open, objects, explicitlyEnabled, named: true,
             enableSecondNamedReplacement: enableSecondNamedReplacement, writerDrain: writerDrain,
-            enableBoundedNamedHistory: enableBoundedNamedHistory);
+            enableBoundedNamedHistory: enableBoundedNamedHistory, writeLimits: writeLimits);
 
     private static void MapCore(IEndpointRouteBuilder app, V8PinnedReadScope target, V8SlotSignerPin pin,
         Func<AppDbContext> open, IStorageProvider objects, bool explicitlyEnabled, bool named, bool enableSecondNamedReplacement = false,
-        V8SequentialWriterDrain? writerDrain = null, bool enableBoundedNamedHistory = false)
+        V8SequentialWriterDrain? writerDrain = null, bool enableBoundedNamedHistory = false, V8SequentialWriteLimits? writeLimits = null)
     {
         if (!explicitlyEnabled) return;
+        var policy = writeLimits ?? V8SequentialWriteLimits.Default;
         if (target is not { ContentGeneration: >= 2, File: { } file }
             || file.DeploymentId == Guid.Empty || file.VolumeId == Guid.Empty || file.FileId == Guid.Empty
             || file.KeyEpoch < 1 || string.IsNullOrWhiteSpace(pin.UserId))
@@ -88,7 +89,7 @@ internal static class V8SequentialReplacementEndpoints
             else if (await new V8SequentialCommittedReadService(db).DescribeNamedOwnAsync(previous, pin, ct) is null)
                 return Results.NotFound();
             return Results.Ok(new V8PrivateSequentialCapability(V8SequentialReplacementHttp.NamedCapabilityVersion,
-                target, V8SequentialReplacementHttp.MaxPrivatePlainLength));
+                target, policy.MaxPlainLength));
         });
         api.MapPost("/begin", async Task<IResult> (HttpContext http, CancellationToken ct) =>
         {
@@ -97,14 +98,14 @@ internal static class V8SequentialReplacementEndpoints
             var request = await http.Request.ReadFromJsonAsync<V8SequentialReservation>(ct);
             if (request?.Target != target) return Results.NotFound();
             await using var db = open();
-            await new V8SequentialStagingService(db, objects, pin.UserId, enableSecondNamedReplacement, enableBoundedNamedHistory).CreateAsync(request, ct);
+            await new V8SequentialStagingService(db, objects, pin.UserId, enableSecondNamedReplacement, enableBoundedNamedHistory, policy).CreateAsync(request, ct);
             return Results.NoContent();
         });
         api.MapPost("/stage/{save:guid}/{ordinal:int}", async Task<IResult> (
             HttpContext http, Guid save, int ordinal, CancellationToken ct) =>
         {
             const int max = V8SequentialSavePreparation.PlainChunkLimit + 44;
-            if (save == Guid.Empty || ordinal < 0 || ordinal >= V8SequentialSavePreparation.MaxObjects
+            if (save == Guid.Empty || ordinal < 0 || ordinal >= V8SequentialSavePreparation.MaxSupportedObjects
                 || http.Request.ContentLength is not (> 0 and <= max)
                 || http.Request.Headers["X-Sequential-Cipher-Sha256"].Count != 1)
                 return Results.BadRequest();
@@ -117,7 +118,7 @@ internal static class V8SequentialReplacementEndpoints
             try
             {
                 await http.Request.Body.ReadExactlyAsync(payload, ct);
-                return Results.Ok(await new V8SequentialStagingService(db, objects, pin.UserId, enableSecondNamedReplacement, enableBoundedNamedHistory)
+                return Results.Ok(await new V8SequentialStagingService(db, objects, pin.UserId, enableSecondNamedReplacement, enableBoundedNamedHistory, policy)
                     .StageAsync(binding, item, payload, ct));
             }
             finally { CryptographicOperations.ZeroMemory(payload); }
@@ -141,7 +142,7 @@ internal static class V8SequentialReplacementEndpoints
                 if (await LoadBoundAsync(binding, header.Reservation.SaveId, ct) != header.Reservation)
                     return Results.NotFound();
                 intent = await new V8SequentialStagingService(binding, objects, pin.UserId,
-                    enableSecondNamedReplacement, enableBoundedNamedHistory).ReconstructCompactAsync(header, ct);
+                    enableSecondNamedReplacement, enableBoundedNamedHistory, policy).ReconstructCompactAsync(header, ct);
             }
             return await FinalizeAsync(intent, ct, compact: true);
         });
@@ -155,7 +156,7 @@ internal static class V8SequentialReplacementEndpoints
                 try
                 {
                     await using var ready = open();
-                    await new V8SequentialStagingService(ready, objects, pin.UserId, enableSecondNamedReplacement, enableBoundedNamedHistory).VerifyAndMarkReadyAsync(intent, ct, compact);
+                    await new V8SequentialStagingService(ready, objects, pin.UserId, enableSecondNamedReplacement, enableBoundedNamedHistory, policy).VerifyAndMarkReadyAsync(intent, ct, compact);
                 }
                 catch (InvalidDataException) when (!ct.IsCancellationRequested)
                 {
@@ -195,7 +196,7 @@ internal static class V8SequentialReplacementEndpoints
             var row = await V8SequentialCommitBinding.FindAdmissionAsync(db, target.File, save, ct);
             if (row is null || row.OwnerId != pin.UserId || row.FormatVersion != 1
                 || row.ExpectedGeneration != target.ContentGeneration - 1 || row.KeyEpoch != target.File.KeyEpoch
-                || row.ExpectedPlaintextLength is < 0 or > V8SequentialSavePreparation.MaxPlainLength)
+                || row.ExpectedPlaintextLength is < 0 or > V8SequentialSavePreparation.MaxSupportedPlainLength)
                 return null;
             return new(target, save, row.ExpectedPlaintextLength, V8SequentialSavePreparation.PlainChunkLimit);
         }
