@@ -35,12 +35,12 @@ internal static class V8SequentialNamedLineage
             var tombstone = await db.Set<V8NamespaceFileTombstoneRecord>().AsNoTracking().SingleOrDefaultAsync(t =>
                 t.DeploymentId == file.DeploymentId && t.VolumeId == file.VolumeId && t.FileId == file.FileId
                 && t.KeyEpoch == file.KeyEpoch, ct);
-            if (tombstone is null || tombstone.ObservedContentGeneration != unlinkGeneration
-                || V8RootUnlinkVisibility.Verify(tombstone, card) is not { } terminal
+            if (tombstone is null || tombstone.ObservedContentGeneration != unlinkGeneration) return null;
+            var terminalRename = await db.Set<V8NamespaceRenameReceiptRecord>().AsNoTracking().SingleOrDefaultAsync(r =>
+                r.DeploymentId == file.DeploymentId && r.VolumeId == file.VolumeId && r.NodeId == tombstone.NodeId, ct);
+            if (V8RootUnlinkVisibility.VerifyOriginal(tombstone, card, terminalRename) is not { } terminal
                 || terminal.Mutation.OperationId != initial.SaveId || terminal.Mutation.ContentGeneration != initial.Generation
                 || !CryptographicOperations.FixedTimeEquals(initial.Sha256, V8AtomicNamedCreate.Digest(terminal))
-                || await db.Set<V8NamespaceRenameReceiptRecord>().AsNoTracking().AnyAsync(r =>
-                    r.DeploymentId == file.DeploymentId && r.VolumeId == file.VolumeId && r.NodeId == tombstone.NodeId, ct)
                 || !await db.Set<V8SaveOperationReceipt>().AsNoTracking().AnyAsync(r =>
                     r.DeploymentId == file.DeploymentId && r.VolumeId == file.VolumeId && r.FileId == file.FileId
                     && r.KeyEpoch == file.KeyEpoch && r.OwnerId == card.UserId && r.SaveId == initial.SaveId

@@ -126,7 +126,7 @@ public static class V8NamespaceRecords
         ArgumentNullException.ThrowIfNull(owner);
         if (!ValidRootUnlink(previous, observedContentGeneration, operationId)
             || !string.Equals(previous.OwnerId, owner.UserId, StringComparison.Ordinal))
-            throw new ArgumentException("An exact initial signed root file and fresh unlink operation are required.");
+            throw new ArgumentException("An exact current signed root file and fresh unlink operation are required.");
         var snapshot = previous with
         {
             EncryptedName = previous.EncryptedName.ToArray(), Signature = previous.Signature.ToArray(),
@@ -154,9 +154,11 @@ public static class V8NamespaceRecords
     }
 
     private static bool ValidRootUnlink(V8AuthenticatedNamespaceRecord? previous, long observed, Guid operation)
-        => previous is { Mutation: { ParentNodeId: null, FileId: { } file, NodeRevision: 1, ContentGeneration: 1 } m,
+        => previous is { Mutation: { ParentNodeId: null, FileId: { } file, NodeRevision: 1 or 2 } m,
             EncryptedName.Length: > 60 and <= 315, Signature.Length: V8SlotSignatures.SignatureLength, NameLookupToken.Length: 64 }
-            && Valid(m) && file != Guid.Empty && observed > 0 && operation != Guid.Empty && operation != m.OperationId;
+            && Valid(m) && file != Guid.Empty && (m.NodeRevision != 1 || m.ContentGeneration == 1)
+            && m.ContentGeneration >= 1 && observed >= m.ContentGeneration
+            && operation != Guid.Empty && operation != m.OperationId;
 
     private static byte[] RootUnlinkStatement(V8AuthenticatedNamespaceRecord previous, long observed, Guid operation)
         => V7BinaryEncoding.EncodeDomain("CistaNAS/v8/root-file-unlink/v1",
