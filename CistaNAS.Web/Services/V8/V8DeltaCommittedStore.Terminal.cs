@@ -40,7 +40,11 @@ internal sealed partial class V8DeltaCommittedStore
             Baseline? baseline = null;
             if (a.ExpectedGeneration == 2)
             {
-                var sequential = await ReadRetainedBaselineAsync(db, exact, a, pin, card, initial, ct);
+                var overlay = await V8RetainedInitialStreamProof.ReadOverlayAnchorAsync(db, file, initial, pin, card, ct);
+                if (overlay is null || overlay.IsOverlay != (canonical.Generation == 2
+                    ? V8SequentialMarker.IsOverlayContinuation(canonical.ObjectManifest)
+                    : V8DeltaMarker.HasOverlayInitial(canonical.ObjectManifest))) return false;
+                var sequential = await ReadRetainedBaselineAsync(db, exact, a, pin, card, initial, overlay.Receipt, ct);
                 if (sequential is null) return false;
                 baseline = FromSequential(sequential);
             }
