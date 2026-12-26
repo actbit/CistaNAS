@@ -33,6 +33,11 @@ namespace CistaNAS.Web.Migrations.Sqlite.Migrations
             // The legacy FK cannot represent a terminally removed renamed file.
             // Fail before the table rebuild rather than discard signed history.
             migrationBuilder.Sql("CREATE TEMP TABLE V8RenameRollbackGuard (Value INTEGER NOT NULL CHECK (Value = 0));");
+            // An earlier migration already forbids removing draft bindings.
+            // Refuse at this first downgrade step too so failure cannot leave
+            // a partially downgraded live schema with pending drafts.
+            migrationBuilder.Sql("INSERT INTO V8RenameRollbackGuard SELECT COUNT(*) FROM \"V8DeltaDrafts\";");
+            migrationBuilder.Sql("INSERT INTO V8RenameRollbackGuard SELECT COUNT(*) FROM \"V8DeltaDraftChunks\";");
             migrationBuilder.Sql("""
                 INSERT INTO V8RenameRollbackGuard SELECT COUNT(*) FROM "V8NamespaceRenameReceipts" r
                 WHERE NOT EXISTS (SELECT 1 FROM "V8NamespaceNodes" n

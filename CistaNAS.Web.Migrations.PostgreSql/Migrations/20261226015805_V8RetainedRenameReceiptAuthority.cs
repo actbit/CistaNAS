@@ -33,6 +33,9 @@ namespace CistaNAS.Web.Migrations.PostgreSql.Migrations
             // The legacy live-node FK cannot represent retained terminal history.
             migrationBuilder.Sql("""
                 DO $$ BEGIN
+                    IF EXISTS (SELECT 1 FROM "V8DeltaDrafts") OR EXISTS (SELECT 1 FROM "V8DeltaDraftChunks") THEN
+                        RAISE EXCEPTION 'Unfinished V8 differential draft prevents downgrade';
+                    END IF;
                     IF EXISTS (SELECT 1 FROM "V8NamespaceRenameReceipts" r
                         WHERE NOT EXISTS (SELECT 1 FROM "V8NamespaceNodes" n
                             WHERE n."DeploymentId" = r."DeploymentId" AND n."VolumeId" = r."VolumeId" AND n."NodeId" = r."NodeId")) THEN

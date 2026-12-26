@@ -484,6 +484,7 @@ public sealed class V8SequentialCommittedStoreTests
                             await Assert.ThrowsAnyAsync<DbException>(() => rollbackAttempt.Database.GetService<IMigrator>().MigrateAsync(
                                 pg ? "20261225233959_V8RepeatedDifferentialManifest" : "20261225233955_V8RepeatedDifferentialManifest", token));
                         Assert.Equal(1, await resumed.Set<V8DeltaDraftRecord>().CountAsync(token));
+                        Assert.Empty(await resumed.Database.GetPendingMigrationsAsync(token));
                         Assert.Equal(4L, (await resumed.V8VolumeAuthorities.AsNoTracking().SingleAsync(token)).CatalogRevision);
                         Assert.NotNull(await service.DescribeOwnAsync(smaller.Intent.Target, token));
                         Assert.Null(await service.DescribeOwnAsync(plan.Target, token));
