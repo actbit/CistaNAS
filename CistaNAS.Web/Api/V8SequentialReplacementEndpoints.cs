@@ -47,14 +47,14 @@ internal static class V8SequentialReplacementEndpoints
 
     internal static void MapPrivateVolumeNamedSequentialInitial(this IEndpointRouteBuilder app,
         V8OwnerBootstrapScope scope, V8SlotSignerPin pin, Func<AppDbContext> open, IStorageProvider objects,
-        bool explicitlyEnabled, V8SequentialWriterDrain? writerDrain = null, V8SequentialWriteLimits? writeLimits = null)
+        bool explicitlyEnabled, V8SequentialWriterDrain? writerDrain = null, V8SequentialWriteLimits? writeLimits = null, V8InitialOverlayWriteLimits? initialOverlayLimits = null)
     {
         if (!explicitlyEnabled) return;
         if (scope.ProtocolVersion != 8 || scope.OwnerId != pin.UserId)
             throw new ArgumentException("The explicit private named initial stream owner is required.");
         MapCore(app, new(new(scope.DeploymentId, scope.VolumeId, Guid.Empty, scope.KeyEpoch), 1), pin,
             open, objects, true, named: true, writerDrain: writerDrain, writeLimits: writeLimits,
-            volumeScoped: true, initialNamed: true);
+            volumeScoped: true, initialNamed: true, initialOverlayLimits: initialOverlayLimits);
     }
 
     internal static void MapPrivateNamedInitialStreamContinuation(this IEndpointRouteBuilder app,
@@ -65,10 +65,12 @@ internal static class V8SequentialReplacementEndpoints
 
     private static void MapCore(IEndpointRouteBuilder app, V8PinnedReadScope configured, V8SlotSignerPin pin,
         Func<AppDbContext> open, IStorageProvider objects, bool explicitlyEnabled, bool named, bool enableSecondNamedReplacement = false,
-        V8SequentialWriterDrain? writerDrain = null, bool enableBoundedNamedHistory = false, V8SequentialWriteLimits? writeLimits = null, bool volumeScoped = false, bool initialNamed = false, bool initialContinuation = false)
+        V8SequentialWriterDrain? writerDrain = null, bool enableBoundedNamedHistory = false, V8SequentialWriteLimits? writeLimits = null, bool volumeScoped = false, bool initialNamed = false, bool initialContinuation = false, V8InitialOverlayWriteLimits? initialOverlayLimits = null)
     {
         if (!explicitlyEnabled) return;
         var policy = writeLimits ?? V8SequentialWriteLimits.Default;
+        if (initialOverlayLimits is not null && (!initialNamed || initialOverlayLimits.MaxPlainLength > policy.MaxPlainLength))
+            throw new ArgumentException("The private initial overlay requires the exact bounded named initial stream host.");
         if (configured is not { ContentGeneration: >= 1, File: { } file }
             || initialNamed != (configured.ContentGeneration == 1)
             || file.DeploymentId == Guid.Empty || file.VolumeId == Guid.Empty || !volumeScoped && file.FileId == Guid.Empty
@@ -122,6 +124,75 @@ internal static class V8SequentialReplacementEndpoints
             if (!Guid.TryParse(http.Request.RouteValues["fileId"]?.ToString(), out var id) || id == Guid.Empty)
                 throw new InvalidDataException("An exact file-scoped sequential bootstrap route is required.");
             return new(new(configured.File.DeploymentId, configured.File.VolumeId, id, configured.File.KeyEpoch), initialNamed ? 1 : 2);
+        }
+        // Only explicitly enabled private hosts expose the unknown-length
+        // G1 draft routes. They inherit the exact volume, owner pin, loopback,
+        // HTTPS and writer-drain fence above.
+        if (initialOverlayLimits is { } overlays)
+        {
+            api.MapGet("/overlay-capability", async Task<IResult> (HttpContext http, CancellationToken ct) =>
+            {
+                var target = Target(http);
+                if (!drain.IsAccepting) return Results.StatusCode(StatusCodes.Status503ServiceUnavailable);
+                await using var db = open();
+                if (!await new V8FileDescriptorStore(db).OwnedCatalog(target.File.DeploymentId, target.File.VolumeId, pin.UserId)
+                    .AnyAsync(v => v.KeyEpoch == target.File.KeyEpoch, ct)
+                    || await db.Set<V8FileDescriptorRecord>().AsNoTracking().AnyAsync(r => r.DeploymentId == target.File.DeploymentId
+                        && r.VolumeId == target.File.VolumeId && r.FileId == target.File.FileId, ct))
+                    return Results.NotFound();
+                return Results.Ok(new V8PrivateInitialOverlayCapability(V8InitialOverlayHttp.CapabilityVersion, target,
+                    overlays.MaxPlainLength, overlays.MaxCandidates));
+            });
+            api.MapPost("/overlay-begin", async Task<IResult> (HttpContext http, CancellationToken ct) =>
+            {
+                if (http.Request.ContentLength is not > 0 || http.Request.ContentLength > 12 * 1024) return Results.BadRequest();
+                var request = await http.Request.ReadFromJsonAsync<V8InitialOverlayReservation>(CompactJson, ct);
+                if (request?.Target != Target(http)) return Results.NotFound();
+                await using var db = open();
+                await new V8InitialOverlayStore(db, objects, pin, overlays).BeginAsync(request, ct);
+                return Results.NoContent();
+            });
+            api.MapPost("/overlay/{draft:guid}/{save:guid}/freeze", async Task<IResult>
+                (HttpContext http, Guid draft, Guid save, long length, CancellationToken ct) =>
+            {
+                await using var db = open();
+                var store = new V8InitialOverlayStore(db, objects, pin, overlays);
+                var request = await store.ResolveAsync(Target(http), draft, save, ct);
+                if (request is null) return Results.NotFound();
+                await store.FreezeAsync(request, length, ct);
+                return Results.NoContent();
+            });
+            api.MapPut("/overlay/{draft:guid}/{save:guid}/{candidate:guid}/{ordinal:int}", async Task<IResult>
+                (HttpContext http, Guid draft, Guid save, Guid candidate, int ordinal, CancellationToken ct) =>
+            {
+                if (http.Request.ContentLength != V8InitialOverlayPage.CiphertextBytes
+                    || http.Request.Headers[V8InitialOverlayHttp.HashHeader].Count != 1)
+                    return Results.BadRequest();
+                var target = Target(http);
+                var declaration = new V8InitialOverlayDeclaration(new(target, draft, save, candidate, ordinal),
+                    http.Request.Headers[V8InitialOverlayHttp.HashHeader].ToString());
+                if (!V8InitialOverlayPage.Valid(declaration)) return Results.BadRequest();
+                await using var db = open();
+                var store = new V8InitialOverlayStore(db, objects, pin, overlays);
+                var request = await store.ResolveAsync(target, draft, save, ct);
+                if (request is null) return Results.NotFound();
+                await store.StageAsync(request, declaration, http.Request.Body, ct);
+                return Results.NoContent();
+            });
+            api.MapGet("/overlay/{draft:guid}/{save:guid}/{candidate:guid}/{ordinal:int}", async Task<IResult>
+                (HttpContext http, Guid draft, Guid save, Guid candidate, int ordinal, CancellationToken ct) =>
+            {
+                if (http.Request.Headers[V8InitialOverlayHttp.HashHeader].Count != 1) return Results.BadRequest();
+                var target = Target(http);
+                var declaration = new V8InitialOverlayDeclaration(new(target, draft, save, candidate, ordinal),
+                    http.Request.Headers[V8InitialOverlayHttp.HashHeader].ToString());
+                if (!V8InitialOverlayPage.Valid(declaration)) return Results.BadRequest();
+                await using var db = open();
+                var store = new V8InitialOverlayStore(db, objects, pin, overlays);
+                var request = await store.ResolveAsync(target, draft, save, ct);
+                if (request is null) return Results.NotFound();
+                return Results.Bytes(await store.ReadAsync(request, declaration, ct), "application/octet-stream");
+            });
         }
         // Read-only hint for the already explicitly bound private named writer.
         // It is not a reservation, a new authority, or a normal Program route.

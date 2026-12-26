@@ -109,6 +109,7 @@ internal sealed class V8SequentialStagingService(AppDbContext db, IStorageProvid
         {
             if (!enableNamedInitial || enableNamedInitialContinuation || enableSecondNamedReplacement || enableBoundedNamedHistory
                 || Policy.MaxInitialNamedRoots != MaxReservationsPerVolume || credit is not null
+                || await V8InitialOverlayStore.HasOpenDraftAsync(db, bounded.File.DeploymentId, bounded.File.VolumeId, ct)
                 || chargedRows.Any(r => r.FileId == bounded.File.FileId)
                 || chargedRows.Select(r => r.FileId).Distinct().Count() >= Policy.MaxStreamedInitialRoots
                 || !await V8RetainedInitialStreamProof.VerifyCompletedStreamedRootsAsync(db, bounded.File, owner, chargedRows, ct)
@@ -444,6 +445,7 @@ internal sealed class V8SequentialStagingService(AppDbContext db, IStorageProvid
         else if (enableNamedInitialContinuation)
         {
             if (enableNamedInitial || enableSecondNamedReplacement || enableBoundedNamedHistory || request.PreviousGeneration != 1
+                || await V8InitialOverlayStore.Drafts(db, file.DeploymentId, file.VolumeId).AnyAsync(r => r.FileId == file.FileId, ct)
                 || await V8SequentialCommittedReadService.ReadNamedUnderSnapshotAsync(db, new(file, 1), owner, ct)
                     is not { Reservation.InitialName: not null } initial)
                 throw new InvalidDataException("The exact current named initial stream is required for G2.");

@@ -36,7 +36,10 @@ internal static class V8SequentialMarker
         => value is { Length: Size } && (value.AsSpan().StartsWith("C8Q\x02\x00"u8) || IsNamedInitial(value) || IsNamedContinuation(value));
 
     internal static bool IsNamedInitial(byte[]? value)
-        => value is { Length: Size } && value.AsSpan().StartsWith("C8Q\x03\x00"u8);
+        => value is { Length: Size } && (value.AsSpan().StartsWith("C8Q\x03\x00"u8) || IsOverlayInitial(value));
+
+    internal static bool IsOverlayInitial(byte[]? value)
+        => value is { Length: Size } && value.AsSpan().StartsWith("C8Q\x05\x00"u8);
 
     internal static bool IsNamedContinuation(byte[]? value)
         => value is { Length: Size } && value.AsSpan().StartsWith("C8Q\x04\x00"u8);
@@ -48,10 +51,10 @@ internal static class V8SequentialMarker
         return marker;
     }
 
-    internal static byte[] EncodeNamedInitial(Guid saveId, byte[] intent)
+    internal static byte[] EncodeNamedInitial(Guid saveId, byte[] intent, bool overlay = false)
     {
         byte[] marker = Encode(saveId, 1, intent, named: true);
-        "C8Q\x03\x00"u8.CopyTo(marker);
+        (overlay ? "C8Q\x05\x00"u8 : "C8Q\x03\x00"u8).CopyTo(marker);
         return marker;
     }
 }
@@ -95,6 +98,10 @@ internal sealed class V8SequentialCommittedStore(AppDbContext db, string owner,
         var replay = await receipts.SingleOrDefaultAsync(r => r.SaveId == request.SaveId, ct);
         var card = await V8SequentialNamedLineage.ReadOwnerCardAsync(db, scope.DeploymentId, owner, ct);
         if (card is null) throw new InvalidDataException("The initial owner is not enrolled.");
+        var overlay = await V8InitialOverlayPublication.BindAsync(db, request, new(owner, card.Fingerprint),
+            receiptDigest, ready!.InitialOverlayDraftId, completed: replay is not null, ct)
+            ?? throw new InvalidDataException("The exact initial overlay draft or retained inventory is inconsistent.");
+        receiptDigest = overlay.Digest;
         if (replay is not null)
         {
             var existing = await rows.SingleOrDefaultAsync(ct);
@@ -116,13 +123,15 @@ internal sealed class V8SequentialCommittedStore(AppDbContext db, string owner,
             Generation = 1, EncryptedMetadata = frozen.EncryptedMetadata, DekFormat = frozen.Dek.Format,
             EncodedDek = frozen.Dek.EncodedEnvelope, OwnerProofSignature = frozen.OwnerProof.Signature,
             InitialNameGeneration = 1, InitialNameSaveId = request.SaveId, InitialNameSha256 = initial.Sha256,
-            ObjectManifest = V8SequentialMarker.EncodeNamedInitial(request.SaveId, receiptDigest)
+            ObjectManifest = V8SequentialMarker.EncodeNamedInitial(request.SaveId, receiptDigest, overlay.IsOverlay)
         });
         db.Add(new V8SaveOperationReceipt
         {
             DeploymentId = scope.DeploymentId, VolumeId = scope.VolumeId, FileId = scope.FileId, SaveId = request.SaveId,
             OwnerId = owner, KeyEpoch = scope.KeyEpoch, ExpectedGeneration = 0, CompletedGeneration = 1, IntentSha256 = receiptDigest
         });
+        if (overlay.Draft is { } completedDraft)
+            await V8InitialOverlayPublication.CompleteAsync(db, completedDraft, ct);
         await db.SaveChangesAsync(ct);
         if (await V8AtomicNamedCreate.InsertAsync(db, name, ct) != 1
             || await descriptors.OwnedCatalog(scope.DeploymentId, scope.VolumeId, owner).Where(r => r.KeyEpoch == scope.KeyEpoch

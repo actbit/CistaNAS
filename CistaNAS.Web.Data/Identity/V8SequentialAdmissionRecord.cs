@@ -20,6 +20,7 @@ public sealed class V8SequentialAdmissionRecord
     public byte[]? InitialAuthenticatedName { get; set; }
     // Preserved exact compact G1 proof before the canonical pointer may advance.
     public byte[]? InitialCommittedCompact { get; set; }
+    public Guid? InitialOverlayDraftId { get; set; }
     // Non-null only for a stopped operator's irreversible choice to leave this
     // non-ready reservation unpublished. Neither bytes nor capacity are reclaimed.
     public long? AbandonedCatalogRevision { get; set; }

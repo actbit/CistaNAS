@@ -22,7 +22,7 @@ internal sealed class V8FuseVerifiedOwnerMount(
         E2eeFusePlatform platform = E2eeFusePlatform.LinuxFuse3, V8PinnedReadScope? knownLengthTarget = null,
         Func<Guid>? allocateKnownLengthOperation = null, bool allowBoundedRandomReplacement = false,
         bool allowPrivateDifferentialReplacement = false, bool allowVolumeDifferentialReplacement = false,
-        bool allowNestedFileCreate = false, bool allowNestedMkdir = false, bool allowFileMove = false, bool allowFileUnlink = false, bool allowDirectoryMutation = false, bool allowFileReplace = false)
+        bool allowNestedFileCreate = false, bool allowNestedMkdir = false, bool allowFileMove = false, bool allowFileUnlink = false, bool allowDirectoryMutation = false, bool allowFileReplace = false, bool allowInitialOverlayCreate = false)
     {
         bool supported = platform == E2eeFusePlatform.LinuxFuse3 && OperatingSystem.IsLinux()
             || platform == E2eeFusePlatform.MacFuse && OperatingSystem.IsMacOS() && readOnly;
@@ -47,6 +47,9 @@ internal sealed class V8FuseVerifiedOwnerMount(
             throw new ArgumentException("Mount point must be an empty private directory.", nameof(mountPoint));
         using var starting = CancellationTokenSource.CreateLinkedTokenSource(ct, loginLifetime);
         starting.Token.ThrowIfCancellationRequested();
+        if (allowInitialOverlayCreate && (readOnly || !client.IsNumericLoopbackSession
+            || !(allowRootCreate || allowRootChildCreate || allowDeeperFileCreate || allowNestedFileCreate)))
+            throw new ArgumentException("The initial overlay writer requires explicit private file creation.");
         if (readOnly && (allowRootCreate || allowRootMkdir || allowRootRenameWithoutReplacement || allowRootUnlink
             || allowRootChildCreate || allowRootChildMkdir || allowDeeperFileCreate || allowNestedFileCreate || allowNestedMkdir || allowFileMove || allowFileUnlink || allowDirectoryMutation || allowFileReplace))
             throw new ArgumentException("A read-only mount cannot enable write capabilities.");
@@ -435,6 +438,41 @@ internal sealed class V8FuseVerifiedOwnerMount(
                     parentId = m.NodeId;
                 }
                 var file = new V8FileDekContext(scope.DeploymentId, scope.VolumeId, Guid.NewGuid(), scope.KeyEpoch);
+                if (allowInitialOverlayCreate)
+                {
+                    byte[] communication = await readOwnedCommunicationPassword(token);
+                    V8AuthenticatedNamespaceRecord signedName;
+                    try
+                    {
+                        signedName = V8NamespaceRecords.Seal(leaf, group,
+                            new(file.DeploymentId, file.VolumeId, Guid.NewGuid(), parentId, file.FileId,
+                                file.KeyEpoch, 1, 1, Guid.NewGuid()),
+                            owner.Pin, communication, owner.SigningSalt, owner.SigningDerivationVersion);
+                    }
+                    finally { CryptographicOperations.ZeroMemory(communication); }
+                    var overlay = await client.OpenPrivateInitialOverlaySessionAsync(owner, volume, signedName,
+                        pinnedOwner, loginLifetime, token);
+                    try
+                    {
+                        var initial = new V8FuseRandomWriteSession(new(file, 1), new(file, 0), 0,
+                            (_, _, _) => throw new InvalidOperationException("An initial draft has no baseline body."),
+                            () => { }, async (source, length, stop) =>
+                            {
+                                byte[] phrase = await readOwnedCommunicationPassword(stop);
+                                try
+                                {
+                                    var confirmed = await client.PublishPrivateInitialOverlayAsync(owner, volume, overlay,
+                                        pinnedOwner, length, source, group, phrase, loginLifetime, stop);
+                                    paths[file.FileId] = path;
+                                    cache[file.FileId] = new(confirmed, length);
+                                    return confirmed;
+                                }
+                                finally { CryptographicOperations.ZeroMemory(phrase); }
+                            }, loginLifetime, initialOverlay: overlay);
+                        return new(file, null, initial);
+                    }
+                    catch { overlay.Dispose(); throw; }
+                }
                 var writer = await V8FuseOwnerWriteBinding.OpenIsolatedAsync(true, client, owner, volume,
                     new(file, 0), null, readOwnedVolumePassword, loginLifetime, token, readOwnedCommunicationPassword,
                     (generation, length) =>

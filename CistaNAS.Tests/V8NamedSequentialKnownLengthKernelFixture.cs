@@ -561,6 +561,89 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
     }
 
     [Fact]
+    public async Task UnknownInitialRandomHandleEvictsEncryptsTruncatesAndFreezesExactStream()
+    {
+        const int page = V8FuseRandomWriteSession.PageBytes;
+        var file = new V8FileDekContext(Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(), 1);
+        var target = new V8PinnedReadScope(file, 1);
+        Guid save = Guid.NewGuid();
+        byte[] communication = "synthetic initial random writer"u8.ToArray(), group = RandomNumberGenerator.GetBytes(32);
+        var enrollment = V8CommunicationIdentity.CreateEnrollment(communication, V8CommunicationIdentity.CreateSalt(), 1,
+            file.DeploymentId, "initial-overlay-fixture");
+        var pin = new V8SlotSignerPin(enrollment.Card.UserId, enrollment.Card.Fingerprint);
+        var signed = V8NamespaceRecords.Seal("unknown-length.bin", group,
+            new(file.DeploymentId, file.VolumeId, Guid.NewGuid(), null, file.FileId, 1, 1, 1, save),
+            pin, communication, enrollment.Salt, 1);
+        var reservation = new V8InitialOverlayReservation(target, Guid.NewGuid(), save, 12L * page, signed);
+        using var login = new CancellationTokenSource();
+        var stored = new Dictionary<Guid, byte[]>();
+        bool drop = true, exactRetry = false; int publishes = 0, reads = 0;
+        using var overlay = new V8InitialOverlaySession(reservation,
+            (d, body, _) =>
+            {
+                if (stored.TryGetValue(d.Coordinate.CandidateId, out var old))
+                {
+                    Assert.True(old.AsSpan().SequenceEqual(body.Span));
+                    exactRetry = true;
+                }
+                else stored.Add(d.Coordinate.CandidateId, body.ToArray());
+                if (drop) { drop = false; throw new V8SequentialUnknownResultException(); }
+                return Task.CompletedTask;
+            },
+            (d, _) => { reads++; return Task.FromResult(stored[d.Coordinate.CandidateId].ToArray()); });
+        byte[] expected = new byte[8 * page + 7];
+        byte[] bytes = [0x2D, 0x51, 0xC8, 0xF4];
+        await using var session = new V8FuseRandomWriteSession(target, new(file, 0), 0,
+            (_, _, _) => throw new InvalidOperationException("An uncommitted initial file has no baseline body."),
+            () => { }, async (source, length, token) =>
+            {
+                publishes++;
+                Assert.Equal(expected.Length, length);
+                Assert.Equal(length, reservation.Freeze(length).Length);
+                using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+                byte[] buffer = new byte[64 * 1024];
+                long read = 0;
+                while (true)
+                {
+                    int n = await source.ReadAsync(buffer, token);
+                    if (n == 0) break;
+                    read += n;
+                    hash.AppendData(buffer.AsSpan(0, n));
+                }
+                Assert.Equal(length, read);
+                Assert.Equal(SHA256.HashData(expected), hash.GetHashAndReset());
+                CryptographicOperations.ZeroMemory(buffer);
+                return target;
+            }, login.Token, initialOverlay: overlay);
+        for (int ordinal = 0; ordinal < 7; ordinal++)
+        {
+            await session.WriteAsync(bytes, (long)ordinal * page + 15);
+            Assert.InRange(session.RetainedDirtyBytes, 0, 4 * page);
+        }
+        Assert.True(exactRetry);
+        Assert.True(stored.Count >= 3);
+        // Page one was evicted. Truncation retains only two bytes from its
+        // four-byte edit. Reextension is sparse, never resurrects old suffix.
+        await session.SetLengthAsync(page + 17);
+        await session.SetLengthAsync(8L * page + 3);
+        bytes.CopyTo(expected, 15);
+        bytes.AsSpan(0, 2).CopyTo(expected.AsSpan(page + 15));
+        byte[] check = new byte[4];
+        Assert.Equal(4, await session.ReadAsync(check, page + 15));
+        Assert.Equal(new byte[] { 0x2D, 0x51, 0, 0 }, check);
+        Assert.True(reads > 0);
+        await session.AppendAsync(bytes);
+        bytes.CopyTo(expected, 8 * page + 3);
+        Assert.Equal(expected.Length, session.Length);
+        Assert.Equal(0, publishes);
+        Assert.Equal(target, await session.FsyncAsync());
+        Assert.Equal(target, await session.FsyncAsync());
+        Assert.Equal(1, publishes);
+        Assert.Equal(0, session.RetainedDirtyBytes);
+        Console.WriteLine("V8_INITIAL_RANDOM_CLIENT_BOUNDED_4MIB_ENCRYPTED_EVICTION_EXACT_RETRY_SPARSE_TRUNCATE_APPEND_FSYNC");
+    }
+
+    [Fact]
     public async Task DefaultChangedCapRejectsSeventeenthBeforeOverlayStage()
     {
         const int page = V8FuseRandomWriteSession.PageBytes;
@@ -746,7 +829,7 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
         Func<V8FuseNamedProjection, string, string, Task> run, bool readOnly = false,
         V8PinnedReadScope? knownLengthTarget = null, byte[]? knownLengthCommunication = null,
         Func<Guid>? allocateKnownLengthOperation = null, bool allowBoundedRandomReplacement = false, bool requireKernel = true,
-        bool allowPrivateDifferentialReplacement = false, bool allowRootRename = false, bool allowRootUnlink = false, bool allowVolumeDifferentialReplacement = false, bool allowRootCreate = false, bool allowRootMkdir = false, bool allowNestedMkdir = false, bool allowNestedFileCreate = false, bool allowFileMove = false, bool allowFileUnlink = false, bool allowDirectoryMutation = false, bool allowFileReplace = false)
+        bool allowPrivateDifferentialReplacement = false, bool allowRootRename = false, bool allowRootUnlink = false, bool allowVolumeDifferentialReplacement = false, bool allowRootCreate = false, bool allowRootMkdir = false, bool allowNestedMkdir = false, bool allowNestedFileCreate = false, bool allowFileMove = false, bool allowFileUnlink = false, bool allowDirectoryMutation = false, bool allowFileReplace = false, bool allowInitialOverlayCreate = false)
     {
         Assert.True(OperatingSystem.IsLinux() && (!requireKernel || File.Exists("/dev/fuse")));
         string runnerTemp = Environment.GetEnvironmentVariable("RUNNER_TEMP")
@@ -766,7 +849,7 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                 allowPrivateDifferentialReplacement: allowPrivateDifferentialReplacement,
                 allowVolumeDifferentialReplacement: allowVolumeDifferentialReplacement, allowRootCreate: allowRootCreate,
                 allowRootMkdir: allowRootMkdir, allowNestedMkdir: allowNestedMkdir, allowNestedFileCreate: allowNestedFileCreate, allowFileMove: allowFileMove, allowFileUnlink: allowFileUnlink, allowDirectoryMutation: allowDirectoryMutation,
-                allowRootRenameWithoutReplacement: allowRootRename, allowRootUnlink: allowRootUnlink, allowFileReplace: allowFileReplace);
+                allowRootRenameWithoutReplacement: allowRootRename, allowRootUnlink: allowRootUnlink, allowFileReplace: allowFileReplace, allowInitialOverlayCreate: allowInitialOverlayCreate);
             await run(adapter.Projection, mount.FullName, Path.Combine(mount.FullName, name));
         }
         finally

@@ -862,6 +862,114 @@ namespace CistaNAS.Web.Migrations.Sqlite.Migrations
                         });
                 });
 
+            modelBuilder.Entity("CistaNAS.Web.Identity.V8InitialOverlayCandidateRecord", b =>
+                {
+                    b.Property<Guid>("DeploymentId")
+                        .HasColumnType("TEXT");
+
+                    b.Property<Guid>("VolumeId")
+                        .HasColumnType("TEXT");
+
+                    b.Property<Guid>("FileId")
+                        .HasColumnType("TEXT");
+
+                    b.Property<Guid>("CandidateId")
+                        .HasColumnType("TEXT");
+
+                    b.Property<int>("CiphertextLength")
+                        .HasColumnType("INTEGER");
+
+                    b.Property<byte[]>("CiphertextSha256")
+                        .IsRequired()
+                        .HasMaxLength(32)
+                        .HasColumnType("BLOB");
+
+                    b.Property<Guid>("DraftId")
+                        .HasColumnType("TEXT");
+
+                    b.Property<int>("Ordinal")
+                        .HasColumnType("INTEGER");
+
+                    b.Property<Guid>("SaveId")
+                        .HasColumnType("TEXT");
+
+                    b.HasKey("DeploymentId", "VolumeId", "FileId", "CandidateId");
+
+                    b.ToTable("V8InitialOverlayCandidates", null, t =>
+                        {
+                            t.HasCheckConstraint("CK_V8InitialOverlayCandidates_Binding", "\"CandidateId\" <> \"DraftId\" AND \"CandidateId\" <> \"SaveId\" AND \"DraftId\" <> \"SaveId\"");
+
+                            t.HasCheckConstraint("CK_V8InitialOverlayCandidates_Geometry", "\"Ordinal\" BETWEEN 0 AND 65535 AND \"CiphertextLength\" = 1048604 AND length(\"CiphertextSha256\") = 32");
+                        });
+                });
+
+            modelBuilder.Entity("CistaNAS.Web.Identity.V8InitialOverlayDraftRecord", b =>
+                {
+                    b.Property<Guid>("DeploymentId")
+                        .HasColumnType("TEXT");
+
+                    b.Property<Guid>("VolumeId")
+                        .HasColumnType("TEXT");
+
+                    b.Property<Guid>("FileId")
+                        .HasColumnType("TEXT");
+
+                    b.Property<bool>("Completed")
+                        .HasColumnType("INTEGER");
+
+                    b.Property<Guid>("DraftId")
+                        .HasColumnType("TEXT");
+
+                    b.Property<int>("FormatVersion")
+                        .HasColumnType("INTEGER");
+
+                    b.Property<long?>("FrozenPlaintextLength")
+                        .HasColumnType("INTEGER");
+
+                    b.Property<byte[]>("InitialAuthenticatedName")
+                        .IsRequired()
+                        .HasMaxLength(8192)
+                        .HasColumnType("BLOB");
+
+                    b.Property<int>("KeyEpoch")
+                        .HasColumnType("INTEGER");
+
+                    b.Property<int>("MaxCandidates")
+                        .HasColumnType("INTEGER");
+
+                    b.Property<long>("MaxPlainLength")
+                        .HasColumnType("INTEGER");
+
+                    b.Property<string>("OwnerFingerprint")
+                        .IsRequired()
+                        .HasMaxLength(64)
+                        .HasColumnType("TEXT");
+
+                    b.Property<string>("OwnerId")
+                        .IsRequired()
+                        .HasMaxLength(256)
+                        .HasColumnType("TEXT");
+
+                    b.Property<long>("ReservedCiphertextBytes")
+                        .HasColumnType("INTEGER");
+
+                    b.Property<Guid>("SaveId")
+                        .HasColumnType("TEXT");
+
+                    b.HasKey("DeploymentId", "VolumeId", "FileId");
+
+                    b.HasIndex("DeploymentId", "VolumeId", "Completed");
+
+                    b.ToTable("V8InitialOverlayDrafts", null, t =>
+                        {
+                            t.HasCheckConstraint("CK_V8InitialOverlayDrafts_Binding", "\"DraftId\" <> \"SaveId\" AND length(\"OwnerFingerprint\") = 64 AND length(\"InitialAuthenticatedName\") BETWEEN 1 AND 8192");
+
+                            t.HasCheckConstraint("CK_V8InitialOverlayDrafts_Frozen", "(\"FrozenPlaintextLength\" IS NULL AND NOT \"Completed\") OR (\"FrozenPlaintextLength\" IS NOT NULL AND \"FrozenPlaintextLength\" BETWEEN 0 AND \"MaxPlainLength\")");
+
+                            t.HasCheckConstraint("CK_V8InitialOverlayDrafts_Geometry", "\"FormatVersion\" = 1 AND \"KeyEpoch\" >= 1 AND \"MaxPlainLength\" BETWEEN 1 AND 68719476736 AND \"MaxCandidates\" BETWEEN 1 AND 128 AND \"ReservedCiphertextBytes\" > 0");
+                        });
+                });
+
             modelBuilder.Entity("CistaNAS.Web.Identity.V8NamespaceFileTombstoneRecord", b =>
                 {
                     b.Property<Guid>("DeploymentId")
@@ -1168,6 +1276,9 @@ namespace CistaNAS.Web.Migrations.Sqlite.Migrations
                     b.Property<byte[]>("InitialCommittedCompact")
                         .HasMaxLength(131072)
                         .HasColumnType("BLOB");
+
+                    b.Property<Guid?>("InitialOverlayDraftId")
+                        .HasColumnType("TEXT");
 
                     b.Property<int>("KeyEpoch")
                         .HasColumnType("INTEGER");
@@ -1718,6 +1829,28 @@ namespace CistaNAS.Web.Migrations.Sqlite.Migrations
                 });
 
             modelBuilder.Entity("CistaNAS.Web.Identity.V8FileDescriptorRecord", b =>
+                {
+                    b.HasOne("CistaNAS.Web.Identity.V8VolumeAuthorityRecord", "Volume")
+                        .WithMany()
+                        .HasForeignKey("DeploymentId", "VolumeId")
+                        .OnDelete(DeleteBehavior.Restrict)
+                        .IsRequired();
+
+                    b.Navigation("Volume");
+                });
+
+            modelBuilder.Entity("CistaNAS.Web.Identity.V8InitialOverlayCandidateRecord", b =>
+                {
+                    b.HasOne("CistaNAS.Web.Identity.V8InitialOverlayDraftRecord", "Draft")
+                        .WithMany()
+                        .HasForeignKey("DeploymentId", "VolumeId", "FileId")
+                        .OnDelete(DeleteBehavior.Restrict)
+                        .IsRequired();
+
+                    b.Navigation("Draft");
+                });
+
+            modelBuilder.Entity("CistaNAS.Web.Identity.V8InitialOverlayDraftRecord", b =>
                 {
                     b.HasOne("CistaNAS.Web.Identity.V8VolumeAuthorityRecord", "Volume")
                         .WithMany()

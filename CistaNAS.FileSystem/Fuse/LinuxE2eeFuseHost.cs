@@ -330,8 +330,11 @@ internal sealed class LinuxE2eeFuseOperations : IFuseOperations, IFuseRenameWith
         {
             PosixOpenFlags flags = currentInfo.flags;
             bool truncate = flags.HasFlag(PosixOpenFlags.Truncate);
-            ulong handle = Wait(_adapter.OpenAsync(PathOf(path), write: true, create: true, truncate,
-                exclusive: flags.HasFlag(PosixOpenFlags.CreateNew)));
+            ulong handle = _adapter is V8FuseNamedProjection v8
+                ? Wait(v8.OpenCreatedAsync(PathOf(path), truncate, flags.HasFlag(PosixOpenFlags.CreateNew),
+                    flags.HasFlag(PosixOpenFlags.Append)))
+                : Wait(_adapter.OpenAsync(PathOf(path), write: true, create: true, truncate,
+                    exclusive: flags.HasFlag(PosixOpenFlags.CreateNew)));
             currentInfo.Context = handle;
             return PosixResult.Success;
         });

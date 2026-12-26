@@ -37,8 +37,8 @@ internal static class V8SequentialInitialNameBinding
             : row.InitialAuthenticatedName is not null && row.InitialAuthenticatedName.AsSpan().SequenceEqual(expected);
     }
 
-    internal static Task<bool> HasPendingAsync(AppDbContext db, Guid deployment, Guid volume, CancellationToken ct)
-        => db.Set<V8SequentialAdmissionRecord>().AsNoTracking().AnyAsync(a => a.DeploymentId == deployment
+    internal static async Task<bool> HasPendingAsync(AppDbContext db, Guid deployment, Guid volume, CancellationToken ct)
+        => await V8InitialOverlayStore.HasOpenDraftAsync(db, deployment, volume, ct) || await db.Set<V8SequentialAdmissionRecord>().AsNoTracking().AnyAsync(a => a.DeploymentId == deployment
             && a.VolumeId == volume && a.InitialAuthenticatedName != null
             && (!db.Set<V8SaveOperationReceipt>().Any(r => r.DeploymentId == a.DeploymentId && r.VolumeId == a.VolumeId
                 && r.FileId == a.FileId && r.SaveId == a.SaveId && r.OwnerId == a.OwnerId && r.KeyEpoch == a.KeyEpoch

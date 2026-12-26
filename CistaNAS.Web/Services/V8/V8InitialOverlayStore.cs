@@ -1,0 +1,301 @@
+using System.Security.Cryptography;
+using CistaNAS.Shared.Crypto;
+using CistaNAS.Shared.Crypto.V8;
+using CistaNAS.Web.Identity;
+using CistaNAS.Web.Storage;
+using Microsoft.EntityFrameworkCore;
+
+namespace CistaNAS.Web.Services.V8;
+
+// Explicit host policy. Include maximum canonical ciphertext and all allowed
+// candidate bodies in the retained reservation before accepting provider IO.
+internal sealed record V8InitialOverlayWriteLimits
+{
+    internal long MaxPlainLength { get; }
+    internal int MaxCandidates { get; }
+    internal long MaxRetainedBytes { get; }
+    internal int MaxDrafts { get; }
+
+    internal V8InitialOverlayWriteLimits(long maxPlainLength, int maxCandidates, long maxRetainedBytes, int maxDrafts = 1)
+    {
+        if (maxPlainLength is <= 0 or > V8SequentialSavePreparation.MaxSupportedPlainLength
+            || maxCandidates is < 1 or > V8InitialOverlayPage.MaxRetainedCandidates
+            || maxDrafts is < 1 or > V8SequentialWriteLimits.MaxSupportedStreamedInitialRoots
+            || maxRetainedBytes < Charge(maxPlainLength, maxCandidates))
+            throw new ArgumentOutOfRangeException(nameof(maxPlainLength));
+        (MaxPlainLength, MaxCandidates, MaxRetainedBytes, MaxDrafts) = (maxPlainLength, maxCandidates, maxRetainedBytes, maxDrafts);
+    }
+
+    internal static long Charge(long maxLength, int candidates)
+        => checked(E2eeCrypto.ComputeEncryptedLength(maxLength, V8SequentialSavePreparation.PlainChunkLimit)
+            + (long)candidates * V8InitialOverlayPage.CiphertextBytes);
+}
+
+// Isolated initial-draft primitive. Freeze reserves the exact canonical stream
+// without creating a visible file. No ordinary runtime registration.
+internal sealed class V8InitialOverlayStore(AppDbContext db, IStorageProvider storage,
+    V8SlotSignerPin pin, V8InitialOverlayWriteLimits policy)
+{
+    private string Owner => pin.UserId;
+
+    internal static IQueryable<V8InitialOverlayDraftRecord> Drafts(AppDbContext db, Guid deployment, Guid volume)
+        => db.Set<V8InitialOverlayDraftRecord>().AsNoTracking().Where(r => r.DeploymentId == deployment && r.VolumeId == volume);
+
+    internal static Task<bool> HasOpenDraftAsync(AppDbContext db, Guid deployment, Guid volume, CancellationToken ct)
+        => Drafts(db, deployment, volume).AnyAsync(r => !r.Completed, ct);
+
+    internal async Task<V8InitialOverlayReservation?> ResolveAsync(V8PinnedReadScope target, Guid draftId, Guid saveId, CancellationToken ct)
+    {
+        // Only authenticated private endpoint code calls this. Every stage,
+        // read and freeze subsequently rechecks the exact row under authority.
+        if (target is not { ContentGeneration: 1, File: { } file } || draftId == Guid.Empty || saveId == Guid.Empty) return null;
+        var row = await Drafts(db, file.DeploymentId, file.VolumeId).SingleOrDefaultAsync(r => r.FileId == file.FileId, ct);
+        if (row is null || !ValidRow(row) || row.KeyEpoch != file.KeyEpoch || row.DraftId != draftId || row.SaveId != saveId
+            || row.OwnerId != Owner || row.OwnerFingerprint != pin.Fingerprint.ToUpperInvariant()
+            || V8SequentialInitialNameBinding.Decode(row.InitialAuthenticatedName) is not { } name) return null;
+        var request = new V8InitialOverlayReservation(target, draftId, saveId, row.MaxPlainLength, name);
+        return request.HasValidShape ? request : null;
+    }
+
+    internal async Task BeginAsync(V8InitialOverlayReservation request, CancellationToken ct = default)
+    {
+        RequireStandalone();
+        request = Snapshot(request);
+        var file = request.Target.File;
+        await using var tx = await db.Database.BeginTransactionAsync(ct);
+        await LockAsync(file, ct);
+        var retained = Drafts(db, file.DeploymentId, file.VolumeId);
+        var existing = await retained.SingleOrDefaultAsync(r => r.FileId == file.FileId, ct);
+        if (existing is not null)
+        {
+            if (!Matches(existing, request) || existing.Completed)
+                throw new InvalidDataException("The initial draft identity or exact name is already charged differently.");
+            await tx.CommitAsync(ct);
+            return;
+        }
+        var rows = await retained.Take(V8SequentialWriteLimits.MaxSupportedStreamedInitialRoots + 1).ToArrayAsync(ct);
+        long charge = V8InitialOverlayWriteLimits.Charge(request.MaxPlainLength, policy.MaxCandidates);
+        if (request.MaxPlainLength > policy.MaxPlainLength || rows.Length >= policy.MaxDrafts
+            || rows.Any(r => !ValidRow(r) || !r.Completed)
+            || rows.Sum(r => r.ReservedCiphertextBytes) > policy.MaxRetainedBytes - charge
+            || await V8SequentialInitialNameBinding.HasPendingAsync(db, file.DeploymentId, file.VolumeId, ct)
+            || await V8SequentialInitialNameBinding.HasPendingOrdinaryAsync(db, file.DeploymentId, file.VolumeId, ct)
+            // The first integrated overlay profile is isolated from every
+            // other sequential lineage; an existing inline ordinary root is fine.
+            || await db.Set<V8SequentialAdmissionRecord>().AsNoTracking().AnyAsync(r => r.DeploymentId == file.DeploymentId && r.VolumeId == file.VolumeId, ct)
+            || await db.Set<V8FileDescriptorRecord>().AsNoTracking().AnyAsync(r => r.DeploymentId == file.DeploymentId
+                && r.VolumeId == file.VolumeId && r.FileId == file.FileId, ct)
+            || await db.Set<V8SaveOperationReceipt>().AsNoTracking().AnyAsync(r => r.DeploymentId == file.DeploymentId
+                && r.VolumeId == file.VolumeId && (r.CompletedGeneration == null || r.FileId == file.FileId), ct)
+            || await V8AtomicNamedCreate.CheckExactNameAsync(db, request.InitialName, Owner, V8AtomicNamedCreate.AnyParentDepth, ct)
+                != V8DescriptorWriteResult.Written)
+            throw new InvalidDataException("The bounded initial draft or its exact signed new name is not admitted.");
+        db.Add(new V8InitialOverlayDraftRecord
+        {
+            DeploymentId = file.DeploymentId, VolumeId = file.VolumeId, FileId = file.FileId,
+            DraftId = request.DraftId, SaveId = request.SaveId, FormatVersion = 1, KeyEpoch = file.KeyEpoch,
+            MaxPlainLength = request.MaxPlainLength, MaxCandidates = policy.MaxCandidates, ReservedCiphertextBytes = charge,
+            OwnerId = Owner, OwnerFingerprint = pin.Fingerprint.ToUpperInvariant(),
+            InitialAuthenticatedName = V8SequentialInitialNameBinding.Encode(request.Freeze(0))!
+        });
+        await db.SaveChangesAsync(ct);
+        await tx.CommitAsync(ct);
+        db.ChangeTracker.Clear();
+    }
+
+    internal async Task StageAsync(V8InitialOverlayReservation request, V8InitialOverlayDeclaration declaration,
+        Stream source, CancellationToken ct = default)
+    {
+        ArgumentNullException.ThrowIfNull(source);
+        RequireStandalone();
+        request = Snapshot(request);
+        if (!V8InitialOverlayPage.Valid(declaration) || !V8InitialOverlayPage.Matches(request, declaration.Coordinate))
+            throw new InvalidDataException("The initial draft candidate is out of scope.");
+        var c = declaration.Coordinate;
+        var file = c.Target.File;
+        byte[] hash = Convert.FromHexString(declaration.CiphertextSha256);
+        await using (var tx = await db.Database.BeginTransactionAsync(ct))
+        {
+            await LockAsync(file, ct);
+            var row = await RequireDraftAsync(request, ct);
+            if (row.Completed || row.FrozenPlaintextLength is not null)
+                throw new InvalidDataException("The initial draft is frozen.");
+            var candidates = Candidates(file);
+            var existing = await candidates.SingleOrDefaultAsync(r => r.CandidateId == c.CandidateId, ct);
+            if (existing is not null)
+            {
+                if (!MatchesCandidate(existing, declaration))
+                    throw new InvalidDataException("The initial candidate identity already binds different bytes.");
+            }
+            else
+            {
+                if (await candidates.CountAsync(ct) >= row.MaxCandidates)
+                    throw new InvalidDataException("The retained initial candidate quota is exhausted.");
+                db.Add(new V8InitialOverlayCandidateRecord
+                {
+                    DeploymentId = file.DeploymentId, VolumeId = file.VolumeId, FileId = file.FileId,
+                    DraftId = c.DraftId, SaveId = c.SaveId, CandidateId = c.CandidateId,
+                    Ordinal = c.Ordinal, CiphertextLength = V8InitialOverlayPage.CiphertextBytes, CiphertextSha256 = hash
+                });
+                await db.SaveChangesAsync(ct);
+                db.ChangeTracker.Clear();
+            }
+            await tx.CommitAsync(ct);
+        }
+        // Admission precedes immutable IO. An uncertain ack never changes the
+        // charged candidate identity or permits different ciphertext.
+        byte[] body = new byte[V8InitialOverlayPage.CiphertextBytes], extra = new byte[1];
+        try
+        {
+            await source.ReadExactlyAsync(body.AsMemory(), ct);
+            if (await source.ReadAsync(extra.AsMemory(), ct) != 0
+                || !CryptographicOperations.FixedTimeEquals(hash, SHA256.HashData(body)))
+                throw new InvalidDataException("The initial draft body differs from its exact reserved hash.");
+            using var input = new MemoryStream(body, writable: false);
+            try { _ = await storage.TryCreateImmutableAsync(ObjectKey(c), input, ct); }
+            catch (Exception ex) when (!ct.IsCancellationRequested &&
+                ex is IOException or HttpRequestException or Amazon.S3.AmazonS3Exception) { }
+            byte[] verified = await ReadBodyAsync(declaration, ct);
+            CryptographicOperations.ZeroMemory(verified);
+        }
+        finally
+        {
+            CryptographicOperations.ZeroMemory(body);
+            CryptographicOperations.ZeroMemory(extra);
+        }
+    }
+
+    internal async Task<byte[]> ReadAsync(V8InitialOverlayReservation request, V8InitialOverlayDeclaration declaration,
+        CancellationToken ct = default)
+    {
+        RequireStandalone();
+        request = Snapshot(request);
+        if (!V8InitialOverlayPage.Valid(declaration) || !V8InitialOverlayPage.Matches(request, declaration.Coordinate))
+            throw new InvalidDataException("The initial draft candidate is out of scope.");
+        var c = declaration.Coordinate;
+        await using (var tx = await db.Database.BeginTransactionAsync(ct))
+        {
+            await LockAsync(c.Target.File, ct);
+            var draft = await RequireDraftAsync(request, ct);
+            var candidate = await Candidates(c.Target.File).SingleOrDefaultAsync(r => r.CandidateId == c.CandidateId, ct);
+            if (draft.Completed || candidate is null || !MatchesCandidate(candidate, declaration))
+                throw new InvalidDataException("The exact retained initial candidate does not exist.");
+            await tx.CommitAsync(ct);
+        }
+        // Exact owner-only candidate read, including after freeze for the
+        // eventual streaming final. Never a published namespace read.
+        return await ReadBodyAsync(declaration, ct);
+    }
+
+    internal async Task<V8SequentialReservation> FreezeAsync(V8InitialOverlayReservation request, long exactLength,
+        CancellationToken ct = default)
+    {
+        RequireStandalone();
+        request = Snapshot(request);
+        var exact = request.Freeze(exactLength);
+        var file = request.Target.File;
+        await using var tx = await db.Database.BeginTransactionAsync(ct);
+        await LockAsync(file, ct);
+        var row = await RequireDraftAsync(request, ct);
+        if (row.Completed || row.FrozenPlaintextLength is long prior && prior != exactLength)
+            throw new InvalidDataException("A different exact initial length was already frozen.");
+        var admissions = db.Set<V8SequentialAdmissionRecord>().AsNoTracking().Where(r => r.DeploymentId == file.DeploymentId
+            && r.VolumeId == file.VolumeId && r.FileId == file.FileId);
+        if (row.FrozenPlaintextLength is null)
+        {
+            if (await admissions.AnyAsync(ct) || await V8AtomicNamedCreate.CheckExactNameAsync(db, request.InitialName, Owner,
+                V8AtomicNamedCreate.AnyParentDepth, ct) != V8DescriptorWriteResult.Written
+                || await db.Set<V8InitialOverlayDraftRecord>().Where(r => r.DeploymentId == file.DeploymentId && r.VolumeId == file.VolumeId
+                    && r.FileId == file.FileId && r.DraftId == request.DraftId && !r.Completed && r.FrozenPlaintextLength == null)
+                    .ExecuteUpdateAsync(u => u.SetProperty(r => r.FrozenPlaintextLength, exactLength), ct) != 1)
+                throw new InvalidDataException("The initial draft could not be frozen.");
+            // Keep the original maximum charge; this new exact admission
+            // provides the ordinary canonical stream's strict geometry.
+            db.Add(new V8SequentialAdmissionRecord
+            {
+                DeploymentId = file.DeploymentId, VolumeId = file.VolumeId, FileId = file.FileId,
+                SaveId = exact.SaveId, OwnerId = Owner, FormatVersion = 1, KeyEpoch = file.KeyEpoch,
+                ExpectedGeneration = 0, ExpectedPlaintextLength = exactLength,
+                ReservedCiphertextBytes = E2eeCrypto.ComputeEncryptedLength(exactLength, exact.PlainChunkBytes),
+                InitialAuthenticatedName = V8SequentialInitialNameBinding.Encode(exact), InitialOverlayDraftId = request.DraftId
+            });
+            await db.SaveChangesAsync(ct);
+            db.ChangeTracker.Clear();
+        }
+        else
+        {
+            var admission = await admissions.SingleOrDefaultAsync(ct);
+            if (admission is null || admission.SaveId != request.SaveId || admission.OwnerId != Owner
+                || admission.KeyEpoch != file.KeyEpoch || admission.InitialOverlayDraftId != request.DraftId || admission.ExpectedGeneration != 0 || admission.ExpectedPlaintextLength != exactLength
+                || admission.ReservedCiphertextBytes != E2eeCrypto.ComputeEncryptedLength(exactLength, exact.PlainChunkBytes)
+                || !V8SequentialInitialNameBinding.Matches(admission, exact))
+                throw new InvalidDataException("The frozen exact canonical admission is missing or altered.");
+        }
+        await tx.CommitAsync(ct);
+        return exact;
+    }
+
+    private V8InitialOverlayReservation Snapshot(V8InitialOverlayReservation request)
+    {
+        if (request is null || !request.HasValidShape || request.InitialName.OwnerId != Owner)
+            throw new InvalidDataException("An exact enrolled owner's signed initial draft name is required.");
+        return request with { InitialName = request.Freeze(0).FreezeInitialName().InitialName! };
+    }
+
+    private async Task LockAsync(V8FileDekContext file, CancellationToken ct)
+    {
+        var card = await V8SequentialNamedLineage.ReadOwnerCardAsync(db, file.DeploymentId, Owner, ct);
+        if (card is null || !V8ContactIdentity.TryConfirmPin(card, file.DeploymentId, Owner, pin.Fingerprint, out _)
+            || await new V8FileDescriptorStore(db).LockCatalogAuthorityAsync(file.DeploymentId, file.VolumeId, file.KeyEpoch, Owner, ct)
+                != V8DescriptorWriteResult.Written || await V8RootUnlinkVisibility.ExistsAsync(db, file, ct))
+            throw new InvalidDataException("The exact current pinned owner and file authority are required.");
+    }
+
+    private async Task<V8InitialOverlayDraftRecord> RequireDraftAsync(V8InitialOverlayReservation request, CancellationToken ct)
+    {
+        var file = request.Target.File;
+        var row = await Drafts(db, file.DeploymentId, file.VolumeId).SingleOrDefaultAsync(r => r.FileId == file.FileId, ct);
+        return row is not null && Matches(row, request) ? row
+            : throw new InvalidDataException("The exact signed and charged initial draft is missing.");
+    }
+
+    private static bool ValidRow(V8InitialOverlayDraftRecord r)
+        => r.FormatVersion == 1 && r.KeyEpoch > 0 && r.FileId != Guid.Empty && r.DraftId != Guid.Empty && r.SaveId != Guid.Empty
+            && r.DraftId != r.SaveId && r.OwnerId.Length is > 0 and <= 256 && r.OwnerFingerprint.Length == 64
+            && r.MaxPlainLength is > 0 and <= V8SequentialSavePreparation.MaxSupportedPlainLength
+            && r.MaxCandidates is >= 1 and <= V8InitialOverlayPage.MaxRetainedCandidates
+            && r.ReservedCiphertextBytes == V8InitialOverlayWriteLimits.Charge(r.MaxPlainLength, r.MaxCandidates)
+            && (!r.Completed || r.FrozenPlaintextLength is not null)
+            && (r.FrozenPlaintextLength is null || r.FrozenPlaintextLength >= 0 && r.FrozenPlaintextLength <= r.MaxPlainLength)
+            && V8SequentialInitialNameBinding.Decode(r.InitialAuthenticatedName) is not null;
+
+    private bool Matches(V8InitialOverlayDraftRecord row, V8InitialOverlayReservation request)
+        => ValidRow(row) && row.KeyEpoch == request.Target.File.KeyEpoch && row.DraftId == request.DraftId
+            && row.SaveId == request.SaveId && row.MaxPlainLength == request.MaxPlainLength && row.OwnerId == Owner
+            && row.OwnerFingerprint == pin.Fingerprint.ToUpperInvariant()
+            && row.InitialAuthenticatedName.AsSpan().SequenceEqual(V8SequentialInitialNameBinding.Encode(request.Freeze(0)));
+
+    private IQueryable<V8InitialOverlayCandidateRecord> Candidates(V8FileDekContext file)
+        => db.Set<V8InitialOverlayCandidateRecord>().AsNoTracking().Where(r => r.DeploymentId == file.DeploymentId
+            && r.VolumeId == file.VolumeId && r.FileId == file.FileId);
+
+    private static bool MatchesCandidate(V8InitialOverlayCandidateRecord row, V8InitialOverlayDeclaration d)
+        => row.DraftId == d.Coordinate.DraftId && row.SaveId == d.Coordinate.SaveId && row.CandidateId == d.Coordinate.CandidateId
+            && row.Ordinal == d.Coordinate.Ordinal && row.CiphertextLength == V8InitialOverlayPage.CiphertextBytes
+            && row.CiphertextSha256 is { Length: 32 }
+            && CryptographicOperations.FixedTimeEquals(row.CiphertextSha256, Convert.FromHexString(d.CiphertextSha256));
+
+    internal static string ObjectKey(V8InitialOverlayCoordinate c)
+        => FormattableString.Invariant($"v8/initial-overlay-objects/{c.Target.File.DeploymentId:N}/{c.Target.File.VolumeId:N}/{c.Target.File.FileId:N}/{c.Target.File.KeyEpoch}/{c.DraftId:N}/{c.SaveId:N}/{c.CandidateId:N}/{c.Ordinal}");
+
+    private Task<byte[]> ReadBodyAsync(V8InitialOverlayDeclaration d, CancellationToken ct)
+        => V8EncryptedObjectStaging.ReadVerifiedChunkAsync(storage, ObjectKey(d.Coordinate),
+            new(d.Coordinate.Ordinal, V8InitialOverlayPage.CiphertextBytes, Convert.FromHexString(d.CiphertextSha256)), ct);
+
+    private void RequireStandalone()
+    {
+        if (!storage.SupportsImmutableCreate || db.Database.CurrentTransaction is not null || db.ChangeTracker.HasChanges()
+            || System.Transactions.Transaction.Current is not null || string.IsNullOrWhiteSpace(Owner) || Owner.Length > 256)
+            throw new InvalidOperationException("A standalone owner-pinned immutable initial-draft service is required.");
+    }
+}
