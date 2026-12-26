@@ -1,11 +1,13 @@
 using System.Security.Cryptography;
 using CistaNAS.Shared.Crypto.V8;
+using CistaNAS.Client.Api;
 
 namespace CistaNAS.FileSystem.Fuse;
 
 /// <summary>Private exact-generation random-write handle over an authenticated baseline.
 /// Only changed pages occupy retained RAM. A single explicit fsync freezes the
-/// logical image and streams it to the existing immutable sequential publisher.
+/// logical image and either streams it to the legacy sequential publisher or
+/// reads only changed/geometry-affected plaintext chunks for differential staging.
 /// No disk staging, implicit close publication, or retry with changed ciphertext.
 /// The current private wire and its exact next-generation capability remain bounded.</summary>
 internal sealed class V8FuseRandomWriteSession : IAsyncDisposable
@@ -17,7 +19,11 @@ internal sealed class V8FuseRandomWriteSession : IAsyncDisposable
     private readonly V8PinnedReadScope _target;
     private readonly Func<long, Memory<byte>, CancellationToken, ValueTask<int>> _readBaseline;
     private readonly Action _releaseBaseline;
-    private readonly Func<Stream, long, CancellationToken, Task<V8PinnedReadScope>> _publish;
+    private readonly Func<Stream, long, CancellationToken, Task<V8PinnedReadScope>>? _publish;
+    internal delegate Task<V8PinnedReadScope> PublishDifferential(long length, IReadOnlyCollection<int> changed,
+        Func<int, int, CancellationToken, ValueTask<byte[]>> readChanged, CancellationToken ct);
+    private readonly PublishDifferential? _publishDifferential;
+    private readonly long _maxLength, _originalLength;
     private readonly Dictionary<long, byte[]> _dirty = new();
     private readonly SemaphoreSlim _gate = new(1, 1);
     private readonly CancellationTokenSource _stop;
@@ -32,16 +38,20 @@ internal sealed class V8FuseRandomWriteSession : IAsyncDisposable
 
     internal V8FuseRandomWriteSession(V8PinnedReadScope target, V8PinnedReadScope baselineScope, long baselineLength,
         Func<long, Memory<byte>, CancellationToken, ValueTask<int>> readBaseline, Action releaseBaseline,
-        Func<Stream, long, CancellationToken, Task<V8PinnedReadScope>> publish, CancellationToken login)
+        Func<Stream, long, CancellationToken, Task<V8PinnedReadScope>>? publish, CancellationToken login,
+        PublishDifferential? publishDifferential = null)
     {
+        _maxLength = publishDifferential is null ? MaxLength : CistaNasV8SigningIdentityClient.PrivateDifferentialMaxLength;
         if (target.File != baselineScope.File || target.ContentGeneration < 2
             || baselineScope.ContentGeneration != target.ContentGeneration - 1
-            || baselineLength is < 0 or > MaxLength || !login.CanBeCanceled)
+            || baselineLength < 0 || baselineLength > _maxLength || !login.CanBeCanceled
+            || (publish is null) == (publishDifferential is null))
             throw new ArgumentException("An exact bounded next-generation target and its authenticated baseline are required.");
         ArgumentNullException.ThrowIfNull(readBaseline);
         ArgumentNullException.ThrowIfNull(releaseBaseline);
-        ArgumentNullException.ThrowIfNull(publish);
         login.ThrowIfCancellationRequested();
+        _publishDifferential = publishDifferential;
+        _originalLength = baselineLength;
         (_target, _length, _baselineEnd, _readBaseline, _releaseBaseline, _publish) =
             (target, baselineLength, baselineLength, readBaseline, releaseBaseline, publish);
         _stop = CancellationTokenSource.CreateLinkedTokenSource(login);
@@ -58,7 +68,7 @@ internal sealed class V8FuseRandomWriteSession : IAsyncDisposable
         {
             RequireMutable();
             ArgumentOutOfRangeException.ThrowIfNegative(offset);
-            if (source.Length > PageBytes || offset > MaxLength || source.Length > MaxLength - offset)
+            if (source.Length > PageBytes || offset > _maxLength || source.Length > _maxLength - offset)
                 throw new V8FuseWriteLimitException();
             if (source.IsEmpty) return 0;
 
@@ -107,7 +117,7 @@ internal sealed class V8FuseRandomWriteSession : IAsyncDisposable
         {
             RequireMutable();
             ArgumentOutOfRangeException.ThrowIfNegative(length);
-            if (length > MaxLength) throw new V8FuseWriteLimitException();
+            if (length > _maxLength) throw new V8FuseWriteLimitException();
             token.ThrowIfCancellationRequested();
             if (length == _length) return Task.FromResult(0);
             if (length < _length)
@@ -159,19 +169,60 @@ internal sealed class V8FuseRandomWriteSession : IAsyncDisposable
             // call a fresh encryptor with the same operation ID on ambiguous failure.
             if (_commit is null)
             {
+                int[]? changed = _publishDifferential is null ? null : ChangedOrdinals();
+                if (changed is { Length: 0 } && _length == _originalLength)
+                {
+                    _changed = false;
+                    return new(_target.File, _target.ContentGeneration - 1);
+                }
+                if (changed is not null && changed.Length > CistaNasV8SigningIdentityClient.PrivateDifferentialMaxChangedChunks)
+                    throw new V8FuseWriteLimitException();
                 if (Interlocked.CompareExchange(ref _state, 1, 0) != 0)
                     throw new ObjectDisposedException(nameof(V8FuseRandomWriteSession));
-                _commit = PublishAsync();
+                _commit = PublishAsync(changed);
             }
             return await _commit.WaitAsync(token).ConfigureAwait(false);
         }, ct);
 
-    private async Task<V8PinnedReadScope> PublishAsync()
+    // Geometry changes and discarded-then-reintroduced suffixes require
+    // new authenticated ciphertext even when no dirty page exists for them.
+    private int[] ChangedOrdinals()
+    {
+        var result = new List<int>();
+        int count = checked((int)Math.Max(1L, (_length + PageBytes - 1) / PageBytes));
+        for (int i = 0; i < count; i++)
+        {
+            long start = (long)i * PageBytes;
+            long before = Math.Clamp(_originalLength - start, 0, PageBytes);
+            long after = Math.Clamp(_length - start, 0, PageBytes);
+            if (_dirty.ContainsKey(i) || before != after || after > 0 && start + after > _baselineEnd)
+                result.Add(i);
+        }
+        return result.ToArray();
+    }
+
+    private async Task<V8PinnedReadScope> PublishAsync(int[]? changed)
     {
         try
         {
-            using var stream = new FrozenStream(this, _length);
-            var result = await _publish(stream, _length, _token).ConfigureAwait(false);
+            V8PinnedReadScope result;
+            if (changed is not null && _publishDifferential is not null)
+                result = await _publishDifferential(_length, changed, ReadChangedAsync, _token).ConfigureAwait(false);
+            else
+            {
+                using var stream = new FrozenStream(this, _length);
+                result = await _publish!(stream, _length, _token).ConfigureAwait(false);
+            }
+            async ValueTask<byte[]> ReadChangedAsync(int ordinal, int length, CancellationToken ct)
+            {
+                long offset = (long)ordinal * PageBytes;
+                if (changed is null || !changed.Contains(ordinal)
+                    || length != Math.Clamp(_length - offset, 0, PageBytes))
+                    throw new InvalidDataException("The frozen differential ordinal geometry changed.");
+                byte[] bytes = new byte[length];
+                try { await ReadLogicalAsync(offset, bytes, ct).ConfigureAwait(false); return bytes; }
+                catch { CryptographicOperations.ZeroMemory(bytes); throw; }
+            }
             if (result != _target) throw new InvalidDataException("The confirmed receipt was not the exact next generation.");
             return result;
         }

@@ -69,7 +69,16 @@ both owner and recipient through the actual client and private server.
 The repeated fixture upgrades a populated G3 database, shrinks G4 by two
 ordinals without replacing unchanged ciphertext, then grows G5 and verifies
 reintroduced ordinals at revision 3. Both G3 and G5 independent paired copies
-are fully readable. The isolated product client publishes G3, G4 and G5 through real HTTPS,
+are fully readable. The private Linux FUSE mount selects the separately verified differential
+capability, and freezes its bounded dirty-page handle at explicit fsync.
+It prepares only dirty, new, resized or discarded-then-reintroduced ordinals;
+unchanged chunks are not read and resubmitted as a full sequential replacement.
+Its file-size cap is 32 MiB, dirty-page cap 4 MiB, and changed ordinal cap 16
+per save. The selected file can be reopened for its next verified generation;
+this is not yet repeated dirty fsync on one handle, append mode or general
+multi-file production mounting.
+
+The isolated product client publishes G3, G4 and G5 through real HTTPS,
 including an intentionally lost stage response and final response; it
 reacquires the signed current namespace and pinned layout between saves.
 G5 private owner and recipient HTTPS reads verify the same full file hash
