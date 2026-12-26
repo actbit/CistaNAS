@@ -116,7 +116,7 @@ internal sealed class V8RootNoReplaceRenameStore(AppDbContext db)
             || await db.Set<V8DeltaDraftRecord>().AsNoTracking().AnyAsync(r =>
                 r.DeploymentId == deployment && r.VolumeId == volume && r.FileId == file && r.AbandonedCatalogRevision == null, ct)
             || await db.Set<V8DeltaAdmissionRecord>().AsNoTracking().AnyAsync(r =>
-                r.DeploymentId == deployment && r.VolumeId == volume && r.FileId == file && !r.Committed, ct))
+                r.DeploymentId == deployment && r.VolumeId == volume && r.FileId == file && !r.Committed && r.AbandonedCatalogRevision == null, ct))
             return V8DescriptorWriteResult.Conflict;
         var canonical = await db.Set<V8FileDescriptorRecord>().AsNoTracking().SingleOrDefaultAsync(r =>
             r.DeploymentId == deployment && r.VolumeId == volume && r.FileId == file && r.KeyEpoch == epoch

@@ -364,6 +364,7 @@ internal sealed class V8FileDescriptorStore(AppDbContext db)
         return await V8RootUnlinkVisibility.ExistsAsync(db, scope, ct)
             || await V8DeltaCommittedStore.UncompletedOverlay(db, scope).AnyAsync(ct)
             || await V8DeltaCommittedStore.RetainedDrafts(db, scope).AnyAsync(ct)
+            || await V8DeltaCommittedStore.RetainedAdmissions(db, scope).AnyAsync(r => !r.Committed, ct)
             ? V8DescriptorWriteResult.Conflict : V8DescriptorWriteResult.Written;
     }
 

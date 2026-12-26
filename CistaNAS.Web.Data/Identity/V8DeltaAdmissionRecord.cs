@@ -27,6 +27,9 @@ public sealed class V8DeltaAdmissionRecord
     public required byte[] OwnerProofSignature { get; set; }
     public required byte[] IntentSha256 { get; set; }
     public bool Committed { get; set; }
+    public long? AbandonedCatalogRevision { get; set; }
+    public byte[]? AbandonedInventorySha256 { get; set; }
+    public byte[]? AbandonedReferenceSetSha256 { get; set; }
     public V8VolumeAuthorityRecord Volume { get; set; } = null!;
 
     internal static void Configure(ModelBuilder builder)
@@ -39,12 +42,20 @@ public sealed class V8DeltaAdmissionRecord
                     "\"FormatVersion\" = 1 AND \"KeyEpoch\" >= 1 AND \"ExpectedGeneration\" BETWEEN 2 AND 33");
                 table.HasCheckConstraint("CK_V8DeltaAdmissions_Bounds",
                     "\"PlaintextLength\" BETWEEN 0 AND 68719476736 AND \"ChunkBytes\" = 1048576 AND \"ReservedCiphertextBytes\" BETWEEN 0 AND 16777680");
+                table.HasCheckConstraint("CK_V8DeltaAdmissions_Terminal",
+                    """
+                    ("AbandonedCatalogRevision" IS NULL AND "AbandonedInventorySha256" IS NULL AND "AbandonedReferenceSetSha256" IS NULL)
+                    OR (NOT "Committed" AND "AbandonedCatalogRevision" IS NOT NULL AND "AbandonedCatalogRevision" >= "ExpectedGeneration"
+                        AND "AbandonedInventorySha256" IS NOT NULL AND length("AbandonedInventorySha256") = 32
+                        AND "AbandonedReferenceSetSha256" IS NOT NULL AND length("AbandonedReferenceSetSha256") = 32)
+                    """);
                 table.HasCheckConstraint("CK_V8DeltaAdmissions_DigestLength", "length(\"IntentSha256\") = 32");
             });
             row.HasKey(r => new { r.DeploymentId, r.VolumeId, r.FileId, r.SaveId });
             // Exactly one admission per predecessor generation; operation IDs
             // are never recycled across the bounded retained history.
-            row.HasIndex(r => new { r.DeploymentId, r.VolumeId, r.FileId, r.ExpectedGeneration }).IsUnique();
+            row.HasIndex(r => new { r.DeploymentId, r.VolumeId, r.FileId, r.ExpectedGeneration }).IsUnique()
+                .HasFilter("\"AbandonedCatalogRevision\" IS NULL");
             row.HasOne(r => r.Volume).WithMany().HasForeignKey(r => new { r.DeploymentId, r.VolumeId })
                 .OnDelete(DeleteBehavior.Restrict);
             row.Property(r => r.OwnerId).IsRequired().HasMaxLength(256);
@@ -54,6 +65,8 @@ public sealed class V8DeltaAdmissionRecord
             row.Property(r => r.EncodedDek).IsRequired().HasMaxLength(128);
             row.Property(r => r.EncryptedMetadata).IsRequired().HasMaxLength(4096);
             row.Property(r => r.OwnerProofSignature).IsRequired().HasMaxLength(3309);
+            row.Property(r => r.AbandonedInventorySha256).HasMaxLength(32);
+            row.Property(r => r.AbandonedReferenceSetSha256).HasMaxLength(32);
             row.Property(r => r.IntentSha256).IsRequired().HasMaxLength(32);
         });
         builder.Entity<V8DeltaChunkRecord>(row =>

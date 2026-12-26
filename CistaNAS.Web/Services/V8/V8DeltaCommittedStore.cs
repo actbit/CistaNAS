@@ -434,7 +434,7 @@ internal sealed partial class V8DeltaCommittedStore(AppDbContext db, IStoragePro
     // signed paired verifier at an independently established stopped cut.
     internal static async Task<V8DeltaCommitted?> ValidateCommittedAsync(AppDbContext db,
         V8FileDescriptorRecord? row, V8PinnedReadScope expected, V8SlotSignerPin pin, CancellationToken ct,
-        bool allowTerminalUnlinkedForPair = false)
+        bool allowTerminalUnlinkedForPair = false, long captureGeneration = 0, Action<V8DeltaIntent, V8DeltaObject[]>? capture = null)
     {
         if (row is null || expected.ContentGeneration is < 3 or > V8DeltaSavePreparation.MaxGeneration
             || row.DeploymentId != expected.File.DeploymentId || row.VolumeId != expected.File.VolumeId
@@ -502,6 +502,7 @@ internal sealed partial class V8DeltaCommittedStore(AppDbContext db, IStoragePro
                 baseline = FromDelta(exact, refs, baseline.RootSaveId);
                 history.Add(new(exact.Target, exact.SaveId, exact.BaselineSaveId, digest));
                 latest = exact;
+                if (targetGeneration == captureGeneration) capture?.Invoke(exact, refs);
                 if (targetGeneration == generation &&
                     (!CryptographicOperations.FixedTimeEquals(receiptDigest, bound)
                     || row.DekFormat != exact.Dek.Format || !row.EncodedDek.AsSpan().SequenceEqual(exact.Dek.EncodedEnvelope)
@@ -724,6 +725,10 @@ internal sealed partial class V8DeltaCommittedStore(AppDbContext db, IStoragePro
         => CryptographicOperations.FixedTimeEquals(SHA256.HashData(bytes), Convert.FromHexString(sha));
 
     private IQueryable<V8DeltaAdmissionRecord> Admissions(V8FileDekContext file)
+        => db.Set<V8DeltaAdmissionRecord>().Where(r => r.DeploymentId == file.DeploymentId
+            && r.VolumeId == file.VolumeId && r.FileId == file.FileId && r.AbandonedCatalogRevision == null);
+
+    internal static IQueryable<V8DeltaAdmissionRecord> RetainedAdmissions(AppDbContext db, V8FileDekContext file)
         => db.Set<V8DeltaAdmissionRecord>().Where(r => r.DeploymentId == file.DeploymentId
             && r.VolumeId == file.VolumeId && r.FileId == file.FileId);
 

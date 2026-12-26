@@ -126,6 +126,8 @@ internal sealed partial class V8DeltaCommittedStore
 
     private async Task<bool> RequireExactOverlayAsync(V8PinnedReadScope target, Guid baseline, Guid save, CancellationToken ct)
     {
+        if (await RetainedAdmissions(DraftDb, target.File).AnyAsync(r => r.SaveId == save && r.AbandonedCatalogRevision != null, ct))
+            throw new InvalidDataException("The signed save has a retained terminal abandonment marker.");
         if (await RetainedDrafts(DraftDb, target.File).AnyAsync(r => r.SaveId == save && r.AbandonedCatalogRevision != null, ct))
             throw new InvalidDataException("The draft save has a retained terminal abandonment marker.");
         if (await Overlay(target.File).AnyAsync(r => r.SaveId == save && r.AbandonedCatalogRevision != null, ct))

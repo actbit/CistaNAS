@@ -428,6 +428,17 @@ namespace CistaNAS.Web.Migrations.PostgreSql.Migrations
                     b.Property<Guid>("SaveId")
                         .HasColumnType("uuid");
 
+                    b.Property<long?>("AbandonedCatalogRevision")
+                        .HasColumnType("bigint");
+
+                    b.Property<byte[]>("AbandonedInventorySha256")
+                        .HasMaxLength(32)
+                        .HasColumnType("bytea");
+
+                    b.Property<byte[]>("AbandonedReferenceSetSha256")
+                        .HasMaxLength(32)
+                        .HasColumnType("bytea");
+
                     b.Property<byte[]>("BaselineEncryptedMetadata")
                         .IsRequired()
                         .HasMaxLength(4096)
@@ -495,13 +506,16 @@ namespace CistaNAS.Web.Migrations.PostgreSql.Migrations
                     b.HasKey("DeploymentId", "VolumeId", "FileId", "SaveId");
 
                     b.HasIndex("DeploymentId", "VolumeId", "FileId", "ExpectedGeneration")
-                        .IsUnique();
+                        .IsUnique()
+                        .HasFilter("\"AbandonedCatalogRevision\" IS NULL");
 
                     b.ToTable("V8DeltaAdmissions", null, t =>
                         {
                             t.HasCheckConstraint("CK_V8DeltaAdmissions_Bounds", "\"PlaintextLength\" BETWEEN 0 AND 68719476736 AND \"ChunkBytes\" = 1048576 AND \"ReservedCiphertextBytes\" BETWEEN 0 AND 16777680");
 
                             t.HasCheckConstraint("CK_V8DeltaAdmissions_DigestLength", "length(\"IntentSha256\") = 32");
+
+                            t.HasCheckConstraint("CK_V8DeltaAdmissions_Terminal", "(\"AbandonedCatalogRevision\" IS NULL AND \"AbandonedInventorySha256\" IS NULL AND \"AbandonedReferenceSetSha256\" IS NULL)\nOR (NOT \"Committed\" AND \"AbandonedCatalogRevision\" IS NOT NULL AND \"AbandonedCatalogRevision\" >= \"ExpectedGeneration\"\n    AND \"AbandonedInventorySha256\" IS NOT NULL AND length(\"AbandonedInventorySha256\") = 32\n    AND \"AbandonedReferenceSetSha256\" IS NOT NULL AND length(\"AbandonedReferenceSetSha256\") = 32)");
 
                             t.HasCheckConstraint("CK_V8DeltaAdmissions_V1", "\"FormatVersion\" = 1 AND \"KeyEpoch\" >= 1 AND \"ExpectedGeneration\" BETWEEN 2 AND 33");
                         });
