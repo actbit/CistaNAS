@@ -62,15 +62,16 @@ public sealed partial class CistaNasV8SigningIdentityClient
         RequireOwnerVolumesSession(login);
         if (capability.MaxOverlayCandidates <= 0 || operation == Guid.Empty)
             throw new InvalidDataException("The exact private overlay capability is required.");
-        var (layout, baselineSave) = await ReadPrivateDifferentialBaselineAsync(login, entry, groupKey, loginLifetime, ct);
+        var (layout, baselineSave) = await ReadPrivateDifferentialBaselineAsync(login, entry, groupKey, loginLifetime, ct, capability.FileScoped);
         if (layout.Scope.File != capability.Target.File || layout.Scope.ContentGeneration != capability.Target.ContentGeneration - 1)
             throw new InvalidDataException("The independently verified overlay predecessor changed.");
+        string prefix = capability.FileScoped ? V8PrivateDifferentialHttp.FilePath(capability.Target.File.FileId) : "";
         byte[] dek = V8FileDekRecords.Unwrap(layout.FileDek, groupKey, capability.Target.File);
         return new(capability.Target, baselineSave, operation, dek,
             async (d, body, token) =>
             {
                 using var linked = CancellationTokenSource.CreateLinkedTokenSource(loginLifetime, token);
-                using var response = await SendPrivateDifferentialExactAsync(login, OverlayPath(d), body,
+                using var response = await SendPrivateDifferentialExactAsync(login, prefix + OverlayPath(d), body,
                     "application/octet-stream", linked.Token, d.CiphertextSha256);
                 if (response.StatusCode != HttpStatusCode.NoContent)
                     throw new InvalidDataException("Unexpected exact overlay stage response.");
@@ -80,7 +81,7 @@ public sealed partial class CistaNasV8SigningIdentityClient
                 using var linked = CancellationTokenSource.CreateLinkedTokenSource(loginLifetime, token);
                 using var deadline = ReceiverDeadline(linked.Token);
                 RequireOwnerVolumesSession(login);
-                using var request = CreateRequest(HttpMethod.Get, V8PrivateDifferentialHttp.Route + OverlayPath(d));
+                using var request = CreateRequest(HttpMethod.Get, V8PrivateDifferentialHttp.Route + prefix + OverlayPath(d));
                 request.Headers.Add(V8PrivateDifferentialHttp.HashHeader, d.CiphertextSha256);
                 using var response = await _http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, deadline.Token);
                 if (response.StatusCode != HttpStatusCode.OK || response.Headers.CacheControl?.NoStore != true

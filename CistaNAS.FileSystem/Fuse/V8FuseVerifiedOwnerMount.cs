@@ -21,22 +21,23 @@ internal sealed class V8FuseVerifiedOwnerMount(
         bool allowRootChildMkdir = false, bool allowDeeperFileCreate = false, bool readOnly = false,
         E2eeFusePlatform platform = E2eeFusePlatform.LinuxFuse3, V8PinnedReadScope? knownLengthTarget = null,
         Func<Guid>? allocateKnownLengthOperation = null, bool allowBoundedRandomReplacement = false,
-        bool allowPrivateDifferentialReplacement = false)
+        bool allowPrivateDifferentialReplacement = false, bool allowVolumeDifferentialReplacement = false)
     {
         bool supported = platform == E2eeFusePlatform.LinuxFuse3 && OperatingSystem.IsLinux()
             || platform == E2eeFusePlatform.MacFuse && OperatingSystem.IsMacOS() && readOnly;
         if (!supported || !confirmedPrivateDirectIo || !Path.IsPathFullyQualified(mountPoint)
             || !loginLifetime.CanBeCanceled)
             throw new NotSupportedException("An explicitly private Linux mount and live login are required.");
-        // Existing server capability is private and pins a single file/next
-        // generation. Never infer this mode from a pathname or ordinary read
-        // capability, and keep all default mount behavior unchanged.
+        // The legacy private capability pins a single exact file. The
+        // explicit volume-scoped alternative negotiates each verified file at
+        // open, never from an unchecked pathname or ordinary read capability.
         if (knownLengthTarget is not null && (readOnly || !client.IsNumericLoopbackSession
             || knownLengthTarget.ContentGeneration < 2 || knownLengthTarget.File.DeploymentId != owner.DeploymentId
             || knownLengthTarget.File.VolumeId != volume.Scope.VolumeId
             || knownLengthTarget.File.KeyEpoch != volume.Scope.KeyEpoch)
-            || knownLengthTarget is null && (allocateKnownLengthOperation is not null || allowBoundedRandomReplacement)
-            || allowPrivateDifferentialReplacement && (!allowBoundedRandomReplacement || knownLengthTarget?.ContentGeneration < 3))
+            || knownLengthTarget is null && !allowVolumeDifferentialReplacement && (allocateKnownLengthOperation is not null || allowBoundedRandomReplacement)
+            || allowPrivateDifferentialReplacement && (!allowBoundedRandomReplacement || !allowVolumeDifferentialReplacement && knownLengthTarget?.ContentGeneration < 3)
+            || allowVolumeDifferentialReplacement && (knownLengthTarget is not null || readOnly || !client.IsNumericLoopbackSession || !allowPrivateDifferentialReplacement))
             throw new ArgumentException("The exact private loopback next generation is required.");
         var mount = new DirectoryInfo(mountPoint);
         if (!mount.Exists || mount.LinkTarget is not null || mount.EnumerateFileSystemInfos().Any()
@@ -48,6 +49,8 @@ internal sealed class V8FuseVerifiedOwnerMount(
         if (readOnly && (allowRootCreate || allowRootMkdir || allowRootRenameWithoutReplacement || allowRootUnlink
             || allowRootChildCreate || allowRootChildMkdir || allowDeeperFileCreate))
             throw new ArgumentException("A read-only mount cannot enable write capabilities.");
+        if (allowVolumeDifferentialReplacement && !await client.IsPrivateVolumeDifferentialAvailableAsync(owner, volume.Scope.VolumeId, starting.Token))
+            throw new NotSupportedException("The explicitly configured private volume differential writer is unavailable.");
         if (!readOnly && !await client.IsSignedOwnerFileSaveAvailableAsync(owner, starting.Token))
             throw new NotSupportedException("The signed V8 writer is unavailable.");
         if (allowRootCreate && !await client.IsNamedOwnerRootSaveAvailableAsync(owner, starting.Token))
@@ -99,6 +102,7 @@ internal sealed class V8FuseVerifiedOwnerMount(
                 openKnownLength: knownLengthTarget is null || allowPrivateDifferentialReplacement ? null : OpenKnownLengthAsync,
                 openRandom: allowBoundedRandomReplacement ? OpenRandomAsync : null,
                 allowConsecutiveDifferential: allowPrivateDifferentialReplacement,
+                allowVolumeDifferential: allowVolumeDifferentialReplacement,
                 allowVerifiedEmptyNamespace: snapshot.Entries.Count == 0), group, logout);
 
             async Task<V8VerifiedNamespace> RequireSnapshot(long minimum, CancellationToken token)
@@ -319,14 +323,15 @@ internal sealed class V8FuseVerifiedOwnerMount(
                 try
                 {
                     var current = verified.Scope;
-                    var bound = knownLengthTarget ?? throw new InvalidOperationException("Missing private target.");
+                    var bound = knownLengthTarget;
+                    if (!allowVolumeDifferentialReplacement && bound is null) throw new InvalidOperationException("Missing private target.");
                     var target = allowPrivateDifferentialReplacement
-                        ? new V8PinnedReadScope(current.File, checked(current.ContentGeneration + 1)) : bound;
-                    if (bound.File != current.File || current != prior.Scope
+                        ? new V8PinnedReadScope(current.File, checked(current.ContentGeneration + 1)) : bound!;
+                    if (bound is not null && bound.File != current.File || current != prior.Scope
                         || target.ContentGeneration - 1 != current.ContentGeneration)
                         throw new E2eeConflictException("The verified prior generation no longer matches the private target.");
                     var differentialCapability = allowPrivateDifferentialReplacement
-                        ? await client.ReadPrivateDifferentialWriteCapabilityAsync(owner, scope.VolumeId, token) : null;
+                        ? await client.ReadPrivateDifferentialWriteCapabilityAsync(owner, scope.VolumeId, token, allowVolumeDifferentialReplacement ? current.File : null) : null;
                     if (allowPrivateDifferentialReplacement && differentialCapability?.Target != target)
                         throw new E2eeConflictException("The private differential capability changed.");
                     // Empty files still have one authenticated ciphertext object.
@@ -350,7 +355,7 @@ internal sealed class V8FuseVerifiedOwnerMount(
                                     try
                                     {
                                         var published = await client.ReplacePrivateDifferentialOwnerFileAsync(owner, entry, target,
-                                            operation, length, changed, readChanged, group, communication, loginLifetime, stop);
+                                            operation, length, changed, readChanged, group, communication, loginLifetime, stop, allowVolumeDifferentialReplacement);
                                         if (published != target) throw new InvalidDataException("Wrong confirmed differential replacement.");
                                         cache[current.File.FileId] = new(published, length);
                                         return published;
