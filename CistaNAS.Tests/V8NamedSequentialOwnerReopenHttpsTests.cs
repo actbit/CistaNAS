@@ -1910,7 +1910,133 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                                         else await projection.MkdirAsync(dir, login.Token);
                                     }
                                     await NegativeDirectoriesAndLegacyDepth();
-                                    foreach (string name in files)
+                                    if (hierarchyDirectories)
+                                    {
+                                        // Hold two not-yet-published G1 creates in different
+                                        // directories. The first confirmation and its G2/G3
+                                        // edits must not publish or change the other file.
+                                        byte[][] initial = [MakeBytes(4097), MakeBytes(8193)];
+                                        async Task Hidden(string name)
+                                            => Assert.DoesNotContain((await Listing()).Entries, e => e.RelativePath == name);
+                                        string alias = dirs[3] + "/DEEP.BIN";
+                                        string third = dirs[3] + "/third-slot.bin";
+                                        async Task CheckAfterFirst()
+                                        {
+                                            await Hidden(files[1]);
+                                            var item = expectedFiles[files[0]];
+                                            Assert.Equal(3, item.Scope.ContentGeneration);
+                                            var visible = Assert.Single((await Listing()).Entries.Where(e => e.RelativePath == files[0]));
+                                            using var reader = await client.OpenVerifiedOwnerPinnedFileAsync(session, item.Scope, visible.VerifiedMetadata!, group, login.Token);
+                                            Assert.Equal(SHA256.HashData(item.Data), await HashReader(reader));
+                                            Assert.InRange(projection.RetainedWritePlainCapacityBytes, 0, 8 * 1024 * 1024);
+                                        }
+                                        if (native)
+                                        {
+                                            using (var first = File.OpenHandle(Path.Combine(mount!, files[0]), FileMode.CreateNew, FileAccess.ReadWrite, FileShare.ReadWrite))
+                                            {
+                                                Assert.ThrowsAny<IOException>(() =>
+                                                {
+                                                    using var duplicate = File.OpenHandle(Path.Combine(mount!, alias), FileMode.CreateNew, FileAccess.ReadWrite, FileShare.ReadWrite);
+                                                });
+                                                using var second = File.OpenHandle(Path.Combine(mount!, files[1]), FileMode.CreateNew, FileAccess.ReadWrite, FileShare.ReadWrite);
+                                                Assert.ThrowsAny<IOException>(() =>
+                                                {
+                                                    using var extra = File.OpenHandle(Path.Combine(mount!, third), FileMode.CreateNew, FileAccess.ReadWrite, FileShare.ReadWrite);
+                                                });
+                                                SafeFileHandle[] handles = [first, second];
+                                                for (int i = 0; i < handles.Length; i++)
+                                                {
+                                                    RandomAccess.Write(handles[i], initial[i], 0);
+                                                    var read = new byte[initial[i].Length];
+                                                    Assert.Equal(read.Length, RandomAccess.Read(handles[i], read, 0));
+                                                    Assert.Equal(initial[i], read);
+                                                    await Hidden(files[i]);
+                                                }
+                                                Assert.Equal(2 * V8FuseOwnerWriteBinding.MaxPlaintextBytes, projection.RetainedInitialPlainCapacityBytes);
+                                                Assert.InRange(projection.RetainedWritePlainCapacityBytes, 1, 8 * 1024 * 1024);
+                                                for (int i = 0; i < handles.Length; i++)
+                                                {
+                                                    var data = initial[i];
+                                                    if (i == 1)
+                                                    {
+                                                        var read = new byte[data.Length];
+                                                        Assert.Equal(read.Length, RandomAccess.Read(handles[i], read, 0));
+                                                        Assert.Equal(data, read);
+                                                    }
+                                                    Assert.Equal(0, NativeSequentialFsync(handles[i]));
+                                                    await RecordCreated(files[i], data);
+                                                    RandomAccess.Write(handles[i], new byte[] { 0xEF }, 101);
+                                                    Assert.Equal(0, NativeSequentialFsync(handles[i]));
+                                                    data[101] = 0xEF; Advance(files[i], data);
+                                                    RandomAccess.Write(handles[i], new byte[] { 0xA8 }, 203);
+                                                    Assert.Equal(0, NativeSequentialFsync(handles[i]));
+                                                    data[203] = 0xA8; Advance(files[i], data);
+                                                    if (i == 0) await CheckAfterFirst();
+                                                }
+                                            }
+                                            Console.WriteLine("V8_DIRECTORY_NATIVE_TWO_PENDING_CREATES_ISOLATED_G1_G3_CAP8");
+                                        }
+                                        else
+                                        {
+                                            ulong first = await projection.OpenAsync(files[0], true, true, false, login.Token, exclusive: true);
+                                            try
+                                            {
+                                                await Assert.ThrowsAsync<E2eeFileExistsException>(() => projection.OpenAsync(alias, true, true, false, login.Token, exclusive: true));
+                                                // Direct managed release is not the kernel's
+                                                // ordinary close/Flush. Discard one pending
+                                                // image without releasing or publishing its peer.
+                                                ulong abandoned = await projection.OpenAsync(third, true, true, false, login.Token, exclusive: true);
+                                                await projection.WriteAsync(abandoned, new byte[] { 0xBC }, 0, login.Token);
+                                                await projection.ReleaseAsync(abandoned);
+                                                Assert.True(projection.HasActiveHandle);
+                                                Assert.Equal(V8FuseOwnerWriteBinding.MaxPlaintextBytes, projection.RetainedInitialPlainCapacityBytes);
+                                                await Hidden(third);
+                                                ulong second = await projection.OpenAsync(files[1], true, true, false, login.Token, exclusive: true);
+                                                try
+                                                {
+                                                    await Assert.ThrowsAsync<E2eeConflictException>(() => projection.OpenAsync(third, true, true, false, login.Token, exclusive: true));
+                                                    ulong[] handles = [first, second];
+                                                    for (int i = 0; i < handles.Length; i++)
+                                                    {
+                                                        await projection.WriteAsync(handles[i], initial[i], 0, login.Token);
+                                                        var read = new byte[initial[i].Length];
+                                                        Assert.Equal(read.Length, await projection.ReadAsync(handles[i], read, 0, login.Token));
+                                                        Assert.Equal(initial[i], read);
+                                                        await Hidden(files[i]);
+                                                    }
+                                                    Assert.Equal(2 * V8FuseOwnerWriteBinding.MaxPlaintextBytes, projection.RetainedInitialPlainCapacityBytes);
+                                                    Assert.InRange(projection.RetainedWritePlainCapacityBytes, 1, 8 * 1024 * 1024);
+                                                    for (int i = 0; i < handles.Length; i++)
+                                                    {
+                                                        var data = initial[i];
+                                                        if (i == 1)
+                                                        {
+                                                            var read = new byte[data.Length];
+                                                            Assert.Equal(read.Length, await projection.ReadAsync(handles[i], read, 0, login.Token));
+                                                            Assert.Equal(data, read);
+                                                        }
+                                                        await projection.FsyncAsync(handles[i], login.Token);
+                                                        await RecordCreated(files[i], data);
+                                                        await projection.WriteAsync(handles[i], new byte[] { 0xEF }, 101, login.Token);
+                                                        await projection.FsyncAsync(handles[i], login.Token);
+                                                        data[101] = 0xEF; Advance(files[i], data);
+                                                        await projection.WriteAsync(handles[i], new byte[] { 0xA8 }, 203, login.Token);
+                                                        await projection.FsyncAsync(handles[i], login.Token);
+                                                        data[203] = 0xA8; Advance(files[i], data);
+                                                        if (i == 0) await CheckAfterFirst();
+                                                    }
+                                                }
+                                                finally { await projection.ReleaseAsync(second); }
+                                            }
+                                            finally { await projection.ReleaseAsync(first); }
+                                            Console.WriteLine("V8_DIRECTORY_MANAGED_TWO_PENDING_CREATES_ISOLATED_G1_G3_CAP8");
+                                        }
+                                        await WaitNoHandlesAsync(() => projection.HasActiveHandle);
+                                        Assert.NotEqual(expectedFiles[files[0]].Scope.File.FileId, expectedFiles[files[1]].Scope.File.FileId);
+                                        await Hidden(alias);
+                                        await Hidden(third);
+                                    }
+                                    else foreach (string name in files)
                                     {
                                         byte[] data = MakeBytes(name == files[0] ? 4097 : 8193);
                                         byte[] edit = [0xEF], later = [0xA8];

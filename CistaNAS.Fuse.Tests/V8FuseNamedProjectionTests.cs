@@ -127,6 +127,70 @@ public sealed class V8FuseNamedProjectionTests
     }
 
     [Fact]
+    public async Task ScopedPendingCreatesReserveNamespaceSlotsUntilConfirmedOrReleased()
+    {
+        if (!OperatingSystem.IsLinux()) return;
+        using var login = new CancellationTokenSource();
+        var deployment = Guid.NewGuid();
+        var volume = Guid.NewGuid();
+        var visible = new Dictionary<Guid, V8FuseNamedProjection.VerifiedState>();
+        int opened = 0, published = 0, directories = 0;
+        var existing = Enumerable.Range(0, V8NamespaceProjection.MaxEntries - 2)
+            .Select(i => "directory-" + i).ToArray();
+        await using var projection = new V8FuseNamedProjection(Path.GetTempPath(), true, [],
+            b => visible.GetValueOrDefault(b.MinimumScope.File.FileId),
+            (_, _) => throw new InvalidOperationException("No existing writer needed."), login.Token,
+            createRoot: (_, _) =>
+            {
+                opened++;
+                var file = new V8FileDekContext(deployment, volume, Guid.NewGuid(), 1);
+                return Task.FromResult(new V8FuseNamedProjection.NewFile(file, new(16, ReadOnlyMemory<byte>.Empty,
+                    0, login.Token, (image, expected, operation, _) =>
+                    {
+                        Assert.Equal(0, expected);
+                        Assert.NotEqual(Guid.Empty, operation);
+                        return Task.FromResult<Func<CancellationToken, Task<long>>>(_ =>
+                        {
+                            published++;
+                            visible.Add(file.FileId, new(new(file, 1), image.Length));
+                            return Task.FromResult(1L);
+                        });
+                    })));
+            },
+            authenticatedDirectories: existing,
+            mkdirRoot: (_, _) => { directories++; return Task.CompletedTask; },
+            openRandom: (_, _) => throw new InvalidOperationException("No rebase needed."),
+            allowConsecutiveDifferential: true, allowVolumeDifferential: true);
+
+        ulong first = await projection.OpenAsync("left.bin", true, true, false, exclusive: true);
+        ulong second = await projection.OpenAsync("right.bin", true, true, false, exclusive: true);
+        Assert.Equal(existing.Length, (await projection.ReadDirAsync("/")).Count);
+        Assert.Equal(32, projection.RetainedInitialPlainCapacityBytes);
+        await Assert.ThrowsAsync<V8FuseWriteLimitException>(() => projection.MkdirAsync("full"));
+        Assert.Equal(0, directories);
+        await projection.ReleaseAsync(second);
+        Assert.True(projection.HasActiveHandle);
+        Assert.Equal(16, projection.RetainedInitialPlainCapacityBytes);
+        Assert.Equal(0, published);
+        await projection.MkdirAsync("space-reused");
+        Assert.Equal(1, directories);
+        // One free handle slot is not a free name slot.
+        await Assert.ThrowsAsync<V8FuseWriteLimitException>(() => projection.OpenAsync("right.bin", true, true, false, exclusive: true));
+        Assert.Equal(2, opened);
+        await projection.WriteAsync(first, new byte[] { 1, 2, 3 }, 0);
+        await projection.FsyncAsync(first);
+        Assert.Equal(1, published);
+        Assert.Equal(V8NamespaceProjection.MaxEntries, (await projection.ReadDirAsync("/")).Count);
+        Assert.Equal(3L, (await projection.GetAttrAsync("left.bin")).Length);
+        await Assert.ThrowsAsync<FileNotFoundException>(() => projection.GetAttrAsync("right.bin"));
+        await projection.ReleaseAsync(first);
+        Assert.False(projection.HasActiveHandle);
+        Assert.Equal(0, projection.RetainedInitialPlainCapacityBytes);
+        await Assert.ThrowsAsync<V8FuseWriteLimitException>(() => projection.OpenAsync("full.bin", true, true, false, exclusive: true));
+        Assert.Equal(2, opened);
+    }
+
+    [Fact]
     public async Task KnownAndNewEmptyDirectoriesAreVisibleOnlyAfterAcknowledgement()
     {
         if (!OperatingSystem.IsLinux()) return;
