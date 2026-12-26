@@ -198,3 +198,41 @@ that a 64 GiB file has been transferred. The qualification fixture writes a
 96 MiB file, performs random cross-ordinal editing near 80 MiB, removes a
 tail ordinal via truncate, appends it again, and checks exact independent
 restore, retained-row limit and compact digest mismatch rejection.
+
+
+## Private encrypted dirty page overlay
+
+An additional explicit trusted-host candidate count (default OFF, hard 128
+retained full-page ciphertext objects per volume) enables dirty-page eviction
+without a client disk file or automatic publication. Before external immutable
+IO, the server takes the existing catalog authority fence, verifies exact
+owner/pin/current predecessor/save and durable candidate identity, and charges a
+fixed 1 MiB + 28 byte body. Retrying an identical candidate uses the same
+coordinate and hash; another encryption or another edit uses a distinct
+candidate ID and independent retained charge. Temporary page encryption uses
+a domain-separated file-DEK key derivation with exact target, predecessor,
+save, ordinal and candidate AAD; the client verifies hash and strict AEAD on
+readback, and wipes plaintext when no longer needed.
+
+The FUSE handle retains at most four dirty pages. Eviction transfers an
+encrypted candidate without changing the logical image or catalog. Rewrites
+load the exact candidate, truncate records a valid prefix so discarded bytes
+cannot reappear, and fsync freezes the existing differential draft. The
+original canonical changed-chunk format and signed intent are generated from
+the frozen logical image, including authenticated candidate readback; only the
+existing short receipt transaction publishes. The same transaction records
+the candidates as completed, retaining their charge (not as file references).
+A pending candidate blocks other saves, rename/unlink and stopped-pair
+certification. A completed candidate remains represented in the independently
+verified DB pair and must bind its exact committed differential admission;
+the paired current file object set does not include temporary candidates.
+No physical removal, quota credit, or age-based terminal abandonment is
+implemented; a pre-fsync interrupted overlay remains pending and fails closed.
+This is still a private fixture, not normal startup. The changed-ordinal
+ceiling remains 16 and the old changed-ciphertext quota remains unchanged.
+
+Qualification covers six actual 1 MiB page edits, evicted page reread and
+rewrite, retained dirty RAM <=4 MiB, lost-response exact candidate retry,
+nonpublication before explicit fsync, prior G2 and G4 independent restores;
+default/row/overlay quota, identifier/hash/AAD and downgrade rejection are
+separate checks. No claim of general crash cleanup or unbounded writes.

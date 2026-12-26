@@ -237,6 +237,20 @@ internal static class V8PairedSnapshotVerifier
             || pinnedOwner is null && deltaAnchors.Length != 0)
             throw new SnapshotRejection("V8 restore contains an unpublished or unverified differential reservation.");
         var deltaSaves = deltaAnchors.Select(a => (a.FileId, a.SaveId)).ToHashSet();
+        // Unpublished temporary candidates prevent a certified stopped pair.
+        // Completed candidates retain their charge, tied to the independently
+        // verified canonical differential receipt below. They are not referenced
+        // file objects and never authorize deletion or capacity credit.
+        var overlayRows = await db.Set<V8DeltaOverlayPageRecord>().AsNoTracking()
+            .Where(a => a.DeploymentId == expected.DeploymentId && a.VolumeId == expected.VolumeId)
+            .Take(V8DeltaOverlayPage.MaxRetainedCandidates + 1).ToArrayAsync(ct);
+        if (overlayRows.Length > V8DeltaOverlayPage.MaxRetainedCandidates
+            || overlayRows.Any(a => !a.Completed || pinnedOwner is null || a.KeyEpoch != expected.KeyEpoch
+                || a.OwnerId != authority.OwnerId || !string.Equals(a.OwnerFingerprint, pinnedOwner.Fingerprint, StringComparison.OrdinalIgnoreCase)
+                || !V8DeltaCommittedStore.ValidOverlayRow(a)
+                || !deltaAnchors.Any(d => d.FileId == a.FileId && d.SaveId == a.SaveId
+                    && d.BaselineSaveId == a.BaselineSaveId && d.ExpectedGeneration == a.ExpectedGeneration)))
+            throw new SnapshotRejection("V8 restore contains an unfinished or unbound overlay candidate.");
 
         var objects = new List<(string Key, int Length, byte[] Sha256)>();
         long bytes = 0, fileGenerations = 0;

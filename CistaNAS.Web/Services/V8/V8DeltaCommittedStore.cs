@@ -48,15 +48,17 @@ internal sealed record V8DeltaWriteLimits
 {
     internal long MaxPlainLength { get; }
     internal int RetainedManifestRows { get; }
+    internal int MaxOverlayCandidates { get; }
     internal static V8DeltaWriteLimits Default { get; } =
         new(V8DeltaSavePreparation.MaxLength, V8DeltaSavePreparation.DefaultRetainedManifestRows);
-    internal V8DeltaWriteLimits(long maxPlainLength, int retainedManifestRows)
+    internal V8DeltaWriteLimits(long maxPlainLength, int retainedManifestRows, int maxOverlayCandidates = 0)
     {
         if (maxPlainLength is <= 0 or > V8DeltaSavePreparation.MaxSupportedLength
             || retainedManifestRows < V8DeltaSavePreparation.ChunkCount(maxPlainLength)
-            || retainedManifestRows > V8DeltaSavePreparation.MaxRetainedManifestRows)
+            || retainedManifestRows > V8DeltaSavePreparation.MaxRetainedManifestRows
+            || maxOverlayCandidates is < 0 or > V8DeltaOverlayPage.MaxRetainedCandidates)
             throw new ArgumentOutOfRangeException(nameof(maxPlainLength));
-        (MaxPlainLength, RetainedManifestRows) = (maxPlainLength, retainedManifestRows);
+        (MaxPlainLength, RetainedManifestRows, MaxOverlayCandidates) = (maxPlainLength, retainedManifestRows, maxOverlayCandidates);
     }
 }
 
@@ -250,6 +252,9 @@ internal sealed partial class V8DeltaCommittedStore(AppDbContext db, IStoragePro
             return new(true, null!, []);
         }
         var baseline = await RequireCurrentBaselineAsync(intent, ct);
+        bool overlay = await RequireExactOverlayAsync(intent.Target, intent.BaselineSaveId, intent.SaveId, ct);
+        if (overlay && existing is null && !await Drafts(file).AnyAsync(r => r.SaveId == intent.SaveId, ct))
+            throw new InvalidDataException("An overlay may publish only through its exact frozen differential draft.");
         var references = BindObjects(intent, baseline);
         var card = await V8SequentialNamedLineage.ReadOwnerCardAsync(db, file.DeploymentId, Owner, ct);
         if (card is null || V8ConferredFileVerification.VerifyMetadata(intent.Target, pin, card,
@@ -344,6 +349,10 @@ internal sealed partial class V8DeltaCommittedStore(AppDbContext db, IStoragePro
                 .Where(r => r.KeyEpoch == file.KeyEpoch && r.CatalogRevision < long.MaxValue)
                 .ExecuteUpdateAsync(u => u.SetProperty(r => r.CatalogRevision, r => r.CatalogRevision + 1), ct) != 1)
             throw new InvalidDataException("The exact differential publication was not applied.");
+        // Candidate rows remain charged. Mark them terminal in the same
+        // authority transaction as the exact canonical receipt, never earlier.
+        if (await RequireExactOverlayAsync(intent.Target, intent.BaselineSaveId, intent.SaveId, ct))
+            await PendingOverlay(file).ExecuteUpdateAsync(u => u.SetProperty(r => r.Completed, true), ct);
         db.Add(new V8SaveOperationReceipt
         {
             DeploymentId = file.DeploymentId, VolumeId = file.VolumeId, FileId = file.FileId,

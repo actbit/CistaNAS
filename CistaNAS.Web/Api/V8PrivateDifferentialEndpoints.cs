@@ -71,7 +71,7 @@ internal static class V8PrivateDifferentialEndpoints
             if (length is null || length < 0 || length > maxLength) return Results.NotFound();
             var target = new V8PinnedReadScope(file, row.Generation + 1);
             return extended
-                ? Results.Ok(new V8PrivateDifferentialCapability(V8PrivateDifferentialHttp.CapabilityVersion, target, maxLength))
+                ? Results.Ok(new V8PrivateDifferentialCapability(V8PrivateDifferentialHttp.CapabilityVersion, target, maxLength, policy.MaxOverlayCandidates))
                 : Results.Ok(target);
         }
 
@@ -89,6 +89,38 @@ internal static class V8PrivateDifferentialEndpoints
             return save is { } id && id != Guid.Empty
                 ? Results.Ok(new V8PrivateDifferentialBaseline(scope, id)) : Results.NotFound();
         });
+
+        api.MapPost("/overlay/{generation:long}/{baseline:guid}/{save:guid}/{candidate:guid}/{ordinal:int}", async Task<IResult> (
+            HttpContext http, long generation, Guid baseline, Guid save, Guid candidate, int ordinal, CancellationToken ct) =>
+        {
+            var declaration = OverlayDeclaration(http, generation, baseline, save, candidate, ordinal);
+            if (declaration is null || http.Request.ContentLength != V8DeltaOverlayPage.CiphertextBytes
+                || !string.Equals(http.Request.ContentType, "application/octet-stream", StringComparison.OrdinalIgnoreCase))
+                return Results.BadRequest();
+            await using var db = open();
+            await new V8DeltaCommittedStore(db, objects, pin, policy).StageOverlayPageAsync(declaration, http.Request.Body, ct);
+            return Results.NoContent();
+        });
+
+        api.MapGet("/overlay/{generation:long}/{baseline:guid}/{save:guid}/{candidate:guid}/{ordinal:int}", async Task<IResult> (
+            HttpContext http, long generation, Guid baseline, Guid save, Guid candidate, int ordinal, CancellationToken ct) =>
+        {
+            var declaration = OverlayDeclaration(http, generation, baseline, save, candidate, ordinal);
+            if (declaration is null) return Results.BadRequest();
+            await using var db = open();
+            byte[] body = await new V8DeltaCommittedStore(db, objects, pin, policy).ReadOverlayPageAsync(declaration, ct);
+            // Only encrypted bytes leave the store; the client validates hash
+            // and authenticated page coordinate before exposing plaintext.
+            return Results.Bytes(body, "application/octet-stream");
+        });
+
+        V8DeltaOverlayDeclaration? OverlayDeclaration(HttpContext http, long generation, Guid baseline, Guid save, Guid candidate, int ordinal)
+        {
+            if (!http.Request.Headers.TryGetValue(V8PrivateDifferentialHttp.HashHeader, out var header)
+                || header.Count != 1 || header[0] is not { } hash) return null;
+            var d = new V8DeltaOverlayDeclaration(new(new(file, generation), baseline, save, candidate, ordinal), hash);
+            return V8DeltaOverlayPage.Valid(d) ? d : null;
+        }
 
         api.MapPost("/draft/begin", async Task<IResult> (HttpContext http, CancellationToken ct) =>
         {

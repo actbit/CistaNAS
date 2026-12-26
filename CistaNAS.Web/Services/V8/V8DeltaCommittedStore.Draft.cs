@@ -21,6 +21,8 @@ internal sealed partial class V8DeltaCommittedStore
         _ = await LockAsync(file, ct);
         await RequireDraftOwnerAsync(file, ct);
         var baseline = await RequireCurrentBaselineAsync(supplied.Target, supplied.BaselineSaveId, null, ct);
+        // Only the same exact overlay save can freeze the candidate set.
+        await RequireExactOverlayAsync(supplied.Target, supplied.BaselineSaveId, supplied.SaveId, ct);
         var plan = V8DeltaSavePreparation.CreateDraftPlan(supplied.Target, supplied.BaselineSaveId, supplied.SaveId,
             baseline.Length, supplied.Length, changed, V8DeltaSavePreparation.MaxSupportedLength);
         if (supplied.ChunkBytes != plan.ChunkBytes || supplied.ReservedCiphertextBytes != plan.ReservedCiphertextBytes)

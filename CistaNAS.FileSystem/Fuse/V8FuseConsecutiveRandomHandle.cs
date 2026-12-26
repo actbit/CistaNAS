@@ -40,6 +40,7 @@ internal sealed class V8FuseConsecutiveRandomHandle : IV8FuseRandomWriteHandle
 
     public V8PinnedReadScope Target => Volatile.Read(ref _current).Target;
     public long Length => Volatile.Read(ref _current).Length;
+    internal int RetainedDirtyBytes => Volatile.Read(ref _current).RetainedDirtyBytes;
 
     public Task WriteAsync(ReadOnlyMemory<byte> source, long offset, CancellationToken ct = default)
         => WithSessionAsync(async token => { await RebaseAsync(token); await _current.WriteAsync(source, offset, token); return 0; }, ct);
