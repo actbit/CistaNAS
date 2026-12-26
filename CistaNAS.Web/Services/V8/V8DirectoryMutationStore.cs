@@ -36,8 +36,7 @@ internal sealed class V8DirectoryMutationStore(AppDbContext db)
                     EncryptedName.Length: > 60 and <= 315, Signature.Length: 3309, NameLookupToken.Length: 64 }
                 || proposed.OwnerId != owner || after.DeploymentId != before.DeploymentId || after.VolumeId != before.VolumeId
                 || after.KeyEpoch != before.KeyEpoch || after.NodeId != before.NodeId || after.NodeRevision != before.NodeRevision + 1
-                || after.PreviousNameSha256 != V8NamespaceRecords.PreviousNameDigest(previous)
-                || after.ParentNodeId == before.ParentNodeId && proposed.NameLookupToken == previous.NameLookupToken)
+                || after.PreviousNameSha256 != V8NamespaceRecords.PreviousNameDigest(previous))
                 return V8DescriptorWriteResult.Invalid;
             proposed = V8AtomicNamedCreate.Copy(proposed);
             operation = after.OperationId;

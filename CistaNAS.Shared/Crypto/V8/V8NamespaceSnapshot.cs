@@ -53,8 +53,9 @@ public static class V8NamespaceProjection
                         || prior.NodeRevision != 1 || prior.ContentGeneration != 1
                         || prior.OperationId == m.OperationId
                         || !V8NamespaceRecords.Verify(prior, pin, owner, first)
-                        || m.NodeRevision == 2 && (prior.ParentNodeId == m.ParentNodeId && first.NameLookupToken == entry.Name.NameLookupToken
-                            || m.PreviousNameSha256 is null && (prior.ParentNodeId is not null || m.ParentNodeId is not null)
+                        || m.NodeRevision == 2 && (m.PreviousNameSha256 is null
+                            && (prior.ParentNodeId is not null || m.ParentNodeId is not null
+                                || first.NameLookupToken == entry.Name.NameLookupToken)
                             || m.PreviousNameSha256 is not null && m.PreviousNameSha256 != V8NamespaceRecords.PreviousNameDigest(first))
                         || m.NodeRevision > 2 && m.PreviousNameSha256 is null) throw Invalid();
                 }
@@ -86,8 +87,7 @@ public static class V8NamespaceProjection
                         || prior.DeploymentId != deployment || prior.VolumeId != volume || prior.KeyEpoch != epoch
                         || prior.NodeId != m.NodeId || prior.OperationId != prior.NodeId || prior.OperationId == m.OperationId
                         || m.PreviousNameSha256 is null || !V8NamespaceRecords.Verify(prior, pin, owner, first)
-                        || m.NodeRevision == 2 && (m.PreviousNameSha256 != V8NamespaceRecords.PreviousNameDigest(first)
-                            || prior.ParentNodeId == m.ParentNodeId && first.NameLookupToken == entry.Name.NameLookupToken))
+                        || m.NodeRevision == 2 && m.PreviousNameSha256 != V8NamespaceRecords.PreviousNameDigest(first))
                         throw Invalid();
                 }
             }

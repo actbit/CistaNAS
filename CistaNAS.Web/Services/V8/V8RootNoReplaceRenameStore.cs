@@ -41,7 +41,10 @@ internal sealed class V8RootNoReplaceRenameStore(AppDbContext db)
             || after.ContentGeneration < before.ContentGeneration
             || after.DeploymentId != before.DeploymentId || after.VolumeId != before.VolumeId
             || after.KeyEpoch != before.KeyEpoch || after.NodeId != before.NodeId || after.FileId != file
-            || before.ParentNodeId == after.ParentNodeId && previous.NameLookupToken == proposed.NameLookupToken)
+            // A linked move may change the spelling of its own case-folded
+            // name without moving to a different sibling token. Legacy first
+            // root renames retain their original distinct-token contract.
+            || !general && before.ParentNodeId == after.ParentNodeId && previous.NameLookupToken == proposed.NameLookupToken)
             return V8DescriptorWriteResult.Invalid;
 
         previous = V8AtomicNamedCreate.Copy(previous);

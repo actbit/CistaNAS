@@ -691,7 +691,9 @@ internal sealed class V8FuseNamedProjection : ILinuxFuseBackend, ILinuxFuseExact
                     if (_moveFile is not null && source == dest) return;
                 }
                 if (!_children.TryGetValue(destParent, out var siblings)) throw new DirectoryNotFoundException();
-                if (siblings.Any(e => string.Equals(e.Name, destLeaf, StringComparison.OrdinalIgnoreCase)))
+                bool linkedMove = directory ? _moveDirectory is not null : _moveFile is not null;
+                if (siblings.Any(e => string.Equals(e.Name, destLeaf, StringComparison.OrdinalIgnoreCase)
+                        && !(linkedMove && sourceParent == destParent && e.Name == sourceLeaf)))
                     throw new E2eeFileExistsException();
             }
             if (directory)
