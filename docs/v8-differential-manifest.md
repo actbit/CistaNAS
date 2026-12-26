@@ -362,10 +362,14 @@ Opens, reads, mutations, fsyncs and closes serialize through the mount-wide
 lifecycle gate; each handle independently pins and commits its own file.
 A second mutable handle for the same path (including aliases) is refused.
 Read-only descriptors can use the same two-slot budget, but cannot open
-the same path as a writer. Initial file creation remains exclusive while
-its creation handle is pending, and rename/unlink/rmdir still require no
-active handles. Missing capability or changed predecessor fails closed;
-normal server activation and remote mount access are not added here.
+the same path as a writer. Two distinct new names can also hold independent,
+unlisted G1 images through the same two-slot budget. The mount reserves pending name slots
+locally and rejects case aliases or a third handle before opening a save.
+A confirmed G1 can rebase to G2/G3 while the other pending creation remains
+unpublished; neither handle shares an image or save ID. Creation still
+uses the bounded initial whole-image buffer. Rename/unlink/rmdir still
+require no active handles. Missing capability or changed predecessor fails
+closed; normal server activation and remote mount access are not added here.
 
 The two-file fixture holds A and B open together, checks both dirty
 images independently, commits A while B still exposes its old committed

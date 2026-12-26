@@ -49,6 +49,9 @@ internal sealed class V8FuseWriteCoordinator : IAsyncDisposable
         }
     }
 
+    // The mount uses this only to account for retained plaintext buffers.
+    internal int RetainedPlainCapacity => _buffer.Length;
+
     internal Task<int> GetLengthAsync(CancellationToken ct = default)
         => RunAsync(_ => Task.FromResult(_length), ct);
 

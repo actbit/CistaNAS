@@ -43,8 +43,8 @@ internal sealed class V8FuseNamedProjection : ILinuxFuseBackend, ILinuxFuseExact
     private readonly Func<VerifiedState, CancellationToken, Task<V8FuseRandomWriteSession>>? _openRandom;
     // Separate existing-file handles share a hard mount-wide bound. Each
     // random writer retains at most four dirty MiB; two slots cap the
-    // simultaneous dirty pages at eight MiB. A pending initial creation
-    // retains its exclusive lifecycle until it is released or rebased.
+    // simultaneous retained writer buffers at eight MiB. Each pending
+    // initial creation owns its own unlisted path and volatile image.
     private const int MaxReadOnlyHandles = 16;
     internal const int MaxVolumeHandles = 2;
     private readonly System.Collections.Concurrent.ConcurrentDictionary<ulong, OpenHandle> _handles = new();
@@ -184,16 +184,27 @@ internal sealed class V8FuseNamedProjection : ILinuxFuseBackend, ILinuxFuseExact
         V8FuseConsecutiveRandomHandle c => c.RetainedDirtyBytes,
         _ => 0
     });
+    internal int RetainedInitialPlainCapacityBytes => _handles.Values.Sum(h => h.Writer?.RetainedPlainCapacity ?? 0);
+    internal int RetainedWritePlainCapacityBytes => RetainedInitialPlainCapacityBytes + RetainedDirtyPageBytes;
     internal int RetainedAuthenticatedCacheBytes => _handles.Values.Sum(h => h.ReadOnly?.RetainedAuthenticatedCacheBytes ?? 0);
+
+    // Caller holds both lifecycle and state gates. A reserved name is not
+    // listed before a confirmed save, but still occupies one local slot.
+    private bool IsNamespaceAtCapacity()
+        => _allowVolumeDifferential && _files.Count + _children.Count - 1
+            + _handles.Values.Count(h => h.NewIdentity is not null && !_files.ContainsKey(h.Path))
+            >= V8NamespaceProjection.MaxEntries;
 
     // Called with the lifecycle gate held, before any remote open or mutation.
     // Never share uncommitted data between handles, even through a case alias.
     private void CheckOpenCapacity(string name, bool write, bool create, bool concurrentReaders)
     {
         int max = _allowVolumeDifferential ? MaxVolumeHandles : concurrentReaders ? MaxReadOnlyHandles : 1;
+        if (_allowVolumeDifferential && create && _handles.Values.Any(h => h.NewIdentity is not null
+                && string.Equals(h.Path, name, StringComparison.OrdinalIgnoreCase)))
+            throw new E2eeFileExistsException();
         if (_handles.Count >= max || _allowVolumeDifferential &&
-            (create && !_handles.IsEmpty || _handles.Values.Any(h => h.NewIdentity is not null
-                || string.Equals(h.Path, name, StringComparison.OrdinalIgnoreCase) && (write || h.Write))))
+            _handles.Values.Any(h => string.Equals(h.Path, name, StringComparison.OrdinalIgnoreCase) && (write || h.Write)))
             throw new E2eeConflictException("The bounded V8 open-handle or exclusive file limit was reached.");
     }
 
@@ -289,7 +300,7 @@ internal sealed class V8FuseNamedProjection : ILinuxFuseBackend, ILinuxFuseExact
                     if (!_children.TryGetValue(parent, out var children)) throw new DirectoryNotFoundException();
                     if (children.Any(e => string.Equals(e.Name, leaf, StringComparison.OrdinalIgnoreCase)))
                         throw new E2eeFileExistsException();
-                    if (_files.Count >= MaxFiles) throw new V8FuseWriteLimitException();
+                    if (_files.Count >= MaxFiles || IsNamespaceAtCapacity()) throw new V8FuseWriteLimitException();
                 }
             }
             // A verified read open obtains only the pinned descriptor. It must
@@ -564,6 +575,7 @@ internal sealed class V8FuseNamedProjection : ILinuxFuseBackend, ILinuxFuseExact
                 if (entries.Any(e => string.Equals(e.Name, leaf, StringComparison.OrdinalIgnoreCase))
                     || _handles.Values.Any(pending => pending.NewIdentity is not null && string.Equals(pending.Path, name, StringComparison.OrdinalIgnoreCase)))
                     throw new E2eeFileExistsException();
+                if (IsNamespaceAtCapacity()) throw new V8FuseWriteLimitException();
             }
             if (separator < 0) await _mkdirRoot!(leaf, ct);
             else if (_mkdirNested is not null) await _mkdirNested(parent, leaf, ct);
