@@ -10,7 +10,9 @@ public sealed partial class CistaNasV8SigningIdentityClient
     internal async Task<bool> IsOwnerFileReplaceAvailableAsync(V8OwnerVolumesSession login, CancellationToken ct)
     {
         RequireOwnerVolumesSession(login);
-        if (!IsNumericLoopbackSession) return false;
+        if (!IsNumericLoopbackSession && !IsVerifiedNormalWriterSession) return false;
+        if (IsVerifiedNormalWriterSession)
+            await ConfirmNormalResolvedWriterModeAsync(login, ct).ConfigureAwait(false);
         using var deadline = ReceiverDeadline(ct);
         using var request = CreateRequest(HttpMethod.Head, OwnerVolumesPath + "file-replace-capability");
         using var response = await _http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, deadline.Token);
@@ -29,14 +31,16 @@ public sealed partial class CistaNasV8SigningIdentityClient
         V8FileReplaceProof supplied, V8ContactIdentityCard card, CancellationToken loginLifetime, CancellationToken ct = default)
     {
         RequireOwnerVolumesSession(login);
-        if (!IsNumericLoopbackSession || !loginLifetime.CanBeCanceled
+        if ((!IsNumericLoopbackSession && !IsVerifiedNormalWriterSession) || !loginLifetime.CanBeCanceled
             || V8NamespaceRecords.VerifyFileReplace(supplied, login.Pin, card) is not { } proof
             || proof.Source.Mutation is not { } m || m.DeploymentId != login.DeploymentId
             || proof.Source.OwnerId != login.OwnerId)
-            throw new ArgumentException("An exact signed compound replacement and private live owner session are required.");
+            throw new ArgumentException("An exact signed compound replacement and verified live owner writer session are required.");
+        using var linked = CancellationTokenSource.CreateLinkedTokenSource(ct, loginLifetime);
+        if (IsVerifiedNormalWriterSession)
+            await ConfirmNormalResolvedWriterModeAsync(login, linked.Token).ConfigureAwait(false);
         byte[] frozen = JsonSerializer.SerializeToUtf8Bytes(proof, V8PinnedDescriptorJson);
         if (frozen.Length > 32768) throw new InvalidDataException("The V8 replacement request exceeds its wire bound.");
-        using var linked = CancellationTokenSource.CreateLinkedTokenSource(ct, loginLifetime);
         using var deadline = ReceiverDeadline(linked.Token);
         for (int attempt = 0; ; attempt++)
         {

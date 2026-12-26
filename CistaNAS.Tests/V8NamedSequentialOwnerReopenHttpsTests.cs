@@ -2387,6 +2387,12 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                 byte[] patch = [0x6e, 0x24, 0x13, 0x67]; patch.CopyTo(changed, position);
                 byte[] digest = SHA256.HashData(changed);
                 var next = new V8PinnedReadScope(prior.File, prior.ContentGeneration + 1);
+                const string sourceName = "stock-normal-replacement.tmp", destinationName = "stock-normal-replacement.bin";
+                byte[] replacementOracle = Enumerable.Range(0, 8193).Select(i => (byte)(i * 29 + 17)).ToArray();
+                V8PinnedReadScope? replacementScope = null, replacedOldScope = null;
+                // Two initial publications and one atomic replacement with two
+                // signed namespace revisions, in addition to the existing G4.
+                long finalRevision = revision + (normalHttpsWriterProgram ? 5 : 1);
                 using var deadline = CancellationTokenSource.CreateLinkedTokenSource(login.Token);
                 deadline.CancelAfter(TimeSpan.FromMinutes(8));
                 for (int phase = 0; phase < 2; phase++)
@@ -2505,12 +2511,55 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                                 }, knownLengthCommunication: phrase, requireKernel: native, allowBoundedRandomReplacement: true,
                                 allowPrivateDifferentialReplacement: true, allowVolumeDifferentialReplacement: true, resolvedStreams: true);
                         }
+                        if (phase == 0 && normalHttpsWriterProgram)
+                        {
+                            // Stock mode4 must support new ordinary files as well as
+                            // editing an existing admitted file. Use its real HTTPS
+                            // shared writer, not privately configured test routes.
+                            Assert.True(await client.IsOwnerFileReplaceAvailableAsync(session, deadline.Token));
+                            await WithNativeMountAsync(client, session, state, ownerEnrollment.Card, streamPath,
+                                volumePass, deadline.Token, async (projection, mount, path) =>
+                                {
+                                    async Task CreateAsync(string name, byte[] body)
+                                    {
+                                        ulong handle = await projection.OpenCreatedAsync(name, truncate: true,
+                                            exclusive: true, append: false, deadline.Token);
+                                        try
+                                        {
+                                            await projection.WriteAsync(handle, body, 0, deadline.Token);
+                                            await projection.FsyncAsync(handle, deadline.Token);
+                                        }
+                                        finally { await projection.ReleaseAsync(handle); }
+                                    }
+                                    await CreateAsync(destinationName, [0x42]);
+                                    await CreateAsync(sourceName, replacementOracle);
+                                    using var beforeKey = V8OwnerPasswordBootstrap.Open(state.Scope, state.PasswordWrap, volumePass);
+                                    byte[] beforeGroup = beforeKey.Borrow().ToArray();
+                                    try
+                                    {
+                                        var before = Assert.IsType<V8VerifiedNamespace>(await client.ListVerifiedOwnerNamespaceAsync(
+                                            session, ownerEnrollment.Card, volume, 1, beforeGroup, deadline.Token));
+                                        replacementScope = Assert.Single(before.Entries.Where(x => x.RelativePath == sourceName)).FileScope;
+                                        replacedOldScope = Assert.Single(before.Entries.Where(x => x.RelativePath == destinationName)).FileScope;
+                                        Assert.NotNull(replacementScope);
+                                        Assert.NotNull(replacedOldScope);
+                                        Assert.NotEqual(replacementScope, replacedOldScope);
+                                        Assert.Equal(1, replacementScope!.ContentGeneration);
+                                        Assert.Equal(1, replacedOldScope!.ContentGeneration);
+                                    }
+                                    finally { CryptographicOperations.ZeroMemory(beforeGroup); }
+                                    await projection.RenameAsync(sourceName, destinationName, replace: true, deadline.Token);
+                                }, knownLengthCommunication: phrase, requireKernel: false, allowBoundedRandomReplacement: true,
+                                allowPrivateDifferentialReplacement: true, allowVolumeDifferentialReplacement: true,
+                                allowRootCreate: true, allowFileMove: true, allowFileUnlink: true, allowFileReplace: true,
+                                allowInitialOverlayCreate: true, resolvedStreams: true);
+                        }
                         using var key = V8OwnerPasswordBootstrap.Open(state.Scope, state.PasswordWrap, volumePass);
                         byte[] group = key.Borrow().ToArray();
                         try
                         {
                             var view = Assert.IsType<V8VerifiedNamespace>(await client.ListVerifiedOwnerNamespaceAsync(session, ownerEnrollment.Card, volume, 1, group, deadline.Token));
-                            Assert.Equal(revision + 1, view.CatalogRevision);
+                            Assert.Equal(finalRevision, view.CatalogRevision);
                             var entry = Assert.Single(view.Entries.Where(e => e.RelativePath == streamPath));
                             Assert.Equal(next, entry.FileScope);
                             using var reader = await client.OpenVerifiedOwnerPinnedFileAsync(session, next, entry.VerifiedMetadata!, group, deadline.Token);
@@ -2523,6 +2572,25 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                             using var recipientReader = await recipientClient.OpenRecipientPinnedFileAsync(recipientSession, attachment, next,
                                 Assert.Single(received.Entries.Where(e => e.FileScope == next)).VerifiedMetadata!, slotPass, deadline.Token);
                             Assert.Equal(digest, await HashReader(recipientReader));
+                            if (normalHttpsWriterProgram)
+                            {
+                                Assert.NotNull(replacementScope);
+                                Assert.NotNull(replacedOldScope);
+                                Assert.DoesNotContain(view.Entries, e => e.RelativePath == sourceName || e.FileScope == replacedOldScope);
+                                Assert.DoesNotContain(received.Entries, e => e.RelativePath == sourceName || e.FileScope == replacedOldScope);
+                                var freshOwner = Assert.Single(view.Entries.Where(e => e.RelativePath == destinationName));
+                                var freshRecipient = Assert.Single(received.Entries.Where(e => e.RelativePath == destinationName));
+                                Assert.Equal(replacementScope, freshOwner.FileScope);
+                                Assert.Equal(replacementScope, freshRecipient.FileScope);
+                                using var newOwnerReader = await client.OpenVerifiedOwnerPinnedFileAsync(session, replacementScope!,
+                                    freshOwner.VerifiedMetadata!, group, deadline.Token);
+                                using var newRecipientReader = await recipientClient.OpenRecipientPinnedFileAsync(recipientSession,
+                                    attachment, replacementScope!, freshRecipient.VerifiedMetadata!, slotPass, deadline.Token);
+                                byte[] replacementSha = SHA256.HashData(replacementOracle);
+                                Assert.Equal(replacementSha, await HashReader(newOwnerReader));
+                                Assert.Equal(replacementSha, await HashReader(newRecipientReader));
+                                Console.WriteLine($"V8_NORMAL_HTTPS_STOCK_ATOMIC_REPLACE_SHA {Convert.ToHexString(replacementSha)} PHASE={phase} BYTES={replacementOracle.Length}");
+                            }
                         }
                         finally { CryptographicOperations.ZeroMemory(group); }
                         // SIGTERM to only the fixture-owned child requests graceful host stop and durable release.
@@ -2541,7 +2609,7 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                     }
                 }
                 string independent = Path.Combine(root.FullName, "stock-writer-g4-independent");
-                cuts[0] = cuts[0] with { Expected = cuts[0].Expected with { CatalogRevision = revision + 1 } };
+                cuts[0] = cuts[0] with { Expected = cuts[0].Expected with { CatalogRevision = finalRevision } };
                 await V8QuiescedLocalPair.CopyManyAsync(Path.Combine(working, V8QuiescedLocalPair.DatabaseFile),
                     Path.Combine(working, V8QuiescedLocalPair.ObjectsDirectory), independent, cuts, deadline.Token, budget);
                 Console.WriteLine("V8_NORMAL_LOCAL_WRITER_GRACEFUL_RESTART_INDEPENDENT_G4_PAIR");
@@ -2564,8 +2632,9 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                 await Assert.ThrowsAsync<InvalidOperationException>(() => V8NormalReadAdmission.TryPrepareAsync(
                     new Microsoft.Extensions.Configuration.ConfigurationBuilder().Build(), wrongRead, deadline.Token));
                 Assert.False(File.Exists(Path.Combine(independentWork, V8NormalReadAdmission.Marker)));
-                await VerifyNormalProgramAsync(independent, independentWork, next, revision + 1, otherVolume, otherOwnerPin,
-                    secondCard, secondLogin, changed);
+                await VerifyNormalProgramAsync(independent, independentWork, next, finalRevision, otherVolume, otherOwnerPin,
+                    secondCard, secondLogin, changed, replacementScope is null ? null
+                        : (sourceName, destinationName, replacementScope, replacedOldScope!, replacementOracle));
                 Console.WriteLine($"V8_{(normalHttpsWriterProgram ? "NORMAL_HTTPS_WRITER" : "NORMAL_LOCAL_WRITER")}_INDEPENDENT_STOCK_READ_G4_SHA {Convert.ToHexString(digest)} BYTES={changed.Length}");
             }
 
@@ -2654,7 +2723,8 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
 
             async Task VerifyNormalProgramAsync(string sourcePair, string workPair, V8PinnedReadScope main,
                 long revision, Guid otherVolume, V8SlotSignerPin secondPin, V8ContactIdentityCard secondCard,
-                string secondLogin, byte[] oracle)
+                string secondLogin, byte[] oracle,
+                (string Source, string Destination, V8PinnedReadScope Scope, V8PinnedReadScope OldScope, byte[] Oracle)? replacement = null)
             {
                 string web = Environment.GetEnvironmentVariable("CISTANAS_QA_V8_PROGRAM_DLL")
                     ?? throw new InvalidOperationException("Stock Program artifact is required.");
@@ -2778,6 +2848,7 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                         Assert.True(normalOwner.IsVerifiedNormalReadOnlySession);
                         await normalOwner.ConfirmNormalReadModeAsync(ownerSession, deadline.Token);
                         Assert.Throws<NotSupportedException>(() => normalOwner.PrepareOwnerVolume(ownerSession, Guid.NewGuid(), volumePass));
+                        Assert.False(await normalOwner.IsOwnerFileReplaceAvailableAsync(ownerSession, deadline.Token));
                         Assert.Null(await normalOwner.ReadOwnOwnerVolumeAsync(ownerSession, otherVolume));
                         var state = Assert.IsType<V8OwnOwnerVolume>(await normalOwner.ReadOwnOwnerVolumeAsync(ownerSession, volume));
                         using var key = V8OwnerPasswordBootstrap.Open(state.Scope, state.PasswordWrap, volumePass);
@@ -2798,6 +2869,23 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                             var digest = SHA256.HashData(oracle);
                             Assert.Equal(digest, await HashReader(ownerReader));
                             Assert.Equal(digest, await HashReader(recipientReader));
+                            if (replacement is { } saved)
+                            {
+                                Assert.DoesNotContain(list.Entries, e => e.RelativePath == saved.Source || e.FileScope == saved.OldScope);
+                                Assert.DoesNotContain(shared.Entries, e => e.RelativePath == saved.Source || e.FileScope == saved.OldScope);
+                                var newOwnerEntry = Assert.Single(list.Entries.Where(e => e.RelativePath == saved.Destination));
+                                var newRecipientEntry = Assert.Single(shared.Entries.Where(e => e.RelativePath == saved.Destination));
+                                Assert.Equal(saved.Scope, newOwnerEntry.FileScope);
+                                Assert.Equal(saved.Scope, newRecipientEntry.FileScope);
+                                using var a = await normalOwner.OpenVerifiedOwnerPinnedFileAsync(ownerSession, saved.Scope,
+                                    newOwnerEntry.VerifiedMetadata!, group, deadline.Token);
+                                using var b = await receiverClient.OpenRecipientPinnedFileAsync(receiverSession, received,
+                                    saved.Scope, newRecipientEntry.VerifiedMetadata!, slotPass, deadline.Token);
+                                byte[] replacementSha = SHA256.HashData(saved.Oracle);
+                                Assert.Equal(replacementSha, await HashReader(a));
+                                Assert.Equal(replacementSha, await HashReader(b));
+                                Console.WriteLine($"V8_NORMAL_PROGRAM_ATOMIC_REPLACE_RESTORED_SHA {Convert.ToHexString(replacementSha)} BYTES={saved.Oracle.Length}");
+                            }
                             Console.WriteLine($"V8_NORMAL_PROGRAM_OWNER_RECIPIENT_FULL_SHA {Convert.ToHexString(digest)} BYTES={oracle.Length} G{main.ContentGeneration}");
                             if (native)
                                 await RunStandaloneCliMountAsync(origin, writable: false, oracle.Length, write: false,

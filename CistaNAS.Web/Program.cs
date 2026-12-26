@@ -488,12 +488,14 @@ if (normalRead is not null || normalWriter is not null)
         app.MapV8DirectoryMutations(deployment, drain);
         if (normalWriter.IsNormalHttps)
         {
-            app.MapNormalResolvedSequentialStreams(deployment, normalWriter.Open, objects, explicitlyEnabled: true, writerDrain: drain);
+            app.MapNormalResolvedSequentialStreams(deployment, normalWriter.Open, objects, explicitlyEnabled: true, writerDrain: drain,
+                writeLimits: V8NormalLocalWriteServing.SequentialLimits, initialOverlayLimits: V8NormalLocalWriteServing.InitialOverlayLimits);
             app.MapNormalResolvedDifferentialReplacement(deployment, normalWriter.Open, objects, explicitlyEnabled: true, writerDrain: drain);
         }
         else
         {
-            app.MapPrivateResolvedSequentialStreams(deployment, normalWriter.Open, objects, explicitlyEnabled: true, writerDrain: drain);
+            app.MapPrivateResolvedSequentialStreams(deployment, normalWriter.Open, objects, explicitlyEnabled: true, writerDrain: drain,
+                writeLimits: V8NormalLocalWriteServing.SequentialLimits, initialOverlayLimits: V8NormalLocalWriteServing.InitialOverlayLimits);
             app.MapPrivateResolvedDifferentialReplacement(deployment, normalWriter.Open, objects, explicitlyEnabled: true, writerDrain: drain);
         }
     }
