@@ -2282,7 +2282,32 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                 var budget = V8PairVerificationBudget.Default;
                 await V8QuiescedLocalPair.CopyManyAsync(Path.Combine(sourcePair, V8QuiescedLocalPair.DatabaseFile),
                     Path.Combine(sourcePair, V8QuiescedLocalPair.ObjectsDirectory), working, cuts, login.Token, budget);
-                await V8LocalWriterAdmission.PrepareStoppedAsync(sourcePair, working, cuts, true, budget, login.Token);
+                string cutsFile = Path.Combine(root.FullName, "stock-writer-cuts.json");
+                await File.WriteAllBytesAsync(cutsFile, JsonSerializer.SerializeToUtf8Bytes(cuts.Select(c => new {
+                    deploymentId = c.Expected.DeploymentId, volumeId = c.Expected.VolumeId, keyEpoch = c.Expected.KeyEpoch,
+                    catalogRevision = c.Expected.CatalogRevision, ownerId = c.IndependentlyPinnedOwner.UserId,
+                    ownerFingerprint = c.IndependentlyPinnedOwner.Fingerprint }).ToArray()), login.Token);
+                var prep = new System.Diagnostics.ProcessStartInfo("dotnet")
+                { UseShellExecute = false, RedirectStandardOutput = true, RedirectStandardError = true };
+                foreach (string argument in new[] { web, V8LocalWriterOperatorCommand.Prepare, "--retained-pair", sourcePair,
+                    "--candidate-pair", working, "--cuts-json", cutsFile, "--confirm-all-writers-stopped", "--confirm-source-retained" }) prep.ArgumentList.Add(argument);
+                using (var operatorChild = System.Diagnostics.Process.Start(prep)!)
+                {
+                    var output = operatorChild.StandardOutput.ReadToEndAsync(); var error = operatorChild.StandardError.ReadToEndAsync();
+                    try
+                    {
+                        await operatorChild.WaitForExitAsync(login.Token).WaitAsync(TimeSpan.FromMinutes(2), login.Token);
+                        Assert.True(operatorChild.ExitCode == 0, await error);
+                        using var result = JsonDocument.Parse(await output);
+                        Assert.True(result.RootElement.GetProperty("prepared").GetBoolean());
+                        Assert.False(result.RootElement.GetProperty("ordinaryWriterStarted").GetBoolean());
+                        Console.WriteLine("V8_LOCAL_WRITER_OPERATOR_STOCK_PREPARE_NO_LISTENER");
+                    }
+                    finally
+                    {
+                        if (!operatorChild.HasExited) { operatorChild.Kill(entireProcessTree: true); await operatorChild.WaitForExitAsync(); }
+                    }
+                }
                 string tls = Path.Combine(root.FullName, "local-writer-fixture.pfx");
                 const string tlsPassword = "synthetic-local-writer-fixture";
                 File.WriteAllBytes(tls, cert!.Export(X509ContentType.Pkcs12, tlsPassword));
@@ -2462,6 +2487,28 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                 ordinary.Database.ConnectionString = Path.Combine(copied, V8QuiescedLocalPair.DatabaseFile);
                 Assert.Throws<InvalidOperationException>(() => V8LocalWriterAdmission.RefuseOrdinaryStartup(ordinary));
                 Console.WriteLine("V8_LOCAL_WRITER_DUAL_CLAIM_DRAIN_RESTART_CRASH_COPY_REFUSED");
+                var inspected = await V8LocalWriterAdmission.InspectStoppedAsync(candidate, true, login.Token);
+                Assert.True(inspected.StorageMatches);
+                Assert.Equal(restarted.Active, inspected.DatabaseAdmission);
+                await Assert.ThrowsAsync<InvalidDataException>(() => V8LocalWriterAdmission.RebindStoppedCandidateAsync(candidate,
+                    copied, cuts, restarted.Active.WriterId, Guid.NewGuid(), true, budget, login.Token));
+                Assert.False(File.Exists(Path.Combine(copied, V8LocalWriterAdmission.RoleMarker)));
+                string rebindCuts = Path.Combine(root.FullName, "operator-rebind-cuts.json");
+                await File.WriteAllBytesAsync(rebindCuts, JsonSerializer.SerializeToUtf8Bytes(cuts.Select(c => new {
+                    deploymentId = c.Expected.DeploymentId, volumeId = c.Expected.VolumeId, keyEpoch = c.Expected.KeyEpoch,
+                    catalogRevision = c.Expected.CatalogRevision, ownerId = c.IndependentlyPinnedOwner.UserId,
+                    ownerFingerprint = c.IndependentlyPinnedOwner.Fingerprint }).ToArray()), login.Token);
+                Assert.Equal(0, await V8LocalWriterOperatorCommand.RunAsync([V8LocalWriterOperatorCommand.Rebind,
+                    "--retained-pair", candidate, "--candidate-pair", copied, "--cuts-json", rebindCuts,
+                    "--expected-writer-id", restarted.Active.WriterId!.Value.ToString("D"), "--expected-revision", restarted.Active.Revision.ToString("D"),
+                    "--confirm-all-writers-stopped", "--confirm-source-retained"]));
+                Assert.Equal(inspected, await V8LocalWriterAdmission.InspectStoppedAsync(candidate, true, login.Token));
+                Assert.Null(await V8LocalWriterAdmission.TryAcquireStoppedAsync(candidate, cuts, true, budget, login.Token));
+                var rebound = Assert.IsType<V8LocalWriterAdmission.Claim>(await V8LocalWriterAdmission.TryAcquireStoppedAsync(copied, cuts, true, budget, login.Token));
+                Assert.NotEqual(restarted.Active.StorageIdentitySha256, rebound.Active.StorageIdentitySha256);
+                Assert.NotEqual(restarted.Active.WriterId, rebound.Active.WriterId);
+                Assert.True(await V8LocalWriterAdmission.TryCloseAfterDrainingAsync(rebound, cuts, budget, login.Token));
+                Console.WriteLine("V8_LOCAL_WRITER_ACTIVE_SOURCE_RETAINED_AND_REBOUND_COPY_CLOSED");
                 // Fault injection only in the generated disposable candidate:
                 // lose one side of the durable release, without clearing the DB claim.
                 // A closed-looking storage marker cannot authorize use or release.

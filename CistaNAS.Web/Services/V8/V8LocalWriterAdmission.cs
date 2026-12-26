@@ -49,15 +49,7 @@ internal static class V8LocalWriterAdmission
         var sourceCut = await VerifyAsync(source, cuts, budget, ct);
         var workCut = await VerifyAsync(work, cuts, budget, ct);
         if (sourceCut != workCut) throw new InvalidDataException("The independent V8 authority cuts differ.");
-        string marker = Path.Combine(work, RoleMarker);
-        V8NormalReadAdmission.RejectLink(marker);
-        // This role marker is written first and never silently deleted. Any
-        // interrupted preparation stays blocked from ordinary startup.
-        await using (var role = new FileStream(marker, FileMode.CreateNew, FileAccess.Write, FileShare.None))
-        {
-            await role.WriteAsync(Encoding.UTF8.GetBytes(RoleVersion), ct);
-            role.Flush(flushToDisk: true);
-        }
+        await CreateRoleMarkerAsync(work, ct);
         var state = new State(cuts[0].Expected.DeploymentId, StorageDigest(storage), workCut.OwnerSet,
             workCut.Cut, null, Guid.NewGuid());
         db.Set<V8LocalWriterAdmissionRecord>().Add(ToRecord(state));
@@ -65,6 +57,70 @@ internal static class V8LocalWriterAdmission
         if (!await storage.CompareExchangeV8WriterAdmissionAsync(null, Encode(state), ct)
             || !await BothMatchAsync(db, storage, state, ct))
             throw new InvalidDataException("V8 writer preparation is incomplete; serving remains refused.");
+    }
+
+    internal sealed record Inspection(State DatabaseAdmission, bool StorageMatches);
+
+    internal static async Task<Inspection> InspectStoppedAsync(string root, bool allWritersStopped, CancellationToken ct)
+    {
+        if (!allWritersStopped) throw new InvalidOperationException("Explicit external stop is required.");
+        string work = await RequireRoleAsync(root, ct);
+        await using var db = Open(work, readOnly: true);
+        var stored = await ReadDbAsync(db, ct) ?? throw new InvalidDataException("The durable writer admission is missing.");
+        var storage = Storage(work);
+        return new(stored, stored.StorageIdentitySha256 == StorageDigest(storage) && await BothMatchAsync(db, storage, stored, ct));
+    }
+
+    /// <summary>Rebind a NEW independent stopped copy of a retained matching
+    /// actively claimed (but externally stopped) source. Never clear its source claim, overwrite an earlier
+    /// pair, or treat a mismatched source as recoverable. Both source and copy
+    /// must independently verify the exact current signed V8 authority cut.</summary>
+    internal static async Task RebindStoppedCandidateAsync(string sourceRoot, string candidateRoot,
+        IReadOnlyList<V8QuiescedLocalPair.VolumeCut> suppliedCuts, Guid? expectedWriterId, Guid expectedRevision,
+        bool allWritersStoppedAndSourceRetained, V8PairVerificationBudget budget, CancellationToken ct = default)
+    {
+        if (!allWritersStoppedAndSourceRetained || expectedRevision == Guid.Empty || expectedWriterId is not Guid writer || writer == Guid.Empty)
+            throw new InvalidOperationException("Exact independently stopped and retained source authority is required.");
+        string source = await RequireRoleAsync(sourceRoot, ct);
+        string candidate = V8NormalReadAdmission.RequireDirectory(candidateRoot);
+        if (V8NormalReadAdmission.Within(source, candidate) || V8NormalReadAdmission.Within(candidate, source))
+            throw new InvalidDataException("Recovery requires a separate new candidate, never the retained source.");
+        RefuseExistingRole(candidate);
+        var cuts = Freeze(suppliedCuts);
+        await using var retainedDb = Open(source, readOnly: true);
+        await using var candidateDb = Open(candidate, readOnly: false);
+        var retained = Storage(source);
+        var storage = Storage(candidate);
+        var old = await ReadDbAsync(retainedDb, ct);
+        if (old is null || old.WriterId != expectedWriterId || old.Revision != expectedRevision
+            || old.DeploymentId != cuts[0].Expected.DeploymentId || old.StorageIdentitySha256 != StorageDigest(retained)
+            || !await BothMatchAsync(retainedDb, retained, old, ct) || await ReadDbAsync(candidateDb, ct) != old
+            || await storage.ReadV8WriterAdmissionAsync(ct) is not null)
+            throw new InvalidDataException("The exact retained matching claim and unprepared independent database copy are required.");
+        var retainedCut = await VerifyAsync(source, cuts, budget, ct);
+        var candidateCut = await VerifyAsync(candidate, cuts, budget, ct);
+        if (retainedCut != candidateCut || candidateCut.OwnerSet != old.VerifiedOwnerSetSha256)
+            throw new InvalidDataException("The stopped signed recovery authority cuts differ.");
+        // Source is still retained and blocked; only the distinct verified copy
+        // receives a new closed binding after durable role marking.
+        await CreateRoleMarkerAsync(candidate, ct);
+        var closed = old with { WriterId = null, Revision = Guid.NewGuid(), StorageIdentitySha256 = StorageDigest(storage),
+            VerifiedCutSha256 = candidateCut.Cut };
+        if (!await ChangeDbAsync(candidateDb, old, closed, ct)
+            || !await storage.CompareExchangeV8WriterAdmissionAsync(null, Encode(closed), ct)
+            || !await BothMatchAsync(candidateDb, storage, closed, ct) || !await BothMatchAsync(retainedDb, retained, old, ct))
+            throw new InvalidDataException("Recovery binding was incomplete; do not serve either uncertain pair.");
+    }
+
+    private static async Task CreateRoleMarkerAsync(string root, CancellationToken ct)
+    {
+        string marker = Path.Combine(root, RoleMarker);
+        V8NormalReadAdmission.RejectLink(marker);
+        // Written first and never silently deleted: any interrupted
+        // preparation/rebinding stays blocked from ordinary startup.
+        await using var role = new FileStream(marker, FileMode.CreateNew, FileAccess.Write, FileShare.None);
+        await role.WriteAsync(Encoding.UTF8.GetBytes(RoleVersion), ct);
+        role.Flush(flushToDisk: true);
     }
 
     internal static async Task<Claim?> TryAcquireStoppedAsync(string workRoot,
@@ -249,6 +305,7 @@ internal static class V8LocalWriterAdmission
             && r.VerifiedOwnerSetSha256 == expected.VerifiedOwnerSetSha256 && r.VerifiedCutSha256 == expected.VerifiedCutSha256
             && r.WriterId == expected.WriterId && r.Revision == expected.Revision)
             .ExecuteUpdateAsync(s => s.SetProperty(r => r.WriterId, next.WriterId).SetProperty(r => r.Revision, next.Revision)
+                .SetProperty(r => r.StorageIdentitySha256, next.StorageIdentitySha256)
                 .SetProperty(r => r.VerifiedCutSha256, next.VerifiedCutSha256), ct) == 1;
 
     private static async Task<CheckedCut> VerifyAsync(string root, V8QuiescedLocalPair.VolumeCut[] cuts,

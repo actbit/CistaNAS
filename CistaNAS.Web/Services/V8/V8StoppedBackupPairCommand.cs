@@ -73,29 +73,8 @@ internal static class V8StoppedBackupPairCommand
                 || new FileInfo(output).LinkTarget is not null || new DirectoryInfo(output).LinkTarget is not null
                 || !NoReparse(database) || !NoReparse(objects) || !NoReparse(cutsFile) || !NoReparse(parent))
                 return Refuse("InvalidPaths", 2);
-            byte[] buffer = new byte[MaxCutBytes + 1];
-            int count;
-            await using (var json = new FileStream(cutsFile, FileMode.Open, FileAccess.Read, FileShare.Read,
-                             4096, FileOptions.Asynchronous | FileOptions.SequentialScan))
-                count = await json.ReadAtLeastAsync(buffer.AsMemory(), buffer.Length, false, cancel.Token);
-            if (count is < 1 or > MaxCutBytes) return Refuse("InvalidCuts", 2);
-            var wire = JsonSerializer.Deserialize<CutWire[]>(buffer.AsSpan(0, count), StrictWire);
-            if (wire is not { Length: >= 1 and <= V8QuiescedLocalPair.MaxPairedVolumes })
-                return Refuse("InvalidCuts", 2);
-            var cuts = new List<V8QuiescedLocalPair.VolumeCut>(wire.Length);
-            foreach (var item in wire)
-            {
-                if (item is null || !Guid.TryParseExact(item.DeploymentId, "D", out var deployment) || deployment == Guid.Empty
-                    || !Guid.TryParseExact(item.VolumeId, "D", out var volume) || volume == Guid.Empty
-                    || item.KeyEpoch != 1 || item.CatalogRevision is not long revision
-                    || revision is < 0 or > V8PairedSnapshotVerifier.MaxReceipts
-                    || item.OwnerId is not { Length: > 0 and <= 256 } owner || owner.Any(char.IsControl)
-                    || item.OwnerFingerprint is not { Length: 64 } pin || !pin.All(Uri.IsHexDigit))
-                    return Refuse("InvalidCuts", 2);
-                cuts.Add(new(new(deployment, volume, 1, revision), new(owner, pin.ToUpperInvariant())));
-            }
-            if (cuts.Select(c => (c.Expected.DeploymentId, c.Expected.VolumeId)).Distinct().Count() != cuts.Count)
-                return Refuse("InvalidCuts", 2);
+            var cuts = await ReadCutsAsync(cutsFile, cancel.Token);
+            if (cuts is null) return Refuse("InvalidCuts", 2);
             var report = await V8QuiescedLocalPair.CopyManyAsync(database, objects, output, cuts, cancel.Token, budget);
             Console.WriteLine(JsonSerializer.Serialize(new
             {
@@ -113,6 +92,35 @@ internal static class V8StoppedBackupPairCommand
             return Refuse("PairUnavailable", 3);
         }
         finally { Console.CancelKeyPress -= stop; }
+    }
+
+    internal static async Task<IReadOnlyList<V8QuiescedLocalPair.VolumeCut>?> ReadCutsAsync(string cutsFile, CancellationToken ct)
+    {
+        if (!Path.IsPathFullyQualified(cutsFile) || !File.Exists(cutsFile) || !NoReparse(cutsFile)) return null;
+        byte[] buffer = new byte[MaxCutBytes + 1];
+        int count;
+        await using (var json = new FileStream(cutsFile, FileMode.Open, FileAccess.Read, FileShare.Read,
+                         4096, FileOptions.Asynchronous | FileOptions.SequentialScan))
+            count = await json.ReadAtLeastAsync(buffer.AsMemory(), buffer.Length, false, ct);
+        if (count is < 1 or > MaxCutBytes) return null;
+        var wire = JsonSerializer.Deserialize<CutWire[]>(buffer.AsSpan(0, count), StrictWire);
+        if (wire is not { Length: >= 1 and <= V8QuiescedLocalPair.MaxPairedVolumes })
+            return null;
+        var cuts = new List<V8QuiescedLocalPair.VolumeCut>(wire.Length);
+        foreach (var item in wire)
+        {
+            if (item is null || !Guid.TryParseExact(item.DeploymentId, "D", out var deployment) || deployment == Guid.Empty
+                || !Guid.TryParseExact(item.VolumeId, "D", out var volume) || volume == Guid.Empty
+                || item.KeyEpoch != 1 || item.CatalogRevision is not long revision
+                || revision is < 0 or > V8PairedSnapshotVerifier.MaxReceipts
+                || item.OwnerId is not { Length: > 0 and <= 256 } owner || owner.Any(char.IsControl)
+                || item.OwnerFingerprint is not { Length: 64 } pin || !pin.All(Uri.IsHexDigit))
+                return null;
+            cuts.Add(new(new(deployment, volume, 1, revision), new(owner, pin.ToUpperInvariant())));
+        }
+        if (cuts.Select(c => (c.Expected.DeploymentId, c.Expected.VolumeId)).Distinct().Count() != cuts.Count)
+            return null;
+        return cuts;
     }
 
     private static bool NoReparse(string path)
