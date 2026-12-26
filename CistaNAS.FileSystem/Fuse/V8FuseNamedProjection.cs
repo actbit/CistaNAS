@@ -520,19 +520,21 @@ internal sealed class V8FuseNamedProjection : ILinuxFuseBackend, ILinuxFuseExact
         => WithVolumeMutationAsync(async () =>
         {
             var active = Get(handle);
-            if (active.Random is { } random)
-            {
-                var confirmed = await random.FsyncAsync(ct);
-                if (active.NewIdentity is { } created)
-                {
-                    if (confirmed != new V8PinnedReadScope(created, 1))
-                        throw new InvalidDataException("An initial random file requires the exact G1 receipt.");
-                    RegisterCreatedFile(active, created);
-                }
-            }
+            if (active.Random is { } random) await ConfirmRandomAsync(active, random, ct);
             else if (active.Sequential is { } sequential) await sequential.FsyncAsync(ct);
             else await FlushCoreAsync(handle, ct);
         }, ct);
+
+    private async Task ConfirmRandomAsync(OpenHandle active, IV8FuseRandomWriteHandle random, CancellationToken ct)
+    {
+        var confirmed = await random.FsyncAsync(ct);
+        if (active.NewIdentity is { } created)
+        {
+            if (confirmed != new V8PinnedReadScope(created, 1))
+                throw new InvalidDataException("An initial random file requires the exact G1 receipt.");
+            RegisterCreatedFile(active, created);
+        }
+    }
 
     public Task FlushAsync(ulong handle, CancellationToken ct = default)
         => WithVolumeMutationAsync(() => FlushCoreAsync(handle, ct), ct);
@@ -540,7 +542,15 @@ internal sealed class V8FuseNamedProjection : ILinuxFuseBackend, ILinuxFuseExact
     private async Task FlushCoreAsync(ulong handle, CancellationToken ct)
     {
         var active = Get(handle);
-        if (!active.Write || active.Sequential is not null || active.Random is not null) return;
+        if (!active.Write || active.Sequential is not null) return;
+        if (active.Random is { } random)
+        {
+            // The explicit mutable volume uses the same confirmed publication
+            // for ordinary close/flush as fsync. The older isolated one-shot
+            // private writers retain their explicit-fsync-only contract.
+            if (_allowVolumeDifferential) await ConfirmRandomAsync(active, random, ct);
+            return;
+        }
         long generation = await active.Writer!.FlushAsync(ct);
         if (active.NewIdentity is { } file)
         {

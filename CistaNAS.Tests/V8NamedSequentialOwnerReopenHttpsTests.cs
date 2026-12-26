@@ -72,6 +72,9 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
     [Fact] public Task OwnerAndRecipientReopenUnknownLengthInitialOverlayContinuationAfterIndependentRestart()
         => VerifyAsync(second: false, initialStream: true, initialOverlay: true, initialContinuation: true);
 
+    [V8SameMountLinuxFact] public Task OwnerAndRecipientReopenInitialOverlayCloseOnlyAfterIndependentRestart()
+        => VerifyAsync(second: false, initialStream: true, initialOverlay: true, initialSameMount: true, initialCloseOnly: true);
+
     [V8SameMountLinuxFact] public Task OwnerAndRecipientReopenInitialOverlaySameHandleAfterIndependentRestart()
         => VerifyAsync(second: false, initialStream: true, initialOverlay: true, initialSameMount: true);
 
@@ -170,7 +173,7 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
         => Environment.GetEnvironmentVariable("CISTANAS_QA_SEQ_CLI_DLL") is { Length: > 0 }
             ? VerifyAsync(second: false, standaloneCli: true) : Task.CompletedTask;
 
-    private async Task VerifyAsync(bool second, bool drainPublication = false, bool third = false, bool standaloneCli = false, bool randomSecond = false, bool deltaSecond = false, bool deltaAppend = false, bool deltaRename = false, bool deltaUnlink = false, bool largeSequential = false, bool largeDifferential = false, bool largeOverlay = false, bool expandedChanged = false, bool multiDifferential = false, bool bootstrapMulti = false, bool nestedHierarchy = false, bool hierarchyMoves = false, bool abandonedSequential = false, bool hierarchyUnlinks = false, bool hierarchyDirectories = false, bool hierarchyReplace = false, bool initialStream = false, bool initialContinuation = false, bool initialDelta = false, bool multiInitial = false, bool initialOverlay = false, bool initialSameMount = false)
+    private async Task VerifyAsync(bool second, bool drainPublication = false, bool third = false, bool standaloneCli = false, bool randomSecond = false, bool deltaSecond = false, bool deltaAppend = false, bool deltaRename = false, bool deltaUnlink = false, bool largeSequential = false, bool largeDifferential = false, bool largeOverlay = false, bool expandedChanged = false, bool multiDifferential = false, bool bootstrapMulti = false, bool nestedHierarchy = false, bool hierarchyMoves = false, bool abandonedSequential = false, bool hierarchyUnlinks = false, bool hierarchyDirectories = false, bool hierarchyReplace = false, bool initialStream = false, bool initialContinuation = false, bool initialDelta = false, bool multiInitial = false, bool initialOverlay = false, bool initialSameMount = false, bool initialCloseOnly = false)
     {
         bool native = !drainPublication && !deltaSecond && Environment.GetEnvironmentVariable("CISTANAS_QA_SEQ_KERNEL") == "1";
         const string owner = "named-sequential-owner", receiver = "named-sequential-receiver", filename = "received-large.bin";
@@ -1569,6 +1572,25 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                                         Assert.Equal(new byte[] { 0x2D, 0x51, 0, 0 }, check);
                                         await HiddenBeforePublication();
                                         Assert.Equal(streamLength, RandomAccess.GetLength(file));
+                                        if (initialCloseOnly)
+                                        {
+                                            // No explicit fsync anywhere in this branch. Closing
+                                            // ordinary OS handles must invoke the publication flush.
+                                            file.Dispose();
+                                            await WaitNoHandlesAsync(() => projection.HasActiveHandle);
+                                            await VerifySameMountGeneration(1);
+                                            using (var g2 = File.OpenHandle(pathName, FileMode.Open, FileAccess.ReadWrite, FileShare.ReadWrite))
+                                                RandomAccess.Write(g2, nextG2, nextOffset);
+                                            await WaitNoHandlesAsync(() => projection.HasActiveHandle);
+                                            await VerifySameMountGeneration(2);
+                                            using (var g3 = File.OpenHandle(pathName, FileMode.Open, FileAccess.ReadWrite, FileShare.ReadWrite))
+                                                RandomAccess.Write(g3, nextG3, nextOffset);
+                                            await WaitNoHandlesAsync(() => projection.HasActiveHandle);
+                                            await VerifySameMountGeneration(3);
+                                            nextG3.CopyTo(overlayOracle!, checked((int)nextOffset));
+                                            Console.WriteLine("V8_INITIAL_OVERLAY_NATIVE_CLOSE_ONLY_G1_G2_G3");
+                                            return;
+                                        }
                                         Assert.Equal(0, NativeSequentialFsync(file));
                                         Assert.Equal(0, NativeSequentialFsync(file));
                                         Assert.InRange(projection.RetainedDirtyPageBytes, 0, 4 * page);
@@ -1592,7 +1614,7 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                                     }), knownLengthCommunication: phrase, allowNestedFileCreate: true, allowInitialOverlayCreate: true,
                                         allowBoundedRandomReplacement: initialSameMount, allowPrivateDifferentialReplacement: initialSameMount,
                                         allowVolumeDifferentialReplacement: initialSameMount);
-                            Console.WriteLine("V8_INITIAL_OVERLAY_NATIVE_CREATE_RANDOM_SPARSE_TRUNCATE_APPEND_FSYNC");
+                            if (!initialCloseOnly) Console.WriteLine("V8_INITIAL_OVERLAY_NATIVE_CREATE_RANDOM_SPARSE_TRUNCATE_APPEND_FSYNC");
                         }
                         else if (OperatingSystem.IsLinux())
                         {
@@ -1619,6 +1641,23 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                                         Assert.Equal(4, await projection.ReadAsync(file, check, page + 15, login.Token));
                                         Assert.Equal(new byte[] { 0x2D, 0x51, 0, 0 }, check);
                                         await HiddenBeforePublication();
+                                        if (initialCloseOnly)
+                                        {
+                                            await projection.FlushAsync(file, login.Token);
+                                            await projection.FlushAsync(file, login.Token);
+                                            await VerifySameMountGeneration(1);
+                                            await projection.WriteAsync(file, nextG2, nextOffset, login.Token);
+                                            await projection.FlushAsync(file, login.Token);
+                                            await projection.FlushAsync(file, login.Token);
+                                            await VerifySameMountGeneration(2);
+                                            await projection.WriteAsync(file, nextG3, nextOffset, login.Token);
+                                            await projection.FlushAsync(file, login.Token);
+                                            await projection.FlushAsync(file, login.Token);
+                                            await VerifySameMountGeneration(3);
+                                            nextG3.CopyTo(overlayOracle!, checked((int)nextOffset));
+                                            Console.WriteLine("V8_INITIAL_OVERLAY_MANAGED_FLUSH_ONLY_G1_G2_G3_DUPLICATE_FLUSH");
+                                            return;
+                                        }
                                         await projection.FsyncAsync(file, login.Token);
                                         await projection.FsyncAsync(file, login.Token);
                                         Assert.Equal(streamLength, (await projection.GetAttrAsync(streamPath, login.Token)).Length);
@@ -1642,7 +1681,7 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                                 }, knownLengthCommunication: phrase, allowNestedFileCreate: true, allowInitialOverlayCreate: true, requireKernel: false,
                                     allowBoundedRandomReplacement: initialSameMount, allowPrivateDifferentialReplacement: initialSameMount,
                                     allowVolumeDifferentialReplacement: initialSameMount);
-                            Console.WriteLine("V8_INITIAL_OVERLAY_MANAGED_MOUNT_CREATE_RANDOM_SPARSE_TRUNCATE_APPEND_FSYNC");
+                            if (!initialCloseOnly) Console.WriteLine("V8_INITIAL_OVERLAY_MANAGED_MOUNT_CREATE_RANDOM_SPARSE_TRUNCATE_APPEND_FSYNC");
                         }
                         else
                         {
@@ -1672,7 +1711,7 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                         }
                         Assert.True(wire.InitialOverlayExactRetry);
                         Assert.True(wire.InitialOverlayStages >= 4 && wire.InitialOverlayReads >= 2);
-                        Console.WriteLine("V8_INITIAL_OVERLAY_HTTPS_RANDOM_SPARSE_TRUNCATE_APPEND_BOUNDED_FSYNC");
+                        if (!initialCloseOnly) Console.WriteLine("V8_INITIAL_OVERLAY_HTTPS_RANDOM_SPARSE_TRUNCATE_APPEND_BOUNDED_FSYNC");
                     }
                     else
                     {
@@ -1975,7 +2014,7 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                     using Stream expectedData = initialOverlay && (readScope == target || readScope == finalTarget) ? new MemoryStream(overlayOracle!, writable: false) : (readScope == finalTarget && (initialContinuation || multiInitial) || readScope == extraStream) ? new GeneratedBytes(bytes, editedOffset, edited) : new GeneratedBytes(bytes);
                     byte[] hash = SHA256.HashData(expectedData);
                     Assert.Equal(hash, await HashReader(aReader)); Assert.Equal(hash, await HashReader(bReader));
-                    Console.WriteLine($"V8_{(initialSameMount ? "INITIAL_OVERLAY_SAME_MOUNT" : initialOverlay && initialDelta ? "INITIAL_OVERLAY_DELTA" : initialOverlay && initialContinuation ? "INITIAL_OVERLAY_CONTINUATION" : initialOverlay ? "INITIAL_OVERLAY" : multiInitial ? "MULTI_INITIAL" : initialDelta ? "INITIAL_DELTA" : initialContinuation ? "INITIAL_CONTINUATION" : "INITIAL_STREAM")}_INDEPENDENT_OWNER_RECIPIENT_SHA {Convert.ToHexString(hash)} BYTES={bytes} G{readScope.ContentGeneration}");
+                    Console.WriteLine($"V8_{(initialCloseOnly ? "INITIAL_OVERLAY_CLOSE_ONLY" : initialSameMount ? "INITIAL_OVERLAY_SAME_MOUNT" : initialOverlay && initialDelta ? "INITIAL_OVERLAY_DELTA" : initialOverlay && initialContinuation ? "INITIAL_OVERLAY_CONTINUATION" : initialOverlay ? "INITIAL_OVERLAY" : multiInitial ? "MULTI_INITIAL" : initialDelta ? "INITIAL_DELTA" : initialContinuation ? "INITIAL_CONTINUATION" : "INITIAL_STREAM")}_INDEPENDENT_OWNER_RECIPIENT_SHA {Convert.ToHexString(hash)} BYTES={bytes} G{readScope.ContentGeneration}");
                 }
                 if (native)
                     await WithNativeMountAsync(owned, ownerSession, volumeState, ownerEnrollment.Card, streamPath, volumePass, login.Token,
@@ -1991,7 +2030,7 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                                 Assert.Equal(SHA256.HashData(expectedExtra), SHA256.HashData(extraData));
                             }
                             await WaitNoHandlesAsync(() => projection.HasActiveHandle);
-                            Console.WriteLine(initialSameMount ? "V8_INITIAL_OVERLAY_SAME_MOUNT_NATIVE_INDEPENDENT_READONLY_FULL_SHA" : initialOverlay && initialDelta ? "V8_INITIAL_OVERLAY_DELTA_NATIVE_INDEPENDENT_READONLY_FULL_SHA" : initialOverlay && initialContinuation ? "V8_INITIAL_OVERLAY_CONTINUATION_NATIVE_INDEPENDENT_READONLY_FULL_SHA" : initialOverlay ? "V8_INITIAL_OVERLAY_NATIVE_INDEPENDENT_READONLY_FULL_SHA" : multiInitial ? "V8_MULTI_INITIAL_NATIVE_INDEPENDENT_READONLY_TWO_SHA" : initialDelta ? "V8_INITIAL_DELTA_NATIVE_INDEPENDENT_READONLY_FULL_SHA" : initialContinuation ? "V8_INITIAL_CONTINUATION_NATIVE_INDEPENDENT_READONLY_FULL_SHA" : "V8_INITIAL_STREAM_NATIVE_INDEPENDENT_READONLY_FULL_SHA");
+                            Console.WriteLine(initialCloseOnly ? "V8_INITIAL_OVERLAY_CLOSE_ONLY_NATIVE_INDEPENDENT_READONLY_FULL_SHA" : initialSameMount ? "V8_INITIAL_OVERLAY_SAME_MOUNT_NATIVE_INDEPENDENT_READONLY_FULL_SHA" : initialOverlay && initialDelta ? "V8_INITIAL_OVERLAY_DELTA_NATIVE_INDEPENDENT_READONLY_FULL_SHA" : initialOverlay && initialContinuation ? "V8_INITIAL_OVERLAY_CONTINUATION_NATIVE_INDEPENDENT_READONLY_FULL_SHA" : initialOverlay ? "V8_INITIAL_OVERLAY_NATIVE_INDEPENDENT_READONLY_FULL_SHA" : multiInitial ? "V8_MULTI_INITIAL_NATIVE_INDEPENDENT_READONLY_TWO_SHA" : initialDelta ? "V8_INITIAL_DELTA_NATIVE_INDEPENDENT_READONLY_FULL_SHA" : initialContinuation ? "V8_INITIAL_CONTINUATION_NATIVE_INDEPENDENT_READONLY_FULL_SHA" : "V8_INITIAL_STREAM_NATIVE_INDEPENDENT_READONLY_FULL_SHA");
                         }), readOnly: true);
             }
             finally { CryptographicOperations.ZeroMemory(ownerGroup); }
