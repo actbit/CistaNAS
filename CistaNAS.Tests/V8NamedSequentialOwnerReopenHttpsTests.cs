@@ -2450,11 +2450,28 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                             Assert.False(client.IsNumericLoopbackSession);
                             using var boundary = new HttpClient(TrustLoopback()) { BaseAddress = origin };
                             boundary.DefaultRequestHeaders.Authorization = new("Bearer", token);
-                            using (var wrongHostRequest = new HttpRequestMessage(HttpMethod.Get, "/api/v1/auth/has-users"))
+                            // HttpClient derives TLS SNI from an overridden Host. Keep the
+                            // authenticated TLS name fixed so this checks the HTTP host policy,
+                            // rather than merely failing certificate name validation.
+                            using (var wrongHostSocket = new System.Net.Sockets.TcpClient())
                             {
-                                wrongHostRequest.Headers.Host = "wrong-host.example.test";
-                                using var wrongHost = await boundary.SendAsync(wrongHostRequest, deadline.Token);
-                                Assert.True(wrongHost.StatusCode is HttpStatusCode.BadRequest or HttpStatusCode.NotFound);
+                                await wrongHostSocket.ConnectAsync(IPAddress.Loopback, port, deadline.Token);
+                                using var ssl = new SslStream(wrongHostSocket.GetStream(), false,
+                                    (_, peer, _, errors) => peer is not null
+                                        && (errors & ~SslPolicyErrors.RemoteCertificateChainErrors) == SslPolicyErrors.None
+                                        && CryptographicOperations.FixedTimeEquals(
+                                            peer.GetCertHash(HashAlgorithmName.SHA256), cert!.GetCertHash(HashAlgorithmName.SHA256)));
+                                await ssl.AuthenticateAsClientAsync(new SslClientAuthenticationOptions
+                                {
+                                    TargetHost = origin.IdnHost
+                                }, deadline.Token);
+                                await ssl.WriteAsync(System.Text.Encoding.ASCII.GetBytes(
+                                    "GET /api/v1/auth/has-users HTTP/1.1\r\nHost: wrong-host.example.test\r\nConnection: close\r\n\r\n"), deadline.Token);
+                                await ssl.FlushAsync(deadline.Token);
+                                using var response = new StreamReader(ssl, System.Text.Encoding.ASCII);
+                                string? statusLine = await response.ReadLineAsync(deadline.Token);
+                                Assert.True(statusLine?.StartsWith("HTTP/1.1 400 ", StringComparison.Ordinal) == true
+                                    || statusLine?.StartsWith("HTTP/1.1 404 ", StringComparison.Ordinal) == true, statusLine);
                             }
                             using var privateRoute = await boundary.GetAsync(V8PrivateDifferentialHttp.ResolvedRoute
                                 + V8SequentialReplacementHttp.ResolvedVolumePath(prior.File) + $"/volume-capability?volume={volume:D}", deadline.Token);

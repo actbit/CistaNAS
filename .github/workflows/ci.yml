@@ -127,6 +127,12 @@ jobs:
           if (-not (Select-String -Path artifacts/test-results/windows.trx -SimpleMatch 'V8_DOKAN_PRIVATE_SEQUENTIAL_MANAGED_SHA BYTES=5242899')) {
             throw 'Managed Dokan sequential fixture did not execute.'
           }
+          if (-not (Select-String -Path artifacts/test-results/windows.trx -SimpleMatch 'V8_DOKAN_NORMAL_MANAGED_RANDOM_CREATE_APPEND_RENAME_DELETE_SHA BYTES=5242902 SHA=48CD916DE35B3043CBF59AAF8136B2FB2235FC60E556643CDEB78BC575D34777')) {
+            throw 'Verified normal HTTPS managed Dokan random/name fixture did not execute.'
+          }
+          if (-not (Select-String -Path artifacts/test-results/windows.trx -SimpleMatch 'V8_DOKAN_NORMAL_MANAGED_RESTART_SHA BYTES=5242902 SHA=48CD916DE35B3043CBF59AAF8136B2FB2235FC60E556643CDEB78BC575D34777')) {
+            throw 'Verified normal HTTPS managed Dokan restart SHA is missing.'
+          }
           if (-not (Select-String -Path artifacts/test-results/windows.trx -SimpleMatch 'CANONICAL_WRAP_SQLITE_REAL_VOLUME_REOPEN VOLUMES=2 FILES=4 FULL_SHA OLD_REJECTED INDEPENDENT_PAIR ACCOUNT_ENTRY LEGACY_MIX_REFUSED GRANT_REVOKE CREATE_RETIRE_REPLAY')) {
             throw 'Canonical SQLite real volume reopen fixture did not execute.'
           }

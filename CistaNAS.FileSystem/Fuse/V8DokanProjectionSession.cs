@@ -13,13 +13,18 @@ internal sealed class V8DokanProjectionSession : IAsyncDisposable
     private readonly V8FuseVerifiedOwnerMount mount;
     private readonly DirectoryInfo emptyWorkspace;
     private readonly byte[] communication;
+    private readonly byte[] volumeSecret;
     private readonly CancellationTokenSource lifetime;
     private readonly CancellationTokenRegistration wipeOnLogout;
     private int _disposed;
-    private V8DokanProjectionSession(V8FuseVerifiedOwnerMount mount, DirectoryInfo emptyWorkspace, byte[] communication, CancellationTokenSource lifetime)
+    private V8DokanProjectionSession(V8FuseVerifiedOwnerMount mount, DirectoryInfo emptyWorkspace, byte[] communication, byte[] volumeSecret, CancellationTokenSource lifetime)
     {
-        this.mount = mount; this.emptyWorkspace = emptyWorkspace; this.communication = communication; this.lifetime = lifetime;
-        wipeOnLogout = lifetime.Token.Register(() => CryptographicOperations.ZeroMemory(this.communication));
+        this.mount = mount; this.emptyWorkspace = emptyWorkspace; this.communication = communication; this.volumeSecret = volumeSecret; this.lifetime = lifetime;
+        wipeOnLogout = lifetime.Token.Register(() =>
+        {
+            CryptographicOperations.ZeroMemory(this.communication);
+            CryptographicOperations.ZeroMemory(this.volumeSecret);
+        });
     }
     internal V8FuseNamedProjection Projection => mount.Projection;
     internal CancellationToken Lifetime => lifetime.Token;
@@ -46,22 +51,23 @@ internal sealed class V8DokanProjectionSession : IAsyncDisposable
             throw new NotSupportedException("The complete exact signed owner filesystem capability is unavailable; no fallback.");
         var workspace = Directory.CreateTempSubdirectory("cistanas-v8-dokan-");
         var lifetime = CancellationTokenSource.CreateLinkedTokenSource(login);
-        byte[] secret = communicationPassword.ToArray();
+        byte[] secret = communicationPassword.ToArray(), password = volumePassword.ToArray();
         try
         {
             var mount = await V8FuseVerifiedOwnerMount.OpenAsync(workspace.FullName, true, client, owner, volume, card,
-                token => { token.ThrowIfCancellationRequested(); return ValueTask.FromResult(volumePassword.ToArray()); },
+                token => { token.ThrowIfCancellationRequested(); lifetime.Token.ThrowIfCancellationRequested(); return ValueTask.FromResult(password.ToArray()); },
                 token => { token.ThrowIfCancellationRequested(); lifetime.Token.ThrowIfCancellationRequested(); return ValueTask.FromResult(secret.ToArray()); },
                 lifetime.Token, stop, readOnly: false, platform: E2eeFusePlatform.WindowsDokan,
                 allowRootCreate: true, allowRootMkdir: true, allowNestedMkdir: true, allowNestedFileCreate: true,
                 allowFileMove: true, allowFileUnlink: true, allowDirectoryMutation: true, allowFileReplace: true,
                 allowBoundedRandomReplacement: true, allowPrivateDifferentialReplacement: true,
                 allowVolumeDifferentialReplacement: true, allowInitialOverlayCreate: true, resolvedStreams: true);
-            return new(mount, workspace, secret, lifetime);
+            return new(mount, workspace, secret, password, lifetime);
         }
         catch
         {
             CryptographicOperations.ZeroMemory(secret);
+            CryptographicOperations.ZeroMemory(password);
             lifetime.Dispose();
             workspace.Delete(recursive: false);
             throw;
@@ -78,6 +84,7 @@ internal sealed class V8DokanProjectionSession : IAsyncDisposable
         {
             wipeOnLogout.Dispose();
             CryptographicOperations.ZeroMemory(communication);
+            CryptographicOperations.ZeroMemory(volumeSecret);
             lifetime.Dispose();
             emptyWorkspace.Delete(recursive: false);
         }
