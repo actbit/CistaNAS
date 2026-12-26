@@ -127,6 +127,59 @@ public sealed class V8NamespaceRecordsTests
             pin, "synthetic test password"u8, salt, 1));
     }
 
+    [Fact]
+    public void AtomicReplaceBindsExactSourceTransitionAndObservedDestinationUnlink()
+    {
+        var (scope, key, salt, card, pin) = Fixture();
+        var source = V8NamespaceRecords.Seal("source.tmp", key, scope, pin, "synthetic test password"u8, salt, 1);
+        var destinationScope = scope with { NodeId = Guid.NewGuid(), FileId = Guid.NewGuid(), OperationId = Guid.NewGuid() };
+        var destination = V8NamespaceRecords.Seal("final.bin", key, destinationScope, pin, "synthetic test password"u8, salt, 1);
+        var targetScope = scope with { NodeRevision = 2, ContentGeneration = 3, OperationId = Guid.NewGuid(),
+            PreviousNameSha256 = V8NamespaceRecords.PreviousNameDigest(source), IsReplacement = true };
+        var proposed = V8NamespaceRecords.Seal("final.bin", key, targetScope, pin, "synthetic test password"u8, salt, 1);
+        var unlink = V8NamespaceRecords.SealFileReplacementUnlink(destination, 2, Guid.NewGuid(), targetScope.OperationId, pin, "synthetic test password"u8, salt, 1);
+        var proof = V8NamespaceRecords.SealFileReplace(source, proposed, unlink, pin, "synthetic test password"u8, salt, 1);
+        var wire = JsonSerializer.Deserialize<V8FileReplaceProof>(JsonSerializer.Serialize(proof))!;
+        var verified = Assert.IsType<V8FileReplaceProof>(V8NamespaceRecords.VerifyFileReplace(wire, pin, card));
+        Assert.Equal("final.bin", V8NamespaceRecords.Open(targetScope, pin, card, verified.Proposed, key));
+        Assert.Equal(scope.FileId, verified.Proposed.Mutation.FileId);
+        Assert.True(verified.Proposed.Mutation.IsReplacement);
+        Assert.False(V8NamespaceRecords.Verify(targetScope with { IsReplacement = false }, pin, card,
+            verified.Proposed with { Mutation = targetScope with { IsReplacement = false } }));
+        Assert.False(V8NamespaceRecords.VerifyRootUnlink(verified.Destination, pin, card));
+        Assert.False(V8NamespaceRecords.VerifyFileUnlink(verified.Destination, pin, card));
+        Assert.False(V8NamespaceRecords.VerifyFileUnlink(verified.Destination with { ReplacementMoveOperationId = null }, pin, card));
+        Assert.Equal(destinationScope.FileId, verified.Destination.PreviousName.Mutation.FileId);
+        Assert.NotSame(wire.Source.Signature, verified.Source.Signature);
+        Assert.NotSame(wire.Destination.Signature, verified.Destination.Signature);
+        // A fresh, valid unlink for the same file and same generation is not the
+        // exact unlink operation authorized by this compound proof.
+        var differentUnlink = V8NamespaceRecords.SealFileReplacementUnlink(destination, 2, Guid.NewGuid(), targetScope.OperationId, pin,
+            "synthetic test password"u8, salt, 1);
+        Assert.True(V8NamespaceRecords.VerifyFileReplacementUnlink(differentUnlink, targetScope.OperationId, pin, card));
+        Assert.False(V8NamespaceRecords.VerifyFileUnlink(differentUnlink, pin, card));
+        Assert.False(V8NamespaceRecords.VerifyFileReplacementUnlink(differentUnlink, Guid.NewGuid(), pin, card));
+        Assert.Null(V8NamespaceRecords.VerifyFileReplace(wire with { Destination = differentUnlink }, pin, card));
+        var laterUnlink = V8NamespaceRecords.SealFileReplacementUnlink(destination, 3, unlink.OperationId, targetScope.OperationId, pin,
+            "synthetic test password"u8, salt, 1);
+        Assert.True(V8NamespaceRecords.VerifyFileReplacementUnlink(laterUnlink, targetScope.OperationId, pin, card));
+        Assert.Null(V8NamespaceRecords.VerifyFileReplace(wire with { Destination = laterUnlink }, pin, card));
+        var otherSignedFrame = V8NamespaceRecords.Seal("final.bin", key, targetScope, pin, "synthetic test password"u8, salt, 1);
+        Assert.True(V8NamespaceRecords.Verify(targetScope, pin, card, otherSignedFrame));
+        Assert.Null(V8NamespaceRecords.VerifyFileReplace(wire with { Proposed = otherSignedFrame }, pin, card));
+        Assert.Null(V8NamespaceRecords.VerifyFileReplace(wire with { Signature = unlink.Signature }, pin, card));
+        Assert.Null(V8NamespaceRecords.VerifyFileReplace(wire, pin with { Fingerprint = new string('0', 64) }, card));
+        var wrongTarget = V8NamespaceRecords.Seal("unoccupied.bin", key, targetScope, pin, "synthetic test password"u8, salt, 1);
+        Assert.Throws<ArgumentException>(() => V8NamespaceRecords.SealFileReplace(source, wrongTarget, unlink,
+            pin, "synthetic test password"u8, salt, 1));
+        var sameFileUnlink = V8NamespaceRecords.SealFileReplacementUnlink(source, 3, Guid.NewGuid(), targetScope.OperationId, pin, "synthetic test password"u8, salt, 1);
+        Assert.Throws<ArgumentException>(() => V8NamespaceRecords.SealFileReplace(source, proposed, sameFileUnlink,
+            pin, "synthetic test password"u8, salt, 1));
+        wire.Proposed.Signature[0] ^= 1;
+        Assert.Null(V8NamespaceRecords.VerifyFileReplace(wire, pin, card));
+        Assert.NotNull(V8NamespaceRecords.VerifyFileReplace(verified, pin, card));
+    }
+
     private static (V8NamespaceMutation, byte[], byte[], V8ContactIdentityCard, V8SlotSignerPin) Fixture()
     {
         var deployment = Guid.NewGuid();

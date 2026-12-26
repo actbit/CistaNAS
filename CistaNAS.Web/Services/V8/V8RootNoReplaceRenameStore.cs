@@ -13,16 +13,23 @@ internal sealed class V8RootNoReplaceRenameStore(AppDbContext db)
     internal async Task<V8DescriptorWriteResult> RenameFirstRootFileAsync(string owner,
         V8AuthenticatedNamespaceRecord? previous, V8AuthenticatedNamespaceRecord? proposed,
         CancellationToken ct = default)
-        => await RenameAsync(owner, previous, proposed, general: false, ct);
+        => await RenameAsync(owner, previous, proposed, general: false, replacementSignature: null, ct);
 
     internal Task<V8DescriptorWriteResult> MoveFileAsync(string owner,
         V8AuthenticatedNamespaceRecord? previous, V8AuthenticatedNamespaceRecord? proposed,
         CancellationToken ct = default)
-        => RenameAsync(owner, previous, proposed, general: true, ct);
+        => RenameAsync(owner, previous, proposed, general: true, replacementSignature: null, ct);
+
+    // Only the compound store uses this entry point. No transaction is opened
+    // or committed here; the destination terminal mutation and exact signed
+    // move must succeed together under the same authority fence.
+    internal Task<V8DescriptorWriteResult> MoveReplacementUnderTransactionAsync(string owner,
+        V8FileReplaceProof proof, CancellationToken ct)
+        => RenameAsync(owner, proof.Source, proof.Proposed, general: true, proof.Signature, ct);
 
     private async Task<V8DescriptorWriteResult> RenameAsync(string owner,
         V8AuthenticatedNamespaceRecord? previous, V8AuthenticatedNamespaceRecord? proposed,
-        bool general, CancellationToken ct)
+        bool general, byte[]? replacementSignature, CancellationToken ct)
     {
         if (string.IsNullOrWhiteSpace(owner) || owner.Length > 256
             || previous is not { Mutation: { } before, EncryptedName.Length: > 60 and <= 315,
@@ -39,6 +46,8 @@ internal sealed class V8RootNoReplaceRenameStore(AppDbContext db)
                 || after.NodeRevision != before.NodeRevision + 1 || before.ContentGeneration < 1)
             || before.OperationId == Guid.Empty || after.OperationId == Guid.Empty || after.OperationId == before.OperationId
             || after.ContentGeneration < before.ContentGeneration
+            || after.IsReplacement != (replacementSignature is not null)
+            || replacementSignature is not null && (!general || replacementSignature.Length != 3309)
             || after.DeploymentId != before.DeploymentId || after.VolumeId != before.VolumeId
             || after.KeyEpoch != before.KeyEpoch || after.NodeId != before.NodeId || after.FileId != file
             // A linked move may change the spelling of its own case-folded
@@ -55,14 +64,14 @@ internal sealed class V8RootNoReplaceRenameStore(AppDbContext db)
         byte[] proposedBytes = JsonSerializer.SerializeToUtf8Bytes(proposed);
         if (previousBytes.Length > 8192 || proposedBytes.Length > 8192)
             return V8DescriptorWriteResult.Invalid;
-        if (db.ChangeTracker.HasChanges() || db.Database.CurrentTransaction is not null
+        if (db.ChangeTracker.HasChanges() || (db.Database.CurrentTransaction is null) != (replacementSignature is null)
             || System.Transactions.Transaction.Current is not null)
             throw new InvalidOperationException("An isolated namespace write requires a standalone context.");
 
         Guid deployment = before.DeploymentId, volume = before.VolumeId;
         int epoch = before.KeyEpoch;
         var files = new V8FileDescriptorStore(db);
-        await using var tx = await db.Database.BeginTransactionAsync(ct);
+        await using var tx = replacementSignature is null ? await db.Database.BeginTransactionAsync(ct) : null;
         var locked = await files.LockCatalogAuthorityAsync(deployment, volume, epoch, owner, ct);
         if (locked != V8DescriptorWriteResult.Written) return locked;
         var identity = await db.V8SigningIdentities.AsNoTracking().SingleOrDefaultAsync(
@@ -92,16 +101,22 @@ internal sealed class V8RootNoReplaceRenameStore(AppDbContext db)
             if (priorReplay.NodeId != before.NodeId || priorReplay.NodeRevision != after.NodeRevision
                 || priorReplay.ObservedContentGeneration != after.ContentGeneration
                 || !priorReplay.PreviousAuthenticatedName.AsSpan().SequenceEqual(previousBytes)
-                || !priorReplay.NewAuthenticatedName.AsSpan().SequenceEqual(proposedBytes))
+                || !priorReplay.NewAuthenticatedName.AsSpan().SequenceEqual(proposedBytes)
+                || (priorReplay.ReplacementSignature is null) != (replacementSignature is null)
+                || replacementSignature is not null && !priorReplay.ReplacementSignature!.AsSpan().SequenceEqual(replacementSignature))
                 return V8DescriptorWriteResult.Conflict;
             if (actual is not null)
             {
                 if (!CryptographicOperations.FixedTimeEquals(V8AtomicNamedCreate.Digest(actual), V8AtomicNamedCreate.Digest(proposed)))
                     return V8DescriptorWriteResult.Conflict;
-                if (general && V8FileNameHistory.Verify(actual,
-                    await V8FileNameHistory.ReadAsync(db, deployment, volume, before.NodeId, ct),
-                    card, Math.Max(actual.Mutation.ContentGeneration, after.ContentGeneration), revision.Value) is null)
-                    return V8DescriptorWriteResult.Conflict;
+                if (general)
+                {
+                    var history = await V8FileNameHistory.ReadAsync(db, deployment, volume, before.NodeId, ct);
+                    if (V8FileNameHistory.Verify(actual, history, card,
+                            Math.Max(actual.Mutation.ContentGeneration, after.ContentGeneration), revision.Value) is null
+                        || !await V8FileReplacementHistory.VerifyForFileAsync(db, deployment, volume, epoch, card, history, null, ct))
+                        return V8DescriptorWriteResult.Conflict;
+                }
                 return V8DescriptorWriteResult.AlreadyWritten;
             }
             if (general) return V8DescriptorWriteResult.Conflict; // no general terminal replay until its proof is supported
@@ -140,11 +155,12 @@ internal sealed class V8RootNoReplaceRenameStore(AppDbContext db)
         V8AuthenticatedNamespaceRecord original = previous;
         if (general)
         {
+            var history = await V8FileNameHistory.ReadAsync(db, deployment, volume, before.NodeId, ct);
             if (revision.Value >= V8FileNameHistory.MaxReceipts
                 || before.ParentNodeId is not null && !await V8DirectoryParentChain.VerifyAsync(db, before, card, ct)
                 || after.ParentNodeId is not null && !await V8DirectoryParentChain.VerifyAsync(db, after, card, ct)
-                || V8FileNameHistory.Verify(previous, await V8FileNameHistory.ReadAsync(db,
-                    deployment, volume, before.NodeId, ct), card, after.ContentGeneration, revision.Value) is not { } first)
+                || V8FileNameHistory.Verify(previous, history, card, after.ContentGeneration, revision.Value) is not { } first
+                || !await V8FileReplacementHistory.VerifyForFileAsync(db, deployment, volume, epoch, card, history, null, ct))
                 return V8DescriptorWriteResult.Conflict;
             original = first;
             var priorReceipts = db.Set<V8SaveOperationReceipt>().AsNoTracking().Where(r =>
@@ -225,10 +241,11 @@ internal sealed class V8RootNoReplaceRenameStore(AppDbContext db)
             DeploymentId = deployment, VolumeId = volume, KeyEpoch = epoch, NodeId = before.NodeId,
             OperationId = after.OperationId, NodeRevision = after.NodeRevision,
             ObservedContentGeneration = after.ContentGeneration, CatalogRevision = revision.Value + 1,
-            PreviousAuthenticatedName = previousBytes, NewAuthenticatedName = proposedBytes
+            PreviousAuthenticatedName = previousBytes, NewAuthenticatedName = proposedBytes,
+            ReplacementSignature = replacementSignature
         });
         await db.SaveChangesAsync(ct);
-        await tx.CommitAsync(ct);
+        if (tx is not null) await tx.CommitAsync(ct);
         return V8DescriptorWriteResult.Written;
     }
 }

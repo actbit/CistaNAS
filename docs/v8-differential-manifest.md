@@ -573,3 +573,40 @@ descendant move, checks actual upgraded SQLite and PostgreSQL pairs,
 and rejects tampered terminal signatures. No recursive directory
 deletion, object credit, unbounded history or ordinary Program
 activation is included.
+
+
+### Opt-in atomic replacement of an existing file name
+
+A separately negotiated numeric-loopback owner capability
+`owner-file-replace-v1` accepts `namespace/file-replacements`. This is
+intended for an editor saving a fresh G1 temporary file over an existing
+G1 file as well as replacement of already edited files,
+not for arbitrary directory replacement or exchange. `NOREPLACE`, folded
+aliases and directory destinations remain conflicts. A writable private
+mount requires no open file handles for this namespace mutation.
+
+The compound proof covers the exact signed source frame, proposed linked
+move and exact observed target file/generation and terminal signature.
+The proposed move signs a distinct replacement domain (C8M v3, same
+bounded frame length); the destination terminal proof has its own domain
+and binds the exact move operation. Neither signed component may be
+submitted through the ordinary standalone move or unlink route. The
+owner's compound signature binds all three frames and both operations.
+The two receipt columns are additive; downgrade refuses to discard either
+half of a retained compound receipt. Previous namespace and unlink wire
+shapes remain unchanged when the new fields are absent.
+
+Under one short authority transaction the writer compares both live
+names and generations, checks the history and outstanding saves, records
+the destination terminal receipt and moves the source identity. Two
+ordered catalog revisions are retained in the same transaction, never
+visible separately. A stale source after a valid target check rolls back
+the target step, and exact replay recognizes both committed receipts
+without advancing the catalog, even after later legitimate source moves
+or saves with verified retained lineage; it never resurrects the old path. Old target ciphertext, descriptors and
+all save receipts remain retained; no physical removal or credit. The
+paired verifier and authenticated namespace read reject missing, altered
+or unpaired compound signatures. The source's subsequent ordinary move
+retains the signed replacement history; pinned reads verify paired
+proofs. No ordinary Program activation, arbitrary directory exchange or
+same-file concurrent writing is included.

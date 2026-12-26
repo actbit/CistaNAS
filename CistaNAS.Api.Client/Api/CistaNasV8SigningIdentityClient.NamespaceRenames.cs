@@ -43,7 +43,7 @@ public sealed partial class CistaNasV8SigningIdentityClient
         if (!loginLifetime.CanBeCanceled || previous?.Mutation is not { } before || proposed?.Mutation is not { } m
             || m.DeploymentId != login.DeploymentId || m.VolumeId == Guid.Empty || m.KeyEpoch < 1
             || before.DeploymentId != m.DeploymentId || before.VolumeId != m.VolumeId || before.KeyEpoch != m.KeyEpoch
-            || m.NodeId == Guid.Empty || before.NodeId != m.NodeId || m.OperationId == Guid.Empty
+            || m.NodeId == Guid.Empty || before.NodeId != m.NodeId || m.OperationId == Guid.Empty || m.IsReplacement
             || !general && (m.NodeRevision != 2 || before.NodeRevision != 1 || m.ParentNodeId is not null || before.ParentNodeId is not null)
             || general && (before.NodeRevision < 1 || before.NodeRevision == long.MaxValue || m.NodeRevision != before.NodeRevision + 1
                 || m.PreviousNameSha256 != V8NamespaceRecords.PreviousNameDigest(previous))

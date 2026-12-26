@@ -107,6 +107,9 @@ internal sealed class V8NamespaceReadService(AppDbContext db, IStorageProvider s
                     identity.EnrollmentSignature), deployment, volumeScope.OwnerId)) return null;
         }
 
+        if ((renamed.Length > 0 || unlinked.Length > 0) && (historyOwner is null
+            || !V8FileReplacementHistory.Verify(renamed, unlinked, deployment, volume, epoch, historyOwner))) return null;
+
         foreach (var gone in unlinked)
         {
             history.TryGetValue(gone.NodeId, out var terminalHistory);

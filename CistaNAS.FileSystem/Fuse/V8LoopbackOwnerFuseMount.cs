@@ -56,6 +56,7 @@ public static class V8LoopbackOwnerFuseMount
             allowFileMove: volumeDifferential && await client.IsOwnerFileMoveAvailableAsync(owner, login.Token),
             allowFileUnlink: volumeDifferential && await client.IsOwnerFileUnlinkAvailableAsync(owner, login.Token),
             allowDirectoryMutation: volumeDifferential && await client.IsOwnerDirectoryMutationAvailableAsync(owner, login.Token),
+            allowFileReplace: volumeDifferential && await client.IsOwnerFileReplaceAvailableAsync(owner, login.Token),
             allowBoundedRandomReplacement: differentialTarget is not null || volumeDifferential,
             allowPrivateDifferentialReplacement: differentialTarget is not null || volumeDifferential,
             allowVolumeDifferentialReplacement: volumeDifferential);

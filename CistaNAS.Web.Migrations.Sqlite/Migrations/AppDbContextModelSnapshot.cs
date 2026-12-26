@@ -898,6 +898,9 @@ namespace CistaNAS.Web.Migrations.Sqlite.Migrations
                         .HasMaxLength(8192)
                         .HasColumnType("BLOB");
 
+                    b.Property<Guid?>("ReplacementMoveOperationId")
+                        .HasColumnType("TEXT");
+
                     b.HasKey("DeploymentId", "VolumeId", "FileId");
 
                     b.HasIndex("DeploymentId", "VolumeId", "KeyEpoch", "CatalogRevision")
@@ -1013,6 +1016,10 @@ namespace CistaNAS.Web.Migrations.Sqlite.Migrations
                     b.Property<byte[]>("PreviousAuthenticatedName")
                         .IsRequired()
                         .HasMaxLength(8192)
+                        .HasColumnType("BLOB");
+
+                    b.Property<byte[]>("ReplacementSignature")
+                        .HasMaxLength(3309)
                         .HasColumnType("BLOB");
 
                     b.HasKey("DeploymentId", "VolumeId", "KeyEpoch", "OperationId");

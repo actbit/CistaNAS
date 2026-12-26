@@ -53,9 +53,11 @@ internal static class V8RootUnlinkVisibility
             || m.KeyEpoch != row.KeyEpoch || m.NodeId != row.NodeId || m.FileId != row.FileId
             || !JsonSerializer.SerializeToUtf8Bytes(initial).AsSpan().SequenceEqual(row.PreviousAuthenticatedName))
             return null;
-        var proof = new V8RootFileUnlinkProof(initial, row.ObservedContentGeneration, row.OperationId, row.OwnerUnlinkSignature);
+        var proof = new V8RootFileUnlinkProof(initial, row.ObservedContentGeneration, row.OperationId, row.OwnerUnlinkSignature, row.ReplacementMoveOperationId);
         var pin = new V8SlotSignerPin(owner.UserId, owner.Fingerprint);
-        general = V8NamespaceRecords.VerifyFileUnlink(proof, pin, owner);
+        general = row.ReplacementMoveOperationId is { } move
+            ? V8NamespaceRecords.VerifyFileReplacementUnlink(proof, move, pin, owner)
+            : V8NamespaceRecords.VerifyFileUnlink(proof, pin, owner);
         return general || V8NamespaceRecords.VerifyRootUnlink(proof, pin, owner) ? initial : null;
     }
 }

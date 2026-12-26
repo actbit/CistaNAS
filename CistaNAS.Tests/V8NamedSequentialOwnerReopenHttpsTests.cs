@@ -61,6 +61,9 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
     [Fact] public Task OwnerAndRecipientCannotReadNestedUnlinksAcrossGenerationsAfterIndependentRestart()
         => VerifyAsync(second: false, nestedHierarchy: true, hierarchyMoves: true, hierarchyUnlinks: true);
 
+    [Fact] public Task OwnerAndRecipientReopenAtomicFileReplacementAfterIndependentRestart()
+        => VerifyAsync(second: false, nestedHierarchy: true, hierarchyReplace: true);
+
     [Fact] public Task OwnerAndRecipientReopenMovedDirectoriesAndEmptyRemovalsAfterIndependentRestart()
         => VerifyAsync(second: false, nestedHierarchy: true, hierarchyDirectories: true);
 
@@ -135,7 +138,7 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
         => Environment.GetEnvironmentVariable("CISTANAS_QA_SEQ_CLI_DLL") is { Length: > 0 }
             ? VerifyAsync(second: false, standaloneCli: true) : Task.CompletedTask;
 
-    private async Task VerifyAsync(bool second, bool drainPublication = false, bool third = false, bool standaloneCli = false, bool randomSecond = false, bool deltaSecond = false, bool deltaAppend = false, bool deltaRename = false, bool deltaUnlink = false, bool largeSequential = false, bool largeDifferential = false, bool largeOverlay = false, bool expandedChanged = false, bool multiDifferential = false, bool bootstrapMulti = false, bool nestedHierarchy = false, bool hierarchyMoves = false, bool abandonedSequential = false, bool hierarchyUnlinks = false, bool hierarchyDirectories = false)
+    private async Task VerifyAsync(bool second, bool drainPublication = false, bool third = false, bool standaloneCli = false, bool randomSecond = false, bool deltaSecond = false, bool deltaAppend = false, bool deltaRename = false, bool deltaUnlink = false, bool largeSequential = false, bool largeDifferential = false, bool largeOverlay = false, bool expandedChanged = false, bool multiDifferential = false, bool bootstrapMulti = false, bool nestedHierarchy = false, bool hierarchyMoves = false, bool abandonedSequential = false, bool hierarchyUnlinks = false, bool hierarchyDirectories = false, bool hierarchyReplace = false)
     {
         bool native = !drainPublication && !deltaSecond && Environment.GetEnvironmentVariable("CISTANAS_QA_SEQ_KERNEL") == "1";
         const string owner = "named-sequential-owner", receiver = "named-sequential-receiver", filename = "received-large.bin";
@@ -1417,7 +1420,7 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
             var prior = Path.Combine(root.FullName, "hierarchy-prior");
             var before = await CaptureStoppedPairAsync(prior, 1);
             var drain = new V8SequentialWriterDrain();
-            await using (var writing = BuildHttps(writerDrain: drain, volumeDifferential: true, volumeBootstrap: true, nestedHierarchy: true, fileMoves: hierarchyMoves, fileUnlinks: hierarchyUnlinks, directoryMutations: hierarchyDirectories))
+            await using (var writing = BuildHttps(writerDrain: drain, volumeDifferential: true, volumeBootstrap: true, nestedHierarchy: true, fileMoves: hierarchyMoves || hierarchyReplace, fileUnlinks: hierarchyUnlinks || hierarchyReplace, directoryMutations: hierarchyDirectories, fileReplacements: hierarchyReplace))
             {
                 await writing.StartAsync();
                 using var client = new CistaNasV8SigningIdentityClient(Origin(writing), await LoginAsync(writing, owner), TrustLoopback());
@@ -1725,6 +1728,176 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                         Assert.Equal(29, (await Listing()).CatalogRevision);
                         if (native) Console.WriteLine("V8_UNLINK_NATIVE_NESTED_G1_G2_G3_RECREATE_NEW_ID");
                         Console.WriteLine("V8_UNLINK_STALE_RECEIVER_LEGACY_DENIED_EXACT_REPLAY_RETAINED_3");
+                    }
+                    async Task ReplaceScenarios(V8FuseNamedProjection? projection, string? mount)
+                    {
+                        Assert.True(await client.IsOwnerFileReplaceAvailableAsync(session, login.Token));
+                        string source = files[0], destination = files[1];
+                        var before = await Listing();
+                        var from = Assert.Single(before.Entries.Where(e => e.RelativePath == source));
+                        var to = Assert.Single(before.Entries.Where(e => e.RelativePath == destination));
+                        V8FileReplaceProof Proof(long sourceGeneration, long destinationGeneration)
+                        {
+                            var next = V8NamespaceRecords.Seal("side.bin", group, from.AuthenticatedName!.Mutation with
+                            {
+                                ParentNodeId = to.AuthenticatedName!.Mutation.ParentNodeId,
+                                NodeRevision = from.AuthenticatedName.Mutation.NodeRevision + 1,
+                                ContentGeneration = sourceGeneration, OperationId = Guid.NewGuid(), IsReplacement = true,
+                                PreviousNameSha256 = V8NamespaceRecords.PreviousNameDigest(from.AuthenticatedName)
+                            }, ownerPin, phrase, ownerEnrollment.Salt, 1);
+                            var terminal = V8NamespaceRecords.SealFileReplacementUnlink(to.AuthenticatedName, destinationGeneration,
+                                Guid.NewGuid(), next.Mutation.OperationId, ownerPin, phrase, ownerEnrollment.Salt, 1);
+                            return V8NamespaceRecords.SealFileReplace(from.AuthenticatedName, next, terminal, ownerPin, phrase, ownerEnrollment.Salt, 1);
+                        }
+                        var exact = Proof(3, 3);
+                        Assert.False(await client.ReplaceVerifiedOwnerFileNameAsync(session, Proof(4, 3), ownerEnrollment.Card, login.Token));
+                        Assert.False(await client.ReplaceVerifiedOwnerFileNameAsync(session, Proof(3, 2), ownerEnrollment.Card, login.Token));
+                        Assert.Equal(before.CatalogRevision, (await Listing()).CatalogRevision);
+                        using (var http = new HttpClient(TrustLoopback()) { BaseAddress = Origin(writing) })
+                        {
+                            http.DefaultRequestHeaders.Authorization = new("Bearer", await LoginAsync(writing, owner));
+                            using var deniedMove = await http.PostAsJsonAsync($"/api/v8/owner/volumes/{volume:D}/namespace/file-moves?epoch=1",
+                                new { Previous = exact.Source, Proposed = exact.Proposed }, login.Token);
+                            Assert.Equal(HttpStatusCode.BadRequest, deniedMove.StatusCode);
+                            using var deniedUnlink = await http.PostAsJsonAsync($"/api/v8/owner/volumes/{volume:D}/namespace/file-unlinks?epoch=1",
+                                exact.Destination, login.Token);
+                            Assert.Equal(HttpStatusCode.BadRequest, deniedUnlink.StatusCode);
+                            http.DefaultRequestHeaders.Authorization = new("Bearer", await LoginAsync(writing, receiver));
+                            using var deniedReceiver = await http.PostAsJsonAsync($"/api/v8/owner/volumes/{volume:D}/namespace/file-replacements?epoch=1", exact, login.Token);
+                            Assert.Equal(HttpStatusCode.BadRequest, deniedReceiver.StatusCode);
+                        }
+                        if (projection is null) Assert.True(await client.ReplaceVerifiedOwnerFileNameAsync(session, exact, ownerEnrollment.Card, login.Token));
+                        else if (native)
+                        {
+                            Assert.Equal(-1, NativeDifferentialRenameAt2(-100, Path.Combine(mount!, source), -100, Path.Combine(mount!, destination), 1));
+                            Assert.Equal(17, System.Runtime.InteropServices.Marshal.GetLastPInvokeError());
+                            Assert.Equal(-1, NativeDifferentialRenameAt2(-100, Path.Combine(mount!, source), -100, Path.Combine(mount!, dirs[4], "SIDE.BIN"), 0));
+                            Assert.Equal(17, System.Runtime.InteropServices.Marshal.GetLastPInvokeError());
+                            Assert.Equal(0, NativeDifferentialRenameAt2(-100, Path.Combine(mount!, source), -100, Path.Combine(mount!, destination), 0));
+                        }
+                        else
+                        {
+                            await Assert.ThrowsAsync<E2eeFileExistsException>(() => projection.RenameAsync(source, destination, false, login.Token));
+                            await Assert.ThrowsAsync<E2eeFileExistsException>(() => projection.RenameAsync(source, dirs[4] + "/SIDE.BIN", true, login.Token));
+                            await projection.RenameAsync(source, destination, true, login.Token);
+                        }
+                        var now = await Listing();
+                        Assert.Equal(before.CatalogRevision + 2, now.CatalogRevision);
+                        Assert.DoesNotContain(now.Entries, e => e.RelativePath == source || e.FileScope?.File == to.FileScope!.File);
+                        var replaced = Assert.Single(now.Entries.Where(e => e.RelativePath == destination));
+                        Assert.Equal(from.FileScope, replaced.FileScope);
+                        Assert.True(replaced.AuthenticatedName!.Mutation.IsReplacement);
+                        deletedFiles.Add((destination, to.FileScope!, to.VerifiedMetadata!));
+                        expectedFiles[destination] = expectedFiles[source];
+                        expectedFiles.Remove(source);
+                        V8FileReplaceProof replay;
+                        await using (var db = Open())
+                        {
+                            var row = await db.Set<V8NamespaceRenameReceiptRecord>().AsNoTracking().SingleAsync(r => r.ReplacementSignature != null);
+                            var terminal = await db.Set<V8NamespaceFileTombstoneRecord>().AsNoTracking().SingleAsync(r => r.ReplacementMoveOperationId == row.OperationId);
+                            replay = new V8FileReplaceProof(JsonSerializer.Deserialize<V8AuthenticatedNamespaceRecord>(row.PreviousAuthenticatedName)!,
+                                JsonSerializer.Deserialize<V8AuthenticatedNamespaceRecord>(row.NewAuthenticatedName)!,
+                                new(JsonSerializer.Deserialize<V8AuthenticatedNamespaceRecord>(terminal.PreviousAuthenticatedName)!, terminal.ObservedContentGeneration,
+                                    terminal.OperationId, terminal.OwnerUnlinkSignature, terminal.ReplacementMoveOperationId), row.ReplacementSignature!);
+                            Assert.True(await client.ReplaceVerifiedOwnerFileNameAsync(session, replay, ownerEnrollment.Card, login.Token));
+                            Assert.Equal(before.CatalogRevision + 2, (await Listing()).CatalogRevision);
+                        }
+                        // A subsequent ordinary move must not inherit the special
+                        // replacement domain or lose the historical paired proof.
+                        const string final = "replaced.bin";
+                        if (projection is null)
+                        {
+                            var prior = replaced.AuthenticatedName;
+                            var next = V8NamespaceRecords.Seal(final, group, prior.Mutation with
+                            {
+                                ParentNodeId = null, NodeRevision = prior.Mutation.NodeRevision + 1,
+                                OperationId = Guid.NewGuid(), IsReplacement = false,
+                                PreviousNameSha256 = V8NamespaceRecords.PreviousNameDigest(prior)
+                            }, ownerPin, phrase, ownerEnrollment.Salt, 1);
+                            Assert.True(await client.MoveVerifiedOwnerFileAsync(session, prior, next, login.Token));
+                        }
+                        else if (native) File.Move(Path.Combine(mount!, destination), Path.Combine(mount!, final));
+                        else await projection.RenameAsync(destination, final, false, login.Token);
+                        expectedFiles[final] = expectedFiles[destination]; expectedFiles.Remove(destination);
+                        Assert.True(await client.ReplaceVerifiedOwnerFileNameAsync(session, replay, ownerEnrollment.Card, login.Token));
+                        var afterReplay = await Listing();
+                        Assert.Equal(15, afterReplay.CatalogRevision);
+                        Assert.DoesNotContain(afterReplay.Entries, e => e.RelativePath == destination || e.RelativePath == source);
+                        Assert.Equal(from.FileScope, Assert.Single(afterReplay.Entries.Where(e => e.RelativePath == final)).FileScope);
+                        if (native) Console.WriteLine("V8_REPLACE_NATIVE_ATOMIC_OVERWRITE_NO_REPLACE_STALE_ROLLBACK");
+                        Console.WriteLine("V8_REPLACE_EXACT_REPLAY_RECEIVER_STANDALONE_REJECTED");
+
+                        // Ordinary editor pattern: write and close a NEW G1 temp
+                        // file and atomically replace an existing G1 destination.
+                        string temp = dirs[3] + "/editor-temp.bin";
+                        byte[] content = MakeBytes(4103);
+                        if (projection is not null)
+                        {
+                            if (native)
+                            {
+                                using var h = File.OpenHandle(Path.Combine(mount!, temp), FileMode.CreateNew, FileAccess.ReadWrite, FileShare.None);
+                                RandomAccess.Write(h, content, 0);
+                                Assert.Equal(0, NativeSequentialFsync(h));
+                            }
+                            else
+                            {
+                                ulong h = await projection.OpenAsync(temp, true, true, false, login.Token, exclusive: true);
+                                try { await projection.WriteAsync(h, content, 0, login.Token); await projection.FsyncAsync(h, login.Token); }
+                                finally { await projection.ReleaseAsync(h); }
+                            }
+                            await WaitNoHandlesAsync(() => projection.HasActiveHandle);
+                        }
+                        else
+                        {
+                            var f = new V8FileDekContext(deployment, volume, Guid.NewGuid(), 1);
+                            using var input = new MemoryStream(content, writable: false);
+                            var draft = await client.PrepareNamedOwnerChildFileAsync(session, state, f, Guid.NewGuid(), await Parent(dirs[3]),
+                                "editor-temp.bin", input, input.Length, volumePass, phrase, login.Token, chunkSize: 4096, nested: true);
+                            await client.BeginOwnerFileSaveAsync(session, draft, login.Token);
+                            for (int n = 0; n < draft.ChunkCount; n++) await client.StageOwnerFileChunkAsync(session, draft, n, login.Token);
+                            Assert.Equal(1, (await client.CommitOwnerFileSaveAsync(session, draft, login.Token)).Generation);
+                        }
+                        await RecordCreated(temp, content);
+                        var editorBefore = await Listing();
+                        var tempEntry = Assert.Single(editorBefore.Entries.Where(e => e.RelativePath == temp));
+                        var oldEntry = Assert.Single(editorBefore.Entries.Where(e => e.RelativePath == filename));
+                        Assert.Equal(1, tempEntry.FileScope!.ContentGeneration);
+                        Assert.Equal(1, oldEntry.FileScope!.ContentGeneration);
+                        deletedFiles.Add((filename, oldEntry.FileScope, oldEntry.VerifiedMetadata!));
+                        if (projection is null)
+                        {
+                            var a = tempEntry.AuthenticatedName!;
+                            var b = oldEntry.AuthenticatedName!;
+                            var proposed = V8NamespaceRecords.Seal(filename, group, a.Mutation with
+                            {
+                                ParentNodeId = null, NodeRevision = 2, OperationId = Guid.NewGuid(), IsReplacement = true,
+                                PreviousNameSha256 = V8NamespaceRecords.PreviousNameDigest(a)
+                            }, ownerPin, phrase, ownerEnrollment.Salt, 1);
+                            var terminal = V8NamespaceRecords.SealFileReplacementUnlink(b, 1, Guid.NewGuid(), proposed.Mutation.OperationId,
+                                ownerPin, phrase, ownerEnrollment.Salt, 1);
+                            Assert.True(await client.ReplaceVerifiedOwnerFileNameAsync(session, V8NamespaceRecords.SealFileReplace(a, proposed,
+                                terminal, ownerPin, phrase, ownerEnrollment.Salt, 1), ownerEnrollment.Card, login.Token));
+                        }
+                        else if (native) File.Move(Path.Combine(mount!, temp), Path.Combine(mount!, filename), overwrite: true);
+                        else await projection.RenameAsync(temp, filename, true, login.Token);
+                        expectedFiles[filename] = expectedFiles[temp]; expectedFiles.Remove(temp);
+                        var editorAfter = await Listing();
+                        Assert.Equal(18, editorAfter.CatalogRevision);
+                        Assert.DoesNotContain(editorAfter.Entries, e => e.RelativePath == temp || e.FileScope?.File == oldEntry.FileScope.File);
+                        var editorResult = Assert.Single(editorAfter.Entries.Where(e => e.RelativePath == filename));
+                        Assert.Equal(tempEntry.FileScope, editorResult.FileScope);
+                        Assert.True(editorResult.AuthenticatedName!.Mutation.IsReplacement);
+                        await using (var db = Open())
+                        {
+                            var editorReceipt = await db.Set<V8NamespaceRenameReceiptRecord>().AsNoTracking().SingleAsync(r =>
+                                r.OperationId == editorResult.AuthenticatedName.Mutation.OperationId);
+                            var removedOriginal = await db.Set<V8NamespaceFileTombstoneRecord>().AsNoTracking().SingleAsync(r => r.FileId == oldEntry.FileScope.File.FileId);
+                            Assert.NotNull(editorReceipt.ReplacementSignature);
+                            Assert.Equal(editorReceipt.OperationId, removedOriginal.ReplacementMoveOperationId);
+                            Assert.Equal(editorReceipt.CatalogRevision - 1, removedOriginal.CatalogRevision);
+                        }
+                        if (native) Console.WriteLine("V8_REPLACE_NATIVE_EDITOR_G1_TEMP_OVER_G1");
+                        else Console.WriteLine("V8_REPLACE_MANAGED_EDITOR_G1_TEMP_OVER_G1");
                     }
                     async Task DirectoryScenarios(V8FuseNamedProjection? projection, string? mount)
                     {
@@ -2098,6 +2271,7 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                                     if (hierarchyMoves) await MoveScenarios(projection, mount);
                                     if (hierarchyUnlinks) await UnlinkScenarios(projection, mount);
                                     if (hierarchyDirectories) await DirectoryScenarios(projection, mount);
+                                    if (hierarchyReplace) await ReplaceScenarios(projection, mount);
                                     if (native)
                                     {
                                         if (!hierarchyDirectories)
@@ -2115,7 +2289,7 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                             }, knownLengthCommunication: phrase, allowBoundedRandomReplacement: true,
                             allowPrivateDifferentialReplacement: true, allowVolumeDifferentialReplacement: true,
                             allowRootMkdir: true, allowNestedMkdir: true, allowNestedFileCreate: true, requireKernel: native,
-                            allowFileMove: hierarchyMoves, allowFileUnlink: hierarchyUnlinks, allowDirectoryMutation: hierarchyDirectories);
+                            allowFileMove: hierarchyMoves || hierarchyReplace, allowFileUnlink: hierarchyUnlinks || hierarchyReplace, allowDirectoryMutation: hierarchyDirectories, allowFileReplace: hierarchyReplace);
                     }
                     else
                     {
@@ -2154,9 +2328,10 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                         if (hierarchyMoves) await MoveScenarios(null, null);
                         if (hierarchyUnlinks) await UnlinkScenarios(null, null);
                         if (hierarchyDirectories) await DirectoryScenarios(null, null);
+                        if (hierarchyReplace) await ReplaceScenarios(null, null);
                     }
                     var final = await Listing();
-                    Assert.Equal(hierarchyDirectories ? 25 : hierarchyUnlinks ? 29 : hierarchyMoves ? 21 : 12, final.CatalogRevision);
+                    Assert.Equal(hierarchyReplace ? 18 : hierarchyDirectories ? 25 : hierarchyUnlinks ? 29 : hierarchyMoves ? 21 : 12, final.CatalogRevision);
                     Assert.Equal(expectedDirectories.Order(), final.Entries.Where(e => e.FileScope is null).Select(e => e.RelativePath).Order());
                     foreach (var (name, expected) in expectedFiles)
                     {
@@ -2175,7 +2350,7 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                 .UseSqlite($"Data Source={Path.Combine(prior, V8QuiescedLocalPair.DatabaseFile)};Mode=ReadOnly;Pooling=False").Options))
                 Assert.Equal(before, await V8PairedSnapshotVerifier.VerifySignedNamespaceAsync(old,
                     new LocalStorageProvider(Path.Combine(prior, V8QuiescedLocalPair.ObjectsDirectory)), new(deployment, volume, 1, 1), ownerPin, login.Token));
-            long finalCut = hierarchyDirectories ? 25 : hierarchyUnlinks ? 29 : hierarchyMoves ? 21 : 12;
+            long finalCut = hierarchyReplace ? 18 : hierarchyDirectories ? 25 : hierarchyUnlinks ? 29 : hierarchyMoves ? 21 : 12;
             var report = await CaptureStoppedPairAsync(pair, finalCut);
             Assert.Equal(report, await V8QuiescedLocalPair.CopyAsync(Path.Combine(pair, V8QuiescedLocalPair.DatabaseFile),
                 Path.Combine(pair, V8QuiescedLocalPair.ObjectsDirectory), work, new(deployment, volume, 1, finalCut), ownerPin, login.Token));
@@ -2208,7 +2383,7 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                     byte[] hash = SHA256.HashData(expected.Data);
                     Assert.Equal(hash, await HashReader(ar));
                     Assert.Equal(hash, await HashReader(br));
-                    Console.WriteLine($"V8_{(hierarchyDirectories ? "DIRECTORY" : hierarchyUnlinks ? "UNLINK" : hierarchyMoves ? "MOVES" : "HIERARCHY")}_INDEPENDENT_OWNER_RECIPIENT_SHA {Convert.ToHexString(hash)} BYTES={expected.Data.Length} G{expected.Scope.ContentGeneration}");
+                    Console.WriteLine($"V8_{(hierarchyReplace ? "REPLACE" : hierarchyDirectories ? "DIRECTORY" : hierarchyUnlinks ? "UNLINK" : hierarchyMoves ? "MOVES" : "HIERARCHY")}_INDEPENDENT_OWNER_RECIPIENT_SHA {Convert.ToHexString(hash)} BYTES={expected.Data.Length} G{expected.Scope.ContentGeneration}");
                 }
                 foreach (var deleted in deletedFiles)
                 {
@@ -2223,6 +2398,7 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                 }
                 if (hierarchyUnlinks)
                     Console.WriteLine("V8_UNLINK_INDEPENDENT_OWNER_RECEIVER_HIDDEN_3_PINNED_DENIED_6");
+                if (hierarchyReplace) Console.WriteLine("V8_REPLACE_INDEPENDENT_TWO_DESTINATIONS_HIDDEN_OWNER_RECEIVER_DENIED");
                 if (native)
                     await WithNativeMountAsync(owned, ownerSession, restoredVolume, ownerEnrollment.Card, filename, volumePass, login.Token,
                         (projection, mount, _) => RunKernelAsync(mount, () => LinuxE2eeFuseMountHost.RunV8OwnerForeground(projection), async () =>
@@ -2232,7 +2408,7 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                                 using (var reader = File.OpenRead(Path.Combine(mount, name))) Assert.Equal(SHA256.HashData(expected.Data), SHA256.HashData(reader));
                                 await WaitNoHandlesAsync(() => projection.HasActiveHandle);
                             }
-                            Console.WriteLine(hierarchyDirectories ? "V8_DIRECTORY_NATIVE_INDEPENDENT_READONLY_FOUR_SHA" : hierarchyUnlinks ? "V8_UNLINK_NATIVE_INDEPENDENT_READONLY_THREE_SHA" : hierarchyMoves
+                            Console.WriteLine(hierarchyReplace ? "V8_REPLACE_NATIVE_INDEPENDENT_READONLY_TWO_SHA" : hierarchyDirectories ? "V8_DIRECTORY_NATIVE_INDEPENDENT_READONLY_FOUR_SHA" : hierarchyUnlinks ? "V8_UNLINK_NATIVE_INDEPENDENT_READONLY_THREE_SHA" : hierarchyMoves
                                 ? "V8_MOVES_NATIVE_INDEPENDENT_READONLY_THREE_SHA" : "V8_HIERARCHY_NATIVE_INDEPENDENT_READONLY_THREE_SHA");
                         }), readOnly: true);
             }
@@ -3203,7 +3379,7 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
         WebApplication BuildHttps(V8PinnedReadScope? namedTarget = null, bool enableSecondNamedReplacement = false,
             V8SequentialWriterDrain? writerDrain = null, IStorageProvider? sequentialObjects = null,
             string? restoredDatabase = null, IStorageProvider? restoredReadObjects = null,
-            bool enableBoundedNamedHistory = false, bool volumeDifferential = false, bool volumeBootstrap = false, bool nestedHierarchy = false, bool fileMoves = false, bool fileUnlinks = false, bool directoryMutations = false)
+            bool enableBoundedNamedHistory = false, bool volumeDifferential = false, bool volumeBootstrap = false, bool nestedHierarchy = false, bool fileMoves = false, bool fileUnlinks = false, bool directoryMutations = false, bool fileReplacements = false)
         {
             bool restoredReadOnly = restoredDatabase is not null;
             if (restoredReadOnly != (restoredReadObjects is not null) || restoredReadOnly && (namedTarget is not null || volumeDifferential || volumeBootstrap || nestedHierarchy))
@@ -3292,6 +3468,7 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                 app.MapV8NamespaceRenames(deployment, sharedDrain);
                 if (fileMoves) app.MapV8NamespaceFileMoves(deployment, sharedDrain);
                 if (fileUnlinks) app.MapV8NamespaceFileUnlinks(deployment, sharedDrain);
+                if (fileReplacements) app.MapV8NamespaceFileReplacements(deployment, sharedDrain);
                 if (directoryMutations) app.MapV8DirectoryMutations(deployment, sharedDrain);
                 app.MapV8NamespaceUnlinks(deployment, sharedDrain);
             }

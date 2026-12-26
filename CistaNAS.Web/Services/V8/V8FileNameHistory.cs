@@ -47,6 +47,8 @@ internal static class V8FileNameHistory
                 || row.OperationId != next.OperationId || !operations.Add(row.OperationId)
                 || row.NodeRevision != i + 2 || next.NodeRevision != i + 2
                 || row.ObservedContentGeneration != next.ContentGeneration
+                || next.IsReplacement != (row.ReplacementSignature is not null)
+                || row.ReplacementSignature is not null && row.ReplacementSignature.Length != 3309
                 || row.ObservedContentGeneration < 1 || row.ObservedContentGeneration > contentGeneration
                 || row.CatalogRevision <= row.ObservedContentGeneration || row.CatalogRevision > catalogRevision
                 || row.CatalogRevision >= lastRenameCatalog

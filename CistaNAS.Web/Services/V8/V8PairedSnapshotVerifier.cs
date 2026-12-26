@@ -182,6 +182,9 @@ internal static class V8PairedSnapshotVerifier
                 || r.ObservedContentGeneration is < 1 or > MaxReceipts || r.OperationId == Guid.Empty
                 || !revisions.Add(r.CatalogRevision) || !terminalNodes.Add(r.NodeId)))
                 throw new SnapshotRejection("V8 snapshot contains unsupported terminal unlink coordinates.");
+            if (!V8FileReplacementHistory.Verify(rows, terminal, expected.DeploymentId, expected.VolumeId,
+                    expected.KeyEpoch, card))
+                throw new SnapshotRejection("V8 snapshot contains an incomplete or mismatched compound filename replacement.");
             foreach (var row in terminal)
                 if (!removed.TryAdd(row.FileId, row))
                     throw new SnapshotRejection("V8 snapshot has conflicting unlink receipts.");

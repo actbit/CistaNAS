@@ -37,7 +37,8 @@ internal static class V8SequentialNamedLineage
                 && t.KeyEpoch == file.KeyEpoch, ct);
             if (tombstone is null || tombstone.ObservedContentGeneration != unlinkGeneration) return null;
             var terminalHistory = await V8FileNameHistory.ReadAsync(db, file.DeploymentId, file.VolumeId, tombstone.NodeId, ct);
-            if (V8RootUnlinkVisibility.VerifyOriginal(tombstone, card, terminalHistory, out _) is not { } terminal
+            if (!await V8FileReplacementHistory.VerifyForFileAsync(db, file.DeploymentId, file.VolumeId, file.KeyEpoch, card, terminalHistory, tombstone, ct)
+                || V8RootUnlinkVisibility.VerifyOriginal(tombstone, card, terminalHistory, out _) is not { } terminal
                 || terminal.Mutation.OperationId != initial.SaveId || terminal.Mutation.ContentGeneration != initial.Generation
                 || !CryptographicOperations.FixedTimeEquals(initial.Sha256, V8AtomicNamedCreate.Digest(terminal))
                 || !await db.Set<V8SaveOperationReceipt>().AsNoTracking().AnyAsync(r =>
@@ -51,6 +52,7 @@ internal static class V8SequentialNamedLineage
             || V8AtomicNamedCreate.Unpack(row, card.UserId) is not { } current)
             return null;
         var history = await V8FileNameHistory.ReadAsync(db, file.DeploymentId, file.VolumeId, row.NodeId, ct);
+        if (!await V8FileReplacementHistory.VerifyForFileAsync(db, file.DeploymentId, file.VolumeId, file.KeyEpoch, card, history, null, ct)) return null;
         V8AuthenticatedNamespaceRecord original;
         if (row.NodeRevision == 1 && history.Length == 0) original = current;
         else if (allowFirstRenameAtGeneration is long generation && history.Length > 0)
