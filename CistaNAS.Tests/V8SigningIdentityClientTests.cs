@@ -113,6 +113,10 @@ public sealed class V8SigningIdentityClientTests
         Assert.True(client.IsVerifiedNormalReadOnlySession);
         var session = client.BindOwnerVolumes(own, Deployment, new V8SlotSignerPin(UserId, enrollment.Card.Fingerprint));
         await client.ConfirmNormalReadModeAsync(session);
+        Assert.False(client.IsNumericLoopbackSession);
+        Assert.False(await client.IsOwnerFileReplaceAvailableAsync(session, CancellationToken.None));
+        await Assert.ThrowsAsync<ArgumentException>(() => client.ReplaceVerifiedOwnerFileNameAsync(session, null!,
+            enrollment.Card, CancellationToken.None));
         await Assert.ThrowsAsync<NotSupportedException>(() => client.PutOwnAsync(own, enrollment));
         Assert.Throws<NotSupportedException>(() => client.PrepareOwnerVolume(session, Guid.NewGuid(), "volume passphrase"u8));
         Assert.Equal(2, handler.Calls);
@@ -168,7 +172,9 @@ public sealed class V8SigningIdentityClientTests
             var response = request.Method == HttpMethod.Get
                 ? new HttpResponseMessage(HttpStatusCode.OK) { Content = JsonContent.Create(new { deploymentId = Deployment, userId = UserId, enrollment }) }
                 : new HttpResponseMessage(HttpStatusCode.NoContent);
-            if (request.Method == HttpMethod.Head) response.Headers.Add("X-CistaNAS-V8-Owner-Capability", "owner-volumes-v1");
+            if (request.Method == HttpMethod.Head && request.RequestUri!.AbsolutePath.EndsWith("/file-replace-capability", StringComparison.Ordinal))
+                response.Headers.Add("X-CistaNAS-V8-Replace-Capability", "owner-file-replace-v1");
+            else if (request.Method == HttpMethod.Head) response.Headers.Add("X-CistaNAS-V8-Owner-Capability", "owner-volumes-v1");
             else Assert.Equal(HttpMethod.Get, request.Method);
             response.Headers.CacheControl = new() { NoStore = true };
             response.Headers.Add("X-CistaNAS-V8-Owner-Mode", mode);
@@ -184,11 +190,12 @@ public sealed class V8SigningIdentityClientTests
         await client.ConfirmNormalResolvedWriterModeAsync(bound);
         Assert.False(await client.IsPrivateVolumeDifferentialAvailableAsync(bound, Guid.NewGuid()));
         await Assert.ThrowsAsync<NotSupportedException>(() => client.PutOwnAsync(own, enrollment));
-        Assert.Equal(2, handler.Calls);
+        Assert.True(await client.IsOwnerFileReplaceAvailableAsync(bound, CancellationToken.None));
+        Assert.Equal(4, handler.Calls);
         mode = "verified-normal-local-writer-v1";
         await Assert.ThrowsAsync<InvalidDataException>(() => client.ConfirmNormalResolvedWriterModeAsync(bound));
         await Assert.ThrowsAsync<InvalidDataException>(() => client.GetOwnAsync());
-        Assert.Equal(3, handler.Calls);
+        Assert.Equal(5, handler.Calls);
     }
 
     [Theory]

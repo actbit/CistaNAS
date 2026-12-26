@@ -66,7 +66,7 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                 Click(view, "Verify");
                 return view;
             });
-            await WaitAsync(() => window.FindControl<ListBox>("VolumeIds")!.ItemsSource?.Cast<object>()
+            await WaitAsync("owner volume list", () => window.FindControl<ListBox>("VolumeIds")!.ItemsSource?.Cast<object>()
                 .Contains(fixture.VolumeId) == true);
             string local = Path.Combine(mount.FullName, fixture.RelativePath);
             for (int iteration = 0; iteration < 2; iteration++)
@@ -87,7 +87,7 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                     Assert.True(string.IsNullOrEmpty(password.Text));
                     Assert.True(string.IsNullOrEmpty(communication.Text));
                 });
-                await WaitAsync(() => window.FindControl<TextBlock>("Status")!.Text == "読み書きでマウントしました。");
+                await WaitAsync($"native writable attach {iteration}", () => window.FindControl<TextBlock>("Status")!.Text == "読み書きでマウントしました。");
                 Assert.Equal(0, await MountpointAsync(mount.FullName));
                 if (iteration == 0)
                 {
@@ -105,13 +105,13 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                 if (iteration == 0)
                 {
                     await Dispatcher.UIThread.InvokeAsync(() => Click(window, "UnmountLinux"));
-                    await WaitAsync(() => window.FindControl<TextBlock>("Status")!.Text == "読み書きマウントを解除しました。"
+                    await WaitAsync("explicit detach", () => window.FindControl<TextBlock>("Status")!.Text == "読み書きマウントを解除しました。"
                         && window.FindControl<Button>("MountLinux")!.IsEffectivelyEnabled);
                 }
                 else
                 {
                     login.Cancel();
-                    await WaitAsync(() => !window.IsVisible);
+                    await WaitAsync("logout window close", () => !window.IsVisible);
                 }
                 while (await MountpointAsync(mount.FullName) != 32) await Task.Delay(25, fixture.Stop);
                 Console.WriteLine($"V8_NORMAL_GUI_NATIVE_G4_DETACHED {iteration}");
@@ -133,11 +133,27 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
             finally { uiDone.Cancel(); }
         }
 
-        async Task WaitAsync(Func<bool> predicate)
+        async Task WaitAsync(string step, Func<bool> predicate)
         {
             using var limit = CancellationTokenSource.CreateLinkedTokenSource(fixture.Stop);
             limit.CancelAfter(TimeSpan.FromMinutes(2));
-            while (!await Dispatcher.UIThread.InvokeAsync(predicate)) await Task.Delay(25, limit.Token);
+            try
+            {
+                while (!await Dispatcher.UIThread.InvokeAsync(predicate))
+                {
+                    string? mountStatus = await Dispatcher.UIThread.InvokeAsync(() =>
+                        window?.FindControl<TextBlock>("Status")?.Text);
+                    if (mountStatus?.StartsWith("マウントまたは解除を確認できません。", StringComparison.Ordinal) == true)
+                        throw new IOException($"GUI {step} failed: {mountStatus}");
+                    await Task.Delay(25, limit.Token);
+                }
+            }
+            catch (OperationCanceledException) when (!fixture.Stop.IsCancellationRequested)
+            {
+                // Only the generated fixture's public UI status, never password text.
+                string? status = await Dispatcher.UIThread.InvokeAsync(() => window?.FindControl<TextBlock>("Status")?.Text);
+                throw new TimeoutException($"GUI {step} did not complete: {status}");
+            }
         }
         static void Click(Window view, string name)
         {
