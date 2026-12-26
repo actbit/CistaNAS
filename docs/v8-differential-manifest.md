@@ -416,3 +416,21 @@ read-only remount. Storage tests exercise the depth-16 boundary and a
 signed cyclic catalog rejection. This does not implement general rename,
 move, directory deletion, concurrent mutable handles, capacity release
 or normal Program activation.
+
+### Separate an abandoned known-length write from a restorable pair
+
+Declaring a known length can start the sequential HTTP begin before an
+explicit fsync. Closing without fsync prevents publication, but it does
+not guarantee the server never admitted the save: cancellation and the
+durable begin may race. An acknowledged incomplete reservation remains
+charged. A later save can complete without erasing it, and the default
+two-reservation policy must refuse a third. A paired verifier must refuse
+an incomplete, unterminated reservation rather than treating it as free.
+
+The native qualification separates these cases: the ordinary two-file
+restore fixture requires two complete distinct roots; a separate native
+fixture deliberately waits for a durable begin, closes without fsync,
+checks the unchanged G1, completes a different save, checks the third
+begin is refused, and verifies that the incomplete pair cannot certify.
+The previous independent G1 pair remains verifiable. No quota exception
+or automatic abandonment credit is introduced.
