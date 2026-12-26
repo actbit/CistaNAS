@@ -406,7 +406,7 @@ internal sealed class V8DeltaCommittedStore(AppDbContext db, IStorageProvider st
         var file = expected.File;
         var card = await V8SequentialNamedLineage.ReadOwnerCardAsync(db, file.DeploymentId, pin.UserId, ct);
         if (card is null || !V8ContactIdentity.TryConfirmPin(card, file.DeploymentId, pin.UserId, pin.Fingerprint, out _)
-            || await V8SequentialNamedLineage.VerifyInitialAsync(db, file, initial, card, ct) is null
+            || await V8SequentialNamedLineage.VerifyInitialAsync(db, file, initial, card, ct, allowFirstRenameAtGeneration: generation) is null
             || !await V8SequentialNamedLineage.VerifyRetainedThroughAsync(db, file, initial, pin.UserId, 2, ct))
             return null;
         // Reconstruct and verify each committed step, not merely the last

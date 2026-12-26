@@ -154,7 +154,7 @@ internal sealed class V8NamespaceReadService(AppDbContext db, IStorageProvider s
                 return null;
             if (V8DeltaMarker.TryRead(initial.ObjectManifest, out _, out long deltaGeneration, out _))
             {
-                if (historyOwner is null || record.Mutation.NodeRevision != 1 || deltaGeneration != generation)
+                if (historyOwner is null || deltaGeneration != generation)
                     return null;
                 V8DeltaCommitted? delta;
                 if (receiverSlot is { } deltaSlot)
@@ -167,7 +167,8 @@ internal sealed class V8NamespaceReadService(AppDbContext db, IStorageProvider s
                     delta = await V8DeltaCommittedStore.ReadNamedOwnInSnapshotAsync(db,
                         new(scope, generation), volumeScope.OwnerId, ct);
                 if (delta is null) return null;
-                entries.Add(new(record, delta.Intent.OwnerProof, delta.Intent.EncryptedMetadata));
+                entries.Add(new(record, delta.Intent.OwnerProof, delta.Intent.EncryptedMetadata,
+                    ReferenceEquals(initialName, record) ? null : initialName));
                 continue;
             }
             if (V8SequentialMarker.IsNamed(initial.ObjectManifest))

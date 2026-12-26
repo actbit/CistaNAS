@@ -83,13 +83,32 @@ internal sealed class V8RootNoReplaceRenameStore(AppDbContext db)
             return V8DescriptorWriteResult.Conflict;
 
         var scope = new V8FileDekContext(deployment, volume, file, epoch);
-        var descriptor = await files.ReadCommittedOwnAsync(scope, owner, after.ContentGeneration, ct);
-        var initial = descriptor?.Manifest;
-        if (descriptor is not { HasAtomicOwnerProof: true }
-            || initial is null || initial.InitialNameSaveId != before.OperationId || initial.InitialNameGeneration != 1
-            || initial.NamedCreateSha256 is not { Length: 32 } original
-            || !CryptographicOperations.FixedTimeEquals(original, V8AtomicNamedCreate.Digest(previous))
-            || !await db.Set<V8SaveOperationReceipt>().AsNoTracking().AnyAsync(r =>
+        // Do not mutate the name while a differential transfer is admitted
+        // and not yet published. The same catalog authority lock fences both.
+        if (await db.Set<V8DeltaAdmissionRecord>().AsNoTracking().AnyAsync(r =>
+            r.DeploymentId == deployment && r.VolumeId == volume && r.FileId == file && !r.Committed, ct))
+            return V8DescriptorWriteResult.Conflict;
+        var canonical = await db.Set<V8FileDescriptorRecord>().AsNoTracking().SingleOrDefaultAsync(r =>
+            r.DeploymentId == deployment && r.VolumeId == volume && r.FileId == file && r.KeyEpoch == epoch
+            && r.Generation == after.ContentGeneration, ct);
+        bool validInitial;
+        if (canonical is not null && V8DeltaMarker.TryRead(canonical.ObjectManifest, out _, out _, out _))
+        {
+            validInitial = V8InitialNameLineage.TryRead(canonical, out var lineage) && lineage is not null
+                && lineage.SaveId == before.OperationId && lineage.Generation == 1
+                && CryptographicOperations.FixedTimeEquals(lineage.Sha256, V8AtomicNamedCreate.Digest(previous))
+                && await V8DeltaCommittedStore.ValidateCommittedAsync(db, canonical, new(scope, after.ContentGeneration), pin, ct) is not null;
+        }
+        else
+        {
+            var descriptor = await files.ReadCommittedOwnAsync(scope, owner, after.ContentGeneration, ct);
+            var initial = descriptor?.Manifest;
+            validInitial = descriptor is { HasAtomicOwnerProof: true } && initial is not null
+                && initial.InitialNameSaveId == before.OperationId && initial.InitialNameGeneration == 1
+                && initial.NamedCreateSha256 is { Length: 32 } original
+                && CryptographicOperations.FixedTimeEquals(original, V8AtomicNamedCreate.Digest(previous));
+        }
+        if (!validInitial || !await db.Set<V8SaveOperationReceipt>().AsNoTracking().AnyAsync(r =>
                 r.DeploymentId == deployment && r.VolumeId == volume && r.FileId == file && r.KeyEpoch == epoch
                 && r.OwnerId == owner && r.SaveId == before.OperationId && r.CompletedGeneration == 1
                 && r.ExpectedGeneration == 0, ct))
