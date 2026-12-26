@@ -16,20 +16,25 @@ internal sealed record V8SequentialWriteLimits
     internal long MaxPlainLength { get; }
     internal long MaxRetainedCiphertextBytes { get; }
     internal int MaxInitialNamedRoots { get; }
+    internal int MaxStreamedInitialRoots { get; }
+    internal const int MaxSupportedStreamedInitialRoots = MaxSupportedInitialNamedRoots / 2;
     internal const int MaxSupportedInitialNamedRoots = V8NamespaceProjection.MaxEntries;
     internal const long MaxSupportedRetainedCiphertextBytes = 4 * V8SequentialSavePreparation.MaxSupportedReservedBytes;
     internal static V8SequentialWriteLimits Default { get; } = new(V8SequentialSavePreparation.MaxPlainLength,
         V8SequentialStagingService.MaxReservedBytesPerVolume);
-    internal V8SequentialWriteLimits(long maxPlainLength, long maxRetainedCiphertextBytes, int maxInitialNamedRoots = 2)
+    internal V8SequentialWriteLimits(long maxPlainLength, long maxRetainedCiphertextBytes, int maxInitialNamedRoots = 2, int maxStreamedInitialRoots = 1)
     {
         if (maxPlainLength is <= 0 or > V8SequentialSavePreparation.MaxSupportedPlainLength
             || maxRetainedCiphertextBytes < E2eeCrypto.ComputeEncryptedLength(maxPlainLength, V8SequentialSavePreparation.PlainChunkLimit)
             || maxRetainedCiphertextBytes > MaxSupportedRetainedCiphertextBytes
-            || maxInitialNamedRoots is < 2 or > MaxSupportedInitialNamedRoots)
+            || maxInitialNamedRoots is < 2 or > MaxSupportedInitialNamedRoots
+            || maxStreamedInitialRoots is < 1 or > MaxSupportedStreamedInitialRoots
+            || maxStreamedInitialRoots > 1 && maxInitialNamedRoots != 2)
             throw new ArgumentOutOfRangeException(nameof(maxPlainLength), "Invalid explicit sequential admission limits.");
         MaxPlainLength = maxPlainLength;
         MaxRetainedCiphertextBytes = maxRetainedCiphertextBytes;
         MaxInitialNamedRoots = maxInitialNamedRoots;
+        MaxStreamedInitialRoots = maxStreamedInitialRoots;
     }
 }
 
@@ -97,13 +102,16 @@ internal sealed class V8SequentialStagingService(AppDbContext db, IStorageProvid
             throw new InvalidDataException("The retained sequential charge is inconsistent with durable geometry.");
         int charged = chargedRows.Length;
         long chargedBytes = chargedRows.Sum(r => r.ReservedCiphertextBytes);
-        // Initial streaming is a separate explicit policy, with one reserved
-        // new file in this first increment. Neither the old initial unnamed
-        // staging nor later replacement quotas can consume this new anchor.
+        // The explicit streamed-root policy is separate from the older inline
+        // bootstrap quota. Only completed authenticated roots may coexist.
+        // While any signed initial name is pending, other starts remain fenced.
         if (request.InitialName is { } initialName)
         {
             if (!enableNamedInitial || enableNamedInitialContinuation || enableSecondNamedReplacement || enableBoundedNamedHistory
-                || Policy.MaxInitialNamedRoots != MaxReservationsPerVolume || credit is not null || charged != 0
+                || Policy.MaxInitialNamedRoots != MaxReservationsPerVolume || credit is not null
+                || chargedRows.Any(r => r.FileId == bounded.File.FileId)
+                || chargedRows.Select(r => r.FileId).Distinct().Count() >= Policy.MaxStreamedInitialRoots
+                || !await V8RetainedInitialStreamProof.VerifyCompletedStreamedRootsAsync(db, bounded.File, owner, chargedRows, ct)
                 || await V8SequentialInitialNameBinding.HasPendingOrdinaryAsync(db, bounded.File.DeploymentId, bounded.File.VolumeId, ct)
                 || await db.Set<V8SaveOperationReceipt>().AsNoTracking().AnyAsync(r =>
                     r.DeploymentId == bounded.File.DeploymentId && r.VolumeId == bounded.File.VolumeId && r.CompletedGeneration == null, ct)
@@ -115,7 +123,10 @@ internal sealed class V8SequentialStagingService(AppDbContext db, IStorageProvid
         {
             if (!enableNamedInitialContinuation || enableNamedInitial || enableSecondNamedReplacement || enableBoundedNamedHistory
                 || Policy.MaxInitialNamedRoots != MaxReservationsPerVolume || credit is not null || request.PreviousGeneration != 1
-                || chargedRows.Length != 1 || chargedRows[0].FileId != bounded.File.FileId || chargedRows[0].ExpectedGeneration != 0
+                || chargedRows.Count(r => r.FileId == bounded.File.FileId) != 1
+                || !chargedRows.Any(r => r.FileId == bounded.File.FileId && r.ExpectedGeneration == 0 && r.InitialAuthenticatedName != null)
+                || chargedRows.Select(r => r.FileId).Distinct().Count() > Policy.MaxStreamedInitialRoots
+                || !await V8RetainedInitialStreamProof.VerifyCompletedStreamedRootsAsync(db, bounded.File, owner, chargedRows, ct)
                 || await V8SequentialCommittedReadService.ReadNamedUnderSnapshotAsync(db, new(bounded.File, 1), owner, ct)
                     is not { Reservation.InitialName: not null } initial)
                 throw new InvalidDataException("The initial-stream lineage requires the exact explicitly enabled G2 continuation.");
@@ -166,6 +177,12 @@ internal sealed class V8SequentialStagingService(AppDbContext db, IStorageProvid
             // separate. Never combine credit with extended retained history.
             if (charged >= MaxReservationsPerVolume || chargedBytes > Policy.MaxRetainedCiphertextBytes - bounded.Reserved)
                 throw new InvalidDataException("The retained sequential reservation quota is exhausted.");
+        }
+        else if (request.InitialName is not null || enableNamedInitialContinuation)
+        {
+            if (charged >= 2 * Policy.MaxStreamedInitialRoots
+                || chargedBytes > Policy.MaxRetainedCiphertextBytes - bounded.Reserved)
+                throw new InvalidDataException("The retained streamed initial-root quota is exhausted.");
         }
         else if (Policy.MaxInitialNamedRoots > MaxReservationsPerVolume)
         {

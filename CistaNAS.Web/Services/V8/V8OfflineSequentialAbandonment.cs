@@ -459,26 +459,12 @@ internal static class V8OfflineSequentialAbandonment
                 || receipt.CompletedGeneration != row.ExpectedGeneration + 1)
                 return false;
         }
-        // New initial stream anchors are only certifiable as the exact single
-        // completed G1 in this first increment. Never use the stopped credit or
-        // older replacement quota to treat their capacity as reusable.
+        // The streamed-root allowance groups complete signed lineages by
+        // exact file, rather than conflating different roots' G1/G2 rows.
+        // No admission-only credit or unrelated sequential lineage can mix.
         if (rows.Any(r => r.InitialAuthenticatedName is not null))
-        {
-            if (rows.Count is < 1 or > 2 || credits != 0 || rows[0].InitialAuthenticatedName is null
-                || rows[0].ExpectedGeneration != 0 || rows.Any(r => r.ReadyCommitSha256 is not { Length: 32 }
-                    || r.AbandonedCatalogRevision is not null || r.FileId != rows[0].FileId)) return false;
-            var row = rows[0];
-            if (rows.Count == 1 && row.InitialCommittedCompact is not null || rows.Count == 2 &&
-                (rows[1].InitialAuthenticatedName is not null || rows[1].InitialCommittedCompact is not null
-                    || rows[1].ExpectedGeneration != 1 || row.InitialCommittedCompact is not { Length: > 0 and <= 131072 })) return false;
-            var initialCurrent = await db.Set<V8FileDescriptorRecord>().AsNoTracking().SingleOrDefaultAsync(r =>
-                r.DeploymentId == expected.DeploymentId && r.VolumeId == expected.VolumeId && r.FileId == row.FileId
-                && r.KeyEpoch == expected.KeyEpoch, ct);
-            return initialCurrent is not null && (rows.Count == 1
-                ? initialCurrent.Generation == 1 && V8SequentialMarker.IsNamedInitial(initialCurrent.ObjectManifest)
-                : initialCurrent.Generation == 2 && V8SequentialMarker.IsNamedContinuation(initialCurrent.ObjectManifest)
-                    || initialCurrent.Generation >= 3 && V8DeltaMarker.HasRetainedInitial(initialCurrent.ObjectManifest));
-        }
+            return credits == 0 && await V8RetainedInitialStreamProof.VerifyCompletedStreamedRootsAsync(db,
+                new(expected.DeploymentId, expected.VolumeId, Guid.Empty, expected.KeyEpoch), owner, rows, ct);
         if (credits != 0) return rows.Count <= 3 && rows.Count - credits <= 2;
         if (rows.Count <= 2) return true;
         if (rows.All(r => r.ExpectedGeneration == 1) && rows.Select(r => r.FileId).Distinct().Count() == rows.Count)
