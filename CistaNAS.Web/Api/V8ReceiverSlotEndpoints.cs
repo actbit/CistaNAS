@@ -14,14 +14,14 @@ internal static class V8ReceiverSlotEndpoints
     private const string Route = "/api/v8/receiver-slots";
     private const int PageSize = 25;
 
-    internal static void MapV8ReceiverSlots(this IEndpointRouteBuilder app, Guid deploymentId, V8SequentialWriterDrain? writerDrain = null)
+    internal static void MapV8ReceiverSlots(this IEndpointRouteBuilder app, Guid deploymentId, V8SequentialWriterDrain? writerDrain = null, bool readOnly = false)
     {
         var routes = app.MapGroup(Route)
             .RequireAuthorization(new AuthorizeAttribute { AuthenticationSchemes = JwtBearerDefaults.AuthenticationScheme })
             .RequireRateLimiting("api");
-        V8OwnerWriteLifecycle.GuardMutations(routes, V8OwnerWriteLifecycle.Bind(app, writerDrain));
+        if (!readOnly) V8OwnerWriteLifecycle.GuardMutations(routes, V8OwnerWriteLifecycle.Bind(app, writerDrain));
 
-        routes.MapPost("", async (V8ReceiverSlotRegistration? request, UserManager<ApplicationUser> accounts,
+        if (!readOnly) routes.MapPost("", async (V8ReceiverSlotRegistration? request, UserManager<ApplicationUser> accounts,
             V8SigningIdentityRegistry identities, V8VolumeSlotRegistry slots, HttpContext ctx) =>
         {
             ctx.Response.Headers.CacheControl = "no-store";

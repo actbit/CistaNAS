@@ -19,25 +19,28 @@ internal static class V8LinuxPackagedReadOnlySession
         Guid deployment, Guid volumeId, V8SlotSignerPin pinnedOwner,
         Func<CancellationToken, ValueTask<byte[]>> promptVolumePassword, CancellationToken loginLifetime,
         Func<CancellationToken, Task> mounted, CancellationToken stop = default,
-        Action? attachedObservation = null)
+        Action? attachedObservation = null, bool useNormalReadOnly = false)
     {
         if (!OperatingSystem.IsLinux() || RuntimeInformation.ProcessArchitecture != Architecture.X64
             || !loginLifetime.CanBeCanceled)
             throw new PlatformNotSupportedException("Packaged V8 managed mount requires Linux-x64 and a live login.");
-        V8LoopbackOwnerFuseMount.ValidateOrigin(exactLocalOrigin, useLoopbackHostname: true);
+        if (useNormalReadOnly) V8LoopbackOwnerFuseMount.ValidateNormalReadOrigin(exactLocalOrigin);
+        else V8LoopbackOwnerFuseMount.ValidateOrigin(exactLocalOrigin, useLoopbackHostname: true);
         using var lifetime = CancellationTokenSource.CreateLinkedTokenSource(loginLifetime, stop);
         lifetime.Token.ThrowIfCancellationRequested();
         string bridge = PackagedBridgePath;
         var artifact = new FileInfo(bridge);
         if (!artifact.Exists || artifact.LinkTarget is not null)
             throw new PlatformNotSupportedException("Qualified packaged libfuse 3.14 bridge is unavailable.");
-        // Own the transport here; no caller-supplied handler or remote-capable client.
+        // Own the transport here; normal read-only uses ordinary TLS, private mode remains loopback-only.
         // TLS continues to validate localhost using the platform's existing trust.
         using var client = new CistaNasV8SigningIdentityClient(exactLocalOrigin, accessToken,
-            V8LoopbackOwnerFuseMount.CreateLoopbackHostnameHandler(exactLocalOrigin));
+            useNormalReadOnly ? new HttpClientHandler { AllowAutoRedirect = false, UseCookies = false, UseProxy = false }
+                : V8LoopbackOwnerFuseMount.CreateLoopbackHostnameHandler(exactLocalOrigin));
         var own = await client.GetOwnAsync(lifetime.Token).ConfigureAwait(false)
             ?? throw new NotSupportedException("V8 owner signing identity is unavailable.");
         var owner = client.BindOwnerVolumes(own, deployment, pinnedOwner);
+        if (useNormalReadOnly) await client.ConfirmNormalReadModeAsync(owner, lifetime.Token);
         var card = own.Enrollment?.Card ?? throw new NotSupportedException("V8 owner signing identity is unenrolled.");
         var volume = await client.ReadOwnOwnerVolumeAsync(owner, volumeId, lifetime.Token).ConfigureAwait(false)
             ?? throw new NotSupportedException("The selected V8 owner volume is unavailable.");

@@ -84,8 +84,11 @@ if (canonicalServing)
     ServerVolumeCanonicalOperatorCommand.ValidateServingConfiguration(cista);
 }
 
-// This distinct profile has no legacy data lifecycle, hosted writers or mutation routes.
-await using var pairedOwner = await V8DedicatedOwnerPair.TryPrepareAsync(builder.Configuration, cista);
+// Explicit normal read serving verifies two existing independent pairs before
+// starting the normal listener. Neither read profile starts legacy data writers.
+await using var normalRead = await V8NormalReadAdmission.TryPrepareAsync(builder.Configuration, cista);
+await using var pairedOwner = normalRead is null
+    ? await V8DedicatedOwnerPair.TryPrepareAsync(builder.Configuration, cista) : null;
 if (pairedOwner is not null)
 {
     builder.WebHost.ConfigureKestrel(k => k.Listen(IPAddress.Loopback, pairedOwner.Port,
@@ -223,7 +226,7 @@ builder.Services.AddAuthorization(options =>
 });
 
 // 認可ハンドラ — VolumeService（Singleton）に依存するため Singleton 登録
-if (pairedOwner is null)
+if (pairedOwner is null && normalRead is null)
     builder.Services.AddSingleton<IAuthorizationHandler, CistaAuthorizationHandler>();
 builder.Services.AddCascadingAuthenticationState();
 
@@ -331,7 +334,9 @@ builder.Services.Configure<ForwardedHeadersOptions>(forwarded =>
 });
 
 // ---- Service 層 DI 登録 ----
-if (pairedOwner is null)
+if (normalRead is not null)
+    builder.Services.AddVerifiedV8NormalReadServices(cista, normalRead.Storage);
+else if (pairedOwner is null)
 {
     builder.Services.AddCistaNasServices(cista);
     builder.Services.AddSingleton(new V8SequentialWriterDrain());
@@ -390,6 +395,25 @@ builder.Services.AddCors(options =>
 });
 
 var app = builder.Build();
+if (normalRead is not null)
+{
+    app.UseForwardedHeaders();
+    if (!app.Environment.IsDevelopment() && schemeMode == "https-redirect") app.UseHttpsRedirection();
+    app.UseRouting();
+    app.UseCors();
+    app.UseRateLimiter();
+    app.UseAuthentication();
+    app.UseAuthorization();
+    ApiEndpoints.MapLogin(app.MapGroup("/api/v1"));
+    app.MapV8SigningIdentity(normalRead.DeploymentId, readOnly: true, normalReadOnly: true);
+    app.MapV8OwnerVolumes(normalRead.DeploymentId, readOnly: true, normalReadOnly: true);
+    app.MapV8ReceiverSlots(normalRead.DeploymentId, readOnly: true);
+    app.MapV8SlotDelivery(normalRead.DeploymentId, readOnly: true);
+    app.MapV8NamespaceReads(normalRead.DeploymentId, normalRead.Storage);
+    app.MapV8PinnedFileReads(normalRead.DeploymentId, normalRead.Storage, readOnly: true);
+    await app.RunAsync();
+    return;
+}
 if (pairedOwner is not null)
 {
     app.UseRouting();

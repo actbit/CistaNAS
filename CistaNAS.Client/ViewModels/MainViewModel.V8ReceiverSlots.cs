@@ -44,7 +44,7 @@ public partial class MainViewModel
             if (state is null || lifetime.IsCancellationRequested || !IsLoggedIn || !ReferenceEquals(_api, session)
                 || !ReferenceEquals(_v8VaultSession, vault))
                 return;
-            var current = new DesktopV8ReceiverSession(vault.Client, state, lifetime, DesktopV8LinuxMount.TryBind(origin, token, lifetime));
+            var current = new DesktopV8ReceiverSession(vault.Client, state, lifetime, DesktopV8LinuxMount.TryBind(origin, token, lifetime, vault.Client.IsVerifiedNormalReadOnlySession));
             _v8Session = current;
             CanEnrollV8Signer = state.Enrollment is null;
             if (state.Enrollment is not null)
@@ -157,21 +157,26 @@ internal sealed class DesktopV8LinuxMount
     private readonly Uri _origin;
     private readonly string _token;
     private readonly CancellationToken _login;
+    private readonly bool _normalReadOnly;
 
-    private DesktopV8LinuxMount(Uri origin, string token, CancellationToken login)
-        => (_origin, _token, _login) = (origin, token, login);
+    private DesktopV8LinuxMount(Uri origin, string token, CancellationToken login, bool normalReadOnly)
+        => (_origin, _token, _login, _normalReadOnly) = (origin, token, login, normalReadOnly);
 
-    internal static DesktopV8LinuxMount? TryBind(Uri origin, string token, CancellationToken login)
+    internal static DesktopV8LinuxMount? TryBind(Uri origin, string token, CancellationToken login, bool normalReadOnly = false)
     {
         if (!V8LinuxPackagedReadOnlySession.HasQualifiedPackagedBridge
             || !login.CanBeCanceled || login.IsCancellationRequested) return null;
-        try { V8LoopbackOwnerFuseMount.ValidateOrigin(origin, useLoopbackHostname: true); }
+        try
+        {
+            if (normalReadOnly) V8LoopbackOwnerFuseMount.ValidateNormalReadOrigin(origin);
+            else V8LoopbackOwnerFuseMount.ValidateOrigin(origin, useLoopbackHostname: true);
+        }
         catch (ArgumentException) { return null; }
-        return new(origin, token, login);
+        return new(origin, token, login, normalReadOnly);
     }
 
     internal Task RunAsync(V8OwnerVolumesSession owner, Guid volume, string folder,
         Func<CancellationToken, ValueTask<byte[]>> password, Func<CancellationToken, Task> ready, CancellationToken stop)
         => V8LinuxPackagedReadOnlySession.RunAsync(folder, _origin, _token, owner.DeploymentId,
-            volume, owner.Pin, password, _login, ready, stop);
+            volume, owner.Pin, password, _login, ready, stop, useNormalReadOnly: _normalReadOnly);
 }

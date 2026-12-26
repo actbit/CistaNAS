@@ -44,6 +44,11 @@ internal static class V8PrivateDifferentialHttp
     internal const string VolumeCapabilityVersion = "private-differential-volume-v1";
     internal static string FilePath(Guid fileId) => $"/files/{fileId:D}";
     internal const string Route = "/api/v8/private/differential-v1";
+    internal const string ResolvedRoute = "/api/v8/private/resolved-differential-v1";
+    internal const string ResolvedVolumeCapabilityVersion = "private-resolved-differential-volume-v1";
+    internal const string ResolvedChangedCapabilityVersion = "private-resolved-differential-geometry-v3";
+    internal static string ResolvedFilePrefix(V8FileDekContext file)
+        => V8SequentialReplacementHttp.ResolvedVolumePath(file) + FilePath(file.FileId);
     internal const string HashHeader = "X-CistaNAS-Ciphertext-SHA256";
     internal const int MaxIntentBytes = 32 * 1024;
     internal const int MaxChunkBody = V8DeltaSavePreparation.ChunkBytes + 44;

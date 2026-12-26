@@ -71,9 +71,25 @@ public sealed partial class CistaNasV8SigningIdentityClient
         using var request = CreateRequest(HttpMethod.Head, OwnerVolumesPath + "capability");
         using var response = await _http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead,
             deadline.Token).ConfigureAwait(false);
-        return response.StatusCode == HttpStatusCode.NoContent
-            && response.Headers.TryGetValues("X-CistaNAS-V8-Owner-Capability", out var values)
-            && values.SequenceEqual(["owner-volumes-v1"], StringComparer.Ordinal);
+        if (response.StatusCode != HttpStatusCode.NoContent
+            || !response.Headers.TryGetValues("X-CistaNAS-V8-Owner-Capability", out var values)
+            || !values.SequenceEqual(["owner-volumes-v1"], StringComparer.Ordinal)) return false;
+        ConfirmServingMode(response);
+        return true;
+    }
+
+    internal async Task ConfirmNormalReadModeAsync(V8OwnerVolumesSession owner, CancellationToken ct = default)
+    {
+        RequireOwnerVolumesSession(owner);
+        if (!IsVerifiedNormalReadOnlySession) throw new InvalidOperationException("Verified normal V8 read mode was not advertised.");
+        using var deadline = ReceiverDeadline(ct);
+        using var request = CreateRequest(HttpMethod.Head, OwnerVolumesPath + "capability");
+        using var response = await _http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, deadline.Token);
+        if (response.StatusCode != HttpStatusCode.NoContent
+            || !response.Headers.TryGetValues("X-CistaNAS-V8-Owner-Capability", out var values)
+            || !values.SequenceEqual(["owner-volumes-v1"], StringComparer.Ordinal))
+            throw new InvalidDataException("The exact owner read capability is unavailable.");
+        ConfirmServingMode(response);
     }
 
     /// <summary>Checks this login's public enrollment against the independently known
@@ -103,6 +119,7 @@ public sealed partial class CistaNasV8SigningIdentityClient
     public V8OwnerVolumeDraft PrepareOwnerVolume(V8OwnerVolumesSession scope, Guid volumeId,
         ReadOnlySpan<byte> passphraseUtf8)
     {
+        if (IsVerifiedNormalReadOnlySession) throw new NotSupportedException("This V8 server is explicitly read-only.");
         var expected = GetExpectedOwnerScope(scope, volumeId);
         using var material = V8OwnerPasswordBootstrap.Create(expected, passphraseUtf8);
         byte[] json = JsonSerializer.SerializeToUtf8Bytes(new OwnerVolumePut(material.PasswordWrap), OwnerVolumeJson);
