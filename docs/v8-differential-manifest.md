@@ -355,13 +355,22 @@ never falls back to the ambiguous legacy volume-only file hint.
 
 An explicit writable numeric-loopback mount can select the volume-scoped
 writer; an ordinary read-only mount never probes it. Existing verified
-G2+ files can be edited in sequence through the same mount, with the
-same one-mutable-handle and four-dirty-page bounds. Missing capability,
-G1 without a differential baseline, or changed predecessor fail closed.
-This does not add simultaneous mutable handles, arbitrary nested namespace
-mutations, normal server activation, or remote mount access.
+G2+ files can be edited through two independently open existing-file
+descriptors in the same mount. Each writer retains at most four dirty
+MiB; the two-slot mount limit caps retained dirty pages at eight MiB.
+Opens, reads, mutations, fsyncs and closes serialize through the mount-wide
+lifecycle gate; each handle independently pins and commits its own file.
+A second mutable handle for the same path (including aliases) is refused.
+Read-only descriptors can use the same two-slot budget, but cannot open
+the same path as a writer. Initial file creation remains exclusive while
+its creation handle is pending, and rename/unlink/rmdir still require no
+active handles. Missing capability or changed predecessor fails closed;
+normal server activation and remote mount access are not added here.
 
-The two-file fixture saves A→B→A in one mounted namespace, rejects A's
+The two-file fixture holds A and B open together, checks both dirty
+images independently, commits A while B still exposes its old committed
+generation to other clients, then commits B and edits A again. It rejects
+a duplicate writer, verifies the aggregate dirty-page cap, rejects A's
 reservation, staged body, overlay read/write and final statement on B's
 route, and checks both old generations before fsync. It independently
 restores both files (A G4, B G3) and compares every byte by SHA-256 via

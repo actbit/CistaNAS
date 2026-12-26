@@ -2559,14 +2559,76 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                                 }
                                 async Task Sequence()
                                 {
-                                    await Edit(filename, offsets.Select(o => (o, one)).ToArray(), CheckBeforeFirst);
-                                    foreach (long offset in offsets) a[(int)offset] = one[0];
-                                    await CheckOwner(filename, new(first.File, 3), SHA256.HashData(a));
-                                    await Edit(secondName, [(123L, two)], async () =>
+                                    // Both independent mutable descriptors remain open from before the
+                                    // first edit until after both fsyncs. A dirty page in one is never
+                                    // interpreted as the other, and A's commit cannot publish B.
+                                    async Task AfterFirst()
                                     {
+                                        foreach (long offset in offsets) a[(int)offset] = one[0];
                                         await CheckOwner(filename, new(first.File, 3), SHA256.HashData(a));
                                         await CheckOwner(secondName, secondTarget, originalB);
-                                    });
+                                    }
+                                    if (native)
+                                    {
+                                        using (var left = File.OpenHandle(path, FileMode.Open, FileAccess.ReadWrite, FileShare.ReadWrite))
+                                        {
+                                            Assert.ThrowsAny<IOException>(() =>
+                                            {
+                                                using var conflict = File.OpenHandle(path, FileMode.Open, FileAccess.ReadWrite, FileShare.ReadWrite);
+                                            });
+                                            using var right = File.OpenHandle(Path.Combine(mount, secondName), FileMode.Open, FileAccess.ReadWrite, FileShare.ReadWrite);
+                                            foreach (long offset in offsets) RandomAccess.Write(left, one, offset);
+                                            RandomAccess.Write(right, two, 123);
+                                            // Force encrypted eviction in both handles without
+                                            // altering the independently expected B digest.
+                                            foreach (long offset in offsets) RandomAccess.Write(right, b.AsSpan((int)offset, 1), offset);
+                                            Assert.Equal(8 * 1024 * 1024, projection.RetainedDirtyPageBytes);
+                                            byte[] leftView = new byte[1], rightView = new byte[two.Length];
+                                            Assert.Equal(1, RandomAccess.Read(left, leftView, offsets[0]));
+                                            Assert.Equal(two.Length, RandomAccess.Read(right, rightView, 123));
+                                            Assert.Equal(one, leftView);
+                                            Assert.Equal(two, rightView);
+                                            await CheckBeforeFirst();
+                                            Assert.Equal(0, NativeSequentialFsync(left));
+                                            await AfterFirst();
+                                            Assert.Equal(two.Length, RandomAccess.Read(right, rightView, 123));
+                                            Assert.Equal(two, rightView);
+                                            Assert.Equal(0, NativeSequentialFsync(right));
+                                        }
+                                        Console.WriteLine("V8_DELTA_MULTI_NATIVE_TWO_OPEN_ISOLATED_FSYNC_CAP8");
+                                    }
+                                    else
+                                    {
+                                        ulong left = await projection.OpenExistingAsync(filename, true, false, false, login.Token);
+                                        try
+                                        {
+                                            await Assert.ThrowsAsync<E2eeConflictException>(() => projection.OpenExistingAsync(filename, true, false, false, login.Token));
+                                            ulong right = await projection.OpenExistingAsync(secondName, true, false, false, login.Token);
+                                            try
+                                            {
+                                                await Assert.ThrowsAsync<E2eeConflictException>(() => projection.OpenAsync("third-slot.bin", false, false, false, login.Token));
+                                                foreach (long offset in offsets) await projection.WriteAsync(left, one, offset, login.Token);
+                                                await projection.WriteAsync(right, two, 123, login.Token);
+                                                foreach (long offset in offsets) await projection.WriteAsync(right, b.AsMemory((int)offset, 1), offset, login.Token);
+                                                Assert.Equal(8 * 1024 * 1024, projection.RetainedDirtyPageBytes);
+                                                byte[] leftView = new byte[1], rightView = new byte[two.Length];
+                                                Assert.Equal(1, await projection.ReadAsync(left, leftView, offsets[0], login.Token));
+                                                Assert.Equal(two.Length, await projection.ReadAsync(right, rightView, 123, login.Token));
+                                                Assert.Equal(one, leftView);
+                                                Assert.Equal(two, rightView);
+                                                await CheckBeforeFirst();
+                                                await projection.FsyncAsync(left, login.Token);
+                                                await AfterFirst();
+                                                Assert.Equal(two.Length, await projection.ReadAsync(right, rightView, 123, login.Token));
+                                                Assert.Equal(two, rightView);
+                                                await projection.FsyncAsync(right, login.Token);
+                                            }
+                                            finally { await projection.ReleaseAsync(right); }
+                                        }
+                                        finally { await projection.ReleaseAsync(left); }
+                                        Console.WriteLine("V8_DELTA_MULTI_MANAGED_TWO_OPEN_ISOLATED_FSYNC_CAP8");
+                                    }
+                                    await WaitNoHandlesAsync(() => projection.HasActiveHandle);
                                     two.CopyTo(b, 123);
                                     await Edit(filename, [(93L, three)], async () =>
                                     {
