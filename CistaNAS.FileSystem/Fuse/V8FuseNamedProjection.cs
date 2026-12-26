@@ -26,6 +26,7 @@ internal sealed class V8FuseNamedProjection : ILinuxFuseBackend, ILinuxFuseExact
     private readonly Func<string, string, CancellationToken, Task<NewFile>>? _createChild;
     private readonly Func<string, string, CancellationToken, Task<NewFile>>? _createDeeper, _createNested;
     private readonly Func<Binding, string, CancellationToken, Task>? _moveFile;
+    private readonly Func<Binding, CancellationToken, Task>? _unlinkFile;
     private readonly Func<string, string, CancellationToken, Task>? _mkdirNested;
     private readonly Func<string, CancellationToken, Task>? _mkdirRoot;
     private readonly Func<string, string, CancellationToken, Task>? _mkdirChild;
@@ -63,7 +64,8 @@ internal sealed class V8FuseNamedProjection : ILinuxFuseBackend, ILinuxFuseExact
         bool allowConsecutiveDifferential = false, bool allowVerifiedEmptyNamespace = false, bool allowVolumeDifferential = false,
         Func<string, string, CancellationToken, Task<NewFile>>? createNested = null,
         Func<string, string, CancellationToken, Task>? mkdirNested = null,
-        Func<Binding, string, CancellationToken, Task>? moveFile = null)
+        Func<Binding, string, CancellationToken, Task>? moveFile = null,
+        Func<Binding, CancellationToken, Task>? unlinkFile = null)
     {
         bool supported = platform == E2eeFusePlatform.LinuxFuse3 && OperatingSystem.IsLinux()
             || platform == E2eeFusePlatform.MacFuse && OperatingSystem.IsMacOS() && readOnly;
@@ -81,6 +83,7 @@ internal sealed class V8FuseNamedProjection : ILinuxFuseBackend, ILinuxFuseExact
         _renameRoot = renameRoot;
         _moveFile = moveFile;
         _unlinkRoot = unlinkRoot;
+        _unlinkFile = unlinkFile;
         _getVerifiedState = getVerifiedState ?? throw new ArgumentNullException(nameof(getVerifiedState));
         _open = open ?? throw new ArgumentNullException(nameof(open));
         _openRead = openRead;
@@ -539,8 +542,10 @@ internal sealed class V8FuseNamedProjection : ILinuxFuseBackend, ILinuxFuseExact
     public async Task UnlinkAsync(string path, CancellationToken ct = default)
     {
         string name = Validate(path);
-        if (_unlinkRoot is null || name.Length == 0 || name.Contains('/'))
-            throw new NotSupportedException("Only explicitly enabled root file unlink is supported.");
+        if (name.Length == 0 || _unlinkFile is null && (_unlinkRoot is null || name.Contains('/')))
+            throw new NotSupportedException("Only explicitly enabled file unlink is supported.");
+        int split = name.LastIndexOf('/');
+        string parent = split < 0 ? "" : name[..split], leaf = name[(split + 1)..];
         await _lifecycle.WaitAsync(ct);
         try
         {
@@ -554,12 +559,13 @@ internal sealed class V8FuseNamedProjection : ILinuxFuseBackend, ILinuxFuseExact
                 if (!_files.TryGetValue(name, out var existing)) throw new FileNotFoundException();
                 binding = existing;
             }
-            await _unlinkRoot(binding, ct);
+            if (_unlinkFile is not null) await _unlinkFile(binding, ct);
+            else await _unlinkRoot!(binding, ct);
             lock (_stateGate)
             {
                 _files.Remove(name);
                 _seen.Remove(name);
-                _children[""].Remove((name, false));
+                _children[parent].Remove((leaf, false));
             }
         }
         finally { _lifecycle.Release(); }

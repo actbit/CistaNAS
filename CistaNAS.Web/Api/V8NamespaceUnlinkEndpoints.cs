@@ -20,12 +20,28 @@ internal static class V8NamespaceUnlinkEndpoints
     };
 
     internal static void MapV8NamespaceUnlinks(this IEndpointRouteBuilder app, Guid deployment, V8SequentialWriterDrain? writerDrain = null)
+        => MapUnlinks(app, deployment, general: false, writerDrain);
+
+    internal static void MapV8NamespaceFileUnlinks(this IEndpointRouteBuilder app, Guid deployment, V8SequentialWriterDrain? writerDrain = null)
+        => MapUnlinks(app, deployment, general: true, writerDrain);
+
+    private static void MapUnlinks(IEndpointRouteBuilder app, Guid deployment, bool general, V8SequentialWriterDrain? writerDrain)
     {
         if (deployment == Guid.Empty) throw new ArgumentException("V8 deployment identity required.");
         var routes = app.MapGroup("/api/v8/owner/volumes").RequireRateLimiting("api")
             .RequireAuthorization(new AuthorizeAttribute { AuthenticationSchemes = JwtBearerDefaults.AuthenticationScheme });
-        V8OwnerWriteLifecycle.GuardMutations(routes, V8OwnerWriteLifecycle.Bind(app, writerDrain));
-        routes.MapPost("/{volume:guid}/namespace/root-unlinks", async (Guid volume, int epoch, HttpContext ctx,
+        var drain = V8OwnerWriteLifecycle.Bind(app, writerDrain);
+        V8OwnerWriteLifecycle.GuardMutations(routes, drain);
+        if (general)
+            routes.MapMethods("/file-unlink-capability", [HttpMethods.Head], (HttpContext ctx) =>
+            {
+                ctx.Response.Headers.CacheControl = "no-store";
+                if (!ctx.Request.IsHttps) return Results.BadRequest();
+                if (!drain.IsAccepting) return Results.StatusCode(StatusCodes.Status503ServiceUnavailable);
+                ctx.Response.Headers["X-CistaNAS-V8-Unlink-Capability"] = "owner-file-unlink-v2";
+                return Results.NoContent();
+            });
+        routes.MapPost("/{volume:guid}/namespace/" + (general ? "file-unlinks" : "root-unlinks"), async (Guid volume, int epoch, HttpContext ctx,
             UserManager<ApplicationUser> users, AppDbContext db) =>
         {
             ctx.Response.Headers.CacheControl = "no-store";
@@ -44,7 +60,9 @@ internal static class V8NamespaceUnlinkEndpoints
             if (request is not { PreviousName.Mutation: { } source }
                 || source.DeploymentId != deployment || source.VolumeId != volume || source.KeyEpoch != epoch)
                 return Results.BadRequest();
-            return (await new V8RootFileUnlinkStore(db).UnlinkAsync(account.Id, request, ct)) switch
+            var store = new V8RootFileUnlinkStore(db);
+            return (general ? await store.UnlinkFileAsync(account.Id, request, ct)
+                : await store.UnlinkAsync(account.Id, request, ct)) switch
             {
                 V8DescriptorWriteResult.Written => Results.StatusCode(StatusCodes.Status201Created),
                 V8DescriptorWriteResult.AlreadyWritten => Results.NoContent(),

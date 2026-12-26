@@ -476,3 +476,36 @@ depth-16 file that traversed G1/G2/G3 moves and rejects substitution of a
 different valid signed intermediate frame. No overwrite, directory
 move, general nested unlink, physical reclamation or normal Program
 activation is included.
+
+### Logical file unlink at any verified parent and generation
+
+The private owner profile may explicitly advertise `owner-file-unlink-v2`
+and accept `namespace/file-unlinks`. A new domain-separated signature
+binds the exact live signed opaque name (including its linked predecessor),
+observed current generation and fresh operation ID. The original root/v1
+route and signature remain strict and cannot be used for arbitrary nested
+unlink. Under the same owner catalog fence the server validates the
+current name, immutable ancestor chain, exact signed rename history,
+canonical descriptor and receipt; unfinished ordinary, sequential or
+differential transfers conflict. Committing removes only the namespace
+node and records the signed terminal tombstone in the same short
+transaction. Exact replay validates the retained signed lineage and
+does not increment the catalog or resurrect a name.
+
+The existing tombstone storage remains compatible with both proof
+domains; general terminal history may include repeated linked moves.
+Online namespace projection and owner/recipient pinned access withhold
+the hidden file at G1, sequential G2 or differential G3+. Only the
+explicit stopped paired verifier can reconstruct the retained descriptor
+and immutable object set to prove the storage pair. Re-creating a
+deleted path requires a new file identity. Native tests unlink files
+at all three generations, including a repeatedly moved nested file,
+re-create a path, reject stale/receiver/legacy requests, and verify
+independent restored owner/recipient listings and denied old pinned
+handles while other file hashes match. Storage tests independently
+verify retained ciphertext and synthetic plaintext SHA even after
+unlink and reject substituted terminal signed frames.
+
+This is not recursive directory deletion, physical object reclamation,
+capacity credit, POSIX persistence of already-open reads after unlink,
+or ordinary Program activation.

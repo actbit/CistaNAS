@@ -114,7 +114,7 @@ internal sealed class V8SequentialCommittedReadService(AppDbContext db)
     /// offline paired verifier) with the exact expected independently pinned scope.</summary>
     internal static async Task<V8SequentialCommitIntent?> ValidateCommittedAsync(AppDbContext db,
         V8FileDescriptorRecord row, V8SaveOperationReceipt receipt, V8PinnedReadScope expected,
-        V8SlotSignerPin pin, V8ContactIdentityCard card, CancellationToken ct, bool allowNamed = false)
+        V8SlotSignerPin pin, V8ContactIdentityCard card, CancellationToken ct, bool allowNamed = false, bool allowTerminalUnlink = false)
     {
         var file = expected.File;
         bool named = V8SequentialMarker.IsNamed(row.ObjectManifest);
@@ -135,7 +135,8 @@ internal sealed class V8SequentialCommittedReadService(AppDbContext db)
         if (ready.ReadyCommitSha256 is not { Length: 32 } readyDigest
             || initial is not null && (!await V8SequentialNamedLineage.VerifyRetainedThroughAsync(
                     db, file, initial, pin.UserId, r.PreviousGeneration, ct)
-                || await V8SequentialNamedLineage.VerifyInitialAsync(db, file, initial, card, ct, allowFirstRenameAtGeneration: generation) is null)
+                || await V8SequentialNamedLineage.VerifyInitialAsync(db, file, initial, card, ct, allowFirstRenameAtGeneration: generation,
+                    allowTerminalUnlinkAtGeneration: allowTerminalUnlink ? generation : null) is null)
             || !CryptographicOperations.FixedTimeEquals(digest, initial is null ? readyDigest
                 : V8SequentialNamedLineage.BindReceipt(readyDigest, initial))
             || !V8SequentialCommitBinding.Matches(ready, r, pin.UserId, readyDigest)

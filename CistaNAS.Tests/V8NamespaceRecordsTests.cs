@@ -86,6 +86,29 @@ public sealed class V8NamespaceRecordsTests
             firstScope with { PreviousNameSha256 = priorDigest }, pin, "synthetic test password"u8, salt, 1));
     }
 
+    [Fact]
+    public void GeneralUnlinkProofBindsExactNestedFrameAndIsDistinctFromLegacyRoot()
+    {
+        var (rootScope, key, salt, card, pin) = Fixture();
+        var root = V8NamespaceRecords.Seal("root.bin", key, rootScope, pin, "synthetic test password"u8, salt, 1);
+        var nestedScope = rootScope with { ParentNodeId = Guid.NewGuid(), NodeRevision = 2, ContentGeneration = 2,
+            OperationId = Guid.NewGuid(), PreviousNameSha256 = V8NamespaceRecords.PreviousNameDigest(root) };
+        var nested = V8NamespaceRecords.Seal("nested.bin", key, nestedScope, pin, "synthetic test password"u8, salt, 1);
+        var general = V8NamespaceRecords.SealFileUnlink(nested, 3, Guid.NewGuid(), pin, "synthetic test password"u8, salt, 1);
+        Assert.True(V8NamespaceRecords.VerifyFileUnlink(general, pin, card));
+        Assert.False(V8NamespaceRecords.VerifyRootUnlink(general, pin, card));
+        Assert.False(V8NamespaceRecords.VerifyFileUnlink(general with { PreviousName = root }, pin, card));
+        Assert.False(V8NamespaceRecords.VerifyFileUnlink(general with { ObservedContentGeneration = 4 }, pin, card));
+        Assert.Throws<ArgumentException>(() => V8NamespaceRecords.SealRootUnlink(nested, 3, Guid.NewGuid(),
+            pin, "synthetic test password"u8, salt, 1));
+        var legacy = V8NamespaceRecords.SealRootUnlink(root, 1, Guid.NewGuid(), pin, "synthetic test password"u8, salt, 1);
+        Assert.True(V8NamespaceRecords.VerifyRootUnlink(legacy, pin, card));
+        Assert.False(V8NamespaceRecords.VerifyFileUnlink(legacy, pin, card));
+        var rootNew = V8NamespaceRecords.SealFileUnlink(root, 1, Guid.NewGuid(), pin, "synthetic test password"u8, salt, 1);
+        Assert.True(V8NamespaceRecords.VerifyFileUnlink(rootNew, pin, card));
+        Assert.False(V8NamespaceRecords.VerifyRootUnlink(rootNew, pin, card));
+    }
+
     private static (V8NamespaceMutation, byte[], byte[], V8ContactIdentityCard, V8SlotSignerPin) Fixture()
     {
         var deployment = Guid.NewGuid();

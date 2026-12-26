@@ -37,9 +37,7 @@ internal static class V8SequentialNamedLineage
                 && t.KeyEpoch == file.KeyEpoch, ct);
             if (tombstone is null || tombstone.ObservedContentGeneration != unlinkGeneration) return null;
             var terminalHistory = await V8FileNameHistory.ReadAsync(db, file.DeploymentId, file.VolumeId, tombstone.NodeId, ct);
-            if (terminalHistory.Length > 1) return null; // General terminal operation is a separate proof.
-            var terminalRename = terminalHistory.SingleOrDefault();
-            if (V8RootUnlinkVisibility.VerifyOriginal(tombstone, card, terminalRename) is not { } terminal
+            if (V8RootUnlinkVisibility.VerifyOriginal(tombstone, card, terminalHistory, out _) is not { } terminal
                 || terminal.Mutation.OperationId != initial.SaveId || terminal.Mutation.ContentGeneration != initial.Generation
                 || !CryptographicOperations.FixedTimeEquals(initial.Sha256, V8AtomicNamedCreate.Digest(terminal))
                 || !await db.Set<V8SaveOperationReceipt>().AsNoTracking().AnyAsync(r =>

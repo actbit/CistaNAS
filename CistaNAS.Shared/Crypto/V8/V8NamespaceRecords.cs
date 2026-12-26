@@ -123,27 +123,43 @@ public static class V8NamespaceRecords
     public static V8RootFileUnlinkProof SealRootUnlink(V8AuthenticatedNamespaceRecord previous,
         long observedContentGeneration, Guid operationId, V8SlotSignerPin owner,
         ReadOnlySpan<byte> communicationPassphrase, ReadOnlySpan<byte> signingSalt, int signingVersion)
+        => SealUnlink(previous, observedContentGeneration, operationId, owner, communicationPassphrase, signingSalt, signingVersion, general: false);
+
+    public static V8RootFileUnlinkProof SealFileUnlink(V8AuthenticatedNamespaceRecord previous,
+        long observedContentGeneration, Guid operationId, V8SlotSignerPin owner,
+        ReadOnlySpan<byte> communicationPassphrase, ReadOnlySpan<byte> signingSalt, int signingVersion)
+        => SealUnlink(previous, observedContentGeneration, operationId, owner, communicationPassphrase, signingSalt, signingVersion, general: true);
+
+    private static V8RootFileUnlinkProof SealUnlink(V8AuthenticatedNamespaceRecord previous,
+        long observedContentGeneration, Guid operationId, V8SlotSignerPin owner,
+        ReadOnlySpan<byte> communicationPassphrase, ReadOnlySpan<byte> signingSalt, int signingVersion, bool general)
     {
         ArgumentNullException.ThrowIfNull(previous);
         ArgumentNullException.ThrowIfNull(owner);
-        if (!ValidRootUnlink(previous, observedContentGeneration, operationId)
+        if (!ValidUnlink(previous, observedContentGeneration, operationId, general)
             || !string.Equals(previous.OwnerId, owner.UserId, StringComparison.Ordinal))
-            throw new ArgumentException("An exact current signed root file and fresh unlink operation are required.");
+            throw new ArgumentException("An exact current signed file and fresh unlink operation are required.");
         var snapshot = previous with
         {
             EncryptedName = previous.EncryptedName.ToArray(), Signature = previous.Signature.ToArray(),
         };
-        var statement = RootUnlinkStatement(snapshot, observedContentGeneration, operationId);
+        var statement = UnlinkStatement(snapshot, observedContentGeneration, operationId, general);
         byte[] signature = V8CommunicationIdentity.SignNamespaceRecord(communicationPassphrase,
             signingSalt, signingVersion, owner, snapshot.Mutation.DeploymentId, statement);
         return new(snapshot, observedContentGeneration, operationId, signature);
     }
 
     public static bool VerifyRootUnlink(V8RootFileUnlinkProof? proof, V8SlotSignerPin owner,
-        V8ContactIdentityCard card)
+        V8ContactIdentityCard card) => VerifyUnlink(proof, owner, card, general: false);
+
+    public static bool VerifyFileUnlink(V8RootFileUnlinkProof? proof, V8SlotSignerPin owner,
+        V8ContactIdentityCard card) => VerifyUnlink(proof, owner, card, general: true);
+
+    private static bool VerifyUnlink(V8RootFileUnlinkProof? proof, V8SlotSignerPin owner,
+        V8ContactIdentityCard card, bool general)
     {
         if (proof is not { PreviousName: { Mutation: { } m } prior, Signature.Length: V8SlotSignatures.SignatureLength }
-            || !ValidRootUnlink(prior, proof.ObservedContentGeneration, proof.OperationId)
+            || !ValidUnlink(prior, proof.ObservedContentGeneration, proof.OperationId, general)
             || card?.SigningPublicKey?.Length != V8SlotSignatures.PublicKeyLength)
             return false;
         var verifiedCard = card with { SigningPublicKey = card.SigningPublicKey.ToArray() };
@@ -151,19 +167,20 @@ public static class V8NamespaceRecords
             return false;
         var owned = prior with { EncryptedName = prior.EncryptedName.ToArray(), Signature = prior.Signature.ToArray() };
         return Verify(m, owner, verifiedCard, owned)
-            && V8SlotSignatures.Verify(RootUnlinkStatement(owned, proof.ObservedContentGeneration, proof.OperationId),
+            && V8SlotSignatures.Verify(UnlinkStatement(owned, proof.ObservedContentGeneration, proof.OperationId, general),
                 proof.Signature.ToArray(), verifiedCard.SigningPublicKey);
     }
 
-    private static bool ValidRootUnlink(V8AuthenticatedNamespaceRecord? previous, long observed, Guid operation)
-        => previous is { Mutation: { ParentNodeId: null, FileId: { } file, NodeRevision: 1 or 2 } m,
+    private static bool ValidUnlink(V8AuthenticatedNamespaceRecord? previous, long observed, Guid operation, bool general)
+        => previous is { Mutation: { FileId: { } file } m,
             EncryptedName.Length: > 60 and <= 315, Signature.Length: V8SlotSignatures.SignatureLength, NameLookupToken.Length: 64 }
+            && (general || m.ParentNodeId is null && m.NodeRevision is 1 or 2)
             && Valid(m) && file != Guid.Empty && (m.NodeRevision != 1 || m.ContentGeneration == 1)
             && m.ContentGeneration >= 1 && observed >= m.ContentGeneration
             && operation != Guid.Empty && operation != m.OperationId;
 
-    private static byte[] RootUnlinkStatement(V8AuthenticatedNamespaceRecord previous, long observed, Guid operation)
-        => V7BinaryEncoding.EncodeDomain("CistaNAS/v8/root-file-unlink/v1",
+    private static byte[] UnlinkStatement(V8AuthenticatedNamespaceRecord previous, long observed, Guid operation, bool general)
+        => V7BinaryEncoding.EncodeDomain(general ? "CistaNAS/v8/file-unlink/v2" : "CistaNAS/v8/root-file-unlink/v1",
             V7ContextField.Bytes("previous", SignatureMessage(previous.Mutation, previous.OwnerId,
                 previous.NameLookupToken, previous.EncryptedName)),
             V7ContextField.Bytes("previous-signature", previous.Signature),
