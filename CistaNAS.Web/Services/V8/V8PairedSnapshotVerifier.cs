@@ -231,18 +231,19 @@ internal static class V8PairedSnapshotVerifier
                 db, expected, pinnedOwner.UserId, receipts, ct))
             throw new SnapshotRejection("V8 restore contains an unpublished sequential reservation.");
 
-        // A pending or orphaned differential reservation is not a backup
-        // recovery certificate. Never ignore it as an old-format empty row.
-        if (await db.Set<V8DeltaDraftRecord>().AsNoTracking().AnyAsync(a =>
-                a.DeploymentId == expected.DeploymentId && a.VolumeId == expected.VolumeId, ct))
-            throw new SnapshotRejection("V8 restore contains an unfinished differential pre-admission.");
+        // Retain all charged drafts, including exact certified terminal rows.
+        // Pending rows still fail normal backup verification.
+        var draftRows = await db.Set<V8DeltaDraftRecord>().AsNoTracking().Where(a =>
+                a.DeploymentId == expected.DeploymentId && a.VolumeId == expected.VolumeId)
+            .Take(V8DeltaSavePreparation.MaxRetainedAdmissions + 1).ToArrayAsync(ct);
         var deltaAnchors = await db.Set<V8DeltaAdmissionRecord>().AsNoTracking()
             .Where(a => a.DeploymentId == expected.DeploymentId && a.VolumeId == expected.VolumeId)
             .Take(V8DeltaSavePreparation.MaxRetainedAdmissions + 1).ToArrayAsync(ct);
-        if (deltaAnchors.Length > V8DeltaSavePreparation.MaxRetainedAdmissions
-            || !V8DeltaSavePreparation.ValidRetainedGeometry(deltaAnchors.Select(a => a.PlaintextLength)) || deltaAnchors.Any(a => !a.Committed || a.KeyEpoch != expected.KeyEpoch
+        if (deltaAnchors.Length + draftRows.Length > V8DeltaSavePreparation.MaxRetainedAdmissions
+            || !V8DeltaSavePreparation.ValidRetainedGeometry(deltaAnchors.Select(a => a.PlaintextLength).Concat(draftRows.Select(a => a.PlaintextLength)))
+            || deltaAnchors.Sum(a => a.ReservedCiphertextBytes) + draftRows.Sum(a => a.ReservedCiphertextBytes) > 2 * V8DeltaSavePreparation.MaxChangedCiphertextBytes || deltaAnchors.Any(a => !a.Committed || a.KeyEpoch != expected.KeyEpoch
             || a.OwnerId != authority.OwnerId || a.SaveId == Guid.Empty)
-            || pinnedOwner is null && deltaAnchors.Length != 0)
+            || pinnedOwner is null && (deltaAnchors.Length != 0 || draftRows.Length != 0))
             throw new SnapshotRejection("V8 restore contains an unpublished or unverified differential reservation.");
         var deltaSaves = deltaAnchors.Select(a => (a.FileId, a.SaveId)).ToHashSet();
         // Pending temporary candidates prevent a certified stopped pair except
@@ -262,8 +263,11 @@ internal static class V8PairedSnapshotVerifier
                         && d.BaselineSaveId == a.BaselineSaveId && d.ExpectedGeneration == a.ExpectedGeneration)))
             || overlayRows.GroupBy(a => (a.FileId, a.SaveId)).Any(g => g.Any(a => !a.Completed)
                 && (pinnedOwner is null || !V8OfflineOverlayAbandonment.VerifyGroup(g.ToArray(), expected, pinnedOwner, receipts, prospectiveOverlay)))
-            || prospectiveOverlay is not null && (staging is not null || !overlayRows.Any(a => !a.Completed
-                && a.FileId == prospectiveOverlay.FileId && a.SaveId == prospectiveOverlay.SaveId && V8OfflineOverlayAbandonment.EmptyMarker(a))))
+            || prospectiveOverlay is not null && (staging is not null || (prospectiveOverlay.DraftInventorySha256 is null
+                ? !overlayRows.Any(a => !a.Completed && a.FileId == prospectiveOverlay.FileId && a.SaveId == prospectiveOverlay.SaveId
+                    && V8OfflineOverlayAbandonment.EmptyMarker(a))
+                : !draftRows.Any(a => a.FileId == prospectiveOverlay.FileId && a.SaveId == prospectiveOverlay.SaveId
+                    && V8OfflineDraftAbandonment.EmptyMarker(a)))))
             throw new SnapshotRejection("V8 restore contains an unfinished or unbound overlay candidate.");
 
         foreach (var g in overlayRows.Where(r => !r.Completed).GroupBy(r => (r.FileId, r.SaveId)))
@@ -275,6 +279,15 @@ internal static class V8PairedSnapshotVerifier
                 || await db.Set<V8UploadAdmissionRecord>().AsNoTracking().AnyAsync(a => a.DeploymentId == expected.DeploymentId
                     && a.VolumeId == expected.VolumeId && a.FileId == key.FileId && a.SaveId == key.SaveId, ct))
                 throw new SnapshotRejection("V8 abandoned overlay conflicts with an admitted operation.");
+        }
+
+        foreach (var draft in draftRows)
+        {
+            var inventory = await V8OfflineDraftAbandonment.LoadAsync(db, draft,
+                overlayRows.Where(r => r.FileId == draft.FileId && r.SaveId == draft.SaveId).ToArray(), ct);
+            if (pinnedOwner is null || !await V8OfflineDraftAbandonment.VerifyAsync(db, inventory, expected,
+                pinnedOwner, receipts, prospectiveOverlay, ct))
+                throw new SnapshotRejection("V8 restore contains an unfinished or inconsistent differential pre-admission.");
         }
 
         var objects = new List<(string Key, int Length, byte[] Sha256)>();
@@ -447,6 +460,8 @@ internal static class V8PairedSnapshotVerifier
             throw new SnapshotRejection("V8 snapshot absence observation does not bind its exact current reference set.");
         if (prospectiveOverlay is not null && referenceSetDigest != prospectiveOverlay.ReferenceSetSha256
             || overlayRows.Any(a => a.AbandonedCatalogRevision == expected.CatalogRevision
+                && (referenceSetDigest is null || Convert.ToHexString(a.AbandonedReferenceSetSha256!) != referenceSetDigest))
+            || draftRows.Any(a => a.AbandonedCatalogRevision == expected.CatalogRevision
                 && (referenceSetDigest is null || Convert.ToHexString(a.AbandonedReferenceSetSha256!) != referenceSetDigest)))
             throw new SnapshotRejection("V8 overlay abandonment does not bind its exact same-cut reference set.");
         return new(expected.CatalogRevision, files.Count, receipts.Count, objects.Count, bytes)

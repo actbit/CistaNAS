@@ -306,11 +306,15 @@ internal sealed partial class V8DeltaCommittedStore
 
     private IQueryable<V8DeltaDraftRecord> Drafts(V8FileDekContext file)
         => DraftDb.Set<V8DeltaDraftRecord>().Where(r => r.DeploymentId == file.DeploymentId
+            && r.VolumeId == file.VolumeId && r.FileId == file.FileId && r.AbandonedCatalogRevision == null);
+
+    internal static IQueryable<V8DeltaDraftRecord> RetainedDrafts(AppDbContext db, V8FileDekContext file)
+        => db.Set<V8DeltaDraftRecord>().Where(r => r.DeploymentId == file.DeploymentId
             && r.VolumeId == file.VolumeId && r.FileId == file.FileId);
 
     private IQueryable<V8DeltaDraftChunkRecord> DraftChunks(V8FileDekContext file, Guid saveId)
         => DraftDb.Set<V8DeltaDraftChunkRecord>().Where(r => r.DeploymentId == file.DeploymentId
             && r.VolumeId == file.VolumeId && r.FileId == file.FileId && r.SaveId == saveId);
 
-    private static byte[] DraftDigest(V8DeltaDraftPlan plan) => SHA256.HashData(JsonSerializer.SerializeToUtf8Bytes(plan));
+    internal static byte[] DraftDigest(V8DeltaDraftPlan plan) => SHA256.HashData(JsonSerializer.SerializeToUtf8Bytes(plan));
 }

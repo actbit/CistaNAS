@@ -21,6 +21,9 @@ public sealed class V8DeltaDraftRecord
     public int ChunkBytes { get; set; }
     public long ReservedCiphertextBytes { get; set; }
     public required byte[] PlanSha256 { get; set; }
+    public long? AbandonedCatalogRevision { get; set; }
+    public byte[]? AbandonedInventorySha256 { get; set; }
+    public byte[]? AbandonedReferenceSetSha256 { get; set; }
     public V8VolumeAuthorityRecord Volume { get; set; } = null!;
 
     internal static void Configure(ModelBuilder builder)
@@ -33,15 +36,25 @@ public sealed class V8DeltaDraftRecord
                     "\"FormatVersion\" = 1 AND \"KeyEpoch\" >= 1 AND \"ExpectedGeneration\" BETWEEN 2 AND 33");
                 table.HasCheckConstraint("CK_V8DeltaDrafts_Bounds",
                     "\"PlaintextLength\" BETWEEN 0 AND 68719476736 AND \"ChunkBytes\" = 1048576 AND \"ReservedCiphertextBytes\" BETWEEN 0 AND 16777680");
+                table.HasCheckConstraint("CK_V8DeltaDrafts_Terminal",
+                    """
+                    ("AbandonedCatalogRevision" IS NULL AND "AbandonedInventorySha256" IS NULL AND "AbandonedReferenceSetSha256" IS NULL)
+                    OR ("AbandonedCatalogRevision" IS NOT NULL AND "AbandonedCatalogRevision" >= "ExpectedGeneration"
+                        AND "AbandonedInventorySha256" IS NOT NULL AND length("AbandonedInventorySha256") = 32
+                        AND "AbandonedReferenceSetSha256" IS NOT NULL AND length("AbandonedReferenceSetSha256") = 32)
+                    """);
                 table.HasCheckConstraint("CK_V8DeltaDrafts_DigestLength",
                     "length(\"PlanSha256\") = 32 AND length(\"OwnerFingerprint\") = 64");
             });
             row.HasKey(r => new { r.DeploymentId, r.VolumeId, r.FileId, r.SaveId });
-            row.HasIndex(r => new { r.DeploymentId, r.VolumeId, r.FileId }).IsUnique();
+            row.HasIndex(r => new { r.DeploymentId, r.VolumeId, r.FileId }).IsUnique()
+                .HasFilter("\"AbandonedCatalogRevision\" IS NULL");
             row.HasOne(r => r.Volume).WithMany().HasForeignKey(r => new { r.DeploymentId, r.VolumeId })
                 .OnDelete(DeleteBehavior.Restrict);
             row.Property(r => r.OwnerId).IsRequired().HasMaxLength(256);
             row.Property(r => r.OwnerFingerprint).IsRequired().HasMaxLength(64);
+            row.Property(r => r.AbandonedInventorySha256).HasMaxLength(32);
+            row.Property(r => r.AbandonedReferenceSetSha256).HasMaxLength(32);
             row.Property(r => r.PlanSha256).IsRequired().HasMaxLength(32);
         });
         builder.Entity<V8DeltaDraftChunkRecord>(row =>
