@@ -51,8 +51,9 @@
                            FontSize="12" Foreground="Gray" VerticalAlignment="Center"/>
                 <Button Content="ログアウト" Command="{Binding LogoutCommand}" Margin="8,0,0,0" />
                 <Button Content="V8 署名 ID を登録" IsVisible="{Binding CanEnrollV8Signer}" Click="OpenV8Enrollment" />
+                <TextBlock Text="V8 読み取り専用" IsVisible="{Binding IsV8NormalReadOnly}" VerticalAlignment="Center"/>
                 <Button Content="V8 所有ボリューム" IsVisible="{Binding CanManageV8OwnerVolumes}" Click="OpenV8OwnerVolumes" />
-                <Button Content="V8 受信スロット管理" IsVisible="{Binding CanManageV8ReceiverSlots}" Click="OpenV8ReceiverSlots" />
+                <Button Content="V8 受信スロット管理" IsEnabled="{Binding !IsV8NormalReadOnly}" IsVisible="{Binding CanManageV8ReceiverSlots}" Click="OpenV8ReceiverSlots" />
                 <Button Content="V8 受信ボリューム" IsVisible="{Binding CanManageV8ReceiverSlots}" Click="OpenV8ReceivedShares" />
                 <Button Content="V8 保管庫の利用設定" IsVisible="{Binding CanOpenV8PasswordVault}" Click="OpenV8PasswordVault" />
             </StackPanel>
@@ -64,7 +65,7 @@
                     <Grid RowDefinitions="Auto,Auto,*,Auto" Margin="4">
 
                         <!-- 作成フォーム -->
-                        <Border Grid.Row="0" BorderBrush="{DynamicResource SystemControlForegroundBaseMediumLowBrush}"
+                        <Border Grid.Row="0" IsVisible="{Binding !IsV8NormalReadOnly}" BorderBrush="{DynamicResource SystemControlForegroundBaseMediumLowBrush}"
                                 BorderThickness="1" CornerRadius="4" Padding="8" Margin="0,0,0,8">
                             <StackPanel Spacing="4">
                                 <TextBlock Text="ボリューム作成" FontWeight="SemiBold"/>

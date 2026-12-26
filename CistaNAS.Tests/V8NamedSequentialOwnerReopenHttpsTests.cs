@@ -2353,6 +2353,19 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                             { await Task.Delay(200, deadline.Token); }
                         }
                         Assert.NotNull(ownerToken);
+                        using (var ordinaryHttp = new HttpClient(TrustLoopback()) { BaseAddress = origin })
+                        {
+                            var ordinary = new CistaNasApiClient(ordinaryHttp);
+                            Assert.True(await ordinary.HasUsersAsync(deadline.Token));
+                            await Assert.ThrowsAsync<HttpRequestException>(() => ordinary.ListVolumesAsync(deadline.Token));
+                            string userPathToken = await ordinary.LoginAsync(owner, fixturePassword, deadline.Token);
+                            ordinary.SetToken(userPathToken);
+                            Assert.Empty(await ordinary.ListVolumesAsync(deadline.Token));
+                            Assert.Empty(await ordinary.ListVolumesDetailAsync(deadline.Token));
+                            using var setup = await ordinaryHttp.PostAsJsonAsync("/api/v1/auth/setup", new { }, deadline.Token);
+                            Assert.True(setup.StatusCode is HttpStatusCode.NotFound or HttpStatusCode.MethodNotAllowed);
+                            Console.WriteLine("V8_NORMAL_PROGRAM_ORDINARY_CONNECT_LOGIN_EMPTY_LEGACY_LIST");
+                        }
                         using (var http = new HttpClient(TrustLoopback()) { BaseAddress = origin })
                         {
                             http.DefaultRequestHeaders.Authorization = new("Bearer", ownerToken);

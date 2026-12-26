@@ -8,6 +8,7 @@ namespace CistaNAS.Client.ViewModels;
 public partial class MainViewModel
 {
     [ObservableProperty] private bool _canManageV8ReceiverSlots;
+    [ObservableProperty] private bool _isV8NormalReadOnly;
     [ObservableProperty] private bool _canManageV8OwnerVolumes;
     internal DesktopV8ReceiverSession? CurrentV8OwnerSession => CanManageV8OwnerVolumes ? _v8Session : null;
     [ObservableProperty] private bool _canEnrollV8Signer;
@@ -46,7 +47,9 @@ public partial class MainViewModel
                 return;
             var current = new DesktopV8ReceiverSession(vault.Client, state, lifetime, DesktopV8LinuxMount.TryBind(origin, token, lifetime, vault.Client.IsVerifiedNormalReadOnlySession));
             _v8Session = current;
-            CanEnrollV8Signer = state.Enrollment is null;
+            IsV8NormalReadOnly = vault.Client.IsVerifiedNormalReadOnlySession;
+            CanEnrollV8Signer = !IsV8NormalReadOnly && state.Enrollment is null;
+            if (IsV8NormalReadOnly) { CanOpenV8PasswordVault = false; IsAdmin = false; }
             if (state.Enrollment is not null)
                 await Task.WhenAll(ProbeV8ReceiverRouteAsync(current), ProbeV8OwnerRouteAsync(current));
         }
@@ -138,6 +141,7 @@ public partial class MainViewModel
         _v8VaultSession = null;
         _v8Session = null;
         CanManageV8ReceiverSlots = false;
+        IsV8NormalReadOnly = false;
         CanManageV8OwnerVolumes = false;
         CanEnrollV8Signer = false;
         CanOpenV8PasswordVault = false;

@@ -404,7 +404,23 @@ if (normalRead is not null)
     app.UseRateLimiter();
     app.UseAuthentication();
     app.UseAuthorization();
-    ApiEndpoints.MapLogin(app.MapGroup("/api/v1"));
+    var normalApi = app.MapGroup("/api/v1");
+    ApiEndpoints.MapLogin(normalApi);
+    // Normal clients probe setup before login and the legacy list after login.
+    // This isolated V8 profile intentionally publishes no legacy volume or setup mutation.
+    normalApi.MapGet("/auth/has-users", async (AccountService accounts, HttpContext ctx) =>
+    {
+        ctx.Response.Headers.CacheControl = "no-store";
+        return ctx.Request.IsHttps ? Results.Ok(new { hasUsers = await accounts.HasAnyUsersAsync() }) : Results.BadRequest();
+    }).AllowAnonymous().RequireRateLimiting("auth");
+    normalApi.MapGet("/volumes", async (UserManager<ApplicationUser> accounts, HttpContext ctx) =>
+    {
+        ctx.Response.Headers.CacheControl = "no-store";
+        if (!ctx.Request.IsHttps) return Results.BadRequest();
+        if (await V8SigningIdentityEndpoints.ResolveCurrentAccountAsync(accounts, ctx) is null) return Results.Unauthorized();
+        return Results.Ok(Array.Empty<object>());
+    }).RequireAuthorization(new AuthorizeAttribute { AuthenticationSchemes = JwtBearerDefaults.AuthenticationScheme })
+      .RequireRateLimiting("api");
     app.MapV8SigningIdentity(normalRead.DeploymentId, readOnly: true, normalReadOnly: true);
     app.MapV8OwnerVolumes(normalRead.DeploymentId, readOnly: true, normalReadOnly: true);
     app.MapV8ReceiverSlots(normalRead.DeploymentId, readOnly: true);

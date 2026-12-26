@@ -91,7 +91,7 @@ public sealed partial class V8OwnerVolumesViewModel
                     if (entry is { FileScope: { } file, VerifiedMetadata: not null })
                         ExistingFiles.Add(new(entry.RelativePath, file, names!.CatalogRevision));
                 HasExistingFiles = ExistingFiles.Count > 0;
-                FileStatus = HasExistingFiles ? "ファイルを選んで閲覧するか、置換を準備してください。"
+                FileStatus = HasExistingFiles ? (IsReadOnly ? "ファイルを選んで閲覧してください。" : "ファイルを選んで閲覧するか、置換を準備してください。")
                     : "照合できるファイルはありません。";
             });
         }
@@ -110,7 +110,7 @@ public sealed partial class V8OwnerVolumesViewModel
     private Task PrepareFileCoreAsync(Func<CancellationToken, Task<FileSource?>> pick, ExistingFileChoice? target, CancellationToken ct)
         => Operate(ct, async (scope, op, stop) =>
         {
-            if (_owner is not { } owner || SelectedId is not { } volumeId || !CanPrepareFile
+            if (IsReadOnly || _owner is not { } owner || SelectedId is not { } volumeId || !CanPrepareFile
                 || (target is not null && (target.Scope.File.VolumeId != volumeId || SelectedExistingFile != target))) return;
             ClearOwnerPreview();
             byte[] secret = [], signing = [];
