@@ -208,7 +208,7 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
         => Environment.GetEnvironmentVariable("CISTANAS_QA_SEQ_CLI_DLL") is { Length: > 0 }
             ? VerifyAsync(second: false, standaloneCli: true) : Task.CompletedTask;
 
-    private sealed record NormalGuiMountCase(Uri Origin, string Token, CistaNasV8SigningIdentityClient Client,
+    private sealed record NormalGuiMountCase(Uri Origin, string UserName, string LoginPassword,
         V8OwnSigningIdentity Identity, Guid VolumeId, V8SlotSignerPin Pin, string RelativePath,
         byte[] VolumePassword, byte[] CommunicationPassword, byte[] Patch, int Offset, byte[] ExpectedSha,
         int Size, CancellationToken Stop);
@@ -2502,7 +2502,7 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                         Assert.Equal(phase == 1 && normalHttpsWriterProgram ? 1 : 3, capacityBefore.AvailableInitialRoots);
                         Assert.Null(await client.ReadNormalWriterInitialCapacityAsync(session, otherVolume, deadline.Token));
                         if (phase == 0 && normalGui is not null)
-                            await normalGui(new(origin, token!, client, identity, volume, ownerPin, streamPath,
+                            await normalGui(new(origin, owner, fixturePassword, identity, volume, ownerPin, streamPath,
                                 volumePass, phrase, patch, position, digest, initial.Length, deadline.Token));
                         else if (phase == 0 && normalHttpsWriterProgram && native)
                             await RunStandaloneCliMountAsync(origin, writable: true, initial.Length, write: true, relativeFile: streamPath,

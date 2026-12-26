@@ -352,7 +352,10 @@ jobs:
             --filter FullyQualifiedName~NormalHttpsWriterGuiMountsEditsUnmountsAndReopensVerifiedG4 \
             --logger 'console;verbosity=minimal' --logger 'trx;LogFileName=v8-desktop-writer.trx' --results-directory "$PWD/artifacts/test-results"
           report=artifacts/test-results/v8-desktop-writer.trx
-          for i in 0 1; do
+          grep -F 'V8_NORMAL_MAIN_CONNECT_LOGIN_OWNER_DIALOG VERIFIED_HTTPS' "$report"
+          grep -F 'V8_NORMAL_MAIN_DIALOG_CLOSE_LOGOUT_NATIVE_DETACH' "$report"
+          grep -F 'V8_NORMAL_MAIN_ACTIVE_SESSION_LOGOUT_DETACH' "$report"
+          for i in 0 1 2; do
             grep -F "V8_NORMAL_GUI_NATIVE_G4_SHA F58FE88C5D452414BC3B8AAD2CC79B0DC0534933F7A3D12E3AEC41EDCA3C22B8 ITERATION=$i BYTES=9437221" "$report"
             grep -F "V8_NORMAL_GUI_NATIVE_G4_DETACHED $i" "$report"
           done

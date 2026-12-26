@@ -1,6 +1,7 @@
 using Microsoft.Data.Sqlite;
 using Avalonia;
 using Avalonia.Controls;
+using Avalonia.Automation.Peers;
 using Avalonia.Interactivity;
 using Avalonia.Threading;
 using System.Text;
@@ -78,9 +79,14 @@ public sealed class V8DokanManagedReadOnlyTests
     public Task NormalResolvedOwnerSessionWindowsGuiMountsEditsDetachesAndReopens()
         => RunFixtureAsync(write: false, sequential: false, normalWritable: true, nativeGui: true);
 
+    [V8WindowsDokanFact]
+    [Trait("Category", "RequiresDokan")]
+    public Task NormalResolvedOwnerSessionWindowsMainConnectLoginMountEditsAndLogout()
+        => RunFixtureAsync(write: false, sequential: false, normalWritable: true, nativeGui: true, mainGui: true);
+
     private sealed class WriterFixtureApplication : Application { }
 
-    private async Task RunFixtureAsync(bool write, bool sequential, bool normalWritable, bool nativeDokan = false, bool nativeGui = false)
+    private async Task RunFixtureAsync(bool write, bool sequential, bool normalWritable, bool nativeDokan = false, bool nativeGui = false, bool mainGui = false)
     {
         const string owner = "v8-dokan-synthetic-owner", name = "dokan-ro-note.bin", pw = "Synthetic-dokan-Fixture-18!";
         using var lifecycle = new CancellationTokenSource();
@@ -342,7 +348,7 @@ public sealed class V8DokanManagedReadOnlyTests
                 var scope = client.BindOwnerVolumes(identity, deployment, ownerPin);
                 var vol = Assert.IsType<V8OwnOwnerVolume>(await client.ReadOwnOwnerVolumeAsync(scope, volume));
                 if (nativeGui)
-                    expected = await UseGuiAsync(client, identity, expected, body);
+                    expected = await UseGuiAsync(client, identity, expected, body, mainGui ? new UriBuilder(new Uri(Assert.Single(writing.Services.GetRequiredService<IServer>().Features.Get<IServerAddressesFeature>()!.Addresses))) { Host = "localhost" }.Uri : null);
                 else
                 {
                 var projection = await V8DokanProjectionSession.OpenAsync(client, identity, scope, vol,
@@ -575,7 +581,7 @@ public sealed class V8DokanManagedReadOnlyTests
         }
 
         async Task<byte[]> UseGuiAsync(CistaNasV8SigningIdentityClient client, V8OwnSigningIdentity identity,
-            byte[] expected, byte[] body)
+            byte[] expected, byte[] body, Uri? ordinaryOrigin)
         {
             // Only an unused T-Z drive that the actual native service mounted.
             var occupied = DriveInfo.GetDrives().Select(d => d.Name[..1]).ToHashSet(StringComparer.OrdinalIgnoreCase);
@@ -589,7 +595,10 @@ public sealed class V8DokanManagedReadOnlyTests
             {
                 try
                 {
-                    AppBuilder.Configure<WriterFixtureApplication>().UsePlatformDetect().SetupWithoutStarting();
+                    if (ordinaryOrigin is null)
+                        AppBuilder.Configure<WriterFixtureApplication>().UsePlatformDetect().SetupWithoutStarting();
+                    else
+                        AppBuilder.Configure<CistaNAS.Client.App>().UsePlatformDetect().SetupWithoutStarting();
                     ready.TrySetResult();
                     Dispatcher.UIThread.MainLoop(uiDone.Token);
                 }
@@ -598,17 +607,65 @@ public sealed class V8DokanManagedReadOnlyTests
             ui.SetApartmentState(ApartmentState.STA);
             ui.Start();
             V8OwnerVolumesWindow? window = null;
+            MainWindow? main = null;
+            MainViewModel? model = null;
             try
             {
                 await ready.Task.WaitAsync(TimeSpan.FromSeconds(20), lifecycle.Token);
-                window = await Dispatcher.UIThread.InvokeAsync(() =>
+                if (ordinaryOrigin is null)
                 {
-                    var view = new V8OwnerVolumesWindow(new DesktopV8ReceiverSession(client, identity, guiLogin.Token));
-                    view.Show();
-                    view.FindControl<TextBox>("Deployment")!.Text = deployment.ToString("D");
-                    view.FindControl<TextBox>("Fingerprint")!.Text = ownerPin.Fingerprint;
-                    Click(view, "Verify");
-                    return view;
+                    window = await Dispatcher.UIThread.InvokeAsync(() =>
+                    {
+                        var view = new V8OwnerVolumesWindow(new DesktopV8ReceiverSession(client, identity, guiLogin.Token));
+                        view.Show();
+                        return view;
+                    });
+                }
+                else
+                {
+                    // Use the ordinary GUI's production login/session logic.
+                    // Only trust the generated fixture's exact certificate,
+                    // with hostname verification and no system trust changes.
+                    await Dispatcher.UIThread.InvokeAsync(() =>
+                    {
+                        model = new MainViewModel(uri => new HttpClient(PinFixture()) { BaseAddress = uri },
+                            connectV8: (uri, token) => new CistaNasV8SigningIdentityClient(uri, token, PinFixture()));
+                        main = new MainWindow { DataContext = model };
+                        main.Show();
+                        main.FindControl<TextBox>("MainServerUrl")!.Text = ordinaryOrigin.AbsoluteUri;
+                        Invoke(main, "MainConnect");
+                    });
+                    await WaitUiAsync("main connect", () => model!.InitializeCommand.ExecutionTask?.IsCompletedSuccessfully == true
+                        && model.HasUsers);
+                    await Dispatcher.UIThread.InvokeAsync(() =>
+                    {
+                        main!.FindControl<TextBox>("MainUsername")!.Text = owner;
+                        var password = main.FindControl<TextBox>("MainPassword")!;
+                        Assert.Equal('*', password.PasswordChar);
+                        password.Text = pw;
+                        Invoke(main, "MainLogin");
+                    });
+                    await WaitUiAsync("main verified login", () => model!.IsLoggedIn && !model.IsBusy
+                        && model.CurrentV8OwnerSession is { Client.IsVerifiedNormalWriterSession: true });
+                    await Dispatcher.UIThread.InvokeAsync(() =>
+                    {
+                        Assert.True(model!.IsV8LimitedControlPlane);
+                        Assert.False(model.IsV8NormalReadOnly);
+                        Invoke(main!, "MainV8OwnerVolumes");
+                    });
+                    await WaitUiAsync("ordinary owner dialog", () => (window = main!.OwnedWindows.OfType<V8OwnerVolumesWindow>().SingleOrDefault())?.IsVisible == true);
+                    await Dispatcher.UIThread.InvokeAsync(() =>
+                    {
+                        Assert.Equal(main, window!.Owner);
+                        Assert.NotEqual(IntPtr.Zero, window.TryGetPlatformHandle()!.Handle);
+                    });
+                    Console.WriteLine("V8_DOKAN_MAIN_CONNECT_LOGIN_OWNER_DIALOG VERIFIED_HTTPS");
+                }
+                await Dispatcher.UIThread.InvokeAsync(() =>
+                {
+                    window!.FindControl<TextBox>("Deployment")!.Text = deployment.ToString("D");
+                    window.FindControl<TextBox>("Fingerprint")!.Text = ownerPin.Fingerprint;
+                    Click(window, "Verify");
                 });
                 await WaitUiAsync("volume list", () => window.FindControl<ListBox>("VolumeIds")!.ItemsSource?
                     .Cast<object>().Contains(volume) == true);
@@ -684,8 +741,24 @@ public sealed class V8DokanManagedReadOnlyTests
                 Assert.Equal(SHA256.HashData(expected), SHA256.HashData(File.ReadAllBytes(destination)));
                 Assert.Equal(expected.Length, new FileInfo(destination).Length);
                 Console.WriteLine($"V8_DOKAN_GUI_NATIVE_REMOUNT_SHA BYTES={expected.Length} SHA={Convert.ToHexString(SHA256.HashData(expected))}");
-                guiLogin.Cancel();
-                await WaitUiAsync("logout closes owner window", () => !window.IsVisible);
+                if (ordinaryOrigin is null)
+                {
+                    guiLogin.Cancel();
+                    await WaitUiAsync("logout closes owner window", () => !window.IsVisible);
+                }
+                else
+                {
+                    // Close the real owned modal, wait for the native detach,
+                    // and click the actual logout button on the main screen.
+                    await Dispatcher.UIThread.InvokeAsync(() => window.Close());
+                    await WaitUiAsync("owner dialog closes", () => !window.IsVisible);
+                    using (var closedDrive = new CancellationTokenSource(TimeSpan.FromSeconds(30)))
+                        while (Directory.Exists(mount)) await Task.Delay(100, closedDrive.Token);
+                    await Dispatcher.UIThread.InvokeAsync(() => Invoke(main!, "MainLogout"));
+                    await WaitUiAsync("main logout", () => !model!.IsLoggedIn && !model.IsBusy
+                        && model.CurrentV8OwnerSession is null && string.IsNullOrEmpty(model.Password));
+                    Console.WriteLine("V8_DOKAN_MAIN_DIALOG_CLOSE_LOGOUT_NATIVE_DETACH");
+                }
                 using (var gone = new CancellationTokenSource(TimeSpan.FromSeconds(30)))
                     while (Directory.Exists(mount)) await Task.Delay(100, gone.Token);
                 Console.WriteLine("V8_DOKAN_GUI_NATIVE_LOGOUT_DETACH");
@@ -696,8 +769,10 @@ public sealed class V8DokanManagedReadOnlyTests
                 try
                 {
                     guiLogin.Cancel();
+                    if (model is not null) await Dispatcher.UIThread.InvokeAsync(model.EndV8ReceiverSession);
                     if (window is not null)
                         await Dispatcher.UIThread.InvokeAsync(() => { if (window.IsVisible) window.Close(); });
+                    if (main is not null) await Dispatcher.UIThread.InvokeAsync(() => { if (main.IsVisible) main.Close(); });
                     // Verify the exact test drive was removed; do not manually
                     // unmount any other volume or recursively delete a mount.
                     using var gone = new CancellationTokenSource(TimeSpan.FromSeconds(30));
@@ -719,6 +794,12 @@ public sealed class V8DokanManagedReadOnlyTests
                     var status = await Dispatcher.UIThread.InvokeAsync(() => window?.FindControl<TextBlock>("Status")?.Text);
                     throw new TimeoutException($"Windows GUI {step}: {status}");
                 }
+            }
+            static void Invoke(Window view, string name)
+            {
+                var button = view.FindControl<Button>(name)!;
+                Assert.True(button.IsEffectivelyEnabled && button.IsEffectivelyVisible);
+                new ButtonAutomationPeer(button).Invoke();
             }
             static void Click(Window view, string name)
             {

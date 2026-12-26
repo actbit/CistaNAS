@@ -15,8 +15,8 @@
         <StackPanel Grid.Row="0" IsVisible="{Binding !IsLoggedIn}" Spacing="8">
             <TextBlock Text="CistaNAS Client" FontSize="24" FontWeight="Bold" Margin="0,0,0,8"/>
             <Button Content="RAMプレビュー設定" Click="OpenPreviewSettings" />
-            <TextBox Text="{Binding ServerUrl}" PlaceholderText="サーバー URL" />
-            <Button Content="接続確認" Command="{Binding InitializeCommand}" HorizontalAlignment="Left" />
+            <TextBox x:Name="MainServerUrl" Text="{Binding ServerUrl}" PlaceholderText="サーバー URL" />
+            <Button x:Name="MainConnect" Content="接続確認" Command="{Binding InitializeCommand}" HorizontalAlignment="Left" />
 
             <!-- セットアップ -->
             <StackPanel IsVisible="{Binding !HasUsers}" Spacing="8" Margin="0,8,0,0">
@@ -32,9 +32,9 @@
             <!-- ログイン -->
             <StackPanel IsVisible="{Binding HasUsers}" Spacing="8" Margin="0,8,0,0">
                 <TextBlock Text="ログイン" FontSize="16" FontWeight="SemiBold"/>
-                <TextBox Text="{Binding Username}" PlaceholderText="ユーザー名" />
-                <TextBox Text="{Binding Password}" PlaceholderText="パスワード" PasswordChar="*" />
-                <Button Content="ログイン" Command="{Binding LoginCommand}"
+                <TextBox x:Name="MainUsername" Text="{Binding Username}" PlaceholderText="ユーザー名" />
+                <TextBox x:Name="MainPassword" Text="{Binding Password}" PlaceholderText="パスワード" PasswordChar="*" />
+                <Button x:Name="MainLogin" Content="ログイン" Command="{Binding LoginCommand}"
                         HorizontalAlignment="Stretch" HorizontalContentAlignment="Center"
                         IsEnabled="{Binding !IsBusy}" />
             </StackPanel>
@@ -49,10 +49,10 @@
                 <TextBlock Text="CistaNAS Client" FontSize="18" FontWeight="SemiBold" VerticalAlignment="Center"/>
                 <TextBlock Text="{Binding Username, StringFormat='{}{0} としてログイン中'}"
                            FontSize="12" Foreground="Gray" VerticalAlignment="Center"/>
-                <Button Content="ログアウト" Command="{Binding LogoutCommand}" Margin="8,0,0,0" />
+                <Button x:Name="MainLogout" Content="ログアウト" Command="{Binding LogoutCommand}" Margin="8,0,0,0" />
                 <Button Content="V8 署名 ID を登録" IsVisible="{Binding CanEnrollV8Signer}" Click="OpenV8Enrollment" />
                 <TextBlock Text="V8 読み取り専用" IsVisible="{Binding IsV8NormalReadOnly}" VerticalAlignment="Center"/>
-                <Button Content="V8 所有ボリューム" IsVisible="{Binding CanManageV8OwnerVolumes}" Click="OpenV8OwnerVolumes" />
+                <Button x:Name="MainV8OwnerVolumes" Content="V8 所有ボリューム" IsVisible="{Binding CanManageV8OwnerVolumes}" Click="OpenV8OwnerVolumes" />
                 <Button Content="V8 受信スロット管理" IsEnabled="{Binding !IsV8LimitedControlPlane}" IsVisible="{Binding CanManageV8ReceiverSlots}" Click="OpenV8ReceiverSlots" />
                 <Button Content="V8 受信ボリューム" IsVisible="{Binding CanManageV8ReceiverSlots}" Click="OpenV8ReceivedShares" />
                 <Button Content="V8 保管庫の利用設定" IsVisible="{Binding CanOpenV8PasswordVault}" Click="OpenV8PasswordVault" />

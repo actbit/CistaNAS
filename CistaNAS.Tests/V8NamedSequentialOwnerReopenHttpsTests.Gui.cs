@@ -3,6 +3,7 @@ using System.Security.Cryptography;
 using System.Text;
 using Avalonia;
 using Avalonia.Controls;
+using Avalonia.Automation.Peers;
 using Avalonia.Threading;
 using CistaNAS.Client.ViewModels;
 using CistaNAS.Client.Views;
@@ -29,19 +30,18 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
         => VerifyAsync(second: false, initialStream: true, initialOverlay: true, initialSameMount: true, initialCloseOnly: true,
             resolvedStreams: true, normalHttpsWriterProgram: true, normalGui: UseNormalGuiMountAsync);
 
-    private sealed class WriterFixtureApplication : Application { }
-
     private static async Task UseNormalGuiMountAsync(NormalGuiMountCase fixture)
     {
         Assert.True(V8LinuxPackagedReadOnlySession.HasQualifiedPackagedWriterBridge);
         using var uiDone = new CancellationTokenSource();
-        using var login = CancellationTokenSource.CreateLinkedTokenSource(fixture.Stop);
+        MainViewModel? model = null;
+        MainWindow? main = null;
         var appReady = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var ui = new Thread(() =>
         {
             try
             {
-                AppBuilder.Configure<WriterFixtureApplication>().UsePlatformDetect().SetupWithoutStarting();
+                AppBuilder.Configure<CistaNAS.Client.App>().UsePlatformDetect().SetupWithoutStarting();
                 appReady.TrySetResult();
                 Dispatcher.UIThread.MainLoop(uiDone.Token);
             }
@@ -54,26 +54,27 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
         try
         {
             await appReady.Task.WaitAsync(TimeSpan.FromSeconds(20), fixture.Stop);
-            var helper = Assert.IsType<DesktopV8LinuxMount>(DesktopV8LinuxMount.TryBind(fixture.Origin,
-                fixture.Token, login.Token, normalWritable: true));
-            Assert.True(helper.IsWritable);
-            window = await Dispatcher.UIThread.InvokeAsync(() =>
+            // Ordinary product MainWindow with its production HTTPS client.
+            // The isolated stock server certificate is trusted by this test's
+            // process CA bundle; no alternate transport or imported token.
+            await Dispatcher.UIThread.InvokeAsync(() =>
             {
-                var view = new V8OwnerVolumesWindow(new(fixture.Client, fixture.Identity, login.Token, helper));
-                view.Show();
-                view.FindControl<TextBox>("Deployment")!.Text = fixture.Identity.DeploymentId.ToString("D");
-                view.FindControl<TextBox>("Fingerprint")!.Text = fixture.Pin.Fingerprint;
-                Click(view, "Verify");
-                return view;
+                model = new MainViewModel();
+                main = new MainWindow { DataContext = model };
+                main.Show();
+                main.FindControl<TextBox>("MainServerUrl")!.Text = fixture.Origin.AbsoluteUri;
+                Invoke(main, "MainConnect");
             });
-            await WaitAsync("owner volume list", () => window.FindControl<ListBox>("VolumeIds")!.ItemsSource?.Cast<object>()
-                .Contains(fixture.VolumeId) == true);
+            await WaitAsync("main connect", () => model!.InitializeCommand.ExecutionTask?.IsCompletedSuccessfully == true
+                && model.HasUsers);
+            await LoginAndOpenOwnerAsync();
             string local = Path.Combine(mount.FullName, fixture.RelativePath);
-            for (int iteration = 0; iteration < 2; iteration++)
+            for (int iteration = 0; iteration < 3; iteration++)
             {
+                if (iteration == 2) await LoginAndOpenOwnerAsync();
                 await Dispatcher.UIThread.InvokeAsync(() =>
                 {
-                    window.FindControl<ListBox>("VolumeIds")!.SelectedItem = fixture.VolumeId;
+                    window!.FindControl<ListBox>("VolumeIds")!.SelectedItem = fixture.VolumeId;
                     window.FindControl<TextBox>("LinuxMountFolder")!.Text = mount.FullName;
                     var password = window.FindControl<TextBox>("LinuxMountPassword")!;
                     var communication = window.FindControl<TextBox>("LinuxMountCommunication")!;
@@ -108,10 +109,30 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                     await WaitAsync("explicit detach", () => window.FindControl<TextBlock>("Status")!.Text == "読み書きマウントを解除しました。"
                         && window.FindControl<Button>("MountLinux")!.IsEffectivelyEnabled);
                 }
+                else if (iteration == 1)
+                {
+                    // The owned modal closes by the actual user action.
+                    // Then the main window's real logout button is accessible.
+                    await Dispatcher.UIThread.InvokeAsync(() => window.Close());
+                    await WaitAsync("owner dialog close", () => !window.IsVisible);
+                    while (await MountpointAsync(mount.FullName) != 32) await Task.Delay(25, fixture.Stop);
+                    await Dispatcher.UIThread.InvokeAsync(() => Invoke(main!, "MainLogout"));
+                    await WaitAsync("main logout", () => !model!.IsLoggedIn && !model.IsBusy
+                        && model.CurrentV8OwnerSession is null && string.IsNullOrEmpty(model.Password));
+                    Console.WriteLine("V8_NORMAL_MAIN_DIALOG_CLOSE_LOGOUT_NATIVE_DETACH");
+                }
                 else
                 {
-                    login.Cancel();
-                    await WaitAsync("logout window close", () => !window.IsVisible);
+                    // Exercise real session teardown while the native mount is
+                    // active as well. The modal intentionally prevents a user
+                    // clicking the main logout button, so use the same actual
+                    // logout command for the session-cancellation boundary.
+                    Task? signout = null;
+                    await Dispatcher.UIThread.InvokeAsync(() => { signout = model!.LogoutCommand.ExecuteAsync(null); });
+                    await signout!;
+                    await WaitAsync("active session logout closes dialog", () => !window!.IsVisible && !model!.IsLoggedIn
+                        && !model.IsBusy && model.CurrentV8OwnerSession is null && string.IsNullOrEmpty(model.Password));
+                    Console.WriteLine("V8_NORMAL_MAIN_ACTIVE_SESSION_LOGOUT_DETACH");
                 }
                 while (await MountpointAsync(mount.FullName) != 32) await Task.Delay(25, fixture.Stop);
                 Console.WriteLine($"V8_NORMAL_GUI_NATIVE_G4_DETACHED {iteration}");
@@ -121,8 +142,9 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
         {
             try
             {
-                login.Cancel();
+                if (model is not null) await Dispatcher.UIThread.InvokeAsync(model.EndV8ReceiverSession);
                 if (window is not null) await Dispatcher.UIThread.InvokeAsync(() => { if (window.IsVisible) window.Close(); });
+                if (main is not null) await Dispatcher.UIThread.InvokeAsync(() => { if (main.IsVisible) main.Close(); });
                 // Only remove this independently generated empty mount point,
                 // never recursively walk the mounted drive.
                 using var cleanup = new CancellationTokenSource(TimeSpan.FromSeconds(15));
@@ -131,6 +153,38 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                 mount.Delete(recursive: false);
             }
             finally { uiDone.Cancel(); }
+        }
+
+        async Task LoginAndOpenOwnerAsync()
+        {
+            await Dispatcher.UIThread.InvokeAsync(() =>
+            {
+                main!.FindControl<TextBox>("MainUsername")!.Text = fixture.UserName;
+                var password = main.FindControl<TextBox>("MainPassword")!;
+                Assert.Equal('*', password.PasswordChar);
+                password.Text = fixture.LoginPassword;
+                Invoke(main, "MainLogin");
+            });
+            await WaitAsync("main verified login", () => model!.IsLoggedIn && !model.IsBusy && model.CanManageV8OwnerVolumes
+                && model.CurrentV8OwnerSession is { Client.IsVerifiedNormalWriterSession: true, LinuxMount.IsWritable: true });
+            await Dispatcher.UIThread.InvokeAsync(() =>
+            {
+                Assert.True(model!.IsV8LimitedControlPlane);
+                Assert.False(model.IsV8NormalReadOnly);
+                Invoke(main!, "MainV8OwnerVolumes");
+            });
+            await WaitAsync("main opens actual owner dialog", () => (window = main!.OwnedWindows.OfType<V8OwnerVolumesWindow>().SingleOrDefault())?.IsVisible == true);
+            await Dispatcher.UIThread.InvokeAsync(() =>
+            {
+                Assert.NotEqual(IntPtr.Zero, window!.TryGetPlatformHandle()!.Handle);
+                Assert.Equal(main, window.Owner);
+                window.FindControl<TextBox>("Deployment")!.Text = fixture.Identity.DeploymentId.ToString("D");
+                window.FindControl<TextBox>("Fingerprint")!.Text = fixture.Pin.Fingerprint;
+                Click(window, "Verify");
+            });
+            Console.WriteLine("V8_NORMAL_MAIN_CONNECT_LOGIN_OWNER_DIALOG VERIFIED_HTTPS");
+            await WaitAsync("owner volume list", () => window.FindControl<ListBox>("VolumeIds")!.ItemsSource?.Cast<object>()
+                .Contains(fixture.VolumeId) == true);
         }
 
         async Task WaitAsync(string step, Func<bool> predicate)
@@ -154,6 +208,12 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                 string? status = await Dispatcher.UIThread.InvokeAsync(() => window?.FindControl<TextBlock>("Status")?.Text);
                 throw new TimeoutException($"GUI {step} did not complete: {status}");
             }
+        }
+        static void Invoke(Window view, string name)
+        {
+            var button = view.FindControl<Button>(name)!;
+            Assert.True(button.IsEffectivelyEnabled && button.IsEffectivelyVisible);
+            new ButtonAutomationPeer(button).Invoke();
         }
         static void Click(Window view, string name)
         {
