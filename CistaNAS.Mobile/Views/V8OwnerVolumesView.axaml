@@ -9,25 +9,25 @@
       <TextBlock TextWrapping="Wrap" Text="受け取りスロットではなく、自分が所有するボリュームの作成・選択です。"/>
       <StackPanel IsVisible="{Binding Available}" IsEnabled="{Binding !IsBusy}" Spacing="8">
         <StackPanel IsVisible="{Binding !IsBound}" Spacing="8">
-          <TextBox Text="{Binding Deployment}" MaxLength="36" Watermark="控えてある導入 ID"/>
-          <TextBox Text="{Binding Fingerprint}" MaxLength="64" Watermark="控えてある自分の署名指紋"/>
+          <TextBox x:Name="OwnerDeploymentInput" Text="{Binding Deployment}" MaxLength="36" Watermark="控えてある導入 ID"/>
+          <TextBox x:Name="OwnerFingerprintInput" Text="{Binding Fingerprint}" MaxLength="64" Watermark="控えてある自分の署名指紋"/>
           <Button Content="署名指紋を照合" Command="{Binding ConfirmPinCommand}"/>
         </StackPanel>
         <StackPanel IsVisible="{Binding IsBound}" Spacing="8">
           <Button Content="一覧を更新" Command="{Binding RefreshCommand}"/>
           <Button Content="次のページ" IsVisible="{Binding HasNextPage}" Command="{Binding MoreCommand}"/>
-          <ListBox ItemsSource="{Binding VolumeIds}" SelectedItem="{Binding SelectedId}" Height="120"/>
+          <ListBox x:Name="OwnerVolumeList" ItemsSource="{Binding VolumeIds}" SelectedItem="{Binding SelectedId}" Height="120"/>
           <Button Content="選択したボリュームを確認" Command="{Binding VerifySelectedCommand}"/>
           <TextBlock Text="選択したボリュームのファイル" FontWeight="Bold"/>
           <TextBlock Text="読み取り専用" IsVisible="{Binding IsReadOnly}"/>
           <StackPanel IsVisible="{Binding CanPrepareFile}" Spacing="8">
-            <TextBox Text="{Binding FilePassword}" PasswordChar="*" IsUndoEnabled="False" MaxLength="1024" Watermark="選択したボリュームのパスワード"/>
-            <TextBox IsVisible="{Binding !IsReadOnly}" Text="{Binding FileSigningPassword}" PasswordChar="*" IsUndoEnabled="False"
+            <TextBox x:Name="OwnerFilePasswordInput" Text="{Binding FilePassword}" PasswordChar="*" IsUndoEnabled="False" MaxLength="1024" Watermark="選択したボリュームのパスワード"/>
+            <TextBox x:Name="OwnerFileSigningInput" IsVisible="{Binding !IsReadOnly}" Text="{Binding FileSigningPassword}" PasswordChar="*" IsUndoEnabled="False"
                      MaxLength="1024" Watermark="V8 通信用パスワード（署名用）"/>
             <Button IsVisible="{Binding !IsReadOnly}" Content="ファイルを選択して準備" Click="PrepareFileClick"/>
             <Button Content="署名付きファイル一覧を表示" Command="{Binding ListExistingFilesCommand}"/>
             <StackPanel IsVisible="{Binding HasExistingFiles}" Spacing="8">
-              <ListBox ItemsSource="{Binding ExistingFiles}" SelectedItem="{Binding SelectedExistingFile}" Height="120"/>
+              <ListBox x:Name="OwnerExistingFileList" ItemsSource="{Binding ExistingFiles}" SelectedItem="{Binding SelectedExistingFile}" Height="120"/>
               <TextBox Text="{Binding OwnerPreviewPassword}" PasswordChar="*" IsUndoEnabled="False" MaxLength="1024"
                        Watermark="閲覧用のボリュームパスワード"/>
               <Button Content="選択したファイルをテキストとして開く（64 KiBまで）" Command="{Binding OpenOwnerPreviewCommand}"/>
