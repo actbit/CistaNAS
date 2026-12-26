@@ -81,7 +81,8 @@ internal static class V8SequentialReplacementEndpoints
     {
         if (!explicitlyEnabled) return;
         var policy = writeLimits ?? V8SequentialWriteLimits.Default;
-        if (initialOverlayLimits is not null && (!initialNamed || initialOverlayLimits.MaxPlainLength > policy.MaxPlainLength))
+        if (initialOverlayLimits is not null && (!initialNamed || initialOverlayLimits.MaxPlainLength > policy.MaxPlainLength
+            || initialOverlayLimits.MaxDrafts > policy.MaxStreamedInitialRoots))
             throw new ArgumentException("The private initial overlay requires the exact bounded named initial stream host.");
         if (configured is not { ContentGeneration: >= 1, File: { } file }
             || initialNamed != (configured.ContentGeneration == 1)
