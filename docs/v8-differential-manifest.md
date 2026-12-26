@@ -610,3 +610,46 @@ or unpaired compound signatures. The source's subsequent ordinary move
 retains the signed replacement history; pinned reads verify paired
 proofs. No ordinary Program activation, arbitrary directory exchange or
 same-file concurrent writing is included.
+
+
+### Opt-in known-length large named G1 stream
+
+A separate private numeric-loopback owner capability
+`private-sequential-named-initial-v1` binds an explicit deployment, volume,
+epoch and independently pinned enrolled owner. Both volume and file IDs
+are present in the route; the signed initial frame is in the request. The
+first increment allows one streamed initial file on this isolated volume
+policy, with known length and the existing sequential byte bound. It is
+not the old inline-image route with a larger RAM cap.
+
+Before object staging, the initial owner signature, immutable coordinates,
+parent and collision state are checked under the catalog authority fence.
+The exact bounded opaque signed name is durably recorded with the
+reservation. Every later stage and compact final matches those exact
+bytes. Ordinary unresolved initial admissions persist only a digest, so
+they cannot coexist with the new pending initial-name reservation. While
+pending, this separate initial capability conservatively fences ordinary
+new claims and namespace mutations; it neither expires the name nor grants
+retained capacity credit. The source plaintext is processed a chunk at a
+time; the old 4 MiB whole-image path, old digest domains and caps are not
+changed. Immutable encrypted stage ordinals are verified before ready.
+
+The separate initial marker C8Q v3 records generation one and the exact
+ready digest bound to the initial name lineage. Publication inserts the
+complete descriptor, signed live name, receipt and one catalog increment
+in a single transaction. Before commit no file entry or G1 descriptor is
+visible. Lost final acknowledgement retries the same compact proof; an
+already committed exact digest returns its receipt without changing the
+catalog. A different valid signed name for the same reservation is refused.
+The independent signed pair verifies the initial ready binding, name,
+receipt and every object SHA; a downgrade with a retained named initial
+reservation is refused. Owner and recipient use the ordinary pinned
+read/namespace routes; no special recipient plaintext path is added.
+
+This isolated increment supports forward known-length creation only,
+not unknown-length random new-file writes or G1-to-G2 rewriting of this
+streamed lineage. The latter needs explicit retained initial-body proof,
+paired restoration and safe stopped pending-reservation handling; no
+unsafe abandonment, new physical deletion or normal Program activation
+is included. The native qualification here is read-only remount of the
+independent G1 restore, not a native writable G1 creation claim.
