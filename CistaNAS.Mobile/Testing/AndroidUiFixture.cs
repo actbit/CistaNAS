@@ -36,7 +36,8 @@ internal sealed class AndroidUiFixture
     private readonly Uri _origin;
     private readonly byte[] _certificate;
     private readonly byte[] _trustCertificate;
-    private bool IsOwnerStream => _config.Mode == "normal-owner-stream";
+    private bool IsOwnerNamespace => _config.Mode == "normal-owner-namespace";
+    private bool IsOwnerStream => _config.Mode == "normal-owner-stream" || IsOwnerNamespace;
     private AndroidUiFixture(Config config)
     {
         _config = config;
@@ -48,11 +49,12 @@ internal sealed class AndroidUiFixture
             && config.LoginPassword == "Synthetic-dokan-Fixture-18!"
             && config.VolumePassword == "synthetic separately entered volume password"
             && config.CommunicationPassword == "synthetic owner phrase"
-            && config.OwnerFiles is { Length: 3 } files && config.OwnerLengths is { Length: 3 } lengths
+            && (IsOwnerNamespace ? config.OwnerFiles is null && config.OwnerLengths is null :
+                config.OwnerFiles is { Length: 3 } files && config.OwnerLengths is { Length: 3 } lengths
             && files.Distinct(StringComparer.Ordinal).Count() == 3
             && files.Select((name, i) => System.Text.RegularExpressions.Regex.IsMatch(name,
                 $"^qa-v8-android-owner-g{i + 1}-[0-9a-f]{{12}}\\.bin$")).All(x => x)
-            && lengths.SequenceEqual(new long[] { 6L * 1024 * 1024 + 19, 7L * 1024 * 1024 + 38, 5L * 1024 * 1024 + 57 })
+            && lengths.SequenceEqual(new long[] { 6L * 1024 * 1024 + 19, 7L * 1024 * 1024 + 38, 5L * 1024 * 1024 + 57 }))
             && config.VolumeId != Guid.Empty && config.Deployment != Guid.Empty && config.OwnerFingerprint.Length == 64
             && _trustCertificate.Length > 0;
         bool videoFixture = config.Mode is null && _origin.Host == "127.0.0.1"
@@ -238,6 +240,18 @@ internal sealed class AndroidUiFixture
             volumeList.SetCurrentValue(SelectingItemsControl.SelectedItemProperty, _config.VolumeId);
             await WaitAsync(() => vm.SelectedId == _config.VolumeId, ct);
             Log("ANDROID_OWNER_PIN_AND_VOLUME_CONFIRMED");
+            if (IsOwnerNamespace)
+            {
+                stage = "namespace";
+                await RunOwnerNamespaceAsync(root, vm, ct);
+                stage = "logout";
+                await ClickAsync(root, "<", ct);
+                await WaitAsync(() => services.Navigation.Current is VolumesViewModel, ct);
+                await ClickAsync(root, "ログアウト", ct);
+                await WaitAsync(() => services.Navigation.Current is LoginViewModel or ConnectViewModel, ct);
+                Log($"ANDROID_OWNER_NAMESPACE_PATH_PASS SAME_PID={Android.OS.Process.MyPid()} LOGOUT");
+                return;
+            }
             string initialName = _config.OwnerFiles![0];
             V8PinnedReadScope? scope = null;
             for (int index = 0; index < 3; index++)
@@ -292,6 +306,78 @@ internal sealed class AndroidUiFixture
         {
             Android.Util.Log.Error(Tag, $"ANDROID_OWNER_PATH_FAIL STAGE={stage} TYPE={ex.GetType().Name}");
             services.ClearSession();
+        }
+    }
+
+    // These actions use the same visible controls as a normal owner; no API/VM
+    // command is invoked directly and no password, selection or response is injected.
+    private async Task RunOwnerNamespaceAsync(ShellView root, V8OwnerVolumesViewModel vm, CancellationToken ct)
+    {
+        const string initial = "dokan-ro-note.bin", removed = "qa-mobile-delete.bin";
+        const string moved = "Archive/work/Renamed.bin";
+        await RefreshAsync();
+        var scope = vm.NamespaceEntries.Single(e => e.Path == initial).FileScope
+            ?? throw new InvalidDataException("Initial source was not verified.");
+        await PrepareAsync("フォルダー作成を準備", null, "docs");
+        await ClickAsync(root, "未送信の操作を取り消す", ct);
+        await WaitAsync(() => !vm.HasNamespaceDraft && !vm.IsBusy, ct);
+        await RefreshAsync();
+        if (vm.NamespaceEntries.Any(e => e.Path == "docs")) throw new InvalidDataException("Cancelled name appeared.");
+        await PerformAsync("フォルダー作成を準備", null, "docs");
+        await PerformAsync("フォルダー作成を準備", null, "docs/work");
+        await PerformAsync("選択項目の移動・名前変更を準備", initial, "docs/work/renamed.bin");
+        await PerformAsync("選択項目の移動・名前変更を準備", "docs", "Archive");
+        await PerformAsync("選択項目の移動・名前変更を準備", "Archive/work/renamed.bin", moved);
+        if (vm.NamespaceEntries.Single(e => e.Path == moved).FileScope != scope)
+            throw new InvalidDataException("Move changed the verified file scope.");
+        await SelectAsync("Archive"); await PasswordsAsync();
+        await ClickAsync(root, "選択項目の削除を準備（空フォルダーのみ）", ct);
+        await WaitAsync(() => !vm.IsBusy && (!vm.HasNamespaceDraft && vm.FileStatus.StartsWith("操作を準備できません", StringComparison.Ordinal)), ct);
+        await PerformAsync("選択項目の削除を準備（空フォルダーのみ）", removed, null);
+        await PerformAsync("フォルダー作成を準備", null, "Empty");
+        await PerformAsync("選択項目の削除を準備（空フォルダーのみ）", "Empty", null);
+        if (!vm.NamespaceEntries.Select(e => e.Path).ToHashSet(StringComparer.Ordinal).SetEquals(new[] { "Archive", "Archive/work", moved })
+            || vm.NamespaceEntries.Single(e => e.Path == moved).FileScope != scope)
+            throw new InvalidDataException("Final verified names or scope differ.");
+        Log("ANDROID_OWNER_NAMESPACE_CREATED_MOVED_CASE_RENAMED_REMOVED_NONEMPTY_REFUSED");
+
+        async Task RefreshAsync()
+        {
+            await FillNamedAsync(root, "OwnerFilePasswordInput", _config.VolumePassword!, ct);
+            await ClickAsync(root, "署名付きファイル一覧を表示", ct);
+            await WaitAsync(() => !vm.IsBusy && vm.NamespaceEntries.Count > 0, ct);
+        }
+        async Task PasswordsAsync()
+        {
+            await FillNamedAsync(root, "OwnerFilePasswordInput", _config.VolumePassword!, ct);
+            await FillNamedAsync(root, "OwnerFileSigningInput", _config.CommunicationPassword!, ct);
+        }
+        async Task SelectAsync(string from)
+        {
+            var list = await FindAsync<ListBox>(root, l => l.Name == "OwnerNamespaceList", ct);
+            var entry = vm.NamespaceEntries.Single(e => e.Path == from);
+            list.SetCurrentValue(SelectingItemsControl.SelectedItemProperty, entry);
+            await WaitAsync(() => vm.SelectedNamespaceEntry == entry, ct);
+        }
+        async Task PrepareAsync(string button, string? from, string? to)
+        {
+            if (from is not null) await SelectAsync(from);
+            if (to is not null) await FillNamedAsync(root, "OwnerNamespaceDestination", to, ct);
+            await PasswordsAsync(); await ClickAsync(root, button, ct);
+            await WaitAsync(() => !vm.IsBusy && vm.HasNamespaceDraft, ct);
+            if (!vm.CanCancelNamespace || vm.NamespacePrepared.Length == 0 || vm.FilePassword.Length != 0 || vm.FileSigningPassword.Length != 0)
+                throw new InvalidDataException("Namespace draft was not safely prepared.");
+        }
+        async Task PerformAsync(string button, string? from, string? to)
+        {
+            await PrepareAsync(button, from, to);
+            await ClickAsync(root, "確認して操作・同じ操作を再確認", ct);
+            await WaitAsync(() => !vm.IsBusy && !vm.HasNamespaceDraft, ct);
+            if (!vm.FileStatus.Contains("操作を確認しました", StringComparison.Ordinal)) throw new IOException("Operation not confirmed.");
+            await RefreshAsync();
+            if (to is not null && !vm.NamespaceEntries.Any(e => e.Path == to)
+                || from is not null && vm.NamespaceEntries.Any(e => e.Path == from))
+                throw new InvalidDataException("Verified name does not match operation.");
         }
     }
 

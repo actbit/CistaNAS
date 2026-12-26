@@ -139,6 +139,12 @@ jobs:
           if (-not (Select-String -Path artifacts/test-results/windows.trx -SimpleMatch 'V8_DOKAN_NORMAL_MANAGED_ATOMIC_REPLACE_VERIFIED')) {
             throw 'Verified normal HTTPS managed Dokan atomic replacement is missing.'
           }
+          if (-not (Select-String -Path artifacts/test-results/windows.trx -SimpleMatch 'V8_MOBILE_NAMESPACE_CREATE_NESTED_MOVE_RENAME_CASE_UNLINK_EMPTY_DIR_LOGOUT')) {
+            throw 'Verified mobile namespace operation fixture did not execute.'
+          }
+          if (-not (Select-String -Path artifacts/test-results/windows.trx -Pattern 'V8_MOBILE_NAMESPACE_MOVED_SUBTREE_SHA [0-9A-F]{64} BYTES=131091')) {
+            throw 'Mobile namespace preserved file SHA proof missing.'
+          }
           if (-not (Select-String -Path artifacts/test-results/windows.trx -SimpleMatch 'V8_DOKAN_NORMAL_MANAGED_RESTART_SHA BYTES=5242902 SHA=48CD916DE35B3043CBF59AAF8136B2FB2235FC60E556643CDEB78BC575D34777')) {
             throw 'Verified normal HTTPS managed Dokan restart SHA is missing.'
           }

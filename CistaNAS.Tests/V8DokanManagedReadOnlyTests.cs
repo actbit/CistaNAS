@@ -100,6 +100,11 @@ public sealed class V8DokanManagedReadOnlyTests
         => RunFixtureAsync(write: false, sequential: false, normalWritable: true,
             androidUiDirectory: Environment.GetEnvironmentVariable("CISTANAS_ANDROID_OWNER_UI_FIXTURE_DIR"));
 
+    [V8AndroidOwnerUiFact]
+    public Task NormalResolvedAndroidOwnerUiNamespaceMovesAndRemoves()
+        => RunFixtureAsync(write: false, sequential: false, normalWritable: true, androidNamespace: true,
+            androidUiDirectory: Environment.GetEnvironmentVariable("CISTANAS_ANDROID_OWNER_UI_FIXTURE_DIR"));
+
     [V8WindowsDokanFact]
     public Task NormalResolvedOwnerSessionMobileNamespaceMovesAndRemoves()
         => RunFixtureAsync(write: false, sequential: false, normalWritable: true, mobileNamespace: true);
@@ -107,7 +112,7 @@ public sealed class V8DokanManagedReadOnlyTests
     private sealed class WriterFixtureApplication : Application { }
 
     private async Task RunFixtureAsync(bool write, bool sequential, bool normalWritable, bool nativeDokan = false,
-        bool nativeGui = false, bool mainGui = false, string? androidUiDirectory = null, bool mobileNamespace = false)
+        bool nativeGui = false, bool mainGui = false, string? androidUiDirectory = null, bool mobileNamespace = false, bool androidNamespace = false)
     {
         const string owner = "v8-dokan-synthetic-owner", name = "dokan-ro-note.bin", pw = "Synthetic-dokan-Fixture-18!";
         using var lifecycle = new CancellationTokenSource();
@@ -121,7 +126,7 @@ public sealed class V8DokanManagedReadOnlyTests
         var enrollment = V8CommunicationIdentity.CreateEnrollment(phrase, V8CommunicationIdentity.CreateSalt(), 1, deployment, owner);
         var ownerPin = new V8SlotSignerPin(owner, enrollment.Card.Fingerprint);
         var storage = new LocalStorageProvider(Path.Combine(root.FullName, "objects"), enableImmutableCreate: true);
-        V8PinnedReadScope? seededTarget = null;
+        V8PinnedReadScope? seededTarget = null, removedTarget = null;
         try
         {
             {
@@ -148,11 +153,22 @@ public sealed class V8DokanManagedReadOnlyTests
                 for (int i = 0; i < draft.ChunkCount; i++) await client.StageOwnerFileChunkAsync(scope, draft, i, lifecycle.Token);
                 Assert.Equal(1, (await client.CommitOwnerFileSaveAsync(scope, draft, lifecycle.Token)).Generation);
                 seededTarget = new(draft.File, 2);
+                if (androidNamespace)
+                {
+                    using var second = new MemoryStream(original, writable: false);
+                    var extra = await client.PrepareNamedOwnerRootFileAsync(scope, vol, "qa-mobile-delete.bin", second, second.Length,
+                        volumePass, phrase, lifecycle.Token, chunkSize: 65536);
+                    await client.BeginOwnerFileSaveAsync(scope, extra, lifecycle.Token);
+                    for (int i = 0; i < extra.ChunkCount; i++) await client.StageOwnerFileChunkAsync(scope, extra, i, lifecycle.Token);
+                    Assert.Equal(1, (await client.CommitOwnerFileSaveAsync(scope, extra, lifecycle.Token)).Generation);
+                    removedTarget = new(extra.File, 1);
+                }
                 await setupHost.StopAsync();
             }
             if (androidUiDirectory is not null)
             {
-                await VerifyAndroidOwnerUiAsync(androidUiDirectory);
+                if (androidNamespace) await VerifyAndroidNamespaceUiAsync(androidUiDirectory);
+                else await VerifyAndroidOwnerUiAsync(androidUiDirectory);
                 return;
             }
             if (mobileNamespace)
@@ -388,8 +404,8 @@ public sealed class V8DokanManagedReadOnlyTests
             await RefreshAsync();
             var source = Assert.Single(vm.NamespaceEntries.Where(e => e.Path == name));
             Assert.Equal(seededTarget!.File, source.FileScope!.File);
-            // Prepare and confirm are distinct: an independent namespace read before
-            // confirmation proves no signed name was published during preparation.
+            // Prepare and confirm are distinct; cancel and refresh the signed list
+            // before preparing the same destination again.
             await DirectoryAsync("docs"); await DirectoryAsync("docs/work");
             await MoveAsync(name, "docs/work/rename.bin");
             await MoveAsync("docs", "Archive");
@@ -421,6 +437,14 @@ public sealed class V8DokanManagedReadOnlyTests
             await RemoveAsync("Archive/work/Rename.bin");
             await RemoveAsync("Archive/work"); await RemoveAsync("Archive");
             Assert.Empty(vm.NamespaceEntries);
+            byte[] finalGroup = unlocked.Borrow().ToArray();
+            try
+            {
+                var final = Assert.IsType<V8VerifiedNamespace>(await independent.ListVerifiedOwnerNamespaceAsync(bound,
+                    enrollment.Card, volume, 1, finalGroup, lifecycle.Token));
+                Assert.Empty(final.Entries);
+            }
+            finally { CryptographicOperations.ZeroMemory(finalGroup); }
             Assert.Empty(keys.Keys);
             mobile.ClearSession();
             Assert.False(vm.HasNamespaceDraft);
@@ -448,6 +472,7 @@ public sealed class V8DokanManagedReadOnlyTests
                 Assert.True(vm.CanCancelNamespace); Assert.DoesNotContain(vm.NamespaceEntries, e => e.Path == path);
                 // Explicit cancel is allowed before any send; the same path can be prepared afresh.
                 vm.CancelNamespaceCommand.Execute(null); Assert.False(vm.HasNamespaceDraft);
+                await RefreshAsync(); Assert.DoesNotContain(vm.NamespaceEntries, e => e.Path == path);
                 vm.NamespaceDestination = path; Passwords(); await vm.PrepareDirectoryCommand.ExecuteAsync(null);
                 await ConfirmAsync(); Assert.Contains(vm.NamespaceEntries, e => e.Path == path && e.FileScope is null);
             }
@@ -463,6 +488,105 @@ public sealed class V8DokanManagedReadOnlyTests
                 vm.SelectedNamespaceEntry = Assert.Single(vm.NamespaceEntries.Where(e => e.Path == path));
                 Passwords(); await vm.PrepareRemoveCommand.ExecuteAsync(null);
                 await ConfirmAsync(); Assert.DoesNotContain(vm.NamespaceEntries, e => e.Path == path);
+            }
+        }
+
+        async Task VerifyAndroidNamespaceUiAsync(string directory)
+        {
+            if (!Path.IsPathFullyQualified(directory) || !Directory.Exists(directory)
+                || Directory.EnumerateFileSystemEntries(directory).Any())
+                throw new InvalidOperationException("Android namespace fixture directory must be fresh, absolute and isolated.");
+            using var deadline = CancellationTokenSource.CreateLinkedTokenSource(lifecycle.Token);
+            deadline.CancelAfter(TimeSpan.FromMinutes(10));
+            const string moved = "Archive/work/Renamed.bin";
+            byte[] sha = SHA256.HashData(original);
+            long revision = 0;
+            V8VerifiedNamespaceEntry? removed = null;
+            await using (var writing = BuildHttps(writes: true, normalWriter: true))
+            {
+                await writing.StartAsync(deadline.Token);
+                var endpoint = new Uri(Assert.Single(writing.Services.GetRequiredService<IServer>().Features
+                    .Get<IServerAddressesFeature>()!.Addresses));
+                Assert.True(endpoint.IsLoopback);
+                using var verifier = await LoginOwnerAsync(writing, normalWriter: true);
+                var identity = Assert.IsType<V8OwnSigningIdentity>(await verifier.GetOwnAsync(deadline.Token));
+                var bound = verifier.BindOwnerVolumes(identity, deployment, ownerPin);
+                var vol = Assert.IsType<V8OwnOwnerVolume>(await verifier.ReadOwnOwnerVolumeAsync(bound, volume, deadline.Token));
+                using var unlocked = V8OwnerPasswordBootstrap.Open(vol.Scope, vol.PasswordWrap, volumePass);
+                byte[] group = unlocked.Borrow().ToArray();
+                try
+                {
+                    var before = Assert.IsType<V8VerifiedNamespace>(await verifier.ListVerifiedOwnerNamespaceAsync(bound,
+                        enrollment.Card, volume, 1, group, lifecycle.Token, ct: deadline.Token));
+                    removed = Assert.Single(before.Entries.Where(e => e.RelativePath == "qa-mobile-delete.bin"));
+                    Assert.Equal(removedTarget, removed.FileScope);
+                }
+                finally { CryptographicOperations.ZeroMemory(group); }
+                using var ca = X509CertificateLoader.LoadCertificateFromFile(Path.Combine(root.FullName, "test-public-ca.pem"));
+                var config = new
+                {
+                    Mode = "normal-owner-namespace",
+                    Origin = new UriBuilder(endpoint) { Host = "localhost" }.Uri.GetLeftPart(UriPartial.Authority),
+                    Certificate = Convert.ToBase64String(cert.RawData), RootCertificate = Convert.ToBase64String(ca.RawData),
+                    CertificateSha256 = cert.GetCertHashString(HashAlgorithmName.SHA256), Deployment = deployment,
+                    VolumeId = volume, OwnerAccount = owner, OwnerFingerprint = enrollment.Card.Fingerprint,
+                    Username = owner, LoginPassword = pw, VolumePassword = Encoding.UTF8.GetString(volumePass),
+                    CommunicationPassword = Encoding.UTF8.GetString(phrase), ExpectedSha = Convert.ToHexString(sha),
+                    RecipientAccount = "", RecipientFingerprint = "", OwnerCard = "", SlotId = Guid.Empty,
+                    VideoFileId = Guid.Empty, SlotPassword = "",
+                };
+                string ready = Path.Combine(directory, "android-ui-ready.json");
+                await using (var output = new FileStream(ready + ".pending", FileMode.CreateNew, System.IO.FileAccess.Write, FileShare.None))
+                    await JsonSerializer.SerializeAsync(output, config, cancellationToken: deadline.Token);
+                File.Move(ready + ".pending", ready);
+                Console.WriteLine("ANDROID_OWNER_NAMESPACE_FIXTURE_READY LOOPBACK_HTTPS TWO_SYNTHETIC_FILES");
+                while (!File.Exists(Path.Combine(directory, "android-ui-done"))) await Task.Delay(250, deadline.Token);
+                revision = await VerifyFinalAsync(verifier, removed);
+                Console.WriteLine($"ANDROID_OWNER_NAMESPACE_HOST_SHA {Convert.ToHexString(sha)} BYTES={original.Length} REMOVED_SCOPE_DENIED");
+                await writing.StopAsync(deadline.Token);
+            }
+            string pair = Path.Combine(root.FullName, "independent-android-namespace-pair");
+            await V8QuiescedLocalPair.CopyAsync(dbPath, Path.Combine(root.FullName, "objects"), pair,
+                new V8ExpectedSnapshot(deployment, volume, 1, revision), ownerPin, deadline.Token);
+            dbPath = Path.Combine(pair, V8QuiescedLocalPair.DatabaseFile);
+            storage = new LocalStorageProvider(Path.Combine(pair, V8QuiescedLocalPair.ObjectsDirectory), enableImmutableCreate: true);
+            await using (var reopened = BuildHttps(writes: false))
+            {
+                await reopened.StartAsync(deadline.Token);
+                using var verifier = await LoginOwnerAsync(reopened);
+                Assert.Equal(revision, await VerifyFinalAsync(verifier, removed!));
+                Console.WriteLine($"ANDROID_OWNER_NAMESPACE_INDEPENDENT_RESTORE_SHA {Convert.ToHexString(sha)} BYTES={original.Length} REMOVED_SCOPE_DENIED");
+                await reopened.StopAsync(deadline.Token);
+            }
+            async Task<long> VerifyFinalAsync(CistaNasV8SigningIdentityClient client, V8VerifiedNamespaceEntry deleted)
+            {
+                var identity = Assert.IsType<V8OwnSigningIdentity>(await client.GetOwnAsync(deadline.Token));
+                var bound = client.BindOwnerVolumes(identity, deployment, ownerPin);
+                var vol = Assert.IsType<V8OwnOwnerVolume>(await client.ReadOwnOwnerVolumeAsync(bound, volume, deadline.Token));
+                using var unlocked = V8OwnerPasswordBootstrap.Open(vol.Scope, vol.PasswordWrap, volumePass);
+                byte[] group = unlocked.Borrow().ToArray();
+                try
+                {
+                    var list = Assert.IsType<V8VerifiedNamespace>(await client.ListVerifiedOwnerNamespaceAsync(bound,
+                        enrollment.Card, volume, 1, group, lifecycle.Token, ct: deadline.Token));
+                    Assert.Equal(new[] { "Archive", "Archive/work", moved }, list.Entries.Select(e => e.RelativePath).Order(StringComparer.Ordinal));
+                    var entry = Assert.Single(list.Entries.Where(e => e.RelativePath == moved));
+                    Assert.Equal(seededTarget!.File, entry.FileScope!.File); Assert.Equal(1, entry.FileScope.ContentGeneration);
+                    using var reader = await client.OpenVerifiedOwnerPinnedFileAsync(bound, entry.FileScope, entry.VerifiedMetadata!, group, deadline.Token);
+                    Assert.Equal(original.Length, reader.Length);
+                    byte[] read = new byte[original.Length];
+                    for (int offset = 0; offset < read.Length;)
+                    {
+                        int count = await reader.ReadAsync(offset, read.AsMemory(offset, Math.Min(V8PinnedFileReader.MaxReadBytes, read.Length - offset)), deadline.Token);
+                        Assert.True(count > 0); offset += count;
+                    }
+                    Assert.Equal(sha, SHA256.HashData(read));
+                    var refused = await Assert.ThrowsAsync<HttpRequestException>(() => client.OpenVerifiedOwnerPinnedFileAsync(bound,
+                        deleted.FileScope!, deleted.VerifiedMetadata!, group, deadline.Token));
+                    Assert.Equal(HttpStatusCode.NotFound, refused.StatusCode);
+                    return list.CatalogRevision;
+                }
+                finally { CryptographicOperations.ZeroMemory(group); }
             }
         }
 
