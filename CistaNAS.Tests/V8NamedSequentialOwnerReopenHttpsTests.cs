@@ -1712,9 +1712,11 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                                                     await projection.WriteAsync(secondFile, nextG2, page + 7, login.Token);
                                                     await projection.FlushAsync(secondFile, login.Token);
                                                     await VerifySecondOverlayGeneration(2);
-                                                    await Assert.ThrowsAsync<InvalidDataException>(() => projection.OpenCreatedAsync("stream-parent/third-overlay.bin", false, true, false, login.Token));
                                                 }
                                                 finally { await projection.ReleaseAsync(secondFile); }
+                                                // Release one of the two live handles so this denial
+                                                // must come from the server's root quota, not the local handle cap.
+                                                await Assert.ThrowsAsync<InvalidDataException>(() => projection.OpenCreatedAsync("stream-parent/third-overlay.bin", false, true, false, login.Token));
                                                 SecondOracle();
                                                 Console.WriteLine("V8_MULTI_OVERLAY_MANAGED_TWO_FILES_G3_G2_THIRD_DENIED");
                                             }
