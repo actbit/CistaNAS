@@ -10,7 +10,7 @@ namespace CistaNAS.FileSystem.Fuse;
 /// reads only changed/geometry-affected plaintext chunks for differential staging.
 /// No disk staging, implicit close publication, or retry with changed ciphertext.
 /// The current private wire and its exact next-generation capability remain bounded.</summary>
-internal sealed class V8FuseRandomWriteSession : IAsyncDisposable
+internal sealed class V8FuseRandomWriteSession : IV8FuseRandomWriteHandle
 {
     internal const int PageBytes = 1024 * 1024;
     internal const int MaxDirtyPages = 4;
@@ -59,14 +59,26 @@ internal sealed class V8FuseRandomWriteSession : IAsyncDisposable
         _logout = _token.Register(ClearIfIdle);
     }
 
-    internal V8PinnedReadScope Target => _target;
-    internal long Length => Interlocked.Read(ref _length);
+    public V8PinnedReadScope Target => _target;
+    public long Length => Interlocked.Read(ref _length);
     internal int RetainedDirtyBytes => _dirty.Count * PageBytes; // Inspect only while the handle is idle.
 
-    internal Task WriteAsync(ReadOnlyMemory<byte> source, long offset, CancellationToken ct = default)
+    public Task WriteAsync(ReadOnlyMemory<byte> source, long offset, CancellationToken ct = default)
+        => WriteCoreAsync(source, offset, append: false, ct);
+
+    // EOF is selected while holding the same gate as mutation and truncate,
+    // not from a possibly stale kernel-provided offset.
+    public Task AppendAsync(ReadOnlyMemory<byte> source, CancellationToken ct = default)
+    {
+        if (_publishDifferential is null) throw new NotSupportedException("Append requires the private differential writer.");
+        return WriteCoreAsync(source, 0, append: true, ct);
+    }
+
+    private Task WriteCoreAsync(ReadOnlyMemory<byte> source, long offset, bool append, CancellationToken ct)
         => RunAsync(async token =>
         {
             RequireMutable();
+            if (append) offset = _length;
             ArgumentOutOfRangeException.ThrowIfNegative(offset);
             if (source.Length > PageBytes || offset > _maxLength || source.Length > _maxLength - offset)
                 throw new V8FuseWriteLimitException();
@@ -112,7 +124,7 @@ internal sealed class V8FuseRandomWriteSession : IAsyncDisposable
             }
         }, ct);
 
-    internal Task SetLengthAsync(long length, CancellationToken ct = default)
+    public Task SetLengthAsync(long length, CancellationToken ct = default)
         => RunAsync(token =>
         {
             RequireMutable();
@@ -141,7 +153,7 @@ internal sealed class V8FuseRandomWriteSession : IAsyncDisposable
             return Task.FromResult(0);
         }, ct);
 
-    internal Task<int> ReadAsync(Memory<byte> target, long offset, CancellationToken ct = default)
+    public Task<int> ReadAsync(Memory<byte> target, long offset, CancellationToken ct = default)
         => RunAsync(async token =>
         {
             RequireMutable(); // The private capability authorizes one publication only.
@@ -160,7 +172,7 @@ internal sealed class V8FuseRandomWriteSession : IAsyncDisposable
             finally { CryptographicOperations.ZeroMemory(scratch); }
         }, ct);
 
-    internal Task<V8PinnedReadScope> FsyncAsync(CancellationToken ct = default)
+    public Task<V8PinnedReadScope> FsyncAsync(CancellationToken ct = default)
         => RunAsync(async token =>
         {
             // A clean fsync does not allocate an operation ID or send a save.

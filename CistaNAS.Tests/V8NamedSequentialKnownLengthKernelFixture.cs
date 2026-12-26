@@ -328,6 +328,92 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
             requireKernel: native, allowPrivateDifferentialReplacement: true);
     }
 
+    private static async Task DifferentialAppendAsync(CistaNasV8SigningIdentityClient client,
+        V8OwnerVolumesSession owner, V8OwnOwnerVolume volume, V8ContactIdentityCard card, string name,
+        V8PinnedReadScope next, Guid operation, byte[] volumePassword, byte[] communication,
+        long previousLength, long length, LoseNamedFinalize wire, CancellationToken login, bool native)
+    {
+        var discovered = Assert.IsType<V8PinnedReadScope>(
+            await client.ReadPrivateDifferentialCapabilityAsync(owner, volume.Scope.VolumeId, login));
+        Assert.Equal(next, discovered);
+        int stages = wire.DeltaStages, finals = wire.DeltaFinalSuccesses, opens = 0;
+        long middle = previousLength + 1024 * 1024;
+        Guid Allocate() => Interlocked.Increment(ref opens) == 1 ? Guid.NewGuid() : operation;
+        byte[] Pattern(long at, int count) => Enumerable.Range(0, count)
+            .Select(i => unchecked((byte)((at + i) * 53 + 11))).ToArray();
+        await WithNativeMountAsync(client, owner, volume, card, name, volumePassword, login,
+            async (projection, mount, path) =>
+            {
+                if (native)
+                {
+                    await RunKernelAsync(mount, () => LinuxE2eeFuseMountHost.RunV8OwnerForeground(projection), async () =>
+                    {
+                        // Linux O_WRONLY|O_APPEND. Explicitly pass a stale offset
+                        // to exercise append semantics rather than an assumed EOF.
+                        int fd = NativeAppendOpen(path, 1 | 0x400);
+                        Assert.True(fd >= 0, $"open errno {Marshal.GetLastPInvokeError()}");
+                        using (var handle = new SafeFileHandle((IntPtr)fd, ownsHandle: true))
+                        {
+                            Assert.Equal(previousLength, RandomAccess.GetLength(handle));
+                            for (long at = previousLength; at < middle;)
+                            {
+                                int n = (int)Math.Min(64 * 1024, middle - at);
+                                RandomAccess.Write(handle, Pattern(at, n), 0);
+                                at += n;
+                            }
+                            Assert.Equal(middle, RandomAccess.GetLength(handle));
+                            Assert.Equal(finals, wire.DeltaFinalSuccesses);
+                            Assert.Equal(0, NativeSequentialFsync(handle));
+                            Assert.Equal(stages + 1, wire.DeltaStages);
+                            Assert.Equal(0, NativeSequentialFsync(handle)); // clean, no new operation
+                            RandomAccess.Write(handle, Pattern(middle, checked((int)(length - middle))), 0);
+                            Assert.Equal(length, RandomAccess.GetLength(handle));
+                            Assert.Equal(finals + 1, wire.DeltaFinalSuccesses);
+                            Assert.Equal(0, NativeSequentialFsync(handle));
+                        }
+                        await WaitNoHandlesAsync(() => projection.HasActiveHandle);
+                        using var reopened = File.OpenRead(path);
+                        using var generated = new GeneratedBytes(length);
+                        Assert.Equal(length, reopened.Length);
+                        Assert.Equal(SHA256.HashData(generated), SHA256.HashData(reopened));
+                        Console.WriteLine($"V8_NATIVE_DIFFERENTIAL_O_APPEND_TWO_FSYNC_FULL_SHA G{next.ContentGeneration + 1} BYTES={length} CHANGED=2 SAME_HANDLE");
+                    });
+                }
+                else
+                {
+                    ulong handle = await projection.OpenExistingAsync(name, true, true, false, login, append: true);
+                    try
+                    {
+                        for (long at = previousLength; at < middle;)
+                        {
+                            int n = (int)Math.Min(64 * 1024, middle - at);
+                            await projection.WriteAsync(handle, Pattern(at, n), 0, login);
+                            at += n;
+                        }
+                        Assert.Equal(middle, projection.GetOpenFileAttr(handle).Length);
+                        Assert.Equal(finals, wire.DeltaFinalSuccesses);
+                        await projection.FsyncAsync(handle, login);
+                        Assert.Equal(stages + 1, wire.DeltaStages);
+                        await projection.FsyncAsync(handle, login);
+                        await projection.WriteAsync(handle, Pattern(middle, checked((int)(length - middle))), 0, login);
+                        Assert.Equal(length, projection.GetOpenFileAttr(handle).Length);
+                        Assert.Equal(finals + 1, wire.DeltaFinalSuccesses);
+                        await projection.FsyncAsync(handle, login);
+                    }
+                    finally { await projection.ReleaseAsync(handle); }
+                    Console.WriteLine($"V8_MANAGED_DIFFERENTIAL_O_APPEND_TWO_FSYNC G{next.ContentGeneration + 1} BYTES={length} CHANGED=2 SAME_HANDLE");
+                }
+                Assert.Equal(stages + 2, wire.DeltaStages);
+                Assert.Equal(finals + 2, wire.DeltaFinalSuccesses);
+                Assert.Equal(2, opens);
+            }, knownLengthTarget: discovered, knownLengthCommunication: communication,
+            allocateKnownLengthOperation: Allocate, allowBoundedRandomReplacement: true,
+            requireKernel: native, allowPrivateDifferentialReplacement: true);
+    }
+
+    [DllImport("libc", EntryPoint = "open", SetLastError = true)]
+    private static extern int NativeAppendOpen([MarshalAs(UnmanagedType.LPUTF8Str)] string path, int flags);
+
     private static Task NativeSequentialReadbackAsync(CistaNasV8SigningIdentityClient client, V8OwnerVolumesSession owner,
         V8OwnOwnerVolume volume, V8ContactIdentityCard card, string name, byte[] volumePassword, long expectedLength,
         CancellationToken login, bool readOnly = false)
