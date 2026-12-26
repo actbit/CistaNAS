@@ -159,21 +159,23 @@ internal static class V8PairedSnapshotVerifier
                 || !V8IdentityEnrollmentProof.Verify(new(card, signing.DerivationVersion, signing.Salt,
                     signing.EnrollmentSignature), expected.DeploymentId, authority.OwnerId))
                 throw new SnapshotRejection("V8 backup owner enrollment does not match.");
-            (directories, childDirectories, names) = await ReadSignedNamesAsync(db, expected, pinnedOwner, card, ct);
+            (directories, childDirectories, var directoryChanges, var directoryRevisions, names) =
+                await ReadSignedNamesAsync(db, expected, pinnedOwner, card, ct);
             var rows = await db.Set<V8NamespaceRenameReceiptRecord>().AsNoTracking()
                 .Where(r => r.DeploymentId == expected.DeploymentId && r.VolumeId == expected.VolumeId)
                 .Take(MaxReceipts + 1).ToArrayAsync(ct);
             if (rows.Length > MaxReceipts || rows.Any(r => r.KeyEpoch != expected.KeyEpoch
                 || r.NodeRevision < 2 || r.OperationId == Guid.Empty || r.ObservedContentGeneration is < 1 or > MaxReceipts
                 || r.CatalogRevision <= r.ObservedContentGeneration || r.CatalogRevision > expected.CatalogRevision)
-                || rows.Select(r => r.CatalogRevision).Distinct().Count() != rows.Length)
+                || rows.Select(r => r.CatalogRevision).Distinct().Count() != rows.Length
+                || rows.Any(r => directoryRevisions.Contains(r.CatalogRevision)))
                 throw new SnapshotRejection("V8 snapshot contains unsupported rename receipt coordinates.");
             renames = rows.GroupBy(r => r.NodeId).ToDictionary(g => g.Key, g => g.ToArray());
-            changes = rows.Length;
+            changes = rows.Length + directoryChanges;
             var terminal = await db.Set<V8NamespaceFileTombstoneRecord>().AsNoTracking()
                 .Where(r => r.DeploymentId == expected.DeploymentId && r.VolumeId == expected.VolumeId)
                 .Take(V8NamespaceProjection.MaxEntries + 1).ToArrayAsync(ct);
-            var revisions = rows.Select(r => r.CatalogRevision).ToHashSet();
+            var revisions = rows.Select(r => r.CatalogRevision).Concat(directoryRevisions).ToHashSet();
             var terminalNodes = new HashSet<Guid>();
             if (terminal.Length > V8NamespaceProjection.MaxEntries || terminal.Any(r => r.KeyEpoch != expected.KeyEpoch
                 || r.CatalogRevision <= r.ObservedContentGeneration || r.CatalogRevision > expected.CatalogRevision
@@ -540,7 +542,7 @@ internal static class V8PairedSnapshotVerifier
 
     // Bounded immutable directory trees. A renamed file's initial anchor and new
     // signed frame are checked separately against its exact durable receipt.
-    private static async Task<(int, int, Dictionary<Guid, V8AuthenticatedNamespaceRecord>)> ReadSignedNamesAsync(
+    private static async Task<(int, int, int, HashSet<long>, Dictionary<Guid, V8AuthenticatedNamespaceRecord>)> ReadSignedNamesAsync(
         AppDbContext db, V8ExpectedSnapshot expected, V8SlotSignerPin pin, V8ContactIdentityCard card, CancellationToken ct)
     {
         var rows = await db.Set<V8NamespaceNodeRecord>().AsNoTracking().Where(n => n.DeploymentId == expected.DeploymentId
@@ -548,7 +550,10 @@ internal static class V8PairedSnapshotVerifier
         if (rows.Length > V8NamespaceProjection.MaxEntries)
             throw new SnapshotRejection("V8 snapshot namespace exceeds its bound.");
         var dirs = rows.Where(n => n.FileId is null).ToDictionary(n => n.NodeId);
-        var rootDirectories = dirs.Values.Where(n => n.ParentNodeId is null).Select(n => n.NodeId).ToHashSet();
+        var history = await V8DirectoryHistory.ReadAsync(db, expected.DeploymentId, expected.VolumeId, expected.KeyEpoch, ct);
+        if (history is null) throw new SnapshotRejection("V8 directory history exceeds its bound.");
+        var directoryRevisions = history.Values.SelectMany(r => r).Select(r => r.CatalogRevision).ToHashSet();
+        int roots = 0, nested = 0;
         var names = new Dictionary<Guid, V8AuthenticatedNamespaceRecord>();
         var siblingKeys = new HashSet<(Guid?, string)>();
         foreach (var row in rows)
@@ -568,10 +573,22 @@ internal static class V8PairedSnapshotVerifier
                     || !names.TryAdd(file, name))
                     throw new SnapshotRejection("V8 snapshot name does not resolve to one initial file.");
             }
-            else if (row.NodeRevision != 1 || name.Mutation.ContentGeneration != 0 || row.NodeId != name.Mutation.OperationId)
-                throw new SnapshotRejection("V8 snapshot contains an unsupported directory operation.");
+            else
+            {
+                history.Remove(row.NodeId, out var receipts);
+                if (V8DirectoryHistory.VerifyLive(name, receipts ?? [], card, expected.CatalogRevision) is not { } initial)
+                    throw new SnapshotRejection("V8 snapshot contains an invalid directory history.");
+                if (initial.Mutation.ParentNodeId is null) roots++; else nested++;
+            }
         }
-        return (rootDirectories.Count, dirs.Count - rootDirectories.Count, names);
+        foreach (var terminal in history)
+        {
+            if (rows.Any(r => r.NodeId == terminal.Key) || V8DirectoryHistory.VerifyTerminal(terminal.Value, card,
+                expected.CatalogRevision) is not { } initial)
+                throw new SnapshotRejection("V8 snapshot contains an invalid terminal directory history.");
+            if (initial.Mutation.ParentNodeId is null) roots++; else nested++;
+        }
+        return (roots, nested, directoryRevisions.Count, directoryRevisions, names);
     }
 
     private static T? Parse<T>(byte[] json)

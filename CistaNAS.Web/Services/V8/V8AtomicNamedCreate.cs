@@ -74,6 +74,11 @@ internal static class V8AtomicNamedCreate
             else if (dir.ParentNodeId is not null) return V8DescriptorWriteResult.Conflict;
         }
         Guid collisionParent = m.ParentNodeId ?? Guid.Empty;
+        if (await db.Set<V8DirectoryMutationReceiptRecord>().AsNoTracking().AnyAsync(r => r.DeploymentId == m.DeploymentId
+            && r.VolumeId == m.VolumeId && r.NodeId == m.NodeId, ct)
+            || await db.Set<V8NamespaceFileTombstoneRecord>().AsNoTracking().AnyAsync(r => r.DeploymentId == m.DeploymentId
+                && r.VolumeId == m.VolumeId && r.NodeId == m.NodeId, ct))
+            return V8DescriptorWriteResult.Conflict;
         if (await names.AnyAsync(n => n.NodeId == m.NodeId || n.FileId == m.FileId
             || n.ParentCollisionKey == collisionParent && n.NameLookupToken == record.NameLookupToken, ct)
             || await names.CountAsync(ct) >= V8NamespaceProjection.MaxEntries)
@@ -100,7 +105,7 @@ internal static class V8AtomicNamedCreate
     {
         if (row.EncryptedName is not { Length: > 88 and <= 375 } frame) return null;
         bool linked = frame.AsSpan().StartsWith("C8M\x02"u8);
-        if (linked ? frame.Length <= 120 || row.NodeRevision < 2 || row.FileId is null
+        if (linked ? frame.Length <= 120 || row.NodeRevision < 2
             : frame.Length > 343 || !frame.AsSpan().StartsWith("C8M\x01"u8)) return null;
         var mutation = new V8NamespaceMutation(row.DeploymentId, row.VolumeId, row.NodeId,
             row.ParentNodeId, row.FileId, row.KeyEpoch, row.NodeRevision,

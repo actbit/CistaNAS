@@ -20,6 +20,9 @@ public sealed record V8AuthenticatedNamespaceRecord(V8NamespaceMutation Mutation
 public sealed record V8RootFileUnlinkProof(V8AuthenticatedNamespaceRecord PreviousName,
     long ObservedContentGeneration, Guid OperationId, byte[] Signature);
 
+public sealed record V8DirectoryUnlinkProof(V8AuthenticatedNamespaceRecord PreviousName,
+    Guid OperationId, byte[] Signature);
+
 public static class V8NamespaceRecords
 {
     private static readonly UTF8Encoding Utf8 = new(false, true);
@@ -187,6 +190,46 @@ public static class V8NamespaceRecords
             V7ContextField.String("generation", observed.ToString(CultureInfo.InvariantCulture)),
             V7ContextField.String("unlink-operation", operation.ToString("N")));
 
+    public static V8DirectoryUnlinkProof SealDirectoryUnlink(V8AuthenticatedNamespaceRecord previous,
+        Guid operationId, V8SlotSignerPin owner, ReadOnlySpan<byte> communicationPassphrase,
+        ReadOnlySpan<byte> signingSalt, int signingVersion)
+    {
+        ArgumentNullException.ThrowIfNull(previous);
+        ArgumentNullException.ThrowIfNull(owner);
+        if (!ValidDirectoryUnlink(previous, operationId) || previous.OwnerId != owner.UserId)
+            throw new ArgumentException("An exact signed directory and fresh terminal operation are required.");
+        var snapshot = previous with { EncryptedName = previous.EncryptedName.ToArray(), Signature = previous.Signature.ToArray() };
+        var signature = V8CommunicationIdentity.SignNamespaceRecord(communicationPassphrase, signingSalt,
+            signingVersion, owner, snapshot.Mutation.DeploymentId, DirectoryUnlinkStatement(snapshot, operationId));
+        return new(snapshot, operationId, signature);
+    }
+
+    public static bool VerifyDirectoryUnlink(V8DirectoryUnlinkProof? proof, V8SlotSignerPin owner, V8ContactIdentityCard card)
+    {
+        if (proof is not { PreviousName: { Mutation: { } m } previous, Signature.Length: V8SlotSignatures.SignatureLength }
+            || !ValidDirectoryUnlink(previous, proof.OperationId)
+            || card?.SigningPublicKey?.Length != V8SlotSignatures.PublicKeyLength)
+            return false;
+        var verifiedCard = card with { SigningPublicKey = card.SigningPublicKey.ToArray() };
+        if (!V8ContactIdentity.TryConfirmPin(verifiedCard, m.DeploymentId, owner.UserId, owner.Fingerprint, out _)) return false;
+        var owned = previous with { EncryptedName = previous.EncryptedName.ToArray(), Signature = previous.Signature.ToArray() };
+        return Verify(m, owner, verifiedCard, owned) && V8SlotSignatures.Verify(DirectoryUnlinkStatement(owned, proof.OperationId),
+            proof.Signature.ToArray(), verifiedCard.SigningPublicKey);
+    }
+
+    private static bool ValidDirectoryUnlink(V8AuthenticatedNamespaceRecord? previous, Guid operation)
+        => previous is { Mutation: { FileId: null, ContentGeneration: 0 } m, Signature.Length: V8SlotSignatures.SignatureLength,
+            EncryptedName.Length: > 60 and <= 315, NameLookupToken.Length: 64 }
+            && Valid(m) && m.NodeRevision < long.MaxValue && operation != Guid.Empty && operation != m.OperationId;
+
+    private static byte[] DirectoryUnlinkStatement(V8AuthenticatedNamespaceRecord previous, Guid operation)
+        => V7BinaryEncoding.EncodeDomain("CistaNAS/v8/directory-unlink/v1",
+            V7ContextField.Bytes("previous", SignatureMessage(previous.Mutation, previous.OwnerId,
+                previous.NameLookupToken, previous.EncryptedName)),
+            V7ContextField.Bytes("previous-signature", previous.Signature),
+            V7ContextField.String("terminal-revision", (previous.Mutation.NodeRevision + 1).ToString(CultureInfo.InvariantCulture)),
+            V7ContextField.String("operation", operation.ToString("N")));
+
     // Full 256-bit link to the exact previous signed opaque frame.
     // The legacy unlinked statement and its serialized shape are unchanged.
     public static string PreviousNameDigest(V8AuthenticatedNamespaceRecord prior)
@@ -245,7 +288,7 @@ public static class V8NamespaceRecords
         && m.DeploymentId != Guid.Empty && m.VolumeId != Guid.Empty && m.NodeId != Guid.Empty
         && m.OperationId != Guid.Empty && m.ParentNodeId != Guid.Empty && m.ParentNodeId != m.NodeId
         && m.FileId != Guid.Empty && (m.FileId is null ? m.ContentGeneration == 0 : m.ContentGeneration > 0)
-        && (m.PreviousNameSha256 is null || m.FileId is not null && m.NodeRevision >= 2
+        && (m.PreviousNameSha256 is null || m.NodeRevision >= 2
             && m.PreviousNameSha256 is { Length: 64 } digest
             && digest.All(c => c is >= '0' and <= '9' or >= 'A' and <= 'F'));
 

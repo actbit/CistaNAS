@@ -31,6 +31,7 @@ using Microsoft.Extensions.DependencyInjection;
 using Microsoft.IdentityModel.Tokens;
 
 using CistaNAS.Client.Api;
+using CistaNAS.FileSystem;
 using CistaNAS.FileSystem.Fuse;
 
 namespace CistaNAS.Tests;
@@ -59,6 +60,9 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
 
     [Fact] public Task OwnerAndRecipientCannotReadNestedUnlinksAcrossGenerationsAfterIndependentRestart()
         => VerifyAsync(second: false, nestedHierarchy: true, hierarchyMoves: true, hierarchyUnlinks: true);
+
+    [Fact] public Task OwnerAndRecipientReopenMovedDirectoriesAndEmptyRemovalsAfterIndependentRestart()
+        => VerifyAsync(second: false, nestedHierarchy: true, hierarchyDirectories: true);
 
     [Fact] public Task OwnerAndRecipientBootstrapFourNamedFilesAfterIndependentRestart()
         => VerifyAsync(second: false, bootstrapMulti: true);
@@ -131,7 +135,7 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
         => Environment.GetEnvironmentVariable("CISTANAS_QA_SEQ_CLI_DLL") is { Length: > 0 }
             ? VerifyAsync(second: false, standaloneCli: true) : Task.CompletedTask;
 
-    private async Task VerifyAsync(bool second, bool drainPublication = false, bool third = false, bool standaloneCli = false, bool randomSecond = false, bool deltaSecond = false, bool deltaAppend = false, bool deltaRename = false, bool deltaUnlink = false, bool largeSequential = false, bool largeDifferential = false, bool largeOverlay = false, bool expandedChanged = false, bool multiDifferential = false, bool bootstrapMulti = false, bool nestedHierarchy = false, bool hierarchyMoves = false, bool abandonedSequential = false, bool hierarchyUnlinks = false)
+    private async Task VerifyAsync(bool second, bool drainPublication = false, bool third = false, bool standaloneCli = false, bool randomSecond = false, bool deltaSecond = false, bool deltaAppend = false, bool deltaRename = false, bool deltaUnlink = false, bool largeSequential = false, bool largeDifferential = false, bool largeOverlay = false, bool expandedChanged = false, bool multiDifferential = false, bool bootstrapMulti = false, bool nestedHierarchy = false, bool hierarchyMoves = false, bool abandonedSequential = false, bool hierarchyUnlinks = false, bool hierarchyDirectories = false)
     {
         bool native = !drainPublication && !deltaSecond && Environment.GetEnvironmentVariable("CISTANAS_QA_SEQ_KERNEL") == "1";
         const string owner = "named-sequential-owner", receiver = "named-sequential-receiver", filename = "received-large.bin";
@@ -1409,10 +1413,11 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                 [filename] = (original, MakeBytes(4133)),
             };
             var deletedFiles = new List<(string Path, V8PinnedReadScope Scope, byte[] Metadata)>();
+            var expectedDirectories = dirs.ToHashSet(StringComparer.Ordinal);
             var prior = Path.Combine(root.FullName, "hierarchy-prior");
             var before = await CaptureStoppedPairAsync(prior, 1);
             var drain = new V8SequentialWriterDrain();
-            await using (var writing = BuildHttps(writerDrain: drain, volumeDifferential: true, volumeBootstrap: true, nestedHierarchy: true, fileMoves: hierarchyMoves, fileUnlinks: hierarchyUnlinks))
+            await using (var writing = BuildHttps(writerDrain: drain, volumeDifferential: true, volumeBootstrap: true, nestedHierarchy: true, fileMoves: hierarchyMoves, fileUnlinks: hierarchyUnlinks, directoryMutations: hierarchyDirectories))
             {
                 await writing.StartAsync();
                 using var client = new CistaNasV8SigningIdentityClient(Origin(writing), await LoginAsync(writing, owner), TrustLoopback());
@@ -1708,6 +1713,190 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                         if (native) Console.WriteLine("V8_UNLINK_NATIVE_NESTED_G1_G2_G3_RECREATE_NEW_ID");
                         Console.WriteLine("V8_UNLINK_STALE_RECEIVER_LEGACY_DENIED_EXACT_REPLAY_RETAINED_3");
                     }
+                    async Task DirectoryScenarios(V8FuseNamedProjection? projection, string? mount)
+                    {
+                        Assert.True(await client.IsOwnerDirectoryMutationAvailableAsync(session, login.Token));
+                        async Task<V8AuthenticatedNamespaceRecord> Dir(string path)
+                            => Assert.Single((await Listing()).Entries.Where(e => e.RelativePath == path && e.FileScope is null)).AuthenticatedName!;
+                        V8AuthenticatedNamespaceRecord Sign(V8AuthenticatedNamespaceRecord old, string leaf, Guid? parent)
+                            => V8NamespaceRecords.Seal(leaf, group, old.Mutation with
+                            {
+                                ParentNodeId = parent, NodeRevision = old.Mutation.NodeRevision + 1, OperationId = Guid.NewGuid(),
+                                PreviousNameSha256 = V8NamespaceRecords.PreviousNameDigest(old),
+                            }, ownerPin, phrase, ownerEnrollment.Salt, 1);
+                        async Task MoveDir(string source, string dest)
+                        {
+                            var old = await Dir(source);
+                            int i = dest.LastIndexOf('/');
+                            var proposed = Sign(old, dest[(i + 1)..], i < 0 ? null : await Parent(dest[..i]));
+                            if (projection is null) Assert.True(await client.MoveVerifiedOwnerDirectoryAsync(session, old, proposed, login.Token));
+                            else if (native) Directory.Move(Path.Combine(mount!, source), Path.Combine(mount!, dest));
+                            else await projection.RenameAsync(source, dest, true, login.Token);
+                            string prefix = source + "/";
+                            foreach (var dir in expectedDirectories.Where(d => d == source || d.StartsWith(prefix, StringComparison.Ordinal)).ToArray())
+                            {
+                                expectedDirectories.Remove(dir);
+                                expectedDirectories.Add(dest + dir[source.Length..]);
+                            }
+                            foreach (var path in expectedFiles.Keys.Where(k => k.StartsWith(prefix, StringComparison.Ordinal)).ToArray())
+                            {
+                                var data = expectedFiles[path];
+                                expectedFiles.Remove(path);
+                                expectedFiles.Add(dest + path[source.Length..], data);
+                            }
+                            var latest = await Dir(dest);
+                            Assert.Equal(old.Mutation.NodeId, latest.Mutation.NodeId);
+                            Assert.Equal(old.Mutation.NodeRevision + 1, latest.Mutation.NodeRevision);
+                            await using var db = Open();
+                            var receipt = await db.Set<V8DirectoryMutationReceiptRecord>().AsNoTracking().SingleAsync(r =>
+                                r.NodeId == latest.Mutation.NodeId && r.NodeRevision == latest.Mutation.NodeRevision);
+                            var exactOld = JsonSerializer.Deserialize<V8AuthenticatedNamespaceRecord>(receipt.PreviousAuthenticatedName)!;
+                            var exactNew = JsonSerializer.Deserialize<V8AuthenticatedNamespaceRecord>(receipt.NewAuthenticatedName!)!;
+                            Assert.True(await client.MoveVerifiedOwnerDirectoryAsync(session, exactOld, exactNew, login.Token));
+                        }
+                        async Task<Guid> CreateDir(string path)
+                        {
+                            int i = path.LastIndexOf('/');
+                            if (projection is null)
+                            {
+                                var record = DirectoryRecord(path[(i + 1)..], i < 0 ? null : await Parent(path[..i]));
+                                Assert.True(i < 0 ? await client.CreateVerifiedOwnerRootDirectoryAsync(session, record, login.Token)
+                                    : await client.CreateVerifiedOwnerNestedDirectoryAsync(session, record, login.Token));
+                            }
+                            else if (native) Directory.CreateDirectory(Path.Combine(mount!, path));
+                            else await projection.MkdirAsync(path, login.Token);
+                            expectedDirectories.Add(path);
+                            return await Parent(path);
+                        }
+                        async Task RemoveDir(string path)
+                        {
+                            var prior = await Dir(path);
+                            if (projection is null)
+                            {
+                                var proof = V8NamespaceRecords.SealDirectoryUnlink(prior, Guid.NewGuid(), ownerPin, phrase, ownerEnrollment.Salt, 1);
+                                Assert.True(await client.UnlinkVerifiedOwnerDirectoryAsync(session, proof, login.Token));
+                            }
+                            else if (native) Directory.Delete(Path.Combine(mount!, path), recursive: false);
+                            else await projection.RmdirAsync(path, login.Token);
+                            expectedDirectories.Remove(path);
+                            Assert.DoesNotContain((await Listing()).Entries, e => e.RelativePath == path);
+                            await using var db = Open();
+                            var terminal = await db.Set<V8DirectoryMutationReceiptRecord>().AsNoTracking()
+                                .SingleAsync(r => r.NodeId == prior.Mutation.NodeId && r.TerminalSignature != null);
+                            var signed = JsonSerializer.Deserialize<V8AuthenticatedNamespaceRecord>(terminal.PreviousAuthenticatedName)!;
+                            Assert.True(await client.UnlinkVerifiedOwnerDirectoryAsync(session,
+                                new(signed, terminal.OperationId, terminal.TerminalSignature!), login.Token));
+                        }
+                        var original = await Dir(dirs[2]);
+                        await MoveDir(dirs[2], "alpha/gamma2");
+                        await MoveDir("alpha/gamma2", "gamma-root");
+                        var current = await Dir("gamma-root");
+                        var cycle = Sign(current, "cycle", await Parent("gamma-root/side"));
+                        Assert.False(await client.MoveVerifiedOwnerDirectoryAsync(session, current, cycle, login.Token));
+                        var stale = Sign(original, "stale", null);
+                        Assert.False(await client.MoveVerifiedOwnerDirectoryAsync(session, original, stale, login.Token));
+                        var occupied = Sign(current, "alpha", null);
+                        Assert.False(await client.MoveVerifiedOwnerDirectoryAsync(session, current, occupied, login.Token));
+                        using (var http = new HttpClient(TrustLoopback()) { BaseAddress = Origin(writing) })
+                        {
+                            http.DefaultRequestHeaders.Authorization = new("Bearer", await LoginAsync(writing, receiver));
+                            using var denied = await http.PostAsJsonAsync($"/api/v8/owner/volumes/{volume:D}/namespace/directory-moves?epoch=1",
+                                new { Previous = current, Proposed = Sign(current, "unauthorized", null) }, login.Token);
+                            Assert.Equal(HttpStatusCode.BadRequest, denied.StatusCode);
+                        }
+                        var nonempty = V8NamespaceRecords.SealDirectoryUnlink(current, Guid.NewGuid(), ownerPin, phrase, ownerEnrollment.Salt, 1);
+                        Assert.False(await client.UnlinkVerifiedOwnerDirectoryAsync(session, nonempty, login.Token));
+                        if (projection is not null)
+                        {
+                            if (native) Assert.ThrowsAny<IOException>(() => Directory.Delete(Path.Combine(mount!, "gamma-root"), false));
+                            else await Assert.ThrowsAsync<E2eeDirectoryNotEmptyException>(() => projection.RmdirAsync("gamma-root", login.Token));
+                        }
+                        Guid firstEmpty = await CreateDir("gamma-root/new-empty");
+                        var firstName = await Dir("gamma-root/new-empty");
+                        using (var http = new HttpClient(TrustLoopback()) { BaseAddress = Origin(writing) })
+                        {
+                            http.DefaultRequestHeaders.Authorization = new("Bearer", await LoginAsync(writing, receiver));
+                            var unauthorized = V8NamespaceRecords.SealDirectoryUnlink(firstName, Guid.NewGuid(), ownerPin, phrase, ownerEnrollment.Salt, 1);
+                            using var denied = await http.PostAsJsonAsync($"/api/v8/owner/volumes/{volume:D}/namespace/directory-unlinks?epoch=1",
+                                unauthorized, login.Token);
+                            Assert.Equal(HttpStatusCode.BadRequest, denied.StatusCode);
+                        }
+                        await RemoveDir("gamma-root/new-empty");
+                        Guid secondEmpty = await CreateDir("gamma-root/new-empty");
+                        Assert.NotEqual(firstEmpty, secondEmpty);
+                        await using (var db = Open())
+                        {
+                            var tombstone = await db.Set<V8DirectoryMutationReceiptRecord>().AsNoTracking()
+                                .SingleAsync(r => r.NodeId == firstEmpty && r.TerminalSignature != null);
+                            var terminalName = JsonSerializer.Deserialize<V8AuthenticatedNamespaceRecord>(tombstone.PreviousAuthenticatedName)!;
+                            Assert.True(await client.UnlinkVerifiedOwnerDirectoryAsync(session,
+                                new(terminalName, tombstone.OperationId, tombstone.TerminalSignature!), login.Token));
+                        }
+                        Assert.Equal(secondEmpty, await Parent("gamma-root/new-empty"));
+                        await MoveDir("gamma-root/new-empty", "alpha/beta/empty-moved");
+                        await RemoveDir("alpha/beta/empty-moved");
+                        await RemoveDir("alpha/beta");
+                        await RemoveDir("alpha");
+                        string newFile = "gamma-root/delta/postmove.bin", edited = "gamma-root/delta/deep.bin";
+                        byte[] extra = MakeBytes(4099);
+                        if (projection is not null)
+                        {
+                            if (native)
+                            {
+                                using var h = File.OpenHandle(Path.Combine(mount!, newFile), FileMode.CreateNew, FileAccess.ReadWrite, FileShare.None);
+                                RandomAccess.Write(h, extra, 0);
+                                Assert.Equal(0, NativeSequentialFsync(h));
+                            }
+                            else
+                            {
+                                ulong h = await projection.OpenAsync(newFile, true, true, false, login.Token, exclusive: true);
+                                try { await projection.WriteAsync(h, extra, 0, login.Token); await projection.FsyncAsync(h, login.Token); }
+                                finally { await projection.ReleaseAsync(h); }
+                            }
+                            await WaitNoHandlesAsync(() => projection.HasActiveHandle);
+                        }
+                        else
+                        {
+                            var f = new V8FileDekContext(deployment, volume, Guid.NewGuid(), 1);
+                            using var input = new MemoryStream(extra, writable: false);
+                            var draft = await client.PrepareNamedOwnerChildFileAsync(session, state, f, Guid.NewGuid(),
+                                await Parent("gamma-root/delta"), "postmove.bin", input, input.Length, volumePass, phrase, login.Token, chunkSize: 4096, nested: true);
+                            await client.BeginOwnerFileSaveAsync(session, draft, login.Token);
+                            for (int n = 0; n < draft.ChunkCount; n++) await client.StageOwnerFileChunkAsync(session, draft, n, login.Token);
+                            Assert.Equal(1, (await client.CommitOwnerFileSaveAsync(session, draft, login.Token)).Generation);
+                        }
+                        await RecordCreated(newFile, extra);
+                        var prior = expectedFiles[edited];
+                        prior.Data[304] = 0x32;
+                        if (projection is not null)
+                        {
+                            if (native)
+                            {
+                                using var h = File.OpenHandle(Path.Combine(mount!, edited), FileMode.Open, FileAccess.ReadWrite, FileShare.None);
+                                RandomAccess.Write(h, new byte[] { 0x32 }, 304);
+                                Assert.Equal(0, NativeSequentialFsync(h));
+                            }
+                            else
+                            {
+                                ulong h = await projection.OpenExistingAsync(edited, true, false, false, login.Token);
+                                try { await projection.WriteAsync(h, new byte[] { 0x32 }, 304, login.Token); await projection.FsyncAsync(h, login.Token); }
+                                finally { await projection.ReleaseAsync(h); }
+                            }
+                            await WaitNoHandlesAsync(() => projection.HasActiveHandle);
+                        }
+                        else
+                        {
+                            var entry = Assert.Single((await Listing()).Entries.Where(e => e.RelativePath == edited));
+                            Assert.Equal(new V8PinnedReadScope(prior.Scope.File, 4), await client.ReplacePrivateDifferentialOwnerFileAsync(session, entry,
+                                new(prior.Scope.File, 4), Guid.NewGuid(), prior.Data.Length, [0],
+                                (_, len, _) => ValueTask.FromResult(prior.Data.AsSpan(0, len).ToArray()),
+                                group, phrase, login.Token, login.Token, fileScoped: true));
+                        }
+                        Advance(edited, prior.Data);
+                        Assert.Equal(23, (await Listing()).CatalogRevision);
+                        if (native) Console.WriteLine("V8_DIRECTORY_NATIVE_SUBTREE_MOVE_REPEAT_RMDIR_RECREATE_WRITE");
+                        Console.WriteLine("V8_DIRECTORY_CYCLE_STALE_COLLISION_NONEMPTY_RECEIVER_DENIED_EXACT_REPLAY");
+                    }
                     if (OperatingSystem.IsLinux())
                     {
                         await WithNativeMountAsync(client, session, state, ownerEnrollment.Card, filename, volumePass, login.Token,
@@ -1759,9 +1948,11 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                                     }
                                     if (hierarchyMoves) await MoveScenarios(projection, mount);
                                     if (hierarchyUnlinks) await UnlinkScenarios(projection, mount);
+                                    if (hierarchyDirectories) await DirectoryScenarios(projection, mount);
                                     if (native)
                                     {
-                                        Assert.Equal(new[] { "delta", "side" }, Directory.GetDirectories(Path.Combine(mount, dirs[2])).Select(Path.GetFileName).Order().ToArray());
+                                        if (!hierarchyDirectories)
+                                            Assert.Equal(new[] { "delta", "side" }, Directory.GetDirectories(Path.Combine(mount, dirs[2])).Select(Path.GetFileName).Order().ToArray());
                                         foreach (var (name, expected) in expectedFiles)
                                         {
                                             using (var reader = File.OpenRead(Path.Combine(mount, name))) Assert.Equal(SHA256.HashData(expected.Data), SHA256.HashData(reader));
@@ -1775,7 +1966,7 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                             }, knownLengthCommunication: phrase, allowBoundedRandomReplacement: true,
                             allowPrivateDifferentialReplacement: true, allowVolumeDifferentialReplacement: true,
                             allowRootMkdir: true, allowNestedMkdir: true, allowNestedFileCreate: true, requireKernel: native,
-                            allowFileMove: hierarchyMoves, allowFileUnlink: hierarchyUnlinks);
+                            allowFileMove: hierarchyMoves, allowFileUnlink: hierarchyUnlinks, allowDirectoryMutation: hierarchyDirectories);
                     }
                     else
                     {
@@ -1813,10 +2004,11 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                         }
                         if (hierarchyMoves) await MoveScenarios(null, null);
                         if (hierarchyUnlinks) await UnlinkScenarios(null, null);
+                        if (hierarchyDirectories) await DirectoryScenarios(null, null);
                     }
                     var final = await Listing();
-                    Assert.Equal(hierarchyUnlinks ? 27 : hierarchyMoves ? 19 : 12, final.CatalogRevision);
-                    Assert.Equal(dirs.Order(), final.Entries.Where(e => e.FileScope is null).Select(e => e.RelativePath).Order());
+                    Assert.Equal(hierarchyDirectories ? 23 : hierarchyUnlinks ? 27 : hierarchyMoves ? 19 : 12, final.CatalogRevision);
+                    Assert.Equal(expectedDirectories.Order(), final.Entries.Where(e => e.FileScope is null).Select(e => e.RelativePath).Order());
                     foreach (var (name, expected) in expectedFiles)
                     {
                         var item = Assert.Single(final.Entries.Where(e => e.RelativePath == name));
@@ -1834,7 +2026,7 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                 .UseSqlite($"Data Source={Path.Combine(prior, V8QuiescedLocalPair.DatabaseFile)};Mode=ReadOnly;Pooling=False").Options))
                 Assert.Equal(before, await V8PairedSnapshotVerifier.VerifySignedNamespaceAsync(old,
                     new LocalStorageProvider(Path.Combine(prior, V8QuiescedLocalPair.ObjectsDirectory)), new(deployment, volume, 1, 1), ownerPin, login.Token));
-            long finalCut = hierarchyUnlinks ? 27 : hierarchyMoves ? 19 : 12;
+            long finalCut = hierarchyDirectories ? 23 : hierarchyUnlinks ? 27 : hierarchyMoves ? 19 : 12;
             var report = await CaptureStoppedPairAsync(pair, finalCut);
             Assert.Equal(report, await V8QuiescedLocalPair.CopyAsync(Path.Combine(pair, V8QuiescedLocalPair.DatabaseFile),
                 Path.Combine(pair, V8QuiescedLocalPair.ObjectsDirectory), work, new(deployment, volume, 1, finalCut), ownerPin, login.Token));
@@ -1854,8 +2046,8 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                 var registered = Assert.IsType<V8ReceiverSlotRegistration>(await recipient.ReadReceiverSlotAsync(recipientSession, slot));
                 var received = Assert.IsType<CistaNasV8SigningIdentityClient.V8ReceivedKey>(await recipient.ReadReceivedKeyAsync(recipientSession, expectedKey, registered, ownerPin));
                 var sharedNames = Assert.IsType<V8VerifiedNamespace>(await recipient.ListVerifiedReceiverNamespaceAsync(recipientSession, received, slotPass, login.Token));
-                Assert.Equal(dirs.Order(), ownerNames.Entries.Where(e => e.FileScope is null).Select(e => e.RelativePath).Order());
-                Assert.Equal(dirs.Order(), sharedNames.Entries.Where(e => e.FileScope is null).Select(e => e.RelativePath).Order());
+                Assert.Equal(expectedDirectories.Order(), ownerNames.Entries.Where(e => e.FileScope is null).Select(e => e.RelativePath).Order());
+                Assert.Equal(expectedDirectories.Order(), sharedNames.Entries.Where(e => e.FileScope is null).Select(e => e.RelativePath).Order());
                 foreach (var (name, expected) in expectedFiles)
                 {
                     var a = Assert.Single(ownerNames.Entries.Where(e => e.RelativePath == name));
@@ -1867,7 +2059,7 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                     byte[] hash = SHA256.HashData(expected.Data);
                     Assert.Equal(hash, await HashReader(ar));
                     Assert.Equal(hash, await HashReader(br));
-                    Console.WriteLine($"V8_{(hierarchyUnlinks ? "UNLINK" : hierarchyMoves ? "MOVES" : "HIERARCHY")}_INDEPENDENT_OWNER_RECIPIENT_SHA {Convert.ToHexString(hash)} BYTES={expected.Data.Length} G{expected.Scope.ContentGeneration}");
+                    Console.WriteLine($"V8_{(hierarchyDirectories ? "DIRECTORY" : hierarchyUnlinks ? "UNLINK" : hierarchyMoves ? "MOVES" : "HIERARCHY")}_INDEPENDENT_OWNER_RECIPIENT_SHA {Convert.ToHexString(hash)} BYTES={expected.Data.Length} G{expected.Scope.ContentGeneration}");
                 }
                 foreach (var deleted in deletedFiles)
                 {
@@ -1891,7 +2083,7 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                                 using (var reader = File.OpenRead(Path.Combine(mount, name))) Assert.Equal(SHA256.HashData(expected.Data), SHA256.HashData(reader));
                                 await WaitNoHandlesAsync(() => projection.HasActiveHandle);
                             }
-                            Console.WriteLine(hierarchyUnlinks ? "V8_UNLINK_NATIVE_INDEPENDENT_READONLY_THREE_SHA" : hierarchyMoves
+                            Console.WriteLine(hierarchyDirectories ? "V8_DIRECTORY_NATIVE_INDEPENDENT_READONLY_FOUR_SHA" : hierarchyUnlinks ? "V8_UNLINK_NATIVE_INDEPENDENT_READONLY_THREE_SHA" : hierarchyMoves
                                 ? "V8_MOVES_NATIVE_INDEPENDENT_READONLY_THREE_SHA" : "V8_HIERARCHY_NATIVE_INDEPENDENT_READONLY_THREE_SHA");
                         }), readOnly: true);
             }
@@ -2800,7 +2992,7 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
         WebApplication BuildHttps(V8PinnedReadScope? namedTarget = null, bool enableSecondNamedReplacement = false,
             V8SequentialWriterDrain? writerDrain = null, IStorageProvider? sequentialObjects = null,
             string? restoredDatabase = null, IStorageProvider? restoredReadObjects = null,
-            bool enableBoundedNamedHistory = false, bool volumeDifferential = false, bool volumeBootstrap = false, bool nestedHierarchy = false, bool fileMoves = false, bool fileUnlinks = false)
+            bool enableBoundedNamedHistory = false, bool volumeDifferential = false, bool volumeBootstrap = false, bool nestedHierarchy = false, bool fileMoves = false, bool fileUnlinks = false, bool directoryMutations = false)
         {
             bool restoredReadOnly = restoredDatabase is not null;
             if (restoredReadOnly != (restoredReadObjects is not null) || restoredReadOnly && (namedTarget is not null || volumeDifferential || volumeBootstrap || nestedHierarchy))
@@ -2889,6 +3081,7 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                 app.MapV8NamespaceRenames(deployment, sharedDrain);
                 if (fileMoves) app.MapV8NamespaceFileMoves(deployment, sharedDrain);
                 if (fileUnlinks) app.MapV8NamespaceFileUnlinks(deployment, sharedDrain);
+                if (directoryMutations) app.MapV8DirectoryMutations(deployment, sharedDrain);
                 app.MapV8NamespaceUnlinks(deployment, sharedDrain);
             }
             if (volumeBootstrap)

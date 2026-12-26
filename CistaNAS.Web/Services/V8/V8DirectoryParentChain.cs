@@ -20,7 +20,7 @@ internal static class V8DirectoryParentChain
             if (id == Guid.Empty || ++depth >= V8NamespaceProjection.MaxDepth || !seen.Add(id)
                 || !directories.TryGetValue(id, out var directory) || directory.NodeId != id
                 || directory.DeploymentId != deployment || directory.VolumeId != volume || directory.KeyEpoch != epoch
-                || directory.FileId is not null || directory.NodeRevision != 1
+                || directory.FileId is not null || directory.NodeRevision < 1
                 || (directory.ParentNodeId ?? Guid.Empty) != directory.ParentCollisionKey
                 || verify is not null && !verify(directory))
                 return false;
@@ -39,11 +39,14 @@ internal static class V8DirectoryParentChain
             .Where(n => n.DeploymentId == child.DeploymentId && n.VolumeId == child.VolumeId && n.FileId == null)
             .Take(V8NamespaceProjection.MaxEntries + 1).ToArrayAsync(ct);
         if (rows.Length > V8NamespaceProjection.MaxEntries) return false;
-        var pin = new V8SlotSignerPin(card.UserId, card.Fingerprint);
+        long? revision = await db.V8VolumeAuthorities.AsNoTracking().Where(v => v.DeploymentId == child.DeploymentId
+            && v.VolumeId == child.VolumeId && v.KeyEpoch == child.KeyEpoch && v.OwnerId == card.UserId && !v.IsRetired)
+            .Select(v => v.CatalogRevision).SingleOrDefaultAsync(ct);
+        var history = await V8DirectoryHistory.ReadAsync(db, child.DeploymentId, child.VolumeId, child.KeyEpoch, ct);
+        if (revision is null || history is null) return false;
         return TryDepth(rows.ToDictionary(n => n.NodeId), child.DeploymentId, child.VolumeId, child.KeyEpoch,
             child.NodeId, child.ParentNodeId, out _, row =>
-                V8AtomicNamedCreate.Unpack(row, pin.UserId) is { Mutation: { ContentGeneration: 0 } mutation } signed
-                && mutation.OperationId == mutation.NodeId
-                && V8NamespaceRecords.Verify(mutation, pin, card, signed));
+                V8DirectoryHistory.VerifyLive(V8AtomicNamedCreate.Unpack(row, card.UserId),
+                    history.GetValueOrDefault(row.NodeId) ?? [], card, revision.Value) is not null);
     }
 }

@@ -60,6 +60,7 @@ public readonly struct PosixResult(int value) : IEquatable<PosixResult>
             ENOTSUP = LinuxResult.ENOTSUP;
             ENOSYS = LinuxResult.ENOSYS;
             ENAMETOOLONG = LinuxResult.ENAMETOOLONG;
+            ENOTEMPTY = LinuxResult.ENOTEMPTY;
         }
 #if NETCOREAPP
         else if (RuntimeInformation.IsOSPlatform(OSPlatform.FreeBSD))
@@ -67,6 +68,7 @@ public readonly struct PosixResult(int value) : IEquatable<PosixResult>
             ENOTSUP = FreeBSDResult.ENOTSUP;
             ENOSYS = FreeBSDResult.ENOSYS;
             ENAMETOOLONG = FreeBSDResult.ENAMETOOLONG;
+            ENOTEMPTY = FreeBSDResult.ENOTEMPTY;
         }
 #endif
         else
@@ -114,6 +116,7 @@ public readonly struct PosixResult(int value) : IEquatable<PosixResult>
     public static readonly PosixResult ENOTSUP;
     public static readonly PosixResult ENOSYS;
     public static readonly PosixResult ENAMETOOLONG;
+    public static readonly PosixResult ENOTEMPTY;
 }
 
 /// <summary>
