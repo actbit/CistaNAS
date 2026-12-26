@@ -25,12 +25,13 @@ internal static class V8PrivateDifferentialEndpoints
     };
     internal static void MapPrivateNamedDifferentialReplacement(this IEndpointRouteBuilder app,
         V8FileDekContext file, V8SlotSignerPin pin, Func<AppDbContext> open, IStorageProvider objects,
-        bool explicitlyEnabled, V8SequentialWriterDrain? writerDrain = null)
+        bool explicitlyEnabled, V8SequentialWriterDrain? writerDrain = null, V8DeltaWriteLimits? writeLimits = null)
     {
         if (!explicitlyEnabled) return;
         if (file.DeploymentId == Guid.Empty || file.VolumeId == Guid.Empty || file.FileId == Guid.Empty
             || file.KeyEpoch < 1 || string.IsNullOrWhiteSpace(pin.UserId) || !objects.SupportsImmutableCreate)
             throw new ArgumentException("An exact private immutable owner-file capability is required.");
+        var policy = writeLimits ?? V8DeltaWriteLimits.Default;
         var drain = V8OwnerWriteLifecycle.Bind(app, writerDrain);
         var api = app.MapGroup(V8PrivateDifferentialHttp.Route)
             .RequireAuthorization(new AuthorizeAttribute { AuthenticationSchemes = JwtBearerDefaults.AuthenticationScheme });
@@ -51,7 +52,9 @@ internal static class V8PrivateDifferentialEndpoints
             { return Results.StatusCode(StatusCodes.Status503ServiceUnavailable); }
         });
 
-        api.MapGet("/capability", async Task<IResult> (Guid volume, CancellationToken ct) =>
+        api.MapGet("/capability", (Guid volume, CancellationToken ct) => Capability(volume, false, ct));
+        api.MapGet("/capability-v2", (Guid volume, CancellationToken ct) => Capability(volume, true, ct));
+        async Task<IResult> Capability(Guid volume, bool extended, CancellationToken ct)
         {
             if (volume != file.VolumeId) return Results.NotFound();
             await using var db = open();
@@ -61,12 +64,16 @@ internal static class V8PrivateDifferentialEndpoints
             if (row is null || row.Generation is < 2 or >= V8DeltaSavePreparation.MaxGeneration)
                 return Results.NotFound();
             var current = new V8PinnedReadScope(file, row.Generation);
-            Guid? save = row.Generation == 2
-                ? (await new V8SequentialCommittedReadService(db).DescribeNamedOwnAsync(current, pin, ct))?.Reservation.SaveId
-                : (await new V8DeltaCommittedStore(db, objects, pin).DescribeOwnAsync(current, ct))?.Intent.SaveId;
-            return save is { } id && id != Guid.Empty
-                ? Results.Ok(new V8PinnedReadScope(file, row.Generation + 1)) : Results.NotFound();
-        });
+            long maxLength = extended ? policy.MaxPlainLength : Math.Min(policy.MaxPlainLength, V8DeltaSavePreparation.MaxLength);
+            long? length = row.Generation == 2
+                ? (await new V8SequentialCommittedReadService(db).DescribeNamedOwnAsync(current, pin, ct))?.Reservation.Length
+                : (await new V8DeltaCommittedStore(db, objects, pin, policy).DescribeOwnAsync(current, ct))?.Intent.Length;
+            if (length is null || length < 0 || length > maxLength) return Results.NotFound();
+            var target = new V8PinnedReadScope(file, row.Generation + 1);
+            return extended
+                ? Results.Ok(new V8PrivateDifferentialCapability(V8PrivateDifferentialHttp.CapabilityVersion, target, maxLength))
+                : Results.Ok(target);
+        }
 
         // A private hint identifies the current predecessor's operation ID.
         // The client must verify the ordinary signed namespace and layout
@@ -78,7 +85,7 @@ internal static class V8PrivateDifferentialEndpoints
             await using var db = open();
             Guid? save = generation == 2
                 ? (await new V8SequentialCommittedReadService(db).DescribeNamedOwnAsync(scope, pin, ct))?.Reservation.SaveId
-                : (await new V8DeltaCommittedStore(db, objects, pin).DescribeOwnAsync(scope, ct))?.Intent.SaveId;
+                : (await new V8DeltaCommittedStore(db, objects, pin, policy).DescribeOwnAsync(scope, ct))?.Intent.SaveId;
             return save is { } id && id != Guid.Empty
                 ? Results.Ok(new V8PrivateDifferentialBaseline(scope, id)) : Results.NotFound();
         });
@@ -91,7 +98,7 @@ internal static class V8PrivateDifferentialEndpoints
                 || target.ContentGeneration is < 3 or > V8DeltaSavePreparation.MaxGeneration)
                 return Results.NotFound();
             await using var db = open();
-            await new V8DeltaCommittedStore(db, objects, pin).BeginDraftAsync(plan, ct);
+            await new V8DeltaCommittedStore(db, objects, pin, policy).BeginDraftAsync(plan, ct);
             return Results.NoContent();
         });
 
@@ -99,14 +106,14 @@ internal static class V8PrivateDifferentialEndpoints
             HttpContext http, long generation, Guid save, int ordinal, int revision, CancellationToken ct) =>
         {
             if (generation is < 3 or > V8DeltaSavePreparation.MaxGeneration || save == Guid.Empty
-                || ordinal is < 0 or >= V8DeltaSavePreparation.MaxChunks || revision is < 0 or > 32
+                || ordinal is < 0 or >= V8DeltaSavePreparation.MaxSupportedChunks || revision is < 0 or > 32
                 || http.Request.ContentLength is not (> 0 and <= V8PrivateDifferentialHttp.MaxChunkBody)
                 || !string.Equals(http.Request.ContentType, "application/octet-stream", StringComparison.OrdinalIgnoreCase)
                 || !http.Request.Headers.TryGetValue(V8PrivateDifferentialHttp.HashHeader, out var header)
                 || header.Count != 1 || header[0] is not { Length: 64 } hash)
                 return Results.BadRequest();
             await using var db = open();
-            await new V8DeltaCommittedStore(db, objects, pin).StageDraftChunkAsync(new(file, generation), save,
+            await new V8DeltaCommittedStore(db, objects, pin, policy).StageDraftChunkAsync(new(file, generation), save,
                 new(ordinal, revision, (int)http.Request.ContentLength.Value, hash, true), http.Request.Body, ct);
             return Results.NoContent();
         });
@@ -119,7 +126,7 @@ internal static class V8PrivateDifferentialEndpoints
                 || target.ContentGeneration is < 3 or > V8DeltaSavePreparation.MaxGeneration)
                 return Results.NotFound();
             await using var db = open();
-            return Results.Ok(await new V8DeltaCommittedStore(db, objects, pin).FinalizeCompactDraftAsync(header, ct));
+            return Results.Ok(await new V8DeltaCommittedStore(db, objects, pin, policy).FinalizeCompactDraftAsync(header, ct));
         });
 
         api.MapPost("/draft/final", async Task<IResult> (HttpContext http, CancellationToken ct) =>
@@ -128,7 +135,7 @@ internal static class V8PrivateDifferentialEndpoints
             var intent = await http.Request.ReadFromJsonAsync<V8DeltaIntent>(IntentJson, ct);
             if (!Matches(intent)) return Results.NotFound();
             await using var db = open();
-            return Results.Ok(await new V8DeltaCommittedStore(db, objects, pin).FinalizeDraftAsync(intent!, ct));
+            return Results.Ok(await new V8DeltaCommittedStore(db, objects, pin, policy).FinalizeDraftAsync(intent!, ct));
         });
 
         api.MapPost("/begin", async Task<IResult> (HttpContext http, CancellationToken ct) =>
@@ -137,7 +144,7 @@ internal static class V8PrivateDifferentialEndpoints
             var intent = await http.Request.ReadFromJsonAsync<V8DeltaIntent>(IntentJson, ct);
             if (!Matches(intent)) return Results.NotFound();
             await using var db = open();
-            await new V8DeltaCommittedStore(db, objects, pin).BeginAsync(intent!, ct);
+            await new V8DeltaCommittedStore(db, objects, pin, policy).BeginAsync(intent!, ct);
             return Results.NoContent();
         });
 
@@ -145,12 +152,12 @@ internal static class V8PrivateDifferentialEndpoints
             HttpContext http, long generation, Guid save, int ordinal, CancellationToken ct) =>
         {
             if (generation is < 3 or > V8DeltaSavePreparation.MaxGeneration || save == Guid.Empty
-                || ordinal is < 0 or >= V8DeltaSavePreparation.MaxChunks
+                || ordinal is < 0 or >= V8DeltaSavePreparation.MaxSupportedChunks
                 || http.Request.ContentLength is not (> 0 and <= V8PrivateDifferentialHttp.MaxChunkBody)
                 || !string.Equals(http.Request.ContentType, "application/octet-stream", StringComparison.OrdinalIgnoreCase))
                 return Results.BadRequest();
             await using var db = open();
-            var service = new V8DeltaCommittedStore(db, objects, pin);
+            var service = new V8DeltaCommittedStore(db, objects, pin, policy);
             var intent = await service.LoadBoundIntentAsync(new(file, generation), save, ct);
             if (intent is null || ordinal >= intent.Chunks.Count || !intent.Chunks[ordinal].Changed)
                 return Results.NotFound();
@@ -165,7 +172,7 @@ internal static class V8PrivateDifferentialEndpoints
             var intent = await http.Request.ReadFromJsonAsync<V8DeltaIntent>(IntentJson, ct);
             if (!Matches(intent)) return Results.NotFound();
             await using var db = open();
-            var service = new V8DeltaCommittedStore(db, objects, pin);
+            var service = new V8DeltaCommittedStore(db, objects, pin, policy);
             if (await service.LoadBoundIntentAsync(intent!.Target, intent.SaveId, ct) is null)
                 return Results.NotFound();
             return Results.Ok(await service.FinalizeAsync(intent, ct));

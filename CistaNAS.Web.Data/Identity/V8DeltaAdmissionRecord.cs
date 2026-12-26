@@ -38,7 +38,7 @@ public sealed class V8DeltaAdmissionRecord
                 table.HasCheckConstraint("CK_V8DeltaAdmissions_V1",
                     "\"FormatVersion\" = 1 AND \"KeyEpoch\" >= 1 AND \"ExpectedGeneration\" BETWEEN 2 AND 33");
                 table.HasCheckConstraint("CK_V8DeltaAdmissions_Bounds",
-                    "\"PlaintextLength\" BETWEEN 0 AND 33554432 AND \"ChunkBytes\" = 1048576 AND \"ReservedCiphertextBytes\" BETWEEN 0 AND 16777680");
+                    "\"PlaintextLength\" BETWEEN 0 AND 68719476736 AND \"ChunkBytes\" = 1048576 AND \"ReservedCiphertextBytes\" BETWEEN 0 AND 16777680");
                 table.HasCheckConstraint("CK_V8DeltaAdmissions_DigestLength", "length(\"IntentSha256\") = 32");
             });
             row.HasKey(r => new { r.DeploymentId, r.VolumeId, r.FileId, r.SaveId });
@@ -61,7 +61,7 @@ public sealed class V8DeltaAdmissionRecord
             row.ToTable("V8DeltaChunks", table =>
             {
                 table.HasCheckConstraint("CK_V8DeltaChunks_Bounds",
-                    "\"Ordinal\" BETWEEN 0 AND 31 AND \"Revision\" BETWEEN 0 AND 32 AND \"CiphertextLength\" BETWEEN 28 AND 1048620 AND length(\"CiphertextSha256\") = 32");
+                    "\"Ordinal\" BETWEEN 0 AND 65535 AND \"Revision\" BETWEEN 0 AND 32 AND \"CiphertextLength\" BETWEEN 28 AND 1048620 AND length(\"CiphertextSha256\") = 32");
                 table.HasCheckConstraint("CK_V8DeltaChunks_Origin",
                     "(\"OriginKind\" = 1 AND \"Revision\" = 0 AND \"OriginSaveId\" <> \"SaveId\") OR (\"OriginKind\" = 2 AND \"OriginSaveId\" = \"SaveId\") OR (\"OriginKind\" = 3 AND \"OriginSaveId\" <> \"SaveId\")");
             });

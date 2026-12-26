@@ -5,34 +5,67 @@ using CistaNAS.Shared.Crypto.V8;
 
 namespace CistaNAS.Client.Api;
 
+internal sealed record V8PrivateDifferentialWriteCapability(string Protocol, V8PinnedReadScope Target, long MaxPlainLength);
+
 public sealed partial class CistaNasV8SigningIdentityClient
 {
     internal const long PrivateDifferentialMaxLength = V8DeltaSavePreparation.MaxLength;
+    internal const long PrivateDifferentialMaxSupportedLength = V8DeltaSavePreparation.MaxSupportedLength;
     internal const int PrivateDifferentialMaxChangedChunks = 16;
 
     // A private file capability is only a hint. The mount must independently
     // verify the selected signed name and exact predecessor before accepting writes.
     internal async Task<V8PinnedReadScope?> ReadPrivateDifferentialCapabilityAsync(V8OwnerVolumesSession login,
         Guid volumeId, CancellationToken ct = default)
+        => (await ReadPrivateDifferentialWriteCapabilityAsync(login, volumeId, ct))?.Target;
+
+    internal async Task<V8PrivateDifferentialWriteCapability?> ReadPrivateDifferentialWriteCapabilityAsync(
+        V8OwnerVolumesSession login, Guid volumeId, CancellationToken ct = default)
     {
         var expected = GetExpectedOwnerScope(login, volumeId);
         if (!IsNumericLoopbackSession) return null;
         using var deadline = ReceiverDeadline(ct);
-        using var request = CreateRequest(HttpMethod.Get, V8PrivateDifferentialHttp.Route + $"/capability?volume={volumeId:D}");
-        using var response = await _http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, deadline.Token);
-        if (response.StatusCode == HttpStatusCode.NotFound
-            || response.StatusCode == HttpStatusCode.OK && response.Content.Headers.ContentType?.MediaType == "text/html")
-            return null;
-        if (response.StatusCode == HttpStatusCode.ServiceUnavailable)
-            throw new InvalidOperationException("The private V8 differential writer is stopped.");
-        if (response.StatusCode != HttpStatusCode.OK || response.Headers.CacheControl?.NoStore != true)
-            throw new InvalidDataException("The private V8 differential capability is invalid.");
-        var target = await ReadReceiverJsonAsync<V8PinnedReadScope>(response, 4096, deadline.Token);
+        V8PrivateDifferentialCapability? capability;
+        using (var request = CreateRequest(HttpMethod.Get, V8PrivateDifferentialHttp.Route + $"/capability-v2?volume={volumeId:D}"))
+        using (var response = await _http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, deadline.Token))
+        {
+            if (Missing(response)) capability = null;
+            else
+            {
+                RequireCapabilityResponse(response);
+                capability = await ReadReceiverJsonAsync<V8PrivateDifferentialCapability>(response, 4096, deadline.Token);
+                if (capability.Protocol != V8PrivateDifferentialHttp.CapabilityVersion)
+                    throw new InvalidDataException("Unknown private differential capability.");
+            }
+        }
+        // Old private hosts retain their original bounded capability.
+        if (capability is null)
+        {
+            using var request = CreateRequest(HttpMethod.Get, V8PrivateDifferentialHttp.Route + $"/capability?volume={volumeId:D}");
+            using var response = await _http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, deadline.Token);
+            if (Missing(response)) return null;
+            RequireCapabilityResponse(response);
+            capability = new("private-differential-v1",
+                await ReadReceiverJsonAsync<V8PinnedReadScope>(response, 4096, deadline.Token), V8DeltaSavePreparation.MaxLength);
+        }
+        var target = capability.Target;
+        if (capability.MaxPlainLength is <= 0 or > V8DeltaSavePreparation.MaxSupportedLength)
+            throw new InvalidDataException("Invalid private differential logical capacity.");
         if (target.ContentGeneration is < 3 or > V8DeltaSavePreparation.MaxGeneration
             || target.File is not { } file || file.DeploymentId != expected.DeploymentId || file.VolumeId != expected.VolumeId
             || file.KeyEpoch != expected.KeyEpoch || file.FileId == Guid.Empty)
             throw new InvalidDataException("The private differential hint does not match the selected owner volume.");
-        return target;
+        return new(capability.Protocol, target, capability.MaxPlainLength);
+
+        static bool Missing(HttpResponseMessage response) => response.StatusCode == HttpStatusCode.NotFound
+            || response.StatusCode == HttpStatusCode.OK && response.Content.Headers.ContentType?.MediaType == "text/html";
+        static void RequireCapabilityResponse(HttpResponseMessage response)
+        {
+            if (response.StatusCode == HttpStatusCode.ServiceUnavailable)
+                throw new InvalidOperationException("The private V8 differential writer is stopped.");
+            if (response.StatusCode != HttpStatusCode.OK || response.Headers.CacheControl?.NoStore != true)
+                throw new InvalidDataException("The private V8 differential capability is invalid.");
+        }
     }
 
     internal async Task<V8PinnedReadScope> ReplacePrivateDifferentialOwnerFileAsync(V8OwnerVolumesSession login,
@@ -42,6 +75,9 @@ public sealed partial class CistaNasV8SigningIdentityClient
     {
         RequireOwnerVolumesSession(login);
         using var linked = CancellationTokenSource.CreateLinkedTokenSource(loginLifetime, ct);
+        var capability = await ReadPrivateDifferentialWriteCapabilityAsync(login, target.File.VolumeId, linked.Token);
+        if (capability?.Target != target || length < 0 || length > capability.MaxPlainLength)
+            throw new InvalidDataException("The exact private differential capability does not authorize this file length.");
         var (layout, save) = await ReadPrivateDifferentialBaselineAsync(login, entry, groupKey, loginLifetime, linked.Token);
         if (layout.Scope.File != target.File || layout.Scope.ContentGeneration != target.ContentGeneration - 1)
             throw new InvalidDataException("The verified differential predecessor changed.");
@@ -70,9 +106,9 @@ public sealed partial class CistaNasV8SigningIdentityClient
                         throw new InvalidDataException("Unexpected differential draft reservation response.");
                 }
                 finally { CryptographicOperations.ZeroMemory(json); }
-            });
+            }, maxLength: capability.MaxPlainLength);
         if (intent.Target != target) throw new InvalidDataException("Wrong prepared differential target.");
-        return await ConfirmPrivateDifferentialAsync(login, intent, "/draft/final-compact", linked.Token, compact: true);
+        return await ConfirmPrivateDifferentialAsync(login, intent, "/draft/final-compact", linked.Token, compact: true, bindDigest: capability.Protocol == V8PrivateDifferentialHttp.CapabilityVersion);
     }
 
     // Only the ordinary independently verified namespace entry is accepted
@@ -159,11 +195,11 @@ public sealed partial class CistaNasV8SigningIdentityClient
     }
 
     private async Task<V8PinnedReadScope> ConfirmPrivateDifferentialAsync(V8OwnerVolumesSession login, V8DeltaIntent intent,
-        string path, CancellationToken token, bool compact = false)
+        string path, CancellationToken token, bool compact = false, bool bindDigest = false)
     {
         var wireJson = new JsonSerializerOptions(JsonSerializerDefaults.Web);
         byte[] json = compact
-            ? JsonSerializer.SerializeToUtf8Bytes(V8DeltaDraftFinalHeader.FromIntent(intent), wireJson)
+            ? JsonSerializer.SerializeToUtf8Bytes(V8DeltaDraftFinalHeader.FromIntent(intent, bindDigest), wireJson)
             : JsonSerializer.SerializeToUtf8Bytes(intent, wireJson);
         try
         {

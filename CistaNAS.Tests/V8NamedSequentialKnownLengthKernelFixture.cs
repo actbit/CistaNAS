@@ -416,15 +416,107 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
     [DllImport("libc", EntryPoint = "open", SetLastError = true)]
     private static extern int NativeAppendOpen([MarshalAs(UnmanagedType.LPUTF8Str)] string path, int flags);
 
+    private static readonly long LargeDeltaPatchOffset = 80L * 1024 * 1024 - 2;
+    private static readonly byte[] LargeDeltaPatch = [0x81, 0x42, 0x63, 0x94];
+
+    // Actual large random edit across two existing high ordinals, truncate off a
+    // whole tail ordinal, then append through O_APPEND to reintroduce it.
+    private static async Task LargeDeltaRandomLifecycleAsync(CistaNasV8SigningIdentityClient client,
+        V8OwnerVolumesSession owner, V8OwnOwnerVolume volume, V8ContactIdentityCard card, string name,
+        V8PinnedReadScope target, byte[] volumePassword, byte[] communication, long initialLength,
+        long finalLength, LoseNamedFinalize wire, CancellationToken login, bool native)
+    {
+        var discovered = Assert.IsType<V8PrivateDifferentialWriteCapability>(
+            await client.ReadPrivateDifferentialWriteCapabilityAsync(owner, volume.Scope.VolumeId, login));
+        Assert.Equal(target, discovered.Target);
+        Assert.Equal(100L * 1024 * 1024, discovered.MaxPlainLength);
+        long shortened = 96L * 1024 * 1024 - 17;
+        byte[] suffix = Enumerable.Range(0, checked((int)(finalLength - shortened)))
+            .Select(i => unchecked((byte)((shortened + i) * 53 + 11))).ToArray();
+        await WithNativeMountAsync(client, owner, volume, card, name, volumePassword, login,
+            async (projection, mount, path) =>
+            {
+                if (native)
+                {
+                    await RunKernelAsync(mount, () => LinuxE2eeFuseMountHost.RunV8OwnerForeground(projection), async () =>
+                    {
+                        using (var handle = File.OpenHandle(path, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+                        {
+                            Assert.Equal(initialLength, RandomAccess.GetLength(handle));
+                            RandomAccess.Write(handle, LargeDeltaPatch, LargeDeltaPatchOffset);
+                            byte[] patch = new byte[4];
+                            Assert.Equal(4, RandomAccess.Read(handle, patch, LargeDeltaPatchOffset));
+                            Assert.Equal(LargeDeltaPatch, patch);
+                            Assert.Equal(0, NativeSequentialFtruncate(handle, shortened));
+                            Assert.Equal(shortened, RandomAccess.GetLength(handle));
+                            Assert.Equal(0, wire.DeltaFinalSuccesses);
+                            Assert.Equal(0, NativeSequentialFsync(handle));
+                        }
+                        await WaitNoHandlesAsync(() => projection.HasActiveHandle);
+                        using (var verify = File.OpenRead(path))
+                        using (var expected = new GeneratedBytes(shortened, LargeDeltaPatchOffset, LargeDeltaPatch))
+                            Assert.Equal(SHA256.HashData(expected), SHA256.HashData(verify));
+                        await WaitNoHandlesAsync(() => projection.HasActiveHandle);
+                        int fd = NativeAppendOpen(path, 1 | 0x400);
+                        Assert.True(fd >= 0, $"open errno {Marshal.GetLastPInvokeError()}");
+                        using (var handle = new SafeFileHandle((IntPtr)fd, ownsHandle: true))
+                        {
+                            Assert.Equal(shortened, RandomAccess.GetLength(handle));
+                            RandomAccess.Write(handle, suffix, 0); // stale offset; O_APPEND selects EOF
+                            Assert.Equal(finalLength, RandomAccess.GetLength(handle));
+                            Assert.Equal(0, NativeSequentialFsync(handle));
+                        }
+                        await WaitNoHandlesAsync(() => projection.HasActiveHandle);
+                        using (var verify = File.OpenRead(path))
+                        using (var expected = new GeneratedBytes(finalLength, LargeDeltaPatchOffset, LargeDeltaPatch))
+                            Assert.Equal(SHA256.HashData(expected), SHA256.HashData(verify));
+                        Console.WriteLine($"V8_DELTA_LARGE_NATIVE_RANDOM_TRUNCATE_APPEND_FULL_SHA BYTES={finalLength} G4");
+                    });
+                }
+                else
+                {
+                    ulong handle = await projection.OpenExistingAsync(name, true, false, false, login);
+                    try
+                    {
+                        Assert.Equal(initialLength, projection.GetOpenFileAttr(handle).Length);
+                        await projection.WriteAsync(handle, LargeDeltaPatch, LargeDeltaPatchOffset, login);
+                        byte[] patch = new byte[4];
+                        Assert.Equal(4, await projection.ReadAsync(handle, patch, LargeDeltaPatchOffset, login));
+                        Assert.Equal(LargeDeltaPatch, patch);
+                        await projection.TruncateAsync(handle, shortened, login);
+                        Assert.Equal(shortened, projection.GetOpenFileAttr(handle).Length);
+                        Assert.Equal(0, wire.DeltaFinalSuccesses);
+                        await projection.FsyncAsync(handle, login);
+                    }
+                    finally { await projection.ReleaseAsync(handle); }
+                    handle = await projection.OpenExistingAsync(name, true, true, false, login, append: true);
+                    try
+                    {
+                        await projection.WriteAsync(handle, suffix, 0, login);
+                        Assert.Equal(finalLength, projection.GetOpenFileAttr(handle).Length);
+                        await projection.FsyncAsync(handle, login);
+                    }
+                    finally { await projection.ReleaseAsync(handle); }
+                    Console.WriteLine($"V8_DELTA_LARGE_MANAGED_RANDOM_TRUNCATE_APPEND BYTES={finalLength} G4");
+                }
+                Assert.Equal(5 + wire.DraftStageDropped, wire.DeltaStages);
+                Assert.Equal(2 + wire.DraftFinalDropped, wire.DeltaFinalSuccesses);
+                Assert.True(wire.DraftExactStageRetry);
+                Assert.All(wire.DraftCompactFinalBodies, b => Assert.InRange(b.Length, 1, 8 * 1024));
+                Assert.Equal(wire.DraftCompactFinalBodies[0], wire.DraftCompactFinalBodies[1]);
+            }, knownLengthTarget: discovered.Target, knownLengthCommunication: communication,
+            allowBoundedRandomReplacement: true, requireKernel: native, allowPrivateDifferentialReplacement: true);
+    }
+
     private static Task NativeSequentialReadbackAsync(CistaNasV8SigningIdentityClient client, V8OwnerVolumesSession owner,
         V8OwnOwnerVolume volume, V8ContactIdentityCard card, string name, byte[] volumePassword, long expectedLength,
-        CancellationToken login, bool readOnly = false)
+        CancellationToken login, bool readOnly = false, long patchOffset = -1, byte[]? patch = null)
         => WithNativeMountAsync(client, owner, volume, card, name, volumePassword, login, (projection, mount, path)
             => RunKernelAsync(mount, () => LinuxE2eeFuseMountHost.RunV8OwnerForeground(projection), async () =>
             {
                 await using var reader = File.OpenRead(path);
                 Assert.Equal(expectedLength, reader.Length);
-                using var generated = new GeneratedBytes(expectedLength);
+                using var generated = new GeneratedBytes(expectedLength, patchOffset, patch);
                 byte[] sha = await SHA256.HashDataAsync(reader, login);
                 Assert.Equal(SHA256.HashData(generated), sha);
                 Console.WriteLine($"V8_SEQ_NATIVE_KERNEL_REMOUNT_FULL_SHA {Convert.ToHexString(sha)}");

@@ -43,6 +43,9 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
     public Task OwnerAndRecipientReopenLargeNamedSequentialFileAfterIndependentRestart()
         => VerifyAsync(second: false, largeSequential: true);
 
+    [Fact] public Task OwnerAndRecipientReopenLargeDifferentialFileAfterIndependentRestart()
+        => VerifyAsync(second: false, largeSequential: true, largeDifferential: true);
+
     [Fact]
     public Task OwnerOrdinaryPinnedReopensSecondNamedSequentialFileAfterRestart() => VerifyAsync(second: true);
 
@@ -105,7 +108,7 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
         => Environment.GetEnvironmentVariable("CISTANAS_QA_SEQ_CLI_DLL") is { Length: > 0 }
             ? VerifyAsync(second: false, standaloneCli: true) : Task.CompletedTask;
 
-    private async Task VerifyAsync(bool second, bool drainPublication = false, bool third = false, bool standaloneCli = false, bool randomSecond = false, bool deltaSecond = false, bool deltaAppend = false, bool deltaRename = false, bool deltaUnlink = false, bool largeSequential = false)
+    private async Task VerifyAsync(bool second, bool drainPublication = false, bool third = false, bool standaloneCli = false, bool randomSecond = false, bool deltaSecond = false, bool deltaAppend = false, bool deltaRename = false, bool deltaUnlink = false, bool largeSequential = false, bool largeDifferential = false)
     {
         bool native = !drainPublication && !deltaSecond && Environment.GetEnvironmentVariable("CISTANAS_QA_SEQ_KERNEL") == "1";
         const string owner = "named-sequential-owner", receiver = "named-sequential-receiver", filename = "received-large.bin";
@@ -115,7 +118,8 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
         var largeLimits = new V8SequentialWriteLimits(128L * 1024 * 1024, 160L * 1024 * 1024);
         var backupBudget = largeSequential ? new V8PairVerificationBudget(128L * 1024 * 1024, TimeSpan.FromMinutes(5)) : null;
         long fourthLength = V8SequentialSavePreparation.MaxPlainLength;
-        long finalLength = deltaSecond ? 17L * 1024 * 1024 + 37 : third ? fourthLength : second ? nextLength : length;
+        var largeDeltaLimits = new V8DeltaWriteLimits(100L * 1024 * 1024, 200);
+        long finalLength = largeDifferential ? length + 4 : deltaSecond ? 17L * 1024 * 1024 + 37 : third ? fourthLength : second ? nextLength : length;
         Guid deployment = Guid.NewGuid(), volume = Guid.NewGuid(), slot = Guid.NewGuid();
         var root = Directory.CreateTempSubdirectory("qa-named-sequential-receiver-");
         string fixtureCa = Path.Combine(root.FullName, "private-cli-fixture-ca.pem");
@@ -308,6 +312,97 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                     }
                     await VerifyClosedWriterAsync(writing, writerDrain, expected, length, receipts.Length,
                         ownerClient, ownerSession, state, group);
+                }
+                finally { CryptographicOperations.ZeroMemory(group); }
+            }
+            if (largeDifferential)
+            {
+                var g3 = new V8PinnedReadScope(expected.File, 3);
+                var writerDrain = new V8SequentialWriterDrain();
+                // The exact G2 source is independently saved before the new writer.
+                var priorPair = Path.Combine(root.FullName, "verified-large-delta-g2");
+                var priorReport = await CaptureStoppedPairAsync(priorPair, firstCut);
+                Assert.Equal(97, priorReport.Objects);
+                await using var writing = BuildHttps(g3, writerDrain: writerDrain);
+                await writing.StartAsync();
+                using var wire = new LoseNamedFinalize(TrustLoopback());
+                using var ownerClient = new CistaNasV8SigningIdentityClient(Origin(writing), await LoginAsync(writing, owner), wire);
+                var ownerSession = ownerClient.BindOwnerVolumes(Assert.IsType<V8OwnSigningIdentity>(await ownerClient.GetOwnAsync()), deployment, ownerPin);
+                var state = Assert.IsType<V8OwnOwnerVolume>(await ownerClient.ReadOwnOwnerVolumeAsync(ownerSession, volume));
+                using var groupKey = V8OwnerPasswordBootstrap.Open(state.Scope, state.PasswordWrap, volumePass);
+                byte[] group = groupKey.Borrow().ToArray();
+                try
+                {
+                    await using (var denied = Open())
+                    {
+                        var baseline = Assert.IsType<V8SequentialCommitIntent>(
+                            await new V8SequentialCommittedReadService(denied).DescribeNamedOwnAsync(expected, ownerPin, login.Token));
+                        var plan = V8DeltaSavePreparation.CreateDraftPlan(g3, baseline.Reservation.SaveId, Guid.NewGuid(),
+                            length, length, [79, 80], V8DeltaSavePreparation.MaxSupportedLength);
+                        Assert.Contains("logical capacity", (await Assert.ThrowsAsync<InvalidDataException>(() => new V8DeltaCommittedStore(denied, storage, ownerPin).BeginDraftAsync(plan, login.Token))).Message);
+                        Assert.Empty(await denied.Set<V8DeltaDraftRecord>().ToArrayAsync());
+                    }
+                    if (OperatingSystem.IsLinux())
+                        await LargeDeltaRandomLifecycleAsync(ownerClient, ownerSession, state, ownerEnrollment.Card, filename,
+                            g3, volumePass, phrase, length, finalLength, wire, login.Token, native);
+                    else
+                    {
+                        // Other platforms exercise the real streaming client and HTTPS;
+                        // they do not claim a native FUSE driver.
+                        long shortened = 96L * 1024 * 1024 - 17;
+                        foreach (var step in new[] { (Target: g3, Length: shortened, Changed: new[] { 79, 80, 95 }),
+                            (Target: new V8PinnedReadScope(g3.File, 4), Length: finalLength, Changed: new[] { 95, 96 }) })
+                        {
+                            var before = Assert.IsType<V8VerifiedNamespace>(await ownerClient.ListVerifiedOwnerNamespaceAsync(ownerSession,
+                                ownerEnrollment.Card, volume, 1, group, login.Token));
+                            var beforeEntry = Assert.Single(before.Entries);
+                            Assert.Equal(step.Target.ContentGeneration - 1, beforeEntry.FileScope!.ContentGeneration);
+                            Assert.Equal(step.Target, await ownerClient.ReplacePrivateDifferentialOwnerFileAsync(ownerSession,
+                                beforeEntry, step.Target, Guid.NewGuid(), step.Length, step.Changed, GenerateLargeChunk, group, phrase,
+                                login.Token, login.Token));
+                        }
+                        Assert.Equal(5 + wire.DraftStageDropped, wire.DeltaStages);
+                        Assert.Equal(2 + wire.DraftFinalDropped, wire.DeltaFinalSuccesses);
+                    }
+                    static ValueTask<byte[]> GenerateLargeChunk(int ordinal, int count, CancellationToken token)
+                    {
+                        token.ThrowIfCancellationRequested();
+                        var bytes = new byte[count];
+                        long start = (long)ordinal * 1024 * 1024;
+                        for (int i = 0; i < count; i++) bytes[i] = unchecked((byte)((start + i) * 53 + 11));
+                        for (int i = 0; i < LargeDeltaPatch.Length; i++)
+                            if (LargeDeltaPatchOffset + i >= start && LargeDeltaPatchOffset + i < start + count)
+                                bytes[LargeDeltaPatchOffset + i - start] = LargeDeltaPatch[i];
+                        return ValueTask.FromResult(bytes);
+                    }
+                    expected = new(expected.File, 4);
+                    var listing = Assert.IsType<V8VerifiedNamespace>(await ownerClient.ListVerifiedOwnerNamespaceAsync(ownerSession,
+                        ownerEnrollment.Card, volume, 1, group, login.Token));
+                    var item = Assert.Single(listing.Entries);
+                    Assert.Equal(expected, item.FileScope);
+                    finalCut = listing.CatalogRevision;
+                    Assert.Equal(4, finalCut);
+                    await using var durable = Open();
+                    var anchors = await durable.Set<V8DeltaAdmissionRecord>().OrderBy(a => a.ExpectedGeneration).ToArrayAsync();
+                    Assert.Equal(2, anchors.Length);
+                    Assert.All(anchors, a => Assert.True(a.Committed));
+                    var rows = await durable.Set<V8DeltaChunkRecord>().ToArrayAsync();
+                    Assert.Equal(193, rows.Length);
+                    Assert.Equal(new[] { 79, 80, 95 }, rows.Where(a => a.SaveId == anchors[0].SaveId && a.OriginKind == 2).Select(a => a.Ordinal).Order());
+                    Assert.Equal(new[] { 95, 96 }, rows.Where(a => a.SaveId == anchors[1].SaveId && a.OriginKind == 2).Select(a => a.Ordinal).Order());
+                    long retainedBytes = anchors.Sum(a => a.ReservedCiphertextBytes);
+                    var overRows = V8DeltaSavePreparation.CreateDraftPlan(new(expected.File, 5), anchors[1].SaveId, Guid.NewGuid(),
+                        finalLength, finalLength, [0], V8DeltaSavePreparation.MaxSupportedLength);
+                    Assert.Contains("manifest row budget", (await Assert.ThrowsAsync<InvalidDataException>(() => new V8DeltaCommittedStore(durable, storage, ownerPin, largeDeltaLimits).BeginDraftAsync(overRows, login.Token))).Message);
+                    Assert.Empty(await durable.Set<V8DeltaDraftRecord>().ToArrayAsync());
+                    Assert.Equal(retainedBytes, await durable.Set<V8DeltaAdmissionRecord>().SumAsync(a => a.ReservedCiphertextBytes));
+                    await writerDrain.StopAndDrainAsync(login.Token);
+                    await using var prior = new AppDbContext(new DbContextOptionsBuilder<AppDbContext>()
+                        .UseSqlite($"Data Source={Path.Combine(priorPair, V8QuiescedLocalPair.DatabaseFile)};Mode=ReadOnly;Pooling=False").Options);
+                    var priorObjects = new LocalStorageProvider(Path.Combine(priorPair, V8QuiescedLocalPair.ObjectsDirectory));
+                    Assert.Equal(priorReport, await V8PairedSnapshotVerifier.VerifySignedNamespaceAsync(prior, priorObjects,
+                        new(deployment, volume, 1, firstCut), ownerPin, login.Token, backupBudget));
+                    Console.WriteLine("V8_DELTA_LARGE_G4_RETAINED_HISTORY ROWS=193 CHANGED=5 DEFAULT_AND_ROW_QUOTA_DENIED PRIOR_G2_VERIFIED");
                 }
                 finally { CryptographicOperations.ZeroMemory(group); }
             }
@@ -784,6 +879,11 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                 else Console.WriteLine($"V8_SEQ_STOPPED_PAIRED_RESTORED GENERATION={expected.ContentGeneration} CUT={finalCut} OBJECTS={report.Objects} PRIOR_G2_VERIFIED");
                 }
                 else if (!largeSequential) Console.WriteLine($"V8_SEQ_CLI_STOPPED_PAIR_RESTORED CUT={finalCut} OBJECTS={report.Objects}");
+                else if (largeDifferential)
+                {
+                    Assert.Equal(97, report.Objects);
+                    Console.WriteLine($"V8_DELTA_LARGE_INDEPENDENT_PAIR CUT={finalCut} OBJECTS={report.Objects}");
+                }
                 else
                 {
                     Assert.Equal(97, report.Objects);
@@ -860,9 +960,10 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                             // Independently restored pairs deliberately expose no writer routes.
                             await NativeSequentialReadbackAsync(freshOwner, clientScope, ownerVolume,
                                 ownerEnrollment.Card, filename, volumePass, finalLength, login.Token,
-                                readOnly: second || largeSequential);
+                                readOnly: second || largeSequential, patchOffset: largeDifferential ? LargeDeltaPatchOffset : -1,
+                                patch: largeDifferential ? LargeDeltaPatch : null);
                             if (largeSequential)
-                                Console.WriteLine($"V8_SEQ_LARGE_NATIVE_INDEPENDENT_PAIR_RO_FULL_SHA BYTES={finalLength}");
+                                Console.WriteLine($"V8_{(largeDifferential ? "DELTA" : "SEQ")}_LARGE_NATIVE_INDEPENDENT_PAIR_RO_FULL_SHA BYTES={finalLength}");
                         }
                         if (second || standaloneCli || largeSequential)
                         {
@@ -899,7 +1000,7 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                                 ownerSha.AppendData(bytes.AsSpan(0, got));
                                 at += got;
                             }
-                            using var generated = new GeneratedBytes(finalLength);
+                            using var generated = new GeneratedBytes(finalLength, largeDifferential ? LargeDeltaPatchOffset : -1, largeDifferential ? LargeDeltaPatch : null);
                             byte[] observed = ownerSha.GetHashAndReset();
                             Assert.Equal(SHA256.HashData(generated), observed);
                             Assert.True(count.Gets >= 6);
@@ -947,7 +1048,7 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                         at += got;
                     }
                     Assert.Equal(0, await reader.ReadAsync(finalLength, window));
-                    using var source = new GeneratedBytes(finalLength);
+                    using var source = new GeneratedBytes(finalLength, largeDifferential ? LargeDeltaPatchOffset : -1, largeDifferential ? LargeDeltaPatch : null);
                     byte[] observed = sha.GetHashAndReset();
                     Assert.Equal(SHA256.HashData(source), observed);
                     Assert.True(recipientWire.CompactDescriptors > 0);
@@ -956,7 +1057,7 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                     if (second)
                         Console.WriteLine($"V8_SEQ_INDEPENDENT_PAIRED_RESTORE_RECIPIENT_SHA {Convert.ToHexString(observed)} CUT={finalCut}");
                     if (largeSequential)
-                        Console.WriteLine($"V8_SEQ_LARGE_OWNER_RECIPIENT_RESTORE_FULL_SHA {Convert.ToHexString(observed)} BYTES={finalLength} G{expected.ContentGeneration}");
+                        Console.WriteLine($"V8_{(largeDifferential ? "DELTA" : "SEQ")}_LARGE_OWNER_RECIPIENT_RESTORE_FULL_SHA {Convert.ToHexString(observed)} BYTES={finalLength} G{expected.ContentGeneration}");
                     if (deltaSecond)
                     {
                         Console.WriteLine($"V8_DELTA_ORDINARY_RECIPIENT_HTTPS_RESTORE_SHA {Convert.ToHexString(observed)} BYTES={finalLength}");
@@ -1351,9 +1452,9 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                 app.MapV8NamespaceRenames(deployment, sharedDrain);
                 app.MapV8NamespaceUnlinks(deployment, sharedDrain);
             }
-            if (deltaSecond && namedTarget is { ContentGeneration: >= 3 })
+            if ((deltaSecond || largeDifferential) && namedTarget is { ContentGeneration: >= 3 })
                 app.MapPrivateNamedDifferentialReplacement(namedTarget.File, ownerPin, Open, sequentialObjects ?? storage,
-                    explicitlyEnabled: true, writerDrain: sharedDrain);
+                    explicitlyEnabled: true, writerDrain: sharedDrain, writeLimits: largeDifferential ? largeDeltaLimits : null);
             else if (namedTarget is not null)
                 app.MapPrivateNamedSequentialReplacement(namedTarget, ownerPin, Open, sequentialObjects ?? storage, explicitlyEnabled: true,
                     enableSecondNamedReplacement: enableSecondNamedReplacement, writerDrain: sharedDrain,
@@ -1618,7 +1719,7 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
         public void RemoveLock(string key) => inner.RemoveLock(key);
     }
 
-    private sealed class GeneratedBytes(long length) : Stream
+    private sealed class GeneratedBytes(long length, long patchOffset = -1, byte[]? patch = null) : Stream
     {
         private long _offset;
         public override bool CanRead => true;
@@ -1631,6 +1732,11 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
         {
             int n = (int)Math.Min(destination.Length, length - _offset);
             for (int i = 0; i < n; i++) destination[i] = unchecked((byte)((_offset + i) * 53 + 11));
+            if (patch is not null)
+            {
+                long first = Math.Max(_offset, patchOffset), last = Math.Min(_offset + n, patchOffset + patch.Length);
+                if (first < last) patch.AsSpan((int)(first - patchOffset), (int)(last - first)).CopyTo(destination.Slice((int)(first - _offset)));
+            }
             _offset += n;
             return n;
         }

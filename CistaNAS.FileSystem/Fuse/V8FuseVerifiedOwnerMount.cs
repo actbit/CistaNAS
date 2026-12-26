@@ -325,8 +325,9 @@ internal sealed class V8FuseVerifiedOwnerMount(
                     if (bound.File != current.File || current != prior.Scope
                         || target.ContentGeneration - 1 != current.ContentGeneration)
                         throw new E2eeConflictException("The verified prior generation no longer matches the private target.");
-                    if (allowPrivateDifferentialReplacement
-                        && await client.ReadPrivateDifferentialCapabilityAsync(owner, scope.VolumeId, token) != target)
+                    var differentialCapability = allowPrivateDifferentialReplacement
+                        ? await client.ReadPrivateDifferentialWriteCapabilityAsync(owner, scope.VolumeId, token) : null;
+                    if (allowPrivateDifferentialReplacement && differentialCapability?.Target != target)
                         throw new E2eeConflictException("The private differential capability changed.");
                     // Empty files still have one authenticated ciphertext object.
                     if (verified.Length == 0) await verified.ReadAsync(0, Memory<byte>.Empty, token);
@@ -350,7 +351,7 @@ internal sealed class V8FuseVerifiedOwnerMount(
                                     return published;
                                 }
                                 finally { CryptographicOperations.ZeroMemory(communication); }
-                            });
+                            }, maxDifferentialLength: differentialCapability!.MaxPlainLength);
                     }
                     return new V8FuseRandomWriteSession(target, current, verified.Length,
                         (offset, bytes, ct) => verified.ReadAsync(offset, bytes, ct), verified.Dispose,

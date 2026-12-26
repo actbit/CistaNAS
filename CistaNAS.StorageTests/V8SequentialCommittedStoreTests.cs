@@ -53,14 +53,37 @@ public sealed class V8SequentialCommittedStoreTests
     [V8SequentialCommittedSeaweedFact] public Task PostgreSqlSeaweedLargeNamedSequentialRestore() =>
         VerifyAsync(true, named: true, seaweed: true, largeSequential: true);
 
+    [Fact]
+    public void DifferentialHardGeometryIsNotTheDefaultOrRetainedBudget()
+    {
+        long hard = V8DeltaSavePreparation.MaxSupportedLength;
+        Assert.Equal(64L * 1024 * 1024 * 1024, hard);
+        var file = new V8FileDekContext(Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(), 1);
+        var target = new V8PinnedReadScope(file, 3);
+        var prior = Guid.NewGuid(); var save = Guid.NewGuid();
+        Assert.Throws<InvalidDataException>(() => V8DeltaSavePreparation.CreateDraftPlan(target, prior, save, hard, hard, [65535]));
+        var plan = V8DeltaSavePreparation.CreateDraftPlan(target, prior, save, hard, hard, [65535], hard);
+        Assert.Equal(65535, Assert.Single(plan.ChangedOrdinals));
+        Assert.Equal(65536, V8DeltaSavePreparation.ChunkCount(hard));
+        Assert.Throws<InvalidDataException>(() => V8DeltaSavePreparation.CreateDraftPlan(target, prior, save, hard, hard + 1, [65535], hard));
+        Assert.True(V8DeltaSavePreparation.ValidRetainedGeometry([hard, hard]));
+        Assert.False(V8DeltaSavePreparation.ValidRetainedGeometry([hard, hard, 0]));
+        Assert.False(V8DeltaSavePreparation.ValidRetainedGeometry([hard], V8DeltaSavePreparation.DefaultRetainedManifestRows));
+        Assert.Throws<ArgumentOutOfRangeException>(() => new V8DeltaWriteLimits(hard, 65535));
+    }
+
+    [Fact] public Task SqliteLargeNamedDifferentialRestore() => VerifyAsync(false, named: true, largeSequential: true, largeDifferential: true);
+    [V8SequentialCommittedSeaweedFact] public Task PostgreSqlSeaweedLargeNamedDifferentialRestore() =>
+        VerifyAsync(true, named: true, seaweed: true, largeSequential: true, largeDifferential: true);
+
     [Fact] public Task SqliteNamedDifferentialReferencesAndAtomicRestore() => VerifyAsync(false, named: true, differential: true);
     [V8SequentialCommittedSeaweedFact] public Task PostgreSqlSeaweedNamedDifferentialReferencesAndAtomicRestore() =>
         VerifyAsync(true, named: true, seaweed: true, differential: true);
 
-    private static async Task VerifyAsync(bool pg, bool named = false, bool seaweed = false, bool differential = false, bool largeSequential = false)
+    private static async Task VerifyAsync(bool pg, bool named = false, bool seaweed = false, bool differential = false, bool largeSequential = false, bool largeDifferential = false)
     {
         const string owner = "qa-sequential-store-owner";
-        string fixtureDb = largeSequential ? "sequential_store_fixture_large" : "sequential_store_fixture";
+        string fixtureDb = largeDifferential ? "sequential_store_fixture_delta_large" : largeSequential ? "sequential_store_fixture_large" : "sequential_store_fixture";
         var limits = largeSequential ? new V8SequentialWriteLimits(128L * 1024 * 1024, 160L * 1024 * 1024) : null;
         var backupBudget = largeSequential ? new V8PairVerificationBudget(128L * 1024 * 1024, TimeSpan.FromMinutes(5)) : null;
         var root = Directory.CreateTempSubdirectory("qa-v8-sequential-commit-");
@@ -217,6 +240,104 @@ public sealed class V8SequentialCommittedStoreTests
                 Assert.Equal(objectCount, await afterPair.Set<V8SequentialOrdinalRecord>().CountAsync());
                 Assert.NotNull(await readerService.DescribeNamedOwnAsync(request.Target, pin));
                 Console.WriteLine($"V8_SEQ_LARGE_{(pg ? "PG_SEAWEED" : "SQLITE")}_RESTORED_FULL_SHA {Convert.ToHexString(sha)} BYTES={request.Length} ORDINALS={objectCount} DEFAULT_AND_QUOTA_DENIED DOWNGRADE_DENIED");
+                if (largeDifferential)
+                {
+                    var policy = new V8DeltaWriteLimits(100L * 1024 * 1024, 200);
+                    long shortened = 96L * 1024 * 1024 - 17, end = request.Length + 4;
+                    long patchOffset = 80L * 1024 * 1024 - 2;
+                    byte[] patch = [0x81, 0x42, 0x63, 0x94];
+                    byte[] PatternLarge(int ordinal, int count)
+                    {
+                        var result = new byte[count];
+                        long start = (long)ordinal * V8DeltaSavePreparation.ChunkBytes;
+                        for (int i = 0; i < count; i++) result[i] = unchecked((byte)((start + i) * 53 + 11));
+                        for (int i = 0; i < patch.Length; i++)
+                            if (patchOffset + i >= start && patchOffset + i < start + count)
+                                result[patchOffset + i - start] = patch[i];
+                        return result;
+                    }
+                    var priorLayout = layout;
+                    Guid priorSave = request.SaveId;
+                    foreach (var step in new[] { (Length: shortened, Changed: new[] { 79, 80, 95 }),
+                        (Length: end, Changed: new[] { 95, 96 }) })
+                    {
+                        Guid save = Guid.NewGuid();
+                        using var prepared = await V8DeltaSavePreparation.PrepareAsync(priorLayout, priorSave, save,
+                            step.Length, step.Changed, (ordinal, len, _) => ValueTask.FromResult(PatternLarge(ordinal, len)),
+                            group, pin, communication, enrollment.Salt, 1, login.Token, policy.MaxPlainLength);
+                        var intent = prepared.Intent;
+                        var plan = V8DeltaSavePreparation.CreateDraftPlan(intent.Target, priorSave, save,
+                            priorLayout.PlaintextLength, intent.Length, step.Changed, policy.MaxPlainLength);
+                        await using (var work = Open())
+                        {
+                            var oldPolicy = new V8DeltaCommittedStore(work, storage, pin);
+                            Assert.Contains("logical capacity", (await Assert.ThrowsAsync<InvalidDataException>(() => oldPolicy.BeginDraftAsync(plan, login.Token))).Message);
+                            Assert.Empty(await work.Set<V8DeltaDraftRecord>().ToArrayAsync());
+                            await new V8DeltaCommittedStore(work, storage, pin, policy).BeginDraftAsync(plan, login.Token);
+                        }
+                        foreach (var chunk in intent.Chunks.Where(c => c.Changed))
+                        {
+                            await using var stage = Open();
+                            using var body = new MemoryStream(prepared.ChangedCiphertext[chunk.Ordinal], writable: false);
+                            // Exact pre-charged reservation resumes even with default policy.
+                            await new V8DeltaCommittedStore(stage, storage, pin).StageDraftChunkAsync(intent.Target, save, chunk, body, login.Token);
+                        }
+                        var header = V8DeltaDraftFinalHeader.FromIntent(intent, bindDigest: true);
+                        Assert.Equal(SHA256.HashData(JsonSerializer.SerializeToUtf8Bytes(intent)), header.IntentSha256);
+                        await using (var work = Open())
+                        {
+                            var service = new V8DeltaCommittedStore(work, storage, pin);
+                            await Assert.ThrowsAsync<InvalidDataException>(() => service.FinalizeCompactDraftAsync(header with { IntentSha256 = null }, login.Token));
+                            var different = header.IntentSha256!.ToArray(); different[0] ^= 1;
+                            await Assert.ThrowsAsync<InvalidDataException>(() => service.FinalizeCompactDraftAsync(header with { IntentSha256 = different }, login.Token));
+                            Assert.NotNull(await work.Set<V8DeltaDraftRecord>().SingleOrDefaultAsync());
+                            Assert.Equal(intent.Target, await service.FinalizeCompactDraftAsync(header, login.Token));
+                            Assert.Equal(intent.Target, await service.FinalizeCompactDraftAsync(header, login.Token));
+                            await Assert.ThrowsAsync<InvalidDataException>(() => service.FinalizeCompactDraftAsync(header with { IntentSha256 = different }, login.Token));
+                        }
+                        priorLayout = V8ReadManifestCommitment.OpenVerifiedLayout(intent.Target, intent.EncryptedMetadata,
+                            intent.Dek, group, intent.Chunks.Select(c => new V8PinnedChunkMetadata(c.Ordinal, c.Revision, c.CiphertextSha256)).ToArray());
+                        priorSave = save;
+                    }
+                    var endScope = priorLayout.Scope;
+                    await using (var work = Open())
+                    {
+                        var rows = await work.Set<V8DeltaChunkRecord>().ToArrayAsync();
+                        Assert.Equal(193, rows.Length);
+                        Assert.Equal(5, rows.Count(c => c.OriginKind == 2));
+                        var extra = V8DeltaSavePreparation.CreateDraftPlan(new(scope, 5), priorSave, Guid.NewGuid(),
+                            end, end, [0], policy.MaxPlainLength);
+                        var service = new V8DeltaCommittedStore(work, storage, pin, policy);
+                        Assert.Contains("manifest row budget", (await Assert.ThrowsAsync<InvalidDataException>(() => service.BeginDraftAsync(extra, login.Token))).Message);
+                        Assert.Empty(await work.Set<V8DeltaDraftRecord>().ToArrayAsync());
+                    }
+                    await RestoreCopyAsync("delta_large");
+                    await using var largePair = Open(phase: "delta_large");
+                    var largeObjects = new LocalStorageProvider(Path.Combine(root.FullName, "delta-large-restore"), enableImmutableCreate: true);
+                    var endCut = new V8ExpectedSnapshot(scope.DeploymentId, scope.VolumeId, 1, 4);
+                    var copied = await V8PairedSnapshotVerifier.CopyVerifiedSignedNamespaceAsync(largePair, storage, largeObjects,
+                        endCut, pin, login.Token, backupBudget);
+                    Assert.Equal(97, copied.Objects);
+                    Assert.Equal(copied, await V8PairedSnapshotVerifier.VerifySignedNamespaceAsync(largePair, largeObjects, endCut, pin, login.Token, backupBudget));
+                    var result = Assert.IsType<V8DeltaCommitted>(await new V8DeltaCommittedStore(largePair, largeObjects, pin).DescribeOwnAsync(endScope));
+                    using var expectedHash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+                    for (int ordinal = 0; ordinal < V8DeltaSavePreparation.ChunkCount(end); ordinal++)
+                        expectedHash.AppendData(PatternLarge(ordinal, V8DeltaSavePreparation.PlainLength(end, ordinal)));
+                    var restoredMetadata = V8ConferredFileVerification.VerifyMetadata(endScope, pin, enrollment.Card,
+                        result.Intent.OwnerProof, result.Intent.EncryptedMetadata);
+                    Assert.NotNull(restoredMetadata);
+                    var restoredLayout = V8ReadManifestCommitment.OpenVerifiedLayout(endScope, restoredMetadata,
+                        result.Intent.Dek, group, result.Intent.Chunks.Select(c => new V8PinnedChunkMetadata(c.Ordinal, c.Revision, c.CiphertextSha256)).ToArray());
+                    var finalSha = await ReadShaAsync(restoredLayout, ix => result.Objects[ix].Key, largeObjects);
+                    Assert.Equal(expectedHash.GetHashAndReset(), finalSha);
+                    Assert.Equal(sha, await ReadShaAsync(layout, ix => V8SequentialStagingService.ObjectKey(request, ix), afterObjects));
+                    await using (var downgrade = Open(phase: "delta_large"))
+                        await Assert.ThrowsAnyAsync<DbException>(() => downgrade.Database.GetService<IMigrator>().MigrateAsync(
+                            pg ? "20261226040611_V8SequentialExtendedGeometry" : "20261226040554_V8SequentialExtendedGeometry"));
+                    Assert.Empty(await largePair.Database.GetPendingMigrationsAsync());
+                    Assert.Equal(193, await largePair.Set<V8DeltaChunkRecord>().CountAsync());
+                    Console.WriteLine($"V8_DELTA_LARGE_{(seaweed ? "PG_SEAWEED" : "SQLITE")}_RESTORED_FULL_SHA {Convert.ToHexString(finalSha)} BYTES={end} ROWS=193 CHANGED=5 DEFAULT_AND_ROW_QUOTA_DENIED DIGEST_MISMATCH_DENIED DOWNGRADE_DENIED");
+                }
                 return;
             }
             if (differential)

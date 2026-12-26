@@ -231,7 +231,8 @@ internal static class V8PairedSnapshotVerifier
         var deltaAnchors = await db.Set<V8DeltaAdmissionRecord>().AsNoTracking()
             .Where(a => a.DeploymentId == expected.DeploymentId && a.VolumeId == expected.VolumeId)
             .Take(V8DeltaSavePreparation.MaxRetainedAdmissions + 1).ToArrayAsync(ct);
-        if (deltaAnchors.Length > V8DeltaSavePreparation.MaxRetainedAdmissions || deltaAnchors.Any(a => !a.Committed || a.KeyEpoch != expected.KeyEpoch
+        if (deltaAnchors.Length > V8DeltaSavePreparation.MaxRetainedAdmissions
+            || !V8DeltaSavePreparation.ValidRetainedGeometry(deltaAnchors.Select(a => a.PlaintextLength)) || deltaAnchors.Any(a => !a.Committed || a.KeyEpoch != expected.KeyEpoch
             || a.OwnerId != authority.OwnerId || a.SaveId == Guid.Empty)
             || pinnedOwner is null && deltaAnchors.Length != 0)
             throw new SnapshotRejection("V8 restore contains an unpublished or unverified differential reservation.");

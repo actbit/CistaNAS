@@ -22,7 +22,7 @@ internal sealed partial class V8DeltaCommittedStore
         await RequireDraftOwnerAsync(file, ct);
         var baseline = await RequireCurrentBaselineAsync(supplied.Target, supplied.BaselineSaveId, null, ct);
         var plan = V8DeltaSavePreparation.CreateDraftPlan(supplied.Target, supplied.BaselineSaveId, supplied.SaveId,
-            baseline.Length, supplied.Length, changed);
+            baseline.Length, supplied.Length, changed, V8DeltaSavePreparation.MaxSupportedLength);
         if (supplied.ChunkBytes != plan.ChunkBytes || supplied.ReservedCiphertextBytes != plan.ReservedCiphertextBytes)
             throw new InvalidDataException("Draft geometry and reservation bytes do not match.");
         var digest = DraftDigest(plan);
@@ -41,7 +41,8 @@ internal sealed partial class V8DeltaCommittedStore
                 r.DeploymentId == file.DeploymentId && r.VolumeId == file.VolumeId && r.FileId == file.FileId
                 && r.SaveId == plan.SaveId, ct))
             throw new InvalidDataException("Another operation already reserved this file or save ID.");
-        await CheckDraftAndAdmissionBudgetAsync(file, plan.ReservedCiphertextBytes, ct);
+        RequireNewGeometry(baseline.Length, plan.Length);
+        await CheckDraftAndAdmissionBudgetAsync(file, plan.ReservedCiphertextBytes, V8DeltaSavePreparation.ChunkCount(plan.Length), ct);
         DraftDb.Add(new V8DeltaDraftRecord
         {
             DeploymentId = file.DeploymentId, VolumeId = file.VolumeId, FileId = file.FileId, SaveId = plan.SaveId,
@@ -137,7 +138,8 @@ internal sealed partial class V8DeltaCommittedStore
         if (header?.Target is not { File: { } file } || header.Target.ContentGeneration is < 3 or > V8DeltaSavePreparation.MaxGeneration
             || file.DeploymentId == Guid.Empty || file.VolumeId == Guid.Empty || file.FileId == Guid.Empty || file.KeyEpoch < 1
             || header.SaveId == Guid.Empty || header.BaselineSaveId == Guid.Empty || header.SaveId == header.BaselineSaveId
-            || header.Length is < 0 or > V8DeltaSavePreparation.MaxLength || header.ChunkBytes != V8DeltaSavePreparation.ChunkBytes
+            || header.Length is < 0 or > V8DeltaSavePreparation.MaxSupportedLength
+            || header.IntentSha256 is not null and not { Length: 32 } || header.ChunkBytes != V8DeltaSavePreparation.ChunkBytes
             || !V8FileDekRecords.MatchesForStorage(header.Dek, file)
             || header.EncryptedMetadata is not { Length: >= 1 and <= V8ConferredFileVerification.MaxEncryptedMetadataBytes }
             || header.OwnerProof is not { Signature.Length: 3309, EncryptedMetadataSha256.Length: 32 }
@@ -148,6 +150,7 @@ internal sealed partial class V8DeltaCommittedStore
         // authority transaction still independently validates the exact intent.
         header = header with
         {
+            IntentSha256 = header.IntentSha256?.ToArray(),
             Dek = header.Dek with { EncodedEnvelope = header.Dek.EncodedEnvelope.ToArray() },
             EncryptedMetadata = header.EncryptedMetadata.ToArray(),
             OwnerProof = header.OwnerProof with { Signature = header.OwnerProof.Signature.ToArray(),
@@ -161,7 +164,8 @@ internal sealed partial class V8DeltaCommittedStore
             // same compact statement; never choose a newer predecessor.
             if (await LoadBoundIntentAsync(header.Target, header.SaveId, ct) is { } admitted)
             {
-                if (!MatchesCompactHeader(header, admitted))
+                if (!MatchesCompactHeader(header, admitted)
+                    || header.IntentSha256 is null && await RetainedPredecessorRequiresDigestAsync(admitted, ct))
                     throw new InvalidDataException("The compact differential operation already has a different statement.");
                 return admitted;
             }
@@ -169,6 +173,9 @@ internal sealed partial class V8DeltaCommittedStore
                 ?? throw new InvalidDataException("The differential draft was not reserved.");
             var baseline = await RequireCurrentBaselineAsync(header.Target, header.BaselineSaveId, header.Dek, ct);
             var (plan, declarations) = await ValidateDraftAsync(draft, baseline, header.Target, header.SaveId, ct);
+            if ((baseline.Length > V8DeltaSavePreparation.MaxLength || header.Length > V8DeltaSavePreparation.MaxLength)
+                && header.IntentSha256 is null)
+                throw new InvalidDataException("Extended differential geometry requires an exact intent digest.");
             if (plan.Length != header.Length || plan.ChunkBytes != header.ChunkBytes
                 || declarations.Any(d => d.CiphertextSha256 is not { Length: 32 }))
                 throw new InvalidDataException("The compact differential draft is incomplete or changed geometry.");
@@ -187,8 +194,11 @@ internal sealed partial class V8DeltaCommittedStore
 
             // Same v1 signed admission digest and origin binding as the full
             // intent protocol, with no client-supplied unchanged references.
-            return Snapshot(new(header.Target, header.SaveId, header.BaselineSaveId, header.Length,
+            var exact = Snapshot(new(header.Target, header.SaveId, header.BaselineSaveId, header.Length,
                 header.ChunkBytes, header.Dek, header.EncryptedMetadata, header.OwnerProof, chunks));
+            if (header.IntentSha256 is not null && !CryptographicOperations.FixedTimeEquals(header.IntentSha256, Digest(exact)))
+                throw new InvalidDataException("The reconstructed differential intent digest does not match.");
+            return exact;
         }, ct);
 
         // No write or object I/O in the preceding read snapshot. Reserve again
@@ -197,9 +207,23 @@ internal sealed partial class V8DeltaCommittedStore
         return await FinalizeDraftAsync(intent, ct);
     }
 
+    private async Task<bool> RetainedPredecessorRequiresDigestAsync(V8DeltaIntent admitted, CancellationToken ct)
+    {
+        var file = admitted.Target.File;
+        long? length = admitted.Target.ContentGeneration == 3
+            ? await DraftDb.Set<V8SequentialAdmissionRecord>().AsNoTracking().Where(r => r.DeploymentId == file.DeploymentId
+                && r.VolumeId == file.VolumeId && r.FileId == file.FileId && r.SaveId == admitted.BaselineSaveId)
+                .Select(r => (long?)r.ExpectedPlaintextLength).SingleOrDefaultAsync(ct)
+            : await Admissions(file).AsNoTracking().Where(r => r.SaveId == admitted.BaselineSaveId)
+                .Select(r => (long?)r.PlaintextLength).SingleOrDefaultAsync(ct);
+        return length is null || length > V8DeltaSavePreparation.MaxLength;
+    }
+
     private static bool MatchesCompactHeader(V8DeltaDraftFinalHeader header, V8DeltaIntent admitted)
         => header.Target == admitted.Target && header.SaveId == admitted.SaveId && header.BaselineSaveId == admitted.BaselineSaveId
             && header.Length == admitted.Length && header.ChunkBytes == admitted.ChunkBytes
+            && (header.IntentSha256 is null ? admitted.Length <= V8DeltaSavePreparation.MaxLength
+                : CryptographicOperations.FixedTimeEquals(header.IntentSha256, Digest(admitted)))
             && header.Dek.Format == admitted.Dek.Format
             && CryptographicOperations.FixedTimeEquals(header.Dek.EncodedEnvelope, admitted.Dek.EncodedEnvelope)
             && CryptographicOperations.FixedTimeEquals(header.EncryptedMetadata, admitted.EncryptedMetadata)
@@ -226,7 +250,7 @@ internal sealed partial class V8DeltaCommittedStore
             throw new InvalidDataException("The differential draft is not bound to this predecessor and owner.");
         var rows = await DraftChunks(file, saveId).AsNoTracking().OrderBy(r => r.Ordinal).Take(17).ToArrayAsync(ct);
         var plan = V8DeltaSavePreparation.CreateDraftPlan(target, row.BaselineSaveId, saveId, baseline.Length,
-            row.PlaintextLength, rows.Select(r => r.Ordinal).ToArray());
+            row.PlaintextLength, rows.Select(r => r.Ordinal).ToArray(), V8DeltaSavePreparation.MaxSupportedLength);
         if (row.ChunkBytes != plan.ChunkBytes || row.ReservedCiphertextBytes != plan.ReservedCiphertextBytes
             || row.PlanSha256 is not { Length: 32 }
             || !CryptographicOperations.FixedTimeEquals(row.PlanSha256, DraftDigest(plan))
@@ -255,7 +279,13 @@ internal sealed partial class V8DeltaCommittedStore
         DraftDb.Remove(draft);
     }
 
-    private async Task CheckDraftAndAdmissionBudgetAsync(V8FileDekContext file, long bytes, CancellationToken ct)
+    private void RequireNewGeometry(long baselineLength, long targetLength)
+    {
+        if (baselineLength > Policy.MaxPlainLength || targetLength > Policy.MaxPlainLength)
+            throw new InvalidDataException("The trusted differential logical capacity is exceeded.");
+    }
+
+    private async Task CheckDraftAndAdmissionBudgetAsync(V8FileDekContext file, long bytes, int manifestRows, CancellationToken ct)
     {
         var admissions = DraftDb.Set<V8DeltaAdmissionRecord>().Where(r => r.DeploymentId == file.DeploymentId
             && r.VolumeId == file.VolumeId);
@@ -265,6 +295,11 @@ internal sealed partial class V8DeltaCommittedStore
             + await drafts.SumAsync(r => r.ReservedCiphertextBytes, ct));
         if (count >= MaxAdmissionsPerVolume || used > MaxRetainedChangedBytes - bytes)
             throw new InvalidDataException("The retained private differential byte budget is exhausted.");
+        var lengths = await admissions.Select(r => r.PlaintextLength).ToArrayAsync(ct);
+        var pending = await drafts.Select(r => r.PlaintextLength).ToArrayAsync(ct);
+        if (!V8DeltaSavePreparation.ValidRetainedGeometry(lengths.Concat(pending), Policy.RetainedManifestRows - manifestRows)
+            || manifestRows > Policy.RetainedManifestRows)
+            throw new InvalidDataException("The retained private differential manifest row budget is exhausted.");
     }
 
     private IQueryable<V8DeltaDraftRecord> Drafts(V8FileDekContext file)

@@ -39,9 +39,13 @@ internal sealed class V8FuseRandomWriteSession : IV8FuseRandomWriteHandle
     internal V8FuseRandomWriteSession(V8PinnedReadScope target, V8PinnedReadScope baselineScope, long baselineLength,
         Func<long, Memory<byte>, CancellationToken, ValueTask<int>> readBaseline, Action releaseBaseline,
         Func<Stream, long, CancellationToken, Task<V8PinnedReadScope>>? publish, CancellationToken login,
-        PublishDifferential? publishDifferential = null)
+        PublishDifferential? publishDifferential = null, long? maxDifferentialLength = null)
     {
-        _maxLength = publishDifferential is null ? MaxLength : CistaNasV8SigningIdentityClient.PrivateDifferentialMaxLength;
+        _maxLength = publishDifferential is null ? MaxLength
+            : maxDifferentialLength ?? CistaNasV8SigningIdentityClient.PrivateDifferentialMaxLength;
+        if (_maxLength is <= 0 or > CistaNasV8SigningIdentityClient.PrivateDifferentialMaxSupportedLength
+            || publishDifferential is null && maxDifferentialLength is not null)
+            throw new ArgumentException("Invalid negotiated differential length.");
         if (target.File != baselineScope.File || target.ContentGeneration < 2
             || baselineScope.ContentGeneration != target.ContentGeneration - 1
             || baselineLength < 0 || baselineLength > _maxLength || !login.CanBeCanceled
