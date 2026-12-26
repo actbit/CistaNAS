@@ -540,7 +540,12 @@ The volume catalog authority fence checks exact current signed name
 history, destination sibling token and the entire resulting graph,
 including all descendant directory and file depths. A destination
 inside its own subtree, a depth-17 descendant, a stale signed frame or
-a non-empty removal is refused. The server cannot search the opaque
+a non-empty removal is refused. Linked file and directory moves may
+change the spelling of the same source node while retaining its own
+case-folded lookup token. The full signed predecessor link is mandatory,
+the old first-root rename stays strict, and any other sibling with that
+token remains a collision; file identity, generations and subtree
+contents are unchanged. The server cannot search the opaque
 parent inside an unfinished initial file admission, so directory
 mutations conservatively conflict while any initial admission in the
 volume lacks its completed receipt. This does not release that charge.
