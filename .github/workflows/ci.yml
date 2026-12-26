@@ -139,6 +139,18 @@ jobs:
           if (-not (Select-String -Path artifacts/test-results/windows.trx -SimpleMatch 'V8_DOKAN_NORMAL_MANAGED_ATOMIC_REPLACE_VERIFIED')) {
             throw 'Verified normal HTTPS managed Dokan atomic replacement is missing.'
           }
+          if (-not (Select-String -Path artifacts/test-results/windows.trx -SimpleMatch 'V8_MOBILE_NESTED_STREAM_G1_SHA E93F10A6727567DA9007691DE240ABF07EA5C18181BE575E78ABBC39D195204C BYTES=6291457 ROOT_SAME_NAME_UNCHANGED')) {
+            throw 'Verified mobile nested streaming G1 missing.'
+          }
+          if (-not (Select-String -Path artifacts/test-results/windows.trx -SimpleMatch 'V8_MOBILE_NESTED_STREAM_G2_SHA 0B7CE2111926C7EA8D3B6561235F5D427A410B17C4DCA39FB651B2CEAA9FE15B BYTES=7340034 ROOT_SAME_NAME_UNCHANGED')) {
+            throw 'Verified mobile nested streaming G2 missing.'
+          }
+          if (-not (Select-String -Path artifacts/test-results/windows.trx -SimpleMatch 'V8_MOBILE_NESTED_STREAM_G3_SHA 74710D3C9B84A78424E3F26BEEB3FE648DD4033944C1EE5098EE2B38AFA26681 BYTES=5242883 ROOT_SAME_NAME_UNCHANGED')) {
+            throw 'Verified mobile nested streaming G3 missing.'
+          }
+          if (-not (Select-String -Path artifacts/test-results/windows.trx -SimpleMatch 'V8_MOBILE_NESTED_STREAM_INDEPENDENT_G3_SHA 74710D3C9B84A78424E3F26BEEB3FE648DD4033944C1EE5098EE2B38AFA26681 BYTES=5242883')) {
+            throw 'Mobile nested stream independent restore missing.'
+          }
           if (-not (Select-String -Path artifacts/test-results/windows.trx -SimpleMatch 'V8_MOBILE_NAMESPACE_CREATE_NESTED_MOVE_RENAME_CASE_UNLINK_EMPTY_DIR_LOGOUT')) {
             throw 'Verified mobile namespace operation fixture did not execute.'
           }

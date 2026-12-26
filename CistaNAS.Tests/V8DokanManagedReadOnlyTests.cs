@@ -101,6 +101,11 @@ public sealed class V8DokanManagedReadOnlyTests
             androidUiDirectory: Environment.GetEnvironmentVariable("CISTANAS_ANDROID_OWNER_UI_FIXTURE_DIR"));
 
     [V8AndroidOwnerUiFact]
+    public Task NormalResolvedAndroidOwnerUiNestedUploadsAndReplacesThroughDocumentsUi()
+        => RunFixtureAsync(write: false, sequential: false, normalWritable: true, androidNestedUpload: true,
+            androidUiDirectory: Environment.GetEnvironmentVariable("CISTANAS_ANDROID_OWNER_UI_FIXTURE_DIR"));
+
+    [V8AndroidOwnerUiFact]
     public Task NormalResolvedAndroidOwnerUiNamespaceMovesAndRemoves()
         => RunFixtureAsync(write: false, sequential: false, normalWritable: true, androidNamespace: true,
             androidUiDirectory: Environment.GetEnvironmentVariable("CISTANAS_ANDROID_OWNER_UI_FIXTURE_DIR"));
@@ -116,7 +121,7 @@ public sealed class V8DokanManagedReadOnlyTests
     private sealed class WriterFixtureApplication : Application { }
 
     private async Task RunFixtureAsync(bool write, bool sequential, bool normalWritable, bool nativeDokan = false,
-        bool nativeGui = false, bool mainGui = false, string? androidUiDirectory = null, bool mobileNamespace = false, bool androidNamespace = false, bool mobileFolderUpload = false)
+        bool nativeGui = false, bool mainGui = false, string? androidUiDirectory = null, bool mobileNamespace = false, bool androidNamespace = false, bool mobileFolderUpload = false, bool androidNestedUpload = false)
     {
         const string owner = "v8-dokan-synthetic-owner", name = "dokan-ro-note.bin", pw = "Synthetic-dokan-Fixture-18!";
         using var lifecycle = new CancellationTokenSource();
@@ -746,7 +751,7 @@ public sealed class V8DokanManagedReadOnlyTests
                 using var ca = X509CertificateLoader.LoadCertificateFromFile(Path.Combine(root.FullName, "test-public-ca.pem"));
                 var config = new
                 {
-                    Mode = "normal-owner-stream",
+                    Mode = androidNestedUpload ? "normal-owner-nested-stream" : "normal-owner-stream",
                     Origin = new UriBuilder(endpoint) { Host = "localhost" }.Uri.GetLeftPart(UriPartial.Authority),
                     Certificate = Convert.ToBase64String(cert.RawData),
                     RootCertificate = Convert.ToBase64String(ca.RawData),
@@ -815,7 +820,14 @@ public sealed class V8DokanManagedReadOnlyTests
                 {
                     var list = Assert.IsType<V8VerifiedNamespace>(await client.ListVerifiedOwnerNamespaceAsync(bound,
                         enrollment.Card, volume, 1, group, lifecycle.Token, ct: deadline.Token));
-                    var entry = Assert.Single(list.Entries.Where(e => e.RelativePath == files[0]));
+                    string expectedPath = androidNestedUpload ? "docs/work/" + files[0] : files[0];
+                    var entry = Assert.Single(list.Entries.Where(e => e.RelativePath == expectedPath));
+                    if (androidNestedUpload)
+                    {
+                        Assert.DoesNotContain(list.Entries, e => e.RelativePath == files[0]);
+                        Assert.Contains(list.Entries, e => e.RelativePath == "docs/work" && e.FileScope is null);
+                        Assert.Contains(list.Entries, e => e.RelativePath == "docs" && e.FileScope is null);
+                    }
                     var scope = Assert.IsType<V8PinnedReadScope>(entry.FileScope);
                     Assert.Equal(generation, scope.ContentGeneration);
                     using var reader = await client.OpenVerifiedOwnerPinnedFileAsync(bound, scope, entry.VerifiedMetadata!, group, deadline.Token);

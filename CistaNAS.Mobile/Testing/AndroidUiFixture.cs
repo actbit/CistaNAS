@@ -37,7 +37,8 @@ internal sealed class AndroidUiFixture
     private readonly byte[] _certificate;
     private readonly byte[] _trustCertificate;
     private bool IsOwnerNamespace => _config.Mode == "normal-owner-namespace";
-    private bool IsOwnerStream => _config.Mode == "normal-owner-stream" || IsOwnerNamespace;
+    private bool IsOwnerNestedStream => _config.Mode == "normal-owner-nested-stream";
+    private bool IsOwnerStream => _config.Mode == "normal-owner-stream" || IsOwnerNamespace || IsOwnerNestedStream;
     private AndroidUiFixture(Config config)
     {
         _config = config;
@@ -252,7 +253,30 @@ internal sealed class AndroidUiFixture
                 Log($"ANDROID_OWNER_NAMESPACE_PATH_PASS SAME_PID={Android.OS.Process.MyPid()} LOGOUT");
                 return;
             }
-            string initialName = _config.OwnerFiles![0];
+            string initialName = IsOwnerNestedStream ? "docs/work/" + _config.OwnerFiles![0] : _config.OwnerFiles![0];
+            if (IsOwnerNestedStream)
+            {
+                stage = "nested-destination";
+                foreach (string directory in new[] { "docs", "docs/work" })
+                {
+                    await FillNamedAsync(root, "OwnerNamespaceDestination", directory, ct);
+                    await FillNamedAsync(root, "OwnerFilePasswordInput", _config.VolumePassword!, ct);
+                    await FillNamedAsync(root, "OwnerFileSigningInput", _config.CommunicationPassword!, ct);
+                    await ClickAsync(root, "フォルダー作成を準備", ct);
+                    await WaitAsync(() => !vm.IsBusy && vm.HasNamespaceDraft, ct);
+                    await ClickAsync(root, "確認して操作・同じ操作を再確認", ct);
+                    await WaitAsync(() => !vm.IsBusy && !vm.HasNamespaceDraft, ct);
+                    if (!vm.FileStatus.Contains("操作を確認しました", StringComparison.Ordinal)) throw new IOException("Folder not created.");
+                    await FillNamedAsync(root, "OwnerFilePasswordInput", _config.VolumePassword!, ct);
+                    await ClickAsync(root, "署名付きファイル一覧を表示", ct);
+                    await WaitAsync(() => !vm.IsBusy && vm.NamespaceEntries.Any(e => e.Path == directory && e.FileScope is null), ct);
+                }
+                var folder = vm.NamespaceEntries.Single(e => e.Path == "docs/work" && e.FileScope is null);
+                var folders = await FindAsync<ListBox>(root, l => l.Name == "OwnerNamespaceList", ct);
+                folders.SetCurrentValue(SelectingItemsControl.SelectedItemProperty, folder);
+                await WaitAsync(() => vm.SelectedNamespaceEntry == folder && vm.CanPrepareFileInFolder, ct);
+                Log("ANDROID_OWNER_NESTED_DESTINATION_VERIFIED docs/work");
+            }
             V8PinnedReadScope? scope = null;
             for (int index = 0; index < 3; index++)
             {
@@ -266,7 +290,8 @@ internal sealed class AndroidUiFixture
                 }
                 await FillNamedAsync(root, "OwnerFilePasswordInput", _config.VolumePassword!, ct);
                 await FillNamedAsync(root, "OwnerFileSigningInput", _config.CommunicationPassword!, ct);
-                await ClickAsync(root, index == 0 ? "ファイルを選択して準備" : "選択した既存ファイルの置換を準備（未送信）", ct);
+                await ClickAsync(root, index == 0 ? IsOwnerNestedStream ? "選択フォルダーにファイルを追加" : "ファイルを選択して準備"
+                    : "選択した既存ファイルの置換を準備（未送信）", ct);
                 Log($"ANDROID_OWNER_PICK_G{index + 1} NAME={_config.OwnerFiles[index]}");
                 using (var picker = CancellationTokenSource.CreateLinkedTokenSource(ct))
                 {
@@ -274,6 +299,7 @@ internal sealed class AndroidUiFixture
                     while (!vm.HasFileDraft || vm.IsBusy) await Task.Delay(50, picker.Token);
                 }
                 if (!vm.FilePrepared.Contains(_config.OwnerFiles[index], StringComparison.Ordinal)
+                    || IsOwnerNestedStream && !vm.FilePrepared.Contains(initialName, StringComparison.Ordinal)
                     || !string.IsNullOrEmpty(vm.FilePassword) || !string.IsNullOrEmpty(vm.FileSigningPassword))
                     throw new InvalidOperationException("Wrong picker name or retained password.");
                 Log($"ANDROID_OWNER_PREPARED_G{index + 1} PASSWORD_FIELDS_CLEARED");
@@ -294,6 +320,7 @@ internal sealed class AndroidUiFixture
                     throw new InvalidOperationException("Unexpected saved filename, file ID, or generation.");
                 scope = current;
                 Log($"ANDROID_OWNER_SAVED_G{index + 1} FILE={current.File.FileId:D}");
+                if (IsOwnerNestedStream) Log($"ANDROID_OWNER_NESTED_SAVED_G{index + 1} VERIFIED_FOLDER_SCOPE");
             }
             stage = "logout";
             await ClickAsync(root, "<", ct);
