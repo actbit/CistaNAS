@@ -374,6 +374,14 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                                     unreservedFinal, login.Token);
                                 Assert.Equal(HttpStatusCode.Conflict, conflict.StatusCode);
                             }
+                            using (var unreservedCompact = new ByteArrayContent(JsonSerializer.SerializeToUtf8Bytes(
+                                V8DeltaDraftFinalHeader.FromIntent(draft.Intent), new JsonSerializerOptions(JsonSerializerDefaults.Web))))
+                            {
+                                unreservedCompact.Headers.ContentType = new("application/json");
+                                using var conflict = await otherHttp.PostAsync(V8PrivateDifferentialHttp.Route + "/draft/final-compact",
+                                    unreservedCompact, login.Token);
+                                Assert.Equal(HttpStatusCode.Conflict, conflict.StatusCode);
+                            }
                             using (var duplicateProperty = new StringContent("{\"saveId\":\"00000000-0000-0000-0000-000000000000\",\"saveId\":\"00000000-0000-0000-0000-000000000000\"}",
                                     System.Text.Encoding.UTF8, "application/json"))
                             {
@@ -465,6 +473,10 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                             Assert.Equal(1, wire.DraftStageDropped);
                             Assert.Equal(1, wire.DraftFinalDropped);
                             Assert.True(wire.DraftExactStageRetry);
+                            Assert.Equal(wire.DraftFinals, wire.DraftCompactFinalBodies.Count);
+                            Assert.Equal(wire.DraftCompactFinalBodies[0], wire.DraftCompactFinalBodies[1]);
+                            Assert.All(wire.DraftCompactFinalBodies, b => Assert.InRange(b.Length, 1, 8 * 1024));
+                            Console.WriteLine($"V8_DELTA_COMPACT_FINAL_HEADER NO_CHUNK_ARRAY EXACT_RETRY MAX_BYTES={wire.DraftCompactFinalBodies.Max(b => b.Length)}");
                             Console.WriteLine($"V8_DELTA_STREAMING_HTTPS_PRE_ADMISSION BEGIN={wire.DraftBegins} STAGES={wire.DraftStages} FINAL={wire.DraftFinals} EXACT_STAGE_RETRY BEGIN_STAGE_FINAL_LOSS=1");
                         }
                         Assert.InRange(wire.MaxDeltaStageBody, 1024 * 1024, 1024 * 1024 + 44);
@@ -1369,6 +1381,7 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
         internal int MaxDeltaStageBody;
         internal int DraftBegins, DraftStages, DraftFinals, DraftBeginDropped, DraftStageDropped, DraftFinalDropped;
         internal bool DraftExactStageRetry;
+        internal List<(string Hash, int Length)> DraftCompactFinalBodies { get; } = [];
         private (string Path, string Hash, long Length)? lostDraftStage;
         internal List<string> RootRenameBodies { get; } = [];
         internal List<string> RootUnlinkBodies { get; } = [];
@@ -1388,6 +1401,15 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                     RootUnlinkBodies.Add(digest);
                     LastUnlinkProof = JsonSerializer.Deserialize<V8RootFileUnlinkProof>(body, new JsonSerializerOptions(JsonSerializerDefaults.Web));
                 }
+            }
+            if (request.Method == HttpMethod.Post && route == V8PrivateDifferentialHttp.Route + "/draft/final-compact")
+            {
+                byte[] body = await request.Content!.ReadAsByteArrayAsync(ct);
+                using var json = JsonDocument.Parse(body);
+                Assert.False(json.RootElement.TryGetProperty("chunks", out _));
+                Assert.True(json.RootElement.TryGetProperty("ownerProof", out _));
+                Assert.True(json.RootElement.TryGetProperty("encryptedMetadata", out _));
+                DraftCompactFinalBodies.Add((Convert.ToHexString(SHA256.HashData(body)), body.Length));
             }
             var response = await base.SendAsync(request, ct);
             if (response.IsSuccessStatusCode && dropAck && (rename && RootRenameBodies.Count == 1 || unlink && RootUnlinkBodies.Count == 1))
@@ -1432,7 +1454,7 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                     DraftExactStageRetry = true;
                 }
             }
-            if (path == V8PrivateDifferentialHttp.Route + "/draft/final")
+            if (path == V8PrivateDifferentialHttp.Route + "/draft/final-compact")
             {
                 DraftFinals++;
                 DeltaFinalSuccesses++;

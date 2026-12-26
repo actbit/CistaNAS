@@ -111,6 +111,17 @@ internal static class V8PrivateDifferentialEndpoints
             return Results.NoContent();
         });
 
+        api.MapPost("/draft/final-compact", async Task<IResult> (HttpContext http, CancellationToken ct) =>
+        {
+            if (!ValidJson(http)) return Results.BadRequest();
+            var header = await http.Request.ReadFromJsonAsync<V8DeltaDraftFinalHeader>(IntentJson, ct);
+            if (header?.Target is not { } target || target.File != file
+                || target.ContentGeneration is < 3 or > V8DeltaSavePreparation.MaxGeneration)
+                return Results.NotFound();
+            await using var db = open();
+            return Results.Ok(await new V8DeltaCommittedStore(db, objects, pin).FinalizeCompactDraftAsync(header, ct));
+        });
+
         api.MapPost("/draft/final", async Task<IResult> (HttpContext http, CancellationToken ct) =>
         {
             if (!ValidJson(http)) return Results.BadRequest();
