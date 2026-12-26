@@ -49,6 +49,24 @@ public sealed class V8FuseNamedProjectionTests
     }
 
     [Fact]
+    public async Task VerifiedEmptyNamespaceRemountHasRootButNoFiles()
+    {
+        if (!OperatingSystem.IsLinux()) return;
+        using var login = new CancellationTokenSource();
+        Assert.Throws<ArgumentException>(() => new V8FuseNamedProjection(Path.GetTempPath(), true, [],
+            _ => throw new InvalidOperationException(), (_, _) => throw new InvalidOperationException(), login.Token));
+        await using var projection = new V8FuseNamedProjection(Path.GetTempPath(), true, [],
+            _ => throw new InvalidOperationException("No file may resolve."),
+            (_, _) => throw new InvalidOperationException("No file may open."), login.Token,
+            authenticatedDirectories: [], openRead: (_, _) => throw new InvalidOperationException("No file may read."),
+            readOnly: true, allowVerifiedEmptyNamespace: true);
+        Assert.Empty(await projection.ReadDirAsync("/"));
+        await Assert.ThrowsAsync<FileNotFoundException>(() => projection.GetAttrAsync("deleted.bin"));
+        login.Cancel();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => projection.ReadDirAsync("/"));
+    }
+
+    [Fact]
     public async Task CanceledLoginStopsPrivateNamedProjection()
     {
         if (!OperatingSystem.IsLinux()) return;
