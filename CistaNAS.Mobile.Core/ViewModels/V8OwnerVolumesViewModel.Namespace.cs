@@ -63,7 +63,7 @@ public sealed partial class V8OwnerVolumesViewModel
                     FileStatus = "操作対象を確認してください。まだ変更していません。";
                 });
             }
-            catch (Exception ex) when (ex is ArgumentException or IOException or InvalidOperationException or CryptographicException or HttpRequestException or OverflowException)
+            catch (Exception ex) when (ex is ArgumentException or IOException or InvalidDataException or InvalidOperationException or CryptographicException or HttpRequestException or OverflowException)
             {
                 if (!stop.IsCancellationRequested)
                     op.Commit(() => FileStatus = "操作を準備できませんでした。署名付き一覧、パス、パスワード、空フォルダーの条件を確認してください。" );
@@ -90,7 +90,7 @@ public sealed partial class V8OwnerVolumesViewModel
                     : "対象の変更または競合により操作できませんでした。署名付き一覧を再取得してください。";
             });
         }
-        catch (Exception ex) when (ex is IOException or HttpRequestException or OperationCanceledException or InvalidOperationException or ArgumentException)
+        catch (Exception ex) when (ex is IOException or InvalidDataException or HttpRequestException or OperationCanceledException or InvalidOperationException or ArgumentException)
         { if (!stop.IsCancellationRequested) op.Commit(() => FileStatus = "結果を確認できません。同じ署名付き操作だけを再確認できます。" ); }
     });
 

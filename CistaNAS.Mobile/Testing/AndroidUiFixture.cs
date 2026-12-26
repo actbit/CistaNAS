@@ -330,9 +330,11 @@ internal sealed class AndroidUiFixture
         await PerformAsync("選択項目の移動・名前変更を準備", "Archive/work/renamed.bin", moved);
         if (vm.NamespaceEntries.Single(e => e.Path == moved).FileScope != scope)
             throw new InvalidDataException("Move changed the verified file scope.");
+        Log("ANDROID_OWNER_NAMESPACE_STEP_NONEMPTY_REFUSAL");
         await SelectAsync("Archive"); await PasswordsAsync();
         await ClickAsync(root, "選択項目の削除を準備（空フォルダーのみ）", ct);
         await WaitAsync(() => !vm.IsBusy && (!vm.HasNamespaceDraft && vm.FileStatus.StartsWith("操作を準備できません", StringComparison.Ordinal)), ct);
+        Log("ANDROID_OWNER_NAMESPACE_NONEMPTY_REFUSED");
         await PerformAsync("選択項目の削除を準備（空フォルダーのみ）", removed, null);
         await PerformAsync("フォルダー作成を準備", null, "Empty");
         await PerformAsync("選択項目の削除を準備（空フォルダーのみ）", "Empty", null);
@@ -370,6 +372,7 @@ internal sealed class AndroidUiFixture
         }
         async Task PerformAsync(string button, string? from, string? to)
         {
+            Log($"ANDROID_OWNER_NAMESPACE_STEP {from ?? "-"} TO {to ?? "-"}");
             await PrepareAsync(button, from, to);
             await ClickAsync(root, "確認して操作・同じ操作を再確認", ct);
             await WaitAsync(() => !vm.IsBusy && !vm.HasNamespaceDraft, ct);
@@ -378,6 +381,7 @@ internal sealed class AndroidUiFixture
             if (to is not null && !vm.NamespaceEntries.Any(e => e.Path == to)
                 || from is not null && vm.NamespaceEntries.Any(e => e.Path == from))
                 throw new InvalidDataException("Verified name does not match operation.");
+            Log("ANDROID_OWNER_NAMESPACE_STEP_CONFIRMED");
         }
     }
 

@@ -432,6 +432,8 @@ public sealed class V8DokanManagedReadOnlyTests
             vm.SelectedNamespaceEntry = Assert.Single(vm.NamespaceEntries.Where(e => e.Path == "Archive"));
             Passwords(); await vm.PrepareRemoveCommand.ExecuteAsync(null);
             Assert.False(vm.HasNamespaceDraft); // Nonempty subtree may not be recursively removed.
+            Assert.StartsWith("操作を準備できません", vm.FileStatus); // Refusal must appear in the operation UI, not a generic error.
+            Assert.Empty(vm.FilePassword); Assert.Empty(vm.FileSigningPassword);
             Assert.Contains(vm.NamespaceEntries, e => e.Path == moved.Path);
             await MoveAsync(moved.Path, "Archive/work/Rename.bin");
             await RemoveAsync("Archive/work/Rename.bin");
