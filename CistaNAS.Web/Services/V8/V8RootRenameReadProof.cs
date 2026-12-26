@@ -34,6 +34,8 @@ internal static class V8RootRenameReadProof
             return null;
         var pin = new V8SlotSignerPin(owner.UserId, owner.Fingerprint);
         return V8NamespaceRecords.Verify(first, pin, owner, previous)
-            && V8NamespaceRecords.Verify(renamed, pin, owner, current) ? previous : null;
+            && V8NamespaceRecords.Verify(renamed, pin, owner, current)
+            && (renamed.PreviousNameSha256 is null || renamed.PreviousNameSha256 == V8NamespaceRecords.PreviousNameDigest(previous))
+            ? previous : null;
     }
 }

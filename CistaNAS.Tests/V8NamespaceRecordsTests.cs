@@ -61,6 +61,31 @@ public sealed class V8NamespaceRecordsTests
             V8NamespaceRecords.Seal(name, key, scope, pin, "synthetic test password"u8, salt, 1));
     }
 
+    [Fact]
+    public void LinkedNameSignsExactPredecessorAndRetainsLegacyWireShape()
+    {
+        var (firstScope, key, salt, card, pin) = Fixture();
+        var first = V8NamespaceRecords.Seal("original.bin", key, firstScope, pin, "synthetic test password"u8, salt, 1);
+        var alternate = V8NamespaceRecords.Seal("original.bin", key, firstScope, pin, "synthetic test password"u8, salt, 1);
+        Assert.Equal(first.NameLookupToken, alternate.NameLookupToken);
+        var priorDigest = V8NamespaceRecords.PreviousNameDigest(first);
+        Assert.Equal(64, priorDigest.Length);
+        Assert.NotEqual(priorDigest, V8NamespaceRecords.PreviousNameDigest(alternate));
+        Assert.DoesNotContain("PreviousNameSha256", JsonSerializer.Serialize(first));
+        var linkedScope = firstScope with { ParentNodeId = Guid.NewGuid(), NodeRevision = 2,
+            OperationId = Guid.NewGuid(), PreviousNameSha256 = priorDigest };
+        var moved = V8NamespaceRecords.Seal("moved.bin", key, linkedScope, pin, "synthetic test password"u8, salt, 1);
+        var imported = JsonSerializer.Deserialize<V8AuthenticatedNamespaceRecord>(JsonSerializer.Serialize(moved))!;
+        Assert.Equal(priorDigest, imported.Mutation.PreviousNameSha256);
+        Assert.Equal("moved.bin", V8NamespaceRecords.Open(linkedScope, pin, card, imported, key));
+        var substituted = linkedScope with { PreviousNameSha256 = V8NamespaceRecords.PreviousNameDigest(alternate) };
+        Assert.False(V8NamespaceRecords.Verify(substituted, pin, card, imported with { Mutation = substituted }));
+        Assert.False(V8NamespaceRecords.Verify(linkedScope with { PreviousNameSha256 = null }, pin, card,
+            imported with { Mutation = linkedScope with { PreviousNameSha256 = null } }));
+        Assert.Throws<ArgumentException>(() => V8NamespaceRecords.Seal("original.bin", key,
+            firstScope with { PreviousNameSha256 = priorDigest }, pin, "synthetic test password"u8, salt, 1));
+    }
+
     private static (V8NamespaceMutation, byte[], byte[], V8ContactIdentityCard, V8SlotSignerPin) Fixture()
     {
         var deployment = Guid.NewGuid();

@@ -83,12 +83,12 @@ internal sealed class V8NamespaceReadService(AppDbContext db, IStorageProvider s
         // All rename rows and names are read in this same database snapshot.
         var renamed = await db.Set<V8NamespaceRenameReceiptRecord>().AsNoTracking()
             .Where(r => r.DeploymentId == deployment && r.VolumeId == volume)
-            .Take(V8NamespaceProjection.MaxEntries + 1).ToArrayAsync(ct);
-        if (renamed.Length > V8NamespaceProjection.MaxEntries || renamed.Any(r => r.KeyEpoch != epoch
-            || r.NodeRevision != 2 || r.CatalogRevision is < 2 || r.CatalogRevision > volumeScope.Revision)
-            || renamed.Select(r => r.NodeId).Distinct().Count() != renamed.Length)
+            .Take(V8FileNameHistory.MaxReceipts + 1).ToArrayAsync(ct);
+        if (renamed.Length > V8FileNameHistory.MaxReceipts || renamed.Any(r => r.KeyEpoch != epoch
+            || r.NodeRevision < 2 || r.CatalogRevision is < 2 || r.CatalogRevision > volumeScope.Revision)
+            || renamed.Select(r => r.CatalogRevision).Distinct().Count() != renamed.Length)
             return null;
-        var history = renamed.ToDictionary(r => r.NodeId);
+        var history = renamed.GroupBy(r => r.NodeId).ToDictionary(g => g.Key, g => g.ToArray());
         V8ContactIdentityCard? historyOwner = null;
         if (history.Count > 0 || unlinked.Length > 0 || expected.Any(f => V8SequentialMarker.IsNamed(f.ObjectManifest) || V8DeltaMarker.TryRead(f.ObjectManifest, out _, out _, out _)))
         {
@@ -102,7 +102,9 @@ internal sealed class V8NamespaceReadService(AppDbContext db, IStorageProvider s
 
         foreach (var gone in unlinked)
         {
-            history.TryGetValue(gone.NodeId, out var terminalRename);
+            history.TryGetValue(gone.NodeId, out var terminalHistory);
+            if (terminalHistory is { Length: > 1 }) return null;
+            var terminalRename = terminalHistory?.SingleOrDefault();
             if (historyOwner is null || !byFile.Remove(gone.FileId, out var retained)
                 || gone.ObservedContentGeneration != retained.Generation
                 || terminalRename is not null && !V8DeltaMarker.TryRead(retained.ObjectManifest, out _, out _, out _)
@@ -142,7 +144,7 @@ internal sealed class V8NamespaceReadService(AppDbContext db, IStorageProvider s
                 || history.ContainsKey(record.Mutation.NodeId))
             {
                 if (!history.Remove(record.Mutation.NodeId, out var move) || historyOwner is null
-                    || V8RootRenameReadProof.Verify(record, move, historyOwner, generation) is not { } provenInitial)
+                    || V8FileNameHistory.Verify(record, move, historyOwner, generation, volumeScope.Revision) is not { } provenInitial)
                     return null;
                 initialName = provenInitial;
             }
@@ -177,7 +179,7 @@ internal sealed class V8NamespaceReadService(AppDbContext db, IStorageProvider s
             {
                 // Keep the complete slot authorization and current named receipt
                 // in this existing snapshot. A legacy parse failure is no grant.
-                if (historyOwner is null || record.Mutation.NodeRevision != 1
+                if (historyOwner is null
                     || !V8SequentialMarker.TryRead(initial.ObjectManifest, out var save, out long markerGeneration, out _)
                     || markerGeneration != generation) return null;
                 if (receiverSlot is { } sequentialSlot)
@@ -185,7 +187,8 @@ internal sealed class V8NamespaceReadService(AppDbContext db, IStorageProvider s
                     var selected = await recipient.DescribeNamedSequentialAsync(scope, caller, sequentialSlot, generation, ct);
                     if (selected is null) return null;
                     verifiedRecipient = true;
-                    entries.Add(new(record, selected.OwnerProof, selected.EncryptedMetadata));
+                    entries.Add(new(record, selected.OwnerProof, selected.EncryptedMetadata,
+                        ReferenceEquals(initialName, record) ? null : initialName));
                     continue;
                 }
                 var fileRow = await db.Set<V8FileDescriptorRecord>().AsNoTracking().SingleOrDefaultAsync(f =>
@@ -197,7 +200,8 @@ internal sealed class V8NamespaceReadService(AppDbContext db, IStorageProvider s
                 if (fileRow is null || fileReceipt is null || await V8SequentialCommittedReadService.ValidateCommittedAsync(
                     db, fileRow, fileReceipt, new(scope, generation), pin, historyOwner, ct, allowNamed: true) is not { } sequential)
                     return null;
-                entries.Add(new(record, sequential.OwnerProof, sequential.EncryptedMetadata));
+                entries.Add(new(record, sequential.OwnerProof, sequential.EncryptedMetadata,
+                    ReferenceEquals(initialName, record) ? null : initialName));
                 continue;
             }
             V8FileDescriptor? descriptor;

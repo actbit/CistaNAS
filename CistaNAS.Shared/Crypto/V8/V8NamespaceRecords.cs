@@ -1,6 +1,7 @@
 using System.Globalization;
 using System.Security.Cryptography;
 using System.Text;
+using System.Text.Json.Serialization;
 using CistaNAS.Shared.Crypto.V7;
 
 namespace CistaNAS.Shared.Crypto.V8;
@@ -9,7 +10,8 @@ namespace CistaNAS.Shared.Crypto.V8;
 /// A later content-only save does not invalidate a previously committed name.</summary>
 public sealed record V8NamespaceMutation(Guid DeploymentId, Guid VolumeId, Guid NodeId,
     Guid? ParentNodeId, Guid? FileId, int KeyEpoch, long NodeRevision,
-    long ContentGeneration, Guid OperationId);
+    long ContentGeneration, Guid OperationId,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? PreviousNameSha256 = null);
 
 /// <summary>Opaque storage representation. A null FileId denotes a directory.</summary>
 public sealed record V8AuthenticatedNamespaceRecord(V8NamespaceMutation Mutation, string OwnerId,
@@ -168,13 +170,22 @@ public static class V8NamespaceRecords
             V7ContextField.String("generation", observed.ToString(CultureInfo.InvariantCulture)),
             V7ContextField.String("unlink-operation", operation.ToString("N")));
 
+    // Full 256-bit link to the exact previous signed opaque frame.
+    // The legacy unlinked statement and its serialized shape are unchanged.
+    public static string PreviousNameDigest(V8AuthenticatedNamespaceRecord prior)
+        => Convert.ToHexString(SHA256.HashData(V7BinaryEncoding.EncodeDomain("CistaNAS/v8/namespace-predecessor/v1",
+            V7ContextField.Bytes("statement", SignatureMessage(prior.Mutation, prior.OwnerId,
+                prior.NameLookupToken, prior.EncryptedName)),
+            V7ContextField.Bytes("signature", prior.Signature))));
+
     private static byte[] SignatureMessage(V8NamespaceMutation m, string owner, string token, byte[] encrypted)
         => V7BinaryEncoding.EncodeDomain("CistaNAS/v8/namespace-signature/v1",
             V7ContextField.Bytes("binding", Statement("CistaNAS/v8/namespace-statement/v1", m, owner, token)),
             V7ContextField.Bytes("ciphertext", encrypted));
 
     private static byte[] Statement(string domain, V8NamespaceMutation m, string owner, string token)
-        => V7BinaryEncoding.EncodeDomain(domain,
+    {
+        V7ContextField[] fields = [
             V7ContextField.String("owner", owner),
             V7ContextField.String("deployment", m.DeploymentId.ToString("N")),
             V7ContextField.String("volume", m.VolumeId.ToString("N")),
@@ -185,7 +196,12 @@ public static class V8NamespaceRecords
             V7ContextField.String("revision", m.NodeRevision.ToString(CultureInfo.InvariantCulture)),
             V7ContextField.String("generation", m.ContentGeneration.ToString(CultureInfo.InvariantCulture)),
             V7ContextField.String("operation", m.OperationId.ToString("N")),
-            V7ContextField.String("lookup", token));
+            V7ContextField.String("lookup", token)];
+        return m.PreviousNameSha256 is null
+            ? V7BinaryEncoding.EncodeDomain(domain, fields)
+            : V7BinaryEncoding.EncodeDomain(domain + "/linked", [.. fields,
+                V7ContextField.String("previous-sha256", m.PreviousNameSha256)]);
+    }
 
     private static string LookupToken(string name, byte[] groupKey, V8NamespaceMutation m)
     {
@@ -211,7 +227,10 @@ public static class V8NamespaceRecords
     private static bool Valid(V8NamespaceMutation? m) => m is { KeyEpoch: > 0, NodeRevision: > 0 }
         && m.DeploymentId != Guid.Empty && m.VolumeId != Guid.Empty && m.NodeId != Guid.Empty
         && m.OperationId != Guid.Empty && m.ParentNodeId != Guid.Empty && m.ParentNodeId != m.NodeId
-        && m.FileId != Guid.Empty && (m.FileId is null ? m.ContentGeneration == 0 : m.ContentGeneration > 0);
+        && m.FileId != Guid.Empty && (m.FileId is null ? m.ContentGeneration == 0 : m.ContentGeneration > 0)
+        && (m.PreviousNameSha256 is null || m.FileId is not null && m.NodeRevision >= 2
+            && m.PreviousNameSha256 is { Length: 64 } digest
+            && digest.All(c => c is >= '0' and <= '9' or >= 'A' and <= 'F'));
 
     private static void ValidateName(string? name)
     {

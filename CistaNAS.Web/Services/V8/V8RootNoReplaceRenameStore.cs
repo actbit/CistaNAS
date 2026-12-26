@@ -13,6 +13,16 @@ internal sealed class V8RootNoReplaceRenameStore(AppDbContext db)
     internal async Task<V8DescriptorWriteResult> RenameFirstRootFileAsync(string owner,
         V8AuthenticatedNamespaceRecord? previous, V8AuthenticatedNamespaceRecord? proposed,
         CancellationToken ct = default)
+        => await RenameAsync(owner, previous, proposed, general: false, ct);
+
+    internal Task<V8DescriptorWriteResult> MoveFileAsync(string owner,
+        V8AuthenticatedNamespaceRecord? previous, V8AuthenticatedNamespaceRecord? proposed,
+        CancellationToken ct = default)
+        => RenameAsync(owner, previous, proposed, general: true, ct);
+
+    private async Task<V8DescriptorWriteResult> RenameAsync(string owner,
+        V8AuthenticatedNamespaceRecord? previous, V8AuthenticatedNamespaceRecord? proposed,
+        bool general, CancellationToken ct)
     {
         if (string.IsNullOrWhiteSpace(owner) || owner.Length > 256
             || previous is not { Mutation: { } before, EncryptedName.Length: > 60 and <= 315,
@@ -22,17 +32,22 @@ internal sealed class V8RootNoReplaceRenameStore(AppDbContext db)
             || previous.OwnerId != owner || proposed.OwnerId != owner
             || before.DeploymentId == Guid.Empty || before.VolumeId == Guid.Empty || before.KeyEpoch < 1
             || before.NodeId == Guid.Empty || before.FileId is not { } file || file == Guid.Empty
-            || before.ParentNodeId is not null || after.ParentNodeId is not null
+            || !general && (before.ParentNodeId is not null || after.ParentNodeId is not null
+                || before.NodeRevision != 1 || after.NodeRevision != 2 || before.ContentGeneration != 1
+                || before.PreviousNameSha256 is not null || after.PreviousNameSha256 is not null)
+            || general && (before.NodeRevision < 1 || before.NodeRevision >= V8FileNameHistory.MaxReceipts
+                || after.NodeRevision != before.NodeRevision + 1 || before.ContentGeneration < 1)
             || before.OperationId == Guid.Empty || after.OperationId == Guid.Empty || after.OperationId == before.OperationId
-            || before.NodeRevision != 1 || after.NodeRevision != 2
-            || before.ContentGeneration != 1 || after.ContentGeneration < 1
+            || after.ContentGeneration < before.ContentGeneration
             || after.DeploymentId != before.DeploymentId || after.VolumeId != before.VolumeId
             || after.KeyEpoch != before.KeyEpoch || after.NodeId != before.NodeId || after.FileId != file
-            || previous.NameLookupToken == proposed.NameLookupToken)
+            || before.ParentNodeId == after.ParentNodeId && previous.NameLookupToken == proposed.NameLookupToken)
             return V8DescriptorWriteResult.Invalid;
 
         previous = V8AtomicNamedCreate.Copy(previous);
         proposed = V8AtomicNamedCreate.Copy(proposed);
+        if (general && after.PreviousNameSha256 != V8NamespaceRecords.PreviousNameDigest(previous))
+            return V8DescriptorWriteResult.Invalid;
         byte[] previousBytes = JsonSerializer.SerializeToUtf8Bytes(previous);
         byte[] proposedBytes = JsonSerializer.SerializeToUtf8Bytes(proposed);
         if (previousBytes.Length > 8192 || proposedBytes.Length > 8192)
@@ -62,6 +77,10 @@ internal sealed class V8RootNoReplaceRenameStore(AppDbContext db)
         var names = db.Set<V8NamespaceNodeRecord>().AsNoTracking().Where(n => n.DeploymentId == deployment && n.VolumeId == volume);
         var row = await names.SingleOrDefaultAsync(n => n.NodeId == before.NodeId, ct);
         var actual = row is null ? null : V8AtomicNamedCreate.Unpack(row, owner);
+        Guid destinationParent = after.ParentNodeId ?? Guid.Empty;
+        var catalog = files.OwnedCatalog(deployment, volume, owner).Where(v => v.KeyEpoch == epoch);
+        long? revision = await catalog.Select(v => v.CatalogRevision).SingleOrDefaultAsync(ct);
+        if (revision is null || revision < 1 || revision == long.MaxValue) return V8DescriptorWriteResult.Conflict;
         var priorReplay = await db.Set<V8NamespaceRenameReceiptRecord>().AsNoTracking().SingleOrDefaultAsync(
             r => r.DeploymentId == deployment && r.VolumeId == volume && r.KeyEpoch == epoch
                 && r.OperationId == after.OperationId, ct);
@@ -73,9 +92,16 @@ internal sealed class V8RootNoReplaceRenameStore(AppDbContext db)
                 || !priorReplay.NewAuthenticatedName.AsSpan().SequenceEqual(proposedBytes))
                 return V8DescriptorWriteResult.Conflict;
             if (actual is not null)
-                return CryptographicOperations.FixedTimeEquals(V8AtomicNamedCreate.Digest(actual),
-                    V8AtomicNamedCreate.Digest(proposed))
-                    ? V8DescriptorWriteResult.AlreadyWritten : V8DescriptorWriteResult.Conflict;
+            {
+                if (!CryptographicOperations.FixedTimeEquals(V8AtomicNamedCreate.Digest(actual), V8AtomicNamedCreate.Digest(proposed)))
+                    return V8DescriptorWriteResult.Conflict;
+                if (general && V8FileNameHistory.Verify(actual,
+                    await V8FileNameHistory.ReadAsync(db, deployment, volume, before.NodeId, ct),
+                    card, Math.Max(actual.Mutation.ContentGeneration, after.ContentGeneration), revision.Value) is null)
+                    return V8DescriptorWriteResult.Conflict;
+                return V8DescriptorWriteResult.AlreadyWritten;
+            }
+            if (general) return V8DescriptorWriteResult.Conflict; // no general terminal replay until its proof is supported
 
             // A terminally unlinked renamed differential has no live node,
             // but its exact signed historical rename can still be acknowledged.
@@ -105,10 +131,35 @@ internal sealed class V8RootNoReplaceRenameStore(AppDbContext db)
 
         if (actual is null || !CryptographicOperations.FixedTimeEquals(V8AtomicNamedCreate.Digest(actual),
                 V8AtomicNamedCreate.Digest(previous))
-            || await names.AnyAsync(n => n.KeyEpoch != epoch || n.ParentCollisionKey == Guid.Empty
-                && n.NameLookupToken == proposed.NameLookupToken, ct))
+            || await names.AnyAsync(n => n.KeyEpoch != epoch || n.ParentCollisionKey == destinationParent
+                && n.NameLookupToken == proposed.NameLookupToken && n.NodeId != before.NodeId, ct))
             return V8DescriptorWriteResult.Conflict;
-
+        V8AuthenticatedNamespaceRecord original = previous;
+        if (general)
+        {
+            if (revision.Value >= V8FileNameHistory.MaxReceipts
+                || before.ParentNodeId is not null && !await V8DirectoryParentChain.VerifyAsync(db, before, card, ct)
+                || after.ParentNodeId is not null && !await V8DirectoryParentChain.VerifyAsync(db, after, card, ct)
+                || V8FileNameHistory.Verify(previous, await V8FileNameHistory.ReadAsync(db,
+                    deployment, volume, before.NodeId, ct), card, after.ContentGeneration, revision.Value) is not { } first)
+                return V8DescriptorWriteResult.Conflict;
+            original = first;
+            var priorReceipts = db.Set<V8SaveOperationReceipt>().AsNoTracking().Where(r =>
+                r.DeploymentId == deployment && r.VolumeId == volume && r.FileId == file);
+            if (await db.Set<V8SequentialAdmissionRecord>().AsNoTracking().AnyAsync(r => r.DeploymentId == deployment
+                && r.VolumeId == volume && r.FileId == file && r.AbandonedCatalogRevision == null
+                && !priorReceipts.Any(s => s.SaveId == r.SaveId && s.KeyEpoch == r.KeyEpoch && s.OwnerId == r.OwnerId
+                    && s.CompletedGeneration == r.ExpectedGeneration + 1), ct)
+                || await db.Set<V8UploadAdmissionRecord>().AsNoTracking().AnyAsync(r => r.DeploymentId == deployment
+                    && r.VolumeId == volume && r.FileId == file && !priorReceipts.Any(s => s.SaveId == r.SaveId
+                        && s.KeyEpoch == r.KeyEpoch && s.OwnerId == r.OwnerId && s.CompletedGeneration == r.ExpectedGeneration + 1), ct)
+                || await priorReceipts.AnyAsync(r => r.CompletedGeneration == null, ct)
+                || await db.Set<V8NamespaceFileTombstoneRecord>().AsNoTracking().AnyAsync(r =>
+                    r.DeploymentId == deployment && r.VolumeId == volume && r.KeyEpoch == epoch
+                    && r.OperationId == after.OperationId, ct))
+                return V8DescriptorWriteResult.Conflict;
+        }
+        var originalMutation = original.Mutation;
         var scope = new V8FileDekContext(deployment, volume, file, epoch);
         // Do not mutate the name while a differential transfer is admitted
         // and not yet published. The same catalog authority lock fences both.
@@ -125,30 +176,40 @@ internal sealed class V8RootNoReplaceRenameStore(AppDbContext db)
         if (canonical is not null && V8DeltaMarker.TryRead(canonical.ObjectManifest, out _, out _, out _))
         {
             validInitial = V8InitialNameLineage.TryRead(canonical, out var lineage) && lineage is not null
-                && lineage.SaveId == before.OperationId && lineage.Generation == 1
-                && CryptographicOperations.FixedTimeEquals(lineage.Sha256, V8AtomicNamedCreate.Digest(previous))
+                && lineage.SaveId == originalMutation.OperationId && lineage.Generation == 1
+                && CryptographicOperations.FixedTimeEquals(lineage.Sha256, V8AtomicNamedCreate.Digest(original))
                 && await V8DeltaCommittedStore.ValidateCommittedAsync(db, canonical, new(scope, after.ContentGeneration), pin, ct) is not null;
+        }
+        else if (general && canonical is not null && V8SequentialMarker.IsNamed(canonical.ObjectManifest)
+            && V8SequentialMarker.TryRead(canonical.ObjectManifest, out var save, out _, out _))
+        {
+            var receipt = await db.Set<V8SaveOperationReceipt>().AsNoTracking().SingleOrDefaultAsync(r =>
+                r.DeploymentId == deployment && r.VolumeId == volume && r.FileId == file && r.SaveId == save, ct);
+            validInitial = receipt is not null && V8InitialNameLineage.TryRead(canonical, out var lineage) && lineage is not null
+                && lineage.SaveId == originalMutation.OperationId && lineage.Generation == 1
+                && CryptographicOperations.FixedTimeEquals(lineage.Sha256, V8AtomicNamedCreate.Digest(original))
+                && await V8SequentialCommittedReadService.ValidateCommittedAsync(db, canonical, receipt,
+                    new(scope, after.ContentGeneration), pin, card, ct, allowNamed: true) is not null;
         }
         else
         {
             var descriptor = await files.ReadCommittedOwnAsync(scope, owner, after.ContentGeneration, ct);
             var initial = descriptor?.Manifest;
             validInitial = descriptor is { HasAtomicOwnerProof: true } && initial is not null
-                && initial.InitialNameSaveId == before.OperationId && initial.InitialNameGeneration == 1
-                && initial.NamedCreateSha256 is { Length: 32 } original
-                && CryptographicOperations.FixedTimeEquals(original, V8AtomicNamedCreate.Digest(previous));
+                && initial.InitialNameSaveId == originalMutation.OperationId && initial.InitialNameGeneration == 1
+                && initial.NamedCreateSha256 is { Length: 32 } initialDigest
+                && CryptographicOperations.FixedTimeEquals(initialDigest, V8AtomicNamedCreate.Digest(original));
         }
         if (!validInitial || !await db.Set<V8SaveOperationReceipt>().AsNoTracking().AnyAsync(r =>
                 r.DeploymentId == deployment && r.VolumeId == volume && r.FileId == file && r.KeyEpoch == epoch
-                && r.OwnerId == owner && r.SaveId == before.OperationId && r.CompletedGeneration == 1
+                && r.OwnerId == owner && r.SaveId == originalMutation.OperationId && r.CompletedGeneration == 1
                 && r.ExpectedGeneration == 0, ct))
             return V8DescriptorWriteResult.Conflict;
 
-        var catalog = files.OwnedCatalog(deployment, volume, owner).Where(v => v.KeyEpoch == epoch);
-        long? revision = await catalog.Select(v => v.CatalogRevision).SingleOrDefaultAsync(ct);
-        if (revision is null || revision.Value < 1 || revision.Value == long.MaxValue) return V8DescriptorWriteResult.Conflict;
-        if (await names.Where(n => n.NodeId == before.NodeId && n.NodeRevision == 1)
+        if (await names.Where(n => n.NodeId == before.NodeId && n.NodeRevision == before.NodeRevision)
                 .ExecuteUpdateAsync(u => u.SetProperty(n => n.NodeRevision, after.NodeRevision)
+                    .SetProperty(n => n.ParentNodeId, after.ParentNodeId)
+                    .SetProperty(n => n.ParentCollisionKey, destinationParent)
                     .SetProperty(n => n.NameLookupToken, proposed.NameLookupToken)
                     .SetProperty(n => n.EncryptedName, V8AtomicNamedCreate.Pack(proposed))
                     .SetProperty(n => n.OwnerNameSignature, proposed.Signature), ct) != 1

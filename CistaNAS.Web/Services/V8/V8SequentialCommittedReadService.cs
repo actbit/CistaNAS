@@ -135,7 +135,7 @@ internal sealed class V8SequentialCommittedReadService(AppDbContext db)
         if (ready.ReadyCommitSha256 is not { Length: 32 } readyDigest
             || initial is not null && (!await V8SequentialNamedLineage.VerifyRetainedThroughAsync(
                     db, file, initial, pin.UserId, r.PreviousGeneration, ct)
-                || await V8SequentialNamedLineage.VerifyInitialAsync(db, file, initial, card, ct) is null)
+                || await V8SequentialNamedLineage.VerifyInitialAsync(db, file, initial, card, ct, allowFirstRenameAtGeneration: generation) is null)
             || !CryptographicOperations.FixedTimeEquals(digest, initial is null ? readyDigest
                 : V8SequentialNamedLineage.BindReceipt(readyDigest, initial))
             || !V8SequentialCommitBinding.Matches(ready, r, pin.UserId, readyDigest)

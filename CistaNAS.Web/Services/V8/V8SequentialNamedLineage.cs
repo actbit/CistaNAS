@@ -36,8 +36,9 @@ internal static class V8SequentialNamedLineage
                 t.DeploymentId == file.DeploymentId && t.VolumeId == file.VolumeId && t.FileId == file.FileId
                 && t.KeyEpoch == file.KeyEpoch, ct);
             if (tombstone is null || tombstone.ObservedContentGeneration != unlinkGeneration) return null;
-            var terminalRename = await db.Set<V8NamespaceRenameReceiptRecord>().AsNoTracking().SingleOrDefaultAsync(r =>
-                r.DeploymentId == file.DeploymentId && r.VolumeId == file.VolumeId && r.NodeId == tombstone.NodeId, ct);
+            var terminalHistory = await V8FileNameHistory.ReadAsync(db, file.DeploymentId, file.VolumeId, tombstone.NodeId, ct);
+            if (terminalHistory.Length > 1) return null; // General terminal operation is a separate proof.
+            var terminalRename = terminalHistory.SingleOrDefault();
             if (V8RootUnlinkVisibility.VerifyOriginal(tombstone, card, terminalRename) is not { } terminal
                 || terminal.Mutation.OperationId != initial.SaveId || terminal.Mutation.ContentGeneration != initial.Generation
                 || !CryptographicOperations.FixedTimeEquals(initial.Sha256, V8AtomicNamedCreate.Digest(terminal))
@@ -51,19 +52,17 @@ internal static class V8SequentialNamedLineage
         if (row.KeyEpoch != file.KeyEpoch || row.ParentCollisionKey != (row.ParentNodeId ?? Guid.Empty)
             || V8AtomicNamedCreate.Unpack(row, card.UserId) is not { } current)
             return null;
-        var rename = await db.Set<V8NamespaceRenameReceiptRecord>().AsNoTracking().SingleOrDefaultAsync(x =>
-            x.DeploymentId == file.DeploymentId && x.VolumeId == file.VolumeId && x.NodeId == row.NodeId, ct);
+        var history = await V8FileNameHistory.ReadAsync(db, file.DeploymentId, file.VolumeId, row.NodeId, ct);
         V8AuthenticatedNamespaceRecord original;
-        if (row.NodeRevision == 1 && rename is null) original = current;
-        else if (allowFirstRenameAtGeneration is long generation && rename is not null
-            && V8RootRenameReadProof.Verify(current, rename, card, generation) is { } prior)
+        if (row.NodeRevision == 1 && history.Length == 0) original = current;
+        else if (allowFirstRenameAtGeneration is long generation && history.Length > 0)
         {
             long? revision = await db.V8VolumeAuthorities.AsNoTracking().Where(v =>
                 v.DeploymentId == file.DeploymentId && v.VolumeId == file.VolumeId
                 && v.KeyEpoch == file.KeyEpoch && v.OwnerId == card.UserId && !v.IsRetired)
                 .Select(v => v.CatalogRevision).SingleOrDefaultAsync(ct);
-            if (revision is null || rename.CatalogRevision <= rename.ObservedContentGeneration
-                || rename.CatalogRevision > revision.Value) return null;
+            if (revision is null || V8FileNameHistory.Verify(current, history, card, generation, revision.Value) is not { } prior)
+                return null;
             original = prior;
         }
         else return null;
