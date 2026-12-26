@@ -13,6 +13,9 @@ public static class V8SequentialReplacementHttp
     public const string NamedCapabilityVersion = "private-sequential-named-v1";
     internal const string InitialRoute = "/api/v8/private/sequential-initial-v1";
     internal const string InitialCapabilityVersion = "private-sequential-named-initial-v1";
+    internal const string InitialContinuationRoute = "/api/v8/private/sequential-initial-continuation-v1";
+    internal const string InitialContinuationCapabilityVersion = "private-sequential-named-initial-continuation-v1";
+    internal static string InitialContinuationPath(V8FileDekContext file) => InitialContinuationRoute + $"/volumes/{file.VolumeId:D}/files/{file.FileId:D}";
     internal static string InitialPath(V8FileDekContext file) => InitialRoute + $"/volumes/{file.VolumeId:D}/files/{file.FileId:D}";
     public const int MaxPrivatePlainLength = V8SequentialSavePreparation.MaxPlainLength;
     public const long MaxSupportedPlainLength = V8SequentialSavePreparation.MaxSupportedPlainLength;

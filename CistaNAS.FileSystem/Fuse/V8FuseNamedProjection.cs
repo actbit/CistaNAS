@@ -492,10 +492,10 @@ internal sealed class V8FuseNamedProjection : ILinuxFuseBackend, ILinuxFuseExact
         {
             active = Get(handle);
             if (active.NewIdentity is null) return active;
-            if (active.Random is not null)
-                throw new NotSupportedException("The confirmed initial overlay lineage needs its own G2 continuation.");
             var prior = Resolve(active.Path);
-            if (prior.Scope.File != active.NewIdentity || prior.Scope.ContentGeneration != 1 || active.Writer is null)
+            if (prior.Scope.File != active.NewIdentity || prior.Scope.ContentGeneration != 1
+                || (active.Writer is null) == (active.Random is null)
+                || active.Random is { } initial && (initial.Target != prior.Scope || initial.Length != prior.Length))
                 throw new E2eeConflictException("The acknowledged initial creation is no longer the exact G1 file.");
             var next = await _openRandom!(prior, ct);
             try
@@ -504,7 +504,8 @@ internal sealed class V8FuseNamedProjection : ILinuxFuseBackend, ILinuxFuseExact
                     throw new InvalidDataException("Wrong scoped initial bootstrap target.");
                 ct.ThrowIfCancellationRequested();
                 _loginLifetime.ThrowIfCancellationRequested();
-                await active.Writer.DisposeAsync();
+                if (active.Random is { } initialRandom) await initialRandom.DisposeAsync();
+                else await active.Writer!.DisposeAsync();
                 var consecutive = new V8FuseConsecutiveRandomHandle(next,
                     (scope, length, token) => _openRandom!(new(scope, length), token), _loginLifetime);
                 return _handles[handle] = active with { Writer = null, NewIdentity = null, Random = consecutive };

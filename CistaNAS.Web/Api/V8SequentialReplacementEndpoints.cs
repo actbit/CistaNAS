@@ -63,6 +63,18 @@ internal static class V8SequentialReplacementEndpoints
         => MapCore(app, target, pin, open, objects, explicitlyEnabled, named: true, writerDrain: writerDrain,
             writeLimits: writeLimits, initialContinuation: true);
 
+    internal static void MapPrivateVolumeNamedInitialStreamContinuation(this IEndpointRouteBuilder app,
+        V8OwnerBootstrapScope scope, V8SlotSignerPin pin, Func<AppDbContext> open, IStorageProvider objects,
+        bool explicitlyEnabled, V8SequentialWriterDrain? writerDrain = null, V8SequentialWriteLimits? writeLimits = null)
+    {
+        if (!explicitlyEnabled) return;
+        if (scope.ProtocolVersion != 8 || scope.OwnerId != pin.UserId)
+            throw new ArgumentException("The explicit private initial stream continuation owner is required.");
+        MapCore(app, new(new(scope.DeploymentId, scope.VolumeId, Guid.Empty, scope.KeyEpoch), 2), pin,
+            open, objects, true, named: true, writerDrain: writerDrain, writeLimits: writeLimits,
+            volumeScoped: true, initialContinuation: true);
+    }
+
     private static void MapCore(IEndpointRouteBuilder app, V8PinnedReadScope configured, V8SlotSignerPin pin,
         Func<AppDbContext> open, IStorageProvider objects, bool explicitlyEnabled, bool named, bool enableSecondNamedReplacement = false,
         V8SequentialWriterDrain? writerDrain = null, bool enableBoundedNamedHistory = false, V8SequentialWriteLimits? writeLimits = null, bool volumeScoped = false, bool initialNamed = false, bool initialContinuation = false, V8InitialOverlayWriteLimits? initialOverlayLimits = null)
@@ -76,7 +88,7 @@ internal static class V8SequentialReplacementEndpoints
             || file.DeploymentId == Guid.Empty || file.VolumeId == Guid.Empty || !volumeScoped && file.FileId == Guid.Empty
             || file.KeyEpoch < 1 || string.IsNullOrWhiteSpace(pin.UserId))
             throw new ArgumentException("A single authorized existing-file capability is required.", nameof(configured));
-        if (initialContinuation && (!named || volumeScoped || initialNamed || configured.ContentGeneration != 2
+        if (initialContinuation && (!named || initialNamed || configured.ContentGeneration != 2
             || enableSecondNamedReplacement || enableBoundedNamedHistory || policy.MaxInitialNamedRoots != 2))
             throw new ArgumentException("The explicit initial-stream continuation requires the exact existing file and G2 target.");
         if (enableSecondNamedReplacement && (!named || configured.ContentGeneration != 3))
@@ -91,7 +103,10 @@ internal static class V8SequentialReplacementEndpoints
         // routes. Closing it permanently stops new mutation requests, including
         // retries, while existing requests retain their leases through provider I/O.
         var drain = V8OwnerWriteLifecycle.Bind(app, writerDrain);
-        var root = app.MapGroup(initialNamed ? V8SequentialReplacementHttp.InitialRoute + "/volumes/{volumeId:guid}" : V8SequentialReplacementHttp.Route)
+        bool volumePath = initialNamed || initialContinuation && volumeScoped;
+        var root = app.MapGroup(initialNamed ? V8SequentialReplacementHttp.InitialRoute + "/volumes/{volumeId:guid}"
+            : volumePath ? V8SequentialReplacementHttp.InitialContinuationRoute + "/volumes/{volumeId:guid}"
+            : V8SequentialReplacementHttp.Route)
             .RequireAuthorization(new AuthorizeAttribute { AuthenticationSchemes = JwtBearerDefaults.AuthenticationScheme });
         root.AddEndpointFilter(async (context, next) =>
         {
@@ -100,7 +115,7 @@ internal static class V8SequentialReplacementEndpoints
             if (!http.Request.IsHttps || !IPAddress.IsLoopback(http.Connection.RemoteIpAddress ?? IPAddress.None)
                 || http.User.FindFirstValue(ClaimTypes.NameIdentifier) != pin.UserId)
                 return Results.NotFound();
-            if (initialNamed)
+            if (volumePath)
             {
                 if (!Guid.TryParse(http.Request.RouteValues["volumeId"]?.ToString(), out var volumeId) || volumeId != configured.File.VolumeId)
                     return Results.NotFound();
@@ -229,7 +244,8 @@ internal static class V8SequentialReplacementEndpoints
             }
             else if (await new V8SequentialCommittedReadService(db).DescribeNamedOwnAsync(previous, pin, ct) is null)
                 return Results.NotFound();
-            return Results.Ok(new V8PrivateSequentialCapability(V8SequentialReplacementHttp.NamedCapabilityVersion,
+            return Results.Ok(new V8PrivateSequentialCapability(initialContinuation && volumeScoped
+                ? V8SequentialReplacementHttp.InitialContinuationCapabilityVersion : V8SequentialReplacementHttp.NamedCapabilityVersion,
                 target, policy.MaxPlainLength));
         });
         api.MapPost("/begin", async Task<IResult> (HttpContext http, CancellationToken ct) =>
