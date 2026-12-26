@@ -6,9 +6,11 @@ using CistaNAS.Web.Storage;
 
 namespace CistaNAS.Web.Services.V8;
 
-/// <summary>Explicitly qualified local, existing-volume write profile of stock Program.
-/// It requires the separate durable stopped-pair preparation. No automatic setup,
-/// legacy storage, new owner enrollment/volume creation, remote serving or recovery.</summary>
+/// <summary>Explicitly qualified existing-volume write profiles over local storage.
+/// Both require separate durable stopped-pair preparation. The normal HTTPS
+/// profile binds an explicit address and host list, never the private wire.
+/// No automatic setup, legacy storage, new owner enrollment/volume creation,
+/// reverse proxy forwarding, or implicit recovery.</summary>
 internal sealed class V8NormalLocalWriteServing(V8LocalWriterAdmission.Claim claim,
     V8QuiescedLocalPair.VolumeCut[] pins, V8PairVerificationBudget budget, IPAddress address, int port,
     bool normalHttps, string[] allowedHosts, string certificatePath, string? certificatePassword, LocalStorageProvider storage)
@@ -39,9 +41,12 @@ internal sealed class V8NormalLocalWriteServing(V8LocalWriterAdmission.Claim cla
         string[] hosts = [];
         if (normalHttps)
         {
-            if (!IPAddress.TryParse(mode.ListenAddress, out var selected) || selected.Equals(IPAddress.Any)
-                || selected.Equals(IPAddress.IPv6Any) || selected.Equals(IPAddress.Broadcast) || selected.IsIPv6Multicast
-                || selected.AddressFamily == System.Net.Sockets.AddressFamily.InterNetwork && selected.GetAddressBytes()[0] is >= 224 and <= 239)
+            if (!IPAddress.TryParse(mode.ListenAddress, out var selected))
+                throw new InvalidOperationException("An explicit unicast direct HTTPS listening address is required.");
+            if (selected.IsIPv4MappedToIPv6) selected = selected.MapToIPv4();
+            if (selected.Equals(IPAddress.Any) || selected.Equals(IPAddress.IPv6Any) || selected.Equals(IPAddress.Broadcast)
+                || selected.IsIPv6Multicast || selected.AddressFamily == System.Net.Sockets.AddressFamily.InterNetwork
+                && selected.GetAddressBytes()[0] is >= 224 and <= 239)
                 throw new InvalidOperationException("An explicit unicast direct HTTPS listening address is required.");
             address = selected;
             hosts = (configuration["AllowedHosts"] ?? "").Split(';', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
