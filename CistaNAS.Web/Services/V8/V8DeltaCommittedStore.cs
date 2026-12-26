@@ -15,10 +15,11 @@ namespace CistaNAS.Web.Services.V8;
 internal static class V8DeltaMarker
 {
     private const int Size = 5 + 16 + 8 + 32;
-    internal static byte[] Encode(Guid save, long generation, byte[] digest, bool retainedInitial = false)
+    internal static byte[] Encode(Guid save, long generation, byte[] digest, bool retainedInitial = false, bool overlayInitial = false)
     {
         var bytes = new byte[Size];
-        (retainedInitial ? "C8D\x02\x00"u8 : "C8D\x01\x00"u8).CopyTo(bytes);
+        if (overlayInitial && !retainedInitial) throw new ArgumentException("An overlay must retain its streamed initial proof.");
+        (overlayInitial ? "C8D\x03\x00"u8 : retainedInitial ? "C8D\x02\x00"u8 : "C8D\x01\x00"u8).CopyTo(bytes);
         save.TryWriteBytes(bytes.AsSpan(5, 16), true, out _);
         BinaryPrimitives.WriteInt64BigEndian(bytes.AsSpan(21, 8), generation);
         digest.CopyTo(bytes, 29);
@@ -26,7 +27,10 @@ internal static class V8DeltaMarker
     }
 
     internal static bool HasRetainedInitial(byte[]? bytes)
-        => bytes is { Length: Size } && bytes.AsSpan().StartsWith("C8D\x02\x00"u8);
+        => bytes is { Length: Size } && (bytes.AsSpan().StartsWith("C8D\x02\x00"u8) || HasOverlayInitial(bytes));
+
+    internal static bool HasOverlayInitial(byte[]? bytes)
+        => bytes is { Length: Size } && bytes.AsSpan().StartsWith("C8D\x03\x00"u8);
 
     internal static bool TryRead(byte[]? bytes, out Guid save, out long generation, out byte[] digest)
     {
@@ -350,8 +354,14 @@ internal sealed partial class V8DeltaCommittedStore(AppDbContext db, IStoragePro
                 ?? throw new InvalidDataException("The retained streamed initial proof is missing.");
             initialProof = V8SequentialCommitBinding.Digest(historical);
         }
-        byte[] receiptDigest = BindReceipt(digest, initial, initialProof);
-        byte[] marker = V8DeltaMarker.Encode(intent.SaveId, generation, receiptDigest, retainedInitial);
+        var overlayAnchor = await V8RetainedInitialStreamProof.ReadOverlayAnchorAsync(db, file, initial, pin, card, ct)
+            ?? throw new InvalidDataException("The retained initial overlay lineage is inconsistent.");
+        bool overlayInitial = overlayAnchor.IsOverlay;
+        if (overlayInitial != (generation == 3 ? V8SequentialMarker.IsOverlayContinuation(previous!.ObjectManifest)
+            : V8DeltaMarker.HasOverlayInitial(previous!.ObjectManifest)))
+            throw new InvalidDataException("The canonical overlay predecessor does not match its retained proof.");
+        byte[] receiptDigest = BindReceipt(digest, initial, initialProof, overlayAnchor.Receipt);
+        byte[] marker = V8DeltaMarker.Encode(intent.SaveId, generation, receiptDigest, retainedInitial, overlayInitial);
         // One short transaction publishes the canonical pointer and receipt.
         // The exact immutable origin rows and baseline metadata already exist.
         if (await db.Set<V8FileDescriptorRecord>().Where(r =>
@@ -463,10 +473,6 @@ internal sealed partial class V8DeltaCommittedStore(AppDbContext db, IStoragePro
             || !V8InitialNameLineage.TryRead(row, out var initial) || initial is null)
             return null;
         var file = expected.File;
-        // Overlay-origin G3 requires its own retained initial and G2 domain.
-        // Do not interpret it as a known-length streamed G1 delta yet.
-        if (await V8InitialOverlayStore.Drafts(db, file.DeploymentId, file.VolumeId).AnyAsync(r => r.FileId == file.FileId, ct))
-            return null;
         var card = await V8SequentialNamedLineage.ReadOwnerCardAsync(db, file.DeploymentId, pin.UserId, ct);
         if (card is null || !V8ContactIdentity.TryConfirmPin(card, file.DeploymentId, pin.UserId, pin.Fingerprint, out _)
             || await V8SequentialNamedLineage.VerifyInitialAsync(db, file, initial, card, ct, allowFirstRenameAtGeneration: generation,
@@ -482,6 +488,8 @@ internal sealed partial class V8DeltaCommittedStore(AppDbContext db, IStoragePro
             if (historical is null) return null;
             initialProof = V8SequentialCommitBinding.Digest(historical);
         }
+        var overlayAnchor = await V8RetainedInitialStreamProof.ReadOverlayAnchorAsync(db, file, initial, pin, card, ct);
+        if (overlayAnchor is null || overlayAnchor.IsOverlay != V8DeltaMarker.HasOverlayInitial(row.ObjectManifest)) return null;
         // Reconstruct and verify each committed step, not merely the last
         // reference row. A pending successor is invisible to current readers.
         var anchors = await db.Set<V8DeltaAdmissionRecord>().AsNoTracking().Where(r =>
@@ -511,7 +519,7 @@ internal sealed partial class V8DeltaCommittedStore(AppDbContext db, IStoragePro
                     rows.Select(r => new V8DeltaChunk(r.Ordinal, r.Revision, r.CiphertextLength,
                         Convert.ToHexString(r.CiphertextSha256), r.OriginKind == 2)).ToArray()));
                 var digest = Digest(exact);
-                var bound = BindReceipt(digest, initial, initialProof);
+                var bound = BindReceipt(digest, initial, initialProof, overlayAnchor.Receipt);
                 if (!Matches(admission, exact, digest, pin.UserId)
                     || V8ConferredFileVerification.VerifyMetadata(target, pin, card, exact.OwnerProof, exact.EncryptedMetadata) is null)
                     return null;
@@ -524,7 +532,7 @@ internal sealed partial class V8DeltaCommittedStore(AppDbContext db, IStoragePro
                     || !CryptographicOperations.FixedTimeEquals(receipt.IntentSha256, bound)) return null;
                 if (baseline is null)
                 {
-                    var sequential = await ReadRetainedBaselineAsync(db, exact, admission, pin, card, initial, ct);
+                    var sequential = await ReadRetainedBaselineAsync(db, exact, admission, pin, card, initial, overlayAnchor.Receipt, ct);
                     if (sequential is null) return null;
                     baseline = FromSequential(sequential);
                 }
@@ -561,7 +569,7 @@ internal sealed partial class V8DeltaCommittedStore(AppDbContext db, IStoragePro
 
     private static async Task<V8SequentialCommitIntent?> ReadRetainedBaselineAsync(AppDbContext db,
         V8DeltaIntent exact, V8DeltaAdmissionRecord admission, V8SlotSignerPin pin, V8ContactIdentityCard card,
-        V8InitialNameLineage initial, CancellationToken ct)
+        V8InitialNameLineage initial, byte[]? overlayInitialReceipt, CancellationToken ct)
     {
         var file = exact.Target.File;
         var prior = await V8SequentialCommitBinding.FindAdmissionAsync(db, file, exact.BaselineSaveId, ct);
@@ -581,9 +589,11 @@ internal sealed partial class V8DeltaCommittedStore(AppDbContext db, IStoragePro
         byte[] digest = V8SequentialCommitBinding.Digest(reconstructed);
         var receipt = await db.Set<V8SaveOperationReceipt>().AsNoTracking().SingleOrDefaultAsync(r =>
             r.DeploymentId == file.DeploymentId && r.VolumeId == file.VolumeId && r.FileId == file.FileId && r.SaveId == prior.SaveId, ct);
+        byte[] expectedReceipt = V8SequentialNamedLineage.BindReceipt(digest, initial);
+        if (overlayInitialReceipt is not null)
+            expectedReceipt = V8InitialOverlayPublication.BindContinuationReceipt(expectedReceipt, overlayInitialReceipt);
         return V8SequentialCommitBinding.Matches(prior, reservation, pin.UserId, digest)
-            && V8SequentialCommitBinding.Matches(receipt, reservation, pin.UserId,
-                V8SequentialNamedLineage.BindReceipt(digest, initial)) ? reconstructed : null;
+            && V8SequentialCommitBinding.Matches(receipt, reservation, pin.UserId, expectedReceipt) ? reconstructed : null;
     }
 
     private static Baseline FromSequential(V8SequentialCommitIntent prior)
@@ -729,7 +739,7 @@ internal sealed partial class V8DeltaCommittedStore(AppDbContext db, IStoragePro
 
     private static byte[] Digest(V8DeltaIntent intent) => V8DeltaIntentDigest.Compute(intent);
 
-    private static byte[] BindReceipt(byte[] digest, V8InitialNameLineage initial, byte[]? initialProof = null)
+    private static byte[] BindReceipt(byte[] digest, V8InitialNameLineage initial, byte[]? initialProof = null, byte[]? overlayInitialReceipt = null)
     {
         Span<byte> input = stackalloc byte[7 + 32 + 16 + 8 + 32];
         "C8NDLT1"u8.CopyTo(input);
@@ -737,6 +747,17 @@ internal sealed partial class V8DeltaCommittedStore(AppDbContext db, IStoragePro
         initial.SaveId.TryWriteBytes(input[39..55], true, out _);
         BinaryPrimitives.WriteInt64BigEndian(input[55..63], initial.Generation);
         initial.Sha256.CopyTo(input[63..]);
+        if (overlayInitialReceipt is not null)
+        {
+            if (initialProof is not { Length: 32 } || overlayInitialReceipt.Length != 32)
+                throw new InvalidDataException("An overlay differential receipt requires its signed G1 and overlay proof.");
+            Span<byte> overlay = stackalloc byte[7 + 32 + 32 + 32];
+            "C8IDLT2"u8.CopyTo(overlay);
+            SHA256.HashData(input).CopyTo(overlay[7..39]);
+            initialProof.CopyTo(overlay[39..71]);
+            overlayInitialReceipt.CopyTo(overlay[71..]);
+            return SHA256.HashData(overlay);
+        }
         if (initialProof is null) return SHA256.HashData(input);
         // A separate receipt domain commits the differential intent to the
         // verified historical G1 ready digest. Old C8D v1 receipts are unchanged.
@@ -783,9 +804,8 @@ internal sealed partial class V8DeltaCommittedStore(AppDbContext db, IStoragePro
         var store = new V8FileDescriptorStore(db);
         if (string.IsNullOrWhiteSpace(Owner) || Owner.Length > 256
             || await store.LockCatalogAuthorityAsync(file.DeploymentId, file.VolumeId, file.KeyEpoch, Owner, ct)
-                != V8DescriptorWriteResult.Written || await V8RootUnlinkVisibility.ExistsAsync(db, file, ct)
-            || await V8InitialOverlayStore.Drafts(db, file.DeploymentId, file.VolumeId).AnyAsync(r => r.FileId == file.FileId, ct))
-            throw new InvalidDataException("The differential file scope or overlay-origin continuation is not authorized.");
+                != V8DescriptorWriteResult.Written || await V8RootUnlinkVisibility.ExistsAsync(db, file, ct))
+            throw new InvalidDataException("The differential file scope is not authorized.");
         return store;
     }
 

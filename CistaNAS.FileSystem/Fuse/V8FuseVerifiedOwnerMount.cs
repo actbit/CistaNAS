@@ -560,7 +560,9 @@ internal sealed class V8FuseVerifiedOwnerMount(
                         // scoped sequential G2 bootstrap. Full plaintext is
                         // streamed from the pinned source + bounded dirty pages;
                         // no publish occurs before explicit fsync.
-                        var bootstrap = await client.ReadPrivateNamedSequentialWriteCapabilityAsync(owner, scope.VolumeId, token, current.File);
+                        var bootstrap = await client.ReadPrivateNamedSequentialWriteCapabilityAsync(owner, scope.VolumeId, token, current.File, initialContinuation: true);
+                        bool initialContinuation = bootstrap is not null;
+                        bootstrap ??= await client.ReadPrivateNamedSequentialWriteCapabilityAsync(owner, scope.VolumeId, token, current.File);
                         if (bootstrap?.Target != target)
                             throw new E2eeConflictException("The scoped initial sequential capability is unavailable.");
                         if (verified.Length == 0) await verified.ReadAsync(0, Memory<byte>.Empty, token);
@@ -574,7 +576,7 @@ internal sealed class V8FuseVerifiedOwnerMount(
                                 try
                                 {
                                     var published = await client.ReplacePrivateSequentialOwnerFileAsync(owner, target,
-                                        bootstrapOperation, length, body, group, communication, loginLifetime, stop, fileScoped: true);
+                                        bootstrapOperation, length, body, group, communication, loginLifetime, stop, fileScoped: true, initialContinuation: initialContinuation);
                                     if (published != target) throw new InvalidDataException("Wrong confirmed scoped bootstrap generation.");
                                     cache[current.File.FileId] = new(published, length);
                                     return published;

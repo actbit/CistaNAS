@@ -443,6 +443,8 @@ internal sealed class V8FuseNamedProjection : ILinuxFuseBackend, ILinuxFuseExact
         try
         {
             var active = Get(handle);
+            if (_allowVolumeDifferential && active.Random is not null && active.NewIdentity is not null)
+                active = await RebaseCreatedFileForMutationAsync(handle, ct);
             if (active.Sequential is not null) throw new UnauthorizedAccessException();
             if (active.Random is { } random) return await random.ReadAsync(buffer, offset, ct);
             return await (active.ReadOnly is { } reader ? reader.ReadAsync(offset, buffer, ct).AsTask()
@@ -492,10 +494,10 @@ internal sealed class V8FuseNamedProjection : ILinuxFuseBackend, ILinuxFuseExact
         {
             active = Get(handle);
             if (active.NewIdentity is null) return active;
-            if (active.Random is not null)
-                throw new NotSupportedException("The confirmed initial overlay lineage needs its own G2 continuation.");
             var prior = Resolve(active.Path);
-            if (prior.Scope.File != active.NewIdentity || prior.Scope.ContentGeneration != 1 || active.Writer is null)
+            if (prior.Scope.File != active.NewIdentity || prior.Scope.ContentGeneration != 1
+                || (active.Writer is null) == (active.Random is null)
+                || active.Random is { } initial && (initial.Target != prior.Scope || initial.Length != prior.Length))
                 throw new E2eeConflictException("The acknowledged initial creation is no longer the exact G1 file.");
             var next = await _openRandom!(prior, ct);
             try
@@ -504,7 +506,8 @@ internal sealed class V8FuseNamedProjection : ILinuxFuseBackend, ILinuxFuseExact
                     throw new InvalidDataException("Wrong scoped initial bootstrap target.");
                 ct.ThrowIfCancellationRequested();
                 _loginLifetime.ThrowIfCancellationRequested();
-                await active.Writer.DisposeAsync();
+                if (active.Random is { } initialRandom) await initialRandom.DisposeAsync();
+                else await active.Writer!.DisposeAsync();
                 var consecutive = new V8FuseConsecutiveRandomHandle(next,
                     (scope, length, token) => _openRandom!(new(scope, length), token), _loginLifetime);
                 return _handles[handle] = active with { Writer = null, NewIdentity = null, Random = consecutive };
@@ -517,19 +520,21 @@ internal sealed class V8FuseNamedProjection : ILinuxFuseBackend, ILinuxFuseExact
         => WithVolumeMutationAsync(async () =>
         {
             var active = Get(handle);
-            if (active.Random is { } random)
-            {
-                var confirmed = await random.FsyncAsync(ct);
-                if (active.NewIdentity is { } created)
-                {
-                    if (confirmed != new V8PinnedReadScope(created, 1))
-                        throw new InvalidDataException("An initial random file requires the exact G1 receipt.");
-                    RegisterCreatedFile(active, created);
-                }
-            }
+            if (active.Random is { } random) await ConfirmRandomAsync(active, random, ct);
             else if (active.Sequential is { } sequential) await sequential.FsyncAsync(ct);
             else await FlushCoreAsync(handle, ct);
         }, ct);
+
+    private async Task ConfirmRandomAsync(OpenHandle active, IV8FuseRandomWriteHandle random, CancellationToken ct)
+    {
+        var confirmed = await random.FsyncAsync(ct);
+        if (active.NewIdentity is { } created)
+        {
+            if (confirmed != new V8PinnedReadScope(created, 1))
+                throw new InvalidDataException("An initial random file requires the exact G1 receipt.");
+            RegisterCreatedFile(active, created);
+        }
+    }
 
     public Task FlushAsync(ulong handle, CancellationToken ct = default)
         => WithVolumeMutationAsync(() => FlushCoreAsync(handle, ct), ct);
@@ -537,7 +542,15 @@ internal sealed class V8FuseNamedProjection : ILinuxFuseBackend, ILinuxFuseExact
     private async Task FlushCoreAsync(ulong handle, CancellationToken ct)
     {
         var active = Get(handle);
-        if (!active.Write || active.Sequential is not null || active.Random is not null) return;
+        if (!active.Write || active.Sequential is not null) return;
+        if (active.Random is { } random)
+        {
+            // The explicit mutable volume uses the same confirmed publication
+            // for ordinary close/flush as fsync. The older isolated one-shot
+            // private writers retain their explicit-fsync-only contract.
+            if (_allowVolumeDifferential) await ConfirmRandomAsync(active, random, ct);
+            return;
+        }
         long generation = await active.Writer!.FlushAsync(ct);
         if (active.NewIdentity is { } file)
         {

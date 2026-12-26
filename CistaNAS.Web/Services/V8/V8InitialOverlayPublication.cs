@@ -113,7 +113,8 @@ internal static class V8InitialOverlayPublication
                 && r.KeyEpoch == expected.KeyEpoch, ct);
             if (descriptor is null || (descriptor.Generation == 1
                 ? !V8SequentialMarker.IsOverlayInitial(descriptor.ObjectManifest)
-                : descriptor.Generation != 2 || !V8SequentialMarker.IsOverlayContinuation(descriptor.ObjectManifest)))
+                : descriptor.Generation == 2 ? !V8SequentialMarker.IsOverlayContinuation(descriptor.ObjectManifest)
+                : descriptor.Generation < 3 || !V8DeltaMarker.HasOverlayInitial(descriptor.ObjectManifest)))
                 return false;
         }
         // Full G1 marker/receipt/body and owner proof are validated by the
