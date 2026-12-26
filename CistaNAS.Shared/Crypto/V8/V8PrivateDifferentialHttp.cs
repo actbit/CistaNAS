@@ -8,7 +8,8 @@ namespace CistaNAS.Shared.Crypto.V8;
 /// enabled by referencing this type.</summary>
 internal sealed record V8PrivateDifferentialBaseline(V8PinnedReadScope Scope, Guid SaveId);
 internal sealed record V8PrivateDifferentialCapability(string Protocol, V8PinnedReadScope Target, long MaxPlainLength,
-    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)] int MaxOverlayCandidates = 0);
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)] int MaxOverlayCandidates = 0,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)] int MaxChangedChunks = 0);
 
 internal static class V8DeltaIntentDigest
 {
@@ -38,6 +39,7 @@ internal sealed record V8DeltaDraftFinalHeader(V8PinnedReadScope Target, Guid Sa
 internal static class V8PrivateDifferentialHttp
 {
     internal const string CapabilityVersion = "private-differential-geometry-v2";
+    internal const string ChangedCapabilityVersion = "private-differential-geometry-v3";
     internal const string Route = "/api/v8/private/differential-v1";
     internal const string HashHeader = "X-CistaNAS-Ciphertext-SHA256";
     internal const int MaxIntentBytes = 32 * 1024;

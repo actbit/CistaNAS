@@ -241,7 +241,7 @@ internal static class V8PairedSnapshotVerifier
             .Take(V8DeltaSavePreparation.MaxRetainedAdmissions + 1).ToArrayAsync(ct);
         if (deltaAnchors.Length + draftRows.Length > V8DeltaSavePreparation.MaxRetainedAdmissions
             || !V8DeltaSavePreparation.ValidRetainedGeometry(deltaAnchors.Select(a => a.PlaintextLength).Concat(draftRows.Select(a => a.PlaintextLength)))
-            || deltaAnchors.Sum(a => a.ReservedCiphertextBytes) + draftRows.Sum(a => a.ReservedCiphertextBytes) > 2 * V8DeltaSavePreparation.MaxChangedCiphertextBytes || deltaAnchors.Any(a => a.Committed && !V8OfflineAdmissionAbandonment.EmptyMarker(a) || a.KeyEpoch != expected.KeyEpoch
+            || deltaAnchors.Sum(a => a.ReservedCiphertextBytes) + draftRows.Sum(a => a.ReservedCiphertextBytes) > V8DeltaSavePreparation.MaxRetainedChangedBytes || deltaAnchors.Any(a => a.Committed && !V8OfflineAdmissionAbandonment.EmptyMarker(a) || a.KeyEpoch != expected.KeyEpoch
             || a.OwnerId != authority.OwnerId || a.SaveId == Guid.Empty)
             || pinnedOwner is null && (deltaAnchors.Length != 0 || draftRows.Length != 0))
             throw new SnapshotRejection("V8 restore contains an unpublished or unverified differential reservation.");

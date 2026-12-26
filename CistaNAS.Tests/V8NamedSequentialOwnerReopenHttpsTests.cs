@@ -47,6 +47,8 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
         => VerifyAsync(second: false, largeSequential: true, largeDifferential: true);
     [Fact] public Task OwnerAndRecipientReopenLargeOverlayFileAfterIndependentRestart()
         => VerifyAsync(second: false, largeSequential: true, largeDifferential: true, largeOverlay: true);
+    [Fact] public Task OwnerAndRecipientReopenExpandedChangedFileAfterIndependentRestart()
+        => VerifyAsync(second: false, largeSequential: true, largeDifferential: true, largeOverlay: true, expandedChanged: true);
 
     [Fact]
     public Task OwnerOrdinaryPinnedReopensSecondNamedSequentialFileAfterRestart() => VerifyAsync(second: true);
@@ -110,7 +112,7 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
         => Environment.GetEnvironmentVariable("CISTANAS_QA_SEQ_CLI_DLL") is { Length: > 0 }
             ? VerifyAsync(second: false, standaloneCli: true) : Task.CompletedTask;
 
-    private async Task VerifyAsync(bool second, bool drainPublication = false, bool third = false, bool standaloneCli = false, bool randomSecond = false, bool deltaSecond = false, bool deltaAppend = false, bool deltaRename = false, bool deltaUnlink = false, bool largeSequential = false, bool largeDifferential = false, bool largeOverlay = false)
+    private async Task VerifyAsync(bool second, bool drainPublication = false, bool third = false, bool standaloneCli = false, bool randomSecond = false, bool deltaSecond = false, bool deltaAppend = false, bool deltaRename = false, bool deltaUnlink = false, bool largeSequential = false, bool largeDifferential = false, bool largeOverlay = false, bool expandedChanged = false)
     {
         bool native = !drainPublication && !deltaSecond && Environment.GetEnvironmentVariable("CISTANAS_QA_SEQ_KERNEL") == "1";
         const string owner = "named-sequential-owner", receiver = "named-sequential-receiver", filename = "received-large.bin";
@@ -120,7 +122,10 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
         var largeLimits = new V8SequentialWriteLimits(128L * 1024 * 1024, 160L * 1024 * 1024);
         var backupBudget = largeSequential ? new V8PairVerificationBudget(128L * 1024 * 1024, TimeSpan.FromMinutes(5)) : null;
         long fourthLength = V8SequentialSavePreparation.MaxPlainLength;
-        var largeDeltaLimits = new V8DeltaWriteLimits(100L * 1024 * 1024, 200, largeOverlay ? 24 : 0);
+        int overlayPages = expandedChanged ? 20 : 6;
+        int changedTotal = largeOverlay ? overlayPages + 5 : 5;
+        var largeDeltaLimits = new V8DeltaWriteLimits(100L * 1024 * 1024, 200, largeOverlay ? 24 : 0,
+            expandedChanged ? 24 : V8DeltaSavePreparation.DefaultChangedChunks);
         long finalLength = largeDifferential ? length + 4 : deltaSecond ? 17L * 1024 * 1024 + 37 : third ? fourthLength : second ? nextLength : length;
         Guid deployment = Guid.NewGuid(), volume = Guid.NewGuid(), slot = Guid.NewGuid();
         var root = Directory.CreateTempSubdirectory("qa-named-sequential-receiver-");
@@ -344,6 +349,20 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                         Assert.Contains("logical capacity", (await Assert.ThrowsAsync<InvalidDataException>(() => new V8DeltaCommittedStore(denied, storage, ownerPin).BeginDraftAsync(plan, login.Token))).Message);
                         Assert.Empty(await denied.Set<V8DeltaDraftRecord>().ToArrayAsync());
                     }
+                    if (expandedChanged)
+                    {
+                        wire.HideChangedCapability = true;
+                        var legacy = Assert.IsType<V8PrivateDifferentialWriteCapability>(
+                            await ownerClient.ReadPrivateDifferentialWriteCapabilityAsync(ownerSession, volume, login.Token));
+                        Assert.Equal(V8PrivateDifferentialHttp.CapabilityVersion, legacy.Protocol);
+                        Assert.Equal(16, legacy.MaxChangedChunks);
+                        wire.HideChangedCapability = false;
+                        var current = Assert.IsType<V8PrivateDifferentialWriteCapability>(
+                            await ownerClient.ReadPrivateDifferentialWriteCapabilityAsync(ownerSession, volume, login.Token));
+                        Assert.Equal(V8PrivateDifferentialHttp.ChangedCapabilityVersion, current.Protocol);
+                        Assert.Equal(24, current.MaxChangedChunks);
+                        Console.WriteLine("V8_DELTA_CHANGED_CAPABILITY_V2_FALLBACK16_V3_EXPLICIT24");
+                    }
                     async Task CheckPendingOverlayAsync()
                     {
                         await using var check = Open();
@@ -382,13 +401,13 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                     if (OperatingSystem.IsLinux())
                         await LargeDeltaRandomLifecycleAsync(ownerClient, ownerSession, state, ownerEnrollment.Card, filename,
                             g3, volumePass, phrase, length, finalLength, wire, login.Token, native, largeOverlay,
-                            largeOverlay ? CheckPendingOverlayAsync : null);
+                            largeOverlay ? CheckPendingOverlayAsync : null, expandedChanged);
                     else
                     {
                         // Other platforms exercise the real streaming client and HTTPS;
                         // they do not claim a native FUSE driver.
                         long shortened = 96L * 1024 * 1024 - 17;
-                        foreach (var step in new[] { (Target: g3, Length: shortened, Changed: largeOverlay ? Enumerable.Range(10, 6).Concat(new[] { 79, 80, 95 }).ToArray() : new[] { 79, 80, 95 }),
+                        foreach (var step in new[] { (Target: g3, Length: shortened, Changed: largeOverlay ? Enumerable.Range(10, overlayPages).Concat(new[] { 79, 80, 95 }).ToArray() : new[] { 79, 80, 95 }),
                             (Target: new V8PinnedReadScope(g3.File, 4), Length: finalLength, Changed: new[] { 95, 96 }) })
                         {
                             var before = Assert.IsType<V8VerifiedNamespace>(await ownerClient.ListVerifiedOwnerNamespaceAsync(ownerSession,
@@ -403,7 +422,7 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                                 using var overlay = await ownerClient.OpenPrivateOverlaySessionAsync(ownerSession, beforeEntry,
                                     capability, operation, group, login.Token, login.Token);
                                 var staged = new Dictionary<int, V8PrivateOverlayPageHandle>();
-                                for (int ordinal = 10; ordinal < 16; ordinal++)
+                                for (int ordinal = 10; ordinal < 10 + overlayPages; ordinal++)
                                 {
                                     byte[] page = new byte[1024 * 1024];
                                     Array.Fill(page, (byte)(0xA0 + ordinal));
@@ -429,7 +448,7 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                                 beforeEntry, step.Target, operation, step.Length, step.Changed, GenerateLargeChunk, group, phrase,
                                 login.Token, login.Token));
                         }
-                        Assert.Equal((largeOverlay ? 11 : 5) + wire.DraftStageDropped, wire.DeltaStages);
+                        Assert.Equal(changedTotal + wire.DraftStageDropped, wire.DeltaStages);
                         Assert.Equal(2 + wire.DraftFinalDropped, wire.DeltaFinalSuccesses);
                     }
                     ValueTask<byte[]> GenerateLargeChunk(int ordinal, int count, CancellationToken token)
@@ -438,7 +457,7 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                         var bytes = new byte[count];
                         long start = (long)ordinal * 1024 * 1024;
                         for (int i = 0; i < count; i++) bytes[i] = unchecked((byte)((start + i) * 53 + 11));
-                        if (largeOverlay) ApplyOverlayFixturePattern(start, bytes);
+                        if (largeOverlay) ApplyOverlayFixturePattern(start, bytes, expandedChanged);
                         for (int i = 0; i < LargeDeltaPatch.Length; i++)
                             if (LargeDeltaPatchOffset + i >= start && LargeDeltaPatchOffset + i < start + count)
                                 bytes[LargeDeltaPatchOffset + i - start] = LargeDeltaPatch[i];
@@ -457,7 +476,7 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                     Assert.All(anchors, a => Assert.True(a.Committed));
                     var rows = await durable.Set<V8DeltaChunkRecord>().ToArrayAsync();
                     Assert.Equal(193, rows.Length);
-                    Assert.Equal(largeOverlay ? Enumerable.Range(10, 6).Concat(new[] { 79, 80, 95 }).ToArray() : new[] { 79, 80, 95 }, rows.Where(a => a.SaveId == anchors[0].SaveId && a.OriginKind == 2).Select(a => a.Ordinal).Order());
+                    Assert.Equal(largeOverlay ? Enumerable.Range(10, overlayPages).Concat(new[] { 79, 80, 95 }).ToArray() : new[] { 79, 80, 95 }, rows.Where(a => a.SaveId == anchors[0].SaveId && a.OriginKind == 2).Select(a => a.Ordinal).Order());
                     Assert.Equal(new[] { 95, 96 }, rows.Where(a => a.SaveId == anchors[1].SaveId && a.OriginKind == 2).Select(a => a.Ordinal).Order());
                     long retainedBytes = anchors.Sum(a => a.ReservedCiphertextBytes);
                     var overRows = V8DeltaSavePreparation.CreateDraftPlan(new(expected.File, 5), anchors[1].SaveId, Guid.NewGuid(),
@@ -478,7 +497,7 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                         Assert.True(candidates.Length >= 3);
                         Assert.All(candidates, c => { Assert.True(c.Completed); Assert.Equal(anchors[0].SaveId, c.SaveId); });
                         Assert.True(wire.OverlayExactStageRetry);
-                        Console.WriteLine($"V8_DELTA_OVERLAY_RETAINED_CANDIDATES COUNT={candidates.Length} NO_CREDIT ROWS=193 CHANGED=11 PRIOR_G2_VERIFIED");
+                        Console.WriteLine($"V8_DELTA_OVERLAY_RETAINED_CANDIDATES COUNT={candidates.Length} NO_CREDIT ROWS=193 CHANGED={changedTotal} PRIOR_G2_VERIFIED");
                     }
                     else Console.WriteLine("V8_DELTA_LARGE_G4_RETAINED_HISTORY ROWS=193 CHANGED=5 DEFAULT_AND_ROW_QUOTA_DENIED PRIOR_G2_VERIFIED");
                 }
@@ -1039,7 +1058,7 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                             await NativeSequentialReadbackAsync(freshOwner, clientScope, ownerVolume,
                                 ownerEnrollment.Card, filename, volumePass, finalLength, login.Token,
                                 readOnly: second || largeSequential, patchOffset: largeDifferential ? LargeDeltaPatchOffset : -1,
-                                patch: largeDifferential ? LargeDeltaPatch : null, overlay: largeOverlay);
+                                patch: largeDifferential ? LargeDeltaPatch : null, overlay: largeOverlay, expandedChanged: expandedChanged);
                             if (largeSequential)
                                 Console.WriteLine($"V8_{(largeDifferential ? "DELTA" : "SEQ")}_LARGE_NATIVE_INDEPENDENT_PAIR_RO_FULL_SHA BYTES={finalLength}");
                         }
@@ -1078,7 +1097,7 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                                 ownerSha.AppendData(bytes.AsSpan(0, got));
                                 at += got;
                             }
-                            using var generated = new GeneratedBytes(finalLength, largeDifferential ? LargeDeltaPatchOffset : -1, largeDifferential ? LargeDeltaPatch : null, largeOverlay);
+                            using var generated = new GeneratedBytes(finalLength, largeDifferential ? LargeDeltaPatchOffset : -1, largeDifferential ? LargeDeltaPatch : null, largeOverlay, expandedChanged);
                             byte[] observed = ownerSha.GetHashAndReset();
                             Assert.Equal(SHA256.HashData(generated), observed);
                             Assert.True(count.Gets >= 6);
@@ -1126,7 +1145,7 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                         at += got;
                     }
                     Assert.Equal(0, await reader.ReadAsync(finalLength, window));
-                    using var source = new GeneratedBytes(finalLength, largeDifferential ? LargeDeltaPatchOffset : -1, largeDifferential ? LargeDeltaPatch : null, largeOverlay);
+                    using var source = new GeneratedBytes(finalLength, largeDifferential ? LargeDeltaPatchOffset : -1, largeDifferential ? LargeDeltaPatch : null, largeOverlay, expandedChanged);
                     byte[] observed = sha.GetHashAndReset();
                     Assert.Equal(SHA256.HashData(source), observed);
                     Assert.True(recipientWire.CompactDescriptors > 0);
@@ -1136,7 +1155,9 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                         Console.WriteLine($"V8_SEQ_INDEPENDENT_PAIRED_RESTORE_RECIPIENT_SHA {Convert.ToHexString(observed)} CUT={finalCut}");
                     if (largeSequential)
                         Console.WriteLine($"V8_{(largeDifferential ? "DELTA" : "SEQ")}_LARGE_OWNER_RECIPIENT_RESTORE_FULL_SHA {Convert.ToHexString(observed)} BYTES={finalLength} G{expected.ContentGeneration}");
-                    if (largeOverlay)
+                    if (expandedChanged)
+                        Console.WriteLine($"V8_DELTA_EXPANDED_OWNER_RECIPIENT_RESTORE_FULL_SHA {Convert.ToHexString(observed)} BYTES={finalLength} G{expected.ContentGeneration} CHANGED={changedTotal}");
+                    else if (largeOverlay)
                         Console.WriteLine($"V8_DELTA_OVERLAY_OWNER_RECIPIENT_RESTORE_FULL_SHA {Convert.ToHexString(observed)} BYTES={finalLength} G{expected.ContentGeneration}");
                     if (deltaSecond)
                     {
@@ -1635,6 +1656,7 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
         internal bool DraftExactStageRetry;
         internal int OverlayStages, OverlayReads, OverlayStageDropped;
         internal bool OverlayExactStageRetry;
+        internal bool HideChangedCapability;
         private (string Path, string Hash)? lostOverlay;
         internal List<(string Hash, int Length)> DraftCompactFinalBodies { get; } = [];
         private (string Path, string Hash, long Length)? lostDraftStage;
@@ -1644,6 +1666,8 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
         protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
         {
             string? route = request.RequestUri?.AbsolutePath;
+            if (HideChangedCapability && request.Method == HttpMethod.Get && route?.EndsWith("/capability-v3", StringComparison.Ordinal) == true)
+                return new HttpResponseMessage(HttpStatusCode.NotFound);
             bool rename = request.Method == HttpMethod.Post && route?.EndsWith("/namespace/root-renames", StringComparison.Ordinal) == true;
             bool unlink = request.Method == HttpMethod.Post && route?.EndsWith("/namespace/root-unlinks", StringComparison.Ordinal) == true;
             if (rename || unlink)
@@ -1826,7 +1850,7 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
         public void RemoveLock(string key) => inner.RemoveLock(key);
     }
 
-    private sealed class GeneratedBytes(long length, long patchOffset = -1, byte[]? patch = null, bool overlay = false) : Stream
+    private sealed class GeneratedBytes(long length, long patchOffset = -1, byte[]? patch = null, bool overlay = false, bool expandedChanged = false) : Stream
     {
         private long _offset;
         public override bool CanRead => true;
@@ -1839,7 +1863,7 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
         {
             int n = (int)Math.Min(destination.Length, length - _offset);
             for (int i = 0; i < n; i++) destination[i] = unchecked((byte)((_offset + i) * 53 + 11));
-            if (overlay) ApplyOverlayFixturePattern(_offset, destination[..n]);
+            if (overlay) ApplyOverlayFixturePattern(_offset, destination[..n], expandedChanged);
             if (patch is not null)
             {
                 long first = Math.Max(_offset, patchOffset), last = Math.Min(_offset + n, patchOffset + patch.Length);

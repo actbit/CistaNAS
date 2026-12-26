@@ -228,7 +228,7 @@ jobs:
   linux-fuse:
     name: Linux FUSE mount
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -344,7 +344,7 @@ jobs:
           console=artifacts/test-results/v8-sequential-kernel.log
           CISTANAS_QA_SEQ_KERNEL=1 CISTANAS_QA_SEQ_CLI_DLL="$PWD/artifacts/fuse/cistanas-fuse.dll" \
             dotnet test QaV8NamedSequential -c Release -m:1 -p:BuildInParallel=false \
-            --filter "FullyQualifiedName=CistaNAS.Tests.V8NamedSequentialOwnerReopenHttpsTests.OverlayTruncateReextendMustNotReviveEvictedSuffix|FullyQualifiedName=CistaNAS.Tests.V8NamedSequentialOwnerReopenHttpsTests.OwnerAndRecipientReopenLargeOverlayFileAfterIndependentRestart|FullyQualifiedName=CistaNAS.Tests.V8NamedSequentialOwnerReopenHttpsTests.OwnerAndRecipientReopenLargeDifferentialFileAfterIndependentRestart|FullyQualifiedName=CistaNAS.Tests.V8NamedSequentialOwnerReopenHttpsTests.OwnerAndRecipientReopenLargeNamedSequentialFileAfterIndependentRestart|FullyQualifiedName=CistaNAS.Tests.V8NamedSequentialOwnerReopenHttpsTests.OwnerOrdinaryPinnedReopensThirdNamedSequentialFileAfterRestart|FullyQualifiedName=CistaNAS.Tests.V8NamedSequentialOwnerReopenHttpsTests.StandaloneCliDiscoversNamedSequentialWriterAndReopensIndependentPair|FullyQualifiedName=CistaNAS.Tests.V8NamedSequentialOwnerReopenHttpsTests.OwnerOrdinaryPinnedReopensBoundedRandomThirdFileAfterRestart|FullyQualifiedName=CistaNAS.Tests.V8NamedSequentialOwnerReopenHttpsTests.OwnerAndRecipientPinnedReadDifferentialAfterIndependentRestart|FullyQualifiedName=CistaNAS.Tests.V8NamedSequentialOwnerReopenHttpsTests.OwnerAndRecipientReopenDifferentialAppendAfterIndependentRestart|FullyQualifiedName=CistaNAS.Tests.V8NamedSequentialOwnerReopenHttpsTests.OwnerAndRecipientReopenRenamedDifferentialAfterIndependentRestart|FullyQualifiedName=CistaNAS.Tests.V8NamedSequentialOwnerReopenHttpsTests.OwnerAndRecipientCannotReadTerminalUnlinkedDifferentialAfterIndependentRestart|FullyQualifiedName=CistaNAS.Tests.V8NamedSequentialOwnerReopenHttpsTests.OwnerAndRecipientCannotReadRenamedThenUnlinkedDifferentialAfterIndependentRestart" \
+            --filter "FullyQualifiedName=CistaNAS.Tests.V8NamedSequentialOwnerReopenHttpsTests.DefaultChangedCapRejectsSeventeenthBeforeOverlayStage|FullyQualifiedName=CistaNAS.Tests.V8NamedSequentialOwnerReopenHttpsTests.OverlayTruncateReextendMustNotReviveEvictedSuffix|FullyQualifiedName=CistaNAS.Tests.V8NamedSequentialOwnerReopenHttpsTests.OwnerAndRecipientReopenExpandedChangedFileAfterIndependentRestart|FullyQualifiedName=CistaNAS.Tests.V8NamedSequentialOwnerReopenHttpsTests.OwnerAndRecipientReopenLargeOverlayFileAfterIndependentRestart|FullyQualifiedName=CistaNAS.Tests.V8NamedSequentialOwnerReopenHttpsTests.OwnerAndRecipientReopenLargeDifferentialFileAfterIndependentRestart|FullyQualifiedName=CistaNAS.Tests.V8NamedSequentialOwnerReopenHttpsTests.OwnerAndRecipientReopenLargeNamedSequentialFileAfterIndependentRestart|FullyQualifiedName=CistaNAS.Tests.V8NamedSequentialOwnerReopenHttpsTests.OwnerOrdinaryPinnedReopensThirdNamedSequentialFileAfterRestart|FullyQualifiedName=CistaNAS.Tests.V8NamedSequentialOwnerReopenHttpsTests.StandaloneCliDiscoversNamedSequentialWriterAndReopensIndependentPair|FullyQualifiedName=CistaNAS.Tests.V8NamedSequentialOwnerReopenHttpsTests.OwnerOrdinaryPinnedReopensBoundedRandomThirdFileAfterRestart|FullyQualifiedName=CistaNAS.Tests.V8NamedSequentialOwnerReopenHttpsTests.OwnerAndRecipientPinnedReadDifferentialAfterIndependentRestart|FullyQualifiedName=CistaNAS.Tests.V8NamedSequentialOwnerReopenHttpsTests.OwnerAndRecipientReopenDifferentialAppendAfterIndependentRestart|FullyQualifiedName=CistaNAS.Tests.V8NamedSequentialOwnerReopenHttpsTests.OwnerAndRecipientReopenRenamedDifferentialAfterIndependentRestart|FullyQualifiedName=CistaNAS.Tests.V8NamedSequentialOwnerReopenHttpsTests.OwnerAndRecipientCannotReadTerminalUnlinkedDifferentialAfterIndependentRestart|FullyQualifiedName=CistaNAS.Tests.V8NamedSequentialOwnerReopenHttpsTests.OwnerAndRecipientCannotReadRenamedThenUnlinkedDifferentialAfterIndependentRestart" \
             --logger 'console;verbosity=minimal' --logger 'trx;LogFileName=v8-sequential-kernel.trx' \
             --results-directory "$PWD/artifacts/test-results" > "$console" 2>&1 || test_exit=$?
           # Keep complete test evidence on failure, but avoid sending tens of
@@ -416,6 +416,11 @@ jobs:
           grep -oF 'V8_DELTA_OVERLAY_PENDING_G2_VISIBLE OTHER_SAVE_PAIR_DENIED RECEIVER_DENIED' "$report"
           grep -oE 'V8_DELTA_OVERLAY_RETAINED_CANDIDATES COUNT=[0-9]+ NO_CREDIT ROWS=193 CHANGED=11 PRIOR_G2_VERIFIED' "$report"
           grep -oE 'V8_DELTA_OVERLAY_OWNER_RECIPIENT_RESTORE_FULL_SHA [0-9A-F]{64} BYTES=100663337 G4' "$report"
+          grep -oF 'V8_DELTA_DEFAULT_SEVENTEENTH_BEFORE_OVERLAY_STAGE_DENIED' "$report"
+          grep -oF 'V8_DELTA_CHANGED_CAPABILITY_V2_FALLBACK16_V3_EXPLICIT24' "$report"
+          grep -oF 'V8_DELTA_EXPANDED_NATIVE_TWENTY_MIB_DIRTY_CAP4_REWRITE_RESTORE' "$report"
+          grep -oE 'V8_DELTA_OVERLAY_RETAINED_CANDIDATES COUNT=[0-9]+ NO_CREDIT ROWS=193 CHANGED=25 PRIOR_G2_VERIFIED' "$report"
+          grep -oE 'V8_DELTA_EXPANDED_OWNER_RECIPIENT_RESTORE_FULL_SHA [0-9A-F]{64} BYTES=100663337 G4 CHANGED=25' "$report"
           grep -oF 'V8_SEQ_NATIVE_O_WRONLY_FTRUNCATE_WRITE_FSYNC G4' "$report"
           grep -oF 'V8_SEQ_ACTUAL_OWNER_PROJECTION_WRITE G2' "$report"
           grep -oF 'V8_SEQ_ACTUAL_OWNER_PROJECTION_WRITE G3' "$report"
@@ -651,6 +656,15 @@ jobs:
           done
           grep -E 'V8_ADMISSION_ABANDON_PG_SEAWEED_SUCCESSOR_RESTORED_FULL_SHA [0-9A-F]{64} BYTES=100663337 TERMINAL=2 COMMITTED=2 ROWS=386 NO_CREDIT' artifacts/test-results/admission-abandon-pg.trx
           grep -E 'V8_ADMISSION_ABANDON_SQLITE_SUCCESSOR_RESTORED_FULL_SHA [0-9A-F]{64} BYTES=100663337 TERMINAL=2 COMMITTED=2 ROWS=386 NO_CREDIT' artifacts/test-results/storage.trx
+          docker exec "$pg" createdb -U fixture sequential_store_expanded_changed
+          dotnet test CistaNAS.StorageTests/CistaNAS.StorageTests.csproj --no-build \
+            --filter "FullyQualifiedName=CistaNAS.StorageTests.V8SequentialCommittedStoreTests.PostgreSqlSeaweedExpandedChangedRestore" \
+            --logger "console;verbosity=normal" --logger "trx;LogFileName=expanded-changed-pg.trx" \
+            --results-directory artifacts/test-results
+          grep -F 'V8_DELTA_EXPANDED_DEFAULT_23_DENIED_BEFORE_STAGING' artifacts/test-results/expanded-changed-pg.trx
+          grep -F 'V8_DELTA_EXPANDED_DEFAULT_23_DENIED_BEFORE_STAGING' artifacts/test-results/storage.trx
+          grep -E 'V8_DELTA_EXPANDED_PG_SEAWEED_RESTORED_FULL_SHA [0-9A-F]{64} BYTES=100663337 ROWS=193 CHANGED=25 DEFAULT_AND_BYTE_ROW_QUOTA_DENIED NO_CREDIT' artifacts/test-results/expanded-changed-pg.trx
+          grep -E 'V8_DELTA_EXPANDED_SQLITE_RESTORED_FULL_SHA [0-9A-F]{64} BYTES=100663337 ROWS=193 CHANGED=25 DEFAULT_AND_BYTE_ROW_QUOTA_DENIED NO_CREDIT' artifacts/test-results/storage.trx
           grep -E 'V8_SEQ_NAMED_G4_PG_SEAWEED_RESTORED_FULL_SHA [0-9A-F]{64} RETAINED=27 NO_BYTE_CREDIT OVER_BUDGET_REFUSED' artifacts/test-results/sequential-pg-seaweed.trx
       - name: Verify V8 differential manifest atomicity and paired restore with isolated PostgreSQL and SeaweedFS
         shell: bash

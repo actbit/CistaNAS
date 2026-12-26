@@ -12,7 +12,7 @@ internal sealed partial class V8DeltaCommittedStore
     {
         if (!DraftImmutableCreate) throw new NotSupportedException("Immutable staging is required.");
         if (supplied?.Target is not { File: { } file } || supplied.ChangedOrdinals is null
-            || supplied.ChangedOrdinals.Count > 16 || supplied.Target.ContentGeneration is < 3 or > V8DeltaSavePreparation.MaxGeneration
+            || supplied.ChangedOrdinals.Count > V8DeltaSavePreparation.MaxSupportedChangedChunks || supplied.Target.ContentGeneration is < 3 or > V8DeltaSavePreparation.MaxGeneration
             || file.DeploymentId == Guid.Empty || file.VolumeId == Guid.Empty || file.FileId == Guid.Empty || file.KeyEpoch < 1)
             throw new InvalidDataException("Invalid differential draft scope.");
         var changed = supplied.ChangedOrdinals.ToArray();
@@ -24,7 +24,7 @@ internal sealed partial class V8DeltaCommittedStore
         // Only the same exact overlay save can freeze the candidate set.
         await RequireExactOverlayAsync(supplied.Target, supplied.BaselineSaveId, supplied.SaveId, ct);
         var plan = V8DeltaSavePreparation.CreateDraftPlan(supplied.Target, supplied.BaselineSaveId, supplied.SaveId,
-            baseline.Length, supplied.Length, changed, V8DeltaSavePreparation.MaxSupportedLength);
+            baseline.Length, supplied.Length, changed, V8DeltaSavePreparation.MaxSupportedLength, V8DeltaSavePreparation.MaxSupportedChangedChunks);
         if (supplied.ChunkBytes != plan.ChunkBytes || supplied.ReservedCiphertextBytes != plan.ReservedCiphertextBytes)
             throw new InvalidDataException("Draft geometry and reservation bytes do not match.");
         var digest = DraftDigest(plan);
@@ -43,7 +43,7 @@ internal sealed partial class V8DeltaCommittedStore
                 r.DeploymentId == file.DeploymentId && r.VolumeId == file.VolumeId && r.FileId == file.FileId
                 && r.SaveId == plan.SaveId, ct))
             throw new InvalidDataException("Another operation already reserved this file or save ID.");
-        RequireNewGeometry(baseline.Length, plan.Length);
+        RequireNewGeometry(baseline.Length, plan.Length, plan.ChangedOrdinals.Count);
         await CheckDraftAndAdmissionBudgetAsync(file, plan.ReservedCiphertextBytes, V8DeltaSavePreparation.ChunkCount(plan.Length), ct);
         DraftDb.Add(new V8DeltaDraftRecord
         {
@@ -250,9 +250,9 @@ internal sealed partial class V8DeltaCommittedStore
             || row.ExpectedGeneration != target.ContentGeneration - 1 || row.SaveId != saveId
             || row.BaselineSaveId != baseline.SaveId || baseline.Generation != row.ExpectedGeneration)
             throw new InvalidDataException("The differential draft is not bound to this predecessor and owner.");
-        var rows = await DraftChunks(file, saveId).AsNoTracking().OrderBy(r => r.Ordinal).Take(17).ToArrayAsync(ct);
+        var rows = await DraftChunks(file, saveId).AsNoTracking().OrderBy(r => r.Ordinal).Take(V8DeltaSavePreparation.MaxSupportedChangedChunks + 1).ToArrayAsync(ct);
         var plan = V8DeltaSavePreparation.CreateDraftPlan(target, row.BaselineSaveId, saveId, baseline.Length,
-            row.PlaintextLength, rows.Select(r => r.Ordinal).ToArray(), V8DeltaSavePreparation.MaxSupportedLength);
+            row.PlaintextLength, rows.Select(r => r.Ordinal).ToArray(), V8DeltaSavePreparation.MaxSupportedLength, V8DeltaSavePreparation.MaxSupportedChangedChunks);
         if (row.ChunkBytes != plan.ChunkBytes || row.ReservedCiphertextBytes != plan.ReservedCiphertextBytes
             || row.PlanSha256 is not { Length: 32 }
             || !CryptographicOperations.FixedTimeEquals(row.PlanSha256, DraftDigest(plan))
@@ -281,10 +281,12 @@ internal sealed partial class V8DeltaCommittedStore
         DraftDb.Remove(draft);
     }
 
-    private void RequireNewGeometry(long baselineLength, long targetLength)
+    private void RequireNewGeometry(long baselineLength, long targetLength, int changedCount)
     {
         if (baselineLength > Policy.MaxPlainLength || targetLength > Policy.MaxPlainLength)
             throw new InvalidDataException("The trusted differential logical capacity is exceeded.");
+        if (changedCount > Policy.MaxChangedChunks)
+            throw new InvalidDataException("The trusted differential changed-ordinal capacity is exceeded.");
     }
 
     private async Task CheckDraftAndAdmissionBudgetAsync(V8FileDekContext file, long bytes, int manifestRows, CancellationToken ct)
@@ -295,7 +297,7 @@ internal sealed partial class V8DeltaCommittedStore
         long count = (long)await admissions.CountAsync(ct) + await drafts.CountAsync(ct);
         long used = checked(await admissions.SumAsync(r => r.ReservedCiphertextBytes, ct)
             + await drafts.SumAsync(r => r.ReservedCiphertextBytes, ct));
-        if (count >= MaxAdmissionsPerVolume || used > MaxRetainedChangedBytes - bytes)
+        if (count >= MaxAdmissionsPerVolume || used > Policy.RetainedChangedBytes - bytes)
             throw new InvalidDataException("The retained private differential byte budget is exhausted.");
         var lengths = await admissions.Select(r => r.PlaintextLength).ToArrayAsync(ct);
         var pending = await drafts.Select(r => r.PlaintextLength).ToArrayAsync(ct);

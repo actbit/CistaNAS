@@ -34,7 +34,12 @@ internal static class V8DeltaSavePreparation
     internal const long MaxSupportedLength = (long)ChunkBytes * MaxSupportedChunks;
     internal const int DefaultRetainedManifestRows = MaxChunks * MaxRetainedAdmissions;
     internal const int MaxRetainedManifestRows = 2 * MaxSupportedChunks;
-    internal const long MaxChangedCiphertextBytes = 16L * ChunkBytes + 16 * E2eeCrypto.ChunkOverhead + E2eeCrypto.SaltSize;
+    internal const int DefaultChangedChunks = 16;
+    internal const int MaxSupportedChangedChunks = 128;
+    internal const long MaxChangedCiphertextBytes = (long)DefaultChangedChunks * ChunkBytes + DefaultChangedChunks * E2eeCrypto.ChunkOverhead + E2eeCrypto.SaltSize;
+    internal const long MaxSupportedChangedCiphertextBytes = (long)MaxSupportedChangedChunks * ChunkBytes + MaxSupportedChangedChunks * E2eeCrypto.ChunkOverhead + E2eeCrypto.SaltSize;
+    internal const long DefaultRetainedChangedBytes = 2 * MaxChangedCiphertextBytes;
+    internal const long MaxRetainedChangedBytes = 2 * MaxSupportedChangedCiphertextBytes;
 
     internal static int RevisionForChange(long targetGeneration, bool existed)
         => targetGeneration == 3 ? (existed ? 1 : 0) : checked((int)(targetGeneration - 2));
@@ -59,7 +64,7 @@ internal static class V8DeltaSavePreparation
         => PlainLength(length, ordinal) + E2eeCrypto.ChunkOverhead + (ordinal == 0 ? E2eeCrypto.SaltSize : 0);
 
     internal static V8DeltaDraftPlan CreateDraftPlan(V8PinnedReadScope target, Guid baselineSaveId, Guid saveId,
-        long baselineLength, long length, IReadOnlyCollection<int> changedOrdinals, long maxLength = MaxLength)
+        long baselineLength, long length, IReadOnlyCollection<int> changedOrdinals, long maxLength = MaxLength, int maxChangedChunks = DefaultChangedChunks)
     {
         ArgumentNullException.ThrowIfNull(changedOrdinals);
         if (target is not { File: { } file } || target.ContentGeneration is < 3 or > MaxGeneration
@@ -67,15 +72,16 @@ internal static class V8DeltaSavePreparation
             || baselineSaveId == Guid.Empty || saveId == Guid.Empty || saveId == baselineSaveId
             || maxLength is <= 0 or > MaxSupportedLength
             || baselineLength < 0 || baselineLength > maxLength || length < 0 || length > maxLength
-            || changedOrdinals.Count > 16)
+            || maxChangedChunks is < 1 or > MaxSupportedChangedChunks
+            || changedOrdinals.Count > maxChangedChunks)
             throw new InvalidDataException("Invalid bounded differential pre-admission geometry.");
         var changed = changedOrdinals.ToHashSet();
         int count = ChunkCount(length);
         if (changed.Count != changedOrdinals.Count || changed.Any(x => x < 0 || x >= count)
-            || changed.Count > 16 || changed.Count == 0 && length == baselineLength)
+            || changed.Count > maxChangedChunks || changed.Count == 0 && length == baselineLength)
             throw new InvalidDataException("A bounded nonempty logical differential is required.");
         long cost = changed.Sum(i => (long)BodyLength(length, i));
-        if (cost > MaxChangedCiphertextBytes) throw new InvalidDataException("Changed ciphertext exceeds the private bound.");
+        if (cost > (long)maxChangedChunks * (ChunkBytes + E2eeCrypto.ChunkOverhead) + E2eeCrypto.SaltSize) throw new InvalidDataException("Changed ciphertext exceeds the private bound.");
         for (int ordinal = 0; ordinal < count; ordinal++)
             if (!changed.Contains(ordinal) && (ordinal >= ChunkCount(baselineLength)
                 || PlainLength(length, ordinal) != PlainLength(baselineLength, ordinal)))
@@ -116,7 +122,7 @@ internal static class V8DeltaSavePreparation
         Func<V8DeltaChunk, ReadOnlyMemory<byte>, CancellationToken, ValueTask> acknowledgeChangedCiphertext,
         byte[] groupKey, V8SlotSignerPin owner, ReadOnlyMemory<byte> communicationPassphrase,
         ReadOnlyMemory<byte> signingSalt, int signingVersion, CancellationToken ct = default,
-        Func<V8DeltaDraftPlan, CancellationToken, ValueTask>? reserve = null, long maxLength = MaxLength)
+        Func<V8DeltaDraftPlan, CancellationToken, ValueTask>? reserve = null, long maxLength = MaxLength, int maxChangedChunks = DefaultChangedChunks)
     {
         ArgumentNullException.ThrowIfNull(acknowledgeChangedCiphertext);
         ArgumentNullException.ThrowIfNull(baseline);
@@ -130,7 +136,7 @@ internal static class V8DeltaSavePreparation
             || baseline.Chunks.Where((r, i) => r.Ordinal != i || r.Revision < 0 || r.Revision > baseline.Scope.ContentGeneration - 2).Any())
             throw new ArgumentException("A bounded differential candidate requires an authenticated previous layout.");
         var target = new V8PinnedReadScope(baseline.Scope.File, checked(baseline.Scope.ContentGeneration + 1));
-        var plan = CreateDraftPlan(target, baselineSaveId, saveId, baseline.PlaintextLength, length, changedOrdinals, maxLength);
+        var plan = CreateDraftPlan(target, baselineSaveId, saveId, baseline.PlaintextLength, length, changedOrdinals, maxLength, maxChangedChunks);
         var changed = plan.ChangedOrdinals.ToHashSet();
         int count = ChunkCount(length);
         ct.ThrowIfCancellationRequested();

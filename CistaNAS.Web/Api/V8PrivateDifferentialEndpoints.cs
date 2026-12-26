@@ -52,9 +52,10 @@ internal static class V8PrivateDifferentialEndpoints
             { return Results.StatusCode(StatusCodes.Status503ServiceUnavailable); }
         });
 
-        api.MapGet("/capability", (Guid volume, CancellationToken ct) => Capability(volume, false, ct));
-        api.MapGet("/capability-v2", (Guid volume, CancellationToken ct) => Capability(volume, true, ct));
-        async Task<IResult> Capability(Guid volume, bool extended, CancellationToken ct)
+        api.MapGet("/capability", (Guid volume, CancellationToken ct) => Capability(volume, 1, ct));
+        api.MapGet("/capability-v2", (Guid volume, CancellationToken ct) => Capability(volume, 2, ct));
+        api.MapGet("/capability-v3", (Guid volume, CancellationToken ct) => Capability(volume, 3, ct));
+        async Task<IResult> Capability(Guid volume, int version, CancellationToken ct)
         {
             if (volume != file.VolumeId) return Results.NotFound();
             await using var db = open();
@@ -64,14 +65,15 @@ internal static class V8PrivateDifferentialEndpoints
             if (row is null || row.Generation is < 2 or >= V8DeltaSavePreparation.MaxGeneration)
                 return Results.NotFound();
             var current = new V8PinnedReadScope(file, row.Generation);
-            long maxLength = extended ? policy.MaxPlainLength : Math.Min(policy.MaxPlainLength, V8DeltaSavePreparation.MaxLength);
+            long maxLength = version >= 2 ? policy.MaxPlainLength : Math.Min(policy.MaxPlainLength, V8DeltaSavePreparation.MaxLength);
             long? length = row.Generation == 2
                 ? (await new V8SequentialCommittedReadService(db).DescribeNamedOwnAsync(current, pin, ct))?.Reservation.Length
                 : (await new V8DeltaCommittedStore(db, objects, pin, policy).DescribeOwnAsync(current, ct))?.Intent.Length;
             if (length is null || length < 0 || length > maxLength) return Results.NotFound();
             var target = new V8PinnedReadScope(file, row.Generation + 1);
-            return extended
-                ? Results.Ok(new V8PrivateDifferentialCapability(V8PrivateDifferentialHttp.CapabilityVersion, target, maxLength, policy.MaxOverlayCandidates))
+            return version >= 2
+                ? Results.Ok(new V8PrivateDifferentialCapability(version == 3 ? V8PrivateDifferentialHttp.ChangedCapabilityVersion : V8PrivateDifferentialHttp.CapabilityVersion,
+                    target, maxLength, policy.MaxOverlayCandidates, version == 3 ? policy.MaxChangedChunks : 0))
                 : Results.Ok(target);
         }
 

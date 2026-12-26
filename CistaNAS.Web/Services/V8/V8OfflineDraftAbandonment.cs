@@ -35,7 +35,7 @@ internal static class V8OfflineDraftAbandonment
     {
         var chunks = await db.Set<V8DeltaDraftChunkRecord>().AsNoTracking().Where(c =>
             c.DeploymentId == draft.DeploymentId && c.VolumeId == draft.VolumeId && c.FileId == draft.FileId
-            && c.SaveId == draft.SaveId).OrderBy(c => c.Ordinal).Take(17).ToArrayAsync(ct);
+            && c.SaveId == draft.SaveId).OrderBy(c => c.Ordinal).Take(V8DeltaSavePreparation.MaxSupportedChangedChunks + 1).ToArrayAsync(ct);
         return new(draft, chunks, overlay);
     }
 
@@ -48,7 +48,7 @@ internal static class V8OfflineDraftAbandonment
             || r.FormatVersion != 1 || r.OwnerId != pin.UserId
             || !string.Equals(r.OwnerFingerprint, pin.Fingerprint, StringComparison.OrdinalIgnoreCase)
             || r.ExpectedGeneration is < 2 or >= V8DeltaSavePreparation.MaxGeneration
-            || r.PlanSha256 is not { Length: 32 } || inventory.Chunks.Length > 16
+            || r.PlanSha256 is not { Length: 32 } || inventory.Chunks.Length > V8DeltaSavePreparation.MaxSupportedChangedChunks
             || receipts.Any(x => x.FileId == r.FileId && x.SaveId == r.SaveId)
             || !receipts.Any(x => x.FileId == r.FileId && x.SaveId == r.BaselineSaveId
                 && x.CompletedGeneration == r.ExpectedGeneration && x.OwnerId == pin.UserId && x.KeyEpoch == expected.KeyEpoch)
@@ -74,7 +74,7 @@ internal static class V8OfflineDraftAbandonment
         try
         {
             plan = V8DeltaSavePreparation.CreateDraftPlan(target, r.BaselineSaveId, r.SaveId, baselineLength.Value,
-                r.PlaintextLength, inventory.Chunks.Select(c => c.Ordinal).ToArray(), V8DeltaSavePreparation.MaxSupportedLength);
+                r.PlaintextLength, inventory.Chunks.Select(c => c.Ordinal).ToArray(), V8DeltaSavePreparation.MaxSupportedLength, V8DeltaSavePreparation.MaxSupportedChangedChunks);
         }
         catch (InvalidDataException) { return false; }
         if (r.ChunkBytes != plan.ChunkBytes || r.ReservedCiphertextBytes != plan.ReservedCiphertextBytes

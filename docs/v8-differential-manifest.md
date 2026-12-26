@@ -322,3 +322,21 @@ introduced. Tests interrupt actual publication at a missing changed object
 after standalone G2 admission and after G3 draft conversion with overlay,
 verify independent old generations and successor full SHA, preserve all
 retained source objects and reject altered restored metadata.
+
+### Trusted expanded changed-ordinal policy
+
+The private server's existing default remains 16 changed ordinals per save
+and the existing retained changed-byte quota. An explicitly configured
+trusted host may permit up to 128 changed ordinals, with a separate bounded
+retained changed-byte allowance (hard maximum twice the supported per-save
+bound), independent of logical length and manifest-row history. The v3
+capability advertises this per-save limit; legacy capability responses
+retain their old shape and newer clients fall back to 16. Exact existing
+reservations and terminal/committed history remain verifiable even when
+the current admission policy is lowered. Signed intent and compact final
+canonical forms are unchanged. The FUSE dirty RAM limit stays at four
+pages; encrypted candidate quota remains independent, and no flush or
+publication occurs merely due to memory pressure. Only the streaming
+preparation path may use the expanded limit; the buffered helper remains
+at 16. Both provider schemas bound the larger reservation and reject unsafe
+downgrades. No physical credit or normal activation is introduced.
