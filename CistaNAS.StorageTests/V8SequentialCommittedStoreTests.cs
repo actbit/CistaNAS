@@ -12,6 +12,8 @@ using CistaNAS.Web.Services.V8;
 using CistaNAS.Web.Storage;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Diagnostics;
+using Microsoft.EntityFrameworkCore.Infrastructure;
+using Microsoft.EntityFrameworkCore.Migrations;
 using Npgsql;
 using Xunit;
 
@@ -72,7 +74,10 @@ public sealed class V8SequentialCommittedStoreTests
             if (seaweed) Assert.Empty(await storage.ListAsync());
             await using (var setup = Open())
             {
-                await setup.Database.MigrateAsync();
+                if (differential)
+                    await setup.Database.GetService<IMigrator>().MigrateAsync(pg
+                        ? "20261225230543_V8DifferentialManifest" : "20261225230519_V8DifferentialManifest");
+                else await setup.Database.MigrateAsync();
                 Assert.False(setup.Database.HasPendingModelChanges());
                 setup.Users.Add(new() { Id = owner, UserName = owner, NormalizedUserName = owner.ToUpperInvariant() });
                 await setup.SaveChangesAsync();
@@ -323,6 +328,105 @@ public sealed class V8SequentialCommittedStoreTests
                 Assert.Equal(sha, await ReadShaAsync(layout, ordinal => V8SequentialStagingService.ObjectKey(request, ordinal), afterObjects));
                 Assert.Equal(SHA256.HashData(old), await ReadShaAsync(oldLayout, ordinal => retainedOld.Key(scope, ordinal), beforeObjects));
                 Assert.Equal(keysBeforeRetry, (await storage.ListAsync()).OrderBy(k => k, StringComparer.Ordinal));
+                // Upgrade a populated G3 database in place, preserving all
+                // signed admission/ordinal rows and the independent prior pair.
+                await using (var upgrade = Open())
+                {
+                    await upgrade.Database.MigrateAsync();
+                    Assert.Empty(await upgrade.Database.GetPendingMigrationsAsync());
+                    var migrated = Assert.IsType<V8DeltaCommitted>(await new V8DeltaCommittedStore(upgrade, storage, pin)
+                        .DescribeOwnAsync(draft.Intent.Target));
+                    Assert.Equal(finalSha, await ReadShaAsync(OpenDeltaLayout(migrated), i => migrated.Objects[i].Key, storage));
+                }
+
+                // Shrink away two live ordinals without writing any unchanged
+                // bytes, then reintroduce those ordinals in G5. The generation
+                // floor advances across removal; previous origin references stay exact.
+                const long shrink = 16L * 1024 * 1024;
+                using var smaller = await V8DeltaSavePreparation.PrepareAsync(finalLayout, draft.Intent.SaveId,
+                    Guid.NewGuid(), shrink, [], (_, _, _) => throw new InvalidOperationException("No chunk should change."),
+                    group, pin, communication, enrollment.Salt, 1, login.Token);
+                Assert.Empty(smaller.ChangedCiphertext);
+                await using (var shrinkDb = Open())
+                {
+                    var stage = new V8DeltaCommittedStore(shrinkDb, storage, pin);
+                    await stage.BeginAsync(smaller.Intent, login.Token);
+                    Assert.Equal(smaller.Intent.Target, await stage.FinalizeAsync(smaller.Intent, login.Token));
+                }
+                Assert.Equal(keysBeforeRetry, (await storage.ListAsync()).OrderBy(k => k, StringComparer.Ordinal));
+                await using var shrinkRead = Open();
+                var shrunk = Assert.IsType<V8DeltaCommitted>(await new V8DeltaCommittedStore(shrinkRead, storage, pin).DescribeOwnAsync(smaller.Intent.Target));
+                Assert.Equal(4, shrunk.Intent.Target.ContentGeneration);
+                Assert.Equal(16, shrunk.Objects.Count);
+                Assert.Equal(3, shrunk.Objects[1].OriginKind);
+                Assert.Equal(draft.Intent.SaveId, shrunk.Objects[1].OriginSaveId);
+                var shrunkLayout = OpenDeltaLayout(shrunk);
+                using var grown = await V8DeltaSavePreparation.PrepareAsync(shrunkLayout, smaller.Intent.SaveId, Guid.NewGuid(),
+                    finalLength, [0, 16, 17], (ordinal, length, _) => ValueTask.FromResult(Pattern(ordinal, length)),
+                    group, pin, communication, enrollment.Salt, 1, login.Token);
+                Assert.All(grown.Intent.Chunks.Where(c => c.Changed), c => Assert.Equal(3, c.Revision));
+                foreach (var chunk in grown.Intent.Chunks.Where(c => c.Changed))
+                {
+                    await using var stageDb = Open();
+                    using var stream = new FragmentedCiphertext(grown.ChangedCiphertext[chunk.Ordinal]);
+                    await new V8DeltaCommittedStore(stageDb, storage, pin).StageChunkAsync(grown.Intent, chunk.Ordinal, stream, login.Token);
+                }
+                await using (var commitG5 = Open())
+                {
+                    var service = new V8DeltaCommittedStore(commitG5, storage, pin);
+                    Assert.Equal(grown.Intent.Target, await service.FinalizeAsync(grown.Intent, login.Token));
+                    // Retrying old operation IDs returns their historical exact
+                    // result, not a new publication or the current generation.
+                    Assert.Equal(draft.Intent.Target, await service.FinalizeAsync(draft.Intent, login.Token));
+                    Assert.Equal(smaller.Intent.Target, await service.FinalizeAsync(smaller.Intent, login.Token));
+                }
+                await using var latestDb = Open();
+                Assert.Equal(5, await latestDb.Set<V8SaveOperationReceipt>().CountAsync());
+                Assert.Equal(5L, (await latestDb.V8VolumeAuthorities.AsNoTracking().SingleAsync()).CatalogRevision);
+                var latestStore = new V8DeltaCommittedStore(latestDb, storage, pin);
+                Assert.Null(await latestStore.DescribeOwnAsync(smaller.Intent.Target));
+                var newest = Assert.IsType<V8DeltaCommitted>(await latestStore.DescribeOwnAsync(grown.Intent.Target));
+                Assert.Equal(3, newest.History.Count);
+                Assert.Equal(3, newest.Objects[16].Revision);
+                Assert.Equal(3, newest.Objects[17].Revision);
+                Assert.Equal(1, newest.Objects[1].Revision);
+                Assert.Equal(draft.Intent.SaveId, newest.Objects[1].OriginSaveId);
+                Assert.Null(await latestStore.ReadOwnChunkAsync(grown.Intent.Target, 16, 0));
+                Assert.Equal(keysBeforeRetry.Length + 3, (await storage.ListAsync()).Count);
+                Assert.Equal(finalSha, await ReadShaAsync(OpenDeltaLayout(newest), i => newest.Objects[i].Key, storage));
+                Assert.Equal(V8AtomicNamedCreate.Digest(await VerifyListedNameAsync(afterPair, afterObjects, 2)),
+                    V8AtomicNamedCreate.Digest(await VerifyListedNameAsync(latestDb, storage, 5)));
+                await RestoreCopyAsync("delta5");
+                var latestObjects = new LocalStorageProvider(Path.Combine(root.FullName, "restore-delta5-objects"), enableImmutableCreate: true);
+                var latestCopy = await V8PairedSnapshotVerifier.CopyVerifiedSignedNamespaceAsync(latestDb, storage,
+                    latestObjects, new(scope.DeploymentId, scope.VolumeId, 1, 5), pin, login.Token);
+                await using var latestPair = Open(phase: "delta5");
+                Assert.Equal(latestCopy, await V8PairedSnapshotVerifier.VerifySignedNamespaceAsync(latestPair, latestObjects,
+                    new(scope.DeploymentId, scope.VolumeId, 1, 5), pin));
+                var latestRestored = Assert.IsType<V8DeltaCommitted>(
+                    await new V8DeltaCommittedStore(latestPair, latestObjects, pin).DescribeOwnAsync(grown.Intent.Target));
+                Assert.Equal(finalSha, await ReadShaAsync(OpenDeltaLayout(latestRestored), i => latestRestored.Objects[i].Key, latestObjects));
+                // A disposable copy with inconsistent historical reference
+                // metadata is not a verified signed pair, even if its current
+                // generation's referenced objects remain complete.
+                await latestPair.Set<V8DeltaChunkRecord>().Where(r => r.SaveId == draft.Intent.SaveId && r.Ordinal == 16)
+                    .ExecuteUpdateAsync(u => u.SetProperty(r => r.CiphertextSha256, new byte[32]));
+                Assert.Null(await new V8DeltaCommittedStore(latestPair, latestObjects, pin).DescribeOwnAsync(grown.Intent.Target));
+                await Assert.ThrowsAsync<InvalidDataException>(() => V8PairedSnapshotVerifier.VerifySignedNamespaceAsync(
+                    latestPair, latestObjects, new(scope.DeploymentId, scope.VolumeId, 1, 5), pin));
+                Assert.Equal(report, await V8PairedSnapshotVerifier.VerifySignedNamespaceAsync(finalPair, finalObjects,
+                    new(scope.DeploymentId, scope.VolumeId, 1, 3), pin));
+                Assert.Equal(finalSha, await ReadShaAsync(finalLayout, i => restored.Objects[i].Key, finalObjects));
+                Console.WriteLine($"V8_DELTA_{(seaweed ? "PG_SEAWEED" : "SQLITE")}_REPEATED_G5_RESTORED_FULL_SHA {Convert.ToHexString(finalSha)} BYTES={finalLength} REMOVED=2 REINTRODUCED=2 REVISION=3 PRIOR_G3_VERIFIED");
+
+                V8AuthenticatedFileReadDescriptor OpenDeltaLayout(V8DeltaCommitted value)
+                {
+                    byte[] verified = Assert.IsType<byte[]>(V8ConferredFileVerification.VerifyMetadata(value.Intent.Target,
+                        pin, enrollment.Card, value.Intent.OwnerProof, value.Intent.EncryptedMetadata));
+                    return V8ReadManifestCommitment.OpenVerifiedLayout(value.Intent.Target, verified, value.Intent.Dek, group,
+                        value.Objects.Select(c => new V8PinnedChunkMetadata(c.Ordinal, c.Revision, c.Sha256)).ToArray());
+                }
+
                 // Tamper only with the disposable independent restore. A valid
                 // signed manifest cannot be redirected to a different origin.
                 await finalPair.Set<V8DeltaChunkRecord>().Where(r => r.Ordinal == 0)
@@ -650,7 +754,7 @@ public sealed class V8SequentialCommittedStoreTests
             finally { CryptographicOperations.ZeroMemory(key); }
         }
 
-        async Task<byte[]> ReadShaAsync(V8AuthenticatedFileReadDescriptor descriptor, Func<int, string> key, LocalStorageProvider source)
+        async Task<byte[]> ReadShaAsync(V8AuthenticatedFileReadDescriptor descriptor, Func<int, string> key, IStorageProvider source)
         {
             using var reader = V8PinnedFileReader.Open(descriptor.Scope, descriptor, group, async (chunk, dst, ct) =>
             {

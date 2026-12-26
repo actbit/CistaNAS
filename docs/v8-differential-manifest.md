@@ -1,15 +1,18 @@
 # V8 bounded differential manifest (private integration stage)
 
 This stage introduces immutable per-chunk references for one named file's
-generation 2 to generation 3 transition. It does not activate a general
+consecutive transitions originating at generation 2. It does not activate a general
 differential writer endpoint, change the default protocol, or enable production
 writable mounts.
 
 - The current descriptor points to an exact signed generation. Each manifest
   row binds ordinal, revision, immutable server-derived origin, ciphertext
   length and SHA-256. Unchanged chunks retain the original generation's
-  objects. Changed existing chunks advance revision; newly grown ordinals
-  begin at zero. The encrypted layout and owner signature bind the new
+  objects. G3 remains byte-compatible with its original revision rules.
+  For each subsequent changed ordinal, revision = target generation minus 2;
+  a removed and subsequently reintroduced ordinal receives a strictly higher
+  revision without resetting its history. Unchanged ordinals keep their exact
+  revision and immutable original storage origin. The encrypted layout and owner signature bind the new
   generation and revisions.
 - The authenticated client prepares only changed chunk ciphertext using the
   existing wrapped DEK and fresh nonces; plaintext buffers are cleared.
@@ -34,6 +37,14 @@ writable mounts.
   no new HTTP upload endpoint is exposed.
 - The private owner and recipient HTTPS read paths use the signed generation
   and actual chunk revisions. Existing non-differential reads remain compatible.
+- Each consecutive transition retains the previous signed metadata, exact
+  predecessor operation ID and complete immutable reference mapping. Readers
+  and the paired verifier reconstruct the entire bounded committed chain from
+  G2, including all receipts and origins. The current reader still rejects a
+  stale generation; replay of a historical save ID returns only its previously
+  completed result without changing current state. The original per-volume
+  retained changed-byte budget is unchanged; the private history cap is 32
+  differential admissions per volume, never unlimited reclamation.
 - SQLite and PostgreSQL migrations add the same reference schema. The paired
   snapshot verifier rejects unfinished admissions and inconsistent reference
   anchors. Backup/restore inventories include the exact immutable referenced
@@ -47,6 +58,12 @@ publication, exact replay, independent restoration and full plaintext SHA-256.
 The HTTPS fixture additionally reads the independently restored generation as
 both owner and recipient through the actual client and private server.
 
-Remaining work includes general multi-generation revision lineage, streaming
-changed chunk staging and durable network retries, capacity/reclamation
+The repeated fixture upgrades a populated G3 database, shrinks G4 by two
+ordinals without replacing unchanged ciphertext, then grows G5 and verifies
+reintroduced ordinals at revision 3. Both G3 and G5 independent paired copies
+are fully readable. G5 private owner and recipient HTTPS reads verify the
+same full file hash.
+
+Remaining work includes unbounded revision history with safe retention,
+client-side streaming and durable network retries, capacity/reclamation
 lifecycle, ordinary client mount integration and arbitrary file operations.

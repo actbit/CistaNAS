@@ -3,7 +3,7 @@ using Microsoft.EntityFrameworkCore;
 namespace CistaNAS.Web.Identity;
 
 /// <summary>A server-authorized exact differential intent. Unpublished rows are not
-/// file descriptors. Keep the prior signed sequential anchor for independently
+/// file descriptors. Keep each prior signed generation anchor for independently
 /// verifying references to its immutable objects after publication and restore.</summary>
 public sealed class V8DeltaAdmissionRecord
 {
@@ -36,14 +36,14 @@ public sealed class V8DeltaAdmissionRecord
             row.ToTable("V8DeltaAdmissions", table =>
             {
                 table.HasCheckConstraint("CK_V8DeltaAdmissions_V1",
-                    "\"FormatVersion\" = 1 AND \"KeyEpoch\" >= 1 AND \"ExpectedGeneration\" = 2");
+                    "\"FormatVersion\" = 1 AND \"KeyEpoch\" >= 1 AND \"ExpectedGeneration\" BETWEEN 2 AND 33");
                 table.HasCheckConstraint("CK_V8DeltaAdmissions_Bounds",
                     "\"PlaintextLength\" BETWEEN 0 AND 33554432 AND \"ChunkBytes\" = 1048576 AND \"ReservedCiphertextBytes\" BETWEEN 0 AND 16777680");
                 table.HasCheckConstraint("CK_V8DeltaAdmissions_DigestLength", "length(\"IntentSha256\") = 32");
             });
             row.HasKey(r => new { r.DeploymentId, r.VolumeId, r.FileId, r.SaveId });
-            // The first private differential protocol explicitly allows one generation
-            // from G2 per file, and never recycles its durable operation identity.
+            // Exactly one admission per predecessor generation; operation IDs
+            // are never recycled across the bounded retained history.
             row.HasIndex(r => new { r.DeploymentId, r.VolumeId, r.FileId, r.ExpectedGeneration }).IsUnique();
             row.HasOne(r => r.Volume).WithMany().HasForeignKey(r => new { r.DeploymentId, r.VolumeId })
                 .OnDelete(DeleteBehavior.Restrict);
@@ -61,9 +61,9 @@ public sealed class V8DeltaAdmissionRecord
             row.ToTable("V8DeltaChunks", table =>
             {
                 table.HasCheckConstraint("CK_V8DeltaChunks_Bounds",
-                    "\"Ordinal\" BETWEEN 0 AND 31 AND \"Revision\" BETWEEN 0 AND 1 AND \"CiphertextLength\" BETWEEN 28 AND 1048620 AND length(\"CiphertextSha256\") = 32");
+                    "\"Ordinal\" BETWEEN 0 AND 31 AND \"Revision\" BETWEEN 0 AND 32 AND \"CiphertextLength\" BETWEEN 28 AND 1048620 AND length(\"CiphertextSha256\") = 32");
                 table.HasCheckConstraint("CK_V8DeltaChunks_Origin",
-                    "(\"OriginKind\" = 1 AND \"Revision\" = 0 AND \"OriginSaveId\" <> \"SaveId\") OR (\"OriginKind\" = 2 AND \"OriginSaveId\" = \"SaveId\")");
+                    "(\"OriginKind\" = 1 AND \"Revision\" = 0 AND \"OriginSaveId\" <> \"SaveId\") OR (\"OriginKind\" = 2 AND \"OriginSaveId\" = \"SaveId\") OR (\"OriginKind\" = 3 AND \"OriginSaveId\" <> \"SaveId\")");
             });
             row.HasKey(r => new { r.DeploymentId, r.VolumeId, r.FileId, r.SaveId, r.Ordinal });
             row.HasOne(r => r.Admission).WithMany().HasForeignKey(r => new { r.DeploymentId, r.VolumeId, r.FileId, r.SaveId })
@@ -75,7 +75,8 @@ public sealed class V8DeltaAdmissionRecord
 
 /// <summary>One immutable logical target-generation ordinal, including its
 /// server-derived origin, revision, exact ciphertext length and hash. OriginKind
-/// 1 is an existing committed sequential object, 2 a new differential object.</summary>
+/// 1 is an existing committed sequential object, 2 a new differential object,
+/// 3 a reference to a previously committed differential object.</summary>
 public sealed class V8DeltaChunkRecord
 {
     public Guid DeploymentId { get; set; }
