@@ -1576,6 +1576,8 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                                         if (initialSameMount)
                                         {
                                             await VerifySameMountGeneration(1);
+                                            Assert.Equal(4, RandomAccess.Read(file, check, 15));
+                                            Assert.Equal(editedBytes, check);
                                             RandomAccess.Write(file, nextG2, nextOffset);
                                             Assert.Equal(0, NativeSequentialFsync(file));
                                             await VerifySameMountGeneration(2);
@@ -1623,6 +1625,8 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                                         if (initialSameMount)
                                         {
                                             await VerifySameMountGeneration(1);
+                                            Assert.Equal(4, await projection.ReadAsync(file, check, 15, login.Token));
+                                            Assert.Equal(editedBytes, check);
                                             await projection.WriteAsync(file, nextG2, nextOffset, login.Token);
                                             await projection.FsyncAsync(file, login.Token);
                                             await VerifySameMountGeneration(2);

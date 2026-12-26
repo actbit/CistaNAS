@@ -443,6 +443,8 @@ internal sealed class V8FuseNamedProjection : ILinuxFuseBackend, ILinuxFuseExact
         try
         {
             var active = Get(handle);
+            if (_allowVolumeDifferential && active.Random is not null && active.NewIdentity is not null)
+                active = await RebaseCreatedFileForMutationAsync(handle, ct);
             if (active.Sequential is not null) throw new UnauthorizedAccessException();
             if (active.Random is { } random) return await random.ReadAsync(buffer, offset, ct);
             return await (active.ReadOnly is { } reader ? reader.ReadAsync(offset, buffer, ct).AsTask()
