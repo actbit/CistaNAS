@@ -212,7 +212,16 @@ internal sealed class V8DokanWritableFileSystem : IDokanOperations, IDisposable
         {
             long at = info.WriteToEndOfFile || offset == -1 ? projection.GetOpenFileAttr(id).Length : offset;
             if (at < 0) throw new ArgumentException("Invalid offset.");
-            Await(projection.WriteAsync(id, buffer, at, lifetime));
+            // Dokan can provide larger buffers than the bounded shared page
+            // writer. Slice without an additional plaintext copy or publication.
+            // If any slice fails, Mutate marks the whole handle failed, so later
+            // Cleanup cannot publish a partially applied callback.
+            for (int written = 0; written < buffer.Length;)
+            {
+                int ask = Math.Min(V8FuseRandomWriteSession.PageBytes, buffer.Length - written);
+                Await(projection.WriteAsync(id, buffer.AsMemory(written, ask), checked(at + written), lifetime));
+                written += ask;
+            }
         });
         bytesWritten = status == DokanResult.Success ? buffer.Length : 0;
         return status;
@@ -371,7 +380,13 @@ internal sealed class V8DokanWritableFileSystem : IDokanOperations, IDisposable
     public NtStatus LockFile(string fileName, long offset, long length, IDokanFileInfo info) => DokanResult.NotImplemented;
     public NtStatus UnlockFile(string fileName, long offset, long length, IDokanFileInfo info) => DokanResult.NotImplemented;
     public NtStatus Mounted(string mountPoint, IDokanFileInfo info) => DokanResult.Success;
-    public NtStatus Unmounted(IDokanFileInfo info) => DokanResult.Success;
+    private readonly TaskCompletionSource nativeDetached = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    internal Task NativeDetached => nativeDetached.Task;
+    public NtStatus Unmounted(IDokanFileInfo info)
+    {
+        nativeDetached.TrySetResult();
+        return DokanResult.Success;
+    }
     public void Dispose()
     {
         // Mark closed before disposing. Unmount/logout never publishes a draft.

@@ -346,6 +346,10 @@ public sealed class V8DokanManagedReadOnlyTests
                         o.TimeOut = TimeSpan.FromSeconds(60);
                         o.Version = DokanInstanceBuilder.DOKAN_VERSION;
                     }).Build(fs);
+                    // Register before requesting unmount; registration after
+                    // the driver closed the context can lose the close signal.
+                    var detached = Task.Run(() => instance.WaitForFileSystemClosed(uint.MaxValue));
+                    Console.WriteLine($"V8_DOKAN_NATIVE_FIXTURE_MOUNT {mount}");
                     try
                     {
                         using var wait = new CancellationTokenSource(TimeSpan.FromSeconds(30));
@@ -376,7 +380,14 @@ public sealed class V8DokanManagedReadOnlyTests
                         File.Move(filePath, destination);
                         string temporaryPath = Path.Combine(folderPath, "temp.bin");
                         File.WriteAllBytes(temporaryPath, [0x31, 0x23]);
-                        File.Delete(temporaryPath);
+                        string replacementPath = Path.Combine(folderPath, "replace-target.bin");
+                        File.WriteAllBytes(replacementPath, [0x22]);
+                        File.Move(temporaryPath, replacementPath, overwrite: true);
+                        Assert.False(File.Exists(temporaryPath));
+                        Assert.Equal(new byte[] { 0x31, 0x23 }, File.ReadAllBytes(replacementPath));
+                        Console.WriteLine("V8_DOKAN_NORMAL_NATIVE_ATOMIC_REPLACE_VERIFIED");
+                        File.Delete(replacementPath);
+                        Assert.False(File.Exists(replacementPath));
                         Assert.False(File.Exists(temporaryPath));
                         Assert.False(File.Exists(filePath));
                         Assert.Equal(SHA256.HashData(expected), SHA256.HashData(File.ReadAllBytes(destination)));
@@ -385,8 +396,13 @@ public sealed class V8DokanManagedReadOnlyTests
                     }
                     finally
                     {
-                        dokan.RemoveMountPoint(mount);
-                        Assert.True(await instance.WaitForFileSystemClosedAsync(30_000));
+                        Assert.True(dokan.RemoveMountPoint(mount), "Native unmount request failed.");
+                        await fs.NativeDetached.WaitAsync(TimeSpan.FromSeconds(30));
+                        uint waitResult = await detached.WaitAsync(TimeSpan.FromSeconds(30));
+                        Assert.Equal(0u, waitResult);
+                        using var gone = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+                        while (Directory.Exists(mount)) await Task.Delay(100, gone.Token);
+                        Console.WriteLine("V8_DOKAN_NORMAL_NATIVE_DETACHED");
                     }
                 }
                 else
@@ -447,20 +463,44 @@ public sealed class V8DokanManagedReadOnlyTests
                 Assert.Equal(DokanResult.Success, fs.WriteFile(temp, [0x31, 0x23], out n, 0, temporary));
                 fs.Cleanup(temp, temporary);
                 Assert.False(fs.HasCloseFailure);
-                var remove = new CallbackInfo();
-                Assert.Equal(DokanResult.Success, fs.CreateFile(temp, DokanFileAccess.Delete, FileShare.None,
-                    FileMode.Open, FileOptions.None, FileAttributes.Normal, remove));
-                Assert.Equal(DokanResult.Success, fs.DeleteFile(temp, remove));
-                fs.Cleanup(temp, remove); // caller did not set DeletePending
-                Assert.Equal(DokanResult.Success, fs.GetFileInformation(temp, out _, new CallbackInfo()));
-                var confirmed = new CallbackInfo();
-                Assert.Equal(DokanResult.Success, fs.CreateFile(temp, DokanFileAccess.Delete, FileShare.None,
-                    FileMode.Open, FileOptions.None, FileAttributes.Normal, confirmed));
-                Assert.Equal(DokanResult.Success, fs.DeleteFile(temp, confirmed));
-                confirmed.DeletePending = true;
-                fs.Cleanup(temp, confirmed);
+                // A common editor's atomic temporary-file replacement must
+                // keep the source bytes and retire the exact previous target.
+                string replaceTarget = Path.Combine(nested, "replace-target.bin");
+                var oldTarget = new CallbackInfo();
+                Assert.Equal(DokanResult.Success, fs.CreateFile(replaceTarget, access, FileShare.None,
+                    FileMode.CreateNew, FileOptions.None, FileAttributes.Normal, oldTarget));
+                Assert.Equal(DokanResult.Success, fs.WriteFile(replaceTarget, [0x22], out n, 0, oldTarget));
+                fs.Cleanup(replaceTarget, oldTarget);
                 Assert.False(fs.HasCloseFailure);
+                var replace = new CallbackInfo();
+                Assert.Equal(DokanResult.Success, fs.CreateFile(temp, DokanFileAccess.Delete, FileShare.None,
+                    FileMode.Open, FileOptions.None, FileAttributes.Normal, replace));
+                Assert.Equal(DokanResult.Success, fs.MoveFile(temp, replaceTarget, true, replace));
+                fs.Cleanup(replaceTarget, replace);
                 Assert.Equal(DokanResult.FileNotFound, fs.GetFileInformation(temp, out _, new CallbackInfo()));
+                var replaced = new CallbackInfo();
+                Assert.Equal(DokanResult.Success, fs.CreateFile(replaceTarget, DokanFileAccess.GenericRead, FileShare.Read,
+                    FileMode.Open, FileOptions.None, FileAttributes.Normal, replaced));
+                byte[] replacementBytes = new byte[2];
+                Assert.Equal(DokanResult.Success, fs.ReadFile(replaceTarget, replacementBytes, out int replacedCount, 0, replaced));
+                Assert.Equal(2, replacedCount);
+                Assert.Equal(new byte[] { 0x31, 0x23 }, replacementBytes);
+                fs.Cleanup(replaceTarget, replaced);
+                Console.WriteLine("V8_DOKAN_NORMAL_MANAGED_ATOMIC_REPLACE_VERIFIED");
+                var remove = new CallbackInfo();
+                Assert.Equal(DokanResult.Success, fs.CreateFile(replaceTarget, DokanFileAccess.Delete, FileShare.None,
+                    FileMode.Open, FileOptions.None, FileAttributes.Normal, remove));
+                Assert.Equal(DokanResult.Success, fs.DeleteFile(replaceTarget, remove));
+                fs.Cleanup(replaceTarget, remove); // caller did not set DeletePending
+                Assert.Equal(DokanResult.Success, fs.GetFileInformation(replaceTarget, out _, new CallbackInfo()));
+                var confirmed = new CallbackInfo();
+                Assert.Equal(DokanResult.Success, fs.CreateFile(replaceTarget, DokanFileAccess.Delete, FileShare.None,
+                    FileMode.Open, FileOptions.None, FileAttributes.Normal, confirmed));
+                Assert.Equal(DokanResult.Success, fs.DeleteFile(replaceTarget, confirmed));
+                confirmed.DeletePending = true;
+                fs.Cleanup(replaceTarget, confirmed);
+                Assert.False(fs.HasCloseFailure);
+                Assert.Equal(DokanResult.FileNotFound, fs.GetFileInformation(replaceTarget, out _, new CallbackInfo()));
                 Console.WriteLine($"V8_DOKAN_NORMAL_MANAGED_RANDOM_CREATE_APPEND_RENAME_DELETE_SHA BYTES={bytes} SHA={Convert.ToHexString(SHA256.HashData(observed))}");
                 }
                 fs.Dispose();
@@ -595,7 +635,8 @@ public sealed class V8DokanManagedReadOnlyTests
                 app.MapV8NamespaceFileUnlinks(deployment, drain);
                 app.MapV8NamespaceFileReplacements(deployment, drain);
                 app.MapV8DirectoryMutations(deployment, drain);
-                app.MapNormalResolvedSequentialStreams(deployment, Open, storage, explicitlyEnabled: true, writerDrain: drain);
+                app.MapNormalResolvedSequentialStreams(deployment, Open, storage, explicitlyEnabled: true, writerDrain: drain,
+                    writeLimits: V8NormalLocalWriteServing.SequentialLimits, initialOverlayLimits: V8NormalLocalWriteServing.InitialOverlayLimits);
                 app.MapNormalResolvedDifferentialReplacement(deployment, Open, storage, explicitlyEnabled: true, writerDrain: drain);
             }
             return app;

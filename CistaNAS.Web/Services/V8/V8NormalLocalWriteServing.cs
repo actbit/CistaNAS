@@ -16,6 +16,18 @@ internal sealed class V8NormalLocalWriteServing(V8LocalWriterAdmission.Claim cla
     bool normalHttps, string[] allowedHosts, string certificatePath, string? certificatePassword, LocalStorageProvider storage)
 {
     internal const string OwnerMode = "verified-normal-local-writer-v1";
+    // Explicit bounded reservations for the admitted writer only. A retained
+    // completed draft is still charged; no automatic deletion or quota credit.
+    internal const int RetainedInitialRootLimit = 4;
+    internal static V8SequentialWriteLimits SequentialLimits { get; } = new(
+        V8SequentialSavePreparation.MaxPlainLength,
+        RetainedInitialRootLimit * V8SequentialStagingService.MaxReservedBytesPerVolume,
+        maxStreamedInitialRoots: RetainedInitialRootLimit);
+    internal static V8InitialOverlayWriteLimits InitialOverlayLimits { get; } = new(
+        V8SequentialSavePreparation.MaxPlainLength, 16,
+        RetainedInitialRootLimit * V8InitialOverlayWriteLimits.Charge(V8SequentialSavePreparation.MaxPlainLength, 16),
+        maxDrafts: RetainedInitialRootLimit);
+
     internal Guid DeploymentId => claim.Active.DeploymentId;
     internal V8SequentialWriterDrain Drain => claim.Drain;
     internal int Port => port;
