@@ -55,6 +55,10 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
         => VerifyAsync(second: true, deltaSecond: true);
 
     [Fact]
+    public Task OwnerAndRecipientCannotReadTerminalUnlinkedDifferentialAfterIndependentRestart()
+        => VerifyAsync(second: true, deltaSecond: true, deltaUnlink: true);
+
+    [Fact]
     public Task OwnerAndRecipientReopenRenamedDifferentialAfterIndependentRestart()
         => VerifyAsync(second: true, deltaSecond: true, deltaRename: true);
 
@@ -93,7 +97,7 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
         => Environment.GetEnvironmentVariable("CISTANAS_QA_SEQ_CLI_DLL") is { Length: > 0 }
             ? VerifyAsync(second: false, standaloneCli: true) : Task.CompletedTask;
 
-    private async Task VerifyAsync(bool second, bool drainPublication = false, bool third = false, bool standaloneCli = false, bool randomSecond = false, bool deltaSecond = false, bool deltaAppend = false, bool deltaRename = false)
+    private async Task VerifyAsync(bool second, bool drainPublication = false, bool third = false, bool standaloneCli = false, bool randomSecond = false, bool deltaSecond = false, bool deltaAppend = false, bool deltaRename = false, bool deltaUnlink = false)
     {
         bool native = !drainPublication && !deltaSecond && Environment.GetEnvironmentVariable("CISTANAS_QA_SEQ_KERNEL") == "1";
         const string owner = "named-sequential-owner", receiver = "named-sequential-receiver", filename = "received-large.bin";
@@ -128,6 +132,7 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
             V8NamespaceMutation originalName;
             V8NamespaceMutation? renamedName = null;
             string restoredFilename = filename;
+            byte[]? unlinkedMetadata = null;
             long firstCut = 0, finalCut = 0;
             {
                 await using var server = BuildHttps();
@@ -451,6 +456,26 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                             Assert.Equal(restoredFilename, Assert.Single(finalRenamed.Entries).RelativePath);
                             Console.WriteLine("V8_DELTA_FIRST_ROOT_RENAME_HTTPS_REPLAY_WRITE_AFTER G6 NAME_REVISION=2");
                         }
+                        if (deltaUnlink)
+                        {
+                            var before = Assert.IsType<V8VerifiedNamespace>(await ownerClient.ListVerifiedOwnerNamespaceAsync(
+                                ownerSession, ownerEnrollment.Card, volume, 1, group, login.Token));
+                            var entry = Assert.Single(before.Entries);
+                            Assert.Equal(expected, entry.FileScope);
+                            unlinkedMetadata = entry.VerifiedMetadata!.ToArray();
+                            var proof = V8NamespaceRecords.SealRootUnlink(entry.AuthenticatedName!, expected.ContentGeneration,
+                                Guid.NewGuid(), ownerPin, phrase, ownerEnrollment.Salt, 1);
+                            var keys = (await storage.ListAsync()).OrderBy(k => k, StringComparer.Ordinal).ToArray();
+                            Assert.True(await ownerClient.UnlinkVerifiedOwnerRootFileAsync(ownerSession, proof, login.Token));
+                            Assert.True(await ownerClient.UnlinkVerifiedOwnerRootFileAsync(ownerSession, proof, login.Token));
+                            var after = Assert.IsType<V8VerifiedNamespace>(await ownerClient.ListVerifiedOwnerNamespaceAsync(
+                                ownerSession, ownerEnrollment.Card, volume, 1, group, login.Token));
+                            Assert.Empty(after.Entries);
+                            Assert.Equal(before.CatalogRevision + 1, after.CatalogRevision);
+                            Assert.Equal(keys, (await storage.ListAsync()).OrderBy(k => k, StringComparer.Ordinal));
+                            Assert.Null(await ownerClient.ReadPrivateDifferentialCapabilityAsync(ownerSession, volume, login.Token));
+                            Console.WriteLine("V8_DELTA_TERMINAL_UNLINK_HTTPS_REPLAY G5 HIDDEN=1 NO_OBJECT_DELETION");
+                        }
                         await writerDrain.StopAndDrainAsync(login.Token);
                         var stopped = await Assert.ThrowsAsync<HttpRequestException>(() =>
                             ownerClient.PublishPrivateDifferentialOwnerFileAsync(ownerSession, draft, login.Token));
@@ -501,9 +526,13 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                     var persisted = Assert.IsType<V8VerifiedNamespace>(await ownerClient.ListVerifiedOwnerNamespaceAsync(
                         ownerSession, ownerEnrollment.Card, volume, 1, group, login.Token));
                     finalCut = persisted.CatalogRevision;
-                    var item = Assert.Single(persisted.Entries);
-                    Assert.Equal(deltaSecond ? expected : g3, item.FileScope);
-                    Assert.Equal(renamedName ?? originalName, Assert.IsType<V8AuthenticatedNamespaceRecord>(item.AuthenticatedName).Mutation);
+                    if (deltaUnlink) Assert.Empty(persisted.Entries);
+                    else
+                    {
+                        var item = Assert.Single(persisted.Entries);
+                        Assert.Equal(deltaSecond ? expected : g3, item.FileScope);
+                        Assert.Equal(renamedName ?? originalName, Assert.IsType<V8AuthenticatedNamespaceRecord>(item.AuthenticatedName).Mutation);
+                    }
                     await using var durable = Open();
                     Assert.Equal(deltaSecond ? 1 : 2, await durable.Set<V8SequentialAdmissionRecord>().CountAsync());
                     if (deltaSecond) Assert.Equal(deltaAppend || deltaRename ? 4 : 3, await durable.Set<V8DeltaAdmissionRecord>().CountAsync());
@@ -643,6 +672,38 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                     restoredProbe.DefaultRequestHeaders.Authorization = new("Bearer", await LoginAsync(restarted, owner));
                     using var absent = await restoredProbe.GetAsync(V8PrivateDifferentialHttp.Route + "/baseline/5", login.Token);
                     Assert.Equal(HttpStatusCode.NotFound, absent.StatusCode);
+                }
+                if (deltaUnlink)
+                {
+                    Assert.NotNull(unlinkedMetadata);
+                    using var hiddenOwner = new CistaNasV8SigningIdentityClient(Origin(restarted), await LoginAsync(restarted, owner), TrustLoopback());
+                    var hiddenOwnerScope = hiddenOwner.BindOwnerVolumes(Assert.IsType<V8OwnSigningIdentity>(await hiddenOwner.GetOwnAsync()), deployment, ownerPin);
+                    var hiddenVolume = Assert.IsType<V8OwnOwnerVolume>(await hiddenOwner.ReadOwnOwnerVolumeAsync(hiddenOwnerScope, volume));
+                    using var hiddenGroup = V8OwnerPasswordBootstrap.Open(hiddenVolume.Scope, hiddenVolume.PasswordWrap, volumePass);
+                    byte[] hiddenKey = hiddenGroup.Borrow().ToArray();
+                    try
+                    {
+                        var hidden = Assert.IsType<V8VerifiedNamespace>(await hiddenOwner.ListVerifiedOwnerNamespaceAsync(
+                            hiddenOwnerScope, ownerEnrollment.Card, volume, 1, hiddenKey, login.Token));
+                        Assert.Empty(hidden.Entries);
+                        var missing = await Assert.ThrowsAsync<HttpRequestException>(() => hiddenOwner.OpenVerifiedOwnerPinnedFileAsync(
+                            hiddenOwnerScope, expected, unlinkedMetadata, hiddenKey, login.Token));
+                        Assert.Equal(HttpStatusCode.NotFound, missing.StatusCode);
+                    }
+                    finally { CryptographicOperations.ZeroMemory(hiddenKey); }
+                    using var hiddenReceiver = new CistaNasV8SigningIdentityClient(Origin(restarted), await LoginAsync(restarted, receiver), TrustLoopback());
+                    var hiddenReceiverScope = hiddenReceiver.BindReceiverSlots(Assert.IsType<V8OwnSigningIdentity>(await hiddenReceiver.GetOwnAsync()), deployment, recipientPin);
+                    var registration = Assert.IsType<V8ReceiverSlotRegistration>(await hiddenReceiver.ReadReceiverSlotAsync(hiddenReceiverScope, slot));
+                    var key = Assert.IsType<CistaNasV8SigningIdentityClient.V8ReceivedKey>(
+                        await hiddenReceiver.ReadReceivedKeyAsync(hiddenReceiverScope, expectedKey, registration, ownerPin));
+                    var hiddenShare = Assert.IsType<V8VerifiedNamespace>(await hiddenReceiver.ListVerifiedReceiverNamespaceAsync(
+                        hiddenReceiverScope, key, slotPass, login.Token));
+                    Assert.Empty(hiddenShare.Entries);
+                    var missingShare = await Assert.ThrowsAsync<HttpRequestException>(() => hiddenReceiver.OpenRecipientPinnedFileAsync(
+                        hiddenReceiverScope, key, expected, unlinkedMetadata, slotPass, login.Token));
+                    Assert.Equal(HttpStatusCode.NotFound, missingShare.StatusCode);
+                    Console.WriteLine("V8_DELTA_TERMINAL_UNLINK_INDEPENDENT_RESTORE OWNER_HIDDEN=1 RECEIVER_HIDDEN=1 PINNED_DENIED=2");
+                    return;
                 }
                 // Neither prior writer client nor private writer routes exist here.
                 using (var count = new CountOrdinaryOwnerBodyGets(TrustLoopback()))

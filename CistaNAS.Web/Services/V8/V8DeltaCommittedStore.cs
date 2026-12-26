@@ -393,7 +393,8 @@ internal sealed class V8DeltaCommittedStore(AppDbContext db, IStorageProvider st
     // Called only in the already authorized current snapshot, or by the offline
     // signed paired verifier at an independently established stopped cut.
     internal static async Task<V8DeltaCommitted?> ValidateCommittedAsync(AppDbContext db,
-        V8FileDescriptorRecord? row, V8PinnedReadScope expected, V8SlotSignerPin pin, CancellationToken ct)
+        V8FileDescriptorRecord? row, V8PinnedReadScope expected, V8SlotSignerPin pin, CancellationToken ct,
+        bool allowTerminalUnlinkedForPair = false)
     {
         if (row is null || expected.ContentGeneration is < 3 or > V8DeltaSavePreparation.MaxGeneration
             || row.DeploymentId != expected.File.DeploymentId || row.VolumeId != expected.File.VolumeId
@@ -406,7 +407,8 @@ internal sealed class V8DeltaCommittedStore(AppDbContext db, IStorageProvider st
         var file = expected.File;
         var card = await V8SequentialNamedLineage.ReadOwnerCardAsync(db, file.DeploymentId, pin.UserId, ct);
         if (card is null || !V8ContactIdentity.TryConfirmPin(card, file.DeploymentId, pin.UserId, pin.Fingerprint, out _)
-            || await V8SequentialNamedLineage.VerifyInitialAsync(db, file, initial, card, ct, allowFirstRenameAtGeneration: generation) is null
+            || await V8SequentialNamedLineage.VerifyInitialAsync(db, file, initial, card, ct, allowFirstRenameAtGeneration: generation,
+                allowTerminalUnlinkAtGeneration: allowTerminalUnlinkedForPair ? generation : null) is null
             || !await V8SequentialNamedLineage.VerifyRetainedThroughAsync(db, file, initial, pin.UserId, 2, ct))
             return null;
         // Reconstruct and verify each committed step, not merely the last
