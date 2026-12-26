@@ -32,7 +32,7 @@ internal sealed partial class V8DeltaCommittedStore
             var existing = await Overlay(file).AsNoTracking().SingleOrDefaultAsync(r => r.CandidateId == c.CandidateId, ct);
             if (existing is not null)
             {
-                if (!MatchesOverlay(existing, declaration, DraftPin) || existing.Completed)
+                if (!MatchesOverlay(existing, declaration, DraftPin) || existing.Completed || existing.AbandonedCatalogRevision != null)
                     throw new InvalidDataException("The overlay candidate already binds different bytes or scope.");
             }
             else
@@ -96,7 +96,7 @@ internal sealed partial class V8DeltaCommittedStore
             _ = await RequireCurrentBaselineAsync(c.Target, c.BaselineSaveId, null, ct);
             await RequireExactOverlayAsync(c.Target, c.BaselineSaveId, c.SaveId, ct);
             var row = await Overlay(c.Target.File).AsNoTracking().SingleOrDefaultAsync(r => r.CandidateId == c.CandidateId, ct);
-            if (row is null || row.Completed || !MatchesOverlay(row, declaration, DraftPin))
+            if (row is null || row.Completed || row.AbandonedCatalogRevision != null || !MatchesOverlay(row, declaration, DraftPin))
                 throw new InvalidDataException("The exact pending overlay candidate is not available.");
             return true;
         }, ct);
@@ -107,13 +107,16 @@ internal sealed partial class V8DeltaCommittedStore
         => V8EncryptedObjectStaging.ReadVerifiedChunkAsync(storage, OverlayKey(d.Coordinate),
             new(d.Coordinate.Ordinal, V8DeltaOverlayPage.CiphertextBytes, Convert.FromHexString(d.CiphertextSha256)), ct);
 
-    private static string OverlayKey(V8DeltaOverlayCoordinate c)
+    internal static string OverlayKey(V8DeltaOverlayCoordinate c)
     {
         var f = c.Target.File;
         return FormattableString.Invariant($"v8/delta-overlay/{f.DeploymentId:N}/{f.VolumeId:N}/{f.FileId:N}/{f.KeyEpoch}/{c.SaveId:N}/{c.CandidateId:N}");
     }
 
     internal static IQueryable<V8DeltaOverlayPageRecord> PendingOverlay(AppDbContext db, V8FileDekContext f)
+        => db.Set<V8DeltaOverlayPageRecord>().Where(r => r.DeploymentId == f.DeploymentId && r.VolumeId == f.VolumeId
+            && r.FileId == f.FileId && !r.Completed && r.AbandonedCatalogRevision == null);
+    internal static IQueryable<V8DeltaOverlayPageRecord> UncompletedOverlay(AppDbContext db, V8FileDekContext f)
         => db.Set<V8DeltaOverlayPageRecord>().Where(r => r.DeploymentId == f.DeploymentId && r.VolumeId == f.VolumeId
             && r.FileId == f.FileId && !r.Completed);
     private IQueryable<V8DeltaOverlayPageRecord> PendingOverlay(V8FileDekContext f) => PendingOverlay(DraftDb, f);
@@ -123,6 +126,8 @@ internal sealed partial class V8DeltaCommittedStore
 
     private async Task<bool> RequireExactOverlayAsync(V8PinnedReadScope target, Guid baseline, Guid save, CancellationToken ct)
     {
+        if (await Overlay(target.File).AnyAsync(r => r.SaveId == save && r.AbandonedCatalogRevision != null, ct))
+            throw new InvalidDataException("The overlay save has a retained terminal abandonment marker.");
         var pending = await PendingOverlay(target.File).AsNoTracking().Take(V8DeltaOverlayPage.MaxRetainedCandidates + 1).ToArrayAsync(ct);
         if (pending.Length > V8DeltaOverlayPage.MaxRetainedCandidates || pending.Any(row =>
                 row.ExpectedGeneration != target.ContentGeneration - 1 || row.KeyEpoch != target.File.KeyEpoch

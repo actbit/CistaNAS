@@ -658,6 +658,17 @@ namespace CistaNAS.Web.Migrations.Sqlite.Migrations
                     b.Property<Guid>("CandidateId")
                         .HasColumnType("TEXT");
 
+                    b.Property<long?>("AbandonedCatalogRevision")
+                        .HasColumnType("INTEGER");
+
+                    b.Property<byte[]>("AbandonedInventorySha256")
+                        .HasMaxLength(32)
+                        .HasColumnType("BLOB");
+
+                    b.Property<byte[]>("AbandonedReferenceSetSha256")
+                        .HasMaxLength(32)
+                        .HasColumnType("BLOB");
+
                     b.Property<Guid>("BaselineSaveId")
                         .HasColumnType("TEXT");
 
@@ -706,6 +717,8 @@ namespace CistaNAS.Web.Migrations.Sqlite.Migrations
                             t.HasCheckConstraint("CK_V8DeltaOverlayPages_Binding", "length(\"CiphertextSha256\") = 32 AND length(\"OwnerFingerprint\") = 64 AND \"SaveId\" <> \"BaselineSaveId\" AND \"CandidateId\" <> \"SaveId\" AND \"CandidateId\" <> \"BaselineSaveId\"");
 
                             t.HasCheckConstraint("CK_V8DeltaOverlayPages_Geometry", "\"FormatVersion\" = 1 AND \"KeyEpoch\" >= 1 AND \"ExpectedGeneration\" BETWEEN 2 AND 33 AND \"Ordinal\" BETWEEN 0 AND 65535 AND \"CiphertextLength\" = 1048604");
+
+                            t.HasCheckConstraint("CK_V8DeltaOverlayPages_Terminal", "(\"AbandonedCatalogRevision\" IS NULL AND \"AbandonedInventorySha256\" IS NULL AND \"AbandonedReferenceSetSha256\" IS NULL)\nOR (NOT \"Completed\" AND \"AbandonedCatalogRevision\" IS NOT NULL AND \"AbandonedCatalogRevision\" >= \"ExpectedGeneration\"\n    AND \"AbandonedInventorySha256\" IS NOT NULL AND length(\"AbandonedInventorySha256\") = 32\n    AND \"AbandonedReferenceSetSha256\" IS NOT NULL AND length(\"AbandonedReferenceSetSha256\") = 32)");
                         });
                 });
 
