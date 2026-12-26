@@ -22,7 +22,7 @@ internal sealed class V8FuseVerifiedOwnerMount(
         E2eeFusePlatform platform = E2eeFusePlatform.LinuxFuse3, V8PinnedReadScope? knownLengthTarget = null,
         Func<Guid>? allocateKnownLengthOperation = null, bool allowBoundedRandomReplacement = false,
         bool allowPrivateDifferentialReplacement = false, bool allowVolumeDifferentialReplacement = false,
-        bool allowNestedFileCreate = false, bool allowNestedMkdir = false, bool allowFileMove = false)
+        bool allowNestedFileCreate = false, bool allowNestedMkdir = false, bool allowFileMove = false, bool allowFileUnlink = false)
     {
         bool supported = platform == E2eeFusePlatform.LinuxFuse3 && OperatingSystem.IsLinux()
             || platform == E2eeFusePlatform.MacFuse && OperatingSystem.IsMacOS() && readOnly;
@@ -48,7 +48,7 @@ internal sealed class V8FuseVerifiedOwnerMount(
         using var starting = CancellationTokenSource.CreateLinkedTokenSource(ct, loginLifetime);
         starting.Token.ThrowIfCancellationRequested();
         if (readOnly && (allowRootCreate || allowRootMkdir || allowRootRenameWithoutReplacement || allowRootUnlink
-            || allowRootChildCreate || allowRootChildMkdir || allowDeeperFileCreate || allowNestedFileCreate || allowNestedMkdir || allowFileMove))
+            || allowRootChildCreate || allowRootChildMkdir || allowDeeperFileCreate || allowNestedFileCreate || allowNestedMkdir || allowFileMove || allowFileUnlink))
             throw new ArgumentException("A read-only mount cannot enable write capabilities.");
         if (allowVolumeDifferentialReplacement && !await client.IsPrivateVolumeDifferentialAvailableAsync(owner, volume.Scope.VolumeId, starting.Token))
             throw new NotSupportedException("The explicitly configured private volume differential writer is unavailable.");
@@ -66,6 +66,8 @@ internal sealed class V8FuseVerifiedOwnerMount(
             throw new NotSupportedException("The V8 nested directory capability is unavailable.");
         if (allowFileMove && !await client.IsOwnerFileMoveAvailableAsync(owner, starting.Token))
             throw new NotSupportedException("The V8 file move capability is unavailable.");
+        if (allowFileUnlink && !await client.IsOwnerFileUnlinkAvailableAsync(owner, starting.Token))
+            throw new NotSupportedException("The V8 file unlink capability is unavailable.");
         byte[] password = await readOwnedVolumePassword(starting.Token);
         byte[] group;
         try
@@ -113,7 +115,8 @@ internal sealed class V8FuseVerifiedOwnerMount(
                 allowVerifiedEmptyNamespace: snapshot.Entries.Count == 0,
                 createNested: allowNestedFileCreate ? CreateNestedAsync : null,
                 mkdirNested: allowNestedMkdir ? MkdirNestedAsync : null,
-                moveFile: allowFileMove ? MoveFileAsync : null), group, logout);
+                moveFile: allowFileMove ? MoveFileAsync : null,
+                unlinkFile: allowFileUnlink ? UnlinkFileAsync : null), group, logout);
 
             async Task<V8VerifiedNamespace> RequireSnapshot(long minimum, CancellationToken token)
                 => await client.ListVerifiedOwnerNamespaceAsync(owner, pinnedOwner, scope.VolumeId, scope.KeyEpoch,
@@ -125,14 +128,21 @@ internal sealed class V8FuseVerifiedOwnerMount(
                 => client.OpenVerifiedOwnerPinnedFileAsync(owner, entry.FileScope!, entry.VerifiedMetadata!,
                     group, loginLifetime, token, allowAuthenticatedRamCache);
 
-            async Task UnlinkRootAsync(V8FuseNamedProjection.Binding binding, CancellationToken token)
+            Task UnlinkRootAsync(V8FuseNamedProjection.Binding binding, CancellationToken token)
+                => UnlinkFileCoreAsync(binding, token, general: false);
+
+            Task UnlinkFileAsync(V8FuseNamedProjection.Binding binding, CancellationToken token)
+                => UnlinkFileCoreAsync(binding, token, general: true);
+
+            async Task UnlinkFileCoreAsync(V8FuseNamedProjection.Binding binding, CancellationToken token, bool general)
             {
                 var latest = await RequireSnapshot(Volatile.Read(ref minimumRevision), token);
                 Interlocked.Exchange(ref minimumRevision, latest.CatalogRevision);
                 var entry = latest.Entries.SingleOrDefault(e => e.FileScope?.File == binding.MinimumScope.File
                     && e.RelativePath == binding.Path);
                 if (entry?.FileScope is not { } current || current.ContentGeneration < binding.MinimumScope.ContentGeneration
-                    || entry.AuthenticatedName is not { Mutation: { NodeRevision: 1 or 2, ParentNodeId: null } } old)
+                    || entry.AuthenticatedName is not { Mutation: { } m } old
+                    || !general && (m.ParentNodeId is not null || m.NodeRevision is not (1 or 2)))
                     throw new E2eeConflictException("The authenticated root name changed.");
                 byte[] communication = await readOwnedCommunicationPassword(token);
                 V8RootFileUnlinkProof proof;
@@ -140,11 +150,16 @@ internal sealed class V8FuseVerifiedOwnerMount(
                 {
                     loginLifetime.ThrowIfCancellationRequested();
                     token.ThrowIfCancellationRequested();
-                    proof = V8NamespaceRecords.SealRootUnlink(old, current.ContentGeneration, Guid.NewGuid(),
-                        owner.Pin, communication, owner.SigningSalt, owner.SigningDerivationVersion);
+                    Guid operation = Guid.NewGuid();
+                    proof = general
+                        ? V8NamespaceRecords.SealFileUnlink(old, current.ContentGeneration, operation,
+                            owner.Pin, communication, owner.SigningSalt, owner.SigningDerivationVersion)
+                        : V8NamespaceRecords.SealRootUnlink(old, current.ContentGeneration, operation,
+                            owner.Pin, communication, owner.SigningSalt, owner.SigningDerivationVersion);
                 }
                 finally { CryptographicOperations.ZeroMemory(communication); }
-                if (!await client.UnlinkVerifiedOwnerRootFileAsync(owner, proof, loginLifetime, token))
+                if (!(general ? await client.UnlinkVerifiedOwnerFileAsync(owner, proof, loginLifetime, token)
+                    : await client.UnlinkVerifiedOwnerRootFileAsync(owner, proof, loginLifetime, token)))
                     throw new E2eeConflictException("The authenticated V8 root unlink conflicted.");
                 paths.TryRemove(current.File.FileId, out _);
                 cache.TryRemove(current.File.FileId, out _);

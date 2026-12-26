@@ -116,6 +116,10 @@ public sealed class V8SequentialCommittedStoreTests
     [V8SequentialCommittedSeaweedFact] public Task PostgreSqlSeaweedRepeatedFileMovesRestore() =>
         VerifyAsync(true, named: true, seaweed: true, hierarchy: true, hierarchyMoves: true);
 
+    [Fact] public Task SqliteNestedFileUnlinksRestore() => VerifyAsync(false, named: true, hierarchy: true, hierarchyMoves: true, hierarchyUnlinks: true);
+    [V8SequentialCommittedSeaweedFact] public Task PostgreSqlSeaweedNestedFileUnlinksRestore() =>
+        VerifyAsync(true, named: true, seaweed: true, hierarchy: true, hierarchyMoves: true, hierarchyUnlinks: true);
+
     [Fact] public Task SqliteFourInitialNamedRootsRestore() => VerifyAsync(false, named: true, multiDifferential: true, manyRoots: true);
     [V8SequentialCommittedSeaweedFact] public Task PostgreSqlSeaweedFourInitialNamedRootsRestore() =>
         VerifyAsync(true, named: true, seaweed: true, multiDifferential: true, manyRoots: true);
@@ -128,10 +132,10 @@ public sealed class V8SequentialCommittedStoreTests
     [V8SequentialCommittedSeaweedFact] public Task PostgreSqlSeaweedNamedDifferentialReferencesAndAtomicRestore() =>
         VerifyAsync(true, named: true, seaweed: true, differential: true);
 
-    private static async Task VerifyAsync(bool pg, bool named = false, bool seaweed = false, bool differential = false, bool largeSequential = false, bool largeDifferential = false, bool overlay = false, bool abandonOverlay = false, bool abandonDraft = false, bool abandonAdmission = false, bool expandedChanged = false, bool multiDifferential = false, bool manyRoots = false, bool hierarchy = false, bool hierarchyMoves = false)
+    private static async Task VerifyAsync(bool pg, bool named = false, bool seaweed = false, bool differential = false, bool largeSequential = false, bool largeDifferential = false, bool overlay = false, bool abandonOverlay = false, bool abandonDraft = false, bool abandonAdmission = false, bool expandedChanged = false, bool multiDifferential = false, bool manyRoots = false, bool hierarchy = false, bool hierarchyMoves = false, bool hierarchyUnlinks = false)
     {
         const string owner = "qa-sequential-store-owner";
-        string fixtureDb = hierarchyMoves ? "sequential_store_file_moves" : hierarchy ? "sequential_store_nested_hierarchy" : manyRoots ? "sequential_store_many_roots" : multiDifferential ? "sequential_store_multi_delta" : expandedChanged ? "sequential_store_expanded_changed" : abandonAdmission ? "sequential_store_abandon_admission" : abandonDraft ? "sequential_store_abandon_draft" : abandonOverlay ? "sequential_store_abandon_overlay" : overlay ? "sequential_store_fixture_overlay" : largeDifferential ? "sequential_store_fixture_delta_large" : largeSequential ? "sequential_store_fixture_large" : "sequential_store_fixture";
+        string fixtureDb = hierarchyUnlinks ? "sequential_store_file_unlinks" : hierarchyMoves ? "sequential_store_file_moves" : hierarchy ? "sequential_store_nested_hierarchy" : manyRoots ? "sequential_store_many_roots" : multiDifferential ? "sequential_store_multi_delta" : expandedChanged ? "sequential_store_expanded_changed" : abandonAdmission ? "sequential_store_abandon_admission" : abandonDraft ? "sequential_store_abandon_draft" : abandonOverlay ? "sequential_store_abandon_overlay" : overlay ? "sequential_store_fixture_overlay" : largeDifferential ? "sequential_store_fixture_delta_large" : largeSequential ? "sequential_store_fixture_large" : "sequential_store_fixture";
         var limits = largeSequential ? new V8SequentialWriteLimits(128L * 1024 * 1024, 160L * 1024 * 1024) : null;
         var backupBudget = largeSequential ? new V8PairVerificationBudget(128L * 1024 * 1024, TimeSpan.FromMinutes(5)) : null;
         var root = Directory.CreateTempSubdirectory("qa-v8-sequential-commit-");
@@ -344,6 +348,69 @@ public sealed class V8SequentialCommittedStoreTests
                     Assert.Equal(prepared.Intent.Target, await service.StageAndPublishAsync(prepared, login.Token));
                 }
                 if (hierarchyMoves) await MoveNested(dirs[14], "leaf.bin", 3);
+                if (hierarchyUnlinks)
+                {
+                    var g1 = new V8FileDekContext(scope.DeploymentId, scope.VolumeId, Guid.NewGuid(), 1);
+                    const string leaf = "terminal-g1.bin";
+                    await using (var db = Open())
+                        await PublishOldAsync(db, g1, leaf, dirs[14], V8AtomicNamedCreate.AnyParentDepth);
+                    async Task Unlink(V8PinnedReadScope target)
+                    {
+                        await using var db = Open();
+                        var row = await db.Set<V8NamespaceNodeRecord>().AsNoTracking().SingleAsync(r => r.FileId == target.File.FileId);
+                        var current = V8AtomicNamedCreate.Unpack(row, owner)!;
+                        var proof = V8NamespaceRecords.SealFileUnlink(current, target.ContentGeneration, Guid.NewGuid(),
+                            pin, communication, enrollment.Salt, 1);
+                        var store = new V8RootFileUnlinkStore(db);
+                        Assert.Equal(V8DescriptorWriteResult.Invalid, await store.UnlinkAsync(owner, proof));
+                        Assert.Equal(V8DescriptorWriteResult.Written, await store.UnlinkFileAsync(owner, proof));
+                        db.ChangeTracker.Clear();
+                        Assert.Equal(V8DescriptorWriteResult.AlreadyWritten, await store.UnlinkFileAsync(owner, proof));
+                    }
+                    await Unlink(new(g1, 1));
+                    await Unlink(request.Target);
+                    await Unlink(prepared.Intent.Target);
+                    var recreation = new V8FileDekContext(scope.DeploymentId, scope.VolumeId, Guid.NewGuid(), 1);
+                    await using (var db = Open())
+                        await PublishOldAsync(db, recreation, leaf, dirs[14], V8AtomicNamedCreate.AnyParentDepth);
+                    await RestoreCopyAsync("nested_unlinked_tree");
+                    await using var removedDb = Open(phase: "nested_unlinked_tree");
+                    var retainedObjects = new LocalStorageProvider(Path.Combine(root.FullName, "nested-unlinked-tree-objects"), enableImmutableCreate: true);
+                    var cut = new V8ExpectedSnapshot(scope.DeploymentId, scope.VolumeId, 1, 29);
+                    var removedReport = await V8PairedSnapshotVerifier.CopyVerifiedSignedNamespaceAsync(removedDb, storage, retainedObjects, cut, pin, login.Token);
+                    Assert.Equal(removedReport, await V8PairedSnapshotVerifier.VerifySignedNamespaceAsync(removedDb, retainedObjects, cut, pin, login.Token));
+                    var live = Assert.IsType<V8NamespaceSnapshot>(await new V8NamespaceReadService(removedDb, retainedObjects)
+                        .ListAsync(scope.DeploymentId, scope.VolumeId, 1, owner, null, login.Token));
+                    var projected = V8NamespaceProjection.Open(live, scope.DeploymentId, scope.VolumeId, 1, pin, enrollment.Card, group);
+                    Assert.Equal(recreation, Assert.Single(projected.Entries.Where(e => e.FileScope is not null)).FileScope!.File);
+                    Assert.Equal(3, await removedDb.Set<V8NamespaceFileTombstoneRecord>().CountAsync());
+                    Assert.Equal(4, await removedDb.Set<V8FileDescriptorRecord>().CountAsync());
+                    Assert.Null(await new V8FileDescriptorStore(removedDb).ReadCommittedOwnAsync(g1, owner, 1, login.Token));
+                    Assert.Null(await new V8SequentialCommittedReadService(removedDb).DescribeNamedOwnAsync(request.Target, pin));
+                    Assert.Null(await new V8DeltaCommittedStore(removedDb, retainedObjects, pin).DescribeOwnAsync(prepared.Intent.Target));
+                    // Offline verifier only, on this synthetic independent pair:
+                    // the hidden descriptor/object reference set is still intact.
+                    var descriptor = await removedDb.Set<V8FileDescriptorRecord>().AsNoTracking().SingleAsync(r => r.FileId == nestedFile.FileId);
+                    var terminalDelta = Assert.IsType<V8DeltaCommitted>(await V8DeltaCommittedStore.ValidateCommittedAsync(
+                        removedDb, descriptor, prepared.Intent.Target, pin, login.Token, allowTerminalUnlinkedForPair: true));
+                    var terminalLayout = V8ReadManifestCommitment.OpenVerifiedLayout(terminalDelta.Intent.Target, terminalDelta.Intent.EncryptedMetadata,
+                        terminalDelta.Intent.Dek, group, terminalDelta.Intent.Chunks.Select(c =>
+                            new V8PinnedChunkMetadata(c.Ordinal, c.Revision, c.CiphertextSha256)).ToArray());
+                    byte[] retainedHash = await ReadShaAsync(terminalLayout, i => terminalDelta.Objects[i].Key, retainedObjects);
+                    Assert.Equal(SHA256.HashData(nestedBytes), retainedHash);
+                    Console.WriteLine($"V8_UNLINK_{(seaweed ? "PG_SEAWEED" : "SQLITE")}_TERMINAL_RETAINED_SHA {Convert.ToHexString(retainedHash)} BYTES={nestedBytes.Length} G3");
+                    // A prior valid name with an exact different path cannot be
+                    // substituted into a terminal proof; its signature binds the frame.
+                    var tombstone = await removedDb.Set<V8NamespaceFileTombstoneRecord>().AsNoTracking().SingleAsync(t => t.FileId == nestedFile.FileId);
+                    var initialFrame = await removedDb.Set<V8NamespaceRenameReceiptRecord>().AsNoTracking()
+                        .SingleAsync(r => r.NodeId == tombstone.NodeId && r.NodeRevision == 2);
+                    await removedDb.Set<V8NamespaceFileTombstoneRecord>().Where(t => t.FileId == nestedFile.FileId)
+                        .ExecuteUpdateAsync(u => u.SetProperty(t => t.PreviousAuthenticatedName, initialFrame.PreviousAuthenticatedName));
+                    await Assert.ThrowsAsync<InvalidDataException>(() => V8PairedSnapshotVerifier.VerifySignedNamespaceAsync(
+                        removedDb, retainedObjects, cut, pin, login.Token));
+                    Console.WriteLine("V8_UNLINK_G1_G2_G3_HIDDEN_RECREATED_SUBSTITUTED_FRAME_DENIED");
+                    return;
+                }
                 await RestoreCopyAsync("nested_tree");
                 await using var treeDb = Open(phase: "nested_tree");
                 var treeObjects = new LocalStorageProvider(Path.Combine(root.FullName, "nested-tree-objects"), enableImmutableCreate: true);

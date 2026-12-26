@@ -323,12 +323,9 @@ internal static class V8PairedSnapshotVerifier
                         || tombstone.ObservedContentGeneration != file.Generation)
                         throw new SnapshotRejection("V8 differential snapshot lacks its exact terminal unlink proof.");
                     renames.TryGetValue(tombstone.NodeId, out var terminalHistory);
-                    if (terminalHistory is { Length: > 1 })
-                        throw new SnapshotRejection("Unsupported general unlink history.");
-                    var terminalRename = terminalHistory?.SingleOrDefault();
-                    if (V8RootUnlinkVisibility.VerifyOriginal(tombstone, card, terminalRename) is null)
+                    if (V8RootUnlinkVisibility.VerifyOriginal(tombstone, card, terminalHistory ?? [], out _) is null)
                         throw new SnapshotRejection("V8 differential snapshot terminal rename/unlink lineage is invalid.");
-                    if (terminalRename is not null) renames.Remove(tombstone.NodeId);
+                    if (terminalHistory is not null) renames.Remove(tombstone.NodeId);
                 }
                 else
                 {
@@ -356,12 +353,24 @@ internal static class V8PairedSnapshotVerifier
                 // Only the independently pinned signed verifier understands this exact marker.
                 // No reinterpretation as legacy metadata and no skipping missing object references.
                 bool named = V8SequentialMarker.IsNamed(file.ObjectManifest);
-                if (pinnedOwner is null || card is null || named != names.ContainsKey(file.FileId) || removed.ContainsKey(file.FileId)
+                bool terminalSequential = removed.ContainsKey(file.FileId);
+                if (pinnedOwner is null || card is null || named != (names.ContainsKey(file.FileId) || terminalSequential)
+                    || terminalSequential && names.ContainsKey(file.FileId)
                     || !generations.TryGetValue((file.FileId, file.Generation), out var sequentialReceipt)
                     || await V8SequentialCommittedReadService.ValidateCommittedAsync(db, file, sequentialReceipt,
-                        new(scope, file.Generation), pinnedOwner, card, ct, allowNamed: named) is not { } sequential)
+                        new(scope, file.Generation), pinnedOwner, card, ct, allowNamed: named, allowTerminalUnlink: terminalSequential) is not { } sequential)
                     throw new SnapshotRejection("V8 sequential descriptor does not match its committed ready receipt.");
-                if (named)
+                if (terminalSequential)
+                {
+                    var tombstone = removed[file.FileId];
+                    renames.TryGetValue(tombstone.NodeId, out var terminalHistory);
+                    if (tombstone.ObservedContentGeneration != file.Generation
+                        || V8RootUnlinkVisibility.VerifyOriginal(tombstone, card, terminalHistory ?? [], out bool general) is null || !general)
+                        throw new SnapshotRejection("V8 sequential snapshot terminal unlink lacks the exact general signature.");
+                    if (terminalHistory is not null) renames.Remove(tombstone.NodeId);
+                    removed.Remove(file.FileId);
+                }
+                else if (named)
                 {
                     var currentName = names[file.FileId];
                     if (currentName.Mutation.NodeRevision > 1)
@@ -420,11 +429,13 @@ internal static class V8PairedSnapshotVerifier
                     V8AuthenticatedNamespaceRecord name;
                     if (removed.Remove(file.FileId, out var tombstone))
                     {
+                        renames.TryGetValue(tombstone.NodeId, out var terminalHistory);
                         if (names.ContainsKey(file.FileId) || card is null
                             || tombstone.ObservedContentGeneration != file.Generation
-                            || renames.ContainsKey(tombstone.NodeId)
-                            || V8RootUnlinkVisibility.Verify(tombstone, card) is not { Mutation.NodeRevision: 1 } removedName)
+                            || V8RootUnlinkVisibility.VerifyOriginal(tombstone, card, terminalHistory ?? [], out bool general) is not { } removedName
+                            || !general && terminalHistory is not null)
                             throw new SnapshotRejection("V8 snapshot terminal file lacks authenticated unlink history.");
+                        if (terminalHistory is not null) renames.Remove(tombstone.NodeId);
                         name = removedName;
                     }
                     else

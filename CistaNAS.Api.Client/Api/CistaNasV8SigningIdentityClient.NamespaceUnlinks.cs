@@ -7,12 +7,40 @@ namespace CistaNAS.Client.Api;
 
 public sealed partial class CistaNasV8SigningIdentityClient
 {
-    internal async Task<bool> UnlinkVerifiedOwnerRootFileAsync(V8OwnerVolumesSession login,
+    internal Task<bool> UnlinkVerifiedOwnerRootFileAsync(V8OwnerVolumesSession login,
         V8RootFileUnlinkProof proof, CancellationToken loginLifetime, CancellationToken ct = default)
+        => UnlinkVerifiedOwnerFileCoreAsync(login, proof, loginLifetime, general: false, ct);
+
+    internal Task<bool> UnlinkVerifiedOwnerFileAsync(V8OwnerVolumesSession login,
+        V8RootFileUnlinkProof proof, CancellationToken loginLifetime, CancellationToken ct = default)
+        => UnlinkVerifiedOwnerFileCoreAsync(login, proof, loginLifetime, general: true, ct);
+
+    internal async Task<bool> IsOwnerFileUnlinkAvailableAsync(V8OwnerVolumesSession login, CancellationToken ct)
+    {
+        RequireOwnerVolumesSession(login);
+        using var deadline = ReceiverDeadline(ct);
+        using var request = CreateRequest(HttpMethod.Head, OwnerVolumesPath + "file-unlink-capability");
+        using var response = await _http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, deadline.Token);
+        if (response.StatusCode == HttpStatusCode.NotFound || response.StatusCode == HttpStatusCode.MethodNotAllowed
+            || response.StatusCode == HttpStatusCode.OK && response.Content.Headers.ContentType?.MediaType == "text/html")
+            return false;
+        if (response.StatusCode == HttpStatusCode.ServiceUnavailable)
+            throw new InvalidOperationException("The V8 unlink writer is stopped.");
+        if (response.StatusCode != HttpStatusCode.NoContent || response.Headers.CacheControl?.NoStore != true
+            || !response.Headers.TryGetValues("X-CistaNAS-V8-Unlink-Capability", out var capabilities)
+            || !capabilities.SequenceEqual(new[] { "owner-file-unlink-v2" }))
+            throw new InvalidDataException("The V8 unlink capability was not confirmed.");
+        return true;
+    }
+
+    private async Task<bool> UnlinkVerifiedOwnerFileCoreAsync(V8OwnerVolumesSession login,
+        V8RootFileUnlinkProof proof, CancellationToken loginLifetime, bool general, CancellationToken ct)
     {
         RequireOwnerVolumesSession(login);
         if (!loginLifetime.CanBeCanceled
-            || proof is not { PreviousName: { Mutation: { ParentNodeId: null, NodeRevision: 1 or 2 } m } previous }
+            || proof is not { PreviousName: { Mutation: { } m } previous }
+            || !general && (m.ParentNodeId is not null || m.NodeRevision is not (1 or 2))
+            || general && m.NodeRevision < 1
             || m.DeploymentId != login.DeploymentId || m.VolumeId == Guid.Empty || m.KeyEpoch < 1 || m.FileId is null
             || proof.OperationId == Guid.Empty || proof.ObservedContentGeneration < m.ContentGeneration || previous.OwnerId != login.OwnerId)
             throw new ArgumentException("An exact locally signed root unlink and live login are required.");
@@ -24,7 +52,7 @@ public sealed partial class CistaNasV8SigningIdentityClient
         {
             deadline.Token.ThrowIfCancellationRequested();
             using var request = CreateRequest(HttpMethod.Post, FormattableString.Invariant(
-                $"{OwnerVolumesPath}{m.VolumeId:D}/namespace/root-unlinks?epoch={m.KeyEpoch}"));
+                $"{OwnerVolumesPath}{m.VolumeId:D}/namespace/{(general ? "file-unlinks" : "root-unlinks")}?epoch={m.KeyEpoch}"));
             request.Content = new ByteArrayContent(frozen);
             request.Content.Headers.ContentType = new MediaTypeHeaderValue("application/json");
             HttpResponseMessage response;
