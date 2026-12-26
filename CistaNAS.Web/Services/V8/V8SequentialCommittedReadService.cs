@@ -136,6 +136,9 @@ internal sealed class V8SequentialCommittedReadService(AppDbContext db)
         // The current G2 marker irrevocably declares its streamed initial
         // lineage. Missing or stripped prior rows cannot turn it into legacy G2.
         if (expected.ContentGeneration == 2 && continuation != await V8RetainedInitialStreamProof.ExistsAsync(db, file, ct)) return null;
+        if (expected.ContentGeneration == 2 && !V8SequentialMarker.IsOverlayContinuation(row.ObjectManifest)
+            && await V8InitialOverlayStore.Drafts(db, file.DeploymentId, file.VolumeId).AnyAsync(r => r.FileId == file.FileId, ct))
+            return null;
         var reservedName = V8SequentialInitialNameBinding.Decode(ready.InitialAuthenticatedName);
         if (streamingInitial != (reservedName is not null) || streamingInitial != (ready.InitialAuthenticatedName is not null)) return null;
         var r = new V8SequentialReservation(expected, save, ready.ExpectedPlaintextLength, V8SequentialSavePreparation.PlainChunkLimit, reservedName);

@@ -64,6 +64,9 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
     [Fact] public Task OwnerAndRecipientReopenUnknownLengthInitialOverlayContinuationAfterIndependentRestart()
         => VerifyAsync(second: false, initialStream: true, initialOverlay: true, initialContinuation: true);
 
+    [Fact] public Task OwnerAndRecipientReopenUnknownLengthInitialOverlayDeltaAfterIndependentRestart()
+        => VerifyAsync(second: false, initialStream: true, initialOverlay: true, initialContinuation: true, initialDelta: true);
+
     [Fact] public Task OwnerAndRecipientReopenUnknownLengthInitialOverlayAfterIndependentRestart()
         => VerifyAsync(second: false, initialStream: true, initialOverlay: true);
 
@@ -1794,6 +1797,7 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                 var g2Report = await CaptureStoppedPairAsync(g2Pair, 4);
                 var targetG3 = new V8PinnedReadScope(target.File, 3);
                 edited = [0xB5, 0x64, 0xD1];
+                if (initialOverlay) edited.CopyTo(overlayOracle!, checked((int)editedOffset));
                 var deltaDrain = new V8SequentialWriterDrain();
                 await using (var writing = BuildHttps(writerDrain: deltaDrain, volumeDifferential: true))
                 {
@@ -1831,7 +1835,9 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                                             finally { await projection.ReleaseAsync(handle); }
                                         }
                                         await WaitNoHandlesAsync(() => projection.HasActiveHandle);
-                                        Console.WriteLine(native ? "V8_INITIAL_DELTA_NATIVE_RANDOM_WRITE_G2_G3" : "V8_INITIAL_DELTA_MANAGED_RANDOM_WRITE_G2_G3");
+                                        Console.WriteLine(initialOverlay
+                                            ? (native ? "V8_INITIAL_OVERLAY_DELTA_NATIVE_RANDOM_WRITE_G2_G3" : "V8_INITIAL_OVERLAY_DELTA_MANAGED_RANDOM_WRITE_G2_G3")
+                                            : (native ? "V8_INITIAL_DELTA_NATIVE_RANDOM_WRITE_G2_G3" : "V8_INITIAL_DELTA_MANAGED_RANDOM_WRITE_G2_G3"));
                                     }
                                     if (native) await RunKernelAsync(mount, () => LinuxE2eeFuseMountHost.RunV8OwnerForeground(projection), Save);
                                     else await Save();
@@ -1844,7 +1850,8 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                                 ownerEnrollment.Card, volume, 1, group, login.Token));
                             var entry = Assert.Single(current.Entries.Where(e => e.RelativePath == streamPath));
                             byte[] expected = new byte[checked((int)streamLength)];
-                            using (var input = new GeneratedBytes(streamLength, editedOffset, edited)) input.ReadExactly(expected);
+                            if (initialOverlay) overlayOracle!.CopyTo(expected, 0);
+                            else using (var input = new GeneratedBytes(streamLength, editedOffset, edited)) input.ReadExactly(expected);
                             Assert.Equal(targetG3, await client.ReplacePrivateDifferentialOwnerFileAsync(session, entry,
                                 targetG3, Guid.NewGuid(), streamLength, [1],
                                 (ordinal, len, _) => ValueTask.FromResult(expected.AsSpan(ordinal * 1024 * 1024, len).ToArray()),
@@ -1900,7 +1907,7 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                     using Stream expectedData = initialOverlay && (readScope == target || readScope == finalTarget) ? new MemoryStream(overlayOracle!, writable: false) : (readScope == finalTarget && (initialContinuation || multiInitial) || readScope == extraStream) ? new GeneratedBytes(bytes, editedOffset, edited) : new GeneratedBytes(bytes);
                     byte[] hash = SHA256.HashData(expectedData);
                     Assert.Equal(hash, await HashReader(aReader)); Assert.Equal(hash, await HashReader(bReader));
-                    Console.WriteLine($"V8_{(initialOverlay && initialContinuation ? "INITIAL_OVERLAY_CONTINUATION" : initialOverlay ? "INITIAL_OVERLAY" : multiInitial ? "MULTI_INITIAL" : initialDelta ? "INITIAL_DELTA" : initialContinuation ? "INITIAL_CONTINUATION" : "INITIAL_STREAM")}_INDEPENDENT_OWNER_RECIPIENT_SHA {Convert.ToHexString(hash)} BYTES={bytes} G{readScope.ContentGeneration}");
+                    Console.WriteLine($"V8_{(initialOverlay && initialDelta ? "INITIAL_OVERLAY_DELTA" : initialOverlay && initialContinuation ? "INITIAL_OVERLAY_CONTINUATION" : initialOverlay ? "INITIAL_OVERLAY" : multiInitial ? "MULTI_INITIAL" : initialDelta ? "INITIAL_DELTA" : initialContinuation ? "INITIAL_CONTINUATION" : "INITIAL_STREAM")}_INDEPENDENT_OWNER_RECIPIENT_SHA {Convert.ToHexString(hash)} BYTES={bytes} G{readScope.ContentGeneration}");
                 }
                 if (native)
                     await WithNativeMountAsync(owned, ownerSession, volumeState, ownerEnrollment.Card, streamPath, volumePass, login.Token,
@@ -1916,7 +1923,7 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                                 Assert.Equal(SHA256.HashData(expectedExtra), SHA256.HashData(extraData));
                             }
                             await WaitNoHandlesAsync(() => projection.HasActiveHandle);
-                            Console.WriteLine(initialOverlay && initialContinuation ? "V8_INITIAL_OVERLAY_CONTINUATION_NATIVE_INDEPENDENT_READONLY_FULL_SHA" : initialOverlay ? "V8_INITIAL_OVERLAY_NATIVE_INDEPENDENT_READONLY_FULL_SHA" : multiInitial ? "V8_MULTI_INITIAL_NATIVE_INDEPENDENT_READONLY_TWO_SHA" : initialDelta ? "V8_INITIAL_DELTA_NATIVE_INDEPENDENT_READONLY_FULL_SHA" : initialContinuation ? "V8_INITIAL_CONTINUATION_NATIVE_INDEPENDENT_READONLY_FULL_SHA" : "V8_INITIAL_STREAM_NATIVE_INDEPENDENT_READONLY_FULL_SHA");
+                            Console.WriteLine(initialOverlay && initialDelta ? "V8_INITIAL_OVERLAY_DELTA_NATIVE_INDEPENDENT_READONLY_FULL_SHA" : initialOverlay && initialContinuation ? "V8_INITIAL_OVERLAY_CONTINUATION_NATIVE_INDEPENDENT_READONLY_FULL_SHA" : initialOverlay ? "V8_INITIAL_OVERLAY_NATIVE_INDEPENDENT_READONLY_FULL_SHA" : multiInitial ? "V8_MULTI_INITIAL_NATIVE_INDEPENDENT_READONLY_TWO_SHA" : initialDelta ? "V8_INITIAL_DELTA_NATIVE_INDEPENDENT_READONLY_FULL_SHA" : initialContinuation ? "V8_INITIAL_CONTINUATION_NATIVE_INDEPENDENT_READONLY_FULL_SHA" : "V8_INITIAL_STREAM_NATIVE_INDEPENDENT_READONLY_FULL_SHA");
                         }), readOnly: true);
             }
             finally { CryptographicOperations.ZeroMemory(ownerGroup); }

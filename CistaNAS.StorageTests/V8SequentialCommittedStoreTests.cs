@@ -448,12 +448,67 @@ public sealed class V8SequentialCommittedStoreTests
                                 var completed = Assert.Single(await overlayG2Db.Set<V8InitialOverlayDraftRecord>().AsNoTracking().ToArrayAsync());
                                 Assert.True(completed.Completed);
                                 Assert.Equal(V8InitialOverlayWriteLimits.Charge(streamLength, 3), completed.ReservedCiphertextBytes);
+                                byte[] g3Bytes = overlayNextBytes.ToArray();
+                                g3Bytes[1234567] ^= 0xA5;
                                 using var nextDelta = await V8DeltaSavePreparation.PrepareAsync(overlayG2Layout, overlayNext.SaveId, Guid.NewGuid(),
-                                    overlayNext.Length, [0], (_, len, _) => ValueTask.FromResult(new byte[len]),
+                                    overlayNext.Length, [1], (ordinal, len, _) => ValueTask.FromResult(g3Bytes.AsSpan(ordinal * 1024 * 1024, len).ToArray()),
                                     group, pin, communication, enrollment.Salt, 1, login.Token);
                                 await using (var blocked = Open())
-                                    await Assert.ThrowsAsync<InvalidDataException>(() => new V8DeltaCommittedStore(blocked, storage, pin)
-                                        .BeginAsync(nextDelta.Intent, login.Token));
+                                    await Assert.ThrowsAsync<InvalidDataException>(() => new V8DeltaCommittedStore(blocked, storage,
+                                        new V8SlotSignerPin(owner, new string('0', 64))).BeginAsync(nextDelta.Intent, login.Token));
+                                var priorKeys = (await storage.ListAsync()).ToHashSet(StringComparer.Ordinal);
+                                await using (var begin = Open())
+                                    await new V8DeltaCommittedStore(begin, storage, pin).BeginAsync(nextDelta.Intent, login.Token);
+                                await using (var stage = Open())
+                                {
+                                    using var body = new MemoryStream(nextDelta.ChangedCiphertext[1], writable: false);
+                                    await new V8DeltaCommittedStore(stage, storage, pin).StageChunkAsync(nextDelta.Intent, 1, body, login.Token);
+                                }
+                                await using (var abort = Open(interceptor: new RejectDeltaFinalize()))
+                                    await Assert.ThrowsAsync<DoNotCommitFixture>(() => new V8DeltaCommittedStore(abort, storage, pin).FinalizeAsync(nextDelta.Intent, login.Token));
+                                await using (var stillG2 = Open())
+                                {
+                                    Assert.NotNull(await new V8SequentialCommittedReadService(stillG2).DescribeNamedOwnAsync(overlayNext.Target, pin));
+                                    Assert.Null(await new V8DeltaCommittedStore(stillG2, storage, pin).DescribeOwnAsync(nextDelta.Intent.Target));
+                                }
+                                await using (var retry = Open())
+                                {
+                                    var store = new V8DeltaCommittedStore(retry, storage, pin);
+                                    Assert.Equal(nextDelta.Intent.Target, await store.FinalizeAsync(nextDelta.Intent, login.Token));
+                                    Assert.Equal(nextDelta.Intent.Target, await store.FinalizeAsync(nextDelta.Intent, login.Token));
+                                }
+                                Assert.True(priorKeys.IsSubsetOf(await storage.ListAsync()));
+                                await RestoreCopyAsync("initial_overlay_delta");
+                                await using var g3Db = Open(phase: "initial_overlay_delta");
+                                var g3Objects = new LocalStorageProvider(Path.Combine(root.FullName, "initial-overlay-g3-objects"), enableImmutableCreate: true);
+                                var g3Cut = new V8ExpectedSnapshot(scope.DeploymentId, scope.VolumeId, 1, 5);
+                                var g3Report = await V8PairedSnapshotVerifier.CopyVerifiedSignedNamespaceAsync(g3Db, storage, g3Objects, g3Cut, pin, login.Token);
+                                Assert.Equal(14, g3Report.Objects);
+                                Assert.Equal(g3Report, await V8PairedSnapshotVerifier.VerifySignedNamespaceAsync(g3Db, g3Objects, g3Cut, pin, login.Token));
+                                Assert.Equal(overlayG2Report, await V8PairedSnapshotVerifier.VerifySignedNamespaceAsync(overlayG2Db, overlayG2Objects, overlayG2Cut, pin));
+                                var g3Store = new V8DeltaCommittedStore(g3Db, g3Objects, pin);
+                                var g3 = Assert.IsType<V8DeltaCommitted>(await g3Store.DescribeOwnAsync(nextDelta.Intent.Target));
+                                var g3Layout = V8ReadManifestCommitment.OpenVerifiedLayout(g3.Intent.Target, g3.Intent.EncryptedMetadata, g3.Intent.Dek, group,
+                                    g3.Objects.Select(c => new V8PinnedChunkMetadata(c.Ordinal, c.Revision, c.Sha256)).ToArray());
+                                byte[] g3Sha = await ReadShaAsync(g3Layout, i => g3.Objects[i].Key, g3Objects);
+                                Assert.Equal(SHA256.HashData(g3Bytes), g3Sha);
+                                Assert.Equal(overlayFullHash, await ReadShaAsync(historicalG1Layout,
+                                    i => V8SequentialStagingService.ObjectKey(initialExact, i), g3Objects));
+                                var g3Descriptor = await g3Db.Set<V8FileDescriptorRecord>().AsNoTracking().SingleAsync(r => r.FileId == streamFile.FileId);
+                                Assert.True(V8DeltaMarker.HasOverlayInitial(g3Descriptor.ObjectManifest));
+                                byte[] exactG3Marker = g3Descriptor.ObjectManifest!.ToArray(), downgraded = exactG3Marker.ToArray();
+                                downgraded[3] = 2;
+                                await g3Db.Set<V8FileDescriptorRecord>().Where(r => r.FileId == streamFile.FileId)
+                                    .ExecuteUpdateAsync(u => u.SetProperty(r => r.ObjectManifest, downgraded));
+                                Assert.Null(await g3Store.DescribeOwnAsync(nextDelta.Intent.Target));
+                                await Assert.ThrowsAsync<InvalidDataException>(() => V8PairedSnapshotVerifier.VerifySignedNamespaceAsync(g3Db, g3Objects, g3Cut, pin));
+                                await g3Db.Set<V8FileDescriptorRecord>().Where(r => r.FileId == streamFile.FileId)
+                                    .ExecuteUpdateAsync(u => u.SetProperty(r => r.ObjectManifest, exactG3Marker));
+                                await g3Db.Set<V8InitialOverlayCandidateRecord>().Where(r => r.CandidateId == firstDecl.Coordinate.CandidateId).ExecuteDeleteAsync();
+                                Assert.Null(await g3Store.DescribeOwnAsync(nextDelta.Intent.Target));
+                                await Assert.ThrowsAsync<InvalidDataException>(() => V8PairedSnapshotVerifier.VerifySignedNamespaceAsync(g3Db, g3Objects, g3Cut, pin));
+                                Console.WriteLine($"V8_INITIAL_OVERLAY_DELTA_{(seaweed ? "PG_SEAWEED" : "SQLITE")}_RESTORED_FULL_SHA {Convert.ToHexString(g3Sha)} BYTES={g3Bytes.Length} G3 RETAINED_G1={Convert.ToHexString(overlayFullHash)} PRIOR_G2={Convert.ToHexString(overlayG2Sha)}");
+                                Console.WriteLine("V8_INITIAL_OVERLAY_DELTA_G1_G2_G3_ATOMIC_REPLAY_HISTORY_TAMPER_DOWNGRADE_DENIED");
                                 byte[] exactG2Marker = overlayG2Descriptor.ObjectManifest!.ToArray(), oldG2Marker = exactG2Marker.ToArray();
                                 oldG2Marker[3] = 4;
                                 await overlayG2Db.Set<V8FileDescriptorRecord>().Where(r => r.FileId == streamFile.FileId)
@@ -466,7 +521,7 @@ public sealed class V8SequentialCommittedStoreTests
                                 Assert.Null(await new V8SequentialCommittedReadService(overlayG2Db).DescribeNamedOwnAsync(overlayNext.Target, pin));
                                 await Assert.ThrowsAsync<InvalidDataException>(() => V8PairedSnapshotVerifier.VerifySignedNamespaceAsync(overlayG2Db, overlayG2Objects, overlayG2Cut, pin));
                                 Console.WriteLine($"V8_INITIAL_OVERLAY_CONTINUATION_{(seaweed ? "PG_SEAWEED" : "SQLITE")}_RESTORED_FULL_SHA {Convert.ToHexString(overlayG2Sha)} BYTES={overlayNext.Length} G2 RETAINED_G1={Convert.ToHexString(overlayFullHash)}");
-                                Console.WriteLine("V8_INITIAL_OVERLAY_CONTINUATION_G1_G2_REPLAY_HISTORY_TAMPER_DOWNGRADE_G3_DENIED");
+                                Console.WriteLine("V8_INITIAL_OVERLAY_CONTINUATION_G1_G2_REPLAY_HISTORY_TAMPER_DOWNGRADE_WRONG_PIN_DENIED");
                                 if (initialOverlayRoot)
                                     Console.WriteLine("V8_INITIAL_STREAM_ROOT_EXACT_SIGNATURE_AND_NESTED_ONLY_FENCE_G1_G2_RESTORE");
                             }
