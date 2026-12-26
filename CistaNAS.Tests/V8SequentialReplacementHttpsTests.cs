@@ -94,6 +94,11 @@ public sealed class V8SequentialReplacementHttpsTests
                 Assert.Equal(6, handler.SuccessfulStages);
                 Assert.Equal(1, handler.Dropped);
                 Assert.Equal(2, handler.SuccessfulCommitRoundTrips);
+                Assert.True(handler.DigestMismatchDenied);
+                Assert.Equal(2, handler.CompactBodies.Count);
+                Assert.Equal(handler.CompactBodies[0], handler.CompactBodies[1]);
+                Assert.InRange(handler.CompactBodies[0].Length, 1, 8192);
+                Console.WriteLine($"V8_SEQ_COMPACT_FINAL_HTTPS EXACT_REPLAY MISMATCH_DENIED BYTES={handler.CompactBodies[0].Length}");
                 Assert.InRange(handler.LargestStageBody, 1024 * 1024, 1024 * 1024 + 44);
             }
             {
@@ -105,6 +110,16 @@ public sealed class V8SequentialReplacementHttpsTests
                 Assert.NotEqual(writeLogin, readClient.DefaultRequestHeaders.Authorization!.Parameter!);
                 var intent = Assert.IsType<V8SequentialCommitIntent>(
                     await readClient.GetFromJsonAsync<V8SequentialCommitIntent>(V8SequentialReplacementHttp.Route + "/current"));
+                // Older clients may still acknowledge the original full-intent
+                // final route, with the same digest and no new publication.
+                using var legacyBody = new ByteArrayContent(JsonSerializer.SerializeToUtf8Bytes(intent, new JsonSerializerOptions(JsonSerializerDefaults.Web)));
+                legacyBody.Headers.ContentType = new("application/json");
+                using (var legacy = await readClient.PostAsync(V8SequentialReplacementHttp.Route + "/final", legacyBody))
+                {
+                    legacy.EnsureSuccessStatusCode();
+                    Assert.Equal(new V8SequentialCommitReceipt(operationId, target),
+                        await legacy.Content.ReadFromJsonAsync<V8SequentialCommitReceipt>());
+                }
                 var meta = V8ConferredFileVerification.VerifyMetadata(target, pin, enrollment.Card,
                     intent.OwnerProof, intent.EncryptedMetadata);
                 Assert.NotNull(meta);
@@ -306,8 +321,32 @@ public sealed class V8SequentialReplacementHttpsTests
         internal int SuccessfulCommitRoundTrips;
         internal int SuccessfulStages;
         internal int LargestStageBody;
+        internal bool DigestMismatchDenied;
+        internal List<(string Sha, int Length)> CompactBodies { get; } = [];
         protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
         {
+            bool compact = request.RequestUri?.AbsolutePath == V8SequentialReplacementHttp.Route + "/final-compact";
+            if (compact)
+            {
+                byte[] body = await request.Content!.ReadAsByteArrayAsync(ct);
+                using var json = JsonDocument.Parse(body);
+                Assert.False(json.RootElement.TryGetProperty("objects", out _));
+                Assert.True(json.RootElement.TryGetProperty("intentSha256", out _));
+                CompactBodies.Add((Convert.ToHexString(SHA256.HashData(body)), body.Length));
+                if (!DigestMismatchDenied)
+                {
+                    var header = JsonSerializer.Deserialize<V8SequentialCompactFinal>(body, new JsonSerializerOptions(JsonSerializerDefaults.Web))!;
+                    byte[] wrong = header.IntentSha256.ToArray(); wrong[0] ^= 1;
+                    using var invalid = new HttpRequestMessage(HttpMethod.Post, request.RequestUri)
+                        { Content = new ByteArrayContent(JsonSerializer.SerializeToUtf8Bytes(header with { IntentSha256 = wrong },
+                            new JsonSerializerOptions(JsonSerializerDefaults.Web))) };
+                    invalid.Content.Headers.ContentType = new("application/json");
+                    invalid.Headers.Authorization = request.Headers.Authorization;
+                    using var refused = await base.SendAsync(invalid, ct);
+                    Assert.Equal(HttpStatusCode.Conflict, refused.StatusCode);
+                    DigestMismatchDenied = true;
+                }
+            }
             var response = await base.SendAsync(request, ct);
             if (response.IsSuccessStatusCode && request.RequestUri?.AbsolutePath.StartsWith(
                 V8SequentialReplacementHttp.Route + "/stage/", StringComparison.Ordinal) == true)
@@ -315,7 +354,7 @@ public sealed class V8SequentialReplacementHttpsTests
                 SuccessfulStages++;
                 LargestStageBody = Math.Max(LargestStageBody, checked((int)request.Content!.Headers.ContentLength!.Value));
             }
-            if (response.IsSuccessStatusCode && request.RequestUri?.AbsolutePath == V8SequentialReplacementHttp.Route + "/final")
+            if (response.IsSuccessStatusCode && compact)
             {
                 SuccessfulCommitRoundTrips++;
                 if (Dropped == 0)

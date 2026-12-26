@@ -1404,6 +1404,7 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
     {
         internal int Stages;
         internal int FinalSuccesses;
+        internal List<(string Sha, int Length)> SequentialCompactBodies { get; } = [];
         internal int Dropped;
         internal int MaxStageBody;
         internal int DeltaStages;
@@ -1433,6 +1434,15 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                     RootUnlinkBodies.Add(digest);
                     LastUnlinkProof = JsonSerializer.Deserialize<V8RootFileUnlinkProof>(body, new JsonSerializerOptions(JsonSerializerDefaults.Web));
                 }
+            }
+            if (request.Method == HttpMethod.Post && route == V8SequentialReplacementHttp.Route + "/final-compact")
+            {
+                byte[] body = await request.Content!.ReadAsByteArrayAsync(ct);
+                using var json = JsonDocument.Parse(body);
+                Assert.False(json.RootElement.TryGetProperty("objects", out _));
+                Assert.True(json.RootElement.TryGetProperty("intentSha256", out _));
+                Assert.InRange(body.Length, 1, 8192);
+                SequentialCompactBodies.Add((Convert.ToHexString(SHA256.HashData(body)), body.Length));
             }
             if (request.Method == HttpMethod.Post && route == V8PrivateDifferentialHttp.Route + "/draft/final-compact")
             {
@@ -1518,9 +1528,15 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                     throw new HttpRequestException(HttpRequestError.ResponseEnded, "Synthetic lost final response.");
                 }
             }
-            if (path == V8SequentialReplacementHttp.Route + "/final")
+            if (path == V8SequentialReplacementHttp.Route + "/final-compact")
             {
                 FinalSuccesses++;
+                if (FinalSuccesses == 2)
+                {
+                    Assert.Equal(2, SequentialCompactBodies.Count);
+                    Assert.Equal(SequentialCompactBodies[0], SequentialCompactBodies[1]);
+                    Console.WriteLine($"V8_SEQ_COMPACT_FINAL_NATIVE_HTTPS EXACT_REPLAY NO_OBJECT_ARRAY BYTES={SequentialCompactBodies[0].Length}");
+                }
                 if (dropAck && Dropped == 0)
                 {
                     Dropped++;

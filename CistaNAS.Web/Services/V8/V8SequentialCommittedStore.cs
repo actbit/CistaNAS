@@ -1,6 +1,5 @@
 using System.Buffers.Binary;
 using System.Security.Cryptography;
-using System.Text.Json;
 using CistaNAS.Shared.Crypto.V8;
 using CistaNAS.Web.Identity;
 using Microsoft.EntityFrameworkCore;
@@ -153,7 +152,7 @@ internal static class V8SequentialCommitBinding
         ArgumentNullException.ThrowIfNull(supplied);
         if (supplied.Reservation?.Target is not { ContentGeneration: >= 2, File: { } file }
             || supplied.Reservation.SaveId == Guid.Empty || file.DeploymentId == Guid.Empty || file.VolumeId == Guid.Empty
-            || file.FileId == Guid.Empty || file.KeyEpoch < 1 || supplied.Reservation.Length is < 0 or > 16777216
+            || file.FileId == Guid.Empty || file.KeyEpoch < 1 || supplied.Reservation.Length is < 0 or > V8SequentialSavePreparation.MaxPlainLength
             || supplied.Reservation.PlainChunkBytes != V8SequentialSavePreparation.PlainChunkLimit
             || supplied.Objects is not { Count: >= 1 and <= V8SequentialSavePreparation.MaxObjects }
             || supplied.EncryptedMetadata is not { Length: >= 1 and <= V8FileDescriptorStore.MaxEncryptedMetadataBytes }
@@ -178,7 +177,7 @@ internal static class V8SequentialCommitBinding
     }
 
     internal static byte[] Digest(V8SequentialCommitIntent intent)
-        => SHA256.HashData(JsonSerializer.SerializeToUtf8Bytes(intent));
+        => V8SequentialIntentDigest.Compute(intent);
 
     internal static Task<V8SequentialAdmissionRecord?> FindAdmissionAsync(AppDbContext db, V8FileDekContext file,
         Guid save, CancellationToken ct)
