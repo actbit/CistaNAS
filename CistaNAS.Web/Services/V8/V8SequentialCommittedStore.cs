@@ -29,11 +29,21 @@ internal static class V8SequentialMarker
         saveId = new(value.AsSpan(5, 16), true);
         generation = BinaryPrimitives.ReadInt64BigEndian(value.AsSpan(21, 8));
         intent = value.AsSpan(29, 32).ToArray();
-        return saveId != Guid.Empty && generation >= 2;
+        return saveId != Guid.Empty && (IsNamedInitial(value) ? generation == 1 : generation >= 2);
     }
 
     internal static bool IsNamed(byte[]? value)
-        => value is { Length: Size } && value.AsSpan().StartsWith("C8Q\x02\x00"u8);
+        => value is { Length: Size } && (value.AsSpan().StartsWith("C8Q\x02\x00"u8) || IsNamedInitial(value));
+
+    internal static bool IsNamedInitial(byte[]? value)
+        => value is { Length: Size } && value.AsSpan().StartsWith("C8Q\x03\x00"u8);
+
+    internal static byte[] EncodeNamedInitial(Guid saveId, byte[] intent)
+    {
+        byte[] marker = Encode(saveId, 1, intent, named: true);
+        "C8Q\x03\x00"u8.CopyTo(marker);
+        return marker;
+    }
 }
 
 /// <summary>Optional isolated publisher only after all immutable objects were
@@ -46,6 +56,71 @@ internal sealed class V8SequentialCommittedStore(AppDbContext db, string owner,
 
     internal Task<V8SequentialCommitReceipt> PublishNamedReplacementAsync(V8SequentialCommitIntent supplied,
         CancellationToken ct = default) => PublishAsync(supplied, named: true, ct);
+
+    // Explicit initial publisher only; no legacy route or implicit activation.
+    internal async Task<V8SequentialCommitReceipt> PublishNamedInitialAsync(V8SequentialCommitIntent supplied, CancellationToken ct = default)
+    {
+        var frozen = V8SequentialCommitBinding.Snapshot(supplied);
+        var request = frozen.Reservation;
+        var scope = request.Target.File;
+        if (request.InitialName is not { } name || request.PreviousGeneration != 0 || frozen.OwnerProof.OwnerId != owner
+            || name.OwnerId != owner || string.IsNullOrWhiteSpace(owner) || owner.Length > 256 || db.ChangeTracker.HasChanges()
+            || db.Database.CurrentTransaction is not null || System.Transactions.Transaction.Current is not null)
+            throw new InvalidDataException("A standalone authorized named initial sequential publication is required.");
+        byte[] digest = V8SequentialCommitBinding.Digest(frozen);
+        var initial = new V8InitialNameLineage(request.SaveId, 1, V8AtomicNamedCreate.Digest(name));
+        byte[] receiptDigest = V8SequentialNamedLineage.BindReceipt(digest, initial);
+        var descriptors = new V8FileDescriptorStore(db);
+        await using var tx = await db.Database.BeginTransactionAsync(ct);
+        if (await descriptors.LockCatalogAuthorityAsync(scope.DeploymentId, scope.VolumeId, scope.KeyEpoch, owner, ct)
+            != V8DescriptorWriteResult.Written || await V8RootUnlinkVisibility.ExistsAsync(db, scope, ct))
+            throw new InvalidDataException("The named initial publication scope is not authorized.");
+        var ready = await V8SequentialCommitBinding.FindAdmissionAsync(db, scope, request.SaveId, ct);
+        if (!V8SequentialCommitBinding.Matches(ready, request, owner, digest))
+            throw new InvalidDataException("The initial file has no exact verified-ready name and body receipt.");
+        var rows = db.Set<V8FileDescriptorRecord>().AsNoTracking().Where(f => f.DeploymentId == scope.DeploymentId
+            && f.VolumeId == scope.VolumeId && f.FileId == scope.FileId);
+        var receipts = db.Set<V8SaveOperationReceipt>().AsNoTracking().Where(r => r.DeploymentId == scope.DeploymentId
+            && r.VolumeId == scope.VolumeId && r.FileId == scope.FileId);
+        var replay = await receipts.SingleOrDefaultAsync(r => r.SaveId == request.SaveId, ct);
+        var card = await V8SequentialNamedLineage.ReadOwnerCardAsync(db, scope.DeploymentId, owner, ct);
+        if (card is null) throw new InvalidDataException("The initial owner is not enrolled.");
+        if (replay is not null)
+        {
+            var existing = await rows.SingleOrDefaultAsync(ct);
+            if (!V8SequentialCommitBinding.Matches(replay, request, owner, receiptDigest) || existing is null
+                || await V8SequentialCommittedReadService.ValidateCommittedAsync(db, existing, replay, request.Target,
+                    new(owner, card.Fingerprint), card, ct, allowNamed: true) is null)
+                throw new InvalidDataException("The existing named initial receipt does not match.");
+            await tx.CommitAsync(ct);
+            return new(request.SaveId, request.Target);
+        }
+        if (await rows.AnyAsync(ct) || await receipts.AnyAsync(ct)
+            || await V8SequentialInitialNameBinding.HasPendingOrdinaryAsync(db, scope.DeploymentId, scope.VolumeId, ct)
+            || await V8AtomicNamedCreate.CheckExactNameAsync(db, name, owner, V8AtomicNamedCreate.AnyParentDepth, ct)
+                != V8DescriptorWriteResult.Written)
+            throw new InvalidDataException("The initial name or file has changed or collided before publication.");
+        db.Add(new V8FileDescriptorRecord
+        {
+            DeploymentId = scope.DeploymentId, VolumeId = scope.VolumeId, FileId = scope.FileId, KeyEpoch = scope.KeyEpoch,
+            Generation = 1, EncryptedMetadata = frozen.EncryptedMetadata, DekFormat = frozen.Dek.Format,
+            EncodedDek = frozen.Dek.EncodedEnvelope, OwnerProofSignature = frozen.OwnerProof.Signature,
+            InitialNameGeneration = 1, InitialNameSaveId = request.SaveId, InitialNameSha256 = initial.Sha256,
+            ObjectManifest = V8SequentialMarker.EncodeNamedInitial(request.SaveId, receiptDigest)
+        });
+        db.Add(new V8SaveOperationReceipt
+        {
+            DeploymentId = scope.DeploymentId, VolumeId = scope.VolumeId, FileId = scope.FileId, SaveId = request.SaveId,
+            OwnerId = owner, KeyEpoch = scope.KeyEpoch, ExpectedGeneration = 0, CompletedGeneration = 1, IntentSha256 = receiptDigest
+        });
+        await db.SaveChangesAsync(ct);
+        if (await V8AtomicNamedCreate.InsertAsync(db, name, ct) != 1
+            || await descriptors.OwnedCatalog(scope.DeploymentId, scope.VolumeId, owner).Where(r => r.KeyEpoch == scope.KeyEpoch
+                && r.CatalogRevision < long.MaxValue).ExecuteUpdateAsync(u => u.SetProperty(r => r.CatalogRevision, r => r.CatalogRevision + 1), ct) != 1)
+            throw new InvalidDataException("The exact initial filename could not be committed with its data.");
+        await tx.CommitAsync(ct);
+        return new(request.SaveId, request.Target);
+    }
 
     private async Task<V8SequentialCommitReceipt> PublishAsync(V8SequentialCommitIntent supplied, bool named,
         CancellationToken ct)
@@ -150,7 +225,8 @@ internal static class V8SequentialCommitBinding
     internal static V8SequentialCommitIntent Snapshot(V8SequentialCommitIntent supplied)
     {
         ArgumentNullException.ThrowIfNull(supplied);
-        if (supplied.Reservation?.Target is not { ContentGeneration: >= 2, File: { } file }
+        if (supplied.Reservation?.Target is not { ContentGeneration: >= 1, File: { } file }
+            || !supplied.Reservation.HasValidInitialNameShape || supplied.Reservation.PreviousGeneration == 0 && supplied.Reservation.InitialName is null
             || supplied.Reservation.SaveId == Guid.Empty || file.DeploymentId == Guid.Empty || file.VolumeId == Guid.Empty
             || file.FileId == Guid.Empty || file.KeyEpoch < 1 || supplied.Reservation.Length is < 0 or > V8SequentialSavePreparation.MaxSupportedPlainLength
             || supplied.Reservation.PlainChunkBytes != V8SequentialSavePreparation.PlainChunkLimit
@@ -162,7 +238,7 @@ internal static class V8SequentialCommitBinding
             || !V8FileDekRecords.MatchesForStorage(supplied.Dek, file))
             throw new InvalidDataException("Invalid bounded sequential committed intent.");
         var immutable = supplied.Objects.ToArray();
-        var reservation = supplied.Reservation;
+        var reservation = supplied.Reservation.FreezeInitialName();
         long count = Math.Max(1L, (reservation.Length + reservation.PlainChunkBytes - 1) / reservation.PlainChunkBytes);
         if (immutable.LongLength != count || immutable.Where((x, i) => x is null || x.Ordinal != i
             || x.CiphertextLength != Math.Min(reservation.PlainChunkBytes, reservation.Length - (long)i * reservation.PlainChunkBytes)
@@ -172,7 +248,7 @@ internal static class V8SequentialCommitBinding
             throw new InvalidDataException("Sequential commitment requires canonical uppercase contiguous objects.");
         return supplied with
         {
-            EncryptedMetadata = supplied.EncryptedMetadata.ToArray(),
+            Reservation = reservation, EncryptedMetadata = supplied.EncryptedMetadata.ToArray(),
             Dek = supplied.Dek with { EncodedEnvelope = supplied.Dek.EncodedEnvelope.ToArray() },
             OwnerProof = supplied.OwnerProof with { Signature = supplied.OwnerProof.Signature.ToArray(),
                 EncryptedMetadataSha256 = supplied.OwnerProof.EncryptedMetadataSha256.ToArray() },
@@ -195,6 +271,7 @@ internal static class V8SequentialCommitBinding
             && row.ReservedCiphertextBytes == CistaNAS.Shared.Crypto.E2eeCrypto.ComputeEncryptedLength(r.Length, r.PlainChunkBytes)
             && row.OwnerId == owner && row.KeyEpoch == r.Target.File.KeyEpoch
             && row.ExpectedGeneration == r.PreviousGeneration && row.ExpectedPlaintextLength == r.Length
+            && V8SequentialInitialNameBinding.Matches(row, r)
             && CryptographicOperations.FixedTimeEquals(row.ReadyCommitSha256, intent);
 
     internal static bool Matches(V8SaveOperationReceipt? row, V8SequentialReservation r, string owner, byte[] intent)

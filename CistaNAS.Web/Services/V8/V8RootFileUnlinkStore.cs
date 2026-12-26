@@ -49,6 +49,7 @@ internal sealed class V8RootFileUnlinkStore(AppDbContext db)
         await using var tx = replacementMove is null ? await db.Database.BeginTransactionAsync(ct) : null;
         var locked = await files.LockCatalogAuthorityAsync(deployment, volume, epoch, owner, ct);
         if (locked != V8DescriptorWriteResult.Written) return locked;
+        if (await V8SequentialInitialNameBinding.HasPendingAsync(db, deployment, volume, ct)) return V8DescriptorWriteResult.Conflict;
         var identity = await db.V8SigningIdentities.AsNoTracking()
             .SingleOrDefaultAsync(r => r.DeploymentId == deployment && r.UserId == owner, ct);
         if (identity is null) return V8DescriptorWriteResult.Invalid;

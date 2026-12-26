@@ -459,6 +459,20 @@ internal static class V8OfflineSequentialAbandonment
                 || receipt.CompletedGeneration != row.ExpectedGeneration + 1)
                 return false;
         }
+        // New initial stream anchors are only certifiable as the exact single
+        // completed G1 in this first increment. Never use the stopped credit or
+        // older replacement quota to treat their capacity as reusable.
+        if (rows.Any(r => r.InitialAuthenticatedName is not null))
+        {
+            if (rows.Count != 1 || credits != 0 || rows[0].ExpectedGeneration != 0
+                || rows[0].ReadyCommitSha256 is not { Length: 32 } || rows[0].AbandonedCatalogRevision is not null)
+                return false;
+            var row = rows[0];
+            var initialCurrent = await db.Set<V8FileDescriptorRecord>().AsNoTracking().SingleOrDefaultAsync(r =>
+                r.DeploymentId == expected.DeploymentId && r.VolumeId == expected.VolumeId && r.FileId == row.FileId
+                && r.KeyEpoch == expected.KeyEpoch && r.Generation == 1, ct);
+            return initialCurrent is not null && V8SequentialMarker.IsNamedInitial(initialCurrent.ObjectManifest);
+        }
         if (credits != 0) return rows.Count <= 3 && rows.Count - credits <= 2;
         if (rows.Count <= 2) return true;
         if (rows.All(r => r.ExpectedGeneration == 1) && rows.Select(r => r.FileId).Distinct().Count() == rows.Count)
@@ -492,6 +506,12 @@ internal static class V8OfflineSequentialAbandonment
             AbandonedCatalogRevision: null, AbandonedPriorRevision: null, AbsenceObservedCatalogRevision: null,
             AbsenceObservedReferenceSetSha256: null, AdmissionOnlyCreditCatalogRevision: null, AdmissionOnlyCreditPriorSetSha256: null }
             ? V8SequentialSavePreparation.MaxSupportedPlainLength : V8SequentialSavePreparation.MaxPlainLength;
+        if (row.InitialAuthenticatedName is not null && (!allowExtendedCompleted || row.ExpectedGeneration != 0
+            || row.ReadyCommitSha256 is not { Length: 32 } || row.AbandonedCatalogRevision is not null
+            || row.AbsenceObservedCatalogRevision is not null || row.AdmissionOnlyCreditCatalogRevision is not null
+            || V8SequentialInitialNameBinding.Decode(row.InitialAuthenticatedName) is not { } name
+            || !new V8SequentialReservation(new(new(row.DeploymentId, row.VolumeId, row.FileId, row.KeyEpoch), 1),
+                row.SaveId, row.ExpectedPlaintextLength, V8SequentialSavePreparation.PlainChunkLimit, name).HasValidInitialNameShape)) return false;
         if (row.FormatVersion != 1 || row.FileId == Guid.Empty || row.SaveId == Guid.Empty || row.OwnerId != owner
             || row.KeyEpoch != expected.KeyEpoch || row.ExpectedGeneration is < 0 or long.MaxValue
             || row.ExpectedPlaintextLength < 0 || row.ExpectedPlaintextLength > maxLength) return false;

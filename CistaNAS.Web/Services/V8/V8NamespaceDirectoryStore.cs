@@ -41,6 +41,7 @@ internal sealed class V8NamespaceDirectoryStore(AppDbContext db)
         await using var tx = await db.Database.BeginTransactionAsync(ct);
         var scope = await files.LockCatalogAuthorityAsync(deployment, volume, epoch, owner, ct);
         if (scope != V8DescriptorWriteResult.Written) return scope;
+        if (await V8SequentialInitialNameBinding.HasPendingAsync(db, deployment, volume, ct)) return V8DescriptorWriteResult.Conflict;
         var identity = await db.V8SigningIdentities.AsNoTracking().SingleOrDefaultAsync(
             x => x.DeploymentId == deployment && x.UserId == owner, ct);
         if (identity is null) return V8DescriptorWriteResult.Invalid;

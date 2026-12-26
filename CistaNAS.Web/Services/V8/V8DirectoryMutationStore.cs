@@ -63,6 +63,7 @@ internal sealed class V8DirectoryMutationStore(AppDbContext db)
         await using var tx = await db.Database.BeginTransactionAsync(ct);
         var locked = await files.LockCatalogAuthorityAsync(deployment, volume, epoch, owner, ct);
         if (locked != V8DescriptorWriteResult.Written) return locked;
+        if (await V8SequentialInitialNameBinding.HasPendingAsync(db, deployment, volume, ct)) return V8DescriptorWriteResult.Conflict;
         var card = await V8SequentialNamedLineage.ReadOwnerCardAsync(db, deployment, owner, ct);
         if (card is null) return V8DescriptorWriteResult.Invalid;
         var pin = new V8SlotSignerPin(owner, card.Fingerprint);
