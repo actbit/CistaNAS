@@ -322,6 +322,8 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                         using var draft = await V8DeltaSavePreparation.PrepareAsync(layout, baselineId, operation,
                             finalLength, changed, Generate, group, ownerPin, phrase, ownerEnrollment.Salt, 1, login.Token);
 
+                        var initialPlan = V8DeltaSavePreparation.CreateDraftPlan(draft.Intent.Target, baselineId, operation,
+                            layout.PlaintextLength, finalLength, changed);
                         // An authenticated receiver and a different selected file
                         // cannot use the private owner binding. These are synthetic
                         // isolated fixture principals, not production accounts.
@@ -332,6 +334,12 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                             body.Headers.ContentType = new("application/json");
                             using var denied = await receiverHttp.PostAsync(V8PrivateDifferentialHttp.Route + "/begin", body, login.Token);
                             Assert.Equal(HttpStatusCode.NotFound, denied.StatusCode);
+                            using var planBody = new ByteArrayContent(JsonSerializer.SerializeToUtf8Bytes(initialPlan,
+                                new JsonSerializerOptions(JsonSerializerDefaults.Web)));
+                            planBody.Headers.ContentType = new("application/json");
+                            using var draftDenied = await receiverHttp.PostAsync(V8PrivateDifferentialHttp.Route + "/draft/begin",
+                                planBody, login.Token);
+                            Assert.Equal(HttpStatusCode.NotFound, draftDenied.StatusCode);
                         }
                         using (var otherHttp = new HttpClient(TrustLoopback()) { BaseAddress = Origin(writing) })
                         {
@@ -344,6 +352,23 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                                     V8PrivateDifferentialHttp.Route + $"/stage/3/{draft.Intent.SaveId:N}/{firstChunk.Ordinal}", early, login.Token);
                                 Assert.Equal(HttpStatusCode.NotFound, unadmitted.StatusCode);
                             }
+                            using (var earlyDraft = new HttpRequestMessage(HttpMethod.Post,
+                                V8PrivateDifferentialHttp.Route + $"/draft/stage/3/{draft.Intent.SaveId:N}/{firstChunk.Ordinal}/{firstChunk.Revision}"))
+                            {
+                                earlyDraft.Content = new ByteArrayContent(draft.ChangedCiphertext[firstChunk.Ordinal]);
+                                earlyDraft.Content.Headers.ContentType = new("application/octet-stream");
+                                earlyDraft.Headers.Add(V8PrivateDifferentialHttp.HashHeader, firstChunk.CiphertextSha256);
+                                using var unadmitted = await otherHttp.SendAsync(earlyDraft, login.Token);
+                                Assert.Equal(HttpStatusCode.Conflict, unadmitted.StatusCode);
+                            }
+                            using (var unreservedFinal = new ByteArrayContent(JsonSerializer.SerializeToUtf8Bytes(draft.Intent,
+                                new JsonSerializerOptions(JsonSerializerDefaults.Web))))
+                            {
+                                unreservedFinal.Headers.ContentType = new("application/json");
+                                using var conflict = await otherHttp.PostAsync(V8PrivateDifferentialHttp.Route + "/draft/final",
+                                    unreservedFinal, login.Token);
+                                Assert.Equal(HttpStatusCode.Conflict, conflict.StatusCode);
+                            }
                             using (var duplicateProperty = new StringContent("{\"saveId\":\"00000000-0000-0000-0000-000000000000\",\"saveId\":\"00000000-0000-0000-0000-000000000000\"}",
                                     System.Text.Encoding.UTF8, "application/json"))
                             {
@@ -355,7 +380,16 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                             body.Headers.ContentType = new("application/json");
                             using var denied = await otherHttp.PostAsync(V8PrivateDifferentialHttp.Route + "/begin", body, login.Token);
                             Assert.Equal(HttpStatusCode.NotFound, denied.StatusCode);
+                            using var planBody = new ByteArrayContent(JsonSerializer.SerializeToUtf8Bytes(initialPlan with
+                            {
+                                Target = other.Target
+                            }, new JsonSerializerOptions(JsonSerializerDefaults.Web)));
+                            planBody.Headers.ContentType = new("application/json");
+                            using var draftDenied = await otherHttp.PostAsync(V8PrivateDifferentialHttp.Route + "/draft/begin",
+                                planBody, login.Token);
+                            Assert.Equal(HttpStatusCode.NotFound, draftDenied.StatusCode);
                         }
+                        Console.WriteLine("V8_DELTA_DRAFT_HTTPS_SCOPE_RECEIVER_UNRESERVED_DENIED");
                         Assert.Equal(g3, await ownerClient.PublishPrivateDifferentialOwnerFileAsync(ownerSession, draft, login.Token));
                         Assert.Equal(15, wire.DeltaStages);
                         Assert.Equal(2, wire.DeltaFinalSuccesses);
@@ -415,8 +449,19 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                             Assert.Equal(4, verifiedG5.Chunks[17].Revision);
                         }
                         else Assert.All(new[] { 0, 16, 17 }, ordinal => Assert.Equal(3, verifiedG5.Chunks[ordinal].Revision));
-                        Assert.Equal(deltaAppend ? 17 : 18, wire.DeltaStages);
-                        Assert.Equal(deltaAppend ? 5 : 4, wire.DeltaFinalSuccesses);
+                        Assert.Equal((deltaAppend ? 17 : 18) + wire.DraftStageDropped, wire.DeltaStages);
+                        Assert.Equal((deltaAppend ? 5 : 4) + wire.DraftFinalDropped, wire.DeltaFinalSuccesses);
+                        if (OperatingSystem.IsLinux())
+                        {
+                            Assert.Equal(deltaAppend ? 3 : 2, wire.DraftBegins);
+                            Assert.Equal(deltaAppend ? 3 : 4, wire.DraftStages);
+                            Assert.Equal(deltaAppend ? 3 : 2, wire.DraftFinals);
+                            Assert.Equal(1, wire.DraftBeginDropped);
+                            Assert.Equal(1, wire.DraftStageDropped);
+                            Assert.Equal(1, wire.DraftFinalDropped);
+                            Assert.True(wire.DraftExactStageRetry);
+                            Console.WriteLine($"V8_DELTA_STREAMING_HTTPS_PRE_ADMISSION BEGIN={wire.DraftBegins} STAGES={wire.DraftStages} FINAL={wire.DraftFinals} EXACT_STAGE_RETRY BEGIN_STAGE_FINAL_LOSS=1");
+                        }
                         Assert.InRange(wire.MaxDeltaStageBody, 1024 * 1024, 1024 * 1024 + 44);
                         if (deltaRename)
                         {
@@ -447,8 +492,8 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                                 Guid.NewGuid(), finalLength, [0], Generate, group, ownerPin, phrase, ownerEnrollment.Salt, 1, login.Token);
                             expected = replacement.Intent.Target;
                             Assert.Equal(expected, await ownerClient.PublishPrivateDifferentialOwnerFileAsync(ownerSession, replacement, login.Token));
-                            Assert.Equal(19, wire.DeltaStages);
-                            Assert.Equal(5, wire.DeltaFinalSuccesses);
+                            Assert.Equal(19 + wire.DraftStageDropped, wire.DeltaStages);
+                            Assert.Equal(5 + wire.DraftFinalDropped, wire.DeltaFinalSuccesses);
                             Assert.True(await ownerClient.RenameFirstVerifiedOwnerRootFileAsync(ownerSession, previous, proposed, login.Token));
                             var finalRenamed = Assert.IsType<V8VerifiedNamespace>(await ownerClient.ListVerifiedOwnerNamespaceAsync(
                                 ownerSession, ownerEnrollment.Card, volume, 1, group, login.Token));
@@ -1272,6 +1317,9 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
         internal int DeltaStageDropped;
         internal int DeltaFinalDropped;
         internal int MaxDeltaStageBody;
+        internal int DraftBegins, DraftStages, DraftFinals, DraftBeginDropped, DraftStageDropped, DraftFinalDropped;
+        internal bool DraftExactStageRetry;
+        private (string Path, string Hash, long Length)? lostDraftStage;
         protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
         {
             var response = await base.SendAsync(request, ct);
@@ -1281,6 +1329,47 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
             {
                 Stages++;
                 MaxStageBody = Math.Max(MaxStageBody, checked((int)request.Content!.Headers.ContentLength!.Value));
+            }
+            if (path == V8PrivateDifferentialHttp.Route + "/draft/begin")
+            {
+                DraftBegins++;
+                if (dropAck && DraftBeginDropped == 0)
+                {
+                    DraftBeginDropped++;
+                    response.Dispose();
+                    throw new HttpRequestException(HttpRequestError.ResponseEnded, "Synthetic lost draft reservation response.");
+                }
+            }
+            if (path?.StartsWith(V8PrivateDifferentialHttp.Route + "/draft/stage/", StringComparison.Ordinal) == true)
+            {
+                DraftStages++;
+                DeltaStages++;
+                long length = request.Content!.Headers.ContentLength!.Value;
+                MaxDeltaStageBody = Math.Max(MaxDeltaStageBody, checked((int)length));
+                string hash = Assert.Single(request.Headers.GetValues(V8PrivateDifferentialHttp.HashHeader));
+                if (dropAck && DraftStageDropped == 0)
+                {
+                    DraftStageDropped++;
+                    lostDraftStage = (path, hash, length);
+                    response.Dispose();
+                    throw new HttpRequestException(HttpRequestError.ResponseEnded, "Synthetic lost draft stage response.");
+                }
+                if (lostDraftStage is { } expected && !DraftExactStageRetry)
+                {
+                    Assert.Equal(expected, (path, hash, length));
+                    DraftExactStageRetry = true;
+                }
+            }
+            if (path == V8PrivateDifferentialHttp.Route + "/draft/final")
+            {
+                DraftFinals++;
+                DeltaFinalSuccesses++;
+                if (dropAck && DraftFinalDropped == 0)
+                {
+                    DraftFinalDropped++;
+                    response.Dispose();
+                    throw new HttpRequestException(HttpRequestError.ResponseEnded, "Synthetic lost draft final response.");
+                }
             }
             if (path?.StartsWith(V8PrivateDifferentialHttp.Route + "/stage/", StringComparison.Ordinal) == true)
             {

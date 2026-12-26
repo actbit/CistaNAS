@@ -542,6 +542,108 @@ namespace CistaNAS.Web.Migrations.Sqlite.Migrations
                         });
                 });
 
+            modelBuilder.Entity("CistaNAS.Web.Identity.V8DeltaDraftChunkRecord", b =>
+                {
+                    b.Property<Guid>("DeploymentId")
+                        .HasColumnType("TEXT");
+
+                    b.Property<Guid>("VolumeId")
+                        .HasColumnType("TEXT");
+
+                    b.Property<Guid>("FileId")
+                        .HasColumnType("TEXT");
+
+                    b.Property<Guid>("SaveId")
+                        .HasColumnType("TEXT");
+
+                    b.Property<int>("Ordinal")
+                        .HasColumnType("INTEGER");
+
+                    b.Property<int>("CiphertextLength")
+                        .HasColumnType("INTEGER");
+
+                    b.Property<byte[]>("CiphertextSha256")
+                        .HasMaxLength(32)
+                        .HasColumnType("BLOB");
+
+                    b.Property<int>("Revision")
+                        .HasColumnType("INTEGER");
+
+                    b.HasKey("DeploymentId", "VolumeId", "FileId", "SaveId", "Ordinal");
+
+                    b.ToTable("V8DeltaDraftChunks", null, t =>
+                        {
+                            t.HasCheckConstraint("CK_V8DeltaDraftChunks_Bounds", "\"Ordinal\" BETWEEN 0 AND 31 AND \"Revision\" BETWEEN 0 AND 32 AND \"CiphertextLength\" BETWEEN 28 AND 1048620");
+
+                            t.HasCheckConstraint("CK_V8DeltaDraftChunks_Declaration", "\"CiphertextSha256\" IS NULL OR length(\"CiphertextSha256\") = 32");
+                        });
+                });
+
+            modelBuilder.Entity("CistaNAS.Web.Identity.V8DeltaDraftRecord", b =>
+                {
+                    b.Property<Guid>("DeploymentId")
+                        .HasColumnType("TEXT");
+
+                    b.Property<Guid>("VolumeId")
+                        .HasColumnType("TEXT");
+
+                    b.Property<Guid>("FileId")
+                        .HasColumnType("TEXT");
+
+                    b.Property<Guid>("SaveId")
+                        .HasColumnType("TEXT");
+
+                    b.Property<Guid>("BaselineSaveId")
+                        .HasColumnType("TEXT");
+
+                    b.Property<int>("ChunkBytes")
+                        .HasColumnType("INTEGER");
+
+                    b.Property<long>("ExpectedGeneration")
+                        .HasColumnType("INTEGER");
+
+                    b.Property<int>("FormatVersion")
+                        .HasColumnType("INTEGER");
+
+                    b.Property<int>("KeyEpoch")
+                        .HasColumnType("INTEGER");
+
+                    b.Property<string>("OwnerFingerprint")
+                        .IsRequired()
+                        .HasMaxLength(64)
+                        .HasColumnType("TEXT");
+
+                    b.Property<string>("OwnerId")
+                        .IsRequired()
+                        .HasMaxLength(256)
+                        .HasColumnType("TEXT");
+
+                    b.Property<long>("PlaintextLength")
+                        .HasColumnType("INTEGER");
+
+                    b.Property<byte[]>("PlanSha256")
+                        .IsRequired()
+                        .HasMaxLength(32)
+                        .HasColumnType("BLOB");
+
+                    b.Property<long>("ReservedCiphertextBytes")
+                        .HasColumnType("INTEGER");
+
+                    b.HasKey("DeploymentId", "VolumeId", "FileId", "SaveId");
+
+                    b.HasIndex("DeploymentId", "VolumeId", "FileId")
+                        .IsUnique();
+
+                    b.ToTable("V8DeltaDrafts", null, t =>
+                        {
+                            t.HasCheckConstraint("CK_V8DeltaDrafts_Bounds", "\"PlaintextLength\" BETWEEN 0 AND 33554432 AND \"ChunkBytes\" = 1048576 AND \"ReservedCiphertextBytes\" BETWEEN 0 AND 16777680");
+
+                            t.HasCheckConstraint("CK_V8DeltaDrafts_DigestLength", "length(\"PlanSha256\") = 32 AND length(\"OwnerFingerprint\") = 64");
+
+                            t.HasCheckConstraint("CK_V8DeltaDrafts_V1", "\"FormatVersion\" = 1 AND \"KeyEpoch\" >= 1 AND \"ExpectedGeneration\" BETWEEN 2 AND 33");
+                        });
+                });
+
             modelBuilder.Entity("CistaNAS.Web.Identity.V8FileDescriptorRecord", b =>
                 {
                     b.Property<Guid>("DeploymentId")
@@ -1396,6 +1498,28 @@ namespace CistaNAS.Web.Migrations.Sqlite.Migrations
                         .IsRequired();
 
                     b.Navigation("Admission");
+                });
+
+            modelBuilder.Entity("CistaNAS.Web.Identity.V8DeltaDraftChunkRecord", b =>
+                {
+                    b.HasOne("CistaNAS.Web.Identity.V8DeltaDraftRecord", "Draft")
+                        .WithMany()
+                        .HasForeignKey("DeploymentId", "VolumeId", "FileId", "SaveId")
+                        .OnDelete(DeleteBehavior.Restrict)
+                        .IsRequired();
+
+                    b.Navigation("Draft");
+                });
+
+            modelBuilder.Entity("CistaNAS.Web.Identity.V8DeltaDraftRecord", b =>
+                {
+                    b.HasOne("CistaNAS.Web.Identity.V8VolumeAuthorityRecord", "Volume")
+                        .WithMany()
+                        .HasForeignKey("DeploymentId", "VolumeId")
+                        .OnDelete(DeleteBehavior.Restrict)
+                        .IsRequired();
+
+                    b.Navigation("Volume");
                 });
 
             modelBuilder.Entity("CistaNAS.Web.Identity.V8FileDescriptorRecord", b =>

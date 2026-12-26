@@ -32,17 +32,28 @@ or enable production writable mounts.
   chunk or finalize the same operation. Missing chunks fail finalization without
   changing the visible generation. Publication rechecks all exact referenced
   bytes and the preserved file salt. The compatibility in-process writer
-  uses the same staging primitives. This is server-side bounded staging;
-  the current client preparation still retains bounded changed ciphertext.
-  A separate explicit numeric-loopback HTTPS owner binding exposes bounded
-  intent admission, one raw ciphertext body per stage, and finalization.
+  uses the same staging primitives. The compatibility signed-intent path
+  still retains bounded changed ciphertext. The selected differential FUSE
+  client uses a separate pre-admission: the server durably reserves the exact
+  owner pin, predecessor, operation ID, geometry, changed ordinals and retained
+  bytes before any changed plaintext is read. Each ordinal binds immutable
+  revision, length and hash before external object I/O. The client retains
+  one newly encrypted body until acknowledgement with exact-body retry, wipes
+  it before the next plaintext, and signs the final layout only after all
+  acknowledgements. The separate numeric-loopback owner binding remains private;
+  logical, dirty-page, ordinal and retained-history bounds do not expand.
   The actual client independently verifies its ordinary signed namespace and
   pinned layout before requesting the predecessor operation-ID hint; the
   server rechecks the exact current predecessor on admission. The private route
   binds the selected owner and file, rejects receiver/mismatched scopes, and
   shares the writer drain. No normal Program registration is introduced.
-  Lost stage and final acknowledgements repeat identical operations, not
-  new encryption. The detached restored read host does not map the writer.
+  Lost pre-admission, stage and final acknowledgements repeat identical
+  operations, not new encryption. Conversion to the signed admission transfers
+  the retained charge in a short transaction; finalization verifies the exact
+  immutable references before publication. Unfinished drafts block paired
+  certification, rename/unlink and downgrade. Exhausted retry fails closed;
+  there is no recreation of lost fresh-nonce ciphertext, disk cache, object
+  deletion or capacity credit. The detached read host does not map the writer.
 - The private owner and recipient HTTPS read paths use the signed generation
   and actual chunk revisions. Existing non-differential reads remain compatible.
 - Each consecutive transition retains the previous signed metadata, exact
@@ -103,6 +114,6 @@ ciphertext object and receipt. Only the stopped paired verifier can verify
 the hidden terminal file's original lineage; ordinary owner and recipient
 reads remain denied.
 
-Remaining work includes unbounded revision history with safe retention,
-client-side streaming and durable network retries, capacity/reclamation
-lifecycle, ordinary client mount integration and arbitrary file operations.
+Remaining work includes larger file/manifest geometry and revision history
+with safe retention, terminal abandonment and capacity reclamation, ordinary
+client mount integration and arbitrary file operations.
