@@ -80,32 +80,37 @@ public sealed class PlaywrightWebAppFixture : IAsyncLifetime
         });
     }
 
-    /// <summary>
-    /// 認証済みブラウザコンテキストを作成。
-    /// 各ページロード前に sessionStorage へ JWT を注入し、WASM の WasmAuthStateProvider.TryRestoreAsync で
-    /// 自動ログイン復元させる（ログイン画面操作を省略）。
-    /// </summary>
-    public async Task<IBrowserContext> CreateAuthenticatedContextAsync()
+    /// <summary>Use the real login form, then navigate within that WASM document.
+    /// Authentication is RAM-only; tests may not prepopulate token storage.</summary>
+    public async Task AuthenticateAndNavigateAsync(IPage page, string target)
     {
-        var context = await Browser.NewContextAsync(new BrowserNewContextOptions
-        {
-            IgnoreHTTPSErrors = true,
-        });
+        await page.GotoAsync(BaseUrl + "/login");
+        var username = page.Locator("form input").Nth(0);
+        await username.WaitForAsync(new() { Timeout = 60000 });
+        await username.FillAsync(Username); await username.PressAsync("Tab");
+        var password = page.Locator("form input[type=password]");
+        await password.FillAsync(Password); await password.PressAsync("Tab");
+        await page.GetByRole(AriaRole.Button, new() { Name = "ログイン", Exact = true }).ClickAsync();
+        await page.WaitForURLAsync("**/volumes", new() { Timeout = 60000 });
+        await NavigateInSameSessionAsync(page, target);
+    }
 
-        // 自己署名証明書の HTTPS を許可
-        var tokenJson = JsonSerializer.Serialize(Token);
-        // 有効期限内の expires を設定（AccessTokenMinutes=30 に対し余裕を持って 25 分後）
-        var expires = DateTimeOffset.UtcNow.AddMinutes(25).ToString("O");
-        var expiresJson = JsonSerializer.Serialize(expires);
-
-        await context.AddInitScriptAsync($$"""
-            try {
-              sessionStorage.setItem('cista_jwt', {{tokenJson}});
-              sessionStorage.setItem('cista_jwt_expires', {{expiresJson}});
-            } catch (e) { /* sessionStorage 未利用時は無視 */ }
-        """);
-
-        return context;
+    public async Task NavigateInSameSessionAsync(IPage page, string target)
+    {
+        var url = new Uri(target);
+        if (url.GetLeftPart(UriPartial.Authority) != new Uri(BaseUrl).GetLeftPart(UriPartial.Authority))
+            throw new ArgumentException("The fixture navigation must stay on the same origin.");
+        if (new Uri(page.Url).AbsoluteUri == url.AbsoluteUri) return;
+        await page.EvaluateAsync("""
+            path => {
+                const link = document.createElement('a');
+                link.href = path;
+                document.body.appendChild(link);
+                link.click();
+                link.remove();
+            }
+            """, url.PathAndQuery + url.Fragment);
+        await page.WaitForURLAsync(url.AbsoluteUri, new() { Timeout = 60000 });
     }
 
     /// <summary>未認証ブラウザコンテキスト（認証ガードのテスト用）。</summary>

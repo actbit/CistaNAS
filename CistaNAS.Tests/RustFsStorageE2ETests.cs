@@ -100,6 +100,59 @@ public partial class RustFsStorageE2ETests(RustFsFixture fixture, ITestOutputHel
         output.WriteLine($"RustFS 到達確認成功: Endpoint={fixture.RustFsEndpoint}, Bucket={RustFsFixture.Bucket}");
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task S3_LongOrdinaryNameKeepsChunkIdsIndependent(bool emoji)
+    {
+        string volume = $"s3-long-name-{Guid.NewGuid():N}";
+        string name = emoji ? string.Concat(Enumerable.Repeat("🚀", 63)) + "xyz" : new string('a', 255);
+        Assert.Equal(255, System.Text.Encoding.UTF8.GetByteCount(name));
+        const string password = "synthetic-s3-volume";
+        using var auth = CreateAuthClient();
+        var api = new CistaNasApiClient(auth);
+        using var creation = await auth.PostAsJsonAsync("/api/v1/volumes/", new
+        {
+            name = volume, username = RustFsFixture.Username, password, encrypted = true,
+        });
+        Assert.Equal(HttpStatusCode.Created, creation.StatusCode);
+        byte[] original = new byte[4 * 1024 * 1024 + 7];
+        new Random(155).NextBytes(original);
+        string path = $"/api/v1/files/{volume}/{Uri.EscapeDataString(name)}";
+        using var uploaded = await auth.PostAsync(path, new ByteArrayContent(original));
+        uploaded.EnsureSuccessStatusCode();
+
+        using var s3 = new AmazonS3Client(RustFsFixture.AccessKey, RustFsFixture.SecretKey,
+            new AmazonS3Config { ServiceURL = fixture.RustFsEndpoint, ForcePathStyle = true });
+        async Task<string[]> IdsAsync()
+        {
+            var listing = await s3.ListObjectsV2Async(new ListObjectsV2Request
+            {
+                BucketName = RustFsFixture.Bucket, Prefix = $"{volume}/chunks/"
+            });
+            return listing.S3Objects.Select(o => o.Key.Split('/')[2]).Distinct().ToArray();
+        }
+        var initial = Assert.Single(await IdsAsync());
+        Assert.Matches("^upload-[a-f0-9]{32}$", initial);
+        await api.LockVolumeAsync(volume);
+        await api.MountVolumeAsync(volume, password);
+        Assert.Equal(original, await auth.GetByteArrayAsync(path));
+
+        byte[] update = [41, 42, 43, 44];
+        int offset = 4 * 1024 * 1024 - 2;
+        var patched = await api.PatchFileRangeAsync(volume, name, offset, update);
+        Assert.Equal(name, patched.Name);
+        Assert.Equal(original.Length, patched.Length);
+        var after = await IdsAsync();
+        Assert.Contains(after, id => System.Text.RegularExpressions.Regex.IsMatch(id, "^patch-[a-f0-9]{32}$"));
+        Assert.All(after, id => Assert.Matches("^(upload|patch)-[a-f0-9]{32}$", id));
+        update.CopyTo(original, offset);
+        await api.LockVolumeAsync(volume);
+        await api.MountVolumeAsync(volume, password);
+        Assert.Equal(original, await auth.GetByteArrayAsync(path));
+        await api.LockVolumeAsync(volume);
+    }
+
     [Fact]
     public async Task S3_02_ServerEncryptedVolume_Creation_And_Mount()
     {
@@ -180,6 +233,128 @@ public partial class RustFsStorageE2ETests(RustFsFixture fixture, ITestOutputHel
         Assert.True(delResp.IsSuccessStatusCode);
 
         output.WriteLine($"S3 ファイル一覧・削除成功: ボリューム={volName}");
+    }
+
+    [Fact]
+    public async Task S3_PinnedPersonalHashKeepsPendingOverwritePrivate()
+    {
+        string volume = $"s3-pinned-hash-{Guid.NewGuid():N}";
+        byte[] master = E2eeCrypto.GenerateMasterKey();
+        byte[] salt = RandomNumberGenerator.GetBytes(16);
+        byte[] kek = E2eeCrypto.DeriveKek(RustFsFixture.Username, RustFsFixture.Password, salt, 1000);
+        byte[] fileSalt = E2eeCrypto.GenerateFileSalt();
+        byte[] fileKey = E2eeCrypto.DeriveFileKey(master, fileSalt);
+        try
+        {
+            var (nonce, wrapped, tag) = E2eeCrypto.WrapMasterKey(master, kek);
+            await Api.CreateVolumeAsync(volume, RustFsFixture.Username, nonce, wrapped, tag, salt, 1000);
+            await Api.MountAsync(volume);
+            using var readerHttp = CreateAuthClient();
+            var reader = new CistaNasApiClient(readerHttp);
+
+            byte[] oldPlain = [1, 2, 3, 4];
+            byte[] newPlain = [5, 6, 7, 8];
+            byte[] oldCipher = E2eeCrypto.EncryptChunk(oldPlain, fileKey, 0, fileSalt, isFirstChunk: true);
+            byte[] newCipher = E2eeCrypto.EncryptChunk(newPlain, fileKey, 0, fileSalt, isFirstChunk: true);
+            string oldHash = Convert.ToHexString(SHA256.HashData(oldCipher));
+            string newHash = Convert.ToHexString(SHA256.HashData(newCipher));
+            var (fileId, lease) = await Api.CreateFileAsync(
+                volume, E2eeCrypto.EncryptFilename("pinned.bin", master), oldCipher.Length, 1);
+            try
+            {
+                await Api.UploadChunkAsync(volume, fileId, 0, oldCipher, lease);
+                long oldGeneration = (await Api.FinalizeFileAsync(volume, fileId, oldCipher.Length, lease, 1)).GetValueOrDefault();
+                Assert.True(oldGeneration > 0);
+
+                // Hold the body of a real HTTP overwrite open while the server owns the volume gate.
+                // A generation-pinned reader must finish while an ordinary unpinned reader waits.
+                using var writerHttp = CreateAuthClient();
+                using var pending = new HeldChunkContent(newCipher);
+                pending.Headers.ContentType = new MediaTypeHeaderValue("application/octet-stream");
+                using var request = new HttpRequestMessage(HttpMethod.Post,
+                    $"/api/v1/e2ee/{volume}/upload-chunk/{fileId}/0?replace=true") { Content = pending };
+                request.Headers.Add("X-CistaNAS-Write-Lease", lease);
+                request.Headers.Add("X-Chunk-KeyEpoch", "0");
+                using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(45));
+                var upload = writerHttp.SendAsync(request, deadline.Token);
+                Task<(string? Hash, int Revision)>? unpinned = null;
+                try
+                {
+                    await pending.Started.Task.WaitAsync(deadline.Token);
+                    // First client-side bytes do not prove that Kestrel has entered the volume gate.
+                    // Require observed blocking on the unpinned route before measuring the pinned route.
+                    // Any early probe must still return the correct committed hash; never skip this proof.
+                    var probeUntil = System.Diagnostics.Stopwatch.StartNew();
+                    while (true)
+                    {
+                        Assert.False(upload.IsCompleted);
+                        unpinned = reader.GetChunkHashAsync(volume, fileId, 0, ct: deadline.Token);
+                        if (!ReferenceEquals(unpinned, await Task.WhenAny(unpinned, Task.Delay(1500, deadline.Token))))
+                            break;
+                        Assert.Equal((oldHash, 0), await unpinned);
+                        Assert.True(probeUntil.Elapsed < TimeSpan.FromSeconds(12),
+                            "The deliberately held HTTP upload did not acquire the volume gate.");
+                        await Task.Delay(100, deadline.Token);
+                    }
+                    Assert.Equal((oldHash, 0), await reader.GetChunkHashAsync(volume, fileId, 0,
+                        contentGeneration: oldGeneration, ct: deadline.Token).WaitAsync(TimeSpan.FromSeconds(12)));
+                    Assert.False(upload.IsCompleted);
+                    Assert.False(unpinned.IsCompleted);
+                }
+                finally
+                {
+                    pending.Release.TrySetResult();
+                    using var result = await upload.WaitAsync(deadline.Token);
+                    result.EnsureSuccessStatusCode();
+                }
+                Assert.Equal((oldHash, 0), await unpinned!.WaitAsync(deadline.Token));
+                Assert.Equal((oldHash, 0), await reader.GetChunkHashAsync(volume, fileId, 0, contentGeneration: oldGeneration));
+                Assert.Equal((oldHash, 0), await reader.GetChunkHashAsync(volume, fileId, 0));
+                Assert.Equal((newHash, 1), await Api.GetChunkHashAsync(volume, fileId, 0, lease, oldGeneration));
+                var oldRead = await reader.DownloadChunkAsync(volume, fileId, 0, contentGeneration: oldGeneration);
+                Assert.Equal(oldPlain, E2eeCrypto.DecryptChunk(oldRead.Data, fileKey, 0, out _));
+
+                long newGeneration = (await Api.FinalizeFileAsync(volume, fileId, newCipher.Length, lease, 1)).GetValueOrDefault();
+                Assert.True(newGeneration > oldGeneration);
+                await Assert.ThrowsAsync<E2eeReadIntegrityChangedException>(() =>
+                    reader.GetChunkHashAsync(volume, fileId, 0, contentGeneration: oldGeneration));
+                Assert.Equal((newHash, 1), await reader.GetChunkHashAsync(volume, fileId, 0, contentGeneration: newGeneration));
+                Assert.Equal((newHash, 1), await reader.GetChunkHashAsync(volume, fileId, 0));
+                var newRead = await reader.DownloadChunkAsync(volume, fileId, 0, contentGeneration: newGeneration);
+                Assert.Equal(newPlain, E2eeCrypto.DecryptChunk(newRead.Data, fileKey, 0, out _));
+            }
+            finally
+            {
+                await Api.ReleaseWriteLeaseAsync(volume, fileId, lease);
+            }
+        }
+        finally
+        {
+            CryptographicOperations.ZeroMemory(kek);
+            CryptographicOperations.ZeroMemory(fileKey);
+            CryptographicOperations.ZeroMemory(master);
+        }
+    }
+
+    private sealed class HeldChunkContent(byte[] body) : HttpContent
+    {
+        internal TaskCompletionSource Started { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        internal TaskCompletionSource Release { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        protected override bool TryComputeLength(out long length)
+        {
+            length = body.Length;
+            return true;
+        }
+
+        protected override async Task SerializeToStreamAsync(Stream stream, TransportContext? context)
+        {
+            await stream.WriteAsync(body.AsMemory(0, 1));
+            await stream.FlushAsync();
+            Started.TrySetResult();
+            await Release.Task.WaitAsync(TimeSpan.FromSeconds(40));
+            await stream.WriteAsync(body.AsMemory(1));
+        }
     }
 
     [Fact]

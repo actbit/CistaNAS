@@ -463,14 +463,33 @@ public sealed class E2eeFileService
         string volumeName, string fileId, int chunkIndex, CancellationToken ct = default,
         string? leaseToken = null, bool committedOnly = false, long? expectedContentGeneration = null)
     {
-        GetE2eeHeader(volumeName);
+        var header = GetE2eeHeader(volumeName);
 
-        // ボリュームゲートでカタログ読み取りの整合性を保証
-        var volGate = _volumeGates.GetOrAdd(volumeName, _ => new SemaphoreSlim(1, 1));
-        await volGate.WaitAsync(ct);
+        // A single S3 catalog object is atomically published. Only a generation-pinned,
+        // committed, personal v1 reader can use a fresh snapshot without the writer gate.
+        // Unpinned, writer, group, DB-authoritative and other stores retain their gate.
+        bool readSnapshot = committedOnly && string.IsNullOrEmpty(leaseToken)
+            && expectedContentGeneration is > 0 && _storage is S3StorageProvider
+            && IsLegacyPersonalVolume(volumeName) && !header.IsGroupE2ee && !header.RequiresGroupTransport
+            && header.KeyEpoch == 0 && !string.IsNullOrEmpty(header.VolumeId)
+            && _dbCatalog?.Targets(volumeName) != true;
+        string? volumeId = header.VolumeId;
+        var volGate = readSnapshot ? null : _volumeGates.GetOrAdd(volumeName, _ => new SemaphoreSlim(1, 1));
+        if (volGate is not null) await volGate.WaitAsync(ct);
         try
         {
-            var catalog = await LoadCatalogAsync(volumeName, ct, fileId);
+            var catalog = readSnapshot
+                ? ParseCatalog(await ReadCatalogBytesAsync(volumeName, ct))
+                : await LoadCatalogAsync(volumeName, ct, fileId);
+            if (readSnapshot)
+            {
+                await ValidateLegacyReadAsync(volumeName, ct);
+                var current = GetE2eeHeader(volumeName);
+                if (!ReferenceEquals(header, current) || current.VolumeId != volumeId
+                    || current.IsGroupE2ee || current.RequiresGroupTransport || current.KeyEpoch != 0
+                    || _dbCatalog?.Targets(volumeName) == true)
+                    throw new E2eeReadIntegrityException("The mounted personal volume changed while reading the committed snapshot.");
+            }
 
             if (!catalog.Files.TryGetValue(fileId, out var entry))
                 return (null, 0);
@@ -495,7 +514,7 @@ public sealed class E2eeFileService
         }
         finally
         {
-            volGate.Release();
+            volGate?.Release();
         }
     }
 

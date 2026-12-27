@@ -50,10 +50,10 @@ public class FileDownloadTests(PlaywrightWebAppFixture fixture)
         const string fileName = "normal-dl-test.txt";
         string volName = await CreateNormalVolumeWithFileAsync(fileName, "hello normal download");
 
-        await using var context = await fixture.CreateAuthenticatedContextAsync();
+        await using var context = await fixture.CreateAnonymousContextAsync();
         var page = await context.NewPageAsync();
 
-        await page.GotoAsync($"{fixture.BaseUrl}/files/{volName}");
+        await fixture.AuthenticateAndNavigateAsync(page, $"{fixture.BaseUrl}/files/{volName}");
         await page.WaitForFunctionAsync(
             $"() => document.body.textContent.includes('{fileName}')",
             options: new PageWaitForFunctionOptions { Timeout = 60000 });
