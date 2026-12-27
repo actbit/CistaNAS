@@ -62,6 +62,20 @@ public static partial class V8CommunicationIdentity
         return V8SlotSignatures.SignAttachment(attachment, key);
     }
 
+    /// <summary>Signs an exact initial public owner wrap; no server secret or volume key is retained.</summary>
+    public static V8SignedOwnerVolumeBootstrap SignOwnerVolumeCreation(ReadOnlySpan<byte> communicationPassphrase,
+        ReadOnlySpan<byte> salt, int version, V8OwnerBootstrapScope scope, V8SlotSignerPin enrolledIdentity,
+        V8OwnerPasswordWrap wrap)
+    {
+        if (scope.OwnerId != enrolledIdentity.UserId) throw new ArgumentException("The initial volume does not belong to this signer.");
+        var snapshot = V8OwnerVolumeCreationVerification.SnapshotWrap(wrap);
+        byte[] digest = V8OwnerVolumeCreationVerification.WrapDigest(snapshot);
+        byte[] message = V8OwnerVolumeCreationVerification.SigningMessage(scope, enrolledIdentity.Fingerprint, digest);
+        var key = DerivePrivateKey(communicationPassphrase, salt, version, scope.DeploymentId, scope.OwnerId);
+        RequireEnrolledKey(key, enrolledIdentity);
+        return new(snapshot, new(scope, enrolledIdentity.Fingerprint.ToUpperInvariant(), digest, V8SlotSignatures.Sign(message, key)));
+    }
+
     private static void RequireEnrolledKey(MLDsaPrivateKeyParameters key, V8SlotSignerPin enrolledIdentity)
     {
         if (!string.Equals(V8SlotSignatures.GetFingerprint(key.GetPublicKeyEncoded()),

@@ -598,7 +598,19 @@ public sealed partial class V8SignedNamespaceRestoreTests
                         using var material = V8OwnerPasswordBootstrap.Create(new(deployment, otherVolume, owner, 8, 1), stockVolumePassword);
                         CryptographicOperations.ZeroMemory(otherGroup); otherGroup = material.GroupKey.Borrow().ToArray(); wrap = material.PasswordWrap;
                     }
-                    Assert.Equal(V8BootstrapResult.Created,
+                    if (seaweed)
+                    {
+                        var bootstrap = new V8VolumeBootstrap(source);
+                        var initial = new V8OwnerBootstrapScope(deployment, otherVolume, owner, 8, 1);
+                        var signedBootstrap = V8CommunicationIdentity.SignOwnerVolumeCreation(phrase, enrollment.Salt, 1, initial, pin, wrap);
+                        Assert.Equal(V8BootstrapResult.Created, await bootstrap.CreateSignedAsync(deployment, owner, otherVolume, pin, signedBootstrap));
+                        Assert.Equal(V8BootstrapResult.AlreadyCreated, await bootstrap.CreateSignedAsync(deployment, owner, otherVolume, pin, signedBootstrap));
+                        Assert.Equal(V8BootstrapResult.Conflict, await bootstrap.CreateAsync(deployment, owner, otherVolume, wrap));
+                        byte[] invalidSignature = signedBootstrap.Proof.Signature.ToArray(); invalidSignature[0] ^= 1;
+                        Assert.Equal(V8BootstrapResult.Invalid, await bootstrap.CreateSignedAsync(deployment, owner, otherVolume, pin,
+                            signedBootstrap with { Proof = signedBootstrap.Proof with { Signature = invalidSignature } }));
+                    }
+                    else Assert.Equal(V8BootstrapResult.Created,
                         await new V8VolumeBootstrap(source).CreateAsync(deployment, owner, otherVolume, wrap));
                     await CommitAsync(source, otherFile, 0, otherBytes, "other-volume.bin", volumeGroup: otherGroup);
                     if (seaweed)
@@ -820,7 +832,18 @@ public sealed partial class V8SignedNamespaceRestoreTests
                             await tampered.SaveChangesAsync();
                             await Assert.ThrowsAsync<InvalidDataException>(() => V8StoppedControlPlaneVerifier.VerifyAsync(tampered, [first, second], TimeSpan.FromMinutes(1)));
                         }
+                        Assert.True(await new V8VolumeBootstrap(recoveredDb).VerifyCreationProofAsync(deployment, otherVolume, pin, default));
+                        await using (var proofDump = File.OpenRead(publishedDump))
+                        await using (var proofDb = await RestoreMulti(proofDump, "creation_proof_tampered", default))
+                        {
+                            var proofRow = await proofDb.Set<V8OwnerVolumeCreationProofRecord>().SingleAsync();
+                            var invalid = JsonSerializer.Deserialize<V8OwnerVolumeCreationProof>(proofRow.Proof)!;
+                            invalid.Signature[0] ^= 1; proofRow.Proof = JsonSerializer.SerializeToUtf8Bytes(invalid);
+                            await proofDb.SaveChangesAsync();
+                            await Assert.ThrowsAsync<InvalidDataException>(() => V8StoppedControlPlaneVerifier.VerifyAsync(proofDb, [first, second], TimeSpan.FromMinutes(1)));
+                        }
                         Assert.Equal(verifiedControls, await V8StoppedControlPlaneVerifier.VerifyAsync(recoveredDb, [first, second], TimeSpan.FromMinutes(1)));
+                        Console.WriteLine("V8_PG_SIGNED_VOLUME_CREATION ATOMIC_PROOF EXACT_REPLAY UNSIGNED_REPLAY_REFUSED INDEPENDENT_RESTORE TAMPER_REFUSED");
                         Console.WriteLine("V8_PG_CONTROL_PLANE SIGNED_ID_SLOT_ATTACHMENT REVOKED_TOMBSTONE INDEPENDENT_KEY_EQUAL ROSTER_ATTACHMENT_QUOTA_REFUSED");
                         await using (var quarantine = Open("multi_verified"))
                         {

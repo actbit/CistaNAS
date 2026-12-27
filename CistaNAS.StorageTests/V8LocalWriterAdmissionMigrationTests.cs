@@ -62,9 +62,10 @@ public sealed class V8LocalWriterAdmissionMigrationTests
         Assert.Empty(await db.Database.GetPendingMigrationsAsync());
         var migrator = db.GetService<IMigrator>();
         await migrator.MigrateAsync(prior);
-        Assert.Equal(new[] { latest }, await db.Database.GetPendingMigrationsAsync());
-        await db.Database.MigrateAsync();
-        Assert.Empty(await db.Database.GetPendingMigrationsAsync());
+        string proofMigration = pg ? "20261227140201_V8OwnerVolumeCreationProof" : "20261227140200_V8OwnerVolumeCreationProof";
+        Assert.Equal(new[] { latest, proofMigration }, await db.Database.GetPendingMigrationsAsync());
+        await migrator.MigrateAsync(latest);
+        Assert.Equal(new[] { proofMigration }, await db.Database.GetPendingMigrationsAsync());
         Guid deployment = Guid.NewGuid(), writer = Guid.NewGuid(), revision = Guid.NewGuid();
         db.Set<V8LocalWriterAdmissionRecord>().Add(new()
         {
@@ -76,6 +77,8 @@ public sealed class V8LocalWriterAdmissionMigrationTests
         var applied = (await db.Database.GetAppliedMigrationsAsync()).ToArray();
         await Assert.ThrowsAnyAsync<DbException>(() => migrator.MigrateAsync(prior));
         Assert.Equal(applied, await db.Database.GetAppliedMigrationsAsync());
+        Assert.Equal(new[] { proofMigration }, await db.Database.GetPendingMigrationsAsync());
+        await db.Database.MigrateAsync();
         Assert.Empty(await db.Database.GetPendingMigrationsAsync());
         var claim = await db.Set<V8LocalWriterAdmissionRecord>().AsNoTracking().SingleAsync();
         Assert.Equal(deployment, claim.DeploymentId);
@@ -85,5 +88,16 @@ public sealed class V8LocalWriterAdmissionMigrationTests
         Assert.Equal(new string('B', 64), claim.VerifiedOwnerSetSha256);
         Assert.Equal(new string('C', 64), claim.VerifiedCutSha256);
         Console.WriteLine($"V8_LOCAL_WRITER_MIGRATION_DOWNGRADE_GUARD {(pg ? "PG" : "SQLITE")}");
+        // Separately prove the new table cannot be dropped with a durable proof,
+        // without relying on the older writer guard to make this rollback fail.
+        Guid volume = Guid.NewGuid();
+        db.Set<V8OwnerVolumeCreationProofRecord>().Add(new() { DeploymentId = deployment, VolumeId = volume, Proof = [1] });
+        await db.SaveChangesAsync();
+        var withProof = (await db.Database.GetAppliedMigrationsAsync()).ToArray();
+        await Assert.ThrowsAnyAsync<DbException>(() => migrator.MigrateAsync(latest));
+        Assert.Equal(withProof, await db.Database.GetAppliedMigrationsAsync());
+        Assert.Empty(await db.Database.GetPendingMigrationsAsync());
+        Assert.Equal(new byte[] { 1 }, (await db.Set<V8OwnerVolumeCreationProofRecord>().AsNoTracking().SingleAsync()).Proof);
+        Console.WriteLine($"V8_SIGNED_VOLUME_MIGRATION_DOWNGRADE_GUARD {(pg ? "PG" : "SQLITE")}");
     }
 }

@@ -450,6 +450,24 @@ namespace CistaNAS.Web.Migrations.PostgreSql.Migrations
                     b.ToTable("V8LocalWriterAdmissions", (string)null);
                 });
 
+            modelBuilder.Entity("CistaNAS.Web.Identity.V8OwnerVolumeCreationProofRecord", b =>
+                {
+                    b.Property<Guid>("DeploymentId")
+                        .HasColumnType("uuid");
+
+                    b.Property<Guid>("VolumeId")
+                        .HasColumnType("uuid");
+
+                    b.Property<byte[]>("Proof")
+                        .IsRequired()
+                        .HasMaxLength(8192)
+                        .HasColumnType("bytea");
+
+                    b.HasKey("DeploymentId", "VolumeId");
+
+                    b.ToTable("V8OwnerVolumeCreationProofs", (string)null);
+                });
+
             modelBuilder.Entity("CistaNAS.Web.Identity.V8DeltaAdmissionRecord", b =>
                 {
                     b.Property<Guid>("DeploymentId")

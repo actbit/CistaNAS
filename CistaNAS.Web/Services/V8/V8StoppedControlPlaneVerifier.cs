@@ -47,6 +47,17 @@ internal static class V8StoppedControlPlaneVerifier
                     cut.IndependentlyPinnedOwner.Fingerprint, out _))
                 throw new InvalidDataException("The stopped control-plane owner does not match its independent pin.");
 
+        var creationProofs = await db.Set<V8OwnerVolumeCreationProofRecord>().AsNoTracking().Select(p => new { p.DeploymentId, p.VolumeId })
+            .Take(cuts.Length + 1).ToArrayAsync(stop);
+        if (creationProofs.Length > cuts.Length) throw new InvalidDataException("Unexpected stopped signed volume creation proofs.");
+        var bootstrap = new V8VolumeBootstrap(db);
+        foreach (var proof in creationProofs)
+        {
+            var cut = cuts.SingleOrDefault(c => c.Expected.DeploymentId == proof.DeploymentId && c.Expected.VolumeId == proof.VolumeId);
+            if (cut is null || !await bootstrap.VerifyCreationProofAsync(proof.DeploymentId, proof.VolumeId, cut.IndependentlyPinnedOwner, stop))
+                throw new InvalidDataException("The stopped signed initial owner volume proof is invalid.");
+        }
+
         var slots = await db.V8VolumeSlots.AsNoTracking().Select(s => new
         {
             s.SlotId, s.DeploymentId, s.RecipientId, s.PolicyGeneration, s.MaxVolumes, s.VolumeCount,
