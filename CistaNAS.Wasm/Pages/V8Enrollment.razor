@@ -33,7 +33,7 @@ else
             <textarea id="v8-enroll-card" class="form-control" rows="4" readonly>@JsonSerializer.Serialize(card, new JsonSerializerOptions(JsonSerializerDefaults.Web))</textarea>
             <p id="v8-enroll-fingerprint">@card.Fingerprint</p>
         }
-        else if (_client?.IsNormalControlPlaneReadOnly == true)
+        else if (_client?.CanWriteExistingVolumeControlPlane == false)
         {
             <p>このサーバーでは署名 ID の登録はできません。</p>
         }
@@ -96,7 +96,7 @@ else
 
     private async Task PrepareAsync()
     {
-        if (_busy || _draft is not null || _state is not { Enrollment: null } state || _client is not { IsNormalControlPlaneReadOnly: false } client) return;
+        if (_busy || _draft is not null || _state is not { Enrollment: null } state || _client is not { CanWriteExistingVolumeControlPlane: true } client) return;
         _busy = true; _status = null;
         var stop = _lifetime.Token;
         byte[] a = [], b = [];

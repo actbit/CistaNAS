@@ -112,7 +112,7 @@ else
         {
             candidate = V8BrowserOwnerTransport.Open(new Uri(Nav.BaseUri), token, Auth, _version);
             var state = await candidate.GetOwnAsync(stop) ?? throw new InvalidDataException();
-            if (candidate.IsNormalControlPlaneReadOnly) throw new NotSupportedException();
+            if (!candidate.CanWriteExistingVolumeControlPlane) throw new NotSupportedException();
             workspace = new(candidate, state, deployment, new(_selfId, _selfPin), stop);
             var page = await workspace.ListAsync(ct: stop) ?? throw new InvalidDataException();
             if (!Current(stop)) return;

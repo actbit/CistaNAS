@@ -16,13 +16,14 @@ namespace CistaNAS.Web.Services.V8;
 internal sealed class V8NormalWriteServing(Guid deployment, V8SequentialWriterDrain drain,
     IPAddress address, int port, bool normalHttps, Func<string, bool> hostAllowed, string certificatePath,
     string? certificatePassword, IStorageProvider storage, Func<AppDbContext> open,
-    V8NormalWriterAdmissionLimits limits, Func<CancellationToken, Task> close, IAsyncDisposable? ownedStorage = null) : IAsyncDisposable
+    V8NormalWriterAdmissionLimits limits, Func<CancellationToken, Task> close, IAsyncDisposable? ownedStorage = null, bool existingVolumeControlPlane = false) : IAsyncDisposable
 {
     internal Guid DeploymentId => deployment;
     internal V8SequentialWriterDrain Drain => drain;
     internal IPAddress Address => address;
     internal int Port => port;
     internal bool IsNormalHttps => normalHttps;
+    internal bool ExistingVolumeControlPlane => existingVolumeControlPlane;
     internal bool HostAllowed(string host) => hostAllowed(host);
     internal string CertificatePath => certificatePath;
     internal string? CertificatePassword => certificatePassword;
@@ -36,6 +37,8 @@ internal sealed class V8NormalWriteServing(Guid deployment, V8SequentialWriterDr
         CancellationToken ct = default)
     {
         var mode = options.V8.NormalPostgreSqlWriteServing;
+        if (options.V8.NormalLocalWriteServing.ExistingVolumeControlPlaneEnabled || options.V8.NormalHttpsWriteServing.ExistingVolumeControlPlaneEnabled)
+            throw new InvalidOperationException("Existing-volume control-plane mutation requires the prepared PostgreSQL writer profile.");
         if (!mode.Enabled)
         {
             var local = await V8NormalLocalWriteServing.TryPrepareAsync(configuration, options, ct);
@@ -117,7 +120,7 @@ internal sealed class V8NormalWriteServing(Guid deployment, V8SequentialWriterDr
             }
             return new(claim.Active.DeploymentId, claim.Drain, ip, mode.ListenPort, true,
                 host => hosts.Contains(host, StringComparer.OrdinalIgnoreCase), cert, mode.CertificatePassword,
-                storage, OpenPg, admission, RetainActiveAfterDrain, storage);
+                storage, OpenPg, admission, RetainActiveAfterDrain, storage, mode.ExistingVolumeControlPlaneEnabled);
         }
         catch { await storage.DisposeAsync(); throw; }
     }

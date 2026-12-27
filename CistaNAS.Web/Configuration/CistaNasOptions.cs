@@ -105,6 +105,8 @@ public sealed class V8NormalLocalWriteServingOptions
     public bool PreviousWritersStopped { get; set; }
     // Only the PostgreSQL normal HTTPS mode uses the explicit compatible-S3 proof.
     public bool CompatibleS3OptIn { get; set; }
+    // Existing-volume signing/slot/share mutations, only in explicitly prepared PostgreSQL HTTPS mode.
+    public bool ExistingVolumeControlPlaneEnabled { get; set; }
     public int LoopbackPort { get; set; }
     public string ListenAddress { get; set; } = "";
     public int ListenPort { get; set; }

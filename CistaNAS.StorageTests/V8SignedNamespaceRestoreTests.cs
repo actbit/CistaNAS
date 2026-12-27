@@ -579,6 +579,12 @@ public sealed partial class V8SignedNamespaceRestoreTests
             byte[] recipientSecret = "synthetic fixture recipient communication"u8.ToArray();
             byte[] slotSecret = "synthetic fixture recipient slot"u8.ToArray();
             const string recipient = "qa-snapshot-recipient";
+            const string newRecipient = "qa-snapshot-new-recipient";
+            const string newRecipientLogin = "synthetic PG new receiver9!";
+            byte[] newRecipientSecret = "synthetic new receiver communication"u8.ToArray();
+            byte[] newSlotSecret = "synthetic new receiver slot unlock"u8.ToArray();
+            V8IdentityEnrollment? newEnrollment = null;
+            Guid newSlotId = Guid.Empty;
             Guid slotId = Guid.NewGuid();
             V8IdentityEnrollment? recipientEnrollment = null;
             try
@@ -600,7 +606,9 @@ public sealed partial class V8SignedNamespaceRestoreTests
                         var account = new ApplicationUser { Id = recipient, UserName = recipient, NormalizedUserName = recipient.ToUpperInvariant(),
                             SecurityStamp = Guid.NewGuid().ToString("N") };
                         account.PasswordHash = new Argon2PasswordHasher(Options.Create(new CistaNasOptions())).HashPassword(account, "synthetic-PG-recipient9!");
-                        source.Users.Add(account); await source.SaveChangesAsync();
+                        var newAccount = new ApplicationUser { Id = newRecipient, UserName = newRecipient, NormalizedUserName = newRecipient.ToUpperInvariant(), SecurityStamp = Guid.NewGuid().ToString("N") };
+                        newAccount.PasswordHash = new Argon2PasswordHasher(Options.Create(new CistaNasOptions())).HashPassword(newAccount, newRecipientLogin);
+                        source.Users.AddRange(account, newAccount); await source.SaveChangesAsync();
                         var identities = new V8SigningIdentityRegistry(source);
                         recipientEnrollment = V8CommunicationIdentity.CreateEnrollment(recipientSecret, V8CommunicationIdentity.CreateSalt(), 1, deployment, recipient);
                         Assert.Equal(V8EnrollmentResult.Created, await identities.RegisterOwnAsync(deployment, recipient, recipientEnrollment, default));
@@ -1061,6 +1069,54 @@ public sealed partial class V8SignedNamespaceRestoreTests
                                     var entry2 = Assert.Single(after2.Entries.Where(e => e.RelativePath == stockName));
                                     using var finalReader = await client.OpenVerifiedOwnerPinnedFileAsync(session, saved2, entry2.VerifiedMetadata!, key, stop, stop);
                                     Assert.Equal(stockG2, await ReadAllAsync(finalReader, stop));
+                                    // Explicit partial control-plane mode: new recipient enrolls
+                                    // and creates a signed slot; owner shares an existing pinned
+                                    // volume only. No volume creation or legacy fallback.
+                                    Assert.True(client.IsVerifiedNormalWriterSession && client.CanWriteExistingVolumeControlPlane && client.IsNormalControlPlaneReadOnly);
+                                    Assert.Throws<NotSupportedException>(() => client.PrepareOwnerVolume(session, Guid.NewGuid(), stockVolumePassword));
+                                    using (var forbidden = new HttpRequestMessage(HttpMethod.Put, "/api/v8/owner/volumes/" + Guid.NewGuid().ToString("D")))
+                                    {
+                                        forbidden.Headers.Authorization = new System.Net.Http.Headers.AuthenticationHeaderValue("Bearer", token);
+                                        forbidden.Content = JsonContent.Create(new { passwordWrap = new { } });
+                                        using var absent = await auth.SendAsync(forbidden, stop);
+                                        Assert.True(absent.StatusCode is HttpStatusCode.NotFound or HttpStatusCode.MethodNotAllowed);
+                                    }
+                                    using var newLoginResponse = await auth.PostAsJsonAsync("/api/v1/auth/login", new { username = newRecipient, password = newRecipientLogin }, stop);
+                                    Assert.Equal(HttpStatusCode.OK, newLoginResponse.StatusCode);
+                                    using var newLogin = JsonDocument.Parse(await newLoginResponse.Content.ReadAsByteArrayAsync(stop));
+                                    using var receiver = new CistaNasV8SigningIdentityClient(origin, newLogin.RootElement.GetProperty("accessToken").GetString()!, TrustFixture());
+                                    var unenrolled = Assert.IsType<V8OwnSigningIdentity>(await receiver.GetOwnAsync(stop));
+                                    Assert.Null(unenrolled.Enrollment); Assert.True(receiver.CanWriteExistingVolumeControlPlane);
+                                    newEnrollment = receiver.PrepareEnrollment(unenrolled, newRecipientSecret);
+                                    Assert.Equal(V8SigningIdentityRegistration.Created, await receiver.PutOwnAsync(unenrolled, newEnrollment, stop));
+                                    var enrolled = Assert.IsType<V8OwnSigningIdentity>(await receiver.GetOwnAsync(stop));
+                                    var newPin = new V8SlotSignerPin(newRecipient, newEnrollment.Card.Fingerprint);
+                                    using var workspace = new V8ReceiverSlotWorkspace(receiver, enrolled, deployment, newPin, stop);
+                                    var verifiedOwner = V8VerifiedSlotOwner.Confirm(enrollment.Card, deployment, owner, pin.Fingerprint);
+                                    var newSlot = workspace.PrepareCreate([verifiedOwner], 1, newSlotSecret, newRecipientSecret, stop);
+                                    newSlotId = newSlot.SlotId;
+                                    Assert.Equal(V8ReceiverSlotCreation.Created, await workspace.SubmitAsync(newSlot, stop));
+                                    var newReceiverSession = receiver.BindReceiverSlots(enrolled, deployment, newPin);
+                                    var registration = Assert.IsType<V8ReceiverSlotRegistration>(await receiver.ReadReceiverSlotAsync(newReceiverSession, newSlotId, stop));
+                                    var target = Assert.IsType<CistaNasV8SigningIdentityClient.V8VerifiedShareTarget>(await client.ReadShareTargetAsync(session, newSlotId, newPin, stop));
+                                    var delivery = client.PreparePasswordOwnerDelivery(session, volume, ownerVolume, target, stockVolumePassword, phrase, stop);
+                                    Assert.Equal(V8OwnerDeliveryResult.Shared, await client.SendOwnerDeliveryAsync(session, delivery, stop));
+                                    Assert.Equal(V8OwnerDeliveryResult.AlreadyShared, await client.SendOwnerDeliveryAsync(session, delivery, stop));
+                                    var newShareScope = new V8SlotGroupKeyScope(deployment, newSlotId, volume, owner, 1, 1, V8SlotSignatures.GetPolicyDigest(registration.Policy));
+                                    var received = Assert.IsType<CistaNasV8SigningIdentityClient.V8ReceivedKey>(await receiver.ReadReceivedKeyAsync(newReceiverSession, newShareScope, registration, pin, stop));
+                                    byte[] unlockedReceiver = receiver.OpenReceivedKey(newReceiverSession, received, newSlotSecret);
+                                    try
+                                    {
+                                        Assert.Equal(key, unlockedReceiver);
+                                        var receiverNames = Assert.IsType<V8VerifiedNamespace>(await receiver.ListVerifiedReceiverNamespaceUsingGroupKeyAsync(newReceiverSession,
+                                            received, unlockedReceiver, stop, 5, stop));
+                                        var receiverEntry = Assert.Single(receiverNames.Entries.Where(e => e.RelativePath == stockName));
+                                        using var receiverReader = await receiver.OpenRecipientPinnedFileUsingGroupKeyAsync(newReceiverSession, received, receiverEntry.FileScope!,
+                                            receiverEntry.VerifiedMetadata!, unlockedReceiver, stop, stop);
+                                        Assert.Equal(stockG2, await ReadAllAsync(receiverReader, stop));
+                                    }
+                                    finally { CryptographicOperations.ZeroMemory(unlockedReceiver); }
+                                    Console.WriteLine("V8_PG_EXISTING_CONTROL_STOCK ENROLL_SLOT_SHARE EXACT_REPLAY RECIPIENT_G2_FULL_SHA VOLUME_CREATE_REFUSED");
                                 }
                                 finally { CryptographicOperations.ZeroMemory(key); }
                                 using var terminate = Process.Start(new ProcessStartInfo("kill") { UseShellExecute = false,
@@ -1099,6 +1155,17 @@ public sealed partial class V8SignedNamespaceRestoreTests
                         await using var runtimeDump = File.OpenRead(Path.Combine(runtimePair, V8QuiescedPostgreSqlPair.DumpFile));
                         await using var runtimeDb = await RestoreMulti(runtimeDump, "runtime_close_independent", stop);
                         var runtimeObjects = new LocalStorageProvider(Path.Combine(runtimePair, V8QuiescedLocalPair.ObjectsDirectory));
+                        Assert.Equal(new V8StoppedControlPlaneVerifier.Report(3, 2, 2, 1),
+                            await V8StoppedControlPlaneVerifier.VerifyAsync(runtimeDb, [finalFirst, second], TimeSpan.FromMinutes(1), stop));
+                        var recoveredNewEnrollment = Assert.IsType<V8IdentityEnrollment>(newEnrollment);
+                        var finalSlot = Assert.IsType<V8ReceiverSlotRegistration>(await new V8VolumeSlotRegistry(runtimeDb).ReadOwnAsync(newRecipient, deployment, newSlotId, stop));
+                        var finalEnvelope = Assert.IsType<V8SignedOwnerAttachment>(JsonSerializer.Deserialize<V8SignedOwnerAttachment>(Assert.IsType<byte[]>(await new V8VolumeSlotRegistry(runtimeDb).ReadEnvelopeAsync(deployment, newRecipient, newSlotId, volume, 1, stop))));
+                        var finalShareScope = new V8SlotGroupKeyScope(deployment, newSlotId, volume, owner, 1, 1, V8SlotSignatures.GetPolicyDigest(finalSlot.Policy));
+                        byte[] finalRecipientGroup = V8SlotGroupKeyEnvelope.OpenForRecipient(newSlotSecret, finalShareScope, finalSlot.Policy, finalSlot.PolicySignature,
+                            new(newRecipient, recoveredNewEnrollment.Card.Fingerprint), recoveredNewEnrollment.Card.SigningPublicKey,
+                            finalSlot.SlotEncryptionPublicKey, finalEnvelope.Attachment, finalEnvelope.Signature, enrollment.Card.SigningPublicKey);
+                        try { Assert.Equal(group, finalRecipientGroup); } finally { CryptographicOperations.ZeroMemory(finalRecipientGroup); }
+                        Console.WriteLine("V8_PG_EXISTING_CONTROL_INDEPENDENT ENROLL_SLOT_ATTACHMENT_RECOVERED RECIPIENT_KEY_EQUAL");
                         var runtimeSnapshot = Assert.IsType<V8NamespaceSnapshot>(await new V8NamespaceReadService(runtimeDb, runtimeObjects)
                             .ListAsync(deployment, volume, 1, owner, null, stop));
                         var runtimeListing = V8NamespaceProjection.Open(runtimeSnapshot, deployment, volume, 1, pin, enrollment.Card, group);
@@ -1155,6 +1222,7 @@ public sealed partial class V8SignedNamespaceRestoreTests
                             const string mode = "CistaNas__V8__NormalPostgreSqlWriteServing__";
                             start.Environment[mode + "Enabled"] = "true"; start.Environment[mode + "PreviousWritersStopped"] = "true";
                             start.Environment[mode + "CompatibleS3OptIn"] = "true";
+                            start.Environment[mode + "ExistingVolumeControlPlaneEnabled"] = "true";
                             start.Environment[mode + "ListenAddress"] = "127.0.0.1";
                             start.Environment[mode + "ListenPort"] = port.ToString(System.Globalization.CultureInfo.InvariantCulture);
                             start.Environment[mode + "CertificatePath"] = certPath; start.Environment[mode + "CertificatePassword"] = certPassword;
@@ -1272,7 +1340,7 @@ public sealed partial class V8SignedNamespaceRestoreTests
                 await VerifyLargeBudgetAsync(otherVolume, otherGroup);
 
             }
-            finally { CryptographicOperations.ZeroMemory(otherGroup); CryptographicOperations.ZeroMemory(recipientSecret); CryptographicOperations.ZeroMemory(slotSecret); }
+            finally { CryptographicOperations.ZeroMemory(otherGroup); CryptographicOperations.ZeroMemory(recipientSecret); CryptographicOperations.ZeroMemory(slotSecret); CryptographicOperations.ZeroMemory(newRecipientSecret); CryptographicOperations.ZeroMemory(newSlotSecret); }
         }
 
         async Task VerifyLargeBudgetAsync(Guid otherVolume, byte[] otherGroup)

@@ -136,7 +136,7 @@ public sealed class V8ReceiverSlotWorkspace : IDisposable
     {
         using var operation = BeginOperation(ct);
         var token = operation.Token;
-        if (_client.IsNormalControlPlaneReadOnly) throw new NotSupportedException("The V8 control plane is read-only.");
+        if (!_client.CanWriteExistingVolumeControlPlane) throw new NotSupportedException("The V8 control plane is read-only.");
         ArgumentNullException.ThrowIfNull(deriveArgonBase);
         var pins = ValidateOwners(allowedOwners, maxVolumes);
         RequirePassphrase(slotPassphrase.Span, nameof(slotPassphrase));
