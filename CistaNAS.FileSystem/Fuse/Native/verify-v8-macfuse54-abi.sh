@@ -18,15 +18,33 @@ curl --fail --location --silent --show-error --proto '=https' --output "$work/ma
 printf '%s  %s\n' 861814f0ac7fa8f6547ea40cdd49a36ac84bcc7d34f38a1fa74e8cf68b0401c5 "$work/macfuse.dmg" | shasum -a 256 -c -
 hdiutil attach -readonly -nobrowse -mountpoint "$work/image" "$work/macfuse.dmg"
 mounted=1
-find "$work/image" -name '*.pkg' -type f > "$work/packages"
-test "$(wc -l < "$work/packages" | tr -d ' ')" = 1
-pkg="$(cat "$work/packages")"
+# The signed image can contain both an installer and auxiliary packages.
+# Prefer the documented root installer, otherwise require one unambiguous
+# package. Do not recurse into package bundles or follow symlinks.
+find "$work/image" -name '*.pkg' -prune -print > "$work/packages"
+if [ -e "$work/image/Install macFUSE.pkg" ] && [ ! -L "$work/image/Install macFUSE.pkg" ]; then
+    pkg="$work/image/Install macFUSE.pkg"
+elif [ "$(wc -l < "$work/packages" | tr -d ' ')" = 1 ]; then
+    pkg="$(cat "$work/packages")"
+    test ! -L "$pkg"
+else
+    echo "Ambiguous or missing vendor package; public image entries:"
+    ls -la "$work/image"
+    cat "$work/packages"
+    exit 1
+fi
+printf 'V8_MACFUSE54_PACKAGE %s\n' "$(basename "$pkg")"
 pkgutil --check-signature "$pkg"
 pkgutil --expand-full "$pkg" "$work/expanded"
 hdiutil detach "$work/image"
 mounted=0
 find "$work/expanded" -type f -path '*/fuse3/fuse.h' > "$work/headers"
-test "$(wc -l < "$work/headers" | tr -d ' ')" = 1
+if [ "$(wc -l < "$work/headers" | tr -d ' ')" != 1 ]; then
+    echo "Unexpected vendor header location:"
+    find "$work/expanded" -name fuse.h -print
+    cat "$work/headers"
+    exit 1
+fi
 headers="$(dirname "$(cat "$work/headers")")"
 src="$(cd "$(dirname "$0")" && pwd)"
 xcrun clang -std=c11 -D_DARWIN_C_SOURCE -Wall -Wextra -Werror \
