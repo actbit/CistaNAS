@@ -39,6 +39,22 @@ public sealed class V8NormalWriterAdmissionLimitTests
         Assert.Throws<InvalidDataException>(() => V8NormalWriterAdmissionLimits.Create(mode, 2, new(onePin, TimeSpan.FromMinutes(2))));
     }
 
+    [Fact]
+    public void StrictPolicyIncludesAllNormalAdmissionRoutesAndEveryFutureVolume()
+    {
+        var mode = new V8NormalLocalWriteServingOptions { RequireSignedVolumeCreationProofs = true };
+        var policy = V8NormalWriterAdmissionLimits.Default;
+        long all = checked(8 * (policy.Sequential.MaxRetainedCiphertextBytes + policy.Overlay.MaxRetainedBytes
+            + V8AdmissionLimits.Default.RetainedBytes + V8DeltaWriteLimits.Default.RetainedChangedBytes));
+        Assert.Equal(all, policy.RequiredFutureCiphertextHeadroom(8));
+        Assert.Throws<InvalidDataException>(() => V8NormalWriterAdmissionLimits.Create(mode, 8, V8PairVerificationBudget.Default));
+        mode.VerificationMaxCiphertextBytes = all - 1;
+        Assert.Throws<InvalidDataException>(() => V8NormalWriterAdmissionLimits.Create(mode, 8, new(all - 1, TimeSpan.FromMinutes(5))));
+        mode.VerificationMaxCiphertextBytes = all;
+        Assert.Equal(policy, V8NormalWriterAdmissionLimits.Create(mode, 8, new(all, TimeSpan.FromMinutes(5))));
+        Assert.Throws<InvalidDataException>(() => V8NormalWriterAdmissionLimits.Create(mode, 8, new(all + 1, TimeSpan.FromMinutes(5))));
+    }
+
     [Theory]
     [InlineData(0, 16777216L)]
     [InlineData(17, 16777216L)]
