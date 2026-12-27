@@ -965,9 +965,9 @@ public sealed partial class V8SignedNamespaceRestoreTests
                                     var before = Assert.IsType<V8VerifiedNamespace>(await client.ListVerifiedOwnerNamespaceAsync(session,
                                         enrollment.Card, volume, 1, key, stop, 3, stop));
                                     var original = Assert.Single(before.Entries.Where(e => e.RelativePath == "survey.bin"));
-                                    using (var reader = await client.OpenVerifiedOwnerPinnedFileAsync(session, original.FileScope!,
+                                    using (var originalReader = await client.OpenVerifiedOwnerPinnedFileAsync(session, original.FileScope!,
                                         original.VerifiedMetadata!, key, stop, stop))
-                                        Assert.Equal(g1, await ReadAllAsync(reader, stop));
+                                        Assert.Equal(g1, await ReadAllAsync(originalReader, stop));
                                     byte[] stockG1 = Enumerable.Range(0, 2 * 1024 * 1024 + 13).Select(i => (byte)(i * 11 + 7)).ToArray();
                                     using var draft1 = await client.PrepareNormalOwnerStreamAsync(session, ownerVolume, enrollment.Card,
                                         stockName, stockG1.Length, null, null, 3, stockVolumePassword, phrase, stop, stop);
@@ -977,8 +977,8 @@ public sealed partial class V8SignedNamespaceRestoreTests
                                     var after1 = Assert.IsType<V8VerifiedNamespace>(await client.ListVerifiedOwnerNamespaceAsync(session,
                                         enrollment.Card, volume, 1, key, stop, 4, stop));
                                     var entry1 = Assert.Single(after1.Entries.Where(e => e.RelativePath == stockName));
-                                    using (var reader = await client.OpenVerifiedOwnerPinnedFileAsync(session, saved1, entry1.VerifiedMetadata!, key, stop, stop))
-                                        Assert.Equal(stockG1, await ReadAllAsync(reader, stop));
+                                    using (var firstSavedReader = await client.OpenVerifiedOwnerPinnedFileAsync(session, saved1, entry1.VerifiedMetadata!, key, stop, stop))
+                                        Assert.Equal(stockG1, await ReadAllAsync(firstSavedReader, stop));
                                     using var draft2 = await client.PrepareNormalOwnerStreamAsync(session, ownerVolume, enrollment.Card,
                                         stockName, stockG2.Length, stockName, saved1, 4, stockVolumePassword, phrase, stop, stop);
                                     using var input2 = new MemoryStream(stockG2, writable: false);
