@@ -383,7 +383,10 @@ builder.Services.Configure<ForwardedHeadersOptions>(forwarded =>
 
 // ---- Service 層 DI 登録 ----
 if (normalWriter is not null)
+{
     builder.Services.AddVerifiedV8NormalReadServices(cista, normalWriter.Storage);
+    if (normalWriter.VaultClaim is not null) builder.Services.AddScoped<V8PasswordVaultStore>();
+}
 else if (normalRead is not null)
     builder.Services.AddVerifiedV8NormalReadServices(cista, normalRead.Storage);
 else if (pairedOwner is null)
@@ -499,7 +502,7 @@ if (normalRead is not null || normalWriter is not null)
     // enrollment, volume creation, receiver slots and delivery stay read-only.
     app.MapV8SigningIdentity(deployment, readOnly: !existingControls, writerDrain: normalWriter?.Drain, normalReadOnly: normalWriter is null,
         normalLocalWriter: normalWriter is { IsNormalHttps: false }, normalResolvedWriter: normalWriter is { IsNormalHttps: true }, normalExistingVolumeControls: existingControls,
-        normalSignedVolumeCreation: normalWriter?.DynamicSignedVolumeCreation == true);
+        normalSignedVolumeCreation: normalWriter?.DynamicSignedVolumeCreation == true, normalVaultMode: normalWriter?.VaultOwnerMode);
     // A separately opted-in signed creation route retains the independently pinned owner set.
     app.MapV8OwnerVolumes(deployment, readOnly: true, writerDrain: normalWriter?.Drain, normalReadOnly: normalWriter is null,
         normalLocalWriter: normalWriter is { IsNormalHttps: false }, normalResolvedWriter: normalWriter is { IsNormalHttps: true }, normalExistingVolumeControls: existingControls,
@@ -508,6 +511,8 @@ if (normalRead is not null || normalWriter is not null)
     // Use the existing bounded metadata bucket, not the unrelated general IP API window.
     app.MapV8ReceiverSlots(deployment, writerDrain: normalWriter?.Drain, readOnly: !existingControls, useMetadataReadRateLimit: true);
     app.MapV8SlotDelivery(deployment, writerDrain: normalWriter?.Drain, readOnly: !existingControls, useMetadataReadRateLimit: true);
+    if (normalWriter?.VaultClaim is { } vaultClaim && normalWriter.VaultOwnerMode is { } vaultMode)
+        app.MapVerifiedV8PasswordVault(deployment, normalWriter.Drain, vaultClaim, vaultMode);
     app.MapV8NamespaceReads(deployment, objects, useMetadataReadRateLimit: true);
     if (normalWriter is null)
         app.MapV8PinnedFileReads(deployment, objects, readOnly: true, useMetadataReadRateLimit: true);

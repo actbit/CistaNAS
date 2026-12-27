@@ -137,10 +137,12 @@ public sealed class MobileV8ReceiverSlotsViewModelTests
     }
 
     [Theory]
-    [InlineData("verified-normal-writer-v1", true)]
-    [InlineData("verified-normal-writer-existing-control-v1", false)]
-    [InlineData("verified-normal-writer-signed-volume-control-v1", false)]
-    public async Task ExplicitNormalModesGateReceiverSlotMutationWithoutEnablingLegacyControls(string mode, bool readOnly)
+    [InlineData("verified-normal-writer-v1", true, false)]
+    [InlineData("verified-normal-writer-existing-control-v1", false, false)]
+    [InlineData("verified-normal-writer-signed-volume-control-v1", false, false)]
+    [InlineData("verified-normal-writer-existing-vault-control-v1", false, true)]
+    [InlineData("verified-normal-writer-signed-volume-vault-control-v1", false, true)]
+    public async Task ExplicitNormalModesGateReceiverSlotMutationWithoutEnablingLegacyControls(string mode, bool readOnly, bool canUseVault)
     {
         var deployment = Guid.NewGuid();
         var origin = new Uri("https://mobile-origin.example/");
@@ -180,7 +182,7 @@ public sealed class MobileV8ReceiverSlotsViewModelTests
         await ready.Task.WaitAsync(TimeSpan.FromSeconds(5));
         Assert.True(vm.Available);
         Assert.Equal(readOnly, vm.IsReadOnly);
-        Assert.False(vm.CanUseVault);
+        Assert.Equal(canUseVault, vm.CanUseVault);
         vm.SelfDeployment = deployment.ToString("D");
         vm.SelfAccount = account;
         vm.SelfFingerprint = enrollment.Card.Fingerprint;

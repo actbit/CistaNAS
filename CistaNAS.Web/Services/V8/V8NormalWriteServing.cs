@@ -17,7 +17,8 @@ internal sealed class V8NormalWriteServing(Guid deployment, V8SequentialWriterDr
     IPAddress address, int port, bool normalHttps, Func<string, bool> hostAllowed, string certificatePath,
     string? certificatePassword, IStorageProvider storage, Func<AppDbContext> open,
     V8NormalWriterAdmissionLimits limits, Func<CancellationToken, Task> close, IAsyncDisposable? ownedStorage = null, bool existingVolumeControlPlane = false,
-    V8PostgreSqlWriterAdmission.State? dynamicClaim = null, IReadOnlyList<V8QuiescedLocalPair.VolumeCut>? dynamicPins = null) : IAsyncDisposable
+    V8PostgreSqlWriterAdmission.State? dynamicClaim = null, IReadOnlyList<V8QuiescedLocalPair.VolumeCut>? dynamicPins = null,
+    V8PostgreSqlWriterAdmission.State? vaultClaim = null) : IAsyncDisposable
 {
     internal Guid DeploymentId => deployment;
     internal V8SequentialWriterDrain Drain => drain;
@@ -26,6 +27,9 @@ internal sealed class V8NormalWriteServing(Guid deployment, V8SequentialWriterDr
     internal bool IsNormalHttps => normalHttps;
     internal bool ExistingVolumeControlPlane => existingVolumeControlPlane;
     internal bool DynamicSignedVolumeCreation => dynamicClaim is not null && dynamicPins is not null;
+    internal V8PostgreSqlWriterAdmission.State? VaultClaim => vaultClaim;
+    internal string? VaultOwnerMode => vaultClaim is null ? null : DynamicSignedVolumeCreation
+        ? "verified-normal-writer-signed-volume-vault-control-v1" : "verified-normal-writer-existing-vault-control-v1";
     internal V8SlotSignerPin? FindPinnedOwner(string ownerId)
     {
         if (!DynamicSignedVolumeCreation) return null;
@@ -55,7 +59,8 @@ internal sealed class V8NormalWriteServing(Guid deployment, V8SequentialWriterDr
         var mode = options.V8.NormalPostgreSqlWriteServing;
         if (options.V8.NormalLocalWriteServing.ExistingVolumeControlPlaneEnabled || options.V8.NormalHttpsWriteServing.ExistingVolumeControlPlaneEnabled
             || options.V8.NormalLocalWriteServing.DynamicSignedVolumeCreationEnabled || options.V8.NormalHttpsWriteServing.DynamicSignedVolumeCreationEnabled
-            || mode.DynamicSignedVolumeCreationEnabled && (!mode.Enabled || !mode.ExistingVolumeControlPlaneEnabled))
+            || options.V8.NormalLocalWriteServing.PasswordVaultControlPlaneEnabled || options.V8.NormalHttpsWriteServing.PasswordVaultControlPlaneEnabled
+            || (mode.DynamicSignedVolumeCreationEnabled || mode.PasswordVaultControlPlaneEnabled) && (!mode.Enabled || !mode.ExistingVolumeControlPlaneEnabled))
             throw new InvalidOperationException("Existing-volume control-plane mutation requires the prepared PostgreSQL writer profile.");
         if (!mode.Enabled)
         {
@@ -140,7 +145,8 @@ internal sealed class V8NormalWriteServing(Guid deployment, V8SequentialWriterDr
             return new(claim.Active.DeploymentId, claim.Drain, ip, mode.ListenPort, true,
                 host => hosts.Contains(host, StringComparer.OrdinalIgnoreCase), cert, mode.CertificatePassword,
                 storage, OpenPg, admission, RetainActiveAfterDrain, storage, mode.ExistingVolumeControlPlaneEnabled,
-                mode.DynamicSignedVolumeCreationEnabled ? claim.Active : null, mode.DynamicSignedVolumeCreationEnabled ? cuts : null);
+                mode.DynamicSignedVolumeCreationEnabled ? claim.Active : null, mode.DynamicSignedVolumeCreationEnabled ? cuts : null,
+                mode.PasswordVaultControlPlaneEnabled ? claim.Active : null);
         }
         catch { await storage.DisposeAsync(); throw; }
     }

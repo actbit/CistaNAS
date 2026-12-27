@@ -1164,6 +1164,8 @@ public sealed partial class V8SignedNamespaceRestoreTests
                                     // and creates a signed slot; owner shares an existing pinned
                                     // volume only. No volume creation or legacy fallback.
                                     Assert.True(client.IsVerifiedNormalWriterSession && client.CanWriteExistingVolumeControlPlane && client.IsNormalControlPlaneReadOnly);
+                                    Assert.False(client.CanUsePasswordVault);
+                                    Assert.Null(await client.GetVaultConsentAsync(deployment, owner, stop));
                                     Assert.Throws<NotSupportedException>(() => client.PrepareOwnerVolume(session, Guid.NewGuid(), stockVolumePassword));
                                     using (var forbidden = new HttpRequestMessage(HttpMethod.Put, "/api/v8/owner/volumes/" + Guid.NewGuid().ToString("D")))
                                     {
@@ -1436,12 +1438,47 @@ public sealed partial class V8SignedNamespaceRestoreTests
                                 using var dynamicClient = new CistaNasV8SigningIdentityClient(origin, dynamicToken, DynamicTrust());
                                 var dynamicIdentity = Assert.IsType<V8OwnSigningIdentity>(await dynamicClient.GetOwnAsync(dynamicStop));
                                 Assert.True(dynamicClient.CanCreateSignedOwnerVolume && dynamicClient.CanWriteExistingVolumeControlPlane
-                                    && dynamicClient.IsVerifiedNormalWriterSession && dynamicClient.IsNormalControlPlaneReadOnly);
+                                    && dynamicClient.CanUsePasswordVault && dynamicClient.IsVerifiedNormalWriterSession && dynamicClient.IsNormalControlPlaneReadOnly);
                                 Assert.True(await dynamicClient.IsOwnerVolumeManagementAvailableAsync(dynamicIdentity, dynamicStop));
                                 var dynamicOwner = dynamicClient.BindOwnerVolumes(dynamicIdentity, deployment, pin);
                                 var dynamicDraft = dynamicClient.PrepareSignedOwnerVolume(dynamicOwner, dynamicVolumeId, stockVolumePassword, phrase);
                                 string signedRoute = "/api/v8/owner/volumes/" + dynamicVolumeId.ToString("D") + "/signed-creation";
                                 string unpinnedToken = await DynamicLogin(newRecipient, newRecipientLogin);
+                                // Dedicated ordinary-login account without consent. Explicit opt-in,
+                                // revision-bound opaque storage and local unlock; no automatic use.
+                                using var dynamicVaultClient = new CistaNasV8SigningIdentityClient(origin, unpinnedToken, DynamicTrust());
+                                var vaultDefault = Assert.IsType<V8VaultConsentSnapshot>(await dynamicVaultClient.GetVaultConsentAsync(deployment, newRecipient, dynamicStop));
+                                Assert.True(dynamicVaultClient.CanUsePasswordVault);
+                                Assert.False(vaultDefault.Enabled); Assert.Equal(0, vaultDefault.Revision);
+                                await Assert.ThrowsAsync<InvalidDataException>(() => dynamicVaultClient.GetVaultConsentAsync(deployment, owner, dynamicStop));
+                                var vaultEnabled = Assert.IsType<V8VaultConsentSnapshot>(await dynamicVaultClient.SetAndVerifyVaultConsentAsync(vaultDefault, true, dynamicStop));
+                                Assert.True(vaultEnabled.Enabled); Assert.Equal(1, vaultEnabled.Revision);
+                                Assert.Equal(V8VaultEnvelopeWrite.Invalid, await dynamicVaultClient.PutVaultEnvelopeAsync(vaultEnabled, 0, new byte[16], dynamicStop));
+                                Assert.Equal(V8VaultEnvelopeWrite.Written, await dynamicVaultClient.SaveLocalVaultAsync(vaultEnabled, 0,
+                                    vaultPassphrase, [new(V8VaultSecretKind.Communication, Guid.Empty, newRecipientSecret),
+                                    new(V8VaultSecretKind.Slot, newSlotId, newSlotSecret)], dynamicStop));
+                                using (var unlockedVault = Assert.IsType<V8UnlockedPasswordVault>(await dynamicVaultClient.UnlockLocalVaultAsync(vaultEnabled, vaultPassphrase, dynamicStop)))
+                                {
+                                    byte[] unlockedCommunication = Assert.IsType<byte[]>(unlockedVault.CopySecret(V8VaultSecretKind.Communication, Guid.Empty));
+                                    try { Assert.Equal(newRecipientSecret, unlockedCommunication); }
+                                    finally { CryptographicOperations.ZeroMemory(unlockedCommunication); }
+                                }
+                                var vaultDisabled = Assert.IsType<V8VaultConsentSnapshot>(await dynamicVaultClient.SetAndVerifyVaultConsentAsync(vaultEnabled, false, dynamicStop));
+                                Assert.False(vaultDisabled.Enabled); Assert.Equal(2, vaultDisabled.Revision);
+                                Assert.Null(await dynamicVaultClient.UnlockLocalVaultAsync(vaultEnabled, vaultPassphrase, dynamicStop));
+                                Assert.Equal(V8VaultEnvelopeWrite.Conflict, await dynamicVaultClient.SaveLocalVaultAsync(vaultEnabled, 1,
+                                    vaultPassphrase, [new(V8VaultSecretKind.Communication, Guid.Empty, newRecipientSecret)], dynamicStop));
+                                var vaultRenewed = Assert.IsType<V8VaultConsentSnapshot>(await dynamicVaultClient.SetAndVerifyVaultConsentAsync(vaultDisabled, true, dynamicStop));
+                                Assert.Equal(3, vaultRenewed.Revision);
+                                using (var renewedVault = Assert.IsType<V8UnlockedPasswordVault>(await dynamicVaultClient.UnlockLocalVaultAsync(vaultRenewed, vaultPassphrase, dynamicStop)))
+                                {
+                                    Assert.Equal(1, renewedVault.Revision);
+                                    byte[] renewedSlot = Assert.IsType<byte[]>(renewedVault.CopySecret(V8VaultSecretKind.Slot, newSlotId));
+                                    try { Assert.Equal(newSlotSecret, renewedSlot); }
+                                    finally { CryptographicOperations.ZeroMemory(renewedSlot); }
+                                }
+                                Console.WriteLine("V8_PG_STOCK_VAULT DEFAULT_OFF EXPLICIT_CONSENT STRICT_FRAMING ACCOUNT_STALE_REFUSED LOCAL_UNLOCK DISABLED_RETAINED");
+
                                 using (var unpinned = new HttpRequestMessage(HttpMethod.Put, signedRoute))
                                 {
                                     unpinned.Headers.Authorization = new System.Net.Http.Headers.AuthenticationHeaderValue("Bearer", unpinnedToken);
@@ -1518,6 +1555,19 @@ public sealed partial class V8SignedNamespaceRestoreTests
                         await using var dynamicDump = File.OpenRead(Path.Combine(dynamicPair, V8QuiescedPostgreSqlPair.DumpFile));
                         await using var dynamicDb = await RestoreMulti(dynamicDump, "dynamic_close_independent", dynamicStop);
                         var dynamicBootstrap = new V8VolumeBootstrap(dynamicDb);
+                        Assert.Equal(new V8StoppedVaultVerifier.Report(3, 2, 3), await V8StoppedVaultVerifier.VerifyAsync(dynamicDb, deployment, dynamicStop));
+                        var liveVaultConsent = await dynamicDb.Set<V8PasswordVaultConsentRecord>().AsNoTracking().SingleAsync(v => v.AccountId == newRecipient, dynamicStop);
+                        Assert.True(liveVaultConsent.Enabled); Assert.Equal(3, liveVaultConsent.Revision);
+                        var liveVault = await dynamicDb.Set<V8PasswordVaultRecord>().AsNoTracking().SingleAsync(v => v.AccountId == newRecipient, dynamicStop);
+                        Assert.Equal(1, liveVault.Revision);
+                        using (var independentlyOpenedVault = V8PasswordVaultCodec.Open(deployment, newRecipient, liveVault.Revision, vaultPassphrase, liveVault.Envelope))
+                        {
+                            byte[] independentlyOpenedSlot = Assert.IsType<byte[]>(independentlyOpenedVault.CopySecret(V8VaultSecretKind.Slot, newSlotId));
+                            try { Assert.Equal(newSlotSecret, independentlyOpenedSlot); }
+                            finally { CryptographicOperations.ZeroMemory(independentlyOpenedSlot); }
+                        }
+                        Console.WriteLine("V8_PG_STOCK_VAULT_INDEPENDENT RESTORED_ENVELOPE_CONSENT_REVISION SECRET_EQUAL");
+
                         var dynamicProof = Assert.IsType<V8SignedOwnerVolumeBootstrap>(await dynamicBootstrap.ReadVerifiedCreationAsync(deployment, dynamicVolumeId, pin, dynamicStop));
                         using var dynamicRestoredKey = V8OwnerPasswordBootstrap.Open(dynamicProof.Proof.Scope, dynamicProof.PasswordWrap, stockVolumePassword);
                         byte[] dynamicRestoredGroup = dynamicRestoredKey.Borrow().ToArray();
@@ -1597,6 +1647,7 @@ public sealed partial class V8SignedNamespaceRestoreTests
                         {
                             var config = StockPgConfiguration();
                             config.Environment["CistaNas__V8__NormalPostgreSqlWriteServing__DynamicSignedVolumeCreationEnabled"] = "true";
+                            config.Environment["CistaNas__V8__NormalPostgreSqlWriteServing__PasswordVaultControlPlaneEnabled"] = "true";
                             return config;
                         }
 

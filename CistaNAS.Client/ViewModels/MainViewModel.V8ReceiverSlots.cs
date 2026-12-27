@@ -54,7 +54,7 @@ public partial class MainViewModel
             IsV8LimitedControlPlane = vault.Client.IsNormalControlPlaneReadOnly;
             CanWriteV8ExistingControls = vault.Client.CanWriteExistingVolumeControlPlane;
             CanEnrollV8Signer = CanWriteV8ExistingControls && state.Enrollment is null;
-            if (IsV8LimitedControlPlane) { CanOpenV8PasswordVault = false; IsAdmin = false; }
+            if (IsV8LimitedControlPlane) { CanOpenV8PasswordVault = vault.Client.CanUsePasswordVault; IsAdmin = false; }
             if (state.Enrollment is not null)
                 await Task.WhenAll(ProbeV8ReceiverRouteAsync(current), ProbeV8OwnerRouteAsync(current));
         }

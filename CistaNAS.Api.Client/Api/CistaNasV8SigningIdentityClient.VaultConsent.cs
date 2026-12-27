@@ -54,6 +54,8 @@ public sealed partial class CistaNasV8SigningIdentityClient
             enabled.ValueKind is not (JsonValueKind.True or JsonValueKind.False) ||
             (version == 0 && enabled.GetBoolean()))
             throw new InvalidDataException("Invalid V8 vault consent response.");
+        ConfirmServingMode(response);
+        if (!CanUsePasswordVault) throw new InvalidDataException("The normal V8 vault capability is not advertised.");
         CheckVaultConsentSession(ct);
         return new(_session, id, expectedUserId, version, enabled.GetBoolean());
     }

@@ -109,6 +109,8 @@ public sealed class V8NormalLocalWriteServingOptions
     public bool ExistingVolumeControlPlaneEnabled { get; set; }
     // Opt-in only for an active, verified PostgreSQL writer with existing controls.
     public bool DynamicSignedVolumeCreationEnabled { get; set; }
+    // Separate prepared PostgreSQL capability; consent remains explicit and per account.
+    public bool PasswordVaultControlPlaneEnabled { get; set; }
     public int LoopbackPort { get; set; }
     public string ListenAddress { get; set; } = "";
     public int ListenPort { get; set; }

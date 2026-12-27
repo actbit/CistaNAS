@@ -266,10 +266,12 @@ public sealed class DesktopV8ReceiverSessionTests
     }
 
     [Theory]
-    [InlineData("verified-normal-writer-v1", false, false)]
-    [InlineData("verified-normal-writer-existing-control-v1", true, false)]
-    [InlineData("verified-normal-writer-signed-volume-control-v1", true, true)]
-    public async Task ExplicitNormalModesSeparateExistingControlsSignedCreationAndLegacyVault(string mode, bool canWrite, bool canCreateSigned)
+    [InlineData("verified-normal-writer-v1", false, false, false)]
+    [InlineData("verified-normal-writer-existing-control-v1", true, false, false)]
+    [InlineData("verified-normal-writer-signed-volume-control-v1", true, true, false)]
+    [InlineData("verified-normal-writer-existing-vault-control-v1", true, false, true)]
+    [InlineData("verified-normal-writer-signed-volume-vault-control-v1", true, true, true)]
+    public async Task ExplicitNormalModesSeparateExistingControlsSignedCreationAndLegacyVault(string mode, bool canWrite, bool canCreateSigned, bool canUseVault)
     {
         var enrollment = MakeEnrollment();
         var ready = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -300,11 +302,12 @@ public sealed class DesktopV8ReceiverSessionTests
         await ready.Task.WaitAsync(TimeSpan.FromSeconds(5));
         Assert.True(model.IsV8LimitedControlPlane);
         Assert.Equal(canWrite, model.CanWriteV8ExistingControls);
-        Assert.False(model.CanOpenV8PasswordVault);
+        Assert.Equal(canUseVault, model.CanOpenV8PasswordVault);
         Assert.False(model.IsAdmin);
         Assert.False(model.CanEnrollV8Signer);
         var session = Assert.IsType<DesktopV8ReceiverSession>(model.CurrentV8ReceiverSession);
         Assert.Equal(canCreateSigned, session.Client.CanCreateSignedOwnerVolume);
+        Assert.Equal(canUseVault, session.Client.CanUsePasswordVault);
         await model.LogoutCommand.ExecuteAsync(null);
         Assert.False(model.CanWriteV8ExistingControls);
         Assert.Null(model.CurrentV8ReceiverSession);

@@ -44,7 +44,7 @@ public partial class V8ReceiverSlotsWindow : Window
     internal V8ReceiverSlotsWindow(DesktopV8ReceiverSession session) : this()
     {
         _session = session;
-        VaultCreateActions.IsVisible = !session.Client.IsNormalControlPlaneReadOnly;
+        VaultCreateActions.IsVisible = session.Client.CanUsePasswordVault;
         _logout = session.Lifetime.Register(() => Dispatcher.UIThread.Post(() =>
         {
             if (!_cancel.IsCancellationRequested) Close();
@@ -209,7 +209,7 @@ public partial class V8ReceiverSlotsWindow : Window
     private Task CreateAsync(bool useVault) => RunAsync(async () =>
         {
             if (_workspace is not { } workspace || _pending is not null || _session is not { } session
-                || !session.Client.CanWriteExistingVolumeControlPlane || useVault && session.Client.IsNormalControlPlaneReadOnly) return;
+                || !session.Client.CanWriteExistingVolumeControlPlane || useVault && !session.Client.CanUsePasswordVault) return;
             byte[] a = [], b = [];
             try
             {

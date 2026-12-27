@@ -1,4 +1,5 @@
 using CistaNAS.Web.Identity;
+using CistaNAS.Shared.Crypto.V8;
 using Microsoft.AspNetCore.Authentication;
 using Microsoft.AspNetCore.Authentication.JwtBearer;
 using Microsoft.AspNetCore.Identity;
@@ -56,6 +57,25 @@ internal sealed class V8PasswordVaultStore(AppDbContext db)
         if (expectedConsentRevision is < 0 or long.MaxValue || (expectedConsentRevision == 0 && !enabled))
             return false;
         RequireStandaloneWrite();
+        return await SetConsentCoreAsync(account, expectedConsentRevision, enabled, ct);
+    }
+
+    internal async Task<bool> TrySetVerifiedConsentAsync(V8PasswordVaultAccount account, long expectedConsentRevision,
+        bool enabled, V8PostgreSqlWriterAdmission.State active, CancellationToken ct)
+    {
+        if (!db.Database.IsNpgsql() || active.WriterId is null || active.DeploymentId != account.DeploymentId
+            || expectedConsentRevision is < 0 or long.MaxValue || (expectedConsentRevision == 0 && !enabled)) return false;
+        RequireStandaloneWrite();
+        await using var transaction = await db.Database.BeginTransactionAsync(ct);
+        if (await V8PostgreSqlWriterAdmission.LockActiveDbAsync(db, active, ct) != 1) return false;
+        if (expectedConsentRevision == 0 && await db.Set<V8PasswordVaultConsentRecord>().CountAsync(ct) >= 4096) return false;
+        bool written = await SetConsentCoreAsync(account, expectedConsentRevision, enabled, ct);
+        if (written) await transaction.CommitAsync(ct);
+        return written;
+    }
+
+    private async Task<bool> SetConsentCoreAsync(V8PasswordVaultAccount account, long expectedConsentRevision, bool enabled, CancellationToken ct)
+    {
         if (expectedConsentRevision == 0)
             return 1 == await db.Database.ExecuteSqlInterpolatedAsync($"""
                 INSERT INTO "V8PasswordVaultConsents" ("DeploymentId", "AccountId", "Revision", "Enabled")
@@ -104,14 +124,19 @@ internal sealed class V8PasswordVaultStore(AppDbContext db)
     }
 
     internal async Task<V8PasswordVaultWrite> WriteWithConsentAsync(V8PasswordVaultAccount account,
-        long expectedConsentRevision, long expectedRevision, ReadOnlyMemory<byte> envelope, CancellationToken ct = default)
+        long expectedConsentRevision, long expectedRevision, ReadOnlyMemory<byte> envelope, CancellationToken ct = default,
+        V8PostgreSqlWriterAdmission.State? active = null)
     {
+        if (active is not null && (!db.Database.IsNpgsql() || active.WriterId is null || active.DeploymentId != account.DeploymentId
+            || !V8VaultEnvelopeWire.IsSupportedShape(envelope.Span))) return V8PasswordVaultWrite.Invalid;
         if (expectedConsentRevision <= 0 || expectedRevision is < 0 or long.MaxValue
             || envelope.Length is < MinEnvelopeBytes or > MaxEnvelopeBytes)
             return V8PasswordVaultWrite.Invalid;
         RequireStandaloneWrite();
         byte[] snapshot = envelope.ToArray();
         await using var transaction = await db.Database.BeginTransactionAsync(ct);
+        if (active is not null && await V8PostgreSqlWriterAdmission.LockActiveDbAsync(db, active, ct) != 1)
+            return V8PasswordVaultWrite.Conflict;
         // Hold the same consent row lock used by TrySetConsentAsync until the envelope commits.
         int guarded = await ConsentRows(account).Where(v => v.Enabled && v.Revision == expectedConsentRevision)
             .ExecuteUpdateAsync(u => u.SetProperty(v => v.Enabled, true), ct);
