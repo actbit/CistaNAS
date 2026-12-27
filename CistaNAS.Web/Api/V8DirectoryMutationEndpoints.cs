@@ -20,7 +20,7 @@ internal static class V8DirectoryMutationEndpoints
     };
     private sealed record MoveRequest(V8AuthenticatedNamespaceRecord Previous, V8AuthenticatedNamespaceRecord Proposed);
 
-    internal static void MapV8DirectoryMutations(this IEndpointRouteBuilder app, Guid deployment, V8SequentialWriterDrain? writerDrain = null)
+    internal static void MapV8DirectoryMutations(this IEndpointRouteBuilder app, Guid deployment, V8SequentialWriterDrain? writerDrain = null, bool useMetadataReadRateLimit = false)
     {
         if (deployment == Guid.Empty) throw new ArgumentException("V8 deployment identity required.");
         var routes = app.MapGroup("/api/v8/owner/volumes").RequireRateLimiting("api")
@@ -34,7 +34,7 @@ internal static class V8DirectoryMutationEndpoints
             if (!drain.IsAccepting) return Results.StatusCode(StatusCodes.Status503ServiceUnavailable);
             ctx.Response.Headers["X-CistaNAS-V8-Directory-Mutation-Capability"] = "owner-directory-mutation-v1";
             return Results.NoContent();
-        });
+        }).RequireRateLimiting(useMetadataReadRateLimit ? "v8-metadata-read" : "api");
         routes.MapPost("/{volume:guid}/namespace/directory-moves", async (Guid volume, int epoch, HttpContext ctx,
             UserManager<ApplicationUser> users, AppDbContext db) =>
         {

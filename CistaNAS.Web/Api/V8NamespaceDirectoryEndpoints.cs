@@ -28,10 +28,10 @@ internal static class V8NamespaceDirectoryEndpoints
         => MapDirectories(app, deployment, parentMode: 1, writerDrain: writerDrain);
 
     internal static void MapV8NamespaceNestedDirectories(this IEndpointRouteBuilder app, Guid deployment,
-        V8SequentialWriterDrain? writerDrain = null)
-        => MapDirectories(app, deployment, parentMode: 2, writerDrain: writerDrain);
+        V8SequentialWriterDrain? writerDrain = null, bool useMetadataReadRateLimit = false)
+        => MapDirectories(app, deployment, parentMode: 2, writerDrain: writerDrain, useMetadataReadRateLimit: useMetadataReadRateLimit);
 
-    private static void MapDirectories(IEndpointRouteBuilder app, Guid deployment, int parentMode, V8SequentialWriterDrain? writerDrain)
+    private static void MapDirectories(IEndpointRouteBuilder app, Guid deployment, int parentMode, V8SequentialWriterDrain? writerDrain, bool useMetadataReadRateLimit = false)
     {
         if (deployment == Guid.Empty) throw new ArgumentException("V8 deployment identity required.");
         var routes = app.MapGroup("/api/v8/owner/volumes").RequireRateLimiting("api")
@@ -46,7 +46,7 @@ internal static class V8NamespaceDirectoryEndpoints
                 if (!drain.IsAccepting) return Results.StatusCode(StatusCodes.Status503ServiceUnavailable);
                 ctx.Response.Headers["X-CistaNAS-V8-Directory-Capability"] = "owner-directory-v2-nested";
                 return Results.NoContent();
-            });
+            }).RequireRateLimiting(useMetadataReadRateLimit ? "v8-metadata-read" : "api");
         routes.MapPost("/{volume:guid}/namespace/" + (parentMode == 2 ? "nested-directories" : parentMode == 1 ? "root-child-directories" : "root-directories"), async (Guid volume, int epoch, HttpContext ctx,
             UserManager<ApplicationUser> users, AppDbContext db) =>
         {

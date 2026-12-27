@@ -20,7 +20,7 @@ internal static class V8NamespaceReplacementEndpoints
     };
 
     internal static void MapV8NamespaceFileReplacements(this IEndpointRouteBuilder app, Guid deployment,
-        V8SequentialWriterDrain? writerDrain = null)
+        V8SequentialWriterDrain? writerDrain = null, bool useMetadataReadRateLimit = false)
     {
         if (deployment == Guid.Empty) throw new ArgumentException("V8 deployment identity required.");
         var routes = app.MapGroup("/api/v8/owner/volumes").RequireRateLimiting("api")
@@ -34,7 +34,7 @@ internal static class V8NamespaceReplacementEndpoints
             if (!drain.IsAccepting) return Results.StatusCode(StatusCodes.Status503ServiceUnavailable);
             ctx.Response.Headers["X-CistaNAS-V8-Replace-Capability"] = "owner-file-replace-v1";
             return Results.NoContent();
-        });
+        }).RequireRateLimiting(useMetadataReadRateLimit ? "v8-metadata-read" : "api");
         routes.MapPost("/{volume:guid}/namespace/file-replacements", async (Guid volume, int epoch,
             HttpContext ctx, UserManager<ApplicationUser> users, AppDbContext db) =>
         {

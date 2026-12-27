@@ -718,7 +718,8 @@ jobs:
           path: artifacts/cistanas-fuse-linux-x64.tar.gz
 
   browser-tests:
-    runs-on: ubuntu-latest
+    # Match the already qualified FUSE3 3.14 ABI; ubuntu-latest now supplies 3.18.
+    runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -782,6 +783,41 @@ jobs:
             grep -F "V8_NORMAL_BROWSER_RECEIVED_NATIVE_SINK_SHA AAEB3EE9DA045A587CF1485C03D5C5D6EADFB6B34AC74C3B9EB2D873193196A7 PHASE=$phase SYNTHETIC_PICKER" artifacts/test-results/v8-stock-browser.trx
             grep -F "V8_NORMAL_BROWSER_RECEIVED_PHOTO_CANVAS 601x601 PHASE=$phase PIXEL_VERIFIED" artifacts/test-results/v8-stock-browser.trx
           done
+      - name: Build the qualified native Linux desktop and FUSE test entry point for stock PostgreSQL
+        shell: bash
+        run: |
+          set -euo pipefail
+          apt_options=(-o Dir::Etc::sourcelist=/etc/apt/sources.list.d/ubuntu.sources
+                       -o Dir::Etc::sourceparts=- -o Acquire::Retries=3)
+          sudo apt-get "${apt_options[@]}" update -qq
+          sudo apt-get "${apt_options[@]}" install -y fuse3 libfuse3-dev xvfb
+          if [ ! -c /dev/fuse ]; then sudo modprobe fuse; fi
+          test -c /dev/fuse
+          command -v xvfb-run
+          sh CistaNAS.FileSystem/Fuse/Native/publish-v8-fuse314-linux-x64.sh "$RUNNER_TEMP/v8-pg-gui-fuse"
+          qualified="$RUNNER_TEMP/v8-pg-gui-fuse/runtimes/linux-x64/native/v8-fuse314-linux-x64.so"
+          test -f "$qualified"
+          ldd "$qualified" | grep -E 'libfuse3\.so\.3'
+          mkdir QaV8PgGui
+          cat > QaV8PgGui/QaV8PgGui.csproj <<'EOF'
+          <Project Sdk="Microsoft.NET.Sdk">
+            <PropertyGroup><TargetFramework>net10.0</TargetFramework><Nullable>enable</Nullable><ImplicitUsings>enable</ImplicitUsings><AssemblyName>CistaNAS.Tests</AssemblyName></PropertyGroup>
+            <ItemGroup>
+              <ProjectReference Include="../CistaNAS.Web/CistaNAS.Web.csproj" />
+              <ProjectReference Include="../CistaNAS.Api.Client/CistaNAS.Api.Client.csproj" />
+              <ProjectReference Include="../CistaNAS.FileSystem/CistaNAS.FileSystem.csproj" />
+              <ProjectReference Include="../CistaNAS.Client.Viewer/CistaNAS.Client.Viewer.csproj" />
+              <Compile Include="../CistaNAS.Tests/V8NamedSequentialOwnerReopenHttpsTests.cs" />
+              <Compile Include="../CistaNAS.Tests/V8NamedSequentialKnownLengthKernelFixture.cs" />
+              <Compile Include="../CistaNAS.Tests/V8NamedSequentialOwnerReopenHttpsTests.Gui.cs" />
+              <PackageReference Include="Microsoft.NET.Test.Sdk" Version="18.13.0" />
+              <PackageReference Include="xunit" Version="2.9.3" />
+              <PackageReference Include="xunit.runner.visualstudio" Version="3.1.5" />
+            </ItemGroup>
+          </Project>
+          EOF
+          dotnet build QaV8PgGui -c Release -m:1 -p:BuildInParallel=false
+          cp -a "$RUNNER_TEMP/v8-pg-gui-fuse/runtimes" QaV8PgGui/bin/Release/net10.0/
       - name: Verify Chromium signed create and offline share against stock PostgreSQL and SeaweedFS
         shell: bash
         run: |
@@ -831,12 +867,17 @@ jobs:
           export CISTANAS_QA_PAIRED_SEAWEED="http://127.0.0.1:$s3_port/"
           export CISTANAS_QA_PAIRED_SEAWEED_ACCESS="$access" CISTANAS_QA_PAIRED_SEAWEED_SECRET="$secret"
           export CISTANAS_QA_V8_PAIR_PROGRAM_DLL="$GITHUB_WORKSPACE/CistaNAS.Web/bin/Debug/net10.0/CistaNAS.Web.dll"
+          export CISTANAS_QA_PG_GUI_PROJECT="$GITHUB_WORKSPACE/QaV8PgGui/QaV8PgGui.csproj"
+          export CISTANAS_QA_PG_GUI_RESULTS="$GITHUB_WORKSPACE/artifacts/test-results"
           dotnet test CistaNAS.StorageTests/CistaNAS.StorageTests.csproj --no-build -p:V8PgBrowserQualification=true \
             --filter "FullyQualifiedName=CistaNAS.StorageTests.V8SignedNamespaceRestoreTests.PostgreSqlSeaweedStoppedPairIncludesEveryIndependentlyPinnedVolume" \
             --logger "console;verbosity=normal" --logger "trx;LogFileName=pg-stock-browser-signed-controls.trx" \
             --results-directory artifacts/test-results
           grep -E 'V8_PG_BROWSER_STOCK CREATE_SLOT_OFFLINE_SHARE LOGIN_SIGNED_VOLUME_UPLOAD_RECEIVER_DOWNLOAD SHA=[0-9A-F]{64}' artifacts/test-results/pg-stock-browser-signed-controls.trx
           grep -E 'V8_PG_BROWSER_INDEPENDENT_RESTORE SIGNED_VOLUME_SLOT_ATTACHMENT KEY_EQUAL FULL_SHA=[0-9A-F]{64}' artifacts/test-results/pg-stock-browser-signed-controls.trx
+          grep -E 'V8_PG_NATIVE_GUI_CONNECT_LOGIN_CREATE_SPARSE_REMOUNT_LOGOUT SHA=[0-9A-F]{64}' artifacts/test-results/pg-stock-browser-signed-controls.trx
+          grep -E 'V8_PG_NATIVE_GUI_INDEPENDENT_RESTORE FULL_SHA=[0-9A-F]{64}' artifacts/test-results/pg-stock-browser-signed-controls.trx
+          test -f artifacts/test-results/pg-stock-native-gui.trx
           grep -F 'V8_PG_STOPPED_VAULT DEFAULT_OFF DISABLED_RETAINED NATIVE_UNWRAP ACCOUNT_FRAMING_CONSENT_REFUSED TAG_LOGICAL_CUT_REJECTED' artifacts/test-results/pg-stock-browser-signed-controls.trx
           grep -F 'V8_PG_STOCK_VAULT DEFAULT_OFF EXPLICIT_CONSENT STRICT_FRAMING ACCOUNT_STALE_REFUSED LOCAL_UNLOCK DISABLED_RETAINED' artifacts/test-results/pg-stock-browser-signed-controls.trx
           grep -F 'V8_PG_STOCK_VAULT_INDEPENDENT RESTORED_ENVELOPE_CONSENT_REVISION SECRET_EQUAL' artifacts/test-results/pg-stock-browser-signed-controls.trx

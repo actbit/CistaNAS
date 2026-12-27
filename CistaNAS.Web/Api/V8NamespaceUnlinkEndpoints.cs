@@ -22,10 +22,10 @@ internal static class V8NamespaceUnlinkEndpoints
     internal static void MapV8NamespaceUnlinks(this IEndpointRouteBuilder app, Guid deployment, V8SequentialWriterDrain? writerDrain = null)
         => MapUnlinks(app, deployment, general: false, writerDrain);
 
-    internal static void MapV8NamespaceFileUnlinks(this IEndpointRouteBuilder app, Guid deployment, V8SequentialWriterDrain? writerDrain = null)
-        => MapUnlinks(app, deployment, general: true, writerDrain);
+    internal static void MapV8NamespaceFileUnlinks(this IEndpointRouteBuilder app, Guid deployment, V8SequentialWriterDrain? writerDrain = null, bool useMetadataReadRateLimit = false)
+        => MapUnlinks(app, deployment, general: true, writerDrain, useMetadataReadRateLimit);
 
-    private static void MapUnlinks(IEndpointRouteBuilder app, Guid deployment, bool general, V8SequentialWriterDrain? writerDrain)
+    private static void MapUnlinks(IEndpointRouteBuilder app, Guid deployment, bool general, V8SequentialWriterDrain? writerDrain, bool useMetadataReadRateLimit = false)
     {
         if (deployment == Guid.Empty) throw new ArgumentException("V8 deployment identity required.");
         var routes = app.MapGroup("/api/v8/owner/volumes").RequireRateLimiting("api")
@@ -40,7 +40,7 @@ internal static class V8NamespaceUnlinkEndpoints
                 if (!drain.IsAccepting) return Results.StatusCode(StatusCodes.Status503ServiceUnavailable);
                 ctx.Response.Headers["X-CistaNAS-V8-Unlink-Capability"] = "owner-file-unlink-v2";
                 return Results.NoContent();
-            });
+            }).RequireRateLimiting(useMetadataReadRateLimit ? "v8-metadata-read" : "api");
         routes.MapPost("/{volume:guid}/namespace/" + (general ? "file-unlinks" : "root-unlinks"), async (Guid volume, int epoch, HttpContext ctx,
             UserManager<ApplicationUser> users, AppDbContext db) =>
         {

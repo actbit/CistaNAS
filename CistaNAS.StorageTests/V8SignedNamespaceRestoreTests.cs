@@ -1152,14 +1152,31 @@ public sealed partial class V8SignedNamespaceRestoreTests
                         var certRequest = new CertificateRequest("CN=127.0.0.1", rsa, HashAlgorithmName.SHA256, RSASignaturePadding.Pkcs1);
                         var san = new SubjectAlternativeNameBuilder(); san.AddIpAddress(System.Net.IPAddress.Loopback);
                         certRequest.CertificateExtensions.Add(san.Build());
-                        using var cert = certRequest.CreateSelfSigned(DateTimeOffset.UtcNow.AddMinutes(-5), DateTimeOffset.UtcNow.AddHours(1));
+                        // Disposable test CA: ordinary native desktop HTTPS validates the chain,
+                        // while all existing exact leaf/SPKI assertions remain unchanged.
+                        using var qaCaKey = RSA.Create(2048);
+                        var qaCaRequest = new CertificateRequest("CN=CistaNAS disposable PG fixture CA", qaCaKey,
+                            HashAlgorithmName.SHA256, RSASignaturePadding.Pkcs1);
+                        qaCaRequest.CertificateExtensions.Add(new X509BasicConstraintsExtension(true, false, 0, true));
+                        qaCaRequest.CertificateExtensions.Add(new X509KeyUsageExtension(X509KeyUsageFlags.KeyCertSign | X509KeyUsageFlags.CrlSign, true));
+                        qaCaRequest.CertificateExtensions.Add(new X509SubjectKeyIdentifierExtension(qaCaRequest.PublicKey, false));
+                        using var qaCa = qaCaRequest.CreateSelfSigned(DateTimeOffset.UtcNow.AddMinutes(-10), DateTimeOffset.UtcNow.AddHours(2));
+                        certRequest.CertificateExtensions.Add(new X509BasicConstraintsExtension(false, false, 0, true));
+                        certRequest.CertificateExtensions.Add(new X509KeyUsageExtension(X509KeyUsageFlags.DigitalSignature, true));
+                        using var signedLeaf = certRequest.Create(qaCa, DateTimeOffset.UtcNow.AddMinutes(-5), DateTimeOffset.UtcNow.AddHours(1), RandomNumberGenerator.GetBytes(16));
+                        using var cert = signedLeaf.CopyWithPrivateKey(rsa);
+                        string qaCaPath = Path.Combine(runtimeRoot, "fixture-ca.pem");
+                        await File.WriteAllTextAsync(qaCaPath, qaCa.ExportCertificatePem());
                         await File.WriteAllBytesAsync(certPath, cert.Export(X509ContentType.Pfx, certPassword));
                         string certSha = cert.GetCertHashString(HashAlgorithmName.SHA256);
                         int port;
                         using (var listener = new System.Net.Sockets.TcpListener(System.Net.IPAddress.Loopback, 0))
                         { listener.Start(); port = ((System.Net.IPEndPoint)listener.LocalEndpoint).Port; }
                         var origin = new Uri($"https://127.0.0.1:{port}");
-                        using var lifetime = new CancellationTokenSource(TimeSpan.FromMinutes(3));
+                        // The additional native UI process exercises three real attaches and
+                        // logout; preserve the original fixture bound when it is not enabled.
+                        using var lifetime = new CancellationTokenSource(TimeSpan.FromMinutes(
+                            string.IsNullOrEmpty(Environment.GetEnvironmentVariable("CISTANAS_QA_PG_GUI_PROJECT")) ? 3 : 8));
                         var stop = lifetime.Token;
                         var spec = StockPgConfiguration();
                         using (var host = new Process { StartInfo = spec, EnableRaisingEvents = true })
@@ -1460,13 +1477,18 @@ public sealed partial class V8SignedNamespaceRestoreTests
                         // Ordinary stock HTTPS process with the separately opted-in dynamic mode.
                         // The original configuration pins remain unchanged after the prior signed expansion.
 #if CISTANAS_PG_BROWSER_QA
-                        using var dynamicLifetime = new CancellationTokenSource(TimeSpan.FromMinutes(6));
+                        string? guiProject = Environment.GetEnvironmentVariable("CISTANAS_QA_PG_GUI_PROJECT");
+                        bool nativeGui = !string.IsNullOrEmpty(guiProject);
+                        using var dynamicLifetime = new CancellationTokenSource(TimeSpan.FromMinutes(nativeGui ? 9 : 6));
                         (Guid VolumeId, Guid SlotId) browserCreation = default;
 #else
                         using var dynamicLifetime = new CancellationTokenSource(TimeSpan.FromMinutes(3));
 #endif
                         var dynamicStop = dynamicLifetime.Token;
                         var dynamicSpec = DynamicConfiguration();
+#if CISTANAS_PG_BROWSER_QA
+                        if (nativeGui) dynamicSpec.Environment["CISTANAS_QA_V8_FUSE_DIAGNOSTICS"] = "1";
+#endif
                         Guid dynamicVolumeId = Guid.NewGuid();
                         const string dynamicFileName = "pg-signed-created.bin";
                         byte[] dynamicG1 = Enumerable.Range(0, 1048576 + 13).Select(i => (byte)(i * 7 + 3)).ToArray();
@@ -1589,6 +1611,9 @@ public sealed partial class V8SignedNamespaceRestoreTests
                                 }
                                 finally { CryptographicOperations.ZeroMemory(dynamicKey); }
 #if CISTANAS_PG_BROWSER_QA
+                                if (nativeGui)
+                                    await V8StockPgNativeGuiQualification.RunAsync(guiProject!, origin, qaCaPath,
+                                        deployment, dynamicVolumeId, pin, stockLoginPassword, phrase, stockVolumePassword, dynamicStop);
                                 browserCreation = await V8StockPgBrowserQualification.RunAsync(origin,
                                     Convert.ToBase64String(SHA256.HashData(rsa.ExportSubjectPublicKeyInfo())), deployment,
                                     enrollment.Card, stockLoginPassword, phrase, stockVolumePassword,
@@ -1601,7 +1626,17 @@ public sealed partial class V8SignedNamespaceRestoreTests
                                 Assert.Equal(0, dynamicHost.ExitCode);
                                 Assert.Contains(dynamicLines, line => line.Contains("V8_PG_NORMAL_WRITER_DRAINED_ACTIVE_RETAINED", StringComparison.Ordinal));
                             }
-                            finally { if (!dynamicHost.HasExited) { dynamicHost.Kill(entireProcessTree: true); await dynamicHost.WaitForExitAsync(); } }
+                            finally
+                            {
+                                if (!dynamicHost.HasExited)
+                                {
+                                    dynamicHost.Kill(entireProcessTree: true);
+                                    await dynamicHost.WaitForExitAsync();
+                                }
+                                dynamicHost.WaitForExit();
+                                foreach (string line in dynamicLines.Where(line => line.StartsWith("V8_QA_RATE_LIMIT_REJECTED ROUTE=", StringComparison.Ordinal)))
+                                    Console.WriteLine(line);
+                            }
                         }
                         var dynamicActive = (await V8PostgreSqlWriterAdmission.InspectStoppedAsync(competingDb, secondWriterObjects, dynamicStop))!.Value;
                         Assert.True(dynamicActive.Matches); Assert.NotNull(dynamicActive.State.WriterId);
@@ -1612,7 +1647,11 @@ public sealed partial class V8SignedNamespaceRestoreTests
 #else
                         Assert.Equal(4, dynamicFinalCuts.Length);
 #endif
+#if CISTANAS_PG_BROWSER_QA
+                        Assert.Equal(nativeGui ? 3 : 2, Assert.Single(dynamicFinalCuts.Where(c => c.Expected.VolumeId == dynamicVolumeId)).Expected.CatalogRevision);
+#else
                         Assert.Equal(2, Assert.Single(dynamicFinalCuts.Where(c => c.Expected.VolumeId == dynamicVolumeId)).Expected.CatalogRevision);
+#endif
                         string dynamicSpool = Path.Combine(root.FullName, "dynamic-active.dump");
                         await using (var output = File.Create(dynamicSpool))
                             await ContainerAsync(null, output, "pg_dump", "-U", "fixture", "-Fc", "--no-owner", "--no-privileges", "-d", DbName("multi_writer"));
@@ -1657,6 +1696,27 @@ public sealed partial class V8SignedNamespaceRestoreTests
                                 body.AsSpan().CopyTo(dst.Span); return new(request, body.Length);
                             }, dynamicStop);
                             Assert.Equal(dynamicG2, await ReadAllAsync(dynamicRestoredReader, dynamicStop));
+#if CISTANAS_PG_BROWSER_QA
+                            if (nativeGui)
+                            {
+                                var guiEntry = Assert.Single(dynamicRestoredListing.Entries.Where(e =>
+                                    e.RelativePath == V8StockPgNativeGuiQualification.FileName));
+                                var guiScope = Assert.IsType<V8PinnedReadScope>(guiEntry.FileScope);
+                                Assert.Equal(1, guiScope.ContentGeneration);
+                                var guiDescriptor = Assert.IsType<V8SequentialCommitIntent>(await new V8SequentialCommittedReadService(dynamicDb)
+                                    .DescribeNamedOwnForAccountAsync(guiScope, owner, dynamicStop));
+                                var guiLayout = V8ReadManifestCommitment.OpenVerifiedLayout(guiScope, guiEntry.VerifiedMetadata!, guiDescriptor.Dek,
+                                    dynamicRestoredGroup, guiDescriptor.Objects.Select(c => new V8PinnedChunkMetadata(c.Ordinal, 0, c.CiphertextSha256)).ToArray());
+                                using var guiReader = V8PinnedFileReader.Open(guiScope, guiLayout, dynamicRestoredGroup, async (request, dst, ct) =>
+                                {
+                                    byte[] body = Assert.IsType<byte[]>(await dynamicObjects.ReadAsync(V8SequentialStagingService.ObjectKey(guiDescriptor.Reservation, request.Ordinal), ct));
+                                    body.AsSpan().CopyTo(dst.Span); return new(request, body.Length);
+                                }, dynamicStop);
+                                byte[] guiBytes = await ReadAllAsync(guiReader, dynamicStop);
+                                Assert.Equal(V8StockPgNativeGuiQualification.Oracle(), guiBytes);
+                                Console.WriteLine($"V8_PG_NATIVE_GUI_INDEPENDENT_RESTORE FULL_SHA={Convert.ToHexString(SHA256.HashData(guiBytes))}");
+                            }
+#endif
                         }
                         finally { CryptographicOperations.ZeroMemory(dynamicRestoredGroup); }
 #if CISTANAS_PG_BROWSER_QA

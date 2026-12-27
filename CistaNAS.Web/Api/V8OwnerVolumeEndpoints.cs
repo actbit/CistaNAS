@@ -18,7 +18,7 @@ internal static class V8OwnerVolumeEndpoints
     [JsonUnmappedMemberHandling(JsonUnmappedMemberHandling.Disallow)]
     internal sealed record CreateOwnerVolume(V8OwnerPasswordWrap PasswordWrap);
 
-    internal static void MapV8OwnerVolumes(this IEndpointRouteBuilder app, Guid deploymentId, bool readOnly = false, V8SequentialWriterDrain? writerDrain = null, bool normalReadOnly = false, bool normalLocalWriter = false, bool normalResolvedWriter = false, bool normalExistingVolumeControls = false, V8NormalWriteServing? dynamicWriter = null)
+    internal static void MapV8OwnerVolumes(this IEndpointRouteBuilder app, Guid deploymentId, bool readOnly = false, V8SequentialWriterDrain? writerDrain = null, bool normalReadOnly = false, bool normalLocalWriter = false, bool normalResolvedWriter = false, bool normalExistingVolumeControls = false, V8NormalWriteServing? dynamicWriter = null, bool useMetadataReadRateLimit = false)
     {
         if (deploymentId == Guid.Empty)
             throw new ArgumentException("A stable V8 deployment identity is required.", nameof(deploymentId));
@@ -45,7 +45,7 @@ internal static class V8OwnerVolumeEndpoints
             else if (normalExistingVolumeControls) ctx.Response.Headers["X-CistaNAS-V8-Owner-Mode"] = "verified-normal-writer-existing-control-v1";
             else if (normalResolvedWriter) ctx.Response.Headers["X-CistaNAS-V8-Owner-Mode"] = "verified-normal-writer-v1";
             return Results.NoContent();
-        });
+        }).RequireRateLimiting(useMetadataReadRateLimit ? "v8-metadata-read" : "api");
 
         // Discovery IDs are hints only; selecting an ID still requires a scoped read and local unlock.
         routes.MapGet("", async (Guid? after, int? limit, UserManager<ApplicationUser> accounts,
@@ -62,7 +62,7 @@ internal static class V8OwnerVolumeEndpoints
             var page = await bootstrap.ListOwnAsync(deploymentId, owner.Id, after,
                 limit ?? V8VolumeBootstrap.OwnerPageLimit, ctx.RequestAborted);
             return Results.Ok(new { deploymentId, ownerId = owner.Id, volumeIds = page.VolumeIds, nextAfter = page.NextAfter });
-        });
+        }).RequireRateLimiting(useMetadataReadRateLimit ? "v8-metadata-read" : "api");
 
         if (!readOnly) routes.MapPut("/{volumeId:guid}", async (Guid volumeId, CreateOwnerVolume? request,
             UserManager<ApplicationUser> accounts, V8SigningIdentityRegistry signing,
@@ -117,7 +117,7 @@ internal static class V8OwnerVolumeEndpoints
                 if (pin is null) return Results.NotFound();
                 var signed = await bootstrap.ReadVerifiedCreationAsync(deploymentId, volumeId, pin, ctx.RequestAborted);
                 return signed is null ? Results.NotFound() : Results.Ok(signed);
-            });
+            }).RequireRateLimiting(useMetadataReadRateLimit ? "v8-metadata-read" : "api");
         }
 
         routes.MapGet("/{volumeId:guid}", async (Guid volumeId, UserManager<ApplicationUser> accounts,
@@ -134,6 +134,6 @@ internal static class V8OwnerVolumeEndpoints
                     V8OwnerPasswordBootstrap.ProtocolVersion, V8OwnerPasswordBootstrap.InitialKeyEpoch),
                 passwordWrap = wrap,
             });
-        });
+        }).RequireRateLimiting(useMetadataReadRateLimit ? "v8-metadata-read" : "api");
     }
 }

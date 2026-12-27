@@ -59,27 +59,27 @@ internal static class V8AdmittedFileWriteEndpoints
         => MapAdmittedWrites(app, deploymentId, storage, signed: false, writerDrain: writerDrain);
 
     internal static void MapV8SignedAdmittedFileWrites(this IEndpointRouteBuilder app, Guid deploymentId, IStorageProvider storage,
-        V8SequentialWriterDrain? writerDrain = null)
-        => MapAdmittedWrites(app, deploymentId, storage, signed: true, writerDrain: writerDrain);
+        V8SequentialWriterDrain? writerDrain = null, bool useMetadataReadRateLimit = false)
+        => MapAdmittedWrites(app, deploymentId, storage, signed: true, writerDrain: writerDrain, useMetadataReadRateLimit: useMetadataReadRateLimit);
 
     internal static void MapV8NamedAdmittedFileWrites(this IEndpointRouteBuilder app, Guid deploymentId, IStorageProvider storage,
-        V8SequentialWriterDrain? writerDrain = null)
-        => MapAdmittedWrites(app, deploymentId, storage, signed: true, named: true, writerDrain: writerDrain);
+        V8SequentialWriterDrain? writerDrain = null, bool useMetadataReadRateLimit = false)
+        => MapAdmittedWrites(app, deploymentId, storage, signed: true, named: true, writerDrain: writerDrain, useMetadataReadRateLimit: useMetadataReadRateLimit);
 
     internal static void MapV8NamedChildAdmittedFileWrites(this IEndpointRouteBuilder app, Guid deploymentId, IStorageProvider storage,
-        V8SequentialWriterDrain? writerDrain = null)
-        => MapAdmittedWrites(app, deploymentId, storage, signed: true, named: true, nameParentDepth: 1, writerDrain: writerDrain);
+        V8SequentialWriterDrain? writerDrain = null, bool useMetadataReadRateLimit = false)
+        => MapAdmittedWrites(app, deploymentId, storage, signed: true, named: true, nameParentDepth: 1, writerDrain: writerDrain, useMetadataReadRateLimit: useMetadataReadRateLimit);
 
     internal static void MapV8NamedDeeperAdmittedFileWrites(this IEndpointRouteBuilder app, Guid deploymentId, IStorageProvider storage,
-        V8SequentialWriterDrain? writerDrain = null)
-        => MapAdmittedWrites(app, deploymentId, storage, signed: true, named: true, nameParentDepth: 2, writerDrain: writerDrain);
+        V8SequentialWriterDrain? writerDrain = null, bool useMetadataReadRateLimit = false)
+        => MapAdmittedWrites(app, deploymentId, storage, signed: true, named: true, nameParentDepth: 2, writerDrain: writerDrain, useMetadataReadRateLimit: useMetadataReadRateLimit);
 
     internal static void MapV8NamedNestedAdmittedFileWrites(this IEndpointRouteBuilder app, Guid deploymentId, IStorageProvider storage,
-        V8SequentialWriterDrain? writerDrain = null)
-        => MapAdmittedWrites(app, deploymentId, storage, signed: true, named: true, nameParentDepth: V8AtomicNamedCreate.AnyParentDepth, writerDrain: writerDrain);
+        V8SequentialWriterDrain? writerDrain = null, bool useMetadataReadRateLimit = false)
+        => MapAdmittedWrites(app, deploymentId, storage, signed: true, named: true, nameParentDepth: V8AtomicNamedCreate.AnyParentDepth, writerDrain: writerDrain, useMetadataReadRateLimit: useMetadataReadRateLimit);
 
     private static void MapAdmittedWrites(IEndpointRouteBuilder app, Guid deploymentId, IStorageProvider storage,
-        bool signed, bool named = false, int nameParentDepth = 0, V8SequentialWriterDrain? writerDrain = null)
+        bool signed, bool named = false, int nameParentDepth = 0, V8SequentialWriterDrain? writerDrain = null, bool useMetadataReadRateLimit = false)
     {
         if (deploymentId == Guid.Empty || !storage.SupportsImmutableCreate)
             throw new ArgumentException("A V8 deployment and immutable store are required.");
@@ -94,7 +94,7 @@ internal static class V8AdmittedFileWriteEndpoints
             return Results.NoContent();
         })
             .RequireAuthorization(new AuthorizeAttribute { AuthenticationSchemes = JwtBearerDefaults.AuthenticationScheme })
-            .RequireRateLimiting("api");
+            .RequireRateLimiting(useMetadataReadRateLimit ? "v8-metadata-read" : "api");
 
         var routes = app.MapGroup("/api/v8/owner/volumes/{volumeId:guid}/files/{fileId:guid}/"
             + (nameParentDepth == V8AtomicNamedCreate.AnyParentDepth ? "named-nested-saves" : nameParentDepth == 2 ? "named-deeper-saves" : nameParentDepth == 1 ? "named-child-saves" : named ? "named-saves" : signed ? "signed-saves" : "saves") + "/{saveId:guid}")

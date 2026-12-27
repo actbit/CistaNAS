@@ -11,7 +11,7 @@ namespace CistaNAS.Web.Api;
 /// <summary>Self-service initial enrollment. Contact trust is confirmed separately on clients.</summary>
 internal static class V8SigningIdentityEndpoints
 {
-    internal static void MapV8SigningIdentity(this IEndpointRouteBuilder app, Guid deploymentId, bool readOnly = false, V8SequentialWriterDrain? writerDrain = null, bool normalReadOnly = false, bool normalLocalWriter = false, bool normalResolvedWriter = false, bool normalExistingVolumeControls = false, bool normalSignedVolumeCreation = false, string? normalVaultMode = null)
+    internal static void MapV8SigningIdentity(this IEndpointRouteBuilder app, Guid deploymentId, bool readOnly = false, V8SequentialWriterDrain? writerDrain = null, bool normalReadOnly = false, bool normalLocalWriter = false, bool normalResolvedWriter = false, bool normalExistingVolumeControls = false, bool normalSignedVolumeCreation = false, string? normalVaultMode = null, bool useMetadataReadRateLimit = false)
     {
         var routes = app.MapGroup("/api/v8/signing-identity")
             .RequireAuthorization(new AuthorizeAttribute { AuthenticationSchemes = JwtBearerDefaults.AuthenticationScheme })
@@ -32,7 +32,7 @@ internal static class V8SigningIdentityEndpoints
             else if (normalExistingVolumeControls) ctx.Response.Headers["X-CistaNAS-V8-Owner-Mode"] = "verified-normal-writer-existing-control-v1";
             else if (normalResolvedWriter) ctx.Response.Headers["X-CistaNAS-V8-Owner-Mode"] = "verified-normal-writer-v1";
             return Results.Ok(new { deploymentId, userId = user.Id, enrollment });
-        });
+        }).RequireRateLimiting(useMetadataReadRateLimit ? "v8-metadata-read" : "api");
 
         if (!readOnly) routes.MapPut("", async (V8IdentityEnrollment? request, UserManager<ApplicationUser> accounts,
             V8SigningIdentityRegistry registry, HttpContext ctx) =>

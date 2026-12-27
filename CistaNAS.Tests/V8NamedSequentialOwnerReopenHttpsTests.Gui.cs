@@ -8,6 +8,7 @@ using Avalonia.Threading;
 using CistaNAS.Client.ViewModels;
 using CistaNAS.Client.Views;
 using CistaNAS.FileSystem.Fuse;
+using CistaNAS.Shared.Crypto.V8;
 using Xunit;
 
 namespace CistaNAS.Tests;
@@ -23,6 +24,15 @@ public sealed class V8NormalGuiWriterFactAttribute : FactAttribute
     }
 }
 
+public sealed class V8PgNormalGuiWriterFactAttribute : FactAttribute
+{
+    public V8PgNormalGuiWriterFactAttribute()
+    {
+        if (string.IsNullOrEmpty(Environment.GetEnvironmentVariable("CISTANAS_QA_PG_GUI_ORIGIN")))
+            Skip = "Requires the isolated running PostgreSQL/SeaweedFS stock HTTPS fixture.";
+    }
+}
+
 public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
 {
     [V8NormalGuiWriterFact]
@@ -30,7 +40,50 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
         => VerifyAsync(second: false, initialStream: true, initialOverlay: true, initialSameMount: true, initialCloseOnly: true,
             resolvedStreams: true, normalHttpsWriterProgram: true, normalGui: UseNormalGuiMountAsync);
 
-    private static async Task UseNormalGuiMountAsync(NormalGuiMountCase fixture)
+    [V8PgNormalGuiWriterFact]
+    public async Task PostgreSqlNormalGuiMountCreatesSparseFileAndRemounts()
+    {
+        Assert.True(OperatingSystem.IsLinux() && File.Exists("/dev/fuse"));
+        static string Required(string key) => Environment.GetEnvironmentVariable("CISTANAS_QA_PG_GUI_" + key)
+            ?? throw new InvalidOperationException("Missing isolated PG GUI fixture: " + key);
+        var origin = new Uri(Required("ORIGIN"));
+        Assert.True(origin.IsLoopback && origin.Scheme == "https");
+        byte[] volumePassword = Convert.FromBase64String(Required("VOLUME_PASSWORD"));
+        byte[] communicationPassword = Convert.FromBase64String(Required("COMMUNICATION_PASSWORD"));
+        const int size = 1048576 + 37;
+        byte[] patch = Enumerable.Range(0, 8192).Select(i => (byte)(i * 19 + 11)).ToArray();
+        byte[] oracle = new byte[size];
+        patch.CopyTo(oracle, 0);
+        patch.CopyTo(oracle, size - patch.Length);
+        string user = Required("OWNER");
+        using var stop = new CancellationTokenSource(TimeSpan.FromMinutes(3));
+        try
+        {
+            await UseGuiMountAsync(new(origin, user, Required("LOGIN_PASSWORD"),
+                Guid.Parse(Required("DEPLOYMENT")), Guid.Parse(Required("VOLUME")),
+                new V8SlotSignerPin(user, Required("FINGERPRINT")), "pg-native-gui-sparse.bin",
+                volumePassword, communicationPassword, patch, size - patch.Length,
+                SHA256.HashData(oracle), size, stop.Token), createNew: true);
+        }
+        finally
+        {
+            CryptographicOperations.ZeroMemory(volumePassword);
+            CryptographicOperations.ZeroMemory(communicationPassword);
+        }
+    }
+
+    private sealed record GuiMountFixture(Uri Origin, string UserName, string LoginPassword,
+        Guid DeploymentId, Guid VolumeId, V8SlotSignerPin Pin, string RelativePath,
+        byte[] VolumePassword, byte[] CommunicationPassword, byte[] Patch, int Offset,
+        byte[] ExpectedSha, int Size, CancellationToken Stop);
+
+    private static Task UseNormalGuiMountAsync(NormalGuiMountCase fixture)
+        => UseGuiMountAsync(new(fixture.Origin, fixture.UserName, fixture.LoginPassword,
+            fixture.Identity.DeploymentId, fixture.VolumeId, fixture.Pin, fixture.RelativePath,
+            fixture.VolumePassword, fixture.CommunicationPassword, fixture.Patch, fixture.Offset,
+            fixture.ExpectedSha, fixture.Size, fixture.Stop), createNew: false);
+
+    private static async Task UseGuiMountAsync(GuiMountFixture fixture, bool createNew)
     {
         Assert.True(V8LinuxPackagedReadOnlySession.HasQualifiedPackagedWriterBridge);
         using var uiDone = new CancellationTokenSource();
@@ -92,8 +145,10 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                 Assert.Equal(0, await MountpointAsync(mount.FullName));
                 if (iteration == 0)
                 {
-                    using var file = File.OpenHandle(local, FileMode.Open, FileAccess.ReadWrite, FileShare.ReadWrite);
+                    using var file = File.OpenHandle(local, createNew ? FileMode.CreateNew : FileMode.Open,
+                        FileAccess.ReadWrite, FileShare.ReadWrite);
                     RandomAccess.Write(file, fixture.Patch, fixture.Offset);
+                    if (createNew) RandomAccess.Write(file, fixture.Patch, 0);
                     RandomAccess.FlushToDisk(file);
                 }
                 await using (var file = File.OpenRead(local))
@@ -101,7 +156,7 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                     Assert.Equal(fixture.Size, file.Length);
                     byte[] sha = await SHA256.HashDataAsync(file, fixture.Stop);
                     Assert.Equal(fixture.ExpectedSha, sha);
-                    Console.WriteLine($"V8_NORMAL_GUI_NATIVE_G4_SHA {Convert.ToHexString(sha)} ITERATION={iteration} BYTES={file.Length}");
+                    Console.WriteLine($"{(createNew ? "V8_PG_NORMAL_GUI_NATIVE_G1_SHA" : "V8_NORMAL_GUI_NATIVE_G4_SHA")} {Convert.ToHexString(sha)} ITERATION={iteration} BYTES={file.Length}");
                 }
                 if (iteration == 0)
                 {
@@ -135,7 +190,7 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                     Console.WriteLine("V8_NORMAL_MAIN_ACTIVE_SESSION_LOGOUT_DETACH");
                 }
                 while (await MountpointAsync(mount.FullName) != 32) await Task.Delay(25, fixture.Stop);
-                Console.WriteLine($"V8_NORMAL_GUI_NATIVE_G4_DETACHED {iteration}");
+                Console.WriteLine($"{(createNew ? "V8_PG_NORMAL_GUI_NATIVE_G1_DETACHED" : "V8_NORMAL_GUI_NATIVE_G4_DETACHED")} {iteration}");
             }
         }
         finally
@@ -178,7 +233,7 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
             {
                 Assert.NotEqual(IntPtr.Zero, window!.TryGetPlatformHandle()!.Handle);
                 Assert.Equal(main, window.Owner);
-                window.FindControl<TextBox>("Deployment")!.Text = fixture.Identity.DeploymentId.ToString("D");
+                window.FindControl<TextBox>("Deployment")!.Text = fixture.DeploymentId.ToString("D");
                 window.FindControl<TextBox>("Fingerprint")!.Text = fixture.Pin.Fingerprint;
                 Click(window, "Verify");
             });

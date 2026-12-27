@@ -24,10 +24,10 @@ internal static class V8NamespaceRenameEndpoints
     internal static void MapV8NamespaceRenames(this IEndpointRouteBuilder app, Guid deployment, V8SequentialWriterDrain? writerDrain = null)
         => MapRenames(app, deployment, general: false, writerDrain);
 
-    internal static void MapV8NamespaceFileMoves(this IEndpointRouteBuilder app, Guid deployment, V8SequentialWriterDrain? writerDrain = null)
-        => MapRenames(app, deployment, general: true, writerDrain);
+    internal static void MapV8NamespaceFileMoves(this IEndpointRouteBuilder app, Guid deployment, V8SequentialWriterDrain? writerDrain = null, bool useMetadataReadRateLimit = false)
+        => MapRenames(app, deployment, general: true, writerDrain, useMetadataReadRateLimit);
 
-    private static void MapRenames(IEndpointRouteBuilder app, Guid deployment, bool general, V8SequentialWriterDrain? writerDrain)
+    private static void MapRenames(IEndpointRouteBuilder app, Guid deployment, bool general, V8SequentialWriterDrain? writerDrain, bool useMetadataReadRateLimit = false)
     {
         if (deployment == Guid.Empty) throw new ArgumentException("V8 deployment identity required.");
         var routes = app.MapGroup("/api/v8/owner/volumes").RequireRateLimiting("api")
@@ -42,7 +42,7 @@ internal static class V8NamespaceRenameEndpoints
                 if (!drain.IsAccepting) return Results.StatusCode(StatusCodes.Status503ServiceUnavailable);
                 ctx.Response.Headers["X-CistaNAS-V8-Move-Capability"] = "owner-file-move-v1";
                 return Results.NoContent();
-            });
+            }).RequireRateLimiting(useMetadataReadRateLimit ? "v8-metadata-read" : "api");
         routes.MapPost("/{volume:guid}/namespace/" + (general ? "file-moves" : "root-renames"), async (Guid volume, int epoch, HttpContext ctx,
             UserManager<ApplicationUser> users, AppDbContext db) =>
         {

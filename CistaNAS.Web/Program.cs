@@ -508,11 +508,11 @@ if (normalRead is not null || normalWriter is not null)
     // enrollment, volume creation, receiver slots and delivery stay read-only.
     app.MapV8SigningIdentity(deployment, readOnly: !existingControls, writerDrain: normalWriter?.Drain, normalReadOnly: normalWriter is null,
         normalLocalWriter: normalWriter is { IsNormalHttps: false }, normalResolvedWriter: normalWriter is { IsNormalHttps: true }, normalExistingVolumeControls: existingControls,
-        normalSignedVolumeCreation: normalWriter?.DynamicSignedVolumeCreation == true, normalVaultMode: normalWriter?.VaultOwnerMode);
+        normalSignedVolumeCreation: normalWriter?.DynamicSignedVolumeCreation == true, normalVaultMode: normalWriter?.VaultOwnerMode, useMetadataReadRateLimit: true);
     // A separately opted-in signed creation route retains the independently pinned owner set.
     app.MapV8OwnerVolumes(deployment, readOnly: true, writerDrain: normalWriter?.Drain, normalReadOnly: normalWriter is null,
         normalLocalWriter: normalWriter is { IsNormalHttps: false }, normalResolvedWriter: normalWriter is { IsNormalHttps: true }, normalExistingVolumeControls: existingControls,
-        dynamicWriter: normalWriter);
+        dynamicWriter: normalWriter, useMetadataReadRateLimit: true);
     // These authenticated read-only calls also revalidate on every file open.
     // Use the existing bounded metadata bucket, not the unrelated general IP API window.
     app.MapV8ReceiverSlots(deployment, writerDrain: normalWriter?.Drain, readOnly: !existingControls, useMetadataReadRateLimit: true);
@@ -526,20 +526,20 @@ if (normalRead is not null || normalWriter is not null)
     {
         var drain = normalWriter.Drain;
         app.MapV8PinnedFileReads(deployment, objects, writerDrain: drain, useFileReadRateLimit: true, useMetadataReadRateLimit: true);
-        app.MapV8SignedAdmittedFileWrites(deployment, objects, drain);
-        app.MapV8NamedAdmittedFileWrites(deployment, objects, drain);
-        app.MapV8NamedChildAdmittedFileWrites(deployment, objects, drain);
-        app.MapV8NamedDeeperAdmittedFileWrites(deployment, objects, drain);
-        app.MapV8NamedNestedAdmittedFileWrites(deployment, objects, drain);
+        app.MapV8SignedAdmittedFileWrites(deployment, objects, drain, useMetadataReadRateLimit: true);
+        app.MapV8NamedAdmittedFileWrites(deployment, objects, drain, useMetadataReadRateLimit: true);
+        app.MapV8NamedChildAdmittedFileWrites(deployment, objects, drain, useMetadataReadRateLimit: true);
+        app.MapV8NamedDeeperAdmittedFileWrites(deployment, objects, drain, useMetadataReadRateLimit: true);
+        app.MapV8NamedNestedAdmittedFileWrites(deployment, objects, drain, useMetadataReadRateLimit: true);
         app.MapV8NamespaceDirectories(deployment, drain);
         app.MapV8NamespaceChildDirectories(deployment, drain);
-        app.MapV8NamespaceNestedDirectories(deployment, drain);
+        app.MapV8NamespaceNestedDirectories(deployment, drain, useMetadataReadRateLimit: true);
         app.MapV8NamespaceRenames(deployment, drain);
         app.MapV8NamespaceUnlinks(deployment, drain);
-        app.MapV8NamespaceFileMoves(deployment, drain);
-        app.MapV8NamespaceFileUnlinks(deployment, drain);
-        app.MapV8NamespaceFileReplacements(deployment, drain);
-        app.MapV8DirectoryMutations(deployment, drain);
+        app.MapV8NamespaceFileMoves(deployment, drain, useMetadataReadRateLimit: true);
+        app.MapV8NamespaceFileUnlinks(deployment, drain, useMetadataReadRateLimit: true);
+        app.MapV8NamespaceFileReplacements(deployment, drain, useMetadataReadRateLimit: true);
+        app.MapV8DirectoryMutations(deployment, drain, useMetadataReadRateLimit: true);
         app.MapNormalWriterInitialCapacity(deployment, normalWriter.Open, objects, drain, normalWriter.IsNormalHttps, normalWriter.AdmissionLimits);
         if (normalWriter.IsNormalHttps)
         {
