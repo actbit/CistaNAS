@@ -78,7 +78,8 @@ public static class V8SequentialReplacementHttp
         Stream plaintext, byte[] groupKey, V8SlotSignerPin pinnedOwner, ReadOnlyMemory<byte> communicationPassphrase,
         ReadOnlyMemory<byte> signingSalt, int signingVersion,
         Func<HttpRequestMessage, CancellationToken, Task<HttpResponseMessage>> send,
-        Action<V8SequentialCommitIntent> captureFinal, CancellationToken ct, long maxPlainLength)
+        Action<V8SequentialCommitIntent> captureFinal, CancellationToken ct, long maxPlainLength,
+        V8CommunicationIdentity.ScopedSigner? signer = null)
     {
         if (reservation.Target.ContentGeneration is not (1 or 2)
             || reservation.Target.ContentGeneration == 1 && reservation.InitialName is null
@@ -87,7 +88,7 @@ public static class V8SequentialReplacementHttp
         string route = reservation.InitialName is null ? Route : InitialPath(reservation.Target.File);
         return (await V8SequentialSavePreparation.SaveAsync(reservation, plaintext, groupKey, pinnedOwner,
             communicationPassphrase, signingSalt, signingVersion, new Transport(send, route), ct,
-            maxPlainLength, captureFinal).ConfigureAwait(false)).Published;
+            maxPlainLength, captureFinal, signer).ConfigureAwait(false)).Published;
     }
 
     internal static async Task<V8PinnedReadScope> ReplayResolvedStreamFinalAsync(V8SequentialCommitIntent intent,

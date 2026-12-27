@@ -25,6 +25,7 @@
 
   <ItemGroup>
     <Compile Include="..\CistaNAS.Tests\LocalTestHttpClient.cs" Link="LocalTestHttpClient.cs" />
+    <Compile Remove="StockFixture/V8NormalBrowserStockFixture.cs" />
     <Using Include="Aspire.Hosting" />
     <Using Include="Aspire.Hosting.ApplicationModel" />
     <Using Include="Aspire.Hosting.Testing" />

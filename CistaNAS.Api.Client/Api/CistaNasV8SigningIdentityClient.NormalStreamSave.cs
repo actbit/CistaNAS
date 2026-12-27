@@ -10,17 +10,38 @@ public sealed partial class CistaNasV8SigningIdentityClient
     /// reads authenticated metadata only; it never opens an upload reservation.
     /// On confirmation the source is streamed forward once. An uncertain final
     /// response can replay only the already signed final intent, not new bytes.</summary>
-    internal async Task<NormalOwnerStreamDraft> PrepareNormalOwnerStreamAsync(V8OwnerVolumesSession login,
+    internal Task<NormalOwnerStreamDraft> PrepareNormalOwnerStreamAsync(V8OwnerVolumesSession login,
         V8OwnOwnerVolume volume, V8ContactIdentityCard card, string sourceName, long length,
         string? replacementPath, V8PinnedReadScope? replacementScope, long minimumCatalogRevision,
         ReadOnlyMemory<byte> volumePassword, ReadOnlyMemory<byte> communicationPassword,
         CancellationToken loginLifetime, CancellationToken ct, NormalNamespaceSelection? destinationDirectory = null)
+        => PrepareNormalOwnerStreamCoreAsync(login, volume, card, sourceName, length, replacementPath,
+            replacementScope, minimumCatalogRevision, volumePassword, communicationPassword, default, null,
+            loginLifetime, ct, destinationDirectory);
+
+    // The caller transfers ownership of the scoped signer only when preparation succeeds.
+    internal Task<NormalOwnerStreamDraft> PrepareNormalOwnerStreamWithCryptoAsync(V8OwnerVolumesSession login,
+        V8OwnOwnerVolume volume, V8ContactIdentityCard card, string sourceName, long length,
+        string? replacementPath, V8PinnedReadScope? replacementScope, long minimumCatalogRevision,
+        ReadOnlyMemory<byte> unlockedGroupKey, V8CommunicationIdentity.ScopedSigner signer,
+        CancellationToken loginLifetime, CancellationToken ct, NormalNamespaceSelection? destinationDirectory = null)
+        => PrepareNormalOwnerStreamCoreAsync(login, volume, card, sourceName, length, replacementPath,
+            replacementScope, minimumCatalogRevision, default, default, unlockedGroupKey,
+            signer ?? throw new ArgumentNullException(nameof(signer)), loginLifetime, ct, destinationDirectory);
+
+    private async Task<NormalOwnerStreamDraft> PrepareNormalOwnerStreamCoreAsync(V8OwnerVolumesSession login,
+        V8OwnOwnerVolume volume, V8ContactIdentityCard card, string sourceName, long length,
+        string? replacementPath, V8PinnedReadScope? replacementScope, long minimumCatalogRevision,
+        ReadOnlyMemory<byte> volumePassword, ReadOnlyMemory<byte> communicationPassword,
+        ReadOnlyMemory<byte> unlockedGroupKey, V8CommunicationIdentity.ScopedSigner? signer,
+        CancellationToken loginLifetime, CancellationToken ct, NormalNamespaceSelection? destinationDirectory)
     {
         RequireOwnerVolumesSession(login);
         if (!loginLifetime.CanBeCanceled || volume.Scope != GetExpectedOwnerScope(login, volume.Scope.VolumeId)
             || length < 0 || length > V8SequentialReplacementHttp.MaxSupportedPlainLength
             || (replacementPath is null) != (replacementScope is null) || replacementScope is not null && destinationDirectory is not null
-            || communicationPassword.Length is < 1 or > 4096)
+            || (signer is null ? communicationPassword.Length is < 1 or > 4096
+                : unlockedGroupKey.Length != 32 || !signer.IsBoundTo(login.DeploymentId, login.Pin)))
             throw new ArgumentException("One exact live normal V8 owner source is required.");
         using var linked = CancellationTokenSource.CreateLinkedTokenSource(loginLifetime, ct);
         var stop = linked.Token;
@@ -29,12 +50,16 @@ public sealed partial class CistaNasV8SigningIdentityClient
         byte[] group = [];
         try
         {
-            using (var unlocked = V8OwnerPasswordBootstrap.Open(volume.Scope, volume.PasswordWrap, volumePassword.Span))
+            if (signer is null)
+            {
+                using var unlocked = V8OwnerPasswordBootstrap.Open(volume.Scope, volume.PasswordWrap, volumePassword.Span);
                 group = unlocked.Borrow().ToArray();
-            var publicKey = V8CommunicationIdentity.DerivePublicKey(communication, login.SigningSalt,
-                login.SigningDerivationVersion, login.DeploymentId, login.OwnerId);
-            if (!string.Equals(V8SlotSignatures.GetFingerprint(publicKey), login.Pin.Fingerprint, StringComparison.OrdinalIgnoreCase))
-                throw new CryptographicException("The communication password does not match the pinned owner.");
+                var publicKey = V8CommunicationIdentity.DerivePublicKey(communication, login.SigningSalt,
+                    login.SigningDerivationVersion, login.DeploymentId, login.OwnerId);
+                if (!string.Equals(V8SlotSignatures.GetFingerprint(publicKey), login.Pin.Fingerprint, StringComparison.OrdinalIgnoreCase))
+                    throw new CryptographicException("The communication password does not match the pinned owner.");
+            }
+            else group = unlockedGroupKey.ToArray();
             var names = await ListVerifiedOwnerNamespaceAsync(login, card, volume.Scope.VolumeId, volume.Scope.KeyEpoch,
                 group, loginLifetime, minimumCatalogRevision, stop).ConfigureAwait(false)
                 ?? throw new InvalidDataException("A current verified owner namespace is required.");
@@ -46,9 +71,11 @@ public sealed partial class CistaNasV8SigningIdentityClient
                 var file = new V8FileDekContext(volume.Scope.DeploymentId, volume.Scope.VolumeId, Guid.NewGuid(), volume.Scope.KeyEpoch);
                 target = new(file, 1);
                 Guid? parentId = destinationDirectory is null ? null : RequireInitialDirectory(names, destinationDirectory, sourceName);
-                name = V8NamespaceRecords.Seal(sourceName, group,
-                    new(file.DeploymentId, file.VolumeId, Guid.NewGuid(), parentId, file.FileId, file.KeyEpoch, 1, 1, operation),
-                    login.Pin, communication, login.SigningSalt, login.SigningDerivationVersion);
+                var mutation = new V8NamespaceMutation(file.DeploymentId, file.VolumeId, Guid.NewGuid(), parentId,
+                    file.FileId, file.KeyEpoch, 1, 1, operation);
+                name = signer is null ? V8NamespaceRecords.Seal(sourceName, group, mutation,
+                    login.Pin, communication, login.SigningSalt, login.SigningDerivationVersion)
+                    : V8NamespaceRecords.SealWithSigner(sourceName, group, mutation, login.Pin, signer);
                 RequireFreeInitialName(names, name);
                 var capacity = await ReadNormalWriterInitialCapacityAsync(login, volume.Scope.VolumeId, stop).ConfigureAwait(false);
                 if (capacity is null || capacity.AvailableInitialRoots < 1 || length > capacity.MaxNewPlainLength)
@@ -64,7 +91,7 @@ public sealed partial class CistaNasV8SigningIdentityClient
             }
             stop.ThrowIfCancellationRequested();
             var draft = new NormalOwnerStreamDraft(this, login, volume, card, group, communication, sourceName, length,
-                replacementPath, replacementScope, target, operation, name, names.CatalogRevision, loginLifetime, destinationDirectory);
+                replacementPath, replacementScope, target, operation, name, names.CatalogRevision, loginLifetime, destinationDirectory, signer);
             group = communication = [];
             return draft;
         }
@@ -115,6 +142,7 @@ public sealed partial class CistaNasV8SigningIdentityClient
         private readonly CancellationToken lifetime;
         private byte[]? group;
         private byte[]? communication;
+        private V8CommunicationIdentity.ScopedSigner? signer;
         private V8SequentialCommitIntent? sequentialFinal;
         private V8DeltaIntent? differentialFinal;
         private int active, started, disposed;
@@ -128,11 +156,12 @@ public sealed partial class CistaNasV8SigningIdentityClient
         internal NormalOwnerStreamDraft(CistaNasV8SigningIdentityClient client, V8OwnerVolumesSession login,
             V8OwnOwnerVolume volume, V8ContactIdentityCard card, byte[] group, byte[] communication,
             string sourceName, long length, string? replacementPath, V8PinnedReadScope? prior, V8PinnedReadScope target,
-            Guid operation, V8AuthenticatedNamespaceRecord? name, long revision, CancellationToken lifetime, NormalNamespaceSelection? directory)
+            Guid operation, V8AuthenticatedNamespaceRecord? name, long revision, CancellationToken lifetime, NormalNamespaceSelection? directory,
+            V8CommunicationIdentity.ScopedSigner? signer = null)
             => (this.client, this.login, this.volume, this.card, this.group, this.communication, SourceName, Length,
-                this.replacementPath, this.prior, Target, Operation, initialName, this.revision, this.lifetime, destinationDirectory)
+                this.replacementPath, this.prior, Target, Operation, initialName, this.revision, this.lifetime, destinationDirectory, this.signer)
                 = (client, login, volume, card, group, communication, sourceName, length, replacementPath, prior,
-                    target, operation, name, revision, lifetime, directory);
+                    target, operation, name, revision, lifetime, directory, signer);
 
         internal async Task<V8PinnedReadScope> SaveAsync(Stream? source, CancellationToken ct)
         {
@@ -153,6 +182,7 @@ public sealed partial class CistaNasV8SigningIdentityClient
                     throw new InvalidOperationException("The forward source was already consumed; only an exact prepared final can be retried.");
                 byte[] key = Interlocked.Exchange(ref group, null) ?? throw new ObjectDisposedException(nameof(NormalOwnerStreamDraft));
                 byte[] phrase = Interlocked.Exchange(ref communication, null) ?? [];
+                using var scopedSigner = Interlocked.Exchange(ref signer, null);
                 try
                 {
                     stop.ThrowIfCancellationRequested();
@@ -188,7 +218,7 @@ public sealed partial class CistaNasV8SigningIdentityClient
                             V8SequentialSavePreparation.PlainChunkLimit, initialName);
                         return await V8SequentialReplacementHttp.SaveResolvedStreamAsync(reservation, source, key, login.Pin,
                             phrase, login.SigningSalt, login.SigningDerivationVersion, SendSequential,
-                            intent => { stop.ThrowIfCancellationRequested(); ObjectDisposedException.ThrowIf(Volatile.Read(ref disposed) != 0, this); Volatile.Write(ref sequentialFinal, intent); }, stop, max).ConfigureAwait(false);
+                            intent => { stop.ThrowIfCancellationRequested(); ObjectDisposedException.ThrowIf(Volatile.Read(ref disposed) != 0, this); Volatile.Write(ref sequentialFinal, intent); }, stop, max, scopedSigner).ConfigureAwait(false);
                     }
                     int count = V8DeltaSavePreparation.ChunkCount(Length);
                     var capability = await client.ReadPrivateDifferentialWriteCapabilityAsync(login, Target.File.VolumeId, stop,
@@ -215,7 +245,7 @@ public sealed partial class CistaNasV8SigningIdentityClient
                             }
                             catch { CryptographicOperations.ZeroMemory(plain); throw; }
                         }, key, phrase, lifetime, stop, fileScoped: true, resolvedScope: true,
-                        captureFinal: intent => { stop.ThrowIfCancellationRequested(); ObjectDisposedException.ThrowIf(Volatile.Read(ref disposed) != 0, this); Volatile.Write(ref differentialFinal, intent); }).ConfigureAwait(false);
+                        captureFinal: intent => { stop.ThrowIfCancellationRequested(); ObjectDisposedException.ThrowIf(Volatile.Read(ref disposed) != 0, this); Volatile.Write(ref differentialFinal, intent); }, signer: scopedSigner).ConfigureAwait(false);
                 }
                 finally { CryptographicOperations.ZeroMemory(key); CryptographicOperations.ZeroMemory(phrase); }
             }
@@ -244,6 +274,7 @@ public sealed partial class CistaNasV8SigningIdentityClient
             if (Interlocked.Exchange(ref disposed, 1) != 0) return;
             if (Interlocked.Exchange(ref group, null) is { } key) CryptographicOperations.ZeroMemory(key);
             if (Interlocked.Exchange(ref communication, null) is { } phrase) CryptographicOperations.ZeroMemory(phrase);
+            Interlocked.Exchange(ref signer, null)?.Dispose();
             Volatile.Write(ref sequentialFinal, null);
             Volatile.Write(ref differentialFinal, null);
         }

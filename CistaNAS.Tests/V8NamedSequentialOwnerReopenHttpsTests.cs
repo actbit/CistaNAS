@@ -217,12 +217,24 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
         V8SlotSignerPin Pin, byte[] VolumePassword, byte[] CommunicationPassword,
         Func<HttpMessageHandler> Transport, CancellationToken Stop);
     private sealed record NormalMobileStreamResult(string Name, V8PinnedReadScope Scope, byte[] Oracle);
+    private sealed record NormalBrowserCase(Uri Origin, string UserName, string LoginPassword,
+        Guid Deployment, Guid Volume, V8SlotSignerPin OwnerPin, byte[] VolumePassword, byte[] CommunicationPassword,
+        string Name, byte[] Oracle, string ImageName, byte[] ImageOracle,
+        string ReceiverName, V8SlotSignerPin ReceiverPin, Guid SlotId, byte[] SlotPassword, V8ContactIdentityCard OwnerCard,
+        int Phase, CancellationToken Stop);
 
-    private async Task VerifyAsync(bool second, bool drainPublication = false, bool third = false, bool standaloneCli = false, bool randomSecond = false, bool deltaSecond = false, bool deltaAppend = false, bool deltaRename = false, bool deltaUnlink = false, bool largeSequential = false, bool largeDifferential = false, bool largeOverlay = false, bool expandedChanged = false, bool multiDifferential = false, bool bootstrapMulti = false, bool nestedHierarchy = false, bool hierarchyMoves = false, bool abandonedSequential = false, bool hierarchyUnlinks = false, bool hierarchyDirectories = false, bool hierarchyReplace = false, bool initialStream = false, bool initialContinuation = false, bool initialDelta = false, bool multiInitial = false, bool initialOverlay = false, bool initialSameMount = false, bool initialCloseOnly = false, bool initialMultiOverlay = false, bool resolvedStreams = false, bool normalReadProgram = false, bool localWriterClaim = false, bool normalLocalWriterProgram = false, bool normalResolvedWire = false, bool normalHttpsWriterProgram = false, Func<NormalGuiMountCase, Task>? normalGui = null, Func<NormalMobileStreamCase, Task<NormalMobileStreamResult>>? normalMobile = null, bool normalExpandedCapacity = false)
+    private async Task VerifyAsync(bool second, bool drainPublication = false, bool third = false, bool standaloneCli = false, bool randomSecond = false, bool deltaSecond = false, bool deltaAppend = false, bool deltaRename = false, bool deltaUnlink = false, bool largeSequential = false, bool largeDifferential = false, bool largeOverlay = false, bool expandedChanged = false, bool multiDifferential = false, bool bootstrapMulti = false, bool nestedHierarchy = false, bool hierarchyMoves = false, bool abandonedSequential = false, bool hierarchyUnlinks = false, bool hierarchyDirectories = false, bool hierarchyReplace = false, bool initialStream = false, bool initialContinuation = false, bool initialDelta = false, bool multiInitial = false, bool initialOverlay = false, bool initialSameMount = false, bool initialCloseOnly = false, bool initialMultiOverlay = false, bool resolvedStreams = false, bool normalReadProgram = false, bool localWriterClaim = false, bool normalLocalWriterProgram = false, bool normalResolvedWire = false, bool normalHttpsWriterProgram = false, Func<NormalGuiMountCase, Task>? normalGui = null, Func<NormalMobileStreamCase, Task<NormalMobileStreamResult>>? normalMobile = null, bool normalExpandedCapacity = false, Func<NormalBrowserCase, Task>? normalBrowser = null)
     {
         bool native = !drainPublication && !deltaSecond && Environment.GetEnvironmentVariable("CISTANAS_QA_SEQ_KERNEL") == "1";
         const string owner = "named-sequential-owner", receiver = "named-sequential-receiver", filename = "received-large.bin";
         const string fixturePassword = "Synthetic-seq-Pass-17!";
+        const string browserImageName = "stock-normal-photo.png";
+        const string browserMixedName = "native-after-browser-stream.bin";
+        byte[] browserMixedOracle = normalBrowser is null ? [] : Enumerable.Range(0, 4099).Select(i => (byte)(i * 13 + 9)).ToArray();
+        // Synthetic 601x601 still PNG, compressed to only a few KiB. Its
+        // expanded RGBA exceeds 1 MiB, so the browser must refuse decode
+        // at that configured cap before permitting it at 2 MiB.
+        byte[] browserImage = normalBrowser is null ? [] : Convert.FromBase64String("iVBORw0KGgoAAAANSUhEUgAAAlkAAAJZCAIAAAAVmrcQAAAHL0lEQVR42u3VMQEAMAjAsDENCMO/CiSggotEQp9GZz0AOOxLAIAXAoAXAoAXAoAXAoAXAoAXAoAXAoAXAoAXAoAXAoAXAoAXAoAXAoAXAoAXAoAXAoAXAoAXAoAXAoAXAoAXAoAXAoAXAoAXAoAXAoAXAoAXAoAXAoAXAoAXAoAXAoAXAoAXAoAXAoAXAoAXAoAXAoAXAoAXAoAXAoAXAoAXAoAXAoAXAoAXAoAXAoAXAoAXAoAXAoAXAoAXAoAXAoAXAoAXAoAXAoAXAoAXAoAXAoAXAoAXAoAXAoAXAoAXAoAXAoAXAoAXAoAXAoAXAoAXAoAXAoAXAoAXAoAXAoAXAoAXAoAXAoAXAoAXAoAXAoAXAoAXAoAXAoAXAoAXAoAXAoAXAoAXAoAXAoAXAoAXAoAXAoAXAoAXAoAXAoAXAoAXAoAXAoAXAoAXAoAXAoAXAoAXAoAXAoAXAoAXAoAXAoAXAoAXAoAXAoAXAoAXAoAXAoAXAoAXAoAXAoAXAoAXAoAXAoAXAoAXAoAXAoAXAoAXAoAXAoAXAoAXAoAXAoAXAuCFEgDghQDghQDghQDghQDghQDghQDghQDghQDghQDghQDghQDghQDghQDghQDghQDghQDghQDghQDghQDghQDghQDghQDghQDghQDghQDghQDghQDghQDghQDghQDghQDghQDghQDghQDghQDghQDghQDghQDghQDghQDghQDghQDghQDghQDghQDghQDghQDghQDghQDghQDghQDghQDghQDghQDghQDghQDghQDghQDghQDghQDghQDghQDghQDghQDghQDghQDghQDghQDghQDghQDghQDghQDghQDghQDghQDghQDghQDghQDghQDghQDghQDghQDghQDghQDghQDghQDghQDghQDghQDghQDghQDghQDghQDghQDghQDghQDghQDghQDghQDghQDghQDghQDghQDghQDghQDghQDghQDghQDghQDghQDghQDghQDghQDghQDghQDghQDghQDghQDghQDghQDghQDghQDghQDghQDghQDghQDghQDghQB4oQQAeCEAeCEAeCEAeCEAeCEAeCEAeCEAeCEAeCEAeCEAeCEAeCEAeCEAeCEAeCEAeCEAeCEAeCEAeCEAeCEAeCEAeCEAeCEAeCEAeCEAeCEAeCEAeCEAeCEAeCEAeCEAeCEAeCEAeCEAeCEAeCEAeCEAeCEAeCEAeCEAeCEAeCEAeCEAeCEAeCEAeCEAeCEAeCEAeCEAeCEAeCEAeCEAeCEAeCEAeCEAeCEAeCEAeCEAeCEAeCEAeCEAeCEAeCEAeCEAeCEAeCEAeCEAeCEAeCEAeCEAeCEAeCEAeCEAeCEAeCEAeCEAeCEAeCEAeCEAeCEAeCEAeCEAeCEAeCEAeCEAeCEAeCEAeCEAeCEAeCEAeCEAeCEAeCEAeCEAeCEAeCEAeCEAeCEAeCEAeCEAeCEAeCEAeCEAeCEAeCEAeCEAeCEAeCEAeCEAeCEAeCEAeCEAeCEAeCEAeCEAeCEAeCEAeCEAeCEAeCEAeCEAeCEAeCEAeCEAeCEAeCEAeCEAeCEAXigBAF4IAF4IAF4IAF4IAF4IAF4IAF4IAF4IAF4IAF4IAF4IAF4IAF4IAF4IAF4IAF4IAF4IAF4IAF4IAF4IAF4IAF4IAF4IAF4IAF4IAF4IAF4IAF4IAF4IAF4IAF4IAF4IAF4IAF4IAF4IAF4IAF4IAF4IAF4IAF4IAF4IAF4IAF4IAF4IAF4IAF4IAF4IAF4IAF4IAF4IAF4IAF4IAF4IAF4IAF4IAF4IAF4IAF4IAF4IAF4IAF4IAF4IAF4IAF4IAF4IAF4IAF4IAF4IAF4IAF4IAF4IAF4IAF4IAF4IAF4IAF4IAF4IAF4IAF4IAF4IAF4IAF4IAF4IAF4IAF4IAF4IAF4IAF4IAF4IAF4IAF4IAF4IAF4IAF4IAF4IAF4IAF4IAF4IAF4IAF4IAF4IAF4IAF4IAF4IAF4IAF4IAF4IAF4IAF4IAF4IAF4IAF4IAF4IAF4IAF4IAF4IAF4IAF4IAF4IAF4IAF4IAF4IAF4IAF4IAF4IAF4IAF4IAF4IgBdKAIAXAoAXAoAXAoAXAoAXAoAXAoAXAoAXAoAXAoAXAoAXAoAXAoAXAoAXAoAXAoAXAoAXAoAXAoAXAoAXAoAXAoAXAoAXAoAXAoAXAoAXAoAXAoAXAoAXAoAXAoAXAoAXAoAXAoAXAoAXAoAXAoAXAoAXAoAXAoAXAoAXAoAXAoAXAoAXAoAXAoAXAoAXAoAXAoAXAoAXAoAXAoAXAoAXAoAXAoAXAoAXAoAXAoAXAoAXAoAXAoAXAoAXAoAXAoAXAoAXAoAXAoAXAoAXAoAXAoAXAoAXAoAXAoAXAoAXAoAXAoAXAoAXAoAXAoAXAoAXAoAXAoAXAoAXAsCaAastBgZ5TCR5AAAAAElFTkSuQmCC");
         long length = largeSequential ? 96L * 1024 * 1024 + 37 : 5 * 1024 * 1024 + 19;
         const long nextLength = 5 * 1024 * 1024 + 37;
         var largeLimits = new V8SequentialWriteLimits(128L * 1024 * 1024, 160L * 1024 * 1024);
@@ -2403,13 +2415,18 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                 byte[] patch = [0x6e, 0x24, 0x13, 0x67]; patch.CopyTo(changed, position);
                 byte[] digest = SHA256.HashData(changed);
                 var next = new V8PinnedReadScope(prior.File, prior.ContentGeneration + 1);
-                const string sourceName = "stock-normal-replacement.tmp", destinationName = "stock-normal-replacement.bin";
-                byte[] replacementOracle = Enumerable.Range(0, normalExpandedCapacity ? 17 * 1024 * 1024 + 123 : 8193).Select(i => (byte)(i * 29 + 17)).ToArray();
+                const string sourceName = "stock-normal-replacement.tmp";
+                string destinationName = normalBrowser is null ? "stock-normal-replacement.bin" : "stock-normal-replacement.txt";
+                byte[] replacementOracle = normalBrowser is not null
+                    ? System.Text.Encoding.UTF8.GetBytes("署名付き通常HTTPSブラウザの本文\n" + new string('x', 2048))
+                    : Enumerable.Range(0, normalExpandedCapacity ? 17 * 1024 * 1024 + 123 : 8193).Select(i => (byte)(i * 29 + 17)).ToArray();
                 V8PinnedReadScope? replacementScope = null, replacedOldScope = null;
                 // Two initial publications and one atomic replacement with two
                 // signed namespace revisions, in addition to the existing G4.
                 NormalMobileStreamResult? mobileResult = null;
-                long finalRevision = revision + (normalHttpsWriterProgram ? 5 : 1) + (normalMobile is null ? 0 : 3);
+                int browserMutationRevisions = normalBrowser is null ? 0 : 9;
+                long finalRevision = revision + (normalHttpsWriterProgram ? 5 : 1) + (normalMobile is null ? 0 : 3)
+                    + (normalBrowser is null ? 0 : 1) + browserMutationRevisions;
                 using var deadline = CancellationTokenSource.CreateLinkedTokenSource(login.Token);
                 deadline.CancelAfter(TimeSpan.FromMinutes(8));
                 for (int phase = 0; phase < 2; phase++)
@@ -2546,7 +2563,8 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                             await client.ReadNormalWriterInitialCapacityAsync(session, volume, deadline.Token));
                         Assert.Equal(normalExpandedCapacity ? 6 : 4, capacityBefore.InitialRootLimit);
                         Assert.Equal(normalExpandedCapacity ? 32L * 1024 * 1024 : 16L * 1024 * 1024, capacityBefore.MaxNewPlainLength);
-                        Assert.Equal((normalExpandedCapacity ? 2 : 0) + (phase == 1 && normalHttpsWriterProgram ? (normalMobile is null ? 1 : 0) : 3), capacityBefore.AvailableInitialRoots);
+                        Assert.Equal((normalExpandedCapacity ? 2 : 0) + (phase == 1 && normalHttpsWriterProgram ? (normalMobile is null ? 1 : 0) : 3)
+                            - (phase == 1 && normalBrowser is not null ? 2 : 0), capacityBefore.AvailableInitialRoots);
                         Assert.Null(await client.ReadNormalWriterInitialCapacityAsync(session, otherVolume, deadline.Token));
                         if (phase == 0 && normalGui is not null)
                             await normalGui(new(origin, owner, fixturePassword, identity, volume, ownerPin, streamPath,
@@ -2615,6 +2633,8 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                                     }
                                     finally { CryptographicOperations.ZeroMemory(beforeGroup); }
                                     await projection.RenameAsync(sourceName, destinationName, replace: true, deadline.Token);
+                                    if (normalBrowser is not null)
+                                        await CreateAsync(browserImageName, browserImage);
                                 }, knownLengthCommunication: phrase, requireKernel: false, allowBoundedRandomReplacement: true,
                                 allowPrivateDifferentialReplacement: true, allowVolumeDifferentialReplacement: true,
                                 allowRootCreate: true, allowFileMove: true, allowFileUnlink: true, allowFileReplace: true,
@@ -2627,9 +2647,31 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                                 volumePass, phrase, TrustLoopback, deadline.Token));
                             Assert.Equal(3, mobileResult.Scope.ContentGeneration);
                         }
+                        if (phase == 1 && normalBrowser is not null)
+                        {
+                            // A direct G1/G2 browser stream shares the same retained
+                            // root budget with unknown-length native overlay creates.
+                            // Consume the one remaining root through the normal mount.
+                            await WithNativeMountAsync(client, session, state, ownerEnrollment.Card, streamPath,
+                                volumePass, deadline.Token, async (projection, mount, path) =>
+                                {
+                                    ulong handle = await projection.OpenCreatedAsync(browserMixedName, truncate: true,
+                                        exclusive: true, append: false, deadline.Token);
+                                    try
+                                    {
+                                        await projection.WriteAsync(handle, browserMixedOracle.AsMemory(), 0, deadline.Token);
+                                        await projection.FsyncAsync(handle, deadline.Token);
+                                    }
+                                    finally { await projection.ReleaseAsync(handle); }
+                                }, knownLengthCommunication: phrase, requireKernel: false,
+                                allowBoundedRandomReplacement: true, allowPrivateDifferentialReplacement: true,
+                                allowVolumeDifferentialReplacement: true, allowRootCreate: true, allowInitialOverlayCreate: true,
+                                resolvedStreams: true);
+                        }
                         var capacityAfter = Assert.IsType<V8OwnerWriterInitialCapacity>(
                             await client.ReadNormalWriterInitialCapacityAsync(session, volume, deadline.Token));
-                        Assert.Equal((normalExpandedCapacity ? 2 : 0) + (normalHttpsWriterProgram ? (normalMobile is null ? 1 : 0) : 3), capacityAfter.AvailableInitialRoots);
+                        Assert.Equal((normalExpandedCapacity ? 2 : 0) + (normalHttpsWriterProgram ? (normalMobile is null ? 1 : 0) : 3)
+                            - (normalBrowser is null ? 0 : phase == 0 ? 1 : 3), capacityAfter.AvailableInitialRoots);
                         Assert.Equal(capacityBefore.InitialRootLimit, capacityAfter.InitialRootLimit);
                         Assert.Equal(capacityBefore.MaxNewPlainLength, capacityAfter.MaxNewPlainLength);
                         Console.WriteLine($"V8_NORMAL_WRITER_INITIAL_CAPACITY_RETAINED SLOTS={capacityAfter.AvailableInitialRoots} PHASE={phase} NORMAL={normalHttpsWriterProgram}");
@@ -2638,7 +2680,7 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                         try
                         {
                             var view = Assert.IsType<V8VerifiedNamespace>(await client.ListVerifiedOwnerNamespaceAsync(session, ownerEnrollment.Card, volume, 1, group, deadline.Token));
-                            Assert.Equal(finalRevision, view.CatalogRevision);
+                            Assert.Equal(finalRevision - (phase == 0 ? browserMutationRevisions : 0), view.CatalogRevision);
                             var entry = Assert.Single(view.Entries.Where(e => e.RelativePath == streamPath));
                             Assert.Equal(next, entry.FileScope);
                             using var reader = await client.OpenVerifiedOwnerPinnedFileAsync(session, next, entry.VerifiedMetadata!, group, deadline.Token);
@@ -2670,6 +2712,32 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                                 Assert.Equal(replacementSha, await HashReader(newRecipientReader));
                                 Console.WriteLine($"V8_NORMAL_HTTPS_STOCK_ATOMIC_REPLACE_SHA {Convert.ToHexString(replacementSha)} PHASE={phase} BYTES={replacementOracle.Length}");
                             }
+                            if (normalBrowser is not null)
+                            {
+                                var imageEntry = Assert.Single(view.Entries.Where(e => e.RelativePath == browserImageName));
+                                var shareEntry = Assert.Single(received.Entries.Where(e => e.RelativePath == browserImageName));
+                                Assert.Equal(imageEntry.FileScope, shareEntry.FileScope);
+                                using var a = await client.OpenVerifiedOwnerPinnedFileAsync(session, imageEntry.FileScope!,
+                                    imageEntry.VerifiedMetadata!, group, deadline.Token);
+                                using var b = await recipientClient.OpenRecipientPinnedFileAsync(recipientSession, attachment,
+                                    shareEntry.FileScope!, shareEntry.VerifiedMetadata!, slotPass, deadline.Token);
+                                var sha = SHA256.HashData(browserImage);
+                                Assert.Equal(sha, await HashReader(a)); Assert.Equal(sha, await HashReader(b));
+                                Console.WriteLine($"V8_NORMAL_BROWSER_PHOTO_STOCK_PAIR_SHA {Convert.ToHexString(sha)} PHASE={phase} BYTES={browserImage.Length}");
+                                if (phase == 1)
+                                {
+                                    var mixedOwner = Assert.Single(view.Entries.Where(e => e.RelativePath == browserMixedName));
+                                    var mixedRecipient = Assert.Single(received.Entries.Where(e => e.RelativePath == browserMixedName));
+                                    Assert.Equal(mixedOwner.FileScope, mixedRecipient.FileScope);
+                                    using var mixedA = await client.OpenVerifiedOwnerPinnedFileAsync(session, mixedOwner.FileScope!,
+                                        mixedOwner.VerifiedMetadata!, group, deadline.Token);
+                                    using var mixedB = await recipientClient.OpenRecipientPinnedFileAsync(recipientSession, attachment,
+                                        mixedRecipient.FileScope!, mixedRecipient.VerifiedMetadata!, slotPass, deadline.Token);
+                                    byte[] mixedSha = SHA256.HashData(browserMixedOracle);
+                                    Assert.Equal(mixedSha, await HashReader(mixedA)); Assert.Equal(mixedSha, await HashReader(mixedB));
+                                    Console.WriteLine($"V8_NORMAL_MIXED_ROOT_NATIVE_SHA {Convert.ToHexString(mixedSha)} PHASE=1 BYTES={browserMixedOracle.Length}");
+                                }
+                            }
                             if (mobileResult is { } savedMobile)
                             {
                                 var aEntry = Assert.Single(view.Entries.Where(e => e.RelativePath == savedMobile.Name));
@@ -2684,6 +2752,13 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                             }
                         }
                         finally { CryptographicOperations.ZeroMemory(group); }
+                        if (normalBrowser is not null)
+                        {
+                            Assert.True(normalHttpsWriterProgram);
+                            await normalBrowser(new(origin, owner, fixturePassword, deployment, volume, ownerPin, volumePass, phrase,
+                                destinationName, replacementOracle, browserImageName, browserImage,
+                                receiver, recipientPin, slot, slotPass, ownerEnrollment.Card, phase, deadline.Token));
+                        }
                         // SIGTERM to only the fixture-owned child requests graceful host stop and durable release.
                         using var terminate = System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo("kill")
                         { ArgumentList = { "-TERM", child.Id.ToString(System.Globalization.CultureInfo.InvariantCulture) }, UseShellExecute = false })!;
@@ -2845,6 +2920,12 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                     spec.Environment["Logging__LogLevel__Microsoft.Hosting.Lifetime"] = "Information";
                     spec.Environment["ASPNETCORE_URLS"] = origin.GetLeftPart(UriPartial.Authority);
                     spec.Environment["AllowedHosts"] = "127.0.0.1";
+                    if (normalBrowser is not null)
+                    {
+                        string browserRoot = Path.GetFullPath(Path.Combine(Path.GetDirectoryName(web)!, "..", "..", "..", "wwwroot"));
+                        Assert.True(File.Exists(Path.Combine(browserRoot, "index.html")));
+                        spec.Environment["ASPNETCORE_WEBROOT"] = browserRoot;
+                    }
                     spec.Environment["Kestrel__Certificates__Default__Path"] = tls;
                     spec.Environment["Kestrel__Certificates__Default__Password"] = tlsPassword;
                     spec.Environment["CistaNas__Jwt__SigningKey"] = Convert.ToHexString(jwtKey);
@@ -2981,6 +3062,29 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                                 Assert.Equal(replacementSha, await HashReader(b));
                                 Console.WriteLine($"V8_NORMAL_PROGRAM_ATOMIC_REPLACE_RESTORED_SHA {Convert.ToHexString(replacementSha)} BYTES={saved.Oracle.Length}");
                             }
+                            if (normalBrowser is not null)
+                            {
+                                var imageEntry = Assert.Single(list.Entries.Where(e => e.RelativePath == browserImageName));
+                                var shareEntry = Assert.Single(shared.Entries.Where(e => e.RelativePath == browserImageName));
+                                Assert.Equal(imageEntry.FileScope, shareEntry.FileScope);
+                                using var a = await normalOwner.OpenVerifiedOwnerPinnedFileAsync(ownerSession, imageEntry.FileScope!,
+                                    imageEntry.VerifiedMetadata!, group, deadline.Token);
+                                using var b = await receiverClient.OpenRecipientPinnedFileAsync(receiverSession, received,
+                                    shareEntry.FileScope!, shareEntry.VerifiedMetadata!, slotPass, deadline.Token);
+                                var sha = SHA256.HashData(browserImage);
+                                Assert.Equal(sha, await HashReader(a)); Assert.Equal(sha, await HashReader(b));
+                                Console.WriteLine($"V8_NORMAL_BROWSER_PHOTO_STOCK_PAIR_SHA {Convert.ToHexString(sha)} PHASE=2 BYTES={browserImage.Length}");
+                                var mixedOwner = Assert.Single(list.Entries.Where(e => e.RelativePath == browserMixedName));
+                                var mixedRecipient = Assert.Single(shared.Entries.Where(e => e.RelativePath == browserMixedName));
+                                Assert.Equal(mixedOwner.FileScope, mixedRecipient.FileScope);
+                                using var mixedA = await normalOwner.OpenVerifiedOwnerPinnedFileAsync(ownerSession, mixedOwner.FileScope!,
+                                    mixedOwner.VerifiedMetadata!, group, deadline.Token);
+                                using var mixedB = await receiverClient.OpenRecipientPinnedFileAsync(receiverSession, received,
+                                    mixedRecipient.FileScope!, mixedRecipient.VerifiedMetadata!, slotPass, deadline.Token);
+                                byte[] mixedSha = SHA256.HashData(browserMixedOracle);
+                                Assert.Equal(mixedSha, await HashReader(mixedA)); Assert.Equal(mixedSha, await HashReader(mixedB));
+                                Console.WriteLine($"V8_NORMAL_MIXED_ROOT_NATIVE_SHA {Convert.ToHexString(mixedSha)} PHASE=2 BYTES={browserMixedOracle.Length}");
+                            }
                             if (mobileResult is { } savedMobile)
                             {
                                 var aEntry = Assert.Single(list.Entries.Where(e => e.RelativePath == savedMobile.Name));
@@ -3012,6 +3116,10 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                             finally { CryptographicOperations.ZeroMemory(otherGroup); }
                         }
                         finally { CryptographicOperations.ZeroMemory(group); }
+                        if (normalBrowser is not null && replacement is { } browserSaved)
+                            await normalBrowser(new(origin, owner, fixturePassword, deployment, volume, ownerPin, volumePass, phrase,
+                                browserSaved.Destination, browserSaved.Oracle, browserImageName, browserImage,
+                                receiver, recipientPin, slot, slotPass, ownerEnrollment.Card, 2, deadline.Token));
                     }
                     finally
                     {

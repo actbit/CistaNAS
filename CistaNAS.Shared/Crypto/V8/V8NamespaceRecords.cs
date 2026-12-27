@@ -41,6 +41,15 @@ public static class V8NamespaceRecords
     public static V8AuthenticatedNamespaceRecord Seal(string name, byte[] groupKey,
         V8NamespaceMutation mutation, V8SlotSignerPin enrolledOwner, ReadOnlySpan<byte> communicationPassphrase,
         ReadOnlySpan<byte> signingSalt, int signingVersion)
+        => SealCore(name, groupKey, mutation, enrolledOwner, communicationPassphrase, signingSalt, signingVersion, null);
+
+    internal static V8AuthenticatedNamespaceRecord SealWithSigner(string name, byte[] groupKey,
+        V8NamespaceMutation mutation, V8SlotSignerPin enrolledOwner, V8CommunicationIdentity.ScopedSigner signer)
+        => SealCore(name, groupKey, mutation, enrolledOwner, [], [], 0, signer ?? throw new ArgumentNullException(nameof(signer)));
+
+    private static V8AuthenticatedNamespaceRecord SealCore(string name, byte[] groupKey,
+        V8NamespaceMutation mutation, V8SlotSignerPin enrolledOwner, ReadOnlySpan<byte> communicationPassphrase,
+        ReadOnlySpan<byte> signingSalt, int signingVersion, V8CommunicationIdentity.ScopedSigner? signer)
     {
         if (!Valid(mutation) || groupKey is not { Length: 32 })
             throw new ArgumentException("A complete V8 mutation and volume key are required.");
@@ -64,9 +73,10 @@ public static class V8NamespaceRecords
             CryptographicOperations.ZeroMemory(clear);
             CryptographicOperations.ZeroMemory(key);
         }
-        var signature = V8CommunicationIdentity.SignNamespaceRecord(communicationPassphrase, signingSalt,
-            signingVersion, enrolledOwner, mutation.DeploymentId,
-            SignatureMessage(mutation, enrolledOwner.UserId, token, encrypted));
+        var statement = SignatureMessage(mutation, enrolledOwner.UserId, token, encrypted);
+        var signature = signer is null
+            ? V8CommunicationIdentity.SignNamespaceRecord(communicationPassphrase, signingSalt, signingVersion, enrolledOwner, mutation.DeploymentId, statement)
+            : signer.SignStatement(mutation.DeploymentId, enrolledOwner, statement);
         return new(mutation, enrolledOwner.UserId, token, encrypted, signature);
     }
 
@@ -148,9 +158,15 @@ public static class V8NamespaceRecords
         => SealUnlink(previous, observedContentGeneration, operationId, owner, communicationPassphrase,
             signingSalt, signingVersion, general: true, replacementMove: moveOperationId);
 
+    internal static V8RootFileUnlinkProof SealFileUnlinkWithSigner(V8AuthenticatedNamespaceRecord previous,
+        long observedContentGeneration, Guid operationId, V8SlotSignerPin owner, V8CommunicationIdentity.ScopedSigner signer)
+        => SealUnlink(previous, observedContentGeneration, operationId, owner, [], [], 0,
+            general: true, replacementMove: null, signer: signer ?? throw new ArgumentNullException(nameof(signer)));
+
     private static V8RootFileUnlinkProof SealUnlink(V8AuthenticatedNamespaceRecord previous,
         long observedContentGeneration, Guid operationId, V8SlotSignerPin owner,
-        ReadOnlySpan<byte> communicationPassphrase, ReadOnlySpan<byte> signingSalt, int signingVersion, bool general, Guid? replacementMove)
+        ReadOnlySpan<byte> communicationPassphrase, ReadOnlySpan<byte> signingSalt, int signingVersion, bool general, Guid? replacementMove,
+        V8CommunicationIdentity.ScopedSigner? signer = null)
     {
         ArgumentNullException.ThrowIfNull(previous);
         ArgumentNullException.ThrowIfNull(owner);
@@ -163,8 +179,9 @@ public static class V8NamespaceRecords
             EncryptedName = previous.EncryptedName.ToArray(), Signature = previous.Signature.ToArray(),
         };
         var statement = UnlinkStatement(snapshot, observedContentGeneration, operationId, general, replacementMove);
-        byte[] signature = V8CommunicationIdentity.SignNamespaceRecord(communicationPassphrase,
-            signingSalt, signingVersion, owner, snapshot.Mutation.DeploymentId, statement);
+        byte[] signature = signer is null
+            ? V8CommunicationIdentity.SignNamespaceRecord(communicationPassphrase, signingSalt, signingVersion, owner, snapshot.Mutation.DeploymentId, statement)
+            : signer.SignStatement(snapshot.Mutation.DeploymentId, owner, statement);
         return new(snapshot, observedContentGeneration, operationId, signature, replacementMove);
     }
 
@@ -307,14 +324,25 @@ public static class V8NamespaceRecords
     public static V8DirectoryUnlinkProof SealDirectoryUnlink(V8AuthenticatedNamespaceRecord previous,
         Guid operationId, V8SlotSignerPin owner, ReadOnlySpan<byte> communicationPassphrase,
         ReadOnlySpan<byte> signingSalt, int signingVersion)
+        => SealDirectoryUnlinkCore(previous, operationId, owner, communicationPassphrase, signingSalt, signingVersion, null);
+
+    internal static V8DirectoryUnlinkProof SealDirectoryUnlinkWithSigner(V8AuthenticatedNamespaceRecord previous,
+        Guid operationId, V8SlotSignerPin owner, V8CommunicationIdentity.ScopedSigner signer)
+        => SealDirectoryUnlinkCore(previous, operationId, owner, [], [], 0, signer ?? throw new ArgumentNullException(nameof(signer)));
+
+    private static V8DirectoryUnlinkProof SealDirectoryUnlinkCore(V8AuthenticatedNamespaceRecord previous,
+        Guid operationId, V8SlotSignerPin owner, ReadOnlySpan<byte> communicationPassphrase,
+        ReadOnlySpan<byte> signingSalt, int signingVersion, V8CommunicationIdentity.ScopedSigner? signer)
     {
         ArgumentNullException.ThrowIfNull(previous);
         ArgumentNullException.ThrowIfNull(owner);
         if (!ValidDirectoryUnlink(previous, operationId) || previous.OwnerId != owner.UserId)
             throw new ArgumentException("An exact signed directory and fresh terminal operation are required.");
         var snapshot = previous with { EncryptedName = previous.EncryptedName.ToArray(), Signature = previous.Signature.ToArray() };
-        var signature = V8CommunicationIdentity.SignNamespaceRecord(communicationPassphrase, signingSalt,
-            signingVersion, owner, snapshot.Mutation.DeploymentId, DirectoryUnlinkStatement(snapshot, operationId));
+        var statement = DirectoryUnlinkStatement(snapshot, operationId);
+        var signature = signer is null
+            ? V8CommunicationIdentity.SignNamespaceRecord(communicationPassphrase, signingSalt, signingVersion, owner, snapshot.Mutation.DeploymentId, statement)
+            : signer.SignStatement(snapshot.Mutation.DeploymentId, owner, statement);
         return new(snapshot, operationId, signature);
     }
 

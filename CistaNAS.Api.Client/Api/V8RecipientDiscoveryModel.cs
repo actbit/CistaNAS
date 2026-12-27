@@ -1,4 +1,5 @@
 using CistaNAS.Shared.Crypto.V8;
+using System.Security.Cryptography;
 using static CistaNAS.Client.Api.CistaNasV8SigningIdentityClient;
 
 namespace CistaNAS.Client.Api;
@@ -189,6 +190,71 @@ public sealed class V8RecipientDiscoveryModel : IDisposable
         catch { reader.Dispose(); throw; }
         reader.Dispose();
         return null;
+    }
+
+    // Browser-only KDF bridge: the callback receives a freshly certified
+    // attachment and returns an ephemeral unlocked key. All scope, pin,
+    // namespace and stale operation checks remain here, not in the UI.
+    internal async Task<V8VerifiedNamespace?> ListCertifiedVolumeNamesWithUnlockAsync(
+        V8CertifiedRecipientVolume selected, V8VerifiedSlotOwner owner,
+        Func<V8ReceiverSlotsSession, V8ReceivedKey, CancellationToken, Task<byte[]>> unlock,
+        long minimumCatalogRevision, CancellationToken ct)
+    {
+        ArgumentNullException.ThrowIfNull(unlock);
+        using var op = BeginOperation(ct);
+        var attachment = await ReadVerifiedAttachmentAsync(selected.VolumeId, owner, op.Token).ConfigureAwait(false);
+        if (attachment is null || attachment.Volume != selected) return null;
+        byte[] key = await unlock(_scope, attachment.Key, op.Token).ConfigureAwait(false);
+        try
+        {
+            var names = await _client.ListVerifiedReceiverNamespaceUsingGroupKeyAsync(_scope, attachment.Key,
+                key, _login, minimumCatalogRevision, op.Token).ConfigureAwait(false);
+            lock (_gate)
+            {
+                op.Token.ThrowIfCancellationRequested();
+                return _disposed || attachment.Revision != _revision ? null : names;
+            }
+        }
+        finally { CryptographicOperations.ZeroMemory(key); }
+    }
+
+    internal async Task<V8PinnedFileReader?> OpenCertifiedNamedVolumeFileWithUnlockAsync(
+        V8CertifiedRecipientVolume selected, V8VerifiedSlotOwner owner, V8VerifiedNamespaceEntry entry,
+        long minimumCatalogRevision, Func<V8ReceiverSlotsSession, V8ReceivedKey, CancellationToken, Task<byte[]>> unlock,
+        CancellationToken ct, bool allowAuthenticatedRamCache = false)
+    {
+        ArgumentNullException.ThrowIfNull(unlock);
+        if (entry.FileScope is not { } expected || entry.VerifiedMetadata is not { } metadata
+            || expected.File.DeploymentId != _scope.DeploymentId || expected.File.VolumeId != selected.VolumeId
+            || expected.File.KeyEpoch != selected.KeyEpoch)
+            throw new ArgumentException("Choose a file from this verified namespace.", nameof(entry));
+        using var op = BeginOperation(ct);
+        var attachment = await ReadVerifiedAttachmentAsync(selected.VolumeId, owner, op.Token).ConfigureAwait(false);
+        if (attachment is null || attachment.Volume != selected) return null;
+        byte[] key = await unlock(_scope, attachment.Key, op.Token).ConfigureAwait(false);
+        try
+        {
+            var names = await _client.ListVerifiedReceiverNamespaceUsingGroupKeyAsync(_scope, attachment.Key,
+                key, _login, minimumCatalogRevision, op.Token).ConfigureAwait(false);
+            var current = names?.Entries.SingleOrDefault(x => x.FileScope == expected
+                && string.Equals(x.RelativePath, entry.RelativePath, StringComparison.Ordinal));
+            if (current?.VerifiedMetadata is not { } confirmed || !confirmed.AsSpan().SequenceEqual(metadata))
+                return null;
+            var reader = await _client.OpenRecipientPinnedFileUsingGroupKeyAsync(_scope, attachment.Key, expected,
+                confirmed, key, _login, op.Token, allowAuthenticatedRamCache).ConfigureAwait(false);
+            try
+            {
+                lock (_gate)
+                {
+                    op.Token.ThrowIfCancellationRequested();
+                    if (!_disposed && attachment.Revision == _revision) return reader;
+                }
+            }
+            catch { reader.Dispose(); throw; }
+            reader.Dispose();
+            return null;
+        }
+        finally { CryptographicOperations.ZeroMemory(key); }
     }
 
     /// <summary>Recheck a still-selected open document without retaining any passphrase or key.

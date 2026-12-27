@@ -81,6 +81,25 @@ public static class V8SlotGroupKeyEnvelope
     public static byte[] OpenForRecipient(ReadOnlySpan<byte> slotPassphraseUtf8, V8SlotGroupKeyScope scope,
         V8SlotPolicy policy, byte[] policySignature, V8SlotSignerPin trustedRecipient, byte[] recipientSigningPublicKey,
         byte[] slotEncryptionPublicKey, V8SlotAttachment attachment, byte[] attachmentSignature, byte[] ownerSigningPublicKey)
+        => OpenRecipientCore(slotPassphraseUtf8, null, scope, policy, policySignature, trustedRecipient,
+            recipientSigningPublicKey, slotEncryptionPublicKey, attachment, attachmentSignature, ownerSigningPublicKey);
+
+    // Browser interop uses the same fixed Argon2id base and never supplies a
+    // server-provided key. The exact signed evidence and derived public KEM
+    // key are still verified by the same core before decapsulation.
+    internal static byte[] OpenForRecipientFromArgonBase(byte[] baseKey, V8SlotGroupKeyScope scope,
+        V8SlotPolicy policy, byte[] policySignature, V8SlotSignerPin trustedRecipient, byte[] recipientSigningPublicKey,
+        byte[] slotEncryptionPublicKey, V8SlotAttachment attachment, byte[] attachmentSignature, byte[] ownerSigningPublicKey)
+    {
+        if (baseKey is not { Length: KeySize }) throw new CryptographicException("Invalid V8 slot derivation base.");
+        return OpenRecipientCore(ReadOnlySpan<byte>.Empty, baseKey, scope, policy, policySignature, trustedRecipient,
+            recipientSigningPublicKey, slotEncryptionPublicKey, attachment, attachmentSignature, ownerSigningPublicKey);
+    }
+
+    private static byte[] OpenRecipientCore(ReadOnlySpan<byte> slotPassphraseUtf8, byte[]? browserArgonBase,
+        V8SlotGroupKeyScope scope, V8SlotPolicy policy, byte[] policySignature, V8SlotSignerPin trustedRecipient,
+        byte[] recipientSigningPublicKey, byte[] slotEncryptionPublicKey, V8SlotAttachment attachment,
+        byte[] attachmentSignature, byte[] ownerSigningPublicKey)
     {
         ArgumentNullException.ThrowIfNull(attachment);
         if (!HasSupportedShape(attachment.EncryptedKeyEnvelope)
@@ -106,8 +125,11 @@ public static class V8SlotGroupKeyEnvelope
             throw new CryptographicException("Unverified V8 GroupKey attachment.");
 
         _ = ReadSlotPublicKey(evidence.SlotEncryptionPublicKey);
-        var pair = V8SlotIdentity.DeriveKeyPair(slotPassphraseUtf8, policy.DerivationSalt,
-            policy.DerivationVersion, policy.SlotId, policy.RecipientId);
+        var pair = browserArgonBase is null
+            ? V8SlotIdentity.DeriveKeyPair(slotPassphraseUtf8, policy.DerivationSalt,
+                policy.DerivationVersion, policy.SlotId, policy.RecipientId)
+            : V8SlotIdentity.DeriveKeyPairFromArgonBase(browserArgonBase, policy.DerivationSalt,
+                policy.DerivationVersion, policy.SlotId, policy.RecipientId);
         byte[]? shared = null;
         byte[]? wrappingKey = null;
         try

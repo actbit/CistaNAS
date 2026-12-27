@@ -215,14 +215,14 @@ internal static class V8SequentialReplacementEndpoints
                 var request = await http.Request.ReadFromJsonAsync<V8InitialOverlayReservation>(CompactJson, ct);
                 if (request?.Target != Target(http)) return Results.NotFound();
                 await using var db = open();
-                await new V8InitialOverlayStore(db, objects, Pin(http), overlays).BeginAsync(request, ct);
+                await new V8InitialOverlayStore(db, objects, Pin(http), overlays, normalTransport ? policy : null).BeginAsync(request, ct);
                 return Results.NoContent();
             });
             api.MapPost("/overlay/{draft:guid}/{save:guid}/freeze", async Task<IResult>
                 (HttpContext http, Guid draft, Guid save, long length, CancellationToken ct) =>
             {
                 await using var db = open();
-                var store = new V8InitialOverlayStore(db, objects, Pin(http), overlays);
+                var store = new V8InitialOverlayStore(db, objects, Pin(http), overlays, normalTransport ? policy : null);
                 var request = await store.ResolveAsync(Target(http), draft, save, ct);
                 if (request is null) return Results.NotFound();
                 await store.FreezeAsync(request, length, ct);
@@ -239,7 +239,7 @@ internal static class V8SequentialReplacementEndpoints
                     http.Request.Headers[V8InitialOverlayHttp.HashHeader].ToString());
                 if (!V8InitialOverlayPage.Valid(declaration)) return Results.BadRequest();
                 await using var db = open();
-                var store = new V8InitialOverlayStore(db, objects, Pin(http), overlays);
+                var store = new V8InitialOverlayStore(db, objects, Pin(http), overlays, normalTransport ? policy : null);
                 var request = await store.ResolveAsync(target, draft, save, ct);
                 if (request is null) return Results.NotFound();
                 await store.StageAsync(request, declaration, http.Request.Body, ct);
@@ -254,7 +254,7 @@ internal static class V8SequentialReplacementEndpoints
                     http.Request.Headers[V8InitialOverlayHttp.HashHeader].ToString());
                 if (!V8InitialOverlayPage.Valid(declaration)) return Results.BadRequest();
                 await using var db = open();
-                var store = new V8InitialOverlayStore(db, objects, Pin(http), overlays);
+                var store = new V8InitialOverlayStore(db, objects, Pin(http), overlays, normalTransport ? policy : null);
                 var request = await store.ResolveAsync(target, draft, save, ct);
                 if (request is null) return Results.NotFound();
                 return Results.Bytes(await store.ReadAsync(request, declaration, ct), "application/octet-stream");

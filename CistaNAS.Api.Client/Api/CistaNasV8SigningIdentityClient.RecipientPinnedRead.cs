@@ -165,6 +165,25 @@ public sealed partial class CistaNasV8SigningIdentityClient
         return OpenPinnedPathAsync(path, () => RequireReceiverScope(login), expected, metadata, key, loginLifetime, ct, allowAuthenticatedRamCache);
     }
 
+    internal Task<V8PinnedFileReader> OpenRecipientPinnedFileUsingGroupKeyAsync(V8ReceiverSlotsSession login,
+        V8ReceivedKey received, V8PinnedReadScope expected, ReadOnlyMemory<byte> verifiedEncryptedMetadata,
+        ReadOnlyMemory<byte> unlockedGroupKey, CancellationToken loginLifetime, CancellationToken ct = default,
+        bool allowAuthenticatedRamCache = false)
+    {
+        RequireReceiverScope(login);
+        ArgumentNullException.ThrowIfNull(received);
+        if (!loginLifetime.CanBeCanceled || verifiedEncryptedMetadata.Length is < 1 or > V8SignedMetadataLimit
+            || unlockedGroupKey.Length != 32 || expected?.File is not { } file || file.FileId == Guid.Empty
+            || expected.ContentGeneration < 1 || !ReferenceEquals(received.Login, login)
+            || file.DeploymentId != login.DeploymentId || file.VolumeId != received.VolumeId || file.KeyEpoch != received.KeyEpoch)
+            throw new ArgumentException("A certified recipient file, unlocked group and active login are required.");
+        ct.ThrowIfCancellationRequested();
+        loginLifetime.ThrowIfCancellationRequested();
+        string path = $"{ReceiverSlotsPath}/{received.Expected.SlotId:D}/volumes/{file.VolumeId:D}/files/{file.FileId:D}";
+        return OpenPinnedPathAsync(path, () => RequireReceiverScope(login), expected, verifiedEncryptedMetadata.ToArray(),
+            unlockedGroupKey.ToArray(), loginLifetime, ct, allowAuthenticatedRamCache);
+    }
+
     internal async Task<bool> RevalidateRecipientPinnedDescriptorAsync(V8ReceiverSlotsSession login,
         V8ReceivedKey received, V8PinnedReadScope expected, ReadOnlyMemory<byte> verifiedEncryptedMetadata,
         CancellationToken loginLifetime, CancellationToken ct)
