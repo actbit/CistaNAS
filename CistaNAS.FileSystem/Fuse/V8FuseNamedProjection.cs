@@ -76,7 +76,7 @@ internal sealed class V8FuseNamedProjection : ILinuxFuseBackend, ILinuxFuseExact
         Func<Binding, Binding, CancellationToken, Task>? replaceFile = null)
     {
         bool supported = platform == E2eeFusePlatform.LinuxFuse3 && OperatingSystem.IsLinux()
-            || platform == E2eeFusePlatform.MacFuse && OperatingSystem.IsMacOS() && readOnly
+            || platform == E2eeFusePlatform.MacFuse && OperatingSystem.IsMacOS() && (readOnly || allowVolumeDifferential)
             || platform == E2eeFusePlatform.WindowsDokan && OperatingSystem.IsWindows() && !readOnly && allowVolumeDifferential;
         if (!explicitIsolatedDirectIo || !supported || !Path.IsPathFullyQualified(privateMountPoint))
             throw new NotSupportedException("An explicitly supported, independently verified V8 projection is required.");
@@ -107,7 +107,7 @@ internal sealed class V8FuseNamedProjection : ILinuxFuseBackend, ILinuxFuseExact
             || allowConsecutiveDifferential && (!allowVolumeDifferential && knownLengthTarget?.ContentGeneration < 3
                 || openKnownLength is not null || openRandom is null)
             || allowVolumeDifferential && (!allowConsecutiveDifferential || knownLengthTarget is not null || readOnly
-                || platform is not (E2eeFusePlatform.LinuxFuse3 or E2eeFusePlatform.WindowsDokan)))
+                || platform is not (E2eeFusePlatform.LinuxFuse3 or E2eeFusePlatform.WindowsDokan or E2eeFusePlatform.MacFuse)))
             throw new ArgumentException("An explicitly writable verified platform and its exact writer factory are required.");
         _allowConsecutiveDifferential = allowConsecutiveDifferential;
         _allowVolumeDifferential = allowVolumeDifferential;
