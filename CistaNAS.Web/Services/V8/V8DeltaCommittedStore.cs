@@ -502,15 +502,36 @@ internal sealed partial class V8DeltaCommittedStore(AppDbContext db, IStoragePro
         Baseline? baseline = null;
         try
         {
+            // Geometry was checked above. Read only the exact committed save
+            // IDs in this file and snapshot, with a single bounded transfer of
+            // manifest rows and receipts. No metadata is trusted or cached:
+            // each individual frame, receipt and object origin is still verified
+            // below. An extra or missing row is a rejection, not truncation.
+            int rowBudget = anchors.Sum(a => V8DeltaSavePreparation.ChunkCount(a.PlaintextLength));
+            Guid[] saveIds = anchors.Select(a => a.SaveId).ToArray();
+            if (saveIds.Any(id => id == Guid.Empty) || saveIds.Distinct().Count() != anchors.Length)
+                return null;
+            var historyRows = await db.Set<V8DeltaChunkRecord>().AsNoTracking().TagWith("V8 committed history chunks")
+                .Where(r => r.DeploymentId == file.DeploymentId && r.VolumeId == file.VolumeId
+                    && r.FileId == file.FileId && saveIds.Contains(r.SaveId))
+                .OrderBy(r => r.SaveId).ThenBy(r => r.Ordinal).Take(rowBudget + 1).ToArrayAsync(ct);
+            if (historyRows.Length != rowBudget) return null;
+            var bySave = historyRows.GroupBy(r => r.SaveId).ToDictionary(g => g.Key, g => g.ToArray());
+            var historyReceipts = await db.Set<V8SaveOperationReceipt>().AsNoTracking().TagWith("V8 committed history receipts")
+                .Where(r => r.DeploymentId == file.DeploymentId && r.VolumeId == file.VolumeId
+                    && r.FileId == file.FileId && saveIds.Contains(r.SaveId))
+                .Take(anchors.Length + 1).ToArrayAsync(ct);
+            if (historyReceipts.Length != anchors.Length) return null;
+            var receiptsBySave = historyReceipts.ToDictionary(r => r.SaveId);
             foreach (var admission in anchors)
             {
+                ct.ThrowIfCancellationRequested();
                 long targetGeneration = history.Count + 3L;
                 if (admission.FormatVersion != 1 || admission.ExpectedGeneration != targetGeneration - 1
                     || admission.KeyEpoch != file.KeyEpoch || admission.OwnerId != pin.UserId) return null;
                 var target = new V8PinnedReadScope(file, targetGeneration);
-                var rows = await db.Set<V8DeltaChunkRecord>().AsNoTracking().Where(r => r.DeploymentId == file.DeploymentId
-                    && r.VolumeId == file.VolumeId && r.FileId == file.FileId && r.SaveId == admission.SaveId)
-                    .OrderBy(r => r.Ordinal).Take(V8DeltaSavePreparation.ChunkCount(admission.PlaintextLength) + 1).ToArrayAsync(ct);
+                if (!bySave.TryGetValue(admission.SaveId, out var rows)
+                    || rows.Length != V8DeltaSavePreparation.ChunkCount(admission.PlaintextLength)) return null;
                 var dek = new V8FileDekRecord(admission.DekFormat, file.DeploymentId, file.VolumeId, file.FileId,
                     file.KeyEpoch, admission.EncodedDek);
                 var exact = Snapshot(new(target, admission.SaveId, admission.BaselineSaveId, admission.PlaintextLength,
@@ -523,10 +544,8 @@ internal sealed partial class V8DeltaCommittedStore(AppDbContext db, IStoragePro
                 if (!Matches(admission, exact, digest, pin.UserId)
                     || V8ConferredFileVerification.VerifyMetadata(target, pin, card, exact.OwnerProof, exact.EncryptedMetadata) is null)
                     return null;
-                var receipt = await db.Set<V8SaveOperationReceipt>().AsNoTracking().SingleOrDefaultAsync(r =>
-                    r.DeploymentId == file.DeploymentId && r.VolumeId == file.VolumeId && r.FileId == file.FileId
-                    && r.SaveId == admission.SaveId, ct);
-                if (receipt is null || receipt.ExpectedGeneration != targetGeneration - 1
+                if (!receiptsBySave.TryGetValue(admission.SaveId, out var receipt)
+                    || receipt.ExpectedGeneration != targetGeneration - 1
                     || receipt.CompletedGeneration != targetGeneration || receipt.OwnerId != pin.UserId
                     || receipt.KeyEpoch != file.KeyEpoch || receipt.IntentSha256 is not { Length: 32 }
                     || !CryptographicOperations.FixedTimeEquals(receipt.IntentSha256, bound)) return null;
