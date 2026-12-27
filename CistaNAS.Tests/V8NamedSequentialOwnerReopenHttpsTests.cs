@@ -229,6 +229,8 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
         const string owner = "named-sequential-owner", receiver = "named-sequential-receiver", filename = "received-large.bin";
         const string fixturePassword = "Synthetic-seq-Pass-17!";
         const string browserImageName = "stock-normal-photo.png";
+        const string browserMixedName = "native-after-browser-stream.bin";
+        byte[] browserMixedOracle = normalBrowser is null ? [] : Enumerable.Range(0, 4099).Select(i => (byte)(i * 13 + 9)).ToArray();
         // Synthetic 601x601 still PNG, compressed to only a few KiB. Its
         // expanded RGBA exceeds 1 MiB, so the browser must refuse decode
         // at that configured cap before permitting it at 2 MiB.
@@ -2422,7 +2424,7 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                 // Two initial publications and one atomic replacement with two
                 // signed namespace revisions, in addition to the existing G4.
                 NormalMobileStreamResult? mobileResult = null;
-                int browserMutationRevisions = normalBrowser is null ? 0 : 8;
+                int browserMutationRevisions = normalBrowser is null ? 0 : 9;
                 long finalRevision = revision + (normalHttpsWriterProgram ? 5 : 1) + (normalMobile is null ? 0 : 3)
                     + (normalBrowser is null ? 0 : 1) + browserMutationRevisions;
                 using var deadline = CancellationTokenSource.CreateLinkedTokenSource(login.Token);
@@ -2645,10 +2647,31 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                                 volumePass, phrase, TrustLoopback, deadline.Token));
                             Assert.Equal(3, mobileResult.Scope.ContentGeneration);
                         }
+                        if (phase == 1 && normalBrowser is not null)
+                        {
+                            // A direct G1/G2 browser stream shares the same retained
+                            // root budget with unknown-length native overlay creates.
+                            // Consume the one remaining root through the normal mount.
+                            await WithNativeMountAsync(client, session, state, ownerEnrollment.Card, streamPath,
+                                volumePass, deadline.Token, async (projection, mount, path) =>
+                                {
+                                    ulong handle = await projection.OpenCreatedAsync(browserMixedName, truncate: true,
+                                        exclusive: true, append: false, deadline.Token);
+                                    try
+                                    {
+                                        await projection.WriteAsync(handle, browserMixedOracle.AsMemory(), 0, deadline.Token);
+                                        await projection.FsyncAsync(handle, deadline.Token);
+                                    }
+                                    finally { await projection.ReleaseAsync(handle); }
+                                }, knownLengthCommunication: phrase, requireKernel: false,
+                                allowBoundedRandomReplacement: true, allowPrivateDifferentialReplacement: true,
+                                allowVolumeDifferentialReplacement: true, allowRootCreate: true, allowInitialOverlayCreate: true,
+                                resolvedStreams: true);
+                        }
                         var capacityAfter = Assert.IsType<V8OwnerWriterInitialCapacity>(
                             await client.ReadNormalWriterInitialCapacityAsync(session, volume, deadline.Token));
                         Assert.Equal((normalExpandedCapacity ? 2 : 0) + (normalHttpsWriterProgram ? (normalMobile is null ? 1 : 0) : 3)
-                            - (normalBrowser is null ? 0 : phase == 0 ? 1 : 2), capacityAfter.AvailableInitialRoots);
+                            - (normalBrowser is null ? 0 : phase == 0 ? 1 : 3), capacityAfter.AvailableInitialRoots);
                         Assert.Equal(capacityBefore.InitialRootLimit, capacityAfter.InitialRootLimit);
                         Assert.Equal(capacityBefore.MaxNewPlainLength, capacityAfter.MaxNewPlainLength);
                         Console.WriteLine($"V8_NORMAL_WRITER_INITIAL_CAPACITY_RETAINED SLOTS={capacityAfter.AvailableInitialRoots} PHASE={phase} NORMAL={normalHttpsWriterProgram}");
@@ -2701,6 +2724,19 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                                 var sha = SHA256.HashData(browserImage);
                                 Assert.Equal(sha, await HashReader(a)); Assert.Equal(sha, await HashReader(b));
                                 Console.WriteLine($"V8_NORMAL_BROWSER_PHOTO_STOCK_PAIR_SHA {Convert.ToHexString(sha)} PHASE={phase} BYTES={browserImage.Length}");
+                                if (phase == 1)
+                                {
+                                    var mixedOwner = Assert.Single(view.Entries.Where(e => e.RelativePath == browserMixedName));
+                                    var mixedRecipient = Assert.Single(received.Entries.Where(e => e.RelativePath == browserMixedName));
+                                    Assert.Equal(mixedOwner.FileScope, mixedRecipient.FileScope);
+                                    using var mixedA = await client.OpenVerifiedOwnerPinnedFileAsync(session, mixedOwner.FileScope!,
+                                        mixedOwner.VerifiedMetadata!, group, deadline.Token);
+                                    using var mixedB = await recipientClient.OpenRecipientPinnedFileAsync(recipientSession, attachment,
+                                        mixedRecipient.FileScope!, mixedRecipient.VerifiedMetadata!, slotPass, deadline.Token);
+                                    byte[] mixedSha = SHA256.HashData(browserMixedOracle);
+                                    Assert.Equal(mixedSha, await HashReader(mixedA)); Assert.Equal(mixedSha, await HashReader(mixedB));
+                                    Console.WriteLine($"V8_NORMAL_MIXED_ROOT_NATIVE_SHA {Convert.ToHexString(mixedSha)} PHASE=1 BYTES={browserMixedOracle.Length}");
+                                }
                             }
                             if (mobileResult is { } savedMobile)
                             {
@@ -3038,6 +3074,16 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                                 var sha = SHA256.HashData(browserImage);
                                 Assert.Equal(sha, await HashReader(a)); Assert.Equal(sha, await HashReader(b));
                                 Console.WriteLine($"V8_NORMAL_BROWSER_PHOTO_STOCK_PAIR_SHA {Convert.ToHexString(sha)} PHASE=2 BYTES={browserImage.Length}");
+                                var mixedOwner = Assert.Single(list.Entries.Where(e => e.RelativePath == browserMixedName));
+                                var mixedRecipient = Assert.Single(shared.Entries.Where(e => e.RelativePath == browserMixedName));
+                                Assert.Equal(mixedOwner.FileScope, mixedRecipient.FileScope);
+                                using var mixedA = await normalOwner.OpenVerifiedOwnerPinnedFileAsync(ownerSession, mixedOwner.FileScope!,
+                                    mixedOwner.VerifiedMetadata!, group, deadline.Token);
+                                using var mixedB = await receiverClient.OpenRecipientPinnedFileAsync(receiverSession, received,
+                                    mixedRecipient.FileScope!, mixedRecipient.VerifiedMetadata!, slotPass, deadline.Token);
+                                byte[] mixedSha = SHA256.HashData(browserMixedOracle);
+                                Assert.Equal(mixedSha, await HashReader(mixedA)); Assert.Equal(mixedSha, await HashReader(mixedB));
+                                Console.WriteLine($"V8_NORMAL_MIXED_ROOT_NATIVE_SHA {Convert.ToHexString(mixedSha)} PHASE=2 BYTES={browserMixedOracle.Length}");
                             }
                             if (mobileResult is { } savedMobile)
                             {

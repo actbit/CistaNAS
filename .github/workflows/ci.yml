@@ -760,6 +760,9 @@ jobs:
             --filter "FullyQualifiedName=CistaNAS.Tests.V8NamedSequentialOwnerReopenHttpsTests.NormalHttpsBrowserOwnerReadsStockAndIndependentPair" \
             --logger "console;verbosity=normal" --logger "trx;LogFileName=v8-stock-browser.trx" --results-directory artifacts/test-results
           grep -F "V8_NORMAL_BROWSER_NAMESPACE_MUTATIONS PHASE=0 MKDIR_FILE_MOVE_DIRECTORY_MOVE_FILE_RETURN_EMPTY_UNLINK" artifacts/test-results/v8-stock-browser.trx
+          grep -F "V8_NORMAL_MIXED_ROOT_NATIVE_SHA F88008FB66C560755DD47EE61B2F72DDD8C36A48545728FCB32E1239F45D0725 PHASE=1 BYTES=4099" artifacts/test-results/v8-stock-browser.trx
+          grep -F "V8_NORMAL_MIXED_ROOT_NATIVE_SHA F88008FB66C560755DD47EE61B2F72DDD8C36A48545728FCB32E1239F45D0725 PHASE=2 BYTES=4099" artifacts/test-results/v8-stock-browser.trx
+          grep -F "V8_NORMAL_WRITER_INITIAL_CAPACITY_RETAINED SLOTS=0 PHASE=1 NORMAL=True" artifacts/test-results/v8-stock-browser.trx
           grep -F "V8_NORMAL_BROWSER_UPLOAD_G1_SHA 058A4BA678D8CB495B664781511333D33FDE15AB1274725E1E58D494EB4B9499 BYTES=2097220" artifacts/test-results/v8-stock-browser.trx
           grep -F "V8_NORMAL_BROWSER_UPLOAD_G2_SHA 250F641339EDF5C78E757A1BD58103E9FA3AB129B2C0AD22BAB629209DB44A34 BYTES=2097257" artifacts/test-results/v8-stock-browser.trx
           grep -F "V8_NORMAL_BROWSER_UPLOAD_G3_SHA 9B18388160F96BD06048C2E5635BF725EB9E20D58FC3007A7B5B798F93178A98 BYTES=2097294" artifacts/test-results/v8-stock-browser.trx
