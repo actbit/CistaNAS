@@ -89,7 +89,7 @@ public sealed class OwnerSmokeApp : Application
             // Test-only storage preflight, isolated from all signed application objects.
             // The endpoint intentionally maps provider IO failure to 503; retain only
             // the exception type/code and path length here, never provider paths or secrets.
-            string probeRoot = Path.Combine(root.FullName, "probe00");
+            string probeRoot = Path.Combine(root.FullName, "probe00", new string('p', 70));
             var probe = new LocalStorageProvider(probeRoot, enableImmutableCreate: true);
             string probeKey = V8StagedObjectManifest.ObjectKey(new V8FileDekContext(deployment, volume, Guid.NewGuid(), 1), Guid.NewGuid(), 0);
             int probePathLength = Path.Combine(probeRoot, probeKey).Length;
@@ -97,7 +97,11 @@ public sealed class OwnerSmokeApp : Application
             {
                 using var bytes = new MemoryStream(new byte[] { 0x11, 0x22, 0x33 }, writable: false);
                 Require(await probe.TryCreateImmutableAsync(probeKey, bytes, ct), "isolated storage preflight immutable create");
+                Require(probePathLength > 260, "isolated long path preflight geometry");
+                using var loser = new MemoryStream(new byte[] { 0xff }, writable: false);
+                Require(!await probe.TryCreateImmutableAsync(probeKey, loser, ct), "isolated immutable collision");
                 Require((await probe.ReadAsync(probeKey, ct))?.SequenceEqual(new byte[] { 0x11, 0x22, 0x33 }) == true, "isolated storage preflight readback");
+                Require((await probe.ListAsync(null, ct)).SequenceEqual(new[] { probeKey }), "isolated immutable leftover");
                 Console.WriteLine($"V8_DESKTOP_SMOKE_STORAGE_PREFLIGHT_OK PATH_LENGTH={probePathLength}");
             }
             catch (IOException ex)
