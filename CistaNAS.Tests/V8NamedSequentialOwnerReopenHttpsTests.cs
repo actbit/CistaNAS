@@ -218,7 +218,7 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
         Func<HttpMessageHandler> Transport, CancellationToken Stop);
     private sealed record NormalMobileStreamResult(string Name, V8PinnedReadScope Scope, byte[] Oracle);
     private sealed record NormalBrowserCase(Uri Origin, string UserName, string LoginPassword,
-        Guid Deployment, Guid Volume, V8SlotSignerPin OwnerPin, byte[] VolumePassword,
+        Guid Deployment, Guid Volume, V8SlotSignerPin OwnerPin, byte[] VolumePassword, byte[] CommunicationPassword,
         string Name, byte[] Oracle, string ImageName, byte[] ImageOracle,
         string ReceiverName, V8SlotSignerPin ReceiverPin, Guid SlotId, byte[] SlotPassword, V8ContactIdentityCard OwnerCard,
         int Phase, CancellationToken Stop);
@@ -2422,8 +2422,9 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                 // Two initial publications and one atomic replacement with two
                 // signed namespace revisions, in addition to the existing G4.
                 NormalMobileStreamResult? mobileResult = null;
+                int browserMutationRevisions = normalBrowser is null ? 0 : 5;
                 long finalRevision = revision + (normalHttpsWriterProgram ? 5 : 1) + (normalMobile is null ? 0 : 3)
-                    + (normalBrowser is null ? 0 : 1);
+                    + (normalBrowser is null ? 0 : 1) + browserMutationRevisions;
                 using var deadline = CancellationTokenSource.CreateLinkedTokenSource(login.Token);
                 deadline.CancelAfter(TimeSpan.FromMinutes(8));
                 for (int phase = 0; phase < 2; phase++)
@@ -2656,7 +2657,7 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                         try
                         {
                             var view = Assert.IsType<V8VerifiedNamespace>(await client.ListVerifiedOwnerNamespaceAsync(session, ownerEnrollment.Card, volume, 1, group, deadline.Token));
-                            Assert.Equal(finalRevision, view.CatalogRevision);
+                            Assert.Equal(finalRevision - (phase == 0 ? browserMutationRevisions : 0), view.CatalogRevision);
                             var entry = Assert.Single(view.Entries.Where(e => e.RelativePath == streamPath));
                             Assert.Equal(next, entry.FileScope);
                             using var reader = await client.OpenVerifiedOwnerPinnedFileAsync(session, next, entry.VerifiedMetadata!, group, deadline.Token);
@@ -2718,7 +2719,7 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                         if (normalBrowser is not null)
                         {
                             Assert.True(normalHttpsWriterProgram);
-                            await normalBrowser(new(origin, owner, fixturePassword, deployment, volume, ownerPin, volumePass,
+                            await normalBrowser(new(origin, owner, fixturePassword, deployment, volume, ownerPin, volumePass, phrase,
                                 destinationName, replacementOracle, browserImageName, browserImage,
                                 receiver, recipientPin, slot, slotPass, ownerEnrollment.Card, phase, deadline.Token));
                         }
@@ -3070,7 +3071,7 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                         }
                         finally { CryptographicOperations.ZeroMemory(group); }
                         if (normalBrowser is not null && replacement is { } browserSaved)
-                            await normalBrowser(new(origin, owner, fixturePassword, deployment, volume, ownerPin, volumePass,
+                            await normalBrowser(new(origin, owner, fixturePassword, deployment, volume, ownerPin, volumePass, phrase,
                                 browserSaved.Destination, browserSaved.Oracle, browserImageName, browserImage,
                                 receiver, recipientPin, slot, slotPass, ownerEnrollment.Card, 2, deadline.Token));
                     }

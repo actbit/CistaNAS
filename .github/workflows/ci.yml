@@ -759,6 +759,7 @@ jobs:
             dotnet test QaV8StockBrowser --no-build -c Debug \
             --filter "FullyQualifiedName=CistaNAS.Tests.V8NamedSequentialOwnerReopenHttpsTests.NormalHttpsBrowserOwnerReadsStockAndIndependentPair" \
             --logger "console;verbosity=normal" --logger "trx;LogFileName=v8-stock-browser.trx" --results-directory artifacts/test-results
+          grep -F "V8_NORMAL_BROWSER_NAMESPACE_MUTATIONS PHASE=0 MKDIR_FILE_MOVE_DIRECTORY_MOVE_FILE_RETURN_EMPTY_UNLINK" artifacts/test-results/v8-stock-browser.trx
           for phase in 0 1 2; do
             grep -F "V8_NORMAL_BROWSER_STOCK_TEXT_SHA AAEB3EE9DA045A587CF1485C03D5C5D6EADFB6B34AC74C3B9EB2D873193196A7 PHASE=$phase BYTES=2093 LIMIT_BEFORE_BODY" artifacts/test-results/v8-stock-browser.trx
             grep -F "V8_NORMAL_BROWSER_PHOTO_STOCK_PAIR_SHA 47692E020B587432A498EFE11C68CCE1732B7D38F55E640D26A3227C9452E489 PHASE=$phase BYTES=1896" artifacts/test-results/v8-stock-browser.trx

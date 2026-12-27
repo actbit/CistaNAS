@@ -134,6 +134,37 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
         var native = await page.EvaluateAsync<string>("async () => { const root = await navigator.storage.getDirectory(); const handle = await root.getFileHandle('v8-export-fixture.bin'); const bytes = await (await handle.getFile()).arrayBuffer(); try { return Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256', bytes)), v => v.toString(16).padStart(2,'0')).join('').toUpperCase(); } finally { new Uint8Array(bytes).fill(0); await root.removeEntry('v8-export-fixture.bin'); } }");
         Assert.Equal(Convert.ToHexString(SHA256.HashData(fixture.Oracle)), native);
         Console.WriteLine($"V8_NORMAL_BROWSER_EXPLICIT_NATIVE_SINK_SHA {native} PHASE={fixture.Phase} SYNTHETIC_PICKER");
+        if (fixture.Phase == 0)
+        {
+            const string folder = "browser-fixture-folder", renamed = "browser-fixture-renamed";
+            async Task Operate(string selector, string? source, string? destination)
+            {
+                if (source is not null)
+                    await page.GetByRole(AriaRole.Button, new() { Name = "操作対象: " + source, Exact = true }).ClickAsync();
+                if (destination is not null) await Fill("#v8-owner-destination", destination);
+                await Fill("#v8-volume-password", pass);
+                await Fill("#v8-owner-communication-password", Encoding.UTF8.GetString(fixture.CommunicationPassword));
+                await page.Locator(selector).ClickAsync();
+                await page.Locator("#v8-owner-operation-prepared").WaitForAsync(new() { Timeout = 60000 });
+                await page.Locator("#v8-owner-operation-confirm").ClickAsync();
+                await page.GetByText("操作を確定しました。解除して最新の署名済み一覧を確認してください。", new() { Exact = true })
+                    .WaitForAsync(new() { Timeout = 60000 });
+                await Fill("#v8-volume-password", pass);
+                await page.Locator("#v8-owner-unlock").ClickAsync();
+                await page.Locator("#v8-owner-namespace").WaitForAsync(new() { Timeout = 60000 });
+            }
+            await Operate("#v8-owner-mkdir", null, folder);
+            Assert.True(await page.GetByText("フォルダ: " + folder, new() { Exact = true }).IsVisibleAsync());
+            await Operate("#v8-owner-move", fixture.Name, folder + "/" + fixture.Name);
+            Assert.True(await page.GetByRole(AriaRole.Button, new() { Name = "ファイル: " + folder + "/" + fixture.Name, Exact = true }).IsVisibleAsync());
+            await Operate("#v8-owner-move", folder, renamed);
+            Assert.True(await page.GetByRole(AriaRole.Button, new() { Name = "ファイル: " + renamed + "/" + fixture.Name, Exact = true }).IsVisibleAsync());
+            await Operate("#v8-owner-move", renamed + "/" + fixture.Name, fixture.Name);
+            await Operate("#v8-owner-remove", renamed, null);
+            Assert.True(await page.GetByRole(AriaRole.Button, new() { Name = "ファイル: " + fixture.Name, Exact = true }).IsVisibleAsync());
+            Assert.Equal(0, await page.GetByText("フォルダ: " + renamed, new() { Exact = true }).CountAsync());
+            Console.WriteLine("V8_NORMAL_BROWSER_NAMESPACE_MUTATIONS PHASE=0 MKDIR_FILE_MOVE_DIRECTORY_MOVE_FILE_RETURN_EMPTY_UNLINK");
+        }
         await page.GetByRole(AriaRole.Button, new() { Name = "ログアウト", Exact = true }).ClickAsync();
         await page.Locator("#v8-owner-preview-text").WaitForAsync(new() { State = WaitForSelectorState.Detached });
         Assert.Equal(0, await page.Locator("#v8-owner-namespace").CountAsync());

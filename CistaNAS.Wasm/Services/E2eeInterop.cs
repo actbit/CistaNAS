@@ -119,6 +119,39 @@ public sealed class E2eeInterop(IJSRuntime js) : IAsyncDisposable
         }
     }
 
+    internal async Task<V8CommunicationIdentity.ScopedSigner> CreateV8OwnerSignerAsync(
+        V8OwnerVolumesSession login, ReadOnlyMemory<byte> communicationPassphraseUtf8, CancellationToken ct)
+    {
+        if (communicationPassphraseUtf8.Length is < 1 or > 1024
+            || login.SigningDerivationVersion != V8CommunicationIdentity.DerivationVersion)
+            throw new CryptographicException("Invalid V8 communication identity passphrase or derivation.");
+        byte[] password = communicationPassphraseUtf8.ToArray();
+        byte[]? baseKey = null;
+        V8CommunicationIdentity.ScopedSigner? signer = null;
+        try
+        {
+            _ = new UTF8Encoding(false, true).GetCharCount(password);
+            ct.ThrowIfCancellationRequested();
+            var mod = await GetModule();
+            ct.ThrowIfCancellationRequested();
+            baseKey = await mod.InvokeAsync<byte[]>("deriveV8CommunicationArgonBase", ct, password,
+                Convert.ToBase64String(login.SigningSalt), login.SigningDerivationVersion);
+            ct.ThrowIfCancellationRequested();
+            signer = V8CommunicationIdentity.CreateScopedSignerFromArgonBase(baseKey, login.SigningSalt,
+                login.SigningDerivationVersion, login.DeploymentId, login.Pin);
+            ct.ThrowIfCancellationRequested();
+            var owned = signer;
+            signer = null;
+            return owned;
+        }
+        finally
+        {
+            CryptographicOperations.ZeroMemory(password);
+            if (baseKey is not null) CryptographicOperations.ZeroMemory(baseKey);
+            signer?.Dispose();
+        }
+    }
+
     internal async Task<bool> DrawV8StillImageAsync(ElementReference canvas, byte[] bytes, V8BrowserImageGeometry geometry)
     {
         _v8ImageModule ??= await js.InvokeAsync<IJSObjectReference>("import", "./js/v8ImagePreview.js");

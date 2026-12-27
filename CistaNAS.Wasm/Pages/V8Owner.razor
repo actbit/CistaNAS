@@ -92,10 +92,36 @@ else
                                 <button class="btn btn-link" @onclick="() => SelectFile(entry)" disabled="@_busy">ファイル: @entry.RelativePath</button>
                             }
                             else { <span>フォルダ: @entry.RelativePath</span> }
+                            @if (_client?.IsVerifiedNormalWriterSession == true)
+                            {
+                                <button class="btn btn-sm btn-outline-secondary" @onclick="() => SelectMutation(entry)" disabled="@_busy">操作対象: @entry.RelativePath</button>
+                            }
                         </li>
                     }
                 </ul>
             }
+            @if (_client?.IsVerifiedNormalWriterSession == true && (_names is not null || _namespaceDraft is not null))
+            {
+                <h3>署名付きファイル・フォルダー操作</h3>
+                @if (_namespaceDraft is { } draft)
+                {
+                    <p id="v8-owner-operation-prepared">@draft.Description</p>
+                    <button id="v8-owner-operation-confirm" class="btn btn-primary" @onclick="ConfirmMutationAsync" disabled="@_busy">内容を確認して確定</button>
+                    <button class="btn btn-outline-secondary" @onclick="CancelMutation" disabled="@_busy">操作を中止</button>
+                }
+                else
+                {
+                    @if (_mutationSource is { } source) { <p id="v8-owner-operation-source">対象: @source.Path</p> }
+                    <label for="v8-owner-destination">作成・移動先の相対パス</label>
+                    <input id="v8-owner-destination" class="form-control" @bind="_destination" disabled="@_busy" autocomplete="off" />
+                    <label for="v8-owner-communication-password">通信用署名パスワード</label>
+                    <input id="v8-owner-communication-password" type="password" class="form-control" @bind="_communicationPassword" disabled="@_busy" autocomplete="off" />
+                    <button id="v8-owner-mkdir" class="btn btn-outline-primary" @onclick="() => PrepareMutationAsync(CistaNasV8SigningIdentityClient.NormalNamespaceAction.CreateDirectory)" disabled="@_busy">フォルダー作成を準備</button>
+                    <button id="v8-owner-move" class="btn btn-outline-primary" @onclick="() => PrepareMutationAsync(CistaNasV8SigningIdentityClient.NormalNamespaceAction.Move)" disabled="@(_busy || _mutationSource is null)">移動・名前変更を準備</button>
+                    <button id="v8-owner-remove" class="btn btn-outline-danger" @onclick="() => PrepareMutationAsync(CistaNasV8SigningIdentityClient.NormalNamespaceAction.Remove)" disabled="@(_busy || _mutationSource is null)">削除を準備</button>
+                }
+            }
+            @if (_namespaceStatus is not null) { <p id="v8-owner-operation-status" role="status">@_namespaceStatus</p> }
             @if (_selectedFile is { } file)
             {
                 <h3>プレビュー: @file.RelativePath</h3>
@@ -120,7 +146,10 @@ else
 }
 @code {
     private string _deployment = "", _ownerId = "", _fingerprint = "", _volumePassword = "";
-    private string? _error;
+    private string? _error, _namespaceStatus;
+    private string _destination = "", _communicationPassword = "";
+    private CistaNasV8SigningIdentityClient.NormalNamespaceSelection? _mutationSource;
+    private CistaNasV8SigningIdentityClient.NormalNamespaceDraft? _namespaceDraft;
     private bool _busy, _disposed, _nativeSave;
     private string? _exportStatus;
     private Guid _selected;
@@ -222,6 +251,9 @@ else
         _busy = true;
         _error = null;
         _names = null;
+        _namespaceDraft = null;
+        _mutationSource = null;
+        _destination = _communicationPassword = "";
         var stop = _connection.Token;
         long version = _authVersion;
         Guid selected = _selected;
@@ -447,6 +479,83 @@ else
         }
     }
 
+    private void SelectMutation(V8VerifiedNamespaceEntry entry)
+    {
+        if (_busy || _names is not { } names || !names.Entries.Contains(entry)
+            || entry.AuthenticatedName?.Mutation is not { } mutation) return;
+        _namespaceDraft = null;
+        _mutationSource = new(entry.RelativePath, mutation.NodeId, mutation.NodeRevision, entry.FileScope, names.CatalogRevision);
+        _destination = _communicationPassword = "";
+        _namespaceStatus = _error = null;
+    }
+
+    private async Task PrepareMutationAsync(CistaNasV8SigningIdentityClient.NormalNamespaceAction action)
+    {
+        if (_busy || _client is not { IsVerifiedNormalWriterSession: true } client || _owner is not { } owner
+            || _card is not { } card || _selected == Guid.Empty || _names is null
+            || _volumePassword.Length is < 1 or > 1024 || _communicationPassword.Length is < 1 or > 1024)
+        { _error = "通常書込みモード、署名済み一覧、解除と署名の両パスワードを確認してください。"; return; }
+        var source = action == CistaNasV8SigningIdentityClient.NormalNamespaceAction.CreateDirectory ? null : _mutationSource;
+        string? destination = action == CistaNasV8SigningIdentityClient.NormalNamespaceAction.Remove ? null : _destination;
+        if ((action != CistaNasV8SigningIdentityClient.NormalNamespaceAction.CreateDirectory && source is null)
+            || (action != CistaNasV8SigningIdentityClient.NormalNamespaceAction.Remove && string.IsNullOrWhiteSpace(destination)))
+        { _error = "対象または作成・移動先を選択してください。"; return; }
+        _busy = true;
+        _error = _namespaceStatus = null;
+        _namespaceDraft = null;
+        var stop = _connection.Token;
+        long version = _authVersion;
+        Guid selected = _selected;
+        byte[] password = Encoding.UTF8.GetBytes(_volumePassword), communication = Encoding.UTF8.GetBytes(_communicationPassword), group = [];
+        _volumePassword = _communicationPassword = "";
+        try
+        {
+            var volume = await client.ReadOwnOwnerVolumeAsync(owner, selected, stop) ?? throw new InvalidDataException();
+            using var unlocked = await E2ee.OpenV8OwnerGroupKeyAsync(volume.Scope, volume.PasswordWrap, password, stop);
+            using var signer = await E2ee.CreateV8OwnerSignerAsync(owner, communication, stop);
+            group = unlocked.Borrow().ToArray();
+            var draft = await client.PrepareNormalNamespaceActionWithCryptoAsync(owner, volume, card, action,
+                source, destination, group, signer, stop, stop);
+            if (IsCurrent(stop, version) && selected == _selected) _namespaceDraft = draft;
+        }
+        catch (Exception) { if (IsCurrent(stop, version)) _error = "操作を準備できませんでした。署名、パスワード、対象、移動先を確認してください。"; }
+        finally
+        {
+            CryptographicOperations.ZeroMemory(password);
+            CryptographicOperations.ZeroMemory(communication);
+            CryptographicOperations.ZeroMemory(group);
+            if (IsCurrent(stop, version)) _busy = false;
+        }
+    }
+
+    private async Task ConfirmMutationAsync()
+    {
+        if (_busy || _namespaceDraft is not { } draft || draft.VolumeId != _selected) return;
+        _busy = true; _error = null;
+        var stop = _connection.Token;
+        long version = _authVersion;
+        try
+        {
+            if (!await draft.ConfirmAsync(stop)) throw new InvalidDataException();
+            if (!IsCurrent(stop, version)) return;
+            _namespaceDraft = null;
+            _mutationSource = null;
+            _destination = "";
+            _names = null;
+            ClosePreview();
+            _namespaceStatus = "操作を確定しました。解除して最新の署名済み一覧を確認してください。";
+        }
+        catch (Exception) { if (IsCurrent(stop, version)) _error = "操作の確定を確認できませんでした。同じ準備内容を再確認するか中止してください。"; }
+        finally { if (IsCurrent(stop, version)) _busy = false; }
+    }
+
+    private void CancelMutation()
+    {
+        _namespaceDraft = null;
+        _communicationPassword = "";
+        _namespaceStatus = "準備した操作を中止しました。";
+    }
+
     private void ClearPreviewOutput()
     {
         _textPreview = null;
@@ -472,6 +581,10 @@ else
         _selected = Guid.Empty;
         _volumePassword = "";
         _names = null;
+        _namespaceDraft = null;
+        _mutationSource = null;
+        _destination = _communicationPassword = "";
+        _namespaceStatus = null;
         _error = null;
         _settingsStatus = "";
     }

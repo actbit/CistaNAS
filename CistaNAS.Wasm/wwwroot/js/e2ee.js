@@ -201,6 +201,12 @@ export async function deriveV8SlotArgonBase(passwordBytes, saltBase64, version) 
     }
 }
 
+// Same raw Argon2id profile as slot v1; the separate communication
+// identity context is applied only by the shared managed HKDF/signing core.
+export async function deriveV8CommunicationArgonBase(passwordBytes, saltBase64, version) {
+    return await deriveV8SlotArgonBase(passwordBytes, saltBase64, version);
+}
+
 export async function generateMasterKey() {
     const key = await crypto.subtle.generateKey(
         { name: "AES-GCM", length: 256 }, true, ["encrypt", "decrypt"]);
