@@ -63,8 +63,27 @@ internal sealed class V8VolumeBootstrap(AppDbContext db)
 
     /// <summary>Not an HTTP activation. Atomically publish the exact initial authority
     /// and signed statement; only a separately independently pinned owner may sign.</summary>
-    internal async Task<V8BootstrapResult> CreateSignedAsync(Guid deploymentId, string authenticatedOwnerId,
+    internal Task<V8BootstrapResult> CreateSignedAsync(Guid deploymentId, string authenticatedOwnerId,
         Guid volumeId, V8SlotSignerPin independentlyPinnedOwner, V8SignedOwnerVolumeBootstrap? request, CancellationToken ct = default)
+        => CreateSignedCoreAsync(deploymentId, authenticatedOwnerId, volumeId, independentlyPinnedOwner, request, null, ct);
+
+    // In the live prepared PostgreSQL profile, the exact active claim and the
+    // independently pinned prior owner set constrain every new authority.
+    // The claim-row lock and the volume-count check share the insert transaction.
+    internal Task<V8BootstrapResult> CreateSignedUnderActiveClaimAsync(V8PostgreSqlWriterAdmission.State active,
+        IReadOnlyList<V8QuiescedLocalPair.VolumeCut> claimPins, string authenticatedOwnerId, Guid volumeId,
+        V8SlotSignerPin independentlyPinnedOwner, V8SignedOwnerVolumeBootstrap? request, CancellationToken ct = default)
+    {
+        if (!db.Database.IsNpgsql() || active.WriterId is null || active.DeploymentId == Guid.Empty
+            || V8PostgreSqlWriterAdmission.OwnerSetDigest(claimPins) != active.VerifiedOwnerSetSha256
+            || !claimPins.Any(c => c.Expected.DeploymentId == active.DeploymentId && c.IndependentlyPinnedOwner == independentlyPinnedOwner)
+            || authenticatedOwnerId != independentlyPinnedOwner.UserId) return Task.FromResult(V8BootstrapResult.Invalid);
+        return CreateSignedCoreAsync(active.DeploymentId, authenticatedOwnerId, volumeId, independentlyPinnedOwner, request, active, ct);
+    }
+
+    private async Task<V8BootstrapResult> CreateSignedCoreAsync(Guid deploymentId, string authenticatedOwnerId,
+        Guid volumeId, V8SlotSignerPin independentlyPinnedOwner, V8SignedOwnerVolumeBootstrap? request,
+        V8PostgreSqlWriterAdmission.State? active, CancellationToken ct)
     {
         if (deploymentId == Guid.Empty || volumeId == Guid.Empty || string.IsNullOrWhiteSpace(authenticatedOwnerId)
             || authenticatedOwnerId.Length > 256 || independentlyPinnedOwner.UserId != authenticatedOwnerId
@@ -85,6 +104,14 @@ internal sealed class V8VolumeBootstrap(AppDbContext db)
         {
             try
             {
+                if (active is not null)
+                {
+                    if (await V8PostgreSqlWriterAdmission.LockActiveDbAsync(db, active, ct) != 1) return V8BootstrapResult.Conflict;
+                    if (await db.V8VolumeAuthorities.AsNoTracking().AnyAsync(v => v.DeploymentId == deploymentId && v.VolumeId == volumeId, ct))
+                        return await SignedReplayAsync(deploymentId, volumeId, authenticatedOwnerId, encoded, encodedProof, ct);
+                    if (await db.V8VolumeAuthorities.AsNoTracking().CountAsync(ct) >= V8QuiescedLocalPair.MaxPairedVolumes)
+                        return V8BootstrapResult.Conflict;
+                }
                 await db.Database.ExecuteSqlInterpolatedAsync($"""
                     INSERT INTO "V8VolumeAuthorities"
                         ("DeploymentId", "VolumeId", "OwnerId", "ProtocolVersion", "KeyEpoch", "CatalogRevision",
@@ -105,6 +132,12 @@ internal sealed class V8VolumeBootstrap(AppDbContext db)
                 await tx.RollbackAsync(ct);
             }
         }
+        return await SignedReplayAsync(deploymentId, volumeId, authenticatedOwnerId, encoded, encodedProof, ct);
+    }
+
+    private async Task<V8BootstrapResult> SignedReplayAsync(Guid deploymentId, Guid volumeId, string authenticatedOwnerId,
+        byte[] encoded, byte[] encodedProof, CancellationToken ct)
+    {
         var current = await db.V8VolumeAuthorities.AsNoTracking().SingleOrDefaultAsync(v => v.DeploymentId == deploymentId && v.VolumeId == volumeId, ct);
         var stored = await db.Set<V8OwnerVolumeCreationProofRecord>().AsNoTracking().SingleOrDefaultAsync(v => v.DeploymentId == deploymentId && v.VolumeId == volumeId, ct);
         return current is { IsRetired: false, ProtocolVersion: ProtocolVersion, KeyEpoch: 1, OwnerPasswordWrappedGroupKey: { } wrap }

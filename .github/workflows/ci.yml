@@ -1338,6 +1338,7 @@ jobs:
           grep -F 'V8_PG_EXISTING_CONTROL_STOCK ENROLL_SLOT_SHARE EXACT_REPLAY RECIPIENT_G2_FULL_SHA VOLUME_CREATE_REFUSED' artifacts/test-results/multi-pg-seaweed.trx
           grep -F 'V8_PG_EXISTING_CONTROL_INDEPENDENT ENROLL_SLOT_ATTACHMENT_RECOVERED RECIPIENT_KEY_EQUAL' artifacts/test-results/multi-pg-seaweed.trx
           grep -F 'V8_PG_SIGNED_VOLUME_CREATION ATOMIC_PROOF EXACT_REPLAY UNSIGNED_REPLAY_REFUSED INDEPENDENT_RESTORE TAMPER_REFUSED' artifacts/test-results/multi-pg-seaweed.trx
+          grep -F 'V8_PG_SIGNED_AUTHORITY_EXPANSION ACTIVE_CAS EXACT_REPLAY PRIOR_SET_REQUIRED FRESH_CLOSE DERIVED_PIN_SET' artifacts/test-results/multi-pg-seaweed.trx
           export CISTANAS_QA_V8_PAIR_PROGRAM_DLL="$GITHUB_WORKSPACE/CistaNAS.Web/bin/Debug/net10.0/CistaNAS.Web.dll"
           dotnet test CistaNAS.StorageTests/CistaNAS.StorageTests.csproj --no-build \
             --filter "FullyQualifiedName=CistaNAS.StorageTests.ServerVolumeCanonicalPostgreSqlSeaweedQualificationTests.RealPostgreSqlSeaweedPairReopensWithPublishedPassword" \

@@ -1271,19 +1271,74 @@ public sealed partial class V8SignedNamespaceRestoreTests
                             }
                             return result;
                         }
+                        // Explicit monotone authority expansion under the durable active claim.
+                        // This is the service foundation, not yet a mapped runtime volume-create route.
+                        var priorPins = new[] { finalFirst, second };
+                        var expansion = Assert.IsType<V8PostgreSqlWriterAdmission.Claim>(await V8PostgreSqlWriterAdmission.TryAcquireStoppedAsync(writerDb,
+                            writerObjects, priorPins, true, budget, stop));
+                        Guid addedVolume = Guid.NewGuid();
+                        using var addedMaterial = V8OwnerPasswordBootstrap.Create(new(deployment, addedVolume, owner, 8, 1), stockVolumePassword);
+                        var creation = V8CommunicationIdentity.SignOwnerVolumeCreation(phrase, enrollment.Salt, 1,
+                            new(deployment, addedVolume, owner, 8, 1), pin, addedMaterial.PasswordWrap);
+                        var bootstrapLive = new V8VolumeBootstrap(writerDb);
+                        Assert.Equal(V8BootstrapResult.Invalid, await bootstrapLive.CreateSignedUnderActiveClaimAsync(expansion.Active, priorPins,
+                            owner, addedVolume, new(owner, new string('0', 64)), creation, stop));
+                        Assert.Equal(V8BootstrapResult.Conflict, await bootstrapLive.CreateSignedUnderActiveClaimAsync(expansion.Active with { Revision = Guid.NewGuid() },
+                            priorPins, owner, addedVolume, pin, creation, stop));
+                        Assert.Equal(V8BootstrapResult.Created, await bootstrapLive.CreateSignedUnderActiveClaimAsync(expansion.Active,
+                            priorPins, owner, addedVolume, pin, creation, stop));
+                        Assert.Equal(V8BootstrapResult.AlreadyCreated, await bootstrapLive.CreateSignedUnderActiveClaimAsync(expansion.Active,
+                            priorPins, owner, addedVolume, pin, creation, stop));
+                        await Assert.ThrowsAsync<InvalidDataException>(() => V8PostgreSqlWriterAdmission.ReadCurrentPinnedCutsAsync(writerDb, priorPins, stop));
+                        var expanded = await V8PostgreSqlWriterAdmission.ReadCurrentPinnedCutsAsync(writerDb, priorPins, stop, allowSignedExtensions: true);
+                        Assert.Equal(3, expanded.Length);
+                        var extra = Assert.Single(expanded.Where(c => c.Expected.VolumeId == addedVolume));
+                        Assert.Equal(0, extra.Expected.CatalogRevision); Assert.Equal(pin, extra.IndependentlyPinnedOwner);
+                        await expansion.Drain.StopAndDrainAsync(stop);
+                        string expansionSpool = Path.Combine(root.FullName, "expansion-active.dump");
+                        await using (var output = File.Create(expansionSpool))
+                            await ContainerAsync(null, output, "pg_dump", "-U", "fixture", "-Fc", "--no-owner", "--no-privileges", "-d", DbName("multi_writer"));
+                        string expansionPair = Path.Combine(root.FullName, "expansion-close-pair");
+                        await using (var input = File.OpenRead(expansionSpool))
+                            await V8QuiescedPostgreSqlPair.CaptureManyAsync(input, writerObjects, expansionPair,
+                                (dump, ct) => RestoreMulti(dump, "expansion_close_verified", ct), expanded, stop);
+                        await using var expansionDump = File.OpenRead(Path.Combine(expansionPair, V8QuiescedPostgreSqlPair.DumpFile));
+                        await using var expansionDb = await RestoreMulti(expansionDump, "expansion_close_independent", stop);
+                        Assert.True(await new V8VolumeBootstrap(expansionDb).VerifyCreationProofAsync(deployment, addedVolume, pin, stop));
+                        string priorCutsJson = Path.Combine(root.FullName, "pg-prior-owner-cuts.json");
+                        await WriteCutsAsync(priorCutsJson, priorPins); await WriteCutsAsync(pgCutsJson, expanded);
+                        await RunPgOperatorAsync(V8PostgreSqlWriterOperatorCommand.Close, expansionDb, expansionPair, 3, true,
+                            expansion.Active.WriterId!.Value, expansion.Active.Revision);
+                        await RunPgOperatorAsync(V8PostgreSqlWriterOperatorCommand.Close, expansionDb, expansionPair, 0, true,
+                            expansion.Active.WriterId!.Value, expansion.Active.Revision, priorCutsJson);
+                        var newClosed = (await V8PostgreSqlWriterAdmission.InspectStoppedAsync(competingDb, secondWriterObjects, stop))!.Value;
+                        Assert.True(newClosed.Matches); Assert.Null(newClosed.State.WriterId);
+                        Assert.Equal(V8PostgreSqlWriterAdmission.OwnerSetDigest(expanded), newClosed.State.VerifiedOwnerSetSha256);
+                        Assert.NotEqual(expansion.Active.VerifiedOwnerSetSha256, newClosed.State.VerifiedOwnerSetSha256);
+                        Assert.Equal(expanded, await V8PostgreSqlWriterAdmission.ReadCurrentPinnedCutsAsync(competingDb, priorPins, stop, allowSignedExtensions: true));
+                        closedRow = await competingDb.Set<V8LocalWriterAdmissionRecord>().AsNoTracking().SingleAsync(stop);
+                        Console.WriteLine("V8_PG_SIGNED_AUTHORITY_EXPANSION ACTIVE_CAS EXACT_REPLAY PRIOR_SET_REQUIRED FRESH_CLOSE DERIVED_PIN_SET");
+
+                        Task WriteCutsAsync(string path, IReadOnlyList<V8QuiescedLocalPair.VolumeCut> cutsToWrite) => File.WriteAllTextAsync(path,
+                            JsonSerializer.Serialize(cutsToWrite.Select(c => new
+                            {
+                                deploymentId = c.Expected.DeploymentId.ToString("D"), volumeId = c.Expected.VolumeId.ToString("D"),
+                                keyEpoch = c.Expected.KeyEpoch, catalogRevision = c.Expected.CatalogRevision,
+                                ownerId = c.IndependentlyPinnedOwner.UserId, ownerFingerprint = c.IndependentlyPinnedOwner.Fingerprint,
+                            })), stop);
                         // Simulate an incomplete DB/provider pair on the disposable
                         // prefix only. Never reset the marker or credit the storage.
                         byte[] exactMarker = Assert.IsType<byte[]>(await V8WriterStorageAdmission.ReadAsync(secondWriterObjects, default));
                         Assert.True(await V8WriterStorageAdmission.CompareExchangeAsync(secondWriterObjects, exactMarker, [0x01], default));
                         Assert.Null(await V8PostgreSqlWriterAdmission.TryAcquireStoppedAsync(competingDb, secondWriterObjects,
-                            [finalFirst, second], true, budget));
+                            expanded, true, budget));
                         Assert.Equal(closedRow.Revision, (await competingDb.Set<V8LocalWriterAdmissionRecord>().AsNoTracking().SingleAsync()).Revision);
                         Assert.Equal(sourceLogical, await V8PostgreSqlLogicalCut.ComputeAsync(recoveredDb));
                         Assert.Equal(5, (await srcObjects.ListAsync(null)).Count);
                         Console.WriteLine("V8_PG_SEAWEED_TWO_SIDED_CLAIM SINGLE_ACQUIRE ACTIVE_RESTART_REFUSED OLD_BACKUP_REFUSED FRESH_PAIR_CLOSED MISMATCH_REFUSED RETAINED_SOURCE_UNCHANGED");
 
                         async Task RunPgOperatorAsync(string action, AppDbContext retainedDb, string retainedPair, int expectedExit,
-                            bool confirmStop, Guid? writer = null, Guid? rev = null)
+                            bool confirmStop, Guid? writer = null, Guid? rev = null, string? priorPath = null)
                         {
                             var spec = new ProcessStartInfo("dotnet") { UseShellExecute = false, RedirectStandardOutput = true,
                                 RedirectStandardError = true, WorkingDirectory = Path.GetDirectoryName(program)! };
@@ -1295,6 +1350,7 @@ public sealed partial class V8SignedNamespaceRestoreTests
                                     "--confirm-source-retained", "--confirm-retained-db-restored-from-dump", "--qualify-compatible-s3" }) spec.ArgumentList.Add(value);
                                 if (writer is Guid w && rev is Guid r)
                                     foreach (var value in new[] { "--expected-writer-id", w.ToString("D"), "--expected-revision", r.ToString("D") }) spec.ArgumentList.Add(value);
+                                if (priorPath is not null) { spec.ArgumentList.Add("--prior-cuts-json"); spec.ArgumentList.Add(priorPath); }
                             }
                             spec.Environment["CistaNas__Database__Provider"] = "postgresql";
                             spec.Environment["CistaNas__Database__ConnectionString"] = writerDb.Database.GetConnectionString()!;
