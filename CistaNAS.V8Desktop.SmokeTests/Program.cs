@@ -322,6 +322,21 @@ public sealed class OwnerSmokeApp : Application
                     _ => Task.FromResult((Total: 8UL * 1024 * 1024, Available: 7UL * 1024 * 1024)), ct);
                 await Task.Run(() =>
                 {
+                    // Only the hosted CI's exact extracted, signed vendor dylib
+                    // and linked bridge are used. Never attach a native mount.
+                    string? bridge = Environment.GetEnvironmentVariable("CISTANAS_QA_MAC54_BRIDGE");
+                    string? library = Environment.GetEnvironmentVariable("CISTANAS_QA_MAC54_VENDOR");
+                    if (bridge is not null || library is not null)
+                    {
+                        Require(bridge is not null && library is not null, "complete native qualification pair");
+                        using var native = new V8MacFuse54NativeQualification(bridge!, callbacks);
+                        native.Verify(library!);
+                        GC.Collect(); GC.WaitForPendingFinalizers();
+                        native.Verify(library!); // delegates survive collection
+                        native.Stop(); native.Stop();
+                        Require(!callbacks.Ready.IsCompleted, "qualification must not signal native mount");
+                        Console.WriteLine("V8_MACFUSE54_MANAGED_NATIVE_TABLE_RUNTIME_IDENTITY_LIFETIME NO_NATIVE_MOUNT");
+                    }
                     nint path = Marshal.StringToCoTaskMemUTF8(firstPath);
                     nint bytes = Marshal.AllocHGlobal(patch.Length);
                     try

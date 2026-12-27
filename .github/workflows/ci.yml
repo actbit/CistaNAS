@@ -239,7 +239,7 @@ jobs:
           if [ "${{ runner.os }}" = "Linux" ]; then
             xvfb-run -a dotnet run --project CistaNAS.V8Desktop.SmokeTests -c Release --no-build | tee "$RUNNER_TEMP/v8-desktop-normal.log"
           else
-            dotnet run --project CistaNAS.V8Desktop.SmokeTests -c Release --no-build | tee "$RUNNER_TEMP/v8-desktop-normal.log"
+            sh CistaNAS.FileSystem/Fuse/Native/verify-v8-macfuse54-abi.sh --managed-smoke | tee "$RUNNER_TEMP/v8-desktop-normal.log"
           fi
           grep -F 'V8_NATIVE_DESKTOP_NORMAL_UI_PASS REAL_HTTPS CONTROLS SYNTHETIC_FILE_SOURCE NO_MOUNT_CLAIM' "$RUNNER_TEMP/v8-desktop-normal.log"
           grep -F 'V8_NATIVE_DESKTOP_NORMAL_INDEPENDENT_G3_SHA 74710D3C9B84A78424E3F26BEEB3FE648DD4033944C1EE5098EE2B38AFA26681 BYTES=5242883 REMOVED_SCOPE_DENIED' "$RUNNER_TEMP/v8-desktop-normal.log"
@@ -247,6 +247,7 @@ jobs:
             grep -F 'V8_MAC_MANAGED_WRITER_G1_G2_RANDOM_TRUNCATE_MOVE SHA=B030D5B2CFFDBDE339A5A688A8A5DD2B7B61E4A6AE2BED4FDED2E32642FC95F6 BYTES=1048644 NO_NATIVE_MOUNT' "$RUNNER_TEMP/v8-desktop-normal.log"
             grep -F 'V8_MAC_MANAGED_WRITER_INDEPENDENT_RESTORE SHA=B030D5B2CFFDBDE339A5A688A8A5DD2B7B61E4A6AE2BED4FDED2E32642FC95F6 BYTES=1048644 NO_NATIVE_MOUNT' "$RUNNER_TEMP/v8-desktop-normal.log"
             grep -Fx 'V8_MAC_MANAGED_CALLBACKS_G1_G2_CREATE_WRITE_FSYNC_MOVE_TRUNCATE_FLUSH_READ NO_NATIVE_MOUNT' "$RUNNER_TEMP/v8-desktop-normal.log"
+            grep -Fx 'V8_MACFUSE54_MANAGED_NATIVE_TABLE_RUNTIME_IDENTITY_LIFETIME NO_NATIVE_MOUNT' "$RUNNER_TEMP/v8-desktop-normal.log"
           fi
       - name: Exercise the macOS viewer window and playback controls
         if: runner.os == 'macOS'

@@ -3,6 +3,7 @@
  * mount/unmount and independent byte verification are qualified on a Mac. */
 #include "v8_macfuse54_abi.h"
 #include <pthread.h>
+#include <dlfcn.h>
 #include <stdlib.h>
 #include <sys/statvfs.h>
 
@@ -248,6 +249,33 @@ struct cista_mac54_session *cistanas_mac54_create(const struct cista_mac54_callb
     if (pthread_mutex_init(&s->lock, NULL)) { free(s); return NULL; }
     return s;
 }
+/* Exercise the real copied delegate table against the exact linked library.
+ * This qualification entry point cannot attach, enter a FUSE loop, or
+ * signal readiness. The vendor library is userspace-only in this test. */
+int cistanas_mac54_qualify(struct cista_mac54_session *s, const char *expected_library) {
+    if (!s || !expected_library || expected_library[0] != '/') return -EINVAL;
+    Dl_info information = {0};
+    char actual[PATH_MAX], expected[PATH_MAX];
+    if (!dladdr((const void *)(uintptr_t)fuse_version, &information) || !information.dli_fname ||
+        !realpath(information.dli_fname, actual) || !realpath(expected_library, expected) ||
+        strcmp(actual, expected) != 0 ||
+        fuse_version() != FUSE_MAJOR_VERSION * 100 + FUSE_MINOR_VERSION) return -ENOTSUP;
+    pthread_mutex_lock(&s->lock);
+    int unavailable = s->running || s->stopped;
+    pthread_mutex_unlock(&s->lock);
+    if (unavailable) return -ECANCELED;
+    /* Use the same real Darwin stat construction as the mount callbacks. */
+    struct stat root;
+    int result = stat_for(s, "/", 0, &root);
+    if (result) return result;
+    if (!S_ISDIR(root.st_mode) || (root.st_mode & 0777) != 0700 || root.st_uid != geteuid()) return -EIO;
+    uint64_t total = 0, available = 0;
+    result = native_status(s->cb.capacity(s->cb.user, &total, &available));
+    if (result) return result;
+    if (!total || available > total) return -EIO;
+    return 0;
+}
+
 /* Called only with a verified private empty mount from the managed owner
  * lifecycle. No fuse_main daemonization or global signal-handler install. */
 int cistanas_mac54_run(struct cista_mac54_session *s, const char *mount) {
