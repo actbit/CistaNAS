@@ -273,9 +273,13 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
         Assert.Equal(Convert.ToHexString(SHA256.HashData(fixture.Oracle)), receivedNative);
         Console.WriteLine($"V8_NORMAL_BROWSER_RECEIVED_NATIVE_SINK_SHA {receivedNative} PHASE={fixture.Phase} SYNTHETIC_PICKER");
         await page.GetByRole(AriaRole.Button, new() { Name = "ファイル: " + fixture.ImageName, Exact = true }).ClickAsync();
+        await page.GetByRole(AriaRole.Heading, new() { Name = "受領ファイル: " + fixture.ImageName, Exact = true }).WaitForAsync();
         await Fill("#v8-received-slot-password", slotPass);
         await page.Locator("#v8-received-image-preview").ClickAsync();
-        await page.Locator("#v8-received-preview-image").WaitForAsync(new() { State = WaitForSelectorState.Visible, Timeout = 60000 });
+        await page.Locator("#v8-received-preview-image:visible, #v8-received-error:visible").First.WaitForAsync(new() { Timeout = 60000 });
+        Assert.False(await page.Locator("#v8-received-error").IsVisibleAsync(),
+            await page.Locator("#v8-received-error").CountAsync() > 0 ? await page.Locator("#v8-received-error").InnerTextAsync() : "Unexpected recipient preview error.");
+        Assert.True(await page.Locator("#v8-received-preview-image").IsVisibleAsync());
         var receivedPixels = await page.Locator("#v8-received-preview-image").EvaluateAsync<int[]>(
             "c => [c.width,c.height,...c.getContext('2d').getImageData(300,300,1,1).data]");
         Assert.Equal(6, receivedPixels.Length);
