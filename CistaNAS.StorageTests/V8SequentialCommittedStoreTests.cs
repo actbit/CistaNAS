@@ -2653,9 +2653,15 @@ public sealed class V8SequentialCommittedStoreTests
                 await using var latestPair = Open(phase: "delta5");
                 Assert.Equal(latestCopy, await V8PairedSnapshotVerifier.VerifySignedNamespaceAsync(latestPair, latestObjects,
                     new(scope.DeploymentId, scope.VolumeId, 1, 5), pin));
+                var historyCommands = new HistoryQueryCounter();
+                await using var countedPair = Open(phase: "delta5", commandInterceptor: historyCommands);
                 var latestRestored = Assert.IsType<V8DeltaCommitted>(
-                    await new V8DeltaCommittedStore(latestPair, latestObjects, pin).DescribeOwnAsync(grown.Target));
+                    await new V8DeltaCommittedStore(countedPair, latestObjects, pin).DescribeOwnAsync(grown.Target));
+                Assert.Equal(3, latestRestored.History.Count);
+                Assert.Equal(1, historyCommands.ChunkQueries);
+                Assert.Equal(1, historyCommands.HistoryReceiptQueries);
                 Assert.Equal(finalSha, await ReadShaAsync(OpenDeltaLayout(latestRestored), i => latestRestored.Objects[i].Key, latestObjects));
+                Console.WriteLine($"V8_DELTA_HISTORY_{(seaweed ? "PG_SEAWEED" : "SQLITE")}_G5 BATCH_CHUNKS=1 BATCH_RECEIPTS=1 FULL_SHA={Convert.ToHexString(finalSha)}");
                 // A first root rename updates only the signed namespace, not the
                 // immutable file generation or bytes. A later differential save
                 // must preserve that rename and verify the original signed anchor.
@@ -2805,11 +2811,22 @@ public sealed class V8SequentialCommittedStoreTests
                 // A disposable copy with inconsistent historical reference
                 // metadata is not a verified signed pair, even if its current
                 // generation's referenced objects remain complete.
-                await latestPair.Set<V8DeltaChunkRecord>().Where(r => r.SaveId == draft.Intent.SaveId && r.Ordinal == 16)
-                    .ExecuteUpdateAsync(u => u.SetProperty(r => r.CiphertextSha256, new byte[32]));
+                var historicalRow = latestPair.Set<V8DeltaChunkRecord>()
+                    .Where(r => r.SaveId == draft.Intent.SaveId && r.Ordinal == 16);
+                byte[] originalHistoricalHash = await historicalRow.AsNoTracking().Select(r => r.CiphertextSha256).SingleAsync();
+                Assert.Equal(1, await historicalRow.ExecuteUpdateAsync(u => u.SetProperty(r => r.CiphertextSha256, new byte[32])));
                 Assert.Null(await new V8DeltaCommittedStore(latestPair, latestObjects, pin).DescribeOwnAsync(grown.Target));
                 await Assert.ThrowsAsync<InvalidDataException>(() => V8PairedSnapshotVerifier.VerifySignedNamespaceAsync(
                     latestPair, latestObjects, new(scope.DeploymentId, scope.VolumeId, 1, 5), pin));
+                Assert.Equal(1, await historicalRow.ExecuteUpdateAsync(u => u.SetProperty(r => r.CiphertextSha256, originalHistoricalHash)));
+                Assert.NotNull(await new V8DeltaCommittedStore(latestPair, latestObjects, pin).DescribeOwnAsync(grown.Target));
+                // Remove just one historical metadata row from the disposable
+                // restored database; every immutable object remains intact.
+                Assert.Equal(1, await historicalRow.ExecuteDeleteAsync());
+                Assert.Null(await new V8DeltaCommittedStore(latestPair, latestObjects, pin).DescribeOwnAsync(grown.Target));
+                await Assert.ThrowsAsync<InvalidDataException>(() => V8PairedSnapshotVerifier.VerifySignedNamespaceAsync(
+                    latestPair, latestObjects, new(scope.DeploymentId, scope.VolumeId, 1, 5), pin));
+                Console.WriteLine($"V8_DELTA_HISTORY_{(seaweed ? "PG_SEAWEED" : "SQLITE")}_HISTORICAL_HASH_AND_MISSING_ROW_DENIED");
                 Assert.Equal(report, await V8PairedSnapshotVerifier.VerifySignedNamespaceAsync(finalPair, finalObjects,
                     new(scope.DeploymentId, scope.VolumeId, 1, 3), pin));
                 Assert.Equal(finalSha, await ReadShaAsync(finalLayout, i => restored.Objects[i].Key, finalObjects));
@@ -3060,7 +3077,8 @@ public sealed class V8SequentialCommittedStoreTests
             Console.WriteLine($"V8_DIRECTORY_LEGACY_DOWNGRADE_GUARD_PRESERVED_REUPGRADE {(pg ? "PG" : "SQLITE")}");
         }
 
-        AppDbContext Open(bool addAbort = false, string phase = "src", DbTransactionInterceptor? interceptor = null)
+        AppDbContext Open(bool addAbort = false, string phase = "src", DbTransactionInterceptor? interceptor = null,
+            DbCommandInterceptor? commandInterceptor = null)
         {
             var options = new DbContextOptionsBuilder<AppDbContext>();
             if (pg)
@@ -3077,6 +3095,7 @@ public sealed class V8SequentialCommittedStoreTests
                 b => b.MigrationsAssembly("CistaNAS.Web.Migrations.Sqlite"));
             if (addAbort) options.AddInterceptors(abort);
             if (interceptor is not null) options.AddInterceptors(interceptor);
+            if (commandInterceptor is not null) options.AddInterceptors(commandInterceptor);
             return new AppDbContext(options.Options);
         }
 
@@ -3201,6 +3220,20 @@ public sealed class V8SequentialCommittedStoreTests
             }
             CryptographicOperations.ZeroMemory(window);
             return sha.GetHashAndReset();
+        }
+    }
+
+    private sealed class HistoryQueryCounter : DbCommandInterceptor
+    {
+        internal int ChunkQueries { get; private set; }
+        internal int HistoryReceiptQueries { get; private set; }
+        public override ValueTask<InterceptionResult<DbDataReader>> ReaderExecutingAsync(
+            DbCommand command, CommandEventData eventData, InterceptionResult<DbDataReader> result,
+            CancellationToken cancellationToken = default)
+        {
+            if (command.CommandText.Contains("FROM \"V8DeltaChunks\"", StringComparison.Ordinal)) ChunkQueries++;
+            if (command.CommandText.Contains("V8 committed history receipts", StringComparison.Ordinal)) HistoryReceiptQueries++;
+            return ValueTask.FromResult(result);
         }
     }
 
