@@ -7,18 +7,20 @@
   <Panel>
     <Grid RowDefinitions="Auto,*,Auto" Margin="12">
       <WrapPanel Grid.Row="0" Margin="0,0,0,8">
+        <TextBlock x:Name="MobileV8VolumeHome" Text="V8 ボリューム" FontSize="20" FontWeight="SemiBold"
+                   Margin="0,0,8,8" IsVisible="{Binding IsV8LimitedControlPlane}" />
+        <Button Content="V8 所有ボリューム" Command="{Binding OpenV8OwnerVolumesCommand}" IsVisible="{Binding HasV8OwnerVolumes}" Margin="0,0,8,8" />
+        <Button Content="V8 受け取りスロット" Command="{Binding OpenV8ReceiverSlotsCommand}" IsVisible="{Binding HasV8ReceiverSlots}" Margin="0,0,8,8" />
         <Button Content="RAMプレビュー設定" Command="{Binding OpenPreviewSettingsCommand}" Margin="0,0,8,8"/>
         <Button Content="更新" Command="{Binding RefreshCommand}" Margin="0,0,8,8" />
         <Button Content="作成..." IsVisible="{Binding !IsV8LimitedControlPlane}" Command="{Binding CreateVolumeCommand}" Margin="0,0,8,8" />
         <Button Content="ログアウト" Command="{Binding LogoutCommand}" Margin="0,0,8,8" />
-        <Button Content="V8 所有ボリューム" Command="{Binding OpenV8OwnerVolumesCommand}" IsVisible="{Binding HasV8OwnerVolumes}" Margin="0,0,8,8" />
-        <Button Content="V8 受け取りスロット" Command="{Binding OpenV8ReceiverSlotsCommand}" IsVisible="{Binding HasV8ReceiverSlots}" Margin="0,0,8,8" />
         <Button Content="V8 署名 ID" Command="{Binding OpenV8SigningIdentityCommand}" IsVisible="{Binding HasV8SigningIdentity}" Margin="0,0,8,8" />
         <Button Content="V8 保管庫の利用設定" IsVisible="{Binding CanOpenV8Vault}" Command="{Binding OpenV8PasswordVaultCommand}" Margin="0,0,8,8" />
         <Button Content="ログアウトして接続先を変更" Command="{Binding ChooseServerCommand}" />
       </WrapPanel>
 
-      <ListBox Grid.Row="1" ItemsSource="{Binding Volumes}" x:Name="VolumesList">
+      <ListBox Grid.Row="1" ItemsSource="{Binding Volumes}" x:Name="VolumesList" IsVisible="{Binding !IsV8LimitedControlPlane}">
         <ListBox.ItemTemplate>
           <DataTemplate DataType="api:VolumeListItem">
             <Button Content="{Binding}" AutomationProperties.Name="{Binding Name}" HorizontalAlignment="Stretch" HorizontalContentAlignment="Stretch"

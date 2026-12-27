@@ -375,11 +375,11 @@ public partial class MainViewModel : ObservableObject
     private async Task RefreshVolumesAsync()
     {
         var api = _api;
-        if (api is null) return;
+        if (api is null || IsV8LimitedControlPlane) return;
         try
         {
             var vols = await api.ListVolumesDetailAsync();
-            if (!ReferenceEquals(_api, api)) return;
+            if (!ReferenceEquals(_api, api) || IsV8LimitedControlPlane) return;
             Volumes = new ObservableCollection<VolumeItem>(
                 vols.Select(v => new VolumeItem
                 {
@@ -396,7 +396,7 @@ public partial class MainViewModel : ObservableObject
         }
         catch (Exception ex)
         {
-            if (ReferenceEquals(_api, api)) StatusMessage = $"一覧取得失敗: {ex.Message}";
+            if (ReferenceEquals(_api, api) && !IsV8LimitedControlPlane) StatusMessage = $"一覧取得失敗: {ex.Message}";
         }
     }
 
@@ -404,7 +404,7 @@ public partial class MainViewModel : ObservableObject
     private async Task CreateVolumeAsync()
     {
         var api = _api;
-        if (api is null || string.IsNullOrWhiteSpace(CreateVolName)) return;
+        if (api is null || IsV8LimitedControlPlane || string.IsNullOrWhiteSpace(CreateVolName)) return;
         IsBusy = true;
         StatusMessage = "ボリューム作成中...";
         try
