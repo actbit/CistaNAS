@@ -558,6 +558,9 @@ if (pairedOwner is not null)
 if (!canonicalCandidate && !canonicalServing)
     await ServerVolumeCanonicalRuntimeAdmission.RequireOrdinaryStorageEmptyAsync(
         app.Services.GetRequiredService<IStorageProvider>(), CancellationToken.None);
+// Refuse a V8 storage claim even on an otherwise ordinary/canonical DB.
+await V8OrdinaryWriterAdmissionGuard.RequireUnmarkedStorageAsync(
+    app.Services.GetRequiredService<IStorageProvider>(), CancellationToken.None);
 // The existing storage-side guard takes precedence: rejected misbound DBs
 // must remain untouched, including their SQLite WAL coordination files.
 V8LocalWriterAdmission.RefuseOrdinaryDatabaseClaim(cista);
@@ -574,6 +577,8 @@ using (var initScope = app.Services.CreateAsyncScope())
 {
     var dbOpts = initScope.ServiceProvider.GetRequiredService<IOptions<CistaNasOptions>>().Value;
     var db = initScope.ServiceProvider.GetRequiredService<AppDbContext>();
+    // Any PG-side V8 claim also refuses an incorrectly paired unmarked store.
+    await V8OrdinaryWriterAdmissionGuard.RefusePostgreSqlClaimAsync(db, CancellationToken.None);
 
     // The explicit stopped command must not implicitly migrate either pair.
     // The independently prepared DB copies must already have the current schema.

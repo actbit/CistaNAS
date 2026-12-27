@@ -751,6 +751,61 @@ public sealed partial class V8SignedNamespaceRestoreTests
                         var budget = V8PairVerificationBudget.Default;
                         await V8PostgreSqlWriterAdmission.PrepareStoppedAsync(recoveredDb, objects,
                             writerDb, writerObjects, [first, second], true, budget);
+                        await V8OrdinaryWriterAdmissionGuard.RequireUnmarkedStorageAsync(objects, default);
+                        await V8OrdinaryWriterAdmissionGuard.RefusePostgreSqlClaimAsync(recoveredDb, default);
+                        await Assert.ThrowsAsync<InvalidOperationException>(() => V8OrdinaryWriterAdmissionGuard.RequireUnmarkedStorageAsync(secondWriterObjects, default));
+                        await Assert.ThrowsAsync<InvalidOperationException>(() => V8OrdinaryWriterAdmissionGuard.RefusePostgreSqlClaimAsync(writerDb, default));
+                        Console.WriteLine("V8_PG_ORDINARY_GUARD INDEPENDENT_DB_AND_STORAGE_REFUSAL UNMARKED_RETAINED_ALLOWED");
+                        // Stock Program must reject each side independently before
+                        // migrations or serving. Both launched DBs are disposable.
+                        string program = Environment.GetEnvironmentVariable("CISTANAS_QA_V8_PAIR_PROGRAM_DLL")
+                            ?? throw new InvalidOperationException("Stock Program binary required for V8 ordinary refusal proof.");
+                        Assert.True(Path.IsPathFullyQualified(program) && File.Exists(program));
+                        string emptyStorageRoot = Directory.CreateDirectory(Path.Combine(root.FullName, "ordinary-claim-probe")).FullName;
+                        await RunOrdinaryRefusalAsync(writerDb, emptyStorageRoot, "A durable V8 PostgreSQL writer claim requires explicit verified admission");
+                        string markedRoot = Directory.CreateDirectory(Path.Combine(root.FullName, "ordinary-marker-probe")).FullName;
+                        var markedLocal = new LocalStorageProvider(markedRoot, enableImmutableCreate: true);
+                        Assert.True(await V8WriterStorageAdmission.CompareExchangeAsync(markedLocal, null, [0x01], default));
+                        await using (var guardDump = File.OpenRead(publishedDump))
+                        await using (var guardDb = await RestoreMulti(guardDump, "guard_unmarked", default))
+                        {
+                            await RunOrdinaryRefusalAsync(guardDb, markedRoot, "A V8 writer storage marker requires explicit verified V8 admission");
+                            Assert.Equal(sourceLogical, await V8PostgreSqlLogicalCut.ComputeAsync(guardDb));
+                        }
+                        Console.WriteLine("V8_PG_ORDINARY_STOCK_REFUSED DB_ONLY STORAGE_ONLY");
+
+                        async Task RunOrdinaryRefusalAsync(AppDbContext probeDb, string rootPath, string expectedError)
+                        {
+                            var spec = new ProcessStartInfo("dotnet") { UseShellExecute = false,
+                                RedirectStandardOutput = true, RedirectStandardError = true, WorkingDirectory = Path.GetDirectoryName(program)! };
+                            spec.ArgumentList.Add(program);
+                            spec.Environment["ASPNETCORE_URLS"] = "http://127.0.0.1:0";
+                            spec.Environment["AllowedHosts"] = "127.0.0.1";
+                            spec.Environment["CistaNas__Network__SchemeMode"] = "http";
+                            spec.Environment["CistaNas__DataRoot"] = rootPath;
+                            spec.Environment["CistaNas__Storage__Provider"] = "local";
+                            spec.Environment["CistaNas__Database__Provider"] = "postgresql";
+                            spec.Environment["CistaNas__Database__ConnectionString"] = probeDb.Database.GetConnectionString()!;
+                            spec.Environment["CistaNas__Database__CanonicalServerPasswordWrapsEnabled"] = "false";
+                            spec.Environment["CistaNas__Backup__Enabled"] = "false";
+                            spec.Environment["CistaNas__Jwt__SigningKey"] = Convert.ToBase64String(RandomNumberGenerator.GetBytes(48));
+                            using var cancel = new CancellationTokenSource(TimeSpan.FromSeconds(60));
+                            using var process = Process.Start(spec) ?? throw new IOException("Could not start ordinary V8 guard fixture.");
+                            try
+                            {
+                                Task<string> stdout = process.StandardOutput.ReadToEndAsync(cancel.Token);
+                                Task<string> stderr = process.StandardError.ReadToEndAsync(cancel.Token);
+                                await Task.WhenAll(process.WaitForExitAsync(cancel.Token), stdout, stderr);
+                                Assert.NotEqual(0, process.ExitCode);
+                                Assert.True((await stdout).Contains(expectedError, StringComparison.Ordinal)
+                                    || (await stderr).Contains(expectedError, StringComparison.Ordinal), "Stock refusal did not reach the expected V8 guard.");
+                                Assert.DoesNotContain("Now listening on:", await stdout);
+                            }
+                            finally
+                            {
+                                if (!process.HasExited) { process.Kill(entireProcessTree: true); await process.WaitForExitAsync(); }
+                            }
+                        }
                         await using var competingDb = Open("multi_writer");
                         var claims = await Task.WhenAll(
                             V8PostgreSqlWriterAdmission.TryAcquireStoppedAsync(writerDb, writerObjects, [first, second], true, budget),
