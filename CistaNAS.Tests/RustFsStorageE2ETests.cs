@@ -228,8 +228,21 @@ public partial class RustFsStorageE2ETests(RustFsFixture fixture, ITestOutputHel
                 try
                 {
                     await pending.Started.Task.WaitAsync(deadline.Token);
-                    unpinned = reader.GetChunkHashAsync(volume, fileId, 0, ct: deadline.Token);
-                    Assert.NotSame(unpinned, await Task.WhenAny(unpinned, Task.Delay(1500, deadline.Token)));
+                    // First client-side bytes do not prove that Kestrel has entered the volume gate.
+                    // Require observed blocking on the unpinned route before measuring the pinned route.
+                    // Any early probe must still return the correct committed hash; never skip this proof.
+                    var probeUntil = System.Diagnostics.Stopwatch.StartNew();
+                    while (true)
+                    {
+                        Assert.False(upload.IsCompleted);
+                        unpinned = reader.GetChunkHashAsync(volume, fileId, 0, ct: deadline.Token);
+                        if (!ReferenceEquals(unpinned, await Task.WhenAny(unpinned, Task.Delay(1500, deadline.Token))))
+                            break;
+                        Assert.Equal((oldHash, 0), await unpinned);
+                        Assert.True(probeUntil.Elapsed < TimeSpan.FromSeconds(12),
+                            "The deliberately held HTTP upload did not acquire the volume gate.");
+                        await Task.Delay(100, deadline.Token);
+                    }
                     Assert.Equal((oldHash, 0), await reader.GetChunkHashAsync(volume, fileId, 0,
                         contentGeneration: oldGeneration, ct: deadline.Token).WaitAsync(TimeSpan.FromSeconds(12)));
                     Assert.False(upload.IsCompleted);
