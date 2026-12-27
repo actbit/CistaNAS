@@ -130,6 +130,20 @@ public static partial class V8CommunicationIdentity
             }
         }
 
+        internal V8SignedSlotPolicy SignPolicy(Guid deployment, V8SlotSignerPin pin, V8SlotPolicy policy)
+        {
+            lock (_gate)
+            {
+                if (!IsBoundTo(deployment, pin) || policy.DeploymentId != deployment || policy.RecipientId != pin.UserId)
+                    throw new CryptographicException("The V8 policy signing scope changed.");
+                policy = policy with { Owners = policy.Owners.ToArray() };
+                var key = MLDsaPrivateKeyParameters.FromSeed(MLDsaParameters.ml_dsa_65, _seed!);
+                RequireEnrolledKey(key, _pin);
+                return new(V8SlotSignatures.SignPolicy(policy, key),
+                    policy.Owners.Select(owner => V8SlotSignatures.SignUserSetEntry(policy, owner, key)).ToArray());
+            }
+        }
+
         internal V8ConferredFileProof SignFileProof(Guid deployment, V8SlotSignerPin pin,
             V8PinnedReadScope scope, ReadOnlySpan<byte> encryptedMetadata)
         {

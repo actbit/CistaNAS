@@ -119,6 +119,19 @@ public sealed class E2eeInterop(IJSRuntime js) : IAsyncDisposable
         }
     }
 
+    internal Task<V8PreparedReceiverSlot> PrepareV8ReceiverSlotAsync(V8ReceiverSlotWorkspace workspace,
+        IReadOnlyList<V8VerifiedSlotOwner> owners, int maxVolumes, ReadOnlyMemory<byte> slotPassphrase,
+        ReadOnlyMemory<byte> communicationPassphrase, CancellationToken ct)
+        => workspace.PrepareCreateWithArgonAsync(owners, maxVolumes, slotPassphrase, communicationPassphrase,
+            async (password, salt, version, token) =>
+            {
+                token.ThrowIfCancellationRequested();
+                var mod = await GetModule();
+                token.ThrowIfCancellationRequested();
+                return await mod.InvokeAsync<byte[]>("deriveV8SlotArgonBase", token, password,
+                    Convert.ToBase64String(salt), version);
+            }, ct);
+
     internal async Task<V8IdentityEnrollment> PrepareV8EnrollmentAsync(CistaNasV8SigningIdentityClient client,
         V8OwnSigningIdentity state, ReadOnlyMemory<byte> communicationPassphraseUtf8, CancellationToken ct)
     {

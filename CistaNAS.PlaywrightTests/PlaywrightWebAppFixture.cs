@@ -37,6 +37,7 @@ public sealed class PlaywrightWebAppFixture : IAsyncLifetime
         builder.CreateResourceBuilder(proj)
             .WithEnvironment("CistaNas__DataRoot", _tempDataRoot)
             .WithEnvironment("CistaNas__V8__EnrollmentEnabled", "true")
+            .WithEnvironment("CistaNas__V8__ReceiverSlotManagementEnabled", "true")
             .WithEnvironment("CistaNas__V8__DeploymentId", V8Deployment.ToString("D"))
             // ブラウザ E2E は 1 アプリ・1 IP から UI ログイン＋API を連打するためレート制限を緩和
             // （本番既定は auth 10 / api 100 req/min のまま）
