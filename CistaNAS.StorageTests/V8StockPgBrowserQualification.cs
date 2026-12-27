@@ -112,7 +112,13 @@ internal static class V8StockPgBrowserQualification
             await Assertions.Expect(page.Locator("#v8-create-status")).ToContainTextAsync("読み戻しを確認", new() { Timeout = timeout });
             await Fill(page, "#v8-volume-password", pass);
             await page.Locator("#v8-owner-unlock").ClickAsync();
-            await page.Locator("#v8-owner-namespace").WaitForAsync(new() { Timeout = timeout });
+            // An empty signed namespace has an attached but zero-height UL.
+            // Require the *visible* verified initial revision and exact empty
+            // list before starting a real upload; do not wait for empty geometry.
+            await Assertions.Expect(page.Locator("#v8-owner-revision")).ToHaveTextAsync("確認済みリビジョン: 0", new() { Timeout = timeout });
+            await page.Locator("#v8-owner-namespace").WaitForAsync(new() { State = WaitForSelectorState.Attached, Timeout = timeout });
+            Assert.Equal(0, await page.Locator("#v8-owner-namespace li").CountAsync());
+            await page.Locator("#v8-owner-upload").WaitForAsync(new() { Timeout = timeout });
             await page.Locator("#v8-owner-upload").SetInputFilesAsync(new FilePayload
             { Name = FileName, MimeType = "text/plain", Buffer = Oracle });
             await Fill(page, "#v8-volume-password", pass);
