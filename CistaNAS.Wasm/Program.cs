@@ -35,6 +35,7 @@ builder.Services.AddScoped<AuthApiClient>();
 builder.Services.AddScoped<BrowserAuthenticationService>();
 builder.Services.AddScoped<BrowserServingProfile>();
 builder.Services.AddScoped<BrowserV8PreviewSettings>();
+builder.Services.AddScoped<BrowserV8ExplicitExport>();
 builder.Services.AddScoped<AccountApiClient>();
 builder.Services.AddScoped<E2eeApiClient>();
 builder.Services.AddScoped<E2eeFileTransferService>();

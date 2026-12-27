@@ -21,7 +21,14 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
         await using var browser = await playwright.Chromium.LaunchAsync(new() { Headless = true });
         // This fresh test-only context trusts the generated, isolated loopback
         // fixture certificate, exactly as the existing Playwright fixture does.
-        await using var context = await browser.NewContextAsync(new() { IgnoreHTTPSErrors = true });
+        await using var context = await browser.NewContextAsync(new() { IgnoreHTTPSErrors = true, AcceptDownloads = true });
+        // Native OS picker is not automated in headless CI. Only its chosen
+        // handle is substituted with a real isolated browser FileSystem API
+        // file, permitting actual transactional write + readback verification.
+        await context.AddInitScriptAsync("""
+            Object.defineProperty(window, 'showSaveFilePicker', { configurable: true,
+                value: async () => (await navigator.storage.getDirectory()).getFileHandle('v8-export-fixture.bin', { create: true }) });
+            """);
         var page = await context.NewPageAsync();
         int chunks = 0;
         page.Request += (_, request) =>
@@ -102,6 +109,30 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
         Assert.InRange(pixels[2], 238, 242); Assert.InRange(pixels[3], 18, 22);
         Assert.InRange(pixels[4], 78, 82); Assert.Equal(255, pixels[5]);
         Console.WriteLine($"V8_NORMAL_BROWSER_STOCK_PHOTO_CANVAS 601x601 PHASE={fixture.Phase} DECODED_CAP_REFUSED PIXEL_VERIFIED");
+        await page.GetByRole(AriaRole.Button, new() { Name = "ファイル: " + fixture.Name, Exact = true }).ClickAsync();
+        await Fill("#v8-volume-password", pass);
+        var download = await page.RunAndWaitForDownloadAsync(() => page.Locator("#v8-owner-download").ClickAsync(),
+            new() { Timeout = 60000 });
+        Assert.Equal(fixture.Name, download.SuggestedFilename);
+        string downloadPath = await download.PathAsync();
+        byte[] downloaded = await File.ReadAllBytesAsync(downloadPath, fixture.Stop);
+        try
+        {
+            Assert.Equal(fixture.Oracle, downloaded);
+            Console.WriteLine($"V8_NORMAL_BROWSER_EXPLICIT_DOWNLOAD_SHA {Convert.ToHexString(SHA256.HashData(downloaded))} PHASE={fixture.Phase} BYTES={downloaded.Length}");
+        }
+        finally
+        {
+            CryptographicOperations.ZeroMemory(downloaded);
+            await download.DeleteAsync();
+        }
+        await Fill("#v8-volume-password", pass);
+        await page.Locator("#v8-owner-native-save").ClickAsync();
+        await page.GetByText("保存しました。保存先から読み戻したSHA-256も一致しました。", new() { Exact = true })
+            .WaitForAsync(new() { Timeout = 60000 });
+        var native = await page.EvaluateAsync<string>("async () => { const root = await navigator.storage.getDirectory(); const handle = await root.getFileHandle('v8-export-fixture.bin'); const bytes = await (await handle.getFile()).arrayBuffer(); try { return Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256', bytes)), v => v.toString(16).padStart(2,'0')).join('').toUpperCase(); } finally { new Uint8Array(bytes).fill(0); await root.removeEntry('v8-export-fixture.bin'); } }");
+        Assert.Equal(Convert.ToHexString(SHA256.HashData(fixture.Oracle)), native);
+        Console.WriteLine($"V8_NORMAL_BROWSER_EXPLICIT_NATIVE_SINK_SHA {native} PHASE={fixture.Phase} SYNTHETIC_PICKER");
         await page.GetByRole(AriaRole.Button, new() { Name = "ログアウト", Exact = true }).ClickAsync();
         await page.Locator("#v8-owner-preview-text").WaitForAsync(new() { State = WaitForSelectorState.Detached });
         Assert.Equal(0, await page.Locator("#v8-owner-namespace").CountAsync());

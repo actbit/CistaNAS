@@ -1,6 +1,7 @@
 @page "/v8-owner"
 @using System.Security.Cryptography
 @using System.Text
+@using Org.BouncyCastle.Crypto.Digests
 @using CistaNAS.Client.Api
 @using CistaNAS.Shared.Crypto.V8
 @using CistaNAS.Shared.Media
@@ -11,6 +12,7 @@
 @inject NavigationManager Nav
 @inject E2eeInterop E2ee
 @inject BrowserV8PreviewSettings PreviewSettings
+@inject BrowserV8ExplicitExport Export
 
 <PageTitle>V8 所有ボリューム - CistaNAS</PageTitle>
 <h1>V8 所有ボリューム</h1>
@@ -102,6 +104,12 @@ else
                 <button id="v8-owner-text-preview" class="btn btn-primary" @onclick="PreviewTextAsync" disabled="@_busy">テキストをプレビュー</button>
                 <button id="v8-owner-image-preview" class="btn btn-primary" @onclick="() => PreviewAsync(true)" disabled="@_busy">PNG/JPEGをプレビュー</button>
                 <button class="btn btn-outline-secondary" @onclick="ClosePreview" disabled="@_busy">プレビューを閉じる</button>
+                @if (_nativeSave)
+                {
+                    <button id="v8-owner-native-save" class="btn btn-outline-primary" @onclick="() => ExportAsync(true)" disabled="@_busy">保存先を選んで保存</button>
+                }
+                <button id="v8-owner-download" class="btn btn-outline-primary" @onclick="() => ExportAsync(false)" disabled="@_busy">ブラウザでダウンロード（最大32MiB）</button>
+                @if (_exportStatus is not null) { <p id="v8-owner-export-status" role="status">@_exportStatus</p> }
                 <canvas @key="_canvasKey" @ref="_imageCanvas" id="v8-owner-preview-image" hidden="@(!_hasImage)"></canvas>
                 @if (_textPreview is not null)
                 {
@@ -114,7 +122,8 @@ else
 @code {
     private string _deployment = "", _ownerId = "", _fingerprint = "", _volumePassword = "";
     private string? _error;
-    private bool _busy, _disposed;
+    private bool _busy, _disposed, _nativeSave;
+    private string? _exportStatus;
     private Guid _selected;
     private CistaNasV8SigningIdentityClient? _client;
     private V8OwnerVolumesSession? _owner;
@@ -144,6 +153,7 @@ else
         _totalLimit = limits.TotalMiB;
         _imageLimit = limits.ImageFileMiB;
         _decodedLimit = limits.ImageDecodedMiB;
+        _nativeSave = await Export.NativeAvailableAsync();
     }
 
     private bool IsCurrent(CancellationToken stop, long version) => !_disposed && !stop.IsCancellationRequested
@@ -349,6 +359,150 @@ else
         }
     }
 
+    private async Task ExportAsync(bool native)
+    {
+        if (_busy || _client is not { } client || _owner is not { } owner
+            || _selectedFile is not { FileScope: { } expected, VerifiedMetadata: { } metadata } entry
+            || expected.File.VolumeId != _selected || _names?.Entries.Contains(entry) != true
+            || string.IsNullOrEmpty(_volumePassword) || (native && !_nativeSave)) return;
+        if (_volumePassword.Length > 1024)
+        {
+            _error = "解除パスワードが許容サイズを超えています。";
+            return;
+        }
+        if (!Export.TryEnter())
+        {
+            _error = "先に開始した保存が終了するまで待ってください。";
+            return;
+        }
+        _busy = true;
+        _error = null;
+        _exportStatus = null;
+        var stop = _connection.Token;
+        long version = _authVersion;
+        string name = entry.RelativePath.Split('/')[^1];
+        byte[] password = Encoding.UTF8.GetBytes(_volumePassword);
+        _volumePassword = "";
+        byte[] bytes = [], group = [], expectedSha = [], actualSha = [];
+        string? sink = null;
+        Sha256Digest? hash = null, readHash = null;
+        bool commitStarted = false, published = false, tooLarge = false;
+        try
+        {
+            // The native chooser must be the first async operation in the click;
+            // do not open an output stream until the signed descriptor is verified.
+            if (native)
+            {
+                sink = await Export.PickAsync(name);
+                if (sink is null)
+                {
+                    if (IsCurrent(stop, version)) _exportStatus = "保存をキャンセルしました。";
+                    return;
+                }
+            }
+            RequireCurrentExport();
+            await E2ee.ClearV8StillImageAsync(_imageCanvas);
+            ClearPreviewOutput();
+            RequireCurrentExport();
+            var volume = await client.ReadOwnOwnerVolumeAsync(owner, expected.File.VolumeId, stop) ?? throw new InvalidDataException();
+            using var unlocked = await E2ee.OpenV8OwnerGroupKeyAsync(volume.Scope, volume.PasswordWrap, password, stop);
+            group = unlocked.Borrow().ToArray();
+            using var reader = await client.OpenVerifiedOwnerPinnedFileAsync(owner, expected, metadata,
+                group, stop, stop, allowAuthenticatedRamCache: true);
+            CryptographicOperations.ZeroMemory(group);
+            RequireCurrentExport();
+            if (!native)
+            {
+                if (reader.Length > BrowserV8ExplicitExport.BufferedDownloadBytes)
+                {
+                    tooLarge = true;
+                    return;
+                }
+                bytes = new byte[checked((int)reader.Length)];
+                for (int offset = 0; offset < bytes.Length;)
+                {
+                    int count = await reader.ReadAsync(offset, bytes.AsMemory(offset), stop);
+                    if (count <= 0) throw new InvalidDataException();
+                    offset += count;
+                }
+                RequireCurrentExport();
+                if (!await Export.DownloadAsync(name, bytes)) throw new IOException();
+                if (IsCurrent(stop, version)) _exportStatus = "ダウンロードを要求しました。ブラウザの保存先で確認してください。";
+                return;
+            }
+            await Export.StartAsync(sink!, reader.Length);
+            bytes = new byte[BrowserV8ExplicitExport.BlockBytes];
+            hash = new Sha256Digest();
+            for (long offset = 0; offset < reader.Length;)
+            {
+                RequireCurrentExport();
+                int count = await reader.ReadAsync(offset, bytes.AsMemory(0, (int)Math.Min(bytes.Length, reader.Length - offset)), stop);
+                if (count <= 0) throw new InvalidDataException();
+                hash.BlockUpdate(bytes, 0, count);
+                RequireCurrentExport();
+                await Export.WriteAsync(sink!, offset, bytes, count);
+                CryptographicOperations.ZeroMemory(bytes);
+                offset += count;
+            }
+            expectedSha = new byte[32];
+            hash.DoFinal(expectedSha, 0);
+            RequireCurrentExport();
+            commitStarted = true;
+            await Export.CommitAsync(sink!);
+            published = true;
+            readHash = new Sha256Digest();
+            for (long offset = 0; offset < reader.Length;)
+            {
+                RequireCurrentExport();
+                int count = (int)Math.Min(BrowserV8ExplicitExport.BlockBytes, reader.Length - offset);
+                byte[] back = await Export.ReadBackAsync(sink!, offset, count);
+                try
+                {
+                    if (back.Length != count) throw new InvalidDataException();
+                    readHash.BlockUpdate(back, 0, count);
+                }
+                finally { CryptographicOperations.ZeroMemory(back); }
+                offset += count;
+            }
+            actualSha = new byte[32];
+            readHash.DoFinal(actualSha, 0);
+            if (!CryptographicOperations.FixedTimeEquals(expectedSha, actualSha)) throw new InvalidDataException();
+            if (IsCurrent(stop, version)) _exportStatus = "保存しました。保存先から読み戻したSHA-256も一致しました。";
+        }
+        catch (Exception)
+        {
+            if (IsCurrent(stop, version))
+                _error = commitStarted
+                    ? "保存先が更新された可能性があります。読み戻し一致を確認できませんでした。保存先を確認してください。"
+                    : "保存できませんでした。署名・世代・パスワード・保存先を確認してください。";
+        }
+        finally
+        {
+            CryptographicOperations.ZeroMemory(password);
+            CryptographicOperations.ZeroMemory(group);
+            CryptographicOperations.ZeroMemory(bytes);
+            CryptographicOperations.ZeroMemory(expectedSha);
+            CryptographicOperations.ZeroMemory(actualSha);
+            hash?.Reset();
+            readHash?.Reset();
+            bool released;
+            try { released = sink is null || await Export.ReleaseAsync(sink); }
+            finally { Export.Exit(); }
+            if (IsCurrent(stop, version))
+            {
+                if (!released && !published) _error = "未完了の保存を確実に中止できませんでした。保存先を確認してください。";
+                else if (tooLarge) _error = "ブラウザダウンロードの32MiB上限を超えています。保存先を選ぶ方式を使用してください。";
+                _busy = false;
+            }
+        }
+
+        void RequireCurrentExport()
+        {
+            if (!IsCurrent(stop, version) || !ReferenceEquals(_selectedFile, entry))
+                throw new OperationCanceledException();
+        }
+    }
+
     private void ClearPreviewOutput()
     {
         _textPreview = null;
@@ -364,6 +518,7 @@ else
         if (_selectedFile is not null) _ = E2ee.ClearV8StillImageAsync(_imageCanvas);
         _selectedFile = null;
         _volumePassword = "";
+        _exportStatus = null;
         ClearPreviewOutput();
     }
 
