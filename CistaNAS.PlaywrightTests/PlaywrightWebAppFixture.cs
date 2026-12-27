@@ -23,6 +23,7 @@ public sealed class PlaywrightWebAppFixture : IAsyncLifetime
 
     public const string Username = "admin";
     public const string Password = "initial-pw-1234";
+    public static readonly Guid V8Deployment = Guid.Parse("eaa078f0-4b50-4321-96ea-acebe5e7ab13");
 
     public async Task InitializeAsync()
     {
@@ -35,6 +36,8 @@ public sealed class PlaywrightWebAppFixture : IAsyncLifetime
             .First(r => r.Name == "webfrontend");
         builder.CreateResourceBuilder(proj)
             .WithEnvironment("CistaNas__DataRoot", _tempDataRoot)
+            .WithEnvironment("CistaNas__V8__EnrollmentEnabled", "true")
+            .WithEnvironment("CistaNas__V8__DeploymentId", V8Deployment.ToString("D"))
             // ブラウザ E2E は 1 アプリ・1 IP から UI ログイン＋API を連打するためレート制限を緩和
             // （本番既定は auth 10 / api 100 req/min のまま）
             .WithEnvironment("CistaNas__Auth__AuthRateLimitPerMinute", "100000")

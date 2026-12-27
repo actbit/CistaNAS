@@ -50,6 +50,25 @@ public sealed class V8CommunicationIdentityTests
     }
 
     [Fact]
+    public void BrowserArgonEnrollmentMatchesNativeIdentityAndVerifiesExactContext()
+    {
+        byte[] password = "synthetic portable enrollment"u8.ToArray();
+        byte[] salt = V8CommunicationIdentity.CreateSalt();
+        byte[] raw = Argon2idKdf.Derive(password, salt, timeCost: 4, memoryKiB: 65536, parallelism: 4, length: 32);
+        try
+        {
+            var browser = V8CommunicationIdentity.CreateEnrollmentFromArgonBase(raw, salt, 1, Deployment, "owner");
+            var native = V8CommunicationIdentity.CreateEnrollment(password, salt, 1, Deployment, "owner");
+            Assert.Equal(native.Card.SigningPublicKey, browser.Card.SigningPublicKey);
+            Assert.Equal(native.Card.Fingerprint, browser.Card.Fingerprint);
+            Assert.True(V8IdentityEnrollmentProof.Verify(browser, Deployment, "owner"));
+            Assert.False(V8IdentityEnrollmentProof.Verify(browser, Guid.NewGuid(), "owner"));
+            Assert.False(V8IdentityEnrollmentProof.Verify(browser, Deployment, "other"));
+        }
+        finally { CryptographicOperations.ZeroMemory(password); CryptographicOperations.ZeroMemory(raw); }
+    }
+
+    [Fact]
     public void EnrolledIdentitySignsDifferentSlotsAndOwnerSignsAttachment()
     {
         byte[] recipientSalt = V8CommunicationIdentity.CreateSalt();
