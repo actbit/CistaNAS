@@ -91,9 +91,13 @@ public sealed class OwnerSmokeApp : Application
             // Test-only storage preflight, isolated from all signed application objects.
             // The endpoint intentionally maps provider IO failure to 503; retain only
             // the exception type/code and path length here, never provider paths or secrets.
-            string probeRoot = Path.Combine(root.FullName, "probe00", new string('p', 70));
-            var probe = new LocalStorageProvider(probeRoot, enableImmutableCreate: true);
             string probeKey = V8StagedObjectManifest.ObjectKey(new V8FileDekContext(deployment, volume, Guid.NewGuid(), 1), Guid.NewGuid(), 0);
+            // The temporary root is much shorter on Linux than on Windows/macOS.
+            // Derive the padding from the actual path so every platform tests the
+            // intended >260-character destination, rather than relaxing the assertion.
+            int padding = Math.Max(1, 300 - Path.Combine(root.FullName, "probe00", probeKey).Length);
+            string probeRoot = Path.Combine(root.FullName, "probe00", new string('p', padding));
+            var probe = new LocalStorageProvider(probeRoot, enableImmutableCreate: true);
             int probePathLength = Path.Combine(probeRoot, probeKey).Length;
             try
             {
