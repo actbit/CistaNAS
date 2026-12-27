@@ -314,7 +314,7 @@ public sealed partial class V8ReceiverSlotsViewModel
     private Task OpenPreviewCoreAsync(Func<byte[], IDisposable>? decode, Action<IDisposable>? show,
         bool useVault, CancellationToken ct) => RunSessionBusyAsync(async () =>
     {
-        if (_scope is not { } scope || _discovery is not { } discovery || _identity is not { } identity || !IsBound
+        if (useVault && !CanUseVault || _scope is not { } scope || _discovery is not { } discovery || _identity is not { } identity || !IsBound
             || _certifiedSelection is not { } volume || _certifiedOwner is not { } owner
             || SelectedReceivedFile is not { } selected || !ReceivedFiles.Contains(selected))
             return;

@@ -119,6 +119,9 @@ internal static class V8StoppedControlPlaneVerifier
         if (await db.Set<V8SlotAllowedOwner>().AsNoTracking().CountAsync(stop) != ownerEntries
             || await db.Set<V8SlotVolume>().AsNoTracking().CountAsync(stop) != live + revoked)
             throw new InvalidDataException("The stopped V8 registry contains unexpected orphan records.");
+        // Vault is a distinct, optional per-account encrypted store. Its framing
+        // and durable consent/account relationships must also be qualified.
+        await V8StoppedVaultVerifier.VerifyAsync(db, deployment, stop);
         return new(identities.Count, slots.Length, live, revoked);
     }
 

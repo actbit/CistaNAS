@@ -22,6 +22,8 @@ public partial class V8OwnerVolumesWindow : Window
     private readonly CancellationToken _stop;
     private V8OwnerVolumesSession? _owner;
     private V8OwnerVolumeDraft? _pending;
+    private V8SignedOwnerVolumeDraft? _pendingSigned;
+    private bool HasPending => _pending is not null || _pendingSigned is not null;
     private Guid? _cursor;
     private bool _busy;
     private readonly MountService _v8Drives = new();
@@ -40,6 +42,7 @@ public partial class V8OwnerVolumesWindow : Window
     {
         session.Lifetime.ThrowIfCancellationRequested();
         _session = session;
+        NewCommunicationPassword.IsVisible = session.Client.CanCreateSignedOwnerVolume;
         LinuxMountActions.IsVisible = session.LinuxMount is not null;
         if (session.LinuxMount is { IsWritable: true })
         {
@@ -90,6 +93,7 @@ public partial class V8OwnerVolumesWindow : Window
     {
         _closed.Cancel();
         _pending = null;
+        _pendingSigned = null;
         _owner = null;
         _cursor = null;
         ClearPasswords();
@@ -147,22 +151,35 @@ public partial class V8OwnerVolumesWindow : Window
 
     private async void PrepareClick(object? sender, RoutedEventArgs e) => await Run(async () =>
     {
-        if (_session is not { } session || _owner is not { } owner || _pending is not null) return;
-        byte[] secret = [], check = [];
+        if (_session is not { } session || _owner is not { } owner || HasPending
+            || session.Client.IsNormalControlPlaneReadOnly && !session.Client.CanCreateSignedOwnerVolume) return;
+        byte[] secret = [], check = [], communication = [];
         try
         {
             secret = Utf8.GetBytes(NewPassword.Text ?? "");
             check = Utf8.GetBytes(ConfirmPassword.Text ?? "");
+            communication = Utf8.GetBytes(NewCommunicationPassword.Text ?? "");
             ClearPasswords();
             if (secret.Length == 0 || !CryptographicOperations.FixedTimeEquals(secret, check))
             {
                 Status.Text = "パスワードを2回、同じ内容で入力してください。";
                 return;
             }
-            var draft = await Task.Run(() => session.Client.PrepareOwnerVolume(owner, Guid.NewGuid(), secret), _stop);
-            _stop.ThrowIfCancellationRequested();
-            _pending = draft;
-            Prepared.Text = $"未作成のボリューム ID: {draft.VolumeId:D}";
+            Guid id = Guid.NewGuid();
+            if (session.Client.CanCreateSignedOwnerVolume)
+            {
+                if (communication.Length == 0) { Status.Text = "V8 通信用パスワードを入力してください。"; return; }
+                var signedDraft = await Task.Run(() => session.Client.PrepareSignedOwnerVolume(owner, id, secret, communication), _stop);
+                _stop.ThrowIfCancellationRequested();
+                _pendingSigned = signedDraft;
+            }
+            else
+            {
+                var draft = await Task.Run(() => session.Client.PrepareOwnerVolume(owner, id, secret), _stop);
+                _stop.ThrowIfCancellationRequested();
+                _pending = draft;
+            }
+            Prepared.Text = $"未作成のボリューム ID: {id:D}";
             Commit.Content = "確認して作成";
             Status.Text = "この時点ではサーバーに送信していません。";
             SetDraftState();
@@ -172,33 +189,42 @@ public partial class V8OwnerVolumesWindow : Window
             if (!_stop.IsCancellationRequested) ClearPasswords();
             CryptographicOperations.ZeroMemory(secret);
             CryptographicOperations.ZeroMemory(check);
+            CryptographicOperations.ZeroMemory(communication);
         }
     });
 
     private async void CommitClick(object? sender, RoutedEventArgs e) => await Run(async () =>
     {
-        if (_session is not { } session || _owner is not { } owner || _pending is not { } draft) return;
-        var result = await session.Client.CreateOwnerVolumeAsync(owner, draft, _stop);
+        if (_session is not { } session || _owner is not { } owner || !HasPending) return;
+        var draft = _pending;
+        var signed = _pendingSigned;
+        if ((draft is null) == (signed is null)) throw new InvalidOperationException("An exact single V8 creation draft is required.");
+        Guid id = signed?.VolumeId ?? draft!.VolumeId;
+        var result = signed is not null ? await session.Client.CreateSignedOwnerVolumeAsync(owner, signed, _stop)
+            : await session.Client.CreateOwnerVolumeAsync(owner, draft!, _stop);
         _stop.ThrowIfCancellationRequested();
         if (result == V8OwnerVolumeCreation.Conflict)
         {
             _pending = null;
+            _pendingSigned = null;
             Prepared.Text = "";
             Status.Text = "作成が拒否されました。アカウントと接続先を確認してください。";
             SetDraftState();
             return;
         }
-        await session.Client.ConfirmCreatedOwnerVolumeAsync(owner, draft, _stop);
+        if (signed is not null) await session.Client.ConfirmCreatedSignedOwnerVolumeAsync(owner, signed, _stop);
+        else await session.Client.ConfirmCreatedOwnerVolumeAsync(owner, draft!, _stop);
         _stop.ThrowIfCancellationRequested();
         _pending = null;
-        Prepared.Text = $"作成済みボリューム ID: {draft.VolumeId:D}";
+        _pendingSigned = null;
+        Prepared.Text = $"作成済みボリューム ID: {id:D}";
         SetDraftState();
-        try { await LoadPage(null, draft.VolumeId); }
+        try { await LoadPage(null, id); }
         catch (Exception e) when (MainViewModel.IsV8SessionFailure(e) && !_stop.IsCancellationRequested)
         {
             // Confirmed independently. Don't re-submit the create just to refresh discovery.
-            VolumeIds.ItemsSource = new[] { draft.VolumeId };
-            VolumeIds.SelectedItem = draft.VolumeId;
+            VolumeIds.ItemsSource = new[] { id };
+            VolumeIds.SelectedItem = id;
             _cursor = null;
             Next.IsEnabled = false;
         }
@@ -211,7 +237,7 @@ public partial class V8OwnerVolumesWindow : Window
     private async void ShareSelected(object? sender, RoutedEventArgs e) => await Run(async () =>
     {
         if (_session is not { } session || _owner is not { } owner
-            || VolumeIds.SelectedItem is not Guid id || _pending is not null) return;
+            || VolumeIds.SelectedItem is not Guid id || HasPending || !session.Client.CanWriteExistingVolumeControlPlane) return;
         _stop.ThrowIfCancellationRequested();
         // Only carry the already confirmed public owner scope and explicitly chosen volume.
         // The share dialog still independently verifies the recipient and re-prompts both passwords.
@@ -221,7 +247,7 @@ public partial class V8OwnerVolumesWindow : Window
     private async void OpenSelected(object? sender, RoutedEventArgs e) => await Run(async () =>
     {
         if (_session is not { } session || _owner is not { } owner
-            || VolumeIds.SelectedItem is not Guid id || _pending is not null) return;
+            || VolumeIds.SelectedItem is not Guid id || HasPending) return;
         var volume = await session.Client.ReadOwnOwnerVolumeAsync(owner, id, _stop);
         _stop.ThrowIfCancellationRequested();
         if (volume is null)
@@ -237,7 +263,7 @@ public partial class V8OwnerVolumesWindow : Window
     {
         if (!DriveActions.IsVisible || _session is not { } session || _owner is not { } owner
             || session.State.Enrollment is not { } enrolled || VolumeIds.SelectedItem is not Guid id
-            || _pending is not null || _mountedV8Key is not null) return;
+            || HasPending || _mountedV8Key is not null) return;
         string letter = (DriveLetter.Text ?? "").Trim().ToUpperInvariant();
         bool writable = session.Client.IsVerifiedNormalWriterSession || session.Client.IsVerifiedNormalLocalWriterSession;
         byte[] password = Utf8.GetBytes(DriveVolumePassword.Text ?? "");
@@ -378,7 +404,7 @@ public partial class V8OwnerVolumesWindow : Window
     {
         if (_busy || _stop.IsCancellationRequested || _linuxStop is not null
             || _session?.LinuxMount is not { } helper || _owner is not { } owner
-            || _pending is not null || VolumeIds.SelectedItem is not Guid volume) return;
+            || HasPending || VolumeIds.SelectedItem is not Guid volume) return;
         // Preserve the literal local path: trailing spaces are valid in Linux directory names.
         string folder = LinuxMountFolder.Text ?? "";
         bool writable = helper.IsWritable;
@@ -480,7 +506,7 @@ public partial class V8OwnerVolumesWindow : Window
         {
             if (!_stop.IsCancellationRequested)
             {
-                if (_pending is not null)
+                if (HasPending)
                 {
                     Commit.Content = "同じ作成を再試行";
                     Status.Text = "結果を確認できません。同じボリューム ID と内容だけを再送できます。";
@@ -495,18 +521,18 @@ public partial class V8OwnerVolumesWindow : Window
         }
     }
 
-    private void ClearPasswords() => NewPassword.Text = ConfirmPassword.Text = "";
+    private void ClearPasswords() => NewPassword.Text = ConfirmPassword.Text = NewCommunicationPassword.Text = "";
 
     private void SetDraftState()
     {
         bool readOnly = _session?.Client.IsVerifiedNormalReadOnlySession == true;
-        bool controlReadOnly = _session?.Client.IsNormalControlPlaneReadOnly == true;
-        bool canPrepare = _pending is null && !controlReadOnly;
-        bool canSelect = _owner is not null && VolumeIds.SelectedItem is Guid && _pending is null;
-        Prepare.IsEnabled = NewPassword.IsEnabled = ConfirmPassword.IsEnabled = canPrepare;
+        bool controlReadOnly = _session?.Client.IsNormalControlPlaneReadOnly == true && _session.Client.CanCreateSignedOwnerVolume == false;
+        bool canPrepare = !HasPending && !controlReadOnly;
+        bool canSelect = _owner is not null && VolumeIds.SelectedItem is Guid && !HasPending;
+        Prepare.IsEnabled = NewPassword.IsEnabled = ConfirmPassword.IsEnabled = NewCommunicationPassword.IsEnabled = canPrepare;
         OpenSave.IsEnabled = canSelect && !readOnly;
-        OpenShare.IsEnabled = canSelect && !controlReadOnly;
-        Commit.IsEnabled = _pending is not null && !controlReadOnly;
+        OpenShare.IsEnabled = canSelect && _session?.Client.CanWriteExistingVolumeControlPlane == true;
+        Commit.IsEnabled = HasPending && !controlReadOnly;
         MountDrive.IsEnabled = canSelect && _mountedV8Key is null;
         UnmountDrive.IsEnabled = _mountedV8Key is not null;
         DriveLetter.IsEnabled = DriveVolumePassword.IsEnabled = DriveCommunicationPassword.IsEnabled = _mountedV8Key is null;

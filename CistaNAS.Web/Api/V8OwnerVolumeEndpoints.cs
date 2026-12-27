@@ -40,6 +40,7 @@ internal static class V8OwnerVolumeEndpoints
             ctx.Response.Headers["X-CistaNAS-V8-Owner-Capability"] = "owner-volumes-v1";
             if (normalReadOnly) ctx.Response.Headers["X-CistaNAS-V8-Owner-Mode"] = V8NormalReadAdmission.OwnerMode;
             else if (normalLocalWriter) ctx.Response.Headers["X-CistaNAS-V8-Owner-Mode"] = V8NormalLocalWriteServing.OwnerMode;
+            else if (dynamicWriter?.VaultOwnerMode is { } vaultMode) ctx.Response.Headers["X-CistaNAS-V8-Owner-Mode"] = vaultMode;
             else if (dynamicWriter is { DynamicSignedVolumeCreation: true }) ctx.Response.Headers["X-CistaNAS-V8-Owner-Mode"] = "verified-normal-writer-signed-volume-control-v1";
             else if (normalExistingVolumeControls) ctx.Response.Headers["X-CistaNAS-V8-Owner-Mode"] = "verified-normal-writer-existing-control-v1";
             else if (normalResolvedWriter) ctx.Response.Headers["X-CistaNAS-V8-Owner-Mode"] = "verified-normal-writer-v1";

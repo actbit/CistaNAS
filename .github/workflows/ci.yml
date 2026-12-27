@@ -733,6 +733,8 @@ jobs:
       - run: >-
           dotnet test CistaNAS.PlaywrightTests/CistaNAS.PlaywrightTests.csproj --no-build
           --logger "trx;LogFileName=browser.trx" --results-directory artifacts/test-results
+      - name: Require browser signed control confirmation and native recipient key proof
+        run: grep -F 'V8_BROWSER_SIGNED_CREATE_SHARE CHROMIUM EXACT_REPLAY LOCAL_WRAP NATIVE_RECIPIENT_KEY_EQUAL' artifacts/test-results/browser.trx
       - name: Verify V8 browser through stock HTTPS and independent restored pair
         shell: bash
         run: |
@@ -780,6 +782,67 @@ jobs:
             grep -F "V8_NORMAL_BROWSER_RECEIVED_NATIVE_SINK_SHA AAEB3EE9DA045A587CF1485C03D5C5D6EADFB6B34AC74C3B9EB2D873193196A7 PHASE=$phase SYNTHETIC_PICKER" artifacts/test-results/v8-stock-browser.trx
             grep -F "V8_NORMAL_BROWSER_RECEIVED_PHOTO_CANVAS 601x601 PHASE=$phase PIXEL_VERIFIED" artifacts/test-results/v8-stock-browser.trx
           done
+      - name: Verify Chromium signed create and offline share against stock PostgreSQL and SeaweedFS
+        shell: bash
+        run: |
+          set -euo pipefail
+          dotnet build CistaNAS.StorageTests/CistaNAS.StorageTests.csproj -p:V8PgBrowserQualification=true
+          pg="" seaweed=""
+          cleanup() {
+            if [ -n "$pg" ]; then docker rm -f "$pg" >/dev/null 2>&1 || true; fi
+            if [ -n "$seaweed" ]; then docker rm -f "$seaweed" >/dev/null 2>&1 || true; fi
+          }
+          trap cleanup EXIT
+          password="$(openssl rand -hex 24)"
+          access="fixture-$(openssl rand -hex 12)"
+          secret="fixture-$(openssl rand -hex 24)"
+          echo "::add-mask::$password"
+          echo "::add-mask::$access"
+          echo "::add-mask::$secret"
+          pg="$(docker run -d --rm -p 127.0.0.1::5432 \
+            -e POSTGRES_USER=fixture -e POSTGRES_DB=backup_src \
+            -e POSTGRES_PASSWORD="$password" postgres:17-alpine)"
+          seaweed="$(docker run -d --rm -p 127.0.0.1::8333 \
+            -e AWS_ACCESS_KEY_ID="$access" -e AWS_SECRET_ACCESS_KEY="$secret" \
+            chrislusf/seaweedfs:4.58@sha256:f26673b1a6c7545d8b68f70513ebe07b71d2c5d1173357039e5b679bcb5ea168 \
+            mini -dir=/data -s3.port=8333 -bucket=paired-multi-fixture -s3.autoCreateBucket=false)"
+          for attempt in {1..30}; do
+            if docker exec "$pg" pg_isready -h 127.0.0.1 -U fixture -d backup_src >/dev/null 2>&1; then break; fi
+            sleep 1
+          done
+          docker exec "$pg" pg_isready -h 127.0.0.1 -U fixture -d backup_src
+          probe() {
+            docker run --rm --network "container:$seaweed" \
+              -e AWS_ACCESS_KEY_ID="$access" -e AWS_SECRET_ACCESS_KEY="$secret" \
+              -e AWS_DEFAULT_REGION=us-east-1 -e AWS_MAX_ATTEMPTS=1 \
+              amazon/aws-cli:2.44.3 --endpoint-url http://127.0.0.1:8333 \
+              --cli-connect-timeout 2 --cli-read-timeout 3 s3api head-bucket --bucket paired-multi-fixture
+          }
+          for attempt in {1..30}; do
+            if probe; then break; fi
+            sleep 2
+          done
+          probe
+          pg_port="$(docker port "$pg" 5432/tcp | cut -d: -f2)"
+          s3_port="$(docker port "$seaweed" 8333/tcp | cut -d: -f2)"
+          [[ "$pg_port" =~ ^[0-9]+$ && "$s3_port" =~ ^[0-9]+$ ]]
+          export CISTANAS_QA_PAIRED_PG="Host=127.0.0.1;Port=$pg_port;Database=backup_src;Username=fixture;Password=$password;Pooling=false"
+          export CISTANAS_QA_PAIRED_PG_CONTAINER="$pg"
+          export CISTANAS_QA_PAIRED_SEAWEED="http://127.0.0.1:$s3_port/"
+          export CISTANAS_QA_PAIRED_SEAWEED_ACCESS="$access" CISTANAS_QA_PAIRED_SEAWEED_SECRET="$secret"
+          export CISTANAS_QA_V8_PAIR_PROGRAM_DLL="$GITHUB_WORKSPACE/CistaNAS.Web/bin/Debug/net10.0/CistaNAS.Web.dll"
+          dotnet test CistaNAS.StorageTests/CistaNAS.StorageTests.csproj --no-build -p:V8PgBrowserQualification=true \
+            --filter "FullyQualifiedName=CistaNAS.StorageTests.V8SignedNamespaceRestoreTests.PostgreSqlSeaweedStoppedPairIncludesEveryIndependentlyPinnedVolume" \
+            --logger "console;verbosity=normal" --logger "trx;LogFileName=pg-stock-browser-signed-controls.trx" \
+            --results-directory artifacts/test-results
+          grep -E 'V8_PG_BROWSER_STOCK CREATE_SLOT_OFFLINE_SHARE LOGIN_SIGNED_VOLUME_UPLOAD_RECEIVER_DOWNLOAD SHA=[0-9A-F]{64}' artifacts/test-results/pg-stock-browser-signed-controls.trx
+          grep -E 'V8_PG_BROWSER_INDEPENDENT_RESTORE SIGNED_VOLUME_SLOT_ATTACHMENT KEY_EQUAL FULL_SHA=[0-9A-F]{64}' artifacts/test-results/pg-stock-browser-signed-controls.trx
+          grep -F 'V8_PG_STOPPED_VAULT DEFAULT_OFF DISABLED_RETAINED NATIVE_UNWRAP ACCOUNT_FRAMING_CONSENT_REFUSED TAG_LOGICAL_CUT_REJECTED' artifacts/test-results/pg-stock-browser-signed-controls.trx
+          grep -F 'V8_PG_STOCK_VAULT DEFAULT_OFF EXPLICIT_CONSENT STRICT_FRAMING ACCOUNT_STALE_REFUSED LOCAL_UNLOCK DISABLED_RETAINED' artifacts/test-results/pg-stock-browser-signed-controls.trx
+          grep -F 'V8_PG_STOCK_VAULT_INDEPENDENT RESTORED_ENVELOPE_CONSENT_REVISION SECRET_EQUAL' artifacts/test-results/pg-stock-browser-signed-controls.trx
+          grep -F 'V8_PG_FIRST_OWNER_COMMISSION STOCK_INDEPENDENT_PIN WRONG_PIN_REFUSED EXACT_REPLAY DIFFERENT_VOLUME_REFUSED NO_WRITER' artifacts/test-results/pg-stock-browser-signed-controls.trx
+          grep -E 'V8_PG_DYNAMIC_SIGNED_STOCK CREATE EXACT_REPLAY UNPINNED_UNSIGNED_REFUSED G2_FULL_SHA=[0-9A-F]{64} INDEPENDENT_RESTORE FRESH_CLOSE' artifacts/test-results/pg-stock-browser-signed-controls.trx
+
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         if: always()
         with:
@@ -1335,6 +1398,10 @@ jobs:
           grep -F 'V8_PG_STOCK_OPERATOR PREPARE INSPECT OLD_REVISION_REFUSED FRESH_ACTIVE_PAIR_CLOSED' artifacts/test-results/multi-pg-seaweed.trx
           grep -E 'V8_PG_SEAWEED_STOCK_HTTPS LOGIN G1_G2_FULL_SHA=[0-9A-F]{64} ACTIVE_RESTART_REFUSED INDEPENDENT_RESTORE FRESH_CLOSE' artifacts/test-results/multi-pg-seaweed.trx
           grep -F 'V8_PG_CONTROL_PLANE SIGNED_ID_SLOT_ATTACHMENT REVOKED_TOMBSTONE INDEPENDENT_KEY_EQUAL ROSTER_ATTACHMENT_QUOTA_REFUSED' artifacts/test-results/multi-pg-seaweed.trx
+          grep -F 'V8_PG_STOPPED_VAULT DEFAULT_OFF DISABLED_RETAINED NATIVE_UNWRAP ACCOUNT_FRAMING_CONSENT_REFUSED TAG_LOGICAL_CUT_REJECTED' artifacts/test-results/multi-pg-seaweed.trx
+          grep -F 'V8_PG_STOCK_VAULT DEFAULT_OFF EXPLICIT_CONSENT STRICT_FRAMING ACCOUNT_STALE_REFUSED LOCAL_UNLOCK DISABLED_RETAINED' artifacts/test-results/multi-pg-seaweed.trx
+          grep -F 'V8_PG_STOCK_VAULT_INDEPENDENT RESTORED_ENVELOPE_CONSENT_REVISION SECRET_EQUAL' artifacts/test-results/multi-pg-seaweed.trx
+          grep -F 'V8_PG_FIRST_OWNER_COMMISSION STOCK_INDEPENDENT_PIN WRONG_PIN_REFUSED EXACT_REPLAY DIFFERENT_VOLUME_REFUSED NO_WRITER' artifacts/test-results/multi-pg-seaweed.trx
           grep -F 'V8_PG_EXISTING_CONTROL_STOCK ENROLL_SLOT_SHARE EXACT_REPLAY RECIPIENT_G2_FULL_SHA VOLUME_CREATE_REFUSED' artifacts/test-results/multi-pg-seaweed.trx
           grep -F 'V8_PG_EXISTING_CONTROL_INDEPENDENT ENROLL_SLOT_ATTACHMENT_RECOVERED RECIPIENT_KEY_EQUAL' artifacts/test-results/multi-pg-seaweed.trx
           grep -F 'V8_PG_SIGNED_VOLUME_CREATION ATOMIC_PROOF EXACT_REPLAY UNSIGNED_REPLAY_REFUSED INDEPENDENT_RESTORE TAMPER_REFUSED' artifacts/test-results/multi-pg-seaweed.trx

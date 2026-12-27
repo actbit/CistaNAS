@@ -144,6 +144,18 @@ public static partial class V8CommunicationIdentity
             }
         }
 
+        internal byte[] SignAttachment(Guid deployment, V8SlotSignerPin pin, V8SlotAttachment attachment)
+        {
+            lock (_gate)
+            {
+                if (!IsBoundTo(deployment, pin) || attachment.DeploymentId != deployment || attachment.OwnerId != pin.UserId)
+                    throw new CryptographicException("The V8 attachment signing scope changed.");
+                var key = MLDsaPrivateKeyParameters.FromSeed(MLDsaParameters.ml_dsa_65, _seed!);
+                RequireEnrolledKey(key, _pin);
+                return V8SlotSignatures.SignAttachment(attachment, key);
+            }
+        }
+
         internal V8SignedSlotPolicy SignPolicy(Guid deployment, V8SlotSignerPin pin, V8SlotPolicy policy)
         {
             lock (_gate)

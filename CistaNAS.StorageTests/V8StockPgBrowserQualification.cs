@@ -1,0 +1,184 @@
+#if CISTANAS_PG_BROWSER_QA
+using System.Security.Cryptography;
+using System.Text;
+using System.Text.Json;
+using System.Text.RegularExpressions;
+using CistaNAS.Shared.Crypto.V8;
+using Microsoft.Playwright;
+
+namespace CistaNAS.StorageTests;
+
+/// <summary>Test-only Chromium driver against the real prepared PostgreSQL/SeaweedFS
+/// stock program. No route interception, imported tokens, mock picker, or browser storage seeding.</summary>
+internal static class V8StockPgBrowserQualification
+{
+    internal const string FileName = "browser-production-path.txt";
+    internal static readonly byte[] Oracle = Encoding.UTF8.GetBytes("通常HTTPS経路のファイル共有を検証します。\n" + new string('q', 2033));
+    internal const string SlotPassword = "synthetic browser-only receive slot 51!";
+    internal static async Task<(Guid VolumeId, Guid SlotId)> RunAsync(Uri origin, string certificateSpkiSha256,
+        Guid deployment, V8ContactIdentityCard ownerCard, string ownerLogin, byte[] ownerCommunication, byte[] ownerPassword,
+        V8ContactIdentityCard receiverCard, string receiverLogin, byte[] receiverCommunication, CancellationToken ct)
+    {
+        Assert.Equal("https", origin.Scheme);
+        Assert.Equal("127.0.0.1", origin.Host);
+        using var playwright = await Playwright.CreateAsync();
+        // Only the disposable generated fixture certificate's SPKI is trusted.
+        await using var browser = await playwright.Chromium.LaunchAsync(new()
+        {
+            Headless = true,
+            Args = [$"--ignore-certificate-errors-spki-list={certificateSpkiSha256}"],
+        });
+        const int timeout = 60000;
+        var json = new JsonSerializerOptions(JsonSerializerDefaults.Web);
+        async Task Login(IPage page, string account, string secret)
+        {
+            ct.ThrowIfCancellationRequested();
+            var navigation = await page.GotoAsync(new Uri(origin, "/login").AbsoluteUri);
+            Assert.NotNull(navigation);
+            Assert.Equal(200, navigation.Status);
+            Assert.Equal(origin.GetLeftPart(UriPartial.Authority), new Uri(page.Url).GetLeftPart(UriPartial.Authority));
+            await page.Locator("form input").Nth(0).WaitForAsync(new() { Timeout = timeout });
+            await page.Locator("form input").Nth(0).FillAsync(account);
+            await page.Locator("form input").Nth(0).PressAsync("Tab");
+            await page.Locator("form input[type=password]").FillAsync(secret);
+            await page.Locator("form input[type=password]").PressAsync("Tab");
+            await page.GetByRole(AriaRole.Button, new() { Name = "ログイン", Exact = true }).ClickAsync();
+            await page.WaitForURLAsync("**/v8-owner", new() { Timeout = timeout });
+        }
+        async Task Fill(IPage page, string selector, string value)
+        {
+            ct.ThrowIfCancellationRequested();
+            await page.Locator(selector).FillAsync(value);
+            await page.Locator(selector).PressAsync("Tab");
+        }
+        static Guid Identified(string? shown)
+        {
+            var match = Regex.Match(shown ?? "", "[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}");
+            Assert.True(match.Success); return Guid.Parse(match.Value);
+        }
+        Guid slot;
+        await using (var receiverContext = await browser.NewContextAsync())
+        {
+            var page = await receiverContext.NewPageAsync();
+            await Login(page, receiverCard.UserId, receiverLogin);
+            await page.GetByRole(AriaRole.Link, new() { Name = "V8 受信スロット", Exact = true }).ClickAsync();
+            await page.WaitForURLAsync("**/v8-slots", new() { Timeout = timeout });
+            await Fill(page, "#v8-slots-deployment", deployment.ToString("D"));
+            await Fill(page, "#v8-slots-self-id", receiverCard.UserId);
+            await Fill(page, "#v8-slots-self-pin", receiverCard.Fingerprint);
+            await page.Locator("#v8-slots-connect").ClickAsync();
+            await page.Locator("#v8-slots-confirmed").WaitForAsync(new() { Timeout = timeout });
+            await Fill(page, "#v8-slots-owner-card", JsonSerializer.Serialize(ownerCard, json));
+            await Fill(page, "#v8-slots-owner-id", ownerCard.UserId);
+            await Fill(page, "#v8-slots-owner-pin", ownerCard.Fingerprint);
+            await page.Locator("#v8-slots-add-owner").ClickAsync();
+            await Assertions.Expect(page.Locator("#v8-slots-owners")).ToContainTextAsync(ownerCard.Fingerprint, new() { Timeout = timeout });
+            await Fill(page, "#v8-slots-max", "1");
+            await Fill(page, "#v8-slots-pass", SlotPassword);
+            await Fill(page, "#v8-slots-repeat", SlotPassword);
+            await Fill(page, "#v8-slots-comm", Encoding.UTF8.GetString(receiverCommunication));
+            await page.Locator("#v8-slots-prepare").ClickAsync();
+            await page.Locator("#v8-slots-prepared").WaitForAsync(new() { Timeout = timeout });
+            slot = Identified(await page.Locator("#v8-slots-prepared").TextContentAsync());
+            await page.Locator("#v8-slots-submit").ClickAsync();
+            await Assertions.Expect(page.Locator("#v8-slots-list")).ToContainTextAsync(slot.ToString("D"), new() { Timeout = timeout });
+        } // Receiver has no online browser while the owner creates and shares.
+        Guid volume;
+        await using (var ownerContext = await browser.NewContextAsync())
+        {
+            var page = await ownerContext.NewPageAsync();
+            int writes = 0, rateLimited = 0;
+            page.Request += (_, request) =>
+            {
+                if (request.Method is "PUT" or "POST" && new Uri(request.Url).AbsolutePath.StartsWith("/api/v8/", StringComparison.Ordinal))
+                    Interlocked.Increment(ref writes);
+            };
+            page.Response += (_, response) => { if (response.Status == 429) Interlocked.Increment(ref rateLimited); };
+            await Login(page, ownerCard.UserId, ownerLogin);
+            await Fill(page, "#v8-deployment", deployment.ToString("D"));
+            await Fill(page, "#v8-owner-id", ownerCard.UserId);
+            await Fill(page, "#v8-owner-fingerprint", ownerCard.Fingerprint);
+            await page.Locator("#v8-owner-connect").ClickAsync();
+            await page.Locator("#v8-owner-confirmed").WaitForAsync(new() { Timeout = timeout });
+            string pass = Encoding.UTF8.GetString(ownerPassword), signing = Encoding.UTF8.GetString(ownerCommunication);
+            await Fill(page, "#v8-create-password", pass);
+            await Fill(page, "#v8-create-repeat", pass);
+            await Fill(page, "#v8-create-communication", signing);
+            await page.Locator("#v8-create-prepare").ClickAsync();
+            await page.Locator("#v8-create-prepared").WaitForAsync(new() { Timeout = timeout });
+            Assert.Equal(0, Volatile.Read(ref writes));
+            volume = Identified(await page.Locator("#v8-create-prepared").TextContentAsync());
+            await page.Locator("#v8-create-confirm").ClickAsync();
+            await Assertions.Expect(page.Locator("#v8-create-status")).ToContainTextAsync("読み戻しを確認", new() { Timeout = timeout });
+            await Fill(page, "#v8-volume-password", pass);
+            await page.Locator("#v8-owner-unlock").ClickAsync();
+            // An empty signed namespace has an attached but zero-height UL.
+            // Require the *visible* verified initial revision and exact empty
+            // list before starting a real upload; do not wait for empty geometry.
+            await Assertions.Expect(page.Locator("#v8-owner-revision")).ToHaveTextAsync("確認済みリビジョン: 0", new() { Timeout = timeout });
+            await page.Locator("#v8-owner-namespace").WaitForAsync(new() { State = WaitForSelectorState.Attached, Timeout = timeout });
+            Assert.Equal(0, await page.Locator("#v8-owner-namespace li").CountAsync());
+            await page.Locator("#v8-owner-upload").WaitForAsync(new() { Timeout = timeout });
+            await page.Locator("#v8-owner-upload").SetInputFilesAsync(new FilePayload
+            { Name = FileName, MimeType = "text/plain", Buffer = Oracle });
+            await Fill(page, "#v8-volume-password", pass);
+            await Fill(page, "#v8-owner-upload-signing-password", signing);
+            int beforeSave = Volatile.Read(ref writes);
+            await page.Locator("#v8-owner-upload-root").ClickAsync();
+            await page.Locator("#v8-owner-upload-prepared").WaitForAsync(new() { Timeout = timeout });
+            Assert.Equal(beforeSave, Volatile.Read(ref writes));
+            await page.Locator("#v8-owner-upload-confirm").ClickAsync();
+            await page.GetByText("ファイルの保存を確定しました。解除して最新の署名済み一覧を確認してください。", new() { Exact = true })
+                .WaitForAsync(new() { Timeout = timeout });
+            await Fill(page, "#v8-share-slot", slot.ToString("D"));
+            await Fill(page, "#v8-share-recipient", receiverCard.UserId);
+            await Fill(page, "#v8-share-fingerprint", receiverCard.Fingerprint);
+            await page.Locator("#v8-share-verify").ClickAsync();
+            await page.Locator("#v8-share-target-confirmed").WaitForAsync(new() { Timeout = timeout });
+            await Fill(page, "#v8-share-password", pass);
+            await Fill(page, "#v8-share-communication", signing);
+            int beforeShare = Volatile.Read(ref writes);
+            await page.Locator("#v8-share-prepare").ClickAsync();
+            await page.Locator("#v8-share-prepared").WaitForAsync(new() { Timeout = timeout });
+            Assert.Equal(beforeShare, Volatile.Read(ref writes));
+            await page.Locator("#v8-share-confirm").ClickAsync();
+            await Assertions.Expect(page.Locator("#v8-share-status")).ToContainTextAsync("共有を送信", new() { Timeout = timeout });
+            Assert.Equal(0, Volatile.Read(ref rateLimited));
+        }
+        await using (var reopened = await browser.NewContextAsync(new() { AcceptDownloads = true }))
+        {
+            var page = await reopened.NewPageAsync();
+            await Login(page, receiverCard.UserId, receiverLogin);
+            await page.GetByRole(AriaRole.Link, new() { Name = "V8 受領ボリューム", Exact = true }).ClickAsync();
+            await page.WaitForURLAsync("**/v8-received", new() { Timeout = timeout });
+            await Fill(page, "#v8-received-deployment", deployment.ToString("D"));
+            await Fill(page, "#v8-received-self-id", receiverCard.UserId);
+            await Fill(page, "#v8-received-self-pin", receiverCard.Fingerprint);
+            await page.Locator("#v8-received-connect").ClickAsync();
+            await page.Locator("#v8-received-self-confirmed").WaitForAsync(new() { Timeout = timeout });
+            await page.Locator("#v8-received-slots").GetByRole(AriaRole.Button, new() { Name = slot.ToString("D"), Exact = true }).ClickAsync();
+            await page.Locator("#v8-received-volumes").GetByRole(AriaRole.Button, new() { Name = volume.ToString("D"), Exact = true }).ClickAsync();
+            await Fill(page, "#v8-received-owner-card", JsonSerializer.Serialize(ownerCard, json));
+            await Fill(page, "#v8-received-owner-id", ownerCard.UserId);
+            await Fill(page, "#v8-received-owner-pin", ownerCard.Fingerprint);
+            await Fill(page, "#v8-received-slot-password", SlotPassword);
+            await page.Locator("#v8-received-unlock").ClickAsync();
+            var file = page.Locator("#v8-received-namespace").GetByRole(AriaRole.Button, new() { Name = "ファイル: " + FileName, Exact = true });
+            await file.WaitForAsync(new() { Timeout = timeout });
+            await file.ClickAsync();
+            await Fill(page, "#v8-received-slot-password", SlotPassword);
+            await page.Locator("#v8-received-preview").ClickAsync();
+            await page.Locator("#v8-received-preview-text").WaitForAsync(new() { Timeout = timeout });
+            Assert.Equal(Encoding.UTF8.GetString(Oracle), await page.Locator("#v8-received-preview-text").TextContentAsync());
+            await Fill(page, "#v8-received-slot-password", SlotPassword);
+            var download = await page.RunAndWaitForDownloadAsync(() => page.Locator("#v8-received-download").ClickAsync(), new() { Timeout = timeout });
+            Assert.Equal(FileName, download.SuggestedFilename);
+            byte[] bytes = await File.ReadAllBytesAsync(await download.PathAsync(), ct);
+            try { Assert.Equal(Oracle, bytes); }
+            finally { CryptographicOperations.ZeroMemory(bytes); await download.DeleteAsync(); }
+        }
+        Console.WriteLine($"V8_PG_BROWSER_STOCK CREATE_SLOT_OFFLINE_SHARE LOGIN_SIGNED_VOLUME_UPLOAD_RECEIVER_DOWNLOAD SHA={Convert.ToHexString(SHA256.HashData(Oracle))}");
+        return (volume, slot);
+    }
+}
+#endif

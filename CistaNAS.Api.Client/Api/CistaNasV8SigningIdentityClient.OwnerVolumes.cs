@@ -159,6 +159,21 @@ public sealed partial class CistaNasV8SigningIdentityClient
 
     private const int SignedOwnerVolumeBodyLimit = 8192;
 
+    /// <summary>Prepare a portable public signed wrap for explicit offline first-owner
+    /// commissioning. No API request, clear key, or password is retained. The owner
+    /// scope must already be bound to the independently verified enrollment.
+    /// Serialize this public object only; the separate owner pin must come from
+    /// the operator's independent identity confirmation, not the draft itself.</summary>
+    public V8SignedOwnerVolumeBootstrap PrepareFirstOwnerCommissionDraft(V8OwnerVolumesSession scope, Guid volumeId,
+        ReadOnlySpan<byte> volumePassphrase, ReadOnlySpan<byte> communicationPassphrase)
+    {
+        var expected = GetExpectedOwnerScope(scope, volumeId);
+        using var material = V8OwnerPasswordBootstrap.Create(expected, volumePassphrase);
+        return V8CommunicationIdentity.SignOwnerVolumeCreation(communicationPassphrase, scope.SigningSalt,
+            scope.SigningDerivationVersion, expected, scope.Pin, material.PasswordWrap);
+    }
+
+
     public V8SignedOwnerVolumeDraft PrepareSignedOwnerVolume(V8OwnerVolumesSession scope, Guid volumeId,
         ReadOnlySpan<byte> volumePassphrase, ReadOnlySpan<byte> communicationPassphrase)
     {
@@ -167,6 +182,22 @@ public sealed partial class CistaNasV8SigningIdentityClient
         using var material = V8OwnerPasswordBootstrap.Create(expected, volumePassphrase);
         var signed = V8CommunicationIdentity.SignOwnerVolumeCreation(communicationPassphrase, scope.SigningSalt,
             scope.SigningDerivationVersion, expected, scope.Pin, material.PasswordWrap);
+        byte[] body = JsonSerializer.SerializeToUtf8Bytes(signed, OwnerVolumeJson);
+        if (body.Length > SignedOwnerVolumeBodyLimit) throw new InvalidDataException("Signed owner volume creation exceeds its body limit.");
+        return new(scope, volumeId, body);
+    }
+
+    internal V8SignedOwnerVolumeDraft PrepareSignedOwnerVolumeWithSigner(V8OwnerVolumesSession scope, Guid volumeId,
+        V8OwnerPasswordWrap wrap, V8CommunicationIdentity.ScopedSigner signer)
+    {
+        if (!CanCreateSignedOwnerVolume) throw new NotSupportedException("Signed V8 owner volume creation is not advertised.");
+        var expected = GetExpectedOwnerScope(scope, volumeId);
+        if (!signer.IsBoundTo(scope.DeploymentId, scope.Pin)) throw new ArgumentException("The V8 signer belongs to another scope.");
+        var snapshot = V8OwnerVolumeCreationVerification.SnapshotWrap(wrap);
+        byte[] digest = V8OwnerVolumeCreationVerification.WrapDigest(snapshot);
+        byte[] signature = signer.SignStatement(scope.DeploymentId, scope.Pin,
+            V8OwnerVolumeCreationVerification.SigningMessage(expected, scope.Pin.Fingerprint, digest));
+        var signed = new V8SignedOwnerVolumeBootstrap(snapshot, new(expected, scope.Pin.Fingerprint.ToUpperInvariant(), digest, signature));
         byte[] body = JsonSerializer.SerializeToUtf8Bytes(signed, OwnerVolumeJson);
         if (body.Length > SignedOwnerVolumeBodyLimit) throw new InvalidDataException("Signed owner volume creation exceeds its body limit.");
         return new(scope, volumeId, body);

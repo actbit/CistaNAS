@@ -136,6 +136,64 @@ public sealed class MobileV8ReceiverSlotsViewModelTests
         Assert.Equal(3, lists);
     }
 
+    [Theory]
+    [InlineData("verified-normal-writer-v1", true, false)]
+    [InlineData("verified-normal-writer-existing-control-v1", false, false)]
+    [InlineData("verified-normal-writer-signed-volume-control-v1", false, false)]
+    [InlineData("verified-normal-writer-existing-vault-control-v1", false, true)]
+    [InlineData("verified-normal-writer-signed-volume-vault-control-v1", false, true)]
+    public async Task ExplicitNormalModesGateReceiverSlotMutationWithoutEnablingLegacyControls(string mode, bool readOnly, bool canUseVault)
+    {
+        var deployment = Guid.NewGuid();
+        var origin = new Uri("https://mobile-origin.example/");
+        const string account = "stable-mobile-user";
+        const string token = "synthetic-mode-login";
+        var enrollment = V8CommunicationIdentity.CreateEnrollment("local-mode-fixture"u8,
+            new byte[V8CommunicationIdentity.SaltSize], 1, deployment, account);
+        var ready = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var handler = new ReceiverSetupWire(request =>
+        {
+            Assert.Equal(HttpMethod.Get, request.Method);
+            var response = request.RequestUri!.AbsolutePath switch
+            {
+                "/api/v8/signing-identity" => Json(new { deploymentId = deployment, userId = account, enrollment }),
+                "/api/v8/receiver-slots" => Json(new V8ReceiverSlotPage([], null)),
+                _ => throw new InvalidOperationException("Only receiver discovery is permitted."),
+            };
+            if (request.RequestUri.AbsolutePath == "/api/v8/signing-identity")
+            {
+                response.Headers.CacheControl = new System.Net.Http.Headers.CacheControlHeaderValue { NoStore = true };
+                response.Headers.Add("X-CistaNAS-V8-Owner-Mode", mode);
+            }
+            return Task.FromResult(response);
+        });
+        using var app = new AppServices(new MemorySecureKeyStore(), new MemoryAppSettings(), new RecordingFileViewer());
+        app.Session.ConfigureServer(origin.AbsoluteUri);
+        app.Session.SetToken(token);
+        using var vm = new V8ReceiverSlotsViewModel(app, () =>
+            new V8EnrollmentSession(app.Session, origin, app.Session.AuthenticationVersion,
+                new CistaNasV8SigningIdentityClient(origin, token, handler)));
+        vm.PropertyChanged += (_, change) =>
+        {
+            if (change.PropertyName == nameof(vm.IsBusy) && !vm.IsBusy)
+                ready.TrySetResult();
+        };
+        vm.OnNavigatedTo();
+        await ready.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.True(vm.Available);
+        Assert.Equal(readOnly, vm.IsReadOnly);
+        Assert.Equal(canUseVault, vm.CanUseVault);
+        vm.SelfDeployment = deployment.ToString("D");
+        vm.SelfAccount = account;
+        vm.SelfFingerprint = enrollment.Card.Fingerprint;
+        await vm.ConfirmSelfCommand.ExecuteAsync(null);
+        Assert.True(vm.IsBound);
+        Assert.Equal(!readOnly, vm.CanCreateSlot);
+        vm.OnNavigatedFrom();
+        Assert.False(vm.Available);
+        Assert.Empty(vm.Slots);
+    }
+
     private static HttpResponseMessage Json<T>(T body) => new(HttpStatusCode.OK) { Content = JsonContent.Create(body) };
 
     private sealed class ReceiverSetupWire(Func<HttpRequestMessage, Task<HttpResponseMessage>> send) : HttpMessageHandler

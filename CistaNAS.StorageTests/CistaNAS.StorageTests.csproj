@@ -6,6 +6,13 @@
     <IsPackable>false</IsPackable>
     <IsTestProject>true</IsTestProject>
   </PropertyGroup>
+  <!-- Browser dependency is strictly test-only and opt-in for the real PG browser qualification job. -->
+  <PropertyGroup Condition="'$(V8PgBrowserQualification)' == 'true'">
+    <DefineConstants>$(DefineConstants);CISTANAS_PG_BROWSER_QA</DefineConstants>
+  </PropertyGroup>
+  <ItemGroup Condition="'$(V8PgBrowserQualification)' == 'true'">
+    <PackageReference Include="Microsoft.Playwright" Version="1.61.0" />
+  </ItemGroup>
   <ItemGroup>
     <PackageReference Include="Aspire.Hosting.Testing" Version="13.6.5" />
     <PackageReference Include="Microsoft.NET.Test.Sdk" Version="18.13.0" />

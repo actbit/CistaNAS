@@ -24,7 +24,16 @@ internal static class V8PasswordVaultConsentEndpoints
         app.MapV8PasswordVaultEnvelope(options.DeploymentId, shared);
     }
 
-    private static void MapV8PasswordVaultConsent(this IEndpointRouteBuilder app, Guid deploymentId, V8SequentialWriterDrain writerDrain)
+    internal static void MapVerifiedV8PasswordVault(this IEndpointRouteBuilder app, Guid deploymentId, V8SequentialWriterDrain drain,
+        V8PostgreSqlWriterAdmission.State active, string mode)
+    {
+        if (active.DeploymentId != deploymentId || active.WriterId is null) throw new InvalidOperationException("Exact active vault claim required.");
+        app.MapV8PasswordVaultConsent(deploymentId, drain, active, mode);
+        app.MapV8PasswordVaultEnvelope(deploymentId, drain, active);
+    }
+
+    private static void MapV8PasswordVaultConsent(this IEndpointRouteBuilder app, Guid deploymentId, V8SequentialWriterDrain writerDrain,
+        V8PostgreSqlWriterAdmission.State? active = null, string? mode = null)
     {
         if (deploymentId == Guid.Empty)
             throw new ArgumentException("A configured V8 deployment is required.", nameof(deploymentId));
@@ -40,6 +49,7 @@ internal static class V8PasswordVaultConsentEndpoints
             var account = await V8PasswordVaultAccount.ResolveAsync(true, deploymentId, ctx, users);
             if (account is null) return Results.Unauthorized();
             var consent = await store.ReadConsentAsync(account, ctx.RequestAborted);
+            if (mode is not null) ctx.Response.Headers["X-CistaNAS-V8-Owner-Mode"] = mode;
             return Results.Ok(new ConsentResponse(deploymentId, account.AccountId, consent.Revision, consent.Enabled));
         });
 
@@ -51,7 +61,10 @@ internal static class V8PasswordVaultConsentEndpoints
             if (account is null) return Results.Unauthorized();
             if (body.ExpectedRevision is < 0 or long.MaxValue)
                 return Results.BadRequest(new { code = "v8_vault_invalid_consent_revision" });
-            return await store.TrySetConsentAsync(account, body.ExpectedRevision, body.Enabled, ctx.RequestAborted)
+            bool written = active is null
+                ? await store.TrySetConsentAsync(account, body.ExpectedRevision, body.Enabled, ctx.RequestAborted)
+                : await store.TrySetVerifiedConsentAsync(account, body.ExpectedRevision, body.Enabled, active, ctx.RequestAborted);
+            return written
                 ? Results.NoContent()
                 : Results.Conflict(new { code = "v8_vault_consent_conflict" });
         }).WithMetadata(new RequestSizeLimitAttribute(1024));
