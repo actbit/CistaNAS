@@ -459,7 +459,7 @@ public sealed partial class V8SignedNamespaceRestoreTests
             root.Delete(recursive: true);
         }
 
-        S3StorageProvider OpenMultiSeaweedFixture()
+        S3StorageProvider OpenMultiSeaweedFixture(string suffix = "")
         {
             var endpoint = new Uri(Environment.GetEnvironmentVariable("CISTANAS_QA_PAIRED_SEAWEED")!);
             Assert.Equal("http", endpoint.Scheme);
@@ -476,7 +476,7 @@ public sealed partial class V8SignedNamespaceRestoreTests
                 RegionEndpoint = Amazon.RegionEndpoint.USEast1, ServiceURL = endpoint.AbsoluteUri, ForcePathStyle = true
             });
             return new S3StorageProvider("paired-multi-fixture", "us-east-1", endpoint.AbsoluteUri,
-                "paired-multi/" + deployment.ToString("N"), client,
+                "paired-multi/" + deployment.ToString("N") + suffix, client,
                 new S3ConditionalRequestOptions(), enableImmutableCreate: true, isolatedImmutableFixture: true);
         }
 
@@ -740,6 +740,60 @@ public sealed partial class V8SignedNamespaceRestoreTests
                         }
                         await using (var source = Open("src")) Assert.Equal(sourceLogical, await V8PostgreSqlLogicalCut.ComputeAsync(source));
                         Console.WriteLine("V8_PG_LOGICAL_CUT LIVE_INDEPENDENT_EQUAL CLAIM_EXCLUDED QUARANTINE_ROW_CHANGE_REFUSED SOURCE_UNCHANGED");
+                        // A new disposable PG DB + separate Seaweed prefix; do not
+                        // give the retained independent restore or live fixture a claim.
+                        await using var writerObjects = OpenMultiSeaweedFixture("-writer");
+                        await using var secondWriterObjects = OpenMultiSeaweedFixture("-writer");
+                        await using var writerDump = File.OpenRead(publishedDump);
+                        await using var writerDb = await RestoreMulti(writerDump, "multi_writer", default);
+                        Assert.Equal(recovery, await V8QuiescedLocalPair.CopyVerifiedVolumeSetAsync(writerDb,
+                            objects, writerObjects, [first, second], default));
+                        var budget = V8PairVerificationBudget.Default;
+                        await V8PostgreSqlWriterAdmission.PrepareStoppedAsync(recoveredDb, objects,
+                            writerDb, writerObjects, [first, second], true, budget);
+                        await using var competingDb = Open("multi_writer");
+                        var claims = await Task.WhenAll(
+                            V8PostgreSqlWriterAdmission.TryAcquireStoppedAsync(writerDb, writerObjects, [first, second], true, budget),
+                            V8PostgreSqlWriterAdmission.TryAcquireStoppedAsync(competingDb, secondWriterObjects, [first, second], true, budget));
+                        var active = Assert.Single(claims.OfType<V8PostgreSqlWriterAdmission.Claim>());
+                        Assert.True(await V8PostgreSqlWriterAdmission.MatchesAsync(competingDb, secondWriterObjects, active.Active));
+                        Assert.Null(await V8PostgreSqlWriterAdmission.TryAcquireStoppedAsync(competingDb,
+                            secondWriterObjects, [first, second], true, budget));
+                        // The pre-claim backup cannot close the active claim.
+                        Assert.False(await V8PostgreSqlWriterAdmission.TryCloseAfterDrainingAsync(active, writerDb,
+                            writerObjects, recoveredDb, objects, [first, second], true, budget));
+                        Assert.False(active.Drain.IsAccepting);
+                        Assert.True(await V8PostgreSqlWriterAdmission.MatchesAsync(writerDb, writerObjects, active.Active));
+                        string freshSpool = Path.Combine(root.FullName, "writer-active.dump");
+                        await using (var output = File.Create(freshSpool))
+                            await ContainerAsync(null, output, "pg_dump", "-U", "fixture", "-Fc", "--no-owner", "--no-privileges", "-d", DbName("multi_writer"));
+                        string closePair = Path.Combine(root.FullName, "writer-close-pair");
+                        V8PostgreSqlMultiPairCapture closeCapture;
+                        await using (var inp = File.OpenRead(freshSpool))
+                            closeCapture = await V8QuiescedPostgreSqlPair.CaptureManyAsync(inp, writerObjects, closePair,
+                                (dump, ct) => RestoreMulti(dump, "writer_close_verified", ct), [first, second]);
+                        Assert.Equal(recovery, closeCapture.Verified);
+                        await using var closeDump = File.OpenRead(Path.Combine(closePair, V8QuiescedPostgreSqlPair.DumpFile));
+                        await using var closeDb = await RestoreMulti(closeDump, "writer_close_independent", default);
+                        var closeObjects = new LocalStorageProvider(Path.Combine(closePair, V8QuiescedLocalPair.ObjectsDirectory));
+                        Assert.True(await V8PostgreSqlWriterAdmission.TryCloseAfterDrainingAsync(active, writerDb, writerObjects,
+                            closeDb, closeObjects, [first, second], true, budget));
+                        var closedRow = Assert.Single(await competingDb.Set<V8LocalWriterAdmissionRecord>().AsNoTracking().ToArrayAsync());
+                        Assert.Null(closedRow.WriterId);
+                        Assert.NotEqual(active.Active.Revision, closedRow.Revision);
+                        var closed = active.Active with { WriterId = null, Revision = closedRow.Revision,
+                            VerifiedCutSha256 = closedRow.VerifiedCutSha256 };
+                        Assert.True(await V8PostgreSqlWriterAdmission.MatchesAsync(competingDb, secondWriterObjects, closed));
+                        // Simulate an incomplete DB/provider pair on the disposable
+                        // prefix only. Never reset the marker or credit the storage.
+                        byte[] exactMarker = Assert.IsType<byte[]>(await V8WriterStorageAdmission.ReadAsync(secondWriterObjects, default));
+                        Assert.True(await V8WriterStorageAdmission.CompareExchangeAsync(secondWriterObjects, exactMarker, [0x01], default));
+                        Assert.Null(await V8PostgreSqlWriterAdmission.TryAcquireStoppedAsync(competingDb, secondWriterObjects,
+                            [first, second], true, budget));
+                        Assert.Equal(closedRow.Revision, (await competingDb.Set<V8LocalWriterAdmissionRecord>().AsNoTracking().SingleAsync()).Revision);
+                        Assert.Equal(sourceLogical, await V8PostgreSqlLogicalCut.ComputeAsync(recoveredDb));
+                        Assert.Equal(5, (await srcObjects.ListAsync(null)).Count);
+                        Console.WriteLine("V8_PG_SEAWEED_TWO_SIDED_CLAIM SINGLE_ACQUIRE ACTIVE_RESTART_REFUSED OLD_BACKUP_REFUSED FRESH_PAIR_CLOSED MISMATCH_REFUSED RETAINED_SOURCE_UNCHANGED");
                     }
                     catch { await recoveredDb.DisposeAsync(); throw; }
                 }
