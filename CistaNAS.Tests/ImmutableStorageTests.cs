@@ -49,6 +49,28 @@ public sealed class ImmutableStorageTests
     }
 
     [Fact]
+    public async Task LocalLongPathImmutablePublicationRetainsTheExactWinner()
+    {
+        if (!OperatingSystem.IsWindows() && !OperatingSystem.IsLinux() && !OperatingSystem.IsMacOS()) return;
+        var directory = Directory.CreateTempSubdirectory("cista-immutable-long-");
+        try
+        {
+            string key = string.Join('/', Enumerable.Repeat(new string('a', 54), 5)) + "/asset";
+            Assert.True(Path.Combine(directory.FullName, key).Length > 260);
+            var store = new LocalStorageProvider(directory.FullName, enableImmutableCreate: true);
+            byte[] body = RandomNumberGenerator.GetBytes(65537);
+            using var first = new MemoryStream(body, writable: false);
+            Assert.True(await store.TryCreateImmutableAsync(key, first));
+            using var loser = new MemoryStream([1, 2, 3]);
+            Assert.False(await store.TryCreateImmutableAsync(key, loser));
+            Assert.Equal(SHA256.HashData(body), SHA256.HashData((await store.ReadAsync(key))!));
+            Assert.Equal([key], await store.ListAsync(null));
+            Console.WriteLine("V8_LOCAL_IMMUTABLE_LONG_PATH_EXACT_WINNER_NO_TEMP");
+        }
+        finally { directory.Delete(recursive: true); }
+    }
+
+    [Fact]
     public async Task LocalCopyFailureCannotPublishEvenPartially()
     {
         if (!OperatingSystem.IsLinux() && !OperatingSystem.IsMacOS() && !OperatingSystem.IsWindows())

@@ -106,6 +106,10 @@ public sealed class V8NormalLocalWriteServingOptions
     public int ListenPort { get; set; }
     public string CertificatePath { get; set; } = "";
     public string? CertificatePassword { get; set; }
+    // Explicit retained admission limits for the prepared writer only.
+    // They do not grant storage reclamation or change the per-client RAM budget.
+    public int MaxRetainedInitialRoots { get; set; } = 4;
+    public long MaxInitialFileBytes { get; set; } = 16L * 1024 * 1024;
     // Only immutable owner/deployment/volume/epoch pins are configuration.
     // The current verified revision is read from the durable closed pair.
     public List<V8NormalReadVolumeCut> Volumes { get; set; } = [];

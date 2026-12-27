@@ -504,17 +504,17 @@ if (normalRead is not null || normalWriter is not null)
         app.MapV8NamespaceFileUnlinks(deployment, drain);
         app.MapV8NamespaceFileReplacements(deployment, drain);
         app.MapV8DirectoryMutations(deployment, drain);
-        app.MapNormalWriterInitialCapacity(deployment, normalWriter.Open, objects, drain, normalWriter.IsNormalHttps);
+        app.MapNormalWriterInitialCapacity(deployment, normalWriter.Open, objects, drain, normalWriter.IsNormalHttps, normalWriter.AdmissionLimits);
         if (normalWriter.IsNormalHttps)
         {
             app.MapNormalResolvedSequentialStreams(deployment, normalWriter.Open, objects, explicitlyEnabled: true, writerDrain: drain,
-                writeLimits: V8NormalLocalWriteServing.SequentialLimits, initialOverlayLimits: V8NormalLocalWriteServing.InitialOverlayLimits);
+                writeLimits: normalWriter.AdmissionLimits.Sequential, initialOverlayLimits: normalWriter.AdmissionLimits.Overlay);
             app.MapNormalResolvedDifferentialReplacement(deployment, normalWriter.Open, objects, explicitlyEnabled: true, writerDrain: drain);
         }
         else
         {
             app.MapPrivateResolvedSequentialStreams(deployment, normalWriter.Open, objects, explicitlyEnabled: true, writerDrain: drain,
-                writeLimits: V8NormalLocalWriteServing.SequentialLimits, initialOverlayLimits: V8NormalLocalWriteServing.InitialOverlayLimits);
+                writeLimits: normalWriter.AdmissionLimits.Sequential, initialOverlayLimits: normalWriter.AdmissionLimits.Overlay);
             app.MapPrivateResolvedDifferentialReplacement(deployment, normalWriter.Open, objects, explicitlyEnabled: true, writerDrain: drain);
         }
     }

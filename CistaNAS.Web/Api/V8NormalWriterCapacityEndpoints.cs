@@ -13,10 +13,11 @@ internal static class V8NormalWriterCapacityEndpoints
 {
     internal static void MapNormalWriterInitialCapacity(this IEndpointRouteBuilder app, Guid deployment,
         Func<AppDbContext> open, IStorageProvider objects, V8SequentialWriterDrain drain,
-        bool normalTransport)
+        bool normalTransport, V8NormalWriterAdmissionLimits? admissionLimits = null)
     {
         if (deployment == Guid.Empty || !objects.SupportsImmutableCreate)
             throw new ArgumentException("An exact admitted immutable writer deployment is required.");
+        var limits = admissionLimits ?? V8NormalWriterAdmissionLimits.Default;
         var root = app.MapGroup((normalTransport ? V8PrivateDifferentialHttp.NormalResolvedRoute
             : V8PrivateDifferentialHttp.ResolvedRoute) + V8SequentialReplacementHttp.ResolvedVolumeRoutePattern)
             .RequireAuthorization(new AuthorizeAttribute { AuthenticationSchemes = JwtBearerDefaults.AuthenticationScheme });
@@ -35,13 +36,13 @@ internal static class V8NormalWriterCapacityEndpoints
             try
             {
                 int slots = await new V8InitialOverlayStore(db, objects, scope.Pin,
-                    V8NormalLocalWriteServing.InitialOverlayLimits).ReadAvailableInitialRootsAsync(scope.File,
-                    V8NormalLocalWriteServing.SequentialLimits, ct);
+                    limits.Overlay).ReadAvailableInitialRootsAsync(scope.File,
+                    limits.Sequential, ct);
                 return Results.Ok(new V8OwnerWriterInitialCapacity(normalTransport
                     ? V8OwnerWriterInitialCapacity.NormalProtocol : V8OwnerWriterInitialCapacity.LocalProtocol,
                     new(scope.File.DeploymentId, scope.File.VolumeId, scope.Pin.UserId, 8, scope.File.KeyEpoch),
-                    V8NormalLocalWriteServing.RetainedInitialRootLimit, slots,
-                    V8NormalLocalWriteServing.InitialOverlayLimits.MaxPlainLength));
+                    limits.Sequential.MaxStreamedInitialRoots, slots,
+                    limits.Overlay.MaxPlainLength));
             }
             catch (InvalidDataException) { return Results.Conflict(); }
         });

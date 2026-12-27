@@ -38,6 +38,16 @@ jobs:
       - name: Exercise native Windows RAM preview settings
         timeout-minutes: 3
         run: dotnet run --project CistaNAS.Viewer.SmokeTests -c Release -- --preview-settings
+      - name: Exercise native normal V8 desktop file and folder operations
+        timeout-minutes: 8
+        shell: pwsh
+        run: |
+          dotnet build CistaNAS.V8Desktop.SmokeTests -c Release -m:1 -p:BuildInParallel=false
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          dotnet run --project CistaNAS.V8Desktop.SmokeTests -c Release --no-build | Tee-Object -FilePath "$env:RUNNER_TEMP/v8-desktop-normal.log"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if (-not (Select-String -Path "$env:RUNNER_TEMP/v8-desktop-normal.log" -SimpleMatch 'V8_NATIVE_DESKTOP_NORMAL_UI_PASS REAL_HTTPS CONTROLS SYNTHETIC_FILE_SOURCE NO_MOUNT_CLAIM' -Quiet)) { throw 'Native normal V8 file UI evidence missing.' }
+          if (-not (Select-String -Path "$env:RUNNER_TEMP/v8-desktop-normal.log" -SimpleMatch 'V8_NATIVE_DESKTOP_NORMAL_INDEPENDENT_G3_SHA 74710D3C9B84A78424E3F26BEEB3FE648DD4033944C1EE5098EE2B38AFA26681 BYTES=5242883 REMOVED_SCOPE_DENIED' -Quiet)) { throw 'Native normal V8 independent restore evidence missing.' }
       - name: Exercise the Windows viewer window and playback controls
         shell: pwsh
         timeout-minutes: 5
@@ -214,6 +224,19 @@ jobs:
           else
             dotnet run --project CistaNAS.Viewer.SmokeTests -c Release -- --preview-settings
           fi
+      - name: Exercise native normal V8 desktop file and folder operations
+        timeout-minutes: 8
+        shell: bash
+        run: |
+          set -euo pipefail
+          dotnet build CistaNAS.V8Desktop.SmokeTests -c Release -m:1 -p:BuildInParallel=false
+          if [ "${{ runner.os }}" = "Linux" ]; then
+            xvfb-run -a dotnet run --project CistaNAS.V8Desktop.SmokeTests -c Release --no-build | tee "$RUNNER_TEMP/v8-desktop-normal.log"
+          else
+            dotnet run --project CistaNAS.V8Desktop.SmokeTests -c Release --no-build | tee "$RUNNER_TEMP/v8-desktop-normal.log"
+          fi
+          grep -F 'V8_NATIVE_DESKTOP_NORMAL_UI_PASS REAL_HTTPS CONTROLS SYNTHETIC_FILE_SOURCE NO_MOUNT_CLAIM' "$RUNNER_TEMP/v8-desktop-normal.log"
+          grep -F 'V8_NATIVE_DESKTOP_NORMAL_INDEPENDENT_G3_SHA 74710D3C9B84A78424E3F26BEEB3FE648DD4033944C1EE5098EE2B38AFA26681 BYTES=5242883 REMOVED_SCOPE_DENIED' "$RUNNER_TEMP/v8-desktop-normal.log"
       - name: Exercise the macOS viewer window and playback controls
         if: runner.os == 'macOS'
         timeout-minutes: 4
@@ -607,11 +630,11 @@ jobs:
           grep -oF 'V8_NORMAL_HTTPS_WRITER_NATIVE_G4_SHA F58FE88C5D452414BC3B8AAD2CC79B0DC0534933F7A3D12E3AEC41EDCA3C22B8 PHASE=1 BYTES=9437221' "$report"
           grep -oF 'V8_NORMAL_HTTPS_WRITER_NATIVE_CLI_G4_SHA F58FE88C5D452414BC3B8AAD2CC79B0DC0534933F7A3D12E3AEC41EDCA3C22B8 BYTES=9437221' "$report"
           grep -oF 'V8_NORMAL_HTTPS_WRITER_INDEPENDENT_STOCK_READ_G4_SHA F58FE88C5D452414BC3B8AAD2CC79B0DC0534933F7A3D12E3AEC41EDCA3C22B8 BYTES=9437221' "$report"
-          grep -oF 'V8_NORMAL_HTTPS_STOCK_ATOMIC_REPLACE_SHA F9EBBC015836D80EC728893E692A88060B91F52D92496DFD9779B353756A2D2F PHASE=0 BYTES=8193' "$report"
-          grep -oF 'V8_NORMAL_HTTPS_STOCK_ATOMIC_REPLACE_SHA F9EBBC015836D80EC728893E692A88060B91F52D92496DFD9779B353756A2D2F PHASE=1 BYTES=8193' "$report"
-          grep -oF 'V8_NORMAL_PROGRAM_ATOMIC_REPLACE_RESTORED_SHA F9EBBC015836D80EC728893E692A88060B91F52D92496DFD9779B353756A2D2F BYTES=8193' "$report"
-          grep -oF 'V8_NORMAL_WRITER_INITIAL_CAPACITY_RETAINED SLOTS=1 PHASE=0 NORMAL=True' "$report"
-          grep -oF 'V8_NORMAL_WRITER_INITIAL_CAPACITY_RETAINED SLOTS=1 PHASE=1 NORMAL=True' "$report"
+          grep -oF 'V8_NORMAL_HTTPS_STOCK_ATOMIC_REPLACE_SHA 35B9B22F34FADE103E91B9AA302388699939C03D504630D3ECE70ED7E0E2AD75 PHASE=0 BYTES=17825915' "$report"
+          grep -oF 'V8_NORMAL_HTTPS_STOCK_ATOMIC_REPLACE_SHA 35B9B22F34FADE103E91B9AA302388699939C03D504630D3ECE70ED7E0E2AD75 PHASE=1 BYTES=17825915' "$report"
+          grep -oF 'V8_NORMAL_PROGRAM_ATOMIC_REPLACE_RESTORED_SHA 35B9B22F34FADE103E91B9AA302388699939C03D504630D3ECE70ED7E0E2AD75 BYTES=17825915' "$report"
+          grep -oF 'V8_NORMAL_WRITER_INITIAL_CAPACITY_RETAINED SLOTS=3 PHASE=0 NORMAL=True' "$report"
+          grep -oF 'V8_NORMAL_WRITER_INITIAL_CAPACITY_RETAINED SLOTS=3 PHASE=1 NORMAL=True' "$report"
           grep -oF 'V8_NORMAL_WRITER_INITIAL_CAPACITY_RETAINED SLOTS=3 PHASE=0 NORMAL=False' "$report"
           grep -oF 'V8_NORMAL_WRITER_INITIAL_CAPACITY_RETAINED SLOTS=3 PHASE=1 NORMAL=False' "$report"
           grep -oF 'V8_NORMAL_MOBILE_STREAM_PROVIDER G1 BYTES=6291475 MAX_READ=1048576 SHA=3B1C33FC9892DE7DBC3F894C9556A91D5F9FCB5B3799C61FEF25B28C17353630' "$report"

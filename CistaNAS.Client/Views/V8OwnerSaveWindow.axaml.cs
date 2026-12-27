@@ -35,7 +35,7 @@ public partial class V8OwnerSaveWindow : Window
     private CistaNasV8SigningIdentityClient.OwnerFileSaveDraft? _draft;
     private bool _admitted;
     private TargetFile? _replacement;
-    private sealed record TargetFile(string Path, V8PinnedReadScope Scope)
+    private sealed record TargetFile(string Path, V8PinnedReadScope Scope, long CatalogRevision = 0)
     {
         public override string ToString() => $"{Path}（世代 {Scope.ContentGeneration}）";
     }
@@ -72,12 +72,21 @@ public partial class V8OwnerSaveWindow : Window
             if (!_stop.IsCancellationRequested || IsVisible) Close();
         }));
         Target.Text = $"保存先ボリューム ID: {volume.Scope.VolumeId:D}";
+        _normal = client.IsVerifiedNormalWriterSession || client.IsVerifiedNormalLocalWriterSession;
+        if (_normal)
+        {
+            ModeDescription.Text = "ルートまたは署名を照合したフォルダーへの追加・置換、名前操作ができます。ファイルは確認後に順次読み込み、暗号化して保存します。";
+            NormalActions.IsVisible = true;
+            Pick.Content = "ルートにファイルを追加（未送信）";
+            SetNormalControls();
+        }
     }
 
     protected override void OnClosed(EventArgs e)
     {
         _closed.Cancel();
         ResetDraft();
+        ClearExisting();
         VolumePassword.Text = "";
         Status.Text = "";
         _logout.Dispose();
@@ -106,8 +115,12 @@ public partial class V8OwnerSaveWindow : Window
         {
             stream = await file.OpenReadAsync();
             ct.ThrowIfCancellationRequested();
-            if (!stream.CanSeek) throw new NotSupportedException();
-            return new Source(stream, stream.Length, file.Name, file);
+            if (stream.CanSeek) return new Source(stream, stream.Length, file.Name, file);
+            if (!_normal) throw new NotSupportedException();
+            var properties = await file.GetBasicPropertiesAsync();
+            ct.ThrowIfCancellationRequested();
+            if (properties.Size is not { } size || size > long.MaxValue) throw new NotSupportedException("Known provider length required.");
+            return new Source(stream, checked((long)size), file.Name, file);
         }
         catch
         {
@@ -122,6 +135,8 @@ public partial class V8OwnerSaveWindow : Window
     {
         ExistingFiles.ItemsSource = null;
         ExistingFiles.IsVisible = PickReplacement.IsVisible = false;
+        NormalNamespaceList.ItemsSource = null;
+        SetNormalControls();
     }
 
     private async Task<V8VerifiedNamespace?> ReadNamesAsync(byte[] password)
@@ -144,7 +159,7 @@ public partial class V8OwnerSaveWindow : Window
 
     private async void ListExistingClick(object? sender, RoutedEventArgs e) => await RunAsync(async () =>
     {
-        if (_client is not { } client || _login is not { } login || _draft is not null) return;
+        if (_client is not { } client || _login is not { } login || HasPending) return;
         ClearExisting();
         byte[] password = [];
         try
@@ -152,10 +167,21 @@ public partial class V8OwnerSaveWindow : Window
             try { password = Utf8.GetBytes(VolumePassword.Text ?? ""); }
             finally { VolumePassword.Text = SigningPassword.Text = ""; }
             if (password.Length == 0) { Status.Text = "ボリュームパスワードを入力してください。"; return; }
-            if (!await client.IsSignedOwnerFileSaveAvailableAsync(login, _stop))
+            if (_normal) await client.ConfirmNormalResolvedWriterModeAsync(login, _stop);
+            else if (!await client.IsSignedOwnerFileSaveAvailableAsync(login, _stop))
             { Status.Text = "この接続先では署名付き置換を利用できません。"; return; }
             var names = await ReadNamesAsync(password);
             if (_stop.IsCancellationRequested) return;
+            if (_normal)
+            {
+                if (names is null) { Status.Text = "署名付き一覧を照合できませんでした。"; return; }
+                NormalNamespaceList.ItemsSource = names.Entries.Where(e => e.AuthenticatedName is not null)
+                    .Select(e => new NormalChoice(new(e.RelativePath, e.AuthenticatedName!.Mutation.NodeId,
+                        e.AuthenticatedName.Mutation.NodeRevision, e.FileScope, names.CatalogRevision))).ToArray();
+                SetNormalControls();
+                Status.Text = "署名付き一覧を照合しました。操作対象を選択してください。";
+                return;
+            }
             var files = names?.Entries
                 .Where(entry => entry.FileScope is not null && entry.VerifiedMetadata is not null)
                 .Select(entry => new TargetFile(entry.RelativePath, entry.FileScope!)).ToArray();
@@ -180,9 +206,9 @@ public partial class V8OwnerSaveWindow : Window
 
     private async void PickClick(object? sender, RoutedEventArgs e) => await PrepareAsync(null);
 
-    private Task PrepareAsync(TargetFile? target) => RunAsync(async () =>
+    private Task PrepareAsync(TargetFile? target, CistaNasV8SigningIdentityClient.NormalNamespaceSelection? folder = null) => RunAsync(async () =>
     {
-        if (_client is not { } client || _login is not { } login || _volume is not { } volume || _draft is not null) return;
+        if (_client is not { } client || _login is not { } login || _volume is not { } volume || HasPending) return;
         Status.Text = "";
         byte[] secret = [], signing = [];
         try
@@ -199,6 +225,11 @@ public partial class V8OwnerSaveWindow : Window
                 return;
             }
 
+            if (_normal)
+            {
+                await PrepareNormalFileAsync(client, login, volume, target, folder, secret, signing);
+                return;
+            }
             if (!(target is null ? await client.IsNamedOwnerRootSaveAvailableAsync(login, _stop)
                 : await client.IsSignedOwnerFileSaveAvailableAsync(login, _stop)))
             {
@@ -251,7 +282,7 @@ public partial class V8OwnerSaveWindow : Window
             if (!_stop.IsCancellationRequested)
                 Status.Text = "署名付き保存を確認できません。接続を確認して再試行してください。";
         }
-        catch (Exception ex) when (ex is ArgumentException or IOException or CryptographicException
+        catch (Exception ex) when (ex is ArgumentException or IOException or InvalidDataException or CryptographicException
             or NotSupportedException or OperationCanceledException or InvalidOperationException)
         {
             if (!_stop.IsCancellationRequested)
@@ -266,6 +297,7 @@ public partial class V8OwnerSaveWindow : Window
 
     private async void SendClick(object? sender, RoutedEventArgs e) => await RunAsync(async () =>
     {
+        if (_normalDraft is not null) { await SendNormalFileAsync(); return; }
         if (_client is not { } client || _login is not { } login || _draft is not { } draft) return;
         var replacement = _replacement;
         if (!draft.IsAtomicSigned || (replacement is null ? !draft.IsNamed :
@@ -334,6 +366,7 @@ public partial class V8OwnerSaveWindow : Window
     private void ResetDraft()
     {
         SigningPassword.Text = "";
+        ResetNormalDraft();
         _draft = null;
         _replacement = null;
         _admitted = false;
@@ -343,6 +376,7 @@ public partial class V8OwnerSaveWindow : Window
         Send.IsEnabled = Retry.IsEnabled = false;
         Pick.IsEnabled = ListExisting.IsEnabled = PickReplacement.IsEnabled =
             ExistingFiles.IsEnabled = VolumePassword.IsEnabled = SigningPassword.IsEnabled = true;
+        SetNormalControls();
     }
 
     private async Task RunAsync(Func<Task> action)

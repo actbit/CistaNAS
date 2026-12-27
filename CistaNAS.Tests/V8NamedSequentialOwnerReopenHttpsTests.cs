@@ -87,7 +87,7 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
 
     [V8NormalReadProgramFact] public Task NormalHttpsWriterProgramEditsThenGracefullyReopensVerifiedG4()
         => VerifyAsync(second: false, initialStream: true, initialOverlay: true, initialSameMount: true, initialCloseOnly: true,
-            resolvedStreams: true, normalHttpsWriterProgram: true);
+            resolvedStreams: true, normalHttpsWriterProgram: true, normalExpandedCapacity: true);
 
     [V8NormalReadProgramFact] public Task NormalLocalWriterProgramEditsThenGracefullyReopensVerifiedG4()
         => VerifyAsync(second: false, initialStream: true, initialOverlay: true, initialSameMount: true, initialCloseOnly: true,
@@ -218,7 +218,7 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
         Func<HttpMessageHandler> Transport, CancellationToken Stop);
     private sealed record NormalMobileStreamResult(string Name, V8PinnedReadScope Scope, byte[] Oracle);
 
-    private async Task VerifyAsync(bool second, bool drainPublication = false, bool third = false, bool standaloneCli = false, bool randomSecond = false, bool deltaSecond = false, bool deltaAppend = false, bool deltaRename = false, bool deltaUnlink = false, bool largeSequential = false, bool largeDifferential = false, bool largeOverlay = false, bool expandedChanged = false, bool multiDifferential = false, bool bootstrapMulti = false, bool nestedHierarchy = false, bool hierarchyMoves = false, bool abandonedSequential = false, bool hierarchyUnlinks = false, bool hierarchyDirectories = false, bool hierarchyReplace = false, bool initialStream = false, bool initialContinuation = false, bool initialDelta = false, bool multiInitial = false, bool initialOverlay = false, bool initialSameMount = false, bool initialCloseOnly = false, bool initialMultiOverlay = false, bool resolvedStreams = false, bool normalReadProgram = false, bool localWriterClaim = false, bool normalLocalWriterProgram = false, bool normalResolvedWire = false, bool normalHttpsWriterProgram = false, Func<NormalGuiMountCase, Task>? normalGui = null, Func<NormalMobileStreamCase, Task<NormalMobileStreamResult>>? normalMobile = null)
+    private async Task VerifyAsync(bool second, bool drainPublication = false, bool third = false, bool standaloneCli = false, bool randomSecond = false, bool deltaSecond = false, bool deltaAppend = false, bool deltaRename = false, bool deltaUnlink = false, bool largeSequential = false, bool largeDifferential = false, bool largeOverlay = false, bool expandedChanged = false, bool multiDifferential = false, bool bootstrapMulti = false, bool nestedHierarchy = false, bool hierarchyMoves = false, bool abandonedSequential = false, bool hierarchyUnlinks = false, bool hierarchyDirectories = false, bool hierarchyReplace = false, bool initialStream = false, bool initialContinuation = false, bool initialDelta = false, bool multiInitial = false, bool initialOverlay = false, bool initialSameMount = false, bool initialCloseOnly = false, bool initialMultiOverlay = false, bool resolvedStreams = false, bool normalReadProgram = false, bool localWriterClaim = false, bool normalLocalWriterProgram = false, bool normalResolvedWire = false, bool normalHttpsWriterProgram = false, Func<NormalGuiMountCase, Task>? normalGui = null, Func<NormalMobileStreamCase, Task<NormalMobileStreamResult>>? normalMobile = null, bool normalExpandedCapacity = false)
     {
         bool native = !drainPublication && !deltaSecond && Environment.GetEnvironmentVariable("CISTANAS_QA_SEQ_KERNEL") == "1";
         const string owner = "named-sequential-owner", receiver = "named-sequential-receiver", filename = "received-large.bin";
@@ -2364,7 +2364,9 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                 var cuts = new V8QuiescedLocalPair.VolumeCut[] { new(new(deployment, volume, 1, revision), ownerPin),
                     new(new(deployment, otherVolume, 1, 0), otherOwnerPin) };
                 string working = Path.Combine(root.FullName, "stock-local-writer-pair");
-                var budget = V8PairVerificationBudget.Default;
+                var budget = normalExpandedCapacity
+                    ? new V8PairVerificationBudget(2L * 1024 * 1024 * 1024, TimeSpan.FromMinutes(2))
+                    : V8PairVerificationBudget.Default;
                 await V8QuiescedLocalPair.CopyManyAsync(Path.Combine(sourcePair, V8QuiescedLocalPair.DatabaseFile),
                     Path.Combine(sourcePair, V8QuiescedLocalPair.ObjectsDirectory), working, cuts, login.Token, budget);
                 string cutsFile = Path.Combine(root.FullName, "stock-writer-cuts.json");
@@ -2402,7 +2404,7 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                 byte[] digest = SHA256.HashData(changed);
                 var next = new V8PinnedReadScope(prior.File, prior.ContentGeneration + 1);
                 const string sourceName = "stock-normal-replacement.tmp", destinationName = "stock-normal-replacement.bin";
-                byte[] replacementOracle = Enumerable.Range(0, 8193).Select(i => (byte)(i * 29 + 17)).ToArray();
+                byte[] replacementOracle = Enumerable.Range(0, normalExpandedCapacity ? 17 * 1024 * 1024 + 123 : 8193).Select(i => (byte)(i * 29 + 17)).ToArray();
                 V8PinnedReadScope? replacementScope = null, replacedOldScope = null;
                 // Two initial publications and one atomic replacement with two
                 // signed namespace revisions, in addition to the existing G4.
@@ -2437,6 +2439,13 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                     if (normalHttpsWriterProgram) spec.Environment[profile + "ListenAddress"] = "127.0.0.1";
                     spec.Environment[profile + "CertificatePath"] = tls;
                     spec.Environment[profile + "CertificatePassword"] = tlsPassword;
+                    if (normalExpandedCapacity)
+                    {
+                        Assert.True(normalHttpsWriterProgram);
+                        spec.Environment[profile + "MaxRetainedInitialRoots"] = "6";
+                        spec.Environment[profile + "MaxInitialFileBytes"] = "33554432";
+                        spec.Environment[profile + "VerificationMaxCiphertextBytes"] = "2147483648";
+                    }
                     for (int i = 0; i < cuts.Length; i++)
                     {
                         var c = cuts[i]; string prefix = profile + $"Volumes__{i}__";
@@ -2504,8 +2513,9 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                         var state = Assert.IsType<V8OwnOwnerVolume>(await client.ReadOwnOwnerVolumeAsync(session, volume, deadline.Token));
                         var capacityBefore = Assert.IsType<V8OwnerWriterInitialCapacity>(
                             await client.ReadNormalWriterInitialCapacityAsync(session, volume, deadline.Token));
-                        Assert.Equal(4, capacityBefore.InitialRootLimit);
-                        Assert.Equal(phase == 1 && normalHttpsWriterProgram ? (normalMobile is null ? 1 : 0) : 3, capacityBefore.AvailableInitialRoots);
+                        Assert.Equal(normalExpandedCapacity ? 6 : 4, capacityBefore.InitialRootLimit);
+                        Assert.Equal(normalExpandedCapacity ? 32L * 1024 * 1024 : 16L * 1024 * 1024, capacityBefore.MaxNewPlainLength);
+                        Assert.Equal((normalExpandedCapacity ? 2 : 0) + (phase == 1 && normalHttpsWriterProgram ? (normalMobile is null ? 1 : 0) : 3), capacityBefore.AvailableInitialRoots);
                         Assert.Null(await client.ReadNormalWriterInitialCapacityAsync(session, otherVolume, deadline.Token));
                         if (phase == 0 && normalGui is not null)
                             await normalGui(new(origin, owner, fixturePassword, identity, volume, ownerPin, streamPath,
@@ -2549,7 +2559,9 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                                             exclusive: true, append: false, deadline.Token);
                                         try
                                         {
-                                            await projection.WriteAsync(handle, body, 0, deadline.Token);
+                                            for (int offset = 0; offset < body.Length; offset += 1024 * 1024)
+                                                await projection.WriteAsync(handle, body.AsMemory(offset, Math.Min(1024 * 1024, body.Length - offset)),
+                                                    offset, deadline.Token);
                                             await projection.FsyncAsync(handle, deadline.Token);
                                         }
                                         finally { await projection.ReleaseAsync(handle); }
@@ -2586,7 +2598,9 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                         }
                         var capacityAfter = Assert.IsType<V8OwnerWriterInitialCapacity>(
                             await client.ReadNormalWriterInitialCapacityAsync(session, volume, deadline.Token));
-                        Assert.Equal(normalHttpsWriterProgram ? (normalMobile is null ? 1 : 0) : 3, capacityAfter.AvailableInitialRoots);
+                        Assert.Equal((normalExpandedCapacity ? 2 : 0) + (normalHttpsWriterProgram ? (normalMobile is null ? 1 : 0) : 3), capacityAfter.AvailableInitialRoots);
+                        Assert.Equal(capacityBefore.InitialRootLimit, capacityAfter.InitialRootLimit);
+                        Assert.Equal(capacityBefore.MaxNewPlainLength, capacityAfter.MaxNewPlainLength);
                         Console.WriteLine($"V8_NORMAL_WRITER_INITIAL_CAPACITY_RETAINED SLOTS={capacityAfter.AvailableInitialRoots} PHASE={phase} NORMAL={normalHttpsWriterProgram}");
                         using var key = V8OwnerPasswordBootstrap.Open(state.Scope, state.PasswordWrap, volumePass);
                         byte[] group = key.Borrow().ToArray();
@@ -2813,6 +2827,8 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                     string profile = "CistaNas__V8__NormalReadServing__";
                     spec.Environment[profile + "Enabled"] = enabled ? "true" : "false";
                     spec.Environment[profile + "SourcePairDirectory"] = sourcePair;
+                    if (normalExpandedCapacity)
+                        spec.Environment[profile + "VerificationMaxCiphertextBytes"] = "2147483648";
                     Cut(0, volume, revision, ownerPin, goodPin);
                     Cut(1, otherVolume, 0, secondPin, true);
                     void Cut(int index, Guid v, long cut, V8SlotSignerPin pin, bool correct)

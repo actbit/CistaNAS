@@ -1,0 +1,52 @@
+using CistaNAS.Shared.Crypto;
+using CistaNAS.Shared.Crypto.V8;
+using CistaNAS.Web.Configuration;
+using CistaNAS.Web.Services.V8;
+using Xunit;
+
+namespace CistaNAS.Tests;
+
+public sealed class V8NormalWriterAdmissionLimitTests
+{
+    [Fact]
+    public void DefaultPolicyIsUnchanged()
+    {
+        var limits = V8NormalWriterAdmissionLimits.Create(new(), 1, V8PairVerificationBudget.Default);
+        Assert.Equal(V8NormalWriterAdmissionLimits.Default, limits);
+        Assert.Equal(4, limits.Sequential.MaxStreamedInitialRoots);
+        Assert.Equal(4, limits.Overlay.MaxDrafts);
+        Assert.Equal(16L * 1024 * 1024, limits.Sequential.MaxPlainLength);
+        Assert.Equal(4 * V8SequentialStagingService.MaxReservedBytesPerVolume, limits.Sequential.MaxRetainedCiphertextBytes);
+    }
+
+    [Fact]
+    public void ExplicitLargerPolicySharesGeometryAndRequiresVerificationBudgetForEveryPin()
+    {
+        var mode = new V8NormalLocalWriteServingOptions { MaxRetainedInitialRoots = 6, MaxInitialFileBytes = 32L * 1024 * 1024 };
+        var sufficient = new V8PairVerificationBudget(2L * 1024 * 1024 * 1024, TimeSpan.FromMinutes(2));
+        Assert.Throws<InvalidDataException>(() => V8NormalWriterAdmissionLimits.Create(mode, 2, sufficient));
+        mode.VerificationMaxCiphertextBytes = sufficient.MaxCiphertextBytes;
+        var policy = V8NormalWriterAdmissionLimits.Create(mode, 2, sufficient);
+        Assert.Equal(6, policy.Sequential.MaxStreamedInitialRoots);
+        Assert.Equal(6, policy.Overlay.MaxDrafts);
+        Assert.Equal(mode.MaxInitialFileBytes, policy.Sequential.MaxPlainLength);
+        Assert.Equal(mode.MaxInitialFileBytes, policy.Overlay.MaxPlainLength);
+        long expected = E2eeCrypto.ComputeEncryptedLength(mode.MaxInitialFileBytes, V8SequentialSavePreparation.PlainChunkLimit);
+        Assert.Equal(12 * expected, policy.Sequential.MaxRetainedCiphertextBytes);
+        Assert.Equal(6 * V8InitialOverlayWriteLimits.Charge(mode.MaxInitialFileBytes, 16), policy.Overlay.MaxRetainedBytes);
+        long onePin = policy.Sequential.MaxRetainedCiphertextBytes + policy.Overlay.MaxRetainedBytes;
+        mode.VerificationMaxCiphertextBytes = onePin;
+        Assert.Throws<InvalidDataException>(() => V8NormalWriterAdmissionLimits.Create(mode, 2, new(onePin, TimeSpan.FromMinutes(2))));
+    }
+
+    [Theory]
+    [InlineData(0, 16777216L)]
+    [InlineData(17, 16777216L)]
+    [InlineData(4, 0L)]
+    [InlineData(16, 68719476736L)]
+    public void InvalidOrUnsupportedCombinedGeometryIsRejected(int roots, long bytes)
+    {
+        var mode = new V8NormalLocalWriteServingOptions { MaxRetainedInitialRoots = roots, MaxInitialFileBytes = bytes };
+        Assert.Throws<InvalidDataException>(() => V8NormalWriterAdmissionLimits.Create(mode, 1, V8PairVerificationBudget.Default));
+    }
+}
