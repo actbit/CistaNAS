@@ -32,6 +32,8 @@ public sealed class VideoPreview : NativeControlHost
     private Stream? _failedInput;
     private nint _retainedMacView;
     private Task _stopping = Task.CompletedTask;
+    private Task _starting = Task.CompletedTask;
+    private long _startVersion;
 
     // Read-only diagnostics used by the stand-alone native UI smoke test.
     internal (VLCState State, long Position, bool HasNativeSurface, bool IsSeekable,
@@ -45,7 +47,9 @@ public sealed class VideoPreview : NativeControlHost
         return (player.State, player.Time, attached, player.IsSeekable, stats.DisplayedPictures, stats.DecodedAudio);
     }
 
-    internal Task NativePlaybackStopped => _stopping;
+    internal Task NativePlaybackStopped => Task.WhenAll(_stopping, _starting);
+    internal bool IsPreparingPlayback => !_starting.IsCompleted;
+    internal bool HasAvailableNativeSurface => _surface is { Handle: not 0 };
     internal Action<MediaPlayer>? ConfigureSmokePlayback { get; set; }
 
     protected override IPlatformHandle CreateNativeControlCore(IPlatformHandle parent)
@@ -74,25 +78,28 @@ public sealed class VideoPreview : NativeControlHost
 
     private void StartPlayback()
     {
-        if (!_stopping.IsCompleted) return;
         if (_surface is not { Handle: not 0 } surface || Input is not Stream source || ReferenceEquals(source, _failedInput) || _player is not null) return;
+        if (!_stopping.IsCompleted || !_starting.IsCompleted)
+        {
+            if (OperatingSystem.IsWindows()) _playingStream = source; // Pending input is owned even before native preparation.
+            return;
+        }
+        // Windows plugin loading and decoder construction can block the UI thread.
+        // Prepare only unattached native objects on the worker; HWND binding, stream
+        // ownership and publishing the player remain on the UI thread.
+        if (OperatingSystem.IsWindows())
+        {
+            _playingStream = source;
+            long version = _startVersion;
+            _starting = PrepareWindowsPlaybackAsync(surface, source, version);
+            _ = _starting.ContinueWith(_ => Dispatcher.UIThread.Post(StartPlayback), TaskScheduler.Default);
+            return;
+        }
         try
         {
             _vlc = DesktopVideoRuntime.Create();
             _player = new MediaPlayer(_vlc);
-            if (OperatingSystem.IsMacOS()) _retainedMacView = DesktopVideoRuntime.RetainMacView(surface.Handle);
-            DesktopVideoRuntime.AttachSurface(_player, surface);
-            ConfigureSmokePlayback?.Invoke(_player);
-            _player.EncounteredError += OnPlaybackError;
-            _playingStream = source;
-            _mediaInput = new StreamMediaInput(source);
-            _media = new Media(_vlc, _mediaInput);
-            if (VerifiedMp4Only)
-            {
-                _media.AddOption(":demux=mp4");
-                _media.AddOption(":no-sub-autodetect-file");
-            }
-            if (!_player.Play(_media)) throw new InvalidOperationException("動画を再生できませんでした。");
+            StartPreparedPlayback(surface, source);
         }
         catch (Exception ex)
         {
@@ -100,6 +107,77 @@ public sealed class VideoPreview : NativeControlHost
             StopPlayback();
             PlaybackError?.Invoke($"動画を再生できません: {ex.Message}");
         }
+    }
+
+    private async Task PrepareWindowsPlaybackAsync(IPlatformHandle surface, Stream source, long version)
+    {
+        LibVLC? vlc = null;
+        MediaPlayer? player = null;
+        try
+        {
+            (vlc, player) = await Task.Run(() =>
+            {
+                var runtime = DesktopVideoRuntime.Create();
+                try { return (runtime, new MediaPlayer(runtime)); }
+                catch { runtime.Dispose(); throw; }
+            }).ConfigureAwait(false);
+            await Dispatcher.UIThread.InvokeAsync(() =>
+            {
+                // The window may have closed, changed native child, or selected
+                // another input (including A -> B -> A) during plugin loading.
+                if (!IsCurrentPreparation(surface, source, version)) return;
+                _vlc = vlc;
+                _player = player;
+                vlc = null;
+                player = null;
+                try { StartPreparedPlayback(surface, source); }
+                catch (Exception ex) { FailCurrentPlayback(source, ex); }
+            });
+        }
+        catch (Exception ex)
+        {
+            await Dispatcher.UIThread.InvokeAsync(() =>
+            {
+                if (IsCurrentPreparation(surface, source, version)) FailCurrentPlayback(source, ex);
+            });
+        }
+        finally
+        {
+            // A stale preparation was never attached to an HWND or media stream.
+            // Dispose it on the worker before permitting a newer preparation.
+            if (player is not null || vlc is not null)
+                await Task.Run(() => { try { player?.Dispose(); } finally { vlc?.Dispose(); } }).ConfigureAwait(false);
+        }
+    }
+
+    private bool IsCurrentPreparation(IPlatformHandle surface, Stream source, long version) =>
+        version == _startVersion && ReferenceEquals(_surface, surface) && ReferenceEquals(Input, source)
+        && ReferenceEquals(_playingStream, source) && _player is null && _stopping.IsCompleted;
+
+    private void FailCurrentPlayback(Stream source, Exception ex)
+    {
+        _failedInput = source;
+        StopPlayback();
+        PlaybackError?.Invoke($"動画を再生できません: {ex.Message}");
+    }
+
+    private void StartPreparedPlayback(IPlatformHandle surface, Stream source)
+    {
+        var player = _player ?? throw new InvalidOperationException("Missing prepared player.");
+        var vlc = _vlc ?? throw new InvalidOperationException("Missing prepared runtime.");
+        if (OperatingSystem.IsMacOS()) _retainedMacView = DesktopVideoRuntime.RetainMacView(surface.Handle);
+        DesktopVideoRuntime.AttachSurface(player, surface);
+        ConfigureSmokePlayback?.Invoke(player);
+        player.EncounteredError += OnPlaybackError;
+        _playingStream = source;
+        _mediaInput = new StreamMediaInput(source);
+        _media = new Media(vlc, _mediaInput);
+        if (VerifiedMp4Only)
+        {
+            _media.AddOption(":demux=mp4");
+            _media.AddOption(":no-sub-autodetect-file");
+        }
+        if (!player.Play(_media)) throw new InvalidOperationException("動画を再生できませんでした。");
     }
 
     private void OnPlaybackError(object? sender, EventArgs e)
@@ -200,6 +278,7 @@ public sealed class VideoPreview : NativeControlHost
 
     private void StopPlayback()
     {
+        _startVersion++; // Invalidate any pending unattached Windows preparation.
         SetSeekPending(false);
         _playingStream?.Dispose(); // Cancel network/decrypt reads before native stop.
         _playingStream = null;
