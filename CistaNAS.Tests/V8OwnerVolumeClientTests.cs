@@ -97,6 +97,54 @@ public sealed class V8OwnerVolumeClientTests
         await Assert.ThrowsAsync<ArgumentException>(() => other.CreateSignedOwnerVolumeAsync(otherSession, draft));
     }
 
+    [Theory]
+    [InlineData("verified-normal-writer-strict-signed-volume-control-v1", false)]
+    [InlineData("verified-normal-writer-strict-signed-volume-vault-control-v1", true)]
+    public async Task StrictNormalReadRequiresMatchingIndependentSignedProof(string mode, bool vault)
+    {
+        V8SignedOwnerVolumeBootstrap? signed = null;
+        int fault = 0, proofReads = 0;
+        using var client = NewClient(new Handler((request, _) =>
+        {
+            if (request.Method == HttpMethod.Head)
+            {
+                var capability = new HttpResponseMessage(HttpStatusCode.NoContent);
+                capability.Headers.CacheControl = new() { NoStore = true };
+                capability.Headers.Add("X-CistaNAS-V8-Owner-Capability", "owner-volumes-v1");
+                capability.Headers.Add("X-CistaNAS-V8-Owner-Mode", fault == 4 ? "verified-normal-writer-signed-volume-control-v1" : mode);
+                return Task.FromResult(capability);
+            }
+            if (request.RequestUri!.AbsolutePath == Path)
+                return Task.FromResult(Json(new { scope = Expected, passwordWrap = fault == 3
+                    ? signed!.PasswordWrap with { WrappedMasterKey = signed.PasswordWrap.WrappedMasterKey with { Tag = new byte[16] } }
+                    : signed!.PasswordWrap }));
+            Assert.Equal(Path + "/signed-creation", request.RequestUri.AbsolutePath);
+            proofReads++;
+            if (fault == 1) return Task.FromResult(new HttpResponseMessage(HttpStatusCode.NotFound));
+            if (fault == 2)
+            {
+                byte[] signature = signed!.Proof.Signature.ToArray(); signature[0] ^= 1;
+                return Task.FromResult(Json(signed with { Proof = signed.Proof with { Signature = signature } }));
+            }
+            return Task.FromResult(Json(signed!));
+        }, servingMode: mode));
+        var own = (await client.GetOwnAsync())!;
+        Assert.True(client.IsVerifiedNormalWriterSession && client.RequiresSignedOwnerVolumeProof && client.CanCreateSignedOwnerVolume);
+        Assert.Equal(vault, client.CanUsePasswordVault);
+        Assert.True(await client.IsOwnerVolumeManagementAvailableAsync(own));
+        var session = client.BindOwnerVolumes(own, Deployment, Pin);
+        var draft = client.PrepareSignedOwnerVolume(session, Volume, "synthetic strict volume phrase"u8, "synthetic enrollment phrase"u8);
+        using (var body = draft.CreateContent())
+            signed = Assert.IsType<V8SignedOwnerVolumeBootstrap>(await body.ReadFromJsonAsync<V8SignedOwnerVolumeBootstrap>());
+        var opened = Assert.IsType<V8OwnOwnerVolume>(await client.ReadOwnOwnerVolumeAsync(session, Volume));
+        Assert.Equal(V8OwnerVolumeCreationVerification.WrapDigest(signed.PasswordWrap), V8OwnerVolumeCreationVerification.WrapDigest(opened.PasswordWrap));
+        for (fault = 1; fault <= 3; fault++)
+            await Assert.ThrowsAsync<InvalidDataException>(() => client.ReadOwnOwnerVolumeAsync(session, Volume));
+        Assert.Equal(4, proofReads);
+        await Assert.ThrowsAsync<InvalidDataException>(() => client.IsOwnerVolumeManagementAvailableAsync(own));
+        await Assert.ThrowsAsync<InvalidDataException>(() => client.ReadOwnOwnerVolumeAsync(session, Volume));
+    }
+
     [Fact]
     public async Task BindingRequiresExpectedIdentityAndDoesNotTransferAcrossLogin()
     {
@@ -169,17 +217,17 @@ public sealed class V8OwnerVolumeClientTests
     private static HttpResponseMessage Json(object value) => new(HttpStatusCode.OK) { Content = JsonContent.Create(value) };
 
     private sealed class Handler(Func<HttpRequestMessage, CancellationToken, Task<HttpResponseMessage>> ownerReply,
-        bool firstCommissioning = false) : HttpMessageHandler
+        bool firstCommissioning = false, string? servingMode = null) : HttpMessageHandler
     {
         protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
         {
             if (request.RequestUri!.AbsolutePath != "/api/v8/signing-identity")
                 return ownerReply(request, ct);
             var response = Json(new { deploymentId = Deployment, userId = Owner, enrollment = Identity.Value });
-            if (firstCommissioning)
+            if (firstCommissioning || servingMode is not null)
             {
                 response.Headers.CacheControl = new System.Net.Http.Headers.CacheControlHeaderValue { NoStore = true };
-                response.Headers.Add("X-CistaNAS-V8-Owner-Mode", "verified-first-owner-commission-v1");
+                response.Headers.Add("X-CistaNAS-V8-Owner-Mode", servingMode ?? "verified-first-owner-commission-v1");
             }
             return Task.FromResult(response);
         }

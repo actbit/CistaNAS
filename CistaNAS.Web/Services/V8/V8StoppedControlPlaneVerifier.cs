@@ -19,7 +19,7 @@ internal static class V8StoppedControlPlaneVerifier
     internal sealed record Report(int Identities, int Slots, int LiveAttachments, int RevokedAttachments);
 
     internal static async Task<Report> VerifyAsync(AppDbContext db, IReadOnlyList<V8QuiescedLocalPair.VolumeCut> supplied,
-        TimeSpan timeout, CancellationToken ct = default)
+        TimeSpan timeout, CancellationToken ct = default, bool requireSignedVolumeCreationProofs = false)
     {
         var cuts = V8QuiescedLocalPair.FreezeCuts(supplied);
         Guid deployment = cuts[0].Expected.DeploymentId;
@@ -49,7 +49,8 @@ internal static class V8StoppedControlPlaneVerifier
 
         var creationProofs = await db.Set<V8OwnerVolumeCreationProofRecord>().AsNoTracking().Select(p => new { p.DeploymentId, p.VolumeId })
             .Take(cuts.Length + 1).ToArrayAsync(stop);
-        if (creationProofs.Length > cuts.Length) throw new InvalidDataException("Unexpected stopped signed volume creation proofs.");
+        if (creationProofs.Length > cuts.Length || requireSignedVolumeCreationProofs && creationProofs.Length != cuts.Length)
+            throw new InvalidDataException("The stopped signed volume creation proof set is incomplete or unexpected.");
         var bootstrap = new V8VolumeBootstrap(db);
         foreach (var proof in creationProofs)
         {

@@ -23,7 +23,7 @@ internal static class V8PostgreSqlWriterAdmission
     internal static async Task PrepareStoppedAsync(AppDbContext retainedDb, IStorageProvider retained,
         AppDbContext candidateDb, IStorageProvider candidate, IReadOnlyList<V8QuiescedLocalPair.VolumeCut> suppliedCuts,
         bool allWritersStoppedAndSourceRetained, V8PairVerificationBudget budget, CancellationToken ct = default,
-        bool explicitlyQualifyCompatibleS3 = false)
+        bool explicitlyQualifyCompatibleS3 = false, bool requireSignedVolumeCreationProofs = false)
     {
         if (!allWritersStoppedAndSourceRetained) throw new InvalidOperationException("External stop and retained independent pair required.");
         var cuts = Freeze(suppliedCuts);
@@ -32,8 +32,8 @@ internal static class V8PostgreSqlWriterAdmission
             || await V8WriterStorageAdmission.ReadAsync(retained, ct) is not null
             || await V8WriterStorageAdmission.ReadAsync(candidate, ct) is not null)
             throw new InvalidDataException("Existing or copied writer admission requires explicit recovery.");
-        var sourceCut = await VerifyAsync(retainedDb, retained, cuts, budget, ct);
-        var candidateCut = await VerifyAsync(candidateDb, candidate, cuts, budget, ct);
+        var sourceCut = await VerifyAsync(retainedDb, retained, cuts, budget, ct, requireSignedVolumeCreationProofs);
+        var candidateCut = await VerifyAsync(candidateDb, candidate, cuts, budget, ct, requireSignedVolumeCreationProofs);
         if (sourceCut != candidateCut) throw new InvalidDataException("The independent PostgreSQL V8 cuts differ.");
         await QualifyAsync(candidate, explicitlyQualifyCompatibleS3, ct);
         var closed = new State(cuts[0].Expected.DeploymentId, identity, candidateCut.Owners, candidateCut.Digest, null, Guid.NewGuid());
@@ -51,7 +51,7 @@ internal static class V8PostgreSqlWriterAdmission
 
     internal static async Task<Claim?> TryAcquireStoppedAsync(AppDbContext db, IStorageProvider storage,
         IReadOnlyList<V8QuiescedLocalPair.VolumeCut> suppliedCuts, bool allPreviousWritersStopped,
-        V8PairVerificationBudget budget, CancellationToken ct = default, bool explicitlyQualifyCompatibleS3 = false)
+        V8PairVerificationBudget budget, CancellationToken ct = default, bool explicitlyQualifyCompatibleS3 = false, bool requireSignedVolumeCreationProofs = false)
     {
         if (!allPreviousWritersStopped) return null;
         var cuts = Freeze(suppliedCuts);
@@ -59,7 +59,7 @@ internal static class V8PostgreSqlWriterAdmission
         var state = await ReadDbAsync(db, ct);
         if (state is null || state.WriterId is not null || state.DeploymentId != cuts[0].Expected.DeploymentId
             || state.StorageIdentitySha256 != identity || !await BothAsync(db, storage, state, ct)) return null;
-        var verified = await VerifyAsync(db, storage, cuts, budget, ct);
+        var verified = await VerifyAsync(db, storage, cuts, budget, ct, requireSignedVolumeCreationProofs);
         if (verified.Owners != state.VerifiedOwnerSetSha256 || verified.Digest != state.VerifiedCutSha256) return null;
         await QualifyAsync(storage, explicitlyQualifyCompatibleS3, ct);
         var active = state with { WriterId = Guid.NewGuid(), Revision = Guid.NewGuid() };
@@ -74,7 +74,8 @@ internal static class V8PostgreSqlWriterAdmission
     internal static async Task<bool> TryCloseAfterDrainingAsync(Claim claim, AppDbContext db, IStorageProvider storage,
         AppDbContext freshBackupDb, IStorageProvider freshBackup, IReadOnlyList<V8QuiescedLocalPair.VolumeCut> suppliedCuts,
         bool allWritersStoppedAndBackupRetained, V8PairVerificationBudget budget, CancellationToken ct = default,
-        bool explicitlyQualifyCompatibleS3 = false, IReadOnlyList<V8QuiescedLocalPair.VolumeCut>? priorPinnedCuts = null)
+        bool explicitlyQualifyCompatibleS3 = false, IReadOnlyList<V8QuiescedLocalPair.VolumeCut>? priorPinnedCuts = null,
+        bool requireSignedVolumeCreationProofs = false)
     {
         ArgumentNullException.ThrowIfNull(claim);
         await claim.Drain.StopAndDrainAsync(ct);
@@ -88,8 +89,8 @@ internal static class V8PostgreSqlWriterAdmission
             // its separate object set contains no writer marker.
             || await ReadDbAsync(freshBackupDb, ct) != active
             || await V8WriterStorageAdmission.ReadAsync(freshBackup, ct) is not null) return false;
-        var current = await VerifyAsync(db, storage, cuts, budget, ct);
-        var backup = await VerifyAsync(freshBackupDb, freshBackup, cuts, budget, ct);
+        var current = await VerifyAsync(db, storage, cuts, budget, ct, requireSignedVolumeCreationProofs);
+        var backup = await VerifyAsync(freshBackupDb, freshBackup, cuts, budget, ct, requireSignedVolumeCreationProofs);
         if (current != backup) return false;
         if (current.Owners != active.VerifiedOwnerSetSha256
             && !await VerifySignedExtensionAsync(db, freshBackupDb, active, cuts, priorPinnedCuts, ct)) return false;
@@ -108,13 +109,13 @@ internal static class V8PostgreSqlWriterAdmission
         AppDbContext freshBackupDb, IStorageProvider freshBackup, IReadOnlyList<V8QuiescedLocalPair.VolumeCut> cuts,
         Guid expectedWriter, Guid expectedRevision, bool allWritersStoppedAndDrainedAndBackupRetained,
         V8PairVerificationBudget budget, CancellationToken ct = default, bool explicitlyQualifyCompatibleS3 = false,
-        IReadOnlyList<V8QuiescedLocalPair.VolumeCut>? priorPinnedCuts = null)
+        IReadOnlyList<V8QuiescedLocalPair.VolumeCut>? priorPinnedCuts = null, bool requireSignedVolumeCreationProofs = false)
     {
         if (!allWritersStoppedAndDrainedAndBackupRetained || expectedWriter == Guid.Empty || expectedRevision == Guid.Empty) return false;
         var active = await ReadDbAsync(db, ct);
         if (active is null || active.WriterId != expectedWriter || active.Revision != expectedRevision) return false;
         return await TryCloseAfterDrainingAsync(new(active, new()), db, storage, freshBackupDb, freshBackup,
-            cuts, true, budget, ct, explicitlyQualifyCompatibleS3, priorPinnedCuts);
+            cuts, true, budget, ct, explicitlyQualifyCompatibleS3, priorPinnedCuts, requireSignedVolumeCreationProofs);
     }
 
     internal static async Task<(State State, bool Matches)?> InspectStoppedAsync(AppDbContext db, IStorageProvider storage, CancellationToken ct)
@@ -184,7 +185,7 @@ internal static class V8PostgreSqlWriterAdmission
     }
 
     internal static async Task<V8QuiescedLocalPair.VolumeCut[]> ReadCurrentPinnedCutsAsync(AppDbContext db,
-        IReadOnlyList<V8QuiescedLocalPair.VolumeCut> suppliedPins, CancellationToken ct = default, bool allowSignedExtensions = false)
+        IReadOnlyList<V8QuiescedLocalPair.VolumeCut> suppliedPins, CancellationToken ct = default, bool allowSignedExtensions = false, bool requireSignedVolumeCreationProofs = false)
     {
         var pins = Freeze(suppliedPins);
         if (!db.Database.IsNpgsql()) throw new InvalidOperationException("PostgreSQL required.");
@@ -213,11 +214,18 @@ internal static class V8PostgreSqlWriterAdmission
                 throw new InvalidDataException("An extra V8 volume lacks a verified signed creation proof.");
             derived.Add(new(new(row.DeploymentId, row.VolumeId, 1, revision), ownerPin));
         }
+        if (requireSignedVolumeCreationProofs)
+        {
+            var bootstrap = new V8VolumeBootstrap(db);
+            foreach (var cut in derived)
+                if (!await bootstrap.VerifyCreationProofAsync(cut.Expected.DeploymentId, cut.Expected.VolumeId, cut.IndependentlyPinnedOwner, ct))
+                    throw new InvalidDataException("A pinned V8 volume lacks a verified signed creation proof.");
+        }
         return Freeze(derived);
     }
 
     private static async Task<Cut> VerifyAsync(AppDbContext db, IStorageProvider storage,
-        V8QuiescedLocalPair.VolumeCut[] cuts, V8PairVerificationBudget budget, CancellationToken ct)
+        V8QuiescedLocalPair.VolumeCut[] cuts, V8PairVerificationBudget budget, CancellationToken ct, bool requireSignedVolumeCreationProofs)
     {
         if (!(await db.Database.GetAppliedMigrationsAsync(ct)).SequenceEqual(db.Database.GetMigrations()))
             throw new InvalidDataException("Current PostgreSQL V8 schema required.");
@@ -227,7 +235,7 @@ internal static class V8PostgreSqlWriterAdmission
             && v.VolumeId == c.Expected.VolumeId && v.KeyEpoch == c.Expected.KeyEpoch && v.CatalogRevision == c.Expected.CatalogRevision
             && v.OwnerId == c.IndependentlyPinnedOwner.UserId && v.ProtocolVersion == 8 && !v.IsRetired)))
             throw new InvalidDataException("The cuts do not exactly cover all active PostgreSQL V8 authorities.");
-        _ = await V8StoppedControlPlaneVerifier.VerifyAsync(db, cuts, budget.PerVerificationTimeout, ct);
+        _ = await V8StoppedControlPlaneVerifier.VerifyAsync(db, cuts, budget.PerVerificationTimeout, ct, requireSignedVolumeCreationProofs);
         var reports = new List<V8QuiescedLocalPair.VolumeReport>();
         long bytes = 0;
         foreach (var cut in cuts)

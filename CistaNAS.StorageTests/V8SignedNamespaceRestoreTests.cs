@@ -868,6 +868,11 @@ public sealed partial class V8SignedNamespaceRestoreTests
                             invalid.Signature[0] ^= 1; proofRow.Proof = JsonSerializer.SerializeToUtf8Bytes(invalid);
                             await proofDb.SaveChangesAsync();
                             await Assert.ThrowsAsync<InvalidDataException>(() => V8StoppedControlPlaneVerifier.VerifyAsync(proofDb, [first, second], TimeSpan.FromMinutes(1)));
+                            // Removing the corrupted row must not turn a signed-only volume into an unsigned one.
+                            proofDb.Remove(proofRow); await proofDb.SaveChangesAsync();
+                            Assert.Equal(verifiedControls, await V8StoppedControlPlaneVerifier.VerifyAsync(proofDb, [first, second], TimeSpan.FromMinutes(1)));
+                            await Assert.ThrowsAsync<InvalidDataException>(() => V8StoppedControlPlaneVerifier.VerifyAsync(proofDb, [first, second], TimeSpan.FromMinutes(1), requireSignedVolumeCreationProofs: true));
+                            await Assert.ThrowsAsync<InvalidDataException>(() => V8PostgreSqlWriterAdmission.ReadCurrentPinnedCutsAsync(proofDb, [first, second], requireSignedVolumeCreationProofs: true));
                         }
                         Assert.Equal(verifiedControls, await V8StoppedControlPlaneVerifier.VerifyAsync(recoveredDb, [first, second], TimeSpan.FromMinutes(1)));
                         Console.WriteLine("V8_PG_SIGNED_VOLUME_CREATION ATOMIC_PROOF EXACT_REPLAY UNSIGNED_REPLAY_REFUSED INDEPENDENT_RESTORE TAMPER_REFUSED");
@@ -989,7 +994,14 @@ public sealed partial class V8SignedNamespaceRestoreTests
                             ownerId = c.IndependentlyPinnedOwner.UserId, ownerFingerprint = c.IndependentlyPinnedOwner.Fingerprint,
                         })));
                         await RunPgOperatorAsync(V8PostgreSqlWriterOperatorCommand.Prepare, recoveredDb, captured, 3, false);
+                        var absentProof = await writerDb.Set<V8OwnerVolumeCreationProofRecord>().SingleAsync(p => p.VolumeId == volume);
+                        writerDb.Remove(absentProof); await writerDb.SaveChangesAsync();
+                        await RunPgOperatorAsync(V8PostgreSqlWriterOperatorCommand.Prepare, recoveredDb, captured, 3, true);
+                        Assert.Empty(await writerDb.Set<V8LocalWriterAdmissionRecord>().AsNoTracking().ToArrayAsync());
+                        Assert.Null(await V8WriterStorageAdmission.ReadAsync(writerObjects, default));
+                        writerDb.Add(absentProof); await writerDb.SaveChangesAsync(); writerDb.ChangeTracker.Clear();
                         await RunPgOperatorAsync(V8PostgreSqlWriterOperatorCommand.Prepare, recoveredDb, captured, 0, true);
+                        Console.WriteLine("V8_PG_STRICT_SIGNED_PROOF_SET MISSING_PROOF_REFUSED_NO_DB_OR_STORE_CLAIM");
                         await RunPgOperatorAsync(V8PostgreSqlWriterOperatorCommand.Inspect, recoveredDb, captured, 0, true);
                         await V8OrdinaryWriterAdmissionGuard.RequireUnmarkedStorageAsync(objects, default);
                         await V8OrdinaryWriterAdmissionGuard.RefusePostgreSqlClaimAsync(recoveredDb, default);
@@ -1471,6 +1483,8 @@ public sealed partial class V8SignedNamespaceRestoreTests
                                     && dynamicClient.CanUsePasswordVault && dynamicClient.IsVerifiedNormalWriterSession && dynamicClient.IsNormalControlPlaneReadOnly);
                                 Assert.True(await dynamicClient.IsOwnerVolumeManagementAvailableAsync(dynamicIdentity, dynamicStop));
                                 var dynamicOwner = dynamicClient.BindOwnerVolumes(dynamicIdentity, deployment, pin);
+                                Assert.True(dynamicClient.RequiresSignedOwnerVolumeProof);
+                                Assert.NotNull(await dynamicClient.ReadOwnOwnerVolumeAsync(dynamicOwner, volume, dynamicStop));
                                 var dynamicDraft = dynamicClient.PrepareSignedOwnerVolume(dynamicOwner, dynamicVolumeId, stockVolumePassword, phrase);
                                 string signedRoute = "/api/v8/owner/volumes/" + dynamicVolumeId.ToString("D") + "/signed-creation";
                                 string unpinnedToken = await DynamicLogin(newRecipient, newRecipientLogin);
@@ -1528,6 +1542,13 @@ public sealed partial class V8SignedNamespaceRestoreTests
                                 var differentDraft = dynamicClient.PrepareSignedOwnerVolume(dynamicOwner, dynamicVolumeId, stockVolumePassword, phrase);
                                 Assert.Equal(V8OwnerVolumeCreation.Conflict, await dynamicClient.CreateSignedOwnerVolumeAsync(dynamicOwner, differentDraft, dynamicStop));
                                 var dynamicVolume = await dynamicClient.ConfirmCreatedSignedOwnerVolumeAsync(dynamicOwner, dynamicDraft, dynamicStop);
+                                string independentToken = await DynamicLogin(owner, stockLoginPassword);
+                                using var independentClient = new CistaNasV8SigningIdentityClient(origin, independentToken, DynamicTrust());
+                                var independentIdentity = Assert.IsType<V8OwnSigningIdentity>(await independentClient.GetOwnAsync(dynamicStop));
+                                var independentScope = independentClient.BindOwnerVolumes(independentIdentity, deployment, pin);
+                                var independentVolume = Assert.IsType<V8OwnOwnerVolume>(await independentClient.ReadOwnOwnerVolumeAsync(independentScope, dynamicVolumeId, dynamicStop));
+                                Assert.Equal(V8OwnerVolumeCreationVerification.WrapDigest(dynamicVolume.PasswordWrap), V8OwnerVolumeCreationVerification.WrapDigest(independentVolume.PasswordWrap));
+                                Console.WriteLine("V8_PG_STRICT_SIGNED_NORMAL SECOND_LOGIN_SERVER_PROOF_VERIFIED");
                                 Assert.Contains(dynamicVolumeId, Assert.IsType<V8OwnerVolumePage>(await dynamicClient.ListOwnerVolumesAsync(dynamicOwner, ct: dynamicStop)).VolumeIds);
                                 using var dynamicUnlocked = V8OwnerPasswordBootstrap.Open(dynamicVolume.Scope, dynamicVolume.PasswordWrap, stockVolumePassword);
                                 byte[] dynamicKey = dynamicUnlocked.Borrow().ToArray();
@@ -1715,6 +1736,7 @@ public sealed partial class V8SignedNamespaceRestoreTests
                         {
                             var config = StockPgConfiguration();
                             config.Environment["CistaNas__V8__NormalPostgreSqlWriteServing__DynamicSignedVolumeCreationEnabled"] = "true";
+                            config.Environment["CistaNas__V8__NormalPostgreSqlWriteServing__RequireSignedVolumeCreationProofs"] = "true";
 #if CISTANAS_PG_BROWSER_QA
                             // Same stock-build web root as the independently qualified SQLite browser fixture.
                             // The source build's bin directory contains the server DLL, not the WASM index/assets.
@@ -1765,6 +1787,7 @@ public sealed partial class V8SignedNamespaceRestoreTests
                             spec.Environment["CistaNas__Database__Provider"] = "postgresql";
                             spec.Environment["CistaNas__Database__ConnectionString"] = writerDb.Database.GetConnectionString()!;
                             spec.Environment["CISTANAS_V8_RETAINED_PG_CONNECTION"] = retainedDb.Database.GetConnectionString()!;
+                            spec.Environment["CistaNas__V8__NormalPostgreSqlWriteServing__RequireSignedVolumeCreationProofs"] = "true";
                             spec.Environment["CistaNas__Storage__Provider"] = "s3";
                             spec.Environment["CistaNas__Storage__BucketOrContainer"] = "paired-multi-fixture";
                             spec.Environment["CistaNas__Storage__RegionOrConnectionString"] = "us-east-1";
