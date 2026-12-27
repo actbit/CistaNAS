@@ -147,6 +147,12 @@ jobs:
           if (-not (Select-String -Path artifacts/test-results/windows.trx -SimpleMatch 'V8_SEQ_WRITER_DRAIN_ACTIVE_PROVIDER WAITED OLD_VISIBLE NEW_BEGIN=503 FINAL_COMMITTED')) {
             throw 'Stopped sequential provider-drain fixture did not execute.'
           }
+          if (-not (Select-String -Path artifacts/test-results/windows.trx -SimpleMatch 'V8_NAMESPACE_EXPANDED_128 OWNER_RECEIVER_FULL_NAMES SHA_EQUAL OLD_512K_EXCEEDED 129_REFUSED EXACT_REPLAY')) {
+            throw 'Missing expanded namespace HTTPS proof'
+          }
+          if (-not (Select-String -Path artifacts/test-results/windows.trx -SimpleMatch 'V8_NAMESPACE_EXPANDED_128_DOKAN_CALLBACK_ROOT_ALL_NAMES')) {
+            throw 'Missing expanded namespace Dokan projection proof'
+          }
           if (-not (Select-String -Path artifacts/test-results/windows.trx -SimpleMatch 'V8_DIRECTORY_LEGACY_SIGNED_IMMUTABLE_READ_MUTATION_DENIED')) {
             throw 'Legacy signed immutable directory read regression did not execute.'
           }
@@ -965,6 +971,7 @@ jobs:
           grep -F 'V8_SEQ_COMPACT_FINAL_RECONSTRUCTED EXACT_REPLAY MISMATCH_DENIED LEGACY_DIGEST_UNCHANGED' artifacts/test-results/storage.trx
           grep -F 'V8_SEQ_COMPACT_FINAL_RECONSTRUCTED EXACT_REPLAY MISMATCH_DENIED LEGACY_DIGEST_UNCHANGED' artifacts/test-results/sequential-pg.trx
           grep -F 'V8_LOCAL_WRITER_MIGRATION_DOWNGRADE_GUARD SQLITE' artifacts/test-results/storage.trx
+          grep -F 'V8_NAMESPACE_EXPANDED_128_INDEPENDENT_SQLITE_RESTORE EXACT_NAMES_AND_FULL_SHA' artifacts/test-results/storage.trx
           grep -F 'V8_SIGNED_VOLUME_MIGRATION_DOWNGRADE_GUARD SQLITE' artifacts/test-results/storage.trx
           grep -F 'V8_LOCAL_WRITER_MIGRATION_DOWNGRADE_GUARD PG' artifacts/test-results/sequential-pg.trx
           grep -F 'V8_SIGNED_VOLUME_MIGRATION_DOWNGRADE_GUARD PG' artifacts/test-results/sequential-pg.trx

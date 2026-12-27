@@ -268,7 +268,9 @@ internal sealed class V8FileDescriptorStore(AppDbContext db)
         }
         else
         {
-            if (expectedGeneration != 0) return V8DescriptorWriteResult.Conflict;
+            if (expectedGeneration != 0 || await db.Set<V8FileDescriptorRecord>().AsNoTracking().CountAsync(f =>
+                f.DeploymentId == scope.DeploymentId && f.VolumeId == scope.VolumeId, ct) >= V8PairedSnapshotVerifier.MaxFiles)
+                return V8DescriptorWriteResult.Conflict;
             if (manifest is null)
                 await db.Database.ExecuteSqlInterpolatedAsync($"""
                     INSERT INTO "V8FileDescriptors"
@@ -298,7 +300,7 @@ internal sealed class V8FileDescriptorStore(AppDbContext db)
         if (namespaceRecord is not null && await V8AtomicNamedCreate.InsertAsync(db, namespaceRecord, ct) != 1)
             return V8DescriptorWriteResult.Conflict;
 
-        if (await current.Where(v => v.CatalogRevision < long.MaxValue)
+        if (await current.Where(v => v.CatalogRevision < V8PairedSnapshotVerifier.MaxReceipts)
             .ExecuteUpdateAsync(u => u.SetProperty(v => v.CatalogRevision, v => v.CatalogRevision + 1), ct) != 1)
             return V8DescriptorWriteResult.Conflict;
         if (intent is not null && admitted is not null)

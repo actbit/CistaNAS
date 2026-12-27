@@ -16,8 +16,10 @@ public sealed record V8VerifiedNamespace(long CatalogRevision, IReadOnlyList<V8V
 /// the snapshot revision nor its completeness is signed; it is not standalone rollback protection.</summary>
 public static class V8NamespaceProjection
 {
-    public const int MaxEntries = 32;
-    public const int MaxResponseBytes = 512 * 1024;
+    // Bounded full projection; all names and proofs still verify before any path is exposed.
+    // 128 entries can include two name signatures plus a file signature and 4 KiB metadata each.
+    public const int MaxEntries = 128;
+    public const int MaxResponseBytes = 4 * 1024 * 1024;
     public const int MaxDepth = 16;
     private const int MaxPathBytes = 1024;
 

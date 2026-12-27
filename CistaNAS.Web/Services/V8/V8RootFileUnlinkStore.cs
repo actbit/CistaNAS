@@ -109,8 +109,7 @@ internal sealed class V8RootFileUnlinkStore(AppDbContext db)
 
         var catalog = files.OwnedCatalog(deployment, volume, owner).Where(r => r.KeyEpoch == epoch);
         long? revision = await catalog.Select(v => v.CatalogRevision).SingleOrDefaultAsync(ct);
-        if (revision is null || revision.Value < proof.ObservedContentGeneration || revision.Value == long.MaxValue
-            || general && revision.Value >= V8FileNameHistory.MaxReceipts)
+        if (revision is null || revision.Value < proof.ObservedContentGeneration || revision.Value >= V8PairedSnapshotVerifier.MaxReceipts)
             return V8DescriptorWriteResult.Conflict;
         var history = await V8FileNameHistory.ReadAsync(db, deployment, volume, m.NodeId, ct);
         if (history.Any(r => r.OperationId == proof.OperationId)) return V8DescriptorWriteResult.Conflict;

@@ -374,7 +374,7 @@ internal sealed partial class V8DeltaCommittedStore(AppDbContext db, IStoragePro
             || await Admissions(file).Where(r => r.SaveId == intent.SaveId && !r.Committed)
                 .ExecuteUpdateAsync(u => u.SetProperty(r => r.Committed, true), ct) != 1
             || await descriptors.OwnedCatalog(file.DeploymentId, file.VolumeId, Owner)
-                .Where(r => r.KeyEpoch == file.KeyEpoch && r.CatalogRevision < long.MaxValue)
+                .Where(r => r.KeyEpoch == file.KeyEpoch && r.CatalogRevision < V8PairedSnapshotVerifier.MaxReceipts)
                 .ExecuteUpdateAsync(u => u.SetProperty(r => r.CatalogRevision, r => r.CatalogRevision + 1), ct) != 1)
             throw new InvalidDataException("The exact differential publication was not applied.");
         // Candidate rows remain charged. Mark them terminal in the same

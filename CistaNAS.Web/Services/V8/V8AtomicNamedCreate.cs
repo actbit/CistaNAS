@@ -100,7 +100,11 @@ internal static class V8AtomicNamedCreate
             return V8DescriptorWriteResult.Conflict;
         if (await names.AnyAsync(n => n.NodeId == m.NodeId || n.FileId == m.FileId
             || n.ParentCollisionKey == collisionParent && n.NameLookupToken == record.NameLookupToken, ct)
-            || await names.CountAsync(ct) >= V8NamespaceProjection.MaxEntries)
+            || await names.CountAsync(ct) >= V8NamespaceProjection.MaxEntries
+            // A deleted name still retains its descriptor and ciphertext. Do not let the
+            // next file make a previously valid stopped backup impossible to verify.
+            || await db.Set<V8FileDescriptorRecord>().AsNoTracking().CountAsync(f =>
+                f.DeploymentId == m.DeploymentId && f.VolumeId == m.VolumeId, ct) >= V8PairedSnapshotVerifier.MaxFiles)
             return V8DescriptorWriteResult.Conflict;
         return V8DescriptorWriteResult.Written;
     }
