@@ -22,6 +22,12 @@ using Microsoft.Extensions.DependencyInjection.Extensions;
 using Microsoft.Extensions.Hosting;
 using Microsoft.IdentityModel.Tokens;
 
+if (args.Any(V8PostgreSqlWriterOperatorCommand.IsCommand))
+{
+    Environment.ExitCode = await V8PostgreSqlWriterOperatorCommand.RunAsync(args);
+    return;
+}
+
 if (args.Any(V8LocalWriterOperatorCommand.IsCommand))
 {
     Environment.ExitCode = await V8LocalWriterOperatorCommand.RunAsync(args);

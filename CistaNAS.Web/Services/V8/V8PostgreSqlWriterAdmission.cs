@@ -22,7 +22,8 @@ internal static class V8PostgreSqlWriterAdmission
 
     internal static async Task PrepareStoppedAsync(AppDbContext retainedDb, IStorageProvider retained,
         AppDbContext candidateDb, IStorageProvider candidate, IReadOnlyList<V8QuiescedLocalPair.VolumeCut> suppliedCuts,
-        bool allWritersStoppedAndSourceRetained, V8PairVerificationBudget budget, CancellationToken ct = default)
+        bool allWritersStoppedAndSourceRetained, V8PairVerificationBudget budget, CancellationToken ct = default,
+        bool explicitlyQualifyCompatibleS3 = false)
     {
         if (!allWritersStoppedAndSourceRetained) throw new InvalidOperationException("External stop and retained independent pair required.");
         var cuts = Freeze(suppliedCuts);
@@ -34,7 +35,7 @@ internal static class V8PostgreSqlWriterAdmission
         var sourceCut = await VerifyAsync(retainedDb, retained, cuts, budget, ct);
         var candidateCut = await VerifyAsync(candidateDb, candidate, cuts, budget, ct);
         if (sourceCut != candidateCut) throw new InvalidDataException("The independent PostgreSQL V8 cuts differ.");
-        await V8WriterStorageAdmission.QualifyAsync(candidate, ct);
+        await QualifyAsync(candidate, explicitlyQualifyCompatibleS3, ct);
         var closed = new State(cuts[0].Expected.DeploymentId, identity, candidateCut.Owners, candidateCut.Digest, null, Guid.NewGuid());
         candidateDb.Set<V8LocalWriterAdmissionRecord>().Add(new()
         {
@@ -50,7 +51,7 @@ internal static class V8PostgreSqlWriterAdmission
 
     internal static async Task<Claim?> TryAcquireStoppedAsync(AppDbContext db, IStorageProvider storage,
         IReadOnlyList<V8QuiescedLocalPair.VolumeCut> suppliedCuts, bool allPreviousWritersStopped,
-        V8PairVerificationBudget budget, CancellationToken ct = default)
+        V8PairVerificationBudget budget, CancellationToken ct = default, bool explicitlyQualifyCompatibleS3 = false)
     {
         if (!allPreviousWritersStopped) return null;
         var cuts = Freeze(suppliedCuts);
@@ -60,7 +61,7 @@ internal static class V8PostgreSqlWriterAdmission
             || state.StorageIdentitySha256 != identity || !await BothAsync(db, storage, state, ct)) return null;
         var verified = await VerifyAsync(db, storage, cuts, budget, ct);
         if (verified.Owners != state.VerifiedOwnerSetSha256 || verified.Digest != state.VerifiedCutSha256) return null;
-        await V8WriterStorageAdmission.QualifyAsync(storage, ct);
+        await QualifyAsync(storage, explicitlyQualifyCompatibleS3, ct);
         var active = state with { WriterId = Guid.NewGuid(), Revision = Guid.NewGuid() };
         if (!await ChangeDbAsync(db, state, active, ct)) return null;
         // A DB CAS win is durable even when the following provider response is
@@ -72,7 +73,8 @@ internal static class V8PostgreSqlWriterAdmission
 
     internal static async Task<bool> TryCloseAfterDrainingAsync(Claim claim, AppDbContext db, IStorageProvider storage,
         AppDbContext freshBackupDb, IStorageProvider freshBackup, IReadOnlyList<V8QuiescedLocalPair.VolumeCut> suppliedCuts,
-        bool allWritersStoppedAndBackupRetained, V8PairVerificationBudget budget, CancellationToken ct = default)
+        bool allWritersStoppedAndBackupRetained, V8PairVerificationBudget budget, CancellationToken ct = default,
+        bool explicitlyQualifyCompatibleS3 = false)
     {
         ArgumentNullException.ThrowIfNull(claim);
         await claim.Drain.StopAndDrainAsync(ct);
@@ -89,11 +91,41 @@ internal static class V8PostgreSqlWriterAdmission
         var current = await VerifyAsync(db, storage, cuts, budget, ct);
         var backup = await VerifyAsync(freshBackupDb, freshBackup, cuts, budget, ct);
         if (current != backup || current.Owners != active.VerifiedOwnerSetSha256) return false;
-        await V8WriterStorageAdmission.QualifyAsync(storage, ct);
+        await QualifyAsync(storage, explicitlyQualifyCompatibleS3, ct);
         var closed = active with { WriterId = null, Revision = Guid.NewGuid(), VerifiedCutSha256 = current.Digest };
         if (!await ChangeDbAsync(db, active, closed, ct)) return false;
         return await V8WriterStorageAdmission.CompareExchangeAsync(storage, Encode(active), Encode(closed), ct)
             && await BothAsync(db, storage, closed, ct);
+    }
+
+    // Offline closure is only permitted after the trusted operator has stopped
+    // the actual host and drained its provider requests. A new in-process drain
+    // cannot prove that external fact; the explicit assertion and fresh
+    // independent exact ACTIVE dump are mandatory. No crash auto-recovery.
+    internal static async Task<bool> TryCloseExternallyStoppedAsync(AppDbContext db, IStorageProvider storage,
+        AppDbContext freshBackupDb, IStorageProvider freshBackup, IReadOnlyList<V8QuiescedLocalPair.VolumeCut> cuts,
+        Guid expectedWriter, Guid expectedRevision, bool allWritersStoppedAndDrainedAndBackupRetained,
+        V8PairVerificationBudget budget, CancellationToken ct = default, bool explicitlyQualifyCompatibleS3 = false)
+    {
+        if (!allWritersStoppedAndDrainedAndBackupRetained || expectedWriter == Guid.Empty || expectedRevision == Guid.Empty) return false;
+        var active = await ReadDbAsync(db, ct);
+        if (active is null || active.WriterId != expectedWriter || active.Revision != expectedRevision) return false;
+        return await TryCloseAfterDrainingAsync(new(active, new()), db, storage, freshBackupDb, freshBackup,
+            cuts, true, budget, ct, explicitlyQualifyCompatibleS3);
+    }
+
+    internal static async Task<(State State, bool Matches)?> InspectStoppedAsync(AppDbContext db, IStorageProvider storage, CancellationToken ct)
+    {
+        var state = await ReadDbAsync(db, ct);
+        if (state is null) return null;
+        return (state, await MatchesAsync(db, storage, state, ct));
+    }
+
+    private static async Task QualifyAsync(IStorageProvider storage, bool explicitlyQualifyCompatibleS3, CancellationToken ct)
+    {
+        if (!V8WriterStorageAdmission.IsSupported(storage) && explicitlyQualifyCompatibleS3 && storage is S3StorageProvider compatible)
+            await compatible.QualifyCompatibleV8ImmutableWriterAsync(true, ct);
+        await V8WriterStorageAdmission.QualifyAsync(storage, ct);
     }
 
     internal static async Task<bool> MatchesAsync(AppDbContext db, IStorageProvider storage, State expected, CancellationToken ct = default)

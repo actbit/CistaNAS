@@ -1,0 +1,137 @@
+using System.Globalization;
+using System.Text.Json;
+using CistaNAS.Web.Configuration;
+using CistaNAS.Web.Identity;
+using CistaNAS.Web.Storage;
+using Microsoft.EntityFrameworkCore;
+using Npgsql;
+
+namespace CistaNAS.Web.Services.V8;
+
+/// <summary>Offline PG/S3 admission operator. Never starts an HTTP host, migrates a
+/// DB, runs pg_restore, stops processes, removes a marker, or deletes retained data.
+/// Credentials come from environment/configured AWS credential chain, not arguments.
+/// Independent restoration and stopped/drained provider I/O are operator assertions.</summary>
+internal static class V8PostgreSqlWriterOperatorCommand
+{
+    internal const string Prepare = "--v8-prepare-stopped-postgresql-writer";
+    internal const string Inspect = "--v8-inspect-stopped-postgresql-writer";
+    internal const string Close = "--v8-close-stopped-postgresql-writer";
+    private const string Stop = "--confirm-all-writers-stopped-and-drained";
+    private const string Retain = "--confirm-source-retained", Restored = "--confirm-retained-db-restored-from-dump";
+    private const string Compatible = "--qualify-compatible-s3";
+    private const string Bytes = "--max-ciphertext-bytes", Seconds = "--verification-timeout-seconds";
+    private const string WriterId = "--expected-writer-id", Revision = "--expected-revision";
+    private const string Pair = "--retained-pair", Cuts = "--cuts-json";
+    internal static bool IsCommand(string arg) => arg is Prepare or Inspect or Close;
+
+    internal static async Task<int> RunAsync(string[] args)
+    {
+        if (args.Length == 0 || !IsCommand(args[0])) return Refuse("InvalidArguments", 2);
+        string action = args[0];
+        string[] required = action == Inspect ? [] : action == Prepare ? [Pair, Cuts] : [Pair, Cuts, WriterId, Revision];
+        if (args is [_, "--help"])
+        {
+            Console.WriteLine($"{action} {string.Join(" ", required.Select(f => f + " <value>"))} {Stop}" +
+                (action == Inspect ? "" : $" {Retain} {Restored} [{Compatible}] [{Bytes} <bytes> {Seconds} <seconds>]"));
+            Console.WriteLine("Configure target CistaNas__Database__Provider=postgresql, CistaNas__Database__ConnectionString and CistaNas__Storage__Provider=s3, BucketOrContainer, PathPrefix, RegionOrConnectionString, EndpointOverride, EnableImmutableCreate. Use AWS credential chain. Retained connection: CISTANAS_V8_RETAINED_PG_CONNECTION. Never pass credentials on the command line.");
+            return 0;
+        }
+        var fields = new Dictionary<string, string>(StringComparer.Ordinal);
+        var flags = new HashSet<string>(StringComparer.Ordinal);
+        for (int i = 1; i < args.Length; i++)
+        {
+            string key = args[i];
+            if (key == Stop || action != Inspect && (key is Retain or Restored or Compatible))
+            { if (!flags.Add(key)) return Refuse("InvalidArguments", 2); continue; }
+            if ((!required.Contains(key, StringComparer.Ordinal) && !(action != Inspect && (key is Bytes or Seconds)))
+                || ++i >= args.Length || string.IsNullOrWhiteSpace(args[i]) || args[i].StartsWith("--", StringComparison.Ordinal)
+                || !fields.TryAdd(key, args[i])) return Refuse("InvalidArguments", 2);
+        }
+        if (!flags.Contains(Stop) || action != Inspect && (!flags.Contains(Retain) || !flags.Contains(Restored)))
+            return Refuse("OperatorStopDrainRetentionOrRestoreNotConfirmed", 3);
+        if (required.Any(k => !fields.ContainsKey(k)) || required.Where(k => k is Pair or Cuts).Any(k => !Path.IsPathFullyQualified(fields[k])))
+            return Refuse("InvalidArguments", 2);
+        Guid writer = Guid.Empty, revision = Guid.Empty;
+        if (action == Close && (!Guid.TryParseExact(fields[WriterId], "D", out writer) || writer == Guid.Empty
+            || !Guid.TryParseExact(fields[Revision], "D", out revision) || revision == Guid.Empty)) return Refuse("InvalidArguments", 2);
+        var budget = V8PairVerificationBudget.Default;
+        if (fields.ContainsKey(Bytes) || fields.ContainsKey(Seconds))
+        {
+            if (!fields.TryGetValue(Bytes, out string? max) || !fields.TryGetValue(Seconds, out string? seconds)
+                || !long.TryParse(max, NumberStyles.None, CultureInfo.InvariantCulture, out long bytes)
+                || !int.TryParse(seconds, NumberStyles.None, CultureInfo.InvariantCulture, out int limit)
+                || bytes <= 0 || bytes > (1L << 40) || limit is < 1 or > 86400) return Refuse("InvalidArguments", 2);
+            budget = new(bytes, TimeSpan.FromSeconds(limit));
+        }
+        using var cancel = new CancellationTokenSource();
+        ConsoleCancelEventHandler handler = (_, e) => { e.Cancel = true; cancel.Cancel(); };
+        Console.CancelKeyPress += handler;
+        try
+        {
+            // Environment only: do not implicitly consume a different appsettings
+            // profile or migrate a database while resolving its connection.
+            var options = new ConfigurationBuilder().AddEnvironmentVariables().Build().GetSection("CistaNas").Get<CistaNasOptions>()
+                ?? throw new InvalidDataException("Explicit target configuration required.");
+            var storage = options.Storage;
+            if (!string.Equals(options.Database.Provider, "postgresql", StringComparison.OrdinalIgnoreCase)
+                || !string.Equals(storage.Provider, "s3", StringComparison.OrdinalIgnoreCase)
+                || string.IsNullOrWhiteSpace(storage.BucketOrContainer) || string.IsNullOrWhiteSpace(storage.PathPrefix)
+                || storage.PathPrefix.Trim('/').Length == 0 || storage.PathPrefix != storage.PathPrefix.Trim()
+                || action != Inspect && (!storage.EnableImmutableCreate || !storage.S3ConditionalRequests.PutIfNoneMatch || !storage.S3ConditionalRequests.PutIfMatch)
+                || action != Inspect && (!string.IsNullOrEmpty(storage.EndpointOverride) != flags.Contains(Compatible)))
+                return Refuse("ExplicitQualifiedPostgreSqlS3ConfigurationRequired", 2);
+            if (storage.EndpointOverride is { Length: > 0 } endpoint && (!Uri.TryCreate(endpoint, UriKind.Absolute, out var parsed)
+                || parsed.Scheme is not ("https" or "http") || parsed.UserInfo.Length != 0 || parsed.Query.Length != 0 || parsed.Fragment.Length != 0))
+                return Refuse("InvalidEndpoint", 2);
+            await using var db = Open(options.Database.ConnectionString);
+            await using var candidate = new S3StorageProvider(storage.BucketOrContainer!, storage.RegionOrConnectionString ?? "us-east-1",
+                storage.EndpointOverride, storage.PathPrefix, storage.S3ConditionalRequests, storage.EnableImmutableCreate);
+            if (action == Inspect)
+            {
+                var read = await V8PostgreSqlWriterAdmission.InspectStoppedAsync(db, candidate, cancel.Token);
+                if (read is null) return Refuse("NoWriterAdmission", 3);
+                Console.WriteLine(JsonSerializer.Serialize(new { deploymentId = read.Value.State.DeploymentId,
+                    writerId = read.Value.State.WriterId, revision = read.Value.State.Revision, storageMatches = read.Value.Matches }));
+                return read.Value.Matches ? 0 : 3;
+            }
+            var cuts = await V8StoppedBackupPairCommand.ReadCutsAsync(fields[Cuts], cancel.Token);
+            if (cuts is null) return Refuse("InvalidCuts", 2);
+            string pair = V8NormalReadAdmission.RequireDirectory(fields[Pair]);
+            string dump = Path.Combine(pair, V8QuiescedPostgreSqlPair.DumpFile);
+            V8NormalReadAdmission.RejectLink(dump);
+            if (!File.Exists(dump) || new FileInfo(dump).Length is < 5 or > (256L * 1024 * 1024)) return Refuse("RetainedDumpRequired", 2);
+            await using (var input = File.OpenRead(dump))
+            {
+                byte[] magic = new byte[5]; await input.ReadExactlyAsync(magic, cancel.Token);
+                if (!magic.AsSpan().SequenceEqual("PGDMP"u8)) return Refuse("RetainedDumpRequired", 2);
+            }
+            await using var retainedDb = Open(Environment.GetEnvironmentVariable("CISTANAS_V8_RETAINED_PG_CONNECTION"));
+            var retained = new LocalStorageProvider(V8NormalReadAdmission.RequireDirectory(Path.Combine(pair, V8QuiescedLocalPair.ObjectsDirectory)));
+            if (action == Prepare)
+                await V8PostgreSqlWriterAdmission.PrepareStoppedAsync(retainedDb, retained, db, candidate, cuts, true, budget,
+                    cancel.Token, flags.Contains(Compatible));
+            else if (!await V8PostgreSqlWriterAdmission.TryCloseExternallyStoppedAsync(db, candidate, retainedDb, retained,
+                cuts, writer, revision, true, budget, cancel.Token, flags.Contains(Compatible))) return Refuse("ExactFreshActivePairRequired", 3);
+            Console.WriteLine(JsonSerializer.Serialize(new { prepared = action == Prepare, closed = action == Close,
+                volumes = cuts.Count, ordinaryWriterStarted = false, retainedSourceUnchanged = true }));
+            return 0;
+        }
+        catch (OperationCanceledException) { return Refuse("Cancelled", 3); }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or NpgsqlException or InvalidDataException
+            or InvalidOperationException or ArgumentException or TimeoutException or NotSupportedException or JsonException
+            or DbUpdateException or Amazon.Runtime.AmazonServiceException or Amazon.Runtime.AmazonClientException)
+        { return Refuse("PairUnavailableOrUncertain", 3); }
+        finally { Console.CancelKeyPress -= handler; }
+    }
+
+    private static AppDbContext Open(string? connection)
+    {
+        if (string.IsNullOrWhiteSpace(connection)) throw new InvalidDataException("PostgreSQL connection required.");
+        var parsed = new NpgsqlConnectionStringBuilder(connection) { Pooling = false };
+        if (string.IsNullOrWhiteSpace(parsed.Database) || string.IsNullOrWhiteSpace(parsed.Host)) throw new InvalidDataException("Explicit database and host required.");
+        return new(new DbContextOptionsBuilder<AppDbContext>().UseNpgsql(parsed.ConnectionString,
+            m => m.MigrationsAssembly("CistaNAS.Web.Migrations.PostgreSql")).Options);
+    }
+    private static int Refuse(string reason, int code) { Console.Error.WriteLine(reason); return code; }
+}
