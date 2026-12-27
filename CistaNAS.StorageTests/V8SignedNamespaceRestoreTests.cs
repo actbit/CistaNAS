@@ -615,8 +615,8 @@ public sealed partial class V8SignedNamespaceRestoreTests
                         var service = new V8SignedAttachmentService(identities, slots);
                         foreach (var (id, key) in new[] { (volume, group), (otherVolume, otherGroup) })
                         {
-                            var scope = new V8SlotGroupKeyScope(deployment, slotId, id, owner, 1, 1, V8SlotSignatures.GetPolicyDigest(policy));
-                            var attachment = V8SlotGroupKeyEnvelope.WrapForOwner(key, scope, policy, signedPolicy.Signature,
+                            var fixtureGrantScope = new V8SlotGroupKeyScope(deployment, slotId, id, owner, 1, 1, V8SlotSignatures.GetPolicyDigest(policy));
+                            var attachment = V8SlotGroupKeyEnvelope.WrapForOwner(key, fixtureGrantScope, policy, signedPolicy.Signature,
                                 recipientPin, recipientEnrollment.Card.SigningPublicKey, slotPublic);
                             var signed = new V8SignedOwnerAttachment(attachment, V8CommunicationIdentity.SignAttachment(
                                 phrase, enrollment.Salt, 1, deployment, pin, attachment));
