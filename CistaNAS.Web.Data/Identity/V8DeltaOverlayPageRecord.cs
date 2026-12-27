@@ -36,7 +36,7 @@ public sealed class V8DeltaOverlayPageRecord
             row.ToTable("V8DeltaOverlayPages", table =>
             {
                 table.HasCheckConstraint("CK_V8DeltaOverlayPages_Geometry",
-                    "\"FormatVersion\" = 1 AND \"KeyEpoch\" >= 1 AND \"ExpectedGeneration\" BETWEEN 2 AND 33 AND \"Ordinal\" BETWEEN 0 AND 65535 AND \"CiphertextLength\" = 1048604");
+                    "\"FormatVersion\" = 1 AND \"KeyEpoch\" >= 1 AND \"ExpectedGeneration\" BETWEEN 2 AND 257 AND \"Ordinal\" BETWEEN 0 AND 65535 AND \"CiphertextLength\" = 1048604");
                 table.HasCheckConstraint("CK_V8DeltaOverlayPages_Terminal",
                     """
                     ("AbandonedCatalogRevision" IS NULL AND "AbandonedInventorySha256" IS NULL AND "AbandonedReferenceSetSha256" IS NULL)

@@ -117,7 +117,7 @@ internal sealed class V8NormalLocalWriteServing(V8LocalWriterAdmission.Claim cla
 /// <summary>One immutable server-side policy shared by admission and capacity hints.
 /// Increased limits never credit or delete retained reservations. Stopped
 /// verification still checks every actual object and is independently bounded.</summary>
-internal sealed record V8NormalWriterAdmissionLimits(V8SequentialWriteLimits Sequential, V8InitialOverlayWriteLimits Overlay)
+internal sealed record V8NormalWriterAdmissionLimits(V8SequentialWriteLimits Sequential, V8InitialOverlayWriteLimits Overlay, V8DeltaWriteLimits Delta)
 {
     internal const int DefaultRoots = 4;
     internal const int OverlayCandidates = 16;
@@ -127,7 +127,25 @@ internal sealed record V8NormalWriterAdmissionLimits(V8SequentialWriteLimits Seq
     {
         if (pinnedVolumes is < 1 or > V8QuiescedLocalPair.MaxPairedVolumes)
             throw new InvalidDataException("The exact bounded pinned volume set is required.");
-        var limits = Build(mode.MaxRetainedInitialRoots, mode.MaxInitialFileBytes);
+        bool explicitDelta = mode.MaxRetainedDifferentialSaves != V8DeltaSavePreparation.DefaultRetainedAdmissions
+            || mode.MaxDifferentialChangedChunks != V8DeltaSavePreparation.DefaultChangedChunks
+            || mode.MaxRetainedDifferentialChangedBytes is not null;
+        if (explicitDelta && !mode.RequireSignedVolumeCreationProofs)
+            throw new InvalidDataException("Expanded differential retention requires the strict signed normal writer.");
+        var delta = V8DeltaWriteLimits.Default;
+        if (mode.RequireSignedVolumeCreationProofs)
+        {
+            long maxLength = Math.Max(V8DeltaSavePreparation.MaxLength, mode.MaxInitialFileBytes);
+            if (maxLength > V8DeltaSavePreparation.MaxSupportedLength
+                || mode.MaxRetainedDifferentialSaves is < 1 or > V8DeltaSavePreparation.MaxRetainedAdmissions)
+                throw new InvalidDataException("Invalid differential retention geometry.");
+            int manifestRows = Math.Min(V8DeltaSavePreparation.MaxRetainedManifestRows,
+                checked(V8DeltaSavePreparation.ChunkCount(maxLength) * mode.MaxRetainedDifferentialSaves));
+            delta = new(maxLength, manifestRows, maxChangedChunks: mode.MaxDifferentialChangedChunks,
+                retainedChangedBytes: mode.MaxRetainedDifferentialChangedBytes ?? V8DeltaSavePreparation.DefaultRetainedChangedBytes,
+                retainedAdmissions: mode.MaxRetainedDifferentialSaves);
+        }
+        var limits = Build(mode.MaxRetainedInitialRoots, mode.MaxInitialFileBytes, delta);
         // An increased admission ceiling requires an explicitly configured
         // stopped verification budget covering the planned retained ceilings
         // across all pinned volumes. This is not a guarantee that unrelated
@@ -157,10 +175,10 @@ internal sealed record V8NormalWriterAdmissionLimits(V8SequentialWriteLimits Seq
             throw new ArgumentOutOfRangeException(nameof(maximumVolumes));
         return checked(maximumVolumes * checked(Sequential.MaxRetainedCiphertextBytes
             + Overlay.MaxRetainedBytes + V8AdmissionLimits.Default.RetainedBytes
-            + V8DeltaWriteLimits.Default.RetainedChangedBytes));
+            + Delta.RetainedChangedBytes));
     }
 
-    private static V8NormalWriterAdmissionLimits Build(int roots, long bytes)
+    private static V8NormalWriterAdmissionLimits Build(int roots, long bytes, V8DeltaWriteLimits? delta = null)
     {
         if (roots is < 1 or > V8SequentialWriteLimits.MaxSupportedStreamedInitialRoots
             || bytes is <= 0 or > V8SequentialSavePreparation.MaxSupportedPlainLength)
@@ -170,6 +188,6 @@ internal sealed record V8NormalWriterAdmissionLimits(V8SequentialWriteLimits Seq
         if (sequential > V8SequentialWriteLimits.MaxSupportedRetainedCiphertextBytes)
             throw new InvalidDataException("The combined retained initial-file ceiling exceeds supported geometry.");
         return new(new(bytes, sequential, maxStreamedInitialRoots: roots),
-            new(bytes, OverlayCandidates, checked(roots * V8InitialOverlayWriteLimits.Charge(bytes, OverlayCandidates)), maxDrafts: roots));
+            new(bytes, OverlayCandidates, checked(roots * V8InitialOverlayWriteLimits.Charge(bytes, OverlayCandidates)), maxDrafts: roots), delta ?? V8DeltaWriteLimits.Default);
     }
 }

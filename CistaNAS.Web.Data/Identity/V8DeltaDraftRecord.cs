@@ -33,7 +33,7 @@ public sealed class V8DeltaDraftRecord
             row.ToTable("V8DeltaDrafts", table =>
             {
                 table.HasCheckConstraint("CK_V8DeltaDrafts_V1",
-                    "\"FormatVersion\" = 1 AND \"KeyEpoch\" >= 1 AND \"ExpectedGeneration\" BETWEEN 2 AND 33");
+                    "\"FormatVersion\" = 1 AND \"KeyEpoch\" >= 1 AND \"ExpectedGeneration\" BETWEEN 2 AND 257");
                 table.HasCheckConstraint("CK_V8DeltaDrafts_Bounds",
                     "\"PlaintextLength\" BETWEEN 0 AND 68719476736 AND \"ChunkBytes\" = 1048576 AND \"ReservedCiphertextBytes\" BETWEEN 0 AND 134221328");
                 table.HasCheckConstraint("CK_V8DeltaDrafts_Terminal",
@@ -62,7 +62,7 @@ public sealed class V8DeltaDraftRecord
             row.ToTable("V8DeltaDraftChunks", table =>
             {
                 table.HasCheckConstraint("CK_V8DeltaDraftChunks_Bounds",
-                    "\"Ordinal\" BETWEEN 0 AND 65535 AND \"Revision\" BETWEEN 0 AND 32 AND \"CiphertextLength\" BETWEEN 28 AND 1048620");
+                    "\"Ordinal\" BETWEEN 0 AND 65535 AND \"Revision\" BETWEEN 0 AND 256 AND \"CiphertextLength\" BETWEEN 28 AND 1048620");
                 table.HasCheckConstraint("CK_V8DeltaDraftChunks_Declaration",
                     "\"CiphertextSha256\" IS NULL OR length(\"CiphertextSha256\") = 32");
             });

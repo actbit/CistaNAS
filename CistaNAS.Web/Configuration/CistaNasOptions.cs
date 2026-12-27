@@ -136,6 +136,10 @@ public sealed class V8NormalLocalWriteServingOptions
     // They do not grant storage reclamation or change the per-client RAM budget.
     public int MaxRetainedInitialRoots { get; set; } = 4;
     public long MaxInitialFileBytes { get; set; } = 16L * 1024 * 1024;
+    // Strict signed normal writer only; lower historical compatibility defaults stay unchanged.
+    public int MaxRetainedDifferentialSaves { get; set; } = 32;
+    public int MaxDifferentialChangedChunks { get; set; } = 16;
+    public long? MaxRetainedDifferentialChangedBytes { get; set; }
     // Only immutable owner/deployment/volume/epoch pins are configuration.
     // The current verified revision is read from the durable closed pair.
     public List<V8NormalReadVolumeCut> Volumes { get; set; } = [];

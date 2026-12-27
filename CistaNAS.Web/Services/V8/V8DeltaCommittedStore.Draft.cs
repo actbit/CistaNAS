@@ -297,7 +297,7 @@ internal sealed partial class V8DeltaCommittedStore
         long count = (long)await admissions.CountAsync(ct) + await drafts.CountAsync(ct);
         long used = checked(await admissions.SumAsync(r => r.ReservedCiphertextBytes, ct)
             + await drafts.SumAsync(r => r.ReservedCiphertextBytes, ct));
-        if (count >= MaxAdmissionsPerVolume || used > Policy.RetainedChangedBytes - bytes)
+        if (count >= Policy.RetainedAdmissions || used > Policy.RetainedChangedBytes - bytes)
             throw new InvalidDataException("The retained private differential byte budget is exhausted.");
         var lengths = await admissions.Select(r => r.PlaintextLength).ToArrayAsync(ct);
         var pending = await drafts.Select(r => r.PlaintextLength).ToArrayAsync(ct);

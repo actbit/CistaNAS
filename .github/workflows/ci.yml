@@ -910,6 +910,7 @@ jobs:
           grep -F 'V8_PG_RECOVERABLE_CAPACITY STARTING_CUT_PLUS_HEADROOM_REFUSED_WITHOUT_CLAIM' artifacts/test-results/pg-stock-browser-signed-controls.trx
           grep -F 'V8_PG_RECOVERABLE_CAPACITY NORMAL_HTTPS_18MIB_FULL_SHA=' artifacts/test-results/pg-stock-browser-signed-controls.trx
           grep -F 'V8_PG_RECOVERABLE_CAPACITY INDEPENDENT_RESTORED_G1_FULL_SHA=' artifacts/test-results/pg-stock-browser-signed-controls.trx
+          grep -F 'V8_PG_EXPANDED_DIFFERENTIAL_NORMAL_CAPABILITY LENGTH=33554432 CHANGED=32' artifacts/test-results/pg-stock-browser-signed-controls.trx
 
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         if: always()
@@ -1325,6 +1326,14 @@ jobs:
           grep -oE 'V8_DELTA_HISTORY_SQLITE_G5 BATCH_CHUNKS=1 BATCH_RECEIPTS=1 FULL_SHA=[0-9A-F]{64}' artifacts/test-results/storage.trx
           grep -F 'V8_DELTA_HISTORY_PG_SEAWEED_HISTORICAL_HASH_AND_MISSING_ROW_DENIED' artifacts/test-results/delta-pg-seaweed.trx
           grep -F 'V8_DELTA_HISTORY_SQLITE_HISTORICAL_HASH_AND_MISSING_ROW_DENIED' artifacts/test-results/storage.trx
+          dotnet test CistaNAS.StorageTests/CistaNAS.StorageTests.csproj --no-build \
+            --filter "FullyQualifiedName=CistaNAS.StorageTests.V8SequentialCommittedStoreTests.PostgreSqlSeaweedExpandedDifferentialHistoryRestore" \
+            --logger "console;verbosity=normal" --logger "trx;LogFileName=expanded-history-pg.trx" \
+            --results-directory artifacts/test-results
+          grep -oE 'V8_DELTA_EXPANDED_HISTORY_PG_SEAWEED_G36 SAVES=34 DEFAULT_32_REFUSED EXACT_LIMIT_REFUSED CHUNKS_QUERY=1 RECEIPTS_QUERY=1 FULL_SHA=[0-9A-F]{64}' artifacts/test-results/expanded-history-pg.trx
+          grep -oE 'V8_DELTA_EXPANDED_HISTORY_SQLITE_G36 SAVES=34 DEFAULT_32_REFUSED EXACT_LIMIT_REFUSED CHUNKS_QUERY=1 RECEIPTS_QUERY=1 FULL_SHA=[0-9A-F]{64}' artifacts/test-results/storage.trx
+          grep -F 'V8_DELTA_EXPANDED_HISTORY_PG_SEAWEED_DOWNGRADE_REFUSED_HISTORY_RETAINED' artifacts/test-results/expanded-history-pg.trx
+          grep -F 'V8_DELTA_EXPANDED_HISTORY_SQLITE_DOWNGRADE_REFUSED_HISTORY_RETAINED' artifacts/test-results/storage.trx
           grep -oE 'V8_DELTA_PG_SEAWEED_RENAMED_G6_TERMINAL_PAIR_RETAINED OBJECTS=[0-9]+ HIDDEN=1 NAME_REVISION=2' artifacts/test-results/delta-pg-seaweed.trx
           grep -oE 'V8_DELTA_SQLITE_RENAMED_G6_TERMINAL_PAIR_RETAINED OBJECTS=[0-9]+ HIDDEN=1 NAME_REVISION=2' artifacts/test-results/storage.trx
           grep -oE 'V8_DELTA_PG_SEAWEED_RENAMED_G6_RESTORE_FULL_SHA [0-9A-F]{64} BYTES=17825829 NAME_REVISION=2 PRIOR_G5_VERIFIED' artifacts/test-results/delta-pg-seaweed.trx
@@ -1485,6 +1494,7 @@ jobs:
           grep -F 'V8_PG_RECOVERABLE_CAPACITY STARTING_CUT_PLUS_HEADROOM_REFUSED_WITHOUT_CLAIM' artifacts/test-results/multi-pg-seaweed.trx
           grep -F 'V8_PG_RECOVERABLE_CAPACITY NORMAL_HTTPS_18MIB_FULL_SHA=' artifacts/test-results/multi-pg-seaweed.trx
           grep -F 'V8_PG_RECOVERABLE_CAPACITY INDEPENDENT_RESTORED_G1_FULL_SHA=' artifacts/test-results/multi-pg-seaweed.trx
+          grep -F 'V8_PG_EXPANDED_DIFFERENTIAL_NORMAL_CAPABILITY LENGTH=33554432 CHANGED=32' artifacts/test-results/multi-pg-seaweed.trx
           export CISTANAS_QA_V8_PAIR_PROGRAM_DLL="$GITHUB_WORKSPACE/CistaNAS.Web/bin/Debug/net10.0/CistaNAS.Web.dll"
           dotnet test CistaNAS.StorageTests/CistaNAS.StorageTests.csproj --no-build \
             --filter "FullyQualifiedName=CistaNAS.StorageTests.ServerVolumeCanonicalPostgreSqlSeaweedQualificationTests.RealPostgreSqlSeaweedPairReopensWithPublishedPassword" \

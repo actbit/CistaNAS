@@ -562,7 +562,7 @@ namespace CistaNAS.Web.Migrations.Sqlite.Migrations
 
                             t.HasCheckConstraint("CK_V8DeltaAdmissions_Terminal", "(\"AbandonedCatalogRevision\" IS NULL AND \"AbandonedInventorySha256\" IS NULL AND \"AbandonedReferenceSetSha256\" IS NULL)\nOR (NOT \"Committed\" AND \"AbandonedCatalogRevision\" IS NOT NULL AND \"AbandonedCatalogRevision\" >= \"ExpectedGeneration\"\n    AND \"AbandonedInventorySha256\" IS NOT NULL AND length(\"AbandonedInventorySha256\") = 32\n    AND \"AbandonedReferenceSetSha256\" IS NOT NULL AND length(\"AbandonedReferenceSetSha256\") = 32)");
 
-                            t.HasCheckConstraint("CK_V8DeltaAdmissions_V1", "\"FormatVersion\" = 1 AND \"KeyEpoch\" >= 1 AND \"ExpectedGeneration\" BETWEEN 2 AND 33");
+                            t.HasCheckConstraint("CK_V8DeltaAdmissions_V1", "\"FormatVersion\" = 1 AND \"KeyEpoch\" >= 1 AND \"ExpectedGeneration\" BETWEEN 2 AND 257");
                         });
                 });
 
@@ -604,7 +604,7 @@ namespace CistaNAS.Web.Migrations.Sqlite.Migrations
 
                     b.ToTable("V8DeltaChunks", null, t =>
                         {
-                            t.HasCheckConstraint("CK_V8DeltaChunks_Bounds", "\"Ordinal\" BETWEEN 0 AND 65535 AND \"Revision\" BETWEEN 0 AND 32 AND \"CiphertextLength\" BETWEEN 28 AND 1048620 AND length(\"CiphertextSha256\") = 32");
+                            t.HasCheckConstraint("CK_V8DeltaChunks_Bounds", "\"Ordinal\" BETWEEN 0 AND 65535 AND \"Revision\" BETWEEN 0 AND 256 AND \"CiphertextLength\" BETWEEN 28 AND 1048620 AND length(\"CiphertextSha256\") = 32");
 
                             t.HasCheckConstraint("CK_V8DeltaChunks_Origin", "(\"OriginKind\" = 1 AND \"Revision\" = 0 AND \"OriginSaveId\" <> \"SaveId\") OR (\"OriginKind\" = 2 AND \"OriginSaveId\" = \"SaveId\") OR (\"OriginKind\" = 3 AND \"OriginSaveId\" <> \"SaveId\")");
                         });
@@ -641,7 +641,7 @@ namespace CistaNAS.Web.Migrations.Sqlite.Migrations
 
                     b.ToTable("V8DeltaDraftChunks", null, t =>
                         {
-                            t.HasCheckConstraint("CK_V8DeltaDraftChunks_Bounds", "\"Ordinal\" BETWEEN 0 AND 65535 AND \"Revision\" BETWEEN 0 AND 32 AND \"CiphertextLength\" BETWEEN 28 AND 1048620");
+                            t.HasCheckConstraint("CK_V8DeltaDraftChunks_Bounds", "\"Ordinal\" BETWEEN 0 AND 65535 AND \"Revision\" BETWEEN 0 AND 256 AND \"CiphertextLength\" BETWEEN 28 AND 1048620");
 
                             t.HasCheckConstraint("CK_V8DeltaDraftChunks_Declaration", "\"CiphertextSha256\" IS NULL OR length(\"CiphertextSha256\") = 32");
                         });
@@ -722,7 +722,7 @@ namespace CistaNAS.Web.Migrations.Sqlite.Migrations
 
                             t.HasCheckConstraint("CK_V8DeltaDrafts_Terminal", "(\"AbandonedCatalogRevision\" IS NULL AND \"AbandonedInventorySha256\" IS NULL AND \"AbandonedReferenceSetSha256\" IS NULL)\nOR (\"AbandonedCatalogRevision\" IS NOT NULL AND \"AbandonedCatalogRevision\" >= \"ExpectedGeneration\"\n    AND \"AbandonedInventorySha256\" IS NOT NULL AND length(\"AbandonedInventorySha256\") = 32\n    AND \"AbandonedReferenceSetSha256\" IS NOT NULL AND length(\"AbandonedReferenceSetSha256\") = 32)");
 
-                            t.HasCheckConstraint("CK_V8DeltaDrafts_V1", "\"FormatVersion\" = 1 AND \"KeyEpoch\" >= 1 AND \"ExpectedGeneration\" BETWEEN 2 AND 33");
+                            t.HasCheckConstraint("CK_V8DeltaDrafts_V1", "\"FormatVersion\" = 1 AND \"KeyEpoch\" >= 1 AND \"ExpectedGeneration\" BETWEEN 2 AND 257");
                         });
                 });
 
@@ -798,7 +798,7 @@ namespace CistaNAS.Web.Migrations.Sqlite.Migrations
                         {
                             t.HasCheckConstraint("CK_V8DeltaOverlayPages_Binding", "length(\"CiphertextSha256\") = 32 AND length(\"OwnerFingerprint\") = 64 AND \"SaveId\" <> \"BaselineSaveId\" AND \"CandidateId\" <> \"SaveId\" AND \"CandidateId\" <> \"BaselineSaveId\"");
 
-                            t.HasCheckConstraint("CK_V8DeltaOverlayPages_Geometry", "\"FormatVersion\" = 1 AND \"KeyEpoch\" >= 1 AND \"ExpectedGeneration\" BETWEEN 2 AND 33 AND \"Ordinal\" BETWEEN 0 AND 65535 AND \"CiphertextLength\" = 1048604");
+                            t.HasCheckConstraint("CK_V8DeltaOverlayPages_Geometry", "\"FormatVersion\" = 1 AND \"KeyEpoch\" >= 1 AND \"ExpectedGeneration\" BETWEEN 2 AND 257 AND \"Ordinal\" BETWEEN 0 AND 65535 AND \"CiphertextLength\" = 1048604");
 
                             t.HasCheckConstraint("CK_V8DeltaOverlayPages_Terminal", "(\"AbandonedCatalogRevision\" IS NULL AND \"AbandonedInventorySha256\" IS NULL AND \"AbandonedReferenceSetSha256\" IS NULL)\nOR (NOT \"Completed\" AND \"AbandonedCatalogRevision\" IS NOT NULL AND \"AbandonedCatalogRevision\" >= \"ExpectedGeneration\"\n    AND \"AbandonedInventorySha256\" IS NOT NULL AND length(\"AbandonedInventorySha256\") = 32\n    AND \"AbandonedReferenceSetSha256\" IS NOT NULL AND length(\"AbandonedReferenceSetSha256\") = 32)");
                         });

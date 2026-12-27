@@ -1609,6 +1609,13 @@ public sealed partial class V8SignedNamespaceRestoreTests
                                     using var dynamicInput2 = new MemoryStream(dynamicG2, writable: false);
                                     var dynamicSaved2 = await dynamicSecond.SaveAsync(dynamicInput2, dynamicStop);
                                     Assert.Equal(2, dynamicSaved2.ContentGeneration);
+                                    var expandedDelta = Assert.IsType<V8PrivateDifferentialWriteCapability>(
+                                        await dynamicClient.ReadPrivateDifferentialWriteCapabilityAsync(dynamicOwner, dynamicVolumeId,
+                                            dynamicStop, dynamicSaved2.File, resolvedScope: true));
+                                    Assert.Equal(3, expandedDelta.Target.ContentGeneration);
+                                    Assert.Equal(32L * 1048576, expandedDelta.MaxPlainLength);
+                                    Assert.Equal(32, expandedDelta.MaxChangedChunks);
+                                    Console.WriteLine("V8_PG_EXPANDED_DIFFERENTIAL_NORMAL_CAPABILITY LENGTH=33554432 CHANGED=32");
                                     var dynamicListing = Assert.IsType<V8VerifiedNamespace>(await dynamicClient.ListVerifiedOwnerNamespaceAsync(dynamicOwner,
                                         enrollment.Card, dynamicVolumeId, 1, dynamicKey, dynamicStop, 2, dynamicStop));
                                     var dynamicEntry = Assert.Single(dynamicListing.Entries);
@@ -1801,6 +1808,9 @@ public sealed partial class V8SignedNamespaceRestoreTests
                             config.Environment["CistaNas__V8__NormalPostgreSqlWriteServing__DynamicSignedVolumeCreationEnabled"] = "true";
                             config.Environment["CistaNas__V8__NormalPostgreSqlWriteServing__RequireSignedVolumeCreationProofs"] = "true";
                             config.Environment["CistaNas__V8__NormalPostgreSqlWriteServing__MaxInitialFileBytes"] = "33554432";
+                            config.Environment["CistaNas__V8__NormalPostgreSqlWriteServing__MaxRetainedDifferentialSaves"] = "64";
+                            config.Environment["CistaNas__V8__NormalPostgreSqlWriteServing__MaxDifferentialChangedChunks"] = "32";
+                            config.Environment["CistaNas__V8__NormalPostgreSqlWriteServing__MaxRetainedDifferentialChangedBytes"] = "134217728";
                             config.Environment["CistaNas__V8__NormalPostgreSqlWriteServing__VerificationMaxCiphertextBytes"] = "8589934592";
                             config.Environment["CistaNas__V8__NormalPostgreSqlWriteServing__VerificationTimeoutSeconds"] = "300";
 #if CISTANAS_PG_BROWSER_QA
