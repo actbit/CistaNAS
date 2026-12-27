@@ -36,7 +36,7 @@ internal static class V8NormalWriterCapacityEndpoints
             try
             {
                 int slots = await new V8InitialOverlayStore(db, objects, scope.Pin,
-                    limits.Overlay).ReadAvailableInitialRootsAsync(scope.File,
+                    limits.Overlay, normalTransport ? limits.Sequential : null).ReadAvailableInitialRootsAsync(scope.File,
                     limits.Sequential, ct);
                 return Results.Ok(new V8OwnerWriterInitialCapacity(normalTransport
                     ? V8OwnerWriterInitialCapacity.NormalProtocol : V8OwnerWriterInitialCapacity.LocalProtocol,
