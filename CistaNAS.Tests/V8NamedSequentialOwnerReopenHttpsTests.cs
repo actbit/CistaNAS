@@ -217,8 +217,11 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
         V8SlotSignerPin Pin, byte[] VolumePassword, byte[] CommunicationPassword,
         Func<HttpMessageHandler> Transport, CancellationToken Stop);
     private sealed record NormalMobileStreamResult(string Name, V8PinnedReadScope Scope, byte[] Oracle);
+    private sealed record NormalBrowserCase(Uri Origin, string UserName, string LoginPassword,
+        Guid Deployment, Guid Volume, V8SlotSignerPin OwnerPin, byte[] VolumePassword,
+        string Name, byte[] Oracle, int Phase, CancellationToken Stop);
 
-    private async Task VerifyAsync(bool second, bool drainPublication = false, bool third = false, bool standaloneCli = false, bool randomSecond = false, bool deltaSecond = false, bool deltaAppend = false, bool deltaRename = false, bool deltaUnlink = false, bool largeSequential = false, bool largeDifferential = false, bool largeOverlay = false, bool expandedChanged = false, bool multiDifferential = false, bool bootstrapMulti = false, bool nestedHierarchy = false, bool hierarchyMoves = false, bool abandonedSequential = false, bool hierarchyUnlinks = false, bool hierarchyDirectories = false, bool hierarchyReplace = false, bool initialStream = false, bool initialContinuation = false, bool initialDelta = false, bool multiInitial = false, bool initialOverlay = false, bool initialSameMount = false, bool initialCloseOnly = false, bool initialMultiOverlay = false, bool resolvedStreams = false, bool normalReadProgram = false, bool localWriterClaim = false, bool normalLocalWriterProgram = false, bool normalResolvedWire = false, bool normalHttpsWriterProgram = false, Func<NormalGuiMountCase, Task>? normalGui = null, Func<NormalMobileStreamCase, Task<NormalMobileStreamResult>>? normalMobile = null, bool normalExpandedCapacity = false)
+    private async Task VerifyAsync(bool second, bool drainPublication = false, bool third = false, bool standaloneCli = false, bool randomSecond = false, bool deltaSecond = false, bool deltaAppend = false, bool deltaRename = false, bool deltaUnlink = false, bool largeSequential = false, bool largeDifferential = false, bool largeOverlay = false, bool expandedChanged = false, bool multiDifferential = false, bool bootstrapMulti = false, bool nestedHierarchy = false, bool hierarchyMoves = false, bool abandonedSequential = false, bool hierarchyUnlinks = false, bool hierarchyDirectories = false, bool hierarchyReplace = false, bool initialStream = false, bool initialContinuation = false, bool initialDelta = false, bool multiInitial = false, bool initialOverlay = false, bool initialSameMount = false, bool initialCloseOnly = false, bool initialMultiOverlay = false, bool resolvedStreams = false, bool normalReadProgram = false, bool localWriterClaim = false, bool normalLocalWriterProgram = false, bool normalResolvedWire = false, bool normalHttpsWriterProgram = false, Func<NormalGuiMountCase, Task>? normalGui = null, Func<NormalMobileStreamCase, Task<NormalMobileStreamResult>>? normalMobile = null, bool normalExpandedCapacity = false, Func<NormalBrowserCase, Task>? normalBrowser = null)
     {
         bool native = !drainPublication && !deltaSecond && Environment.GetEnvironmentVariable("CISTANAS_QA_SEQ_KERNEL") == "1";
         const string owner = "named-sequential-owner", receiver = "named-sequential-receiver", filename = "received-large.bin";
@@ -2403,8 +2406,11 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                 byte[] patch = [0x6e, 0x24, 0x13, 0x67]; patch.CopyTo(changed, position);
                 byte[] digest = SHA256.HashData(changed);
                 var next = new V8PinnedReadScope(prior.File, prior.ContentGeneration + 1);
-                const string sourceName = "stock-normal-replacement.tmp", destinationName = "stock-normal-replacement.bin";
-                byte[] replacementOracle = Enumerable.Range(0, normalExpandedCapacity ? 17 * 1024 * 1024 + 123 : 8193).Select(i => (byte)(i * 29 + 17)).ToArray();
+                const string sourceName = "stock-normal-replacement.tmp";
+                string destinationName = normalBrowser is null ? "stock-normal-replacement.bin" : "stock-normal-replacement.txt";
+                byte[] replacementOracle = normalBrowser is not null
+                    ? System.Text.Encoding.UTF8.GetBytes("署名付き通常HTTPSブラウザの本文\n" + new string('x', 2048))
+                    : Enumerable.Range(0, normalExpandedCapacity ? 17 * 1024 * 1024 + 123 : 8193).Select(i => (byte)(i * 29 + 17)).ToArray();
                 V8PinnedReadScope? replacementScope = null, replacedOldScope = null;
                 // Two initial publications and one atomic replacement with two
                 // signed namespace revisions, in addition to the existing G4.
@@ -2684,6 +2690,12 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                             }
                         }
                         finally { CryptographicOperations.ZeroMemory(group); }
+                        if (normalBrowser is not null)
+                        {
+                            Assert.True(normalHttpsWriterProgram);
+                            await normalBrowser(new(origin, owner, fixturePassword, deployment, volume, ownerPin, volumePass,
+                                destinationName, replacementOracle, phase, deadline.Token));
+                        }
                         // SIGTERM to only the fixture-owned child requests graceful host stop and durable release.
                         using var terminate = System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo("kill")
                         { ArgumentList = { "-TERM", child.Id.ToString(System.Globalization.CultureInfo.InvariantCulture) }, UseShellExecute = false })!;
@@ -2845,6 +2857,12 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                     spec.Environment["Logging__LogLevel__Microsoft.Hosting.Lifetime"] = "Information";
                     spec.Environment["ASPNETCORE_URLS"] = origin.GetLeftPart(UriPartial.Authority);
                     spec.Environment["AllowedHosts"] = "127.0.0.1";
+                    if (normalBrowser is not null)
+                    {
+                        string browserRoot = Path.GetFullPath(Path.Combine(Path.GetDirectoryName(web)!, "..", "..", "..", "wwwroot"));
+                        Assert.True(File.Exists(Path.Combine(browserRoot, "index.html")));
+                        spec.Environment["ASPNETCORE_WEBROOT"] = browserRoot;
+                    }
                     spec.Environment["Kestrel__Certificates__Default__Path"] = tls;
                     spec.Environment["Kestrel__Certificates__Default__Password"] = tlsPassword;
                     spec.Environment["CistaNas__Jwt__SigningKey"] = Convert.ToHexString(jwtKey);
@@ -3012,6 +3030,9 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                             finally { CryptographicOperations.ZeroMemory(otherGroup); }
                         }
                         finally { CryptographicOperations.ZeroMemory(group); }
+                        if (normalBrowser is not null && replacement is { } browserSaved)
+                            await normalBrowser(new(origin, owner, fixturePassword, deployment, volume, ownerPin, volumePass,
+                                browserSaved.Destination, browserSaved.Oracle, 2, deadline.Token));
                     }
                     finally
                     {

@@ -3,12 +3,14 @@
 @using System.Text
 @using CistaNAS.Client.Api
 @using CistaNAS.Shared.Crypto.V8
+@using CistaNAS.Shared.Media
 @using CistaNAS.Wasm.Auth
 @using CistaNAS.Wasm.Services
 @implements IDisposable
 @inject WasmAuthStateProvider Auth
 @inject NavigationManager Nav
 @inject E2eeInterop E2ee
+@inject BrowserV8PreviewSettings PreviewSettings
 
 <PageTitle>V8 所有ボリューム - CistaNAS</PageTitle>
 <h1>V8 所有ボリューム</h1>
@@ -28,6 +30,15 @@ else
     {
         <div id="v8-owner-error" class="alert alert-danger" role="alert">@_error</div>
     }
+    <details>
+        <summary>RAMテキストプレビュー設定</summary>
+        <label for="v8-text-limit">テキスト最大サイズ (KiB、0=既定の64)</label>
+        <input id="v8-text-limit" type="number" min="0" max="16384" @bind="_textLimit" disabled="@_busy" />
+        <label for="v8-total-limit">プレビュー合計RAM (MiB)</label>
+        <input id="v8-total-limit" type="number" min="8" max="1024" @bind="_totalLimit" disabled="@_busy" />
+        <button id="v8-preview-limit-save" class="btn btn-outline-secondary" @onclick="SavePreviewSettingsAsync" disabled="@_busy">上限を保存</button>
+        <span role="status">@_settingsStatus</span>
+    </details>
     @if (_owner is null)
     {
         <div class="form-narrow">
@@ -70,9 +81,26 @@ else
                 <ul id="v8-owner-namespace">
                     @foreach (var entry in names.Entries)
                     {
-                        <li>@(entry.FileScope is null ? "フォルダ: " : "ファイル: ")@entry.RelativePath</li>
+                        <li>
+                            @if (entry.FileScope is not null)
+                            {
+                                <button class="btn btn-link" @onclick="() => SelectFile(entry)" disabled="@_busy">ファイル: @entry.RelativePath</button>
+                            }
+                            else { <span>フォルダ: @entry.RelativePath</span> }
+                        </li>
                     }
                 </ul>
+            }
+            @if (_selectedFile is { } file)
+            {
+                <h3>テキスト: @file.RelativePath</h3>
+                <p>解除パスワードを再入力し、署名・世代・全本文を検証してRAM内に表示します。</p>
+                <button id="v8-owner-text-preview" class="btn btn-primary" @onclick="PreviewTextAsync" disabled="@_busy">テキストをプレビュー</button>
+                <button class="btn btn-outline-secondary" @onclick="ClosePreview" disabled="@_busy">プレビューを閉じる</button>
+                @if (_textPreview is not null)
+                {
+                    <pre id="v8-owner-preview-text">@_textPreview</pre>
+                }
             }
         }
     }
@@ -87,12 +115,24 @@ else
     private V8ContactIdentityCard? _card;
     private V8OwnerVolumePage? _page;
     private V8VerifiedNamespace? _names;
+    private V8VerifiedNamespaceEntry? _selectedFile;
+    private string? _textPreview;
+    private BufferedPreviewBudget.Lease? _previewLease;
+    private int _textLimit, _totalLimit = BufferedPreviewLimits.MobileDefault.TotalMiB;
+    private string _settingsStatus = "";
     private readonly Dictionary<Guid, long> _minimumRevisions = new();
     private CancellationTokenSource _connection = new();
     private long _authVersion;
     private bool IsHttps => new Uri(Nav.BaseUri).Scheme == Uri.UriSchemeHttps;
 
-    protected override void OnInitialized() => Auth.SessionInvalidated += OnSessionInvalidated;
+    protected override async Task OnInitializedAsync()
+    {
+        Auth.SessionInvalidated += OnSessionInvalidated;
+        await PreviewSettings.LoadAsync();
+        var limits = PreviewSettings.Budget.Limits;
+        _textLimit = limits.TextKiB;
+        _totalLimit = limits.TotalMiB;
+    }
 
     private bool IsCurrent(CancellationToken stop, long version) => !_disposed && !stop.IsCancellationRequested
         && Auth.IsLoggedIn && Auth.AuthenticationVersion == version;
@@ -165,7 +205,7 @@ else
         long version = _authVersion;
         Guid selected = _selected;
         byte[] password = Encoding.UTF8.GetBytes(_volumePassword);
-        _volumePassword = "";
+        ClosePreview();
         try
         {
             var volume = await client.ReadOwnOwnerVolumeAsync(owner, selected, stop) ?? throw new InvalidDataException();
@@ -189,12 +229,112 @@ else
         }
     }
 
+    private async Task SavePreviewSettingsAsync()
+    {
+        if (_busy || !Auth.IsLoggedIn) return;
+        ClosePreview();
+        var stop = _connection.Token;
+        long version = Auth.AuthenticationVersion;
+        _busy = true;
+        _settingsStatus = "";
+        try
+        {
+            var limits = PreviewSettings.Budget.Limits with { TextKiB = _textLimit, TotalMiB = _totalLimit };
+            await PreviewSettings.SaveAsync(limits, stop);
+            if (IsCurrent(stop, version)) _settingsStatus = "端末内の設定を保存しました。";
+        }
+        catch (Exception) { if (IsCurrent(stop, version)) _settingsStatus = "設定を保存できませんでした。上限値を確認してください。"; }
+        finally { if (IsCurrent(stop, version)) _busy = false; }
+    }
+
+    private void SelectFile(V8VerifiedNamespaceEntry entry)
+    {
+        ClosePreview();
+        _selectedFile = entry;
+        _volumePassword = "";
+        _error = null;
+    }
+
+    private async Task PreviewTextAsync()
+    {
+        if (_busy || _client is not { } client || _owner is not { } owner
+            || _selectedFile is not { FileScope: { } expected, VerifiedMetadata: { } metadata } entry
+            || expected.File.VolumeId != _selected || _names?.Entries.Contains(entry) != true
+            || string.IsNullOrEmpty(_volumePassword)) return;
+        _busy = true;
+        _error = null;
+        _textPreview = null;
+        _previewLease?.Dispose();
+        _previewLease = null;
+        var stop = _connection.Token;
+        long version = _authVersion;
+        byte[] password = Encoding.UTF8.GetBytes(_volumePassword);
+        _volumePassword = "";
+        byte[] bytes = [];
+        BufferedPreviewBudget.Lease? lease = null;
+        try
+        {
+            var volume = await client.ReadOwnOwnerVolumeAsync(owner, _selected, stop) ?? throw new InvalidDataException();
+            using var unlocked = await E2ee.OpenV8OwnerGroupKeyAsync(volume.Scope, volume.PasswordWrap, password, stop);
+            byte[] group = unlocked.Borrow().ToArray();
+            try
+            {
+                using var reader = await client.OpenVerifiedOwnerPinnedFileAsync(owner, expected, metadata,
+                    group, stop, stop, allowAuthenticatedRamCache: true);
+                // The authenticated length is checked before reading non-empty contents.
+                lease = PreviewSettings.Budget.ReserveFile(reader.Length, image: false, v8: true);
+                bytes = new byte[checked((int)reader.Length)];
+                for (int offset = 0; offset < bytes.Length;)
+                {
+                    int count = await reader.ReadAsync(offset, bytes.AsMemory(offset), stop);
+                    if (count <= 0) throw new InvalidDataException();
+                    offset += count;
+                }
+                ReadOnlySpan<byte> encoded = bytes;
+                if (encoded.StartsWith(new byte[] { 0xef, 0xbb, 0xbf })) encoded = encoded[3..];
+                string text = new UTF8Encoding(false, true).GetString(encoded);
+                if (text.Any(c => char.IsControl(c) && c is not ('\r' or '\n' or '\t'))) throw new InvalidDataException();
+                if (!IsCurrent(stop, version) || !ReferenceEquals(_selectedFile, entry)) return;
+                _previewLease = lease;
+                lease = null;
+                _textPreview = text;
+            }
+            finally { CryptographicOperations.ZeroMemory(group); }
+        }
+        catch (BufferedPreviewLimitException)
+        {
+            if (IsCurrent(stop, version)) _error = "RAMプレビューの設定上限を超えています。内部表示は行いません。";
+        }
+        catch (Exception)
+        {
+            if (IsCurrent(stop, version)) _error = "本文の署名・世代・パスワード・UTF-8形式を確認できませんでした。";
+        }
+        finally
+        {
+            CryptographicOperations.ZeroMemory(password);
+            CryptographicOperations.ZeroMemory(bytes);
+            lease?.Dispose();
+            if (IsCurrent(stop, version)) _busy = false;
+        }
+    }
+
+    private void ClosePreview()
+    {
+        _selectedFile = null;
+        _volumePassword = "";
+        _textPreview = null;
+        _previewLease?.Dispose();
+        _previewLease = null;
+    }
+
     private void ClearSelection()
     {
+        ClosePreview();
         _selected = Guid.Empty;
         _volumePassword = "";
         _names = null;
         _error = null;
+        _settingsStatus = "";
     }
 
     private void ResetConnection()

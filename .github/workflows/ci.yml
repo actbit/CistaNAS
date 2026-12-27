@@ -733,6 +733,35 @@ jobs:
       - run: >-
           dotnet test CistaNAS.PlaywrightTests/CistaNAS.PlaywrightTests.csproj --no-build
           --logger "trx;LogFileName=browser.trx" --results-directory artifacts/test-results
+      - name: Verify V8 browser through stock HTTPS and independent restored pair
+        shell: bash
+        run: |
+          mkdir QaV8StockBrowser
+          cat > QaV8StockBrowser/QaV8StockBrowser.csproj <<'EOF'
+          <Project Sdk="Microsoft.NET.Sdk">
+            <PropertyGroup><TargetFramework>net10.0</TargetFramework><Nullable>enable</Nullable><ImplicitUsings>enable</ImplicitUsings><AssemblyName>CistaNAS.Tests</AssemblyName></PropertyGroup>
+            <ItemGroup>
+              <ProjectReference Include="../CistaNAS.Web/CistaNAS.Web.csproj" />
+              <ProjectReference Include="../CistaNAS.Api.Client/CistaNAS.Api.Client.csproj" />
+              <ProjectReference Include="../CistaNAS.FileSystem/CistaNAS.FileSystem.csproj" />
+              <Compile Include="../CistaNAS.Tests/V8NamedSequentialOwnerReopenHttpsTests.cs" />
+              <Compile Include="../CistaNAS.Tests/V8NamedSequentialKnownLengthKernelFixture.cs" />
+              <Compile Include="../CistaNAS.PlaywrightTests/StockFixture/V8NormalBrowserStockFixture.cs" />
+              <PackageReference Include="Microsoft.NET.Test.Sdk" Version="18.13.0" />
+              <PackageReference Include="xunit" Version="2.9.3" />
+              <PackageReference Include="xunit.runner.visualstudio" Version="3.1.5" />
+              <PackageReference Include="Microsoft.Playwright" Version="1.61.0" />
+            </ItemGroup>
+          </Project>
+          EOF
+          dotnet build QaV8StockBrowser -c Debug -m:1 -p:BuildInParallel=false
+          CISTANAS_QA_SEQ_KERNEL=0 CISTANAS_QA_V8_PROGRAM_DLL="$PWD/CistaNAS.Web/bin/Debug/net10.0/CistaNAS.Web.dll" \
+            dotnet test QaV8StockBrowser --no-build -c Debug \
+            --filter "FullyQualifiedName=CistaNAS.Tests.V8NamedSequentialOwnerReopenHttpsTests.NormalHttpsBrowserOwnerReadsStockAndIndependentPair" \
+            --logger "console;verbosity=normal" --logger "trx;LogFileName=v8-stock-browser.trx" --results-directory artifacts/test-results
+          for phase in 0 1 2; do
+            grep -F "V8_NORMAL_BROWSER_STOCK_TEXT_SHA AAEB3EE9DA045A587CF1485C03D5C5D6EADFB6B34AC74C3B9EB2D873193196A7 PHASE=$phase BYTES=2093 LIMIT_BEFORE_BODY" artifacts/test-results/v8-stock-browser.trx
+          done
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         if: always()
         with:
