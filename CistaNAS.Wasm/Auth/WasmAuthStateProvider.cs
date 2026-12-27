@@ -4,10 +4,7 @@ using Microsoft.JSInterop;
 
 namespace CistaNAS.Wasm.Auth;
 
-/// <summary>
-/// WASM クライアントの認証状態管理。
-/// JWT を sessionStorage に保持し、ClaimsPrincipal を提供する。
-/// </summary>
+/// <summary>Browser authentication is RAM-only; no identity token survives a reload.</summary>
 public sealed class WasmAuthStateProvider : AuthenticationStateProvider, IDisposable
 {
     private readonly IJSRuntime _js;
@@ -15,7 +12,7 @@ public sealed class WasmAuthStateProvider : AuthenticationStateProvider, IDispos
     private string? _token;
     private DateTimeOffset? _expiresAt;
     private long _authenticationVersion;
-    private readonly SemaphoreSlim _storageGate = new(1, 1);
+    private readonly SemaphoreSlim _mediaGate = new(1, 1);
     private bool _disposed;
 
     public event Action? StateChanged;
@@ -61,10 +58,10 @@ public sealed class WasmAuthStateProvider : AuthenticationStateProvider, IDispos
 
         // JWT の payload をデコードして ClaimsPrincipal を構築
         _user = ParseJwtClaims(token);
+        Task publish = PublishMediaSessionAsync(version, token);
         SessionInvalidated?.Invoke();
         NotifyIfCurrent(version);
-
-        await PersistAsync(version, token, expiresAt);
+        await publish;
     }
 
     /// <summary>ログアウト。</summary>
@@ -75,48 +72,20 @@ public sealed class WasmAuthStateProvider : AuthenticationStateProvider, IDispos
         _user = null;
         _token = null;
         _expiresAt = null;
+        Task publish = PublishMediaSessionAsync(version, null);
         SessionInvalidated?.Invoke();
         NotifyIfCurrent(version);
-
-        await PersistAsync(version, null, null);
+        await publish;
     }
 
-    /// <summary>起動時に sessionStorage からトークンを復元。</summary>
-    public async Task TryRestoreAsync()
+    /// <summary>Remove legacy browser tokens without reading or restoring them. Every page load starts signed out.</summary>
+    public async Task InitializeRamSessionAsync()
     {
-        long version = _authenticationVersion;
-        try
-        {
-            string? token, expiresStr;
-            await _storageGate.WaitAsync();
-            try
-            {
-                if (!IsCurrent(version)) return;
-                token = await _js.InvokeAsync<string?>("sessionStorage.getItem", "cista_jwt");
-                if (!IsCurrent(version)) return;
-                expiresStr = await _js.InvokeAsync<string?>("sessionStorage.getItem", "cista_jwt_expires");
-            }
-            finally { _storageGate.Release(); }
-            if (!IsCurrent(version)) return;
-
-            if (string.IsNullOrEmpty(token) || string.IsNullOrEmpty(expiresStr)) return;
-
-            var expires = DateTimeOffset.Parse(expiresStr);
-            if (expires <= DateTimeOffset.UtcNow)
-            {
-                await LogoutAsync();
-                return;
-            }
-
-            version = ++_authenticationVersion;
-            _token = token;
-            _expiresAt = expires;
-            _user = ParseJwtClaims(token);
-            SessionInvalidated?.Invoke();
-
-            NotifyIfCurrent(version);
-        }
-        catch { /* 初期化失敗は無視 */ }
+        // The keys are present only in upgraded tabs. Never read their values,
+        // and never write a new bearer token into web storage.
+        try { await _js.InvokeVoidAsync("sessionStorage.removeItem", "cista_jwt"); } catch { }
+        try { await _js.InvokeVoidAsync("sessionStorage.removeItem", "cista_jwt_expires"); } catch { }
+        await PublishMediaSessionAsync(_authenticationVersion, _token);
     }
 
     private bool IsCurrent(long version) => !_disposed && version == _authenticationVersion;
@@ -128,27 +97,24 @@ public sealed class WasmAuthStateProvider : AuthenticationStateProvider, IDispos
         StateChanged?.Invoke();
     }
 
-    private async Task PersistAsync(long version, string? token, DateTimeOffset? expires)
+    private async Task PublishMediaSessionAsync(long version, string? token, bool disposing = false)
     {
-        // Keep the token/expiration pair ordered. RAM invalidation still happens
-        // immediately, before waiting for an older JS write or removal.
-        await _storageGate.WaitAsync();
+        // Actual WASM uses synchronous in-process interop: revoke the previous
+        // media generation before a page can act on the new authentication.
+        if (_js is IJSInProcessRuntime sync)
+        {
+            if (IsCurrent(version) || disposing && version == _authenticationVersion)
+                try { sync.InvokeVoid("cistaMedia.setSession", version, token); } catch { }
+            return;
+        }
+        await _mediaGate.WaitAsync();
         try
         {
-            if (!IsCurrent(version)) return;
-            if (token is null)
-            {
-                await _js.InvokeVoidAsync("sessionStorage.removeItem", "cista_jwt");
-                if (IsCurrent(version)) await _js.InvokeVoidAsync("sessionStorage.removeItem", "cista_jwt_expires");
-            }
-            else
-            {
-                await _js.InvokeVoidAsync("sessionStorage.setItem", "cista_jwt", token);
-                if (IsCurrent(version)) await _js.InvokeVoidAsync("sessionStorage.setItem", "cista_jwt_expires", expires!.Value.ToString("O"));
-            }
+            if (IsCurrent(version) || disposing && version == _authenticationVersion)
+                await _js.InvokeVoidAsync("cistaMedia.setSession", version, token);
         }
-        catch { /* JS 未初期化時は RAM 上の認証状態を維持する。 */ }
-        finally { _storageGate.Release(); }
+        catch { /* Browser media may be unavailable; managed auth stays in RAM. */ }
+        finally { _mediaGate.Release(); }
     }
 
     /// <summary>JWT の payload をデコードして ClaimsPrincipal を構築。</summary>
@@ -217,6 +183,7 @@ public sealed class WasmAuthStateProvider : AuthenticationStateProvider, IDispos
         _disposed = true;
         _authenticationVersion++;
         _user = null; _token = null; _expiresAt = null;
+        _ = PublishMediaSessionAsync(_authenticationVersion, null, disposing: true);
         SessionInvalidated?.Invoke();
         StateChanged = null; SessionInvalidated = null;
         // In-flight JS calls may still release the managed semaphore.

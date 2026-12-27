@@ -38,7 +38,7 @@ function fixture(failRequest, changedSalt = false) {
     vm.runInNewContext(source, {
         window, document: { getElementById: () => element, documentElement: {} },
         MutationObserver: class { observe() {} },
-        sessionStorage: { getItem: () => 'synthetic-session' },
+        sessionStorage: { getItem: () => assert.fail('Media must not read persistent authentication') },
         AbortController, DOMException, URL: { createObjectURL: () => 'blob:test', revokeObjectURL() {} },
         MediaSource, atob, btoa, setTimeout, clearTimeout,
         fetch: async (url, options) => {
@@ -53,10 +53,12 @@ function fixture(failRequest, changedSalt = false) {
                     : Uint8Array.of(index + 1).buffer };
         }
     });
-    const options = { elementId: 'test', mimeType: 'video/mp4', apiUrl: 'http://test.invalid',
+    window.cistaMedia.setSession(1, 'synthetic-session');
+    const options = { sessionVersion: 1, elementId: 'test', mimeType: 'video/mp4', apiUrl: 'http://test.invalid',
         fileId: 'file', volumeName: 'vol', expectedLength: 2, chunkCount: 2, chunkSize: 1,
         contentGeneration: '9007199254740993' };
     return { seen, reads, appended, salts, get cleared() { return clearCount; },
+        setSession: (version, token) => window.cistaMedia.setSession(version, token),
         run: override => window.cistaMedia.streamE2eeDirect({ ...options, ...override }) };
 }
 
@@ -95,4 +97,13 @@ test('independent playback read also checks the validated file salt', async () =
     await assert.rejects(f.run(), /File changed/);
     assert.deepEqual(f.appended, []);
     assert.equal(f.seen.length, 3);
+});
+test('the same bearer in a new RAM generation rejects delayed old playback', async () => {
+    const f = fixture();
+    f.setSession(2, 'synthetic-session');
+    f.setSession(1, 'old-session'); // a delayed publisher may not restore old auth
+    await assert.rejects(f.run(), error => error.name === 'AbortError');
+    assert.deepEqual(f.seen, []);
+    await f.run({sessionVersion: 2});
+    assert.deepEqual(f.appended, [1, 2]);
 });

@@ -53,7 +53,7 @@ public partial class E2eeBrowserTests(PlaywrightWebAppFixture fixture)
     {
         string volName = await CreateE2eeVolumeAsync();
 
-        await using var context = await fixture.CreateAuthenticatedContextAsync();
+        await using var context = await fixture.CreateAnonymousContextAsync();
         var page = await context.NewPageAsync();
 
         var consoleErrors = new List<string>();
@@ -67,7 +67,7 @@ public partial class E2eeBrowserTests(PlaywrightWebAppFixture fixture)
         };
 
         // Files ページへ遷移 → E2EE ロック解除画面
-        await page.GotoAsync($"{fixture.BaseUrl}/files/{volName}");
+        await fixture.AuthenticateAndNavigateAsync(page, $"{fixture.BaseUrl}/files/{volName}");
         await page.WaitForFunctionAsync("() => document.querySelector('input[type=password]') !== null",
             options: new PageWaitForFunctionOptions { Timeout = 60000 });
 
@@ -135,7 +135,7 @@ public partial class E2eeBrowserTests(PlaywrightWebAppFixture fixture)
     [Fact]
     public async Task E2ee_JsChunkCrypto_MatchesCsharpForRevisedChunks()
     {
-        await using var context = await fixture.CreateAuthenticatedContextAsync();
+        await using var context = await fixture.CreateAnonymousContextAsync();
         var page = await context.NewPageAsync();
         await page.GotoAsync(fixture.BaseUrl + "/",
             options: new PageGotoOptions { WaitUntil = WaitUntilState.Load });
@@ -195,7 +195,7 @@ public partial class E2eeBrowserTests(PlaywrightWebAppFixture fixture)
     [Fact]
     public async Task E2ee_Argon2idKek_BrowserMatchesCsharp()
     {
-        await using var context = await fixture.CreateAuthenticatedContextAsync();
+        await using var context = await fixture.CreateAnonymousContextAsync();
         var page = await context.NewPageAsync();
         await page.GotoAsync(fixture.BaseUrl + "/",
             options: new PageGotoOptions { WaitUntil = WaitUntilState.Load });
@@ -257,7 +257,7 @@ public partial class E2eeBrowserTests(PlaywrightWebAppFixture fixture)
     [Fact]
     public async Task E2ee_Argon2idRawKek_BrowserMatchesCsharp()
     {
-        await using var context = await fixture.CreateAuthenticatedContextAsync();
+        await using var context = await fixture.CreateAnonymousContextAsync();
         var page = await context.NewPageAsync();
         await page.GotoAsync(fixture.BaseUrl + "/",
             options: new PageGotoOptions { WaitUntil = WaitUntilState.Load });
@@ -318,7 +318,7 @@ public partial class E2eeBrowserTests(PlaywrightWebAppFixture fixture)
     [Fact]
     public async Task E2ee_V2SharedCrypto_BrowserMatchesCsharp()
     {
-        await using var context = await fixture.CreateAuthenticatedContextAsync();
+        await using var context = await fixture.CreateAnonymousContextAsync();
         var page = await context.NewPageAsync();
         await page.GotoAsync(fixture.BaseUrl + "/",
             options: new PageGotoOptions { WaitUntil = WaitUntilState.Load });

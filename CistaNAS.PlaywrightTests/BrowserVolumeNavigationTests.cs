@@ -21,9 +21,9 @@ public partial class E2eeBrowserTests
             using var response = await fixture.Http.SendAsync(request);
             response.EnsureSuccessStatusCode();
         }
-        await using var context = await fixture.CreateAuthenticatedContextAsync();
+        await using var context = await fixture.CreateAnonymousContextAsync();
         var page = await context.NewPageAsync();
-        await page.GotoAsync($"{fixture.BaseUrl}/files/{first}");
+        await fixture.AuthenticateAndNavigateAsync(page, $"{fixture.BaseUrl}/files/{first}");
         if (encryptedFirst) await UnlockPageAsync(page);
         else await page.GetByText("first-secret.txt", new() { Exact = true }).WaitForAsync();
         await NavigateInSameInstanceAsync(page, $"/files/{second}");
@@ -39,9 +39,9 @@ public partial class E2eeBrowserTests
     public async Task ReturningToCustomChunkVolume_CanUploadAcrossItsChunkBoundary()
     {
         string volume = await CreateE2eeVolumeAsync(65536);
-        await using var context = await fixture.CreateAuthenticatedContextAsync();
+        await using var context = await fixture.CreateAnonymousContextAsync();
         var page = await context.NewPageAsync();
-        await page.GotoAsync($"{fixture.BaseUrl}/files/{volume}");
+        await fixture.AuthenticateAndNavigateAsync(page, $"{fixture.BaseUrl}/files/{volume}");
         await UnlockPageAsync(page);
         await page.GetByRole(AriaRole.Link, new() { Name = "ボリューム一覧に戻る", Exact = true }).ClickAsync();
         await page.WaitForURLAsync("**/volumes");
