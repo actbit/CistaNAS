@@ -65,13 +65,34 @@ else
             <ul id="v8-owner-volumes">
                 @foreach (var id in page.VolumeIds)
                 {
-                    <li><button class="btn btn-link" @onclick="() => SelectVolume(id)" disabled="@_busy">@id.ToString("D")</button></li>
+                    <li><button class="btn btn-link" @onclick="() => SelectVolume(id)" disabled="@(_busy || _shareDraft is not null)">@id.ToString("D")</button></li>
                 }
             </ul>
             @if (page.NextAfter is { } after)
             {
-                <button class="btn btn-outline-secondary" @onclick="() => LoadPageAsync(after)" disabled="@_busy">次のページ</button>
+                <button class="btn btn-outline-secondary" @onclick="() => LoadPageAsync(after)" disabled="@(_busy || _shareDraft is not null)">次のページ</button>
             }
+        }
+        @if (_client?.CanCreateSignedOwnerVolume == true)
+        {
+            <h2>署名付き新規ボリューム作成</h2>
+            @if (_creationDraft is { } preparedVolume)
+            {
+                <p id="v8-create-prepared">未作成のボリュームID: @preparedVolume.VolumeId.ToString("D")</p>
+                <button id="v8-create-confirm" class="btn btn-primary" @onclick="ConfirmCreationAsync" disabled="@(_busy || _shareDraft is not null)">確認して作成・再試行</button>
+                <button class="btn btn-outline-secondary" @onclick="CancelCreation" disabled="@_busy">作成を中止</button>
+            }
+            else
+            {
+                <label for="v8-create-password">新しいボリュームパスワード</label>
+                <input id="v8-create-password" type="password" class="form-control" @bind="_createPassword" maxlength="1024" autocomplete="new-password" disabled="@_busy" />
+                <label for="v8-create-repeat">パスワード（確認）</label>
+                <input id="v8-create-repeat" type="password" class="form-control" @bind="_createRepeat" maxlength="1024" autocomplete="new-password" disabled="@_busy" />
+                <label for="v8-create-communication">V8 通信用パスワード（署名用）</label>
+                <input id="v8-create-communication" type="password" class="form-control" @bind="_createCommunication" maxlength="1024" autocomplete="off" disabled="@_busy" />
+                <button id="v8-create-prepare" class="btn btn-primary" @onclick="PrepareCreationAsync" disabled="@_busy">作成を準備</button>
+            }
+            <p id="v8-create-status" role="status">@_creationStatus</p>
         }
         @if (_selected != Guid.Empty)
         {
@@ -79,7 +100,38 @@ else
             <label for="v8-volume-password" class="form-label">ボリューム解除パスワード</label>
             <input id="v8-volume-password" type="password" class="form-control" @bind="_volumePassword" autocomplete="off" disabled="@_busy" />
             <button id="v8-owner-unlock" class="btn btn-primary mt-2" @onclick="UnlockAsync" disabled="@_busy">解除して一覧を確認</button>
-            <button class="btn btn-outline-secondary mt-2" @onclick="ClearSelection" disabled="@_busy">一覧を閉じる</button>
+            <button class="btn btn-outline-secondary mt-2" @onclick="ClearSelection" disabled="@(_busy || _shareDraft is not null)">一覧を閉じる</button>
+            @if (_client?.CanWriteExistingVolumeControlPlane == true)
+            {
+                <h3>選択したボリュームを共有</h3>
+                @if (_shareDraft is { } preparedShare)
+                {
+                    <p id="v8-share-prepared">受信スロット: @preparedShare.SlotId.ToString("D")</p>
+                    <button id="v8-share-confirm" class="btn btn-primary" @onclick="SendShareAsync" disabled="@_busy">確認して共有・再試行</button>
+                    <button class="btn btn-outline-secondary" @onclick="CancelShare" disabled="@_busy">共有を中止</button>
+                }
+                else if (_shareTarget is { } target)
+                {
+                    <p id="v8-share-target-confirmed">署名確認済み受信者: @target.RecipientId / @target.SlotId.ToString("D")</p>
+                    <label for="v8-share-password">ボリュームパスワード</label>
+                    <input id="v8-share-password" type="password" class="form-control" @bind="_sharePassword" maxlength="1024" autocomplete="off" disabled="@_busy"/>
+                    <label for="v8-share-communication">V8 通信用パスワード（署名用）</label>
+                    <input id="v8-share-communication" type="password" class="form-control" @bind="_shareCommunication" maxlength="1024" autocomplete="off" disabled="@_busy"/>
+                    <button id="v8-share-prepare" class="btn btn-primary" @onclick="PrepareShareAsync" disabled="@_busy">共有を準備</button>
+                    <button class="btn btn-outline-secondary" @onclick="CancelShare" disabled="@_busy">受信者を選び直す</button>
+                }
+                else
+                {
+                    <label for="v8-share-slot">受信スロットID</label>
+                    <input id="v8-share-slot" class="form-control" @bind="_shareSlot" maxlength="36" autocomplete="off" disabled="@_busy"/>
+                    <label for="v8-share-recipient">受信者ID</label>
+                    <input id="v8-share-recipient" class="form-control" @bind="_shareRecipient" maxlength="256" autocomplete="off" disabled="@_busy"/>
+                    <label for="v8-share-fingerprint">別経路で確認した完全な署名指紋</label>
+                    <input id="v8-share-fingerprint" class="form-control" @bind="_shareFingerprint" maxlength="64" autocomplete="off" disabled="@_busy"/>
+                    <button id="v8-share-verify" class="btn btn-primary" @onclick="VerifyShareAsync" disabled="@_busy">受信スロットと署名を照合</button>
+                }
+                <p id="v8-share-status" role="status">@_shareStatus</p>
+            }
             @if (_names is { } names)
             {
                 <p id="v8-owner-revision">確認済みリビジョン: @names.CatalogRevision</p>
@@ -169,6 +221,13 @@ else
 }
 @code {
     private string _deployment = "", _ownerId = "", _fingerprint = "", _volumePassword = "";
+    private string _createPassword = "", _createRepeat = "", _createCommunication = "";
+    private string? _creationStatus;
+    private V8SignedOwnerVolumeDraft? _creationDraft;
+    private string _shareSlot = "", _shareRecipient = "", _shareFingerprint = "", _sharePassword = "", _shareCommunication = "";
+    private string? _shareStatus;
+    private CistaNasV8SigningIdentityClient.V8VerifiedShareTarget? _shareTarget;
+    private CistaNasV8SigningIdentityClient.V8OwnerDeliveryDraft? _shareDraft;
     private string? _error, _namespaceStatus;
     private string _destination = "", _communicationPassword = "";
     private CistaNasV8SigningIdentityClient.NormalNamespaceSelection? _mutationSource;
@@ -270,6 +329,155 @@ else
     {
         ClearSelection();
         _selected = id;
+    }
+
+    private async Task PrepareCreationAsync()
+    {
+        if (_busy || _creationDraft is not null || _client is not { CanCreateSignedOwnerVolume: true } client || _owner is not { } owner) return;
+        byte[] password = Encoding.UTF8.GetBytes(_createPassword), repeated = Encoding.UTF8.GetBytes(_createRepeat),
+            communication = Encoding.UTF8.GetBytes(_createCommunication);
+        _createPassword = _createRepeat = _createCommunication = "";
+        _busy = true; _error = _creationStatus = null;
+        var stop = _connection.Token; long version = _authVersion;
+        try
+        {
+            if (password.Length is < 1 or > 1024 || communication.Length is < 1 or > 1024
+                || !CryptographicOperations.FixedTimeEquals(password, repeated))
+                throw new ArgumentException("Invalid creation passwords.");
+            Guid id = Guid.NewGuid();
+            using var signer = await E2ee.CreateV8OwnerSignerAsync(owner, communication, stop);
+            var wrap = await E2ee.CreateV8OwnerPasswordWrapAsync(new(owner.DeploymentId, id, owner.OwnerId, 8, 1), password, stop);
+            var draft = client.PrepareSignedOwnerVolumeWithSigner(owner, id, wrap, signer);
+            if (IsCurrent(stop, version))
+            {
+                _creationDraft = draft;
+                _creationStatus = "作成を準備しました。まだサーバーに送信していません。";
+            }
+        }
+        catch (Exception) { if (IsCurrent(stop, version)) _error = "ボリューム作成を準備できませんでした。2つのパスワードと通信署名を確認してください。"; }
+        finally
+        {
+            CryptographicOperations.ZeroMemory(password); CryptographicOperations.ZeroMemory(repeated); CryptographicOperations.ZeroMemory(communication);
+            if (IsCurrent(stop, version)) _busy = false;
+        }
+    }
+
+    private async Task ConfirmCreationAsync()
+    {
+        if (_busy || _shareDraft is not null || _creationDraft is not { } draft || _owner is not { } owner
+            || _client is not { CanCreateSignedOwnerVolume: true } client) return;
+        _busy = true; _error = null;
+        var stop = _connection.Token; long version = _authVersion;
+        try
+        {
+            var result = await client.CreateSignedOwnerVolumeAsync(owner, draft, stop);
+            if (!IsCurrent(stop, version)) return;
+            if (result == V8OwnerVolumeCreation.Conflict)
+            {
+                CancelCreation();
+                _error = "作成が拒否されました。";
+                return;
+            }
+            var volume = await client.ConfirmCreatedSignedOwnerVolumeAsync(owner, draft, stop);
+            if (!IsCurrent(stop, version)) return;
+            _creationDraft = null;
+            ClearSelection();
+            _selected = volume.Scope.VolumeId;
+            var ids = (_page?.VolumeIds ?? []).Append(_selected).Distinct().Order().ToArray();
+            _page = new(ids, _page?.NextAfter);
+            _creationStatus = "署名付き作成と読み戻しを確認しました。";
+        }
+        catch (Exception) { if (IsCurrent(stop, version)) _error = "作成を確認できませんでした。同じ署名済みドラフトを再試行してください。"; }
+        finally { if (IsCurrent(stop, version)) _busy = false; }
+    }
+
+    private void CancelCreation()
+    {
+        _creationDraft = null;
+        _createPassword = _createRepeat = _createCommunication = "";
+        _creationStatus = null;
+    }
+
+    private async Task VerifyShareAsync()
+    {
+        if (_busy || _shareDraft is not null || _shareTarget is not null || _selected == Guid.Empty
+            || _client is not { CanWriteExistingVolumeControlPlane: true } client || _owner is not { } owner) return;
+        if (!Guid.TryParseExact(_shareSlot.Trim(), "D", out Guid slot) || slot == Guid.Empty || string.IsNullOrWhiteSpace(_shareRecipient)
+            || _shareFingerprint.Length != 64 || !_shareFingerprint.All(Uri.IsHexDigit))
+        { _error = "別経路で確認した受信スロットID、受信者ID、完全な署名指紋を入力してください。"; return; }
+        _busy = true; _error = _shareStatus = null;
+        Guid selected = _selected; var stop = _connection.Token; long version = _authVersion;
+        try
+        {
+            var target = await client.ReadShareTargetAsync(owner, slot, new(_shareRecipient, _shareFingerprint), stop) ?? throw new InvalidDataException();
+            if (IsCurrent(stop, version) && selected == _selected)
+            {
+                _shareTarget = target;
+                _shareSlot = _shareRecipient = _shareFingerprint = "";
+            }
+        }
+        catch (Exception) { if (IsCurrent(stop, version)) _error = "受信者の署名またはスロットの許可を確認できませんでした。"; }
+        finally { if (IsCurrent(stop, version)) _busy = false; }
+    }
+
+    private async Task PrepareShareAsync()
+    {
+        if (_busy || _shareDraft is not null || _shareTarget is not { } target || _selected == Guid.Empty
+            || _client is not { CanWriteExistingVolumeControlPlane: true } client || _owner is not { } owner) return;
+        byte[] password = Encoding.UTF8.GetBytes(_sharePassword), communication = Encoding.UTF8.GetBytes(_shareCommunication);
+        _sharePassword = _shareCommunication = "";
+        _busy = true; _error = _shareStatus = null;
+        Guid selected = _selected; var stop = _connection.Token; long version = _authVersion;
+        try
+        {
+            var volume = await client.ReadOwnOwnerVolumeAsync(owner, selected, stop) ?? throw new InvalidDataException();
+            using var unlocked = await E2ee.OpenV8OwnerGroupKeyAsync(volume.Scope, volume.PasswordWrap, password, stop);
+            using var signer = await E2ee.CreateV8OwnerSignerAsync(owner, communication, stop);
+            var draft = client.PrepareOwnerDeliveryWithSigner(owner, selected, target, unlocked.Borrow(), signer);
+            if (IsCurrent(stop, version) && selected == _selected && ReferenceEquals(_shareTarget, target))
+            {
+                _shareDraft = draft;
+                _shareStatus = "共有を準備しました。まだサーバーに送信していません。";
+            }
+        }
+        catch (Exception) { if (IsCurrent(stop, version)) _error = "共有を準備できませんでした。ボリュームと署名のパスワードを確認してください。"; }
+        finally
+        {
+            CryptographicOperations.ZeroMemory(password); CryptographicOperations.ZeroMemory(communication);
+            if (IsCurrent(stop, version)) _busy = false;
+        }
+    }
+
+    private async Task SendShareAsync()
+    {
+        if (_busy || _shareDraft is not { } draft || draft.VolumeId != _selected || _owner is not { } owner
+            || _client is not { CanWriteExistingVolumeControlPlane: true } client) return;
+        _busy = true; _error = null;
+        var stop = _connection.Token; long version = _authVersion;
+        try
+        {
+            var result = await client.SendOwnerDeliveryAsync(owner, draft, stop);
+            if (!IsCurrent(stop, version)) return;
+            if (result is V8OwnerDeliveryResult.Shared or V8OwnerDeliveryResult.AlreadyShared)
+            {
+                CancelShare();
+                _shareStatus = "署名付き共有を送信しました。";
+            }
+            else
+            {
+                CancelShare();
+                _error = "共有が拒否されました。受信スロットの条件を確認してください。";
+            }
+        }
+        catch (Exception) { if (IsCurrent(stop, version)) _error = "共有の結果を確認できませんでした。同じ内容を再試行してください。"; }
+        finally { if (IsCurrent(stop, version)) _busy = false; }
+    }
+
+    private void CancelShare()
+    {
+        _shareTarget = null; _shareDraft = null;
+        _shareSlot = _shareRecipient = _shareFingerprint = _sharePassword = _shareCommunication = "";
+        _shareStatus = null;
     }
 
     private async Task UnlockAsync()
@@ -725,6 +933,7 @@ else
 
     private void ClearSelection()
     {
+        CancelShare();
         ClosePreview();
         _selected = Guid.Empty;
         _volumePassword = "";
@@ -750,6 +959,7 @@ else
         _page = null;
         _busy = false;
         _minimumRevisions.Clear();
+        CancelCreation();
         ClearSelection();
     }
 

@@ -84,6 +84,28 @@ public sealed class E2eeInterop(IJSRuntime js) : IAsyncDisposable
         }
     }
 
+    internal async Task<V8OwnerPasswordWrap> CreateV8OwnerPasswordWrapAsync(V8OwnerBootstrapScope scope,
+        ReadOnlyMemory<byte> passphraseUtf8, CancellationToken ct)
+    {
+        string binding = V8OwnerPasswordBootstrap.GetBinding(scope);
+        if (passphraseUtf8.Length is < 1 or > 1024) throw new CryptographicException("Invalid V8 owner passphrase.");
+        byte[] password = passphraseUtf8.ToArray();
+        try
+        {
+            _ = new UTF8Encoding(false, true).GetCharCount(password);
+            ct.ThrowIfCancellationRequested();
+            var mod = await GetModule();
+            var envelope = await mod.InvokeAsync<JsonElement>("createV8OwnerPasswordWrap", ct, binding, password);
+            ct.ThrowIfCancellationRequested();
+            byte[] Read(string name) => Convert.FromBase64String(envelope.GetProperty(name).GetString() ?? throw new InvalidDataException());
+            var wrap = new V8OwnerPasswordWrap("password", new("argon2id", 600000, 65536, 4, 4, Read("salt")),
+                new("aes-256-gcm", Read("nonce"), Read("ciphertext"), Read("tag")));
+            if (!V8OwnerPasswordBootstrap.HasSupportedWrap(wrap)) throw new CryptographicException("Invalid V8 owner wrap geometry.");
+            return wrap;
+        }
+        finally { CryptographicOperations.ZeroMemory(password); }
+    }
+
     internal async Task<byte[]> OpenV8ReceivedGroupKeyAsync(CistaNasV8SigningIdentityClient client,
         V8ReceiverSlotsSession login, CistaNasV8SigningIdentityClient.V8ReceivedKey received,
         ReadOnlyMemory<byte> slotPassphraseUtf8, CancellationToken ct)

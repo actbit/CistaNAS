@@ -185,6 +185,35 @@ export async function openV8OwnerGroupKey(binding, saltBase64, nonceBase64, ciph
     }
 }
 
+// Generate and wrap an initial V8 GroupKey entirely in this operation.
+export async function createV8OwnerPasswordWrap(binding, passwordBytes) {
+    let combinedSalt, argon, kekBits, rawGroup;
+    try {
+        if (typeof binding !== "string" || binding.length > 512
+            || !/^CistaNAS\/v8\/owner-password\/v1\/[0-9a-f]{32}\/[0-9a-f]{32}\/epoch-1\/[\s\S]+$/u.test(binding)
+            || !(passwordBytes instanceof Uint8Array) || passwordBytes.length < 1 || passwordBytes.length > 1024)
+            throw new Error("Invalid V8 owner scope or passphrase.");
+        const salt = crypto.getRandomValues(new Uint8Array(16));
+        const nonce = crypto.getRandomValues(new Uint8Array(12));
+        combinedSalt = await combineUserSalt(binding, salt);
+        argon = await argon2idBits(passwordBytes, combinedSalt, 4, 65536, 4);
+        kekBits = await pbkdf2Bits(argon, combinedSalt, 600000);
+        const kek = await crypto.subtle.importKey("raw", kekBits, "AES-GCM", false, ["encrypt"]);
+        rawGroup = crypto.getRandomValues(new Uint8Array(32));
+        const encrypted = new Uint8Array(await crypto.subtle.encrypt(
+            { name: "AES-GCM", iv: nonce, tagLength: 128 }, kek, rawGroup));
+        if (encrypted.length !== 48) throw new Error("Invalid V8 owner wrap geometry.");
+        return { salt: uint8ToBase64(salt), nonce: uint8ToBase64(nonce),
+            ciphertext: uint8ToBase64(encrypted.slice(0,32)), tag: uint8ToBase64(encrypted.slice(32)) };
+    } finally {
+        if (passwordBytes instanceof Uint8Array) passwordBytes.fill(0);
+        combinedSalt?.fill(0);
+        argon?.fill(0);
+        kekBits?.fill(0);
+        rawGroup?.fill(0);
+    }
+}
+
 // Slot derivation v1 uses raw Argon2id (not the owner-wrap PBKDF2
 // composition). The shared V8 managed core performs the context-bound HKDF,
 // deterministic KEM generation and re-verifies the signed slot/attachment.

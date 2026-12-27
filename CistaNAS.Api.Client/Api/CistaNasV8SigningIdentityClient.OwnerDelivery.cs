@@ -89,6 +89,28 @@ public sealed partial class CistaNasV8SigningIdentityClient
         return new(scope, volumeId, target.SlotId, body);
     }
 
+    // Browser uses its fixed raw Argon provider, then the same scope-bound signer.
+    // The group key is supplied by the authenticated local owner wrap opener.
+    internal V8OwnerDeliveryDraft PrepareOwnerDeliveryWithSigner(V8OwnerVolumesSession scope, Guid volumeId,
+        V8VerifiedShareTarget target, ReadOnlySpan<byte> groupKey, V8CommunicationIdentity.ScopedSigner signer)
+    {
+        GetExpectedOwnerScope(scope, volumeId);
+        if (!CanWriteExistingVolumeControlPlane) throw new NotSupportedException("V8 sharing is not advertised.");
+        ArgumentNullException.ThrowIfNull(target);
+        ArgumentNullException.ThrowIfNull(signer);
+        if (!ReferenceEquals(scope, target.Owner) || !signer.IsBoundTo(scope.DeploymentId, scope.Pin))
+            throw new ArgumentException("The verified share target or signer belongs to another login.");
+        var slot = target.Slot;
+        var expected = new V8SlotGroupKeyScope(scope.DeploymentId, slot.Policy.SlotId, volumeId, scope.OwnerId,
+            V8OwnerPasswordBootstrap.InitialKeyEpoch, slot.Policy.Generation, V8SlotSignatures.GetPolicyDigest(slot.Policy));
+        var attachment = V8SlotGroupKeyEnvelope.WrapForOwner(groupKey, expected, slot.Policy, slot.PolicySignature,
+            target.RecipientPin, target.RecipientSigningKey, slot.SlotEncryptionPublicKey);
+        var signature = signer.SignAttachment(scope.DeploymentId, scope.Pin, attachment);
+        byte[] body = JsonSerializer.SerializeToUtf8Bytes(new SignedKeyWire(attachment, signature), ReceiverSlotJson);
+        if (body.Length > 64 * 1024) throw new InvalidDataException("The signed V8 key envelope exceeds its body limit.");
+        return new(scope, volumeId, target.SlotId, body);
+    }
+
     /// <summary>Prepares an owner share from the password envelope read for the chosen volume
     /// and a separately verified recipient target. Only the sealed draft leaves this operation.
     /// Invoke off the UI thread; the caller owns and clears both passphrase buffers and must
