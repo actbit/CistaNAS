@@ -100,6 +100,59 @@ public partial class RustFsStorageE2ETests(RustFsFixture fixture, ITestOutputHel
         output.WriteLine($"RustFS 到達確認成功: Endpoint={fixture.RustFsEndpoint}, Bucket={RustFsFixture.Bucket}");
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task S3_LongOrdinaryNameKeepsChunkIdsIndependent(bool emoji)
+    {
+        string volume = $"s3-long-name-{Guid.NewGuid():N}";
+        string name = emoji ? string.Concat(Enumerable.Repeat("🚀", 63)) + "xyz" : new string('a', 255);
+        Assert.Equal(255, System.Text.Encoding.UTF8.GetByteCount(name));
+        const string password = "synthetic-s3-volume";
+        using var auth = CreateAuthClient();
+        var api = new CistaNasApiClient(auth);
+        using var creation = await auth.PostAsJsonAsync("/api/v1/volumes/", new
+        {
+            name = volume, username = RustFsFixture.Username, password, encrypted = true,
+        });
+        Assert.Equal(HttpStatusCode.Created, creation.StatusCode);
+        byte[] original = new byte[4 * 1024 * 1024 + 7];
+        new Random(155).NextBytes(original);
+        string path = $"/api/v1/files/{volume}/{Uri.EscapeDataString(name)}";
+        using var uploaded = await auth.PostAsync(path, new ByteArrayContent(original));
+        uploaded.EnsureSuccessStatusCode();
+
+        using var s3 = new AmazonS3Client(RustFsFixture.AccessKey, RustFsFixture.SecretKey,
+            new AmazonS3Config { ServiceURL = fixture.RustFsEndpoint, ForcePathStyle = true });
+        async Task<string[]> IdsAsync()
+        {
+            var listing = await s3.ListObjectsV2Async(new ListObjectsV2Request
+            {
+                BucketName = RustFsFixture.Bucket, Prefix = $"{volume}/chunks/"
+            });
+            return listing.S3Objects.Select(o => o.Key.Split('/')[2]).Distinct().ToArray();
+        }
+        var initial = Assert.Single(await IdsAsync());
+        Assert.Matches("^upload-[a-f0-9]{32}$", initial);
+        await api.LockVolumeAsync(volume);
+        await api.MountVolumeAsync(volume, password);
+        Assert.Equal(original, await auth.GetByteArrayAsync(path));
+
+        byte[] update = [41, 42, 43, 44];
+        int offset = 4 * 1024 * 1024 - 2;
+        var patched = await api.PatchFileRangeAsync(volume, name, offset, update);
+        Assert.Equal(name, patched.Name);
+        Assert.Equal(original.Length, patched.Length);
+        var after = await IdsAsync();
+        Assert.Contains(after, id => System.Text.RegularExpressions.Regex.IsMatch(id, "^patch-[a-f0-9]{32}$"));
+        Assert.All(after, id => Assert.Matches("^(upload|patch)-[a-f0-9]{32}$", id));
+        update.CopyTo(original, offset);
+        await api.LockVolumeAsync(volume);
+        await api.MountVolumeAsync(volume, password);
+        Assert.Equal(original, await auth.GetByteArrayAsync(path));
+        await api.LockVolumeAsync(volume);
+    }
+
     [Fact]
     public async Task S3_02_ServerEncryptedVolume_Creation_And_Mount()
     {
