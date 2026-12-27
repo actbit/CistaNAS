@@ -86,6 +86,25 @@ public sealed class OwnerSmokeApp : Application
         string[] paths = bodies.Select((b, i) => Path.Combine(root.CreateSubdirectory($"source-{i}").FullName, name)).ToArray();
         try
         {
+            // Test-only storage preflight, isolated from all signed application objects.
+            // The endpoint intentionally maps provider IO failure to 503; retain only
+            // the exception type/code and path length here, never provider paths or secrets.
+            string probeRoot = Path.Combine(root.FullName, "probe00");
+            var probe = new LocalStorageProvider(probeRoot, enableImmutableCreate: true);
+            string probeKey = V8StagedObjectManifest.ObjectKey(new V8FileDekContext(deployment, volume, Guid.NewGuid(), 1), Guid.NewGuid(), 0);
+            int probePathLength = Path.Combine(probeRoot, probeKey).Length;
+            try
+            {
+                using var bytes = new MemoryStream(new byte[] { 0x11, 0x22, 0x33 }, writable: false);
+                Require(await probe.TryCreateImmutableAsync(probeKey, bytes, ct), "isolated storage preflight immutable create");
+                Require((await probe.ReadAsync(probeKey, ct))?.SequenceEqual(new byte[] { 0x11, 0x22, 0x33 }) == true, "isolated storage preflight readback");
+                Console.WriteLine($"V8_DESKTOP_SMOKE_STORAGE_PREFLIGHT_OK PATH_LENGTH={probePathLength}");
+            }
+            catch (IOException ex)
+            {
+                Console.Error.WriteLine($"V8_DESKTOP_SMOKE_STORAGE_PREFLIGHT_FAIL PATH_LENGTH={probePathLength} HRESULT={ex.HResult:X8} NATIVE={(ex.InnerException as System.ComponentModel.Win32Exception)?.NativeErrorCode}");
+                throw;
+            }
             for (int i = 0; i < bodies.Length; i++) await File.WriteAllBytesAsync(paths[i], bodies[i], ct);
             await using (var setupHost = BuildHttps(writes: true, createNamed: true))
             {
