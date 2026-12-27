@@ -33,7 +33,11 @@ internal static class V8StockPgBrowserQualification
         async Task Login(IPage page, string account, string secret)
         {
             ct.ThrowIfCancellationRequested();
-            await page.GotoAsync(new Uri(origin, "/login").AbsoluteUri);
+            var navigation = await page.GotoAsync(new Uri(origin, "/login").AbsoluteUri);
+            Assert.NotNull(navigation);
+            Assert.Equal(200, navigation.Status);
+            Assert.Equal(origin.GetLeftPart(UriPartial.Authority), new Uri(page.Url).GetLeftPart(UriPartial.Authority));
+            await page.Locator("form input").Nth(0).WaitForAsync(new() { Timeout = timeout });
             await page.Locator("form input").Nth(0).FillAsync(account);
             await page.Locator("form input").Nth(0).PressAsync("Tab");
             await page.Locator("form input[type=password]").FillAsync(secret);

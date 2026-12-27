@@ -1647,6 +1647,15 @@ public sealed partial class V8SignedNamespaceRestoreTests
                         {
                             var config = StockPgConfiguration();
                             config.Environment["CistaNas__V8__NormalPostgreSqlWriteServing__DynamicSignedVolumeCreationEnabled"] = "true";
+#if CISTANAS_PG_BROWSER_QA
+                            // Same stock-build web root as the independently qualified SQLite browser fixture.
+                            // The source build's bin directory contains the server DLL, not the WASM index/assets.
+                            config.Environment["ASPNETCORE_ENVIRONMENT"] = "Production";
+                            string browserRoot = Path.GetFullPath(Path.Combine(Path.GetDirectoryName(program)!, "..", "..", "..", "wwwroot"));
+                            Assert.True(File.Exists(Path.Combine(browserRoot, "index.html")));
+                            config.Environment["ASPNETCORE_WEBROOT"] = browserRoot;
+#endif
+
                             config.Environment["CistaNas__V8__NormalPostgreSqlWriteServing__PasswordVaultControlPlaneEnabled"] = "true";
                             return config;
                         }
