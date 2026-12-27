@@ -51,7 +51,7 @@ public partial class V8OwnerVolumesWindow : Window
             MountLinux.Content = "読み書きでマウント";
         }
         bool writableDrive = session.Client.IsVerifiedNormalWriterSession || session.Client.IsVerifiedNormalLocalWriterSession;
-        DriveActions.IsVisible = MountService.SupportsDriveMount && (writableDrive || session.Client.IsNumericLoopbackSession
+        DriveActions.IsVisible = !session.Client.IsFirstOwnerCommissioningSession && MountService.SupportsDriveMount && (writableDrive || session.Client.IsNumericLoopbackSession
             || session.Client.IsVerifiedNormalReadOnlySession);
         if (DriveActions.IsVisible && writableDrive)
         {
@@ -532,7 +532,7 @@ public partial class V8OwnerVolumesWindow : Window
 
     private void SetDraftState()
     {
-        bool readOnly = _session?.Client.IsVerifiedNormalReadOnlySession == true;
+        bool readOnly = _session?.Client.IsVerifiedNormalReadOnlySession == true || _session?.Client.IsFirstOwnerCommissioningSession == true;
         bool controlReadOnly = _session?.Client.IsNormalControlPlaneReadOnly == true && _session.Client.CanCreateSignedOwnerVolume == false;
         bool canPrepare = !HasPending && !controlReadOnly;
         bool canSelect = _owner is not null && VolumeIds.SelectedItem is Guid && !HasPending;
