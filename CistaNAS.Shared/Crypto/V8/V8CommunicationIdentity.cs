@@ -69,6 +69,88 @@ public static partial class V8CommunicationIdentity
             throw new CryptographicException("The communication passphrase or metadata does not match the enrolled identity.");
     }
 
+    // The browser fixed Argon2id provider supplies only its ephemeral base.
+    // Keep the exact contextual HKDF and enrolled key proof shared with
+    // native signing. No expanded private key object is cached.
+    internal static ScopedSigner CreateScopedSignerFromArgonBase(byte[] baseKey, byte[] salt, int version,
+        Guid deploymentId, V8SlotSignerPin pin)
+    {
+        ArgumentNullException.ThrowIfNull(pin);
+        byte[] seed = DeriveSeedFromArgonBase(baseKey, salt, version, deploymentId, pin.UserId);
+        try
+        {
+            var key = MLDsaPrivateKeyParameters.FromSeed(MLDsaParameters.ml_dsa_65, seed);
+            RequireEnrolledKey(key, pin);
+            return new ScopedSigner(deploymentId, pin, seed);
+        }
+        catch { CryptographicOperations.ZeroMemory(seed); throw; }
+    }
+
+    private static byte[] DeriveSeedFromArgonBase(byte[] baseKey, byte[] salt, int version,
+        Guid deploymentId, string userId)
+    {
+        if (baseKey is not { Length: SeedSize } || salt is not { Length: SaltSize }
+            || version != DerivationVersion || deploymentId == Guid.Empty)
+            throw new CryptographicException("Invalid V8 communication derivation scope.");
+        ArgumentException.ThrowIfNullOrEmpty(userId);
+        if (StrictUtf8.GetByteCount(userId) > 256)
+            throw new ArgumentException("Invalid V8 communication identity user ID.", nameof(userId));
+        byte[] context = V7BinaryEncoding.EncodeDomain("CistaNAS/v8/communication-identity",
+            V7ContextField.Int32("version", version),
+            V7ContextField.String("algorithm", V8SlotSignatures.Algorithm),
+            V7ContextField.String("deploymentId", deploymentId.ToString("N")),
+            V7ContextField.String("userId", userId));
+        return HKDF.DeriveKey(HashAlgorithmName.SHA512, baseKey, SeedSize, salt, context);
+    }
+
+    internal sealed class ScopedSigner : IDisposable
+    {
+        private readonly object _gate = new();
+        private readonly Guid _deployment;
+        private readonly V8SlotSignerPin _pin;
+        private byte[]? _seed;
+        internal ScopedSigner(Guid deployment, V8SlotSignerPin pin, byte[] seed)
+            => (_deployment, _pin, _seed) = (deployment, pin, seed);
+
+        internal bool IsBoundTo(Guid deployment, V8SlotSignerPin pin)
+        {
+            lock (_gate) return _seed is not null && deployment == _deployment
+                && string.Equals(pin.UserId, _pin.UserId, StringComparison.Ordinal)
+                && string.Equals(pin.Fingerprint, _pin.Fingerprint, StringComparison.OrdinalIgnoreCase);
+        }
+
+        internal byte[] SignStatement(Guid deployment, V8SlotSignerPin pin, byte[] message)
+        {
+            lock (_gate)
+            {
+                if (!IsBoundTo(deployment, pin)) throw new CryptographicException("The V8 signing scope changed.");
+                var key = MLDsaPrivateKeyParameters.FromSeed(MLDsaParameters.ml_dsa_65, _seed!);
+                RequireEnrolledKey(key, _pin);
+                return V8SlotSignatures.Sign(message, key);
+            }
+        }
+
+        internal V8ConferredFileProof SignFileProof(Guid deployment, V8SlotSignerPin pin,
+            V8PinnedReadScope scope, ReadOnlySpan<byte> encryptedMetadata)
+        {
+            if (!V8ConferredFileVerification.ValidScope(scope) || scope.File.DeploymentId != deployment
+                || encryptedMetadata.Length is < 1 or > V8ConferredFileVerification.MaxEncryptedMetadataBytes)
+                throw new ArgumentException("The statement must match an exact file in the enrolled deployment.", nameof(scope));
+            byte[] digest = SHA256.HashData(encryptedMetadata);
+            var statement = V8ConferredFileVerification.SigningMessage(scope, pin.UserId, digest);
+            return new(scope, pin.UserId, digest, SignStatement(deployment, pin, statement));
+        }
+
+        public void Dispose()
+        {
+            lock (_gate)
+            {
+                if (_seed is { } seed) CryptographicOperations.ZeroMemory(seed);
+                _seed = null;
+            }
+        }
+    }
+
     private static MLDsaPrivateKeyParameters DerivePrivateKey(ReadOnlySpan<byte> passphraseUtf8,
         ReadOnlySpan<byte> salt, int version, Guid deploymentId, string userId)
     {
@@ -90,11 +172,6 @@ public static partial class V8CommunicationIdentity
             throw new ArgumentException("The V8 communication passphrase is not valid UTF-8.", nameof(passphraseUtf8));
         }
 
-        byte[] context = V7BinaryEncoding.EncodeDomain("CistaNAS/v8/communication-identity",
-            V7ContextField.Int32("version", version),
-            V7ContextField.String("algorithm", V8SlotSignatures.Algorithm),
-            V7ContextField.String("deploymentId", deploymentId.ToString("N")),
-            V7ContextField.String("userId", userId));
         byte[] saltBytes = salt.ToArray();
         byte[] passwordBytes = passphraseUtf8.ToArray();
         byte[]? baseKey = null;
@@ -104,7 +181,7 @@ public static partial class V8CommunicationIdentity
             // Fixed v1 parameters; never take KDF costs from network metadata.
             baseKey = Argon2idKdf.Derive(passwordBytes, saltBytes, timeCost: 4,
                 memoryKiB: 65536, parallelism: 4, length: SeedSize);
-            seed = HKDF.DeriveKey(HashAlgorithmName.SHA512, baseKey, SeedSize, saltBytes, context);
+            seed = DeriveSeedFromArgonBase(baseKey, saltBytes, version, deploymentId, userId);
             // The library retains expanded key material in managed memory and does not expose
             // erasure. Do not expose, serialize or cache that key object beyond the operation.
             return MLDsaPrivateKeyParameters.FromSeed(MLDsaParameters.ml_dsa_65, seed);

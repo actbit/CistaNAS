@@ -34,7 +34,7 @@ internal sealed record V8InitialOverlayWriteLimits
 // Isolated initial-draft primitive. Freeze reserves the exact canonical stream
 // without creating a visible file. No ordinary runtime registration.
 internal sealed class V8InitialOverlayStore(AppDbContext db, IStorageProvider storage,
-    V8SlotSignerPin pin, V8InitialOverlayWriteLimits policy)
+    V8SlotSignerPin pin, V8InitialOverlayWriteLimits policy, V8SequentialWriteLimits? mixedSequentialLimits = null)
 {
     private string Owner => pin.UserId;
 
@@ -80,9 +80,9 @@ internal sealed class V8InitialOverlayStore(AppDbContext db, IStorageProvider st
             || rows.Sum(r => r.ReservedCiphertextBytes) > policy.MaxRetainedBytes - charge
             || await V8SequentialInitialNameBinding.HasPendingAsync(db, file.DeploymentId, file.VolumeId, ct)
             || await V8SequentialInitialNameBinding.HasPendingOrdinaryAsync(db, file.DeploymentId, file.VolumeId, ct)
-            // Only authenticated completed overlay roots may precede this
-            // new draft. An unrelated sequential lineage still fails closed.
-            || !await VerifyPriorCompletedOverlaysAsync(file, rows, ct)
+            // Normal mixed roots retain their own exact signed G1/G2 proofs.
+            // Private overlay-only profiles retain their original admission rule.
+            || !await VerifyPriorCompletedOverlaysAsync(file, rows, ct, request.MaxPlainLength)
             || await db.Set<V8FileDescriptorRecord>().AsNoTracking().AnyAsync(r => r.DeploymentId == file.DeploymentId
                 && r.VolumeId == file.VolumeId && r.FileId == file.FileId, ct)
             || await db.Set<V8SaveOperationReceipt>().AsNoTracking().AnyAsync(r => r.DeploymentId == file.DeploymentId
@@ -154,7 +154,7 @@ internal sealed class V8InitialOverlayStore(AppDbContext db, IStorageProvider st
     }
 
     private async Task<bool> VerifyPriorCompletedOverlaysAsync(V8FileDekContext file,
-        IReadOnlyList<V8InitialOverlayDraftRecord> priorDrafts, CancellationToken ct)
+        IReadOnlyList<V8InitialOverlayDraftRecord> priorDrafts, CancellationToken ct, long? newLength = null)
     {
         var admissions = await db.Set<V8SequentialAdmissionRecord>().AsNoTracking()
             .Where(r => r.DeploymentId == file.DeploymentId && r.VolumeId == file.VolumeId)
@@ -162,9 +162,36 @@ internal sealed class V8InitialOverlayStore(AppDbContext db, IStorageProvider st
         if (admissions.Length > V8SequentialWriteLimits.MaxSupportedInitialNamedRoots
             || priorDrafts.Any(r => !ValidRow(r) || !r.Completed || r.FileId == file.FileId
                 || r.KeyEpoch != file.KeyEpoch || r.OwnerId != Owner || r.OwnerFingerprint != pin.Fingerprint.ToUpperInvariant())
-            || admissions.Any(a => !priorDrafts.Any(r => r.FileId == a.FileId))
+            || admissions.Any(a => !priorDrafts.Any(r => r.FileId == a.FileId)
+                && (mixedSequentialLimits is null || a.InitialOverlayDraftId is not null))
             || priorDrafts.Select(r => r.FileId).Distinct().Count() != priorDrafts.Count)
             return false;
+        // A direct known-length root is distinct from an overlay root, never a
+        // substitute for a missing overlay record. Both consume the same
+        // retained sequential root/row/byte ceilings. A new overlay may not
+        // reserve against an already full direct-stream set.
+        if (mixedSequentialLimits is { } sequential)
+        {
+            if (policy.MaxDrafts > sequential.MaxStreamedInitialRoots || policy.MaxPlainLength > sequential.MaxPlainLength
+                || admissions.Any(r => r.FormatVersion != 1 || r.ExpectedPlaintextLength < 0
+                    || r.ExpectedPlaintextLength > V8SequentialSavePreparation.MaxSupportedPlainLength
+                    || r.ReservedCiphertextBytes != E2eeCrypto.ComputeEncryptedLength(r.ExpectedPlaintextLength,
+                        V8SequentialSavePreparation.PlainChunkLimit)
+                    || r.ExpectedGeneration != 0 && r.InitialOverlayDraftId is not null))
+                return false;
+            var draftFiles = priorDrafts.Select(r => r.FileId).ToArray();
+            if (await db.Set<V8InitialOverlayCandidateRecord>().AsNoTracking().AnyAsync(r =>
+                r.DeploymentId == file.DeploymentId && r.VolumeId == file.VolumeId
+                && r.FileId != file.FileId && !draftFiles.Contains(r.FileId), ct)) return false;
+            int roots = admissions.Select(r => r.FileId).Distinct().Count();
+            long bytes = admissions.Sum(r => r.ReservedCiphertextBytes);
+            if (roots > sequential.MaxStreamedInitialRoots || admissions.Length > 2 * sequential.MaxStreamedInitialRoots
+                || bytes > sequential.MaxRetainedCiphertextBytes) return false;
+            if (newLength is long length && (length < 0 || length > sequential.MaxPlainLength
+                || roots >= sequential.MaxStreamedInitialRoots || admissions.Length >= 2 * sequential.MaxStreamedInitialRoots
+                || bytes > sequential.MaxRetainedCiphertextBytes - E2eeCrypto.ComputeEncryptedLength(length,
+                    V8SequentialSavePreparation.PlainChunkLimit))) return false;
+        }
         foreach (var draft in priorDrafts)
         {
             var initial = admissions.Where(a => a.FileId == draft.FileId && a.ExpectedGeneration == 0).Take(2).ToArray();
@@ -281,7 +308,7 @@ internal sealed class V8InitialOverlayStore(AppDbContext db, IStorageProvider st
             var priorDrafts = await Drafts(db, file.DeploymentId, file.VolumeId).Where(r => r.FileId != file.FileId)
                 .Take(V8SequentialWriteLimits.MaxSupportedStreamedInitialRoots + 1).ToArrayAsync(ct);
             if (priorDrafts.Length >= V8SequentialWriteLimits.MaxSupportedStreamedInitialRoots
-                || !await VerifyPriorCompletedOverlaysAsync(file, priorDrafts, ct)
+                || !await VerifyPriorCompletedOverlaysAsync(file, priorDrafts, ct, exactLength)
                 || await admissions.AnyAsync(ct) || await V8AtomicNamedCreate.CheckExactInitialStreamNameAsync(db, request.InitialName, Owner, ct) != V8DescriptorWriteResult.Written
                 || await db.Set<V8InitialOverlayDraftRecord>().Where(r => r.DeploymentId == file.DeploymentId && r.VolumeId == file.VolumeId
                     && r.FileId == file.FileId && r.DraftId == request.DraftId && !r.Completed && r.FrozenPlaintextLength == null)

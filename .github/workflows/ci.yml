@@ -733,6 +733,53 @@ jobs:
       - run: >-
           dotnet test CistaNAS.PlaywrightTests/CistaNAS.PlaywrightTests.csproj --no-build
           --logger "trx;LogFileName=browser.trx" --results-directory artifacts/test-results
+      - name: Verify V8 browser through stock HTTPS and independent restored pair
+        shell: bash
+        run: |
+          mkdir QaV8StockBrowser
+          cat > QaV8StockBrowser/QaV8StockBrowser.csproj <<'EOF'
+          <Project Sdk="Microsoft.NET.Sdk">
+            <PropertyGroup><TargetFramework>net10.0</TargetFramework><Nullable>enable</Nullable><ImplicitUsings>enable</ImplicitUsings><AssemblyName>CistaNAS.Tests</AssemblyName></PropertyGroup>
+            <ItemGroup>
+              <ProjectReference Include="../CistaNAS.Web/CistaNAS.Web.csproj" />
+              <ProjectReference Include="../CistaNAS.Api.Client/CistaNAS.Api.Client.csproj" />
+              <ProjectReference Include="../CistaNAS.FileSystem/CistaNAS.FileSystem.csproj" />
+              <Compile Include="../CistaNAS.Tests/V8NamedSequentialOwnerReopenHttpsTests.cs" />
+              <Compile Include="../CistaNAS.Tests/V8NamedSequentialKnownLengthKernelFixture.cs" />
+              <Compile Include="../CistaNAS.PlaywrightTests/StockFixture/V8NormalBrowserStockFixture.cs" />
+              <PackageReference Include="Microsoft.NET.Test.Sdk" Version="18.13.0" />
+              <PackageReference Include="xunit" Version="2.9.3" />
+              <PackageReference Include="xunit.runner.visualstudio" Version="3.1.5" />
+              <PackageReference Include="Microsoft.Playwright" Version="1.61.0" />
+            </ItemGroup>
+          </Project>
+          EOF
+          dotnet build QaV8StockBrowser -c Debug -m:1 -p:BuildInParallel=false
+          CISTANAS_QA_SEQ_KERNEL=0 CISTANAS_QA_V8_PROGRAM_DLL="$PWD/CistaNAS.Web/bin/Debug/net10.0/CistaNAS.Web.dll" \
+            dotnet test QaV8StockBrowser --no-build -c Debug \
+            --filter "FullyQualifiedName=CistaNAS.Tests.V8NamedSequentialOwnerReopenHttpsTests.NormalHttpsBrowserOwnerReadsStockAndIndependentPair" \
+            --logger "console;verbosity=normal" --logger "trx;LogFileName=v8-stock-browser.trx" --results-directory artifacts/test-results
+          grep -F "V8_NORMAL_BROWSER_NAMESPACE_MUTATIONS PHASE=0 MKDIR_FILE_MOVE_DIRECTORY_MOVE_FILE_RETURN_EMPTY_UNLINK" artifacts/test-results/v8-stock-browser.trx
+          grep -F "V8_NORMAL_MIXED_ROOT_NATIVE_SHA F88008FB66C560755DD47EE61B2F72DDD8C36A48545728FCB32E1239F45D0725 PHASE=1 BYTES=4099" artifacts/test-results/v8-stock-browser.trx
+          grep -F "V8_NORMAL_MIXED_ROOT_NATIVE_SHA F88008FB66C560755DD47EE61B2F72DDD8C36A48545728FCB32E1239F45D0725 PHASE=2 BYTES=4099" artifacts/test-results/v8-stock-browser.trx
+          grep -F "V8_NORMAL_WRITER_INITIAL_CAPACITY_RETAINED SLOTS=0 PHASE=1 NORMAL=True" artifacts/test-results/v8-stock-browser.trx
+          grep -F "V8_NORMAL_BROWSER_UPLOAD_G1_SHA 058A4BA678D8CB495B664781511333D33FDE15AB1274725E1E58D494EB4B9499 BYTES=2097220" artifacts/test-results/v8-stock-browser.trx
+          grep -F "V8_NORMAL_BROWSER_UPLOAD_G2_SHA 250F641339EDF5C78E757A1BD58103E9FA3AB129B2C0AD22BAB629209DB44A34 BYTES=2097257" artifacts/test-results/v8-stock-browser.trx
+          grep -F "V8_NORMAL_BROWSER_UPLOAD_G3_SHA 9B18388160F96BD06048C2E5635BF725EB9E20D58FC3007A7B5B798F93178A98 BYTES=2097294" artifacts/test-results/v8-stock-browser.trx
+          for phase in 0 1 2; do
+            grep -F "V8_NORMAL_BROWSER_UPLOAD_RECEIVER_G3_SHA 9B18388160F96BD06048C2E5635BF725EB9E20D58FC3007A7B5B798F93178A98 PHASE=$phase BYTES=2097294" artifacts/test-results/v8-stock-browser.trx
+          done
+          for phase in 0 1 2; do
+            grep -F "V8_NORMAL_BROWSER_STOCK_TEXT_SHA AAEB3EE9DA045A587CF1485C03D5C5D6EADFB6B34AC74C3B9EB2D873193196A7 PHASE=$phase BYTES=2093 LIMIT_BEFORE_BODY" artifacts/test-results/v8-stock-browser.trx
+            grep -F "V8_NORMAL_BROWSER_PHOTO_STOCK_PAIR_SHA 47692E020B587432A498EFE11C68CCE1732B7D38F55E640D26A3227C9452E489 PHASE=$phase BYTES=1896" artifacts/test-results/v8-stock-browser.trx
+            grep -F "V8_NORMAL_BROWSER_STOCK_PHOTO_CANVAS 601x601 PHASE=$phase DECODED_CAP_REFUSED PIXEL_VERIFIED" artifacts/test-results/v8-stock-browser.trx
+            grep -F "V8_NORMAL_BROWSER_EXPLICIT_DOWNLOAD_SHA AAEB3EE9DA045A587CF1485C03D5C5D6EADFB6B34AC74C3B9EB2D873193196A7 PHASE=$phase BYTES=2093" artifacts/test-results/v8-stock-browser.trx
+            grep -F "V8_NORMAL_BROWSER_EXPLICIT_NATIVE_SINK_SHA AAEB3EE9DA045A587CF1485C03D5C5D6EADFB6B34AC74C3B9EB2D873193196A7 PHASE=$phase SYNTHETIC_PICKER" artifacts/test-results/v8-stock-browser.trx
+            grep -F "V8_NORMAL_BROWSER_RECEIVED_STOCK_TEXT_SHA AAEB3EE9DA045A587CF1485C03D5C5D6EADFB6B34AC74C3B9EB2D873193196A7 PHASE=$phase BYTES=2093 WRONG_PIN_SLOT_REFUSED" artifacts/test-results/v8-stock-browser.trx
+            grep -F "V8_NORMAL_BROWSER_RECEIVED_DOWNLOAD_SHA AAEB3EE9DA045A587CF1485C03D5C5D6EADFB6B34AC74C3B9EB2D873193196A7 PHASE=$phase BYTES=2093" artifacts/test-results/v8-stock-browser.trx
+            grep -F "V8_NORMAL_BROWSER_RECEIVED_NATIVE_SINK_SHA AAEB3EE9DA045A587CF1485C03D5C5D6EADFB6B34AC74C3B9EB2D873193196A7 PHASE=$phase SYNTHETIC_PICKER" artifacts/test-results/v8-stock-browser.trx
+            grep -F "V8_NORMAL_BROWSER_RECEIVED_PHOTO_CANVAS 601x601 PHASE=$phase PIXEL_VERIFIED" artifacts/test-results/v8-stock-browser.trx
+          done
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         if: always()
         with:

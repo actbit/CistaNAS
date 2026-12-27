@@ -83,6 +83,18 @@ public sealed partial class CistaNasV8SigningIdentityClient
             received.Attachment, received.Signature, received.OwnerSigningKey);
     }
 
+    internal byte[] OpenReceivedKeyFromArgonBase(V8ReceiverSlotsSession scope, V8ReceivedKey received, byte[] baseKey)
+    {
+        RequireReceiverScope(scope);
+        ArgumentNullException.ThrowIfNull(received);
+        if (!ReferenceEquals(scope, received.Login))
+            throw new ArgumentException("The received V8 key belongs to another bound login.", nameof(received));
+        var slot = received.Slot;
+        return V8SlotGroupKeyEnvelope.OpenForRecipientFromArgonBase(baseKey, received.Expected, slot.Policy,
+            slot.PolicySignature, scope.TrustedPin, scope.SigningPublicKey, slot.SlotEncryptionPublicKey,
+            received.Attachment, received.Signature, received.OwnerSigningKey);
+    }
+
     private sealed record ReceivedKeyWire(SignedKeyWire Signed, byte[] OwnerSigningPublicKey);
     private sealed record SignedKeyWire(V8SlotAttachment Attachment, byte[] Signature);
 }

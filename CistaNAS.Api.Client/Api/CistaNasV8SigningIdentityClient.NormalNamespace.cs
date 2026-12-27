@@ -26,14 +26,30 @@ public sealed partial class CistaNasV8SigningIdentityClient
         }
     }
 
-    internal async Task<NormalNamespaceDraft> PrepareNormalNamespaceActionAsync(V8OwnerVolumesSession login,
+    internal Task<NormalNamespaceDraft> PrepareNormalNamespaceActionAsync(V8OwnerVolumesSession login,
         V8OwnOwnerVolume volume, V8ContactIdentityCard card, NormalNamespaceAction action,
         NormalNamespaceSelection? source, string? destination, ReadOnlyMemory<byte> volumePassword,
         ReadOnlyMemory<byte> communicationPassword, CancellationToken loginLifetime, CancellationToken ct)
+        => PrepareNormalNamespaceCoreAsync(login, volume, card, action, source, destination, volumePassword,
+            communicationPassword, default, null, loginLifetime, ct);
+
+    internal Task<NormalNamespaceDraft> PrepareNormalNamespaceActionWithCryptoAsync(V8OwnerVolumesSession login,
+        V8OwnOwnerVolume volume, V8ContactIdentityCard card, NormalNamespaceAction action,
+        NormalNamespaceSelection? source, string? destination, ReadOnlyMemory<byte> unlockedGroupKey,
+        V8CommunicationIdentity.ScopedSigner signer, CancellationToken loginLifetime, CancellationToken ct)
+        => PrepareNormalNamespaceCoreAsync(login, volume, card, action, source, destination, default, default,
+            unlockedGroupKey, signer ?? throw new ArgumentNullException(nameof(signer)), loginLifetime, ct);
+
+    private async Task<NormalNamespaceDraft> PrepareNormalNamespaceCoreAsync(V8OwnerVolumesSession login,
+        V8OwnOwnerVolume volume, V8ContactIdentityCard card, NormalNamespaceAction action,
+        NormalNamespaceSelection? source, string? destination, ReadOnlyMemory<byte> volumePassword,
+        ReadOnlyMemory<byte> communicationPassword, ReadOnlyMemory<byte> unlockedGroupKey,
+        V8CommunicationIdentity.ScopedSigner? signer, CancellationToken loginLifetime, CancellationToken ct)
     {
         RequireOwnerVolumesSession(login);
         if (!loginLifetime.CanBeCanceled || volume.Scope != GetExpectedOwnerScope(login, volume.Scope.VolumeId)
-            || communicationPassword.Length is < 1 or > 4096 || !Enum.IsDefined(action)
+            || (signer is null ? communicationPassword.Length is < 1 or > 4096
+                : unlockedGroupKey.Length != 32 || !signer.IsBoundTo(login.DeploymentId, login.Pin)) || !Enum.IsDefined(action)
             || (action == NormalNamespaceAction.CreateDirectory) != (source is null)
             || (action == NormalNamespaceAction.Remove) != (destination is null))
             throw new ArgumentException("An explicit exact normal owner namespace action is required.");
@@ -43,8 +59,16 @@ public sealed partial class CistaNasV8SigningIdentityClient
         byte[] group = [], communication = communicationPassword.ToArray();
         try
         {
-            using (var unlocked = V8OwnerPasswordBootstrap.Open(volume.Scope, volume.PasswordWrap, volumePassword.Span))
+            if (signer is null)
+            {
+                using var unlocked = V8OwnerPasswordBootstrap.Open(volume.Scope, volume.PasswordWrap, volumePassword.Span);
                 group = unlocked.Borrow().ToArray();
+            }
+            else group = unlockedGroupKey.ToArray();
+            V8AuthenticatedNamespaceRecord Seal(string name, V8NamespaceMutation mutation)
+                => signer is null ? V8NamespaceRecords.Seal(name, group, mutation, login.Pin, communication,
+                    login.SigningSalt, login.SigningDerivationVersion)
+                : V8NamespaceRecords.SealWithSigner(name, group, mutation, login.Pin, signer);
             var snapshot = await ListVerifiedOwnerNamespaceAsync(login, card, volume.Scope.VolumeId, volume.Scope.KeyEpoch,
                 group, loginLifetime, source?.CatalogRevision ?? 0, stop).ConfigureAwait(false)
                 ?? throw new InvalidDataException("A current verified namespace is required.");
@@ -96,8 +120,8 @@ public sealed partial class CistaNasV8SigningIdentityClient
                 if (snapshot.Entries.Count >= V8NamespaceProjection.MaxEntries
                     || !await IsNamedOwnerNestedDirectoryAvailableAsync(login, stop).ConfigureAwait(false))
                     throw new InvalidDataException("The directory capability or namespace capacity is unavailable.");
-                var signed = V8NamespaceRecords.Seal(leaf!, group, new(volume.Scope.DeploymentId, id, operation, parentId,
-                    null, volume.Scope.KeyEpoch, 1, 0, operation), login.Pin, communication, login.SigningSalt, login.SigningDerivationVersion);
+                var signed = Seal(leaf!, new(volume.Scope.DeploymentId, id, operation, parentId,
+                    null, volume.Scope.KeyEpoch, 1, 0, operation));
                 return new(this, login, id, $"フォルダー作成: {destination}", loginLifetime, token => parentId is null
                     ? CreateVerifiedOwnerRootDirectoryAsync(login, signed, loginLifetime, token)
                     : CreateVerifiedOwnerNestedDirectoryAsync(login, signed, loginLifetime, token));
@@ -109,12 +133,12 @@ public sealed partial class CistaNasV8SigningIdentityClient
                 if (!(file ? await IsOwnerFileMoveAvailableAsync(login, stop).ConfigureAwait(false)
                     : await IsOwnerDirectoryMutationAvailableAsync(login, stop).ConfigureAwait(false)))
                     throw new InvalidDataException("The exact move capability is unavailable.");
-                var proposed = V8NamespaceRecords.Seal(leaf!, group, previous.Mutation with
+                var proposed = Seal(leaf!, previous.Mutation with
                 {
                     ParentNodeId = parentId, NodeRevision = checked(previous.Mutation.NodeRevision + 1),
                     ContentGeneration = entry.FileScope?.ContentGeneration ?? 0, OperationId = operation,
                     PreviousNameSha256 = V8NamespaceRecords.PreviousNameDigest(previous), IsReplacement = false,
-                }, login.Pin, communication, login.SigningSalt, login.SigningDerivationVersion);
+                });
                 return new(this, login, id, $"移動・名前変更: {source!.Path} → {destination}", loginLifetime, token => file
                     ? MoveVerifiedOwnerFileAsync(login, previous, proposed, loginLifetime, token)
                     : MoveVerifiedOwnerDirectoryAsync(login, previous, proposed, loginLifetime, token));
@@ -123,8 +147,10 @@ public sealed partial class CistaNasV8SigningIdentityClient
             {
                 if (!await IsOwnerFileUnlinkAvailableAsync(login, stop).ConfigureAwait(false))
                     throw new InvalidDataException("The exact file removal capability is unavailable.");
-                var proof = V8NamespaceRecords.SealFileUnlink(previous, current.ContentGeneration, operation,
-                    login.Pin, communication, login.SigningSalt, login.SigningDerivationVersion);
+                var proof = signer is null
+                    ? V8NamespaceRecords.SealFileUnlink(previous, current.ContentGeneration, operation,
+                        login.Pin, communication, login.SigningSalt, login.SigningDerivationVersion)
+                    : V8NamespaceRecords.SealFileUnlinkWithSigner(previous, current.ContentGeneration, operation, login.Pin, signer);
                 return new(this, login, id, $"ファイル削除: {source!.Path}（世代 {current.ContentGeneration}）", loginLifetime,
                     token => UnlinkVerifiedOwnerFileAsync(login, proof, loginLifetime, token));
             }
@@ -132,8 +158,10 @@ public sealed partial class CistaNasV8SigningIdentityClient
                 throw new InvalidDataException("The directory must be empty. Recursive removal is not available.");
             if (!await IsOwnerDirectoryMutationAvailableAsync(login, stop).ConfigureAwait(false))
                 throw new InvalidDataException("The exact directory removal capability is unavailable.");
-            var unlink = V8NamespaceRecords.SealDirectoryUnlink(previous, operation, login.Pin,
-                communication, login.SigningSalt, login.SigningDerivationVersion);
+            var unlink = signer is null
+                ? V8NamespaceRecords.SealDirectoryUnlink(previous, operation, login.Pin,
+                    communication, login.SigningSalt, login.SigningDerivationVersion)
+                : V8NamespaceRecords.SealDirectoryUnlinkWithSigner(previous, operation, login.Pin, signer);
             return new(this, login, id, $"空フォルダー削除: {source!.Path}", loginLifetime,
                 token => UnlinkVerifiedOwnerDirectoryAsync(login, unlink, loginLifetime, token));
         }
