@@ -52,17 +52,20 @@ public sealed partial class V8OwnerVolumesViewModel
         SelectedExistingFile = null;
         ExistingFiles.Clear();
         HasExistingFiles = false;
+        SelectedNamespaceEntry = null;
+        NamespaceEntries.Clear();
     }
 
     private bool _admittedFile;
     private int _nextFileChunk;
     private bool _commitAttempted;
     [ObservableProperty] private string _fileSigningPassword = "";
-    public bool CanPrepareFile => !HasFileDraft;
+    public bool CanPrepareFile => !HasFileDraft && !HasNamespaceDraft;
+    public bool CanPrepareFileInFolder => IsNormalWriter && CanPrepareFile && SelectedNamespaceEntry is { FileScope: null };
     [ObservableProperty] private string _filePassword = "";
     [ObservableProperty] private string _filePrepared = "";
     [ObservableProperty] private string _fileStatus = "";
-    [ObservableProperty, NotifyPropertyChangedFor(nameof(CanPrepareFile))] private bool _hasFileDraft;
+    [ObservableProperty, NotifyPropertyChangedFor(nameof(CanPrepareFile)), NotifyPropertyChangedFor(nameof(CanPrepareFileInFolder))] private bool _hasFileDraft;
 
 
     private async Task<V8VerifiedNamespace?> ReadExistingNamesAsync(V8EnrollmentSession scope,
@@ -86,7 +89,7 @@ public sealed partial class V8OwnerVolumesViewModel
     [RelayCommand]
     private Task ListExistingFilesAsync(CancellationToken ct) => Operate(ct, async (scope, op, stop) =>
     {
-        if (_owner is not { } owner || SelectedId is not { } volumeId || HasFileDraft) return;
+        if (_owner is not { } owner || SelectedId is not { } volumeId || !CanPrepareFile) return;
         ClearExistingFiles();
         byte[] password = [];
         string entered = FilePassword;
@@ -106,6 +109,10 @@ public sealed partial class V8OwnerVolumesViewModel
                 foreach (var entry in names?.Entries ?? [])
                     if (entry is { FileScope: { } file, VerifiedMetadata: not null })
                         ExistingFiles.Add(new(entry.RelativePath, file, names!.CatalogRevision));
+                if (IsNormalWriter && names is not null)
+                    foreach (var entry in names.Entries)
+                        if (entry.AuthenticatedName?.Mutation is { } mutation)
+                            NamespaceEntries.Add(new(entry.RelativePath, mutation.NodeId, mutation.NodeRevision, entry.FileScope, names.CatalogRevision));
                 HasExistingFiles = ExistingFiles.Count > 0;
                 FileStatus = HasExistingFiles ? (IsReadOnly ? "ファイルを選んで閲覧してください。" : "ファイルを選んで閲覧するか、置換を準備してください。")
                     : "照合できるファイルはありません。";
@@ -120,14 +127,19 @@ public sealed partial class V8OwnerVolumesViewModel
     public Task PrepareFileAsync(Func<CancellationToken, Task<FileSource?>> pick, CancellationToken ct = default)
         => PrepareFileCoreAsync(pick, null, ct);
 
+    public Task PrepareFileInFolderAsync(Func<CancellationToken, Task<FileSource?>> pick, CancellationToken ct = default)
+        => CanPrepareFileInFolder && SelectedNamespaceEntry is { FileScope: null } folder
+            ? PrepareFileCoreAsync(pick, null, ct, folder) : Task.CompletedTask;
+
     public Task PrepareReplacementAsync(Func<CancellationToken, Task<FileSource?>> pick, CancellationToken ct = default)
         => SelectedExistingFile is { } target ? PrepareFileCoreAsync(pick, target, ct) : Task.CompletedTask;
 
-    private Task PrepareFileCoreAsync(Func<CancellationToken, Task<FileSource?>> pick, ExistingFileChoice? target, CancellationToken ct)
+    private Task PrepareFileCoreAsync(Func<CancellationToken, Task<FileSource?>> pick, ExistingFileChoice? target, CancellationToken ct, NamespaceChoice? folder = null)
         => Operate(ct, async (scope, op, stop) =>
         {
             if (IsReadOnly || _owner is not { } owner || SelectedId is not { } volumeId || !CanPrepareFile
-                || (target is not null && (target.Scope.File.VolumeId != volumeId || SelectedExistingFile != target))) return;
+                || (target is not null && (target.Scope.File.VolumeId != volumeId || SelectedExistingFile != target))
+                || (folder is not null && (!IsNormalWriter || SelectedNamespaceEntry != folder))) return;
             ClearOwnerPreview();
             byte[] secret = [], signing = [];
             try
@@ -153,7 +165,7 @@ public sealed partial class V8OwnerVolumesViewModel
                     ?? throw new InvalidOperationException();
                 if (normalStreaming)
                 {
-                    await PrepareNormalStreamAsync(scope, op, stop, owner, volume, target, pick, secret, signing);
+                    await PrepareNormalStreamAsync(scope, op, stop, owner, volume, target, pick, secret, signing, folder);
                     return;
                 }
                 if (target is not null)
@@ -198,7 +210,7 @@ public sealed partial class V8OwnerVolumesViewModel
                     FileStatus = "保存先を確認してから送信してください。";
                 });
             }
-            catch (Exception ex) when (ex is ArgumentException or IOException or CryptographicException
+            catch (Exception ex) when (ex is ArgumentException or IOException or InvalidDataException or CryptographicException
                 or HttpRequestException or NotSupportedException or InvalidOperationException)
             {
                 if (!stop.IsCancellationRequested)
@@ -213,7 +225,7 @@ public sealed partial class V8OwnerVolumesViewModel
 
     private async Task PrepareNormalStreamAsync(V8EnrollmentSession scope, ClientSessionOperation op,
         CancellationToken stop, V8OwnerVolumesSession owner, V8OwnOwnerVolume volume, ExistingFileChoice? existing,
-        Func<CancellationToken, Task<FileSource?>> pick, byte[] volumePassword, byte[] communication)
+        Func<CancellationToken, Task<FileSource?>> pick, byte[] volumePassword, byte[] communication, NamespaceChoice? folder)
     {
         if (_identity?.Enrollment?.Card is not { } card) throw new InvalidOperationException("Missing verified identity.");
         FileSource? source = await pick(stop);
@@ -222,9 +234,11 @@ public sealed partial class V8OwnerVolumesViewModel
         try
         {
             var chosen = source;
+            var parent = folder is null ? null : new CistaNasV8SigningIdentityClient.NormalNamespaceSelection(folder.Path,
+                folder.NodeId, folder.NodeRevision, folder.FileScope, folder.CatalogRevision);
             draft = await scope.Client.PrepareNormalOwnerStreamAsync(owner, volume, card, chosen.DisplayName, chosen.Length,
-                existing?.Path, existing?.Scope, existing?.CatalogRevision ?? 0, volumePassword, communication,
-                scope.Cancellation, stop);
+                existing?.Path, existing?.Scope, existing?.CatalogRevision ?? folder?.CatalogRevision ?? 0, volumePassword, communication,
+                scope.Cancellation, stop, parent);
             var prepared = draft;
             op.Commit(() =>
             {
@@ -234,7 +248,7 @@ public sealed partial class V8OwnerVolumesViewModel
                 _replacement = existing;
                 HasFileDraft = true;
                 FilePrepared = existing is null
-                    ? $"未送信: {chosen.DisplayName}（{chosen.Length:N0} バイト）\n保存先ルート: {volume.Scope.VolumeId:D}、ファイル ID {prepared.Target.File.FileId:D}"
+                    ? $"未送信: {chosen.DisplayName}（{chosen.Length:N0} バイト）\n保存先: {prepared.DestinationPath}、ボリューム {volume.Scope.VolumeId:D}、ファイル ID {prepared.Target.File.FileId:D}"
                     : $"未送信: {existing.Path}（世代 {existing.Scope.ContentGeneration}）の内容を置換\n入力: {chosen.DisplayName}（{chosen.Length:N0} バイト）\n保存先の名前は変わりません。";
                 FileStatus = "保存先を確認してください。確認後に選択ファイルを順次読み込み、暗号化して保存します。";
                 source = null;

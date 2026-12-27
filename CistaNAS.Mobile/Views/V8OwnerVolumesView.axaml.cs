@@ -90,6 +90,12 @@ public partial class V8OwnerVolumesView : UserControl
             await vm.PrepareFileAsync(PickFileAsync);
     }
 
+    private async void PrepareFileInFolderClick(object? sender, RoutedEventArgs e)
+    {
+        if (DataContext is V8OwnerVolumesViewModel vm)
+            await vm.PrepareFileInFolderAsync(PickFileAsync);
+    }
+
     private async void PrepareReplacementClick(object? sender, RoutedEventArgs e)
     {
         if (DataContext is V8OwnerVolumesViewModel vm)
