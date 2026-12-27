@@ -18,7 +18,7 @@ internal sealed class V8NormalWriteServing(Guid deployment, V8SequentialWriterDr
     string? certificatePassword, IStorageProvider storage, Func<AppDbContext> open,
     V8NormalWriterAdmissionLimits limits, Func<CancellationToken, Task> close, IAsyncDisposable? ownedStorage = null, bool existingVolumeControlPlane = false,
     V8PostgreSqlWriterAdmission.State? dynamicClaim = null, IReadOnlyList<V8QuiescedLocalPair.VolumeCut>? dynamicPins = null,
-    V8PostgreSqlWriterAdmission.State? vaultClaim = null) : IAsyncDisposable
+    V8PostgreSqlWriterAdmission.State? vaultClaim = null, bool requireSignedVolumeCreationProofs = false) : IAsyncDisposable
 {
     internal Guid DeploymentId => deployment;
     internal V8SequentialWriterDrain Drain => drain;
@@ -28,8 +28,13 @@ internal sealed class V8NormalWriteServing(Guid deployment, V8SequentialWriterDr
     internal bool ExistingVolumeControlPlane => existingVolumeControlPlane;
     internal bool DynamicSignedVolumeCreation => dynamicClaim is not null && dynamicPins is not null;
     internal V8PostgreSqlWriterAdmission.State? VaultClaim => vaultClaim;
+    internal const string StrictSignedOwnerMode = "verified-normal-writer-strict-signed-volume-control-v1";
+    internal const string StrictSignedVaultMode = "verified-normal-writer-strict-signed-volume-vault-control-v1";
+    internal string? SignedOwnerMode => DynamicSignedVolumeCreation ? requireSignedVolumeCreationProofs
+        ? StrictSignedOwnerMode : "verified-normal-writer-signed-volume-control-v1" : null;
     internal string? VaultOwnerMode => vaultClaim is null ? null : DynamicSignedVolumeCreation
-        ? "verified-normal-writer-signed-volume-vault-control-v1" : "verified-normal-writer-existing-vault-control-v1";
+        ? requireSignedVolumeCreationProofs ? StrictSignedVaultMode : "verified-normal-writer-signed-volume-vault-control-v1"
+        : "verified-normal-writer-existing-vault-control-v1";
     internal V8SlotSignerPin? FindPinnedOwner(string ownerId)
     {
         if (!DynamicSignedVolumeCreation) return null;
@@ -57,7 +62,9 @@ internal sealed class V8NormalWriteServing(Guid deployment, V8SequentialWriterDr
         CancellationToken ct = default)
     {
         var mode = options.V8.NormalPostgreSqlWriteServing;
-        if (options.V8.NormalLocalWriteServing.ExistingVolumeControlPlaneEnabled || options.V8.NormalHttpsWriteServing.ExistingVolumeControlPlaneEnabled
+        if (options.V8.NormalLocalWriteServing.RequireSignedVolumeCreationProofs || options.V8.NormalHttpsWriteServing.RequireSignedVolumeCreationProofs
+            || mode.RequireSignedVolumeCreationProofs && (!mode.Enabled || !mode.ExistingVolumeControlPlaneEnabled || !mode.DynamicSignedVolumeCreationEnabled)
+            || options.V8.NormalLocalWriteServing.ExistingVolumeControlPlaneEnabled || options.V8.NormalHttpsWriteServing.ExistingVolumeControlPlaneEnabled
             || options.V8.NormalLocalWriteServing.DynamicSignedVolumeCreationEnabled || options.V8.NormalHttpsWriteServing.DynamicSignedVolumeCreationEnabled
             || options.V8.NormalLocalWriteServing.PasswordVaultControlPlaneEnabled || options.V8.NormalHttpsWriteServing.PasswordVaultControlPlaneEnabled
             || (mode.DynamicSignedVolumeCreationEnabled || mode.PasswordVaultControlPlaneEnabled) && (!mode.Enabled || !mode.ExistingVolumeControlPlaneEnabled))
@@ -128,8 +135,8 @@ internal sealed class V8NormalWriteServing(Guid deployment, V8SequentialWriterDr
         {
             // Do not initialize, migrate, qualify or touch an unprepared pair.
             await using var db = OpenPg();
-            var cuts = await V8PostgreSqlWriterAdmission.ReadCurrentPinnedCutsAsync(db, pins, ct, allowSignedExtensions: mode.DynamicSignedVolumeCreationEnabled);
-            var claim = await V8PostgreSqlWriterAdmission.TryAcquireStoppedAsync(db, storage, cuts, true, budget, ct, mode.CompatibleS3OptIn)
+            var cuts = await V8PostgreSqlWriterAdmission.ReadCurrentPinnedCutsAsync(db, pins, ct, allowSignedExtensions: mode.DynamicSignedVolumeCreationEnabled, requireSignedVolumeCreationProofs: mode.RequireSignedVolumeCreationProofs);
+            var claim = await V8PostgreSqlWriterAdmission.TryAcquireStoppedAsync(db, storage, cuts, true, budget, ct, mode.CompatibleS3OptIn, mode.RequireSignedVolumeCreationProofs)
                 ?? throw new InvalidOperationException("The matching closed PostgreSQL V8 writer admission was refused.");
             async Task RetainActiveAfterDrain(CancellationToken stop)
             {
@@ -146,7 +153,7 @@ internal sealed class V8NormalWriteServing(Guid deployment, V8SequentialWriterDr
                 host => hosts.Contains(host, StringComparer.OrdinalIgnoreCase), cert, mode.CertificatePassword,
                 storage, OpenPg, admission, RetainActiveAfterDrain, storage, mode.ExistingVolumeControlPlaneEnabled,
                 mode.DynamicSignedVolumeCreationEnabled ? claim.Active : null, mode.DynamicSignedVolumeCreationEnabled ? cuts : null,
-                mode.PasswordVaultControlPlaneEnabled ? claim.Active : null);
+                mode.PasswordVaultControlPlaneEnabled ? claim.Active : null, mode.RequireSignedVolumeCreationProofs);
         }
         catch { await storage.DisposeAsync(); throw; }
     }

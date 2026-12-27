@@ -1,0 +1,9 @@
+# V8 署名必須の通常運用（準備済み PostgreSQL / immutable S3）
+
+既存の署名作成・Vault対応経路とは別に、全ボリュームの初回作成証明を必須にする通常運用プロファイルを用意する。以前の未署名ボリュームを含む経路は互換用としてそのまま残す。既定化や自動移行ではない。
+
+- 独立して確認した所有者指紋、署名と暗号化wrapを全ボリュームで照合する。証明欠落・不整合は停止時の独立ペアの準備、稼働資格取得、停止後の閉鎖で拒否する。既存DBとストレージの二重claim、停止・ドレイン・独立復元は引き続き必須。
+- 通常運用のサーバー設定 CistaNas:V8:NormalPostgreSqlWriteServing:RequireSignedVolumeCreationProofs を true にする場合、同プロファイルの Enabled、ExistingVolumeControlPlaneEnabled、DynamicSignedVolumeCreationEnabled も true であることが必要。従来の独立ピン・TLS・ストレージ・バックアップ資格設定を省略できない。
+- 同じ RequireSignedVolumeCreationProofs を停止時の PostgreSQL writer prepare/close オペレーターの環境設定にも true で渡す。未署名の旧ボリュームをこのモードへ変更する場合にサーバーが署名を再生成することはない。
+- 新規所有者は既存の隔離された初回登録経路で署名済みwrapをサーバーに保存し、停止・独立ペア確認後に通常運用へ。クライアントは別端末でも独立確認済みの公開カードでサーバーの署名とwrapを照合する。端末にJSONファイルを保存する必要はない。
+- Vault は引き続き任意・アカウント既定OFF。通常運用モードとVault/所有者能力ヘッダーは同一ログイン内で一致しなければならない。旧互換モードへの途中降格は拒否する。

@@ -314,18 +314,18 @@ public sealed partial class CistaNasV8SigningIdentityClient
         var result = await ReadOwnerVolumeJsonAsync<V8OwnOwnerVolume>(response, deadline.Token).ConfigureAwait(false);
         if (result.Scope != expected || !V8OwnerPasswordBootstrap.HasSupportedWrap(result.PasswordWrap))
             throw new InvalidDataException("The V8 owner volume response has an invalid scope or envelope.");
-        // First-owner commissioning is signed-only. A different device has no
+        // First-owner commissioning and strict normal serving are signed-only. A different device has no
         // original draft in RAM, so verify the server-stored proof independently
         // against this session's independently confirmed public card.
-        if (IsFirstOwnerCommissioningSession)
+        if (RequiresSignedOwnerVolumeProof)
         {
             using var proofRequest = CreateRequest(HttpMethod.Get, OwnerVolumesPath + volumeId.ToString("D") + "/signed-creation");
             using var proofResponse = await _http.SendAsync(proofRequest, HttpCompletionOption.ResponseHeadersRead, deadline.Token).ConfigureAwait(false);
-            if (proofResponse.StatusCode != HttpStatusCode.OK) throw new InvalidDataException("The required signed first-owner creation proof is unavailable.");
+            if (proofResponse.StatusCode != HttpStatusCode.OK) throw new InvalidDataException("The required signed owner creation proof is unavailable.");
             var signed = await ReadOwnerVolumeJsonAsync<V8SignedOwnerVolumeBootstrap>(proofResponse, deadline.Token, SignedOwnerVolumeBodyLimit).ConfigureAwait(false);
             if (!V8OwnerVolumeCreationVerification.Verify(signed, expected, scope.Pin, scope.VerifiedCard)
                 || !V8OwnerVolumeCreationVerification.WrapDigest(result.PasswordWrap).AsSpan().SequenceEqual(V8OwnerVolumeCreationVerification.WrapDigest(signed.PasswordWrap)))
-                throw new InvalidDataException("The first-owner creation signature or encrypted wrap does not match.");
+                throw new InvalidDataException("The owner creation signature or encrypted wrap does not match.");
         }
         return result;
     }

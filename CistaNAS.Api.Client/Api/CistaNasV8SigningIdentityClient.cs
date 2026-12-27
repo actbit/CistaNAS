@@ -52,13 +52,16 @@ public sealed partial class CistaNasV8SigningIdentityClient : IDisposable
     private const string NormalSignedVolumeCreationMode = "verified-normal-writer-signed-volume-control-v1";
     private const string NormalExistingVaultMode = "verified-normal-writer-existing-vault-control-v1";
     private const string NormalSignedVolumeVaultMode = "verified-normal-writer-signed-volume-vault-control-v1";
-    internal bool IsVerifiedNormalWriterSession => Volatile.Read(ref _servingMode) is 4 or 5 or 6 or 7 or 8;
+    private const string StrictSignedOwnerMode = "verified-normal-writer-strict-signed-volume-control-v1";
+    private const string StrictSignedVaultMode = "verified-normal-writer-strict-signed-volume-vault-control-v1";
+    internal bool IsVerifiedNormalWriterSession => Volatile.Read(ref _servingMode) is 4 or 5 or 6 or 7 or 8 or 10 or 11;
+    internal bool RequiresSignedOwnerVolumeProof => Volatile.Read(ref _servingMode) is 9 or 10 or 11;
     private const string FirstOwnerCommissionMode = "verified-first-owner-commission-v1";
     internal bool IsFirstOwnerCommissioningSession => Volatile.Read(ref _servingMode) == 9;
-    public bool CanCreateSignedOwnerVolume => Volatile.Read(ref _servingMode) is 6 or 8 or 9;
-    public bool CanUsePasswordVault => Volatile.Read(ref _servingMode) is 0 or 7 or 8;
+    public bool CanCreateSignedOwnerVolume => Volatile.Read(ref _servingMode) is 6 or 8 or 9 or 10 or 11;
+    public bool CanUsePasswordVault => Volatile.Read(ref _servingMode) is 0 or 7 or 8 or 11;
     // Existing-volume control only, not owner-volume creation, vault or legacy APIs.
-    internal bool CanWriteExistingVolumeControlPlane => Volatile.Read(ref _servingMode) is 0 or 5 or 6 or 7 or 8;
+    internal bool CanWriteExistingVolumeControlPlane => Volatile.Read(ref _servingMode) is 0 or 5 or 6 or 7 or 8 or 10 or 11;
     internal bool IsNormalControlPlaneReadOnly => IsVerifiedNormalReadOnlySession || IsVerifiedNormalLocalWriterSession || IsVerifiedNormalWriterSession || IsFirstOwnerCommissioningSession;
     internal bool CanUseResolvedWriterTransport(bool resolvedScope) => !IsFirstOwnerCommissioningSession && (IsVerifiedNormalWriterSession ? resolvedScope : IsNumericLoopbackSession);
     private string ResolvedInitialWriterPath(V8FileDekContext file) => IsVerifiedNormalWriterSession
@@ -212,6 +215,8 @@ public sealed partial class CistaNasV8SigningIdentityClient : IDisposable
             else if (values.SequenceEqual([NormalExistingVaultMode], StringComparer.Ordinal)) mode = 7;
             else if (values.SequenceEqual([NormalSignedVolumeVaultMode], StringComparer.Ordinal)) mode = 8;
             else if (values.SequenceEqual([FirstOwnerCommissionMode], StringComparer.Ordinal)) mode = 9;
+            else if (values.SequenceEqual([StrictSignedOwnerMode], StringComparer.Ordinal)) mode = 10;
+            else if (values.SequenceEqual([StrictSignedVaultMode], StringComparer.Ordinal)) mode = 11;
             if (mode == 0 || response.Headers.CacheControl?.NoStore != true)
             {
                 Interlocked.Exchange(ref _servingMode, 2);
