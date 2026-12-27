@@ -64,6 +64,32 @@ public static class V8SlotIdentity
     private static V7HybridKemKeyPair DeriveKeyPairCore(byte[] passwordBytes, byte[] salt, int version,
         Guid slotId, string recipientId)
     {
+        ValidateContext(salt, version, slotId, recipientId);
+        byte[] baseKey = Argon2idKdf.Derive(passwordBytes, salt, timeCost: 4,
+            memoryKiB: 65536, parallelism: 4, length: SeedSize);
+        try { return DeriveKeyPairFromArgonBase(baseKey, salt, version, slotId, recipientId); }
+        finally { CryptographicOperations.ZeroMemory(baseKey); }
+    }
+
+    // Browser callers use the exact fixed Argon2id v1 profile in the existing
+    // WebAssembly provider and hand over the ephemeral base key. Keep context,
+    // HKDF, deterministic KEM generation and all key checks shared.
+    internal static V7HybridKemKeyPair DeriveKeyPairFromArgonBase(byte[] baseKey, byte[] salt, int version,
+        Guid slotId, string recipientId)
+    {
+        ValidateContext(salt, version, slotId, recipientId);
+        if (baseKey is not { Length: SeedSize }) throw new CryptographicException("Invalid V8 slot derivation base.");
+        byte[] context = V7BinaryEncoding.EncodeDomain("CistaNAS/v8/slot-identity",
+            V7ContextField.Int32("version", version),
+            V7ContextField.String("slotId", slotId.ToString("N")),
+            V7ContextField.String("recipientId", recipientId));
+        byte[] seed = HKDF.DeriveKey(HashAlgorithmName.SHA512, baseKey, SeedSize, salt, context);
+        try { return V7IdentityKey.Generate(seed); }
+        finally { CryptographicOperations.ZeroMemory(seed); }
+    }
+
+    private static void ValidateContext(byte[] salt, int version, Guid slotId, string recipientId)
+    {
         if (version != DerivationVersion)
             throw new CryptographicException("Unsupported V8 volume slot derivation version.");
         ArgumentNullException.ThrowIfNull(salt);
@@ -72,26 +98,6 @@ public static class V8SlotIdentity
         ArgumentException.ThrowIfNullOrEmpty(recipientId);
         if (StrictUtf8.GetByteCount(recipientId) > 256)
             throw new ArgumentException("Invalid V8 slot recipient ID.", nameof(recipientId));
-
-        byte[] context = V7BinaryEncoding.EncodeDomain("CistaNAS/v8/slot-identity",
-            V7ContextField.Int32("version", version),
-            V7ContextField.String("slotId", slotId.ToString("N")),
-            V7ContextField.String("recipientId", recipientId));
-        byte[]? baseKey = null;
-        byte[]? seed = null;
-        try
-        {
-            // Fixed per version, never taken from untrusted metadata. Do not retune v1 in place.
-            baseKey = Argon2idKdf.Derive(passwordBytes, salt, timeCost: 4,
-                memoryKiB: 65536, parallelism: 4, length: SeedSize);
-            seed = HKDF.DeriveKey(HashAlgorithmName.SHA512, baseKey, SeedSize, salt, context);
-            return V7IdentityKey.Generate(seed);
-        }
-        finally
-        {
-            if (baseKey is not null) CryptographicOperations.ZeroMemory(baseKey);
-            if (seed is not null) CryptographicOperations.ZeroMemory(seed);
-        }
     }
 
     internal static void ClearPrivateKey(V7HybridKemPrivateKey key)

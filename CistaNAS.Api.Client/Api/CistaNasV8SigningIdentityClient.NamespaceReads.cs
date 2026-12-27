@@ -39,6 +39,24 @@ public sealed partial class CistaNasV8SigningIdentityClient
             pinnedOwnerCard, ownedKey, loginLifetime, minimumCatalogRevision, ct);
     }
 
+    internal Task<V8VerifiedNamespace?> ListVerifiedReceiverNamespaceUsingGroupKeyAsync(V8ReceiverSlotsSession login,
+        V8ReceivedKey received, ReadOnlyMemory<byte> unlockedGroupKey, CancellationToken loginLifetime,
+        long minimumCatalogRevision = 0, CancellationToken ct = default)
+    {
+        RequireReceiverScope(login);
+        if (received is null || !ReferenceEquals(received.Login, login)
+            || !loginLifetime.CanBeCanceled || unlockedGroupKey.Length != 32)
+            throw new ArgumentException("A verified receiver attachment and active unlocked group key are required.");
+        ct.ThrowIfCancellationRequested();
+        loginLifetime.ThrowIfCancellationRequested();
+        var scope = received.Expected;
+        var pinnedOwnerCard = V8ContactIdentity.CreateCard(login.DeploymentId, scope.OwnerId, received.OwnerSigningKey);
+        return ReadVerifiedNamespaceAsync(FormattableString.Invariant(
+            $"{ReceiverSlotsPath}/{scope.SlotId:D}/volumes/{scope.VolumeId:D}/namespace?epoch={scope.KeyEpoch}"),
+            login.DeploymentId, scope.VolumeId, scope.KeyEpoch, new(scope.OwnerId, pinnedOwnerCard.Fingerprint),
+            pinnedOwnerCard, unlockedGroupKey.ToArray(), loginLifetime, minimumCatalogRevision, ct);
+    }
+
     private async Task<V8VerifiedNamespace?> ReadVerifiedNamespaceAsync(string path, Guid deployment,
         Guid volume, int epoch, V8SlotSignerPin pin, V8ContactIdentityCard card, byte[] ownedGroupKey,
         CancellationToken loginLifetime, long minimumCatalogRevision, CancellationToken ct)

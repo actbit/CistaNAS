@@ -1,11 +1,53 @@
 using System.Security.Cryptography;
 using CistaNAS.Shared.Crypto.V8;
+using CistaNAS.Shared.Crypto;
 
 namespace CistaNAS.Tests;
 
 public sealed class V8CommunicationIdentityTests
 {
     private static readonly Guid Deployment = Guid.Parse("2c8ee28e-f3cf-4469-b7af-ed7da28c321a");
+
+    [Fact]
+    public void BrowserArgonSeedSignerAuthenticatesSharedNamespaceAndRejectsOtherPin()
+    {
+        byte[] password = "synthetic communication phrase"u8.ToArray();
+        byte[] salt = V8CommunicationIdentity.CreateSalt();
+        byte[] baseKey = Argon2idKdf.Derive(password, salt, timeCost: 4, memoryKiB: 65536, parallelism: 4, length: 32);
+        byte[] group = RandomNumberGenerator.GetBytes(32);
+        var publicKey = V8CommunicationIdentity.DerivePublicKey(password, salt, 1, Deployment, "owner");
+        var card = V8ContactIdentity.CreateCard(Deployment, "owner", publicKey);
+        var pin = new V8SlotSignerPin("owner", card.Fingerprint);
+        try
+        {
+            using var signer = V8CommunicationIdentity.CreateScopedSignerFromArgonBase(baseKey, salt, 1, Deployment, pin);
+            var volume = Guid.NewGuid(); var node = Guid.NewGuid();
+            var directory = V8NamespaceRecords.SealWithSigner("browser", group,
+                new(Deployment, volume, node, null, null, 1, 1, 0, node), pin, signer);
+            Assert.Equal("browser", V8NamespaceRecords.Open(directory.Mutation, pin, card, directory, group));
+            var unlink = V8NamespaceRecords.SealDirectoryUnlinkWithSigner(directory, Guid.NewGuid(), pin, signer);
+            Assert.True(V8NamespaceRecords.VerifyDirectoryUnlink(unlink, pin, card));
+            var fileId = Guid.NewGuid();
+            var file = V8NamespaceRecords.SealWithSigner("file.txt", group,
+                new(Deployment, volume, fileId, node, fileId, 1, 1, 1, Guid.NewGuid()), pin, signer);
+            var remove = V8NamespaceRecords.SealFileUnlinkWithSigner(file, 1, Guid.NewGuid(), pin, signer);
+            Assert.True(V8NamespaceRecords.VerifyFileUnlink(remove, pin, card));
+            Assert.Throws<CryptographicException>(() => signer.SignStatement(Guid.NewGuid(), pin, [1]));
+            Assert.Throws<CryptographicException>(() => signer.SignStatement(Deployment, new("other", pin.Fingerprint), [1]));
+            signer.Dispose();
+            Assert.False(signer.IsBoundTo(Deployment, pin));
+            Assert.Throws<CryptographicException>(() => signer.SignStatement(Deployment, pin, [1]));
+            baseKey[0] ^= 1;
+            Assert.Throws<CryptographicException>(() =>
+                V8CommunicationIdentity.CreateScopedSignerFromArgonBase(baseKey, salt, 1, Deployment, pin));
+        }
+        finally
+        {
+            CryptographicOperations.ZeroMemory(password);
+            CryptographicOperations.ZeroMemory(baseKey);
+            CryptographicOperations.ZeroMemory(group);
+        }
+    }
 
     [Fact]
     public void EnrolledIdentitySignsDifferentSlotsAndOwnerSignsAttachment()

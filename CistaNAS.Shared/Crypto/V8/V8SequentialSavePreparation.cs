@@ -88,7 +88,7 @@ internal static class V8SequentialSavePreparation
         V8SlotSignerPin owner, ReadOnlyMemory<byte> communicationPassphrase,
         ReadOnlyMemory<byte> signingSalt, int signingVersion,
         IV8SequentialSaveTransport transport, CancellationToken ct = default, long maxPlainLength = MaxPlainLength,
-        Action<V8SequentialCommitIntent>? captureFinal = null)
+        Action<V8SequentialCommitIntent>? captureFinal = null, V8CommunicationIdentity.ScopedSigner? signer = null)
     {
         ArgumentNullException.ThrowIfNull(reservation);
         ArgumentNullException.ThrowIfNull(plaintext);
@@ -100,7 +100,7 @@ internal static class V8SequentialSavePreparation
             || reservation.PlainChunkBytes != PlainChunkLimit || maxPlainLength is <= 0 or > MaxSupportedPlainLength
             || reservation.Length < 0 || reservation.Length > maxPlainLength
             || !plaintext.CanRead || groupKey is not { Length: 32 }
-            || communicationPassphrase.Length is < 1 or > 4096)
+            || (signer is null ? communicationPassphrase.Length is < 1 or > 4096 : !signer.IsBoundTo(scope.DeploymentId, owner)))
             throw new ArgumentException("One exact bounded named-free sequential V8 reservation is required.");
         reservation = reservation.FreezeInitialName();
         ct.ThrowIfCancellationRequested();
@@ -165,8 +165,9 @@ internal static class V8SequentialSavePreparation
                     algorithm: "chacha20-poly1305");
             }
             finally { CryptographicOperations.ZeroMemory(encoded); }
-            var proof = V8CommunicationIdentity.SignFileProof(communicationPassphrase.Span, signingSalt.Span,
-                signingVersion, scope.DeploymentId, owner, reservation.Target, encryptedMetadata);
+            var proof = signer is null ? V8CommunicationIdentity.SignFileProof(communicationPassphrase.Span, signingSalt.Span,
+                signingVersion, scope.DeploymentId, owner, reservation.Target, encryptedMetadata)
+                : signer.SignFileProof(scope.DeploymentId, owner, reservation.Target, encryptedMetadata);
             var intent = new V8SequentialCommitIntent(reservation, dek, encryptedMetadata, proof,
                 Array.AsReadOnly(objects));
             // The caller can retain only the exact final intent for a later

@@ -2,6 +2,7 @@ using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using CistaNAS.Shared.Crypto.V8;
+using CistaNAS.Shared.Crypto;
 using Org.BouncyCastle.Crypto.Parameters;
 using Xunit.Abstractions;
 
@@ -11,6 +12,32 @@ public sealed class V8SlotGroupKeyEnvelopeTests(ITestOutputHelper output)
 {
     private static readonly byte[] CorrectPassphrase = "実機 testing-only slot phrase"u8.ToArray();
     private static readonly byte[] MalformedPassphrase = [0xff];
+
+    [Fact]
+    public void SplitBrowserArgonBaseUsesIdenticalSignedAttachmentAndKdfContext()
+    {
+        var test = new Fixture();
+        byte[] key = RandomNumberGenerator.GetBytes(32), baseKey = test.DeriveArgonBase();
+        byte[]? recovered = null;
+        try
+        {
+            var attachment = test.Wrap(key);
+            var signature = test.Sign(attachment);
+            recovered = test.OpenFromBase(baseKey, test.Scope, attachment, signature);
+            Assert.Equal(key, recovered);
+            signature[0] ^= 1;
+            Assert.Throws<CryptographicException>(() => test.OpenFromBase(baseKey, test.Scope, attachment, signature));
+            signature[0] ^= 1;
+            baseKey[0] ^= 1;
+            Assert.Throws<CryptographicException>(() => test.OpenFromBase(baseKey, test.Scope, attachment, signature));
+        }
+        finally
+        {
+            CryptographicOperations.ZeroMemory(key);
+            CryptographicOperations.ZeroMemory(baseKey);
+            if (recovered is not null) CryptographicOperations.ZeroMemory(recovered);
+        }
+    }
 
     [Fact]
     public void OfflineOwnerWrapsForRecipientAndSerializedSignedAttachmentFitsStorage()
@@ -167,6 +194,13 @@ public sealed class V8SlotGroupKeyEnvelopeTests(ITestOutputHelper output)
             byte[] signature, byte[]? slotKey = null)
             => V8SlotGroupKeyEnvelope.OpenForRecipient(passphrase, scope, _policy, _policySignature, RecipientPin,
                 _recipientSigningPublicKey, slotKey ?? SlotPublicKey, attachment, signature, _owner.GetPublicKeyEncoded());
+        public byte[] DeriveArgonBase()
+            => Argon2idKdf.Derive(CorrectPassphrase, _policy.DerivationSalt, timeCost: 4, memoryKiB: 65536, parallelism: 4, length: 32);
+
+        public byte[] OpenFromBase(byte[] baseKey, V8SlotGroupKeyScope scope, V8SlotAttachment attachment, byte[] signature)
+            => V8SlotGroupKeyEnvelope.OpenForRecipientFromArgonBase(baseKey, scope, _policy, _policySignature, RecipientPin,
+                _recipientSigningPublicKey, SlotPublicKey, attachment, signature, _owner.GetPublicKeyEncoded());
+
         private static MLDsaPrivateKeyParameters Key()
             => MLDsaPrivateKeyParameters.FromSeed(MLDsaParameters.ml_dsa_65, RandomNumberGenerator.GetBytes(32));
     }
