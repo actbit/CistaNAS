@@ -148,7 +148,7 @@ internal sealed class V8RootNoReplaceRenameStore(AppDbContext db)
                 ? V8DescriptorWriteResult.AlreadyWritten : V8DescriptorWriteResult.Conflict;
         }
 
-        if (actual is null || !CryptographicOperations.FixedTimeEquals(V8AtomicNamedCreate.Digest(actual),
+        if (revision.Value >= V8PairedSnapshotVerifier.MaxReceipts || actual is null || !CryptographicOperations.FixedTimeEquals(V8AtomicNamedCreate.Digest(actual),
                 V8AtomicNamedCreate.Digest(previous))
             || await names.AnyAsync(n => n.KeyEpoch != epoch || n.ParentCollisionKey == destinationParent
                 && n.NameLookupToken == proposed.NameLookupToken && n.NodeId != before.NodeId, ct))

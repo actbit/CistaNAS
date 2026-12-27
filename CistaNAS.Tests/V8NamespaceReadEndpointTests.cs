@@ -50,11 +50,15 @@ public sealed partial class V8OwnerVolumeEndpointTests
     public Task RealHttpsNamespaceProjectsVerifiedNamesForOwnerAndLiveReceiverOnly()
         => RunNamespaceHttpAsync(null);
 
+    [Fact]
+    public Task RealHttpsExpandedNamespaceOwnerAndReceiverVerify128Entries()
+        => RunNamespaceHttpAsync(null, checkExpandedCapacity: true);
+
     [V8PostgreSqlNamespaceFact]
     public Task RealHttpsNamespacePostgreSqlProjectsVerifiedNamesAcrossOverwrite()
-        => RunNamespaceHttpAsync(Environment.GetEnvironmentVariable("CISTANAS_QA_NAMESPACE_HTTP_PG")!);
+        => RunNamespaceHttpAsync(Environment.GetEnvironmentVariable("CISTANAS_QA_NAMESPACE_HTTP_PG")!, checkExpandedCapacity: true);
 
-    private static async Task RunNamespaceHttpAsync(string? pg)
+    private static async Task RunNamespaceHttpAsync(string? pg, bool checkExpandedCapacity = false)
     {
         Guid deployment = Guid.NewGuid(), volume = Guid.NewGuid(), slotId = Guid.NewGuid();
         var root = Directory.CreateTempSubdirectory("qa-v8-names-http-");
@@ -501,6 +505,75 @@ public sealed partial class V8OwnerVolumeEndpointTests
                 if (pg is null && Environment.GetEnvironmentVariable("CISTANAS_QA_NATIVE_NAMED_MKDIR") == "1")
                     await VerifyActualNamedKernelMkdirAsync(origin, ownerToken, Handler, ownerEnrollment.Card, ownerPin,
                         volumeState, volumePass, ownerPass, changed, lifetime.Token);
+                if (checkExpandedCapacity)
+                {
+                    var initialListing = Assert.IsType<V8VerifiedNamespace>(await ownerClient.ListVerifiedOwnerNamespaceAsync(
+                        ownerBinding, ownerEnrollment.Card, volume, 1, group, lifetime.Token));
+                    byte[] baseKey = Argon2idKdf.Derive(ownerPass, ownerEnrollment.Salt, timeCost: 4, memoryKiB: 65536, parallelism: 4, length: 32);
+                    try
+                    {
+                        using var signer = V8CommunicationIdentity.CreateScopedSignerFromArgonBase(baseKey, ownerEnrollment.Salt, 1, deployment, ownerPin);
+                        V8AuthenticatedNamespaceRecord CreateDirectory(int index)
+                        {
+                            Guid id = Guid.NewGuid();
+                            return V8NamespaceRecords.SealWithSigner("capacity-" + index.ToString("D3"), group,
+                                new(deployment, volume, id, null, null, 1, 1, 0, id), ownerPin, signer);
+                        }
+                        // Synthetic boundary on this isolated fixture only: publication must refuse
+                        // a next revision that the stopped verifier cannot represent, even with room for names.
+                        await using (var cap = app.Services.CreateAsyncScope())
+                        {
+                            var db = cap.ServiceProvider.GetRequiredService<AppDbContext>();
+                            var authority = db.V8VolumeAuthorities.Where(v => v.DeploymentId == deployment && v.VolumeId == volume);
+                            Assert.Equal(1, await authority.ExecuteUpdateAsync(u => u.SetProperty(v => v.CatalogRevision, (long?)V8PairedSnapshotVerifier.MaxReceipts)));
+                            try
+                            {
+                                var denied = CreateDirectory(999);
+                                Assert.False(await ownerClient.CreateVerifiedOwnerRootDirectoryAsync(ownerBinding, denied, lifetime.Token));
+                                Assert.False(await db.Set<V8NamespaceNodeRecord>().AnyAsync(n => n.NodeId == denied.Mutation.NodeId));
+                                Assert.Equal((long?)V8PairedSnapshotVerifier.MaxReceipts, await authority.Select(v => v.CatalogRevision).SingleAsync());
+                                Assert.True(await ownerClient.CreateVerifiedOwnerRootDirectoryAsync(ownerBinding, mkdir, lifetime.Token));
+                            }
+                            finally
+                            {
+                                Assert.Equal(1, await authority.ExecuteUpdateAsync(u => u.SetProperty(v => v.CatalogRevision, (long?)initialListing.CatalogRevision)));
+                            }
+                        }
+                        var firstExpanded = CreateDirectory(initialListing.Entries.Count);
+                        Assert.True(await ownerClient.CreateVerifiedOwnerRootDirectoryAsync(ownerBinding, firstExpanded, lifetime.Token));
+                        for (int index = initialListing.Entries.Count + 1; index < V8NamespaceProjection.MaxEntries; index++)
+                            Assert.True(await ownerClient.CreateVerifiedOwnerRootDirectoryAsync(ownerBinding, CreateDirectory(index), lifetime.Token));
+                        var full = Assert.IsType<V8VerifiedNamespace>(await ownerClient.ListVerifiedOwnerNamespaceAsync(
+                            ownerBinding, ownerEnrollment.Card, volume, 1, group, lifetime.Token));
+                        Assert.Equal(128, full.Entries.Count);
+                        Assert.Equal(initialListing.CatalogRevision + 128 - initialListing.Entries.Count, full.CatalogRevision);
+                        Assert.False(await ownerClient.CreateVerifiedOwnerRootDirectoryAsync(ownerBinding, CreateDirectory(128), lifetime.Token));
+                        Assert.True(await ownerClient.CreateVerifiedOwnerRootDirectoryAsync(ownerBinding, firstExpanded, lifetime.Token));
+                        using (var response = await ownerHttp.GetAsync(ownerUrl))
+                        {
+                            response.EnsureSuccessStatusCode();
+                            byte[] expandedWire = await response.Content.ReadAsByteArrayAsync();
+                            Assert.InRange(expandedWire.Length, 512 * 1024 + 1, V8NamespaceProjection.MaxResponseBytes);
+                            Assert.DoesNotContain("capacity-127", System.Text.Encoding.UTF8.GetString(expandedWire));
+                        }
+                        var sharedFull = Assert.IsType<V8VerifiedNamespace>(await receiverClient.ListVerifiedReceiverNamespaceAsync(
+                            receiverBinding, received, slotPass, lifetime.Token, full.CatalogRevision));
+                        Assert.Equal(full.Entries.Select(e => (e.RelativePath, e.FileScope)), sharedFull.Entries.Select(e => (e.RelativePath, e.FileScope)));
+                        var sharedEntry = Assert.Single(sharedFull.Entries.Where(e => e.FileScope?.File == file));
+                        Assert.Equal(SHA256.HashData(changed), await ReadPlainAsync(sharedEntry, changed.Length));
+#if WINDOWS
+                        using (var dokan = await CistaNAS.Client.V8DokanReadOnlyFileSystem.OpenAsync(ownerClient, ownerBinding, volumeState,
+                            ownerEnrollment.Card, volumePass, lifetime.Token))
+                        {
+                            Assert.Equal(DokanNet.DokanResult.Success, dokan.FindFiles("\\", out var children, new E2eeDiffAppendTests.StubFileInfo { IsDirectory = true }));
+                            Assert.Equal(full.Entries.Where(e => !e.RelativePath.Contains('/')).Select(e => e.RelativePath).Order(), children.Select(e => e.FileName).Order());
+                            Console.WriteLine("V8_NAMESPACE_EXPANDED_128_DOKAN_CALLBACK_ROOT_ALL_NAMES");
+                        }
+#endif
+                        Console.WriteLine("V8_NAMESPACE_EXPANDED_128 OWNER_RECEIVER_FULL_NAMES SHA_EQUAL OLD_512K_EXCEEDED 129_REFUSED EXACT_REPLAY");
+                    }
+                    finally { CryptographicOperations.ZeroMemory(baseKey); }
+                }
                 await using (var revoke = app.Services.CreateAsyncScope())
                 {
                     var registry = revoke.ServiceProvider.GetRequiredService<V8VolumeSlotRegistry>();

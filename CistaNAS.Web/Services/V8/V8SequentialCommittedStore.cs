@@ -138,7 +138,7 @@ internal sealed class V8SequentialCommittedStore(AppDbContext db, string owner,
         await db.SaveChangesAsync(ct);
         if (await V8AtomicNamedCreate.InsertAsync(db, name, ct) != 1
             || await descriptors.OwnedCatalog(scope.DeploymentId, scope.VolumeId, owner).Where(r => r.KeyEpoch == scope.KeyEpoch
-                && r.CatalogRevision < long.MaxValue).ExecuteUpdateAsync(u => u.SetProperty(r => r.CatalogRevision, r => r.CatalogRevision + 1), ct) != 1)
+                && r.CatalogRevision < V8PairedSnapshotVerifier.MaxReceipts).ExecuteUpdateAsync(u => u.SetProperty(r => r.CatalogRevision, r => r.CatalogRevision + 1), ct) != 1)
             throw new InvalidDataException("The exact initial filename could not be committed with its data.");
         await tx.CommitAsync(ct);
         return new(request.SaveId, request.Target);
@@ -248,7 +248,7 @@ internal sealed class V8SequentialCommittedStore(AppDbContext db, string owner,
                 .SetProperty(r => r.OwnerProofSignature, frozen.OwnerProof.Signature)
                 .SetProperty(r => r.ObjectManifest, marker), ct) != 1
             || await descriptors.OwnedCatalog(scope.DeploymentId, scope.VolumeId, owner)
-                .Where(r => r.KeyEpoch == scope.KeyEpoch && r.CatalogRevision < long.MaxValue)
+                .Where(r => r.KeyEpoch == scope.KeyEpoch && r.CatalogRevision < V8PairedSnapshotVerifier.MaxReceipts)
                 .ExecuteUpdateAsync(u => u.SetProperty(r => r.CatalogRevision, r => r.CatalogRevision + 1), ct) != 1)
             throw new InvalidDataException("The sequential generation could not advance exactly once.");
         db.Add(new V8SaveOperationReceipt

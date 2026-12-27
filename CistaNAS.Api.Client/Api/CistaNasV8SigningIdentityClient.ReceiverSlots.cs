@@ -200,14 +200,32 @@ public sealed partial class CistaNasV8SigningIdentityClient
             || response.Content.Headers.ContentLength > limit)
             throw new InvalidDataException("Invalid V8 receiver-slot response type or length.");
 
-        byte[] buffer = ArrayPool<byte>.Shared.Rent(limit + 1);
+        // The maximum is a refusal boundary, not a per-request allocation.
+        // Most namespace responses are small; grow on observed bytes only.
+        int capacity = Math.Min(checked(limit + 1), 16 * 1024);
+        if (response.Content.Headers.ContentLength is long known)
+            capacity = Math.Max(1, Math.Min(capacity, checked((int)known + 1)));
+        byte[] buffer = ArrayPool<byte>.Shared.Rent(capacity);
         try
         {
             using var stream = await response.Content.ReadAsStreamAsync(ct).ConfigureAwait(false);
-            int length = await stream.ReadAtLeastAsync(buffer.AsMemory(0, limit + 1), limit + 1,
-                false, ct).ConfigureAwait(false);
-            if (length > limit)
-                throw new InvalidDataException("The V8 receiver-slot response exceeds its body limit.");
+            int length = 0;
+            while (true)
+            {
+                if (length == capacity)
+                {
+                    capacity = Math.Min(checked(limit + 1), checked(capacity * 2));
+                    byte[] expanded = ArrayPool<byte>.Shared.Rent(capacity);
+                    buffer.AsSpan(0, length).CopyTo(expanded);
+                    ArrayPool<byte>.Shared.Return(buffer, clearArray: true);
+                    buffer = expanded;
+                }
+                int read = await stream.ReadAsync(buffer.AsMemory(length, capacity - length), ct).ConfigureAwait(false);
+                if (read == 0) break;
+                length += read;
+                if (length > limit)
+                    throw new InvalidDataException("The V8 receiver-slot response exceeds its body limit.");
+            }
             return JsonSerializer.Deserialize<T>(buffer.AsSpan(0, length), options ?? ReceiverSlotJson)
                 ?? throw new InvalidDataException("The V8 receiver-slot response is empty.");
         }
