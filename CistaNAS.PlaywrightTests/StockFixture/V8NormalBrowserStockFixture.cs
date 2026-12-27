@@ -35,7 +35,18 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                 value: async () => (await navigator.storage.getDirectory()).getFileHandle('v8-export-fixture.bin', { create: true }) });
             """);
         var page = await context.NewPageAsync();
-        int chunks = 0, writes = 0;
+        int chunks = 0, writes = 0, limited = 0;
+        page.Response += (_, response) =>
+        {
+            if (response.Status != 429) return;
+            Interlocked.Increment(ref limited);
+            // No URL, identity, query, or response body is logged.
+            var path = new Uri(response.Url).AbsolutePath;
+            string routeKind = path.Contains("/key-envelope", StringComparison.Ordinal) ? "envelope"
+                : path.Contains("/receiver-slots", StringComparison.Ordinal) ? "receiver"
+                : path.Contains("/api/v8/", StringComparison.Ordinal) ? "other-v8" : "other";
+            Console.WriteLine($"V8_BROWSER_STOCK_RATE_LIMITED KIND={routeKind}");
+        };
         page.Request += (_, request) =>
         {
             if (request.Method is "POST" or "PUT" && new Uri(request.Url).AbsolutePath.Contains("/api/v8/", StringComparison.Ordinal))
@@ -300,6 +311,8 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
         await page.GetByRole(AriaRole.Button, new() { Name = "ログアウト", Exact = true }).ClickAsync();
         await page.Locator("#v8-received-preview-text").WaitForAsync(new() { State = WaitForSelectorState.Detached });
         Assert.Equal(0, await page.Locator("#v8-received-namespace").CountAsync());
+        Assert.Equal(0, Volatile.Read(ref limited));
+        Console.WriteLine($"V8_BROWSER_STOCK_NO_RATE_REJECTIONS PHASE={fixture.Phase}");
         fixture.Stop.ThrowIfCancellationRequested();
     }
 }

@@ -297,14 +297,21 @@ else
         byte[] password = Encoding.UTF8.GetBytes(_slotPassword), bytes = [];
         _slotPassword = "";
         BufferedPreviewBudget.Lease? lease = null, imageLease = null;
-        string stage = "署名・世代・解除パスワード";
+        string stage = "受領スロット・署名確認";
         try
         {
             await E2ee.ClearV8StillImageAsync(_imageCanvas);
             using var reader = await model.OpenCertifiedNamedVolumeFileWithUnlockAsync(volume, owner, file,
                 _minimum.GetValueOrDefault((volume.VolumeId, volume.KeyEpoch)),
-                (login, received, ct) => E2ee.OpenV8ReceivedGroupKeyAsync(client, login, received, password, ct),
+                async (login, received, ct) =>
+                {
+                    stage = "解除鍵導出";
+                    var key = await E2ee.OpenV8ReceivedGroupKeyAsync(client, login, received, password, ct);
+                    stage = "署名・ファイル世代確認";
+                    return key;
+                },
                 stop, allowAuthenticatedRamCache: true) ?? throw new InvalidDataException();
+            stage = "認証済みチャンク読み取り";
             lease = PreviewSettings.Budget.ReserveFile(reader.Length, image, v8: true);
             bytes = new byte[checked((int)reader.Length)];
             for (int offset = 0; offset < bytes.Length;)
@@ -338,7 +345,9 @@ else
             }
         }
         catch (BufferedPreviewLimitException) { if (Current(stop, version)) _error = "RAMプレビューの設定上限を超えています。内部表示は行いません。"; }
-        catch (Exception) { if (Current(stop, version)) _error = $"受領ファイルのプレビューに失敗しました（{stage}）。"; }
+        catch (HttpRequestException ex) when (ex.StatusCode == System.Net.HttpStatusCode.TooManyRequests)
+        { if (Current(stop, version)) _error = "サーバーの要求上限に達しました。時間をおいて再度解除してください。"; }
+        catch (Exception ex) { if (Current(stop, version)) _error = $"受領ファイルのプレビューに失敗しました（{stage}、{ex.GetType().Name}）。"; }
         finally
         {
             CryptographicOperations.ZeroMemory(password);

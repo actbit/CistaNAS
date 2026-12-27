@@ -14,7 +14,7 @@ internal static class V8ReceiverSlotEndpoints
     private const string Route = "/api/v8/receiver-slots";
     private const int PageSize = 25;
 
-    internal static void MapV8ReceiverSlots(this IEndpointRouteBuilder app, Guid deploymentId, V8SequentialWriterDrain? writerDrain = null, bool readOnly = false)
+    internal static void MapV8ReceiverSlots(this IEndpointRouteBuilder app, Guid deploymentId, V8SequentialWriterDrain? writerDrain = null, bool readOnly = false, bool useMetadataReadRateLimit = false)
     {
         var routes = app.MapGroup(Route)
             .RequireAuthorization(new AuthorizeAttribute { AuthenticationSchemes = JwtBearerDefaults.AuthenticationScheme })
@@ -65,7 +65,7 @@ internal static class V8ReceiverSlotEndpoints
             var page = await slots.ListOwnAsync(receiver.Id, deploymentId, start, PageSize + 1, ctx.RequestAborted);
             return Results.Ok(new V8ReceiverSlotPage(page.Take(PageSize).ToArray(),
                 page.Count > PageSize ? start + PageSize : null));
-        });
+        }).RequireRateLimiting(useMetadataReadRateLimit ? "v8-metadata-read" : "api");
 
         routes.MapGet("/{slotId:guid}", async (Guid slotId, UserManager<ApplicationUser> accounts,
             V8SigningIdentityRegistry identities, V8VolumeSlotRegistry slots, HttpContext ctx) =>
@@ -87,7 +87,7 @@ internal static class V8ReceiverSlotEndpoints
                 return Results.Problem(statusCode: StatusCodes.Status500InternalServerError,
                     title: "Stored V8 receiver slot could not be verified.");
             return Results.Ok(request);
-        });
+        }).RequireRateLimiting(useMetadataReadRateLimit ? "v8-metadata-read" : "api");
     }
 
     private static bool HasValidShape(V8ReceiverSlotRegistration? request)
