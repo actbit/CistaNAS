@@ -13,7 +13,7 @@ public class CspTests(PlaywrightWebAppFixture fixture)
     [Fact]
     public async Task WasmApp_Loads_WithoutCspViolations()
     {
-        await using var context = await fixture.CreateAuthenticatedContextAsync();
+        await using var context = await fixture.CreateAnonymousContextAsync();
         var page = await context.NewPageAsync();
 
         var consoleErrors = new List<string>();

@@ -114,10 +114,10 @@ public class UiRegressionTests(PlaywrightWebAppFixture fixture)
     [Fact]
     public async Task LogoutFlow_ClearsAuthState()
     {
-        await using var context = await fixture.CreateAuthenticatedContextAsync();
+        await using var context = await fixture.CreateAnonymousContextAsync();
         var page = await context.NewPageAsync();
 
-        await page.GotoAsync(fixture.BaseUrl + "/volumes");
+        await fixture.AuthenticateAndNavigateAsync(page, fixture.BaseUrl + "/volumes");
         await page.WaitForFunctionAsync(
             "() => !!document.querySelector('.sidebar') && document.querySelector('.sidebar').textContent.includes('ログアウト')",
             options: new PageWaitForFunctionOptions { Timeout = WasmLoadTimeout });

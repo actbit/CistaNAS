@@ -36,15 +36,18 @@ public sealed class InitialSetupBrowserTests(PlaywrightWebAppFixture fixture)
             await page.WaitForURLAsync("**/volumes", new() { Timeout = 60000 });
             await page.WaitForFunctionAsync("() => !!document.querySelector('table') && document.querySelector('table').textContent.includes('data')");
             bool encrypted = await page.EvaluateAsync<bool>("""
-                async () => {
+                async password => {
+                    const login = await fetch('/api/v1/auth/login', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ username: 'admin', password }) });
+                    if (!login.ok) throw new Error('fixture login failed');
+                    const token = (await login.json()).accessToken;
                     const response = await fetch('/api/v1/volumes', {
-                        headers: { Authorization: 'Bearer ' + sessionStorage.getItem('cista_jwt') }
+                        headers: { Authorization: 'Bearer ' + token }
                     });
                     if (!response.ok) throw new Error('list failed: ' + response.status);
                     const volumes = await response.json();
                     return volumes.some(v => v.name === 'data' && v.encrypted === true);
                 }
-                """);
+                """, PlaywrightWebAppFixture.Password);
             Assert.True(encrypted);
         }
         finally

@@ -605,7 +605,7 @@ else
             else
             {
                 var apiBase = Http.BaseAddress!.AbsoluteUri.TrimEnd('/');
-                await JS.InvokeVoidAsync("cistaMedia.setStreamUrl", elementId, apiBase, volume, fileName);
+                await JS.InvokeVoidAsync("cistaMedia.setStreamUrl", elementId, apiBase, volume, fileName, version);
             }
         }
         catch (Exception ex)
@@ -727,7 +727,7 @@ else
             }
 
             using var reader = DotNetObjectReference.Create(new PreviewReader(NextChunk));
-            await JS.InvokeVoidAsync("cistaMedia.streamClient", elementId, mimeType, reader);
+            await JS.InvokeVoidAsync("cistaMedia.streamClient", elementId, mimeType, reader, version);
             return;
         }
 
@@ -740,6 +740,7 @@ else
             mimeType,
             apiUrl = apiBase,
             jwtToken = "",
+            sessionVersion = version,
             volumeName = volume,
             fileId = e2eeItem.Entry.FileId,
             chunkCount = e2eeItem.Entry.ChunkCount,
