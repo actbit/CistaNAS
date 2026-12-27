@@ -1321,7 +1321,12 @@ public sealed partial class V8SignedNamespaceRestoreTests
 
                         // Ordinary stock HTTPS process with the separately opted-in dynamic mode.
                         // The original configuration pins remain unchanged after the prior signed expansion.
+#if CISTANAS_PG_BROWSER_QA
+                        using var dynamicLifetime = new CancellationTokenSource(TimeSpan.FromMinutes(6));
+                        (Guid VolumeId, Guid SlotId) browserCreation = default;
+#else
                         using var dynamicLifetime = new CancellationTokenSource(TimeSpan.FromMinutes(3));
+#endif
                         var dynamicStop = dynamicLifetime.Token;
                         var dynamicSpec = DynamicConfiguration();
                         Guid dynamicVolumeId = Guid.NewGuid();
@@ -1410,6 +1415,12 @@ public sealed partial class V8SignedNamespaceRestoreTests
                                     Assert.Equal(dynamicG2, await ReadAllAsync(dynamicReader, dynamicStop));
                                 }
                                 finally { CryptographicOperations.ZeroMemory(dynamicKey); }
+#if CISTANAS_PG_BROWSER_QA
+                                browserCreation = await V8StockPgBrowserQualification.RunAsync(origin,
+                                    Convert.ToBase64String(SHA256.HashData(rsa.ExportSubjectPublicKeyInfo())), deployment,
+                                    enrollment.Card, stockLoginPassword, phrase, stockVolumePassword,
+                                    Assert.IsType<V8IdentityEnrollment>(newEnrollment).Card, newRecipientLogin, newRecipientSecret, dynamicStop);
+#endif
                                 using var dynamicTerminate = Process.Start(new ProcessStartInfo("kill") { UseShellExecute = false,
                                     ArgumentList = { "-TERM", dynamicHost.Id.ToString(System.Globalization.CultureInfo.InvariantCulture) } }) ?? throw new IOException("Fixture stop unavailable.");
                                 await dynamicTerminate.WaitForExitAsync(dynamicStop); Assert.Equal(0, dynamicTerminate.ExitCode);
@@ -1422,7 +1433,12 @@ public sealed partial class V8SignedNamespaceRestoreTests
                         var dynamicActive = (await V8PostgreSqlWriterAdmission.InspectStoppedAsync(competingDb, secondWriterObjects, dynamicStop))!.Value;
                         Assert.True(dynamicActive.Matches); Assert.NotNull(dynamicActive.State.WriterId);
                         var dynamicFinalCuts = await V8PostgreSqlWriterAdmission.ReadCurrentPinnedCutsAsync(writerDb, priorPins, dynamicStop, allowSignedExtensions: true);
+#if CISTANAS_PG_BROWSER_QA
+                        Assert.Equal(5, dynamicFinalCuts.Length);
+                        Assert.Equal(1, Assert.Single(dynamicFinalCuts.Where(c => c.Expected.VolumeId == browserCreation.VolumeId)).Expected.CatalogRevision);
+#else
                         Assert.Equal(4, dynamicFinalCuts.Length);
+#endif
                         Assert.Equal(2, Assert.Single(dynamicFinalCuts.Where(c => c.Expected.VolumeId == dynamicVolumeId)).Expected.CatalogRevision);
                         string dynamicSpool = Path.Combine(root.FullName, "dynamic-active.dump");
                         await using (var output = File.Create(dynamicSpool))
@@ -1457,6 +1473,48 @@ public sealed partial class V8SignedNamespaceRestoreTests
                             Assert.Equal(dynamicG2, await ReadAllAsync(dynamicRestoredReader, dynamicStop));
                         }
                         finally { CryptographicOperations.ZeroMemory(dynamicRestoredGroup); }
+#if CISTANAS_PG_BROWSER_QA
+                        // Independent official PG dump + local immutable copy, not the browser's live origin.
+                        var browserProof = Assert.IsType<V8SignedOwnerVolumeBootstrap>(await dynamicBootstrap.ReadVerifiedCreationAsync(
+                            deployment, browserCreation.VolumeId, pin, dynamicStop));
+                        using var browserOwnerOpened = V8OwnerPasswordBootstrap.Open(browserProof.Proof.Scope, browserProof.PasswordWrap, stockVolumePassword);
+                        var browserReceiver = Assert.IsType<V8IdentityEnrollment>(newEnrollment);
+                        var browserRecipientPin = new V8SlotSignerPin(newRecipient, browserReceiver.Card.Fingerprint);
+                        var browserSlot = Assert.IsType<V8ReceiverSlotRegistration>(await new V8VolumeSlotRegistry(dynamicDb)
+                            .ReadOwnAsync(newRecipient, deployment, browserCreation.SlotId, dynamicStop));
+                        var browserEnvelope = Assert.IsType<V8SignedOwnerAttachment>(JsonSerializer.Deserialize<V8SignedOwnerAttachment>(
+                            Assert.IsType<byte[]>(await new V8VolumeSlotRegistry(dynamicDb).ReadEnvelopeAsync(deployment,
+                                newRecipient, browserCreation.SlotId, browserCreation.VolumeId, 1, dynamicStop))));
+                        var browserShareScope = new V8SlotGroupKeyScope(deployment, browserCreation.SlotId, browserCreation.VolumeId, owner, 1, 1,
+                            V8SlotSignatures.GetPolicyDigest(browserSlot.Policy));
+                        byte[] browserSlotPassword = System.Text.Encoding.UTF8.GetBytes(V8StockPgBrowserQualification.SlotPassword), browserRecipientKey = [];
+                        try
+                        {
+                            browserRecipientKey = V8SlotGroupKeyEnvelope.OpenForRecipient(browserSlotPassword, browserShareScope, browserSlot.Policy,
+                                browserSlot.PolicySignature, browserRecipientPin, browserReceiver.Card.SigningPublicKey,
+                                browserSlot.SlotEncryptionPublicKey, browserEnvelope.Attachment, browserEnvelope.Signature, enrollment.Card.SigningPublicKey);
+                            Assert.True(browserOwnerOpened.Borrow().SequenceEqual(browserRecipientKey));
+                            var browserObjects = new LocalStorageProvider(Path.Combine(dynamicPair, V8QuiescedLocalPair.ObjectsDirectory));
+                            var browserSnapshot = Assert.IsType<V8NamespaceSnapshot>(await new V8NamespaceReadService(dynamicDb, browserObjects)
+                                .ListAsync(deployment, browserCreation.VolumeId, 1, owner, null, dynamicStop));
+                            var browserListing = V8NamespaceProjection.Open(browserSnapshot, deployment, browserCreation.VolumeId, 1, pin, enrollment.Card, browserRecipientKey);
+                            var browserEntry = Assert.Single(browserListing.Entries.Where(e => e.RelativePath == V8StockPgBrowserQualification.FileName));
+                            var browserScope = Assert.IsType<V8PinnedReadScope>(browserEntry.FileScope); Assert.Equal(1, browserScope.ContentGeneration);
+                            var browserDescriptor = Assert.IsType<V8SequentialCommitIntent>(await new V8SequentialCommittedReadService(dynamicDb)
+                                .DescribeNamedOwnForAccountAsync(browserScope, owner, dynamicStop));
+                            var browserLayout = V8ReadManifestCommitment.OpenVerifiedLayout(browserScope, browserEntry.VerifiedMetadata!,
+                                browserDescriptor.Dek, browserRecipientKey, browserDescriptor.Objects.Select(c => new V8PinnedChunkMetadata(c.Ordinal, 0, c.CiphertextSha256)).ToArray());
+                            using var browserRestoredReader = V8PinnedFileReader.Open(browserScope, browserLayout, browserRecipientKey, async (request, dst, ct) =>
+                            {
+                                byte[] body = Assert.IsType<byte[]>(await browserObjects.ReadAsync(
+                                    V8SequentialStagingService.ObjectKey(browserDescriptor.Reservation, request.Ordinal), ct));
+                                body.AsSpan().CopyTo(dst.Span); return new(request, body.Length);
+                            }, dynamicStop);
+                            Assert.Equal(V8StockPgBrowserQualification.Oracle, await ReadAllAsync(browserRestoredReader, dynamicStop));
+                            Console.WriteLine($"V8_PG_BROWSER_INDEPENDENT_RESTORE SIGNED_VOLUME_SLOT_ATTACHMENT KEY_EQUAL FULL_SHA={Convert.ToHexString(SHA256.HashData(V8StockPgBrowserQualification.Oracle))}");
+                        }
+                        finally { CryptographicOperations.ZeroMemory(browserSlotPassword); CryptographicOperations.ZeroMemory(browserRecipientKey); }
+#endif
                         await WriteCutsAsync(priorCutsJson, expanded, dynamicStop); await WriteCutsAsync(pgCutsJson, dynamicFinalCuts, dynamicStop);
                         await RunPgOperatorAsync(V8PostgreSqlWriterOperatorCommand.Close, dynamicDb, dynamicPair, 0, true,
                             dynamicActive.State.WriterId!.Value, dynamicActive.State.Revision, priorCutsJson);
