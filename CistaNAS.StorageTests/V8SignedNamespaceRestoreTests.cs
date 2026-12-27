@@ -676,6 +676,9 @@ public sealed partial class V8SignedNamespaceRestoreTests
                         cmd.CommandText = "SELECT count(*) FROM pg_stat_activity WHERE datname = 'backup_src' AND backend_type = 'client backend'";
                         Assert.Equal(0L, (long)(await cmd.ExecuteScalarAsync())!);
                     }
+                    string sourceLogical;
+                    await using (var source = Open("src")) sourceLogical = await V8PostgreSqlLogicalCut.ComputeAsync(source);
+                    Assert.Equal(64, sourceLogical.Length);
                     string spool = Path.Combine(root.FullName, "multi-input.dump");
                     await using (var output = File.Create(spool))
                         await ContainerAsync(null, output, "pg_dump", "-U", "fixture", "-Fc", "--no-owner",
@@ -716,6 +719,27 @@ public sealed partial class V8SignedNamespaceRestoreTests
                             objects, [first, second], default);
                         Assert.Equal(capture.Verified, recovery);
                         Assert.Equal(5, (await srcObjects.ListAsync(null)).Count);
+                        Assert.Equal(sourceLogical, await V8PostgreSqlLogicalCut.ComputeAsync(recoveredDb));
+                        await using (var quarantine = Open("multi_verified"))
+                        {
+                            Assert.Equal(sourceLogical, await V8PostgreSqlLogicalCut.ComputeAsync(quarantine));
+                            quarantine.Set<V8LocalWriterAdmissionRecord>().Add(new()
+                            {
+                                DeploymentId = deployment, Revision = Guid.NewGuid(),
+                                StorageIdentitySha256 = new string('A', 64), VerifiedOwnerSetSha256 = new string('B', 64),
+                                VerifiedCutSha256 = sourceLogical,
+                            });
+                            await quarantine.SaveChangesAsync();
+                            Assert.Equal(sourceLogical, await V8PostgreSqlLogicalCut.ComputeAsync(quarantine));
+                            // Modify only the disposable verification copy, not the retained
+                            // pair or live source; a different logical row must be detected.
+                            var row = await quarantine.V8VolumeAuthorities.SingleAsync(v => v.VolumeId == otherVolume);
+                            row.OwnerId += "-different";
+                            await quarantine.SaveChangesAsync();
+                            Assert.NotEqual(sourceLogical, await V8PostgreSqlLogicalCut.ComputeAsync(quarantine));
+                        }
+                        await using (var source = Open("src")) Assert.Equal(sourceLogical, await V8PostgreSqlLogicalCut.ComputeAsync(source));
+                        Console.WriteLine("V8_PG_LOGICAL_CUT LIVE_INDEPENDENT_EQUAL CLAIM_EXCLUDED QUARANTINE_ROW_CHANGE_REFUSED SOURCE_UNCHANGED");
                     }
                     catch { await recoveredDb.DisposeAsync(); throw; }
                 }

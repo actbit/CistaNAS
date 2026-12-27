@@ -1,0 +1,141 @@
+using System.Buffers.Binary;
+using System.Data;
+using System.Security.Cryptography;
+using System.Text;
+using CistaNAS.Web.Identity;
+using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.Metadata;
+using Npgsql;
+
+namespace CistaNAS.Web.Services.V8;
+
+/// <summary>Bounded logical V8 PostgreSQL snapshot digest, for comparing an externally
+/// stopped source with an independent restore. Not a writer fence or a replacement
+/// for signed owner cuts and exact encrypted object verification. The admission record
+/// itself is excluded; it must be compared separately with the storage marker.</summary>
+internal static class V8PostgreSqlLogicalCut
+{
+    private const long MaxBytes = 256L * 1024 * 1024;
+    private const string ClaimTable = "V8LocalWriterAdmissions";
+    private sealed record Column(string Name, string Type, string Binary, bool Text);
+    private sealed record Table(string Name, Column[] Columns, string[] Order);
+
+    internal static async Task<string> ComputeAsync(AppDbContext db, CancellationToken ct = default)
+    {
+        if (!db.Database.IsNpgsql() || db.Database.CurrentTransaction is not null
+            || db.Database.GetDbConnection() is not NpgsqlConnection connection || connection.State != ConnectionState.Closed)
+            throw new InvalidOperationException("A fresh PostgreSQL context is required for the stopped V8 digest.");
+        var tables = db.Model.GetEntityTypes().Where(e => e.GetTableName() is { } n
+            && n.StartsWith("V8", StringComparison.Ordinal) && n != ClaimTable)
+            .Select(e =>
+            {
+                string table = e.GetTableName()!;
+                if (e.GetSchema() is not (null or "public")) throw new InvalidDataException("Unsupported V8 PostgreSQL schema.");
+                var store = StoreObjectIdentifier.Table(table, e.GetSchema());
+                var columns = e.GetProperties().Select(p => MakeColumn(p.GetColumnName(store)!, p.ClrType, p.GetColumnType(store)!))
+                    .OrderBy(c => c.Name, StringComparer.Ordinal).ToArray();
+                if (columns.Length == 0 || columns.Select(c => c.Name).Distinct(StringComparer.Ordinal).Count() != columns.Length)
+                    throw new InvalidDataException("Unexpected V8 PostgreSQL column mapping.");
+                var keys = e.FindPrimaryKey()?.Properties.Select(p => p.GetColumnName(store)!).ToArray()
+                    ?? throw new InvalidDataException("A stable V8 primary key is required.");
+                return new Table(table, columns, keys.Select(k => Quote(k) + (columns.Single(c => c.Name == k).Text ? " COLLATE pg_catalog.\"C\"" : "")).ToArray());
+            }).OrderBy(t => t.Name, StringComparer.Ordinal).ToArray();
+        if (tables.Length == 0 || tables.Select(t => t.Name).Distinct(StringComparer.Ordinal).Count() != tables.Length)
+            throw new InvalidDataException("Unexpected V8 PostgreSQL table mapping.");
+
+        await db.Database.OpenConnectionAsync(ct);
+        try
+        {
+            await using var tx = await connection.BeginTransactionAsync(IsolationLevel.RepeatableRead, ct);
+            await using (var readOnly = new NpgsqlCommand("SET TRANSACTION READ ONLY", connection, tx))
+                await readOnly.ExecuteNonQueryAsync(ct);
+            // Reject unmapped V8 tables/columns and changed physical types rather
+            // than certifying a partial digest after an unexpected migration.
+            var actual = new List<(string Table, string Column, string Type)>();
+            await using (var schema = new NpgsqlCommand("SELECT table_name, column_name, udt_name FROM information_schema.columns WHERE table_schema = 'public' AND left(table_name, 2) = 'V8' AND table_name <> 'V8LocalWriterAdmissions'", connection, tx))
+            await using (var rows = await schema.ExecuteReaderAsync(ct))
+                while (await rows.ReadAsync(ct))
+                {
+                    if (actual.Count >= tables.Sum(t => t.Columns.Length))
+                        throw new InvalidDataException("Unexpected extra PostgreSQL V8 columns.");
+                    actual.Add((rows.GetString(0), rows.GetString(1), rows.GetString(2)));
+                }
+            var expected = tables.SelectMany(t => t.Columns.Select(c => (t.Name, c.Name, c.Type))).ToArray();
+            if (actual.Count != expected.Length || !actual.OrderBy(x => x.Table, StringComparer.Ordinal).ThenBy(x => x.Column, StringComparer.Ordinal).SequenceEqual(expected))
+                throw new InvalidDataException("The PostgreSQL V8 schema does not match the digest model.");
+
+            using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+            byte[] buffer = new byte[64 * 1024];
+            long total = 0;
+            try
+            {
+                Field(0, "CistaNAS/v8/postgresql-logical-cut/v1");
+                foreach (var table in tables)
+                {
+                    Field(1, table.Name);
+                    foreach (var col in table.Columns) { Field(2, col.Name); Field(9, col.Type); }
+                    // The selected length precedes each binary value, so large bytea/text
+                    // never needs to be materialized in managed memory. Fixed network-order
+                    // encodings and explicit UTF-8/C ordering are locale independent.
+                    string select = string.Join(',', table.Columns.Select(c => $"coalesce(pg_catalog.octet_length({c.Binary}), -1), {c.Binary}"));
+                    await using var command = new NpgsqlCommand($"SELECT {select} FROM public.{Quote(table.Name)} ORDER BY {string.Join(',', table.Order)}", connection, tx);
+                    await using var reader = await command.ExecuteReaderAsync(CommandBehavior.SequentialAccess, ct);
+                    while (await reader.ReadAsync(ct))
+                    {
+                        Header(3, 0);
+                        for (int i = 0; i < table.Columns.Length; i++)
+                        {
+                            int length = reader.GetInt32(i * 2);
+                            if (length == -1)
+                            {
+                                if (!await reader.IsDBNullAsync(i * 2 + 1, ct)) throw new InvalidDataException("V8 null field shape changed.");
+                                Header(4, 0); continue;
+                            }
+                            Header(5, length);
+                            using var stream = reader.GetStream(i * 2 + 1);
+                            for (int remaining = length; remaining > 0;)
+                            {
+                                int count = Math.Min(remaining, buffer.Length);
+                                await stream.ReadExactlyAsync(buffer.AsMemory(0, count), ct);
+                                hash.AppendData(buffer.AsSpan(0, count)); remaining -= count;
+                            }
+                            if (await stream.ReadAsync(buffer.AsMemory(0, 1), ct) != 0) throw new InvalidDataException("V8 field length changed.");
+                        }
+                    }
+                    Header(8, 0);
+                }
+                return Convert.ToHexString(hash.GetHashAndReset());
+            }
+            finally { CryptographicOperations.ZeroMemory(buffer); }
+
+            void Field(byte tag, string value)
+            {
+                byte[] bytes = Encoding.UTF8.GetBytes(value);
+                Header(tag, bytes.Length); hash.AppendData(bytes);
+            }
+            void Header(byte tag, int length)
+            {
+                if (length < 0 || length > MaxBytes - total - 5) throw new InvalidDataException("The V8 PostgreSQL logical cut exceeds its digest budget.");
+                total += 5L + length;
+                Span<byte> header = stackalloc byte[5]; header[0] = tag;
+                BinaryPrimitives.WriteInt32BigEndian(header[1..], length); hash.AppendData(header);
+            }
+        }
+        finally { await db.Database.CloseConnectionAsync(); }
+    }
+
+    private static Column MakeColumn(string name, Type type, string storeType)
+    {
+        type = Nullable.GetUnderlyingType(type) ?? type;
+        string q = Quote(name);
+        if (type == typeof(string) && (storeType == "text" || storeType.StartsWith("character varying", StringComparison.Ordinal)))
+            return new(name, storeType == "text" ? "text" : "varchar", $"pg_catalog.convert_to({q}, 'UTF8')", true);
+        if (type == typeof(byte[]) && storeType == "bytea") return new(name, "bytea", q, false);
+        if (type == typeof(Guid) && storeType == "uuid") return new(name, "uuid", $"pg_catalog.uuid_send({q})", false);
+        if (type == typeof(bool) && storeType == "boolean") return new(name, "bool", $"pg_catalog.boolsend({q})", false);
+        if (type == typeof(int) && storeType == "integer") return new(name, "int4", $"pg_catalog.int4send({q})", false);
+        if (type == typeof(long) && storeType == "bigint") return new(name, "int8", $"pg_catalog.int8send({q})", false);
+        throw new InvalidDataException("Unsupported V8 PostgreSQL logical field type.");
+    }
+    private static string Quote(string text) => "\"" + text.Replace("\"", "\"\"", StringComparison.Ordinal) + "\"";
+}

@@ -73,6 +73,30 @@ public sealed class ServerVolumeCanonicalPostgreSqlSeaweedQualificationTests
             await using var second = OpenAdmission(qualified: true);
             await CanonicalStorageAdmissionTests.ExerciseAsync(first, second);
             Console.WriteLine("CANONICAL_WRAP_PG_SEAWEED_STORAGE_ADMISSION SINGLE_CREATE SINGLE_EXCHANGE STALE_REFUSED PERSISTED ORDINARY_DISABLED");
+            // Real compatible S3 marker CAS is a separate qualification even
+            // on the generated immutable fixture. Never inherit canonical
+            // admission permission or flip ordinary immutable capability.
+            byte[] canonicalMarker = Assert.IsType<byte[]>(await ordinary.ReadAsync(CanonicalStorageAdmission.Key));
+            Assert.False(V8WriterStorageAdmission.IsSupported(first));
+            Assert.False(V8WriterStorageAdmission.IsSupported(ordinary));
+            await Assert.ThrowsAsync<NotSupportedException>(() => V8WriterStorageAdmission.QualifyAsync(ordinary, default));
+            await Assert.ThrowsAsync<NotSupportedException>(() => V8WriterStorageAdmission.CompareExchangeAsync(
+                first, null, Guid.NewGuid().ToByteArray(), default));
+            await V8WriterStorageAdmission.QualifyAsync(first, default);
+            Assert.False(V8WriterStorageAdmission.IsSupported(second));
+            await V8WriterStorageAdmission.QualifyAsync(second, default);
+            byte[] latest = await V8WriterStorageAdmissionTests.ExerciseAsync(first, second);
+            await using var reopenedV8 = OpenAdmission(qualified: true);
+            Assert.False(V8WriterStorageAdmission.IsSupported(reopenedV8));
+            Assert.Equal(latest, await V8WriterStorageAdmission.ReadAsync(reopenedV8, default));
+            await V8WriterStorageAdmission.QualifyAsync(reopenedV8, default);
+            Assert.Equal(latest, await V8WriterStorageAdmission.ReadAsync(reopenedV8, default));
+            Assert.Equal(latest, await V8WriterStorageAdmission.ReadAsync(ordinary, default));
+            Assert.Equal(canonicalMarker, await ordinary.ReadAsync(CanonicalStorageAdmission.Key));
+            Assert.False(ordinary.SupportsImmutableCreate);
+            Assert.False(V8WriterStorageAdmission.IsSupported(ordinary));
+            Console.WriteLine("V8_PG_SEAWEED_STORAGE_ADMISSION SEPARATE_PROBE SINGLE_CREATE SINGLE_EXCHANGE STALE_REFUSED PERSISTED ORDINARY_DISABLED");
+
 
             // The original generated live S3 source remained unbound
             // throughout the independent PG/local serving rehearsal above.
