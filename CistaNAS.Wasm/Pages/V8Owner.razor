@@ -122,6 +122,29 @@ else
                 }
             }
             @if (_namespaceStatus is not null) { <p id="v8-owner-operation-status" role="status">@_namespaceStatus</p> }
+            @if (_client?.IsVerifiedNormalWriterSession == true && (_names is not null || _streamDraft is not null))
+            {
+                <h3>ファイルの新規作成・更新</h3>
+                <label for="v8-owner-upload">送信するファイル</label>
+                <InputFile @key="_uploadKey" id="v8-owner-upload" OnChange="SelectUpload" disabled="@(_busy || _streamDraft is not null)" />
+                @if (_upload is { } upload) { <p>@upload.Name (@upload.Size bytes)</p> }
+                @if (_streamDraft is { } prepared)
+                {
+                    <p id="v8-owner-upload-prepared">保存先: @prepared.DestinationPath / G@(prepared.Target.ContentGeneration) / @prepared.Length bytes</p>
+                    <button id="v8-owner-upload-confirm" class="btn btn-primary" @onclick="ConfirmUploadAsync" disabled="@_busy">内容を確認して送信・確定</button>
+                    <button id="v8-owner-upload-cancel" class="btn btn-outline-secondary" @onclick="CancelUpload" disabled="@_busy">送信を中止</button>
+                }
+                else
+                {
+                    <label for="v8-owner-upload-signing-password">通信用署名パスワード</label>
+                    <input id="v8-owner-upload-signing-password" type="password" class="form-control" @bind="_uploadCommunication" disabled="@_busy" autocomplete="off" />
+                    <button id="v8-owner-upload-root" class="btn btn-outline-primary" @onclick="() => PrepareUploadAsync(0)" disabled="@(_busy || _upload is null)">ルートに新規作成を準備</button>
+                    <button id="v8-owner-upload-folder" class="btn btn-outline-primary" @onclick="() => PrepareUploadAsync(1)" disabled="@(_busy || _upload is null || _mutationSource is not { FileScope: null })">選択フォルダに新規作成を準備</button>
+                    <button id="v8-owner-upload-replace" class="btn btn-outline-danger" @onclick="() => PrepareUploadAsync(2)" disabled="@(_busy || _upload is null || _mutationSource?.FileScope is null)">選択ファイルの更新を準備</button>
+                }
+                @if (_uploadStatus is not null) { <p id="v8-owner-upload-status" role="status">@_uploadStatus</p> }
+            }
+
             @if (_selectedFile is { } file)
             {
                 <h3>プレビュー: @file.RelativePath</h3>
@@ -150,6 +173,11 @@ else
     private string _destination = "", _communicationPassword = "";
     private CistaNasV8SigningIdentityClient.NormalNamespaceSelection? _mutationSource;
     private CistaNasV8SigningIdentityClient.NormalNamespaceDraft? _namespaceDraft;
+    private CistaNasV8SigningIdentityClient.NormalOwnerStreamDraft? _streamDraft;
+    private IBrowserFile? _upload;
+    private Guid _uploadKey = Guid.NewGuid();
+    private string _uploadCommunication = "";
+    private string? _uploadStatus;
     private bool _busy, _disposed, _nativeSave;
     private string? _exportStatus;
     private Guid _selected;
@@ -251,6 +279,7 @@ else
         _busy = true;
         _error = null;
         _names = null;
+        ClearUpload();
         _namespaceDraft = null;
         _mutationSource = null;
         _destination = _communicationPassword = "";
@@ -484,6 +513,7 @@ else
         if (_busy || _names is not { } names || !names.Entries.Contains(entry)
             || entry.AuthenticatedName?.Mutation is not { } mutation) return;
         _namespaceDraft = null;
+        ClearUploadDraft();
         _mutationSource = new(entry.RelativePath, mutation.NodeId, mutation.NodeRevision, entry.FileScope, names.CatalogRevision);
         _destination = _communicationPassword = "";
         _namespaceStatus = _error = null;
@@ -502,6 +532,7 @@ else
         { _error = "対象または作成・移動先を選択してください。"; return; }
         _busy = true;
         _error = _namespaceStatus = null;
+        ClearUploadDraft();
         _namespaceDraft = null;
         var stop = _connection.Token;
         long version = _authVersion;
@@ -539,6 +570,7 @@ else
             if (!await draft.ConfirmAsync(stop)) throw new InvalidDataException();
             if (!IsCurrent(stop, version)) return;
             _namespaceDraft = null;
+            ClearUpload();
             _mutationSource = null;
             _destination = "";
             _names = null;
@@ -554,6 +586,122 @@ else
         _namespaceDraft = null;
         _communicationPassword = "";
         _namespaceStatus = "準備した操作を中止しました。";
+    }
+
+    private void SelectUpload(InputFileChangeEventArgs args)
+    {
+        if (_busy) return;
+        ClearUploadDraft();
+        _upload = args.File;
+        _uploadStatus = _error = null;
+    }
+
+    private async Task PrepareUploadAsync(int mode)
+    {
+        if (_busy || _client is not { IsVerifiedNormalWriterSession: true } client || _owner is not { } owner
+            || _card is not { } card || _selected == Guid.Empty || _names is not { } names
+            || _upload is not { } source || _volumePassword.Length is < 1 or > 1024
+            || _uploadCommunication.Length is < 1 or > 1024
+            || (mode == 1 && _mutationSource is not { FileScope: null })
+            || (mode == 2 && _mutationSource?.FileScope is null) || mode is < 0 or > 2)
+        { _error = "送信元、対象、解除と署名の両パスワードを確認してください。"; return; }
+        var target = _mutationSource;
+        _busy = true;
+        _error = _uploadStatus = _namespaceStatus = null;
+        _namespaceDraft = null;
+        var stop = _connection.Token;
+        long version = _authVersion;
+        Guid selected = _selected;
+        byte[] password = Encoding.UTF8.GetBytes(_volumePassword),
+            communication = Encoding.UTF8.GetBytes(_uploadCommunication), group = [];
+        _volumePassword = _uploadCommunication = _communicationPassword = "";
+        V8CommunicationIdentity.ScopedSigner? signer = null;
+        CistaNasV8SigningIdentityClient.NormalOwnerStreamDraft? prepared = null;
+        try
+        {
+            var volume = await client.ReadOwnOwnerVolumeAsync(owner, selected, stop) ?? throw new InvalidDataException();
+            using var unlocked = await E2ee.OpenV8OwnerGroupKeyAsync(volume.Scope, volume.PasswordWrap, password, stop);
+            signer = await E2ee.CreateV8OwnerSignerAsync(owner, communication, stop);
+            group = unlocked.Borrow().ToArray();
+            prepared = await client.PrepareNormalOwnerStreamWithCryptoAsync(owner, volume, card, source.Name, source.Size,
+                mode == 2 ? target!.Path : null, mode == 2 ? target!.FileScope : null, names.CatalogRevision,
+                group, signer, stop, stop, mode == 1 ? target : null);
+            signer = null; // The prepared draft owns the disposable seed.
+            if (IsCurrent(stop, version) && selected == _selected && ReferenceEquals(source, _upload))
+            {
+                _streamDraft = prepared;
+                prepared = null;
+            }
+        }
+        catch (Exception) { if (IsCurrent(stop, version)) _error = "送信を準備できませんでした。容量、対象、パスワードを確認してください。"; }
+        finally
+        {
+            prepared?.Dispose();
+            signer?.Dispose();
+            CryptographicOperations.ZeroMemory(password);
+            CryptographicOperations.ZeroMemory(communication);
+            CryptographicOperations.ZeroMemory(group);
+            if (IsCurrent(stop, version)) _busy = false;
+        }
+    }
+
+    private async Task ConfirmUploadAsync()
+    {
+        if (_busy || _streamDraft is not { } draft || draft.Target.File.VolumeId != _selected) return;
+        _busy = true;
+        _error = null;
+        var stop = _connection.Token;
+        long version = _authVersion;
+        try
+        {
+            if (draft.CanConfirmFinal)
+                await draft.SaveAsync(null, stop);
+            else
+            {
+                if (_upload is not { } source || source.Size != draft.Length || source.Name != draft.SourceName)
+                    throw new InvalidDataException("The selected upload changed.");
+                await using var body = source.OpenReadStream(Math.Max(1L, draft.Length), stop);
+                await draft.SaveAsync(body, stop);
+            }
+            if (!IsCurrent(stop, version)) return;
+            ClearUpload();
+            _mutationSource = null;
+            _names = null;
+            ClosePreview();
+            _namespaceStatus = "ファイルの保存を確定しました。解除して最新の署名済み一覧を確認してください。";
+        }
+        catch (Exception)
+        {
+            if (IsCurrent(stop, version))
+            {
+                _error = draft.CanConfirmFinal
+                    ? "確定結果が不明です。同じ署名済み確定内容を再確認できます。"
+                    : "送信を完了できませんでした。確定済みの一覧を確認してから再度準備してください。";
+                if (!draft.CanConfirmFinal) ClearUploadDraft();
+            }
+        }
+        finally { if (IsCurrent(stop, version)) _busy = false; }
+    }
+
+    private void ClearUploadDraft()
+    {
+        _streamDraft?.Dispose();
+        _streamDraft = null;
+        _uploadCommunication = "";
+    }
+
+    private void ClearUpload()
+    {
+        ClearUploadDraft();
+        _upload = null;
+        _uploadKey = Guid.NewGuid();
+        _uploadStatus = null;
+    }
+
+    private void CancelUpload()
+    {
+        ClearUpload();
+        _uploadStatus = "準備した送信を中止しました。";
     }
 
     private void ClearPreviewOutput()
@@ -581,6 +729,7 @@ else
         _selected = Guid.Empty;
         _volumePassword = "";
         _names = null;
+        ClearUpload();
         _namespaceDraft = null;
         _mutationSource = null;
         _destination = _communicationPassword = "";

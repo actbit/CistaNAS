@@ -14,7 +14,11 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
     [V8NormalReadProgramFact]
     public Task NormalHttpsBrowserOwnerReadsStockAndIndependentPair()
         => VerifyAsync(second: false, initialStream: true, initialOverlay: true, initialSameMount: true, initialCloseOnly: true,
-            resolvedStreams: true, normalHttpsWriterProgram: true, normalBrowser: UseNormalBrowserAsync);
+            resolvedStreams: true, normalHttpsWriterProgram: true, normalExpandedCapacity: true, normalBrowser: UseNormalBrowserAsync);
+
+    private const string BrowserUploadName = "browser-stream-fixture.bin";
+    private static byte[] BrowserUploadOracle(int generation) => Enumerable.Range(0, 2 * 1024 * 1024 + 31 + generation * 37)
+        .Select(i => (byte)(i * 29 + generation * 17)).ToArray();
 
     private static async Task UseNormalBrowserAsync(NormalBrowserCase fixture)
     {
@@ -31,9 +35,11 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                 value: async () => (await navigator.storage.getDirectory()).getFileHandle('v8-export-fixture.bin', { create: true }) });
             """);
         var page = await context.NewPageAsync();
-        int chunks = 0;
+        int chunks = 0, writes = 0;
         page.Request += (_, request) =>
         {
+            if (request.Method is "POST" or "PUT" && new Uri(request.Url).AbsolutePath.Contains("/api/v8/", StringComparison.Ordinal))
+                Interlocked.Increment(ref writes);
             if (new Uri(request.Url).AbsolutePath.Contains("/api/v8/owner/volumes/", StringComparison.Ordinal)
                 && new Uri(request.Url).AbsolutePath.Contains("/chunks/", StringComparison.Ordinal))
                 Interlocked.Increment(ref chunks);
@@ -164,6 +170,38 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
             Assert.True(await page.GetByRole(AriaRole.Button, new() { Name = "ファイル: " + fixture.Name, Exact = true }).IsVisibleAsync());
             Assert.Equal(0, await page.GetByText("フォルダ: " + renamed, new() { Exact = true }).CountAsync());
             Console.WriteLine("V8_NORMAL_BROWSER_NAMESPACE_MUTATIONS PHASE=0 MKDIR_FILE_MOVE_DIRECTORY_MOVE_FILE_RETURN_EMPTY_UNLINK");
+            for (int generation = 1; generation <= 3; generation++)
+            {
+                if (generation > 1)
+                    await page.GetByRole(AriaRole.Button, new() { Name = "操作対象: " + BrowserUploadName, Exact = true }).ClickAsync();
+                byte[] data = BrowserUploadOracle(generation);
+                try
+                {
+                    await page.Locator("#v8-owner-upload").SetInputFilesAsync(new FilePayload
+                    { Name = BrowserUploadName, MimeType = "application/octet-stream", Buffer = data });
+                    await Fill("#v8-volume-password", pass);
+                    await Fill("#v8-owner-upload-signing-password", Encoding.UTF8.GetString(fixture.CommunicationPassword));
+                    int writesBefore = Volatile.Read(ref writes);
+                    await page.Locator(generation == 1 ? "#v8-owner-upload-root" : "#v8-owner-upload-replace").ClickAsync();
+                    await page.Locator("#v8-owner-upload-prepared").WaitForAsync(new() { Timeout = 60000 });
+                    Assert.Contains("/ G" + generation + " /", await page.Locator("#v8-owner-upload-prepared").TextContentAsync());
+                    Assert.Equal(writesBefore, Volatile.Read(ref writes));
+                    await page.Locator("#v8-owner-upload-confirm").ClickAsync();
+                    await page.GetByText("ファイルの保存を確定しました。解除して最新の署名済み一覧を確認してください。", new() { Exact = true })
+                        .WaitForAsync(new() { Timeout = 60000 });
+                    await Fill("#v8-volume-password", pass);
+                    await page.Locator("#v8-owner-unlock").ClickAsync();
+                    await page.GetByRole(AriaRole.Button, new() { Name = "ファイル: " + BrowserUploadName, Exact = true }).WaitForAsync(new() { Timeout = 60000 });
+                    await page.GetByRole(AriaRole.Button, new() { Name = "ファイル: " + BrowserUploadName, Exact = true }).ClickAsync();
+                    await Fill("#v8-volume-password", pass);
+                    var uploaded = await page.RunAndWaitForDownloadAsync(() => page.Locator("#v8-owner-download").ClickAsync(), new() { Timeout = 60000 });
+                    var bytes = await File.ReadAllBytesAsync(await uploaded.PathAsync(), fixture.Stop);
+                    try { Assert.Equal(data, bytes); }
+                    finally { CryptographicOperations.ZeroMemory(bytes); await uploaded.DeleteAsync(); }
+                    Console.WriteLine($"V8_NORMAL_BROWSER_UPLOAD_G{generation}_SHA {Convert.ToHexString(SHA256.HashData(data))} BYTES={data.Length}");
+                }
+                finally { CryptographicOperations.ZeroMemory(data); }
+            }
         }
         await page.GetByRole(AriaRole.Button, new() { Name = "ログアウト", Exact = true }).ClickAsync();
         await page.Locator("#v8-owner-preview-text").WaitForAsync(new() { State = WaitForSelectorState.Detached });
@@ -245,6 +283,16 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
         Assert.InRange(receivedPixels[2], 238, 242); Assert.InRange(receivedPixels[3], 18, 22);
         Assert.InRange(receivedPixels[4], 78, 82); Assert.Equal(255, receivedPixels[5]);
         Console.WriteLine($"V8_NORMAL_BROWSER_RECEIVED_PHOTO_CANVAS 601x601 PHASE={fixture.Phase} PIXEL_VERIFIED");
+        await page.GetByRole(AriaRole.Button, new() { Name = "ファイル: " + BrowserUploadName, Exact = true }).ClickAsync();
+        await Fill("#v8-received-slot-password", slotPass);
+        var streamed = await page.RunAndWaitForDownloadAsync(() => page.Locator("#v8-received-download").ClickAsync(), new() { Timeout = 60000 });
+        byte[] streamedBytes = await File.ReadAllBytesAsync(await streamed.PathAsync(), fixture.Stop);
+        try
+        {
+            Assert.Equal(BrowserUploadOracle(3), streamedBytes);
+            Console.WriteLine($"V8_NORMAL_BROWSER_UPLOAD_RECEIVER_G3_SHA {Convert.ToHexString(SHA256.HashData(streamedBytes))} PHASE={fixture.Phase} BYTES={streamedBytes.Length}");
+        }
+        finally { CryptographicOperations.ZeroMemory(streamedBytes); await streamed.DeleteAsync(); }
         await page.GetByRole(AriaRole.Button, new() { Name = "ログアウト", Exact = true }).ClickAsync();
         await page.Locator("#v8-received-preview-text").WaitForAsync(new() { State = WaitForSelectorState.Detached });
         Assert.Equal(0, await page.Locator("#v8-received-namespace").CountAsync());

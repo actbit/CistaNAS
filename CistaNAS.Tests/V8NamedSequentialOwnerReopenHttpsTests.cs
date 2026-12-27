@@ -2422,7 +2422,7 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                 // Two initial publications and one atomic replacement with two
                 // signed namespace revisions, in addition to the existing G4.
                 NormalMobileStreamResult? mobileResult = null;
-                int browserMutationRevisions = normalBrowser is null ? 0 : 5;
+                int browserMutationRevisions = normalBrowser is null ? 0 : 8;
                 long finalRevision = revision + (normalHttpsWriterProgram ? 5 : 1) + (normalMobile is null ? 0 : 3)
                     + (normalBrowser is null ? 0 : 1) + browserMutationRevisions;
                 using var deadline = CancellationTokenSource.CreateLinkedTokenSource(login.Token);
@@ -2562,7 +2562,7 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                         Assert.Equal(normalExpandedCapacity ? 6 : 4, capacityBefore.InitialRootLimit);
                         Assert.Equal(normalExpandedCapacity ? 32L * 1024 * 1024 : 16L * 1024 * 1024, capacityBefore.MaxNewPlainLength);
                         Assert.Equal((normalExpandedCapacity ? 2 : 0) + (phase == 1 && normalHttpsWriterProgram ? (normalMobile is null ? 1 : 0) : 3)
-                            - (phase == 1 && normalBrowser is not null ? 1 : 0), capacityBefore.AvailableInitialRoots);
+                            - (phase == 1 && normalBrowser is not null ? 2 : 0), capacityBefore.AvailableInitialRoots);
                         Assert.Null(await client.ReadNormalWriterInitialCapacityAsync(session, otherVolume, deadline.Token));
                         if (phase == 0 && normalGui is not null)
                             await normalGui(new(origin, owner, fixturePassword, identity, volume, ownerPin, streamPath,
@@ -2648,7 +2648,7 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                         var capacityAfter = Assert.IsType<V8OwnerWriterInitialCapacity>(
                             await client.ReadNormalWriterInitialCapacityAsync(session, volume, deadline.Token));
                         Assert.Equal((normalExpandedCapacity ? 2 : 0) + (normalHttpsWriterProgram ? (normalMobile is null ? 1 : 0) : 3)
-                            - (normalBrowser is null ? 0 : 1), capacityAfter.AvailableInitialRoots);
+                            - (normalBrowser is null ? 0 : phase == 0 ? 1 : 2), capacityAfter.AvailableInitialRoots);
                         Assert.Equal(capacityBefore.InitialRootLimit, capacityAfter.InitialRootLimit);
                         Assert.Equal(capacityBefore.MaxNewPlainLength, capacityAfter.MaxNewPlainLength);
                         Console.WriteLine($"V8_NORMAL_WRITER_INITIAL_CAPACITY_RETAINED SLOTS={capacityAfter.AvailableInitialRoots} PHASE={phase} NORMAL={normalHttpsWriterProgram}");

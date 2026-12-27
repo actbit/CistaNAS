@@ -122,7 +122,8 @@ internal static class V8DeltaSavePreparation
         Func<V8DeltaChunk, ReadOnlyMemory<byte>, CancellationToken, ValueTask> acknowledgeChangedCiphertext,
         byte[] groupKey, V8SlotSignerPin owner, ReadOnlyMemory<byte> communicationPassphrase,
         ReadOnlyMemory<byte> signingSalt, int signingVersion, CancellationToken ct = default,
-        Func<V8DeltaDraftPlan, CancellationToken, ValueTask>? reserve = null, long maxLength = MaxLength, int maxChangedChunks = DefaultChangedChunks)
+        Func<V8DeltaDraftPlan, CancellationToken, ValueTask>? reserve = null, long maxLength = MaxLength, int maxChangedChunks = DefaultChangedChunks,
+        V8CommunicationIdentity.ScopedSigner? signer = null)
     {
         ArgumentNullException.ThrowIfNull(acknowledgeChangedCiphertext);
         ArgumentNullException.ThrowIfNull(baseline);
@@ -136,6 +137,8 @@ internal static class V8DeltaSavePreparation
             || baseline.Chunks.Where((r, i) => r.Ordinal != i || r.Revision < 0 || r.Revision > baseline.Scope.ContentGeneration - 2).Any())
             throw new ArgumentException("A bounded differential candidate requires an authenticated previous layout.");
         var target = new V8PinnedReadScope(baseline.Scope.File, checked(baseline.Scope.ContentGeneration + 1));
+        if (signer is not null && !signer.IsBoundTo(target.File.DeploymentId, owner))
+            throw new CryptographicException("The V8 signing scope changed.");
         var plan = CreateDraftPlan(target, baselineSaveId, saveId, baseline.PlaintextLength, length, changedOrdinals, maxLength, maxChangedChunks);
         var changed = plan.ChangedOrdinals.ToHashSet();
         int count = ChunkCount(length);
@@ -146,10 +149,13 @@ internal static class V8DeltaSavePreparation
         {
             if (reserve is not null)
             {
-                byte[] publicKey = V8CommunicationIdentity.DerivePublicKey(communicationPassphrase.Span,
-                    signingSalt.Span, signingVersion, target.File.DeploymentId, owner.UserId);
-                if (!string.Equals(V8SlotSignatures.GetFingerprint(publicKey), owner.Fingerprint, StringComparison.OrdinalIgnoreCase))
-                    throw new CryptographicException("The communication password does not match the enrolled owner.");
+                if (signer is null)
+                {
+                    byte[] publicKey = V8CommunicationIdentity.DerivePublicKey(communicationPassphrase.Span,
+                        signingSalt.Span, signingVersion, target.File.DeploymentId, owner.UserId);
+                    if (!string.Equals(V8SlotSignatures.GetFingerprint(publicKey), owner.Fingerprint, StringComparison.OrdinalIgnoreCase))
+                        throw new CryptographicException("The communication password does not match the enrolled owner.");
+                }
                 ct.ThrowIfCancellationRequested();
                 await reserve(plan, ct).ConfigureAwait(false);
             }
@@ -200,8 +206,9 @@ internal static class V8DeltaSavePreparation
                 metadata = E2eeCrypto.EncryptChunk(clear, dek, int.MaxValue, [], false, algorithm: "chacha20-poly1305");
             }
             finally { CryptographicOperations.ZeroMemory(clear); }
-            var proof = V8CommunicationIdentity.SignFileProof(communicationPassphrase.Span, signingSalt.Span,
-                signingVersion, target.File.DeploymentId, owner, target, metadata);
+            var proof = signer is null ? V8CommunicationIdentity.SignFileProof(communicationPassphrase.Span, signingSalt.Span,
+                signingVersion, target.File.DeploymentId, owner, target, metadata)
+                : signer.SignFileProof(target.File.DeploymentId, owner, target, metadata);
             return new V8DeltaIntent(target, saveId, baselineSaveId, length, ChunkBytes,
                 baseline.FileDek with { EncodedEnvelope = baseline.FileDek.EncodedEnvelope.ToArray() }, metadata, proof,
                 Array.AsReadOnly(chunks));
