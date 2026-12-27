@@ -7,7 +7,7 @@
         <StackPanel x:Name="SavePanel" Margin="16" Spacing="10">
             <TextBlock FontWeight="Bold" Text="V8 ボリュームにファイルを追加" />
             <TextBlock x:Name="Target" TextWrapping="Wrap" />
-            <TextBlock TextWrapping="Wrap" Text="選択したボリュームのルートに、名前付きで新規ファイルを追加します。約4 MiBを超えるファイルはこの画面では扱えません。" />
+            <TextBlock x:Name="ModeDescription" TextWrapping="Wrap" Text="選択したボリュームのルートに、名前付きで新規ファイルを追加します。約4 MiBを超えるファイルはこの画面では扱えません。" />
             <TextBox x:Name="VolumePassword" MaxLength="1024" PasswordChar="*" IsUndoEnabled="False"
                      PlaceholderText="ボリュームパスワード" />
             <TextBox x:Name="SigningPassword" MaxLength="1024" PasswordChar="*" IsUndoEnabled="False"
@@ -16,9 +16,20 @@
             <Button x:Name="ListExisting" Content="署名付きファイル一覧を表示" Click="ListExistingClick" />
             <ListBox x:Name="ExistingFiles" Height="100" IsVisible="False" />
             <Button x:Name="PickReplacement" Content="選択した既存ファイルの置換を準備（未送信）" Click="PickReplacementClick" IsVisible="False" />
+            <StackPanel x:Name="NormalActions" IsVisible="False" Spacing="8">
+                <ListBox x:Name="NormalNamespaceList" Height="160" SelectionChanged="NormalSelectionChanged" />
+                <Button x:Name="PickInFolder" Content="選択フォルダーにファイルを追加" Click="PickInFolderClick" IsEnabled="False" />
+                <Button x:Name="PickNormalReplacement" Content="選択ファイルの置換を準備（未送信）" Click="PickNormalReplacementClick" IsEnabled="False" />
+                <TextBox x:Name="NamespaceDestination" MaxLength="1024" PlaceholderText="新しい名前または相対パス（例: 写真/旅行）" />
+                <Button x:Name="PrepareDirectory" Content="フォルダー作成を準備" Click="PrepareDirectoryClick" />
+                <Button x:Name="PrepareMove" Content="選択項目の移動・名前変更を準備" Click="PrepareMoveClick" IsEnabled="False" />
+                <Button x:Name="PrepareRemove" Content="選択項目の削除を準備（空フォルダーのみ）" Click="PrepareRemoveClick" IsEnabled="False" />
+            </StackPanel>
             <SelectableTextBlock x:Name="Prepared" TextWrapping="Wrap" />
             <Button x:Name="Send" Content="確認してファイルを保存" Click="SendClick" IsEnabled="False" />
             <Button x:Name="Retry" Content="同じ保存を再試行" Click="SendClick" IsEnabled="False" />
+            <Button x:Name="ConfirmNamespace" Content="確認して操作・同じ操作を再確認" Click="ConfirmNamespaceClick" IsVisible="False" IsEnabled="False" />
+            <Button x:Name="CancelNormal" Content="未送信の操作を取り消す" Click="CancelNormalClick" IsVisible="False" IsEnabled="False" />
             <TextBlock x:Name="Status" TextWrapping="Wrap" />
         </StackPanel>
     </ScrollViewer>
