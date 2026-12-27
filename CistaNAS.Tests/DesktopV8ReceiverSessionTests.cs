@@ -265,6 +265,51 @@ public sealed class DesktopV8ReceiverSessionTests
         await model.LogoutCommand.ExecuteAsync(null);
     }
 
+    [Theory]
+    [InlineData("verified-normal-writer-v1", false, false)]
+    [InlineData("verified-normal-writer-existing-control-v1", true, false)]
+    [InlineData("verified-normal-writer-signed-volume-control-v1", true, true)]
+    public async Task ExplicitNormalModesSeparateExistingControlsSignedCreationAndLegacyVault(string mode, bool canWrite, bool canCreateSigned)
+    {
+        var enrollment = MakeEnrollment();
+        var ready = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var wire = new Wire((request, _) =>
+        {
+            Assert.True(request.Method == HttpMethod.Get || request.Method == HttpMethod.Head);
+            var response = request.RequestUri!.AbsolutePath switch
+            {
+                "/api/v8/signing-identity" => Json(new { deploymentId = Deployment, userId = "stable-user", enrollment }),
+                "/api/v8/receiver-slots" => Json(new V8ReceiverSlotPage([], null)),
+                "/api/v8/owner/volumes/capability" => new HttpResponseMessage(HttpStatusCode.NotFound),
+                _ => throw new InvalidOperationException("Only V8 discovery is permitted."),
+            };
+            if (request.RequestUri.AbsolutePath == "/api/v8/signing-identity")
+            {
+                response.Headers.CacheControl = new System.Net.Http.Headers.CacheControlHeaderValue { NoStore = true };
+                response.Headers.Add("X-CistaNAS-V8-Owner-Mode", mode);
+            }
+            return Task.FromResult(response);
+        });
+        var model = MakeModel((origin, bearer) => new(origin, bearer, wire));
+        model.PropertyChanged += (_, args) =>
+        {
+            if (args.PropertyName == nameof(MainViewModel.CanManageV8ReceiverSlots) && model.CanManageV8ReceiverSlots)
+                ready.TrySetResult();
+        };
+        await model.LoginCommand.ExecuteAsync(null);
+        await ready.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.True(model.IsV8LimitedControlPlane);
+        Assert.Equal(canWrite, model.CanWriteV8ExistingControls);
+        Assert.False(model.CanOpenV8PasswordVault);
+        Assert.False(model.IsAdmin);
+        Assert.False(model.CanEnrollV8Signer);
+        var session = Assert.IsType<DesktopV8ReceiverSession>(model.CurrentV8ReceiverSession);
+        Assert.Equal(canCreateSigned, session.Client.CanCreateSignedOwnerVolume);
+        await model.LogoutCommand.ExecuteAsync(null);
+        Assert.False(model.CanWriteV8ExistingControls);
+        Assert.Null(model.CurrentV8ReceiverSession);
+    }
+
     private static MainViewModel MakeModel(Func<Uri, string, CistaNasV8SigningIdentityClient> createV8) =>
         new(uri => new HttpClient(new Wire((request, _) => Task.FromResult(request.RequestUri!.AbsolutePath switch
         {

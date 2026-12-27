@@ -45,8 +45,9 @@
                 </StackPanel>
                 <Separator />
                 <TextBlock FontWeight="Bold" Text="新規ボリューム" />
-                <TextBox x:Name="NewPassword" PasswordChar="*" MaxLength="1024" Watermark="新しいボリュームパスワード" />
-                <TextBox x:Name="ConfirmPassword" PasswordChar="*" MaxLength="1024" Watermark="もう一度入力" />
+                <TextBox x:Name="NewPassword" PasswordChar="*" MaxLength="1024" IsUndoEnabled="False" Watermark="新しいボリュームパスワード" />
+                <TextBox x:Name="ConfirmPassword" PasswordChar="*" MaxLength="1024" IsUndoEnabled="False" Watermark="もう一度入力" />
+                <TextBox x:Name="NewCommunicationPassword" IsVisible="False" PasswordChar="*" MaxLength="1024" IsUndoEnabled="False" Watermark="V8 通信用パスワード（署名用）" />
                 <Button x:Name="Prepare" Content="新規作成を準備" Click="PrepareClick" />
                 <SelectableTextBlock x:Name="Prepared" TextWrapping="Wrap" />
                 <Button x:Name="Commit" Content="確認して作成" Click="CommitClick" IsEnabled="False" />

@@ -17,6 +17,7 @@ public sealed partial class V8OwnerVolumesViewModel : SessionViewModelBase
     private V8OwnSigningIdentity? _identity;
     private V8OwnerVolumesSession? _owner;
     private V8OwnerVolumeDraft? _draft;
+    private V8SignedOwnerVolumeDraft? _signedDraft;
     private CancellationTokenRegistration _ended;
     private Guid? _next;
     private static readonly UTF8Encoding Utf8 = new(false, true);
@@ -29,6 +30,9 @@ public sealed partial class V8OwnerVolumesViewModel : SessionViewModelBase
     [ObservableProperty] private bool _available;
     [ObservableProperty] private bool _isReadOnly;
     [ObservableProperty] private bool _isControlReadOnly;
+    [ObservableProperty] private bool _isShareReadOnly;
+    [ObservableProperty] private bool _usesSignedCreation;
+    [ObservableProperty] private string _creationCommunicationPassword = "";
     [ObservableProperty] private bool _isBound;
     [ObservableProperty] private bool _hasDraft;
     [ObservableProperty] private bool _hasNextPage;
@@ -64,7 +68,9 @@ public sealed partial class V8OwnerVolumesViewModel : SessionViewModelBase
                 scope.EnsureCurrent();
                 Available = available;
                 IsReadOnly = scope.Client.IsVerifiedNormalReadOnlySession;
-                IsControlReadOnly = scope.Client.IsNormalControlPlaneReadOnly;
+                UsesSignedCreation = scope.Client.CanCreateSignedOwnerVolume;
+                IsControlReadOnly = scope.Client.IsNormalControlPlaneReadOnly && !UsesSignedCreation;
+                IsShareReadOnly = !scope.Client.CanWriteExistingVolumeControlPlane;
                 IsNormalWriter = scope.Client.IsVerifiedNormalWriterSession || scope.Client.IsVerifiedNormalLocalWriterSession;
                 _identity = available ? identity : null;
                 if (!available) Status = "この接続先では所有ボリュームを操作できません。";
@@ -117,12 +123,13 @@ public sealed partial class V8OwnerVolumesViewModel : SessionViewModelBase
     [RelayCommand]
     private Task PrepareAsync(CancellationToken ct) => Operate(ct, async (scope, op, stop) =>
     {
-        if (IsControlReadOnly || _owner is not { } owner || _draft is not null) return;
-        byte[] secret = [], confirmation = [];
+        if (IsControlReadOnly || _owner is not { } owner || HasDraft) return;
+        byte[] secret = [], confirmation = [], communication = [];
         try
         {
-            string entered = Password, repeated = Confirmation;
-            op.Commit(() => { scope.EnsureCurrent(); Password = Confirmation = ""; });
+            string entered = Password, repeated = Confirmation, signing = CreationCommunicationPassword;
+            bool signed = scope.Client.CanCreateSignedOwnerVolume;
+            op.Commit(() => { scope.EnsureCurrent(); Password = Confirmation = CreationCommunicationPassword = ""; });
             secret = Utf8.GetBytes(entered);
             confirmation = Utf8.GetBytes(repeated);
             if (secret.Length == 0 || !CryptographicOperations.FixedTimeEquals(secret, confirmation))
@@ -130,13 +137,27 @@ public sealed partial class V8OwnerVolumesViewModel : SessionViewModelBase
                 op.Commit(() => { scope.EnsureCurrent(); Status = "パスワードを2回、同じ内容で入力してください。"; });
                 return;
             }
-            var draft = await Task.Run(() => scope.Client.PrepareOwnerVolume(owner, Guid.NewGuid(), secret), stop);
+            Guid id = Guid.NewGuid();
+            V8OwnerVolumeDraft? draft = null;
+            V8SignedOwnerVolumeDraft? signedDraft = null;
+            if (signed)
+            {
+                communication = Utf8.GetBytes(signing);
+                if (communication.Length == 0)
+                {
+                    op.Commit(() => { scope.EnsureCurrent(); Status = "V8 通信用パスワードを入力してください。"; });
+                    return;
+                }
+                signedDraft = await Task.Run(() => scope.Client.PrepareSignedOwnerVolume(owner, id, secret, communication), stop);
+            }
+            else draft = await Task.Run(() => scope.Client.PrepareOwnerVolume(owner, id, secret), stop);
             op.Commit(() =>
             {
                 scope.EnsureCurrent();
                 _draft = draft;
+                _signedDraft = signedDraft;
                 HasDraft = true;
-                Prepared = $"未作成のボリューム ID: {draft.VolumeId:D}";
+                Prepared = $"未作成のボリューム ID: {id:D}";
                 Status = "まだサーバーに送信していません。";
             });
         }
@@ -144,32 +165,40 @@ public sealed partial class V8OwnerVolumesViewModel : SessionViewModelBase
         {
             CryptographicOperations.ZeroMemory(secret);
             CryptographicOperations.ZeroMemory(confirmation);
+            CryptographicOperations.ZeroMemory(communication);
         }
     });
 
     [RelayCommand]
     private Task CreateAsync(CancellationToken ct) => Operate(ct, async (scope, op, stop) =>
     {
-        if (_owner is not { } owner || _draft is not { } draft) return;
+        if (IsControlReadOnly || _owner is not { } owner || !HasDraft) return;
+        var draft = _draft;
+        var signedDraft = _signedDraft;
+        if ((draft is null) == (signedDraft is null)) throw new InvalidOperationException("An exact single V8 creation draft is required.");
         op.Commit(() => { scope.EnsureCurrent(); Status = "作成結果を確認しています。再試行は同じ ID と内容を送ります。"; });
-        var result = await scope.Client.CreateOwnerVolumeAsync(owner, draft, stop);
+        var result = signedDraft is not null ? await scope.Client.CreateSignedOwnerVolumeAsync(owner, signedDraft, stop)
+            : await scope.Client.CreateOwnerVolumeAsync(owner, draft!, stop);
         if (result == V8OwnerVolumeCreation.Conflict)
         {
             op.Commit(() =>
             {
                 scope.EnsureCurrent();
                 _draft = null;
+                _signedDraft = null;
                 HasDraft = false;
                 Prepared = "";
                 Status = "作成が拒否されました。";
             });
             return;
         }
-        var volume = await scope.Client.ConfirmCreatedOwnerVolumeAsync(owner, draft, stop);
+        var volume = signedDraft is not null ? await scope.Client.ConfirmCreatedSignedOwnerVolumeAsync(owner, signedDraft, stop)
+            : await scope.Client.ConfirmCreatedOwnerVolumeAsync(owner, draft!, stop);
         op.Commit(() =>
         {
             scope.EnsureCurrent();
             _draft = null;
+            _signedDraft = null;
             HasDraft = false;
             Prepared = "";
             if (!VolumeIds.Contains(volume.Scope.VolumeId)) VolumeIds.Insert(0, volume.Scope.VolumeId);
@@ -181,7 +210,7 @@ public sealed partial class V8OwnerVolumesViewModel : SessionViewModelBase
     [RelayCommand]
     private Task VerifySelectedAsync(CancellationToken ct) => Operate(ct, async (scope, op, stop) =>
     {
-        if (_owner is not { } owner || SelectedId is not { } id || _draft is not null) return;
+        if (_owner is not { } owner || SelectedId is not { } id || HasDraft) return;
         var volume = await scope.Client.ReadOwnOwnerVolumeAsync(owner, id, stop);
         op.Commit(() =>
         {
@@ -222,10 +251,11 @@ public sealed partial class V8OwnerVolumesViewModel : SessionViewModelBase
         _owner = null;
         _next = null;
         _draft = null;
-        Available = IsBound = HasDraft = HasNextPage = IsReadOnly = IsControlReadOnly = false;
+        _signedDraft = null;
+        Available = IsBound = HasDraft = HasNextPage = IsReadOnly = IsControlReadOnly = IsShareReadOnly = UsesSignedCreation = false;
         SelectedId = null;
         VolumeIds.Clear();
-        Deployment = Fingerprint = Password = Confirmation = Prepared = Status = "";
+        Deployment = Fingerprint = Password = Confirmation = CreationCommunicationPassword = Prepared = Status = "";
         Error = null;
     }
 }

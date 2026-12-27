@@ -27,7 +27,7 @@ public sealed partial class VolumesViewModel(AppServices app) : SessionViewModel
         {
             var identity = await scope.Client.GetOwnAsync(cancellation.Token);
             operation.Commit(() => { scope.EnsureCurrent(); IsV8NormalReadOnly = scope.Client.IsVerifiedNormalReadOnlySession;
-                IsV8LimitedControlPlane = scope.Client.IsNormalControlPlaneReadOnly; HasV8SigningIdentity = identity is not null && !IsV8LimitedControlPlane; });
+                IsV8LimitedControlPlane = scope.Client.IsNormalControlPlaneReadOnly; HasV8SigningIdentity = identity is not null && scope.Client.CanWriteExistingVolumeControlPlane; });
             if (identity?.Enrollment is not null)
             {
                 bool slots = await scope.Client.IsReceiverSlotManagementAvailableAsync(identity, cancellation.Token);

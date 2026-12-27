@@ -10,6 +10,7 @@ public partial class MainViewModel
     [ObservableProperty] private bool _canManageV8ReceiverSlots;
     [ObservableProperty] private bool _isV8NormalReadOnly;
     [ObservableProperty] private bool _isV8LimitedControlPlane;
+    [ObservableProperty] private bool _canWriteV8ExistingControls;
     [ObservableProperty] private bool _canManageV8OwnerVolumes;
     internal DesktopV8ReceiverSession? CurrentV8OwnerSession => CanManageV8OwnerVolumes ? _v8Session : null;
     [ObservableProperty] private bool _canEnrollV8Signer;
@@ -51,7 +52,8 @@ public partial class MainViewModel
             _v8Session = current;
             IsV8NormalReadOnly = vault.Client.IsVerifiedNormalReadOnlySession;
             IsV8LimitedControlPlane = vault.Client.IsNormalControlPlaneReadOnly;
-            CanEnrollV8Signer = !IsV8LimitedControlPlane && state.Enrollment is null;
+            CanWriteV8ExistingControls = vault.Client.CanWriteExistingVolumeControlPlane;
+            CanEnrollV8Signer = CanWriteV8ExistingControls && state.Enrollment is null;
             if (IsV8LimitedControlPlane) { CanOpenV8PasswordVault = false; IsAdmin = false; }
             if (state.Enrollment is not null)
                 await Task.WhenAll(ProbeV8ReceiverRouteAsync(current), ProbeV8OwnerRouteAsync(current));
@@ -144,7 +146,7 @@ public partial class MainViewModel
         _v8VaultSession = null;
         _v8Session = null;
         CanManageV8ReceiverSlots = false;
-        IsV8NormalReadOnly = IsV8LimitedControlPlane = false;
+        IsV8NormalReadOnly = IsV8LimitedControlPlane = CanWriteV8ExistingControls = false;
         CanManageV8OwnerVolumes = false;
         CanEnrollV8Signer = false;
         CanOpenV8PasswordVault = false;

@@ -53,7 +53,7 @@
                 <Button Content="V8 署名 ID を登録" IsVisible="{Binding CanEnrollV8Signer}" Click="OpenV8Enrollment" />
                 <TextBlock Text="V8 読み取り専用" IsVisible="{Binding IsV8NormalReadOnly}" VerticalAlignment="Center"/>
                 <Button x:Name="MainV8OwnerVolumes" Content="V8 所有ボリューム" IsVisible="{Binding CanManageV8OwnerVolumes}" Click="OpenV8OwnerVolumes" />
-                <Button Content="V8 受信スロット管理" IsEnabled="{Binding !IsV8LimitedControlPlane}" IsVisible="{Binding CanManageV8ReceiverSlots}" Click="OpenV8ReceiverSlots" />
+                <Button Content="V8 受信スロット管理" IsEnabled="{Binding CanWriteV8ExistingControls}" IsVisible="{Binding CanManageV8ReceiverSlots}" Click="OpenV8ReceiverSlots" />
                 <Button Content="V8 受信ボリューム" IsVisible="{Binding CanManageV8ReceiverSlots}" Click="OpenV8ReceivedShares" />
                 <Button Content="V8 保管庫の利用設定" IsVisible="{Binding CanOpenV8PasswordVault}" Click="OpenV8PasswordVault" />
             </StackPanel>

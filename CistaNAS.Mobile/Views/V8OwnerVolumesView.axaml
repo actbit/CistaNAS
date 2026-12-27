@@ -61,7 +61,7 @@
             <Button IsVisible="{Binding CanCancelNamespace}" Content="未送信の操作を取り消す" Command="{Binding CancelNamespaceCommand}"/>
           </StackPanel>
           <TextBlock Text="{Binding FileStatus}" TextWrapping="Wrap"/>
-          <StackPanel IsVisible="{Binding !IsControlReadOnly}" Spacing="8">
+          <StackPanel IsVisible="{Binding !IsShareReadOnly}" Spacing="8">
           <TextBlock Text="選択したボリュームを共有" FontWeight="Bold"/>
           <TextBox Text="{Binding ShareSlot}" MaxLength="36" Watermark="受信スロット ID"/>
           <TextBox Text="{Binding ShareRecipient}" MaxLength="256" Watermark="受信者 ID"/>
@@ -76,10 +76,13 @@
           <Button Content="確認して共有を送信" IsVisible="{Binding CanSendShare}" Command="{Binding SendShareCommand}"/>
           <Button Content="同じ共有を再送" IsVisible="{Binding CanRetryShare}" Command="{Binding SendShareCommand}"/>
           <TextBlock Text="{Binding ShareStatus}" TextWrapping="Wrap"/>
+          </StackPanel>
+          <StackPanel IsVisible="{Binding !IsControlReadOnly}" Spacing="8">
           <TextBlock Text="新規ボリューム" FontWeight="Bold"/>
           <StackPanel IsVisible="{Binding !HasDraft}" Spacing="8">
-            <TextBox Text="{Binding Password}" PasswordChar="*" MaxLength="1024" Watermark="新しいボリュームパスワード"/>
-            <TextBox Text="{Binding Confirmation}" PasswordChar="*" MaxLength="1024" Watermark="同じパスワードをもう一度入力"/>
+            <TextBox Text="{Binding Password}" PasswordChar="*" IsUndoEnabled="False" MaxLength="1024" Watermark="新しいボリュームパスワード"/>
+            <TextBox Text="{Binding Confirmation}" PasswordChar="*" IsUndoEnabled="False" MaxLength="1024" Watermark="同じパスワードをもう一度入力"/>
+            <TextBox Text="{Binding CreationCommunicationPassword}" IsVisible="{Binding UsesSignedCreation}" PasswordChar="*" MaxLength="1024" IsUndoEnabled="False" Watermark="V8 通信用パスワード（署名用）"/>
             <Button Content="作成を準備" Command="{Binding PrepareCommand}"/>
           </StackPanel>
           <TextBlock Text="{Binding Prepared}" TextWrapping="Wrap"/>
