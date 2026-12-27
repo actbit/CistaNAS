@@ -459,7 +459,7 @@ public sealed partial class V8SignedNamespaceRestoreTests
             root.Delete(recursive: true);
         }
 
-        S3StorageProvider OpenMultiSeaweedFixture()
+        S3StorageProvider OpenMultiSeaweedFixture(string suffix = "", bool isolatedImmutableFixture = true)
         {
             var endpoint = new Uri(Environment.GetEnvironmentVariable("CISTANAS_QA_PAIRED_SEAWEED")!);
             Assert.Equal("http", endpoint.Scheme);
@@ -476,8 +476,8 @@ public sealed partial class V8SignedNamespaceRestoreTests
                 RegionEndpoint = Amazon.RegionEndpoint.USEast1, ServiceURL = endpoint.AbsoluteUri, ForcePathStyle = true
             });
             return new S3StorageProvider("paired-multi-fixture", "us-east-1", endpoint.AbsoluteUri,
-                "paired-multi/" + deployment.ToString("N"), client,
-                new S3ConditionalRequestOptions(), enableImmutableCreate: true, isolatedImmutableFixture: true);
+                "paired-multi/" + deployment.ToString("N") + suffix, client,
+                new S3ConditionalRequestOptions(), enableImmutableCreate: true, isolatedImmutableFixture: isolatedImmutableFixture);
         }
 
         LocalStorageProvider Provider(string name) => new(Path.Combine(root.FullName, name), enableImmutableCreate: true);
@@ -740,6 +740,200 @@ public sealed partial class V8SignedNamespaceRestoreTests
                         }
                         await using (var source = Open("src")) Assert.Equal(sourceLogical, await V8PostgreSqlLogicalCut.ComputeAsync(source));
                         Console.WriteLine("V8_PG_LOGICAL_CUT LIVE_INDEPENDENT_EQUAL CLAIM_EXCLUDED QUARANTINE_ROW_CHANGE_REFUSED SOURCE_UNCHANGED");
+                        // A new disposable PG DB + separate Seaweed prefix; do not
+                        // give the retained independent restore or live fixture a claim.
+                        await using var writerObjects = OpenMultiSeaweedFixture("-writer", isolatedImmutableFixture: false);
+                        await using var secondWriterObjects = OpenMultiSeaweedFixture("-writer", isolatedImmutableFixture: false);
+                        await using var ordinaryObjects = OpenMultiSeaweedFixture("-writer", isolatedImmutableFixture: false);
+                        Assert.False(writerObjects.SupportsImmutableCreate);
+                        Assert.False(writerObjects.SupportsV8WriterAdmission);
+                        await Assert.ThrowsAsync<NotSupportedException>(() => writerObjects.QualifyCompatibleV8ImmutableWriterAsync(false, default));
+                        await writerObjects.QualifyCompatibleV8ImmutableWriterAsync(true, default);
+                        await secondWriterObjects.QualifyCompatibleV8ImmutableWriterAsync(true, default);
+                        Assert.True(writerObjects.SupportsImmutableCreate);
+                        Assert.True(secondWriterObjects.SupportsV8WriterAdmission);
+                        Assert.False(writerObjects.SupportsCanonicalAdmission);
+                        Assert.False(ordinaryObjects.SupportsImmutableCreate);
+                        Assert.False(ordinaryObjects.SupportsV8WriterAdmission);
+                        await using var writerDump = File.OpenRead(publishedDump);
+                        await using var writerDb = await RestoreMulti(writerDump, "multi_writer", default);
+                        // The live candidate has its one reserved qualification probe;
+                        // detached backup copies must still have an exact object union.
+                        foreach (var (cut, expectedReport) in new[] { (first, recovery[0].Report), (second, recovery[1].Report) })
+                        {
+                            Assert.Equal(expectedReport, await V8PairedSnapshotVerifier.CopyVerifiedSignedNamespaceAsync(writerDb,
+                                objects, writerObjects, cut.Expected, cut.IndependentlyPinnedOwner, default));
+                            Assert.Equal(expectedReport, await V8PairedSnapshotVerifier.VerifySignedNamespaceAsync(writerDb,
+                                writerObjects, cut.Expected, cut.IndependentlyPinnedOwner, default));
+                        }
+                        var expectedKeys = (await objects.ListAsync(null)).Append(".v8-writer-admission.probe").Order(StringComparer.Ordinal);
+                        Assert.Equal(expectedKeys, (await writerObjects.ListAsync(null)).Order(StringComparer.Ordinal));
+                        var sampleKey = (await objects.ListAsync(null)).First();
+                        byte[] originalCipher = Assert.IsType<byte[]>(await writerObjects.ReadAsync(sampleKey));
+                        using (var different = new MemoryStream(new byte[] { 0x42 }, writable: false))
+                            Assert.False(await secondWriterObjects.TryCreateImmutableAsync(sampleKey, different));
+                        Assert.Equal(originalCipher, await writerObjects.ReadAsync(sampleKey));
+                        Console.WriteLine("V8_COMPATIBLE_WRITER_EXPLICIT PER_INSTANCE NO_FIXTURE_BYPASS NO_REPLACE CANONICAL_DISABLED ORDINARY_DISABLED");
+                        var budget = V8PairVerificationBudget.Default;
+                        // Stock offline operator uses environment-only connections and
+                        // the exact retained pair; no fixture provider bypass or host.
+                        string program = Environment.GetEnvironmentVariable("CISTANAS_QA_V8_PAIR_PROGRAM_DLL")
+                            ?? throw new InvalidOperationException("Stock Program binary required for V8 operator proof.");
+                        Assert.True(Path.IsPathFullyQualified(program) && File.Exists(program));
+                        string pgCutsJson = Path.Combine(root.FullName, "pg-writer-cuts.json");
+                        await File.WriteAllTextAsync(pgCutsJson, JsonSerializer.Serialize(new[] { first, second }.Select(c => new
+                        {
+                            deploymentId = c.Expected.DeploymentId.ToString("D"), volumeId = c.Expected.VolumeId.ToString("D"),
+                            keyEpoch = c.Expected.KeyEpoch, catalogRevision = c.Expected.CatalogRevision,
+                            ownerId = c.IndependentlyPinnedOwner.UserId, ownerFingerprint = c.IndependentlyPinnedOwner.Fingerprint,
+                        })));
+                        await RunPgOperatorAsync(V8PostgreSqlWriterOperatorCommand.Prepare, recoveredDb, captured, 3, false);
+                        await RunPgOperatorAsync(V8PostgreSqlWriterOperatorCommand.Prepare, recoveredDb, captured, 0, true);
+                        await RunPgOperatorAsync(V8PostgreSqlWriterOperatorCommand.Inspect, recoveredDb, captured, 0, true);
+                        await V8OrdinaryWriterAdmissionGuard.RequireUnmarkedStorageAsync(objects, default);
+                        await V8OrdinaryWriterAdmissionGuard.RefusePostgreSqlClaimAsync(recoveredDb, default);
+                        await Assert.ThrowsAsync<InvalidOperationException>(() => V8OrdinaryWriterAdmissionGuard.RequireUnmarkedStorageAsync(secondWriterObjects, default));
+                        await Assert.ThrowsAsync<InvalidOperationException>(() => V8OrdinaryWriterAdmissionGuard.RefusePostgreSqlClaimAsync(writerDb, default));
+                        Console.WriteLine("V8_PG_ORDINARY_GUARD INDEPENDENT_DB_AND_STORAGE_REFUSAL UNMARKED_RETAINED_ALLOWED");
+                        // Stock Program must reject each side independently before
+                        // migrations or serving. Both launched DBs are disposable.
+                        string emptyStorageRoot = Directory.CreateDirectory(Path.Combine(root.FullName, "ordinary-claim-probe")).FullName;
+                        await RunOrdinaryRefusalAsync(writerDb, emptyStorageRoot, "A durable V8 PostgreSQL writer claim requires explicit verified admission");
+                        string markedRoot = Directory.CreateDirectory(Path.Combine(root.FullName, "ordinary-marker-probe")).FullName;
+                        var markedLocal = new LocalStorageProvider(markedRoot, enableImmutableCreate: true);
+                        Assert.True(await V8WriterStorageAdmission.CompareExchangeAsync(markedLocal, null, [0x01], default));
+                        await using (var guardDump = File.OpenRead(publishedDump))
+                        await using (var guardDb = await RestoreMulti(guardDump, "guard_unmarked", default))
+                        {
+                            await RunOrdinaryRefusalAsync(guardDb, markedRoot, "A V8 writer storage marker requires explicit verified V8 admission");
+                            Assert.Equal(sourceLogical, await V8PostgreSqlLogicalCut.ComputeAsync(guardDb));
+                        }
+                        Console.WriteLine("V8_PG_ORDINARY_STOCK_REFUSED DB_ONLY STORAGE_ONLY");
+
+                        async Task RunOrdinaryRefusalAsync(AppDbContext probeDb, string rootPath, string expectedError)
+                        {
+                            var spec = new ProcessStartInfo("dotnet") { UseShellExecute = false,
+                                RedirectStandardOutput = true, RedirectStandardError = true, WorkingDirectory = Path.GetDirectoryName(program)! };
+                            spec.ArgumentList.Add(program);
+                            spec.Environment["ASPNETCORE_URLS"] = "http://127.0.0.1:0";
+                            spec.Environment["AllowedHosts"] = "127.0.0.1";
+                            spec.Environment["CistaNas__Network__SchemeMode"] = "http";
+                            spec.Environment["CistaNas__DataRoot"] = rootPath;
+                            spec.Environment["CistaNas__Storage__Provider"] = "local";
+                            spec.Environment["CistaNas__Database__Provider"] = "postgresql";
+                            spec.Environment["CistaNas__Database__ConnectionString"] = probeDb.Database.GetConnectionString()!;
+                            spec.Environment["CistaNas__Database__CanonicalServerPasswordWrapsEnabled"] = "false";
+                            spec.Environment["CistaNas__Backup__Enabled"] = "false";
+                            spec.Environment["CistaNas__Jwt__SigningKey"] = Convert.ToBase64String(RandomNumberGenerator.GetBytes(48));
+                            using var cancel = new CancellationTokenSource(TimeSpan.FromSeconds(60));
+                            using var process = Process.Start(spec) ?? throw new IOException("Could not start ordinary V8 guard fixture.");
+                            try
+                            {
+                                Task<string> stdout = process.StandardOutput.ReadToEndAsync(cancel.Token);
+                                Task<string> stderr = process.StandardError.ReadToEndAsync(cancel.Token);
+                                await Task.WhenAll(process.WaitForExitAsync(cancel.Token), stdout, stderr);
+                                Assert.NotEqual(0, process.ExitCode);
+                                Assert.True((await stdout).Contains(expectedError, StringComparison.Ordinal)
+                                    || (await stderr).Contains(expectedError, StringComparison.Ordinal), "Stock refusal did not reach the expected V8 guard.");
+                                Assert.DoesNotContain("Now listening on:", await stdout);
+                            }
+                            finally
+                            {
+                                if (!process.HasExited) { process.Kill(entireProcessTree: true); await process.WaitForExitAsync(); }
+                            }
+                        }
+                        await using var competingDb = Open("multi_writer");
+                        var claims = await Task.WhenAll(
+                            V8PostgreSqlWriterAdmission.TryAcquireStoppedAsync(writerDb, writerObjects, [first, second], true, budget),
+                            V8PostgreSqlWriterAdmission.TryAcquireStoppedAsync(competingDb, secondWriterObjects, [first, second], true, budget));
+                        var active = Assert.Single(claims.OfType<V8PostgreSqlWriterAdmission.Claim>());
+                        Assert.True(await V8PostgreSqlWriterAdmission.MatchesAsync(competingDb, secondWriterObjects, active.Active));
+                        Assert.Null(await V8PostgreSqlWriterAdmission.TryAcquireStoppedAsync(competingDb,
+                            secondWriterObjects, [first, second], true, budget));
+                        // The pre-claim backup cannot close the active claim.
+                        Assert.False(await V8PostgreSqlWriterAdmission.TryCloseAfterDrainingAsync(active, writerDb,
+                            writerObjects, recoveredDb, objects, [first, second], true, budget));
+                        Assert.False(active.Drain.IsAccepting);
+                        Assert.True(await V8PostgreSqlWriterAdmission.MatchesAsync(writerDb, writerObjects, active.Active));
+                        string freshSpool = Path.Combine(root.FullName, "writer-active.dump");
+                        await using (var output = File.Create(freshSpool))
+                            await ContainerAsync(null, output, "pg_dump", "-U", "fixture", "-Fc", "--no-owner", "--no-privileges", "-d", DbName("multi_writer"));
+                        string closePair = Path.Combine(root.FullName, "writer-close-pair");
+                        V8PostgreSqlMultiPairCapture closeCapture;
+                        await using (var inp = File.OpenRead(freshSpool))
+                            closeCapture = await V8QuiescedPostgreSqlPair.CaptureManyAsync(inp, writerObjects, closePair,
+                                (dump, ct) => RestoreMulti(dump, "writer_close_verified", ct), [first, second]);
+                        Assert.Equal(recovery, closeCapture.Verified);
+                        await using var closeDump = File.OpenRead(Path.Combine(closePair, V8QuiescedPostgreSqlPair.DumpFile));
+                        await using var closeDb = await RestoreMulti(closeDump, "writer_close_independent", default);
+                        var closeObjects = new LocalStorageProvider(Path.Combine(closePair, V8QuiescedLocalPair.ObjectsDirectory));
+                        await RunPgOperatorAsync(V8PostgreSqlWriterOperatorCommand.Close, closeDb, closePair, 3, true,
+                            active.Active.WriterId!.Value, Guid.NewGuid());
+                        await RunPgOperatorAsync(V8PostgreSqlWriterOperatorCommand.Close, closeDb, closePair, 0, true,
+                            active.Active.WriterId!.Value, active.Active.Revision);
+                        await RunPgOperatorAsync(V8PostgreSqlWriterOperatorCommand.Inspect, closeDb, closePair, 0, true);
+                        Console.WriteLine("V8_PG_STOCK_OPERATOR PREPARE INSPECT OLD_REVISION_REFUSED FRESH_ACTIVE_PAIR_CLOSED");
+                        var closedRow = Assert.Single(await competingDb.Set<V8LocalWriterAdmissionRecord>().AsNoTracking().ToArrayAsync());
+                        Assert.Null(closedRow.WriterId);
+                        Assert.NotEqual(active.Active.Revision, closedRow.Revision);
+                        var closed = active.Active with { WriterId = null, Revision = closedRow.Revision,
+                            VerifiedCutSha256 = closedRow.VerifiedCutSha256 };
+                        Assert.True(await V8PostgreSqlWriterAdmission.MatchesAsync(competingDb, secondWriterObjects, closed));
+                        // Simulate an incomplete DB/provider pair on the disposable
+                        // prefix only. Never reset the marker or credit the storage.
+                        byte[] exactMarker = Assert.IsType<byte[]>(await V8WriterStorageAdmission.ReadAsync(secondWriterObjects, default));
+                        Assert.True(await V8WriterStorageAdmission.CompareExchangeAsync(secondWriterObjects, exactMarker, [0x01], default));
+                        Assert.Null(await V8PostgreSqlWriterAdmission.TryAcquireStoppedAsync(competingDb, secondWriterObjects,
+                            [first, second], true, budget));
+                        Assert.Equal(closedRow.Revision, (await competingDb.Set<V8LocalWriterAdmissionRecord>().AsNoTracking().SingleAsync()).Revision);
+                        Assert.Equal(sourceLogical, await V8PostgreSqlLogicalCut.ComputeAsync(recoveredDb));
+                        Assert.Equal(5, (await srcObjects.ListAsync(null)).Count);
+                        Console.WriteLine("V8_PG_SEAWEED_TWO_SIDED_CLAIM SINGLE_ACQUIRE ACTIVE_RESTART_REFUSED OLD_BACKUP_REFUSED FRESH_PAIR_CLOSED MISMATCH_REFUSED RETAINED_SOURCE_UNCHANGED");
+
+                        async Task RunPgOperatorAsync(string action, AppDbContext retainedDb, string retainedPair, int expectedExit,
+                            bool confirmStop, Guid? writer = null, Guid? rev = null)
+                        {
+                            var spec = new ProcessStartInfo("dotnet") { UseShellExecute = false, RedirectStandardOutput = true,
+                                RedirectStandardError = true, WorkingDirectory = Path.GetDirectoryName(program)! };
+                            spec.ArgumentList.Add(program); spec.ArgumentList.Add(action);
+                            if (confirmStop) spec.ArgumentList.Add("--confirm-all-writers-stopped-and-drained");
+                            if (action != V8PostgreSqlWriterOperatorCommand.Inspect)
+                            {
+                                foreach (var value in new[] { "--retained-pair", retainedPair, "--cuts-json", pgCutsJson,
+                                    "--confirm-source-retained", "--confirm-retained-db-restored-from-dump", "--qualify-compatible-s3" }) spec.ArgumentList.Add(value);
+                                if (writer is Guid w && rev is Guid r)
+                                    foreach (var value in new[] { "--expected-writer-id", w.ToString("D"), "--expected-revision", r.ToString("D") }) spec.ArgumentList.Add(value);
+                            }
+                            spec.Environment["CistaNas__Database__Provider"] = "postgresql";
+                            spec.Environment["CistaNas__Database__ConnectionString"] = writerDb.Database.GetConnectionString()!;
+                            spec.Environment["CISTANAS_V8_RETAINED_PG_CONNECTION"] = retainedDb.Database.GetConnectionString()!;
+                            spec.Environment["CistaNas__Storage__Provider"] = "s3";
+                            spec.Environment["CistaNas__Storage__BucketOrContainer"] = "paired-multi-fixture";
+                            spec.Environment["CistaNas__Storage__RegionOrConnectionString"] = "us-east-1";
+                            spec.Environment["CistaNas__Storage__EndpointOverride"] = Environment.GetEnvironmentVariable("CISTANAS_QA_PAIRED_SEAWEED")!;
+                            spec.Environment["CistaNas__Storage__PathPrefix"] = "paired-multi/" + deployment.ToString("N") + "-writer";
+                            spec.Environment["CistaNas__Storage__EnableImmutableCreate"] = "true";
+                            spec.Environment["AWS_ACCESS_KEY_ID"] = Environment.GetEnvironmentVariable("CISTANAS_QA_PAIRED_SEAWEED_ACCESS")!;
+                            spec.Environment["AWS_SECRET_ACCESS_KEY"] = Environment.GetEnvironmentVariable("CISTANAS_QA_PAIRED_SEAWEED_SECRET")!;
+                            spec.Environment.Remove("AWS_SESSION_TOKEN");
+                            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(90));
+                            using var process = Process.Start(spec) ?? throw new IOException("Could not start offline PG operator fixture.");
+                            try
+                            {
+                                Task<string> stdout = process.StandardOutput.ReadToEndAsync(timeout.Token);
+                                Task<string> stderr = process.StandardError.ReadToEndAsync(timeout.Token);
+                                await Task.WhenAll(process.WaitForExitAsync(timeout.Token), stdout, stderr);
+                                Assert.Equal(expectedExit, process.ExitCode);
+                                Assert.DoesNotContain("Now listening on:", await stdout);
+                                if (expectedExit == 0)
+                                {
+                                    using var result = JsonDocument.Parse(await stdout);
+                                    if (action == V8PostgreSqlWriterOperatorCommand.Inspect) Assert.True(result.RootElement.GetProperty("storageMatches").GetBoolean());
+                                    else Assert.True(result.RootElement.GetProperty(action == V8PostgreSqlWriterOperatorCommand.Prepare ? "prepared" : "closed").GetBoolean());
+                                }
+                            }
+                            finally { if (!process.HasExited) { process.Kill(entireProcessTree: true); await process.WaitForExitAsync(); } }
+                        }
                     }
                     catch { await recoveredDb.DisposeAsync(); throw; }
                 }

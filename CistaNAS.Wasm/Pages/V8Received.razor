@@ -86,7 +86,7 @@ else
             <label for="v8-received-owner-pin">所有者の署名指紋</label>
             <input id="v8-received-owner-pin" class="form-control" @bind="_ownerPin" disabled="@(_busy || _certified is not null)" />
             <label for="v8-received-slot-password">スロット解除パスワード</label>
-            <input id="v8-received-slot-password" type="password" class="form-control" @bind="_slotPassword" autocomplete="off" disabled="@_busy" />
+            <input id="v8-received-slot-password" type="password" class="form-control" @bind="_slotPassword" @bind:event="oninput" autocomplete="off" disabled="@_busy" />
             <button id="v8-received-unlock" class="btn btn-primary" @onclick="UnlockAsync" disabled="@_busy">所有者を照合して受領一覧を解除</button>
             @if (_names is { } names)
             {
@@ -263,12 +263,24 @@ else
         finally { CryptographicOperations.ZeroMemory(password); if (Current(stop, version)) _busy = false; }
     }
 
-    private void SelectFile(V8VerifiedNamespaceEntry file)
+    private async Task SelectFile(V8VerifiedNamespaceEntry file)
     {
-        CloseFile();
-        _file = file;
-        _canvasKey = Guid.NewGuid();
-        _error = null;
+        if (_busy) return;
+        // Clear the previous canvas before changing its keyed element. Do not
+        // dispatch an unobserved clear against the next selected file.
+        _busy = true;
+        var stop = _connection.Token;
+        long version = _authVersion;
+        try
+        {
+            if (_file is not null) await E2ee.ClearV8StillImageAsync(_imageCanvas);
+            if (!Current(stop, version)) return;
+            ClearPreview(); _slotPassword = ""; _exportStatus = null;
+            _file = file;
+            _canvasKey = Guid.NewGuid();
+            _error = null;
+        }
+        finally { if (Current(stop, version)) _busy = false; }
     }
 
     private Task PreviewAsync() => PreviewAsync(false);
@@ -285,13 +297,21 @@ else
         byte[] password = Encoding.UTF8.GetBytes(_slotPassword), bytes = [];
         _slotPassword = "";
         BufferedPreviewBudget.Lease? lease = null, imageLease = null;
+        string stage = "受領スロット・署名確認";
         try
         {
             await E2ee.ClearV8StillImageAsync(_imageCanvas);
             using var reader = await model.OpenCertifiedNamedVolumeFileWithUnlockAsync(volume, owner, file,
                 _minimum.GetValueOrDefault((volume.VolumeId, volume.KeyEpoch)),
-                (login, received, ct) => E2ee.OpenV8ReceivedGroupKeyAsync(client, login, received, password, ct),
+                async (login, received, ct) =>
+                {
+                    stage = "解除鍵導出";
+                    var key = await E2ee.OpenV8ReceivedGroupKeyAsync(client, login, received, password, ct);
+                    stage = "署名・ファイル世代確認";
+                    return key;
+                },
                 stop, allowAuthenticatedRamCache: true) ?? throw new InvalidDataException();
+            stage = "認証済みチャンク読み取り";
             lease = PreviewSettings.Budget.ReserveFile(reader.Length, image, v8: true);
             bytes = new byte[checked((int)reader.Length)];
             for (int offset = 0; offset < bytes.Length;)
@@ -303,15 +323,19 @@ else
             if (!Current(stop, version) || !ReferenceEquals(_file, file)) return;
             if (image)
             {
+                stage = "画像形式・寸法";
                 var geometry = V8BrowserImageGeometry.Read(bytes);
                 imageLease = geometry.Reserve(PreviewSettings.Budget, bytes.Length);
+                stage = "ブラウザ画像描画";
                 bool drawn = await E2ee.DrawV8StillImageAsync(_imageCanvas, bytes, geometry);
-                if (!drawn || !Current(stop, version) || !ReferenceEquals(_file, file)) return;
+                if (!Current(stop, version) || !ReferenceEquals(_file, file)) return;
+                if (!drawn) throw new InvalidDataException();
                 _imageLease = imageLease; imageLease = null;
                 _hasImage = true;
             }
             else
             {
+                stage = "テキスト形式";
                 ReadOnlySpan<byte> encoded = bytes;
                 if (encoded.StartsWith(new byte[] { 0xef, 0xbb, 0xbf })) encoded = encoded[3..];
                 string text = new UTF8Encoding(false, true).GetString(encoded);
@@ -321,7 +345,9 @@ else
             }
         }
         catch (BufferedPreviewLimitException) { if (Current(stop, version)) _error = "RAMプレビューの設定上限を超えています。内部表示は行いません。"; }
-        catch (Exception) { if (Current(stop, version)) _error = "受領ファイルの署名・世代・解除パスワードまたはプレビュー形式を確認できませんでした。"; }
+        catch (HttpRequestException ex) when (ex.StatusCode == System.Net.HttpStatusCode.TooManyRequests)
+        { if (Current(stop, version)) _error = "サーバーの要求上限に達しました。時間をおいて再度解除してください。"; }
+        catch (Exception ex) { if (Current(stop, version)) _error = $"受領ファイルのプレビューに失敗しました（{stage}、{ex.GetType().Name}）。"; }
         finally
         {
             CryptographicOperations.ZeroMemory(password);

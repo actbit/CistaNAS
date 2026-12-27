@@ -19,8 +19,11 @@ public sealed class S3StorageProvider : IStorageProvider, IAsyncDisposable
     private readonly bool _hasCompatibleEndpoint;
     private volatile bool _canonicalAdmissionProved;
     private volatile bool _v8AdmissionProved;
+    private volatile bool _compatibleV8ImmutableProved;
+    private readonly bool _immutableCreateRequested;
+    private readonly bool _nativeImmutableCreate;
     public string RecoveryIdentity { get; }
-    public bool SupportsImmutableCreate { get; }
+    public bool SupportsImmutableCreate => _nativeImmutableCreate || _compatibleV8ImmutableProved;
     private static readonly TimeSpan LockLease = TimeSpan.FromMinutes(5);
 
     public S3StorageProvider(string bucket, string region, string? endpointOverride, string? pathPrefix)
@@ -59,7 +62,8 @@ public sealed class S3StorageProvider : IStorageProvider, IAsyncDisposable
         // A compatible endpoint may ignore conditional headers. Require the SDK's
         // existing config to ignore URL overrides (e.g. AWS_IGNORE_CONFIGURED_ENDPOINT_URLS=true),
         // rather than rewriting the configuration of existing storage operations.
-        SupportsImmutableCreate = enableImmutableCreate && _conditionalRequests.PutIfNoneMatch
+        _immutableCreateRequested = enableImmutableCreate;
+        _nativeImmutableCreate = enableImmutableCreate && _conditionalRequests.PutIfNoneMatch
             && ((string.IsNullOrEmpty(endpointOverride) && client is null && config.IgnoreConfiguredEndpointUrls)
                 || isolatedImmutableFixture);
 
@@ -142,7 +146,7 @@ public sealed class S3StorageProvider : IStorageProvider, IAsyncDisposable
     // Use only the existing qualified immutable-provider gate, plus the
     // explicitly supported conditional replacement capability. Compatible
     // endpoints do not gain production eligibility from this fixture.
-    internal bool SupportsCanonicalAdmission => (SupportsImmutableCreate || _canonicalAdmissionProved)
+    internal bool SupportsCanonicalAdmission => (_nativeImmutableCreate || _canonicalAdmissionProved)
         && _conditionalRequests.PutIfNoneMatch && _conditionalRequests.PutIfMatch;
 
     // Compatible endpoints have a separate explicit, per-instance bounded
@@ -173,6 +177,23 @@ public sealed class S3StorageProvider : IStorageProvider, IAsyncDisposable
             throw new NotSupportedException("V8 admission requires qualified immutable creation and conditional replacement.");
         await QualifyAdmissionProbeAsync(FullPath(".v8-writer-admission.probe"), "V8P1", ct);
         _v8AdmissionProved = true;
+    }
+
+    // Only an explicit, stopped V8 writer qualification path may call this.
+    // Constructor opt-in alone, canonical qualification, or an ordinary instance
+    // never grants compatible immutable writes. The same conditional PUT path
+    // is proved in the exact bucket/prefix; the result is per instance.
+    internal async Task QualifyCompatibleV8ImmutableWriterAsync(bool operatorOptIn, CancellationToken ct)
+    {
+        if (!operatorOptIn || !_hasCompatibleEndpoint || !_immutableCreateRequested
+            || !_conditionalRequests.PutIfNoneMatch || !_conditionalRequests.PutIfMatch)
+            throw new NotSupportedException("Explicit compatible V8 immutable writer qualification is required.");
+        if (_compatibleV8ImmutableProved && SupportsV8WriterAdmission) return;
+        await QualifyAdmissionProbeAsync(FullPath(".v8-writer-admission.probe"), "V8P1", ct);
+        // Publish eligibility only after both no-replace and exact ETag CAS
+        // have completed and the probe has been read back. No generic fallback.
+        _v8AdmissionProved = true;
+        _compatibleV8ImmutableProved = true;
     }
 
     private async Task QualifyAdmissionProbeAsync(string key, string domain, CancellationToken ct)

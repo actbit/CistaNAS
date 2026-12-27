@@ -119,6 +119,44 @@ public sealed class E2eeInterop(IJSRuntime js) : IAsyncDisposable
         }
     }
 
+    internal Task<V8PreparedReceiverSlot> PrepareV8ReceiverSlotAsync(V8ReceiverSlotWorkspace workspace,
+        IReadOnlyList<V8VerifiedSlotOwner> owners, int maxVolumes, ReadOnlyMemory<byte> slotPassphrase,
+        ReadOnlyMemory<byte> communicationPassphrase, CancellationToken ct)
+        => workspace.PrepareCreateWithArgonAsync(owners, maxVolumes, slotPassphrase, communicationPassphrase,
+            async (password, salt, version, token) =>
+            {
+                token.ThrowIfCancellationRequested();
+                var mod = await GetModule();
+                token.ThrowIfCancellationRequested();
+                return await mod.InvokeAsync<byte[]>("deriveV8SlotArgonBase", token, password,
+                    Convert.ToBase64String(salt), version);
+            }, ct);
+
+    internal async Task<V8IdentityEnrollment> PrepareV8EnrollmentAsync(CistaNasV8SigningIdentityClient client,
+        V8OwnSigningIdentity state, ReadOnlyMemory<byte> communicationPassphraseUtf8, CancellationToken ct)
+    {
+        if (communicationPassphraseUtf8.Length is < 1 or > 1024 || state.Enrollment is not null || client.IsNormalControlPlaneReadOnly)
+            throw new CryptographicException("Invalid V8 enrollment scope or passphrase.");
+        byte[] password = communicationPassphraseUtf8.ToArray();
+        byte[] salt = V8CommunicationIdentity.CreateSalt();
+        byte[]? baseKey = null;
+        try
+        {
+            _ = new UTF8Encoding(false, true).GetCharCount(password);
+            ct.ThrowIfCancellationRequested();
+            var mod = await GetModule();
+            baseKey = await mod.InvokeAsync<byte[]>("deriveV8CommunicationArgonBase", ct, password,
+                Convert.ToBase64String(salt), V8CommunicationIdentity.DerivationVersion);
+            ct.ThrowIfCancellationRequested();
+            return client.PrepareEnrollmentFromArgonBase(state, baseKey, salt);
+        }
+        finally
+        {
+            CryptographicOperations.ZeroMemory(password);
+            if (baseKey is not null) CryptographicOperations.ZeroMemory(baseKey);
+        }
+    }
+
     internal async Task<V8CommunicationIdentity.ScopedSigner> CreateV8OwnerSignerAsync(
         V8OwnerVolumesSession login, ReadOnlyMemory<byte> communicationPassphraseUtf8, CancellationToken ct)
     {

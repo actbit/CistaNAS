@@ -1,0 +1,221 @@
+@page "/v8-slots"
+@using System.Security.Cryptography
+@using System.Text
+@using System.Text.Json
+@using System.Text.Json.Serialization
+@using CistaNAS.Client.Api
+@using CistaNAS.Shared.Crypto.V8
+@using CistaNAS.Wasm.Auth
+@using CistaNAS.Wasm.Services
+@implements IDisposable
+@inject WasmAuthStateProvider Auth
+@inject NavigationManager Nav
+@inject E2eeInterop E2ee
+
+<PageTitle>V8 受信スロット - CistaNAS</PageTitle>
+<h1>V8 受信スロット</h1>
+@if (!Auth.IsLoggedIn || new Uri(Nav.BaseUri).Scheme != Uri.UriSchemeHttps)
+{
+    <p>HTTPS でログインしてください。</p>
+}
+else if (_workspace is null)
+{
+    <p>このアカウントの独立確認済みの導入 ID、受領者 ID、完全な署名指紋を入力してください。</p>
+    <label for="v8-slots-deployment">導入ID</label>
+    <input id="v8-slots-deployment" class="form-control" @bind="_deployment" disabled="@_busy" />
+    <label for="v8-slots-self-id">受領者ID</label>
+    <input id="v8-slots-self-id" class="form-control" @bind="_selfId" disabled="@_busy" />
+    <label for="v8-slots-self-pin">受領者署名指紋</label>
+    <input id="v8-slots-self-pin" class="form-control" @bind="_selfPin" disabled="@_busy" />
+    <button id="v8-slots-connect" class="btn btn-primary" @onclick="ConnectAsync" disabled="@_busy">照合して開く</button>
+}
+else
+{
+    <p id="v8-slots-confirmed">受領者署名指紋を確認済み</p>
+    <button class="btn btn-secondary" @onclick="Reset" disabled="@_busy">切断</button>
+    @if (_page is { } page)
+    {
+        <ul id="v8-slots-list">
+            @foreach (var slot in page.Slots)
+            {
+                <li>@slot.SlotId.ToString("D") · @slot.ActiveVolumes / @slot.MaxVolumes</li>
+            }
+        </ul>
+        <button class="btn btn-outline-secondary" @onclick="() => LoadAsync(0)" disabled="@_busy">更新</button>
+        @if (page.NextOffset is int offset)
+        {
+            <button class="btn btn-outline-secondary" @onclick="() => LoadAsync(offset)" disabled="@_busy">次のページ</button>
+        }
+    }
+    @if (_draft is { } draft)
+    {
+        <p id="v8-slots-prepared">スロット: @draft.SlotId.ToString("D") / 最大 @draft.MaxVolumes / 所有者 @draft.AllowedOwnerCount 人</p>
+        <button id="v8-slots-submit" class="btn btn-primary" @onclick="SubmitAsync" disabled="@_busy">内容を確認して作成</button>
+        <button class="btn btn-secondary" @onclick="CancelDraft" disabled="@_busy">中止</button>
+    }
+    else
+    {
+        <p>所有者の公開カードと、別経路で本人から確認したID・完全な64桁の署名指紋を照合して追加してください。</p>
+        <label for="v8-slots-owner-card">所有者公開カード</label>
+        <textarea id="v8-slots-owner-card" class="form-control" @bind="_cardJson" maxlength="16384" disabled="@_busy"></textarea>
+        <label for="v8-slots-owner-id">所有者ID</label>
+        <input id="v8-slots-owner-id" class="form-control" @bind="_ownerId" disabled="@_busy" />
+        <label for="v8-slots-owner-pin">所有者署名指紋</label>
+        <input id="v8-slots-owner-pin" class="form-control" @bind="_ownerPin" disabled="@_busy" />
+        <button id="v8-slots-add-owner" class="btn btn-outline-primary" @onclick="AddOwner" disabled="@_busy">照合して追加</button>
+        <button class="btn btn-outline-secondary" @onclick="() => _owners.Clear()" disabled="@_busy">所有者をクリア</button>
+        <label>最大64人の許可所有者</label>
+        <label for="v8-slots-max">共有ボリューム最大数（1〜1024）</label>
+        <input id="v8-slots-max" type="number" class="form-control" min="1" max="1024" @bind="_max" disabled="@_busy" />
+        <label for="v8-slots-pass">スロットパスワード</label>
+        <input id="v8-slots-pass" type="password" class="form-control" @bind="_slotPass" autocomplete="off" disabled="@_busy" />
+        <label for="v8-slots-repeat">スロットパスワード再入力</label>
+        <input id="v8-slots-repeat" type="password" class="form-control" @bind="_repeat" autocomplete="off" disabled="@_busy" />
+        <label for="v8-slots-comm">別の通信用署名パスワード</label>
+        <input id="v8-slots-comm" type="password" class="form-control" @bind="_comm" autocomplete="off" disabled="@_busy" />
+        <button id="v8-slots-prepare" class="btn btn-outline-primary" @onclick="PrepareAsync" disabled="@_busy">署名付きスロットを準備</button>
+    }
+    <ul id="v8-slots-owners">
+        @foreach (var owner in _owners) { <li>@owner.OwnerId · @owner.SigningFingerprint</li> }
+    </ul>
+}
+@if (_status is not null) { <p role="status" id="v8-slots-status">@_status</p> }
+
+@code {
+    private string _deployment = "", _selfId = "", _selfPin = "", _cardJson = "", _ownerId = "", _ownerPin = "";
+    private string _slotPass = "", _repeat = "", _comm = "";
+    private string? _status;
+    private int _max = 1;
+    private bool _busy, _disposed;
+    private long _version;
+    private Guid _deploymentId;
+    private readonly List<V8VerifiedSlotOwner> _owners = [];
+    private CistaNasV8SigningIdentityClient? _client;
+    private V8ReceiverSlotWorkspace? _workspace;
+    private V8PreparedReceiverSlot? _draft;
+    private V8ReceiverSlotPage? _page;
+    private CancellationTokenSource _life = new();
+    protected override void OnInitialized() => Auth.SessionInvalidated += OnInvalidated;
+    private bool Current(CancellationToken stop) => !_disposed && !stop.IsCancellationRequested && Auth.IsLoggedIn
+        && Auth.AuthenticationVersion == _version;
+
+    private async Task ConnectAsync()
+    {
+        if (_busy || !Auth.IsLoggedIn || Auth.Token is not { } token || new Uri(Nav.BaseUri).Scheme != Uri.UriSchemeHttps) return;
+        if (!Guid.TryParse(_deployment, out var deployment) || deployment == Guid.Empty || _selfPin.Length != 64
+            || !_selfPin.All(Uri.IsHexDigit) || string.IsNullOrWhiteSpace(_selfId)) { _status = "導入 ID・自分の署名指紋を確認してください。"; return; }
+        Reset(); _busy = true; _version = Auth.AuthenticationVersion;
+        var stop = _life.Token;
+        CistaNasV8SigningIdentityClient? candidate = null;
+        V8ReceiverSlotWorkspace? workspace = null;
+        try
+        {
+            candidate = V8BrowserOwnerTransport.Open(new Uri(Nav.BaseUri), token, Auth, _version);
+            var state = await candidate.GetOwnAsync(stop) ?? throw new InvalidDataException();
+            if (candidate.IsNormalControlPlaneReadOnly) throw new NotSupportedException();
+            workspace = new(candidate, state, deployment, new(_selfId, _selfPin), stop);
+            var page = await workspace.ListAsync(ct: stop) ?? throw new InvalidDataException();
+            if (!Current(stop)) return;
+            _deploymentId = deployment; _workspace = workspace; _client = candidate; _page = page;
+            candidate = null; workspace = null;
+        }
+        catch (Exception) { if (Current(stop)) _status = "受領者署名指紋またはスロット管理機能を確認できません。"; }
+        finally { workspace?.Dispose(); candidate?.Dispose(); if (Current(stop)) _busy = false; }
+    }
+
+    private void AddOwner()
+    {
+        if (_busy || _workspace is null || _draft is not null) return;
+        try
+        {
+            if (_cardJson.Length is < 1 or > 16384 || _ownerPin.Length != 64 || !_ownerPin.All(Uri.IsHexDigit) || _owners.Count >= 64)
+                throw new InvalidDataException();
+            var card = JsonSerializer.Deserialize<V8ContactIdentityCard>(_cardJson, new JsonSerializerOptions(JsonSerializerDefaults.Web)
+            { MaxDepth = 8, UnmappedMemberHandling = JsonUnmappedMemberHandling.Disallow, AllowDuplicateProperties = false });
+            var owner = V8VerifiedSlotOwner.Confirm(card, _deploymentId, _ownerId, _ownerPin);
+            if (_owners.Any(o => o.OwnerId == owner.OwnerId)) throw new InvalidDataException();
+            _owners.Add(owner);
+            _cardJson = _ownerId = _ownerPin = "";
+            _status = null;
+        }
+        catch (Exception) { _status = "所有者の公開カード、別経路の ID・署名指紋を確認してください。"; }
+    }
+
+    private async Task PrepareAsync()
+    {
+        if (_busy || _workspace is not { } workspace || _draft is not null) return;
+        _busy = true; _status = null;
+        var stop = _life.Token; byte[] a = [], b = [], c = [];
+        try
+        {
+            var utf8 = new UTF8Encoding(false, true);
+            if (_slotPass.Length is < 1 or > 1024 || _repeat.Length is < 1 or > 1024 || _comm.Length is < 1 or > 1024)
+                throw new ArgumentException();
+            a = utf8.GetBytes(_slotPass); b = utf8.GetBytes(_repeat); c = utf8.GetBytes(_comm); ClearPasswords();
+            if (a.Length > 1024 || !CryptographicOperations.FixedTimeEquals(a, b)) throw new ArgumentException();
+            var draft = await E2ee.PrepareV8ReceiverSlotAsync(workspace, _owners.ToArray(), _max, a, c, stop);
+            if (Current(stop)) _draft = draft;
+        }
+        catch (Exception) { if (Current(stop)) _status = "許可所有者、最大数、2つの異なる有効なパスワードを確認してください。"; }
+        finally
+        {
+            CryptographicOperations.ZeroMemory(a); CryptographicOperations.ZeroMemory(b); CryptographicOperations.ZeroMemory(c);
+            if (Current(stop)) { ClearPasswords(); _busy = false; }
+        }
+    }
+
+    private async Task SubmitAsync()
+    {
+        if (_busy || _workspace is not { } workspace || _draft is not { } draft) return;
+        _busy = true; _status = null;
+        var stop = _life.Token;
+        try
+        {
+            var result = await workspace.SubmitAsync(draft, stop);
+            if (result == V8ReceiverSlotCreation.SigningIdentityRequired) throw new InvalidDataException();
+            var actual = await workspace.ReadAsync(draft.SlotId, stop);
+            if (!Current(stop)) return;
+            if (actual is null || !Matches(draft.Registration, actual))
+                throw new InvalidDataException("The stored slot does not match the exact prepared proof.");
+            _draft = null; _owners.Clear();
+            _status = $"受信スロット {draft.SlotId:D} を作成し、署名済み内容を照合しました。";
+            var page = await workspace.ListAsync(ct: stop);
+            if (Current(stop)) _page = page;
+        }
+        catch (Exception) { if (Current(stop)) _status = "結果を確認できません。同じ署名済みスロットを再確認してください。"; }
+        finally { if (Current(stop)) _busy = false; }
+    }
+
+    private static bool Matches(V8ReceiverSlotRegistration a, V8ReceiverSlotRegistration b)
+        => CryptographicOperations.FixedTimeEquals(V8SlotSignatures.GetPolicyDigest(a.Policy), V8SlotSignatures.GetPolicyDigest(b.Policy))
+        && CryptographicOperations.FixedTimeEquals(a.PolicySignature, b.PolicySignature)
+        && CryptographicOperations.FixedTimeEquals(a.SlotEncryptionPublicKey, b.SlotEncryptionPublicKey)
+        && a.UserSet.Count == b.UserSet.Count && a.UserSet.All(x => b.UserSet.Any(y => x.UserId == y.UserId
+            && string.Equals(x.Fingerprint, y.Fingerprint, StringComparison.OrdinalIgnoreCase)
+            && CryptographicOperations.FixedTimeEquals(x.Signature, y.Signature)));
+
+    private async Task LoadAsync(int offset)
+    {
+        if (_busy || _workspace is not { } workspace) return;
+        _busy = true;
+        var stop = _life.Token;
+        try { var page = await workspace.ListAsync(offset, stop); if (Current(stop)) _page = page; }
+        catch (Exception) { if (Current(stop)) _status = "一覧を取得できません。"; }
+        finally { if (Current(stop)) _busy = false; }
+    }
+
+    private void ClearPasswords() => _slotPass = _repeat = _comm = "";
+    private void CancelDraft() { _draft = null; ClearPasswords(); _status = null; }
+    private void Reset()
+    {
+        _life.Cancel(); _life.Dispose(); _life = new(); _workspace?.Dispose(); _client?.Dispose();
+        _workspace = null; _client = null; _page = null; _owners.Clear(); _cardJson = _ownerId = _ownerPin = "";
+        _deploymentId = Guid.Empty; CancelDraft(); _busy = false;
+    }
+    private void OnInvalidated()
+    {
+        Reset(); _deployment = _selfId = _selfPin = "";
+        if (!_disposed) _ = InvokeAsync(StateHasChanged);
+    }
+    public void Dispose() { _disposed = true; Auth.SessionInvalidated -= OnInvalidated; Reset(); _life.Dispose(); }
+}

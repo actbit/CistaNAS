@@ -103,23 +103,7 @@ public sealed class V8ReceiverSlotWorkspace : IDisposable
     {
         using var operation = BeginOperation(ct);
         var cancellation = operation.Token;
-        ArgumentNullException.ThrowIfNull(allowedOwners);
-        if (maxVolumes is < 1 or > 1024)
-            throw new ArgumentOutOfRangeException(nameof(maxVolumes), "A V8 receiver slot can hold 1 through 1024 volumes.");
-        if (allowedOwners.Count is < 1 or > MaxOwners)
-            throw new ArgumentException("A V8 receiver slot needs 1 through 64 confirmed owners.", nameof(allowedOwners));
-
-        var pins = new List<V8SlotSignerPin>(allowedOwners.Count);
-        var accounts = new HashSet<string>(StringComparer.Ordinal);
-        foreach (var owner in allowedOwners)
-        {
-            if (owner is null || owner.DeploymentId != _scope.DeploymentId || pins.Count == MaxOwners
-                || !accounts.Add(owner.OwnerId))
-                throw new ArgumentException("Every V8 owner must be unique and independently confirmed for this deployment.", nameof(allowedOwners));
-            pins.Add(owner.Pin);
-        }
-        if (pins.Count == 0)
-            throw new ArgumentException("At least one confirmed owner is required.", nameof(allowedOwners));
+        var pins = ValidateOwners(allowedOwners, maxVolumes);
         RequirePassphrase(slotPassphraseUtf8, nameof(slotPassphraseUtf8));
         RequirePassphrase(communicationPassphraseUtf8, nameof(communicationPassphraseUtf8));
         if (CryptographicOperations.FixedTimeEquals(slotPassphraseUtf8, communicationPassphraseUtf8))
@@ -139,6 +123,77 @@ public sealed class V8ReceiverSlotWorkspace : IDisposable
 
         return new V8PreparedReceiverSlot(_workspace,
             new V8ReceiverSlotRegistration(policy, signed.Signature, encryptionKey, signed.UserSet));
+    }
+
+    // Browser memory-hard derivation uses only the fixed v1 Argon2id provider.
+    // The workspace retains ownership of the exact slot ID, trusted pins,
+    // salts, policy signatures and cancellation. No private key or passphrase
+    // becomes part of the public draft.
+    internal async Task<V8PreparedReceiverSlot> PrepareCreateWithArgonAsync(
+        IReadOnlyList<V8VerifiedSlotOwner> allowedOwners, int maxVolumes,
+        ReadOnlyMemory<byte> slotPassphrase, ReadOnlyMemory<byte> communicationPassphrase,
+        Func<byte[], byte[], int, CancellationToken, Task<byte[]>> deriveArgonBase, CancellationToken ct)
+    {
+        using var operation = BeginOperation(ct);
+        var token = operation.Token;
+        if (_client.IsNormalControlPlaneReadOnly) throw new NotSupportedException("The V8 control plane is read-only.");
+        ArgumentNullException.ThrowIfNull(deriveArgonBase);
+        var pins = ValidateOwners(allowedOwners, maxVolumes);
+        RequirePassphrase(slotPassphrase.Span, nameof(slotPassphrase));
+        RequirePassphrase(communicationPassphrase.Span, nameof(communicationPassphrase));
+        if (CryptographicOperations.FixedTimeEquals(slotPassphrase.Span, communicationPassphrase.Span))
+            throw new ArgumentException("Choose a different slot passphrase.");
+        byte[] slotBytes = slotPassphrase.ToArray(), commBytes = communicationPassphrase.ToArray();
+        byte[] salt = V8SlotIdentity.CreateSalt(), slotBase = [], signingBase = [];
+        try
+        {
+            var id = Guid.NewGuid();
+            // Validate the enrolled communication key before computing the KEM key.
+            signingBase = await deriveArgonBase(commBytes, _signingSalt.ToArray(), _signingDerivationVersion, token);
+            token.ThrowIfCancellationRequested();
+            using var signer = V8CommunicationIdentity.CreateScopedSignerFromArgonBase(signingBase, _signingSalt,
+                _signingDerivationVersion, _scope.DeploymentId, _scope.TrustedPin);
+            CryptographicOperations.ZeroMemory(signingBase);
+            CryptographicOperations.ZeroMemory(commBytes);
+            slotBase = await deriveArgonBase(slotBytes, salt.ToArray(), V8SlotIdentity.DerivationVersion, token);
+            token.ThrowIfCancellationRequested();
+            byte[] publicKey = V8SlotIdentity.DerivePublicKeyFromArgonBase(slotBase, salt,
+                V8SlotIdentity.DerivationVersion, id, _scope.RecipientId);
+            var policy = new V8SlotPolicy(_scope.DeploymentId, id, _scope.RecipientId, SHA256.HashData(publicKey),
+                salt, V8SlotIdentity.DerivationVersion, maxVolumes, Generation: 1, Owners: pins.ToArray());
+            var signed = signer.SignPolicy(_scope.DeploymentId, _scope.TrustedPin, policy);
+            token.ThrowIfCancellationRequested();
+            return new(_workspace, new(policy, signed.Signature, publicKey, signed.UserSet));
+        }
+        finally
+        {
+            CryptographicOperations.ZeroMemory(slotBytes);
+            CryptographicOperations.ZeroMemory(commBytes);
+            CryptographicOperations.ZeroMemory(slotBase);
+            CryptographicOperations.ZeroMemory(signingBase);
+        }
+    }
+
+    private List<V8SlotSignerPin> ValidateOwners(IReadOnlyList<V8VerifiedSlotOwner> allowedOwners, int maxVolumes)
+    {
+        ArgumentNullException.ThrowIfNull(allowedOwners);
+        if (maxVolumes is < 1 or > 1024)
+            throw new ArgumentOutOfRangeException(nameof(maxVolumes), "A V8 receiver slot can hold 1 through 1024 volumes.");
+        if (allowedOwners.Count is < 1 or > MaxOwners)
+            throw new ArgumentException("A V8 receiver slot needs 1 through 64 confirmed owners.", nameof(allowedOwners));
+
+        var pins = new List<V8SlotSignerPin>(allowedOwners.Count);
+        var accounts = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var owner in allowedOwners)
+        {
+            if (owner is null || owner.DeploymentId != _scope.DeploymentId || pins.Count == MaxOwners
+                || !accounts.Add(owner.OwnerId))
+                throw new ArgumentException("Every V8 owner must be unique and independently confirmed for this deployment.", nameof(allowedOwners));
+            pins.Add(owner.Pin);
+        }
+        if (pins.Count == 0)
+            throw new ArgumentException("At least one confirmed owner is required.", nameof(allowedOwners));
+        return pins;
     }
 
     /// <summary>Explicitly uses only this recipient's communication entry to prepare one public slot draft.

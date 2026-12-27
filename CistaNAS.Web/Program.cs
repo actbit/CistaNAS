@@ -22,6 +22,12 @@ using Microsoft.Extensions.DependencyInjection.Extensions;
 using Microsoft.Extensions.Hosting;
 using Microsoft.IdentityModel.Tokens;
 
+if (args.Any(V8PostgreSqlWriterOperatorCommand.IsCommand))
+{
+    Environment.ExitCode = await V8PostgreSqlWriterOperatorCommand.RunAsync(args);
+    return;
+}
+
 if (args.Any(V8LocalWriterOperatorCommand.IsCommand))
 {
     Environment.ExitCode = await V8LocalWriterOperatorCommand.RunAsync(args);
@@ -494,8 +500,10 @@ if (normalRead is not null || normalWriter is not null)
         normalLocalWriter: normalWriter is { IsNormalHttps: false }, normalResolvedWriter: normalWriter is { IsNormalHttps: true });
     app.MapV8OwnerVolumes(deployment, readOnly: true, normalReadOnly: normalWriter is null,
         normalLocalWriter: normalWriter is { IsNormalHttps: false }, normalResolvedWriter: normalWriter is { IsNormalHttps: true });
-    app.MapV8ReceiverSlots(deployment, readOnly: true);
-    app.MapV8SlotDelivery(deployment, readOnly: true);
+    // These authenticated read-only calls also revalidate on every file open.
+    // Use the existing bounded metadata bucket, not the unrelated general IP API window.
+    app.MapV8ReceiverSlots(deployment, readOnly: true, useMetadataReadRateLimit: true);
+    app.MapV8SlotDelivery(deployment, readOnly: true, useMetadataReadRateLimit: true);
     app.MapV8NamespaceReads(deployment, objects, useMetadataReadRateLimit: true);
     if (normalWriter is null)
         app.MapV8PinnedFileReads(deployment, objects, readOnly: true, useMetadataReadRateLimit: true);
@@ -558,6 +566,9 @@ if (pairedOwner is not null)
 if (!canonicalCandidate && !canonicalServing)
     await ServerVolumeCanonicalRuntimeAdmission.RequireOrdinaryStorageEmptyAsync(
         app.Services.GetRequiredService<IStorageProvider>(), CancellationToken.None);
+// Refuse a V8 storage claim even on an otherwise ordinary/canonical DB.
+await V8OrdinaryWriterAdmissionGuard.RequireUnmarkedStorageAsync(
+    app.Services.GetRequiredService<IStorageProvider>(), CancellationToken.None);
 // The existing storage-side guard takes precedence: rejected misbound DBs
 // must remain untouched, including their SQLite WAL coordination files.
 V8LocalWriterAdmission.RefuseOrdinaryDatabaseClaim(cista);
@@ -574,6 +585,8 @@ using (var initScope = app.Services.CreateAsyncScope())
 {
     var dbOpts = initScope.ServiceProvider.GetRequiredService<IOptions<CistaNasOptions>>().Value;
     var db = initScope.ServiceProvider.GetRequiredService<AppDbContext>();
+    // Any PG-side V8 claim also refuses an incorrectly paired unmarked store.
+    await V8OrdinaryWriterAdmissionGuard.RefusePostgreSqlClaimAsync(db, CancellationToken.None);
 
     // The explicit stopped command must not implicitly migrate either pair.
     // The independently prepared DB copies must already have the current schema.
