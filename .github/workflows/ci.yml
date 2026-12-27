@@ -101,6 +101,20 @@ jobs:
           foreach ($marker in @('V8_NATIVE_VAULT_WINDOWS_EXPLICIT_SAVE', 'V8_NATIVE_VAULT_MOBILE_CORE_MANUAL_UNLOCK_AND_SAVE', 'V8_NATIVE_VAULT_WINDOWS_RELOGIN_BOTH_ENTRIES_VERIFIED', 'V8_NATIVE_VAULT_DISABLE_SYNC_AND_LOGOUT_CLEAR')) {
             if (-not (Select-String -Path $report -SimpleMatch $marker -Quiet)) { throw "Missing native vault qualification: $marker" }
           }
+      - name: Verify native Windows V8 receiver QR and vault controls
+        timeout-minutes: 5
+        shell: pwsh
+        env:
+          CISTANAS_QA_NATIVE_VAULT_WINDOWS: "1"
+        run: |
+          dotnet test CistaNAS.Tests/CistaNAS.Tests.csproj --no-build `
+            --filter "FullyQualifiedName=CistaNAS.Tests.V8OwnerVolumeEndpointTests.NativeWindowsReceiverQrAndVaultAcrossLogins" `
+            --logger "console;verbosity=normal" --logger "trx;LogFileName=windows-v8-receiver-controls.trx" --results-directory artifacts/test-results
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $report = 'artifacts/test-results/windows-v8-receiver-controls.trx'
+          foreach ($marker in @('V8_NATIVE_RECEIVER_QR_FULL_FINGERPRINT_MISMATCH_REFUSED_VAULT_WRONG_PASSWORD_NO_SLOT', 'V8_NATIVE_RECEIVER_QR_HTTPS_SIGNED_SLOT_READBACK')) {
+            if (-not (Select-String -Path $report -SimpleMatch $marker -Quiet)) { throw "Missing native receiver qualification: $marker" }
+          }
       - name: Require isolated mobile owner text and image preview evidence
         shell: pwsh
         run: |
