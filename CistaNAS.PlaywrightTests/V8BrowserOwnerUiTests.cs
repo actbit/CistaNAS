@@ -187,7 +187,7 @@ public sealed class V8BrowserOwnerUiTests(PlaywrightWebAppFixture fixture)
         await Fill("#v8-volume-password", pass);
         await page.Locator("#v8-owner-unlock").ClickAsync();
         await page.Locator("#v8-owner-namespace").GetByText("フォルダ: " + directory, new() { Exact = true }).WaitForAsync(new() { Timeout = 60000 });
-        await page.GetByText("RAMテキストプレビュー設定", new() { Exact = true }).ClickAsync();
+        await page.GetByText("RAMプレビュー設定", new() { Exact = true }).ClickAsync();
         await Fill("#v8-text-limit", "1");
         await page.Locator("#v8-preview-limit-save").ClickAsync();
         await page.GetByText("端末内の設定を保存しました。", new() { Exact = true }).WaitForAsync();

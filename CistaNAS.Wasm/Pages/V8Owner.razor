@@ -31,7 +31,11 @@ else
         <div id="v8-owner-error" class="alert alert-danger" role="alert">@_error</div>
     }
     <details>
-        <summary>RAMテキストプレビュー設定</summary>
+        <summary>RAMプレビュー設定</summary>
+        <label for="v8-image-limit">写真ファイル最大サイズ (MiB、0=既定の8)</label>
+        <input id="v8-image-limit" type="number" min="0" max="128" @bind="_imageLimit" disabled="@_busy" />
+        <label for="v8-decoded-limit">写真展開後最大RAM (MiB)</label>
+        <input id="v8-decoded-limit" type="number" min="1" max="256" @bind="_decodedLimit" disabled="@_busy" />
         <label for="v8-text-limit">テキスト最大サイズ (KiB、0=既定の64)</label>
         <input id="v8-text-limit" type="number" min="0" max="16384" @bind="_textLimit" disabled="@_busy" />
         <label for="v8-total-limit">プレビュー合計RAM (MiB)</label>
@@ -93,10 +97,12 @@ else
             }
             @if (_selectedFile is { } file)
             {
-                <h3>テキスト: @file.RelativePath</h3>
+                <h3>プレビュー: @file.RelativePath</h3>
                 <p>解除パスワードを再入力し、署名・世代・全本文を検証してRAM内に表示します。</p>
                 <button id="v8-owner-text-preview" class="btn btn-primary" @onclick="PreviewTextAsync" disabled="@_busy">テキストをプレビュー</button>
+                <button id="v8-owner-image-preview" class="btn btn-primary" @onclick="() => PreviewAsync(true)" disabled="@_busy">PNG/JPEGをプレビュー</button>
                 <button class="btn btn-outline-secondary" @onclick="ClosePreview" disabled="@_busy">プレビューを閉じる</button>
+                <canvas @key="_canvasKey" @ref="_imageCanvas" id="v8-owner-preview-image" hidden="@(!_hasImage)"></canvas>
                 @if (_textPreview is not null)
                 {
                     <pre id="v8-owner-preview-text">@_textPreview</pre>
@@ -117,8 +123,12 @@ else
     private V8VerifiedNamespace? _names;
     private V8VerifiedNamespaceEntry? _selectedFile;
     private string? _textPreview;
-    private BufferedPreviewBudget.Lease? _previewLease;
+    private BufferedPreviewBudget.Lease? _previewLease, _imageLease;
+    private ElementReference _imageCanvas;
+    private Guid _canvasKey;
+    private bool _hasImage;
     private int _textLimit, _totalLimit = BufferedPreviewLimits.MobileDefault.TotalMiB;
+    private int _imageLimit, _decodedLimit = BufferedPreviewLimits.MobileDefault.ImageDecodedMiB;
     private string _settingsStatus = "";
     private readonly Dictionary<Guid, long> _minimumRevisions = new();
     private CancellationTokenSource _connection = new();
@@ -132,6 +142,8 @@ else
         var limits = PreviewSettings.Budget.Limits;
         _textLimit = limits.TextKiB;
         _totalLimit = limits.TotalMiB;
+        _imageLimit = limits.ImageFileMiB;
+        _decodedLimit = limits.ImageDecodedMiB;
     }
 
     private bool IsCurrent(CancellationToken stop, long version) => !_disposed && !stop.IsCancellationRequested
@@ -239,7 +251,8 @@ else
         _settingsStatus = "";
         try
         {
-            var limits = PreviewSettings.Budget.Limits with { TextKiB = _textLimit, TotalMiB = _totalLimit };
+            var limits = PreviewSettings.Budget.Limits with { TextKiB = _textLimit, TotalMiB = _totalLimit,
+                ImageFileMiB = _imageLimit, ImageDecodedMiB = _decodedLimit };
             await PreviewSettings.SaveAsync(limits, stop);
             if (IsCurrent(stop, version)) _settingsStatus = "端末内の設定を保存しました。";
         }
@@ -251,11 +264,14 @@ else
     {
         ClosePreview();
         _selectedFile = entry;
+        _canvasKey = Guid.NewGuid();
         _volumePassword = "";
         _error = null;
     }
 
-    private async Task PreviewTextAsync()
+    private Task PreviewTextAsync() => PreviewAsync(false);
+
+    private async Task PreviewAsync(bool image)
     {
         if (_busy || _client is not { } client || _owner is not { } owner
             || _selectedFile is not { FileScope: { } expected, VerifiedMetadata: { } metadata } entry
@@ -263,17 +279,16 @@ else
             || string.IsNullOrEmpty(_volumePassword)) return;
         _busy = true;
         _error = null;
-        _textPreview = null;
-        _previewLease?.Dispose();
-        _previewLease = null;
+        ClearPreviewOutput();
         var stop = _connection.Token;
         long version = _authVersion;
         byte[] password = Encoding.UTF8.GetBytes(_volumePassword);
         _volumePassword = "";
         byte[] bytes = [];
-        BufferedPreviewBudget.Lease? lease = null;
+        BufferedPreviewBudget.Lease? lease = null, imageLease = null;
         try
         {
+            await E2ee.ClearV8StillImageAsync(_imageCanvas);
             var volume = await client.ReadOwnOwnerVolumeAsync(owner, _selected, stop) ?? throw new InvalidDataException();
             using var unlocked = await E2ee.OpenV8OwnerGroupKeyAsync(volume.Scope, volume.PasswordWrap, password, stop);
             byte[] group = unlocked.Borrow().ToArray();
@@ -282,7 +297,7 @@ else
                 using var reader = await client.OpenVerifiedOwnerPinnedFileAsync(owner, expected, metadata,
                     group, stop, stop, allowAuthenticatedRamCache: true);
                 // The authenticated length is checked before reading non-empty contents.
-                lease = PreviewSettings.Budget.ReserveFile(reader.Length, image: false, v8: true);
+                lease = PreviewSettings.Budget.ReserveFile(reader.Length, image, v8: true);
                 bytes = new byte[checked((int)reader.Length)];
                 for (int offset = 0; offset < bytes.Length;)
                 {
@@ -290,14 +305,27 @@ else
                     if (count <= 0) throw new InvalidDataException();
                     offset += count;
                 }
-                ReadOnlySpan<byte> encoded = bytes;
-                if (encoded.StartsWith(new byte[] { 0xef, 0xbb, 0xbf })) encoded = encoded[3..];
-                string text = new UTF8Encoding(false, true).GetString(encoded);
-                if (text.Any(c => char.IsControl(c) && c is not ('\r' or '\n' or '\t'))) throw new InvalidDataException();
                 if (!IsCurrent(stop, version) || !ReferenceEquals(_selectedFile, entry)) return;
-                _previewLease = lease;
-                lease = null;
-                _textPreview = text;
+                if (image)
+                {
+                    var geometry = V8BrowserImageGeometry.Read(bytes);
+                    imageLease = geometry.Reserve(PreviewSettings.Budget, bytes.Length);
+                    bool drawn = await E2ee.DrawV8StillImageAsync(_imageCanvas, bytes, geometry);
+                    if (!drawn || !IsCurrent(stop, version) || !ReferenceEquals(_selectedFile, entry)) return;
+                    _imageLease = imageLease;
+                    imageLease = null;
+                    _hasImage = true;
+                }
+                else
+                {
+                    ReadOnlySpan<byte> encoded = bytes;
+                    if (encoded.StartsWith(new byte[] { 0xef, 0xbb, 0xbf })) encoded = encoded[3..];
+                    string text = new UTF8Encoding(false, true).GetString(encoded);
+                    if (text.Any(c => char.IsControl(c) && c is not ('\r' or '\n' or '\t'))) throw new InvalidDataException();
+                    _previewLease = lease;
+                    lease = null;
+                    _textPreview = text;
+                }
             }
             finally { CryptographicOperations.ZeroMemory(group); }
         }
@@ -307,24 +335,36 @@ else
         }
         catch (Exception)
         {
-            if (IsCurrent(stop, version)) _error = "本文の署名・世代・パスワード・UTF-8形式を確認できませんでした。";
+            if (IsCurrent(stop, version)) _error = image
+                ? "画像の署名・世代・パスワード・PNG/JPEG形式またはブラウザ対応を確認できませんでした。"
+                : "本文の署名・世代・パスワード・UTF-8形式を確認できませんでした。";
         }
         finally
         {
             CryptographicOperations.ZeroMemory(password);
             CryptographicOperations.ZeroMemory(bytes);
             lease?.Dispose();
+            imageLease?.Dispose();
             if (IsCurrent(stop, version)) _busy = false;
         }
     }
 
-    private void ClosePreview()
+    private void ClearPreviewOutput()
     {
-        _selectedFile = null;
-        _volumePassword = "";
         _textPreview = null;
+        _hasImage = false;
         _previewLease?.Dispose();
         _previewLease = null;
+        _imageLease?.Dispose();
+        _imageLease = null;
+    }
+
+    private void ClosePreview()
+    {
+        if (_selectedFile is not null) _ = E2ee.ClearV8StillImageAsync(_imageCanvas);
+        _selectedFile = null;
+        _volumePassword = "";
+        ClearPreviewOutput();
     }
 
     private void ClearSelection()

@@ -53,7 +53,7 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
         await Fill("#v8-volume-password", pass);
         await page.Locator("#v8-owner-unlock").ClickAsync();
         await page.Locator("#v8-owner-namespace").WaitForAsync(new() { Timeout = 60000 });
-        await page.GetByText("RAMテキストプレビュー設定", new() { Exact = true }).ClickAsync();
+        await page.GetByText("RAMプレビュー設定", new() { Exact = true }).ClickAsync();
         await Fill("#v8-text-limit", "1");
         await page.Locator("#v8-preview-limit-save").ClickAsync();
         await page.GetByText("端末内の設定を保存しました。", new() { Exact = true }).WaitForAsync();
@@ -79,6 +79,29 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
             Console.WriteLine($"V8_NORMAL_BROWSER_STOCK_TEXT_SHA {Convert.ToHexString(SHA256.HashData(actual))} PHASE={fixture.Phase} BYTES={actual.Length} LIMIT_BEFORE_BODY");
         }
         finally { CryptographicOperations.ZeroMemory(actual); }
+        await Fill("#v8-decoded-limit", "1");
+        await page.Locator("#v8-preview-limit-save").ClickAsync();
+        await page.GetByText("端末内の設定を保存しました。", new() { Exact = true }).WaitForAsync();
+        await page.GetByRole(AriaRole.Button, new() { Name = "ファイル: " + fixture.ImageName, Exact = true }).ClickAsync();
+        await Fill("#v8-volume-password", pass);
+        await page.Locator("#v8-owner-image-preview").ClickAsync();
+        await page.Locator("#v8-owner-error").WaitForAsync(new() { Timeout = 60000 });
+        Assert.Contains("設定上限", await page.Locator("#v8-owner-error").InnerTextAsync());
+        Assert.False(await page.Locator("#v8-owner-preview-image").IsVisibleAsync());
+        await Fill("#v8-decoded-limit", "2");
+        await page.Locator("#v8-preview-limit-save").ClickAsync();
+        await page.GetByText("端末内の設定を保存しました。", new() { Exact = true }).WaitForAsync();
+        await page.GetByRole(AriaRole.Button, new() { Name = "ファイル: " + fixture.ImageName, Exact = true }).ClickAsync();
+        await Fill("#v8-volume-password", pass);
+        await page.Locator("#v8-owner-image-preview").ClickAsync();
+        await page.Locator("#v8-owner-preview-image").WaitForAsync(new() { State = WaitForSelectorState.Visible, Timeout = 60000 });
+        var pixels = await page.Locator("#v8-owner-preview-image").EvaluateAsync<int[]>(
+            "c => [c.width,c.height,...c.getContext('2d').getImageData(300,300,1,1).data]");
+        Assert.Equal(6, pixels.Length);
+        Assert.Equal(601, pixels[0]); Assert.Equal(601, pixels[1]);
+        Assert.InRange(pixels[2], 238, 242); Assert.InRange(pixels[3], 18, 22);
+        Assert.InRange(pixels[4], 78, 82); Assert.Equal(255, pixels[5]);
+        Console.WriteLine($"V8_NORMAL_BROWSER_STOCK_PHOTO_CANVAS 601x601 PHASE={fixture.Phase} DECODED_CAP_REFUSED PIXEL_VERIFIED");
         await page.GetByRole(AriaRole.Button, new() { Name = "ログアウト", Exact = true }).ClickAsync();
         await page.Locator("#v8-owner-preview-text").WaitForAsync(new() { State = WaitForSelectorState.Detached });
         Assert.Equal(0, await page.Locator("#v8-owner-namespace").CountAsync());
