@@ -1,0 +1,36 @@
+#!/bin/sh
+# Header-only qualification on a disposable Mac build runner. Never install the
+# package, load a driver, register FSKit, modify trust or mount a user volume.
+set -eu
+test "$(uname -s)" = Darwin
+work="$(mktemp -d)"
+mounted=0
+cleanup() {
+    if [ "$mounted" = 1 ]; then hdiutil detach "$work/image" >/dev/null || return; fi
+    rm -rf "$work"
+}
+trap cleanup EXIT
+trap 'exit 1' HUP INT TERM
+mkdir "$work/image"
+curl --fail --location --silent --show-error --proto '=https' --output "$work/macfuse.dmg" \
+    https://github.com/macfuse/macfuse/releases/download/macfuse-5.4.0/macfuse-5.4.0.dmg
+# Official published digest, macfuse.github.io/2026/09/07/macfuse-5.4.0.html
+printf '%s  %s\n' 861814f0ac7fa8f6547ea40cdd49a36ac84bcc7d34f38a1fa74e8cf68b0401c5 "$work/macfuse.dmg" | shasum -a 256 -c -
+hdiutil attach -readonly -nobrowse -mountpoint "$work/image" "$work/macfuse.dmg"
+mounted=1
+find "$work/image" -name '*.pkg' -type f > "$work/packages"
+test "$(wc -l < "$work/packages" | tr -d ' ')" = 1
+pkg="$(cat "$work/packages")"
+pkgutil --check-signature "$pkg"
+pkgutil --expand-full "$pkg" "$work/expanded"
+hdiutil detach "$work/image"
+mounted=0
+find "$work/expanded" -type f -path '*/fuse3/fuse.h' > "$work/headers"
+test "$(wc -l < "$work/headers" | tr -d ' ')" = 1
+headers="$(dirname "$(cat "$work/headers")")"
+src="$(cd "$(dirname "$0")" && pwd)"
+xcrun clang -std=c11 -D_DARWIN_C_SOURCE -Wall -Wextra -Werror \
+    -isystem "$headers" "$src/v8_macfuse54_abi_test.c" -o "$work/abi-test"
+"$work/abi-test" > "$work/abi-result"
+cat "$work/abi-result"
+grep -Fx 'V8_MACFUSE54_HEADER_ABI_PASS OPEN STAT DIRECT_IO WRITE_1_14 NO_NATIVE_MOUNT' "$work/abi-result"

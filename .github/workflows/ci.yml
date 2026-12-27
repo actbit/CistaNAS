@@ -241,6 +241,12 @@ jobs:
             grep -F 'V8_MAC_MANAGED_WRITER_G1_G2_RANDOM_TRUNCATE_MOVE SHA=B030D5B2CFFDBDE339A5A688A8A5DD2B7B61E4A6AE2BED4FDED2E32642FC95F6 BYTES=1048644 NO_NATIVE_MOUNT' "$RUNNER_TEMP/v8-desktop-normal.log"
             grep -F 'V8_MAC_MANAGED_WRITER_INDEPENDENT_RESTORE SHA=B030D5B2CFFDBDE339A5A688A8A5DD2B7B61E4A6AE2BED4FDED2E32642FC95F6 BYTES=1048644 NO_NATIVE_MOUNT' "$RUNNER_TEMP/v8-desktop-normal.log"
           fi
+      - name: Qualify Darwin V8 macFUSE header ABI without installing a driver
+        if: runner.os == 'macOS'
+        timeout-minutes: 5
+        shell: bash
+        run: |
+          sh CistaNAS.FileSystem/Fuse/Native/verify-v8-macfuse54-abi.sh
       - name: Exercise the macOS viewer window and playback controls
         if: runner.os == 'macOS'
         timeout-minutes: 4
