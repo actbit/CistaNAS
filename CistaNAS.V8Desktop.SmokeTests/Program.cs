@@ -38,10 +38,12 @@ namespace CistaNAS.V8Desktop.SmokeTests;
 
 public sealed class OwnerSmokeApp : Application
 {
+    private static bool _actualPicker;
     [STAThread]
     public static int Main(string[] args)
     {
-        if (args.Length != 0) return 2;
+        _actualPicker = args is ["--actual-picker"];
+        if (args.Length != 0 && !_actualPicker) return 2;
         return AppBuilder.Configure<OwnerSmokeApp>().UsePlatformDetect().StartWithClassicDesktopLifetime([]);
     }
     public override void Initialize() => Styles.Add(new FluentTheme());
@@ -150,13 +152,14 @@ public sealed class OwnerSmokeApp : Application
                 var login = client.BindOwnerVolumes(identity, deployment, ownerPin);
                 var vol = await client.ReadOwnOwnerVolumeAsync(login, volume, ct) ?? throw new InvalidDataException("normal volume");
                 int picks = 0;
-                var dialog = new V8OwnerSaveWindow(client, login, vol, lifecycle.Token, token =>
+                Func<CancellationToken, Task<V8OwnerSaveWindow.Source?>>? select = _actualPicker ? null : token =>
                 {
                     token.ThrowIfCancellationRequested();
                     var path = paths[picks++];
                     var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read, 4096, useAsync: true);
                     return Task.FromResult<V8OwnerSaveWindow.Source?>(new(stream, stream.Length, name));
-                });
+                };
+                var dialog = new V8OwnerSaveWindow(client, login, vol, lifecycle.Token, select);
                 var done = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
                 dialog.Opened += async (_, _) =>
                 {
@@ -167,7 +170,7 @@ public sealed class OwnerSmokeApp : Application
                 var closed = dialog.ShowDialog(ownerWindow);
                 try { await done.Task.WaitAsync(ct); await closed.WaitAsync(ct); }
                 finally { if (dialog.IsVisible) dialog.Close(); }
-                Require(picks == 3, "expected three synthetic source selections");
+                Require(picks == (_actualPicker ? 0 : 3), "expected source selection mode");
                 await writing.StopAsync(ct);
             }
             string pair = Path.Combine(root.FullName, "desktop-independent-pair");
@@ -183,7 +186,8 @@ public sealed class OwnerSmokeApp : Application
                 Console.WriteLine($"V8_NATIVE_DESKTOP_NORMAL_INDEPENDENT_G3_SHA {Convert.ToHexString(SHA256.HashData(bodies[2]))} BYTES={bodies[2].Length} REMOVED_SCOPE_DENIED");
                 await reopened.StopAsync(ct);
             }
-            Console.WriteLine("V8_NATIVE_DESKTOP_NORMAL_UI_PASS REAL_HTTPS CONTROLS SYNTHETIC_FILE_SOURCE NO_MOUNT_CLAIM");
+            Console.WriteLine(_actualPicker ? "V8_NATIVE_DESKTOP_NORMAL_UI_PASS REAL_HTTPS CONTROLS ACTUAL_FILE_PICKER NO_MOUNT_CLAIM"
+                : "V8_NATIVE_DESKTOP_NORMAL_UI_PASS REAL_HTTPS CONTROLS SYNTHETIC_FILE_SOURCE NO_MOUNT_CLAIM");
         }
         finally
         {
@@ -209,7 +213,9 @@ public sealed class OwnerSmokeApp : Application
             {
                 bool first = i == 0;
                 Select(first ? "[フォルダー] docs/work" : $"[ファイル] docs/work/{name}（世代 {i}）");
-                Passwords(); await ClickAsync(first ? "PickInFolder" : "PickNormalReplacement", () => Find<Button>("Send").IsEnabled);
+                Passwords();
+                if (_actualPicker) Console.WriteLine($"V8_DESKTOP_ACTUAL_PICK_G{i + 1} PID={Environment.ProcessId} PATH={paths[i]}");
+                await ClickAsync(first ? "PickInFolder" : "PickNormalReplacement", () => Find<Button>("Send").IsEnabled, _actualPicker ? 90 : 45);
                 Require(string.IsNullOrEmpty(password.Text) && string.IsNullOrEmpty(signing.Text), "file prepare passwords cleared");
                 Require(prepared.Text?.Contains($"docs/work/{name}", StringComparison.Ordinal) == true, "exact nested destination");
                 await ClickAsync("Send", () => status.Text?.Contains(first ? "共有用署名の保存を確認" : "名前を変えずに置換しました", StringComparison.Ordinal) == true);
@@ -239,12 +245,12 @@ public sealed class OwnerSmokeApp : Application
             void Passwords() { password.Text = Encoding.UTF8.GetString(volumePass); signing.Text = Encoding.UTF8.GetString(phrase); }
             bool Contains(string label) => list.Items.Cast<object>().Any(x => x.ToString() == label);
             void Select(string label) => list.SelectedItem = list.Items.Cast<object>().Single(x => x.ToString() == label);
-            async Task ClickAsync(string control, Func<bool> finished)
+            async Task ClickAsync(string control, Func<bool> finished, int seconds = 45)
             {
                 var button = Find<Button>(control); button.BringIntoView();
                 Require(button.IsEffectivelyVisible && button.IsEffectivelyEnabled, $"visible enabled {control}");
                 new ButtonAutomationPeer(button).Invoke();
-                using var deadline = CancellationTokenSource.CreateLinkedTokenSource(ct); deadline.CancelAfter(TimeSpan.FromSeconds(45));
+                using var deadline = CancellationTokenSource.CreateLinkedTokenSource(ct); deadline.CancelAfter(TimeSpan.FromSeconds(seconds));
                 while (!panel.IsEnabled || !finished()) await Task.Delay(25, deadline.Token);
             }
             async Task RefreshAsync()
