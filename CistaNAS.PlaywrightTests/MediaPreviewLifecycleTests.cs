@@ -43,7 +43,11 @@ public sealed class MediaPreviewLifecycleTests(PlaywrightWebAppFixture fixture)
                 const pending = new Promise(resolve => release = resolve);
                 const entered = new Promise(resolve => started = resolve);
                 let fetches = 0, decryptions = 0, requestedGeneration;
-                window.fetch = async (_url, options) => {
+                window.fetch = async (url, options) => {
+                    // Only intercept this fixture's media request. The authenticated
+                    // page can independently issue ordinary background requests.
+                    if (typeof url !== 'string' || !url.startsWith(location.origin + '/api/v1/e2ee/v/download-chunk/f/'))
+                        return originalFetch.call(window, url, options);
                     fetches++;
                     requestedGeneration = options.headers["X-CistaNAS-Content-Generation"];
                     started();
@@ -74,10 +78,17 @@ public sealed class MediaPreviewLifecycleTests(PlaywrightWebAppFixture fixture)
                     }
                     release();
                     await stream;
-                    return fetches === 1 && decryptions === 0 && requestedGeneration === "9007199254740993"
+                    const valid = fetches === 1 && decryptions === 0 && requestedGeneration === "9007199254740993"
                         && (action === 'replace' ? replacementUrl === 'blob:replacement-media'
                             && element.getAttribute('src') === replacementUrl
                             : !element.hasAttribute('src'));
+                    if (!valid) throw new Error('preview invariant: ' + JSON.stringify({
+                        fetches, decryptions, correctGeneration: requestedGeneration === "9007199254740993",
+                        replacementInstalled: replacementUrl === 'blob:replacement-media',
+                        replacementStillInstalled: element.getAttribute('src') === replacementUrl,
+                        hasSource: element.hasAttribute('src')
+                    }));
+                    return true;
                 } finally {
                     release();
                     await stream;
