@@ -140,6 +140,9 @@ public sealed class V8NormalLocalWriteServingOptions
     public int MaxRetainedDifferentialSaves { get; set; } = 32;
     public int MaxDifferentialChangedChunks { get; set; } = 16;
     public long? MaxRetainedDifferentialChangedBytes { get; set; }
+    // Count all retained inline admissions; expiration never refunds a reservation.
+    public int MaxRetainedInlineSaves { get; set; } = 16;
+    public long? MaxRetainedInlineCiphertextBytes { get; set; }
     // Only immutable owner/deployment/volume/epoch pins are configuration.
     // The current verified revision is read from the durable closed pair.
     public List<V8NormalReadVolumeCut> Volumes { get; set; } = [];

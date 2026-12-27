@@ -117,7 +117,7 @@ internal sealed class V8NormalLocalWriteServing(V8LocalWriterAdmission.Claim cla
 /// <summary>One immutable server-side policy shared by admission and capacity hints.
 /// Increased limits never credit or delete retained reservations. Stopped
 /// verification still checks every actual object and is independently bounded.</summary>
-internal sealed record V8NormalWriterAdmissionLimits(V8SequentialWriteLimits Sequential, V8InitialOverlayWriteLimits Overlay, V8DeltaWriteLimits Delta)
+internal sealed record V8NormalWriterAdmissionLimits(V8SequentialWriteLimits Sequential, V8InitialOverlayWriteLimits Overlay, V8DeltaWriteLimits Delta, V8AdmissionLimits Inline)
 {
     internal const int DefaultRoots = 4;
     internal const int OverlayCandidates = 16;
@@ -145,7 +145,17 @@ internal sealed record V8NormalWriterAdmissionLimits(V8SequentialWriteLimits Seq
                 retainedChangedBytes: mode.MaxRetainedDifferentialChangedBytes ?? V8DeltaSavePreparation.DefaultRetainedChangedBytes,
                 retainedAdmissions: mode.MaxRetainedDifferentialSaves);
         }
-        var limits = Build(mode.MaxRetainedInitialRoots, mode.MaxInitialFileBytes, delta);
+        bool explicitInline = mode.MaxRetainedInlineSaves != V8AdmissionLimits.Default.RetainedCount
+            || mode.MaxRetainedInlineCiphertextBytes is not null;
+        if (explicitInline && !mode.RequireSignedVolumeCreationProofs)
+            throw new InvalidDataException("Expanded inline retention requires the strict signed normal writer.");
+        var inline = V8AdmissionLimits.Default with
+        {
+            RetainedCount = mode.MaxRetainedInlineSaves,
+            RetainedBytes = mode.MaxRetainedInlineCiphertextBytes ?? V8AdmissionLimits.Default.RetainedBytes,
+        };
+        inline.Validate();
+        var limits = Build(mode.MaxRetainedInitialRoots, mode.MaxInitialFileBytes, delta, inline);
         // An increased admission ceiling requires an explicitly configured
         // stopped verification budget covering the planned retained ceilings
         // across all pinned volumes. This is not a guarantee that unrelated
@@ -174,11 +184,11 @@ internal sealed record V8NormalWriterAdmissionLimits(V8SequentialWriteLimits Seq
         if (maximumVolumes is < 1 or > V8QuiescedLocalPair.MaxPairedVolumes)
             throw new ArgumentOutOfRangeException(nameof(maximumVolumes));
         return checked(maximumVolumes * checked(Sequential.MaxRetainedCiphertextBytes
-            + Overlay.MaxRetainedBytes + V8AdmissionLimits.Default.RetainedBytes
+            + Overlay.MaxRetainedBytes + Inline.RetainedBytes
             + Delta.RetainedChangedBytes));
     }
 
-    private static V8NormalWriterAdmissionLimits Build(int roots, long bytes, V8DeltaWriteLimits? delta = null)
+    private static V8NormalWriterAdmissionLimits Build(int roots, long bytes, V8DeltaWriteLimits? delta = null, V8AdmissionLimits? inline = null)
     {
         if (roots is < 1 or > V8SequentialWriteLimits.MaxSupportedStreamedInitialRoots
             || bytes is <= 0 or > V8SequentialSavePreparation.MaxSupportedPlainLength)
@@ -188,6 +198,6 @@ internal sealed record V8NormalWriterAdmissionLimits(V8SequentialWriteLimits Seq
         if (sequential > V8SequentialWriteLimits.MaxSupportedRetainedCiphertextBytes)
             throw new InvalidDataException("The combined retained initial-file ceiling exceeds supported geometry.");
         return new(new(bytes, sequential, maxStreamedInitialRoots: roots),
-            new(bytes, OverlayCandidates, checked(roots * V8InitialOverlayWriteLimits.Charge(bytes, OverlayCandidates)), maxDrafts: roots), delta ?? V8DeltaWriteLimits.Default);
+            new(bytes, OverlayCandidates, checked(roots * V8InitialOverlayWriteLimits.Charge(bytes, OverlayCandidates)), maxDrafts: roots), delta ?? V8DeltaWriteLimits.Default, inline ?? V8AdmissionLimits.Default);
     }
 }

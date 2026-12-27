@@ -59,30 +59,32 @@ internal static class V8AdmittedFileWriteEndpoints
         => MapAdmittedWrites(app, deploymentId, storage, signed: false, writerDrain: writerDrain);
 
     internal static void MapV8SignedAdmittedFileWrites(this IEndpointRouteBuilder app, Guid deploymentId, IStorageProvider storage,
-        V8SequentialWriterDrain? writerDrain = null, bool useMetadataReadRateLimit = false)
-        => MapAdmittedWrites(app, deploymentId, storage, signed: true, writerDrain: writerDrain, useMetadataReadRateLimit: useMetadataReadRateLimit);
+        V8SequentialWriterDrain? writerDrain = null, bool useMetadataReadRateLimit = false, V8AdmissionLimits? admissionLimits = null)
+        => MapAdmittedWrites(app, deploymentId, storage, signed: true, writerDrain: writerDrain, useMetadataReadRateLimit: useMetadataReadRateLimit, admissionLimits: admissionLimits);
 
     internal static void MapV8NamedAdmittedFileWrites(this IEndpointRouteBuilder app, Guid deploymentId, IStorageProvider storage,
-        V8SequentialWriterDrain? writerDrain = null, bool useMetadataReadRateLimit = false)
-        => MapAdmittedWrites(app, deploymentId, storage, signed: true, named: true, writerDrain: writerDrain, useMetadataReadRateLimit: useMetadataReadRateLimit);
+        V8SequentialWriterDrain? writerDrain = null, bool useMetadataReadRateLimit = false, V8AdmissionLimits? admissionLimits = null)
+        => MapAdmittedWrites(app, deploymentId, storage, signed: true, named: true, writerDrain: writerDrain, useMetadataReadRateLimit: useMetadataReadRateLimit, admissionLimits: admissionLimits);
 
     internal static void MapV8NamedChildAdmittedFileWrites(this IEndpointRouteBuilder app, Guid deploymentId, IStorageProvider storage,
-        V8SequentialWriterDrain? writerDrain = null, bool useMetadataReadRateLimit = false)
-        => MapAdmittedWrites(app, deploymentId, storage, signed: true, named: true, nameParentDepth: 1, writerDrain: writerDrain, useMetadataReadRateLimit: useMetadataReadRateLimit);
+        V8SequentialWriterDrain? writerDrain = null, bool useMetadataReadRateLimit = false, V8AdmissionLimits? admissionLimits = null)
+        => MapAdmittedWrites(app, deploymentId, storage, signed: true, named: true, nameParentDepth: 1, writerDrain: writerDrain, useMetadataReadRateLimit: useMetadataReadRateLimit, admissionLimits: admissionLimits);
 
     internal static void MapV8NamedDeeperAdmittedFileWrites(this IEndpointRouteBuilder app, Guid deploymentId, IStorageProvider storage,
-        V8SequentialWriterDrain? writerDrain = null, bool useMetadataReadRateLimit = false)
-        => MapAdmittedWrites(app, deploymentId, storage, signed: true, named: true, nameParentDepth: 2, writerDrain: writerDrain, useMetadataReadRateLimit: useMetadataReadRateLimit);
+        V8SequentialWriterDrain? writerDrain = null, bool useMetadataReadRateLimit = false, V8AdmissionLimits? admissionLimits = null)
+        => MapAdmittedWrites(app, deploymentId, storage, signed: true, named: true, nameParentDepth: 2, writerDrain: writerDrain, useMetadataReadRateLimit: useMetadataReadRateLimit, admissionLimits: admissionLimits);
 
     internal static void MapV8NamedNestedAdmittedFileWrites(this IEndpointRouteBuilder app, Guid deploymentId, IStorageProvider storage,
-        V8SequentialWriterDrain? writerDrain = null, bool useMetadataReadRateLimit = false)
-        => MapAdmittedWrites(app, deploymentId, storage, signed: true, named: true, nameParentDepth: V8AtomicNamedCreate.AnyParentDepth, writerDrain: writerDrain, useMetadataReadRateLimit: useMetadataReadRateLimit);
+        V8SequentialWriterDrain? writerDrain = null, bool useMetadataReadRateLimit = false, V8AdmissionLimits? admissionLimits = null)
+        => MapAdmittedWrites(app, deploymentId, storage, signed: true, named: true, nameParentDepth: V8AtomicNamedCreate.AnyParentDepth, writerDrain: writerDrain, useMetadataReadRateLimit: useMetadataReadRateLimit, admissionLimits: admissionLimits);
 
     private static void MapAdmittedWrites(IEndpointRouteBuilder app, Guid deploymentId, IStorageProvider storage,
-        bool signed, bool named = false, int nameParentDepth = 0, V8SequentialWriterDrain? writerDrain = null, bool useMetadataReadRateLimit = false)
+        bool signed, bool named = false, int nameParentDepth = 0, V8SequentialWriterDrain? writerDrain = null, bool useMetadataReadRateLimit = false, V8AdmissionLimits? admissionLimits = null)
     {
         if (deploymentId == Guid.Empty || !storage.SupportsImmutableCreate)
             throw new ArgumentException("A V8 deployment and immutable store are required.");
+        var policy = admissionLimits ?? V8AdmissionLimits.Default;
+        policy.Validate();
         var drain = V8OwnerWriteLifecycle.Bind(app, writerDrain);
         app.MapMethods("/api/v8/owner/volumes/" + (nameParentDepth == V8AtomicNamedCreate.AnyParentDepth ? "named-nested-file-save-capability" : nameParentDepth == 2 ? "named-deeper-file-save-capability" : nameParentDepth == 1 ? "named-child-file-save-capability" : named ? "named-file-save-capability" : signed ? "signed-file-save-capability" : "file-save-capability"),
             [HttpMethods.Head], (HttpContext ctx) =>
@@ -177,7 +179,7 @@ internal static class V8AdmittedFileWriteEndpoints
                 || saveId == Guid.Empty || scope.KeyEpoch < 1) return Results.BadRequest();
             var account = await V8SigningIdentityEndpoints.ResolveCurrentAccountAsync(users, ctx);
             if (account is null) return Results.Unauthorized();
-            var writer = new V8AdmittedObjectStaging(new V8DurableUploadAdmission(db), new V8FileDescriptorStore(db), storage);
+            var writer = new V8AdmittedObjectStaging(new V8DurableUploadAdmission(db, policy), new V8FileDescriptorStore(db), storage);
             try { return await operation(writer, account.Id, scope, ctx.RequestAborted); }
             catch (IOException) when (!ctx.RequestAborted.IsCancellationRequested)
             { return Results.StatusCode(StatusCodes.Status503ServiceUnavailable); }

@@ -150,6 +150,9 @@ jobs:
           if (-not (Select-String -Path artifacts/test-results/windows.trx -SimpleMatch 'V8_NAMESPACE_EXPANDED_128 OWNER_RECEIVER_FULL_NAMES SHA_EQUAL OLD_512K_EXCEEDED 129_REFUSED EXACT_REPLAY')) {
             throw 'Missing expanded namespace HTTPS proof'
           }
+          if (-not (Select-String -Path artifacts/test-results/windows.trx -SimpleMatch 'V8_INLINE_CAPACITY RETAINED=36 NEW_FILES=33 OVERFLOW_REFUSED OWNER_RECEIVER_HASH_SET_SHA=')) {
+            throw 'Missing expanded inline owner/receiver capacity proof'
+          }
           if (-not (Select-String -Path artifacts/test-results/windows.trx -SimpleMatch 'V8_NAMESPACE_EXPANDED_128_DOKAN_CALLBACK_ROOT_ALL_NAMES')) {
             throw 'Missing expanded namespace Dokan projection proof'
           }
@@ -913,6 +916,8 @@ jobs:
           grep -F 'V8_PG_EXPANDED_DIFFERENTIAL_NORMAL_CAPABILITY LENGTH=33554432 CHANGED=32' artifacts/test-results/pg-stock-browser-signed-controls.trx
           grep -oE 'V8_PG_NORMAL_MANY_ROOTS_32_NEW_FILES=(30|31) OVERFLOW_REFUSED FULL_SHA=[0-9A-F]{64}' artifacts/test-results/pg-stock-browser-signed-controls.trx
           grep -oE 'V8_PG_NORMAL_MANY_ROOTS_32_INDEPENDENT_NEW_FILES=(30|31) FULL_SHA=[0-9A-F]{64}' artifacts/test-results/pg-stock-browser-signed-controls.trx
+          grep -oE 'V8_PG_NORMAL_MIXED_ROOTS INLINE=17 STREAMED=32 OVERFLOW_REFUSED INLINE_FULL_SHA=[0-9A-F]{64}' artifacts/test-results/pg-stock-browser-signed-controls.trx
+          grep -oE 'V8_PG_NORMAL_MIXED_ROOTS_INDEPENDENT INLINE=17 STREAMED=32 INLINE_FULL_SHA=[0-9A-F]{64}' artifacts/test-results/pg-stock-browser-signed-controls.trx
 
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         if: always()
@@ -1499,6 +1504,8 @@ jobs:
           grep -F 'V8_PG_EXPANDED_DIFFERENTIAL_NORMAL_CAPABILITY LENGTH=33554432 CHANGED=32' artifacts/test-results/multi-pg-seaweed.trx
           grep -oE 'V8_PG_NORMAL_MANY_ROOTS_32_NEW_FILES=31 OVERFLOW_REFUSED FULL_SHA=[0-9A-F]{64}' artifacts/test-results/multi-pg-seaweed.trx
           grep -oE 'V8_PG_NORMAL_MANY_ROOTS_32_INDEPENDENT_NEW_FILES=31 FULL_SHA=[0-9A-F]{64}' artifacts/test-results/multi-pg-seaweed.trx
+          grep -oE 'V8_PG_NORMAL_MIXED_ROOTS INLINE=17 STREAMED=32 OVERFLOW_REFUSED INLINE_FULL_SHA=[0-9A-F]{64}' artifacts/test-results/multi-pg-seaweed.trx
+          grep -oE 'V8_PG_NORMAL_MIXED_ROOTS_INDEPENDENT INLINE=17 STREAMED=32 INLINE_FULL_SHA=[0-9A-F]{64}' artifacts/test-results/multi-pg-seaweed.trx
           export CISTANAS_QA_V8_PAIR_PROGRAM_DLL="$GITHUB_WORKSPACE/CistaNAS.Web/bin/Debug/net10.0/CistaNAS.Web.dll"
           dotnet test CistaNAS.StorageTests/CistaNAS.StorageTests.csproj --no-build \
             --filter "FullyQualifiedName=CistaNAS.StorageTests.ServerVolumeCanonicalPostgreSqlSeaweedQualificationTests.RealPostgreSqlSeaweedPairReopensWithPublishedPassword" \

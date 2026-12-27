@@ -572,11 +572,11 @@ if (normalRead is not null || normalWriter is not null)
     {
         var drain = normalWriter.Drain;
         app.MapV8PinnedFileReads(deployment, objects, writerDrain: drain, useFileReadRateLimit: true, useMetadataReadRateLimit: true);
-        app.MapV8SignedAdmittedFileWrites(deployment, objects, drain, useMetadataReadRateLimit: true);
-        app.MapV8NamedAdmittedFileWrites(deployment, objects, drain, useMetadataReadRateLimit: true);
-        app.MapV8NamedChildAdmittedFileWrites(deployment, objects, drain, useMetadataReadRateLimit: true);
-        app.MapV8NamedDeeperAdmittedFileWrites(deployment, objects, drain, useMetadataReadRateLimit: true);
-        app.MapV8NamedNestedAdmittedFileWrites(deployment, objects, drain, useMetadataReadRateLimit: true);
+        app.MapV8SignedAdmittedFileWrites(deployment, objects, drain, useMetadataReadRateLimit: true, admissionLimits: normalWriter.AdmissionLimits.Inline);
+        app.MapV8NamedAdmittedFileWrites(deployment, objects, drain, useMetadataReadRateLimit: true, admissionLimits: normalWriter.AdmissionLimits.Inline);
+        app.MapV8NamedChildAdmittedFileWrites(deployment, objects, drain, useMetadataReadRateLimit: true, admissionLimits: normalWriter.AdmissionLimits.Inline);
+        app.MapV8NamedDeeperAdmittedFileWrites(deployment, objects, drain, useMetadataReadRateLimit: true, admissionLimits: normalWriter.AdmissionLimits.Inline);
+        app.MapV8NamedNestedAdmittedFileWrites(deployment, objects, drain, useMetadataReadRateLimit: true, admissionLimits: normalWriter.AdmissionLimits.Inline);
         app.MapV8NamespaceDirectories(deployment, drain);
         app.MapV8NamespaceChildDirectories(deployment, drain);
         app.MapV8NamespaceNestedDirectories(deployment, drain, useMetadataReadRateLimit: true);
