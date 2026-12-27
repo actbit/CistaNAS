@@ -11,7 +11,7 @@ namespace CistaNAS.Web.Api;
 /// <summary>Self-service initial enrollment. Contact trust is confirmed separately on clients.</summary>
 internal static class V8SigningIdentityEndpoints
 {
-    internal static void MapV8SigningIdentity(this IEndpointRouteBuilder app, Guid deploymentId, bool readOnly = false, V8SequentialWriterDrain? writerDrain = null, bool normalReadOnly = false, bool normalLocalWriter = false, bool normalResolvedWriter = false, bool normalExistingVolumeControls = false, bool normalSignedVolumeCreation = false, string? normalVaultMode = null, bool useMetadataReadRateLimit = false)
+    internal static void MapV8SigningIdentity(this IEndpointRouteBuilder app, Guid deploymentId, bool readOnly = false, V8SequentialWriterDrain? writerDrain = null, bool normalReadOnly = false, bool normalLocalWriter = false, bool normalResolvedWriter = false, bool normalExistingVolumeControls = false, bool normalSignedVolumeCreation = false, string? normalVaultMode = null, bool useMetadataReadRateLimit = false, bool firstOwnerCommission = false)
     {
         var routes = app.MapGroup("/api/v8/signing-identity")
             .RequireAuthorization(new AuthorizeAttribute { AuthenticationSchemes = JwtBearerDefaults.AuthenticationScheme })
@@ -25,7 +25,8 @@ internal static class V8SigningIdentityEndpoints
             var user = await ResolveCurrentAccountAsync(accounts, ctx);
             if (user is null) return Results.Unauthorized();
             var enrollment = await registry.ReadOwnAsync(deploymentId, user.Id, ctx.RequestAborted);
-            if (normalReadOnly) ctx.Response.Headers["X-CistaNAS-V8-Owner-Mode"] = V8NormalReadAdmission.OwnerMode;
+            if (firstOwnerCommission) ctx.Response.Headers["X-CistaNAS-V8-Owner-Mode"] = V8FirstOwnerCommissionServing.OwnerMode;
+            else if (normalReadOnly) ctx.Response.Headers["X-CistaNAS-V8-Owner-Mode"] = V8NormalReadAdmission.OwnerMode;
             else if (normalLocalWriter) ctx.Response.Headers["X-CistaNAS-V8-Owner-Mode"] = V8NormalLocalWriteServing.OwnerMode;
             else if (normalVaultMode is not null) ctx.Response.Headers["X-CistaNAS-V8-Owner-Mode"] = normalVaultMode;
             else if (normalSignedVolumeCreation) ctx.Response.Headers["X-CistaNAS-V8-Owner-Mode"] = "verified-normal-writer-signed-volume-control-v1";

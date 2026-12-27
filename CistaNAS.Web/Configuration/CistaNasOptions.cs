@@ -88,8 +88,22 @@ public sealed class V8Options
     public V8NormalLocalWriteServingOptions NormalHttpsWriteServing { get; set; } = new();
     /// <summary>Explicit prepared PostgreSQL/immutable S3 direct HTTPS writer. Default off.</summary>
     public V8NormalLocalWriteServingOptions NormalPostgreSqlWriteServing { get; set; } = new();
+    // Isolated first-volume registration only. No file writer claim.
+    public V8FirstOwnerCommissionServingOptions FirstOwnerCommissionServing { get; set; } = new();
 }
 
+public sealed class V8FirstOwnerCommissionServingOptions
+{
+    public bool Enabled { get; set; }
+    public bool PreviousWritersStopped { get; set; }
+    public bool CompatibleS3OptIn { get; set; }
+    public string OwnerId { get; set; } = "";
+    public string OwnerFingerprint { get; set; } = "";
+    public string ListenAddress { get; set; } = "";
+    public int ListenPort { get; set; }
+    public string CertificatePath { get; set; } = "";
+    public string? CertificatePassword { get; set; }
+}
 public sealed class V8NormalReadServingOptions
 {
     public bool Enabled { get; set; }

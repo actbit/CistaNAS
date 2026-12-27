@@ -104,14 +104,18 @@ if (canonicalServing)
 
 // A prepared durable writer is never activated by ordinary startup. Only
 // the explicitly qualified isolated local writer profile can acquire it.
-await using var normalWriter = await V8NormalWriteServing.TryPrepareAsync(builder.Configuration, cista);
+await using var firstCommission = await V8FirstOwnerCommissionServing.TryPrepareAsync(builder.Configuration, cista);
+await using var normalWriter = firstCommission is null ? await V8NormalWriteServing.TryPrepareAsync(builder.Configuration, cista) : null;
 // Explicit verified read serving may consume a detached backup copy with a
 // historical writer DB record, never the actual marked writer root. All other
 // ordinary profiles still refuse either durable marker or DB record.
-if (normalWriter is null && !cista.V8.NormalReadServing.Enabled) V8LocalWriterAdmission.RefuseOrdinaryRootMarkers(cista);
-await using var normalRead = normalWriter is null ? await V8NormalReadAdmission.TryPrepareAsync(builder.Configuration, cista) : null;
-await using var pairedOwner = normalWriter is null && normalRead is null
+if (firstCommission is null && normalWriter is null && !cista.V8.NormalReadServing.Enabled) V8LocalWriterAdmission.RefuseOrdinaryRootMarkers(cista);
+await using var normalRead = firstCommission is null && normalWriter is null ? await V8NormalReadAdmission.TryPrepareAsync(builder.Configuration, cista) : null;
+await using var pairedOwner = firstCommission is null && normalWriter is null && normalRead is null
     ? await V8DedicatedOwnerPair.TryPrepareAsync(builder.Configuration, cista) : null;
+if (firstCommission is not null)
+    builder.WebHost.ConfigureKestrel(k => k.Listen(firstCommission.Address, firstCommission.Port,
+        listen => listen.UseHttps(firstCommission.CertificatePath, firstCommission.CertificatePassword)));
 if (normalWriter is not null)
     builder.WebHost.ConfigureKestrel(k => k.Listen(normalWriter.Address, normalWriter.Port,
         listen => listen.UseHttps(normalWriter.CertificatePath, normalWriter.CertificatePassword)));
@@ -252,7 +256,7 @@ builder.Services.AddAuthorization(options =>
 });
 
 // 認可ハンドラ — VolumeService（Singleton）に依存するため Singleton 登録
-if (pairedOwner is null && normalRead is null && normalWriter is null)
+if (firstCommission is null && pairedOwner is null && normalRead is null && normalWriter is null)
     builder.Services.AddSingleton<IAuthorizationHandler, CistaAuthorizationHandler>();
 builder.Services.AddCascadingAuthenticationState();
 
@@ -393,6 +397,8 @@ if (normalWriter is not null)
     builder.Services.AddVerifiedV8NormalReadServices(cista, normalWriter.Storage);
     if (normalWriter.VaultClaim is not null) builder.Services.AddScoped<V8PasswordVaultStore>();
 }
+else if (firstCommission is not null)
+    builder.Services.AddDedicatedV8OwnerReads(cista, firstCommission.Storage);
 else if (normalRead is not null)
     builder.Services.AddVerifiedV8NormalReadServices(cista, normalRead.Storage);
 else if (pairedOwner is null)
@@ -454,6 +460,46 @@ builder.Services.AddCors(options =>
 });
 
 var app = builder.Build();
+if (firstCommission is not null)
+{
+    app.Use(async (ctx, next) =>
+    {
+        if (!ctx.Request.IsHttps || !firstCommission.HostAllowed(ctx.Request.Host.Host))
+        { ctx.Response.StatusCode = StatusCodes.Status404NotFound; return; }
+        await next(ctx);
+    });
+    app.UseCistaBrowserSecurityHeaders();
+    app.UseWhen(ctx => V8NormalBrowserHosting.IsAssetRequest(ctx.Request), assets =>
+        assets.UseStaticFiles(new StaticFileOptions { ServeUnknownFileTypes = true, DefaultContentType = "application/octet-stream" }));
+    app.MapV8NormalBrowserPages(commissioningOnly: true);
+    app.UseRouting();
+    app.UseCors();
+    app.UseAuthentication();
+    app.UseRateLimiter();
+    app.UseAuthorization();
+    var firstApi = app.MapGroup("/api/v1");
+    ApiEndpoints.MapLogin(firstApi);
+    firstApi.MapGet("/auth/has-users", async (AccountService accounts, HttpContext ctx) =>
+    {
+        ctx.Response.Headers.CacheControl = "no-store";
+        return Results.Ok(new { hasUsers = await accounts.HasAnyUsersAsync() });
+    }).AllowAnonymous().RequireRateLimiting("auth");
+    firstApi.MapGet("/volumes", async (UserManager<ApplicationUser> accounts, HttpContext ctx) =>
+    {
+        ctx.Response.Headers.CacheControl = "no-store";
+        if (await V8SigningIdentityEndpoints.ResolveCurrentAccountAsync(accounts, ctx) is null) return Results.Unauthorized();
+        return Results.Ok(Array.Empty<object>());
+    }).RequireAuthorization(new AuthorizeAttribute { AuthenticationSchemes = JwtBearerDefaults.AuthenticationScheme }).RequireRateLimiting("api");
+    app.MapV8SigningIdentity(firstCommission.DeploymentId, readOnly: true, useMetadataReadRateLimit: true, firstOwnerCommission: true);
+    app.MapV8OwnerVolumes(firstCommission.DeploymentId, readOnly: true, writerDrain: firstCommission.Drain,
+        useMetadataReadRateLimit: true, firstCommission: firstCommission);
+    // No file, mount, legacy mutation, receiver slot, vault or normal writer routes.
+    await app.RunAsync();
+    using var firstStop = new CancellationTokenSource(TimeSpan.FromMinutes(2));
+    await firstCommission.CloseAfterHostStoppedAsync(firstStop.Token);
+    return;
+}
+
 if (normalRead is not null || normalWriter is not null)
 {
     bool existingControls = normalWriter?.ExistingVolumeControlPlane == true;

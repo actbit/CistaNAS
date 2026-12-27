@@ -138,69 +138,9 @@ public sealed partial class V8SignedNamespaceRestoreTests
                 {
                     string program = Environment.GetEnvironmentVariable("CISTANAS_QA_V8_PAIR_PROGRAM_DLL")
                         ?? throw new InvalidOperationException("Stock first-owner commissioning program required.");
-                    var initialScope = new V8OwnerBootstrapScope(deployment, volume, owner, 8, 1);
-                    var initialSigned = V8CommunicationIdentity.SignOwnerVolumeCreation(phrase, enrollment.Salt, 1, initialScope, pin, wrap);
-                    var wireJson = new JsonSerializerOptions(JsonSerializerDefaults.Web);
-                    string publicDraft = Path.Combine(root.FullName, "initial-signed-owner.json");
-                    string independentPin = Path.Combine(root.FullName, "initial-independent-owner-pin.json");
-                    await File.WriteAllTextAsync(publicDraft, JsonSerializer.Serialize(initialSigned, wireJson));
-                    await File.WriteAllTextAsync(independentPin, JsonSerializer.Serialize(new { deploymentId = deployment, ownerId = owner, fingerprint = new string('0', 64) }, wireJson));
-                    await CommissionAsync(expected: 3, replay: false);
-                    Assert.Empty(await source.V8VolumeAuthorities.AsNoTracking().ToArrayAsync());
-                    await File.WriteAllTextAsync(independentPin, JsonSerializer.Serialize(new { deploymentId = deployment, ownerId = owner, fingerprint = pin.Fingerprint }, wireJson));
-                    await CommissionAsync(expected: 0, replay: false);
-                    await CommissionAsync(expected: 0, replay: true);
-                    Assert.Single(await source.V8VolumeAuthorities.AsNoTracking().ToArrayAsync());
-                    Assert.True(await new V8VolumeBootstrap(source).VerifyCreationProofAsync(deployment, volume, pin, default));
-                    Guid another = Guid.NewGuid();
-                    var otherScope = new V8OwnerBootstrapScope(deployment, another, owner, 8, 1);
-                    using (var differentMaterial = V8OwnerPasswordBootstrap.Create(otherScope, stockVolumePassword))
-                    {
-                        var otherDraft = V8CommunicationIdentity.SignOwnerVolumeCreation(phrase, enrollment.Salt, 1, otherScope, pin, differentMaterial.PasswordWrap);
-                        await File.WriteAllTextAsync(publicDraft, JsonSerializer.Serialize(otherDraft, wireJson));
-                        await CommissionAsync(expected: 3, replay: false);
-                    }
-                    Assert.Single(await source.V8VolumeAuthorities.AsNoTracking().ToArrayAsync());
-                    Assert.Empty(await source.Set<V8LocalWriterAdmissionRecord>().AsNoTracking().ToArrayAsync());
-                    Assert.Null(await V8WriterStorageAdmission.ReadAsync(srcObjects, default));
-                    Console.WriteLine("V8_PG_FIRST_OWNER_COMMISSION STOCK_INDEPENDENT_PIN WRONG_PIN_REFUSED EXACT_REPLAY DIFFERENT_VOLUME_REFUSED NO_WRITER");
-
-                    async Task CommissionAsync(int expected, bool replay)
-                    {
-                        var spec = new ProcessStartInfo("dotnet") { UseShellExecute = false, RedirectStandardOutput = true,
-                            RedirectStandardError = true, WorkingDirectory = Path.GetDirectoryName(program)! };
-                        foreach (string arg in new[] { program, V8FirstOwnerCommissionCommand.Name, "--signed-initial-json", publicDraft,
-                            "--independent-owner-pin-json", independentPin, "--confirm-all-writers-stopped-and-drained", "--allow-compatible-s3" }) spec.ArgumentList.Add(arg);
-                        spec.Environment["CistaNas__Database__Provider"] = "postgresql";
-                        spec.Environment["CistaNas__Database__ConnectionString"] = source.Database.GetConnectionString()!;
-                        spec.Environment["CistaNas__Storage__Provider"] = "s3";
-                        spec.Environment["CistaNas__Storage__BucketOrContainer"] = "paired-multi-fixture";
-                        spec.Environment["CistaNas__Storage__RegionOrConnectionString"] = "us-east-1";
-                        spec.Environment["CistaNas__Storage__EndpointOverride"] = Environment.GetEnvironmentVariable("CISTANAS_QA_PAIRED_SEAWEED")!;
-                        spec.Environment["CistaNas__Storage__PathPrefix"] = "paired-multi/" + deployment.ToString("N");
-                        spec.Environment["CistaNas__Storage__EnableImmutableCreate"] = "true";
-                        spec.Environment["CistaNas__V8__DeploymentId"] = deployment.ToString("D");
-                        spec.Environment["AWS_ACCESS_KEY_ID"] = Environment.GetEnvironmentVariable("CISTANAS_QA_PAIRED_SEAWEED_ACCESS")!;
-                        spec.Environment["AWS_SECRET_ACCESS_KEY"] = Environment.GetEnvironmentVariable("CISTANAS_QA_PAIRED_SEAWEED_SECRET")!;
-                        spec.Environment.Remove("AWS_SESSION_TOKEN");
-                        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(90));
-                        using var child = Process.Start(spec) ?? throw new IOException("Offline commissioning process unavailable.");
-                        try
-                        {
-                            Task<string> stdout = child.StandardOutput.ReadToEndAsync(timeout.Token), stderr = child.StandardError.ReadToEndAsync(timeout.Token);
-                            await Task.WhenAll(child.WaitForExitAsync(timeout.Token), stdout, stderr);
-                            Assert.Equal(expected, child.ExitCode);
-                            Assert.DoesNotContain("Now listening on:", await stdout);
-                            if (expected == 0)
-                            {
-                                using var result = JsonDocument.Parse(await stdout);
-                                Assert.True(result.RootElement.GetProperty("commissioned").GetBoolean());
-                                Assert.Equal(replay, result.RootElement.GetProperty("replay").GetBoolean());
-                                Assert.False(result.RootElement.GetProperty("writerAdmitted").GetBoolean());
-                            }
-                        }
-                        finally { if (!child.HasExited) { child.Kill(entireProcessTree: true); await child.WaitForExitAsync(); } }
-                    }
+                    byte[] commissionedGroup = await V8StockFirstOwnerQualification.RegisterAsync(program, root.FullName, source,
+                        srcObjects, deployment, volume, owner, pin, stockLoginPassword, stockVolumePassword, phrase);
+                    CryptographicOperations.ZeroMemory(group); group = commissionedGroup;
                 }
                 else Assert.Equal(V8BootstrapResult.Created, await new V8VolumeBootstrap(source).CreateAsync(deployment, owner, volume, wrap));
                 initial = await CommitAsync(source, main, 0, g1, "survey.bin");

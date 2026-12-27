@@ -12,7 +12,7 @@ internal static class V8NormalBrowserHosting
             || request.Path == "/app.css" || request.Path == "/appsettings.json"
             || request.Path == "/favicon.png" || request.Path == "/CistaNAS.Wasm.styles.css");
 
-    internal static void MapV8NormalBrowserPages(this WebApplication app, bool existingControls = false)
+    internal static void MapV8NormalBrowserPages(this WebApplication app, bool existingControls = false, bool commissioningOnly = false)
     {
         app.MapGet("/api/v8/browser-profile", (HttpContext ctx) =>
         {
@@ -21,7 +21,7 @@ internal static class V8NormalBrowserHosting
             if (existingControls) ctx.Response.Headers["X-CistaNAS-V8-Control-Plane"] = "existing-volume-control-v1";
             return Results.NoContent();
         });
-        string[] pages = existingControls
+        string[] pages = commissioningOnly ? ["/", "/login", "/volumes", "/v8-owner"] : existingControls
             ? ["/", "/login", "/volumes", "/v8-owner", "/v8-received", "/v8-enrollment", "/v8-slots"]
             : ["/", "/login", "/volumes", "/v8-owner", "/v8-received"];
         foreach (string page in pages)

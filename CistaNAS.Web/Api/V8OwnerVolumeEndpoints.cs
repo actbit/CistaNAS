@@ -18,14 +18,16 @@ internal static class V8OwnerVolumeEndpoints
     [JsonUnmappedMemberHandling(JsonUnmappedMemberHandling.Disallow)]
     internal sealed record CreateOwnerVolume(V8OwnerPasswordWrap PasswordWrap);
 
-    internal static void MapV8OwnerVolumes(this IEndpointRouteBuilder app, Guid deploymentId, bool readOnly = false, V8SequentialWriterDrain? writerDrain = null, bool normalReadOnly = false, bool normalLocalWriter = false, bool normalResolvedWriter = false, bool normalExistingVolumeControls = false, V8NormalWriteServing? dynamicWriter = null, bool useMetadataReadRateLimit = false)
+    internal static void MapV8OwnerVolumes(this IEndpointRouteBuilder app, Guid deploymentId, bool readOnly = false, V8SequentialWriterDrain? writerDrain = null, bool normalReadOnly = false, bool normalLocalWriter = false, bool normalResolvedWriter = false, bool normalExistingVolumeControls = false, V8NormalWriteServing? dynamicWriter = null, bool useMetadataReadRateLimit = false, V8FirstOwnerCommissionServing? firstCommission = null)
     {
         if (deploymentId == Guid.Empty)
             throw new ArgumentException("A stable V8 deployment identity is required.", nameof(deploymentId));
+        if (firstCommission is not null && (!readOnly || dynamicWriter is not null || writerDrain != firstCommission.Drain || deploymentId != firstCommission.DeploymentId))
+            throw new InvalidOperationException("First-owner commissioning requires its isolated signed-only route and drain.");
         var routes = app.MapGroup(Route)
             .RequireAuthorization(new AuthorizeAttribute { AuthenticationSchemes = JwtBearerDefaults.AuthenticationScheme })
             .RequireRateLimiting("api");
-        if (!readOnly || dynamicWriter is { DynamicSignedVolumeCreation: true })
+        if (!readOnly || dynamicWriter is { DynamicSignedVolumeCreation: true } || firstCommission is not null)
             V8OwnerWriteLifecycle.GuardMutations(routes, V8OwnerWriteLifecycle.Bind(app, writerDrain));
 
         routes.MapMethods("/capability", [HttpMethods.Head], async (UserManager<ApplicationUser> accounts,
@@ -35,10 +37,12 @@ internal static class V8OwnerVolumeEndpoints
             if (!ctx.Request.IsHttps) return Results.BadRequest();
             var owner = await V8SigningIdentityEndpoints.ResolveCurrentAccountAsync(accounts, ctx);
             if (owner is null) return Results.Unauthorized();
+            if (firstCommission is not null && firstCommission.FindPinnedOwner(owner.Id) is null) return Results.NotFound();
             if (await signing.ReadOwnAsync(deploymentId, owner.Id, ctx.RequestAborted) is null)
                 return Results.NotFound();
             ctx.Response.Headers["X-CistaNAS-V8-Owner-Capability"] = "owner-volumes-v1";
-            if (normalReadOnly) ctx.Response.Headers["X-CistaNAS-V8-Owner-Mode"] = V8NormalReadAdmission.OwnerMode;
+            if (firstCommission is not null) ctx.Response.Headers["X-CistaNAS-V8-Owner-Mode"] = V8FirstOwnerCommissionServing.OwnerMode;
+            else if (normalReadOnly) ctx.Response.Headers["X-CistaNAS-V8-Owner-Mode"] = V8NormalReadAdmission.OwnerMode;
             else if (normalLocalWriter) ctx.Response.Headers["X-CistaNAS-V8-Owner-Mode"] = V8NormalLocalWriteServing.OwnerMode;
             else if (dynamicWriter?.VaultOwnerMode is { } vaultMode) ctx.Response.Headers["X-CistaNAS-V8-Owner-Mode"] = vaultMode;
             else if (dynamicWriter is { DynamicSignedVolumeCreation: true }) ctx.Response.Headers["X-CistaNAS-V8-Owner-Mode"] = "verified-normal-writer-signed-volume-control-v1";
@@ -57,6 +61,7 @@ internal static class V8OwnerVolumeEndpoints
             if (owner is null) return Results.Unauthorized();
             if (after == Guid.Empty || limit is < 1 or > V8VolumeBootstrap.OwnerPageLimit)
                 return Results.BadRequest(new { code = "v8_invalid_owner_volume_page" });
+            if (firstCommission is not null && firstCommission.FindPinnedOwner(owner.Id) is null) return Results.NotFound();
             if (await signing.ReadOwnAsync(deploymentId, owner.Id, ctx.RequestAborted) is null)
                 return Results.NotFound();
             var page = await bootstrap.ListOwnAsync(deploymentId, owner.Id, after,
@@ -74,6 +79,7 @@ internal static class V8OwnerVolumeEndpoints
             if (owner is null) return Results.Unauthorized();
             if (volumeId == Guid.Empty || !V8OwnerPasswordBootstrap.HasSupportedWrap(request?.PasswordWrap))
                 return Results.BadRequest(new { code = "v8_invalid_volume_bootstrap" });
+            if (firstCommission is not null && firstCommission.FindPinnedOwner(owner.Id) is null) return Results.NotFound();
             if (await signing.ReadOwnAsync(deploymentId, owner.Id, ctx.RequestAborted) is null)
                 return Results.Conflict(new { code = "v8_signing_identity_required" });
 
@@ -88,7 +94,7 @@ internal static class V8OwnerVolumeEndpoints
         }).WithMetadata(new RequestSizeLimitAttribute(8 * 1024));
 
         // Separate signed-only route: the legacy password-wrap-only PUT remains absent in normal mode.
-        if (dynamicWriter is { DynamicSignedVolumeCreation: true })
+        if (dynamicWriter is { DynamicSignedVolumeCreation: true } || firstCommission is not null)
         {
             routes.MapPut("/{volumeId:guid}/signed-creation", async (Guid volumeId, V8SignedOwnerVolumeBootstrap? request,
                 UserManager<ApplicationUser> accounts, V8VolumeBootstrap bootstrap, HttpContext ctx) =>
@@ -97,8 +103,11 @@ internal static class V8OwnerVolumeEndpoints
                 if (!ctx.Request.IsHttps) return Results.BadRequest(new { code = "v8_https_required" });
                 var owner = await V8SigningIdentityEndpoints.ResolveCurrentAccountAsync(accounts, ctx);
                 if (owner is null) return Results.Unauthorized();
-                if (dynamicWriter.FindPinnedOwner(owner.Id) is null) return Results.NotFound();
-                return (await dynamicWriter.CreateSignedVolumeAsync(bootstrap, owner.Id, volumeId, request, ctx.RequestAborted)) switch
+                if ((firstCommission?.FindPinnedOwner(owner.Id) ?? dynamicWriter?.FindPinnedOwner(owner.Id)) is null) return Results.NotFound();
+                var created = firstCommission is not null
+                    ? await firstCommission.CreateSignedVolumeAsync(bootstrap, owner.Id, volumeId, request, ctx.RequestAborted)
+                    : await dynamicWriter!.CreateSignedVolumeAsync(bootstrap, owner.Id, volumeId, request, ctx.RequestAborted);
+                return created switch
                 {
                     V8BootstrapResult.Created => Results.Created($"{Route}/{volumeId:D}/signed-creation", value: null),
                     V8BootstrapResult.AlreadyCreated => Results.NoContent(),
@@ -113,7 +122,7 @@ internal static class V8OwnerVolumeEndpoints
                 if (!ctx.Request.IsHttps) return Results.BadRequest();
                 var owner = await V8SigningIdentityEndpoints.ResolveCurrentAccountAsync(accounts, ctx);
                 if (owner is null) return Results.Unauthorized();
-                var pin = dynamicWriter.FindPinnedOwner(owner.Id);
+                var pin = firstCommission?.FindPinnedOwner(owner.Id) ?? dynamicWriter?.FindPinnedOwner(owner.Id);
                 if (pin is null) return Results.NotFound();
                 var signed = await bootstrap.ReadVerifiedCreationAsync(deploymentId, volumeId, pin, ctx.RequestAborted);
                 return signed is null ? Results.NotFound() : Results.Ok(signed);
@@ -127,6 +136,7 @@ internal static class V8OwnerVolumeEndpoints
             if (!ctx.Request.IsHttps) return Results.BadRequest(new { code = "v8_https_required" });
             var owner = await V8SigningIdentityEndpoints.ResolveCurrentAccountAsync(accounts, ctx);
             if (owner is null) return Results.Unauthorized();
+            if (firstCommission is not null && firstCommission.FindPinnedOwner(owner.Id) is null) return Results.NotFound();
             var wrap = await bootstrap.ReadOwnAsync(deploymentId, owner.Id, volumeId, ctx.RequestAborted);
             return wrap is null ? Results.NotFound() : Results.Ok(new
             {

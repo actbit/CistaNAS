@@ -47,7 +47,7 @@ public partial class MainViewModel
             if (state is null || lifetime.IsCancellationRequested || !IsLoggedIn || !ReferenceEquals(_api, session)
                 || !ReferenceEquals(_v8VaultSession, vault))
                 return;
-            var current = new DesktopV8ReceiverSession(vault.Client, state, lifetime, DesktopV8LinuxMount.TryBind(origin, token, lifetime, vault.Client.IsVerifiedNormalReadOnlySession,
+            var current = new DesktopV8ReceiverSession(vault.Client, state, lifetime, vault.Client.IsFirstOwnerCommissioningSession ? null : DesktopV8LinuxMount.TryBind(origin, token, lifetime, vault.Client.IsVerifiedNormalReadOnlySession,
                 vault.Client.IsVerifiedNormalWriterSession || vault.Client.IsVerifiedNormalLocalWriterSession));
             _v8Session = current;
             IsV8NormalReadOnly = vault.Client.IsVerifiedNormalReadOnlySession;
