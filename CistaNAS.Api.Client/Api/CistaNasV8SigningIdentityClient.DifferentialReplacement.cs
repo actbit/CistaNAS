@@ -108,7 +108,8 @@ public sealed partial class CistaNasV8SigningIdentityClient
     internal async Task<V8PinnedReadScope> ReplacePrivateDifferentialOwnerFileAsync(V8OwnerVolumesSession login,
         V8VerifiedNamespaceEntry entry, V8PinnedReadScope target, Guid operation, long length,
         IReadOnlyCollection<int> changed, Func<int, int, CancellationToken, ValueTask<byte[]>> readChanged,
-        byte[] groupKey, ReadOnlyMemory<byte> communication, CancellationToken loginLifetime, CancellationToken ct, bool fileScoped = false, bool resolvedScope = false)
+        byte[] groupKey, ReadOnlyMemory<byte> communication, CancellationToken loginLifetime, CancellationToken ct, bool fileScoped = false, bool resolvedScope = false,
+        Action<V8DeltaIntent>? captureFinal = null)
     {
         RequireOwnerVolumesSession(login);
         using var linked = CancellationTokenSource.CreateLinkedTokenSource(loginLifetime, ct);
@@ -146,6 +147,7 @@ public sealed partial class CistaNasV8SigningIdentityClient
                 finally { CryptographicOperations.ZeroMemory(json); }
             }, maxLength: capability.MaxPlainLength, maxChangedChunks: capability.MaxChangedChunks);
         if (intent.Target != target) throw new InvalidDataException("Wrong prepared differential target.");
+        captureFinal?.Invoke(intent);
         return await ConfirmPrivateDifferentialAsync(login, intent, prefix + "/draft/final-compact", linked.Token, compact: true, bindDigest: capability.Protocol is V8PrivateDifferentialHttp.CapabilityVersion or V8PrivateDifferentialHttp.ChangedCapabilityVersion or V8PrivateDifferentialHttp.ResolvedChangedCapabilityVersion or V8PrivateDifferentialHttp.NormalResolvedChangedCapabilityVersion, resolvedScope: resolvedScope);
     }
 

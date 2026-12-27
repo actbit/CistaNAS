@@ -419,6 +419,10 @@ internal sealed class LinuxE2eeFuseOperations : IFuseOperations, IFuseRenameWith
         }
         catch (Exception exception)
         {
+            // Optional fixture-only diagnostic: no names, file paths, tokens,
+            // exception messages or HTTP response bodies are emitted.
+            if (Environment.GetEnvironmentVariable("CISTANAS_QA_V8_FUSE_DIAGNOSTICS") == "1")
+                Console.Error.WriteLine($"V8_QA_FUSE_CALLBACK {exception.GetType().Name} HTTP={(exception is HttpRequestException { StatusCode: { } status } ? (int)status : 0)} ERRNO={ToError(exception)}");
             return ToError(exception);
         }
     }
