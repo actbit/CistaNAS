@@ -88,6 +88,14 @@ public static class V8SlotIdentity
         finally { CryptographicOperations.ZeroMemory(seed); }
     }
 
+    internal static byte[] DerivePublicKeyFromArgonBase(byte[] baseKey, byte[] salt, int version,
+        Guid slotId, string recipientId)
+    {
+        var pair = DeriveKeyPairFromArgonBase(baseKey, salt, version, slotId, recipientId);
+        try { return V7HybridKemProvider.SerializePublicKey(pair.PublicKey); }
+        finally { ClearPrivateKey(pair.PrivateKey); }
+    }
+
     private static void ValidateContext(byte[] salt, int version, Guid slotId, string recipientId)
     {
         if (version != DerivationVersion)

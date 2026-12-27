@@ -35,9 +35,24 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                 value: async () => (await navigator.storage.getDirectory()).getFileHandle('v8-export-fixture.bin', { create: true }) });
             """);
         var page = await context.NewPageAsync();
-        int chunks = 0, writes = 0;
+        int chunks = 0, writes = 0, limited = 0, setupProbes = 0;
+        page.Response += (_, response) =>
+        {
+            if (response.Status != 429) return;
+            Interlocked.Increment(ref limited);
+            // No URL, identity, query, or response body is logged.
+            var path = new Uri(response.Url).AbsolutePath;
+            string routeKind = path == "/api/v1/auth/has-users" ? "setup-probe"
+                : path == "/api/v1/auth/login" ? "login"
+                : path == "/api/v1/volumes" ? "legacy-list"
+                : path.Contains("/key-envelope", StringComparison.Ordinal) ? "envelope"
+                : path.Contains("/receiver-slots", StringComparison.Ordinal) ? "receiver"
+                : path.Contains("/api/v8/", StringComparison.Ordinal) ? "other-v8" : "other";
+            Console.WriteLine($"V8_BROWSER_STOCK_RATE_LIMITED KIND={routeKind}");
+        };
         page.Request += (_, request) =>
         {
+            if (new Uri(request.Url).AbsolutePath == "/api/v1/auth/has-users") Interlocked.Increment(ref setupProbes);
             if (request.Method is "POST" or "PUT" && new Uri(request.Url).AbsolutePath.Contains("/api/v8/", StringComparison.Ordinal))
                 Interlocked.Increment(ref writes);
             if (new Uri(request.Url).AbsolutePath.Contains("/api/v8/owner/volumes/", StringComparison.Ordinal)
@@ -273,9 +288,13 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
         Assert.Equal(Convert.ToHexString(SHA256.HashData(fixture.Oracle)), receivedNative);
         Console.WriteLine($"V8_NORMAL_BROWSER_RECEIVED_NATIVE_SINK_SHA {receivedNative} PHASE={fixture.Phase} SYNTHETIC_PICKER");
         await page.GetByRole(AriaRole.Button, new() { Name = "ファイル: " + fixture.ImageName, Exact = true }).ClickAsync();
+        await page.GetByRole(AriaRole.Heading, new() { Name = "受領ファイル: " + fixture.ImageName, Exact = true }).WaitForAsync();
         await Fill("#v8-received-slot-password", slotPass);
         await page.Locator("#v8-received-image-preview").ClickAsync();
-        await page.Locator("#v8-received-preview-image").WaitForAsync(new() { State = WaitForSelectorState.Visible, Timeout = 60000 });
+        await page.Locator("#v8-received-preview-image:visible, #v8-received-error:visible").First.WaitForAsync(new() { Timeout = 60000 });
+        Assert.False(await page.Locator("#v8-received-error").IsVisibleAsync(),
+            await page.Locator("#v8-received-error").CountAsync() > 0 ? await page.Locator("#v8-received-error").InnerTextAsync() : "Unexpected recipient preview error.");
+        Assert.True(await page.Locator("#v8-received-preview-image").IsVisibleAsync());
         var receivedPixels = await page.Locator("#v8-received-preview-image").EvaluateAsync<int[]>(
             "c => [c.width,c.height,...c.getContext('2d').getImageData(300,300,1,1).data]");
         Assert.Equal(6, receivedPixels.Length);
@@ -296,6 +315,9 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
         await page.GetByRole(AriaRole.Button, new() { Name = "ログアウト", Exact = true }).ClickAsync();
         await page.Locator("#v8-received-preview-text").WaitForAsync(new() { State = WaitForSelectorState.Detached });
         Assert.Equal(0, await page.Locator("#v8-received-namespace").CountAsync());
+        Assert.Equal(0, Volatile.Read(ref limited));
+        Assert.Equal(0, Volatile.Read(ref setupProbes));
+        Console.WriteLine($"V8_BROWSER_STOCK_NO_RATE_REJECTIONS PHASE={fixture.Phase}");
         fixture.Stop.ThrowIfCancellationRequested();
     }
 }

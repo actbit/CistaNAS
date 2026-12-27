@@ -1,0 +1,162 @@
+@page "/v8-enrollment"
+@using System.Security.Cryptography
+@using System.Text
+@using System.Text.Json
+@using CistaNAS.Client.Api
+@using CistaNAS.Shared.Crypto.V8
+@using CistaNAS.Wasm.Auth
+@using CistaNAS.Wasm.Services
+@implements IDisposable
+@inject WasmAuthStateProvider Auth
+@inject NavigationManager Nav
+@inject E2eeInterop E2ee
+
+<PageTitle>V8 署名 ID - CistaNAS</PageTitle>
+<h1>V8 署名 ID</h1>
+@if (!Auth.IsLoggedIn)
+{
+    <p>ログインしてください。</p>
+}
+else if (new Uri(Nav.BaseUri).Scheme != Uri.UriSchemeHttps)
+{
+    <p>HTTPS が必要です。</p>
+}
+else
+{
+    <button id="v8-enroll-connect" class="btn btn-outline-primary" @onclick="ConnectAsync" disabled="@_busy">署名 ID の状態を確認</button>
+    @if (_state is { } state)
+    {
+        <p id="v8-enroll-account">導入 ID: @state.DeploymentId / アカウント ID: @state.UserId</p>
+        @if (_published is { } card)
+        {
+            <label for="v8-enroll-card">公開カード（署名指紋を別経路で照合してください）</label>
+            <textarea id="v8-enroll-card" class="form-control" rows="4" readonly>@JsonSerializer.Serialize(card, new JsonSerializerOptions(JsonSerializerDefaults.Web))</textarea>
+            <p id="v8-enroll-fingerprint">@card.Fingerprint</p>
+        }
+        else if (_client?.IsNormalControlPlaneReadOnly == true)
+        {
+            <p>このサーバーでは署名 ID の登録はできません。</p>
+        }
+        else if (_draft is { } draft)
+        {
+            <p id="v8-enroll-prepared">初回登録する署名指紋: @draft.Card.Fingerprint</p>
+            <button id="v8-enroll-confirm" class="btn btn-primary" @onclick="ConfirmAsync" disabled="@_busy">確認して登録</button>
+            <button class="btn btn-outline-secondary" @onclick="CancelDraft" disabled="@_busy">中止</button>
+        }
+        else
+        {
+            <p>通信用署名パスワードはログインとは別に管理してください。変更・再発行はできません。</p>
+            <label for="v8-enroll-password">通信用署名パスワード</label>
+            <input id="v8-enroll-password" type="password" class="form-control" @bind="_password" autocomplete="off" disabled="@_busy" />
+            <label for="v8-enroll-repeat">再入力</label>
+            <input id="v8-enroll-repeat" type="password" class="form-control" @bind="_repeat" autocomplete="off" disabled="@_busy" />
+            <button id="v8-enroll-prepare" class="btn btn-outline-primary" @onclick="PrepareAsync" disabled="@_busy">署名 ID を準備</button>
+        }
+    }
+    @if (_status is not null) { <p role="status" id="v8-enroll-status">@_status</p> }
+}
+@code {
+    private CistaNasV8SigningIdentityClient? _client;
+    private V8OwnSigningIdentity? _state;
+    private V8IdentityEnrollment? _draft;
+    private V8ContactIdentityCard? _published;
+    private string _password = "", _repeat = "";
+    private string? _status;
+    private bool _busy, _disposed;
+    private long _version;
+    private CancellationTokenSource _lifetime = new();
+
+    protected override void OnInitialized() => Auth.SessionInvalidated += OnInvalidated;
+
+    private bool Current(CancellationToken ct) => !_disposed && !ct.IsCancellationRequested
+        && Auth.IsLoggedIn && Auth.AuthenticationVersion == _version;
+
+    private async Task ConnectAsync()
+    {
+        if (_busy || Auth.Token is not { } token || !Auth.IsLoggedIn || new Uri(Nav.BaseUri).Scheme != Uri.UriSchemeHttps) return;
+        Reset();
+        _busy = true;
+        _version = Auth.AuthenticationVersion;
+        var stop = _lifetime.Token;
+        CistaNasV8SigningIdentityClient? candidate = null;
+        try
+        {
+            candidate = V8BrowserOwnerTransport.Open(new Uri(Nav.BaseUri), token, Auth, _version);
+            var state = await candidate.GetOwnAsync(stop);
+            if (!Current(stop)) return;
+            if (state is null) { _status = "署名 ID API は利用できません。"; return; }
+            _state = state;
+            _published = state.Enrollment?.Card;
+            _client = candidate;
+            candidate = null;
+        }
+        catch (Exception) { if (Current(stop)) _status = "署名 ID の状態を確認できませんでした。"; }
+        finally { candidate?.Dispose(); if (Current(stop)) _busy = false; }
+    }
+
+    private async Task PrepareAsync()
+    {
+        if (_busy || _draft is not null || _state is not { Enrollment: null } state || _client is not { IsNormalControlPlaneReadOnly: false } client) return;
+        _busy = true; _status = null;
+        var stop = _lifetime.Token;
+        byte[] a = [], b = [];
+        try
+        {
+            var utf8 = new UTF8Encoding(false, true);
+            if (_password.Length is < 1 or > 1024 || _repeat.Length is < 1 or > 1024) throw new ArgumentException();
+            a = utf8.GetBytes(_password); b = utf8.GetBytes(_repeat);
+            _password = _repeat = "";
+            if (a.Length > 1024 || !CryptographicOperations.FixedTimeEquals(a, b)) throw new ArgumentException();
+            var draft = await E2ee.PrepareV8EnrollmentAsync(client, state, a, stop);
+            if (Current(stop)) _draft = draft;
+        }
+        catch (Exception) { if (Current(stop)) _status = "同じ有効な通信用署名パスワードを入力してください。"; }
+        finally
+        {
+            CryptographicOperations.ZeroMemory(a); CryptographicOperations.ZeroMemory(b);
+            if (Current(stop)) { _password = _repeat = ""; _busy = false; }
+        }
+    }
+
+    private async Task ConfirmAsync()
+    {
+        if (_busy || _draft is not { } draft || _state is not { } state || _client is not { } client) return;
+        _busy = true; _status = null;
+        var stop = _lifetime.Token;
+        try
+        {
+            var result = await client.PutOwnAsync(state, draft, stop);
+            var actual = await client.GetOwnAsync(stop);
+            if (!Current(stop)) return;
+            if (result == V8SigningIdentityRegistration.Conflict)
+            {
+                _state = actual;
+                _draft = null;
+                _published = actual?.Enrollment?.Card;
+                _status = "別の署名 ID が登録済みです。上書きしていません。";
+                return;
+            }
+            if (actual?.Enrollment is not { } enrolled || actual.DeploymentId != state.DeploymentId || actual.UserId != state.UserId
+                || enrolled.DerivationVersion != draft.DerivationVersion || enrolled.Card.Fingerprint != draft.Card.Fingerprint
+                || !CryptographicOperations.FixedTimeEquals(enrolled.Card.SigningPublicKey, draft.Card.SigningPublicKey)
+                || !CryptographicOperations.FixedTimeEquals(enrolled.Salt, draft.Salt)
+                || !CryptographicOperations.FixedTimeEquals(enrolled.Signature, draft.Signature))
+                throw new InvalidDataException("Enrollment readback changed.");
+            _state = actual; _published = enrolled.Card; _draft = null;
+            _status = "署名 ID を登録し、読み戻しを照合しました。";
+        }
+        catch (Exception) { if (Current(stop)) _status = "結果を確認できません。同じ公開 ID を再確認してください。"; }
+        finally { if (Current(stop)) _busy = false; }
+    }
+
+    private void CancelDraft() { _draft = null; _password = _repeat = ""; _status = null; }
+    private void Reset()
+    {
+        _lifetime.Cancel(); _lifetime.Dispose(); _lifetime = new();
+        _client?.Dispose(); _client = null; _state = null; _published = null;
+        CancelDraft(); _busy = false;
+    }
+
+    private void OnInvalidated() { Reset(); if (!_disposed) _ = InvokeAsync(StateHasChanged); }
+    public void Dispose() { _disposed = true; Auth.SessionInvalidated -= OnInvalidated; Reset(); _lifetime.Dispose(); }
+}

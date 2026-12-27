@@ -11,7 +11,7 @@ namespace CistaNAS.Web.Api;
 // in the product until the V8 data path and paired recovery gate are in place.
 internal static class V8SlotDeliveryEndpoints
 {
-    internal static void MapV8SlotDelivery(this IEndpointRouteBuilder app, Guid deploymentId, V8SequentialWriterDrain? writerDrain = null, bool readOnly = false)
+    internal static void MapV8SlotDelivery(this IEndpointRouteBuilder app, Guid deploymentId, V8SequentialWriterDrain? writerDrain = null, bool readOnly = false, bool useMetadataReadRateLimit = false)
     {
         if (deploymentId == Guid.Empty) throw new ArgumentException("V8 deployment identity is required.", nameof(deploymentId));
         var routes = app.MapGroup("/api/v8").RequireRateLimiting("api")
@@ -57,7 +57,7 @@ internal static class V8SlotDeliveryEndpoints
             // Other users' and nonexistent slots are intentionally indistinguishable.
             return Results.Ok(await registry.ListReceivedHintsAsync(deploymentId, recipient.Id, slotId,
                 start, size, ctx.RequestAborted));
-        });
+        }).RequireRateLimiting(useMetadataReadRateLimit ? "v8-metadata-read" : "api");
         routes.MapGet("/receiver-slots/{slotId:guid}/volumes/{volumeId:guid}/key-envelope", async (Guid slotId, Guid volumeId,
             int epoch, HttpContext ctx, UserManager<ApplicationUser> accounts, V8SignedAttachmentService service) =>
         {
@@ -67,6 +67,6 @@ internal static class V8SlotDeliveryEndpoints
             if (recipient is null) return Results.Unauthorized();
             var received = await service.ReadReceivedAsync(deploymentId, recipient.Id, slotId, volumeId, epoch, ctx.RequestAborted);
             return received is null ? Results.NotFound() : Results.Ok(received);
-        });
+        }).RequireRateLimiting(useMetadataReadRateLimit ? "v8-metadata-read" : "api");
     }
 }

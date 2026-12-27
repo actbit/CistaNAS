@@ -494,8 +494,10 @@ if (normalRead is not null || normalWriter is not null)
         normalLocalWriter: normalWriter is { IsNormalHttps: false }, normalResolvedWriter: normalWriter is { IsNormalHttps: true });
     app.MapV8OwnerVolumes(deployment, readOnly: true, normalReadOnly: normalWriter is null,
         normalLocalWriter: normalWriter is { IsNormalHttps: false }, normalResolvedWriter: normalWriter is { IsNormalHttps: true });
-    app.MapV8ReceiverSlots(deployment, readOnly: true);
-    app.MapV8SlotDelivery(deployment, readOnly: true);
+    // These authenticated read-only calls also revalidate on every file open.
+    // Use the existing bounded metadata bucket, not the unrelated general IP API window.
+    app.MapV8ReceiverSlots(deployment, readOnly: true, useMetadataReadRateLimit: true);
+    app.MapV8SlotDelivery(deployment, readOnly: true, useMetadataReadRateLimit: true);
     app.MapV8NamespaceReads(deployment, objects, useMetadataReadRateLimit: true);
     if (normalWriter is null)
         app.MapV8PinnedFileReads(deployment, objects, readOnly: true, useMetadataReadRateLimit: true);

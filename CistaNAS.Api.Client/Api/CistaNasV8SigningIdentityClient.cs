@@ -136,6 +136,15 @@ public sealed partial class CistaNasV8SigningIdentityClient : IDisposable
             V8CommunicationIdentity.DerivationVersion, state.DeploymentId, state.UserId);
     }
 
+    internal V8IdentityEnrollment PrepareEnrollmentFromArgonBase(V8OwnSigningIdentity state, byte[] baseKey, byte[] salt)
+    {
+        RequireCurrentState(state);
+        if (IsNormalControlPlaneReadOnly || state.Enrollment is not null || Volatile.Read(ref _servingMode) != 0)
+            throw new InvalidOperationException("The exact mutable, unenrolled V8 account is required.");
+        return V8CommunicationIdentity.CreateEnrollmentFromArgonBase(baseKey, salt, V8CommunicationIdentity.DerivationVersion,
+            state.DeploymentId, state.UserId);
+    }
+
     /// <summary>Sends only public first-enrollment metadata and its signature. No retries, redirects,
     /// credential transfer, or fallback to another API are performed.</summary>
     public async Task<V8SigningIdentityRegistration> PutOwnAsync(V8OwnSigningIdentity state,
