@@ -1,4 +1,6 @@
 ﻿@page "/"
+@using CistaNAS.Wasm.Services
+@inject BrowserServingProfile Profile
 
 <PageTitle>Home - CistaNAS.Wasm</PageTitle>
 
@@ -23,7 +25,19 @@
 </div>
 
 <div class="actions">
-    <a href="volumes" class="btn btn-primary btn-lg">ボリューム一覧</a>
+    @if (_profileChecked)
+    {
+        <a id="home-volume-entry" href="@(_preparedNormal ? "v8-owner" : "volumes")" class="btn btn-primary btn-lg">ボリューム一覧</a>
+    }
     @* <a href="upload" class="btn btn-outline-primary btn-lg">ファイルアップロード</a> *@
 </div>
 
+
+@code {
+    private bool _profileChecked, _preparedNormal;
+    protected override async Task OnInitializedAsync()
+    {
+        _preparedNormal = await Profile.IsPreparedNormalAsync();
+        _profileChecked = true;
+    }
+}

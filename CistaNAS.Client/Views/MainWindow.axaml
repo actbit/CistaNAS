@@ -50,22 +50,30 @@
                 <TextBlock Text="{Binding Username, StringFormat='{}{0} としてログイン中'}"
                            FontSize="12" Foreground="Gray" VerticalAlignment="Center"/>
                 <Button x:Name="MainLogout" Content="ログアウト" Command="{Binding LogoutCommand}" Margin="8,0,0,0" />
-                <Button Content="V8 署名 ID を登録" IsVisible="{Binding CanEnrollV8Signer}" Click="OpenV8Enrollment" />
-                <TextBlock Text="V8 読み取り専用" IsVisible="{Binding IsV8NormalReadOnly}" VerticalAlignment="Center"/>
-                <Button x:Name="MainV8OwnerVolumes" Content="V8 所有ボリューム" IsVisible="{Binding CanManageV8OwnerVolumes}" Click="OpenV8OwnerVolumes" />
-                <Button Content="V8 受信スロット管理" IsEnabled="{Binding CanWriteV8ExistingControls}" IsVisible="{Binding CanManageV8ReceiverSlots}" Click="OpenV8ReceiverSlots" />
-                <Button Content="V8 受信ボリューム" IsVisible="{Binding CanManageV8ReceiverSlots}" Click="OpenV8ReceivedShares" />
-                <Button Content="V8 保管庫の利用設定" IsVisible="{Binding CanOpenV8PasswordVault}" Click="OpenV8PasswordVault" />
             </StackPanel>
 
             <!-- タブ -->
-            <TabControl SelectedIndex="{Binding SelectedTabIndex}">
+            <TabControl SelectedIndex="{Binding SelectedTabIndex}" x:Name="MainVolumeTabs">
                 <!-- ===== タブ: ボリューム ===== -->
                 <TabItem Header="ボリューム">
                     <Grid RowDefinitions="Auto,Auto,*,Auto" Margin="4">
 
+                        <!-- 検証済み通常 V8 では、この画面が入口。旧方式の一覧・操作は表示しない。 -->
+                        <StackPanel Grid.Row="0" Spacing="8" Margin="0,0,0,8">
+                            <TextBlock x:Name="MainV8VolumeHome" Text="V8 ボリューム" FontSize="20" FontWeight="SemiBold"
+                                       IsVisible="{Binding IsV8LimitedControlPlane}" />
+                            <TextBlock Text="所有ボリュームまたは受信ボリュームを選び、利用可能な操作を行います。"
+                                       TextWrapping="Wrap" IsVisible="{Binding IsV8LimitedControlPlane}" />
+                            <WrapPanel Orientation="Horizontal" Margin="0,0,0,4">
+                                <Button Content="V8 署名 ID を登録" IsVisible="{Binding CanEnrollV8Signer}" Click="OpenV8Enrollment" />
+                                <TextBlock Text="V8 読み取り専用" IsVisible="{Binding IsV8NormalReadOnly}" VerticalAlignment="Center"/>
+                                <Button x:Name="MainV8OwnerVolumes" Content="V8 所有ボリューム" IsVisible="{Binding CanManageV8OwnerVolumes}" Click="OpenV8OwnerVolumes" />
+                                <Button Content="V8 受信スロット管理" IsEnabled="{Binding CanWriteV8ExistingControls}" IsVisible="{Binding CanManageV8ReceiverSlots}" Click="OpenV8ReceiverSlots" />
+                                <Button Content="V8 受信ボリューム" IsVisible="{Binding CanManageV8ReceiverSlots}" Click="OpenV8ReceivedShares" />
+                                <Button Content="V8 保管庫の利用設定" IsVisible="{Binding CanOpenV8PasswordVault}" Click="OpenV8PasswordVault" />
+                            </WrapPanel>
                         <!-- 作成フォーム -->
-                        <Border Grid.Row="0" IsVisible="{Binding !IsV8LimitedControlPlane}" BorderBrush="{DynamicResource SystemControlForegroundBaseMediumLowBrush}"
+                        <Border IsVisible="{Binding !IsV8LimitedControlPlane}" BorderBrush="{DynamicResource SystemControlForegroundBaseMediumLowBrush}"
                                 BorderThickness="1" CornerRadius="4" Padding="8" Margin="0,0,0,8">
                             <StackPanel Spacing="4">
                                 <TextBlock Text="ボリューム作成" FontWeight="SemiBold"/>
@@ -83,14 +91,16 @@
                             </StackPanel>
                         </Border>
 
+                        </StackPanel>
+
                         <!-- フィルタ/更新 -->
-                        <StackPanel Grid.Row="1" Orientation="Horizontal" Spacing="8" Margin="0,0,0,4">
+                        <StackPanel Grid.Row="1" IsVisible="{Binding !IsV8LimitedControlPlane}" Orientation="Horizontal" Spacing="8" Margin="0,0,0,4">
                             <TextBlock Text="ボリューム一覧" FontSize="14" FontWeight="SemiBold" VerticalAlignment="Center"/>
                             <Button Content="更新" Command="{Binding RefreshVolumesCommand}" />
                         </StackPanel>
 
                         <!-- 一覧 -->
-                        <ListBox Grid.Row="2" ItemsSource="{Binding Volumes}"
+                        <ListBox x:Name="MainLegacyVolumes" Grid.Row="2" IsVisible="{Binding !IsV8LimitedControlPlane}" ItemsSource="{Binding Volumes}"
                                  SelectedItem="{Binding SelectedVolume}"
                                  DoubleTapped="VolumeList_DoubleTapped">
                             <ListBox.ItemTemplate>
@@ -114,7 +124,7 @@
                         </ListBox>
 
                         <!-- 操作 -->
-                        <StackPanel Grid.Row="3" Orientation="Horizontal" Spacing="8" HorizontalAlignment="Right" Margin="0,8,0,0">
+                        <StackPanel Grid.Row="3" IsVisible="{Binding !IsV8LimitedControlPlane}" Orientation="Horizontal" Spacing="8" HorizontalAlignment="Right" Margin="0,8,0,0">
                             <Button Content="アプリ内で閲覧" Click="OpenViewer" IsEnabled="{Binding SelectedVolume, Converter={x:Static ObjectConverters.IsNotNull}}" />
                             <Button Content="マウント" IsVisible="{Binding CanMountDrives}" Command="{Binding ShowMountCommand}"
                                     IsEnabled="{Binding SelectedVolume, Converter={x:Static ObjectConverters.IsNotNull}}" />
@@ -125,7 +135,7 @@
                 </TabItem>
 
                 <!-- ===== タブ: グループ ===== -->
-                <TabItem Header="グループ">
+                <TabItem Header="グループ" IsVisible="{Binding !IsV8LimitedControlPlane}">
                     <Grid RowDefinitions="Auto,*,Auto" Margin="4">
                         <!-- 作成 -->
                         <StackPanel Grid.Row="0" Orientation="Horizontal" Spacing="8" Margin="0,0,0,8">

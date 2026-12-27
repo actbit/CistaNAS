@@ -29,7 +29,14 @@ public sealed partial class VolumesViewModel(AppServices app) : SessionViewModel
             var identity = await scope.Client.GetOwnAsync(cancellation.Token);
             operation.Commit(() => { scope.EnsureCurrent(); IsV8NormalReadOnly = scope.Client.IsVerifiedNormalReadOnlySession;
                 IsV8LimitedControlPlane = scope.Client.IsNormalControlPlaneReadOnly; HasV8SigningIdentity = identity is not null && scope.Client.CanWriteExistingVolumeControlPlane;
-                CanOpenV8Vault = !IsV8LimitedControlPlane || scope.Client.CanUsePasswordVault; });
+                CanOpenV8Vault = !IsV8LimitedControlPlane || scope.Client.CanUsePasswordVault;
+                if (IsV8LimitedControlPlane)
+                {
+                    CancelMount();
+                    Volumes.Clear();
+                    OnPropertyChanged(nameof(HasVolumes));
+                    Error = null;
+                } });
             if (identity?.Enrollment is not null)
             {
                 bool slots = await scope.Client.IsReceiverSlotManagementAvailableAsync(identity, cancellation.Token);
@@ -142,14 +149,19 @@ public sealed partial class VolumesViewModel(AppServices app) : SessionViewModel
         && app.Session.BaseAddress == new Uri(url);
 
     [RelayCommand]
-    private Task RefreshAsync(CancellationToken ct) => RunSessionBusyAsync(() => LoadCoreAsync(ct));
+    private Task RefreshAsync(CancellationToken ct) => RunSessionBusyAsync(() =>
+        IsV8LimitedControlPlane ? CheckV8SigningIdentityAsync() : LoadCoreAsync(ct));
 
     private async Task LoadCoreAsync(CancellationToken ct)
     {
         using var operation = BeginOperation(app, ct);
-        List<VolumeListItem> volumes = await app.Session.Api.ListVolumesAsync(operation.Cancellation);
+        if (IsV8LimitedControlPlane) return;
+        List<VolumeListItem> volumes;
+        try { volumes = await app.Session.Api.ListVolumesAsync(operation.Cancellation); }
+        catch (System.Net.Http.HttpRequestException) when (IsV8LimitedControlPlane) { return; }
         operation.Commit(() =>
         {
+            if (IsV8LimitedControlPlane) return;
             Volumes.Clear();
             foreach (var v in volumes) Volumes.Add(v);
             OnPropertyChanged(nameof(HasVolumes));
@@ -160,6 +172,7 @@ public sealed partial class VolumesViewModel(AppServices app) : SessionViewModel
     [RelayCommand]
     private void OpenVolume(VolumeListItem volume)
     {
+        if (IsV8LimitedControlPlane) return;
         CancelMount();
         bool needsKey = IsE2ee(volume)
             ? (!volume.IsMounted && !CistaNasApiClient.IsGroupVolume(volume.Name))

@@ -54,7 +54,15 @@ public partial class MainViewModel
             IsV8LimitedControlPlane = vault.Client.IsNormalControlPlaneReadOnly;
             CanWriteV8ExistingControls = vault.Client.CanWriteExistingVolumeControlPlane;
             CanEnrollV8Signer = CanWriteV8ExistingControls && state.Enrollment is null;
-            if (IsV8LimitedControlPlane) { CanOpenV8PasswordVault = vault.Client.CanUsePasswordVault; IsAdmin = false; }
+            if (IsV8LimitedControlPlane)
+            {
+                CanOpenV8PasswordVault = vault.Client.CanUsePasswordVault;
+                IsAdmin = false;
+                Volumes.Clear();
+                SelectedVolume = null;
+                SelectedTabIndex = 0;
+                StatusMessage = IsV8NormalReadOnly ? "V8 読み取り専用で接続しました。" : "V8 に接続しました。";
+            }
             if (state.Enrollment is not null)
                 await Task.WhenAll(ProbeV8ReceiverRouteAsync(current), ProbeV8OwnerRouteAsync(current));
         }
