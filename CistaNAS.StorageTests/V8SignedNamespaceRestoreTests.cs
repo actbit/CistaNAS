@@ -47,6 +47,7 @@ public sealed class V8PairedSeaweedMultiFactAttribute : FactAttribute
 public sealed partial class V8SignedNamespaceRestoreTests
 {
     [Fact] public Task SqliteSignedPairRestoresFullFileAndEmptyName() => RunAsync(false);
+    [Fact] public Task SqliteExpandedNamespaceRestores128EntriesAndFullFileSha() => RunAsync(false, checkExpandedNamespace: true);
     [V8PairedPostgreSqlFact] public Task PostgreSqlSignedPairRestoresFullFileAndEmptyName() => RunAsync(true);
 
     [Fact] public Task SqliteStoppedSequentialAbandonmentPreservesPairs() => RunAsync(false, true);
@@ -73,7 +74,7 @@ public sealed partial class V8SignedNamespaceRestoreTests
             [("fixture/a", 2, a), ("fixture/b", 4, b)]));
     }
 
-    private static async Task RunAsync(bool pg, bool checkStoppedAbandonment = false, bool checkMultipleVolumes = false, bool seaweed = false)
+    private static async Task RunAsync(bool pg, bool checkStoppedAbandonment = false, bool checkMultipleVolumes = false, bool seaweed = false, bool checkExpandedNamespace = false)
     {
         var root = Directory.CreateTempSubdirectory("qa-v8-signed-pair-");
         byte[] phrase = "synthetic fixture signed snapshot backup"u8.ToArray();
@@ -151,6 +152,37 @@ public sealed partial class V8SignedNamespaceRestoreTests
                     pin, phrase, enrollment.Salt, 1);
                 Assert.Equal(V8DescriptorWriteResult.Written, await new V8NamespaceDirectoryStore(source)
                     .CreateRootAsync(deployment, volume, 1, owner, mkdir));
+                if (checkExpandedNamespace)
+                {
+                    byte[] baseKey = Argon2idKdf.Derive(phrase, enrollment.Salt, timeCost: 4, memoryKiB: 65536, parallelism: 4, length: 32);
+                    try
+                    {
+                        using var signer = V8CommunicationIdentity.CreateScopedSignerFromArgonBase(baseKey, enrollment.Salt, 1, deployment, pin);
+                        var store = new V8NamespaceDirectoryStore(source);
+                        for (int i = 3; i < V8NamespaceProjection.MaxEntries; i++)
+                        {
+                            Guid id = Guid.NewGuid();
+                            var extra = V8NamespaceRecords.SealWithSigner("expanded-" + i.ToString("D3"), group,
+                                new(deployment, volume, id, null, null, 1, 1, 0, id), pin, signer);
+                            Assert.Equal(V8DescriptorWriteResult.Written, await store.CreateRootAsync(deployment, volume, 1, owner, extra));
+                        }
+                    }
+                    finally { CryptographicOperations.ZeroMemory(baseKey); }
+                }
+            }
+            if (checkExpandedNamespace)
+            {
+                var restoredObjects = await CaptureAndRestoreSqlitePairAsync("one", 128);
+                await using var expandedRestored = Open("one");
+                var cut = new V8ExpectedSnapshot(deployment, volume, 1, 128);
+                var report = await V8PairedSnapshotVerifier.VerifySignedNamespaceAsync(expandedRestored, restoredObjects, cut, pin);
+                Assert.Equal(2, report.NamedFiles); Assert.Equal(126, report.ImmutableRootDirectories);
+                var snapshot = Assert.IsType<V8NamespaceSnapshot>(await new V8NamespaceReadService(expandedRestored, restoredObjects).ListAsync(deployment, volume, 1, owner, null, default));
+                var projected = V8NamespaceProjection.Open(snapshot, deployment, volume, 1, pin, enrollment.Card, group);
+                Assert.Equal(128, projected.Entries.Count);
+                await OpenPairAsync(expandedRestored, restoredObjects, g1, 1);
+                Console.WriteLine("V8_NAMESPACE_EXPANDED_128_INDEPENDENT_SQLITE_RESTORE EXACT_NAMES_AND_FULL_SHA");
+                return;
             }
             if (checkMultipleVolumes)
             {

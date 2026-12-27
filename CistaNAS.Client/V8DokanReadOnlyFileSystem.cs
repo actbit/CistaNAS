@@ -13,7 +13,7 @@ namespace CistaNAS.Client;
 /// No ordinary or V7 fallback, no client file cache, no write/delete/flush publication.</summary>
 internal sealed class V8DokanReadOnlyFileSystem : IDokanOperations, IDisposable
 {
-    private const int MaxEntries = 64;
+    private const int MaxEntries = V8NamespaceProjection.MaxEntries;
     private const int MaxOpenFiles = 16;
     private static readonly DateTime Stamp = DateTime.UnixEpoch;
     private static readonly char[] InvalidWindowsName = ['<', '>', ':', '"', '|', '?', '*', '\\', '/'];

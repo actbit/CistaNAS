@@ -90,7 +90,7 @@ internal sealed class V8NamespaceDirectoryStore(AppDbContext db)
 
         if (await V8AtomicNamedCreate.InsertAsync(db, record, ct) != 1
             || await files.OwnedCatalog(deployment, volume, owner).Where(v => v.KeyEpoch == epoch
-                && v.CatalogRevision < long.MaxValue)
+                && v.CatalogRevision < V8PairedSnapshotVerifier.MaxReceipts)
                 .ExecuteUpdateAsync(u => u.SetProperty(v => v.CatalogRevision, v => v.CatalogRevision + 1), ct) != 1)
             return V8DescriptorWriteResult.Conflict;
         await tx.CommitAsync(ct);

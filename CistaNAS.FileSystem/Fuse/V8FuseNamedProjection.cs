@@ -10,7 +10,7 @@ internal sealed class V8FuseNamedProjection : ILinuxFuseBackend, ILinuxFuseExact
 {
     internal sealed record Binding(string Path, V8PinnedReadScope MinimumScope);
     internal sealed record VerifiedState(V8PinnedReadScope Scope, long Length);
-    private const int MaxFiles = 64;
+    private const int MaxFiles = V8NamespaceProjection.MaxEntries;
     private const int MaxPathBytes = 1024;
     private const int MaxDepth = 16;
     private static readonly UTF8Encoding StrictUtf8 = new(false, true);
@@ -176,6 +176,8 @@ internal sealed class V8FuseNamedProjection : ILinuxFuseBackend, ILinuxFuseExact
             }
             _files.Add(path, entry);
         }
+        if (_allowVolumeDifferential && _files.Count + _children.Count - 1 > V8NamespaceProjection.MaxEntries)
+            throw new InvalidDataException("The authenticated V8 namespace exceeds its bounded size.");
         if (_knownLengthTarget is not null && !_files.Values.Any(b => b.MinimumScope.File == _knownLengthTarget.File))
             throw new InvalidDataException("The known-length target must be in the independently verified path map.");
         Options = new() { MountPoint = privateMountPoint, CommitOnRelease = false, ReadOnly = readOnly, Platform = platform };
