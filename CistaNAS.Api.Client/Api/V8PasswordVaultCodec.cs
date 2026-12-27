@@ -1,3 +1,4 @@
+using CistaNAS.Shared.Crypto.V8;
 using System.Buffers.Binary;
 using System.Security.Cryptography;
 using System.Text;
@@ -139,8 +140,7 @@ internal static class V8PasswordVaultCodec
 
     internal static V8UnlockedPasswordVault Open(Guid deployment, string user, long revision, byte[] password, byte[] envelope)
     {
-        if (envelope.Length is <= HeaderLength + TagLength or > 32 * 1024
-            || !envelope.AsSpan(0, 4).SequenceEqual(Magic))
+        if (!V8VaultEnvelopeWire.IsSupportedShape(envelope))
             throw new CryptographicException("Invalid vault data or passphrase.");
         byte[] aad = Scope(deployment, user, revision);
         byte[] key = Derive(password, envelope.AsSpan(4, SaltLength));

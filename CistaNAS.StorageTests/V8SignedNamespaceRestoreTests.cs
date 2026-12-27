@@ -583,6 +583,7 @@ public sealed partial class V8SignedNamespaceRestoreTests
             const string newRecipientLogin = "synthetic PG new receiver9!";
             byte[] newRecipientSecret = "synthetic new receiver communication"u8.ToArray();
             byte[] newSlotSecret = "synthetic new receiver slot unlock"u8.ToArray();
+            byte[] vaultPassphrase = "synthetic independently unlocked vault fixture!"u8.ToArray();
             V8IdentityEnrollment? newEnrollment = null;
             Guid newSlotId = Guid.Empty;
             Guid slotId = Guid.NewGuid();
@@ -621,6 +622,24 @@ public sealed partial class V8SignedNamespaceRestoreTests
                         var newAccount = new ApplicationUser { Id = newRecipient, UserName = newRecipient, NormalizedUserName = newRecipient.ToUpperInvariant(), SecurityStamp = Guid.NewGuid().ToString("N") };
                         newAccount.PasswordHash = new Argon2PasswordHasher(Options.Create(new CistaNasOptions())).HashPassword(newAccount, newRecipientLogin);
                         source.Users.AddRange(account, newAccount); await source.SaveChangesAsync();
+                        // Test-only prior encrypted vaults: enabled owner, disabled retained recipient,
+                        // no row for the third account (default off). No clear secret in the DB.
+                        byte[] ownerVaultBody = V8PasswordVaultCodec.EncodeEntries([new(V8VaultSecretKind.Communication, Guid.Empty, phrase),
+                            new(V8VaultSecretKind.Volume, volume, stockVolumePassword)]);
+                        byte[] receiverVaultBody = V8PasswordVaultCodec.EncodeEntries([new(V8VaultSecretKind.Slot, slotId, slotSecret)]);
+                        try
+                        {
+                            source.Set<V8PasswordVaultConsentRecord>().AddRange(
+                                new V8PasswordVaultConsentRecord { DeploymentId = deployment, AccountId = owner, Revision = 1, Enabled = true },
+                                new V8PasswordVaultConsentRecord { DeploymentId = deployment, AccountId = recipient, Revision = 2, Enabled = false });
+                            source.Set<V8PasswordVaultRecord>().AddRange(
+                                new V8PasswordVaultRecord { DeploymentId = deployment, AccountId = owner, Revision = 1,
+                                    Envelope = V8PasswordVaultCodec.Seal(deployment, owner, 1, vaultPassphrase, ownerVaultBody) },
+                                new V8PasswordVaultRecord { DeploymentId = deployment, AccountId = recipient, Revision = 1,
+                                    Envelope = V8PasswordVaultCodec.Seal(deployment, recipient, 1, vaultPassphrase, receiverVaultBody) });
+                            await source.SaveChangesAsync();
+                        }
+                        finally { CryptographicOperations.ZeroMemory(ownerVaultBody); CryptographicOperations.ZeroMemory(receiverVaultBody); }
                         var identities = new V8SigningIdentityRegistry(source);
                         recipientEnrollment = V8CommunicationIdentity.CreateEnrollment(recipientSecret, V8CommunicationIdentity.CreateSalt(), 1, deployment, recipient);
                         Assert.Equal(V8EnrollmentResult.Created, await identities.RegisterOwnAsync(deployment, recipient, recipientEnrollment, default));
@@ -845,6 +864,55 @@ public sealed partial class V8SignedNamespaceRestoreTests
                         Assert.Equal(verifiedControls, await V8StoppedControlPlaneVerifier.VerifyAsync(recoveredDb, [first, second], TimeSpan.FromMinutes(1)));
                         Console.WriteLine("V8_PG_SIGNED_VOLUME_CREATION ATOMIC_PROOF EXACT_REPLAY UNSIGNED_REPLAY_REFUSED INDEPENDENT_RESTORE TAMPER_REFUSED");
                         Console.WriteLine("V8_PG_CONTROL_PLANE SIGNED_ID_SLOT_ATTACHMENT REVOKED_TOMBSTONE INDEPENDENT_KEY_EQUAL ROSTER_ATTACHMENT_QUOTA_REFUSED");
+                        var expectedVaultReport = new V8StoppedVaultVerifier.Report(2, 1, 2);
+                        Assert.Equal(expectedVaultReport, await V8StoppedVaultVerifier.VerifyAsync(recoveredDb, deployment, default));
+                        Assert.False(await recoveredDb.Set<V8PasswordVaultConsentRecord>().AnyAsync(c => c.AccountId == newRecipient));
+                        var restoredOwnerVault = await recoveredDb.Set<V8PasswordVaultRecord>().AsNoTracking().SingleAsync(v => v.AccountId == owner);
+                        var restoredReceiverVault = await recoveredDb.Set<V8PasswordVaultRecord>().AsNoTracking().SingleAsync(v => v.AccountId == recipient);
+                        using (var vault = V8PasswordVaultCodec.Open(deployment, owner, restoredOwnerVault.Revision, vaultPassphrase, restoredOwnerVault.Envelope))
+                        {
+                            byte[] communication = Assert.IsType<byte[]>(vault.CopySecret(V8VaultSecretKind.Communication, Guid.Empty));
+                            byte[] volumeSecret = Assert.IsType<byte[]>(vault.CopySecret(V8VaultSecretKind.Volume, volume));
+                            try { Assert.Equal(phrase, communication); Assert.Equal(stockVolumePassword, volumeSecret); }
+                            finally { CryptographicOperations.ZeroMemory(communication); CryptographicOperations.ZeroMemory(volumeSecret); }
+                        }
+                        using (var vault = V8PasswordVaultCodec.Open(deployment, recipient, restoredReceiverVault.Revision, vaultPassphrase, restoredReceiverVault.Envelope))
+                        {
+                            byte[] secret = Assert.IsType<byte[]>(vault.CopySecret(V8VaultSecretKind.Slot, slotId));
+                            try { Assert.Equal(slotSecret, secret); } finally { CryptographicOperations.ZeroMemory(secret); }
+                        }
+                        Assert.Throws<CryptographicException>(() =>
+                        {
+                            using var unexpected = V8PasswordVaultCodec.Open(deployment, recipient, restoredOwnerVault.Revision, vaultPassphrase, restoredOwnerVault.Envelope);
+                        });
+                        await using (var vaultDump = File.OpenRead(publishedDump))
+                        await using (var isolatedVault = await RestoreMulti(vaultDump, "vault_tampered", default))
+                        {
+                            var orphanConsent = new V8PasswordVaultConsentRecord { DeploymentId = deployment,
+                                AccountId = "synthetic-missing-vault-account", Revision = 1, Enabled = true };
+                            isolatedVault.Set<V8PasswordVaultConsentRecord>().Add(orphanConsent);
+                            await isolatedVault.SaveChangesAsync();
+                            await Assert.ThrowsAsync<InvalidDataException>(() => V8StoppedVaultVerifier.VerifyAsync(isolatedVault, deployment, default));
+                            // This row was inserted only into the disposable quarantine database.
+                            isolatedVault.Set<V8PasswordVaultConsentRecord>().Remove(orphanConsent); await isolatedVault.SaveChangesAsync();
+                            var consentRow = await isolatedVault.Set<V8PasswordVaultConsentRecord>().SingleAsync(c => c.AccountId == recipient);
+                            consentRow.Enabled = true; await isolatedVault.SaveChangesAsync();
+                            await Assert.ThrowsAsync<InvalidDataException>(() => V8StoppedVaultVerifier.VerifyAsync(isolatedVault, deployment, default));
+                            consentRow.Enabled = false; await isolatedVault.SaveChangesAsync();
+                            var vaultRow = await isolatedVault.Set<V8PasswordVaultRecord>().SingleAsync(v => v.AccountId == owner);
+                            byte[] original = vaultRow.Envelope.ToArray();
+                            vaultRow.Envelope = original.ToArray(); vaultRow.Envelope[0] ^= 1; await isolatedVault.SaveChangesAsync();
+                            await Assert.ThrowsAsync<InvalidDataException>(() => V8StoppedVaultVerifier.VerifyAsync(isolatedVault, deployment, default));
+                            vaultRow.Envelope = original.ToArray(); vaultRow.Envelope[^1] ^= 1; await isolatedVault.SaveChangesAsync();
+                            Assert.Equal(expectedVaultReport, await V8StoppedVaultVerifier.VerifyAsync(isolatedVault, deployment, default));
+                            Assert.NotEqual(sourceLogical, await V8PostgreSqlLogicalCut.ComputeAsync(isolatedVault));
+                            Assert.Throws<CryptographicException>(() =>
+                            {
+                                using var unexpected = V8PasswordVaultCodec.Open(deployment, owner, vaultRow.Revision, vaultPassphrase, vaultRow.Envelope);
+                            });
+                        }
+                        Console.WriteLine("V8_PG_STOPPED_VAULT DEFAULT_OFF DISABLED_RETAINED NATIVE_UNWRAP ACCOUNT_FRAMING_CONSENT_REFUSED TAG_LOGICAL_CUT_REJECTED");
+
                         await using (var quarantine = Open("multi_verified"))
                         {
                             Assert.Equal(sourceLogical, await V8PostgreSqlLogicalCut.ComputeAsync(quarantine));
@@ -1633,7 +1701,7 @@ public sealed partial class V8SignedNamespaceRestoreTests
                 await VerifyLargeBudgetAsync(otherVolume, otherGroup);
 
             }
-            finally { CryptographicOperations.ZeroMemory(otherGroup); CryptographicOperations.ZeroMemory(recipientSecret); CryptographicOperations.ZeroMemory(slotSecret); CryptographicOperations.ZeroMemory(newRecipientSecret); CryptographicOperations.ZeroMemory(newSlotSecret); }
+            finally { CryptographicOperations.ZeroMemory(otherGroup); CryptographicOperations.ZeroMemory(recipientSecret); CryptographicOperations.ZeroMemory(slotSecret); CryptographicOperations.ZeroMemory(newRecipientSecret); CryptographicOperations.ZeroMemory(newSlotSecret); CryptographicOperations.ZeroMemory(vaultPassphrase); }
         }
 
         async Task VerifyLargeBudgetAsync(Guid otherVolume, byte[] otherGroup)
