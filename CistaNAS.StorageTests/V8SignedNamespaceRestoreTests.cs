@@ -1056,6 +1056,13 @@ public sealed partial class V8SignedNamespaceRestoreTests
                             }
                         }
                         await using var competingDb = Open("multi_writer");
+                        using var headroomTimeout = new CancellationTokenSource(TimeSpan.FromMinutes(2));
+                        var beforeHeadroom = (await V8PostgreSqlWriterAdmission.InspectStoppedAsync(competingDb, secondWriterObjects, headroomTimeout.Token))!.Value;
+                        Assert.True(beforeHeadroom.Matches); Assert.Null(beforeHeadroom.State.WriterId);
+                        Assert.Null(await V8PostgreSqlWriterAdmission.TryAcquireStoppedAsync(competingDb, secondWriterObjects,
+                            [first, second], true, budget, headroomTimeout.Token, futureCiphertextHeadroom: budget.MaxCiphertextBytes));
+                        Assert.Equal(beforeHeadroom, (await V8PostgreSqlWriterAdmission.InspectStoppedAsync(competingDb, secondWriterObjects, headroomTimeout.Token))!.Value);
+                        Console.WriteLine("V8_PG_RECOVERABLE_CAPACITY STARTING_CUT_PLUS_HEADROOM_REFUSED_WITHOUT_CLAIM");
                         var claims = await Task.WhenAll(
                             V8PostgreSqlWriterAdmission.TryAcquireStoppedAsync(writerDb, writerObjects, [first, second], true, budget),
                             V8PostgreSqlWriterAdmission.TryAcquireStoppedAsync(competingDb, secondWriterObjects, [first, second], true, budget));
@@ -1443,7 +1450,7 @@ public sealed partial class V8SignedNamespaceRestoreTests
 #endif
                         Guid dynamicVolumeId = Guid.NewGuid();
                         const string dynamicFileName = "pg-signed-created.bin";
-                        byte[] dynamicG1 = Enumerable.Range(0, 1048576 + 13).Select(i => (byte)(i * 7 + 3)).ToArray();
+                        byte[] dynamicG1 = Enumerable.Range(0, 18 * 1048576 + 13).Select(i => (byte)(i * 7 + 3)).ToArray();
                         byte[] dynamicG2 = Enumerable.Range(0, 1048576 + 37).Select(i => (byte)(i * 13 + 9)).ToArray();
                         using (var dynamicHost = new Process { StartInfo = dynamicSpec, EnableRaisingEvents = true })
                         {
@@ -1559,6 +1566,12 @@ public sealed partial class V8SignedNamespaceRestoreTests
                                     using var dynamicInput1 = new MemoryStream(dynamicG1, writable: false);
                                     var dynamicSaved1 = await dynamicFirst.SaveAsync(dynamicInput1, dynamicStop);
                                     Assert.Equal(1, dynamicSaved1.ContentGeneration);
+                                    var largeListing = Assert.IsType<V8VerifiedNamespace>(await dynamicClient.ListVerifiedOwnerNamespaceAsync(dynamicOwner,
+                                        enrollment.Card, dynamicVolumeId, 1, dynamicKey, dynamicStop, 1, dynamicStop));
+                                    using (var largeReader = await dynamicClient.OpenVerifiedOwnerPinnedFileAsync(dynamicOwner, dynamicSaved1,
+                                        Assert.Single(largeListing.Entries).VerifiedMetadata!, dynamicKey, dynamicStop, dynamicStop))
+                                        Assert.Equal(dynamicG1, await ReadAllAsync(largeReader, dynamicStop));
+                                    Console.WriteLine("V8_PG_RECOVERABLE_CAPACITY NORMAL_HTTPS_18MIB_FULL_SHA=" + Convert.ToHexString(SHA256.HashData(dynamicG1)));
                                     using var dynamicSecond = await dynamicClient.PrepareNormalOwnerStreamAsync(dynamicOwner, dynamicVolume, enrollment.Card,
                                         dynamicFileName, dynamicG2.Length, dynamicFileName, dynamicSaved1, 1, stockVolumePassword, phrase, dynamicStop, dynamicStop);
                                     using var dynamicInput2 = new MemoryStream(dynamicG2, writable: false);
@@ -1657,6 +1670,24 @@ public sealed partial class V8SignedNamespaceRestoreTests
                                 body.AsSpan().CopyTo(dst.Span); return new(request, body.Length);
                             }, dynamicStop);
                             Assert.Equal(dynamicG2, await ReadAllAsync(dynamicRestoredReader, dynamicStop));
+                            var dynamicCanonical = await dynamicDb.Set<V8FileDescriptorRecord>().AsNoTracking()
+                                .SingleAsync(r => r.DeploymentId == deployment && r.VolumeId == dynamicVolumeId
+                                    && r.FileId == dynamicScope.File.FileId, dynamicStop);
+                            Assert.True(V8InitialNameLineage.TryRead(dynamicCanonical, out var historicalLineage));
+                            var historicalLarge = Assert.IsType<V8SequentialCommitIntent>(await V8RetainedInitialStreamProof.ReadAsync(
+                                dynamicDb, dynamicScope.File, historicalLineage!, pin, enrollment.Card, dynamicStop));
+                            var historicalLayout = V8ReadManifestCommitment.OpenVerifiedLayout(historicalLarge.Reservation.Target,
+                                historicalLarge.EncryptedMetadata, historicalLarge.Dek, dynamicRestoredGroup,
+                                historicalLarge.Objects.Select(c => new V8PinnedChunkMetadata(c.Ordinal, 0, c.CiphertextSha256)).ToArray());
+                            using var historicalReader = V8PinnedFileReader.Open(historicalLarge.Reservation.Target, historicalLayout, dynamicRestoredGroup,
+                                async (request, dst, ct) =>
+                                {
+                                    byte[] body = Assert.IsType<byte[]>(await dynamicObjects.ReadAsync(V8SequentialStagingService.ObjectKey(historicalLarge.Reservation, request.Ordinal), ct));
+                                    body.AsSpan().CopyTo(dst.Span); return new(request, body.Length);
+                                }, dynamicStop);
+                            byte[] historicalBytes = await ReadAllAsync(historicalReader, dynamicStop);
+                            Assert.Equal(dynamicG1, historicalBytes);
+                            Console.WriteLine("V8_PG_RECOVERABLE_CAPACITY INDEPENDENT_RESTORED_G1_FULL_SHA=" + Convert.ToHexString(SHA256.HashData(historicalBytes)));
 #if CISTANAS_PG_BROWSER_QA
                             if (nativeGui)
                             {
@@ -1737,6 +1768,9 @@ public sealed partial class V8SignedNamespaceRestoreTests
                             var config = StockPgConfiguration();
                             config.Environment["CistaNas__V8__NormalPostgreSqlWriteServing__DynamicSignedVolumeCreationEnabled"] = "true";
                             config.Environment["CistaNas__V8__NormalPostgreSqlWriteServing__RequireSignedVolumeCreationProofs"] = "true";
+                            config.Environment["CistaNas__V8__NormalPostgreSqlWriteServing__MaxInitialFileBytes"] = "33554432";
+                            config.Environment["CistaNas__V8__NormalPostgreSqlWriteServing__VerificationMaxCiphertextBytes"] = "8589934592";
+                            config.Environment["CistaNas__V8__NormalPostgreSqlWriteServing__VerificationTimeoutSeconds"] = "300";
 #if CISTANAS_PG_BROWSER_QA
                             // Same stock-build web root as the independently qualified SQLite browser fixture.
                             // The source build's bin directory contains the server DLL, not the WASM index/assets.
@@ -1780,6 +1814,8 @@ public sealed partial class V8SignedNamespaceRestoreTests
                             {
                                 foreach (var value in new[] { "--retained-pair", retainedPair, "--cuts-json", pgCutsJson,
                                     "--confirm-source-retained", "--confirm-retained-db-restored-from-dump", "--qualify-compatible-s3" }) spec.ArgumentList.Add(value);
+                                foreach (var value in new[] { "--max-ciphertext-bytes", "8589934592", "--verification-timeout-seconds", "300" })
+                                    spec.ArgumentList.Add(value);
                                 if (writer is Guid w && rev is Guid r)
                                     foreach (var value in new[] { "--expected-writer-id", w.ToString("D"), "--expected-revision", r.ToString("D") }) spec.ArgumentList.Add(value);
                                 if (priorPath is not null) { spec.ArgumentList.Add("--prior-cuts-json"); spec.ArgumentList.Add(priorPath); }

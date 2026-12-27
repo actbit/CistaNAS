@@ -138,7 +138,26 @@ internal sealed record V8NormalWriterAdmissionLimits(V8SequentialWriteLimits Seq
             if (mode.VerificationMaxCiphertextBytes is null || budget.MaxCiphertextBytes < planned)
                 throw new InvalidDataException("An explicit stopped verification byte budget covering the increased retained admission ceilings is required.");
         }
+        if (mode.RequireSignedVolumeCreationProofs
+            && (mode.VerificationMaxCiphertextBytes != budget.MaxCiphertextBytes
+                || budget.MaxCiphertextBytes < limits.RequiredFutureCiphertextHeadroom(pinnedVolumes)))
+            throw new InvalidDataException("Strict normal V8 requires an explicit verification budget covering all potential new admitted ciphertext.");
         return limits;
+    }
+
+    // Strict normal serving must leave enough stopped-verification room for
+    // every possible new canonical object, even when the starting cut contains
+    // older references not represented by the current admission quotas.
+    // This is deliberately conservative (including both overlay and its final
+    // sequential object budget), not an estimate of storage use or permission
+    // to reclaim expired/historical objects.
+    internal long RequiredFutureCiphertextHeadroom(int maximumVolumes)
+    {
+        if (maximumVolumes is < 1 or > V8QuiescedLocalPair.MaxPairedVolumes)
+            throw new ArgumentOutOfRangeException(nameof(maximumVolumes));
+        return checked(maximumVolumes * checked(Sequential.MaxRetainedCiphertextBytes
+            + Overlay.MaxRetainedBytes + V8AdmissionLimits.Default.RetainedBytes
+            + V8DeltaWriteLimits.Default.RetainedChangedBytes));
     }
 
     private static V8NormalWriterAdmissionLimits Build(int roots, long bytes)

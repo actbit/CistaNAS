@@ -18,7 +18,7 @@ internal static class V8PostgreSqlWriterAdmission
         string VerifiedCutSha256, Guid? WriterId, Guid Revision);
     internal sealed record Claim(State Active, V8SequentialWriterDrain Drain);
     private sealed record DbIdentity(string Name, string Oid);
-    private sealed record Cut(string Owners, string Digest);
+    private sealed record Cut(string Owners, string Digest, long CiphertextBytes);
 
     internal static async Task PrepareStoppedAsync(AppDbContext retainedDb, IStorageProvider retained,
         AppDbContext candidateDb, IStorageProvider candidate, IReadOnlyList<V8QuiescedLocalPair.VolumeCut> suppliedCuts,
@@ -51,16 +51,19 @@ internal static class V8PostgreSqlWriterAdmission
 
     internal static async Task<Claim?> TryAcquireStoppedAsync(AppDbContext db, IStorageProvider storage,
         IReadOnlyList<V8QuiescedLocalPair.VolumeCut> suppliedCuts, bool allPreviousWritersStopped,
-        V8PairVerificationBudget budget, CancellationToken ct = default, bool explicitlyQualifyCompatibleS3 = false, bool requireSignedVolumeCreationProofs = false)
+        V8PairVerificationBudget budget, CancellationToken ct = default, bool explicitlyQualifyCompatibleS3 = false,
+        bool requireSignedVolumeCreationProofs = false, long futureCiphertextHeadroom = 0)
     {
-        if (!allPreviousWritersStopped) return null;
+        if (!allPreviousWritersStopped || futureCiphertextHeadroom < 0
+            || futureCiphertextHeadroom > budget.MaxCiphertextBytes) return null;
         var cuts = Freeze(suppliedCuts);
         string identity = Bind(await IdentityAsync(db, ct), storage);
         var state = await ReadDbAsync(db, ct);
         if (state is null || state.WriterId is not null || state.DeploymentId != cuts[0].Expected.DeploymentId
             || state.StorageIdentitySha256 != identity || !await BothAsync(db, storage, state, ct)) return null;
         var verified = await VerifyAsync(db, storage, cuts, budget, ct, requireSignedVolumeCreationProofs);
-        if (verified.Owners != state.VerifiedOwnerSetSha256 || verified.Digest != state.VerifiedCutSha256) return null;
+        if (verified.Owners != state.VerifiedOwnerSetSha256 || verified.Digest != state.VerifiedCutSha256
+            || verified.CiphertextBytes > budget.MaxCiphertextBytes - futureCiphertextHeadroom) return null;
         await QualifyAsync(storage, explicitlyQualifyCompatibleS3, ct);
         var active = state with { WriterId = Guid.NewGuid(), Revision = Guid.NewGuid() };
         if (!await ChangeDbAsync(db, state, active, ct)) return null;
@@ -256,7 +259,7 @@ internal static class V8PostgreSqlWriterAdmission
             Volumes = reports.Select(r => new { r.Expected, r.Report.CatalogRevision, r.Report.Files,
                 r.Report.CompletedReceipts, r.Report.Objects, r.Report.CiphertextBytes,
                 r.Report.ReferencedCiphertextSetSha256 }).ToArray(),
-        })));
+        })), bytes);
     }
 
     internal static string OwnerSetDigest(IReadOnlyList<V8QuiescedLocalPair.VolumeCut> cuts)
