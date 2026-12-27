@@ -1,0 +1,63 @@
+namespace CistaNAS.Web.Services.V8;
+
+internal static class V8NormalBrowserHosting
+{
+    // Static public application assets only, no filesystem path from a user
+    // mapped into a custom response. API, WebDAV and arbitrary fallback paths
+    // are never included.
+    internal static bool IsAssetRequest(HttpRequest request)
+        => (HttpMethods.IsGet(request.Method) || HttpMethods.IsHead(request.Method))
+        && (request.Path.StartsWithSegments("/_framework") || request.Path.StartsWithSegments("/_content")
+            || request.Path.StartsWithSegments("/js") || request.Path.StartsWithSegments("/lib")
+            || request.Path == "/app.css" || request.Path == "/appsettings.json"
+            || request.Path == "/favicon.png" || request.Path == "/CistaNAS.Wasm.styles.css");
+
+    internal static void MapV8NormalBrowserPages(this WebApplication app)
+    {
+        app.MapGet("/api/v8/browser-profile", (HttpContext ctx) =>
+        {
+            ctx.Response.Headers.CacheControl = "no-store";
+            ctx.Response.Headers["X-CistaNAS-V8-Browser-Profile"] = "prepared-normal-v1";
+            return Results.NoContent();
+        });
+        foreach (string page in new[] { "/", "/login", "/volumes", "/v8-owner" })
+            app.MapMethods(page, [HttpMethods.Get, HttpMethods.Head], (HttpContext ctx) =>
+            {
+                var index = app.Environment.WebRootFileProvider.GetFileInfo("index.html");
+                if (!index.Exists || index.PhysicalPath is null) return Results.NotFound();
+                ctx.Response.Headers.CacheControl = "no-store";
+                return Results.File(index.PhysicalPath, "text/html; charset=utf-8");
+            });
+    }
+
+    internal static void UseCistaBrowserSecurityHeaders(this WebApplication app)
+    {
+        app.Use(async (ctx, next) =>
+        {
+            var headers = ctx.Response.Headers;
+            headers.XContentTypeOptions = "nosniff";
+            headers.XFrameOptions = "SAMEORIGIN";
+            headers["Referrer-Policy"] = "strict-origin-when-cross-origin";
+            headers["Permissions-Policy"] = "camera=(), microphone=(), geolocation=()";
+            ctx.Response.OnStarting(() =>
+            {
+                // 'unsafe-inline' は .NET 10 Blazor WASM が生成する <script type="importmap">（インライン）に必須。
+                // ハッシュ/nonce は fingerprint でビルド毎に変わるため使えず、インライン許可が現実解。
+                // 'unsafe-eval' は使わず 'wasm-unsafe-eval'（WASM ランタイム内のみ評価）で任意 JS eval を遮断。
+                var csp = "base-uri 'self'; " +
+                          "default-src 'self'; " +
+                          "object-src 'none'; " +
+                          "script-src 'self' 'unsafe-inline' 'wasm-unsafe-eval'; " +
+                          "style-src 'self'; " +
+                          "img-src 'self' data: blob:; " +
+                          "media-src 'self' blob:; " +
+                          "connect-src 'self'; " +
+                          "frame-ancestors 'self'; " +
+                          "upgrade-insecure-requests";
+                headers["Content-Security-Policy"] = csp;
+                return Task.CompletedTask;
+            });
+            await next();
+        });
+    }
+}

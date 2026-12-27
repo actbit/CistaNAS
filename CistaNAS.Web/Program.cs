@@ -451,6 +451,19 @@ if (normalRead is not null || normalWriter is not null)
         });
     else app.UseForwardedHeaders();
     if (!app.Environment.IsDevelopment() && schemeMode == "https-redirect") app.UseHttpsRedirection();
+    // Expose only the compiled browser assets and explicitly supported page
+    // routes. No catch-all SPA fallback may turn an absent V8 API into HTML.
+    if (normalRead is not null || normalWriter is { IsNormalHttps: true })
+    {
+        app.UseCistaBrowserSecurityHeaders();
+        app.UseWhen(ctx => V8NormalBrowserHosting.IsAssetRequest(ctx.Request), assets =>
+            assets.UseStaticFiles(new StaticFileOptions
+            {
+                ServeUnknownFileTypes = true,
+                DefaultContentType = "application/octet-stream",
+            }));
+        app.MapV8NormalBrowserPages();
+    }
     app.UseRouting();
     app.UseCors();
     app.UseAuthentication();
@@ -828,33 +841,7 @@ if (!app.Environment.IsDevelopment() && schemeMode == "https-redirect")
     app.UseHttpsRedirection();
 
 // ---- セキュリティヘッダー ----
-app.Use(async (ctx, next) =>
-{
-    var headers = ctx.Response.Headers;
-    headers.XContentTypeOptions = "nosniff";
-    headers.XFrameOptions = "SAMEORIGIN";
-    headers["Referrer-Policy"] = "strict-origin-when-cross-origin";
-    headers["Permissions-Policy"] = "camera=(), microphone=(), geolocation=()";
-    ctx.Response.OnStarting(() =>
-    {
-        // 'unsafe-inline' は .NET 10 Blazor WASM が生成する <script type="importmap">（インライン）に必須。
-        // ハッシュ/nonce は fingerprint でビルド毎に変わるため使えず、インライン許可が現実解。
-        // 'unsafe-eval' は使わず 'wasm-unsafe-eval'（WASM ランタイム内のみ評価）で任意 JS eval を遮断。
-        var csp = "base-uri 'self'; " +
-                  "default-src 'self'; " +
-                  "object-src 'none'; " +
-                  "script-src 'self' 'unsafe-inline' 'wasm-unsafe-eval'; " +
-                  "style-src 'self'; " +
-                  "img-src 'self' data: blob:; " +
-                  "media-src 'self' blob:; " +
-                  "connect-src 'self'; " +
-                  "frame-ancestors 'self'; " +
-                  "upgrade-insecure-requests";
-        headers["Content-Security-Policy"] = csp;
-        return Task.CompletedTask;
-    });
-    await next();
-});
+app.UseCistaBrowserSecurityHeaders();
 
 app.UseCors();
 app.UseRateLimiter();

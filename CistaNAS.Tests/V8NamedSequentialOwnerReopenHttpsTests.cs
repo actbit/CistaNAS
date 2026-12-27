@@ -2436,7 +2436,15 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                     spec.Environment[profile + "Enabled"] = "true";
                     spec.Environment[profile + "PreviousWritersStopped"] = "true";
                     spec.Environment[profile + (normalHttpsWriterProgram ? "ListenPort" : "LoopbackPort")] = port.ToString(System.Globalization.CultureInfo.InvariantCulture);
-                    if (normalHttpsWriterProgram) spec.Environment[profile + "ListenAddress"] = "127.0.0.1";
+                    if (normalHttpsWriterProgram)
+                    {
+                        spec.Environment[profile + "ListenAddress"] = "127.0.0.1";
+                        // Stock build (not a published app directory) keeps the
+                        // generated browser assets in the project web root.
+                        string browserRoot = Path.GetFullPath(Path.Combine(Path.GetDirectoryName(web)!, "..", "..", "..", "wwwroot"));
+                        Assert.True(File.Exists(Path.Combine(browserRoot, "index.html")));
+                        spec.Environment["ASPNETCORE_WEBROOT"] = browserRoot;
+                    }
                     spec.Environment[profile + "CertificatePath"] = tls;
                     spec.Environment[profile + "CertificatePassword"] = tlsPassword;
                     if (normalExpandedCapacity)
@@ -2480,6 +2488,29 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                             Assert.False(client.IsNumericLoopbackSession);
                             using var boundary = new HttpClient(TrustLoopback()) { BaseAddress = origin };
                             boundary.DefaultRequestHeaders.Authorization = new("Bearer", token);
+                            using (var profileResponse = await boundary.GetAsync("/api/v8/browser-profile", deadline.Token))
+                            {
+                                Assert.Equal(HttpStatusCode.NoContent, profileResponse.StatusCode);
+                                Assert.True(profileResponse.Headers.CacheControl?.NoStore == true);
+                                Assert.Equal("prepared-normal-v1", profileResponse.Headers.GetValues("X-CistaNAS-V8-Browser-Profile").Single());
+                            }
+                            using (var browserPage = await boundary.GetAsync("/v8-owner", deadline.Token))
+                            {
+                                Assert.Equal(HttpStatusCode.OK, browserPage.StatusCode);
+                                Assert.Equal("text/html", browserPage.Content.Headers.ContentType?.MediaType);
+                                Assert.True(browserPage.Headers.CacheControl?.NoStore == true);
+                                Assert.True(browserPage.Headers.TryGetValues("Content-Security-Policy", out var csp)
+                                    && csp.Single().Contains("connect-src 'self'", StringComparison.Ordinal));
+                                Assert.Contains("blazor.webassembly", await browserPage.Content.ReadAsStringAsync(deadline.Token));
+                            }
+                            using (var script = await boundary.GetAsync("/js/e2ee.js", deadline.Token))
+                            {
+                                Assert.Equal(HttpStatusCode.OK, script.StatusCode);
+                                Assert.Contains("openV8OwnerGroupKey", await script.Content.ReadAsStringAsync(deadline.Token));
+                            }
+                            using (var absent = await boundary.GetAsync("/api/v8/absent-browser-route", deadline.Token))
+                                Assert.Equal(HttpStatusCode.NotFound, absent.StatusCode);
+                            Console.WriteLine("V8_NORMAL_HTTPS_BROWSER_ASSETS_CSP_API_404");
                             // HttpClient derives TLS SNI from an overridden Host. Keep the
                             // authenticated TLS name fixed so this checks the HTTP host policy,
                             // rather than merely failing certificate name validation.

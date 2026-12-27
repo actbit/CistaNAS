@@ -3,6 +3,7 @@
 @implements IDisposable
 @inject WasmAuthStateProvider Auth
 @inject AuthApiClient AuthApi
+@inject BrowserServingProfile Profile
 @inject IJSRuntime JS
 
 <div class="top-row ps-3 navbar navbar-dark">
@@ -34,11 +35,21 @@
         }
         else if (Auth.IsLoggedIn)
         {
+            @if (!_preparedNormal)
+            {
             <div class="nav-item px-3">
                 <NavLink class="nav-link" href="volumes">
                     <span class="bi bi-hdd-fill" aria-hidden="true"></span> ボリューム
                 </NavLink>
             </div>
+            }
+            <div class="nav-item px-3">
+                <NavLink class="nav-link" href="v8-owner">
+                    <span class="bi bi-lock-fill" aria-hidden="true"></span> V8 所有ボリューム
+                </NavLink>
+            </div>
+            @if (!_preparedNormal)
+            {
             <div class="nav-item px-3">
                 <NavLink class="nav-link" href="settings">
                     <span class="bi bi-gear-fill" aria-hidden="true"></span> 設定
@@ -49,6 +60,7 @@
                     <span class="bi bi-envelope-fill" aria-hidden="true"></span> 招待
                 </NavLink>
             </div>
+            }
         }
         else
         {
@@ -63,10 +75,12 @@
 
 @code {
     private bool _hasUsers = true;
+    private bool _preparedNormal;
 
     protected override async Task OnInitializedAsync()
     {
         Auth.StateChanged += OnAuthStateChanged;
+        _preparedNormal = await Profile.IsPreparedNormalAsync();
         try { _hasUsers = await AuthApi.HasAnyUsersAsync(); } catch { }
     }
 

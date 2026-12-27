@@ -1,0 +1,230 @@
+@page "/v8-owner"
+@using System.Security.Cryptography
+@using System.Text
+@using CistaNAS.Client.Api
+@using CistaNAS.Shared.Crypto.V8
+@using CistaNAS.Wasm.Auth
+@using CistaNAS.Wasm.Services
+@implements IDisposable
+@inject WasmAuthStateProvider Auth
+@inject NavigationManager Nav
+@inject E2eeInterop E2ee
+
+<PageTitle>V8 所有ボリューム - CistaNAS</PageTitle>
+<h1>V8 所有ボリューム</h1>
+@if (!Auth.IsLoggedIn)
+{
+    <p>ログインしてください。</p>
+    <a href="/login" class="btn btn-primary">ログイン</a>
+}
+else if (!IsHttps)
+{
+    <div class="alert alert-warning">V8 の確認には HTTPS が必要です。</div>
+}
+else
+{
+    <p>独立して確認済みの導入ID・所有者ID・完全な署名指紋で照合します。現在は署名済みの名前空間を確認する画面です。</p>
+    @if (_error is not null)
+    {
+        <div id="v8-owner-error" class="alert alert-danger" role="alert">@_error</div>
+    }
+    @if (_owner is null)
+    {
+        <div class="form-narrow">
+            <label for="v8-deployment" class="form-label">導入ID</label>
+            <input id="v8-deployment" class="form-control" @bind="_deployment" autocomplete="off" disabled="@_busy" />
+            <label for="v8-owner-id" class="form-label">所有者ID</label>
+            <input id="v8-owner-id" class="form-control" @bind="_ownerId" autocomplete="off" disabled="@_busy" />
+            <label for="v8-owner-fingerprint" class="form-label">署名指紋（64桁）</label>
+            <input id="v8-owner-fingerprint" class="form-control" @bind="_fingerprint" autocomplete="off" disabled="@_busy" />
+            <button id="v8-owner-connect" class="btn btn-primary mt-2" @onclick="ConnectAsync" disabled="@_busy">照合して一覧を開く</button>
+        </div>
+    }
+    else
+    {
+        <p id="v8-owner-confirmed">所有者署名指紋を確認済み</p>
+        <button class="btn btn-outline-secondary" @onclick="ResetConnection">ロックして切断</button>
+        @if (_page is { } page)
+        {
+            <ul id="v8-owner-volumes">
+                @foreach (var id in page.VolumeIds)
+                {
+                    <li><button class="btn btn-link" @onclick="() => SelectVolume(id)" disabled="@_busy">@id.ToString("D")</button></li>
+                }
+            </ul>
+            @if (page.NextAfter is { } after)
+            {
+                <button class="btn btn-outline-secondary" @onclick="() => LoadPageAsync(after)" disabled="@_busy">次のページ</button>
+            }
+        }
+        @if (_selected != Guid.Empty)
+        {
+            <h2>署名済み名前空間</h2>
+            <label for="v8-volume-password" class="form-label">ボリューム解除パスワード</label>
+            <input id="v8-volume-password" type="password" class="form-control" @bind="_volumePassword" autocomplete="off" disabled="@_busy" />
+            <button id="v8-owner-unlock" class="btn btn-primary mt-2" @onclick="UnlockAsync" disabled="@_busy">解除して一覧を確認</button>
+            <button class="btn btn-outline-secondary mt-2" @onclick="ClearSelection" disabled="@_busy">一覧を閉じる</button>
+            @if (_names is { } names)
+            {
+                <p id="v8-owner-revision">確認済みリビジョン: @names.CatalogRevision</p>
+                <ul id="v8-owner-namespace">
+                    @foreach (var entry in names.Entries)
+                    {
+                        <li>@(entry.FileScope is null ? "フォルダ: " : "ファイル: ")@entry.RelativePath</li>
+                    }
+                </ul>
+            }
+        }
+    }
+}
+@code {
+    private string _deployment = "", _ownerId = "", _fingerprint = "", _volumePassword = "";
+    private string? _error;
+    private bool _busy, _disposed;
+    private Guid _selected;
+    private CistaNasV8SigningIdentityClient? _client;
+    private V8OwnerVolumesSession? _owner;
+    private V8ContactIdentityCard? _card;
+    private V8OwnerVolumePage? _page;
+    private V8VerifiedNamespace? _names;
+    private readonly Dictionary<Guid, long> _minimumRevisions = new();
+    private CancellationTokenSource _connection = new();
+    private long _authVersion;
+    private bool IsHttps => new Uri(Nav.BaseUri).Scheme == Uri.UriSchemeHttps;
+
+    protected override void OnInitialized() => Auth.SessionInvalidated += OnSessionInvalidated;
+
+    private bool IsCurrent(CancellationToken stop, long version) => !_disposed && !stop.IsCancellationRequested
+        && Auth.IsLoggedIn && Auth.AuthenticationVersion == version;
+
+    private async Task ConnectAsync()
+    {
+        if (_busy || !Auth.IsLoggedIn || !IsHttps || Auth.Token is not { } token) return;
+        if (!Guid.TryParse(_deployment, out Guid deployment) || deployment == Guid.Empty
+            || string.IsNullOrWhiteSpace(_ownerId) || _fingerprint.Length != 64 || !_fingerprint.All(Uri.IsHexDigit))
+        {
+            _error = "確認済みの導入ID、所有者ID、64桁の署名指紋を入力してください。";
+            return;
+        }
+        ResetConnection();
+        _busy = true;
+        var stop = _connection.Token;
+        long version = Auth.AuthenticationVersion;
+        CistaNasV8SigningIdentityClient? candidate = null;
+        try
+        {
+            candidate = V8BrowserOwnerTransport.Open(new Uri(Nav.BaseUri), token, Auth, version);
+            var identity = await candidate.GetOwnAsync(stop) ?? throw new InvalidDataException();
+            var owner = candidate.BindOwnerVolumes(identity, deployment, new V8SlotSignerPin(_ownerId, _fingerprint));
+            if (!await candidate.IsOwnerVolumeManagementAvailableAsync(identity, stop)
+                || !(candidate.IsVerifiedNormalReadOnlySession || candidate.IsVerifiedNormalWriterSession))
+                throw new InvalidDataException("The exact normal V8 read or writer capability is unavailable.");
+            var page = await candidate.ListOwnerVolumesAsync(owner, ct: stop) ?? throw new InvalidDataException();
+            if (!IsCurrent(stop, version)) return;
+            _client = candidate;
+            candidate = null;
+            _owner = owner;
+            _card = identity.Enrollment!.Card;
+            _authVersion = version;
+            _page = page;
+        }
+        catch (Exception) { if (IsCurrent(stop, version)) _error = "V8の署名指紋、ログイン、または通常HTTPS対応を確認できませんでした。"; }
+        finally { candidate?.Dispose(); if (IsCurrent(stop, version)) _busy = false; }
+    }
+
+    private async Task LoadPageAsync(Guid after)
+    {
+        if (_busy || _client is not { } client || _owner is not { } owner) return;
+        ClearSelection();
+        _busy = true;
+        var stop = _connection.Token;
+        long version = _authVersion;
+        try
+        {
+            var next = await client.ListOwnerVolumesAsync(owner, after, ct: stop) ?? throw new InvalidDataException();
+            if (IsCurrent(stop, version)) _page = next;
+        }
+        catch (Exception) { if (IsCurrent(stop, version)) _error = "一覧を取得できませんでした。"; }
+        finally { if (IsCurrent(stop, version)) _busy = false; }
+    }
+
+    private void SelectVolume(Guid id)
+    {
+        ClearSelection();
+        _selected = id;
+    }
+
+    private async Task UnlockAsync()
+    {
+        if (_busy || _client is not { } client || _owner is not { } owner || _card is not { } card
+            || _selected == Guid.Empty || string.IsNullOrEmpty(_volumePassword)) return;
+        _busy = true;
+        _error = null;
+        _names = null;
+        var stop = _connection.Token;
+        long version = _authVersion;
+        Guid selected = _selected;
+        byte[] password = Encoding.UTF8.GetBytes(_volumePassword);
+        _volumePassword = "";
+        try
+        {
+            var volume = await client.ReadOwnOwnerVolumeAsync(owner, selected, stop) ?? throw new InvalidDataException();
+            using var unlocked = await E2ee.OpenV8OwnerGroupKeyAsync(volume.Scope, volume.PasswordWrap, password, stop);
+            byte[] key = unlocked.Borrow().ToArray();
+            try
+            {
+                var names = await client.ListVerifiedOwnerNamespaceAsync(owner, card, selected, volume.Scope.KeyEpoch,
+                    key, stop, _minimumRevisions.GetValueOrDefault(selected), stop) ?? throw new InvalidDataException();
+                if (!IsCurrent(stop, version) || _selected != selected) return;
+                _minimumRevisions[selected] = names.CatalogRevision;
+                _names = names;
+            }
+            finally { CryptographicOperations.ZeroMemory(key); }
+        }
+        catch (Exception) { if (IsCurrent(stop, version)) _error = "解除または署名済み名前空間の検証に失敗しました。"; }
+        finally
+        {
+            CryptographicOperations.ZeroMemory(password);
+            if (IsCurrent(stop, version)) _busy = false;
+        }
+    }
+
+    private void ClearSelection()
+    {
+        _selected = Guid.Empty;
+        _volumePassword = "";
+        _names = null;
+        _error = null;
+    }
+
+    private void ResetConnection()
+    {
+        _connection.Cancel();
+        _connection.Dispose();
+        _connection = new();
+        _client?.Dispose();
+        _client = null;
+        _owner = null;
+        _card = null;
+        _page = null;
+        _busy = false;
+        _minimumRevisions.Clear();
+        ClearSelection();
+    }
+
+    private void OnSessionInvalidated()
+    {
+        ResetConnection();
+        _deployment = _ownerId = _fingerprint = "";
+        if (!_disposed) _ = InvokeAsync(StateHasChanged);
+    }
+
+    public void Dispose()
+    {
+        _disposed = true;
+        Auth.SessionInvalidated -= OnSessionInvalidated;
+        ResetConnection();
+        _connection.Dispose();
+        _deployment = _ownerId = _fingerprint = "";
+    }
+}
