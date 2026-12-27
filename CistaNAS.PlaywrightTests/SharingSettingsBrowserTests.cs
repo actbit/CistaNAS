@@ -25,9 +25,9 @@ public class SharingSettingsBrowserTests(PlaywrightWebAppFixture fixture)
         await SetGlobalSharingAsync(true);
         await SetUserSharingAsync(PlaywrightWebAppFixture.Username, true);
         string volume = await CreateE2eeVolumeAsync();
-        await using var context = await fixture.CreateAuthenticatedContextAsync();
+        await using var context = await fixture.CreateAnonymousContextAsync();
         var page = await context.NewPageAsync();
-        await page.GotoAsync(fixture.BaseUrl + "/volumes");
+        await fixture.AuthenticateAndNavigateAsync(page, fixture.BaseUrl + "/volumes");
         var row = page.Locator("tr").Filter(new LocatorFilterOptions { HasText = volume });
         await row.GetByRole(AriaRole.Button, new LocatorGetByRoleOptions { Name = "共有", Exact = true }).ClickAsync();
         var notice = page.GetByTestId("e2ee-revocation-limit");
@@ -92,12 +92,12 @@ public class SharingSettingsBrowserTests(PlaywrightWebAppFixture fixture)
     [Fact]
     public async Task GlobalSharingSwitch_Toggle_PersistsAcrossReload()
     {
-        await using var context = await fixture.CreateAuthenticatedContextAsync();
+        await using var context = await fixture.CreateAnonymousContextAsync();
         var page = await context.NewPageAsync();
 
         try
         {
-            await page.GotoAsync(fixture.BaseUrl + "/settings");
+            await fixture.AuthenticateAndNavigateAsync(page, fixture.BaseUrl + "/settings");
             await WaitForWasmAsync(page, "() => document.querySelector('#globalSharingSwitch') !== null");
 
             var sw = page.Locator("#globalSharingSwitch");
@@ -115,6 +115,7 @@ public class SharingSettingsBrowserTests(PlaywrightWebAppFixture fixture)
             // リロード後も OFF が維持される（サーバー永続化）。
             // スイッチの初期値は true のため、GET 応答が反映されて false に変わるのを待つ。
             await page.ReloadAsync();
+            await fixture.AuthenticateAndNavigateAsync(page, fixture.BaseUrl + "/settings");
             await WaitForWasmAsync(page, "() => document.querySelector('#globalSharingSwitch')?.checked === false");
             Assert.False(await page.Locator("#globalSharingSwitch").IsCheckedAsync());
 
@@ -136,12 +137,12 @@ public class SharingSettingsBrowserTests(PlaywrightWebAppFixture fixture)
         string user = $"ui-{Guid.NewGuid():N}";
         await CreateUserAsync(user, "password1234567");
 
-        await using var context = await fixture.CreateAuthenticatedContextAsync();
+        await using var context = await fixture.CreateAnonymousContextAsync();
         var page = await context.NewPageAsync();
 
         try
         {
-            await page.GotoAsync(fixture.BaseUrl + "/settings");
+            await fixture.AuthenticateAndNavigateAsync(page, fixture.BaseUrl + "/settings");
             await WaitForWasmAsync(page,
                 $"() => [...document.querySelectorAll('td')].some(td => td.textContent === '{user}')");
 
@@ -162,6 +163,7 @@ public class SharingSettingsBrowserTests(PlaywrightWebAppFixture fixture)
 
             // リロード後も無効が維持される
             await page.ReloadAsync();
+            await fixture.AuthenticateAndNavigateAsync(page, fixture.BaseUrl + "/settings");
             await WaitForWasmAsync(page,
                 $"() => [...document.querySelectorAll('td')].some(td => td.textContent === '{user}')");
             Assert.False(await page.Locator("tr", new PageLocatorOptions { HasText = user })
@@ -179,13 +181,13 @@ public class SharingSettingsBrowserTests(PlaywrightWebAppFixture fixture)
     public async Task VolumesPage_ShareButton_HiddenWhenGlobalSharingDisabled()
     {
         string vol = await CreateE2eeVolumeAsync();
-        await using var context = await fixture.CreateAuthenticatedContextAsync();
+        await using var context = await fixture.CreateAnonymousContextAsync();
         var page = await context.NewPageAsync();
 
         try
         {
             // 共有有効時は「共有」ボタンが表示される
-            await page.GotoAsync(fixture.BaseUrl + "/volumes");
+            await fixture.AuthenticateAndNavigateAsync(page, fixture.BaseUrl + "/volumes");
             await WaitForWasmAsync(page,
                 $"() => [...document.querySelectorAll('td')].some(td => td.textContent === '{vol}')");
             var shareButton = page.Locator("tr", new PageLocatorOptions { HasText = vol })
@@ -195,6 +197,7 @@ public class SharingSettingsBrowserTests(PlaywrightWebAppFixture fixture)
             // グローバル共有無効化 → ボタン非表示（強制自体はサーバー側。UI はこれを反映）
             await SetGlobalSharingAsync(false);
             await page.ReloadAsync();
+            await fixture.AuthenticateAndNavigateAsync(page, fixture.BaseUrl + "/volumes");
             await WaitForWasmAsync(page,
                 $"() => [...document.querySelectorAll('td')].some(td => td.textContent === '{vol}')");
             var shareAfter = page.Locator("tr", new PageLocatorOptions { HasText = vol })
@@ -204,6 +207,7 @@ public class SharingSettingsBrowserTests(PlaywrightWebAppFixture fixture)
             // 復元 → 再表示
             await SetGlobalSharingAsync(true);
             await page.ReloadAsync();
+            await fixture.AuthenticateAndNavigateAsync(page, fixture.BaseUrl + "/volumes");
             await WaitForWasmAsync(page,
                 $"() => [...document.querySelectorAll('td')].some(td => td.textContent === '{vol}')");
             Assert.True(await page.Locator("tr", new PageLocatorOptions { HasText = vol })
@@ -229,7 +233,7 @@ public class SharingSettingsBrowserTests(PlaywrightWebAppFixture fixture)
 
         // UI からログイン
         await LoginViaUiAsync(page, user, "password1234567");
-        await page.GotoAsync(fixture.BaseUrl + "/settings");
+        await fixture.NavigateInSameSessionAsync(page, fixture.BaseUrl + "/settings");
 
         var card = page.Locator(".card", new PageLocatorOptions { HasText = "E2EE 共有鍵（identity）管理" });
         await WaitForWasmAsync(page, "() => [...document.querySelectorAll('.card-header')].some(h => h.textContent.includes('E2EE 共有鍵（identity）管理'))");
@@ -299,7 +303,7 @@ public class SharingSettingsBrowserTests(PlaywrightWebAppFixture fixture)
         await using var context = await fixture.CreateAnonymousContextAsync();
         var page = await context.NewPageAsync();
         await LoginViaUiAsync(page, user, password);
-        await page.GotoAsync(fixture.BaseUrl + "/invite/" + id);
+        await fixture.NavigateInSameSessionAsync(page, fixture.BaseUrl + "/invite/" + id);
         await page.GetByRole(AriaRole.Button, new() { Name = "招待を受諾する" }).ClickAsync();
         await Assertions.Expect(page.GetByText("招待を受諾しました。")).ToBeVisibleAsync();
 

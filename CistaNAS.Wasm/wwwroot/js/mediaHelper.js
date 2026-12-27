@@ -3,6 +3,7 @@
 (() => {
     const previews = new WeakMap();
     const active = new Set();
+    let session = { version: 0, token: null };
 
     function abortError() { return new DOMException("Preview cancelled", "AbortError"); }
     function clearElement(element) {
@@ -13,6 +14,7 @@
     function stop(operation) {
         if (!operation || operation.controller.signal.aborted) return;
         operation.controller.abort();
+        operation.token = null;
         active.delete(operation);
         if (previews.get(operation.element) === operation) {
             previews.delete(operation.element);
@@ -21,11 +23,12 @@
         for (const url of operation.urls) URL.revokeObjectURL(url);
         operation.urls.clear();
     }
-    function begin(element) {
+    function begin(element, expectedVersion = session.version) {
+        if (expectedVersion !== session.version) throw abortError();
         stop(previews.get(element));
         const operation = {
             element, controller: new AbortController(), urls: new Set(),
-            token: sessionStorage.getItem("cista_jwt")
+            token: session.token, sessionVersion: session.version
         };
         previews.set(element, operation);
         active.add(operation);
@@ -34,7 +37,7 @@
     function ensureCurrent(operation) {
         if (operation.controller.signal.aborted || !operation.element.isConnected
             || previews.get(operation.element) !== operation
-            || sessionStorage.getItem("cista_jwt") !== operation.token) {
+            || session.version !== operation.sessionVersion || session.token !== operation.token) {
             stop(operation);
             throw abortError();
         }
@@ -135,6 +138,14 @@
     }).observe(document.documentElement, { childList: true, subtree: true });
 
     window.cistaMedia = {
+        setSession(version, token) {
+            if (!Number.isSafeInteger(version) || version < 0 || (token !== null && typeof token !== "string")) throw new Error("Invalid media session");
+            if (version < session.version) return;
+            if (version === session.version && token === session.token) return;
+            if (version === session.version) throw new Error("Media session generation reused");
+            session = { version, token };
+            for (const operation of active) { try { stop(operation); } catch { } }
+        },
         supportsE2eePreview(mimeType) { return streamingMimeType(mimeType) !== null; },
         revokeBlobUrl(url) { if (url?.startsWith("blob:")) URL.revokeObjectURL(url); },
         stop(elementId) {
@@ -153,10 +164,10 @@
             return apiBase + "/api/v1/stream/" + encodeURIComponent(volumeName) + "/"
                 + encodeURIComponent(fileName) + "?token=" + encodeURIComponent(data.token);
         },
-        async setStreamUrl(elementId, apiBase, volumeName, fileName) {
+        async setStreamUrl(elementId, apiBase, volumeName, fileName, sessionVersion) {
             const element = document.getElementById(elementId);
             if (!element) throw abortError();
-            const operation = begin(element);
+            const operation = begin(element, sessionVersion);
             try {
                 if (!operation.token) throw new Error("ログインしてください。");
                 const url = await this.getStreamUrl(apiBase, volumeName, fileName,
@@ -169,15 +180,15 @@
         async streamE2ee(element, mimeType, getNextChunk, onProgress) {
             return await stream(begin(element), mimeType, getNextChunk, onProgress);
         },
-        async streamClient(elementId, mimeType, reader) {
+        async streamClient(elementId, mimeType, reader, sessionVersion) {
             const element = document.getElementById(elementId);
             if (!element) throw abortError();
-            return await stream(begin(element), mimeType, () => reader.invokeMethodAsync("ReadNext"));
+            return await stream(begin(element, sessionVersion), mimeType, () => reader.invokeMethodAsync("ReadNext"));
         },
         async streamE2eeDirect(options) {
             const element = document.getElementById(options.elementId);
             if (!element) throw abortError();
-            const operation = begin(element);
+            const operation = begin(element, options.sessionVersion);
             let index = 0;
             let remaining = Number(options.expectedLength);
             const chunkSize = Number(options.chunkSize);

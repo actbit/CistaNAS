@@ -49,8 +49,8 @@ builder.Services.AddScoped<E2eeKeyResolverService>();
 
 var host = builder.Build();
 
-// 起動時に sessionStorage から JWT を復元
+// Discard legacy persisted tokens; a new page starts signed out.
 var auth = host.Services.GetRequiredService<WasmAuthStateProvider>();
-await auth.TryRestoreAsync();
+await auth.InitializeRamSessionAsync();
 
 await host.RunAsync();
