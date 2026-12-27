@@ -1033,14 +1033,14 @@ public sealed partial class V8SignedNamespaceRestoreTests
                         var runtimeListing = V8NamespaceProjection.Open(runtimeSnapshot, deployment, volume, 1, pin, enrollment.Card, group);
                         var runtimeEntry = Assert.Single(runtimeListing.Entries.Where(e => e.RelativePath == stockName));
                         var runtimeScope = Assert.IsType<V8PinnedReadScope>(runtimeEntry.FileScope); Assert.Equal(2, runtimeScope.ContentGeneration);
-                        var runtimeDescriptor = Assert.IsType<V8FileDescriptor>(await new V8FileDescriptorStore(runtimeDb)
-                            .ReadCommittedOwnAsync(runtimeScope.File, owner, 2));
-                        var runtimeManifest = runtimeDescriptor.Manifest!;
+                        // The ordinary streamed G2 stores a sequential marker, not a legacy inline manifest.
+                        var runtimeDescriptor = Assert.IsType<V8SequentialCommitIntent>(await new V8SequentialCommittedReadService(runtimeDb)
+                            .DescribeNamedOwnForAccountAsync(runtimeScope, owner, stop));
                         var runtimeLayout = V8ReadManifestCommitment.OpenVerifiedLayout(runtimeScope, runtimeEntry.VerifiedMetadata!, runtimeDescriptor.Dek,
-                            group, runtimeManifest.Chunks.Select(c => new V8PinnedChunkMetadata(c.Ordinal, 0, Convert.ToHexString(c.Sha256))).ToArray());
+                            group, runtimeDescriptor.Objects.Select(c => new V8PinnedChunkMetadata(c.Ordinal, 0, c.CiphertextSha256)).ToArray());
                         using (var runtimeReader = V8PinnedFileReader.Open(runtimeScope, runtimeLayout, group, async (request, dst, ct) =>
                         {
-                            byte[] body = Assert.IsType<byte[]>(await runtimeObjects.ReadAsync(runtimeManifest.Key(runtimeScope.File, request.Ordinal), ct));
+                            byte[] body = Assert.IsType<byte[]>(await runtimeObjects.ReadAsync(V8SequentialStagingService.ObjectKey(runtimeDescriptor.Reservation, request.Ordinal), ct));
                             body.AsSpan().CopyTo(dst.Span); return new(request, body.Length);
                         }, stop))
                             Assert.Equal(stockG2, await ReadAllAsync(runtimeReader, stop));
