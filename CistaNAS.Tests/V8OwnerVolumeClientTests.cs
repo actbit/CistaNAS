@@ -64,6 +64,40 @@ public sealed class V8OwnerVolumeClientTests
     }
 
     [Fact]
+    public async Task FirstOwnerCommissionDraftRemainsInMemoryBoundedAndBoundToLogin()
+    {
+        static Task<HttpResponseMessage> NoOwnerRequest(HttpRequestMessage _, CancellationToken __) =>
+            throw new InvalidOperationException("Preparing a signed draft must not call an owner endpoint.");
+        using var client = NewClient(new Handler(NoOwnerRequest, firstCommissioning: true));
+        var session = client.BindOwnerVolumes((await client.GetOwnAsync())!, Deployment, Pin);
+        var draft = client.PrepareSignedOwnerVolume(session, Volume,
+            "separate first-owner volume phrase"u8, "synthetic enrollment phrase"u8);
+        using var content = draft.CreateContent();
+        byte[] body = await content.ReadAsByteArrayAsync();
+        Assert.InRange(body.Length, 1, 8192);
+        string json = System.Text.Encoding.UTF8.GetString(body);
+        Assert.DoesNotContain("separate first-owner volume phrase", json);
+        Assert.DoesNotContain("synthetic enrollment phrase", json);
+        using var document = JsonDocument.Parse(body);
+        Assert.Equal(new[] { "passwordWrap", "proof" }.Order(), document.RootElement.EnumerateObject().Select(p => p.Name).Order());
+        var strict = new JsonSerializerOptions(JsonSerializerDefaults.Web)
+        {
+            UnmappedMemberHandling = System.Text.Json.Serialization.JsonUnmappedMemberHandling.Disallow,
+            AllowDuplicateProperties = false, MaxDepth = 8,
+            PropertyNameCaseInsensitive = false
+        };
+        var signed = Assert.IsType<V8SignedOwnerVolumeBootstrap>(JsonSerializer.Deserialize<V8SignedOwnerVolumeBootstrap>(body, strict));
+        Assert.True(V8OwnerVolumeCreationVerification.Verify(signed, Expected, Pin, Identity.Value.Card));
+        using var key = V8OwnerPasswordBootstrap.Open(Expected, signed.PasswordWrap, "separate first-owner volume phrase"u8);
+        Assert.Equal(32, key.Borrow().Length);
+        using var other = NewClient(new Handler(NoOwnerRequest, firstCommissioning: true));
+        var otherSession = other.BindOwnerVolumes((await other.GetOwnAsync())!, Deployment, Pin);
+        Assert.Throws<ArgumentException>(() => other.PrepareSignedOwnerVolume(session, Volume,
+            "separate first-owner volume phrase"u8, "synthetic enrollment phrase"u8));
+        await Assert.ThrowsAsync<ArgumentException>(() => other.CreateSignedOwnerVolumeAsync(otherSession, draft));
+    }
+
+    [Fact]
     public async Task BindingRequiresExpectedIdentityAndDoesNotTransferAcrossLogin()
     {
         using var client = NewClient(new Handler((_, _) => throw new InvalidOperationException("Unexpected owner request.")));
@@ -134,11 +168,20 @@ public sealed class V8OwnerVolumeClientTests
         => new(Origin, "synthetic-owner-bearer", handler);
     private static HttpResponseMessage Json(object value) => new(HttpStatusCode.OK) { Content = JsonContent.Create(value) };
 
-    private sealed class Handler(Func<HttpRequestMessage, CancellationToken, Task<HttpResponseMessage>> ownerReply) : HttpMessageHandler
+    private sealed class Handler(Func<HttpRequestMessage, CancellationToken, Task<HttpResponseMessage>> ownerReply,
+        bool firstCommissioning = false) : HttpMessageHandler
     {
         protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
-            => request.RequestUri!.AbsolutePath == "/api/v8/signing-identity"
-                ? Task.FromResult(Json(new { deploymentId = Deployment, userId = Owner, enrollment = Identity.Value }))
-                : ownerReply(request, ct);
+        {
+            if (request.RequestUri!.AbsolutePath != "/api/v8/signing-identity")
+                return ownerReply(request, ct);
+            var response = Json(new { deploymentId = Deployment, userId = Owner, enrollment = Identity.Value });
+            if (firstCommissioning)
+            {
+                response.Headers.CacheControl = new System.Net.Http.Headers.CacheControlHeaderValue { NoStore = true };
+                response.Headers.Add("X-CistaNAS-V8-Owner-Mode", "verified-first-owner-commission-v1");
+            }
+            return Task.FromResult(response);
+        }
     }
 }

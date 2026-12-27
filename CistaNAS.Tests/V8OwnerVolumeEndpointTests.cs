@@ -47,7 +47,11 @@ public sealed partial class V8OwnerVolumeEndpointTests
     public Task NativeWindowsVaultSynchronizesWithMobileCoreOverHttps() =>
         VerifyConfiguredVaultAsync(featureEnabled: true, nativeDesktop: true);
 
-    private async Task VerifyConfiguredVaultAsync(bool featureEnabled, bool nativeDesktop)
+    [V8VaultNativeDesktopFact]
+    public Task NativeWindowsReceiverQrAndVaultAcrossLogins() =>
+        VerifyConfiguredVaultAsync(featureEnabled: true, nativeDesktop: false, nativeReceiverControls: true);
+
+    private async Task VerifyConfiguredVaultAsync(bool featureEnabled, bool nativeDesktop, bool nativeReceiverControls = false)
     {
         using var cert = CreateLocalCertificate();
         var root = Directory.CreateTempSubdirectory("cista-v8-vault-consent-");
@@ -326,13 +330,28 @@ public sealed partial class V8OwnerVolumeEndpointTests
                     using var workspace = new V8ReceiverSlotWorkspace(secondWire, receiver, deployment,
                         new V8SlotSignerPin(ownerId, enrollment.Card.Fingerprint), lifetime.Token);
                     Assert.Empty((await workspace.ListAsync())!.Slots);
-                    var draft = await workspace.PrepareCreateWithVaultAsync([allowed], 1, slotSecret, vaultPassphrase);
-                    Assert.Empty((await workspace.ListAsync())!.Slots); // Preparing the signed draft has no side effects.
-                    Assert.Equal(V8ReceiverSlotCreation.Created, await workspace.SubmitAsync(draft));
-                    var readback = Assert.IsType<V8ReceiverSlotRegistration>(await workspace.ReadAsync(draft.SlotId));
+                    Guid createdSlot;
+                    if (nativeReceiverControls)
+                    {
+                        await NativeV8ReceiverControlsFixtureApp.RunAsync(
+                            new CistaNAS.Client.ViewModels.DesktopV8ReceiverSession(secondWire, receiver, lifetime.Token),
+                            otherEnrollment.Card, System.Text.Encoding.UTF8.GetString(slotSecret), manualPass);
+                        createdSlot = Assert.Single((await workspace.ListAsync())!.Slots).SlotId;
+                    }
+                    else
+                    {
+                        var draft = await workspace.PrepareCreateWithVaultAsync([allowed], 1, slotSecret, vaultPassphrase);
+                        Assert.Empty((await workspace.ListAsync())!.Slots); // Preparing the signed draft has no side effects.
+                        Assert.Equal(V8ReceiverSlotCreation.Created, await workspace.SubmitAsync(draft));
+                        createdSlot = draft.SlotId;
+                    }
+                    var readback = Assert.IsType<V8ReceiverSlotRegistration>(await workspace.ReadAsync(createdSlot));
                     Assert.Equal(ownerId, readback.Policy.RecipientId);
                     Assert.Equal(otherId, Assert.Single(readback.Policy.Owners).UserId);
-                    Assert.Equal(draft.SlotId, Assert.Single((await workspace.ListAsync())!.Slots).SlotId);
+                    Assert.Equal(1, readback.Policy.MaxVolumes);
+                    Assert.Equal(createdSlot, Assert.Single((await workspace.ListAsync())!.Slots).SlotId);
+                    if (nativeReceiverControls)
+                        Console.WriteLine("V8_NATIVE_RECEIVER_QR_HTTPS_SIGNED_SLOT_READBACK");
                 }
                 finally
                 {
