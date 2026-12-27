@@ -1,5 +1,5 @@
 #!/bin/sh
-# Header-only qualification on a disposable Mac build runner. Never install the
+# Header and link qualification on a disposable Mac build runner. Never install the
 # package, load a driver, register FSKit, modify trust or mount a user volume.
 set -eu
 test "$(uname -s)" = Darwin
@@ -53,8 +53,27 @@ xcrun clang -std=c11 -D_DARWIN_C_SOURCE -Wall -Wextra -Werror \
 cat "$work/abi-result"
 grep -Fx 'V8_MACFUSE54_HEADER_ABI_PASS OPEN STAT DIRECT_IO WRITE_1_14 NO_NATIVE_MOUNT' "$work/abi-result"
 # Compile the real callback table and session boundary against the same verified
-# header. Do not link or load the vendor library, or claim a mounted driver.
+# header, then link against the exact extracted vendor library. Do not load
+# the library, install a driver or claim a mounted volume.
 xcrun clang -std=c11 -D_DARWIN_C_SOURCE -Wall -Wextra -Werror \
     -isystem "$headers" -c "$src/v8_macfuse54_bridge.c" -o "$work/native-bridge.o"
 test -s "$work/native-bridge.o"
 printf '%s\n' 'V8_MACFUSE54_NATIVE_CALLBACK_TABLE_COMPILED NO_NATIVE_MOUNT'
+
+# Only the actual library file from the verified package, not a host library
+# selected by the search path or a symlink to an unknown runtime.
+find "$work/expanded" -type f -name 'libfuse3*.dylib' > "$work/libraries"
+if [ "$(wc -l < "$work/libraries" | tr -d ' ')" != 1 ]; then
+    echo "Unexpected vendor libfuse3 location:"
+    cat "$work/libraries"
+    exit 1
+fi
+library="$(cat "$work/libraries")"
+xcrun clang -dynamiclib -Wl,-undefined,error "$work/native-bridge.o" "$library" -o "$work/libcistanas-mac54.dylib"
+test -s "$work/libcistanas-mac54.dylib"
+xcrun otool -L "$work/libcistanas-mac54.dylib"
+xcrun nm -gU "$work/libcistanas-mac54.dylib" > "$work/exports"
+for symbol in create run stop free; do
+    grep -E " _cistanas_mac54_${symbol}\$" "$work/exports"
+done
+printf '%s\n' 'V8_MACFUSE54_NATIVE_CALLBACK_TABLE_LINKED NO_NATIVE_MOUNT'

@@ -7,6 +7,10 @@
 #error This ABI is for Darwin only
 #endif
 #define FUSE_USE_VERSION 31
+/* macFUSE documents the standard libfuse API as an explicit build-time
+ * choice. Use it consistently in both qualification and the callback table;
+ * no casts between Darwin-extension and standard callback signatures. */
+#define FUSE_DARWIN_ENABLE_EXTENSIONS 0
 #include <fuse.h>
 #include <errno.h>
 #include <fcntl.h>
