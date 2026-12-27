@@ -209,6 +209,7 @@ internal static class V8PostgreSqlWriterAdmission
             && v.VolumeId == c.Expected.VolumeId && v.KeyEpoch == c.Expected.KeyEpoch && v.CatalogRevision == c.Expected.CatalogRevision
             && v.OwnerId == c.IndependentlyPinnedOwner.UserId && v.ProtocolVersion == 8 && !v.IsRetired)))
             throw new InvalidDataException("The cuts do not exactly cover all active PostgreSQL V8 authorities.");
+        _ = await V8StoppedControlPlaneVerifier.VerifyAsync(db, cuts, budget.PerVerificationTimeout, ct);
         var reports = new List<V8QuiescedLocalPair.VolumeReport>();
         long bytes = 0;
         foreach (var cut in cuts)

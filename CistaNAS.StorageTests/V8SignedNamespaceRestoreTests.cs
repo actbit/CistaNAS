@@ -576,6 +576,11 @@ public sealed partial class V8SignedNamespaceRestoreTests
             var otherFile = new V8FileDekContext(deployment, otherVolume, Guid.NewGuid(), 1);
             byte[] otherBytes = Enumerable.Range(0, 8193).Select(i => (byte)(i * 43 + 13)).ToArray();
             byte[] otherGroup = RandomNumberGenerator.GetBytes(32);
+            byte[] recipientSecret = "synthetic fixture recipient communication"u8.ToArray();
+            byte[] slotSecret = "synthetic fixture recipient slot"u8.ToArray();
+            const string recipient = "qa-snapshot-recipient";
+            Guid slotId = Guid.NewGuid();
+            V8IdentityEnrollment? recipientEnrollment = null;
             try
             {
                 await using (var source = Open("src"))
@@ -590,6 +595,35 @@ public sealed partial class V8SignedNamespaceRestoreTests
                     Assert.Equal(V8BootstrapResult.Created,
                         await new V8VolumeBootstrap(source).CreateAsync(deployment, owner, otherVolume, wrap));
                     await CommitAsync(source, otherFile, 0, otherBytes, "other-volume.bin", volumeGroup: otherGroup);
+                    if (seaweed)
+                    {
+                        var account = new ApplicationUser { Id = recipient, UserName = recipient, NormalizedUserName = recipient.ToUpperInvariant(),
+                            SecurityStamp = Guid.NewGuid().ToString("N") };
+                        account.PasswordHash = new Argon2PasswordHasher(Options.Create(new CistaNasOptions())).HashPassword(account, "synthetic-PG-recipient9!");
+                        source.Users.Add(account); await source.SaveChangesAsync();
+                        var identities = new V8SigningIdentityRegistry(source);
+                        recipientEnrollment = V8CommunicationIdentity.CreateEnrollment(recipientSecret, V8CommunicationIdentity.CreateSalt(), 1, deployment, recipient);
+                        Assert.Equal(V8EnrollmentResult.Created, await identities.RegisterOwnAsync(deployment, recipient, recipientEnrollment, default));
+                        byte[] salt = RandomNumberGenerator.GetBytes(V8SlotIdentity.SaltSize);
+                        byte[] slotPublic = V8SlotIdentity.DerivePublicKey(slotSecret, salt, 1, slotId, recipient);
+                        var policy = new V8SlotPolicy(deployment, slotId, recipient, SHA256.HashData(slotPublic), salt, 1, 2, 1, [pin]);
+                        var recipientPin = new V8SlotSignerPin(recipient, recipientEnrollment.Card.Fingerprint);
+                        var signedPolicy = V8CommunicationIdentity.SignPolicy(recipientSecret, recipientEnrollment.Salt, 1, deployment, recipientPin, policy);
+                        var slots = new V8VolumeSlotRegistry(source);
+                        Assert.True(await slots.DefineAsync(recipient, deployment, policy, signedPolicy.Signature,
+                            recipientPin, recipientEnrollment.Card.SigningPublicKey, slotPublic, signedPolicy.UserSet));
+                        var service = new V8SignedAttachmentService(identities, slots);
+                        foreach (var (id, key) in new[] { (volume, group), (otherVolume, otherGroup) })
+                        {
+                            var scope = new V8SlotGroupKeyScope(deployment, slotId, id, owner, 1, 1, V8SlotSignatures.GetPolicyDigest(policy));
+                            var attachment = V8SlotGroupKeyEnvelope.WrapForOwner(key, scope, policy, signedPolicy.Signature,
+                                recipientPin, recipientEnrollment.Card.SigningPublicKey, slotPublic);
+                            var signed = new V8SignedOwnerAttachment(attachment, V8CommunicationIdentity.SignAttachment(
+                                phrase, enrollment.Salt, 1, deployment, pin, attachment));
+                            Assert.Equal(V8AttachResult.Added, await service.AttachAsync(deployment, owner, id, slotId, signed));
+                        }
+                        Assert.True(await slots.RevokeOwnAttachmentAsync(deployment, recipient, slotId, otherVolume));
+                    }
                 }
                 // No active writer/provider or host exists. One actual database
                 // cut must name both independently pinned volume authorities.
@@ -743,6 +777,43 @@ public sealed partial class V8SignedNamespaceRestoreTests
                         Assert.Equal(capture.Verified, recovery);
                         Assert.Equal(5, (await srcObjects.ListAsync(null)).Count);
                         Assert.Equal(sourceLogical, await V8PostgreSqlLogicalCut.ComputeAsync(recoveredDb));
+                        var verifiedControls = new V8StoppedControlPlaneVerifier.Report(2, 1, 1, 1);
+                        Assert.Equal(verifiedControls, await V8StoppedControlPlaneVerifier.VerifyAsync(recoveredDb, [first, second], TimeSpan.FromMinutes(1)));
+                        await using (var controlSource = Open("src"))
+                            Assert.Equal(verifiedControls, await V8StoppedControlPlaneVerifier.VerifyAsync(controlSource, [first, second], TimeSpan.FromMinutes(1)));
+                        var receiverCard = Assert.IsType<V8IdentityEnrollment>(recipientEnrollment).Card;
+                        var restoredSlot = Assert.IsType<V8ReceiverSlotRegistration>(await new V8VolumeSlotRegistry(recoveredDb)
+                            .ReadOwnAsync(recipient, deployment, slotId, default));
+                        var restoredEnvelope = Assert.IsType<V8SignedOwnerAttachment>(JsonSerializer.Deserialize<V8SignedOwnerAttachment>(
+                            Assert.IsType<byte[]>(await new V8VolumeSlotRegistry(recoveredDb).ReadEnvelopeAsync(deployment, recipient, slotId, volume, 1))));
+                        var restoredScope = new V8SlotGroupKeyScope(deployment, slotId, volume, owner, 1, 1, V8SlotSignatures.GetPolicyDigest(restoredSlot.Policy));
+                        byte[] receivedGroup = V8SlotGroupKeyEnvelope.OpenForRecipient(slotSecret, restoredScope, restoredSlot.Policy,
+                            restoredSlot.PolicySignature, new(recipient, receiverCard.Fingerprint), receiverCard.SigningPublicKey,
+                            restoredSlot.SlotEncryptionPublicKey, restoredEnvelope.Attachment, restoredEnvelope.Signature, enrollment.Card.SigningPublicKey);
+                        try { Assert.Equal(group, receivedGroup); } finally { CryptographicOperations.ZeroMemory(receivedGroup); }
+                        Assert.Null(await new V8VolumeSlotRegistry(recoveredDb).ReadEnvelopeAsync(deployment, recipient, slotId, otherVolume, 1));
+                        await using (var controlDump = File.OpenRead(publishedDump))
+                        await using (var tampered = await RestoreMulti(controlDump, "control_tampered", default))
+                        {
+                            var allowed = await tampered.Set<V8SlotAllowedOwner>().SingleAsync();
+                            byte[] originalSignature = allowed.EntrySignature.ToArray();
+                            allowed.EntrySignature = originalSignature.ToArray(); allowed.EntrySignature[0] ^= 1;
+                            await tampered.SaveChangesAsync();
+                            await Assert.ThrowsAsync<InvalidDataException>(() => V8StoppedControlPlaneVerifier.VerifyAsync(tampered, [first, second], TimeSpan.FromMinutes(1)));
+                            allowed.EntrySignature = originalSignature; await tampered.SaveChangesAsync();
+                            var attached = await tampered.Set<V8SlotVolume>().SingleAsync(v => !v.IsRevoked);
+                            byte[] originalEnvelope = attached.SignedEnvelope!.ToArray();
+                            var altered = JsonSerializer.Deserialize<V8SignedOwnerAttachment>(originalEnvelope)!;
+                            altered.Signature[0] ^= 1; attached.SignedEnvelope = JsonSerializer.SerializeToUtf8Bytes(altered);
+                            await tampered.SaveChangesAsync();
+                            await Assert.ThrowsAsync<InvalidDataException>(() => V8StoppedControlPlaneVerifier.VerifyAsync(tampered, [first, second], TimeSpan.FromMinutes(1)));
+                            attached.SignedEnvelope = originalEnvelope; await tampered.SaveChangesAsync();
+                            var quota = await tampered.V8VolumeSlots.SingleAsync(); quota.VolumeCount++;
+                            await tampered.SaveChangesAsync();
+                            await Assert.ThrowsAsync<InvalidDataException>(() => V8StoppedControlPlaneVerifier.VerifyAsync(tampered, [first, second], TimeSpan.FromMinutes(1)));
+                        }
+                        Assert.Equal(verifiedControls, await V8StoppedControlPlaneVerifier.VerifyAsync(recoveredDb, [first, second], TimeSpan.FromMinutes(1)));
+                        Console.WriteLine("V8_PG_CONTROL_PLANE SIGNED_ID_SLOT_ATTACHMENT REVOKED_TOMBSTONE INDEPENDENT_KEY_EQUAL ROSTER_ATTACHMENT_QUOTA_REFUSED");
                         await using (var quarantine = Open("multi_verified"))
                         {
                             Assert.Equal(sourceLogical, await V8PostgreSqlLogicalCut.ComputeAsync(quarantine));
@@ -1201,7 +1272,7 @@ public sealed partial class V8SignedNamespaceRestoreTests
                 await VerifyLargeBudgetAsync(otherVolume, otherGroup);
 
             }
-            finally { CryptographicOperations.ZeroMemory(otherGroup); }
+            finally { CryptographicOperations.ZeroMemory(otherGroup); CryptographicOperations.ZeroMemory(recipientSecret); CryptographicOperations.ZeroMemory(slotSecret); }
         }
 
         async Task VerifyLargeBudgetAsync(Guid otherVolume, byte[] otherGroup)
