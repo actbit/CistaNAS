@@ -2,6 +2,7 @@ using System.Text.Json;
 using System.Security.Cryptography;
 using CistaNAS.Shared.Crypto;
 using CistaNAS.Shared.Crypto.V8;
+using CistaNAS.Client.Api;
 using System.Text;
 using Microsoft.JSInterop;
 using Microsoft.AspNetCore.Components;
@@ -80,6 +81,41 @@ public sealed class E2eeInterop(IJSRuntime js) : IAsyncDisposable
         {
             CryptographicOperations.ZeroMemory(password);
             if (key is not null) CryptographicOperations.ZeroMemory(key);
+        }
+    }
+
+    internal async Task<byte[]> OpenV8ReceivedGroupKeyAsync(CistaNasV8SigningIdentityClient client,
+        V8ReceiverSlotsSession login, CistaNasV8SigningIdentityClient.V8ReceivedKey received,
+        ReadOnlyMemory<byte> slotPassphraseUtf8, CancellationToken ct)
+    {
+        if (!ReferenceEquals(received.Login, login) || slotPassphraseUtf8.Length is < 1 or > 1024)
+            throw new CryptographicException("Invalid V8 recipient slot passphrase or login.");
+        var policy = received.Slot.Policy; // attachment verified by the shared client
+        if (policy.DerivationVersion != V8SlotIdentity.DerivationVersion || policy.DerivationSalt.Length != V8SlotIdentity.SaltSize)
+            throw new CryptographicException("Unsupported V8 slot derivation.");
+        byte[] password = slotPassphraseUtf8.ToArray();
+        byte[]? baseKey = null;
+        byte[]? group = null;
+        try
+        {
+            _ = new UTF8Encoding(false, true).GetCharCount(password);
+            ct.ThrowIfCancellationRequested();
+            var mod = await GetModule();
+            ct.ThrowIfCancellationRequested();
+            baseKey = await mod.InvokeAsync<byte[]>("deriveV8SlotArgonBase", ct, password,
+                Convert.ToBase64String(policy.DerivationSalt), policy.DerivationVersion);
+            ct.ThrowIfCancellationRequested();
+            group = client.OpenReceivedKeyFromArgonBase(login, received, baseKey);
+            ct.ThrowIfCancellationRequested();
+            byte[] result = group;
+            group = null;
+            return result;
+        }
+        finally
+        {
+            CryptographicOperations.ZeroMemory(password);
+            if (baseKey is not null) CryptographicOperations.ZeroMemory(baseKey);
+            if (group is not null) CryptographicOperations.ZeroMemory(group);
         }
     }
 

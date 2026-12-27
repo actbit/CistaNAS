@@ -1,5 +1,6 @@
 using System.Security.Cryptography;
 using System.Text;
+using System.Text.Json;
 using Microsoft.Playwright;
 using Xunit;
 
@@ -136,6 +137,57 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
         await page.GetByRole(AriaRole.Button, new() { Name = "ログアウト", Exact = true }).ClickAsync();
         await page.Locator("#v8-owner-preview-text").WaitForAsync(new() { State = WaitForSelectorState.Detached });
         Assert.Equal(0, await page.Locator("#v8-owner-namespace").CountAsync());
+
+        // Independent receiver account and slot password through ordinary
+        // login. No imported token or browser storage key, real stock routes.
+        await page.GetByRole(AriaRole.Link, new() { Name = "ログイン", Exact = true }).First.ClickAsync();
+        await page.WaitForURLAsync("**/login");
+        await page.Locator("form input").Nth(0).FillAsync(fixture.ReceiverName);
+        await page.Locator("form input").Nth(0).PressAsync("Tab");
+        await page.Locator("form input[type=password]").FillAsync(fixture.LoginPassword);
+        await page.Locator("form input[type=password]").PressAsync("Tab");
+        await page.GetByRole(AriaRole.Button, new() { Name = "ログイン", Exact = true }).ClickAsync();
+        await page.WaitForURLAsync("**/v8-owner");
+        await page.GetByRole(AriaRole.Link, new() { Name = "V8 受領ボリューム", Exact = true }).ClickAsync();
+        await page.WaitForURLAsync("**/v8-received");
+        await Fill("#v8-received-deployment", fixture.Deployment.ToString("D"));
+        await Fill("#v8-received-self-id", fixture.ReceiverPin.UserId);
+        await Fill("#v8-received-self-pin", fixture.ReceiverPin.Fingerprint);
+        await page.Locator("#v8-received-connect").ClickAsync();
+        await page.Locator("#v8-received-self-confirmed").WaitForAsync(new() { Timeout = 60000 });
+        await page.GetByRole(AriaRole.Button, new() { Name = fixture.SlotId.ToString("D"), Exact = true }).ClickAsync();
+        await page.Locator("#v8-received-volumes").GetByRole(AriaRole.Button, new() { Name = fixture.Volume.ToString("D"), Exact = true }).ClickAsync();
+        await Fill("#v8-received-owner-card", JsonSerializer.Serialize(fixture.OwnerCard, new JsonSerializerOptions(JsonSerializerDefaults.Web)));
+        await Fill("#v8-received-owner-id", fixture.OwnerPin.UserId);
+        await Fill("#v8-received-owner-pin", new string('0', 64));
+        string slotPass = Encoding.UTF8.GetString(fixture.SlotPassword);
+        await Fill("#v8-received-slot-password", slotPass);
+        await page.Locator("#v8-received-unlock").ClickAsync();
+        await page.Locator("#v8-received-error").WaitForAsync(new() { Timeout = 60000 });
+        Assert.Equal(0, await page.Locator("#v8-received-namespace").CountAsync());
+        await Fill("#v8-received-owner-pin", fixture.OwnerPin.Fingerprint);
+        await Fill("#v8-received-slot-password", slotPass + "-wrong");
+        await page.Locator("#v8-received-unlock").ClickAsync();
+        await page.Locator("#v8-received-error").WaitForAsync(new() { Timeout = 60000 });
+        Assert.Equal(0, await page.Locator("#v8-received-namespace").CountAsync());
+        await Fill("#v8-received-slot-password", slotPass);
+        await page.Locator("#v8-received-unlock").ClickAsync();
+        await page.Locator("#v8-received-namespace").GetByRole(AriaRole.Button, new() { Name = "ファイル: " + fixture.Name, Exact = true })
+            .WaitForAsync(new() { Timeout = 60000 });
+        await page.GetByRole(AriaRole.Button, new() { Name = "ファイル: " + fixture.Name, Exact = true }).ClickAsync();
+        await Fill("#v8-received-slot-password", slotPass);
+        await page.Locator("#v8-received-preview").ClickAsync();
+        await page.Locator("#v8-received-preview-text").WaitForAsync(new() { Timeout = 60000 });
+        byte[] received = Encoding.UTF8.GetBytes(await page.Locator("#v8-received-preview-text").TextContentAsync() ?? throw new InvalidDataException());
+        try
+        {
+            Assert.Equal(fixture.Oracle, received);
+            Console.WriteLine($"V8_NORMAL_BROWSER_RECEIVED_STOCK_TEXT_SHA {Convert.ToHexString(SHA256.HashData(received))} PHASE={fixture.Phase} BYTES={received.Length} WRONG_PIN_SLOT_REFUSED");
+        }
+        finally { CryptographicOperations.ZeroMemory(received); }
+        await page.GetByRole(AriaRole.Button, new() { Name = "ログアウト", Exact = true }).ClickAsync();
+        await page.Locator("#v8-received-preview-text").WaitForAsync(new() { State = WaitForSelectorState.Detached });
+        Assert.Equal(0, await page.Locator("#v8-received-namespace").CountAsync());
         fixture.Stop.ThrowIfCancellationRequested();
     }
 }

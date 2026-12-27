@@ -185,6 +185,22 @@ export async function openV8OwnerGroupKey(binding, saltBase64, nonceBase64, ciph
     }
 }
 
+// Slot derivation v1 uses raw Argon2id (not the owner-wrap PBKDF2
+// composition). The shared V8 managed core performs the context-bound HKDF,
+// deterministic KEM generation and re-verifies the signed slot/attachment.
+export async function deriveV8SlotArgonBase(passwordBytes, saltBase64, version) {
+    try {
+        if (version !== 1 || !(passwordBytes instanceof Uint8Array)
+            || passwordBytes.length < 1 || passwordBytes.length > 1024)
+            throw new Error("Invalid V8 slot derivation parameters.");
+        const salt = uint8FromBase64(saltBase64);
+        if (salt.length !== 32) throw new Error("Invalid V8 slot salt.");
+        return await argon2idBits(passwordBytes, salt, 4, 65536, 4);
+    } finally {
+        if (passwordBytes instanceof Uint8Array) passwordBytes.fill(0);
+    }
+}
+
 export async function generateMasterKey() {
     const key = await crypto.subtle.generateKey(
         { name: "AES-GCM", length: 256 }, true, ["encrypt", "decrypt"]);

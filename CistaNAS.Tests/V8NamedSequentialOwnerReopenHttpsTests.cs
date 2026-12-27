@@ -219,7 +219,9 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
     private sealed record NormalMobileStreamResult(string Name, V8PinnedReadScope Scope, byte[] Oracle);
     private sealed record NormalBrowserCase(Uri Origin, string UserName, string LoginPassword,
         Guid Deployment, Guid Volume, V8SlotSignerPin OwnerPin, byte[] VolumePassword,
-        string Name, byte[] Oracle, string ImageName, byte[] ImageOracle, int Phase, CancellationToken Stop);
+        string Name, byte[] Oracle, string ImageName, byte[] ImageOracle,
+        string ReceiverName, V8SlotSignerPin ReceiverPin, Guid SlotId, byte[] SlotPassword, V8ContactIdentityCard OwnerCard,
+        int Phase, CancellationToken Stop);
 
     private async Task VerifyAsync(bool second, bool drainPublication = false, bool third = false, bool standaloneCli = false, bool randomSecond = false, bool deltaSecond = false, bool deltaAppend = false, bool deltaRename = false, bool deltaUnlink = false, bool largeSequential = false, bool largeDifferential = false, bool largeOverlay = false, bool expandedChanged = false, bool multiDifferential = false, bool bootstrapMulti = false, bool nestedHierarchy = false, bool hierarchyMoves = false, bool abandonedSequential = false, bool hierarchyUnlinks = false, bool hierarchyDirectories = false, bool hierarchyReplace = false, bool initialStream = false, bool initialContinuation = false, bool initialDelta = false, bool multiInitial = false, bool initialOverlay = false, bool initialSameMount = false, bool initialCloseOnly = false, bool initialMultiOverlay = false, bool resolvedStreams = false, bool normalReadProgram = false, bool localWriterClaim = false, bool normalLocalWriterProgram = false, bool normalResolvedWire = false, bool normalHttpsWriterProgram = false, Func<NormalGuiMountCase, Task>? normalGui = null, Func<NormalMobileStreamCase, Task<NormalMobileStreamResult>>? normalMobile = null, bool normalExpandedCapacity = false, Func<NormalBrowserCase, Task>? normalBrowser = null)
     {
@@ -2717,7 +2719,8 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                         {
                             Assert.True(normalHttpsWriterProgram);
                             await normalBrowser(new(origin, owner, fixturePassword, deployment, volume, ownerPin, volumePass,
-                                destinationName, replacementOracle, browserImageName, browserImage, phase, deadline.Token));
+                                destinationName, replacementOracle, browserImageName, browserImage,
+                                receiver, recipientPin, slot, slotPass, ownerEnrollment.Card, phase, deadline.Token));
                         }
                         // SIGTERM to only the fixture-owned child requests graceful host stop and durable release.
                         using var terminate = System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo("kill")
@@ -3068,7 +3071,8 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
                         finally { CryptographicOperations.ZeroMemory(group); }
                         if (normalBrowser is not null && replacement is { } browserSaved)
                             await normalBrowser(new(origin, owner, fixturePassword, deployment, volume, ownerPin, volumePass,
-                                browserSaved.Destination, browserSaved.Oracle, browserImageName, browserImage, 2, deadline.Token));
+                                browserSaved.Destination, browserSaved.Oracle, browserImageName, browserImage,
+                                receiver, recipientPin, slot, slotPass, ownerEnrollment.Card, 2, deadline.Token));
                     }
                     finally
                     {

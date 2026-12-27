@@ -20,7 +20,7 @@ internal static class V8NormalBrowserHosting
             ctx.Response.Headers["X-CistaNAS-V8-Browser-Profile"] = "prepared-normal-v1";
             return Results.NoContent();
         });
-        foreach (string page in new[] { "/", "/login", "/volumes", "/v8-owner" })
+        foreach (string page in new[] { "/", "/login", "/volumes", "/v8-owner", "/v8-received" })
             app.MapMethods(page, [HttpMethods.Get, HttpMethods.Head], (HttpContext ctx) =>
             {
                 var index = app.Environment.WebRootFileProvider.GetFileInfo("index.html");
