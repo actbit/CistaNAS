@@ -1,4 +1,5 @@
 using System.Net;
+using CistaNAS.Shared.Crypto;
 using CistaNAS.Shared.Crypto.V8;
 using CistaNAS.Web.Configuration;
 using CistaNAS.Web.Identity;
@@ -13,20 +14,15 @@ namespace CistaNAS.Web.Services.V8;
 /// reverse proxy forwarding, or implicit recovery.</summary>
 internal sealed class V8NormalLocalWriteServing(V8LocalWriterAdmission.Claim claim,
     V8QuiescedLocalPair.VolumeCut[] pins, V8PairVerificationBudget budget, IPAddress address, int port,
-    bool normalHttps, string[] allowedHosts, string certificatePath, string? certificatePassword, LocalStorageProvider storage)
+    bool normalHttps, string[] allowedHosts, string certificatePath, string? certificatePassword, LocalStorageProvider storage,
+    V8NormalWriterAdmissionLimits admissionLimits)
 {
     internal const string OwnerMode = "verified-normal-local-writer-v1";
-    // Explicit bounded reservations for the admitted writer only. A retained
-    // completed draft is still charged; no automatic deletion or quota credit.
-    internal const int RetainedInitialRootLimit = 4;
-    internal static V8SequentialWriteLimits SequentialLimits { get; } = new(
-        V8SequentialSavePreparation.MaxPlainLength,
-        RetainedInitialRootLimit * V8SequentialStagingService.MaxReservedBytesPerVolume,
-        maxStreamedInitialRoots: RetainedInitialRootLimit);
-    internal static V8InitialOverlayWriteLimits InitialOverlayLimits { get; } = new(
-        V8SequentialSavePreparation.MaxPlainLength, 16,
-        RetainedInitialRootLimit * V8InitialOverlayWriteLimits.Charge(V8SequentialSavePreparation.MaxPlainLength, 16),
-        maxDrafts: RetainedInitialRootLimit);
+    // The default is retained for existing isolated tests and older profiles.
+    private static V8NormalWriterAdmissionLimits DefaultLimits { get; } = V8NormalWriterAdmissionLimits.Default;
+    internal static V8SequentialWriteLimits SequentialLimits => DefaultLimits.Sequential;
+    internal static V8InitialOverlayWriteLimits InitialOverlayLimits => DefaultLimits.Overlay;
+    internal V8NormalWriterAdmissionLimits AdmissionLimits => admissionLimits;
 
     internal Guid DeploymentId => claim.Active.DeploymentId;
     internal V8SequentialWriterDrain Drain => claim.Drain;
@@ -97,11 +93,13 @@ internal sealed class V8NormalLocalWriteServing(V8LocalWriterAdmission.Claim cla
             new(options.V8.DeploymentId, v.VolumeId, v.Epoch, 0), new(v.OwnerId, v.OwnerFingerprint.ToUpperInvariant()))).ToArray();
         var budget = new V8PairVerificationBudget(mode.VerificationMaxCiphertextBytes ?? V8PairVerificationBudget.Default.MaxCiphertextBytes,
             TimeSpan.FromSeconds(mode.VerificationTimeoutSeconds));
+        // Freeze and validate the admission policy before acquiring a durable writer claim.
+        var limits = V8NormalWriterAdmissionLimits.Create(mode, pins.Length, budget);
         var cuts = await V8LocalWriterAdmission.ReadCurrentPinnedCutsAsync(root, pins, ct);
         var claim = await V8LocalWriterAdmission.TryAcquireStoppedAsync(root, cuts, mode.PreviousWritersStopped, budget, ct)
             ?? throw new InvalidOperationException("The matching closed local V8 writer admission was refused.");
         var storage = new LocalStorageProvider(V8NormalReadAdmission.RequireDirectory(Path.Combine(root, V8QuiescedLocalPair.ObjectsDirectory)), true);
-        return new(claim, pins, budget, address, port, normalHttps, hosts, cert, mode.CertificatePassword, storage);
+        return new(claim, pins, budget, address, port, normalHttps, hosts, cert, mode.CertificatePassword, storage, limits);
     }
 
     // Only call after the host's graceful stop; errors, cancellation, crash or
@@ -112,5 +110,47 @@ internal sealed class V8NormalLocalWriteServing(V8LocalWriterAdmission.Claim cla
         var final = await V8LocalWriterAdmission.ReadCurrentPinnedCutsAsync(claim.Root, pins, ct);
         if (!await V8LocalWriterAdmission.TryCloseAfterDrainingAsync(claim, final, budget, ct))
             throw new InvalidOperationException("The exact drained V8 writer claim could not be closed.");
+    }
+}
+
+
+/// <summary>One immutable server-side policy shared by admission and capacity hints.
+/// Increased limits never credit or delete retained reservations. Stopped
+/// verification still checks every actual object and is independently bounded.</summary>
+internal sealed record V8NormalWriterAdmissionLimits(V8SequentialWriteLimits Sequential, V8InitialOverlayWriteLimits Overlay)
+{
+    internal const int DefaultRoots = 4;
+    internal const int OverlayCandidates = 16;
+    internal static V8NormalWriterAdmissionLimits Default { get; } = Build(DefaultRoots, V8SequentialSavePreparation.MaxPlainLength);
+
+    internal static V8NormalWriterAdmissionLimits Create(V8NormalLocalWriteServingOptions mode, int pinnedVolumes, V8PairVerificationBudget budget)
+    {
+        if (pinnedVolumes is < 1 or > V8QuiescedLocalPair.MaxPairedVolumes)
+            throw new InvalidDataException("The exact bounded pinned volume set is required.");
+        var limits = Build(mode.MaxRetainedInitialRoots, mode.MaxInitialFileBytes);
+        // An increased admission ceiling requires an explicitly configured
+        // stopped verification budget covering the planned retained ceilings
+        // across all pinned volumes. This is not a guarantee that unrelated
+        // historical saves, metadata, and later changes fit that budget.
+        if (mode.MaxRetainedInitialRoots > DefaultRoots || mode.MaxInitialFileBytes > V8SequentialSavePreparation.MaxPlainLength)
+        {
+            long planned = checked(pinnedVolumes * checked(limits.Sequential.MaxRetainedCiphertextBytes + limits.Overlay.MaxRetainedBytes));
+            if (mode.VerificationMaxCiphertextBytes is null || budget.MaxCiphertextBytes < planned)
+                throw new InvalidDataException("An explicit stopped verification byte budget covering the increased retained admission ceilings is required.");
+        }
+        return limits;
+    }
+
+    private static V8NormalWriterAdmissionLimits Build(int roots, long bytes)
+    {
+        if (roots is < 1 or > V8SequentialWriteLimits.MaxSupportedStreamedInitialRoots
+            || bytes is <= 0 or > V8SequentialSavePreparation.MaxSupportedPlainLength)
+            throw new InvalidDataException("Invalid retained initial-file admission limits.");
+        long canonical = E2eeCrypto.ComputeEncryptedLength(bytes, V8SequentialSavePreparation.PlainChunkLimit);
+        long sequential = checked(2L * roots * canonical);
+        if (sequential > V8SequentialWriteLimits.MaxSupportedRetainedCiphertextBytes)
+            throw new InvalidDataException("The combined retained initial-file ceiling exceeds supported geometry.");
+        return new(new(bytes, sequential, maxStreamedInitialRoots: roots),
+            new(bytes, OverlayCandidates, checked(roots * V8InitialOverlayWriteLimits.Charge(bytes, OverlayCandidates)), maxDrafts: roots));
     }
 }
