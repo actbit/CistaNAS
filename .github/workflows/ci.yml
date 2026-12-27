@@ -911,6 +911,8 @@ jobs:
           grep -F 'V8_PG_RECOVERABLE_CAPACITY NORMAL_HTTPS_18MIB_FULL_SHA=' artifacts/test-results/pg-stock-browser-signed-controls.trx
           grep -F 'V8_PG_RECOVERABLE_CAPACITY INDEPENDENT_RESTORED_G1_FULL_SHA=' artifacts/test-results/pg-stock-browser-signed-controls.trx
           grep -F 'V8_PG_EXPANDED_DIFFERENTIAL_NORMAL_CAPABILITY LENGTH=33554432 CHANGED=32' artifacts/test-results/pg-stock-browser-signed-controls.trx
+          grep -oE 'V8_PG_NORMAL_MANY_ROOTS_32_NEW_FILES=(30|31) OVERFLOW_REFUSED FULL_SHA=[0-9A-F]{64}' artifacts/test-results/pg-stock-browser-signed-controls.trx
+          grep -oE 'V8_PG_NORMAL_MANY_ROOTS_32_INDEPENDENT_NEW_FILES=(30|31) FULL_SHA=[0-9A-F]{64}' artifacts/test-results/pg-stock-browser-signed-controls.trx
 
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         if: always()
@@ -1495,6 +1497,8 @@ jobs:
           grep -F 'V8_PG_RECOVERABLE_CAPACITY NORMAL_HTTPS_18MIB_FULL_SHA=' artifacts/test-results/multi-pg-seaweed.trx
           grep -F 'V8_PG_RECOVERABLE_CAPACITY INDEPENDENT_RESTORED_G1_FULL_SHA=' artifacts/test-results/multi-pg-seaweed.trx
           grep -F 'V8_PG_EXPANDED_DIFFERENTIAL_NORMAL_CAPABILITY LENGTH=33554432 CHANGED=32' artifacts/test-results/multi-pg-seaweed.trx
+          grep -oE 'V8_PG_NORMAL_MANY_ROOTS_32_NEW_FILES=31 OVERFLOW_REFUSED FULL_SHA=[0-9A-F]{64}' artifacts/test-results/multi-pg-seaweed.trx
+          grep -oE 'V8_PG_NORMAL_MANY_ROOTS_32_INDEPENDENT_NEW_FILES=31 FULL_SHA=[0-9A-F]{64}' artifacts/test-results/multi-pg-seaweed.trx
           export CISTANAS_QA_V8_PAIR_PROGRAM_DLL="$GITHUB_WORKSPACE/CistaNAS.Web/bin/Debug/net10.0/CistaNAS.Web.dll"
           dotnet test CistaNAS.StorageTests/CistaNAS.StorageTests.csproj --no-build \
             --filter "FullyQualifiedName=CistaNAS.StorageTests.ServerVolumeCanonicalPostgreSqlSeaweedQualificationTests.RealPostgreSqlSeaweedPairReopensWithPublishedPassword" \
