@@ -67,7 +67,7 @@ public sealed partial class V8OwnerVolumesViewModel : SessionViewModelBase
             {
                 scope.EnsureCurrent();
                 Available = available;
-                IsReadOnly = scope.Client.IsVerifiedNormalReadOnlySession;
+                IsReadOnly = scope.Client.IsVerifiedNormalReadOnlySession || scope.Client.IsFirstOwnerCommissioningSession;
                 UsesSignedCreation = scope.Client.CanCreateSignedOwnerVolume;
                 IsControlReadOnly = scope.Client.IsNormalControlPlaneReadOnly && !UsesSignedCreation;
                 IsShareReadOnly = !scope.Client.CanWriteExistingVolumeControlPlane;

@@ -15,13 +15,14 @@ public enum V8OwnerVolumeCreation
 
 public sealed class V8OwnerVolumesSession
 {
-    internal V8OwnerVolumesSession(object session, Guid deploymentId, V8SlotSignerPin pin, byte[] salt, int version)
-        => (Session, DeploymentId, Pin, SigningSalt, SigningDerivationVersion) = (session, deploymentId, pin, salt, version);
+    internal V8OwnerVolumesSession(object session, Guid deploymentId, V8SlotSignerPin pin, byte[] salt, int version, V8ContactIdentityCard card)
+        => (Session, DeploymentId, Pin, SigningSalt, SigningDerivationVersion, VerifiedCard) = (session, deploymentId, pin, salt, version, card);
 
     internal object Session { get; }
     internal V8SlotSignerPin Pin { get; }
     internal byte[] SigningSalt { get; }
     internal int SigningDerivationVersion { get; }
+    internal V8ContactIdentityCard VerifiedCard { get; }
     public Guid DeploymentId { get; }
     public string OwnerId => Pin.UserId;
 }
@@ -140,7 +141,7 @@ public sealed partial class CistaNasV8SigningIdentityClient
             throw new InvalidDataException("The V8 owner signing identity did not match the trusted pin.");
 
         return new V8OwnerVolumesSession(_session, expectedDeploymentId, trustedOwnPin,
-            enrollment.Salt, enrollment.DerivationVersion);
+            enrollment.Salt, enrollment.DerivationVersion, enrollment.Card);
     }
 
     /// <summary>Locally creates the initial password envelope and destroys the temporary clear
@@ -313,6 +314,19 @@ public sealed partial class CistaNasV8SigningIdentityClient
         var result = await ReadOwnerVolumeJsonAsync<V8OwnOwnerVolume>(response, deadline.Token).ConfigureAwait(false);
         if (result.Scope != expected || !V8OwnerPasswordBootstrap.HasSupportedWrap(result.PasswordWrap))
             throw new InvalidDataException("The V8 owner volume response has an invalid scope or envelope.");
+        // First-owner commissioning is signed-only. A different device has no
+        // original draft in RAM, so verify the server-stored proof independently
+        // against this session's independently confirmed public card.
+        if (IsFirstOwnerCommissioningSession)
+        {
+            using var proofRequest = CreateRequest(HttpMethod.Get, OwnerVolumesPath + volumeId.ToString("D") + "/signed-creation");
+            using var proofResponse = await _http.SendAsync(proofRequest, HttpCompletionOption.ResponseHeadersRead, deadline.Token).ConfigureAwait(false);
+            if (proofResponse.StatusCode != HttpStatusCode.OK) throw new InvalidDataException("The required signed first-owner creation proof is unavailable.");
+            var signed = await ReadOwnerVolumeJsonAsync<V8SignedOwnerVolumeBootstrap>(proofResponse, deadline.Token, SignedOwnerVolumeBodyLimit).ConfigureAwait(false);
+            if (!V8OwnerVolumeCreationVerification.Verify(signed, expected, scope.Pin, scope.VerifiedCard)
+                || !V8OwnerVolumeCreationVerification.WrapDigest(result.PasswordWrap).AsSpan().SequenceEqual(V8OwnerVolumeCreationVerification.WrapDigest(signed.PasswordWrap)))
+                throw new InvalidDataException("The first-owner creation signature or encrypted wrap does not match.");
+        }
         return result;
     }
 

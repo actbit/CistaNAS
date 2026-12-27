@@ -1,12 +1,10 @@
-# V8 PostgreSQLで最初の所有ボリュームを準備する（オフライン）
+# V8 PostgreSQL 初回所有ボリューム登録（サーバー保存）
 
-通常HTTPSの書き込み権の初期準備には少なくとも一つの独立して確認した所有ボリュームが必要。空の導入を、未確認のサーバー申告指紋で自動許可しない。
+通常の HTTPS 書き込み権を準備する前の、最初の独立確認済み所有ボリュームの登録。利用者に署名済み JSON の保存やファイル移送は求めない。通常の V8 新規ボリューム作成操作でクライアントが RAM 内だけで鍵を生成・ラップ・署名し、HTTPS でサーバーへ送信する。サーバーは暗号化済みの鍵ラップと署名を PostgreSQL に保存する。通信／ボリュームパスワードと平文 GroupKey は送らない。
 
-1. 既存の認証アカウントでV8署名IDを登録し、完全な公開署名指紋を別経路で確認する。
-2. クライアントの `PrepareFirstOwnerCommissionDraft` は、確認済みの同じ所有者からローカルで新しいボリュームラップを作り、通信パスワードで署名する。出力は公開の `V8SignedOwnerVolumeBootstrap` JSONのみ。ボリューム/通信パスワードやGroupKeyをファイル出力しない。（この段階では設定画面からのエクスポートUIは別途。）
-3. 操作者はドラフトとは**別経路で確認した** `{ "deploymentId": "GUID", "ownerId": "安定ID", "fingerprint": "64桁" }` のJSONを用意する。ドラフト内から指紋をコピーして独立確認の代用にしない。
-4. PostgreSQLの全書き込みを停止・drainし、既存のclaimがない場合に限り `--v8-commission-first-postgresql-owner --signed-initial-json <絶対パス> --independent-owner-pin-json <絶対パス> --confirm-all-writers-stopped-and-drained` を実行する。明示S3互換エンドポイントには `--allow-compatible-s3` が必要。DB・ストレージの設定と資格情報は既存の環境設定から取得する。
-5. 最初のボリュームと署名を原子的に登録するだけで、HTTPサーバーを開始せず、書き込みclaimを作らない。同一ドラフトの再送は初期状態の間のみ可。違う署名・別のボリューム、既存claim、非空導入は拒否。既存データを消去しない。
-6. 新しい独立停止バックアップを取得し、既存の停止PG writer prepare手順で書き込み権を取得してから、通常HTTPSで起動する。
+1. 正規の認証アカウントと V8 署名 ID を登録し、完全な公開鍵指紋を信頼できる別経路で照合する。独立ピンはサーバー自身が提示した情報のコピーを信頼根拠にしない。
+2. すべての他の writer を停止・drain し、未 claim の PostgreSQL と immutable-create/conditional-request 対応 S3 を準備する。`CistaNas:V8:FirstOwnerCommissionServing` の `Enabled`、`PreviousWritersStopped`、独立確認した `OwnerId`/`OwnerFingerprint`、`ListenAddress`/`ListenPort`、`CertificatePath`/`CertificatePassword` と正しい `V8:DeploymentId`、HTTPS ホスト allowlist を設定する。互換 S3 には `CompatibleS3OptIn` が必要。既存通常 writer、読取 profile、旧データ面、バックアップジョブ、Vault などとは併用しない。
+3. 初回登録 profile に通常ログインし、最初の署名付き V8 所有ボリュームを作成する。同じ署名済み作成 API の正確な再送は同じ登録として確認できる。異なるボリューム、未確認の所有者、改ざんされた署名、既存 claim では拒否する。ファイルのマウント・書き込みや外部共有はまだ利用できない。
+4. 登録 profile を停止し、新しい独立した停止 PostgreSQL/S3 ペアを取得・復元検証して既存の writer prepare 手順で資格を取得する。初回 profile を無効にして通常 HTTPS writer を起動すると通常ボリューム操作が使える。
 
-これは初期の一所有者の安全な準備手段。複数の新規所有者を既存claimへ追加する手順、設定UIの実用性確認、V8既定化は別途。実PG/S3 CIで誤ピン・別ボリューム拒否、正確な再送、writer未取得を検証する。
+既存のオフラインコマンドは運用者向けの互換経路であり、通常ユーザー向けの導入手順ではない。ローカルの署名 JSON 保存 UI を提供しない。初回登録は writer の資格取得や V8 の既定化を自動で主張しない。

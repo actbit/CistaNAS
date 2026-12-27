@@ -94,7 +94,7 @@ else
             }
             <p id="v8-create-status" role="status">@_creationStatus</p>
         }
-        @if (_selected != Guid.Empty)
+        @if (_selected != Guid.Empty && _client?.IsFirstOwnerCommissioningSession != true)
         {
             <h2>署名済み名前空間</h2>
             <label for="v8-volume-password" class="form-label">ボリューム解除パスワード</label>
@@ -294,7 +294,7 @@ else
             var identity = await candidate.GetOwnAsync(stop) ?? throw new InvalidDataException();
             var owner = candidate.BindOwnerVolumes(identity, deployment, new V8SlotSignerPin(_ownerId, _fingerprint));
             if (!await candidate.IsOwnerVolumeManagementAvailableAsync(identity, stop)
-                || !(candidate.IsVerifiedNormalReadOnlySession || candidate.IsVerifiedNormalWriterSession))
+                || !(candidate.IsVerifiedNormalReadOnlySession || candidate.IsVerifiedNormalWriterSession || candidate.IsFirstOwnerCommissioningSession))
                 throw new InvalidDataException("The exact normal V8 read or writer capability is unavailable.");
             var page = await candidate.ListOwnerVolumesAsync(owner, ct: stop) ?? throw new InvalidDataException();
             if (!IsCurrent(stop, version)) return;
