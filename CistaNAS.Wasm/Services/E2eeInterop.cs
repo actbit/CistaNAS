@@ -1,6 +1,8 @@
 using System.Text.Json;
 using System.Security.Cryptography;
 using CistaNAS.Shared.Crypto;
+using CistaNAS.Shared.Crypto.V8;
+using System.Text;
 using Microsoft.JSInterop;
 
 namespace CistaNAS.Wasm.Services;
@@ -43,6 +45,40 @@ public sealed class E2eeInterop(IJSRuntime js) : IAsyncDisposable
     {
         _module ??= await js.InvokeAsync<IJSObjectReference>("import", "./js/e2ee.js");
         return _module;
+    }
+
+    // V8 owner unlock is scoped by the very same stable binding and strict
+    // wire profile as native clients. Browser WebCrypto opens the AES-GCM
+    // envelope; the disposable managed GroupKey can be consumed by V8's
+    // shared signature/ChaCha verification. No handle or persistent cache.
+    internal async Task<V8OwnerGroupKey> OpenV8OwnerGroupKeyAsync(V8OwnerBootstrapScope scope,
+        V8OwnerPasswordWrap wrap, ReadOnlyMemory<byte> passphraseUtf8, CancellationToken ct)
+    {
+        string binding = V8OwnerPasswordBootstrap.GetBinding(scope);
+        if (!V8OwnerPasswordBootstrap.HasSupportedWrap(wrap) || passphraseUtf8.Length is < 1 or > 1024)
+            throw new CryptographicException("Invalid V8 owner password wrap or passphrase.");
+        byte[] password = passphraseUtf8.ToArray();
+        byte[]? key = null;
+        try
+        {
+            _ = new UTF8Encoding(false, true).GetCharCount(password);
+            ct.ThrowIfCancellationRequested();
+            var mod = await GetModule();
+            ct.ThrowIfCancellationRequested();
+            key = await mod.InvokeAsync<byte[]>("openV8OwnerGroupKey", ct, binding,
+                Convert.ToBase64String(wrap.Kdf.Salt), Convert.ToBase64String(wrap.WrappedMasterKey.Nonce),
+                Convert.ToBase64String(wrap.WrappedMasterKey.Ciphertext), Convert.ToBase64String(wrap.WrappedMasterKey.Tag), password);
+            ct.ThrowIfCancellationRequested();
+            if (key is not { Length: 32 }) throw new CryptographicException("Invalid V8 GroupKey length.");
+            var owned = new V8OwnerGroupKey(key);
+            key = null;
+            return owned;
+        }
+        finally
+        {
+            CryptographicOperations.ZeroMemory(password);
+            if (key is not null) CryptographicOperations.ZeroMemory(key);
+        }
     }
 
     // ---- 鍵管理 ----

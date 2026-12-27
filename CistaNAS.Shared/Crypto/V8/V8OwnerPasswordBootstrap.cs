@@ -129,7 +129,7 @@ public static class V8OwnerPasswordBootstrap
               && kdf.MemoryKiB == Profile.MemoryKiB && kdf.TimeCost == Profile.TimeCost
               && kdf.Parallelism == Profile.Parallelism;
 
-    private static string GetBinding(V8OwnerBootstrapScope scope)
+    internal static string GetBinding(V8OwnerBootstrapScope scope)
     {
         ArgumentNullException.ThrowIfNull(scope);
         if (scope.ProtocolVersion != ProtocolVersion || scope.KeyEpoch != InitialKeyEpoch

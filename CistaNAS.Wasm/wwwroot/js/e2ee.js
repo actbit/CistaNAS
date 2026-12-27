@@ -151,6 +151,40 @@ export async function importMasterKey(raw) {
     }
 }
 
+// The browser's fixed V8 owner wrap opening uses the existing WebCrypto
+// and hash-wasm primitives, not the generic legacy password envelope. The
+// binding is validated by the shared V8 C# scope helper before JS interop.
+// Return only one short-lived raw GroupKey to managed WASM; never store it
+// in the legacy key-handle map, a disk cache, or browser storage.
+export async function openV8OwnerGroupKey(binding, saltBase64, nonceBase64, ciphertextBase64, tagBase64, passwordBytes) {
+    let combinedSalt, argon, kekBits;
+    try {
+        if (typeof binding !== "string" || binding.length > 512
+            || !/^CistaNAS\/v8\/owner-password\/v1\/[0-9a-f]{32}\/[0-9a-f]{32}\/epoch-1\/[\s\S]+$/u.test(binding)
+            || !(passwordBytes instanceof Uint8Array) || passwordBytes.length < 1 || passwordBytes.length > 1024)
+            throw new Error("Invalid V8 owner scope or passphrase.");
+        const salt = uint8FromBase64(saltBase64);
+        const nonce = uint8FromBase64(nonceBase64);
+        const ciphertext = uint8FromBase64(ciphertextBase64);
+        const tag = uint8FromBase64(tagBase64);
+        if (salt.length !== 16 || nonce.length !== 12 || ciphertext.length !== 32 || tag.length !== 16)
+            throw new Error("Invalid V8 owner wrap geometry.");
+        combinedSalt = await combineUserSalt(binding, salt);
+        argon = await argon2idBits(passwordBytes, combinedSalt, 4, 65536, 4);
+        kekBits = await pbkdf2Bits(argon, combinedSalt, 600000);
+        const kek = await crypto.subtle.importKey("raw", kekBits, "AES-GCM", false, ["decrypt"]);
+        const raw = new Uint8Array(await crypto.subtle.decrypt(
+            { name: "AES-GCM", iv: nonce, tagLength: 128 }, kek, concatBufs(ciphertext, tag)));
+        if (raw.length !== 32) { raw.fill(0); throw new Error("Invalid V8 GroupKey length."); }
+        return raw;
+    } finally {
+        if (passwordBytes instanceof Uint8Array) passwordBytes.fill(0);
+        combinedSalt?.fill(0);
+        argon?.fill(0);
+        kekBits?.fill(0);
+    }
+}
+
 export async function generateMasterKey() {
     const key = await crypto.subtle.generateKey(
         { name: "AES-GCM", length: 256 }, true, ["encrypt", "decrypt"]);
