@@ -1486,6 +1486,9 @@ public sealed partial class V8SignedNamespaceRestoreTests
 #endif
                         var dynamicStop = dynamicLifetime.Token;
                         var dynamicSpec = DynamicConfiguration();
+#if CISTANAS_PG_BROWSER_QA
+                        if (nativeGui) dynamicSpec.Environment["CISTANAS_QA_V8_FUSE_DIAGNOSTICS"] = "1";
+#endif
                         Guid dynamicVolumeId = Guid.NewGuid();
                         const string dynamicFileName = "pg-signed-created.bin";
                         byte[] dynamicG1 = Enumerable.Range(0, 1048576 + 13).Select(i => (byte)(i * 7 + 3)).ToArray();
@@ -1623,7 +1626,17 @@ public sealed partial class V8SignedNamespaceRestoreTests
                                 Assert.Equal(0, dynamicHost.ExitCode);
                                 Assert.Contains(dynamicLines, line => line.Contains("V8_PG_NORMAL_WRITER_DRAINED_ACTIVE_RETAINED", StringComparison.Ordinal));
                             }
-                            finally { if (!dynamicHost.HasExited) { dynamicHost.Kill(entireProcessTree: true); await dynamicHost.WaitForExitAsync(); } }
+                            finally
+                            {
+                                if (!dynamicHost.HasExited)
+                                {
+                                    dynamicHost.Kill(entireProcessTree: true);
+                                    await dynamicHost.WaitForExitAsync();
+                                }
+                                dynamicHost.WaitForExit();
+                                foreach (string line in dynamicLines.Where(line => line.StartsWith("V8_QA_RATE_LIMIT_REJECTED ROUTE=", StringComparison.Ordinal)))
+                                    Console.WriteLine(line);
+                            }
                         }
                         var dynamicActive = (await V8PostgreSqlWriterAdmission.InspectStoppedAsync(competingDb, secondWriterObjects, dynamicStop))!.Value;
                         Assert.True(dynamicActive.Matches); Assert.NotNull(dynamicActive.State.WriterId);

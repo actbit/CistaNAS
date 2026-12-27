@@ -44,6 +44,7 @@ internal static class V8StockPgNativeGuiQualification
             start.ArgumentList.Add(arg);
         // Only this generated fixture CA is trusted in the child process; product TLS validation remains intact.
         start.Environment["SSL_CERT_FILE"] = caPath;
+        start.Environment["CISTANAS_QA_V8_FUSE_DIAGNOSTICS"] = "1";
         foreach (string key in start.Environment.Keys.Where(k => k.StartsWith("CISTANAS_QA_PAIRED_", StringComparison.Ordinal)
             || k.StartsWith("AWS_", StringComparison.Ordinal)).ToArray())
             start.Environment.Remove(key);

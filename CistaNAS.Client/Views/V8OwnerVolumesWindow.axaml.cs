@@ -463,6 +463,13 @@ public partial class V8OwnerVolumesWindow : Window
         }
         catch (Exception failure)
         {
+            // Fixture-only diagnostic, consistent with existing FUSE callback and rate-limit
+            // markers: no exception messages, paths, response bodies or user credentials.
+            if (Environment.GetEnvironmentVariable("CISTANAS_QA_V8_FUSE_DIAGNOSTICS") == "1")
+            {
+                for (Exception? e = failure; e is not null; e = e.InnerException)
+                    Console.Error.WriteLine($"V8_QA_GUI_MOUNT_FAILURE TYPE={e.GetType().Name} HTTP={(e is HttpRequestException { StatusCode: { } status } ? (int)status : 0)} SITE={e.TargetSite?.DeclaringType?.Name ?? "unknown"}");
+            }
             if (!_stop.IsCancellationRequested)
             {
                 Status.Text = "マウントまたは解除を確認できません。フォルダ、HTTPS接続、FUSE を確認してください。";
