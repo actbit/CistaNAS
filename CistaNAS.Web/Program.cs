@@ -554,7 +554,7 @@ if (normalRead is not null || normalWriter is not null)
     // enrollment, volume creation, receiver slots and delivery stay read-only.
     app.MapV8SigningIdentity(deployment, readOnly: !existingControls, writerDrain: normalWriter?.Drain, normalReadOnly: normalWriter is null,
         normalLocalWriter: normalWriter is { IsNormalHttps: false }, normalResolvedWriter: normalWriter is { IsNormalHttps: true }, normalExistingVolumeControls: existingControls,
-        normalSignedVolumeCreation: normalWriter?.DynamicSignedVolumeCreation == true, normalVaultMode: normalWriter?.VaultOwnerMode, useMetadataReadRateLimit: true);
+        normalSignedVolumeCreation: normalWriter?.DynamicSignedVolumeCreation == true, normalVaultMode: normalWriter?.VaultOwnerMode, useMetadataReadRateLimit: true, normalSignedOwnerMode: normalWriter?.SignedOwnerMode);
     // A separately opted-in signed creation route retains the independently pinned owner set.
     app.MapV8OwnerVolumes(deployment, readOnly: true, writerDrain: normalWriter?.Drain, normalReadOnly: normalWriter is null,
         normalLocalWriter: normalWriter is { IsNormalHttps: false }, normalResolvedWriter: normalWriter is { IsNormalHttps: true }, normalExistingVolumeControls: existingControls,

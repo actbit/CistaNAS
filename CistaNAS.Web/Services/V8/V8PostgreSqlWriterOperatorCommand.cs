@@ -117,9 +117,9 @@ internal static class V8PostgreSqlWriterOperatorCommand
             var retained = new LocalStorageProvider(V8NormalReadAdmission.RequireDirectory(Path.Combine(pair, V8QuiescedLocalPair.ObjectsDirectory)));
             if (action == Prepare)
                 await V8PostgreSqlWriterAdmission.PrepareStoppedAsync(retainedDb, retained, db, candidate, cuts, true, budget,
-                    cancel.Token, flags.Contains(Compatible));
+                    cancel.Token, flags.Contains(Compatible), options.V8.NormalPostgreSqlWriteServing.RequireSignedVolumeCreationProofs);
             else if (!await V8PostgreSqlWriterAdmission.TryCloseExternallyStoppedAsync(db, candidate, retainedDb, retained,
-                cuts, writer, revision, true, budget, cancel.Token, flags.Contains(Compatible), prior)) return Refuse("ExactFreshActivePairRequired", 3);
+                cuts, writer, revision, true, budget, cancel.Token, flags.Contains(Compatible), prior, options.V8.NormalPostgreSqlWriteServing.RequireSignedVolumeCreationProofs)) return Refuse("ExactFreshActivePairRequired", 3);
             Console.WriteLine(JsonSerializer.Serialize(new { prepared = action == Prepare, closed = action == Close,
                 volumes = cuts.Count, ordinaryWriterStarted = false, retainedSourceUnchanged = true }));
             return 0;

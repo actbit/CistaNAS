@@ -905,6 +905,8 @@ jobs:
           grep -F 'V8_PG_STOCK_VAULT_INDEPENDENT RESTORED_ENVELOPE_CONSENT_REVISION SECRET_EQUAL' artifacts/test-results/pg-stock-browser-signed-controls.trx
           grep -F 'V8_PG_FIRST_OWNER_COMMISSION STOCK_HTTPS_IN_MEMORY_SIGNED_CREATE WRONG_PIN_REFUSED EXACT_REPLAY DIFFERENT_VOLUME_REFUSED NO_WRITER NO_CLIENT_FILE SECOND_LOGIN_SIGNED_READ TAMPERED_SIGNATURE_REFUSED' artifacts/test-results/pg-stock-browser-signed-controls.trx
           grep -E 'V8_PG_DYNAMIC_SIGNED_STOCK CREATE EXACT_REPLAY UNPINNED_UNSIGNED_REFUSED G2_FULL_SHA=[0-9A-F]{64} INDEPENDENT_RESTORE FRESH_CLOSE' artifacts/test-results/pg-stock-browser-signed-controls.trx
+          grep -F 'V8_PG_STRICT_SIGNED_PROOF_SET MISSING_PROOF_REFUSED_NO_DB_OR_STORE_CLAIM' artifacts/test-results/pg-stock-browser-signed-controls.trx
+          grep -F 'V8_PG_STRICT_SIGNED_NORMAL SECOND_LOGIN_SERVER_PROOF_VERIFIED' artifacts/test-results/pg-stock-browser-signed-controls.trx
 
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         if: always()
@@ -1471,6 +1473,8 @@ jobs:
           grep -F 'V8_PG_SIGNED_VOLUME_CREATION ATOMIC_PROOF EXACT_REPLAY UNSIGNED_REPLAY_REFUSED INDEPENDENT_RESTORE TAMPER_REFUSED' artifacts/test-results/multi-pg-seaweed.trx
           grep -F 'V8_PG_SIGNED_AUTHORITY_EXPANSION ACTIVE_CAS EXACT_REPLAY PRIOR_SET_REQUIRED FRESH_CLOSE DERIVED_PIN_SET' artifacts/test-results/multi-pg-seaweed.trx
           grep -E 'V8_PG_DYNAMIC_SIGNED_STOCK CREATE EXACT_REPLAY UNPINNED_UNSIGNED_REFUSED G2_FULL_SHA=[0-9A-F]{64} INDEPENDENT_RESTORE FRESH_CLOSE' artifacts/test-results/multi-pg-seaweed.trx
+          grep -F 'V8_PG_STRICT_SIGNED_PROOF_SET MISSING_PROOF_REFUSED_NO_DB_OR_STORE_CLAIM' artifacts/test-results/multi-pg-seaweed.trx
+          grep -F 'V8_PG_STRICT_SIGNED_NORMAL SECOND_LOGIN_SERVER_PROOF_VERIFIED' artifacts/test-results/multi-pg-seaweed.trx
           export CISTANAS_QA_V8_PAIR_PROGRAM_DLL="$GITHUB_WORKSPACE/CistaNAS.Web/bin/Debug/net10.0/CistaNAS.Web.dll"
           dotnet test CistaNAS.StorageTests/CistaNAS.StorageTests.csproj --no-build \
             --filter "FullyQualifiedName=CistaNAS.StorageTests.ServerVolumeCanonicalPostgreSqlSeaweedQualificationTests.RealPostgreSqlSeaweedPairReopensWithPublishedPassword" \
