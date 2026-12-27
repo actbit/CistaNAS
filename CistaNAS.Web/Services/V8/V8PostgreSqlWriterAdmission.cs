@@ -180,6 +180,24 @@ internal static class V8PostgreSqlWriterAdmission
         return cuts;
     }
 
+    internal static async Task<V8QuiescedLocalPair.VolumeCut[]> ReadCurrentPinnedCutsAsync(AppDbContext db,
+        IReadOnlyList<V8QuiescedLocalPair.VolumeCut> suppliedPins, CancellationToken ct = default)
+    {
+        var pins = Freeze(suppliedPins);
+        if (!db.Database.IsNpgsql()) throw new InvalidOperationException("PostgreSQL required.");
+        var actual = await db.V8VolumeAuthorities.AsNoTracking().Take(V8QuiescedLocalPair.MaxPairedVolumes + 1).ToArrayAsync(ct);
+        if (pins.Length != actual.Length) throw new InvalidDataException("The prepared PostgreSQL writer authority set changed.");
+        return pins.Select(pin =>
+        {
+            var scope = actual.SingleOrDefault(v => v.DeploymentId == pin.Expected.DeploymentId && v.VolumeId == pin.Expected.VolumeId
+                && v.OwnerId == pin.IndependentlyPinnedOwner.UserId && v.KeyEpoch == pin.Expected.KeyEpoch
+                && v.ProtocolVersion == 8 && !v.IsRetired);
+            if (scope?.CatalogRevision is not long revision || revision < 0 || revision > V8PairedSnapshotVerifier.MaxReceipts)
+                throw new InvalidDataException("The pinned PostgreSQL V8 authority is unavailable.");
+            return pin with { Expected = pin.Expected with { CatalogRevision = revision } };
+        }).ToArray();
+    }
+
     private static async Task<Cut> VerifyAsync(AppDbContext db, IStorageProvider storage,
         V8QuiescedLocalPair.VolumeCut[] cuts, V8PairVerificationBudget budget, CancellationToken ct)
     {

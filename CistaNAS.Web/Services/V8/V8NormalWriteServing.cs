@@ -1,0 +1,124 @@
+using System.Net;
+using System.Security.Cryptography.X509Certificates;
+using CistaNAS.Shared.Crypto.V8;
+using CistaNAS.Web.Configuration;
+using CistaNAS.Web.Identity;
+using CistaNAS.Web.Storage;
+using Microsoft.EntityFrameworkCore;
+using Npgsql;
+
+namespace CistaNAS.Web.Services.V8;
+
+/// <summary>Common existing-volume normal HTTPS writer surface. The PostgreSQL
+/// path is explicitly prepared, retains the active claim on host stop, and can
+/// close only via the offline exact fresh-backup operator. No default or dynamic
+/// control plane activation.</summary>
+internal sealed class V8NormalWriteServing(Guid deployment, V8SequentialWriterDrain drain,
+    IPAddress address, int port, bool normalHttps, Func<string, bool> hostAllowed, string certificatePath,
+    string? certificatePassword, IStorageProvider storage, Func<AppDbContext> open,
+    V8NormalWriterAdmissionLimits limits, Func<CancellationToken, Task> close, IAsyncDisposable? ownedStorage = null) : IAsyncDisposable
+{
+    internal Guid DeploymentId => deployment;
+    internal V8SequentialWriterDrain Drain => drain;
+    internal IPAddress Address => address;
+    internal int Port => port;
+    internal bool IsNormalHttps => normalHttps;
+    internal bool HostAllowed(string host) => hostAllowed(host);
+    internal string CertificatePath => certificatePath;
+    internal string? CertificatePassword => certificatePassword;
+    internal IStorageProvider Storage => storage;
+    internal AppDbContext Open() => open();
+    internal V8NormalWriterAdmissionLimits AdmissionLimits => limits;
+    internal Task CloseAfterHostStoppedAsync(CancellationToken ct) => close(ct);
+    public ValueTask DisposeAsync() => ownedStorage?.DisposeAsync() ?? ValueTask.CompletedTask;
+
+    internal static async Task<V8NormalWriteServing?> TryPrepareAsync(IConfiguration configuration, CistaNasOptions options,
+        CancellationToken ct = default)
+    {
+        var mode = options.V8.NormalPostgreSqlWriteServing;
+        if (!mode.Enabled)
+        {
+            var local = await V8NormalLocalWriteServing.TryPrepareAsync(configuration, options, ct);
+            return local is null ? null : new(local.DeploymentId, local.Drain, local.Address, local.Port,
+                local.IsNormalHttps, local.HostAllowed, local.CertificatePath, local.CertificatePassword, local.Storage,
+                local.Open, local.AdmissionLimits, local.CloseAfterHostStoppedAsync);
+        }
+        // No alternative writer/read-only/private/legacy profile, setup, control
+        // plane or proxy may run against the qualified pair concurrently.
+        if (options.V8.NormalLocalWriteServing.Enabled || options.V8.NormalHttpsWriteServing.Enabled || options.V8.NormalReadServing.Enabled
+            || !mode.PreviousWritersStopped || options.V8.DeploymentId == Guid.Empty
+            || !string.Equals(options.Storage.Provider, "s3", StringComparison.OrdinalIgnoreCase)
+            || !options.Storage.EnableImmutableCreate || !options.Storage.S3ConditionalRequests.PutIfNoneMatch || !options.Storage.S3ConditionalRequests.PutIfMatch
+            || string.IsNullOrWhiteSpace(options.Storage.BucketOrContainer) || string.IsNullOrWhiteSpace(options.Storage.PathPrefix)
+            || options.Storage.PathPrefix.Trim('/').Length == 0 || options.Storage.PathPrefix != options.Storage.PathPrefix.Trim()
+            || (!string.IsNullOrEmpty(options.Storage.EndpointOverride) != mode.CompatibleS3OptIn)
+            || !string.Equals(options.Database.Provider, "postgresql", StringComparison.OrdinalIgnoreCase)
+            || options.Backup.Enabled || options.Database.CanonicalServerPasswordWrapsEnabled || options.Database.E2eeAuthoritativeVolumes.Count != 0
+            || options.V8.PasswordVaultEnabled || options.V8.EnrollmentEnabled || options.V8.ReceiverSlotManagementEnabled
+            || System.Text.Encoding.UTF8.GetByteCount(options.Jwt.SigningKey ?? "") < 32
+            || configuration.GetSection("PrivateV8OwnerPair").Exists() || configuration.GetSection("Kestrel:Endpoints").Exists()
+            || configuration[ServerVolumeCanonicalOperatorCommand.CommandKey] is not null
+            || configuration.AsEnumerable().Any(x => x.Key.StartsWith("e2ee-catalog-", StringComparison.OrdinalIgnoreCase) && x.Value is not null)
+            || configuration.GetValue<bool>("v7-restore-keys") || options.Network.SchemeMode != "https-redirect"
+            || options.TrustedProxies.Count != 0 || mode.ListenPort is < 1024 or > 65535
+            || !Path.IsPathFullyQualified(mode.CertificatePath))
+            throw new InvalidOperationException("The PostgreSQL V8 writer requires an explicitly prepared isolated direct HTTPS PostgreSQL/immutable S3 pair.");
+        if (options.Storage.EndpointOverride is { Length: > 0 } endpoint && (!Uri.TryCreate(endpoint, UriKind.Absolute, out var parsed)
+            || parsed.Scheme is not ("https" or "http") || parsed.UserInfo.Length != 0 || parsed.Query.Length != 0 || parsed.Fragment.Length != 0))
+            throw new InvalidDataException("Invalid compatible S3 endpoint.");
+        if (!IPAddress.TryParse(mode.ListenAddress, out var ip)) throw new InvalidOperationException("Explicit unicast HTTPS address required.");
+        if (ip.IsIPv4MappedToIPv6) ip = ip.MapToIPv4();
+        if (ip.Equals(IPAddress.Any) || ip.Equals(IPAddress.IPv6Any) || ip.Equals(IPAddress.Broadcast) || ip.IsIPv6Multicast
+            || ip.AddressFamily == System.Net.Sockets.AddressFamily.InterNetwork && ip.GetAddressBytes()[0] is >= 224 and <= 239)
+            throw new InvalidOperationException("Explicit unicast HTTPS address required.");
+        string[] hosts = (configuration["AllowedHosts"] ?? "").Split(';', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+        if (hosts.Length is < 1 or > 16 || hosts.Any(h => Uri.CheckHostName(h) == UriHostNameType.Unknown))
+            throw new InvalidOperationException("Explicit non-wildcard HTTPS host allowlist required.");
+        string cert = Path.GetFullPath(mode.CertificatePath);
+        V8NormalReadAdmission.RejectLink(cert);
+        if (!File.Exists(cert)) throw new InvalidDataException("The HTTPS TLS certificate is unavailable.");
+        using (var tls = X509CertificateLoader.LoadPkcs12FromFile(cert, mode.CertificatePassword))
+            if (!tls.HasPrivateKey || tls.NotBefore.ToUniversalTime() > DateTime.UtcNow || tls.NotAfter.ToUniversalTime() <= DateTime.UtcNow)
+                throw new InvalidDataException("The HTTPS TLS certificate is invalid.");
+        V8LocalWriterAdmission.RefuseOrdinaryRootMarkers(options);
+        if (mode.Volumes.Count is < 1 or > V8QuiescedLocalPair.MaxPairedVolumes
+            || mode.Volumes.Any(v => v.VolumeId == Guid.Empty || v.Epoch != 1 || v.OwnerId.Length is < 1 or > 256
+                || v.OwnerFingerprint.Length != 64 || !v.OwnerFingerprint.All(Uri.IsHexDigit)))
+            throw new InvalidDataException("The complete independent owner pin set is required.");
+        var pins = mode.Volumes.Select(v => new V8QuiescedLocalPair.VolumeCut(
+            new(options.V8.DeploymentId, v.VolumeId, v.Epoch, 0), new(v.OwnerId, v.OwnerFingerprint.ToUpperInvariant()))).ToArray();
+        var budget = new V8PairVerificationBudget(mode.VerificationMaxCiphertextBytes ?? V8PairVerificationBudget.Default.MaxCiphertextBytes,
+            TimeSpan.FromSeconds(mode.VerificationTimeoutSeconds));
+        var admission = V8NormalWriterAdmissionLimits.Create(mode, pins.Length, budget);
+        if (string.IsNullOrWhiteSpace(options.Database.ConnectionString)) throw new InvalidDataException("Explicit PostgreSQL connection required.");
+        var pg = new NpgsqlConnectionStringBuilder(options.Database.ConnectionString) { Pooling = false };
+        if (string.IsNullOrWhiteSpace(pg.Database) || string.IsNullOrWhiteSpace(pg.Host)) throw new InvalidDataException("Explicit PostgreSQL database and host required.");
+        AppDbContext OpenPg() => new(new DbContextOptionsBuilder<AppDbContext>().UseNpgsql(pg.ConnectionString,
+            m => m.MigrationsAssembly("CistaNAS.Web.Migrations.PostgreSql")).Options);
+        var storage = new S3StorageProvider(options.Storage.BucketOrContainer!, options.Storage.RegionOrConnectionString ?? "us-east-1",
+            options.Storage.EndpointOverride, options.Storage.PathPrefix, options.Storage.S3ConditionalRequests, true);
+        try
+        {
+            // Do not initialize, migrate, qualify or touch an unprepared pair.
+            await using var db = OpenPg();
+            var cuts = await V8PostgreSqlWriterAdmission.ReadCurrentPinnedCutsAsync(db, pins, ct);
+            var claim = await V8PostgreSqlWriterAdmission.TryAcquireStoppedAsync(db, storage, cuts, true, budget, ct, mode.CompatibleS3OptIn)
+                ?? throw new InvalidOperationException("The matching closed PostgreSQL V8 writer admission was refused.");
+            async Task RetainActiveAfterDrain(CancellationToken stop)
+            {
+                await claim.Drain.StopAndDrainAsync(stop);
+                await using var check = OpenPg();
+                if (!await V8PostgreSqlWriterAdmission.MatchesAsync(check, storage, claim.Active, stop))
+                    throw new InvalidOperationException("The drained PostgreSQL V8 writer admission is uncertain.");
+                // A PostgreSQL writer cannot legitimately publish a fresh
+                // independent pg_dump/restore inside this shutdown callback.
+                // Retain the exact active claim for the explicit offline close.
+                Console.WriteLine("V8_PG_NORMAL_WRITER_DRAINED_ACTIVE_RETAINED");
+            }
+            return new(claim.Active.DeploymentId, claim.Drain, ip, mode.ListenPort, true,
+                host => hosts.Contains(host, StringComparer.OrdinalIgnoreCase), cert, mode.CertificatePassword,
+                storage, OpenPg, admission, RetainActiveAfterDrain, storage);
+        }
+        catch { await storage.DisposeAsync(); throw; }
+    }
+}
