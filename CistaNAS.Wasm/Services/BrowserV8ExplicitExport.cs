@@ -1,4 +1,7 @@
 using Microsoft.JSInterop;
+using CistaNAS.Shared.Crypto.V8;
+using Org.BouncyCastle.Crypto.Digests;
+using System.Security.Cryptography;
 
 namespace CistaNAS.Wasm.Services;
 
@@ -47,6 +50,83 @@ public sealed class BrowserV8ExplicitExport(IJSRuntime js) : IAsyncDisposable
 
     internal async Task<bool> DownloadAsync(string name, byte[] bytes)
         => await (await ModuleAsync()).InvokeAsync<bool>("downloadV8VerifiedBytes", name, bytes);
+
+    internal enum Completion { VerifiedNative, DownloadRequested, LimitExceeded }
+    internal sealed class CommitUncertainException(Exception inner)
+        : IOException("The explicit save may be committed; readback is not confirmed.", inner);
+
+    internal async Task<Completion> SaveVerifiedReaderAsync(V8PinnedFileReader reader, string name,
+        string? sink, Action requireCurrent, CancellationToken stop)
+    {
+        byte[] bytes = [], expectedSha = [], actualSha = [];
+        Sha256Digest? hash = null, readHash = null;
+        bool commitStarted = false;
+        try
+        {
+            requireCurrent();
+            if (sink is null)
+            {
+                if (reader.Length > BufferedDownloadBytes) return Completion.LimitExceeded;
+                bytes = new byte[checked((int)reader.Length)];
+                for (int offset = 0; offset < bytes.Length;)
+                {
+                    requireCurrent();
+                    int count = await reader.ReadAsync(offset, bytes.AsMemory(offset), stop);
+                    if (count <= 0) throw new InvalidDataException();
+                    offset += count;
+                }
+                requireCurrent();
+                if (!await DownloadAsync(name, bytes)) throw new IOException();
+                return Completion.DownloadRequested;
+            }
+            await StartAsync(sink, reader.Length);
+            bytes = new byte[BlockBytes];
+            hash = new Sha256Digest();
+            for (long offset = 0; offset < reader.Length;)
+            {
+                requireCurrent();
+                int count = await reader.ReadAsync(offset, bytes.AsMemory(0, (int)Math.Min(bytes.Length, reader.Length - offset)), stop);
+                if (count <= 0) throw new InvalidDataException();
+                hash.BlockUpdate(bytes, 0, count);
+                requireCurrent();
+                await WriteAsync(sink, offset, bytes, count);
+                CryptographicOperations.ZeroMemory(bytes);
+                offset += count;
+            }
+            expectedSha = new byte[32];
+            hash.DoFinal(expectedSha, 0);
+            requireCurrent();
+            commitStarted = true;
+            await CommitAsync(sink);
+            readHash = new Sha256Digest();
+            for (long offset = 0; offset < reader.Length;)
+            {
+                requireCurrent();
+                int count = (int)Math.Min(BlockBytes, reader.Length - offset);
+                byte[] back = await ReadBackAsync(sink, offset, count);
+                try
+                {
+                    if (back.Length != count) throw new InvalidDataException();
+                    readHash.BlockUpdate(back, 0, count);
+                }
+                finally { CryptographicOperations.ZeroMemory(back); }
+                offset += count;
+            }
+            actualSha = new byte[32];
+            readHash.DoFinal(actualSha, 0);
+            if (!CryptographicOperations.FixedTimeEquals(expectedSha, actualSha)) throw new InvalidDataException();
+            return Completion.VerifiedNative;
+        }
+        catch (Exception ex) when (commitStarted) { throw new CommitUncertainException(ex); }
+        finally
+        {
+            CryptographicOperations.ZeroMemory(bytes);
+            CryptographicOperations.ZeroMemory(expectedSha);
+            CryptographicOperations.ZeroMemory(actualSha);
+            hash?.Reset();
+            readHash?.Reset();
+        }
+    }
 
     public async ValueTask DisposeAsync()
     {

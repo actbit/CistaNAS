@@ -185,6 +185,35 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
             Console.WriteLine($"V8_NORMAL_BROWSER_RECEIVED_STOCK_TEXT_SHA {Convert.ToHexString(SHA256.HashData(received))} PHASE={fixture.Phase} BYTES={received.Length} WRONG_PIN_SLOT_REFUSED");
         }
         finally { CryptographicOperations.ZeroMemory(received); }
+        await Fill("#v8-received-slot-password", slotPass);
+        var receivedDownload = await page.RunAndWaitForDownloadAsync(() => page.Locator("#v8-received-download").ClickAsync(),
+            new() { Timeout = 60000 });
+        Assert.Equal(fixture.Name, receivedDownload.SuggestedFilename);
+        byte[] receivedBytes = await File.ReadAllBytesAsync(await receivedDownload.PathAsync(), fixture.Stop);
+        try
+        {
+            Assert.Equal(fixture.Oracle, receivedBytes);
+            Console.WriteLine($"V8_NORMAL_BROWSER_RECEIVED_DOWNLOAD_SHA {Convert.ToHexString(SHA256.HashData(receivedBytes))} PHASE={fixture.Phase} BYTES={receivedBytes.Length}");
+        }
+        finally { CryptographicOperations.ZeroMemory(receivedBytes); await receivedDownload.DeleteAsync(); }
+        await Fill("#v8-received-slot-password", slotPass);
+        await page.Locator("#v8-received-native-save").ClickAsync();
+        await page.GetByText("保存しました。保存先から読み戻したSHA-256も一致しました。", new() { Exact = true })
+            .WaitForAsync(new() { Timeout = 60000 });
+        string receivedNative = await page.EvaluateAsync<string>("async () => { const root = await navigator.storage.getDirectory(); const handle = await root.getFileHandle('v8-export-fixture.bin'); const bytes = await (await handle.getFile()).arrayBuffer(); try { return Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256', bytes)), v => v.toString(16).padStart(2,'0')).join('').toUpperCase(); } finally { new Uint8Array(bytes).fill(0); await root.removeEntry('v8-export-fixture.bin'); } }");
+        Assert.Equal(Convert.ToHexString(SHA256.HashData(fixture.Oracle)), receivedNative);
+        Console.WriteLine($"V8_NORMAL_BROWSER_RECEIVED_NATIVE_SINK_SHA {receivedNative} PHASE={fixture.Phase} SYNTHETIC_PICKER");
+        await page.GetByRole(AriaRole.Button, new() { Name = "ファイル: " + fixture.ImageName, Exact = true }).ClickAsync();
+        await Fill("#v8-received-slot-password", slotPass);
+        await page.Locator("#v8-received-image-preview").ClickAsync();
+        await page.Locator("#v8-received-preview-image").WaitForAsync(new() { State = WaitForSelectorState.Visible, Timeout = 60000 });
+        var receivedPixels = await page.Locator("#v8-received-preview-image").EvaluateAsync<int[]>(
+            "c => [c.width,c.height,...c.getContext('2d').getImageData(300,300,1,1).data]");
+        Assert.Equal(6, receivedPixels.Length);
+        Assert.Equal(601, receivedPixels[0]); Assert.Equal(601, receivedPixels[1]);
+        Assert.InRange(receivedPixels[2], 238, 242); Assert.InRange(receivedPixels[3], 18, 22);
+        Assert.InRange(receivedPixels[4], 78, 82); Assert.Equal(255, receivedPixels[5]);
+        Console.WriteLine($"V8_NORMAL_BROWSER_RECEIVED_PHOTO_CANVAS 601x601 PHASE={fixture.Phase} PIXEL_VERIFIED");
         await page.GetByRole(AriaRole.Button, new() { Name = "ログアウト", Exact = true }).ClickAsync();
         await page.Locator("#v8-received-preview-text").WaitForAsync(new() { State = WaitForSelectorState.Detached });
         Assert.Equal(0, await page.Locator("#v8-received-namespace").CountAsync());

@@ -1,7 +1,6 @@
 @page "/v8-owner"
 @using System.Security.Cryptography
 @using System.Text
-@using Org.BouncyCastle.Crypto.Digests
 @using CistaNAS.Client.Api
 @using CistaNAS.Shared.Crypto.V8
 @using CistaNAS.Shared.Media
@@ -383,14 +382,13 @@ else
         string name = entry.RelativePath.Split('/')[^1];
         byte[] password = Encoding.UTF8.GetBytes(_volumePassword);
         _volumePassword = "";
-        byte[] bytes = [], group = [], expectedSha = [], actualSha = [];
+        byte[] group = [];
         string? sink = null;
-        Sha256Digest? hash = null, readHash = null;
-        bool commitStarted = false, published = false, tooLarge = false;
+        BrowserV8ExplicitExport.Completion? completion = null;
         try
         {
-            // The native chooser must be the first async operation in the click;
-            // do not open an output stream until the signed descriptor is verified.
+            // Native chooser first while user activation is live; never open a
+            // non-explicit or partially verified output target.
             if (native)
             {
                 sink = await Export.PickAsync(name);
@@ -410,96 +408,42 @@ else
             using var reader = await client.OpenVerifiedOwnerPinnedFileAsync(owner, expected, metadata,
                 group, stop, stop, allowAuthenticatedRamCache: true);
             CryptographicOperations.ZeroMemory(group);
-            RequireCurrentExport();
-            if (!native)
+            completion = await Export.SaveVerifiedReaderAsync(reader, name, sink, RequireCurrentExport, stop);
+            if (IsCurrent(stop, version))
             {
-                if (reader.Length > BrowserV8ExplicitExport.BufferedDownloadBytes)
-                {
-                    tooLarge = true;
-                    return;
-                }
-                bytes = new byte[checked((int)reader.Length)];
-                for (int offset = 0; offset < bytes.Length;)
-                {
-                    int count = await reader.ReadAsync(offset, bytes.AsMemory(offset), stop);
-                    if (count <= 0) throw new InvalidDataException();
-                    offset += count;
-                }
-                RequireCurrentExport();
-                if (!await Export.DownloadAsync(name, bytes)) throw new IOException();
-                if (IsCurrent(stop, version)) _exportStatus = "ダウンロードを要求しました。ブラウザの保存先で確認してください。";
-                return;
+                if (completion == BrowserV8ExplicitExport.Completion.VerifiedNative)
+                    _exportStatus = "保存しました。保存先から読み戻したSHA-256も一致しました。";
+                else if (completion == BrowserV8ExplicitExport.Completion.DownloadRequested)
+                    _exportStatus = "ダウンロードを要求しました。ブラウザの保存先で確認してください。";
+                else _error = "ブラウザダウンロードの32MiB上限を超えています。保存先を選ぶ方式を使用してください。";
             }
-            await Export.StartAsync(sink!, reader.Length);
-            bytes = new byte[BrowserV8ExplicitExport.BlockBytes];
-            hash = new Sha256Digest();
-            for (long offset = 0; offset < reader.Length;)
-            {
-                RequireCurrentExport();
-                int count = await reader.ReadAsync(offset, bytes.AsMemory(0, (int)Math.Min(bytes.Length, reader.Length - offset)), stop);
-                if (count <= 0) throw new InvalidDataException();
-                hash.BlockUpdate(bytes, 0, count);
-                RequireCurrentExport();
-                await Export.WriteAsync(sink!, offset, bytes, count);
-                CryptographicOperations.ZeroMemory(bytes);
-                offset += count;
-            }
-            expectedSha = new byte[32];
-            hash.DoFinal(expectedSha, 0);
-            RequireCurrentExport();
-            commitStarted = true;
-            await Export.CommitAsync(sink!);
-            published = true;
-            readHash = new Sha256Digest();
-            for (long offset = 0; offset < reader.Length;)
-            {
-                RequireCurrentExport();
-                int count = (int)Math.Min(BrowserV8ExplicitExport.BlockBytes, reader.Length - offset);
-                byte[] back = await Export.ReadBackAsync(sink!, offset, count);
-                try
-                {
-                    if (back.Length != count) throw new InvalidDataException();
-                    readHash.BlockUpdate(back, 0, count);
-                }
-                finally { CryptographicOperations.ZeroMemory(back); }
-                offset += count;
-            }
-            actualSha = new byte[32];
-            readHash.DoFinal(actualSha, 0);
-            if (!CryptographicOperations.FixedTimeEquals(expectedSha, actualSha)) throw new InvalidDataException();
-            if (IsCurrent(stop, version)) _exportStatus = "保存しました。保存先から読み戻したSHA-256も一致しました。";
+        }
+        catch (BrowserV8ExplicitExport.CommitUncertainException)
+        {
+            if (IsCurrent(stop, version)) _error = "保存先が更新された可能性があります。読み戻し一致を確認できませんでした。保存先を確認してください。";
         }
         catch (Exception)
         {
-            if (IsCurrent(stop, version))
-                _error = commitStarted
-                    ? "保存先が更新された可能性があります。読み戻し一致を確認できませんでした。保存先を確認してください。"
-                    : "保存できませんでした。署名・世代・パスワード・保存先を確認してください。";
+            if (IsCurrent(stop, version)) _error = "保存できませんでした。署名・世代・パスワード・保存先を確認してください。";
         }
         finally
         {
             CryptographicOperations.ZeroMemory(password);
             CryptographicOperations.ZeroMemory(group);
-            CryptographicOperations.ZeroMemory(bytes);
-            CryptographicOperations.ZeroMemory(expectedSha);
-            CryptographicOperations.ZeroMemory(actualSha);
-            hash?.Reset();
-            readHash?.Reset();
             bool released;
             try { released = sink is null || await Export.ReleaseAsync(sink); }
             finally { Export.Exit(); }
             if (IsCurrent(stop, version))
             {
-                if (!released && !published) _error = "未完了の保存を確実に中止できませんでした。保存先を確認してください。";
-                else if (tooLarge) _error = "ブラウザダウンロードの32MiB上限を超えています。保存先を選ぶ方式を使用してください。";
+                if (!released && completion != BrowserV8ExplicitExport.Completion.VerifiedNative)
+                    _error = "未完了の保存を確実に中止できませんでした。保存先を確認してください。";
                 _busy = false;
             }
         }
 
         void RequireCurrentExport()
         {
-            if (!IsCurrent(stop, version) || !ReferenceEquals(_selectedFile, entry))
-                throw new OperationCanceledException();
+            if (!IsCurrent(stop, version) || !ReferenceEquals(_selectedFile, entry)) throw new OperationCanceledException();
         }
     }
 
