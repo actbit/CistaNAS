@@ -1,6 +1,7 @@
 using System.Net;
 using System.Net.Http.Json;
 using System.Net.Security;
+using System.Runtime.InteropServices;
 using System.Security.Claims;
 using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
@@ -317,19 +318,36 @@ public sealed class OwnerSmokeApp : Application
                 var backend = session.Projection;
                 Require(!backend.Options.ReadOnly && !backend.Options.AllowOther && !backend.Options.CommitOnRelease
                     && backend.Options.Platform == E2eeFusePlatform.MacFuse, "verified macOS managed writer flags");
-                ulong h = await backend.OpenAsync(firstPath, write: true, create: true, truncate: false, ct: ct, exclusive: true);
-                try
+                var callbacks = new V8MacFuse54Callbacks(backend,
+                    _ => Task.FromResult((Total: 8UL * 1024 * 1024, Available: 7UL * 1024 * 1024)), ct);
+                await Task.Run(() =>
                 {
-                    await backend.WriteAsync(h, patch, initialSize - patch.Length, ct);
-                    await backend.WriteAsync(h, patch, 0, ct);
-                    await backend.FsyncAsync(h, ct);
-                }
-                finally { await backend.ReleaseAsync(h); }
+                    nint path = Marshal.StringToCoTaskMemUTF8(firstPath);
+                    nint bytes = Marshal.AllocHGlobal(patch.Length);
+                    try
+                    {
+                        Marshal.Copy(patch, 0, bytes, patch.Length);
+                        Require(callbacks.Open(0, path, 1 | 2 | 4 | 8, out ulong h) == 0 && h != 0, "Mac callback G1 create");
+                        try
+                        {
+                            Require(callbacks.Write(0, h, bytes, (uint)patch.Length, initialSize - patch.Length) == 0, "Mac callback tail");
+                            Require(callbacks.Write(0, h, bytes, (uint)patch.Length, 0) == 0, "Mac callback head");
+                            Require(callbacks.Fsync(0, h) == 0, "Mac callback G1 fsync");
+                        }
+                        finally { Require(callbacks.Release(0, h) == 0, "Mac callback G1 release"); }
+                    }
+                    finally { Marshal.FreeHGlobal(bytes); Marshal.FreeCoTaskMem(path); }
+                }, ct);
                 var verified = await ReadAsync(verifier);
                 var scope1 = verified.Entries.Single(x => x.RelativePath == firstPath[1..]).FileScope!;
                 Require(scope1.ContentGeneration == 1, "Mac managed G1");
                 await CheckFileAsync(verifier, verified, firstPath[1..], scope1, g1);
-                await backend.RenameAsync(firstPath, "/" + macPath, replace: false, ct: ct);
+                await Task.Run(() =>
+                {
+                    nint from = Marshal.StringToCoTaskMemUTF8(firstPath), to = Marshal.StringToCoTaskMemUTF8("/" + macPath);
+                    try { Require(callbacks.Rename(0, from, to, 0) == 0, "Mac callback move"); }
+                    finally { Marshal.FreeCoTaskMem(from); Marshal.FreeCoTaskMem(to); }
+                }, ct);
                 macScope = scope1;
             }
             // A separately opened managed projection negotiates the signed G1
@@ -338,19 +356,42 @@ public sealed class OwnerSmokeApp : Application
             {
                 var backend = session.Projection;
                 Require((await backend.GetAttrAsync("/" + macPath, ct)).Length == initialSize, "Mac managed reopen G1");
-                ulong h = await backend.OpenExistingAsync("/" + macPath, write: true, writeOnly: false, truncate: false, ct: ct);
+                var callbacks = new V8MacFuse54Callbacks(backend,
+                    _ => Task.FromResult((Total: 8UL * 1024 * 1024, Available: 7UL * 1024 * 1024)), ct);
                 int shrunk = initialSize - 4096, expanded = initialSize + 31;
                 macOracle = new byte[expanded];
                 g1.AsSpan(0, shrunk).CopyTo(macOracle);
                 patch.AsSpan(0, 128).CopyTo(macOracle.AsSpan(1048576 - 64));
-                try
+                await Task.Run(() =>
                 {
-                    await backend.TruncateAsync(h, shrunk, ct);
-                    await backend.TruncateAsync(h, expanded, ct);
-                    await backend.WriteAsync(h, patch.AsMemory(0, 128), 1048576 - 64, ct);
-                    await backend.FlushAsync(h, ct);
-                }
-                finally { await backend.ReleaseAsync(h); }
+                    nint path = Marshal.StringToCoTaskMemUTF8("/" + macPath);
+                    nint bytes = Marshal.AllocHGlobal(128);
+                    try
+                    {
+                        Marshal.Copy(patch, 0, bytes, 128);
+                        Require(callbacks.Open(0, path, 1 | 2, out ulong h) == 0 && h != 0, "Mac callback G2 open");
+                        try
+                        {
+                            Require(callbacks.Truncate(0, path, h, shrunk) == 0, "Mac callback shrink");
+                            Require(callbacks.Truncate(0, path, h, expanded) == 0, "Mac callback expand");
+                            Require(callbacks.Write(0, h, bytes, 128, 1048576 - 64) == 0, "Mac callback random");
+                            Require(callbacks.Flush(0, h) == 0, "Mac callback G2 flush");
+                        }
+                        finally { Require(callbacks.Release(0, h) == 0, "Mac callback G2 release"); }
+                        Require(callbacks.Open(0, path, 1, out ulong read) == 0 && read != 0, "Mac callback read reopen");
+                        try
+                        {
+                            Require(callbacks.Read(0, read, bytes, 128, 1048576 - 64, out uint count) == 0 && count == 128,
+                                "Mac callback read exact count");
+                            byte[] actual = new byte[128];
+                            Marshal.Copy(bytes, actual, 0, actual.Length);
+                            Require(actual.SequenceEqual(patch.Take(128)), "Mac callback read exact bytes");
+                        }
+                        finally { Require(callbacks.Release(0, read) == 0, "Mac callback read release"); }
+                    }
+                    finally { Marshal.FreeHGlobal(bytes); Marshal.FreeCoTaskMem(path); }
+                }, ct);
+                Console.WriteLine("V8_MAC_MANAGED_CALLBACKS_G1_G2_CREATE_WRITE_FSYNC_MOVE_TRUNCATE_FLUSH_READ NO_NATIVE_MOUNT");
                 var verified = await ReadAsync(verifier);
                 var scope2 = verified.Entries.Single(x => x.RelativePath == macPath).FileScope!;
                 Require(scope2.ContentGeneration == 2 && scope2.File == macScope!.File, "Mac managed consecutive G2");

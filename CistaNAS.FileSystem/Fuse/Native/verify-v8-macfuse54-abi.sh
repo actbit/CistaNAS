@@ -52,3 +52,9 @@ xcrun clang -std=c11 -D_DARWIN_C_SOURCE -Wall -Wextra -Werror \
 "$work/abi-test" > "$work/abi-result"
 cat "$work/abi-result"
 grep -Fx 'V8_MACFUSE54_HEADER_ABI_PASS OPEN STAT DIRECT_IO WRITE_1_14 NO_NATIVE_MOUNT' "$work/abi-result"
+# Compile the real callback table and session boundary against the same verified
+# header. Do not link or load the vendor library, or claim a mounted driver.
+xcrun clang -std=c11 -D_DARWIN_C_SOURCE -Wall -Wextra -Werror \
+    -isystem "$headers" -c "$src/v8_macfuse54_bridge.c" -o "$work/native-bridge.o"
+test -s "$work/native-bridge.o"
+printf '%s\n' 'V8_MACFUSE54_NATIVE_CALLBACK_TABLE_COMPILED NO_NATIVE_MOUNT'
