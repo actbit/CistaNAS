@@ -12,9 +12,9 @@ public sealed class MediaPreviewLifecycleTests(PlaywrightWebAppFixture fixture)
     [InlineData("replace")]
     public async Task PendingChunk_CannotRestoreClosedOrSupersededPreview(string action)
     {
-        await using var context = await fixture.CreateAuthenticatedContextAsync();
+        await using var context = await fixture.CreateAnonymousContextAsync();
         var page = await context.NewPageAsync();
-        await page.GotoAsync(fixture.BaseUrl + "/volumes");
+        await fixture.AuthenticateAndNavigateAsync(page, fixture.BaseUrl + "/volumes");
         await page.WaitForFunctionAsync("() => !!window.cistaMedia");
         bool safe = await page.EvaluateAsync<bool>("""
             async action => {
@@ -53,7 +53,7 @@ public sealed class MediaPreviewLifecycleTests(PlaywrightWebAppFixture fixture)
                 window.cistaE2ee.decryptChunk = async () => { decryptions++; return btoa('old'); };
                 const stream = window.cistaMedia.streamE2eeDirect({
                     elementId: element.id, mimeType: 'video/mp4', apiUrl: location.origin,
-                    jwtToken: sessionStorage.getItem('cista_jwt'), volumeName: 'v', fileId: 'f',
+                    jwtToken: "", sessionVersion: 1, volumeName: 'v', fileId: 'f',
                     chunkCount: 2, expectedLength: 6, chunkSize: 3, contentGeneration: '9007199254740993', masterKeyHandle: 'key'
                 }).then(() => null, error => error.name);
                 let replacementUrl = null;
@@ -67,7 +67,7 @@ public sealed class MediaPreviewLifecycleTests(PlaywrightWebAppFixture fixture)
                         element.remove();
                         await new Promise(resolve => setTimeout(resolve, 0));
                     }
-                    if (action === 'logout') sessionStorage.setItem('cista_jwt', 'different-session');
+                    if (action === 'logout') window.cistaMedia.setSession(2, null);
                     if (action === 'replace') {
                         await window.cistaMedia.streamE2ee(element, 'video/mp4', async () => null);
                         replacementUrl = element.getAttribute('src');
@@ -98,9 +98,9 @@ public sealed class MediaPreviewLifecycleTests(PlaywrightWebAppFixture fixture)
     [InlineData("video/mp4", "absent")]
     public async Task UnsupportedE2eePreview_DoesNotReadOrCreateObjectUrl(string mimeType, string support)
     {
-        await using var context = await fixture.CreateAuthenticatedContextAsync();
+        await using var context = await fixture.CreateAnonymousContextAsync();
         var page = await context.NewPageAsync();
-        await page.GotoAsync(fixture.BaseUrl + "/volumes");
+        await fixture.AuthenticateAndNavigateAsync(page, fixture.BaseUrl + "/volumes");
         await page.WaitForFunctionAsync("() => !!window.cistaMedia");
         bool rejected = await page.EvaluateAsync<bool>("""
             async ({ mimeType, support }) => {
@@ -140,9 +140,9 @@ public sealed class MediaPreviewLifecycleTests(PlaywrightWebAppFixture fixture)
     [Fact]
     public async Task FailedMediaSourceInitialization_ReleasesItsObjectUrl()
     {
-        await using var context = await fixture.CreateAuthenticatedContextAsync();
+        await using var context = await fixture.CreateAnonymousContextAsync();
         var page = await context.NewPageAsync();
-        await page.GotoAsync(fixture.BaseUrl + "/volumes");
+        await fixture.AuthenticateAndNavigateAsync(page, fixture.BaseUrl + "/volumes");
         await page.WaitForFunctionAsync("() => !!window.cistaMedia");
         bool released = await page.EvaluateAsync<bool>("""
             async () => {
@@ -178,9 +178,9 @@ public sealed class MediaPreviewLifecycleTests(PlaywrightWebAppFixture fixture)
     [InlineData("playpending")]
     public async Task DecoderCompletionOrCancellation_CleansListenersAndPlaintext(string stage)
     {
-        await using var context = await fixture.CreateAuthenticatedContextAsync();
+        await using var context = await fixture.CreateAnonymousContextAsync();
         var page = await context.NewPageAsync();
-        await page.GotoAsync(fixture.BaseUrl + "/volumes");
+        await fixture.AuthenticateAndNavigateAsync(page, fixture.BaseUrl + "/volumes");
         await page.WaitForFunctionAsync("() => !!window.cistaMedia");
         bool cleaned = await page.EvaluateAsync<bool>("""
             async stage => {
@@ -261,9 +261,9 @@ public partial class E2eeBrowserTests
     public async Task EncryptedImagePreview_RecommendsClientWithoutFetchingContent()
     {
         string volume = await CreateE2eeVolumeAsync();
-        await using var context = await fixture.CreateAuthenticatedContextAsync();
+        await using var context = await fixture.CreateAnonymousContextAsync();
         var page = await context.NewPageAsync();
-        await page.GotoAsync($"{fixture.BaseUrl}/files/{volume}");
+        await fixture.AuthenticateAndNavigateAsync(page, $"{fixture.BaseUrl}/files/{volume}");
         await page.Locator("#file-volume-password").FillAsync(PlaywrightWebAppFixture.Password);
         await page.Locator("#file-volume-password").PressAsync("Tab");
         await page.GetByRole(AriaRole.Button, new() { Name = "ロック解除", Exact = true }).ClickAsync();

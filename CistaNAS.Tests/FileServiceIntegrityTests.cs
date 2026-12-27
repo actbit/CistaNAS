@@ -20,6 +20,43 @@ public sealed class FileServiceIntegrityTests(ITestOutputHelper output)
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
+    public async Task LongName_ChunkedUploadAndPatchUseShortIndependentObjectIds(bool emoji)
+    {
+        await using var fixture = await Fixture.CreateAsync(chunked: true, encrypted: true);
+        string name = emoji ? string.Concat(Enumerable.Repeat("🚀", 63)) + "xyz" : new string('a', 255);
+        byte[] original = new byte[4101];
+        new Random(142).NextBytes(original);
+        await fixture.UploadAsync(name, original);
+        var uploaded = Assert.Single((await fixture.Files.ListAsync(fixture.Volume)).Files);
+        Assert.Equal(name, uploaded.Name);
+        Assert.Matches("^upload-[a-f0-9]{32}$", uploaded.ChunkObjectId);
+        await fixture.RemountAsync();
+        Assert.Equal(original, await fixture.ReadAsync(name));
+
+        byte[] update = [41, 42, 43, 44];
+        var patched = await fixture.Files.PatchRangeAsync(fixture.Volume, name, 4094,
+            new MemoryStream(update), update.Length, expectedEntryId: uploaded.EntryId);
+        Assert.Equal(uploaded.EntryId, patched.EntryId);
+        Assert.Matches("^patch-[a-f0-9]{32}$", patched.ChunkObjectId);
+        Assert.NotEqual(uploaded.ChunkObjectId, patched.ChunkObjectId);
+        update.CopyTo(original, 4094);
+        await fixture.RemountAsync();
+        Assert.Equal(original, await fixture.ReadAsync(name));
+
+        string emptyName = emoji ? string.Concat(Enumerable.Repeat("🚀", 63)) + "abc" : new string('b', 255);
+        if (emoji) emptyName = string.Concat(Enumerable.Repeat("🚀", 63)) + "abc";
+        var empty = await fixture.Files.PatchRangeAsync(fixture.Volume, emptyName, 0,
+            Stream.Null, 0);
+        Assert.Equal(emptyName, empty.Name);
+        Assert.Matches("^patch-[a-f0-9]{32}$", empty.ChunkObjectId);
+        await fixture.RemountAsync();
+        Assert.Empty(await fixture.ReadAsync(emptyName));
+    }
+
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
     public async Task GuardedPatch_RejectsShortenedFile_ButAllowsConcurrentGrowth(bool chunked)
     {
         await using var fixture = await Fixture.CreateAsync(chunked, encrypted: false);
