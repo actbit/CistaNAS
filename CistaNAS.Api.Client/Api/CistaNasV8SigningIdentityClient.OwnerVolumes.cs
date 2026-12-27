@@ -159,6 +159,21 @@ public sealed partial class CistaNasV8SigningIdentityClient
 
     private const int SignedOwnerVolumeBodyLimit = 8192;
 
+    /// <summary>Prepare a portable public signed wrap for explicit offline first-owner
+    /// commissioning. No API request, clear key, or password is retained. The owner
+    /// scope must already be bound to the independently verified enrollment.
+    /// Serialize this public object only; the separate owner pin must come from
+    /// the operator's independent identity confirmation, not the draft itself.</summary>
+    public V8SignedOwnerVolumeBootstrap PrepareFirstOwnerCommissionDraft(V8OwnerVolumesSession scope, Guid volumeId,
+        ReadOnlySpan<byte> volumePassphrase, ReadOnlySpan<byte> communicationPassphrase)
+    {
+        var expected = GetExpectedOwnerScope(scope, volumeId);
+        using var material = V8OwnerPasswordBootstrap.Create(expected, volumePassphrase);
+        return V8CommunicationIdentity.SignOwnerVolumeCreation(communicationPassphrase, scope.SigningSalt,
+            scope.SigningDerivationVersion, expected, scope.Pin, material.PasswordWrap);
+    }
+
+
     public V8SignedOwnerVolumeDraft PrepareSignedOwnerVolume(V8OwnerVolumesSession scope, Guid volumeId,
         ReadOnlySpan<byte> volumePassphrase, ReadOnlySpan<byte> communicationPassphrase)
     {

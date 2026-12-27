@@ -81,9 +81,17 @@ internal sealed class V8VolumeBootstrap(AppDbContext db)
         return CreateSignedCoreAsync(active.DeploymentId, authenticatedOwnerId, volumeId, independentlyPinnedOwner, request, active, ct);
     }
 
+    /// <summary>Offline commissioning of the first independently pinned owner.
+    /// Only an empty, unclaimed PostgreSQL deployment (or its one exact replay).
+    /// The caller separately establishes stopped writers and an unmarked provider.</summary>
+    internal Task<V8BootstrapResult> CreateFirstSignedAsync(Guid deploymentId, string expectedOwnerId, Guid volumeId,
+        V8SlotSignerPin independentPin, V8SignedOwnerVolumeBootstrap? request, CancellationToken ct)
+        => !db.Database.IsNpgsql() ? Task.FromResult(V8BootstrapResult.Invalid)
+            : CreateSignedCoreAsync(deploymentId, expectedOwnerId, volumeId, independentPin, request, null, ct, firstOnly: true);
+
     private async Task<V8BootstrapResult> CreateSignedCoreAsync(Guid deploymentId, string authenticatedOwnerId,
         Guid volumeId, V8SlotSignerPin independentlyPinnedOwner, V8SignedOwnerVolumeBootstrap? request,
-        V8PostgreSqlWriterAdmission.State? active, CancellationToken ct)
+        V8PostgreSqlWriterAdmission.State? active, CancellationToken ct, bool firstOnly = false)
     {
         if (deploymentId == Guid.Empty || volumeId == Guid.Empty || string.IsNullOrWhiteSpace(authenticatedOwnerId)
             || authenticatedOwnerId.Length > 256 || independentlyPinnedOwner.UserId != authenticatedOwnerId
@@ -104,6 +112,27 @@ internal sealed class V8VolumeBootstrap(AppDbContext db)
         {
             try
             {
+                if (firstOnly)
+                {
+                    // Serialize with all authority and durable admission writes. No
+                    // writer claim is created or reset by commissioning.
+                    await db.Database.ExecuteSqlRawAsync("""LOCK TABLE "ServerVolumeCanonicalDeployments", "V8LocalWriterAdmissions", "V8OwnerVolumeCreationProofs", "V8VolumeAuthorities" IN SHARE ROW EXCLUSIVE MODE""", ct);
+                    if (await db.Set<V8LocalWriterAdmissionRecord>().AsNoTracking().AnyAsync(ct)
+                        || await db.Set<ServerVolumeCanonicalDeploymentRecord>().AsNoTracking().AnyAsync(ct)
+                        || !await db.Users.AsNoTracking().AnyAsync(u => u.Id == authenticatedOwnerId, ct))
+                        return V8BootstrapResult.Conflict;
+                    int count = await db.V8VolumeAuthorities.AsNoTracking().Take(2).CountAsync(ct);
+                    if (count != 0)
+                    {
+                        if (count != 1 || !await db.V8VolumeAuthorities.AsNoTracking().AnyAsync(v => v.DeploymentId == deploymentId
+                            && v.VolumeId == volumeId && v.CatalogRevision == EmptyCatalogRevision, ct)
+                            || await db.Set<V8OwnerVolumeCreationProofRecord>().AsNoTracking().Take(2).CountAsync(ct) != 1)
+                            return V8BootstrapResult.Conflict;
+                        return await SignedReplayAsync(deploymentId, volumeId, authenticatedOwnerId, encoded, encodedProof, ct);
+                    }
+                    if (await db.Set<V8OwnerVolumeCreationProofRecord>().AsNoTracking().AnyAsync(ct))
+                        return V8BootstrapResult.Conflict;
+                }
                 if (active is not null)
                 {
                     if (await V8PostgreSqlWriterAdmission.LockActiveDbAsync(db, active, ct) != 1) return V8BootstrapResult.Conflict;
@@ -130,6 +159,7 @@ internal sealed class V8VolumeBootstrap(AppDbContext db)
                 or PostgresException { SqlState: PostgresErrorCodes.UniqueViolation })
             {
                 await tx.RollbackAsync(ct);
+                if (firstOnly) return V8BootstrapResult.Conflict;
             }
         }
         return await SignedReplayAsync(deploymentId, volumeId, authenticatedOwnerId, encoded, encodedProof, ct);
