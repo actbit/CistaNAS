@@ -44,6 +44,12 @@ internal static class V8StockPgBrowserQualification
             await page.Locator("form input[type=password]").PressAsync("Tab");
             await page.GetByRole(AriaRole.Button, new() { Name = "ログイン", Exact = true }).ClickAsync();
             await page.WaitForURLAsync("**/v8-owner", new() { Timeout = timeout });
+            // The ordinary Home entry must also choose V8, not the legacy list.
+            await page.GetByRole(AriaRole.Link, new() { Name = "Home", Exact = true }).ClickAsync();
+            var entry = page.Locator("#home-volume-entry");
+            await Assertions.Expect(entry).ToHaveAttributeAsync("href", "v8-owner", new() { Timeout = timeout });
+            await entry.ClickAsync();
+            await page.WaitForURLAsync("**/v8-owner", new() { Timeout = timeout });
         }
         async Task Fill(IPage page, string selector, string value)
         {

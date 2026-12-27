@@ -226,6 +226,8 @@ public sealed partial class V8NamedSequentialOwnerReopenHttpsTests
             {
                 Assert.True(model!.IsV8LimitedControlPlane);
                 Assert.False(model.IsV8NormalReadOnly);
+                Assert.True(main!.FindControl<TextBlock>("MainV8VolumeHome")!.IsVisible);
+                Assert.False(main.FindControl<ListBox>("MainLegacyVolumes")!.IsVisible);
                 Invoke(main!, "MainV8OwnerVolumes");
             });
             await WaitAsync("main opens actual owner dialog", () => (window = main!.OwnedWindows.OfType<V8OwnerVolumesWindow>().SingleOrDefault())?.IsVisible == true);

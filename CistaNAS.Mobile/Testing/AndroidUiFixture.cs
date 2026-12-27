@@ -227,6 +227,11 @@ internal sealed class AndroidUiFixture
             await FillAsync(root, "パスワード", _config.LoginPassword, ct);
             await ClickAsync(root, "ログイン", ct);
             await WaitAsync(() => services.Navigation.Current is VolumesViewModel { HasV8OwnerVolumes: true }, ct);
+            await WaitAsync(() => root.GetVisualDescendants().OfType<TextBlock>()
+                    .Any(x => x.Name == "MobileV8VolumeHome" && x.IsVisible)
+                && root.GetVisualDescendants().OfType<ListBox>()
+                    .Any(x => x.Name == "VolumesList" && !x.IsVisible), ct);
+            Log("ANDROID_OWNER_V8_PRIMARY_VOLUME_HOME");
             Log("ANDROID_OWNER_LOGIN_TO_VOLUMES");
             stage = "owner-pin";
             await ClickAsync(root, "V8 所有ボリューム", ct);
