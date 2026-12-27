@@ -18,6 +18,7 @@ public sealed class S3StorageProvider : IStorageProvider, IAsyncDisposable
     private readonly S3ConditionalRequestOptions _conditionalRequests;
     private readonly bool _hasCompatibleEndpoint;
     private volatile bool _canonicalAdmissionProved;
+    private volatile bool _v8AdmissionProved;
     public string RecoveryIdentity { get; }
     public bool SupportsImmutableCreate { get; }
     private static readonly TimeSpan LockLease = TimeSpan.FromMinutes(5);
@@ -153,49 +154,87 @@ public sealed class S3StorageProvider : IStorageProvider, IAsyncDisposable
         if (SupportsCanonicalAdmission) return;
         if (!_hasCompatibleEndpoint || !_conditionalRequests.PutIfNoneMatch || !_conditionalRequests.PutIfMatch)
             throw new NotSupportedException("Compatible canonical admission requires explicit conditional create and replace support.");
-        string key = FullPath(".canonical-server-admission.probe");
+        await QualifyAdmissionProbeAsync(FullPath(".canonical-server-admission.probe"), "CSP1", ct);
+        _canonicalAdmissionProved = true;
+    }
+
+    // Separate qualification and marker namespace. The V8 authority must
+    // not inherit permission from a canonical/legacy probe. In particular,
+    // the probe does not turn on immutable writes for an ordinary provider.
+    internal bool SupportsV8WriterAdmission => SupportsImmutableCreate
+        && _conditionalRequests.PutIfNoneMatch && _conditionalRequests.PutIfMatch
+        && (!_hasCompatibleEndpoint || _v8AdmissionProved);
+
+    internal async Task QualifyV8WriterAdmissionAsync(CancellationToken ct)
+    {
+        if (SupportsV8WriterAdmission) return;
+        if (!SupportsImmutableCreate || !_hasCompatibleEndpoint
+            || !_conditionalRequests.PutIfNoneMatch || !_conditionalRequests.PutIfMatch)
+            throw new NotSupportedException("V8 admission requires qualified immutable creation and conditional replacement.");
+        await QualifyAdmissionProbeAsync(FullPath(".v8-writer-admission.probe"), "V8P1", ct);
+        _v8AdmissionProved = true;
+    }
+
+    private async Task QualifyAdmissionProbeAsync(string key, string domain, CancellationToken ct)
+    {
         var initial = await ReadAdmissionObjectAsync(key, ct);
-        byte[] a = NewProbe(), b = NewProbe();
+        byte[] a = NewProbe(domain), b = NewProbe(domain);
         var creates = await Task.WhenAll(PutAdmissionObjectAsync(key, null, a, ct),
             PutAdmissionObjectAsync(key, null, b, ct));
         var current = await ReadAdmissionObjectAsync(key, ct)
             ?? throw new InvalidDataException("Compatible canonical admission probe disappeared.");
-        if (!IsProbe(current.Body) || (initial is null
+        if (!IsProbe(current.Body, domain) || (initial is null
             ? creates.Count(x => x) != 1 || !current.Body.AsSpan().SequenceEqual(creates[0] ? a : b)
-            : creates.Any(x => x) || !IsProbe(initial.Body) || initial.ETag != current.ETag
+            : creates.Any(x => x) || !IsProbe(initial.Body, domain) || initial.ETag != current.ETag
                 || !initial.Body.AsSpan().SequenceEqual(current.Body)))
             throw new InvalidDataException("Compatible endpoint failed the canonical conditional-create probe.");
-        byte[] c = NewProbe(), d = NewProbe();
+        byte[] c = NewProbe(domain), d = NewProbe(domain);
         var exchanges = await Task.WhenAll(PutAdmissionObjectAsync(key, current.ETag, c, ct),
             PutAdmissionObjectAsync(key, current.ETag, d, ct));
         var exchanged = await ReadAdmissionObjectAsync(key, ct)
             ?? throw new InvalidDataException("Compatible canonical admission probe disappeared.");
         if (exchanges.Count(x => x) != 1 || exchanged.ETag == current.ETag
             || !exchanged.Body.AsSpan().SequenceEqual(exchanges[0] ? c : d)
-            || await PutAdmissionObjectAsync(key, current.ETag, NewProbe(), ct))
+            || await PutAdmissionObjectAsync(key, current.ETag, NewProbe(domain), ct))
             throw new InvalidDataException("Compatible endpoint failed the canonical conditional-replace probe.");
         var final = await ReadAdmissionObjectAsync(key, ct);
         if (final is null || final.ETag != exchanged.ETag || !final.Body.AsSpan().SequenceEqual(exchanged.Body))
             throw new InvalidDataException("Compatible admission probe outcome changed.");
-        _canonicalAdmissionProved = true;
     }
 
-    private static byte[] NewProbe()
+    private static byte[] NewProbe(string domain)
     {
         byte[] result = new byte[20];
-        "CSP1"u8.CopyTo(result);
+        System.Text.Encoding.ASCII.GetBytes(domain).CopyTo(result, 0);
         Guid.NewGuid().TryWriteBytes(result.AsSpan(4));
         return result;
     }
-    private static bool IsProbe(byte[] body) => body.Length == 20
-        && body.AsSpan(0, 4).SequenceEqual("CSP1"u8) && new Guid(body.AsSpan(4)) != Guid.Empty;
+    private static bool IsProbe(byte[] body, string domain) => body.Length == 20
+        && body.AsSpan(0, 4).SequenceEqual(System.Text.Encoding.ASCII.GetBytes(domain)) && new Guid(body.AsSpan(4)) != Guid.Empty;
 
     internal async Task<bool> CompareExchangeCanonicalAdmissionAsync(byte[]? expected,
         byte[] replacement, CancellationToken ct)
     {
         if (!SupportsCanonicalAdmission)
             throw new NotSupportedException("Conditional canonical storage admission is not qualified on this provider.");
-        string key = FullPath(CanonicalStorageAdmission.Key);
+        return await CompareExchangeAdmissionObjectAsync(FullPath(CanonicalStorageAdmission.Key), expected, replacement, ct);
+    }
+
+    internal async Task<bool> CompareExchangeV8WriterAdmissionAsync(byte[]? expected,
+        byte[] replacement, CancellationToken ct)
+    {
+        if (!SupportsV8WriterAdmission)
+            throw new NotSupportedException("Conditional V8 storage admission is not qualified on this provider.");
+        return await CompareExchangeAdmissionObjectAsync(FullPath(V8WriterStorageAdmission.Key), expected, replacement, ct);
+    }
+
+    // A read is allowed even before qualification so an ordinary startup can
+    // detect a pre-existing marker and fail closed without writing anything.
+    internal async Task<byte[]?> ReadV8WriterAdmissionAsync(CancellationToken ct)
+        => (await ReadAdmissionObjectAsync(FullPath(V8WriterStorageAdmission.Key), ct))?.Body;
+
+    private async Task<bool> CompareExchangeAdmissionObjectAsync(string key, byte[]? expected, byte[] replacement, CancellationToken ct)
+    {
         string? etag = null;
         if (expected is not null)
         {
@@ -214,11 +253,11 @@ public sealed class S3StorageProvider : IStorageProvider, IAsyncDisposable
             using var response = await _client.GetObjectAsync(_bucket, key, ct);
             if (response.ContentLength is < 1 or > CanonicalStorageAdmission.MaxBytes
                 || string.IsNullOrWhiteSpace(response.ETag))
-                throw new InvalidDataException("Canonical storage admission has an invalid length or ETag.");
+                throw new InvalidDataException("Storage admission has an invalid length or ETag.");
             byte[] current = new byte[(int)response.ContentLength];
             await response.ResponseStream.ReadExactlyAsync(current, ct);
             if (response.ResponseStream.ReadByte() != -1)
-                throw new InvalidDataException("Canonical admission changed during read.");
+                throw new InvalidDataException("Storage admission changed during read.");
             return new(current, response.ETag);
         }
         catch (AmazonS3Exception ex) when (ex.StatusCode == System.Net.HttpStatusCode.NotFound)
@@ -237,7 +276,7 @@ public sealed class S3StorageProvider : IStorageProvider, IAsyncDisposable
                 AutoCloseStream = false, AutoResetStreamPosition = true
             }, ct);
             if (response.HttpStatusCode != System.Net.HttpStatusCode.OK)
-                throw new IOException("Conditional canonical admission gave an unknown response.");
+                throw new IOException("Conditional storage admission gave an unknown response.");
             return true;
         }
         catch (AmazonS3Exception ex) when (ex.StatusCode == System.Net.HttpStatusCode.PreconditionFailed)
