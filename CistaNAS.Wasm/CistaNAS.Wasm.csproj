@@ -16,6 +16,7 @@
   <ItemGroup>
     <!-- 暗号化長計算などの共有プリミティブ（実 crypto はブラウザ側 JS が担う） -->
     <ProjectReference Include="..\CistaNAS.Shared\CistaNAS.Shared.csproj" />
+    <ProjectReference Include="..\CistaNAS.Api.Client\CistaNAS.Api.Client.csproj" />
   </ItemGroup>
 
 </Project>

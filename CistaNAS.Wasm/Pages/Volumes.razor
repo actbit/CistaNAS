@@ -4,6 +4,7 @@
 @using CistaNAS.Wasm.Models
 @implements IDisposable
 @inject VolumeApiClient VolumeApi
+@inject BrowserServingProfile Profile
 @inject AccountApiClient AccountApi
 @inject E2eeApiClient E2eeApi
 @inject GroupApiClient GroupApi
@@ -502,6 +503,11 @@ else
     {
         Auth.StateChanged += OnAuthStateChanged;
         Auth.SessionInvalidated += ClearSessionState;
+        if (await Profile.IsPreparedNormalAsync())
+        {
+            Nav.NavigateTo("/v8-owner", replace: true);
+            return;
+        }
         try { _sharingEnabled = await EncSettingsApi.GetSharingEnabledAsync(); } catch { }
         await LoadVolumesAsync();
     }

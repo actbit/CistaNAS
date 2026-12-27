@@ -4,6 +4,7 @@
 @implements IDisposable
 @inject WasmAuthStateProvider Auth
 @inject BrowserAuthenticationService Authentication
+@inject BrowserServingProfile Profile
 @inject NavigationManager Nav
 
 <PageTitle>ログイン - CistaNAS</PageTitle>
@@ -13,7 +14,7 @@
 @if (Auth.IsLoggedIn)
 {
     <p>既にログインしています。</p>
-    <a href="/volumes" class="btn btn-primary">ボリューム一覧へ</a>
+    <a href="@(_preparedNormal ? "/v8-owner" : "/volumes")" class="btn btn-primary">ボリューム一覧へ</a>
 }
 else
 {
@@ -41,7 +42,7 @@ else
 
 @code {
     private LoginModel _model = new();
-    private bool _loading;
+    private bool _loading, _preparedNormal;
     private string? _error;
     private readonly CancellationTokenSource _lifetime = new();
 
@@ -51,7 +52,11 @@ else
         public string Password { get; set; } = "";
     }
 
-    protected override void OnInitialized() => Auth.StateChanged += StateChanged;
+    protected override async Task OnInitializedAsync()
+    {
+        Auth.StateChanged += StateChanged;
+        _preparedNormal = await Profile.IsPreparedNormalAsync();
+    }
 
     private async Task HandleLogin()
     {
@@ -65,8 +70,9 @@ else
             string username = _model.Username, password = _model.Password;
             if (await Authentication.LoginAsync(username, password, version, _lifetime.Token))
             {
+                _preparedNormal = await Profile.IsPreparedNormalAsync();
                 Authentication.EnsureCurrent(version + 1, _lifetime.Token);
-                Nav.NavigateTo("/volumes", forceLoad: false);
+                Nav.NavigateTo(_preparedNormal ? "/v8-owner" : "/volumes", forceLoad: false);
             }
             else
             {
