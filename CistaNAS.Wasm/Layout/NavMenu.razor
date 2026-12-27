@@ -99,7 +99,13 @@
     {
         Auth.StateChanged += OnAuthStateChanged;
         _preparedNormal = await Profile.IsPreparedNormalAsync();
-        try { _hasUsers = await AuthApi.HasAnyUsersAsync(); } catch { }
+        // A prepared normal V8 profile already requires a verified existing account DB.
+        // Setup is not mapped there; probing on every reconstructed layout only consumes
+        // the shared authentication request budget needed for login.
+        if (!_preparedNormal)
+        {
+            try { _hasUsers = await AuthApi.HasAnyUsersAsync(); } catch { }
+        }
     }
 
     private async Task HandleLogout()
