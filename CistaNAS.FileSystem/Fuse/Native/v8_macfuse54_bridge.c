@@ -4,6 +4,7 @@
 #include "v8_macfuse54_abi.h"
 #include <pthread.h>
 #include <dlfcn.h>
+#include <mach-o/dyld.h>
 #include <stdlib.h>
 #include <sys/statvfs.h>
 
@@ -252,14 +253,29 @@ struct cista_mac54_session *cistanas_mac54_create(const struct cista_mac54_callb
 /* Exercise the real copied delegate table against the exact linked library.
  * This qualification entry point cannot attach, enter a FUSE loop, or
  * signal readiness. The vendor library is userspace-only in this test. */
-int cistanas_mac54_qualify(struct cista_mac54_session *s, const char *expected_library) {
-    if (!s || !expected_library || expected_library[0] != '/') return -EINVAL;
+int cistanas_mac54_qualify(struct cista_mac54_session *s, const char *expected_library,
+                           const char *expected_framework) {
+    if (!s || !expected_library || expected_library[0] != '/' ||
+        !expected_framework || expected_framework[0] != '/') return -EINVAL;
     Dl_info information = {0};
     char actual[PATH_MAX], expected[PATH_MAX];
     if (!dladdr((const void *)(uintptr_t)fuse_version, &information) || !information.dli_fname ||
         !realpath(information.dli_fname, actual) || !realpath(expected_library, expected) ||
-        strcmp(actual, expected) != 0 ||
-        fuse_version() != FUSE_MAJOR_VERSION * 100 + FUSE_MINOR_VERSION) return -ENOTSUP;
+        strcmp(actual, expected) != 0) return -ESTALE;
+    if (fuse_version() != FUSE_MAJOR_VERSION * 100 + FUSE_MINOR_VERSION) return -ENOTSUP;
+    if (!realpath(expected_framework, expected)) return -ENOENT;
+    /* An exact libfuse3 may still resolve the companion framework from the
+     * host. Require the extracted, verified package's own companion image. */
+    int framework_found = 0;
+    uint32_t count = _dyld_image_count();
+    for (uint32_t i = 0; i < count; ++i) {
+        const char *image = _dyld_get_image_name(i);
+        if (image && realpath(image, actual) && strcmp(actual, expected) == 0) {
+            framework_found = 1;
+            break;
+        }
+    }
+    if (!framework_found) return -ENOENT;
     pthread_mutex_lock(&s->lock);
     int unavailable = s->running || s->stopped;
     pthread_mutex_unlock(&s->lock);

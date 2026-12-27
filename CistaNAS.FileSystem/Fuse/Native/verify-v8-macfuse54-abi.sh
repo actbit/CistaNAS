@@ -80,11 +80,25 @@ done
 printf '%s\n' 'V8_MACFUSE54_NATIVE_CALLBACK_TABLE_LINKED NO_NATIVE_MOUNT'
 
 if [ "${1:-}" = --managed-smoke ]; then
-    # Restrict dependency search to the extracted package for this process only.
-    # The real bridge verifies the actual resolved vendor file with dladdr.
+    # The signed libfuse3 depends on MFMount.framework at an installed path.
+    # Use only the uniquely extracted companion framework for this process.
+    find "$work/expanded" -type d -name MFMount.framework -print > "$work/frameworks"
+    if [ "$(wc -l < "$work/frameworks" | tr -d ' ')" != 1 ]; then
+        echo "Unexpected vendor MFMount.framework location:"
+        cat "$work/frameworks"
+        exit 1
+    fi
+    framework="$(cat "$work/frameworks")"
+    framework_binary="$framework/Versions/A/MFMount"
+    test -f "$framework_binary"
+    test ! -L "$framework_binary"
+    xcrun otool -L "$framework_binary"
+    # The real bridge checks both resolved vendor images by canonical path.
     # No installation, startup service, security setting or driver activation.
     CISTANAS_QA_MAC54_BRIDGE="$work/libcistanas-mac54.dylib" \
     CISTANAS_QA_MAC54_VENDOR="$library" \
+    CISTANAS_QA_MAC54_FRAMEWORK="$framework_binary" \
+    DYLD_FRAMEWORK_PATH="$(dirname "$framework")" \
     DYLD_LIBRARY_PATH="$(dirname "$library")" \
         dotnet run --project CistaNAS.V8Desktop.SmokeTests -c Release --no-build
 fi

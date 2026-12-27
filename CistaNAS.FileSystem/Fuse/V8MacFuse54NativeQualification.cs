@@ -10,7 +10,8 @@ internal sealed class V8MacFuse54NativeQualification : IDisposable
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
     private delegate nint CreateDelegate(in V8MacFuse54Callbacks.Table table, nuint size);
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
-    private delegate int QualifyDelegate(nint session, [MarshalAs(UnmanagedType.LPUTF8Str)] string vendor);
+    private delegate int QualifyDelegate(nint session, [MarshalAs(UnmanagedType.LPUTF8Str)] string vendor,
+        [MarshalAs(UnmanagedType.LPUTF8Str)] string framework);
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
     private delegate void StopDelegate(nint session);
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
@@ -48,16 +49,19 @@ internal sealed class V8MacFuse54NativeQualification : IDisposable
     private static T Export<T>(nint lib, string name) where T : Delegate =>
         Marshal.GetDelegateForFunctionPointer<T>(NativeLibrary.GetExport(lib, name));
 
-    internal void Verify(string exactVendorPath)
+    internal void Verify(string exactVendorPath, string exactFrameworkPath)
     {
         lock (_gate)
         {
             ObjectDisposedException.ThrowIf(_session == 0, this);
             if (_stopped || !Path.IsPathFullyQualified(exactVendorPath) ||
-                new FileInfo(exactVendorPath) is not { Exists: true, LinkTarget: null })
-                throw new InvalidOperationException("A live qualification table and exact vendor path are required.");
-            if (_qualify(_session, exactVendorPath) != 0 || _callbacks.Ready.IsCompleted)
-                throw new InvalidDataException("Native macFUSE table, runtime identity or non-mount qualification failed.");
+                new FileInfo(exactVendorPath) is not { Exists: true, LinkTarget: null } ||
+                !Path.IsPathFullyQualified(exactFrameworkPath) ||
+                new FileInfo(exactFrameworkPath) is not { Exists: true, LinkTarget: null })
+                throw new InvalidOperationException("A live qualification table and exact vendor paths are required.");
+            int result = _qualify(_session, exactVendorPath, exactFrameworkPath);
+            if (result != 0 || _callbacks.Ready.IsCompleted)
+                throw new InvalidDataException($"Native macFUSE non-mount qualification failed (status {result}).");
             GC.KeepAlive(_callbacks);
         }
     }
